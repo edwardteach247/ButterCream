@@ -3,19 +3,25 @@
 //! Unifies GPU-driven command/geometry preparation into a single executable
 //! `ID3D12StateObject` (`D3D12_STATE_OBJECT_TYPE_EXECUTABLE`) dispatched via
 //! `ID3D12GraphicsCommandList10::SetProgram` + `DispatchGraph`:
-//! - **MDEI gather** (`MdeiGatherNode`): compacts per-draw root prefixes + source
+//! - **MDEI gather -> Indirect clamp chain** (`MdeiGatherNode` ->
+//!   `IndirectClampSplitNode`): compacts per-draw root prefixes + source
 //!   indirect args into dense `ExecuteIndirect` command records without per-batch
-//!   root-constant churn.
-//! - **Indirect clamp / split** (`IndirectClampSplitNode`): validates, budgets,
-//!   and optionally splits indirect draw/dispatch/mesh records.
+//!   root-constant churn, optionally chaining a companion clamp record via
+//!   `NodeOutput<IndirectClampRecord>` (`MDEI_FLAG_CHAIN_CLAMP`).
+//! - **Indirect clamp / split** (`IndirectClampSplitNode`): validates, budgets
+//!   (overflow-safe group-level saturating charge), honors
+//!   `hostcaps::max_1d_dispatch_size()` for 1D compute dispatches, and optionally
+//!   splits indirect dispatch records or expands `TOPO(19)` rect-list draws.
 //! - **Compute -> Mesh culling bridge** (`CullMeshBridgeNode` + Tier 1.1
 //!   `MeshNodeSpec` `GENERIC_PROGRAM` descriptor): compacts surviving meshlet
-//!   counts into bounded mesh launch args (and enables direct GPU mesh-node
-//!   launch when `WorkGraphsTier >= 11`).
-//! - **RT input preparation** (`RtDecodeNode`, `RtPositionsNode`, `RtTrianglesNode`):
-//!   batched format-53 index decode, format-16 quantised position decode, and
-//!   triangle position-pool writes (including `MULTI_NODE_CPU_INPUT` co-launch
-//!   when both `DECODE` and `POSITIONS` are present).
+//!   counts into bounded 1D mesh launch args (and enables direct GPU mesh-node
+//!   subobjects strictly when `WorkGraphsTier >= 11`).
+//! - **RT input preparation chain** (`RtPrepEntryNode` -> `RtDecodeNode` /
+//!   `RtPositionsNode` -> `RtTrianglesNode`): thread-launch fan-out entry node
+//!   spawning batched format-53 index decode, format-16 quantised position decode
+//!   (32 B header + 24-24-16 + swizzle), and 12-format triangle position-pool
+//!   writes via `NodeOutput<RtBatchRecord>` edges (while keeping every node a
+//!   program entrypoint for single-stage dispatch).
 //!
 //! Strictly gated on `hostcaps::work_graphs_tier() >= 1` and controlled by
 //! `LARP_WORK_GRAPHS=auto|on|off` (default `off` until validated on real
@@ -68,16 +74,20 @@ pub(crate) enum NodeKind {
     RtDecode = 3,
     RtPositions = 4,
     RtTriangles = 5,
+    RtPrepEntry = 6,
 }
 
+pub(crate) const NODE_COUNT: usize = NodeKind::ALL.len();
+
 impl NodeKind {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::MdeiGather,
         Self::IndirectClampSplit,
         Self::CullMeshBridge,
         Self::RtDecode,
         Self::RtPositions,
         Self::RtTriangles,
+        Self::RtPrepEntry,
     ];
 
     pub(crate) const fn export_name(self) -> &'static str {
@@ -88,6 +98,7 @@ impl NodeKind {
             Self::RtDecode => "RtDecodeNode",
             Self::RtPositions => "RtPositionsNode",
             Self::RtTriangles => "RtTrianglesNode",
+            Self::RtPrepEntry => "RtPrepEntryNode",
         }
     }
 
@@ -97,6 +108,7 @@ impl NodeKind {
             Self::IndirectClampSplit => size_of::<IndirectClampRecord>() as u32,
             Self::CullMeshBridge => size_of::<CullMeshRecord>() as u32,
             Self::RtDecode | Self::RtPositions | Self::RtTriangles => size_of::<RtBatchRecord>() as u32,
+            Self::RtPrepEntry => size_of::<RtPrepEntryRecord>() as u32,
         }
     }
 }
@@ -121,6 +133,12 @@ impl QueueLane {
     }
 }
 
+/// Flag bits on [`MdeiGatherRecord::flags`].
+/// When set, `MdeiGatherNode` group 0 reads a 12-dword [`IndirectClampRecord`]
+/// from `g_src1` at `clamp_record_off_dw * 4` and emits it to `IndirectClampSplitNode`.
+#[allow(dead_code)]
+pub(crate) const MDEI_FLAG_CHAIN_CLAMP: u32 = 1 << 0;
+
 /// Input record for `MdeiGatherNode` (32 bytes, `SV_DispatchGrid` at offset 0).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -129,7 +147,20 @@ pub(crate) struct MdeiGatherRecord {
     pub job_count: u32,
     pub jobs_offset_dw: u32,
     pub flags: u32,
-    pub _pad: [u32; 2],
+    pub clamp_record_off_dw: u32,
+    pub _pad: u32,
+}
+
+impl MdeiGatherRecord {
+    /// Attaches a chained `IndirectClampSplitNode` record stored at
+    /// `clamp_record_off_dw` inside the `g_src1` upload buffer.
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) const fn with_chained_clamp(mut self, clamp_record_off_dw: u32) -> Self {
+        self.flags |= MDEI_FLAG_CHAIN_CLAMP;
+        self.clamp_record_off_dw = clamp_record_off_dw;
+        self
+    }
 }
 
 const _: () = {
@@ -137,6 +168,9 @@ const _: () = {
     assert!(std::mem::offset_of!(MdeiGatherRecord, dispatch_grid) == 0);
     assert!(std::mem::offset_of!(MdeiGatherRecord, job_count) == 12);
     assert!(std::mem::offset_of!(MdeiGatherRecord, jobs_offset_dw) == 16);
+    assert!(std::mem::offset_of!(MdeiGatherRecord, flags) == 20);
+    assert!(std::mem::offset_of!(MdeiGatherRecord, clamp_record_off_dw) == 24);
+    assert!(std::mem::offset_of!(MdeiGatherRecord, _pad) == 28);
 };
 
 /// Input record for `IndirectClampSplitNode` (48 bytes, `SV_DispatchGrid` at offset 0).
@@ -169,6 +203,63 @@ const _: () = {
     assert!(std::mem::offset_of!(IndirectClampRecord, max_1d_dispatch_x) == 44);
 };
 
+impl IndirectClampRecord {
+    /// Builds a validated [`IndirectClampRecord`], clamping both 1D limits to at
+    /// least `crate::indirect::PART` (65,535).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) const fn new(
+        kind: u32,
+        stride: u32,
+        records: u32,
+        args_offset: u32,
+        has_count: u32,
+        count_offset: u32,
+        max_mesh_1d: u32,
+        max_1d_dispatch_x: u32,
+    ) -> Self {
+        let part = crate::indirect::PART;
+        let groups_x = records.div_ceil(64);
+        Self {
+            dispatch_grid: [if groups_x == 0 { 1 } else { groups_x }, 1, 1],
+            kind,
+            stride,
+            records,
+            args_offset,
+            has_count,
+            count_offset,
+            max_mesh_1d: if max_mesh_1d < part { part } else { max_mesh_1d },
+            budget_limit: 1u32 << 29,
+            max_1d_dispatch_x: if max_1d_dispatch_x < part {
+                part
+            } else {
+                max_1d_dispatch_x
+            },
+        }
+    }
+
+    /// Packs this record into 12 dwords matching `MdeiGatherNode`'s `Load4`
+    /// unpacking when chaining into `IndirectClampSplitNode`.
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) const fn to_dwords(self) -> [u32; 12] {
+        [
+            self.dispatch_grid[0],
+            self.dispatch_grid[1],
+            self.dispatch_grid[2],
+            self.kind,
+            self.stride,
+            self.records,
+            self.args_offset,
+            self.has_count,
+            self.count_offset,
+            self.max_mesh_1d,
+            self.budget_limit,
+            self.max_1d_dispatch_x,
+        ]
+    }
+}
+
 /// Input record for `CullMeshBridgeNode` (32 bytes, `SV_DispatchGrid` at offset 0).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -191,6 +282,21 @@ const _: () = {
 pub(crate) const CULL_FLAG_READ_GPU_COUNT: u32 = 1 << 0;
 pub(crate) const CULL_FLAG_MESH_NODE_HANDOFF: u32 = 1 << 1;
 
+/// Flag bits on [`RtBatchRecord::flags`].
+/// When set on a single-group `RtDecodeNode` or `RtPositionsNode` dispatch,
+/// group 0 executes `Barrier(UAV_MEMORY, DEVICE_SCOPE | GROUP_SYNC)` and emits
+/// a chained 32-byte `RtBatchRecord` read from `g_src0` at `chain_offset_bytes`
+/// to `RtTrianglesNode` (caller must guarantee `g_src1..g_src3` are readable and
+/// do not alias `g_dst0`).
+#[allow(dead_code)]
+pub(crate) const RT_BATCH_FLAG_CHAIN_TRIANGLES: u32 = 1 << 0;
+
+/// Flag bits on [`RtPrepEntryRecord::flags`].
+pub(crate) const RT_PREP_FLAG_DECODE: u32 = 1 << 0;
+pub(crate) const RT_PREP_FLAG_POSITIONS: u32 = 1 << 1;
+#[allow(dead_code)]
+pub(crate) const RT_PREP_FLAG_TRIANGLES: u32 = 1 << 2;
+
 /// Input record for `RtDecodeNode`, `RtPositionsNode`, and `RtTrianglesNode`
 /// (32 bytes, `SV_DispatchGrid` at offset 0).
 #[repr(C)]
@@ -201,13 +307,109 @@ pub(crate) struct RtBatchRecord {
     pub item_offset_bytes: u32,
     pub kind: u32,
     pub flags: u32,
-    pub _pad: u32,
+    pub chain_offset_bytes: u32,
 }
 
 const _: () = {
     assert!(size_of::<RtBatchRecord>() == 32);
     assert!(std::mem::offset_of!(RtBatchRecord, dispatch_grid) == 0);
     assert!(std::mem::offset_of!(RtBatchRecord, item_count) == 12);
+    assert!(std::mem::offset_of!(RtBatchRecord, item_offset_bytes) == 16);
+    assert!(std::mem::offset_of!(RtBatchRecord, kind) == 20);
+    assert!(std::mem::offset_of!(RtBatchRecord, flags) == 24);
+    assert!(std::mem::offset_of!(RtBatchRecord, chain_offset_bytes) == 28);
+};
+
+/// Plain (non-semantic) 32-byte RT stage descriptor embedded inside
+/// [`RtPrepEntryRecord`] and forwarded to `RtDecodeNode`, `RtPositionsNode`, or
+/// `RtTrianglesNode` via `NodeOutput<RtBatchRecord>`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RtStageDesc {
+    pub dispatch_grid: [u32; 3],
+    pub item_count: u32,
+    pub item_offset_bytes: u32,
+    pub kind: u32,
+    pub flags: u32,
+    pub chain_offset_bytes: u32,
+}
+
+impl RtStageDesc {
+    #[inline]
+    pub(crate) const fn from_io(batch: RtIoDispatch, kind: u32) -> Self {
+        let groups = if batch.total_groups == 0 {
+            1
+        } else {
+            batch.total_groups
+        };
+        Self {
+            dispatch_grid: [groups, 1, 1],
+            item_count: batch.item_count,
+            item_offset_bytes: batch.item_offset_bytes,
+            kind,
+            flags: 0,
+            chain_offset_bytes: 0,
+        }
+    }
+}
+
+const _: () = {
+    assert!(size_of::<RtStageDesc>() == 32);
+    assert!(std::mem::offset_of!(RtStageDesc, dispatch_grid) == 0);
+    assert!(std::mem::offset_of!(RtStageDesc, item_count) == 12);
+    assert!(std::mem::offset_of!(RtStageDesc, item_offset_bytes) == 16);
+    assert!(std::mem::offset_of!(RtStageDesc, kind) == 20);
+    assert!(std::mem::offset_of!(RtStageDesc, flags) == 24);
+    assert!(std::mem::offset_of!(RtStageDesc, chain_offset_bytes) == 28);
+};
+
+/// Input record for `RtPrepEntryNode` (112 bytes, thread-launch fan-out).
+/// All-zero default executes as a zero-memory no-op for backing-slot priming.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RtPrepEntryRecord {
+    pub flags: u32,
+    pub _pad: [u32; 3],
+    pub decode: RtStageDesc,
+    pub positions: RtStageDesc,
+    pub triangles: RtStageDesc,
+}
+
+impl RtPrepEntryRecord {
+    /// Builds a fan-out record spawning `RtDecodeNode` and `RtPositionsNode`
+    /// together from a matched `(items_va, src_base, dst_base)` pair.
+    #[inline]
+    pub(crate) const fn for_io_pair(decode: RtIoDispatch, positions: RtIoDispatch) -> Self {
+        let mut flags = 0u32;
+        if decode.item_count > 0 {
+            flags |= RT_PREP_FLAG_DECODE;
+        }
+        if positions.item_count > 0 {
+            flags |= RT_PREP_FLAG_POSITIONS;
+        }
+        Self {
+            flags,
+            _pad: [0; 3],
+            decode: RtStageDesc::from_io(decode, 0),
+            positions: RtStageDesc::from_io(positions, 1),
+            triangles: RtStageDesc {
+                dispatch_grid: [0; 3],
+                item_count: 0,
+                item_offset_bytes: 0,
+                kind: 2,
+                flags: 0,
+                chain_offset_bytes: 0,
+            },
+        }
+    }
+}
+
+const _: () = {
+    assert!(size_of::<RtPrepEntryRecord>() == 112);
+    assert!(std::mem::offset_of!(RtPrepEntryRecord, flags) == 0);
+    assert!(std::mem::offset_of!(RtPrepEntryRecord, decode) == 16);
+    assert!(std::mem::offset_of!(RtPrepEntryRecord, positions) == 48);
+    assert!(std::mem::offset_of!(RtPrepEntryRecord, triangles) == 80);
 };
 
 /// Descriptor for an Agility 1.620+ Work Graphs Tier 1.1 (`>= 11`) GenericProgram
@@ -217,6 +419,27 @@ pub(crate) struct MeshNodeSpec {
     pub program_name: String,
     pub mesh_export: String,
     pub pixel_export: Option<String>,
+}
+
+impl MeshNodeSpec {
+    /// Returns `true` iff `program_name` and `mesh_export` are non-empty and
+    /// any optional `pixel_export` is also non-empty.
+    #[inline]
+    pub(crate) fn is_valid(&self) -> bool {
+        !self.program_name.is_empty()
+            && !self.mesh_export.is_empty()
+            && self.pixel_export.as_deref().is_none_or(|p| !p.is_empty())
+    }
+
+    /// Returns the ordered DXIL shader export names attached to this `GENERIC_PROGRAM`.
+    pub(crate) fn export_names(&self) -> Vec<&str> {
+        let mut out = Vec::with_capacity(1 + usize::from(self.pixel_export.is_some()));
+        out.push(self.mesh_export.as_str());
+        if let Some(ref ps) = self.pixel_export {
+            out.push(ps.as_str());
+        }
+        out
+    }
 }
 
 /// Offline-verifiable descriptor blueprint for assembling the executable
@@ -243,30 +466,43 @@ impl StateObjectBlueprint {
         }
     }
 
-    /// Attaches a Tier 1.1 Mesh Node (`D3D12_GENERIC_PROGRAM_DESC`) only when the
-    /// target device reports `WorkGraphsTier >= 11` (`WORK_GRAPHS_TIER_1_1`).
+    /// Attaches a validated Tier 1.1 Mesh Node (`D3D12_GENERIC_PROGRAM_DESC`)
+    /// only when the target device reports `WorkGraphsTier >= 11`
+    /// (`WORK_GRAPHS_TIER_1_1`). Invalid specs and Tier 1.0 devices fail closed.
     #[allow(dead_code)]
     pub(crate) fn with_mesh_node(mut self, spec: MeshNodeSpec) -> Self {
-        if mesh_nodes_supported(self.work_graphs_tier) {
+        if mesh_nodes_supported(self.work_graphs_tier) && spec.is_valid() {
             self.mesh_nodes.push(spec);
         }
         self
     }
 
-    /// Number of `D3D12_STATE_SUBOBJECT` records emitted by [`build_subobject_types`].
+    /// Valid Tier 1.1 mesh nodes eligible for emission. Always empty when
+    /// `work_graphs_tier < WORK_GRAPHS_TIER_1_1` (even if `mesh_nodes` was
+    /// populated directly), guaranteeing Tier 1.0 devices never receive
+    /// `D3D12_STATE_SUBOBJECT_TYPE_GENERIC_PROGRAM`.
+    pub(crate) fn effective_mesh_nodes(&self) -> Vec<&MeshNodeSpec> {
+        if !mesh_nodes_supported(self.work_graphs_tier) {
+            return Vec::new();
+        }
+        self.mesh_nodes.iter().filter(|s| s.is_valid()).collect()
+    }
+
+    /// Number of `D3D12_STATE_SUBOBJECT` records emitted by [`Self::subobject_types`].
     #[allow(dead_code)]
     pub(crate) fn subobject_count(&self) -> usize {
-        // DXIL_LIBRARY + GLOBAL_ROOT_SIGNATURE + WORK_GRAPH + N * GENERIC_PROGRAM
-        3 + self.mesh_nodes.len()
+        // DXIL_LIBRARY + GLOBAL_ROOT_SIGNATURE + N * GENERIC_PROGRAM + WORK_GRAPH
+        3 + self.effective_mesh_nodes().len()
     }
 
     /// Ordered `D3D12_STATE_SUBOBJECT_TYPE` sequence matching the live creation path.
     #[allow(dead_code)]
     pub(crate) fn subobject_types(&self) -> Vec<D3D12_STATE_SUBOBJECT_TYPE> {
-        let mut out = Vec::with_capacity(self.subobject_count());
+        let mesh_count = self.effective_mesh_nodes().len();
+        let mut out = Vec::with_capacity(3 + mesh_count);
         out.push(D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY);
         out.push(D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE);
-        for _ in &self.mesh_nodes {
+        for _ in 0..mesh_count {
             out.push(D3D12_STATE_SUBOBJECT_TYPE_GENERIC_PROGRAM);
         }
         out.push(D3D12_STATE_SUBOBJECT_TYPE_WORK_GRAPH);
@@ -684,9 +920,9 @@ static READY_FLAG: AtomicBool = AtomicBool::new(false);
 static RUNTIME: OnceLock<Option<WorkGraphRuntime>> = OnceLock::new();
 
 /// Lock-free telemetry counters indexed by `NodeKind as usize`.
-static WG_DISPATCHES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-static WG_RECORDS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-static WG_FALLBACKS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static WG_DISPATCHES: [AtomicU64; NODE_COUNT] = [const { AtomicU64::new(0) }; NODE_COUNT];
+static WG_RECORDS: [AtomicU64; NODE_COUNT] = [const { AtomicU64::new(0) }; NODE_COUNT];
+static WG_FALLBACKS: [AtomicU64; NODE_COUNT] = [const { AtomicU64::new(0) }; NODE_COUNT];
 
 /// Ultra-fast 1-load hot-path gate: `false` on all GPUs where Work Graphs are
 /// disabled or not initialized (zero `OnceLock`/mutex overhead on hot paths).
@@ -731,19 +967,23 @@ pub(crate) fn log_line(frames: f64) {
     if total_d == 0 {
         return;
     }
-    let d: [f64; 6] = std::array::from_fn(|i| WG_DISPATCHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
-    let r: [f64; 6] = std::array::from_fn(|i| WG_RECORDS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let d: [f64; NODE_COUNT] = std::array::from_fn(|i| WG_DISPATCHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let r: [f64; NODE_COUNT] = std::array::from_fn(|i| WG_RECORDS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::debug!(
-        "work graphs per frame: mdei {:.1} ({:.1} rec), clamp {:.1} ({:.1} rec), cull-mesh {:.1} ({:.1} rec), rt-dec {:.1}, rt-pos {:.1}, rt-tri {:.1}",
-        d[0],
-        r[0],
-        d[1],
-        r[1],
-        d[2],
-        r[2],
-        d[3],
-        d[4],
-        d[5],
+        "work graphs per frame: mdei {:.1} ({:.1} rec), clamp {:.1} ({:.1} rec), cull-mesh {:.1} ({:.1} rec), rt-prep {:.1}, rt-dec {:.1} ({:.1} items), rt-pos {:.1} ({:.1} items), rt-tri {:.1} ({:.1} items)",
+        d[NodeKind::MdeiGather as usize],
+        r[NodeKind::MdeiGather as usize],
+        d[NodeKind::IndirectClampSplit as usize],
+        r[NodeKind::IndirectClampSplit as usize],
+        d[NodeKind::CullMeshBridge as usize],
+        r[NodeKind::CullMeshBridge as usize],
+        d[NodeKind::RtPrepEntry as usize],
+        d[NodeKind::RtDecode as usize],
+        r[NodeKind::RtDecode as usize],
+        d[NodeKind::RtPositions as usize],
+        r[NodeKind::RtPositions as usize],
+        d[NodeKind::RtTriangles as usize],
+        r[NodeKind::RtTriangles as usize],
     );
 }
 
@@ -899,7 +1139,110 @@ fn build_runtime(
     dxil: &[u8],
     tier: i32,
 ) -> windows::core::Result<WorkGraphRuntime> {
-    let blueprint = StateObjectBlueprint::unified(tier);
+    build_runtime_with_blueprint(device, device5, dxil, &StateObjectBlueprint::unified(tier))
+}
+
+fn create_work_graph_state_object(
+    device5: &ID3D12Device5,
+    root_sig: &ID3D12RootSignature,
+    dxil: &[u8],
+    program_name_w: &[u16],
+    ep_ids: &[D3D12_NODE_ID],
+    include_all_nodes: bool,
+    mesh_nodes: &[&MeshNodeSpec],
+) -> windows::core::Result<ID3D12StateObject> {
+    struct GenericProgramBacking {
+        program_name_w: Vec<u16>,
+        _export_names_w: Vec<Vec<u16>>,
+        export_ptrs: Vec<PCWSTR>,
+    }
+
+    let dxil_desc = D3D12_DXIL_LIBRARY_DESC {
+        DXILLibrary: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: dxil.as_ptr().cast(),
+            BytecodeLength: dxil.len(),
+        },
+        NumExports: 0,
+        pExports: std::ptr::null(),
+    };
+    let global_rs_desc = D3D12_GLOBAL_ROOT_SIGNATURE {
+        pGlobalRootSignature: std::mem::ManuallyDrop::new(Some(root_sig.clone())),
+    };
+    let generic_backings: Vec<GenericProgramBacking> = mesh_nodes
+        .iter()
+        .map(|spec| {
+            let export_names_w: Vec<Vec<u16>> = spec.export_names().into_iter().map(to_wide_nul).collect();
+            let export_ptrs: Vec<PCWSTR> = export_names_w.iter().map(|w| PCWSTR(w.as_ptr())).collect();
+            GenericProgramBacking {
+                program_name_w: to_wide_nul(&spec.program_name),
+                _export_names_w: export_names_w,
+                export_ptrs,
+            }
+        })
+        .collect();
+    let generic_descs: Vec<D3D12_GENERIC_PROGRAM_DESC> = generic_backings
+        .iter()
+        .map(|b| D3D12_GENERIC_PROGRAM_DESC {
+            ProgramName: PCWSTR(b.program_name_w.as_ptr()),
+            NumExports: b.export_ptrs.len() as u32,
+            pExports: b.export_ptrs.as_ptr(),
+            NumSubobjects: 0,
+            ppSubobjects: std::ptr::null(),
+        })
+        .collect();
+    let wg_desc = D3D12_WORK_GRAPH_DESC {
+        ProgramName: PCWSTR(program_name_w.as_ptr()),
+        Flags: if include_all_nodes {
+            D3D12_WORK_GRAPH_FLAG_INCLUDE_ALL_AVAILABLE_NODES
+        } else {
+            D3D12_WORK_GRAPH_FLAG_NONE
+        },
+        NumEntrypoints: ep_ids.len() as u32,
+        pEntrypoints: ep_ids.as_ptr(),
+        NumExplicitlyDefinedNodes: 0,
+        pExplicitlyDefinedNodes: std::ptr::null(),
+    };
+
+    let mut subobjects = Vec::with_capacity(3 + generic_descs.len());
+    subobjects.push(D3D12_STATE_SUBOBJECT {
+        Type: D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY,
+        pDesc: (&raw const dxil_desc).cast(),
+    });
+    subobjects.push(D3D12_STATE_SUBOBJECT {
+        Type: D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE,
+        pDesc: (&raw const global_rs_desc).cast(),
+    });
+    for desc in &generic_descs {
+        subobjects.push(D3D12_STATE_SUBOBJECT {
+            Type: D3D12_STATE_SUBOBJECT_TYPE_GENERIC_PROGRAM,
+            pDesc: (desc as *const D3D12_GENERIC_PROGRAM_DESC).cast(),
+        });
+    }
+    subobjects.push(D3D12_STATE_SUBOBJECT {
+        Type: D3D12_STATE_SUBOBJECT_TYPE_WORK_GRAPH,
+        pDesc: (&raw const wg_desc).cast(),
+    });
+    let so_desc = D3D12_STATE_OBJECT_DESC {
+        Type: D3D12_STATE_OBJECT_TYPE_EXECUTABLE,
+        NumSubobjects: subobjects.len() as u32,
+        pSubobjects: subobjects.as_ptr(),
+    };
+
+    // SAFETY: all descriptor pointers and backing UTF-16 buffers stay live across `CreateStateObject`.
+    let state_object: windows::core::Result<ID3D12StateObject> = unsafe { device5.CreateStateObject(&so_desc) };
+    let mut global_rs_desc = global_rs_desc;
+    // SAFETY: drops the cloned `ID3D12RootSignature` reference created above.
+    unsafe { std::mem::ManuallyDrop::drop(&mut global_rs_desc.pGlobalRootSignature) };
+    state_object
+}
+
+fn build_runtime_with_blueprint(
+    device: &ID3D12Device,
+    device5: &ID3D12Device5,
+    dxil: &[u8],
+    blueprint: &StateObjectBlueprint,
+) -> windows::core::Result<WorkGraphRuntime> {
+    let tier = blueprint.work_graphs_tier;
     let root_sig = create_global_root_signature(device)?;
     let program_name_w = to_wide_nul(&blueprint.program_name);
     let ep_names_w: Vec<Vec<u16>> = blueprint
@@ -915,57 +1258,49 @@ fn build_runtime(
         })
         .collect();
 
-    let dxil_desc = D3D12_DXIL_LIBRARY_DESC {
-        DXILLibrary: D3D12_SHADER_BYTECODE {
-            pShaderBytecode: dxil.as_ptr().cast(),
-            BytecodeLength: dxil.len(),
-        },
-        NumExports: 0,
-        pExports: std::ptr::null(),
+    // Never emit `GENERIC_PROGRAM` subobjects when `tier < WORK_GRAPHS_TIER_1_1`.
+    let effective_mesh = blueprint.effective_mesh_nodes();
+    let (state_object, attached_mesh_nodes) = if !effective_mesh.is_empty() {
+        match create_work_graph_state_object(
+            device5,
+            &root_sig,
+            dxil,
+            &program_name_w,
+            &ep_ids,
+            blueprint.include_all_nodes,
+            &effective_mesh,
+        ) {
+            Ok(so) => (so, effective_mesh.len()),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    mesh_nodes = effective_mesh.len(),
+                    "work graphs: Tier 1.1 GENERIC_PROGRAM state object failed; falling back to Tier 1.0 graph"
+                );
+                let so = create_work_graph_state_object(
+                    device5,
+                    &root_sig,
+                    dxil,
+                    &program_name_w,
+                    &ep_ids,
+                    blueprint.include_all_nodes,
+                    &[],
+                )?;
+                (so, 0)
+            }
+        }
+    } else {
+        let so = create_work_graph_state_object(
+            device5,
+            &root_sig,
+            dxil,
+            &program_name_w,
+            &ep_ids,
+            blueprint.include_all_nodes,
+            &[],
+        )?;
+        (so, 0)
     };
-    let global_rs_desc = D3D12_GLOBAL_ROOT_SIGNATURE {
-        pGlobalRootSignature: std::mem::ManuallyDrop::new(Some(root_sig.clone())),
-    };
-    let wg_desc = D3D12_WORK_GRAPH_DESC {
-        ProgramName: PCWSTR(program_name_w.as_ptr()),
-        Flags: if blueprint.include_all_nodes {
-            D3D12_WORK_GRAPH_FLAG_INCLUDE_ALL_AVAILABLE_NODES
-        } else {
-            D3D12_WORK_GRAPH_FLAG_NONE
-        },
-        NumEntrypoints: ep_ids.len() as u32,
-        pEntrypoints: ep_ids.as_ptr(),
-        NumExplicitlyDefinedNodes: 0,
-        pExplicitlyDefinedNodes: std::ptr::null(),
-    };
-
-    let subobjects = [
-        D3D12_STATE_SUBOBJECT {
-            Type: D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY,
-            pDesc: (&raw const dxil_desc).cast(),
-        },
-        D3D12_STATE_SUBOBJECT {
-            Type: D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE,
-            pDesc: (&raw const global_rs_desc).cast(),
-        },
-        D3D12_STATE_SUBOBJECT {
-            Type: D3D12_STATE_SUBOBJECT_TYPE_WORK_GRAPH,
-            pDesc: (&raw const wg_desc).cast(),
-        },
-    ];
-    let so_desc = D3D12_STATE_OBJECT_DESC {
-        Type: D3D12_STATE_OBJECT_TYPE_EXECUTABLE,
-        NumSubobjects: subobjects.len() as u32,
-        pSubobjects: subobjects.as_ptr(),
-    };
-
-    // SAFETY: all descriptor pointers inside `subobjects` stay live across `CreateStateObject`.
-    let state_object: windows::core::Result<ID3D12StateObject> = unsafe { device5.CreateStateObject(&so_desc) };
-    // Always release the cloned root signature COM reference held in ManuallyDrop.
-    let mut global_rs_desc = global_rs_desc;
-    // SAFETY: drops the cloned `ID3D12RootSignature` reference created above.
-    unsafe { std::mem::ManuallyDrop::drop(&mut global_rs_desc.pGlobalRootSignature) };
-    let state_object = state_object?;
 
     let props1: ID3D12StateObjectProperties1 = state_object.cast()?;
     let wg_props: ID3D12WorkGraphProperties = state_object.cast()?;
@@ -1010,34 +1345,58 @@ fn build_runtime(
     let backing_gfx = BackingSlot::allocate(device, backing_bytes)?;
     let backing_cmp = BackingSlot::allocate(device, backing_bytes)?;
     if backing_bytes > 0 {
-        let init_ep = entrypoints[NodeKind::MdeiGather as usize];
-        if !init_ep.valid {
+        let prep_ep = entrypoints[NodeKind::RtPrepEntry as usize];
+        let mdei_ep = entrypoints[NodeKind::MdeiGather as usize];
+        if prep_ep.valid {
+            let noop = RtPrepEntryRecord::default();
+            prime_backing_slot(
+                device,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &state_object,
+                &root_sig,
+                program_id,
+                prep_ep.index,
+                &noop,
+                &backing_gfx,
+            )?;
+            prime_backing_slot(
+                device,
+                crate::queues::compute_type(),
+                &state_object,
+                &root_sig,
+                program_id,
+                prep_ep.index,
+                &noop,
+                &backing_cmp,
+            )?;
+        } else if mdei_ep.valid {
+            let noop = MdeiGatherRecord {
+                dispatch_grid: [1, 1, 1],
+                ..MdeiGatherRecord::default()
+            };
+            prime_backing_slot(
+                device,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &state_object,
+                &root_sig,
+                program_id,
+                mdei_ep.index,
+                &noop,
+                &backing_gfx,
+            )?;
+            prime_backing_slot(
+                device,
+                crate::queues::compute_type(),
+                &state_object,
+                &root_sig,
+                program_id,
+                mdei_ep.index,
+                &noop,
+                &backing_cmp,
+            )?;
+        } else {
             return Err(windows::core::Error::from(E_FAIL));
         }
-        let noop = MdeiGatherRecord {
-            dispatch_grid: [1, 1, 1],
-            ..MdeiGatherRecord::default()
-        };
-        prime_backing_slot(
-            device,
-            D3D12_COMMAND_LIST_TYPE_DIRECT,
-            &state_object,
-            &root_sig,
-            program_id,
-            init_ep.index,
-            &noop,
-            &backing_gfx,
-        )?;
-        prime_backing_slot(
-            device,
-            crate::queues::compute_type(),
-            &state_object,
-            &root_sig,
-            program_id,
-            init_ep.index,
-            &noop,
-            &backing_cmp,
-        )?;
     }
 
     Ok(WorkGraphRuntime {
@@ -1046,7 +1405,7 @@ fn build_runtime(
         program_id,
         entrypoints,
         backing: [backing_gfx, backing_cmp],
-        mesh_nodes_ready: mesh_nodes_supported(tier),
+        mesh_nodes_ready: mesh_nodes_supported(tier) && attached_mesh_nodes > 0,
     })
 }
 
@@ -1160,7 +1519,8 @@ pub(crate) fn dispatch_mdei_gather(
                 job_count: b.job_count,
                 jobs_offset_dw: b.jobs_offset_dw,
                 flags: 0,
-                _pad: [0; 2],
+                clamp_record_off_dw: 0,
+                _pad: 0,
             };
             chunk_len += 1;
             if chunk_len == MAX_INLINE_RECORDS {
@@ -1207,8 +1567,7 @@ pub(crate) fn dispatch_indirect_clamp(
         return false;
     };
     let max_mesh_1d = crate::hostcaps::max_1d_dispatch_mesh_size().max(crate::indirect::PART);
-    let rec = IndirectClampRecord {
-        dispatch_grid: [groups_x, 1, 1],
+    let rec = IndirectClampRecord::new(
         kind,
         stride,
         records,
@@ -1216,9 +1575,8 @@ pub(crate) fn dispatch_indirect_clamp(
         has_count,
         count_offset,
         max_mesh_1d,
-        budget_limit: 1u32 << 29,
-        max_1d_dispatch_x: max_1d_dispatch_x.max(crate::indirect::PART),
-    };
+        max_1d_dispatch_x,
+    );
     let lane = QueueLane::from_compute(list.is_compute_list());
     // SAFETY: open list, immortal `rt`, live caller buffers kept on `list`.
     unsafe {
@@ -1376,17 +1734,23 @@ pub(crate) fn dispatch_rt_decode_and_positions(
             }
         };
 
-        // Co-launch matching `(items_va, src_base, dst_base)` decode+positions pairs in one multi-node call.
+        // Co-launch matching `(items_va, src_base, dst_base)` decode+positions pairs via
+        // `RtPrepEntryNode`'s `NodeOutput<RtBatchRecord>` edges (falling back to
+        // `MULTI_NODE_CPU_INPUT` if `RtPrepEntry` is unavailable).
+        let ep_prep = rt.entrypoint(NodeKind::RtPrepEntry);
         let mut pos_done = vec![false; pos_batches.len()];
         if let Some(ep_d) = ep_decode {
             for d in decode_batches {
+                if d.item_count == 0 {
+                    continue;
+                }
                 let d_rec = RtBatchRecord {
                     dispatch_grid: [d.total_groups.max(1), 1, 1],
                     item_count: d.item_count,
                     item_offset_bytes: d.item_offset_bytes,
                     kind: 0,
                     flags: 0,
-                    _pad: 0,
+                    chain_offset_bytes: 0,
                 };
                 if let Some(ep_p) = ep_pos
                     && let Some((pi, p)) = pos_batches
@@ -1394,40 +1758,49 @@ pub(crate) fn dispatch_rt_decode_and_positions(
                         .enumerate()
                         .find(|(idx, p)| {
                             !pos_done[*idx]
+                                && p.item_count > 0
                                 && p.items_va == d.items_va
                                 && p.src_base == d.src_base
                                 && p.dst_base == d.dst_base
                         })
                 {
                     pos_done[pi] = true;
-                    let p_rec = RtBatchRecord {
-                        dispatch_grid: [p.total_groups.max(1), 1, 1],
-                        item_count: p.item_count,
-                        item_offset_bytes: p.item_offset_bytes,
-                        kind: 1,
-                        flags: 0,
-                        _pad: 0,
-                    };
                     bind_io(d.items_va, d.src_base, d.dst_base);
-                    let multi = [
-                        D3D12_NODE_CPU_INPUT {
-                            EntrypointIndex: ep_d,
-                            NumRecords: 1,
-                            pRecords: (&raw const d_rec).cast(),
-                            RecordStrideInBytes: size_of::<RtBatchRecord>() as u64,
-                        },
-                        D3D12_NODE_CPU_INPUT {
-                            EntrypointIndex: ep_p,
-                            NumRecords: 1,
-                            pRecords: (&raw const p_rec).cast(),
-                            RecordStrideInBytes: size_of::<RtBatchRecord>() as u64,
-                        },
-                    ];
-                    let desc = build_multi_node_dispatch(&multi);
-                    list10.DispatchGraph(&desc);
-                    WG_DISPATCHES[NodeKind::RtDecode as usize].fetch_add(1, Ordering::Relaxed);
+                    if let Some(prep_idx) = ep_prep {
+                        let prep = RtPrepEntryRecord::for_io_pair(*d, *p);
+                        let desc = build_single_node_dispatch(prep_idx, std::slice::from_ref(&prep));
+                        list10.DispatchGraph(&desc);
+                        WG_DISPATCHES[NodeKind::RtPrepEntry as usize].fetch_add(1, Ordering::Relaxed);
+                        WG_RECORDS[NodeKind::RtPrepEntry as usize].fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        let p_rec = RtBatchRecord {
+                            dispatch_grid: [p.total_groups.max(1), 1, 1],
+                            item_count: p.item_count,
+                            item_offset_bytes: p.item_offset_bytes,
+                            kind: 1,
+                            flags: 0,
+                            chain_offset_bytes: 0,
+                        };
+                        let multi = [
+                            D3D12_NODE_CPU_INPUT {
+                                EntrypointIndex: ep_d,
+                                NumRecords: 1,
+                                pRecords: (&raw const d_rec).cast(),
+                                RecordStrideInBytes: size_of::<RtBatchRecord>() as u64,
+                            },
+                            D3D12_NODE_CPU_INPUT {
+                                EntrypointIndex: ep_p,
+                                NumRecords: 1,
+                                pRecords: (&raw const p_rec).cast(),
+                                RecordStrideInBytes: size_of::<RtBatchRecord>() as u64,
+                            },
+                        ];
+                        let desc = build_multi_node_dispatch(&multi);
+                        list10.DispatchGraph(&desc);
+                        WG_DISPATCHES[NodeKind::RtDecode as usize].fetch_add(1, Ordering::Relaxed);
+                        WG_DISPATCHES[NodeKind::RtPositions as usize].fetch_add(1, Ordering::Relaxed);
+                    }
                     WG_RECORDS[NodeKind::RtDecode as usize].fetch_add(u64::from(d.item_count), Ordering::Relaxed);
-                    WG_DISPATCHES[NodeKind::RtPositions as usize].fetch_add(1, Ordering::Relaxed);
                     WG_RECORDS[NodeKind::RtPositions as usize].fetch_add(u64::from(p.item_count), Ordering::Relaxed);
                 } else {
                     bind_io(d.items_va, d.src_base, d.dst_base);
@@ -1440,7 +1813,7 @@ pub(crate) fn dispatch_rt_decode_and_positions(
         }
         if let Some(ep_p) = ep_pos {
             for (pi, p) in pos_batches.iter().enumerate() {
-                if pos_done[pi] {
+                if pos_done[pi] || p.item_count == 0 {
                     continue;
                 }
                 let p_rec = RtBatchRecord {
@@ -1449,7 +1822,7 @@ pub(crate) fn dispatch_rt_decode_and_positions(
                     item_offset_bytes: p.item_offset_bytes,
                     kind: 1,
                     flags: 0,
-                    _pad: 0,
+                    chain_offset_bytes: 0,
                 };
                 bind_io(p.items_va, p.src_base, p.dst_base);
                 let desc = build_single_node_dispatch(ep_p, std::slice::from_ref(&p_rec));
@@ -1523,7 +1896,7 @@ pub(crate) fn dispatch_rt_triangles(list: &HostList, batches: &[RtTrianglesDispa
                 item_offset_bytes: 0,
                 kind: 2,
                 flags: 0,
-                _pad: 0,
+                chain_offset_bytes: 0,
             };
             let desc = build_single_node_dispatch(ep_idx, std::slice::from_ref(&rec));
             list10.DispatchGraph(&desc);
@@ -1534,9 +1907,11 @@ pub(crate) fn dispatch_rt_triangles(list: &HostList, batches: &[RtTrianglesDispa
     true
 }
 
-/// SM 6.8 HLSL Work Graph 1.0 library defining all 6 broadcasting nodes.
-/// Compiled via `dxc.exe -T lib_6_8 -O3` when `LARP_WORK_GRAPHS` activates on a
-/// Tier 1.0+ GPU; never invoked on older GPUs.
+/// SM 6.8 HLSL Work Graph 1.0 library defining all 7 nodes (including
+/// `RtPrepEntryNode` and `NodeOutput` producer-consumer edges).
+/// Precompiled at build time into `OUT_DIR/workgraphs_dxil.rs` (when wired) or
+/// compiled via `dxc.exe -T lib_6_8 -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug`
+/// when `LARP_WORK_GRAPHS` activates on a Tier 1.0+ GPU; never invoked on older GPUs.
 pub(crate) const WORK_GRAPH_HLSL: &str = include_str!("workgraphs.hlsl");
 
 #[cfg(test)]
@@ -1603,9 +1978,22 @@ mod tests {
                 pixel_export: Some("PixelMain".into()),
             },
         );
-        // Tier 1.0 ignores Tier 1.1 Mesh Nodes gracefully.
+        // Tier 1.0 ignores Tier 1.1 Mesh Nodes gracefully (even if pushed directly).
         assert!(bp_1_0.mesh_nodes.is_empty());
         assert_eq!(bp_1_0.subobject_count(), 3);
+        let mut bp_1_0_direct = StateObjectBlueprint::unified(crate::hostcaps::WORK_GRAPHS_TIER_1_0);
+        bp_1_0_direct.mesh_nodes.push(MeshNodeSpec {
+            program_name: "Injected".into(),
+            mesh_export: "MeshMain".into(),
+            pixel_export: None,
+        });
+        assert!(bp_1_0_direct.effective_mesh_nodes().is_empty());
+        assert_eq!(bp_1_0_direct.subobject_count(), 3);
+        assert!(
+            !bp_1_0_direct
+                .subobject_types()
+                .contains(&D3D12_STATE_SUBOBJECT_TYPE_GENERIC_PROGRAM)
+        );
         assert_eq!(
             bp_1_0.subobject_types(),
             vec![
@@ -1614,16 +2002,31 @@ mod tests {
                 D3D12_STATE_SUBOBJECT_TYPE_WORK_GRAPH,
             ]
         );
-        assert_eq!(bp_1_0.entrypoints.len(), 6);
+        assert_eq!(bp_1_0.entrypoints.len(), NODE_COUNT);
 
-        let bp_1_1 = StateObjectBlueprint::unified(crate::hostcaps::WORK_GRAPHS_TIER_1_1).with_mesh_node(
-            MeshNodeSpec {
+        let bp_1_1 = StateObjectBlueprint::unified(crate::hostcaps::WORK_GRAPHS_TIER_1_1)
+            .with_mesh_node(MeshNodeSpec {
                 program_name: "CullMeshDraw".into(),
                 mesh_export: "MeshMain".into(),
                 pixel_export: Some("PixelMain".into()),
-            },
-        );
+            })
+            .with_mesh_node(MeshNodeSpec {
+                program_name: String::new(),
+                mesh_export: "MeshMain".into(),
+                pixel_export: None,
+            })
+            .with_mesh_node(MeshNodeSpec {
+                program_name: "EmptyMesh".into(),
+                mesh_export: String::new(),
+                pixel_export: None,
+            })
+            .with_mesh_node(MeshNodeSpec {
+                program_name: "EmptyPixel".into(),
+                mesh_export: "MeshMain".into(),
+                pixel_export: Some(String::new()),
+            });
         assert_eq!(bp_1_1.mesh_nodes.len(), 1);
+        assert_eq!(bp_1_1.effective_mesh_nodes().len(), 1);
         assert_eq!(bp_1_1.subobject_count(), 4);
         assert_eq!(
             bp_1_1.subobject_types(),
@@ -1658,14 +2061,16 @@ mod tests {
                 job_count: 200,
                 jobs_offset_dw: 16,
                 flags: 0,
-                _pad: [0; 2],
+                clamp_record_off_dw: 0,
+                _pad: 0,
             },
             MdeiGatherRecord {
                 dispatch_grid: [2, 1, 1],
                 job_count: 100,
                 jobs_offset_dw: 1016,
                 flags: 0,
-                _pad: [0; 2],
+                clamp_record_off_dw: 0,
+                _pad: 0,
             },
         ];
         let single = build_single_node_dispatch(0, &recs);
@@ -1682,7 +2087,7 @@ mod tests {
             item_offset_bytes: 0,
             kind: 0,
             flags: 0,
-            _pad: 0,
+            chain_offset_bytes: 0,
         };
         let rt_pos = RtBatchRecord {
             dispatch_grid: [12, 1, 1],
@@ -1690,7 +2095,7 @@ mod tests {
             item_offset_bytes: 0,
             kind: 1,
             flags: 0,
-            _pad: 0,
+            chain_offset_bytes: 0,
         };
         let inputs = [
             D3D12_NODE_CPU_INPUT {
@@ -1748,5 +2153,88 @@ mod tests {
         }
         assert_eq!(QueueLane::from_compute(false), QueueLane::Graphics);
         assert_eq!(QueueLane::from_compute(true), QueueLane::Compute);
+    }
+
+    #[test]
+    fn record_layouts_and_chained_helpers_match_dxil_abi() {
+        assert_eq!(precompiled_lib_dxil(), None);
+        assert_eq!(NodeKind::MdeiGather.expected_record_bytes(), 32);
+        assert_eq!(NodeKind::IndirectClampSplit.expected_record_bytes(), 48);
+        assert_eq!(NodeKind::CullMeshBridge.expected_record_bytes(), 32);
+        assert_eq!(NodeKind::RtDecode.expected_record_bytes(), 32);
+        assert_eq!(NodeKind::RtPositions.expected_record_bytes(), 32);
+        assert_eq!(NodeKind::RtTriangles.expected_record_bytes(), 32);
+        assert_eq!(NodeKind::RtPrepEntry.expected_record_bytes(), 112);
+
+        // `IndirectClampRecord` clamps both 1D limits up to `PART` and packs `max_1d_dispatch_x` at dword 11 (offset 44).
+        let clamp = IndirectClampRecord::new(2, 12, 130, 16, 1, 4, 128, 16_777_215);
+        assert_eq!(clamp.dispatch_grid, [3, 1, 1]);
+        assert_eq!(clamp.max_mesh_1d, crate::indirect::PART);
+        assert_eq!(clamp.max_1d_dispatch_x, 16_777_215);
+        let dw = clamp.to_dwords();
+        assert_eq!(dw[0], 3);
+        assert_eq!(dw[3], 2);
+        assert_eq!(dw[9], crate::indirect::PART);
+        assert_eq!(dw[10], 1u32 << 29);
+        assert_eq!(dw[11], 16_777_215);
+
+        let clamp_floor = IndirectClampRecord::new(2, 12, 0, 0, 0, 0, 1, 1);
+        assert_eq!(clamp_floor.dispatch_grid, [1, 1, 1]);
+        assert_eq!(clamp_floor.max_1d_dispatch_x, crate::indirect::PART);
+
+        // `MdeiGatherRecord::with_chained_clamp` sets flag + offset.
+        let mdei = MdeiGatherRecord {
+            dispatch_grid: [2, 1, 1],
+            job_count: 80,
+            jobs_offset_dw: 4,
+            ..MdeiGatherRecord::default()
+        }
+        .with_chained_clamp(512);
+        assert_eq!(mdei.flags, MDEI_FLAG_CHAIN_CLAMP);
+        assert_eq!(mdei.clamp_record_off_dw, 512);
+
+        // `RtPrepEntryRecord::for_io_pair` encodes both stages into the 112-byte fan-out record.
+        let dec = RtIoDispatch {
+            items_va: 0x1000,
+            item_offset_bytes: 0,
+            src_base: 0x2000,
+            dst_base: 0x3000,
+            item_count: 4,
+            total_groups: 9,
+        };
+        let pos = RtIoDispatch {
+            items_va: 0x1000,
+            item_offset_bytes: 128,
+            src_base: 0x2000,
+            dst_base: 0x3000,
+            item_count: 7,
+            total_groups: 15,
+        };
+        let prep = RtPrepEntryRecord::for_io_pair(dec, pos);
+        assert_eq!(prep.flags, RT_PREP_FLAG_DECODE | RT_PREP_FLAG_POSITIONS);
+        assert_eq!(prep.decode.dispatch_grid, [9, 1, 1]);
+        assert_eq!(prep.decode.item_count, 4);
+        assert_eq!(prep.positions.item_offset_bytes, 128);
+        assert_eq!(prep.positions.dispatch_grid, [15, 1, 1]);
+        assert_eq!(prep.positions.item_count, 7);
+        assert_eq!(prep.triangles.item_count, 0);
+
+        // Verify HLSL declares true `NodeOutput` producer-consumer edges and all 12 RT vertex formats.
+        for edge in [
+            r#"[NodeId("IndirectClampSplitNode")]"#,
+            r#"[NodeId("RtDecodeNode")]"#,
+            r#"[NodeId("RtPositionsNode")]"#,
+            r#"[NodeId("RtTrianglesNode")]"#,
+            "NodeOutput<IndirectClampRecord>",
+            "NodeOutput<RtBatchRecord>",
+            "Barrier(UAV_MEMORY, DEVICE_SCOPE | GROUP_SYNC)",
+            "max_1d_dispatch_x",
+        ] {
+            assert!(WORK_GRAPH_HLSL.contains(edge), "WORK_GRAPH_HLSL missing {edge}");
+        }
+        for fmt in [6u32, 10, 11, 13, 24, 28, 31, 34, 35, 37, 49, 51] {
+            let needle = format!("fmt == {fmt}u");
+            assert!(WORK_GRAPH_HLSL.contains(&needle), "WORK_GRAPH_HLSL missing {needle}");
+        }
     }
 }
