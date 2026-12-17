@@ -12,6 +12,7 @@
 //!   redundant 32-bit `DIV`s per deferred handle in the batch flush and adds
 //!   `spin_loop()` backoff.
 
+use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::atomic::{
     AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
@@ -218,7 +219,9 @@ unsafe fn release_gc_handle_immediate(mgr: *mut u8, handle: u32) {
         let lock_bitmap = (pool.add(0x28) as *const *const AtomicU32).read();
         let lock_word = &*lock_bitmap.add(word_idx);
         while (lock_word.fetch_or(bit_mask, Acquire) & bit_mask) != 0 {
-            core::hint::spin_loop();
+            while (lock_word.load(Relaxed) & bit_mask) != 0 {
+                core::hint::spin_loop();
+            }
         }
 
         let new_ref = entry.add(7).read().wrapping_sub(1);
@@ -231,6 +234,10 @@ unsafe fn release_gc_handle_immediate(mgr: *mut u8, handle: u32) {
 
         let used_bitmap = (pool.add(0x18) as *const *const AtomicU32).read();
         (*used_bitmap.add(word_idx)).fetch_and(!bit_mask, Release);
+        // Clear the slot bit-lock before publishing `slot_idx` back to the ABA freelist
+        // so a subsequent reuse never sees a stuck lock bit or races with a late clear.
+        let lock_bitmap_now = (pool.add(0x28) as *const *const AtomicU32).read();
+        (*lock_bitmap_now.add(word_idx)).fetch_and(!bit_mask, Release);
 
         let free_atom = &*(pool as *const AtomicU64);
         let slot_shl = u64::from(slot_idx as u16) << 32;
@@ -253,23 +260,30 @@ unsafe fn release_gc_handle_immediate(mgr: *mut u8, handle: u32) {
 
 #[repr(align(64))]
 struct ShardedGcQueue {
+    /// Updated strictly while holding `inner` so producers and flushers cannot
+    /// lose a non-empty transition or skip another manager's queued handles.
+    nonempty: AtomicBool,
     inner: Mutex<Vec<(usize, u32)>>,
 }
 
 impl ShardedGcQueue {
     const fn new() -> Self {
-        Self { inner: Mutex::new(Vec::new()) }
+        Self {
+            nonempty: AtomicBool::new(false),
+            inner: Mutex::new(Vec::new()),
+        }
     }
 }
 
 const GC_SHARDS: usize = 16;
+const MAX_RETAINED_DRAIN_CAP: usize = 65_536;
 static DEFERRED_GC_SHARDS: [ShardedGcQueue; GC_SHARDS] =
     [const { ShardedGcQueue::new() }; GC_SHARDS];
-static DEFERRED_GC_NONEMPTY: AtomicBool = AtomicBool::new(false);
 static NEXT_GC_SHARD: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     static TLS_GC_SHARD: usize = NEXT_GC_SHARD.fetch_add(1, Relaxed) & (GC_SHARDS - 1);
+    static TLS_GC_DRAIN: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Replacement for `SCR_ReleaseGcHandle` (`+0x0c18c80`, 91 xrefs).
@@ -287,10 +301,49 @@ pub extern "win64" fn recomp_scr_release_gc_handle(mgr: *mut u8, handle: u32, de
         unsafe { release_gc_handle_immediate(mgr, handle) };
         return;
     }
-    let shard = TLS_GC_SHARD.with(|&s| s);
-    let mut q = DEFERRED_GC_SHARDS[shard].inner.lock().unwrap_or_else(|e| e.into_inner());
+    let shard = &DEFERRED_GC_SHARDS[TLS_GC_SHARD.with(|&s| s)];
+    let mut q = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
     q.push((mgr as usize, handle));
-    DEFERRED_GC_NONEMPTY.store(true, Release);
+    shard.nonempty.store(true, Release);
+}
+
+fn drain_deferred_gc_shards(target_mgr: usize, mut release: impl FnMut(u32)) {
+    let mut drained: Option<Vec<u32>> = None;
+    for shard in &DEFERRED_GC_SHARDS {
+        if !shard.nonempty.load(Acquire) {
+            continue;
+        }
+        let buf = drained.get_or_insert_with(|| TLS_GC_DRAIN.with(RefCell::take));
+        buf.clear();
+        {
+            let mut q = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !q.is_empty() {
+                q.retain(|&(m, h)| {
+                    if m == target_mgr {
+                        buf.push(h);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            if q.is_empty() {
+                shard.nonempty.store(false, Release);
+            }
+        }
+        for &h in buf.iter() {
+            if (h as i32) < 0 {
+                release(h);
+            }
+        }
+    }
+    if let Some(mut buf) = drained {
+        buf.clear();
+        if buf.capacity() > MAX_RETAINED_DRAIN_CAP {
+            buf.shrink_to(4096);
+        }
+        TLS_GC_DRAIN.with(|c| *c.borrow_mut() = buf);
+    }
 }
 
 /// Replacement for `SCR_FlushDeferredGcHandles` (`+0x095df10`, 3 xrefs).
@@ -354,37 +407,9 @@ pub extern "win64" fn recomp_scr_flush_deferred_gc_handles(mgr: *mut u8) {
                 i = i.wrapping_add(1);
             }
         }
-        if DEFERRED_GC_NONEMPTY.load(Acquire) {
-            let target_mgr = mgr as usize;
-            let mut any_left = false;
-            for shard in &DEFERRED_GC_SHARDS {
-                let mut drained: Vec<u32> = Vec::new();
-                {
-                    let mut q = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    if !q.is_empty() {
-                        q.retain(|&(m, h)| {
-                            if m == target_mgr {
-                                drained.push(h);
-                                false
-                            } else {
-                                true
-                            }
-                        });
-                        if !q.is_empty() {
-                            any_left = true;
-                        }
-                    }
-                }
-                for h in drained {
-                    if (h as i32) < 0 {
-                        release_gc_handle_immediate(mgr, h);
-                    }
-                }
-            }
-            if !any_left {
-                DEFERRED_GC_NONEMPTY.store(false, Release);
-            }
-        }
+        drain_deferred_gc_shards(mgr as usize, |h| {
+            release_gc_handle_immediate(mgr, h);
+        });
 
         // 3. Reset both deferred arrays back to their inline 16-entry buffers.
         let mut saved_alloc = 0usize;
@@ -504,15 +529,42 @@ mod tests {
             assert_eq!(lock_bits[0], 0);
             assert_eq!(used_bits[0], 1u32 << slot_idx);
 
-            // Second release: refcount 1 -> 0, used bit cleared, slot pushed onto ABA freelist.
+            // Second release: refcount 1 -> 0, used & lock bits cleared, slot pushed onto ABA freelist.
             recomp_scr_release_gc_handle(mgr.as_mut_ptr(), handle, 0);
             assert_eq!(entries[(slot_idx as usize) * 16 + 7], 0);
             assert_eq!(used_bits[0], 0);
+            assert_eq!(lock_bits[0], 0);
             assert_eq!((entries.as_ptr().add((slot_idx as usize) * 16) as *const u16).read(), 0x1234);
             let aba = (pool as *const u64).read();
             assert_eq!(aba >> 48, 4);
             assert_eq!((aba >> 32) & 0xffff, u64::from(slot_idx));
             assert_eq!(aba as u32, 8);
         }
+    }
+
+    #[test]
+    fn deferred_gc_shards_preserve_other_mgr_and_never_lose_handles() {
+        let mgr_a = 0xDEAD_0001usize;
+        let mgr_b = 0xDEAD_0002usize;
+        let h_a1 = 0x8000_0010u32;
+        let h_a2 = 0x8000_0020u32;
+        let h_b1 = 0x8000_0030u32;
+        // Enqueue both managers into the same shard and drain `mgr_a` first.
+        recomp_scr_release_gc_handle(mgr_a as *mut u8, h_a1, 1);
+        recomp_scr_release_gc_handle(mgr_b as *mut u8, h_b1, 1);
+        let t = std::thread::spawn(move || {
+            recomp_scr_release_gc_handle(mgr_a as *mut u8, h_a2, 1);
+        });
+        t.join().unwrap();
+
+        let mut got_a = Vec::new();
+        drain_deferred_gc_shards(mgr_a, |h| got_a.push(h));
+        got_a.sort();
+        assert_eq!(got_a, vec![h_a1, h_a2]);
+
+        // `mgr_b` must remain visible after `mgr_a` drained.
+        let mut got_b = Vec::new();
+        drain_deferred_gc_shards(mgr_b, |h| got_b.push(h));
+        assert_eq!(got_b, vec![h_b1]);
     }
 }
