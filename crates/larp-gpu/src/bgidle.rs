@@ -2,26 +2,38 @@
 //! its background shader work off, `crate::background`; `=0` off, `=1` on
 //! whatever the runtime said, `=driver` also the driver compiler's unnamed
 //! threads): the graphics driver's background compile threads are set to
-//! idle priority, so they run only on processors nothing else wants.
+//! idle priority, with dynamic priority boost disabled, EcoQoS enabled, and
+//! affinity capped via `LARP_D3D_BG_CORES` (default `2` highest logical
+//! processors on `>= 8` logical CPUs, `1` on `>= 4`, else unpinned; `0`/`all`
+//! disables pinning).
 //!
 //! Ported from `05-larp-dilih` `fc49d61` (credit `cRxw21`, GPL-3.0-or-later).
 
-use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree, STILL_ACTIVE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, GetThreadPriority, OpenThread,
-    SetThreadPriority, THREAD_PRIORITY_IDLE, THREAD_QUERY_INFORMATION,
-    THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, GetExitCodeThread,
+    GetProcessAffinityMask, GetThreadDescription, GetThreadPriority, OpenThread, SetThreadAffinityMask,
+    SetThreadInformation, SetThreadPriority, SetThreadPriorityBoost, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+    THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_IDLE,
+    THREAD_QUERY_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_INFORMATION,
+    THREAD_SET_LIMITED_INFORMATION, ThreadPowerThrottling,
 };
 
-/// Seconds after the device was made at which the threads are looked for.
+/// Seconds after the device was made at which new threads are looked for via
+/// `CreateToolhelp32Snapshot` (and every `60 s` thereafter).
 const PASSES_S: [u64; 15] = [0, 2, 5, 10, 20, 30, 45, 60, 90, 120, 180, 240, 300, 420, 600];
+
+/// Snapshot discovery cadence once [`PASSES_S`] finishes.
+const TAIL_SCAN_INTERVAL_S: u64 = 60;
+
+/// Minimum seconds between steady-state re-lower summary logs.
+const RELOWER_LOG_INTERVAL_S: u64 = 30;
 
 /// The driver modules whose unnamed threads `=driver` lowers too.
 const COMPILERS: &[&str] = &["nvgpucomp64.dll"];
@@ -59,6 +71,87 @@ pub(crate) fn wanted(still_runs: bool, value: Option<&OsStr>) -> Wanted {
     }
 }
 
+/// Parses `LARP_D3D_BG_CORES`: `None` uses [`default_bg_cores`], `Some(0)`
+/// disables affinity pinning (`0` or `all`), and `Some(n)` pins to the highest
+/// `n` logical processors in the process affinity mask.
+pub(crate) fn parse_bg_cores(value: Option<&OsStr>) -> Option<usize> {
+    let value = value?;
+    let s = value.to_string_lossy();
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.eq_ignore_ascii_case("all") {
+        return Some(0);
+    }
+    if let Ok(n) = t.parse::<usize>() {
+        return Some(n);
+    }
+    tracing::warn!(value = t, "LARP_D3D_BG_CORES: expected non-negative integer or 'all'; using default");
+    None
+}
+
+/// Default logical-processor cap for background compile threads given `avail`
+/// set bits in the process affinity mask.
+#[inline]
+pub(crate) fn default_bg_cores(avail: usize) -> usize {
+    if avail >= 8 {
+        2
+    } else if avail >= 4 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Picks a mask containing the highest `wanted_cores` set bits of
+/// `process_mask`, or `None` (unpinned, fail-closed) when `wanted_cores == 0`,
+/// `process_mask == 0`, or `wanted_cores >= process_mask.count_ones()`.
+pub(crate) fn pick_bg_affinity_mask(process_mask: usize, wanted_cores: usize) -> Option<usize> {
+    let avail = process_mask.count_ones() as usize;
+    if wanted_cores == 0 || avail == 0 || wanted_cores >= avail {
+        return None;
+    }
+    let mut remaining = process_mask;
+    let mut picked = 0usize;
+    for _ in 0..wanted_cores {
+        let bit = 1usize << (usize::BITS - 1 - remaining.leading_zeros());
+        picked |= bit;
+        remaining &= !bit;
+    }
+    Some(picked)
+}
+
+/// Cached-handle poll cadence: `1 s` for the first `120 s`, `2 s` thereafter.
+#[inline]
+fn poll_interval_s(elapsed_s: u64) -> u64 {
+    if elapsed_s < 120 { 1 } else { 2 }
+}
+
+/// Advances `pass_idx` past `elapsed_s` and returns the next snapshot timestamp
+/// without generating a catch-up burst after process suspend or pause.
+fn next_scan_after(pass_idx: &mut usize, elapsed_s: u64) -> Duration {
+    let last = PASSES_S[PASSES_S.len() - 1];
+    *pass_idx += 1;
+    while *pass_idx < PASSES_S.len() && PASSES_S[*pass_idx] <= elapsed_s {
+        *pass_idx += 1;
+    }
+    let target_s = if *pass_idx < PASSES_S.len() {
+        PASSES_S[*pass_idx]
+    } else {
+        let extra = (*pass_idx - PASSES_S.len() + 1) as u64;
+        let candidate = last.saturating_add(extra.saturating_mul(TAIL_SCAN_INTERVAL_S));
+        if candidate > elapsed_s {
+            candidate
+        } else {
+            let steps = (elapsed_s - last) / TAIL_SCAN_INTERVAL_S + 1;
+            *pass_idx = PASSES_S.len() - 1 + steps as usize;
+            last.saturating_add(steps.saturating_mul(TAIL_SCAN_INTERVAL_S))
+        }
+    };
+    Duration::from_secs(target_s)
+}
+
 /// Whether a thread's description names one of the runtime's background
 /// threads ("D3D Background Thread", "D3D12 Background ..."), and not one of
 /// larp's own.
@@ -73,7 +166,7 @@ pub(crate) fn is_compiler_module(module: &str) -> bool {
     COMPILERS.iter().any(|c| file.eq_ignore_ascii_case(c))
 }
 
-/// Starts the passes, if [`wanted`]; called once the device is made.
+/// Starts the background monitor, if [`wanted`]; called once the device is made.
 pub(crate) fn start(still_runs: bool) {
     let wanted = wanted(still_runs, std::env::var_os("LARP_D3D_BG_IDLE").as_deref());
     if wanted == Wanted::Off {
@@ -84,7 +177,7 @@ pub(crate) fn start(still_runs: bool) {
     }
     tracing::info!(
         ?wanted,
-        "LARP_D3D_BG_IDLE: the driver's background compile threads go to idle priority (enable Windows Developer Mode to disable them at the D3D12 runtime; LARP_D3D_BG_IDLE=0 turns this fallback off)"
+        "LARP_D3D_BG_IDLE: the driver's background compile threads go to idle priority with EcoQoS and affinity cap (enable Windows Developer Mode to disable them at the D3D12 runtime; LARP_D3D_BG_IDLE=0 turns this fallback off)"
     );
     if let Err(e) = std::thread::Builder::new()
         .name("larp-d3d-bg-idle".into())
@@ -94,56 +187,204 @@ pub(crate) fn start(still_runs: bool) {
     }
 }
 
+/// Owned Win32 thread handle closed automatically on drop.
+struct ThreadHandle(HANDLE);
+
+impl Drop for ThreadHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: owned handle returned by `OpenThread`.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+struct Tracked {
+    tid: u32,
+    handle: ThreadHandle,
+    name: String,
+    module: String,
+}
+
+fn open_thread(tid: u32) -> Option<ThreadHandle> {
+    const FULL: u32 = THREAD_SET_INFORMATION
+        | THREAD_SET_LIMITED_INFORMATION
+        | THREAD_QUERY_INFORMATION
+        | THREAD_QUERY_LIMITED_INFORMATION;
+    const LIMITED: u32 =
+        THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION;
+    // SAFETY: thread belongs to the current process; wrapped in `ThreadHandle` which calls `CloseHandle`.
+    let handle = unsafe {
+        let h = OpenThread(FULL, 0, tid);
+        if h.is_null() { OpenThread(LIMITED, 0, tid) } else { h }
+    };
+    (!handle.is_null() && handle != INVALID_HANDLE_VALUE).then_some(ThreadHandle(handle))
+}
+
+fn is_thread_alive(handle: HANDLE) -> bool {
+    let mut code = 0u32;
+    // SAFETY: open thread handle with query rights.
+    unsafe { GetExitCodeThread(handle, &mut code) != 0 && code == STILL_ACTIVE as u32 }
+}
+
+fn enable_eco_qos(handle: HANDLE) -> bool {
+    let state = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+    };
+    // SAFETY: open thread handle; `state` is initialized and valid for the duration of the call.
+    unsafe {
+        SetThreadInformation(
+            handle,
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            size_of_val(&state) as u32,
+        ) != 0
+    }
+}
+
+fn apply_affinity(handle: HANDLE, mask: usize) -> bool {
+    // SAFETY: open thread handle and subset mask derived from `GetProcessAffinityMask`.
+    unsafe { SetThreadAffinityMask(handle, mask) != 0 }
+}
+
+fn resolve_affinity_mask(value: Option<&OsStr>) -> Option<usize> {
+    let parsed = parse_bg_cores(value);
+    if parsed == Some(0) {
+        return None;
+    }
+    let mut process_mask = 0usize;
+    let mut system_mask = 0usize;
+    // SAFETY: current-process pseudo-handle and writable out pointers.
+    if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process_mask, &mut system_mask) } == 0 {
+        return None;
+    }
+    let wanted_cores = parsed.unwrap_or_else(|| default_bg_cores(process_mask.count_ones() as usize));
+    pick_bg_affinity_mask(process_mask, wanted_cores)
+}
+
 fn run(wanted: Wanted) {
+    // Keep the monitor thread itself at idle priority with dynamic boost disabled.
+    // SAFETY: current-thread pseudo-handle.
+    unsafe {
+        let me = GetCurrentThread();
+        let _ = SetThreadPriority(me, THREAD_PRIORITY_IDLE);
+        let _ = SetThreadPriorityBoost(me, 1);
+    }
+
+    let affinity_mask = resolve_affinity_mask(std::env::var_os("LARP_D3D_BG_CORES").as_deref());
+    let affinity_label = affinity_mask.map_or_else(|| "none".to_owned(), |m| format!("{m:#x}"));
+
     let began = Instant::now();
-    let mut seen: HashSet<u32> = HashSet::new();
-    let mut total = 0usize;
-    for (n, at) in PASSES_S.iter().enumerate() {
-        std::thread::sleep(Duration::from_secs(*at).saturating_sub(began.elapsed()));
-        let pass = pass(wanted);
-        let new = pass.threads.iter().filter(|t| seen.insert(t.0)).count();
-        total += new;
-        if n == 0 || n == PASSES_S.len() - 1 || new > 0 || pass.lowered > 0 || pass.failed > 0 {
+    let mut tracked: Vec<Tracked> = Vec::new();
+    let mut pass_idx = 0usize;
+    let mut next_scan = Duration::from_secs(PASSES_S[0]);
+    let mut next_poll = Duration::ZERO;
+    let mut pending_relowered = 0usize;
+    let mut last_relower_log: Option<Instant> = None;
+
+    loop {
+        let wake = if tracked.is_empty() {
+            next_scan
+        } else {
+            next_scan.min(next_poll)
+        };
+        if let Some(wait) = wake.checked_sub(began.elapsed())
+            && !wait.is_zero()
+        {
+            std::thread::sleep(wait);
+        }
+
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(began);
+        let elapsed_s = elapsed.as_secs();
+        let do_scan = elapsed >= next_scan;
+
+        tracked.retain(|t| is_thread_alive(t.handle.0));
+
+        let mut pass = Pass::default();
+        for t in &tracked {
+            clamp_thread(t.handle.0, false, affinity_mask, &mut pass);
+        }
+
+        let mut is_pass_zero = false;
+        if do_scan {
+            is_pass_zero = pass_idx == 0;
+            scan(wanted, &mut tracked, affinity_mask, &mut pass);
+            next_scan = next_scan_after(&mut pass_idx, elapsed_s);
+        }
+        next_poll = elapsed + Duration::from_secs(poll_interval_s(elapsed_s));
+
+        pending_relowered += pass.relowered;
+        if is_pass_zero || pass.new > 0 || pass.failed > 0 {
+            let relowered = pending_relowered;
+            if relowered > 0 {
+                pending_relowered = 0;
+                last_relower_log = Some(now);
+            }
             tracing::info!(
-                after_s = at,
-                found = pass.threads.len(),
-                new,
+                after_s = elapsed_s,
+                found = tracked.len(),
+                new = pass.new,
                 lowered = pass.lowered,
+                relowered,
                 already_idle = pass.already,
                 failed = pass.failed,
+                eco_qos = pass.eco_qos,
+                pinned = pass.pinned,
+                affinity_mask = %affinity_label,
                 unnamed_compiler_threads_left = pass.compiler_left,
-                threads = %pass.summary(),
+                threads = %summary_of(&tracked),
                 "LARP_D3D_BG_IDLE: the driver's background compile threads at idle priority"
+            );
+        } else if pending_relowered > 0
+            && last_relower_log.is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(RELOWER_LOG_INTERVAL_S))
+        {
+            let relowered = std::mem::take(&mut pending_relowered);
+            last_relower_log = Some(now);
+            tracing::info!(
+                after_s = elapsed_s,
+                found = tracked.len(),
+                relowered,
+                already_idle = pass.already,
+                affinity_mask = %affinity_label,
+                threads = %summary_of(&tracked),
+                "LARP_D3D_BG_IDLE: re-lowered background compile threads back to idle priority"
             );
         }
     }
-    tracing::info!(threads_seen = total, "LARP_D3D_BG_IDLE: last pass done");
 }
 
 #[derive(Default)]
 struct Pass {
-    threads: Vec<(u32, String, String)>,
+    new: usize,
     lowered: usize,
+    relowered: usize,
     already: usize,
     failed: usize,
+    eco_qos: usize,
+    pinned: usize,
     compiler_left: usize,
 }
 
-impl Pass {
-    fn summary(&self) -> String {
-        let mut groups: Vec<(String, usize)> = Vec::new();
-        for (_, name, module) in &self.threads {
-            let key = format!("{name} ({module})");
-            match groups.iter_mut().find(|g| g.0 == key) {
-                Some(g) => g.1 += 1,
-                None => groups.push((key, 1)),
-            }
+fn format_summary<'a>(items: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+    let mut groups: Vec<(String, usize)> = Vec::new();
+    for (name, module) in items {
+        let key = format!("{name} ({module})");
+        match groups.iter_mut().find(|g| g.0 == key) {
+            Some(g) => g.1 += 1,
+            None => groups.push((key, 1)),
         }
-        if groups.is_empty() {
-            return "none".to_owned();
-        }
-        groups.iter().map(|(k, n)| format!("{k} x{n}")).collect::<Vec<_>>().join(", ")
     }
+    if groups.is_empty() {
+        return "none".to_owned();
+    }
+    groups.iter().map(|(k, n)| format!("{k} x{n}")).collect::<Vec<_>>().join(", ")
+}
+
+fn summary_of(tracked: &[Tracked]) -> String {
+    format_summary(tracked.iter().map(|t| (t.name.as_str(), t.module.as_str())))
 }
 
 fn thread_ids() -> Vec<u32> {
@@ -190,33 +431,25 @@ fn thread_name(handle: HANDLE) -> String {
     s
 }
 
-fn pass(wanted: Wanted) -> Pass {
+fn scan(wanted: Wanted, tracked: &mut Vec<Tracked>, affinity_mask: Option<usize>, pass: &mut Pass) {
     // SAFETY: plain query.
     let me = unsafe { GetCurrentThreadId() };
-    let mut pass = Pass::default();
     for id in thread_ids() {
-        if id == me {
+        if id == me || tracked.iter().any(|t| t.tid == id) {
             continue;
         }
-        // SAFETY: thread of this process; closed below.
-        let handle = unsafe {
-            OpenThread(
-                THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION,
-                0,
-                id,
-            )
+        let Some(handle) = open_thread(id) else {
+            continue;
         };
-        if handle.is_null() {
-            continue;
-        }
-        let name = thread_name(handle);
+        let name = thread_name(handle.0);
         let hit = if is_background_name(&name) {
-            Some(name)
+            let module = start_module(handle.0).map_or_else(|| "?".to_owned(), |m| file_name(&m).to_owned());
+            Some((name, module))
         } else if name.is_empty() {
-            let module = start_module(handle);
-            if module.as_deref().is_some_and(is_compiler_module) {
+            let module = start_module(handle.0);
+            if let Some(m) = module.filter(|m| is_compiler_module(m)) {
                 if wanted == Wanted::NamedAndCompiler {
-                    Some("unnamed".to_owned())
+                    Some(("unnamed".to_owned(), file_name(&m).to_owned()))
                 } else {
                     pass.compiler_left += 1;
                     None
@@ -227,26 +460,52 @@ fn pass(wanted: Wanted) -> Pass {
         } else {
             None
         };
-        if let Some(name) = hit {
-            let module = start_module(handle).map_or_else(|| "?".to_owned(), |m| file_name(&m).to_owned());
-            lower(handle, &mut pass);
-            pass.threads.push((id, name, module));
+        if let Some((name, module)) = hit {
+            clamp_thread(handle.0, true, affinity_mask, pass);
+            pass.new += 1;
+            tracked.push(Tracked { tid: id, handle, name, module });
         }
-        // SAFETY: opened above.
-        unsafe { CloseHandle(handle) };
     }
-    pass
 }
 
-fn lower(handle: HANDLE, pass: &mut Pass) {
+fn clamp_thread(handle: HANDLE, first_seen: bool, affinity_mask: Option<usize>, pass: &mut Pass) {
     // SAFETY: open handle with query and set rights.
     let now = unsafe { GetThreadPriority(handle) };
-    if now == THREAD_PRIORITY_IDLE {
+    if !first_seen && now == THREAD_PRIORITY_IDLE {
         pass.already += 1;
-    } else if unsafe { SetThreadPriority(handle, THREAD_PRIORITY_IDLE) } != 0 {
-        pass.lowered += 1;
+        return;
+    }
+    // SAFETY: open handle with set rights; dynamic boost disabled to stop OS boosting idle compilers.
+    let ok = unsafe { SetThreadPriority(handle, THREAD_PRIORITY_IDLE) } != 0;
+    unsafe {
+        let _ = SetThreadPriorityBoost(handle, 1);
+    }
+    if first_seen {
+        if now == THREAD_PRIORITY_IDLE {
+            pass.already += 1;
+        } else if ok {
+            pass.lowered += 1;
+        } else {
+            pass.failed += 1;
+        }
+        if enable_eco_qos(handle) {
+            pass.eco_qos += 1;
+        }
+        if let Some(mask) = affinity_mask
+            && apply_affinity(handle, mask)
+        {
+            pass.pinned += 1;
+        }
     } else {
-        pass.failed += 1;
+        if ok {
+            pass.lowered += 1;
+            pass.relowered += 1;
+        } else {
+            pass.failed += 1;
+        }
+        if let Some(mask) = affinity_mask {
+            let _ = apply_affinity(handle, mask);
+        }
     }
 }
 
@@ -338,19 +597,77 @@ mod tests {
     }
 
     #[test]
+    fn parse_bg_cores_handles_unset_all_numbers_and_invalid() {
+        let v = |s: &str| Some(OsStr::new(s).to_owned());
+        assert_eq!(parse_bg_cores(None), None);
+        assert_eq!(parse_bg_cores(v("").as_deref()), None);
+        assert_eq!(parse_bg_cores(v("   ").as_deref()), None);
+        assert_eq!(parse_bg_cores(v("0").as_deref()), Some(0));
+        assert_eq!(parse_bg_cores(v("all").as_deref()), Some(0));
+        assert_eq!(parse_bg_cores(v(" ALL ").as_deref()), Some(0));
+        assert_eq!(parse_bg_cores(v("1").as_deref()), Some(1));
+        assert_eq!(parse_bg_cores(v(" 4 ").as_deref()), Some(4));
+        assert_eq!(parse_bg_cores(v("-2").as_deref()), None);
+        assert_eq!(parse_bg_cores(v("bogus").as_deref()), None);
+
+        assert_eq!(default_bg_cores(2), 0);
+        assert_eq!(default_bg_cores(3), 0);
+        assert_eq!(default_bg_cores(4), 1);
+        assert_eq!(default_bg_cores(7), 1);
+        assert_eq!(default_bg_cores(8), 2);
+        assert_eq!(default_bg_cores(16), 2);
+        assert_eq!(default_bg_cores(32), 2);
+    }
+
+    #[test]
+    fn pick_bg_affinity_mask_selects_highest_bits_and_fails_closed() {
+        assert_eq!(pick_bg_affinity_mask(0xFFFF, 2), Some(0xC000));
+        assert_eq!(pick_bg_affinity_mask(0xFFFF, 1), Some(0x8000));
+        assert_eq!(pick_bg_affinity_mask(0b1010_0101, 2), Some(0b1010_0000));
+        assert_eq!(pick_bg_affinity_mask(0b1010_0101, 3), Some(0b1010_0100));
+        assert_eq!(pick_bg_affinity_mask((1usize << (usize::BITS - 1)) | 1, 1), Some(1usize << (usize::BITS - 1)));
+
+        // Fail-closed when disabled, empty, or asking for >= available bits.
+        assert_eq!(pick_bg_affinity_mask(0xFFFF, 0), None);
+        assert_eq!(pick_bg_affinity_mask(0, 1), None);
+        assert_eq!(pick_bg_affinity_mask(0x0F, 4), None);
+        assert_eq!(pick_bg_affinity_mask(0x0F, 8), None);
+        assert_eq!(pick_bg_affinity_mask(1usize << (usize::BITS - 1), 1), None);
+    }
+
+    #[test]
+    fn scan_schedule_and_poll_cadence() {
+        assert_eq!(poll_interval_s(0), 1);
+        assert_eq!(poll_interval_s(119), 1);
+        assert_eq!(poll_interval_s(120), 2);
+        assert_eq!(poll_interval_s(900), 2);
+
+        let mut idx = 0;
+        assert_eq!(next_scan_after(&mut idx, 0), Duration::from_secs(2));
+        assert_eq!(idx, 1);
+        assert_eq!(next_scan_after(&mut idx, 600), Duration::from_secs(660));
+        assert_eq!(next_scan_after(&mut idx, 660), Duration::from_secs(720));
+        // Resume after long suspend jumps cleanly ahead without catch-up burst.
+        assert_eq!(next_scan_after(&mut idx, 845), Duration::from_secs(900));
+    }
+
+    #[test]
     fn summary_groups_by_name_and_module() {
-        let mut p = Pass::default();
-        assert_eq!(p.summary(), "none");
-        for id in 0..3 {
-            p.threads.push((id, "D3D Background Thread".into(), "d3d12core.dll".into()));
-        }
-        p.threads.push((9, "unnamed".into(), "nvgpucomp64.dll".into()));
-        assert_eq!(p.summary(), "D3D Background Thread (d3d12core.dll) x3, unnamed (nvgpucomp64.dll) x1");
+        assert_eq!(format_summary(std::iter::empty()), "none");
+        let items = [
+            ("D3D Background Thread", "d3d12core.dll"),
+            ("D3D Background Thread", "d3d12core.dll"),
+            ("D3D Background Thread", "d3d12core.dll"),
+            ("unnamed", "nvgpucomp64.dll"),
+        ];
+        assert_eq!(format_summary(items), "D3D Background Thread (d3d12core.dll) x3, unnamed (nvgpucomp64.dll) x1");
     }
 
     #[test]
     fn a_pass_here_never_touches_our_own_threads() {
-        let p = pass(Wanted::NamedAndCompiler);
-        assert!(p.threads.iter().all(|t| !t.1.starts_with("larp")));
+        let mut tracked = Vec::new();
+        let mut pass = Pass::default();
+        scan(Wanted::NamedAndCompiler, &mut tracked, None, &mut pass);
+        assert!(tracked.iter().all(|t| !t.name.starts_with("larp")));
     }
 }
