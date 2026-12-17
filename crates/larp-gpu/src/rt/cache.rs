@@ -106,6 +106,7 @@ impl Hasher {
         Hasher([seed ^ 0x243F_6A88_85A3_08D3, seed.rotate_left(32) ^ 0x1319_8A2E_0370_7344])
     }
 
+    #[inline(always)]
     fn word(&mut self, w: u64) {
         for (h, k) in self.0.iter_mut().zip(Self::K) {
             let x = (*h ^ w).wrapping_mul(k);
@@ -154,7 +155,7 @@ fn readable(at: u64, len: u64) -> Result<(), usize> {
     }
 }
 
-fn content(h: &mut Hasher, at: u64, len: u64, full: bool) -> Result<(), usize> {
+fn content(h: &mut Hasher, at: u64, len: u64, full: bool, is_piece: bool) -> Result<(), usize> {
     thread_local! {
         static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -165,10 +166,14 @@ fn content(h: &mut Hasher, at: u64, len: u64, full: bool) -> Result<(), usize> {
                 buf.resize(n, 0);
             }
             let slice = &mut buf[..n];
-            match crate::pieces::read_unwritten_into(at, from, slice) {
-                crate::pieces::UnwrittenRead::Ok => {}
-                crate::pieces::UnwrittenRead::Owned => return Err(W_OWNED),
-                crate::pieces::UnwrittenRead::Unreadable => return Err(W_UNREADABLE),
+            if is_piece {
+                match crate::pieces::read_unwritten_into(at, from, slice) {
+                    crate::pieces::UnwrittenRead::Ok => {}
+                    crate::pieces::UnwrittenRead::Owned => return Err(W_OWNED),
+                    crate::pieces::UnwrittenRead::Unreadable => return Err(W_UNREADABLE),
+                }
+            } else if !crate::host::read_into(at.wrapping_add(from) as *const u8, slice) {
+                return Err(W_UNREADABLE);
             }
             h.word(from);
             h.bytes(slice);
@@ -195,6 +200,40 @@ fn content(h: &mut Hasher, at: u64, len: u64, full: bool) -> Result<(), usize> {
     })
 }
 
+#[inline]
+fn hash_buffer(h: &mut Hasher, f: Option<&mut Hasher>, at: u64, len: u64, known_unowned: bool) -> Result<(), usize> {
+    if len == 0 {
+        h.word(0);
+        if let Some(f) = f {
+            f.word(0);
+        }
+        return Ok(());
+    }
+    let is_piece = if at.checked_add(len).is_none() {
+        readable(at, len)?;
+        true
+    } else if known_unowned {
+        false
+    } else if !crate::pieces::holds(at, len) {
+        if crate::regions::owned(at as usize, len as usize) {
+            return Err(W_OWNED);
+        }
+        false
+    } else {
+        // For `len <= 8 KiB`, `content()` issues a single `read_unwritten_into(at, 0, ..len)`
+        // that validates `written`, `decommitted`, and `used` under one `STATE` read lock.
+        if len > 8 << 10 {
+            readable(at, len)?;
+        }
+        true
+    };
+    content(h, at, len, false, is_piece)?;
+    if let Some(f) = f {
+        content(f, at, len, true, is_piece)?;
+    }
+    Ok(())
+}
+
 /// Clean-room extension (`W8C-4` #19): also cache static immutable `built()`
 /// BLASes (`!top && !ALLOW_UPDATE && posts.is_empty()`), defaulting ON whenever
 /// `LARP_RT_STRUCT_CACHE` is `LIVE` (`LARP_RT_BUILT_CACHE=0` disables).
@@ -210,8 +249,37 @@ pub(super) fn built_cache_enabled() -> bool {
 }
 
 pub(super) fn key_from_header(hdr_words: [u32; 6]) -> Option<Keyed> {
+    let mut last_committed = (0u64, 0u64);
+    key_from_header_with(hdr_words, &mut last_committed, None, &[], None, false, crate::bvh::packed_indices)
+}
+
+#[inline]
+pub(super) fn note_unreadable() {
+    add(K_UNKEYED + W_UNREADABLE, 1);
+}
+
+/// Computes the sampled content key for `hdr_words`, reusing the caller's cached
+/// committed-span cursor, pre-read 56-byte geometry descriptors (when all `h.count`
+/// words were already bulk-read), sorted pre-read `(geom_idx, [u32; 12])` transforms,
+/// and cached packed-IB byte-length lookup so `rehydrated()` and static `built()` do
+/// not re-read descriptors/transforms or bypass `PackedIbCache`.
+///
+/// When `known_unowned` is `true`, the caller has already confirmed `!pieces::holds`
+/// and `!regions::owned` for every VB/IB referenced by `hdr_words` in the current call.
+/// When `out_transforms` is `Some`, every non-null transform (whether reused from
+/// `pre_transforms` or read here) is appended in ascending geometry-index order.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn key_from_header_with(
+    hdr_words: [u32; 6],
+    last_committed: &mut (u64, u64),
+    pre_read_geoms: Option<&[[u32; 14]]>,
+    pre_transforms: &[(u32, [u32; 12])],
+    out_transforms: Option<&mut Vec<(u32, [u32; 12])>>,
+    known_unowned: bool,
+    packed_ib_len: impl FnMut(u64) -> u64,
+) -> Option<Keyed> {
     let h = super::header_words(hdr_words).ok()?;
-    match key_of_header(h) {
+    match key_of_header(h, last_committed, pre_read_geoms, pre_transforms, out_transforms, known_unowned, packed_ib_len) {
         Ok(k) => {
             add(K_KEYED, 1);
             Some(k)
@@ -223,7 +291,16 @@ pub(super) fn key_from_header(hdr_words: [u32; 6]) -> Option<Keyed> {
     }
 }
 
-fn key_of_header(h: super::Header) -> Result<Keyed, usize> {
+#[allow(clippy::too_many_arguments)]
+fn key_of_header(
+    h: super::Header,
+    last_committed: &mut (u64, u64),
+    pre_read_geoms: Option<&[[u32; 14]]>,
+    pre_transforms: &[(u32, [u32; 12])],
+    mut out_transforms: Option<&mut Vec<(u32, [u32; 12])>>,
+    known_unowned: bool,
+    mut packed_ib_len: impl FnMut(u64) -> u64,
+) -> Result<Keyed, usize> {
     if h.top {
         return Err(W_TOP);
     }
@@ -236,26 +313,51 @@ fn key_of_header(h: super::Header) -> Result<Keyed, usize> {
     let mut places = Hasher::new(3);
     k.word(u64::from(h.flags));
     k.word(u64::from(h.count));
-    let n = super::committed_array_cap(h.descs, h.count, 56) as u64;
-    if n < u64::from(h.count) {
-        return Err(W_UNREADABLE);
-    }
-    for i in 0..n {
-        let g = h.descs + i * 56;
-        let mut raw = super::read::<[u64; 7]>(g).ok_or(W_UNREADABLE)?;
-        let desc = super::describe(g, 0).map_err(|_| W_UNREADABLE)?;
-        raw[1] = u64::from(raw[1] != 0);
-        raw[4] = 0;
-        raw[5] = 0;
-        for w in raw {
-            k.word(w);
+    let count = h.count as usize;
+    let pre = match pre_read_geoms {
+        Some(slice) if slice.len() == count => Some(slice),
+        _ => {
+            let n = super::committed_array_cap_cached(h.descs, h.count, 56, last_committed);
+            if n < count {
+                return Err(W_UNREADABLE);
+            }
+            None
         }
+    };
+    let mut xf_pos = 0usize;
+    for i in 0..count {
+        let gw = match pre {
+            Some(slice) => slice[i],
+            None => super::read::<[u32; 14]>(h.descs + (i as u64) * 56).ok_or(W_UNREADABLE)?,
+        };
+        let desc = super::describe_words(gw, 0).map_err(|_| W_UNREADABLE)?;
+        let w64 = |j: usize| u64::from(gw[2 * j]) | (u64::from(gw[2 * j + 1]) << 32);
+        k.word(w64(0));
+        k.word(u64::from(desc.transform != 0));
+        k.word(w64(2));
+        k.word(w64(3));
+        k.word(0);
+        k.word(0);
+        k.word(w64(6));
         places.word(desc.ib);
         places.word(desc.vb);
         if desc.transform != 0 {
-            let t = super::read::<[u64; 6]>(desc.transform).ok_or(W_UNREADABLE)?;
-            for w in t {
-                k.word(w);
+            let gi = i as u32;
+            while xf_pos < pre_transforms.len() && pre_transforms[xf_pos].0 < gi {
+                xf_pos += 1;
+            }
+            let t_words = if xf_pos < pre_transforms.len() && pre_transforms[xf_pos].0 == gi {
+                let w = pre_transforms[xf_pos].1;
+                xf_pos += 1;
+                w
+            } else {
+                super::read::<[u32; 12]>(desc.transform).ok_or(W_UNREADABLE)?
+            };
+            if let Some(out) = out_transforms.as_deref_mut() {
+                out.push((gi, t_words));
+            }
+            for j in 0..6usize {
+                k.word(u64::from(t_words[2 * j]) | (u64::from(t_words[2 * j + 1]) << 32));
             }
         }
         if desc.vertices > 0 {
@@ -265,27 +367,19 @@ fn key_of_header(h: super::Header) -> Result<Keyed, usize> {
             } else {
                 (desc.vb, len)
             };
-            readable(at, len)?;
-            content(&mut k, at, len, false)?;
-            if full {
-                content(&mut f, at, len, true)?;
-            }
+            hash_buffer(&mut k, full.then_some(&mut f), at, len, known_unowned)?;
         }
         let indices = match desc.index_format {
             0 => 0,
             57 => u64::from(desc.indices) * 2,
             42 => u64::from(desc.indices) * 4,
-            _ => crate::bvh::packed_indices(desc.ib),
+            _ => packed_ib_len(desc.ib),
         };
         if desc.index_format != 0 {
             if indices == 0 {
                 return Err(W_UNREADABLE);
             }
-            readable(desc.ib, indices)?;
-            content(&mut k, desc.ib, indices, false)?;
-            if full {
-                content(&mut f, desc.ib, indices, true)?;
-            }
+            hash_buffer(&mut k, full.then_some(&mut f), desc.ib, indices, known_unowned)?;
         }
     }
     Ok(Keyed { key: k.finish(), places: places.finish().0[0], full: full.then(|| f.finish()) })
@@ -667,5 +761,119 @@ mod tests {
         assert_eq!(c.bytes, 120);
         assert!(c.by_key.contains_key(&k4));
         assert_eq!(c.lru.len(), 1);
+    }
+
+    #[test]
+    fn key_from_header_with_matches_key_from_header_and_reuses_preread() {
+        use super::{Hasher, W_TOP, W_UNREADABLE, W_UPDATE, key_of_header};
+
+        let mut vb = vec![0u8; 12 * 1024];
+        for (i, b) in vb.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(37) ^ (i >> 3)) as u8;
+        }
+        let mut ib = vec![0u16; 18];
+        for (i, v) in ib.iter_mut().enumerate() {
+            *v = (i as u16) % 12;
+        }
+        let mut packed_ib = vec![0u8; 64];
+        for (i, b) in packed_ib.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(13) + 5) as u8;
+        }
+        let xform0: [u32; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let xform1: [u32; 12] = [21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32];
+        let make_geom = |flags: u32, xform: u64, ifmt: u32, vfmt: u32, ic: u32, vc: u32, ib_p: u64, vb_p: u64, stride: u64| -> [u32; 14] {
+            [
+                0,
+                flags,
+                xform as u32,
+                (xform >> 32) as u32,
+                ifmt,
+                vfmt,
+                ic,
+                vc,
+                ib_p as u32,
+                (ib_p >> 32) as u32,
+                vb_p as u32,
+                (vb_p >> 32) as u32,
+                stride as u32,
+                (stride >> 32) as u32,
+            ]
+        };
+        let g0 = make_geom(1, xform0.as_ptr() as u64, 57, 6, 18, 1000, ib.as_ptr() as u64, vb.as_ptr() as u64, 12);
+        let g1 = make_geom(2, xform1.as_ptr() as u64, 57, 6, 12, 8, ib.as_ptr() as u64, vb.as_ptr() as u64, 12);
+        let geoms = [g0, g1];
+        let descs_ptr = geoms.as_ptr() as u64;
+        let hdr = [1, 0x04, 2, 0, descs_ptr as u32, (descs_ptr >> 32) as u32];
+        let parsed = super::super::header_words(hdr).unwrap();
+
+        let base = super::key_from_header(hdr).expect("base key");
+        // Verify pre-read geoms + partial pre-transform (only g0) + known_unowned produces identical key
+        // and records both transforms into `out_xforms`.
+        let mut last = (0u64, 0u64);
+        let mut out_xforms = Vec::new();
+        let with_pre = super::key_from_header_with(
+            hdr,
+            &mut last,
+            Some(&geoms),
+            &[(0, xform0)],
+            Some(&mut out_xforms),
+            true,
+            |_| panic!("packed_ib_len must not be called for R16_UINT"),
+        )
+        .expect("pre-read key");
+        assert_eq!(base.key, with_pre.key);
+        assert_eq!(base.places, with_pre.places);
+        assert_eq!(base.full, with_pre.full);
+        assert_eq!(out_xforms, vec![(0, xform0), (1, xform1)]);
+
+        // Verify `pre_read_geoms` and `pre_transforms` are actually used without dereferencing invalid pointers.
+        let mut bad_g0 = g0;
+        bad_g0[2] = 0x1000;
+        bad_g0[3] = 0;
+        let mut bad_hdr = hdr;
+        bad_hdr[4] = 0x1000;
+        bad_hdr[5] = 0;
+        let bad_parsed = super::super::header_words(bad_hdr).unwrap();
+        let mut out_xforms2 = Vec::new();
+        let from_pre = key_of_header(
+            bad_parsed,
+            &mut last,
+            Some(&[bad_g0, g1]),
+            &[(0, xform0)],
+            Some(&mut out_xforms2),
+            false,
+            |_| 0,
+        )
+        .expect("pre-read bypasses header descriptor pointer and xform0 pointer");
+        assert_eq!(base.key, from_pre.key);
+        assert_eq!(base.places, from_pre.places);
+        assert_eq!(out_xforms2, vec![(0, xform0), (1, xform1)]);
+
+        // Verify `packed_ib_len` callback is used for packed index format 53.
+        let gp = make_geom(0, 0, 53, 6, 3, 4, packed_ib.as_ptr() as u64, vb.as_ptr() as u64, 12);
+        let p_hdr = super::super::header_words([1, 0, 1, 0, 0x1000, 0]).unwrap();
+        let mut ib_calls = 0usize;
+        let pk = key_of_header(p_hdr, &mut last, Some(&[gp]), &[], None, true, |addr| {
+            ib_calls += 1;
+            assert_eq!(addr, packed_ib.as_ptr() as u64);
+            64
+        })
+        .expect("packed key");
+        assert_eq!(ib_calls, 1);
+        assert_ne!(pk.key, Hasher::new(1).finish());
+
+        // Verify error classification matches `W_TOP`, `W_UPDATE`, `W_UNREADABLE`.
+        let top_h = super::super::header_words([0, 0, 1, 0, 0, 0]).unwrap();
+        assert_eq!(key_of_header(top_h, &mut last, None, &[], None, false, |_| 0).err(), Some(W_TOP));
+        let upd_h = super::super::header_words([1, 0x1, 1, 0, 0, 0]).unwrap();
+        assert_eq!(key_of_header(upd_h, &mut last, None, &[], None, false, |_| 0).err(), Some(W_UPDATE));
+        let bad_h = super::super::header_words([1, 0, 1, 0, 0x1000, 0]).unwrap();
+        assert_eq!(key_of_header(bad_h, &mut last, None, &[], None, false, |_| 0).err(), Some(W_UNREADABLE));
+        // Wrong pre-read slice length falls back to reading `parsed.descs`.
+        let fallback = key_of_header(parsed, &mut last, Some(&geoms[..1]), &[], None, false, |_| 0).expect("fallback");
+        assert_eq!(base.key, fallback.key);
+        // Zero packed-IB length yields `W_UNREADABLE`.
+        let p_hdr0 = super::super::header_words([1, 0, 1, 0, 0x1000, 0]).unwrap();
+        assert_eq!(key_of_header(p_hdr0, &mut last, Some(&[gp]), &[], None, true, |_| 0).err(), Some(W_UNREADABLE));
     }
 }
