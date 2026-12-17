@@ -59,6 +59,24 @@ const MAX_HOIST_PER_LOOP: usize = 16;
 // ---- Structural classification helpers ----
 
 impl Module {
+    /// Replaces `Op::Call` entries detached from every block with an empty `Op::Phi`
+    /// so passes scanning `0..self.insts.len()` after `drop_unused_functions()` (such as
+    /// `opt::wave_uniform_set`, `opt::fold_uniform_wave_reads`, and `opt::is_counted_scalar`)
+    /// cannot index stale compacted function IDs when a pre-pass precedes `optimise_with`.
+    pub(crate) fn scrub_detached_calls(&mut self) {
+        let mut live = vec![false; self.insts.len()];
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                live[i as usize] = true;
+            }
+        }
+        for (id, inst) in self.insts.iter_mut().enumerate() {
+            if !live[id] && matches!(inst.op, Op::Call(..)) {
+                inst.op = Op::Phi(Vec::new());
+            }
+        }
+    }
+
     fn dx_name(&self, f: u32) -> &str {
         let name = self
             .funcs
