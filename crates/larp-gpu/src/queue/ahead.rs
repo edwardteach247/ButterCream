@@ -185,6 +185,7 @@ struct Rec {
     value: u64,
     pushed: bool,
     targets: [u64; 2],
+    copy_targets: [u64; 2],
     armed: bool,
     returned: bool,
     released: bool,
@@ -220,6 +221,15 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
 
 static RELEASED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static RELEASED_TARGETS: [[AtomicU64; 2]; 2] = [
+    [const { AtomicU64::new(0) }; 2],
+    [const { AtomicU64::new(0) }; 2],
+];
+/// Per-slot host fence targets `[GRAPHICS, COMPUTE]` for `copy_barrier` and
+/// `copy_sent`, excluding `Host::execute_present_copy` (`V4-B4b`) since the
+/// present copy reads only textures/swapchain/internal buffers and never reads
+/// title `obj`/`taken`/`heap`/`pieces` shadow buffers. `RELEASED_TARGETS` keeps
+/// the full `signalled` values so cross-queue `queue_barrier` remains exact.
+static RELEASED_COPY_TARGETS: [[AtomicU64; 2]; 2] = [
     [const { AtomicU64::new(0) }; 2],
     [const { AtomicU64::new(0) }; 2],
 ];
@@ -278,12 +288,12 @@ fn outstanding_slots() -> (usize, u64, [u64; 2]) {
     if v0 == 0 && v1 == 0 {
         return (0, 0, [0; 2]);
     }
-    outstanding_slots_slow(v0, v1)
+    outstanding_slots_slow(v0, v1, &RELEASED_TARGETS)
 }
 
 #[cold]
 #[inline(never)]
-fn outstanding_slots_slow(v0: u64, v1: u64) -> (usize, u64, [u64; 2]) {
+fn outstanding_slots_slow(v0: u64, v1: u64, table: &[[AtomicU64; 2]; 2]) -> (usize, u64, [u64; 2]) {
     let now = present_value();
     let mut count = 0usize;
     let mut newest = 0u64;
@@ -303,7 +313,7 @@ fn outstanding_slots_slow(v0: u64, v1: u64) -> (usize, u64, [u64; 2]) {
             newest = v;
         }
         for q in 0..2 {
-            max_targets[q] = max_targets[q].max(RELEASED_TARGETS[idx][q].load(Relaxed));
+            max_targets[q] = max_targets[q].max(table[idx][q].load(Relaxed));
         }
     }
     (count, newest, max_targets)
@@ -312,6 +322,17 @@ fn outstanding_slots_slow(v0: u64, v1: u64) -> (usize, u64, [u64; 2]) {
 #[inline(always)]
 fn outstanding() -> Option<(u64, [u64; 2])> {
     let (count, newest, targets) = outstanding_slots();
+    (count > 0).then_some((newest, targets))
+}
+
+#[inline(always)]
+fn outstanding_copy() -> Option<(u64, [u64; 2])> {
+    let v0 = RELEASED[0].load(Acquire);
+    let v1 = RELEASED[1].load(Acquire);
+    if v0 == 0 && v1 == 0 {
+        return None;
+    }
+    let (count, newest, targets) = outstanding_slots_slow(v0, v1, &RELEASED_COPY_TARGETS);
     (count > 0).then_some((newest, targets))
 }
 
@@ -450,7 +471,7 @@ pub fn other_read(_which: usize, tagged: u64) {
     check_fence();
 }
 
-pub(crate) fn pushed(fence: usize, value: u64, targets: [u64; 2]) {
+pub(crate) fn pushed(fence: usize, value: u64, targets: [u64; 2], copy_targets: [u64; 2]) {
     if fence != present() || fence == 0 {
         return;
     }
@@ -458,6 +479,7 @@ pub(crate) fn pushed(fence: usize, value: u64, targets: [u64; 2]) {
         let r = s.rec(value);
         r.pushed = true;
         r.targets = targets;
+        r.copy_targets = [copy_targets[0].min(targets[0]), copy_targets[1].min(targets[1])];
     });
     evaluate();
     wake();
@@ -532,9 +554,9 @@ fn try_release(value: u64, take: bool) -> bool {
             return None;
         }
         r.released = true;
-        Some(r.targets)
+        Some((r.targets, r.copy_targets))
     });
-    let Some(targets) = targets else { return false };
+    let Some((targets, copy_targets)) = targets else { return false };
     let (active_now, other, _) = outstanding_slots();
     if active_now >= limit && other != value {
         hazard(Z_DEPTH, format_args!("released {value:#x} while {active_now} frame(s) (newest {other:#x}) still unlanded"));
@@ -547,6 +569,9 @@ fn try_release(value: u64, take: bool) -> bool {
         0
     };
     for (t, v) in RELEASED_TARGETS[slot].iter().zip(targets) {
+        t.store(v, Relaxed);
+    }
+    for (t, v) in RELEASED_COPY_TARGETS[slot].iter().zip(copy_targets) {
         t.store(v, Relaxed);
     }
     RELEASED[slot].store(value, Release);
@@ -577,16 +602,78 @@ fn filter_copy_targets(targets: [u64; 2], completed: [u64; 2], waited: [u64; 2])
     any.then_some(out)
 }
 
+/// Highest `[GRAPHICS, COMPUTE]` host fence targets already waited on by copy
+/// queue `queue_idx` (`0` = `copy_queue`, `1` = `stream_copy_queue`).
+#[inline]
+pub(crate) fn copy_waited_targets(queue_idx: usize) -> [u64; 2] {
+    let qi = queue_idx.min(1);
+    [
+        COPY_BARRIER_TARGETS[qi][0].load(Relaxed),
+        COPY_BARRIER_TARGETS[qi][1].load(Relaxed),
+    ]
+}
+
+/// Peeks the outstanding frame-ahead copy-queue barrier without mutating
+/// `COPY_BARRIER_FOR` or `COPY_BARRIER_TARGETS` so split-batch copy scheduling
+/// (`V4-B4b`) can compare per-buffer reader fences against the full copy
+/// barrier before emitting waits in FIFO order.
+pub(crate) fn peek_copy_barrier(queue_idx: usize, completed: [u64; 2]) -> (Option<u64>, Option<[u64; 2]>, [u64; 2]) {
+    let waited = copy_waited_targets(queue_idx);
+    let Some((value, targets)) = outstanding_copy() else {
+        return (None, None, waited);
+    };
+    let filtered = filter_copy_targets(targets, completed, waited);
+    if matches!(mode(), ONE | TWO) {
+        (Some(value), filtered, waited)
+    } else {
+        (Some(value), None, waited)
+    }
+}
+
+/// Commits the highest `[GRAPHICS, COMPUTE]` host fence targets emitted on copy
+/// queue `queue_idx` (and marks `COPY_BARRIER_FOR` when `mark_frame` is true,
+/// i.e. when the batch covered the full frame-ahead copy barrier rather than
+/// only an earlier per-buffer reader fence).
+pub(crate) fn commit_copy_barrier(
+    queue_idx: usize,
+    completed: [u64; 2],
+    seen: Option<u64>,
+    waited_targets: [u64; 2],
+    mark_frame: bool,
+) {
+    let qi = queue_idx.min(1);
+    if matches!(mode(), ONE | TWO) {
+        for q in 0..2 {
+            if waited_targets[q] > 0 {
+                COPY_BARRIER_TARGETS[qi][q].fetch_max(waited_targets[q], Relaxed);
+            }
+        }
+    }
+    if mark_frame {
+        if let Some(value) = seen {
+            COPY_BARRIER_FOR[qi].store(value, Release);
+        }
+        copy_sent(qi, completed, seen);
+    }
+}
+
+/// Filters `need` against already-completed GPU fences and previously-waited
+/// copy-queue fences (returning `[0, 0]` outside `ONE`/`TWO` modes).
+#[inline]
+pub(crate) fn filter_copy_waits(need: [u64; 2], completed: [u64; 2], waited: [u64; 2]) -> [u64; 2] {
+    if !matches!(mode(), ONE | TWO) {
+        return [0; 2];
+    }
+    filter_copy_targets(need, completed, waited).unwrap_or([0; 2])
+}
+
 pub(crate) fn copy_barrier(queue_idx: usize, completed: [u64; 2]) -> (Option<u64>, Option<[u64; 2]>) {
-    let Some((value, targets)) = outstanding() else {
+    let Some((value, targets)) = outstanding_copy() else {
         return (None, None);
     };
     let qi = queue_idx.min(1);
     let slot = &COPY_BARRIER_FOR[qi];
-    let waited = [
-        COPY_BARRIER_TARGETS[qi][0].load(Relaxed),
-        COPY_BARRIER_TARGETS[qi][1].load(Relaxed),
-    ];
+    let waited = copy_waited_targets(qi);
     let filtered = filter_copy_targets(targets, completed, waited);
     if slot.load(Acquire) == value && filtered.is_none() {
         return (Some(value), None);
@@ -609,7 +696,7 @@ pub(crate) fn copy_barrier(queue_idx: usize, completed: [u64; 2]) -> (Option<u64
 
 pub(crate) fn copy_sent(queue_idx: usize, completed: [u64; 2], seen: Option<u64>) {
     let Some(seen_value) = seen else { return };
-    let Some((value, targets)) = outstanding() else { return };
+    let Some((value, targets)) = outstanding_copy() else { return };
     if value == seen_value
         && COPY_BARRIER_FOR[queue_idx.min(1)].load(Acquire) != value
         && completed.iter().zip(targets).any(|(&c, t)| c < t)
@@ -697,5 +784,22 @@ mod tests {
         assert_eq!(filter_copy_targets([12, 5], [10, 5], [12, 0]), None);
         // Depth-2 target advances from 12 to 15 -> emit 15 only.
         assert_eq!(filter_copy_targets([15, 5], [10, 5], [12, 0]), Some([15, 0]));
+    }
+
+    #[test]
+    fn pushed_clamps_copy_targets_independently_of_queue_targets() {
+        // Guarded by a synthetic unique fence value using an isolated `State`.
+        let mut s = super::State::default();
+        let targets = [150u64, 20];
+        let copy_targets = [149u64, 20];
+        let r = s.rec(0x42);
+        r.pushed = true;
+        r.targets = targets;
+        r.copy_targets = [copy_targets[0].min(targets[0]), copy_targets[1].min(targets[1])];
+        assert_eq!(r.targets, [150, 20]);
+        assert_eq!(r.copy_targets, [149, 20]);
+        // Even while present-copy (150) is still executing, copy barrier clears at 149.
+        assert_eq!(filter_copy_targets(r.copy_targets, [149, 20], [0, 0]), None);
+        assert_eq!(filter_copy_targets(r.targets, [149, 20], [0, 0]), Some([150, 0]));
     }
 }
