@@ -9910,7 +9910,8 @@ fn copy_view(address: u64) -> (u64, u32) {
 
 /// Plans combined Work Graph `RtDecodeNode` + `RtPositionsNode` scratch layout
 /// and `RtIoDispatch` batches so batches sharing `(src_base, dst_base)` share
-/// `items_va` and co-launch in a single `MULTI_NODE_CPU_INPUT` `DispatchGraph`.
+/// `items_va` and fan out via `RtPrepEntryNode`'s `NodeOutput` edges (with
+/// `MULTI_NODE_CPU_INPUT` fallback).
 fn build_wg_rt_io_plan(
     decode_specs: &[megakernel::DecodeSpec],
     pos_specs: &[megakernel::PositionSpec],
@@ -9967,6 +9968,11 @@ fn try_wg_rt_decode_and_positions(
     }
     let (dec_items, pos_items, pos_byte_off, mut wg_dec, mut wg_pos) =
         build_wg_rt_io_plan(decode_specs, pos_specs, 0);
+    if wg_dec.iter().any(|b| b.total_groups > crate::indirect::PART)
+        || wg_pos.iter().any(|b| b.total_groups > crate::indirect::PART)
+    {
+        return false;
+    }
     let dec_bytes = dec_items.len() * std::mem::size_of::<megakernel::DecodeItem>();
     let pos_bytes = pos_items.len() * std::mem::size_of::<megakernel::PositionItem>();
     let total_bytes = (pos_byte_off + pos_bytes) as u64;
@@ -10031,6 +10037,9 @@ fn try_wg_rt_triangles(l: &HostList, specs: &[megakernel::TriangleSpec]) -> bool
         return false;
     }
     let (items, mut dispatches) = build_wg_rt_tri_plan(specs, 0);
+    if dispatches.iter().any(|b| b.total_groups > crate::indirect::PART) {
+        return false;
+    }
     let total_bytes = (items.len() * std::mem::size_of::<megakernel::TriangleItem>()) as u64;
     if total_bytes == 0 {
         return true;
@@ -13036,6 +13045,37 @@ mod live_parts_tests {
         assert_eq!(wg_tri[0].items_va, 0xDEAD_0000);
         assert_eq!(wg_tri[0].item_count, 1);
         assert_eq!(wg_tri[0].total_groups, 2);
+
+        // Paired `(decode, positions)` batches map cleanly into `RtPrepEntryRecord`.
+        let prep = crate::host::workgraphs::RtPrepEntryRecord::for_io_pair(wg_dec[0], wg_pos[0]);
+        assert_eq!(
+            prep.flags,
+            crate::host::workgraphs::RT_PREP_FLAG_DECODE | crate::host::workgraphs::RT_PREP_FLAG_POSITIONS
+        );
+        assert_eq!(prep.decode.item_offset_bytes, 0);
+        assert_eq!(prep.positions.item_offset_bytes, 32);
+
+        // Verify `#[repr(C)]` item layouts match `workgraphs.hlsl` byte offsets verbatim.
+        assert_eq!(std::mem::size_of::<megakernel::DecodeItem>(), 32);
+        assert_eq!(std::mem::offset_of!(megakernel::DecodeItem, dst_offset), 16);
+        assert_eq!(std::mem::offset_of!(megakernel::DecodeItem, group_start), 20);
+        assert_eq!(std::mem::offset_of!(megakernel::DecodeItem, group_end), 24);
+        assert_eq!(std::mem::size_of::<megakernel::PositionItem>(), 32);
+        assert_eq!(std::mem::offset_of!(megakernel::PositionItem, dst_offset), 16);
+        assert_eq!(std::mem::offset_of!(megakernel::PositionItem, group_start), 20);
+        assert_eq!(std::mem::offset_of!(megakernel::PositionItem, group_end), 24);
+        assert_eq!(std::mem::size_of::<megakernel::TriangleItem>(), 64);
+        assert_eq!(std::mem::offset_of!(megakernel::TriangleItem, uav_offset), 48);
+        assert_eq!(std::mem::offset_of!(megakernel::TriangleItem, group_start), 52);
+        assert_eq!(std::mem::offset_of!(megakernel::TriangleItem, group_end), 56);
+        assert_eq!(std::mem::offset_of!(megakernel::TriangleItem, threads), 60);
+
+        // `decoded_indices` always allocates full 12-byte triangle pairs (256 B aligned) for odd counts.
+        for tris in [1u32, 3, 5, 101] {
+            let alloc = super::decoded_indices(tris);
+            assert!(alloc >= u64::from(tris.div_ceil(2)) * 12);
+            assert_eq!(alloc % 256, 0);
+        }
     }
 
     #[test]
