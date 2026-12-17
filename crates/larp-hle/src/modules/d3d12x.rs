@@ -22,14 +22,78 @@ extern "system" fn create_device(
     device::create(adapter, parameters, iid, out)
 }
 
+const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
+
+/// Extracts the first failure `HRESULT`/`NTSTATUS` (exact 8-hex-digit `0xXXXXXXXX`
+/// token with severity bit 31 set) from `text`, preferring parenthesized
+/// `(0xXXXXXXXX)` tokens emitted by `windows_core::Error::fmt`.
+fn extract_failure_hresult(text: &str) -> Option<u32> {
+    let bytes = text.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut bare: Option<u32> = None;
+    for i in 0..bytes.len().saturating_sub(9) {
+        if bytes[i] != b'0' || !matches!(bytes[i + 1], b'x' | b'X') {
+            continue;
+        }
+        if i > 0 && is_ident(bytes[i - 1]) {
+            continue;
+        }
+        if i + 10 < bytes.len() && is_ident(bytes[i + 10]) {
+            continue;
+        }
+        let Ok(hex) = std::str::from_utf8(&bytes[i + 2..i + 10]) else {
+            continue;
+        };
+        let Ok(code) = u32::from_str_radix(hex, 16) else {
+            continue;
+        };
+        if (code & 0x8000_0000) == 0 {
+            continue;
+        }
+        if i > 0 && bytes[i - 1] == b'(' && i + 10 < bytes.len() && bytes[i + 10] == b')' {
+            return Some(code);
+        }
+        if bare.is_none() {
+            bare = Some(code);
+        }
+    }
+    bare
+}
+
+/// Resolves the exit code for [`host_gpu_failed`]: preserves the actual failure
+/// HRESULT (e.g. `0x80070057` `E_INVALIDARG` or `0x887A0006` `DXGI_ERROR_DEVICE_HUNG`)
+/// instead of masking every failure as `DXGI_ERROR_DEVICE_REMOVED` (`0x887A0005`),
+/// falling back to `0x887A0005` only when no failure HRESULT is present.
+fn failure_exit_code(what: &str) -> u32 {
+    let head = what
+        .split("; debug layer:")
+        .next()
+        .unwrap_or(what)
+        .split("; no debug layer messages")
+        .next()
+        .unwrap_or(what);
+    let (primary, removed) = match head.split_once("; device removed:") {
+        Some((p, r)) => (p, Some(r)),
+        None => (head, None),
+    };
+    let primary_hr = extract_failure_hresult(primary);
+    let removed_hr = removed.and_then(extract_failure_hresult);
+    match (primary_hr, removed_hr) {
+        (Some(hr), _) if hr != DXGI_ERROR_DEVICE_REMOVED => hr,
+        (_, Some(hr)) => hr,
+        (Some(hr), None) => hr,
+        (None, None) => DXGI_ERROR_DEVICE_REMOVED,
+    }
+}
+
 /// A host GPU failure ends the run like a crash: reported to the crash log,
 /// then the process ends as the console ends a title.
 fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     larp_loader::log_crash(&format!("larp: host GPU failure: {what}"));
-    const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
+    let code = failure_exit_code(what);
     // SAFETY: ends our own process.
-    unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };
+    unsafe { TerminateProcess(GetCurrentProcess(), code) };
     unreachable!("the process has ended")
 }
 
@@ -113,3 +177,52 @@ pub(crate) fn module() -> HleModule {
 
 /// Computes the experimental title-side HUD dimensions selected in settings.
 pub use larp_gpu::hud_layout::{enable_live, selected_edges, selected_virtual_size, set_active_virtual_size};
+
+#[cfg(test)]
+mod tests {
+    use super::{DXGI_ERROR_DEVICE_REMOVED, failure_exit_code};
+
+    #[test]
+    fn failure_exit_code_preserves_actual_hresult_and_falls_back_to_device_removed() {
+        // GH #2: non-TDR E_INVALIDARG must not be masked as DXGI_ERROR_DEVICE_REMOVED.
+        assert_eq!(
+            failure_exit_code(
+                "the pre-submission upload batch did not close (The parameter is incorrect. (0x80070057)); \
+                 no debug layer messages (LARP_D3D12_DEBUG=1)"
+            ),
+            0x8007_0057
+        );
+        // Device-removed reason when primary text has no HRESULT (e.g. DXGI_ERROR_DEVICE_HUNG).
+        assert_eq!(
+            failure_exit_code(
+                "host GPU device removed while 11 flights were in flight; \
+                 device removed: The GPU will not respond... (0x887A0006); no debug layer messages"
+            ),
+            0x887A_0006
+        );
+        // More specific device-removed reason overrides generic DXGI_ERROR_DEVICE_REMOVED primary.
+        assert_eq!(
+            failure_exit_code(
+                "reset failed (suspended (0x887A0005)); device removed: hung (0x887A0006)"
+            ),
+            0x887A_0006
+        );
+        // Specific primary HRESULT (E_INVALIDARG) wins over subsequent device-removed reason.
+        assert_eq!(
+            failure_exit_code(
+                "close failed (invalid arg (0x80070057)); device removed: hung (0x887A0006)"
+            ),
+            0x8007_0057
+        );
+        // Debug-layer payloads, 64-bit pointers, and zero/non-failure codes are ignored.
+        assert_eq!(
+            failure_exit_code(
+                "no host list at (0x0000021080070057) (0x00000000); debug layer: (0x80004005)"
+            ),
+            DXGI_ERROR_DEVICE_REMOVED
+        );
+        // Bare lowercase 8-digit failure HRESULT is still recognized.
+        assert_eq!(failure_exit_code("alloc failed: 0x8007000e"), 0x8007_000E);
+        assert_eq!(failure_exit_code("no host list for the copy queue"), DXGI_ERROR_DEVICE_REMOVED);
+    }
+}
