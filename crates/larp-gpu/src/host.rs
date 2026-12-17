@@ -3559,6 +3559,38 @@ fn bury(finished: u64) {
     drop(release_done);
 }
 
+/// Proactively flushes completed retired GPU/COM resources, orphaned
+/// `Owner::Taken` buffer marks, idle shadow windows, and finished upload arenas
+/// when the title destroys or recreates its upscaler / render-graph context
+/// (`L5-thanos-doomsday` `8f378041`). Re-entrancy-safe via `DRAINING`.
+pub(crate) fn drain_for_context_reset() {
+    static DRAINING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if DRAINING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            DRAINING.store(false, Ordering::Release);
+        }
+    }
+    let _clear = Clear;
+    let done = finished();
+    bury(done);
+    let orphans = crate::shadow::sweep_orphaned_taken();
+    crate::shadow::drain_for_context_reset();
+    crate::heapfeed::trim_uploads(done, now_ms());
+    if orphans > 0 {
+        let commit_free_mb = system_commit().map_or(0, |(used, limit)| limit.saturating_sub(used) >> 20);
+        tracing::info!(
+            orphans,
+            free_ram_mb = available_physical_ram().map_or(0, |v| v >> 20),
+            commit_free_mb,
+            "context reset: drained retired GPU objects and orphaned taken ranges"
+        );
+    }
+}
+
 /// Immediately offloads an already-settled release-only object to `larp-reaper`
 /// when `LARP_OPT_RELEASE_HELD` is active and within budget; else drops inline.
 pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
@@ -28496,15 +28528,56 @@ fn swap_chain_flags(tearing: bool, waitable: bool) -> DXGI_SWAP_CHAIN_FLAG {
     DXGI_SWAP_CHAIN_FLAG(flags)
 }
 
-/// The flags of a present at interval 0 for a specific presenter's tearing flag.
+/// `LARP_TEARING=auto|0|1` (`L5-thanos-doomsday` `8f378041`): `auto` (default)
+/// emits `DXGI_PRESENT_ALLOW_TEARING` only while the presentation window has
+/// focus (after the 250 ms debounce in [`window_focused`]) so unfocused/Alt-Tab
+/// DWM composition transitions do not flicker, without recreating the swap chain
+/// or altering `W9A-11` [`SwapChainPolicy`] / `ResizeBuffers` flags; `0` suppresses
+/// `DXGI_PRESENT_ALLOW_TEARING`; `1` always allows it whenever `SwapChainPolicy`
+/// enables tearing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TearingMode {
+    Off,
+    Auto,
+    Force,
+}
+
+fn parse_tearing_mode(val: Option<&str>) -> TearingMode {
+    match val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => TearingMode::Off,
+        Some("1" | "on" | "true" | "yes") => TearingMode::Force,
+        _ => TearingMode::Auto,
+    }
+}
+
+fn tearing_mode() -> TearingMode {
+    static MODE: OnceLock<TearingMode> = OnceLock::new();
+    *MODE.get_or_init(|| parse_tearing_mode(std::env::var("LARP_TEARING").ok().as_deref()))
+}
+
+#[inline]
+fn tearing_allowed_for(mode: TearingMode, policy_tearing: bool, focused: bool) -> bool {
+    match mode {
+        TearingMode::Off => false,
+        TearingMode::Auto => policy_tearing && focused,
+        TearingMode::Force => policy_tearing,
+    }
+}
+
+#[inline]
+fn effective_tearing(policy_tearing: bool) -> bool {
+    policy_tearing && tearing_allowed_for(tearing_mode(), true, window_focused())
+}
+
+/// The flags of a present at interval 0 for a resolved tearing allowance.
 fn present_flags_for(tearing: bool) -> DXGI_PRESENT {
     if tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
 }
 
-/// The flags of a present at interval 0 ([`TEARING`], for cross-module callers).
+/// The flags of a present at interval 0 ([`TEARING`], gated on focus).
 #[allow(dead_code)]
 pub(crate) fn present_flags() -> DXGI_PRESENT {
-    present_flags_for(TEARING.load(Ordering::Relaxed))
+    present_flags_for(effective_tearing(TEARING.load(Ordering::Relaxed)))
 }
 
 /// Presentation VSync policy (`03-gimzzy 4bc2dbc` + BC `LARP_FG_VSYNC`):
@@ -28580,7 +28653,7 @@ fn present_args_for(tearing: bool) -> (u32, DXGI_PRESENT) {
     let fg_vsync = fg_vsync_enabled()
         && crate::dlssfg::generated_each() != 0
         && !matches!(running, Some(crate::dlssfg::Generator::Dlss));
-    present_options(present_sync(), running, tearing, fg_vsync)
+    present_options(present_sync(), running, effective_tearing(tearing), fg_vsync)
 }
 
 pub(crate) fn present_args() -> (u32, DXGI_PRESENT) {
@@ -30474,15 +30547,16 @@ impl Host {
                 let result = if crate::draw::is_null_exec() {
                     windows::core::HRESULT(0)
                 } else {
+                    let tearing_now = effective_tearing(p.tearing);
                     let (interval, flags) = if streamline {
                         present_options(
                             present_sync(),
                             Some(crate::dlssfg::Generator::Dlss),
-                            p.tearing,
+                            tearing_now,
                             false,
                         )
                     } else if xefg_live {
-                        (0, present_flags_for(p.tearing))
+                        (0, present_flags_for(tearing_now))
                     } else {
                         present_args_for(p.tearing)
                     };
@@ -31386,6 +31460,13 @@ pub fn presentation_hwnd() -> *mut std::ffi::c_void {
 pub fn window_destroyed(hwnd: *mut std::ffi::c_void) {
     if clear_if_shown(&SHOWN_IN, HWND(hwnd)) {
         crate::outputrate::note_window(0);
+        let mut saved = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+        if saved.as_ref().is_some_and(|w| w.hwnd == hwnd as usize) {
+            *saved = None;
+            BORDERLESS_NOW.store(false, Ordering::Release);
+        }
+        WINDOW_FOCUSED.store(true, Ordering::Release);
+        FOCUS_LOST_AT_MS.store(0, Ordering::Release);
     }
 }
 
@@ -32979,6 +33060,88 @@ pub fn erase_background(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize
 const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
 /// The window back as it was, if it is borderless ([`set_borderless`]).
 const WM_APP_WINDOWED: u32 = 0x8000 + 0x4D;
+/// Private message posted on focus return (Alt-Tab back) to re-assert borderless
+/// bounds/style idempotently without flashing (`0x4E` is `WM_APP_DISPLAY_AWAKE`).
+const WM_APP_REFOCUS: u32 = 0x8000 + 0x4F;
+
+static WINDOW_FOCUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static FOCUS_LOST_AT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BORDERLESS_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SWITCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct SwitchingGuard;
+impl Drop for SwitchingGuard {
+    fn drop(&mut self) {
+        SWITCHING.store(false, Ordering::Release);
+    }
+}
+
+/// Stray focus-loss blips under 250 ms (toasts, recapture) do not suppress
+/// tearing or re-trigger borderless Z-order/frame changes (`L5-thanos-doomsday`).
+const FOCUS_LOSS_DEBOUNCE_MS: u64 = 250;
+
+#[inline]
+fn focus_effective(raw_focused: bool, lost_at_ms: u64, now_ms: u64) -> bool {
+    raw_focused || (lost_at_ms != 0 && now_ms.saturating_sub(lost_at_ms) < FOCUS_LOSS_DEBOUNCE_MS)
+}
+
+fn focus_clock_ms() -> u64 {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    (EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64).saturating_add(1)
+}
+
+/// Whether the presentation window currently has foreground focus (with 250 ms
+/// focus-loss debounce). Single relaxed load while focused.
+#[inline]
+pub(crate) fn window_focused() -> bool {
+    if WINDOW_FOCUSED.load(Ordering::Relaxed) {
+        return true;
+    }
+    focus_effective(false, FOCUS_LOST_AT_MS.load(Ordering::Acquire), focus_clock_ms())
+}
+
+#[inline]
+fn focus_from_message(message: u32, wparam: usize) -> Option<bool> {
+    match message {
+        WM_ACTIVATEAPP => Some(wparam != 0),
+        WM_ACTIVATE => Some((wparam & 0xFFFF) != WA_INACTIVE as usize && (wparam >> 16) == 0),
+        WM_SETFOCUS => Some(true),
+        WM_KILLFOCUS => Some(false),
+        _ => None,
+    }
+}
+
+pub(crate) fn set_window_focused(focused: bool) {
+    if SWITCHING.load(Ordering::Acquire) {
+        return;
+    }
+    let prev = WINDOW_FOCUSED.swap(focused, Ordering::AcqRel);
+    if prev == focused {
+        return;
+    }
+    let now = focus_clock_ms();
+    if focused {
+        let lost = FOCUS_LOST_AT_MS.swap(0, Ordering::AcqRel);
+        if lost != 0 && now.saturating_sub(lost) < FOCUS_LOSS_DEBOUNCE_MS {
+            tracing::debug!(
+                elapsed_ms = now.saturating_sub(lost),
+                "window focus blip (<250 ms) absorbed without tearing/borderless transition"
+            );
+            return;
+        }
+        let shown = SHOWN_IN.load(Ordering::Acquire);
+        if shown != 0 && BORDERLESS_NOW.load(Ordering::Acquire) {
+            // SAFETY: asynchronous post to the presentation window's message loop.
+            let _ = unsafe {
+                PostMessageW(Some(HWND(shown as *mut _)), WM_APP_REFOCUS, WPARAM(0), LPARAM(0))
+            };
+        }
+        tracing::debug!("window focus restored: tearing re-enabled and borderless check queued");
+    } else {
+        FOCUS_LOST_AT_MS.store(now, Ordering::Release);
+        tracing::debug!("window focus lost: suppressing tearing after 250 ms debounce");
+    }
+}
 
 /// Makes the shown window borderless over its monitor (`on`) or puts it
 /// back as it was, as Alt+Enter does, on the window's own thread. False if
@@ -33011,6 +33174,9 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
             MONITOR_CHANGED.store(true, Ordering::Relaxed);
             crate::outputrate::bump_display_revision();
         }
+        if let Some(focused) = focus_from_message(message, wparam) {
+            set_window_focused(focused);
+        }
     }
     if crate::display_awake::on_window_message(hwnd, message, wparam, shown) {
         return true;
@@ -33018,6 +33184,8 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     if message == WM_APP_BORDERLESS {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             switch_borderless(HWND(hwnd));
+        } else {
+            reassert_borderless(HWND(hwnd));
         }
         return true;
     }
@@ -33025,6 +33193,10 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
             switch_borderless(HWND(hwnd));
         }
+        return true;
+    }
+    if message == WM_APP_REFOCUS {
+        reassert_borderless(HWND(hwnd));
         return true;
     }
     // Alt held: bit 29 of the key's flags.
@@ -33114,9 +33286,79 @@ fn restored_style(saved: isize, current: isize) -> isize {
     (saved & !visible) | (current & visible)
 }
 
+/// Opt-in 1px-short Composed Flip borderless (`LARP_BORDERLESS_SHORT=1`) for 240 Hz+ DSC displays.
+fn borderless_short_px() -> i32 {
+    if !on_wine() && std::env::var("LARP_BORDERLESS_SHORT").is_ok_and(|v| v.trim() == "1") {
+        1
+    } else {
+        0
+    }
+}
+
+/// Whether `hwnd`'s physical window rectangle and `GWL_STYLE` already match the
+/// target borderless configuration, allowing [`reassert_borderless`] to skip
+/// `SetWindowPos(..., SWP_FRAMECHANGED)`.
+fn borderless_already_exact(rect: RECT, monitor: RECT, short_px: i32, style: isize, wine: bool) -> bool {
+    let target_bottom = monitor.bottom.saturating_sub(short_px);
+    rect.left == monitor.left
+        && rect.top == monitor.top
+        && rect.right == monitor.right
+        && rect.bottom == target_bottom
+        && style == borderless_style(style, wine)
+}
+
+/// Idempotently re-asserts borderless bounds/style on focus return (or repeat
+/// `WM_APP_BORDERLESS`), checking `GetWindowRect` and `GWL_STYLE` before calling
+/// `SetWindowPos(..., SWP_FRAMECHANGED)` (`L5-thanos-doomsday` `8f378041`).
+fn reassert_borderless(hwnd: HWND) {
+    if !BORDERLESS_NOW.load(Ordering::Acquire) || SWITCHING.load(Ordering::Acquire) {
+        return;
+    }
+    let _dpi = PerMonitorDpiAwareness::enter();
+    let Some(m) = monitor_rect_pixels(hwnd) else {
+        return;
+    };
+    let wine = on_wine();
+    let short_px = borderless_short_px();
+    // SAFETY: plain window/monitor queries and borderless correction on the window's thread.
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            return;
+        }
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_ok()
+            && borderless_already_exact(rect, m, short_px, style, wine)
+        {
+            return;
+        }
+        if SWITCHING.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _switching = SwitchingGuard;
+        let want_style = borderless_style(style, wine);
+        if want_style != style {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, want_style);
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            m.left,
+            m.top,
+            m.right - m.left,
+            (m.bottom - m.top).saturating_sub(short_px),
+            SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
 /// is one, puts back its frame, place and size. On the window's thread.
 fn switch_borderless(hwnd: HWND) {
+    if SWITCHING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _switching = SwitchingGuard;
     let _dpi = PerMonitorDpiAwareness::enter();
     // Not held while the window is moved: that sends it messages.
     let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -33137,15 +33379,18 @@ fn switch_borderless(hwnd: HWND) {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
             );
+            BORDERLESS_NOW.store(false, Ordering::Release);
             tracing::debug!("Alt+Enter: the window is back as it was");
             return;
         }
         let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
         let Some(m) = monitor_rect_pixels(hwnd) else {
+            BORDERLESS_NOW.store(false, Ordering::Release);
             tracing::warn!("Alt+Enter: the window's monitor is not known; the window stays as it is");
             return;
         };
         if GetWindowPlacement(hwnd, &mut placement).is_err() {
+            BORDERLESS_NOW.store(false, Ordering::Release);
             tracing::warn!("Alt+Enter: the window's place is not known; the window stays as it is");
             return;
         }
@@ -33165,14 +33410,7 @@ fn switch_borderless(hwnd: HWND) {
         if output.0 > 0 && output.1 > 0 {
             OVERSIZED_SWAPCHAIN.store(is_oversized(output, Some(mon_size)), Ordering::Relaxed);
         }
-        // Opt-in 1px-short Composed Flip borderless (`LARP_BORDERLESS_SHORT=1`) for 240 Hz+ DSC displays.
-        let short_px = if !on_wine()
-            && std::env::var("LARP_BORDERLESS_SHORT").is_ok_and(|v| v.trim() == "1")
-        {
-            1
-        } else {
-            0
-        };
+        let short_px = borderless_short_px();
         let target_w = m.right - m.left;
         let target_h = (m.bottom - m.top).saturating_sub(short_px);
         let _ = SetWindowPos(
@@ -33192,6 +33430,11 @@ fn switch_borderless(hwnd: HWND) {
         let applied_ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(Windowed { hwnd: hwnd.0 as usize, style, ex_style, placement });
+        BORDERLESS_NOW.store(true, Ordering::Release);
+        if foreground {
+            WINDOW_FOCUSED.store(true, Ordering::Release);
+            FOCUS_LOST_AT_MS.store(0, Ordering::Release);
+        }
         tracing::info!(
             left = m.left,
             top = m.top,
@@ -34613,6 +34856,59 @@ mod pending_write_tests {
         let wine = borderless_style(maximized, true);
         assert_eq!(wine & (WS_MAXIMIZE.0 as isize), 0);
         assert_ne!(wine & (WS_POPUP.0 as isize), 0);
+    }
+
+    #[test]
+    fn borderless_reassert_idempotency_and_focus_tearing_gate() {
+        let mon = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let exact = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let short = RECT { left: 0, top: 0, right: 2560, bottom: 1439 };
+        let drifted = RECT { left: 1, top: 0, right: 2560, bottom: 1440 };
+        let native_ok = WS_VISIBLE.0 as isize;
+        let wine_ok = (WS_VISIBLE | WS_POPUP).0 as isize;
+        let framed = (WS_VISIBLE | WS_OVERLAPPEDWINDOW).0 as isize;
+        let maximized = (WS_VISIBLE | WS_MAXIMIZE).0 as isize;
+
+        assert!(borderless_already_exact(exact, mon, 0, native_ok, false));
+        assert!(!borderless_already_exact(drifted, mon, 0, native_ok, false));
+        assert!(!borderless_already_exact(exact, mon, 0, framed, false));
+        assert!(!borderless_already_exact(exact, mon, 0, maximized, false));
+        assert!(borderless_already_exact(short, mon, 1, native_ok, false));
+        assert!(!borderless_already_exact(exact, mon, 1, native_ok, false));
+        assert!(!borderless_already_exact(exact, mon, 0, native_ok, true));
+        assert!(borderless_already_exact(exact, mon, 0, wine_ok, true));
+
+        assert_eq!(focus_from_message(WM_ACTIVATEAPP, 1), Some(true));
+        assert_eq!(focus_from_message(WM_ACTIVATEAPP, 0), Some(false));
+        assert_eq!(focus_from_message(WM_ACTIVATE, WA_ACTIVE as usize), Some(true));
+        assert_eq!(focus_from_message(WM_ACTIVATE, WA_INACTIVE as usize), Some(false));
+        assert_eq!(focus_from_message(WM_ACTIVATE, (1 << 16) | WA_ACTIVE as usize), Some(false));
+        assert_eq!(focus_from_message(WM_SETFOCUS, 0), Some(true));
+        assert_eq!(focus_from_message(WM_KILLFOCUS, 0), Some(false));
+        assert_eq!(focus_from_message(WM_SIZE, 0), None);
+
+        assert!(focus_effective(true, 100, 1000));
+        assert!(focus_effective(false, 100, 100 + FOCUS_LOSS_DEBOUNCE_MS - 1));
+        assert!(!focus_effective(false, 100, 100 + FOCUS_LOSS_DEBOUNCE_MS));
+        assert!(!focus_effective(false, 0, 100));
+
+        assert_eq!(parse_tearing_mode(None), TearingMode::Auto);
+        assert_eq!(parse_tearing_mode(Some("auto")), TearingMode::Auto);
+        assert_eq!(parse_tearing_mode(Some("0")), TearingMode::Off);
+        assert_eq!(parse_tearing_mode(Some("off")), TearingMode::Off);
+        assert_eq!(parse_tearing_mode(Some("1")), TearingMode::Force);
+        assert_eq!(parse_tearing_mode(Some("on")), TearingMode::Force);
+
+        assert!(tearing_allowed_for(TearingMode::Auto, true, true));
+        assert!(!tearing_allowed_for(TearingMode::Auto, true, false));
+        assert!(!tearing_allowed_for(TearingMode::Auto, false, true));
+        assert!(tearing_allowed_for(TearingMode::Force, true, false));
+        assert!(!tearing_allowed_for(TearingMode::Force, false, true));
+        assert!(!tearing_allowed_for(TearingMode::Off, true, true));
+
+        assert_ne!(WM_APP_REFOCUS, WM_APP_BORDERLESS);
+        assert_ne!(WM_APP_REFOCUS, WM_APP_WINDOWED);
+        assert_ne!(WM_APP_REFOCUS, crate::display_awake::WM_APP_DISPLAY_AWAKE);
     }
 
     #[test]

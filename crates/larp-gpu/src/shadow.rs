@@ -4304,11 +4304,14 @@ impl Shadow {
         // half in this one (`taken_in` is empty, without allocating, when
         // nothing is taken). Windows only: a title buffer's copy mirrors its
         // own range as before.
-        let taken = if self.window && !self.owned && self.skip_taken {
+        let mut taken = if self.window && !self.owned && self.skip_taken {
             crate::regions::taken_in(from, to)
         } else {
             Vec::new()
         };
+        if !taken.is_empty() && reclaim_orphaned_taken(from, to - from) > 0 {
+            taken = crate::regions::taken_in(from, to);
+        }
         if !taken.is_empty() {
             let mut copied = 0;
             for (lo, hi) in outside(from, to, taken) {
@@ -6870,7 +6873,14 @@ pub(crate) enum Registered {
 /// creation of a buffer object of `crate::bufobj` this registration is the
 /// object's, and other title buffers still registered over its bytes are
 /// let go the same way.
+/// Serializes rare orphaned-`Owner::Taken` reclamation (write lock, acquired only
+/// when a candidate is absent from `BUFFERS`) against in-flight [`register`] calls
+/// (read lock) so a freshly-taken range cannot be untaken between `regions::take`
+/// and its `BUFFERS` insert.
+static TAKEN_REG_LOCK: RwLock<()> = RwLock::new(());
+
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
+    let _reg = TAKEN_REG_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let class = crate::wcheap::registering(start as usize, len as usize);
     insert(resource, start, len, class);
 }
@@ -7179,6 +7189,64 @@ pub(crate) fn readback_written(start: u64) -> bool {
 /// without probing `BUFFERS` or `ShadowDir` (`crate::copyback::readbacks::closing`).
 pub(crate) fn readback_written_shadow(shadow: &Arc<Shadow>) {
     owned_upload(shadow, Upload::Readback);
+}
+
+/// Whether `BUFFERS` currently holds a live GPU-owned (`taken`) entry at `start`.
+pub(crate) fn is_taken_live(start: u64) -> bool {
+    buffers()
+        .range((start, 0)..=(start, usize::MAX))
+        .any(|(_, e)| e.taken)
+}
+
+fn reclaim_orphaned_starts(starts: Vec<usize>) -> usize {
+    let candidates: Vec<usize> = starts.into_iter().filter(|&s| !is_taken_live(s as u64)).collect();
+    if candidates.is_empty() {
+        return 0;
+    }
+    let _reg = TAKEN_REG_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    let mut reclaimed = 0usize;
+    for start in candidates {
+        if is_taken_live(start as u64) {
+            continue;
+        }
+        if let Some(end) = crate::regions::untake(start) {
+            crate::copyback::readbacks::released(start);
+            let_go_taken(start as u64, Some(end));
+            reclaimed += 1;
+        }
+    }
+    reclaimed
+}
+
+/// Untakes any `Owner::Taken` entries overlapping `[at, at + len)` whose buffer
+/// is no longer live in `BUFFERS` (e.g. freed during a live upscaler or
+/// render-graph context reset without passing through `gbuf_release_parts`).
+///
+/// Must be called without holding `LOOSE` or `BUFFERS`.
+pub(crate) fn reclaim_orphaned_taken(at: usize, len: usize) -> usize {
+    if len == 0 || !crate::regions::touches_taken(at, len) {
+        return 0;
+    }
+    reclaim_orphaned_starts(crate::regions::taken_meeting(at, len))
+}
+
+/// Sweeps every `Owner::Taken` entry across the address space and untakes any
+/// whose buffer is no longer registered in `BUFFERS` (called on live upscaler /
+/// render-graph context resets; `L5-thanos-doomsday` `8f378041`).
+///
+/// Must be called without holding `LOOSE` or `BUFFERS`.
+pub(crate) fn sweep_orphaned_taken() -> usize {
+    if crate::regions::taken_now()[0] == 0 {
+        return 0;
+    }
+    reclaim_orphaned_starts(crate::regions::taken_meeting(0, usize::MAX))
+}
+
+/// Drains idle shadow windows and finished upload arenas on a live upscaler /
+/// render-graph context reset (`L5-thanos-doomsday` `8f378041`).
+pub(crate) fn drain_for_context_reset() {
+    let_go_idle();
+    trim_uploads(crate::host::finished(), crate::host::now_ms());
 }
 
 /// Removes the taken copy and tells the heap pass which addresses can be mirrored
@@ -10340,9 +10408,14 @@ fn window_reach(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> (
 
 #[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
-    let map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
     let grid = loose_window_grid();
     let (start, len) = window_of(address, end, grid);
+    // Reclaim any orphaned `Owner::Taken` entries left behind by a live reset
+    // before acquiring `LOOSE` so lock order stays consistent.
+    if crate::regions::touches_taken(start as usize, len as usize) {
+        reclaim_orphaned_taken(start as usize, len as usize);
+    }
+    let map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
     // Clamped clear of taken buffers, and whether it is still over one,
     // from one read of the region map (`window_clear_of_taken`, `#392`).
     let (start, len, over_taken) =
@@ -11988,5 +12061,39 @@ mod shadow_dir_tests {
         let grid = super::loose_window_grid();
         assert_eq!(super::window_watch((grid + 0x100, grid + 0x200)), (grid, grid * 2));
         assert_eq!(super::window_watch((u64::MAX - 10, u64::MAX)), (u64::MAX & !(grid - 1), u64::MAX));
+    }
+
+    #[test]
+    fn reclaim_orphaned_taken_drops_orphans_and_keeps_live_entries() {
+        let orphan_a = 0x7100_D000_0000usize;
+        let orphan_b = 0x7100_D002_0000usize;
+        let live_c = 0x7100_D004_0000usize;
+        let len = 0x4000usize;
+        assert!(crate::regions::take(orphan_a, len));
+        assert!(crate::regions::take(orphan_b, len));
+        assert!(crate::regions::take(live_c, len));
+        super::insert(
+            0xCAFE,
+            live_c as u64,
+            len as u64,
+            super::Registered::Taken { initial_data: false, ring: false },
+        );
+        assert!(super::is_taken_live(live_c as u64));
+        assert!(!super::is_taken_live(orphan_a as u64));
+
+        // Scoped reclaim untakes `orphan_a` and leaves `live_c` untouched.
+        assert_eq!(super::reclaim_orphaned_taken(orphan_a, 0x60000), 2);
+        assert!(!crate::regions::touches_taken(orphan_a, len));
+        assert!(!crate::regions::touches_taken(orphan_b, len));
+        assert!(crate::regions::touches_taken(live_c, len));
+        assert!(super::is_taken_live(live_c as u64));
+
+        // Once the live `BUFFERS` entry is removed, `taken_meeting(0, usize::MAX)`
+        // exposes it as an orphan and `reclaim_orphaned_starts` reclaims it.
+        super::unregister(0xCAFE, live_c as u64);
+        assert!(!super::is_taken_live(live_c as u64));
+        assert!(crate::regions::taken_meeting(0, usize::MAX).contains(&live_c));
+        assert_eq!(super::reclaim_orphaned_starts(vec![live_c]), 1);
+        assert!(!crate::regions::touches_taken(live_c, len));
     }
 }
