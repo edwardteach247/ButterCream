@@ -69,7 +69,7 @@ pub(crate) fn unpack(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::emit::bitcode::{Term, opt};
+    use crate::emit::bitcode::{Attr, Op, Term, opt};
 
     fn reference(word: u32, field: u32) -> [u32; 3] {
         let indices = [word & field, (word >> 10) & field, (word >> 20) & field];
@@ -85,6 +85,11 @@ mod tests {
     // the older unpack-then-test rule, without running a graphics driver.
     fn check(word: u32, field: u32) {
         let mut m = Module::default();
+        let voidt = m.void();
+        let fn_ty = m.func_ty(voidt, vec![]);
+        m.ptr(fn_ty);
+        let ok_fn = m.function("test.pass", fn_ty, Some(Attr::NoUnwind), false);
+        let bad_fn = m.function("test.fail", fn_ty, Some(Attr::NoUnwind), false);
         let start = m.new_block();
         let pass = m.new_block();
         let fail = m.new_block();
@@ -97,12 +102,22 @@ mod tests {
             good = m.bin(start, Bin::And, good, same);
         }
         m.terminate(start, Term::CondBr(good, pass, fail));
+        m.call(pass, ok_fn, vec![]);
         m.terminate(pass, Term::Ret);
+        m.call(fail, bad_fn, vec![]);
         m.terminate(fail, Term::Ret);
-        m.optimise(opt::FOLD);
+        m.optimise(opt::FOLD | opt::DEAD);
+        let reached = |name: &str| {
+            m.blocks[start].body.iter().any(|&id| {
+                matches!(m.insts[id as usize].op, Op::Call(cf, _) if m.funcs[cf as usize].name == name)
+            })
+        };
         assert!(
-            matches!(m.blocks[start].term, Some(Term::Br(b)) if b == pass),
-            "{word:#x} {field:#x}"
+            matches!(m.blocks[start].term, Some(Term::Ret))
+                && reached("test.pass")
+                && !reached("test.fail"),
+            "{word:#x} {field:#x} term={:?}",
+            m.blocks[start].term
         );
     }
 
