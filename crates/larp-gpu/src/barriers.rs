@@ -4069,7 +4069,6 @@ pub(crate) fn clamp_before(list: &HostList, src: &ID3D12Resource, count: Option<
     if !scoped_indirect_widen_enabled() {
         return;
     }
-    list.mark_gpu_clamp_work();
     let (mut sync_before, access_before) = if exact_clamp_sync_enabled() {
         (
             SYNC_COMPUTE_SHADING | SYNC_COPY | SYNC_CLEAR_UAV,
@@ -4081,6 +4080,19 @@ pub(crate) fn clamp_before(list: &HostList, src: &ID3D12Resource, count: Option<
     if (list.stage_state() & STAGE_RAYTRACING) != 0 && (sync_before & SYNC_ALL) == 0 {
         sync_before |= SYNC_RAYTRACING;
     }
+    if (barrier_flags() & BF_DEDUP_GLOBAL) != 0
+        && let Some(prev) = list.last_global_barrier()
+        && global_subsumed_by(
+            Global {
+                sync: [sync_before, SYNC_COMPUTE_SHADING],
+                access: [access_before, ACCESS_SHADER_RESOURCE],
+            },
+            prev,
+        )
+    {
+        return;
+    }
+    list.mark_gpu_clamp_work();
     let src_raw = src.as_raw();
     let mut barriers = [
         Buffer {
@@ -6891,6 +6903,7 @@ pub(crate) fn cull_chain_wait(list: &HostList, after: bool) {
     }
     let _ = after;
     record(&list.list7, &[FULL], &[], &[]);
+    list.set_last_global_barrier(FULL);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }

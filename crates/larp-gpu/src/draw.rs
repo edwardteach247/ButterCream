@@ -17661,9 +17661,14 @@ impl State {
         omm_tls_vertex_store(pos_title_va, generation);
     }
 
-    /// `V3-6.3` Work Graphs compute -> mesh culling bridge: when a culling compute
-    /// pass produced 1D indirect mesh launch args on this list and Work Graphs are
-    /// ready, compact/clamp them via `CullMeshBridgeNode` into a scratch slot.
+    /// `V3-6.3` / `V4-D3` Work Graphs compute -> mesh culling bridge: when a culling
+    /// compute pass produced 1D indirect mesh launch args on this list and Work
+    /// Graphs are ready, compact/clamp them via `CullMeshBridgeNode` into a scratch
+    /// slot. All cheap readiness, alignment, bounds, and scratch checks happen
+    /// BEFORE `flush_mdei` / `clamp_before`; if `dispatch_cull_mesh_bridge` ever
+    /// records a fallback while `list10` and `ready()` are both true (meaning the
+    /// immutable `CullMeshBridgeNode` entrypoint is absent), the process-wide latch
+    /// disables subsequent attempts so no further `clamp_before` barriers leak.
     #[cold]
     #[inline(never)]
     fn try_workgraph_cull_mesh_bridge(
@@ -17672,22 +17677,51 @@ impl State {
         args_buf_raw: *mut std::ffi::c_void,
         offset: u64,
         stride: u32,
+        args_left_bytes: u64,
     ) -> Option<(ID3D12Resource, *mut std::ffi::c_void, u64)> {
-        if !self.cull_chain_dispatched
-            || stride != 12
-            || !crate::host::workgraphs::ready()
-            || list.list10.is_none()
-        {
+        use crate::host::workgraphs::{self, NodeKind};
+
+        if !should_try_workgraph_cull_mesh_bridge(
+            self.cull_chain_dispatched,
+            1,
+            true,
+            stride,
+            args_left_bytes,
+            workgraphs::ready(),
+            list.list10.is_some(),
+            cull_mesh_bridge_unavailable(),
+        ) {
+            self.cull_chain_dispatched = false;
+            return None;
+        }
+        let (dispatches_before, _, fallbacks_before) = workgraphs::stats_for(NodeKind::CullMeshBridge);
+        if !CULL_MESH_BRIDGE_SUCCEEDED.load(Ordering::Relaxed) && dispatches_before == 0 && fallbacks_before > 0 {
+            CULL_MESH_BRIDGE_UNAVAILABLE.store(true, Ordering::Relaxed);
+            self.cull_chain_dispatched = false;
             return None;
         }
         // SAFETY: `args_buf_raw` is kept alive on `list` for the whole recording.
         let src = unsafe { ID3D12Resource::from_raw_borrowed(&args_buf_raw) }?;
         let src_gpu = unsafe { src.GetGPUVirtualAddress() }.checked_add(offset)?;
+        if !src_gpu.is_multiple_of(4) {
+            self.cull_chain_dispatched = false;
+            return None;
+        }
         let (dst, dst_at) = list.indirect_slot(12)?;
         let dst_gpu = unsafe { dst.GetGPUVirtualAddress() }.checked_add(dst_at)?;
+        // Flush any open MDEI batch before `clamp_before` / `DispatchGraph` alters compute state.
+        self.flush_mdei(list);
         crate::barriers::clamp_before(list, src, None);
-        if !crate::host::workgraphs::dispatch_cull_mesh_bridge(list, 0, src_gpu, dst_gpu, 0, 0, true) {
+        if !workgraphs::dispatch_cull_mesh_bridge(list, 0, src_gpu, dst_gpu, 0, 0, true) {
+            let (_, _, fallbacks_after) = workgraphs::stats_for(NodeKind::CullMeshBridge);
+            if fallbacks_after > fallbacks_before {
+                CULL_MESH_BRIDGE_UNAVAILABLE.store(true, Ordering::Relaxed);
+            }
+            self.cull_chain_dispatched = false;
             return None;
+        }
+        if !CULL_MESH_BRIDGE_SUCCEEDED.load(Ordering::Relaxed) {
+            CULL_MESH_BRIDGE_SUCCEEDED.store(true, Ordering::Relaxed);
         }
         list.note_compute_stage();
         crate::barriers::clamp_after(list, &dst);
@@ -18710,11 +18744,21 @@ impl State {
                 && self.cull_chain_dispatched
                 && max == 1
                 && count.is_none()
-                && let Some((buf, raw, at)) = self.try_workgraph_cull_mesh_bridge(list, args_buf_raw, offset, stride)
+                && stride == 12
+                && args_left_bytes >= 12
+                && crate::host::workgraphs::ready()
+                && !cull_mesh_bridge_unavailable()
+                && let Some((buf, raw, at)) =
+                    self.try_workgraph_cull_mesh_bridge(list, args_buf_raw, offset, stride, args_left_bytes)
             {
                 ran_compute = true;
                 (Some(buf), raw, at, kind, stride)
             } else {
+                // Consume `cull_chain_dispatched` on the matching indirect mesh draw even
+                // when the bridge is disabled/ineligible or the draw returns early via MDEI.
+                if kind == MESH && self.cull_chain_dispatched {
+                    self.cull_chain_dispatched = false;
+                }
                 (None, args_buf_raw, offset, kind, stride)
             };
             #[cfg(feature = "diagnostics")]
@@ -23858,6 +23902,38 @@ fn note_indirect_ser_fallback_cold(
     }
 }
 
+/// Process-wide latches for `CullMeshBridgeNode` availability (`V4-D3`).
+static CULL_MESH_BRIDGE_UNAVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CULL_MESH_BRIDGE_SUCCEEDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline(always)]
+fn cull_mesh_bridge_unavailable() -> bool {
+    CULL_MESH_BRIDGE_UNAVAILABLE.load(Ordering::Relaxed)
+}
+
+/// Pure eligibility gate for `State::try_workgraph_cull_mesh_bridge` (`V4-D3`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+const fn should_try_workgraph_cull_mesh_bridge(
+    cull_chain_dispatched: bool,
+    max: u32,
+    count_is_none: bool,
+    stride: u32,
+    args_left_bytes: u64,
+    workgraphs_ready: bool,
+    has_list10: bool,
+    unavailable: bool,
+) -> bool {
+    cull_chain_dispatched
+        && max == 1
+        && count_is_none
+        && stride == 12
+        && args_left_bytes >= 12
+        && workgraphs_ready
+        && has_list10
+        && !unavailable
+}
+
 fn is_cull_chain_pipeline(p: &HostPipeline) -> bool {
     p.stages.iter().any(|s| s.shader.cull)
 }
@@ -24183,5 +24259,21 @@ mod r2_integration_tests {
         assert_ne!(g1, 0);
         assert_ne!(g2, 0);
         assert_ne!(g1, g2);
+    }
+
+    #[test]
+    fn workgraph_cull_mesh_bridge_gate_skips_when_off_or_ineligible() {
+        // Eligible only when all preconditions hold.
+        assert!(should_try_workgraph_cull_mesh_bridge(true, 1, true, 12, 12, true, true, false));
+        assert!(should_try_workgraph_cull_mesh_bridge(true, 1, true, 12, 64, true, true, false));
+        // `LARP_WORK_GRAPHS=off` (`workgraphs_ready == false`): never runs or emits barriers.
+        assert!(!should_try_workgraph_cull_mesh_bridge(true, 1, true, 12, 64, false, true, false));
+        assert!(!should_try_workgraph_cull_mesh_bridge(false, 1, true, 12, 64, true, true, false));
+        assert!(!should_try_workgraph_cull_mesh_bridge(true, 2, true, 12, 64, true, true, false));
+        assert!(!should_try_workgraph_cull_mesh_bridge(true, 1, false, 12, 64, true, true, false));
+        assert!(!should_try_workgraph_cull_mesh_bridge(true, 1, true, 16, 64, true, true, false));
+        assert!(!should_try_workgraph_cull_mesh_bridge(true, 1, true, 12, 8, true, true, false));
+        assert!(!should_try_workgraph_cull_mesh_bridge(true, 1, true, 12, 64, true, false, false));
+        assert!(!should_try_workgraph_cull_mesh_bridge(true, 1, true, 12, 64, true, true, true));
     }
 }
