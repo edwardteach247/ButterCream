@@ -6,6 +6,9 @@
 //! - Incorporates barrier decoding/narrowing and ordering exclusions adapted from
 //!   `VIBox/VIBox` (`c5f0031a`, `8f73d29e`, `bcb2acbd`, `7748fa50`, `b493b51d`, `38e7a8a8`,
 //!   GPL-3.0-or-later) and `Delusion Native Trial` (9.6).
+//! - Incorporates discard-zero classification (`barriers/discard_zero.rs`,
+//!   `barriers/discard_classes.txt`) adapted from `PengVIn`
+//!   (`rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b`, GPL-3.0-or-later; outside `Hufflez` carve-out `57ef5d039`).
 //!
 //! The title records its orderings as barrier groups only (`BarrierX`,
 //! `crate::list` `barrier_groups`): PC `D3D12_BARRIER_GROUP`s of buffer and
@@ -94,6 +97,7 @@ use crate::host::HostList;
 
 mod copybatch;
 mod deep;
+mod discard_zero;
 mod loom;
 mod rtpar;
 #[cfg(test)]
@@ -2842,12 +2846,16 @@ pub(crate) struct Read {
     /// Hardware-cleared to `[0, 0, 0, 0]` right after the barrier so unwritten
     /// pixels never inherit stale `#8080FF` bytes from aliased siblings.
     aliased_clears: Vec<(usize, usize, [u32; 6])>,
+    /// Parallel poison flags for `aliased_clears` (`LARP_DISCARD_POISON`, W10B-3).
+    aliased_clear_poison: Vec<bool>,
     /// Aliased alias-pool non-RT UAV textures discarded out of `LAYOUT_UNDEFINED`
     /// for shaders to read or read/write (`Taken::Copied`, `02-larpcity #6271`):
     /// `(tex_barrier_idx, copy_idx)` zeroed by `CopyTextureRegion` from a cached
     /// zero buffer behind the batch (fixes white 8x8 car-glass blocks and colored
     /// water fringes).
     aliased_copies: Vec<(usize, usize)>,
+    /// Parallel poison flags for `aliased_copies` (`LARP_DISCARD_POISON`, W10B-3).
+    aliased_copy_poison: Vec<bool>,
     /// Whether this call is on a direct command list.
     direct: bool,
     /// Depth twins placed in `crate::poolheap`'s sibling twin alias heap that
@@ -2865,6 +2873,11 @@ pub(crate) struct Read {
     copy_zero_back: Vec<Texture>,
     /// Index into `copies` matching each entry in `copy_zero_there`.
     copy_zero_copies: Vec<usize>,
+    /// Original index into `aliased_copies` matching each entry in `copy_zero_there`.
+    copy_zero_picked: Vec<usize>,
+    /// Reusable scratch spans/runs for non-overlapping parallel clear batching (W10B-3).
+    clear_spans: Vec<discard_zero::Span>,
+    clear_runs: Vec<std::ops::Range<usize>>,
     /// Reusable per-resource multiplicity table for O(N) `copied_batch_into` (`res -> (last_idx, state)`).
     copy_zero_seen: crate::host::FastMap<usize, (usize, u8)>,
     /// Prior in-list tracked layouts for `aliased_clears` (`W9A+-2` S3 Blackwell L2 flush).
@@ -3358,7 +3371,9 @@ impl Read {
         self.buffer_copies.clear();
         self.twins.clear();
         self.aliased_clears.clear();
+        self.aliased_clear_poison.clear();
         self.aliased_copies.clear();
+        self.aliased_copy_poison.clear();
         self.twin_aliases.clear();
         self.twin_uavs.clear();
         self.forget.clear();
@@ -3429,13 +3444,23 @@ impl Read {
         let host_tex = &self.copies[at];
         let mut is_aliased_clear = false;
         let mut is_aliased_copy = false;
+        let classify = |host_tex: &crate::resource::HostTexture, sub: [u32; 6], by_copy: bool| {
+            if !discard_zero::active() {
+                return discard_zero::Act::Zero;
+            }
+            discard_zero::classify_and_record(host_tex, sub, r.layout[1], !host_tex.clear_color_is_zero(), by_copy)
+        };
         let is_rt_target = (host_tex.desc_meta().0 & 1) != 0 && !host_tex.promoted_rt();
         if host_tex.aliased_rt() && !host_tex.promoted_rt() {
             // True title render target placed in the shared alias pool: keep full
             // `#8080FF` partial-write protection whenever acquired from UNDEFINED or DISCARD.
             if (r.layout[0] == LAYOUT_UNDEFINED || (r.flags & 1) != 0) && after_layout != LAYOUT_UNDEFINED {
-                is_aliased_clear = true;
-                self.aliased_clears.push((tex_idx, at, r.sub));
+                let act = classify(host_tex, r.sub, false);
+                if act != discard_zero::Act::Skip {
+                    is_aliased_clear = true;
+                    self.aliased_clears.push((tex_idx, at, r.sub));
+                    self.aliased_clear_poison.push(act == discard_zero::Act::Poison);
+                }
             }
         } else if r.layout[0] == LAYOUT_UNDEFINED && r.layout[1] != LAYOUT_UNDEFINED {
             // Non-RT pooled texture (including `#6604` / S3 UAV textures promoted with
@@ -3462,12 +3487,20 @@ impl Read {
                 note_taken(t);
                 match t {
                     Taken::Cleared => {
-                        is_aliased_clear = true;
-                        self.aliased_clears.push((tex_idx, at, r.sub));
+                        let act = classify(host_tex, r.sub, false);
+                        if act != discard_zero::Act::Skip {
+                            is_aliased_clear = true;
+                            self.aliased_clears.push((tex_idx, at, r.sub));
+                            self.aliased_clear_poison.push(act == discard_zero::Act::Poison);
+                        }
                     }
                     Taken::Copied => {
-                        is_aliased_copy = true;
-                        self.aliased_copies.push((tex_idx, at));
+                        let act = classify(host_tex, r.sub, true);
+                        if act != discard_zero::Act::Skip {
+                            is_aliased_copy = true;
+                            self.aliased_copies.push((tex_idx, at));
+                            self.aliased_copy_poison.push(act == discard_zero::Act::Poison);
+                        }
                     }
                     _ => {}
                 }
@@ -3477,8 +3510,12 @@ impl Read {
             && after_layout != LAYOUT_UNDEFINED
             && (host_tex.in_alias_pool() && host_tex.clear_color().is_some())
         {
-            is_aliased_clear = true;
-            self.aliased_clears.push((tex_idx, at, r.sub));
+            let act = classify(host_tex, r.sub, false);
+            if act != discard_zero::Act::Skip {
+                is_aliased_clear = true;
+                self.aliased_clears.push((tex_idx, at, r.sub));
+                self.aliased_clear_poison.push(act == discard_zero::Act::Poison);
+            }
         }
         host_tex.clear_known_zero_at_birth();
         (is_aliased_clear, is_aliased_copy)
@@ -5063,6 +5100,7 @@ fn prepare_aliased_zeros(read: &mut Read, do_clears: bool, do_copies: bool, s3_e
             &mut read.copy_zero_there,
             &mut read.copy_zero_back,
             &mut read.copy_zero_copies,
+            &mut read.copy_zero_picked,
             &mut read.copy_zero_seen,
             &mut read.widened_sync,
         );
@@ -5114,8 +5152,35 @@ fn apply_side_effects_after(
         list.invalidate_twin_contents();
     }
     if do_clears {
-        for &(_, at, sub) in &read.aliased_clears {
-            clear_aliased_rt(list, &read.copies[at], sub);
+        let n = read.aliased_clears.len();
+        if n == 1 {
+            let &(_, at, sub) = &read.aliased_clears[0];
+            let poison = read.aliased_clear_poison.first().copied().unwrap_or(false);
+            clear_aliased_rt(list, &read.copies[at], sub, poison);
+        } else {
+            const BETWEEN_CLEARS: Global = Global {
+                sync: [SYNC_RENDER_TARGET, SYNC_RENDER_TARGET],
+                access: [ACCESS_RENDER_TARGET, ACCESS_RENDER_TARGET],
+            };
+            read.clear_spans.clear();
+            read.clear_spans.extend(
+                read.aliased_clears
+                    .iter()
+                    .map(|&(_, at, sub)| discard_zero::resource_span(&read.copies[at], sub)),
+            );
+            let spans = &read.clear_spans;
+            discard_zero::runs_apart_into(n, |j, k| discard_zero::meet(spans[j], spans[k]), &mut read.clear_runs);
+            discard_zero::note_batch(n, read.clear_runs.len());
+            for (k, run) in read.clear_runs.iter().enumerate() {
+                if k > 0 {
+                    record(&list.list7, &[BETWEEN_CLEARS], &[], &[]);
+                }
+                for idx in run.clone() {
+                    let &(_, at, sub) = &read.aliased_clears[idx];
+                    let poison = read.aliased_clear_poison.get(idx).copied().unwrap_or(false);
+                    clear_aliased_rt(list, &read.copies[at], sub, poison);
+                }
+            }
         }
         if !read.post_clear_barriers.is_empty() {
             record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.post_clear_barriers);
@@ -5124,11 +5189,53 @@ fn apply_side_effects_after(
     if !read.copy_zero_there.is_empty()
         && let Some(zeros) = zero_texels()
     {
-        record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.copy_zero_there);
-        for (t, &at) in read.copy_zero_there.iter().zip(&read.copy_zero_copies) {
-            copy_zeros(&list.list7, &read.copies[at], t.sub, zeros);
+        let n = read.copy_zero_there.len();
+        let src_for = |idx: usize| -> &ID3D12Resource {
+            let poison = read
+                .copy_zero_picked
+                .get(idx)
+                .and_then(|&p| read.aliased_copy_poison.get(p).copied())
+                .unwrap_or(false);
+            if poison { poison_texels().unwrap_or(zeros) } else { zeros }
+        };
+        if n == 1 {
+            record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.copy_zero_there);
+            copy_zeros(&list.list7, &read.copies[read.copy_zero_copies[0]], read.copy_zero_there[0].sub, src_for(0));
+            record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.copy_zero_back);
+        } else {
+            read.clear_spans.clear();
+            read.clear_spans.extend(
+                read.copy_zero_there
+                    .iter()
+                    .zip(&read.copy_zero_copies)
+                    .map(|(t, &at)| discard_zero::resource_span(&read.copies[at], t.sub)),
+            );
+            let spans = &read.clear_spans;
+            discard_zero::runs_apart_into(n, |j, k| discard_zero::meet(spans[j], spans[k]), &mut read.clear_runs);
+            discard_zero::note_batch(n, read.clear_runs.len());
+            if read.clear_runs.len() == 1 {
+                record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.copy_zero_there);
+                for (idx, (t, &at)) in read.copy_zero_there.iter().zip(&read.copy_zero_copies).enumerate() {
+                    copy_zeros(&list.list7, &read.copies[at], t.sub, src_for(idx));
+                }
+                record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.copy_zero_back);
+            } else {
+                const BETWEEN_COPIES: Global = Global {
+                    sync: [SYNC_COPY, SYNC_COPY],
+                    access: [ACCESS_COPY_DEST, ACCESS_COPY_DEST],
+                };
+                for (k, run) in read.clear_runs.iter().enumerate() {
+                    let g: &[Global] = if k > 0 { &[BETWEEN_COPIES] } else { &[] };
+                    record(&list.list7, g, &[], &read.copy_zero_there[run.clone()]);
+                    for idx in run.clone() {
+                        let t = &read.copy_zero_there[idx];
+                        let at = read.copy_zero_copies[idx];
+                        copy_zeros(&list.list7, &read.copies[at], t.sub, src_for(idx));
+                    }
+                    record(&list.list7, &[], &[], &read.copy_zero_back[run.clone()]);
+                }
+            }
         }
-        record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.copy_zero_back);
     }
     if !read.twin_aliases.is_empty() {
         list.twin_aliases(&read.twin_aliases);
@@ -5143,6 +5250,7 @@ fn apply_side_effects_after(
         read.copy_zero_there.clear();
         read.copy_zero_back.clear();
         read.copy_zero_copies.clear();
+        read.copy_zero_picked.clear();
     }
 }
 
@@ -5283,6 +5391,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             read.copy_zero_there.clear();
             read.copy_zero_back.clear();
             read.copy_zero_copies.clear();
+            read.copy_zero_picked.clear();
         }
         if do_zeros {
             prepare_aliased_zeros(read, do_clears, do_copies, s3_enabled);
@@ -5741,18 +5850,21 @@ fn note_unorderable() {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copied_batch_into(
     textures: &mut [Texture],
     copied: &[(usize, usize)],
     there: &mut Vec<Texture>,
     back: &mut Vec<Texture>,
     copy_indices: &mut Vec<usize>,
+    picked: &mut Vec<usize>,
     seen: &mut crate::host::FastMap<usize, (usize, u8)>,
     widened_sync: &mut Vec<(usize, u32)>,
 ) {
     there.clear();
     back.clear();
     copy_indices.clear();
+    picked.clear();
     if copied.is_empty() {
         return;
     }
@@ -5767,7 +5879,7 @@ fn copied_batch_into(
             seen.entry(res).and_modify(|e| e.1 = 2).or_insert((idx, 0));
         }
     }
-    for &(i, copy_idx) in copied {
+    for (pos, &(i, copy_idx)) in copied.iter().enumerate() {
         let last = if use_index {
             let res = textures[i].resource as usize;
             match seen.get_mut(&res) {
@@ -5823,6 +5935,7 @@ fn copied_batch_into(
             ..t
         });
         copy_indices.push(copy_idx);
+        picked.push(pos);
     }
 }
 
@@ -5830,9 +5943,10 @@ fn copied_batch_into(
 fn copied_batch(textures: &[Texture], copied: &[usize]) -> (Vec<Texture>, Vec<Texture>) {
     let mut textures_mut = textures.to_vec();
     let pairs: Vec<(usize, usize)> = copied.iter().copied().enumerate().map(|(c, i)| (i, c)).collect();
-    let (mut there, mut back, mut idxs, mut widened) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut there, mut back, mut idxs, mut picked, mut widened) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut seen = crate::host::FastMap::default();
-    copied_batch_into(&mut textures_mut, &pairs, &mut there, &mut back, &mut idxs, &mut seen, &mut widened);
+    copied_batch_into(&mut textures_mut, &pairs, &mut there, &mut back, &mut idxs, &mut picked, &mut seen, &mut widened);
     (there, back)
 }
 
@@ -5845,6 +5959,25 @@ fn zero_texels() -> Option<&'static ID3D12Resource> {
         let zeros = crate::host::host()?.uav_buffer(crate::hostmem::Pool::Copies, ZERO_TEXELS)?;
         crate::host::name(&zeros, || "zeros for the alias pool's textures".to_owned());
         Some(zeros)
+    })
+}
+
+/// Lazily allocated upload buffer filled with `discard_zero::POISON` bit pattern
+/// for empirical `LARP_DISCARD_POISON` verification on `Taken::Copied` textures.
+fn poison_texels() -> Option<&'static ID3D12Resource> {
+    static POISON_BUF: std::sync::OnceLock<ID3D12Resource> = std::sync::OnceLock::new();
+    static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    crate::shadow::kept_once(&POISON_BUF, &FAILED, crate::frame::current(), || {
+        let (buf, mapped) = crate::host::host()?.upload_buffer(crate::hostmem::Pool::Copies, ZERO_TEXELS)?;
+        let word = discard_zero::POISON.to_bits();
+        let count = (ZERO_TEXELS / 4) as usize;
+        // SAFETY: `upload_buffer` returns a mapped writable buffer of `ZERO_TEXELS` bytes (multiple of 4, 64 KiB aligned).
+        unsafe {
+            debug_assert!(mapped.cast::<u32>().is_aligned());
+            std::slice::from_raw_parts_mut(mapped.cast::<u32>(), count).fill(word);
+        }
+        crate::host::name(&buf, || "poison pattern for alias pool discard verification".to_owned());
+        Some(buf)
     })
 }
 
@@ -6267,13 +6400,17 @@ fn clear_subresource_bounds(sub: [u32; 6], total_mips: u32, total_slices: u32) -
 /// Issues a hardware zero-clear on an aliased `poolheap` render target acquired
 /// from `LAYOUT_UNDEFINED` / `DISCARD` so unwritten pixels match freshly zeroed
 /// committed resources instead of inheriting stale sibling VRAM (`#8080FF`).
-fn clear_aliased_rt(list: &HostList, host_tex: &crate::resource::HostTexture, sub: [u32; 6]) {
+fn clear_aliased_rt(list: &HostList, host_tex: &crate::resource::HostTexture, sub: [u32; 6], poison: bool) {
     let Some(host) = crate::host::host() else { return };
     let (_, raw_fmt, raw_dim, samples, total_mips, total_slices) = host_tex.desc_meta();
     let Some(format) = clear_rt_format(raw_fmt) else { return };
     let dim = D3D12_RESOURCE_DIMENSION(raw_dim);
     let (mips, first_slice, slice_count) = clear_subresource_bounds(sub, total_mips, total_slices);
-    let zero = host_tex.clear_color().unwrap_or([0.0f32; 4]);
+    let zero = if poison {
+        [discard_zero::POISON; 4]
+    } else {
+        host_tex.clear_color().unwrap_or([0.0f32; 4])
+    };
     // Fast path (`V3-4.3`): full-slice clears (99.9%+ of aliased RT / promoted-UAV discards)
     // reuse persistent pre-baked CPU RTV handles on `HostTexture` with ZERO `CreateRenderTargetView`
     // COM calls per discard.
@@ -8440,10 +8577,11 @@ mod scoped_copy_tests {
         // Skipped entries stay untouched (even `sync[0] == SYNC_NONE` is not widened to `SYNC_ALL`).
         for other in [none_after, split_begin, split_end] {
             let mut tex = [other];
-            let (mut th, mut bk, mut idxs, mut widened) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let (mut th, mut bk, mut idxs, mut picked, mut widened) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
             let mut seen = crate::host::FastMap::default();
-            copied_batch_into(&mut tex, &[(0, 0)], &mut th, &mut bk, &mut idxs, &mut seen, &mut widened);
-            assert!(th.is_empty() && bk.is_empty() && idxs.is_empty() && widened.is_empty());
+            copied_batch_into(&mut tex, &[(0, 0)], &mut th, &mut bk, &mut idxs, &mut picked, &mut seen, &mut widened);
+            assert!(th.is_empty() && bk.is_empty() && idxs.is_empty() && picked.is_empty() && widened.is_empty());
             assert_eq!(tex[0].sync, other.sync);
         }
 
