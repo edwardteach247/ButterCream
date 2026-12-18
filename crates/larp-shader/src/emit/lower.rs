@@ -1030,6 +1030,7 @@ fn is_uniform_valu_op(inst: &Inst) -> bool {
             | "v_alignbit_b32"
             | "v_alignbyte_b32"
             | "v_perm_b32"
+            | "v_msad_u8"
             | "v_xad_u32"
             | "v_lshl_add_u32"
             | "v_add_lshl_u32"
@@ -2571,6 +2572,10 @@ pub(super) struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// Loop headers (of [`Self::counters`]) whose reachable body encloses a whole-wave
+    /// section (`super::wave::sections`): gets the compute `1 << 12` cap in every stage
+    /// (`47-clancy-larp e8e120a`, `W12D-7a`).
+    wave_loops: HashSet<usize>,
     /// RDNA2 `v_div_scale_f32` carry (`VCC`) -> `(den, num)` operand keys.
     div_scale_args: HashMap<Value, (DivArg, DivArg)>,
     /// RDNA2 `v_div_fmas_f32` dst value -> `(den, num)` operand keys for
@@ -9364,6 +9369,7 @@ impl<'a> Lower<'a> {
             unseen_old: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            wave_loops: HashSet::new(),
             div_scale_args: HashMap::new(),
             div_fmas_divs: HashMap::new(),
             abort: None,
@@ -10486,6 +10492,19 @@ impl<'a> Lower<'a> {
         }
         self.cur = self.s.entry;
         self.find_sections();
+        if !self.sections.is_empty() {
+            let headers: Vec<usize> = self.counters.keys().copied().collect();
+            for h in headers {
+                let back = |q: usize| self.block[q].is_some() && self.rpo[h] <= self.rpo[q];
+                let reachable = |q: usize| self.block[q].is_some();
+                if loop_body(&p.blocks, h, back, reachable)
+                    .iter()
+                    .any(|q| self.sections.contains_key(q))
+                {
+                    self.wave_loops.insert(h);
+                }
+            }
+        }
         self.inputs()?;
         if self.s.pixel && QUAD_MASK.get() {
             let position = self.s.inputs.iter().position(|e| e.kind == 3).expect("declared in `Lower::new`");
@@ -11181,22 +11200,7 @@ impl<'a> Lower<'a> {
             cached
         } else {
             let row = self.s.m.i32(row_idx);
-            // The row plus a dword the host sets to 0 (`USER_ZERO`, which says why).
-            let row = if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
-                row
-            } else {
-                let zero = match self.user_zero {
-                    Some(z) => z,
-                    None => {
-                        self.user_zero_loading = true;
-                        let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
-                        self.user_zero_loading = false;
-                        self.user_zero = Some(z);
-                        z
-                    }
-                };
-                self.s.m.bin(entry, Bin::Add, row, zero)
-            };
+            let row = self.unknown_row(entry, row);
             let loaded = self.s.op(
                 entry,
                 "cbufferLoadLegacy.i32",
@@ -11211,6 +11215,32 @@ impl<'a> Lower<'a> {
             loaded
         };
         self.s.m.extract(entry, r, index % 4)
+    }
+
+    /// Constant-buffer row `row`, plus a host-provided `USER_ZERO` dword where NVIDIA's
+    /// driver must not statically fold constant-buffer reads (`54-opex 1d51253`, `W12D-7c`).
+    fn unknown_row(&mut self, at: usize, row: V) -> V {
+        match self.row_zero() {
+            Some(zero) => self.s.m.bin(at, Bin::Add, row, zero),
+            None => row,
+        }
+    }
+
+    /// Lazily loads the host-zeroed `USER_ZERO` dword when [`user_zero_wanted`] holds.
+    fn row_zero(&mut self) -> Option<V> {
+        if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
+            return None;
+        }
+        Some(match self.user_zero {
+            Some(z) => z,
+            None => {
+                self.user_zero_loading = true;
+                let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
+                self.user_zero_loading = false;
+                self.user_zero = Some(z);
+                z
+            }
+        })
     }
 
     /// Whether some instruction computes with `v` (scalar or vector
@@ -15909,10 +15939,18 @@ impl<'a> Lower<'a> {
         if let Some(s) = super::sites::Synthetic::of(&inst.machine) {
             return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));
         }
+        // Exact mesh counts (`LARP_MESH_EXACT`) can inject LDS/group sync at `plan.block`
+        // even when `ms.lds_bytes == 0`; never elide `s_barrier` there (`04-jaxe 60bcd99`, `W12D-7b`).
+        let mesh_exact_here =
+            self.mesh_mode != MeshExact::Off && self.mesh_plan.is_some_and(|plan| plan.block == b);
         let r = match &inst.fields {
             _ if self.made_of.evals.contains(&(b, i)) => self.make(inst, b, i),
             Fields::Sop { .. } => self.sop(inst),
-            Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
+            Fields::Sopp { .. }
+                if name == "s_barrier" && !mesh_exact_here && self.no_barrier.contains(&b) =>
+            {
+                Ok(())
+            }
             Fields::Sopp { .. } if name == "s_barrier" => {
                 // Thread-group sync with a shared-memory fence, and a UAV
                 // fence when the program writes UAVs (the waits before an
@@ -18430,6 +18468,7 @@ impl<'a> Lower<'a> {
             .any(|&(slot, cbv)| cbv == h && super::shader::is_direct_constant_slot(slot))
         {
             let ri = self.s.m.i32(row);
+            let ri = self.unknown_row(c, ri);
             return (
                 self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, ri]),
                 true,
@@ -20397,7 +20436,11 @@ impl<'a> Lower<'a> {
                 }
                 let lane = if self.mask_data == MaskData::Host && !self.x.native.wave64 && !host_uses_wave32() {
                     // Wave32 pixel/vertex running as Wave64 on AMD (`17-revive #146`):
-                    // OR bit 5 of `WaveGetLaneIndex()` so upper half addresses lanes 32..63.
+                    // mask `lane & 31` before ORing bit 5 of `WaveGetLaneIndex()` so an
+                    // out-of-range console lane index cannot address the other 32-lane half
+                    // (`04-jaxe 60bcd99`, `W12D-7b`).
+                    let k31 = self.s.m.i32(31);
+                    let lane = self.s.m.bin(self.cur, Bin::And, lane, k31);
                     let me = self.s.op(self.cur, "waveGetLaneIndex", Attr::ReadOnly, self.s.t.i32, 111, &[]);
                     let k32 = self.s.m.i32(32);
                     let base = self.s.m.bin(self.cur, Bin::And, me, k32);
@@ -21954,6 +21997,15 @@ impl<'a> Lower<'a> {
                 let m = self.s.m.bin(c, Bin::Sub, m, one);
                 self.s.m.bin(c, Bin::Shl, m, b)
             }
+            "v_msad_u8" => {
+                // RDNA2 `v_msad_u8 dst, src0, src1, src2`: masks bytes where `src1` (`b`) == 0
+                // and computes `sum_i (b_i != 0 ? |a_i - b_i| : 0) + d`. DXIL `Msad`
+                // (`dx.op.tertiary.i32` op 50, `ref, src, accum`) masks bytes where `ref` == 0,
+                // so `ref = b`, `src = a`, `accum = d` (`47-clancy-larp 39f68f1`, `W12D-9d`).
+                let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
+                self.s.flags |= flags::SHADER_EXTENSIONS_11_1;
+                self.int_tertiary(50, b, a, d)
+            }
             "v_cvt_pk_u8_f32" => {
                 // src0 rounded to nearest even and saturated to a byte, into
                 // byte src1[1:0] of src2.
@@ -23007,9 +23059,22 @@ impl<'a> Lower<'a> {
         if uav && op != 66 {
             return Err("sampling a UAV");
         }
+        // Native unsigned shadow texture loads (`R32_UINT` shadow data + `R8_UINT` mask) in
+        // three deferred-lighting pixel shaders (`59-vine-xmem e43705bf`, `W12D-6b`).
+        const LIGHTING_UINT_SHADOW_SHADERS: [u64; 3] = [
+            0x05e6_6d0b_e49e_027a,
+            0x21e7_1a82_55a2_3fba,
+            0x3186_77e7_a4d2_85a0,
+        ];
+        let lighting_uint_shadow = !uav
+            && matches!(self.table_place(src), Some((0, 968 | 1160) | (1, 80)))
+            && LIGHTING_UINT_SHADOW_SHADERS
+                .binary_search(&super::by_hash::current_hash())
+                .is_ok();
         let int_load = !sample
             && !*d16
             && (self.image_load_read_as_int(inst)
+                || lighting_uint_shadow
                 || (kind == 2
                     && !uav
                     && *dmask == 1
@@ -24716,9 +24781,17 @@ impl<'a> Lower<'a> {
                 } else {
                     args.push(self.handle(site, src, false, (10 | u, 0x409))?);
                     args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
+                    // `CS_ComputeDerivedLightClusters` (`0xfa56_7330_0e31_a1fe`, 384 B) stores a
+                    // 32-bit bitmask at offsets `0x94` and `0xd8` whose bit patterns can coincide
+                    // with NaN/Inf encodings; keep those words verbatim (`59-vine-xmem 062b4a49`,
+                    // `W12D-6b`).
+                    let code = &self.x.native.code;
+                    let light_cluster_mask = matches!(inst.machine.offset, 0x94 | 0xd8)
+                        && code.len() == 384
+                        && super::by_hash::code_key(code) == 0xfa56_7330_0e31_a1fe;
                     for x in vals {
                         let f = self.as_float(x);
-                        args.push(if d16_integer.is_some() {
+                        args.push(if d16_integer.is_some() || light_cluster_mask {
                             f
                         } else {
                             self.nan_guard(f, NanGuard::RawStore)
@@ -25510,7 +25583,7 @@ impl<'a> Lower<'a> {
                     }
                     Some((h, out)) => {
                         let (count, _) = self.counters[&h];
-                        let limit = self.s.m.i32(self.limit());
+                        let limit = self.s.m.i32(self.limit(h));
                         if out == taken {
                             let stop = self.s.m.cmp(self.cur, pred::IUGE, count, limit);
                             self.s.m.bin(self.cur, Bin::Or, cond, stop)
@@ -25585,7 +25658,7 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
-        let limit = self.s.m.i32(self.limit());
+        let limit = self.s.m.i32(self.limit(to));
         let over = self.s.m.cmp(c, p, next, limit);
         if super::loop_report() {
             // The loop report: the lanes the limit stops here say which
@@ -25612,7 +25685,7 @@ impl<'a> Lower<'a> {
         let (phi, _) = self.counters[&h];
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(c, Bin::Add, phi, one);
-        let limit = self.s.m.i32(self.limit());
+        let limit = self.s.m.i32(self.limit(h));
         let p = if leave_taken { pred::IUGE } else { pred::IULT };
         let over = self.s.m.cmp(c, p, next, limit);
         self.s.m.mark_loop_limit_guard(over);
@@ -25620,9 +25693,12 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, if leave_taken { Bin::Or } else { Bin::And }, cond, over)
     }
 
-    /// The iteration limit of this program's loops ([`LOOP_LIMIT`]).
-    fn limit(&self) -> u32 {
+    /// The iteration limit of loop header `to` ([`LOOP_LIMIT`]). Loops enclosing a
+    /// whole-wave waterfall section get the compute `1 << 12` (4096) cap in every stage
+    /// (fixes `MS_VS_OctaSLODWindFire` & `PS_MapFires`; `47-clancy-larp e8e120a`, `W12D-7a`).
+    fn limit(&self, to: usize) -> u32 {
         match super::loop_limit() {
+            LOOP_LIMIT if self.wave_loops.contains(&to) => 1 << 12,
             LOOP_LIMIT if self.s.pixel => 1 << 7,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
             LOOP_LIMIT => 1 << 12,
@@ -25632,12 +25708,20 @@ impl<'a> Lower<'a> {
 
     /// Loops closed by a jump (`s_branch` back to the header) are tested against the limit at a
     /// dominating natural exit (`LARP_LOOP_FOLD`, `04-jaxe` `251ce4f`) instead of branching to
-    /// `abort_block`, reducing VGPR pressure on `Gather_Classified_*` light gathers.
+    /// `abort_block`, reducing VGPR pressure on `Gather_Classified_*` light gathers. Under
+    /// `LARP_LOOP_FOLD=lights`, also fold non-pixel group programs with an `s_barrier`
+    /// (`super::loop_fold_barriers()`, `04-jaxe 0401b6b`, `W12D-7a`).
     fn fold_limits(&mut self) {
-        if !super::loop_fold() {
+        let (p, st) = (self.x.p, self.x.st);
+        let has_barrier = || {
+            !self.s.pixel
+                && p.blocks
+                    .iter()
+                    .any(|blk| blk.insts.iter().any(|i| i.name() == "s_barrier"))
+        };
+        if !super::loop_fold() && !(super::loop_fold_barriers() && has_barrier()) {
             return;
         }
-        let (p, st) = (self.x.p, self.x.st);
         let n = p.blocks.len();
         let order = crate::ir::reverse_postorder(&p.blocks);
         let mut index = vec![usize::MAX; n];
@@ -26726,6 +26810,30 @@ fn same_address_rejects_none_lane_phi_arm_and_divergent_loads() {
         &empty_vec,
         &empty_set
     ));
+}
+
+/// Natural loop body of `header`: `header` itself plus every reachable block that can
+/// reach a back-edge predecessor `back(q)` without passing through `header`
+/// (`47-clancy-larp e8e120a`, `W12D-7a`).
+fn loop_body(
+    blocks: &[crate::ir::Block],
+    header: usize,
+    back: impl Fn(usize) -> bool,
+    reachable: impl Fn(usize) -> bool,
+) -> HashSet<usize> {
+    let mut body = HashSet::from([header]);
+    let mut work: Vec<usize> = blocks[header]
+        .preds
+        .iter()
+        .copied()
+        .filter(|&q| back(q))
+        .collect();
+    while let Some(q) = work.pop() {
+        if reachable(q) && body.insert(q) {
+            work.extend(blocks[q].preds.iter().copied());
+        }
+    }
+    body
 }
 
 /// Constant-folding exact f32 -> f16 bits (RNE or RTZ, matching RDNA2 NaN payload
@@ -29385,6 +29493,112 @@ mod w9d_phase2_tests {
                 model_emu_rtz(bits),
                 want,
                 "4-op f16_emulated RTZ model mismatch for f32 {bits:#010x}"
+            );
+        }
+    }
+
+    #[test]
+    fn loop_body_excludes_unreachable_predecessors() {
+        use crate::ir::{Block, Exit};
+
+        let block = |preds: &[usize]| Block {
+            offset: 0,
+            preds: preds.to_vec(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        };
+        // 0 -> 1 (header) -> 2 -> {3, 4}; 3 -> 1 (back edge); 4 leaves; 5 is unreachable.
+        let blocks = [
+            block(&[]),
+            block(&[0, 3]),
+            block(&[1, 5]),
+            block(&[2]),
+            block(&[2]),
+            block(&[]),
+        ];
+        let body = super::loop_body(&blocks, 1, |q| q == 3, |q| q != 5);
+        let mut got: Vec<usize> = body.into_iter().collect();
+        got.sort_unstable();
+        assert_eq!(got, [1, 2, 3]);
+    }
+
+    #[test]
+    fn promoted_cbv_constants_row_adds_user_zero_when_wanted() {
+        use crate::native::{ComputeIo, NativeProgram, StageIo};
+        use crate::{io, ir, resource, structure};
+
+        let code: Vec<u8> = [0xBF81_0000u32].into_iter().flat_map(u32::to_le_bytes).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 2,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [1, 1, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, false, 2).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let shared = Shared::of(&parts);
+        let bad = HashMap::new();
+        let empty = HashSet::new();
+        let direct = Direct::of(&[]);
+
+        let emit = |want_zero: bool| {
+            let prev = super::TEST_USER_ZERO.replace(Some(want_zero));
+            let mut l = Lower::new(
+                &parts,
+                &shared,
+                &shared.ieee,
+                &bad,
+                &empty,
+                &empty,
+                &empty,
+                &direct,
+            );
+            l.cur = l.s.entry;
+            let cbv = l.s.root_cbv_handle(super::super::shader::SLOT_DIRECT_BASE);
+            let zero = l.s.m.i32(0);
+            let (row, is_cbv) = l.constants_row(cbv, zero, 2);
+            assert!(is_cbv);
+            let val = l.s.m.extract(l.cur, row, 0);
+            let out_ptr = l.s.m.global("out_cbv", l.s.t.i32, 3);
+            l.s.m.store(l.cur, out_ptr, val);
+            l.s.m.terminate(l.cur, crate::emit::bitcode::Term::Ret);
+            let dxil = l.s.finish();
+            super::TEST_USER_ZERO.set(prev);
+            dxil
+        };
+        let without = emit(false);
+        let with = emit(true);
+        if let (Some(ir_no), Some(ir_yes)) = (
+            crate::emit::dxc_opt::disassemble_dxil(&without),
+            crate::emit::dxc_opt::disassemble_dxil(&with),
+        ) {
+            assert!(
+                ir_no.contains("cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %2, i32 2)"),
+                "without USER_ZERO promoted CBV should use literal row 2:\n{ir_no}"
+            );
+            assert!(
+                !ir_yes.contains(", i32 2)"),
+                "with USER_ZERO promoted CBV must add USER_ZERO to row 2:\n{ir_yes}"
             );
         }
     }
