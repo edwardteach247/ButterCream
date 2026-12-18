@@ -1319,8 +1319,18 @@ public static class LarpWinShowBg {
         $ngfxHostDir = Split-Path -Parent $(if ($inv.Tools.ngfx) { $inv.Tools.ngfx } else { $inv.Tools.ngfx_ui })
         $oldQtPlugin = $env:QT_PLUGIN_PATH
         $oldQtPlatform = $env:QT_QPA_PLATFORM_PLUGIN_PATH
+        $oldNomadCachedPso = [System.Environment]::GetEnvironmentVariable("NOMAD_D3D12_ENABLE_CACHED_PIPELINE_STATE_SUPPORT", "Process")
+        $nomadCachedPso = if ($envMap.ContainsKey("NOMAD_D3D12_ENABLE_CACHED_PIPELINE_STATE_SUPPORT")) {
+            $envMap["NOMAD_D3D12_ENABLE_CACHED_PIPELINE_STATE_SUPPORT"]
+        } elseif (-not [string]::IsNullOrWhiteSpace($oldNomadCachedPso)) {
+            $oldNomadCachedPso
+        } else {
+            "1"
+        }
+        $envMap["NOMAD_D3D12_ENABLE_CACHED_PIPELINE_STATE_SUPPORT"] = $nomadCachedPso
         $env:QT_PLUGIN_PATH = Join-Path $ngfxHostDir "Plugins"
         $env:QT_QPA_PLATFORM_PLUGIN_PATH = Join-Path $ngfxHostDir "Plugins\platforms"
+        [System.Environment]::SetEnvironmentVariable("NOMAD_D3D12_ENABLE_CACHED_PIPELINE_STATE_SUPPORT", $nomadCachedPso, "Process")
         try {
             if ($NgfxUi -or -not $inv.Tools.ngfx) {
                 $uiExe = if ($inv.Tools.ngfx_ui) { $inv.Tools.ngfx_ui } else { $inv.Tools.ngfx }
@@ -1371,6 +1381,7 @@ public static class LarpWinShowBg {
         } finally {
             $env:QT_PLUGIN_PATH = $oldQtPlugin
             $env:QT_QPA_PLATFORM_PLUGIN_PATH = $oldQtPlatform
+            [System.Environment]::SetEnvironmentVariable("NOMAD_D3D12_ENABLE_CACHED_PIPELINE_STATE_SUPPORT", $oldNomadCachedPso, "Process")
         }
     }
     elseif ($selectedTool -eq "renderdoc") {
