@@ -823,6 +823,7 @@ fn check_wddm_spill_guard(figures: Figures) {
     }
     if action.trim {
         SPILL_TRIM_ASKED.store(true, std::sync::atomic::Ordering::Release);
+        crate::mips::request_spill_trim();
     }
 }
 
@@ -836,7 +837,6 @@ pub(crate) fn spill_trim_pending() -> bool {
 
 /// Runs [`trim_spill_caches`] if `WddmSpillGuard` latched a trim request.
 /// Must be called **outside** the `MIPS` lock.
-#[allow(dead_code)]
 pub(crate) fn trim_spill() {
     if !SPILL_TRIM_ASKED.load(Relaxed)
         || !SPILL_TRIM_ASKED.swap(false, std::sync::atomic::Ordering::AcqRel)
@@ -849,18 +849,30 @@ pub(crate) fn trim_spill() {
 /// Trims non-required GPU caches across subsystems without touching
 /// `Class::Required` or `Class::TitleDemand`. Must be called **outside** the
 /// `MIPS` lock (`57-larp-more-better af6892c`).
-#[allow(dead_code)]
 pub(crate) fn trim_spill_caches() {
     crate::texheap::request_trim(crate::texheap::block_size().max(64 << 20));
     crate::texheap::trim_empty_for_commit_pressure();
     crate::rt::trim_pools();
     crate::mips::trim_kept(crate::commit_pressure::CommitPressure::Critical);
+    crate::mips::trim_if_needed();
     crate::heaps::trim_idle(crate::host::now_ms());
     let _ = crate::heaps::trim_empty_over_budget();
     crate::ownedslab::sweep();
 }
 
-#[allow(dead_code)]
+fn near_or_over_budget(system: u64, used: u64) -> bool {
+    system > 0 && used > Figures { budget: system, system, used }.target()
+}
+
+/// Direct uncached DXGI check used by `stall`'s 500 ms sampler thread so a
+/// hung `QueryVideoMemoryInfo` or WDDM paging storm is detected without
+/// touching `LOOK` (`57-larp-more-better af6892c`).
+pub(crate) fn past_target_now() -> Option<bool> {
+    crate::host::host_if_initialized()?
+        .video_memory_groups()
+        .map(|[own, _]| near_or_over_budget(own[0], own[1]))
+}
+
 struct SpillTrimRunning;
 
 impl Drop for SpillTrimRunning {
@@ -870,7 +882,6 @@ impl Drop for SpillTrimRunning {
 }
 
 /// Outcome of [`trim_spill_now`].
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SpillTrim {
     Started,
@@ -880,7 +891,6 @@ pub(crate) enum SpillTrim {
 
 /// Spawns an asynchronous `larp-spill-trim` worker (at most one in flight) to
 /// break WDDM paging storms without blocking the caller.
-#[allow(dead_code)]
 pub(crate) fn trim_spill_now() -> SpillTrim {
     if SPILL_TRIM_RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return SpillTrim::StillRunning;
