@@ -453,6 +453,13 @@ impl Drop for FrameSet {
     fn drop(&mut self) {
         let inner = std::mem::take(self.inner.get_mut().unwrap_or_else(|e| e.into_inner()));
         SETS[0].fetch_sub(1, Relaxed);
+        // No list can name an empty set (`01-vodka 9ae1b88`). Account for it as
+        // usual without queuing one empty record per exited thread behind a live list.
+        if inner.slots.is_empty() {
+            count(N::EndedSets);
+            drop(Ended::Set(inner));
+            return;
+        }
         if let Some(heap) = heap() {
             for &slot in &inner.slots {
                 heap.owner[slot as usize].store(0, Release);
@@ -907,6 +914,10 @@ impl Drop for Live {
 /// Changes of the host copies buffer views find by address: a count, and
 /// the last [`LOG`] of them, including which changed the gaps between taken buffers.
 static SEQ: AtomicU64 = AtomicU64::new(0);
+/// Subset of [`SEQ`] counting only buffer-copy changes (`20-tequila e0120c4` /
+/// LMB v0.6.1 B7). Placed-texture and mip-handle changes move [`SEQ`] alone so
+/// pure buffer caches are not flushed by texture streaming.
+static BUFFER_SEQ: Apart<AtomicU64> = Apart(AtomicU64::new(0));
 static CHANGES: Mutex<VecDeque<Change>> = Mutex::new(VecDeque::new());
 
 struct Change {
@@ -930,23 +941,43 @@ pub(crate) struct Changes {
 /// the copies' table locked: it takes no lock a making holds while it
 /// finds a copy.
 pub(crate) fn changed(start: u64, end: u64) {
-    record_change(start, end, false);
+    record_change(start, end, false, true);
 }
 
 /// As [`changed`], when the write-combined heap took or released a buffer
 /// (`W9A-6` / `02-larpcity #6873`).
 pub(crate) fn taken_changed(start: u64, end: u64) {
-    record_change(start, end, true);
+    record_change(start, end, true, true);
 }
 
-fn record_change(start: u64, end: u64, taken: bool) {
+/// A placed texture or mip-handle entry at `address` changed: recorded in the
+/// shared [`SEQ`] history and range-invalidated like [`changed`], without
+/// advancing [`BUFFER_SEQ`].
+pub(crate) fn placed_texture_changed(address: u64) {
+    record_change(address, address.saturating_add(1), false, false);
+}
+
+/// A placed texture's visible mip set at `address` changed (`57-larp-more-better`
+/// / `20-tequila e0120c4`): invalidates staged views and ends named entries at
+/// `address` without advancing [`BUFFER_SEQ`].
+#[inline(never)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn placed_mip_changed(address: u64) {
+    placed_texture_changed(address);
+    left(address, address.saturating_add(1));
+}
+
+fn record_change(start: u64, end: u64, taken: bool, buffer: bool) {
     if end <= start {
         return;
     }
     {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-        // Under the lock: the log's counts are in order. (After the change
-        // itself: a making that began after this count saw the change.)
+        // Under the lock: bump `BUFFER_SEQ` before `SEQ` so readers never observe
+        // `BUFFER_SEQ` ahead of the shared sequence (`20-tequila e0120c4`).
+        if buffer {
+            BUFFER_SEQ.fetch_add(1, SeqCst);
+        }
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
         let consumed = CHANGES_CONSUMED.load(Relaxed);
         while log.len() >= LOG_CAP || (log.len() >= LOG && log.front().is_some_and(|c| c.seq <= consumed)) {
@@ -1035,13 +1066,25 @@ fn record_change(start: u64, end: u64, taken: bool) {
 /// acquires `CHANGES`, `RANGED`, `RANGED_ENTRIES`, `RANGED_PLACED`, and (only
 /// if any point lies in `[FRAMED_FROM, FRAMED_TO)`) `OPEN_SETS` at most once
 /// for the whole batch instead of `N` times.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn changed_points(points: &[u64]) {
+    changed_points_inner(points, true);
+}
+
+/// Batched equivalent of [`placed_texture_changed`] for every point in `points`
+/// (used by `texevents::handle_sent_and_slots` on mip-swap bursts): leaves
+/// [`BUFFER_SEQ`] untouched while invalidating staged views and advancing [`SEQ`].
+pub(crate) fn placed_textures_changed(points: &[u64]) {
+    changed_points_inner(points, false);
+}
+
+fn changed_points_inner(points: &[u64], buffer: bool) {
     if points.is_empty() {
         return;
     }
     if points.len() == 1 {
         let p = points[0];
-        changed(p, p.saturating_add(1));
+        record_change(p, p.saturating_add(1), false, buffer);
         return;
     }
     {
@@ -1050,6 +1093,9 @@ pub(crate) fn changed_points(points: &[u64]) {
             let end = p.saturating_add(1);
             if end <= p {
                 continue;
+            }
+            if buffer {
+                BUFFER_SEQ.fetch_add(1, SeqCst);
             }
             let seq = SEQ.fetch_add(1, SeqCst) + 1;
             let consumed = CHANGES_CONSUMED.load(Relaxed);
@@ -1211,6 +1257,27 @@ pub(crate) fn moved() -> u64 {
 #[inline(always)]
 pub(crate) fn seq() -> u64 {
     SEQ.load(SeqCst)
+}
+
+/// Whether `LARP_BUFFER_SEQ_ISOLATE` (`raw`, unset: `None`) keeps placed-texture
+/// changes out of [`buffer_seq`]: on unless `0`, `off`, `false`, or `no` (any case).
+fn buffer_seq_isolated(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// For pure caches of `crate::shadow`'s `find` answers only (never as a cursor
+/// into [`changes_in`] / [`met_since`]): the count of buffer changes
+/// ([`BUFFER_SEQ`]), which placed-texture changes do not move; with
+/// `LARP_BUFFER_SEQ_ISOLATE=0`, returns [`seq`] as before.
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline]
+pub(crate) fn buffer_seq() -> u64 {
+    static ISOLATE: OnceLock<bool> = OnceLock::new();
+    if *ISOLATE.get_or_init(|| buffer_seq_isolated(std::env::var("LARP_BUFFER_SEQ_ISOLATE").ok().as_deref())) {
+        BUFFER_SEQ.load(SeqCst)
+    } else {
+        seq()
+    }
 }
 
 /// The changes told with counts in `(after, upto]` as (start, end); `None`
@@ -6487,6 +6554,54 @@ mod ranged_tests {
         stop.store(true, Relaxed);
         for r in readers {
             r.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn placed_texture_changes_stay_out_of_buffer_seq_and_parse_flag() {
+        let counts = || {
+            let _log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+            (SEQ.load(SeqCst), BUFFER_SEQ.load(SeqCst))
+        };
+        let addr = 0xFA00_0000_0000_0100_u64;
+        let (seq_before, buf_before) = counts();
+        placed_texture_changed(addr);
+        placed_textures_changed(&[addr + 0x10, addr + 0x20]);
+        let (seq_after, buf_after) = counts();
+        assert_eq!(seq_after - seq_before, 3);
+        assert_eq!(buf_after, buf_before);
+        assert!(met_since(seq_before, (addr, addr + 1)));
+        if let Some(ch) = changes_in(seq_before, seq_after) {
+            assert!(ch.ranges.contains(&(addr, addr + 1)));
+            assert!(ch.ranges.contains(&(addr + 0x10, addr + 0x11)));
+        }
+        changed(addr, addr + 1);
+        let (seq_last, buf_last) = counts();
+        assert_eq!(seq_last, seq_after + 1);
+        assert_eq!(buf_last, buf_after + 1);
+
+        assert!(buffer_seq_isolated(None));
+        for on in ["1", "on", "true", "", "yes"] {
+            assert!(buffer_seq_isolated(Some(on)), "{on}");
+        }
+        for off in ["0", " off ", "OFF", "False", "no"] {
+            assert!(!buffer_seq_isolated(Some(off)), "{off}");
+        }
+        assert!(buffer_seq() <= seq());
+
+        let mip_addr = 0xFA00_0000_0001_0000_u64;
+        let key = 0x5A5A_0000_0000_0001_u64;
+        if let Some((i, generation)) = named(key, mip_addr) {
+            let (before_mip, buf_before_mip) = counts();
+            placed_mip_changed(mip_addr);
+            let guard = TableGuard::enter();
+            if let Some(entry) = PLACED_TABLE.made(&guard, i) {
+                assert_ne!(entry.generation.load(Acquire), generation);
+            }
+            assert!(NAMED.lock().unwrap().as_ref().unwrap().by_record.get(&key).is_none());
+            let (after_mip, buf_after_mip) = counts();
+            assert_eq!(after_mip, before_mip + 1);
+            assert_eq!(buf_after_mip, buf_before_mip);
         }
     }
 }
