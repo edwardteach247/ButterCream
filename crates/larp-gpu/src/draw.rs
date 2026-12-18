@@ -573,6 +573,34 @@ fn batch_rect_expand_enabled() -> bool {
     init()
 }
 
+/// Computes how many contiguous indirect rect argument records to batch-expand
+/// on a `RectIndirectCache` miss (`LARP_BATCH_RECT_EXPAND=1`): expands up to
+/// 128 contiguous GPU-owned `DRAW` (`stride` 16..=64, 4B-aligned) or `INDEXED`
+/// (`stride == 20`) records in ONE compute dispatch so subsequent draws hit
+/// `RectIndirectCache` with zero extra compute switches or clamp barriers.
+#[inline]
+fn batch_rect_expand_records(
+    kind: u32,
+    stride: u32,
+    max: u32,
+    has_count: bool,
+    args_gpu_owned: bool,
+    args_left_bytes: u64,
+) -> u32 {
+    const DRAW: u32 = 0;
+    const INDEXED: u32 = 1;
+    let eligible = max == 1
+        && !has_count
+        && args_gpu_owned
+        && ((kind == DRAW && (16..=64).contains(&stride) && stride.is_multiple_of(4))
+            || (kind == INDEXED && stride == 20));
+    if eligible && args_left_bytes >= u64::from(stride) * 2 {
+        (args_left_bytes / u64::from(stride)).min(128) as u32
+    } else {
+        max
+    }
+}
+
 const RECT_INDIRECT_CACHE_SLOTS: usize = 16;
 
 /// What a depth view does with its texture ([`depth_state`]): writes it
@@ -19976,7 +20004,6 @@ impl State {
         list: &HostList,
         req: &(u32, u32, u32, u64, Option<u64>, *mut std::ffi::c_void, u64, bool, u64, Option<(*mut std::ffi::c_void, u64)>),
     ) -> Option<(*mut std::ffi::c_void, u64, u32, bool)> {
-        const DRAW: u32 = 0;
         let &(kind, stride, max, arguments, count, args_buf_raw, offset, args_gpu_owned, args_left_bytes, counter_raw) = req;
         let list_id = list.id();
         let epoch = list.indirect_epoch();
@@ -20020,15 +20047,8 @@ impl State {
         let count_arg = counter_raw.as_ref().and_then(|(raw, off)| {
             unsafe { ID3D12Resource::from_raw_borrowed(raw) }.map(|b| (b, *off))
         });
-        let expand_records = if batch_rect_expand_enabled()
-            && kind == DRAW
-            && stride == 16
-            && max == 1
-            && count.is_none()
-            && args_gpu_owned
-            && args_left_bytes >= 32
-        {
-            (args_left_bytes / 16).min(128) as u32
+        let expand_records = if batch_rect_expand_enabled() {
+            batch_rect_expand_records(kind, stride, max, count.is_some(), args_gpu_owned, args_left_bytes)
         } else {
             max
         };
@@ -27011,5 +27031,30 @@ mod r2_integration_tests {
         seen.clear();
         assert_eq!(seen.live_epoch, 1);
         assert_eq!(seen.named_and_ready(n1, ResourceType::Srv), (false, None));
+    }
+
+    #[test]
+    fn batch_rect_expand_records_covers_draw_and_indexed_strides() {
+        const DRAW: u32 = 0;
+        const INDEXED: u32 = 1;
+        const DISPATCH: u32 = 2;
+
+        // Standard 16B and padded 20B..=64B (4B-aligned) DRAW records batch up to 128.
+        assert_eq!(batch_rect_expand_records(DRAW, 16, 1, false, true, 16 * 10), 10);
+        assert_eq!(batch_rect_expand_records(DRAW, 32, 1, false, true, 32 * 200), 128);
+        assert_eq!(batch_rect_expand_records(DRAW, 64, 1, false, true, 64 * 4), 4);
+        // INDEXED 20B records batch up to 128.
+        assert_eq!(batch_rect_expand_records(INDEXED, 20, 1, false, true, 20 * 12), 12);
+        assert_eq!(batch_rect_expand_records(INDEXED, 20, 1, false, true, 20 * 300), 128);
+        // Unsupported strides, kinds, count buffers, CPU-owned buffers, max > 1, or < 2 records stay unbatched.
+        assert_eq!(batch_rect_expand_records(DRAW, 12, 1, false, true, 12 * 10), 1);
+        assert_eq!(batch_rect_expand_records(DRAW, 18, 1, false, true, 18 * 10), 1);
+        assert_eq!(batch_rect_expand_records(DRAW, 68, 1, false, true, 68 * 10), 1);
+        assert_eq!(batch_rect_expand_records(INDEXED, 24, 1, false, true, 24 * 10), 1);
+        assert_eq!(batch_rect_expand_records(DISPATCH, 16, 1, false, true, 16 * 10), 1);
+        assert_eq!(batch_rect_expand_records(DRAW, 16, 1, true, true, 16 * 10), 1);
+        assert_eq!(batch_rect_expand_records(DRAW, 16, 1, false, false, 16 * 10), 1);
+        assert_eq!(batch_rect_expand_records(DRAW, 16, 4, false, true, 16 * 10), 4);
+        assert_eq!(batch_rect_expand_records(DRAW, 16, 1, false, true, 16), 1);
     }
 }

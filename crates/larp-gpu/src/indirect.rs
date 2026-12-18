@@ -774,6 +774,16 @@ const RECT_EXPAND_DRAW: u32 = 16;
 /// Zero-GS `TOPO(19)` indirect `DRAW_INDEXED` -> packed 16-byte `DRAW` expansion.
 const RECT_EXPAND_INDEXED: u32 = 32;
 
+/// Whether clamp mode `how` reads or writes the per-`HostList` `budget` UAV (`u1`).
+/// Zero-GS `TOPO(19)` rect expansion (`RECT_EXPAND_DRAW | RECT_EXPAND_INDEXED`)
+/// returns before touching `budget` in both `SOURCE` and Work Graphs
+/// `IndirectClampSplitNode`, so skipping `HostList::budget()` eliminates lazy
+/// `WriteBufferImmediate` + legacy `ResourceBarrier` + list-close readback copies.
+#[inline]
+const fn clamp_uses_budget(how: u32) -> bool {
+    (how & (RECT_EXPAND_DRAW | RECT_EXPAND_INDEXED)) == 0
+}
+
 /// Scales a console `TOPO(19)` (`RECTANGLES`) vertex/index count or start offset
 /// (3 vertices per rectangle) to a host `TRIANGLELIST` count (6 vertices per
 /// rectangle, 2 triangles).
@@ -804,10 +814,19 @@ pub(crate) fn expand_rect_draw(
     if records == 0 {
         return Some((src.0.clone(), src.1, dst_stride));
     }
-    let (c, budget) = (clamp()?, list.budget()?);
+    let c = clamp()?;
     let dst_bytes = u64::from(dst_stride).checked_mul(u64::from(records))?;
     let (dst, at) = list.indirect_slot(dst_bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, how).then_some((dst, at, dst_stride))
+    debug_assert!(!clamp_uses_budget(how));
+    // Neither `SOURCE` (`has_count & 48 != 0`) nor `IndirectClampSplitNode` reads
+    // or writes `budget` (`u1`/`g_dst1`) during rect expansion. Bind the live
+    // 4B-aligned scratch UAV address instead of calling `list.budget()` so lists
+    // that only expand rects avoid `WriteBufferImmediate`, legacy `ResourceBarrier`s,
+    // and list-close GPU->CPU budget readback copies.
+    // SAFETY: `dst` is a live device-local scratch UAV buffer returned by `indirect_slot`.
+    let unused_budget = unsafe { dst.GetGPUVirtualAddress() }.checked_add(at)?;
+    clamp_into_at(list, c, (&dst, at), unused_budget, src, count, spec, how)
+        .then_some((dst, at, dst_stride))
 }
 
 /// Why an indirect dispatch of a program with a group base is executed as
@@ -2806,6 +2825,18 @@ mod tests {
         assert!(workgraph_clamp_eligible(32));
         assert!(!workgraph_clamp_eligible(8));
         assert!(!workgraph_clamp_eligible(IN_PARTS | 8));
+    }
+
+    #[test]
+    fn clamp_uses_budget_skips_budget_for_rect_expand_modes() {
+        assert!(clamp_uses_budget(0));
+        assert!(clamp_uses_budget(IN_PARTS));
+        assert!(!clamp_uses_budget(RECT_EXPAND_DRAW));
+        assert!(!clamp_uses_budget(RECT_EXPAND_INDEXED));
+        // Rect-expand fast path in HLSL must return before touching `budget`.
+        let fast_start = SOURCE.find("if ((has_count & 48u) != 0)").expect("rect-expand block");
+        let fast_end = SOURCE[fast_start..].find("return;").expect("rect-expand early return");
+        assert!(!SOURCE[fast_start..fast_start + fast_end].contains("budget"));
     }
 
     #[test]
