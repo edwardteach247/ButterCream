@@ -440,6 +440,23 @@ impl Pending {
     pub(super) fn post_launched_handle(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.post_launched)
     }
+
+    #[cfg(test)]
+    pub(super) fn test_pending() -> Arc<Self> {
+        Arc::new(Self {
+            list: Mutex::new(None),
+            claimed: AtomicBool::new(false),
+            launched: AtomicBool::new(true),
+            record_seq: AtomicU64::new(0),
+            post_launched: Arc::new(AtomicBool::new(false)),
+            fence: Arc::new(AtomicU64::new(0)),
+            ready_fence: Arc::new(AtomicU64::new(0)),
+            abandoned: Arc::new(AtomicBool::new(false)),
+            writes_positions: AtomicBool::new(false),
+            writes_frame_blas: AtomicBool::new(false),
+            writes_stream_blas: AtomicBool::new(false),
+        })
+    }
 }
 
 impl Drop for Pending {

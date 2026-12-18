@@ -21,7 +21,7 @@
 //! same picture, and the order under an HDR output mode, where `frame_end`
 //! gives the interface first (the layer reports no such mode).
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::RECT;
@@ -347,6 +347,9 @@ struct Pass {
     next: AtomicU32,
     root: ID3D12RootSignature,
     overlay_root: Option<ID3D12RootSignature>,
+    /// Lock-free probed/ready bitmask for `Paint::SceneWithOverlay` across the 4
+    /// supported swapchain formats (`bits 0..4 = probed`, `bits 4..8 = ready`).
+    overlay_ready_mask: AtomicU8,
     made: Mutex<Vec<(i32, Paint, bool, Option<ID3D12PipelineState>)>>,
     /// Cached copy of the HDR10 PQ back buffer for gamma-2.2 shader HUD blending.
     under: Mutex<Under>,
@@ -446,6 +449,7 @@ impl Pass {
                 next: AtomicU32::new(0),
                 root,
                 overlay_root,
+                overlay_ready_mask: AtomicU8::new(0),
                 made: Mutex::default(),
                 under: Mutex::default(),
             })
@@ -822,22 +826,35 @@ pub(crate) fn record_composite(
     record_draw(host, list, back, size, format, video, Some(ui), Paint::Composite, ui_flags)
 }
 
-/// Whether `planes::record_with_overlay` can fold a blended overlay panel into
-/// the 1:1 scene present pass for `format`.
-pub(crate) fn overlay_composite_ready(host: &crate::host::Host, format: DXGI_FORMAT) -> bool {
-    if !matches!(
-        format,
-        DXGI_FORMAT_R8G8B8A8_UNORM
-            | DXGI_FORMAT_B8G8R8A8_UNORM
-            | DXGI_FORMAT_R10G10B10A2_UNORM
-            | DXGI_FORMAT_R16G16B16A16_FLOAT
-    ) {
-        return false;
+#[inline]
+fn overlay_format_bit(format: DXGI_FORMAT) -> Option<u8> {
+    match format {
+        DXGI_FORMAT_R8G8B8A8_UNORM => Some(1 << 0),
+        DXGI_FORMAT_B8G8R8A8_UNORM => Some(1 << 1),
+        DXGI_FORMAT_R10G10B10A2_UNORM => Some(1 << 2),
+        DXGI_FORMAT_R16G16B16A16_FLOAT => Some(1 << 3),
+        _ => None,
     }
+}
+
+/// Whether `planes::record_with_overlay` can fold a blended overlay panel into
+/// the 1:1 scene present pass for `format`. Lock-free atomic check after first probe.
+pub(crate) fn overlay_composite_ready(host: &crate::host::Host, format: DXGI_FORMAT) -> bool {
+    let Some(bit) = overlay_format_bit(format) else {
+        return false;
+    };
     let Some(pass) = pass(&host.device) else {
         return false;
     };
-    pass.overlay_root.is_some() && pass.pipeline(&host.device, format, Paint::SceneWithOverlay, false).is_some()
+    let mask = pass.overlay_ready_mask.load(Ordering::Acquire);
+    if (mask & bit) != 0 {
+        return (mask & (bit << 4)) != 0;
+    }
+    let ok = pass.overlay_root.is_some()
+        && pass.pipeline(&host.device, format, Paint::SceneWithOverlay, false).is_some();
+    let bits = bit | if ok { bit << 4 } else { 0 };
+    pass.overlay_ready_mask.fetch_or(bits, Ordering::Release);
+    ok
 }
 
 /// Folds the 1:1 primary scene copy and one blended overlay `CardSlot` panel
@@ -1091,5 +1108,26 @@ mod tests {
         let uw = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
         assert_eq!(uw.TopLeftY, 0.0);
         assert!((uw.Width - 2857.67).abs() < 1.0);
+    }
+
+    #[test]
+    fn overlay_format_bit_maps_supported_swapchain_formats_uniquely() {
+        let supported = [
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+        ];
+        let mut seen = 0u8;
+        for fmt in supported {
+            let bit = overlay_format_bit(fmt).expect("supported format");
+            assert_eq!(bit.count_ones(), 1);
+            assert!(bit < 0x10);
+            assert_eq!(seen & bit, 0);
+            seen |= bit;
+        }
+        assert_eq!(seen, 0x0F);
+        assert_eq!(overlay_format_bit(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB), None);
+        assert_eq!(overlay_format_bit(DXGI_FORMAT_UNKNOWN), None);
     }
 }

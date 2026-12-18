@@ -1661,6 +1661,7 @@ pub(crate) use copy::{CompositePanel, CompositePrep, Held, prepare_composite, re
 /// one triangle whose pixel shader reads the picture from an upload
 /// buffer (after Darner's see-through pass, host/overlay.rs).
 mod blend {
+    use std::sync::atomic::{AtomicU8, Ordering};
     use std::sync::{Mutex, OnceLock};
 
     use windows::Win32::Foundation::RECT;
@@ -1713,6 +1714,9 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         root: ID3D12RootSignature,
         vs: Vec<u8>,
         ps: Vec<u8>,
+        /// Lock-free probed/ready bitmask across the 4 supported swapchain formats
+        /// (`bits 0..4 = probed`, `bits 4..8 = ready`).
+        ready_mask: AtomicU8,
         made: Mutex<Vec<(i32, Option<ID3D12PipelineState>)>>,
     }
     // SAFETY: D3D12 objects are free-threaded.
@@ -1728,7 +1732,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
                 let ps = crate::host::compile(SOURCE, s!("shade"), s!("ps_5_1"))?;
                 // SAFETY: the root signature is inside the pixel shader.
                 let root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &ps[..])? };
-                Ok(Pass { root, vs, ps, made: Mutex::default() })
+                Ok(Pass { root, vs, ps, ready_mask: AtomicU8::new(0), made: Mutex::default() })
             };
             made().inspect_err(|e| tracing::warn!(error = %e, "overlay: no blend pass, the menu is drawn solid")).ok()
         })
@@ -1783,14 +1787,38 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         p
     }
 
+    #[inline]
+    pub(super) fn format_bit(format: DXGI_FORMAT) -> Option<u8> {
+        match format {
+            DXGI_FORMAT_R8G8B8A8_UNORM => Some(1 << 0),
+            DXGI_FORMAT_B8G8R8A8_UNORM => Some(1 << 1),
+            DXGI_FORMAT_R10G10B10A2_UNORM => Some(1 << 2),
+            DXGI_FORMAT_R16G16B16A16_FLOAT => Some(1 << 3),
+            _ => None,
+        }
+    }
+
     fn takes(format: DXGI_FORMAT) -> bool {
-        [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT]
-            .contains(&format)
+        format_bit(format).is_some()
     }
 
     /// Whether a picture can be blended over a back buffer of `format`.
+    /// Lock-free atomic check after first probe.
     pub(super) fn ready(host: &Host, format: DXGI_FORMAT) -> bool {
-        takes(format) && pass(host).is_some_and(|p| pipeline(host, p, format).is_some())
+        let Some(bit) = format_bit(format) else {
+            return false;
+        };
+        let Some(p) = pass(host) else {
+            return false;
+        };
+        let mask = p.ready_mask.load(Ordering::Acquire);
+        if (mask & bit) != 0 {
+            return (mask & (bit << 4)) != 0;
+        }
+        let ok = pipeline(host, p, format).is_some();
+        let bits = bit | if ok { bit << 4 } else { 0 };
+        p.ready_mask.fetch_or(bits, Ordering::Release);
+        ok
     }
 
     /// Records `picture` (RGBA rows `pitch` bytes apart, `size` pixels)
@@ -2272,14 +2300,14 @@ mod copy {
         let Some(texel) = texel(format) else {
             return CompositePrep::Empty;
         };
-        if !super::blend::ready(host, format) {
-            return CompositePrep::Opaque;
-        }
+        // Caller (`Host::present`) already verified `planes::overlay_composite_ready(host, format)`;
+        // do not eagerly compile or lock `overlay::blend` here since `planes::record_with_overlay`
+        // renders with its own `SceneWithOverlay` PSO.
         for (idx, &place) in PLACES.iter().enumerate() {
             if !SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire) {
                 continue;
             }
-            match prepare_place(host, list, None, format, texel, width, height, place) {
+            match prepare_place(host, list, None, format, texel, width, height, place, true) {
                 None => continue,
                 Some(PreparedPlace::Opaque { .. }) => return CompositePrep::Opaque,
                 Some(PreparedPlace::Blended {
@@ -2383,6 +2411,7 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
+        force_blend: bool,
     ) -> Option<PreparedPlace> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
@@ -2420,7 +2449,6 @@ mod copy {
             d.theme_epoch = cur_theme_epoch;
         }
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
-        let can_blend = super::blend::ready(host, format);
         let draw = |panel: &Panel| {
             let (picture, inset) = match place {
                 Place::Middle => {
@@ -2449,7 +2477,7 @@ mod copy {
             Some((squeeze(picture, fx, fy), inset))
         };
         if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), false, draw) {
-            if let Some(rgba) = picture.rgba.as_ref().filter(|_| can_blend) {
+            if let Some(rgba) = picture.rgba.as_ref().filter(|_| force_blend || super::blend::ready(host, format)) {
                 let digest = rgba_digest(picture.width, picture.height, rgba);
                 if should_skip_card_upload(d.blend, d.card.is_some(), d.card_digest, digest) {
                     d.number = number;
@@ -2622,7 +2650,7 @@ mod copy {
         height: u32,
         place: Place,
     ) -> Option<Held> {
-        match prepare_place(host, list, Some((back, state)), format, texel, width, height, place)? {
+        match prepare_place(host, list, Some((back, state)), format, texel, width, height, place, false)? {
             PreparedPlace::Blended { card, upload, at, size, pitch, .. } => {
                 super::blend::draw(host, list, back, state, format, (width, height), &card.resource, pitch, at, size)
                     .then(|| Held(HeldInner::Card { card, upload }))
@@ -2935,5 +2963,23 @@ mod palette_and_slider_tests {
         assert!(shown(), "stale toast hide must not dismiss newer toast");
         hide_top_if(t2);
         assert!(!shown(), "matching toast hide must clear shown()");
+
+        // 4. Lock-free `blend::format_bit` covers the 4 swapchain formats uniquely.
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let mut seen_bits = 0u8;
+        for fmt in [
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+        ] {
+            let bit = blend::format_bit(fmt).expect("supported blend format");
+            assert_eq!(bit.count_ones(), 1);
+            assert!(bit < 0x10);
+            assert_eq!(seen_bits & bit, 0);
+            seen_bits |= bit;
+        }
+        assert_eq!(seen_bits, 0x0F);
+        assert_eq!(blend::format_bit(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB), None);
     }
 }

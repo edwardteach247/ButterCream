@@ -3650,7 +3650,7 @@ impl Lease {
     /// created) so `record_jobs` can keep `MAP.write()` held across the entire batch.
     fn take_staging_batch_into(jobs: &[Job], out: &mut Vec<Option<Arc<Lease>>>) {
         out.clear();
-        if !jobs.iter().any(|j| needs_rehydrate_staging(true, true, j)) {
+        if !jobs.iter().any(|j| needs_rehydrate_staging(j.rehydrate, true, j)) {
             return;
         }
         out.resize(jobs.len(), None);
@@ -3660,7 +3660,7 @@ impl Lease {
         {
             let mut s = staging_slabs();
             for (k, job) in jobs.iter().enumerate() {
-                if !needs_rehydrate_staging(true, true, job) {
+                if !needs_rehydrate_staging(job.rehydrate, true, job) {
                     continue;
                 }
                 let len = job.info.ResultDataMaxSizeInBytes.max(1).next_multiple_of(256);
@@ -3675,7 +3675,7 @@ impl Lease {
             return;
         }
         for k in 0..jobs.len() {
-            if out[k].is_some() || !needs_rehydrate_staging(true, true, &jobs[k]) {
+            if out[k].is_some() || !needs_rehydrate_staging(jobs[k].rehydrate, true, &jobs[k]) {
                 continue;
             }
             let size = jobs[k].info.ResultDataMaxSizeInBytes;
@@ -3691,7 +3691,7 @@ impl Lease {
             if len <= slab_own {
                 let mut s = staging_slabs();
                 for j in (k + 1)..jobs.len() {
-                    if out[j].is_some() || !needs_rehydrate_staging(true, true, &jobs[j]) {
+                    if out[j].is_some() || !needs_rehydrate_staging(jobs[j].rehydrate, true, &jobs[j]) {
                         continue;
                     }
                     let jlen = jobs[j].info.ResultDataMaxSizeInBytes.max(1).next_multiple_of(256);
@@ -4986,6 +4986,8 @@ struct Job {
     /// An ordered removal only. No inputs or resources are prepared for this entry (`#6887`).
     refused: bool,
     top: bool,
+    /// True for static prebuilt rehydrates (`Rehydrate`, layer-owned scratch / slab lease).
+    rehydrate: bool,
     flags: u32,
     count: u32,
     /// Bottom level: the geometry descriptions (host addresses).
@@ -9315,7 +9317,6 @@ enum AsyncRecordPayload {
         pending: Arc<buildq::Pending>,
         copies: Vec<Arc<crate::shadow::Shadow>>,
         jobs: Vec<Job>,
-        rehydrate: bool,
         pre_post: Option<(Arc<PostBuild>, u32)>,
         cache_after: Option<(Vec<(u64, cache::Keyed, u64)>, Arc<AtomicBool>)>,
         pending_keeps: TopKeeps,
@@ -9470,10 +9471,16 @@ struct AsyncRecordState {
     /// [`MAX_TOP_HOLD_CHAIN`] pipelined full rebuilds; invalidated whenever any
     /// incompatible build/copy/free/range touches `dest`.
     inflight_top_holds: Vec<(u64, u64, Arc<TopHoldSlot>)>,
-    waiters: usize,
+    /// Target sequence numbers of threads currently sleeping in `wait_async_record_slow`.
+    waiter_targets: Vec<u64>,
 }
 
 impl AsyncRecordState {
+    #[inline]
+    fn min_waiter_target(&self) -> Option<u64> {
+        self.waiter_targets.iter().copied().min()
+    }
+
     #[inline]
     fn colliding_seq_of(&self, addr: u64) -> u64 {
         let mut best = self.inflight_dests.seq_of(addr).unwrap_or(0);
@@ -9631,8 +9638,8 @@ pub(super) fn note_wait_rec_fast() {
 
 /// Maximum BLAS jobs coalesced into a single `record_jobs` wave on `larp-rt-record`
 /// when consecutive pure-BLAS `AsyncRecordPayload::Builds` jobs target the same
-/// `buildq::Pending` compute list and `rehydrate` flag.
-const MAX_COALESCED_BLAS_JOBS: usize = 64;
+/// `buildq::Pending` compute list.
+const MAX_COALESCED_BLAS_JOBS: usize = 256;
 
 type CacheAfterBatch = (Vec<(u64, cache::Keyed, u64)>, Arc<AtomicBool>);
 
@@ -9640,45 +9647,63 @@ struct PoppedRecordJob {
     job: AsyncRecordJob,
     pre_posts: Vec<Arc<PostBuild>>,
     extra_cache_after: Vec<CacheAfterBatch>,
+    pre_frees: Vec<AsyncRecordJob>,
 }
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn can_coalesce_blas_builds(
     same_pending: bool,
-    first_rehydrate: bool,
-    next_rehydrate: bool,
     first_has_top: bool,
     next_has_top: bool,
     cur_jobs: usize,
     next_jobs: usize,
     pre_posts_len: usize,
-    waiters: usize,
+    next_seq: u64,
+    min_waiter_target: Option<u64>,
 ) -> bool {
-    waiters == 0
-        && same_pending
-        && first_rehydrate == next_rehydrate
+    same_pending
         && !first_has_top
         && !next_has_top
         && cur_jobs + next_jobs <= MAX_COALESCED_BLAS_JOBS
         && pre_posts_len < u16::MAX as usize
+        && min_waiter_target.is_none_or(|t| next_seq <= t)
+}
+
+#[inline]
+fn free_payload_range(payload: &AsyncRecordPayload) -> Option<(u64, u64)> {
+    match *payload {
+        AsyncRecordPayload::FreeAt { at } => Some((at, at.saturating_add(1))),
+        AsyncRecordPayload::FreeBlock { at, to } => Some((at, to.max(at.saturating_add(1)))),
+        AsyncRecordPayload::ReleasedRange { from, to } => Some((from, to.max(from.saturating_add(1)))),
+        AsyncRecordPayload::Builds { .. } | AsyncRecordPayload::Copy { .. } => None,
+    }
+}
+
+#[inline]
+fn free_range_overlaps_jobs(from: u64, to: u64, jobs: &[Job]) -> bool {
+    jobs.iter().any(|j| {
+        let j_end = j.dest.saturating_add(j.placed_bytes.max(1));
+        j.dest < to && from < j_end
+    })
 }
 
 /// Pops the front `AsyncRecordJob` from `st.queue` and opportunistically merges
 /// consecutive queued pure-BLAS `AsyncRecordPayload::Builds` targeting the exact
-/// same `buildq::Pending` list and `rehydrate` flag into one `record_jobs` call
-/// (merging separate 1-BLAS `write_copies` -> `BuildRTAS` pairs into 1 megakernel
-/// pass + 1 parallel BLAS wave). Stops immediately when `st.waiters > 0` or a
-/// TLAS / `Copy` / `Free*` / different-list job is encountered.
+/// same `buildq::Pending` list (including across mixed `rehydrate` flags and
+/// strictly disjoint interleaved `Free*` entries, which hoist into `pre_frees`
+/// to execute strictly before `record_jobs`) into one `record_jobs` call.
+/// Stops immediately before any job beyond `st.min_waiter_target()`, any TLAS /
+/// `Copy` / overlapping `Free*`, or a different `Pending` list.
 fn pop_coalesced_record_job(st: &mut AsyncRecordState) -> Option<PoppedRecordJob> {
     let mut first = st.queue.pop_front()?;
     let mut pre_posts: Vec<Arc<PostBuild>> = Vec::new();
     let mut extra_cache_after: Vec<CacheAfterBatch> = Vec::new();
+    let mut pre_frees: Vec<AsyncRecordJob> = Vec::new();
     if let AsyncRecordPayload::Builds {
         ref pending,
         ref mut copies,
         ref mut jobs,
-        rehydrate,
         ref mut pre_post,
         ..
     } = first.payload
@@ -9688,32 +9713,49 @@ fn pop_coalesced_record_job(st: &mut AsyncRecordState) -> Option<PoppedRecordJob
         }
         let first_has_top = jobs.iter().any(|j| j.top);
         if !first_has_top {
-            while st.waiters == 0 && jobs.len() < MAX_COALESCED_BLAS_JOBS {
-                let can_merge = match st.queue.front() {
+            let min_waiter = st.min_waiter_target();
+            while jobs.len() < MAX_COALESCED_BLAS_JOBS {
+                let mut skip_frees = 0usize;
+                while let Some(item) = st.queue.get(skip_frees) {
+                    let Some((f_from, f_to)) = free_payload_range(&item.payload) else {
+                        break;
+                    };
+                    if min_waiter.is_some_and(|t| item.seq > t) || free_range_overlaps_jobs(f_from, f_to, jobs) {
+                        skip_frees = usize::MAX;
+                        break;
+                    }
+                    skip_frees += 1;
+                }
+                if skip_frees == usize::MAX {
+                    break;
+                }
+                let can_merge = match st.queue.get(skip_frees) {
                     Some(AsyncRecordJob {
+                        seq: next_seq,
                         payload:
                             AsyncRecordPayload::Builds {
                                 pending: next_pending,
                                 jobs: next_jobs,
-                                rehydrate: next_rehydrate,
                                 ..
                             },
                         ..
                     }) => can_coalesce_blas_builds(
                         Arc::ptr_eq(pending, next_pending),
-                        rehydrate,
-                        *next_rehydrate,
                         first_has_top,
                         next_jobs.iter().any(|j| j.top),
                         jobs.len(),
                         next_jobs.len(),
                         pre_posts.len(),
-                        st.waiters,
+                        *next_seq,
+                        min_waiter,
                     ),
                     _ => false,
                 };
                 if !can_merge {
                     break;
+                }
+                for _ in 0..skip_frees {
+                    pre_frees.push(st.queue.pop_front().expect("checked free entry"));
                 }
                 let next = st.queue.pop_front().expect("checked non-empty");
                 first.seq = next.seq;
@@ -9744,7 +9786,7 @@ fn pop_coalesced_record_job(st: &mut AsyncRecordState) -> Option<PoppedRecordJob
             }
         }
     }
-    Some(PoppedRecordJob { job: first, pre_posts, extra_cache_after })
+    Some(PoppedRecordJob { job: first, pre_posts, extra_cache_after, pre_frees })
 }
 
 fn async_record_worker() -> &'static AsyncRecordWorker {
@@ -9756,7 +9798,7 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                 inflight_post_dests: InflightSeqs::default(),
                 inflight_ranges: Vec::new(),
                 inflight_top_holds: Vec::new(),
-                waiters: 0,
+                waiter_targets: Vec::new(),
             }),
             work_cv: Condvar::new(),
             done_cv: Condvar::new(),
@@ -9790,7 +9832,22 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                     };
                     {
                         let _zone = larp_tracy::zone!("rt::async_record_batch");
-                        let PoppedRecordJob { job, pre_posts, extra_cache_after } = popped;
+                        let PoppedRecordJob { job, pre_posts, extra_cache_after, pre_frees } = popped;
+                        for free in &pre_frees {
+                            match free.payload {
+                                AsyncRecordPayload::FreeAt { at } => {
+                                    end_at(at);
+                                    arrays_end(at, 1);
+                                }
+                                AsyncRecordPayload::FreeBlock { at, .. } => {
+                                    free_block_now(at);
+                                }
+                                AsyncRecordPayload::ReleasedRange { from, to } => {
+                                    released_now(from, to);
+                                }
+                                AsyncRecordPayload::Builds { .. } | AsyncRecordPayload::Copy { .. } => {}
+                            }
+                        }
                         let AsyncRecordJob { seq, ready, payload, post_dests } = job;
                         // Defer dropping `jobs` / `pre_posts` / `post_dests` / `pending` / `keeps`
                         // until after `RT_RECORD_DONE` is published and waiters are woken.
@@ -9803,7 +9860,6 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                                 pending,
                                 copies,
                                 mut jobs,
-                                rehydrate,
                                 pre_post: _,
                                 cache_after,
                                 pending_keeps,
@@ -9819,7 +9875,6 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                                             c,
                                             None,
                                             run,
-                                            rehydrate,
                                             Some(&pending),
                                             &pre_posts,
                                         );
@@ -9889,6 +9944,20 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                         };
                         let wake = {
                             let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
+                            for free in &pre_frees {
+                                match free.payload {
+                                    AsyncRecordPayload::FreeAt { at } => {
+                                        st.inflight_dests.remove(at);
+                                    }
+                                    AsyncRecordPayload::FreeBlock { at, to } => {
+                                        st.remove_range(at, to, free.seq);
+                                    }
+                                    AsyncRecordPayload::ReleasedRange { from, to } => {
+                                        st.remove_range(from, to, free.seq);
+                                    }
+                                    AsyncRecordPayload::Builds { .. } | AsyncRecordPayload::Copy { .. } => {}
+                                }
+                            }
                             if let Some(ref jobs) = drop_jobs {
                                 for j in jobs {
                                     st.inflight_dests.remove(j.dest);
@@ -9913,7 +9982,7 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                             // `SeqCst` pairs with `buildq::DEFERRED`'s `SeqCst` push count increment
                             // so `drain_deferred_ready()` and `launch_or_defer()` cannot miss each other.
                             RT_RECORD_DONE.store(seq, Ordering::SeqCst);
-                            let wake = st.waiters > 0;
+                            let wake = st.waiter_targets.iter().any(|&t| t <= seq);
                             // Pop & coalesce the next queued job under the same lock to halve mutex acquisitions.
                             next_job = pop_coalesced_record_job(&mut st);
                             wake
@@ -9923,6 +9992,7 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                         }
                         buildq::drain_deferred_ready();
                         drop(drop_jobs);
+                        drop(pre_frees);
                         drop(pre_posts);
                         drop(drop_keeps);
                         drop(post_dests);
@@ -9939,7 +10009,6 @@ fn enqueue_async_record(
     pending: Arc<buildq::Pending>,
     mut jobs: Vec<Job>,
     held_copies: Vec<Arc<crate::shadow::Shadow>>,
-    rehydrate: bool,
     cache_after: Option<(Vec<(u64, cache::Keyed, u64)>, Arc<AtomicBool>)>,
 ) {
     let _zone = larp_tracy::zone!("rt::enqueue_async_record");
@@ -10091,7 +10160,6 @@ fn enqueue_async_record(
             pending,
             copies: held_copies,
             jobs,
-            rehydrate,
             pre_post,
             cache_after,
             pending_keeps,
@@ -10334,11 +10402,13 @@ fn wait_async_record_slow(target_seq: u64, kind: usize) {
     if RT_RECORD_DONE.load(Ordering::Acquire) >= target_seq {
         return;
     }
-    st.waiters += 1;
+    st.waiter_targets.push(target_seq);
     while RT_RECORD_DONE.load(Ordering::Acquire) < target_seq {
         st = w.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
     }
-    st.waiters -= 1;
+    if let Some(pos) = st.waiter_targets.iter().position(|&t| t == target_seq) {
+        st.waiter_targets.swap_remove(pos);
+    }
     if let Some(t0) = t0 {
         P78_RT_PROF.wait_slow_ns[kind].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         P78_RT_PROF.wait_slow_calls[kind].fetch_add(1, Ordering::Relaxed);
@@ -10429,7 +10499,7 @@ fn wait_if_any_inflight_dest_matching(dests: impl IntoIterator<Item = u64>, wait
 
 fn record_inner(
     list: usize,
-    jobs: Vec<Job>,
+    mut jobs: Vec<Job>,
     rehydrate: bool,
     keyed: Vec<(u64, cache::Keyed, u64)>,
     mut copies: CopyBatch,
@@ -10447,6 +10517,11 @@ fn record_inner(
     let movable = mode == buildq::COMPUTE && buildq::movable(&jobs);
     if mode == buildq::COMPUTE && !movable {
         buildq::reader(list);
+    }
+    if rehydrate {
+        for j in &mut jobs {
+            j.rehydrate = true;
+        }
     }
     let mut jobs = Some(jobs);
     let mut keyed = Some(keyed);
@@ -10474,7 +10549,7 @@ fn record_inner(
                     // advances `q.signaled` (never on `t.defer_host` before `p` launches!).
                     (v, p.post_launched_handle())
                 });
-                enqueue_async_record(ready, p, jobs, held_copies, rehydrate, cache_after);
+                enqueue_async_record(ready, p, jobs, held_copies, cache_after);
                 true
             });
             if moved == Some(true) {
@@ -10499,7 +10574,7 @@ fn record_inner(
                         c.hold(Box::new(held));
                     }
                     for run in build_runs(&mut jobs) {
-                        record_jobs(ready, c, Some(t), run, rehydrate, Some(&p), &[]);
+                        record_jobs(ready, c, Some(t), run, Some(&p), &[]);
                     }
                     if let Some(items) = keyed.take()
                         && !items.is_empty()
@@ -10535,7 +10610,7 @@ fn record_inner(
         copies.refresh_all(l);
         let mut passes = false;
         for run in build_runs(&mut jobs) {
-            passes |= record_jobs(ready, l, Some(l), run, rehydrate, None, &[]);
+            passes |= record_jobs(ready, l, Some(l), run, None, &[]);
         }
         if passes {
             // Our passes set the compute root signature and pipeline.
@@ -10677,7 +10752,6 @@ fn record_jobs(
     l: &HostList,
     defer_list: Option<&HostList>,
     jobs: &mut [Job],
-    rehydrate: bool,
     compute_pending: Option<&Arc<buildq::Pending>>,
     pre_posts: &[Arc<PostBuild>],
 ) -> bool {
@@ -10696,11 +10770,15 @@ fn record_jobs(
         let mut any_positions = false;
         let mut compactable_count = 0u64;
         let mut any_bottom = false;
+        let mut any_rehydrate = false;
+        let mut all_rehydrate = true;
         let mut tf_count = 0usize;
         for j in jobs.iter() {
             if j.refused {
                 continue;
             }
+            any_rehydrate |= j.rehydrate;
+            all_rehydrate &= j.rehydrate;
             tf_count += j.transforms.len();
             if j.flags & ALLOW_COMPACTION != 0 && j.pre_post_slot.is_none() {
                 compactable_count += 1;
@@ -10712,7 +10790,7 @@ fn record_jobs(
             any_decodes |= has_dec;
             if !j.top {
                 any_bottom = true;
-                if !rehydrate && has_dec {
+                if !j.rehydrate && has_dec {
                     has_blas_decodes = true;
                     if j.flags & 0x20 != 0 {
                         has_blas_update_decodes = true;
@@ -10720,7 +10798,17 @@ fn record_jobs(
                 }
             }
         }
-        (has_blas_decodes, has_blas_update_decodes, any_decodes, any_positions, compactable_count, any_bottom, tf_count)
+        (
+            has_blas_decodes,
+            has_blas_update_decodes,
+            any_decodes,
+            any_positions,
+            compactable_count,
+            any_bottom,
+            any_rehydrate,
+            all_rehydrate,
+            tf_count,
+        )
     };
     let (
         mut has_blas_decodes,
@@ -10729,6 +10817,8 @@ fn record_jobs(
         mut any_positions,
         mut compactable_count,
         mut any_bottom,
+        mut any_rehydrate,
+        mut all_rehydrate,
         tf_count,
     ) = classify(jobs);
     let tf_base = if tf_count > 0 {
@@ -10736,8 +10826,17 @@ fn record_jobs(
             gpu
         } else {
             // Upload-scratch OOM converted transform-bearing jobs into refusals; recount.
-            (has_blas_decodes, has_blas_update_decodes, any_decodes, any_positions, compactable_count, any_bottom, _) =
-                classify(jobs);
+            (
+                has_blas_decodes,
+                has_blas_update_decodes,
+                any_decodes,
+                any_positions,
+                compactable_count,
+                any_bottom,
+                any_rehydrate,
+                all_rehydrate,
+                _,
+            ) = classify(jobs);
             0
         }
     } else {
@@ -10749,7 +10848,7 @@ fn record_jobs(
     // off `p78: build_b`; `record_inner` already noted `rt_write` on the title list), falling
     // back to the sync `defer_list` call on frames without rehydrates.
     if (compact_rehydrates || compact_title_spills)
-        && ((rehydrate && compute_pending.is_some()) || defer_list.is_some())
+        && ((any_rehydrate && compute_pending.is_some()) || defer_list.is_some())
     {
         slim::compact_waiting(l, defer_list, compute_pending);
     }
@@ -10769,6 +10868,7 @@ fn record_jobs(
                     let job = &jobs[k];
                     if job.refused
                         || job.top
+                        || job.rehydrate
                         || job.decodes.is_empty()
                         || job.flags & 0x20 == 0
                         || job.force_rebuild
@@ -10796,6 +10896,7 @@ fn record_jobs(
         sc.populate_indices.clear();
         for (k, job) in jobs.iter_mut().enumerate() {
             if !job.refused
+                && !job.rehydrate
                 && job.cached.is_none()
                 && !job.top
                 && !job.decodes.is_empty()
@@ -11452,7 +11553,7 @@ fn record_jobs(
     // Pre-allocate `STAGING_SLABS` leases once before `'jobs` so `MAP.write()` stays held
     // across contiguous compactable rehydrate jobs instead of bouncing `MAP` + `STAGING_SLABS` per item.
     sc.prealloc_leases.clear();
-    if rehydrate && compact_rehydrates {
+    if any_rehydrate && compact_rehydrates {
         Lease::take_staging_batch_into(jobs, &mut sc.prealloc_leases);
     }
     // Keep `omm_pins` alive until after `BuildRaytracingAccelerationStructure` finishes!
@@ -11621,7 +11722,7 @@ fn record_jobs(
                 }
             }
             let info = job.info;
-            let do_rehydrate_staging = needs_rehydrate_staging(rehydrate, compact_rehydrates, job);
+            let do_rehydrate_staging = needs_rehydrate_staging(job.rehydrate, compact_rehydrates, job);
             let mut in_place_rehydrate = false;
             let destination = match &job.block {
                 Some(block) => Some((block.resource.clone(), job.dest, None)),
@@ -11978,7 +12079,7 @@ fn record_jobs(
             let admit_slim = do_rehydrate_staging
                 || (compact_title_spills
                     && slim::compact_title_spill_eligible(
-                        rehydrate,
+                        job.rehydrate,
                         job.top,
                         updating,
                         compactable,
@@ -11999,7 +12100,7 @@ fn record_jobs(
                     // Dual-lane BLAS fences (`V3-6.2`): fresh streaming rehydrates build into
                     // brand-new leases that earlier TLASes cannot reference -> streaming lane;
                     // dynamic BLASes and in-place rehydrates -> frame lane (`id=1047` immune).
-                    if rehydrate && !in_place_rehydrate {
+                    if job.rehydrate && !in_place_rehydrate {
                         pending_writes_stream_blas = true;
                     } else {
                         pending_writes_frame_blas = true;
@@ -12062,7 +12163,7 @@ fn record_jobs(
                 k,
                 at,
             ));
-            let kind_idx = match (rehydrate, job.top, updating) {
+            let kind_idx = match (job.rehydrate, job.top, updating) {
                 (true, ..) => 0,
                 (_, true, _) => 1,
                 (_, _, true) => 2,
@@ -12078,7 +12179,7 @@ fn record_jobs(
                     builds.truncate(KEPT_BUILDS);
                 });
             } else {
-                let how = match (rehydrate, updating, job.flags & 0x20 != 0) {
+                let how = match (job.rehydrate, updating, job.flags & 0x20 != 0) {
                     (true, ..) => "rehydrated",
                     (_, true, _) => "updated",
                     (_, false, true) => "built (an update without a structure)",
@@ -12169,23 +12270,26 @@ fn record_jobs(
     let tops_only = !sc.tops.is_empty() && !bottoms;
     let parallel = parallel_builds(jobs, &sc.descs, !sc.post_bufs.is_empty(), tops_only, bottoms);
     if parallel.is_some() {
-        build_ranges_into(&sc.descs, &sc.scratch_at, base, &mut sc.ranges);
+        build_ranges_into(&sc.descs, &sc.scratch_at, base, ready.copies.gpu, &sc.writes, &mut sc.ranges);
     }
-    let overlap = parallel.is_some_and(|top| {
-        crate::barriers::rt_prepare(l, &sc.ranges, top) == crate::barriers::RtPrep::Overlap
-    });
-    if parallel.is_none() {
-        crate::barriers::rt_settle(l);
-    }
+    let prep = parallel.map(|top| crate::barriers::rt_prepare(l, &sc.ranges, top));
+    let overlap = matches!(prep, Some(crate::barriers::RtPrep::Overlap));
+    let settled = if parallel.is_none() {
+        crate::barriers::rt_settle(l)
+    } else {
+        matches!(prep, Some(crate::barriers::RtPrep::Level | crate::barriers::RtPrep::Ranges))
+    };
     // Before builds and position copies: on non-rehydrate graphics lists, earlier
-    // compute shaders on this list may have written skinned vertices; on static
-    // rehydrate or dedicated-compute RT builds, only the positions pool (if written)
-    // and post-build transition need ordering.
+    // compute shaders on this list may have written skinned vertices; on dedicated
+    // compute RT lists (`compute`), every prior `_pool` writer either emitted its
+    // post-write barrier or deferred it to `rtpar` (settled/range-checked above);
+    // on rehydrate graphics lists, skip the `_pool` UAV barrier if `rt_prepare` or
+    // `rt_settle` just emitted the global `COMPUTE_SHADING / UAV` barrier.
     let mut legacy_before: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
     let mut need_uav_before = false;
     let mut need_pool_uav_before = false;
     if !overlap {
-        if !rehydrate && !compute {
+        if !all_rehydrate && !compute {
             if enhanced {
                 const SYNC: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
                     D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
@@ -12209,7 +12313,7 @@ fn record_jobs(
             } else {
                 need_uav_before = true;
             }
-        } else if !sc.writes.is_empty() {
+        } else if !sc.writes.is_empty() && !compute && !settled {
             if enhanced {
                 // SAFETY: an open list; `_pool` lives for `ready` (`'static`) and orders prior
                 // compute writes to the position pool before `write_copies` without a legacy UAV barrier.
@@ -12229,8 +12333,11 @@ fn record_jobs(
         }
     }
     if parallel.is_none() && !sc.post_bufs.is_empty() {
-        for (p, _) in &sc.post_bufs {
-            if l.first((p.resource.as_raw() as usize) ^ 0x5057_0000) {
+        let card_copied = mark_card_copied_post_bufs(sc.post_bufs.len(), jobs, &sc.descs, |d| {
+            !crate::pieces::holds(d, 8) && !crate::regions::owned(d as usize, 8)
+        });
+        for (idx, (p, _)) in sc.post_bufs.iter().enumerate() {
+            if card_copied[idx] && l.first((p.resource.as_raw() as usize) ^ 0x5057_0000) {
                 legacy_before.push(transition(
                     &p.resource,
                     D3D12_RESOURCE_STATE_COMMON,
@@ -12577,10 +12684,7 @@ fn give_sizes(
         // recycles its buffer into `POST_BUILD_POOL` after GPU execution completes.
         l.hold_if_first(Arc::as_ptr(post) as usize, || Box::new(post.clone()));
     }
-    let mut settled_for_copy = false;
-    let mut transitioned: Vec<bool> = Vec::new();
-    let mut written_copies: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
-    let mut seen_copies: Vec<*mut core::ffi::c_void> = Vec::new();
+    let mut pending_copies: Vec<(u32, u32, u64, Arc<crate::shadow::Shadow>)> = Vec::new();
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -12618,24 +12722,34 @@ fn give_sizes(
                 C[C_POST_NO_COPY].fetch_add(1, Ordering::Relaxed);
                 continue;
             };
-            if transitioned.is_empty() {
-                transitioned.resize(post_bufs.len(), false);
+            pending_copies.push((pb_idx, slot, dest, copy));
+        }
+    }
+    let mut written_copies: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+    let mut seen_copies: Vec<*mut core::ffi::c_void> = Vec::new();
+    if !pending_copies.is_empty() {
+        if held {
+            crate::barriers::rt_settle(l);
+        }
+        let mut transitioned = vec![false; post_bufs.len()];
+        let mut to_copy_src: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+        for &(pb_idx, ..) in &pending_copies {
+            let idx = pb_idx as usize;
+            if !transitioned[idx] {
+                transitioned[idx] = true;
+                to_copy_src.push(transition(
+                    &post_bufs[idx].0.resource,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                ));
             }
-            if !transitioned[pb_idx as usize] {
-                if held && !settled_for_copy {
-                    crate::barriers::rt_settle(l);
-                    settled_for_copy = true;
-                }
-                // SAFETY: an open list; post-build writes are ordered before COPY_SOURCE.
-                unsafe {
-                    l.list.ResourceBarrier(&[transition(
-                        &post.resource,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    )]);
-                }
-                transitioned[pb_idx as usize] = true;
-            }
+        }
+        if !to_copy_src.is_empty() {
+            // SAFETY: an open list; post-build writes are ordered before COPY_SOURCE.
+            unsafe { l.list.ResourceBarrier(&to_copy_src) };
+        }
+        for (pb_idx, slot, dest, copy) in pending_copies {
+            let post = &post_bufs[pb_idx as usize].0;
             copy.refresh(l, dest, 8, Ask::sized(Who::RtRange, 8));
             copy.gpu_writes(l, dest, 8);
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
@@ -12879,15 +12993,43 @@ fn hold_vec<T: Send + 'static>(l: &HostList, v: &mut Vec<T>) {
     }
 }
 
-/// GPU VA intervals `[start, end)` written by a batch's builds (scratch + destination).
+/// Marks which `post_bufs` indices have at least one card-copied compacted-size
+/// destination (not a piece and not `regions::owned`), so `record_jobs` only
+/// transitions `COMMON -> UNORDERED_ACCESS` on post-build buffers `give_sizes`
+/// will actually transition to `COPY_SOURCE`.
+fn mark_card_copied_post_bufs(
+    post_buf_count: usize,
+    jobs: &[Job],
+    descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<(u32, u32)>)],
+    is_card_copied: impl Fn(u64) -> bool,
+) -> Vec<bool> {
+    let mut needed = vec![false; post_buf_count];
+    for (_, k, slot) in descs {
+        let Some((pb_idx, _)) = *slot else { continue };
+        let idx = pb_idx as usize;
+        if idx >= needed.len() || needed[idx] {
+            continue;
+        }
+        if jobs[*k].posts.iter().any(|&d| is_card_copied(d)) {
+            needed[idx] = true;
+        }
+    }
+    needed
+}
+
+/// GPU VA intervals `[start, end)` written by a batch's builds (scratch + destination)
+/// and position-pool copies (`_pool`), so `barriers::rt_prepare` detects overlaps on all
+/// written GPU memory.
 fn build_ranges_into(
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<(u32, u32)>)],
     scratch_at: &[(Result<u64, u64>, u64, u64)],
     base: u64,
+    pool_gpu: u64,
+    writes: &[(usize, Arc<Range>)],
     ranges: &mut Vec<(u64, u64)>,
 ) {
     ranges.clear();
-    ranges.reserve(descs.len() * 2);
+    ranges.reserve(descs.len() * 2 + writes.len());
     for ((desc, ..), &(at, scratch, size)) in descs.iter().zip(scratch_at) {
         let s = match at {
             Ok(title) => title,
@@ -12896,6 +13038,10 @@ fn build_ranges_into(
         ranges.push((s, s.saturating_add(scratch)));
         let d = desc.DestAccelerationStructureData;
         ranges.push((d, d.saturating_add(size)));
+    }
+    for (_, r) in writes {
+        let s = pool_gpu.saturating_add(r.at);
+        ranges.push((s, s.saturating_add(r.len)));
     }
 }
 
@@ -16552,7 +16698,7 @@ mod live_parts_tests {
             inflight_post_dests: InflightSeqs::default(),
             inflight_ranges: Vec::new(),
             inflight_top_holds: Vec::new(),
-            waiters: 0,
+            waiter_targets: Vec::new(),
         };
         let tlas_a = 0x10_0000u64;
         let tlas_b = 0x20_0000u64;
@@ -16912,20 +17058,159 @@ mod live_parts_tests {
 
     #[test]
     fn blas_async_record_coalescing_rules() {
-        use super::{MAX_COALESCED_BLAS_JOBS, can_coalesce_blas_builds};
+        use windows::Win32::Graphics::Direct3D12::D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC;
+        use super::{
+            Job, MAX_COALESCED_BLAS_JOBS, can_coalesce_blas_builds, free_range_overlaps_jobs,
+            mark_card_copied_post_bufs,
+        };
 
-        // Pure-BLAS builds on the same pending list + rehydrate flag coalesce up to cap.
-        assert!(can_coalesce_blas_builds(true, false, false, false, false, 1, 1, 1, 0));
-        assert!(can_coalesce_blas_builds(true, true, true, false, false, 16, 48, 16, 0));
+        // Pure-BLAS builds on the same pending list coalesce across mixed rehydrate flags up to cap.
+        assert!(can_coalesce_blas_builds(true, false, false, 1, 1, 1, 10, None));
+        assert!(can_coalesce_blas_builds(true, false, false, 64, 192, 16, 12, None));
         // Exceeding cap stops coalescing.
-        assert!(!can_coalesce_blas_builds(true, false, false, false, false, MAX_COALESCED_BLAS_JOBS, 1, 0, 0));
-        // Different pending list or different rehydrate flag stops coalescing.
-        assert!(!can_coalesce_blas_builds(false, false, false, false, false, 1, 1, 0, 0));
-        assert!(!can_coalesce_blas_builds(true, false, true, false, false, 1, 1, 0, 0));
+        assert!(!can_coalesce_blas_builds(
+            true,
+            false,
+            false,
+            MAX_COALESCED_BLAS_JOBS,
+            1,
+            0,
+            10,
+            None,
+        ));
+        // Different pending list stops coalescing.
+        assert!(!can_coalesce_blas_builds(false, false, false, 1, 1, 0, 10, None));
         // TLAS in either batch stops coalescing so TOP_CACHE / TopKeepAlive publishes immediately.
-        assert!(!can_coalesce_blas_builds(true, false, false, true, false, 1, 1, 0, 0));
-        assert!(!can_coalesce_blas_builds(true, false, false, false, true, 1, 1, 0, 0));
-        // Active waiter stops coalescing so blocking caller wakes on earliest seq.
-        assert!(!can_coalesce_blas_builds(true, false, false, false, false, 1, 1, 0, 1));
+        assert!(!can_coalesce_blas_builds(true, true, false, 1, 1, 0, 10, None));
+        assert!(!can_coalesce_blas_builds(true, false, true, 1, 1, 0, 10, None));
+        // Active waiter allows coalescing builds up to its target seq (waking faster in 1 wave),
+        // and stops strictly before any job past the earliest waiter's target.
+        assert!(can_coalesce_blas_builds(true, false, false, 1, 1, 0, 10, Some(15)));
+        assert!(can_coalesce_blas_builds(true, false, false, 1, 1, 0, 15, Some(15)));
+        assert!(!can_coalesce_blas_builds(true, false, false, 1, 1, 0, 16, Some(15)));
+
+        // Disjoint Free* detection against accumulated BLAS jobs.
+        let jobs = [
+            Job { dest: 0x10_0000, placed_bytes: 0x2000, ..Default::default() },
+            Job { dest: 0x20_0000, placed_bytes: 0, ..Default::default() },
+        ];
+        assert!(!free_range_overlaps_jobs(0x10_2000, 0x10_3000, &jobs));
+        assert!(!free_range_overlaps_jobs(0x30_0000, 0x30_0001, &jobs));
+        assert!(free_range_overlaps_jobs(0x10_1000, 0x10_1001, &jobs));
+        assert!(free_range_overlaps_jobs(0x20_0000, 0x20_0001, &jobs));
+        assert!(free_range_overlaps_jobs(0x0F_F000, 0x10_0100, &jobs));
+
+        // Card-copied post-build buffer filter skips buffers whose posts are all regions::owned.
+        let mut j0 = Job { dest: 0x1000, ..Default::default() };
+        j0.posts.push(0xA000);
+        let mut j1 = Job { dest: 0x2000, ..Default::default() };
+        j1.posts.push(0xB000);
+        let post_jobs = [j0, j1];
+        let descs = [
+            (D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC::default(), 0usize, Some((0u32, 0u32))),
+            (D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC::default(), 1usize, Some((1u32, 0u32))),
+        ];
+        let mask = mark_card_copied_post_bufs(2, &post_jobs, &descs, |d| d == 0xB000);
+        assert_eq!(mask, vec![false, true]);
+    }
+
+    #[test]
+    fn pop_coalesced_record_job_bridges_disjoint_frees_and_respects_waiter_targets() {
+        use std::collections::VecDeque;
+        use std::sync::Arc;
+        use super::{
+            AsyncRecordJob, AsyncRecordPayload, AsyncRecordState, InflightSeqs, Job, TopKeeps,
+            buildq, pop_coalesced_record_job,
+        };
+
+        let p1 = buildq::Pending::test_pending();
+        let p2 = buildq::Pending::test_pending();
+        let mk_build = |seq: u64, pending: &Arc<buildq::Pending>, dest: u64, rehydrate: bool| AsyncRecordJob {
+            seq,
+            ready: None,
+            payload: AsyncRecordPayload::Builds {
+                pending: Arc::clone(pending),
+                copies: Vec::new(),
+                jobs: vec![Job { dest, rehydrate, placed_bytes: 0x1000, ..Default::default() }],
+                pre_post: None,
+                cache_after: None,
+                pending_keeps: TopKeeps::Empty,
+            },
+            post_dests: Vec::new(),
+        };
+
+        let mut st = AsyncRecordState {
+            queue: VecDeque::new(),
+            inflight_dests: InflightSeqs::default(),
+            inflight_post_dests: InflightSeqs::default(),
+            inflight_ranges: Vec::new(),
+            inflight_top_holds: Vec::new(),
+            waiter_targets: vec![4],
+        };
+        // seq 1: dynamic BLAS at 0x10000
+        st.queue.push_back(mk_build(1, &p1, 0x10000, false));
+        // seq 2: disjoint FreeAt at 0x90000 -> hoisted into pre_frees
+        st.queue.push_back(AsyncRecordJob {
+            seq: 2,
+            ready: None,
+            payload: AsyncRecordPayload::FreeAt { at: 0x90000 },
+            post_dests: Vec::new(),
+        });
+        // seq 3: rehydrate BLAS at 0x20000 (mixed rehydrate!) -> coalesces into wave 1
+        st.queue.push_back(mk_build(3, &p1, 0x20000, true));
+        // seq 4: dynamic BLAS at 0x30000 (== waiter target 4) -> coalesces into wave 1!
+        st.queue.push_back(mk_build(4, &p1, 0x30000, false));
+        // seq 5: dynamic BLAS at 0x40000 (> waiter target 4) -> MUST stay queued!
+        st.queue.push_back(mk_build(5, &p1, 0x40000, false));
+
+        let popped = pop_coalesced_record_job(&mut st).expect("wave 1");
+        assert_eq!(popped.job.seq, 4);
+        assert_eq!(popped.pre_frees.len(), 1);
+        assert_eq!(popped.pre_frees[0].seq, 2);
+        match popped.job.payload {
+            AsyncRecordPayload::Builds { jobs, .. } => {
+                assert_eq!(jobs.len(), 3);
+                assert_eq!(jobs[0].dest, 0x10000);
+                assert!(!jobs[0].rehydrate);
+                assert_eq!(jobs[1].dest, 0x20000);
+                assert!(jobs[1].rehydrate);
+                assert_eq!(jobs[2].dest, 0x30000);
+                assert!(!jobs[2].rehydrate);
+            }
+            _ => panic!("expected Builds"),
+        }
+        assert_eq!(st.queue.len(), 1);
+        assert_eq!(st.queue.front().unwrap().seq, 5);
+
+        // Next: overlapping FreeAt MUST stop coalescing and remain behind seq 5.
+        st.waiter_targets.clear();
+        st.queue.push_back(AsyncRecordJob {
+            seq: 6,
+            ready: None,
+            payload: AsyncRecordPayload::FreeAt { at: 0x40000 },
+            post_dests: Vec::new(),
+        });
+        st.queue.push_back(mk_build(7, &p1, 0x50000, false));
+        let popped2 = pop_coalesced_record_job(&mut st).expect("wave 2");
+        assert_eq!(popped2.job.seq, 5);
+        assert!(popped2.pre_frees.is_empty());
+        assert_eq!(st.queue.len(), 2);
+        assert_eq!(st.queue.front().unwrap().seq, 6);
+
+        // Trailing FreeAt followed by different Pending list MUST NOT be popped into pre_frees.
+        st.queue.clear();
+        st.queue.push_back(mk_build(8, &p1, 0x60000, false));
+        st.queue.push_back(AsyncRecordJob {
+            seq: 9,
+            ready: None,
+            payload: AsyncRecordPayload::FreeAt { at: 0x99000 },
+            post_dests: Vec::new(),
+        });
+        st.queue.push_back(mk_build(10, &p2, 0x70000, false));
+        let popped3 = pop_coalesced_record_job(&mut st).expect("wave 3");
+        assert_eq!(popped3.job.seq, 8);
+        assert!(popped3.pre_frees.is_empty());
+        assert_eq!(st.queue.len(), 2);
+        assert_eq!(st.queue.front().unwrap().seq, 9);
     }
 }
