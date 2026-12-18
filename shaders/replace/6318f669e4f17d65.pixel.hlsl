@@ -3,7 +3,7 @@
 // #1 translated shader in-world (0.589 ms/frame on 1440p tour-city).
 //
 // Interface (matches translation 1:1):
-// - b0, space0: UserData (12 dwords / 48 bytes): base = ud[2].z, tabA = ud[base + 2].x, tabB = ud[base + 2].y
+// - b0, space0: UserData (12 dwords / 48 bytes): tabA = ud[2].x, tabB = ud[2].y
 // - t252, space1: descriptor table slot lists
 // - t253, space1: per-slot raw buffer view byte shifts
 // - s0, s1, s2, space0: immediate static samplers
@@ -98,9 +98,9 @@ struct PSInput
 
 float4 main(PSInput inp) : SV_Target0
 {
-    const uint base = WaveReadLaneFirst(ud[2].z);
-    const uint tabA = WaveReadLaneFirst(ud[base + 2u].x);
-    const uint tabB = WaveReadLaneFirst(ud[base + 2u].y);
+    const uint2 tabAB = WaveReadLaneFirst(ud[2].xy);
+    const uint tabA = tabAB.x;
+    const uint tabB = tabAB.y;
     const uint tabA4 = (tabA >> 5u) << 2u;
     const uint tabB4 = (tabB >> 5u) << 2u;
     const float2 uv = inp.tc0.xy;
