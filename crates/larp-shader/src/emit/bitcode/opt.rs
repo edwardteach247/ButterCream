@@ -1519,10 +1519,23 @@ impl Module {
     }
 
     /// Reads a `half` packed into a dword from where it was computed, preserving guarded NaN
-    /// payloads on `legacyF16ToF32` widening (`02-larpcity` `0a7a86bd`, W11D-7f).
-    fn unpack_halves(&mut self) -> bool {
+    /// payloads (`02-larpcity` `0a7a86bd`, W11D-7f).
+    ///
+    /// Passes `keep_nan_payload = true` for both `Cast::Trunc` and `legacyF16ToF32` because
+    /// `OPT_F16_WIDEN` lowers `legacyF16ToF32` to `trunc -> bitcast -> fpext` and raw 16-bit
+    /// stores/integer ops also emit `trunc i32 -> i16` (`half_hsrc`/`packed_hsrc` already strip
+    /// `narrowed_with_nan` for float arithmetic at lowering time). When `block_local` is true
+    /// (`AllBlockLocal` profiles such as `AggressiveSinkRematWide`), restricts unpacking to the
+    /// same block so 1 packed `i32` VGPR is never split into 2 live `half` VGPRs across blocks.
+    fn unpack_halves(&mut self, block_local: bool) -> bool {
         if !self.types.iter().any(|t| matches!(t, TypeDef::Half)) {
             return false;
+        }
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                def_block[id as usize] = b;
+            }
         }
         let mut changed = false;
         for b in 0..self.blocks.len() {
@@ -1551,14 +1564,22 @@ impl Module {
                     b,
                     x,
                     false,
-                    read == Cast::FpExt,
+                    true,
                     None,
+                    Some(&def_block),
+                    block_local,
                     &mut { PACKED_HALF_STEPS },
                 );
                 let added = self.blocks[b].body.split_off(end);
                 let Some(h @ V::Inst(_)) = half else {
                     continue;
                 };
+                if def_block.len() < self.insts.len() {
+                    def_block.resize(self.insts.len(), usize::MAX);
+                }
+                for &aid in &added {
+                    def_block[aid as usize] = b;
+                }
                 let body = &mut self.blocks[b].body;
                 if let Some(at) = body.iter().position(|&i| i == id) {
                     body.splice(at..at, added);
@@ -1662,7 +1683,9 @@ impl Module {
                     if passes & crate::emit::FAST_FP == 0 {
                         changed |= p.run(self, "guard_folded_half_zeros", Self::guard_folded_half_zeros);
                     }
-                    changed |= p.run(self, "unpack_halves", Self::unpack_halves);
+                    changed |= p.run(self, "unpack_halves", |m| {
+                        m.unpack_halves(cfg.cse == CseScope::AllBlockLocal)
+                    });
                     let pruned = p.run(self, "prune", Self::prune);
                     cfg_changed |= pruned;
                     changed |= pruned;
@@ -2136,8 +2159,14 @@ impl Module {
                 _,
             ) => self.int_bits(inst.ty) != Some(1),
             Op::Bin(Bin::Sub, a, _)
-                if matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
-                    && self.f32_value(*a) == Some(0.0) =>
+                if (matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                    && self.f32_value(*a) == Some(0.0))
+                    || (matches!(self.types[inst.ty.0 as usize], TypeDef::Half)
+                        && matches!(
+                            a,
+                            V::Const(c)
+                                if matches!(self.consts[*c as usize].1, Const::Half(bits) if bits & 0x7FFF == 0)
+                        )) =>
             {
                 true
             }
@@ -2171,8 +2200,12 @@ impl Module {
         }
         let inst = &self.insts[id as usize];
         match &inst.op {
+            Op::Cast(Cast::FpTrunc | Cast::FpExt, _) => true,
             Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, ..)
-                if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) =>
+                if matches!(
+                    self.types[inst.ty.0 as usize],
+                    TypeDef::Float | TypeDef::Half
+                ) =>
             {
                 true
             }
@@ -2621,9 +2654,13 @@ impl Module {
                         continue;
                     }
                     let template = self.insts[id as usize].clone();
+                    let is_strict = self.strict_insts.contains(&id);
                     for ub in other_ubs {
                         let clone_id = self.insts.len() as u32;
                         self.insts.push(template.clone());
+                        if is_strict {
+                            self.strict_insts.push(clone_id);
+                        }
                         remat_prefix[ub].push(clone_id);
                         per_blk_repl.insert((ub, id), V::Inst(clone_id));
                     }
@@ -23040,5 +23077,284 @@ mod pr3145_tests {
         assert_eq!(stores.len(), 2);
         assert_eq!(m.int_k(stores[0]), Some((1, 0)), "UNO on bounded saturate folds to false");
         assert_eq!(m.int_k(stores[1]), Some((1, 1)), "ORD on bounded saturate folds to true");
+    }
+
+    #[test]
+    fn unpack_halves_respects_block_local_no_cross_select_clone_and_trunc_nan_payload() {
+        let build = || -> (Module, usize, usize, u32, u32, u32, u32) {
+            let mut m = Module::default();
+            let b0 = m.new_block();
+            let b1 = m.new_block();
+            let f16t = m.half();
+            let f32t = m.float();
+            let i16t = m.int(16);
+            let i32t = m.int(32);
+            let i1t = m.int(1);
+            let ph = m.global("in_h", f16t, 3);
+            let pf = m.global("in_f", f32t, 3);
+            let pc = m.global("in_c", i1t, 3);
+            let out16 = m.global("out16", i16t, 3);
+
+            // Packed half2 in b0: `pk = zext(bitcast(h_lo)) | (zext(bitcast(h_hi)) << 16)`.
+            let h_lo = m.load(b0, ph);
+            let h_hi = m.load(b0, ph);
+            let k16 = m.i32(16);
+            let lo_b = m.cast(b0, Cast::Bitcast, h_lo, i16t);
+            let lo_z = m.cast(b0, Cast::ZExt, lo_b, i32t);
+            let hi_b = m.cast(b0, Cast::Bitcast, h_hi, i16t);
+            let hi_z = m.cast(b0, Cast::ZExt, hi_b, i32t);
+            let hi_sh = m.bin(b0, Bin::Shl, hi_z, k16);
+            let pk_b0 = m.bin(b0, Bin::Or, lo_z, hi_sh);
+
+            // Cross-block Select in b0: `sel_b0 = select(c, lo_z, hi_z)`.
+            let cond = m.load(b0, pc);
+            let sel_b0 = m.select(b0, cond, lo_z, hi_z);
+
+            // NaN-payload-guarded `f16_bits` in b0 (`narrowed_with_nan` pattern).
+            let f_in = m.load(b0, pf);
+            let h_trunc = m.cast(b0, Cast::FpTrunc, f_in, f16t);
+            let h_b16 = m.cast(b0, Cast::Bitcast, h_trunc, i16t);
+            let h_word = m.cast(b0, Cast::ZExt, h_b16, i32t);
+            let x = m.cast(b0, Cast::Bitcast, f_in, i32t);
+            let (k13, payload, quiet, sign) =
+                (m.i32(13), m.i32(0x3FF), m.i32(0x7E00), m.i32(0x8000));
+            let t = m.bin(b0, Bin::LShr, x, k13);
+            let t = m.bin(b0, Bin::And, t, payload);
+            let t = m.bin(b0, Bin::Or, t, quiet);
+            let s = m.bin(b0, Bin::LShr, x, k16);
+            let s = m.bin(b0, Bin::And, s, sign);
+            let nan_bits = m.bin(b0, Bin::Or, t, s);
+            let is_nan = m.cmp(b0, pred::UNO, f_in, f_in);
+            let guarded_word = m.select(b0, is_nan, nan_bits, h_word);
+
+            m.terminate(b0, Term::Br(b1));
+
+            // b1 consumers:
+            // 1) same-block packed half2 unpack (must ALWAYS unwrap, even in block_local mode)
+            let h_local = m.load(b1, ph);
+            let loc_b = m.cast(b1, Cast::Bitcast, h_local, i16t);
+            let loc_z = m.cast(b1, Cast::ZExt, loc_b, i32t);
+            let loc_hi = m.bin(b1, Bin::Shl, loc_z, k16);
+            let pk_b1 = m.bin(b1, Bin::Or, loc_z, loc_hi);
+            let shr_b1 = m.bin(b1, Bin::LShr, pk_b1, k16);
+            let V::Inst(tr_local) = m.cast(b1, Cast::Trunc, shr_b1, i16t) else {
+                unreachable!()
+            };
+            // 2) cross-block packed half2 unpack (skipped in block_local mode, unwrapped otherwise)
+            let shr_b0 = m.bin(b1, Bin::LShr, pk_b0, k16);
+            let V::Inst(tr_cross_pk) = m.cast(b1, Cast::Trunc, shr_b0, i16t) else {
+                unreachable!()
+            };
+            // 3) cross-block Select unpack (NEVER cloned into b1 in either mode)
+            let V::Inst(tr_cross_sel) = m.cast(b1, Cast::Trunc, sel_b0, i16t) else {
+                unreachable!()
+            };
+            // 4) Trunc of NaN-payload-guarded word (must NEVER drop NaN payload guard)
+            let V::Inst(tr_nan) = m.cast(b1, Cast::Trunc, guarded_word, i16t) else {
+                unreachable!()
+            };
+
+            for id in [tr_local, tr_cross_pk, tr_cross_sel, tr_nan] {
+                m.store(b1, out16, V::Inst(id));
+            }
+            m.terminate(b1, Term::Ret);
+            (m, b0, b1, tr_local, tr_cross_pk, tr_cross_sel, tr_nan)
+        };
+
+        // Block-local mode (`AllBlockLocal` / `AggressiveSinkRematWide`):
+        let (mut m_loc, _, b1, tr_local, tr_cross_pk, tr_cross_sel, tr_nan) = build();
+        assert!(m_loc.unpack_halves(true));
+        assert!(
+            matches!(m_loc.insts[tr_local as usize].op, Op::Cast(Cast::Bitcast, _)),
+            "same-block packed half must unwrap in block_local mode"
+        );
+        assert!(
+            matches!(m_loc.insts[tr_cross_pk as usize].op, Op::Cast(Cast::Trunc, _)),
+            "cross-block packed half must stay packed in block_local mode"
+        );
+        assert!(
+            matches!(m_loc.insts[tr_cross_sel as usize].op, Op::Cast(Cast::Trunc, _)),
+            "cross-block Select must never be cloned into b1"
+        );
+        assert!(
+            matches!(m_loc.insts[tr_nan as usize].op, Op::Cast(Cast::Trunc, _)),
+            "Trunc of NaN-payload-guarded f16_bits must keep NaN guard"
+        );
+        let selects_in_b1 = m_loc.blocks[b1]
+            .body
+            .iter()
+            .filter(|&&id| matches!(m_loc.insts[id as usize].op, Op::Select(..)))
+            .count();
+        assert_eq!(selects_in_b1, 0, "no Select cloned into b1");
+
+        // Non-block-local mode (`Standard` / `Balanced`):
+        let (mut m_full, _, b1, tr_local, tr_cross_pk, tr_cross_sel, tr_nan) = build();
+        assert!(m_full.unpack_halves(false));
+        assert!(matches!(m_full.insts[tr_local as usize].op, Op::Cast(Cast::Bitcast, _)));
+        assert!(
+            matches!(m_full.insts[tr_cross_pk as usize].op, Op::Cast(Cast::Bitcast, _)),
+            "cross-block non-Select packed half still unwraps on Standard profile"
+        );
+        assert!(
+            matches!(m_full.insts[tr_cross_sel as usize].op, Op::Cast(Cast::Trunc, _)),
+            "cross-block Select must still never be cloned across blocks"
+        );
+        assert!(
+            matches!(m_full.insts[tr_nan as usize].op, Op::Cast(Cast::Trunc, _)),
+            "Trunc of NaN-payload-guarded f16_bits must keep NaN guard on all profiles"
+        );
+        let selects_in_b1 = m_full.blocks[b1]
+            .body
+            .iter()
+            .filter(|&&id| matches!(m_full.insts[id as usize].op, Op::Select(..)))
+            .count();
+        assert_eq!(selects_in_b1, 0, "no Select cloned into b1 on Standard profile either");
+    }
+
+    #[test]
+    fn sink_and_remat_handles_half_fneg_fptrunc_fpext_and_preserves_strict_insts() {
+        let mut m = Module::default();
+        let b0 = m.new_block();
+        let b1 = m.new_block();
+        let f32t = m.float();
+        let f16t = m.half();
+        let pf = m.global("in_f", f32t, 3);
+        let ph = m.global("in_h", f16t, 3);
+        let out_f = m.global("out_f", f32t, 3);
+        let out_h = m.global("out_h", f16t, 3);
+
+        // Push live-in pressure in b1 over `REMAT_THRESHOLD` (64).
+        let mut pad = Vec::new();
+        for _ in 0..66 {
+            pad.push(m.load(b0, pf));
+        }
+        let base_f = pad[0];
+        let base_h = m.load(b0, ph);
+        let neg0h = m.f16(0x8000);
+        let V::Inst(h_neg) = m.bin(b0, Bin::Sub, neg0h, base_h) else {
+            unreachable!()
+        };
+        let V::Inst(h_trunc) = m.cast(b0, Cast::FpTrunc, base_f, f16t) else {
+            unreachable!()
+        };
+        let V::Inst(f_ext) = m.cast(b0, Cast::FpExt, base_h, f32t) else {
+            unreachable!()
+        };
+        let V::Inst(h_add) = m.bin(b0, Bin::Add, base_h, base_h) else {
+            unreachable!()
+        };
+        m.keep_strict(V::Inst(h_add));
+        // Keep a local use in b0 so originals stay in b0 and b1 must rematerialize clones.
+        m.store(b0, out_h, V::Inst(h_neg));
+        m.store(b0, out_h, V::Inst(h_trunc));
+        m.store(b0, out_f, V::Inst(f_ext));
+        m.store(b0, out_h, V::Inst(h_add));
+        m.terminate(b0, Term::Br(b1));
+
+        // Keep `base_f`, `base_h`, and all 66 pad values live in b1.
+        for v in &pad {
+            m.store(b1, out_f, *v);
+        }
+        m.store(b1, out_h, base_h);
+        m.store(b1, out_h, V::Inst(h_neg));
+        m.store(b1, out_h, V::Inst(h_trunc));
+        m.store(b1, out_f, V::Inst(f_ext));
+        m.store(b1, out_h, V::Inst(h_add));
+        m.terminate(b1, Term::Ret);
+
+        let effects = m.effects();
+        assert!(m.is_remat_zero_or_one_cycle(&effects, h_neg), "half fneg is 0-cycle remat");
+        assert!(m.is_remat_cheap(&effects, h_trunc), "FpTrunc is cheap remat");
+        assert!(!m.is_remat_zero_or_one_cycle(&effects, h_trunc), "FpTrunc stays out of deeper loops");
+        assert!(m.is_remat_cheap(&effects, f_ext), "FpExt is cheap remat");
+        assert!(m.is_remat_cheap(&effects, h_add), "half Add is cheap remat");
+
+        assert!(m.sink_and_rematerialize(SinkRematMode::CrossBlockRematAndIntraBlock));
+        let has_in_b1 = |pred_fn: fn(&Op) -> bool| -> Option<u32> {
+            m.blocks[b1]
+                .body
+                .iter()
+                .copied()
+                .find(|&id| pred_fn(&m.insts[id as usize].op))
+        };
+        assert!(has_in_b1(|op| matches!(op, Op::Cast(Cast::FpTrunc, _))).is_some());
+        assert!(has_in_b1(|op| matches!(op, Op::Cast(Cast::FpExt, _))).is_some());
+        let cloned_add = has_in_b1(|op| matches!(op, Op::Bin(Bin::Add, _, _)))
+            .expect("half Add rematerialized into b1");
+        assert!(
+            m.strict_insts.contains(&cloned_add),
+            "rematerialized clone must preserve strict_insts membership"
+        );
+    }
+
+    #[test]
+    fn packed_half_local_skips_parallel_phi_and_keeps_narrowed_with_nan() {
+        let mut m = Module::default();
+        let entry = m.new_block();
+        let left = m.new_block();
+        let right = m.new_block();
+        let merge = m.new_block();
+        let f16t = m.half();
+        let f32t = m.float();
+        let i16t = m.int(16);
+        let i32t = m.int(32);
+        let i1t = m.int(1);
+        let ph = m.global("h", f16t, 3);
+        let pf = m.global("f", f32t, 3);
+        let pc = m.global("c", i1t, 3);
+
+        let cond = m.load(entry, pc);
+        let f_in = m.load(entry, pf);
+        // `narrowed_with_nan` in `entry`, consumed later in `merge`.
+        let h_trunc = m.cast(entry, Cast::FpTrunc, f_in, f16t);
+        let h_b16 = m.cast(entry, Cast::Bitcast, h_trunc, i16t);
+        let h_word = m.cast(entry, Cast::ZExt, h_b16, i32t);
+        let x = m.cast(entry, Cast::Bitcast, f_in, i32t);
+        let (k13, k16, payload, quiet, sign) =
+            (m.i32(13), m.i32(16), m.i32(0x3FF), m.i32(0x7E00), m.i32(0x8000));
+        let t = m.bin(entry, Bin::LShr, x, k13);
+        let t = m.bin(entry, Bin::And, t, payload);
+        let t = m.bin(entry, Bin::Or, t, quiet);
+        let s = m.bin(entry, Bin::LShr, x, k16);
+        let s = m.bin(entry, Bin::And, s, sign);
+        let nan_bits = m.bin(entry, Bin::Or, t, s);
+        let is_nan = m.cmp(entry, pred::UNO, f_in, f_in);
+        let guarded = m.select(entry, is_nan, nan_bits, h_word);
+        m.terminate(entry, Term::CondBr(cond, left, right));
+
+        let hl = m.load(left, ph);
+        let bl = m.cast(left, Cast::Bitcast, hl, i16t);
+        let wl = m.cast(left, Cast::ZExt, bl, i32t);
+        m.terminate(left, Term::Br(merge));
+
+        let hr = m.load(right, ph);
+        let br = m.cast(right, Cast::Bitcast, hr, i16t);
+        let wr = m.cast(right, Cast::ZExt, br, i32t);
+        m.terminate(right, Term::Br(merge));
+
+        let phi_i32 = m.phi(merge, i32t);
+        m.set_phi(phi_i32, vec![(wl, left), (wr, right)]);
+        let low_mask = m.i32(0xFFFF);
+        let masked_phi = m.bin(merge, Bin::And, phi_i32, low_mask);
+        let masked_nan = m.bin(merge, Bin::And, guarded, low_mask);
+        m.terminate(merge, Term::Ret);
+
+        // `packed_half_local` refuses parallel `half` phi creation while keeping `narrowed_with_nan`.
+        assert_eq!(m.packed_half_local(merge, masked_phi, false, false), None);
+        assert_eq!(m.blocks[merge].phis.len(), 1, "no parallel half phi created");
+        assert_eq!(
+            m.packed_half_local(merge, masked_nan, false, false),
+            Some(h_trunc),
+            "narrowed_with_nan still unwraps to fptrunc half in local mode"
+        );
+
+        // Non-local `packed_half` still creates the parallel `half` phi when requested.
+        let mut phis = FxHashMap::default();
+        assert!(m.packed_half(merge, masked_phi, false, false, &mut phis).is_some());
+        assert_eq!(
+            m.blocks[merge].phis.len(),
+            2,
+            "non-local packed_half creates parallel half phi"
+        );
     }
 }
