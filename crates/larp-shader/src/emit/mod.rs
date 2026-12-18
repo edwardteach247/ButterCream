@@ -155,6 +155,13 @@ pub use dxc_opt::{
     stats as dxc_opt_stats,
 };
 pub use sampler::{CANONICAL_SAMPLERS, StaticSampler};
+
+/// A static sampler's filter as a comparison sampler: replaces the reduction bits
+/// (`0x180`) with comparison (`0x80`) instead of ORing (which turned min `0x100` into
+/// max `0x180`; `47-clancy-larp` `f5989a2`, after `framepace`, W11D-7b).
+pub fn comparison_filter(filter: u32) -> u32 {
+    (filter & !0x180) | 0x80
+}
 pub use lower::{
     direct_alone, direct_buffers, direct_buffers_srv, direct_cbv, direct_views,
     exchange_pair_enabled, f16_carry_free,
@@ -1794,14 +1801,16 @@ fn kills_go_on_read() -> &'static (NoLiveQuads, Vec<String>) {
     ASKED.get_or_init(|| read_no_live_quads(std::env::var("LARP_KILLS_GO_ON").ok().as_deref()))
 }
 
-/// Pixel programs known to cause `0x887A0006` device removals on AMD Windows drivers
-/// (`amdxc64.dll`) unless killed lanes exit immediately (`without_live_quads`).
-const AMD_UNSAFE_KILLS_GO_ON: [u64; 5] = [
+/// Pixel programs known to cause `0x887A0006` device removals or tinted-glass
+/// rendering faults on AMD Windows drivers (`amdxc64.dll`) unless killed lanes exit
+/// immediately (`without_live_quads`). Must remain sorted for `binary_search`.
+const AMD_UNSAFE_KILLS_GO_ON: [u64; 6] = [
     0x35df_f737_5942_8365,
     0x43fc_2af1_f709_20f1,
     0x59b1_ba49_4f18_c894,
     0xb375_6505_5f2f_7d3b,
     0xc10e_7d95_d826_6d2a,
+    0xc5d4_ff74_b695_d1f2, // tinted glass (`01-vodka` `b487da3`, #1928 / RDNA #87, W11D-7e)
 ];
 
 fn kills_go_on_takes_on(asked: &NoLiveQuads, host: bool, rdna2: bool, hash: u64) -> bool {
@@ -2018,6 +2027,11 @@ pub fn emit(
                 // images ([`lower::with_measured_descriptors`]).
                 Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
                     lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
+                }
+                // A lane mask no ballot gives: error-path-only retry synthesizing its dwords
+                // from the scalar bitwise op that wrote it (`56-mothercore` `21a110b`, W11D-7g).
+                Err(ShaderError::Unsupported { what, .. }) if what == lower::MASK_ELSEWHERE => {
+                    lower::with_mask_numbers(|| emit_forms(c, native, p, st, io, res))
                 }
                 r => r,
             }
@@ -3387,7 +3401,7 @@ fn emit_program(
             .map(|(n, &w)| {
                 let mut s = StaticSampler::from_words(w);
                 if l.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
+                    s.filter = comparison_filter(s.filter);
                 }
                 s
             })
