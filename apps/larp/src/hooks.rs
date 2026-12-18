@@ -3,7 +3,7 @@
 //! what a hook learns goes to the graphics side.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
@@ -1031,26 +1031,133 @@ fn reflection_resolution(c: &larp_game::hooks::Capacities, base: usize) {
     );
 }
 
-/// Takes out the title's limit on the camera's turn between two frames in
-/// the image at `base`, if it is a build we have it for
-/// (`larp_game::hooks::Hooks::turn_limit`). Kept ON by default (JAXE a11cc8d:
-/// removing it can cause world/tail-light smearing when turning vehicles);
-/// set `LARP_TURN_LIMIT=0` to opt in to removing the clamp.
+/// Retail 1.0.2.1 executable BLAKE3 for inlined RVAs (`turn_limit`, `instance_list`).
+const RETAIL_1_0_2_1_BLAKE3: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+const TURN_LIMIT_SITE_RVA: usize = 0x87_52D4;
+const TURN_LIMIT_JA_BYTES: [u8; 6] = [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00];
+const RECENT_MOUSE_TURN_FRAMES: u32 = 15;
+
+/// Flag read directly by the 44-byte `call_stub` at `title+0x8752D4`.
+/// Stays `false` (preserving stick easing and vehicle turn clamp) unless a
+/// mouse camera turn was recorded within [`RECENT_MOUSE_TURN_FRAMES`] frames.
+static MOUSE_TURNING: AtomicBool = AtomicBool::new(false);
+/// Encodes the last frame the mouse turned the camera as `frame + 1` (`0` = never),
+/// staying wrap-exact across all `u32` frame counts (`0..=u32::MAX`).
+static LAST_MOUSE_TURN_FRAME: AtomicU64 = AtomicU64::new(0);
+
+const fn mouse_turn_recent(frame: u32, encoded_last: u64) -> bool {
+    encoded_last != 0 && frame.wrapping_sub((encoded_last - 1) as u32) <= RECENT_MOUSE_TURN_FRAMES
+}
+
+fn parse_mouse_turn_free(turn_limit_env: Option<&str>, mouse_free_env: Option<&str>) -> bool {
+    if turn_limit_env.is_some_and(|v| v.trim() == "1") {
+        return false;
+    }
+    !mouse_free_env.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+fn ja_rel32_target(site: usize, bytes: [u8; 6]) -> Option<usize> {
+    if bytes[0] != 0x0F || bytes[1] != 0x87 {
+        return None;
+    }
+    let rel = isize::try_from(i32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]])).ok()?;
+    site.checked_add(bytes.len())?.checked_add_signed(rel)
+}
+
+/// Builds a 44-byte x86-64 `call_stub` replacing `ja easing` at `title+0x8752D4`
+/// (clean-room implementation; site and 15-frame window attributed to
+/// `46-ravana 8cfd4755`). Preserves `RFLAGS` and `RAX`: when `*turning != 0`
+/// (mouse recently turned) or `!JA` (within clamp), returns to `site + 6`;
+/// otherwise drops the return address via `lea rsp, [rsp+8]` and jumps to `easing`.
+fn build_turn_limit_stub(turning_ptr: u64, easing_addr: u64) -> [u8; 44] {
+    let mut out = [0u8; 44];
+    out[0..4].copy_from_slice(&[0x9C, 0x50, 0x48, 0xB8]); // pushfq; push rax; movabs rax, turning_ptr
+    out[4..12].copy_from_slice(&turning_ptr.to_le_bytes());
+    out[12..17].copy_from_slice(&[0x80, 0x38, 0x00, 0x75, 0x05]); // cmp byte ptr [rax], 0; jnz +5 (-> 22)
+    out[17..22].copy_from_slice(&[0x58, 0x9D, 0x77, 0x04, 0xC3]); // pop rax; popfq; ja +4 (-> 25); ret
+    out[22..25].copy_from_slice(&[0x58, 0x9D, 0xC3]); // pop rax; popfq; ret
+    out[25..30].copy_from_slice(&[0x48, 0x8D, 0x64, 0x24, 0x08]); // lea rsp, [rsp + 8]
+    out[30..36].copy_from_slice(&[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]); // jmp qword ptr [rip + 0]
+    out[36..44].copy_from_slice(&easing_addr.to_le_bytes());
+    out
+}
+
+/// Updates the 15-frame mouse-only turn-rate bypass state for `frame`
+/// (intended to be called from `larp_hle::mousehook` on each camera look poll).
+#[allow(dead_code)]
+pub fn note_mouse_camera_turn(frame: Option<u32>, turns: bool) {
+    let Some(frame) = frame else {
+        MOUSE_TURNING.store(turns, Ordering::Relaxed);
+        return;
+    };
+    if turns {
+        LAST_MOUSE_TURN_FRAME.store(u64::from(frame) + 1, Ordering::Relaxed);
+    }
+    MOUSE_TURNING.store(
+        mouse_turn_recent(frame, LAST_MOUSE_TURN_FRAME.load(Ordering::Relaxed)),
+        Ordering::Relaxed,
+    );
+}
+
+/// `fn(u32, bool)` adapter for callback registration from `larp_hle::mousehook`.
+#[allow(dead_code)]
+pub fn note_mouse_camera_turn_u32(frame: u32, turns: bool) {
+    note_mouse_camera_turn(Some(frame), turns);
+}
+
+/// Configures the title's camera turn-rate clamp (`title+0x8752D4`):
+/// - `LARP_TURN_LIMIT=0`: unconditionally NOPs the clamp jump (legacy opt-in;
+///   note `JAXE a11cc8d` vehicle tail-light smearing).
+/// - `LARP_MOUSE_TURN_FREE` (default ON unless `0|off|false|no`, or
+///   `LARP_TURN_LIMIT=1`): installs a conditional 44-byte `call_stub` on retail
+///   `1.0.2.1` that bypasses easing only while `MOUSE_TURNING` is set (15-frame
+///   mouse window), keeping controller stick easing intact (`46-ravana 8cfd4755`).
 pub fn turn_limit(blake3_hex: &str, base: usize) {
     let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
         tracing::warn!("hook: none for this build (camera frame): the motion vectors of fast turns stay short");
         return;
     };
-    if !std::env::var_os("LARP_TURN_LIMIT").is_some_and(|v| v == "0") {
+    let turn_env = std::env::var("LARP_TURN_LIMIT").ok();
+    if turn_env.as_deref().map(str::trim) == Some("0") {
+        // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+        // code runs yet; a conditional jump becomes nops of its length: the way of a slow turn.
+        match unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
+            Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
+            Err(e) => tracing::warn!(
+                "hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short",
+                l.rva
+            ),
+        }
+        return;
+    }
+    let mouse_env = std::env::var("LARP_MOUSE_TURN_FREE").ok();
+    if !parse_mouse_turn_free(turn_env.as_deref(), mouse_env.as_deref()) {
+        tracing::info!("hook: keeping title camera turn-rate clamp (LARP_MOUSE_TURN_FREE=0)");
+        return;
+    }
+    if !blake3_hex.eq_ignore_ascii_case(RETAIL_1_0_2_1_BLAKE3)
+        || l.rva != TURN_LIMIT_SITE_RVA
+        || l.old != TURN_LIMIT_JA_BYTES
+    {
         tracing::info!("hook: keeping title camera turn-rate clamp (set LARP_TURN_LIMIT=0 to remove)");
         return;
     }
-    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
-    // code runs yet; a conditional jump becomes nops of its length: the way of a slow turn.
-    match unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
-        Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
+    let site = base + l.rva;
+    let Some(easing) = ja_rel32_target(site, TURN_LIMIT_JA_BYTES) else {
+        return;
+    };
+    let stub = build_turn_limit_stub(MOUSE_TURNING.as_ptr() as u64, easing as u64);
+    // SAFETY: verified 6-byte `ja rel32` in retail 1.0.2.1 before title threads start;
+    // `stub` is 44 bytes (`<= detour::SLOT`) and preserves `RFLAGS`, `RAX`, and stack balance.
+    match unsafe { larp_loader::call_stub(site, &TURN_LIMIT_JA_BYTES, &stub) } {
+        Ok(()) => tracing::info!(
+            "hook: conditional mouse-only camera turn-rate bypass installed at title+{:#x} ({RECENT_MOUSE_TURN_FRAMES}-frame window; LARP_MOUSE_TURN_FREE=0 disables)",
+            l.rva
+        ),
         Err(e) => tracing::warn!(
-            "hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short",
+            "hook: conditional camera turn-rate bypass at title+{:#x} not placed: {e}",
             l.rva
         ),
     }
@@ -2587,6 +2694,9 @@ pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
 
 /// The FidelityFX object's render size as it was.
 static FSR_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
+/// Enables the render-size override in `fsr_render_size` only after both
+/// `render_size` and `pick` detours succeed (`18-larpcity-neo 91f3538`).
+static FSR_RENDER_SIZE_OVERRIDE: AtomicBool = AtomicBool::new(false);
 
 /// The frame reset's callback that sets the sizes, as it was.
 static RESET_SIZES: AtomicUsize = AtomicUsize::new(0);
@@ -2642,7 +2752,10 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was.
     let original: Original = unsafe { std::mem::transmute(FSR_RENDER_SIZE.load(Ordering::Acquire)) };
-    original(fsr, width, height, out_width, out_height);
+    let result = original(fsr, width, height, out_width, out_height);
+    if !FSR_RENDER_SIZE_OVERRIDE.load(Ordering::Acquire) {
+        return result;
+    }
     let (w, h) = larp_hle::dlss::render_size(out_width, out_height);
     // SAFETY: the two results the title's function has just written.
     unsafe {
@@ -2746,6 +2859,33 @@ fn hook_own_upscaler_sizes(base: usize, mode: &larp_game::hooks::UpscalerMode) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpscalerHook {
+    RenderSize,
+    Pick,
+}
+
+fn place_upscaler_mode<E>(
+    base: usize,
+    mode: &larp_game::hooks::UpscalerMode,
+    render_size_hook: usize,
+    pick_hook: usize,
+    render_size_original: &AtomicUsize,
+    pick_original: &AtomicUsize,
+    override_on: &AtomicBool,
+    mut place: impl FnMut(usize, &larp_game::hooks::Function, usize, &AtomicUsize) -> Result<(), E>,
+) -> Result<(), (UpscalerHook, E)> {
+    override_on.store(false, Ordering::Release);
+    if let Err(e) = place(base, &mode.render_size, render_size_hook, render_size_original) {
+        return Err((UpscalerHook::RenderSize, e));
+    }
+    if let Err(e) = place(base, &mode.pick, pick_hook, pick_original) {
+        return Err((UpscalerHook::Pick, e));
+    }
+    override_on.store(true, Ordering::Release);
+    Ok(())
+}
+
 /// Detours the title's upscaler pick in the image at `base` so that the
 /// FidelityFX path is taken (`LARP_UPSCALER`), and that path's render size;
 /// false if not placed, which leaves the pick as it was. Call before the
@@ -2755,31 +2895,28 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
     // W8A-2 (#6755): Do not install `hook_own_upscaler_sizes` — crashes 4/4 on startup
     // when Upscaler=Off at 100% scale.
     let _ = (hook_own_upscaler_sizes as fn(usize, &larp_game::hooks::UpscalerMode),);
-    // The render size first: the path is not taken without it.
-    let f = &mode.render_size;
-    let entry = fsr_render_size as *const () as usize;
-    // SAFETY: the table is for this exact image (its hash), mapped at
-    // `base`, and no title code runs yet.
-    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &FSR_RENDER_SIZE) } {
-        Ok(()) => tracing::debug!(
-            "hook: frame_upscaler_fsr_render_size at title+{:#x} (LARP_UPSCALER): the settings' part of the output size",
-            f.rva
-        ),
-        Err(e) => {
-            println!("dlss           not used: frame_upscaler_fsr_render_size at title+{:#x} not placed: {e}", f.rva);
-            larp_hle::dlss::not_used("a hook of the title's upscaler was not placed");
-            return false;
-        }
-    }
-    let f = &mode.pick;
-    let entry = upscaler_mode_picked as *const () as usize;
-    // SAFETY: the table is for this exact image (its hash), mapped at
-    // `base`, and no title code runs yet.
-    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
+    let placed = place_upscaler_mode(
+        base,
+        mode,
+        fsr_render_size as *const () as usize,
+        upscaler_mode_picked as *const () as usize,
+        &FSR_RENDER_SIZE,
+        &PICK_MODE,
+        &FSR_RENDER_SIZE_OVERRIDE,
+        |img_base, f, hook, orig| {
+            // SAFETY: verified image table mapped at `img_base`, before title threads run.
+            unsafe { larp_loader::detour(img_base + f.rva, f.entry, f.rip_relative, hook, orig) }
+        },
+    );
+    match placed {
         Ok(()) => {
             tracing::debug!(
+                "hook: frame_upscaler_fsr_render_size at title+{:#x} (LARP_UPSCALER): the settings' part of the output size",
+                mode.render_size.rva
+            );
+            tracing::debug!(
                 "hook: frame_upscaler_pick_mode at title+{:#x} (LARP_UPSCALER): the FidelityFX path, answered by DLSS or FSR",
-                f.rva
+                mode.pick.rva
             );
             // The frame reset last: a change of the settings while the
             // title runs needs it, the start does not.
@@ -2803,8 +2940,12 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
             }
             true
         }
-        Err(e) => {
-            println!("dlss           not used: frame_upscaler_pick_mode at title+{:#x} not placed: {e}", f.rva);
+        Err((which, e)) => {
+            let (name, rva) = match which {
+                UpscalerHook::RenderSize => ("frame_upscaler_fsr_render_size", mode.render_size.rva),
+                UpscalerHook::Pick => ("frame_upscaler_pick_mode", mode.pick.rva),
+            };
+            println!("dlss           not used: {name} at title+{rva:#x} not placed: {e}");
             larp_hle::dlss::not_used("a hook of the title's upscaler was not placed");
             false
         }
@@ -4224,6 +4365,259 @@ pub fn spatial_audio_init(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Opt-in LOD-2 fixed instance-list overflow guard (`LARP_INSTANCE_LIST_GUARD=1`,
+/// default OFF; `01-vodka f87f5a6`, `#2700` / `#3217`).
+pub fn install_instance_list_guard(hash: &str, base: usize, size_of_image: usize) {
+    if std::env::var_os("LARP_INSTANCE_LIST_GUARD").is_some_and(|v| v == "1") {
+        instance_list::install(hash, base, size_of_image);
+    }
+}
+
+mod instance_list {
+    use super::{AtomicU64, AtomicUsize, Ordering, RETAIL_1_0_2_1_BLAKE3};
+    use larp_game::hooks::Function;
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    const STRIDE: usize = 32;
+    const PERMITS: usize = 256;
+    const CAPACITY: usize = 47_500;
+
+    #[derive(Clone, Copy)]
+    struct InstanceList {
+        add: Function,
+        first: usize,
+        end_at: usize,
+    }
+
+    const RETAIL_LIST: InstanceList = InstanceList {
+        add: Function {
+            rva: 0x25E_6310,
+            entry: &[0x56, 0x57, 0x53, 0xB8, 0x20, 0x00, 0x00, 0x00],
+            rip_relative: &[],
+        },
+        first: 0x940_BFF0,
+        end_at: 0x957_F170,
+    };
+
+    fn list_for_hash(hash: &str) -> Option<InstanceList> {
+        (hash.len() == RETAIL_1_0_2_1_BLAKE3.len() && hash.eq_ignore_ascii_case(RETAIL_1_0_2_1_BLAKE3))
+            .then_some(RETAIL_LIST)
+    }
+
+    #[derive(Clone, Copy)]
+    struct Layout {
+        add: usize,
+        first: usize,
+        end_at: usize,
+        last: usize,
+    }
+
+    impl Layout {
+        fn checked(base: usize, size: usize, list: InstanceList) -> Option<Self> {
+            let image_end = base.checked_add(size)?;
+            let add = base.checked_add(list.add.rva)?;
+            let first = base.checked_add(list.first)?;
+            let end_at = base.checked_add(list.end_at)?;
+            let span = end_at.checked_sub(first)?;
+            let capacity = span / STRIDE;
+            if base == 0
+                || add.checked_add(list.add.entry.len())? > image_end
+                || end_at.checked_add(size_of::<usize>())? > image_end
+                || !first.is_multiple_of(align_of::<usize>())
+                || !end_at.is_multiple_of(align_of::<AtomicUsize>())
+                || !span.is_multiple_of(STRIDE)
+                || capacity != CAPACITY
+                || capacity <= PERMITS
+            {
+                return None;
+            }
+            let last = end_at.checked_sub(PERMITS.checked_mul(STRIDE)?)?;
+            Some(Self { add, first, end_at, last })
+        }
+
+        fn check_cursor(self, end: usize) -> Result<(), Refusal> {
+            let Self { first, last, end_at, .. } = self;
+            if !(first..last).contains(&end) || !(end - first).is_multiple_of(STRIDE) {
+                return Err(if (last..=end_at).contains(&end) && (end - last).is_multiple_of(STRIDE) {
+                    Refusal::Capacity
+                } else {
+                    Refusal::Cursor
+                });
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Refusal {
+        Capacity,
+        Cursor,
+        Permit,
+    }
+
+    struct Permit<'a>(&'a AtomicUsize);
+
+    impl<'a> Permit<'a> {
+        fn take(active: &'a AtomicUsize) -> Result<Self, Refusal> {
+            active
+                .fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| {
+                    n.checked_add(1).filter(|&next| next <= PERMITS)
+                })
+                .map_err(|_| Refusal::Permit)?;
+            Ok(Self(active))
+        }
+    }
+
+    impl Drop for Permit<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    fn forward(
+        layout: Layout,
+        active: &AtomicUsize,
+        cursor: impl FnOnce() -> usize,
+        original: impl FnOnce(usize) -> usize,
+        instance: usize,
+    ) -> Result<usize, Refusal> {
+        let _permit = Permit::take(active)?;
+        layout.check_cursor(cursor())?;
+        Ok(original(instance))
+    }
+
+    static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+    static LAYOUT: OnceLock<Layout> = OnceLock::new();
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    static CAPACITY_DROPS: AtomicU64 = AtomicU64::new(0);
+    static CURSOR_DROPS: AtomicU64 = AtomicU64::new(0);
+    static PERMIT_DROPS: AtomicU64 = AtomicU64::new(0);
+
+    fn log_due(next: &AtomicU64, now_ms: u64) -> bool {
+        next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |deadline| {
+            (now_ms >= deadline).then(|| now_ms.saturating_add(1000))
+        })
+        .is_ok()
+    }
+
+    fn refused(reason: Refusal) -> usize {
+        let count = match reason {
+            Refusal::Capacity => &CAPACITY_DROPS,
+            Refusal::Cursor => &CURSOR_DROPS,
+            Refusal::Permit => &PERMIT_DROPS,
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+        static START: OnceLock<Instant> = OnceLock::new();
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        if log_due(&NEXT, START.get_or_init(Instant::now).elapsed().as_millis() as u64) {
+            tracing::warn!(
+                ?reason,
+                capacity = CAPACITY_DROPS.load(Ordering::Relaxed),
+                invalid_cursor = CURSOR_DROPS.load(Ordering::Relaxed),
+                permits = PERMIT_DROPS.load(Ordering::Relaxed),
+                "instance list: skipped an append"
+            );
+        }
+        0
+    }
+
+    extern "system" fn add(instance: usize) -> usize {
+        let trampoline = ORIGINAL.load(Ordering::Acquire);
+        if trampoline == 0 {
+            return 0;
+        }
+        let Some(&layout) = LAYOUT.get() else {
+            return 0;
+        };
+        // SAFETY: `detour` published the displaced entry with this ABI.
+        let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(trampoline) };
+        forward(
+            layout,
+            &ACTIVE,
+            || {
+                // SAFETY: exact retail image, checked bounds and alignment.
+                unsafe { AtomicUsize::from_ptr(layout.end_at as *mut usize) }.load(Ordering::Acquire)
+            },
+            |arg| original(arg),
+            instance,
+        )
+        .unwrap_or_else(refused)
+    }
+
+    pub(super) fn install(hash: &str, base: usize, size: usize) {
+        let Some(list) = list_for_hash(hash) else {
+            tracing::warn!("instance list: no guard for this build");
+            return;
+        };
+        let Some(layout) = Layout::checked(base, size, list) else {
+            tracing::warn!("instance list: invalid image layout");
+            return;
+        };
+        // SAFETY: full retail hash matched and `layout.add..+entry.len()` lies inside the image.
+        let bytes = unsafe { std::slice::from_raw_parts(layout.add as *const u8, list.add.entry.len()) };
+        if bytes != list.add.entry || LAYOUT.set(layout).is_err() {
+            tracing::warn!("instance list: unexpected entry or already installed");
+            return;
+        }
+        // SAFETY: before title threads start; loader checks entry bytes again before patching.
+        match unsafe {
+            larp_loader::detour(layout.add, list.add.entry, list.add.rip_relative, add as *const () as usize, &ORIGINAL)
+        } {
+            Ok(()) => tracing::info!("instance list: enabled guard with {PERMITS} reserved records"),
+            Err(e) => tracing::warn!("instance list: guard unavailable ({e})"),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const BASE: usize = 0x7ffd_1ea4_0000;
+        const SIZE: usize = 0x957_f178;
+
+        #[test]
+        fn requires_complete_retail_hash_and_checked_span() {
+            assert!(list_for_hash(RETAIL_1_0_2_1_BLAKE3).is_some());
+            assert!(list_for_hash(&RETAIL_1_0_2_1_BLAKE3[..63]).is_none());
+            assert!(list_for_hash(&format!("{RETAIL_1_0_2_1_BLAKE3}0")).is_none());
+            let l = RETAIL_LIST;
+            let layout = Layout::checked(BASE, SIZE, l).unwrap();
+            assert_eq!((layout.last - layout.first) / STRIDE, 47_244);
+            for (base, size) in [(0, SIZE), (BASE + 1, SIZE), (BASE, SIZE - 1), (usize::MAX - 7, SIZE)] {
+                assert!(Layout::checked(base, size, l).is_none());
+            }
+            for first in [0, l.end_at + 32, l.end_at - 32, l.first + 8, l.first - 32, usize::MAX] {
+                assert!(Layout::checked(BASE, SIZE, InstanceList { first, ..l }).is_none());
+            }
+            let entry = [0_u64; 1];
+            if let Some(base) = (entry.as_ptr() as usize).checked_sub(l.add.rva) {
+                install(RETAIL_1_0_2_1_BLAKE3, base, SIZE);
+                assert!(LAYOUT.get().is_none());
+                assert_eq!(ORIGINAL.load(Ordering::Relaxed), 0);
+            }
+        }
+
+        #[test]
+        fn cursor_permits_and_log_rate_limit() {
+            let layout = Layout::checked(BASE, SIZE, RETAIL_LIST).unwrap();
+            let active = AtomicUsize::new(0);
+            assert_eq!(forward(layout, &active, || layout.first, |a| a + 1, 41), Ok(42));
+            assert_eq!(forward(layout, &active, || layout.last, |_| unreachable!(), 0), Err(Refusal::Capacity));
+            assert_eq!(forward(layout, &active, || layout.first + 1, |_| unreachable!(), 0), Err(Refusal::Cursor));
+            assert_eq!(forward(layout, &active, || 0, |_| unreachable!(), 0), Err(Refusal::Cursor));
+            let held: Vec<_> = (0..PERMITS).map(|_| Permit::take(&active).unwrap()).collect();
+            assert_eq!(forward(layout, &active, || panic!(), |_| panic!(), 0), Err(Refusal::Permit));
+            drop(held);
+            assert_eq!(active.load(Ordering::Relaxed), 0);
+            let next = AtomicU64::new(0);
+            assert!(log_due(&next, 0));
+            assert!(!log_due(&next, 999));
+            assert!(log_due(&next, 1000));
+        }
+    }
+}
+
 #[cfg(test)]
 mod fence_wait_tests {
     use super::fence_reached;
@@ -4257,5 +4651,68 @@ mod fence_wait_tests {
         assert_eq!(job, orig, "original title job memory must remain untouched");
         assert_eq!(u32::from_le_bytes(copy[MIP_JOB_ENTRIES_OFF..MIP_JOB_ENTRIES_OFF + 4].try_into().unwrap()), 20);
         assert_eq!(u32::from_le_bytes(copy[MIP_JOB_FRESH_OFF..MIP_JOB_FRESH_OFF + 4].try_into().unwrap()), 8);
+    }
+
+    #[test]
+    fn upscaler_override_enables_only_when_both_detours_succeed() {
+        use super::{AtomicBool, AtomicUsize, Ordering, RETAIL_1_0_2_1_BLAKE3, UpscalerHook, place_upscaler_mode};
+        let mode = larp_game::hooks::hooks(RETAIL_1_0_2_1_BLAKE3)
+            .and_then(|h| h.upscaler_mode)
+            .expect("1.0.2.1 upscaler_mode");
+        let (r_orig, p_orig) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let flag = AtomicBool::new(false);
+
+        let err = place_upscaler_mode(0x1000, &mode, 1, 2, &r_orig, &p_orig, &flag, |_, f, _, o| {
+            if f.rva == mode.pick.rva {
+                Err("pick failed")
+            } else {
+                o.store(0x100, Ordering::Release);
+                Ok(())
+            }
+        });
+        assert_eq!(err, Err((UpscalerHook::Pick, "pick failed")));
+        assert!(!flag.load(Ordering::Acquire));
+
+        flag.store(true, Ordering::Relaxed);
+        let mut calls = 0;
+        let err = place_upscaler_mode(0x1000, &mode, 1, 2, &r_orig, &p_orig, &flag, |_, _, _, _| {
+            calls += 1;
+            Err("render failed")
+        });
+        assert_eq!(err, Err((UpscalerHook::RenderSize, "render failed")));
+        assert_eq!(calls, 1);
+        assert!(!flag.load(Ordering::Acquire));
+
+        assert!(place_upscaler_mode(0x1000, &mode, 1, 2, &r_orig, &p_orig, &flag, |_, _, _, _| Ok::<_, &str>(())).is_ok());
+        assert!(flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn mouse_turn_limit_window_wraps_cleanly_and_stub_matches_encoding() {
+        use super::{
+            RECENT_MOUSE_TURN_FRAMES, TURN_LIMIT_JA_BYTES, TURN_LIMIT_SITE_RVA, build_turn_limit_stub,
+            ja_rel32_target, mouse_turn_recent, parse_mouse_turn_free,
+        };
+        assert!(parse_mouse_turn_free(None, None));
+        assert!(parse_mouse_turn_free(None, Some("1")));
+        assert!(!parse_mouse_turn_free(Some("1"), None));
+        assert!(!parse_mouse_turn_free(None, Some("0")));
+        assert!(!parse_mouse_turn_free(None, Some("off")));
+
+        assert!(!mouse_turn_recent(0, 0));
+        let last_max = u64::from(u32::MAX) + 1;
+        assert!(mouse_turn_recent(u32::MAX, last_max));
+        assert!(mouse_turn_recent(0, last_max));
+        assert!(mouse_turn_recent(RECENT_MOUSE_TURN_FRAMES - 1, last_max));
+        assert!(!mouse_turn_recent(RECENT_MOUSE_TURN_FRAMES, last_max));
+
+        let site = 0x1_4000_0000usize + TURN_LIMIT_SITE_RVA;
+        assert_eq!(ja_rel32_target(site, TURN_LIMIT_JA_BYTES), Some(0x1_4000_0000 + 0x87_5600));
+        let stub = build_turn_limit_stub(0x1122_3344_5566_7788, 0x99AA_BBCC_DDEE_FF00);
+        assert_eq!(stub.len(), 44);
+        assert_eq!(u64::from_le_bytes(stub[4..12].try_into().unwrap()), 0x1122_3344_5566_7788);
+        assert_eq!(u64::from_le_bytes(stub[36..44].try_into().unwrap()), 0x99AA_BBCC_DDEE_FF00);
+        assert_eq!(stub[24], 0xC3);
+        assert_eq!(&stub[30..36], &[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]);
     }
 }
