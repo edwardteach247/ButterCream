@@ -10151,7 +10151,8 @@ impl<'a> Lower<'a> {
         // neither match the next item nor see the identity. Its own masked operand
         // lets it advance or leave while live lanes keep the wave result, while
         // reductions that escape as data (including quad reads) keep the wave result
-        // (`02-larpcity` `196630ef`, GPL-3.0-or-later).
+        // (`11-larp-rtx` `74936197` + `12-funk-larp` `d996b820`, GPL-3.0-or-later;
+        // tightened in `02-larpcity` `196630ef`, GPL-3.0-or-later).
         Ok(if self.s.pixel
             && prefix.is_none()
             && op == Op::MinU
