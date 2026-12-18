@@ -1576,18 +1576,79 @@ fn warm_mesh(p: &HostPipeline) {
     }
 }
 
-/// Bounded in-world non-cull wait limit (`01-vodka a40d8cf`):
-/// startup and culling chains wait unboundedly; in-world compute/lasting waits
-/// cap at 10 s; non-cull graphics waits cap at 4 s.
-fn worker_wait_limit_for(startup: bool, culls: bool, lasting: bool) -> Option<Duration> {
+/// Bounded wait for a non-lasting, non-cull uncached graphics PSO when NVIDIA's
+/// `DXCache\*.nvph` is not yet warm-mapped (`V5-A4`): a fast compile still lands
+/// on-frame, while a 4–12 s initial 16 GiB `.nvph` map times out onto background
+/// workers instead of freezing foreground encode threads for 4,500+ ms.
+const COLD_DXCACHE_GFX_WAIT: Duration = Duration::from_millis(8);
+
+/// Bounded in-world non-cull wait limit (`01-vodka a40d8cf`, `V5-A4`):
+/// - Startup and culling chains wait unboundedly.
+/// - In-world compute/lasting waits cap at 10 s.
+/// - In-world uncached non-lasting graphics when NVIDIA `.nvph` is still cold
+///   (`cold_dxcache && !cached_blob`) cap at [`COLD_DXCACHE_GFX_WAIT`] (8 ms).
+/// - All other in-world non-cull graphics waits cap at 4 s.
+fn worker_wait_limit_for_cache(
+    startup: bool,
+    culls: bool,
+    lasting: bool,
+    cold_dxcache: bool,
+    cached_blob: bool,
+) -> Option<Duration> {
     if startup || culls {
         return None;
     }
-    Some(Duration::from_secs(if lasting { 10 } else { 4 }))
+    if lasting {
+        return Some(Duration::from_secs(10));
+    }
+    if cold_dxcache && !cached_blob {
+        return Some(COLD_DXCACHE_GFX_WAIT);
+    }
+    Some(Duration::from_secs(4))
 }
 
-fn worker_wait_limit(p: &Pending, startup: bool) -> Option<Duration> {
-    worker_wait_limit_for(startup, p.culls(), p.lasting())
+#[cfg(test)]
+fn worker_wait_limit_for(startup: bool, culls: bool, lasting: bool) -> Option<Duration> {
+    worker_wait_limit_for_cache(startup, culls, lasting, false, false)
+}
+
+fn worker_wait_limit(
+    p: &Pending,
+    startup: bool,
+    cold_dxcache: bool,
+    cached_blob: bool,
+) -> Option<Duration> {
+    worker_wait_limit_for_cache(startup, p.culls(), p.lasting(), cold_dxcache, cached_blob)
+}
+
+/// Whether [`wait_for`] may claim and build `p` directly on the foreground
+/// thread (`make_here`) rather than handing it off to a background worker:
+/// - Never if a prior in-world wait on `p` already timed out (`slow`).
+/// - Always during `startup`, for `culls` chains, when `cold_dxcache` is false,
+///   or when `p` already has a cached on-disk blob (`cached_blob`: loads from
+///   `ID3D12PipelineLibrary1`/`blobs.pack` without triggering `.nvph` map).
+/// - Defers only genuinely uncached in-world non-cull compiles while NVIDIA's
+///   `.nvph` is still cold (`cold_dxcache && !cached_blob`), keeping the 4–12 s
+///   initial `.nvph` map off foreground encode/render threads (`V5-A4`).
+fn can_claim_for_sync_wait(
+    startup: bool,
+    cold_dxcache: bool,
+    cached_blob: bool,
+    culls: bool,
+    slow: bool,
+) -> bool {
+    !slow && (startup || !cold_dxcache || cached_blob || culls)
+}
+
+/// Records an expired in-world `wait_for` timeout on `p`: sets `slow` (returns
+/// `true` on the first expiration for log deduplication) and, for non-lasting
+/// pipelines, also sets `timed_out` so follow-up draws on the same or next frame
+/// do not spend an extra `WAIT_BUDGET` (500 ms) inside [`wait`] (`V5-A4`).
+fn mark_wait_expired(p: &Pending) -> bool {
+    if !p.lasting() {
+        p.timed_out.store(true, Ordering::Release);
+    }
+    !p.slow.swap(true, Ordering::Relaxed)
 }
 
 /// True while startup NVIDIA DXCache warm-map probe is running so the watchdog
@@ -1852,9 +1913,16 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         // an in-world on-demand PSO compile is never starved at priority `-1`.
         let _driver_boost = super::drivercomp::boost_guard();
         let startup = HOLD.load(Ordering::Acquire) || AT_PHASES.load(Ordering::Acquire);
-        let limit = worker_wait_limit(p, startup);
-        let can_claim = (startup || !crate::drivercache::active() || crate::drivercache::warm_mapped() || p.culls())
-            && !p.slow.load(Ordering::Relaxed);
+        let cold_dxcache = !startup && crate::drivercache::cold_dxcache();
+        let cached_blob = cold_dxcache && has_blob(p);
+        let limit = worker_wait_limit(p, startup, cold_dxcache, cached_blob);
+        let can_claim = can_claim_for_sync_wait(
+            startup,
+            cold_dxcache,
+            cached_blob,
+            p.culls(),
+            p.slow.load(Ordering::Relaxed),
+        );
         let made_here_flag = can_claim && claim_for_sync_wait(p);
         if made_here_flag {
             let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
@@ -1864,6 +1932,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                 start(p, REQUESTED);
             }
             let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
+            let boost_worker = !(cold_dxcache && !cached_blob && !p.lasting() && !p.culls());
             let mut boosted_tid = 0u32;
             let mut held = p.completion.lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut said = Duration::from_secs(5);
@@ -1873,22 +1942,26 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                     crate::drivercache::long_wait(bulk_building());
                 }
                 if limit.is_some_and(|max| elapsed >= max) {
-                    if p.made.get().is_none() && !p.slow.swap(true, Ordering::Relaxed) {
+                    if p.made.get().is_none() && mark_wait_expired(p) {
                         tracing::warn!(
                             key = %p.key(),
                             frame,
+                            ms = elapsed.as_millis() as u64,
                             s = elapsed.as_secs(),
                             lasting = p.lasting(),
+                            cold_dxcache,
                             mapped_mb = crate::drivercache::last_mapped_mb(),
                             "pipeline: in-world wait expired, leaving compile on workers until ready"
                         );
                     }
                     break;
                 }
-                let tid = p.maker_tid.load(Ordering::Acquire);
-                if tid != 0 && tid != boosted_tid {
-                    boost_maker_thread(tid);
-                    boosted_tid = tid;
+                if boost_worker {
+                    let tid = p.maker_tid.load(Ordering::Acquire);
+                    if tid != 0 && tid != boosted_tid {
+                        boost_maker_thread(tid);
+                        boosted_tid = tid;
+                    }
                 }
                 let mut step = if boosted_tid == 0 {
                     Duration::from_millis(1)
@@ -2218,7 +2291,14 @@ fn run_make(p: &Pending, active: &AtomicU64) -> bool {
     p.maker_tid.store(tid, Ordering::Release);
     active.fetch_add(1, Ordering::Relaxed);
     let _scope = Scope(p, active);
+    let made_before = super::blobs::MADE.load(Ordering::Relaxed);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.make()));
+    if super::blobs::MADE.load(Ordering::Relaxed) > made_before
+        && !HOLD.load(Ordering::Acquire)
+        && !AT_PHASES.load(Ordering::Acquire)
+    {
+        crate::drivercache::note_cold_compile();
+    }
     if let Err(payload) = result {
         let msg = panic_message(payload);
         tracing::error!("pipeline: build panicked and was skipped: {msg}");
@@ -6607,6 +6687,65 @@ mod tests {
         assert_eq!(worker_wait_limit_for(false, false, true), Some(Duration::from_secs(10)));
         assert_eq!(worker_wait_limit_for(false, true, false), None);
         assert_eq!(worker_wait_limit_for(false, true, true), None);
+    }
+
+    #[test]
+    fn cold_nvph_in_world_path_bounds_wait_and_marks_timed_out() {
+        // Exact `4.1.0 infgpu-r2` path: in-world (`startup=false`), non-cull, non-lasting
+        // graphics (`graphics_no_depth`), cold unmapped `.nvph` (`cold_dxcache=true`),
+        // genuinely uncached (`cached_blob=false`): must offload to worker and bound wait to 8 ms.
+        assert!(!can_claim_for_sync_wait(false, true, false, false, false));
+        assert_eq!(
+            worker_wait_limit_for_cache(false, false, false, true, false),
+            Some(COLD_DXCACHE_GFX_WAIT),
+        );
+
+        // Warm cached blob (`ID3D12PipelineLibrary1` / `blobs.pack`) even while `.nvph` is
+        // unmapped: safe to claim directly on foreground thread with normal 4 s worker limit.
+        assert!(can_claim_for_sync_wait(false, true, true, false, false));
+        assert_eq!(
+            worker_wait_limit_for_cache(false, false, false, true, true),
+            Some(Duration::from_secs(4)),
+        );
+
+        // Cold lasting/compute while `.nvph` is unmapped: still offloaded to worker,
+        // keeps 10 s limit so once-only work is not dropped prematurely.
+        assert!(!can_claim_for_sync_wait(false, true, false, false, false));
+        assert_eq!(
+            worker_wait_limit_for_cache(false, false, true, true, false),
+            Some(Duration::from_secs(10)),
+        );
+
+        // Startup & culling chains always claim and wait unboundedly regardless of `.nvph`.
+        assert!(can_claim_for_sync_wait(true, true, false, false, false));
+        assert_eq!(worker_wait_limit_for_cache(true, false, false, true, false), None);
+        assert!(can_claim_for_sync_wait(false, true, false, true, false));
+        assert_eq!(worker_wait_limit_for_cache(false, true, false, true, false), None);
+
+        // Once `.nvph` is warm-mapped (or non-NVIDIA / trim disabled -> `cold_dxcache=false`),
+        // uncached in-world graphics returns to inline claiming and the 4 s worker limit.
+        assert!(can_claim_for_sync_wait(false, false, false, false, false));
+        assert_eq!(
+            worker_wait_limit_for_cache(false, false, false, false, false),
+            Some(Duration::from_secs(4)),
+        );
+
+        // A previously expired pipeline (`slow=true`) is never claimed inline again.
+        assert!(!can_claim_for_sync_wait(true, false, true, true, true));
+
+        // Expiration sets both `slow` and `timed_out` on non-lasting graphics (preventing
+        // a 500 ms follow-up `WAIT_BUDGET` stall in `wait()`), while preserving `timed_out=false`
+        // for lasting compute pipelines.
+        let gfx = Pending::new(vec![test_shader("pixel", "cold-nvph-gfx")], None);
+        assert!(mark_wait_expired(&gfx));
+        assert!(!mark_wait_expired(&gfx)); // second caller deduplicated
+        assert!(gfx.slow.load(Ordering::Relaxed));
+        assert!(gfx.timed_out.load(Ordering::Acquire));
+
+        let comp = Pending::new(vec![test_shader("compute", "cold-nvph-comp")], None);
+        assert!(mark_wait_expired(&comp));
+        assert!(comp.slow.load(Ordering::Relaxed));
+        assert!(!comp.timed_out.load(Ordering::Acquire));
     }
 
     fn test_shader(stage: &'static str, tag: &str) -> Arc<Shader> {
