@@ -12032,10 +12032,17 @@ impl State {
             if plan.memory || plan.structures {
                 crate::bvh::walker_bound(&stage.shader.hash);
             }
-            if (stage.walks_listed || stage.heap_structures || (plan.memory && !plan.structures))
-                && !check_stage_rt_guards_cold(list, stage, plan)
-            {
-                return false;
+            if stage.walks_listed || stage.heap_structures || (plan.memory && !plan.structures) {
+                match check_stage_rt_guards_cold(list, stage, plan) {
+                    RtGuardOutcome::Pass => {}
+                    RtGuardOutcome::Drop => return false,
+                    RtGuardOutcome::DropAndClear => {
+                        if compute && check_pass_state {
+                            self.rt_drop_clear_cold(list, stage);
+                        }
+                        return false;
+                    }
+                }
             }
             // W4 (`crate::w4::stand_idle_elide`): skip all per-stage binding work when the
             // stage has no user data, root views, or descriptor tables.
@@ -12287,6 +12294,7 @@ impl State {
                         stage,
                         plan,
                         compute,
+                        check_pass_state,
                         memory.as_ref(),
                         &mut arrays,
                     )
@@ -12311,6 +12319,12 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if self.cast_use_dirty && self.cast_use.both {
             crate::formatviews::both_ways(&p.name);
+        }
+        // `W12A-18a`: record that an RT dispatch of `p` ran this frame so any later
+        // dropped dispatch of the same program in the same frame preserves its writes.
+        // Zero-cost on NVIDIA/Intel normal gameplay: single predicted-not-taken atomic load.
+        if compute && check_pass_state && rt_drop_clear_track_ran_active() {
+            rt_drop_clear_note_ran_cold(p);
         }
         true
     }
@@ -12608,6 +12622,7 @@ impl State {
         stage: &crate::pipeline::host::Stage,
         plan: &crate::pipeline::host::Plan,
         compute: bool,
+        check_pass_state: bool,
         memory: Option<&crate::memory::Ready>,
         arrays: &mut [Option<u64>; larp_shader::emit::sites::RTAS_VIEWS as usize],
     ) -> bool {
@@ -12625,9 +12640,10 @@ impl State {
                 ensure_dir_pin(&mut dir_pin);
                 if !self.bind_special_root_srv(
                     list,
+                    stage,
                     plan,
-                    &stage.shader.hash,
                     compute,
+                    check_pass_state,
                     slot,
                     param,
                     memory,
@@ -13068,9 +13084,10 @@ impl State {
     fn bind_special_root_srv(
         &mut self,
         list: &HostList,
+        stage: &crate::pipeline::host::Stage,
         plan: &crate::pipeline::host::Plan,
-        shader_hash: &str,
         compute: bool,
+        check_pass_state: bool,
         slot: u8,
         param: u32,
         memory: Option<&crate::memory::Ready>,
@@ -13096,7 +13113,12 @@ impl State {
             let k = u32::from(slot - larp_shader::emit::sites::SLOT_RTAS);
             let title = plan.structure_user[k as usize]
                 .and_then(|(s, dword)| self.structure_view_address(compute, s, dword));
-            let Some((gpu, array)) = crate::rt::structure(list, title, shader_hash, k) else {
+            let Some((gpu, array)) = crate::rt::structure(list, title, &stage.shader.hash, k) else {
+                // `pool().is_some()` == host RT ready (`made().is_some()`), so this drop is
+                // the RT hold / unbuilt TLAS (not pre-init `Unready`): clear declared UAV textures.
+                if compute && check_pass_state && crate::rt::pool().is_some() {
+                    self.rt_drop_clear_cold(list, stage);
+                }
                 return false;
             };
             arrays[k as usize] = Some(array);
@@ -13104,6 +13126,145 @@ impl State {
             unsafe { self.sent.set_srv(list, compute, param, gpu) };
         }
         true
+    }
+
+    /// `W12A-18a` (`47-clancy-larp 4c187ff+afe5de6`, `ka1qux`, GPL-3.0-or-later):
+    /// clears declared UAV texture outputs of a ray-tracing compute dispatch dropped for
+    /// AMD RT hold or unbuilt structures/walks to neutral values (`0u`, or `255u` for the
+    /// 4 directional-light distant shadow traces at entry `10` on 1-channel 16/32-bit
+    /// formats) so temporal passes do not sample stale/aliased memory. Buffer views,
+    /// depth-twin views, non-UAV layouts, and programs that already ran earlier in the
+    /// same frame are left untouched.
+    #[cold]
+    #[inline(never)]
+    fn rt_drop_clear_cold(&mut self, list: &HostList, stage: &crate::pipeline::host::Stage) {
+        RT_DROP_CLEAR_TRACK_RAN.store(2, Ordering::Relaxed);
+        let hash = stage.shader.hash.as_str();
+        if !rt_drop_clear_due(hash) {
+            return;
+        }
+        let t = stage.translated();
+        let mut outputs: Vec<(u64, u32)> = Vec::new();
+        {
+            let roots = self.roots_ref(true);
+            for table_plan in &stage.plan.tables {
+                let Some(&Root::Table(table)) = roots.get(usize::from(table_plan.slot)) else {
+                    continue;
+                };
+                for u in table_plan.used.iter().filter(|u| u.kind == ResourceType::Uav) {
+                    let k = u.table_offset_dwords / 8;
+                    if !outputs.contains(&(table, k)) {
+                        outputs.push((table, k));
+                    }
+                }
+            }
+        }
+        if outputs.is_empty() {
+            rt_drop_cleared_log(hash, 0, 0, 0);
+            return;
+        }
+        // `bind_heaps_root_pso_cold` already bound `self.heaps[0]`; defensively require it.
+        if self.heaps[0] == 0 || self.host_heaps[0] != self.heaps[0] {
+            rt_drop_cleared_log(hash, 0, 0, outputs.len() as u32);
+            return;
+        }
+        let heap = crate::descriptor::heap(self.heaps[0] as This);
+        let Some(host_heap) = heap.host() else {
+            rt_drop_cleared_log(hash, 0, 0, outputs.len() as u32);
+            return;
+        };
+        let Some(device_host) = crate::host::host() else {
+            rt_drop_cleared_log(hash, 0, 0, outputs.len() as u32);
+            return;
+        };
+        let heap_key = std::ptr::from_ref(heap) as usize;
+        let (mut views, mut buffers, mut unmade) = (0u32, 0u32, 0u32);
+        let mut fenced = false;
+        for (table, k) in outputs {
+            // An entry the title left without a view: the dispatch would write nothing there.
+            let Some(view) = crate::descriptor::view(table + u64::from(k) * 32) else {
+                continue;
+            };
+            let (texture, desc, format) = match rt_drop_output(&view, list) {
+                RtDropOutput::Texture(texture, desc, format) => (texture, desc, format),
+                RtDropOutput::Buffer => {
+                    buffers += 1;
+                    continue;
+                }
+                RtDropOutput::Unmade => {
+                    unmade += 1;
+                    continue;
+                }
+            };
+            // A program that stores to no texture leaves its texture views as they are.
+            if !t.stores_images {
+                continue;
+            }
+            let Some(cpu) = rt_drop_clear_cpu_slot() else {
+                unmade += 1;
+                continue;
+            };
+            let Some(index) = self.single(heap_key, host_heap) else {
+                unmade += 1;
+                continue;
+            };
+            // SAFETY: validated texture & UAV desc written to both our bound shader-visible
+            // dynamic slot and our per-thread non-shader-visible CPU descriptor slot.
+            unsafe {
+                device_host.device.CreateUnorderedAccessView(
+                    &texture,
+                    None::<&ID3D12Resource>,
+                    desc.as_ref().map(std::ptr::from_ref),
+                    host_heap.cpu(index),
+                );
+                device_host.device.CreateUnorderedAccessView(
+                    &texture,
+                    None::<&ID3D12Resource>,
+                    desc.as_ref().map(std::ptr::from_ref),
+                    cpu,
+                );
+            }
+            if !fenced {
+                crate::barriers::full(list);
+                fenced = true;
+            }
+            // Mirror the dispatch bind's texture-write note so list state/refreshes stay coherent.
+            let _ = readable(
+                list,
+                ResourceType::Uav,
+                &view,
+                None,
+                true,
+                &mut self.cast_use_dirty,
+                &mut self.cast_use,
+                &mut self.fed_held_list,
+            );
+            self.seen.textures_now(list);
+            list.keep(&texture);
+            let bits = rt_drop_clear_bits(hash, k, format);
+            // SAFETY: open list; `host_heap` is currently bound on `list`, `index` is reserved
+            // for this list's lifetime, `cpu` holds the identical non-shader-visible view, and
+            // `texture` is kept alive by `list`.
+            unsafe {
+                list.list.ClearUnorderedAccessViewUint(
+                    host_heap.gpu_handle(index),
+                    cpu,
+                    &texture,
+                    &[bits; 4],
+                    &[],
+                );
+            }
+            views += 1;
+        }
+        if fenced {
+            // Clear `last_global_valid` + mark real GPU work before the trailing `full` barrier
+            // so `BF_DEDUP_GLOBAL` never elides it and `opt_skip_empty_lists` never skips the list.
+            list.mark_gpu_work();
+            list.note_all_stages();
+            list.note_prior_gpu_write();
+            crate::barriers::full(list);
+        }
+        rt_drop_cleared_log(hash, views, buffers, unmade);
     }
 
     /// Outlined special system root-UAV binder (RT positions, RT counts, page faults).
@@ -24226,26 +24387,444 @@ fn prewarm_quad_cold(pipeline: This) {
     crate::pipeline::prewarm_quad(pipeline);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RtGuardOutcome {
+    Pass,
+    Drop,
+    DropAndClear,
+}
+
 #[cold]
 #[inline(never)]
 fn check_stage_rt_guards_cold(
     list: &HostList,
     stage: &crate::pipeline::host::Stage,
     plan: &crate::pipeline::host::Plan,
-) -> bool {
+) -> RtGuardOutcome {
     if stage.walks_listed {
         crate::rt::walks_bound(&stage.shader.hash);
     }
     if stage.heap_structures && !crate::rt::heap_structures(list, &stage.shader.hash) {
-        return false;
+        // `pool().is_some()` == host RT ready (`made().is_some()`): `true` means dropped by
+        // the RT hold (clear UAV outputs), `false` means pre-init `Unready` (leave dropped).
+        return if crate::rt::pool().is_some() {
+            RtGuardOutcome::DropAndClear
+        } else {
+            RtGuardOutcome::Drop
+        };
     }
     if plan.memory && !plan.structures {
         crate::rt::walks_unbuilt(&stage.shader.hash);
         if crate::rt::drop_unbuilt_walks() {
-            return false;
+            return RtGuardOutcome::DropAndClear;
         }
     }
-    true
+    RtGuardOutcome::Pass
+}
+
+/// `0` = uninitialized, `1` = tracking off (NVIDIA/Intel default with no RT hold),
+/// `2` = tracking on (AMD, explicit `LARP_RT_HOLD_FRAMES > 0`, or after any RT drop clear).
+static RT_DROP_CLEAR_TRACK_RAN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[inline(always)]
+fn rt_drop_clear_track_ran_active() -> bool {
+    let s = RT_DROP_CLEAR_TRACK_RAN.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    rt_drop_clear_track_ran_init()
+}
+
+#[cold]
+#[inline(never)]
+fn rt_drop_clear_track_ran_init() -> bool {
+    let amd = crate::host::host().is_some_and(|h| h.is_amd());
+    let hold_frames = std::env::var("LARP_RT_HOLD_FRAMES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(if amd { 60 } else { 0 });
+    let track = crate::rt::drop_unbuilt_walks() || hold_frames > 0;
+    // Preserve `2` if a drop clear already flipped it concurrently.
+    let target = if track { 2 } else { 1 };
+    let _ = RT_DROP_CLEAR_TRACK_RAN.compare_exchange(0, target, Ordering::Relaxed, Ordering::Relaxed);
+    RT_DROP_CLEAR_TRACK_RAN.load(Ordering::Relaxed) == 2
+}
+
+/// Programs whose RT dispatches ran in the current frame (`(hash_u64, frame)`), so a later
+/// dropped dispatch of the same program in the same frame does not clear its prior output.
+static RT_DROP_CLEAR_RAN: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Counters for `W12A-18a` dropped RT output clears:
+/// `[0]` dispatches cleared, `[1]` views cleared, `[2]` buffers skipped,
+/// `[3]` unmade texture views skipped, `[4]` dispatches skipped (ran earlier this frame).
+const RT_DC_DISPATCHES: usize = 0;
+const RT_DC_VIEWS: usize = 1;
+const RT_DC_BUFFERS: usize = 2;
+const RT_DC_UNMADE: usize = 3;
+const RT_DC_RAN_NOW: usize = 4;
+static RT_DROP_CLEAR_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+fn rt_drop_clear_note_ran_in(ran: &mut Vec<(u64, u64)>, key: u64, now: u64) {
+    match ran.iter_mut().find(|(k, _)| *k == key) {
+        Some(at) => at.1 = now,
+        None => ran.push((key, now)),
+    }
+}
+
+fn rt_drop_clear_is_due_in(ran: &[(u64, u64)], key: u64, now: u64) -> bool {
+    !(now != 0 && ran.iter().any(|&(k, at)| k == key && at == now))
+}
+
+#[cold]
+#[inline(never)]
+fn rt_drop_clear_note_ran_cold(p: &HostPipeline) {
+    thread_local! {
+        // Per-thread dedup ring so repeated dispatches of the same RT program within one
+        // frame avoid re-locking `RT_DROP_CLEAR_RAN`.
+        static TLS_RAN: std::cell::Cell<([(u64, u64); 8], usize)> =
+            const { std::cell::Cell::new(([(0, 0); 8], 0)) };
+    }
+    let now = crate::frame::current();
+    if now == 0 {
+        return;
+    }
+    for stage in &p.stages {
+        if !(stage.heap_structures || stage.plan.structures || stage.plan.memory) {
+            continue;
+        }
+        let Ok(key) = u64::from_str_radix(&stage.shader.hash, 16) else {
+            continue;
+        };
+        let already_noted = TLS_RAN.with(|c| {
+            let (mut ring, mut next) = c.get();
+            if ring.contains(&(key, now)) {
+                return true;
+            }
+            ring[next % ring.len()] = (key, now);
+            next = next.wrapping_add(1);
+            c.set((ring, next));
+            false
+        });
+        if !already_noted {
+            let mut ran = RT_DROP_CLEAR_RAN.lock().unwrap_or_else(|e| e.into_inner());
+            rt_drop_clear_note_ran_in(&mut ran, key, now);
+        }
+    }
+}
+
+fn rt_drop_clear_due(hash: &str) -> bool {
+    let now = crate::frame::current();
+    let due = u64::from_str_radix(hash, 16).map_or(true, |key| {
+        let ran = RT_DROP_CLEAR_RAN.lock().unwrap_or_else(|e| e.into_inner());
+        rt_drop_clear_is_due_in(&ran, key, now)
+    });
+    if !due {
+        RT_DROP_CLEAR_STATS[RT_DC_RAN_NOW].fetch_add(1, Ordering::Relaxed);
+    }
+    due
+}
+
+fn rt_drop_cleared_log(hash: &str, views: u32, buffers: u32, unmade: u32) {
+    let add = |i: usize, n: u32| RT_DROP_CLEAR_STATS[i].fetch_add(u64::from(n), Ordering::Relaxed);
+    add(RT_DC_VIEWS, views);
+    add(RT_DC_BUFFERS, buffers);
+    add(RT_DC_UNMADE, unmade);
+    let dispatches = if views > 0 { add(RT_DC_DISPATCHES, 1) + 1 } else { 0 };
+    {
+        static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if !said.iter().any(|h| h == hash) {
+            said.push(hash.to_owned());
+            if views > 0 {
+                tracing::info!(
+                    hash,
+                    views,
+                    buffers,
+                    unmade,
+                    "host ray tracing: cleared dropped dispatch's declared UAV texture outputs; buffer views left as-is"
+                );
+            } else {
+                tracing::warn!(
+                    hash,
+                    buffers,
+                    unmade,
+                    "host ray tracing: dropped dispatch had no clearable UAV texture output, left dropped as-is"
+                );
+            }
+        }
+    }
+    if dispatches.is_power_of_two() {
+        let c = |i: usize| RT_DROP_CLEAR_STATS[i].load(Ordering::Relaxed);
+        tracing::info!(
+            dispatches,
+            views = c(RT_DC_VIEWS),
+            buffers_left = c(RT_DC_BUFFERS),
+            textures_unmade = c(RT_DC_UNMADE),
+            left_ran_this_frame = c(RT_DC_RAN_NOW),
+            "host ray tracing: dropped dispatches whose UAV texture outputs were cleared, so far"
+        );
+    }
+}
+
+/// The 4 directional-light distant shadow trace programs whose output at table entry `10`
+/// stores `255` (`1.0` lit, 0 accumulated frames) where rays miss (`47-clancy-larp 4c187ff`,
+/// `W12A-18a`, GPL-3.0-or-later):
+/// `CS_RTDistantShadowTraceLeakPlug32_Tiled`,
+/// `CS_RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled`,
+/// `CS_RTDistantShadowTrace32_Tiled`,
+/// `CS_RTDistantShadowTraceTemporalUpsample4X32_Tiled`.
+const RT_DROP_LIT_WHERE_MISSED: [&str; 4] = [
+    "e8c962358d862e3f",
+    "afeea48bbb9913ad",
+    "a1b20bc47e3c9597",
+    "17829ac71aab4e8d",
+];
+const RT_DROP_LIT_ENTRY: u32 = 10;
+
+fn rt_drop_one_wide_channel(format: DXGI_FORMAT) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    matches!(
+        format,
+        DXGI_FORMAT_R32_FLOAT
+            | DXGI_FORMAT_R32_UINT
+            | DXGI_FORMAT_R32_SINT
+            | DXGI_FORMAT_R16_UINT
+            | DXGI_FORMAT_R16_SINT
+    )
+}
+
+fn rt_drop_clear_bits(hash: &str, entry: u32, format: DXGI_FORMAT) -> u32 {
+    if entry != RT_DROP_LIT_ENTRY || !RT_DROP_LIT_WHERE_MISSED.contains(&hash) {
+        return 0;
+    }
+    if rt_drop_one_wide_channel(format) {
+        return 255;
+    }
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|h| h == hash) {
+        said.push(hash.to_owned());
+        tracing::warn!(
+            hash,
+            format = format.0,
+            "host ray tracing: dropped distant shadow output format does not take 255 lit value; clearing to 0"
+        );
+    }
+    0
+}
+
+fn rt_drop_clear_layout_ok(layout: u32) -> bool {
+    matches!(
+        layout,
+        x if x == D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32
+            || x == D3D12_BARRIER_LAYOUT_COMMON.0 as u32
+            || x == D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32
+            || x == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON.0 as u32
+            || x == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS.0 as u32
+            || x == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON.0 as u32
+            || x == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS.0 as u32
+    )
+}
+
+enum RtDropOutput {
+    Texture(ID3D12Resource, Option<D3D12_UNORDERED_ACCESS_VIEW_DESC>, DXGI_FORMAT),
+    Buffer,
+    Unmade,
+}
+
+fn rt_drop_uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    #[repr(C, align(8))]
+    struct Aligned10([u32; 10]);
+    const {
+        assert!(std::mem::size_of::<D3D12_UNORDERED_ACCESS_VIEW_DESC>() == 40);
+        assert!(std::mem::align_of::<D3D12_UNORDERED_ACCESS_VIEW_DESC>() <= 8);
+    }
+    let mut aligned = Aligned10(*words);
+    aligned.0[0] = crate::resource::pc_format(aligned.0[0]);
+    // SAFETY: 40 bytes in the host's layout, 8-byte aligned.
+    unsafe { std::ptr::from_ref(&aligned).cast::<D3D12_UNORDERED_ACCESS_VIEW_DESC>().read() }
+}
+
+fn rt_drop_typed_uav_supported(format: u32) -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static FAST: [AtomicU8; 192] = [const { AtomicU8::new(0) }; 192];
+    if let Some(cell) = FAST.get(format as usize) {
+        let v = cell.load(Relaxed);
+        if v != 0 {
+            return v == 2;
+        }
+    }
+    static KNOWN: std::sync::Mutex<Vec<(u32, bool)>> = std::sync::Mutex::new(Vec::new());
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
+        if let Some(cell) = FAST.get(format as usize) {
+            cell.store(if ok { 2 } else { 1 }, Relaxed);
+        }
+        return ok;
+    }
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: DXGI_FORMAT(format as i32),
+        ..Default::default()
+    };
+    let ok = crate::host::host().is_some_and(|h| {
+        // SAFETY: plain `CheckFeatureSupport` query into a struct of its size.
+        unsafe {
+            h.device.CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                (&raw mut support).cast(),
+                std::mem::size_of_val(&support) as u32,
+            )
+        }
+        .is_ok()
+            && (support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0) != 0
+    });
+    known.push((format, ok));
+    if let Some(cell) = FAST.get(format as usize) {
+        cell.store(if ok { 2 } else { 1 }, Relaxed);
+    }
+    ok
+}
+
+/// Validates that `tex_desc` + optional UAV `desc` (normalizing sRGB/same-family format
+/// in place just like `descriptor::host::fits_desc`) can legally create a texture UAV
+/// for `ClearUnorderedAccessViewUint`.
+fn rt_drop_uav_fits_desc(
+    tex_desc: &D3D12_RESOURCE_DESC,
+    mut desc: Option<&mut D3D12_UNORDERED_ACCESS_VIEW_DESC>,
+    typed_uav_ok: impl Fn(u32) -> bool,
+) -> bool {
+    use crate::resource::{DEPTH_FORMATS, SRGB, family, target_format};
+    if tex_desc.SampleDesc.Count > 1 {
+        return false;
+    }
+    let view_dim = desc.as_ref().map(|d| d.ViewDimension);
+    let dim_ok = matches!(
+        (tex_desc.Dimension, view_dim),
+        (
+            D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+            None | Some(D3D12_UAV_DIMENSION_TEXTURE1D | D3D12_UAV_DIMENSION_TEXTURE1DARRAY),
+        ) | (
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            None | Some(D3D12_UAV_DIMENSION_TEXTURE2D | D3D12_UAV_DIMENSION_TEXTURE2DARRAY),
+        ) | (D3D12_RESOURCE_DIMENSION_TEXTURE3D, None | Some(D3D12_UAV_DIMENSION_TEXTURE3D))
+    );
+    if !dim_ok {
+        return false;
+    }
+    let allowed = (tex_desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) != 0;
+    let own = tex_desc.Format.0 as u32;
+    if !allowed || DEPTH_FORMATS.iter().any(|&(typed, _)| typed == own) {
+        return false;
+    }
+    let typeless = family(own) == own && family(own + 1) == own;
+    let mut format = desc.as_deref_mut().map(|d| &mut d.Format);
+    if let Some(fmt) = format.as_deref_mut()
+        && let Some(&(_, linear)) = SRGB.iter().find(|&&(s, _)| s == fmt.0 as u32)
+    {
+        fmt.0 = linear as i32;
+    }
+    let view = format.as_ref().map_or(0, |f| f.0 as u32);
+    if view == 0 {
+        return !typeless && typed_uav_ok(own);
+    }
+    if view != own && target_format(view) == own {
+        if let Some(fmt) = format {
+            *fmt = tex_desc.Format;
+        }
+        return typed_uav_ok(own);
+    }
+    if family(view) != family(own) {
+        return false;
+    }
+    if let Some(fmt) = format
+        && !typeless
+    {
+        *fmt = tex_desc.Format;
+        return typed_uav_ok(own);
+    }
+    typed_uav_ok(view)
+}
+
+fn rt_drop_output(view: &View, list: &HostList) -> RtDropOutput {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
+    let resolved;
+    let (resource, desc_words) = match view {
+        View::Unordered(resource, _, desc) => (*resource as This, desc.as_ref()),
+        View::Placed(true, resource, _) if resource[0] == 1 => return RtDropOutput::Buffer,
+        View::Placed(true, ..) => {
+            resolved = crate::descriptor::host::placed_texture(view);
+            match resolved.as_ref() {
+                Some(View::Unordered(resource, _, desc)) => (*resource as This, desc.as_ref()),
+                _ => return RtDropOutput::Unmade,
+            }
+        }
+        View::Constant(..) => return RtDropOutput::Buffer,
+        _ => return RtDropOutput::Unmade,
+    };
+    if crate::resource::buffer_bytes(resource).is_some() {
+        return RtDropOutput::Buffer;
+    }
+    let Some(texture) = crate::resource::host_resource(resource) else {
+        return RtDropOutput::Unmade;
+    };
+    // Depth texture UAVs live on a colour twin not named by title barriers: leave untouched.
+    if crate::resource::twin_resource(resource).is_some() || crate::resource::twin_plane_resource(resource).is_some() {
+        return RtDropOutput::Unmade;
+    }
+    if let Some((copy, _)) = crate::resource::host_side(resource)
+        && let Some(layout) = list.layout_now(&copy)
+        && !rt_drop_clear_layout_ok(layout)
+    {
+        return RtDropOutput::Unmade;
+    }
+    // SAFETY: live host `ID3D12Resource`.
+    let tex_desc = unsafe { texture.GetDesc() };
+    let mut desc = desc_words.map(rt_drop_uav_desc);
+    if !rt_drop_uav_fits_desc(&tex_desc, desc.as_mut(), rt_drop_typed_uav_supported) {
+        return RtDropOutput::Unmade;
+    }
+    if let Some(d) = &desc
+        && !crate::descriptor::host::in_texture(texture, &crate::descriptor::host::view_words(d), 2, true)
+    {
+        return RtDropOutput::Unmade;
+    }
+    let format = match desc.as_ref().map(|d| d.Format) {
+        Some(f) if f != DXGI_FORMAT_UNKNOWN => f,
+        _ => tex_desc.Format,
+    };
+    RtDropOutput::Texture(texture.clone(), desc, format)
+}
+
+/// Per-thread 16-slot non-shader-visible CBV/SRV/UAV descriptor heap ring for
+/// `ClearUnorderedAccessViewUint`'s CPU descriptor handle argument (`W12A-18a`).
+fn rt_drop_clear_cpu_slot() -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    const SLOTS: u32 = 16;
+    thread_local! {
+        static HEAP: std::cell::RefCell<Option<(ID3D12DescriptorHeap, usize, u32, u32)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    HEAP.with_borrow_mut(|heap| {
+        if heap.is_none() {
+            let host = crate::host::host()?;
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: SLOTS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            };
+            // SAFETY: plain descriptor heap creation on live device.
+            let made: ID3D12DescriptorHeap = unsafe { host.device.CreateDescriptorHeap(&desc) }.ok()?;
+            // SAFETY: live heap.
+            let start = unsafe { made.GetCPUDescriptorHandleForHeapStart() }.ptr;
+            // SAFETY: plain device query.
+            let step = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+            *heap = Some((made, start, step, 0));
+        }
+        let (_, start, step, next) = heap.as_mut()?;
+        let at = *start + (*next as usize) * (*step as usize);
+        *next = (*next + 1) % SLOTS;
+        Some(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at })
+    })
 }
 
 #[cold]
@@ -28367,5 +28946,79 @@ mod r2_integration_tests {
         assert_eq!(total, u64::from(u32::MAX));
         assert_eq!(next_base, u64::from(u32::MAX));
         assert_eq!(chunks, u64::from(u32::MAX).div_ceil(u64::from(PART)));
+    }
+
+    #[test]
+    fn rt_drop_clear_bits_formats_layouts_and_per_frame_suppression() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+
+        // 1. Directional-light distant shadow traces clear entry 10 to 255 on 1-channel 16/32-bit
+        //    formats; all other programs, entries, and multi-channel formats clear to 0.
+        assert_eq!(rt_drop_clear_bits("6d7fe7745ab9c6d8", 10, DXGI_FORMAT_R32_UINT), 0);
+        assert_eq!(rt_drop_clear_bits("a1b20bc47e3c9597", 10, DXGI_FORMAT_R32_UINT), 255);
+        assert_eq!(rt_drop_clear_bits("17829ac71aab4e8d", 10, DXGI_FORMAT_R16_UINT), 255);
+        assert_eq!(rt_drop_clear_bits("e8c962358d862e3f", 10, DXGI_FORMAT_R32_FLOAT), 255);
+        assert_eq!(rt_drop_clear_bits("afeea48bbb9913ad", 10, DXGI_FORMAT_R16_SINT), 255);
+        assert_eq!(rt_drop_clear_bits("e8c962358d862e3f", 11, DXGI_FORMAT_R32_UINT), 0);
+        assert_eq!(rt_drop_clear_bits("afeea48bbb9913ad", 10, DXGI_FORMAT_R8G8B8A8_UNORM), 0);
+
+        // 2. UAV texture compatibility checks (dimensions, flags, sRGB->linear, typeless, depth, MSAA).
+        let tex2d = |fmt: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, samples: u32| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: fmt,
+            Flags: flags,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
+            ..Default::default()
+        };
+        let uav2d = |fmt: DXGI_FORMAT| D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: fmt,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        let allow_uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+        // Valid RGBA8 UAV with sRGB view format normalizes to linear UNORM.
+        let mut srgb_view = uav2d(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+        assert!(rt_drop_uav_fits_desc(&tex2d(DXGI_FORMAT_R8G8B8A8_TYPELESS, allow_uav, 1), Some(&mut srgb_view), |_| true));
+        assert_eq!(srgb_view.Format, DXGI_FORMAT_R8G8B8A8_UNORM);
+
+        // Missing ALLOW_UNORDERED_ACCESS, MSAA, typed depth, typeless null-desc, buffer dim, cross-family reject.
+        assert!(!rt_drop_uav_fits_desc(&tex2d(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, 1), None, |_| true));
+        assert!(!rt_drop_uav_fits_desc(&tex2d(DXGI_FORMAT_R8G8B8A8_UNORM, allow_uav, 4), None, |_| true));
+        assert!(!rt_drop_uav_fits_desc(&tex2d(DXGI_FORMAT_D32_FLOAT, allow_uav, 1), None, |_| true));
+        assert!(!rt_drop_uav_fits_desc(&tex2d(DXGI_FORMAT_R32_TYPELESS, allow_uav, 1), None, |_| true));
+        let mut cross = uav2d(DXGI_FORMAT_R16G16B16A16_FLOAT);
+        assert!(!rt_drop_uav_fits_desc(&tex2d(DXGI_FORMAT_R8G8B8A8_TYPELESS, allow_uav, 1), Some(&mut cross), |_| true));
+        let mut buf_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            ..Default::default()
+        };
+        assert!(!rt_drop_uav_fits_desc(&tex2d(DXGI_FORMAT_R32_UINT, allow_uav, 1), Some(&mut buf_uav), |_| true));
+        // Unsupported typed UAV store rejects cleanly.
+        assert!(!rt_drop_uav_fits_desc(&tex2d(DXGI_FORMAT_R8G8B8A8_UNORM, allow_uav, 1), None, |_| false));
+
+        // 3. Barrier layout filter accepts Direct/Compute UAV, COMMON, and UNDEFINED; rejects SRV/RTV/COPY_SOURCE.
+        assert!(rt_drop_clear_layout_ok(D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32));
+        assert!(rt_drop_clear_layout_ok(D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS.0 as u32));
+        assert!(rt_drop_clear_layout_ok(D3D12_BARRIER_LAYOUT_COMMON.0 as u32));
+        assert!(rt_drop_clear_layout_ok(D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32));
+        assert!(!rt_drop_clear_layout_ok(D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32));
+        assert!(!rt_drop_clear_layout_ok(D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32));
+        assert!(!rt_drop_clear_layout_ok(D3D12_BARRIER_LAYOUT_COPY_SOURCE.0 as u32));
+
+        // 4. Per-frame suppression: a program that ran in frame N is not cleared if dropped later in frame N,
+        //    but becomes clearable again on frame N+1 (and frame 0 never suppresses).
+        let mut ran = Vec::new();
+        let prog = 0xA1B2_0BC4_7E3C_9597u64;
+        assert!(rt_drop_clear_is_due_in(&ran, prog, 0));
+        assert!(rt_drop_clear_is_due_in(&ran, prog, 42));
+        rt_drop_clear_note_ran_in(&mut ran, prog, 42);
+        assert!(!rt_drop_clear_is_due_in(&ran, prog, 42));
+        assert!(rt_drop_clear_is_due_in(&ran, prog, 43));
+        assert!(rt_drop_clear_is_due_in(&ran, prog ^ 1, 42));
+        rt_drop_clear_note_ran_in(&mut ran, prog, 43);
+        assert_eq!(ran.len(), 1, "updating existing program reuses slot");
+        assert!(!rt_drop_clear_is_due_in(&ran, prog, 43));
     }
 }
