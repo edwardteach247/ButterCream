@@ -385,6 +385,15 @@ fn first_only_gate(
     }
 }
 
+/// Keeps a submission whole when any of its lists would trigger a texture
+/// readback copy in `copyback::buffers::written` (`04-jaxe 6a57cb3`), preventing
+/// `LARP_SEND_AS_PREPARED=1` from firing premature mid-submission readbacks or
+/// consuming `first` copies before the full `ExecuteCommandLists` completes.
+fn has_pending_copyback(lists: &[This]) -> bool {
+    let runs: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
+    crate::copyback::buffers::will_copy(&runs)
+}
+
 /// Called from `crate::queue::submit_cut` for immediate late submissions.
 /// Returns `false` when disabled or unsplit (caller uses normal path).
 pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize, title_queue: usize) -> bool {
@@ -403,7 +412,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize, title_qu
             return false;
         }
         let bounds = plan(lists);
-        if bounds.len() <= 2 {
+        if bounds.len() <= 2 || has_pending_copyback(lists) {
             return false;
         }
         // Atomically claim the frame's first-split slot once a heavy split is confirmed.
@@ -417,7 +426,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize, title_qu
         return true;
     }
     let bounds = plan(lists);
-    if bounds.len() <= 2 {
+    if bounds.len() <= 2 || has_pending_copyback(lists) {
         return false;
     }
     dispatch_groups(host, lists, queue, title_queue, bounds);
