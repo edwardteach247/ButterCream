@@ -165,10 +165,16 @@ static STAGE_PROBE: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_RECOMP_BUILD_B")
+        if let Ok(v) = std::env::var("LARP_RECOMP_BUILD_B")
+            && let Some(b) = crate::parse_bool(&v)
+        {
+            return b;
+        }
+        // Respect master `LARP_RECOMP=0|off|false|none` kill switch; otherwise default ON
+        // (proven +0.7 FPS Avg / +1.8 1% Low / -1.6 ms p99 on ThinLTO-750 PGO infgpu, V5-A6).
+        !std::env::var("LARP_RECOMP")
             .ok()
-            .and_then(|v| crate::parse_bool(&v))
-            .unwrap_or(false)
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "none"))
     })
 }
 
@@ -288,7 +294,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) -> bool {
     if status == RecompStatus::Done {
         INSTALLED.store(true, Ordering::Release);
         tracing::info!(
-            "larp-recomp::rt_build: installed opt-in native build_b at +0x0326_0DB0 (LARP_RECOMP_BUILD_B=1)"
+            "larp-recomp::rt_build: installed native build_b at +0x0326_0DB0 (default ON; LARP_RECOMP_BUILD_B=0 disables)"
         );
         true
     } else {
