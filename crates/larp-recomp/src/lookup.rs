@@ -482,35 +482,22 @@ unsafe extern "C" fn lookup_shader_param_multi_avx2(
     let cache_ptr = SHADER_PARAM_CACHE.with(std::cell::UnsafeCell::get);
 
     // SAFETY: `count >= 2` and `array` holds `count` valid parameter tables.
+    // Compact 1-ahead pipeline keeps `array` and `needle` in registers (eliminating
+    // stack spills and `i+2`/`i+3` branch mispredicts on short multi-table scans).
     unsafe {
-        let p0 = *array;
-        let mut next_ptr = *array.add(1);
-        _mm_prefetch(next_ptr.cast(), _MM_HINT_T0);
-        if count >= 3 {
-            _mm_prefetch((*array.add(2)).cast(), _MM_HINT_T0);
-        }
-        let mut cur_raw = ((*p0).add(0xc98) as *const *const u8).read();
+        let mut cur_raw = ((**array).add(0xc98) as *const *const u8).read();
         let mut i = 0usize;
         loop {
+            let next_i = i + 1;
             let mut next_raw = std::ptr::null::<u8>();
-            if i + 1 < count {
-                if i + 2 < count {
-                    let p2 = *array.add(i + 2);
-                    if i + 3 < count {
-                        _mm_prefetch((*array.add(i + 3)).cast(), _MM_HINT_T0);
-                    }
-                    let obj2 = *p2;
-                    _mm_prefetch(obj2.add(0xc98).cast(), _MM_HINT_T0);
-                    let next_obj = *next_ptr;
-                    next_ptr = p2;
-                    next_raw = (next_obj.add(0xc98) as *const *const u8).read();
-                } else {
-                    let next_obj = *next_ptr;
-                    next_raw = (next_obj.add(0xc98) as *const *const u8).read();
+            if next_i < count {
+                if next_i + 1 < count {
+                    _mm_prefetch((*array.add(next_i + 1)).cast(), _MM_HINT_T0);
                 }
+                let next_obj = **array.add(next_i);
+                next_raw = (next_obj.add(0xc98) as *const *const u8).read();
                 if !next_raw.is_null() {
                     _mm_prefetch(next_raw.add(8).cast(), _MM_HINT_T0);
-                    _mm_prefetch(next_raw.add(72).cast(), _MM_HINT_T0);
                 }
             }
             let table = cur_raw.add(8);
@@ -526,7 +513,7 @@ unsafe extern "C" fn lookup_shader_param_multi_avx2(
                     }
                 }
             }
-            i += 1;
+            i = next_i;
             if i == count {
                 return 0;
             }
@@ -1165,6 +1152,11 @@ unsafe fn lookup_entity_fade_params_write_from(
         // `tbl` (`+0x10`): load it before chasing `entry` so it overlaps the DRAM miss.
         let base2 = *base2_slot;
         let entry = tbl.add((idx as usize) * 24);
+        // 24-byte `entry` records straddle a 64B cache-line boundary 37.5% of the time
+        // between `+0x00` (`r14`/`edi`/`sub_idx`) and `+0x14` (`flags`): prefetch `+0x00`
+        // before reading `+0x14` so both halves fetch in parallel on DRAM misses.
+        #[cfg(target_arch = "x86_64")]
+        std::arch::x86_64::_mm_prefetch(entry.cast(), std::arch::x86_64::_MM_HINT_T0);
         let flags = entry.add(0x14).read();
         if (flags & 1) == 0 {
             out_a.write(0);
@@ -1192,21 +1184,22 @@ unsafe fn lookup_entity_fade_params_write_from(
             return;
         }
         // `rec` is always a 32-byte record (`sub_idx << 5`); compute `a`/`b`/`d`
-        // branchlessly (`cmov`, eliminating `flag2`/`flag8` branches) in 2-word
-        // stages so live registers stay minimal (no extra callee-saved pushes).
+        // via explicit `select_unpredictable` (`cmov`, preventing LLVM from turning
+        // `flag2`/`flag8` into conditional branches).
         let rec = (node.add(0x18) as *const *const u8).read().add(sub_idx << 5);
         let v4 = (rec.add(4) as *const u32).read();
         let v8 = (rec.add(8) as *const u32).read();
         let flag2 = (flags & 2) != 0;
         let flag8 = (flags & 8) != 0;
-        let a = if !flag2 && flag8 { 0x3f80_0000 } else { v4 };
-        let b = if flag2 { v4 } else if flag8 { 0x3f80_0000 } else { v8 };
+        let a = core::hint::select_unpredictable(!flag2 && flag8, 0x3f80_0000u32, v4);
+        let b_non2 = core::hint::select_unpredictable(flag8, 0x3f80_0000u32, v8);
+        let b = core::hint::select_unpredictable(flag2, v4, b_non2);
         out_a.write(a);
         out_b.write(b);
         let c = (rec.add(0x14) as *const u32).read();
         let d_raw = (rec.add(0x1c) as *const u32).read();
         out_c.write(c);
-        out_d.write(if flag2 { 0 } else { d_raw });
+        out_d.write(core::hint::select_unpredictable(flag2, 0u32, d_raw));
         let e = (rec.add(0x0c) as *const u32).read();
         let f = (rec.add(0x10) as *const u32).read();
         out_e.write(e);
