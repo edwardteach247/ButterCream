@@ -308,6 +308,16 @@ fn view_format(format: DXGI_FORMAT, srgb: bool) -> DXGI_FORMAT {
     }
 }
 
+/// Validates that a G-buffer input texture is a plain non-MSAA 2D texture at
+/// least as large as `size` with a non-unknown format before creating an SRV.
+fn valid_input_desc(d: &D3D12_RESOURCE_DESC, size: [u32; 2]) -> bool {
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.SampleDesc.Count == 1
+        && d.Format != DXGI_FORMAT_UNKNOWN
+        && d.Width >= u64::from(size[0])
+        && d.Height >= size[1]
+}
+
 /// Records the decode of `inputs` (host textures of the albedo, normals and
 /// specular targets, in a state a compute shader reads) into `list` for a
 /// `size` scene. Leaves the list's heaps, root signature and pipeline
@@ -319,6 +329,9 @@ pub(crate) fn record(
     albedo_srgb: bool,
     size: [u32; 2],
 ) -> Result<Arc<Outputs>, &'static str> {
+    if size[0] == 0 || size[1] == 0 {
+        return Err("zero guide decode size");
+    }
     let pass = pass().ok_or("the guide decode pass is not made (yet)")?;
     let host = crate::host::host().ok_or("no host device")?;
     let device = &host.device;
@@ -345,6 +358,20 @@ pub(crate) fn record(
         albedo_srgb,
     };
     let (mut heap, views_fit) = GuideHeap::take(device, &key)?;
+    let input_formats = if !views_fit {
+        let mut fmts = [DXGI_FORMAT_UNKNOWN; 3];
+        for (i, input) in inputs.iter().enumerate() {
+            // SAFETY: live D3D12 texture resource.
+            let d = unsafe { input.GetDesc() };
+            if !valid_input_desc(&d, size) {
+                return Err("a G-buffer target is not a valid 2D guide texture");
+            }
+            fmts[i] = view_format(d.Format, i == 0 && albedo_srgb);
+        }
+        Some(fmts)
+    } else {
+        None
+    };
     let words = size;
     let outs = [
         &outputs.albedo,
@@ -356,7 +383,7 @@ pub(crate) fn record(
     // only after command-list retirement (`list.hold(Box::new(heap))`); the
     // outputs go from READ to unordered access and back around the dispatch.
     unsafe {
-        if !views_fit {
+        if let Some(fmts) = input_formats {
             let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
                 as usize;
             let cpu = heap.heap.GetCPUDescriptorHandleForHeapStart();
@@ -365,7 +392,7 @@ pub(crate) fn record(
             };
             for (i, input) in inputs.iter().enumerate() {
                 let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: view_format(input.GetDesc().Format, i == 0 && albedo_srgb),
+                    Format: fmts[i],
                     ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
                     Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                     Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
@@ -521,5 +548,22 @@ mod tests {
             view_format(DXGI_FORMAT_R8G8B8A8_UNORM, true),
             DXGI_FORMAT_R8G8B8A8_UNORM
         );
+        let mut d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 640,
+            Height: 368,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        assert!(valid_input_desc(&d, [640, 368]));
+        assert!(!valid_input_desc(&d, [641, 368]));
+        d.SampleDesc.Count = 4;
+        assert!(!valid_input_desc(&d, [640, 368]));
+        d.SampleDesc.Count = 1;
+        d.Format = DXGI_FORMAT_UNKNOWN;
+        assert!(!valid_input_desc(&d, [640, 368]));
     }
 }

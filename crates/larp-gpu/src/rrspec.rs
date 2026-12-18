@@ -269,6 +269,13 @@ static HEAP_LIST: Mutex<Heaps> = Mutex::new(Heaps(Vec::new()));
 static NEXT_HEAP: AtomicUsize = AtomicUsize::new(0);
 static LAST_WHY: Mutex<Option<&'static str>> = Mutex::new(Some(""));
 
+/// Clears cached hit-distance detections and output texture on upscaler context reset.
+pub(crate) fn reset() {
+    *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = [None; TRACES.len()];
+    let old_out = OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(old_out);
+}
+
 pub(crate) fn record(list: &crate::host::HostList, gbuffer: [u32; 2], render: [u32; 2]) -> Option<Arc<Output>> {
     let made = make_on(list, gbuffer, render);
     let why = made.as_ref().err().copied();
@@ -284,6 +291,9 @@ pub(crate) fn record(list: &crate::host::HostList, gbuffer: [u32; 2], render: [u
 }
 
 fn make_on(list: &crate::host::HostList, gbuffer: [u32; 2], render: [u32; 2]) -> Result<Arc<Output>, &'static str> {
+    if render[0] == 0 || render[1] == 0 || gbuffer[0] == 0 || gbuffer[1] == 0 {
+        return Err("zero hit distance size");
+    }
     let pass = pass().ok_or("the hit distance pass is not made (yet)")?;
     let host = crate::host::host().ok_or("no host device")?;
     let device = &host.device;
@@ -297,7 +307,7 @@ fn make_on(list: &crate::host::HostList, gbuffer: [u32; 2], render: [u32; 2]) ->
     let input = crate::dlss::input_resource(list, found as This).ok_or("the hit distance texture has no host copy")?;
     // SAFETY: live texture resource.
     let d = unsafe { input.GetDesc() };
-    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count > 1 {
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count > 1 || d.Width == 0 || d.Height == 0 {
         return Err("the hit distance texture is not a plain 2D texture");
     }
     let format = view_format(d.Format).ok_or("the hit distance texture's format is not a float one")?;
@@ -402,5 +412,11 @@ mod tests {
         assert_eq!(view_format(DXGI_FORMAT_R32_TYPELESS), Some(DXGI_FORMAT_R32_FLOAT));
         assert_eq!(view_format(DXGI_FORMAT_R32_UINT), None);
         assert!(source().contains("65504.0"));
+        {
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            seen[0] = Some((0xDEAD, 42));
+        }
+        reset();
+        assert!(SEEN.lock().unwrap_or_else(|e| e.into_inner()).iter().all(Option::is_none));
     }
 }
