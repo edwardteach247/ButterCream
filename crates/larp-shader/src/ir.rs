@@ -2696,6 +2696,17 @@ fn effects(
     if vector {
         push_mask(EXEC, &mut push_read);
     }
+    // Deduplicate destination registers preserving first-occurrence order (e.g. `v_swap_b32 vN, vN`
+    // or overlapping `v_swaprel_b32` ranges) so SSA rename assigns one value per written register.
+    let mut seen_w: RegSet = [0; REGS.div_ceil(64)];
+    w.retain(|&(reg, _)| {
+        if contains(&seen_w, reg) {
+            false
+        } else {
+            insert(&mut seen_w, reg);
+            true
+        }
+    });
     if written_vgprs_as_reads {
         for &(reg, _) in &w {
             if matches!(reg, Reg::V(_)) {

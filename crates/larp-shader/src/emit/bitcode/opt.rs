@@ -8749,6 +8749,16 @@ impl Module {
                             }
                         }
                         if let (true, Some(v)) = (same, one) {
+                            // Keep one-value join folding within matching heap-index kinds
+                            // (`56-mothercore` `e8e74ad`, prevents `amdxc64` crash).
+                            if kinds_apart(&index_kinds, p, v) {
+                                continue;
+                            }
+                            if let V::Inst(i) = v
+                                && let Some(dst) = index_kinds.get_mut(i as usize)
+                            {
+                                *dst |= index_kinds[p as usize];
+                            }
                             repl[p as usize] = Some(v);
                             again = true;
                             changed = true;
