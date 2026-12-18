@@ -1479,9 +1479,24 @@ impl ViewPageFree {
     }
 }
 
+/// 64-byte-aligned `Option<View>` (`128 B = 2` exact cache lines) stored in
+/// [`ViewPage::Made::views`] so `view_at` / `View::clone` never straddles a
+/// third 64-byte cache line (unlike the old 136-byte AoS `(Option<View>, u32)`).
+#[repr(C, align(64))]
+struct AlignedView(Option<View>);
+
+const _: () = {
+    assert!(std::mem::size_of::<AlignedView>() == 128);
+    assert!(std::mem::align_of::<AlignedView>() == 64);
+};
+
 enum ViewPage {
     Made {
-        slots: Box<[(Option<View>, u32)]>,
+        views: Box<[AlignedView]>,
+        /// Separate 4-byte generation array (`((), u32)`) keeps `ViewList::generation`
+        /// and `keptsweep`'s `iter().map(|&(_, g)| g)` scan 34× denser while saving
+        /// 16 KiB per page over the old 136-byte padded AoS slots.
+        gens: Box<[((), u32)]>,
         free: Box<ViewPageFree>,
         /// Live entries currently holding `Some(View)`.
         live: u32,
@@ -1497,9 +1512,9 @@ enum ViewPage {
         /// collapse so a wrapped slot cannot alias an older generation.
         wrapped: bool,
     },
-    /// Backing storage released; carries `(None, top)` so `ViewListIter` yields
-    /// `&(Option<View>, u32)` with the elevated generation for `keptsweep`.
-    Given((Option<View>, u32)),
+    /// Backing storage released; carries `((), top)` so `ViewListIter` yields
+    /// `&((), u32)` with the elevated generation for `keptsweep`.
+    Given(((), u32)),
 }
 
 struct ViewListIter<'a> {
@@ -1509,7 +1524,7 @@ struct ViewListIter<'a> {
 }
 
 impl<'a> Iterator for ViewListIter<'a> {
-    type Item = &'a (Option<View>, u32);
+    type Item = &'a ((), u32);
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
@@ -1519,7 +1534,7 @@ impl<'a> Iterator for ViewListIter<'a> {
         let i = self.index;
         self.index = i + 1;
         match &self.pages[i / VIEW_PAGE] {
-            ViewPage::Made { slots, .. } => Some(&slots[i % VIEW_PAGE]),
+            ViewPage::Made { gens, .. } => Some(&gens[i % VIEW_PAGE]),
             ViewPage::Given(empty) => Some(empty),
         }
     }
@@ -1633,9 +1648,10 @@ impl ViewList {
             return None;
         }
         match self.pages.get(i as usize / VIEW_PAGE)? {
-            ViewPage::Made { slots, .. } => {
-                let (view, gen_val) = &slots[i as usize % VIEW_PAGE];
-                Some((view.as_ref()?, *gen_val))
+            ViewPage::Made { views, gens, .. } => {
+                let k = i as usize % VIEW_PAGE;
+                let view = views[k].0.as_ref()?;
+                Some((view, gens[k].1))
             }
             ViewPage::Given(_) => None,
         }
@@ -1647,18 +1663,20 @@ impl ViewList {
             return None;
         }
         match self.pages.get(i as usize / VIEW_PAGE)? {
-            ViewPage::Made { slots, .. } => Some(slots[i as usize % VIEW_PAGE].1),
+            ViewPage::Made { gens, .. } => Some(gens[i as usize % VIEW_PAGE].1),
             ViewPage::Given((_, start)) => Some(*start),
         }
     }
 
     fn make_page(start: u32, free: Box<ViewPageFree>) -> ViewPage {
-        let slots = (0..VIEW_PAGE)
-            .map(|_| (None, start))
+        let views = (0..VIEW_PAGE)
+            .map(|_| AlignedView(None))
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        let gens = vec![((), start); VIEW_PAGE].into_boxed_slice();
         ViewPage::Made {
-            slots,
+            views,
+            gens,
             free,
             live: 0,
             held_placed: 0,
@@ -1707,27 +1725,27 @@ impl ViewList {
                 i
             }
         };
-        let ViewPage::Made { slots, live, .. } = &mut self.pages[i as usize / VIEW_PAGE] else {
+        let ViewPage::Made { views, gens, live, .. } = &mut self.pages[i as usize / VIEW_PAGE] else {
             unreachable!("target page is made");
         };
-        let slot = &mut slots[i as usize % VIEW_PAGE];
-        debug_assert!(slot.0.is_none(), "view entry {i} allocated twice");
-        slot.0 = Some(view);
+        let k = i as usize % VIEW_PAGE;
+        debug_assert!(views[k].0.is_none(), "view entry {i} allocated twice");
+        views[k].0 = Some(view);
         *live += 1;
-        (i, slot.1)
+        (i, gens[k].1)
     }
 
     fn reuse_held(&mut self, i: u32, view: View) -> (u32, u32) {
-        let ViewPage::Made { slots, live, held_placed, .. } = &mut self.pages[i as usize / VIEW_PAGE] else {
+        let ViewPage::Made { views, gens, live, held_placed, .. } = &mut self.pages[i as usize / VIEW_PAGE] else {
             unreachable!("page with held_placed entry cannot be given back");
         };
-        let slot = &mut slots[i as usize % VIEW_PAGE];
-        debug_assert!(slot.0.is_none(), "held view entry {i} allocated twice");
+        let k = i as usize % VIEW_PAGE;
+        debug_assert!(views[k].0.is_none(), "held view entry {i} allocated twice");
         debug_assert!(*held_placed > 0, "held_placed underflow");
-        slot.0 = Some(view);
+        views[k].0 = Some(view);
         *live += 1;
         *held_placed -= 1;
-        (i, slot.1)
+        (i, gens[k].1)
     }
 
     /// Frees entry `i` into the lowest-first free bitmap, returning `true` if
@@ -1737,19 +1755,18 @@ impl ViewList {
             return false;
         }
         let p = i as usize / VIEW_PAGE;
-        let Some(ViewPage::Made { slots, free, live, held_placed, top, held, wrapped }) =
+        let Some(ViewPage::Made { views, gens, free, live, held_placed, top, held, wrapped }) =
             self.pages.get_mut(p)
         else {
             return false;
         };
         let k = i as usize % VIEW_PAGE;
-        let slot = &mut slots[k];
-        if slot.0.take().is_none() {
+        if views[k].0.take().is_none() {
             return false;
         }
-        let prev = slot.1;
+        let prev = gens[k].1;
         let next = next_view_generation(prev);
-        slot.1 = next;
+        gens[k].1 = next;
         if next <= prev {
             *wrapped = true;
         } else {
@@ -1786,18 +1803,18 @@ impl ViewList {
             return;
         }
         let p = i as usize / VIEW_PAGE;
-        let Some(ViewPage::Made { slots, live, held_placed, top, wrapped, .. }) =
+        let Some(ViewPage::Made { views, gens, live, held_placed, top, wrapped, .. }) =
             self.pages.get_mut(p)
         else {
             return;
         };
-        let slot = &mut slots[i as usize % VIEW_PAGE];
-        if slot.0.take().is_none() {
+        let k = i as usize % VIEW_PAGE;
+        if views[k].0.take().is_none() {
             return;
         }
-        let prev = slot.1;
+        let prev = gens[k].1;
         let next = next_view_generation(prev);
-        slot.1 = next;
+        gens[k].1 = next;
         if next <= prev {
             *wrapped = true;
         } else {
@@ -1812,7 +1829,7 @@ impl ViewList {
             *held = false;
             if *live == 0 && *held_placed == 0 && !*wrapped {
                 let start = *top;
-                self.pages[p] = ViewPage::Given((None, start));
+                self.pages[p] = ViewPage::Given(((), start));
                 return true;
             }
         }
@@ -1823,10 +1840,10 @@ impl ViewList {
     fn count_kinds(&self) -> (u64, u64) {
         let (mut constants, mut placed) = (0u64, 0u64);
         for page in &self.pages {
-            if let ViewPage::Made { slots, live, .. } = page
+            if let ViewPage::Made { views, live, .. } = page
                 && *live > 0
             {
-                for (view, _) in slots.iter() {
+                for AlignedView(view) in views.iter() {
                     match view {
                         Some(View::Constant(..)) => constants += 1,
                         Some(View::Placed(..)) => placed += 1,
@@ -1840,7 +1857,8 @@ impl ViewList {
 
     #[cfg(any(feature = "diagnostics", test))]
     fn bytes(&self) -> u64 {
-        let page_bytes = (VIEW_PAGE * size_of::<(Option<View>, u32)>() + size_of::<ViewPageFree>()) as u64;
+        let page_bytes =
+            (VIEW_PAGE * (size_of::<AlignedView>() + size_of::<((), u32)>()) + size_of::<ViewPageFree>()) as u64;
         self.pages_held() as u64 * page_bytes
             + (self.pages.capacity() * size_of::<ViewPage>()) as u64
             + (self.with_free.capacity() * size_of::<u64>()) as u64
@@ -1929,16 +1947,27 @@ const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 /// [`normalize_placed_desc`]).
 type Shape = (bool, [u32; 14], [u32; 10]);
 
+/// 64-byte-aligned `OnceLock<Shape>` (`128 B = 2` exact cache lines) stored in
+/// [`SHAPE_PAGES`] so `placed_of` / `shape_at` copies never straddle a third
+/// 64-byte cache line (unlike the old 104-byte stride).
+#[repr(C, align(64))]
+struct AlignedShape(std::sync::OnceLock<Shape>);
+
+const _: () = {
+    assert!(std::mem::size_of::<AlignedShape>() == 128);
+    assert!(std::mem::align_of::<AlignedShape>() == 64);
+};
+
 /// The shapes by number, in pages made as the numbers reach them. A shape
 /// is written once, under [`VIEWS`]' lock, before any record names its
 /// number, and stays: a record's shape is read with no lock ([`shape_at`]).
-static SHAPE_PAGES: [std::sync::OnceLock<Box<[std::sync::OnceLock<Shape>]>>; SHAPES / SHAPE_PAGE] =
+static SHAPE_PAGES: [std::sync::OnceLock<Box<[AlignedShape]>>; SHAPES / SHAPE_PAGE] =
     [const { std::sync::OnceLock::new() }; SHAPES / SHAPE_PAGE];
 const SHAPE_PAGE: usize = 1 << 10;
 
 /// The shape numbered `n`.
 fn shape_at(n: usize) -> Option<&'static Shape> {
-    SHAPE_PAGES.get(n / SHAPE_PAGE)?.get()?.get(n % SHAPE_PAGE)?.get()
+    SHAPE_PAGES.get(n / SHAPE_PAGE)?.get()?.get(n % SHAPE_PAGE)?.0.get()
 }
 
 /// The shapes' numbers by their words' hash ([`shape_hash`]), read with no
@@ -1957,6 +1986,18 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
 #[repr(C, align(32))]
 #[derive(Clone, Copy)]
 struct AlignedShapeWords([u32; 24]);
+
+/// 32-byte-aligned 12-lane (`96 B = 3 × 32 B`) shape buffer for
+/// [`create_placed_srv`] so stack spills and AVX2 comparisons against
+/// [`HotShapeSlot::words`] never straddle a 64-byte cache line.
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+struct AlignedShapeLanes([u64; 12]);
+
+const _: () = {
+    assert!(std::mem::size_of::<AlignedShapeLanes>() == 96);
+    assert!(std::mem::align_of::<AlignedShapeLanes>() == 32);
+};
 
 impl AlignedShapeWords {
     #[cfg(test)]
@@ -2258,25 +2299,36 @@ fn hot_shapes_ptr() -> *mut HotShapeSlot {
 }
 
 #[inline(always)]
-fn hot_shape_lookup_u64s(h: u64, unordered: bool, lanes: &[u64; 12]) -> Option<u32> {
+fn hot_shape_lookup_u64s(h: u64, unordered: bool, lanes: &AlignedShapeLanes) -> Option<u32> {
     // SAFETY: leaf TLS access, no re-entrancy; index is masked to `0..HOT_SHAPES_LEN`.
     let slot = unsafe { &*hot_shapes_ptr().add((h as usize) & (HOT_SHAPES_LEN - 1)) };
     if slot.stored != 0 && slot.hash == h && slot.unordered == unordered {
-        let sp = slot.words.0.as_ptr().cast::<u64>();
-        // SAFETY: `HotShapeSlot::words` is 32-byte aligned and 96 bytes = 12 `u64`s.
-        let eq = unsafe {
-            *sp == lanes[0]
-                && *sp.add(1) == lanes[1]
-                && *sp.add(2) == lanes[2]
-                && *sp.add(3) == lanes[3]
-                && *sp.add(4) == lanes[4]
-                && *sp.add(5) == lanes[5]
-                && *sp.add(6) == lanes[6]
-                && *sp.add(7) == lanes[7]
-                && *sp.add(8) == lanes[8]
-                && *sp.add(9) == lanes[9]
-                && *sp.add(10) == lanes[10]
-                && *sp.add(11) == lanes[11]
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_endian = "little"))]
+        let eq = {
+            use core::arch::x86_64::*;
+            // SAFETY: both `slot.words.0` (offset 32 in 64B-aligned `HotShapeSlot`) and
+            // `lanes.0` (`AlignedShapeLanes`) are 32-byte aligned and 96 bytes (3 × 32B).
+            unsafe {
+                let ap = slot.words.0.as_ptr().cast::<__m256i>();
+                let bp = lanes.0.as_ptr().cast::<__m256i>();
+                let x0 = _mm256_xor_si256(_mm256_load_si256(ap), _mm256_load_si256(bp));
+                let x1 = _mm256_xor_si256(_mm256_load_si256(ap.add(1)), _mm256_load_si256(bp.add(1)));
+                let x2 = _mm256_xor_si256(_mm256_load_si256(ap.add(2)), _mm256_load_si256(bp.add(2)));
+                let any = _mm256_or_si256(_mm256_or_si256(x0, x1), x2);
+                _mm256_testz_si256(any, any) != 0
+            }
+        };
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_endian = "little")))]
+        let eq = {
+            let sp = slot.words.0.as_ptr().cast::<u64>();
+            let l = &lanes.0;
+            // SAFETY: `HotShapeSlot::words` is 32-byte aligned and 96 bytes = 12 `u64`s.
+            unsafe {
+                let d0 = (*sp ^ l[0]) | (*sp.add(1) ^ l[1]) | (*sp.add(2) ^ l[2]) | (*sp.add(3) ^ l[3]);
+                let d1 = (*sp.add(4) ^ l[4]) | (*sp.add(5) ^ l[5]) | (*sp.add(6) ^ l[6]) | (*sp.add(7) ^ l[7]);
+                let d2 = (*sp.add(8) ^ l[8]) | (*sp.add(9) ^ l[9]) | (*sp.add(10) ^ l[10]) | (*sp.add(11) ^ l[11]);
+                (d0 | d1 | d2) == 0
+            }
         };
         if eq {
             return Some(slot.stored - 1);
@@ -2725,8 +2777,9 @@ impl Views {
             return None;
         }
         let at = self.shapes;
-        let page = SHAPE_PAGES[at / SHAPE_PAGE].get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
-        let _ = page[at % SHAPE_PAGE].set(shape);
+        let page = SHAPE_PAGES[at / SHAPE_PAGE]
+            .get_or_init(|| (0..SHAPE_PAGE).map(|_| AlignedShape(std::sync::OnceLock::new())).collect());
+        let _ = page[at % SHAPE_PAGE].0.set(shape);
         self.shapes += 1;
         SHAPE_INDEX[place].store(shape_tag(h) | (at as u32 + 1), std::sync::atomic::Ordering::Release);
         bound::shapes_reached(self.shapes);
@@ -4061,13 +4114,13 @@ fn create_placed_srv_buffer_non_dim1(
 /// avoiding 32B `vmovdqu` cache-line splits on 8B-aligned guest stack structs
 /// and mixed-width store-to-load forwarding stalls through `AlignedShapeWords`.
 #[inline(always)]
-unsafe fn load_placed_buffer_srv_lanes(rp: *const u32, dp: *const u32) -> ([u64; 12], u64) {
+unsafe fn load_placed_buffer_srv_lanes(rp: *const u32, dp: *const u32) -> (AlignedShapeLanes, u64) {
     // SAFETY: caller verified `rp` points to 14 `u32`s (`rp[0] == 1`) and
     // `dp` points to 16 `u32`s (`dp[1] == 1`). Words `dp[12..16]` are unused.
     unsafe {
         #[cfg(target_endian = "little")]
         {
-            let lanes = [
+            let lanes = AlignedShapeLanes([
                 1u64,
                 rp.add(2).cast::<u64>().read_unaligned(),
                 rp.add(4).cast::<u64>().read_unaligned(),
@@ -4080,14 +4133,14 @@ unsafe fn load_placed_buffer_srv_lanes(rp: *const u32, dp: *const u32) -> ([u64;
                 dp.add(4).cast::<u64>().read_unaligned(),
                 dp.add(6).cast::<u64>().read_unaligned(),
                 u64::from(dp.add(8).read_unaligned()),
-            ];
+            ]);
             let address = dp.add(10).cast::<u64>().read_unaligned();
             (lanes, address)
         }
         #[cfg(not(target_endian = "little"))]
         {
             let pack = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
-            let lanes = [
+            let lanes = AlignedShapeLanes([
                 1u64,
                 pack(rp.add(2).read_unaligned(), rp.add(3).read_unaligned()),
                 pack(rp.add(4).read_unaligned(), rp.add(5).read_unaligned()),
@@ -4100,7 +4153,7 @@ unsafe fn load_placed_buffer_srv_lanes(rp: *const u32, dp: *const u32) -> ([u64;
                 pack(dp.add(4).read_unaligned(), dp.add(5).read_unaligned()),
                 pack(dp.add(6).read_unaligned(), dp.add(7).read_unaligned()),
                 u64::from(dp.add(8).read_unaligned()),
-            ];
+            ]);
             let address = pack(dp.add(10).read_unaligned(), dp.add(11).read_unaligned());
             (lanes, address)
         }
@@ -4165,7 +4218,7 @@ pub(crate) extern "system" fn create_placed_srv(
         }
         // SAFETY: `r0 == 1` and `dp[1] == 1`.
         let (lanes, address) = unsafe { load_placed_buffer_srv_lanes(rp, dp) };
-        let h = shape_hash_u64s(false, &lanes);
+        let h = shape_hash_u64s(false, &lanes.0);
         let [i, generation] = if address >> PLACED_ADDRESS_BITS == 0
             && let Some(n) = hot_shape_lookup_u64s(h, false, &lanes)
         {
@@ -4176,11 +4229,11 @@ pub(crate) extern "system" fn create_placed_srv(
             }
             placed_words(n, address)
         } else {
-            words_for_placed_buffer_srv_miss_lanes(&lanes, h, address)
+            words_for_placed_buffer_srv_miss_lanes(&lanes.0, h, address)
         };
-        let (carried, precomputed_stride) = stage::carry_placed_buffer_srv_lanes(&lanes, address, i, generation);
+        let (carried, precomputed_stride) = stage::carry_placed_buffer_srv_lanes(&lanes.0, address, i, generation);
         if let Some((heap, index)) = shader_slot(handle) {
-            finish_placed_srv_shader_slot(heap, index, handle, i, generation, &lanes, address, carried, precomputed_stride);
+            finish_placed_srv_shader_slot(heap, index, handle, i, generation, &lanes.0, address, carried, precomputed_stride);
         } else {
             write_words_unstriped(handle, i, generation, Some(carried));
         }
@@ -4899,7 +4952,7 @@ mod null_view_tests {
         // SAFETY: `buf_res` has 14 `u32`s (`buf_res[0] == 1`) and `desc` has 16 (`desc[1] == 1`).
         let (lanes, addr) = unsafe { load_placed_buffer_srv_lanes(buf_res.as_ptr(), desc.as_ptr()) };
         assert_eq!(addr, 0x0000_0001_DEAD_BEEF);
-        let expected = AlignedShapeWords::from_u64s(lanes);
+        let expected = AlignedShapeWords::from_u64s(lanes.0);
         let mut norm_res = buf_res;
         norm_res[1] = 0;
         norm_res[13] = 0;
@@ -4909,11 +4962,11 @@ mod null_view_tests {
         norm_rest[9] = 0;
         assert_eq!(expected.0, AlignedShapeWords::from_parts(&norm_res, &norm_rest).0);
         let bh = shape_hash(&(false, norm_res, norm_rest));
-        assert_eq!(shape_hash_u64s(false, &lanes), bh);
+        assert_eq!(shape_hash_u64s(false, &lanes.0), bh);
         hot_shape_put(bh, &(false, norm_res, norm_rest), 77);
         assert_eq!(hot_shape_lookup_u64s(bh, false, &lanes), Some(77));
         assert_eq!(hot_shape_lookup_u64s(bh, true, &lanes), None);
-        assert_eq!(lanes_to_words24(&lanes), expected.0);
+        assert_eq!(lanes_to_words24(&lanes.0), expected.0);
     }
 
     #[test]
@@ -5047,12 +5100,39 @@ mod null_view_tests {
         // Generation wrap-around pins the page instead of collapsing to `Given`.
         let mut wrap_list = ViewList::with_policy(true, 0, 0);
         let (w, _) = wrap_list.add(mk(10));
-        if let ViewPage::Made { slots, top, .. } = &mut wrap_list.pages[0] {
-            slots[w as usize].1 = GENERATIONS;
+        if let ViewPage::Made { gens, top, .. } = &mut wrap_list.pages[0] {
+            gens[w as usize].1 = GENERATIONS;
             *top = GENERATIONS;
         }
         assert!(!wrap_list.remove(w));
         assert_eq!(wrap_list.pages_held(), 1);
+    }
+
+    #[test]
+    fn aligned_shape_lanes_hot_lookup_detects_single_bit_diffs() {
+        let mut raw_res = [0u32; 14];
+        raw_res[0] = 1;
+        raw_res[4] = 4096;
+        let mut raw_desc = [0u32; 16];
+        raw_desc[0] = 41;
+        raw_desc[1] = 1;
+        raw_desc[2] = 5768;
+        raw_desc[6] = 1024;
+        raw_desc[8] = 1;
+        raw_desc[10] = 0x1000;
+        let (lanes, addr) = unsafe { load_placed_buffer_srv_lanes(raw_res.as_ptr(), raw_desc.as_ptr()) };
+        assert_eq!(addr, 0x1000);
+        let h = shape_hash_u64s(false, &lanes.0);
+        let shape = AlignedShapeWords::from_u64s(lanes.0).to_shape(false);
+        assert_eq!(h, shape_hash(&shape));
+        hot_shape_put(h, &shape, 777);
+        assert_eq!(hot_shape_lookup_u64s(h, false, &lanes), Some(777));
+        assert_eq!(hot_shape_lookup_u64s(h, true, &lanes), None);
+        for lane in 0..12 {
+            let mut flipped = lanes;
+            flipped.0[lane] ^= 1u64 << 17;
+            assert_eq!(hot_shape_lookup_u64s(h, false, &flipped), None, "lane {lane} mismatch must miss");
+        }
     }
 
     #[test]
