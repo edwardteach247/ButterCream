@@ -521,6 +521,16 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_COMMITTED_GUARD",
     "LARP_PLACED_UNMAP_EVICT",
     "LARP_PHONE_SCREEN",
+    // W11-1B-1 runtime-only host/allocator/submission switches (zero shader/PSO impact).
+    "LARP_COMMAND_MEMORY",
+    "LARP_BIND_SPARE_TRIM",
+    "LARP_CARD_WAIT_BOUND_S",
+    "LARP_SEND_AS_PREPARED",
+    "LARP_SEND_AS_PREPARED_PARTS",
+    "LARP_SENDPREP_PARTS",
+    // Raw `LARP_HOST_NATIVE16` is mirrored via resolved `native_f16()` in
+    // `translation_settings_for` (matching `shader_cache::host_profile_hash`).
+    "LARP_HOST_NATIVE16",
 ];
 
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[
@@ -999,7 +1009,15 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
     hash.update(&[u8::from(larp_shader::emit::host_amd())]);
     hash.update(&[u8::from(larp_shader::emit::host_rdna2())]);
+    if larp_shader::emit::host_amd() || larp_shader::emit::amd::on() {
+        hash.update(b"amd_policy=");
+        hash.update(&[larp_shader::emit::amd::host() as u8]);
+        hash.update(larp_shader::emit::amd::source().as_bytes());
+    }
     hash.update(&[u8::from(larp_shader::emit::host_native_16bit())]);
+    if larp_shader::emit::native_f16() {
+        hash.update(b"native_f16");
+    }
     hash.update(&[u8::from(larp_shader::emit::dxc_opt_active())]);
     if larp_shader::emit::dxc_opt_active()
         && let Some(fp) = larp_shader::emit::dxc_opt_fingerprint()
@@ -1047,6 +1065,9 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {
+        if *name == "LARP_HOST_NATIVE16" {
+            continue;
+        }
         hash.update(&(name.len() as u64).to_le_bytes());
         hash.update(name.as_bytes());
         match std::env::var_os(name) {
@@ -1279,6 +1300,13 @@ mod tests {
             "LARP_COMMITTED_GUARD",
             "LARP_PLACED_UNMAP_EVICT",
             "LARP_PHONE_SCREEN",
+            "LARP_COMMAND_MEMORY",
+            "LARP_BIND_SPARE_TRIM",
+            "LARP_CARD_WAIT_BOUND_S",
+            "LARP_SEND_AS_PREPARED",
+            "LARP_SEND_AS_PREPARED_PARTS",
+            "LARP_SENDPREP_PARTS",
+            "LARP_HOST_NATIVE16",
             "LARP_FG_VBLANK_PACE",
             "LARP_HDR_WHITE_CLIP",
             "LARP_HDR_DITHER",

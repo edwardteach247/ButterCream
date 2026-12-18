@@ -3591,6 +3591,7 @@ pub(super) fn finish_offline_writes() -> Result<(), &'static str> {
     if let Some(pack) = store().and_then(|s| s.pack.as_ref()) {
         pack.flush_index();
     }
+    crate::shader_cache::flush();
     if COUNTS.queue.load(Relaxed) != 0
         || WRITER_SKIPPED.load(Relaxed) != 0
         || COUNTS.write_failed.load(Relaxed) != 0

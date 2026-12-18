@@ -453,6 +453,7 @@ fn on_frame_end_active(now_unix_ms: u64, world_frames: u64) {
                 // R2-4 P0 #1: seal active ID3D12PipelineLibrary1 shard + drain blob writer
                 // and restore auto-toggled Windows HDR before `ExitProcess` skips normal shutdown.
                 crate::pipeline::blobs::end();
+                crate::shader_cache::flush();
                 crate::hdrauto::restore();
                 std::process::exit(0);
             });

@@ -129,7 +129,10 @@ pub fn run(
         &pipelines_dir,
         OWN_EXE.get().map(std::path::PathBuf::as_path),
     );
-    larp_hle::modules::d3d12x::set_dred_mark_folder(pipelines_dir.clone());
+    // GH #13: keep `dred-next-start` under the Safe-Mode-invariant `cache\pipelines`
+    // root so a TDR arm from Safe Mode (`cache\safe-pipelines`) still activates on
+    // the next normal launch (and vice versa).
+    larp_hle::modules::d3d12x::set_dred_mark_folder(cfg.cache_subdir("pipelines")?);
     // Set `pipelines` BEFORE `use_shader_cache` so `OnceLock` honors `LARP_PIPELINE_CACHE_DIR`.
     larp_hle::modules::d3d12x::use_pipeline_cache(pipelines_dir);
     larp_hle::modules::d3d12x::use_shader_cache(shaders_dir);

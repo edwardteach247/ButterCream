@@ -2398,6 +2398,7 @@ pub use make::on_warm_hold_ended;
 pub fn save_pipeline_cache() {
     EXITING.store(true, Ordering::Release);
     blobs::end();
+    crate::shader_cache::flush();
     blobs::save_created();
 }
 
