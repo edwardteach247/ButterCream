@@ -8,11 +8,15 @@
 //! Fast path: calls the original initializer untouched and returns immediately
 //! on non-zero return (zero overhead on working setups).
 //!
-//! Ported from `DropItLikeItsHot` / `larpcity/larp` v1.2.6-rc.1 (GPL-3.0-or-later).
+//! Ported from `DropItLikeItsHot` / `larpcity/larp` v1.2.6-rc.1 (GPL-3.0-or-later);
+//! empty-manager re-entry guard, single-flight pass lock, and 2 s recovery
+//! backoff adapted from `skuza-oss/vodka` `7fc23cf` (GPL-3.0-or-later).
 
 use std::cmp::Reverse;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 pub type SpatialInitFn =
     unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, *const c_void) -> u32;
@@ -113,6 +117,121 @@ where
     ret
 }
 
+/// The title's audio manager counts of spatial streams and audio rings (`1.0.2.1`).
+const STREAM_COUNT: usize = 0x4FC;
+const RING_COUNT: usize = 0x52C;
+
+fn logged_flag(raw: u32) -> u8 {
+    raw as u8
+}
+
+/// The manager's stream and ring counts, or `None` for a null manager.
+///
+/// # Safety
+/// A non-null `this` is the title's audio manager (readable through
+/// `RING_COUNT + 4`), as passed to the spatial initializer.
+unsafe fn manager_counts(this: *const c_void) -> Option<(u32, u32)> {
+    if this.is_null() {
+        return None;
+    }
+    let at = |offset: usize| {
+        // SAFETY: inside the manager, per the caller; read unaligned so no
+        // alignment is assumed of `this`.
+        unsafe { this.cast::<u8>().add(offset).cast::<u32>().read_unaligned() }
+    };
+    Some((at(STREAM_COUNT), at(RING_COUNT)))
+}
+
+/// Whether the initializer may be re-entered on `this`. Every failure exit of
+/// the title's initializer zeroes both counts after cleanup; re-entering with
+/// streams or rings still live triggers repeated ring teardown (`0xC0000374`).
+///
+/// # Safety
+/// As [`manager_counts`].
+unsafe fn may_reenter(this: *const c_void) -> bool {
+    // SAFETY: forwarded from the caller.
+    match unsafe { manager_counts(this) } {
+        Some((0, 0)) => true,
+        Some((streams, rings)) => {
+            tracing::warn!(
+                streams,
+                rings,
+                "audio: spatial fallback stopped: failed init left audio state behind, not re-entering title"
+            );
+            false
+        }
+        None => {
+            tracing::warn!("audio: spatial fallback stopped: no audio manager");
+            false
+        }
+    }
+}
+
+/// How long the fallback leaves a failing initializer alone after a pass that
+/// recovered nothing.
+const RECOVERY_BACKOFF: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct Backoff {
+    failed_at: Option<Instant>,
+    /// Set while a recovery pass runs so concurrent or re-entrant callers do
+    /// not enumerate endpoints or invoke the title's initializer in parallel.
+    in_progress: bool,
+}
+
+impl Backoff {
+    fn waiting(&self, now: Instant) -> bool {
+        self.failed_at
+            .is_some_and(|at| now.saturating_duration_since(at) < RECOVERY_BACKOFF)
+    }
+}
+
+static BACKOFF: Mutex<Backoff> = Mutex::new(Backoff { failed_at: None, in_progress: false });
+
+/// Clears [`Backoff::in_progress`] when the pass finishes, by return or panic.
+struct PassRunning<'a>(&'a Mutex<Backoff>);
+
+impl Drop for PassRunning<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).in_progress = false;
+    }
+}
+
+/// Runs a recovery `pass` unless one is already running or one that recovered
+/// nothing ended less than [`RECOVERY_BACKOFF`] ago; otherwise returns `failure`.
+fn with_backoff(
+    backoff: &Mutex<Backoff>,
+    clock: impl Fn() -> Instant,
+    failure: u32,
+    pass: impl FnOnce() -> u32,
+) -> u32 {
+    let state = || backoff.lock().unwrap_or_else(PoisonError::into_inner);
+    let running = {
+        let mut state = state();
+        if state.in_progress || state.waiting(clock()) {
+            return failure;
+        }
+        state.in_progress = true;
+        PassRunning(backoff)
+    };
+    let ret = pass();
+    let recovered = ret & 0xFF != 0;
+    state().failed_at = (!recovered).then(&clock);
+    drop(running);
+    if !recovered {
+        tracing::info!(
+            "audio: spatial fallback found no working output; next attempt in {} s",
+            RECOVERY_BACKOFF.as_secs()
+        );
+    }
+    ret
+}
+
+#[cfg(not(windows))]
+unsafe fn endpoint_id(_device: *mut c_void) -> Option<String> {
+    None
+}
+
 unsafe extern "system" fn hook_spatial_init(
     this: *mut c_void,
     device: *mut c_void,
@@ -127,24 +246,37 @@ unsafe extern "system" fn hook_spatial_init(
     // SAFETY: `ORIGINAL` holds the trampoline created by `larp_loader::detour`.
     let orig: SpatialInitFn = unsafe { std::mem::transmute(orig_addr) };
 
+    if logged_flag(device_changed) != 0 {
+        // SAFETY: the title's `IMMDevice*` (or null), live for this call.
+        let id = unsafe { endpoint_id(device) };
+        tracing::info!(
+            endpoint_id = id.as_deref().unwrap_or("<unknown>"),
+            headphones = logged_flag(headphones),
+            "audio: the title is moving its spatial output to a changed playback device"
+        );
+    }
+
     // SAFETY: forwarding the title's exact arguments to the original function.
     let ret = unsafe { orig(this, device, headphones, device_changed, config) };
     if ret & 0xFF != 0 {
+        BACKOFF.lock().unwrap_or_else(PoisonError::into_inner).failed_at = None;
         return ret;
     }
 
     #[cfg(windows)]
     {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // SAFETY: inside the title's audio init call with valid arguments.
-            unsafe { recover_spatial_init(orig, this, device, headphones, device_changed, config) }
-        })) {
-            Ok(recovered) => recovered,
-            Err(_) => {
-                tracing::warn!("audio: panic during spatial audio fallback recovery");
-                0
+        with_backoff(&BACKOFF, Instant::now, ret, || {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: inside the title's audio init call with valid arguments.
+                unsafe { recover_spatial_init(orig, this, device, headphones, device_changed, config) }
+            })) {
+                Ok(recovered) => recovered,
+                Err(_) => {
+                    tracing::warn!("audio: panic during spatial audio fallback recovery");
+                    0
+                }
             }
-        }
+        })
     }
     #[cfg(not(windows))]
     {
@@ -210,7 +342,8 @@ mod win_probe {
 
     use super::{
         CandidateInfo, FORCE_STEREO_ADDR, SpatialInitFn, SpatialStep,
-        headphones_flag_for_form_factor, rank_fallback_candidates, retry_with_force_stereo,
+        headphones_flag_for_form_factor, may_reenter, rank_fallback_candidates,
+        retry_with_force_stereo,
     };
 
     const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
@@ -321,14 +454,31 @@ mod win_probe {
         spatial: SpatialStep,
     }
 
-    unsafe fn probe_device(device: &IMMDevice) -> DeviceProbe {
-        let id = unsafe {
-            device.GetId().ok().map(|pwstr| {
-                let s = pwstr.to_string().unwrap_or_default();
+    unsafe fn device_id(device: &IMMDevice) -> Option<String> {
+        unsafe {
+            device.GetId().ok().and_then(|pwstr| {
+                if pwstr.is_null() {
+                    return None;
+                }
+                let s = pwstr.to_string().ok();
                 CoTaskMemFree(Some(pwstr.0 as *const c_void));
                 s
             })
-        };
+        }
+    }
+
+    pub(super) unsafe fn endpoint_id(device: *mut c_void) -> Option<String> {
+        if device.is_null() {
+            return None;
+        }
+        // SAFETY: per the caller, borrowed for this call so no reference is released.
+        let borrowed: ManuallyDrop<IMMDevice> =
+            ManuallyDrop::new(unsafe { IMMDevice::from_raw(device) });
+        unsafe { device_id(&borrowed) }
+    }
+
+    unsafe fn probe_device(device: &IMMDevice) -> DeviceProbe {
+        let id = unsafe { device_id(device) };
 
         let mut friendly_name = None;
         let mut form_factor = None;
@@ -413,6 +563,10 @@ mod win_probe {
         device_changed: u32,
         config: *const c_void,
     ) -> u32 {
+        // SAFETY (each `may_reenter`): `this` is the title's audio manager.
+        if !unsafe { may_reenter(this) } {
+            return 0;
+        }
         let force_stereo_ptr = FORCE_STEREO_ADDR.load(Ordering::Acquire) as *mut u8;
         let mut failed_id: Option<String> = None;
 
@@ -423,6 +577,9 @@ mod win_probe {
             warn_default_failure(&probe);
 
             if probe.spatial.ready() {
+                if !unsafe { may_reenter(this) } {
+                    return 0;
+                }
                 let ret = unsafe {
                     retry_with_force_stereo(force_stereo_ptr, || {
                         orig(this, device, headphones, device_changed, config)
@@ -490,6 +647,9 @@ mod win_probe {
             let fallback_headphones =
                 headphones_flag_for_form_factor(info.form_factor, headphones);
             let raw = dev.as_raw();
+            if !unsafe { may_reenter(this) } {
+                return 0;
+            }
             let ret = unsafe { orig(this, raw, fallback_headphones, device_changed, config) };
             if ret & 0xFF != 0 {
                 tracing::info!(
@@ -500,6 +660,9 @@ mod win_probe {
                     "audio: recovered spatial audio using fallback endpoint"
                 );
                 return ret;
+            }
+            if !unsafe { may_reenter(this) } {
+                return 0;
             }
             let stereo_ret = unsafe {
                 retry_with_force_stereo(force_stereo_ptr, || {
@@ -523,7 +686,7 @@ mod win_probe {
 }
 
 #[cfg(windows)]
-use win_probe::recover_spatial_init;
+use win_probe::{endpoint_id, recover_spatial_init};
 
 #[cfg(test)]
 mod tests {
@@ -632,5 +795,115 @@ mod tests {
         assert!(step.contains("unavailable"));
         assert!(SpatialStep::PostFormatStage { format_count: 4 }.ready());
         assert!(!SpatialStep::EmptyFormats.ready());
+    }
+
+    static HOOK: Mutex<()> = Mutex::new(());
+
+    #[repr(C, align(16))]
+    struct Manager([u8; 0x540]);
+
+    fn manager(streams: u32, rings: u32) -> Manager {
+        let mut m = Manager([0; 0x540]);
+        m.0[STREAM_COUNT..STREAM_COUNT + 4].copy_from_slice(&streams.to_le_bytes());
+        m.0[RING_COUNT..RING_COUNT + 4].copy_from_slice(&rings.to_le_bytes());
+        m
+    }
+
+    #[test]
+    fn manager_counts_read_both_fields_and_refuse_a_null_manager() {
+        let m = manager(0x0102_0304, 7);
+        unsafe {
+            assert_eq!(manager_counts(m.0.as_ptr().cast()), Some((0x0102_0304, 7)));
+            assert_eq!(manager_counts(std::ptr::null()), None);
+            assert!(may_reenter(manager(0, 0).0.as_ptr().cast()));
+            assert!(!may_reenter(std::ptr::null()));
+            for (streams, rings) in [(1, 0), (0, 1), (2, 3)] {
+                assert!(!may_reenter(manager(streams, rings).0.as_ptr().cast()));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn leftover_streams_or_rings_mean_no_extra_initializer_call() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn failing(
+            _: *mut c_void,
+            _: *mut c_void,
+            _: u32,
+            _: u32,
+            _: *const c_void,
+        ) -> u32 {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            0x100
+        }
+        CALLS.store(0, Ordering::SeqCst);
+        for (streams, rings) in [(0, 1), (1, 0), (4, 2)] {
+            let mut m = manager(streams, rings);
+            let ret = unsafe {
+                recover_spatial_init(
+                    failing,
+                    m.0.as_mut_ptr().cast(),
+                    std::ptr::null_mut(),
+                    1,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            assert_eq!(ret, 0);
+        }
+        assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+
+        let _hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner);
+        let saved = ORIGINAL.swap(failing as *const () as usize, Ordering::AcqRel);
+        BACKOFF.lock().unwrap_or_else(PoisonError::into_inner).failed_at = None;
+        let mut m = manager(0, 1);
+        for _ in 0..2 {
+            let ret = unsafe {
+                hook_spatial_init(m.0.as_mut_ptr().cast(), std::ptr::null_mut(), 0, 0x100, std::ptr::null())
+            };
+            assert_eq!(ret & 0xFF, 0);
+        }
+        BACKOFF.lock().unwrap_or_else(PoisonError::into_inner).failed_at = None;
+        ORIGINAL.store(saved, Ordering::Release);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn backoff_throttles_and_serializes_recovery_passes() {
+        use std::cell::Cell;
+
+        let backoff = Mutex::new(Backoff::default());
+        let t0 = Instant::now();
+        let passes = Cell::new(0);
+        let ms = Duration::from_millis;
+        let attempt = |at: Instant, result: u32| {
+            with_backoff(&backoff, || at, 0x100, || {
+                passes.set(passes.get() + 1);
+                result
+            })
+        };
+        assert_eq!(attempt(t0, 0), 0);
+        assert_eq!(attempt(t0 + ms(100), 0), 0x100);
+        assert_eq!(attempt(t0 + ms(1_999), 1), 0x100);
+        assert_eq!(passes.get(), 1);
+        assert_eq!(attempt(t0 + RECOVERY_BACKOFF, 0), 0);
+        assert_eq!(passes.get(), 2);
+        assert_eq!(attempt(t0 + ms(4_000), 1), 1);
+        assert_eq!(passes.get(), 3);
+        assert_eq!(attempt(t0 + ms(4_100), 0), 0);
+        assert_eq!(passes.get(), 4);
+
+        // Nested call is skipped; panic releases `in_progress`.
+        let nested = with_backoff(&backoff, || t0 + ms(10_000), 0x100, || {
+            with_backoff(&backoff, || t0 + ms(10_000), 0x200, || unreachable!("nested pass ran"))
+        });
+        assert_eq!(nested, 0x200);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_backoff(&backoff, || t0 + ms(20_000), 0x100, || panic!("pass failed"))
+        }));
+        assert!(panicked.is_err());
+        assert!(!backoff.lock().unwrap_or_else(PoisonError::into_inner).in_progress);
+        assert_eq!(with_backoff(&backoff, || t0 + ms(20_000), 0x100, || 1), 1);
     }
 }

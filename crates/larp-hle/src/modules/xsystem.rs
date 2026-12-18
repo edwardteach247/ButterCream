@@ -103,6 +103,9 @@ fn text(s: &str) -> [u8; 64] {
 /// A struct this large comes back through the caller's buffer, whose
 /// address is also the return value.
 extern "system" fn analytics_info(_: This, out: *mut AnalyticsInfo) -> *mut AnalyticsInfo {
+    if out.is_null() {
+        return std::ptr::null_mut();
+    }
     let info = AnalyticsInfo {
         os: OS,
         hosting_os: OS,
@@ -281,3 +284,17 @@ mod device_type {
 
 }
 pub(crate) use device_type::module;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn analytics_info_rejects_null_output() {
+        assert!(analytics_info(&ANALYTICS_OBJECT, std::ptr::null_mut()).is_null());
+        let mut info = std::mem::MaybeUninit::<AnalyticsInfo>::zeroed();
+        assert_eq!(analytics_info(&ANALYTICS_OBJECT, info.as_mut_ptr()), info.as_mut_ptr());
+        let info = unsafe { info.assume_init() };
+        assert!(info.family.starts_with(b"Xbox\0"));
+    }
+}
