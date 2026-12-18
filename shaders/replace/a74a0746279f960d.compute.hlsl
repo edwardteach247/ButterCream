@@ -149,7 +149,6 @@ struct SPIRV_Cross_Input
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
-groupshared uint _66[512];
 static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _shared_rq;
 
 uint spvTextureSize(Texture1D<float4> Tex, uint Level, out uint Param)
@@ -609,7 +608,6 @@ void comp_main()
                 }
                 else
                 {
-                    _66[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                     float _1007 = asfloat(_898);
                     bool _1041 = ((((((0.0f <= _1007) && (!(isnan(_413) || isnan(_413)))) && (!(isnan(_411) || isnan(_411)))) && (!(isnan(_415) || isnan(_415)))) && (!(isnan(_686) || isnan(_686)))) && (!(isnan(_692) || isnan(_692)))) && (!(isnan(_655) || isnan(_655)));
                     if (_1041)
@@ -1555,7 +1553,6 @@ void comp_main()
                         else
                         {
                             uint _1607 = (_622 >= 0.0f) ? asuint(_622) : 1176256512u;
-                            _66[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                             float _1610 = asfloat(_1607);
                             bool _1642 = ((((((0.0f <= _1610) && (!(isnan(_1432) || isnan(_1432)))) && (!(isnan(_1434) || isnan(_1434)))) && (!(isnan(_1436) || isnan(_1436)))) && (!(isnan(_686) || isnan(_686)))) && (!(isnan(_692) || isnan(_692)))) && (!(isnan(_655) || isnan(_655)));
                             if (_1642)
@@ -3151,7 +3148,6 @@ void comp_main()
 #endif
                     }
                     uint _3602 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u;
-                    _66[_3602 >> 2u] = 4294967295u;
                     float _3605 = asfloat(_3533);
                     float _3606 = asfloat(_3532);
                     float _3607 = asfloat(_3531);
