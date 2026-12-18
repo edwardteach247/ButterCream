@@ -38,6 +38,8 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $sep = [char]0x1f
 $prevDxc = [Environment]::GetEnvironmentVariable('DXC', 'Process')
+$prevLto = [Environment]::GetEnvironmentVariable('CARGO_PROFILE_RELEASE_LTO', 'Process')
+$prevCgu = [Environment]::GetEnvironmentVariable('CARGO_PROFILE_RELEASE_CODEGEN_UNITS', 'Process')
 [Environment]::SetEnvironmentVariable('DXC', $null, 'Process')
 $remapFlags = @(
     "--remap-path-prefix=$($env:USERPROFILE)=~",
@@ -69,8 +71,12 @@ try {
 
         Write-Host '[build-pgo] Stage 1: building PGO-instrumented release binary (lto=thin, cgu=16)...'
         $env:CARGO_ENCODED_RUSTFLAGS = ((@('-C', "profile-generate=$PgoDir", '-C', 'target-cpu=x86-64-v3', '-C', 'target-feature=+crt-static', '--cfg', 'larp_pgo_gen') + $remapFlags) -join $sep)
-        & cargo build --release --config 'profile.release.lto="thin"' --config 'profile.release.codegen-units=16' -p larp -F larp-hle/pgo-generate
+        $env:CARGO_PROFILE_RELEASE_LTO = 'thin'
+        $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '16'
+        & cargo build --release -p larp -F larp-hle/pgo-generate
         if ($LASTEXITCODE -ne 0) { throw "Stage 1 build failed (exit $LASTEXITCODE)." }
+        [Environment]::SetEnvironmentVariable('CARGO_PROFILE_RELEASE_LTO', $null, 'Process')
+        [Environment]::SetEnvironmentVariable('CARGO_PROFILE_RELEASE_CODEGEN_UNITS', $null, 'Process')
 
         # Remove any build-script / proc-macro profraw files produced during cargo build.
         Remove-Item -Path (Join-Path $PgoDir '*.profraw') -ErrorAction SilentlyContinue
@@ -143,20 +149,17 @@ try {
     }
     $stage2Rustflags += $remapFlags
 
-    $stage2CargoArgs = @('build', '--release')
-    if ($Stage2Lto -eq 'thin') {
-        $stage2CargoArgs += @('--config', 'profile.release.lto="thin"')
-    }
-    if ($Stage2Cgu -ne 1) {
-        $stage2CargoArgs += @('--config', "profile.release.codegen-units=$Stage2Cgu")
-    }
-    $stage2CargoArgs += @('-p', 'larp')
+    $stage2CargoArgs = @('build', '--release', '-p', 'larp')
+    $env:CARGO_PROFILE_RELEASE_LTO = $Stage2Lto
+    $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "$Stage2Cgu"
 
     $threshNote = if ($HotCallsiteThreshold -gt 0) { ", hot-callsite-threshold=$HotCallsiteThreshold" } else { '' }
     Write-Host "[build-pgo] Stage 2: building final PGO release binary (lto=$Stage2Lto, cgu=$Stage2Cgu$threshNote) using $merged..."
     $env:CARGO_ENCODED_RUSTFLAGS = ($stage2Rustflags -join $sep)
     & cargo @stage2CargoArgs
     if ($LASTEXITCODE -ne 0) { throw "Stage 2 PGO release build failed (exit $LASTEXITCODE)." }
+    [Environment]::SetEnvironmentVariable('CARGO_PROFILE_RELEASE_LTO', $null, 'Process')
+    [Environment]::SetEnvironmentVariable('CARGO_PROFILE_RELEASE_CODEGEN_UNITS', $null, 'Process')
 
     if ($AlsoBuildDiag -or $AlsoBuildDiagAndTracy) {
         $env:CARGO_ENCODED_RUSTFLAGS = ((@('-C', 'target-cpu=x86-64-v3', '-C', 'target-feature=+crt-static') + $remapFlags) -join $sep)
@@ -175,6 +178,8 @@ try {
     Write-Host '[build-pgo] Done!'
 } finally {
     [Environment]::SetEnvironmentVariable('CARGO_ENCODED_RUSTFLAGS', $null, 'Process')
+    [Environment]::SetEnvironmentVariable('CARGO_PROFILE_RELEASE_LTO', $prevLto, 'Process')
+    [Environment]::SetEnvironmentVariable('CARGO_PROFILE_RELEASE_CODEGEN_UNITS', $prevCgu, 'Process')
     [Environment]::SetEnvironmentVariable('DXC', $prevDxc, 'Process')
     Pop-Location
 }
