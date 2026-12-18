@@ -254,59 +254,124 @@ static ARENA_CACHE_OBJ: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 static ARENA_CACHE_SIZE_FN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ARENA_CACHE_OWNS_FN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The title's arena object and its vtable entry at `slot`; `None` without one (not known for
-/// this build, none made yet, or after the device's end).
+/// Vtable byte offsets of the title's structure arena allocator (`02-larpcity c68ecc2f`):
+/// size entry (`+0x48`, `(this, address) -> u64`) and owns entry (`+0xC0`, `(this, address) -> u8`).
+const VTABLE_SIZE_SLOT: u64 = 0x48;
+const VTABLE_OWNS_SLOT: u64 = 0xC0;
+const VTABLE_SPAN_BYTES: usize = (VTABLE_OWNS_SLOT - VTABLE_SIZE_SLOT) as usize + size_of::<u64>();
+const _: () = assert!(VTABLE_SPAN_BYTES == 0x80);
+
+/// Contiguous slice of the arena allocator's vtable from `+0x48` through `+0xC8`,
+/// read in one call on cache miss to obtain both `size` and `owns` entries together.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawArenaVtable {
+    size_fn: u64,
+    _between: [u64; 14],
+    owns_fn: u64,
+}
+
+const _: () = assert!(size_of::<RawArenaVtable>() == VTABLE_SPAN_BYTES);
+const _: () = assert!(std::mem::offset_of!(RawArenaVtable, size_fn) == 0);
+const _: () = assert!(
+    std::mem::offset_of!(RawArenaVtable, owns_fn) == (VTABLE_OWNS_SLOT - VTABLE_SIZE_SLOT) as usize
+);
+
+/// Reads the arena object and both vtable entries (`+0x48` size, `+0xC0` owns) from the
+/// title global at `global`, consulting the singleton cache when `use_cache` is true
+/// and falling back to per-slot reads if the contiguous 128-byte vtable read fails.
 #[inline]
-fn arena_entry(slot: u64) -> Option<(u64, u64)> {
-    let global = ARENA.load(Ordering::Acquire) as u64;
+fn arena_vtable_at(global: u64, use_cache: bool) -> Option<(u64, u64, u64)> {
     let arena = read_known::<u64>(global).filter(|&a| a != 0)?;
-    if ARENA_CACHE_OBJ.load(Ordering::Acquire) == arena {
-        let cached = match slot {
-            0x48 => ARENA_CACHE_SIZE_FN.load(Ordering::Relaxed),
-            0xC0 => ARENA_CACHE_OWNS_FN.load(Ordering::Relaxed),
-            _ => 0,
-        };
-        if cached != 0 {
-            return Some((arena, cached));
+    if use_cache && ARENA_CACHE_OBJ.load(Ordering::Acquire) == arena {
+        let size_fn = ARENA_CACHE_SIZE_FN.load(Ordering::Relaxed);
+        let owns_fn = ARENA_CACHE_OWNS_FN.load(Ordering::Relaxed);
+        if size_fn != 0 && owns_fn != 0 {
+            return Some((arena, size_fn, owns_fn));
         }
     }
-    let vtable = read_known::<u64>(arena)?;
-    let entry = read_known::<u64>(vtable + slot).filter(|&f| f != 0)?;
-    if slot == 0x48 {
-        if let Some(owns) = read_known::<u64>(vtable + 0xC0).filter(|&f| f != 0) {
-            ARENA_CACHE_SIZE_FN.store(entry, Ordering::Relaxed);
-            ARENA_CACHE_OWNS_FN.store(owns, Ordering::Relaxed);
-            ARENA_CACHE_OBJ.store(arena, Ordering::Release);
-        }
-    } else if slot == 0xC0 {
-        if let Some(sz) = read_known::<u64>(vtable + 0x48).filter(|&f| f != 0) {
-            ARENA_CACHE_SIZE_FN.store(sz, Ordering::Relaxed);
-            ARENA_CACHE_OWNS_FN.store(entry, Ordering::Relaxed);
-            ARENA_CACHE_OBJ.store(arena, Ordering::Release);
-        }
+    let vtable = read_known::<u64>(arena).filter(|&v| v != 0)?;
+    let (size_fn, owns_fn) = match vtable.checked_add(VTABLE_SIZE_SLOT).and_then(read_known::<RawArenaVtable>) {
+        Some(raw) => (raw.size_fn, raw.owns_fn),
+        None => (
+            vtable.checked_add(VTABLE_SIZE_SLOT).and_then(read_known::<u64>).unwrap_or(0),
+            vtable.checked_add(VTABLE_OWNS_SLOT).and_then(read_known::<u64>).unwrap_or(0),
+        ),
+    };
+    if use_cache && size_fn != 0 && owns_fn != 0 {
+        ARENA_CACHE_SIZE_FN.store(size_fn, Ordering::Relaxed);
+        ARENA_CACHE_OWNS_FN.store(owns_fn, Ordering::Relaxed);
+        ARENA_CACHE_OBJ.store(arena, Ordering::Release);
     }
-    Some((arena, entry))
+    Some((arena, size_fn, owns_fn))
+}
+
+#[inline]
+fn arena_place_at(global: u64, at: u64, use_cache: bool) -> Option<u64> {
+    let (arena, size_fn, owns_fn) = arena_vtable_at(global, use_cache)?;
+    if owns_fn == 0 {
+        return None;
+    }
+    // SAFETY: the title's allocator's owns entry (+0xC0), called as `xmem_free_bvh` calls it.
+    let owns: extern "system" fn(u64, u64) -> u8 = unsafe { std::mem::transmute(owns_fn as usize) };
+    if owns(arena, at) == 0 {
+        return None;
+    }
+    if size_fn == 0 {
+        return Some(0);
+    }
+    // SAFETY: the title's allocator's size entry (+0x48), called as the title calls it.
+    let size: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(size_fn as usize) };
+    Some(size(arena, at))
+}
+
+/// Whether `at` lies in the title's structure arena's block, and if so the size of the range
+/// the arena handed out at `at` (0 for an address in the block not handed out); `None` when
+/// `at` is outside the arena or without an arena. Combines [`in_arena`] and [`handed_out`]
+/// into a single arena/vtable lookup (`02-larpcity c68ecc2f`).
+pub(crate) fn arena_place(at: u64) -> Option<u64> {
+    arena_place_at(ARENA.load(Ordering::Acquire) as u64, at, true)
 }
 
 /// The size of the range the title's structure arena handed out at `at` (on its 256 bytes), 0
 /// for an address it did not hand out or without an arena. By the allocator's own size entry
 /// (its vtable's +0x48, (this, address)), which takes a lock of the title's: call it with no
 /// lock of the layer held.
+#[allow(dead_code)]
 pub(crate) fn handed_out(at: u64) -> u64 {
-    let Some((arena, entry)) = arena_entry(0x48) else { return 0 };
+    let Some((arena, size_fn, _)) = arena_vtable_at(ARENA.load(Ordering::Acquire) as u64, true) else {
+        return 0;
+    };
+    if size_fn == 0 {
+        return 0;
+    }
     // SAFETY: the title's allocator's size entry, called as the title calls it.
-    let size: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry as usize) };
+    let size: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(size_fn as usize) };
     size(arena, at)
 }
 
 /// Whether `at` lies in the title's structure arena's block (its vtable's +0xC0, (this,
 /// address), what `xmem_free_bvh` asks); false without an arena. A title lock, as
 /// [`handed_out`].
+#[allow(dead_code)]
 pub(crate) fn in_arena(at: u64) -> bool {
-    let Some((arena, entry)) = arena_entry(0xC0) else { return false };
+    let Some((arena, _, owns_fn)) = arena_vtable_at(ARENA.load(Ordering::Acquire) as u64, true) else {
+        return false;
+    };
+    if owns_fn == 0 {
+        return false;
+    }
     // SAFETY: the title's allocator's owns entry, called as `xmem_free_bvh` calls it.
-    let owns: extern "system" fn(u64, u64) -> u8 = unsafe { std::mem::transmute(entry as usize) };
+    let owns: extern "system" fn(u64, u64) -> u8 = unsafe { std::mem::transmute(owns_fn as usize) };
     owns(arena, at) != 0
+}
+
+#[cfg(any(feature = "diagnostics", test))]
+fn decode_alloc_failures(bytes: &[u8]) -> Option<u64> {
+    let b: &[u8; 16] = bytes.get(..16)?.try_into().ok()?;
+    let a = u64::from_le_bytes(b[0..8].try_into().ok()?);
+    let c = u64::from_le_bytes(b[8..16].try_into().ok()?);
+    Some(a.max(c))
 }
 
 /// The title's count of failed allocations of structure memory since its start (the larger of
@@ -318,7 +383,7 @@ pub(crate) fn alloc_failures() -> Option<u64> {
     if at == 0 {
         return None;
     }
-    Some(read::<u64>(at)?.max(read::<u64>(at + 8)?))
+    decode_alloc_failures(&read::<[u8; 16]>(at)?)
 }
 
 /// Binds since the last report of each program that walks structures ([`walker_bound`]).
@@ -450,5 +515,42 @@ mod tests {
         let valid = [1u32, 2, 0, 0, 0, 0, 0, 0];
         assert_eq!(inspect_packed_indices(valid.as_ptr() as u64), PackedIndices::Bytes(296));
         assert_eq!(packed_indices(valid.as_ptr() as u64), 296);
+    }
+
+    #[test]
+    fn arena_place_at_and_alloc_failures_batch_reads() {
+        use super::{VTABLE_OWNS_SLOT, VTABLE_SIZE_SLOT, arena_place_at, decode_alloc_failures};
+
+        let mut raw = [0u8; 16];
+        raw[0..8].copy_from_slice(&42u64.to_le_bytes());
+        raw[8..16].copy_from_slice(&99u64.to_le_bytes());
+        assert_eq!(decode_alloc_failures(&raw), Some(99));
+        assert_eq!(decode_alloc_failures(&raw[..15]), None);
+
+        #[repr(C)]
+        struct FakeArena {
+            vtable: *const [u64; 32],
+            size_calls: std::sync::atomic::AtomicU32,
+        }
+        extern "system" fn fake_owns(_this: u64, at: u64) -> u8 {
+            u8::from((0x1000..0x2000).contains(&at))
+        }
+        extern "system" fn fake_size(this: u64, _at: u64) -> u64 {
+            // SAFETY: test-owned `FakeArena`.
+            let a = unsafe { &*(this as *const FakeArena) };
+            a.size_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            4096
+        }
+        let mut vt = [0u64; 32];
+        vt[(VTABLE_SIZE_SLOT / 8) as usize] = fake_size as *const () as usize as u64;
+        vt[(VTABLE_OWNS_SLOT / 8) as usize] = fake_owns as *const () as usize as u64;
+        let arena = FakeArena { vtable: &raw const vt, size_calls: std::sync::atomic::AtomicU32::new(0) };
+        let g = &raw const arena as usize as u64;
+        let g_addr = &raw const g as usize as u64;
+        assert_eq!(arena_place_at(g_addr, 0x3000, false), None);
+        assert_eq!(arena.size_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(arena_place_at(g_addr, 0x1100, false), Some(4096));
+        assert_eq!(arena.size_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(arena_place_at(0, 0x1100, false), None);
     }
 }

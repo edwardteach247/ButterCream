@@ -3901,7 +3901,7 @@ pub(crate) fn freed(at: u64) -> bool {
         return true;
     }
     // The title's arena first: its entries take a lock of the title's.
-    if crate::bvh::in_arena(at) && crate::bvh::handed_out(at) != 0 {
+    if crate::bvh::arena_place(at).is_some_and(|handed| handed != 0) {
         if !try_defer_free_at(at) {
             end_at(at);
             arrays_end(at, 1);
@@ -3961,14 +3961,13 @@ impl BlockRange {
 /// reserved buffer and `dest`'s offset in it. `None`: in no block of ours. Calls the arena's
 /// entries, which take a lock of the title's: with no lock of the layer held.
 fn range_at(dest: u64) -> Option<BlockRange> {
-    let in_arena = crate::bvh::in_arena(dest);
-    let handed = if in_arena { crate::bvh::handed_out(dest) } else { 0 };
+    let arena_handed = crate::bvh::arena_place(dest);
     let b = blocks_read();
     let (&base, block) = b.by_gpu.range(..=dest).next_back()?;
     if dest >= base + block.len {
         return None;
     }
-    let range = if in_arena {
+    let range = if let Some(handed) = arena_handed {
         block.arena.store(true, Ordering::Relaxed);
         handed
     } else if dest == base {
@@ -5511,22 +5510,30 @@ fn title_scratch(
     Some((gpu, range))
 }
 
-/// The compacted-size asks from pre-read `(count, ptr)` of a build description.
+/// The compacted-size asks from pre-read `(count, ptr)` of a build description
+/// (`02-larpcity c68ecc2f` active-byte page-boundary guard).
 fn post_asks_from(n: u32, at: u64) -> OneOrMany<u64> {
+    const STRIDE: usize = 16;
+    const ACTIVE: usize = 12;
     if n == 0 || at == 0 {
         return OneOrMany::Empty;
     }
     let count = n.min(16) as usize;
     let mut asks = OneOrMany::with_capacity(count);
-    let mut buf = [[0u32; 4]; 16];
-    // SAFETY: plain `[u32; 4]` array of `count * 16` bytes.
-    let bytes = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), count * 16) };
-    let ok = crate::host::read_title_known(at as *const u8, bytes);
+    // Stop after the last entry's 12 active bytes so trailing 4-byte padding
+    // never faults on an adjacent unmapped page.
+    let mut buf = [0u8; 16 * STRIDE];
+    let span = (count - 1) * STRIDE + ACTIVE;
+    let ok = at.checked_add(span as u64).is_some() && crate::host::read_title_known(at as *const u8, &mut buf[..span]);
     for p in 0..count {
         let (dest, kind) = if ok {
-            (u64::from(buf[p][0]) | (u64::from(buf[p][1]) << 32), buf[p][2])
+            let off = p * STRIDE;
+            let dest = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+            let kind = u32::from_le_bytes(buf[off + 8..off + 12].try_into().unwrap());
+            (dest, kind)
         } else {
-            let Some(w) = read::<[u32; 4]>(at + p as u64 * 16) else { continue };
+            let Some(addr) = at.checked_add((p as u64) * STRIDE as u64) else { continue };
+            let Some(w) = read::<[u32; 3]>(addr) else { continue };
             (u64::from(w[0]) | (u64::from(w[1]) << 32), w[2])
         };
         if dest == 0 {
