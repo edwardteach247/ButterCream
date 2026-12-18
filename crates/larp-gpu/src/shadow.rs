@@ -8494,11 +8494,13 @@ fn diff_copy_title_range_wb(title_start: u64, dst_base: *mut u8, mut off: usize,
     }
 }
 
-/// Minimum buffer size (`128 KiB`, 2–3 × 64 KiB pages) for `watch::writes_fresh`
-/// dirty-page skipping in `direct_bufobj_upload` (both `wb_l0` and discrete ReBAR
-/// `GPU_UPLOAD` `bufobj`s). Full-rewrite rings (`>= 75%` dirty for 3 closes) auto-latch
-/// `WATCH_UNAVAILABLE` so `GetWriteWatch` is never probed again on streaming rings.
-const DIRECT_WATCH_MIN_LEN: usize = 128 << 10;
+/// Minimum buffer size (`32 KiB`, 8 × 4 KiB kernel pages) for `watch::writes_fresh`
+/// + `watch::subpages` (`LARP_DIRTY_4K`) dirty-page skipping in `direct_bufobj_upload`
+/// and `owned_upload` copy-queue fallbacks (both `wb_l0` and discrete ReBAR
+/// `GPU_UPLOAD` `bufobj`/`taken_ring` shadows). Full-rewrite rings (`>= 75%` dirty
+/// bytes for 3 closes in a row) auto-latch `WATCH_UNAVAILABLE` so `GetWriteWatch`
+/// is never probed again on streaming rings.
+const DIRECT_WATCH_MIN_LEN: usize = 32 << 10;
 /// Sentinel stored in `Shadow::watch_since` once `watch::writes_fresh` reports
 /// the range is not write-watched (`None`) or a discrete `bufobj` proves to be
 /// a full-rewrite ring (`>= 75%` dirty for `WATCH_FULL_STREAK_LIMIT` closes in a row).
@@ -8527,8 +8529,8 @@ fn pack_watch_since(since: u64, full_streak: u64) -> u64 {
 
 #[cfg(any(not(feature = "diagnostics"), test))]
 #[inline]
-fn next_watch_streak(streak: u64, dirty_pages: usize, total_pages: usize) -> u64 {
-    if dirty_pages.saturating_mul(4) >= total_pages.saturating_mul(3) {
+fn next_watch_streak(streak: u64, dirty: usize, total: usize) -> u64 {
+    if dirty.saturating_mul(4) >= total.max(1).saturating_mul(3) {
         streak + 1
     } else {
         0
@@ -8537,6 +8539,8 @@ fn next_watch_streak(streak: u64, dirty_pages: usize, total_pages: usize) -> u64
 
 /// Adaptive dirty-page write-watch copy into WC `GPU_UPLOAD` memory (`into`,
 /// length `shadow.len`) for both `bufobj` and `taken_ring` direct shadows.
+/// Uses 4 KiB sub-page masks (`watch::subpages`, `LARP_DIRTY_4K`) when proven
+/// complete since `since`, failing closed to full 64 KiB pages otherwise.
 /// Returns the number of bytes actually copied into WC memory.
 #[cfg(not(feature = "diagnostics"))]
 fn direct_write_watched_wc(shadow: &Shadow, why: Upload, into: &mut [u8]) -> usize {
@@ -8559,24 +8563,29 @@ fn direct_write_watched_wc(shadow: &Shadow, why: Upload, into: &mut [u8]) -> usi
         if let Some((since, streak)) = unpack_watch_since(shadow.watch_since.load(Ordering::Relaxed)) {
             match crate::watch::writes_fresh(start, end) {
                 Some((now, pages, true)) if since != 0 => {
-                    let total_pages = end.div_ceil(PAGE).saturating_sub(start / PAGE).max(1);
-                    let (spans, dirty_pages) = coalesce_dirty_spans(start, end, since, &pages);
-                    let mut copied = 0usize;
+                    let (spans, dirty_bytes) = if pages.iter().any(|&(_, a)| a > since) {
+                        let subs = crate::watch::subpages(start, end);
+                        coalesce_dirty_spans_4k(start, end, since, &pages, &subs)
+                    } else {
+                        (Vec::new(), 0)
+                    };
                     if let Some(&(lo0, hi0)) = spans.first() {
                         crate::safecopy::prefetch_read_nta((shadow.start + lo0 as u64) as *const u8, hi0 - lo0);
                     }
-                    for (lo, hi) in spans {
+                    for (idx, &(lo, hi)) in spans.iter().enumerate() {
+                        if let Some(&(nlo, nhi)) = spans.get(idx + 1) {
+                            crate::safecopy::prefetch_read_nta((shadow.start + nlo as u64) as *const u8, nhi - nlo);
+                        }
                         let dst = &mut into[lo..hi];
                         if !crate::host::read_title((shadow.start + lo as u64) as *const u8, dst) {
                             dst.fill(0);
                         }
-                        copied += hi - lo;
                     }
-                    let next_streak = next_watch_streak(streak, dirty_pages, total_pages);
+                    let next_streak = next_watch_streak(streak, dirty_bytes, len);
                     shadow
                         .watch_since
                         .store(pack_watch_since(now, next_streak), Ordering::Relaxed);
-                    return copied;
+                    return dirty_bytes;
                 }
                 Some((now, _, fresh)) => {
                     if !crate::host::read_title(shadow.start as *const u8, into) {
@@ -8603,6 +8612,78 @@ fn direct_write_watched_wc(shadow: &Shadow, why: Upload, into: &mut [u8]) -> usi
     len
 }
 
+/// Coalesces dirty pages (`asked > since`) clipped to `[start, end)` into
+/// contiguous `(lo, hi)` byte offsets relative to `start`, refining any 64 KiB
+/// page whose `SUB_JOURNALS` entry proves a complete 4 KiB bitmask since `since`
+/// (`last_ask == asked && prev_ask <= since && mask != 0 && mask != u16::MAX`,
+/// matching [`plan_stale_spans`]) and failing closed to the full 64 KiB page
+/// otherwise. Returns `(spans, dirty_bytes)`.
+fn coalesce_dirty_spans_4k(
+    start: usize,
+    end: usize,
+    since: u64,
+    pages: &[(usize, u64)],
+    subs: &[(usize, u64, u64, u16)],
+) -> (Vec<(usize, usize)>, usize) {
+    const KERNEL_PAGE: usize = 4096;
+    const SUB_PAGES: usize = PAGE / KERNEL_PAGE;
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut dirty_bytes = 0usize;
+    let mut sub_iter = subs.iter().peekable();
+    let mut push_span = |lo: usize, hi: usize| {
+        if lo >= hi {
+            return;
+        }
+        dirty_bytes += hi - lo;
+        if let Some(last) = spans.last_mut()
+            && last.1 == lo
+        {
+            last.1 = hi;
+        } else {
+            spans.push((lo, hi));
+        }
+    };
+    for &(page, asked) in pages {
+        if asked <= since {
+            continue;
+        }
+        while sub_iter.peek().is_some_and(|s| s.0 < page) {
+            sub_iter.next();
+        }
+        let p_start = page * PAGE;
+        let p_end = p_start + PAGE;
+        if p_end <= start || p_start >= end {
+            continue;
+        }
+        let sub_mask = sub_iter
+            .peek()
+            .filter(|s| s.0 == page && s.1 == asked && s.2 <= since && s.3 != 0 && s.3 != u16::MAX)
+            .map(|s| s.3);
+        if let Some(bits) = sub_mask {
+            let mut k = 0usize;
+            while k < SUB_PAGES {
+                if (bits & (1u16 << k)) == 0 {
+                    k += 1;
+                    continue;
+                }
+                let k_start = k;
+                while k < SUB_PAGES && (bits & (1u16 << k)) != 0 {
+                    k += 1;
+                }
+                let s_lo = (p_start + k_start * KERNEL_PAGE).max(start);
+                let s_hi = (p_start + k * KERNEL_PAGE).min(end);
+                if s_lo < s_hi {
+                    push_span(s_lo - start, s_hi - start);
+                }
+            }
+        } else {
+            push_span(p_start.max(start) - start, p_end.min(end) - start);
+        }
+    }
+    (spans, dirty_bytes)
+}
+
+#[cfg(test)]
 /// Coalesces dirty 64 KiB pages (`asked > since`) clipped to `[start, end)` into
 /// contiguous `(lo, hi)` byte offsets relative to `start`, returning `(spans, dirty_pages)`.
 fn coalesce_dirty_spans(
@@ -8611,28 +8692,13 @@ fn coalesce_dirty_spans(
     since: u64,
     pages: &[(usize, u64)],
 ) -> (Vec<(usize, usize)>, usize) {
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    let mut dirty_pages = 0usize;
-    for &(page, asked) in pages {
-        if asked <= since {
-            continue;
-        }
-        let p_start = page * PAGE;
-        let p_end = p_start + PAGE;
-        let lo = p_start.max(start) - start;
-        let hi = p_end.min(end) - start;
-        if lo >= hi {
-            continue;
-        }
-        dirty_pages += 1;
-        if let Some(last) = spans.last_mut()
-            && last.1 == lo
-        {
-            last.1 = hi;
-        } else {
-            spans.push((lo, hi));
-        }
-    }
+    let (spans, _) = coalesce_dirty_spans_4k(start, end, since, pages, &[]);
+    let dirty_pages = pages
+        .iter()
+        .filter(|&&(page, asked)| {
+            asked > since && page * PAGE < end && (page + 1) * PAGE > start
+        })
+        .count();
     (spans, dirty_pages)
 }
 
@@ -8680,9 +8746,12 @@ fn direct_bufobj_upload(shadow: &Arc<Shadow>, why: Upload) {
         {
             match crate::watch::writes_fresh(start, end) {
                 Some((now, pages, true)) if since != 0 => {
-                    let (spans, _) = coalesce_dirty_spans(start, end, since, &pages);
-                    for (lo, hi) in spans {
-                        diff_copy_title_range_wb(shadow.start, into.as_mut_ptr(), lo, hi);
+                    if pages.iter().any(|&(_, a)| a > since) {
+                        let subs = crate::watch::subpages(start, end);
+                        let (spans, _) = coalesce_dirty_spans_4k(start, end, since, &pages, &subs);
+                        for (lo, hi) in spans {
+                            diff_copy_title_range_wb(shadow.start, into.as_mut_ptr(), lo, hi);
+                        }
                     }
                     shadow.watch_since.store(pack_watch_since(now, 0), Ordering::Relaxed);
                 }
@@ -8984,10 +9053,13 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
             let end = start + len;
             match crate::watch::writes_fresh(start, end) {
                 Some((now, pages, true)) if since != 0 => {
-                    let total_pages = end.div_ceil(PAGE).saturating_sub(start / PAGE).max(1);
-                    let (spans, dirty_pages) = coalesce_dirty_spans(start, end, since, &pages);
-                    let next_watch = pack_watch_since(now, next_watch_streak(streak, dirty_pages, total_pages));
-                    let dirty_bytes: usize = spans.iter().map(|&(lo, hi)| hi - lo).sum();
+                    let (spans, dirty_bytes) = if pages.iter().any(|&(_, a)| a > since) {
+                        let subs = crate::watch::subpages(start, end);
+                        coalesce_dirty_spans_4k(start, end, since, &pages, &subs)
+                    } else {
+                        (Vec::new(), 0)
+                    };
+                    let next_watch = pack_watch_since(now, next_watch_streak(streak, dirty_bytes, len));
                     if dirty_bytes == 0 {
                         shadow.watch_since.store(next_watch, Ordering::Relaxed);
                         if let Some(object) = &shadow.uploaded {
@@ -9038,7 +9110,13 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                                     );
                                 }
                                 let mut off = 0usize;
-                                for (lo, hi) in spans {
+                                for (idx, &(lo, hi)) in spans.iter().enumerate() {
+                                    if let Some(&(nlo, nhi)) = spans.get(idx + 1) {
+                                        crate::safecopy::prefetch_read_nta(
+                                            (shadow.start + nlo as u64) as *const u8,
+                                            nhi - nlo,
+                                        );
+                                    }
                                     let n = hi - lo;
                                     let dst = &mut dst_all[off..off + n];
                                     if !crate::host::read_title((shadow.start + lo as u64) as *const u8, dst) {
@@ -13700,7 +13778,7 @@ mod shadow_dir_tests {
             coalesce_dirty_spans, pack_watch_since, unpack_watch_since,
         };
 
-        assert_eq!(DIRECT_WATCH_MIN_LEN, 128 << 10);
+        assert_eq!(DIRECT_WATCH_MIN_LEN, 32 << 10);
         assert_eq!(unpack_watch_since(0), Some((0, 0)));
         let p0 = pack_watch_since(12345, 0);
         assert_eq!(unpack_watch_since(p0), Some((12345, 0)));
@@ -13734,6 +13812,47 @@ mod shadow_dir_tests {
         let (empty_spans, empty_dirty) = coalesce_dirty_spans(start, end, 20, &pages);
         assert!(empty_spans.is_empty());
         assert_eq!(empty_dirty, 0);
+
+        // 4 KiB sub-page refinement: sparse dirty runs, cross-64KiB coalescing,
+        // neighbor-only dirty sub-page exclusion, and fail-closed fallback.
+        const K4: usize = 4096;
+        let s4 = 10 * PAGE + K4; // starts 4 KiB into page 10
+        let l4 = 3 * PAGE;       // ends 4 KiB into page 13
+        let e4 = s4 + l4;
+        let p4 = [(10, 20), (11, 20), (12, 20), (13, 20)];
+        let subs4 = [
+            // Page 10: only sub-page 0 dirty (strictly before `s4`), valid prev=10 <= since=10 -> skipped!
+            (10, 20, 10, 1u16 << 0),
+            // Page 11: sub-pages 2..4 and 15 dirty, valid prev=5 <= since=10 -> refined + coalesces with page 12 sub 0!
+            (11, 20, 5, (1u16 << 2) | (1u16 << 3) | (1u16 << 15)),
+            // Page 12: sub-page 0 dirty (coalesces with page 11 sub 15) and sub-page 10 dirty.
+            (12, 20, 10, (1u16 << 0) | (1u16 << 10)),
+            // Page 13: prev=15 > since=10 -> MUST fail closed to full clipped page 13 ([13*PAGE..e4])!
+            (13, 20, 15, 1u16 << 5),
+        ];
+        let (spans4, bytes4) = super::coalesce_dirty_spans_4k(s4, e4, 10, &p4, &subs4);
+        assert_eq!(
+            spans4,
+            vec![
+                (11 * PAGE + 2 * K4 - s4, 11 * PAGE + 4 * K4 - s4),
+                (11 * PAGE + 15 * K4 - s4, 12 * PAGE + K4 - s4),
+                (12 * PAGE + 10 * K4 - s4, 12 * PAGE + 11 * K4 - s4),
+                (13 * PAGE - s4, l4),
+            ]
+        );
+        assert_eq!(bytes4, 2 * K4 + 2 * K4 + K4 + K4);
+
+        // Fail closed when `last_ask != asked`, `mask == 0`, or `mask == u16::MAX`.
+        let p_fc = [(20, 30), (21, 30), (22, 30)];
+        let subs_fc = [
+            (20, 31, 10, 1u16 << 1), // last_ask mismatch (concurrent newer query)
+            (21, 30, 10, 0u16),      // empty mask
+            (22, 30, 10, u16::MAX),  // promoted whole page
+        ];
+        let (spans_fc, bytes_fc) =
+            super::coalesce_dirty_spans_4k(20 * PAGE, 23 * PAGE, 10, &p_fc, &subs_fc);
+        assert_eq!(spans_fc, vec![(0, 3 * PAGE)]);
+        assert_eq!(bytes_fc, 3 * PAGE);
 
         // Streak progression: >= 75% dirty increments; < 75% resets to 0.
         assert_eq!(super::next_watch_streak(0, 3, 4), 1);
