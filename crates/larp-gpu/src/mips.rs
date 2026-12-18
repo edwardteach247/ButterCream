@@ -807,6 +807,7 @@ fn override_restore_many(contents: &[Content]) -> usize {
         }
         for name in drop_kept {
             if let Some(stored) = m.store.by_name.remove(&name) {
+                notify_pooled_release(&stored.hosted);
                 let _ = m.store.remove_kept(stored.since, stored.protected_seg);
                 m.store.kept_bytes = m.store.kept_bytes.saturating_sub(stored.bytes);
                 m.store.evicted.push(stored);
@@ -1451,6 +1452,7 @@ fn free(m: &mut Mips, handle: u64) {
     let Some((index, _)) = parts(handle) else { return };
     let Some(slot) = m.slots.get_mut(index as usize) else { return };
     if let Some(old_record) = slot.record.take() {
+        notify_unstored_release(&old_record);
         m.evicted_records.push(old_record);
     }
     slot.generation = slot.generation.wrapping_add(1).max(1);
@@ -2454,9 +2456,7 @@ fn complete(store: &mut Store, prewarm: &mut Vec<Arc<Hosted>>, handle: u64, r: &
             return;
         }
         exchange(handle, r, c.first, shape.clone(), hosted.clone(), Vec::new());
-        if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
-            store.release(old_name, old);
-        }
+        release_shown(store, r);
         if let Some((_, _, prev)) = r.shown.replace((c.first, shape, hosted)) {
             store.evicted_hosted.push(prev);
         }
@@ -2558,9 +2558,7 @@ fn complete(store: &mut Store, prewarm: &mut Vec<Arc<Hosted>>, handle: u64, r: &
         Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone(), r.range.slot).then_some(name),
         _ => None,
     };
-    if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
-        store.release(old_name, old);
-    }
+    release_shown(store, r);
     if let Some((_, _, prev)) = r.shown.replace((c.first, shape, hosted)) {
         store.evicted_hosted.push(prev);
     }
@@ -2781,6 +2779,7 @@ impl Store {
             name,
             Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, protected_seg: false, hashes, slot },
         ) {
+            notify_pooled_release(&old.hosted);
             self.evicted.push(old);
         }
         true
@@ -2797,6 +2796,7 @@ impl Store {
         }
         let Some(bytes) = s.hosted.bytes() else {
             if let Some(old) = self.by_name.remove(&name) {
+                notify_pooled_release(&old.hosted);
                 self.evicted.push(old);
             }
             return;
@@ -3028,6 +3028,7 @@ impl Store {
     ) -> Option<u64> {
         KEPT_COUNT.store(self.kept_len() as u64, Relaxed);
         let s = self.by_name.remove(&name)?;
+        notify_pooled_release(&s.hosted);
         let bytes = s.bytes;
         self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
         if record_again {
@@ -3575,11 +3576,34 @@ pub(crate) fn drain_spill_trim(trim_all: impl FnOnce()) -> bool {
 // of stranded free space. Bit-for-bit GPU copy, zero visual change.
 // `LARP_COMPACT_TEXTURES=0` disables; `=always` skips pressure gate.
 
-const COMPACT_MOST_BYTES: u64 = 32 << 20;
-const COMPACT_MOST_TEXTURES: usize = 48;
 const COMPACT_HEAPS: usize = 64;
 const SPARSE_MILLI: u64 = 500;
-const COMPACT_MOST_REFUSED: u32 = 4;
+
+#[inline]
+fn notify_pooled_release(hosted: &Hosted) {
+    if hosted.heap() != 0 {
+        crate::texheap::notify_pooled_release();
+    }
+}
+
+#[inline]
+fn notify_unstored_release(r: &Record) {
+    if r.shown_name.is_none()
+        && let Some((_, _, hosted)) = &r.shown
+    {
+        notify_pooled_release(hosted);
+    }
+}
+
+#[inline]
+fn release_shown(store: &mut Store, r: &Record) {
+    if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
+        store.release(old_name, old);
+    } else {
+        notify_unstored_release(r);
+    }
+}
+#[cfg(test)]
 const COMPACT_NEAR: u64 = 256 << 20;
 
 static COMPACTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -3625,6 +3649,7 @@ fn single_plane_subresources(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
     Some(u32::from(desc.MipLevels) * slices)
 }
 
+#[cfg(test)]
 fn compaction_pressure(figures: Option<(u64, u64)>, always: bool) -> Option<bool> {
     match figures {
         Some((used, target)) if target != 0 && (always || used > target.saturating_sub(COMPACT_NEAR)) => Some(used > target),
@@ -3699,6 +3724,7 @@ static COMPACT_REFUSALS: Mutex<Option<Refusals>> = Mutex::new(None);
 
 struct CompactCandidate {
     rank: usize,
+    bytes: u64,
     hosted: Arc<Hosted>,
     name: Option<Name>,
     handles: Vec<u64>,
@@ -3714,19 +3740,41 @@ struct PlacedMove {
 }
 
 fn check_compaction() {
-    let figures = crate::cardmem::figures().filter(|f| f.budget != 0).map(|f| (f.used, f.target()));
-    let Some(card_over) = compaction_pressure(figures, compact_mode() == 2) else { return };
+    static GATE: std::sync::LazyLock<Mutex<crate::texheap::CompactionGate>> =
+        std::sync::LazyLock::new(Default::default);
+    let snap = crate::cardmem::figures().filter(|f| f.budget != 0);
+    crate::texheap::trim_reserve(snap.map(|f| f.target().saturating_sub(f.used)));
+    let figures = snap.map(|f| (f.used, f.target()));
+    let budget = snap.map_or(0, |f| f.budget);
+    let card_over = if compact_mode() == 2 {
+        figures.is_some_and(|(used, target)| used > target)
+    } else {
+        let Some(over) = crate::texheap::compaction_pressure_for(figures, budget) else {
+            return;
+        };
+        over
+    };
+    let Ok(mut gate) = GATE.try_lock() else { return };
+    if crate::texheap::take_pooled_freed() {
+        gate.notify_freed();
+    }
+    let frame = crate::frame::current();
+    if !gate.ready(frame, crate::host::finished(), card_over) {
+        return;
+    }
     let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
     let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
-    if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block_size(), card_over) {
+    let occupied = crate::texheap::compaction_occupied_bytes(pooled, taken, crate::texheap::empty_spare_bytes());
+    if !crate::texheap::compaction_wanted(occupied, taken, crate::texheap::block_size(), card_over) {
         return;
     }
     let Some((sparse, free)) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS) else { return };
+    let flight = crate::host::started();
     if sparse.is_empty() || free == 0 {
+        gate.scanned(frame, flight, 0);
         return;
     }
     let Some(host) = crate::host::host() else { return };
-    let frame = crate::frame::current();
 
     // Step 1 (`choose`, locked): drop sparse kept textures and choose movable groups, skipping 16f refusals.
     let (candidates, evicted, evicted_resources) = {
@@ -3747,6 +3795,7 @@ fn check_compaction() {
         crate::host::reap_now(0, evicted);
     }
     if candidates.is_empty() {
+        gate.scanned(frame, flight, 0);
         return;
     }
 
@@ -3754,14 +3803,16 @@ fn check_compaction() {
     // relocate via D3D12MA without holding `MIPS`.
     let slice_started = std::time::Instant::now();
     let time_cap = leave_slice_budget(card_over, leave_slices_enabled());
-    let placed = place_moves(host, candidates, frame, time_cap);
+    let placed = place_moves(host, candidates, frame, time_cap, card_over);
     LEAVE_LONGEST_US.fetch_max(slice_started.elapsed().as_micros() as u64, Relaxed);
     if placed.is_empty() {
+        gate.scanned(frame, flight, 0);
         return;
     }
 
     // Step 3 (`publish_ready`, re-locked non-blocking): recheck each handle & drop stale placements outside lock.
-    let stale = publish_ready(placed);
+    let (stale, moved) = publish_ready(placed);
+    gate.scanned(frame, flight, moved);
     drop(stale);
 }
 
@@ -3791,6 +3842,7 @@ fn choose(m: &mut Mips, sparse: &[u64], frame: u64, refusals: Option<&Refusals>)
         let handle = handle_of(index as u32, slot.generation);
         let entry = groups.entry(key).or_insert_with(|| CompactCandidate {
             rank: at,
+            bytes: hosted.bytes().unwrap_or(0),
             hosted: hosted.clone(),
             name: r.shown_name,
             handles: Vec::new(),
@@ -3817,7 +3869,7 @@ fn choose(m: &mut Mips, sparse: &[u64], frame: u64, refusals: Option<&Refusals>)
         })
         .map(|(_, g)| g)
         .collect();
-    order.sort_by_key(|g| g.rank);
+    order.sort_by_key(|g| (g.rank, std::cmp::Reverse(g.bytes), g.handles.first().copied().unwrap_or(0)));
     order
 }
 
@@ -3826,15 +3878,17 @@ fn place_moves(
     candidates: Vec<CompactCandidate>,
     frame: u64,
     time_cap: std::time::Duration,
+    card_over: bool,
 ) -> Vec<PlacedMove> {
     let started = std::time::Instant::now();
     let mut placed = Vec::new();
     let mut newly_refused = Vec::new();
+    let (most_bytes, most_textures, most_refused) = crate::texheap::compact_limits(card_over);
     let (mut bytes, mut refused) = (0u64, 0u32);
     for g in candidates {
-        if placed.len() >= COMPACT_MOST_TEXTURES
-            || bytes >= COMPACT_MOST_BYTES
-            || refused >= COMPACT_MOST_REFUSED
+        if placed.len() >= most_textures
+            || bytes >= most_bytes
+            || refused >= most_refused
             || started.elapsed() >= time_cap
         {
             break;
@@ -3849,7 +3903,7 @@ fn place_moves(
             newly_refused.push(Arc::as_ptr(&g.hosted) as usize);
             continue;
         };
-        if bytes.saturating_add(size) > COMPACT_MOST_BYTES && !placed.is_empty() {
+        if bytes.saturating_add(size) > most_bytes && !placed.is_empty() {
             drop(texture);
             newly_refused.push(Arc::as_ptr(&g.hosted) as usize);
             continue;
@@ -3875,13 +3929,13 @@ fn place_moves(
     placed
 }
 
-fn publish_ready(placed: Vec<PlacedMove>) -> Vec<Arc<Hosted>> {
+fn publish_ready(placed: Vec<PlacedMove>) -> (Vec<Arc<Hosted>>, usize) {
     let mut stale = Vec::new();
     let Ok(mut guard) = MIPS.try_lock() else {
-        return placed.into_iter().map(|p| p.new).collect();
+        return (placed.into_iter().map(|p| p.new).collect(), 0);
     };
     let Some(m) = guard.as_mut() else {
-        return placed.into_iter().map(|p| p.new).collect();
+        return (placed.into_iter().map(|p| p.new).collect(), 0);
     };
     let (mut moved, mut bytes) = (0u64, 0u64);
     for p in placed {
@@ -3925,7 +3979,7 @@ fn publish_ready(placed: Vec<PlacedMove>) -> Vec<Arc<Hosted>> {
     }
     COMPACTED[0].fetch_add(moved, Relaxed);
     COMPACTED[1].fetch_add(bytes, Relaxed);
-    stale
+    (stale, moved as usize)
 }
 
 /// Since start: `[textures_moved, bytes_moved, kept_dropped_from_sparse, moves_refused]`.
@@ -4668,17 +4722,19 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         Got::Card(hosted, plan) => (hosted, plan),
     };
     let began = std::time::Instant::now();
-    let read = crate::host::host()
-        .zip(hosted.made())
-        .and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total));
+    let read = crate::host::host().zip(hosted.made()).and_then(|(host, texture)| {
+        host.read_now(texture, &plan.parts, plan.total, |bytes| {
+            // SAFETY: `read_now` waited for this plan's copies. Only the
+            // initialized row bytes of each footprint are read, never padding.
+            unsafe { tight(bytes.as_ptr().cast(), &plan.parts, plan.rows, plan.row_bytes) }
+        })
+    });
     add(WAIT_US, began.elapsed().as_micros() as u64);
     let Some(bytes) = read else {
         premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} could not be read back from the card"));
         return None;
     };
     add(IMAGES_CARD, 1);
-    // SAFETY: the read-back buffer's bytes hold each footprint.
-    let bytes = unsafe { tight(bytes.as_ptr(), &plan.parts, plan.rows, plan.row_bytes) };
     Some(plan.image(bytes))
 }
 
