@@ -3409,17 +3409,71 @@ pub(crate) fn released(at: usize, len: usize) {
 /// Beside it, from the same look-up, the address of that top level's instance array
 /// ([`SLOT_INSTANCES`]): for the empty top level, or one with no instances, the pool's start
 /// (a top level with no instances has no hit, so it is not read).
-/// One-shot hold-back step (`W11A-10`, `47-clancy-larp 4498185`): latches `start` on the run's
-/// first non-zero trace frame and never re-arms after pause/map/loading gaps (which previously
-/// left temporal RT buffers stale as coloured grain). Returns `(held, started)`.
-fn rt_hold_step(start: &AtomicU64, now: u64, frames: u64) -> (bool, bool) {
-    let started = start.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed).is_ok();
-    (now.saturating_sub(start.load(Ordering::Relaxed)) < frames, started)
+/// Monotonic count of full BLAS builds + rehydrates across the run (never reset by
+/// periodic stat logging), used by [`rt_held_back`] (`W11A++-10`) to distinguish a
+/// real save reload (`>= 256` world builds across a `> 30`-frame gap) from a pause/map gap.
+static WORLD_BUILDS: AtomicU64 = AtomicU64::new(0);
+
+/// Frame-gap threshold (`> 30` frames without traces) before [`rt_hold_step`] checks
+/// for a save reload (`W11A++-10`, `60-vodka-rdna a2a79f0`, `VGLALALA`, GPL-3.0-or-later).
+const RT_HOLD_GAP_FRAMES: u64 = 30;
+/// Minimum new BLAS builds + rehydrates across a gap to re-arm the AMD RT hold-back.
+const RT_HOLD_REARM_BUILDS: u64 = 256;
+
+/// Lock-free same-frame fast path + serialized frame-transition state for [`rt_hold_step`].
+struct RtHoldState {
+    /// Highest frame whose transition has already been published (stored AFTER `start`).
+    fast_frame: AtomicU64,
+    start: AtomicU64,
+    /// `(last_frame, last_builds)` updated once per advancing trace frame.
+    gate: Mutex<(u64, u64)>,
 }
 
-/// Hold back the first N RT-tracing frames once at world entry (`30-port-gellhorn 08c5d70`,
-/// GPL-3.0-or-later; one-shot fix from `47-clancy-larp 4498185`): defaults to 60 frames on AMD
-/// (prevents world-entry `0x887A0006` hangs) and 0 on NVIDIA/Intel.
+impl RtHoldState {
+    const fn new() -> Self {
+        Self {
+            fast_frame: AtomicU64::new(0),
+            start: AtomicU64::new(0),
+            gate: Mutex::new((0, 0)),
+        }
+    }
+}
+
+/// Hold-back state step (`W11A-10` `47-clancy-larp 4498185` + `W11A++-10`
+/// `60-vodka-rdna a2a79f0`, `VGLALALA`, GPL-3.0-or-later): latches `start` on the run's
+/// first non-zero trace frame and re-arms strictly on a genuine save reload
+/// (`now > last + 30 && builds - last_builds >= 256`), never on pause/map/phone gaps
+/// (which previously left temporal RT buffers stale as coloured grain). Returns `(held, started)`.
+fn rt_hold_step(state: &RtHoldState, now: u64, builds: u64, frames: u64) -> (bool, bool) {
+    let seen = state.fast_frame.load(Ordering::Acquire);
+    if seen != 0 && now <= seen {
+        return (now.saturating_sub(state.start.load(Ordering::Acquire)) < frames, false);
+    }
+    let mut g = state.gate.lock().unwrap_or_else(|e| e.into_inner());
+    let (last, prev_builds) = *g;
+    if last != 0 && now <= last {
+        return (now.saturating_sub(state.start.load(Ordering::Acquire)) < frames, false);
+    }
+    let started = if last == 0 {
+        state.start.store(now, Ordering::Release);
+        true
+    } else if now > last.saturating_add(RT_HOLD_GAP_FRAMES)
+        && builds.saturating_sub(prev_builds) >= RT_HOLD_REARM_BUILDS
+    {
+        state.start.store(now, Ordering::Release);
+        true
+    } else {
+        false
+    };
+    *g = (now, builds);
+    state.fast_frame.store(now, Ordering::Release);
+    (now.saturating_sub(state.start.load(Ordering::Acquire)) < frames, started)
+}
+
+/// Hold back the first N RT-tracing frames at world entry and genuine save reloads
+/// (`30-port-gellhorn 08c5d70`, `47-clancy-larp 4498185`, `60-vodka-rdna a2a79f0`,
+/// GPL-3.0-or-later): defaults to 60 frames on AMD (prevents world-entry/reload
+/// `0x887A0006` hangs) and 0 on NVIDIA/Intel.
 fn rt_held_back() -> bool {
     static FRAMES: OnceLock<u64> = OnceLock::new();
     let frames = *FRAMES.get_or_init(|| {
@@ -3430,7 +3484,7 @@ fn rt_held_back() -> bool {
             tracing::info!(
                 frames = n,
                 amd,
-                "host ray tracing: holding back first {n} frames at world entry, once a run (LARP_RT_HOLD_FRAMES=0 traces them)"
+                "host ray tracing: holding back first {n} frames at world entry/reload (LARP_RT_HOLD_FRAMES=0 traces them)"
             );
         }
         n
@@ -3442,10 +3496,11 @@ fn rt_held_back() -> bool {
     if now == 0 {
         return false;
     }
-    static START: AtomicU64 = AtomicU64::new(0);
-    let (held, started) = rt_hold_step(&START, now, frames);
+    static STATE: RtHoldState = RtHoldState::new();
+    let builds = WORLD_BUILDS.load(Ordering::Relaxed);
+    let (held, started) = rt_hold_step(&STATE, now, builds, frames);
     if started {
-        tracing::info!(frame = now, frames, "host ray tracing: traces held for {frames} frames (world entered)");
+        tracing::info!(frame = now, frames, builds, "host ray tracing: traces held for {frames} frames (world entered / reload)");
     }
     held
 }
@@ -8356,7 +8411,28 @@ struct Described {
 /// field is not 0, an index buffer where there is an index format, a vertex buffer where there
 /// are vertices) is `stand_in` here, the others 0.
 fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
-    describe_words(read::<[u32; 14]>(g).ok_or(Refusal::Unreadable)?, stand_in)
+    describe_with(read::<[u32; 14]>(g), || read::<u32>(g), stand_in)
+}
+
+#[inline]
+fn describe_with(
+    full: Option<[u32; 14]>,
+    read_type: impl FnOnce() -> Option<u32>,
+    stand_in: u64,
+) -> Result<Described, Refusal> {
+    match full {
+        Some(w) => describe_words(w, stand_in),
+        None => {
+            // Shorter procedural AABB records at page boundaries can fail the 56-byte
+            // triangle-descriptor read while still having a readable non-zero type dword
+            // (`W12A-18b`, `04-jaxe 519df9f`, `MrEikka`, GPL-3.0-or-later).
+            if read_type().is_some_and(|ty| ty != 0) {
+                Err(Refusal::Procedural)
+            } else {
+                Err(Refusal::Unreadable)
+            }
+        }
+    }
 }
 
 #[inline]
@@ -8719,8 +8795,18 @@ fn geometry(
     ),
     Refusal,
 > {
+    let words = match read::<[u32; 14]>(g) {
+        Some(w) => w,
+        None => {
+            return if read::<u32>(g).is_some_and(|ty| ty != 0) {
+                Err(Refusal::Procedural)
+            } else {
+                Err(Refusal::Unreadable)
+            };
+        }
+    };
     geometry_from_words(
-        read::<[u32; 14]>(g).ok_or(Refusal::Unreadable)?,
+        words,
         None,
         copies,
         shadow_cache,
@@ -12234,6 +12320,10 @@ fn record_jobs(
         if n != 0 {
             C[idx].fetch_add(n, Ordering::Relaxed);
         }
+    }
+    let world_builds_delta = kind_counts[0].saturating_add(kind_counts[3]);
+    if world_builds_delta != 0 {
+        WORLD_BUILDS.fetch_add(world_builds_delta, Ordering::Relaxed);
     }
     if in_place_pos != 0 {
         POS[X_IN_PLACE].fetch_add(in_place_pos, Ordering::Relaxed);
@@ -17089,17 +17179,50 @@ mod live_parts_tests {
     }
 
     #[test]
-    fn rt_hold_once_stale_live_trim_and_instance_array_toctou() {
-        use std::sync::{Arc, RwLock, atomic::AtomicU64};
-        use super::{publish_instance_array, rt_hold_step, take_stale_live, unless_same};
+    fn describe_page_boundary_procedural_fallback() {
+        use super::{Refusal, describe_with};
+        // Full 56-byte read fails at a page boundary, but the leading type dword is non-zero -> Procedural.
+        assert_eq!(describe_with(None, || Some(1), 0).err(), Some(Refusal::Procedural));
+        // Full read fails and type dword is 0 (triangle record) or itself unreadable -> Unreadable.
+        assert_eq!(describe_with(None, || Some(0), 0).err(), Some(Refusal::Unreadable));
+        assert_eq!(describe_with(None, || None, 0).err(), Some(Refusal::Unreadable));
+        // Full read succeeds with procedural type -> Procedural without invoking fallback.
+        let mut proc_words = [0u32; 14];
+        proc_words[0] = 1;
+        assert_eq!(
+            describe_with(Some(proc_words), || panic!("fallback should not run"), 0).err(),
+            Some(Refusal::Procedural),
+        );
+    }
 
-        // W11A-10: one-shot hold at first non-zero frame; never re-arms after a huge gap.
-        let start = AtomicU64::new(0);
-        assert_eq!(rt_hold_step(&start, 100, 60), (true, true));
-        assert_eq!(rt_hold_step(&start, 159, 60), (true, false));
-        assert_eq!(rt_hold_step(&start, 160, 60), (false, false));
-        assert_eq!(rt_hold_step(&start, 10_000, 60), (false, false));
-        assert_eq!(start.load(std::sync::atomic::Ordering::Relaxed), 100);
+    #[test]
+    fn rt_hold_once_stale_live_trim_and_instance_array_toctou() {
+        use std::sync::{Arc, RwLock, atomic::{AtomicU64, Ordering}};
+        use super::{RtHoldState, publish_instance_array, rt_hold_step, take_stale_live, unless_same};
+
+        // W11A-10 + W11A++-10: initial world-entry hold; pause/map/phone gaps (<256 builds)
+        // never re-arm; steady streaming (<=30-frame gap, even >=256 builds) never re-arms;
+        // genuine save reload (>30-frame gap AND >=256 BLAS builds+rehydrates) re-arms cleanly.
+        let hold = RtHoldState::new();
+        assert_eq!(rt_hold_step(&hold, 100, 10, 60), (true, true));
+        assert_eq!(rt_hold_step(&hold, 100, 10, 60), (true, false)); // same-frame fast path
+        assert_eq!(rt_hold_step(&hold, 159, 50, 60), (true, false));
+        assert_eq!(rt_hold_step(&hold, 160, 50, 60), (false, false));
+
+        // Pause/map/phone gap: huge frame gap (10_000 > 160 + 30) but only 255 builds (< 256) -> no re-arm.
+        assert_eq!(rt_hold_step(&hold, 10_000, 305, 60), (false, false));
+        assert_eq!(hold.start.load(Ordering::Relaxed), 100);
+
+        // Dense streaming across exactly 30-frame gap with 500 builds -> boundary `now > last + 30` is false -> no re-arm.
+        assert_eq!(rt_hold_step(&hold, 10_030, 805, 60), (false, false));
+        assert_eq!(hold.start.load(Ordering::Relaxed), 100);
+
+        // Genuine second save reload: gap = 31 (> 30) AND delta_builds = 256 (>= 256) -> re-arms!
+        assert_eq!(rt_hold_step(&hold, 10_061, 1061, 60), (true, true));
+        assert_eq!(hold.start.load(Ordering::Relaxed), 10_061);
+        assert_eq!(rt_hold_step(&hold, 10_061, 1061, 60), (true, false)); // same-frame fast path sees re-arm
+        assert_eq!(rt_hold_step(&hold, 10_120, 1200, 60), (true, false));
+        assert_eq!(rt_hold_step(&hold, 10_121, 1200, 60), (false, false));
 
         // W11C-7j: retires only when already obsolete at the previous sweep, and skips busy locks.
         let cache: RwLock<Option<(u64, &'static str)>> = RwLock::new(Some((1, "v1")));
