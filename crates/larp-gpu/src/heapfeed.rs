@@ -332,18 +332,28 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     follow: Follow::new(),
 });
 
-/// The transient pool's title range `[from, to)` ([`transient_pool`]).
-static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-/// Bounding envelope `[min, max)` of all `layer_wrote` writes inside the fed heap
-/// so a single `WriteBufferImmediate` outside Frame Heaps 1–3 / Transient Pool
-/// never permanently forces all bulk `WriteBack > 16 KiB` writes onto `DIRECT_LOCKS`.
-static LAYER_ENV: [AtomicUsize; 2] = [AtomicUsize::new(usize::MAX), AtomicUsize::new(0)];
+/// Read-mostly transient pool range and `layer_wrote` bounding envelope,
+/// isolated on their own 64-byte cache line away from `FEED: Mutex<Feed>`.
+#[repr(C, align(64))]
+struct WriteBackRegions {
+    /// The transient pool's title range `[from, to)` ([`transient_pool`]).
+    transient: [AtomicU64; 2],
+    /// Bounding envelope `[min, max)` of all `layer_wrote` writes inside the fed heap
+    /// so a single `WriteBufferImmediate` outside Frame Heaps 1–3 / Transient Pool
+    /// never permanently forces all bulk `WriteBack > 16 KiB` writes onto `DIRECT_LOCKS`.
+    layer_env: [AtomicUsize; 2],
+}
+
+static WRITEBACK_REGIONS: WriteBackRegions = WriteBackRegions {
+    transient: [const { AtomicU64::new(0) }; 2],
+    layer_env: [AtomicUsize::new(usize::MAX), AtomicUsize::new(0)],
+};
 
 /// The title's transient pool is `[range.0, range.1)` of title memory: the
 /// check leaves it out ([`flipped`]).
 pub fn transient_pool(range: (usize, usize)) {
-    TRANSIENT[0].store(range.0 as u64, Ordering::Relaxed);
-    TRANSIENT[1].store(range.1 as u64, Ordering::Relaxed);
+    WRITEBACK_REGIONS.transient[0].store(range.0 as u64, Ordering::Relaxed);
+    WRITEBACK_REGIONS.transient[1].store(range.1 as u64, Ordering::Relaxed);
 }
 
 /// `LARP_HEAP_CHECK=1` (diagnostics builds): the check of what went up
@@ -2199,6 +2209,35 @@ fn can_direct_slow(from: usize, to: usize, event: Event, fh_target: u64, other_t
     }
 }
 
+/// Outlined bulk `Event::WriteBack > 16 KiB` stripe-lock classification so the
+/// 99% hot path in [`written`] (`WriteBack <= 16 KiB` and `Transient*`) stays
+/// compact in L1I/OpCache and never touches [`WRITEBACK_REGIONS`] or
+/// [`FRAME_HEAPS`] cache lines.
+#[inline(never)]
+fn writeback_needs_stripe_lock_slow(from: usize, to: usize, known_in_fh: bool) -> bool {
+    let layer_overlaps = if META.layer_in_fed_heap.load(Ordering::Acquire) {
+        let lmin = WRITEBACK_REGIONS.layer_env[0].load(Ordering::Acquire);
+        let lmax = WRITEBACK_REGIONS.layer_env[1].load(Ordering::Acquire);
+        from < lmax && to > lmin
+    } else {
+        false
+    };
+    let transient = (
+        WRITEBACK_REGIONS.transient[0].load(Ordering::Relaxed) as usize,
+        WRITEBACK_REGIONS.transient[1].load(Ordering::Relaxed) as usize,
+    );
+    needs_stripe_lock_for_range_ex(
+        Event::WriteBack,
+        from,
+        to,
+        true,
+        known_in_fh,
+        layer_overlaps,
+        transient,
+        &FRAME_HEAPS,
+    )
+}
+
 #[inline(always)]
 fn dispatch_direct_write(
     start: usize,
@@ -2209,27 +2248,17 @@ fn dispatch_direct_write(
     lockless: bool,
     known_in_fh: bool,
 ) {
-    let layer_overlaps = if META.layer_in_fed_heap.load(Ordering::Acquire) {
-        let lmin = LAYER_ENV[0].load(Ordering::Acquire);
-        let lmax = LAYER_ENV[1].load(Ordering::Acquire);
-        from < lmax && to > lmin
+    let use_locks = if !lockless {
+        true
+    } else if event == Event::WriteBack {
+        if to - from <= LOCKLESS_WRITEBACK_MAX {
+            false
+        } else {
+            writeback_needs_stripe_lock_slow(from, to, known_in_fh)
+        }
     } else {
-        false
+        needs_stripe_lock_with(event, to - from, true)
     };
-    let transient = (
-        TRANSIENT[0].load(Ordering::Relaxed) as usize,
-        TRANSIENT[1].load(Ordering::Relaxed) as usize,
-    );
-    let use_locks = needs_stripe_lock_for_range_ex(
-        event,
-        from,
-        to,
-        lockless,
-        known_in_fh,
-        layer_overlaps,
-        transient,
-        &FRAME_HEAPS,
-    );
     if outside_cards_own_envelope(from, to) {
         direct_write_whole(start, direct, from, to, event, use_locks);
     } else {
@@ -2633,8 +2662,8 @@ pub(crate) fn layer_wrote(at: usize, len: usize) {
     if end != 0 && at < end && at.saturating_add(len) > start {
         let from = at.max(start);
         let to = at.saturating_add(len).min(end);
-        LAYER_ENV[0].fetch_min(from, Ordering::AcqRel);
-        LAYER_ENV[1].fetch_max(to, Ordering::AcqRel);
+        WRITEBACK_REGIONS.layer_env[0].fetch_min(from, Ordering::AcqRel);
+        WRITEBACK_REGIONS.layer_env[1].fetch_max(to, Ordering::AcqRel);
         META.layer_in_fed_heap.store(true, Ordering::Release);
         written(at, len, Event::Layer);
     }
@@ -2731,7 +2760,10 @@ fn check() {
     const CHUNK: usize = 1 << 20;
     let feed = feed();
     let (Some(heap), Some(model)) = (&feed.heap, &feed.model) else { return };
-    let transient = (TRANSIENT[0].load(Ordering::Relaxed) as usize, TRANSIENT[1].load(Ordering::Relaxed) as usize);
+    let transient = (
+        WRITEBACK_REGIONS.transient[0].load(Ordering::Relaxed) as usize,
+        WRITEBACK_REGIONS.transient[1].load(Ordering::Relaxed) as usize,
+    );
     // Not before the transient pool is known: its pages would be compared.
     if transient.0 >= transient.1 {
         return;
@@ -3376,7 +3408,10 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
     let mut feed = feed();
     let Feed { heap, model, follow, cards_own, regions, .. } = &mut *feed;
     let (Some(heap), Some(model)) = (heap.as_ref(), model.as_ref()) else { return };
-    let transient = (TRANSIENT[0].load(Ordering::Relaxed) as usize, TRANSIENT[1].load(Ordering::Relaxed) as usize);
+    let transient = (
+        WRITEBACK_REGIONS.transient[0].load(Ordering::Relaxed) as usize,
+        WRITEBACK_REGIONS.transient[1].load(Ordering::Relaxed) as usize,
+    );
     let late = FLIPS.load(Ordering::Relaxed).saturating_sub(sent.recorded);
     let mut now: Vec<u8> = Vec::new();
     for &(address, len, asker) in ranges {

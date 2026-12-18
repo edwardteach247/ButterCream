@@ -113,6 +113,7 @@ std::arch::global_asm!(
     "2:",
     "cmp r8, 64",
     "jb 21f",
+    "20:",
     "vmovdqu ymm0, ymmword ptr [rdx]",
     "vmovdqu ymm1, ymmword ptr [rdx + 32]",
     "vmovdqa ymmword ptr [rcx], ymm0",
@@ -166,10 +167,15 @@ std::arch::global_asm!(
     "movzx eax, byte ptr [rdx]",
     "mov byte ptr [rcx], al",
     "jmp 9f",
-    // 32 <= len < 128 (avoid double-writing the exact same 64B WC line when len == 64)
+    // 32 <= len < 128: when `64 <= len < 128` and `dst` is already 64B-aligned
+    // (e.g. `92 B` `drawpacket_build` WC announcements), route straight into `20:`
+    // (`64B + 32B + non-overlapping aligned tail`) so we never re-open completed
+    // WC line 0 or split the 64B cache-line boundary via `[rcx + r8 - 64/-32]`.
     "3:",
     "cmp r8, 64",
     "jb 4f",
+    "test cl, 63",
+    "jz 20b",
     "vmovdqu ymm0, ymmword ptr [rdx]",
     "vmovdqu ymm1, ymmword ptr [rdx + 32]",
     "je 31f",
