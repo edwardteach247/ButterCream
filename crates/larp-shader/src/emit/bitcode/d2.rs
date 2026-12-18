@@ -4047,8 +4047,7 @@ mod tests {
         m.write();
     }
 
-    #[test]
-    fn d2_4_merges_shifted_clamped_scalar_srv_loads() {
+    fn shifted_clamped_scalar_srv_loads(bounded: bool) -> Vec<Option<(u32, u64)>> {
         let (mut m, b) = base_module();
         let i32t = m.int(32);
         let i8t = m.int(8);
@@ -4085,8 +4084,13 @@ mod tests {
         let (mask1, undef_i, undef_h) = (m.i8(1), m.undef(i32t), m.undef(handle_ty));
         let props = m.aggregate(props_ty, &[k11, zero]);
         let h = m.call(b, ann_fn, vec![k216, undef_h, props]);
-        let base = m.call(b, gid_fn, vec![k94, zero]);
-        let shift = m.call(b, gid_fn, vec![k94, one]);
+        let mut base = m.call(b, gid_fn, vec![k94, zero]);
+        let mut shift = m.call(b, gid_fn, vec![k94, one]);
+        if bounded {
+            let (low, twelve) = (m.i32(0xFFFF), m.i32(12));
+            base = m.bin(b, Bin::And, base, low);
+            shift = m.bin(b, Bin::And, shift, twelve);
+        }
         let emit_shifted = |m: &mut Module, addr: V| {
             let sum = m.bin(b, Bin::Add, addr, shift);
             let ovf = m.cmp(b, pred::IULT, sum, shift);
@@ -4103,18 +4107,26 @@ mod tests {
         m.terminate(b, Term::Ret);
 
         let ctx = compute_ctx([64, 1, 1], Some(32), 32);
-        assert!(m.deschoist_merge_srv_loads(&ctx));
-        let loads: Vec<u32> = m.blocks[b]
+        m.deschoist_merge_srv_loads(&ctx);
+        m.write();
+        m.blocks[b]
             .body
             .iter()
-            .copied()
-            .filter(|&i| matches!(m.insts[i as usize].op, Op::Call(f, _) if m.dx_name(f) == "rawBufferLoad.f32"))
-            .collect();
-        assert_eq!(loads.len(), 1, "three shifted scalar loads merged into one 3-wide load");
-        if let Op::Call(_, args) = &m.insts[loads[0] as usize].op {
-            assert_eq!(m.int_k(args[4]), Some((8, 7)));
-        }
-        m.write();
+            .filter_map(|&i| match &m.insts[i as usize].op {
+                Op::Call(f, args) if m.dx_name(*f) == "rawBufferLoad.f32" => Some(m.int_k(args[4])),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn d2_4_merges_shifted_clamped_scalar_srv_loads_proven_in_range() {
+        assert_eq!(shifted_clamped_scalar_srv_loads(true), vec![Some((8, 7))]);
+    }
+
+    #[test]
+    fn d2_4_keeps_shifted_clamped_scalar_srv_loads_that_may_saturate() {
+        assert_eq!(shifted_clamped_scalar_srv_loads(false), vec![Some((8, 1)); 3]);
     }
 
     #[test]

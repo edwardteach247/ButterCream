@@ -3537,7 +3537,7 @@ fn lds_reads(inst: &Inst) -> bool {
                     || name.starts_with("ds_append")
                     || name.starts_with("ds_consume"))
         }
-        LdsUse::Barrier | LdsUse::None => false,
+        LdsUse::CommAtomic(_) | LdsUse::Barrier | LdsUse::None => false,
     }
 }
 
@@ -9868,19 +9868,21 @@ impl<'a> Lower<'a> {
         let [Operand::Scalar { code, .. }, IDENTITY] = src[..] else {
             return false;
         };
-        let plain = |inst: &Inst| match &inst.fields {
-            Fields::Valu(v)
-                if v.dpp.is_none()
-                    && v.sdwa.is_none()
-                    && v.abs == 0
-                    && v.neg == 0
-                    && !v.clamp
-                    && v.omod == 0 =>
-            {
-                Some(v.src.as_slice())
+        fn plain(inst: &Inst) -> Option<&[Operand]> {
+            match &inst.fields {
+                Fields::Valu(v)
+                    if v.dpp.is_none()
+                        && v.sdwa.is_none()
+                        && v.abs == 0
+                        && v.neg == 0
+                        && !v.clamp
+                        && v.omod == 0 =>
+                {
+                    Some(v.src.as_slice())
+                }
+                _ => None,
             }
-            _ => None,
-        };
+        }
         let (Some(eq), Some(delta), Some(add)) = (plain(matches), plain(step), plain(advance))
         else {
             return false;
