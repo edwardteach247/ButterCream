@@ -14,7 +14,22 @@ const EXIT_BINDING: &[u8] = b"\xfd\xff\x28\x00\x00\x00pause_menu.DataProvider.Ex
 \xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x0e\x00\x00\x00\x00\x00\x00\x00\
 \xfd\xff\x16\x00\x00\x00PREFAB_List_Item_Exit";
 const NAME_AT: usize = 6 + "pause_menu.DataProvider.".len();
+const ORIG_NAME: &[u8; 15] = b"ExitGameVisible";
 const BOUND_TO: &[u8; 15] = b"SavingAvailable";
+const PATCHED_EXIT_BINDING: [u8; EXIT_BINDING.len()] = {
+    let mut buf = [0u8; EXIT_BINDING.len()];
+    let mut i = 0;
+    while i < EXIT_BINDING.len() {
+        buf[i] = EXIT_BINDING[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < BOUND_TO.len() {
+        buf[NAME_AT + j] = BOUND_TO[j];
+        j += 1;
+    }
+    buf
+};
 const LOOKED_AT: usize = 0x1_0000;
 
 static ON: AtomicBool = AtomicBool::new(false);
@@ -82,31 +97,68 @@ pub fn patch_inflated(out: &mut [u8]) {
     }
 }
 
-fn bind_exit(out: &mut [u8]) -> bool {
-    let needle = EXIT_BINDING;
-    if out.len() < needle.len() || out.len() > LOOKED_AT {
+/// Restores `SavingAvailable` back to `ExitGameVisible` inside the exact
+/// `EXIT_BINDING` record so `settings::pause` can validate a full inflated RBF
+/// (which may exceed [`LOOKED_AT`], e.g. the `106,766`-byte `screen` file)
+/// against its stock BLAKE3 digest. Returns the restored 15-byte name range if
+/// the patched binding was found.
+pub(crate) fn undo_in_place_for_verify(buf: &mut [u8]) -> Option<std::ops::Range<usize>> {
+    let at = find_binding(buf, &PATCHED_EXIT_BINDING)?;
+    let name = at + NAME_AT..at + NAME_AT + BOUND_TO.len();
+    buf[name.clone()].copy_from_slice(ORIG_NAME);
+    Some(name)
+}
+
+#[cfg(test)]
+pub(crate) const fn binding_bytes() -> &'static [u8] {
+    EXIT_BINDING
+}
+
+#[cfg(test)]
+pub(crate) const fn patched_binding_bytes() -> &'static [u8] {
+    &PATCHED_EXIT_BINDING
+}
+
+#[cfg(test)]
+pub(crate) fn apply_binding_in_place_for_test(buf: &mut [u8]) -> bool {
+    let Some(at) = find_binding(buf, EXIT_BINDING) else {
         return false;
+    };
+    buf[at + NAME_AT..][..BOUND_TO.len()].copy_from_slice(BOUND_TO);
+    true
+}
+
+fn find_binding(out: &[u8], needle: &[u8]) -> Option<usize> {
+    if out.len() < needle.len() {
+        return None;
     }
     // Wave B.4 (Wall V2-17): fast anchor-byte scan on the rare `0xfd` lead byte
-    // + 4-byte prefix check instead of O(N*M) `windows(needle.len())` equality.
+    // + 2-byte prefix and tail check instead of O(N*M) `windows` equality.
     let first = needle[0];
     let second = needle[1];
     let last_idx = needle.len() - 1;
     let last = needle[last_idx];
     let limit = out.len() - needle.len();
     let mut i = 0usize;
-    let mut found = None;
     while i <= limit {
-        // SAFETY: `i <= limit`, so `i + needle.len() <= out.len()`.
-        if out[i] == first && out[i + 1] == second && out[i + last_idx] == last {
-            if &out[i..i + needle.len()] == needle {
-                found = Some(i);
-                break;
-            }
+        // `i <= limit`, so `i + needle.len() <= out.len()`.
+        if out[i] == first
+            && out[i + 1] == second
+            && out[i + last_idx] == last
+            && &out[i..i + needle.len()] == needle
+        {
+            return Some(i);
         }
         i += 1;
     }
-    let Some(at) = found else {
+    None
+}
+
+fn bind_exit(out: &mut [u8]) -> bool {
+    if out.len() > LOOKED_AT {
+        return false;
+    }
+    let Some(at) = find_binding(out, EXIT_BINDING) else {
         return false;
     };
     out[at + NAME_AT..][..BOUND_TO.len()].copy_from_slice(BOUND_TO);
@@ -135,7 +187,33 @@ mod tests {
 
     #[test]
     fn the_name_it_becomes_is_as_long() {
-        assert_eq!(BOUND_TO.len(), "ExitGameVisible".len());
-        assert_eq!(&EXIT_BINDING[NAME_AT..NAME_AT + 15], b"ExitGameVisible");
+        assert_eq!(BOUND_TO.len(), ORIG_NAME.len());
+        assert_eq!(&EXIT_BINDING[NAME_AT..NAME_AT + 15], ORIG_NAME);
+        assert_eq!(PATCHED_EXIT_BINDING.len(), EXIT_BINDING.len());
+        assert_eq!(&PATCHED_EXIT_BINDING[NAME_AT..NAME_AT + 15], BOUND_TO);
+        assert_eq!(&PATCHED_EXIT_BINDING[..NAME_AT], &EXIT_BINDING[..NAME_AT]);
+        assert_eq!(
+            &PATCHED_EXIT_BINDING[NAME_AT + 15..],
+            &EXIT_BINDING[NAME_AT + 15..]
+        );
+    }
+
+    #[test]
+    fn undo_restores_buffers_larger_than_single_chunk_limit() {
+        let offset = LOOKED_AT + 1234;
+        let mut stock = vec![0x5au8; 106_766];
+        stock[offset..offset + EXIT_BINDING.len()].copy_from_slice(EXIT_BINDING);
+        let mut patched = stock.clone();
+        // `bind_exit` caps single DirectStorage inflated chunks at `LOOKED_AT`,
+        // while `undo_in_place_for_verify` scans the full `106,766`-byte RBF.
+        assert!(!bind_exit(&mut patched));
+        assert!(bind_exit(&mut patched[LOOKED_AT..]));
+        assert_ne!(patched, stock);
+        assert_eq!(
+            undo_in_place_for_verify(&mut patched),
+            Some(offset + NAME_AT..offset + NAME_AT + BOUND_TO.len())
+        );
+        assert_eq!(patched, stock);
+        assert_eq!(undo_in_place_for_verify(&mut patched), None);
     }
 }
