@@ -277,6 +277,11 @@ fn alias_dest_barriers(
         before.push(b);
         after.push(a);
     }
+    if before.len() > 1 {
+        let shape = to_copy.shape();
+        crate::barriers::coalesce_texture_barriers(shape, &mut before);
+        crate::barriers::coalesce_texture_barriers(shape, &mut after);
+    }
     (before, after)
 }
 
@@ -962,5 +967,43 @@ mod alias_tests {
         assert_eq!(after.sync, [SYNC_COPY, SYNC_ALL_SHADING]);
         assert_eq!(after.access, [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE]);
         assert_eq!(after.layout, [LAYOUT_COMMON, LAYOUT_COMMON]);
+    }
+
+    #[test]
+    fn alias_dest_barriers_coalesce_full_subresource_set_to_whole() {
+        let [before_spec, after_spec] = super::ALIAS_COMMON_SPECS;
+        let shape = [4u32, 6, 1];
+        let mut before: Vec<_> = (0..(shape[0] * shape[1]))
+            .map(|sub| {
+                crate::barriers::texture_for_test(
+                    before_spec.sync,
+                    before_spec.access,
+                    before_spec.layout,
+                    0x1000,
+                    [sub, 0, 0, 0, 0, 0],
+                )
+            })
+            .collect();
+        let mut after: Vec<_> = (0..(shape[0] * shape[1]))
+            .map(|sub| {
+                crate::barriers::texture_for_test(
+                    after_spec.sync,
+                    after_spec.access,
+                    after_spec.layout,
+                    0x1000,
+                    [sub, 0, 0, 0, 0, 0],
+                )
+            })
+            .collect();
+        crate::barriers::coalesce_texture_barriers(shape, &mut before);
+        crate::barriers::coalesce_texture_barriers(shape, &mut after);
+        assert_eq!(before.len(), 1);
+        assert_eq!(after.len(), 1);
+        assert_eq!(before[0].sub, crate::barriers::WHOLE);
+        assert_eq!(after[0].sub, crate::barriers::WHOLE);
+        assert_eq!(before[0].sync, before_spec.sync);
+        assert_eq!(before[0].access, before_spec.access);
+        assert_eq!(after[0].sync, after_spec.sync);
+        assert_eq!(after[0].access, after_spec.access);
     }
 }
