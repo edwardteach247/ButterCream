@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     2-Stage Fat-LTO + LLVM Profile-Guided Optimization (PGO) build pipeline for ButterCreme-FullNative.
 .DESCRIPTION
@@ -8,8 +8,8 @@
     `std::process::exit(0)` on Windows. Training runs execute `tour-explosion maxfps144`, `tour-explosion 1440p`,
     and `tour-explosion infgpu` (CPU-bound hot paths + full multi-biome city tour + Z-ROX vehicle-spawn &
     explosion chaos) against an isolated `LARP_CACHE_DIR`. `llvm-profdata merge` combines all `.profraw` files
-    into `merged.profdata`. Stage 2 compiles the final PGO + `x86-64-v3` release binary (default `lto="fat"`,
-    `codegen-units=1`; opt-in `-Stage2Lto thin`, `-Stage2Cgu <n>`, and `-HotCallsiteThreshold <n>` for LTO/inliner A/B).
+    into `merged.profdata`. Stage 2 compiles the final PGO + `x86-64-v3` release binary (default `lto="thin"`,
+    `codegen-units=1`, `-HotCallsiteThreshold 750` — proven V5-A1 winner; opt-in `-Stage2Lto fat`, `-Stage2Cgu <n>`, and `-HotCallsiteThreshold <n>` for LTO/inliner A/B).
 .EXAMPLE
     .\scripts\build-pgo.ps1
 .EXAMPLE
@@ -24,11 +24,11 @@ param(
     [string]$CacheDir = $(Join-Path $env:LOCALAPPDATA 'larp\cache'),
     [string]$WarmMode = 'used_only',
     [ValidateSet('fat', 'thin')]
-    [string]$Stage2Lto = 'fat',
+    [string]$Stage2Lto = 'thin',
     [ValidateRange(1, 256)]
     [int]$Stage2Cgu = 1,
     [ValidateRange(0, 100000)]
-    [int]$HotCallsiteThreshold = 0,
+    [int]$HotCallsiteThreshold = 750,
     [switch]$SkipTrain,
     [switch]$AlsoBuildDiag,
     [switch]$AlsoBuildDiagAndTracy
