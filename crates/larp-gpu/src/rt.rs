@@ -8344,6 +8344,7 @@ fn fast_trace_flags_with(mode: u8, minimize: bool, top: bool, flags: u32) -> u32
     out
 }
 
+#[cfg(test)]
 #[inline]
 fn fast_trace_flags(mode: u8, top: bool, flags: u32) -> u32 {
     fast_trace_flags_with(mode, rt_minimize_memory(), top, flags)
