@@ -13,8 +13,8 @@
 //!   feeding thread's stack into the working set.
 
 use std::ffi::c_void;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering, Ordering::Relaxed};
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63,6 +63,7 @@ const AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED: i32 = 0x8889_000E_u32 as i32;
 const AUDCLNT_E_ENDPOINT_CREATE_FAILED: i32 = 0x8889_000F_u32 as i32;
 const AUDCLNT_E_SERVICE_NOT_RUNNING: i32 = 0x8889_0010_u32 as i32;
 const E_ABORT: i32 = 0x8000_4004_u32 as i32;
+const E_FAIL: i32 = 0x8000_4005_u32 as i32;
 const AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM: u32 = 0x8000_0000;
 const AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY: u32 = 0x0800_0000;
 
@@ -96,7 +97,67 @@ const GET_DEVICE_PERIOD: usize = 9;
 const GET_SERVICE: usize = 14;
 const GET_BUFFER: usize = 3;
 
-static ORIGINAL: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
+/// Per-vtable original method pointers, published via `OnceLock` before the
+/// vtable slot is atomically swapped with `Release` ordering. Only installation
+/// acquires `PATCH`; distinct COM implementations retain their own originals.
+struct HookSlot([OnceLock<(usize, usize)>; 4]);
+
+impl HookSlot {
+    const fn new() -> Self {
+        Self([const { OnceLock::new() }; 4])
+    }
+
+    fn original_for(&self, table: *mut usize) -> Option<usize> {
+        let mut originals = self.0.iter().filter_map(OnceLock::get);
+        if let Some(&(_, original)) = originals.clone().find(|(key, _)| *key == table as usize) {
+            return Some(original);
+        }
+        // A copied vtable retains the hook; forward only when unambiguous.
+        let &(_, original) = originals.next()?;
+        originals.all(|&(_, other)| other == original).then_some(original)
+    }
+
+    #[cfg(windows)]
+    fn install(&self, table: *mut usize, slot: usize, ours: usize) -> bool {
+        use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+        use windows_sys::Win32::System::Memory::{PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualProtect};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        static PATCH: Mutex<()> = Mutex::new(());
+        let _guard = lock(&PATCH);
+        if self.0.iter().filter_map(OnceLock::get).any(|(key, _)| *key == table as usize) {
+            return true;
+        }
+        // SAFETY: callers supply a live, aligned COM vtable; PATCH serializes our writes.
+        let (entry, original) = unsafe {
+            let entry = table.add(slot);
+            (entry, entry.read())
+        };
+        if original == ours {
+            return self.original_for(table).is_some();
+        }
+        let Some(record) = self.0.iter().find(|record| record.get().is_none()) else {
+            return false;
+        };
+        if !pin(table as usize) {
+            return false;
+        }
+        // SAFETY: known COM slot in a pinned table, pointer-sized and naturally aligned.
+        unsafe {
+            let mut old: PAGE_PROTECTION_FLAGS = 0;
+            if VirtualProtect(entry.cast(), size_of::<usize>(), PAGE_READWRITE, &mut old) == 0 {
+                return false;
+            }
+            let _ = record.set((table as usize, original));
+            AtomicUsize::from_ptr(entry).store(ours, Ordering::Release);
+            let mut back: PAGE_PROTECTION_FLAGS = 0;
+            VirtualProtect(entry.cast(), size_of::<usize>(), old, &mut back);
+            FlushInstructionCache(GetCurrentProcess(), entry.cast(), size_of::<usize>());
+        }
+        true
+    }
+}
+
+static HOOKS: [HookSlot; 5] = [const { HookSlot::new() }; 5];
 
 #[derive(Clone, Copy)]
 enum Hook {
@@ -107,8 +168,13 @@ enum Hook {
     Activate,
 }
 
-fn original(h: Hook) -> usize {
-    ORIGINAL[h as usize].load(Relaxed)
+fn original(h: Hook, this: Obj) -> Option<usize> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: a live COM object stores its vtable pointer in its first word.
+    let table = unsafe { this.cast::<*mut usize>().read() };
+    HOOKS[h as usize].original_for(table)
 }
 
 fn method(obj: Obj, slot: usize) -> usize {
@@ -142,7 +208,9 @@ fn frames_to_us(frames: u64, rate: u32) -> u64 {
 }
 
 unsafe extern "system" fn h_release(this: Obj) -> u32 {
-    let f = original(Hook::Release);
+    let Some(f) = original(Hook::Release, this) else {
+        return 0;
+    };
     // SAFETY: the original method of this object.
     let call = || unsafe { std::mem::transmute::<usize, ReleaseFn>(f)(this) };
     if this as usize != WATCHED_PTR.load(Relaxed) {
@@ -169,8 +237,11 @@ unsafe extern "system" fn h_activate(
     params: *const c_void,
     out: *mut Obj,
 ) -> i32 {
+    let Some(orig) = original(Hook::Activate, this) else {
+        return E_FAIL;
+    };
     // SAFETY: the original `IMMDevice::Activate` method of this object.
-    let f = unsafe { std::mem::transmute::<usize, ActivateFn>(original(Hook::Activate)) };
+    let f = unsafe { std::mem::transmute::<usize, ActivateFn>(orig) };
     let mut hr = unsafe { f(this, iid, clsctx, params, out) };
     const BACKOFF_MS: [u64; 3] = [50, 75, 100];
     for &delay in &BACKOFF_MS {
@@ -219,8 +290,11 @@ unsafe extern "system" fn h_initialize(
     format: *const c_void,
     session: *const Guid,
 ) -> i32 {
+    let Some(orig) = original(Hook::Initialize, this) else {
+        return E_FAIL;
+    };
     // SAFETY: the original method of this object.
-    let f = unsafe { std::mem::transmute::<usize, InitFn>(original(Hook::Initialize)) };
+    let f = unsafe { std::mem::transmute::<usize, InitFn>(orig) };
     let raise_to = i64::from(super::tuning().device_ms) * 10_000;
     let mut eff_mode = mode;
     let mut eff_flags = flags;
@@ -346,8 +420,11 @@ unsafe extern "system" fn h_initialize(
 }
 
 unsafe extern "system" fn h_service(this: Obj, iid: *const Guid, out: *mut Obj) -> i32 {
+    let Some(orig) = original(Hook::Service, this) else {
+        return E_FAIL;
+    };
     // SAFETY: the original method of this object.
-    let hr = unsafe { std::mem::transmute::<usize, ServiceFn>(original(Hook::Service))(this, iid, out) };
+    let hr = unsafe { std::mem::transmute::<usize, ServiceFn>(orig)(this, iid, out) };
     // SAFETY: the title's interface id.
     if hr >= 0 && !iid.is_null() && unsafe { *iid } == IID_AUDIO_RENDER_CLIENT {
         let client = lock(&CLIENTS)
@@ -373,8 +450,11 @@ unsafe extern "system" fn h_service(this: Obj, iid: *const Guid, out: *mut Obj) 
 }
 
 unsafe extern "system" fn h_get_buffer(this: Obj, frames: u32, out: *mut *mut u8) -> i32 {
+    let Some(orig) = original(Hook::GetBuffer, this) else {
+        return E_FAIL;
+    };
     // SAFETY: the original method of this object.
-    let hr = unsafe { std::mem::transmute::<usize, GetBufferFn>(original(Hook::GetBuffer))(this, frames, out) };
+    let hr = unsafe { std::mem::transmute::<usize, GetBufferFn>(orig)(this, frames, out) };
     if hr >= 0 && !out.is_null() && frames > 0 && super::lock::mode() != super::lock::Mode::Off {
         super::lock::this_thread_stack("the WASAPI feeding thread");
         let align = (*lock(&WATCHED)).map_or(8, |c| c.block_align.max(1));
@@ -389,23 +469,7 @@ unsafe extern "system" fn h_get_buffer(this: Obj, frames: u32, out: *mut *mut u8
 
 #[cfg(windows)]
 fn patch(table: *mut usize, slot: usize, ours: usize, hook: Hook) -> bool {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualProtect};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    // SAFETY: a vtable entry in a pinned system COM DLL.
-    unsafe {
-        let entry = table.add(slot);
-        let mut old: PAGE_PROTECTION_FLAGS = 0;
-        if VirtualProtect(entry.cast(), size_of::<usize>(), PAGE_READWRITE, &mut old) == 0 {
-            return false;
-        }
-        ORIGINAL[hook as usize].store(entry.read_volatile(), Relaxed);
-        entry.write_volatile(ours);
-        let mut back: PAGE_PROTECTION_FLAGS = 0;
-        VirtualProtect(entry.cast(), size_of::<usize>(), old, &mut back);
-        FlushInstructionCache(GetCurrentProcess(), entry.cast(), size_of::<usize>());
-    }
-    true
+    HOOKS[hook as usize].install(table, slot, ours)
 }
 
 #[cfg(windows)]
@@ -556,8 +620,11 @@ fn probe() -> Result<bool, String> {
             }
             let client_table = *(client as *const *mut usize);
             let render_table = *(render as *const *mut usize);
-            if client_table == render_table {
-                return Err("audio client and render client share one vtable".into());
+            if client_table == render_table
+                || device_table == client_table
+                || device_table == render_table
+            {
+                return Err("WASAPI device, audio client, and render client share a vtable".into());
             }
             Ok(Some((device_table, client_table, render_table)))
         })();
