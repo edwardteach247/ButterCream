@@ -74,20 +74,40 @@ const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 /// Idle hysteresis before releasing empty heaps above `spare_cap` (ms).
-/// Absorbs per-frame upload/scratch release waves while returning idle VRAM/RAM
-/// promptly (2.5 s) so streaming bursts do not hoard hundreds of MiB of empty heaps.
+/// Tight / PC pools return idle heaps promptly (2.5 s) so streaming bursts do
+/// not hoard hundreds of MiB of empty heaps; calm card VRAM (`< 82%` target on
+/// non-low-VRAM GPUs) holds empty 32 MiB card heaps for 15 s so brief streaming
+/// lulls (e.g. between explosion/city waves at 69% VRAM) do not drop heaps and
+/// immediately stall on a 24 ms synchronous `CreateHeap(32 MiB)` on the next wave.
 const IDLE_MS: u64 = 2_500;
+const IDLE_MS_CALM_CARD: u64 = 15_000;
+/// VRAM target usage threshold below which non-low-VRAM card pools get calm
+/// idle hysteresis & `CardPinned`/`CardUpload` burst slack.
+const CALM_CARD_VRAM_PERCENT: u32 = 82;
 /// Hard burst headroom above `spare_cap` before `put_back` immediately sheds
 /// excess empty heaps even within the idle hysteresis window.
 const BURST_SLACK: usize = 1;
 
 #[inline]
-const fn burst_slack_for(kind: usize) -> usize {
+const fn burst_slack_for(kind: usize, calm_vram: bool) -> usize {
     match kind {
-        // Long-lived pinned and ReBAR buffer-object heaps do not churn frame-to-frame;
-        // shed empty heaps immediately rather than hoarding 32 MiB VRAM spares.
-        6 | 7 => 0,
+        // Under tight/pressured/low VRAM, `CardPinned` and `CardUpload` shed empty
+        // heaps immediately (0 burst slack). When VRAM is comfortably calm (<82%
+        // target on non-low-VRAM GPUs), allow 1 heap of burst slack for
+        // `IDLE_MS_CALM_CARD` so BLAS/placed-shadow churn doesn't hit 24 ms `CreateHeap`.
+        6 | 7 => if calm_vram { BURST_SLACK } else { 0 },
         _ => BURST_SLACK,
+    }
+}
+
+#[inline]
+const fn idle_ms_for(card_pressure: bool, calm_vram: bool) -> u64 {
+    if card_pressure {
+        0
+    } else if calm_vram {
+        IDLE_MS_CALM_CARD
+    } else {
+        IDLE_MS
     }
 }
 
@@ -506,11 +526,13 @@ const fn spare_cap_for(kind: usize, card_pressure: bool, tight_vram: bool) -> us
 }
 
 #[inline]
-const fn trim_idle_cap_for(kind: usize, card_pressure: bool, tight_vram: bool) -> usize {
+const fn trim_idle_cap_for(kind: usize, card_pressure: bool, tight_vram: bool, calm_vram: bool) -> usize {
     match kind {
         1 => 1,
-        // Idle `CardPinned` spares retire after `IDLE_MS` -> 0 MiB steady-state VRAM cost.
-        6 => 0,
+        // Retain 1 warm 32 MiB `CardPinned` spare while VRAM is comfortably calm
+        // (<82% target) so BLAS slab waves don't drop & synchronously `CreateHeap`,
+        // tapering immediately back to 0 once VRAM crosses 82% or enters pressure.
+        6 => if !card_pressure && !tight_vram && calm_vram { 1 } else { 0 },
         _ => spare_cap_for(kind, card_pressure, tight_vram),
     }
 }
@@ -530,6 +552,19 @@ const fn spare_cap_with_cooldown(kind: usize, base: usize, creation_ready: bool)
 fn tight_card_vram(kind: usize) -> bool {
     is_card_idx(kind)
         && (crate::cardmem::low_vram() || crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 88))
+}
+
+#[inline]
+const fn calm_card_vram_for(kind: usize, low_vram: bool, used_pct: Option<u32>) -> bool {
+    match used_pct {
+        Some(pct) => is_card_idx(kind) && !low_vram && pct < CALM_CARD_VRAM_PERCENT,
+        None => false,
+    }
+}
+
+#[inline]
+fn calm_card_vram(kind: usize) -> bool {
+    calm_card_vram_for(kind, crate::cardmem::low_vram(), crate::cardmem::used_target_percent())
 }
 
 #[inline]
@@ -693,7 +728,10 @@ fn retire_heap(heap: ID3D12Heap, place: crate::hostmem::Place, bytes: u64) {
     if !prewarm_enabled() {
         crate::hostmem::heap_of_pieces_gone(place, bytes);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
-        drop(heap);
+        // Even with `LARP_PREWARM_HEAPS=0`, route final `ID3D12Heap::Release`
+        // (`DestroyHeap`) off-thread via `host::reap_now` so `larp-submit` /
+        // `larp-land` never stall synchronously on WDDM heap teardown.
+        crate::host::reap_now(0, heap);
         return;
     }
     start_retirer();
@@ -953,21 +991,27 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 }
 
 #[inline]
-const fn should_release_immediately(kind: usize, empty_count: usize, spare_cap: usize, card_pressure: bool) -> bool {
+const fn should_release_immediately(
+    kind: usize,
+    empty_count: usize,
+    spare_cap: usize,
+    card_pressure: bool,
+    calm_vram: bool,
+) -> bool {
     if card_pressure {
         empty_count > spare_cap
     } else {
-        empty_count > spare_cap + burst_slack_for(kind)
+        empty_count > spare_cap + burst_slack_for(kind, calm_vram)
     }
 }
 
 #[inline]
-const fn idle_expired(empty_since: Option<u64>, now: u64, card_pressure: bool) -> bool {
+const fn idle_expired(empty_since: Option<u64>, now: u64, card_pressure: bool, calm_vram: bool) -> bool {
     if card_pressure {
         return true;
     }
     match empty_since {
-        Some(t) => now.saturating_sub(t) >= IDLE_MS,
+        Some(t) => now.saturating_sub(t) >= idle_ms_for(false, calm_vram),
         None => true,
     }
 }
@@ -1014,12 +1058,13 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
                 || crate::cardmem::settling()
                 || crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 92));
         let tight = tight_card_vram(kind);
+        let calm = !card_pressure && !tight && calm_card_vram(kind);
         let spare_cap = spare_cap_with_cooldown(
             kind,
             spare_cap_for(kind, card_pressure, tight),
             pool.creation.is_ready(),
         );
-        if now_empty && should_release_immediately(kind, pool.empty_count, spare_cap, card_pressure) {
+        if now_empty && should_release_immediately(kind, pool.empty_count, spare_cap, card_pressure, calm) {
             pool.total_free -= hs;
             pool.empty_count -= 1;
             pool.heaps[heap].take()
@@ -1048,7 +1093,8 @@ pub(crate) fn trim_idle(now: u64) {
                 || crate::cardmem::settling()
                 || crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 92));
         let tight = tight_card_vram(kind);
-        let spare_cap = trim_idle_cap_for(kind, card_pressure, tight);
+        let calm = !card_pressure && !tight && calm_card_vram(kind);
+        let spare_cap = trim_idle_cap_for(kind, card_pressure, tight, calm);
         let Ok(mut guard) = POOLS[kind].try_lock() else { continue };
         let p = &mut *guard;
         let spare_cap = spare_cap_with_cooldown(kind, spare_cap, p.creation.is_ready());
@@ -1059,7 +1105,7 @@ pub(crate) fn trim_idle(now: u64) {
             if p.empty_count <= spare_cap {
                 break;
             }
-            if slot.as_ref().is_some_and(|h| h.empty(hs) && idle_expired(h.empty_since, now, card_pressure))
+            if slot.as_ref().is_some_and(|h| h.empty(hs) && idle_expired(h.empty_since, now, card_pressure, calm))
                 && let Some(h) = slot.take()
             {
                 p.total_free -= hs;
@@ -1112,7 +1158,7 @@ pub(crate) fn repromote_card_heaps(device: &ID3D12Device) {
 /// `retire_heap` when WDDM reports `used > budget` (`P8E` over-budget reclaim).
 /// Returns `(heaps_retired, bytes_retired)`.
 pub(crate) fn trim_empty_over_budget() -> (usize, u64) {
-    let mut to_retire: Vec<(ID3D12Heap, crate::hostmem::Place, u64)> = Vec::new();
+    let mut to_retire: Vec<(usize, ID3D12Heap, crate::hostmem::Place, u64)> = Vec::new();
     let mut total_bytes = 0u64;
     for kind in 0..KINDS {
         if !is_card_idx(kind) {
@@ -1135,21 +1181,22 @@ pub(crate) fn trim_empty_over_budget() -> (usize, u64) {
                 p.total_free -= hs;
                 p.empty_count -= 1;
                 total_bytes += hs;
-                to_retire.push((h.heap, place_idx(kind), hs));
+                to_retire.push((kind, h.heap, place_idx(kind), hs));
             }
         }
     }
     let count = to_retire.len();
-    for (heap, place, hs) in to_retire {
+    for (kind, heap, place, hs) in to_retire {
+        GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
         retire_heap(heap, place, hs);
     }
     (count, total_bytes)
 }
 
 /// Opt-in `LARP_MEM`: releases extra empty PC-memory placed-buffer heaps
-/// (keeping at least 1 spare per kind) and returns `(bytes, heaps)`.
+/// (keeping at least 1 spare per kind) off-thread and returns `(bytes, heaps)`.
 pub(crate) fn ram_release_spare_pc() -> (u64, u64) {
-    let mut dropped: Vec<(Heap, u64)> = Vec::new();
+    let mut dropped: Vec<(usize, ID3D12Heap, u64)> = Vec::new();
     for kind in [Kind::Upload as usize, Kind::ReadBack as usize, Kind::Shared as usize] {
         let hs = heap_size_idx(kind);
         let Ok(mut guard) = POOLS[kind].try_lock() else { continue };
@@ -1165,18 +1212,17 @@ pub(crate) fn ram_release_spare_pc() -> (u64, u64) {
                 if let Some(h) = slot.take() {
                     p.total_free -= hs;
                     p.empty_count -= 1;
-                    dropped.push((h, hs));
+                    dropped.push((kind, h.heap, hs));
                 }
             }
         }
     }
     let n = dropped.len() as u64;
     let mut bytes = 0u64;
-    for (h, hs) in dropped {
+    for (kind, heap, hs) in dropped {
         bytes += hs;
-        crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Pc, hs);
-        COUNT[3].fetch_add(1, Ordering::Relaxed);
-        drop(h);
+        GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
+        retire_heap(heap, crate::hostmem::Place::Pc, hs);
     }
     (bytes, n)
 }
@@ -1434,7 +1480,10 @@ fn attach_piece(
 /// aliasing barrier there ("the synchronization definition of ExecuteCommandLists is equivalent
 /// to an aliasing barrier", `CreatePlacedResource`), and a buffer needs no initialization.
 pub(crate) struct Tiles {
-    heap: ID3D12Heap,
+    /// Stored as `Option` so `Drop` releases our COM clone BEFORE `put_back` can
+    /// retire the pool's last ref off-thread — preventing a race where `larp-heap-retire`
+    /// drops first and leaves this thread (`larp-submit` / `larp-land`) running final `DestroyHeap`.
+    heap: Option<ID3D12Heap>,
     number: usize,
     at: u64,
     len: u64,
@@ -1450,7 +1499,7 @@ unsafe impl Sync for Tiles {}
 impl Tiles {
     /// The heap it lies in.
     pub(crate) fn heap(&self) -> &ID3D12Heap {
-        &self.heap
+        self.heap.as_ref().expect("Tiles::heap live until Drop")
     }
 
     /// Its offset in the heap, in bytes (on 64 KiB, a tile's size).
@@ -1518,7 +1567,7 @@ pub(crate) fn tiles_fuller(pool_kind: crate::hostmem::Pool, len: u64, than: (usi
         out
     };
     crate::hostmem::piece(pool_kind, kind.place(), len);
-    Some(Tiles { heap, number, at, len, kind, pool: pool_kind })
+    Some(Tiles { heap: Some(heap), number, at, len, kind, pool: pool_kind })
 }
 
 /// Count of `Kind::CardGeometry` chunk heaps returned to D3D12 since startup.
@@ -1543,6 +1592,10 @@ pub(crate) fn card_census() -> [[u64; 3]; 3] {
 
 impl Drop for Tiles {
     fn drop(&mut self) {
+        // Release our COM clone BEFORE `put_back` can remove the heap from `POOLS`,
+        // guaranteeing `POOLS` still holds a live ref so our `Release()` only drops
+        // refcount `>= 2 -> >= 1` and final `DestroyHeap` ALWAYS runs off-thread.
+        drop(self.heap.take());
         crate::hostmem::piece_back(self.pool, self.kind.place(), self.len);
         put_back(self.kind as usize, self.number, self.at, self.len);
     }
@@ -1557,7 +1610,7 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     }
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
-    Some(Tiles { heap, number, at, len, kind, pool })
+    Some(Tiles { heap: Some(heap), number, at, len, kind, pool })
 }
 
 /// For the line of `crate::made`: buffers placed and given back since the
@@ -1601,17 +1654,24 @@ mod tests {
         assert_eq!(spare_cap_for(Kind::CardGeometry as usize, false, true), 1);
         assert_eq!(spare_cap_for(Kind::CardGeometry as usize, true, true), 0);
         assert_eq!(spare_cap_for(Kind::Upload as usize, false, false), 2);
-        assert_eq!(trim_idle_cap_for(Kind::Upload as usize, false, false), 1);
-        // CardPinned lazily allows 1 spare when VRAM has headroom (<88%), drops to 0 when
-        // tight/pressured, has 0 burst slack, and retires idle spares to 0 after IDLE_MS.
+        assert_eq!(trim_idle_cap_for(Kind::Upload as usize, false, false, false), 1);
+        // CardPinned lazily allows 1 spare when VRAM has headroom (<88%), keeps 1 idle spare
+        // & 1 burst slack while VRAM is comfortably calm (<82%), and drops both to 0 once
+        // VRAM crosses 82% / tight / pressured.
         assert_eq!(spare_cap_for(Kind::CardPinned as usize, false, false), 1);
         assert_eq!(spare_cap_for(Kind::CardPinned as usize, false, true), 0);
         assert_eq!(spare_cap_for(Kind::CardPinned as usize, true, true), 0);
-        assert_eq!(burst_slack_for(Kind::CardPinned as usize), 0);
-        assert_eq!(trim_idle_cap_for(Kind::CardPinned as usize, false, false), 0);
+        assert_eq!(burst_slack_for(Kind::CardPinned as usize, false), 0);
+        assert_eq!(burst_slack_for(Kind::CardPinned as usize, true), BURST_SLACK);
+        assert_eq!(trim_idle_cap_for(Kind::CardPinned as usize, false, false, true), 1);
+        assert_eq!(trim_idle_cap_for(Kind::CardPinned as usize, false, false, false), 0);
+        assert_eq!(trim_idle_cap_for(Kind::CardPinned as usize, false, true, false), 0);
+        assert_eq!(trim_idle_cap_for(Kind::CardPinned as usize, true, false, true), 0);
         assert_eq!(spare_cap_for(Kind::CardUpload as usize, false, false), 1);
         assert_eq!(spare_cap_for(Kind::CardUpload as usize, false, true), 0);
         assert_eq!(spare_cap_for(Kind::CardUpload as usize, true, true), 0);
+        assert_eq!(burst_slack_for(Kind::CardUpload as usize, false), 0);
+        assert_eq!(burst_slack_for(Kind::CardUpload as usize, true), BURST_SLACK);
         for k in [Kind::Card, Kind::CardTransient] {
             assert_eq!(spare_cap_for(k as usize, false, false), 1);
             assert_eq!(spare_cap_for(k as usize, true, true), 0);
@@ -1623,25 +1683,40 @@ mod tests {
     fn idle_hysteresis_retains_burst_slack_and_respects_vram_pressure() {
         // Without pressure, Upload (spare_cap=2) absorbs up to 2 + BURST_SLACK empties
         // without immediate DestroyHeap thrash, and sheds immediately once above ceiling.
-        assert!(!should_release_immediately(Kind::Upload as usize, 2, 2, false));
-        assert!(!should_release_immediately(Kind::Upload as usize, 3, 2, false));
-        assert!(!should_release_immediately(Kind::Upload as usize, 2 + BURST_SLACK, 2, false));
-        assert!(should_release_immediately(Kind::Upload as usize, 2 + BURST_SLACK + 1, 2, false));
+        assert!(!should_release_immediately(Kind::Upload as usize, 2, 2, false, false));
+        assert!(!should_release_immediately(Kind::Upload as usize, 3, 2, false, false));
+        assert!(!should_release_immediately(Kind::Upload as usize, 2 + BURST_SLACK, 2, false, false));
+        assert!(should_release_immediately(Kind::Upload as usize, 2 + BURST_SLACK + 1, 2, false, false));
 
-        // CardPinned / CardUpload have 0 burst slack: shed immediately above spare_cap.
-        assert!(should_release_immediately(Kind::CardPinned as usize, 1, 0, false));
-        assert!(!should_release_immediately(Kind::CardPinned as usize, 1, 1, false));
-        assert!(should_release_immediately(Kind::CardPinned as usize, 2, 1, false));
-        assert!(should_release_immediately(Kind::CardUpload as usize, 1, 0, false));
+        // CardPinned / CardUpload have 0 burst slack when not calm, 1 when calm (<82% VRAM).
+        assert!(should_release_immediately(Kind::CardPinned as usize, 1, 0, false, false));
+        assert!(!should_release_immediately(Kind::CardPinned as usize, 1, 1, false, false));
+        assert!(should_release_immediately(Kind::CardPinned as usize, 2, 1, false, false));
+        assert!(!should_release_immediately(Kind::CardPinned as usize, 2, 1, false, true));
+        assert!(should_release_immediately(Kind::CardPinned as usize, 3, 1, false, true));
+        assert!(should_release_immediately(Kind::CardUpload as usize, 1, 0, false, false));
+        assert!(!should_release_immediately(Kind::CardUpload as usize, 2, 1, false, true));
 
         // Under VRAM pressure, card pools shed immediately whenever empty_count > spare_cap (0).
-        assert!(!should_release_immediately(Kind::Card as usize, 0, 0, true));
-        assert!(should_release_immediately(Kind::Card as usize, 1, 0, true));
+        assert!(!should_release_immediately(Kind::Card as usize, 0, 0, true, false));
+        assert!(should_release_immediately(Kind::Card as usize, 1, 0, true, false));
+        assert!(should_release_immediately(Kind::CardPinned as usize, 1, 0, true, true));
 
-        // Idle expiration holds for IDLE_MS unless under card pressure.
-        assert!(!idle_expired(Some(10_000), 10_000 + IDLE_MS - 1, false));
-        assert!(idle_expired(Some(10_000), 10_000 + IDLE_MS, false));
-        assert!(idle_expired(Some(10_000), 10_001, true));
+        // Idle expiration holds for IDLE_MS when not calm, IDLE_MS_CALM_CARD when calm,
+        // and expires immediately under card pressure.
+        assert!(!idle_expired(Some(10_000), 10_000 + IDLE_MS - 1, false, false));
+        assert!(idle_expired(Some(10_000), 10_000 + IDLE_MS, false, false));
+        assert!(!idle_expired(Some(10_000), 10_000 + IDLE_MS_CALM_CARD - 1, false, true));
+        assert!(idle_expired(Some(10_000), 10_000 + IDLE_MS_CALM_CARD, false, true));
+        assert!(idle_expired(Some(10_000), 10_001, true, true));
+
+        // `calm_card_vram_for` requires card pool, !low_vram, and sampled usage < CALM_CARD_VRAM_PERCENT.
+        assert!(calm_card_vram_for(Kind::CardPinned as usize, false, Some(69)));
+        assert!(calm_card_vram_for(Kind::CardTransient as usize, false, Some(81)));
+        assert!(!calm_card_vram_for(Kind::CardPinned as usize, false, Some(82)));
+        assert!(!calm_card_vram_for(Kind::CardPinned as usize, true, Some(50)));
+        assert!(!calm_card_vram_for(Kind::CardPinned as usize, false, None));
+        assert!(!calm_card_vram_for(Kind::Upload as usize, false, Some(50)));
     }
 
     #[test]
