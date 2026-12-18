@@ -58,6 +58,7 @@ static bool _7550;
 
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
+#include "intel_table_atomics.hlsli"
 cbuffer _56_58 : register(b0, space0)
 {
     float4 _58_m0[3] : packoffset(c0);
@@ -1956,7 +1957,11 @@ void comp_main()
             {
                 uint _6634 = asuint(asfloat(table_lists.Load<uint>((_6360 >> 2u) * 4 + 0)));
                 uint _6648;
+#ifdef LARP_COMMITTED_GUARD
+                intel_table_atomic_add(min(_6634, NULL_SLOT), (min(asuint(asfloat(view_shifts.Load<uint>((min((min(_6634, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 2147483584u) >> 2u) * 4 + 0, countbits(_6603) + countbits(_6604), _6648);
+#else
                 heap_RWByteAddressBuffer(min(_6634, NULL_SLOT)).InterlockedAdd((min(asuint(asfloat(view_shifts.Load<uint>((min((min(_6634, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 2147483584u) >> 2u) * 4 + 0, countbits(_6603) + countbits(_6604), _6648);
+#endif
                 _6649 = _6648;
             }
             uint _6654 = asuint(asfloat(table_lists.Load<uint>((_6159 >> 2u) * 4 + 0)));
@@ -1979,7 +1984,11 @@ void comp_main()
             if (_6695)
             {
                 uint _6719;
+#ifdef LARP_COMMITTED_GUARD
+                intel_table_atomic_max(min(_6702, NULL_SLOT), (min(((_6711 < _6710) ? _6697 : _6711), 2147483584u) >> 2u) * 4 + 0, _6693, _6719);
+#else
                 heap_RWByteAddressBuffer(min(_6702, NULL_SLOT)).InterlockedMax((min(((_6711 < _6710) ? _6697 : _6711), 2147483584u) >> 2u) * 4 + 0, _6693, _6719);
+#endif
             }
             uint _6830;
             uint _6831;
@@ -2009,7 +2018,11 @@ void comp_main()
                     uint _6759 = asuint(asfloat(view_shifts.Load<uint>((min((min(_6751, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                     uint _6760 = 16u + _6759;
                     uint _6768;
+#ifdef LARP_COMMITTED_GUARD
+                    intel_table_atomic_add(min(_6751, NULL_SLOT), (min(((_6760 < _6759) ? 16u : _6760), 2147483584u) >> 2u) * 4 + 0, countbits(_6728) + countbits(_6729), _6768);
+#else
                     heap_RWByteAddressBuffer(min(_6751, NULL_SLOT)).InterlockedAdd((min(((_6760 < _6759) ? 16u : _6760), 2147483584u) >> 2u) * 4 + 0, countbits(_6728) + countbits(_6729), _6768);
+#endif
                     _6769 = _6768;
                     _6770 = 4u;
                 }
@@ -2113,7 +2126,11 @@ void comp_main()
                 uint _6446 = asuint(asfloat(view_shifts.Load<uint>((min((min(_6438, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                 uint _6447 = 16u + _6446;
                 uint _6455;
+#ifdef LARP_COMMITTED_GUARD
+                intel_table_atomic_add(min(_6438, NULL_SLOT), (min(((_6447 < _6446) ? 16u : _6447), 2147483584u) >> 2u) * 4 + 0, countbits(_6410) + countbits(_6411), _6455);
+#else
                 heap_RWByteAddressBuffer(min(_6438, NULL_SLOT)).InterlockedAdd((min(((_6447 < _6446) ? 16u : _6447), 2147483584u) >> 2u) * 4 + 0, countbits(_6410) + countbits(_6411), _6455);
+#endif
                 _6456 = _6455;
             }
             else
