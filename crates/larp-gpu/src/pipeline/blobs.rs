@@ -362,6 +362,13 @@ impl ShardedPackIndex {
             .all(|s| s.read().unwrap_or_else(|e| e.into_inner()).is_empty())
     }
 
+    fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.read().unwrap_or_else(|e| e.into_inner()).len())
+            .sum()
+    }
+
     fn snapshot(&self) -> Vec<([u8; 16], PackEntry)> {
         let mut out = Vec::new();
         for s in &self.shards {
@@ -411,8 +418,225 @@ const LIB_DIR_NAME: &str = "lib";
 const LIB_IDX_MAGIC: &[u8; 8] = b"VICPLIB1";
 const LIB_IDX_HDR: usize = 8 + 8; // magic + count
 const LIB_IDX_TRAILER: usize = 16; // blake3_16
+const LIB_EPOCH_FILE: &str = "shard-epochs.bin";
+const LIB_EPOCH_MAGIC: &[u8; 8] = b"VICSHRD1";
+const LIB_EPOCH_HDR: usize = 8 + 8 + 8; // magic + session_seq + count
+const LIB_EPOCH_REC: usize = 8 + 8; // shard_id + last_hit_session
+const LIB_EPOCH_TRAILER: usize = 16; // blake3_16
+/// Minimum successful pipeline-library hits in a session before epoch GC advances
+/// the session counter or prunes stale shards (protects short aborts and crashes).
+const LIB_GC_MIN_SESSION_HITS: u64 = 500;
+/// Sealed shards untouched for >= 2 consecutive clean sessions (neither current
+/// nor previous session) are pruned on clean shutdown.
+const LIB_GC_STALE_SESSIONS: u64 = 2;
+/// Soft sealed-shard disk budget (`1024 MiB`): when sealed shards exceed this
+/// after age pruning, oldest 0-hit unprotected shards are LRU-evicted down to budget.
+const LIB_GC_BUDGET_BYTES: u64 = 1024 << 20;
 const LIB_SHARD_SEAL_COUNT: usize = 512;
 const LIB_SHARD_MAX_BYTES: usize = 96 << 20;
+
+/// Respects the existing `LARP_CACHE_PRUNE` and `LARP_CACHE_CLEANUP` kill switches
+/// (no new env vars).
+fn cache_prune_enabled_for(prune_env: Option<&str>, cleanup_env: Option<&str>) -> bool {
+    fn parse(val: Option<&str>) -> bool {
+        match val.map(str::trim).filter(|s| !s.is_empty()) {
+            None => true,
+            Some(v)
+                if v == "0"
+                    || v.eq_ignore_ascii_case("false")
+                    || v.eq_ignore_ascii_case("off")
+                    || v.eq_ignore_ascii_case("no") =>
+            {
+                false
+            }
+            Some(_) => true,
+        }
+    }
+    parse(prune_env) && parse(cleanup_env)
+}
+
+fn cache_prune_enabled() -> bool {
+    cache_prune_enabled_for(
+        std::env::var("LARP_CACHE_PRUNE").ok().as_deref(),
+        std::env::var("LARP_CACHE_CLEANUP")
+            .or_else(|_| std::env::var("LEONIDA_CACHE_CLEANUP"))
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// Persistent per-shard hit/epoch ledger (`lib/shard-epochs.bin`) tracking which
+/// clean session (`lib_hits >= LIB_GC_MIN_SESSION_HITS`) last hit each sealed shard.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ShardEpochLedger {
+    session_seq: u64,
+    last_hit: BTreeMap<u64, u64>,
+}
+
+impl ShardEpochLedger {
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < LIB_EPOCH_HDR + LIB_EPOCH_TRAILER || &bytes[..8] != LIB_EPOCH_MAGIC {
+            return None;
+        }
+        let body_len = bytes.len() - LIB_EPOCH_TRAILER;
+        if blake3::hash(&bytes[..body_len]).as_bytes()[..16] != bytes[body_len..] {
+            return None;
+        }
+        let session_seq = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+        let count = u64::from_le_bytes(bytes[16..24].try_into().ok()?) as usize;
+        if body_len != LIB_EPOCH_HDR.checked_add(count.checked_mul(LIB_EPOCH_REC)?)? {
+            return None;
+        }
+        let mut last_hit = BTreeMap::new();
+        let mut cursor = LIB_EPOCH_HDR;
+        for _ in 0..count {
+            let shard_id = u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().ok()?);
+            let session = u64::from_le_bytes(bytes[cursor + 8..cursor + 16].try_into().ok()?);
+            cursor += LIB_EPOCH_REC;
+            last_hit.insert(shard_id, session);
+        }
+        Some(Self { session_seq, last_hit })
+    }
+
+    fn read(path: &Path) -> Self {
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| Self::decode(&bytes))
+            .unwrap_or_default()
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(
+            LIB_EPOCH_HDR + self.last_hit.len() * LIB_EPOCH_REC + LIB_EPOCH_TRAILER,
+        );
+        buf.extend_from_slice(LIB_EPOCH_MAGIC);
+        buf.extend_from_slice(&self.session_seq.to_le_bytes());
+        buf.extend_from_slice(&(self.last_hit.len() as u64).to_le_bytes());
+        for (&shard_id, &session) in &self.last_hit {
+            buf.extend_from_slice(&shard_id.to_le_bytes());
+            buf.extend_from_slice(&session.to_le_bytes());
+        }
+        let hash = blake3::hash(&buf);
+        buf.extend_from_slice(&hash.as_bytes()[..16]);
+        buf
+    }
+
+    fn write(&self, path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let bytes = self.encode();
+        let tmp = path.with_extension(format!("bin.{}.tmp", std::process::id()));
+        let res = std::fs::File::create(&tmp)
+            .and_then(|mut f| {
+                f.write_all(&bytes)?;
+                f.sync_data()
+            })
+            .and_then(|()| super::manifest::rename_retried(&tmp, path));
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        res
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShardGcInfo {
+    id: u64,
+    len: u64,
+    hit_this_session: bool,
+    in_active_manifest: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ShardGcPlan {
+    next_ledger: ShardEpochLedger,
+    prune_ids: Vec<u64>,
+    pruned_by_age: usize,
+    pruned_by_budget: usize,
+}
+
+/// Pure conservative sealed-shard GC planner (`V5-A3`):
+/// - Advances `session_seq` by 1 and stamps shards hit (or newly sealed) this session.
+/// - Always protects shards hit in the current session (`next_session`) or the
+///   previous clean session (`next_session - 1`), preserving alternate-preset shards.
+/// - Pass 1 prunes unprotected shards untouched for `>= stale_sessions` clean sessions.
+/// - Pass 2 LRU-evicts oldest unprotected 0-hit shards (0-manifest-overlap first,
+///   then lowest `shard_id`) while total kept bytes exceed `budget_bytes`.
+fn plan_shard_gc(
+    prev: &ShardEpochLedger,
+    shards: &[ShardGcInfo],
+    stale_sessions: u64,
+    budget_bytes: u64,
+) -> ShardGcPlan {
+    let next_session = prev.session_seq.saturating_add(1);
+    let is_protected = |last_hit: u64| -> bool {
+        last_hit == next_session || (next_session >= 2 && last_hit == next_session - 1)
+    };
+
+    let mut prune_ids = Vec::new();
+    let mut kept: Vec<(ShardGcInfo, u64)> = Vec::with_capacity(shards.len());
+    let mut pruned_by_age = 0usize;
+    let mut pruned_by_budget = 0usize;
+
+    for &info in shards {
+        let last_hit = if info.hit_this_session {
+            next_session
+        } else {
+            prev.last_hit.get(&info.id).copied().unwrap_or(0)
+        };
+        if !is_protected(last_hit) && next_session.saturating_sub(last_hit) >= stale_sessions {
+            prune_ids.push(info.id);
+            pruned_by_age += 1;
+        } else {
+            kept.push((info, last_hit));
+        }
+    }
+
+    let mut kept_bytes: u64 = kept.iter().map(|(i, _)| i.len).sum();
+    if kept_bytes > budget_bytes {
+        let mut evictable: Vec<usize> = kept
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &(_, last_hit))| (!is_protected(last_hit)).then_some(idx))
+            .collect();
+        evictable.sort_unstable_by_key(|&idx| {
+            let (info, last_hit) = kept[idx];
+            (last_hit, info.in_active_manifest, info.id)
+        });
+        let mut evicted = vec![false; kept.len()];
+        for idx in evictable {
+            if kept_bytes <= budget_bytes {
+                break;
+            }
+            let (info, _) = kept[idx];
+            evicted[idx] = true;
+            kept_bytes = kept_bytes.saturating_sub(info.len);
+            prune_ids.push(info.id);
+            pruned_by_budget += 1;
+        }
+        let mut retained = Vec::with_capacity(kept.len().saturating_sub(pruned_by_budget));
+        for (idx, item) in kept.into_iter().enumerate() {
+            if !evicted[idx] {
+                retained.push(item);
+            }
+        }
+        kept = retained;
+    }
+
+    let mut last_hit = BTreeMap::new();
+    for (info, session) in kept {
+        last_hit.insert(info.id, session);
+    }
+
+    ShardGcPlan {
+        next_ledger: ShardEpochLedger {
+            session_seq: next_session,
+            last_hit,
+        },
+        prune_ids,
+        pruned_by_age,
+        pruned_by_budget,
+    }
+}
 /// V3-1.1.6: 8 shader-stage-hash-partitioned active `ID3D12PipelineLibrary1` buckets so
 /// state permutations of the same shader hash into the SAME library shard (real NVIDIA SASS
 /// deduplication) AND concurrent PSO build threads see 8x lower lock contention.
@@ -469,13 +693,20 @@ struct ActiveLibShard {
 // or moved single-owner to the background writer thread for serialization.
 unsafe impl Send for ActiveLibShard {}
 
-/// One sealed shard slot that can be evicted post-warmup (`loaded = None`) to
-/// release its `ID3D12PipelineLibrary1` + file mapping (`-532 MB` RAM/WS) while
-/// keeping its `[u8; 16] -> shard_id` index in RAM for transparent lazy re-open.
+/// One sealed shard slot that is indexed at boot without mmapping (`loaded = None`)
+/// and lazily mapped/opened via `CreatePipelineLibrary` only on first key hit
+/// (`V5-A3`), and can also be evicted under pressure (`V3-4.5`).
 struct ShardSlot {
+    /// On-disk shard number (`shard-{id:04}.lib` / `.idx`).
+    id: u64,
     path: PathBuf,
+    idx_path: PathBuf,
     len: usize,
     loaded: RwLock<Option<Arc<SealedLibShard>>>,
+    /// Latched true once lazy open fails permanently or the shard is pruned.
+    failed: AtomicBool,
+    /// True once at least one PSO was loaded from (or newly sealed into) this shard.
+    hit_this_session: AtomicBool,
     last_used_frame: AtomicU64,
 }
 
@@ -492,6 +723,8 @@ struct LibShardVault {
     active: [Mutex<Option<ActiveLibShard>>; LIB_ACTIVE_BUCKETS],
     /// Set of keys already stored in the active or in-flight sealing shards (avoids duplicate stores).
     claimed: [RwLock<crate::host::FastSet<[u8; 16]>>; PACK_INDEX_SHARDS],
+    /// Ensures `prune_stale_shards` advances `shard-epochs.bin` at most once per process.
+    epochs_pruned: AtomicBool,
     lib_hits: AtomicU64,
     lib_misses: AtomicU64,
     lib_stored: AtomicU64,
@@ -501,8 +734,16 @@ struct LibShardVault {
 impl LibShardVault {
     fn open(entries_dir: &Path, device: &ID3D12Device) -> Option<Arc<Self>> {
         use windows::core::Interface;
-        let device1: ID3D12Device1 = device.cast().ok()?;
+        let _device1: ID3D12Device1 = device.cast().ok()?;
         let dir = entries_dir.join(LIB_DIR_NAME);
+        let prune_on_err = should_prune_failed_lib_shard(renderdoc_loaded());
+        Some(Arc::new(Self::open_indexed(dir, prune_on_err)))
+    }
+
+    /// Scans `shard-*.lib` + `shard-*.idx` and populates only the lightweight
+    /// in-memory key index (`loaded = None`), deferring `PackMapping::open` and
+    /// `ID3D12Device1::CreatePipelineLibrary` until a shard's key is actually hit.
+    fn open_indexed(dir: PathBuf, prune_on_err: bool) -> Self {
         let mut shard_files: Vec<(u64, PathBuf, PathBuf)> = Vec::new();
         let mut max_id: u64 = 0;
 
@@ -530,9 +771,8 @@ impl LibShardVault {
         let mut total_bytes = 0usize;
         let mut stale_removed = 0u32;
         let mut skipped_unloaded = 0u32;
-        let prune_on_err = should_prune_failed_lib_shard(renderdoc_loaded());
 
-        for (_id, lib_path, idx_path) in shard_files {
+        for (id, lib_path, idx_path) in shard_files {
             let Some(keys) = Self::read_idx(&idx_path) else {
                 if prune_on_err {
                     let _ = std::fs::remove_file(&lib_path);
@@ -545,38 +785,32 @@ impl LibShardVault {
             };
             let Ok(meta) = std::fs::metadata(&lib_path) else { continue };
             let Ok(map_len) = usize::try_from(meta.len()) else { continue };
-            let Ok(mapping) = PackMapping::open(&lib_path, map_len) else { continue };
-            let slice = mapping.as_slice();
-            // SAFETY: `slice` stays mapped in `mapping` for the entire lifetime of `lib`
-            // (struct field `lib` drops before `_mapping`).
-            let created: windows::core::Result<ID3D12PipelineLibrary1> =
-                unsafe { device1.CreatePipelineLibrary(slice) };
-            match created {
-                Ok(lib) => {
-                    let shard_idx = sealed.len() as u32;
-                    total_keys += keys.len();
-                    total_bytes += map_len;
-                    for k in keys {
-                        idx_maps[(k[0] as usize) & (PACK_INDEX_SHARDS - 1)].insert(k, shard_idx);
-                    }
-                    sealed.push(Arc::new(ShardSlot {
-                        path: lib_path,
-                        len: map_len,
-                        loaded: RwLock::new(Some(Arc::new(SealedLibShard { lib, _mapping: mapping }))),
-                        last_used_frame: AtomicU64::new(crate::frame::current()),
-                    }));
+            if !meta.is_file() || map_len == 0 {
+                if prune_on_err {
+                    let _ = std::fs::remove_file(&lib_path);
+                    let _ = std::fs::remove_file(&idx_path);
+                    stale_removed += 1;
+                } else {
+                    skipped_unloaded += 1;
                 }
-                Err(_) => {
-                    drop(mapping);
-                    if prune_on_err {
-                        let _ = std::fs::remove_file(&lib_path);
-                        let _ = std::fs::remove_file(&idx_path);
-                        stale_removed += 1;
-                    } else {
-                        skipped_unloaded += 1;
-                    }
-                }
+                continue;
             }
+            let shard_idx = sealed.len() as u32;
+            total_keys += keys.len();
+            total_bytes += map_len;
+            for k in keys {
+                idx_maps[(k[0] as usize) & (PACK_INDEX_SHARDS - 1)].insert(k, shard_idx);
+            }
+            sealed.push(Arc::new(ShardSlot {
+                id,
+                path: lib_path,
+                idx_path,
+                len: map_len,
+                loaded: RwLock::new(None),
+                failed: AtomicBool::new(false),
+                hit_this_session: AtomicBool::new(false),
+                last_used_frame: AtomicU64::new(0),
+            }));
         }
 
         if skipped_unloaded > 0 {
@@ -593,22 +827,23 @@ impl LibShardVault {
                 pipelines = total_keys,
                 mb = format_args!("{:.1}", total_bytes as f64 / (1024.0 * 1024.0)),
                 stale_removed,
-                "pipeline library: opened sharded mmap ID3D12PipelineLibrary1 vault (LARP_PIPELINE_LIBRARY)"
+                "pipeline library: indexed sharded ID3D12PipelineLibrary1 vault (lazy-mapped on hit; LARP_PIPELINE_LIBRARY)"
             );
         }
 
-        Some(Arc::new(Self {
+        Self {
             dir,
             sealed: RwLock::new(sealed),
             index: idx_maps.map(RwLock::new),
             next_id: AtomicU64::new(max_id),
             active: std::array::from_fn(|_| Mutex::new(None)),
             claimed: std::array::from_fn(|_| RwLock::new(crate::host::FastSet::default())),
+            epochs_pruned: AtomicBool::new(false),
             lib_hits: AtomicU64::new(0),
             lib_misses: AtomicU64::new(0),
             lib_stored: AtomicU64::new(0),
             lib_sealed: AtomicU64::new(0),
-        }))
+        }
     }
 
     fn read_idx(path: &Path) -> Option<Vec<[u8; 16]>> {
@@ -650,64 +885,71 @@ impl LibShardVault {
     #[inline]
     fn contains(&self, key: &[u8; 16]) -> bool {
         let s = (key[0] as usize) & (PACK_INDEX_SHARDS - 1);
-        self.index[s].read().unwrap_or_else(|e| e.into_inner()).contains_key(key)
+        let Some(&shard_idx) = self.index[s].read().unwrap_or_else(|e| e.into_inner()).get(key) else {
+            return false;
+        };
+        self.sealed
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(shard_idx as usize)
+            .is_some_and(|slot| !slot.failed.load(Acquire))
     }
 
     #[inline]
     fn is_empty(&self) -> bool {
-        self.sealed.read().unwrap_or_else(|e| e.into_inner()).is_empty()
+        self.sealed
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .all(|slot| slot.failed.load(Acquire))
     }
 
-    fn sealed_count(&self) -> usize {
-        self.sealed.read().unwrap_or_else(|e| e.into_inner()).len()
+    fn indexed_key_count(&self) -> usize {
+        self.index
+            .iter()
+            .map(|s| s.read().unwrap_or_else(|e| e.into_inner()).len())
+            .sum()
     }
 
-    /// Ensures sealed shard `shard_idx` is mapped and registered with D3D12 via
-    /// `ID3D12Device1::CreatePipelineLibrary` (re-opening lazily if evicted).
-    fn ensure_sealed_loaded(&self, shard_idx: usize) -> bool {
-        let slot = {
-            let sealed = self.sealed.read().unwrap_or_else(|e| e.into_inner());
-            let Some(slot) = sealed.get(shard_idx) else { return false };
-            Arc::clone(slot)
-        };
-        let frame = crate::frame::current();
-        if slot.loaded.read().unwrap_or_else(|e| e.into_inner()).is_some() {
-            slot.last_used_frame.store(frame, Relaxed);
-            return true;
+    /// Returns sorted, deduplicated sealed shard indices owning any key in `keys`
+    /// (skipping failed/pruned shards) so `warm_driver_blobs` warms ONLY shards
+    /// needed by the active manifest rather than all historical dead shards.
+    fn shard_indices_for_keys(&self, keys: &[[u8; 16]]) -> Vec<usize> {
+        let mut out = Vec::new();
+        for key in keys {
+            let s = (key[0] as usize) & (PACK_INDEX_SHARDS - 1);
+            if let Some(&shard_idx) = self.index[s].read().unwrap_or_else(|e| e.into_inner()).get(key) {
+                out.push(shard_idx as usize);
+            }
         }
-        let mut w = slot.loaded.write().unwrap_or_else(|e| e.into_inner());
-        if w.is_some() {
-            slot.last_used_frame.store(frame, Relaxed);
-            return true;
-        }
-        let Some(host) = crate::host::host() else { return false };
-        use windows::core::Interface;
-        let Ok(device1) = host.device.cast::<ID3D12Device1>() else { return false };
-        let Ok(mapping) = PackMapping::open(&slot.path, slot.len) else { return false };
-        let slice = mapping.as_slice();
-        // SAFETY: `lib` drops strictly before `_mapping` inside `SealedLibShard`.
-        let Ok(lib) = (unsafe { device1.CreatePipelineLibrary::<ID3D12PipelineLibrary1>(slice) }) else {
-            return false;
-        };
-        slot.last_used_frame.store(frame, Relaxed);
-        *w = Some(Arc::new(SealedLibShard { lib, _mapping: mapping }));
-        true
+        out.sort_unstable();
+        out.dedup();
+        let sealed = self.sealed.read().unwrap_or_else(|e| e.into_inner());
+        out.retain(|&idx| sealed.get(idx).is_some_and(|slot| !slot.failed.load(Acquire)));
+        out
     }
 
-    fn lookup_shard(&self, key: &[u8; 16]) -> Option<Arc<SealedLibShard>> {
-        let s = (key[0] as usize) & (PACK_INDEX_SHARDS - 1);
-        let shard_idx = *self.index[s].read().unwrap_or_else(|e| e.into_inner()).get(key)?;
-        let slot = {
-            let sealed = self.sealed.read().unwrap_or_else(|e| e.into_inner());
-            sealed.get(shard_idx as usize)?.clone()
-        };
+    fn mark_slot_failed(slot: &ShardSlot, remove_files: bool) {
+        slot.failed.store(true, Release);
+        if remove_files && (std::fs::remove_file(&slot.path).is_ok() || !slot.path.exists()) {
+            let _ = std::fs::remove_file(&slot.idx_path);
+        }
+    }
+
+    fn load_slot(&self, slot: &ShardSlot) -> Option<Arc<SealedLibShard>> {
+        if slot.failed.load(Acquire) {
+            return None;
+        }
         let frame = crate::frame::current();
         if let Some(loaded) = slot.loaded.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
             slot.last_used_frame.store(frame, Relaxed);
             return Some(Arc::clone(loaded));
         }
-        // Lazy re-open after post-warmup eviction (`V3-4.5`).
+        // Double-checked lazy open on first key hit (`V5-A3`) or post-eviction reload (`V3-4.5`).
         let mut w = slot.loaded.write().unwrap_or_else(|e| e.into_inner());
+        if slot.failed.load(Acquire) {
+            return None;
+        }
         if let Some(loaded) = w.as_ref() {
             slot.last_used_frame.store(frame, Relaxed);
             return Some(Arc::clone(loaded));
@@ -715,20 +957,73 @@ impl LibShardVault {
         let host = crate::host::host()?;
         use windows::core::Interface;
         let device1 = host.device.cast::<ID3D12Device1>().ok()?;
-        let mapping = PackMapping::open(&slot.path, slot.len).ok()?;
+        let mapping = match PackMapping::open(&slot.path, slot.len) {
+            Ok(m) => m,
+            Err(err) => {
+                if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput) {
+                    Self::mark_slot_failed(slot, should_prune_failed_lib_shard(renderdoc_loaded()));
+                }
+                return None;
+            }
+        };
         let slice = mapping.as_slice();
         // SAFETY: `lib` drops strictly before `_mapping` inside `SealedLibShard`.
-        let lib = unsafe { device1.CreatePipelineLibrary::<ID3D12PipelineLibrary1>(slice) }.ok()?;
-        let arc = Arc::new(SealedLibShard { lib, _mapping: mapping });
-        slot.last_used_frame.store(frame, Relaxed);
-        *w = Some(Arc::clone(&arc));
-        Some(arc)
+        match unsafe { device1.CreatePipelineLibrary::<ID3D12PipelineLibrary1>(slice) } {
+            Ok(lib) => {
+                let arc = Arc::new(SealedLibShard { lib, _mapping: mapping });
+                slot.last_used_frame.store(frame, Relaxed);
+                *w = Some(Arc::clone(&arc));
+                Some(arc)
+            }
+            Err(err) => {
+                drop(mapping);
+                let renderdoc = renderdoc_loaded();
+                let prune = should_prune_failed_lib_shard(renderdoc) && !device_lost(err.code());
+                Self::mark_slot_failed(slot, prune);
+                if prune {
+                    tracing::debug!(
+                        shard = slot.id,
+                        error = %err,
+                        "pipeline library: pruned incompatible sealed shard on lazy open"
+                    );
+                } else if renderdoc {
+                    tracing::warn!(
+                        shard = slot.id,
+                        error = %err,
+                        "pipeline library: skipped incompatible shard without deleting (renderdoc.dll loaded)"
+                    );
+                }
+                None
+            }
+        }
+    }
+
+    /// Ensures sealed shard `shard_idx` is mapped and registered with D3D12 via
+    /// `ID3D12Device1::CreatePipelineLibrary` (loading lazily on first hit or after eviction).
+    fn ensure_sealed_loaded(&self, shard_idx: usize) -> bool {
+        let slot = {
+            let sealed = self.sealed.read().unwrap_or_else(|e| e.into_inner());
+            let Some(slot) = sealed.get(shard_idx) else { return false };
+            Arc::clone(slot)
+        };
+        self.load_slot(&slot).is_some()
+    }
+
+    fn lookup_slot_and_load(&self, key: &[u8; 16]) -> Option<(Arc<ShardSlot>, Arc<SealedLibShard>)> {
+        let s = (key[0] as usize) & (PACK_INDEX_SHARDS - 1);
+        let shard_idx = *self.index[s].read().unwrap_or_else(|e| e.into_inner()).get(key)?;
+        let slot = {
+            let sealed = self.sealed.read().unwrap_or_else(|e| e.into_inner());
+            sealed.get(shard_idx as usize)?.clone()
+        };
+        let shard = self.load_slot(&slot)?;
+        Some((slot, shard))
     }
 
     /// Evicts loaded `ID3D12PipelineLibrary1` + file-mapping handles for all sealed
     /// shards (or only those idle for `>= idle_frames` when `idle_frames > 0`),
-    /// reclaiming ~532 MB of mapped/driver RAM immediately post-warmup while keeping
-    /// the tiny key index in RAM for transparent lazy reload (`V3-4.5`).
+    /// reclaiming mapped/driver RAM while keeping the tiny key index in RAM for
+    /// transparent lazy reload (`V3-4.5`).
     fn evict_sealed(&self, idle_frames: u64) -> (usize, usize) {
         let slots: Vec<Arc<ShardSlot>> = self.sealed.read().unwrap_or_else(|e| e.into_inner()).clone();
         let now_frame = crate::frame::current();
@@ -751,15 +1046,18 @@ impl LibShardVault {
         (evicted, bytes)
     }
 
-    fn lookup_shard_if_loaded(&self, key: &[u8; 16]) -> Option<Arc<SealedLibShard>> {
+    fn lookup_slot_if_loaded(&self, key: &[u8; 16]) -> Option<(Arc<ShardSlot>, Arc<SealedLibShard>)> {
         let s = (key[0] as usize) & (PACK_INDEX_SHARDS - 1);
         let shard_idx = *self.index[s].try_read().ok()?.get(key)?;
         let slot = {
             let sealed = self.sealed.try_read().ok()?;
             sealed.get(shard_idx as usize)?.clone()
         };
+        if slot.failed.load(Acquire) {
+            return None;
+        }
         let loaded = slot.loaded.try_read().ok()?.as_ref()?.clone();
-        Some(loaded)
+        Some((slot, loaded))
     }
 
     fn try_load_if_loaded(
@@ -768,10 +1066,12 @@ impl LibShardVault {
         name: &str,
         load_lib: &impl Fn(&ID3D12PipelineLibrary1, windows::core::PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     ) -> Option<ID3D12PipelineState> {
-        let shard = self.lookup_shard_if_loaded(key)?;
+        let (slot, shard) = self.lookup_slot_if_loaded(key)?;
         let wname = encode_wide_key(name)?;
         match load_lib(&shard.lib, windows::core::PCWSTR(wname.as_ptr())) {
             Ok(pso) => {
+                slot.hit_this_session.store(true, Relaxed);
+                slot.last_used_frame.store(crate::frame::current(), Relaxed);
                 self.lib_hits.fetch_add(1, Relaxed);
                 Some(pso)
             }
@@ -785,10 +1085,11 @@ impl LibShardVault {
         name: &str,
         load_lib: &impl Fn(&ID3D12PipelineLibrary1, windows::core::PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     ) -> Option<ID3D12PipelineState> {
-        let shard = self.lookup_shard(key)?;
+        let (slot, shard) = self.lookup_slot_and_load(key)?;
         let wname = encode_wide_key(name)?;
         match load_lib(&shard.lib, windows::core::PCWSTR(wname.as_ptr())) {
             Ok(pso) => {
+                slot.hit_this_session.store(true, Relaxed);
                 self.lib_hits.fetch_add(1, Relaxed);
                 Some(pso)
             }
@@ -799,9 +1100,103 @@ impl LibShardVault {
         }
     }
 
+    /// Active-epoch shard auto-GC (`V5-A3`): after a clean gameplay session with
+    /// `lib_hits >= LIB_GC_MIN_SESSION_HITS`, updates `lib/shard-epochs.bin` and
+    /// safely removes sealed shards untouched for `>= 2` clean sessions or oldest
+    /// unprotected `0`-hit shards exceeding `1024 MiB`. Never runs under RenderDoc,
+    /// offline `precompile`, or `LARP_CACHE_PRUNE=0`.
+    fn prune_stale_shards(&self) {
+        if OFFLINE.load(Relaxed) || renderdoc_loaded() || !cache_prune_enabled() {
+            return;
+        }
+        let hits = self.lib_hits.load(Relaxed);
+        if hits < LIB_GC_MIN_SESSION_HITS {
+            return;
+        }
+        let mut active_pipe_keys = super::created::used();
+        active_pipe_keys.extend(super::created::dispatched());
+        active_pipe_keys.extend(super::created::quads());
+        let manifest_blob_keys = super::manifest::blob_keys_for(&active_pipe_keys);
+        let manifest_shards: crate::host::FastSet<usize> = self
+            .shard_indices_for_keys(&manifest_blob_keys)
+            .into_iter()
+            .collect();
+        self.prune_stale_shards_with(&manifest_shards, LIB_GC_STALE_SESSIONS, LIB_GC_BUDGET_BYTES);
+    }
+
+    fn prune_stale_shards_with(
+        &self,
+        manifest_shards: &crate::host::FastSet<usize>,
+        stale_sessions: u64,
+        budget_bytes: u64,
+    ) -> (usize, u64) {
+        if self.epochs_pruned.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return (0, 0);
+        }
+        let slots: Vec<Arc<ShardSlot>> = self.sealed.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if slots.is_empty() {
+            return (0, 0);
+        }
+        let mut infos = Vec::with_capacity(slots.len());
+        let mut id_to_slot: HashMap<u64, Arc<ShardSlot>> = HashMap::with_capacity(slots.len());
+        for (idx, slot) in slots.iter().enumerate() {
+            if slot.failed.load(Acquire) {
+                continue;
+            }
+            infos.push(ShardGcInfo {
+                id: slot.id,
+                len: slot.len as u64,
+                hit_this_session: slot.hit_this_session.load(Relaxed),
+                in_active_manifest: manifest_shards.contains(&idx),
+            });
+            id_to_slot.insert(slot.id, Arc::clone(slot));
+        }
+        if infos.is_empty() {
+            return (0, 0);
+        }
+
+        let ledger_path = self.dir.join(LIB_EPOCH_FILE);
+        let prev = ShardEpochLedger::read(&ledger_path);
+        let plan = plan_shard_gc(&prev, &infos, stale_sessions, budget_bytes);
+
+        let mut removed = 0usize;
+        let mut removed_bytes = 0u64;
+        for id in &plan.prune_ids {
+            if let Some(slot) = id_to_slot.get(id) {
+                slot.failed.store(true, Release);
+                // Release COM library + OS mapping before unlinking on Windows.
+                let prev_loaded = slot.loaded.write().unwrap_or_else(|e| e.into_inner()).take();
+                drop(prev_loaded);
+                if std::fs::remove_file(&slot.path).is_ok() || !slot.path.exists() {
+                    let _ = std::fs::remove_file(&slot.idx_path);
+                    removed += 1;
+                    removed_bytes = removed_bytes.saturating_add(slot.len as u64);
+                }
+            }
+        }
+
+        if std::fs::create_dir_all(&self.dir).is_ok() {
+            let _ = plan.next_ledger.write(&ledger_path);
+        }
+
+        if removed > 0 {
+            tracing::info!(
+                session = plan.next_ledger.session_seq,
+                lib_hits = self.lib_hits.load(Relaxed),
+                removed,
+                pruned_by_age = plan.pruned_by_age,
+                pruned_by_budget = plan.pruned_by_budget,
+                freed_mb = format_args!("{:.1}", removed_bytes as f64 / (1024.0 * 1024.0)),
+                kept_shards = plan.next_ledger.last_hit.len(),
+                "pipeline library: pruned stale sealed shards"
+            );
+        }
+        (removed, removed_bytes)
+    }
+
     fn store_pso(self: &Arc<Self>, key: [u8; 16], name: &str, pso: &ID3D12PipelineState, bucket: usize) -> bool {
         let s = (key[0] as usize) & (PACK_INDEX_SHARDS - 1);
-        if self.index[s].read().unwrap_or_else(|e| e.into_inner()).contains_key(&key) {
+        if self.contains(&key) {
             return true;
         }
         {
@@ -951,32 +1346,26 @@ impl LibShardVault {
         }
         self.lib_sealed.fetch_add(1, Relaxed);
 
-        // Immediately publish the newly sealed zero-copy mmap shard for subsequent loads.
-        if let Some(host) = crate::host::host() {
-            use windows::core::Interface;
-            if let Ok(device1) = host.device.cast::<ID3D12Device1>()
-                && let Ok(mapping) = PackMapping::open(&lib_path, size)
-            {
-                let slice = mapping.as_slice();
-                // SAFETY: `mapping` outlives `lib` inside `SealedLibShard`.
-                if let Ok(lib) = unsafe { device1.CreatePipelineLibrary::<ID3D12PipelineLibrary1>(slice) } {
-                    let shard_idx = {
-                        let mut sealed = self.sealed.write().unwrap_or_else(|e| e.into_inner());
-                        let idx = sealed.len() as u32;
-                        sealed.push(Arc::new(ShardSlot {
-                            path: lib_path,
-                            len: size,
-                            loaded: RwLock::new(Some(Arc::new(SealedLibShard { lib, _mapping: mapping }))),
-                            last_used_frame: AtomicU64::new(crate::frame::current()),
-                        }));
-                        idx
-                    };
-                    for k in keys {
-                        let s = (k[0] as usize) & (PACK_INDEX_SHARDS - 1);
-                        self.index[s].write().unwrap_or_else(|e| e.into_inner()).insert(k, shard_idx);
-                    }
-                }
-            }
+        // Register the newly sealed shard in the index (lazy-mapped on next hit,
+        // marked hit for this session so epoch GC never prunes freshly sealed PSOs).
+        let shard_idx = {
+            let mut sealed = self.sealed.write().unwrap_or_else(|e| e.into_inner());
+            let idx = sealed.len() as u32;
+            sealed.push(Arc::new(ShardSlot {
+                id,
+                path: lib_path,
+                idx_path,
+                len: size,
+                loaded: RwLock::new(None),
+                failed: AtomicBool::new(false),
+                hit_this_session: AtomicBool::new(true),
+                last_used_frame: AtomicU64::new(crate::frame::current()),
+            }));
+            idx
+        };
+        for k in keys {
+            let s = (k[0] as usize) & (PACK_INDEX_SHARDS - 1);
+            self.index[s].write().unwrap_or_else(|e| e.into_inner()).insert(k, shard_idx);
         }
     }
 }
@@ -1258,6 +1647,11 @@ impl PackVault {
     #[inline]
     fn is_empty(&self) -> bool {
         self.index.is_empty()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.index.len()
     }
 
     fn sorted_keys(&self) -> Vec<[u8; 16]> {
@@ -1727,7 +2121,7 @@ fn store() -> Option<&'static Store> {
         store
     }));
     let s = STORE.get()?;
-    if cfg!(not(test)) && !OFFLINE.load(Relaxed) {
+    if cfg!(not(test)) && !OFFLINE.load(Relaxed) && !renderdoc_loaded() {
         crate::cacheprune::spawn_background(
             dir.clone(),
             s.entries.clone(),
@@ -1735,8 +2129,481 @@ fn store() -> Option<&'static Store> {
             crate::shader_cache::dir(),
             &s.disk_index,
         );
+        spawn_legacy_loose_gc(dir.clone(), s, native.is_some());
     }
     Some(s)
+}
+
+const LEGACY_GC_STARTUP_DELAY: Duration = Duration::from_secs(15);
+/// Minimum combined entries in `PackVault` + `LibShardVault` before unreferenced
+/// aged loose files (`>= LEGACY_LOOSE_STALE_AGE`) are swept as legacy blobs.
+const LEGACY_LOOSE_VAULT_MIN_KEYS: usize = 500;
+/// Superseded loose files (already present in `blobs.pack` or `lib/`) must be
+/// at least this old before unlinking so concurrent in-flight writes never race.
+const LEGACY_LOOSE_SUPERSEDED_MIN_AGE: Duration = Duration::from_secs(60);
+/// Unreferenced loose files when `PackVault`/`LibShardVault` is populated are
+/// reclaimed once untouched for >= 48 hours (`touch_if_stale` refreshes live hits).
+const LEGACY_LOOSE_STALE_AGE: Duration = Duration::from_secs(48 * 3600);
+/// Stale `.tmp` files inside `00..ff` older than 1 hour.
+const LEGACY_LOOSE_TMP_AGE: Duration = Duration::from_secs(3600);
+/// Abort age-based deletion if any file's mtime is > 5 minutes in the future.
+const LEGACY_GC_CLOCK_SKEW: Duration = Duration::from_secs(5 * 60);
+/// Hard bound on loose files unlinked per background pass so GC never stalls I/O.
+const LEGACY_GC_MAX_FILES_PER_PASS: usize = 32_768;
+/// Soft wall-clock budget per background pass.
+const LEGACY_GC_MAX_DURATION: Duration = Duration::from_secs(20);
+/// Yield/sleep cadence during background unlinking so gameplay frame times stay flat.
+const LEGACY_GC_PACE_BATCH: usize = 128;
+const LEGACY_GC_PACE_SLEEP: Duration = Duration::from_millis(10);
+
+static LEGACY_GC_STOP: AtomicBool = AtomicBool::new(false);
+
+fn is_lower_hex(s: &str, expected_len: usize) -> bool {
+    s.len() == expected_len && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Parses `blobs-windows-v1-<64hex-adapter>-<16hex-driver>-<mode>[-sdk<N>]`
+/// including RenderDoc modes (`rdoc`, `pix-rdoc`) that `cacheprune.rs` ignores.
+fn parse_windows_scope_dir(name: &str) -> Option<(&str, &str, &str, Option<&str>)> {
+    let rest = name.strip_prefix("blobs-windows-v1-")?;
+    let (adapter, rest) = rest.split_once('-')?;
+    let (driver, tail) = rest.split_once('-')?;
+    if !is_lower_hex(adapter, 64) || !is_lower_hex(driver, 16) {
+        return None;
+    }
+    let (mode, sdk) = if let Some((m, digits)) = tail.rsplit_once("-sdk")
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        (m, Some(&tail[m.len() + 1..]))
+    } else {
+        (tail, None)
+    };
+    matches!(mode, "plain" | "pix" | "rdoc" | "pix-rdoc").then_some((adapter, driver, mode, sdk))
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LegacyLooseGcStats {
+    removed_files: usize,
+    removed_superseded: usize,
+    removed_stale: usize,
+    removed_tmp: usize,
+    removed_empty_dirs: usize,
+    removed_scope_dirs: usize,
+    freed_bytes: u64,
+    hit_limit: bool,
+    clock_skew_aborted: bool,
+}
+
+/// Bounded background pruner for legacy loose per-PSO files under `00..ff` (`V5-A3`):
+/// - Unlinks loose blobs already superseded by `PackVault` (`blobs.pack`) or
+///   `LibShardVault` (`lib/`) once older than `superseded_min_age`.
+/// - When `vault_populated` (`pack + lib >= 500` keys), unlinks unreferenced aged
+///   loose blobs (`>= stale_age`) that are neither pending nor referenced by the
+///   current build's active warm manifest.
+/// - Cleans stale `.tmp` files (`>= tmp_age`) and removes emptied `00..ff` dirs.
+/// - Aborts immediately on clock skew (`> 5 min` future mtime), `stop()`, or `max_files`.
+#[allow(clippy::too_many_arguments)]
+fn prune_legacy_loose_blobs_in(
+    entries_dir: &Path,
+    now: std::time::SystemTime,
+    vault_populated: bool,
+    max_files: usize,
+    superseded_min_age: Duration,
+    stale_age: Duration,
+    tmp_age: Duration,
+    is_superseded: impl Fn(&[u8; 16]) -> bool,
+    is_pending: impl Fn(&[u8; 16]) -> bool,
+    is_manifest_active: impl Fn(&[u8; 16]) -> bool,
+    stop: impl Fn() -> bool,
+    mut on_batch_removed: impl FnMut(&[[u8; 16]]),
+    mut on_pace: impl FnMut(),
+) -> LegacyLooseGcStats {
+    let mut stats = LegacyLooseGcStats::default();
+    if max_files == 0 || stop() {
+        return stats;
+    }
+    let Ok(top) = std::fs::read_dir(entries_dir) else {
+        return stats;
+    };
+    let mut buckets: Vec<(String, PathBuf)> = Vec::new();
+    for entry in top.flatten() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let Ok(prefix) = entry.file_name().into_string() else {
+            continue;
+        };
+        if is_lower_hex(&prefix, 2) {
+            buckets.push((prefix, entry.path()));
+        }
+    }
+    buckets.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    for (prefix, bucket_path) in buckets {
+        if stop() {
+            break;
+        }
+        if stats.removed_files >= max_files {
+            stats.hit_limit = true;
+            break;
+        }
+        let Ok(files) = std::fs::read_dir(&bucket_path) else {
+            continue;
+        };
+        let mut removed_keys: Vec<[u8; 16]> = Vec::new();
+        let mut kept_any = false;
+        let mut scanned = 0usize;
+
+        for entry in files.flatten() {
+            scanned += 1;
+            if scanned.is_multiple_of(32) && stop() {
+                kept_any = true;
+                break;
+            }
+            if stats.removed_files >= max_files {
+                stats.hit_limit = true;
+                kept_any = true;
+                break;
+            }
+            let Ok(meta) = entry.metadata() else {
+                kept_any = true;
+                continue;
+            };
+            if !meta.is_file() {
+                kept_any = true;
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(now);
+            if mtime.duration_since(now).is_ok_and(|ahead| ahead > LEGACY_GC_CLOCK_SKEW) {
+                stats.clock_skew_aborted = true;
+                if !removed_keys.is_empty() {
+                    on_batch_removed(&removed_keys);
+                }
+                return stats;
+            }
+            let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
+            let Ok(fname) = entry.file_name().into_string() else {
+                kept_any = true;
+                continue;
+            };
+            if fname.starts_with(".tmp") || fname.ends_with(".tmp") {
+                if age >= tmp_age && std::fs::remove_file(entry.path()).is_ok() {
+                    stats.removed_files += 1;
+                    stats.removed_tmp += 1;
+                    stats.freed_bytes = stats.freed_bytes.saturating_add(meta.len());
+                    if stats.removed_files.is_multiple_of(LEGACY_GC_PACE_BATCH) {
+                        on_pace();
+                    }
+                } else {
+                    kept_any = true;
+                }
+                continue;
+            }
+            if !is_lower_hex(&fname, 30) {
+                kept_any = true;
+                continue;
+            }
+            let Some(key) = parse_hex_pair(&prefix, &fname) else {
+                kept_any = true;
+                continue;
+            };
+            if is_pending(&key) {
+                kept_any = true;
+                continue;
+            }
+            let superseded = is_superseded(&key);
+            let remove_superseded = superseded && age >= superseded_min_age;
+            let remove_stale =
+                !superseded && vault_populated && age >= stale_age && !is_manifest_active(&key);
+            if remove_superseded || remove_stale {
+                if std::fs::remove_file(entry.path()).is_ok() {
+                    stats.removed_files += 1;
+                    if remove_superseded {
+                        stats.removed_superseded += 1;
+                    } else {
+                        stats.removed_stale += 1;
+                    }
+                    stats.freed_bytes = stats.freed_bytes.saturating_add(meta.len());
+                    removed_keys.push(key);
+                    if stats.removed_files.is_multiple_of(LEGACY_GC_PACE_BATCH) {
+                        on_pace();
+                    }
+                } else {
+                    kept_any = true;
+                }
+            } else {
+                kept_any = true;
+            }
+        }
+
+        if !removed_keys.is_empty() {
+            on_batch_removed(&removed_keys);
+        }
+        if !kept_any && !stop() && std::fs::remove_dir(&bucket_path).is_ok() {
+            stats.removed_empty_dirs += 1;
+        }
+    }
+
+    stats
+}
+
+fn remove_dir_tree_bounded(
+    dir: &Path,
+    remaining_files: &mut usize,
+    stop: &dyn Fn() -> bool,
+    on_pace: &mut dyn FnMut(),
+) -> (usize, u64) {
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let mut complete = true;
+    for entry in rd.flatten() {
+        if stop() || *remaining_files == 0 {
+            complete = false;
+            break;
+        }
+        let path = entry.path();
+        if let Ok(ft) = entry.file_type() {
+            if ft.is_dir() {
+                let (sub_f, sub_b) = remove_dir_tree_bounded(&path, remaining_files, stop, on_pace);
+                removed += sub_f;
+                freed = freed.saturating_add(sub_b);
+                if path.exists() {
+                    complete = false;
+                }
+            } else if ft.is_file() {
+                let len = entry.metadata().map_or(0, |m| m.len());
+                if std::fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                    freed = freed.saturating_add(len);
+                    *remaining_files = remaining_files.saturating_sub(1);
+                    if removed.is_multiple_of(LEGACY_GC_PACE_BATCH) {
+                        on_pace();
+                    }
+                } else {
+                    complete = false;
+                }
+            }
+        }
+    }
+    if complete && !stop() {
+        let _ = std::fs::remove_dir(dir);
+    }
+    (removed, freed)
+}
+
+/// Cleans obsolete Windows scope directories that `cacheprune.rs` skips:
+/// - Old-driver `-rdoc` / `-pix-rdoc` dirs for the same adapter (`driver != active_driver`).
+/// - Stale `-sdk0` fallback dirs for the same adapter + mode when active SDK is non-zero
+///   and the `-sdk0` dir is older than `stale_age`.
+fn prune_obsolete_windows_scope_dirs_in(
+    pipelines_root: &Path,
+    active_dir_name: &str,
+    now: std::time::SystemTime,
+    stale_age: Duration,
+    max_files: usize,
+    stop: &dyn Fn() -> bool,
+    on_pace: &mut dyn FnMut(),
+) -> (usize, usize, u64) {
+    let Some((active_adapter, active_driver, active_mode, active_sdk)) =
+        parse_windows_scope_dir(active_dir_name)
+    else {
+        return (0, 0, 0);
+    };
+    let Ok(entries) = std::fs::read_dir(pipelines_root) else {
+        return (0, 0, 0);
+    };
+    let mut targets: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        if stop() {
+            return (0, 0, 0);
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if let Ok(mt) = meta.modified()
+            && mt.duration_since(now).is_ok_and(|ahead| ahead > LEGACY_GC_CLOCK_SKEW)
+        {
+            return (0, 0, 0);
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else { continue };
+        if name == active_dir_name {
+            continue;
+        }
+        let Some((adapter, driver, mode, sdk)) = parse_windows_scope_dir(name) else {
+            continue;
+        };
+        if adapter != active_adapter {
+            continue;
+        }
+        let stale_rdoc_driver = matches!(mode, "rdoc" | "pix-rdoc") && driver != active_driver;
+        let stale_sdk0 = mode == active_mode
+            && sdk == Some("sdk0")
+            && active_sdk.is_some_and(|s| s != "sdk0")
+            && meta
+                .modified()
+                .ok()
+                .and_then(|mt| now.duration_since(mt).ok())
+                .is_some_and(|age| age >= stale_age);
+        if stale_rdoc_driver || stale_sdk0 {
+            targets.push(entry.path());
+        }
+    }
+    let mut remaining = max_files;
+    let mut removed_dirs = 0usize;
+    let mut removed_files = 0usize;
+    let mut freed_bytes = 0u64;
+    for path in targets {
+        if stop() || remaining == 0 {
+            break;
+        }
+        let (files, bytes) = remove_dir_tree_bounded(&path, &mut remaining, stop, on_pace);
+        removed_files += files;
+        freed_bytes = freed_bytes.saturating_add(bytes);
+        if !path.exists() {
+            removed_dirs += 1;
+        }
+    }
+    (removed_dirs, removed_files, freed_bytes)
+}
+
+fn spawn_legacy_loose_gc(pipelines_root: PathBuf, store_ref: &'static Store, is_native_windows: bool) {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    if !cache_prune_enabled() || OFFLINE.load(Relaxed) || renderdoc_loaded() {
+        return;
+    }
+    let Some(entries_dir) = store_ref.entries.clone() else {
+        return;
+    };
+    if STARTED.set(()).is_err() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("larp-loose-gc".into())
+        .spawn(move || {
+            let stopping = || crate::pipeline::exiting() || LEGACY_GC_STOP.load(Acquire);
+            for _ in 0..(LEGACY_GC_STARTUP_DELAY.as_millis() / 250) {
+                if stopping() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            while super::make::bulk_building() {
+                if stopping() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            crate::host::bulk_thread("loose-blob-gc");
+            // SAFETY: plain call on our own background thread.
+            unsafe {
+                use windows::Win32::System::Threading::*;
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+            }
+            if stopping() {
+                return;
+            }
+            let started = Instant::now();
+            let now = std::time::SystemTime::now();
+            let pack = store_ref.pack.clone();
+            let vault = if crate::host::host().is_some() {
+                store_ref.lib_vault().cloned()
+            } else {
+                store_ref.lib_vault.get().and_then(|v| v.as_ref()).cloned()
+            };
+            let vault_keys = pack.as_ref().map_or(0, |p| p.len())
+                + vault.as_ref().map_or(0, |v| v.indexed_key_count());
+            let vault_populated = vault_keys >= LEGACY_LOOSE_VAULT_MIN_KEYS;
+
+            let mut active_pipe_keys = super::created::used();
+            active_pipe_keys.extend(super::created::dispatched());
+            active_pipe_keys.extend(super::created::quads());
+            let manifest_keys: crate::host::FastSet<[u8; 16]> = super::manifest::blob_keys_for(&active_pipe_keys)
+                .into_iter()
+                .collect();
+
+            let stop = || stopping() || started.elapsed() >= LEGACY_GC_MAX_DURATION;
+            let mut stats = prune_legacy_loose_blobs_in(
+                &entries_dir,
+                now,
+                vault_populated,
+                LEGACY_GC_MAX_FILES_PER_PASS,
+                LEGACY_LOOSE_SUPERSEDED_MIN_AGE,
+                LEGACY_LOOSE_STALE_AGE,
+                LEGACY_LOOSE_TMP_AGE,
+                |k| {
+                    pack.as_ref().is_some_and(|p| p.contains(k))
+                        || vault.as_ref().is_some_and(|v| v.contains(k))
+                },
+                |k| {
+                    store_ref.pending_count.load(Acquire) > 0
+                        && store_ref
+                            .pending
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .contains_key(&format_blob_key(k))
+                },
+                |k| manifest_keys.contains(k),
+                stop,
+                |removed_keys| {
+                    if let Some(index) = store_ref.disk_index.get() {
+                        let mut guard = index.write().unwrap_or_else(|e| e.into_inner());
+                        for k in removed_keys {
+                            guard.remove(k);
+                        }
+                    }
+                },
+                || {
+                    if !stop() {
+                        std::thread::sleep(LEGACY_GC_PACE_SLEEP);
+                    }
+                },
+            );
+
+            if is_native_windows
+                && !stop()
+                && !stats.clock_skew_aborted
+                && let Some(active_name) = entries_dir.file_name().and_then(|n| n.to_str())
+            {
+                let remaining = LEGACY_GC_MAX_FILES_PER_PASS.saturating_sub(stats.removed_files);
+                let mut pace = || {
+                    if !stop() {
+                        std::thread::sleep(LEGACY_GC_PACE_SLEEP);
+                    }
+                };
+                let (dirs, files, bytes) = prune_obsolete_windows_scope_dirs_in(
+                    &pipelines_root,
+                    active_name,
+                    now,
+                    LEGACY_LOOSE_STALE_AGE,
+                    remaining,
+                    &stop,
+                    &mut pace,
+                );
+                stats.removed_scope_dirs += dirs;
+                stats.removed_files += files;
+                stats.freed_bytes = stats.freed_bytes.saturating_add(bytes);
+            }
+
+            if stats.removed_files > 0 || stats.removed_empty_dirs > 0 || stats.removed_scope_dirs > 0 {
+                tracing::info!(
+                    removed_files = stats.removed_files,
+                    superseded = stats.removed_superseded,
+                    legacy_stale = stats.removed_stale,
+                    stale_tmp = stats.removed_tmp,
+                    empty_buckets = stats.removed_empty_dirs,
+                    obsolete_scopes = stats.removed_scope_dirs,
+                    freed_mb = format_args!("{:.1}", stats.freed_bytes as f64 / (1024.0 * 1024.0)),
+                    hit_limit = stats.hit_limit,
+                    "pipeline blobs: reclaimed legacy loose blob files"
+                );
+            }
+        });
 }
 
 /// The first native scope opened takes over the unscoped `blobs` folder
@@ -3538,6 +4405,7 @@ pub(crate) fn evict_sealed_shards(idle_frames: u64) {
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
     WARM_DRIVER_BLOBS_STOP.store(true, Release);
+    LEGACY_GC_STOP.store(true, Release);
     if let Some(vault) = store().and_then(|s| s.lib_vault.get()).and_then(|v| v.as_ref()) {
         vault.flush_active(1);
         let hits = vault.lib_hits.load(Relaxed);
@@ -3560,6 +4428,9 @@ pub(crate) fn end() {
     let began = Instant::now();
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));
+    }
+    if let Some(vault) = store().and_then(|s| s.lib_vault.get()).and_then(|v| v.as_ref()) {
+        vault.prune_stale_shards();
     }
     if let Some(pack) = store().and_then(|s| s.pack.as_ref()) {
         pack.flush_index();
@@ -4100,7 +4971,7 @@ fn warm_driver_blobs_inner(exe: Option<&Path>, budget: Duration, background: boo
     if mode == WarmDriverBlobsMode::Off {
         return WarmDriverBlobsReport::empty(mode, WarmDriverBlobsStatus::Off, None, started.elapsed());
     }
-    if OFFLINE.load(Relaxed) {
+    if OFFLINE.load(Relaxed) || renderdoc_loaded() {
         return WarmDriverBlobsReport::empty(mode, WarmDriverBlobsStatus::Unavailable, None, started.elapsed());
     }
     let Some((root, s, mark)) = resolve_warm_target(exe) else {
@@ -4135,23 +5006,34 @@ fn warm_driver_blobs_inner(exe: Option<&Path>, budget: Duration, background: boo
 
     // Avoid latching `s.lib_vault` to `None` if called before the host device is published.
     let vault = if crate::host::host().is_some() { s.lib_vault().cloned() } else { None };
-    let sealed_shards = vault.as_ref().map_or(0, |v| v.sealed_count());
 
-    let mut blob_keys: Vec<[u8; 16]> = match mode {
-        WarmDriverBlobsMode::Off => Vec::new(),
+    let (shard_indices, mut blob_keys): (Vec<usize>, Vec<[u8; 16]>) = match mode {
+        WarmDriverBlobsMode::Off => (Vec::new(), Vec::new()),
         WarmDriverBlobsMode::Early => {
             let used = super::created::used();
+            let manifest_keys = super::manifest::blob_keys_for(&used);
+            let shards = vault
+                .as_ref()
+                .map_or_else(Vec::new, |v| v.shard_indices_for_keys(&manifest_keys));
             let disk_idx = s.disk_index.get();
-            super::manifest::blob_keys_for(&used)
+            let blobs = manifest_keys
                 .into_iter()
                 .filter(|k| {
                     !vault.as_ref().is_some_and(|v| v.contains(k))
                         && (s.pack.as_ref().is_some_and(|p| p.contains(k))
                             || disk_idx.is_some_and(|idx| idx.read().unwrap_or_else(|e| e.into_inner()).contains(k)))
                 })
-                .collect()
+                .collect();
+            (shards, blobs)
         }
         WarmDriverBlobsMode::All => {
+            let mut active = super::created::used();
+            active.extend(super::created::dispatched());
+            active.extend(super::created::quads());
+            let manifest_keys = super::manifest::blob_keys_for(&active);
+            let shards = vault
+                .as_ref()
+                .map_or_else(Vec::new, |v| v.shard_indices_for_keys(&manifest_keys));
             if s.disk_index.get().is_none() && s.pack.as_ref().is_none_or(|p| p.is_empty()) {
                 s.warm_disk_index();
             }
@@ -4166,11 +5048,12 @@ fn warm_driver_blobs_inner(exe: Option<&Path>, budget: Duration, background: boo
             if let Some(v) = &vault {
                 keys.retain(|k| !v.contains(k));
             }
-            keys
+            (shards, keys)
         }
     };
     blob_keys.shrink_to_fit();
 
+    let sealed_shards = shard_indices.len();
     let total = sealed_shards + blob_keys.len();
     if total == 0 {
         return WarmDriverBlobsReport::empty(mode, WarmDriverBlobsStatus::Unavailable, Some(mark), started.elapsed());
@@ -4187,7 +5070,7 @@ fn warm_driver_blobs_inner(exe: Option<&Path>, budget: Duration, background: boo
         |idx| {
             let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if idx < sealed_shards {
-                    vault.as_ref().is_some_and(|v| v.ensure_sealed_loaded(idx))
+                    vault.as_ref().is_some_and(|v| v.ensure_sealed_loaded(shard_indices[idx]))
                 } else {
                     let key = &blob_keys[idx - sealed_shards];
                     if let Some(pack) = &s.pack
@@ -4254,7 +5137,11 @@ pub fn spawn_warm_driver_blobs(exe: Option<PathBuf>) -> bool {
 
 fn maybe_spawn_warm_driver_blobs() -> bool {
     let mode = warm_driver_blobs_mode();
-    if mode == WarmDriverBlobsMode::Off || OFFLINE.load(Relaxed) || WARM_DRIVER_BLOBS_STOP.load(Acquire) {
+    if mode == WarmDriverBlobsMode::Off
+        || OFFLINE.load(Relaxed)
+        || renderdoc_loaded()
+        || WARM_DRIVER_BLOBS_STOP.load(Acquire)
+    {
         return false;
     }
     let Some((root, _, mark)) = resolve_warm_target(None) else {
@@ -4796,5 +5683,327 @@ mod w11_blobs_tests {
         assert_eq!(limit_busy, 100);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_test_shard(dir: &Path, id: u64, keys: &[[u8; 16]], payload: &[u8]) -> (PathBuf, PathBuf) {
+        std::fs::create_dir_all(dir).unwrap();
+        let lib_path = dir.join(format!("shard-{id:04}.lib"));
+        let idx_path = dir.join(format!("shard-{id:04}.idx"));
+        std::fs::write(&lib_path, payload).unwrap();
+        std::fs::write(&idx_path, LibShardVault::write_idx_bytes(keys)).unwrap();
+        (lib_path, idx_path)
+    }
+
+    #[test]
+    fn lib_shard_lazy_open_indexes_without_mmapping_and_isolates_renderdoc_failures() {
+        let dir = temp_dir("lib-shard-lazy");
+        let k1 = [0x11u8; 16];
+        let k2 = [0x22u8; 16];
+        let k3 = [0x33u8; 16];
+        let (lib1, idx1) = write_test_shard(&dir, 1, &[k1], b"fake-lib-1");
+        let (lib2, idx2) = write_test_shard(&dir, 2, &[k2], b"fake-lib-2");
+        let (lib_empty, idx_empty) = write_test_shard(&dir, 3, &[k3], b"");
+        let bad_lib = dir.join("shard-0004.lib");
+        let bad_idx = dir.join("shard-0004.idx");
+        std::fs::write(&bad_lib, b"corrupt-lib").unwrap();
+        std::fs::write(&bad_idx, b"not-a-valid-idx").unwrap();
+
+        // Under RenderDoc (`prune_on_err = false`): corrupt/empty shards are skipped WITHOUT deleting files.
+        let rdoc_vault = LibShardVault::open_indexed(dir.clone(), false);
+        assert_eq!(rdoc_vault.sealed.read().unwrap().len(), 2);
+        assert!(lib_empty.exists() && idx_empty.exists());
+        assert!(bad_lib.exists() && bad_idx.exists());
+        for slot in rdoc_vault.sealed.read().unwrap().iter() {
+            assert!(slot.loaded.read().unwrap().is_none(), "open_indexed must stay strictly lazy (no mmap)");
+            assert!(!slot.hit_this_session.load(Relaxed));
+        }
+
+        // Normal open (`prune_on_err = true`): corrupt/empty shards are pruned, valid shards stay lazy.
+        let vault = LibShardVault::open_indexed(dir.clone(), true);
+        assert_eq!(vault.sealed.read().unwrap().len(), 2);
+        assert!(!lib_empty.exists() && !idx_empty.exists());
+        assert!(!bad_lib.exists() && !bad_idx.exists());
+        assert!(vault.contains(&k1));
+        assert!(vault.contains(&k2));
+        assert!(!vault.contains(&k3));
+        assert_eq!(vault.indexed_key_count(), 2);
+        // Active-key shard filter returns ONLY shard owning k2 (not all shards!).
+        assert_eq!(vault.shard_indices_for_keys(&[k2]), vec![1]);
+        assert_eq!(vault.shard_indices_for_keys(&[k3]), Vec::<usize>::new());
+
+        // Simulating lazy-load failure with `remove_files = false` (RenderDoc / device-lost):
+        // marks slot failed so `contains` returns false, while preserving disk files.
+        let slot0 = vault.sealed.read().unwrap()[0].clone();
+        LibShardVault::mark_slot_failed(&slot0, false);
+        assert!(!vault.contains(&k1));
+        assert!(lib1.exists() && idx1.exists());
+        assert_eq!(vault.shard_indices_for_keys(&[k1, k2]), vec![1]);
+
+        // Simulating lazy-load failure with `remove_files = true`: removes both .lib and .idx.
+        let slot1 = vault.sealed.read().unwrap()[1].clone();
+        LibShardVault::mark_slot_failed(&slot1, true);
+        assert!(!vault.contains(&k2));
+        assert!(!lib2.exists() && !idx2.exists());
+        assert!(vault.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lib_shard_epoch_ledger_and_gc_plan_preserve_active_and_previous_sessions() {
+        const MIB: u64 = 1 << 20;
+        let dir = temp_dir("lib-shard-epoch");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ledger_path = dir.join(LIB_EPOCH_FILE);
+
+        // Session 1 (`maxfps`): shard 1 hit, shards 2..=5 untouched; total = 1200 MiB > 1024 MiB budget.
+        // Shard 2 (0-manifest, lowest id) must be budget-evicted before shard 3 (in manifest) or shard 4 (newer id).
+        let s1_shards = [
+            ShardGcInfo { id: 1, len: 300 * MIB, hit_this_session: true, in_active_manifest: true },
+            ShardGcInfo { id: 2, len: 250 * MIB, hit_this_session: false, in_active_manifest: false },
+            ShardGcInfo { id: 3, len: 300 * MIB, hit_this_session: false, in_active_manifest: true },
+            ShardGcInfo { id: 4, len: 200 * MIB, hit_this_session: false, in_active_manifest: false },
+            ShardGcInfo { id: 5, len: 150 * MIB, hit_this_session: false, in_active_manifest: true },
+        ];
+        let p1 = plan_shard_gc(&ShardEpochLedger::default(), &s1_shards, LIB_GC_STALE_SESSIONS, LIB_GC_BUDGET_BYTES);
+        assert_eq!(p1.next_ledger.session_seq, 1);
+        assert_eq!(p1.pruned_by_age, 0, "first session must not age-prune untouched shards");
+        assert_eq!(p1.pruned_by_budget, 1);
+        assert_eq!(p1.prune_ids, vec![2], "budget eviction picks 0-manifest oldest shard first");
+        assert_eq!(p1.next_ledger.last_hit.get(&1), Some(&1));
+        assert_eq!(p1.next_ledger.last_hit.get(&3), Some(&0));
+
+        // Roundtrip ledger persistence + tamper rejection.
+        p1.next_ledger.write(&ledger_path).unwrap();
+        assert_eq!(ShardEpochLedger::read(&ledger_path), p1.next_ledger);
+        let mut bad = std::fs::read(&ledger_path).unwrap();
+        bad[LIB_EPOCH_HDR] ^= 0xFF;
+        assert!(ShardEpochLedger::decode(&bad).is_none());
+
+        // Session 2 (`1440p` preset switch): shard 3 hit, shard 1 (hit in Session 1) NOT hit,
+        // shards 4 & 5 untouched for 2 sessions -> shard 1 PROTECTED (prev session), shard 3 PROTECTED (curr),
+        // shards 4 & 5 pruned by age!
+        let s2_shards = [
+            ShardGcInfo { id: 1, len: 300 * MIB, hit_this_session: false, in_active_manifest: true },
+            ShardGcInfo { id: 3, len: 300 * MIB, hit_this_session: true, in_active_manifest: true },
+            ShardGcInfo { id: 4, len: 200 * MIB, hit_this_session: false, in_active_manifest: false },
+            ShardGcInfo { id: 5, len: 150 * MIB, hit_this_session: false, in_active_manifest: true },
+        ];
+        let p2 = plan_shard_gc(&p1.next_ledger, &s2_shards, LIB_GC_STALE_SESSIONS, LIB_GC_BUDGET_BYTES);
+        assert_eq!(p2.next_ledger.session_seq, 2);
+        assert_eq!(p2.pruned_by_age, 2);
+        assert_eq!(p2.prune_ids, vec![4, 5]);
+        assert!(p2.next_ledger.last_hit.contains_key(&1), "previous-session preset shard must survive");
+        assert_eq!(p2.next_ledger.last_hit.get(&3), Some(&2));
+
+        // Even if current + previous session shards exceed budget, neither is ever evicted.
+        let huge_s2 = [
+            ShardGcInfo { id: 1, len: 700 * MIB, hit_this_session: false, in_active_manifest: true },
+            ShardGcInfo { id: 3, len: 700 * MIB, hit_this_session: true, in_active_manifest: true },
+        ];
+        let p_huge = plan_shard_gc(&p1.next_ledger, &huge_s2, LIB_GC_STALE_SESSIONS, LIB_GC_BUDGET_BYTES);
+        assert!(p_huge.prune_ids.is_empty(), "current and previous session shards are never evicted");
+
+        // End-to-end on-disk `prune_stale_shards_with` removes files and persists ledger once.
+        let disk_dir = temp_dir("lib-shard-prune-disk");
+        let k_keep = [0xAAu8; 16];
+        let k_drop = [0xBBu8; 16];
+        let (lib_keep, idx_keep) = write_test_shard(&disk_dir, 10, &[k_keep], b"active-shard");
+        let (lib_drop, idx_drop) = write_test_shard(&disk_dir, 11, &[k_drop], b"dead-shard-bytes");
+        ShardEpochLedger {
+            session_seq: 1,
+            last_hit: BTreeMap::from([(10, 1), (11, 0)]),
+        }
+        .write(&disk_dir.join(LIB_EPOCH_FILE))
+        .unwrap();
+        let vault = LibShardVault::open_indexed(disk_dir.clone(), true);
+        vault.sealed.read().unwrap()[0].hit_this_session.store(true, Relaxed);
+        let (removed, bytes) = vault.prune_stale_shards_with(
+            &crate::host::FastSet::default(),
+            LIB_GC_STALE_SESSIONS,
+            LIB_GC_BUDGET_BYTES,
+        );
+        assert_eq!(removed, 1);
+        assert_eq!(bytes, b"dead-shard-bytes".len() as u64);
+        assert!(lib_keep.exists() && idx_keep.exists());
+        assert!(!lib_drop.exists() && !idx_drop.exists());
+        assert_eq!(ShardEpochLedger::read(&disk_dir.join(LIB_EPOCH_FILE)).session_seq, 2);
+        // Second call in same session is a strict no-op (never double-advances session_seq).
+        assert_eq!(
+            vault.prune_stale_shards_with(
+                &crate::host::FastSet::default(),
+                LIB_GC_STALE_SESSIONS,
+                LIB_GC_BUDGET_BYTES,
+            ),
+            (0, 0)
+        );
+        assert_eq!(ShardEpochLedger::read(&disk_dir.join(LIB_EPOCH_FILE)).session_seq, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&disk_dir);
+    }
+
+    #[test]
+    fn blobs_legacy_loose_gc_prunes_superseded_and_stale_bounded_respects_kill_switch_and_scopes() {
+        assert!(cache_prune_enabled_for(None, None));
+        assert!(!cache_prune_enabled_for(Some("0"), None));
+        assert!(!cache_prune_enabled_for(Some("off"), None));
+        assert!(!cache_prune_enabled_for(None, Some("false")));
+
+        let adapter = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let drv_old = "0000000000000001";
+        let drv_new = "0000000000000002";
+        assert_eq!(
+            parse_windows_scope_dir(&format!("blobs-windows-v1-{adapter}-{drv_new}-pix-rdoc-sdk620")),
+            Some((adapter, drv_new, "pix-rdoc", Some("sdk620")))
+        );
+        assert_eq!(
+            parse_windows_scope_dir(&format!("blobs-windows-v1-{adapter}-{drv_new}-rdoc-sdk620")),
+            Some((adapter, drv_new, "rdoc", Some("sdk620")))
+        );
+        assert_eq!(
+            parse_windows_scope_dir(&format!("blobs-windows-v1-{adapter}-{drv_new}-plain-sdk0")),
+            Some((adapter, drv_new, "plain", Some("sdk0")))
+        );
+        assert!(parse_windows_scope_dir(&format!("blobs-windows-v1-{adapter}-{drv_new}-bogus-sdk620")).is_none());
+
+        let root = temp_dir("legacy-loose-gc");
+        let active_name = format!("blobs-windows-v1-{adapter}-{drv_new}-plain-sdk620");
+        let entries = root.join(&active_name);
+        std::fs::create_dir_all(&entries).unwrap();
+
+        let k_superseded = "00aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let k_stale = "00bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let k_manifest = "00cccccccccccccccccccccccccccccc";
+        let k_pending = "01dddddddddddddddddddddddddddddd";
+        let k_fresh = "01eeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let k_empty_bucket = "02ffffffffffffffffffffffffffffff";
+
+        for k in [k_superseded, k_stale, k_manifest, k_pending, k_fresh, k_empty_bucket] {
+            write(&entries, k, b"legacy-blob-payload", false);
+        }
+        // Stale .tmp inside bucket 02.
+        let tmp_file = entries.join("02").join("stale.123.tmp");
+        std::fs::write(&tmp_file, b"partial").unwrap();
+
+        let now = std::time::SystemTime::now();
+        let set_age = |path: &Path, secs: u64| {
+            let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            f.set_modified(now - Duration::from_secs(secs)).unwrap();
+        };
+        set_age(&path_of(&entries, k_superseded), 120);
+        set_age(&path_of(&entries, k_stale), 72 * 3600);
+        set_age(&path_of(&entries, k_manifest), 72 * 3600);
+        set_age(&path_of(&entries, k_pending), 72 * 3600);
+        set_age(&path_of(&entries, k_fresh), 10);
+        set_age(&path_of(&entries, k_empty_bucket), 72 * 3600);
+        set_age(&tmp_file, 7200);
+
+        let key_sup = parse_blob_key(k_superseded).unwrap();
+        let key_man = parse_blob_key(k_manifest).unwrap();
+        let key_pend = parse_blob_key(k_pending).unwrap();
+
+        // Bounded pass (`max_files = 2`): removes at most 2 files and reports `hit_limit = true`.
+        let mut removed_batches = Vec::new();
+        let s_bounded = prune_legacy_loose_blobs_in(
+            &entries,
+            now,
+            true,
+            2,
+            LEGACY_LOOSE_SUPERSEDED_MIN_AGE,
+            LEGACY_LOOSE_STALE_AGE,
+            LEGACY_LOOSE_TMP_AGE,
+            |k| *k == key_sup,
+            |k| *k == key_pend,
+            |k| *k == key_man,
+            || false,
+            |batch| removed_batches.extend_from_slice(batch),
+            || {},
+        );
+        assert_eq!(s_bounded.removed_files, 2);
+        assert!(s_bounded.hit_limit);
+        assert_eq!(removed_batches.len(), 2);
+
+        // Full pass cleans remaining eligible stale + tmp files and removes emptied bucket `02`.
+        let s_rest = prune_legacy_loose_blobs_in(
+            &entries,
+            now,
+            true,
+            100,
+            LEGACY_LOOSE_SUPERSEDED_MIN_AGE,
+            LEGACY_LOOSE_STALE_AGE,
+            LEGACY_LOOSE_TMP_AGE,
+            |k| *k == key_sup,
+            |k| *k == key_pend,
+            |k| *k == key_man,
+            || false,
+            |_| {},
+            || {},
+        );
+        assert!(!s_rest.hit_limit);
+        assert_eq!(s_rest.removed_tmp, 1);
+        assert_eq!(s_rest.removed_empty_dirs, 1);
+        assert!(!path_of(&entries, k_superseded).exists(), "superseded loose blob removed");
+        assert!(!path_of(&entries, k_stale).exists(), "unreferenced aged loose blob removed");
+        assert!(!entries.join("02").exists(), "emptied 2-hex bucket removed");
+        assert!(path_of(&entries, k_manifest).exists(), "active manifest loose-only blob preserved");
+        assert!(path_of(&entries, k_pending).exists(), "pending blob preserved");
+        assert!(path_of(&entries, k_fresh).exists(), "fresh loose blob preserved");
+
+        // Clock-skew guard: future mtime aborts immediately without deleting files.
+        let f_skew = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path_of(&entries, k_fresh))
+            .unwrap();
+        f_skew.set_modified(now + Duration::from_secs(600)).unwrap();
+        drop(f_skew);
+        let s_skew = prune_legacy_loose_blobs_in(
+            &entries,
+            now,
+            true,
+            100,
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+            |_| true,
+            |_| false,
+            |_| false,
+            || false,
+            |_| {},
+            || {},
+        );
+        assert!(s_skew.clock_skew_aborted);
+        assert!(path_of(&entries, k_fresh).exists());
+
+        // Obsolete scope dir pruning: removes old-driver `-rdoc` and aged `-plain-sdk0`,
+        // while keeping current `-plain-sdk620`, current `-rdoc-sdk620`, and current `-pix-sdk620`.
+        let old_rdoc = root.join(format!("blobs-windows-v1-{adapter}-{drv_old}-rdoc-sdk620"));
+        let cur_rdoc = root.join(format!("blobs-windows-v1-{adapter}-{drv_new}-rdoc-sdk620"));
+        let cur_pix = root.join(format!("blobs-windows-v1-{adapter}-{drv_new}-pix-sdk620"));
+        let old_sdk0 = root.join(format!("blobs-windows-v1-{adapter}-{drv_new}-plain-sdk0"));
+        for d in [&old_rdoc, &cur_rdoc, &cur_pix, &old_sdk0] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("dummy.bin"), b"data").unwrap();
+        }
+        // Pass a `now` 72 hours in the future so `old_sdk0` exceeds `LEGACY_LOOSE_STALE_AGE` cleanly.
+        let future_now = now + Duration::from_secs(72 * 3600);
+        let (r_dirs, r_files, _) = prune_obsolete_windows_scope_dirs_in(
+            &root,
+            &active_name,
+            future_now,
+            LEGACY_LOOSE_STALE_AGE,
+            100,
+            &|| false,
+            &mut || {},
+        );
+        assert_eq!(r_dirs, 2);
+        assert_eq!(r_files, 2);
+        assert!(!old_rdoc.exists(), "old-driver rdoc scope dir pruned");
+        assert!(!old_sdk0.exists(), "aged plain-sdk0 dir pruned");
+        assert!(entries.exists(), "active plain-sdk620 preserved");
+        assert!(cur_rdoc.exists(), "current-driver rdoc-sdk620 preserved");
+        assert!(cur_pix.exists(), "current-driver pix-sdk620 preserved");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -673,8 +673,31 @@ if ($selectedTool -eq "pix") {
     $envMap["LARP_PIX"] = "1"
 }
 if ($selectedTool -eq "renderdoc") {
-    # Pipeline blobs auto-isolate into `-rdoc` (renderdoc.dll detection in
-    # pipeline/blobs.rs) and never prune `-plain` ID3D12PipelineLibrary1 shards.
+    # Isolate RenderDoc into its own cache root (unless caller explicitly set
+    # LARP_CACHE_DIR via environment or -ExtraEnv) and default LARP_WARM=off so
+    # RenderDoc captures never touch or invalidate the main benchmark cache and
+    # never hang prewarming thousands of pipelines on the menu. Pipeline blobs
+    # also auto-isolate into `-rdoc` (renderdoc.dll detection in blobs.rs).
+    if ([string]::IsNullOrWhiteSpace($env:LARP_CACHE_DIR)) {
+        $rdocCacheDir = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+            Join-Path $env:LOCALAPPDATA "larp\cache-renderdoc"
+        } else {
+            Join-Path $runDir "cache-renderdoc"
+        }
+        $envMap["LARP_CACHE_DIR"] = $rdocCacheDir
+    }
+    if ([string]::IsNullOrWhiteSpace($env:LARP_WARM)) {
+        $envMap["LARP_WARM"] = "off"
+    }
+    if ([string]::IsNullOrWhiteSpace($env:LARP_WARM_DRIVER_BLOBS)) {
+        $envMap["LARP_WARM_DRIVER_BLOBS"] = "0"
+    }
+    if ([string]::IsNullOrWhiteSpace($env:LARP_CACHE_PRUNE)) {
+        $envMap["LARP_CACHE_PRUNE"] = "0"
+    }
+    if ($CaptureAfterFrames -gt 0 -and [string]::IsNullOrWhiteSpace($env:LARP_RENDERDOC_CAPTURE_FRAME)) {
+        $envMap["LARP_RENDERDOC_CAPTURE_FRAME"] = "$CaptureAfterFrames"
+    }
 }
 foreach ($k in $ExtraEnv.Keys) {
     $envMap[$k] = [string]$ExtraEnv[$k]
@@ -1355,12 +1378,13 @@ public static class LarpWinShowBg {
             throw "RenderDoc (renderdoccmd.exe) is not installed. Expected under C:\projects\GTAVI CL\tools\renderdoc-1.47\."
         }
         $rdcPrefix = Join-Path $runDir "capture"
+        $rdocCacheInfo = if ($envMap.ContainsKey("LARP_CACHE_DIR")) { $envMap["LARP_CACHE_DIR"] } else { $env:LARP_CACHE_DIR }
+        $rdocWarmInfo = if ($envMap.ContainsKey("LARP_WARM")) { $envMap["LARP_WARM"] } else { $env:LARP_WARM }
         if ($CaptureAfterFrames -gt 0) {
-            $env:LARP_RENDERDOC_CAPTURE_FRAME = "$CaptureAfterFrames"
             $padJob = Start-PadFeederJob -PadPath $padFile -TotalSeconds ([Math]::Max(90, $DelaySeconds + 30)) -MenuOnly:$tourMode
-            Write-Host "[buttercreme-profile] Launching unattended RenderDoc capture (in-world frame $CaptureAfterFrames -> ${rdcPrefix}_frame*.rdc)..." -ForegroundColor Cyan
+            Write-Host "[buttercreme-profile] Launching unattended RenderDoc capture (in-world frame $CaptureAfterFrames, cache=$rdocCacheInfo, LARP_WARM=$rdocWarmInfo -> ${rdcPrefix}_frame*.rdc)..." -ForegroundColor Cyan
         } else {
-            Write-Host "[buttercreme-profile] Launching under RenderDoc ($($inv.Tools.renderdoc), LARP_PIX_MARKERS=1, isolated -rdoc blob scope)..." -ForegroundColor Cyan
+            Write-Host "[buttercreme-profile] Launching under RenderDoc ($($inv.Tools.renderdoc), LARP_PIX_MARKERS=1, isolated -rdoc blob scope, cache=$rdocCacheInfo, LARP_WARM=$rdocWarmInfo)..." -ForegroundColor Cyan
             Write-Host "  Press F12 or PrintScreen in-world to capture a frame -> ${rdcPrefix}_frame*.rdc" -ForegroundColor White
         }
         $rdArgs = @("capture", "-d", $binDir, "-c", $rdcPrefix, "-w", $exePath, "run", $gameExe, "--execute") + $consoleArgs
