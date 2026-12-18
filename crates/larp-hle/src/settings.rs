@@ -24,6 +24,7 @@ mod handback;
 mod look;
 mod menu;
 pub mod pause;
+pub mod share;
 mod sync;
 
 use std::path::{Path, PathBuf};
@@ -85,6 +86,9 @@ impl Opt {
                     When::Start("the experimental HUD frame reset is unavailable")
                 }
             }
+            When::Now | When::Reset if self.def.key == "tree_tessellation_enabled" => {
+                When::Start("toggling tree tessellation live can corrupt foliage; takes effect at the next start")
+            }
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
@@ -101,6 +105,7 @@ impl Opt {
     fn text(&self, pick: Pick) -> String {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
+            None if self.def.key == "tree_tessellation_enabled" => "default (off)".to_owned(),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
             None => match self.title {
                 Some(v) => format!("title ({})", self.number(v)),
@@ -113,6 +118,10 @@ impl Opt {
     fn display_text(&self, pick: Pick) -> String {
         match pick {
             Some(i) => display_choice(self.def.target, self.def.choices[i].text),
+            None if self.def.key == "tree_tessellation_enabled" => {
+                let default_word = larp_core::i18n::text("menu.value.default");
+                format!("{default_word} ({})", display_choice(self.def.target, "off"))
+            }
             None if let Some(ours) = self.def.target.layer_default() => {
                 let default_word = larp_core::i18n::text("menu.value.default");
                 let ours_label = match self.def.target {
@@ -597,6 +606,7 @@ fn max_setting_choice(key: &str) -> Option<&'static str> {
         | "shadow_long_shadows"
         | "shadow_particle_shadows"
         | "transfer_queues_enabled"
+        // Applied at startup only (matches `When::Start`); explicit opt-in via `LARP_MAX_SETTINGS=1`.
         | "tree_tessellation_enabled"
         | "volumetrics_raymarch_resolution_unclamped"
         | "water_reflection_ssr"
@@ -675,6 +685,7 @@ fn ultra_high_fps_test_choice(key: &str) -> Option<&'static str> {
         "shadow_alpha_tinted_shadows"
         | "shadow_long_shadows"
         | "shadow_particle_shadows"
+        // Startup-only `When::Start` override kept off in the ultra-high-FPS profile.
         | "tree_tessellation_enabled"
         | "volumetrics_raymarch_resolution_unclamped"
         | "water_reflection_ssr"
@@ -947,14 +958,54 @@ pub fn console_from_command_line(given: bool) {
     CONSOLE_FROM_COMMAND_LINE.store(given, Ordering::Relaxed);
 }
 
-/// Writes the file's text, through a new file put in its place.
+/// Writes the file's text, through an exclusive staged file put in its place.
 fn save(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    let new = path.with_extension("ini.new");
-    std::fs::write(&new, text)?;
-    std::fs::rename(&new, path)
+    save_ini_with(path, text, |temp, dest| std::fs::rename(temp, dest))
+}
+
+/// Publishes a complete INI file through a per-writer exclusive temp file
+/// (`create_new`), retrying brief Windows sharing/access locks on publication
+/// (`02-larpcity bdb142d2`).
+pub(crate) fn save_ini_with(
+    path: &Path,
+    text: &str,
+    mut publish: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::{ErrorKind, Write};
+
+    let mut attempt = 0u64;
+    let (temp, mut file) = loop {
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".{}.{attempt}.new", std::process::id()));
+        let temp = PathBuf::from(name);
+        match std::fs::File::create_new(&temp) {
+            Ok(file) => break (temp, file),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => attempt += 1,
+            Err(error) => return Err(error),
+        }
+    };
+    let written = file.write_all(text.as_bytes());
+    drop(file);
+    let result = written.and_then(|()| {
+        // Bound retry latency on the input path while tolerating transient AV/indexer locks.
+        const RETRY_MS: [u64; 3] = [1, 2, 4];
+        let mut delays = RETRY_MS.into_iter();
+        loop {
+            let Err(error) = publish(&temp, path) else { return Ok(()) };
+            if !cfg!(windows) || !matches!(error.raw_os_error(), Some(5 | 32 | 33)) {
+                return Err(error);
+            }
+            let Some(delay) = delays.next() else { return Err(error) };
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
+    });
+    if result.is_err() || !cfg!(windows) {
+        let _ = std::fs::remove_file(temp);
+    }
+    result
 }
 
 /// Reads the settings file at `path`, writing it with its defaults first
@@ -1524,6 +1575,15 @@ fn effective_block_value(
     external_upscaler_active: bool,
     keep_taa: bool,
 ) -> Option<f64> {
+    if key == "tree_tessellation_enabled" && explicit.is_none() {
+        static NOTE: std::sync::Once = std::sync::Once::new();
+        NOTE.call_once(|| {
+            println!(
+                "settings       tree_tessellation_enabled defaulted to off (set tree_tessellation_enabled = on in settings.ini or F10 and restart to enable)"
+            );
+        });
+        return Some(0.0);
+    }
     if explicit.is_some() {
         return explicit;
     }
@@ -2318,5 +2378,78 @@ mod floor_tests {
         assert!(full_size_reflections_status().contains("Reflection resolution"));
         set_full_size_reflections_state(full_size_reflections_state::NOT_ASKED);
         FULL_SIZE_REFLECTIONS.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn tree_tessellation_defers_to_start_and_defaults_off() {
+        let def = SETTINGS
+            .iter()
+            .find(|s| s.key == "tree_tessellation_enabled")
+            .expect("tree_tessellation_enabled exists");
+        let opt = Opt {
+            def,
+            wanted: None,
+            running: None,
+            queued: None,
+            title: Some(1.0),
+            env: None,
+            staged: false,
+        };
+        assert!(matches!(opt.when(true), When::Start(_)));
+        assert!(matches!(opt.when(false), When::Start(_)));
+        assert_eq!(opt.text(None), "default (off)");
+        assert_eq!(effective_block_value(def.key, None, false, false), Some(0.0));
+        assert_eq!(effective_block_value(def.key, Some(1.0), false, false), Some(1.0));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn ini_publication_retries_only_transient_locks_and_reuses_the_staged_file() {
+        let path = std::env::temp_dir().join(format!("larp-ini-retry-{}.ini", std::process::id()));
+        for (code, failures, expected) in [(5, 1, 2), (32, 2, 3), (33, 8, 4), (183, 1, 1)] {
+            let mut attempts = 0;
+            let mut staged = None;
+            let result = super::save_ini_with(&path, "ready", |temp, destination| {
+                assert_eq!(staged.get_or_insert_with(|| temp.to_owned()), temp);
+                assert_eq!(std::fs::read_to_string(temp).unwrap(), "ready");
+                attempts += 1;
+                if attempts <= failures {
+                    return Err(std::io::Error::from_raw_os_error(code));
+                }
+                std::fs::rename(temp, destination)
+            });
+            assert_eq!(attempts, expected);
+            assert!(!staged.unwrap().exists());
+            if failures < expected {
+                result.unwrap();
+                std::fs::remove_file(&path).unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().raw_os_error(), Some(code));
+                assert!(!path.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn saving_settings_preserves_other_staged_writes_and_cleans_up_failures() {
+        let root = std::env::temp_dir().join(format!("larp-settings-staging-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("settings.ini");
+        let staged = root.join("settings.ini.new");
+        std::fs::write(&staged, "another writer").unwrap();
+        super::save(&path, "first").unwrap();
+        super::save(&path, "second").unwrap();
+        let other = std::fs::read_to_string(&staged).ok();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let blocked = root.join("blocked.ini");
+        std::fs::create_dir(&blocked).unwrap();
+        let error = super::save(&blocked, "ignored");
+        let entries = std::fs::read_dir(&root).unwrap().count();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(other.as_deref(), Some("another writer"));
+        assert_eq!(contents, "second");
+        assert!(error.is_err());
+        assert_eq!(entries, 3);
     }
 }

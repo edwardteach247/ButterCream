@@ -24,7 +24,7 @@ use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
@@ -197,6 +197,8 @@ macro_rules! default_on_switch {
 default_on_switch!(atomic_context, "LARP_XMA_ATOMIC_CONTEXT");
 default_on_switch!(notify_wait, "LARP_AUDIO_NOTIFY_WAIT");
 default_on_switch!(alloc_unlocked, "LARP_APU_ALLOC_UNLOCKED");
+// Non-blocking XMA enable/disable mailbox (clean-room port; concept from iamsandakelum/ravana e6f76d9c, GPL-3.0-or-later).
+default_on_switch!(xma_pending, "LARP_XMA_PENDING");
 
 /// Behavior of `LARP_XMA_RING_BOUNDS` when a voice's declared output ring
 /// exceeds its own APU heap allocation.
@@ -701,12 +703,7 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
     xma.array = arrays[4] as usize;
     let count = counts[4] as usize;
-    xma.slots = (0..count)
-        .map(|_| Slot {
-            voice: Mutex::new(None),
-            ring: Mutex::new(Taken::default()),
-        })
-        .collect();
+    xma.slots = (0..count).map(|_| Slot::new()).collect();
     xma.active_mask = (0..count.div_ceil(64))
         .map(|_| std::sync::atomic::AtomicU64::new(0))
         .collect();
@@ -834,42 +831,68 @@ fn lead_samples(rate_hz: u32, ms: u32) -> usize {
     rate_hz as usize * ms as usize / 1000
 }
 
+/// RAII guard for a Windows MMCSS `"Pro Audio"` registration on the calling thread.
+/// The raw `HANDLE` makes it `!Send` and `!Sync` so it reverts on the owning thread's exit.
 #[cfg(windows)]
-fn raise_for_audio(mode: AudioPriority) -> &'static str {
-    use windows_sys::Win32::System::Threading::{
-        AvSetMmThreadCharacteristicsW, GetCurrentThread, SetThreadPriority,
-        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_TIME_CRITICAL,
-    };
-    match mode {
-        AudioPriority::Normal => "normal",
-        AudioPriority::AboveNormal => {
-            // SAFETY: setting priority of the calling thread.
-            let raised = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) != 0 };
-            if raised { "above normal" } else { "normal (raising refused)" }
-        }
-        AudioPriority::Critical => {
-            let name: Vec<u16> = "Pro Audio".encode_utf16().chain([0]).collect();
-            let mut index = 0u32;
-            // SAFETY: settings of the calling thread; `name` is NUL-terminated and
-            // outlives the call. The class handle lives as long as the thread.
-            let (critical, mmcss) = unsafe {
-                (
-                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) != 0,
-                    !AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut index).is_null(),
-                )
-            };
-            match (mmcss, critical) {
-                (true, _) => "Pro Audio (MMCSS)",
-                (false, true) => "time critical (MMCSS refused)",
-                (false, false) => "normal (raising refused)",
-            }
+#[must_use]
+struct MmcssGuard(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was returned non-null by `AvSetMmThreadCharacteristicsW` on this thread.
+        unsafe {
+            windows_sys::Win32::System::Threading::AvRevertMmThreadCharacteristics(self.0);
         }
     }
 }
 
 #[cfg(not(windows))]
-fn raise_for_audio(_mode: AudioPriority) -> &'static str {
-    "normal"
+#[must_use]
+struct MmcssGuard;
+
+#[cfg(windows)]
+fn raise_for_audio(mode: AudioPriority) -> (&'static str, Option<MmcssGuard>) {
+    use windows_sys::Win32::System::Threading::{
+        AVRT_PRIORITY_HIGH, AvSetMmThreadCharacteristicsW, AvSetMmThreadPriority, GetCurrentThread,
+        SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_TIME_CRITICAL,
+    };
+    match mode {
+        AudioPriority::Normal => ("normal", None),
+        AudioPriority::AboveNormal => {
+            // SAFETY: setting priority of the calling thread.
+            let raised = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) != 0 };
+            (if raised { "above normal" } else { "normal (raising refused)" }, None)
+        }
+        AudioPriority::Critical => {
+            let name: Vec<u16> = "Pro Audio".encode_utf16().chain([0]).collect();
+            let mut index = 0u32;
+            // SAFETY: settings of the calling thread; `name` is NUL-terminated and
+            // outlives the call. Returned non-null task handle is reverted on guard drop.
+            let (critical, guard) = unsafe {
+                let critical = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) != 0;
+                let handle = AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut index);
+                let guard = if handle.is_null() {
+                    None
+                } else {
+                    let _ = AvSetMmThreadPriority(handle, AVRT_PRIORITY_HIGH);
+                    Some(MmcssGuard(handle))
+                };
+                (critical, guard)
+            };
+            let label = match (guard.is_some(), critical) {
+                (true, _) => "Pro Audio (MMCSS)",
+                (false, true) => "time critical (MMCSS refused)",
+                (false, false) => "normal (raising refused)",
+            };
+            (label, guard)
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn raise_for_audio(_mode: AudioPriority) -> (&'static str, Option<MmcssGuard>) {
+    ("normal", None)
 }
 
 const ENABLE_XMA: u32 = 5;
@@ -1031,11 +1054,35 @@ struct Taken {
     partial_takes: u32,
 }
 
+const PENDING_NONE: u32 = 0;
+const PENDING_ENABLE: u32 = 1;
+const PENDING_DISABLE: u32 = 2;
+
 /// A context's state under two locks: `voice` for decoding state and `ring` for
 /// the shared ring words. Where both are held, `voice` is taken first.
+/// `pending` carries a deferred enable/disable when `LARP_XMA_PENDING` is on.
 struct Slot {
     voice: Mutex<Option<Voice>>,
     ring: Mutex<Taken>,
+    pending: AtomicU32,
+}
+
+impl Slot {
+    fn new() -> Self {
+        Self {
+            voice: Mutex::new(None),
+            ring: Mutex::new(Taken::default()),
+            pending: AtomicU32::new(PENDING_NONE),
+        }
+    }
+
+    fn try_voice(&self) -> Option<MutexGuard<'_, Option<Voice>>> {
+        match self.voice.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
 }
 
 struct Xma {
@@ -1272,18 +1319,46 @@ impl<'a> DecoderContext<'a> {
     }
 }
 
+type RetiredVoice = (Voice, Taken, ContextWords);
+
+fn finish_disable(index: u32, voice: Voice, taken: Taken, words: ContextWords) {
+    let Voice { pcm, frame, raw, decoder, spare_decoder, trace: t, .. } = voice;
+    give_buffers(pcm, frame, raw, decoder.or(spare_decoder));
+    tracing::debug!(
+        index,
+        ms = t.since.elapsed().as_millis(),
+        produced = t.produced,
+        taken = taken.blocks * SAMPLES_PER_BLOCK / words.channels(),
+        takes = taken.takes,
+        partial_takes = taken.partial_takes,
+        frames = t.frames,
+        bad_frames = t.bad_frames,
+        peak = t.peak,
+        input_ended_ms = ?t.ended_ms,
+        read_bit = words.field(2, 0, 26),
+        input_bits = words.field(0, 0, 12) * xma::PACKET_BYTES as u32 * 8,
+        "XMA voice disabled"
+    );
+}
+
 impl Xma {
     fn context(&self, index: u32) -> Option<Context> {
         ((index as usize) < self.slots.len() && self.array != 0)
             .then(|| Context((self.array + index as usize * 64) as *mut u32))
     }
 
-    fn enable(&self, index: u32) {
-        let Some(context) = self.context(index) else {
-            return;
-        };
-        let slot = &self.slots[index as usize];
-        let mut voice = lock(&slot.voice);
+    fn set_active(&self, index: u32, on: bool) {
+        if let Some(word) = self.active_mask.get((index as usize) >> 6) {
+            let bit = 1u64 << (index & 63);
+            if on {
+                word.fetch_or(bit, Ordering::Release);
+            } else {
+                word.fetch_and(!bit, Ordering::Release);
+            }
+        }
+    }
+
+    fn apply_enable(&self, index: u32, context: Context, slot: &Slot, voice: &mut Option<Voice>) {
         let words = {
             let mut ring = lock(&slot.ring);
             context.set_field(2, 26, 6, 0);
@@ -1334,46 +1409,120 @@ impl Xma {
                 ended_ms: None,
             },
         });
-        if let Some(word) = self.active_mask.get((index as usize) >> 6) {
-            word.fetch_or(1u64 << (index & 63), std::sync::atomic::Ordering::Release);
-        }
-        drop(voice);
-        wake_decoder(index, true);
+        self.set_active(index, true);
     }
 
-    fn disable(&self, index: u32) {
+    fn apply_disable(
+        &self,
+        index: u32,
+        context: Context,
+        slot: &Slot,
+        voice: &mut Option<Voice>,
+    ) -> Option<RetiredVoice> {
+        self.set_active(index, false);
+        let ring = lock(&slot.ring);
+        let taken = *ring;
+        let words = context.snapshot(&ring);
+        voice.take().map(|v| (v, taken, words))
+    }
+
+    /// Applies any deferred enable/disable stored in `slot.pending` while `voice` is held.
+    /// Returns `(retired_voice, enabled)` so the caller can recycle buffers after dropping the lock.
+    fn settle_pending(
+        &self,
+        index: u32,
+        context: Context,
+        slot: &Slot,
+        voice: &mut Option<Voice>,
+    ) -> (Option<RetiredVoice>, bool) {
+        match slot.pending.swap(PENDING_NONE, Ordering::AcqRel) {
+            PENDING_ENABLE => {
+                self.apply_enable(index, context, slot, voice);
+                (None, true)
+            }
+            PENDING_DISABLE => (self.apply_disable(index, context, slot, voice), false),
+            _ => (None, false),
+        }
+    }
+
+    /// Closes the store-vs-unlock window after releasing `slot.voice`: if a caller wrote
+    /// `slot.pending` (`SeqCst`) just before `try_lock` failed against our unlock, pick it up.
+    fn drain_pending_unlocked(&self, index: u32, context: Context, slot: &Slot) -> bool {
+        let mut enabled = false;
+        while slot.pending.load(Ordering::SeqCst) != PENDING_NONE {
+            let Some(mut voice) = slot.try_voice() else {
+                break;
+            };
+            let (retired, was_enabled) = self.settle_pending(index, context, slot, &mut voice);
+            drop(voice);
+            if was_enabled {
+                enabled = true;
+            }
+            if let Some((v, taken, words)) = retired {
+                finish_disable(index, v, taken, words);
+            }
+        }
+        enabled
+    }
+
+    fn post_pending(&self, index: u32, context: Context, slot: &Slot, command: u32) {
+        slot.pending.store(command, Ordering::SeqCst);
+        let Some(mut voice) = slot.try_voice() else {
+            return;
+        };
+        let (retired, _) = self.settle_pending(index, context, slot, &mut voice);
+        drop(voice);
+        if let Some((v, taken, words)) = retired {
+            finish_disable(index, v, taken, words);
+        }
+        self.drain_pending_unlocked(index, context, slot);
+    }
+
+    fn enable(&self, index: u32) {
+        self.enable_as(index, xma_pending(), true);
+    }
+
+    fn enable_as(&self, index: u32, defer: bool, wake: bool) {
         let Some(context) = self.context(index) else {
             return;
         };
         let slot = &self.slots[index as usize];
-        let (voice, taken, words) = {
+        if defer {
+            self.post_pending(index, context, slot, PENDING_ENABLE);
+        } else {
             let mut voice = lock(&slot.voice);
-            if let Some(word) = self.active_mask.get((index as usize) >> 6) {
-                word.fetch_and(!(1u64 << (index & 63)), std::sync::atomic::Ordering::Release);
-            }
-            let ring = lock(&slot.ring);
-            (voice.take(), *ring, context.snapshot(&ring))
-        };
-        let Some(voice) = voice else {
+            slot.pending.store(PENDING_NONE, Ordering::Relaxed);
+            self.apply_enable(index, context, slot, &mut voice);
+            drop(voice);
+            self.drain_pending_unlocked(index, context, slot);
+        }
+        if wake {
+            wake_decoder(index, true);
+        }
+    }
+
+    fn disable(&self, index: u32) {
+        self.disable_as(index, xma_pending());
+    }
+
+    fn disable_as(&self, index: u32, defer: bool) {
+        let Some(context) = self.context(index) else {
             return;
         };
-        let Voice { pcm, frame, raw, decoder, spare_decoder, trace: t, .. } = voice;
-        give_buffers(pcm, frame, raw, decoder.or(spare_decoder));
-        tracing::debug!(
-            index,
-            ms = t.since.elapsed().as_millis(),
-            produced = t.produced,
-            taken = taken.blocks * SAMPLES_PER_BLOCK / words.channels(),
-            takes = taken.takes,
-            partial_takes = taken.partial_takes,
-            frames = t.frames,
-            bad_frames = t.bad_frames,
-            peak = t.peak,
-            input_ended_ms = ?t.ended_ms,
-            read_bit = words.field(2, 0, 26),
-            input_bits = words.field(0, 0, 12) * xma::PACKET_BYTES as u32 * 8,
-            "XMA voice disabled"
-        );
+        let slot = &self.slots[index as usize];
+        if defer {
+            self.post_pending(index, context, slot, PENDING_DISABLE);
+        } else {
+            let retired = {
+                let mut voice = lock(&slot.voice);
+                slot.pending.store(PENDING_NONE, Ordering::Relaxed);
+                self.apply_disable(index, context, slot, &mut voice)
+            };
+            if let Some((v, taken, words)) = retired {
+                finish_disable(index, v, taken, words);
+            }
+            self.drain_pending_unlocked(index, context, slot);
+        }
     }
 
     /// Moves the title's read block on, which frees output space.
@@ -1448,12 +1597,29 @@ impl Xma {
                     return false;
                 };
                 let slot = &self.slots[index as usize];
-                let mut voice = lock(&slot.voice);
-                let Some(voice) = &mut *voice else {
-                    return false;
+                let (keep, before, after) = {
+                    let mut voice = lock(&slot.voice);
+                    let (before, _) = self.settle_pending(index, context, slot, &mut voice);
+                    let stepped = if let Some(playing) = voice.as_mut() {
+                        active += u32::from(first);
+                        step(index, context, playing, &slot.ring, lead_ms, &slot.pending)
+                    } else {
+                        false
+                    };
+                    let (after, reenabled) = self.settle_pending(index, context, slot, &mut voice);
+                    if voice.is_none() {
+                        self.set_active(index, false);
+                    }
+                    (voice.is_some() && (stepped || reenabled), before, after)
                 };
-                active += u32::from(first);
-                step(index, context, voice, &slot.ring, lead_ms)
+                if let Some((v, taken, words)) = before {
+                    finish_disable(index, v, taken, words);
+                }
+                if let Some((v, taken, words)) = after {
+                    finish_disable(index, v, taken, words);
+                }
+                let drained_enable = self.drain_pending_unlocked(index, context, slot);
+                keep || drained_enable
             });
             // Revisit newly enabled or refilled voices after each full round so
             // continuously drained rings cannot starve a new voice (`18-larpcity-neo e3d46501`).
@@ -1475,27 +1641,40 @@ impl Xma {
     }
 }
 
-fn step(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Taken>, lead_ms: u32) -> bool {
+fn step(
+    index: u32,
+    context: Context,
+    voice: &mut Voice,
+    ring: &Mutex<Taken>,
+    lead_ms: u32,
+    pending: &AtomicU32,
+) -> bool {
     let mut ctx = DecoderContext::new(context, ring);
     let size = ctx.field(0, 22, 5);
-    if size == 0 {
+    if size == 0 || pending.load(Ordering::Acquire) != PENDING_NONE {
         return false;
     }
     let mut busy = false;
     if lead_ms > 0 {
         let want = lead_samples(ctx.rate(), lead_ms) * ctx.channels();
         for _ in 0..2 {
-            if voice.pcm.len() >= want || !decode(&mut ctx, voice) {
+            if pending.load(Ordering::Acquire) != PENDING_NONE
+                || voice.pcm.len() >= want
+                || !decode(&mut ctx, voice)
+            {
                 break;
             }
             busy = true;
         }
     }
-    if ctx.field(1, 31, 1) == 0 {
-        return busy;
+    if pending.load(Ordering::Acquire) != PENDING_NONE || ctx.field(1, 31, 1) == 0 {
+        return busy && pending.load(Ordering::Acquire) == PENDING_NONE;
     }
     let mut empty_steps = 0u32;
     while voice.pcm.len() < SAMPLES_PER_BLOCK {
+        if pending.load(Ordering::Acquire) != PENDING_NONE {
+            return false;
+        }
         let before = voice.pcm.len();
         if !decode(&mut ctx, voice) {
             if voice.pcm.is_empty() || !voice.ended {
@@ -1512,9 +1691,15 @@ fn step(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Taken>, le
             empty_steps = 0;
         }
     }
+    if pending.load(Ordering::Acquire) != PENDING_NONE {
+        return false;
+    }
     let Some(write) = fill_block(index, ctx.words, voice) else {
         return busy;
     };
+    if pending.load(Ordering::Acquire) != PENDING_NONE {
+        return false;
+    }
     let _ring = lock(ring);
     publish(context, write);
     true
@@ -2004,7 +2189,7 @@ fn wake_decoder(voice_index: u32, urgent: bool) {
                     // Fading voices decode to denormal floats otherwise.
                     super::placement::console_float_mode();
                     self::lock::this_thread_stack("the XMA decoder");
-                    if let Some(priority) = explicit {
+                    let _mmcss_guard = if let Some(priority) = explicit {
                         if shard == 0 {
                             tracing::info!(priority, shards = XMA_SHARDS, "XMA decoder: threads (LARP_XMA_PRIORITY)");
                         }
@@ -2014,10 +2199,11 @@ fn wake_decoder(voice_index: u32, urgent: bool) {
                             // SAFETY: this thread's own priority.
                             unsafe { SetThreadPriority(GetCurrentThread(), priority) };
                         }
+                        None
                     } else {
                         let audio_priority = tuning().priority;
                         let target = xma_decoder_priority(audio_priority);
-                        let priority = if matches!(target, AudioPriority::Critical) {
+                        let (priority, guard) = if matches!(target, AudioPriority::Critical) {
                             raise_for_audio(target)
                         } else {
                             // Wave B.1/B.4 (Wall V2-6/V2-18): keep CPU-bound XMA decoding at Tier 3
@@ -2031,7 +2217,7 @@ fn wake_decoder(voice_index: u32, urgent: bool) {
                                 };
                                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                             }
-                            "below normal"
+                            ("below normal", None)
                         };
                         if shard == 0 {
                             tracing::info!(
@@ -2041,7 +2227,8 @@ fn wake_decoder(voice_index: u32, urgent: bool) {
                                 "XMA decoder threads started"
                             );
                         }
-                    }
+                        guard
+                    };
                     super::apu::enable_audio_ftz_daz();
                     let mut busy = Vec::new();
                     loop {
@@ -3377,6 +3564,63 @@ mod tests {
         assert!(ring_block_fallback(3, ring_apu, 2, 0, RingBounds::Off).is_some());
         assert_eq!(RING_OUTSIDE.load(Ordering::Relaxed), counted2);
         heap_free(ring);
+    }
+
+    #[test]
+    fn xma_pending_transitions_do_not_block_while_voice_lock_is_held() {
+        let mut words = [0_u32; 32];
+        let xma = Xma {
+            array: words.as_mut_ptr() as usize,
+            slots: vec![Slot::new(), Slot::new()],
+            active_mask: vec![AtomicU64::new(0)],
+        };
+        let context = xma.context(0).unwrap();
+        let slot = &xma.slots[0];
+        std::thread::scope(|scope| {
+            let mut held = slot.voice.lock().unwrap();
+            for (enable, want_some) in [(true, true), (false, false)] {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let xma_ref = &xma;
+                scope.spawn(move || {
+                    if enable {
+                        xma_ref.enable_as(0, true, false);
+                    } else {
+                        xma_ref.disable_as(0, true);
+                    }
+                    tx.send(()).unwrap();
+                });
+                rx.recv_timeout(Duration::from_secs(5)).expect("deferred transition blocked");
+                assert_eq!(held.is_some(), !want_some);
+                let (retired, _) = xma.settle_pending(0, context, slot, &mut held);
+                if let Some((v, t, w)) = retired {
+                    finish_disable(0, v, t, w);
+                }
+                assert_eq!(held.is_some(), want_some);
+                assert_eq!(xma.active_mask[0].load(Ordering::Acquire) & 1 != 0, want_some);
+            }
+        });
+        // Uncontended deferred transitions apply immediately.
+        xma.enable_as(0, true, false);
+        assert!(slot.voice.lock().unwrap().is_some());
+        xma.disable_as(0, true);
+        assert!(slot.voice.lock().unwrap().is_none());
+
+        // Non-deferred enable blocks until the holder releases `slot.voice`.
+        let slot1 = &xma.slots[1];
+        std::thread::scope(|scope| {
+            let held = slot1.voice.lock().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let xma_ref = &xma;
+            scope.spawn(move || {
+                xma_ref.enable_as(1, false, false);
+                tx.send(()).unwrap();
+            });
+            assert!(rx.recv_timeout(Duration::from_millis(80)).is_err());
+            drop(held);
+            rx.recv_timeout(Duration::from_secs(5)).expect("blocking enable did not complete");
+        });
+        assert!(slot1.voice.lock().unwrap().is_some());
+        xma.disable_as(1, false);
     }
 }
 
