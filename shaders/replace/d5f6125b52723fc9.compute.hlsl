@@ -77,6 +77,7 @@ static uint _738;
 
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
+#include "intel_table_atomics.hlsli"
 // The host top levels of the structure views (the table at root parameter 1: +0x00 sites 1 and 3, +0x20 site 2,
 // +0x80 sites 4 and 5).
 RaytracingAccelerationStructure scene0 : register(t248, space1);
@@ -5200,7 +5201,11 @@ void comp_main()
             uint _17365 = asuint(asfloat(view_shifts.Load<uint>((min((min(_17357, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
             uint _17366 = _17352 + _17365;
             uint _17374;
+#ifdef LARP_COMMITTED_GUARD
+            intel_table_atomic_add(min(_17357, NULL_SLOT), (min(((_17366 < _17365) ? _17352 : _17366), 2147483584u) >> 2u) * 4 + 0, _17317, _17374);
+#else
             heap_RWByteAddressBuffer(min(_17357, NULL_SLOT)).InterlockedAdd((min(((_17366 < _17365) ? _17352 : _17366), 2147483584u) >> 2u) * 4 + 0, _17317, _17374);
+#endif
             _17375 = _17317;
         }
         _17284 = _17285 ? (1u ^ (_17285 ? uint(_17285 && _17310) : _17375)) : _17375;

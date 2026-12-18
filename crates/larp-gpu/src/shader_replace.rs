@@ -169,6 +169,11 @@ struct File {
     /// validation) and was set.
     digest_set: bool,
     bindings: Vec<Binding>,
+    /// Declared size of the `b0, space0` user-data cbuffer in 32-bit dwords, read from
+    /// the DXIL `!dx.resources` metadata (0 when the shader does not bind `b0, space0`).
+    /// Checked against `HostShader::user_data_dwords()` so replacements cannot read past
+    /// the bound root-constant range (GH #7/#10).
+    user_data_dwords: u32,
     /// The structure views its `.views` file declares (none without one).
     views: Vec<View>,
     /// Its `.views` file has a `heap` line: it picks structures from the view heap.
@@ -210,8 +215,9 @@ struct File {
     /// virtual title view slots through `ResourceDescriptorHeap[INDIRECTION_SLOT]`.
     indirection: Option<Box<File>>,
     /// W9B-6 (Larp-Lite `bf51c70f`): pixel replacement quad-mask variant (`.quad.dxil`),
-    /// its PSV0 bindings, and the `USER_QUAD_MASK` user-data dword index.
-    quad: Option<Box<(Vec<u8>, Vec<Binding>, u32)>>,
+    /// its PSV0 bindings, the `USER_QUAD_MASK` user-data dword index, and its declared
+    /// `b0, space0` cbuffer dword count.
+    quad: Option<Box<(Vec<u8>, Vec<Binding>, u32, u32)>>,
     /// W8B-4 (Mangrove `origin/vir`): opt-in distant shadow history (`LARP_SHADOW_HISTORY`).
     shadow_history: Option<Box<File>>,
     /// W8B-4 (Mangrove `origin/vir`): opt-in blue-noise shuffle (`LARP_RT_NOISE_SHUFFLE=1`).
@@ -279,6 +285,10 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
+/// W11B-6a (`04-jaxe 6a57cb3`, GPL-3.0-or-later): RTGI gather replacements whose
+/// `CommittedRayT()` reads require `LARP_COMMITTED_GUARD` (`intel/` variant) on AMD as well.
+const AMD_COMMITTED_GUARD_HASHES: &[u64] = &[0x3592_426e_3e91_42d8, 0xb58e_b3ca_6ee4_6427];
+
 /// W8B-6: pure predicate for `LARP_COMMITTED_GUARD` (defaults to Intel Arc on native Windows).
 fn committed_guard_for(override_val: Option<&str>, is_intel_win: bool) -> bool {
     match override_val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
@@ -288,13 +298,26 @@ fn committed_guard_for(override_val: Option<&str>, is_intel_win: bool) -> bool {
     }
 }
 
-/// W8B-6: true on native Windows Intel Arc (or `LARP_COMMITTED_GUARD=1`), zero impact on NVIDIA/AMD.
-fn committed_guard() -> bool {
+/// W8B-6 / W11B-6a: pure per-program predicate for `LARP_COMMITTED_GUARD`.
+/// Explicit `LARP_COMMITTED_GUARD=1/0` overrides every vendor; otherwise enabled on native
+/// Windows Intel Arc (all guarded replacements) and AMD for [`AMD_COMMITTED_GUARD_HASHES`].
+fn committed_guard_for_hash(
+    hash: ReplacementHash,
+    override_val: Option<&str>,
+    is_intel_win: bool,
+    is_amd: bool,
+) -> bool {
+    committed_guard_for(override_val, is_intel_win || (is_amd && AMD_COMMITTED_GUARD_HASHES.contains(&hash.0)))
+}
+
+/// W8B-6 / W11B-6a: true on native Windows Intel Arc, on AMD for [`AMD_COMMITTED_GUARD_HASHES`],
+/// or when `LARP_COMMITTED_GUARD=1`; zero impact on NVIDIA.
+fn committed_guard_for_program(hash: ReplacementHash) -> bool {
     let env = std::env::var("LARP_COMMITTED_GUARD").ok();
     if NO_HOST.load(Relaxed) {
-        return committed_guard_for(env.as_deref(), false);
+        return committed_guard_for_hash(hash, env.as_deref(), false, false);
     }
-    committed_guard_for(env.as_deref(), crate::host::is_intel_windows())
+    committed_guard_for_hash(hash, env.as_deref(), crate::host::is_intel_windows(), amd_vendor())
 }
 
 /// W9B-7 (`52-larp-on-arc`): Intel Arc architecture family used strictly to dispatch
@@ -395,19 +418,38 @@ fn skip_shadow_classifier(hash: &str, stage: &str) -> bool {
     skip_shadow_classifier_for(hash, stage, extended_classifier())
 }
 
-/// W10B-1 (`VIBox` `e6cd302f`, `c2f138bd`, GPL-3.0-or-later):
+/// W10B-1 / 4.0.1 (GH #7/#10, `VIBox` `e6cd302f`/`c2f138bd`, `01-vodka` `retired_shaders.rs`,
+/// GPL-3.0-or-later):
 /// - `6697dff15287e544` (compute, `volumetric_froxel_march.hlsli` `VOL_TILE_STRIDE = 16u`):
 ///   algorithmically identical to VODKA `1891845` (retired by VODKA 0.6.1 #663/#675, LarpCity
 ///   `08a14ff`, and VIBox `e6cd302f` for bright blocks in nightclub fog). Skipped by default;
 ///   set `LARP_SKIP_FROXEL_16=0` to re-enable for visual A/B.
-/// - `43e24028d4a1faef` (pixel, `PS_DeferredTextured`): binds `b0, space0` (`user_data_reg = 0`)
-///   with static `ud[2]`/`ud[3]` reads and no `USER_ZERO` guard, and its `b0` + static samplers
-///   bypass `GlobalGfx`'s `b1` pixel split — exposing the NVIDIA #2811 mesh-pipeline PS bug
-///   (drivers 566–621, RTX 20–50). Skipped by default on NVIDIA; kept ON on AMD/Intel. Set
+/// - [`NVIDIA_B0_MESH_PS`] (12 pixel replacements): bind `b0, space0` (`user_data_reg = 0`)
+///   with static or pre-Phase-20A user-data reads and bypass `GlobalGfx`'s `b1` pixel split,
+///   exposing the NVIDIA #2811 stale root-constant bug (drivers 566–621, RTX 20–50) on
+///   mesh/geometry pipelines (plus retired `01-vodka` DoF/hair passes). Skipped by default on
+///   NVIDIA; kept ON on AMD/Intel (`b0e293b1` and `d9fcb8a4` are also rejected on all vendors
+///   by [`user_data_fits`] when `host.user_data_dwords() < 20`). Set
 ///   `LARP_SKIP_DEFERRED_TEXTURED=0` (force-enable) or `=1` (force-skip) to A/B.
+///   Fullscreen deferred PBR (`48e74d16`, `1cd9bc63`, `21e71a82`, `78a7a69c`), post-process
+///   (`6318f669`, `7c649c42`), VS light-cluster (`c3f65a5e`), and 2D tile/grid bitmask overlay
+///   (`1d4d2029`) remain enabled.
 /// Both env vars use the `LARP_SKIP_` zero-cache prefix (`manifest::RUNTIME_ONLY_PREFIXES`).
 const FROXEL_MARCH_16: &str = "6697dff15287e544";
-const DEFERRED_TEXTURED_PS: &str = "43e24028d4a1faef";
+const NVIDIA_B0_MESH_PS: &[&str] = &[
+    "43e24028d4a1faef", // PS_DeferredTextured (W10B-1; 01-vodka retired_shaders)
+    "64ea0f3428db6a24", // PS_PropFoliageDeferred (mesh adc5c689; 01-vodka retired_shaders)
+    "6539386abadf88c7", // PS_PropFoliageDeferred (mesh 89a62261; 01-vodka retired_shaders)
+    "43fc2af1f70920f1", // PS_DeferredTexturedStdNC (foliage/world; 01-vodka retired_shaders)
+    "d9fcb8a4425fc59b", // PS_DeferredTexturedStdNC sibling (also uint4 ud[5] = 20 dwords)
+    "b0e293b1b8fa5a77", // PS_DeferredTextured + voxel cutout (also uint4 ud[5] = 20 dwords)
+    "41a3abc010f0e04d", // alpha_cutout_depth_ps (alpha-test depth cutout prepass)
+    "3084ebdc38f9b9ec", // alpha_cutout_depth_ps twin
+    "2d0cace65bc05bb2", // PS_HairStrandVBuffer (01-vodka retired_shaders)
+    "456f02b52910aabc", // PS_CompositeIndirectDrawBlend (01-vodka retired_shaders)
+    "47ec43235084505f", // mesh-paired PS (mesh 903776ba469c8bac)
+    "59b1ba494f18c894", // mesh-paired PS (meshes c89489afd89ee7f0 / 45f081396c2c59ba)
+];
 
 fn skip_froxel_16_for(val: Option<&str>) -> bool {
     !val.map(|v| v.trim().to_ascii_lowercase())
@@ -422,8 +464,19 @@ fn skip_deferred_textured_for(val: Option<&str>, is_nvidia: bool) -> bool {
     }
 }
 
+#[cfg(test)]
+fn skip_nvidia_b0_mesh_ps_for(hash: &str, stage: &str, val: Option<&str>, is_nvidia: bool) -> bool {
+    stage == "pixel"
+        && NVIDIA_B0_MESH_PS.iter().any(|h| h.eq_ignore_ascii_case(hash))
+        && skip_deferred_textured_for(val, is_nvidia)
+}
+
 fn nvidia_vendor() -> bool {
     !NO_HOST.load(Relaxed) && crate::vendor::vendor() == crate::vendor::NVIDIA
+}
+
+fn amd_vendor() -> bool {
+    !NO_HOST.load(Relaxed) && crate::vendor::vendor() == crate::vendor::AMD
 }
 
 fn skip_audited_w10b1(hash: &str, stage: &str) -> bool {
@@ -431,12 +484,54 @@ fn skip_audited_w10b1(hash: &str, stage: &str) -> bool {
         static SKIP: OnceLock<bool> = OnceLock::new();
         return *SKIP.get_or_init(|| skip_froxel_16_for(std::env::var("LARP_SKIP_FROXEL_16").ok().as_deref()));
     }
-    if stage == "pixel" && hash.eq_ignore_ascii_case(DEFERRED_TEXTURED_PS) {
+    if stage == "pixel" && NVIDIA_B0_MESH_PS.iter().any(|h| h.eq_ignore_ascii_case(hash)) {
         static OVERRIDE: OnceLock<Option<String>> = OnceLock::new();
         let val = OVERRIDE.get_or_init(|| std::env::var("LARP_SKIP_DEFERRED_TEXTURED").ok());
-        return skip_deferred_textured_for(val.as_deref(), nvidia_vendor());
+        let nvidia = nvidia_vendor();
+        let skip = skip_deferred_textured_for(val.as_deref(), nvidia);
+        if skip {
+            static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED.swap(true, Relaxed) {
+                tracing::info!(
+                    nvidia,
+                    count = NVIDIA_B0_MESH_PS.len(),
+                    hashes = ?NVIDIA_B0_MESH_PS,
+                    "shader replacements: skipping b0/space0 mesh-pipeline pixel replacements (#2811); \
+                     set LARP_SKIP_DEFERRED_TEXTURED=0 to force-enable"
+                );
+            }
+        }
+        return skip;
     }
     false
+}
+
+/// W11B-6b (`47-clancy-larp a2ca94b` + `18f7b72`, after `fablinoo/kelvaroq` 0.3.1-test.46,
+/// GPL-3.0-or-later): compute replacements an AMD card leaves to the translation when
+/// `LARP_AMD_REPLACE_EXCLUDE` is unset. `a1bf269d5b19f025` (`CS_SortRayTiles`, the scattering
+/// chain's wave32 radix sort) costs more on AMD than the translation, which runs in native
+/// wave64. Set `LARP_AMD_REPLACE_EXCLUDE` to a list of hashes (separated by spaces, commas,
+/// semicolons, or tabs) to override, or to `""` to keep every replacement.
+const AMD_EXCLUDED: &[&str] = &["a1bf269d5b19f025"];
+
+fn amd_excluded_for(hash: &str, stage: &str, amd: bool, asked: Option<&str>) -> bool {
+    if !amd || stage != "compute" {
+        return false;
+    }
+    match asked {
+        Some(list) => list
+            .split([' ', ',', ';', '\t'])
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .any(|h| h.eq_ignore_ascii_case(hash)),
+        None => AMD_EXCLUDED.iter().any(|h| h.eq_ignore_ascii_case(hash)),
+    }
+}
+
+fn amd_excluded(hash: &str, stage: &str) -> bool {
+    static ASKED: OnceLock<Option<String>> = OnceLock::new();
+    let asked = ASKED.get_or_init(|| std::env::var("LARP_AMD_REPLACE_EXCLUDE").ok());
+    amd_excluded_for(hash, stage, amd_vendor(), asked.as_deref())
 }
 
 // Contains work from Larp-Lite (oplite/Larp-Lite), GPL-3.0-or-later.
@@ -504,11 +599,12 @@ fn tile64_enabled() -> bool {
 }
 
 /// Selects the active variant of `file`: rejects `intel_only` files on non-Intel GPUs
-/// (`0` NVIDIA/AMD change), selects Battlemage (`battlemage/`) or Intel (`intel/`) on Intel,
-/// V3-5.1 `indirection/` when `LARP_INDIRECTION_TABLE=1`, or active opt-in W8B-4 variants
-/// (`shadow-history*`, `noise-shuffle`, `tile64`), then wide-heap (`heap-2097152/`) on
-/// 2M-slot heaps, then SM 6.10 (`6_10/`), then SM 6.9 (`6_9/`), else base (SM 6.6).
-fn select_variant(file: &File) -> Option<&File> {
+/// (`0` NVIDIA/AMD change), selects Battlemage (`battlemage/`) or guarded (`intel/`) on Intel
+/// (and AMD for [`AMD_COMMITTED_GUARD_HASHES`]), V3-5.1 `indirection/` when
+/// `LARP_INDIRECTION_TABLE=1`, or active opt-in W8B-4 variants (`shadow-history*`,
+/// `noise-shuffle`, `tile64`), then wide-heap (`heap-2097152/`) on 2M-slot heaps, then SM 6.10
+/// (`6_10/`), then SM 6.9 (`6_9/`), else base (SM 6.6).
+fn select_variant(hash: ReplacementHash, file: &File) -> Option<&File> {
     if file.intel_only && !intel_low_scratch() {
         return None;
     }
@@ -521,7 +617,7 @@ fn select_variant(file: &File) -> Option<&File> {
         } else {
             bmg
         }
-    } else if committed_guard()
+    } else if committed_guard_for_program(hash)
         && let Some(intel) = file.intel.as_deref()
     {
         if indirection_on && let Some(ind) = intel.indirection.as_deref() {
@@ -570,7 +666,7 @@ fn select_variant(file: &File) -> Option<&File> {
 fn file(hash: ReplacementHash, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let file = files().get(&(hash, stage))?;
-    select_variant(file)
+    select_variant(hash, file)
 }
 
 /// True when an active replacement DXIL exists for `(hash, stage)` and binds
@@ -583,6 +679,7 @@ pub(crate) fn binds_space0_sampler(hash: &str, stage: &str) -> bool {
         || skip_gated_mesh_foliage(hash, stage)
         || skip_shadow_classifier(hash, stage)
         || skip_audited_w10b1(hash, stage)
+        || amd_excluded(hash, stage)
     {
         return false;
     }
@@ -637,7 +734,9 @@ pub(crate) fn positions_read() -> bool {
         let read = FOLDER
             .get()
             .and_then(|f| f.as_ref().ok())
-            .is_none_or(|files| files.values().any(|f| select_variant(f).is_some_and(reads_positions)));
+            .is_none_or(|files| {
+                files.iter().any(|(&(hash, _), f)| select_variant(hash, f).is_some_and(reads_positions))
+            });
         tracing::info!(read, "shader replacements: the triangles' positions read from the layer's copies");
         read
     })
@@ -653,18 +752,17 @@ pub(crate) fn dxr12_ser_supported() -> bool {
     DXR12_SER.get().copied().unwrap_or(false)
 }
 
-/// V3-6.1: pure gate for `LARP_RT_SER` (`auto`/`1` = enabled ONLY when the host
-/// supports SM 6.9 + DXR 1.2 AND hardware actually reorders threads via
-/// `hostcaps::ser_actually_reorders()`; `0`/`off` = disabled).
+/// V3-6.1 / 4.0.1 (GH #10E/#13): pure gate for `LARP_RT_SER`. Defaults to opt-in OFF when
+/// unset (`None`); `auto`/`1`/`on`/`true`/`yes` = enabled ONLY when the host supports
+/// SM 6.9 + DXR 1.2 AND hardware actually reorders threads via `hostcaps::ser_actually_reorders()`.
 fn rt_ser_policy_for(override_val: Option<&str>, dxr12_ser: bool, actually_reorders: bool) -> bool {
     if !dxr12_ser || !actually_reorders {
         return false;
     }
-    match override_val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("0" | "off" | "false" | "no") => false,
-        Some("1" | "on" | "true" | "yes" | "auto") | None => true,
-        _ => false,
-    }
+    matches!(
+        override_val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes" | "auto")
+    )
 }
 
 /// Pure `OnceLock`-backed evaluator for [`rt_ser_enabled`]: does NOT latch
@@ -719,6 +817,7 @@ pub(crate) fn entry_identity(hash: &str, stage: &str) -> [u8; 32] {
         || skip_gated_mesh_foliage(hash, stage)
         || skip_shadow_classifier(hash, stage)
         || skip_audited_w10b1(hash, stage)
+        || amd_excluded(hash, stage)
     {
         return *blake3::hash(b"entry-replace:none").as_bytes();
     }
@@ -860,9 +959,9 @@ pub fn open() -> Result<(), String> {
                 );
                 return Ok(HashMap::new());
             }
-            folder().and_then(|dir| {
+            folder_with_kind().and_then(|(dir, bundled)| {
                 let _ = READ_IDENTITY.set(folder_identity(&dir));
-                read(&dir)
+                read(&dir, bundled)
             })
         })
         .as_ref()
@@ -936,26 +1035,54 @@ fn first_folder(looked: &[PathBuf]) -> Option<PathBuf> {
     Some(first.clone())
 }
 
-/// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
-/// [`switched_off`]), else the first valid candidate of [`candidates`].
-pub(crate) fn folder() -> Result<PathBuf, String> {
+/// Whether a `LARP_SHADER_REPLACE`-named folder is the packaged folder beside `exe`
+/// (including via a relative or uncanonicalized path).
+fn is_packaged_folder(dir: &Path, exe: &Path) -> bool {
+    let Some(parent) = exe.parent() else { return false };
+    let beside = parent.join("shader-replace");
+    dir == beside || matches!((dir.canonicalize(), beside.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// W11A-24c (`02-larpcity 719b7e4e`): default candidates and `<exe_dir>/shader-replace`
+/// (even when explicitly named by a packaged launcher) are treated as bundled; custom
+/// `LARP_SHADER_REPLACE` folders remain user-supplied so in-memory digest repair stays on.
+fn is_bundled_folder(named: Option<&Path>, exe: Option<&Path>) -> bool {
+    match named {
+        Some(dir) => exe.is_some_and(|e| is_packaged_folder(dir, e)),
+        None => true,
+    }
+}
+
+/// The replacements' folder and whether it is bundled (strict DXIL digest verification)
+/// rather than a user-supplied override folder (in-memory digest repair allowed).
+fn folder_with_kind() -> Result<(PathBuf, bool), String> {
     if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE") {
-        return Ok(PathBuf::from(dir));
+        let dir = PathBuf::from(dir);
+        let exe = std::env::current_exe().ok();
+        let bundled = is_bundled_folder(Some(&dir), exe.as_deref());
+        return Ok((dir, bundled));
     }
     let exe = std::env::current_exe()
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
     let at = exe.parent().unwrap_or(Path::new("."));
     let looked = candidates(at);
-    first_folder(&looked).ok_or_else(|| {
+    let dir = first_folder(&looked).ok_or_else(|| {
         let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
         format!(
             "no replacement shaders: none of these folders exists: {} (LARP_SHADER_REPLACE=<folder> names another)",
             looked.join(", ")
         )
-    })
+    })?;
+    Ok((dir, true))
 }
 
-fn read(dir: &Path) -> Result<Replacements, String> {
+/// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
+/// [`switched_off`]), else the first valid candidate of [`candidates`].
+pub(crate) fn folder() -> Result<PathBuf, String> {
+    folder_with_kind().map(|(dir, _)| dir)
+}
+
+fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
     let entries = std::fs::read_dir(dir)
@@ -1012,7 +1139,7 @@ fn read(dir: &Path) -> Result<Replacements, String> {
                 "shader replacement: rebuilt PQ output HDR tone mapping taken (LARP_HDR_PQ_REBUILD)"
             );
         }
-        match load(&path) {
+        match load(&path, bundled) {
             Ok((key, file)) => {
                 if hdr {
                     tracing::info!(file = %path.display(), "shader replacement: HDR tone mapping (crate::tonemap)");
@@ -1083,7 +1210,7 @@ fn read(dir: &Path) -> Result<Replacements, String> {
         if !path.is_file() {
             return None;
         }
-        match load(path) {
+        match load(path, bundled) {
             Ok((_, mut child)) => {
                 child.views.clone_from(&parent.views);
                 child.interface.clone_from(&parent.interface);
@@ -1110,7 +1237,7 @@ fn read(dir: &Path) -> Result<Replacements, String> {
         let Some(fname) = parent.path.file_name() else { return };
         let path = sub.join(fname);
         if path.is_file() {
-            match load(&path) {
+            match load(&path, bundled) {
                 Ok((_, mut at)) => {
                     at.views.clone_from(&parent.views);
                     at.interface.clone_from(&parent.interface);
@@ -1140,9 +1267,9 @@ fn read(dir: &Path) -> Result<Replacements, String> {
         if !qpath.is_file() {
             return;
         }
-        match load(&qpath) {
+        match load(&qpath, bundled) {
             Ok((_, q)) => {
-                target.quad = Some(Box::new((q.bytes, q.bindings, dword)));
+                target.quad = Some(Box::new((q.bytes, q.bindings, dword, q.user_data_dwords)));
             }
             Err(why) => {
                 *refused += 1;
@@ -1161,7 +1288,7 @@ fn read(dir: &Path) -> Result<Replacements, String> {
         if !path.is_file() {
             return None;
         }
-        match load(&path) {
+        match load(&path, bundled) {
             Ok((_, mut rg)) => {
                 rg.views.clone_from(&parent.views);
                 rg.interface.clone_from(&parent.interface);
@@ -1204,7 +1331,7 @@ fn read(dir: &Path) -> Result<Replacements, String> {
         attach_quad(file, dir, k, &mut refused);
         let path = wide_dir.join(file.path.file_name().expect("loaded from the folder"));
         if path.is_file() {
-            match load(&path) {
+            match load(&path, bundled) {
                 Ok((_, mut wide)) => {
                     wide.views.clone_from(&file.views);
                     wide.interface.clone_from(&file.interface);
@@ -1275,12 +1402,12 @@ fn read(dir: &Path) -> Result<Replacements, String> {
             if files.contains_key(&k) {
                 continue;
             }
-            match load(&ipath) {
+            match load(&ipath, bundled) {
                 Ok((_, mut f)) => {
                     f.intel_only = true;
                     let wpath = intel_wide_dir.join(name);
                     if wpath.is_file() {
-                        match load(&wpath) {
+                        match load(&wpath, bundled) {
                             Ok((_, mut w)) => {
                                 w.intel_only = true;
                                 f.wide = Some(Box::new(w));
@@ -1438,9 +1565,28 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
     Ok(f)
 }
 
+/// W11A-24c (`02-larpcity 719b7e4e`, after Kebab `92c17553`): returns whether a
+/// user-supplied container needed an in-memory digest repair. Bundled containers
+/// with a digest mismatch are rejected without mutating `bytes[4..20]`.
+fn check_digest(bytes: &mut [u8], bundled: bool) -> Result<bool, String> {
+    if bytes.len() < 20 {
+        return Err("missing DXIL digest".to_owned());
+    }
+    let digest = larp_shader::emit::container_digest(bytes);
+    let stored = &mut bytes[4..20];
+    if stored == digest {
+        return Ok(false);
+    }
+    if bundled {
+        return Err("invalid DXIL digest, restore shader-replace from the matching release".to_owned());
+    }
+    stored.copy_from_slice(&digest);
+    Ok(true)
+}
+
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
-fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
+fn load(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let Some((hash, stage, kind)) = key(name, ".hdr.dxil")
         .or_else(|| key(name, ".quad.dxil"))
@@ -1465,16 +1611,14 @@ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
         return Err("it has a root signature of its own (RTS0); the host's is made from the translation".to_owned());
     }
     let bindings = bindings(&c)?;
-    let digest = larp_shader::emit::container_digest(&bytes);
-    let digest_set = bytes[4..20] != digest;
-    if digest_set {
-        bytes[4..20].copy_from_slice(&digest);
-    }
+    let user_data_dwords = dxil_user_data_dwords(program.bitcode).unwrap_or(0);
+    let digest_set = check_digest(&mut bytes, bundled)?;
     let file = File {
         path: path.to_owned(),
         bytes,
         digest_set,
         bindings,
+        user_data_dwords,
         views: Vec::new(),
         heap: false,
         keep_translation_views: false,
@@ -1497,6 +1641,398 @@ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
     Ok(((hash, stage), file))
 }
 
+/// Whether a replacement's declared `b0, space0` cbuffer dword count fits inside the
+/// host's bound root-constant count (`HostShader::user_data_dwords()`).
+const fn user_data_fits(required_dwords: u32, bound_dwords: u32) -> bool {
+    required_dwords <= bound_dwords
+}
+
+/// Reads the declared `b0, space0` cbuffer size (rounded up to 32-bit dwords) from a DXIL
+/// module's LLVM 3.7 `!dx.resources` metadata. Works on stripped (`-Qstrip_reflect`) DXIL
+/// containers where `RDEF` is absent and `PSV0` carries only register bounds. Skips function
+/// bodies (`FUNCTION_BLOCK`) and other unrelated subblocks in O(1) via their length word.
+fn dxil_user_data_dwords(bitcode: &[u8]) -> Option<u32> {
+    const BLOCKINFO: u64 = 0;
+    const MODULE: u64 = 8;
+    const CONSTANTS: u64 = 11;
+    const METADATA: u64 = 15;
+    const MAX_ARRAY_LEN: usize = 1 << 20;
+    const CHAR6: &[u8; 64] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._";
+
+    #[derive(Clone, Copy)]
+    enum AbbrevOp {
+        Lit(u64),
+        Fixed(usize),
+        Vbr(usize),
+        Array,
+        Char6,
+        Blob,
+    }
+
+    enum Md {
+        Val(Option<usize>),
+        Node(Vec<u64>),
+        Other,
+    }
+
+    struct Cursor<'a> {
+        bytes: &'a [u8],
+        bit: usize,
+        total: usize,
+    }
+
+    impl<'a> Cursor<'a> {
+        fn read(&mut self, mut width: usize) -> Option<u64> {
+            if width > 64 || self.bit.checked_add(width)? > self.total {
+                return None;
+            }
+            let mut out = 0u64;
+            let mut shift = 0usize;
+            while width > 0 {
+                let byte = u64::from(*self.bytes.get(self.bit >> 3)?);
+                let off = self.bit & 7;
+                let take = width.min(8 - off);
+                let mask = (1u64 << take) - 1;
+                out |= ((byte >> off) & mask) << shift;
+                self.bit += take;
+                shift += take;
+                width -= take;
+            }
+            Some(out)
+        }
+
+        fn vbr(&mut self, width: usize) -> Option<u64> {
+            if !(2..=32).contains(&width) {
+                return None;
+            }
+            let low_bits = width - 1;
+            let mask = (1u64 << low_bits) - 1;
+            let mut out = 0u64;
+            let mut shift = 0usize;
+            loop {
+                let chunk = self.read(width)?;
+                if shift < 64 {
+                    out |= (chunk & mask).wrapping_shl(shift as u32);
+                } else if (chunk & mask) != 0 {
+                    return None;
+                }
+                if (chunk >> low_bits) == 0 {
+                    return Some(out);
+                }
+                shift = shift.checked_add(low_bits)?;
+                if shift > 70 {
+                    return None;
+                }
+            }
+        }
+
+        fn align32(&mut self) -> Option<()> {
+            self.bit = self.bit.checked_add(31)? & !31;
+            (self.bit <= self.total).then_some(())
+        }
+    }
+
+    fn parse_abbrev(c: &mut Cursor<'_>) -> Option<Vec<AbbrevOp>> {
+        let count = usize::try_from(c.vbr(5)?).ok()?;
+        if count > 256 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            if c.read(1)? != 0 {
+                out.push(AbbrevOp::Lit(c.vbr(8)?));
+            } else {
+                match c.read(3)? {
+                    1 => out.push(AbbrevOp::Fixed(usize::try_from(c.vbr(5)?).ok()?)),
+                    2 => out.push(AbbrevOp::Vbr(usize::try_from(c.vbr(5)?).ok()?)),
+                    3 => out.push(AbbrevOp::Array),
+                    4 => out.push(AbbrevOp::Char6),
+                    5 => out.push(AbbrevOp::Blob),
+                    _ => return None,
+                }
+            }
+        }
+        Some(out)
+    }
+
+    fn read_scalar(c: &mut Cursor<'_>, op: AbbrevOp) -> Option<u64> {
+        match op {
+            AbbrevOp::Lit(v) => Some(v),
+            AbbrevOp::Fixed(w) => c.read(w),
+            AbbrevOp::Vbr(w) => c.vbr(w),
+            AbbrevOp::Char6 => Some(u64::from(CHAR6[c.read(6)? as usize])),
+            AbbrevOp::Array | AbbrevOp::Blob => None,
+        }
+    }
+
+    fn read_abbrev_record(c: &mut Cursor<'_>, abbrev: &[AbbrevOp], ops: &mut Vec<u64>) -> Option<u64> {
+        ops.clear();
+        for (i, &op) in abbrev.iter().enumerate() {
+            match op {
+                AbbrevOp::Array => {
+                    let elem = *abbrev.get(i + 1)?;
+                    let len = usize::try_from(c.vbr(6)?).ok()?;
+                    if len > MAX_ARRAY_LEN {
+                        return None;
+                    }
+                    for _ in 0..len {
+                        ops.push(read_scalar(c, elem)?);
+                    }
+                    break;
+                }
+                AbbrevOp::Blob => {
+                    let len = usize::try_from(c.vbr(6)?).ok()?;
+                    if len > MAX_ARRAY_LEN {
+                        return None;
+                    }
+                    c.align32()?;
+                    let start = c.bit >> 3;
+                    let end = start.checked_add(len)?;
+                    for &b in c.bytes.get(start..end)? {
+                        ops.push(u64::from(b));
+                    }
+                    c.bit = end.checked_mul(8)?;
+                    c.align32()?;
+                    break;
+                }
+                scalar => ops.push(read_scalar(c, scalar)?),
+            }
+        }
+        if ops.is_empty() { None } else { Some(ops.remove(0)) }
+    }
+
+    fn enter_subblock(c: &mut Cursor<'_>) -> Option<(u64, usize, usize)> {
+        let block_id = c.vbr(8)?;
+        let abbrev_len = usize::try_from(c.vbr(4)?).ok()?;
+        if abbrev_len == 0 || abbrev_len > 32 {
+            return None;
+        }
+        c.align32()?;
+        let words = usize::try_from(c.read(32)?).ok()?;
+        let end = c.bit.checked_add(words.checked_mul(32)?)?;
+        if end > c.total {
+            return None;
+        }
+        Some((block_id, abbrev_len, end))
+    }
+
+    fn read_unabbrev(c: &mut Cursor<'_>, ops: &mut Vec<u64>) -> Option<u64> {
+        let code = c.vbr(6)?;
+        let count = usize::try_from(c.vbr(6)?).ok()?;
+        if count > MAX_ARRAY_LEN {
+            return None;
+        }
+        ops.clear();
+        for _ in 0..count {
+            ops.push(c.vbr(6)?);
+        }
+        Some(code)
+    }
+
+    fn scan_records(
+        c: &mut Cursor<'_>,
+        abbrev_len: usize,
+        end: usize,
+        inherited: &[Vec<AbbrevOp>],
+        mut on_record: impl FnMut(u64, &[u64]),
+    ) -> Option<()> {
+        let mut local: Vec<Vec<AbbrevOp>> = Vec::new();
+        let mut ops: Vec<u64> = Vec::new();
+        while c.bit < end {
+            let id = c.read(abbrev_len)?;
+            match id {
+                0 => {
+                    c.align32()?;
+                    return Some(());
+                }
+                1 => {
+                    let (_, _, sub_end) = enter_subblock(c)?;
+                    c.bit = sub_end;
+                }
+                2 => local.push(parse_abbrev(c)?),
+                3 => {
+                    let code = read_unabbrev(c, &mut ops)?;
+                    on_record(code, &ops);
+                }
+                n => {
+                    let idx = usize::try_from(n - 4).ok()?;
+                    let abbrev = inherited
+                        .get(idx)
+                        .or_else(|| idx.checked_sub(inherited.len()).and_then(|k| local.get(k)))?;
+                    let code = read_abbrev_record(c, abbrev, &mut ops)?;
+                    on_record(code, &ops);
+                }
+            }
+        }
+        Some(())
+    }
+
+    if bitcode.get(0..4) != Some(&[0x42, 0x43, 0xC0, 0xDE]) {
+        return None;
+    }
+    let total = bitcode.len().checked_mul(8)?;
+    let mut c = Cursor { bytes: bitcode, bit: 32, total };
+    let mut blockinfo: HashMap<u64, Vec<Vec<AbbrevOp>>> = HashMap::new();
+    let mut values: Vec<Option<u64>> = Vec::new();
+    let mut md_nodes: Vec<Md> = Vec::new();
+    let mut pending_name: Vec<u8> = Vec::new();
+    let mut dx_resources: Vec<u64> = Vec::new();
+    let mut ops: Vec<u64> = Vec::new();
+
+    while c.bit < c.total {
+        if c.read(2)? != 1 {
+            return None;
+        }
+        let (bid, abbrev_len, mod_end) = enter_subblock(&mut c)?;
+        if bid != MODULE {
+            c.bit = mod_end;
+            continue;
+        }
+        let mut mod_local: Vec<Vec<AbbrevOp>> = Vec::new();
+        while c.bit < mod_end {
+            let id = c.read(abbrev_len)?;
+            let code = match id {
+                0 => {
+                    c.align32()?;
+                    break;
+                }
+                1 => {
+                    let (sub_id, sub_len, sub_end) = enter_subblock(&mut c)?;
+                    match sub_id {
+                        BLOCKINFO => {
+                            let mut cur_bid: Option<u64> = None;
+                            while c.bit < sub_end {
+                                match c.read(sub_len)? {
+                                    0 => {
+                                        c.align32()?;
+                                        break;
+                                    }
+                                    1 => {
+                                        let (_, _, nested_end) = enter_subblock(&mut c)?;
+                                        c.bit = nested_end;
+                                    }
+                                    2 => {
+                                        let ab = parse_abbrev(&mut c)?;
+                                        if let Some(target) = cur_bid {
+                                            blockinfo.entry(target).or_default().push(ab);
+                                        }
+                                    }
+                                    3 => {
+                                        let rcode = read_unabbrev(&mut c, &mut ops)?;
+                                        if rcode == 1 {
+                                            cur_bid = ops.first().copied();
+                                        }
+                                    }
+                                    _ => return None,
+                                }
+                            }
+                            c.bit = sub_end;
+                        }
+                        CONSTANTS => {
+                            let inh = blockinfo.get(&CONSTANTS).map_or(&[][..], Vec::as_slice);
+                            scan_records(&mut c, sub_len, sub_end, inh, |rcode, rops| match rcode {
+                                1 => {} // CST_CODE_SETTYPE
+                                2 => values.push(Some(0)),
+                                4 => {
+                                    let raw = rops.first().copied().unwrap_or(1);
+                                    values.push((raw & 1 == 0).then_some(raw >> 1));
+                                }
+                                _ => values.push(None),
+                            })?;
+                            c.bit = sub_end;
+                        }
+                        METADATA => {
+                            let inh = blockinfo.get(&METADATA).map_or(&[][..], Vec::as_slice);
+                            scan_records(&mut c, sub_len, sub_end, inh, |rcode, rops| match rcode {
+                                2 => md_nodes.push(Md::Val(rops.get(1).copied().and_then(|i| usize::try_from(i).ok()))),
+                                3 | 5 => md_nodes.push(Md::Node(rops.to_vec())),
+                                4 => {
+                                    pending_name.clear();
+                                    pending_name.extend(rops.iter().map(|&v| v as u8));
+                                }
+                                10 => {
+                                    if pending_name == b"dx.resources" {
+                                        dx_resources = rops.to_vec();
+                                    }
+                                    pending_name.clear();
+                                }
+                                6 | 11 => {}
+                                _ => md_nodes.push(Md::Other),
+                            })?;
+                            c.bit = sub_end;
+                        }
+                        _ => c.bit = sub_end,
+                    }
+                    continue;
+                }
+                2 => {
+                    mod_local.push(parse_abbrev(&mut c)?);
+                    continue;
+                }
+                3 => read_unabbrev(&mut c, &mut ops)?,
+                n => {
+                    let inh = blockinfo.get(&MODULE).map_or(&[][..], Vec::as_slice);
+                    let idx = usize::try_from(n - 4).ok()?;
+                    let abbrev = inh
+                        .get(idx)
+                        .or_else(|| idx.checked_sub(inh.len()).and_then(|k| mod_local.get(k)))?;
+                    read_abbrev_record(&mut c, abbrev, &mut ops)?
+                }
+            };
+            // Module-level globals, functions, and aliases occupy value slots ahead of constants.
+            if matches!(code, 7 | 8 | 9 | 14) {
+                values.push(None);
+            }
+        }
+        c.bit = mod_end;
+    }
+
+    let md_node = |op: u64| -> Option<&[u64]> {
+        let idx = usize::try_from(op.checked_sub(1)?).ok()?;
+        match md_nodes.get(idx)? {
+            Md::Node(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    };
+    let md_u64 = |op: u64| -> Option<u64> {
+        let idx = usize::try_from(op.checked_sub(1)?).ok()?;
+        match md_nodes.get(idx)? {
+            Md::Val(Some(v_idx)) => values.get(*v_idx).copied().flatten(),
+            _ => None,
+        }
+    };
+
+    let mut found: Option<u32> = None;
+    for &root in &dx_resources {
+        let Some(Md::Node(lists)) = usize::try_from(root).ok().and_then(|i| md_nodes.get(i)) else {
+            continue;
+        };
+        let Some(cbvs) = lists.get(2).copied().and_then(md_node) else {
+            continue;
+        };
+        for &cbv_op in cbvs {
+            let Some(fields) = md_node(cbv_op) else {
+                continue;
+            };
+            // DXIL CBV record: [id, undef_ptr, name, space, lower, range, size_bytes, ext].
+            let Some(space) = fields.get(3).copied().and_then(md_u64) else {
+                continue;
+            };
+            let Some(lower) = fields.get(4).copied().and_then(md_u64) else {
+                continue;
+            };
+            let Some(size_bytes) = fields.get(6).copied().and_then(md_u64) else {
+                continue;
+            };
+            if space == u64::from(USER_DATA_SPACE) && lower == 0 {
+                let dwords = u32::try_from(size_bytes.div_ceil(4)).unwrap_or(u32::MAX);
+                found = Some(found.map_or(dwords, |prev| prev.max(dwords)));
+            }
+        }
+    }
+    found
+}
+
 /// The resources a container binds by register: `PSV0` for single-stage
 /// shaders, or `RDAT` (`ResourceTable`, part type 3) for `lib_6_9` DXR
 /// libraries which omit `PSV0`.
@@ -1512,22 +2048,31 @@ fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
 
 fn psv0_bindings(psv: &[u8]) -> Result<Vec<Binding>, String> {
     let word = |at: usize| {
-        psv.get(at..at + 4)
+        at.checked_add(4)
+            .and_then(|end| psv.get(at..end))
             .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
             .ok_or_else(|| "a PSV0 part cut short".to_owned())
     };
     let info = word(0)? as usize;
-    let count = word(4 + info)? as usize;
+    let count_at = info.checked_add(4).ok_or_else(|| "a PSV0 part cut short".to_owned())?;
+    let count = word(count_at)? as usize;
     if count == 0 {
         return Ok(Vec::new());
     }
-    let stride = word(8 + info)? as usize;
+    let stride_at = info.checked_add(8).ok_or_else(|| "a PSV0 part cut short".to_owned())?;
+    let stride = word(stride_at)? as usize;
     if stride < 16 {
         return Err(format!("PSV0 resource records of {stride} bytes"));
     }
+    let table_at = info.checked_add(12).ok_or_else(|| "a PSV0 part cut short".to_owned())?;
+    // W11A-24c (`02-larpcity 719b7e4e`): the last record must include even the
+    // fields the host does not read, without overflowing `info + 12 + count * stride`.
+    if count > psv.len().saturating_sub(table_at) / stride {
+        return Err("PSV0 resource table extends past the part".to_owned());
+    }
     (0..count)
         .map(|i| {
-            let at = 12 + info + i * stride;
+            let at = table_at + i * stride;
             Ok(Binding {
                 kind: word(at)?,
                 space: word(at + 4)?,
@@ -1860,12 +2405,37 @@ pub(crate) fn has_file(hash: &str, stage: &str) -> bool {
         || skip_gated_mesh_foliage(hash, stage)
         || skip_shadow_classifier(hash, stage)
         || skip_audited_w10b1(hash, stage)
+        || amd_excluded(hash, stage)
     {
         return false;
     }
     ReplacementHash::parse(hash)
         .and_then(|h| file(h, stage))
         .is_some()
+}
+
+/// Ensures `SLOT_SHIFTS` (`t253, space1`) and `SLOT_STRIDES` (`t255, space1`, W11B-3
+/// `intel_table_atomics.hlsli`) are present in `root_srvs` when a replacement DXIL
+/// binds them on a program that already uses the view heap or descriptor tables.
+fn ensure_heap_table_srvs(bindings: &[Binding], has_table_or_heap: bool, root_srvs: &mut Vec<u8>) {
+    if !(has_table_or_heap
+        || root_srvs.contains(&SLOT_TABLES)
+        || root_srvs.contains(&SLOT_STRIDES)
+        || root_srvs.contains(&SLOT_SHIFTS))
+    {
+        return;
+    }
+    for slot in [SLOT_SHIFTS, SLOT_STRIDES] {
+        let wants = bindings.iter().any(|b| {
+            b.kind == 4
+                && b.space == ROOT_CBV_SPACE
+                && !b.structure
+                && (b.lower..=b.upper).contains(&u32::from(slot))
+        });
+        if wants && !root_srvs.contains(&slot) {
+            root_srvs.push(slot);
+        }
+    }
 }
 
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
@@ -1877,6 +2447,16 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         || skip_shadow_classifier(hash, stage)
         || skip_audited_w10b1(hash, stage)
     {
+        return None;
+    }
+    if amd_excluded(hash, stage) {
+        if ReplacementHash::parse(hash).and_then(|h| file(h, stage)).is_some() {
+            tracing::info!(
+                hash,
+                stage,
+                "shader replacement left out on this AMD card: the translation is used (LARP_AMD_REPLACE_EXCLUDE)"
+            );
+        }
         return None;
     }
     if stage == "compute"
@@ -1966,21 +2546,8 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         with.root_srvs.sort_unstable();
         with.root_srvs.dedup();
     }
-    let wants_shifts = file.bindings.iter().any(|b| {
-        b.kind == 4
-            && b.space == ROOT_CBV_SPACE
-            && !b.structure
-            && (b.lower..=b.upper).contains(&u32::from(SLOT_SHIFTS))
-    });
-    if wants_shifts
-        && !with.root_srvs.contains(&SLOT_SHIFTS)
-        && (file.heap
-            || with.root_srvs.contains(&SLOT_TABLES)
-            || with.root_srvs.contains(&SLOT_STRIDES)
-            || with.user_data.iter().any(|u| u.root == RootType::Table))
-    {
-        with.root_srvs.push(SLOT_SHIFTS);
-    }
+    let has_table_or_heap = file.heap || with.user_data.iter().any(|u| u.root == RootType::Table);
+    ensure_heap_table_srvs(&file.bindings, has_table_or_heap, &mut with.root_srvs);
     let undeclared = file.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
@@ -1993,6 +2560,23 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             file = %file.path.display(),
             "shader replacement refused: it binds {b}, which the host does not declare for this program (it \
              declares: {}); the translation is used",
+            interface(&with)
+        );
+        return None;
+    }
+    let bound_user_data = with.user_data_dwords();
+    if !user_data_fits(file.user_data_dwords, bound_user_data) {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(
+            hash,
+            stage,
+            file = %file.path.display(),
+            declared_dwords = file.user_data_dwords,
+            bound_dwords = bound_user_data,
+            "shader replacement refused: its b0 space0 cbuffer declares {} dwords, exceeding the host's {} ({}); \
+             the translation is used",
+            file.user_data_dwords,
+            bound_user_data,
             interface(&with)
         );
         return None;
@@ -2117,6 +2701,8 @@ pub fn ser_raygen(hash: &str, host: &HostShader) -> Option<SerRayGen> {
         || switched_off()
         || FOLDER.get().and_then(|f| f.as_ref().ok()).is_none()
         || skipped_by_filter(hash)
+        || skip_audited_w10b1(hash, "compute")
+        || amd_excluded(hash, "compute")
     {
         return None;
     }
@@ -2133,6 +2719,20 @@ pub fn ser_raygen(hash: &str, host: &HostShader) -> Option<SerRayGen> {
             hash,
             file = %rg.path.display(),
             "DXR 1.2 RayGen SER shader refused: it binds {b}, which the host does not declare ({})",
+            interface(host)
+        );
+        return None;
+    }
+    if !user_data_fits(rg.user_data_dwords, host.user_data_dwords()) {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(
+            hash,
+            file = %rg.path.display(),
+            declared_dwords = rg.user_data_dwords,
+            bound_dwords = host.user_data_dwords(),
+            "DXR 1.2 RayGen SER shader refused: its b0 space0 cbuffer declares {} dwords, exceeding the host's {} ({})",
+            rg.user_data_dwords,
+            host.user_data_dwords(),
             interface(host)
         );
         return None;
@@ -2475,7 +3075,7 @@ pub fn quad_variant(hash: &str, stage: &str, host: &HostShader) -> Result<HostSh
     }
     let replacement_hash = ReplacementHash::parse(hash).ok_or_else(|| "invalid program hash".to_owned())?;
     let file = file(replacement_hash, stage).ok_or_else(|| "no replacement in use".to_owned())?;
-    let Some((bytes, bindings, dword)) = file.quad.as_deref() else {
+    let Some((bytes, bindings, dword, quad_ud_dwords)) = file.quad.as_deref() else {
         return Err(format!("{} has no quad mask variant", file.path.display()));
     };
     if let Some(u) = host
@@ -2497,6 +3097,14 @@ pub fn quad_variant(hash: &str, stage: &str, host: &HostShader) -> Result<HostSh
     }) {
         return Err(format!(
             "it binds {b}, which the host does not declare for it (it declares: {})",
+            interface(&with)
+        ));
+    }
+    if !user_data_fits(*quad_ud_dwords, with.user_data_dwords()) {
+        return Err(format!(
+            "its b0 space0 cbuffer declares {} dwords, exceeding the host's {} ({})",
+            quad_ud_dwords,
+            with.user_data_dwords(),
             interface(&with)
         ));
     }
@@ -2539,6 +3147,13 @@ pub fn untranslated(hash: &str, stage: &str) {
 /// A program with a spilled user-data table is refused (its parameters'
 /// dwords are not where the layout says), as is a layout parameter of another
 /// kind.
+/// W11B-6c (`47-clancy-larp f5989a2`, paired with `W11D-7b`): replaces a static sampler's
+/// `D3D12_FILTER` reduction mode bits (`0x180`: min `0x100`, max `0x180`) with the comparison
+/// reduction (`0x80`) rather than ORing `0x80` (which turned min `0x100` into max `0x180`).
+const fn comparison_filter(filter: u32) -> u32 {
+    (filter & !0x180) | 0x80
+}
+
 pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> Option<HostShader> {
     let file = file(ReplacementHash::parse(hash)?, stage)?;
     let f = file.interface.as_ref()?;
@@ -2620,7 +3235,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
     for &(words, compare) in &f.samplers {
         let mut s = StaticSampler::from_words(words);
         if compare {
-            s.filter |= 0x80;
+            s.filter = comparison_filter(s.filter);
         }
         host.samplers.push(words);
         host.static_samplers.push(s);
@@ -2739,6 +3354,58 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corrupt_bundled_shader_is_rejected_without_rewriting_its_digest() {
+        let mut short = [0u8; 19];
+        assert!(check_digest(&mut short, true).is_err());
+        assert!(check_digest(&mut short, false).is_err());
+
+        let mut bytes = [0u8; 32];
+        let digest = larp_shader::emit::container_digest(&bytes);
+        bytes[4..20].copy_from_slice(&digest);
+        assert_eq!(check_digest(&mut bytes, true), Ok(false));
+
+        // Corrupt payload: bundled rejects without rewriting bytes[4..20].
+        bytes[31] ^= 1;
+        assert!(check_digest(&mut bytes, true).is_err());
+        assert_eq!(&bytes[4..20], &digest);
+
+        // User-supplied folder repairs the digest in memory and then passes strict check.
+        assert_eq!(check_digest(&mut bytes, false), Ok(true));
+        assert_eq!(check_digest(&mut bytes, true), Ok(false));
+
+        // Bundled folder classification: unset env or `<exe_dir>/shader-replace` is bundled;
+        // a distinct user-supplied directory is not.
+        let exe = Path::new(r"C:\game\larp.exe");
+        assert!(is_bundled_folder(None, Some(exe)));
+        assert!(is_bundled_folder(None, None));
+        assert!(is_bundled_folder(Some(Path::new(r"C:\game\shader-replace")), Some(exe)));
+        assert!(!is_bundled_folder(Some(Path::new(r"C:\custom\shader-replace")), Some(exe)));
+        assert!(!is_bundled_folder(Some(Path::new(r"C:\custom\shader-replace")), None));
+    }
+
+    #[test]
+    fn psv0_requires_full_declared_records_without_overflow() {
+        let mut bytes = [0u8; 36];
+        bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&24u32.to_le_bytes());
+        assert_eq!(psv0_bindings(&bytes).unwrap().len(), 1);
+        // Missing final byte of the 24-byte record's unread flags field.
+        assert!(psv0_bindings(&bytes[..35]).is_err());
+        // Huge count must be rejected cleanly without overflow or allocation.
+        bytes[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(psv0_bindings(&bytes).is_err());
+        // Huge info offset must not overflow.
+        let mut bad_info = [0u8; 16];
+        bad_info[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(psv0_bindings(&bad_info).is_err());
+        // Stride < 16 is rejected.
+        let mut bad_stride = [0u8; 36];
+        bad_stride[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bad_stride[8..12].copy_from_slice(&12u32.to_le_bytes());
+        assert!(psv0_bindings(&bad_stride).is_err());
+    }
 
     #[test]
     fn replacement_lookup_keeps_the_same_filename_rules() {
@@ -2952,7 +3619,7 @@ mod tests {
             return;
         }
         let before = REFUSED.load(Relaxed);
-        let loaded = read(&dir).expect("read compiled target/shader-replace");
+        let loaded = read(&dir, true).expect("read compiled target/shader-replace");
         let after = REFUSED.load(Relaxed);
         assert_eq!(after - before, 0, "compiled target/shader-replace had refused files");
         let quad_count = loaded.values().filter(|f| f.quad.is_some()).count();
@@ -2997,14 +3664,18 @@ mod tests {
 
     #[test]
     fn dxr12_ser_policy_rdat_bindings_and_dispatch_rays_desc() {
-        // Strict hardware + env gating: never active unless BOTH DXR 1.2 SER AND ser_actually_reorders().
+        // Strict hardware + env gating: opt-in OFF when unset (`None`), and never active unless
+        // BOTH DXR 1.2 SER AND ser_actually_reorders().
         assert!(!rt_ser_policy_for(None, false, false));
         assert!(!rt_ser_policy_for(None, true, false));
+        assert!(!rt_ser_policy_for(None, true, true));
+        assert!(!rt_ser_policy_for(Some(""), true, true));
+        assert!(!rt_ser_policy_for(Some("auto"), true, false));
+        assert!(rt_ser_policy_for(Some("auto"), true, true));
         assert!(!rt_ser_policy_for(Some("1"), true, false));
         assert!(!rt_ser_policy_for(Some("on"), false, true));
-        assert!(rt_ser_policy_for(None, true, true));
-        assert!(rt_ser_policy_for(Some("auto"), true, true));
         assert!(rt_ser_policy_for(Some("1"), true, true));
+        assert!(rt_ser_policy_for(Some("true"), true, true));
         assert!(!rt_ser_policy_for(Some("0"), true, true));
         assert!(!rt_ser_policy_for(Some("off"), true, true));
 
@@ -3182,6 +3853,7 @@ mod tests {
             bytes: Vec::new(),
             digest_set: false,
             bindings: Vec::new(),
+            user_data_dwords: 0,
             views: Vec::new(),
             heap: false,
             keep_translation_views: false,
@@ -3284,7 +3956,7 @@ mod tests {
             )
             .unwrap();
             // Note: intentionally NO `indirection/<hash>.compute.dxil`.
-            let loaded = read(&tmp.0).expect("read temp shader-replace");
+            let loaded = read(&tmp.0, false).expect("read temp shader-replace");
             let key = (ReplacementHash::parse(hash).unwrap(), "compute");
             let f = loaded.get(&key).expect("compute parent loaded");
             assert!(f.indirection.is_none());
@@ -3299,6 +3971,470 @@ mod tests {
             ));
             let sel_off = select_ser_raygen_for(f, false, false).unwrap();
             assert_eq!(sel_off.path, tmp.0.join(AT_6_9).join(format!("{hash}.raygen.dxil")));
+        }
+    }
+
+    #[test]
+    fn ensure_heap_table_srvs_adds_shifts_and_strides_when_bound() {
+        let raw_srv = |reg: u8| Binding {
+            kind: 4,
+            space: ROOT_CBV_SPACE,
+            lower: u32::from(reg),
+            upper: u32::from(reg),
+            structure: false,
+        };
+        let wants_both = [raw_srv(SLOT_SHIFTS), raw_srv(SLOT_STRIDES)];
+        let wants_shifts_only = [raw_srv(SLOT_SHIFTS)];
+
+        // Program with neither view heap nor table SRVs stays untouched.
+        let mut none = Vec::new();
+        ensure_heap_table_srvs(&wants_both, false, &mut none);
+        assert!(none.is_empty());
+
+        // Base DXIL without `t255` does not receive `SLOT_STRIDES`.
+        let mut base = vec![SLOT_TABLES];
+        ensure_heap_table_srvs(&wants_shifts_only, false, &mut base);
+        assert_eq!(base, vec![SLOT_TABLES, SLOT_SHIFTS]);
+
+        // Intel/guarded DXIL binding `t255` receives `SLOT_STRIDES` once without duplicates.
+        let mut guarded = vec![SLOT_TABLES, SLOT_SHIFTS];
+        ensure_heap_table_srvs(&wants_both, false, &mut guarded);
+        assert_eq!(guarded, vec![SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES]);
+
+        // Structure/RTAS binding at the same register is not treated as a raw table SRV.
+        let struct_srv = [Binding {
+            kind: 4,
+            space: ROOT_CBV_SPACE,
+            lower: u32::from(SLOT_STRIDES),
+            upper: u32::from(SLOT_STRIDES),
+            structure: true,
+        }];
+        let mut heap_only = Vec::new();
+        ensure_heap_table_srvs(&struct_srv, true, &mut heap_only);
+        assert!(heap_only.is_empty());
+    }
+
+    /// W11B-3 (`51-larp-battlemage bf77580`, GPL-3.0-or-later): ensures every raw heap
+    /// `.Interlocked*` site in `shaders/replace/` and `shaders/replace/battlemage/` is
+    /// routed through `intel_table_atomics.hlsli` under `LARP_COMMITTED_GUARD`, and that
+    /// `intel_table_atomics.hlsli` masks `SLOT_STRIDES` with ButterCreme's 26-bit
+    /// `VIEW_STRIDE_BITS` (`0x03ffffffu`), never upstream's 30-bit mask.
+    #[test]
+    fn intel_table_atomics_guard_covers_heap_raw_interlocked_sites() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum PpBranch {
+            GuardThen,
+            GuardElse,
+            Other,
+        }
+
+        fn strip_comments(raw_line: &str, in_block_comment: &mut bool) -> String {
+            let mut out = String::with_capacity(raw_line.len());
+            let mut rest = raw_line;
+            while !rest.is_empty() {
+                if *in_block_comment {
+                    if let Some(end) = rest.find("*/") {
+                        rest = &rest[end + 2..];
+                        *in_block_comment = false;
+                    } else {
+                        break;
+                    }
+                } else {
+                    let block = rest.find("/*");
+                    let line = rest.find("//");
+                    match (block, line) {
+                        (Some(b), Some(l)) if b < l => {
+                            out.push_str(&rest[..b]);
+                            rest = &rest[b + 2..];
+                            *in_block_comment = true;
+                        }
+                        (_, Some(l)) => {
+                            out.push_str(&rest[..l]);
+                            break;
+                        }
+                        (Some(b), None) => {
+                            out.push_str(&rest[..b]);
+                            rest = &rest[b + 2..];
+                            *in_block_comment = true;
+                        }
+                        (None, None) => {
+                            out.push_str(rest);
+                            break;
+                        }
+                    }
+                }
+            }
+            out
+        }
+
+        let replace_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("shaders")
+            .join("replace");
+        assert!(replace_dir.is_dir(), "missing {}", replace_dir.display());
+
+        // Verify `intel_table_atomics.hlsli` code uses `0x03ffffffu` (VIEW_STRIDE_BITS), not 30-bit.
+        assert_eq!(larp_shader::emit::VIEW_STRIDE_BITS, 0x03ff_ffffu32);
+        let helper_src =
+            std::fs::read_to_string(replace_dir.join("intel_table_atomics.hlsli")).expect("read intel_table_atomics.hlsli");
+        let mut helper_in_block = false;
+        let helper_code: String = helper_src
+            .lines()
+            .map(|l| strip_comments(l, &mut helper_in_block))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let helper_lower = helper_code.to_ascii_lowercase();
+        assert!(
+            helper_lower.contains("0x03ffffffu"),
+            "intel_table_atomics.hlsli must mask VIEW_STRIDE_BITS with 0x03ffffffu"
+        );
+        assert!(
+            !helper_lower.contains("0x3fffffff"),
+            "intel_table_atomics.hlsli must not mask VIEW_STRIDE_BITS with 0x3fffffff"
+        );
+
+        // Upstream-exempt water-tile raw counters (`51-larp-battlemage bf77580`) plus 4
+        // ButterCreme-specific single-dword/structured raw UAV counters (not >=64-bin typed R32_UINT).
+        let exempt = [
+            "1aa247ed3653b616.compute.hlsl",
+            "d3c330847c597f3c.compute.hlsl",
+            "ecbdc68c0c21db6f.compute.hlsl",
+            "2620618869072a85.compute.hlsl",
+            "2809db6c31de483d.compute.hlsl",
+            "71883e40620a567a.compute.hlsl",
+            "8dd8d739047fe557.compute.hlsl",
+        ];
+
+        let mut offenders = Vec::new();
+        for (prefix, dir) in [("", replace_dir.clone()), ("battlemage/", replace_dir.join("battlemage"))] {
+            if !dir.is_dir() {
+                continue;
+            }
+            for entry in std::fs::read_dir(&dir).expect("read shader dir") {
+                let path = entry.expect("dir entry").path();
+                if path.extension().and_then(|e| e.to_str()) != Some("hlsl") {
+                    continue;
+                }
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if exempt.contains(&name) {
+                    continue;
+                }
+
+                let src = std::fs::read_to_string(&path).expect("read hlsl");
+                let mut stack: Vec<PpBranch> = Vec::new();
+                let mut in_block_comment = false;
+                let mut in_intel_helper = false;
+                let mut helper_brace_depth: i32 = 0;
+
+                for (idx, raw_line) in src.lines().enumerate() {
+                    let stripped = strip_comments(raw_line, &mut in_block_comment);
+                    let code = stripped.trim();
+                    if let Some(dir_line) = code.strip_prefix('#') {
+                        let dir_line = dir_line.trim_start();
+                        if let Some(rest) = dir_line.strip_prefix("ifdef") {
+                            let ident = rest.split_whitespace().next().unwrap_or("");
+                            stack.push(if ident == "LARP_COMMITTED_GUARD" {
+                                PpBranch::GuardThen
+                            } else {
+                                PpBranch::Other
+                            });
+                        } else if let Some(rest) = dir_line.strip_prefix("ifndef") {
+                            let ident = rest.split_whitespace().next().unwrap_or("");
+                            stack.push(if ident == "LARP_COMMITTED_GUARD" {
+                                PpBranch::GuardElse
+                            } else {
+                                PpBranch::Other
+                            });
+                        } else if dir_line.starts_with("if") {
+                            stack.push(PpBranch::Other);
+                        } else if dir_line.starts_with("else") {
+                            if let Some(top) = stack.last_mut() {
+                                *top = match *top {
+                                    PpBranch::GuardThen => PpBranch::GuardElse,
+                                    PpBranch::GuardElse => PpBranch::GuardThen,
+                                    PpBranch::Other => PpBranch::Other,
+                                };
+                            }
+                        } else if dir_line.starts_with("endif") {
+                            stack.pop();
+                            if !stack.contains(&PpBranch::GuardThen) {
+                                in_intel_helper = false;
+                                helper_brace_depth = 0;
+                            }
+                        }
+                        continue;
+                    }
+
+                    if stack.contains(&PpBranch::GuardThen) && code.starts_with("void intel_table_atomic_") {
+                        in_intel_helper = true;
+                        helper_brace_depth = 0;
+                    }
+                    if in_intel_helper {
+                        helper_brace_depth += code.matches('{').count() as i32;
+                        helper_brace_depth -= code.matches('}').count() as i32;
+                        if helper_brace_depth <= 0 && code.contains('}') {
+                            in_intel_helper = false;
+                        }
+                        continue;
+                    }
+
+                    if stack.contains(&PpBranch::GuardElse) {
+                        continue;
+                    }
+                    if code.contains(".Interlocked") && !code.contains("rt_counts.Interlocked") {
+                        offenders.push(format!("{prefix}{name}:{}: {code}", idx + 1));
+                    }
+                }
+            }
+        }
+
+        assert!(
+            offenders.is_empty(),
+            "Unguarded raw heap .Interlocked* calls found outside #else of LARP_COMMITTED_GUARD:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    #[test]
+    fn committed_guard_for_hash_enables_amd_rtgi_gathers_only() {
+        let g0 = ReplacementHash::parse("3592426e3e9142d8").unwrap();
+        let g1 = ReplacementHash::parse("b58eb3ca6ee46427").unwrap();
+        let other = ReplacementHash::parse("002e93a6cc2aa355").unwrap();
+
+        // Default: Intel Windows gets all; AMD gets only the 2 RTGI gathers; NVIDIA gets none.
+        for h in [g0, g1, other] {
+            assert!(committed_guard_for_hash(h, None, true, false));
+            assert!(!committed_guard_for_hash(h, None, false, false));
+        }
+        assert!(committed_guard_for_hash(g0, None, false, true));
+        assert!(committed_guard_for_hash(g1, None, false, true));
+        assert!(!committed_guard_for_hash(other, None, false, true));
+
+        // Explicit LARP_COMMITTED_GUARD=0/1 overrides every vendor and hash.
+        assert!(!committed_guard_for_hash(g0, Some("0"), false, true));
+        assert!(!committed_guard_for_hash(g1, Some("off"), true, false));
+        assert!(committed_guard_for_hash(other, Some("1"), false, true));
+        assert!(committed_guard_for_hash(other, Some("true"), false, false));
+    }
+
+    #[test]
+    fn amd_excluded_for_handles_default_overrides_and_delimiters() {
+        const SORT: &str = "a1bf269d5b19f025";
+        const OTHER: &str = "191ecaed66eea3b1";
+
+        // Default unset: excludes CS_SortRayTiles on AMD compute only.
+        assert!(amd_excluded_for(SORT, "compute", true, None));
+        assert!(amd_excluded_for("A1BF269D5B19F025", "compute", true, None));
+        assert!(!amd_excluded_for(SORT, "compute", false, None));
+        assert!(!amd_excluded_for(SORT, "pixel", true, None));
+        assert!(!amd_excluded_for(OTHER, "compute", true, None));
+
+        // Set but empty or delimiter-only: keeps every replacement.
+        assert!(!amd_excluded_for(SORT, "compute", true, Some("")));
+        assert!(!amd_excluded_for(SORT, "compute", true, Some(" , ;\t ")));
+        assert!(!amd_excluded_for("", "compute", true, Some(" , ")));
+
+        // Custom list overrides default, ignores empty tokens, and is ASCII case-insensitive.
+        let list = Some(" 191ECAED66EEA3B1,, ; 3592426e3e9142d8\t");
+        assert!(amd_excluded_for(OTHER, "compute", true, list));
+        assert!(amd_excluded_for("3592426e3e9142d8", "compute", true, list));
+        assert!(!amd_excluded_for(SORT, "compute", true, list));
+        assert!(!amd_excluded_for(OTHER, "compute", false, list));
+        assert!(!amd_excluded_for(OTHER, "pixel", true, list));
+    }
+
+    #[test]
+    fn comparison_filter_replaces_reduction_bits() {
+        assert_eq!(comparison_filter(0x15), 0x95);
+        assert_eq!(comparison_filter(0x95), 0x95);
+        assert_eq!(comparison_filter(0x115), 0x95);
+        assert_eq!(comparison_filter(0x195), 0x95);
+        assert_eq!(comparison_filter(0x155), 0xd5);
+    }
+
+    #[test]
+    fn nvidia_b0_mesh_ps_skip_list_and_override() {
+        assert_eq!(NVIDIA_B0_MESH_PS.len(), 12);
+        for &h in NVIDIA_B0_MESH_PS {
+            assert!(skip_nvidia_b0_mesh_ps_for(h, "pixel", None, true), "{h} skipped on NVIDIA");
+            assert!(
+                skip_nvidia_b0_mesh_ps_for(&h.to_ascii_uppercase(), "pixel", None, true),
+                "{h} case-insensitive"
+            );
+            assert!(!skip_nvidia_b0_mesh_ps_for(h, "pixel", None, false), "{h} kept on non-NVIDIA");
+            assert!(!skip_nvidia_b0_mesh_ps_for(h, "pixel", Some("0"), true), "{h} force-enabled");
+            assert!(skip_nvidia_b0_mesh_ps_for(h, "pixel", Some("1"), false), "{h} force-skipped");
+            assert!(!skip_nvidia_b0_mesh_ps_for(h, "compute", None, true), "{h} pixel-only");
+        }
+        // Fullscreen PBR, post-process, VS light-cluster, and 2D tile/grid overlay stay enabled.
+        for keep in [
+            "48e74d16cbfa45e3",
+            "1cd9bc634417a981",
+            "21e71a8255a23fba",
+            "78a7a69c077ecfdc",
+            "6318f669e4f17d65",
+            "7c649c422f6208e4",
+            "c3f65a5eb6b8cbb3",
+            "1d4d2029c33ad76f",
+        ] {
+            assert!(!skip_nvidia_b0_mesh_ps_for(keep, "pixel", None, true), "{keep} must stay enabled");
+        }
+    }
+
+    #[test]
+    fn user_data_bounds_and_dxil_metadata_cbuffer_size() {
+        assert!(user_data_fits(0, 0));
+        assert!(user_data_fits(12, 12)); // 6318f669e4f17d65 (uint4 ud[3]) fits 12-dword root constants
+        assert!(user_data_fits(12, 16));
+        assert!(user_data_fits(16, 16));
+        assert!(!user_data_fits(20, 16)); // b0e293b1 / d9fcb8a4 (uint4 ud[5]) rejected on 16-dword host
+        assert!(user_data_fits(20, 20));
+        assert_eq!(dxil_user_data_dwords(b"nope"), None);
+        assert_eq!(dxil_user_data_dwords(&[0x42, 0x43, 0xC0, 0xDE]), None);
+
+        // Minimal valid LLVM 3.7 bitcode encoding `!dx.resources = !{!5}` with a single `b0, space0`
+        // CBV of 80 bytes (20 dwords), using unabbreviated records only.
+        struct BitWriter {
+            bytes: Vec<u8>,
+            cur: u8,
+            used: u8,
+        }
+        impl BitWriter {
+            fn write(&mut self, val: u64, width: usize) {
+                for i in 0..width {
+                    if ((val >> i) & 1) != 0 {
+                        self.cur |= 1 << self.used;
+                    }
+                    self.used += 1;
+                    if self.used == 8 {
+                        self.bytes.push(self.cur);
+                        self.cur = 0;
+                        self.used = 0;
+                    }
+                }
+            }
+            fn vbr(&mut self, mut val: u64, width: usize) {
+                let low = width - 1;
+                let mask = (1u64 << low) - 1;
+                loop {
+                    let mut chunk = val & mask;
+                    val >>= low;
+                    if val != 0 {
+                        chunk |= 1 << low;
+                    }
+                    self.write(chunk, width);
+                    if val == 0 {
+                        break;
+                    }
+                }
+            }
+            fn align32(&mut self) {
+                while self.used != 0 || self.bytes.len() % 4 != 0 {
+                    self.write(0, 1);
+                }
+            }
+            fn enter(&mut self, id: u64, outer_w: usize, inner_w: usize) -> usize {
+                self.write(1, outer_w);
+                self.vbr(id, 8);
+                self.vbr(inner_w as u64, 4);
+                self.align32();
+                let patch = self.bytes.len();
+                self.bytes.extend_from_slice(&0u32.to_le_bytes());
+                patch
+            }
+            fn exit(&mut self, patch: usize, inner_w: usize) {
+                self.write(0, inner_w);
+                self.align32();
+                let words = ((self.bytes.len() - (patch + 4)) / 4) as u32;
+                self.bytes[patch..patch + 4].copy_from_slice(&words.to_le_bytes());
+            }
+            fn rec(&mut self, abbrev_w: usize, code: u64, ops: &[u64]) {
+                self.write(3, abbrev_w);
+                self.vbr(code, 6);
+                self.vbr(ops.len() as u64, 6);
+                for &o in ops {
+                    self.vbr(o, 6);
+                }
+            }
+        }
+        let mut w = BitWriter { bytes: vec![0x42, 0x43, 0xC0, 0xDE], cur: 0, used: 0 };
+        let mp = w.enter(8, 2, 3);
+        w.rec(3, 8, &[0]); // MODULE_CODE_FUNCTION -> value id 0
+        let cp = w.enter(11, 3, 3);
+        w.rec(3, 1, &[0]); // SETTYPE
+        w.rec(3, 2, &[]); // val 1 = 0
+        w.rec(3, 4, &[1 << 1]); // val 2 = 1
+        w.rec(3, 4, &[80 << 1]); // val 3 = 80 bytes
+        w.exit(cp, 3);
+        let mdp = w.enter(15, 3, 3);
+        w.rec(3, 2, &[0, 1]); // !0 = i32 0
+        w.rec(3, 2, &[0, 2]); // !1 = i32 1
+        w.rec(3, 2, &[0, 3]); // !2 = i32 80
+        // !3 = CBV [id=0, ptr=null, name=null, space=0, lower=0, range=1, size=80, ext=null]
+        w.rec(3, 3, &[1, 0, 0, 1, 1, 2, 3, 0]);
+        w.rec(3, 3, &[4]); // !4 = !{!3}
+        w.rec(3, 3, &[0, 0, 5, 0]); // !5 = !{null, null, !4, null}
+        let name_ops: Vec<u64> = b"dx.resources".iter().map(|&b| u64::from(b)).collect();
+        w.rec(3, 4, &name_ops);
+        w.rec(3, 10, &[5]);
+        w.exit(mdp, 3);
+        w.exit(mp, 3);
+        assert_eq!(dxil_user_data_dwords(&w.bytes), Some(20));
+
+        // Verify real compiled stripped DXILs when available in target/shader-replace.
+        let sr = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("shader-replace");
+        let sr = if sr.is_dir() {
+            sr
+        } else {
+            std::env::var_os("CARGO_TARGET_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_default()
+                .join("shader-replace")
+        };
+        if sr.is_dir() {
+            for (name, expected) in [
+                ("b0e293b1b8fa5a77.pixel.dxil", 20),
+                ("d9fcb8a4425fc59b.pixel.dxil", 20),
+                ("6318f669e4f17d65.pixel.dxil", 12),
+                ("43e24028d4a1faef.pixel.dxil", 16),
+                ("48e74d16cbfa45e3.pixel.dxil", 12),
+                ("1d4d2029c33ad76f.pixel.dxil", 12),
+                ("47ec43235084505f.pixel.dxil", 16),
+                ("59b1ba494f18c894.pixel.dxil", 12),
+            ] {
+                let p = sr.join(name);
+                if p.is_file() {
+                    let bytes = std::fs::read(&p).unwrap();
+                    let c = Container::parse(&bytes).unwrap();
+                    let prog = DxilProgram::parse(c.part(FourCC::DXIL).unwrap().data).unwrap();
+                    assert_eq!(dxil_user_data_dwords(prog.bitcode), Some(expected), "{name}");
+                }
+            }
+            // Every top-level compiled DXIL that binds `b0, space0` must decode a positive size.
+            for entry in std::fs::read_dir(&sr).unwrap().flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) != Some("dxil") {
+                    continue;
+                }
+                let bytes = std::fs::read(&p).unwrap();
+                let c = Container::parse(&bytes).unwrap();
+                let bs = bindings(&c).unwrap();
+                let binds_b0 = bs
+                    .iter()
+                    .any(|b| b.kind == 2 && b.space == USER_DATA_SPACE && b.lower == 0);
+                let prog = DxilProgram::parse(c.part(FourCC::DXIL).unwrap().data).unwrap();
+                let dw = dxil_user_data_dwords(prog.bitcode);
+                if binds_b0 {
+                    assert!(dw.is_some_and(|n| n > 0), "{} binds b0 space0 but decoded {dw:?}", p.display());
+                } else {
+                    assert_eq!(dw, None, "{} does not bind b0 space0 but decoded {dw:?}", p.display());
+                }
+            }
         }
     }
 }

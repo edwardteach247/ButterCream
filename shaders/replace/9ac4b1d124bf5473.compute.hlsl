@@ -209,6 +209,7 @@ static uint _583;
 
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
+#include "intel_table_atomics.hlsli"
 cbuffer _41_43 : register(b0, space0)
 {
     float4 _43_m0[4] : packoffset(c0);
@@ -2862,7 +2863,11 @@ void comp_main()
                     uint _3128 = _3110 * 4u;
                     uint _3142 = _3128 + shift_T5_100;
                     uint _3151;
+#ifdef LARP_COMMITTED_GUARD
+                    intel_table_atomic_add(view_T5_100, (min(((_3142 < shift_T5_100) ? _3128 : _3142), 2147483584u) >> 2u) * 4 + 0, _3116, _3151);
+#else
                     heap_RWByteAddressBuffer(view_T5_100).InterlockedAdd((min(((_3142 < shift_T5_100) ? _3128 : _3142), 2147483584u) >> 2u) * 4 + 0, _3116, _3151);
+#endif
                 }
             }
             _3108 = 1u ^ uint(_3111);
