@@ -1383,8 +1383,60 @@ struct MdeiDrawEntry {
     vbv_len: u8,
 }
 
+/// Deferred `Wait::WindowVisibility` latch for consecutive
+/// `CS_DistanceWindowEmissivesCulling` (`a1f6cdf8874960a9`) dispatches (`#3622`):
+/// coalesces the post-dispatch barrier across consecutive direct, indirect, and
+/// MDEI-batched `a1f6cdf8` dispatches, flushing strictly before any non-matching
+/// dispatch, draw, mesh dispatch, barrier, copy, clear, resolve, cut, or close.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowVisibilityLatch {
+    pending: bool,
+    list_id: u64,
+}
+
+impl WindowVisibilityLatch {
+    #[inline(always)]
+    fn is_pending(&self) -> bool {
+        self.pending
+    }
+
+    #[inline(always)]
+    fn arm(&mut self, list_id: u64) {
+        self.pending = true;
+        self.list_id = list_id;
+    }
+
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.pending = false;
+        self.list_id = 0;
+    }
+
+    #[inline]
+    fn take_for_list(&mut self, list_id: u64) -> bool {
+        if !self.pending {
+            return false;
+        }
+        let matches = self.list_id == list_id;
+        self.pending = false;
+        self.list_id = 0;
+        matches
+    }
+
+    #[inline]
+    fn should_flush_before(&self, mdei_active_window_vis: bool, is_window_vis: bool) -> bool {
+        !is_window_vis && (self.pending || mdei_active_window_vis)
+    }
+}
+
 struct MdeiRun {
     active: bool,
+    /// Deferred `Wait::WindowVisibility` latch co-located with `active` on CL0 so
+    /// `has_pending_mdei()` / `flush_mdei()` stay a single cache-line check.
+    window_vis_latch: WindowVisibilityLatch,
+    /// True when the active compute MDEI run dispatches `a1f6cdf8874960a9`
+    /// (`p.window_visibility_barrier`), arming `window_vis_latch` on flush.
+    window_visibility_barrier: bool,
     /// True when compacting direct `DrawInstanced`/`DrawIndexedInstanced` calls
     /// straight into the persistently-mapped upload ring (ZERO prelude compute
     /// gather, ZERO UAV->INDIRECT barrier, ZERO `has_prior_indirect_hazard` gate!).
@@ -1471,6 +1523,8 @@ impl Default for MdeiRun {
     fn default() -> Self {
         Self {
             active: false,
+            window_vis_latch: WindowVisibilityLatch::default(),
+            window_visibility_barrier: false,
             direct: false,
             inline_gather: false,
             list_id: 0,
@@ -1524,6 +1578,7 @@ impl MdeiRun {
     #[inline]
     fn clear_for_reuse(&mut self) {
         self.active = false;
+        self.window_visibility_barrier = false;
         self.direct = false;
         self.inline_gather = false;
         self.fast_append_ok = false;
@@ -5084,14 +5139,34 @@ enum SlotMirror {
     },
 }
 
+/// Minimum changed buffer slots before fanning out across `HeapMirrorPool`
+/// (`~10-20 us` condvar wake vs `~1-2 ms` serial work at 64 slots).
+const HEAP_PASS_PAR_MIN_SLOTS: usize = 64;
+
+/// Computes `(wake_helpers, chunk_size)` for `HeapMirrorPool::run`: scales
+/// total workers to `slots_len / 32` (clamped to `1..=helpers + 1`) so small
+/// bursts don't oversubscribe while `256+`-slot bursts fan out across all
+/// helpers with dynamic `16..=128` work-stealing chunks.
+#[inline]
+fn heap_mirror_dispatch_plan(slots_len: usize, helpers: usize) -> (usize, usize) {
+    if helpers == 0 || slots_len < HEAP_PASS_PAR_MIN_SLOTS {
+        return (0, 128);
+    }
+    let total_workers = (slots_len / 32).clamp(1, helpers + 1);
+    let wake_helpers = total_workers - 1;
+    let chunk = (slots_len / (total_workers * 4)).clamp(16, 128);
+    (wake_helpers, chunk)
+}
+
 /// Persistent work-stealing worker pool for parallelizing large
-/// `State::heap_buffers` mirror bursts (2,000-7,500 changed buffer slots in a
+/// `State::heap_buffers` mirror bursts (64-7,500+ changed buffer slots in a
 /// single streaming frame) across up to 8 cores.
 struct HeapMirrorJob {
     heap: *const crate::descriptor::Heap,
     host: *const crate::descriptor::host::HostHeap,
     slots_ptr: *const u32,
     slots_len: usize,
+    chunk: usize,
     out_ptr: *mut SlotMirror,
     next: std::sync::atomic::AtomicUsize,
 }
@@ -5172,7 +5247,7 @@ fn mirror_heap_slot(
 }
 
 fn process_heap_mirror_chunks(job: &HeapMirrorJob) {
-    const CHUNK: usize = 128;
+    let chunk = job.chunk.max(1);
     let _walk = crate::descriptor::host::HeapPassWalk::enter();
     let _retire_batch = crate::descriptor::host::batch_retire_guard();
     // SAFETY: valid for the duration of the active job.
@@ -5180,11 +5255,11 @@ fn process_heap_mirror_chunks(job: &HeapMirrorJob) {
     let host = unsafe { &*job.host };
     let len = job.slots_len;
     loop {
-        let start = job.next.fetch_add(CHUNK, Ordering::Relaxed);
+        let start = job.next.fetch_add(chunk, Ordering::Relaxed);
         if start >= len {
             break;
         }
-        let end = (start + CHUNK).min(len);
+        let end = (start + chunk).min(len);
         for k in start..end {
             // SAFETY: `k < len`; every `k` is owned exclusively by this chunk.
             let index = unsafe { *job.slots_ptr.add(k) };
@@ -5215,6 +5290,7 @@ impl HeapMirrorPool {
                     host: std::ptr::null(),
                     slots_ptr: std::ptr::null(),
                     slots_len: 0,
+                    chunk: 128,
                     out_ptr: std::ptr::null_mut(),
                     next: std::sync::atomic::AtomicUsize::new(0),
                 }),
@@ -5275,21 +5351,17 @@ impl HeapMirrorPool {
             }
             return;
         }
-        let _run = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let shared = self.shared;
-        // Scale helper wake count (~512 slots per helper) so medium streaming bursts
-        // (512-2047 slots) parallelize cleanly while large bursts engage all cores.
-        let wake_helpers = if slots.len() >= 3072 {
-            self.helpers
-        } else {
-            (slots.len() / 512).clamp(1, self.helpers)
-        };
+        let (wake_helpers, chunk) = heap_mirror_dispatch_plan(slots.len(), self.helpers);
         if wake_helpers == 0 {
+            let _walk = crate::descriptor::host::HeapPassWalk::enter();
+            let _retire_batch = crate::descriptor::host::batch_retire_guard();
             for (k, &index) in slots.iter().enumerate() {
                 out[k] = mirror_heap_slot(heap, host, index);
             }
             return;
         }
+        let _run = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = self.shared;
         {
             let mut g = shared.dispatch.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: `active_helpers == 0` and we hold `run_lock` + `dispatch`.
@@ -5299,6 +5371,7 @@ impl HeapMirrorPool {
                     host: std::ptr::from_ref(host),
                     slots_ptr: slots.as_ptr(),
                     slots_len: slots.len(),
+                    chunk,
                     out_ptr: out.as_mut_ptr(),
                     next: std::sync::atomic::AtomicUsize::new(0),
                 };
@@ -5503,16 +5576,16 @@ fn async_heap_worker() -> Option<&'static AsyncHeapWorker> {
                     worker.done_cond.notify_all();
                 }
                 crate::descriptor::release_heap(heap_this);
-                if let Some((spans, slots_len, started, t_collect, t_pool, t_mirror, all)) = result {
+                if let Some((spans, slots_len, timings)) = result {
                     if stamp != 0 {
-                        record_heap_pass_stats(frame, slots_len, &spans, started, t_collect, t_pool, t_mirror, all);
+                        record_heap_pass_stats(frame, slots_len, &spans, &timings);
                     } else if slots_len > 0 {
                         tracing::debug!(
                             frame,
-                            all,
+                            all = timings.all,
                             slots = slots_len,
                             spans = spans.all.len(),
-                            ms = started.elapsed().as_millis(),
+                            ms = timings.started.elapsed().as_millis(),
                             "heap_pass: load-screen prewarm completed"
                         );
                     }
@@ -5687,32 +5760,39 @@ fn apply_heap_pass_refresh(list: &HostList, spans: &std::sync::Arc<crate::host::
     list.heap_pass_refresh(spans, frame);
 }
 
-#[allow(clippy::too_many_arguments)]
+struct HeapPassTimings {
+    started: std::time::Instant,
+    t_collect: std::time::Duration,
+    pool_dur: std::time::Duration,
+    replace_dur: std::time::Duration,
+    serial_dur: std::time::Duration,
+    t_mirror: std::time::Duration,
+    all: bool,
+}
+
 fn record_heap_pass_stats(
     frame: u64,
     slots_len: usize,
     spans: &std::sync::Arc<crate::host::HeapPassSpans>,
-    started: std::time::Instant,
-    t_collect: std::time::Duration,
-    t_pool: std::time::Duration,
-    t_mirror: std::time::Duration,
-    all: bool,
+    timings: &HeapPassTimings,
 ) {
     HEAP_PASS_VIEWS[0].fetch_add(slots_len as u64, Ordering::Relaxed);
     HEAP_PASS_VIEWS[1].fetch_add(spans.all.len() as u64, Ordering::Relaxed);
     HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
-    let pass_us = started.elapsed().as_micros() as u64;
+    let pass_us = timings.started.elapsed().as_micros() as u64;
     HEAP_BUFFER_MICROS.fetch_add(pass_us, Ordering::Relaxed);
     crate::hitch::record_extra(crate::hitch::Extra::HeapPass, pass_us, spans.all.len() as u64);
     if pass_us >= 5_000 && crate::hitch::enabled() {
-        let collect_ms = t_collect.as_secs_f64() * 1000.0;
-        let pool_ms = (t_pool.saturating_sub(t_collect)).as_secs_f64() * 1000.0;
-        let replace_ms = (t_mirror.saturating_sub(t_pool)).as_secs_f64() * 1000.0;
-        let mirror_ms = (t_mirror.saturating_sub(t_collect)).as_secs_f64() * 1000.0;
-        let refresh_ms = (started.elapsed().saturating_sub(t_mirror)).as_secs_f64() * 1000.0;
+        let collect_ms = timings.t_collect.as_secs_f64() * 1000.0;
+        let pool_ms = timings.pool_dur.as_secs_f64() * 1000.0;
+        let serial_ms = timings.serial_dur.as_secs_f64() * 1000.0;
+        let replace_ms = timings.replace_dur.as_secs_f64() * 1000.0;
+        let mirror_ms = (timings.t_mirror.saturating_sub(timings.t_collect)).as_secs_f64() * 1000.0;
+        let refresh_ms = (timings.started.elapsed().saturating_sub(timings.t_mirror)).as_secs_f64() * 1000.0;
         tracing::warn!(
             target: "larp_gpu::hitch",
-            "heap_pass_detail frame={frame} all={all} slots={slots_len} spans={} total_ms={:.1} collect_ms={collect_ms:.1} mirror_ms={mirror_ms:.1} (pool={pool_ms:.1} replace={replace_ms:.1}) refresh_ms={refresh_ms:.1}",
+            "heap_pass_detail frame={frame} all={} slots={slots_len} spans={} total_ms={:.1} collect_ms={collect_ms:.1} mirror_ms={mirror_ms:.1} (pool={pool_ms:.1} serial={serial_ms:.1} replace={replace_ms:.1}) refresh_ms={refresh_ms:.1}",
+            timings.all,
             spans.all.len(),
             pass_us as f64 / 1000.0,
         );
@@ -5722,20 +5802,11 @@ fn record_heap_pass_stats(
 /// Core once-per-frame descriptor-heap buffer sweep (`Picks` update + descriptor
 /// mirroring + cached span snapshot). Runs either on `larp-heap-pass` (default)
 /// or inline when `LARP_HEAP_PASS_ASYNC=0`.
-#[allow(clippy::type_complexity)]
 fn run_heap_pass_core(
     heap: &crate::descriptor::Heap,
     host: &crate::descriptor::host::HostHeap,
     frame: u64,
-) -> (
-    std::sync::Arc<crate::host::HeapPassSpans>,
-    usize,
-    std::time::Instant,
-    std::time::Duration,
-    std::time::Duration,
-    std::time::Duration,
-    bool,
-) {
+) -> (std::sync::Arc<crate::host::HeapPassSpans>, usize, HeapPassTimings) {
     let _zone = larp_tracy::zone!("heap_pass: core sweep");
     let started = std::time::Instant::now();
     // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
@@ -5750,10 +5821,19 @@ fn run_heap_pass_core(
     let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
     let entries = crate::descriptor::ended_in(picks.ended, ended);
     let mut slots = host.buffer_changes();
-    let mut written_slots = slots.clone();
-    written_slots.sort_unstable();
-    written_slots.dedup();
     let written = slots.len();
+    let may_add_non_written = picks.passes == 0
+        || !picks.retry.is_empty()
+        || changes.as_ref().is_none_or(|c| !c.ranges.is_empty() || !c.taken.is_empty())
+        || entries.as_ref().is_none_or(|e| !e.is_empty());
+    let mut written_slots = if may_add_non_written && written > 0 {
+        let mut ws = slots.clone();
+        ws.sort_unstable();
+        ws.dedup();
+        ws
+    } else {
+        Vec::new()
+    };
     slots.append(&mut picks.retry);
     let mut why = [0u64; 5];
     let all = match (picks.passes, changes, entries) {
@@ -5820,21 +5900,56 @@ fn run_heap_pass_core(
     // Skip untouched pre-reset slots whose previously watched range overlaps
     // GPU-taken memory with no registered buffer (`#5071`), before both the
     // parallel `HeapMirrorPool` and serial mirroring paths.
-    slots.retain(|&index| {
-        let was_written = written_slots.binary_search(&index).is_ok();
-        !picks.defer_taken(
-            index,
-            was_written,
-            |from, to| crate::regions::touches_taken(from as usize, (to - from) as usize),
-            |from, to| crate::shadow::keep_mirror(from, to - from),
-            || {
-                matches!(
-                    heap.handle(index).and_then(crate::descriptor::view),
-                    Some(crate::descriptor::View::Placed(_, resource, _)) if resource[0] == 1
-                )
-            },
-        )
-    });
+    // Fast skip: if every slot came from `buffer_changes()`, `was_written` is
+    // true for all of them so `defer_taken` can never fire.
+    if may_add_non_written && slots.len() > written_slots.len() {
+        let mut w_pos = 0usize;
+        let mut last_taken: Option<((u64, u64), bool)> = None;
+        let mut last_reg: Option<((u64, u64), bool)> = None;
+        slots.retain(|&index| {
+            while w_pos < written_slots.len() && written_slots[w_pos] < index {
+                w_pos += 1;
+            }
+            let was_written = w_pos < written_slots.len() && written_slots[w_pos] == index;
+            !picks.defer_taken(
+                index,
+                was_written,
+                |from, to| {
+                    if let Some((k, v)) = last_taken
+                        && k == (from, to)
+                    {
+                        return v;
+                    }
+                    let v = crate::regions::touches_taken(from as usize, (to - from) as usize);
+                    last_taken = Some(((from, to), v));
+                    v
+                },
+                |from, to| {
+                    if let Some((k, v)) = last_reg
+                        && k == (from, to)
+                    {
+                        return v;
+                    }
+                    let v = crate::shadow::keep_mirror(from, to - from);
+                    last_reg = Some(((from, to), v));
+                    v
+                },
+                || {
+                    matches!(
+                        heap.handle(index).and_then(crate::descriptor::view),
+                        Some(crate::descriptor::View::Placed(_, resource, _)) if resource[0] == 1
+                    )
+                },
+            )
+        });
+    } else {
+        #[cfg(feature = "diagnostics")]
+        if !may_add_non_written && written > 0 && crate::perf_flags::diag_checks() {
+            written_slots.extend_from_slice(&slots);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = &mut written_slots;
+    }
     #[cfg(feature = "diagnostics")]
     let named = slots.len();
     #[cfg(feature = "diagnostics")]
@@ -5862,13 +5977,15 @@ fn run_heap_pass_core(
     let par_len = if crate::perf_flags::diag_checks() { named } else { slots.len() };
     #[cfg(not(feature = "diagnostics"))]
     let par_len = slots.len();
-    let mut t_pool = t_collect;
-    let serial_start = if par_len >= 512 && heap_pass_parallel_enabled() {
+    let mut pool_dur = std::time::Duration::ZERO;
+    let mut replace_dur = std::time::Duration::ZERO;
+    let serial_start = if par_len >= HEAP_PASS_PAR_MIN_SLOTS && heap_pass_parallel_enabled() {
         let mut results = std::mem::take(&mut picks.results_scratch);
         results.clear();
         results.resize_with(par_len, || SlotMirror::Replace { picked: None, retry: false });
         HeapMirrorPool::get().run(heap, host, &slots[..par_len], &mut results);
-        t_pool = started.elapsed();
+        let t_after_pool = started.elapsed();
+        pool_dur = t_after_pool.saturating_sub(t_collect);
         if alive && let Some(why) = crate::descriptor::host::device_removed() {
             alive = false;
             GONE.store(true, Ordering::Relaxed);
@@ -5885,12 +6002,15 @@ fn run_heap_pass_core(
                 }
             }
         }
+        replace_dur = started.elapsed().saturating_sub(t_after_pool);
         picks.results_scratch = results;
         par_len
     } else {
         0
     };
+    let mut serial_dur = std::time::Duration::ZERO;
     if serial_start < slots.len() {
+        let t_serial_start = started.elapsed();
         let _walk = crate::descriptor::host::HeapPassWalk::enter();
         let _retire_batch = crate::descriptor::host::batch_retire_guard();
         for (n, &index) in slots.iter().enumerate().skip(serial_start) {
@@ -6014,6 +6134,7 @@ fn run_heap_pass_core(
             }
             picks.replace(index, now);
         }
+        serial_dur = started.elapsed().saturating_sub(t_serial_start);
     }
     let t_mirror = started.elapsed();
     let views = picks.views;
@@ -6038,7 +6159,11 @@ fn run_heap_pass_core(
             "buffer views picked by index: those of the heap made ready"
         );
     }
-    (spans, slots.len(), started, t_collect, t_pool, t_mirror, all)
+    (
+        spans,
+        slots.len(),
+        HeapPassTimings { started, t_collect, pool_dur, replace_dur, serial_dur, t_mirror, all },
+    )
 }
 
 /// Threshold separating bucket-indexed small watched ranges (`<= 4 MiB`,
@@ -6064,11 +6189,13 @@ const PICKS_PAGE: usize = 1 << PICKS_PAGE_BITS;
 const PICKS_PAGE_MASK: usize = PICKS_PAGE - 1;
 
 /// Per-slot record stored inside `Picks::slots` alongside intrusive O(1)
-/// swap-remove indices into `by_entry` and `by_watch_small`/`by_watch_large`.
+/// swap-remove indices into `by_entry`, `by_watch_small`/`by_watch_large`,
+/// and `by_window`.
 struct PickedSlot {
     picked: Picked,
     entry_pos: u32,
     watch_pos: [u32; 2],
+    window_pos: u32,
 }
 
 /// Compact slot list for `Picks::by_entry`: inline for the 99% single-slot case
@@ -6139,9 +6266,11 @@ struct Picks {
     by_watch_small: crate::host::FastMap<u64, Vec<(u64, u64, u32)>>,
     /// Rare watched ranges larger than `SMALL_WATCH_MAX` with intrusive O(1) `swap_remove`.
     by_watch_large: crate::host::FastMap<(u64, u64), Vec<u32>>,
-    /// Loose-window slots (`window == true`) whose backing can move on adjacent
-    /// taken-buffer changes outside their exact watch (`#6873`).
-    by_window: crate::host::FastMap<u32, (u64, u64)>,
+    /// Loose-window slots (`window == true`) bucketed by aligned
+    /// `shadow::window_watch(watch)` grid range with intrusive O(1)
+    /// `swap_remove` (replaces linear per-slot scans over tens of thousands of
+    /// window slots during `name_changed`, `#6873`).
+    by_window: crate::host::FastMap<(u64, u64), Vec<u32>>,
     /// Contested or transient-alias slots to retry on the next pass (`#6873`).
     retry: Vec<u32>,
     /// Mixed GPU/CPU gathered shadows currently referenced by the heap (`W9C-6`).
@@ -6689,6 +6818,36 @@ impl Picks {
         }
     }
 
+    #[inline]
+    fn insert_window(&mut self, win: (u64, u64), slot: u32) -> u32 {
+        let list = self.by_window.entry(win).or_default();
+        let pos = list.len() as u32;
+        list.push(slot);
+        pos
+    }
+
+    #[inline]
+    fn remove_window(&mut self, win: (u64, u64), slot: u32, pos: u32) {
+        let moved = if let std::collections::hash_map::Entry::Occupied(mut o) = self.by_window.entry(win) {
+            let list = o.get_mut();
+            let idx = pos as usize;
+            debug_assert!(idx < list.len() && list[idx] == slot);
+            list.swap_remove(idx);
+            let moved = list.get(idx).copied();
+            if list.is_empty() {
+                o.remove();
+            }
+            moved
+        } else {
+            None
+        };
+        if let Some(moved_slot) = moved
+            && let Some(cell) = self.slot_entry_mut(moved_slot)
+        {
+            cell.window_pos = pos;
+        }
+    }
+
     /// Replaces `slot`'s picked record, skipping all index mutations and
     /// `spans_cache` invalidation when the new record is identical to the old,
     /// and avoiding redundant `entry`/`watch` remove+insert when unchanged.
@@ -6701,6 +6860,7 @@ impl Picks {
                 let cell = self.slot_entry_mut(slot).unwrap();
                 let was_entry_pos = cell.entry_pos;
                 let was_watch_pos = cell.watch_pos;
+                let was_window_pos = cell.window_pos;
                 let was = std::mem::replace(&mut cell.picked, new);
                 let cur = &cell.picked;
                 let cur_entry = cur.entry;
@@ -6760,12 +6920,14 @@ impl Picks {
                         self.slot_entry_mut(slot).unwrap().watch_pos = new_watch_pos;
                     }
                 }
-                if was.window != cur_window || (cur_window && was.watch != cur_watch) {
-                    if cur_window {
-                        self.by_window.insert(slot, cur_watch);
-                    } else {
-                        self.by_window.remove(&slot);
+                let old_win = was.window.then(|| crate::shadow::window_watch(was.watch));
+                let new_win = cur_window.then(|| crate::shadow::window_watch(cur_watch));
+                if old_win != new_win {
+                    if let Some(win) = old_win {
+                        self.remove_window(win, slot, was_window_pos);
                     }
+                    let new_window_pos = new_win.map_or(0, |win| self.insert_window(win, slot));
+                    self.slot_entry_mut(slot).unwrap().window_pos = new_window_pos;
                 }
                 if let Some((needs_update, key, old_f, old_t, new_f, new_t)) = same_shadow_range {
                     if needs_update {
@@ -6885,7 +7047,7 @@ impl Picks {
         }
         self.remove_watch(slot, was.picked.watch, was.watch_pos);
         if was.picked.window {
-            self.by_window.remove(&slot);
+            self.remove_window(crate::shadow::window_watch(was.picked.watch), slot, was.window_pos);
         }
         Some(was.picked)
     }
@@ -6896,10 +7058,12 @@ impl Picks {
             self.insert_span(shadow, *from, *to);
         }
         let watch_pos = self.insert_watch(slot, picked.watch);
-        if picked.window {
-            self.by_window.insert(slot, picked.watch);
-        }
-        *self.slot_cell_or_alloc(slot) = Some(PickedSlot { picked, entry_pos, watch_pos });
+        let window_pos = if picked.window {
+            self.insert_window(crate::shadow::window_watch(picked.watch), slot)
+        } else {
+            0
+        };
+        *self.slot_cell_or_alloc(slot) = Some(PickedSlot { picked, entry_pos, watch_pos, window_pos });
     }
 
     /// An untouched placed view over GPU-owned memory keeps its watch for the next
@@ -6938,9 +7102,51 @@ impl Picks {
             self.extend_matching_watches(&changes.ranges, slots);
         }
         if !changes.taken.is_empty() && !self.by_window.is_empty() {
-            for (&slot, &watch) in &self.by_window {
-                if meets(&changes.taken, crate::shadow::window_watch(watch)) {
-                    slots.push(slot);
+            if changes.taken.len() == 1 {
+                let (ts, te) = changes.taken[0];
+                for (&(ws, we), at) in &self.by_window {
+                    if ws < te && ts < we {
+                        slots.extend_from_slice(at);
+                    }
+                }
+            } else {
+                for (&win, at) in &self.by_window {
+                    if meets(&changes.taken, win) {
+                        slots.extend_from_slice(at);
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn scan_watch_bucket(
+        bucket: &[(u64, u64, u32)],
+        sub: &[(u64, u64)],
+        b_start: u64,
+        b_end: u64,
+        prev_end: u64,
+        out: &mut Vec<u32>,
+    ) {
+        if sub.len() == 1 {
+            let (cs, ce) = sub[0];
+            if cs <= b_start && ce >= b_end {
+                for &(w_start, _, slot) in bucket {
+                    if w_start >= prev_end {
+                        out.push(slot);
+                    }
+                }
+            } else {
+                for &(w_start, w_end, slot) in bucket {
+                    if w_end > cs && w_start < ce && w_start >= prev_end {
+                        out.push(slot);
+                    }
+                }
+            }
+        } else {
+            for &(w_start, w_end, slot) in bucket {
+                if w_start >= prev_end && meets(sub, (w_start, w_end)) {
+                    out.push(slot);
                 }
             }
         }
@@ -6987,25 +7193,14 @@ impl Picks {
                                 end_idx += 1;
                             }
                             let sub = &changes[idx..end_idx];
-                            if sub.len() == 1 {
-                                let (cs, ce) = sub[0];
-                                for &(w_start, w_end, slot) in bucket {
-                                    if w_end > cs
-                                        && w_start < ce
-                                        && (w_start >= b_start || !meets(changes, (w_start, b_start)))
-                                    {
-                                        out.push(slot);
-                                    }
-                                }
+                            let prev_end = if sub[0].0 < b_start {
+                                b_start
+                            } else if idx > 0 {
+                                changes[idx - 1].1
                             } else {
-                                for &(w_start, w_end, slot) in bucket {
-                                    if meets(sub, (w_start, w_end))
-                                        && (w_start >= b_start || !meets(changes, (w_start, b_start)))
-                                    {
-                                        out.push(slot);
-                                    }
-                                }
-                            }
+                                0
+                            };
+                            Self::scan_watch_bucket(bucket, sub, b_start, b_end, prev_end, out);
                         }
                     }
                 }
@@ -7013,16 +7208,23 @@ impl Picks {
                 for (&b, bucket) in &self.by_watch_small {
                     let b_start = b << SMALL_WATCH_SHIFT;
                     let b_end = b.saturating_add(1).saturating_mul(SMALL_WATCH_MAX);
-                    if !meets(changes, (b_start, b_end)) {
+                    let lo = changes.partition_point(|r| r.1 <= b_start);
+                    if lo >= changes.len() || changes[lo].0 >= b_end {
                         continue;
                     }
-                    for &(w_start, w_end, slot) in bucket {
-                        if meets(changes, (w_start, w_end))
-                            && (w_start >= b_start || !meets(changes, (w_start, b_start)))
-                        {
-                            out.push(slot);
-                        }
+                    let mut hi = lo + 1;
+                    while hi < changes.len() && changes[hi].0 < b_end {
+                        hi += 1;
                     }
+                    let sub = &changes[lo..hi];
+                    let prev_end = if sub[0].0 < b_start {
+                        b_start
+                    } else if lo > 0 {
+                        changes[lo - 1].1
+                    } else {
+                        0
+                    };
+                    Self::scan_watch_bucket(bucket, sub, b_start, b_end, prev_end, out);
                 }
             }
         }
@@ -8928,6 +9130,7 @@ impl State {
         if mdei_run.active || !mdei_run.draws.is_empty() || !mdei_run.buf_raws.is_empty() {
             mdei_run.clear_for_reuse();
         }
+        mdei_run.window_vis_latch.clear();
         if *cast_use_dirty {
             *cast_use_dirty = false;
             cast_use.clear();
@@ -10580,6 +10783,7 @@ impl State {
     pub(crate) fn replay(&mut self, list: &HostList) {
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
+        self.mdei_run.window_vis_latch.clear();
         self.table_slab.clear();
         // `stage_bind_cache` validates `c.part == self.part` (just incremented above),
         // so zeroing `list_id` on every cut/replay is redundant.
@@ -12884,10 +13088,10 @@ impl State {
             }
             return Some(gpu);
         };
-        let (spans, slots_len, started, t_collect, t_pool, t_mirror, all) = run_heap_pass_core(heap, host, frame);
+        let (spans, slots_len, timings) = run_heap_pass_core(heap, host, frame);
         apply_heap_pass_refresh(list, &spans, frame);
         pass.finish();
-        record_heap_pass_stats(frame, slots_len, &spans, started, t_collect, t_pool, t_mirror, all);
+        record_heap_pass_stats(frame, slots_len, &spans, &timings);
         Some(gpu)
     }
 
@@ -12926,9 +13130,9 @@ impl State {
         if slots.is_empty() {
             return Some(0);
         }
-        // Mirror slots completely unlocked (using `HeapMirrorPool` if >= 512 slots!).
+        // Mirror slots completely unlocked (using `HeapMirrorPool` if >= `HEAP_PASS_PAR_MIN_SLOTS`).
         let mut results: Vec<SlotMirror> = Vec::with_capacity(slots.len());
-        if slots.len() >= 512 && heap_pass_parallel_enabled() {
+        if slots.len() >= HEAP_PASS_PAR_MIN_SLOTS && heap_pass_parallel_enabled() {
             results.resize_with(slots.len(), || SlotMirror::Replace { picked: None, retry: false });
             HeapMirrorPool::get().run(heap, host, &slots, &mut results);
         } else {
@@ -13126,7 +13330,7 @@ impl State {
             return;
         }
         let mut rr_guard = self.arm_rr_resolve_guard();
-        self.flush_mdei(list);
+        self.flush_mdei_only(list);
         list.note_prior_indirect_hazard();
         self.invalidate_last_draw();
         if self.has_rect_indirect_cache {
@@ -13134,6 +13338,7 @@ impl State {
             list.bump_indirect_epoch();
         }
         let Some(p) = self.resolve_pipeline() else {
+            self.flush_pending_window_visibility(list);
             note_dropped();
             if crate::pipeline::is_skipped(self.pipeline as This) {
                 #[cfg(feature = "diagnostics")]
@@ -13159,9 +13364,13 @@ impl State {
             return;
         };
         if !p.compute {
+            self.flush_pending_window_visibility(list);
             note_dropped();
             once!("dispatch: dropped, with a graphics pipeline");
             return;
+        }
+        if !p.window_visibility_barrier {
+            self.flush_pending_window_visibility(list);
         }
         if !crate::rt::active() && self.sky_miss_left_out(p) {
             self.clear_miss_image(list, p);
@@ -13259,7 +13468,7 @@ impl State {
             crate::barriers::full(list);
         }
         if p.window_visibility_barrier {
-            order_window_visibility_cold(list);
+            self.mdei_run.window_vis_latch.arm(list.id());
         }
         if p.post_temporal_barrier {
             post_temporal_sync_cold(list, ser_dispatched);
@@ -19798,6 +20007,14 @@ impl State {
             ));
             return IndirectOutcome::Dropped;
         }
+        let is_window_vis = kind == DISPATCH && p.window_visibility_barrier;
+        if self
+            .mdei_run
+            .window_vis_latch
+            .should_flush_before(self.mdei_run.active && self.mdei_run.window_visibility_barrier, is_window_vis)
+        {
+            self.flush_mdei(list);
+        }
         if kind == DISPATCH && !crate::rt::active() && self.maybe_skip_sky_miss_cold(list, p) {
             return IndirectOutcome::Dropped;
         }
@@ -20033,7 +20250,6 @@ impl State {
                 || (crate::indirect::mdei_compute_enabled()
                     && !crate::native::is_candidate_enabled(p)
                     && !p.post_temporal_barrier
-                    && !p.window_visibility_barrier
                     && !p.rt_gather_primary_far
                     && !p.rt_gather_irradiance_far
                     && rr_guard.0.is_none()));
@@ -20281,7 +20497,7 @@ impl State {
             crate::barriers::full(list);
         }
         if kind == DISPATCH && p.window_visibility_barrier {
-            order_window_visibility_cold(list);
+            self.mdei_run.window_vis_latch.arm(list.id());
         }
         if kind == DISPATCH && p.post_temporal_barrier {
             post_temporal_sync_cold(list, false);
@@ -20447,6 +20663,7 @@ impl State {
         };
         let bind_idx = usize::from(is_compute);
         self.mdei_run.active = true;
+        self.mdei_run.window_visibility_barrier = is_compute && p.window_visibility_barrier;
         self.mdei_run.direct = false;
         self.mdei_run.inline_gather = hazard_after_prep;
         self.mdei_run.list_id = cur_list_id;
@@ -20705,7 +20922,11 @@ impl State {
                 }
             }
         }
-        self.flush_mdei(list);
+        if is_compute && p.window_visibility_barrier {
+            self.flush_mdei_only(list);
+        } else {
+            self.flush_mdei(list);
+        }
         None
     }
 
@@ -20813,7 +21034,7 @@ impl State {
 
     #[inline(always)]
     pub(crate) fn has_pending_mdei(&self) -> bool {
-        self.mdei_run.active
+        self.mdei_run.active || self.mdei_run.window_vis_latch.is_pending()
     }
 
     /// True if vertex & index buffers currently bound on `list` still match
@@ -21226,6 +21447,9 @@ impl State {
         let root_raw_cur = p.root.as_raw() as usize;
         let cur_list_id = list.id();
         let need_ibv = indexed && exec_kind == 1;
+        if self.mdei_run.window_vis_latch.is_pending() {
+            self.flush_mdei(list);
+        }
         if self.mdei_run.active {
             let base_ok = self.mdei_run.direct
                 && self.mdei_run.draws.len() < MDEI_MAX_BATCH
@@ -21334,6 +21558,7 @@ impl State {
         }
         self.mdei_run.clear_for_reuse();
         self.mdei_run.active = true;
+        self.mdei_run.window_visibility_barrier = false;
         self.mdei_run.direct = true;
         self.mdei_run.inline_gather = false;
         self.mdei_run.list_id = cur_list_id;
@@ -21376,14 +21601,55 @@ impl State {
 
     #[inline(always)]
     pub(crate) fn flush_mdei(&mut self, list: &HostList) {
-        if !self.mdei_run.active {
+        if !self.mdei_run.active && !self.mdei_run.window_vis_latch.is_pending() {
             return;
         }
         self.flush_mdei_cold(list);
     }
 
+    #[inline(always)]
+    fn flush_mdei_only(&mut self, list: &HostList) {
+        if !self.mdei_run.active {
+            return;
+        }
+        self.flush_mdei_only_cold(list);
+    }
+
+    #[inline(always)]
+    fn flush_pending_window_visibility(&mut self, list: &HostList) {
+        if !self.mdei_run.window_vis_latch.is_pending() {
+            return;
+        }
+        self.flush_pending_window_visibility_cold(list);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_pending_window_visibility_cold(&mut self, list: &HostList) {
+        if self.mdei_run.window_vis_latch.take_for_list(list.id()) {
+            order_window_visibility_cold(list);
+        }
+    }
+
+    #[inline(never)]
+    fn flush_mdei_cold(&mut self, list: &HostList) {
+        if self.mdei_run.active {
+            self.flush_mdei_only_cold(list);
+        }
+        if self.mdei_run.window_vis_latch.is_pending() {
+            self.flush_pending_window_visibility_cold(list);
+        }
+    }
+
     #[inline]
-    fn finish_mdei_flush(&mut self, list: &HostList, kind: u32, compute: bool, writes_uav: bool) {
+    fn finish_mdei_flush(
+        &mut self,
+        list: &HostList,
+        kind: u32,
+        compute: bool,
+        writes_uav: bool,
+        window_visibility_barrier: bool,
+    ) {
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
         if compute {
@@ -21396,11 +21662,15 @@ impl State {
             self.clear_rect_indirect_cache();
         }
         self.mdei_run.clear_for_reuse();
+        if window_visibility_barrier {
+            self.mdei_run.window_vis_latch.arm(list.id());
+        }
     }
 
     #[inline(never)]
-    fn flush_mdei_cold(&mut self, list: &HostList) {
+    fn flush_mdei_only_cold(&mut self, list: &HostList) {
         self.mdei_run.active = false;
+        let window_visibility_barrier = self.mdei_run.window_visibility_barrier;
         let n = self.mdei_run.draws.len();
         if n == 0 {
             self.mdei_run.clear_for_reuse();
@@ -21463,7 +21733,7 @@ impl State {
                     }
                 }
             }
-            self.finish_mdei_flush(list, kind, compute, writes_uav);
+            self.finish_mdei_flush(list, kind, compute, writes_uav, window_visibility_barrier);
             return;
         }
 
@@ -21479,7 +21749,7 @@ impl State {
             crate::indirect::mdei_min_run()
         };
         if n >= min_run && self.try_emit_mdei_batch(list, kind, compute, direct) {
-            self.finish_mdei_flush(list, kind, compute, writes_uav);
+            self.finish_mdei_flush(list, kind, compute, writes_uav, window_visibility_barrier);
             return;
         }
 
@@ -21651,7 +21921,7 @@ impl State {
             }
         }
         self.invalidate_last_draw();
-        self.finish_mdei_flush(list, kind, compute, writes_uav);
+        self.finish_mdei_flush(list, kind, compute, writes_uav, window_visibility_barrier);
     }
 
     /// Attempts to compact `self.mdei_run.draws` (`n >= min_run`) into ONE
@@ -24016,6 +24286,52 @@ mod retained_capacity_tests {
     }
 
     #[test]
+    fn mdei_window_visibility_latch_coalesces_consecutive_and_flushes_before_consumers() {
+        let mut state = State::default();
+        assert!(!state.has_pending_mdei());
+
+        // 1. Consecutive `a1f6cdf8` dispatches on list 42 stay armed without flushing between them.
+        state.mdei_run.window_vis_latch.arm(42);
+        assert!(state.has_pending_mdei());
+        assert!(!state.mdei_run.window_vis_latch.should_flush_before(false, true));
+        // Second consecutive matching dispatch re-arms cleanly (still no barrier).
+        state.mdei_run.window_vis_latch.arm(42);
+        assert!(state.has_pending_mdei());
+
+        // 2. Non-matching dispatch / draw / indirect consumer (`is_window_vis == false`) MUST flush.
+        assert!(state.mdei_run.window_vis_latch.should_flush_before(false, false));
+        assert!(state.mdei_run.window_vis_latch.take_for_list(42));
+        assert!(!state.has_pending_mdei());
+        // Consumed once: subsequent take returns false.
+        assert!(!state.mdei_run.window_vis_latch.take_for_list(42));
+
+        // 3. Active `window_visibility_barrier` MDEI compute batch must also trigger flush
+        //    before any non-`a1f6cdf8` indirect consumer, even before the latch itself is armed.
+        assert!(!state.mdei_run.window_vis_latch.should_flush_before(true, true));
+        assert!(state.mdei_run.window_vis_latch.should_flush_before(true, false));
+
+        // 4. `clear_for_reuse()` (when splitting MDEI batches across a table change) preserves
+        //    an armed `window_vis_latch` while clearing the run's per-batch flag.
+        state.mdei_run.active = true;
+        state.mdei_run.window_visibility_barrier = true;
+        state.mdei_run.window_vis_latch.arm(77);
+        state.mdei_run.clear_for_reuse();
+        assert!(!state.mdei_run.active);
+        assert!(!state.mdei_run.window_visibility_barrier);
+        assert!(state.has_pending_mdei());
+
+        // 5. Mismatched list ID clears without firing on the wrong list.
+        assert!(!state.mdei_run.window_vis_latch.take_for_list(99));
+        assert!(!state.has_pending_mdei());
+
+        // 6. `State::clear()` resets the latch cleanly.
+        state.mdei_run.window_vis_latch.arm(101);
+        assert!(state.has_pending_mdei());
+        state.clear();
+        assert!(!state.has_pending_mdei());
+    }
+
+    #[test]
     fn diff_and_update_inline_const_matches_constant_diff_span() {
         for len in 0..=SENT_WORDS_INLINE {
             let mut base = [0u32; SENT_WORDS_INLINE];
@@ -25409,6 +25725,80 @@ mod stale_taken_slot_tests {
         slots.clear();
         picks.name_changed(&mut slots, Changes { ranges: vec![adjacent], taken: vec![adjacent] });
         assert!(slots.is_empty());
+    }
+
+    #[test]
+    fn heap_mirror_dispatch_plan_scales_workers_and_chunks() {
+        use super::{HEAP_PASS_PAR_MIN_SLOTS, heap_mirror_dispatch_plan};
+        assert_eq!(HEAP_PASS_PAR_MIN_SLOTS, 64);
+        assert_eq!(heap_mirror_dispatch_plan(0, 7), (0, 128));
+        assert_eq!(heap_mirror_dispatch_plan(63, 7), (0, 128));
+        assert_eq!(heap_mirror_dispatch_plan(477, 0), (0, 128));
+        // 64..255 scales total workers to slots / 32 so small batches don't wake all helpers.
+        assert_eq!(heap_mirror_dispatch_plan(64, 7), (1, 16));
+        assert_eq!(heap_mirror_dispatch_plan(96, 7), (2, 16));
+        assert_eq!(heap_mirror_dispatch_plan(128, 7), (3, 16));
+        // 256+ fans out across all 7 helpers (8 threads total) with dynamic chunks.
+        assert_eq!(heap_mirror_dispatch_plan(256, 7), (7, 16));
+        assert_eq!(heap_mirror_dispatch_plan(477, 7), (7, 16));
+        assert_eq!(heap_mirror_dispatch_plan(772, 7), (7, 24));
+        assert_eq!(heap_mirror_dispatch_plan(1940, 7), (7, 60));
+        assert_eq!(heap_mirror_dispatch_plan(8192, 7), (7, 128));
+    }
+
+    #[test]
+    fn heap_mirror_bucketed_by_window_and_watch_dedup() {
+        use crate::descriptor::stage::Changes;
+        let mut picks = Picks::default();
+        // Multiple slots sharing one 1 MiB loose window bucket + swap_remove stability.
+        picks.replace(10, Some(Picked { copy: None, watch: (0x10_0100, 0x10_0200), window: true, entry: None }));
+        picks.replace(11, Some(Picked { copy: None, watch: (0x10_0400, 0x10_0500), window: true, entry: None }));
+        picks.replace(12, Some(Picked { copy: None, watch: (0x10_0800, 0x10_0900), window: true, entry: None }));
+        assert_eq!(picks.by_window.len(), 1);
+        // Remove middle slot -> swap_remove moves slot 12 into pos 1; removing slot 12 next must succeed cleanly.
+        picks.replace(11, None);
+        picks.replace(12, Some(Picked { copy: None, watch: (0x50_0100, 0x50_0200), window: true, entry: None }));
+        assert_eq!(picks.by_window.len(), 2);
+        let mut out = Vec::new();
+        picks.name_changed(
+            &mut out,
+            Changes { ranges: vec![], taken: vec![(0x10_0000, 0x10_0010)] },
+        );
+        assert_eq!(out, [10]);
+        out.clear();
+        picks.name_changed(
+            &mut out,
+            Changes { ranges: vec![], taken: vec![(0x50_0000, 0x50_0010)] },
+        );
+        assert_eq!(out, [12]);
+        picks.replace(10, None);
+        picks.replace(12, None);
+        assert!(picks.by_window.is_empty());
+
+        // Cross-bucket watch dedup across both `spanned_buckets <= len` and `>` branches.
+        let boundary = super::SMALL_WATCH_MAX;
+        picks.replace(
+            20,
+            Some(Picked { copy: None, watch: (boundary - 0x2000, boundary + 0x2000), window: false, entry: None }),
+        );
+        // Spanning both buckets via one range (hits `else` branch since 16 spanned > 2 buckets):
+        out.clear();
+        picks.extend_matching_watches(&[(boundary - 0x1000, boundary + 16 * super::SMALL_WATCH_MAX)], &mut out);
+        assert_eq!(out, [20]);
+        // Two disjoint changes, one in each bucket, both overlapping slot 20 -> still emitted once!
+        out.clear();
+        picks.extend_matching_watches(
+            &[(boundary - 0x1000, boundary - 0x0800), (boundary + 0x0800, boundary + 0x1000)],
+            &mut out,
+        );
+        assert_eq!(out, [20]);
+        // Change before watch in bucket 0 + overlapping change in bucket 1 -> emitted once from bucket 1!
+        out.clear();
+        picks.extend_matching_watches(
+            &[(boundary - 0x4000, boundary - 0x3000), (boundary + 0x0800, boundary + 0x1000)],
+            &mut out,
+        );
+        assert_eq!(out, [20]);
     }
 }
 
