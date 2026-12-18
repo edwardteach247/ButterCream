@@ -84,6 +84,10 @@ pub(crate) struct Copied<T = ID3D12Resource> {
 /// not presented yet, in submission order.
 static HUD_PENDING: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
+/// Whether `HUD_SUBMITTED` may hold an entry: lets `presented` skip locks and
+/// clock reads while frame generation is off, while still draining any copies
+/// left behind when it turns off (`56-mothercore 741cd28`).
+static HUD_SUBMITTED_ANY: AtomicBool = AtomicBool::new(false);
 static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 /// The textures the copies go to in turn (a present reads one while later
@@ -278,6 +282,9 @@ pub(crate) fn submitted(id: u64) {
     let mut pending = lock(&HUD_PENDING);
     let mut submitted = lock(&HUD_SUBMITTED);
     submit_copy(&mut pending, &mut submitted, id);
+    if !submitted.is_empty() {
+        HUD_SUBMITTED_ANY.store(true, Ordering::Release);
+    }
 }
 
 /// Move a recorded copy to the end of the bounded submission queue (`02-larpcity #103`).
@@ -300,9 +307,16 @@ pub(crate) fn discard_submitted_for_target<T>(submitted: &mut Vec<Copied<T>>, ta
 /// without registering the target as shown or consuming pending recordings (`02-larpcity #103`).
 #[allow(dead_code)]
 pub(crate) fn discard_skipped_present(shown: &ID3D12Resource) {
+    if !HUD_SUBMITTED_ANY.load(Ordering::Acquire) {
+        return;
+    }
     let discarded = {
         let mut submitted = lock(&HUD_SUBMITTED);
-        discard_submitted_for_target(&mut submitted, shown.as_raw() as usize)
+        let out = discard_submitted_for_target(&mut submitted, shown.as_raw() as usize);
+        if submitted.is_empty() {
+            HUD_SUBMITTED_ANY.store(false, Ordering::Release);
+        }
+        out
     };
     drop(discarded);
 }
@@ -326,11 +340,32 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
     }
-    let (first, duplicates) = take_presented_copy(&mut lock(&HUD_SUBMITTED), shown_addr);
+    if !wanted() {
+        // Frame generation is off: skip mutexes and clock reads on the fast path,
+        // draining any copies queued right before it turned off so textures drop promptly.
+        if HUD_SUBMITTED_ANY.load(Ordering::Acquire) {
+            let drained = {
+                let mut submitted = lock(&HUD_SUBMITTED);
+                let out = std::mem::take(&mut *submitted);
+                HUD_SUBMITTED_ANY.store(false, Ordering::Release);
+                out
+            };
+            drop(drained);
+        }
+        return None;
+    }
+    let (first, duplicates) = {
+        let mut submitted = lock(&HUD_SUBMITTED);
+        let taken = take_presented_copy(&mut submitted, shown_addr);
+        if submitted.is_empty() {
+            HUD_SUBMITTED_ANY.store(false, Ordering::Release);
+        }
+        taken
+    };
     drop(duplicates);
     if first.is_some() {
         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
-    } else if wanted() {
+    } else {
         HUD_COUNTS[HUD_MISSING].fetch_add(1, Ordering::Relaxed);
     }
     // Every ten seconds: where the copies stand.
@@ -378,5 +413,11 @@ mod tests {
         assert_eq!(ids(&discard_submitted_for_target(&mut submitted, 0)), [3, 6, 9]);
         assert_eq!(ids(&submitted), [5, 8]);
         assert_eq!(take_presented_copy(&mut submitted, 0).0, None);
+    }
+
+    #[test]
+    fn submitted_zero_and_flag_reset_stay_consistent() {
+        submitted(0);
+        assert_eq!(HUD_SUBMITTED_ANY.load(Ordering::Acquire), !lock(&HUD_SUBMITTED).is_empty());
     }
 }

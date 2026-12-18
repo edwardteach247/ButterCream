@@ -9,7 +9,7 @@ mod small;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,9 @@ const WARM_MS: f64 = 2000.0;
 /// The shortest while a rate is figured over.
 const MIN_RATE_MS: f64 = 100.0;
 
+/// Bounded snapshot queue so bursts drop smoothly without growing unboundedly (`51-larp-battlemage b1db1aa`).
+const WORKER_QUEUE_CAP: usize = 2;
+
 /// The output's size the panel was last asked for, as `width << 32 | height` (0: not yet).
 static OUTPUT: AtomicU64 = AtomicU64::new(0);
 
@@ -38,7 +41,17 @@ struct Recorder {
     last_paint: f64,
     /// When the last frame was noted.
     last_frame: Option<Instant>,
-    to_paint: Sender<Snapshot>,
+    /// Loading-state epoch and post-load 2 s warmup deadline (`W11E+-1`).
+    loading_epoch: u32,
+    warmup_until: Option<Instant>,
+    to_paint: Option<SyncSender<Snapshot>>,
+}
+
+fn try_submit_to(sender: &SyncSender<Snapshot>, frame: Snapshot) -> bool {
+    match sender.try_send(frame) {
+        Ok(()) | Err(TrySendError::Full(_)) => true,
+        Err(TrySendError::Disconnected(_)) => false,
+    }
 }
 
 static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
@@ -57,17 +70,31 @@ pub(super) fn frame(presents: u64) {
         counts: (presents, 0.0, 0),
         last_paint: -1e9,
         last_frame: None,
+        loading_epoch: super::perf::loading_epoch(),
+        warmup_until: None,
         to_paint: painter(),
     });
     let at = Instant::now();
+    let loading = super::perf::is_loading();
+    let epoch = super::perf::loading_epoch();
+    if loading || epoch != r.loading_epoch {
+        r.minute.clear();
+        r.last_frame = None;
+        r.loading_epoch = epoch;
+        r.warmup_until = if loading { None } else { Some(at + Duration::from_secs(2)) };
+    }
     let now = at.duration_since(r.start).as_secs_f64() * 1000.0;
     // (The time since the last frame: none at the first.)
-    let ms = r
-        .last_frame
-        .replace(at)
-        .map_or(0.0, |last| at.duration_since(last).as_secs_f32() * 1000.0);
+    let ms = if loading {
+        0.0
+    } else {
+        r.last_frame
+            .replace(at)
+            .map_or(0.0, |last| at.duration_since(last).as_secs_f32() * 1000.0)
+    };
     r.counts.2 += 1;
-    if ms > 0.0 && now >= WARM_MS {
+    let warmed = !loading && now >= WARM_MS && r.warmup_until.is_none_or(|until| at >= until);
+    if ms > 0.0 && warmed {
         r.minute.push_back((now, ms));
         while r.minute.front().is_some_and(|f| now - f.0 > MINUTE_MS) {
             r.minute.pop_front();
@@ -79,7 +106,15 @@ pub(super) fn frame(presents: u64) {
     }
     r.last_paint = now;
     let snapshot = r.snapshot(now, presents);
-    let _ = r.to_paint.send(snapshot);
+    if r.to_paint.is_none() {
+        r.to_paint = painter();
+    }
+    if let Some(sender) = r.to_paint.as_ref()
+        && !try_submit_to(sender, snapshot)
+    {
+        // Worker exited unexpectedly; respawn cleanly on the next paint tick.
+        r.to_paint = None;
+    }
 }
 
 /// F9 or the menu changed the panel's size to `size`: the record goes with the panel.
@@ -139,15 +174,27 @@ fn output() -> (u32, u32) {
 type Strip = Arc<(u32, u32, Vec<[u8; 4]>)>;
 
 /// Starts the painting thread; it ends when the recorder (the sender) goes.
-fn painter() -> Sender<Snapshot> {
-    let (to, from) = std::sync::mpsc::channel::<Snapshot>();
-    let _ = std::thread::Builder::new()
+fn painter() -> Option<SyncSender<Snapshot>> {
+    let (to, from) = std::sync::mpsc::sync_channel::<Snapshot>(WORKER_QUEUE_CAP);
+    std::thread::Builder::new()
         .name("larp-perf-panel".into())
-        .spawn(move || paint_loop(from));
-    to
+        .spawn(move || paint_loop(from))
+        .ok()
+        .map(|_| to)
 }
 
 fn paint_loop(from: Receiver<Snapshot>) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        // SAFETY: lower our own HUD worker thread priority so GDI rasterization
+        // does not preempt render or recording threads.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
     while let Ok(mut s) = from.recv() {
         // Only the newest.
         while let Ok(newer) = from.try_recv() {
@@ -228,15 +275,43 @@ mod tests {
 
     /// A recorder with `frames` counted frames in its last minute, as 10 ms ones.
     fn recorder_with(frames: usize) -> Recorder {
-        let (to_paint, _) = std::sync::mpsc::channel();
+        let (to_paint, _) = std::sync::mpsc::sync_channel(WORKER_QUEUE_CAP);
         Recorder {
             start: Instant::now(),
             minute: (0..frames).map(|i| (i as f64, 10.0)).collect(),
             counts: (0, 0.0, 0),
             last_paint: -1e9,
             last_frame: None,
-            to_paint,
+            loading_epoch: 0,
+            warmup_until: None,
+            to_paint: Some(to_paint),
         }
+    }
+
+    #[test]
+    fn bounded_worker_queue_collapses_burst_without_blocking_or_respawn() {
+        let (to, from) = std::sync::mpsc::sync_channel::<Snapshot>(WORKER_QUEUE_CAP);
+        let mk = |fps| Snapshot {
+            fps,
+            frame_ms: 16.0,
+            low1_fps: 50.0,
+            generation: (1, false),
+            screen_fps: fps,
+            counted: true,
+            gpu_edge_c: None,
+            gpu_hotspot_c: None,
+            height: 1080,
+        };
+        for i in 0..16 {
+            assert!(try_submit_to(&to, mk(60.0 + i as f64)), "full queue must not request respawn");
+        }
+        let mut received = 0usize;
+        while from.try_recv().is_ok() {
+            received += 1;
+        }
+        assert!(received <= WORKER_QUEUE_CAP);
+        drop(from);
+        assert!(!try_submit_to(&to, mk(60.0)), "disconnected receiver must request respawn");
     }
 
     /// The 1 % low is shown from 100 frames and includes the whole slow tail.

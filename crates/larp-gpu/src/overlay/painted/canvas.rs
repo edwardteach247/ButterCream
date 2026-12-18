@@ -191,32 +191,76 @@ thread_local! {
     static GDI: RefCell<Option<Gdi>> = const { RefCell::new(None) };
 }
 
+const MAX_CACHE_ENTRIES: usize = 2000;
+
+/// Evicts the oldest half of a tick-stamped cache when full (`51-larp-battlemage b1db1aa`).
+fn evict_oldest_half<K: Eq + std::hash::Hash + Clone, V>(
+    cache: &mut std::collections::HashMap<K, (u64, V)>,
+    max_entries: usize,
+) {
+    let keep = max_entries / 2;
+    if cache.len() <= keep {
+        return;
+    }
+    let mut stamps: Vec<u64> = cache.values().map(|(tick, _)| *tick).collect();
+    let drop_count = stamps.len() - keep;
+    let (_, &mut cutoff, _) = stamps.select_nth_unstable(drop_count);
+    cache.retain(|_, (tick, _)| *tick >= cutoff);
+    if cache.len() > keep {
+        let extra = cache.len() - keep;
+        let tied: Vec<K> = cache
+            .iter()
+            .filter_map(|(k, (tick, _))| (*tick == cutoff).then(|| k.clone()))
+            .take(extra)
+            .collect();
+        for k in tied {
+            cache.remove(&k);
+        }
+    }
+}
+
 /// A memory device context with a 32-bit picture to draw text into, and the fonts made so far.
 struct Gdi {
     dc: windows_sys::Win32::Graphics::Gdi::HDC,
     bits: *mut u8,
     bitmap: windows_sys::Win32::Graphics::Gdi::HBITMAP,
+    orig_bitmap: windows_sys::Win32::Graphics::Gdi::HGDIOBJ,
+    orig_font: windows_sys::Win32::Graphics::Gdi::HGDIOBJ,
     bw: u32,
     bh: u32,
     fonts: Vec<((Face, u32, i32), windows_sys::Win32::Graphics::Gdi::HFONT)>,
     /// The face of the texts now, and which of the narrow ones Windows has (each asked once).
     face: Face,
     found: std::collections::HashMap<Face, bool>,
-    /// Texts drawn before (labels repeat every picture; numbers often do).
-    cache: std::collections::HashMap<(Face, u32, i32, String), std::rc::Rc<(u32, u32, Vec<u8>)>>,
+    cache_clock: u64,
+    /// Bounded cache of `(last_used_tick, mask)` (capped at [`MAX_CACHE_ENTRIES`]).
+    cache: std::collections::HashMap<(Face, u32, i32, String), (u64, std::rc::Rc<(u32, u32, Vec<u8>)>)>,
 }
 
 impl Drop for Gdi {
-    /// The painting thread ends with its panel: what it made is given back.
+    /// Deselects our bitmap and font before deleting GDI objects, then deletes the DC last.
     fn drop(&mut self) {
-        use windows_sys::Win32::Graphics::Gdi::{DeleteDC, DeleteObject};
-        // SAFETY: our DC, deleted first so that nothing of ours is selected into a live one,
-        // then the bitmap and the fonts we made; none is used after.
+        use windows_sys::Win32::Graphics::Gdi::{DeleteDC, DeleteObject, SelectObject};
+        // SAFETY: stock objects are restored prior to deleting our GDI bitmap/fonts and memory DC.
         unsafe {
-            DeleteDC(self.dc);
-            DeleteObject(self.bitmap);
+            if !self.dc.is_null() {
+                if !self.orig_bitmap.is_null() {
+                    SelectObject(self.dc, self.orig_bitmap);
+                }
+                if !self.orig_font.is_null() {
+                    SelectObject(self.dc, self.orig_font);
+                }
+            }
+            if !self.bitmap.is_null() {
+                DeleteObject(self.bitmap);
+            }
             for &(_, font) in &self.fonts {
-                DeleteObject(font);
+                if !font.is_null() {
+                    DeleteObject(font);
+                }
+            }
+            if !self.dc.is_null() {
+                DeleteDC(self.dc);
             }
         }
     }
@@ -238,18 +282,25 @@ impl Gdi {
             bi.bmiHeader.biCompression = BI_RGB;
             let mut bits = std::ptr::null_mut();
             let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-            SelectObject(dc, bmp);
+            let orig_bitmap = if !dc.is_null() && !bmp.is_null() {
+                SelectObject(dc, bmp)
+            } else {
+                std::ptr::null_mut()
+            };
             SetBkMode(dc, TRANSPARENT as i32);
             SetTextColor(dc, 0x00FF_FFFF);
             Gdi {
                 dc,
                 bits: bits.cast(),
                 bitmap: bmp,
+                orig_bitmap,
+                orig_font: std::ptr::null_mut(),
                 bw,
                 bh,
                 fonts: Vec::new(),
                 face: Face::Plain,
                 found: std::collections::HashMap::new(),
+                cache_clock: 0,
                 cache: std::collections::HashMap::new(),
             }
         }
@@ -303,8 +354,14 @@ impl Gdi {
                 f
             }
         };
-        // SAFETY: our DC and a font of ours.
-        unsafe { SelectObject(self.dc, font) };
+        if self.dc.is_null() || font.is_null() {
+            return;
+        }
+        // SAFETY: our DC and font; preserve the initial stock font for `Drop`.
+        let prev = unsafe { SelectObject(self.dc, font) };
+        if self.orig_font.is_null() {
+            self.orig_font = prev;
+        }
     }
 
     /// How many times as large a text of `size` is drawn before it is brought down: GDI fits
@@ -356,14 +413,17 @@ impl Gdi {
             weight,
             text.to_owned(),
         );
-        if let Some(found) = self.cache.get(&key) {
+        self.cache_clock = self.cache_clock.wrapping_add(1);
+        let tick = self.cache_clock;
+        if let Some((used_at, found)) = self.cache.get_mut(&key) {
+            *used_at = tick;
             return Some(found.clone());
         }
-        if self.cache.len() > 2000 {
-            self.cache.clear();
+        if self.cache.len() >= MAX_CACHE_ENTRIES {
+            evict_oldest_half(&mut self.cache, MAX_CACHE_ENTRIES);
         }
         let made = std::rc::Rc::new(self.draw(size, weight, text)?);
-        self.cache.insert(key, made.clone());
+        self.cache.insert(key, (tick, made.clone()));
         Some(made)
     }
 
@@ -423,5 +483,25 @@ impl Gdi {
                 .collect();
             Some((w, h, mask))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glyph_cache_half_aging_evicts_oldest_half_and_retains_recent() {
+        let mut cache = std::collections::HashMap::new();
+        for i in 0..MAX_CACHE_ENTRIES {
+            cache.insert(i, (i as u64 + 1, i));
+        }
+        // Refresh the oldest entry so it survives eviction.
+        cache.get_mut(&0).unwrap().0 = MAX_CACHE_ENTRIES as u64 + 10;
+        evict_oldest_half(&mut cache, MAX_CACHE_ENTRIES);
+        assert_eq!(cache.len(), MAX_CACHE_ENTRIES / 2);
+        assert!(cache.contains_key(&0), "refreshed entry must survive");
+        assert!(!cache.contains_key(&1), "oldest untouched entry must be evicted");
+        assert!(cache.contains_key(&(MAX_CACHE_ENTRIES - 1)), "newest entry must survive");
     }
 }
