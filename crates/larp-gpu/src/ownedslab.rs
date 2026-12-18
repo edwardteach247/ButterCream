@@ -352,7 +352,9 @@ fn place_in(
         {
             let gone = slabs.now.take().map(|n| n.heap);
             drop(slabs);
-            drop(gone);
+            if let Some(h) = gone {
+                crate::host::reap_now(0, h);
+            }
             return None;
         }
     }
@@ -373,14 +375,16 @@ fn place_in(
         };
         let res = (n.heap.clone(), at, placed);
         drop(slabs);
-        drop(new_heap);
+        crate::host::reap_now(0, new_heap);
         return Some(res);
     }
     let gone = slabs.now.take().map(|n| n.heap);
     let Some((at, end)) = fit_in(0, bytes, heap_sz) else {
         drop(slabs);
-        drop(gone);
-        drop(new_heap);
+        if let Some(h) = gone {
+            crate::host::reap_now(0, h);
+        }
+        crate::host::reap_now(0, new_heap);
         return None;
     };
     counts.reserved.fetch_add(heap_sz, Relaxed);
@@ -398,7 +402,9 @@ fn place_in(
         book,
     });
     drop(slabs);
-    drop(gone);
+    if let Some(h) = gone {
+        crate::host::reap_now(0, h);
+    }
     Some((new_heap, at, placed))
 }
 
@@ -520,9 +526,32 @@ struct ReuseSlabs<H> {
     pools: Mutex<[Vec<ReuseHeap<H>>; 2]>,
     counts: &'static Counts,
     over_budget: fn() -> bool,
+    reap_one: fn(ReuseHeap<H>),
+    reap_many: fn(Vec<ReuseHeap<H>>),
+    reap_raw: fn(H),
 }
 
-static REUSE_SLABS: ReuseSlabs<ID3D12Heap> = ReuseSlabs::new(&COUNTS, tight_over_budget);
+fn reap_reuse_heap(heap: ReuseHeap<ID3D12Heap>) {
+    crate::host::reap_now(0, heap);
+}
+
+fn reap_reuse_heaps(heaps: Vec<ReuseHeap<ID3D12Heap>>) {
+    if !heaps.is_empty() {
+        crate::host::reap_now(0, heaps);
+    }
+}
+
+fn reap_raw_heap(heap: ID3D12Heap) {
+    crate::host::reap_now(0, heap);
+}
+
+static REUSE_SLABS: ReuseSlabs<ID3D12Heap> = ReuseSlabs::new_with_reap(
+    &COUNTS,
+    tight_over_budget,
+    reap_reuse_heap,
+    reap_reuse_heaps,
+    reap_raw_heap,
+);
 
 fn over_budget() -> bool {
     crate::cardmem::figures().is_some_and(|f| f.over_budget())
@@ -543,8 +572,26 @@ fn growth_allowed(explicit: bool, cap: u64, may_grow: impl FnOnce(u64) -> bool) 
 }
 
 impl<H> ReuseSlabs<H> {
+    #[cfg(test)]
     const fn new(counts: &'static Counts, over_budget: fn() -> bool) -> Self {
-        Self { pools: Mutex::new([Vec::new(), Vec::new()]), counts, over_budget }
+        Self::new_with_reap(counts, over_budget, drop, drop, drop)
+    }
+
+    const fn new_with_reap(
+        counts: &'static Counts,
+        over_budget: fn() -> bool,
+        reap_one: fn(ReuseHeap<H>),
+        reap_many: fn(Vec<ReuseHeap<H>>),
+        reap_raw: fn(H),
+    ) -> Self {
+        Self {
+            pools: Mutex::new([Vec::new(), Vec::new()]),
+            counts,
+            over_budget,
+            reap_one,
+            reap_many,
+            reap_raw,
+        }
     }
 
     fn sweep(&self, idle: impl Fn(u64) -> bool) {
@@ -554,7 +601,9 @@ impl<H> ReuseSlabs<H> {
             gone.extend(pool.extract_if(.., |h| h.empty_since.is_some_and(&idle)));
         }
         drop(pools);
-        drop(gone);
+        if !gone.is_empty() {
+            (self.reap_many)(gone);
+        }
     }
 }
 
@@ -600,7 +649,7 @@ impl<H: Clone> ReuseSlabs<H> {
         let heaps = &mut pools[pool as usize];
         if let Some(hit) = place(heaps) {
             drop(pools);
-            drop(heap);
+            (self.reap_raw)(heap);
             return Some(hit);
         }
         counts.kept.fetch_add(capacity, Relaxed);
@@ -646,7 +695,9 @@ impl<H> Drop for Slot<H> {
         let other = heaps.iter().position(|h| h.id != self.heap_id && h.live_bytes == 0);
         let gone = other.is_some().then(|| heaps.swap_remove(index));
         drop(pools);
-        drop(gone);
+        if let Some(h) = gone {
+            (self.slabs.reap_one)(h);
+        }
         if !(self.slabs.over_budget)() {
             return;
         }
@@ -656,7 +707,9 @@ impl<H> Drop for Slot<H> {
         let heaps = &mut pools[self.pool as usize];
         let spare = heaps.iter().position(|h| h.live_bytes == 0).map(|i| heaps.swap_remove(i));
         drop(pools);
-        drop(spare);
+        if let Some(h) = spare {
+            (self.slabs.reap_one)(h);
+        }
     }
 }
 
@@ -739,11 +792,25 @@ pub(crate) fn zero_source() -> Option<&'static ID3D12Resource> {
         .as_ref()
 }
 
+thread_local! {
+    /// Per-thread count of reused copy-slab zero-fills queued via [`queue_zero`].
+    /// Allows `Host::submit` to distinguish a late submit-thread allocation
+    /// (which must flush before `ExecuteCommandLists`) from background
+    /// recording threads allocating slots for future submissions.
+    static ZEROS_QUEUED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+pub(crate) fn zeros_queued_on_thread() -> u64 {
+    ZEROS_QUEUED_HERE.with(|c| c.get())
+}
+
 fn queue_zero<T: Clone>(pending: &Mutex<Vec<(T, u64)>>, waiting: &AtomicBool, needs_zero: bool, dst: &T, size: u64) {
     if needs_zero {
         let mut queue = pending.lock().unwrap_or_else(|e| e.into_inner());
         queue.push((dst.clone(), size));
         waiting.store(true, Release);
+        ZEROS_QUEUED_HERE.with(|c| c.set(c.get().wrapping_add(1)));
     }
 }
 
@@ -797,13 +864,15 @@ pub(crate) fn log_mode() {
     budget_gate_enabled();
 }
 
-fn trim_idle<H>(slabs: &Mutex<Slabs<H>>, idle: impl Fn(u64) -> bool) {
+fn trim_idle<H: Send + 'static>(slabs: &Mutex<Slabs<H>>, idle: impl Fn(u64) -> bool) {
     let Ok(mut locked) = slabs.try_lock() else { return };
     let gone = locked
         .now
         .take_if(|n| Arc::strong_count(&n.book) == 1 && idle(n.last_used));
     drop(locked);
-    drop(gone);
+    if let Some(h) = gone {
+        crate::host::reap_now(0, h);
+    }
 }
 
 /// Called by the once-per-second host sweep and `cardmem::trim_spill_caches()`.
@@ -1206,5 +1275,83 @@ mod tests {
         assert_eq!(tight_slabs.counts.reserved.load(Relaxed), 0);
         // Safety latch stays off until `host.rs` calls `mark_zero_flush_wired()`.
         assert!(!reuse_enabled());
+    }
+
+    #[test]
+    fn reuse_slabs_routes_evicted_and_losing_heaps_through_reap_callbacks_off_lock() {
+        static REAP_ONE_CALLS: AtomicU64 = AtomicU64::new(0);
+        static REAP_MANY_CALLS: AtomicU64 = AtomicU64::new(0);
+        static REAP_RAW_CALLS: AtomicU64 = AtomicU64::new(0);
+
+        fn on_one(h: ReuseHeap<u64>) {
+            REAP_ONE_CALLS.fetch_add(1, Relaxed);
+            drop(h);
+        }
+        fn on_many(hs: Vec<ReuseHeap<u64>>) {
+            REAP_MANY_CALLS.fetch_add(hs.len() as u64, Relaxed);
+            drop(hs);
+        }
+        fn on_raw(h: u64) {
+            REAP_RAW_CALLS.fetch_add(1, Relaxed);
+            let _ = h;
+        }
+
+        REAP_ONE_CALLS.store(0, Relaxed);
+        REAP_MANY_CALLS.store(0, Relaxed);
+        REAP_RAW_CALLS.store(0, Relaxed);
+        let slabs: &'static ReuseSlabs<u64> = Box::leak(Box::new(ReuseSlabs::new_with_reap(
+            counts(),
+            || false,
+            on_one,
+            on_many,
+            on_raw,
+        )));
+        let cap = 4 * ALIGN;
+        let a = slabs.allocate(PoolKind::Owned, 3 * ALIGN, cap, true, |_| true, |_| Some(1)).unwrap();
+        let b = slabs.allocate(PoolKind::Owned, 3 * ALIGN, cap, true, |_| true, |_| Some(2)).unwrap();
+        assert_ne!(a.heap_id, b.heap_id);
+        drop(a);
+        assert_eq!(REAP_ONE_CALLS.load(Relaxed), 0);
+        drop(b);
+        assert_eq!(REAP_ONE_CALLS.load(Relaxed), 1);
+        slabs.sweep(|_| true);
+        assert_eq!(REAP_MANY_CALLS.load(Relaxed), 1);
+
+        // Losing creator race hands its redundant heap to `reap_raw`.
+        let mut peer = None;
+        let hit = slabs
+            .allocate(PoolKind::Owned, ALIGN, cap, true, |_| true, |_| {
+                peer = slabs.allocate(PoolKind::Owned, ALIGN, cap, true, |_| true, |_| Some(3));
+                Some(4)
+            })
+            .unwrap();
+        assert_eq!(REAP_RAW_CALLS.load(Relaxed), 1);
+        drop((hit, peer));
+        slabs.sweep(|_| true);
+        assert_eq!(REAP_MANY_CALLS.load(Relaxed), 2);
+    }
+
+    #[test]
+    fn zeros_queued_on_thread_tracks_only_reused_slots_on_current_thread() {
+        let pending = Mutex::new(Vec::<(u64, u64)>::new());
+        let waiting = AtomicBool::new(false);
+        let before = zeros_queued_on_thread();
+        queue_zero(&pending, &waiting, false, &0, ALIGN);
+        assert_eq!(zeros_queued_on_thread(), before);
+        queue_zero(&pending, &waiting, true, &ALIGN, ALIGN);
+        assert_eq!(zeros_queued_on_thread(), before + 1);
+        // Background thread queueing does not move this thread's counter.
+        let bg_before = std::thread::spawn(move || {
+            let pending_bg = Mutex::new(Vec::<(u64, u64)>::new());
+            let waiting_bg = AtomicBool::new(false);
+            let b0 = zeros_queued_on_thread();
+            queue_zero(&pending_bg, &waiting_bg, true, &0, ALIGN);
+            assert_eq!(zeros_queued_on_thread(), b0 + 1);
+            b0
+        })
+        .join()
+        .unwrap();
+        assert_eq!(bg_before, 0);
+        assert_eq!(zeros_queued_on_thread(), before + 1);
     }
 }
