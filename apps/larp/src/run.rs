@@ -489,6 +489,7 @@ pub fn run(
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };
+    larp_hle::mousehook::set_turn_callback(crate::hooks::note_mouse_camera_turn_u32);
     // Wire frontend/pause probe into stream pager for bounded pause-menu / map-tile loan (`38-neon-tequila 1fcbf04`).
     larp_hle::pager::set_paused_probe(larp_hle::mousehook::is_paused_or_frontend);
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
@@ -978,6 +979,7 @@ pub fn menu_choices(
     {
         if let Some(info) = crate::nvprofile::startup_heap(own_exe) {
             larp_hle::settings::shader_heap_is(Some(info.mb));
+            larp_hle::set_nv_shader_heap_mb(info.mb);
             let target = match &info.target {
                 crate::nvprofile::HeapTarget::Ours(cmd) => larp_hle::NvHeapTarget::Ours(cmd.clone()),
                 crate::nvprofile::HeapTarget::Existing(name) => {
@@ -986,14 +988,16 @@ pub fn menu_choices(
                 crate::nvprofile::HeapTarget::ByPath => larp_hle::NvHeapTarget::ByPath,
             };
             larp_hle::note_nv_shader_heap(info.mb, target);
-            tracing::debug!(
+            tracing::info!(
                 mb = ?info.mb,
                 target = ?info.target,
                 "nvprofile: startup shader heap reported to device-removed advice"
             );
         } else {
             let key = crate::nvprofile::own_path().unwrap_or_else(|_| "larp.exe".to_owned());
-            larp_hle::settings::shader_heap_is(crate::nvprofile::query_heap_mb(&key));
+            let heap_mb = crate::nvprofile::query_heap_mb(&key);
+            larp_hle::settings::shader_heap_is(heap_mb);
+            larp_hle::set_nv_shader_heap_mb(heap_mb.flatten());
         }
     }
     let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
