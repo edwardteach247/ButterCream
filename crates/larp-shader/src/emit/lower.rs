@@ -7571,7 +7571,7 @@ pub fn set_host_native_16bit(on: bool) {
 
 #[cfg(test)]
 thread_local! {
-    static TEST_NATIVE_16BIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_NATIVE_16BIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_NATIVE16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
@@ -12450,11 +12450,35 @@ impl<'a> Lower<'a> {
             if !rtz {
                 return bits32;
             }
-            let f32t = self.s.t.f32;
-            let back = self.s.m.cast(c, Cast::FpExt, h, f32t);
-            let abs_f = self.s.op(c, "unary.f32", Attr::ReadNone, f32t, 6, &[f]);
-            let abs_back = self.s.op(c, "unary.f32", Attr::ReadNone, f32t, 6, &[back]);
-            let over = self.s.m.cmp(c, pred::OGT, abs_back, abs_f);
+            // Clean-room RTZ correction without `fpext(fptrunc(f))`: NVIDIA's driver compiler
+            // folds `fpext(fptrunc(f)) -> f`, breaking `|back| > |f|` and overflowing finite
+            // `|f| >= 65520.0` to `±Inf` (`0x7C00`/`0xFC00`). Widen `bits32` back to f32
+            // magnitude bits via integer bit-ops and compare unsigned magnitude bits:
+            // - normal (`0x0400..=0x7BFF`):  `(h_abs << 13) + 0x3800_0000`
+            // - subnormal/zero (`< 0x0400`): `bitcast(uitofp(h_abs) * 2^-24)`
+            // - inf/NaN (`>= 0x7C00`):       `0x7F80_0000` (`> finite`, `== Inf`, `< NaN`)
+            let f_bits = self.as_int(f);
+            let abs_mask = self.s.m.i32(0x7FFF_FFFF);
+            let f_abs = self.s.m.bin(c, Bin::And, f_bits, abs_mask);
+            let h_mask = self.s.m.i32(0x7FFF);
+            let h_abs = self.s.m.bin(c, Bin::And, bits32, h_mask);
+            let k13 = self.s.m.i32(13);
+            let shifted = self.s.m.bin(c, Bin::Shl, h_abs, k13);
+            let bias = self.s.m.i32(0x3800_0000);
+            let norm_abs = self.s.m.bin(c, Bin::Add, shifted, bias);
+            let min_norm = self.s.m.i32(0x0400);
+            let is_sub = self.s.m.cmp(c, pred::IULT, h_abs, min_norm);
+            let sub_f = self.s.m.cast(c, Cast::UiToFp, h_abs, self.s.t.f32);
+            let scale = self.s.m.f32(0x3380_0000); // 2^-24
+            let sub_scaled = self.s.m.bin(c, Bin::Mul, sub_f, scale);
+            self.s.m.keep_strict(sub_scaled);
+            let sub_abs = self.as_int(sub_scaled);
+            let fin_abs = self.s.m.select(c, is_sub, sub_abs, norm_abs);
+            let h_inf = self.s.m.i32(0x7C00);
+            let is_inf_nan = self.s.m.cmp(c, pred::IUGE, h_abs, h_inf);
+            let f_inf = self.s.m.i32(0x7F80_0000);
+            let back_abs = self.s.m.select(c, is_inf_nan, f_inf, fin_abs);
+            let over = self.s.m.cmp(c, pred::IUGT, back_abs, f_abs);
             let adj = self.s.m.cast(c, Cast::ZExt, over, i32t);
             return self.s.m.bin(c, Bin::Sub, bits32, adj);
         }
@@ -12770,7 +12794,7 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
+        let (k13, k16) = (k(self, 13), k(self, 16));
         let t = self.s.m.bin(c, Bin::LShr, x, k16);
         let m = k(self, 0x8000);
         let sign = self.s.m.bin(c, Bin::And, t, m);
@@ -12796,22 +12820,34 @@ impl<'a> Lower<'a> {
         let infinity = k(self, 0x7F80_0000);
         let is_inf = self.s.m.cmp(c, pred::EQ, a, infinity);
         let normal = self.s.m.select(c, is_inf, inf, normal);
-        // Denormal halves: the mantissa shifted into units of 2^-24.
-        let k23 = k(self, 23);
-        let e = self.s.m.bin(c, Bin::LShr, a, k23);
-        let k126 = k(self, 126);
-        let s = self.s.m.bin(c, Bin::Sub, k126, e);
-        let far = self.s.m.cmp(c, pred::IUGT, s, k31);
-        let s = self.s.m.select(c, far, k31, s);
-        let (frac, hidden, zero) = (k(self, 0x7F_FFFF), k(self, 0x80_0000), k(self, 0));
-        let mant = self.s.m.bin(c, Bin::And, a, frac);
-        let mant = self.s.m.bin(c, Bin::Or, mant, hidden);
-        let f32_denormal = self.s.m.cmp(c, pred::EQ, e, zero);
-        let mant = self.s.m.select(c, f32_denormal, zero, mant);
-        let q = self.s.m.bin(c, Bin::LShr, mant, s);
+        let min_normal = k(self, 0x3880_0000);
+        // Denormal halves: for RTZ (`67-moist-larp 264ed8e`, `W12D-9c`), every half subnormal is
+        // an integer multiple of 2^-24; clamping magnitude bits to `min_normal` (`2^-14`) keeps
+        // even unused Inf/NaN conversions in `[0, 1024]`, and scaling by 2^24 + `fptoui` gives
+        // the bit-exact subnormal count in 4 ops (f32 denormals still produce 0 even if flushed).
         let den = if rtz {
-            q
+            let i32t = self.s.t.i32;
+            let bounded = self
+                .s
+                .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[a, min_normal]); // UMin
+            let magnitude = self.as_float(bounded);
+            let scale = self.s.m.f32(16_777_216.0f32.to_bits());
+            let scaled = self.s.m.bin(c, Bin::Mul, magnitude, scale);
+            self.s.m.keep_strict(scaled);
+            self.s.m.cast(c, Cast::FpToUi, scaled, i32t)
         } else {
+            let (k23, k31) = (k(self, 23), k(self, 31));
+            let e = self.s.m.bin(c, Bin::LShr, a, k23);
+            let k126 = k(self, 126);
+            let s = self.s.m.bin(c, Bin::Sub, k126, e);
+            let far = self.s.m.cmp(c, pred::IUGT, s, k31);
+            let s = self.s.m.select(c, far, k31, s);
+            let (frac, hidden, zero) = (k(self, 0x7F_FFFF), k(self, 0x80_0000), k(self, 0));
+            let mant = self.s.m.bin(c, Bin::And, a, frac);
+            let mant = self.s.m.bin(c, Bin::Or, mant, hidden);
+            let f32_denormal = self.s.m.cmp(c, pred::EQ, e, zero);
+            let mant = self.s.m.select(c, f32_denormal, zero, mant);
+            let q = self.s.m.bin(c, Bin::LShr, mant, s);
             let one = k(self, 1);
             let s1 = self.s.m.bin(c, Bin::Sub, s, one);
             let half = self.s.m.bin(c, Bin::LShr, mant, s1);
@@ -12826,7 +12862,6 @@ impl<'a> Lower<'a> {
             let up = self.s.m.bin(c, Bin::And, half, tie);
             self.s.m.bin(c, Bin::Add, q, up)
         };
-        let min_normal = k(self, 0x3880_0000);
         let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
         let r = self.s.m.select(c, small, den, normal);
         let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
@@ -29065,5 +29100,202 @@ mod w9d_phase2_tests {
         assert!(!Lower::half_unpack_block_local_for(OptProfile::BalancedSinkRematWide));
         assert!(!Lower::half_unpack_block_local_for(OptProfile::NoHoistWide));
         assert!(!Lower::half_unpack_block_local_for(OptProfile::WideLoads));
+    }
+
+    #[test]
+    fn w6_rtz_uses_integer_widening_no_fpext_and_matches_bit_reference() {
+        use crate::native::{ComputeIo, NativeProgram, StageIo};
+        use crate::{io, ir, resource, structure};
+
+        let code: Vec<u8> = [0xBF81_0000u32].into_iter().flat_map(u32::to_le_bytes).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 2,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [8, 4, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, false, 2).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let shared = Shared::of(&parts);
+        let bad = HashMap::new();
+        let empty = HashSet::new();
+        let direct = Direct::of(&[]);
+
+        let prev_16 = TEST_NATIVE_16BIT.replace(Some(true));
+        let prev_hf = set_test_host_float_bits(Some(0b0000_0111)); // bit 32 OFF -> hits use_w6 RTZ
+        let mut l = Lower::new(
+            &parts,
+            &shared,
+            &shared.ieee,
+            &bad,
+            &empty,
+            &empty,
+            &empty,
+            &direct,
+        );
+        l.cur = l.s.entry;
+        let ptr = l.s.m.global("in_rtz", l.s.t.f32, 3);
+        let out_ptr = l.s.m.global("out_rtz", l.s.t.i32, 3);
+        let loaded = l.s.m.load(l.cur, ptr);
+        let before = l.s.m.inst_count();
+        let res = l.f16_bits(loaded, true, "v_cvt_pkrtz_f16_f32", false);
+        assert_eq!(
+            l.s.m.inst_count() - before,
+            18,
+            "use_w6 RTZ integer-widening sequence count changed unexpectedly"
+        );
+        l.s.m.store(l.cur, out_ptr, res);
+        l.s.m.terminate(l.cur, crate::emit::bitcode::Term::Ret);
+        let dxil = l.s.finish();
+        if let Some(ir) = crate::emit::dxc_opt::disassemble_dxil(&dxil) {
+            assert!(
+                ir.contains("fptrunc float"),
+                "use_w6 RTZ must emit hardware fptrunc:\n{ir}"
+            );
+            assert!(
+                !ir.contains("fpext half"),
+                "use_w6 RTZ must NEVER emit fpext (NVIDIA folds fpext(fptrunc(f)) -> f):\n{ir}"
+            );
+        }
+
+        // Also verify `f16_emulated(..., true)` uses the 4-op `UMin -> *2^24 -> FpToUi`
+        // RTZ subnormal sequence (`W12D-9c`, `67-moist-larp 264ed8e`).
+        let mut l2 = Lower::new(
+            &parts,
+            &shared,
+            &shared.ieee,
+            &bad,
+            &empty,
+            &empty,
+            &empty,
+            &direct,
+        );
+        l2.cur = l2.s.entry;
+        let ptr2 = l2.s.m.global("in_emu", l2.s.t.f32, 3);
+        let out_ptr2 = l2.s.m.global("out_emu", l2.s.t.i32, 3);
+        let loaded2 = l2.s.m.load(l2.cur, ptr2);
+        let before_emu = l2.s.m.inst_count();
+        let res2 = l2.f16_emulated(loaded2, true);
+        let emu_count = l2.s.m.inst_count() - before_emu;
+        assert!(
+            emu_count <= 28,
+            "f16_emulated RTZ should be compact with 4-op subnormal (got {emu_count} insts)"
+        );
+        l2.s.m.store(l2.cur, out_ptr2, res2);
+        l2.s.m.terminate(l2.cur, crate::emit::bitcode::Term::Ret);
+        let dxil_emu = l2.s.finish();
+        if let Some(ir) = crate::emit::dxc_opt::disassemble_dxil(&dxil_emu) {
+            assert!(
+                ir.contains("fptoui float"),
+                "f16_emulated RTZ must use the 4-op FpToUi subnormal path:\n{ir}"
+            );
+        }
+
+        set_test_host_float_bits(prev_hf);
+        TEST_NATIVE_16BIT.set(prev_16);
+
+        // Model of `use_w6` RTZ (RNE fptrunc + integer bit-op widening correction).
+        let model_w6_rtz = |bits: u32| -> u32 {
+            let bits32 = half_bits(bits, false); // hardware RNE fptrunc
+            let f_abs = bits & 0x7FFF_FFFF;
+            let h_abs = bits32 & 0x7FFF;
+            let norm_abs = (h_abs << 13).wrapping_add(0x3800_0000);
+            let sub_abs = ((h_abs as f32) * f32::from_bits(0x3380_0000)).to_bits();
+            let fin_abs = if h_abs < 0x0400 { sub_abs } else { norm_abs };
+            let back_abs = if h_abs >= 0x7C00 { 0x7F80_0000 } else { fin_abs };
+            let over = u32::from(back_abs > f_abs);
+            bits32.wrapping_sub(over)
+        };
+
+        // Model of `f16_emulated` RTZ with the 4-op `UMin -> *2^24 -> FpToUi` subnormal path.
+        let model_emu_rtz = |bits: u32| -> u32 {
+            let sign = (bits >> 16) & 0x8000;
+            let a = bits & 0x7FFF_FFFF;
+            let rebased = a.wrapping_sub(0x3800_0000);
+            let normal = rebased >> 13;
+            let normal = if normal >= 0x7C00 { 0x7BFF } else { normal };
+            let normal = if a == 0x7F80_0000 { 0x7C00 } else { normal };
+            let bounded = a.min(0x3880_0000);
+            let den = (f32::from_bits(bounded) * 16_777_216.0f32) as u32;
+            let r = if a < 0x3880_0000 { den } else { normal };
+            let r = if a > 0x7F80_0000 {
+                0x7E00 | ((a >> 13) & 0x3FF)
+            } else {
+                r
+            };
+            r | sign
+        };
+
+        let mut cases = vec![
+            0.0f32.to_bits(),
+            (-0.0f32).to_bits(),
+            0x0000_0001, // +f32 min denormal
+            0x8000_0001, // -f32 min denormal
+            0x007F_FFFF, // +f32 max denormal
+            0x807F_FFFF, // -f32 max denormal
+            65504.0f32.to_bits(),
+            (-65504.0f32).to_bits(),
+            0x477F_EFFF, // 65519.996
+            0xC77F_EFFF, // -65519.996
+            65520.0f32.to_bits(),
+            (-65520.0f32).to_bits(),
+            65536.0f32.to_bits(),
+            (-65536.0f32).to_bits(),
+            1e30f32.to_bits(),
+            (-1e30f32).to_bits(),
+            f32::MAX.to_bits(),
+            (-f32::MAX).to_bits(),
+            f32::INFINITY.to_bits(),
+            f32::NEG_INFINITY.to_bits(),
+            0x7FC0_0000, // +qNaN
+            0xFFC0_0000, // -qNaN
+            0x7FC1_2345, // +qNaN with payload
+            0x7F80_0001, // +sNaN
+        ];
+        // Every half subnormal boundary 0..=1024 (below, exact, above), both signs.
+        for n in 1u32..=1024 {
+            let exact = ((n as f32) * f32::from_bits(0x3380_0000)).to_bits();
+            for b in [exact - 1, exact, exact + 1] {
+                cases.push(b);
+                cases.push(b | 0x8000_0000);
+            }
+        }
+        // Halfway between 0 and 2^-24 (`2^-25`), below, exact, above, both signs.
+        for b in [0x32FF_FFFFu32, 0x3300_0000, 0x3300_0001] {
+            cases.push(b);
+            cases.push(b | 0x8000_0000);
+        }
+        for bits in cases {
+            let want = half_bits(bits, true);
+            assert_eq!(
+                model_w6_rtz(bits),
+                want,
+                "w6 RTZ model mismatch for f32 {bits:#010x}"
+            );
+            assert_eq!(
+                model_emu_rtz(bits),
+                want,
+                "4-op f16_emulated RTZ model mismatch for f32 {bits:#010x}"
+            );
+        }
     }
 }

@@ -99,6 +99,9 @@
 mod alike;
 pub mod amd;
 mod bitcode;
+/// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
+#[cfg(test)]
+mod buffer_tests;
 /// The wave-wide retry of SCC joined behind a per-lane skip, by thread-group size.
 #[cfg(test)]
 mod widen_tests;
@@ -114,7 +117,7 @@ mod f16native;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod fp16_probe;
 pub mod hdr_join;
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 pub mod hpairs;
 mod interphigh;

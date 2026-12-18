@@ -284,6 +284,7 @@ mod gpu {
             slot_views: l.slot_views,
             user_data_reg: l.user_data_reg,
             packed_t252: l.packed_t252,
+            direct_constants: l.direct_constants,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
@@ -442,6 +443,35 @@ mod gpu {
             for k in 1..16 {
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + k * step };
                 device.CreateUnorderedAccessView(&target, None, Some(&uav), at);
+            }
+            let mut _indirection = None;
+            if super::super::shader::indirection_table_enabled() {
+                let ind_slot = super::super::shader::indirection_view_slot() as usize;
+                if ind_slot < 16 {
+                    let b = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                    let mut q = std::ptr::null_mut();
+                    b.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
+                    for idx in 0..64u32 {
+                        q.cast::<u32>().add(idx as usize).write(idx);
+                    }
+                    b.Unmap(0, None);
+                    let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: DXGI_FORMAT_R32_TYPELESS,
+                        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_SRV {
+                                FirstElement: 0,
+                                NumElements: 64,
+                                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                                ..Default::default()
+                            },
+                        },
+                    };
+                    let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + ind_slot * step };
+                    device.CreateShaderResourceView(&b, Some(&srv), at);
+                    _indirection = Some(b);
+                }
             }
             let strides = buffer(device, 1 << 16, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
             let mut p = std::ptr::null_mut();
@@ -830,6 +860,78 @@ mod gpu {
         let mut dxil = s.finish();
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             v.validate(&mut dxil).expect("Wave 5 VS viewIdState DXIL validation failed");
+        }
+    }
+
+    /// Proves `v_cvt_pkrtz_f16_f32` (`VOP2` op `0x2f`) produces bit-exact IEEE-754 half
+    /// RTZ bits on BOTH the real host GPU and WARP when `LARP_HOST_FLOAT` bit 32 is ON
+    /// (`legacyF32ToF16`) AND when bit 32 is OFF (`use_w6` integer-widened RTZ), specifically
+    /// ensuring `>= 65520.0` rounds to `0x7BFF` (`65504.0`) and `-65520.0` to `0xFBFF`
+    /// (`-65504.0`) rather than overflowing to `±Inf` (`0x7C00`/`0xFC00`).
+    #[test]
+    fn f16_rtz_pack_bit_exact_with_host_float_bit32_on_and_off() {
+        struct Restore(Option<u32>, Option<bool>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                lower::set_test_host_float_bits(self.0);
+                lower::TEST_NATIVE_16BIT.set(self.1);
+            }
+        }
+        // VOP2 `v_cvt_pkrtz_f16_f32 v0, v1, v2`: packs RTZ(v1) into low16 and RTZ(v2) into hi16.
+        let pkrtz: u32 = (0x2f << 25) | (0 << 17) | (2 << 9) | u32::from(vgpr(1));
+        let cases: &[(u32, u32)] = &[
+            (65520.0f32.to_bits(), (-65520.0f32).to_bits()),
+            (65536.0f32.to_bits(), (-65536.0f32).to_bits()),
+            (f32::MAX.to_bits(), (-f32::MAX).to_bits()),
+            (65504.0f32.to_bits(), (-65504.0f32).to_bits()),
+            (0x477F_EFFF, 0xC77F_EFFF), // ±65519.996
+            (0.0f32.to_bits(), (-0.0f32).to_bits()),
+            (0x0000_0001, 0x8000_0001), // ±f32 min denormal -> ±0.0
+            (0x3300_0000, 0x3300_0001), // 2^-25 (0x0000), 2^-25 + eps (0x0000)
+            (0x337F_FFFF, 0x3380_0000), // 2^-24 - eps (0x0000), 2^-24 (0x0001)
+            (0xB300_0001, 0xB380_0000), // -(2^-25 + eps) (0x8000), -2^-24 (0x8001)
+            (0x387F_E000, 0xB87F_E000), // ±1023.5 * 2^-24 (0x03FF, 0x83FF)
+            (0x387F_FFFF, 0x3880_0000), // 2^-14 - eps (0x03FF), 2^-14 (0x0400)
+            (f32::INFINITY.to_bits(), f32::NEG_INFINITY.to_bits()),
+            (0x7FC0_0000, 0x7FC0_0000), // canonical qNaN -> 0x7E00
+        ];
+        let inputs: Vec<[u32; 4]> = cases.iter().map(|&(a, b)| [a, b, 0, 0]).collect();
+
+        for (label, hf_bits) in [("bit32_on", 0b1111_1111u32), ("bit32_off_w6", 0b0000_0111u32)] {
+            let _restore = Restore(
+                lower::set_test_host_float_bits(Some(hf_bits)),
+                lower::TEST_NATIVE_16BIT.replace(Some(true)),
+            );
+            let shader = build_valu_cs(&[pkrtz]);
+            run_cases(&shader, &inputs, |backend, [a, b, ..], got| {
+                let want_lo = lower::half_bits(a, true);
+                let want_hi = lower::half_bits(b, true);
+                let got_lo = got & 0xFFFF;
+                let got_hi = got >> 16;
+                let is_nan = |bits: u32| (bits & 0x7FFF_FFFF) > 0x7F80_0000;
+                if is_nan(a) {
+                    assert!(
+                        (got_lo & 0x7FFF) > 0x7C00,
+                        "{label}/{backend}: lo NaN {a:#010x} -> {got_lo:#06x} (expected NaN)"
+                    );
+                } else {
+                    assert_eq!(
+                        got_lo, want_lo,
+                        "{label}/{backend}: lo f32 {a:#010x} -> {got_lo:#06x}, want {want_lo:#06x}"
+                    );
+                }
+                if is_nan(b) {
+                    assert!(
+                        (got_hi & 0x7FFF) > 0x7C00,
+                        "{label}/{backend}: hi NaN {b:#010x} -> {got_hi:#06x} (expected NaN)"
+                    );
+                } else {
+                    assert_eq!(
+                        got_hi, want_hi,
+                        "{label}/{backend}: hi f32 {b:#010x} -> {got_hi:#06x}, want {want_hi:#06x}"
+                    );
+                }
+            });
         }
     }
 }
