@@ -591,6 +591,25 @@ impl Shader {
                     Ok(t) => {
                         let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                         t.replaced = applied.is_some();
+                        if t.replaced && let Some(stores) = blobs::replaced::classify(&t.host.dxil) {
+                            match stores {
+                                blobs::replaced::Stores::Buffer => {
+                                    t.stores = true;
+                                    t.stores_by_address = false;
+                                    t.stores_images = false;
+                                }
+                                blobs::replaced::Stores::Image => {
+                                    t.stores = false;
+                                    t.stores_by_address = false;
+                                    t.stores_images = true;
+                                }
+                                blobs::replaced::Stores::Mixed => {
+                                    t.stores = true;
+                                    t.stores_by_address = false;
+                                    t.stores_images = true;
+                                }
+                            }
+                        }
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
                         }
@@ -1420,6 +1439,8 @@ struct Pipeline {
     ab: OnceLock<Option<Arc<make::Pending>>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
+    /// Runtime Depth-of-Field action when `LARP_DOF=0` (`57-larp-more-better af6892c`, W11E+-2).
+    dof_action: crate::tonemap::dof::Action,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -1438,12 +1459,49 @@ static INVALIDATION_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 
 #[inline(always)]
 pub(crate) fn invalidation_epoch() -> u64 {
-    INVALIDATION_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+    let base = INVALIDATION_EPOCH.load(std::sync::atomic::Ordering::Acquire) << 2;
+    let dof_bits = if crate::tonemap::dof::enabled() {
+        1
+    } else if dof_skip_composite_ready() {
+        2
+    } else {
+        0
+    };
+    base | dof_bits
 }
 
 #[inline]
 pub(crate) fn bump_invalidation_epoch() {
     INVALIDATION_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+static DOF_SKIP_COMPOSITE: OnceLock<Arc<make::Pending>> = OnceLock::new();
+
+#[inline]
+fn dof_skip_composite_ready() -> bool {
+    DOF_SKIP_COMPOSITE.get().is_some_and(|p| make::peek(p).is_some())
+}
+
+#[inline]
+fn dof_is_skipped(p: &Pipeline) -> bool {
+    use crate::tonemap::dof::{Action, enabled, should_skip};
+    p.dof_action != Action::Keep && should_skip(p.dof_action, enabled(), dof_skip_composite_ready())
+}
+
+#[inline]
+fn dof_substitute_pending(p: &Pipeline) -> Option<&'static Arc<make::Pending>> {
+    use crate::tonemap::dof::{Action, enabled};
+    if p.dof_action == Action::SubstituteSkipComposite && !enabled() {
+        DOF_SKIP_COMPOSITE.get()
+    } else {
+        None
+    }
+}
+
+/// True when `this` is non-null and its first shader's hash matches `hash`.
+#[inline]
+pub(crate) fn first_program_is(this: This, hash: &str) -> bool {
+    !this.is_null() && pipeline(this).host.shaders().first().is_some_and(|s| s.hash == hash)
 }
 
 /// List method: logs each pipeline's shaders the first time a list binds
@@ -1478,6 +1536,14 @@ pub(crate) fn bind_and_peek(this: This) -> Option<&'static host::HostPipeline> {
     }
     if has_skip_pipelines() && skipped_shader(p.host.shaders()).is_some() {
         return None;
+    }
+    if dof_is_skipped(p) {
+        return None;
+    }
+    if let Some(sub) = dof_substitute_pending(p)
+        && let Some(made) = make::peek_for_bind(sub)
+    {
+        return Some(made);
     }
     if crate::host::shader_ab::on()
         && crate::host::shader_ab::second()
@@ -1516,6 +1582,14 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     let p = pipeline(this);
+    if dof_is_skipped(p) {
+        return None;
+    }
+    if let Some(sub) = dof_substitute_pending(p)
+        && let Some(made) = make::ready(sub)
+    {
+        return Some(made);
+    }
     if crate::host::shader_ab::on()
         && crate::host::shader_ab::second()
         && !p.builder
@@ -1547,7 +1621,16 @@ pub(crate) fn peek_host_pipeline<'a>(this: This) -> Option<&'a host::HostPipelin
     if this.is_null() {
         return None;
     }
-    make::peek(&pipeline(this).host)
+    let p = pipeline(this);
+    if dof_is_skipped(p) {
+        return None;
+    }
+    if let Some(sub) = dof_substitute_pending(p)
+        && let Some(made) = make::peek(sub)
+    {
+        return Some(made);
+    }
+    make::peek(&p.host)
 }
 
 /// Combined single-dereference fast path for draws/dispatches/indirects:
@@ -1566,6 +1649,16 @@ pub(crate) fn resolve_ready<'a>(this: This) -> Option<&'a host::HostPipeline> {
         #[cfg(feature = "diagnostics")]
         note_drop(this);
         return None;
+    }
+    if dof_is_skipped(p) {
+        #[cfg(feature = "diagnostics")]
+        note_drop(this);
+        return None;
+    }
+    if let Some(sub) = dof_substitute_pending(p)
+        && let Some(made) = make::ready(sub)
+    {
+        return Some(made);
     }
     if crate::host::shader_ab::on()
         && crate::host::shader_ab::second()
@@ -1827,7 +1920,10 @@ fn has_skip_pipelines_init(state: &std::sync::atomic::AtomicU8) -> bool {
 
 #[inline]
 pub(crate) fn is_skipped(this: This) -> bool {
-    has_skip_pipelines() && !this.is_null() && skipped_shader(pipeline(this).host.shaders()).is_some()
+    !this.is_null() && {
+        let p = pipeline(this);
+        (has_skip_pipelines() && skipped_shader(p.host.shaders()).is_some()) || dof_is_skipped(p)
+    }
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -1840,6 +1936,7 @@ pub(crate) fn note_drop(this: This) {
         let p = pipeline(this);
         skipped_shader(p.host.shaders())
             .map(|hash| format!("skipped shader {hash}"))
+            .or_else(|| dof_is_skipped(p).then(|| "depth of field disabled (LARP_DOF=0)".to_owned()))
             .or_else(|| {
                 let why = make::missing(&p.host);
                 if why.as_deref() == Some("being made") {
@@ -1906,6 +2003,7 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
     graphics: Option<Arc<host::GraphicsState>>,
+    rt0_blend: bool,
     mut record: created::Record,
     iid: *const Iid,
     out: *mut This,
@@ -1924,6 +2022,16 @@ fn hand_out(
         created::note(host.key(), &record, host.shaders());
         make::created(host)
     };
+    let dof_action = crate::tonemap::dof::action_for_hashes(
+        host.shaders().iter().map(|s| s.hash.as_str()),
+        rt0_blend,
+    );
+    if !builder
+        && host.shaders().len() == 1
+        && host.shaders()[0].hash == crate::tonemap::dof::SKIP_COMPOSITE_HASH
+    {
+        let _ = DOF_SKIP_COMPOSITE.set(Arc::clone(&host));
+    }
     let quad = OnceLock::new();
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
@@ -1932,6 +2040,7 @@ fn hand_out(
         quad,
         ab: OnceLock::new(),
         builder,
+        dof_action,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
@@ -1950,7 +2059,7 @@ pub(crate) extern "system" fn create_graphics(
     };
     let stages = GRAPHICS_STAGES.iter().zip(&desc.stages);
     let shaders = stages.filter_map(|(s, c)| copy(s, c)).collect();
-    hand_out(shaders, None, created::Record::new(false), iid, out)
+    hand_out(shaders, None, false, created::Record::new(false), iid, out)
 }
 
 /// Device method.
@@ -1967,6 +2076,7 @@ pub(crate) extern "system" fn create_compute(
     hand_out(
         copy("compute", &desc.stage).into_iter().collect(),
         None,
+        false,
         created::Record::new(false),
         iid,
         out,
@@ -2065,6 +2175,7 @@ pub(crate) extern "system" fn create_stream(
     }
     let mut shaders = Vec::new();
     let mut graphics = host::GraphicsState::default();
+    let mut rt0_blend = false;
     let mut record = created::Record::new(true);
     let mut at = 0;
     while desc
@@ -2100,6 +2211,16 @@ pub(crate) extern "system" fn create_stream(
             let code = unsafe { desc.stream.add(at + 8).cast::<Bytecode>().read_unaligned() };
             shaders.extend(copy(stage, &code));
         }
+        if kind == 8 {
+            // SAFETY: `subobject_end` verified `4 + size_of::<D3D12_BLEND_DESC>()` fits in `desc.stream`.
+            let blend = unsafe {
+                desc.stream
+                    .add(at + 4)
+                    .cast::<windows::Win32::Graphics::Direct3D12::D3D12_BLEND_DESC>()
+                    .read_unaligned()
+            };
+            rt0_blend = blend.RenderTarget[0].BlendEnable.as_bool();
+        }
         // SAFETY: the subobject's data bytes, `data_size`, were checked above.
         unsafe {
             if graphics.read(kind, desc.stream.add(at)) {
@@ -2108,7 +2229,7 @@ pub(crate) extern "system" fn create_stream(
         }
         at = end;
     }
-    hand_out(shaders, Some(graphics.intern()), record, iid, out)
+    hand_out(shaders, Some(graphics.intern()), rt0_blend, record, iid, out)
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -2147,7 +2268,10 @@ mod manifest;
 pub(crate) mod opening;
 pub mod precompile;
 pub(crate) mod roots;
-pub use make::{making_on_this_thread, on_preload_exit, preload_done, set_distant_rt_shadows};
+pub use make::{
+    making_on_this_thread, on_preload_exit, preload_done, set_distant_rt_shadows,
+    set_nv_shader_heap_mb,
+};
 pub(crate) use make::set_driver_version;
 pub(crate) mod samplers;
 pub(crate) mod spec;
