@@ -1579,7 +1579,9 @@ static GPU_RANGES: Mutex<Vec<(u64, u64, u64, bool)>> = Mutex::new(Vec::new());
 /// For device-removed reports: where host GPU address `va` lies against
 /// the host descriptor heaps.
 pub(crate) fn near_heaps(va: u64) -> String {
-    let ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(ranges) = GPU_RANGES.try_lock().ok().map(|r| r.clone()) else {
+        return "; descriptor heap ranges unavailable".into();
+    };
     let mut text = String::new();
     for &(start, bytes, step, sampler) in ranges.iter() {
         let kind = if sampler { "sampler" } else { "view" };
@@ -4041,6 +4043,17 @@ impl HostHeap {
     /// its prepass through a raw view of the same range ([`Self::raw_uav_at`]).
     pub(crate) fn constant_view_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u32) {
         let Some(host) = host() else { return };
+        if len == 0 && empty_constants_null() {
+            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+            // SAFETY: a slot of our heap; a zero location makes a null CBV.
+            unsafe {
+                host.device.CreateConstantBufferView(Some(&desc), self.cpu(index));
+                crate::shows::wrote(self.cpu(index), None, "null (a native program's 0-byte constants)");
+            };
+            self.set_shift(index, 0);
+            self.keep(index, None);
+            return;
+        }
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() } + offset;
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: gpu, SizeInBytes: len };
@@ -7212,8 +7225,17 @@ fn in_texture_desc(d: &D3D12_RESOURCE_DESC, words: &[u32; 10], at: usize, unorde
         }
     } else {
         match dimension {
-            // Texture1D, Texture2D, Texture3D, a cube.
-            2 | 4 | 8 | 9 => within(words[at], words[at + 1], mips),
+            // Texture1D, Texture2D, Texture3D.
+            2 | 4 | 8 => within(words[at], words[at + 1], mips),
+            // TextureCube: requires at least 6 faces (`01-vodka 0baee1c`).
+            9 => depth >= 6 && within(words[at], words[at + 1], mips),
+            // TextureCubeArray: First2DArrayFace counts faces, NumCubes counts groups of six.
+            10 => {
+                let first = words[at + 2];
+                within(words[at], words[at + 1], mips)
+                    && first < depth
+                    && within(0, words[at + 3], (depth - first) / 6)
+            }
             // Texture1D and Texture2D arrays.
             3 | 5 => within(words[at], words[at + 1], mips) && within(words[at + 2], words[at + 3], depth),
             _ => true,
@@ -7458,6 +7480,18 @@ fn twin_uav(
 /// whole 256s, and at most the 64 KiB a shader can index. The host removes
 /// the device for a larger view, and the title's heap holds such sizes in
 /// slots it does not use.
+/// Whether a 0-byte constant view becomes a null CBV (`LARP_EMPTY_CONSTANTS`:
+/// unset or `null` = yes; `place` = legacy 0-byte CBV at its address;
+/// `52-larp-on-arc 8f93d00b`, lezmox, GPL-3.0-or-later).
+fn empty_constants_null() -> bool {
+    static NULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NULL.get_or_init(|| {
+        let null = !std::env::var("LARP_EMPTY_CONSTANTS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("place"));
+        tracing::info!(null, "constant views of 0 bytes: null views (LARP_EMPTY_CONSTANTS=place: as before)");
+        null
+    })
+}
+
 fn constant_bytes(size: u32) -> u32 {
     const LARGEST: u32 = 64 << 10;
     size.min(LARGEST).next_multiple_of(256)
@@ -7534,6 +7568,13 @@ fn make_with_shadow_ext(
     let host = host()?;
     let device = &host.device;
     match view {
+        &View::Constant(_, 0) if empty_constants_null() => {
+            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+            // SAFETY: a slot of our heap; a zero location makes a null CBV.
+            unsafe { device.CreateConstantBufferView(Some(&desc), at) };
+            crate::shows::wrote(at, None, "null (a constant view of 0 bytes)");
+            Some((None, 0))
+        }
         &View::Constant(address, size) => {
             let len = u64::from(size);
             let shadow = match preselected {
@@ -9348,5 +9389,38 @@ mod tests {
             None,
             UNCAPPED_VIEWS,
         ));
+    }
+
+    #[test]
+    fn fault_lookup_skips_a_busy_heap_registry() {
+        let _busy = GPU_RANGES.lock().unwrap();
+        assert!(near_heaps(1).contains("unavailable"));
+    }
+
+    #[test]
+    fn cube_views_require_valid_mips_and_complete_faces() {
+        const M: u32 = u32::MAX;
+        let valid = |dimension, depth, mip, levels, first, count| {
+            let shape = D3D12_RESOURCE_DESC { MipLevels: 4, DepthOrArraySize: depth, ..Default::default() };
+            let mut words = [0; 10];
+            words[1] = dimension;
+            words[4..8].copy_from_slice(&[mip, levels, first, count]);
+            in_texture_desc(&shape, &words, 4, false)
+        };
+        assert!(!valid(9, 5, 0, M, 0, 0));
+        assert!(valid(9, 6, 3, 1, 0, 0));
+        for (depth, first, count, ok) in [
+            (5, 0, M, false), (6, 0, M, true), (11, 0, 2, false), (12, 0, 2, true),
+            (11, 6, 1, false), (12, 6, 1, true), (11, 6, M, false), (12, 6, M, true),
+            (12, 12, 1, false), (12, M, M, false), (12, 0, 0, false), (12, 0, M - 1, false),
+            (7, 1, 1, true), (6, 1, 1, false),
+        ] {
+            assert_eq!(valid(10, depth, 1, M, first, count), ok, "{depth} {first} {count}");
+        }
+        for dim in [9, 10] {
+            for (mip, levels) in [(4, 1), (M, 1), (3, 2), (1, 0), (1, M - 1)] {
+                assert!(!valid(dim, 12, mip, levels, 0, 1));
+            }
+        }
     }
 }

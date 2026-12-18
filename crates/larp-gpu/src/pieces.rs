@@ -1708,6 +1708,9 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, overwrite: b
                 // SAFETY: writable CPU-visible VRAM slice of `len` bytes.
                 let into = unsafe { std::slice::from_raw_parts_mut(dst_ptr, len) };
                 if !crate::host::read_title(system as *const u8, into) {
+                    // A failed read can leave part or none of `into` written: upload zeros,
+                    // never stale WC/VRAM bytes (`18-larpcity-neo 801666a`, GPL-3.0-or-later).
+                    into.fill(0);
                     add(UNREADABLE, 1);
                     read_ok = false;
                 }
@@ -1746,6 +1749,9 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, overwrite: b
     if !crate::safecopy::copy_known(system as *const u8, data, len) {
         let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
         if !crate::host::read_title(system as *const u8, into) {
+            // A failed read can leave part or none of `into` written: upload zeros,
+            // never stale upload-ring bytes (`18-larpcity-neo 801666a`, GPL-3.0-or-later).
+            into.fill(0);
             add(UNREADABLE, 1);
             read_ok = false;
         }

@@ -1941,14 +1941,16 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
 }
 
 /// The title textures the host renders to or writes (targets, depth,
-/// unordered access), by the address of their memory: what a view the
-/// title places in that memory in another format shows ([`alias_of`]). A
+/// unordered access), by the address of their memory, oldest live writer first:
+/// what a view the title places in that memory in another format shows
+/// ([`alias_of`]). Retained by identity so releasing a newer writer restores
+/// the surviving older one (`18-larpcity-neo 95e2b0d`, GPL-3.0-or-later). A
 /// texture leaves the table before it is freed.
-static TARGETS_AT: std::sync::OnceLock<std::sync::RwLock<crate::host::FastMap<u64, usize>>> =
+static TARGETS_AT: std::sync::OnceLock<std::sync::RwLock<crate::host::FastMap<u64, Vec<usize>>>> =
     std::sync::OnceLock::new();
 
 #[inline]
-fn targets_at() -> &'static std::sync::RwLock<crate::host::FastMap<u64, usize>> {
+fn targets_at() -> &'static std::sync::RwLock<crate::host::FastMap<u64, Vec<usize>>> {
     TARGETS_AT.get_or_init(|| std::sync::RwLock::new(crate::host::FastMap::default()))
 }
 
@@ -1988,7 +1990,11 @@ pub(crate) fn alias_of(this: This) -> Option<TextureRef> {
     // could drop the last reference (avoiding re-entrant write-lock deadlock!).
     let other = {
         let targets = targets_at().read().unwrap_or_else(|e| e.into_inner());
-        TextureRef::acquire(*targets.get(&(r.data() as u64))?)?
+        targets
+            .get(&(r.data() as u64))?
+            .iter()
+            .rev()
+            .find_map(|&at| TextureRef::acquire(at))?
     };
     same_shape(&resource(other.get()).desc, &r.desc).then_some(other)
 }
@@ -2079,7 +2085,7 @@ pub(crate) fn cast_at(
     let written = {
         // Under the table's lock: a texture leaves it before it is freed.
         let targets = targets_at().read().unwrap_or_else(|e| e.into_inner());
-        let written = *targets.get(&address)? as This;
+        let written = *targets.get(&address)?.last()? as This;
         let w = &resource(written).desc;
         if !crate::formatviews::pair(w.format, format) {
             return None;
@@ -2105,7 +2111,7 @@ pub(crate) fn cast_at(
         texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     ) -> bool {
         let targets = targets_at().read().unwrap_or_else(|e| e.into_inner());
-        let Some(&at) = targets.get(&address) else { return false };
+        let Some(&at) = targets.get(&address).and_then(|v| v.last()) else { return false };
         let p = resource(at as This)
             .host
             .made
@@ -3228,6 +3234,19 @@ fn clearable_desc(d: ResourceDesc) -> ResourceDesc {
     clearable_desc_with(d, crate::barriers::clearable)
 }
 
+/// Optimized clear value (format + 4 payload words) for a texture placed in the
+/// alias pool with host flags as in `d`: preserves a title-supplied value;
+/// otherwise supplies zero in `d.format` for every eligible single-sample
+/// non-typeless render target (title-flagged or S3-promoted) so D3D12 fast-clears
+/// match without warning 820 (`02-larpcity a89c9146`, Dr.Jumbled, GPL-3.0-or-later).
+fn pool_clear_value(title: Option<[u32; 5]>, d: &ResourceDesc) -> Option<[u32; 5]> {
+    const TARGET: u32 = 1;
+    title.or_else(|| {
+        (d.flags & TARGET != 0 && d.sample_count == 1 && !crate::barriers::typeless_format(d.format))
+            .then_some([d.format, 0, 0, 0, 0])
+    })
+}
+
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags. With the formats outside its
 /// family it is castable to (`crate::formatviews::casts_for`; `title`: the
@@ -3344,6 +3363,11 @@ fn host_texture(
     // members (pooled or committed when `s3_fast_clear_enabled()`) with `ALLOW_RENDER_TARGET`
     // so discards use hardware `ClearRenderTargetView` instead of DMA `copy_zeros`.
     let flagged = at != 0 && crate::barriers::s3_fast_clear_enabled() && clearable_desc(d).flags != d.flags;
+    let pool_d = if flagged {
+        ResourceDesc { flags: d.flags | 1, ..d }
+    } else {
+        d
+    };
     let pool_plain = if flagged {
         D3D12_RESOURCE_DESC {
             Flags: D3D12_RESOURCE_FLAGS(plain.Flags.0 | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0),
@@ -3353,13 +3377,10 @@ fn host_texture(
         plain
     };
     let pool_desc1 = D3D12_RESOURCE_DESC1 { Flags: pool_plain.Flags, ..desc1 };
-    // Provide an optimized `[0,0,0,0]` clear value for non-typeless promoted UAVs so
-    // the GPU executes metadata-only fast clears; D3D12 mandates NULL for typeless formats.
-    let pool_clear = if flagged && clear_value.is_none() && !crate::barriers::typeless_format(d.format) {
-        Some([d.format, 0, 0, 0, 0])
-    } else {
-        clear_value
-    };
+    // Provide an optimized `[0,0,0,0]` clear value for all eligible pooled
+    // single-sample non-typeless render targets when the title gave none;
+    // D3D12 mandates NULL for non-targets and typeless formats (`02-larpcity a89c9146`).
+    let pool_clear = pool_clear_value(clear_value, &pool_d);
     let commit_s3_upgrade = flagged && in_alias_pool;
     let commit_desc1 = if commit_s3_upgrade { pool_desc1 } else { desc1 };
     let commit_clear = if commit_s3_upgrade { pool_clear } else { clear_value };
@@ -3636,7 +3657,9 @@ fn hand_out_resource(
             targets_at()
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(resource.data() as u64, at);
+                .entry(resource.data() as u64)
+                .or_default()
+                .push(at);
             object_changed(resource.data() as u64);
         }
     }
@@ -3692,10 +3715,22 @@ impl Drop for Resource {
             textures().remove(&(std::ptr::from_ref::<Resource>(self) as usize));
             crate::texevents::object_released(std::ptr::from_ref::<Resource>(self).cast());
             if !fills(&self.desc) {
-                let mut targets = targets_at().write().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
-                if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
-                    targets.remove(&at);
+                let this = std::ptr::from_ref::<Resource>(self) as usize;
+                let was_current = {
+                    let mut targets = targets_at().write().unwrap_or_else(|e| e.into_inner());
+                    if let Some(writers) = targets.get_mut(&at) {
+                        let current = writers.last() == Some(&this);
+                        writers.retain(|&o| o != this);
+                        if writers.is_empty() {
+                            targets.remove(&at);
+                        }
+                        current
+                    } else {
+                        false
+                    }
+                };
+                if was_current {
                     object_changed(at);
                 }
             }
@@ -5105,7 +5140,7 @@ mod clearable_desc_tests {
             object::add_ref(ptr); // title's reference, as in hand_out
             textures().insert(ptr as usize);
             if flags != 0 {
-                targets_at().write().unwrap().insert(data as u64, ptr as usize);
+                targets_at().write().unwrap().entry(data as u64).or_default().push(ptr as usize);
             }
             ptr
         };
@@ -5118,6 +5153,78 @@ mod clearable_desc_tests {
         drop(held);
         assert_eq!(alias_of(view).unwrap().get(), replacement);
         assert_eq!(resource_release(replacement), 0);
+        assert!(alias_of(view).is_none());
+        resource_release(view);
+    }
+
+    #[test]
+    fn pooled_clear_value_covers_eligible_targets_and_preserves_title_value() {
+        const TARGET: u32 = 1;
+        const DEPTH: u32 = 2;
+        const UNORDERED: u32 = 4;
+        let promoted = clearable_desc_with(desc(UNORDERED), |_, _, _| true);
+        assert_eq!(pool_clear_value(None, &promoted), Some([26, 0, 0, 0, 0]));
+        assert_eq!(pool_clear_value(None, &desc(TARGET)), Some([26, 0, 0, 0, 0]));
+        assert_eq!(pool_clear_value(None, &ResourceDesc { format: 10, ..promoted }), Some([10, 0, 0, 0, 0]));
+        let colour = [26, 1.0f32.to_bits(), 0.5f32.to_bits(), 0, 1.0f32.to_bits()];
+        assert_eq!(pool_clear_value(Some(colour), &desc(TARGET)), Some(colour));
+        let depth = [40, 1.0f32.to_bits(), 0, 0, 0];
+        assert_eq!(pool_clear_value(Some(depth), &ResourceDesc { format: 39, ..desc(DEPTH) }), Some(depth));
+        assert_eq!(pool_clear_value(None, &desc(UNORDERED)), None);
+        assert_eq!(pool_clear_value(None, &desc(0)), None);
+        assert_eq!(pool_clear_value(None, &ResourceDesc { format: 40, ..desc(DEPTH) }), None);
+        assert_eq!(pool_clear_value(None, &ResourceDesc { format: 27, ..desc(TARGET | UNORDERED) }), None);
+        assert_eq!(pool_clear_value(None, &ResourceDesc { sample_count: 4, ..desc(TARGET) }), None);
+    }
+
+    #[test]
+    fn same_address_writers_restore_previous_on_release_by_identity() {
+        let mut bytes = [0u8; 256];
+        let data = bytes.as_mut_ptr();
+        let make = |flags| {
+            let desc = ResourceDesc {
+                dimension: 3,
+                alignment: 0,
+                width: 8,
+                height: 8,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format: 28,
+                sample_count: 1,
+                sample_quality: 0,
+                layout: 0,
+                flags,
+            };
+            let heap = HeapProperties {
+                kind: 1,
+                cpu_pages: 0,
+                pool: 0,
+                creation_nodes: 1,
+                visible_nodes: 1,
+            };
+            let r = new_resource(desc, heap, 0, Backing::Address(data), 0, std::ptr::null(), &[]);
+            r.host.placed.store(flags == 0, std::sync::atomic::Ordering::Relaxed);
+            let ptr = Box::into_raw(r) as This;
+            object::add_ref(ptr);
+            textures().insert(ptr as usize);
+            if flags != 0 {
+                targets_at().write().unwrap().entry(data as u64).or_default().push(ptr as usize);
+            }
+            ptr
+        };
+        let view = make(0);
+        let older = make(4);
+        let newer = make(4);
+        assert_eq!(object_at(data as u64), Some(ObjectAt::HostWritten));
+        assert_eq!(alias_of(view).unwrap().get(), newer);
+        assert_eq!(resource_release(newer), 0);
+        assert_eq!(object_at(data as u64), Some(ObjectAt::HostWritten));
+        assert_eq!(alias_of(view).unwrap().get(), older);
+        let third = make(4);
+        assert_eq!(resource_release(older), 0);
+        assert_eq!(alias_of(view).unwrap().get(), third);
+        assert_eq!(resource_release(third), 0);
+        assert_eq!(object_at(data as u64), None);
         assert!(alias_of(view).is_none());
         resource_release(view);
     }
