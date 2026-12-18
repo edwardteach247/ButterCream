@@ -65,4 +65,8 @@
     // `57-larp-more-better` `af6892c` (#67/#88, W11D+-2):
     0x34992f2b65a789a5, // TemporalResolve1_Alpha
     0x67353810417f6c19, // CS_CalcRTClassificationListCounts
+    // CS_TraceShadowRays_Fullres (`67-moist-larp a0f91d5`, `W12D-3`): at the read of LDS[0]
+    // after the two visibility sums, only thread 0 holds an address; idle lanes hold squared
+    // visibility bits in the address register.
+    0x4e81_6e1e_f600_ddcf,
 ]

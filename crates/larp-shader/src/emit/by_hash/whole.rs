@@ -28,8 +28,14 @@
     (0xb4b0427232707598, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairPPPC
     (0xabd7a22106898c66, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlphaPPPC
     (0xd7db57731ada919b, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaPPPC
-    // Wave-wide reduction shader (S5: GIMZZY whole.rs).
-    (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
+    // CS_TraceShadowRays_ScreenSpaceOnlyFullRes (`67-moist-larp 7f1ae9e`, `W12D-3`):
+    // the leader of the 8x8 tile tests E[v^2] - E[v]^2 before sharing one result through
+    // LDS[0]; on two independent Wave32 halves a half-lit tile can report zero variance
+    // in each half, so run the full 64-lane tile via LanePairs.
+    (0xeb9a_057a_81d1_8c42, Rule::LanePairs),
+    // CS_TraceShadowRays_Fullres (`67-moist-larp a0f91d5`, `W12D-3`): reduces nearest
+    // blocker, visibility, and squared visibility across all 64 pixels of an 8x8 tile.
+    (0x4e81_6e1e_f600_ddcf, Rule::LanePairs),
     // CS_RTConstantCostShadowsTileClassificationNormalCones (`vodka#468` / `20-tequila`):
     // whole-wave tile normal-cone vote prevents horizontal stripe glitches on Wave32 RT Local Shadows.
     (0x2620_6188_6907_2a85, Rule::WaveWide),
@@ -281,4 +287,11 @@
     (0xc9da_71da_40af_2e28, Rule::WaveWideMade), // ptfx_CS_PreRenderSprite
     (0xdf3c_f10a_274e_26ca, Rule::WaveWideMade), // CS_Emit_Static_Cylinder
     (0xe75a_b410_050a_e3e0, Rule::LanePairs),    // CSVegetationPtFxOBBGpuSpawn
+    // `47-clancy-larp 39f68f1` (`M-Jardim`, `W12D-3`):
+    // sr_tracing:CS_ResolveVolumetrics (8x8x1, 0 LDS, 0 barriers): sibling of
+    // CS_DeferredFallback_Fallback needing exact 64-lane probe-cell WaveActiveBitOr.
+    (0x89ed_0b98_1f99_573c, Rule::LanePairs),
+    // ptx_prerender:ptfx_CS_lightAtlas_Trail: sibling of ptfx_CS_lightAtlas_Sprite with
+    // wave min/max/OR cluster bounds behind forward skips and scalar-made first-lane reads.
+    (0xc06a_a621_12ff_ba4c, Rule::WaveWideMade),
 ]
