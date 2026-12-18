@@ -143,7 +143,8 @@ fn wait_until(
     let mut end = began;
     if end < deadline {
         end = now();
-        while let Some(left) = deadline.checked_duration_since(end) {
+        while end < deadline {
+            let left = deadline - end;
             if left > YIELD_LEAD {
                 std::thread::yield_now();
             } else {
