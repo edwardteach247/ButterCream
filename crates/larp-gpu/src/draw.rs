@@ -1193,6 +1193,10 @@ pub(crate) struct State {
     /// from ([`InputKey`]); none: the next draw that reads them records them.
     input_vertex: Option<InputKey>,
     input_index: Option<InputKey>,
+    /// Per-host-list mirror of the last VBVs/IBV emitted (`LARP_IA_DEDUP`, default ON,
+    /// `20-tequila 64ef212`, W11C-2) so redundant `IASetVertexBuffers`/`IASetIndexBuffer`
+    /// calls are skipped across title re-binds and `buffer_seq`/frame rollovers.
+    ia_mirror: HostIaMirror,
     /// The host copies those recordings named (whether the index buffer's,
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
@@ -1939,7 +1943,7 @@ impl Memo {
             drawstat::add(drawstat::RESOLVED_MEMO, 1);
             return Some(piece);
         }
-        let seq = crate::descriptor::stage::seq();
+        let seq = crate::descriptor::stage::buffer_seq();
         let opened = crate::shadow::opened();
         let frame = crate::frame::current();
         if seq != self.seq || opened != self.opened || frame != self.frame {
@@ -2074,7 +2078,7 @@ impl Memo {
         // very next call doesn't immediately invalidate our fresh cache entry.
         if bounded.opened != self.opened {
             self.clear();
-            self.seq = crate::descriptor::stage::seq();
+            self.seq = crate::descriptor::stage::buffer_seq();
             self.opened = bounded.opened;
             self.frame = frame;
         }
@@ -2542,6 +2546,7 @@ impl State {
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
+        self.ia_mirror.forget();
         self.input_copies.clear();
         self.clear_rect_indirect_cache();
         // The staged slots its lists named may be given back.
@@ -8846,6 +8851,7 @@ impl State {
             memo,
             input_vertex,
             input_index,
+            ia_mirror,
             input_copies,
             rect_indirect_cache,
             has_rect_indirect_cache,
@@ -9046,6 +9052,7 @@ impl State {
         memo.clear_into(reap);
         *input_vertex = None;
         *input_index = None;
+        ia_mirror.forget();
         input_copies.reuse();
         if *has_rect_indirect_cache {
             for slot in rect_indirect_cache.iter_mut() {
@@ -10596,6 +10603,7 @@ impl State {
         self.host_heaps_staged = false;
         self.input_vertex = None;
         self.input_index = None;
+        self.ia_mirror.forget();
         self.ff_host_set = 0;
         self.host_topology = 0;
         let mut dirty = FF_TARGETS; // Always restore targets (or clear to 0 targets after twin_out/foreign).
@@ -10880,7 +10888,7 @@ impl State {
         }
         let l = &list.list;
         // Before the finds: a change they do not see moves the count after.
-        let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
+        let at = (list.refresh_key(), crate::descriptor::stage::buffer_seq(), crate::frame::current());
         let vertex_key = (at.0, at.1, at.2, slots);
         let index_key = (at.0, at.1, at.2, 0);
         let vertex_stands = self.input_vertex == Some(vertex_key);
@@ -10948,7 +10956,9 @@ impl State {
                 // SAFETY: `views[..count]` was zeroed and initialized; an open list with live host buffers.
                 unsafe {
                     let slice = std::slice::from_raw_parts(views.as_ptr().cast::<D3D12_VERTEX_BUFFER_VIEW>(), count);
-                    l.IASetVertexBuffers(0, Some(slice));
+                    if !ia_dedup_enabled() || self.ia_mirror.need_vb(list.id(), slice) {
+                        l.IASetVertexBuffers(0, Some(slice));
+                    }
                     let track = count.min(MDEI_VBV_SLOTS_TRACKED);
                     copy_vbvs_inline(&mut self.mdei_run.last_bound_vbvs, slice, track);
                 }
@@ -10980,7 +10990,9 @@ impl State {
                 Format: DXGI_FORMAT(v.format as i32),
             };
             // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            if !ia_dedup_enabled() || self.ia_mirror.need_ib(list.id(), &view) {
+                unsafe { l.IASetIndexBuffer(Some(&view)) };
+            }
             self.mdei_run.last_bound_ibv = view;
             if cfg!(feature = "diagnostics") || shadow.has_uploaded() {
                 self.input_copies.push((true, std::sync::Arc::clone(shadow), v.address, u64::from(size)));
@@ -12102,10 +12114,9 @@ impl State {
     #[cold]
     #[inline(never)]
     fn bind_layer_constants_cbv_cold(&mut self, list: &HostList, compute: bool, param: u32) -> bool {
-        let mut cb = [0u32; 32];
-        cb[..16].copy_from_slice(&crate::tonemap::constants());
+        let mut cb = crate::tonemap::extended_constants();
         if crate::hdr::vignette_off() {
-            cb[25] = 1.0f32.to_bits();
+            cb[crate::tonemap::Field::VignetteOverride as usize] = 1.0f32.to_bits();
         }
         let Some((_, _, gpu, to)) = list.scratch_view_aligned(256, 256) else {
             return false;
@@ -12535,7 +12546,7 @@ impl State {
         let (seq, opened) = match *epochs {
             Some(pair) => pair,
             None => {
-                let pair = (crate::descriptor::stage::seq(), crate::bufobj::opened());
+                let pair = (crate::descriptor::stage::buffer_seq(), crate::bufobj::opened());
                 *epochs = Some(pair);
                 pair
             }
@@ -12577,7 +12588,7 @@ impl State {
         if cacheable
             && s_idx < ROOT_SRV_CACHE_SLOTS
             && let Some(gpu_val) = resolved
-            && crate::descriptor::stage::seq() == seq
+            && crate::descriptor::stage::buffer_seq() == seq
             && crate::bufobj::opened() == opened
         {
             self.root_srv_cache[bind_idx][s_idx] = RootSrvCache {
@@ -13036,6 +13047,7 @@ impl State {
         if x == 0 || y == 0 || z == 0 {
             return;
         }
+        let mut rr_guard = self.arm_rr_resolve_guard();
         self.flush_mdei(list);
         list.note_prior_indirect_hazard();
         self.invalidate_last_draw();
@@ -13088,6 +13100,10 @@ impl State {
             false
         };
         self.observe_rr_dispatch(p);
+        if rr_guard.0.is_some() {
+            self.snapshot_rr_resolve(list, &mut rr_guard);
+        }
+        drop(rr_guard);
         if let Some(trace) = crate::rrspec::trace_of(p) {
             self.rrspec_traced_cold(trace, p);
         }
@@ -13120,6 +13136,10 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
         list.note_compute_work();
+        let rt_order = crate::rtgather::around_flags(p.rt_gather_primary_far, p.rt_gather_irradiance_far);
+        if rt_order.before {
+            crate::barriers::full(list);
+        }
         let (dx, dy, dz) = if infinite_gpu_sim() == InfiniteGpuSim::Tiny {
             (1, 1, 1)
         } else {
@@ -13157,12 +13177,14 @@ impl State {
                 _ => unsafe { list.list.Dispatch(dx, dy, dz) },
             }
         }
+        if rt_order.after {
+            crate::barriers::full(list);
+        }
+        if p.window_visibility_barrier {
+            order_window_visibility_cold(list);
+        }
         if p.post_temporal_barrier {
-            if ser_dispatched {
-                crate::barriers::raytracing_uav_sync(list);
-            } else {
-                crate::barriers::compute_uav_sync(list);
-            }
+            post_temporal_sync_cold(list, ser_dispatched);
         }
         if cull_chain && crate::cullfirst::cull_wait_chain() {
             crate::barriers::cull_chain_wait(list, true);
@@ -17205,7 +17227,6 @@ impl State {
         // frame began, or the set was full): a build makes the view again
         // in the thread's new set, and the list's word shows the same view
         // until the list ends (`stage::moved`), as a standing list's does.
-        let record = crate::descriptor::staged_record(handle);
         if !was_bytes && Own::of(old) == Own::None && crate::descriptor::stage::of_ended_set(word) {
             tablefill::add(N::CarrySetEnded, 1);
             return;
@@ -17213,6 +17234,10 @@ impl State {
         tablefill::add(N::CarryDifferent, 1);
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+            let record = match crate::descriptor::read_parsed_record(handle).1 {
+                crate::descriptor::ParsedRecord::Staged(r) => Some(r),
+                _ => None,
+            };
             tracing::warn!(
                 handle = format_args!("{handle:#x}"),
                 word = format_args!("{word:#x}"),
@@ -18115,16 +18140,14 @@ impl State {
     ) -> Option<u32> {
         let list_id = list.id();
         let cacheable = raw != NO_RECORD && kind != ResourceType::Uav;
+        let mut parsed_view: Option<Option<View>> = None;
         if cacheable && let Some(&(index, held_list)) = self.byte_views.get(&(heap_key, raw)) {
             if held_list == list_id {
                 return Some(index);
             }
             // Mid-list cut onto a new `HostList`: the single slot & held resource still
             // stand for this submission, so only re-note readability on the new host list.
-            let view = match crate::descriptor::parse_raw_record(raw) {
-                crate::descriptor::ParsedRecord::Staged(r) => crate::descriptor::view_from_record(&r),
-                _ => crate::descriptor::view(handle),
-            };
+            let view = view_from_parsed(crate::descriptor::parse_raw_record(raw));
             if let Some(view) = view {
                 let steady = readable(list, kind, &view, None, stores, &mut self.cast_use_dirty, &mut self.cast_use, &mut self.fed_held_list);
                 if matches!(steady, Some(Steady::Held { .. } | Steady::Any)) {
@@ -18134,14 +18157,14 @@ impl State {
                 }
                 return Some(index);
             }
+            parsed_view = Some(None);
         }
-        let view = if raw != NO_RECORD {
-            match crate::descriptor::parse_raw_record(raw) {
-                crate::descriptor::ParsedRecord::Staged(r) => crate::descriptor::view_from_record(&r),
-                _ => crate::descriptor::view(handle),
-            }
+        let view = if let Some(cached) = parsed_view {
+            cached
+        } else if raw != NO_RECORD {
+            view_from_parsed(crate::descriptor::parse_raw_record(raw))
         } else {
-            crate::descriptor::view(handle)
+            view_from_parsed(crate::descriptor::read_parsed_record(handle).1)
         };
         let Some(view) = view else {
             return Some(host.title_null());
@@ -18800,6 +18823,7 @@ impl State {
         if cpu_rects {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
+            self.ia_mirror.forget_vb();
         }
         if ran {
             crate::barriers::loom_work(list);
@@ -19250,7 +19274,7 @@ impl State {
         let raw = s.buffer.as_raw();
         let off = s.offset(addr);
         if cacheable
-            && crate::descriptor::stage::seq() == seq
+            && crate::descriptor::stage::buffer_seq() == seq
             && crate::bufobj::opened() == opened
         {
             let (start, span_len) = s.span();
@@ -19419,7 +19443,7 @@ impl State {
             return;
         }
         let moved_after = crate::descriptor::stage::moved_domains();
-        let seq_after = crate::descriptor::stage::seq();
+        let seq_after = crate::descriptor::stage::buffer_seq();
         let refresh_after = list.refresh_epoch();
         let tex_after = list.texture_writes();
         let opened_after = crate::bufobj::opened();
@@ -19557,6 +19581,11 @@ impl State {
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
+        let mut rr_guard = if kind == DISPATCH {
+            self.arm_rr_resolve_guard()
+        } else {
+            RrResolveGuard(None)
+        };
         // Single-dereference check for null / builder / skipped / pending pipeline.
         let Some(p) = self.resolve_pipeline() else {
             return IndirectOutcome::PipelinePending;
@@ -19625,7 +19654,7 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let (list_id, seq, opened, indirect_missed, args_buf_raw, offset, args_gpu_owned, args_left_bytes, counter_raw) = {
             let list_id = list.id();
-            let seq = crate::descriptor::stage::seq();
+            let seq = crate::descriptor::stage::buffer_seq();
             let opened = crate::bufobj::opened();
             let mut indirect_missed = false;
             let (args_buf_raw, offset, args_gpu_owned, args_left_bytes) =
@@ -19832,7 +19861,11 @@ impl State {
             && (!is_compute
                 || (crate::indirect::mdei_compute_enabled()
                     && !crate::native::is_candidate_enabled(p)
-                    && !p.post_temporal_barrier));
+                    && !p.post_temporal_barrier
+                    && !p.window_visibility_barrier
+                    && !p.rt_gather_primary_far
+                    && !p.rt_gather_irradiance_far
+                    && rr_guard.0.is_none()));
         let allow_inline = if mdei_base_eligible {
             crate::indirect::mdei_inline_allowed(is_compute)
         } else {
@@ -19919,10 +19952,14 @@ impl State {
         }
         if kind == DISPATCH {
             self.observe_rr_dispatch(p);
+            if rr_guard.0.is_some() {
+                self.snapshot_rr_resolve(list, &mut rr_guard);
+            }
             if let Some(trace) = crate::rrspec::trace_of(p) {
                 self.rrspec_traced_cold(trace, p);
             }
         }
+        drop(rr_guard);
 
         // Phase 18B / Stage 3.2 / V3-4.2: start a new indirect MDEI run at Draw #0
         // (re-check scoped hazard after `prepare`/`bind`; hazardous buffers use in-line gather).
@@ -20001,6 +20038,14 @@ impl State {
                 list.note_prior_gpu_write();
             }
         }
+        let rt_order = if kind == DISPATCH {
+            crate::rtgather::around_flags(p.rt_gather_primary_far, p.rt_gather_irradiance_far)
+        } else {
+            crate::rtgather::Around::default()
+        };
+        if rt_order.before {
+            crate::barriers::full(list);
+        }
         let nat = if kind == DISPATCH && crate::native::any_on() {
             self.native_indirect(list, p)
         } else {
@@ -20061,8 +20106,14 @@ impl State {
         ) {
             return IndirectOutcome::Dropped;
         }
+        if rt_order.after {
+            crate::barriers::full(list);
+        }
+        if kind == DISPATCH && p.window_visibility_barrier {
+            order_window_visibility_cold(list);
+        }
         if kind == DISPATCH && p.post_temporal_barrier {
-            crate::barriers::compute_uav_sync(list);
+            post_temporal_sync_cold(list, false);
         }
         if cull_chain && cull_wait_chain_fast() {
             crate::barriers::cull_chain_wait(list, true);
@@ -20508,7 +20559,7 @@ impl State {
             return self.prepare_with_pipeline(list, p, indexed);
         }
         let (seq_now, opened_now) = if indirect_missed {
-            (crate::descriptor::stage::seq(), crate::bufobj::opened())
+            (crate::descriptor::stage::buffer_seq(), crate::bufobj::opened())
         } else {
             (seq, opened)
         };
@@ -20595,7 +20646,7 @@ impl State {
         if slots == 0 && !indexed {
             return true;
         }
-        let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
+        let at = (list.refresh_key(), crate::descriptor::stage::buffer_seq(), crate::frame::current());
         let vertex_stands = slots == 0 || self.input_vertex == Some((at.0, at.1, at.2, slots));
         let index_stands = !indexed || self.input_index == Some((at.0, at.1, at.2, 0));
         vertex_stands && index_stands
@@ -20841,7 +20892,7 @@ impl State {
             self.mdei_run.used_table_mask = used_table_mask;
             self.mdei_run.live_serial = live_serial;
             self.mdei_run.moved_domains = crate::descriptor::stage::moved_domains();
-            self.mdei_run.seq = crate::descriptor::stage::seq();
+            self.mdei_run.seq = crate::descriptor::stage::buffer_seq();
             self.mdei_run.opened = crate::bufobj::opened();
             self.mdei_run.refresh_epoch = list.refresh_epoch();
             self.mdei_run.tex_writes = list.texture_writes();
@@ -20879,7 +20930,7 @@ impl State {
             }
             if self.live.serial() != self.mdei_run.live_serial
                 || crate::descriptor::stage::moved_domains() != self.mdei_run.moved_domains
-                || crate::descriptor::stage::seq() != self.mdei_run.seq
+                || crate::descriptor::stage::buffer_seq() != self.mdei_run.seq
                 || crate::bufobj::opened() != self.mdei_run.opened
                 || list.refresh_epoch() != self.mdei_run.refresh_epoch
                 || list.texture_writes() != self.mdei_run.tex_writes
@@ -21411,9 +21462,11 @@ impl State {
         }
         if union_vbv_len > 0 {
             self.input_vertex = None;
+            self.ia_mirror.forget_vb();
         }
         if union_has_ibv {
             self.input_index = None;
+            self.ia_mirror.forget_ib();
         }
         self.invalidate_last_draw();
         self.finish_mdei_flush(list, kind, compute, writes_uav);
@@ -21802,9 +21855,11 @@ impl State {
         }
         if vbv_count > 0 {
             self.input_vertex = None;
+            self.ia_mirror.forget_vb();
         }
         if has_ibv {
             self.input_index = None;
+            self.ia_mirror.forget_ib();
         }
         self.invalidate_last_draw();
 
@@ -21975,6 +22030,150 @@ pub(crate) fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12Comman
 /// there (`halves`, their dwords, `HostShader::half_views`) whose view has
 /// an unsigned twin (`crate::halves::twin`): (entry, view, twin). Each half
 /// place's view is counted by its format (`crate::halves::looked`).
+/// `LARP_IA_DEDUP` (default ON; `0`/`off`/`false`/`no` disables): skips redundant
+/// `IASetVertexBuffers` / `IASetIndexBuffer` calls when the resolved host views match
+/// what is already bound on the current `HostList` (`20-tequila 64ef212`, W11C-2).
+fn ia_dedup_for(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+#[inline]
+fn ia_dedup_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| ia_dedup_for(std::env::var("LARP_IA_DEDUP").ok().as_deref()))
+}
+
+#[derive(Clone, Copy, Default)]
+struct HostIaMirror {
+    host_list: u64,
+    known_vb: u32,
+    vb: [D3D12_VERTEX_BUFFER_VIEW; 32],
+    ib: Option<(u64, u32, i32)>,
+}
+
+impl HostIaMirror {
+    #[inline]
+    fn forget(&mut self) {
+        self.known_vb = 0;
+        self.ib = None;
+    }
+
+    #[inline]
+    fn forget_vb(&mut self) {
+        self.known_vb = 0;
+    }
+
+    #[inline]
+    fn forget_ib(&mut self) {
+        self.ib = None;
+    }
+
+    #[inline]
+    fn on_list(&mut self, list_id: u64) {
+        if self.host_list != list_id {
+            self.host_list = list_id;
+            self.known_vb = 0;
+            self.ib = None;
+        }
+    }
+
+    #[inline]
+    fn need_vb(&mut self, list_id: u64, slice: &[D3D12_VERTEX_BUFFER_VIEW]) -> bool {
+        self.on_list(list_id);
+        let n = slice.len().min(32);
+        let mask = if n == 32 { u32::MAX } else { (1u32 << n) - 1 };
+        let same = (self.known_vb & mask) == mask
+            && (0..n).all(|i| {
+                self.vb[i].BufferLocation == slice[i].BufferLocation
+                    && self.vb[i].SizeInBytes == slice[i].SizeInBytes
+                    && self.vb[i].StrideInBytes == slice[i].StrideInBytes
+            });
+        if same {
+            return false;
+        }
+        self.vb[..n].copy_from_slice(&slice[..n]);
+        self.known_vb |= mask;
+        true
+    }
+
+    #[inline]
+    fn need_ib(&mut self, list_id: u64, view: &D3D12_INDEX_BUFFER_VIEW) -> bool {
+        self.on_list(list_id);
+        let key = (view.BufferLocation, view.SizeInBytes, view.Format.0);
+        if self.ib == Some(key) {
+            return false;
+        }
+        self.ib = Some(key);
+        true
+    }
+}
+
+/// Native Windows NVIDIA Blackwell receives `Wait::BlackwellDofAfter` (`UAV -> SRV` /
+/// `ALL_SHADING`, `47-clancy-larp dc046a0`, W11A-6); Wine and non-Blackwell keep
+/// `compute_uav_sync`.
+#[inline]
+fn blackwell_dof_barrier_for(is_blackwell: bool, on_wine: bool) -> bool {
+    is_blackwell && !on_wine
+}
+
+#[cold]
+#[inline(never)]
+fn post_temporal_sync_cold(list: &HostList, ser_dispatched: bool) {
+    if ser_dispatched {
+        crate::barriers::raytracing_uav_sync(list);
+        return;
+    }
+    let is_blackwell = crate::host::host().is_some_and(|h| h.is_nvidia_blackwell());
+    if blackwell_dof_barrier_for(is_blackwell, crate::host::on_wine()) {
+        crate::barriers::wait(list, crate::barriers::Wait::BlackwellDofAfter);
+    } else {
+        crate::barriers::compute_uav_sync(list);
+    }
+}
+
+/// Orders `CS_DistanceWindowEmissivesCulling` (`a1f6cdf8874960a9`) UAV writes before
+/// later queue work (`02-larpcity e06dad52`, W11A-5).
+#[cold]
+#[inline(never)]
+fn order_window_visibility_cold(list: &HostList) {
+    crate::barriers::wait(list, crate::barriers::Wait::WindowVisibility);
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| tracing::info!("window visibility: ordered culling dispatch writes on the GPU"));
+}
+
+/// Invalidates any published `rr::hit` snapshot for `frame` if a `RESOLVE` dispatch
+/// returns early before `rr::hit::snapshot` takes ownership (`57-larp-more-better af6892c`).
+struct RrResolveGuard(Option<u64>);
+
+impl Drop for RrResolveGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(frame) = self.0 {
+            crate::rr::hit::invalidate_for_frame(frame);
+        }
+    }
+}
+
+#[inline]
+fn view_from_parsed(parsed: crate::descriptor::ParsedRecord) -> Option<View> {
+    match parsed {
+        crate::descriptor::ParsedRecord::Staged(r) => crate::descriptor::view_from_record(&r),
+        crate::descriptor::ParsedRecord::Constant(a, s) => Some(View::Constant(a, s)),
+        crate::descriptor::ParsedRecord::Empty => None,
+    }
+}
+
+#[inline]
+fn read_staged_or_view(live: &crate::descriptor::stage::Live, handle: u64) -> Option<View> {
+    match crate::descriptor::read_parsed_record(handle).1 {
+        crate::descriptor::ParsedRecord::Staged(r) => crate::descriptor::stage::find(&r, live)
+            .map(|taken| taken.view().clone())
+            .or_else(|| crate::descriptor::view_from_record(&r)),
+        crate::descriptor::ParsedRecord::Constant(a, s) => Some(View::Constant(a, s)),
+        crate::descriptor::ParsedRecord::Empty => None,
+    }
+}
+
 /// Format of the typed buffer view at a half place (`dword` of table `table`) for `crate::native`.
 fn half_place_format(
     heap: &crate::descriptor::Heap,
@@ -21984,13 +22183,7 @@ fn half_place_format(
 ) -> Option<u32> {
     let handle = table + u64::from(dword / 8) * 32;
     heap.index(handle)?;
-    let view = if let Some(r) = crate::descriptor::staged_record(handle)
-        && let Some(taken) = crate::descriptor::stage::find(&r, live)
-    {
-        Some(taken.view().clone())
-    } else {
-        crate::descriptor::view(handle)
-    };
+    let view = read_staged_or_view(live, handle);
     crate::halves::buffer_format(view.as_ref()?)
 }
 
@@ -22005,15 +22198,7 @@ fn half_twins_into(
         let k = dword / 8;
         let handle = table + u64::from(k) * 32;
         // (An entry past the heap's end has no record: the list names the null slot.)
-        let view = if heap.index(handle).is_none() {
-            None
-        } else if let Some(r) = crate::descriptor::staged_record(handle)
-            && let Some(taken) = crate::descriptor::stage::find(&r, live)
-        {
-            Some(taken.view().clone())
-        } else {
-            crate::descriptor::view(handle)
-        };
+        let view = heap.index(handle).and_then(|_| read_staged_or_view(live, handle));
         if let Some(twin) = crate::halves::looked(view.as_ref())
             && let Some(view) = view
             && !twins.iter().any(|w: &(u32, View, View)| w.0 == k)
@@ -24021,6 +24206,7 @@ impl LogicalState {
         s.index = self.index;
         s.input_vertex = None;
         s.input_index = None;
+        s.ia_mirror.forget();
         if self.targets_set {
             s.set_targets_resolved(
                 &self.target_handles,
@@ -24228,6 +24414,66 @@ impl LogicalState {
 }
 
 impl State {
+    /// Resolves `(source_resource_id, Option<[refl_w, refl_h]>)` for `rr::hit::RESOLVE`
+    /// (`71883e40620a567a`) from the bound shader-visible view heap and compute root tables
+    /// (`57-larp-more-better af6892c`, W11C+-4).
+    fn rr_resolve_lookup(&self) -> Option<(usize, Option<[f32; 2]>)> {
+        let heap = match self.heaps[0] {
+            0 => return None,
+            h => crate::descriptor::heap(h as This),
+        };
+        if heap.samplers() || heap.host().is_none() {
+            return None;
+        }
+        let heap_start = heap.start;
+        let heap_end = heap.end();
+        let (slot, dwords) = crate::rr::hit::VIEW;
+        let Root::Table(base) = self.roots_ref(true).get(slot)? else {
+            return None;
+        };
+        let view_handle = crate::rr::hit::checked_descriptor_handle(*base, dwords, heap_start, heap_end)?;
+        heap.index(view_handle)?;
+        let View::Shader(source, _) = crate::descriptor::view(view_handle)? else {
+            return None;
+        };
+        let cbv_refl_size = (|| {
+            let (cb_slot, cb_dwords) = crate::rr::hit::REFL_CBV;
+            let Root::Table(cb_base) = self.roots_ref(true).get(cb_slot)? else {
+                return None;
+            };
+            let cb_handle =
+                crate::rr::hit::checked_descriptor_handle(*cb_base, cb_dwords, heap_start, heap_end)?;
+            heap.index(cb_handle)?;
+            let View::Constant(addr, size) = crate::descriptor::view(cb_handle)? else {
+                return None;
+            };
+            crate::rr::hit::read_cbv_refl_size(addr, size)
+        })();
+        Some((source, cbv_refl_size))
+    }
+
+    #[inline]
+    fn arm_rr_resolve_guard(&self) -> RrResolveGuard {
+        RrResolveGuard(
+            (crate::dlss::rr_active()
+                && crate::rr::hit::wanted()
+                && crate::pipeline::first_program_is(self.pipeline as This, crate::rr::hit::RESOLVE))
+            .then(crate::frame::current),
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn snapshot_rr_resolve(&self, list: &HostList, rr_guard: &mut RrResolveGuard) {
+        if let Some(frame) = rr_guard.0
+            && let Some((source, cbv_refl_size)) = self.rr_resolve_lookup()
+        {
+            // Disarm: `rr::hit::snapshot` owns invalidation on any failure path from here.
+            rr_guard.0 = None;
+            crate::rr::hit::snapshot(list, source, cbv_refl_size, frame);
+        }
+    }
+
     /// Marks all populated host/fixed-function state dirty without needing a `&HostList`.
     fn set_again_pending(&mut self) {
         self.clear_rect_indirect_cache();
@@ -24238,6 +24484,7 @@ impl State {
         self.host_heaps_staged = false;
         self.input_vertex = None;
         self.input_index = None;
+        self.ia_mirror.forget();
         self.ff_host_set = 0;
         self.host_topology = 0;
         let mut dirty = FF_TARGETS;
@@ -25643,5 +25890,70 @@ mod r2_integration_tests {
         assert!(!should_try_workgraph_cull_mesh_bridge(true, 1, true, 12, 8, true, true, false));
         assert!(!should_try_workgraph_cull_mesh_bridge(true, 1, true, 12, 64, true, false, false));
         assert!(!should_try_workgraph_cull_mesh_bridge(true, 1, true, 12, 64, true, true, true));
+    }
+
+    #[test]
+    fn ia_dedup_flag_defaults_on_and_rejects_off_words() {
+        assert!(ia_dedup_for(None));
+        assert!(ia_dedup_for(Some("1")));
+        assert!(ia_dedup_for(Some("on")));
+        assert!(ia_dedup_for(Some("true")));
+        assert!(ia_dedup_for(Some("yes")));
+        assert!(!ia_dedup_for(Some("0")));
+        assert!(!ia_dedup_for(Some("off")));
+        assert!(!ia_dedup_for(Some("FALSE")));
+        assert!(!ia_dedup_for(Some(" no ")));
+    }
+
+    #[test]
+    fn host_ia_mirror_dedups_and_invalidates_cleanly() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT};
+        let vb0 = D3D12_VERTEX_BUFFER_VIEW { BufferLocation: 0x1000, SizeInBytes: 64, StrideInBytes: 16 };
+        let vb0_alt = D3D12_VERTEX_BUFFER_VIEW { BufferLocation: 0x1000, SizeInBytes: 64, StrideInBytes: 32 };
+        let vb1 = D3D12_VERTEX_BUFFER_VIEW { BufferLocation: 0x2000, SizeInBytes: 128, StrideInBytes: 8 };
+        let ib0 = D3D12_INDEX_BUFFER_VIEW { BufferLocation: 0x3000, SizeInBytes: 32, Format: DXGI_FORMAT_R16_UINT };
+        let ib1 = D3D12_INDEX_BUFFER_VIEW { BufferLocation: 0x3000, SizeInBytes: 32, Format: DXGI_FORMAT_R32_UINT };
+
+        let mut m = HostIaMirror::default();
+        assert!(m.need_vb(1, &[vb0]));
+        assert!(!m.need_vb(1, &[vb0]));
+        assert!(m.need_ib(1, &ib0));
+        assert!(!m.need_ib(1, &ib0));
+
+        // Stride or format changes re-emit.
+        assert!(m.need_vb(1, &[vb0_alt]));
+        assert!(!m.need_vb(1, &[vb0_alt]));
+        assert!(m.need_ib(1, &ib1));
+        assert!(!m.need_ib(1, &ib1));
+
+        // Growing active VB range re-emits, then shrinking to an identical prefix stays deduped.
+        assert!(m.need_vb(1, &[vb0_alt, vb1]));
+        assert!(!m.need_vb(1, &[vb0_alt, vb1]));
+        assert!(!m.need_vb(1, &[vb0_alt]));
+
+        // Selective invalidation preserves the other binding.
+        m.forget_vb();
+        assert!(m.need_vb(1, &[vb0_alt]));
+        assert!(!m.need_ib(1, &ib1));
+        m.forget_ib();
+        assert!(!m.need_vb(1, &[vb0_alt]));
+        assert!(m.need_ib(1, &ib1));
+
+        // Full forget and host-list ID switch invalidate both.
+        m.forget();
+        assert!(m.need_vb(1, &[vb0]));
+        assert!(m.need_ib(1, &ib0));
+        assert!(m.need_vb(2, &[vb0]));
+        assert!(m.need_ib(2, &ib0));
+        assert!(!m.need_vb(2, &[vb0]));
+        assert!(!m.need_ib(2, &ib0));
+    }
+
+    #[test]
+    fn blackwell_dof_barrier_requires_native_windows_blackwell() {
+        assert!(blackwell_dof_barrier_for(true, false));
+        assert!(!blackwell_dof_barrier_for(true, true));
+        assert!(!blackwell_dof_barrier_for(false, false));
+        assert!(!blackwell_dof_barrier_for(false, true));
     }
 }
