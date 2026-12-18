@@ -472,6 +472,7 @@ pub fn run(
     larp_hle::modules::gameinput::install_minigame(&hash, image.base());
     crate::hooks::population(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    crate::hooks::install_instance_list_guard(&hash, image.base(), image.info().size_of_image as usize);
     crate::weather::install(&hash, image.base(), image.info().size_of_image as usize);
     // 13 non-weather retail 1.0.2.1 logic fixes (default ON; LARP_TITLEFIXES=0 disables).
     crate::titlefixes::install(&hash, image.base(), image.info().size_of_image as usize);
