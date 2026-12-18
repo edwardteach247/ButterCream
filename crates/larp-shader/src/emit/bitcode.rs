@@ -816,10 +816,12 @@ impl Module {
     /// Whether the f32 `x` (or its bits) comes from float arithmetic or filtering, with only
     /// sign changes, selects and joins since. Recurses through neg (`-0.0 - x`) and abs
     /// (`unary.f32` op 6) so loaded NaN payloads are not assumed computed.
+    #[cfg(test)]
     pub(crate) fn is_computed(&self, x: V) -> bool {
         self.is_computed_within(x, &mut { PACKED_HALF_STEPS })
     }
 
+    #[cfg(test)]
     fn is_computed_within(&self, x: V, steps: &mut u32) -> bool {
         let Some(left) = steps.checked_sub(1) else {
             return false;
