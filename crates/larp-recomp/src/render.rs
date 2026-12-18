@@ -1030,17 +1030,58 @@ unsafe fn prefetch_t0_ptr(p: *const u8) {
     let _ = p;
 }
 
+/// Shared Pass 2 (`view -> desc_ptr + prefetcht0`) and Pass 3 (`copy_desc32`)
+/// for [`fill_gfx_table_native`]. Outlined `#[inline(never)]` so SRV, UAV, and
+/// CBV share one compact YMM copy loop (only 1 `vzeroupper` at epilogue, zero
+/// YMM/vzeroupper spills in `fill_gfx_table_native`'s Pass 1) and `null_mask`
+/// (`usize::MAX` for 5-entry SRV/UAV tables, `0` for 1-entry CBV) handles null
+/// fallback branchlessly with zero loop-unswitching duplication.
+#[inline(never)]
+unsafe extern "C" fn fill_gfx_descs_and_copy(
+    chunk: *const u32,
+    ptrs: *mut *const u8,
+    m: usize,
+    dst: *mut u8,
+    desc_off: usize,
+    null_descs: *const *const u8,
+    null_mask: usize,
+) {
+    // SAFETY: caller populated `ptrs[0..m]` with resolved view pointers (or null)
+    // corresponding to `chunk[0..m]` and `dst` holds all target descriptor offsets.
+    unsafe {
+        for j in 0..m {
+            let view = *ptrs.add(j);
+            let desc_ptr = if !view.is_null() {
+                let d = *(view.add(desc_off) as *const *const u8);
+                prefetch_t0_ptr(d);
+                d
+            } else {
+                let e = *chunk.add(j);
+                let kind = if (e as i16) < 0 { 4 } else { ((e >> 12) & 3) as usize };
+                *null_descs.add(kind & null_mask)
+            };
+            *ptrs.add(j) = desc_ptr;
+        }
+        for j in 0..m {
+            let dst_off = ((*chunk.add(j) >> 11) & 0x7FE0) as usize;
+            copy_desc32(*ptrs.add(j), dst.add(dst_off));
+        }
+    }
+}
+
 /// Native Rust replacement for `GFX_TABLE_FILL_RVA` (`+0x4d9efd0`, 544 B —
 /// **Rank #5 exclusive guest hotspot** in Admin ETW C-MID!).
 ///
 /// Kept `#[inline(never)]` so `for i in 0..4` unrolling in
 /// `recomp_bind_gfx_descriptor_tables_alt` does not duplicate 4 copies across
 /// multiple L1I/iTLB pages, with rare dirty-slot callbacks outlined behind
-/// `extern "C"` boundaries so the 3 descriptor-copy loops stay compact with
-/// zero SEH frames and minimal register spills. Uses 3-stage `prefetcht0`
-/// across `views/flags -> view -> desc_ptr` (guarded by `flag == 0 && !view.is_null()`)
-/// and explicit 256-bit copies to hide L1D misses across the 36 KiB `ctx`
-/// view/flag tables and random heap descriptors.
+/// `extern "C"` boundaries. Uses a 16-entry horizontal MLP sweep over two
+/// 64B stack scratch lines (`Pass 1: views + prefetch(view+off)` here, then
+/// shared [`fill_gfx_descs_and_copy`] for `Pass 2: desc + prefetch` and
+/// `Pass 3: copy_desc32`): every `flags[slot]`, `views[slot]`, and `*(view+off)`
+/// is read **once** (eliminating the prior 3x-4x redundant lookahead loads,
+/// 3 nested `i+k < n` bounds branches, and repeated L1 DTLB probes) while
+/// keeping `fill_gfx_table_native` integer-only (zero `vzeroupper`) and compact.
 #[inline(never)]
 unsafe fn fill_gfx_table_native(
     base: usize,
@@ -1048,6 +1089,8 @@ unsafe fn fill_gfx_table_native(
     layout: *const u8,
     dst: *mut u8,
 ) {
+    const CHUNK: usize = 16;
+
     // SAFETY: offsets verified directly against `0x144D9EFD0..0x144D9F1F0` disassembly.
     unsafe {
         let ctx = ring_ctx.sub(0x12780);
@@ -1057,73 +1100,36 @@ unsafe fn fill_gfx_table_native(
         let srv_entries = layout.add(0x18) as *const u32;
         let uav_entries = srv_entries.add(n_srv);
         let cbv_entries = uav_entries.add(n_uav);
-
-        // Prime the first UAV/CBV table entries while the preceding SRV loop runs.
-        #[cfg(target_arch = "x86_64")]
-        if n_srv != 0 {
-            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-            if n_cbv != 0 {
-                let s0 = (*cbv_entries & 0x7FF) as usize;
-                _mm_prefetch((ring_ctx.sub(0xB6C0) as *const u16).add(s0).cast(), _MM_HINT_T0);
-                _mm_prefetch((ring_ctx.sub(0xD240) as *const *const u8).add(s0).cast(), _MM_HINT_T0);
-            }
-            if n_uav != 0 {
-                let s0 = (*uav_entries & 0x7FF) as usize;
-                _mm_prefetch((ring_ctx.sub(0xEDC0) as *const *const u8).add(s0).cast(), _MM_HINT_T0);
-            }
-        }
+        let mut ptrs = [std::mem::MaybeUninit::<*const u8>::uninit(); CHUNK];
+        let ptrs_base = ptrs.as_mut_ptr().cast::<*const u8>();
 
         // 1. SRV entries (`[layout + 0x0B]`).
         if n_srv != 0 {
             let srv_flags = ring_ctx.sub(0xC580) as *mut u16;
             let srv_views = ring_ctx.sub(0x12740) as *mut *const u8;
             let null_srvs = (base + GFX_NULL_SRV_DESCS_RVA) as *const *const u8;
-            for i in 0..n_srv {
-                #[cfg(target_arch = "x86_64")]
-                if i + 1 < n_srv {
-                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-                    if i + 2 < n_srv {
-                        if i + 3 < n_srv {
-                            let s3 = (*srv_entries.add(i + 3) & 0x7FF) as usize;
-                            _mm_prefetch(srv_flags.add(s3).cast(), _MM_HINT_T0);
-                            _mm_prefetch(srv_views.add(s3).cast(), _MM_HINT_T0);
-                        }
-                        let s2 = (*srv_entries.add(i + 2) & 0x7FF) as usize;
-                        if *srv_flags.add(s2) == 0 {
-                            let v2 = *srv_views.add(s2);
-                            if !v2.is_null() {
-                                _mm_prefetch(v2.add(0x18).cast(), _MM_HINT_T0);
-                            }
-                        }
+            let mut i = 0usize;
+            while i < n_srv {
+                let m = (n_srv - i).min(CHUNK);
+                let chunk = srv_entries.add(i);
+                for j in 0..m {
+                    let slot = (*chunk.add(j) & 0x7FF) as usize;
+                    let flag_ptr = srv_flags.add(slot);
+                    let view_ptr = srv_views.add(slot);
+                    let flag_val = *flag_ptr;
+                    let view = if flag_val != 0 {
+                        *flag_ptr = 0;
+                        resolve_dirty_gfx_srv_cold(base, ctx, slot, view_ptr, flag_val)
+                    } else {
+                        *view_ptr
+                    };
+                    if !view.is_null() {
+                        prefetch_t0_ptr(view.add(0x18));
                     }
-                    let s1 = (*srv_entries.add(i + 1) & 0x7FF) as usize;
-                    if *srv_flags.add(s1) == 0 {
-                        let v1 = *srv_views.add(s1);
-                        if !v1.is_null() {
-                            let d1 = *(v1.add(0x18) as *const *const u8);
-                            _mm_prefetch(d1.cast(), _MM_HINT_T0);
-                        }
-                    }
+                    *ptrs_base.add(j) = view;
                 }
-                let e = *srv_entries.add(i);
-                let slot = (e & 0x7FF) as usize;
-                let flag_ptr = srv_flags.add(slot);
-                let view_ptr = srv_views.add(slot);
-                let flag_val = *flag_ptr;
-                let view = if flag_val != 0 {
-                    *flag_ptr = 0;
-                    resolve_dirty_gfx_srv_cold(base, ctx, slot, view_ptr, flag_val)
-                } else {
-                    *view_ptr
-                };
-                let desc_ptr = if !view.is_null() {
-                    *(view.add(0x18) as *const *const u8)
-                } else {
-                    let kind = if (e as i16) < 0 { 4 } else { ((e >> 12) & 3) as usize };
-                    *null_srvs.add(kind)
-                };
-                let dst_off = ((e >> 11) & 0x7FE0) as usize;
-                copy_desc32(desc_ptr, dst.add(dst_off));
+                fill_gfx_descs_and_copy(chunk, ptrs_base, m, dst, 0x18, null_srvs, usize::MAX);
+                i += m;
             }
         }
 
@@ -1131,39 +1137,20 @@ unsafe fn fill_gfx_table_native(
         if n_uav != 0 {
             let uav_views = ring_ctx.sub(0xEDC0) as *const *const u8;
             let null_uavs = (base + GFX_NULL_UAV_DESCS_RVA) as *const *const u8;
-            for i in 0..n_uav {
-                #[cfg(target_arch = "x86_64")]
-                if i + 1 < n_uav {
-                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-                    if i + 2 < n_uav {
-                        if i + 3 < n_uav {
-                            let s3 = (*uav_entries.add(i + 3) & 0x7FF) as usize;
-                            _mm_prefetch(uav_views.add(s3).cast(), _MM_HINT_T0);
-                        }
-                        let s2 = (*uav_entries.add(i + 2) & 0x7FF) as usize;
-                        let v2 = *uav_views.add(s2);
-                        if !v2.is_null() {
-                            _mm_prefetch(v2.add(0x18).cast(), _MM_HINT_T0);
-                        }
+            let mut i = 0usize;
+            while i < n_uav {
+                let m = (n_uav - i).min(CHUNK);
+                let chunk = uav_entries.add(i);
+                for j in 0..m {
+                    let slot = (*chunk.add(j) & 0x7FF) as usize;
+                    let view = *uav_views.add(slot);
+                    if !view.is_null() {
+                        prefetch_t0_ptr(view.add(0x18));
                     }
-                    let s1 = (*uav_entries.add(i + 1) & 0x7FF) as usize;
-                    let v1 = *uav_views.add(s1);
-                    if !v1.is_null() {
-                        let d1 = *(v1.add(0x18) as *const *const u8);
-                        _mm_prefetch(d1.cast(), _MM_HINT_T0);
-                    }
+                    *ptrs_base.add(j) = view;
                 }
-                let e = *uav_entries.add(i);
-                let slot = (e & 0x7FF) as usize;
-                let view = *uav_views.add(slot);
-                let desc_ptr = if !view.is_null() {
-                    *(view.add(0x18) as *const *const u8)
-                } else {
-                    let kind = if (e as i16) < 0 { 4 } else { ((e >> 12) & 3) as usize };
-                    *null_uavs.add(kind)
-                };
-                let dst_off = ((e >> 11) & 0x7FE0) as usize;
-                copy_desc32(desc_ptr, dst.add(dst_off));
+                fill_gfx_descs_and_copy(chunk, ptrs_base, m, dst, 0x18, null_uavs, usize::MAX);
+                i += m;
             }
         }
 
@@ -1171,52 +1158,29 @@ unsafe fn fill_gfx_table_native(
         if n_cbv != 0 {
             let cbv_flags = ring_ctx.sub(0xB6C0) as *mut u16;
             let cbv_views = ring_ctx.sub(0xD240) as *mut *const u8;
-            let null_cbv_desc = *((base + GFX_NULL_CBV_DESC_RVA) as *const *const u8);
-            for k in 0..n_cbv {
-                #[cfg(target_arch = "x86_64")]
-                if k + 1 < n_cbv {
-                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-                    if k + 2 < n_cbv {
-                        if k + 3 < n_cbv {
-                            let s3 = (*cbv_entries.add(k + 3) & 0x7FF) as usize;
-                            _mm_prefetch(cbv_flags.add(s3).cast(), _MM_HINT_T0);
-                            _mm_prefetch(cbv_views.add(s3).cast(), _MM_HINT_T0);
-                        }
-                        let s2 = (*cbv_entries.add(k + 2) & 0x7FF) as usize;
-                        if *cbv_flags.add(s2) == 0 {
-                            let v2 = *cbv_views.add(s2);
-                            if !v2.is_null() {
-                                _mm_prefetch(v2.add(0x38).cast(), _MM_HINT_T0);
-                            }
-                        }
+            let null_cbv = (base + GFX_NULL_CBV_DESC_RVA) as *const *const u8;
+            let mut i = 0usize;
+            while i < n_cbv {
+                let m = (n_cbv - i).min(CHUNK);
+                let chunk = cbv_entries.add(i);
+                for j in 0..m {
+                    let slot = (*chunk.add(j) & 0x7FF) as usize;
+                    let flag_ptr = cbv_flags.add(slot);
+                    let view_ptr = cbv_views.add(slot);
+                    let flag_val = *flag_ptr;
+                    let view = if flag_val != 0 {
+                        *flag_ptr = 0;
+                        resolve_dirty_gfx_cbv_cold(base, ctx, slot, view_ptr, flag_val)
+                    } else {
+                        *view_ptr
+                    };
+                    if !view.is_null() {
+                        prefetch_t0_ptr(view.add(0x38));
                     }
-                    let s1 = (*cbv_entries.add(k + 1) & 0x7FF) as usize;
-                    if *cbv_flags.add(s1) == 0 {
-                        let v1 = *cbv_views.add(s1);
-                        if !v1.is_null() {
-                            let d1 = *(v1.add(0x38) as *const *const u8);
-                            _mm_prefetch(d1.cast(), _MM_HINT_T0);
-                        }
-                    }
+                    *ptrs_base.add(j) = view;
                 }
-                let e = *cbv_entries.add(k);
-                let slot = (e & 0x7FF) as usize;
-                let flag_ptr = cbv_flags.add(slot);
-                let view_ptr = cbv_views.add(slot);
-                let flag_val = *flag_ptr;
-                let view = if flag_val != 0 {
-                    *flag_ptr = 0;
-                    resolve_dirty_gfx_cbv_cold(base, ctx, slot, view_ptr, flag_val)
-                } else {
-                    *view_ptr
-                };
-                let desc_ptr = if !view.is_null() {
-                    *(view.add(0x38) as *const *const u8)
-                } else {
-                    null_cbv_desc
-                };
-                let dst_off = ((e >> 11) & 0x7FE0) as usize;
-                copy_desc32(desc_ptr, dst.add(dst_off));
+                fill_gfx_descs_and_copy(chunk, ptrs_base, m, dst, 0x38, null_cbv, 0);
+                i += m;
             }
         }
     }
@@ -2072,224 +2036,156 @@ unsafe extern "C" fn fill_missing_mapped_slots_wide_cold(
     dirty
 }
 
-/// Core implementation of `vic_BindDrawVertexStreams` (`+0x0033cc0`).
-#[inline(always)]
-unsafe fn bind_draw_vertex_streams_inner(geom: *const u8, mask_ptr: *const u32, base: usize) -> u32 {
-    // SAFETY: verified instruction-for-instruction against `+0x0033cc0..+0x003445f`.
+/// Outlined mesh-shader geometry path (`140033db0..140033f68`) so its call sites
+/// and register pressure stay out of the standard IA vertex-stream binding fast path.
+#[inline(never)]
+unsafe extern "C" fn bind_mesh_vertex_streams_out(
+    geom: *const u8,
+    ctx: *mut u8,
+    ctx_slot: *const *mut u8,
+) -> u32 {
+    let base = IMAGE_BASE.load(Relaxed);
     unsafe {
-        // Prefetch `geom` and `mask_ptr` immediately so they overlap the TLS -> ctx -> pipe loads.
-        #[cfg(target_arch = "x86_64")]
-        {
-            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-            _mm_prefetch(geom.cast(), _MM_HINT_T0);
-            _mm_prefetch(mask_ptr.cast(), _MM_HINT_T0);
-        }
-
-        // Single inline TLS lookup + lazy init check (replaces 16 `tls::redirect` calls!).
-        let tls = super::sync::current_title_tls_block();
-        if tls.add(0x08).read() == 0 {
-            tls_lazy_init_cold(base);
-        }
-        let ctx_slot = tls.add(0x12a8) as *const *mut u8;
-        let mut ctx = ctx_slot.read();
-        let pipe = *(ctx.add(0x12328) as *const *const u8);
-
-        let p79 = *pipe.add(0x79);
-        if *ctx.add(0x1237d) != p79 {
-            *ctx.add(0x1237d) = p79;
-            let bit18 = u64::from(*ctx.add(0x123fd) != p79) << 18;
-            let dirty_ptr = ctx.add(0x12520) as *mut u64;
-            dirty_ptr.write((dirty_ptr.read() & !0x4_0000u64) | bit18);
-        }
-
-        let p8 = *(pipe.add(0x08) as *const *const u8);
-        if !p8.is_null()
-            && ((*(p8.add(0x50) as *const u64) & 0x0300_0000_0000_0000) == 0x0300_0000_0000_0000)
-        {
-            // Mesh-shader geometry path (`140033db0..140033f68`).
-            let check_ready: MeshCheckReadyFn = std::mem::transmute(base + MESH_CHECK_READY_RVA);
-            if check_ready(*(geom.add(0x40) as *const *const u8)) == 0 {
-                return 0;
-            }
-            if *(ctx.add(0x12320) as *const usize) != 0 {
-                (ctx.add(0x12320) as *mut usize).write(0);
-                *ctx.add(0x12522) |= 0x80;
-            }
-            clear_vertex_stream_state(ctx);
-
-            let vbuf = *(geom.add(0x08) as *const *const u8);
-            // `pieces.rs` patches both `+0x0033EF9` and `+0x003433E` (`vbuf+0x18` -> `vbuf+0x38`)
-            // so streamed buffers supply their piece GPU address rather than CPU system memory.
-            let learned_ptr = ROOTSIZE_LEARNED.load(Relaxed);
-            let vbuf_off = if learned_ptr != 0 { 0x38 } else { 0x18 };
-            let vptr = *(vbuf.add(vbuf_off) as *const u64);
-            if *(ctx.add(0xda40) as *const u64) != vptr {
-                let stride = ((*(vbuf.add(0x0c) as *const u16)) & 0xfff) as u32;
-                let size = stride.wrapping_mul(*(vbuf.add(0x08) as *const u32));
-                bind_root_cbv0_inline(ctx, vptr, size, base, learned_ptr);
-            }
-
-            let m40 = *(geom.add(0x40) as *const *const *const u8);
-            let m28 = *((*(m40)).add(0x28) as *const usize);
-            let bind_geom: MeshBindGeomFn = std::mem::transmute(base + MESH_BIND_GEOM_RVA);
-            bind_geom(ctx_slot.read(), m28);
-            return 2;
-        }
-
-        // Prefetch `vbuf0` and `decl` (and reuse those loads on the common fast path
-        // where `(tls[0x8a0] & 0x09) != 0x09` skips `PRE_DRAW_NOTIFY_RVA`).
-        let mut p8 = p8;
-        let mut vbuf0 = std::ptr::null::<u8>();
-        let mut decl_cached = std::ptr::null::<u8>();
-        if !p8.is_null() {
-            vbuf0 = *(geom.add(0x08) as *const *const u8);
-            decl_cached = *(geom.add(0x20) as *const *const u8);
-            prefetch_t0_ptr(vbuf0);
-            prefetch_t0_ptr(vbuf0.wrapping_add(0x40));
-            prefetch_t0_ptr(decl_cached);
-            prefetch_t0_ptr(decl_cached.wrapping_add(0x118));
-        }
-
-        // Standard / vertex-pulling geometry path (`140033f6d..14003444c`).
-        if (tls.add(0x8a0).read() & 0x09) == 0x09 {
-            pre_draw_notify_cold(base);
-            ctx = ctx_slot.read();
-            p8 = *(pipe.add(0x08) as *const *const u8);
-            vbuf0 = *(geom.add(0x08) as *const *const u8);
-            decl_cached = *(geom.add(0x20) as *const *const u8);
-        }
-
-        let g10 = *(geom.add(0x10) as *const usize);
-        if *(ctx.add(0x12638) as *const usize) != g10 {
-            (ctx.add(0x12638) as *mut usize).write(g10);
-            *ctx.add(0x12523) |= 0x01;
-        }
-
-        if p8.is_null() {
+        let check_ready: MeshCheckReadyFn = std::mem::transmute(base + MESH_CHECK_READY_RVA);
+        if check_ready(*(geom.add(0x40) as *const *const u8)) == 0 {
             return 0;
         }
-        let v40 = *(vbuf0.add(0x40) as *const *const u8);
-        prefetch_t0_ptr(v40);
-        prefetch_t0_ptr(v40.wrapping_add(0xc0));
-        prefetch_t0_ptr(v40.wrapping_add(0x100));
-
-        if (*p8.add(0x56) & 0x10) != 0 {
-            // Vertex-pulling path (`1400341fc..140034368`).
-            if *(v40 as *const u32) == 0 {
-                return 0;
-            }
-            if *(ctx.add(0x12320) as *const usize) != 0 {
-                (ctx.add(0x12320) as *mut usize).write(0);
-                *ctx.add(0x12522) |= 0x80;
-            }
-            clear_vertex_stream_state(ctx);
-
-            // `pieces.rs` patches both `+0x0033EF9` and `+0x003433E` (`vbuf+0x18` -> `vbuf+0x38`)
-            // so streamed buffers supply their piece GPU address rather than CPU system memory.
-            let learned_ptr = ROOTSIZE_LEARNED.load(Relaxed);
-            let vbuf_off = if learned_ptr != 0 { 0x38 } else { 0x18 };
-            let vptr = *(vbuf0.add(vbuf_off) as *const u64);
-            if *(ctx.add(0xda40) as *const u64) != vptr {
-                let stride = ((*(vbuf0.add(0x0c) as *const u16)) & 0xfff) as u32;
-                let size = stride.wrapping_mul(*(vbuf0.add(0x08) as *const u32));
-                bind_root_cbv0_inline(ctx, vptr, size, base, learned_ptr);
-            }
-            return 1;
-        }
-
-        // Standard IA vertex stream binding (`140033fd3..140034447`).
-        let mut pipe_mask = *(p8.add(0x48) as *const u64);
-        let decl = decl_cached;
-        let elem_arr = *(decl.add(0x118) as *const *const u32);
-        prefetch_t0_ptr(elem_arr.cast());
-        let mut decl_mask = *(decl.add(0x08) as *const u64);
-        let decl_mapped = (*decl.add(0x55) as i8) < 0;
-
-        if *(ctx.add(0x12320) as *const *const u8) != decl {
-            (ctx.add(0x12320) as *mut *const u8).write(decl);
+        if *(ctx.add(0x12320) as *const usize) != 0 {
+            (ctx.add(0x12320) as *mut usize).write(0);
             *ctx.add(0x12522) |= 0x80;
         }
+        clear_vertex_stream_state(ctx);
 
-        if pipe_mask == 0 || decl_mask == 0 {
-            if decl_mapped {
-                (ctx.add(0x12530) as *mut u32).write(0);
-            }
-            return 1;
+        let vbuf = *(geom.add(0x08) as *const *const u8);
+        // `pieces.rs` patches both `+0x0033EF9` and `+0x003433E` (`vbuf+0x18` -> `vbuf+0x38`)
+        // so streamed buffers supply their piece GPU address rather than CPU system memory.
+        let learned_ptr = ROOTSIZE_LEARNED.load(Relaxed);
+        let vbuf_off = if learned_ptr != 0 { 0x38 } else { 0x18 };
+        let vptr = *(vbuf.add(vbuf_off) as *const u64);
+        if *(ctx.add(0xda40) as *const u64) != vptr {
+            let stride = ((*(vbuf.add(0x0c) as *const u16)) & 0xfff) as u32;
+            let size = stride.wrapping_mul(*(vbuf.add(0x08) as *const u32));
+            bind_root_cbv0_inline(ctx, vptr, size, base, learned_ptr);
         }
 
-        // Hoist loop-invariant pointers/masks and accumulate `dirty_vb` & `last_count`
-        // in registers (eliminates per-stream RMW on `ctx+0x12523` and dead stores to
-        // `ctx+0x12530`, cutting L1D traffic on Zen 4 where this fn ran at 73.8 L1DM PTI).
+        let m40 = *(geom.add(0x40) as *const *const *const u8);
+        let m28 = *((*(m40)).add(0x28) as *const usize);
+        let bind_geom: MeshBindGeomFn = std::mem::transmute(base + MESH_BIND_GEOM_RVA);
+        bind_geom(ctx_slot.read(), m28);
+        2
+    }
+}
+
+/// Outlined vertex-pulling path (`1400341fc..140034368`) keeping its call sites out of
+/// the standard IA vertex-stream binding fast path.
+#[inline(never)]
+unsafe extern "C" fn bind_vertex_pulling_streams_out(
+    ctx: *mut u8,
+    vbuf0: *const u8,
+    v40: *const u8,
+) -> u32 {
+    unsafe {
+        if *(v40 as *const u32) == 0 {
+            return 0;
+        }
+        if *(ctx.add(0x12320) as *const usize) != 0 {
+            (ctx.add(0x12320) as *mut usize).write(0);
+            *ctx.add(0x12522) |= 0x80;
+        }
+        clear_vertex_stream_state(ctx);
+
+        // `pieces.rs` patches both `+0x0033EF9` and `+0x003433E` (`vbuf+0x18` -> `vbuf+0x38`)
+        // so streamed buffers supply their piece GPU address rather than CPU system memory.
+        let base = IMAGE_BASE.load(Relaxed);
+        let learned_ptr = ROOTSIZE_LEARNED.load(Relaxed);
+        let vbuf_off = if learned_ptr != 0 { 0x38 } else { 0x18 };
+        let vptr = *(vbuf0.add(vbuf_off) as *const u64);
+        if *(ctx.add(0xda40) as *const u64) != vptr {
+            let stride = ((*(vbuf0.add(0x0c) as *const u16)) & 0xfff) as u32;
+            let size = stride.wrapping_mul(*(vbuf0.add(0x08) as *const u32));
+            bind_root_cbv0_inline(ctx, vptr, size, base, learned_ptr);
+        }
+        1
+    }
+}
+
+/// Core IA vertex-stream binding loop for both `decl_mapped = true` and `false`.
+/// Splitting `decl_mapped` outside the loop removes the per-stream branch and drops
+/// dead loop-carried state (`last_count` on mapped; `slot_table`/`bound_mask`/`max_slot`/
+/// `slot >= 0` on direct), keeping `elem_arr`, `v40`, `override_mask`, and `slot_table`
+/// in registers with zero inner-loop stack spills.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn bind_ia_vertex_streams_loop(
+    ctx: *mut u8,
+    vbuf0: *const u8,
+    v40: *const u8,
+    elem_arr: *const u32,
+    mut pipe_mask: u64,
+    mut decl_mask: u64,
+    decl_mapped: bool,
+    override_mask: u32,
+    base: usize,
+) {
+    unsafe {
         let vb_slots = ctx.add(0x12420) as *mut usize;
         let meta_slots = ctx.add(0x12538) as *mut u64;
-        let slot_table = (base + MAP_VERTEX_SLOT_TABLE_RVA) as *const i32;
-        prefetch_t0_ptr(vb_slots.cast());
-        prefetch_t0_ptr(meta_slots.cast());
-        let override_mask = *mask_ptr;
         let vb_ptr = vbuf0 as usize;
-        let mut max_slot: i32 = -1;
-        let mut bound_mask: u64 = 0;
         let mut elem_idx: usize = 0;
         let mut dirty_vb = false;
-        let mut last_count: u32 = u32::MAX;
 
-        loop {
-            let stream_id = (*elem_arr.add(elem_idx)) >> 26;
-            let slot = if decl_mapped {
-                map_vertex_slot_inline(stream_id, slot_table)
-            } else {
-                elem_idx as i32
-            };
+        if decl_mapped {
+            let slot_table = (base + MAP_VERTEX_SLOT_TABLE_RVA) as *const i32;
+            let mut max_slot: i32 = -1;
+            let mut bound_mask: u64 = 0;
 
-            if slot >= 0 {
-                let s = slot as usize;
-                let p_vb = vb_slots.add(s);
-                let p_meta = meta_slots.add(s);
-                if (override_mask & (1u32 << (stream_id & 31))) != 0 {
-                    let dummy_vb = get_dummy_vb_inline(base);
-                    if p_vb.read() != dummy_vb || p_meta.read() != 4 {
-                        p_vb.write(dummy_vb);
-                        p_meta.write(4);
-                        dirty_vb = true;
-                    }
-                    last_count = (slot + 1) as u32;
-                } else if *v40.add(0x104 + stream_id as usize) != 0 {
-                    let stride_b = *v40.add(0xd0 + stream_id as usize) as u64;
-                    let off_u32 = *(v40.add((stream_id as usize) * 4) as *const u32) as u64;
-                    let packed = (off_u32 << 32) | stride_b;
-                    if p_vb.read() != vb_ptr || p_meta.read() != packed {
-                        p_vb.write(vb_ptr);
-                        p_meta.write(packed);
-                        dirty_vb = true;
-                    }
-                    last_count = (slot + 1) as u32;
-                } else {
-                    if p_vb.read() != 0 {
+            loop {
+                let stream_id = (*elem_arr.add(elem_idx)) >> 26;
+                let slot = map_vertex_slot_inline(stream_id, slot_table);
+
+                if slot >= 0 {
+                    let s = slot as usize;
+                    let p_vb = vb_slots.add(s);
+                    let p_meta = meta_slots.add(s);
+                    if (override_mask & (1u32 << (stream_id & 31))) != 0 {
+                        let dummy_vb = get_dummy_vb_inline(base);
+                        if p_vb.read() != dummy_vb || p_meta.read() != 4 {
+                            p_vb.write(dummy_vb);
+                            p_meta.write(4);
+                            dirty_vb = true;
+                        }
+                    } else if *v40.add(0x104 + stream_id as usize) != 0 {
+                        let stride_b = *v40.add(0xd0 + stream_id as usize) as u64;
+                        let off_u32 = *(v40.add((stream_id as usize) * 4) as *const u32) as u64;
+                        let packed = (off_u32 << 32) | stride_b;
+                        if p_vb.read() != vb_ptr || p_meta.read() != packed {
+                            p_vb.write(vb_ptr);
+                            p_meta.write(packed);
+                            dirty_vb = true;
+                        }
+                    } else if p_vb.read() != 0 {
                         p_vb.write(0);
                         p_meta.write(0);
                         dirty_vb = true;
                     }
-                    last_count = slot as u32;
+                    bound_mask |= 1u64 << (s & 63);
                 }
-                bound_mask |= 1u64 << (s & 63);
+
+                let shift = decl_mask.trailing_zeros().wrapping_add(1);
+                if max_slot <= slot {
+                    max_slot = slot;
+                }
+                pipe_mask = pipe_mask.wrapping_shr(shift);
+                if pipe_mask == 0 {
+                    break;
+                }
+                decl_mask = decl_mask.wrapping_shr(shift);
+                elem_idx += 1;
+                if decl_mask == 0 {
+                    break;
+                }
             }
 
-            let shift = decl_mask.trailing_zeros().wrapping_add(1);
-            if max_slot <= slot {
-                max_slot = slot;
-            }
-            pipe_mask = pipe_mask.wrapping_shr(shift);
-            if pipe_mask == 0 {
-                break;
-            }
-            decl_mask = decl_mask.wrapping_shr(shift);
-            elem_idx += 1;
-            if decl_mask == 0 {
-                break;
-            }
-        }
-
-        if decl_mapped {
             let final_count = if max_slot >= 0 {
                 let limit = (max_slot + 1) as usize;
                 if limit <= 64 {
@@ -2319,21 +2215,181 @@ unsafe fn bind_draw_vertex_streams_inner(geom: *const u8, mask_ptr: *const u32, 
                 0
             };
             (ctx.add(0x12530) as *mut u32).write(final_count);
-        } else if last_count != u32::MAX {
+        } else {
+            let mut last_count: u32;
+
+            loop {
+                let stream_id = (*elem_arr.add(elem_idx)) >> 26;
+                let s = elem_idx;
+                let p_vb = vb_slots.add(s);
+                let p_meta = meta_slots.add(s);
+                if (override_mask & (1u32 << (stream_id & 31))) != 0 {
+                    let dummy_vb = get_dummy_vb_inline(base);
+                    if p_vb.read() != dummy_vb || p_meta.read() != 4 {
+                        p_vb.write(dummy_vb);
+                        p_meta.write(4);
+                        dirty_vb = true;
+                    }
+                    last_count = (s + 1) as u32;
+                } else if *v40.add(0x104 + stream_id as usize) != 0 {
+                    let stride_b = *v40.add(0xd0 + stream_id as usize) as u64;
+                    let off_u32 = *(v40.add((stream_id as usize) * 4) as *const u32) as u64;
+                    let packed = (off_u32 << 32) | stride_b;
+                    if p_vb.read() != vb_ptr || p_meta.read() != packed {
+                        p_vb.write(vb_ptr);
+                        p_meta.write(packed);
+                        dirty_vb = true;
+                    }
+                    last_count = (s + 1) as u32;
+                } else {
+                    if p_vb.read() != 0 {
+                        p_vb.write(0);
+                        p_meta.write(0);
+                        dirty_vb = true;
+                    }
+                    last_count = s as u32;
+                }
+
+                let shift = decl_mask.trailing_zeros().wrapping_add(1);
+                pipe_mask = pipe_mask.wrapping_shr(shift);
+                if pipe_mask == 0 {
+                    break;
+                }
+                decl_mask = decl_mask.wrapping_shr(shift);
+                elem_idx += 1;
+                if decl_mask == 0 {
+                    break;
+                }
+            }
+
             (ctx.add(0x12530) as *mut u32).write(last_count);
         }
 
         if dirty_vb {
             *ctx.add(0x12523) |= 0x20;
         }
+    }
+}
 
+/// Core implementation of `vic_BindDrawVertexStreams` (`+0x0033cc0`).
+#[inline(always)]
+unsafe fn bind_draw_vertex_streams_inner(geom: *const u8, mask_ptr: *const u32) -> u32 {
+    // SAFETY: verified instruction-for-instruction against `+0x0033cc0..+0x003445f`.
+    unsafe {
+        // Prefetch `geom` and `mask_ptr` immediately so they overlap the TLS -> ctx -> pipe loads.
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            _mm_prefetch(geom.cast(), _MM_HINT_T0);
+            _mm_prefetch(mask_ptr.cast(), _MM_HINT_T0);
+        }
+
+        // Single inline TLS lookup + lazy init check (replaces 16 `tls::redirect` calls!).
+        let tls = super::sync::current_title_tls_block();
+        if tls.add(0x08).read() == 0 {
+            tls_lazy_init_cold(IMAGE_BASE.load(Relaxed));
+        }
+        let ctx_slot = tls.add(0x12a8) as *const *mut u8;
+        let mut ctx = ctx_slot.read();
+        let pipe = *(ctx.add(0x12328) as *const *const u8);
+
+        let p79 = *pipe.add(0x79);
+        if *ctx.add(0x1237d) != p79 {
+            *ctx.add(0x1237d) = p79;
+            let bit18 = u64::from(*ctx.add(0x123fd) != p79) << 18;
+            let dirty_ptr = ctx.add(0x12520) as *mut u64;
+            dirty_ptr.write((dirty_ptr.read() & !0x4_0000u64) | bit18);
+        }
+
+        let p8 = *(pipe.add(0x08) as *const *const u8);
+        if !p8.is_null()
+            && ((*(p8.add(0x50) as *const u64) & 0x0300_0000_0000_0000) == 0x0300_0000_0000_0000)
+        {
+            return bind_mesh_vertex_streams_out(geom, ctx, ctx_slot);
+        }
+
+        // Prefetch `vbuf0` and `decl` (and reuse those loads on the common fast path
+        // where `(tls[0x8a0] & 0x09) != 0x09` skips `PRE_DRAW_NOTIFY_RVA`).
+        let mut p8 = p8;
+        let mut vbuf0 = std::ptr::null::<u8>();
+        let mut decl_cached = std::ptr::null::<u8>();
+        if !p8.is_null() {
+            vbuf0 = *(geom.add(0x08) as *const *const u8);
+            decl_cached = *(geom.add(0x20) as *const *const u8);
+            prefetch_t0_ptr(vbuf0);
+            prefetch_t0_ptr(vbuf0.wrapping_add(0x40));
+            prefetch_t0_ptr(decl_cached);
+            prefetch_t0_ptr(decl_cached.wrapping_add(0x118));
+        }
+
+        // Standard / vertex-pulling geometry path (`140033f6d..14003444c`).
+        if (tls.add(0x8a0).read() & 0x09) == 0x09 {
+            pre_draw_notify_cold(IMAGE_BASE.load(Relaxed));
+            ctx = ctx_slot.read();
+            p8 = *(pipe.add(0x08) as *const *const u8);
+            vbuf0 = *(geom.add(0x08) as *const *const u8);
+            decl_cached = *(geom.add(0x20) as *const *const u8);
+        }
+
+        let g10 = *(geom.add(0x10) as *const usize);
+        if *(ctx.add(0x12638) as *const usize) != g10 {
+            (ctx.add(0x12638) as *mut usize).write(g10);
+            *ctx.add(0x12523) |= 0x01;
+        }
+
+        if p8.is_null() {
+            return 0;
+        }
+        let v40 = *(vbuf0.add(0x40) as *const *const u8);
+        prefetch_t0_ptr(v40);
+
+        if (*p8.add(0x56) & 0x10) != 0 {
+            return bind_vertex_pulling_streams_out(ctx, vbuf0, v40);
+        }
+
+        // Standard IA vertex stream binding (`140033fd3..140034447`).
+        // Prefetch `v40+0xc0`/`v40+0x100` and `ctx+0x12420` (`vb_slots`) early so
+        // they overlap `decl` reads (`meta_slots` at `ctx+0x12538` shares the
+        // `ctx+0x12520` cache line already touched above).
+        prefetch_t0_ptr(v40.wrapping_add(0xc0));
+        prefetch_t0_ptr(v40.wrapping_add(0x100));
+        prefetch_t0_ptr(ctx.add(0x12420));
+        let pipe_mask = *(p8.add(0x48) as *const u64);
+        let decl = decl_cached;
+        let elem_arr = *(decl.add(0x118) as *const *const u32);
+        prefetch_t0_ptr(elem_arr.cast());
+        let decl_mask = *(decl.add(0x08) as *const u64);
+        let decl_mapped = (*decl.add(0x55) as i8) < 0;
+
+        if *(ctx.add(0x12320) as *const *const u8) != decl {
+            (ctx.add(0x12320) as *mut *const u8).write(decl);
+            *ctx.add(0x12522) |= 0x80;
+        }
+
+        if pipe_mask == 0 || decl_mask == 0 {
+            if decl_mapped {
+                (ctx.add(0x12530) as *mut u32).write(0);
+            }
+            return 1;
+        }
+
+        bind_ia_vertex_streams_loop(
+            ctx,
+            vbuf0,
+            v40,
+            elem_arr,
+            pipe_mask,
+            decl_mask,
+            decl_mapped,
+            *mask_ptr,
+            IMAGE_BASE.load(Relaxed),
+        );
         1
     }
 }
 
 pub extern "win64" fn recomp_bind_draw_vertex_streams(geom: *const u8, mask_ptr: *const u32) -> u32 {
-    let base = IMAGE_BASE.load(Relaxed);
-    unsafe { bind_draw_vertex_streams_inner(geom, mask_ptr, base) }
+    unsafe { bind_draw_vertex_streams_inner(geom, mask_ptr) }
 }
 
 // ---------------------------------------------------------------------------
@@ -2931,6 +2987,196 @@ mod tests {
             for i in 0..total {
                 assert_eq!(&dst[i * 32..(i + 1) * 32], &desc, "({n_srv},{n_uav},{n_cbv}) slot {i}");
             }
+        }
+    }
+
+    #[test]
+    fn fill_gfx_table_native_handles_multi_chunk_sections() {
+        let mut ctx_buf = vec![0u8; 0x13000];
+        let ring_ctx = unsafe { ctx_buf.as_mut_ptr().add(0x12780) };
+
+        let make_desc = |tag: u8| -> [u8; 32] {
+            let mut d = [0u8; 32];
+            for (i, b) in d.iter_mut().enumerate() {
+                *b = tag.wrapping_mul(13).wrapping_add(i as u8);
+            }
+            d
+        };
+        let descs: Vec<[u8; 32]> = (1..=60u8).map(make_desc).collect();
+        let null_srv_descs: Vec<[u8; 32]> = (0xa0..0xa5u8).map(make_desc).collect();
+        let null_uav_descs: Vec<[u8; 32]> = (0xb0..0xb5u8).map(make_desc).collect();
+        let null_cbv_desc = make_desc(0xc0);
+
+        let mut views = vec![[0usize; 8]; 60];
+        for i in 0..60 {
+            views[i][0x18 / 8] = descs[i].as_ptr() as usize;
+            views[i][0x38 / 8] = descs[i].as_ptr() as usize;
+        }
+        let mut null_globals = vec![0usize; 12];
+        for k in 0..5 {
+            null_globals[k] = null_srv_descs[k].as_ptr() as usize;
+            null_globals[6 + k] = null_uav_descs[k].as_ptr() as usize;
+        }
+        null_globals[11] = null_cbv_desc.as_ptr() as usize;
+        let fake_base = (null_globals.as_ptr() as usize).wrapping_sub(GFX_NULL_SRV_DESCS_RVA);
+
+        unsafe {
+            let srv_views = ring_ctx.sub(0x12740) as *mut *const u8;
+            let uav_views = ring_ctx.sub(0xEDC0) as *mut *const u8;
+            let cbv_views = ring_ctx.sub(0xD240) as *mut *const u8;
+            for i in 0..19 {
+                if i % 5 != 4 {
+                    *srv_views.add(i) = views[i].as_ptr().cast();
+                }
+            }
+            for i in 0..18 {
+                if i % 6 != 5 {
+                    *uav_views.add(i) = views[20 + i].as_ptr().cast();
+                }
+            }
+            for i in 0..17 {
+                if i % 7 != 6 {
+                    *cbv_views.add(i) = views[40 + i].as_ptr().cast();
+                }
+            }
+        }
+
+        let enc = |slot: u32, kind: u32, neg: bool, dst_slot: u32| -> u32 {
+            slot | (kind << 12) | (u32::from(neg) << 15) | ((dst_slot * 32) << 11)
+        };
+        let mut entries = Vec::new();
+        let mut expected: Vec<&[u8; 32]> = Vec::new();
+        for i in 0..19u32 {
+            let dst_slot = entries.len() as u32;
+            let neg = i == 14;
+            let kind = (i % 4) as u32;
+            entries.push(enc(i, kind, neg, dst_slot));
+            if i % 5 != 4 {
+                expected.push(&descs[i as usize]);
+            } else if neg {
+                expected.push(&null_srv_descs[4]);
+            } else {
+                expected.push(&null_srv_descs[kind as usize]);
+            }
+        }
+        for i in 0..18u32 {
+            let dst_slot = entries.len() as u32;
+            let kind = (i % 4) as u32;
+            entries.push(enc(i, kind, false, dst_slot));
+            if i % 6 != 5 {
+                expected.push(&descs[20 + i as usize]);
+            } else {
+                expected.push(&null_uav_descs[kind as usize]);
+            }
+        }
+        for i in 0..17u32 {
+            let dst_slot = entries.len() as u32;
+            entries.push(enc(i, 0, false, dst_slot));
+            if i % 7 != 6 {
+                expected.push(&descs[40 + i as usize]);
+            } else {
+                expected.push(&null_cbv_desc);
+            }
+        }
+
+        let mut layout = vec![0u8; 0x18 + entries.len() * 4];
+        layout[0x0B] = 19;
+        layout[0x0D] = 18;
+        layout[0x0F] = 17;
+        for (i, &e) in entries.iter().enumerate() {
+            layout[0x18 + i * 4..0x18 + (i + 1) * 4].copy_from_slice(&e.to_le_bytes());
+        }
+        let mut dst = vec![0u8; entries.len() * 32];
+        unsafe { fill_gfx_table_native(fake_base, ring_ctx, layout.as_ptr(), dst.as_mut_ptr()) };
+        for (i, exp) in expected.iter().enumerate() {
+            assert_eq!(&dst[i * 32..(i + 1) * 32], exp.as_slice(), "multi-chunk slot {i}");
+        }
+    }
+
+    #[test]
+    fn bind_ia_vertex_streams_loop_direct_and_mapped_semantics() {
+        let mut ctx = vec![0u8; 0x12800];
+        let vbuf0 = [0x11u8; 64];
+        let mut v40 = vec![0u8; 0x140];
+        // Stream 0 active: offset 0x100, stride 24. Stream 4 inactive. Stream 5 active: offset 0x200, stride 32.
+        v40[0..4].copy_from_slice(&0x100u32.to_le_bytes());
+        v40[0xd0] = 24;
+        v40[0x104] = 1;
+        v40[5 * 4..5 * 4 + 4].copy_from_slice(&0x200u32.to_le_bytes());
+        v40[0xd0 + 5] = 32;
+        v40[0x104 + 5] = 1;
+
+        // Direct (`decl_mapped = false`): streams 0, 5, 4 at elem_idx 0, 1, 2.
+        let elems = [0u32 << 26, 5u32 << 26, 4u32 << 26];
+        unsafe {
+            // Pre-populate slot 2 so inactive stream 4 must clear it and set dirty_vb.
+            let vb_slots = ctx.as_mut_ptr().add(0x12420) as *mut usize;
+            let meta_slots = ctx.as_mut_ptr().add(0x12538) as *mut u64;
+            vb_slots.add(2).write(0xdead_beef);
+            meta_slots.add(2).write(0x1234);
+            bind_ia_vertex_streams_loop(
+                ctx.as_mut_ptr(),
+                vbuf0.as_ptr(),
+                v40.as_ptr(),
+                elems.as_ptr(),
+                0b111,
+                0b111,
+                false,
+                0,
+                0,
+            );
+            assert_eq!(vb_slots.add(0).read(), vbuf0.as_ptr() as usize);
+            assert_eq!(meta_slots.add(0).read(), (0x100u64 << 32) | 24);
+            assert_eq!(vb_slots.add(1).read(), vbuf0.as_ptr() as usize);
+            assert_eq!(meta_slots.add(1).read(), (0x200u64 << 32) | 32);
+            assert_eq!(vb_slots.add(2).read(), 0);
+            assert_eq!(meta_slots.add(2).read(), 0);
+            assert_eq!((ctx.as_ptr().add(0x12530) as *const u32).read(), 2);
+            assert_ne!(ctx[0x12523] & 0x20, 0);
+
+            // Re-running with identical state must not re-set dirty bit.
+            ctx[0x12523] = 0;
+            bind_ia_vertex_streams_loop(
+                ctx.as_mut_ptr(),
+                vbuf0.as_ptr(),
+                v40.as_ptr(),
+                elems.as_ptr(),
+                0b111,
+                0b111,
+                false,
+                0,
+                0,
+            );
+            assert_eq!(ctx[0x12523] & 0x20, 0);
+        }
+
+        // Mapped (`decl_mapped = true`): stream 0 -> slot 0, stream 4 -> slot 1 (no gaps -> no dummy_vb read).
+        let mut slot_table = [-1i32; 16];
+        // Stream IDs 0 and 4 are both clear in `TRAP_MASK = 0x000f_fff0_08cc_c0ee` (bits 0 and 4 == 0).
+        slot_table[0] = 0;
+        slot_table[4] = 1;
+        let fake_base = (slot_table.as_ptr() as usize).wrapping_sub(MAP_VERTEX_SLOT_TABLE_RVA);
+        let mapped_elems = [0u32 << 26, 4u32 << 26];
+        ctx.fill(0);
+        unsafe {
+            bind_ia_vertex_streams_loop(
+                ctx.as_mut_ptr(),
+                vbuf0.as_ptr(),
+                v40.as_ptr(),
+                mapped_elems.as_ptr(),
+                0b11,
+                0b11,
+                true,
+                0,
+                fake_base,
+            );
+            let vb_slots = ctx.as_ptr().add(0x12420) as *const usize;
+            let meta_slots = ctx.as_ptr().add(0x12538) as *const u64;
+            assert_eq!(vb_slots.add(0).read(), vbuf0.as_ptr() as usize);
+            assert_eq!(meta_slots.add(0).read(), (0x100u64 << 32) | 24);
+            assert_eq!(vb_slots.add(1).read(), 0);
+            assert_eq!((ctx.as_ptr().add(0x12530) as *const u32).read(), 2);
+            assert_ne!(ctx[0x12523] & 0x20, 0);
         }
     }
 }
