@@ -5139,22 +5139,27 @@ enum SlotMirror {
     },
 }
 
-/// Minimum changed buffer slots before fanning out across `HeapMirrorPool`
-/// (`~10-20 us` condvar wake vs `~1-2 ms` serial work at 64 slots).
-const HEAP_PASS_PAR_MIN_SLOTS: usize = 64;
+/// Minimum changed buffer slots before fanning out across `HeapMirrorPool`.
+/// Serial mirroring of `< 512` slots takes `< 0.35 ms` on the caller, whereas
+/// waking sleeping `larp-heap-mirror-*` threads against `HIGHEST`-priority
+/// recording workers on 8C/16T incurred `2.4–5.4 ms` Windows scheduling tails
+/// (`slots=205 pool=5.4 ms`, `slots=442 pool=3.4 ms`).
+const HEAP_PASS_PAR_MIN_SLOTS: usize = 512;
 
-/// Computes `(wake_helpers, chunk_size)` for `HeapMirrorPool::run`: scales
-/// total workers to `slots_len / 32` (clamped to `1..=helpers + 1`) so small
-/// bursts don't oversubscribe while `256+`-slot bursts fan out across all
-/// helpers with dynamic `16..=128` work-stealing chunks.
+/// Computes `(wake_helpers, chunk_size)` for `HeapMirrorPool::run`: stays
+/// serial below [`HEAP_PASS_PAR_MIN_SLOTS`], then scales conservatively at 1
+/// additional helper per 256 slots (`1` helper at `512..767`, `2` at `768..1023`,
+/// `3` at `1024..1279`, full `helpers` at `>= 2048` on 8-worker pools) with
+/// `32..=128` work-stealing chunks so large streaming bursts keep parallel
+/// throughput without small-pass OS wakeup spikes.
 #[inline]
 fn heap_mirror_dispatch_plan(slots_len: usize, helpers: usize) -> (usize, usize) {
     if helpers == 0 || slots_len < HEAP_PASS_PAR_MIN_SLOTS {
         return (0, 128);
     }
-    let total_workers = (slots_len / 32).clamp(1, helpers + 1);
+    let total_workers = (slots_len / 256).clamp(2, helpers + 1);
     let wake_helpers = total_workers - 1;
-    let chunk = (slots_len / (total_workers * 4)).clamp(16, 128);
+    let chunk = (slots_len / (total_workers * 4)).clamp(32, 128);
     (wake_helpers, chunk)
 }
 
@@ -5903,9 +5908,29 @@ fn run_heap_pass_core(
     // Fast skip: if every slot came from `buffer_changes()`, `was_written` is
     // true for all of them so `defer_taken` can never fire.
     if may_add_non_written && slots.len() > written_slots.len() {
+        /// Small stack-allocated 32-entry direct-mapped cache for `(from, to) -> bool`
+        /// queries during `slots.retain` (`(0, 0)` is an unused sentinel because
+        /// `should_skip_stale_taken_slot` guarantees `to > from`). Avoids repeated
+        /// `regions::touches_taken` / `shadow::keep_mirror` lock+BTreeMap lookups
+        /// when thousands of stale slots sorted by descriptor index interleave
+        /// multiple distinct watch ranges.
+        struct WatchBoolCache([((u64, u64), bool); 32]);
+        impl WatchBoolCache {
+            #[inline(always)]
+            fn get_or_compute(&mut self, from: u64, to: u64, f: impl FnOnce(u64, u64) -> bool) -> bool {
+                let idx = (((from >> 6) ^ (to >> 6) ^ (from >> 18)) as usize) & 31;
+                let entry = &mut self.0[idx];
+                if entry.0 == (from, to) {
+                    return entry.1;
+                }
+                let v = f(from, to);
+                *entry = ((from, to), v);
+                v
+            }
+        }
         let mut w_pos = 0usize;
-        let mut last_taken: Option<((u64, u64), bool)> = None;
-        let mut last_reg: Option<((u64, u64), bool)> = None;
+        let mut taken_cache = WatchBoolCache([((0, 0), false); 32]);
+        let mut reg_cache = WatchBoolCache([((0, 0), false); 32]);
         slots.retain(|&index| {
             while w_pos < written_slots.len() && written_slots[w_pos] < index {
                 w_pos += 1;
@@ -5915,31 +5940,14 @@ fn run_heap_pass_core(
                 index,
                 was_written,
                 |from, to| {
-                    if let Some((k, v)) = last_taken
-                        && k == (from, to)
-                    {
-                        return v;
-                    }
-                    let v = crate::regions::touches_taken(from as usize, (to - from) as usize);
-                    last_taken = Some(((from, to), v));
-                    v
+                    taken_cache.get_or_compute(from, to, |from, to| {
+                        crate::regions::touches_taken(from as usize, (to - from) as usize)
+                    })
                 },
                 |from, to| {
-                    if let Some((k, v)) = last_reg
-                        && k == (from, to)
-                    {
-                        return v;
-                    }
-                    let v = crate::shadow::keep_mirror(from, to - from);
-                    last_reg = Some(((from, to), v));
-                    v
+                    reg_cache.get_or_compute(from, to, |from, to| crate::shadow::keep_mirror(from, to - from))
                 },
-                || {
-                    matches!(
-                        heap.handle(index).and_then(crate::descriptor::view),
-                        Some(crate::descriptor::View::Placed(_, resource, _)) if resource[0] == 1
-                    )
-                },
+                || heap.handle(index).is_some_and(crate::descriptor::is_live_placed_buffer),
             )
         });
     } else {
@@ -25730,19 +25738,19 @@ mod stale_taken_slot_tests {
     #[test]
     fn heap_mirror_dispatch_plan_scales_workers_and_chunks() {
         use super::{HEAP_PASS_PAR_MIN_SLOTS, heap_mirror_dispatch_plan};
-        assert_eq!(HEAP_PASS_PAR_MIN_SLOTS, 64);
+        assert_eq!(HEAP_PASS_PAR_MIN_SLOTS, 512);
         assert_eq!(heap_mirror_dispatch_plan(0, 7), (0, 128));
-        assert_eq!(heap_mirror_dispatch_plan(63, 7), (0, 128));
-        assert_eq!(heap_mirror_dispatch_plan(477, 0), (0, 128));
-        // 64..255 scales total workers to slots / 32 so small batches don't wake all helpers.
-        assert_eq!(heap_mirror_dispatch_plan(64, 7), (1, 16));
-        assert_eq!(heap_mirror_dispatch_plan(96, 7), (2, 16));
-        assert_eq!(heap_mirror_dispatch_plan(128, 7), (3, 16));
-        // 256+ fans out across all 7 helpers (8 threads total) with dynamic chunks.
-        assert_eq!(heap_mirror_dispatch_plan(256, 7), (7, 16));
-        assert_eq!(heap_mirror_dispatch_plan(477, 7), (7, 16));
-        assert_eq!(heap_mirror_dispatch_plan(772, 7), (7, 24));
-        assert_eq!(heap_mirror_dispatch_plan(1940, 7), (7, 60));
+        assert_eq!(heap_mirror_dispatch_plan(205, 7), (0, 128));
+        assert_eq!(heap_mirror_dispatch_plan(511, 7), (0, 128));
+        assert_eq!(heap_mirror_dispatch_plan(2048, 0), (0, 128));
+        // 512..2047 scales conservatively at 1 extra helper per 256 slots.
+        assert_eq!(heap_mirror_dispatch_plan(512, 7), (1, 64));
+        assert_eq!(heap_mirror_dispatch_plan(768, 7), (2, 64));
+        assert_eq!(heap_mirror_dispatch_plan(1024, 7), (3, 64));
+        assert_eq!(heap_mirror_dispatch_plan(1285, 7), (4, 64));
+        // 2048+ fans out across all 7 helpers (8 threads total) with dynamic 64..=128 chunks.
+        assert_eq!(heap_mirror_dispatch_plan(2048, 7), (7, 64));
+        assert_eq!(heap_mirror_dispatch_plan(3759, 7), (7, 117));
         assert_eq!(heap_mirror_dispatch_plan(8192, 7), (7, 128));
     }
 
