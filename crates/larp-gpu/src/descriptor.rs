@@ -868,6 +868,11 @@ impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         shader_heaps_change(|heaps| heaps.retain(|&(_, _, h, _)| h != at));
+        // Defer dropping the host descriptor heap until in-flight GPU work
+        // that may still have it bound finishes (`56-mothercore da828bd`, GPL-3.0-or-later).
+        if let Some(Some(host)) = self.host.take() {
+            crate::host::retire(host);
+        }
     }
 }
 
