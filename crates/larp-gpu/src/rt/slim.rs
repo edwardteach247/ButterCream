@@ -578,7 +578,7 @@ pub(super) fn compact_waiting(
         return;
     }
     // Flush any coalesced pending RT build barriers before recording compaction copies (`17-revive`).
-    crate::barriers::rt_settle(l);
+    let settled = crate::barriers::rt_settle(l);
     l.mark_gpu_work();
     l.note_rt_write();
     if compute_pending.is_some()
@@ -588,8 +588,9 @@ pub(super) fn compact_waiting(
     }
     crate::cardzones::own(l, "layer: ray-tracing rehydrate compactions (LARP_RT_REHYDRATE_SLIM)");
     // Scoped per-resource AS buffer barriers on only the deduplicated source/destination
-    // slabs instead of a full-GPU NULL-resource UAV drain.
-    {
+    // slabs instead of a full-GPU NULL-resource UAV drain (skipped when `rt_settle` just
+    // emitted the enhanced global barrier covering `BUILD_RTAS|COPY_RTAS -> COPY_RTAS`).
+    if !super::enhanced_barriers() || !settled {
         use windows::core::Interface;
         let mut seen: Vec<*mut std::ffi::c_void> = Vec::with_capacity(jobs.len() * 2);
         let mut add_res = |res: &ID3D12Resource| {
