@@ -383,54 +383,52 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 // overlaps this iteration's weight math; the value is unused when
                 // this record ends the cell's probe list.
                 uint3 pRawNext = probeBuf.Load3(raw_off(probeBase, (probeIdx + gridStride) * 12u));
-                // W11B-6a (`04-jaxe 6a57cb3`): skip non-finite probe depths (+Inf/NaN; -Inf broke above),
-                // preserving the prefetched next-layer record.
-                if ((asuint(pZ) & 0x7f800000u) == 0x7f800000u)
+                // W11B-6a (`04-jaxe 6a57cb3`): skip non-finite probe depths (+Inf/NaN; -Inf broke above)
+                // while preserving the single prefetch loop latch and the last-record stop bit in pWord0.
+                if ((pRaw.y & 0x7f800000u) != 0x7f800000u)
                 {
-                    pRaw = pRawNext;
-                    continue;
-                }
-                float2 pUV  = (float2(pWord0 & 8191u, (pWord0 >> 13u) & 8191u) + 0.5f) * cam68.zw;
-                float2 pNdc = float2(mad(pUV.x, 2.0f, -1.0f), mad(pUV.y, -2.0f, 1.0f));
-                float3 pPos = reconstruct_ray(pNdc, cam8, cam24, cam40) * pZ;
-                float3 pN   = decode_norm8x3(pRaw.z);
+                    float2 pUV  = (float2(pWord0 & 8191u, (pWord0 >> 13u) & 8191u) + 0.5f) * cam68.zw;
+                    float2 pNdc = float2(mad(pUV.x, 2.0f, -1.0f), mad(pUV.y, -2.0f, 1.0f));
+                    float3 pPos = reconstruct_ray(pNdc, cam8, cam24, cam40) * pZ;
+                    float3 pN   = decode_norm8x3(pRaw.z);
 
-                float2 dGrid = mad(gridSizeF, pUV, -gridPos);
-                float wSpatial = exp2(-2.88539004f * dot(dGrid, dGrid));
-                float ndot     = max(0.0f, dot(pN, N));
-                float pPlaneD  = abs(dot(pPos, N) + negPlaneD) * invLinearZ;
-                float wPlane   = exp2(-500000.0f * (pPlaneD * pPlaneD));
-                float absDz    = abs(pZ - linearZ);
-                float wDepth   = saturate(mad(-1.33333337f, absDz * invSafeZ, 1.0f));
-                float w        = ((ndot * ndot) * wSpatial) * wPlane * wDepth;
+                    float2 dGrid = mad(gridSizeF, pUV, -gridPos);
+                    float wSpatial = exp2(-2.88539004f * dot(dGrid, dGrid));
+                    float ndot     = max(0.0f, dot(pN, N));
+                    float pPlaneD  = abs(dot(pPos, N) + negPlaneD) * invLinearZ;
+                    float wPlane   = exp2(-500000.0f * (pPlaneD * pPlaneD));
+                    float absDz    = abs(pZ - linearZ);
+                    float wDepth   = saturate(mad(-1.33333337f, absDz * invSafeZ, 1.0f));
+                    float w        = ((ndot * ndot) * wSpatial) * wPlane * wDepth;
 
-                float fbScore = max(0.5f, ndot) / (absDz + 1.0f);
-                if (fbScore > bestFallbackScore)
-                {
-                    bestFallbackScore = fbScore;
-                    bestFallbackIdx   = (int)probeIdx;
-                }
-
-                if (w > 0.0f)
-                {
-                    risWeightSum += w;
-                    float u = hash24_to_unit(probeIdx + bnZBits);
-                    if (u < (w / risWeightSum))
+                    float fbScore = max(0.5f, ndot) / (absDz + 1.0f);
+                    if (fbScore > bestFallbackScore)
                     {
-                        risIdx = (int)probeIdx;
+                        bestFallbackScore = fbScore;
+                        bestFallbackIdx   = (int)probeIdx;
                     }
 
-                    uint  minSlot = 0u;
-                    float minW    = topWeight.x;
-                    if (topWeight.y < minW) { minSlot = 1u; minW = topWeight.y; }
-                    if (topWeight.z < minW) { minSlot = 2u; minW = topWeight.z; }
-                    if (topWeight.w < minW) { minSlot = 3u; minW = topWeight.w; }
-
-                    float key = exp2(log2(u) / w);
-                    if (key > minW)
+                    if (w > 0.0f)
                     {
-                        topIdx    = select(uint4(0u, 1u, 2u, 3u) == minSlot, (int)probeIdx, topIdx);
-                        topWeight = select(uint4(0u, 1u, 2u, 3u) == minSlot, w,             topWeight);
+                        risWeightSum += w;
+                        float u = hash24_to_unit(probeIdx + bnZBits);
+                        if (u < (w / risWeightSum))
+                        {
+                            risIdx = (int)probeIdx;
+                        }
+
+                        uint  minSlot = 0u;
+                        float minW    = topWeight.x;
+                        if (topWeight.y < minW) { minSlot = 1u; minW = topWeight.y; }
+                        if (topWeight.z < minW) { minSlot = 2u; minW = topWeight.z; }
+                        if (topWeight.w < minW) { minSlot = 3u; minW = topWeight.w; }
+
+                        float key = exp2(log2(u) / w);
+                        if (key > minW)
+                        {
+                            topIdx    = select(uint4(0u, 1u, 2u, 3u) == minSlot, (int)probeIdx, topIdx);
+                            topWeight = select(uint4(0u, 1u, 2u, 3u) == minSlot, w,             topWeight);
+                        }
                     }
                 }
 
@@ -636,23 +634,23 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     const bool hasSelProbe = selectedProbe >= 0;
     RWTexture2D<float4> outSpec1Tex = ResourceDescriptorHeap[min(tab1_320.z, NULL_VIEW_SLOT)];
-    if (!doSpec1 || !hasSelProbe)
+    if (!doSpec1 | !hasSelProbe)
     {
         outSpec1Tex[pix] = 0.0f;
     }
-    if (doSpec2 && !hasSelProbe)
+    if (doSpec2 & !hasSelProbe)
     {
         RWTexture2D<float4> outSpec2Tex = ResourceDescriptorHeap[min(tab1_320.w, NULL_VIEW_SLOT)];
         outSpec2Tex[pix] = 0.0f;
     }
 
     uint3 selProbeRaw = 0u;
-    if (hasSelProbe && (doSpec1 || doSpec2 || isEvenPix))
+    if (hasSelProbe & (doSpec1 | doSpec2 | isEvenPix))
     {
         selProbeRaw = probeBuf.Load3(raw_off(probeBase, asuint(selectedProbe) * 12u));
     }
 
-    if (hasSelProbe && (doSpec1 || doSpec2))
+    if (hasSelProbe & (doSpec1 | doSpec2))
     {
         Texture2D<float4> probeAtlasTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 2528u), NULL_VIEW_SLOT)];
         float2 invAtlasSize = WaveReadLaneFirst(asfloat(giBuf.Load2(raw_off(giBase, 1812u))));
@@ -743,7 +741,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     }
 
     // 10. Half-resolution 6-5-5 probe depth-offset output (even pixels only).
-    if (isEvenPix && hasSelProbe)
+    if (isEvenPix & hasSelProbe)
     {
         float2 pNdc = float2(
             mad(cam68.z + cam68.z, (float)(selProbeRaw.x & 8191u) + 0.5f, -1.0f),
