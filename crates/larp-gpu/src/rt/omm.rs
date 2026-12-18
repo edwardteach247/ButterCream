@@ -363,6 +363,20 @@ pub(crate) fn is_capture_active() -> bool {
     CAPTURE_ACTIVE.load(Ordering::Relaxed)
 }
 
+/// Runs `f` only when [`is_capture_active`] is true (single `Relaxed` atomic
+/// branch out when inactive — zero calls, allocations, or locks on RTX 30 / AMD /
+/// disabled hosts).
+#[inline(always)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn capture_if_active<F: FnOnce()>(f: F) -> bool {
+    if is_capture_active() {
+        f();
+        true
+    } else {
+        false
+    }
+}
+
 /// Whether draw-time alpha-source capture should run (`LARP_RT_OMM` active on a supported device).
 #[inline(always)]
 pub(crate) fn active() -> bool {
@@ -915,6 +929,8 @@ pub(crate) struct AlphaSource {
     pub(crate) generation: u64,
     /// Capture path that discovered this source (`Ia`, `Mesh`, or `Bindless`).
     pub(crate) source_kind: SourceKind,
+    /// Whether the pixel shader's foliage sampler prefers `CLAMP` over `WRAP`.
+    pub(crate) sampler_clamp: bool,
     /// Optional `(shadow, title_va)` for refreshing the UV backing buffer before dispatch.
     pub(crate) uv_refresh: Option<(Arc<crate::shadow::Shadow>, u64)>,
     /// Optional tracked host texture copy for `alpha_srv`.
@@ -934,9 +950,116 @@ impl std::fmt::Debug for AlphaSource {
             .field("alpha_srv", &format_args!("{:#x}", self.alpha_srv.ptr))
             .field("generation", &self.generation)
             .field("source_kind", &self.source_kind)
+            .field("sampler_clamp", &self.sampler_clamp)
             .field("keep_len", &self.keep.len())
             .finish()
     }
+}
+
+/// Geometry/vertex/index buffer span extracted from a mesh-shader or bindless
+/// graphics draw (`V5-B1`, adapted from `47-clancy-larp`, GPL-3.0-or-later).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MeshGeomSpan {
+    pub(crate) title_va: u64,
+    pub(crate) len_bytes: u64,
+    pub(crate) dxgi_fmt: u32,
+    pub(crate) stride: u32,
+    pub(crate) is_raw: bool,
+}
+
+/// Unambiguous 2-component UV buffer SRV formats.
+pub(crate) fn is_two_comp_uv_format(dxgi_fmt: u32) -> bool {
+    matches!(
+        DXGI_FORMAT(dxgi_fmt as i32),
+        DXGI_FORMAT_R32G32_FLOAT
+            | DXGI_FORMAT_R16G16_FLOAT
+            | DXGI_FORMAT_R16G16_UNORM
+            | DXGI_FORMAT_R16G16_SNORM
+    )
+}
+
+/// Maps 2-component and packed 4-component DXGI UV formats to [`bake::UvFormat`].
+pub(crate) fn uv_format_of_dxgi(dxgi_fmt: u32) -> Option<bake::UvFormat> {
+    match DXGI_FORMAT(dxgi_fmt as i32) {
+        DXGI_FORMAT_R32G32_FLOAT | DXGI_FORMAT_R32G32B32_FLOAT | DXGI_FORMAT_R32G32B32A32_FLOAT => {
+            Some(bake::UvFormat::F32x2)
+        }
+        DXGI_FORMAT_R16G16_FLOAT | DXGI_FORMAT_R16G16B16A16_FLOAT => Some(bake::UvFormat::F16x2),
+        DXGI_FORMAT_R16G16_UNORM | DXGI_FORMAT_R16G16B16A16_UNORM => Some(bake::UvFormat::U16Unorm2),
+        DXGI_FORMAT_R16G16_SNORM | DXGI_FORMAT_R16G16B16A16_SNORM => Some(bake::UvFormat::I16Snorm2),
+        _ => None,
+    }
+}
+
+/// Typed integer index-only buffer formats excluded from vertex-position span
+/// registration (BLAS geometries match by vertex buffer VA, never index VA).
+pub(crate) fn is_index_only_format(dxgi_fmt: u32) -> bool {
+    matches!(
+        DXGI_FORMAT(dxgi_fmt as i32),
+        DXGI_FORMAT_R16_UINT | DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R8_UINT | DXGI_FORMAT_R8G8B8A8_UINT
+    )
+}
+
+/// Selects the UV stream index and [`bake::UvFormat`] among a mesh-shader or
+/// bindless draw's observed SRV geometry spans: prefers unambiguous 2-component
+/// UV buffers first, falling back to packed 4-component `R16G16B16A16` float/norm
+/// buffers only when another non-index geometry candidate is present.
+pub(crate) fn pick_mesh_uv_index(spans: &[MeshGeomSpan]) -> Option<(usize, bake::UvFormat)> {
+    let valid_uv = |s: &MeshGeomSpan| s.title_va != 0 && s.stride > 0 && s.len_bytes >= u64::from(s.stride);
+    if let Some((idx, fmt)) = spans.iter().enumerate().find_map(|(i, s)| {
+        (valid_uv(s) && is_two_comp_uv_format(s.dxgi_fmt))
+            .then(|| uv_format_of_dxgi(s.dxgi_fmt).map(|f| (i, f)))
+            .flatten()
+    }) {
+        return Some((idx, fmt));
+    }
+    // Packed 4-component fallback (`R16G16B16A16_{FLOAT,UNORM,SNORM}`): require at
+    // least one other non-index geometry buffer so a lone 4-comp position stream is
+    // never mistaken for UVs.
+    let non_index_count = spans
+        .iter()
+        .filter(|s| s.title_va != 0 && s.len_bytes > 0 && !is_index_only_format(s.dxgi_fmt))
+        .count();
+    if non_index_count < 2 {
+        return None;
+    }
+    let is_packed_uv4 = |fmt: u32| {
+        matches!(
+            DXGI_FORMAT(fmt as i32),
+            DXGI_FORMAT_R16G16B16A16_FLOAT
+                | DXGI_FORMAT_R16G16B16A16_UNORM
+                | DXGI_FORMAT_R16G16B16A16_SNORM
+        )
+    };
+    spans
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| valid_uv(s) && is_packed_uv4(s.dxgi_fmt))
+        .min_by_key(|&(i, s)| (i == 0, s.stride))
+        .and_then(|(i, s)| uv_format_of_dxgi(s.dxgi_fmt).map(|f| (i, f)))
+}
+
+/// Whether `spans[idx]` should be registered as a BLAS vertex-position span
+/// key for a mesh/bindless draw whose UV stream is `spans[uv_idx]`.
+pub(crate) fn is_mesh_position_span(spans: &[MeshGeomSpan], idx: usize, uv_idx: usize) -> bool {
+    let Some(span) = spans.get(idx) else {
+        return false;
+    };
+    if span.title_va == 0 || span.len_bytes == 0 || is_index_only_format(span.dxgi_fmt) {
+        return false;
+    }
+    let uv_va = spans.get(uv_idx).map_or(0, |u| u.title_va);
+    let has_distinct_pos = spans.iter().enumerate().any(|(i, s)| {
+        i != uv_idx
+            && s.title_va != 0
+            && s.title_va != uv_va
+            && s.len_bytes > 0
+            && !is_index_only_format(s.dxgi_fmt)
+    });
+    if has_distinct_pos && (idx == uv_idx || span.title_va == uv_va) {
+        return false;
+    }
+    true
 }
 
 /// Maps a `Texture2D` resource's DXGI format to a concrete SRV format valid for
@@ -1142,29 +1265,35 @@ pub(crate) fn has_vertex_source(vertex_va: u64, generation: u64) -> bool {
         .is_some_and(|s| s.generation == generation)
 }
 
-/// Registers an alpha source with an optional enclosing vertex buffer span
-/// (`[vertex_va .. vertex_va + span_bytes)`).
-pub(crate) fn register_vertex_span(
+fn insert_vertex_span_locked(
+    reg: &mut VertexRegistry,
     vertex_va: u64,
     span_bytes: u64,
     pos_stride: u32,
     source: AlphaSource,
 ) -> bool {
-    let mut guard = VERTEX_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
-    let reg = guard.get_or_insert_with(VertexRegistry::new);
+    if vertex_va == 0 {
+        return false;
+    }
+    let span_end = vertex_va.saturating_add(span_bytes);
     if reg.map.get(&vertex_va).is_some_and(|cur| cur.generation == source.generation) {
         if span_bytes > 0 {
             reg.spans
                 .entry(vertex_va)
-                .or_insert((vertex_va.saturating_add(span_bytes), vertex_va, pos_stride));
+                .and_modify(|cur| {
+                    cur.0 = cur.0.max(span_end);
+                    if cur.2 == 0 && pos_stride > 0 {
+                        cur.2 = pos_stride;
+                    }
+                })
+                .or_insert((span_end, vertex_va, pos_stride));
         }
         return false;
     }
     let is_new = !reg.map.contains_key(&vertex_va);
     reg.map.insert(vertex_va, source);
     if span_bytes > 0 {
-        reg.spans
-            .insert(vertex_va, (vertex_va.saturating_add(span_bytes), vertex_va, pos_stride));
+        reg.spans.insert(vertex_va, (span_end, vertex_va, pos_stride));
     }
     if is_new {
         reg.order.push_back(vertex_va);
@@ -1181,6 +1310,63 @@ pub(crate) fn register_vertex_span(
         reg.pending_rebuilds.push_back(vertex_va);
     }
     true
+}
+
+/// Registers an alpha source with an optional enclosing vertex buffer span
+/// (`[vertex_va .. vertex_va + span_bytes)`).
+pub(crate) fn register_vertex_span(
+    vertex_va: u64,
+    span_bytes: u64,
+    pos_stride: u32,
+    source: AlphaSource,
+) -> bool {
+    if vertex_va == 0 {
+        return false;
+    }
+    let mut guard = VERTEX_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    let reg = guard.get_or_insert_with(VertexRegistry::new);
+    insert_vertex_span_locked(reg, vertex_va, span_bytes, pos_stride, source)
+}
+
+/// Registers all position-buffer spans extracted from a mesh-shader or bindless
+/// foliage draw under a single `VERTEX_SOURCES` lock acquisition (`V5-B1`).
+/// Returns the number of newly inserted or updated spans.
+pub(crate) fn register_mesh_spans(
+    spans: &[MeshGeomSpan],
+    uv_idx: usize,
+    source: AlphaSource,
+) -> usize {
+    let mut targets: [usize; 16] = [0; 16];
+    let mut target_len = 0usize;
+    for idx in 0..spans.len() {
+        if is_mesh_position_span(spans, idx, uv_idx) && target_len < targets.len() {
+            let va = spans[idx].title_va;
+            if !targets[..target_len].iter().any(|&prev| spans[prev].title_va == va) {
+                targets[target_len] = idx;
+                target_len += 1;
+            }
+        }
+    }
+    if target_len == 0 {
+        return 0;
+    }
+    let mut guard = VERTEX_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    let reg = guard.get_or_insert_with(VertexRegistry::new);
+    let mut inserted = 0usize;
+    let mut source = Some(source);
+    for (n, &idx) in targets[..target_len].iter().enumerate() {
+        let span = spans[idx];
+        let pos_stride = if span.is_raw { 0 } else { span.stride };
+        let src = if n + 1 == target_len {
+            source.take().expect("last mesh span consumes source")
+        } else {
+            source.as_ref().expect("source live for mesh spans").clone()
+        };
+        if insert_vertex_span_locked(reg, span.title_va, span.len_bytes, pos_stride, src) {
+            inserted += 1;
+        }
+    }
+    inserted
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1523,15 +1709,22 @@ impl BakeWorker {
         self.fence_value += 1;
         let target = self.fence_value;
         // SAFETY: live queue, fence, and Win32 event handle.
+        // `W11A++-2` (`63-sixseven 5b1a1ac`, `fabionfsc`, GPL-3.0-or-later): route
+        // `GetCompletedValue` through `fence_completed_value` so `u64::MAX` device
+        // removal never masquerades as fence completion (never calls `fail()` under locks).
         unsafe {
             if self.queue.Signal(&self.fence, target).is_err() {
                 return false;
             }
-            if self.fence.GetCompletedValue() >= target {
+            let completed = crate::host::fence_completed_value(&self.fence);
+            if completed >= target {
                 return true;
             }
+            if completed == 0 && device.GetDeviceRemovedReason().is_err() {
+                return false;
+            }
             if self.fence.SetEventOnCompletion(target, self.event).is_err() {
-                while self.fence.GetCompletedValue() < target {
+                while crate::host::fence_completed_value(&self.fence) < target {
                     if device.GetDeviceRemovedReason().is_err() {
                         return false;
                     }
@@ -2350,29 +2543,55 @@ fn ensure_pipeline(device: &ID3D12Device) {
     });
 }
 
-static SAMPLER: OnceLock<Option<(ID3D12DescriptorHeap, D3D12_GPU_DESCRIPTOR_HANDLE)>> = OnceLock::new();
+struct BakeSamplers {
+    heap: ID3D12DescriptorHeap,
+    wrap_gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
+    clamp_gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
+    force_clamp: bool,
+}
 
-fn sampler(device: &ID3D12Device) -> Option<&'static (ID3D12DescriptorHeap, D3D12_GPU_DESCRIPTOR_HANDLE)> {
+// SAFETY: COM descriptor heap is free-threaded; GPU handles are POD values.
+unsafe impl Send for BakeSamplers {}
+// SAFETY: same as `Send`.
+unsafe impl Sync for BakeSamplers {}
+
+impl BakeSamplers {
+    #[inline]
+    fn pick(&self, source_clamp: bool) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+        if choose_sampler_clamp(self.force_clamp, source_clamp) {
+            self.clamp_gpu
+        } else {
+            self.wrap_gpu
+        }
+    }
+}
+
+#[inline]
+const fn choose_sampler_clamp(force_clamp: bool, source_clamp: bool) -> bool {
+    force_clamp || source_clamp
+}
+
+static SAMPLER: OnceLock<Option<BakeSamplers>> = OnceLock::new();
+
+fn sampler(device: &ID3D12Device) -> Option<&'static BakeSamplers> {
     SAMPLER
         .get_or_init(|| {
-            let clamp = env_os("LARP_RT_OMM_CLAMP", "CLANCY_RT_OMM_CLAMP")
+            let force_clamp = env_os("LARP_RT_OMM_CLAMP", "CLANCY_RT_OMM_CLAMP")
                 .is_some_and(|v| v == "1");
-            let addr = if clamp {
-                D3D12_TEXTURE_ADDRESS_MODE_CLAMP
-            } else {
-                D3D12_TEXTURE_ADDRESS_MODE_WRAP
-            };
-            // SAFETY: valid sampler heap and description.
+            // SAFETY: valid 2-slot sampler heap (slot 0 = WRAP, slot 1 = CLAMP).
             unsafe {
                 let heap: ID3D12DescriptorHeap = device
                     .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                         Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
-                        NumDescriptors: 1,
+                        NumDescriptors: 2,
                         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                         NodeMask: 0,
                     })
                     .ok()?;
-                let desc = D3D12_SAMPLER_DESC {
+                let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) as usize;
+                let cpu0 = heap.GetCPUDescriptorHandleForHeapStart();
+                let gpu0 = heap.GetGPUDescriptorHandleForHeapStart();
+                let make_desc = |addr| D3D12_SAMPLER_DESC {
                     Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
                     AddressU: addr,
                     AddressV: addr,
@@ -2381,9 +2600,14 @@ fn sampler(device: &ID3D12Device) -> Option<&'static (ID3D12DescriptorHeap, D3D1
                     MaxLOD: f32::MAX,
                     ..Default::default()
                 };
-                device.CreateSampler(&desc, heap.GetCPUDescriptorHandleForHeapStart());
-                let gpu = heap.GetGPUDescriptorHandleForHeapStart();
-                Some((heap, gpu))
+                device.CreateSampler(&make_desc(D3D12_TEXTURE_ADDRESS_MODE_WRAP), cpu0);
+                device.CreateSampler(
+                    &make_desc(D3D12_TEXTURE_ADDRESS_MODE_CLAMP),
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + step },
+                );
+                let wrap_gpu = gpu0;
+                let clamp_gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu0.ptr + step as u64 };
+                Some(BakeSamplers { heap, wrap_gpu, clamp_gpu, force_clamp })
             }
         })
         .as_ref()
@@ -2400,6 +2624,7 @@ pub(crate) struct PreparedItem {
     #[allow(dead_code)]
     uv_gpu_va: u64,
     srv_table: D3D12_GPU_DESCRIPTOR_HANDLE,
+    sampler_gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
     data_va: u64,
     descs_va: u64,
     scratch_va: u64,
@@ -2417,7 +2642,6 @@ pub(crate) struct PreparedBake {
     pipe: &'static BakePipeline,
     bake_heap: ID3D12DescriptorHeap,
     sampler_heap: &'static ID3D12DescriptorHeap,
-    sampler_gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
     inputs_slab: ID3D12Resource,
     scratch_slab: ID3D12Resource,
     pub(crate) items: Vec<PreparedItem>,
@@ -2475,7 +2699,7 @@ pub(crate) fn prepare_pending(
     ensure_pipeline(device);
     let pipe = PIPELINE.get()?.as_ref()?;
     let device5: ID3D12Device5 = device.cast().ok()?;
-    let (sampler_heap, sampler_gpu) = sampler(device)?;
+    let samplers = sampler(device)?;
 
     struct StagedGeom {
         geom: BakeGeometryInput,
@@ -2783,6 +3007,7 @@ pub(crate) fn prepare_pending(
             .source
             .uv_refresh
             .map(|(shadow, title_va)| (shadow, title_va, g.uv_refresh_len));
+        let sampler_gpu = samplers.pick(g.source.sampler_clamp);
         items.push(PreparedItem {
             geometry_index: g.geom.geometry_index,
             generation: g.source.generation,
@@ -2792,6 +3017,7 @@ pub(crate) fn prepare_pending(
             decoded_first: g.geom.decoded_first,
             uv_gpu_va: g.source.uv_gpu_va,
             srv_table,
+            sampler_gpu,
             data_va,
             descs_va,
             scratch_va,
@@ -2813,8 +3039,7 @@ pub(crate) fn prepare_pending(
         dest,
         pipe,
         bake_heap,
-        sampler_heap,
-        sampler_gpu: *sampler_gpu,
+        sampler_heap: &samplers.heap,
         inputs_slab,
         scratch_slab,
         items,
@@ -2835,8 +3060,12 @@ unsafe fn record_prepared_commands(list4: &ID3D12GraphicsCommandList4, prepared:
         list4.SetPipelineState(&prepared.pipe.pso);
         let heaps = [Some(prepared.bake_heap.clone()), Some(prepared.sampler_heap.clone())];
         list4.SetDescriptorHeaps(&heaps);
-        list4.SetComputeRootDescriptorTable(3, prepared.sampler_gpu);
+        let mut last_sampler = 0u64;
         for item in &prepared.items {
+            if item.sampler_gpu.ptr != last_sampler {
+                list4.SetComputeRootDescriptorTable(3, item.sampler_gpu);
+                last_sampler = item.sampler_gpu.ptr;
+            }
             let raw_consts = item.constants.as_u32_slice();
             list4.SetComputeRoot32BitConstants(0, BakeConstants::NUM_32BIT_VALUES, raw_consts.as_ptr().cast(), 0);
             list4.SetComputeRootShaderResourceView(1, item.idx_srv);
@@ -3339,6 +3568,7 @@ mod tests {
             format: Format::TwoState,
             generation: 1,
             source_kind: SourceKind::Ia,
+            sampler_clamp: false,
             uv_refresh: None,
             alpha_host_tex: None,
             keep: vec![uv_buf],
@@ -3377,6 +3607,7 @@ mod tests {
             format: Format::TwoState,
             generation: 42,
             source_kind: SourceKind::Ia,
+            sampler_clamp: false,
             uv_refresh: None,
             alpha_host_tex: None,
             keep: vec![buf],
@@ -3448,5 +3679,243 @@ mod tests {
             crate::rt::rtas_buffer_flags(D3D12_RESOURCE_STATE_COMMON, true),
             (false, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
         );
+    }
+
+    #[test]
+    fn mesh_span_uv_and_position_selection_covers_separate_packed_and_interleaved_layouts() {
+        // Standard mesh-shader foliage layout: raw/structured positions + 2-comp UV + R16 index buffer.
+        let separate = [
+            MeshGeomSpan {
+                title_va: 0x10_0000,
+                len_bytes: 4096,
+                dxgi_fmt: DXGI_FORMAT_R32_TYPELESS.0 as u32,
+                stride: 4,
+                is_raw: true,
+            },
+            MeshGeomSpan {
+                title_va: 0x20_0000,
+                len_bytes: 1024,
+                dxgi_fmt: DXGI_FORMAT_R16G16_UNORM.0 as u32,
+                stride: 4,
+                is_raw: false,
+            },
+            MeshGeomSpan {
+                title_va: 0x30_0000,
+                len_bytes: 2048,
+                dxgi_fmt: DXGI_FORMAT_R16_UINT.0 as u32,
+                stride: 2,
+                is_raw: false,
+            },
+        ];
+        assert_eq!(pick_mesh_uv_index(&separate), Some((1, UvFormat::U16Unorm2)));
+        assert!(is_mesh_position_span(&separate, 0, 1));
+        assert!(!is_mesh_position_span(&separate, 1, 1), "separate UV buffer must not be registered as position");
+        assert!(!is_mesh_position_span(&separate, 2, 1), "index-only buffer must be excluded");
+
+        // Packed 4-component UV fallback when no 2-comp UV exists but another non-index geometry stream exists.
+        let packed = [
+            MeshGeomSpan {
+                title_va: 0x40_0000,
+                len_bytes: 3072,
+                dxgi_fmt: DXGI_FORMAT_UNKNOWN.0 as u32,
+                stride: 12,
+                is_raw: false,
+            },
+            MeshGeomSpan {
+                title_va: 0x50_0000,
+                len_bytes: 2048,
+                dxgi_fmt: DXGI_FORMAT_R16G16B16A16_FLOAT.0 as u32,
+                stride: 8,
+                is_raw: false,
+            },
+            MeshGeomSpan {
+                title_va: 0x60_0000,
+                len_bytes: 1024,
+                dxgi_fmt: DXGI_FORMAT_R32_UINT.0 as u32,
+                stride: 4,
+                is_raw: false,
+            },
+        ];
+        assert_eq!(pick_mesh_uv_index(&packed), Some((1, UvFormat::F16x2)));
+        assert!(is_mesh_position_span(&packed, 0, 1));
+        assert!(!is_mesh_position_span(&packed, 1, 1));
+        assert!(!is_mesh_position_span(&packed, 2, 1));
+
+        // Lone 4-comp buffer + index buffer must NOT be misclassified as packed UV.
+        let lone_pos4 = [
+            MeshGeomSpan {
+                title_va: 0x70_0000,
+                len_bytes: 2048,
+                dxgi_fmt: DXGI_FORMAT_R16G16B16A16_FLOAT.0 as u32,
+                stride: 8,
+                is_raw: false,
+            },
+            MeshGeomSpan {
+                title_va: 0x80_0000,
+                len_bytes: 1024,
+                dxgi_fmt: DXGI_FORMAT_R16_UINT.0 as u32,
+                stride: 2,
+                is_raw: false,
+            },
+        ];
+        assert_eq!(pick_mesh_uv_index(&lone_pos4), None);
+
+        // Interleaved single UV-typed stream + index buffer keeps slot 0 as position span fallback.
+        let interleaved = [
+            MeshGeomSpan {
+                title_va: 0x90_0000,
+                len_bytes: 2048,
+                dxgi_fmt: DXGI_FORMAT_R32G32_FLOAT.0 as u32,
+                stride: 8,
+                is_raw: false,
+            },
+            MeshGeomSpan {
+                title_va: 0x91_0000,
+                len_bytes: 1024,
+                dxgi_fmt: DXGI_FORMAT_R16_UINT.0 as u32,
+                stride: 2,
+                is_raw: false,
+            },
+        ];
+        assert_eq!(pick_mesh_uv_index(&interleaved), Some((0, UvFormat::F32x2)));
+        assert!(is_mesh_position_span(&interleaved, 0, 0));
+        assert!(!is_mesh_position_span(&interleaved, 1, 0));
+
+        // Sampler clamp selection policy.
+        assert!(!choose_sampler_clamp(false, false));
+        assert!(choose_sampler_clamp(false, true));
+        assert!(choose_sampler_clamp(true, false));
+        assert!(choose_sampler_clamp(true, true));
+    }
+
+    #[test]
+    fn mesh_span_capture_registers_dedups_updates_and_resolves_quantized_headers() {
+        let Some(host) = crate::host::host() else { return };
+        let device = &host.device;
+        let Some(srv_heap) = heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) else { return };
+        let Some(buf) = upload(device, &[0u8; 64]) else { return };
+        // SAFETY: live heap.
+        let alpha_srv = unsafe { srv_heap.GetGPUDescriptorHandleForHeapStart() };
+
+        let pos_raw_va = 0x7C_0001_0000u64;
+        let pos_struct_va = 0x7C_0002_0000u64;
+        let uv_va = 0x7C_0003_0000u64;
+        let idx_va = 0x7C_0004_0000u64;
+
+        let spans = [
+            MeshGeomSpan {
+                title_va: pos_raw_va,
+                len_bytes: 4096,
+                dxgi_fmt: DXGI_FORMAT_R32_TYPELESS.0 as u32,
+                stride: 4,
+                is_raw: true,
+            },
+            MeshGeomSpan {
+                title_va: pos_struct_va,
+                len_bytes: 12 * 100,
+                dxgi_fmt: DXGI_FORMAT_UNKNOWN.0 as u32,
+                stride: 12,
+                is_raw: false,
+            },
+            MeshGeomSpan {
+                title_va: uv_va,
+                len_bytes: 4 * 100,
+                dxgi_fmt: DXGI_FORMAT_R16G16_UNORM.0 as u32,
+                stride: 4,
+                is_raw: false,
+            },
+            MeshGeomSpan {
+                title_va: idx_va,
+                len_bytes: 2 * 300,
+                dxgi_fmt: DXGI_FORMAT_R16_UINT.0 as u32,
+                stride: 2,
+                is_raw: false,
+            },
+            // Duplicate VA must deduplicate cleanly in one batch.
+            MeshGeomSpan {
+                title_va: pos_raw_va,
+                len_bytes: 4096,
+                dxgi_fmt: DXGI_FORMAT_R32_TYPELESS.0 as u32,
+                stride: 4,
+                is_raw: true,
+            },
+        ];
+
+        let make_src = |generation: u64, clamp: bool| AlphaSource {
+            uv_gpu_va: 0xA000_0000,
+            uv_buf_bytes: 4 * 100,
+            uv_stride: 4,
+            uv_offset: 0,
+            uv_format: UvFormat::U16Unorm2 as u32,
+            srv_heap: srv_heap.clone(),
+            alpha_srv,
+            cutoff: 0.5,
+            alpha_channel: 3,
+            flags: 0,
+            level: 2,
+            format: Format::FourState,
+            generation,
+            source_kind: SourceKind::Mesh,
+            sampler_clamp: clamp,
+            uv_refresh: None,
+            alpha_host_tex: None,
+            keep: vec![buf.clone()],
+        };
+
+        let (uv_idx, uv_fmt) = pick_mesh_uv_index(&spans).expect("mesh UV picked");
+        assert_eq!((uv_idx, uv_fmt), (2, UvFormat::U16Unorm2));
+
+        let before_mesh = vertex_source_counts().2;
+        assert_eq!(register_mesh_spans(&spans, uv_idx, make_src(101, true)), 2);
+        assert!(vertex_source_counts().2 >= before_mesh + 2);
+
+        // Re-registering with identical generation deduplicates (0 new inserts) and extends span end.
+        let mut wider = spans;
+        wider[0].len_bytes = 8192;
+        assert_eq!(register_mesh_spans(&wider, uv_idx, make_src(101, true)), 0);
+        assert_eq!(vertex_span_for(pos_raw_va), Some((pos_raw_va, pos_raw_va + 8192)));
+
+        // Index and separate UV buffers must not be registered as position keys.
+        assert!(source_for_vertex(idx_va).is_none());
+        assert!(source_for_vertex(uv_va).is_none());
+
+        // Quantized format-16 header resolution (`title_vb - 32 == pos_raw_va`) keeps UVs unshifted.
+        let q_hit = source_for_vertex_with_header(pos_raw_va + 32, 32, 8).expect("quantized header match");
+        assert_eq!(q_hit.source_kind, SourceKind::Mesh);
+        assert!(q_hit.sampler_clamp);
+        assert_eq!(q_hit.uv_gpu_va, 0xA000_0000);
+        assert_eq!(q_hit.generation, 101);
+
+        // Sub-allocated structured vertex slice shifts UV VA proportionally (`10` verts * 4 B = 40 B).
+        let s_hit = source_for_vertex_with_header(pos_struct_va + 12 * 10, 0, 12).expect("structured sub-slice");
+        assert_eq!(s_hit.uv_gpu_va, 0xA000_0000 + 40);
+        assert_eq!(s_hit.uv_buf_bytes, 4 * 100 - 40);
+
+        // Generation update re-registers both spans and updates sampler_clamp.
+        assert_eq!(register_mesh_spans(&spans, uv_idx, make_src(202, false)), 2);
+        let updated = source_for_vertex(pos_raw_va).expect("updated mesh span");
+        assert_eq!(updated.generation, 202);
+        assert!(!updated.sampler_clamp);
+
+        // Zero VA is always rejected safely.
+        assert!(!register_vertex_span(0, 1024, 12, make_src(303, false)));
+    }
+
+    #[test]
+    fn capture_inactive_gate_is_zero_work_when_disabled() {
+        let prev_cap = CAPTURE_ACTIVE.load(Ordering::Relaxed);
+        CAPTURE_ACTIVE.store(false, Ordering::Relaxed);
+
+        let mut called = 0usize;
+        assert!(!is_capture_active());
+        assert!(!capture_if_active(|| called += 1));
+        assert_eq!(called, 0, "inactive capture gate must not execute slow path");
+
+        CAPTURE_ACTIVE.store(true, Ordering::Relaxed);
+        assert!(is_capture_active());
+        assert!(capture_if_active(|| called += 1));
+        assert_eq!(called, 1);
+
+        CAPTURE_ACTIVE.store(prev_cap, Ordering::Relaxed);
     }
 }
