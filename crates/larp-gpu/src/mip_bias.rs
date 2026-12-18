@@ -93,7 +93,7 @@ fn render_ratio() -> Option<f32> {
 fn describe(mode: Mode) -> String {
     match mode {
         Mode::Off => "off, the title's own bias".into(),
-        Mode::Auto => "auto, log2(render/display) - 1 with upscaler on, else 0".into(),
+        Mode::Auto => "auto, log2(render/display) - 1 (eased to -0.25 above 0.85 ratio) with upscaler on, else 0".into(),
         Mode::AutoSoft => "auto-soft, log2(render/display) with upscaler on, else 0".into(),
         Mode::Offset(v) => format!("offset {v:+.3}"),
     }
@@ -101,11 +101,23 @@ fn describe(mode: Mode) -> String {
 
 /// The offset to add for `mode`, given the scene's width over the display's
 /// (`None`: upscaler off). Always finite.
+///
+/// For `Mode::Auto`, high render ratios (`> 0.85`, near-native / DLAA / ultrawide)
+/// smoothly ease the extra `-1.0` DLSS shift toward `-0.25` (`41-allan ef5385f` /
+/// LMB #46) so native textures stay sharp without fine-pattern moiré shimmer.
 pub(crate) fn offset(mode: Mode, ratio: Option<f32>) -> f32 {
     let log = |ratio: Option<f32>| ratio.filter(|r| r.is_finite() && *r > 0.0).map(f32::log2);
     let v = match mode {
         Mode::Off => 0.0,
-        Mode::Auto => log(ratio).map_or(0.0, |l| l - 1.0),
+        Mode::Auto => ratio.filter(|r| r.is_finite() && *r > 0.0).map_or(0.0, |r| {
+            let extra = if r > 0.85 {
+                let t = ((r - 0.85) / 0.15).clamp(0.0, 1.0);
+                1.0 - 0.75 * t
+            } else {
+                1.0
+            };
+            r.log2() - extra
+        }),
         Mode::AutoSoft => log(ratio).map_or(0.0, |l| l.clamp(-1.0, 0.0)),
         Mode::Offset(v) => v,
     };
@@ -291,6 +303,11 @@ mod tests {
         assert!(close(offset(Mode::Auto, r(720.0, 1080.0)), -1.585));
         assert!(close(offset(Mode::Auto, r(720.0, 1440.0)), -2.0));
         assert!(close(offset(Mode::Auto, r(720.0, 2160.0)), -2.585));
+        // Near-native / DLAA ratios (> 0.85) ease the extra -1.0 shift toward -0.25.
+        assert!(close(offset(Mode::Auto, Some(0.85)), 0.85f32.log2() - 1.0));
+        assert!(close(offset(Mode::Auto, Some(0.925)), 0.925f32.log2() - 0.625));
+        assert!(close(offset(Mode::Auto, Some(1.0)), -0.25));
+        assert!(close(offset(Mode::Auto, Some(1.5)), 1.5f32.log2() - 0.25));
         assert!(close(offset(Mode::AutoSoft, r(720.0, 1080.0)), -0.585));
         assert!(close(offset(Mode::AutoSoft, r(720.0, 1440.0)), -1.0));
         assert!(close(offset(Mode::AutoSoft, r(720.0, 2160.0)), -1.0));
