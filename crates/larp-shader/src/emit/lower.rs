@@ -2523,6 +2523,8 @@ pub(super) struct Lower<'a> {
     /// own value as a number (an opaque mask keyed by a dword it shares
     /// with another) would otherwise recurse until the stack overflows.
     balloting: HashSet<Value>,
+    /// Masks' dwords as numbers made by what wrote the masks ([`Self::mask_number`]).
+    mask_numbers: FxHashMap<Value, (V, V)>,
     /// Block writing each value.
     def_block: &'a FxHashMap<Value, usize>,
     /// IR block being lowered.
@@ -8136,6 +8138,25 @@ pub(super) fn with_measured_descriptors<R>(f: impl FnOnce() -> R) -> R {
 }
 
 thread_local! {
+    /// See [`with_mask_numbers`].
+    static MASK_NUMBERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the number of a lane mask no ballot gives ([`MASK_ELSEWHERE`]) made as the
+/// scalar operation that wrote the mask makes it ([`Lower::mask_number`]). In a compute program
+/// that is the console's number bit for bit (`56-mothercore` `21a110b`).
+pub(super) fn with_mask_numbers<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MASK_NUMBERS.set(self.0);
+        }
+    }
+    let _restore = Restore(MASK_NUMBERS.replace(true));
+    f()
+}
+
+thread_local! {
     /// See [`with_lane_pairs`].
     static LANE_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_quad_mask`].
@@ -9252,6 +9273,7 @@ impl<'a> Lower<'a> {
             mask_ok: false,
             ballots: FxHashMap::default(),
             balloting: HashSet::new(),
+            mask_numbers: FxHashMap::default(),
             def_block: &shared.def_block,
             cur_ir: 0,
             cur_site: (0, 0),
@@ -9557,7 +9579,6 @@ impl<'a> Lower<'a> {
         for (_, w) in writes {
             if self.section_out.contains(&w) {
                 let shape = self.sections[&b][&start].shapes.get(&w).copied();
-                let own = self.own_bits.totals.contains(&w);
                 match shape {
                     Some(super::wave::Shape::Active(op, src, mask, ident))
                         if self.exchange_lanes >= 2
@@ -9579,7 +9600,7 @@ impl<'a> Lower<'a> {
                     }
                     _ => {}
                 }
-                let val = match shape.ok_or(UNKNOWN).and_then(|sh| self.shape(sh, own)) {
+                let val = match shape.ok_or(UNKNOWN).and_then(|sh| self.shape(sh, w)) {
                     Ok(x) => Val::I32(x),
                     Err(why) => Val::Missing(why),
                 };
@@ -9757,15 +9778,150 @@ impl<'a> Lower<'a> {
         self.cur = saved_cur;
     }
 
+    /// Only the two tests of a minimum waterfall may read the result. The
+    /// header exits on the identity and the back edge advances the lanes
+    /// whose offered item equals the minimum. A value used as data (even
+    /// through a phi) must keep its wave result for quad reads and derivatives
+    /// (`02-larpcity` `196630ef`, GPL-3.0-or-later).
+    fn waterfall_minimum(&self, total: Value, item: Value) -> bool {
+        const ZERO: Operand = Operand::Const(128);
+        const IDENTITY: Operand = Operand::Const(193); // inline -1
+
+        let b = self.cur_ir;
+        let header = &self.x.p.blocks[b];
+        let Exit::Branch {
+            taken,
+            not_taken: next,
+        } = header.exit
+        else {
+            return false;
+        };
+        let body = &self.x.p.blocks[next];
+        if taken == b
+            || taken == next
+            || body.preds != [b]
+            || body.exit != Exit::Jump(b)
+            || self.readers.phis.contains_key(&total)
+            || self
+                .readers
+                .insts
+                .get(&total)
+                .is_none_or(|uses| uses.len() != 2)
+        {
+            return false;
+        }
+        let [.., done, branch] = &header.insts[..] else {
+            return false;
+        };
+        let [matches, step, advance, back] = &body.insts[..] else {
+            return false;
+        };
+        if done.name() != "s_cmp_eq_u32"
+            || branch.name() != "s_cbranch_scc1"
+            || matches.name() != "v_cmp_eq_u32"
+            || step.name() != "v_cndmask_b32"
+            || advance.name() != "v_add_nc_u32"
+            || back.name() != "s_branch"
+        {
+            return false;
+        }
+        let Fields::Sop { src, .. } = &done.fields else {
+            return false;
+        };
+        let [Operand::Scalar { code, .. }, IDENTITY] = src[..] else {
+            return false;
+        };
+        let plain = |inst: &Inst| match &inst.fields {
+            Fields::Valu(v)
+                if v.dpp.is_none()
+                    && v.sdwa.is_none()
+                    && v.abs == 0
+                    && v.neg == 0
+                    && !v.clamp
+                    && v.omod == 0 =>
+            {
+                Some(v.src.as_slice())
+            }
+            _ => None,
+        };
+        let (Some(eq), Some(delta), Some(add)) = (plain(matches), plain(step), plain(advance))
+        else {
+            return false;
+        };
+        let [
+            Operand::Scalar { code: min, .. },
+            Operand::Vector { reg, .. },
+        ] = eq[..]
+        else {
+            return false;
+        };
+        let [
+            ZERO,
+            Operand::Vector { reg: one, .. },
+            Operand::Scalar { code: mask, .. },
+        ] = delta[..]
+        else {
+            return false;
+        };
+        let [
+            Operand::Vector { reg: cursor, .. },
+            Operand::Vector { reg: inc, .. },
+        ] = add[..]
+        else {
+            return false;
+        };
+        // The two readers must compare this very reduction, and the item
+        // comparison must select the increment, with no lane permutation.
+        if done.read(Reg::S(code)) != Some(total)
+            || matches.read(Reg::S(min)) != Some(total)
+            || matches.read(Reg::V(reg)) != Some(item)
+            || matches.writes.first().map(|w| w.0) != Some(Reg::S(mask))
+            || step.write(Reg::V(inc)).is_none()
+        {
+            return false;
+        }
+        let Some(Val::I32(unit)) = step.read(Reg::V(one)).and_then(|v| self.vals.get(&v)) else {
+            return false;
+        };
+        if self.s.m.int_value(*unit) != Some(1) {
+            return false;
+        }
+
+        // Close the cycle: cursor += (minimum == item), and the same
+        // cursor (or the identity when exhausted) is offered next time.
+        let Some(counter) = advance.read(Reg::V(cursor)) else {
+            return false;
+        };
+        let Some(&(block, i)) = self.phi_at.get(&counter) else {
+            return false;
+        };
+        let Some(edge) = header.preds.iter().position(|&pred| pred == next) else {
+            return false;
+        };
+        if block != b || advance.write(Reg::V(cursor)) != Some(header.phis[i].args[edge]) {
+            return false;
+        }
+        header.insts.iter().rev().any(|inst| {
+            inst.write(Reg::V(reg)) == Some(item)
+                && inst.name() == "v_cndmask_b32"
+                && plain(inst).is_some_and(|args| {
+                    matches!(
+                        args[..],
+                        [IDENTITY, Operand::Vector { reg, .. }, _]
+                            if inst.read(Reg::V(reg)) == Some(counter)
+                    )
+                })
+        })
+    }
+
     /// A value a whole-wave section leaves, as DXIL wave operations over the
     /// host's active lanes: the console's result with console lanes; on
     /// another wave size, what the HLSL wave operation the console compiler
     /// expanded gives on that wave.
     ///
-    /// `own`: a wave OR that only steers a loop over each lane's own bits
-    /// ([`super::own_bits`]); where two host waves cannot exchange their halves' ORs it is
-    /// this host wave's.
-    fn shape(&mut self, shape: super::wave::Shape, own: bool) -> Result<V, Why> {
+    /// `result` identifies reductions used only to steer a loop: a wave OR
+    /// over each lane's own bits ([`super::own_bits`]) or a waterfall minimum.
+    fn shape(&mut self, shape: super::wave::Shape, result: Value) -> Result<V, Why> {
         use super::wave::{Op, Shape};
         let (op, src, mask, ident, prefix) = match shape {
             Shape::K(k) => return Ok(self.s.m.i32(k)),
@@ -9887,7 +10043,11 @@ impl<'a> Lower<'a> {
             // 32 threads or fewer, which one host wave holds whole (combining with the 0 a
             // missing half "gives" broke AND, MIN and signed MAX)
             r
-        } else if own && prefix.is_none() && op == Op::Or && !self.all_lanes(self.cur_ir) {
+        } else if prefix.is_none()
+            && op == Op::Or
+            && self.own_bits.totals.contains(&result)
+            && !self.all_lanes(self.cur_ir)
+        {
             // each thread walks the bits of this value and works only at its own, which the
             // host wave's OR holds: the same run as with the console wave's OR
             r
@@ -9946,20 +10106,19 @@ impl<'a> Lower<'a> {
         } else {
             r
         };
-        // (`11-larp-rtx` `74936197` + `12-funk-larp` `d996b820`, GPL-3.0-or-later):
-        // Host wave operations leave helper lanes out, so their result in a helper lane
-        // has no defined value. In pixel-shader waterfall loops (`4af5fbd9`, `ed4cf75b`),
-        // a lone helper lane otherwise never matches or sees the identity and spins to
-        // `LOOP_LIMIT` (113 ms/draw). For idempotent reductions (MIN/MAX/AND/OR), give
-        // pixel helper lanes their own masked operand `arg` so they advance and exit.
         let r = if float { self.as_int(r) } else { r };
-        let idempotent = matches!(
-            op,
-            Op::MinU | Op::MaxU | Op::MinI | Op::MaxI | Op::MinF | Op::MaxF | Op::Or | Op::And
-        );
-        let own = if float { self.as_int(arg) } else { arg };
-        Ok(if prefix.is_none() && idempotent {
-            self.helper_reads_own(own, r)
+        // Whole-quad mode gives helpers the console's reduction result, but SM 6.6
+        // leaves it undefined. A helper left alone in a minimum waterfall may then
+        // neither match the next item nor see the identity. Its own masked operand
+        // lets it advance or leave while live lanes keep the wave result, while
+        // reductions that escape as data (including quad reads) keep the wave result
+        // (`02-larpcity` `196630ef`, GPL-3.0-or-later).
+        Ok(if self.s.pixel
+            && prefix.is_none()
+            && op == Op::MinU
+            && self.waterfall_minimum(result, src)
+        {
+            self.helper_reads_own(x, r)
         } else {
             r
         })
@@ -11554,6 +11713,12 @@ impl<'a> Lower<'a> {
                 all_lane_blocks(self.x.st).is_some_and(|all| all.get(b).copied().unwrap_or(false))
             });
         if !self.x.st.active.contains(&lo) && !whole && !on_spine && !local_body {
+            if MASK_NUMBERS.get()
+                && self.mask_data == MaskData::Console
+                && let Some((x, y)) = self.mask_number(lo)?
+            {
+                return Ok(if high { y } else { x });
+            }
             if (self.exchange.is_some() && !self.local) || native_wave64 {
                 need(made.unwrap_or(0));
             }
@@ -11658,7 +11823,103 @@ impl<'a> Lower<'a> {
         Ok(if high { y } else { x })
     }
 
+    /// The dwords of the lane mask `lo` as the numbers a bitwise scalar operation makes of its
+    /// sources' numbers: what the registers hold, whichever lanes the mask has bits of. `None`
+    /// where no such operation wrote it (`56-mothercore` `21a110b`).
+    fn mask_number(&mut self, lo: Value) -> Result<Option<(V, V)>, Why> {
+        if let Some(&xy) = self.mask_numbers.get(&lo) {
+            return Ok(Some(xy));
+        }
+        let p = self.x.p;
+        let Some(&b) = self.def_block.get(&lo) else {
+            return Ok(None);
+        };
+        let Some(inst) = p.blocks[b]
+            .insts
+            .iter()
+            .find(|i| i.writes.iter().any(|w| w.1 == lo))
+        else {
+            return Ok(None);
+        };
+        let Fields::Sop {
+            dst: Some(Operand::Scalar { code, .. }),
+            src,
+            ..
+        } = &inst.fields
+        else {
+            return Ok(None);
+        };
+        let width = if p.wave64 { "_b64" } else { "_b32" };
+        let op = inst
+            .name()
+            .strip_prefix("s_")
+            .and_then(|n| n.strip_suffix(width));
+        // (the operation, whether its second source is inverted, whether its result is)
+        let (bin, second, result) = match op {
+            Some("mov") => (None, false, false),
+            Some("not") => (None, false, true),
+            Some("and") => (Some(Bin::And), false, false),
+            Some("or") => (Some(Bin::Or), false, false),
+            Some("xor") => (Some(Bin::Xor), false, false),
+            Some("andn2") => (Some(Bin::And), true, false),
+            Some("orn2") => (Some(Bin::Or), true, false),
+            Some("nand") => (Some(Bin::And), false, true),
+            Some("nor") => (Some(Bin::Or), false, true),
+            Some("xnor") => (Some(Bin::Xor), false, true),
+            _ => return Ok(None),
+        };
+        if inst.write(Reg::S(*code)) != Some(lo) {
+            return Ok(None);
+        }
+        let ones = self.s.m.i32(u32::MAX);
+        let word = |l: &mut Self, h: u8| -> Result<V, Why> {
+            let mut x = l.source_half(inst, src.first(), h)?;
+            let y = match bin {
+                Some(_) => Some(l.source_half(inst, src.get(1), h)?),
+                None => None,
+            };
+            // Where the mask is written: what is made there holds wherever the mask is read.
+            let at = if b == l.cur_ir {
+                l.cur
+            } else {
+                l.tail[b].ok_or("a lane mask written after its use")?
+            };
+            if let (Some(bin), Some(mut y)) = (bin, y) {
+                if second {
+                    y = l.s.m.bin(at, Bin::Xor, y, ones);
+                }
+                x = l.s.m.bin(at, bin, x, y);
+            }
+            Ok(if result {
+                l.s.m.bin(at, Bin::Xor, x, ones)
+            } else {
+                x
+            })
+        };
+        let x = word(self, 0)?;
+        let y = if p.wave64 { word(self, 1)? } else { x };
+        self.mask_numbers.insert(lo, (x, y));
+        Ok(Some((x, y)))
+    }
+
     // ---- operands ----
+
+    /// Dword `h` of a 64-bit scalar source, dword 0 of a 32-bit one (inline integers
+    /// sign-extend, inline floats are doubles: [`inline64`], `larpcity/larp` #5918).
+    fn source_half(&mut self, inst: &Inst, op: Option<&Operand>, h: u8) -> Result<V, Why> {
+        match op {
+            Some(&Operand::Scalar { code, .. }) if code != NULL => {
+                let v = inst.read(Reg::S(code + h)).ok_or("an unread operand")?;
+                self.i32_of(v)
+            }
+            Some(&Operand::Const(k)) if inline64(k).is_some() => {
+                let x = inline64(k).expect("checked");
+                Ok(self.s.m.i32((x >> (32 * u32::from(h))) as u32))
+            }
+            Some(op) if h == 0 => self.operand(inst, op),
+            _ => Ok(self.s.m.i32(0)),
+        }
+    }
 
     fn operand(&mut self, inst: &Inst, op: &Operand) -> Result<V, Why> {
         match *op {
@@ -15800,22 +16061,8 @@ impl<'a> Lower<'a> {
             l.operand(inst, op)
         };
         let sext16 = |l: &mut Self| l.s.m.i32(i32::from(imm.unwrap_or(0) as i16) as u32);
-        // Dword `h` of 64-bit source `k` (inline integers sign-extend, inline
-        // floats are doubles: [`inline64`], `larpcity/larp` #5918).
-        let half = |l: &mut Self, k: usize, h: u8| -> Result<V, Why> {
-            match src.get(k) {
-                Some(&Operand::Scalar { code, .. }) if code != NULL => {
-                    let v = inst.read(Reg::S(code + h)).ok_or("an unread operand")?;
-                    l.i32_of(v)
-                }
-                Some(&Operand::Const(k)) if inline64(k).is_some() => {
-                    let x = inline64(k).expect("checked");
-                    Ok(l.s.m.i32((x >> (32 * u32::from(h))) as u32))
-                }
-                Some(op) if h == 0 => l.operand(inst, op),
-                _ => Ok(l.s.m.i32(0)),
-            }
-        };
+        // Dword `h` of 64-bit source `k`.
+        let half = |l: &mut Self, k: usize, h: u8| l.source_half(inst, src.get(k), h);
         if let Some(op) = name.strip_prefix("s_bitcmp") {
             // SCC is whether bit src1 (mod 32, or mod 64 for the 64-bit form)
             // of src0 is clear (bitcmp0) or set (bitcmp1).
@@ -26742,7 +26989,10 @@ fn prune_uav_fences() -> bool {
 #[inline]
 fn is_uav_write(inst: &Inst) -> bool {
     let is_mem = match &inst.fields {
-        Fields::Image { .. } | Fields::Buffer { .. } => true,
+        Fields::Image { .. }
+        | Fields::Buffer { .. }
+        | Fields::Smem { .. }
+        | Fields::Ds { gds: true, .. } => true,
         Fields::Flat { lds: false, .. } => inst.name().starts_with("global_"),
         _ => false,
     };
@@ -26990,7 +27240,11 @@ fn analyze_barrier_uav_fences(
 fn is_uav_access(inst: &Inst) -> bool {
     matches!(
         inst.fields,
-        Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. } | Fields::Smem { .. }
+        Fields::Image { .. }
+            | Fields::Buffer { .. }
+            | Fields::Flat { .. }
+            | Fields::Smem { .. }
+            | Fields::Ds { gds: true, .. }
     )
 }
 

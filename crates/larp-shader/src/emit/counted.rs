@@ -60,6 +60,19 @@ fn immediate(op: Operand) -> Option<u32> {
     }
 }
 
+fn immediate_half(op: Operand, half: u8) -> Option<u32> {
+    match op {
+        // 64-bit inline integer constants sign-extend into the high 32-bit half;
+        // 32-bit inline literals zero-extend into the high 32-bit half (`02-larpcity` `4a7c61ec`).
+        Operand::Const(c @ 128..=208) => {
+            let v = crate::resource::inline(c)?;
+            Some(if half == 0 { v } else { (v as i32 >> 31) as u32 })
+        }
+        Operand::Literal(n) => Some(if half == 0 { n } else { 0 }),
+        _ => None,
+    }
+}
+
 /// A 32-bit scalar compare of a register with a constant: the relation,
 /// whether it is signed, the constant, and the register's value.
 fn compare(inst: &Inst) -> Option<(Rel, bool, u32, Value)> {
@@ -175,31 +188,8 @@ impl<'a> Counted<'a> {
         }
     }
 
-    /// The passes the loop at `header` makes each time it is entered, if it
-    /// counts to a literal (the module's comment). `back` tells the
-    /// header's predecessors that are back edges.
-    pub(super) fn passes(&self, header: usize, back: impl Fn(usize) -> bool) -> Option<u32> {
+    fn counter_bounds(&self, header: usize, at: usize, tested: Value) -> Option<(u32, u32, u32)> {
         let h = &self.p.blocks[header];
-        let mut latches = h.preds.iter().enumerate().filter(|&(_, &q)| back(q));
-        let (at, &latch) = latches.next()?;
-        if latches.next().is_some() {
-            return None;
-        }
-        let l = &self.p.blocks[latch];
-        let Exit::Branch { taken, not_taken } = l.exit else { return None };
-        if (taken == header) == (not_taken == header) {
-            return None;
-        }
-        let branch = l.insts.last()?;
-        let on = match branch.name() {
-            "s_cbranch_scc1" => true,
-            "s_cbranch_scc0" => false,
-            _ => return None,
-        };
-        // The back edge is taken while the compare gives this.
-        let stays = on == (taken == header);
-        let scc = branch.reads.iter().find(|r| r.0 == Reg::Scc)?.1;
-        let (rel, signed, k, tested) = compare(self.inst(scc)?)?;
         // The join the test reads, and what the back edge gives it.
         let (join, ahead) = self.plus(tested);
         let join = h.phis.iter().find(|f| f.value == join)?;
@@ -222,13 +212,382 @@ impl<'a> Counted<'a> {
                 start = Some(c);
             }
         }
-        let mut c = start?;
-        for n in 1..=FOLLOWED {
-            if holds(rel, signed, c.wrapping_add(ahead), k) != stays {
-                return Some(n);
+        Some((start?, step, ahead))
+    }
+
+    /// The passes the loop at `header` makes each time it is entered, if it
+    /// counts to a literal (the module's comment). `back` tells the
+    /// header's predecessors that are back edges.
+    pub(super) fn passes(&self, header: usize, back: impl Fn(usize) -> bool) -> Option<u32> {
+        let h = &self.p.blocks[header];
+        let mut latches = h.preds.iter().enumerate().filter(|&(_, &q)| back(q));
+        let (at, &latch) = latches.next()?;
+        if latches.next().is_some() {
+            return None;
+        }
+        let l = &self.p.blocks[latch];
+        let Exit::Branch { taken, not_taken } = l.exit else { return None };
+        if (taken == header) == (not_taken == header) {
+            return None;
+        }
+        let branch = l.insts.last()?;
+        if let Some(on) = match branch.name() {
+            "s_cbranch_scc1" => Some(true),
+            "s_cbranch_scc0" => Some(false),
+            _ => None,
+        } && let Some(scc) = branch.reads.iter().find(|r| r.0 == Reg::Scc).map(|r| r.1)
+            && let Some((rel, signed, k, tested)) = self.inst(scc).and_then(compare)
+            && let Some((start, step, ahead)) = self.counter_bounds(header, at, tested)
+        {
+            // The back edge is taken while the compare gives this.
+            let stays = on == (taken == header);
+            let mut c = start;
+            for n in 1..=FOLLOWED {
+                if holds(rel, signed, c.wrapping_add(ahead), k) != stays {
+                    return Some(n);
+                }
+                c = c.wrapping_add(step);
             }
-            c = c.wrapping_add(step);
+            return None;
+        }
+        self.mask_terminated_passes(header, at, branch, taken == header)
+    }
+
+    /// Recognizes loops terminated by clearing `EXEC` (or a mask fed into `s_cbranch_scc*`)
+    /// once a counted compare reaches its stop value (`02-larpcity` `4a7c61ec`, W11D-7d).
+    fn mask_terminated_passes(
+        &self,
+        header: usize,
+        at: usize,
+        branch: &Inst,
+        taken_is_header: bool,
+    ) -> Option<u32> {
+        if !matches!(
+            branch.name(),
+            "s_cbranch_execnz" | "s_cbranch_execz" | "s_cbranch_scc0" | "s_cbranch_scc1"
+        ) {
+            return None;
+        }
+        let mut seen = Vec::new();
+        let mut work: Vec<(Value, u8)> = branch.reads.iter().map(|&(_, v)| (v, 0)).collect();
+        let mut cmps = Vec::new();
+        while let Some((v, depth)) = work.pop() {
+            if depth >= 32 || seen.contains(&v) {
+                continue;
+            }
+            seen.push(v);
+            let Some(inst) = self.inst(v) else { continue };
+            if compare(inst).is_some()
+                && let Some((_, scc_val)) = inst.writes.iter().find(|w| w.0 == Reg::Scc)
+            {
+                cmps.push((*scc_val, inst));
+            }
+            for &(_, r) in &inst.reads {
+                work.push((r, depth + 1));
+            }
+        }
+        for (cmp_scc, cmp_inst) in cmps {
+            let Some((rel, signed, k, tested)) = compare(cmp_inst) else { continue };
+            let Some((start, step, ahead)) = self.counter_bounds(header, at, tested) else {
+                continue;
+            };
+            for stop_val in [true, false] {
+                let eval = MaskEval {
+                    counted: self,
+                    cmp_scc,
+                    stop_val,
+                };
+                if !eval.forces_exit(branch, taken_is_header) {
+                    continue;
+                }
+                let mut c = start;
+                for n in 1..=FOLLOWED {
+                    if holds(rel, signed, c.wrapping_add(ahead), k) == stop_val {
+                        return Some(n);
+                    }
+                    c = c.wrapping_add(step);
+                }
+                return None;
+            }
         }
         None
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MaskWord {
+    Zero,
+    AllOnes,
+    Exact(Value),
+    Unknown,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SccVal {
+    Bool(bool),
+    Unknown,
+}
+
+struct MaskEval<'a> {
+    counted: &'a Counted<'a>,
+    cmp_scc: Value,
+    stop_val: bool,
+}
+
+impl MaskEval<'_> {
+    fn forces_exit(&self, branch: &Inst, taken_is_header: bool) -> bool {
+        match branch.name() {
+            "s_cbranch_execnz" if taken_is_header => self.all_exec_zero(branch),
+            "s_cbranch_execz" if !taken_is_header => self.all_exec_zero(branch),
+            "s_cbranch_scc0" | "s_cbranch_scc1" => {
+                let stays = (branch.name() == "s_cbranch_scc1") == taken_is_header;
+                branch
+                    .reads
+                    .iter()
+                    .find(|r| r.0 == Reg::Scc)
+                    .is_some_and(|&(_, scc)| self.eval_scc(scc, 0) == SccVal::Bool(!stays))
+            }
+            _ => false,
+        }
+    }
+
+    fn all_exec_zero(&self, branch: &Inst) -> bool {
+        let mut saw_lo = false;
+        let mut saw_hi = false;
+        for &(reg, val) in &branch.reads {
+            if reg == Reg::S(crate::ir::EXEC) {
+                saw_lo = true;
+                if self.eval_value(val, 0) != MaskWord::Zero {
+                    return false;
+                }
+            } else if reg == Reg::S(crate::ir::EXEC + 1) {
+                saw_hi = true;
+                if self.eval_value(val, 0) != MaskWord::Zero {
+                    return false;
+                }
+            }
+        }
+        saw_lo && (!self.counted.p.wave64 || saw_hi)
+    }
+
+    fn eval_scc(&self, v: Value, depth: u8) -> SccVal {
+        if v == self.cmp_scc {
+            return SccVal::Bool(self.stop_val);
+        }
+        if depth >= 32 {
+            return SccVal::Unknown;
+        }
+        let Some(inst) = self.counted.inst(v) else {
+            return SccVal::Unknown;
+        };
+        let Fields::Sop { src, .. } = &inst.fields else {
+            return SccVal::Unknown;
+        };
+        match inst.name() {
+            "s_andn2_b64" if src.len() == 2 => {
+                let z0 = self.eval_andn2(inst, &src[0], &src[1], 0, depth + 1) == MaskWord::Zero;
+                let z1 = self.eval_andn2(inst, &src[0], &src[1], 1, depth + 1) == MaskWord::Zero;
+                if z0 && z1 { SccVal::Bool(false) } else { SccVal::Unknown }
+            }
+            "s_andn2_b32" if src.len() == 2 => {
+                if self.eval_andn2(inst, &src[0], &src[1], 0, depth + 1) == MaskWord::Zero {
+                    SccVal::Bool(false)
+                } else {
+                    SccVal::Unknown
+                }
+            }
+            "s_and_b64" if src.len() == 2 => {
+                let z0 = self.eval_and(inst, &src[0], &src[1], 0, depth + 1) == MaskWord::Zero;
+                let z1 = self.eval_and(inst, &src[0], &src[1], 1, depth + 1) == MaskWord::Zero;
+                if z0 && z1 { SccVal::Bool(false) } else { SccVal::Unknown }
+            }
+            "s_and_b32" if src.len() == 2 => {
+                if self.eval_and(inst, &src[0], &src[1], 0, depth + 1) == MaskWord::Zero {
+                    SccVal::Bool(false)
+                } else {
+                    SccVal::Unknown
+                }
+            }
+            _ => SccVal::Unknown,
+        }
+    }
+
+    fn op_value(inst: &Inst, op: &Operand, half: u8) -> Option<Value> {
+        match *op {
+            Operand::Scalar { code, dwords } if half == 0 || dwords == 2 => {
+                inst.read(Reg::S(code + half))
+            }
+            _ => None,
+        }
+    }
+
+    fn eval_op(&self, inst: &Inst, op: &Operand, half: u8, depth: u8) -> MaskWord {
+        if let Some(c) = immediate_half(*op, half) {
+            return match c {
+                0 => MaskWord::Zero,
+                u32::MAX => MaskWord::AllOnes,
+                _ => MaskWord::Unknown,
+            };
+        }
+        let Some(v) = Self::op_value(inst, op, half) else {
+            return MaskWord::Unknown;
+        };
+        self.eval_value(v, depth)
+    }
+
+    fn eval_value(&self, v: Value, depth: u8) -> MaskWord {
+        if depth >= 32 {
+            return MaskWord::Exact(v);
+        }
+        let Some(inst) = self.counted.inst(v) else {
+            return MaskWord::Exact(v);
+        };
+        let Some(half) = inst
+            .writes
+            .iter()
+            .position(|w| w.1 == v && matches!(w.0, Reg::S(_)))
+            .map(|pos| pos as u8)
+        else {
+            return MaskWord::Exact(v);
+        };
+        let Fields::Sop { src, .. } = &inst.fields else {
+            return MaskWord::Exact(v);
+        };
+        let half = match inst.name() {
+            "s_mov_b32" | "s_cselect_b32" | "s_or_b32" | "s_and_b32" | "s_andn2_b32" => 0,
+            _ => half.min(1),
+        };
+        match inst.name() {
+            "s_mov_b32" | "s_mov_b64" if src.len() == 1 => {
+                self.eval_op(inst, &src[0], half, depth + 1)
+            }
+            "s_cselect_b32" | "s_cselect_b64" if src.len() == 2 => {
+                let Some(scc) = inst.reads.iter().find(|r| r.0 == Reg::Scc).map(|r| r.1) else {
+                    return MaskWord::Exact(v);
+                };
+                match self.eval_scc(scc, depth + 1) {
+                    SccVal::Bool(true) => self.eval_op(inst, &src[0], half, depth + 1),
+                    SccVal::Bool(false) => self.eval_op(inst, &src[1], half, depth + 1),
+                    SccVal::Unknown => MaskWord::Exact(v),
+                }
+            }
+            "s_or_b32" | "s_or_b64" if src.len() == 2 => {
+                let a = self.eval_op(inst, &src[0], half, depth + 1);
+                let b = self.eval_op(inst, &src[1], half, depth + 1);
+                match (a, b) {
+                    (MaskWord::AllOnes, _) | (_, MaskWord::AllOnes) => MaskWord::AllOnes,
+                    (MaskWord::Zero, x) | (x, MaskWord::Zero) => x,
+                    _ => MaskWord::Exact(v),
+                }
+            }
+            "s_and_b32" | "s_and_b64" if src.len() == 2 => {
+                let res = self.eval_and(inst, &src[0], &src[1], half, depth + 1);
+                if res == MaskWord::Unknown { MaskWord::Exact(v) } else { res }
+            }
+            "s_andn2_b32" | "s_andn2_b64" if src.len() == 2 => {
+                let res = self.eval_andn2(inst, &src[0], &src[1], half, depth + 1);
+                if res == MaskWord::Unknown { MaskWord::Exact(v) } else { res }
+            }
+            _ => MaskWord::Exact(v),
+        }
+    }
+
+    fn eval_and(&self, inst: &Inst, a: &Operand, b: &Operand, half: u8, depth: u8) -> MaskWord {
+        let va = self.eval_op(inst, a, half, depth);
+        let vb = self.eval_op(inst, b, half, depth);
+        match (va, vb) {
+            (MaskWord::Zero, _) | (_, MaskWord::Zero) => MaskWord::Zero,
+            (MaskWord::AllOnes, x) | (x, MaskWord::AllOnes) => x,
+            _ => MaskWord::Unknown,
+        }
+    }
+
+    fn eval_andn2(
+        &self,
+        inst: &Inst,
+        src0: &Operand,
+        src1: &Operand,
+        half: u8,
+        depth: u8,
+    ) -> MaskWord {
+        if self.eval_op(inst, src0, half, depth) == MaskWord::Zero
+            || self.eval_op(inst, src1, half, depth) == MaskWord::AllOnes
+        {
+            return MaskWord::Zero;
+        }
+        if let Some(target) = Self::op_value(inst, src0, half)
+            && self.covers_op(inst, src1, half, target, depth)
+        {
+            return MaskWord::Zero;
+        }
+        MaskWord::Unknown
+    }
+
+    fn covers_op(
+        &self,
+        inst: &Inst,
+        op: &Operand,
+        half: u8,
+        target: Value,
+        depth: u8,
+    ) -> bool {
+        if immediate_half(*op, half) == Some(u32::MAX) {
+            return true;
+        }
+        let Some(v) = Self::op_value(inst, op, half) else {
+            return false;
+        };
+        self.covers_val(v, target, depth)
+    }
+
+    fn covers_val(&self, expr: Value, target: Value, depth: u8) -> bool {
+        if expr == target || self.eval_value(expr, depth) == MaskWord::AllOnes {
+            return true;
+        }
+        if depth >= 32 {
+            return false;
+        }
+        let Some(inst) = self.counted.inst(expr) else {
+            return false;
+        };
+        let Some(half) = inst
+            .writes
+            .iter()
+            .position(|w| w.1 == expr && matches!(w.0, Reg::S(_)))
+            .map(|pos| pos as u8)
+        else {
+            return false;
+        };
+        let Fields::Sop { src, .. } = &inst.fields else {
+            return false;
+        };
+        let half = match inst.name() {
+            "s_mov_b32" | "s_cselect_b32" | "s_or_b32" | "s_and_b32" => 0,
+            _ => half.min(1),
+        };
+        match inst.name() {
+            "s_mov_b32" | "s_mov_b64" if src.len() == 1 => {
+                self.covers_op(inst, &src[0], half, target, depth + 1)
+            }
+            "s_cselect_b32" | "s_cselect_b64" if src.len() == 2 => {
+                let Some(scc) = inst.reads.iter().find(|r| r.0 == Reg::Scc).map(|r| r.1) else {
+                    return false;
+                };
+                match self.eval_scc(scc, depth + 1) {
+                    SccVal::Bool(true) => self.covers_op(inst, &src[0], half, target, depth + 1),
+                    SccVal::Bool(false) => self.covers_op(inst, &src[1], half, target, depth + 1),
+                    SccVal::Unknown => false,
+                }
+            }
+            "s_or_b32" | "s_or_b64" if src.len() == 2 => {
+                self.covers_op(inst, &src[0], half, target, depth + 1)
+                    || self.covers_op(inst, &src[1], half, target, depth + 1)
+            }
+            "s_and_b32" | "s_and_b64" if src.len() == 2 => {
+                self.covers_op(inst, &src[0], half, target, depth + 1)
+                    && self.covers_op(inst, &src[1], half, target, depth + 1)
+            }
+            _ => false,
+        }
     }
 }
