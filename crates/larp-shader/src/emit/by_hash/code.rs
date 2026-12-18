@@ -1022,6 +1022,22 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x2A00_002A,
         ],
     },
+    // TemporalResolve1_Alpha (`34992f2b65a789a5`, `54-opex d75a564` / `vodka#2259`, `W12D-3`):
+    // a nonempty tile with 1..4 marked 2x2 blocks can lose every local sample when the frame
+    // phase selects the other parity. Restrict coarse stride (`s30 = 2`) to empty tiles (`0`)
+    // and route 1..8 marked blocks through the existing 5..8 wide path (applies at all
+    // reflection resolutions, independent of Ultra GI LDS widening).
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x180,
+        to: 0x188,
+        every_host: true,
+        words: &[
+            0xD4C4_0034, // v_cmp_gt_u32 s[52:53], 1, v13 (was 5)
+            0x0002_1A81,
+        ],
+    },
     // CS_TemporalResolve1_Alpha (34992f2b65a789a5): the same 8 x 8 cache as
     // CS_TemporalResolve2_Opaque_FrameStatistics above (its fill at 0x2d0-0x480, its 5 x 5 reads in
     // two loops), the same 192-entry cache in its place: 12 columns of 16 rows, entry x * 16 + y,
@@ -1089,6 +1105,26 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x0A00_0009,
             0xD8D8_000C, // 8e4 ds_read_b32 v12, v9 offset:12: (was offset:268)
             0x0C00_0009,
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x904,
+        to: 0x908,
+        every_host: true,
+        words: &[0x4A1A_1AC1], // v_add_nc_u32 v13, -1, v13 (was -5)
+    },
+    // Unsigned `(count - 1) > 7` excludes both 0 and counts above 8.
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x928,
+        to: 0x930,
+        every_host: true,
+        words: &[
+            0xD4C1_0008, // v_cmp_lt_u32 s[8:9], 7, v13 (was 3)
+            0x0002_1A87,
         ],
     },
     Code {
