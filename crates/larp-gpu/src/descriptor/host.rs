@@ -4616,17 +4616,19 @@ impl HostHeap {
         self.mirror_written_buffer_srv_slow(index, handle, i, generation, words24, address, precomputed_stride, in_fed_heap);
     }
 
-    /// Like [`HostHeap::mirror_written_buffer_srv_fast`], accepting the 12 `u64`
-    /// normalized buffer-SRV lanes directly so `create_placed_srv` avoids
-    /// materializing a 32-byte-aligned `[u32; 24]` on the hot fed-heap path.
+    /// Like [`HostHeap::mirror_written_buffer_srv_fast`], deferring guest
+    /// descriptor reconstruction to the cold slow path via raw `(rp, dp)`
+    /// pointers so `create_placed_srv` never spills a 96-byte `[u64; 12]`
+    /// array onto the stack on the hot fed-heap path.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn mirror_written_buffer_srv_lanes(
+    pub(super) unsafe fn mirror_written_buffer_srv_raw(
         &self,
         index: u32,
         handle: u64,
         i: u32,
         generation: u32,
-        lanes: &[u64; 12],
+        rp: *const u32,
+        dp: *const u32,
         address: u64,
         precomputed_stride: Option<u32>,
         in_fed_heap: bool,
@@ -4649,25 +4651,50 @@ impl HostHeap {
         {
             return;
         }
-        self.mirror_written_buffer_srv_slow_lanes(index, handle, i, generation, lanes, address, precomputed_stride, in_fed_heap);
+        // SAFETY: caller verified `rp` (`rp[0] == 1`) and `dp` (`dp[1] == 1`) remain valid.
+        unsafe {
+            self.mirror_written_buffer_srv_slow_raw(
+                index,
+                handle,
+                i,
+                generation,
+                rp,
+                dp,
+                address,
+                precomputed_stride,
+                in_fed_heap,
+            );
+        }
     }
 
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn mirror_written_buffer_srv_slow_lanes(
+    unsafe fn mirror_written_buffer_srv_slow_raw(
         &self,
         index: u32,
         handle: u64,
         i: u32,
         generation: u32,
-        lanes: &[u64; 12],
+        rp: *const u32,
+        dp: *const u32,
         address: u64,
         precomputed_stride: Option<u32>,
         in_fed_heap: bool,
     ) {
-        let words24 = super::lanes_to_words24(lanes);
-        self.mirror_written_buffer_srv_slow(index, handle, i, generation, &words24, address, precomputed_stride, in_fed_heap);
+        // SAFETY: caller verified `rp` (`rp[0] == 1`) and `dp` (`dp[1] == 1`) remain valid.
+        let (lanes, _) = unsafe { super::load_placed_buffer_srv_lanes(rp, dp) };
+        let words24 = super::lanes_to_words24(&lanes);
+        self.mirror_written_buffer_srv_slow(
+            index,
+            handle,
+            i,
+            generation,
+            &words24,
+            address,
+            precomputed_stride,
+            in_fed_heap,
+        );
     }
 
     #[cold]

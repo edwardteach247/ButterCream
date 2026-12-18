@@ -3149,8 +3149,10 @@ fn words_for_placed_buffer_srv_aligned(
 
 #[cold]
 #[inline(never)]
-fn words_for_placed_buffer_srv_miss_lanes(lanes: &[u64; 12], h: u64, address: u64) -> [u32; 2] {
-    let words24 = AlignedShapeWords::from_u64s(*lanes);
+unsafe fn words_for_placed_buffer_srv_miss_raw(rp: *const u32, dp: *const u32, h: u64, address: u64) -> [u32; 2] {
+    // SAFETY: caller verified `rp` points to 14 `u32`s (`rp[0] == 1`) and `dp` points to 16 `u32`s (`dp[1] == 1`).
+    let (lanes, _) = unsafe { load_placed_buffer_srv_lanes(rp, dp) };
+    let words24 = AlignedShapeWords::from_u64s(lanes);
     words_for_placed_buffer_srv_miss(&words24, h, address)
 }
 
@@ -4251,7 +4253,7 @@ fn create_placed_srv_buffer_non_dim1(
 /// avoiding 32B `vmovdqu` cache-line splits on 8B-aligned guest stack structs
 /// and mixed-width store-to-load forwarding stalls through `AlignedShapeWords`.
 #[inline(always)]
-unsafe fn load_placed_buffer_srv_lanes(rp: *const u32, dp: *const u32) -> ([u64; 12], u64) {
+pub(super) unsafe fn load_placed_buffer_srv_lanes(rp: *const u32, dp: *const u32) -> ([u64; 12], u64) {
     // SAFETY: caller verified `rp` points to 14 `u32`s (`rp[0] == 1`) and
     // `dp` points to 16 `u32`s (`dp[1] == 1`). Words `dp[12..16]` are unused.
     unsafe {
@@ -4299,29 +4301,34 @@ unsafe fn load_placed_buffer_srv_lanes(rp: *const u32, dp: *const u32) -> ([u64;
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn finish_placed_srv_shader_slot(
+unsafe fn finish_placed_srv_shader_slot(
     heap: &Heap,
     index: u32,
     handle: u64,
     i: u32,
     generation: u32,
-    lanes: &[u64; 12],
+    rp: *const u32,
+    dp: *const u32,
     address: u64,
     carried: [u32; 5],
     precomputed_stride: Option<u32>,
 ) {
     write_words(handle, i, generation, Some(carried));
     if let Some(Some(host)) = heap.host.get() {
-        host.mirror_written_buffer_srv_lanes(
-            index,
-            handle,
-            i,
-            generation,
-            lanes,
-            address,
-            precomputed_stride,
-            stage::is_carried_bytes(&carried),
-        );
+        // SAFETY: caller verified `rp` (`rp[0] == 1`) and `dp` (`dp[1] == 1`) remain live for this call.
+        unsafe {
+            host.mirror_written_buffer_srv_raw(
+                index,
+                handle,
+                i,
+                generation,
+                rp,
+                dp,
+                address,
+                precomputed_stride,
+                stage::is_carried_bytes(&carried),
+            );
+        }
     } else {
         mirror_slot(heap, index, handle, host::By::Write);
     }
@@ -4353,7 +4360,9 @@ pub(crate) extern "system" fn create_placed_srv(
             create_placed_srv_buffer_non_dim1(resource, desc, handle);
             return;
         }
-        // SAFETY: `r0 == 1` and `dp[1] == 1`.
+        // SAFETY: `r0 == 1` and `dp[1] == 1`. Keep `lanes` strictly in SSA registers
+        // (never pass `&lanes` to any `#[inline(never)]` callee) so LLVM avoids
+        // spilling all 96 bytes onto the stack with cache-line-splitting `vmovdqu` loads.
         let (lanes, address) = unsafe { load_placed_buffer_srv_lanes(rp, dp) };
         let h = shape_hash_u64s(false, &lanes);
         let [i, generation] = if address >> PLACED_ADDRESS_BITS == 0
@@ -4366,11 +4375,47 @@ pub(crate) extern "system" fn create_placed_srv(
             }
             placed_words(n, address)
         } else {
-            words_for_placed_buffer_srv_miss_lanes(&lanes, h, address)
+            // SAFETY: `rp` and `dp` remain live and validated (`r0 == 1 && dp[1] == 1`).
+            unsafe { words_for_placed_buffer_srv_miss_raw(rp, dp, h, address) }
         };
-        let (carried, precomputed_stride) = stage::carry_placed_buffer_srv_lanes(&lanes, address, i, generation);
+        let width = lanes[2];
+        let format = lanes[7] as u32;
+        let first_element = lanes[9];
+        let num_elements = lanes[10] as u32;
+        let stride = (lanes[10] >> 32) as u32;
+        let flags = (lanes[11] as u32) as i32;
+        // SAFETY: `rp` and `dp` remain live and validated (`r0 == 1 && dp[1] == 1`).
+        let (carried, precomputed_stride) = unsafe {
+            stage::carry_placed_buffer_srv_raw(
+                rp,
+                dp,
+                width,
+                format,
+                first_element,
+                num_elements,
+                stride,
+                flags,
+                address,
+                i,
+                generation,
+            )
+        };
         if let Some((heap, index)) = shader_slot(handle) {
-            finish_placed_srv_shader_slot(heap, index, handle, i, generation, &lanes, address, carried, precomputed_stride);
+            // SAFETY: `rp` and `dp` remain live and validated (`r0 == 1 && dp[1] == 1`).
+            unsafe {
+                finish_placed_srv_shader_slot(
+                    heap,
+                    index,
+                    handle,
+                    i,
+                    generation,
+                    rp,
+                    dp,
+                    address,
+                    carried,
+                    precomputed_stride,
+                );
+            }
         } else {
             write_words_unstriped(handle, i, generation, Some(carried));
         }
