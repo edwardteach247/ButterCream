@@ -73,25 +73,74 @@ const BLOB_COUNT: &str = "blobs";
 /// Readable part of a container's folder name, at most.
 const READABLE: usize = 100;
 
-/// Retries a filesystem operation on transient Windows AV / OneDrive / Defender
-/// sharing-violation or access-denied errors (`14-minixs` / `12-funk-larp`).
-fn retry_transient_fs<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
-    let mut attempt = 0u32;
+/// Backoff schedule (~1.54 s total across 12 retries) for transient Windows AV /
+/// Defender / OneDrive / Search Indexer sharing, access, or delete-pending locks
+/// during heavy NVMe streaming (stays well inside `shutdown()`'s 3 s grace window).
+const TRANSIENT_FS_WAITS_MS: [u64; 12] = [5, 10, 20, 30, 50, 75, 100, 150, 200, 250, 300, 350];
+
+fn note_transient_fs_retry(error: &std::io::Error) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            %error,
+            "game save: transient host filesystem lock; retrying after short backoff (said once)"
+        );
+    }
+}
+
+fn retry_transient_fs_with_waits<T>(
+    waits_ms: &[u64],
+    mut op: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut attempt = 0usize;
     loop {
         match op() {
             Ok(v) => return Ok(v),
-            Err(e) if attempt < 8 && is_transient_fs_err(&e) => {
+            Err(e) if attempt < waits_ms.len() && is_transient_fs_err(&e) => {
+                if attempt == 0 {
+                    note_transient_fs_retry(&e);
+                }
+                let wait = waits_ms[attempt];
                 attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(5u64 * u64::from(attempt)));
+                if wait > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(wait));
+                }
             }
             Err(e) => return Err(e),
         }
     }
 }
 
+/// Retries a filesystem operation on transient Windows AV / OneDrive / Defender
+/// sharing-violation, access-denied, or delete-pending errors (`14-minixs` / `12-funk-larp`).
+fn retry_transient_fs<T>(op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    retry_transient_fs_with_waits(&TRANSIENT_FS_WAITS_MS, op)
+}
+
 fn is_transient_fs_err(e: &std::io::Error) -> bool {
+    // Win32: 5=ACCESS_DENIED, 32=SHARING_VIOLATION, 33=LOCK_VIOLATION,
+    // 145=DIR_NOT_EMPTY (delete-pending child under NTFS filter driver),
+    // 1224=USER_MAPPED_FILE (scanner/indexer mapped view).
     matches!(e.kind(), std::io::ErrorKind::PermissionDenied)
-        || matches!(e.raw_os_error(), Some(5 | 32 | 33))
+        || matches!(e.raw_os_error(), Some(5 | 32 | 33 | 145 | 1224))
+}
+
+fn remove_dir_all_if_exists(path: &Path) -> std::io::Result<()> {
+    retry_transient_fs(|| match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    })
+}
+
+fn link_or_copy_kept(from: &Path, to: &Path) -> std::io::Result<()> {
+    if retry_transient_fs(|| std::fs::hard_link(from, to)).is_ok() {
+        return Ok(());
+    }
+    retry_transient_fs(|| {
+        let _ = std::fs::remove_file(to);
+        std::fs::copy(from, to).map(drop)
+    })
 }
 
 /// FIFO order for synchronous access and accepted background save commits
@@ -197,7 +246,7 @@ impl Version {
     }
 
     fn sizes(&self) -> Vec<(String, u64)> {
-        let size = |i| std::fs::metadata(self.blob(i)).map_or(0, |m| m.len());
+        let size = |i| retry_transient_fs(|| std::fs::metadata(self.blob(i))).map_or(0, |m| m.len());
         let blobs = self.blobs.iter().enumerate();
         blobs.map(|(i, n)| (n.clone(), size(i))).collect()
     }
@@ -239,14 +288,17 @@ fn version_number(name: &str) -> Option<u64> {
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
     let mut highest = 0;
-    for entry in std::fs::read_dir(dir)? {
+    for entry in retry_transient_fs(|| std::fs::read_dir(dir))? {
         let entry = entry?;
         let file = entry.file_name();
         let file = file.to_string_lossy();
         if let Some(n) = version_number(&file) {
             highest = highest.max(n);
-            // Follow symlinks/junctions on save version folders (`c230027`).
-            if entry.path().is_dir() { committed.push(n); }
+            // Follow symlinks/junctions on save version folders (`c230027`),
+            // retrying metadata on transient AV locks so a valid version is never skipped.
+            if retry_transient_fs(|| std::fs::metadata(entry.path())).is_ok_and(|m| m.is_dir()) {
+                committed.push(n);
+            }
         } else if file.strip_suffix(".new").and_then(version_number).is_some() {
             let _ = std::fs::remove_dir_all(entry.path());
         }
@@ -276,7 +328,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
             continue;
         }
         let complete = (0..blobs.len()).try_fold(true, |ok, b| -> std::io::Result<bool> {
-            match std::fs::metadata(path.join(b.to_string())) {
+            match retry_transient_fs(|| std::fs::metadata(path.join(b.to_string()))) {
                 Ok(m) => Ok(ok && m.is_file()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
                 Err(e) => Err(e),
@@ -319,28 +371,29 @@ fn commit(
 ) -> std::io::Result<()> {
     let staged = dir.join(format!("v{number}.new"));
     if staged.exists() {
-        std::fs::remove_dir_all(&staged)?;
+        remove_dir_all_if_exists(&staged)?;
     }
-    std::fs::create_dir_all(&staged)?;
+    retry_transient_fs(|| std::fs::create_dir_all(&staged))?;
     let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .custom_flags(FILE_FLAG_WRITE_THROUGH)
-            .open(path)?;
-        file.write_all(data)?;
-        file.sync_all()
+        retry_transient_fs(|| {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .custom_flags(FILE_FLAG_WRITE_THROUGH)
+                .open(&path)?;
+            file.write_all(data)?;
+            file.sync_all()
+        })
     };
     for (i, (_, source)) in blobs.iter().enumerate() {
         let path = staged.join(i.to_string());
         match source {
             Source::Data(data) => write(path, data)?,
             // Files are never changed in place, so sharing one is safe.
-            Source::Kept(from) => std::fs::hard_link(from, &path)
-                .or_else(|_| std::fs::copy(from, &path).map(drop))?,
+            Source::Kept(from) => link_or_copy_kept(from, &path)?,
         }
     }
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
@@ -458,7 +511,7 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
 
 fn scan(root: &Path, do_migrate: bool) -> Scan {
     let mut scan = Scan { found: Vec::new(), skipped: Vec::new() };
-    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+    for entry in retry_transient_fs(|| std::fs::read_dir(root)).into_iter().flatten().flatten() {
         let path = entry.path();
         let file = entry.file_name().to_string_lossy().into_owned();
         if !entry.file_type().is_ok_and(|t| t.is_dir()) {
@@ -654,7 +707,7 @@ impl Provider {
         let root = saves
             .join(format!("{:016X}", xuser::XUID))
             .join(file_name(config));
-        std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
+        retry_transient_fs(|| std::fs::create_dir_all(&root)).map_err(|_| NO_ACCESS)?;
         let _saves = saves_lock();
         say_opened(&file_name(config), &scan(&root, migrate_on()));
         Ok(Provider { root })
@@ -832,11 +885,11 @@ fn delete(root: &Path, name: &str) -> HRESULT {
         Err(e) => return io_error("delete", name, &dir, &e),
     }
     let gone = dir.with_extension("gone");
-    let _ = std::fs::remove_dir_all(&gone);
-    if let Err(e) = std::fs::rename(&dir, &gone) {
+    let _ = remove_dir_all_if_exists(&gone);
+    if let Err(e) = retry_transient_fs(|| std::fs::rename(&dir, &gone)) {
         return io_error("delete", name, &dir, &e);
     }
-    let _ = std::fs::remove_dir_all(&gone);
+    let _ = remove_dir_all_if_exists(&gone);
     S_OK
 }
 
@@ -846,8 +899,11 @@ fn reportable_size(size: u64) -> Option<u32> {
 }
 
 fn read_blob(dir: &Path, path: &Path, name: &str) -> Result<Vec<u8>, HRESULT> {
-    let mut file = std::fs::File::open(path).map_err(|e| io_error("read", name, path, &e))?;
-    let len = file.metadata().map_err(|e| io_error("read", name, path, &e))?.len();
+    let mut file = retry_transient_fs(|| std::fs::File::open(path))
+        .map_err(|e| io_error("read", name, path, &e))?;
+    let len = retry_transient_fs(|| file.metadata())
+        .map_err(|e| io_error("read", name, path, &e))?
+        .len();
     #[cfg(test)]
     read_tests::resize_after_metadata(path).map_err(|e| io_error("read", name, path, &e))?;
     read_blob_from(&mut file, len, dir, name)
@@ -994,7 +1050,7 @@ fn report(root: &Path, keep: impl Fn(&str) -> bool, context: *mut c_void, callba
             .filter(|(name, _)| keep(name))
             .filter_map(|(name, dir)| current_named(&dir, &name).ok().flatten())
             .map(|v| {
-                let modified = std::fs::metadata(v.dir.join(MANIFEST))
+                let modified = retry_transient_fs(|| std::fs::metadata(v.dir.join(MANIFEST)))
                     .and_then(|m| m.modified())
                     .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -1535,5 +1591,102 @@ mod read_tests {
         let mut huge = Counted { bytes: b"abc", consumed: 0 };
         assert_eq!(read_blob_from(&mut huge, u64::from(u32::MAX) + 1, dir, "a"), Err(NO_ACCESS));
         assert_eq!(huge.consumed, 0);
+    }
+
+    #[test]
+    fn transient_fs_retries_recover_windows_locks_and_stop_immediately_on_fatal() {
+        for code in [5, 32, 33, 145, 1224] {
+            assert!(is_transient_fs_err(&std::io::Error::from_raw_os_error(code)), "code={code}");
+        }
+        assert!(is_transient_fs_err(&std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied")));
+        assert!(!is_transient_fs_err(&std::io::Error::new(std::io::ErrorKind::NotFound, "missing")));
+        assert!(!is_transient_fs_err(&std::io::Error::new(std::io::ErrorKind::StorageFull, "full")));
+
+        // Recovers after multiple transient sharing/access/dir-not-empty errors.
+        let mut calls = 0usize;
+        let ok = retry_transient_fs_with_waits(&[0, 0, 0, 0], || {
+            calls += 1;
+            match calls {
+                1 => Err(std::io::Error::from_raw_os_error(32)),
+                2 => Err(std::io::Error::from_raw_os_error(5)),
+                3 => Err(std::io::Error::from_raw_os_error(145)),
+                _ => Ok(42usize),
+            }
+        });
+        assert_eq!(ok.unwrap(), 42);
+        assert_eq!(calls, 4);
+
+        // Fatal errors never retry.
+        let mut fatal_calls = 0usize;
+        let fatal = retry_transient_fs_with_waits::<()>(&[0, 0, 0], || {
+            fatal_calls += 1;
+            Err(std::io::Error::new(std::io::ErrorKind::StorageFull, "disk full"))
+        });
+        assert_eq!(fatal.unwrap_err().kind(), std::io::ErrorKind::StorageFull);
+        assert_eq!(fatal_calls, 1);
+
+        // Bounded failure once retries are exhausted.
+        let mut exhaust_calls = 0usize;
+        let exhausted = retry_transient_fs_with_waits::<()>(&[0, 0], || {
+            exhaust_calls += 1;
+            Err(std::io::Error::from_raw_os_error(32))
+        });
+        assert_eq!(exhausted.unwrap_err().raw_os_error(), Some(32));
+        assert_eq!(exhaust_calls, 3);
+    }
+
+    #[test]
+    fn commit_and_read_recover_from_transient_exclusive_sharing_lock() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-xgamesave-retry-{}-{unique}", std::process::id()));
+        let dir = container_dir(&root, "autosave");
+        commit(
+            &dir,
+            1,
+            "autosave",
+            "Autosave",
+            &[("a_kept", Source::Data(b"keep-me")), ("b_state", Source::Data(b"v1"))],
+        )
+        .unwrap();
+
+        // Simulate a brief AV/Defender exclusive handle (`share_mode(0)`) on a
+        // leftover `v2.new/0` file and on `v1/manifest` while an autosave update runs.
+        let stale = dir.join("v2.new");
+        std::fs::create_dir_all(&stale).unwrap();
+        let stale_file = stale.join("0");
+        std::fs::write(&stale_file, b"leftover").unwrap();
+        let lock_stale = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&stale_file)
+            .unwrap();
+        let lock_manifest = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(dir.join("v1").join(MANIFEST))
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            drop(lock_manifest);
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(lock_stale);
+        });
+
+        let update = Update {
+            dir: dir.clone(),
+            name: "autosave".into(),
+            display: Some("Autosave".into()),
+            changes: vec![("b_state".into(), Some(b"v2".to_vec()))],
+        };
+        assert_eq!(update.submit(saves_lock()), S_OK);
+        releaser.join().unwrap();
+
+        let c = Container { dir: dir.clone(), name: "autosave".into() };
+        let blobs = read(&c, None).unwrap();
+        assert_eq!(blobs, vec![("a_kept".to_owned(), b"keep-me".to_vec()), ("b_state".to_owned(), b"v2".to_vec())]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
