@@ -3090,6 +3090,10 @@ pub(crate) struct Read {
     /// Scratch texture barriers emitted after aliased RT clears, reused across
     /// `title_groups` calls on this thread (avoids a heap allocation per call).
     post_clear_barriers: Vec<Texture>,
+    /// Reusable scratch spans/runs for exact-overlap `aliased_clears` / `copy_zero_there`
+    /// batching (`GH #7`, powered by `poolheap::span_of`).
+    clear_spans: Vec<ClearSpan>,
+    clear_runs: Vec<std::ops::Range<usize>>,
     /// Reusable scratch batches for aliased copy-zero pre/post barriers (`copied_batch_into`).
     copy_zero_there: Vec<Texture>,
     copy_zero_back: Vec<Texture>,
@@ -3789,6 +3793,10 @@ impl Read {
         self.twin_uavs.clear();
         self.forget.clear();
         self.post_clear_barriers.clear();
+        if !self.clear_spans.is_empty() {
+            self.clear_spans.clear();
+            self.clear_runs.clear();
+        }
         if !self.copy_zero_there.is_empty() {
             self.copy_zero_there.clear();
             self.copy_zero_back.clear();
@@ -5745,6 +5753,63 @@ fn apply_side_effects_before(list: &HostList, read: &mut Read, is_compute: bool)
     }
 }
 
+/// Exact backing + subresource identity for a discard clear/copy entry (`GH #7`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClearSpan {
+    /// Raw `ID3D12Resource` pointer (`0` = unknown).
+    res_raw: u64,
+    /// Subresource range inside `res_raw` (`discard_zero::committed_span`), so
+    /// disjoint mips/slices of the same pooled texture still clear in parallel.
+    sub_span: discard_zero::Span,
+    /// Exact `(heap_raw, start, end)` byte range from `poolheap::span_of` for
+    /// aliased textures (or `committed_span` for dedicated textures; `None` fails closed).
+    backing_span: discard_zero::Span,
+}
+
+/// Namespace mask matching `discard_zero::pooled_span` (clears bit 63 reserved
+/// for `COMMITTED_SPACE_BIT` so pooled heap addresses never collide with committed
+/// resource pointers).
+const POOLED_SPACE_MASK: u64 = !(1u64 << 63);
+
+/// Scoped inter-run barrier separating physically overlapping aliased RT clears.
+const BETWEEN_CLEARS: Global = Global {
+    sync: [SYNC_RENDER_TARGET, SYNC_RENDER_TARGET],
+    access: [ACCESS_RENDER_TARGET, ACCESS_RENDER_TARGET],
+};
+
+/// Scoped inter-run barrier separating physically overlapping aliased copy-zeroes
+/// (valid on both direct and compute queues).
+const BETWEEN_COPIES: Global = Global {
+    sync: [SYNC_COPY, SYNC_COPY],
+    access: [ACCESS_COPY_DEST, ACCESS_COPY_DEST],
+};
+
+/// Whether two discard clears/copies may touch overlapping backing bytes:
+/// - Same host `ID3D12Resource`: compare subresource ranges (disjoint mips/slices run in parallel).
+/// - Distinct resources (or unknown): compare exact backing heap spans (unknown `None` fails closed).
+#[inline]
+fn clears_overlap(a: ClearSpan, b: ClearSpan) -> bool {
+    if a.res_raw != 0 && a.res_raw == b.res_raw {
+        return discard_zero::meet(a.sub_span, b.sub_span);
+    }
+    discard_zero::meet(a.backing_span, b.backing_span)
+}
+
+fn exact_clear_span(host_tex: &crate::resource::HostTexture, sub: [u32; 6]) -> ClearSpan {
+    use windows::core::Interface;
+    let res_raw = host_tex.texture.as_raw() as u64;
+    let (_, _, _, _, mips, slices) = host_tex.desc_meta();
+    let sub_span = discard_zero::committed_span(res_raw, mips, slices, sub);
+    let backing_span = if !host_tex.aliased() {
+        sub_span
+    } else if let Some((heap_raw, start, end)) = crate::poolheap::span_of(&host_tex.texture) {
+        Some(((heap_raw as u64) & POOLED_SPACE_MASK, start, end))
+    } else {
+        discard_zero::pooled_span(crate::poolheap::heap_of(&host_tex.texture))
+    };
+    ClearSpan { res_raw, sub_span, backing_span }
+}
+
 /// Outlined cold post-barrier side effects (aliased RT clears, zero copies, twin aliases/in).
 #[cold]
 #[inline(never)]
@@ -5759,18 +5824,41 @@ fn apply_side_effects_after(
         list.invalidate_twin_contents();
     }
     if do_clears {
-        // Issue all aliased RT / promoted-UAV discard clears in a single parallel
-        // batch (pre-`3608656` behavior). Without exact per-resource
-        // `(heap, offset, size)` placement spans from `poolheap.rs`, splitting via
-        // slab-wide `discard_zero::pooled_span` (`(heap, 0, u64::MAX)`) falsely
-        // collides disjoint textures sharing a 128 MiB slab and injects spurious
-        // global `SYNC_RENDER_TARGET -> SYNC_RENDER_TARGET` barriers
-        // (`fe__pixel_shader_barriers` 34 -> 317, `list start` +0.248 ms/f in
-        // 3.6.0 `ngfx` / Auto F11) plus per-clear `poolheap::heap_of` COM calls.
+        // GH #7: partition multi-clear batches by exact `poolheap::span_of`
+        // `(heap, start, end)` placement ranges (0 COM calls). Disjoint textures
+        // sharing a 128 MiB alias-pool slab stay in one parallel run (0 barriers),
+        // while physically overlapping aliases serialize behind a scoped
+        // `SYNC_RENDER_TARGET -> SYNC_RENDER_TARGET` barrier.
         let has_poison = !read.aliased_clear_poison.is_empty();
-        for (idx, &(_, at, sub)) in read.aliased_clears.iter().enumerate() {
-            let poison = has_poison && read.aliased_clear_poison.get(idx).copied().unwrap_or(false);
-            clear_aliased_rt(list, &read.copies[at], sub, poison);
+        let n = read.aliased_clears.len();
+        if n <= 1 {
+            for (idx, &(_, at, sub)) in read.aliased_clears.iter().enumerate() {
+                let poison = has_poison && read.aliased_clear_poison.get(idx).copied().unwrap_or(false);
+                clear_aliased_rt(list, &read.copies[at], sub, poison);
+            }
+            if n == 1 {
+                discard_zero::note_batch(1, 1);
+            }
+        } else {
+            read.clear_spans.clear();
+            read.clear_spans.extend(
+                read.aliased_clears
+                    .iter()
+                    .map(|&(_, at, sub)| exact_clear_span(&read.copies[at], sub)),
+            );
+            let spans = &read.clear_spans;
+            discard_zero::runs_apart_into(n, |j, k| clears_overlap(spans[j], spans[k]), &mut read.clear_runs);
+            discard_zero::note_batch(n, read.clear_runs.len());
+            for (run_idx, run) in read.clear_runs.iter().enumerate() {
+                if run_idx > 0 {
+                    record_plain(&list.list7, &[BETWEEN_CLEARS], &[], &[]);
+                }
+                for idx in run.clone() {
+                    let (_, at, sub) = read.aliased_clears[idx];
+                    let poison = has_poison && read.aliased_clear_poison.get(idx).copied().unwrap_or(false);
+                    clear_aliased_rt(list, &read.copies[at], sub, poison);
+                }
+            }
         }
         if !read.post_clear_barriers.is_empty() {
             record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.post_clear_barriers);
@@ -5781,15 +5869,45 @@ fn apply_side_effects_after(
     {
         let has_poison = !read.aliased_copy_poison.is_empty();
         record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.copy_zero_there);
-        for (idx, (t, &at)) in read.copy_zero_there.iter().zip(&read.copy_zero_copies).enumerate() {
+        let n = read.copy_zero_there.len();
+        if n == 1 {
+            let at = read.copy_zero_copies[0];
             let poison = has_poison
                 && read
                     .copy_zero_picked
-                    .get(idx)
+                    .first()
                     .and_then(|&p| read.aliased_copy_poison.get(p).copied())
                     .unwrap_or(false);
             let src = if poison { poison_texels().unwrap_or(zeros) } else { zeros };
-            copy_zeros(&list.list7, &read.copies[at], t.sub, src);
+            copy_zeros(&list.list7, &read.copies[at], read.copy_zero_there[0].sub, src);
+            discard_zero::note_batch(1, 1);
+        } else {
+            read.clear_spans.clear();
+            read.clear_spans.extend(
+                read.copy_zero_there
+                    .iter()
+                    .zip(&read.copy_zero_copies)
+                    .map(|(t, &at)| exact_clear_span(&read.copies[at], t.sub)),
+            );
+            let spans = &read.clear_spans;
+            discard_zero::runs_apart_into(n, |j, k| clears_overlap(spans[j], spans[k]), &mut read.clear_runs);
+            discard_zero::note_batch(n, read.clear_runs.len());
+            for (run_idx, run) in read.clear_runs.iter().enumerate() {
+                if run_idx > 0 {
+                    record_plain(&list.list7, &[BETWEEN_COPIES], &[], &[]);
+                }
+                for idx in run.clone() {
+                    let at = read.copy_zero_copies[idx];
+                    let poison = has_poison
+                        && read
+                            .copy_zero_picked
+                            .get(idx)
+                            .and_then(|&p| read.aliased_copy_poison.get(p).copied())
+                            .unwrap_or(false);
+                    let src = if poison { poison_texels().unwrap_or(zeros) } else { zeros };
+                    copy_zeros(&list.list7, &read.copies[at], read.copy_zero_there[idx].sub, src);
+                }
+            }
         }
         record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.copy_zero_back);
     }
@@ -5801,6 +5919,10 @@ fn apply_side_effects_after(
     }
     if !read.post_clear_barriers.is_empty() {
         read.post_clear_barriers.clear();
+    }
+    if !read.clear_spans.is_empty() {
+        read.clear_spans.clear();
+        read.clear_runs.clear();
     }
     if !read.copy_zero_there.is_empty() {
         read.copy_zero_there.clear();
@@ -9801,5 +9923,105 @@ mod device_copy_source_tests {
         assert!(Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE] }.known());
         assert!(!Global { sync: [SYNC_ALL, 0x0800_0000], access: [ACCESS_COMMON, ACCESS_COMMON] }.known());
         assert!(!Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COMMON, 0x0800_0000] }.known());
+    }
+
+    #[test]
+    fn exact_overlap_aliased_clear_batching_splits_only_true_overlaps() {
+        use super::{BETWEEN_CLEARS, BETWEEN_COPIES, ClearSpan, POOLED_SPACE_MASK, WHOLE, clears_overlap, discard_zero};
+        const HEAP_A: u64 = 0x10_0000 & POOLED_SPACE_MASK;
+        const HEAP_B: u64 = 0x20_0000 & POOLED_SPACE_MASK;
+        const MIB: u64 = 1 << 20;
+
+        let pooled = |res: u64, heap: u64, start: u64, end: u64, sub: [u32; 6]| ClearSpan {
+            res_raw: res,
+            sub_span: discard_zero::committed_span(res, 4, 2, sub),
+            backing_span: Some((heap, start, end)),
+        };
+        let committed = |res: u64, sub: [u32; 6]| {
+            let s = discard_zero::committed_span(res, 4, 2, sub);
+            ClearSpan { res_raw: res, sub_span: s, backing_span: s }
+        };
+        let mip0 = [0, 1, 0, 1, 0, 1];
+        let mip1 = [1, 1, 0, 1, 0, 1];
+
+        // 1. Disjoint textures in the SAME 128 MiB poolheap slab -> 1 single parallel run (0 barriers).
+        let disjoint_same_slab = [
+            pooled(0x1000, HEAP_A, 0, 16 * MIB, WHOLE),
+            pooled(0x2000, HEAP_A, 16 * MIB, 32 * MIB, WHOLE),
+            pooled(0x3000, HEAP_A, 32 * MIB, 40 * MIB, WHOLE),
+        ];
+        assert_eq!(
+            discard_zero::runs_apart(disjoint_same_slab.len(), |j, k| clears_overlap(
+                disjoint_same_slab[j],
+                disjoint_same_slab[k]
+            )),
+            vec![0..3]
+        );
+
+        // 2. Physically overlapping textures in the same slab -> split into separate runs (1 barrier).
+        let overlapping_same_slab = [
+            pooled(0x1000, HEAP_A, 0, 16 * MIB, WHOLE),
+            pooled(0x2000, HEAP_A, 16 * MIB, 32 * MIB, WHOLE),
+            pooled(0x3000, HEAP_A, 8 * MIB, 20 * MIB, WHOLE), // overlaps both 0 and 1
+            pooled(0x4000, HEAP_A, 32 * MIB, 48 * MIB, WHOLE), // disjoint from 2 -> shares run 1
+        ];
+        assert_eq!(
+            discard_zero::runs_apart(overlapping_same_slab.len(), |j, k| clears_overlap(
+                overlapping_same_slab[j],
+                overlapping_same_slab[k]
+            )),
+            vec![0..2, 2..4]
+        );
+
+        // 3. Same offset on DIFFERENT slabs -> disjoint (1 run, 0 barriers).
+        let diff_slabs = [
+            pooled(0x1000, HEAP_A, 0, 16 * MIB, WHOLE),
+            pooled(0x2000, HEAP_B, 0, 16 * MIB, WHOLE),
+        ];
+        assert_eq!(
+            discard_zero::runs_apart(diff_slabs.len(), |j, k| clears_overlap(diff_slabs[j], diff_slabs[k])),
+            vec![0..2]
+        );
+
+        // 4. Same pooled resource on disjoint mips -> 1 run; overlapping mips -> 2 runs.
+        let same_res_disjoint = [
+            pooled(0x1000, HEAP_A, 0, 16 * MIB, mip0),
+            pooled(0x1000, HEAP_A, 0, 16 * MIB, mip1),
+        ];
+        assert_eq!(
+            discard_zero::runs_apart(2, |j, k| clears_overlap(same_res_disjoint[j], same_res_disjoint[k])),
+            vec![0..2]
+        );
+        let same_res_overlap = [
+            pooled(0x1000, HEAP_A, 0, 16 * MIB, mip0),
+            pooled(0x1000, HEAP_A, 0, 16 * MIB, WHOLE),
+        ];
+        assert_eq!(
+            discard_zero::runs_apart(2, |j, k| clears_overlap(same_res_overlap[j], same_res_overlap[k])),
+            vec![0..1, 1..2]
+        );
+
+        // 5. Committed resource vs pooled resource with identical raw address bits -> never collide (bit 63 namespace).
+        let mixed = [
+            pooled(0x1000, HEAP_A, 0, 16 * MIB, WHOLE),
+            committed(HEAP_A, WHOLE),
+        ];
+        assert_eq!(discard_zero::runs_apart(2, |j, k| clears_overlap(mixed[j], mixed[k])), vec![0..2]);
+
+        // 6. Unknown backing span (`None`) fails closed and forces serialization.
+        let unknown = [
+            pooled(0x1000, HEAP_A, 0, 16 * MIB, WHOLE),
+            ClearSpan { res_raw: 0x2000, sub_span: None, backing_span: None },
+        ];
+        assert_eq!(
+            discard_zero::runs_apart(2, |j, k| clears_overlap(unknown[j], unknown[k])),
+            vec![0..1, 1..2]
+        );
+
+        // 7. Inter-run barriers stay scoped (RT-to-RT for clears; COPY-to-COPY for copy zeroes, compute-safe).
+        assert_eq!(BETWEEN_CLEARS.sync, [super::SYNC_RENDER_TARGET, super::SYNC_RENDER_TARGET]);
+        assert_eq!(BETWEEN_CLEARS.access, [super::ACCESS_RENDER_TARGET, super::ACCESS_RENDER_TARGET]);
+        assert_eq!(BETWEEN_COPIES.sync, [SYNC_COPY, SYNC_COPY]);
+        assert_eq!(BETWEEN_COPIES.access, [super::ACCESS_COPY_DEST, super::ACCESS_COPY_DEST]);
     }
 }
