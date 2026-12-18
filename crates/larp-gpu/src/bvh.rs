@@ -67,9 +67,9 @@ pub(crate) enum PackedIndices {
     Invalid,
 }
 
-/// Inspects a console packed index buffer (DXGI format 53) at `ib` (see
-/// [`packed_indices`]), distinguishing a cleared (`blocks == 0`) or unreadable
-/// header from a valid byte extent or an implausible triangle count.
+/// Inspects a console packed index buffer (DXGI format 53) at `ib`,
+/// distinguishing a cleared (`blocks == 0`) or unreadable header from a valid
+/// byte extent or an implausible triangle count.
 pub(crate) fn inspect_packed_indices(ib: u64) -> PackedIndices {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
@@ -123,6 +123,7 @@ pub(crate) fn inspect_packed_indices(ib: u64) -> PackedIndices {
 /// The end is taken from all block records (falling back to 0x1FFFF if
 /// reading fails); 0 if the header cannot be read or is cleared/invalid.
 /// The bytes are read from the system copy of a piece's address.
+#[cfg(test)]
 pub(crate) fn packed_indices(ib: u64) -> u64 {
     match inspect_packed_indices(ib) {
         PackedIndices::Bytes(len) => len,
