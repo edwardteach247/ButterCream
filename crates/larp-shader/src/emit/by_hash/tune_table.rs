@@ -16,14 +16,47 @@ use std::sync::OnceLock;
 
 use super::{Feed, Rule};
 
-/// Knob 1: Compute Wave64 -> Wave32 lowering mode (`CS`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WaveMode {
-    Default,
-    WaveWide,
-    WaveWideMade,
-    LocalWaves,
-    LanePairs,
+/// Declares a tune knob enum with canonical `tag()` (for `Feed` digests) and `parse()`
+/// accepting both PascalCase and snake_case spellings.
+macro_rules! tune_enum {
+    (
+        $(#[$meta:meta])*
+        $vis:vis enum $name:ident {
+            $( $variant:ident = $tag:literal => $pascal:literal | $snake:literal ),+ $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        $vis enum $name {
+            $( $variant, )+
+        }
+
+        impl $name {
+            fn tag(self) -> u64 {
+                match self {
+                    $( Self::$variant => $tag, )+
+                }
+            }
+
+            fn parse(s: &str) -> Option<Self> {
+                match s {
+                    $( $pascal | $snake => Some(Self::$variant), )+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+tune_enum! {
+    /// Knob 1: Compute Wave64 -> Wave32 lowering mode (`CS`).
+    pub(crate) enum WaveMode {
+        Default = 1 => "Default" | "default",
+        WaveWide = 2 => "WaveWide" | "wave_wide",
+        WaveWideMade = 3 => "WaveWideMade" | "wave_wide_made",
+        LocalWaves = 4 => "LocalWaves" | "local_waves",
+        LanePairs = 5 => "LanePairs" | "lane_pairs",
+    }
 }
 
 impl WaveMode {
@@ -36,212 +69,67 @@ impl WaveMode {
             Self::LanePairs => Some(Rule::LanePairs),
         }
     }
+}
 
-    fn tag(self) -> u64 {
-        match self {
-            Self::Default => 1,
-            Self::WaveWide => 2,
-            Self::WaveWideMade => 3,
-            Self::LocalWaves => 4,
-            Self::LanePairs => 5,
-        }
-    }
-
-    fn parse(s: &str) -> Option<Self> {
-        match s {
-            "Default" | "default" => Some(Self::Default),
-            "WaveWide" | "wave_wide" => Some(Self::WaveWide),
-            "WaveWideMade" | "wave_wide_made" => Some(Self::WaveWideMade),
-            "LocalWaves" | "local_waves" => Some(Self::LocalWaves),
-            "LanePairs" | "lane_pairs" => Some(Self::LanePairs),
-            _ => None,
-        }
+tune_enum! {
+    /// Knob 2: Mesh workgroup Wave32 folding mode (`MS`).
+    pub(crate) enum MeshFoldMode {
+        Off = 1 => "Off" | "off",
+        V1 = 2 => "V1" | "v1",
+        V1DynTrip = 3 => "V1DynTrip" | "v1_dyn_trip",
+        V2UniformHoist = 4 => "V2UniformHoist" | "v2_uniform_hoist",
     }
 }
 
-/// Knob 2: Mesh workgroup Wave32 folding mode (`MS`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MeshFoldMode {
-    Off,
-    V1,
-    V1DynTrip,
-    V2UniformHoist,
-}
-
-impl MeshFoldMode {
-    fn tag(self) -> u64 {
-        match self {
-            Self::Off => 1,
-            Self::V1 => 2,
-            Self::V1DynTrip => 3,
-            Self::V2UniformHoist => 4,
-        }
-    }
-
-    fn parse(s: &str) -> Option<Self> {
-        match s {
-            "Off" | "off" => Some(Self::Off),
-            "V1" | "v1" => Some(Self::V1),
-            "V1DynTrip" | "v1_dyn_trip" => Some(Self::V1DynTrip),
-            "V2UniformHoist" | "v2_uniform_hoist" => Some(Self::V2UniformHoist),
-            _ => None,
-        }
+tune_enum! {
+    /// Knob 3: `licm()` hoisting aggressiveness (All stages).
+    pub(crate) enum LicmMode {
+        Off = 1 => "Off" | "off",
+        PureOnly = 2 => "PureOnly" | "pure_only",
+        GuaranteedReads = 3 => "GuaranteedReads" | "guaranteed_reads",
     }
 }
 
-/// Knob 3: `licm()` hoisting aggressiveness (All stages).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LicmMode {
-    Off,
-    PureOnly,
-    GuaranteedReads,
-}
-
-impl LicmMode {
-    fn tag(self) -> u64 {
-        match self {
-            Self::Off => 1,
-            Self::PureOnly => 2,
-            Self::GuaranteedReads => 3,
-        }
-    }
-
-    fn parse(s: &str) -> Option<Self> {
-        match s {
-            "Off" | "off" => Some(Self::Off),
-            "PureOnly" | "pure_only" => Some(Self::PureOnly),
-            "GuaranteedReads" | "guaranteed_reads" => Some(Self::GuaranteedReads),
-            _ => None,
-        }
+tune_enum! {
+    /// Knob 4: `d2::pass_deschoist` loop descriptor/CBV hoisting mode (All stages).
+    pub(crate) enum D2DeschoistMode {
+        Off = 1 => "Off" | "off",
+        HandlesOnly = 2 => "HandlesOnly" | "handles_only",
+        Full = 3 => "Full" | "full",
     }
 }
 
-/// Knob 4: `d2::pass_deschoist` loop descriptor/CBV hoisting mode (All stages).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum D2DeschoistMode {
-    Off,
-    HandlesOnly,
-    Full,
-}
-
-impl D2DeschoistMode {
-    fn tag(self) -> u64 {
-        match self {
-            Self::Off => 1,
-            Self::HandlesOnly => 2,
-            Self::Full => 3,
-        }
-    }
-
-    fn parse(s: &str) -> Option<Self> {
-        match s {
-            "Off" | "off" => Some(Self::Off),
-            "HandlesOnly" | "handles_only" => Some(Self::HandlesOnly),
-            "Full" | "full" => Some(Self::Full),
-            _ => None,
-        }
+tune_enum! {
+    /// Knob 5: `sink_to_lca()` sinking mode (All stages).
+    pub(crate) enum SinkLcaMode {
+        Off = 1 => "Off" | "off",
+        CbvOnly = 2 => "CbvOnly" | "cbv_only",
+        Full = 3 => "Full" | "full",
     }
 }
 
-/// Knob 5: `sink_to_lca()` sinking mode (All stages).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SinkLcaMode {
-    Off,
-    CbvOnly,
-    Full,
-}
-
-impl SinkLcaMode {
-    fn tag(self) -> u64 {
-        match self {
-            Self::Off => 1,
-            Self::CbvOnly => 2,
-            Self::Full => 3,
-        }
-    }
-
-    fn parse(s: &str) -> Option<Self> {
-        match s {
-            "Off" | "off" => Some(Self::Off),
-            "CbvOnly" | "cbv_only" => Some(Self::CbvOnly),
-            "Full" | "full" => Some(Self::Full),
-            _ => None,
-        }
+tune_enum! {
+    /// Knob 6: Pure load-only exit-path sinking (`ALU_sunk == 0`, strict exit-path reduction).
+    pub(crate) enum DemandSinkMode {
+        Off = 1 => "Off" | "off",
+        ExitLoadsOnly = 2 => "ExitLoadsOnly" | "exit_loads_only",
     }
 }
 
-/// Knob 6: Pure load-only exit-path sinking (`ALU_sunk == 0`, strict exit-path reduction).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DemandSinkMode {
-    Off,
-    ExitLoadsOnly,
-}
-
-impl DemandSinkMode {
-    fn tag(self) -> u64 {
-        match self {
-            Self::Off => 1,
-            Self::ExitLoadsOnly => 2,
-        }
-    }
-
-    fn parse(s: &str) -> Option<Self> {
-        match s {
-            "Off" | "off" => Some(Self::Off),
-            "ExitLoadsOnly" | "exit_loads_only" => Some(Self::ExitLoadsOnly),
-            _ => None,
-        }
+tune_enum! {
+    /// Knob 7: Native SM 6.2 `half` ALU lowering mode (All stages).
+    pub(crate) enum NativeF16Mode {
+        Off = 1 => "Off" | "off",
+        Basic6 = 2 => "Basic6" | "basic6",
+        ExpandedFma = 3 => "ExpandedFma" | "expanded_fma",
     }
 }
 
-/// Knob 7: Native SM 6.2 `half` ALU lowering mode (All stages).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NativeF16Mode {
-    Off,
-    Basic6,
-    ExpandedFma,
-}
-
-impl NativeF16Mode {
-    fn tag(self) -> u64 {
-        match self {
-            Self::Off => 1,
-            Self::Basic6 => 2,
-            Self::ExpandedFma => 3,
-        }
-    }
-
-    fn parse(s: &str) -> Option<Self> {
-        match s {
-            "Off" | "off" => Some(Self::Off),
-            "Basic6" | "basic6" => Some(Self::Basic6),
-            "ExpandedFma" | "expanded_fma" => Some(Self::ExpandedFma),
-            _ => None,
-        }
-    }
-}
-
-/// Knob 8: `f32 -> f16` narrowing implementation (All stages).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum F16NarrowMode {
-    W6Intrinsic,
-    ShortExact,
-}
-
-impl F16NarrowMode {
-    fn tag(self) -> u64 {
-        match self {
-            Self::W6Intrinsic => 1,
-            Self::ShortExact => 2,
-        }
-    }
-
-    fn parse(s: &str) -> Option<Self> {
-        match s {
-            "W6Intrinsic" | "w6_intrinsic" => Some(Self::W6Intrinsic),
-            "ShortExact" | "short_exact" => Some(Self::ShortExact),
-            _ => None,
-        }
+tune_enum! {
+    /// Knob 8: `f32 -> f16` narrowing implementation (All stages).
+    pub(crate) enum F16NarrowMode {
+        W6Intrinsic = 1 => "W6Intrinsic" | "w6_intrinsic",
+        ShortExact = 2 => "ShortExact" | "short_exact",
     }
 }
 
@@ -375,101 +263,46 @@ const TUNE_MESH_BYTE_EARLY: ShaderTuneVec = ShaderTuneVec {
     ..ShaderTuneVec::EMPTY
 };
 
-/// Verified compiled-in tune entries baked from `packaging/shader_tune_table.json` (verified 1:1 by unit test).
-const STATIC_TUNE_TABLE: &[(u64, ShaderTuneVec)] = &[
-    (0x5e19_7ce9_5da2_d6ad, TUNE_NO_HOIST_SHORT_F16),
-    (0x6697_dff1_5287_e544, TUNE_NO_HOIST_SHORT_F16),
-    (0x9938_c251_a313_fe28, TUNE_DEMAND_SINK_192),
-    (0x8bbc_bda6_008e_aa37, TUNE_NO_PRESSURE_HOIST),
-    (0xb375_6505_5f2f_7d3b, TUNE_NO_PRESSURE_HOIST),
-    (0x4cde_9067_81d9_b043, TUNE_NO_PRESSURE_HOIST),
-    (0xc5d4_ff74_b695_d1f2, TUNE_NO_PRESSURE_HOIST),
-    (0x5277_115a_95ef_db8d, TUNE_NO_PRESSURE_HOIST),
-    (0x5392_b014_66c6_d1cf, TUNE_NO_PRESSURE_HOIST),
-    (0x11bf_217a_d13e_dd7c, TUNE_NO_PRESSURE_HOIST),
-    (0xcc6d_ef90_58a4_bc0a, TUNE_NO_PRESSURE_HOIST),
-    (0x5630_e9f8_8a7b_f24d, TUNE_NO_PRESSURE_HOIST),
-    (0xa29e_f015_ff98_409c, TUNE_NO_PRESSURE_HOIST),
-    (0x922e_1d0e_e1e1_9a85, TUNE_WAVE_DEFAULT),
-    (0x090e_fc0c_ef5e_b988, TUNE_MESH_BYTE_EARLY),
-    (0x0b15_0579_54f1_321e, TUNE_MESH_BYTE_EARLY),
-    (0x0f50_af1b_e363_3c5d, TUNE_MESH_BYTE_EARLY),
-    (0x14c0_0e88_8b4d_f658, TUNE_MESH_BYTE_EARLY),
-    (0x1645_1b58_7a42_9a6b, TUNE_MESH_BYTE_EARLY),
-    (0x1c0f_661c_9c0e_ea75, TUNE_MESH_BYTE_EARLY),
-    (0x1da5_c483_6082_6443, TUNE_MESH_BYTE_EARLY),
-    (0x1fa9_3fce_a486_9fa8, TUNE_MESH_BYTE_EARLY),
-    (0x21bd_0083_6e1d_fae5, TUNE_MESH_BYTE_EARLY),
-    (0x26d1_6674_15d4_754b, TUNE_MESH_BYTE_EARLY),
-    (0x2ace_cda8_040b_3e85, TUNE_MESH_BYTE_EARLY),
-    (0x2ee0_26ab_4e20_bbd5, TUNE_MESH_BYTE_EARLY),
-    (0x2f1e_044d_7a49_d13f, TUNE_MESH_BYTE_EARLY),
-    (0x38d7_a05a_71b6_88dd, TUNE_MESH_BYTE_EARLY),
-    (0x3a08_7a87_f2a2_ad3c, TUNE_MESH_BYTE_EARLY),
-    (0x3ce1_5f2b_d17b_699c, TUNE_MESH_BYTE_EARLY),
-    (0x4174_6154_e104_5330, TUNE_MESH_BYTE_EARLY),
-    (0x45f0_8139_6c2c_59ba, TUNE_MESH_BYTE_EARLY),
-    (0x5515_7e53_6826_fe12, TUNE_MESH_BYTE_EARLY),
-    (0x5611_868d_9668_1884, TUNE_MESH_BYTE_EARLY),
-    (0x5f76_8f03_3823_d36b, TUNE_MESH_BYTE_EARLY),
-    (0x656f_dcac_1e85_f2ea, TUNE_MESH_BYTE_EARLY),
-    (0x6651_6eaa_ae26_1850, TUNE_MESH_BYTE_EARLY),
-    (0x6841_73d6_c107_fe4f, TUNE_MESH_BYTE_EARLY),
-    (0x69f8_0c99_0358_862a, TUNE_MESH_BYTE_EARLY),
-    (0x6b21_ace6_e559_fae0, TUNE_MESH_BYTE_EARLY),
-    (0x719b_0891_b412_3ed6, TUNE_MESH_BYTE_EARLY),
-    (0x736b_337d_48bc_0c57, TUNE_MESH_BYTE_EARLY),
-    (0x7df9_3cf7_3545_c643, TUNE_MESH_BYTE_EARLY),
-    (0x7f7b_42a2_1c8e_68e3, TUNE_MESH_BYTE_EARLY),
-    (0x8228_bad3_c320_157c, TUNE_MESH_BYTE_EARLY),
-    (0x8258_5ef9_bcdc_4f9f, TUNE_MESH_BYTE_EARLY),
-    (0x8973_6274_90ff_e1a2, TUNE_MESH_BYTE_EARLY),
-    (0x8977_1a8c_9b01_b095, TUNE_MESH_BYTE_EARLY),
-    (0x899b_c578_934b_c5be, TUNE_MESH_BYTE_EARLY),
-    (0x89a6_2261_7919_c92a, TUNE_MESH_BYTE_EARLY),
-    (0x8c0c_0024_c3c5_57dc, TUNE_MESH_BYTE_EARLY),
-    (0x8ded_0d53_f8c5_1e1f, TUNE_MESH_BYTE_EARLY),
-    (0x8f69_0b0f_5dbb_ce02, TUNE_MESH_BYTE_EARLY),
-    (0x9037_76ba_469c_8bac, TUNE_MESH_BYTE_EARLY),
-    (0x9214_ed39_1b7f_8483, TUNE_MESH_BYTE_EARLY),
-    (0x93b7_1eca_ee34_1239, TUNE_MESH_BYTE_EARLY),
-    (0x98f8_0c44_e029_ee25, TUNE_MESH_BYTE_EARLY),
-    (0x9aff_566c_a0fa_7c98, TUNE_MESH_BYTE_EARLY),
-    (0x9b33_0a4c_15bc_3e97, TUNE_MESH_BYTE_EARLY),
-    (0x9bfc_2a16_c35c_b95b, TUNE_MESH_BYTE_EARLY),
-    (0x9dba_6712_6e05_1d99, TUNE_MESH_BYTE_EARLY),
-    (0x9e35_84ab_cc81_9e6c, TUNE_MESH_BYTE_EARLY),
-    (0x9fac_e328_4b08_13a6, TUNE_MESH_BYTE_EARLY),
-    (0xa6a6_702e_5c2a_8ba9, TUNE_MESH_BYTE_EARLY),
-    (0xa8e5_e4f0_2080_1f78, TUNE_MESH_BYTE_EARLY),
-    (0xaa01_7fca_6b1f_eb21, TUNE_MESH_BYTE_EARLY),
-    (0xab56_a3ca_a428_829c, TUNE_MESH_BYTE_EARLY),
-    (0xab86_c58d_fc01_72fa, TUNE_MESH_BYTE_EARLY),
-    (0xadc5_c689_b055_2cc2, TUNE_MESH_BYTE_EARLY),
-    (0xbad2_9c92_addf_a881, TUNE_MESH_BYTE_EARLY),
-    (0xc0f0_db84_d228_f441, TUNE_MESH_BYTE_EARLY),
-    (0xc18c_d310_64bf_3032, TUNE_MESH_BYTE_EARLY),
-    (0xc5ff_a556_ab92_6155, TUNE_MESH_BYTE_EARLY),
-    (0xc82b_7a0b_51f8_f8a9, TUNE_MESH_BYTE_EARLY),
-    (0xc881_e543_ae1c_b529, TUNE_MESH_BYTE_EARLY),
-    (0xc894_89af_d89e_e7f0, TUNE_MESH_BYTE_EARLY),
-    (0xcbb0_b60f_b1cb_40a9, TUNE_MESH_BYTE_EARLY),
-    (0xd62b_c405_f614_313a, TUNE_MESH_BYTE_EARLY),
-    (0xd70d_71e1_01ff_8672, TUNE_MESH_BYTE_EARLY),
-    (0xd9b6_b034_9db3_f236, TUNE_MESH_BYTE_EARLY),
-    (0xdb48_35a3_6444_9a45, TUNE_MESH_BYTE_EARLY),
-    (0xdf4b_2c77_98c1_4c90, TUNE_MESH_BYTE_EARLY),
-    (0xe8ac_ddeb_40f1_4cdf, TUNE_MESH_BYTE_EARLY),
-    (0xeea2_1ef2_9543_7d8e, TUNE_MESH_BYTE_EARLY),
-    (0xf2d1_a68d_d857_8797, TUNE_MESH_BYTE_EARLY),
-    (0xf34f_6567_3310_ac88, TUNE_MESH_BYTE_EARLY),
-    (0xf580_4c93_b00e_a73e, TUNE_MESH_BYTE_EARLY),
-    (0xf607_be37_ee4f_ba77, TUNE_MESH_BYTE_EARLY),
-    (0xf9c7_9a2d_484b_d75a, TUNE_MESH_BYTE_EARLY),
-    (0xf9fd_1dbc_92f3_28cf, TUNE_MESH_BYTE_EARLY),
-    (0xfe66_0f2d_6d57_de76, TUNE_MESH_BYTE_EARLY),
-    (0xff2a_fa5e_9a46_0ff0, TUNE_MESH_BYTE_EARLY),
+/// Verified compiled-in tune entries baked from `shader_tune_table_w4.json` (92 entries,
+/// verified 1:1 by `static_tune_table_matches_crate_json_1_to_1`), grouped by shared vector.
+const STATIC_TUNE_GROUPS: &[(&[u64], ShaderTuneVec)] = &[
+    (&[0x5e19_7ce9_5da2_d6ad, 0x6697_dff1_5287_e544], TUNE_NO_HOIST_SHORT_F16),
+    (&[0x9938_c251_a313_fe28], TUNE_DEMAND_SINK_192),
+    (&[0x922e_1d0e_e1e1_9a85], TUNE_WAVE_DEFAULT),
+    (&[
+        0x8bbc_bda6_008e_aa37, 0xb375_6505_5f2f_7d3b, 0x4cde_9067_81d9_b043, 0xc5d4_ff74_b695_d1f2,
+        0x5277_115a_95ef_db8d, 0x5392_b014_66c6_d1cf, 0x11bf_217a_d13e_dd7c, 0xcc6d_ef90_58a4_bc0a,
+        0x5630_e9f8_8a7b_f24d, 0xa29e_f015_ff98_409c,
+    ], TUNE_NO_PRESSURE_HOIST),
+    (&[
+        0x090e_fc0c_ef5e_b988, 0x0b15_0579_54f1_321e, 0x0f50_af1b_e363_3c5d, 0x14c0_0e88_8b4d_f658,
+        0x1645_1b58_7a42_9a6b, 0x1c0f_661c_9c0e_ea75, 0x1da5_c483_6082_6443, 0x1fa9_3fce_a486_9fa8,
+        0x21bd_0083_6e1d_fae5, 0x26d1_6674_15d4_754b, 0x2ace_cda8_040b_3e85, 0x2ee0_26ab_4e20_bbd5,
+        0x2f1e_044d_7a49_d13f, 0x38d7_a05a_71b6_88dd, 0x3a08_7a87_f2a2_ad3c, 0x3ce1_5f2b_d17b_699c,
+        0x4174_6154_e104_5330, 0x45f0_8139_6c2c_59ba, 0x5515_7e53_6826_fe12, 0x5611_868d_9668_1884,
+        0x5f76_8f03_3823_d36b, 0x656f_dcac_1e85_f2ea, 0x6651_6eaa_ae26_1850, 0x6841_73d6_c107_fe4f,
+        0x69f8_0c99_0358_862a, 0x6b21_ace6_e559_fae0, 0x719b_0891_b412_3ed6, 0x736b_337d_48bc_0c57,
+        0x7df9_3cf7_3545_c643, 0x7f7b_42a2_1c8e_68e3, 0x8228_bad3_c320_157c, 0x8258_5ef9_bcdc_4f9f,
+        0x8973_6274_90ff_e1a2, 0x8977_1a8c_9b01_b095, 0x899b_c578_934b_c5be, 0x89a6_2261_7919_c92a,
+        0x8c0c_0024_c3c5_57dc, 0x8ded_0d53_f8c5_1e1f, 0x8f69_0b0f_5dbb_ce02, 0x9037_76ba_469c_8bac,
+        0x9214_ed39_1b7f_8483, 0x93b7_1eca_ee34_1239, 0x98f8_0c44_e029_ee25, 0x9aff_566c_a0fa_7c98,
+        0x9b33_0a4c_15bc_3e97, 0x9bfc_2a16_c35c_b95b, 0x9dba_6712_6e05_1d99, 0x9e35_84ab_cc81_9e6c,
+        0x9fac_e328_4b08_13a6, 0xa6a6_702e_5c2a_8ba9, 0xa8e5_e4f0_2080_1f78, 0xaa01_7fca_6b1f_eb21,
+        0xab56_a3ca_a428_829c, 0xab86_c58d_fc01_72fa, 0xadc5_c689_b055_2cc2, 0xbad2_9c92_addf_a881,
+        0xc0f0_db84_d228_f441, 0xc18c_d310_64bf_3032, 0xc5ff_a556_ab92_6155, 0xc82b_7a0b_51f8_f8a9,
+        0xc881_e543_ae1c_b529, 0xc894_89af_d89e_e7f0, 0xcbb0_b60f_b1cb_40a9, 0xd62b_c405_f614_313a,
+        0xd70d_71e1_01ff_8672, 0xd9b6_b034_9db3_f236, 0xdb48_35a3_6444_9a45, 0xdf4b_2c77_98c1_4c90,
+        0xe8ac_ddeb_40f1_4cdf, 0xeea2_1ef2_9543_7d8e, 0xf2d1_a68d_d857_8797, 0xf34f_6567_3310_ac88,
+        0xf580_4c93_b00e_a73e, 0xf607_be37_ee4f_ba77, 0xf9c7_9a2d_484b_d75a, 0xf9fd_1dbc_92f3_28cf,
+        0xfe66_0f2d_6d57_de76, 0xff2a_fa5e_9a46_0ff0,
+    ], TUNE_MESH_BYTE_EARLY),
 ];
+
+fn static_tune_entries() -> impl Iterator<Item = (u64, ShaderTuneVec)> {
+    STATIC_TUNE_GROUPS
+        .iter()
+        .flat_map(|&(hashes, tv)| hashes.iter().map(move |&h| (h, tv)))
+}
 
 #[derive(Default)]
 struct LoadedTable {
@@ -489,8 +322,9 @@ impl LoadedTable {
     }
 
     fn with_static_fallback(mut self, explicitly_off: impl Fn(&str) -> bool) -> Self {
-        self.static_fallback.reserve(STATIC_TUNE_TABLE.len());
-        for &(hash, tv) in STATIC_TUNE_TABLE {
+        let count: usize = STATIC_TUNE_GROUPS.iter().map(|(h, _)| h.len()).sum();
+        self.static_fallback.reserve(count);
+        for (hash, tv) in static_tune_entries() {
             let tv = tv.yielding_to(&explicitly_off);
             if !tv.is_empty() {
                 self.static_fallback.insert(hash, tv);
@@ -831,44 +665,33 @@ fn parse_hash_key(raw: &str) -> Option<(Option<u64>, Option<u32>)> {
 }
 
 fn parse_vec(fields: &[(String, JVal)]) -> Result<ShaderTuneVec, String> {
+    fn parse_enum<T>(v: &JVal, key: &str, f: fn(&str) -> Option<T>) -> Result<T, String> {
+        let JVal::Str(s) = v else {
+            return Err(format!("{key} must be string"));
+        };
+        f(s).ok_or_else(|| format!("bad {key} {s:?}"))
+    }
+    fn parse_bool(v: &JVal, key: &str) -> Result<bool, String> {
+        let JVal::Bool(on) = v else {
+            return Err(format!("{key} must be bool"));
+        };
+        Ok(*on)
+    }
+
     let mut tv = ShaderTuneVec::default();
     for (k, v) in fields {
         if matches!(v, JVal::Null) {
             continue;
         }
         match k.as_str() {
-            "wave_mode" => {
-                let JVal::Str(s) = v else { return Err("wave_mode must be string".into()) };
-                tv.wave_mode = Some(WaveMode::parse(s).ok_or_else(|| format!("bad wave_mode {s:?}"))?);
-            }
-            "mesh_fold" => {
-                let JVal::Str(s) = v else { return Err("mesh_fold must be string".into()) };
-                tv.mesh_fold = Some(MeshFoldMode::parse(s).ok_or_else(|| format!("bad mesh_fold {s:?}"))?);
-            }
-            "licm_mode" => {
-                let JVal::Str(s) = v else { return Err("licm_mode must be string".into()) };
-                tv.licm_mode = Some(LicmMode::parse(s).ok_or_else(|| format!("bad licm_mode {s:?}"))?);
-            }
-            "d2_deschoist" => {
-                let JVal::Str(s) = v else { return Err("d2_deschoist must be string".into()) };
-                tv.d2_deschoist = Some(D2DeschoistMode::parse(s).ok_or_else(|| format!("bad d2_deschoist {s:?}"))?);
-            }
-            "sink_lca" => {
-                let JVal::Str(s) = v else { return Err("sink_lca must be string".into()) };
-                tv.sink_lca = Some(SinkLcaMode::parse(s).ok_or_else(|| format!("bad sink_lca {s:?}"))?);
-            }
-            "demand_sink" => {
-                let JVal::Str(s) = v else { return Err("demand_sink must be string".into()) };
-                tv.demand_sink = Some(DemandSinkMode::parse(s).ok_or_else(|| format!("bad demand_sink {s:?}"))?);
-            }
-            "native_f16" => {
-                let JVal::Str(s) = v else { return Err("native_f16 must be string".into()) };
-                tv.native_f16 = Some(NativeF16Mode::parse(s).ok_or_else(|| format!("bad native_f16 {s:?}"))?);
-            }
-            "f16_narrow" => {
-                let JVal::Str(s) = v else { return Err("f16_narrow must be string".into()) };
-                tv.f16_narrow = Some(F16NarrowMode::parse(s).ok_or_else(|| format!("bad f16_narrow {s:?}"))?);
-            }
+            "wave_mode" => tv.wave_mode = Some(parse_enum(v, k, WaveMode::parse)?),
+            "mesh_fold" => tv.mesh_fold = Some(parse_enum(v, k, MeshFoldMode::parse)?),
+            "licm_mode" => tv.licm_mode = Some(parse_enum(v, k, LicmMode::parse)?),
+            "d2_deschoist" => tv.d2_deschoist = Some(parse_enum(v, k, D2DeschoistMode::parse)?),
+            "sink_lca" => tv.sink_lca = Some(parse_enum(v, k, SinkLcaMode::parse)?),
+            "demand_sink" => tv.demand_sink = Some(parse_enum(v, k, DemandSinkMode::parse)?),
+            "native_f16" => tv.native_f16 = Some(parse_enum(v, k, NativeF16Mode::parse)?),
+            "f16_narrow" => tv.f16_narrow = Some(parse_enum(v, k, F16NarrowMode::parse)?),
             "load_vec_span" => {
                 let JVal::Num(n) = v else { return Err("load_vec_span must be integer".into()) };
                 let n = u16::try_from(*n).map_err(|_| format!("bad load_vec_span {n}"))?;
@@ -889,20 +712,9 @@ fn parse_vec(fields: &[(String, JVal)]) -> Result<ShaderTuneVec, String> {
                 }
                 tv.promo_cap = Some(n);
             }
-            "byte_loop" => {
-                let JVal::Bool(on) = v else { return Err("byte_loop must be bool".into()) };
-                tv.byte_loop = Some(*on);
-            }
-            "early_counts" => {
-                let JVal::Bool(on) = v else { return Err("early_counts must be bool".into()) };
-                tv.early_counts = Some(*on);
-            }
-            "pressure_hoist" => {
-                let JVal::Bool(b) = v else {
-                    return Err("pressure_hoist must be bool".into());
-                };
-                tv.pressure_hoist = Some(*b);
-            }
+            "byte_loop" => tv.byte_loop = Some(parse_bool(v, k)?),
+            "early_counts" => tv.early_counts = Some(parse_bool(v, k)?),
+            "pressure_hoist" => tv.pressure_hoist = Some(parse_bool(v, k)?),
             // Ignore non-knob metadata keys (e.g. stage, win_us, note, source)
             _ => {}
         }
@@ -1344,14 +1156,15 @@ mod tests {
         let crate_raw = include_str!("../../../shader_tune_table_w4.json");
         let parsed = parse_tune_json(crate_raw).expect("shader_tune_table_w4.json must parse");
         assert!(parsed.prefix32.is_empty());
-        assert_eq!(STATIC_TUNE_TABLE.len(), 92);
-        assert_eq!(parsed.exact.len(), STATIC_TUNE_TABLE.len());
+        let static_entries: Vec<_> = static_tune_entries().collect();
+        assert_eq!(static_entries.len(), 92);
+        assert_eq!(parsed.exact.len(), static_entries.len());
 
         let mut seen = HashMap::new();
-        for &(hash, tv) in STATIC_TUNE_TABLE {
+        for &(hash, tv) in &static_entries {
             assert!(
                 seen.insert(hash, tv).is_none(),
-                "duplicate hash {hash:016x} in STATIC_TUNE_TABLE"
+                "duplicate hash {hash:016x} in STATIC_TUNE_GROUPS"
             );
             assert!(!tv.is_empty(), "empty tune vector for {hash:016x}");
             assert_eq!(
@@ -1403,7 +1216,7 @@ mod tests {
 
         let full = load_table(None, Some(&exe), |_| false);
         assert_eq!(full.exact.len(), 3);
-        for &(hash, expected) in STATIC_TUNE_TABLE {
+        for (hash, expected) in static_tune_entries() {
             assert_eq!(full.lookup(hash), Some(expected), "hash {hash:016x}");
         }
         assert_eq!(full.lookup(0x1111_2222_3333_4444), None);
@@ -1423,7 +1236,7 @@ mod tests {
         // 3-entry JSON next to exe with LARP_E3_DEMAND_SINK=0 yields both JSON and static fallback.
         let legacy_yielded = load_table(None, Some(&exe), |var| var == "LARP_E3_DEMAND_SINK");
         assert_eq!(legacy_yielded.lookup(0x9938_c251_a313_fe28), Some(expected_9938_yielded));
-        for &(hash, expected) in STATIC_TUNE_TABLE {
+        for (hash, expected) in static_tune_entries() {
             let want = expected.yielding_to(|var| var == "LARP_E3_DEMAND_SINK");
             assert_eq!(legacy_yielded.lookup(hash), Some(want), "yielded hash {hash:016x}");
         }
@@ -1477,7 +1290,7 @@ mod tests {
             Some(ShaderTuneVec { licm_mode: Some(LicmMode::Off), ..ShaderTuneVec::EMPTY })
         );
         // Remaining 91 static hashes fall back cleanly.
-        for &(hash, expected) in STATIC_TUNE_TABLE {
+        for (hash, expected) in static_tune_entries() {
             if hash == 0x9938_c251_a313_fe28 {
                 continue;
             }
@@ -1490,7 +1303,7 @@ mod tests {
         std::fs::write(&corrupt_path, "{").unwrap();
         for bad_path in [&missing_path, &corrupt_path] {
             let fallback = load_table(Some(bad_path.as_os_str()), None, |var| var == "LARP_E3_DEMAND_SINK");
-            for &(hash, expected) in STATIC_TUNE_TABLE {
+            for (hash, expected) in static_tune_entries() {
                 let want = expected.yielding_to(|var| var == "LARP_E3_DEMAND_SINK");
                 assert_eq!(fallback.lookup(hash), Some(want), "bad_path={bad_path:?} hash {hash:016x}");
             }
@@ -1509,7 +1322,7 @@ mod tests {
 
         for off in ["0", "off", "OFF", " OFF ", " 0 ", "false", "no"] {
             let tbl = load_table(Some(OsStr::new(off)), Some(&exe), |_| false);
-            for &(hash, _) in STATIC_TUNE_TABLE {
+            for (hash, _) in static_tune_entries() {
                 assert_eq!(tbl.lookup(hash), None, "off={off:?} must disable {hash:016x}");
             }
         }
@@ -1520,18 +1333,18 @@ mod tests {
         if let Ok(mode) = std::env::var("LARP_TEST_STATIC_TUNE_MODE") {
             match mode.as_str() {
                 "off" => {
-                    for &(hash, _) in STATIC_TUNE_TABLE {
+                    for (hash, _) in static_tune_entries() {
                         assert_eq!(tune_for(hash), None, "expected None for {hash:016x}");
                     }
                 }
                 "default" => {
-                    for &(hash, expected) in STATIC_TUNE_TABLE {
+                    for (hash, expected) in static_tune_entries() {
                         assert_eq!(tune_for(hash), Some(expected), "expected static for {hash:016x}");
                     }
                     assert_eq!(tune_for(0x1111_2222_3333_4444), None);
                 }
                 "demand_sink_off" => {
-                    for &(hash, expected) in STATIC_TUNE_TABLE {
+                    for (hash, expected) in static_tune_entries() {
                         let want = expected.yielding_to(|var| var == "LARP_E3_DEMAND_SINK");
                         assert_eq!(tune_for(hash), Some(want), "expected yielded static for {hash:016x}");
                     }

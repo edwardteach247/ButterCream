@@ -317,57 +317,37 @@ const OPT_PASSES_AMD: &[(u64, u32)] = &[
 ];
 
 /// Per-shader optimization profile (`Whiskey`, `LARP_SHADER_PROFILES`).
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(crate) enum OptProfile {
     #[default]
-    Auto,
-    Standard,
-    Balanced,
-    Aggressive,
-    NoFixed,
-    NoHoist,
-    RematOnly,
-    BalancedRemat,
-    BalancedSinkRemat,
-    AggressiveRemat,
-    AggressiveSinkRemat,
-    NoHoistRemat,
-    NoFixedRemat,
-    WideLoads,
-    BalancedWide,
-    BalancedRematWide,
-    BalancedSinkRematWide,
-    NoHoistWide,
-    AggressiveSinkRematWide,
-    LoopOnlyDesc,
-    LoopOnlyDescWide,
+    Auto = 0,
+    Standard = 1,
+    Balanced = 2,
+    Aggressive = 3,
+    NoFixed = 4,
+    NoHoist = 5,
+    RematOnly = 6,
+    BalancedRemat = 7,
+    BalancedSinkRemat = 8,
+    AggressiveRemat = 9,
+    AggressiveSinkRemat = 10,
+    NoHoistRemat = 11,
+    NoFixedRemat = 12,
+    WideLoads = 13,
+    BalancedWide = 14,
+    BalancedRematWide = 15,
+    BalancedSinkRematWide = 16,
+    NoHoistWide = 17,
+    AggressiveSinkRematWide = 18,
+    LoopOnlyDesc = 19,
+    LoopOnlyDescWide = 20,
 }
 
 impl OptProfile {
+    #[inline]
     fn tag(self) -> u64 {
-        match self {
-            Self::Auto => 0,
-            Self::Standard => 1,
-            Self::Balanced => 2,
-            Self::Aggressive => 3,
-            Self::NoFixed => 4,
-            Self::NoHoist => 5,
-            Self::RematOnly => 6,
-            Self::BalancedRemat => 7,
-            Self::BalancedSinkRemat => 8,
-            Self::AggressiveRemat => 9,
-            Self::AggressiveSinkRemat => 10,
-            Self::NoHoistRemat => 11,
-            Self::NoFixedRemat => 12,
-            Self::WideLoads => 13,
-            Self::BalancedWide => 14,
-            Self::BalancedRematWide => 15,
-            Self::BalancedSinkRematWide => 16,
-            Self::NoHoistWide => 17,
-            Self::AggressiveSinkRematWide => 18,
-            Self::LoopOnlyDesc => 19,
-            Self::LoopOnlyDescWide => 20,
-        }
+        self as u64
     }
 
     fn parse(s: &str) -> Option<Self> {
@@ -406,7 +386,7 @@ impl OptProfile {
     }
 }
 
-const PROFILES: &[(u64, OptProfile)] = include!("by_hash/profiles.rs");
+const PROFILE_GROUPS: &[(OptProfile, &[u64])] = include!("by_hash/profiles.rs");
 
 struct EnvProfiles {
     map: std::collections::HashMap<u64, OptProfile>,
@@ -479,10 +459,10 @@ pub(crate) fn opt_profile_of(h: u64) -> OptProfile {
     if let Some(prof) = env.wildcard {
         return prof;
     }
-    PROFILES
+    PROFILE_GROUPS
         .iter()
-        .find(|e| e.0 == h)
-        .map_or(OptProfile::Auto, |e| e.1)
+        .find_map(|&(prof, hashes)| hashes.contains(&h).then_some(prof))
+        .unwrap_or(OptProfile::Auto)
 }
 
 pub(crate) fn current_opt_profile() -> OptProfile {
@@ -1844,7 +1824,12 @@ mod loops_open_tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 17] = [
+        let profiles: Vec<u64> = PROFILE_GROUPS
+            .iter()
+            .flat_map(|&(_, hashes)| hashes.iter().copied())
+            .collect();
+        assert_eq!(profiles.len(), 97);
+        let tables: [(&str, Vec<u64>); 18] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -1862,6 +1847,7 @@ mod loops_open_tests {
             ("FIRE_LISTS", FIRE_LISTS.to_vec()),
             ("LOOP_LIMITS", LOOP_LIMITS.iter().map(|e| e.0).collect()),
             ("LATCHES_KEPT", LATCHES_KEPT.to_vec()),
+            ("PROFILES", profiles),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();
