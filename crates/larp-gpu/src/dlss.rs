@@ -191,8 +191,59 @@ fn resolved_scale(scale: f32, console: crate::console::Console, upscaler: u32, o
     scale
 }
 
+/// Independent DLSS Ray Reconstruction render scale (`u32::MAX` = unread env,
+/// `0` = follow `ASKED_SCALE`, otherwise `f32` bits; `LARP_DLSS_RR_SCALE`).
+const RR_SCALE_UNREAD: u32 = u32::MAX;
+static ASKED_RR_SCALE: AtomicU32 = AtomicU32::new(RR_SCALE_UNREAD);
+
+pub(crate) fn parse_rr_scale_value(raw: &str) -> Option<f32> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" | "default" => None,
+        "native" | "dlaa" => Some(1.0),
+        "quality" => Some(2.0 / 3.0),
+        "balanced" => Some(0.58),
+        "performance" | "perf" => Some(0.5),
+        "ultra performance" | "ultra-performance" | "ultra_performance" | "ultraperf" => Some(1.0 / 3.0),
+        other => other.parse::<f32>().ok().filter(|s| s.is_finite() && *s > 0.0),
+    }
+}
+
+fn rr_scale_bits() -> u32 {
+    let bits = ASKED_RR_SCALE.load(Relaxed);
+    if bits != RR_SCALE_UNREAD {
+        return bits;
+    }
+    let init = std::env::var("LARP_DLSS_RR_SCALE")
+        .ok()
+        .and_then(|v| parse_rr_scale_value(&v))
+        .map_or(0, f32::to_bits);
+    let _ = ASKED_RR_SCALE.compare_exchange(RR_SCALE_UNREAD, init, Relaxed, Relaxed);
+    ASKED_RR_SCALE.load(Relaxed)
+}
+
+/// Independent render scale when DLSS Ray Reconstruction is active
+/// (`None` follows `upscaler_mode`; `57-larp-more-better af6892c` `rr_mode`).
+pub fn ask_rr_scale(scale: Option<f64>) {
+    let bits = scale
+        .map(|s| s as f32)
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map_or(0, f32::to_bits);
+    ASKED_RR_SCALE.store(bits, Relaxed);
+}
+
+/// Current independent RR render scale override, or `None` when following `upscaler_mode`.
+pub fn asked_rr_scale() -> Option<f32> {
+    let bits = rr_scale_bits();
+    (bits != 0).then(|| f32::from_bits(bits))
+}
+
 fn asked_scale_for(upscaler: u32) -> f32 {
-    let raw = f32::from_bits(ASKED_SCALE.load(Relaxed));
+    let raw = if upscaler == DLSS_RR {
+        let rr = rr_scale_bits();
+        if rr != 0 { f32::from_bits(rr) } else { f32::from_bits(ASKED_SCALE.load(Relaxed)) }
+    } else {
+        f32::from_bits(ASKED_SCALE.load(Relaxed))
+    };
     let scale = resolved_scale(raw, crate::console::current(), upscaler, BUDGETED_OUTPUT.get().copied());
     if scale != raw {
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -380,6 +431,7 @@ pub(crate) fn perf_scaling() -> (&'static str, [u32; 4], f32) {
         DLSS_RR => "DLSS-RR",
         FSR => "FSR",
         DITTO => "DittoSR",
+        XESS => "XeSS",
         _ => "Native",
     };
     let sizes = [
@@ -396,6 +448,13 @@ pub(crate) fn perf_scaling() -> (&'static str, [u32; 4], f32) {
 /// was told anything (for the settings menu).
 pub(crate) fn on() -> bool {
     upscaler() != OWN
+}
+
+/// Last dispatched `(render, upscale)` sizes when both are non-zero (lock-free read).
+pub(crate) fn live_sizes() -> Option<([u32; 2], [u32; 2])> {
+    let render = [SIZES[0].load(Relaxed), SIZES[1].load(Relaxed)];
+    let upscale = [SIZES[2].load(Relaxed), SIZES[3].load(Relaxed)];
+    sizes_usable(render, upscale).then_some((render, upscale))
 }
 
 /// Whether DLSS Ray Reconstruction is the active or requested upscaler.

@@ -18,6 +18,7 @@
 mod convert;
 pub(crate) mod fsr_rr;
 pub(crate) mod gbuffer;
+pub(crate) mod hit;
 pub(crate) mod lean;
 pub(crate) mod projection;
 pub(crate) mod sources;
@@ -30,6 +31,65 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::HostList;
+
+pub use hit::set_full_res_reflections;
+
+/// Independent DLSS Ray Reconstruction render-scale preset (`rr_mode` /
+/// `LARP_DLSS_RR_SCALE`, `57-larp-more-better af6892c`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RrMode {
+    /// Follow the main upscaler quality/scale setting.
+    #[default]
+    Auto,
+    Native,
+    Quality,
+    Balanced,
+    Performance,
+    UltraPerformance,
+}
+
+impl RrMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" | "default" => Some(Self::Auto),
+            "native" | "dlaa" => Some(Self::Native),
+            "quality" => Some(Self::Quality),
+            "balanced" => Some(Self::Balanced),
+            "performance" | "perf" => Some(Self::Performance),
+            "ultra performance" | "ultra-performance" | "ultra_performance" | "ultraperf" => {
+                Some(Self::UltraPerformance)
+            }
+            _ => None,
+        }
+    }
+
+    pub const fn scale(self) -> Option<f64> {
+        match self {
+            Self::Auto => None,
+            Self::Native => Some(1.0),
+            Self::Quality => Some(2.0 / 3.0),
+            Self::Balanced => Some(0.58),
+            Self::Performance => Some(0.5),
+            Self::UltraPerformance => Some(1.0 / 3.0),
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Native => "Native",
+            Self::Quality => "Quality",
+            Self::Balanced => "Balanced",
+            Self::Performance => "Performance",
+            Self::UltraPerformance => "Ultra Perf",
+        }
+    }
+
+    /// Applies this mode to [`crate::dlss::ask_rr_scale`].
+    pub fn apply(self) {
+        crate::dlss::ask_rr_scale(self.scale());
+    }
+}
 
 pub const BUILT_IN: &str = "pass:29/28/28/28/34/28,albedo:0,specular:2f0sq,normals:1oct24,roughness:1gloss";
 
@@ -617,6 +677,9 @@ pub(crate) fn reset_guides(keep_frame: Option<u64>) {
     sources::reset(keep_frame);
     let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
     let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
+    if keep_frame.is_none() {
+        hit::invalidate();
+    }
 }
 
 /// Minimum local VRAM headroom required to keep cached RR guide targets alive
@@ -639,6 +702,7 @@ pub(crate) fn shed_guides_if_pressured(headroom: Option<u64>) -> bool {
     if under_pressure(headroom) {
         convert::release_targets();
         fsr_rr::release_targets();
+        hit::release();
         true
     } else {
         false
@@ -649,6 +713,7 @@ pub(crate) fn release_guides() {
     reset_guides(None);
     convert::release_targets();
     fsr_rr::release_targets();
+    hit::release();
 }
 
 pub(crate) fn eval_failed(why: &str) {
@@ -979,6 +1044,22 @@ mod tests {
         for (actual, expected) in transformed.iter().zip([0.0f32, 0.0, 0.0, 1.0]) {
             assert!((actual - expected).abs() < 1e-5, "got {transformed:?}");
         }
+    }
+
+    #[test]
+    fn rr_mode_parses_and_updates_independent_dlss_scale() {
+        assert_eq!(RrMode::parse("default"), Some(RrMode::Auto));
+        assert_eq!(RrMode::parse("Quality"), Some(RrMode::Quality));
+        assert_eq!(RrMode::parse("balanced"), Some(RrMode::Balanced));
+        assert_eq!(RrMode::parse("ultra performance"), Some(RrMode::UltraPerformance));
+        assert_eq!(RrMode::parse("bogus"), None);
+
+        let prev = crate::dlss::asked_rr_scale().map(f64::from);
+        RrMode::Balanced.apply();
+        assert_eq!(crate::dlss::asked_rr_scale(), Some(0.58));
+        RrMode::Auto.apply();
+        assert_eq!(crate::dlss::asked_rr_scale(), None);
+        crate::dlss::ask_rr_scale(prev);
     }
 }
 

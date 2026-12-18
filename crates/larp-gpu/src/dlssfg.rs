@@ -610,7 +610,7 @@ fn available_dlss() -> Result<u32, String> {
 /// holds it: major, minor, build and revision. Read from the resource's
 /// `VS_FIXEDFILEINFO`, found by its signature with the structure version
 /// 1.0 behind it (`verrsrc.h`; `02-larpcity #3782`).
-fn file_version(file: &[u8]) -> Option<[u16; 4]> {
+pub(crate) fn file_version(file: &[u8]) -> Option<[u16; 4]> {
     let start = [0xFEEF_04BD_u32.to_le_bytes(), 0x0001_0000_u32.to_le_bytes()].concat();
     let at = file.windows(start.len()).position(|w| w == start)?;
     let u32_at = |at: usize| Some(u32::from_le_bytes(file.get(at..at + 4)?.try_into().ok()?));

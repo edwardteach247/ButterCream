@@ -737,7 +737,9 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         return None;
     }
     // SAFETY: live D3D12 device.
-    warn_if_device_adapter_differs(unsafe { device.GetAdapterLuid() });
+    let luid = unsafe { device.GetAdapterLuid() };
+    warn_if_device_adapter_differs(luid);
+    crate::mfg_unlock::set_device_adapter(luid);
     let sl = SL.get()?;
     crate::mfg_unlock::before_streamline_start();
     // SAFETY: the native device.
