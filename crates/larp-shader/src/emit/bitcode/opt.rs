@@ -1047,6 +1047,8 @@ pub(super) fn effect(f: &Func) -> Effect {
     }
 }
 
+const RAW_RUN_LIMIT: u64 = 0x7FFF_FFB0;
+
 impl Module {
     /// Re-wraps or folds native `half` `Add`/`Sub`/`Mul` and `tertiary.f16` FMad
     /// instructions when folding/constant-propagation turns an operand into `±0.0h`
@@ -9968,8 +9970,33 @@ impl Module {
                         }
                     }
                     let total_dwords = (cur_end - run_start) / 4;
-                    i = if run.len() >= 2 { j } else { i + 1 };
-                    if run.len() < 2 {
+                    let can_merge = if run.len() < 2 {
+                        false
+                    } else if run[0].clamped_2gb || run[0].shift.is_some() {
+                        let span = 4 * (total_dwords - 1);
+                        let shift_max = match run[0].shift {
+                            None => Some(0u64),
+                            Some(s) if self.is_slot_shifts_val(s) => Some(12),
+                            Some(s) => self.u32_max_bound(s, 8).map(u64::from),
+                        };
+                        let terms_max = run[0].terms.iter().try_fold(0u64, |acc, &t| {
+                            acc.checked_add(u64::from(self.u32_max_bound(t, 8)?))
+                        });
+                        match (terms_max, shift_max) {
+                            (Some(tm), Some(sm)) => {
+                                run_start.is_multiple_of(4)
+                                    && tm.saturating_add(u64::from(run_start))
+                                        .saturating_add(u64::from(span))
+                                        .saturating_add(sm)
+                                        <= RAW_RUN_LIMIT
+                            }
+                            _ => false,
+                        }
+                    } else {
+                        true
+                    };
+                    i = if can_merge { j } else { i + 1 };
+                    if !can_merge {
                         continue;
                     }
                     let first_pos = run.iter().map(|c| c.pos).min().unwrap();
@@ -15863,6 +15890,97 @@ impl Module {
                 }
             }
         }
+    }
+
+    /// Whether a shifted/clamped raw-buffer load run starting at `base + run_start` with
+    /// byte span `span` and shift upper bound `shift_max` stays strictly below `RAW_RUN_LIMIT`
+    /// without saturating a peeled 2 GiB clamp (`57-larp-more-better` `af6892c`, W11D+-3).
+    pub(crate) fn raw_run_in_range(
+        &self,
+        base: Option<V>,
+        run_start: u32,
+        span: u32,
+        shift_max: u64,
+    ) -> bool {
+        let base_max = match base {
+            None => Some(0),
+            Some(bv) => self.u32_max_bound(bv, 8).map(u64::from),
+        };
+        base_max.is_some_and(|max| {
+            max.saturating_add(u64::from(run_start))
+                .saturating_add(u64::from(span))
+                .saturating_add(shift_max)
+                <= RAW_RUN_LIMIT
+        })
+    }
+
+    /// Whether `v` is a raw load from the host `SLOT_SHIFTS` table or decoded from `t252`
+    /// bits `29..30` via `(entry >> 27) & 12` (values are always `0|4|8|12`).
+    pub(super) fn is_slot_shifts_val(&self, mut v: V) -> bool {
+        if let V::Inst(id) = v
+            && let Op::Bin(Bin::And, a, b) = self.insts[id as usize].op
+        {
+            let other = if self.int_k(b) == Some((32, 12)) {
+                Some(a)
+            } else if self.int_k(a) == Some((32, 12)) {
+                Some(b)
+            } else {
+                None
+            };
+            if let Some(V::Inst(sh)) = other
+                && let Op::Bin(Bin::LShr, _, sh_amt) = self.insts[sh as usize].op
+                && self.int_k(sh_amt) == Some((32, 27))
+            {
+                return true;
+            }
+        }
+        if let V::Inst(id) = v
+            && let Op::Cast(Cast::Bitcast, inner) = self.insts[id as usize].op
+        {
+            v = inner;
+        }
+        let V::Inst(ex_id) = v else { return false };
+        let Op::Extract(V::Inst(load_id), 0) = self.insts[ex_id as usize].op else {
+            return false;
+        };
+        let Op::Call(f, args) = &self.insts[load_id as usize].op else {
+            return false;
+        };
+        let fname = self.funcs[*f as usize].name.as_str();
+        if fname != "dx.op.rawBufferLoad.f32" && fname != "dx.op.rawBufferLoad.i32" {
+            return false;
+        }
+        let Some(&V::Inst(h_id)) = args.get(1) else {
+            return false;
+        };
+        let Op::Call(af, aargs) = &self.insts[h_id as usize].op else {
+            return false;
+        };
+        if self.funcs[*af as usize].name != "dx.op.annotateHandle" {
+            return false;
+        }
+        let Some(&V::Inst(c_id)) = aargs.get(1) else {
+            return false;
+        };
+        let Op::Call(cf, cargs) = &self.insts[c_id as usize].op else {
+            return false;
+        };
+        if self.funcs[*cf as usize].name != "dx.op.createHandleFromBinding" {
+            return false;
+        }
+        let Some(&V::Const(bind_c)) = cargs.get(1) else {
+            return false;
+        };
+        let Const::Aggregate(parts) = &self.consts[bind_c as usize].1 else {
+            return false;
+        };
+        let [lower, upper, space, kind] = parts.as_slice() else {
+            return false;
+        };
+        self.int_k(V::Const(*lower)) == Some((32, u64::from(SLOT_SHIFTS)))
+            && self.int_k(V::Const(*upper)) == Some((32, u64::from(SLOT_SHIFTS)))
+            && self.int_k(V::Const(*space)) == Some((32, u64::from(ROOT_CBV_SPACE)))
+            && self.int_k(V::Const(*kind)) == Some((8, 0))
     }
 
     /// A sound unsigned `u32` upper bound on integer `v` (up to `depth` ops deep),

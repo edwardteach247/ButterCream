@@ -2797,8 +2797,21 @@ impl Module {
                     //   non-wrapping if `off + 12 <= 0x7fff_ffbc`.
                     // - Unclamped dynamic base (`shift == None`): only merge within the
                     //   same 16-byte aligned window when `bv` is proven 16-byte aligned.
-                    let max_n: usize = if first.clamped && first.offset.is_multiple_of(4) {
-                        4
+                    let max_n: usize = if first.clamped {
+                        let shift_max = match first.shift {
+                            None => Some(0),
+                            Some(s) if m.is_slot_shifts_val(s) => Some(12),
+                            Some(s) => m.u32_max_bound(s, 8).map(u64::from),
+                        };
+                        match shift_max {
+                            Some(sm) if first.offset.is_multiple_of(4) => (1..=4u32)
+                                .rev()
+                                .find(|&n| {
+                                    m.raw_run_in_range(first.base, first.offset, 4 * (n - 1), sm)
+                                })
+                                .map_or(1, |n| n as usize),
+                            _ => 1,
+                        }
                     } else if first.shift.is_none() {
                         match first.base {
                             None if first.offset <= 0x7fff_ffb0 => 4,

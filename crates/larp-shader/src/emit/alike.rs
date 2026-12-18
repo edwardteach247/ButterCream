@@ -549,19 +549,17 @@ fn rule(
                     return (src.is_some_and(|x| a.holds(x, b)) || a.all[b], false);
                 }
                 // the lane that holds it gives it to both halves where both stand
-                "v_readlane_b32" => return (a.all[b], false),
+                "v_readlane_b32" if v.dpp.is_none() && v.sdwa.is_none() => return (a.all[b], false),
                 _ => {}
             }
             if alike_nowhere(inst) {
                 return (false, false);
             }
-            let accumulator = match name {
-                "v_fmac_f32" | "v_mac_f32" | "v_mac_legacy_f32"
-                | "v_fmac_f16" | "v_pk_fmac_f16" | "v_dot2c_f32_f16" | "v_dot4c_i32_i8" => {
-                    matches!(v.dst, Some(Operand::Vector { reg, .. })
-                        if inst.read(Reg::V(reg)).is_some_and(|x| a.holds(x, b)))
-                }
-                _ => true,
+            let old_dst_ok = if crate::ir::keeps_dst_bits(name) {
+                matches!(v.dst, Some(Operand::Vector { reg, .. })
+                    if inst.read(Reg::V(reg)).is_some_and(|x| a.holds(x, b)))
+            } else {
+                true
             };
             let lane_bit = if name == "v_cndmask_b32" || name.contains("_co_ci_") {
                 matches!(v.src.get(2), Some(Operand::Scalar { code, .. })
@@ -571,12 +569,20 @@ fn rule(
             } else {
                 true
             };
-            let ops = accumulator && lane_bit && operands();
+            let ops = old_dst_ok && lane_bit && operands();
             (ops && guard(), ops)
         }
         // a load at an address alike in every lane reads one value
         Fields::Buffer { .. } | Fields::Image { .. } if !alike_nowhere(inst) => {
-            (operands() && guard(), false)
+            let partial_dst_ok = if name.ends_with("_d16") || name.ends_with("_d16_hi") {
+                inst.writes
+                    .iter()
+                    .filter(|w| matches!(w.0, Reg::V(_)))
+                    .all(|w| inst.read(w.0).is_some_and(|old| a.holds(old, b)))
+            } else {
+                true
+            };
+            (partial_dst_ok && operands() && guard(), false)
         }
         _ => (false, false),
     }

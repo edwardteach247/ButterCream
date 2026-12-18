@@ -1912,6 +1912,9 @@ impl Shader {
             self.m.named_md("dx.viewIdState", vec![view_node]);
         }
 
+        if self.pixel {
+            reconcile_row_interp(&mut self.inputs);
+        }
         let sigs = if graphics {
             let ins = self.signature_md(self.inputs.clone());
             let outs = self.signature_md(self.outputs.clone());
@@ -2248,6 +2251,34 @@ fn align_unread_pixel_inputs(inputs: &mut [SigElement]) {
         let mut reads = inputs.iter().filter(|e| e.row == Some(row) && e.usage != 0);
         if reads.next().is_some_and(|e| e.interp == 1) && reads.all(|e| e.interp == 1) {
             inputs[i].interp = 1;
+        }
+    }
+}
+
+/// Ensures every element sharing a pixel-input row carries a compatible DXIL interpolation
+/// mode: any integer or `SV_IsFrontFace` (`kind == 13`) element forces the row constant (`1`),
+/// otherwise unread siblings adopt the first read element's mode
+/// (`57-larp-more-better` `af6892c`, W11D+-3).
+fn reconcile_row_interp(elems: &mut [SigElement]) {
+    let mut rows: std::collections::HashMap<u32, (bool, Option<u8>)> =
+        std::collections::HashMap::new();
+    for e in elems.iter().filter(|e| e.interp != 0) {
+        let Some(row) = e.row else { continue };
+        let entry = rows.entry(row).or_insert((false, None));
+        if e.kind == 13 || !matches!(e.comp, 8 | 9) {
+            entry.0 = true;
+        } else if e.usage != 0 && entry.1.is_none() {
+            entry.1 = Some(e.interp);
+        }
+    }
+    for e in elems.iter_mut().filter(|e| e.interp != 0) {
+        let Some(&(constant, used)) = e.row.and_then(|row| rows.get(&row)) else {
+            continue;
+        };
+        if constant {
+            e.interp = 1;
+        } else if let Some(mode) = used.filter(|_| e.usage == 0) {
+            e.interp = mode;
         }
     }
 }
