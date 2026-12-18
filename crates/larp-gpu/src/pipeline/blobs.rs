@@ -53,6 +53,10 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::{Error, HRESULT};
 
+#[path = "replaced.rs"]
+#[allow(dead_code)]
+pub(crate) mod replaced;
+
 #[cfg(test)]
 #[path = "blobs/hardware_test.rs"]
 mod hardware_test;
@@ -1920,11 +1924,15 @@ pub(crate) fn removal_note() -> String {
     text
 }
 
-/// A pipeline's name on disk: the hash of what its host
-/// description holds.
-pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
-    // V3-1.1.6: Hash shader stage bytecodes alone so state permutations of the same
-    // shader(s) partition into the same `LibShardVault` bucket for SASS deduplication.
+#[inline]
+fn update_part(h: &mut blake3::Hasher, part: &[u8]) {
+    h.update(&(part.len() as u64).to_le_bytes());
+    h.update(part);
+}
+
+/// V3-1.1.6: Hash shader stage bytecodes alone so state permutations of the same
+/// shader(s) partition into the same `LibShardVault` bucket for SASS deduplication.
+fn stage_bucket(code: &[&[u8]]) -> u8 {
     let mut stage_h: u64 = 0xcbf2_9ce4_8422_2325;
     for c in code {
         stage_h ^= c.len() as u64;
@@ -1941,14 +1949,180 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
             }
         }
     }
-    LAST_STAGE_BUCKET.set(((stage_h ^ (stage_h >> 32)) as u8) & ((LIB_ACTIVE_BUCKETS as u8) - 1));
+    ((stage_h ^ (stage_h >> 32)) as u8) & ((LIB_ACTIVE_BUCKETS as u8) - 1)
+}
+
+/// A pipeline's name on disk: the hash of what its host
+/// description holds.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
+    LAST_STAGE_BUCKET.set(stage_bucket(code));
 
     let mut h = blake3::Hasher::new();
     for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
-        h.update(&(part.len() as u64).to_le_bytes());
-        h.update(part);
+        update_part(&mut h, part);
     }
     h.finalize().to_hex()[..32].to_owned()
+}
+
+/// [`name`] over `[root, places].concat()` without allocating a concatenated buffer
+/// (`error_890/mothercore 741cd28`, W11C-4).
+pub(crate) fn name_root_places(
+    kind: &str,
+    root: &[u8],
+    places: &[u8],
+    code: &[&[u8]],
+    state: &str,
+) -> String {
+    LAST_STAGE_BUCKET.set(stage_bucket(code));
+    let mut h = blake3::Hasher::new();
+    update_part(&mut h, kind.as_bytes());
+    h.update(&((root.len() + places.len()) as u64).to_le_bytes());
+    h.update(root);
+    h.update(places);
+    for part in code.iter().copied().chain([state.as_bytes()]) {
+        update_part(&mut h, part);
+    }
+    h.finalize().to_hex()[..32].to_owned()
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct NameKey {
+    kind: &'static str,
+    keyed: bool,
+    root_ptr: usize,
+    root_len: usize,
+    places: Box<[u8]>,
+    code: Box<[(usize, usize)]>,
+}
+
+const NAME_PREFIX_CAP: usize = 4096;
+static NAME_PREFIXES: OnceLock<RwLock<crate::host::FastMap<NameKey, (blake3::Hasher, u8)>>> = OnceLock::new();
+static NAME_PREFIX_DISABLED: AtomicBool = AtomicBool::new(false);
+
+fn name_prefix_enabled() -> bool {
+    static ENV_OK: OnceLock<bool> = OnceLock::new();
+    let env_ok = *ENV_OK.get_or_init(|| {
+        std::env::var("LARP_MEMORY_EXPERIMENT")
+            .ok()
+            .is_none_or(|v| v.trim() == "0")
+    });
+    env_ok && !NAME_PREFIX_DISABLED.load(Acquire)
+}
+
+/// Permanently disables and clears the pointer-keyed BLAKE3 name prefix cache
+/// (called when `make::trim_unused` may drop `Arc<Shader>` entries, preventing ABA).
+#[allow(dead_code)]
+pub(super) fn disable_name_prefix_cache() {
+    NAME_PREFIX_DISABLED.store(true, Release);
+    if let Some(cache) = NAME_PREFIXES.get() {
+        cache.write().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+fn name_cached_inner(
+    kind: &'static str,
+    root: &[u8],
+    places: &[u8],
+    keyed: bool,
+    parts: &[(usize, &[u8])],
+    state: &str,
+) -> String {
+    if !name_prefix_enabled() {
+        let mut slices = [&[][..]; 4];
+        if parts.len() <= slices.len() {
+            for (dst, &(_, src)) in slices.iter_mut().zip(parts) {
+                *dst = src;
+            }
+            return name_root_places(kind, root, places, &slices[..parts.len()], state);
+        }
+        let vec: Vec<&[u8]> = parts.iter().map(|&(_, s)| s).collect();
+        return name_root_places(kind, root, places, &vec, state);
+    }
+    let (root_ptr, root_len) = if root.is_empty() {
+        (0, 0)
+    } else {
+        (root.as_ptr() as usize, root.len())
+    };
+    let key = NameKey {
+        kind,
+        keyed,
+        root_ptr,
+        root_len,
+        places: places.to_vec().into_boxed_slice(),
+        code: parts
+            .iter()
+            .map(|&(id, part)| if part.is_empty() { (0, 0) } else { (id, part.len()) })
+            .collect(),
+    };
+    let map = NAME_PREFIXES.get_or_init(|| RwLock::new(crate::host::FastMap::default()));
+    let cached = map.read().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+    let (mut h, bucket) = match cached {
+        Some(hit) => hit,
+        None => {
+            let mut slices = [&[][..]; 4];
+            let bucket = if parts.len() <= slices.len() {
+                for (dst, &(_, src)) in slices.iter_mut().zip(parts) {
+                    *dst = src;
+                }
+                stage_bucket(&slices[..parts.len()])
+            } else {
+                let vec: Vec<&[u8]> = parts.iter().map(|&(_, s)| s).collect();
+                stage_bucket(&vec)
+            };
+            let mut h = blake3::Hasher::new();
+            update_part(&mut h, kind.as_bytes());
+            h.update(&((root.len() + places.len()) as u64).to_le_bytes());
+            h.update(root);
+            h.update(places);
+            for &(_, part) in parts {
+                update_part(&mut h, part);
+            }
+            let mut cache = map.write().unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= NAME_PREFIX_CAP {
+                cache.clear();
+            }
+            cache.insert(key, (h.clone(), bucket));
+            (h, bucket)
+        }
+    };
+    LAST_STAGE_BUCKET.set(bucket);
+    update_part(&mut h, state.as_bytes());
+    h.finalize().to_hex()[..32].to_owned()
+}
+
+/// [`name_root_places`] caching the BLAKE3 hasher state and `LibShardVault` stage
+/// bucket before `state`. Callers must only pass process-lifetime immutable slices
+/// (cached root signatures and pinned `Code::Borrowed` DXIL).
+pub(crate) fn name_cached(
+    kind: &'static str,
+    root: &[u8],
+    places: &[u8],
+    code: &[&[u8]],
+    state: &str,
+) -> String {
+    let mut parts = [(0usize, &[][..]); 4];
+    if code.len() <= parts.len() {
+        for (dst, &src) in parts.iter_mut().zip(code) {
+            *dst = (src.as_ptr() as usize, src);
+        }
+        return name_cached_inner(kind, root, places, false, &parts[..code.len()], state);
+    }
+    let vec: Vec<(usize, &[u8])> = code.iter().map(|&s| (s.as_ptr() as usize, s)).collect();
+    name_cached_inner(kind, root, places, false, &vec, state)
+}
+
+/// Like [`name_cached`], keyed by stable caller-supplied process-lifetime IDs
+/// (e.g. `&Translated as *const _ as usize`) for spillable `Code::Shared` DXIL
+/// whose backing `Arc<[u8]>` may be evicted and reloaded at a different address.
+pub(crate) fn name_cached_keyed(
+    kind: &'static str,
+    root: &[u8],
+    places: &[u8],
+    parts: &[(usize, &[u8])],
+    state: &str,
+) -> String {
+    name_cached_inner(kind, root, places, true, parts, state)
 }
 
 /// The entry's file for the pipeline named `name` ([`name`], 32 hex
@@ -4328,5 +4502,44 @@ mod w11_blobs_tests {
         }
         drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn name_cached_matches_plain_and_restores_stage_bucket() {
+        static ROOT: [u8; 6] = [7, 1, 2, 3, 4, 5];
+        static A: [u8; 256] = [0xA5; 256];
+        static B: [u8; 19] = [0x5A; 19];
+        let places = [9u8, 8, 7];
+        let concat = [&ROOT[..], &places[..]].concat();
+
+        let expected = name("graphics", &concat, &[&A, &B], "state-1");
+        let expected_bucket = LAST_STAGE_BUCKET.get();
+        let sentinel = expected_bucket ^ 0x05;
+
+        LAST_STAGE_BUCKET.set(sentinel);
+        assert_eq!(name_root_places("graphics", &ROOT, &places, &[&A, &B], "state-1"), expected);
+        assert_eq!(LAST_STAGE_BUCKET.get(), expected_bucket);
+
+        LAST_STAGE_BUCKET.set(sentinel);
+        assert_eq!(name_cached("graphics", &ROOT, &places, &[&A, &B], "state-1"), expected);
+        assert_eq!(LAST_STAGE_BUCKET.get(), expected_bucket);
+
+        // Cache hit must still restore `LAST_STAGE_BUCKET` after another hash overwrites TLS.
+        LAST_STAGE_BUCKET.set(sentinel);
+        assert_eq!(name_cached("graphics", &ROOT, &places, &[&A, &B], "state-1"), expected);
+        assert_eq!(LAST_STAGE_BUCKET.get(), expected_bucket);
+
+        let expected_2 = name("graphics", &concat, &[&A, &[]], "state-2");
+        let bucket_2 = LAST_STAGE_BUCKET.get();
+        LAST_STAGE_BUCKET.set(bucket_2 ^ 0x03);
+        let a_copy = A.to_vec();
+        assert_eq!(name_cached_keyed("graphics", &ROOT, &places, &[(0x1000, &A), (0, &[])], "state-2"), expected_2);
+        assert_eq!(LAST_STAGE_BUCKET.get(), bucket_2);
+        LAST_STAGE_BUCKET.set(bucket_2 ^ 0x03);
+        assert_eq!(
+            name_cached_keyed("graphics", &ROOT, &places, &[(0x1000, &a_copy), (0x2000, &[])], "state-2"),
+            expected_2
+        );
+        assert_eq!(LAST_STAGE_BUCKET.get(), bucket_2);
     }
 }
