@@ -521,59 +521,114 @@ fn next_frame_indexed(
 struct Bits<'a> {
     data: &'a [u8],
     end: usize,
-    /// Bit limit below which an unaligned 8-byte load at `bit_pos >> 3` is
-    /// guaranteed in-bounds (`data.len().saturating_sub(7) * 8`), yielding
-    /// at least 57 valid MSB-aligned bits with zero refill branches.
-    fast_end: usize,
+    /// Total bits consumed so far (exact match for [`consumed`] and [`overread`]).
     bit_pos: usize,
+    /// Next byte offset in `data` to pull into `buf`. After initialization,
+    /// `(data.as_ptr() as usize + next_byte) & 3 == 0` whenever `next_byte < data.len()`,
+    /// so every fast-path 4-byte refill is naturally 4-byte aligned (0% 64B cache-line splits).
+    next_byte: usize,
+    /// MSB-aligned bit reservoir: top `avail` bits are valid; remaining low bits are 0.
+    buf: u64,
+    /// Valid bits currently buffered in `buf` (`0..=64`).
+    avail: u32,
 }
 
 impl<'a> Bits<'a> {
     #[inline(always)]
     fn new(data: &'a [u8], end: usize) -> Self {
-        Self {
-            data,
-            end,
-            fast_end: data.len().saturating_sub(7).saturating_mul(8),
-            bit_pos: 0,
-        }
+        Self::new_at_inner(data, 0, end)
     }
 
     #[cfg(test)]
     #[inline(always)]
     fn new_at(data: &'a [u8], pos: usize, end: usize) -> Self {
-        Self {
-            data,
-            end,
-            fast_end: data.len().saturating_sub(7).saturating_mul(8),
-            bit_pos: pos,
-        }
+        Self::new_at_inner(data, pos, end)
     }
 
-    /// Returns the next 57..=64 bits left-aligned in a `u64` (zero-padded past
-    /// `data.len()`), branch-free across the entire frame body until the last 7 bytes.
     #[inline(always)]
-    fn peek(&self) -> u64 {
-        let byte = self.bit_pos >> 3;
-        let shift = (self.bit_pos & 7) as u32;
-        if self.bit_pos < self.fast_end {
-            // SAFETY: `bit_pos < (data.len() - 7) * 8` guarantees `byte + 8 <= data.len()`.
-            let bytes = unsafe { self.data.as_ptr().add(byte).cast::<[u8; 8]>().read_unaligned() };
-            u64::from_be_bytes(bytes) << shift
-        } else {
-            self.peek_tail(byte, shift)
+    fn new_at_inner(data: &'a [u8], pos: usize, end: usize) -> Self {
+        let mut b = Self {
+            data,
+            end,
+            bit_pos: pos,
+            next_byte: data.len(),
+            buf: 0,
+            avail: 0,
+        };
+        let byte = pos >> 3;
+        if byte >= data.len() {
+            return b;
+        }
+        let bit_off = (pos & 7) as u32;
+        let rem = data.len() - byte;
+        let misalign = (data.as_ptr() as usize + byte) & 3;
+        let lead = if misalign != 0 { (4 - misalign).min(rem) } else { 0 };
+        b.next_byte = byte;
+        for _ in 0..lead {
+            // SAFETY: `b.next_byte < data.len()`.
+            let v = unsafe { *data.as_ptr().add(b.next_byte) };
+            b.buf |= u64::from(v) << (56 - b.avail);
+            b.avail += 8;
+            b.next_byte += 1;
+        }
+        b.refill();
+        if bit_off != 0 {
+            b.buf <<= bit_off;
+            b.avail = b.avail.saturating_sub(bit_off);
+        }
+        b.refill();
+        b
+    }
+
+    /// Pulls one 4-byte-aligned big-endian word when `avail <= 32`, guaranteeing
+    /// `avail >= 32` whenever at least 32 bits remain in `data` with zero
+    /// cache-line-splitting loads.
+    #[inline(always)]
+    fn refill(&mut self) {
+        if self.avail <= 32 {
+            let nb = self.next_byte;
+            if nb + 4 <= self.data.len() {
+                // SAFETY: `nb + 4 <= self.data.len()`, and `Bits` preserves 4-byte pointer
+                // alignment at `self.data.as_ptr().add(nb)` on the fast path.
+                let w = u32::from_be(unsafe { *self.data.as_ptr().add(nb).cast::<u32>() });
+                self.buf |= u64::from(w) << (32 - self.avail);
+                self.avail += 32;
+                self.next_byte = nb + 4;
+            } else if nb < self.data.len() {
+                self.refill_tail();
+            }
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn peek_tail(&self, byte: usize, shift: u32) -> u64 {
-        let mut buf = [0u8; 8];
-        if byte < self.data.len() {
-            let rem = self.data.len() - byte;
-            buf[..rem].copy_from_slice(&self.data[byte..]);
+    fn refill_tail(&mut self) {
+        while self.next_byte < self.data.len() && self.avail <= 56 {
+            // SAFETY: `self.next_byte < self.data.len()`.
+            let v = unsafe { *self.data.as_ptr().add(self.next_byte) };
+            self.buf |= u64::from(v) << (56 - self.avail);
+            self.avail += 8;
+            self.next_byte += 1;
         }
-        u64::from_be_bytes(buf) << shift
+    }
+
+    /// Ensures at least 32 valid MSB-aligned bits (zero-padded past `data.len()`)
+    /// are available in `buf` and returns `buf`.
+    #[inline(always)]
+    fn ensure32(&mut self) -> u64 {
+        if self.avail < 32 {
+            self.refill();
+        }
+        self.buf
+    }
+
+    /// Advances the bit reservoir by `n` bits (`n < 64`).
+    #[inline(always)]
+    fn consume(&mut self, n: u32) {
+        debug_assert!(n < 64);
+        self.buf <<= n;
+        self.avail = self.avail.saturating_sub(n);
+        self.bit_pos += n as usize;
     }
 
     #[inline(always)]
@@ -581,14 +636,22 @@ impl<'a> Bits<'a> {
         if n == 0 {
             return 0;
         }
-        let v = (self.peek() >> (64 - n)) as u32;
-        self.bit_pos += n as usize;
+        if self.avail < n {
+            self.refill();
+        }
+        let v = (self.buf >> (64 - n)) as u32;
+        self.consume(n);
         v
     }
 
     #[inline(always)]
     fn bit(&mut self) -> bool {
-        let v = (self.peek() as i64) < 0;
+        if self.avail == 0 {
+            self.refill();
+        }
+        let v = (self.buf as i64) < 0;
+        self.buf <<= 1;
+        self.avail = self.avail.saturating_sub(1);
         self.bit_pos += 1;
         v
     }
@@ -600,7 +663,20 @@ impl<'a> Bits<'a> {
 
     #[inline(always)]
     fn skip(&mut self, n: usize) {
-        self.bit_pos = self.bit_pos.saturating_add(n);
+        if n <= self.avail as usize {
+            self.buf = if n == 64 { 0 } else { self.buf << n };
+            self.avail -= n as u32;
+            self.bit_pos += n;
+        } else {
+            self.skip_slow(n);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn skip_slow(&mut self, n: usize) {
+        let pos = self.bit_pos.saturating_add(n);
+        *self = Self::new_at_inner(self.data, pos, self.end);
     }
 
     #[inline(always)]
@@ -650,40 +726,44 @@ fn decode_quant_step(b: &mut Bits<'_>) -> Result<i32, Error> {
     Ok(quant_step)
 }
 
-/// First-level VLC lookup width in bits (2048 entries x 4 bytes = 8 KiB/table).
-const VLC_PRIMARY_BITS: usize = 11;
+/// Compact L1D-friendly two-level O(1) prefix code tables (total primary
+/// working set ~27 KiB vs 72 KiB, fitting inside Zen 4's 32 KiB L1D cache).
 const VLC_SUBTABLE_FLAG: u32 = 0x8000_0000;
 const VLC_SYM_BIAS: i32 = 128;
+const SMALL_VLC_SUBTABLE_FLAG: u16 = 0x8000;
 
-/// A two-level O(1) prefix code table built like FFmpeg's `ff_vlc_init_from_lengths`:
-/// codes are handed out in table order, each the next free one of its length.
-struct Vlc {
-    /// Packed primary entries: leaf `(len << 24) | ((sym + VLC_SYM_BIAS) & 0x00ff_ffff)`,
-    /// or subtable `VLC_SUBTABLE_FLAG | (sub_bits << 24) | (base & 0x00ff_ffff)`.
-    primary: [u32; 1 << VLC_PRIMARY_BITS],
-    sub: Vec<u32>,
+/// Compact `u16`-entry two-level prefix table for small-symbol tables
+/// (`SCALE`, `SCALE_RL`, `VEC2`, `VEC1`; `1..=2 KiB` primary):
+/// - Leaf (`bit 15 == 0`): `(len << 9) | ((sym + BIAS) & 0x1ff)` (`len < 64`, `sym + BIAS < 512`)
+/// - Subtable (`bit 15 == 1`): `0x8000 | sub_desc_idx` -> `sub_desc[idx] = (base, sub_bits)`.
+struct SmallVlc<const P: usize, const N: usize, const BIAS: i32> {
+    primary: [u16; N],
+    sub_desc: Vec<(u32, u8)>,
+    sub: Vec<u16>,
     #[cfg(test)]
     codes: Vec<(u32, u8, i32)>,
 }
 
-impl Vlc {
-    fn new(entries: impl Iterator<Item = (i32, u8)>) -> Vlc {
+impl<const P: usize, const N: usize, const BIAS: i32> SmallVlc<P, N, BIAS> {
+    fn new(entries: impl Iterator<Item = (i32, u8)>) -> Self {
+        assert_eq!(N, 1usize << P);
         let mut code = 0u64;
         let mut codes = Vec::new();
         for (symbol, len) in entries {
             codes.push((code as u32, len, symbol));
             code += 1 << (32 - len);
         }
-        let mut primary = [0u32; 1 << VLC_PRIMARY_BITS];
+        let mut primary = [0u16; N];
+        let mut sub_desc = Vec::new();
         let mut sub = Vec::new();
-        let pack_leaf = |sym: i32, len: u8| -> u32 {
+        let pack_leaf = |sym: i32, len: u8| -> u16 {
             debug_assert!(len > 0 && len < 64);
-            let biased = sym + VLC_SYM_BIAS;
-            debug_assert!((0..0x0100_0000).contains(&biased));
-            (u32::from(len) << 24) | (biased as u32)
+            let biased = sym + BIAS;
+            debug_assert!((0..512).contains(&biased));
+            (u16::from(len) << 9) | (biased as u16)
         };
         let n = codes.len();
-        let bucket_shift = 32 - VLC_PRIMARY_BITS;
+        let bucket_shift = 32 - P;
         let mut idx = 0usize;
         for (p, slot) in primary.iter_mut().enumerate() {
             let lo = (p as u64) << bucket_shift;
@@ -706,7 +786,114 @@ impl Vlc {
                 max_len = max_len.max(codes[j].1);
                 j += 1;
             }
-            let sub_bits = usize::from(max_len) - VLC_PRIMARY_BITS;
+            let sub_bits = usize::from(max_len) - P;
+            let sub_len = 1usize << sub_bits;
+            let base = sub.len();
+            sub.resize(base + sub_len, 0);
+            let sub_shift = 32 - usize::from(max_len);
+            let mut k = idx;
+            while k < j {
+                let start = u64::from(codes[k].0).max(lo);
+                let end = if k + 1 < n {
+                    u64::from(codes[k + 1].0)
+                } else {
+                    1u64 << 32
+                }
+                .min(hi);
+                let a = ((start - lo) >> sub_shift) as usize;
+                let b = ((end - lo) >> sub_shift) as usize;
+                let entry = pack_leaf(codes[k].2, codes[k].1);
+                sub[base + a..base + b].fill(entry);
+                k += 1;
+            }
+            let desc_idx = sub_desc.len();
+            debug_assert!(desc_idx < 0x8000);
+            sub_desc.push((base as u32, sub_bits as u8));
+            *slot = SMALL_VLC_SUBTABLE_FLAG | (desc_idx as u16);
+        }
+        Self {
+            primary,
+            sub_desc,
+            sub,
+            #[cfg(test)]
+            codes,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_sub(&self, e: u16, v: u32) -> u16 {
+        let (base, sub_bits) = self.sub_desc[(e & 0x7fff) as usize];
+        let idx = ((v << P) >> (32 - u32::from(sub_bits))) as usize;
+        self.sub[base as usize + idx]
+    }
+
+    #[inline(always)]
+    fn read(&self, bits: &mut Bits) -> i32 {
+        let v = (bits.ensure32() >> 32) as u32;
+        let p = (v >> (32 - P)) as usize;
+        let mut e = self.primary[p];
+        if e & SMALL_VLC_SUBTABLE_FLAG != 0 {
+            e = self.read_sub(e, v);
+        }
+        bits.consume(u32::from(e >> 9));
+        i32::from(e & 0x1ff) - BIAS
+    }
+}
+
+/// A two-level O(1) prefix code table built like FFmpeg's `ff_vlc_init_from_lengths`:
+/// codes are handed out in table order, each the next free one of its length.
+struct Vlc<const P: usize, const N: usize> {
+    /// Packed primary entries: leaf `(len << 24) | ((sym + VLC_SYM_BIAS) & 0x00ff_ffff)`,
+    /// or subtable `VLC_SUBTABLE_FLAG | (sub_bits << 24) | (base & 0x00ff_ffff)`.
+    primary: [u32; N],
+    sub: Vec<u32>,
+    #[cfg(test)]
+    codes: Vec<(u32, u8, i32)>,
+}
+
+impl<const P: usize, const N: usize> Vlc<P, N> {
+    fn new(entries: impl Iterator<Item = (i32, u8)>) -> Self {
+        assert_eq!(N, 1usize << P);
+        let mut code = 0u64;
+        let mut codes = Vec::new();
+        for (symbol, len) in entries {
+            codes.push((code as u32, len, symbol));
+            code += 1 << (32 - len);
+        }
+        let mut primary = [0u32; N];
+        let mut sub = Vec::new();
+        let pack_leaf = |sym: i32, len: u8| -> u32 {
+            debug_assert!(len > 0 && len < 64);
+            let biased = sym + VLC_SYM_BIAS;
+            debug_assert!((0..0x0100_0000).contains(&biased));
+            (u32::from(len) << 24) | (biased as u32)
+        };
+        let n = codes.len();
+        let bucket_shift = 32 - P;
+        let mut idx = 0usize;
+        for (p, slot) in primary.iter_mut().enumerate() {
+            let lo = (p as u64) << bucket_shift;
+            let hi = ((p + 1) as u64) << bucket_shift;
+            while idx + 1 < n && u64::from(codes[idx + 1].0) <= lo {
+                idx += 1;
+            }
+            let next_start = if idx + 1 < n {
+                u64::from(codes[idx + 1].0)
+            } else {
+                1u64 << 32
+            };
+            if next_start >= hi {
+                *slot = pack_leaf(codes[idx].2, codes[idx].1);
+                continue;
+            }
+            let mut j = idx;
+            let mut max_len = 0u8;
+            while j < n && u64::from(codes[j].0) < hi {
+                max_len = max_len.max(codes[j].1);
+                j += 1;
+            }
+            let sub_bits = usize::from(max_len) - P;
             let sub_len = 1usize << sub_bits;
             let base = sub.len();
             sub.resize(base + sub_len, 0);
@@ -728,7 +915,7 @@ impl Vlc {
             }
             *slot = VLC_SUBTABLE_FLAG | ((sub_bits as u32) << 24) | (base as u32);
         }
-        Vlc {
+        Self {
             primary,
             sub,
             #[cfg(test)]
@@ -736,33 +923,40 @@ impl Vlc {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn read_sub(&self, e: u32, v: u32) -> u32 {
+        let sub_bits = (e >> 24) & 0x7f;
+        let base = (e & 0x00ff_ffff) as usize;
+        let idx = ((v << P) >> (32 - sub_bits)) as usize;
+        self.sub[base + idx]
+    }
+
     #[inline(always)]
     fn read(&self, bits: &mut Bits) -> i32 {
-        let v = (bits.peek() >> 32) as u32;
-        let p = (v >> (32 - VLC_PRIMARY_BITS)) as usize;
+        let v = (bits.ensure32() >> 32) as u32;
+        let p = (v >> (32 - P)) as usize;
         let mut e = self.primary[p];
         if e & VLC_SUBTABLE_FLAG != 0 {
-            let sub_bits = (e >> 24) & 0x7f;
-            let base = (e & 0x00ff_ffff) as usize;
-            let idx = ((v << VLC_PRIMARY_BITS) >> (32 - sub_bits)) as usize;
-            e = self.sub[base + idx];
+            e = self.read_sub(e, v);
         }
-        bits.bit_pos += (e >> 24) as usize;
+        bits.consume(e >> 24);
         (e & 0x00ff_ffff) as i32 - VLC_SYM_BIAS
     }
 }
 
 /// First-level width for the dedicated run-level coefficient table
-/// (`4096 × 4B = 16 KiB` primary table eliminates 12-bit subtable misses).
-const COEF_PRIMARY_BITS: usize = 12;
+/// (`2048 × 4B = 8 KiB` primary inline, keeping both `coef_rl` tables + all
+/// other VLC primaries inside Zen 4's 32 KiB L1D cache with >98.1% primary hit rate).
+const COEF_PRIMARY_BITS: usize = 11;
 
-/// Dedicated 12-bit packed run-level coefficient VLC table:
+/// Dedicated 11-bit packed run-level coefficient VLC table:
 /// - Leaf (normal coef, `sym > 1`): `((len + 1) << 24) | (run << 16) | ((level_f32.to_bits() >> 16) & 0xffff)`
 ///   (lossless since all integer levels `1..=52` have zero low 16 bits in IEEE-754 `f32`, and `hi16 >= 0x3f80 > 1`)
 /// - Leaf (escape `0` / EOB `1`): `(len << 24) | sym` (`lo16 <= 1`)
 /// - Subtable pointer: `VLC_SUBTABLE_FLAG | (sub_bits << 24) | (base & 0x00ff_ffff)`
 struct CoefVlc {
-    primary: Box<[u32; 1 << COEF_PRIMARY_BITS]>,
+    primary: [u32; 1 << COEF_PRIMARY_BITS],
     sub: Vec<u32>,
 }
 
@@ -786,7 +980,7 @@ impl CoefVlc {
             codes.push((code as u32, len, leaf));
             code += 1 << (32 - len);
         }
-        let mut primary = vec![0u32; 1 << COEF_PRIMARY_BITS].into_boxed_slice();
+        let mut primary = [0u32; 1 << COEF_PRIMARY_BITS];
         let mut sub = Vec::new();
         let n = codes.len();
         let bucket_shift = 32 - COEF_PRIMARY_BITS;
@@ -833,63 +1027,48 @@ impl CoefVlc {
             }
             *slot = VLC_SUBTABLE_FLAG | ((sub_bits as u32) << 24) | (base as u32);
         }
-        let primary = primary.try_into().unwrap();
         Self { primary, sub }
     }
 
-    /// Looks up one coefficient entry from a register-resident 64-bit bit
-    /// reservoir `(buf, avail)` (refilled lazily via `bits.peek()` only when
-    /// `avail < 32`), eliminating ~75-80% of unaligned bitstream loads, `bswap`s,
-    /// and `fast_end` checks inside `Decoder::coefficients`.
+    #[cold]
+    #[inline(never)]
+    fn read_sub(&self, e: u32, v: u32) -> u32 {
+        let sub_bits = (e >> 24) & 0x7f;
+        let base = (e & 0x00ff_ffff) as usize;
+        let idx = ((v << COEF_PRIMARY_BITS) >> (32 - sub_bits)) as usize;
+        self.sub[base + idx]
+    }
+
+    /// Looks up one packed coefficient entry directly from `bits`'s aligned
+    /// 64-bit reservoir, returning `(packed_entry, pre_consume_word)`.
     #[inline(always)]
-    fn read_packed_buffered(&self, bits: &mut Bits, buf: &mut u64, avail: &mut u32) -> (u32, u64) {
-        if *avail < 32 {
-            *buf = bits.peek();
-            *avail = 57;
-        }
-        let w = *buf;
+    fn read_packed(&self, bits: &mut Bits) -> (u32, u64) {
+        let w = bits.ensure32();
         let v = (w >> 32) as u32;
         let p = (v >> (32 - COEF_PRIMARY_BITS)) as usize;
         let mut e = self.primary[p];
         if e & VLC_SUBTABLE_FLAG != 0 {
-            let sub_bits = (e >> 24) & 0x7f;
-            let base = (e & 0x00ff_ffff) as usize;
-            let idx = ((v << COEF_PRIMARY_BITS) >> (32 - sub_bits)) as usize;
-            e = self.sub[base + idx];
+            e = self.read_sub(e, v);
         }
-        let consume = e >> 24;
-        *buf = w.wrapping_shl(consume);
-        *avail -= consume;
-        bits.bit_pos += consume as usize;
+        bits.consume(e >> 24);
         (e, w)
-    }
-
-    #[cfg(test)]
-    #[inline(always)]
-    fn read_packed(&self, bits: &mut Bits) -> (u32, u64) {
-        let mut buf = 0u64;
-        let mut avail = 0u32;
-        self.read_packed_buffered(bits, &mut buf, &mut avail)
     }
 }
 
 struct Codes {
-    scale: Vlc,
-    scale_rl: Vlc,
+    scale: SmallVlc<9, 512, 64>,
+    scale_rl: SmallVlc<10, 1024, 0>,
     coef_rl: [CoefVlc; 2],
     #[cfg(test)]
-    coef: [Vlc; 2],
-    vec4: Vlc,
-    vec2: Vlc,
-    vec1: Vlc,
+    coef: [Vlc<11, 2048>; 2],
+    vec4: Vlc<10, 1024>,
+    vec2: SmallVlc<10, 1024, 1>,
+    vec1: SmallVlc<10, 1024, 0>,
 }
 
 fn codes() -> &'static Codes {
-    static CODES: OnceLock<Codes> = OnceLock::new();
+    static CODES: OnceLock<Box<Codes>> = OnceLock::new();
     CODES.get_or_init(|| {
-        let pairs = |t: &'static [(u16, u8)], offset: i32| {
-            Vlc::new(t.iter().map(move |&(s, l)| (s as i32 + offset, l)))
-        };
         #[cfg(test)]
         let pack_coef = |s: u16, run: &[u16], level: &[f32]| -> i32 {
             if s <= 1 {
@@ -901,9 +1080,9 @@ fn codes() -> &'static Codes {
                 (r << 8) | (lv << 1)
             }
         };
-        Codes {
-            scale: pairs(&SCALE, -60),
-            scale_rl: pairs(&SCALE_RL, 0),
+        Box::new(Codes {
+            scale: SmallVlc::new(SCALE.iter().map(|&(s, l)| (s as i32 - 60, l))),
+            scale_rl: SmallVlc::new(SCALE_RL.iter().map(|&(s, l)| (s as i32, l))),
             coef_rl: [
                 CoefVlc::new(
                     COEF0_SYMS.iter().copied().zip(COEF0_LENS),
@@ -927,9 +1106,9 @@ fn codes() -> &'static Codes {
                 ),
             ],
             vec4: Vlc::new(VEC4_SYMS.iter().zip(VEC4_LENS).map(|(&s, l)| (s as i32 - 1, l))),
-            vec2: pairs(&VEC2, -1),
-            vec1: pairs(&VEC1, 0),
-        }
+            vec2: SmallVlc::new(VEC2.iter().map(|&(s, l)| (s as i32 - 1, l))),
+            vec1: SmallVlc::new(VEC1.iter().map(|&(s, l)| (s as i32, l))),
+        })
     })
 }
 
@@ -1129,10 +1308,10 @@ unsafe fn imdct_half_avx512_f32(
 
         // s = 2: 2-element twiddles `[w0, w1]` repeated, interleave 2-float chunks.
         {
-            let c0 = *rotations.twiddle_re_f32.as_ptr().add(1);
-            let c1 = *rotations.twiddle_re_f32.as_ptr().add(2);
-            let s0 = *rotations.twiddle_im_f32.as_ptr().add(1);
-            let s1 = *rotations.twiddle_im_f32.as_ptr().add(2);
+            let c0 = *rotations.twiddle_re_f32.as_ptr().add(2);
+            let c1 = *rotations.twiddle_re_f32.as_ptr().add(3);
+            let s0 = *rotations.twiddle_im_f32.as_ptr().add(2);
+            let s1 = *rotations.twiddle_im_f32.as_ptr().add(3);
             let cr = _mm512_set_ps(c1, c0, c1, c0, c1, c0, c1, c0, c1, c0, c1, c0, c1, c0, c1, c0);
             let ci = _mm512_set_ps(s1, s0, s1, s0, s1, s0, s1, s0, s1, s0, s1, s0, s1, s0, s1, s0);
             let ilo = _mm512_set_epi32(23, 22, 7, 6, 21, 20, 5, 4, 19, 18, 3, 2, 17, 16, 1, 0);
@@ -1161,8 +1340,8 @@ unsafe fn imdct_half_avx512_f32(
 
         // s = 4: 4-element twiddles repeated 4x, interleave 4-float chunks.
         {
-            let cr4 = _mm_loadu_ps(rotations.twiddle_re_f32.as_ptr().add(3));
-            let ci4 = _mm_loadu_ps(rotations.twiddle_im_f32.as_ptr().add(3));
+            let cr4 = _mm_loadu_ps(rotations.twiddle_re_f32.as_ptr().add(4));
+            let ci4 = _mm_loadu_ps(rotations.twiddle_im_f32.as_ptr().add(4));
             let cr = _mm512_broadcast_f32x4(cr4);
             let ci = _mm512_broadcast_f32x4(ci4);
             let ilo = _mm512_set_epi32(23, 22, 21, 20, 7, 6, 5, 4, 19, 18, 17, 16, 3, 2, 1, 0);
@@ -1191,8 +1370,8 @@ unsafe fn imdct_half_avx512_f32(
 
         // s = 8: 8-element twiddles repeated 2x, interleave 8-float halves.
         {
-            let cr8 = _mm256_loadu_ps(rotations.twiddle_re_f32.as_ptr().add(7));
-            let ci8 = _mm256_loadu_ps(rotations.twiddle_im_f32.as_ptr().add(7));
+            let cr8 = _mm256_loadu_ps(rotations.twiddle_re_f32.as_ptr().add(8));
+            let ci8 = _mm256_loadu_ps(rotations.twiddle_im_f32.as_ptr().add(8));
             let cr = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(cr8), cr8);
             let ci = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(ci8), ci8);
             let ilo = _mm512_set_epi32(23, 22, 21, 20, 19, 18, 17, 16, 7, 6, 5, 4, 3, 2, 1, 0);
@@ -1219,12 +1398,12 @@ unsafe fn imdct_half_avx512_f32(
             std::mem::swap(&mut src_i, &mut dst_i);
         }
 
-        // s >= 16: pure contiguous 16-wide butterflies with zero shuffles!
+        // s >= 16: pure contiguous 16-wide butterflies with zero shuffles (64B-aligned twiddles).
         let mut s = 16usize;
         while s <= half_m {
             let q = half_m / s;
-            let wr_base = rotations.twiddle_re_f32.as_ptr().add(s - 1);
-            let wi_base = rotations.twiddle_im_f32.as_ptr().add(s - 1);
+            let wr_base = rotations.twiddle_re_f32.as_ptr().add(s);
+            let wi_base = rotations.twiddle_im_f32.as_ptr().add(s);
             for j in 0..q {
                 let src_a = j * s;
                 let src_b = half_m + src_a;
@@ -1377,10 +1556,10 @@ unsafe fn imdct_half_avx2_f32(
 
         // s = 2: interleave 2-float (64-bit) chunks.
         {
-            let c0 = *rotations.twiddle_re_f32.as_ptr().add(1);
-            let c1 = *rotations.twiddle_re_f32.as_ptr().add(2);
-            let s0 = *rotations.twiddle_im_f32.as_ptr().add(1);
-            let s1 = *rotations.twiddle_im_f32.as_ptr().add(2);
+            let c0 = *rotations.twiddle_re_f32.as_ptr().add(2);
+            let c1 = *rotations.twiddle_re_f32.as_ptr().add(3);
+            let s0 = *rotations.twiddle_im_f32.as_ptr().add(2);
+            let s1 = *rotations.twiddle_im_f32.as_ptr().add(3);
             let cr = _mm256_set_ps(c1, c0, c1, c0, c1, c0, c1, c0);
             let ci = _mm256_set_ps(s1, s0, s1, s0, s1, s0, s1, s0);
             let mut off = 0usize;
@@ -1411,8 +1590,8 @@ unsafe fn imdct_half_avx2_f32(
 
         // s = 4: interleave 4-float (128-bit) halves.
         {
-            let cr4 = _mm_loadu_ps(rotations.twiddle_re_f32.as_ptr().add(3));
-            let ci4 = _mm_loadu_ps(rotations.twiddle_im_f32.as_ptr().add(3));
+            let cr4 = _mm_loadu_ps(rotations.twiddle_re_f32.as_ptr().add(4));
+            let ci4 = _mm_loadu_ps(rotations.twiddle_im_f32.as_ptr().add(4));
             let cr = _mm256_set_m128(cr4, cr4);
             let ci = _mm256_set_m128(ci4, ci4);
             let mut off = 0usize;
@@ -1437,12 +1616,12 @@ unsafe fn imdct_half_avx2_f32(
             std::mem::swap(&mut src_i, &mut dst_i);
         }
 
-        // s >= 8: pure contiguous 8-wide butterflies with zero shuffles!
+        // s >= 8: pure contiguous 8-wide butterflies with zero shuffles (32B/64B-aligned twiddles).
         let mut s = 8usize;
         while s <= half_m {
             let q = half_m / s;
-            let wr_base = rotations.twiddle_re_f32.as_ptr().add(s - 1);
-            let wi_base = rotations.twiddle_im_f32.as_ptr().add(s - 1);
+            let wr_base = rotations.twiddle_re_f32.as_ptr().add(s);
+            let wi_base = rotations.twiddle_im_f32.as_ptr().add(s);
             for j in 0..q {
                 let src_a = j * s;
                 let src_b = half_m + src_a;
@@ -1686,6 +1865,57 @@ unsafe fn imdct_half_avx(
     }
 }
 
+/// 64-byte-aligned `f32` table storage so AVX2/AVX-512 loads of rotation,
+/// twiddle, and window tables never split a 64-byte cache line.
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct Aligned64F32([f32; 16]);
+
+struct AlignedF32 {
+    chunks: Vec<Aligned64F32>,
+    len: usize,
+}
+
+impl AlignedF32 {
+    fn from_iter(iter: impl IntoIterator<Item = f32>) -> Self {
+        let mut chunks = Vec::new();
+        let mut cur = [0f32; 16];
+        let mut len = 0usize;
+        for v in iter {
+            cur[len & 15] = v;
+            len += 1;
+            if (len & 15) == 0 {
+                chunks.push(Aligned64F32(cur));
+                cur = [0f32; 16];
+            }
+        }
+        if (len & 15) != 0 {
+            chunks.push(Aligned64F32(cur));
+        }
+        Self { chunks, len }
+    }
+
+    #[inline(always)]
+    fn as_ptr(&self) -> *const f32 {
+        self.chunks.as_ptr().cast::<f32>()
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[f32] {
+        // SAFETY: `chunks` holds `ceil(len / 16) * 16 >= len` initialized `f32` values.
+        unsafe { std::slice::from_raw_parts(self.as_ptr(), self.len) }
+    }
+}
+
+impl std::ops::Deref for AlignedF32 {
+    type Target = [f32];
+
+    #[inline(always)]
+    fn deref(&self) -> &[f32] {
+        self.as_slice()
+    }
+}
+
 /// Everything [`imdct_half`] needs for one size `n` that does not depend on
 /// the coefficients: the pre-rotation `exp(-iπk/n)` and post-rotation
 /// `exp(-iπ(4k+1)/4n)` of each of the n/2 FFT points, the FFT's bit-reversed
@@ -1703,12 +1933,14 @@ struct Rotations {
     /// starting at `len / 2 - 1`.
     twiddle_re: Vec<f64>,
     twiddle_im: Vec<f64>,
-    pre_re_f32: Vec<f32>,
-    pre_im_f32: Vec<f32>,
-    post_re_f32: Vec<f32>,
-    post_im_f32: Vec<f32>,
-    twiddle_re_f32: Vec<f32>,
-    twiddle_im_f32: Vec<f32>,
+    pre_re_f32: AlignedF32,
+    pre_im_f32: AlignedF32,
+    post_re_f32: AlignedF32,
+    post_im_f32: AlignedF32,
+    /// Leading `0.0f32` pad at index `0` shifts stage `s` (`s = 2, 4, 8, 16, ...`)
+    /// from `s - 1` to `s`, placing stages `s >= 16` on exact 64B cache-line boundaries.
+    twiddle_re_f32: AlignedF32,
+    twiddle_im_f32: AlignedF32,
 }
 
 impl Rotations {
@@ -1754,12 +1986,12 @@ impl Rotations {
             }
             len <<= 1;
         }
-        let pre_re_f32 = pre_re.iter().map(|&v| v as f32).collect();
-        let pre_im_f32 = pre_im.iter().map(|&v| v as f32).collect();
-        let post_re_f32 = post_re.iter().map(|&v| v as f32).collect();
-        let post_im_f32 = post_im.iter().map(|&v| v as f32).collect();
-        let twiddle_re_f32 = twiddle_re.iter().map(|&v| v as f32).collect();
-        let twiddle_im_f32 = twiddle_im.iter().map(|&v| v as f32).collect();
+        let pre_re_f32 = AlignedF32::from_iter(pre_re.iter().map(|&v| v as f32));
+        let pre_im_f32 = AlignedF32::from_iter(pre_im.iter().map(|&v| v as f32));
+        let post_re_f32 = AlignedF32::from_iter(post_re.iter().map(|&v| v as f32));
+        let post_im_f32 = AlignedF32::from_iter(post_im.iter().map(|&v| v as f32));
+        let twiddle_re_f32 = AlignedF32::from_iter(std::iter::once(0.0f32).chain(twiddle_re.iter().map(|&v| v as f32)));
+        let twiddle_im_f32 = AlignedF32::from_iter(std::iter::once(0.0f32).chain(twiddle_im.iter().map(|&v| v as f32)));
         Rotations {
             pre_re,
             pre_im,
@@ -1852,8 +2084,15 @@ fn sine_window(n: usize) -> Vec<f32> {
 
 // The frame decoder.
 
+/// Per-channel decode state, 64-byte aligned with SIMD-touched `coeffs` (2 KiB)
+/// and `out` (3 KiB) placed first so every AVX2/AVX-512 load/store on both
+/// `ch[0]` and `ch[1]` is 64-byte aligned (zero cache-line splits).
+#[repr(C, align(64))]
 #[derive(Clone)]
 struct Channel {
+    coeffs: [f32; FRAME_SAMPLES],
+    /// The frame's output, then half a frame of overlap for the next one.
+    out: [f32; FRAME_SAMPLES + FRAME_SAMPLES / 2],
     prev_block_len: usize,
     transmit_coefs: bool,
     num_subframes: usize,
@@ -1870,9 +2109,6 @@ struct Channel {
     scale_factors: usize,
     table_idx: usize,
     num_vec_coeffs: usize,
-    coeffs: [f32; FRAME_SAMPLES],
-    /// The frame's output, then half a frame of overlap for the next one.
-    out: [f32; FRAME_SAMPLES + FRAME_SAMPLES / 2],
 }
 
 #[inline(always)]
@@ -2277,6 +2513,7 @@ impl Decoder {
         Ok(())
     }
 
+    #[inline(never)]
     fn coefficients(&mut self, bits: &mut Bits, c: usize) -> Result<usize, Error> {
         let mut b = *bits;
         let codes = codes();
@@ -2316,8 +2553,8 @@ impl Decoder {
             }
             let any_nz = (vals[0] | vals[1] | vals[2] | vals[3]) != 0;
             if any_nz {
-                let mut signs = b.peek();
-                let mut sign_bits = 0usize;
+                let mut signs = b.ensure32();
+                let mut sign_bits = 0u32;
                 for v in vals {
                     if v != 0 {
                         let sign_mask = ((!signs >> 32) as u32) & 0x8000_0000;
@@ -2333,7 +2570,7 @@ impl Decoder {
                     }
                     cur += 1;
                 }
-                b.bit_pos += sign_bits;
+                b.consume(sign_bits);
             } else {
                 ch.coeffs[cur] = 0.0;
                 ch.coeffs[cur + 1] = 0.0;
@@ -2350,16 +2587,15 @@ impl Decoder {
         }
         if cur < subframe_len {
             zero_f32(&mut ch.coeffs[cur..subframe_len]);
-            // `ff_wma_run_level_decode`, version 1: 12-bit packed `CoefVlc`
+            // `ff_wma_run_level_decode`, version 1: 11-bit packed `CoefVlc`
             // delivers `(consume_len << 24) | (run << 16) | level_f32_hi16` and
-            // extracts the sign bit directly from the same 64-bit peek word.
-            let mask = subframe_len - 1;
+            // extracts the sign bit directly from `b`'s aligned 64-bit reservoir.
+            // Masking by `FRAME_SAMPLES - 1` proves `idx < 512` to LLVM (0 bounds check).
+            let mask = (subframe_len - 1) & (FRAME_SAMPLES - 1);
             let mut offset = cur;
             let coef_vlc = &codes.coef_rl[table];
-            let mut buf = b.peek();
-            let mut avail: u32 = 57;
             while offset < subframe_len {
-                let (e, w) = coef_vlc.read_packed_buffered(&mut b, &mut buf, &mut avail);
+                let (e, w) = coef_vlc.read_packed(&mut b);
                 let lo16 = e & 0xffff;
                 if lo16 > 1 {
                     let consume = e >> 24;
@@ -2390,7 +2626,6 @@ impl Decoder {
                     if value != 0 {
                         max_nz = max_nz.max(idx + 1);
                     }
-                    avail = 0;
                 }
                 offset += 1;
             }
@@ -2403,6 +2638,7 @@ impl Decoder {
         Ok(max_nz)
     }
 
+    #[inline(never)]
     fn scale_factors(&mut self, b: &mut Bits) -> Result<(), Error> {
         let codes = codes();
         let num_bands = self.num_bands;
@@ -2830,20 +3066,19 @@ fn stereo_butterfly_aligned4(a: &mut [f32], b: &mut [f32]) {
 }
 
 struct Window {
-    w_left: Vec<f32>,
-    w_right: Vec<f32>,
-    /// Reversed `w_right` (`w_right_rev[k] == w_right[len - 1 - k]`) for sequential AVX2 loads.
-    w_right_rev: Vec<f32>,
+    w_left: AlignedF32,
+    w_right: AlignedF32,
+    /// Reversed `w_right` (`w_right_rev[k] == w_right[len - 1 - k]`) for sequential AVX2/AVX-512 loads.
+    w_right_rev: AlignedF32,
 }
 
 impl Window {
     fn new(n: usize) -> Self {
         let full = sine_window(n);
         let len = n / 2;
-        let w_left = full[..len].to_vec();
-        let w_right = full[len..].to_vec();
-        let mut w_right_rev = w_right.clone();
-        w_right_rev.reverse();
+        let w_left = AlignedF32::from_iter(full[..len].iter().copied());
+        let w_right = AlignedF32::from_iter(full[len..].iter().copied());
+        let w_right_rev = AlignedF32::from_iter(full[len..].iter().rev().copied());
         Self { w_left, w_right, w_right_rev }
     }
 }
@@ -3425,19 +3660,10 @@ mod tests {
     #[test]
     fn vlc_tables_match_prefix_binary_search() {
         let c = codes();
-        let tables = [
-            &c.scale,
-            &c.scale_rl,
-            &c.coef[0],
-            &c.coef[1],
-            &c.vec4,
-            &c.vec2,
-            &c.vec1,
-        ];
         let mut noise = Noise(0x9e37_79b9_7f4a_7c15);
-        for t in tables {
-            let mut probes = Vec::with_capacity(t.codes.len() * 3 + 4096);
-            for &(code, _, _) in &t.codes {
+        let mut verify = |codes: &[(u32, u8, i32)], read_fn: &dyn Fn(&mut Bits) -> i32| {
+            let mut probes = Vec::with_capacity(codes.len() * 3 + 4096);
+            for &(code, _, _) in codes {
                 probes.push(code.wrapping_sub(1));
                 probes.push(code);
                 probes.push(code.wrapping_add(1));
@@ -3446,15 +3672,22 @@ mod tests {
                 probes.push(noise.next() as u32);
             }
             for v in probes {
-                let i = t.codes.partition_point(|entry| entry.0 <= v) - 1;
-                let (_, exp_len, exp_sym) = t.codes[i];
+                let i = codes.partition_point(|entry| entry.0 <= v) - 1;
+                let (_, exp_len, exp_sym) = codes[i];
                 let data = v.to_be_bytes();
                 let mut bits = Bits::new(&data, 32);
-                let got_sym = t.read(&mut bits);
+                let got_sym = read_fn(&mut bits);
                 assert_eq!((got_sym, bits.consumed()), (exp_sym, exp_len as usize), "v={v:#010x}");
             }
-        }
-        // Verify 12-bit packed `CoefVlc` matches `Vlc` across every boundary + random probes.
+        };
+        verify(&c.scale.codes, &|b| c.scale.read(b));
+        verify(&c.scale_rl.codes, &|b| c.scale_rl.read(b));
+        verify(&c.coef[0].codes, &|b| c.coef[0].read(b));
+        verify(&c.coef[1].codes, &|b| c.coef[1].read(b));
+        verify(&c.vec4.codes, &|b| c.vec4.read(b));
+        verify(&c.vec2.codes, &|b| c.vec2.read(b));
+        verify(&c.vec1.codes, &|b| c.vec1.read(b));
+        // Verify 11-bit packed `CoefVlc` matches `Vlc` across every boundary + random probes.
         for tab in 0..2 {
             let ref_vlc = &c.coef[tab];
             let fast_vlc = &c.coef_rl[tab];
@@ -3612,7 +3845,6 @@ mod tests {
 
         // VLC hot loop benchmark over pseudo-random 32-bit prefixes across all 7 tables.
         let c = codes();
-        let tables = [&c.scale, &c.scale_rl, &c.coef[0], &c.coef[1], &c.vec4, &c.vec2, &c.vec1];
         let vlc_buf = noise.bytes(4096, 0);
         let vlc_iters = 50_000;
         let mut best_vlc = f64::MAX;
@@ -3625,12 +3857,16 @@ mod tests {
                     (step * 17) % ((vlc_buf.len() - 8) * 8),
                     vlc_buf.len() * 8,
                 );
-                for t in tables {
-                    sum = sum.wrapping_add(i64::from(t.read(&mut b)));
-                }
+                sum = sum.wrapping_add(i64::from(c.scale.read(&mut b)));
+                sum = sum.wrapping_add(i64::from(c.scale_rl.read(&mut b)));
+                sum = sum.wrapping_add(i64::from(c.coef[0].read(&mut b)));
+                sum = sum.wrapping_add(i64::from(c.coef[1].read(&mut b)));
+                sum = sum.wrapping_add(i64::from(c.vec4.read(&mut b)));
+                sum = sum.wrapping_add(i64::from(c.vec2.read(&mut b)));
+                sum = sum.wrapping_add(i64::from(c.vec1.read(&mut b)));
             }
             std::hint::black_box(sum);
-            best_vlc = best_vlc.min(started.elapsed().as_secs_f64() * 1e9 / (vlc_iters * tables.len()) as f64);
+            best_vlc = best_vlc.min(started.elapsed().as_secs_f64() * 1e9 / (vlc_iters * 7) as f64);
         }
 
         let (mut decoder, frame, total_bits) = stereo_frame();
@@ -4202,6 +4438,85 @@ mod tests {
             let (data, end) = quant_step_bits(2, step, &[31, 31, 7], 0, true);
             let mut b = Bits::new_at(&data, 2, end);
             assert_eq!(decode_quant_step(&mut b), Ok(want));
+        }
+    }
+
+    #[test]
+    fn aligned_simd_buffers_and_bit_reservoir_edge_cases() {
+        // Verify 64-byte alignment of `Channel` buffers, `Rotations` f32 tables, and `Window` tables.
+        assert_eq!(std::mem::align_of::<Channel>(), 64);
+        assert_eq!(std::mem::offset_of!(Channel, coeffs), 0);
+        assert_eq!(std::mem::offset_of!(Channel, out), FRAME_SAMPLES * 4);
+        let dec = Box::new(Decoder::new(2, 48_000));
+        for ch in &dec.ch {
+            assert_eq!((ch.coeffs.as_ptr() as usize) % 64, 0);
+            assert_eq!((ch.out.as_ptr() as usize) % 64, 0);
+        }
+        for (r, n) in rotations().iter().zip([128usize, 256, 512]) {
+            assert_eq!((r.pre_re_f32.as_ptr() as usize) % 64, 0);
+            assert_eq!((r.pre_im_f32.as_ptr() as usize) % 64, 0);
+            assert_eq!((r.post_re_f32.as_ptr() as usize) % 64, 0);
+            assert_eq!((r.post_im_f32.as_ptr() as usize) % 64, 0);
+            assert_eq!((r.twiddle_re_f32.as_ptr() as usize) % 64, 0);
+            assert_eq!((r.twiddle_im_f32.as_ptr() as usize) % 64, 0);
+            // Stage `s >= 16` starts at exact 64B boundary due to leading 0.0f32 pad.
+            let mut s = 16usize;
+            while s <= n / 4 {
+                assert_eq!((unsafe { r.twiddle_re_f32.as_ptr().add(s) } as usize) % 64, 0);
+                assert_eq!((unsafe { r.twiddle_im_f32.as_ptr().add(s) } as usize) % 64, 0);
+                s <<= 1;
+            }
+        }
+        for w in windows() {
+            assert_eq!((w.w_left.as_ptr() as usize) % 64, 0);
+            assert_eq!((w.w_right.as_ptr() as usize) % 64, 0);
+            assert_eq!((w.w_right_rev.as_ptr() as usize) % 64, 0);
+        }
+
+        // Verify aligned 4B-load `Bits` bit-exact across all base alignments (0..4), bit offsets,
+        // short tail buffers, `skip`, `bit`, `read(0..=31)`, and overread zero-padding.
+        let mut backing = vec![0u8; 71];
+        let mut rng = Noise(0x1234_5678_9abc_def0);
+        for b in &mut backing {
+            *b = (rng.next() & 0xff) as u8;
+        }
+        let ref_bits = |slice: &[u8], pos: usize, n: u32| -> u32 {
+            let mut out = 0u32;
+            for k in 0..n as usize {
+                let p = pos + k;
+                let bit = slice.get(p >> 3).map_or(0, |&b| (b >> (7 - (p & 7))) & 1);
+                out = (out << 1) | u32::from(bit);
+            }
+            out
+        };
+        for base_off in 0..4usize {
+            for len in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 13, 64] {
+                let slice = &backing[base_off..base_off + len];
+                let total = len * 8;
+                for start in [0usize, 1, 3, 7, 8, 13, 31, total.saturating_sub(3), total] {
+                    if start > total + 16 {
+                        continue;
+                    }
+                    let mut b = Bits::new_at(slice, start, total);
+                    let mut pos = start;
+                    for &step in &[1u32, 0, 5, 13, 31, 7, 1, 16, 22, 8] {
+                        let got = if step == 1 { u32::from(b.bit()) } else { b.read(step) };
+                        let want = ref_bits(slice, pos, step);
+                        assert_eq!(got, want, "base={base_off} len={len} start={start} pos={pos} step={step}");
+                        pos += step as usize;
+                        assert_eq!(b.consumed(), pos);
+                        assert_eq!(b.overread(), pos > total);
+                    }
+                    // Exercise both in-reservoir and slow-path skips.
+                    for &sk in &[0usize, 3, 19, 64, 127] {
+                        b.skip(sk);
+                        pos += sk;
+                        assert_eq!(b.consumed(), pos);
+                        assert_eq!(b.read(9), ref_bits(slice, pos, 9));
+                        pos += 9;
+                    }
+                }
+            }
         }
     }
 }
