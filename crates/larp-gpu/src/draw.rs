@@ -1474,15 +1474,30 @@ struct MdeiDrawEntry {
     vbv_len: u8,
 }
 
+const WINDOW_VIS_MAX_BUFS: usize = 8;
+
 /// Deferred `Wait::WindowVisibility` latch for consecutive
-/// `CS_DistanceWindowEmissivesCulling` (`a1f6cdf8874960a9`) dispatches (`#3622`):
+/// `CS_DistanceWindowEmissivesCulling` (`a1f6cdf8874960a9`) dispatches (`#3622`, `V5-A2`):
 /// coalesces the post-dispatch barrier across consecutive direct, indirect, and
-/// MDEI-batched `a1f6cdf8` dispatches, flushing strictly before any non-matching
+/// MDEI-batched `a1f6cdf8` dispatches, tracking exact written UAV output buffers
+/// (stored at the cold tail of `MdeiRun`) with fail-closed fallback to global
+/// `Wait::WindowVisibility`, and flushing strictly before any non-matching
 /// dispatch, draw, mesh dispatch, barrier, copy, clear, resolve, cut, or close.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 struct WindowVisibilityLatch {
     pending: bool,
+    fallback_global: bool,
+    buf_len: u8,
     list_id: u64,
+}
+
+const _: () = assert!(size_of::<WindowVisibilityLatch>() == 16);
+
+#[derive(Debug, PartialEq, Eq)]
+enum WindowVisFlush {
+    None,
+    Global,
+    Scoped([*mut std::ffi::c_void; WINDOW_VIS_MAX_BUFS], usize),
 }
 
 impl WindowVisibilityLatch {
@@ -1491,26 +1506,31 @@ impl WindowVisibilityLatch {
         self.pending
     }
 
+    #[cfg(test)]
     #[inline(always)]
     fn arm(&mut self, list_id: u64) {
         self.pending = true;
+        self.fallback_global = true;
+        self.buf_len = 0;
         self.list_id = list_id;
     }
 
     #[inline(always)]
     fn clear(&mut self) {
         self.pending = false;
+        self.fallback_global = false;
+        self.buf_len = 0;
         self.list_id = 0;
     }
 
+    #[cfg(test)]
     #[inline]
     fn take_for_list(&mut self, list_id: u64) -> bool {
         if !self.pending {
             return false;
         }
         let matches = self.list_id == list_id;
-        self.pending = false;
-        self.list_id = 0;
+        self.clear();
         matches
     }
 
@@ -1608,6 +1628,13 @@ struct MdeiRun {
     /// Reusable scratch buffers for in-line mid-list `gather_cs` upload & per-source job spans.
     inline_words: Vec<u32>,
     inline_src_groups: Vec<(usize, u32, u32)>,
+    /// Captured host `ID3D12Resource` pointers for scoped `WindowVisibility` buffer barriers
+    /// (`V5-A2`, cold tail of `MdeiRun` — untouched unless `a1f6cdf8874960a9` runs).
+    window_vis_bufs: [usize; WINDOW_VIS_MAX_BUFS],
+    /// Accumulated output buffers for an active MDEI `a1f6cdf8874960a9` batch.
+    mdei_window_vis_bufs: [usize; WINDOW_VIS_MAX_BUFS],
+    mdei_window_vis_len: u8,
+    mdei_window_vis_fallback: bool,
 }
 
 impl Default for MdeiRun {
@@ -1661,6 +1688,10 @@ impl Default for MdeiRun {
             entry_scratch: Vec::new(),
             inline_words: Vec::new(),
             inline_src_groups: Vec::new(),
+            window_vis_bufs: [0; WINDOW_VIS_MAX_BUFS],
+            mdei_window_vis_bufs: [0; WINDOW_VIS_MAX_BUFS],
+            mdei_window_vis_len: 0,
+            mdei_window_vis_fallback: false,
         }
     }
 }
@@ -1670,6 +1701,8 @@ impl MdeiRun {
     fn clear_for_reuse(&mut self) {
         self.active = false;
         self.window_visibility_barrier = false;
+        self.mdei_window_vis_len = 0;
+        self.mdei_window_vis_fallback = false;
         self.direct = false;
         self.inline_gather = false;
         self.fast_append_ok = false;
@@ -1684,6 +1717,96 @@ impl MdeiRun {
         self.const_words.clear();
         self.vbv_entries.clear();
         self.ibv_entries.clear();
+    }
+
+    fn arm_window_visibility(&mut self, list_id: u64, bufs: Option<&[usize]>) {
+        if !self.window_vis_latch.pending || self.window_vis_latch.list_id != list_id {
+            self.window_vis_latch.pending = true;
+            self.window_vis_latch.list_id = list_id;
+            self.window_vis_latch.buf_len = 0;
+            self.window_vis_latch.fallback_global = false;
+        }
+        let Some(bufs) = bufs.filter(|b| !b.is_empty()) else {
+            self.window_vis_latch.fallback_global = true;
+            return;
+        };
+        if self.window_vis_latch.fallback_global {
+            return;
+        }
+        let mut len = self.window_vis_latch.buf_len as usize;
+        for &raw in bufs {
+            if raw == 0 {
+                self.window_vis_latch.fallback_global = true;
+                return;
+            }
+            if self.window_vis_bufs[..len].contains(&raw) {
+                continue;
+            }
+            if len >= WINDOW_VIS_MAX_BUFS {
+                self.window_vis_latch.fallback_global = true;
+                return;
+            }
+            self.window_vis_bufs[len] = raw;
+            len += 1;
+        }
+        self.window_vis_latch.buf_len = len as u8;
+    }
+
+    fn record_mdei_window_visibility(&mut self, bufs: Option<&[usize]>) {
+        let Some(bufs) = bufs.filter(|b| !b.is_empty()) else {
+            self.mdei_window_vis_fallback = true;
+            return;
+        };
+        if self.mdei_window_vis_fallback {
+            return;
+        }
+        let mut len = self.mdei_window_vis_len as usize;
+        for &raw in bufs {
+            if raw == 0 {
+                self.mdei_window_vis_fallback = true;
+                return;
+            }
+            if self.mdei_window_vis_bufs[..len].contains(&raw) {
+                continue;
+            }
+            if len >= WINDOW_VIS_MAX_BUFS {
+                self.mdei_window_vis_fallback = true;
+                return;
+            }
+            self.mdei_window_vis_bufs[len] = raw;
+            len += 1;
+        }
+        self.mdei_window_vis_len = len as u8;
+    }
+
+    fn take_mdei_window_vis_bufs(&self) -> Option<([usize; WINDOW_VIS_MAX_BUFS], usize)> {
+        let len = self.mdei_window_vis_len as usize;
+        if self.mdei_window_vis_fallback || len == 0 || len > WINDOW_VIS_MAX_BUFS {
+            None
+        } else {
+            Some((self.mdei_window_vis_bufs, len))
+        }
+    }
+
+    fn take_window_visibility_for_list(&mut self, list_id: u64) -> WindowVisFlush {
+        if !self.window_vis_latch.pending {
+            return WindowVisFlush::None;
+        }
+        let matches = self.window_vis_latch.list_id == list_id;
+        let fallback = self.window_vis_latch.fallback_global;
+        let len = self.window_vis_latch.buf_len as usize;
+        self.window_vis_latch.clear();
+        if !matches {
+            return WindowVisFlush::None;
+        }
+        if fallback || len == 0 || len > WINDOW_VIS_MAX_BUFS {
+            return WindowVisFlush::Global;
+        }
+        let mut out = [std::ptr::null_mut(); WINDOW_VIS_MAX_BUFS];
+        for (dst, &raw) in out.iter_mut().zip(&self.window_vis_bufs[..len]) {
+            *dst = raw as *mut std::ffi::c_void;
+        }
+        WindowVisFlush::Scoped(out, len)
     }
 
     /// Returns true if adding `cap`'s varying root descriptor and constant parameter
@@ -13787,7 +13910,7 @@ impl State {
             crate::barriers::full(list);
         }
         if p.window_visibility_barrier {
-            self.mdei_run.window_vis_latch.arm(list.id());
+            self.arm_window_visibility_cold(list, p);
         }
         if p.post_temporal_barrier {
             post_temporal_sync_cold(list, ser_dispatched);
@@ -20875,7 +20998,7 @@ impl State {
             crate::barriers::full(list);
         }
         if kind == DISPATCH && p.window_visibility_barrier {
-            self.mdei_run.window_vis_latch.arm(list.id());
+            self.arm_window_visibility_cold(list, p);
         }
         if kind == DISPATCH && p.post_temporal_barrier {
             post_temporal_sync_cold(list, false);
@@ -21042,6 +21165,9 @@ impl State {
         let bind_idx = usize::from(is_compute);
         self.mdei_run.active = true;
         self.mdei_run.window_visibility_barrier = is_compute && p.window_visibility_barrier;
+        if self.mdei_run.window_visibility_barrier {
+            self.record_mdei_window_visibility_cold(list, p);
+        }
         self.mdei_run.direct = false;
         self.mdei_run.inline_gather = hazard_after_prep;
         self.mdei_run.list_id = cur_list_id;
@@ -21269,6 +21395,9 @@ impl State {
                         {
                             self.mdei_run.inline_gather |= hazard_now;
                             self.mdei_run.push_captured_draw(src_buf_idx, at, [0; 5], cap, &in_cap);
+                            if is_compute && self.mdei_run.window_visibility_barrier {
+                                self.record_mdei_window_visibility_cold(list, p);
+                            }
                             if !used_fast {
                                 self.mdei_table_dirty_mask[bind_idx] = 0;
                             }
@@ -22001,11 +22130,216 @@ impl State {
         self.flush_pending_window_visibility_cold(list);
     }
 
+    /// Captures the exact host `ID3D12Resource` buffers written via UAV bindings by
+    /// `CS_DistanceWindowEmissivesCulling` (`a1f6cdf8874960a9`, `V5-A2`), holding every
+    /// captured `Shadow` alive on `list` until reset. Fails closed (`None` -> global
+    /// `Wait::WindowVisibility`) on any unresolved, strided, heap-indexed, image-writing,
+    /// address-storing, or >8-buffer binding.
+    #[cold]
+    #[inline(never)]
+    fn capture_window_visibility_uavs_cold(
+        &self,
+        list: &HostList,
+        p: &HostPipeline,
+    ) -> Option<([usize; WINDOW_VIS_MAX_BUFS], usize)> {
+        if !crate::barriers::scoped_copy_barriers() || p.stages.is_empty() {
+            return None;
+        }
+        let roots = self.roots_ref(true);
+        let mut bufs = [0usize; WINDOW_VIS_MAX_BUFS];
+        let mut len = 0usize;
+        let mut found_any = false;
+        let mut scratch: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
+
+        let push_shadow = |s: &std::sync::Arc<crate::shadow::Shadow>,
+                           bufs: &mut [usize; WINDOW_VIS_MAX_BUFS],
+                           len: &mut usize|
+         -> bool {
+            list.hold_copy(s);
+            let raw = windows::core::Interface::as_raw(&s.buffer) as usize;
+            if raw == 0 {
+                return false;
+            }
+            if bufs[..*len].contains(&raw) {
+                return true;
+            }
+            if *len >= WINDOW_VIS_MAX_BUFS {
+                return false;
+            }
+            bufs[*len] = raw;
+            *len += 1;
+            true
+        };
+
+        let resolve_range = |addr: u64,
+                             size: u64,
+                             scratch: &mut Vec<std::sync::Arc<crate::shadow::Shadow>>,
+                             bufs: &mut [usize; WINDOW_VIS_MAX_BUFS],
+                             len: &mut usize|
+         -> bool {
+            if addr == 0 || size == 0 {
+                return false;
+            }
+            let mut ok = true;
+            let mut any = false;
+            let copies = crate::shadow::existing_copies_with(addr, size, scratch, |s| {
+                any = true;
+                if !push_shadow(s, bufs, len) {
+                    ok = false;
+                }
+            });
+            matches!(copies, crate::shadow::ExistingCopies::Scoped(_)) && ok && any
+        };
+
+        let resolve_uav_view = |view: &View,
+                                scratch: &mut Vec<std::sync::Arc<crate::shadow::Shadow>>,
+                                bufs: &mut [usize; WINDOW_VIS_MAX_BUFS],
+                                len: &mut usize|
+         -> bool {
+            match view {
+                View::Unordered(r, counter, desc) => {
+                    let (at, size) = if let Some((a, l)) = crate::descriptor::host::buffer_range(view) {
+                        (a, l)
+                    } else if desc.is_none()
+                        && let Some((base, sz)) = crate::resource::buffer_bytes(*r as This)
+                    {
+                        (base as u64, sz)
+                    } else {
+                        return false;
+                    };
+                    if !resolve_range(at, size, scratch, bufs, len) {
+                        return false;
+                    }
+                    if *counter != 0 {
+                        let Some((cbase, csz)) = crate::resource::buffer_bytes(*counter as This) else {
+                            return false;
+                        };
+                        if !resolve_range(cbase as u64, csz, scratch, bufs, len) {
+                            return false;
+                        }
+                    }
+                    true
+                }
+                View::Placed(true, resource, _) if resource[0] == 1 => {
+                    let Some((at, size)) = crate::descriptor::host::buffer_range(view) else {
+                        return false;
+                    };
+                    resolve_range(at, size, scratch, bufs, len)
+                }
+                _ => false,
+            }
+        };
+
+        for stage in &p.stages {
+            let t = stage.translated();
+            if t.replaced || t.stores_by_address || t.stores_images {
+                return None;
+            }
+            if stage.plan.tables.iter().any(|tp| tp.every_slot) {
+                return None;
+            }
+            for &(slot, _) in &stage.root_uavs {
+                if slot >= larp_shader::emit::SLOT_DIRECT_BASE
+                    || crate::rt::is_positions_slot(slot)
+                    || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
+                    || slot == larp_shader::emit::SLOT_FAULTS
+                {
+                    return None;
+                }
+                let Some(&Root::View(addr, _)) = roots.get(usize::from(slot)) else {
+                    return None;
+                };
+                let Some(s) = crate::shadow::find(addr, 1) else {
+                    return None;
+                };
+                if !push_shadow(&s, &mut bufs, &mut len) {
+                    return None;
+                }
+                found_any = true;
+            }
+            for u in &t.used {
+                match u.kind {
+                    ResourceType::Other(_) => return None,
+                    ResourceType::Uav => match u.root {
+                        RootType::Descriptor => {
+                            if !stage.root_uavs.iter().any(|&(s, _)| s == u.slot) {
+                                return None;
+                            }
+                        }
+                        RootType::Table => {
+                            if u.stride != 0 {
+                                return None;
+                            }
+                            let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+                                return None;
+                            };
+                            let Some(view) =
+                                crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+                            else {
+                                return None;
+                            };
+                            if !resolve_uav_view(&view, &mut scratch, &mut bufs, &mut len) {
+                                return None;
+                            }
+                            found_any = true;
+                        }
+                        _ => return None,
+                    },
+                    _ => {}
+                }
+            }
+            for table_plan in &stage.plan.tables {
+                if table_plan.indexed.is_empty() {
+                    continue;
+                }
+                let Some(&Root::Table(table)) = roots.get(usize::from(table_plan.slot)) else {
+                    return None;
+                };
+                for index in &table_plan.indexed {
+                    let constant =
+                        self.user_value(true, index.constant_slot, RootType::Constants, index.constant_dword);
+                    let k = index.byte_offset.wrapping_add(constant << index.shift) / 32;
+                    if k >= LIST_MOST {
+                        return None;
+                    }
+                    let Some(view) = crate::descriptor::view(table + u64::from(k) * 32) else {
+                        return None;
+                    };
+                    if matches!(view, View::Unordered(..) | View::Placed(true, ..)) {
+                        if !resolve_uav_view(&view, &mut scratch, &mut bufs, &mut len) {
+                            return None;
+                        }
+                        found_any = true;
+                    }
+                }
+            }
+        }
+        (found_any && len > 0).then_some((bufs, len))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn arm_window_visibility_cold(&mut self, list: &HostList, p: &HostPipeline) {
+        let captured = self.capture_window_visibility_uavs_cold(list, p);
+        self.mdei_run
+            .arm_window_visibility(list.id(), captured.as_ref().map(|(bufs, len)| &bufs[..*len]));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_mdei_window_visibility_cold(&mut self, list: &HostList, p: &HostPipeline) {
+        let captured = self.capture_window_visibility_uavs_cold(list, p);
+        self.mdei_run
+            .record_mdei_window_visibility(captured.as_ref().map(|(bufs, len)| &bufs[..*len]));
+    }
+
     #[cold]
     #[inline(never)]
     fn flush_pending_window_visibility_cold(&mut self, list: &HostList) {
-        if self.mdei_run.window_vis_latch.take_for_list(list.id()) {
-            order_window_visibility_cold(list);
+        match self.mdei_run.take_window_visibility_for_list(list.id()) {
+            WindowVisFlush::None => {}
+            WindowVisFlush::Global => order_window_visibility_cold(list, &[]),
+            WindowVisFlush::Scoped(bufs, len) => order_window_visibility_cold(list, &bufs[..len]),
         }
     }
 
@@ -22030,6 +22364,7 @@ impl State {
     ) {
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
+        let mdei_wv = window_visibility_barrier.then(|| self.mdei_run.take_mdei_window_vis_bufs());
         if compute {
             list.note_prior_indirect_hazard();
         } else if writes_uav {
@@ -22040,8 +22375,9 @@ impl State {
             self.clear_rect_indirect_cache();
         }
         self.mdei_run.clear_for_reuse();
-        if window_visibility_barrier {
-            self.mdei_run.window_vis_latch.arm(list.id());
+        if let Some(captured) = mdei_wv {
+            self.mdei_run
+                .arm_window_visibility(list.id(), captured.as_ref().map(|(bufs, len)| &bufs[..*len]));
         }
     }
 
@@ -22983,11 +23319,16 @@ fn post_temporal_sync_cold(list: &HostList, ser_dispatched: bool) {
 }
 
 /// Orders `CS_DistanceWindowEmissivesCulling` (`a1f6cdf8874960a9`) UAV writes before
-/// later queue work (`02-larpcity e06dad52`, W11A-5).
+/// later queue work (`02-larpcity e06dad52`, W11A-5; `V5-A2` scoped buffer barriers
+/// when exact output buffers are captured, fail-closed to global `Wait::WindowVisibility`).
 #[cold]
 #[inline(never)]
-fn order_window_visibility_cold(list: &HostList) {
-    crate::barriers::wait(list, crate::barriers::Wait::WindowVisibility);
+fn order_window_visibility_cold(list: &HostList, bufs: &[*mut std::ffi::c_void]) {
+    if bufs.is_empty() {
+        crate::barriers::wait(list, crate::barriers::Wait::WindowVisibility);
+    } else {
+        crate::barriers::window_visibility_buffers(list, bufs);
+    }
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| tracing::info!("window visibility: ordered culling dispatch writes on the GPU"));
 }
@@ -24707,6 +25048,41 @@ mod retained_capacity_tests {
         assert!(state.has_pending_mdei());
         state.clear();
         assert!(!state.has_pending_mdei());
+
+        // 7. Scoped buffer capture unions unique buffers across consecutive dispatches,
+        //    preserves fail-closed fallback on `None` or >8 unique buffers, and transfers
+        //    MDEI batch buffers cleanly through `take_mdei_window_vis_bufs`.
+        state.mdei_run.arm_window_visibility(55, Some(&[0x1000, 0x2000]));
+        state.mdei_run.arm_window_visibility(55, Some(&[0x2000, 0x3000]));
+        match state.mdei_run.take_window_visibility_for_list(55) {
+            WindowVisFlush::Scoped(bufs, len) => {
+                assert_eq!(len, 3);
+                assert_eq!(bufs[0] as usize, 0x1000);
+                assert_eq!(bufs[1] as usize, 0x2000);
+                assert_eq!(bufs[2] as usize, 0x3000);
+            }
+            other => panic!("expected scoped 3-buffer flush, got {other:?}"),
+        }
+        // Fail-closed: any unresolved dispatch (`None`) forces Global fallback.
+        state.mdei_run.arm_window_visibility(56, Some(&[0x1000]));
+        state.mdei_run.arm_window_visibility(56, None);
+        assert_eq!(state.mdei_run.take_window_visibility_for_list(56), WindowVisFlush::Global);
+
+        // Fail-closed: overflow beyond 8 unique buffers forces Global fallback.
+        state
+            .mdei_run
+            .arm_window_visibility(57, Some(&[0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8]));
+        state.mdei_run.arm_window_visibility(57, Some(&[0x9]));
+        assert_eq!(state.mdei_run.take_window_visibility_for_list(57), WindowVisFlush::Global);
+
+        // MDEI batch accumulation deduplicates and clears cleanly on `clear_for_reuse()`.
+        state.mdei_run.record_mdei_window_visibility(Some(&[0xA000, 0xB000]));
+        state.mdei_run.record_mdei_window_visibility(Some(&[0xB000, 0xC000]));
+        let (mdei_bufs, mdei_len) = state.mdei_run.take_mdei_window_vis_bufs().expect("mdei scoped");
+        assert_eq!(mdei_len, 3);
+        assert_eq!(&mdei_bufs[..3], &[0xA000, 0xB000, 0xC000]);
+        state.mdei_run.clear_for_reuse();
+        assert!(state.mdei_run.take_mdei_window_vis_bufs().is_none());
     }
 
     #[test]
