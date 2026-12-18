@@ -1565,61 +1565,124 @@ const fn table_page_idle_limit(tight_or_worse: bool) -> u64 {
 const TABLE_EPOCH_SLOTS_LEN: usize = 128;
 const EPOCH_SLOT_FREE: u64 = 0;
 const EPOCH_SLOT_IDLE: u64 = 1;
+const EPOCH_SLOT_UNCLAIMED: u16 = u16::MAX;
+const EPOCH_SLOT_TORN_DOWN: u16 = u16::MAX - 1;
 static TABLE_GLOBAL_EPOCH: AtomicU64 = AtomicU64::new(2);
 static TABLE_EPOCH_SLOTS: [Apart<AtomicU64>; TABLE_EPOCH_SLOTS_LEN] =
     [const { Apart(AtomicU64::new(EPOCH_SLOT_FREE)) }; TABLE_EPOCH_SLOTS_LEN];
 static TABLE_EPOCH_OVERFLOW: AtomicUsize = AtomicUsize::new(0);
 
-struct LocalEpochSlot {
-    slot: std::cell::Cell<u16>,
-    depth: std::cell::Cell<u32>,
+/// Hot-path `Copy` (no-`Drop`) TLS state for [`TableGuard`].
+///
+/// Keeping `Drop` off the hot `thread_local!` lets `TABLE_EPOCH_FAST.with(...)`
+/// compile to a direct `%gs:` read/write instead of inlining `std`'s TLS
+/// destructor registration machinery (`destructors::list::register`,
+/// `RawVec::grow_one`, `Stderr::write_fmt`) into `list_entry` and `quick_lookup_ctx`.
+/// Thread-exit slot release lives in [`TABLE_EPOCH_CLEANUP`], touched once per
+/// thread inside [`enter_table_slow`].
+#[derive(Clone, Copy)]
+struct FastEpochSlot {
+    slot: u16,
+    depth: u32,
 }
 
-impl Drop for LocalEpochSlot {
+struct EpochSlotCleanup {
+    slot: std::cell::Cell<u16>,
+}
+
+impl Drop for EpochSlotCleanup {
     fn drop(&mut self) {
         let idx = self.slot.get();
-        if (idx as usize) < TABLE_EPOCH_SLOTS_LEN {
+        // Mark fast TLS torn down so any `TableGuard` entered later during
+        // thread teardown routes through `enter_table_slow` -> overflow.
+        let depth = TABLE_EPOCH_FAST.with(|cell| {
+            let state = cell.get();
+            cell.set(FastEpochSlot {
+                slot: EPOCH_SLOT_TORN_DOWN,
+                depth: state.depth,
+            });
+            state.depth
+        });
+        // Release the slot immediately when no guard is live on this thread's
+        // stack; if a guard outlives `TABLE_EPOCH_CLEANUP`, its `Drop` sees
+        // `EPOCH_SLOT_TORN_DOWN` and stores `EPOCH_SLOT_FREE` on final unwind.
+        if depth == 0 && (idx as usize) < TABLE_EPOCH_SLOTS_LEN {
             TABLE_EPOCH_SLOTS[idx as usize].store(EPOCH_SLOT_FREE, Release);
         }
     }
 }
 
 thread_local! {
-    static TABLE_EPOCH_TLS: LocalEpochSlot = const {
-        LocalEpochSlot {
-            slot: std::cell::Cell::new(u16::MAX),
-            depth: std::cell::Cell::new(0),
+    static TABLE_EPOCH_FAST: std::cell::Cell<FastEpochSlot> = const {
+        std::cell::Cell::new(FastEpochSlot {
+            slot: EPOCH_SLOT_UNCLAIMED,
+            depth: 0,
+        })
+    };
+    static TABLE_EPOCH_CLEANUP: EpochSlotCleanup = const {
+        EpochSlotCleanup {
+            slot: std::cell::Cell::new(EPOCH_SLOT_UNCLAIMED),
         }
     };
 }
 
 /// Re-entrant reader guard preventing detached [`TablePage`]s from being freed
 /// while a thread holds `&TablePage` / `&Entry` borrows.
+/// `slot == EPOCH_SLOT_UNCLAIMED` marks an overflow reader (`TABLE_EPOCH_OVERFLOW`).
 struct TableGuard {
-    overflow: bool,
+    slot: u16,
 }
 
 #[cold]
 #[inline(never)]
-fn claim_table_epoch_slot(local: &LocalEpochSlot) -> u16 {
+fn claim_table_epoch_slot() -> u16 {
     for (s, cell) in TABLE_EPOCH_SLOTS.iter().enumerate() {
         if cell
             .compare_exchange(EPOCH_SLOT_FREE, EPOCH_SLOT_IDLE, AcqRel, Relaxed)
             .is_ok()
         {
-            let idx = s as u16;
-            local.slot.set(idx);
-            return idx;
+            return s as u16;
         }
     }
-    u16::MAX
+    EPOCH_SLOT_UNCLAIMED
 }
 
 #[cold]
 #[inline(never)]
 fn enter_table_overflow() -> TableGuard {
     TABLE_EPOCH_OVERFLOW.fetch_add(1, SeqCst);
-    TableGuard { overflow: true }
+    TableGuard { slot: EPOCH_SLOT_UNCLAIMED }
+}
+
+#[cold]
+#[inline(never)]
+fn enter_table_slow() -> TableGuard {
+    let state = TABLE_EPOCH_FAST.with(std::cell::Cell::get);
+    if state.slot == EPOCH_SLOT_TORN_DOWN {
+        return enter_table_overflow();
+    }
+    let idx = TABLE_EPOCH_CLEANUP
+        .try_with(|cleanup| {
+            let mut idx = cleanup.slot.get();
+            if idx == EPOCH_SLOT_UNCLAIMED {
+                idx = claim_table_epoch_slot();
+                if idx != EPOCH_SLOT_UNCLAIMED {
+                    cleanup.slot.set(idx);
+                }
+            }
+            idx
+        })
+        .unwrap_or(EPOCH_SLOT_UNCLAIMED);
+    if (idx as usize) >= TABLE_EPOCH_SLOTS_LEN {
+        return enter_table_overflow();
+    }
+    let epoch = TABLE_GLOBAL_EPOCH.load(Acquire);
+    TABLE_EPOCH_SLOTS[idx as usize].store(epoch, Relaxed);
+    std::sync::atomic::compiler_fence(SeqCst);
+    TABLE_EPOCH_FAST.with(|cell| {
+        cell.set(FastEpochSlot { slot: idx, depth: 1 });
+    });
+    TableGuard { slot: idx }
 }
 
 #[cold]
@@ -1629,53 +1692,48 @@ fn drop_table_overflow() {
 }
 
 impl TableGuard {
-    #[inline]
+    #[inline(always)]
     fn enter() -> Self {
-        let used_tls = TABLE_EPOCH_TLS
-            .try_with(|local| {
-                let depth = local.depth.get();
-                if depth > 0 {
-                    local.depth.set(depth + 1);
-                    return true;
-                }
-                let mut idx = local.slot.get();
-                if idx == u16::MAX {
-                    idx = claim_table_epoch_slot(local);
-                    if idx == u16::MAX {
-                        return false;
-                    }
-                }
+        let state = TABLE_EPOCH_FAST.with(std::cell::Cell::get);
+        let idx = state.slot as usize;
+        if idx < TABLE_EPOCH_SLOTS_LEN {
+            let depth = state.depth;
+            if depth == 0 {
                 let epoch = TABLE_GLOBAL_EPOCH.load(Acquire);
-                TABLE_EPOCH_SLOTS[idx as usize].store(epoch, Relaxed);
+                TABLE_EPOCH_SLOTS[idx].store(epoch, Relaxed);
                 std::sync::atomic::compiler_fence(SeqCst);
-                local.depth.set(1);
-                true
-            })
-            .unwrap_or(false);
-        if used_tls {
-            Self { overflow: false }
+            }
+            TABLE_EPOCH_FAST.with(|cell| {
+                cell.set(FastEpochSlot { slot: state.slot, depth: depth + 1 });
+            });
+            Self { slot: state.slot }
         } else {
-            enter_table_overflow()
+            enter_table_slow()
         }
     }
 }
 
 impl Drop for TableGuard {
-    #[inline]
+    #[inline(always)]
     fn drop(&mut self) {
-        if self.overflow {
+        if (self.slot as usize) >= TABLE_EPOCH_SLOTS_LEN {
             drop_table_overflow();
             return;
         }
-        let _ = TABLE_EPOCH_TLS.try_with(|local| {
-            let next = local.depth.get().saturating_sub(1);
-            local.depth.set(next);
-            if next == 0 {
-                let idx = local.slot.get() as usize;
-                std::sync::atomic::compiler_fence(SeqCst);
-                TABLE_EPOCH_SLOTS[idx].store(EPOCH_SLOT_IDLE, Release);
-            }
+        let state = TABLE_EPOCH_FAST.with(std::cell::Cell::get);
+        let next = state.depth.saturating_sub(1);
+        TABLE_EPOCH_FAST.with(|cell| {
+            cell.set(FastEpochSlot { slot: state.slot, depth: next });
         });
+        if next == 0 {
+            let release_val = if state.slot == EPOCH_SLOT_TORN_DOWN {
+                EPOCH_SLOT_FREE
+            } else {
+                EPOCH_SLOT_IDLE
+            };
+            std::sync::atomic::compiler_fence(SeqCst);
+            TABLE_EPOCH_SLOTS[self.slot as usize].store(release_val, Release);
+        }
     }
 }
 
@@ -2738,11 +2796,12 @@ impl SharedSet {
 /// `moved_domains`, `frame::current`, and `REGION` `OnceLock` base/slots) on
 /// every descriptor entry.
 ///
-/// Cache-line-aligned (`64 B`) with a `NonZeroU64` niche in `frame_now` so
-/// `Option<StageLookupCtx>` is also an exact 64-byte single cache line with
-/// zero cross-line splits.
+/// 16-byte-aligned (`64 B`, matching the x86-64 Win64 stack ABI so callers like
+/// `draw::State::bind_inner` avoid dynamic `and rsp, -0x40` stack realignment
+/// and dedicated `rbx` frame pointers) with a `NonZeroU64` niche in `frame_now`
+/// so `Option<StageLookupCtx>` is also 64 bytes.
 #[derive(Clone, Copy)]
-#[repr(C, align(64))]
+#[repr(C, align(16))]
 pub(crate) struct StageLookupCtx {
     pub(crate) moved: [u64; 3],
     frame_now: std::num::NonZeroU64,
@@ -2758,9 +2817,9 @@ pub(crate) struct StageLookupCtx {
 
 const _: () = {
     assert!(std::mem::size_of::<StageLookupCtx>() == 64);
-    assert!(std::mem::align_of::<StageLookupCtx>() == 64);
+    assert!(std::mem::align_of::<StageLookupCtx>() == 16);
     assert!(std::mem::size_of::<Option<StageLookupCtx>>() == 64);
-    assert!(std::mem::align_of::<Option<StageLookupCtx>>() == 64);
+    assert!(std::mem::align_of::<Option<StageLookupCtx>>() == 16);
 };
 
 impl StageLookupCtx {
@@ -6381,9 +6440,9 @@ mod ranged_tests {
         assert_eq!(used.load(Relaxed), 9);
 
         // `StageLookupCtx::frame_now` matches `now()` (`frame + 1`, never 0)
-        // and `Option<StageLookupCtx>` fits in a single 64-byte cache line.
+        // and `Option<StageLookupCtx>` stays 64 bytes with 16-byte ABI alignment.
         assert_eq!(size_of::<StageLookupCtx>(), 64);
-        assert_eq!(align_of::<StageLookupCtx>(), 64);
+        assert_eq!(align_of::<StageLookupCtx>(), 16);
         assert_eq!(size_of::<Option<StageLookupCtx>>(), 64);
         let ctx = StageLookupCtx::capture([0; 3]);
         assert!(ctx.frame_now.get() >= 1);
@@ -6669,5 +6728,36 @@ mod ranged_tests {
             assert_eq!(after_mip, before_mip + 1);
             assert_eq!(buf_after_mip, buf_before_mip);
         }
+    }
+
+    #[test]
+    fn table_guard_fast_tls_reentrant_and_releases_slot_on_thread_exit() {
+        use super::{
+            EPOCH_SLOT_FREE, EPOCH_SLOT_IDLE, TABLE_EPOCH_SLOTS, TABLE_EPOCH_SLOTS_LEN, TableGuard,
+        };
+        use std::sync::atomic::Ordering::Acquire;
+
+        let _serial = TABLE_EPOCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = std::thread::spawn(|| {
+            let g1 = TableGuard::enter();
+            let idx = g1.slot as usize;
+            assert!(idx < TABLE_EPOCH_SLOTS_LEN);
+            assert!(TABLE_EPOCH_SLOTS[idx].load(Acquire) >= 2);
+            {
+                let g2 = TableGuard::enter();
+                assert_eq!(g2.slot, g1.slot);
+                assert!(TABLE_EPOCH_SLOTS[idx].load(Acquire) >= 2);
+            }
+            // Inner drop must keep slot pinned while outer guard is still live.
+            assert!(TABLE_EPOCH_SLOTS[idx].load(Acquire) >= 2);
+            drop(g1);
+            assert_eq!(TABLE_EPOCH_SLOTS[idx].load(Acquire), EPOCH_SLOT_IDLE);
+            idx
+        })
+        .join()
+        .expect("worker thread");
+
+        // Thread exit must run `EpochSlotCleanup::drop` and return slot to `EPOCH_SLOT_FREE`.
+        assert_eq!(TABLE_EPOCH_SLOTS[slot].load(Acquire), EPOCH_SLOT_FREE);
     }
 }
