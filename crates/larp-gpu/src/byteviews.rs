@@ -190,6 +190,11 @@ pub(crate) fn srv_bytes(
     .is_some()
 }
 
+/// Maximum byte end accepted by Microsoft's runtime for an element-indexed
+/// buffer SRV (measured: `0xFFFF_FFC0` accepted, `0xFFFF_FFF0` rejected;
+/// `12-funk-larp bc87f5f` / `larp-frontier`, GPL-3.0-or-later).
+const ELEMENT_VIEW_LIMIT: u64 = 0xFFFF_FFC0;
+
 /// Byte offset of the end of an element-indexed buffer view, saturated on overflow.
 fn view_end(first: u64, count: u32, element: u64) -> u64 {
     first
@@ -213,11 +218,13 @@ pub(crate) fn srv<'a>(
     if element == 0 || !supported(device) {
         // SAFETY: the caller's view is a buffer's.
         let view = unsafe { desc.Anonymous.Buffer };
-        if element > 0 && view_end(view.FirstElement, view.NumElements, element) > (1u64 << 32) {
+        let end = view_end(view.FirstElement, view.NumElements, element);
+        if element > 0 && end > ELEMENT_VIEW_LIMIT {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::warn!(
                     format = desc.Format.0,
+                    end = format_args!("{end:#x}"),
                     first = view.FirstElement,
                     count = view.NumElements,
                     element,
@@ -269,5 +276,16 @@ mod refused_srv_tests {
         let kept = super::finish_srv(E_INVALIDARG, &23, |shown| slot = shown.copied());
         assert_eq!(slot, None, "the slot must be null after a refused replacement");
         assert_eq!(kept, None, "the refused buffer must not be published");
+    }
+
+    #[test]
+    fn element_view_limit_stops_at_0xffff_ffc0() {
+        use super::{ELEMENT_VIEW_LIMIT, view_end};
+
+        assert_eq!(ELEMENT_VIEW_LIMIT, 0xFFFF_FFC0);
+        assert!(view_end(0, (ELEMENT_VIEW_LIMIT / 4) as u32, 4) <= ELEMENT_VIEW_LIMIT);
+        assert!(view_end(4, (ELEMENT_VIEW_LIMIT / 4) as u32, 4) > ELEMENT_VIEW_LIMIT);
+        assert!(view_end(0, (1u64 << 30) as u32, 4) > ELEMENT_VIEW_LIMIT);
+        assert_eq!(view_end(u64::MAX, 1, 4), u64::MAX);
     }
 }

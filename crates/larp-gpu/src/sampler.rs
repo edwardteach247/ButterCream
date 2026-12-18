@@ -211,14 +211,54 @@ fn secondary_bias_enabled() -> bool {
     })
 }
 
-fn level_bias(first: f32, second: f32) -> f32 {
+/// Minimum softening offset applied to negative `LOD_BIAS_SEC` when
+/// `LARP_SAMPLER_SECONDARY_BIAS=1` (`57-larp-more-better af6892c`, `#46`):
+/// matches Quality (2/3 scale) so DLAA / Ultra Quality sample no sharper than
+/// Quality.
+const QUALITY_OFFSET: f32 = 0.58;
+
+/// Computes the softening offset for negative `LOD_BIAS_SEC` from an upscaler
+/// render scale (`0.2 < scale <= 1.0`). When `scale` is unknown (`0.0`),
+/// recovers `x = -(second + 1.0)` accurately for `scale >= 0.5` and clamps to
+/// [`QUALITY_OFFSET`].
+pub(crate) fn auto_offset_for_scale(scale: f32, second: f32) -> f32 {
+    let x = if scale > 0.2 && scale <= 1.0 {
+        -scale.log2()
+    } else {
+        (-(second + 1.0)).max(0.0)
+    }
+    .max(0.0);
+    let v = if x <= 1.0 {
+        x
+    } else {
+        1.0 + (x - 1.0) * (0.25 / 0.585)
+    };
+    ((v * 100.0).round() / 100.0).max(QUALITY_OFFSET)
+}
+
+fn level_bias_with_offset(first: f32, second: f32, offset: f32) -> f32 {
+    /// `LOD_BIAS_SEC`'s range: six bits, four of them fraction.
+    const SECOND: (f32, f32) = (-2.0, 31.0 / 16.0);
     let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
     let first = finite(first);
-    let second = finite(second).clamp(-2.0, 1.9375);
-    if second == 0.0 {
-        return first.clamp(-16.0, 15.99);
-    }
-    (first + second).clamp(-16.0, 15.99)
+    let second = finite(second).clamp(SECOND.0, SECOND.1);
+    let second = if second < 0.0 {
+        (second + offset).min(0.0)
+    } else {
+        second
+    };
+    (first + second).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+}
+
+fn level_bias(first: f32, second: f32) -> f32 {
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let sec_clamped = finite(second).clamp(-2.0, 31.0 / 16.0);
+    let off = if sec_clamped < 0.0 {
+        auto_offset_for_scale(0.0, sec_clamped)
+    } else {
+        0.0
+    };
+    level_bias_with_offset(first, second, off)
 }
 
 /// The console's sampler description (27 words): flags, magnification,
@@ -252,16 +292,54 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
 
 #[cfg(test)]
 mod bias_tests {
-    use super::level_bias;
+    use super::{QUALITY_OFFSET, auto_offset_for_scale, level_bias, level_bias_with_offset};
 
     #[test]
     fn the_second_bias_is_added_within_its_range() {
+        assert_eq!(level_bias_with_offset(0.0, 0.0, 0.0), 0.0);
+        assert_eq!(level_bias_with_offset(-0.5, -1.58, 0.0), -0.5 - 1.58);
+        assert_eq!(level_bias_with_offset(0.0, -9.0, 0.0), -2.0);
+        assert_eq!(level_bias_with_offset(0.0, 9.0, 0.0), 1.9375);
+        assert_eq!(level_bias_with_offset(1.0, f32::NAN, 0.0), 1.0);
+        assert_eq!(level_bias_with_offset(-15.5, -2.0, 0.0), -16.0);
+        assert_eq!(level_bias_with_offset(15.0, 1.0, 0.0), 15.99);
+
         assert_eq!(level_bias(0.0, 0.0), 0.0);
-        assert_eq!(level_bias(-0.5, -1.58), -0.5 - 1.58);
-        assert_eq!(level_bias(0.0, -9.0), -2.0);
+        assert!((level_bias(-0.5, -1.58) - -1.5).abs() < 1e-5);
+        assert_eq!(level_bias(0.0, -9.0), -1.0);
         assert_eq!(level_bias(0.0, 9.0), 1.9375);
         assert_eq!(level_bias(1.0, f32::NAN), 1.0);
-        assert_eq!(level_bias(-15.5, -2.0), -16.0);
+    }
+
+    #[test]
+    fn auto_mip_bias_tracks_upscaler_render_scale() {
+        assert_eq!(auto_offset_for_scale(1.0, -1.0), 0.58);
+        assert_eq!(auto_offset_for_scale(2.0 / 3.0, -1.585), 0.58);
+        assert_eq!(auto_offset_for_scale(0.58, -1.79), 0.79);
+        assert_eq!(auto_offset_for_scale(0.5, -2.0), 1.0);
+        assert_eq!(auto_offset_for_scale(1.0 / 3.0, -2.0), 1.25);
+        assert!((level_bias_with_offset(0.0, -1.585, 0.58) - -1.005).abs() < 1e-5);
+        assert_eq!(level_bias_with_offset(0.0, -0.5, 1.25), 0.0);
+    }
+
+    #[test]
+    fn dlaa_and_ultra_quality_sample_no_sharper_than_quality() {
+        let on_screen = |scale: f32| {
+            let second = scale.log2() - 1.0;
+            level_bias_with_offset(0.0, second, auto_offset_for_scale(scale, second)) - scale.log2()
+        };
+        let quality = on_screen(2.0 / 3.0);
+        assert!((quality - -0.42).abs() < 0.01, "{quality}");
+        for scale in [1.0, 0.77, 0.7] {
+            let bias = on_screen(scale);
+            assert!((bias - quality).abs() < 0.01, "{scale}: {bias} vs {quality}");
+        }
+        assert!(on_screen(0.5) > quality);
+        assert!(on_screen(1.0 / 3.0) > quality);
+
+        assert_eq!(auto_offset_for_scale(0.0, -1.0), QUALITY_OFFSET);
+        assert_eq!(auto_offset_for_scale(1.5, -1.0), QUALITY_OFFSET);
+        assert!((level_bias_with_offset(0.0, -1.0, auto_offset_for_scale(1.0, -1.0)) - -0.42).abs() < 1e-5);
     }
 }
 

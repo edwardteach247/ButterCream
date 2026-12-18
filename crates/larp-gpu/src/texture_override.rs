@@ -144,6 +144,7 @@ fn watch() {
                         continue;
                     }
                     since_look = Duration::ZERO;
+                    let _ = crate::mips::prune_override_backups();
                     if !has_overrides() {
                         continue;
                     }

@@ -868,6 +868,14 @@ impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         shader_heaps_change(|heaps| heaps.retain(|&(_, _, h, _)| h != at));
+        // Defer dropping the host descriptor heap until in-flight GPU work
+        // that may still have it bound finishes (`56-mothercore da828bd`, GPL-3.0-or-later).
+        if let Some(Some(host)) = self.host.take() {
+            if host::PAGING_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                host.forget_paging_slots();
+            }
+            crate::host::retire(host);
+        }
     }
 }
 
@@ -3858,9 +3866,7 @@ pub(crate) fn parse_raw_record(raw: [u64; 4]) -> ParsedRecord {
     let i = (raw[0] >> 32) as u32;
     let generation = raw[1] as u32;
     if generation >> KIND_SHIFT == CONSTANT {
-        let View::Constant(address, size) = constant_of(i, generation) else {
-            unreachable!()
-        };
+        let (address, size) = constant_range(i, generation);
         return ParsedRecord::Constant(address, size);
     }
     let a = (raw[1] >> 32) as u32;
@@ -3874,6 +3880,9 @@ pub(crate) fn parse_raw_record(raw: [u64; 4]) -> ParsedRecord {
 /// Reads the raw 32-byte record at `handle` ONCE under its stripe seqlock.
 #[inline(always)]
 pub(crate) fn read_raw_record(handle: u64) -> [u64; 4] {
+    if handle == 0 {
+        return [0; 4];
+    }
     let words = read_record::<8>(handle);
     #[cfg(target_endian = "little")]
     // SAFETY: on little-endian targets `[u32; 8]` has identical layout to `[u64; 4]`.
@@ -5037,5 +5046,29 @@ mod null_view_tests {
         }
         assert!(!wrap_list.remove(w));
         assert_eq!(wrap_list.pages_held(), 1);
+    }
+
+    #[test]
+    fn read_parsed_record_handles_null_empty_constant_and_staged() {
+        let (raw, parsed) = read_parsed_record(0);
+        assert_eq!(raw, [0; 4]);
+        assert!(matches!(parsed, ParsedRecord::Empty));
+
+        assert!(matches!(parse_raw_record([0; 4]), ParsedRecord::Empty));
+
+        let [ci, cg] = constant_words(0x1_2345_6700, 512).unwrap();
+        let const_raw = [u64::from(VIEW_TAG) | (u64::from(ci) << 32), u64::from(cg), 0, 0];
+        assert!(matches!(parse_raw_record(const_raw), ParsedRecord::Constant(0x1_2345_6700, 512)));
+
+        let staged_raw = [
+            u64::from(VIEW_TAG) | (42u64 << 32),
+            1u64 | (7u64 << 32),
+            8u64 | (9u64 << 32),
+            10u64 | (11u64 << 32),
+        ];
+        assert!(matches!(
+            parse_raw_record(staged_raw),
+            ParsedRecord::Staged(Record { i: 42, generation: 1, carried: [7, 8, 9, 10, 11] })
+        ));
     }
 }
