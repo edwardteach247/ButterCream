@@ -1869,12 +1869,14 @@ mod tests {
                 let swaps = f + 1;
                 let pass = f + 1;
                 let early = history & (1 << f) != 0;
-                let mut run = |l: &mut Ledger| match l.pass_end(pass, swaps, swaps, None) {
-                    End::Defer => waiting = Some(pass),
+                let run = |l: &mut Ledger, gens: &mut Vec<Vec<u64>>, waiting: &mut Option<u64>| match l
+                    .pass_end(pass, swaps, swaps, None)
+                {
+                    End::Defer => *waiting = Some(pass),
                     _ => gens.last_mut().unwrap().push(pass),
                 };
                 if early {
-                    run(&mut l);
+                    run(&mut l, &mut gens, &mut waiting);
                 }
                 sel ^= 1;
                 gens.push(Vec::new());
@@ -1884,7 +1886,7 @@ mod tests {
                     other => panic!("history {history:#b}: {other:?}"),
                 }
                 if !early {
-                    run(&mut l);
+                    run(&mut l, &mut gens, &mut waiting);
                 }
             }
             for g in &gens[2..gens.len() - 1] {
