@@ -1051,6 +1051,15 @@ pub(super) fn current_lowering() -> Lowering {
 /// another form with it and stays as it was.
 pub(super) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
 
+/// Programs whose `v_mul_legacy_f32` / `v_mad_legacy_f32` must keep `0 * NaN/Inf = 0`
+/// even when `LARP_HOST_FLOAT` bit 3 is active (`57-larp-more-better` `af6892c`, W11D+-4a).
+const SOUND_LEGACY_MULS: &[u64] = include!("by_hash/sound_legacy_muls.rs");
+
+/// Whether `c` is in [`SOUND_LEGACY_MULS`].
+pub(super) fn sound_legacy_muls(c: &Container) -> bool {
+    SOUND_LEGACY_MULS.contains(&hash(c))
+}
+
 /// Programs of [`STRIPPED_GONE`] whose stripped forms also leave out the cautious half of the
 /// stall guard (`ir::loops_open`): the tiled shadow programs, which keep skips to it and fall
 /// to the approximate local-waves form with them (5 each in the first three). Their marks already end every loop
@@ -1268,7 +1277,8 @@ fn rules_for_host(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     // (tag 7)
-    any |= super::sites::feed(h, &mut f);
+    let sited = super::sites::feed(h, &mut f);
+    any |= sited;
     // (tag 9) AMD-only per-hash opt pass mask
     if let Some(mask) = opt_passes_of(h) {
         f.u64(9);
@@ -1347,30 +1357,50 @@ fn rules_for_host(container: &[u8]) -> [u8; 32] {
         }
         any = true;
     }
-    // (tag 47) Scoped source digests: changes to `emit/hdr_join.rs` / `emit/join.rs`
-    // only invalidate the HDR shaders they govern, and `mesh_fold` files only invalidate
-    // mesh shaders, never SDR or non-mesh shaders.
+    // (tag 47) Scoped source digests: changes to each scoped subsystem file invalidate only
+    // the shaders that can invoke it (LMB `af6892c` 11 gates + `pairs.rs` for W11D-6).
     {
-        let mut scoped_open = Vec::new();
-        if super::hdr_join::needs_layer_constants(h) || super::hdr_join::finite_composite(h) {
-            scoped_open.push("emit/hdr_join.rs");
-        }
-        if super::hdr_join::cache_tag(h) == Some(41) {
-            scoped_open.push("emit/join.rs");
-        }
-        if program
+        let all = program.is_none() || sited;
+        let ms = program.as_ref().is_none_or(|p| {
+            p.stage == crate::HwStage::Ms || matches!(p.io, crate::native::StageIo::Ms(_))
+        });
+        let cs64 = program
             .as_ref()
-            .is_none_or(|p| p.stage == crate::HwStage::Cs && p.wave64)
-        {
-            scoped_open.push("emit/exchanges.rs");
-        }
-        if program
-            .as_ref()
-            .is_none_or(|p| p.stage == crate::HwStage::Ms || matches!(p.io, crate::native::StageIo::Ms(_)))
-        {
-            scoped_open.push("emit/bitcode/mesh_fold.rs");
-            scoped_open.push("emit/bitcode/opt/mesh_fold_v2.rs");
-        }
+            .is_none_or(|p| matches!(p.io, crate::native::StageIo::Cs(_)) && p.wave64);
+        let wave32_cs64 =
+            cs64 && (super::lower::host_max_wave() == 0 || super::lower::host_uses_wave32());
+        let features = program.as_ref().map_or(crate::gfx10::Features::ALL, |p| {
+            crate::gfx10::scan_features(&p.code)
+        });
+        let needs_pairs = all
+            || (wave32_cs64
+                && (rule_of(h) == Some(Rule::LanePairs)
+                    || wave_whole_for(h) == Some(WaveWhole::LanePairs)
+                    || (program.as_ref().is_some_and(super::one_console_wave)
+                        && (features.backward_branch || features.multi_returning_lds_atomics))));
+        let gates = [
+            (
+                "emit/hdr_join.rs",
+                all || super::hdr_join::needs_layer_constants(h)
+                    || super::hdr_join::finite_composite(h),
+            ),
+            ("emit/join.rs", all || super::hdr_join::cache_tag(h) == Some(41)),
+            ("emit/alike.rs", all || l.alike || wave32_cs64),
+            ("emit/bitcode/mesh_fold.rs", all || ms),
+            ("emit/bitcode/opt/mesh_fold_v2.rs", all || ms),
+            ("emit/bitcode/pairs.rs", needs_pairs),
+            ("emit/exchanges.rs", all || wave32_cs64),
+            ("emit/intersect.rs", all || features.bvh),
+            ("emit/lower/perm.rs", all || features.perm_or_movrel),
+            ("emit/own_bits.rs", all || cs64),
+            ("emit/rayquery.rs", all),
+            ("emit/sites.rs", all),
+        ];
+        let scoped_open: Vec<&str> = gates
+            .iter()
+            .filter(|&&(_, on)| on)
+            .map(|&(name, _)| name)
+            .collect();
         if !scoped_open.is_empty() {
             f.u64(47);
             f.list(&scoped_open, |f, name| {
@@ -1383,6 +1413,12 @@ fn rules_for_host(container: &[u8]) -> [u8; 32] {
             });
             any = true;
         }
+    }
+    // (tag 48) `SOUND_LEGACY_MULS` per-hash exclusion for `LARP_HOST_FLOAT` bit 3
+    // (tag 14 is already occupied by `LARP_WAVE_WHOLE=listed` above; W11D+-4a).
+    if SOUND_LEGACY_MULS.contains(&h) {
+        f.u64(48);
+        any = true;
     }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
@@ -1617,6 +1653,7 @@ mod loops_open_tests {
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+            ("SOUND_LEGACY_MULS", SOUND_LEGACY_MULS.to_vec()),
             ("LOOPS_OPEN", LOOPS_OPEN.to_vec()),
         ];
         for (name, table) in tables {
