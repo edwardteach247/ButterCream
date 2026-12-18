@@ -2696,8 +2696,8 @@ fn incompatible_float_alias(
 mod tests {
     use std::collections::HashMap;
     use super::{
-        Layout, State, allowed_overlap, held, incompatible_float_alias, page_entries_alias,
-        shared_depth,
+        Layout, Member, PAGE, Place, State, allowed_overlap, held, incompatible_float_alias,
+        page_entries_alias, shared_depth,
     };
 
     #[test]
