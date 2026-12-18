@@ -30,10 +30,11 @@ use larp_shader::{HwStage, RootType};
 /// source text (which would unnecessarily invalidate the entire shader cache on
 /// unrelated edits to lookup logic or comments).
 const FORMAT_VERSION: u32 = 5;
-/// Converter version for [`CacheKey`] (version 1 did not distinguish wave32 hosts).
-const CACHE_VERSION: u32 = 2;
+/// Converter version for [`CacheKey`] (v1 lacked wave32 host separation; v3 covers
+/// the coordinated Wave 11D+11D+ translator changes and `LRPCHK1\0` async framing).
+const CACHE_VERSION: u32 = 3;
 /// Separate cache key version for `LARP_CACHE_KEY_RV` neutral entries (`Mangrove` `11d`).
-const VERSION_RV: u32 = 4;
+const VERSION_RV: u32 = 5;
 
 /// Root-view switches omitted from the `LARP_CACHE_KEY_RV` neutral key (`11d`).
 const RV_SWITCHES: [&str; 5] = [
