@@ -60,6 +60,10 @@ use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Staging, Want};
 
+mod keep;
+#[allow(unused_imports)]
+pub(crate) use keep::keep as keep_upload;
+
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -339,6 +343,7 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
 }
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
+    keep::sweep();
     let released = match FEED.try_lock() {
         Ok(mut feed) => feed.staging.trim(finished, now),
         Err(_) => return,
@@ -1553,7 +1558,58 @@ fn take_faulted(src: usize, dst: *mut u8, len: usize) {
     }
 }
 
+/// Matches `staging::ARENA_PIECE_MOST` (4 MiB): pieces strictly larger than this
+/// use dedicated upload buffers rather than 16 MiB staging arenas.
+const OWN_UPLOAD_MIN: u64 = 4 << 20;
+
+enum UploadWant {
+    Staging(Want),
+    Own(u64),
+}
+
+enum PendingUpload {
+    Staging(Made),
+    Own(keep::Own),
+}
+
+impl UploadWant {
+    fn make(self) -> Option<PendingUpload> {
+        match self {
+            Self::Staging(want) => want.make().map(PendingUpload::Staging),
+            Self::Own(len) => keep::make_own(len, uploads_made).map(PendingUpload::Own),
+        }
+    }
+}
+
 impl Feed {
+    fn cut_upload(
+        &mut self,
+        len: u64,
+        made: &mut Option<PendingUpload>,
+    ) -> Result<(Option<ID3D12Resource>, u64, *mut u8, Option<usize>), UploadWant> {
+        if len > OWN_UPLOAD_MIN && keep::on() {
+            return match made.take() {
+                Some(PendingUpload::Own(own)) if own.len >= len => Ok((Some(own.buffer), 0, own.data, None)),
+                other => {
+                    *made = other;
+                    Err(UploadWant::Own(len))
+                }
+            };
+        }
+        let mut staging_made = match made.take() {
+            Some(PendingUpload::Staging(m)) => Some(m),
+            other => {
+                *made = other;
+                None
+            }
+        };
+        let res = self.staging.cut_ref_from(len, &mut staging_made).map_err(UploadWant::Staging);
+        if let Some(m) = staging_made {
+            *made = Some(PendingUpload::Staging(m));
+        }
+        res
+    }
+
     /// Reserves staging upload memory under `FEED.lock()` and queues the copy,
     /// returning `Ok(Some((from, dst, len)))` with `STAGING_IN_FLIGHT` incremented
     /// so the caller performs the WC `take()` copy completely OUTSIDE `FEED.lock()`.
@@ -1565,8 +1621,8 @@ impl Feed {
         from: usize,
         to: usize,
         epoch: usize,
-        made: &mut Option<Made>,
-    ) -> Result<Option<(usize, *mut u8, usize)>, Want> {
+        made: &mut Option<PendingUpload>,
+    ) -> Result<Option<(usize, *mut u8, usize)>, UploadWant> {
         #[cfg(feature = "diagnostics")]
         if self.model.is_some() {
             self.queue(start, from, to, made)?;
@@ -1597,7 +1653,7 @@ impl Feed {
                 return Ok(None);
             }
         }
-        let (own_buffer, offset, data, arena) = self.staging.cut_ref_from(len, made)?;
+        let (own_buffer, offset, data, arena) = self.cut_upload(len, made)?;
         self.queued.push(Queued { own_buffer, offset, arena, at, len });
         if !QUEUED.0.load(Ordering::Relaxed) {
             QUEUED.0.store(true, Ordering::Release);
@@ -1611,7 +1667,7 @@ impl Feed {
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<PendingUpload>) -> Result<(), UploadWant> {
         let at = (from - start) as u64;
         let len = (to - from) as u64;
         // Coalesce with the tail queued arena entry when this write overwrites a
@@ -1658,7 +1714,7 @@ impl Feed {
                 }
             }
         }
-        let (own_buffer, offset, data, arena) = self.staging.cut_ref_from(len, made)?;
+        let (own_buffer, offset, data, arena) = self.cut_upload(len, made)?;
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
@@ -1732,7 +1788,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         );
         return true;
     }
-    let mut made: Option<Made> = None;
+    let mut made: Option<PendingUpload> = None;
     loop {
         let mut feed = feed();
         if feed.heap.is_some() {
@@ -2116,7 +2172,7 @@ fn written_fallback(address: usize, end: usize, len: usize, start: usize, stop: 
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
-    let mut made: Option<Made> = None;
+    let mut made: Option<PendingUpload> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
     let has_direct = direct != 0;
@@ -2215,7 +2271,7 @@ fn written_fallback(address: usize, end: usize, len: usize, start: usize, stop: 
         };
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
         // The range that wants upload memory, and where it begins.
-        let mut wanted: Option<(Want, usize)> = None;
+        let mut wanted: Option<(UploadWant, usize)> = None;
         let staging_epoch = STAGING_EPOCH.load(Ordering::Relaxed) & 1;
         let mut single_deferred: Option<(usize, *mut u8, usize)> = None;
         let mut extra_deferred: Vec<(usize, *mut u8, usize)> = Vec::new();
@@ -3590,7 +3646,9 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     // queue ran behind the copy); an arena's piece by its arena.
     let mut retired = Vec::new();
     for q in queued {
-        if let Some(buf) = q.own_buffer {
+        if let Some(buf) = q.own_buffer
+            && let Some(buf) = keep::keep(buf, number)
+        {
             retired.push(buf);
         }
     }
