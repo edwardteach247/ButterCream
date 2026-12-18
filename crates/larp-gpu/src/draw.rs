@@ -13837,7 +13837,19 @@ impl State {
             self.rrspec_traced_cold(trace, p);
         }
         let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let requested = if threads { groups_of(p, asked) } else { asked };
+        let base_slot = group_base(p);
+        let max_1d_x = crate::hostcaps::max_1d_dispatch_size().max(crate::indirect::PART);
+        let sent = direct_groups(requested, base_slot.is_some(), max_1d_x);
+        if requested != sent {
+            once!(
+                pipeline = %p.name,
+                ?requested,
+                ?sent,
+                "dispatch exceeds the D3D12 group limit and was truncated"
+            );
+        }
+        let [x, y, z] = sent;
         if crate::barriers::exposure_wait_active() {
             for stage in &p.stages {
                 crate::barriers::exposure_wait(list, &stage.shader.hash);
@@ -13857,7 +13869,7 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         if threads {
-            let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
+            let all = |n: [u32; 3]| n.into_iter().map(u64::from).fold(1u64, u64::saturating_mul);
             crate::list::note_dispatch_x(all(asked), all([x, y, z]));
         }
         #[cfg(feature = "diagnostics")]
@@ -13882,22 +13894,20 @@ impl State {
         };
         if !native && !ser_dispatched {
             let max_x = if dy == 1 && dz == 1 {
-                crate::hostcaps::max_1d_dispatch_size().max(crate::indirect::PART)
+                max_1d_x
             } else {
                 crate::indirect::PART
             };
-            match group_base(p) {
+            match base_slot {
                 Some((param, dword)) if dx > max_x => {
                     // More than the host runs in one dimension: in parts.
                     // SAFETY: an open list with everything set; the parameter
                     // and dword are the pipeline's.
                     unsafe {
-                        let mut base = 0;
-                        while base < dx {
+                        for_each_dispatch_x_part(dx, |base, count| {
                             list.list.SetComputeRoot32BitConstant(param, base, dword);
-                            list.list.Dispatch((dx - base).min(crate::indirect::PART), dy, dz);
-                            base += crate::indirect::PART;
-                        }
+                            list.list.Dispatch(count, dy, dz);
+                        });
                         list.list.SetComputeRoot32BitConstant(param, 0, dword);
                     }
                     self.sent.forget(true, param);
@@ -23566,6 +23576,36 @@ where
     ])
 }
 
+/// Clamps direct compute dispatch group counts to D3D12 limits (`65535` per axis, or
+/// `max_1d_x` from `D3D12_OPTIONS22.Max1DDispatchSize` for 1D `y == 1 && z == 1` dispatches)
+/// while keeping `x` unsplit when the shader accepts `USER_GROUP_BASE` (`split_x == true`).
+/// Ported from `63-sixseven fb10fca` / `LarpCity 441178b1` (`W11A++-3`, GPL-3.0-or-later).
+fn direct_groups(mut groups: [u32; 3], split_x: bool, max_1d_x: u32) -> [u32; 3] {
+    groups[1] = groups[1].min(crate::indirect::PART);
+    groups[2] = groups[2].min(crate::indirect::PART);
+    if !split_x {
+        let max_x = if groups[1] == 1 && groups[2] == 1 {
+            max_1d_x.max(crate::indirect::PART)
+        } else {
+            crate::indirect::PART
+        };
+        groups[0] = groups[0].min(max_x);
+    }
+    groups
+}
+
+/// Iterates overflow-safe `(base, count)` X-split slices of at most `crate::indirect::PART`
+/// covering `0..dx` (`W11A++-3`: advancing by `count` avoids `u32` wrap near `u32::MAX`).
+#[inline]
+fn for_each_dispatch_x_part(dx: u32, mut emit: impl FnMut(u32, u32)) {
+    let mut base = 0u32;
+    while base < dx {
+        let count = (dx - base).min(crate::indirect::PART);
+        emit(base, count);
+        base += count;
+    }
+}
+
 /// The thread groups that hold `threads` threads in each dimension of a
 /// compute pipeline's program: each count divided by the console program's
 /// group size, rounded up. The host starts every lane of the last group.
@@ -28279,5 +28319,53 @@ mod r2_integration_tests {
             is_uav,
         );
         assert!(missing_reject.is_none());
+    }
+
+    #[test]
+    fn direct_groups_clamp_and_overflow_safe_split_loop() {
+        const PART: u32 = crate::indirect::PART;
+        const EXT_1D: u32 = 16_777_215;
+
+        // Legacy 65535 ceiling matches `63-sixseven fb10fca` across all axes.
+        for split in [false, true] {
+            assert_eq!(direct_groups([0, 4, PART], split, PART), [0, 4, PART]);
+            for axis in 0..3 {
+                let mut requested = [1; 3];
+                requested[axis] = u32::MAX;
+                let mut expected = [1; 3];
+                expected[axis] = if split && axis == 0 { u32::MAX } else { PART };
+                assert_eq!(direct_groups(requested, split, PART), expected);
+            }
+        }
+        assert_eq!(direct_groups([PART + 1; 3], true, PART), [PART + 1, PART, PART]);
+
+        // Extended 1D dispatch limit (`D3D12_OPTIONS22.Max1DDispatchSize`) is preserved ONLY
+        // when `dy == 1 && dz == 1`; 2D/3D unsplit dispatches clamp X to 65535.
+        assert_eq!(direct_groups([100_000, 1, 1], false, EXT_1D), [100_000, 1, 1]);
+        assert_eq!(direct_groups([u32::MAX, 1, 1], false, EXT_1D), [EXT_1D, 1, 1]);
+        assert_eq!(direct_groups([100_000, 2, 1], false, EXT_1D), [PART, 2, 1]);
+        assert_eq!(direct_groups([100_000, 1, 2], false, EXT_1D), [PART, 1, 2]);
+        assert_eq!(direct_groups([100_000, PART + 9, 1], true, EXT_1D), [100_000, PART, 1]);
+        // A degenerate max_1d_x < PART never shrinks below 65535.
+        assert_eq!(direct_groups([PART, 1, 1], false, 0), [PART, 1, 1]);
+
+        // Overflow-safe split loop: exact partition for small/medium counts and `u32::MAX`.
+        let mut parts = Vec::new();
+        for_each_dispatch_x_part(PART * 2 + 17, |b, c| parts.push((b, c)));
+        assert_eq!(parts, vec![(0, PART), (PART, PART), (PART * 2, 17)]);
+
+        let mut total = 0u64;
+        let mut next_base = 0u64;
+        let mut chunks = 0u64;
+        for_each_dispatch_x_part(u32::MAX, |base, count| {
+            assert_eq!(u64::from(base), next_base);
+            assert!(count >= 1 && count <= PART);
+            next_base += u64::from(count);
+            total += u64::from(count);
+            chunks += 1;
+        });
+        assert_eq!(total, u64::from(u32::MAX));
+        assert_eq!(next_base, u64::from(u32::MAX));
+        assert_eq!(chunks, u64::from(u32::MAX).div_ceil(u64::from(PART)));
     }
 }
