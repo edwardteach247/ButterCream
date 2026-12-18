@@ -993,22 +993,6 @@ pub(crate) fn env_switch_opt_in(name: &str) -> bool {
     })
 }
 
-/// Opt-in (`LARP_OPT_LDG128_EXT=1`, default OFF): promote `rawBufferLoad`/`rawBufferStore`
-/// alignment `4|8 -> 8|16` for heap raw views (and `SLOT_MEMORY` `.v2` loads to `8`) when
-/// `low_zero_bits` proves offset alignment (`48-amer` `77c3047` / Antrean 3 #2, W11D-8).
-fn opt_ldg128_ext() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_switch_opt_in("LARP_OPT_LDG128_EXT"))
-}
-
-/// Opt-in (`LARP_OPT_LDG128_ROOT_SRV=1`, default OFF): additionally allow 16 B root-SRV
-/// alignment promotion under `LARP_OPT_LDG128_EXT`. Kept separate and off by default because
-/// D3D12 only guarantees 4 B base alignment for root SRVs (unlike 16 B for heap raw views).
-fn opt_ldg128_root_srv() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_switch_opt_in("LARP_OPT_LDG128_ROOT_SRV"))
-}
-
 /// What a call does besides returning its result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Effect {
@@ -9382,7 +9366,28 @@ impl Module {
         const UNIFORM_INDEX: u8 = 1;
         const NON_UNIFORM_INDEX: u8 = 2;
         let mut kinds = vec![0u8; self.insts.len()];
-        for blk in &self.blocks {
+        if self.blocks.is_empty() {
+            return kinds;
+        }
+        // Only live instructions in reachable blocks contribute (`04-jaxe` `60bcd99`, W12D-7c):
+        // erased instructions lingering in `self.insts` or dead pruned blocks cannot corrupt
+        // heap-index kind inference.
+        let reached = self.reached();
+        let mut defined = vec![false; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &id in blk.phis.iter().chain(&blk.body) {
+                if let Some(slot) = defined.get_mut(id as usize) {
+                    *slot = true;
+                }
+            }
+        }
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
             for &id in &blk.body {
                 let Some(inst) = self.insts.get(id as usize) else { continue };
                 let Op::Call(f, args) = &inst.op else { continue };
@@ -9393,6 +9398,9 @@ impl Module {
                 let (Some(&V::Inst(index)), Some(&flag)) = (args.get(1), args.get(3)) else {
                     continue;
                 };
+                if !defined.get(index as usize).copied().unwrap_or(false) {
+                    continue;
+                }
                 if let Some(slot) = kinds.get_mut(index as usize) {
                     *slot |= match self.int_k(flag) {
                         Some((_, 0)) => UNIFORM_INDEX,
@@ -9416,7 +9424,7 @@ impl Module {
             let (Some(&a), Some(&b)) = (kinds.get(i as usize), kinds.get(f as usize)) else {
                 return false;
             };
-            a != 0 && b != 0 && a | b != a && a | b != b
+            a != 0 && b != 0 && a != b
         };
         let effects = self.effects();
         let tree = &*tree.get_or_insert_with(|| self.dominator_tree());
@@ -10100,12 +10108,7 @@ impl Module {
                 ) {
                     continue;
                 }
-                let align_ok = if opt_ldg128_ext() {
-                    matches!(self.int_k(*align_v), Some((32, 4 | 8)))
-                } else {
-                    self.int_k(*align_v) == Some((32, 4))
-                };
-                if !align_ok {
+                if self.int_k(*align_v) != Some((32, 4)) {
                     continue;
                 }
                 let Some((8, mask_bits)) = self.int_k(*mask_v) else {
@@ -10356,156 +10359,7 @@ impl Module {
                 }
             }
         }
-        if opt_ldg128_ext() {
-            any_changed |= self.promote_raw_buffer_alignments();
-        }
         any_changed
-    }
-
-    /// Promotes `rawBufferLoad`/`rawBufferStore` alignment `4|8 -> 8|16` when
-    /// `low_zero_bits(addr)` proves offset alignment (`48-amer` `77c3047`, W11D-8).
-    /// Root SRVs are excluded unless `LARP_OPT_LDG128_ROOT_SRV=1` is also set.
-    fn promote_raw_buffer_alignments(&mut self) -> bool {
-        let mut raw_load_fn = vec![false; self.funcs.len()];
-        let mut raw_store_fn = vec![false; self.funcs.len()];
-        let mut annotate_fn = None;
-        let mut heap_handle_fn = None;
-        let mut binding_handle_fn = None;
-        for (idx, f) in self.funcs.iter().enumerate() {
-            match f.name.as_str() {
-                s if s.starts_with("dx.op.rawBufferLoad.") => raw_load_fn[idx] = true,
-                s if s.starts_with("dx.op.rawBufferStore.") => raw_store_fn[idx] = true,
-                "dx.op.annotateHandle" => annotate_fn = Some(idx as u32),
-                "dx.op.createHandleFromHeap" => heap_handle_fn = Some(idx as u32),
-                "dx.op.createHandleFromBinding" => binding_handle_fn = Some(idx as u32),
-                _ => {}
-            }
-        }
-        let Some(annotate_f) = annotate_fn else {
-            return false;
-        };
-        let allow_root_srv = opt_ldg128_root_srv();
-        let classify_raw_handle = |m: &Self, h: V| -> (bool, bool, bool) {
-            let V::Inst(hi) = h else {
-                return (false, false, false);
-            };
-            let Op::Call(af, a) = &m.insts[hi as usize].op else {
-                return (false, false, false);
-            };
-            if *af != annotate_f {
-                return (false, false, false);
-            }
-            let Some(&V::Const(props)) = a.get(2) else {
-                return (false, false, false);
-            };
-            let Const::Aggregate(words) = &m.consts[props as usize].1 else {
-                return (false, false, false);
-            };
-            let Some(kind_w) = words.first().and_then(|&w| m.int_k(V::Const(w))) else {
-                return (false, false, false);
-            };
-            // DXIL ResourceKind::RawBuffer == 11 (low byte).
-            if (kind_w.1 & 0xFF) != 11 {
-                return (false, false, false);
-            }
-            let Some(&V::Inst(src)) = a.get(1) else {
-                return (false, false, false);
-            };
-            let Op::Call(sf, sargs) = &m.insts[src as usize].op else {
-                return (false, false, false);
-            };
-            if heap_handle_fn == Some(*sf) {
-                return (true, false, false);
-            }
-            if binding_handle_fn == Some(*sf)
-                && let Some(V::Const(bind)) = sargs.get(1)
-                && let Const::Aggregate(fields) = &m.consts[*bind as usize].1
-                && let [lower, upper, space, rkind] = fields.as_slice()
-                && let Some((32, slot)) = m.int_k(V::Const(*lower))
-                && m.int_k(V::Const(*upper)) == Some((32, slot))
-                && m.int_k(V::Const(*space)) == Some((32, u64::from(ROOT_CBV_SPACE)))
-                && m.int_k(V::Const(*rkind)) == Some((8, 0))
-            {
-                if u8::try_from(slot) == Ok(SLOT_MEMORY) {
-                    return (false, false, true);
-                }
-                if allow_root_srv {
-                    return (false, true, false);
-                }
-            }
-            (false, false, false)
-        };
-
-        let mut promote: Vec<(u32, usize, u32)> = Vec::new();
-        for blk in &self.blocks {
-            for &id in &blk.body {
-                let Op::Call(f, args) = &self.insts[id as usize].op else {
-                    continue;
-                };
-                if raw_load_fn[*f as usize]
-                    && let [_, handle, addr, elem_off, mask_v, align_v] = args.as_slice()
-                    && matches!(
-                        elem_off,
-                        V::Const(c) if matches!(self.consts[*c as usize].1, Const::Undef)
-                    )
-                    && let Some((32, cur_align @ (4 | 8))) = self.int_k(*align_v)
-                    && let Some((8, mask_bits @ (3 | 15))) = self.int_k(*mask_v)
-                {
-                    let (is_heap_raw, is_root_srv, is_mem_table) =
-                        classify_raw_handle(self, *handle);
-                    if !is_heap_raw && !is_root_srv && !is_mem_table {
-                        continue;
-                    }
-                    let lzb = self.low_zero_bits(*addr);
-                    let target = if (is_heap_raw || is_root_srv) && mask_bits == 15 && lzb >= 4 {
-                        16
-                    } else if mask_bits == 3 && lzb >= 3 {
-                        8
-                    } else {
-                        0
-                    };
-                    if target > cur_align as u32 {
-                        promote.push((id, 5, target));
-                    }
-                } else if raw_store_fn[*f as usize]
-                    && let [_, handle, addr, elem_off, _, _, _, _, mask_v, align_v] =
-                        args.as_slice()
-                    && matches!(
-                        elem_off,
-                        V::Const(c) if matches!(self.consts[*c as usize].1, Const::Undef)
-                    )
-                    && let Some((32, cur_align @ (4 | 8))) = self.int_k(*align_v)
-                    && let Some((8, mask_bits @ (3 | 15))) = self.int_k(*mask_v)
-                {
-                    let (is_heap_raw, _, _) = classify_raw_handle(self, *handle);
-                    if !is_heap_raw {
-                        continue;
-                    }
-                    let lzb = self.low_zero_bits(*addr);
-                    let target = if mask_bits == 15 && lzb >= 4 {
-                        16
-                    } else if mask_bits == 3 && lzb >= 3 {
-                        8
-                    } else {
-                        0
-                    };
-                    if target > cur_align as u32 {
-                        promote.push((id, 9, target));
-                    }
-                }
-            }
-        }
-        if promote.is_empty() {
-            return false;
-        }
-        let k8 = self.i32(8);
-        let k16 = self.i32(16);
-        for (id, arg_idx, target) in promote {
-            if let Op::Call(_, ref mut args) = self.insts[id as usize].op {
-                args[arg_idx] = if target == 16 { k16 } else { k8 };
-            }
-        }
-        true
     }
 
     /// Peels `shifted()` wrapping guards (`UMax(off, off + shift)` or
@@ -23477,5 +23331,50 @@ mod pr3145_tests {
         }
         assert!(found_sink, "sink call must survive optimization");
         assert!(found_umin, "UMin(%prev, 4) call must survive optimization");
+    }
+
+    #[test]
+    fn heap_index_kinds_ignores_erased_and_unreachable_handles() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i1t = m.int(1);
+        let i32t = m.int(32);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let heap_ty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+        m.ptr(heap_ty);
+        let heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let entry = m.new_block();
+        let dead_blk = m.new_block();
+        let (k218, k1, k2) = (m.i32(218), m.i32(1), m.i32(2));
+        let (f_false, f_true) = (m.bool(false), m.bool(true));
+        let idx = m.bin(entry, Bin::Add, k1, k2);
+        let erased_idx = m.bin(entry, Bin::Add, k2, k2);
+        let _live_u = m.call(entry, heap, vec![k218, idx, f_false, f_false]);
+        let erased_nu = m.call(entry, heap, vec![k218, idx, f_false, f_true]);
+        let _dangling = m.call(entry, heap, vec![k218, erased_idx, f_false, f_true]);
+        m.terminate(entry, Term::Ret);
+        // Unreachable block with a non-uniform handle referencing live `idx`.
+        let _unreach_nu = m.call(dead_blk, heap, vec![k218, idx, f_false, f_true]);
+        m.terminate(dead_blk, Term::Ret);
+        // Erase `erased_nu` and `erased_idx` from `entry.body` (leaving them in `m.insts`).
+        let (V::Inst(idx_id), V::Inst(erased_idx_id), V::Inst(erased_nu_id)) =
+            (idx, erased_idx, erased_nu)
+        else {
+            panic!()
+        };
+        m.blocks[entry]
+            .body
+            .retain(|&id| id != erased_nu_id && id != erased_idx_id);
+        let kinds = m.heap_index_kinds();
+        assert_eq!(
+            kinds[idx_id as usize], 1,
+            "erased & unreachable non-uniform handles must not corrupt live uniform index"
+        );
+        assert_eq!(
+            kinds[erased_idx_id as usize], 0,
+            "erased index instruction must not receive a heap kind"
+        );
     }
 }
