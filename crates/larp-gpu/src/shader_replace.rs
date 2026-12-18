@@ -3023,6 +3023,11 @@ impl SerStateObject {
         &self.state_object
     }
 
+    /// Underlying RayGen SBT resource for command-list lifetime retention.
+    pub fn sbt_resource(&self) -> &windows::Win32::Graphics::Direct3D12::ID3D12Resource {
+        &self._sbt_buffer
+    }
+
     /// GPU virtual address of the 64-byte aligned 1-entry RayGen SBT.
     pub fn sbt_gpu_va(&self) -> u64 {
         self.sbt_gpu_va
