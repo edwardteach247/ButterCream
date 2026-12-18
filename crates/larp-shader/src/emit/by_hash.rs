@@ -554,9 +554,115 @@ pub(super) fn only_no_vignette(mut rules: impl Iterator<Item = &'static Code>) -
         if NO_VIGNETTE.iter().any(|entry| std::ptr::eq(entry, rule)))
 }
 
+/// The phone screen's program (`PS_DeferredTextured`, `909d7b7af414d9e0`): length and
+/// FNV-1a key of its GFX10 code (`44-lumegx-rdna1` `6548792`, GPL-3.0-or-later).
+const PHONE_LEN: usize = 7040;
+const PHONE_FNV: u64 = 0x9d88_3fda_e7bb_eed0;
+/// Distinct `rules_for` digest tag for `LARP_PHONE_SCREEN` (upstream `6548792` used `4`,
+/// which collides with [`Lowering`]'s tag).
+const PHONE_SCREEN_TAG: u64 = 49;
+
+fn parse_phone_screen(value: Option<&str>) -> u32 {
+    let Some(v) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 1;
+    };
+    if v.eq_ignore_ascii_case("0")
+        || v.eq_ignore_ascii_case("off")
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("no")
+    {
+        return 0;
+    }
+    match v.parse::<f32>().ok() {
+        Some(1.0) => 1,
+        Some(2.0) => 2,
+        Some(4.0) => 4,
+        _ => 0,
+    }
+}
+
+/// Phone-screen brightness factor (`LARP_PHONE_SCREEN`: `0`/`off`/`false`/`no` keeps the
+/// title's code; `1`, `2`, or `4`; default `1` on all GPUs including RT-capable hosts).
+/// Patches only material 24 of `909d7b7af414d9e0` (`44-lumegx-rdna1` `6548792`,
+/// GPL-3.0-or-later), leaving material 4 lamps untouched: divides by the `1x1` frame
+/// exposure (`t0+138`) only when `max3(R,G,B) < 2.0`, leaving already-scaled pixels
+/// untouched, and clamps `exposure == 0` via `v_min_f32` against `65408.0`.
+pub fn phone_screen() -> u32 {
+    static GAIN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *GAIN.get_or_init(|| parse_phone_screen(std::env::var("LARP_PHONE_SCREEN").ok().as_deref()))
+}
+
+const PHONE_S0: &[u32] = &[0x0A38_12F0, 0x7E48_0280];
+const PHONE_S1: &[u32] = &[0xF000_1108, 0x4002_2224, 0xBF80_0000];
+const PHONE_S2: &[u32] = &[0xD554_0023, 0x045A_2913, 0x1038_38FF, 0x3D84_2108];
+const PHONE_S3_1: &[u32] = &[0xBF8C_0070, 0xD5AA_0022, 0x0000_0122, 0x7C08_46F4, 0x0244_44F2, 0x0E44_4404];
+const PHONE_S3_2: &[u32] = &[0xBF8C_0070, 0xD5AA_0022, 0x0800_0122, 0x7C08_46F4, 0x0244_44F4, 0x0E44_4404];
+const PHONE_S3_4: &[u32] = &[0xBF8C_0070, 0xD5AA_0022, 0x1000_0122, 0x7C08_46F4, 0x0244_44F6, 0x0E44_4404];
+const PHONE_S4: &[u32] = &[0x0E26_2722, 0x1E26_26FF, 0x477F_8000];
+const PHONE_S5: &[u32] = &[0x0E28_2922, 0x1E28_28FF, 0x477F_8000];
+const PHONE_S6: &[u32] = &[0x0E2C_2D22, 0x1E2C_2CFF, 0x477F_8000];
+
+/// Replacement GFX10 words for material 24 of `909d7b7af414d9e0` for factor `k` (`1`, `2`,
+/// or `4`). Material 4 (lamps) keeps the title's code.
+fn phone_rules(k: u32) -> [(usize, &'static [u32]); 7] {
+    let s3 = match k {
+        4 => PHONE_S3_4,
+        2 => PHONE_S3_2,
+        _ => PHONE_S3_1,
+    };
+    [
+        // v_subrev_f32 v28, 0.5, v9; v_mov_b32 v36, 0 (was s_mov_b32 s5, 0x3d842108)
+        (0x1738, PHONE_S0),
+        // image_load v34, v36, s[8:15] dmask:1 (the exposure); s_nop (was v_fma v28, v9, s5, ..)
+        (0x1748, PHONE_S1),
+        // v_max3_f32 v35, v19, v20, v22; v_mul_f32 v28, 0x3d842108, v28
+        // (was s_waitcnt and the three products with s4)
+        (0x176c, PHONE_S2),
+        // s_waitcnt vmcnt(0) lgkmcnt(0); v_rcp_f32 v34, v34 omod; v_cmp_gt_f32 vcc, 2.0, v35;
+        // v_cndmask_b32 v34, k, v34, vcc; v_mul_legacy_f32 v34, s4, v34 (was the clamps to 65000)
+        (0x1780, s3),
+        // v *= v34; v_min_f32 v, 65408 (was v_med3_f32 v, 0, v, 65408)
+        (0x17ac, PHONE_S4),
+        (0x17b8, PHONE_S5),
+        (0x17c4, PHONE_S6),
+    ]
+}
+
+fn is_phone_key(len: usize, fnv: u64) -> bool {
+    len == PHONE_LEN && fnv == PHONE_FNV
+}
+
+fn is_phone(code: &[u8]) -> bool {
+    is_phone_key(code.len(), code_key(code))
+}
+
+fn feed_phone_screen(f: &mut Feed, phone_key: Option<(usize, u64)>, k: u32) -> bool {
+    let Some((len, fnv)) = phone_key else {
+        return false;
+    };
+    if k == 0 || !is_phone_key(len, fnv) {
+        return false;
+    }
+    f.u64(PHONE_SCREEN_TAG);
+    for (at, words) in phone_rules(k) {
+        f.usize(at);
+        f.list(words, |f, &w| f.u32(w));
+    }
+    true
+}
+
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
 /// this host.
 pub(crate) fn replace_code(code: &mut [u8]) {
+    let k = phone_screen();
+    if k != 0 && is_phone(code) {
+        for (at, words) in phone_rules(k) {
+            for (i, word) in words.iter().enumerate() {
+                code[at + 4 * i..at + 4 * i + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        return;
+    }
     let rules: Vec<&Code> = code_rules(code).collect();
     for change in program_changes(code) {
         for (i, word) in change.now.iter().enumerate() {
@@ -1051,6 +1157,15 @@ pub(super) fn current_lowering() -> Lowering {
 /// another form with it and stays as it was.
 pub(super) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
 
+/// Programs whose `v_mul_legacy_f32` / `v_mad_legacy_f32` must keep `0 * NaN/Inf = 0`
+/// even when `LARP_HOST_FLOAT` bit 3 is active (`57-larp-more-better` `af6892c`, W11D+-4a).
+const SOUND_LEGACY_MULS: &[u64] = include!("by_hash/sound_legacy_muls.rs");
+
+/// Whether `c` is in [`SOUND_LEGACY_MULS`].
+pub(super) fn sound_legacy_muls(c: &Container) -> bool {
+    SOUND_LEGACY_MULS.contains(&hash(c))
+}
+
 /// Programs of [`STRIPPED_GONE`] whose stripped forms also leave out the cautious half of the
 /// stall guard (`ir::loops_open`): the tiled shadow programs, which keep skips to it and fall
 /// to the approximate local-waves form with them (5 each in the first three). Their marks already end every loop
@@ -1141,32 +1256,49 @@ fn rules_for_host(container: &[u8]) -> [u8; 32] {
         return NO_RULES;
     };
     let h = hash(&c);
-    let mut f = Feed(blake3::Hasher::new());
-    let mut any = false;
+    let r = rules(&c);
     // [`CODE`], by the code of the program `translate` builds from
     // (`NativeProgram::patched_code`), on this host
     let program = super::translated_program(&c).ok();
-    for rule in program.iter().flat_map(|p| code_rules(&p.code)) {
-        let Code { len, fnv, from, to, words, every_host } = rule;
-        f.u64(1);
-        f.usize(*len);
-        f.u64(*fnv);
-        f.usize(*from);
-        f.usize(*to);
-        f.list(words, |f, &w| f.u32(w));
-        f.bool(*every_host);
-        any = true;
-    }
-    // [`RAYS`] (`LARP_GLASS_RAYS`, tag 18)
-    for Change { at, was, now } in program.iter().flat_map(|p| program_changes(&p.code)) {
-        f.u64(18);
-        f.usize(*at);
-        f.list(was, |f, &w| f.u32(w));
-        f.list(now, |f, &w| f.u32(w));
-        any = true;
+    let phone_key = program.as_ref().map(|p| (p.code.len(), code_key(&p.code)));
+    rules_for_with_phone(h, c.raw, r, program.as_ref(), phone_key, phone_screen())
+}
+
+fn rules_for_with_phone(
+    h: u64,
+    raw: &[u8],
+    r: Rules,
+    program: Option<&crate::NativeProgram>,
+    phone_key: Option<(usize, u64)>,
+    phone_k: u32,
+) -> [u8; 32] {
+    let mut f = Feed(blake3::Hasher::new());
+    let mut any = false;
+    // (tag 49) `LARP_PHONE_SCREEN` (`909d7b7af414d9e0` material 24 only)
+    let phone_patched = feed_phone_screen(&mut f, phone_key, phone_k);
+    any |= phone_patched;
+    if !phone_patched {
+        for rule in program.iter().flat_map(|p| code_rules(&p.code)) {
+            let Code { len, fnv, from, to, words, every_host } = rule;
+            f.u64(1);
+            f.usize(*len);
+            f.u64(*fnv);
+            f.usize(*from);
+            f.usize(*to);
+            f.list(words, |f, &w| f.u32(w));
+            f.bool(*every_host);
+            any = true;
+        }
+        // [`RAYS`] (`LARP_GLASS_RAYS`, tag 18)
+        for Change { at, was, now } in program.iter().flat_map(|p| program_changes(&p.code)) {
+            f.u64(18);
+            f.usize(*at);
+            f.list(was, |f, &w| f.u32(w));
+            f.list(now, |f, &w| f.u32(w));
+            any = true;
+        }
     }
     // [`TABLE`], by the code's key
-    let r = rules(&c);
     if r != Rules::default() {
         let Rules { swizzle_exec, unread } = r;
         f.u64(2);
@@ -1192,7 +1324,7 @@ fn rules_for_host(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     // the lowering lists
-    let l = lowering_for(h, c.raw);
+    let l = lowering_for(h, raw);
     if l != Lowering::default() {
         let Lowering {
             alike,
@@ -1268,7 +1400,8 @@ fn rules_for_host(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     // (tag 7)
-    any |= super::sites::feed(h, &mut f);
+    let sited = super::sites::feed(h, &mut f);
+    any |= sited;
     // (tag 9) AMD-only per-hash opt pass mask
     if let Some(mask) = opt_passes_of(h) {
         f.u64(9);
@@ -1276,7 +1409,7 @@ fn rules_for_host(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     // (tag 10) >4096px lighting tile-list bit-30 rewrite
-    if program.as_ref().is_some_and(|p| super::tiles::would_patch(&p.code)) {
+    if !phone_patched && program.as_ref().is_some_and(|p| super::tiles::would_patch(&p.code)) {
         f.u64(10);
         any = true;
     }
@@ -1347,30 +1480,50 @@ fn rules_for_host(container: &[u8]) -> [u8; 32] {
         }
         any = true;
     }
-    // (tag 47) Scoped source digests: changes to `emit/hdr_join.rs` / `emit/join.rs`
-    // only invalidate the HDR shaders they govern, and `mesh_fold` files only invalidate
-    // mesh shaders, never SDR or non-mesh shaders.
+    // (tag 47) Scoped source digests: changes to each scoped subsystem file invalidate only
+    // the shaders that can invoke it (LMB `af6892c` 11 gates + `pairs.rs` for W11D-6).
     {
-        let mut scoped_open = Vec::new();
-        if super::hdr_join::needs_layer_constants(h) || super::hdr_join::finite_composite(h) {
-            scoped_open.push("emit/hdr_join.rs");
-        }
-        if super::hdr_join::cache_tag(h) == Some(41) {
-            scoped_open.push("emit/join.rs");
-        }
-        if program
+        let all = program.is_none() || sited;
+        let ms = program.as_ref().is_none_or(|p| {
+            p.stage == crate::HwStage::Ms || matches!(p.io, crate::native::StageIo::Ms(_))
+        });
+        let cs64 = program
             .as_ref()
-            .is_none_or(|p| p.stage == crate::HwStage::Cs && p.wave64)
-        {
-            scoped_open.push("emit/exchanges.rs");
-        }
-        if program
-            .as_ref()
-            .is_none_or(|p| p.stage == crate::HwStage::Ms || matches!(p.io, crate::native::StageIo::Ms(_)))
-        {
-            scoped_open.push("emit/bitcode/mesh_fold.rs");
-            scoped_open.push("emit/bitcode/opt/mesh_fold_v2.rs");
-        }
+            .is_none_or(|p| matches!(p.io, crate::native::StageIo::Cs(_)) && p.wave64);
+        let wave32_cs64 =
+            cs64 && (super::lower::host_max_wave() == 0 || super::lower::host_uses_wave32());
+        let features = program.as_ref().map_or(crate::gfx10::Features::ALL, |p| {
+            crate::gfx10::scan_features(&p.code)
+        });
+        let needs_pairs = all
+            || (wave32_cs64
+                && (rule_of(h) == Some(Rule::LanePairs)
+                    || wave_whole_for(h) == Some(WaveWhole::LanePairs)
+                    || (program.is_some_and(super::one_console_wave)
+                        && (features.backward_branch || features.multi_returning_lds_atomics))));
+        let gates = [
+            (
+                "emit/hdr_join.rs",
+                all || super::hdr_join::needs_layer_constants(h)
+                    || super::hdr_join::finite_composite(h),
+            ),
+            ("emit/join.rs", all || super::hdr_join::cache_tag(h) == Some(41)),
+            ("emit/alike.rs", all || l.alike || wave32_cs64),
+            ("emit/bitcode/mesh_fold.rs", all || ms),
+            ("emit/bitcode/opt/mesh_fold_v2.rs", all || ms),
+            ("emit/bitcode/pairs.rs", needs_pairs),
+            ("emit/exchanges.rs", all || wave32_cs64),
+            ("emit/intersect.rs", all || features.bvh),
+            ("emit/lower/perm.rs", all || features.perm_or_movrel),
+            ("emit/own_bits.rs", all || cs64),
+            ("emit/rayquery.rs", all),
+            ("emit/sites.rs", all),
+        ];
+        let scoped_open: Vec<&str> = gates
+            .iter()
+            .filter(|&&(_, on)| on)
+            .map(|&(name, _)| name)
+            .collect();
         if !scoped_open.is_empty() {
             f.u64(47);
             f.list(&scoped_open, |f, name| {
@@ -1383,6 +1536,12 @@ fn rules_for_host(container: &[u8]) -> [u8; 32] {
             });
             any = true;
         }
+    }
+    // (tag 48) `SOUND_LEGACY_MULS` per-hash exclusion for `LARP_HOST_FLOAT` bit 3
+    // (tag 14 is already occupied by `LARP_WAVE_WHOLE=listed` above; W11D+-4a).
+    if SOUND_LEGACY_MULS.contains(&h) {
+        f.u64(48);
+        any = true;
     }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
@@ -1604,7 +1763,7 @@ mod loops_open_tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 13] = [
+        let tables: [(&str, Vec<u64>); 14] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -1617,6 +1776,7 @@ mod loops_open_tests {
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+            ("SOUND_LEGACY_MULS", SOUND_LEGACY_MULS.to_vec()),
             ("LOOPS_OPEN", LOOPS_OPEN.to_vec()),
         ];
         for (name, table) in tables {
@@ -1711,6 +1871,114 @@ mod w9d_phase3a_by_hash_tests {
                 assert!(holds(&code, changes), "{} {mode}", r.hash);
                 code[changes[0].at] ^= 1;
                 assert!(!holds(&code, changes), "{} {mode}", r.hash);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod phone_tests {
+    use super::*;
+
+    #[test]
+    fn phone_screen_parser_defaults_to_one_and_accepts_expected_values() {
+        assert_eq!(parse_phone_screen(None), 1);
+        assert_eq!(parse_phone_screen(Some("")), 1);
+        assert_eq!(parse_phone_screen(Some("   ")), 1);
+        for off in ["0", " 0 ", "0.0", "off", "OFF", "false", "False", "no", "NO"] {
+            assert_eq!(parse_phone_screen(Some(off)), 0, "{off:?}");
+        }
+        assert_eq!(parse_phone_screen(Some("1")), 1);
+        assert_eq!(parse_phone_screen(Some("1.0")), 1);
+        assert_eq!(parse_phone_screen(Some("2")), 2);
+        assert_eq!(parse_phone_screen(Some("2.0")), 2);
+        assert_eq!(parse_phone_screen(Some("4")), 4);
+        assert_eq!(parse_phone_screen(Some("4.0")), 4);
+        for bad in ["3", "-1", "8", "on", "abc"] {
+            assert_eq!(parse_phone_screen(Some(bad)), 0, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn phone_rules_decode_in_place() {
+        let want: [&[&str]; 7] = [
+            &["v_subrev_f32", "v_mov_b32"],
+            &["image_load", "s_nop"],
+            &["v_max3_f32", "v_mul_f32"],
+            &["s_waitcnt", "v_rcp_f32", "v_cmp_gt_f32", "v_cndmask_b32", "v_mul_legacy_f32"],
+            &["v_mul_legacy_f32", "v_min_f32"],
+            &["v_mul_legacy_f32", "v_min_f32"],
+            &["v_mul_legacy_f32", "v_min_f32"],
+        ];
+        let stock = [8, 12, 16, 24, 12, 12, 12];
+        for (k, omod_word, konst_word) in [
+            (1u32, 0x0000_0122u32, 0x0244_44F2u32),
+            (2, 0x0800_0122, 0x0244_44F4),
+            (4, 0x1000_0122, 0x0244_44F6),
+        ] {
+            let rules = phone_rules(k);
+            let mut prev_end = 0usize;
+            for (i, (at, words)) in rules.iter().enumerate() {
+                assert_eq!(at % 4, 0);
+                assert!(*at >= prev_end, "overlapping stretch at {at:#x}");
+                assert_eq!(words.len() * 4, stock[i], "stretch at {at:#x}");
+                prev_end = *at + stock[i];
+                assert!(prev_end <= PHONE_LEN, "stretch past end at {at:#x}");
+                let bytes: Vec<u8> = words
+                    .iter()
+                    .copied()
+                    .chain([0xBF81_0000])
+                    .flat_map(u32::to_le_bytes)
+                    .collect();
+                let decoded = crate::gfx10::decode(&bytes).unwrap();
+                let names: Vec<&str> = decoded[..decoded.len() - 1]
+                    .iter()
+                    .map(|inst| inst.name().unwrap())
+                    .collect();
+                assert_eq!(names, want[i], "stretch at {at:#x}");
+            }
+            // v_max3_f32 v35, v19, v20, v22
+            let s = rules[2].1[1];
+            assert_eq!([s & 0x1ff, (s >> 9) & 0x1ff, (s >> 18) & 0x1ff], [0x113, 0x114, 0x116]);
+            assert_eq!(rules[3].1[2], omod_word);
+            assert_eq!(rules[3].1[4], konst_word);
+        }
+        let mut unrelated = vec![0u8; PHONE_LEN];
+        replace_code(&mut unrelated);
+        assert!(unrelated.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn phone_rules_digest_is_unique_per_factor_and_scoped_to_phone_program() {
+        const PHONE_HASH: u64 = 0x909d_7b7a_f414_d9e0;
+        const OTHER_HASH: u64 = 0x1234_5678_9abc_def0;
+        let used_tags = [
+            1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 18, 21, 22, 23, 24, 41, 42, 43, 47, 48,
+        ];
+        assert!(!used_tags.contains(&PHONE_SCREEN_TAG), "tag {PHONE_SCREEN_TAG} already in use");
+
+        let d = [0u32, 1, 2, 4].map(|k| {
+            rules_for_with_phone(PHONE_HASH, &[], Rules::default(), None, Some((PHONE_LEN, PHONE_FNV)), k)
+        });
+        let unpatched = rules_for_with_phone(PHONE_HASH, &[], Rules::default(), None, None, 1);
+        assert_eq!(d[0], unpatched, "factor 0 must leave rules digest unpatched");
+        for i in 0..d.len() {
+            for j in (i + 1)..d.len() {
+                assert_ne!(d[i], d[j], "factors at indices {i} and {j} collided");
+            }
+        }
+        for key in [
+            None,
+            Some((PHONE_LEN, PHONE_FNV ^ 1)),
+            Some((PHONE_LEN - 4, PHONE_FNV)),
+        ] {
+            let base = rules_for_with_phone(OTHER_HASH, &[], Rules::default(), None, key, 0);
+            for k in [1u32, 2, 4] {
+                assert_eq!(
+                    rules_for_with_phone(OTHER_HASH, &[], Rules::default(), None, key, k),
+                    base,
+                    "unrelated key {key:?} changed for factor {k}"
+                );
             }
         }
     }

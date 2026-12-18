@@ -1679,10 +1679,109 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         every_host: true,
         words: &[0xBF85_0062], // s_cbranch_scc1 0x131d4 (s_endpgm)
     },
+    // Native `any_live` patches for the 4 shadow tile classifiers (`57-larp-more-better`,
+    // W11D-4d, active on the native `LARP_SHADER_REPLACE=0` path):
+    // `eae3498e6553afa8`, `67353810417f6c19`, `b8f3f7979d6bbc50`, `4e9b58cc637d9272`.
+    Code { len: 4864, fnv: 0x42c4_d6d2_d42c_eca5, every_host: true, from: 0x138, to: 0x13c,
+        words: &[0xBF80_0000],
+    },
+    Code { len: 4864, fnv: 0x42c4_d6d2_d42c_eca5, every_host: true, from: 0x278, to: 0x2b0,
+        words: &[
+            0xD76F_0002, 0x0406_0681, 0xD501_0001, 0x0002_0501,
+            0xBE80_25C1, 0x7D84_0080, 0xBEFE_046A, 0xBF88_0326,
+            0x7E04_02FF, 0x0000_0400, 0x4A06_0502, 0x4A08_0702,
+            0x7E0A_0280,
+        ],
+    },
+    Code { len: 4864, fnv: 0x42c4_d6d2_d42c_eca5, every_host: true, from: 0xf44, to: 0xf48,
+        words: &[0x7E08_02C0],
+    },
+    Code { len: 4864, fnv: 0x42c4_d6d2_d42c_eca5, every_host: true, from: 0xf74, to: 0xf98,
+        words: &[
+            0x8F04_8505, 0xBE80_1000, 0xD747_0002, 0x0208_0900,
+            0x7E06_0200, 0xD834_0000, 0x0000_0302, 0xD834_0C00,
+            0x0000_0404,
+        ],
+    },
+    Code { len: 4864, fnv: 0x42c4_d6d2_d42c_eca5, every_host: true, from: 0xfb0, to: 0xfbc,
+        words: &[0xBE80_047E, 0xBEFE_046A, 0xBF88_00A1],
+    },
+    Code { len: 4864, fnv: 0x42c4_d6d2_d42c_eca5, every_host: true, from: 0x102c, to: 0x1044,
+        words: &[
+            0xD8D8_0BE0, 0x0000_0001, 0xBF8C_C07F, 0x7DAA_0080,
+            0xBF88_0080, 0xB004_0C80,
+        ],
+    },
+    Code { len: 4800, fnv: 0xf674_d57a_15df_1e2c, every_host: true, from: 0x138, to: 0x13c,
+        words: &[0xBF80_0000],
+    },
+    Code { len: 4800, fnv: 0xf674_d57a_15df_1e2c, every_host: true, from: 0x268, to: 0x2a0,
+        words: &[
+            0xD76F_0002, 0x0406_0681, 0xD501_0001, 0x0002_0501,
+            0xBE80_25C1, 0x7D84_0080, 0xBEFE_046A, 0xBF88_0326,
+            0x7E04_02FF, 0x0000_0400, 0x4A06_0502, 0x4A08_0702,
+            0x7E0A_0280,
+        ],
+    },
+    Code { len: 4800, fnv: 0xf674_d57a_15df_1e2c, every_host: true, from: 0xf34, to: 0xf38,
+        words: &[0x7E08_02C0],
+    },
+    Code { len: 4800, fnv: 0xf674_d57a_15df_1e2c, every_host: true, from: 0xf64, to: 0xf88,
+        words: &[
+            0x8F04_8505, 0xBE80_1000, 0xD747_0002, 0x0208_0900,
+            0x7E06_0200, 0xD834_0000, 0x0000_0302, 0xD834_0C00,
+            0x0000_0404,
+        ],
+    },
+    Code { len: 4800, fnv: 0xf674_d57a_15df_1e2c, every_host: true, from: 0xfa0, to: 0xfac,
+        words: &[0xBE80_047E, 0xBEFE_046A, 0xBF88_00A1],
+    },
+    Code { len: 4800, fnv: 0xf674_d57a_15df_1e2c, every_host: true, from: 0x101c, to: 0x1034,
+        words: &[
+            0xD8D8_0BE0, 0x0000_0001, 0xBF8C_C07F, 0x7DAA_0080,
+            0xBF88_0080, 0xB004_0C80,
+        ],
+    },
+    Code { len: 4544, fnv: 0xd906_e19b_df67_973c, every_host: true, from: 0x134, to: 0x138,
+        words: &[0xBF80_0000],
+    },
+    Code { len: 4544, fnv: 0xd906_e19b_df67_973c, every_host: true, from: 0x274, to: 0x2ac,
+        words: &[
+            0xD76F_0006, 0x0412_0A81, 0xD501_0004, 0x0002_0D04,
+            0xBE80_25C1, 0x7D84_0080, 0xBEFE_046A, 0xBF88_0326,
+            0x7E0A_02FF, 0x0000_0400, 0x4A0C_0B05, 0x4A0E_0D05,
+            0x7E10_0280,
+        ],
+    },
+    Code { len: 4544, fnv: 0xd906_e19b_df67_973c, every_host: true, from: 0xfc0, to: 0xfd8,
+        words: &[
+            0xBE84_047E, 0xBEFE_046A, 0xBF88_0022, 0xF408_0008,
+            0xFA00_0040, 0xBE89_0380,
+        ],
+    },
+    Code { len: 4544, fnv: 0x4fdb_e2f0_c8d3_ea21, every_host: true, from: 0x134, to: 0x138,
+        words: &[0xBF80_0000],
+    },
+    Code { len: 4544, fnv: 0x4fdb_e2f0_c8d3_ea21, every_host: true, from: 0x264, to: 0x29c,
+        words: &[
+            0xD76F_0006, 0x0412_0A81, 0xD501_0004, 0x0002_0D04,
+            0xBE80_25C1, 0x7D84_0080, 0xBEFE_046A, 0xBF88_0326,
+            0x7E0A_02FF, 0x0000_0400, 0x4A0C_0B05, 0x4A0E_0D05,
+            0x7E10_0280,
+        ],
+    },
+    Code { len: 4544, fnv: 0x4fdb_e2f0_c8d3_ea21, every_host: true, from: 0xfb0, to: 0xfc8,
+        words: &[
+            0xBE84_047E, 0xBEFE_046A, 0xBF88_0022, 0xF408_0008,
+            0xFA00_0040, 0xBE8D_0380,
+        ],
+    },
     // Note: the `28-vodka-gtx10` `5c29a39` `L^1.5/512` emissive override for
     // `909d7b7af414d9e0` (`PS_DeferredTextured`, `fnv: 0x9d88_3fda_e7bb_eed0`) was
     // removed because on RTGI-capable GPUs it multiplied phone-screen emissive up to
     // ~2048x at high lux (`L=256`), blowing out player and NPC phones to solid white
-    // (GH #6). Only `909d7b7af414d9e0` is re-keyed via `by_hash::rules_for`.
+    // (GH #6). Replaced by `by_hash::phone_screen()` (`LARP_PHONE_SCREEN`, default `1`,
+    // `44-lumegx-rdna1` `6548792`, GPL-3.0-or-later), which patches only material 24
+    // when `max3(R,G,B) < 2.0` and re-keys only `909d7b7af414d9e0` via tag 49.
 ]
 }

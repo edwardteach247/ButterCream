@@ -30,10 +30,11 @@ use larp_shader::{HwStage, RootType};
 /// source text (which would unnecessarily invalidate the entire shader cache on
 /// unrelated edits to lookup logic or comments).
 const FORMAT_VERSION: u32 = 5;
-/// Converter version for [`CacheKey`] (version 1 did not distinguish wave32 hosts).
-const CACHE_VERSION: u32 = 2;
+/// Converter version for [`CacheKey`] (v1 lacked wave32 host separation; v3 covers
+/// the coordinated Wave 11D+11D+ translator changes and `LRPCHK1\0` async framing).
+const CACHE_VERSION: u32 = 3;
 /// Separate cache key version for `LARP_CACHE_KEY_RV` neutral entries (`Mangrove` `11d`).
-const VERSION_RV: u32 = 4;
+const VERSION_RV: u32 = 5;
 
 /// Root-view switches omitted from the `LARP_CACHE_KEY_RV` neutral key (`11d`).
 const RV_SWITCHES: [&str; 5] = [
@@ -120,6 +121,34 @@ static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 static DISK_PAUSED: AtomicBool = AtomicBool::new(false);
 static DISK_CHECK_COUNT: AtomicU64 = AtomicU64::new(0);
+static ANY_REPLACING: AtomicBool = AtomicBool::new(false);
+static REPLACING: OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+
+fn is_replacing(path: &Path) -> bool {
+    ANY_REPLACING.load(Ordering::Acquire)
+        && REPLACING
+            .get()
+            .is_some_and(|set| set.lock().unwrap_or_else(|e| e.into_inner()).contains(path))
+}
+
+fn clear_unusable_disk_entry(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    if std::fs::remove_file(path).is_ok() || !path.exists() {
+        return;
+    }
+    ANY_REPLACING.store(true, Ordering::Release);
+    REPLACING
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(path.to_path_buf());
+}
+
+fn verified_disk_path(path: PathBuf) -> Option<PathBuf> {
+    (path.is_file() && !is_replacing(&path)).then_some(path)
+}
 
 const CERT_FILE: &str = "translations.viccert";
 const QUAD_MASK_ID: &str = "shader-quad-mask.dxil";
@@ -245,6 +274,15 @@ pub(crate) fn dir() -> Option<PathBuf> {
     CACHE_DIR.get().cloned()
 }
 
+/// Drains pending asynchronous shader-cache writes (bounded 2 s wait) for
+/// process shutdown (`W11C-8b`).
+#[allow(dead_code)]
+pub(crate) fn flush() {
+    if let Some(cache) = CACHE.get() {
+        cache.flush();
+    }
+}
+
 /// Shaders found in the cache and translated since the start.
 pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
@@ -302,7 +340,15 @@ fn host_profile_hash(omit_rv_switches: bool) -> [u8; 32] {
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
     hash.update(&[u8::from(larp_shader::emit::host_amd())]);
     hash.update(&[u8::from(larp_shader::emit::host_rdna2())]);
+    if larp_shader::emit::host_amd() || larp_shader::emit::amd::on() {
+        hash.update(b"amd_policy=");
+        hash.update(&[larp_shader::emit::amd::host() as u8]);
+        hash.update(larp_shader::emit::amd::source().as_bytes());
+    }
     hash.update(&[u8::from(larp_shader::emit::host_native_16bit())]);
+    if larp_shader::emit::native_f16() {
+        hash.update(b"native_f16");
+    }
     hash.update(&[u8::from(larp_shader::emit::dxc_opt_active())]);
     if larp_shader::emit::dxc_opt_active()
         && let Some(fp) = larp_shader::emit::dxc_opt_fingerprint()
@@ -348,6 +394,9 @@ fn host_profile_hash(omit_rv_switches: bool) -> [u8; 32] {
         u8::from(larp_shader::emit::host_ultra_gi_reflections()),
     ]);
     for name in larp_shader::SWITCHES {
+        if *name == "LARP_HOST_NATIVE16" {
+            continue;
+        }
         if omit_rv_switches && RV_SWITCHES.contains(name) {
             continue;
         }
@@ -450,7 +499,7 @@ fn rekey_from_cert(
     diagnostics: bool,
     rules: &[u8; 32],
     container: &[u8],
-) -> Option<Vec<u8>> {
+) -> Option<(HostShader, Vec<u8>)> {
     if *build != armed.new_build {
         return None;
     }
@@ -469,33 +518,50 @@ fn rekey_from_cert(
         &[&armed.old_build[..], &flags[..], &entry.rules_old[..], container],
     );
     let old_path = cache.path_for(&old_key);
-    let bytes = std::fs::read(&old_path).ok()?;
-    if entry.certifies(&bytes) && decode(&bytes).is_some() {
+    let bytes = cache.read_verified(&old_path)?;
+    if entry.certifies(&bytes)
+        && let Some(shader) = decode(&bytes)
+    {
         CERT_REKEYS.fetch_add(1, Ordering::Relaxed);
-        Some(bytes)
+        Some((shader, bytes))
     } else {
         None
     }
 }
 
-/// Direct shed-DXIL reload from an on-disk `VSH1` shader cache entry (`12-funk-larp e0e770e3`,
-/// `W9C-7`): validates `VSH1` magic and reads ONLY the raw DXIL slice at [`DXIL_OFFSET`]
-/// without decoding `HostShader` metadata.
-pub(crate) fn reload_dxil_at(path: &Path) -> Option<Vec<u8>> {
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut header = [0u8; DXIL_OFFSET as usize];
-    file.read_exact(&mut header).ok()?;
-    if &header[0..4] != MAGIC {
+fn dxil_slice_from_entry(bytes: &[u8]) -> Option<Vec<u8>> {
+    let off = DXIL_OFFSET as usize;
+    if bytes.len() < off || &bytes[0..4] != MAGIC {
         return None;
     }
-    let len = u32::from_le_bytes(header[8..12].try_into().ok()?) as usize;
+    let len = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
     if len == 0 || len > (64 << 20) {
         return None;
     }
-    let mut dxil = vec![0u8; len];
-    file.seek(SeekFrom::Start(DXIL_OFFSET)).ok()?;
-    file.read_exact(&mut dxil).ok()?;
-    Some(dxil)
+    Some(bytes.get(off..off.checked_add(len)?)?.to_vec())
+}
+
+/// Direct shed-DXIL reload from an on-disk `VSH1` shader cache entry (`12-funk-larp e0e770e3`,
+/// `W9C-7`): validates `VSH1` magic and reads ONLY the raw DXIL slice at [`DXIL_OFFSET`]
+/// without decoding `HostShader` metadata (safely ignoring any trailing `LRPCHK1\0` frame),
+/// falling back to [`Cache::read_verified`] if the entry is still pending or unreadable.
+pub(crate) fn reload_dxil_at(path: &Path) -> Option<Vec<u8>> {
+    if !is_replacing(path)
+        && let Ok(mut file) = std::fs::File::open(path)
+    {
+        let mut header = [0u8; DXIL_OFFSET as usize];
+        if file.read_exact(&mut header).is_ok() && &header[0..4] == MAGIC {
+            let len = u32::from_le_bytes(header[8..12].try_into().ok()?) as usize;
+            if len > 0 && len <= (64 << 20) {
+                let mut dxil = vec![0u8; len];
+                if file.seek(SeekFrom::Start(DXIL_OFFSET)).is_ok() && file.read_exact(&mut dxil).is_ok() {
+                    return Some(dxil);
+                }
+            }
+        }
+    }
+    let bytes = CACHE.get()?.read_verified(path)?;
+    dxil_slice_from_entry(&bytes)
 }
 
 #[allow(dead_code)]
@@ -740,22 +806,34 @@ pub(crate) fn host_shader_with_stores_cached(
     let flags = [u8::from(wave32), u8::from(diagnostics)];
     let key = CacheKey::from_parts(id, CACHE_VERSION, &[&build()[..], &flags[..], &rules[..], container]);
     let path = cache.path_for(&key);
-    if path.is_file() {
-        if let Some((shader, Some(stores))) = std::fs::read(&path).ok().and_then(|b| decode_with_stores(&b)) {
-            HITS.fetch_add(1, Ordering::Relaxed);
-            return Ok((shader, Some(stores), Some(path)));
-        }
-        let _ = std::fs::remove_file(&path);
-    }
-    let (shader, stores) = translate(container)?;
-    let encoded = encode_with_stores(&shader, Some(&stores));
-    let stored = if disk_space_allows_write() {
-        cache.store_at(&path, &encoded).ok().map(|()| path.clone())
-    } else {
-        None
+    let decode_required = |b: &[u8]| {
+        let (shader, stores) = decode_with_stores(b)?;
+        Some((shader, stores?))
     };
-    MISSES.fetch_add(1, Ordering::Relaxed);
-    Ok((shader, Some(stores), stored))
+    if !disk_space_allows_write() {
+        if let Some((shader, stores)) = cache.read_verified(&path).and_then(|b| decode_required(&b)) {
+            HITS.fetch_add(1, Ordering::Relaxed);
+            return Ok((shader, Some(stores), verified_disk_path(path)));
+        }
+        let (shader, stores) = translate(container)?;
+        MISSES.fetch_add(1, Ordering::Relaxed);
+        return Ok((shader, Some(stores), None));
+    }
+    let ((shader, stores), hit) = cache
+        .get_or_insert_with(&key, decode_required, || {
+            clear_unusable_disk_entry(&path);
+            let (shader, stores) = translate(container).map_err(anyhow::Error::msg)?;
+            let encoded = encode_with_stores(&shader, Some(&stores));
+            Ok(((shader, stores), encoded))
+        })
+        .map_err(|e| e.to_string())?;
+    if hit {
+        HITS.fetch_add(1, Ordering::Relaxed);
+        Ok((shader, Some(stores), verified_disk_path(path)))
+    } else {
+        MISSES.fetch_add(1, Ordering::Relaxed);
+        Ok((shader, Some(stores), None))
+    }
 }
 
 /// Mesh-linked pixel consumer variant (`37-legend fc9bb4c`, `W8D-5`): strips unused
@@ -848,8 +926,8 @@ fn translation(
             &[&rv_neutral_build()[..], &flags[..], &rules[..], container],
         );
         let neutral_path = cache.path_for(&neutral_key);
-        if neutral_path.is_file()
-            && let Some(bytes) = std::fs::read(&neutral_path).ok().filter(|b| !b.is_empty())
+        let neutral_existed = neutral_path.is_file();
+        if let Some(bytes) = cache.read_verified(&neutral_path).filter(|b| !b.is_empty())
             && let Some(shader) = decode(&bytes)
         {
             HITS.fetch_add(1, Ordering::Relaxed);
@@ -866,7 +944,7 @@ fn translation(
                     return Ok((fresh, None));
                 }
             }
-            return Ok((shader, Some(neutral_path)));
+            return Ok((shader, verified_disk_path(neutral_path)));
         }
         let state = std::sync::atomic::AtomicU8::new(0);
         let (shader, path) = cached(
@@ -888,10 +966,12 @@ fn translation(
         match state.load(Ordering::Relaxed) {
             1 => {
                 if disk_space_allows_write() {
-                    let encoded = encode(&shader);
-                    if cache.store_at(&neutral_path, &encoded).is_ok() {
-                        RV_KEPT.fetch_add(1, Ordering::Relaxed);
+                    if neutral_existed {
+                        clear_unusable_disk_entry(&neutral_path);
                     }
+                    let encoded = encode(&shader);
+                    cache.store_at_async(&neutral_path, encoded, neutral_existed);
+                    RV_KEPT.fetch_add(1, Ordering::Relaxed);
                 }
             }
             2 => {
@@ -935,56 +1015,66 @@ fn cached_with_cert(
     cert: impl FnOnce() -> Option<&'static Armed>,
 ) -> Result<(HostShader, Option<PathBuf>), String> {
     let flags = [u8::from(wave32), u8::from(diagnostics)];
-    let path = {
+    let (key, path) = {
         let _zone = larp_tracy::zone!("shader cache: look up");
         let key = CacheKey::from_parts(id, CACHE_VERSION, &[&build[..], &flags[..], &rules[..], container]);
-        cache.path_for(&key)
+        let path = cache.path_for(&key);
+        (key, path)
     };
-    if path.is_file() {
+    if !disk_space_allows_write() {
         let read = {
             let _zone = larp_tracy::zone!("shader cache: read");
-            std::fs::read(&path).ok().and_then(|b| decode(&b))
+            cache.read_verified(&path).and_then(|b| decode(&b))
         };
         if let Some(shader) = read {
             HITS.fetch_add(1, Ordering::Relaxed);
             tracing::trace!(path = %path.display(), "shader cache: from the cache");
-            return Ok((shader, Some(path)));
+            return Ok((shader, verified_disk_path(path)));
         }
-        tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
-        let _ = std::fs::remove_file(&path);
+        if let Some(armed) = cert()
+            && let Some((shader, _)) = rekey_from_cert(cache, armed, id, build, wave32, diagnostics, rules, container)
+        {
+            HITS.fetch_add(1, Ordering::Relaxed);
+            tracing::trace!(path = %path.display(), "shader cache: certified hit via VICCERT1");
+            return Ok((shader, None));
+        }
+        let shader = translate(container)?;
+        MISSES.fetch_add(1, Ordering::Relaxed);
+        tracing::trace!(path = %path.display(), "shader cache: translated (writes paused)");
+        return Ok((shader, None));
     }
-    if let Some(armed) = cert()
-        && let Some(certified) = rekey_from_cert(cache, armed, id, build, wave32, diagnostics, rules, container)
-        && let Some(shader) = decode(&certified)
-    {
-        let stored = if disk_space_allows_write() {
-            cache.store_at(&path, &certified).ok().map(|()| path.clone())
-        } else {
-            None
-        };
+    let mut rekeyed = false;
+    let (shader, hit) = cache
+        .get_or_insert_with(&key, decode, || {
+            clear_unusable_disk_entry(&path);
+            if let Some(armed) = cert()
+                && let Some((shader, certified)) =
+                    rekey_from_cert(cache, armed, id, build, wave32, diagnostics, rules, container)
+            {
+                rekeyed = true;
+                return Ok((shader, certified));
+            }
+            let shader = translate(container).map_err(anyhow::Error::msg)?;
+            let encoded = {
+                let _zone = larp_tracy::zone!("shader cache: encode");
+                encode(&shader)
+            };
+            Ok((shader, encoded))
+        })
+        .map_err(|e| e.to_string())?;
+    if hit {
+        HITS.fetch_add(1, Ordering::Relaxed);
+        tracing::trace!(path = %path.display(), "shader cache: from the cache");
+        Ok((shader, verified_disk_path(path)))
+    } else if rekeyed {
         HITS.fetch_add(1, Ordering::Relaxed);
         tracing::trace!(path = %path.display(), "shader cache: certified hit via VICCERT1");
-        return Ok((shader, stored));
-    }
-    let shader = translate(container)?;
-    let encoded = {
-        let _zone = larp_tracy::zone!("shader cache: encode");
-        encode(&shader)
-    };
-    let stored = if disk_space_allows_write() {
-        match cache.store_at(&path, &encoded) {
-            Ok(()) => Some(path.clone()),
-            Err(e) => {
-                tracing::debug!(path = %path.display(), error = %e, "shader cache: write skipped");
-                None
-            }
-        }
+        Ok((shader, None))
     } else {
-        None
-    };
-    MISSES.fetch_add(1, Ordering::Relaxed);
-    tracing::trace!(path = %path.display(), "shader cache: translated and cached");
-    Ok((shader, stored))
+        MISSES.fetch_add(1, Ordering::Relaxed);
+        tracing::trace!(path = %path.display(), "shader cache: translated and queued for cache");
+        Ok((shader, None))
+    }
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -1327,6 +1417,28 @@ fn store_provenance_trailer_and_direct_dxil_reload_roundtrip() {
     let p = dir.join("entry.bin");
     std::fs::write(&p, &enc).unwrap();
     assert_eq!(reload_dxil_at(&p).as_deref(), Some(payload.as_slice()));
+
+    // Verify async framed write (`LRPCHK1\0` trailer) preserves `decode_with_stores`,
+    // `reload_dxil_at`, and rejects tampered framed payloads.
+    let cache = Cache::open(&dir).unwrap();
+    let key = CacheKey::from_parts("shader-stores.dxil", CACHE_VERSION, &[b"framed-test"]);
+    let framed_path = cache.path_for(&key);
+    cache.store_at_async(&framed_path, enc.clone(), true);
+    cache.wait_for_writes_for_test();
+    assert!(framed_path.is_file());
+    let disk_bytes = std::fs::read(&framed_path).unwrap();
+    assert!(disk_bytes.ends_with(b"LRPCHK1\0"));
+    assert_eq!(reload_dxil_at(&framed_path).as_deref(), Some(payload.as_slice()));
+    let verified = cache.read_verified(&framed_path).expect("verified framed read");
+    assert_eq!(verified, enc, "read_verified strips LRPCHK1\\0 trailer verbatim");
+    let (dec_f, dec_sp_f) = decode_with_stores(&verified).expect("decode framed stores");
+    assert_eq!(dec_f, hs);
+    assert_eq!(dec_sp_f, dec_sp);
+    let mut bad = disk_bytes;
+    bad[DXIL_OFFSET as usize] ^= 0x5A;
+    std::fs::write(&framed_path, &bad).unwrap();
+    assert!(cache.read_verified(&framed_path).is_none());
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1405,18 +1517,35 @@ fn viccert1_rekeys_certified_entry_and_rejects_tampered_payload() {
     )
     .unwrap();
     assert_eq!(served, hs);
-    assert!(path.is_some());
-
-    // Tampered old payload must be rejected (falls back to translate).
-    let mut tampered = encoded.clone();
-    tampered[DXIL_OFFSET as usize] ^= 0xFF;
-    cache.store_at(&cache.path_for(&old_key), &tampered).unwrap();
+    assert!(path.is_none(), "freshly queued async rekey must not be marked DiskBacked yet");
+    cache.wait_for_writes_for_test();
     let new_key = CacheKey::from_parts(
         "shader.dxil",
         CACHE_VERSION,
         &[&new_build[..], &flags[..], &rules_new[..], container],
     );
-    let _ = std::fs::remove_file(cache.path_for(&new_key));
+    let new_path = cache.path_for(&new_key);
+    assert!(new_path.is_file());
+    let (served_disk, disk_path) = cached_with_cert(
+        &cache,
+        "shader.dxil",
+        &new_build,
+        true,
+        false,
+        &rules_new,
+        container,
+        |_| panic!("flushed rekeyed entry must hit disk"),
+        || Some(armed),
+    )
+    .unwrap();
+    assert_eq!(served_disk, hs);
+    assert_eq!(disk_path.as_deref(), Some(new_path.as_path()));
+
+    // Tampered old payload must be rejected (falls back to translate).
+    let mut tampered = encoded.clone();
+    tampered[DXIL_OFFSET as usize] ^= 0xFF;
+    cache.store_at(&cache.path_for(&old_key), &tampered).unwrap();
+    let _ = std::fs::remove_file(&new_path);
     let called = std::sync::atomic::AtomicBool::new(false);
     let (rebuilt, _) = cached_with_cert(
         &cache,
@@ -1435,6 +1564,7 @@ fn viccert1_rekeys_certified_entry_and_rejects_tampered_payload() {
     .unwrap();
     assert!(called.load(Ordering::Relaxed), "tampered certified entry must fall back to translation");
     assert_eq!(rebuilt, hs);
+    cache.wait_for_writes_for_test();
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1512,6 +1642,7 @@ fn page_boundary_shader_cache_replays_dispatch() {
         lookup(&cache, container, |bytes| emit::translate(bytes).map_err(|e| e.to_string()))
     });
     assert_eq!(counts(), (before.0, before.1 + 1), "cold dispatch must translate");
+    cache.wait_for_writes_for_test();
 
     let cache = Cache::open(&dir).expect("reopen populated shader cache");
     page_boundary::resident_boundary_load(&host, |container| {

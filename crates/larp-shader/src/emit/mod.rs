@@ -97,6 +97,7 @@
 //!   It binds nothing.
 
 mod alike;
+pub mod amd;
 mod bitcode;
 /// The wave-wide retry of SCC joined behind a per-lane skip, by thread-group size.
 #[cfg(test)]
@@ -110,6 +111,8 @@ mod counted;
 pub(crate) mod dxc_opt;
 mod exchanges;
 mod f16native;
+#[cfg(any(feature = "host", all(test, windows)))]
+pub mod fp16_probe;
 pub mod hdr_join;
 #[cfg(feature = "host")]
 pub mod host;
@@ -154,16 +157,25 @@ pub use dxc_opt::{
     stats as dxc_opt_stats,
 };
 pub use sampler::{CANONICAL_SAMPLERS, StaticSampler};
+
+/// A static sampler's filter as a comparison sampler: replaces the reduction bits
+/// (`0x180`) with comparison (`0x80`) instead of ORing (which turned min `0x100` into
+/// max `0x180`; `47-clancy-larp` `f5989a2`, after `framepace`, W11D-7b).
+pub fn comparison_filter(filter: u32) -> u32 {
+    (filter & !0x180) | 0x80
+}
 pub use lower::{
     direct_alone, direct_buffers, direct_buffers_srv, direct_cbv, direct_views,
     exchange_pair_enabled, f16_carry_free,
     flag_gates_lowered, global_gfx_rs_enabled, global_root_sig_enabled, hdr_clamp_on,
-    heap_nonuniform_programs, host_amd, host_amd_windows, host_float_bits, host_max_wave, host_native_16bit,
+    heap_nonuniform_programs, host_amd, host_amd_windows, host_float_bits, host_max_wave,
+    host_native_16bit, host_native16,
     host_native_amd, host_nvidia, host_rdna2, host_rt_tier, host_shader_model, host_supports_dxr12,
     host_supports_sm610, host_supports_work_graphs, host_ultra_gi_reflections, host_uses_wave32,
     host_work_graphs_tier, nan_guard_on, packed_t252_enabled, pingpong_exchange_enabled,
     ps_keep_waterfall_enabled, raw_store_i16_enabled, root_views, rv_free_begin, rv_free_end,
-    rv_note_lowered, set_host_amd, set_host_max_wave, set_host_native_16bit, set_host_nvidia,
+    rv_note_lowered, set_host_amd, set_host_max_wave, set_host_native_16bit, set_host_native16,
+    set_host_nvidia,
     set_host_rdna2, set_host_rt_tier, set_host_shader_model, set_host_ultra_gi_reflections,
     set_host_work_graphs_tier, set_ps_keep_waterfall_default, shader_specialize,
     target_shader_model,
@@ -567,6 +579,40 @@ const ALL_FP16_OPTS: u32 = OPT_NATIVE_F16 | OPT_F16_RNE | OPT_F16_OPS | OPT_F16_
 
 pub(crate) fn f16_native_opt() -> bool {
     host_native_16bit() && (shader_opt() & OPT_NATIVE_F16 != 0)
+}
+
+/// What `LARP_HOST_NATIVE16` asks for (`None` when unset or unrecognized;
+/// `02-larpcity` `0a7a86bd`, W11D-7f).
+pub fn native16_env_override() -> Option<bool> {
+    std::env::var("LARP_HOST_NATIVE16").ok().and_then(|v| {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => Some(true),
+            "0" | "off" | "false" | "no" => Some(false),
+            _ => None,
+        }
+    })
+}
+
+/// Resolves whether a host may use probe-verified native 16-bit lowering (`02-larpcity`
+/// `0a7a86bd`, W11D-7f): `checked` is `Some(passed)` after [`fp16_probe::check`] or `None`
+/// offline (where `LARP_HOST_NATIVE16=1` is required).
+pub fn resolve_host_native16(checked: Option<bool>, asked: Option<bool>) -> bool {
+    match (checked, asked) {
+        (_, Some(false)) => false,
+        (Some(passed), _) => passed,
+        (None, asked) => asked == Some(true),
+    }
+}
+
+/// Whether `LARP_SHADER_OPT` enables native 16-bit FP16 lowering (`OPT_NATIVE_F16`).
+pub fn native_f16_asked() -> bool {
+    shader_opt() & OPT_NATIVE_F16 != 0
+}
+
+/// Whether probe-verified native FP16 lowering is active (`02-larpcity` `0a7a86bd`, W11D-7f).
+/// Defaults conservatively to `false` until [`set_host_native16`] reports a passing probe.
+pub fn native_f16() -> bool {
+    native_f16_asked() && host_native16()
 }
 
 pub(crate) fn f16_rne_opt() -> bool {
@@ -1568,18 +1614,56 @@ pub(super) fn has_multi_returning_lds_counters(p: &ir::Program) -> bool {
     first_block.is_some_and(|b| block_in_loop(p, b))
 }
 
-fn pair_lds_counters(c: &Container, native: &NativeProgram, p: &ir::Program) -> bool {
-    host_uses_wave32()
-        && native.wave64
+/// Whether `native` is a compute shader whose thread group is a single 64-lane console wave.
+pub(super) fn one_console_wave(native: &NativeProgram) -> bool {
+    native.wave64
         && matches!(
             native.io,
             crate::native::StageIo::Cs(cs)
-                if cs.threads.iter().product::<u32>() == 64
-                    && cs.lds_bytes().max(by_hash::lds_bytes(&native.code).unwrap_or(0)) > 0
+                if cs.threads.iter().copied().fold(1u32, u32::saturating_mul) == 64
         )
-        && has_multi_returning_lds_counters(p)
-        && (by_hash::hash(c) == 0x369c_be90_6ea7_2764
-            || by_hash::rule(c).is_none())
+}
+
+thread_local! {
+    /// DXIL of each form lowered on this thread with multiple returning LDS counter atomics
+    /// across split 32-lane host waves (`02-larpcity` `38d35b8a`, W11D-6).
+    static SPLIT_LDS_ATOMIC_FORMS: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn pair_lds_counters(c: &Container, native: &NativeProgram, p: &ir::Program, io: &io::Io) -> bool {
+    let crate::native::StageIo::Cs(cs) = native.io else {
+        return false;
+    };
+    if !host_uses_wave32()
+        || !one_console_wave(native)
+        || cs.lds_bytes().max(by_hash::lds_bytes(&native.code).unwrap_or(0)) == 0
+        || (by_hash::hash(c) != 0x369c_be90_6ea7_2764 && by_hash::rule(c).is_some())
+    {
+        return false;
+    }
+    if lower::has_two_shared_returning_lds_atomics(p, &io.inputs, cs.threads) {
+        return true;
+    }
+    // Preserve coverage for other returning LDS atomics (CAS/xchg/append/consume) or any
+    // returning counter executed inside a loop, while exempting provably lane-private
+    // loop-free `ds_add_rtn_u32`/`ds_sub_rtn_u32` ops.
+    let mut has_other_or_loop = false;
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for inst in &blk.insts {
+            let name = inst.name();
+            if is_returning_lds_counter(name)
+                && (!matches!(name, "ds_add_rtn_u32" | "ds_sub_rtn_u32") || block_in_loop(p, b))
+            {
+                has_other_or_loop = true;
+                break;
+            }
+        }
+        if has_other_or_loop {
+            break;
+        }
+    }
+    has_other_or_loop && has_multi_returning_lds_counters(p)
 }
 
 /// Whether [`translate`] of `container` can differ between builds with and without the
@@ -1755,14 +1839,16 @@ fn kills_go_on_read() -> &'static (NoLiveQuads, Vec<String>) {
     ASKED.get_or_init(|| read_no_live_quads(std::env::var("LARP_KILLS_GO_ON").ok().as_deref()))
 }
 
-/// Pixel programs known to cause `0x887A0006` device removals on AMD Windows drivers
-/// (`amdxc64.dll`) unless killed lanes exit immediately (`without_live_quads`).
-const AMD_UNSAFE_KILLS_GO_ON: [u64; 5] = [
+/// Pixel programs known to cause `0x887A0006` device removals or tinted-glass
+/// rendering faults on AMD Windows drivers (`amdxc64.dll`) unless killed lanes exit
+/// immediately (`without_live_quads`). Must remain sorted for `binary_search`.
+const AMD_UNSAFE_KILLS_GO_ON: [u64; 6] = [
     0x35df_f737_5942_8365,
     0x43fc_2af1_f709_20f1,
     0x59b1_ba49_4f18_c894,
     0xb375_6505_5f2f_7d3b,
     0xc10e_7d95_d826_6d2a,
+    0xc5d4_ff74_b695_d1f2, // tinted glass (`01-vodka` `b487da3`, #1928 / RDNA #87, W11D-7e)
 ];
 
 fn kills_go_on_takes_on(asked: &NoLiveQuads, host: bool, rdna2: bool, hash: u64) -> bool {
@@ -1845,6 +1931,16 @@ pub fn live_quads_fell_back() -> Option<ShaderError> {
 /// those where every lane goes on (the kill sits where a quad's lanes may be apart).
 pub fn live_quads_lowered() -> [u32; 2] {
     lower::take_live_quads()
+}
+
+/// Host thread group of the last emission on this thread when `LARP_WIDEN_32_GROUPS=1` widened it.
+pub fn widened_group() -> Option<[u32; 3]> {
+    bitcode::opt::widened_group()
+}
+
+/// Cross-lane reads deduplicated during the last emission on this thread.
+pub fn lane_reads_deduped() -> u32 {
+    bitcode::opt::lane_reads_deduped()
 }
 
 /// The kills of `container`'s pixel program whose killed lanes go on with their quad
@@ -1965,23 +2061,31 @@ pub fn emit(
     f16native::begin();
     let gone = by_hash::gone_all() || by_hash::stripped_gone(c);
     let loops_open = by_hash::loops_open(c);
-    let r = ir::with_gone(gone, || {
-        ir::with_loops_open(loops_open, || {
-            let met = (native.stage == HwStage::Cs)
-                .then(|| met_at_entry_barrier(native, p, st))
-                .flatten();
-            let (p, st, io, res) = match &met {
-                Some((p, st, io, res)) => (p, st, io, res),
-                None => (p, st, io, res),
-            };
-            match emit_forms(c, native, p, st, io, res) {
-                // A descriptor only measured: once more with eight-dword loads taken for 2D
-                // images ([`lower::with_measured_descriptors`]).
-                Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
-                    lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
+    let sound_legacy = by_hash::sound_legacy_muls(c);
+    let r = lower::with_sound_legacy_muls(sound_legacy, || {
+        ir::with_gone(gone, || {
+            ir::with_loops_open(loops_open, || {
+                let met = (native.stage == HwStage::Cs)
+                    .then(|| met_at_entry_barrier(native, p, st))
+                    .flatten();
+                let (p, st, io, res) = match &met {
+                    Some((p, st, io, res)) => (p, st, io, res),
+                    None => (p, st, io, res),
+                };
+                match emit_forms(c, native, p, st, io, res) {
+                    // A descriptor only measured: once more with eight-dword loads taken for 2D
+                    // images ([`lower::with_measured_descriptors`]).
+                    Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
+                        lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
+                    }
+                    // A lane mask no ballot gives: error-path-only retry synthesizing its dwords
+                    // from the scalar bitwise op that wrote it (`56-mothercore` `21a110b`, W11D-7g).
+                    Err(ShaderError::Unsupported { what, .. }) if what == lower::MASK_ELSEWHERE => {
+                        lower::with_mask_numbers(|| emit_forms(c, native, p, st, io, res))
+                    }
+                    r => r,
                 }
-                r => r,
-            }
+            })
         })
     });
     if f16native::f16_native() != f16native::F16Native::Off
@@ -2126,6 +2230,61 @@ fn emit_forms(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    let atomic_mark = SPLIT_LDS_ATOMIC_FORMS.with_borrow(Vec::len);
+    let mut early_paired: Option<Result<(HostShader, Option<u32>), ShaderError>> = None;
+    let chosen = emit_forms_inner(c, native, p, st, io, res, &mut early_paired);
+    let kept_atomics = matches!(&chosen, Ok(shader)
+        if SPLIT_LDS_ATOMIC_FORMS.with_borrow(|forms| forms[atomic_mark..].contains(&shader.dxil)));
+    SPLIT_LDS_ATOMIC_FORMS.with_borrow_mut(|forms| forms.truncate(atomic_mark));
+    let one_wave = one_console_wave(native);
+    if !(kept_atomics && one_wave) {
+        return chosen;
+    }
+    let paired = early_paired.unwrap_or_else(|| {
+        let _rules = by_hash::enter(by_hash::rules(c));
+        let _hash = by_hash::enter_hash(by_hash::hash(c));
+        let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+        lane_pairs(c, native, p)
+    });
+    paired_or_fallback(chosen, Some(paired), host_uses_wave32())
+}
+
+/// Refuses an unsafe Wave32 split-LDS fallback when lane pairing fails for a one-wave
+/// shader with multiple shared returning LDS counter atomics (`02-larpcity` `38d35b8a`).
+/// Preserves [`lower::ONLY_DATA`] so [`emit`] retries once with measured descriptors.
+fn paired_or_fallback(
+    chosen: Result<HostShader, ShaderError>,
+    paired: Option<Result<(HostShader, Option<u32>), ShaderError>>,
+    host_wave32: bool,
+) -> Result<HostShader, ShaderError> {
+    if let Some(Err(ShaderError::Unsupported { offset, what })) = &paired
+        && *what == lower::ONLY_DATA
+    {
+        return Err(ShaderError::Unsupported {
+            offset: *offset,
+            what: *what,
+        });
+    }
+    match paired {
+        None if !host_wave32 => chosen,
+        Some(Ok((shader, wave))) if wave != Some(64) => Ok(shader),
+        Some(_) if !host_wave32 => chosen,
+        _ => Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "one-wave compute shader with multiple returning LDS counter atomics across split host waves; lane pairs refused",
+        }),
+    }
+}
+
+fn emit_forms_inner(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    early_paired: &mut Option<Result<(HostShader, Option<u32>), ShaderError>>,
+) -> Result<HostShader, ShaderError> {
     let known: Option<Known<'_>> = Some((st, io, res));
     // (what an earlier program's lowering on this thread left behind)
     reset_lowering();
@@ -2203,7 +2362,7 @@ fn emit_forms(
     // BEFORE `emit_program` on Wave32 hosts so shaders whose half-wave form compiles but
     // loops forever on inactive lanes or races across returning LDS counter atomics take
     // exact 2-lanes-per-thread pairing immediately.
-    if (by_hash::rule(c) == Some(by_hash::Rule::LanePairs) || pair_lds_counters(c, native, p))
+    if (by_hash::rule(c) == Some(by_hash::Rule::LanePairs) || pair_lds_counters(c, native, p, io))
         && native.stage == HwStage::Cs
         && native.wave64
         && host_uses_wave32()
@@ -2212,6 +2371,7 @@ fn emit_forms(
         if matches!(&paired, Ok((_, wave)) if *wave != Some(64)) {
             return paired.map(|(shader, _)| shader);
         }
+        *early_paired = Some(paired);
     }
     let original = emit_program(c, native, p, st, io, res);
     let original_needs = lower::take_needs();
@@ -3275,6 +3435,9 @@ fn emit_program(
     let mut l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || {
         lower::with_idle_raw_loads(by_hash::idle_raw_loads(c), || lower::lower(&parts))
     })?;
+    if l.split_lds_atomics {
+        SPLIT_LDS_ATOMIC_FORMS.with_borrow_mut(|forms| forms.push(l.dxil.clone()));
+    }
     f16native::attempt(&l.dxil, std::mem::take(&mut l.f16_sites));
     LAST_STORE_PROVENANCE.with(|s| *s.borrow_mut() = Some(l.store_provenance));
     let wave_size = l.wave_size;
@@ -3289,7 +3452,7 @@ fn emit_program(
             .map(|(n, &w)| {
                 let mut s = StaticSampler::from_words(w);
                 if l.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
+                    s.filter = comparison_filter(s.filter);
                 }
                 s
             })

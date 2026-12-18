@@ -472,68 +472,127 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Reads committed ray-query state only for traced lanes (`run`), and branches on
+    /// `COMMITTED_TRIANGLE_HIT` before reading triangle/instance getters (`entry -> test -> read -> join`).
+    /// Per DXR 1.1, only `CommittedStatus` (184) and `CommittedRayT` (200) are valid on a miss;
+    /// `CommittedTriangleFrontFace` (192), barycentrics (194), and instance/geometry/primitive
+    /// getters (207-210, 215) are UB on miss (`04-jaxe` `6a57cb3`).
+    fn committed_record(
+        &mut self,
+        entry: usize,
+        run: V,
+        rq: V,
+        needs_t: bool,
+        needs_front: bool,
+        needs_geometry: bool,
+        needs_bary: bool,
+        needs_fields: bool,
+    ) -> (usize, Vec<V>) {
+        let test = self.s.m.new_block();
+        let join = self.s.m.new_block();
+        self.s.m.terminate(entry, Term::CondBr(run, test, join));
+        let (i1, i32t, f32t) = (self.s.t.i1, self.s.t.i32, self.s.t.f32);
+        let status = self.s.op(test, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
+        // COMMITTED_TRIANGLE_HIT = 1
+        let one = self.s.m.i32(1);
+        let hit = self.s.m.cmp(test, pred::EQ, status, one);
+        let t = needs_t.then(|| self.s.op(test, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
+        let (fls, tru, zero, no_t) = (
+            self.s.m.bool(false),
+            self.s.m.bool(true),
+            self.s.m.i32(0),
+            self.s.m.f32(0),
+        );
+        let needs_hit_getters = needs_front || needs_geometry || needs_bary || needs_fields;
+        let (read, values): (Option<usize>, Vec<(V, V, V)>) = if needs_hit_getters {
+            let read = self.s.m.new_block();
+            self.s.m.terminate(test, Term::CondBr(hit, read, join));
+            let mut values = vec![(tru, fls, fls)];
+            if let Some(t) = t {
+                values.push((t, t, no_t));
+            }
+            if needs_front {
+                let front = self.s.op(read, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
+                values.push((front, fls, fls));
+            }
+            if needs_geometry {
+                let geometry = self.s.op(read, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
+                values.push((geometry, zero, zero));
+            }
+            if needs_bary {
+                values.extend(self.query_barycentrics(read, rq, true).map(|v| (v, no_t, no_t)));
+            }
+            if needs_fields {
+                values.extend(self.query_fields(read, rq, true).into_iter().map(|v| (v, zero, zero)));
+            }
+            self.s.m.terminate(read, Term::Br(join));
+            (Some(read), values)
+        } else {
+            self.s.m.terminate(test, Term::Br(join));
+            let mut values = vec![(hit, hit, fls)];
+            if let Some(t) = t {
+                values.push((t, t, no_t));
+            }
+            (None, values)
+        };
+        let mut out = Vec::with_capacity(values.len());
+        for (on_hit, on_miss, untraced) in values {
+            let phi = self.s.m.phi(join, self.s.m.type_of(on_hit));
+            let incoming = match read {
+                Some(read) => vec![(on_hit, read), (on_miss, test), (untraced, entry)],
+                None => vec![(on_miss, test), (untraced, entry)],
+            };
+            self.s.m.set_phi(phi, incoming);
+            out.push(phi);
+        }
+        (join, out)
+    }
+
     /// At X', under the guard: the outputs and the committed field registers from the
     /// committed hit, in lanes that traced; a miss elsewhere. Diagnostics builds count the
     /// hits and keep samples of them.
     fn ray_committed(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let (rq, traced, ray) = self.open_query(s)?;
-        let (i1, i32t, f32t) = (self.s.t.i1, self.s.t.i32, self.s.t.f32);
+        let i32t = self.s.t.i32;
         let guard = self.guard(b, i)?;
         let c = self.cur;
         let run = match guard {
             Some(g) => self.s.m.bin(c, Bin::And, g, traced),
             None => traced,
         };
-        let gate = self.begin_guarded(Some(run));
-        let d = self.cur;
-        let status = self.s.op(d, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
-        // (COMMITTED_TRIANGLE_HIT)
-        let one = self.s.m.i32(1);
-        let hit = self.s.m.cmp(d, pred::EQ, status, one);
         let counted = sites::counted();
         let needs_t = counted || site.outputs.iter().any(|o| o.1 == Meaning::CommittedTOrEntry);
         let needs_front = counted || site.outputs.iter().any(|o| o.1 == Meaning::HitKind);
         let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
         let commit_fields: Vec<Reg> = s.committed_fields().into_iter().collect();
-        let t = needs_t.then(|| self.s.op(d, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
-        let front = needs_front.then(|| self.s.op(d, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]));
-        let bary = needs_bary.then(|| self.query_barycentrics(d, rq, true));
-        let fields = if !counted && commit_fields.is_empty() {
-            Vec::new()
+        let needs_fields = counted || !commit_fields.is_empty();
+        let (j, out) = self.committed_record(c, run, rq, needs_t, needs_front, counted, needs_bary, needs_fields);
+        self.cur = j;
+        let (fls, zero, one) = (self.s.m.bool(false), self.s.m.i32(0), self.s.m.i32(1));
+        let mut cursor = 0usize;
+        let hit = out[cursor];
+        cursor += 1;
+        let t = needs_t.then(|| {
+            let v = self.as_int(out[cursor]);
+            cursor += 1;
+            v
+        });
+        let front = needs_front.then(|| {
+            let v = out[cursor];
+            cursor += 1;
+            v
+        });
+        let geometry = if counted {
+            let v = out[cursor];
+            cursor += 1;
+            v
         } else {
-            self.query_fields(d, rq, true)
+            zero
         };
-        // (for the diagnostics samples only: the geometry index itself)
-        let geometry = counted.then(|| self.s.op(d, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]));
-        let (fls, zero, no_t) = (self.s.m.bool(false), self.s.m.i32(0), self.s.m.f32(0));
-        let mut values = vec![(hit, fls)];
-        let t_idx = t.map(|v| {
-            let idx = values.len();
-            values.push((v, no_t));
-            idx
-        });
-        let front_idx = front.map(|v| {
-            let idx = values.len();
-            values.push((v, fls));
-            idx
-        });
-        let geom_idx = geometry.map(|v| {
-            let idx = values.len();
-            values.push((v, zero));
-            idx
-        });
-        let bary_start = values.len();
-        values.extend(bary.iter().flatten().map(|&v| (v, no_t)));
-        let fields_start = values.len();
-        values.extend(fields.iter().map(|&v| (v, zero)));
-        let out = self.end_guarded(gate, &values);
-        let j = self.cur;
-        let hit = out[0];
-        let t = t_idx.map(|idx| self.as_int(out[idx]));
-        let front = front_idx.map(|idx| out[idx]);
-        let geometry = geom_idx.map(|idx| out[idx]).unwrap_or(zero);
-        let bary: Vec<V> = out[bary_start..fields_start].iter().map(|&v| self.as_int(v)).collect();
-        let fields: Vec<V> = out[fields_start..].iter().map(|&v| self.s.m.select(j, hit, v, zero)).collect();
+        let bary_count = 2 * usize::from(needs_bary);
+        let bary: Vec<V> = out[cursor..cursor + bary_count].iter().map(|&v| self.as_int(v)).collect();
+        cursor += bary_count;
+        let fields: Vec<V> = out[cursor..].to_vec();
         let kind = front.map(|f| self.hit_kind(j, f));
         let (mut regs, mut vals) = (Vec::new(), Vec::new());
         for &(reg, meaning) in site.outputs {

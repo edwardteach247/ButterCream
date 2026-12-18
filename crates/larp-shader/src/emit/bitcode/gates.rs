@@ -13,7 +13,9 @@
 use std::collections::{HashMap, HashSet};
 
 use super::opt::Effect;
-use super::{Attr, Bin, Block, Inst, Module, Op, Term, Ty, TypeDef, V, for_each_operand, successors};
+use super::{
+    Attr, Bin, Block, Const, Inst, Module, Op, Term, Ty, TypeDef, V, for_each_operand, successors,
+};
 
 /// The most selects on one condition a gate takes.
 const MOST_SELECTS: usize = 16;
@@ -114,6 +116,17 @@ impl Module {
     /// non-pixel shaders (`MOST_GATES` max, modules `<= MOST_BLOCKS` blocks).
     /// Returns how many gates were inserted.
     pub(crate) fn skip_gates(&mut self) -> usize {
+        self.skip_gates_inner(false)
+    }
+
+    /// Pixel-stage variant (`LARP_PS_UNIFORM_SKIP=1`, default OFF): gates only on predicates
+    /// provably uniform across all lanes including helper lanes, branching directly without
+    /// `dx.op.waveAnyTrue` (`20-tequila` `960efe5`, W11D-9a).
+    pub(crate) fn skip_gates_pixel_uniform(&mut self) -> usize {
+        self.skip_gates_inner(true)
+    }
+
+    fn skip_gates_inner(&mut self, pixel_uniform_only: bool) -> usize {
         if self.blocks.is_empty() || self.blocks.len() > MOST_BLOCKS {
             return 0;
         }
@@ -128,12 +141,90 @@ impl Module {
             if self.blocks[block].term.is_none() {
                 continue;
             }
-            if let Some(gate) = self.heaviest_gate(block, &reads, &effects) {
-                self.split_gate(gate);
+            if let Some(gate) =
+                self.heaviest_gate(block, &reads, &effects, pixel_uniform_only)
+            {
+                self.split_gate(gate, !pixel_uniform_only);
                 made += 1;
             }
         }
         made
+    }
+
+    /// True if `v` is provably uniform across a pixel quad/wave including helper lanes:
+    /// non-undef constants, cbuffer loads, resource sizes, handles with uniform indices, and
+    /// pure lane-local math (`unary.f32` op `6..=29` only — never `wave*`, `quad*`, `undef`,
+    /// derivatives, or interpolated inputs).
+    fn helper_inclusive_uniform(&self, v: V, depth: u8) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        let next = depth - 1;
+        match v {
+            V::Const(c) => !matches!(self.consts.get(c as usize), Some((_, Const::Undef))),
+            V::Global(_) | V::Func(_) => true,
+            V::Inst(i) => match &self.insts[i as usize].op {
+                Op::Bin(_, a, b) | Op::Cmp(_, a, b) => {
+                    self.helper_inclusive_uniform(*a, next)
+                        && self.helper_inclusive_uniform(*b, next)
+                }
+                Op::Cast(_, a) => self.helper_inclusive_uniform(*a, next),
+                Op::Select(c, a, b) => [*c, *a, *b]
+                    .iter()
+                    .all(|&x| self.helper_inclusive_uniform(x, next)),
+                Op::Extract(agg, _) => self.helper_inclusive_uniform(*agg, next),
+                Op::Call(f, args) => {
+                    let func = &self.funcs[*f as usize];
+                    let short = func.name.strip_prefix("dx.op.").unwrap_or(&func.name);
+                    if short.starts_with("wave") || short.starts_with("quad") {
+                        return false;
+                    }
+                    if short == "unary.f32" {
+                        let op = args.first().and_then(|&v| self.int_value(v));
+                        return matches!(op, Some(6..=29))
+                            && args
+                                .get(1)
+                                .is_some_and(|&a| self.helper_inclusive_uniform(a, next));
+                    }
+                    if short.starts_with("cbufferLoadLegacy.") {
+                        return args.get(1).is_some_and(|&h| self.helper_inclusive_uniform(h, next))
+                            && args
+                                .get(2)
+                                .is_some_and(|&r| self.helper_inclusive_uniform(r, next));
+                    }
+                    if short == "createHandleFromBinding" {
+                        return args
+                            .get(2)
+                            .is_some_and(|&idx| self.helper_inclusive_uniform(idx, next));
+                    }
+                    if short == "createHandleFromHeap" {
+                        return args
+                            .get(1)
+                            .is_some_and(|&idx| self.helper_inclusive_uniform(idx, next));
+                    }
+                    if short == "annotateHandle" {
+                        return args
+                            .get(1)
+                            .is_some_and(|&h| self.helper_inclusive_uniform(h, next));
+                    }
+                    if short == "getDimensions" {
+                        return args
+                            .iter()
+                            .skip(1)
+                            .all(|&a| self.helper_inclusive_uniform(a, next));
+                    }
+                    if matches!(short, "binary.i32" | "binary.f32" | "tertiary.i32" | "tertiary.f32")
+                    {
+                        return args
+                            .iter()
+                            .skip(1)
+                            .all(|&a| self.helper_inclusive_uniform(a, next));
+                    }
+                    false
+                }
+                _ => false,
+            },
+        }
     }
 
     fn gate_use_counts(&self) -> Vec<u32> {
@@ -163,7 +254,13 @@ impl Module {
         )
     }
 
-    fn heaviest_gate(&self, block: usize, reads: &[u32], effects: &[Effect]) -> Option<Gate> {
+    fn heaviest_gate(
+        &self,
+        block: usize,
+        reads: &[u32],
+        effects: &[Effect],
+        pixel_uniform_only: bool,
+    ) -> Option<Gate> {
         let body = &self.blocks[block].body;
         let mut best: Option<Gate> = None;
         let mut start = 0usize;
@@ -183,7 +280,9 @@ impl Module {
             {
                 end += 1;
             }
-            if body[start..end].iter().all(|&at| self.gate_joinable(at)) {
+            if (!pixel_uniform_only || self.helper_inclusive_uniform(condition, 24))
+                && body[start..end].iter().all(|&at| self.gate_joinable(at))
+            {
                 for taken in [true, false] {
                     let Some((work, weight)) =
                         self.gate_work(block, (start, end), taken, reads, effects)
@@ -301,7 +400,7 @@ impl Module {
         V::Inst(at)
     }
 
-    fn split_gate(&mut self, gate: Gate) {
+    fn split_gate(&mut self, gate: Gate, use_wave_vote: bool) {
         let here = gate.block;
         let inside = self.blocks.len();
         self.blocks.push(Block::default());
@@ -337,14 +436,18 @@ impl Module {
             let truth = self.bool(true);
             self.bin(here, Bin::Xor, gate.condition, truth)
         };
-        let i1t = self.int(1);
-        let i32t = self.int(32);
-        let fty = self.func_ty(i1t, vec![i32t, i1t]);
-        self.ptr(fty);
-        let vote = self.function("dx.op.waveAnyTrue", fty, Some(Attr::NoUnwind), false);
-        let op113 = self.i32(113);
-        let any = self.call(here, vote, vec![op113, side]);
-        self.terminate(here, Term::CondBr(any, inside, after));
+        let branch_cond = if use_wave_vote {
+            let i1t = self.int(1);
+            let i32t = self.int(32);
+            let fty = self.func_ty(i1t, vec![i32t, i1t]);
+            self.ptr(fty);
+            let vote = self.function("dx.op.waveAnyTrue", fty, Some(Attr::NoUnwind), false);
+            let op113 = self.i32(113);
+            self.call(here, vote, vec![op113, side])
+        } else {
+            side
+        };
+        self.terminate(here, Term::CondBr(branch_cond, inside, after));
 
         for &at in &selects {
             let Inst { ty, op } = self.insts[at as usize].clone();
