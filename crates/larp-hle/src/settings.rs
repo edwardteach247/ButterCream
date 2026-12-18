@@ -728,10 +728,11 @@ fn max_setting_env(s: &Setting) -> Option<(String, f64)> {
 fn ours(target: Target, value: Option<f64>) {
     use larp_gpu::reflex::{self, Mode};
     match target {
-        Target::Reflex => reflex::set(match value {
-            Some(1.0) => Mode::On,
-            Some(2.0) => Mode::Boost,
-            _ => Mode::Off,
+        Target::Reflex => reflex::set_optional(match value {
+            Some(0.0) => Some(Mode::Off),
+            Some(1.0) => Some(Mode::On),
+            Some(2.0) => Some(Mode::Boost),
+            _ => None,
         }),
         Target::AntiLag2 => larp_gpu::antilag::set(value == Some(1.0)),
         Target::FrameGeneration => {
