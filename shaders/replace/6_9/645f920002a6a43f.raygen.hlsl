@@ -568,25 +568,28 @@ void comp_main()
                                 uint site1_geometry = 0u;
                                 uint site1_instance_index = 0u;
                                 uint site1_primitive = 0u;
-                                dx::HitObject site1_ho = dx::HitObject::MakeNop();
-                                if ((0.0f <= site1_tmax) && !any(isnan(site1_origin)) && !any(isnan(site1_direction)))
+                                uint site1_ser_hint = 0u;
+                                if (!isnan(site1_tmax) && (0.0f <= site1_tmax) && all(isfinite(site1_origin)) && all(isfinite(site1_direction)))
                                 {
-                                    RayDesc site1_ray = {site1_origin, 0.0f, site1_direction, site1_tmax};
-                                    site1_ho = larp_ser_trace(scene0, 17u, 192u, site1_ray);
+                                    RayDesc site1_ray = {site1_origin, 0.0f, site1_direction, min(site1_tmax, 3.402823466e+38f)};
+                                    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site1_q;
+                                    site1_q.TraceRayInline(scene0, 17u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 192u, site1_ray);
+                                    while (site1_q.Proceed())
+                                    {
+                                    }
+                                    site1_hit = site1_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                                    if (site1_hit)
+                                    {
+                                        site1_t = site1_q.CommittedRayT();
+                                        site1_front = site1_q.CommittedTriangleFrontFace();
+                                        site1_bary = site1_q.CommittedTriangleBarycentrics();
+                                        site1_geometry = site1_q.CommittedGeometryIndex();
+                                        site1_instance_index = site1_q.CommittedInstanceIndex();
+                                        site1_primitive = site1_q.CommittedPrimitiveIndex();
+                                        site1_ser_hint = 0x1000u | ((site1_instance_index & 0xFFu) << 4u) | (site1_geometry & 0xFu);
+                                    }
                                 }
-                                larp_ser_reorder_material(site1_ho);
-                                site1_hit = site1_ho.IsHit();
-                                if (site1_hit)
-                                {
-                                    BuiltInTriangleIntersectionAttributes site1_attr;
-                                    site1_ho.GetAttributes(site1_attr);
-                                    site1_t = site1_ho.GetRayTCurrent();
-                                    site1_front = site1_ho.GetHitKind() == HIT_KIND_TRIANGLE_FRONT_FACE;
-                                    site1_bary = site1_attr.barycentrics;
-                                    site1_geometry = site1_ho.GetGeometryIndex();
-                                    site1_instance_index = site1_ho.GetInstanceIndex();
-                                    site1_primitive = site1_ho.GetPrimitiveIndex();
-                                }
+                                dx::MaybeReorderThread(site1_ser_hint, 13u);
                                 // At X: v21 (triangle) and v22 (instance) 1 on a hit; v17 t, else its value at E; v18 the hit
                                 // kind, v19 and v20 the barycentrics, else 0 (their values at E); v37 (the cap) 0.
                                 uint _1140 = site1_hit ? 1u : 0u;

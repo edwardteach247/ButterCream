@@ -104,6 +104,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 pub(crate) mod buildq;
 mod cache;
+pub(crate) mod indirect_rays;
 mod megakernel;
 pub(crate) mod omm;
 mod scratch;
@@ -3408,17 +3409,71 @@ pub(crate) fn released(at: usize, len: usize) {
 /// Beside it, from the same look-up, the address of that top level's instance array
 /// ([`SLOT_INSTANCES`]): for the empty top level, or one with no instances, the pool's start
 /// (a top level with no instances has no hit, so it is not read).
-/// One-shot hold-back step (`W11A-10`, `47-clancy-larp 4498185`): latches `start` on the run's
-/// first non-zero trace frame and never re-arms after pause/map/loading gaps (which previously
-/// left temporal RT buffers stale as coloured grain). Returns `(held, started)`.
-fn rt_hold_step(start: &AtomicU64, now: u64, frames: u64) -> (bool, bool) {
-    let started = start.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed).is_ok();
-    (now.saturating_sub(start.load(Ordering::Relaxed)) < frames, started)
+/// Monotonic count of full BLAS builds + rehydrates across the run (never reset by
+/// periodic stat logging), used by [`rt_held_back`] (`W11A++-10`) to distinguish a
+/// real save reload (`>= 256` world builds across a `> 30`-frame gap) from a pause/map gap.
+static WORLD_BUILDS: AtomicU64 = AtomicU64::new(0);
+
+/// Frame-gap threshold (`> 30` frames without traces) before [`rt_hold_step`] checks
+/// for a save reload (`W11A++-10`, `60-vodka-rdna a2a79f0`, `VGLALALA`, GPL-3.0-or-later).
+const RT_HOLD_GAP_FRAMES: u64 = 30;
+/// Minimum new BLAS builds + rehydrates across a gap to re-arm the AMD RT hold-back.
+const RT_HOLD_REARM_BUILDS: u64 = 256;
+
+/// Lock-free same-frame fast path + serialized frame-transition state for [`rt_hold_step`].
+struct RtHoldState {
+    /// Highest frame whose transition has already been published (stored AFTER `start`).
+    fast_frame: AtomicU64,
+    start: AtomicU64,
+    /// `(last_frame, last_builds)` updated once per advancing trace frame.
+    gate: Mutex<(u64, u64)>,
 }
 
-/// Hold back the first N RT-tracing frames once at world entry (`30-port-gellhorn 08c5d70`,
-/// GPL-3.0-or-later; one-shot fix from `47-clancy-larp 4498185`): defaults to 60 frames on AMD
-/// (prevents world-entry `0x887A0006` hangs) and 0 on NVIDIA/Intel.
+impl RtHoldState {
+    const fn new() -> Self {
+        Self {
+            fast_frame: AtomicU64::new(0),
+            start: AtomicU64::new(0),
+            gate: Mutex::new((0, 0)),
+        }
+    }
+}
+
+/// Hold-back state step (`W11A-10` `47-clancy-larp 4498185` + `W11A++-10`
+/// `60-vodka-rdna a2a79f0`, `VGLALALA`, GPL-3.0-or-later): latches `start` on the run's
+/// first non-zero trace frame and re-arms strictly on a genuine save reload
+/// (`now > last + 30 && builds - last_builds >= 256`), never on pause/map/phone gaps
+/// (which previously left temporal RT buffers stale as coloured grain). Returns `(held, started)`.
+fn rt_hold_step(state: &RtHoldState, now: u64, builds: u64, frames: u64) -> (bool, bool) {
+    let seen = state.fast_frame.load(Ordering::Acquire);
+    if seen != 0 && now <= seen {
+        return (now.saturating_sub(state.start.load(Ordering::Acquire)) < frames, false);
+    }
+    let mut g = state.gate.lock().unwrap_or_else(|e| e.into_inner());
+    let (last, prev_builds) = *g;
+    if last != 0 && now <= last {
+        return (now.saturating_sub(state.start.load(Ordering::Acquire)) < frames, false);
+    }
+    let started = if last == 0 {
+        state.start.store(now, Ordering::Release);
+        true
+    } else if now > last.saturating_add(RT_HOLD_GAP_FRAMES)
+        && builds.saturating_sub(prev_builds) >= RT_HOLD_REARM_BUILDS
+    {
+        state.start.store(now, Ordering::Release);
+        true
+    } else {
+        false
+    };
+    *g = (now, builds);
+    state.fast_frame.store(now, Ordering::Release);
+    (now.saturating_sub(state.start.load(Ordering::Acquire)) < frames, started)
+}
+
+/// Hold back the first N RT-tracing frames at world entry and genuine save reloads
+/// (`30-port-gellhorn 08c5d70`, `47-clancy-larp 4498185`, `60-vodka-rdna a2a79f0`,
+/// GPL-3.0-or-later): defaults to 60 frames on AMD (prevents world-entry/reload
+/// `0x887A0006` hangs) and 0 on NVIDIA/Intel.
 fn rt_held_back() -> bool {
     static FRAMES: OnceLock<u64> = OnceLock::new();
     let frames = *FRAMES.get_or_init(|| {
@@ -3429,7 +3484,7 @@ fn rt_held_back() -> bool {
             tracing::info!(
                 frames = n,
                 amd,
-                "host ray tracing: holding back first {n} frames at world entry, once a run (LARP_RT_HOLD_FRAMES=0 traces them)"
+                "host ray tracing: holding back first {n} frames at world entry/reload (LARP_RT_HOLD_FRAMES=0 traces them)"
             );
         }
         n
@@ -3441,10 +3496,11 @@ fn rt_held_back() -> bool {
     if now == 0 {
         return false;
     }
-    static START: AtomicU64 = AtomicU64::new(0);
-    let (held, started) = rt_hold_step(&START, now, frames);
+    static STATE: RtHoldState = RtHoldState::new();
+    let builds = WORLD_BUILDS.load(Ordering::Relaxed);
+    let (held, started) = rt_hold_step(&STATE, now, builds, frames);
     if started {
-        tracing::info!(frame = now, frames, "host ray tracing: traces held for {frames} frames (world entered)");
+        tracing::info!(frame = now, frames, builds, "host ray tracing: traces held for {frames} frames (world entered / reload)");
     }
     held
 }
@@ -5079,17 +5135,31 @@ impl Job {
         self.decodes.iter().map(|d| decoded_indices(d.2)).sum::<u64>().max(256)
     }
 
+    /// Whether this build must run as a full build rather than `PERFORM_UPDATE`:
+    /// either explicitly forced (e.g. an empty-meshlet refit fallback) or backed by
+    /// quantized positions whose NaN sanitizer can flip active/degenerate triangles
+    /// between frames (`W12A-2`, `18-larpcity-neo 46b4dc1+9400f26`, `#170`, GPL-3.0-or-later).
+    #[inline]
+    fn forbids_update(&self) -> bool {
+        self.force_rebuild || !self.positions.is_empty()
+    }
+
     /// An earlier build at this destination supersedes the map snapshot for this reservation.
     fn reservation_with_prior(
         &self,
         prior: Option<&Job>,
         mapped: impl FnOnce() -> Option<BuildSource>,
     ) -> BuildPlan {
-        let current = if self.flags & 0x20 == 0 || self.force_rebuild {
+        let current = if self.flags & 0x20 == 0 || self.forbids_update() {
             None
         } else if let Some(prior) = prior {
             (!prior.refused).then_some(BuildSource {
-                layout: (prior.top, prior.flags & 0x1 != 0, prior.flags & !0x20, prior.geom_sig),
+                layout: (
+                    prior.top,
+                    structure_updatable(prior.flags, !prior.positions.is_empty()),
+                    prior.flags & !0x20,
+                    prior.geom_sig,
+                ),
                 bytes: prior.placed_bytes,
                 gpu: self.dest,
             })
@@ -5106,7 +5176,7 @@ impl Job {
     }
 
     fn plan(&self, current: Option<BuildSource>, gpu: u64) -> BuildPlan {
-        let current = if self.force_rebuild { None } else { current };
+        let current = if self.forbids_update() { None } else { current };
         plan_build(current, self.top, self.flags, self.geom_sig, gpu, self.info.ResultDataMaxSizeInBytes)
     }
 }
@@ -5312,7 +5382,7 @@ fn refit_route(
 ) -> (Refit, Option<Option<BlockRange>>) {
     if let Some(st) = standing {
         if st.refit_lease {
-            let in_place = !job.force_rebuild
+            let in_place = !job.forbids_update()
                 && st
                     .ready_source
                     .is_some_and(|src| src.can_update(job.top, job.flags, job.geom_sig, src.gpu));
@@ -6787,11 +6857,7 @@ fn record_copy(
     unsafe {
         if enhanced {
             let is_compute = l.alloc_kind() == crate::allocators::COMPUTE;
-            let shading = if is_compute {
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING
-            } else {
-                D3D12_BARRIER_SYNC_ALL_SHADING
-            };
+            let shading = rt_shading_sync(is_compute, true);
             let mut buf_barriers = [RawBufferBarrier::ZERO; 2];
             let mut n = 0usize;
             buf_barriers[n] = RawBufferBarrier::new(
@@ -8345,7 +8411,28 @@ struct Described {
 /// field is not 0, an index buffer where there is an index format, a vertex buffer where there
 /// are vertices) is `stand_in` here, the others 0.
 fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
-    describe_words(read::<[u32; 14]>(g).ok_or(Refusal::Unreadable)?, stand_in)
+    describe_with(read::<[u32; 14]>(g), || read::<u32>(g), stand_in)
+}
+
+#[inline]
+fn describe_with(
+    full: Option<[u32; 14]>,
+    read_type: impl FnOnce() -> Option<u32>,
+    stand_in: u64,
+) -> Result<Described, Refusal> {
+    match full {
+        Some(w) => describe_words(w, stand_in),
+        None => {
+            // Shorter procedural AABB records at page boundaries can fail the 56-byte
+            // triangle-descriptor read while still having a readable non-zero type dword
+            // (`W12A-18b`, `04-jaxe 519df9f`, `MrEikka`, GPL-3.0-or-later).
+            if read_type().is_some_and(|ty| ty != 0) {
+                Err(Refusal::Procedural)
+            } else {
+                Err(Refusal::Unreadable)
+            }
+        }
+    }
 }
 
 #[inline]
@@ -8708,8 +8795,18 @@ fn geometry(
     ),
     Refusal,
 > {
+    let words = match read::<[u32; 14]>(g) {
+        Some(w) => w,
+        None => {
+            return if read::<u32>(g).is_some_and(|ty| ty != 0) {
+                Err(Refusal::Procedural)
+            } else {
+                Err(Refusal::Unreadable)
+            };
+        }
+    };
     geometry_from_words(
-        read::<[u32; 14]>(g).ok_or(Refusal::Unreadable)?,
+        words,
         None,
         copies,
         shadow_cache,
@@ -8919,7 +9016,9 @@ fn geometry_from_words_core(
             Ok(g) => g,
             Err(r @ (Refusal::NoCopy | Refusal::Header)) if allow_empty_meshlet && index_format == 53 => {
                 match inspect_ib(ib) {
-                    crate::bvh::PackedIndices::Cleared | crate::bvh::PackedIndices::Unreadable => {
+                    crate::bvh::PackedIndices::Cleared
+                    | crate::bvh::PackedIndices::Unreadable
+                    | crate::bvh::PackedIndices::Invalid => {
                         copies.truncate(copies_mark, shadow_cache.as_deref_mut());
                         return Ok(make_empty_geometry_result(desc, stride, vertex_format, Refusal::Unreadable));
                     }
@@ -8968,14 +9067,15 @@ fn geometry_from_words_core(
         _ => {
             let len = match inspect_ib(ib) {
                 crate::bvh::PackedIndices::Bytes(len) => len,
-                crate::bvh::PackedIndices::Cleared | crate::bvh::PackedIndices::Unreadable => {
+                crate::bvh::PackedIndices::Cleared
+                | crate::bvh::PackedIndices::Unreadable
+                | crate::bvh::PackedIndices::Invalid => {
                     if allow_empty_meshlet {
                         copies.truncate(copies_mark, shadow_cache.as_deref_mut());
                         return Ok(make_empty_geometry_result(desc, stride, vertex_format, Refusal::Unreadable));
                     }
                     return Err(Refusal::Unreadable);
                 }
-                crate::bvh::PackedIndices::Invalid => return Err(Refusal::Unreadable),
             };
             let hit = match find_shadow(copies, shadow_cache.as_deref_mut(), ib, len) {
                 Ok(hit) => hit,
@@ -10871,7 +10971,7 @@ fn record_jobs(
                         || job.rehydrate
                         || job.decodes.is_empty()
                         || job.flags & 0x20 == 0
-                        || job.force_rebuild
+                        || job.forbids_update()
                     {
                         continue;
                     }
@@ -10900,7 +11000,7 @@ fn record_jobs(
                 && job.cached.is_none()
                 && !job.top
                 && !job.decodes.is_empty()
-                && (job.flags & 0x1 != 0)
+                && structure_updatable(job.flags, !job.positions.is_empty())
                 && let Some(cached) = CachedDecodes::take(&job.decodes, |g| decode_limit(job, g))
             {
                 for entry in cached.entries.as_slice() {
@@ -11398,11 +11498,7 @@ fn record_jobs(
             D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
         };
         if enhanced_io {
-            let pool_after_sync = if l.alloc_kind() == crate::allocators::COMPUTE {
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING
-            } else {
-                D3D12_BARRIER_SYNC_ALL_SHADING
-            };
+            let pool_after_sync = rt_shading_sync(l.alloc_kind() == crate::allocators::COMPUTE, true);
             let total = sc.written.len() + usize::from(had_instances) + usize::from(need_pool_barrier);
             let push_all = |push: &mut dyn FnMut(RawBufferBarrier)| {
                 if had_instances {
@@ -12125,7 +12221,7 @@ fn record_jobs(
                     block_range,
                     sparse_loc,
                     top: job.top,
-                    updatable: flags & 0x1 != 0,
+                    updatable: structure_updatable(flags, !job.positions.is_empty()),
                     build_flags: flags & !0x20,
                     geom_sig: job.geom_sig,
                     holds,
@@ -12225,6 +12321,10 @@ fn record_jobs(
             C[idx].fetch_add(n, Ordering::Relaxed);
         }
     }
+    let world_builds_delta = kind_counts[0].saturating_add(kind_counts[3]);
+    if world_builds_delta != 0 {
+        WORLD_BUILDS.fetch_add(world_builds_delta, Ordering::Relaxed);
+    }
     if in_place_pos != 0 {
         POS[X_IN_PLACE].fetch_add(in_place_pos, Ordering::Relaxed);
     }
@@ -12293,15 +12393,17 @@ fn record_jobs(
             if enhanced {
                 const SYNC: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
                     D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+                        | D3D12_BARRIER_SYNC_RAYTRACING.0
                         | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0,
                 );
-                // SAFETY: an open list; orders compute + earlier RT builds without stalling graphics.
+                // SAFETY: an open list; orders compute + SER DispatchRays + earlier RT builds without stalling graphics.
                 unsafe {
                     rt_global_barrier(
                         l,
                         [SYNC, SYNC],
                         [
                             D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
                                 | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
                             D3D12_BARRIER_ACCESS_SHADER_RESOURCE
                                 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
@@ -12316,13 +12418,16 @@ fn record_jobs(
         } else if !sc.writes.is_empty() && !compute && !settled {
             if enhanced {
                 // SAFETY: an open list; `_pool` lives for `ready` (`'static`) and orders prior
-                // compute writes to the position pool before `write_copies` without a legacy UAV barrier.
+                // compute / DispatchRays accesses to the position pool before `write_copies` without a legacy UAV barrier.
                 unsafe {
                     rt_buffer_barriers(
                         l,
                         &[RawBufferBarrier::new(
                             &ready.copies._pool,
-                            [D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
+                            [
+                                D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_RAYTRACING,
+                                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                            ],
                             [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS],
                         )],
                     );
@@ -12531,11 +12636,7 @@ fn record_jobs(
             let syncs = post_build_syncs(post_build_sync(), is_compute_list).map(|s| s.0 as u32);
             crate::barriers::rt_defer(l, &sc.ranges, top, syncs);
         } else if enhanced {
-            let shading = if is_compute_list || !post_build_sync() {
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING
-            } else {
-                D3D12_BARRIER_SYNC_ALL_SHADING
-            };
+            let shading = rt_shading_sync(is_compute_list, post_build_sync());
             let as_after = shading
                 | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
                 | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE;
@@ -12861,18 +12962,33 @@ fn post_build_sync() -> bool {
     })
 }
 
+/// Shading sync mask covering RTAS / positions-pool readers on the current list type.
+///
+/// On direct lists with full shading enabled, `D3D12_BARRIER_SYNC_ALL_SHADING` already
+/// covers vertex, pixel, compute, and raytracing (`DispatchRays`). On compute command
+/// lists (where `ALL_SHADING` is invalid) or when `LARP_RT_POST_BUILD_SYNC=0`, include
+/// `D3D12_BARRIER_SYNC_RAYTRACING` alongside `D3D12_BARRIER_SYNC_COMPUTE_SHADING` so
+/// DXR 1.2 SER `DispatchRays` never races with same-list RTAS builds/copies or pool writes.
+#[inline]
+const fn rt_shading_sync(compute_list: bool, full_shading: bool) -> D3D12_BARRIER_SYNC {
+    if compute_list || !full_shading {
+        D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_RAYTRACING.0)
+    } else {
+        D3D12_BARRIER_SYNC_ALL_SHADING
+    }
+}
+
 /// Returns `[SyncBefore, SyncAfter]` for the post-build enhanced global barrier.
 fn post_build_syncs(fixed: bool, compute_list: bool) -> [D3D12_BARRIER_SYNC; 2] {
     let build = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
-    let after = D3D12_BARRIER_SYNC_COMPUTE_SHADING | build | D3D12_BARRIER_SYNC_COPY;
+    let after = D3D12_BARRIER_SYNC_COMPUTE_SHADING
+        | D3D12_BARRIER_SYNC_RAYTRACING
+        | build
+        | D3D12_BARRIER_SYNC_COPY;
     if !fixed {
         return [build, after];
     }
-    let shading = if compute_list {
-        D3D12_BARRIER_SYNC_COMPUTE_SHADING
-    } else {
-        D3D12_BARRIER_SYNC_ALL_SHADING
-    };
+    let shading = rt_shading_sync(compute_list, true);
     [build | D3D12_BARRIER_SYNC_COMPUTE_SHADING, after | shading]
 }
 
@@ -13045,11 +13161,19 @@ fn build_ranges_into(
     }
 }
 
+/// Whether a built structure is eligible to act as a future `PERFORM_UPDATE` source:
+/// requires `ALLOW_UPDATE` (`0x1`) and no sanitized quantized positions (`W12A-2`,
+/// `18-larpcity-neo 46b4dc1+9400f26`, `#170`, GPL-3.0-or-later).
+#[inline]
+const fn structure_updatable(flags: u32, has_quantized_positions: bool) -> bool {
+    flags & 0x1 != 0 && !has_quantized_positions
+}
+
 /// Can the job take a cached update source before the batch records? A preceding build at
 /// this destination supersedes the snapshot. The GPU address must equal the title destination:
 /// a slab lease can map that same title address to different host storage (`#6887`).
 fn standing(job: &Job, earlier: &[Job], source: BuildSource) -> bool {
-    !job.force_rebuild
+    !job.forbids_update()
         && source.can_update(job.top, job.flags, job.geom_sig, job.dest)
         && !earlier.iter().any(|j| j.dest == job.dest)
 }
@@ -16041,14 +16165,16 @@ mod live_parts_tests {
 
     #[test]
     fn post_build_syncs_guards_compute_lists_against_all_shading() {
-        use super::post_build_syncs;
+        use super::{post_build_syncs, rt_shading_sync};
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_BARRIER_SYNC_ALL_SHADING,
             D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
             D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_SYNC_RAYTRACING,
         };
         let build = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
         let compute = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+        let rt = D3D12_BARRIER_SYNC_RAYTRACING;
         let direct = post_build_syncs(true, false);
         assert_eq!(direct[0], build | compute);
         assert_ne!(direct[1].0 & D3D12_BARRIER_SYNC_ALL_SHADING.0, 0);
@@ -16056,6 +16182,14 @@ mod live_parts_tests {
         assert_eq!(comp[0], build | compute);
         assert_eq!(comp[1].0 & D3D12_BARRIER_SYNC_ALL_SHADING.0, 0);
         assert_ne!(comp[1].0 & compute.0, 0);
+        assert_ne!(comp[1].0 & rt.0, 0);
+        // Even with `LARP_RT_POST_BUILD_SYNC=0`, DispatchRays must still synchronize on RTAS builds.
+        let unfixed = post_build_syncs(false, true);
+        assert_eq!(unfixed[1].0 & D3D12_BARRIER_SYNC_ALL_SHADING.0, 0);
+        assert_ne!(unfixed[1].0 & rt.0, 0);
+        assert_eq!(rt_shading_sync(true, true), compute | rt);
+        assert_eq!(rt_shading_sync(false, false), compute | rt);
+        assert_eq!(rt_shading_sync(false, true), D3D12_BARRIER_SYNC_ALL_SHADING);
     }
 
     #[test]
@@ -16512,6 +16646,7 @@ mod live_parts_tests {
         let null_ib = mk_geom(1, 53, 6, 18, 0, 0, 0, 12);
         let unmapped_ib = mk_geom(1, 53, 16, 12, 0, 0x2000, 0, 8);
         let invalid = mk_geom(1, 53, 16, 36, 0, invalid_ib.as_ptr() as u64, 0, 8);
+        let invalid_with_unmapped_vb = mk_geom(1, 53, 16, 36, 12, invalid_ib.as_ptr() as u64, 0x2000, 8);
 
         let dest = 0x4000_0000u64;
         for (label, bad) in [
@@ -16519,6 +16654,8 @@ mod live_parts_tests {
             ("cleared_with_unmapped_vb", cleared_with_unmapped_vb),
             ("null_ib", null_ib),
             ("unmapped_ib", unmapped_ib),
+            ("invalid_ib", invalid),
+            ("invalid_with_unmapped_vb", invalid_with_unmapped_vb),
         ] {
             let descs = [sibling, bad];
             let mut job = job_from_header(dest, mk_hdr(0x21, &descs), None, true)
@@ -16576,13 +16713,70 @@ mod live_parts_tests {
         }
 
         // Non-PERFORM_UPDATE build, rehydrate (`allow_empty_refit = false`), single-geometry BLAS,
-        // all-cleared BLAS, and implausible triangle-count headers must still refuse.
+        // and all-empty BLASes must still refuse for both cleared and invalid packed-index headers.
         let pair = [sibling, cleared];
         assert!(job_from_header(dest, mk_hdr(0x01, &pair), None, true).is_none());
         assert!(job_from_header(dest, mk_hdr(0x21, &pair), None, false).is_none());
         assert!(job_from_header(dest, mk_hdr(0x21, &[cleared]), None, true).is_none());
         assert!(job_from_header(dest, mk_hdr(0x21, &[cleared, cleared]), None, true).is_none());
-        assert!(job_from_header(dest, mk_hdr(0x21, &[sibling, invalid]), None, true).is_none());
+        let invalid_pair = [sibling, invalid];
+        assert!(job_from_header(dest, mk_hdr(0x01, &invalid_pair), None, true).is_none());
+        assert!(job_from_header(dest, mk_hdr(0x21, &invalid_pair), None, false).is_none());
+        assert!(job_from_header(dest, mk_hdr(0x21, &[invalid]), None, true).is_none());
+        assert!(job_from_header(dest, mk_hdr(0x21, &[invalid, invalid]), None, true).is_none());
+    }
+
+    #[test]
+    fn sanitized_quantized_positions_forbid_perform_update() {
+        use super::{BuildSource, Job, standing, structure_updatable};
+        let dest = 0x5000_0000u64;
+        let sig = 0xCAFE_BABE_1234_5678u64;
+
+        // `structure_updatable` gates `ALLOW_UPDATE` on the absence of quantized positions.
+        assert!(structure_updatable(0x01, false));
+        assert!(structure_updatable(0x21, false));
+        assert!(!structure_updatable(0x01, true));
+        assert!(!structure_updatable(0x21, true));
+        assert!(!structure_updatable(0x00, false));
+
+        let mut quantized_update = Job::refusal(dest);
+        quantized_update.refused = false;
+        quantized_update.flags = 0x21; // ALLOW_UPDATE | PERFORM_UPDATE
+        quantized_update.geom_sig = sig;
+        quantized_update.info.ResultDataMaxSizeInBytes = 8192;
+        quantized_update.positions.push((0, (0x1000, 0), 36, 8));
+
+        let valid_source = BuildSource { layout: (false, true, 0x01, sig), bytes: 4096, gpu: dest };
+        assert!(quantized_update.forbids_update());
+        // Even with an updatable standing source of identical signature, `plan()` and `standing()`
+        // must force a full rebuild (`flags` stripped of `0x20`, `source = 0`, full bytes).
+        let plan = quantized_update.plan(Some(valid_source), dest);
+        assert!(!plan.updating());
+        assert_eq!(plan.flags, 0x01);
+        assert_eq!(plan.source, 0);
+        assert_eq!(plan.bytes, 8192);
+        assert!(!standing(&quantized_update, &[], valid_source));
+
+        // Same-batch reservation: a subsequent plain update job cannot `PERFORM_UPDATE`
+        // an earlier BLAS in the same batch that was built from quantized positions.
+        let mut prior_quantized = Job::refusal(dest);
+        prior_quantized.refused = false;
+        prior_quantized.flags = 0x01;
+        prior_quantized.geom_sig = sig;
+        prior_quantized.placed_bytes = 4096;
+        prior_quantized.positions.push((0, (0x1000, 0), 36, 8));
+
+        let mut follow_up = Job::refusal(dest);
+        follow_up.refused = false;
+        follow_up.flags = 0x21;
+        follow_up.geom_sig = sig;
+        follow_up.info.ResultDataMaxSizeInBytes = 8192;
+        assert!(!follow_up.forbids_update());
+        let follow_plan = follow_up.reservation(&[prior_quantized], || Some(valid_source));
+        assert!(!follow_plan.updating());
+        assert_eq!(follow_plan.flags, 0x01);
+        assert_eq!(follow_plan.source, 0);
+        assert_eq!(follow_plan.bytes, 8192);
     }
 
     #[test]
@@ -16985,17 +17179,50 @@ mod live_parts_tests {
     }
 
     #[test]
-    fn rt_hold_once_stale_live_trim_and_instance_array_toctou() {
-        use std::sync::{Arc, RwLock, atomic::AtomicU64};
-        use super::{publish_instance_array, rt_hold_step, take_stale_live, unless_same};
+    fn describe_page_boundary_procedural_fallback() {
+        use super::{Refusal, describe_with};
+        // Full 56-byte read fails at a page boundary, but the leading type dword is non-zero -> Procedural.
+        assert_eq!(describe_with(None, || Some(1), 0).err(), Some(Refusal::Procedural));
+        // Full read fails and type dword is 0 (triangle record) or itself unreadable -> Unreadable.
+        assert_eq!(describe_with(None, || Some(0), 0).err(), Some(Refusal::Unreadable));
+        assert_eq!(describe_with(None, || None, 0).err(), Some(Refusal::Unreadable));
+        // Full read succeeds with procedural type -> Procedural without invoking fallback.
+        let mut proc_words = [0u32; 14];
+        proc_words[0] = 1;
+        assert_eq!(
+            describe_with(Some(proc_words), || panic!("fallback should not run"), 0).err(),
+            Some(Refusal::Procedural),
+        );
+    }
 
-        // W11A-10: one-shot hold at first non-zero frame; never re-arms after a huge gap.
-        let start = AtomicU64::new(0);
-        assert_eq!(rt_hold_step(&start, 100, 60), (true, true));
-        assert_eq!(rt_hold_step(&start, 159, 60), (true, false));
-        assert_eq!(rt_hold_step(&start, 160, 60), (false, false));
-        assert_eq!(rt_hold_step(&start, 10_000, 60), (false, false));
-        assert_eq!(start.load(std::sync::atomic::Ordering::Relaxed), 100);
+    #[test]
+    fn rt_hold_once_stale_live_trim_and_instance_array_toctou() {
+        use std::sync::{Arc, RwLock, atomic::{AtomicU64, Ordering}};
+        use super::{RtHoldState, publish_instance_array, rt_hold_step, take_stale_live, unless_same};
+
+        // W11A-10 + W11A++-10: initial world-entry hold; pause/map/phone gaps (<256 builds)
+        // never re-arm; steady streaming (<=30-frame gap, even >=256 builds) never re-arms;
+        // genuine save reload (>30-frame gap AND >=256 BLAS builds+rehydrates) re-arms cleanly.
+        let hold = RtHoldState::new();
+        assert_eq!(rt_hold_step(&hold, 100, 10, 60), (true, true));
+        assert_eq!(rt_hold_step(&hold, 100, 10, 60), (true, false)); // same-frame fast path
+        assert_eq!(rt_hold_step(&hold, 159, 50, 60), (true, false));
+        assert_eq!(rt_hold_step(&hold, 160, 50, 60), (false, false));
+
+        // Pause/map/phone gap: huge frame gap (10_000 > 160 + 30) but only 255 builds (< 256) -> no re-arm.
+        assert_eq!(rt_hold_step(&hold, 10_000, 305, 60), (false, false));
+        assert_eq!(hold.start.load(Ordering::Relaxed), 100);
+
+        // Dense streaming across exactly 30-frame gap with 500 builds -> boundary `now > last + 30` is false -> no re-arm.
+        assert_eq!(rt_hold_step(&hold, 10_030, 805, 60), (false, false));
+        assert_eq!(hold.start.load(Ordering::Relaxed), 100);
+
+        // Genuine second save reload: gap = 31 (> 30) AND delta_builds = 256 (>= 256) -> re-arms!
+        assert_eq!(rt_hold_step(&hold, 10_061, 1061, 60), (true, true));
+        assert_eq!(hold.start.load(Ordering::Relaxed), 10_061);
+        assert_eq!(rt_hold_step(&hold, 10_061, 1061, 60), (true, false)); // same-frame fast path sees re-arm
+        assert_eq!(rt_hold_step(&hold, 10_120, 1200, 60), (true, false));
+        assert_eq!(rt_hold_step(&hold, 10_121, 1200, 60), (false, false));
 
         // W11C-7j: retires only when already obsolete at the previous sweep, and skips busy locks.
         let cache: RwLock<Option<(u64, &'static str)>> = RwLock::new(Some((1, "v1")));

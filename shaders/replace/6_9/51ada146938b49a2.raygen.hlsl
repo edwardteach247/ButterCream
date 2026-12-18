@@ -417,19 +417,21 @@ void comp_main()
                 bool _1429;
                 if (_1120 ? false : _1119)
                 {
-                    bool _1369;
-                    if (((((((_1144 <= _1145) && (!(isnan(_872) || isnan(_872)))) && (!(isnan(_875) || isnan(_875)))) && (!(isnan(_876) || isnan(_876)))) && (!(isnan(_1173) || isnan(_1173)))) && (!(isnan(_1174) || isnan(_1174)))) && (!(isnan(_1175) || isnan(_1175))))
+                    bool _1369 = false;
+                    float3 _6orig = float3(_872, _875, _876);
+                    float3 _6dir = float3(_1173, _1174, _1175);
+                    if (isfinite(_1144) && (_1144 >= 0.0f) && !isnan(_1145) && (_1144 <= _1145) && all(isfinite(_6orig)) && all(isfinite(_6dir)))
                     {
-                        RayDesc _6ident = {float3(_872, _875, _876), _1144, float3(_1173, _1174, _1175), _1145};
+                        RayDesc _6ident = {_6orig, _1144, _6dir, min(_1145, 3.402823466e+38f)};
                         // Site 3: structure view 1, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0x40.
-                        dx::HitObject _ho6 = larp_ser_trace(_40, 21u, 64u, _6ident);
-                        larp_ser_reorder_hit_miss(_ho6);
-                        _1369 = _ho6.IsHit();
+                        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _6q;
+                        _6q.TraceRayInline(_40, 21u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 64u, _6ident);
+                        while (_6q.Proceed())
+                        {
+                        }
+                        _1369 = _6q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                     }
-                    else
-                    {
-                        _1369 = false;
-                    }
+                    dx::MaybeReorderThread(_1369 ? 1u : 0u, 1u);
                     uint _1370 = uint(_1369);
                     bool _1372 = 4u > (4u & _1370);
                     bool _1380 = 0u != _1370;
@@ -465,19 +467,21 @@ void comp_main()
                     }
                     else
                     {
-                        bool _1220;
-                        if (((((((_1144 <= _1145) && (!(isnan(_872) || isnan(_872)))) && (!(isnan(_875) || isnan(_875)))) && (!(isnan(_876) || isnan(_876)))) && (!(isnan(_1173) || isnan(_1173)))) && (!(isnan(_1174) || isnan(_1174)))) && (!(isnan(_1175) || isnan(_1175))))
+                        bool _1220 = false;
+                        float3 _7orig = float3(_872, _875, _876);
+                        float3 _7dir = float3(_1173, _1174, _1175);
+                        if (isfinite(_1144) && (_1144 >= 0.0f) && !isnan(_1145) && (_1144 <= _1145) && all(isfinite(_7orig)) && all(isfinite(_7dir)))
                         {
-                            RayDesc _7ident = {float3(_872, _875, _876), _1144, float3(_1173, _1174, _1175), _1145};
+                            RayDesc _7ident = {_7orig, _1144, _7dir, min(_1145, 3.402823466e+38f)};
                             // Site 1 (console entry 0x6c0): structure view 0, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, mask 0x80.
-                            dx::HitObject _ho7 = larp_ser_trace(_39, 5u, 128u, _7ident);
-                            larp_ser_reorder_hit_miss(_ho7);
-                            _1220 = _ho7.IsHit();
+                            RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _7q;
+                            _7q.TraceRayInline(_39, 5u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 128u, _7ident);
+                            while (_7q.Proceed())
+                            {
+                            }
+                            _1220 = _7q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                         }
-                        else
-                        {
-                            _1220 = false;
-                        }
+                        dx::MaybeReorderThread(_1220 ? 1u : 0u, 1u);
                         _1222 = uint(_1220);
                     }
                     bool _1223 = 0u == _1222;
@@ -510,19 +514,21 @@ void comp_main()
                         {
                             float _1227 = 1.0f / _1175;
                             uint _1228 = asuint(_1227);
-                            bool _1267;
-                            if (((((((_1144 <= _1145) && (!(isnan(_872) || isnan(_872)))) && (!(isnan(_875) || isnan(_875)))) && (!(isnan(_876) || isnan(_876)))) && (!(isnan(_1173) || isnan(_1173)))) && (!(isnan(_1174) || isnan(_1174)))) && (!(isnan(_1175) || isnan(_1175))))
+                            bool _1267 = false;
+                            float3 _8orig = float3(_872, _875, _876);
+                            float3 _8dir = float3(_1173, _1174, _1175);
+                            if (isfinite(_1144) && (_1144 >= 0.0f) && !isnan(_1145) && (_1144 <= _1145) && all(isfinite(_8orig)) && all(isfinite(_8dir)))
                             {
-                                RayDesc _8ident = {float3(_872, _875, _876), _1144, float3(_1173, _1174, _1175), _1145};
+                                RayDesc _8ident = {_8orig, _1144, _8dir, min(_1145, 3.402823466e+38f)};
                                 // Site 2: structure view 1, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0x40.
-                                dx::HitObject _ho8 = larp_ser_trace(_40, 21u, 64u, _8ident);
-                                larp_ser_reorder_hit_miss(_ho8);
-                                _1267 = _ho8.IsHit();
+                                RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _8q;
+                                _8q.TraceRayInline(_40, 21u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 64u, _8ident);
+                                while (_8q.Proceed())
+                                {
+                                }
+                                _1267 = _8q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                             }
-                            else
-                            {
-                                _1267 = false;
-                            }
+                            dx::MaybeReorderThread(_1267 ? 1u : 0u, 1u);
                             uint _1268 = uint(_1267);
                             uint _1440;
                             uint _1442;
