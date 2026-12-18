@@ -594,8 +594,13 @@ fn with_unbuf_scratch<R>(len: usize, align: usize, f: impl FnOnce(&mut [u8]) -> 
     if let Ok(Some(res)) = UNBUF_SCRATCH.try_with(|cell| {
         let mut guard = cell.try_borrow_mut().ok()?;
         if !guard.fits(len, align) {
+            let grown = if guard.cap() > 0 {
+                want.max(guard.cap().saturating_mul(2)).min(UNBUFFERED_SCRATCH_CAP)
+            } else {
+                want
+            };
             guard.clear_and_free();
-            *guard = AlignedBuf::new(want, align)?;
+            *guard = AlignedBuf::new(grown, align)?;
         }
         Some(f.take().unwrap()(guard.as_mut_slice(len)))
     }) {
@@ -1878,11 +1883,39 @@ impl BatchScratch {
         }
     }
 
+    fn take_best_fit(&mut self, len: usize) -> Vec<u8> {
+        let idx = self
+            .bufs
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.capacity() >= len)
+            .min_by_key(|(_, b)| b.capacity())
+            .or_else(|| self.bufs.iter().enumerate().max_by_key(|(_, b)| b.capacity()))
+            .map(|(i, _)| i);
+        match idx {
+            Some(i) => self.bufs.swap_remove(i),
+            None => Vec::new(),
+        }
+    }
+
     pub(super) fn take(&mut self, len: usize) -> Vec<u8> {
         self.in_use_bytes = self.in_use_bytes.saturating_add(len);
         self.tracker.note(self.in_use_bytes);
-        let mut v = self.bufs.pop().unwrap_or_default();
+        let mut v = self.take_best_fit(len);
         v.resize(len, 0);
+        v
+    }
+
+    /// Takes a best-fit buffer with at least `len` initialized bytes without
+    /// zeroing already-initialized warm pages on reuse. Callers slice `&mut v[..len]`
+    /// and return via [`Self::give_retained`].
+    fn take_retained(&mut self, len: usize) -> Vec<u8> {
+        self.in_use_bytes = self.in_use_bytes.saturating_add(len);
+        self.tracker.note(self.in_use_bytes);
+        let mut v = self.take_best_fit(len);
+        if v.len() < len {
+            v.resize(len, 0);
+        }
         v
     }
 
@@ -1890,6 +1923,13 @@ impl BatchScratch {
         self.in_use_bytes = self.in_use_bytes.saturating_sub(v.len());
         if self.bufs.len() < WORK_BATCH_BULK && v.capacity() <= (4 << 20) {
             v.clear();
+            self.bufs.push(v);
+        }
+    }
+
+    fn give_retained(&mut self, v: Vec<u8>, used_len: usize) {
+        self.in_use_bytes = self.in_use_bytes.saturating_sub(used_len);
+        if self.bufs.len() < WORK_BATCH_BULK && v.capacity() <= (4 << 20) {
             self.bufs.push(v);
         }
     }
@@ -1904,7 +1944,17 @@ impl BatchScratch {
             .map(|(i, _)| i);
         let buf = match best {
             Some(i) => self.aligned_bufs.swap_remove(i),
-            None => AlignedBuf::new(len, align)?,
+            None => {
+                // Quantize pooled aligned allocations to 64 KiB steps (within `UNBUFFERED_SCRATCH_CAP`)
+                // so slightly varying sector-aligned reads reuse buffers instead of reallocating.
+                let want = if len <= UNBUFFERED_SCRATCH_CAP {
+                    len.checked_next_multiple_of(align.max(64 * 1024))
+                        .map_or(len, |w| w.min(UNBUFFERED_SCRATCH_CAP))
+                } else {
+                    len
+                };
+                AlignedBuf::new(want, align)?
+            }
         };
         self.in_use_bytes = self.in_use_bytes.saturating_add(len);
         self.tracker.note(self.in_use_bytes);
@@ -2190,7 +2240,11 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
         // issue ALL archive reads, zero-copy plain `Destination::Buffer` reads, AND
         // BCPack store cache-hit reads concurrently in ONE batched `SubmitIoRing` (`V3-2.9`)!
         enum BatchSlot {
-            Archive(Vec<u8>, usize),
+            Archive {
+                buf: Vec<u8>,
+                len: usize,
+                op: usize,
+            },
             ArchiveAligned {
                 buf: AlignedBuf,
                 range: AlignedRange,
@@ -2201,12 +2255,14 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
             StoreDirect {
                 loc: store::Loc,
                 head: Vec<u8>,
+                head_len: usize,
                 head_op: usize,
                 body_op: usize,
             },
             StoreRecord {
                 loc: store::Loc,
                 buf: Vec<u8>,
+                len: usize,
                 op: usize,
             },
         }
@@ -2240,7 +2296,7 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
                     if allow_plain_direct {
                         BatchSlot::PlainDirect(op)
                     } else {
-                        BatchSlot::Archive(scratch.take(req_len), op)
+                        BatchSlot::Archive { buf: scratch.take_retained(req_len), len: req_len, op }
                     }
                 };
             for (idx, job) in batch.iter().enumerate() {
@@ -2271,6 +2327,16 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
                     }
                     continue;
                 }
+                // Check in-RAM zlib chunk cache before planning a disk-store IoRing read
+                // so hot repeated chunks serve from RAM with zero disk I/O even when
+                // `LARP_DSTORAGE_STORE_ZLIB=1`.
+                if bc == 0 && (opts & ZLIB != 0) && zlib_ram_cache().accepts(req.destination_size as usize) {
+                    if let Some(fid) = file_id(req)
+                        && zlib_ram_cache().contains(&ZlibKey::File(store::Key::of(fid, req)))
+                    {
+                        continue;
+                    }
+                }
                 if bc != 0 || ((opts & ZLIB != 0) && store_zlib_enabled()) {
                     if let (Some(_), Some(wanted)) = (store_handles, store_wanted(req, file_id(req)))
                         && let Some(loc) = stats::timed(Phase::Store, || wanted.find())
@@ -2279,21 +2345,25 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
                             && loc.decoded_len() <= req.destination_size as usize
                             && matches!(job.into.as_ref(), Some(Destination::Buffer(_)))
                         {
-                            let head = scratch.take(loc.head_len());
+                            let head_len = loc.head_len();
+                            let head = scratch.take_retained(head_len);
                             let head_op = planned_ops;
                             let body_op = planned_ops + 1;
                             batch_slots[idx] = Some(BatchSlot::StoreDirect {
                                 loc,
                                 head,
+                                head_len,
                                 head_op,
                                 body_op,
                             });
                             planned_ops += 2;
                         } else if !store::check() {
-                            let buf = scratch.take(loc.record_len_usize());
+                            let len = loc.record_len_usize();
+                            let buf = scratch.take_retained(len);
                             batch_slots[idx] = Some(BatchSlot::StoreRecord {
                                 loc,
                                 buf,
+                                len,
                                 op: planned_ops,
                             });
                             planned_ops += 1;
@@ -2316,12 +2386,12 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
                         let req = &batch[idx].request;
                         let foreground = read_is_foreground(mip_normal, batch[idx].class, batch[idx].into.as_ref());
                         match slot {
-                            Some(BatchSlot::Archive(buf, _)) => {
-                                // SAFETY: job holds `QueuedRequest` ref on `File`; `buf` is unique to `idx`.
+                            Some(BatchSlot::Archive { buf, len, .. }) => {
+                                // SAFETY: job holds `QueuedRequest` ref on `File`; `buf` is unique to `idx` with `buf.len() >= *len`.
                                 let entry = unsafe { &*req.source.cast::<Instance<File>>() };
                                 let sync_file = &entry.state.file;
                                 let ioring_file = entry.state.overlapped_for(foreground).unwrap_or(sync_file);
-                                let out = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr(), buf.len()) };
+                                let out = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr(), *len) };
                                 op_min_bytes.push(out.len());
                                 ops.push(ioring::BatchReadOp {
                                     ioring_file,
@@ -2394,11 +2464,11 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
                                     err: None,
                                 });
                             }
-                            Some(BatchSlot::StoreDirect { loc, head, .. }) => {
+                            Some(BatchSlot::StoreDirect { loc, head, head_len, .. }) => {
                                 let (ov, sync) = store_handles.unwrap();
-                                // SAFETY: `head` is unique to `idx`, `req.destination` is an owned transient buffer.
+                                // SAFETY: `head` is unique to `idx` with `head.len() >= *head_len`, `req.destination` is an owned transient buffer.
                                 let head_out =
-                                    unsafe { std::slice::from_raw_parts_mut(head.as_mut_ptr(), head.len()) };
+                                    unsafe { std::slice::from_raw_parts_mut(head.as_mut_ptr(), *head_len) };
                                 let body_out = unsafe {
                                     std::slice::from_raw_parts_mut(
                                         req.destination.cast::<u8>(),
@@ -2426,10 +2496,10 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
                                     err: None,
                                 });
                             }
-                            Some(BatchSlot::StoreRecord { loc, buf, .. }) => {
+                            Some(BatchSlot::StoreRecord { loc, buf, len, .. }) => {
                                 let (ov, sync) = store_handles.unwrap();
-                                // SAFETY: `buf` is unique to `idx`.
-                                let out = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr(), buf.len()) };
+                                // SAFETY: `buf` is unique to `idx` with `buf.len() >= *len`.
+                                let out = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr(), *len) };
                                 op_min_bytes.push(out.len());
                                 ops.push(ioring::BatchReadOp {
                                     ioring_file: ov,
@@ -2460,14 +2530,15 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
                 // Only 0 or 1 batchable read; return scratch and run normal single-request path.
                 for slot in &mut batch_slots {
                     match slot.take() {
-                        Some(BatchSlot::Archive(v, _)) | Some(BatchSlot::StoreRecord { buf: v, .. }) => {
-                            scratch.give(v);
+                        Some(BatchSlot::Archive { buf, len, .. })
+                        | Some(BatchSlot::StoreRecord { buf, len, .. }) => {
+                            scratch.give_retained(buf, len);
                         }
                         Some(BatchSlot::ArchiveAligned { buf, range, .. }) => {
                             scratch.give_aligned(buf, range.len);
                         }
-                        Some(BatchSlot::StoreDirect { head, .. }) => {
-                            scratch.give(head);
+                        Some(BatchSlot::StoreDirect { head, head_len, .. }) => {
+                            scratch.give_retained(head, head_len);
                         }
                         Some(BatchSlot::PlainDirect(_)) | None => {}
                     }
@@ -2481,7 +2552,7 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
         for (idx, mut job) in batch.drain(..).enumerate() {
             stats::started(job.queued);
             let slot = batch_slots.get_mut(idx).and_then(Option::take);
-            let mut give_back: Option<Vec<u8>> = None;
+            let mut give_back: Option<(Vec<u8>, usize)> = None;
             let mut give_back_aligned: Option<(AlignedBuf, usize)> = None;
             READ_FOREGROUND.set(read_is_foreground(mip_normal, job.class, job.into.as_ref()));
             let result = caught(&job.request, || match slot {
@@ -2489,7 +2560,7 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
                     Ok(_) => Ok(Served::Plain),
                     Err(hr) => Err(fail(&job.request, hr, "reading the plain source")),
                 },
-                Some(BatchSlot::StoreDirect { loc, head, head_op, body_op }) => {
+                Some(BatchSlot::StoreDirect { loc, head, head_len, head_op, body_op }) => {
                     let ok = batch_op_results[head_op].is_ok()
                         && batch_op_results[body_op].is_ok()
                         && store::wanted(&job.request, file_id(&job.request)).is_some_and(|w| {
@@ -2500,19 +2571,37 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
                                     loc.decoded_len(),
                                 )
                             };
-                            w.verify_and_count_batch(loc, &head, body)
+                            w.verify_and_count_batch(loc, &head[..head_len], body)
                         });
-                    give_back = Some(head);
+                    give_back = Some((head, head_len));
                     if ok {
+                        if (job.request.options & BCPACK == 0) && (job.request.options & ZLIB != 0) {
+                            // SAFETY: owned `Destination::Buffer` holds `>= loc.decoded_len()` writable bytes.
+                            let body = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    job.request.destination.cast::<u8>(),
+                                    loc.decoded_len(),
+                                )
+                            };
+                            crate::exitgame::patch_inflated(body);
+                            if zlib_ram_cache().accepts(body.len())
+                                && let Some(fid) = file_id(&job.request)
+                            {
+                                let key = ZlibKey::File(store::Key::of(fid, &job.request));
+                                if matches!(zlib_ram_cache().lookup_or_admit(&key), ZlibLookup::Admit) {
+                                    zlib_ram_cache().insert(key, Arc::from(&*body));
+                                }
+                            }
+                        }
                         Ok(Served::Stored)
                     } else {
                         execute_with_preread(&job.request, job.into.as_ref(), next.as_ref(), None)
                     }
                 }
-                Some(BatchSlot::StoreRecord { loc, buf, op }) => {
+                Some(BatchSlot::StoreRecord { loc, buf, len, op }) => {
                     let head_len = loc.head_len();
                     let ok = batch_op_results[op].is_ok()
-                        && buf.len() >= head_len + loc.decoded_len()
+                        && len >= head_len + loc.decoded_len()
                         && store::wanted(&job.request, file_id(&job.request)).is_some_and(|w| {
                             w.verify_and_count_batch(
                                 loc,
@@ -2524,30 +2613,52 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
                         let size = job.request.destination_size as usize;
                         let n = loc.decoded_len().min(size);
                         let body = &buf[head_len..head_len + n];
-                        stats::timed(Phase::Write, || {
+                        let plain_zlib = (job.request.options & BCPACK == 0) && (job.request.options & ZLIB != 0);
+                        let zlib_key = if plain_zlib && zlib_ram_cache().accepts(n) {
+                            file_id(&job.request).map(|fid| ZlibKey::File(store::Key::of(fid, &job.request)))
+                        } else {
+                            None
+                        };
+                        let admit = zlib_key
+                            .as_ref()
+                            .is_some_and(|k| matches!(zlib_ram_cache().lookup_or_admit(k), ZlibLookup::Admit));
+                        let mut promoted: Option<Arc<[u8]>> = None;
+                        let res = stats::timed(Phase::Write, || {
                             into_destination(&job.request, job.into.as_ref(), size, |dst| {
                                 dst[..n].copy_from_slice(body);
+                                if plain_zlib {
+                                    crate::exitgame::patch_inflated(&mut dst[..n]);
+                                    if admit {
+                                        promoted = Some(Arc::from(&dst[..n]));
+                                    }
+                                }
                                 Ok(n)
                             })
                         })
-                        .map(|()| Served::Stored)
+                        .map(|()| Served::Stored);
+                        if res.is_ok()
+                            && let (Some(key), Some(bytes)) = (zlib_key, promoted)
+                        {
+                            zlib_ram_cache().insert(key, bytes);
+                        }
+                        res
                     } else {
                         execute_with_preread(&job.request, job.into.as_ref(), next.as_ref(), None)
                     };
-                    give_back = Some(buf);
+                    give_back = Some((buf, len));
                     out
                 }
-                Some(BatchSlot::Archive(buf, op_i)) => {
+                Some(BatchSlot::Archive { buf, len, op: op_i }) => {
                     let res = match batch_op_results[op_i] {
                         Ok(_) => execute_with_preread(
                             &job.request,
                             job.into.as_ref(),
                             next.as_ref(),
-                            Some(&buf),
+                            Some(&buf[..len]),
                         ),
                         Err(hr) => Err(fail(&job.request, hr, "reading the source")),
                     };
-                    give_back = Some(buf);
+                    give_back = Some((buf, len));
                     res
                 }
                 Some(BatchSlot::ArchiveAligned { buf, range, req_len, op: op_i }) => {
@@ -2564,8 +2675,8 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
                 None => execute_with_preread(&job.request, job.into.as_ref(), next.as_ref(), None),
             });
             READ_FOREGROUND.set(false);
-            if let Some(v) = give_back {
-                scratch.give(v);
+            if let Some((v, used_len)) = give_back {
+                scratch.give_retained(v, used_len);
             }
             if let Some((buf, used_len)) = give_back_aligned {
                 scratch.give_aligned(buf, used_len);
@@ -3641,44 +3752,11 @@ fn execute_with_preread(
         .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    // The store: a BCPack request from a file it holds is written from
-    // there, through the same destination path as a decode.
-    let wanted = store_wanted(request, file_id(request));
-    let found = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.find()));
-    if let (Some(found_in), Some(loc)) = (&wanted, found) {
-        // (`LARP_DSTORAGE_HIT_DIRECT`) Into a transient buffer, our own memory,
-        // the record is read straight in (a bad one is decoded over). A title
-        // address keeps the copy: the kernel's read does not fault into the
-        // guards (see the plain reads in `execute`).
-        if store::direct() && !store::check() && loc.decoded_len() <= size && matches!(into, Some(Destination::Buffer(_))) {
-            let read = stats::timed(Phase::Store, || {
-                into_destination(request, into, size, |out| found_in.fetch_into(loc, out).ok_or(INVALID_DATA))
-            });
-            if read.is_ok() {
-                return Ok(Served::Stored);
-            }
-        } else if let Some(stored) = stats::timed(Phase::Store, || found_in.fetch(loc)) {
-            let bytes = stored.bytes();
-            if store::check() {
-                let mut decoded = vec![0; size];
-                let n = unpacked_source(request, bc, &mut reuse::Slot::fresh(), &mut reuse::Slot::fresh())
-                    .and_then(|source| unpack(request, bc, tables, &source, &mut decoded, None))
-                    .ok();
-                found_in.checked(request, bytes, n.map(|n| &decoded[..n]));
-            }
-            let n = bytes.len().min(size);
-            stats::timed(Phase::Write, || {
-                into_destination(request, into, size, |out| {
-                    out[..n].copy_from_slice(&bytes[..n]);
-                    Ok(n)
-                })
-            })?;
-            return Ok(Served::Stored);
-        }
-    }
-    // Hot zlib-only chunk RAM cache (avoids repeated disk read + inflate on
-    // streamed world/geometry/memory chunks that the BCPack disk store does not cache).
-    let zlib_only_key = if bc == 0 && (options & ZLIB != 0) && zlib_ram_cache().accepts(size) {
+    let plain_zlib = bc == 0 && (options & ZLIB != 0);
+    // Hot zlib-only chunk RAM cache (checked BEFORE the disk store so hot
+    // repeated chunks serve from RAM with zero disk syscalls even when
+    // `LARP_DSTORAGE_STORE_ZLIB=1` is enabled).
+    let zlib_only_key = if plain_zlib && zlib_ram_cache().accepts(size) {
         if options & MEMORY_SOURCE != 0 {
             if request.source_size > 0 && size >= 4096 {
                 // SAFETY: request source pointer validated non-null above; lifetime matches `read_source`.
@@ -3712,6 +3790,64 @@ fn execute_with_preread(
             ZlibLookup::Skip => {}
         }
     }
+    // The store: a BCPack (or opt-in plain-ZLIB) request from a file it holds
+    // is written from there, through the same destination path as a decode.
+    let wanted = store_wanted(request, file_id(request));
+    let found = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.find()));
+    if let (Some(found_in), Some(loc)) = (&wanted, found) {
+        // (`LARP_DSTORAGE_HIT_DIRECT`) Into a transient buffer, our own memory,
+        // the record is read straight in (a bad one is decoded over). A title
+        // address keeps the copy: the kernel's read does not fault into the
+        // guards (see the plain reads in `execute`).
+        if store::direct() && !store::check() && loc.decoded_len() <= size && matches!(into, Some(Destination::Buffer(_))) {
+            let mut promoted: Option<Arc<[u8]>> = None;
+            let read = stats::timed(Phase::Store, || {
+                into_destination(request, into, size, |out| {
+                    let n = found_in.fetch_into(loc, out).ok_or(INVALID_DATA)?;
+                    if plain_zlib {
+                        crate::exitgame::patch_inflated(&mut out[..n]);
+                        if zlib_admit && zlib_ram_cache().accepts(n) {
+                            promoted = Some(Arc::from(&out[..n]));
+                        }
+                    }
+                    Ok(n)
+                })
+            });
+            if read.is_ok() {
+                if let (Some(key), Some(bytes)) = (zlib_only_key, promoted) {
+                    zlib_ram_cache().insert(key, bytes);
+                }
+                return Ok(Served::Stored);
+            }
+        } else if let Some(stored) = stats::timed(Phase::Store, || found_in.fetch(loc)) {
+            let bytes = stored.bytes();
+            if store::check() {
+                let mut decoded = vec![0; size];
+                let n = unpacked_source(request, bc, &mut reuse::Slot::fresh(), &mut reuse::Slot::fresh())
+                    .and_then(|source| unpack(request, bc, tables, &source, &mut decoded, None))
+                    .ok();
+                found_in.checked(request, bytes, n.map(|n| &decoded[..n]));
+            }
+            let n = bytes.len().min(size);
+            let mut promoted: Option<Arc<[u8]>> = None;
+            stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| {
+                    out[..n].copy_from_slice(&bytes[..n]);
+                    if plain_zlib {
+                        crate::exitgame::patch_inflated(&mut out[..n]);
+                        if zlib_admit && zlib_ram_cache().accepts(n) {
+                            promoted = Some(Arc::from(&out[..n]));
+                        }
+                    }
+                    Ok(n)
+                })
+            })?;
+            if let (Some(key), Some(bytes)) = (zlib_only_key, promoted) {
+                zlib_ram_cache().insert(key, bytes);
+            }
+            return Ok(Served::Stored);
+        }
+    }
     let mut kept = None;
     let mut cache_bytes: Option<Arc<[u8]>> = None;
     let mut prefetched = false;
@@ -3739,12 +3875,16 @@ fn execute_with_preread(
         stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 let n = unpack(request, bc, tables, &source, out, records)?;
-                if bc == 0 && (options & ZLIB != 0) {
-                    crate::exitgame::patch_inflated(&mut out[..n]);
-                }
+                // Persist canonical unpatched bytes to the disk store BEFORE applying
+                // `exitgame::patch_inflated` so toggling `LARP_EXIT_GAME` across runs
+                // stays consistent when `LARP_DSTORAGE_STORE_ZLIB=1`.
                 if let Some(wanted) = &wanted {
                     kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
-                } else if zlib_admit && zlib_ram_cache().accepts(n) {
+                }
+                if plain_zlib {
+                    crate::exitgame::patch_inflated(&mut out[..n]);
+                }
+                if zlib_admit && zlib_ram_cache().accepts(n) {
                     cache_bytes = Some(Arc::from(&out[..n]));
                 }
                 Ok(n)
@@ -4180,14 +4320,15 @@ fn inflate_intermediate<'a>(
     size: usize,
     slot: &'a mut reuse::Slot<'_>,
 ) -> Result<reuse::Source<'a>, HRESULT> {
-    if !reuse::on() {
-        let bytes = stats::timed(Phase::Inflate, || inflate_owned(source, size))?;
-        let n = bytes.len();
-        return Ok(reuse::Source::Inflated(reuse::Buf::Fresh(bytes), n));
+    if reuse::on()
+        && let Some(packed) = slot.try_get_kept(size)
+    {
+        let n = inflate(source, packed)?;
+        return Ok(reuse::Source::Inflated(reuse::Buf::Kept(packed), n));
     }
-    let mut packed = slot.get(size);
-    let n = inflate(source, &mut packed)?;
-    Ok(reuse::Source::Inflated(packed, n))
+    let bytes = stats::timed(Phase::Inflate, || inflate_owned(source, size))?;
+    let n = bytes.len();
+    Ok(reuse::Source::Inflated(reuse::Buf::Fresh(bytes), n))
 }
 
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
@@ -5210,5 +5351,30 @@ mod queue_tests {
         assert_eq!(create_status_array(&FACTORY_OBJECT, 4, std::ptr::null(), std::ptr::null(), std::ptr::null_mut()), E_INVALIDARG);
         let desc = QueueDesc { source_type: 0, capacity: 8, priority: 0, name: std::ptr::null(), unknown: 1 };
         assert_eq!(create_queue(&FACTORY_OBJECT, &desc, std::ptr::null(), std::ptr::null_mut()), E_INVALIDARG);
+    }
+
+    #[test]
+    fn batch_scratch_retained_picks_best_fit_without_rezeroing_warm_pages() {
+        let mut s = BatchScratch::new();
+        let mut big = s.take_retained(256 << 10);
+        let small = s.take_retained(16 << 10);
+        big[200_000] = 0xAB;
+        let big_ptr = big.as_ptr();
+        let small_ptr = small.as_ptr();
+        s.give_retained(big, 256 << 10);
+        s.give_retained(small, 16 << 10);
+
+        // Requesting 200 KiB must select the 256 KiB buffer (not pop the 16 KiB one)
+        // and preserve warm bytes without re-zeroing.
+        let reused = s.take_retained(200_000);
+        assert_eq!(reused.as_ptr(), big_ptr);
+        assert!(reused.len() >= 256 << 10);
+        assert_eq!(reused[200_000], 0xAB);
+        s.give_retained(reused, 200_000);
+
+        // Requesting 8 KiB selects the smaller 16 KiB buffer.
+        let reused_small = s.take_retained(8 << 10);
+        assert_eq!(reused_small.as_ptr(), small_ptr);
+        s.give_retained(reused_small, 8 << 10);
     }
 }
