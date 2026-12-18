@@ -864,7 +864,7 @@ pub(super) fn opposite(p: u8) -> u8 {
     }
 }
 
-type FxHashSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<FxHasher>>;
+pub(super) type FxHashSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<FxHasher>>;
 
 /// What holds in the block being walked: values that are a known bit there
 /// (direct-indexed by instruction ID: `0 = unknown, 1 = false, 2 = true`), and
@@ -1926,6 +1926,26 @@ impl Module {
                     p.run(self, "drop_dead", Self::drop_dead);
                 }
             }
+            // V5-C1: DXIL peak-live-scalar pressure-guided sinking & rematerialization.
+            // Triggers strictly in high-pressure regions (`peak_scalars >= 48`, matching
+            // `dxc_opt.rs`'s high-pressure boundary) with zero extra work on low-pressure shaders.
+            if passes & REUSE != 0 && !self.blocks.is_empty() {
+                const PRESSURE_SINK_THRESHOLD: usize = 48;
+                const PRESSURE_REMAT_THRESHOLD: usize = 48;
+                let mut pressure_changed = false;
+                pressure_changed |= p.run(self, "pressure_sink", |m| {
+                    let s = m.pressure_sink(PRESSURE_SINK_THRESHOLD);
+                    s.sunk_cross_block + s.sunk_intra_block > 0
+                });
+                pressure_changed |= p.run(self, "pressure_remat", |m| {
+                    let r = m.pressure_remat(PRESSURE_REMAT_THRESHOLD);
+                    r.remat_cross_block + r.remat_intra_block > 0
+                });
+                if pressure_changed {
+                    used_sink_remat = true;
+                    p.run(self, "drop_dead", Self::drop_dead);
+                }
+            }
             // Opt-in `Mangrove` live-range, latency, group & view-bases passes.
             if !self.blocks.is_empty() {
                 let mut late_changed = false;
@@ -2072,7 +2092,7 @@ impl Module {
         depth
     }
 
-    fn is_bound_handle(&self, id: u32) -> bool {
+    pub(super) fn is_bound_handle(&self, id: u32) -> bool {
         let Op::Call(f, args) = &self.insts[id as usize].op else {
             return false;
         };
@@ -2796,9 +2816,11 @@ impl Module {
         changed
     }
 
-    /// Wave E.1 occupancy-aware pressure estimator: separates 1-bit `i1` predicates
-    /// (NVIDIA hardware cliff at 7 predicate registers `P0..P6`) from 32/64-bit VGPRs
-    /// (`i64`/`f64` count as 2 VGPRs) and detects inline `RayQuery::Proceed` loops.
+    /// Occupancy-aware DXIL peak-live-scalar pressure estimator (`V5-C1`, backed by
+    /// [`pressure::ScalarPressure`]): counts 32-bit scalar equivalents (16-bit = 0.5,
+    /// 32-bit = 1, 64-bit = 2, struct/array = sum of elements, bound handles = 0),
+    /// separates 1-bit `i1` predicates (NVIDIA 7-predicate cliff `P0..P6`), tracks
+    /// loop-backedge scalar pressure, and detects inline `RayQuery::Proceed` loops.
     fn compute_pressure_profile(&self) -> PressureProfile {
         if self.blocks.is_empty() {
             return PressureProfile::default();
@@ -2807,173 +2829,25 @@ impl Module {
             .funcs
             .iter()
             .any(|f| f.name == "dx.op.rayQuery_Proceed" || f.name.starts_with("dx.op.rayQuery_"));
-        let tree = self.dominator_tree();
-        let (cross_idx, words, live_in, live_out, _peak_in_blk, peak_raw) =
-            self.compute_liveness_info(&tree);
-        if peak_raw == 0 {
+        let Some(p) = pressure::ScalarPressure::analyze(self) else {
             return PressureProfile {
                 est_vgprs: 0,
                 loop_backedge_vgprs: 0,
                 peak_predicates: 0,
                 has_rt_proceed,
             };
-        }
-        let ni = self.insts.len();
-        // Classify each counted scalar into `(vgpr_weight, is_predicate)`.
-        let mut vgpr_w = vec![0u8; ni];
-        let mut is_pred = vec![false; ni];
-        for id in 0..ni {
-            if !self.is_counted_scalar(id as u32) {
-                continue;
-            }
-            match &self.types[self.insts[id].ty.0 as usize] {
-                TypeDef::Int(1) => is_pred[id] = true,
-                TypeDef::Int(w) if *w > 32 => vgpr_w[id] = 2,
-                TypeDef::Double => vgpr_w[id] = 2,
-                _ => vgpr_w[id] = 1,
-            }
-        }
-        // Build reverse map from `cross_idx -> inst id` so we can weight cross-block live sets.
-        let n_cross = words * 64;
-        let mut cross_to_inst = vec![u32::MAX; n_cross];
-        for (id, &ci) in cross_idx.iter().enumerate() {
-            if ci != u32::MAX {
-                cross_to_inst[ci as usize] = id as u32;
-            }
-        }
-        let effects = self.effects();
-        let mut max_vgprs = 0usize;
-        let mut max_preds = 0usize;
-        let mut live_cross = vec![0u64; words];
-        let mut live_local: HashSet<u32> = HashSet::new();
-        for &b in &tree.order {
-            let mut cur_v = 0usize;
-            let mut cur_p = 0usize;
-            if words > 0 {
-                let bb = b * words;
-                for w in 0..words {
-                    let mut bits = live_out[bb + w];
-                    live_cross[w] = bits;
-                    while bits != 0 {
-                        let tz = bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        let ci = w * 64 + tz;
-                        let id = cross_to_inst[ci] as usize;
-                        if id < ni {
-                            cur_v += usize::from(vgpr_w[id]);
-                            cur_p += usize::from(is_pred[id]);
-                        }
-                    }
-                }
-            }
-            live_local.clear();
-            let add_val = |u: u32,
-                               live_cross: &mut [u64],
-                               live_local: &mut HashSet<u32>,
-                               cur_v: &mut usize,
-                               cur_p: &mut usize| {
-                let ui = u as usize;
-                if vgpr_w[ui] == 0 && !is_pred[ui] {
-                    return;
-                }
-                let ci = cross_idx[ui];
-                let newly_live = if ci != u32::MAX {
-                    let w = (ci as usize) / 64;
-                    let bit = 1u64 << (ci & 63);
-                    if live_cross[w] & bit == 0 {
-                        live_cross[w] |= bit;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    live_local.insert(u)
-                };
-                if newly_live {
-                    *cur_v += usize::from(vgpr_w[ui]);
-                    *cur_p += usize::from(is_pred[ui]);
-                }
-            };
-            if let Some(Term::CondBr(V::Inst(u), _, _)) = self.blocks[b].term {
-                add_val(u, &mut live_cross, &mut live_local, &mut cur_v, &mut cur_p);
-            }
-            max_vgprs = max_vgprs.max(cur_v);
-            max_preds = max_preds.max(cur_p);
-            for &id in self.blocks[b].body.iter().rev() {
-                let ii = id as usize;
-                let mut was_live = false;
-                if vgpr_w[ii] != 0 || is_pred[ii] {
-                    let ci = cross_idx[ii];
-                    if ci != u32::MAX {
-                        let w = (ci as usize) / 64;
-                        let bit = 1u64 << (ci & 63);
-                        if live_cross[w] & bit != 0 {
-                            live_cross[w] &= !bit;
-                            cur_v = cur_v.saturating_sub(usize::from(vgpr_w[ii]));
-                            cur_p = cur_p.saturating_sub(usize::from(is_pred[ii]));
-                            was_live = true;
-                        }
-                    } else if live_local.remove(&id) {
-                        cur_v = cur_v.saturating_sub(usize::from(vgpr_w[ii]));
-                        cur_p = cur_p.saturating_sub(usize::from(is_pred[ii]));
-                        was_live = true;
-                    }
-                }
-                if !was_live && !self.has_effect(&effects, id) {
-                    continue;
-                }
-                for_each_operand(&self.insts[ii].op, |v| {
-                    if let V::Inst(u) = v {
-                        add_val(u, &mut live_cross, &mut live_local, &mut cur_v, &mut cur_p);
-                    }
-                });
-                max_vgprs = max_vgprs.max(cur_v);
-                max_preds = max_preds.max(cur_p);
-            }
-        }
-        // V3-5.2: measure peak VGPRs live across any natural loop back-edge
-        // (`live_in` at every block dominated by itself through a back-edge predecessor).
-        let mut max_loop_backedge_vgprs = 0usize;
-        if words > 0 {
-            for &b in &tree.order {
-                let is_loop_header = tree.preds[b]
-                    .iter()
-                    .any(|&p| Self::dominates(&tree.idom, b, p));
-                if !is_loop_header {
-                    continue;
-                }
-                let mut hdr_v = 0usize;
-                let bb = b * words;
-                for w in 0..words {
-                    let mut bits = live_in[bb + w];
-                    while bits != 0 {
-                        let tz = bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        let ci = w * 64 + tz;
-                        let id = cross_to_inst[ci] as usize;
-                        if id < ni {
-                            hdr_v += usize::from(vgpr_w[id]);
-                        }
-                    }
-                }
-                max_loop_backedge_vgprs = max_loop_backedge_vgprs.max(hdr_v);
-            }
-        }
+        };
         PressureProfile {
-            est_vgprs: max_vgprs,
-            loop_backedge_vgprs: max_loop_backedge_vgprs,
-            peak_predicates: max_preds,
+            est_vgprs: p.peak_scalars,
+            loop_backedge_vgprs: p.max_loop_backedge_scalars,
+            peak_predicates: p.peak_predicates,
             has_rt_proceed,
         }
     }
 
     #[allow(dead_code)]
-    fn peak_live_scalars(&self) -> usize {
-        if self.blocks.is_empty() {
-            return 0;
-        }
-        let tree = self.dominator_tree();
-        self.compute_liveness_info(&tree).5
+    pub(crate) fn peak_live_scalars(&self) -> usize {
+        pressure::ScalarPressure::analyze(self).map_or(0, |p| p.peak_scalars)
     }
 
     fn count_invariant_heap_handles(&self) -> usize {
@@ -23885,5 +23759,120 @@ mod pr3145_tests {
             assert_eq!(s.m.blocks[b].body.iter().any(|&i| V::Inst(i) == y), mixed);
             let _ = s.m.write();
         }
+    }
+
+    #[test]
+    fn v5_c1_pipeline_reduces_peak_live_scalars_on_high_pressure_shader() {
+        // Synthetic high-pressure shader combining:
+        //  - 16 single-use pure address/shift/bitcast chains (sunk by `pressure_sink`)
+        //  - 12 multi-use host CBV + Ubfe + FpTrunc + legacyF16ToF32 values (rematted by `pressure_remat`)
+        // across a 40-scalar hot middle block (initial peak >= 70 scalars -> target <= 44!).
+        let mut s = crate::emit::shader::Shader::new(false);
+        let entry = s.entry;
+        let hot = s.m.new_block();
+        let use_blk = s.m.new_block();
+        let f16t = s.m.half();
+        let cbv_h = s.root_cbv_handle(0);
+        let cbuf_ret_f32 = s.m.named_struct("dx.types.CBufRet.f32", vec![s.t.f32; 4]);
+        let ptr_i = s.m.global("gi", s.t.i32, 3);
+        let ptr_f = s.m.global("gf", s.t.f32, 3);
+        let ptr_h = s.m.global("gh", f16t, 3);
+        let cond_v = s.m.load(entry, ptr_i);
+        let k0_c = s.m.i32(0);
+        let cond = s.m.cmp(entry, pred::NE, cond_v, k0_c);
+        let other = s.m.new_block();
+
+        let base_i = s.m.load(entry, ptr_i);
+        let base_f = s.m.load(entry, ptr_f);
+
+        // 16 single-use pure chains defined in `entry`, used only in `use_blk`.
+        let k2_sh = s.m.i32(2);
+        let mut sunk_chains = Vec::new();
+        for k in 1..=16u32 {
+            let ck = s.m.i32(k * 4);
+            let off = s.m.bin(entry, Bin::Add, base_i, ck);
+            let sh = s.m.bin(entry, Bin::Shl, off, k2_sh);
+            sunk_chains.push(sh);
+        }
+        // 4 host CBV lanes + 4 Ubfe + 4 legacyF16ToF32 read both in `entry` and `use_blk`.
+        let mut remat_f = Vec::new();
+        let mut remat_i = Vec::new();
+        let r0 = s.m.i32(0);
+        let cb = s.op(
+            entry,
+            "cbufferLoadLegacy.f32",
+            Attr::ReadOnly,
+            cbuf_ret_f32,
+            59,
+            &[cbv_h, r0],
+        );
+        for lane in 0..4u32 {
+            let x = s.m.extract(entry, cb, lane);
+            s.m.store(entry, ptr_f, x);
+            remat_f.push(x);
+        }
+        for k in 0..4u32 {
+            let w = s.m.i32(8);
+            let off = s.m.i32(k * 8);
+            let u = s.op(
+                entry,
+                "tertiary.i32",
+                Attr::ReadNone,
+                s.t.i32,
+                52,
+                &[w, off, base_i],
+            );
+            s.m.store(entry, ptr_i, u);
+            remat_i.push(u);
+        }
+        for k in 0..4u32 {
+            let src = if k == 0 {
+                base_i
+            } else {
+                let sh_k = s.m.i32(k * 4);
+                s.m.bin(entry, Bin::LShr, base_i, sh_k)
+            };
+            let u = s.op(entry, "legacyF16ToF32", Attr::ReadNone, s.t.f32, 131, &[src]);
+            s.m.store(entry, ptr_f, u);
+            remat_f.push(u);
+        }
+        let ht = s.m.cast(entry, Cast::FpTrunc, base_f, f16t);
+        s.m.store(entry, ptr_h, ht);
+        s.m.terminate(entry, Term::CondBr(cond, hot, other));
+
+        // 40 simultaneously live values in `hot` push peak > 70 scalars.
+        let pads: Vec<V> = (0..40).map(|_| s.m.load(hot, ptr_i)).collect();
+        for &p in &pads {
+            s.m.store(hot, ptr_i, p);
+        }
+        s.m.terminate(hot, Term::Br(use_blk));
+
+        s.m.terminate(other, Term::Ret);
+
+        s.m.store(use_blk, ptr_i, base_i);
+        s.m.store(use_blk, ptr_f, base_f);
+        s.m.store(use_blk, ptr_h, ht);
+        for &v in &sunk_chains {
+            s.m.store(use_blk, ptr_i, v);
+        }
+        for &v in &remat_i {
+            s.m.store(use_blk, ptr_i, v);
+        }
+        for &v in &remat_f {
+            s.m.store(use_blk, ptr_f, v);
+        }
+        s.m.terminate(use_blk, Term::Ret);
+
+        let before = s.m.peak_live_scalars();
+        let summary = s.m.optimise_with(DEAD | FOLD | REUSE | IDIOMS, &OptContext::default());
+        let after = s.m.peak_live_scalars();
+        s.m.verify().expect("valid SSA after V5-C1 pipeline");
+        assert!(summary.used_sink_remat, "high-pressure shader must trigger V5-C1 sink/remat");
+        assert!(before >= 68, "expected initial peak >= 68, got {before}");
+        assert!(
+            after <= before - 24,
+            "expected >= 24-scalar peak reduction: before={before} after={after}"
+        );
+        let _ = s.m.write();
     }
 }
