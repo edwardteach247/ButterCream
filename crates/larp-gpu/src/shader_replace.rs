@@ -1082,6 +1082,14 @@ pub(crate) fn folder() -> Result<PathBuf, String> {
     folder_with_kind().map(|(dir, _)| dir)
 }
 
+/// Non-shader metadata files shipped inside packaged replacement folders
+/// (`shipped-shaders.txt`, `README.md`) ignored during directory scans so
+/// release logs report `refused=0` without hiding misnamed `.dxil`/`.views`/`.interface` files.
+#[inline]
+fn is_ignored_metadata_file(name: &str) -> bool {
+    name.eq_ignore_ascii_case("shipped-shaders.txt") || name.eq_ignore_ascii_case("README.md")
+}
+
 fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
@@ -1100,7 +1108,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         .into_iter()
         .filter(|p| {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-            if name.ends_with(".quad.hlsl") || name.ends_with(".quad.dxil") {
+            if is_ignored_metadata_file(name) || name.ends_with(".quad.hlsl") || name.ends_with(".quad.dxil") {
                 return false;
             }
             if let Some((hash, stage, _)) = key(name, ".quad") {
@@ -4436,5 +4444,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn read_ignores_shipped_metadata_without_hiding_misnamed_shaders() {
+        assert!(is_ignored_metadata_file("shipped-shaders.txt"));
+        assert!(is_ignored_metadata_file("SHIPPED-SHADERS.TXT"));
+        assert!(is_ignored_metadata_file("README.md"));
+        assert!(!is_ignored_metadata_file("bad.dxil"));
+        assert!(!is_ignored_metadata_file("bad.views"));
+        assert!(!is_ignored_metadata_file("bad.interface"));
+        assert!(!is_ignored_metadata_file("random.txt"));
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let tmp = TempDir(std::env::temp_dir().join(format!("larp-sr-meta-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&tmp.0);
+        std::fs::create_dir_all(&tmp.0).unwrap();
+        std::fs::write(tmp.0.join("shipped-shaders.txt"), "02737aba304c298a.compute.dxil\n").unwrap();
+        std::fs::write(tmp.0.join("README.md"), "shader replacement metadata\n").unwrap();
+
+        let before = REFUSED.load(Relaxed);
+        let loaded = read(&tmp.0, true).expect("read metadata-only folder");
+        assert!(loaded.is_empty());
+        assert_eq!(REFUSED.load(Relaxed), before, "metadata files must not increment refused");
+
+        std::fs::write(tmp.0.join("not-a-hash.dxil"), b"bad").unwrap();
+        let loaded = read(&tmp.0, true).expect("read folder with misnamed dxil");
+        assert!(loaded.is_empty());
+        assert_eq!(REFUSED.load(Relaxed), before + 1, "misnamed .dxil must still be refused");
     }
 }
