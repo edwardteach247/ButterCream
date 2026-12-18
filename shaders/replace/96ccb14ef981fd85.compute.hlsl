@@ -41,6 +41,9 @@ static const uint _86[84] = { 0u, 1u, 2u, 3u, 0u, 1u, 2u, 3u, 0u, 0u, 0u, 0u, 1u
 ByteAddressBuffer _54 : register(t252, space1);
 RaytracingAccelerationStructure scene0 : register(t248, space1); // structure view 0 (.views): the pass's fixed view
 ByteAddressBuffer _62 : register(t255, space1);
+#define LARP_HAS_VIEW_STRIDES
+#define LARP_VIEW_STRIDES_BUF _62
+#include "intel_table_atomics.hlsli"
 cbuffer _69_71 : register(b0, space0)
 {
     float4 _71_m0[2] : packoffset(c0); // user data 0 to 7
@@ -7229,7 +7232,12 @@ void comp_main()
                     else
                     {
                         uint _22468;
+#ifdef LARP_COMMITTED_GUARD
+                        uint _22468_slot = min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT);
+                        intel_table_atomic_add(_22468_slot, shifted(_22468_slot, (min(0u, 2147483584u) >> 2u) * 4 + 0), countbits(_22450), _22468);
+#else
                         heap_uav_raw(min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedAdd(shifted(min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT), (min(0u, 2147483584u) >> 2u) * 4 + 0), countbits(_22450), _22468);
+#endif
                         _24222 = _22468;
                     }
                     _22469 = _24222;
@@ -7254,7 +7262,12 @@ void comp_main()
                     if (!_22487)
                     {
                         uint _22498;
+#ifdef LARP_COMMITTED_GUARD
+                        uint _22498_slot = min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT);
+                        intel_table_atomic_max(_22498_slot, shifted(_22498_slot, (min(4u, 2147483584u) >> 2u) * 4 + 0), _22482, _22498);
+#else
                         heap_uav_raw(min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedMax(shifted(min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT), (min(4u, 2147483584u) >> 2u) * 4 + 0), _22482, _22498);
+#endif
                     }
                     bool _22500 = _22333 ? (!_22423) : true;
                     if (!(_15594 ? (_22317 ? (_22319 || _22500) : _22500) : true))
@@ -7279,7 +7292,12 @@ void comp_main()
                             else
                             {
                                 uint _22534;
+#ifdef LARP_COMMITTED_GUARD
+                                uint _22534_slot = min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT);
+                                intel_table_atomic_add(_22534_slot, shifted(_22534_slot, (_453 >> 2u) * 4 + 0), countbits(_22518), _22534);
+#else
                                 heap_uav_raw(min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedAdd(shifted(min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT), (_453 >> 2u) * 4 + 0), countbits(_22518), _22534);
+#endif
                                 _24221 = _22534;
                             }
                             _22535 = _24221;

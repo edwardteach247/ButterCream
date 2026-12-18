@@ -119,6 +119,8 @@ static uint _491;
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
 ByteAddressBuffer view_strides : register(t255, space1);
+#define LARP_HAS_VIEW_STRIDES
+#include "intel_table_atomics.hlsli"
 cbuffer _57_59 : register(b0, space0)
 {
     float4 _59_m0[5] : packoffset(c0);
@@ -3142,7 +3144,11 @@ void comp_main()
                         uint _3587 = _3538 * 4u;
                         uint _3588 = _3587 + _3586;
                         uint _3594;
+#ifdef LARP_COMMITTED_GUARD
+                        intel_table_atomic_add(min(_3575, NULL_SLOT), (min(((_3588 < _3586) ? _3587 : _3588), 2147483584u) >> 2u) * 4 + 0, 1u, _3594);
+#else
                         heap_RWByteAddressBuffer(min(_3575, NULL_SLOT)).InterlockedAdd((min(((_3588 < _3586) ? _3587 : _3588), 2147483584u) >> 2u) * 4 + 0, 1u, _3594);
+#endif
                     }
                     uint _3602 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u;
                     _66[_3602 >> 2u] = 4294967295u;
@@ -3385,7 +3391,11 @@ void comp_main()
                             uint _4194 = _400 * 4u;
                             uint _4195 = _4194 + _4193;
                             uint _4201;
+#ifdef LARP_COMMITTED_GUARD
+                            intel_table_atomic_add(min(_4183, NULL_SLOT), (min(((_4195 < _4193) ? _4194 : _4195), 2147483584u) >> 2u) * 4 + 0, 1u, _4201);
+#else
                             heap_RWByteAddressBuffer(min(_4183, NULL_SLOT)).InterlockedAdd((min(((_4195 < _4193) ? _4194 : _4195), 2147483584u) >> 2u) * 4 + 0, 1u, _4201);
+#endif
                             _4202 = _4172;
                         }
                         else
@@ -3826,7 +3836,11 @@ void comp_main()
                         uint _4821 = _400 * 4u;
                         uint _4822 = _4821 + _4820;
                         uint _4828;
+#ifdef LARP_COMMITTED_GUARD
+                        intel_table_atomic_add(min(_4810, NULL_SLOT), (min(((_4822 < _4820) ? _4821 : _4822), 2147483584u) >> 2u) * 4 + 0, _4786, _4828);
+#else
                         heap_RWByteAddressBuffer(min(_4810, NULL_SLOT)).InterlockedAdd((min(((_4822 < _4820) ? _4821 : _4822), 2147483584u) >> 2u) * 4 + 0, _4786, _4828);
+#endif
                     }
                     float _4829 = asfloat(_2027);
                     float _4830 = 2047.0f * _4829;

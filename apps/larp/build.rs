@@ -770,6 +770,8 @@ fn replacements() {
         "indirection/heap-2097152/6_10",
         "intel",
         "intel/heap-2097152",
+        "intel/indirection",
+        "intel/indirection/heap-2097152",
         "battlemage",
         "battlemage/heap-2097152",
         "battlemage/indirection",
@@ -921,8 +923,9 @@ fn replacements() {
                 );
             }
         }
-        // W8B-6 (02-larpcity #6591): Intel Arc Windows guarded variants (`intel/`).
-        if source.contains("LARP_COMMITTED_GUARD") {
+        // W8B-6 (02-larpcity #6591) & W11B-3 (51-larp-battlemage b28bbe2, bf77580):
+        // Intel Arc Windows guarded variants (`intel/`), plus AMD-guarded RTGI gathers (W11B-6a).
+        if source.contains("LARP_COMMITTED_GUARD") || source.contains("intel_table_atomics.hlsli") {
             queue_file(path, from, out.join("intel"), &file_name, profile, CompilerTier::Default, INTEL_DEFINES);
             if uses_indirection {
                 queue_file(

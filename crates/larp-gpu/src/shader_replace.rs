@@ -1920,6 +1920,30 @@ pub(crate) fn has_file(hash: &str, stage: &str) -> bool {
         .is_some()
 }
 
+/// Ensures `SLOT_SHIFTS` (`t253, space1`) and `SLOT_STRIDES` (`t255, space1`, W11B-3
+/// `intel_table_atomics.hlsli`) are present in `root_srvs` when a replacement DXIL
+/// binds them on a program that already uses the view heap or descriptor tables.
+fn ensure_heap_table_srvs(bindings: &[Binding], has_table_or_heap: bool, root_srvs: &mut Vec<u8>) {
+    if !(has_table_or_heap
+        || root_srvs.contains(&SLOT_TABLES)
+        || root_srvs.contains(&SLOT_STRIDES)
+        || root_srvs.contains(&SLOT_SHIFTS))
+    {
+        return;
+    }
+    for slot in [SLOT_SHIFTS, SLOT_STRIDES] {
+        let wants = bindings.iter().any(|b| {
+            b.kind == 4
+                && b.space == ROOT_CBV_SPACE
+                && !b.structure
+                && (b.lower..=b.upper).contains(&u32::from(slot))
+        });
+        if wants && !root_srvs.contains(&slot) {
+            root_srvs.push(slot);
+        }
+    }
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -2018,21 +2042,8 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         with.root_srvs.sort_unstable();
         with.root_srvs.dedup();
     }
-    let wants_shifts = file.bindings.iter().any(|b| {
-        b.kind == 4
-            && b.space == ROOT_CBV_SPACE
-            && !b.structure
-            && (b.lower..=b.upper).contains(&u32::from(SLOT_SHIFTS))
-    });
-    if wants_shifts
-        && !with.root_srvs.contains(&SLOT_SHIFTS)
-        && (file.heap
-            || with.root_srvs.contains(&SLOT_TABLES)
-            || with.root_srvs.contains(&SLOT_STRIDES)
-            || with.user_data.iter().any(|u| u.root == RootType::Table))
-    {
-        with.root_srvs.push(SLOT_SHIFTS);
-    }
+    let has_table_or_heap = file.heap || with.user_data.iter().any(|u| u.root == RootType::Table);
+    ensure_heap_table_srvs(&file.bindings, has_table_or_heap, &mut with.root_srvs);
     let undeclared = file.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
@@ -3404,5 +3415,227 @@ mod tests {
             let sel_off = select_ser_raygen_for(f, false, false).unwrap();
             assert_eq!(sel_off.path, tmp.0.join(AT_6_9).join(format!("{hash}.raygen.dxil")));
         }
+    }
+
+    #[test]
+    fn ensure_heap_table_srvs_adds_shifts_and_strides_when_bound() {
+        let raw_srv = |reg: u8| Binding {
+            kind: 4,
+            space: ROOT_CBV_SPACE,
+            lower: u32::from(reg),
+            upper: u32::from(reg),
+            structure: false,
+        };
+        let wants_both = [raw_srv(SLOT_SHIFTS), raw_srv(SLOT_STRIDES)];
+        let wants_shifts_only = [raw_srv(SLOT_SHIFTS)];
+
+        // Program with neither view heap nor table SRVs stays untouched.
+        let mut none = Vec::new();
+        ensure_heap_table_srvs(&wants_both, false, &mut none);
+        assert!(none.is_empty());
+
+        // Base DXIL without `t255` does not receive `SLOT_STRIDES`.
+        let mut base = vec![SLOT_TABLES];
+        ensure_heap_table_srvs(&wants_shifts_only, false, &mut base);
+        assert_eq!(base, vec![SLOT_TABLES, SLOT_SHIFTS]);
+
+        // Intel/guarded DXIL binding `t255` receives `SLOT_STRIDES` once without duplicates.
+        let mut guarded = vec![SLOT_TABLES, SLOT_SHIFTS];
+        ensure_heap_table_srvs(&wants_both, false, &mut guarded);
+        assert_eq!(guarded, vec![SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES]);
+
+        // Structure/RTAS binding at the same register is not treated as a raw table SRV.
+        let struct_srv = [Binding {
+            kind: 4,
+            space: ROOT_CBV_SPACE,
+            lower: u32::from(SLOT_STRIDES),
+            upper: u32::from(SLOT_STRIDES),
+            structure: true,
+        }];
+        let mut heap_only = Vec::new();
+        ensure_heap_table_srvs(&struct_srv, true, &mut heap_only);
+        assert!(heap_only.is_empty());
+    }
+
+    /// W11B-3 (`51-larp-battlemage bf77580`, GPL-3.0-or-later): ensures every raw heap
+    /// `.Interlocked*` site in `shaders/replace/` and `shaders/replace/battlemage/` is
+    /// routed through `intel_table_atomics.hlsli` under `LARP_COMMITTED_GUARD`, and that
+    /// `intel_table_atomics.hlsli` masks `SLOT_STRIDES` with ButterCreme's 26-bit
+    /// `VIEW_STRIDE_BITS` (`0x03ffffffu`), never upstream's 30-bit mask.
+    #[test]
+    fn intel_table_atomics_guard_covers_heap_raw_interlocked_sites() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum PpBranch {
+            GuardThen,
+            GuardElse,
+            Other,
+        }
+
+        fn strip_comments(raw_line: &str, in_block_comment: &mut bool) -> String {
+            let mut out = String::with_capacity(raw_line.len());
+            let mut rest = raw_line;
+            while !rest.is_empty() {
+                if *in_block_comment {
+                    if let Some(end) = rest.find("*/") {
+                        rest = &rest[end + 2..];
+                        *in_block_comment = false;
+                    } else {
+                        break;
+                    }
+                } else {
+                    let block = rest.find("/*");
+                    let line = rest.find("//");
+                    match (block, line) {
+                        (Some(b), Some(l)) if b < l => {
+                            out.push_str(&rest[..b]);
+                            rest = &rest[b + 2..];
+                            *in_block_comment = true;
+                        }
+                        (_, Some(l)) => {
+                            out.push_str(&rest[..l]);
+                            break;
+                        }
+                        (Some(b), None) => {
+                            out.push_str(&rest[..b]);
+                            rest = &rest[b + 2..];
+                            *in_block_comment = true;
+                        }
+                        (None, None) => {
+                            out.push_str(rest);
+                            break;
+                        }
+                    }
+                }
+            }
+            out
+        }
+
+        let replace_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("shaders")
+            .join("replace");
+        assert!(replace_dir.is_dir(), "missing {}", replace_dir.display());
+
+        // Verify `intel_table_atomics.hlsli` code uses `0x03ffffffu` (VIEW_STRIDE_BITS), not 30-bit.
+        assert_eq!(larp_shader::emit::VIEW_STRIDE_BITS, 0x03ff_ffffu32);
+        let helper_src =
+            std::fs::read_to_string(replace_dir.join("intel_table_atomics.hlsli")).expect("read intel_table_atomics.hlsli");
+        let mut helper_in_block = false;
+        let helper_code: String = helper_src
+            .lines()
+            .map(|l| strip_comments(l, &mut helper_in_block))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let helper_lower = helper_code.to_ascii_lowercase();
+        assert!(
+            helper_lower.contains("0x03ffffffu"),
+            "intel_table_atomics.hlsli must mask VIEW_STRIDE_BITS with 0x03ffffffu"
+        );
+        assert!(
+            !helper_lower.contains("0x3fffffff"),
+            "intel_table_atomics.hlsli must not mask VIEW_STRIDE_BITS with 0x3fffffff"
+        );
+
+        // Upstream-exempt water-tile raw counters (`51-larp-battlemage bf77580`) plus 4
+        // ButterCreme-specific single-dword/structured raw UAV counters (not >=64-bin typed R32_UINT).
+        let exempt = [
+            "1aa247ed3653b616.compute.hlsl",
+            "d3c330847c597f3c.compute.hlsl",
+            "ecbdc68c0c21db6f.compute.hlsl",
+            "2620618869072a85.compute.hlsl",
+            "2809db6c31de483d.compute.hlsl",
+            "71883e40620a567a.compute.hlsl",
+            "8dd8d739047fe557.compute.hlsl",
+        ];
+
+        let mut offenders = Vec::new();
+        for (prefix, dir) in [("", replace_dir.clone()), ("battlemage/", replace_dir.join("battlemage"))] {
+            if !dir.is_dir() {
+                continue;
+            }
+            for entry in std::fs::read_dir(&dir).expect("read shader dir") {
+                let path = entry.expect("dir entry").path();
+                if path.extension().and_then(|e| e.to_str()) != Some("hlsl") {
+                    continue;
+                }
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if exempt.contains(&name) {
+                    continue;
+                }
+
+                let src = std::fs::read_to_string(&path).expect("read hlsl");
+                let mut stack: Vec<PpBranch> = Vec::new();
+                let mut in_block_comment = false;
+                let mut in_intel_helper = false;
+                let mut helper_brace_depth: i32 = 0;
+
+                for (idx, raw_line) in src.lines().enumerate() {
+                    let stripped = strip_comments(raw_line, &mut in_block_comment);
+                    let code = stripped.trim();
+                    if let Some(dir_line) = code.strip_prefix('#') {
+                        let dir_line = dir_line.trim_start();
+                        if let Some(rest) = dir_line.strip_prefix("ifdef") {
+                            let ident = rest.split_whitespace().next().unwrap_or("");
+                            stack.push(if ident == "LARP_COMMITTED_GUARD" {
+                                PpBranch::GuardThen
+                            } else {
+                                PpBranch::Other
+                            });
+                        } else if let Some(rest) = dir_line.strip_prefix("ifndef") {
+                            let ident = rest.split_whitespace().next().unwrap_or("");
+                            stack.push(if ident == "LARP_COMMITTED_GUARD" {
+                                PpBranch::GuardElse
+                            } else {
+                                PpBranch::Other
+                            });
+                        } else if dir_line.starts_with("if") {
+                            stack.push(PpBranch::Other);
+                        } else if dir_line.starts_with("else") {
+                            if let Some(top) = stack.last_mut() {
+                                *top = match *top {
+                                    PpBranch::GuardThen => PpBranch::GuardElse,
+                                    PpBranch::GuardElse => PpBranch::GuardThen,
+                                    PpBranch::Other => PpBranch::Other,
+                                };
+                            }
+                        } else if dir_line.starts_with("endif") {
+                            stack.pop();
+                            if !stack.contains(&PpBranch::GuardThen) {
+                                in_intel_helper = false;
+                                helper_brace_depth = 0;
+                            }
+                        }
+                        continue;
+                    }
+
+                    if stack.contains(&PpBranch::GuardThen) && code.starts_with("void intel_table_atomic_") {
+                        in_intel_helper = true;
+                        helper_brace_depth = 0;
+                    }
+                    if in_intel_helper {
+                        helper_brace_depth += code.matches('{').count() as i32;
+                        helper_brace_depth -= code.matches('}').count() as i32;
+                        if helper_brace_depth <= 0 && code.contains('}') {
+                            in_intel_helper = false;
+                        }
+                        continue;
+                    }
+
+                    if stack.contains(&PpBranch::GuardElse) {
+                        continue;
+                    }
+                    if code.contains(".Interlocked") && !code.contains("rt_counts.Interlocked") {
+                        offenders.push(format!("{prefix}{name}:{}: {code}", idx + 1));
+                    }
+                }
+            }
+        }
+
+        assert!(
+            offenders.is_empty(),
+            "Unguarded raw heap .Interlocked* calls found outside #else of LARP_COMMITTED_GUARD:\n{}",
+            offenders.join("\n")
+        );
     }
 }
