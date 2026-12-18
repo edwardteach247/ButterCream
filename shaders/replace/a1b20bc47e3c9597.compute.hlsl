@@ -52,7 +52,9 @@ float4 table_cbv(uint e, uint row)
     ByteAddressBuffer b = ResourceDescriptorHeap[min(placed ? HEAP_VIEW_SLOT : e, NULL_SLOT)];
     return asfloat(b.Load4((placed ? (e << 4u) : 0u) + (row << 4u)));
 }
-RWBuffer<float4> heap_rwbuf(uint i) { RWBuffer<float4> r = ResourceDescriptorHeap[i]; return r; }
+// W11B-2 (`47-clancy-larp 5229120`, after `VIne-xmem 0eb13b2`): the tile list (table 0 dword 480,
+// +0x780) is an R32_UINT view; read as unsigned integers rather than through a float4 handle.
+RWBuffer<uint> heap_rwbuf_uint(uint i) { RWBuffer<uint> r = ResourceDescriptorHeap[i]; return r; }
 RWTexture2D<float4> heap_rwtex2d(uint i) { RWTexture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 // The bytes (0, 4, 8 or 12) by which the raw view at each host view heap slot begins before the
 // console's view (larp_shader::emit::SLOT_SHIFTS, t253 space1): added to every byte offset through a
@@ -201,23 +203,14 @@ void comp_main()
     uint _126 = _122.w;
     uint4 _129 = asuint(_52_m0[3u]);
     uint _130 = _129.x;
-    uint _203;
-    uint _204;
-    uint _205;
-    if (firstbitlow(WaveActiveBallot(true).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
-    {
-        uint _175 = min(asuint(asfloat(_39.Load<uint>((min((((_89 + 64u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
-        uint _192 = WaveReadLaneFirst(asuint(heap_rwbuf(min(asuint(asfloat(_39.Load<uint>((min((((_119 + 1920u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[min((asuint(asfloat(heap_srv_raw(_175).Load<uint>(shifted(_175, (min(((asuint(table_cbv(asuint(asfloat(_39.Load<uint>((min((((_89 + 352u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 0u)).x & 31u) << 3u), 2147483584u) >> 2u) * 4 + 0)))) + (_75 >> 1u)), 134217727u)].xxxx.x));
-        _203 = (_192 >> 16u) & 65535u;
-        _204 = ((_192 >> 8u) & 255u) << 4u;
-        _205 = (_192 & 255u) << 4u;
-    }
-    else
-    {
-        _203 = 0u;
-        _204 = 0u;
-        _205 = 0u;
-    }
+    // W11B-2 (`50-larp-nerr cf9082b1`): the tile record is strictly group-uniform (addresses
+    // depend only on the group id), so every lane loads it directly instead of the
+    // first-active-lane WaveReadLaneFirst chain, preserving BC's `NULL_SLOT` bound.
+    uint _175 = min(asuint(asfloat(_39.Load<uint>((min((((_89 + 64u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
+    uint _192 = heap_rwbuf_uint(min(asuint(asfloat(_39.Load<uint>((min((((_119 + 1920u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[min((asuint(asfloat(heap_srv_raw(_175).Load<uint>(shifted(_175, (min(((asuint(table_cbv(asuint(asfloat(_39.Load<uint>((min((((_89 + 352u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 0u)).x & 31u) << 3u), 2147483584u) >> 2u) * 4 + 0)))) + (_75 >> 1u)), 134217727u)];
+    uint _203 = (_192 >> 16u) & 65535u;
+    uint _204 = ((_192 >> 8u) & 255u) << 4u;
+    uint _205 = (_192 & 255u) << 4u;
     uint _211 = min(asuint(asfloat(_39.Load<uint>((_97 >> 2u) * 4 + 0))), NULL_SLOT);
     uint _213 = min(68u, 2147483584u);
     uint _219 = min(72u, 2147483584u);
@@ -225,9 +218,9 @@ void comp_main()
     float _230 = asfloat(heap_srv_raw(_211).Load<uint>(shifted(_211, (_225 >> 2u) * 4 + 0)));
     uint _231 = min(80u, 2147483584u);
     float _236 = asfloat(heap_srv_raw(_211).Load<uint>(shifted(_211, (_231 >> 2u) * 4 + 0)));
-    uint _237 = WaveReadLaneFirst(_205);
-    uint _238 = WaveReadLaneFirst(_204);
-    uint _239 = WaveReadLaneFirst(_203);
+    uint _237 = _205;
+    uint _238 = _204;
+    uint _239 = _203;
     uint _240 = _237 + ((_84 % 8u) << 1u);
     uint _241 = _238 + ((((_84 / 8u) % 4u) << 1u) + ((_75 << 3u) & 8u));
     bool _244 = asfloat(heap_srv_raw(_211).Load<uint>(shifted(_211, (_213 >> 2u) * 4 + 0))) > float(_240);
@@ -603,7 +596,7 @@ void comp_main()
                     // Outputs at X: v24 (triangle) and v25 (instance) committed ? 1 : 0; the committed hit's
                     // instance +52 and triangle +48 >> 8 for the record reads after X (site1_contribution,
                     // site1_geometry); v27 (t) is dead after X.
-                    float rq_tmin = _1065;
+                    float rq_tmin = (_1065 > 0.0f || isnan(_1065)) ? _1065 : 0.0f;
                     float rq_tmax = 4096.0f - _1065;
                     float3 rq_origin = float3(_1090, _1100, _1098);
                     float3 rq_direction = float3(_932, _927, _939);
@@ -1204,7 +1197,7 @@ void comp_main()
                                     // of structure view 0. The ray: origin v17 v18 v19, direction v14 v15 v16, t min v23 (0x36D0),
                                     // t max v28 = 4096 - v23 (0x36D8). As site 1 otherwise. Outputs at X: v25 (triangle) and v26
                                     // (instance) committed ? 1 : 0, and the committed hit's fields for the reads after X.
-                                    float rq_tmin = _8262;
+                                    float rq_tmin = (_8262 > 0.0f || isnan(_8262)) ? _8262 : 0.0f;
                                     float rq_tmax = 4096.0f - _8262;
                                     float3 rq_origin = float3(_8293, _8291, _8289);
                                     float3 rq_direction = float3(_932, _927, _939);
