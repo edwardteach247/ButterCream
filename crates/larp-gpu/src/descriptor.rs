@@ -4005,6 +4005,56 @@ pub(crate) fn is_live_placed_buffer(handle: u64) -> bool {
     }
 }
 
+/// Like [`is_live_placed_buffer`], caching kind-0 (`VIEWS` table entry) liveness
+/// by `(generation << 32) | i` across one `heap_pass` `slots.retain` pass so
+/// thousands of stale slots sharing view-table entries acquire `VIEWS.read()`
+/// at most once per unique entry.
+pub(crate) fn is_live_placed_buffer_cached(
+    handle: u64,
+    cache: &mut crate::host::FastMap<u64, bool>,
+) -> bool {
+    if handle == 0 {
+        return false;
+    }
+    let [tag, i, generation] = read_record::<3>(handle);
+    if tag != VIEW_TAG {
+        return false;
+    }
+    match generation >> KIND_SHIFT {
+        0 => {
+            let key = (u64::from(generation) << 32) | u64::from(i);
+            if let Some(&live) = cache.get(&key) {
+                return live;
+            }
+            let live = if !bound::placed_active() {
+                let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+                views.list.get(i).is_some_and(|(view, current)| {
+                    current == generation
+                        && matches!(view, View::Placed(_, resource, _) if resource[0] == 1)
+                })
+            } else {
+                matches!(view_at(i, generation), Some(View::Placed(_, resource, _)) if resource[0] == 1)
+            };
+            cache.insert(key, live);
+            live
+        }
+        CONSTANT => false,
+        PLACED => {
+            if is_ring_named(i, generation) {
+                let bits = payload(i, generation) & ((1 << PLACED_ADDRESS_BITS) - 1);
+                matches!(setnames::view(bits), Some(View::Placed(_, resource, _)) if resource[0] == 1)
+            } else {
+                placed_buffer_shape(i, generation).is_some()
+            }
+        }
+        MIP => {
+            let p = payload(i, generation);
+            shape_at((p >> PLACED_ADDRESS_BITS) as usize).is_some_and(|(w, _)| w.0[0] == 1)
+        }
+        _ => false,
+    }
+}
+
 /// The address in the record words `i` and `generation`, if they name a
 /// view of placed memory whole ([`placed_words`]).
 pub(crate) fn placed_address(i: u32, generation: u32) -> Option<u64> {
@@ -5356,5 +5406,29 @@ mod null_view_tests {
             parse_raw_record(&staged_raw),
             ParsedRecord::Staged(Record { i: 42, generation: 1, carried: [7, 8, 9, 10, 11] })
         ));
+    }
+
+    #[test]
+    fn is_live_placed_buffer_cached_matches_uncached_and_caches_kind0() {
+        let mut cache = crate::host::FastMap::default();
+        assert!(!is_live_placed_buffer_cached(0, &mut cache));
+        assert!(cache.is_empty());
+
+        let mut rec = [VIEW_TAG, 0xDEAD, 1u32, 0, 0, 0, 0, 0];
+        let handle = rec.as_ptr() as u64;
+        assert_eq!(is_live_placed_buffer(handle), is_live_placed_buffer_cached(handle, &mut cache));
+        assert_eq!(cache.len(), 1);
+        // Repeat lookup hits cache cleanly without inserting another entry.
+        let key = (1u64 << 32) | 0xDEADu64;
+        assert_eq!(cache.get(&key), Some(&false));
+        assert!(!is_live_placed_buffer_cached(handle, &mut cache));
+        assert_eq!(cache.len(), 1);
+
+        // Constant inline record does not insert into kind-0 cache.
+        let [ci, cg] = constant_words(0x1_2345_6700, 512).unwrap();
+        rec[1] = ci;
+        rec[2] = cg;
+        assert!(!is_live_placed_buffer_cached(rec.as_ptr() as u64, &mut cache));
+        assert_eq!(cache.len(), 1);
     }
 }

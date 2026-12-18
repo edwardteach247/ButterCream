@@ -5373,14 +5373,43 @@ fn process_heap_mirror_chunks(job: &HeapMirrorJob) {
     }
 }
 
+/// Reclaims any unclaimed dispatch tickets after all chunks are exhausted, then
+/// spins briefly before falling back to `done_cv.wait` for helpers still running
+/// their final chunk. Prevents `larp-heap-pass` from stalling for milliseconds on
+/// sleeping helpers that have zero work left to process.
+fn reclaim_and_wait_helpers(shared: &HeapMirrorShared) {
+    if shared.active_helpers.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let unclaimed = {
+        let mut g = shared.dispatch.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut g.tickets, 0)
+    };
+    if unclaimed != 0 && shared.active_helpers.fetch_sub(unclaimed, Ordering::AcqRel) == unclaimed {
+        return;
+    }
+    for _ in 0..256 {
+        if shared.active_helpers.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        std::hint::spin_loop();
+    }
+    if shared.active_helpers.load(Ordering::Acquire) != 0 {
+        let mut done = shared.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+        while shared.active_helpers.load(Ordering::Acquire) != 0 {
+            done = shared.done_cv.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
 impl HeapMirrorPool {
     fn get() -> &'static HeapMirrorPool {
         static POOL: std::sync::OnceLock<HeapMirrorPool> = std::sync::OnceLock::new();
         POOL.get_or_init(|| {
             let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-            // Allow up to 7 helpers (8 total threads with caller) at frame priority so
-            // massive 40k+ slot `all=true` world-entry sweeps scale across cores while
-            // small normal passes still wake only 0-1 helpers.
+            // Allow up to 7 helpers (8 total threads with caller) at above-normal priority
+            // (matching `larp-heap-pass`) so massive sweeps scale without priority-inversion
+            // stalls when `larp-heap-pass` waits on helpers while recording workers are busy.
             let helpers = (logical / 2).clamp(1, 7);
             let shared: &'static HeapMirrorShared = Box::leak(Box::new(HeapMirrorShared {
                 dispatch: std::sync::Mutex::new(HeapMirrorDispatch { epoch: 0, tickets: 0 }),
@@ -5404,6 +5433,15 @@ impl HeapMirrorPool {
                     .name(format!("larp-heap-mirror-{i}"))
                     .spawn(move || {
                         crate::host::frame_thread();
+                        // Match `larp-heap-pass` (`THREAD_PRIORITY_ABOVE_NORMAL`) so helpers
+                        // aren't starved by recording threads while `larp-heap-pass` waits on them.
+                        #[cfg(windows)]
+                        unsafe {
+                            use windows_sys::Win32::System::Threading::{
+                                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                            };
+                            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                        }
                         let mut seen = 0u64;
                         loop {
                             {
@@ -5489,13 +5527,9 @@ impl HeapMirrorPool {
         struct WaitHelpers(&'static HeapMirrorShared);
         impl Drop for WaitHelpers {
             fn drop(&mut self) {
-                if self.0.active_helpers.load(Ordering::Acquire) != 0 {
-                    let mut done = self.0.done_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    while self.0.active_helpers.load(Ordering::Acquire) != 0 {
-                        done = self.0.done_cv.wait(done).unwrap_or_else(|e| e.into_inner());
-                    }
-                }
-                // SAFETY: all woken helpers have finished; scrub dangling pointers.
+                reclaim_and_wait_helpers(self.0);
+                // SAFETY: all claimed helpers have finished and unclaimed tickets were zeroed;
+                // scrub dangling pointers under `dispatch`.
                 let mut g = self.0.dispatch.lock().unwrap_or_else(|e| e.into_inner());
                 g.tickets = 0;
                 unsafe {
@@ -5951,6 +5985,38 @@ fn record_heap_pass_stats(
     }
 }
 
+/// Conflict-free per-pass `(from, to) -> bool` cache backed by a reusable
+/// `FastMap` plus a 1-entry inline MRU slot (`(0, 0)` is an unused sentinel
+/// because `should_skip_stale_taken_slot` guarantees `to > from`). Eliminates
+/// 32-entry direct-mapped thrashing against `regions::touches_taken` /
+/// `shadow::keep_mirror` during `run_heap_pass_core` `slots.retain`.
+struct StaleWatchBoolCache<'a> {
+    last: ((u64, u64), bool),
+    map: &'a mut crate::host::FastMap<(u64, u64), bool>,
+}
+
+impl<'a> StaleWatchBoolCache<'a> {
+    #[inline(always)]
+    fn new(map: &'a mut crate::host::FastMap<(u64, u64), bool>) -> Self {
+        map.clear();
+        Self { last: ((0, 0), false), map }
+    }
+
+    #[inline(always)]
+    fn get_or_compute(&mut self, from: u64, to: u64, f: impl FnOnce(u64, u64) -> bool) -> bool {
+        let key = (from, to);
+        if self.last.0 == key {
+            return self.last.1;
+        }
+        let v = match self.map.entry(key) {
+            std::collections::hash_map::Entry::Occupied(o) => *o.get(),
+            std::collections::hash_map::Entry::Vacant(vac) => *vac.insert(f(from, to)),
+        };
+        self.last = (key, v);
+        v
+    }
+}
+
 /// Core once-per-frame descriptor-heap buffer sweep (`Picks` update + descriptor
 /// mirroring + cached span snapshot). Runs either on `larp-heap-pass` (default)
 /// or inline when `LARP_HEAP_PASS_ASYNC=0`.
@@ -5978,14 +6044,13 @@ fn run_heap_pass_core(
         || !picks.retry.is_empty()
         || changes.as_ref().is_none_or(|c| !c.ranges.is_empty() || !c.taken.is_empty())
         || entries.as_ref().is_none_or(|e| !e.is_empty());
-    let mut written_slots = if may_add_non_written && written > 0 {
-        let mut ws = slots.clone();
-        ws.sort_unstable();
-        ws.dedup();
-        ws
-    } else {
-        Vec::new()
-    };
+    let mut written_slots = std::mem::take(&mut picks.written_scratch);
+    written_slots.clear();
+    if may_add_non_written && written > 0 {
+        written_slots.extend_from_slice(&slots);
+        written_slots.sort_unstable();
+        written_slots.dedup();
+    }
     slots.append(&mut picks.retry);
     let mut why = [0u64; 5];
     let all = match (picks.passes, changes, entries) {
@@ -6055,48 +6120,52 @@ fn run_heap_pass_core(
     // Fast skip: if every slot came from `buffer_changes()`, `was_written` is
     // true for all of them so `defer_taken` can never fire.
     if may_add_non_written && slots.len() > written_slots.len() {
-        /// Small stack-allocated 32-entry direct-mapped cache for `(from, to) -> bool`
-        /// queries during `slots.retain` (`(0, 0)` is an unused sentinel because
-        /// `should_skip_stale_taken_slot` guarantees `to > from`). Avoids repeated
-        /// `regions::touches_taken` / `shadow::keep_mirror` lock+BTreeMap lookups
-        /// when thousands of stale slots sorted by descriptor index interleave
-        /// multiple distinct watch ranges.
-        struct WatchBoolCache([((u64, u64), bool); 32]);
-        impl WatchBoolCache {
-            #[inline(always)]
-            fn get_or_compute(&mut self, from: u64, to: u64, f: impl FnOnce(u64, u64) -> bool) -> bool {
-                let idx = (((from >> 6) ^ (to >> 6) ^ (from >> 18)) as usize) & 31;
-                let entry = &mut self.0[idx];
-                if entry.0 == (from, to) {
-                    return entry.1;
-                }
-                let v = f(from, to);
-                *entry = ((from, to), v);
-                v
-            }
-        }
         let mut w_pos = 0usize;
-        let mut taken_cache = WatchBoolCache([((0, 0), false); 32]);
-        let mut reg_cache = WatchBoolCache([((0, 0), false); 32]);
-        slots.retain(|&index| {
-            while w_pos < written_slots.len() && written_slots[w_pos] < index {
-                w_pos += 1;
-            }
-            let was_written = w_pos < written_slots.len() && written_slots[w_pos] == index;
-            !picks.defer_taken(
-                index,
-                was_written,
-                |from, to| {
-                    taken_cache.get_or_compute(from, to, |from, to| {
-                        crate::regions::touches_taken(from as usize, (to - from) as usize)
-                    })
-                },
-                |from, to| {
-                    reg_cache.get_or_compute(from, to, |from, to| crate::shadow::keep_mirror(from, to - from))
-                },
-                || heap.handle(index).is_some_and(crate::descriptor::is_live_placed_buffer),
-            )
-        });
+        let mut taken_map = std::mem::take(&mut picks.taken_watch_cache);
+        let mut reg_map = std::mem::take(&mut picks.reg_watch_cache);
+        let mut live_placed_cache = std::mem::take(&mut picks.live_placed_cache);
+        live_placed_cache.clear();
+        {
+            let mut taken_cache = StaleWatchBoolCache::new(&mut taken_map);
+            let mut reg_cache = StaleWatchBoolCache::new(&mut reg_map);
+            slots.retain(|&index| {
+                while w_pos < written_slots.len() && written_slots[w_pos] < index {
+                    w_pos += 1;
+                }
+                let was_written = w_pos < written_slots.len() && written_slots[w_pos] == index;
+                !picks.defer_taken(
+                    index,
+                    was_written,
+                    |from, to| {
+                        taken_cache.get_or_compute(from, to, |from, to| {
+                            crate::regions::touches_taken(from as usize, (to - from) as usize)
+                        })
+                    },
+                    |from, to| {
+                        reg_cache.get_or_compute(from, to, |from, to| crate::shadow::keep_mirror(from, to - from))
+                    },
+                    || {
+                        heap.handle(index)
+                            .is_some_and(|h| crate::descriptor::is_live_placed_buffer_cached(h, &mut live_placed_cache))
+                    },
+                )
+            });
+        }
+        taken_map.clear();
+        if taken_map.capacity() > 4096 {
+            taken_map.shrink_to(512);
+        }
+        reg_map.clear();
+        if reg_map.capacity() > 4096 {
+            reg_map.shrink_to(512);
+        }
+        live_placed_cache.clear();
+        if live_placed_cache.capacity() > 4096 {
+            live_placed_cache.shrink_to(512);
+        }
+        picks.taken_watch_cache = taken_map;
+        picks.reg_watch_cache = reg_map;
+        picks.live_placed_cache = live_placed_cache;
     } else {
         #[cfg(feature = "diagnostics")]
         if !may_add_non_written && written > 0 && crate::perf_flags::diag_checks() {
@@ -6291,6 +6360,11 @@ fn run_heap_pass_core(
         }
         serial_dur = started.elapsed().saturating_sub(t_serial_start);
     }
+    written_slots.clear();
+    if written_slots.capacity() > 16_384 {
+        written_slots.shrink_to(2048);
+    }
+    picks.written_scratch = written_slots;
     let t_mirror = started.elapsed();
     let views = picks.views;
     let spans = picks.cached_spans();
@@ -6451,6 +6525,14 @@ struct Picks {
     retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     /// Reusable scratch buffer for parallel `HeapMirrorPool` outputs.
     results_scratch: Vec<SlotMirror>,
+    /// Reusable scratch buffer for sorted/deduped written slots during `defer_taken`.
+    written_scratch: Vec<u32>,
+    /// Conflict-free per-pass cache for `regions::touches_taken` during `slots.retain`.
+    taken_watch_cache: crate::host::FastMap<(u64, u64), bool>,
+    /// Conflict-free per-pass cache for `shadow::keep_mirror` during `slots.retain`.
+    reg_watch_cache: crate::host::FastMap<(u64, u64), bool>,
+    /// Per-pass `(generation << 32 | i) -> bool` cache for `is_live_placed_buffer_cached`.
+    live_placed_cache: crate::host::FastMap<u64, bool>,
     /// The slots whose view reads a copy.
     views: u32,
 }
@@ -27040,5 +27122,77 @@ mod r2_integration_tests {
         assert_eq!(batch_rect_expand_records(DRAW, 16, 1, false, false, 16 * 10), 1);
         assert_eq!(batch_rect_expand_records(DRAW, 16, 4, false, true, 16 * 10), 4);
         assert_eq!(batch_rect_expand_records(DRAW, 16, 1, false, true, 16), 1);
+    }
+
+    #[test]
+    fn heap_mirror_reclaim_unclaimed_tickets_avoids_blocking_on_idle_helpers() {
+        let shared = std::sync::Arc::new(HeapMirrorShared {
+            dispatch: std::sync::Mutex::new(HeapMirrorDispatch { epoch: 1, tickets: 3 }),
+            work_cv: std::sync::Condvar::new(),
+            done_lock: std::sync::Mutex::new(()),
+            done_cv: std::sync::Condvar::new(),
+            active_helpers: std::sync::atomic::AtomicUsize::new(3),
+            job: std::cell::UnsafeCell::new(HeapMirrorJob {
+                heap: std::ptr::null(),
+                host: std::ptr::null(),
+                slots_ptr: std::ptr::null(),
+                slots_len: 0,
+                chunk: 128,
+                out_ptr: std::ptr::null_mut(),
+                next: std::sync::atomic::AtomicUsize::new(0),
+            }),
+        });
+
+        // Case 1: all 3 helpers never woke up -> caller reclaims all 3 tickets and returns immediately.
+        reclaim_and_wait_helpers(&shared);
+        assert_eq!(shared.active_helpers.load(Ordering::Acquire), 0);
+        assert_eq!(shared.dispatch.lock().unwrap().tickets, 0);
+
+        // Case 2: 3 woken, 1 claimed and still running, 2 still sleeping -> reclaims 2, waits for 1.
+        {
+            let mut g = shared.dispatch.lock().unwrap();
+            g.epoch = 2;
+            g.tickets = 2; // 1 helper already decremented `tickets` from 3 to 2
+        }
+        shared.active_helpers.store(3, Ordering::Release);
+        let shared_worker = std::sync::Arc::clone(&shared);
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            if shared_worker.active_helpers.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let _done = shared_worker.done_lock.lock().unwrap();
+                shared_worker.done_cv.notify_one();
+            }
+        });
+        reclaim_and_wait_helpers(&shared);
+        worker.join().unwrap();
+        assert_eq!(shared.active_helpers.load(Ordering::Acquire), 0);
+        assert_eq!(shared.dispatch.lock().unwrap().tickets, 0);
+    }
+
+    #[test]
+    fn stale_watch_bool_cache_conflict_free_beyond_32_interleaved_ranges() {
+        let mut backing = crate::host::FastMap::default();
+        let mut cache = StaleWatchBoolCache::new(&mut backing);
+        let mut calls = 0usize;
+        // 64 distinct watches spaced by 64 KiB (exceeds old 32-entry direct-mapped cache)
+        // queried in interleaved rounds plus consecutive duplicates for the MRU fast path.
+        for _round in 0..5 {
+            for i in 0..64u64 {
+                let from = 0x1_0000_0000u64 + (i << 16);
+                let to = from + 0x1000;
+                let expected = (i & 1) == 0;
+                let got1 = cache.get_or_compute(from, to, |_, _| {
+                    calls += 1;
+                    expected
+                });
+                let got2 = cache.get_or_compute(from, to, |_, _| {
+                    calls += 1;
+                    !expected
+                });
+                assert_eq!(got1, expected);
+                assert_eq!(got2, expected);
+            }
+        }
+        assert_eq!(calls, 64, "every unique watch range must be computed exactly once");
     }
 }
