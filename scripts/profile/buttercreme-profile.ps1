@@ -672,6 +672,10 @@ if ($selectedTool -in @("pix", "ngfx", "renderdoc")) {
 if ($selectedTool -eq "pix") {
     $envMap["LARP_PIX"] = "1"
 }
+if ($selectedTool -eq "renderdoc") {
+    # Pipeline blobs auto-isolate into `-rdoc` (renderdoc.dll detection in
+    # pipeline/blobs.rs) and never prune `-plain` ID3D12PipelineLibrary1 shards.
+}
 foreach ($k in $ExtraEnv.Keys) {
     $envMap[$k] = [string]$ExtraEnv[$k]
 }
@@ -1356,7 +1360,7 @@ public static class LarpWinShowBg {
             $padJob = Start-PadFeederJob -PadPath $padFile -TotalSeconds ([Math]::Max(90, $DelaySeconds + 30)) -MenuOnly:$tourMode
             Write-Host "[buttercreme-profile] Launching unattended RenderDoc capture (in-world frame $CaptureAfterFrames -> ${rdcPrefix}_frame*.rdc)..." -ForegroundColor Cyan
         } else {
-            Write-Host "[buttercreme-profile] Launching under RenderDoc ($($inv.Tools.renderdoc), LARP_PIX_MARKERS=1)..." -ForegroundColor Cyan
+            Write-Host "[buttercreme-profile] Launching under RenderDoc ($($inv.Tools.renderdoc), LARP_PIX_MARKERS=1, isolated -rdoc blob scope)..." -ForegroundColor Cyan
             Write-Host "  Press F12 or PrintScreen in-world to capture a frame -> ${rdcPrefix}_frame*.rdc" -ForegroundColor White
         }
         $rdArgs = @("capture", "-d", $binDir, "-c", $rdcPrefix, "-w", $exePath, "run", $gameExe, "--execute") + $consoleArgs

@@ -53,6 +53,10 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::{Error, HRESULT};
 
+#[path = "replaced.rs"]
+#[allow(dead_code)]
+pub(crate) mod replaced;
+
 #[cfg(test)]
 #[path = "blobs/hardware_test.rs"]
 mod hardware_test;
@@ -67,6 +71,11 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 /// Keeps compiled pipelines and the lists of the title's creations in
 /// `dir` from now on.
 pub fn use_pipeline_cache(dir: PathBuf) {
+    // The launcher can point elsewhere and process-local PSOs never create a
+    // blob shard; ensure the root directory exists for `created::save` (W11E-6f).
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        tracing::warn!(%error, path = %dir.display(), "pipeline cache directory unavailable");
+    }
     let _ = DIR.set(dir);
 }
 
@@ -98,6 +107,58 @@ pub(crate) fn set_windows_identity(identity: Option<WindowsIdentity>) {
 enum Scope<'a> {
     NativeWindows(Option<WindowsIdentity>),
     Wine { pix: bool, vkd3d: Option<&'a str> },
+}
+
+/// Whether `renderdoc.dll` is injected into this process (checked once via
+/// `GetModuleHandleW` without incrementing its refcount). RenderDoc wraps
+/// `ID3D12Device1::CreatePipelineLibrary` and rejects native `-plain` shards,
+/// so it must stay isolated in its own `-rdoc` scope.
+pub(super) fn renderdoc_loaded() -> bool {
+    static LOADED: OnceLock<bool> = OnceLock::new();
+    *LOADED.get_or_init(|| {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::core::w;
+        // SAFETY: read-only lookup for an already-loaded module; refcount unchanged.
+        unsafe { GetModuleHandleW(w!("renderdoc.dll")) }.is_ok()
+    })
+}
+
+/// Mode suffix embedded in native Windows pipeline-blob scope directories
+/// (`blobs-windows-v1-<adapter>-<driver>-<mode>-sdk<sdk>`).
+pub(super) fn native_scope_mode(pix: bool, renderdoc: bool) -> &'static str {
+    match (pix, renderdoc) {
+        (true, true) => "pix-rdoc",
+        (true, false) => "pix",
+        (false, true) => "rdoc",
+        (false, false) => "plain",
+    }
+}
+
+/// Native Windows pipeline-blob scope directory for `identity` and `renderdoc`.
+pub(super) fn native_scope_dir(root: &Path, identity: WindowsIdentity, renderdoc: bool) -> PathBuf {
+    let adapter = blake3::Hash::from_bytes(identity.adapter);
+    let mode = native_scope_mode(identity.pix, renderdoc);
+    root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}-sdk{}", identity.driver, identity.sdk))
+}
+
+fn scope_entries_dir(root: &Path, scope: &Scope<'_>, renderdoc: bool) -> Option<PathBuf> {
+    match scope {
+        Scope::NativeWindows(Some(identity)) => Some(native_scope_dir(root, *identity, renderdoc)),
+        Scope::NativeWindows(None) => None,
+        Scope::Wine { pix: true, .. } if renderdoc => Some(root.join("blobs-pix-rdoc")),
+        Scope::Wine { pix: false, .. } if renderdoc => Some(root.join("blobs-rdoc")),
+        Scope::Wine { pix: true, .. } => Some(root.join("blobs-pix")),
+        Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
+        Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
+    }
+}
+
+/// Whether `LibShardVault::open` may unlink a shard whose index is invalid or
+/// whose `CreatePipelineLibrary` call returned `Err(_)`. Under RenderDoc, the
+/// wrapped device rejects native shards, so we never delete shard files on disk.
+#[inline]
+fn should_prune_failed_lib_shard(renderdoc: bool) -> bool {
+    !renderdoc
 }
 
 type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
@@ -166,6 +227,7 @@ struct Store {
 
 const PACK_FILE: &str = "blobs.pack";
 const PACK_IDX_FILE: &str = "blobs.pack.idx";
+const PACK_LOCK_FILE: &str = "blobs.pack.lock";
 const PACK_MAGIC: &[u8; 8] = b"VICPACK1";
 const PACK_IDX_MAGIC: &[u8; 8] = b"VICPIDX1";
 const PACK_REC_HDR: usize = 16 + 8 + 16; // key + len + blake3_16
@@ -467,12 +529,18 @@ impl LibShardVault {
         let mut total_keys = 0usize;
         let mut total_bytes = 0usize;
         let mut stale_removed = 0u32;
+        let mut skipped_unloaded = 0u32;
+        let prune_on_err = should_prune_failed_lib_shard(renderdoc_loaded());
 
         for (_id, lib_path, idx_path) in shard_files {
             let Some(keys) = Self::read_idx(&idx_path) else {
-                let _ = std::fs::remove_file(&lib_path);
-                let _ = std::fs::remove_file(&idx_path);
-                stale_removed += 1;
+                if prune_on_err {
+                    let _ = std::fs::remove_file(&lib_path);
+                    let _ = std::fs::remove_file(&idx_path);
+                    stale_removed += 1;
+                } else {
+                    skipped_unloaded += 1;
+                }
                 continue;
             };
             let Ok(meta) = std::fs::metadata(&lib_path) else { continue };
@@ -500,11 +568,23 @@ impl LibShardVault {
                 }
                 Err(_) => {
                     drop(mapping);
-                    let _ = std::fs::remove_file(&lib_path);
-                    let _ = std::fs::remove_file(&idx_path);
-                    stale_removed += 1;
+                    if prune_on_err {
+                        let _ = std::fs::remove_file(&lib_path);
+                        let _ = std::fs::remove_file(&idx_path);
+                        stale_removed += 1;
+                    } else {
+                        skipped_unloaded += 1;
+                    }
                 }
             }
+        }
+
+        if skipped_unloaded > 0 {
+            tracing::warn!(
+                skipped_unloaded,
+                dir = %dir.display(),
+                "pipeline library: skipped incompatible shards without deleting (renderdoc.dll loaded)"
+            );
         }
 
         if !sealed.is_empty() || stale_removed > 0 {
@@ -669,6 +749,34 @@ impl LibShardVault {
             }
         }
         (evicted, bytes)
+    }
+
+    fn lookup_shard_if_loaded(&self, key: &[u8; 16]) -> Option<Arc<SealedLibShard>> {
+        let s = (key[0] as usize) & (PACK_INDEX_SHARDS - 1);
+        let shard_idx = *self.index[s].try_read().ok()?.get(key)?;
+        let slot = {
+            let sealed = self.sealed.try_read().ok()?;
+            sealed.get(shard_idx as usize)?.clone()
+        };
+        let loaded = slot.loaded.try_read().ok()?.as_ref()?.clone();
+        Some(loaded)
+    }
+
+    fn try_load_if_loaded(
+        &self,
+        key: &[u8; 16],
+        name: &str,
+        load_lib: &impl Fn(&ID3D12PipelineLibrary1, windows::core::PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    ) -> Option<ID3D12PipelineState> {
+        let shard = self.lookup_shard_if_loaded(key)?;
+        let wname = encode_wide_key(name)?;
+        match load_lib(&shard.lib, windows::core::PCWSTR(wname.as_ptr())) {
+            Ok(pso) => {
+                self.lib_hits.fetch_add(1, Relaxed);
+                Some(pso)
+            }
+            Err(_) => None,
+        }
     }
 
     fn try_load(
@@ -874,6 +982,7 @@ impl LibShardVault {
 }
 
 struct PackWriterState {
+    lock: Option<std::fs::File>,
     file: Option<std::fs::File>,
     write_offset: u64,
     dirty: bool,
@@ -883,14 +992,45 @@ struct PackVault {
     dir: PathBuf,
     pack_path: PathBuf,
     idx_path: PathBuf,
+    lock_path: PathBuf,
     mapped: Option<Arc<PackMapping>>,
     reader: OnceLock<std::fs::File>,
     index: ShardedPackIndex,
     writer: Mutex<PackWriterState>,
+    read_only: AtomicBool,
+    warned_read_only: AtomicBool,
     migrating: Mutex<crate::host::FastSet<[u8; 16]>>,
     pack_hits: AtomicU64,
     pack_appends: AtomicU64,
     pack_migrated: AtomicU64,
+}
+
+/// Acquires an exclusive non-blocking OS lock on the sidecar `blobs.pack.lock`
+/// file (`57-larp-more-better af6892c`, W11C+-2). Locking a sidecar rather than
+/// `blobs.pack` avoids Windows mandatory-lock interference with concurrent
+/// `seek_read` and `PackMapping` reads.
+fn acquire_pack_lock(lock_path: &Path) -> Option<std::fs::File> {
+    let file = match std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+    {
+        Ok(file) => file,
+        Err(err) => {
+            tracing::warn!(error = %err, path = %lock_path.display(), "pipeline blobs: pack lock file unavailable, opening read-only");
+            return None;
+        }
+    };
+    match file.try_lock() {
+        Ok(()) => Some(file),
+        Err(std::fs::TryLockError::WouldBlock) => None,
+        Err(std::fs::TryLockError::Error(err)) => {
+            tracing::warn!(error = %err, path = %lock_path.display(), "pipeline blobs: pack lock failed, opening read-only");
+            None
+        }
+    }
 }
 
 #[inline]
@@ -915,6 +1055,23 @@ impl PackVault {
     fn open(dir: &Path) -> Arc<Self> {
         let pack_path = dir.join(PACK_FILE);
         let idx_path = dir.join(PACK_IDX_FILE);
+        let lock_path = dir.join(PACK_LOCK_FILE);
+        // Only acquire eagerly when `dir` already exists so `open()` never creates
+        // empty directories prematurely; `append()` acquires lazily after `create_dir_all`.
+        let (lock, read_only) = if dir.is_dir() {
+            match acquire_pack_lock(&lock_path) {
+                Some(file) => (Some(file), false),
+                None => (None, true),
+            }
+        } else {
+            (None, false)
+        };
+        if read_only {
+            tracing::warn!(
+                path = %lock_path.display(),
+                "pipeline blobs: blobs.pack lock held by another handle, opening read-only"
+            );
+        }
         let mut index = crate::host::FastMap::default();
         let mut valid_len = 0u64;
         let mut dirty = false;
@@ -962,19 +1119,38 @@ impl PackVault {
             dir: dir.to_path_buf(),
             pack_path,
             idx_path,
+            lock_path,
             mapped,
             reader: OnceLock::new(),
             index: ShardedPackIndex::from_flat(index),
             writer: Mutex::new(PackWriterState {
+                lock,
                 file: None,
                 write_offset: valid_len,
-                dirty,
+                dirty: dirty && !read_only,
             }),
+            read_only: AtomicBool::new(read_only),
+            warned_read_only: AtomicBool::new(read_only),
             migrating: Mutex::new(crate::host::FastSet::default()),
             pack_hits: AtomicU64::new(0),
             pack_appends: AtomicU64::new(0),
             pack_migrated: AtomicU64::new(0),
         })
+    }
+
+    #[inline]
+    fn is_read_only(&self) -> bool {
+        self.read_only.load(Acquire)
+    }
+
+    fn mark_read_only(&self) {
+        self.read_only.store(true, Release);
+        if !self.warned_read_only.swap(true, Relaxed) {
+            tracing::warn!(
+                path = %self.lock_path.display(),
+                "pipeline blobs: blobs.pack lock held by another handle, switching to read-only"
+            );
+        }
     }
 
     fn try_load_index(
@@ -1117,6 +1293,18 @@ impl PackVault {
         true
     }
 
+    fn read_bounded(&self, key: &[u8; 16], max_payload: usize) -> Option<BlobData> {
+        let entry = self.index.get(key)?;
+        let len = usize::try_from(entry.len).ok()?;
+        if len == 0 || len > max_payload {
+            return None;
+        }
+        match self.read(key) {
+            Found::Blob(blob) => Some(blob),
+            Found::Absent | Found::Damaged => None,
+        }
+    }
+
     fn read(&self, key: &[u8; 16]) -> Found {
         let Some(entry) = self.index.get(key) else {
             return Found::Absent;
@@ -1175,15 +1363,28 @@ impl PackVault {
         use std::io::{Seek, SeekFrom, Write};
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
-        if blob.is_empty() {
+        if blob.is_empty() || self.is_read_only() {
             return Ok(false);
         }
         if !replace && self.contains(&key) {
             return Ok(false);
         }
         let mut ws = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_read_only() {
+            return Ok(false);
+        }
         if !replace && self.contains(&key) {
             return Ok(false);
+        }
+        if ws.lock.is_none() {
+            std::fs::create_dir_all(&self.dir)?;
+            match acquire_pack_lock(&self.lock_path) {
+                Some(lock) => ws.lock = Some(lock),
+                None => {
+                    self.mark_read_only();
+                    return Ok(false);
+                }
+            }
         }
         if ws.file.is_none() {
             std::fs::create_dir_all(&self.dir)?;
@@ -1235,14 +1436,43 @@ impl PackVault {
     }
 
     fn flush_index(&self) {
+        let _ = self.flush_index_with(|file| file.sync_data());
+    }
+
+    fn flush_index_with(
+        &self,
+        mut sync_pack: impl FnMut(&std::fs::File) -> std::io::Result<()>,
+    ) -> std::io::Result<bool> {
+        use std::io::Write;
+        static IDX_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        if self.is_read_only() {
+            return Ok(false);
+        }
         let pack_len = {
             let ws = self.writer.lock().unwrap_or_else(|e| e.into_inner());
             if !ws.dirty || ws.write_offset <= PACK_MAGIC.len() as u64 {
-                return;
+                return Ok(false);
+            }
+            // Flush appended `.pack` payload bytes to disk before publishing any
+            // `.idx` entry that references them (`57-larp-more-better af6892c`, W11C+-2).
+            if let Some(file) = ws.file.as_ref()
+                && let Err(err) = sync_pack(file)
+            {
+                tracing::warn!(
+                    error = %err,
+                    path = %self.pack_path.display(),
+                    "pipeline blobs: syncing blobs.pack before index flush failed; keeping previous index"
+                );
+                return Err(err);
             }
             ws.write_offset
         };
-        let snapshot: Vec<([u8; 16], PackEntry)> = self.index.snapshot();
+        let snapshot: Vec<([u8; 16], PackEntry)> = self
+            .index
+            .snapshot()
+            .into_iter()
+            .filter(|(_, entry)| entry.offset.checked_add(entry.len).is_some_and(|end| end <= pack_len))
+            .collect();
         let body_len = PACK_IDX_HDR + snapshot.len() * PACK_IDX_REC;
         let mut buf = Vec::with_capacity(body_len + PACK_IDX_TRAILER);
         buf.extend_from_slice(PACK_IDX_MAGIC);
@@ -1256,17 +1486,27 @@ impl PackVault {
         }
         let trailer = blake3::hash(&buf);
         buf.extend_from_slice(&trailer.as_bytes()[..16]);
-        let tmp = self.idx_path.with_extension(format!("idx.{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, &buf)
-            .and_then(|()| std::fs::rename(&tmp, &self.idx_path))
-            .is_ok()
-        {
-            let mut ws = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-            if ws.write_offset == pack_len {
-                ws.dirty = false;
+        let seq = IDX_TMP_SEQ.fetch_add(1, Relaxed);
+        let tmp = self.idx_path.with_extension(format!("idx.{}.{seq}.tmp", std::process::id()));
+        let write_tmp = || -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&buf)?;
+            file.sync_data()?;
+            drop(file);
+            std::fs::rename(&tmp, &self.idx_path)
+        };
+        match write_tmp() {
+            Ok(()) => {
+                let mut ws = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+                if ws.write_offset == pack_len {
+                    ws.dirty = false;
+                }
+                Ok(true)
             }
-        } else {
-            let _ = std::fs::remove_file(&tmp);
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(err)
+            }
         }
     }
 
@@ -1285,17 +1525,11 @@ impl Store {
     }
 
     fn new_with_pack(root: &Path, scope: Scope<'_>, use_pack: bool) -> Self {
-        let entries = match scope {
-            Scope::NativeWindows(Some(identity)) => {
-                let adapter = blake3::Hash::from_bytes(identity.adapter);
-                let mode = if identity.pix { "pix" } else { "plain" };
-                Some(root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}-sdk{}", identity.driver, identity.sdk)))
-            }
-            Scope::NativeWindows(None) => None,
-            Scope::Wine { pix: true, .. } => Some(root.join("blobs-pix")),
-            Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
-            Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
-        };
+        Self::new_with_options(root, scope, use_pack, renderdoc_loaded())
+    }
+
+    fn new_with_options(root: &Path, scope: Scope<'_>, use_pack: bool, renderdoc: bool) -> Self {
+        let entries = scope_entries_dir(root, &scope, renderdoc);
         let pack = if use_pack {
             entries.as_deref().map(PackVault::open)
         } else {
@@ -1312,7 +1546,7 @@ impl Store {
     }
 
     fn lib_vault(&self) -> Option<&Arc<LibShardVault>> {
-        if !pipeline_library_enabled() {
+        if !pipeline_library_enabled() || renderdoc_loaded() {
             return None;
         }
         let entries = self.entries.as_deref()?;
@@ -1479,8 +1713,9 @@ fn store() -> Option<&'static Store> {
                 Scope::Wine { pix, vkd3d }
             }
         };
-        let adopt = matches!(scope, Scope::NativeWindows(Some(WindowsIdentity { pix: false, .. })));
-        let store = Store::new(dir, scope);
+        let renderdoc = renderdoc_loaded();
+        let adopt = !renderdoc && matches!(scope, Scope::NativeWindows(Some(WindowsIdentity { pix: false, .. })));
+        let store = Store::new_with_options(dir, scope, blobs_pack_enabled(), renderdoc);
         if let Some(entries) = &store.entries {
             let adopted = adopt && adopt_legacy(dir, entries);
             tracing::debug!(folder = %entries.display(), adopted_legacy_blobs = adopted, "pipeline blobs: scoped entries");
@@ -1729,11 +1964,15 @@ pub(crate) fn removal_note() -> String {
     text
 }
 
-/// A pipeline's name on disk: the hash of what its host
-/// description holds.
-pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
-    // V3-1.1.6: Hash shader stage bytecodes alone so state permutations of the same
-    // shader(s) partition into the same `LibShardVault` bucket for SASS deduplication.
+#[inline]
+fn update_part(h: &mut blake3::Hasher, part: &[u8]) {
+    h.update(&(part.len() as u64).to_le_bytes());
+    h.update(part);
+}
+
+/// V3-1.1.6: Hash shader stage bytecodes alone so state permutations of the same
+/// shader(s) partition into the same `LibShardVault` bucket for SASS deduplication.
+fn stage_bucket(code: &[&[u8]]) -> u8 {
     let mut stage_h: u64 = 0xcbf2_9ce4_8422_2325;
     for c in code {
         stage_h ^= c.len() as u64;
@@ -1750,14 +1989,179 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
             }
         }
     }
-    LAST_STAGE_BUCKET.set(((stage_h ^ (stage_h >> 32)) as u8) & ((LIB_ACTIVE_BUCKETS as u8) - 1));
+    ((stage_h ^ (stage_h >> 32)) as u8) & ((LIB_ACTIVE_BUCKETS as u8) - 1)
+}
+
+/// A pipeline's name on disk: the hash of what its host
+/// description holds.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
+    LAST_STAGE_BUCKET.set(stage_bucket(code));
 
     let mut h = blake3::Hasher::new();
     for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
-        h.update(&(part.len() as u64).to_le_bytes());
-        h.update(part);
+        update_part(&mut h, part);
     }
     h.finalize().to_hex()[..32].to_owned()
+}
+
+/// [`name`] over `[root, places].concat()` without allocating a concatenated buffer
+/// (`error_890/mothercore 741cd28`, W11C-4).
+pub(crate) fn name_root_places(
+    kind: &str,
+    root: &[u8],
+    places: &[u8],
+    code: &[&[u8]],
+    state: &str,
+) -> String {
+    LAST_STAGE_BUCKET.set(stage_bucket(code));
+    let mut h = blake3::Hasher::new();
+    update_part(&mut h, kind.as_bytes());
+    h.update(&((root.len() + places.len()) as u64).to_le_bytes());
+    h.update(root);
+    h.update(places);
+    for part in code.iter().copied().chain([state.as_bytes()]) {
+        update_part(&mut h, part);
+    }
+    h.finalize().to_hex()[..32].to_owned()
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct NameKey {
+    kind: &'static str,
+    keyed: bool,
+    root_ptr: usize,
+    root_len: usize,
+    places: Box<[u8]>,
+    code: Box<[(usize, usize)]>,
+}
+
+const NAME_PREFIX_CAP: usize = 4096;
+static NAME_PREFIXES: OnceLock<RwLock<crate::host::FastMap<NameKey, (blake3::Hasher, u8)>>> = OnceLock::new();
+static NAME_PREFIX_DISABLED: AtomicBool = AtomicBool::new(false);
+
+fn name_prefix_enabled() -> bool {
+    static ENV_OK: OnceLock<bool> = OnceLock::new();
+    let env_ok = *ENV_OK.get_or_init(|| {
+        std::env::var("LARP_MEMORY_EXPERIMENT")
+            .ok()
+            .is_none_or(|v| v.trim() == "0")
+    });
+    env_ok && !NAME_PREFIX_DISABLED.load(Acquire)
+}
+
+/// Permanently disables and clears the pointer-keyed BLAKE3 name prefix cache
+/// (called when `make::trim_unused` may drop `Arc<Shader>` entries, preventing ABA).
+pub(super) fn disable_name_prefix_cache() {
+    NAME_PREFIX_DISABLED.store(true, Release);
+    if let Some(cache) = NAME_PREFIXES.get() {
+        cache.write().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+fn name_cached_inner(
+    kind: &'static str,
+    root: &[u8],
+    places: &[u8],
+    keyed: bool,
+    parts: &[(usize, &[u8])],
+    state: &str,
+) -> String {
+    if !name_prefix_enabled() {
+        let mut slices = [&[][..]; 4];
+        if parts.len() <= slices.len() {
+            for (dst, &(_, src)) in slices.iter_mut().zip(parts) {
+                *dst = src;
+            }
+            return name_root_places(kind, root, places, &slices[..parts.len()], state);
+        }
+        let vec: Vec<&[u8]> = parts.iter().map(|&(_, s)| s).collect();
+        return name_root_places(kind, root, places, &vec, state);
+    }
+    let (root_ptr, root_len) = if root.is_empty() {
+        (0, 0)
+    } else {
+        (root.as_ptr() as usize, root.len())
+    };
+    let key = NameKey {
+        kind,
+        keyed,
+        root_ptr,
+        root_len,
+        places: places.to_vec().into_boxed_slice(),
+        code: parts
+            .iter()
+            .map(|&(id, part)| if part.is_empty() { (0, 0) } else { (id, part.len()) })
+            .collect(),
+    };
+    let map = NAME_PREFIXES.get_or_init(|| RwLock::new(crate::host::FastMap::default()));
+    let cached = map.read().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+    let (mut h, bucket) = match cached {
+        Some(hit) => hit,
+        None => {
+            let mut slices = [&[][..]; 4];
+            let bucket = if parts.len() <= slices.len() {
+                for (dst, &(_, src)) in slices.iter_mut().zip(parts) {
+                    *dst = src;
+                }
+                stage_bucket(&slices[..parts.len()])
+            } else {
+                let vec: Vec<&[u8]> = parts.iter().map(|&(_, s)| s).collect();
+                stage_bucket(&vec)
+            };
+            let mut h = blake3::Hasher::new();
+            update_part(&mut h, kind.as_bytes());
+            h.update(&((root.len() + places.len()) as u64).to_le_bytes());
+            h.update(root);
+            h.update(places);
+            for &(_, part) in parts {
+                update_part(&mut h, part);
+            }
+            let mut cache = map.write().unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= NAME_PREFIX_CAP {
+                cache.clear();
+            }
+            cache.insert(key, (h.clone(), bucket));
+            (h, bucket)
+        }
+    };
+    LAST_STAGE_BUCKET.set(bucket);
+    update_part(&mut h, state.as_bytes());
+    h.finalize().to_hex()[..32].to_owned()
+}
+
+/// [`name_root_places`] caching the BLAKE3 hasher state and `LibShardVault` stage
+/// bucket before `state`. Callers must only pass process-lifetime immutable slices
+/// (cached root signatures and pinned `Code::Borrowed` DXIL).
+pub(crate) fn name_cached(
+    kind: &'static str,
+    root: &[u8],
+    places: &[u8],
+    code: &[&[u8]],
+    state: &str,
+) -> String {
+    let mut parts = [(0usize, &[][..]); 4];
+    if code.len() <= parts.len() {
+        for (dst, &src) in parts.iter_mut().zip(code) {
+            *dst = (src.as_ptr() as usize, src);
+        }
+        return name_cached_inner(kind, root, places, false, &parts[..code.len()], state);
+    }
+    let vec: Vec<(usize, &[u8])> = code.iter().map(|&s| (s.as_ptr() as usize, s)).collect();
+    name_cached_inner(kind, root, places, false, &vec, state)
+}
+
+/// Like [`name_cached`], keyed by stable caller-supplied process-lifetime IDs
+/// (e.g. `&Translated as *const _ as usize`) for spillable `Code::Shared` DXIL
+/// whose backing `Arc<[u8]>` may be evicted and reloaded at a different address.
+pub(crate) fn name_cached_keyed(
+    kind: &'static str,
+    root: &[u8],
+    places: &[u8],
+    parts: &[(usize, &[u8])],
+    state: &str,
+) -> String {
+    name_cached_inner(kind, root, places, true, parts, state)
 }
 
 /// The entry's file for the pipeline named `name` ([`name`], 32 hex
@@ -1780,10 +2184,19 @@ fn header(blob: &[u8]) -> [u8; HEADER] {
     header
 }
 
+#[derive(Clone, Copy)]
+struct CacheOnly {
+    remaining: usize,
+    idle: fn() -> bool,
+}
+
 thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    /// Idle hydration mode ([`cached_only`], `57-larp-more-better af6892c`, W11C+-3):
+    /// loads persisted blobs only within `remaining` bytes while `idle()` stays true.
+    static CACHE_ONLY: std::cell::Cell<Option<CacheOnly>> = const { std::cell::Cell::new(None) };
     /// The blob name of the pipeline [`pipeline`] (or the `SHADOWS` cache)
     /// last saw on this thread ([`take_last_name`]), for `super::manifest`.
     static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -1817,6 +2230,39 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, 
     let made = make();
     let (_, passed) = WARMING.replace((false, false));
     (made, passed)
+}
+
+/// Runs `make` loading persisted blobs only (no cold compile, no shader
+/// translation, no cache writes or migrations), bounded by `*limit` bytes and
+/// aborted early whenever `idle()` returns `false`.
+pub(super) fn cached_only<T>(limit: &mut usize, idle: fn() -> bool, make: impl FnOnce() -> T) -> T {
+    struct Reset<'a> {
+        limit: &'a mut usize,
+        prev: Option<CacheOnly>,
+        prev_warming: (bool, bool),
+    }
+    impl Drop for Reset<'_> {
+        fn drop(&mut self) {
+            if let Some(cur) = CACHE_ONLY.replace(self.prev) {
+                *self.limit = cur.remaining;
+            }
+            WARMING.set(self.prev_warming);
+        }
+    }
+    let prev = CACHE_ONLY.replace(Some(CacheOnly { remaining: *limit, idle }));
+    let prev_warming = WARMING.replace((false, false));
+    let _reset = Reset { limit, prev, prev_warming };
+    make()
+}
+
+/// Whether the current thread is inside [`cached_only`] idle hydration.
+pub(super) fn is_cached_only() -> bool {
+    CACHE_ONLY.get().is_some()
+}
+
+fn defer_cached<T>() -> windows::core::Result<T> {
+    WARMING.set((false, true));
+    Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT))
 }
 
 /// Whether [`pipeline`] passed over the creation it was last asked for on
@@ -1869,6 +2315,48 @@ enum Found {
     Damaged,
 }
 
+/// Reads a persisted blob for idle hydration without inspecting `pending`,
+/// triggering `PackMigrate`, or touching loose-file timestamps, and checks
+/// `max_payload` before reading/allocating the payload.
+fn read_for_hydration(store: &Store, name: &str, max_payload: usize) -> Option<BlobData> {
+    if max_payload == 0 {
+        return None;
+    }
+    if store.pending_count.load(Acquire) > 0
+        && store.pending.try_lock().is_ok_and(|p| p.contains_key(name))
+    {
+        return None;
+    }
+    let dir = store.entries.as_ref()?;
+    if let Some(pack) = &store.pack
+        && let Some(key) = parse_blob_key(name)
+    {
+        if let Some(blob) = pack.read_bounded(&key, max_payload) {
+            return Some(blob);
+        }
+        if pack.contains(&key) {
+            return None;
+        }
+    }
+    let path = path_of(dir, name);
+    let meta = std::fs::metadata(&path).ok()?;
+    let file_len = meta.len();
+    if !meta.is_file() || file_len <= HEADER as u64 || file_len - HEADER as u64 > max_payload as u64 {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let payload_len = bytes.len().checked_sub(HEADER)?;
+    if payload_len == 0
+        || payload_len > max_payload
+        || &bytes[..8] != TAG
+        || u64::from_le_bytes(bytes[8..16].try_into().ok()?) != payload_len as u64
+        || bytes[16..HEADER] != blake3::hash(&bytes[HEADER..]).as_bytes()[..16]
+    {
+        return None;
+    }
+    Some(BlobData::File(bytes))
+}
+
 /// The entry named `name`: still in the writer's queue, in the mmap `blobs.pack`
 /// vault, or in a legacy loose file on disk.
 fn read(store: &Store, name: &str) -> Found {
@@ -1906,6 +2394,7 @@ fn read(store: &Store, name: &str) -> Found {
                 // on the background writer thread so subsequent runs read via
                 // zero-copy mmap with zero NTFS opens or cache invalidation.
                 if let Some(pack) = &store.pack
+                    && !pack.is_read_only()
                     && let Some(key) = parse_blob_key(name)
                     && pack.mark_migrating(key)
                 {
@@ -2270,6 +2759,29 @@ pub(crate) fn pipeline_with_lib(
         create(blob).map_err(|error| creation_failure(error, || unsafe { device.GetDeviceRemovedReason() }))
     };
     let store = cache.then(store).flatten();
+    if let Some(pass) = CACHE_ONLY.get() {
+        note_last_name(name);
+        if !(pass.idle)() {
+            return defer_cached();
+        }
+        if let Some(s) = store
+            && let Some(key) = parse_blob_key(name)
+            && let Some(Some(vault)) = s.lib_vault.get()
+        {
+            let kind_idx = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
+            let created = Instant::now();
+            let loaded_pso = {
+                let _call = call("hydrate", name);
+                vault.try_load_if_loaded(&key, name, &load_lib)
+            };
+            if let Some(pso) = loaded_pso {
+                COUNTS.with_blob[kind_idx].add(created.elapsed());
+                LOADED.fetch_add(1, Relaxed);
+                return Ok(pso);
+            }
+        }
+        return pipeline_in_mode(store, name, kind, &wrapped_create, cached_blob, false);
+    }
     if let Some(s) = store
         && let Some(key) = parse_blob_key(name)
         && let Some(vault) = s.lib_vault()
@@ -2363,6 +2875,33 @@ fn pipeline_in_mode<T>(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
+    if let Some(mut pass) = CACHE_ONLY.get() {
+        let left = pass.remaining.min(16 << 20);
+        if left == 0 || !(pass.idle)() {
+            return defer_cached();
+        }
+        let Some(blob) = store.and_then(|s| read_for_hydration(s, name, left)) else {
+            return defer_cached();
+        };
+        let slice = blob.as_slice();
+        if !(pass.idle)() {
+            return defer_cached();
+        }
+        pass.remaining = pass.remaining.saturating_sub(slice.len());
+        CACHE_ONLY.set(Some(pass));
+        let started = Instant::now();
+        let made = {
+            let _call = call("hydrate", name);
+            create(Some(slice))
+        };
+        if made.is_ok() {
+            COUNTS.with_blob[kind].add(started.elapsed());
+            COUNTS.blob_bytes[kind].fetch_add(slice.len() as u64, Relaxed);
+            LOADED.fetch_add(1, Relaxed);
+            return made;
+        }
+        return defer_cached();
+    }
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(blob) => {
             let slice = blob.as_slice();
@@ -3046,6 +3585,9 @@ pub(super) fn finish_offline_writes() -> Result<(), &'static str> {
     let until = Instant::now() + Duration::from_secs(30);
     while COUNTS.queue.load(Relaxed) != 0 && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(10));
+    }
+    if let Some(pack) = store().and_then(|s| s.pack.as_ref()) {
+        pack.flush_index();
     }
     if COUNTS.queue.load(Relaxed) != 0
         || WRITER_SKIPPED.load(Relaxed) != 0
@@ -3993,6 +4535,262 @@ mod w9_blobs_tests {
         // Public wrapper never panics when store is uninitialized.
         let probe = warm_driver_blobs(None, Duration::ZERO);
         assert!(matches!(probe.status, WarmDriverBlobsStatus::Off | WarmDriverBlobsStatus::Unavailable));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod w11_blobs_tests {
+    use super::*;
+
+    #[test]
+    fn renderdoc_scope_mode_and_shard_pruning_isolate_plain_cache() {
+        assert_eq!(native_scope_mode(false, false), "plain");
+        assert_eq!(native_scope_mode(true, false), "pix");
+        assert_eq!(native_scope_mode(false, true), "rdoc");
+        assert_eq!(native_scope_mode(true, true), "pix-rdoc");
+
+        let root = Path::new("cache-root");
+        let id_plain = WindowsIdentity { adapter: [0x11; 32], driver: 0x1234, pix: false, sdk: 620 };
+        let id_pix = WindowsIdentity { pix: true, ..id_plain };
+        let plain_dir = scope_entries_dir(root, &Scope::NativeWindows(Some(id_plain)), false).unwrap();
+        let rdoc_dir = scope_entries_dir(root, &Scope::NativeWindows(Some(id_plain)), true).unwrap();
+        let pix_dir = scope_entries_dir(root, &Scope::NativeWindows(Some(id_pix)), false).unwrap();
+        let pix_rdoc_dir = scope_entries_dir(root, &Scope::NativeWindows(Some(id_pix)), true).unwrap();
+        assert!(plain_dir.to_string_lossy().ends_with("-plain-sdk620"));
+        assert!(rdoc_dir.to_string_lossy().ends_with("-rdoc-sdk620"));
+        assert!(pix_dir.to_string_lossy().ends_with("-pix-sdk620"));
+        assert!(pix_rdoc_dir.to_string_lossy().ends_with("-pix-rdoc-sdk620"));
+        assert_ne!(plain_dir, rdoc_dir);
+        assert_ne!(pix_dir, pix_rdoc_dir);
+        assert_eq!(scope_entries_dir(root, &Scope::NativeWindows(None), true), None);
+
+        assert_eq!(
+            scope_entries_dir(root, &Scope::Wine { pix: false, vkd3d: None }, false),
+            Some(root.join("blobs"))
+        );
+        assert_eq!(
+            scope_entries_dir(root, &Scope::Wine { pix: false, vkd3d: Some("abc") }, false),
+            Some(root.join("blobs-abc"))
+        );
+        assert_eq!(
+            scope_entries_dir(root, &Scope::Wine { pix: false, vkd3d: Some("abc") }, true),
+            Some(root.join("blobs-rdoc"))
+        );
+        assert_eq!(
+            scope_entries_dir(root, &Scope::Wine { pix: true, vkd3d: None }, false),
+            Some(root.join("blobs-pix"))
+        );
+        assert_eq!(
+            scope_entries_dir(root, &Scope::Wine { pix: true, vkd3d: Some("abc") }, true),
+            Some(root.join("blobs-pix-rdoc"))
+        );
+
+        assert!(should_prune_failed_lib_shard(false));
+        assert!(!should_prune_failed_lib_shard(true));
+
+        let store_plain = Store::new_with_options(root, Scope::NativeWindows(Some(id_plain)), false, false);
+        let store_rdoc = Store::new_with_options(root, Scope::NativeWindows(Some(id_plain)), false, true);
+        assert_ne!(store_plain.entries, store_rdoc.entries);
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Relaxed);
+        let dir = std::env::temp_dir().join(format!("larp-w11-blobs-{label}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn pack_vault_lock_contention_falls_back_to_read_only() {
+        let dir = temp_dir("pack-lock");
+        let first = PackVault::open(&dir);
+        assert!(!dir.exists(), "open must not create missing dir eagerly");
+        assert!(!first.is_read_only());
+
+        let k1 = [0x11u8; 16];
+        let k2 = [0x22u8; 16];
+        assert!(first.append(k1, b"blob-one", false).unwrap());
+        first.flush_index();
+        assert!(dir.join(PACK_LOCK_FILE).exists());
+
+        let second = PackVault::open(&dir);
+        assert!(second.is_read_only(), "contended handle must fall back to read-only");
+        match second.read(&k1) {
+            Found::Blob(b) => assert_eq!(b.as_slice(), b"blob-one"),
+            _ => panic!("read-only handle must still read existing packed blob"),
+        }
+        let idx_before = std::fs::read(dir.join(PACK_IDX_FILE)).unwrap();
+        let pack_len_before = std::fs::metadata(dir.join(PACK_FILE)).unwrap().len();
+        assert!(!second.append(k2, b"blocked", false).unwrap());
+        assert!(!second.flush_index_with(|_| panic!("read-only flush must not sync")).unwrap());
+        assert_eq!(std::fs::read(dir.join(PACK_IDX_FILE)).unwrap(), idx_before);
+        assert_eq!(std::fs::metadata(dir.join(PACK_FILE)).unwrap().len(), pack_len_before);
+        assert!(!second.contains(&k2));
+
+        drop(second);
+        drop(first);
+
+        let third = PackVault::open(&dir);
+        assert!(!third.is_read_only(), "lock must be released when owner drops");
+        assert!(third.append(k2, b"blob-two", false).unwrap());
+        drop(third);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_vault_syncs_pack_before_writing_index() {
+        let dir = temp_dir("pack-sync");
+        let vault = PackVault::open(&dir);
+        let k1 = [0x33u8; 16];
+        assert!(vault.append(k1, b"durable-payload", false).unwrap());
+
+        let idx_path = dir.join(PACK_IDX_FILE);
+        assert!(!idx_path.exists());
+        let err = vault.flush_index_with(|_| Err(std::io::Error::other("injected sync failure")));
+        assert!(err.is_err());
+        assert!(!idx_path.exists(), "failed pack sync must not publish index");
+        assert!(vault.writer.lock().unwrap().dirty, "failed pack sync must keep dirty flag");
+
+        let mut synced_before_idx = false;
+        let flushed = vault
+            .flush_index_with(|file| {
+                assert!(!idx_path.exists(), "index must not exist before pack sync_data completes");
+                synced_before_idx = true;
+                file.sync_data()
+            })
+            .unwrap();
+        assert!(flushed);
+        assert!(synced_before_idx);
+        assert!(idx_path.exists());
+        assert!(!vault.writer.lock().unwrap().dirty);
+
+        drop(vault);
+        let reopened = PackVault::open(&dir);
+        match reopened.read(&k1) {
+            Found::Blob(b) => assert_eq!(b.as_slice(), b"durable-payload"),
+            _ => panic!("reopened pack must read flushed entry"),
+        }
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn name_cached_matches_plain_and_restores_stage_bucket() {
+        static ROOT: [u8; 6] = [7, 1, 2, 3, 4, 5];
+        static A: [u8; 256] = [0xA5; 256];
+        static B: [u8; 19] = [0x5A; 19];
+        let places = [9u8, 8, 7];
+        let concat = [&ROOT[..], &places[..]].concat();
+
+        let expected = name("graphics", &concat, &[&A, &B], "state-1");
+        let expected_bucket = LAST_STAGE_BUCKET.get();
+        let sentinel = expected_bucket ^ 0x05;
+
+        LAST_STAGE_BUCKET.set(sentinel);
+        assert_eq!(name_root_places("graphics", &ROOT, &places, &[&A, &B], "state-1"), expected);
+        assert_eq!(LAST_STAGE_BUCKET.get(), expected_bucket);
+
+        LAST_STAGE_BUCKET.set(sentinel);
+        assert_eq!(name_cached("graphics", &ROOT, &places, &[&A, &B], "state-1"), expected);
+        assert_eq!(LAST_STAGE_BUCKET.get(), expected_bucket);
+
+        // Cache hit must still restore `LAST_STAGE_BUCKET` after another hash overwrites TLS.
+        LAST_STAGE_BUCKET.set(sentinel);
+        assert_eq!(name_cached("graphics", &ROOT, &places, &[&A, &B], "state-1"), expected);
+        assert_eq!(LAST_STAGE_BUCKET.get(), expected_bucket);
+
+        let expected_2 = name("graphics", &concat, &[&A, &[]], "state-2");
+        let bucket_2 = LAST_STAGE_BUCKET.get();
+        LAST_STAGE_BUCKET.set(bucket_2 ^ 0x03);
+        let a_copy = A.to_vec();
+        assert_eq!(name_cached_keyed("graphics", &ROOT, &places, &[(0x1000, &A), (0, &[])], "state-2"), expected_2);
+        assert_eq!(LAST_STAGE_BUCKET.get(), bucket_2);
+        LAST_STAGE_BUCKET.set(bucket_2 ^ 0x03);
+        assert_eq!(
+            name_cached_keyed("graphics", &ROOT, &places, &[(0x1000, &a_copy), (0x2000, &[])], "state-2"),
+            expected_2
+        );
+        assert_eq!(LAST_STAGE_BUCKET.get(), bucket_2);
+    }
+
+    #[test]
+    fn cached_only_reads_persisted_blobs_respects_budget_and_yields() {
+        let dir = temp_dir("cached-only");
+        let store = Store::new_with_options(&dir, Scope::Wine { pix: false, vkd3d: None }, false, false);
+        let entries = store.entries.as_ref().unwrap();
+        let key_ok = "0123456789abcdef0123456789abcdef";
+        let key_miss = "fedcba9876543210fedcba9876543210";
+        let payload = b"hydrated-pso-blob";
+        write(entries, key_ok, payload, false);
+
+        // Hit within budget deducts exact payload bytes and never calls cold create.
+        let mut limit = 100usize;
+        let res = cached_only(&mut limit, || true, || {
+            pipeline_in_mode(
+                Some(&store),
+                key_ok,
+                "graphics",
+                |blob| {
+                    assert_eq!(blob.expect("must supply persisted blob"), payload);
+                    Ok(42u32)
+                },
+                |_| panic!("must not serialize cached blob during hydration"),
+                true,
+            )
+        });
+        assert_eq!(res.unwrap(), 42);
+        assert_eq!(limit, 100 - payload.len());
+        assert!(!is_cached_only());
+
+        // Missing entry yields `Err` and sets `passed_over` without calling `create`.
+        let mut limit_miss = 100usize;
+        let res_miss = cached_only(&mut limit_miss, || true, || {
+            let r = pipeline_in_mode::<u32>(
+                Some(&store),
+                key_miss,
+                "graphics",
+                |_| panic!("missing entry must not invoke create"),
+                |_| unreachable!(),
+                false,
+            );
+            assert!(passed_over());
+            r
+        });
+        assert!(res_miss.is_err());
+        assert_eq!(limit_miss, 100);
+
+        // Oversized entry relative to remaining budget is skipped without creating.
+        let mut tiny = payload.len() - 1;
+        let res_tiny = cached_only(&mut tiny, || true, || {
+            pipeline_in_mode::<u32>(
+                Some(&store),
+                key_ok,
+                "graphics",
+                |_| panic!("oversized entry must not invoke create"),
+                |_| unreachable!(),
+                false,
+            )
+        });
+        assert!(res_tiny.is_err());
+        assert_eq!(tiny, payload.len() - 1);
+
+        // Non-idle predicate yields immediately.
+        let mut limit_busy = 100usize;
+        let res_busy = cached_only(&mut limit_busy, || false, || {
+            pipeline_in_mode::<u32>(
+                Some(&store),
+                key_ok,
+                "graphics",
+                |_| panic!("non-idle pass must yield before create"),
+                |_| unreachable!(),
+                false,
+            )
+        });
+        assert!(res_busy.is_err());
+        assert_eq!(limit_busy, 100);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
