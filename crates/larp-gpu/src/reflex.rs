@@ -227,7 +227,12 @@ pub enum Mode {
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 /// The mode asked for, the one last given to the driver (`NONE` before the
 /// first), and whether the driver has the mode on.
-static WANTED: AtomicU8 = AtomicU8::new(Mode::Off as u8);
+/// `AUTO` means no explicit runtime override via [`set`] has been chosen yet
+/// (or the option was reset to `default` via [`set_optional(None)`]), so
+/// [`wanted_now`] resolves the platform/env default (`Mode::On` on native
+/// Windows NVIDIA outside `LARP_INFINITE_GPU_SIM`, honoring `LARP_REFLEX=off`).
+const AUTO: u8 = u8::MAX - 1;
+static WANTED: AtomicU8 = AtomicU8::new(AUTO);
 static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 /// Last frame invalidated by a mode change. Serialize only mode changes
 /// and marker calls, never sleep, frame recording or DXGI Present (`#6864`).
@@ -263,6 +268,47 @@ pub(crate) fn has_limit() -> bool {
 /// Asks for `mode`, from any thread at any time.
 pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
+}
+
+/// Sets an explicit Reflex mode, or `None` to restore the platform default
+/// (`Mode::On` on native Windows NVIDIA outside `LARP_INFINITE_GPU_SIM`,
+/// honoring `LARP_REFLEX=off|on|boost`).
+pub fn set_optional(mode: Option<Mode>) {
+    WANTED.store(mode.map_or(AUTO, |m| m as u8), Relaxed);
+}
+
+/// Resolves the default Reflex [`Mode`] when no explicit runtime override has
+/// been applied: honors explicit `LARP_REFLEX` (`off`/`0`, `on`/`1`, `boost`/`2`)
+/// and defaults to [`Mode::On`] on native Windows NVIDIA outside `LARP_INFINITE_GPU_SIM`.
+fn parse_default_mode(env: Option<&str>, host_nvidia: bool, on_wine: bool, infgpu: bool) -> Mode {
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => Mode::Off,
+        Some("1" | "on" | "true" | "yes") => Mode::On,
+        Some("2" | "boost") => Mode::Boost,
+        None | Some("" | "auto" | "default") => {
+            if host_nvidia && !on_wine && !infgpu {
+                Mode::On
+            } else {
+                Mode::Off
+            }
+        }
+        Some(_) => Mode::Off,
+    }
+}
+
+fn env_reflex() -> Option<&'static str> {
+    static VAL: OnceLock<Option<String>> = OnceLock::new();
+    VAL.get_or_init(|| std::env::var("LARP_REFLEX").ok()).as_deref()
+}
+
+fn resolved_wanted_raw(wanted: u8) -> u8 {
+    if wanted != AUTO {
+        return wanted;
+    }
+    let host_nvidia = crate::vendor::vendor() == crate::vendor::NVIDIA;
+    let on_wine = crate::host::on_wine();
+    let infgpu = crate::draw::infinite_gpu_sim() != crate::draw::InfiniteGpuSim::Off;
+    parse_default_mode(env_reflex(), host_nvidia, on_wine, infgpu) as u8
 }
 
 /// Opt-in (`LARP_REFLEX_LIMIT=1`) Reflex frame-rate limiter. The title's own
@@ -301,7 +347,7 @@ fn reflex_with_xefg() -> bool {
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
     if crate::xefg::reserves_latency() && !reflex_with_xefg() {
-        return if WANTED.load(Relaxed) != Mode::Off as u8 {
+        return if resolved_wanted_raw(WANTED.load(Relaxed)) != Mode::Off as u8 {
             "Paused while XeSS frame generation uses Intel XeLL.".to_owned()
         } else {
             String::new()
@@ -365,7 +411,7 @@ fn wanted_now() -> u8 {
     if !TICKED.load(Relaxed) && !fg_needs {
         return Mode::Off as u8;
     }
-    let wanted = promoted(WANTED.load(Relaxed), dlss_fg);
+    let wanted = promoted(resolved_wanted_raw(WANTED.load(Relaxed)), dlss_fg);
     if wanted != Mode::Off as u8 && !fg_needs && !sleep_enabled() {
         return Mode::Off as u8;
     }
@@ -1256,6 +1302,45 @@ pub(crate) fn line() {
 mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
+
+    #[test]
+    fn reflex_default_mode_on_native_nvidia_and_honors_env_and_guards() {
+        // Unset / auto / default on native Windows NVIDIA outside infgpu -> Mode::On.
+        assert_eq!(parse_default_mode(None, true, false, false), Mode::On);
+        assert_eq!(parse_default_mode(Some(""), true, false, false), Mode::On);
+        assert_eq!(parse_default_mode(Some("auto"), true, false, false), Mode::On);
+        assert_eq!(parse_default_mode(Some(" DEFAULT "), true, false, false), Mode::On);
+        // Non-NVIDIA, Wine, or infgpu -> Mode::Off by default.
+        assert_eq!(parse_default_mode(None, false, false, false), Mode::Off);
+        assert_eq!(parse_default_mode(None, true, true, false), Mode::Off);
+        assert_eq!(parse_default_mode(None, true, false, true), Mode::Off);
+        // Explicit env overrides win cleanly (incl. benchmark `LARP_REFLEX=off`).
+        assert_eq!(parse_default_mode(Some("off"), true, false, false), Mode::Off);
+        assert_eq!(parse_default_mode(Some("0"), true, false, false), Mode::Off);
+        assert_eq!(parse_default_mode(Some("FALSE"), true, false, false), Mode::Off);
+        assert_eq!(parse_default_mode(Some("on"), false, false, false), Mode::On);
+        assert_eq!(parse_default_mode(Some("1"), true, true, false), Mode::On);
+        assert_eq!(parse_default_mode(Some("boost"), true, false, false), Mode::Boost);
+        assert_eq!(parse_default_mode(Some(" 2 "), false, false, false), Mode::Boost);
+        assert_eq!(parse_default_mode(Some("unknown"), true, false, false), Mode::Off);
+
+        // Boot-tick guard (`TICKED == false`) must keep `wanted_now()` Off even when
+        // `WANTED` is `Mode::On` or `AUTO`, and live `set()` / `set_optional()` toggles cleanly.
+        let prev_wanted = WANTED.load(Relaxed);
+        let prev_ticked = TICKED.load(Relaxed);
+        TICKED.store(false, Relaxed);
+        set(Mode::On);
+        assert_eq!(wanted_now(), Mode::Off as u8);
+        set_optional(None);
+        assert_eq!(WANTED.load(Relaxed), AUTO);
+        assert_eq!(wanted_now(), Mode::Off as u8);
+        set(Mode::Boost);
+        assert_eq!(WANTED.load(Relaxed), Mode::Boost as u8);
+        set(Mode::Off);
+        assert_eq!(WANTED.load(Relaxed), Mode::Off as u8);
+        TICKED.store(prev_ticked, Relaxed);
+        WANTED.store(prev_wanted, Relaxed);
+    }
 
     #[test]
     fn reflex_is_promoted_on_while_dlss_frame_generation_runs() {

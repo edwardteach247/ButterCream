@@ -4,7 +4,7 @@
 //! completes (never under `NullExec`), tracking OS flip refresh counts, missed
 //! display refreshes, and QPC frame-to-refresh cadence.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Dxgi::{DXGI_FRAME_STATISTICS, IDXGISwapChain3};
@@ -255,6 +255,159 @@ mod tests {
         SYNC_INTERVAL_US.store(0, Relaxed);
         RECENT_GLITCHES.store(0, Relaxed);
         CLEAN_STREAK.store(0, Relaxed);
+    }
+
+    #[test]
+    fn frame_ahead_config_parses_auto_and_preserves_explicit_overrides() {
+        assert_eq!(parse_frame_ahead_config(None), FrameAheadConfig::Auto);
+        assert_eq!(parse_frame_ahead_config(Some("")), FrameAheadConfig::Auto);
+        assert_eq!(parse_frame_ahead_config(Some("auto")), FrameAheadConfig::Auto);
+        assert_eq!(parse_frame_ahead_config(Some(" AUTO ")), FrameAheadConfig::Auto);
+        assert_eq!(parse_frame_ahead_config(Some("0")), FrameAheadConfig::Fixed(0));
+        assert_eq!(parse_frame_ahead_config(Some("off")), FrameAheadConfig::Fixed(0));
+        assert_eq!(parse_frame_ahead_config(Some("FALSE")), FrameAheadConfig::Fixed(0));
+        assert_eq!(parse_frame_ahead_config(Some("1")), FrameAheadConfig::Fixed(1));
+        assert_eq!(parse_frame_ahead_config(Some("on")), FrameAheadConfig::Fixed(1));
+        assert_eq!(parse_frame_ahead_config(Some("true")), FrameAheadConfig::Fixed(1));
+        assert_eq!(parse_frame_ahead_config(Some("2")), FrameAheadConfig::Fixed(2));
+        assert_eq!(parse_frame_ahead_config(Some("verify")), FrameAheadConfig::Verify);
+        assert_eq!(parse_frame_ahead_config(Some("garbage")), FrameAheadConfig::Auto);
+    }
+
+    #[test]
+    fn adaptive_frame_ahead_hysteresis_transitions_between_cpu_and_gpu_bound() {
+        let mut ctrl = AdaptiveFrameAhead::new(FrameAheadConfig::Auto);
+        assert_eq!(ctrl.target(), 1);
+        assert!(!ctrl.should_gate_frame_start(false));
+
+        // 1440p GPU-bound (~45 FPS, 98% GPU busy, 1+ present in flight, ~1.2x frame land time):
+        // needs 3 consecutive windows before dropping target 1 -> 0 (hysteresis prevents spikes).
+        let gpu_bound_1440p = WindowSample {
+            wall_us: 333_000,
+            frames: 15,
+            gpu_wait_us: 326_000, // 97.9%
+            air_sum: 16,          // ~1.07 presents flying
+            landed: 15,
+            land_us_sum: 390_000, // ~26 ms avg land vs ~22.2 ms frame = 1.17x
+            infgpu: false,
+        };
+        assert_eq!(ctrl.observe(gpu_bound_1440p), (1, false));
+        assert_eq!(ctrl.observe(gpu_bound_1440p), (1, false));
+        assert_eq!(ctrl.observe(gpu_bound_1440p), (0, true));
+        assert!(ctrl.should_gate_frame_start(false));
+        assert!(!ctrl.should_gate_frame_start(true));
+
+        // Once at target == 0 on 1440p, `air` drops near 0 while GPU stays ~92% busy
+        // and post-present land ratio stays ~65%: must NOT oscillate back to 1!
+        let gpu_bound_after_zero = WindowSample {
+            wall_us: 333_000,
+            frames: 15,
+            gpu_wait_us: 306_000, // 91.9%
+            air_sum: 1,
+            landed: 15,
+            land_us_sum: 215_000, // ~14.3 ms vs ~22.2 ms frame = 0.64x
+            infgpu: false,
+        };
+        for _ in 0..12 {
+            assert_eq!(ctrl.observe(gpu_bound_after_zero), (0, true));
+        }
+
+        // Dropping clearly out of GPU-bound (e.g. menu / light scene, 65% GPU busy, low land)
+        // requires 6 sustained windows after EWMA decays before returning cleanly to 1.
+        let light_scene = WindowSample {
+            wall_us: 333_000,
+            frames: 35,
+            gpu_wait_us: 216_000, // 64.9%
+            air_sum: 0,
+            landed: 35,
+            land_us_sum: 70_000, // ~2 ms vs ~9.5 ms = 0.21x
+            infgpu: false,
+        };
+        let mut recovered = false;
+        for _ in 0..16 {
+            if ctrl.observe(light_scene) == (1, false) {
+                recovered = true;
+                break;
+            }
+        }
+        assert!(recovered, "adaptive frame_ahead must recover to 1 when sustained CPU-bound");
+        assert!(!ctrl.should_gate_frame_start(false));
+    }
+
+    #[test]
+    fn adaptive_frame_ahead_never_drops_infgpu_or_cpu_bound_maxfps() {
+        let mut ctrl = AdaptiveFrameAhead::new(FrameAheadConfig::Auto);
+        // MaxFPS CPU-bound (~105 FPS, 88% GPU busy, low air & land ratio): must stay 1 forever.
+        let maxfps_cpu = WindowSample {
+            wall_us: 333_000,
+            frames: 35,
+            gpu_wait_us: 293_000, // 88.0%
+            air_sum: 4,           // ~0.11 flying
+            landed: 35,
+            land_us_sum: 120_000, // ~3.4 ms vs ~9.5 ms = 0.36x
+            infgpu: false,
+        };
+        for _ in 0..20 {
+            assert_eq!(ctrl.observe(maxfps_cpu), (1, false));
+        }
+
+        // Even a single brief 96% GPU explosion spike during MaxFPS must not trigger 0.
+        let brief_spike = WindowSample {
+            wall_us: 333_000,
+            frames: 25,
+            gpu_wait_us: 320_000,
+            air_sum: 15,
+            landed: 25,
+            land_us_sum: 250_000,
+            infgpu: false,
+        };
+        assert_eq!(ctrl.observe(brief_spike), (1, false));
+        assert_eq!(ctrl.observe(maxfps_cpu), (1, false));
+
+        // infgpu (NullExec / Tiny): ALWAYS pinned to 1, even if fed synthetic GPU-bound numbers.
+        let infgpu_sample = WindowSample {
+            wall_us: 333_000,
+            frames: 40,
+            gpu_wait_us: 333_000,
+            air_sum: 40,
+            landed: 40,
+            land_us_sum: 500_000,
+            infgpu: true,
+        };
+        for _ in 0..10 {
+            assert_eq!(ctrl.observe(infgpu_sample), (1, false));
+            assert!(!ctrl.should_gate_frame_start(true));
+        }
+    }
+
+    #[test]
+    fn adaptive_frame_ahead_explicit_overrides_ignore_gpu_bound_state() {
+        let gpu_bound = WindowSample {
+            wall_us: 333_000,
+            frames: 15,
+            gpu_wait_us: 328_000,
+            air_sum: 20,
+            landed: 15,
+            land_us_sum: 400_000,
+            infgpu: false,
+        };
+        let mut fixed1 = AdaptiveFrameAhead::new(FrameAheadConfig::Fixed(1));
+        let mut fixed2 = AdaptiveFrameAhead::new(FrameAheadConfig::Fixed(2));
+        let mut fixed0 = AdaptiveFrameAhead::new(FrameAheadConfig::Fixed(0));
+        let mut verify = AdaptiveFrameAhead::new(FrameAheadConfig::Verify);
+        for _ in 0..6 {
+            assert_eq!(fixed1.observe(gpu_bound).0, 1);
+            assert!(!fixed1.should_gate_frame_start(false));
+            assert_eq!(fixed2.observe(gpu_bound).0, 2);
+            assert!(!fixed2.should_gate_frame_start(false));
+            assert_eq!(fixed0.observe(gpu_bound).0, 0);
+            assert_eq!(verify.observe(gpu_bound).0, 1);
+            assert!(!verify.should_gate_frame_start(false));
+        }
+        // Explicit `0` enables the uncapped-tearing fence gate once genuinely GPU-bound,
+        // never under `infgpu`.
+        assert!(fixed0.should_gate_frame_start(false));
+        assert!(!fixed0.should_gate_frame_start(true));
     }
 
     #[test]
@@ -597,4 +750,217 @@ pub(crate) fn refresh() -> Option<Refresh> {
 #[allow(dead_code)]
 pub(crate) fn refresh_exact() -> bool {
     REFRESH.load(Relaxed) & ESTIMATED == 0
+}
+
+// ---------------------------------------------------------------------------
+// V5-A6: Adaptive `LARP_FRAME_AHEAD` (`auto` default when unset) with
+// asymmetric CPU-bound vs GPU-bound hysteresis so CPU-bound regimes
+// (`infgpu`/`maxfps`) stay at 1 frame ahead (0% throughput loss) while
+// sustained GPU-bound regimes (`1440p` @ ~98% GPU util) drop to 0 frames
+// ahead to cut ~1 full frame (~22 ms) of queued display latency.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FrameAheadConfig {
+    /// Unset, empty, or `"auto"`: dynamically adapts `1` (CPU-bound) <-> `0` (GPU-bound).
+    Auto,
+    /// Explicit numeric override (`LARP_FRAME_AHEAD=0|1|2`), preserved verbatim.
+    Fixed(u8),
+    /// Explicit `LARP_FRAME_AHEAD=verify`: preserve verify diagnostics without suppression.
+    Verify,
+}
+
+fn parse_frame_ahead_config(raw: Option<&str>) -> FrameAheadConfig {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "auto") => FrameAheadConfig::Auto,
+        Some("0" | "off" | "false") => FrameAheadConfig::Fixed(0),
+        Some("1" | "on" | "true") => FrameAheadConfig::Fixed(1),
+        Some("2") => FrameAheadConfig::Fixed(2),
+        Some("verify") => FrameAheadConfig::Verify,
+        Some(_) => FrameAheadConfig::Auto,
+    }
+}
+
+pub(crate) fn frame_ahead_config() -> FrameAheadConfig {
+    static CFG: OnceLock<FrameAheadConfig> = OnceLock::new();
+    *CFG.get_or_init(|| {
+        let cfg = parse_frame_ahead_config(std::env::var("LARP_FRAME_AHEAD").ok().as_deref());
+        if cfg == FrameAheadConfig::Auto {
+            tracing::info!(
+                "frame ahead (V5-A6): adaptive auto mode active (1 frame ahead when CPU-bound/infgpu, 0 when sustained GPU-bound)"
+            );
+        }
+        cfg
+    })
+}
+
+/// Aggregated ~333 ms window of GPU-wait and present-flight telemetry fed by
+/// `Meter::frame()` on `larp-present` (never on the submit critical path).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WindowSample {
+    pub(crate) wall_us: u64,
+    pub(crate) frames: u32,
+    pub(crate) gpu_wait_us: u64,
+    pub(crate) air_sum: u64,
+    pub(crate) landed: u64,
+    pub(crate) land_us_sum: u64,
+    pub(crate) infgpu: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AdaptiveFrameAhead {
+    config: FrameAheadConfig,
+    gpu_bound: bool,
+    initialized: bool,
+    busy_ema_pm: u32,
+    land_ema_pm: u32,
+    enter_streak: u8,
+    exit_streak: u8,
+}
+
+impl AdaptiveFrameAhead {
+    const MIN_WINDOW_US: u64 = 150_000;
+    const MIN_WINDOW_FRAMES: u32 = 4;
+    /// Enter GPU-bound (`1 -> 0`): >= 93.0% sustained GPU busy AND (>= 60% post-present
+    /// land ratio OR >= 0.5 earlier presents flying), held for 3 consecutive windows (~1.0 s).
+    const ENTER_BUSY_PM: u32 = 930;
+    const ENTER_LAND_PM: u32 = 600;
+    const ENTER_AIR_PM: u32 = 500;
+    const ENTER_STREAK: u8 = 3;
+    /// Exit GPU-bound (`0 -> 1`): <= 78.0% GPU busy, OR (<= 85.0% GPU busy AND <= 35%
+    /// post-present land ratio), held for 6 consecutive windows (~2.0 s) so 1440p never oscillates.
+    const EXIT_BUSY_LOW_PM: u32 = 780;
+    const EXIT_BUSY_MID_PM: u32 = 850;
+    const EXIT_LAND_PM: u32 = 350;
+    const EXIT_STREAK: u8 = 6;
+
+    fn new(config: FrameAheadConfig) -> Self {
+        Self {
+            config,
+            gpu_bound: false,
+            initialized: false,
+            busy_ema_pm: 0,
+            land_ema_pm: 0,
+            enter_streak: 0,
+            exit_streak: 0,
+        }
+    }
+
+    #[inline]
+    fn target(&self) -> u8 {
+        match self.config {
+            FrameAheadConfig::Fixed(n) => n,
+            FrameAheadConfig::Verify => 1,
+            FrameAheadConfig::Auto => u8::from(!self.gpu_bound),
+        }
+    }
+
+    #[inline]
+    #[cfg(test)]
+    fn should_gate_frame_start(&self, infgpu: bool) -> bool {
+        !infgpu && self.gpu_bound && self.target() == 0
+    }
+
+    fn observe(&mut self, s: WindowSample) -> (u8, bool) {
+        if s.infgpu {
+            self.gpu_bound = false;
+            self.enter_streak = 0;
+            self.exit_streak = 0;
+            return (self.target(), false);
+        }
+        if s.wall_us < Self::MIN_WINDOW_US || s.frames < Self::MIN_WINDOW_FRAMES {
+            return (self.target(), self.gpu_bound);
+        }
+        let busy_pm = ((s.gpu_wait_us.saturating_mul(1_000)) / s.wall_us).min(1_000) as u32;
+        let frame_us = (s.wall_us / u64::from(s.frames)).max(1);
+        let avg_land_us = if s.landed > 0 { s.land_us_sum / s.landed } else { 0 };
+        let land_pm = ((avg_land_us.saturating_mul(1_000)) / frame_us).min(3_000) as u32;
+        let air_pm = ((s.air_sum.saturating_mul(1_000)) / u64::from(s.frames)).min(3_000) as u32;
+
+        if !self.initialized {
+            self.initialized = true;
+            self.busy_ema_pm = busy_pm;
+            self.land_ema_pm = land_pm;
+        } else {
+            self.busy_ema_pm = (self.busy_ema_pm * 3 + busy_pm) / 4;
+            self.land_ema_pm = (self.land_ema_pm * 3 + land_pm) / 4;
+        }
+
+        if !self.gpu_bound {
+            let enter = self.busy_ema_pm >= Self::ENTER_BUSY_PM
+                && (self.land_ema_pm >= Self::ENTER_LAND_PM || air_pm >= Self::ENTER_AIR_PM);
+            if enter {
+                self.enter_streak = self.enter_streak.saturating_add(1);
+                if self.enter_streak >= Self::ENTER_STREAK {
+                    self.gpu_bound = true;
+                    self.enter_streak = 0;
+                    self.exit_streak = 0;
+                }
+            } else {
+                self.enter_streak = 0;
+            }
+        } else {
+            let exit = self.busy_ema_pm <= Self::EXIT_BUSY_LOW_PM
+                || (self.busy_ema_pm <= Self::EXIT_BUSY_MID_PM && self.land_ema_pm <= Self::EXIT_LAND_PM);
+            if exit {
+                self.exit_streak = self.exit_streak.saturating_add(1);
+                if self.exit_streak >= Self::EXIT_STREAK {
+                    self.gpu_bound = false;
+                    self.exit_streak = 0;
+                    self.enter_streak = 0;
+                }
+            } else {
+                self.exit_streak = 0;
+            }
+        }
+
+        (self.target(), self.gpu_bound)
+    }
+}
+
+static ADAPTIVE_GPU_BOUND: AtomicBool = AtomicBool::new(false);
+static ADAPTIVE_STATE: Mutex<Option<AdaptiveFrameAhead>> = Mutex::new(None);
+
+/// Updates the adaptive `LARP_FRAME_AHEAD` hysteresis state from a ~333 ms
+/// telemetry window collected off the submit critical path on `larp-present`.
+pub(crate) fn observe_frame_ahead_window(sample: WindowSample) {
+    let cfg = frame_ahead_config();
+    if matches!(cfg, FrameAheadConfig::Fixed(1 | 2) | FrameAheadConfig::Verify) {
+        return;
+    }
+    let (prev_gpu_bound, target, gpu_bound, busy_ema, land_ema) = {
+        let mut guard = ADAPTIVE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let state = guard.get_or_insert_with(|| AdaptiveFrameAhead::new(cfg));
+        let prev = state.gpu_bound;
+        let (target, now_bound) = state.observe(sample);
+        (prev, target, now_bound, state.busy_ema_pm, state.land_ema_pm)
+    };
+    ADAPTIVE_GPU_BOUND.store(gpu_bound, Relaxed);
+    if prev_gpu_bound != gpu_bound && cfg == FrameAheadConfig::Auto {
+        tracing::info!(
+            frame_ahead = target,
+            gpu_bound,
+            gpu_busy_pct = format_args!("{:.1}", f64::from(busy_ema) / 10.0),
+            land_ratio = format_args!("{:.2}", f64::from(land_ema) / 1000.0),
+            "frame ahead (V5-A6): adaptive regime transition"
+        );
+    }
+}
+
+/// Lock-free hot-path check for `host::ahead_strict`: returns `true` ONLY when
+/// `LARP_FRAME_AHEAD` is unset/`auto`, `infgpu` is OFF, and sustained GPU-bound
+/// telemetry has lowered target frame-ahead from `1` to `0`.
+#[inline]
+pub(crate) fn adaptive_suppresses_frame_ahead() -> bool {
+    frame_ahead_config() == FrameAheadConfig::Auto
+        && ADAPTIVE_GPU_BOUND.load(Relaxed)
+        && crate::draw::infinite_gpu_sim() == crate::draw::InfiniteGpuSim::Off
+}
+
+/// Lock-free check for the uncapped-tearing Frame-Start fence gate (`V5-A6`):
+/// active only when genuinely GPU-bound with target `frame_ahead == 0` outside `infgpu`.
+#[inline]
+pub(crate) fn should_gate_frame_start_fence() -> bool {
+    matches!(frame_ahead_config(), FrameAheadConfig::Auto | FrameAheadConfig::Fixed(0))
+        && ADAPTIVE_GPU_BOUND.load(Relaxed)
+        && crate::draw::infinite_gpu_sim() == crate::draw::InfiniteGpuSim::Off
 }
