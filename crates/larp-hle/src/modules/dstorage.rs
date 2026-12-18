@@ -1585,6 +1585,34 @@ pub fn cap_workers_for_discrete_vram(n: usize, vram_mib: u64, is_uma: bool) -> u
     larp_gpu::storage_threads_for_vram(n, vram_mib, is_uma)
 }
 
+/// Host RAM threshold (GiB) at or above which DirectStorage keeps its full
+/// CPU-scaled worker count even on `<= 8.5 GiB` discrete GPUs: DStorage
+/// staging, scratch, and decode buffers live in host RAM, while GPU VRAM is
+/// bounded independently by `pager` / `cardmem` / `texheap`.
+const AMPLE_RAM_WORKERS_GIB: u64 = 24;
+
+fn default_worker_count(base: usize, vram_mib: u64, is_uma: bool, ram_gib: Option<u64>) -> usize {
+    if ram_gib.is_some_and(|gb| gb >= AMPLE_RAM_WORKERS_GIB) {
+        base
+    } else {
+        cap_workers_for_discrete_vram(base, vram_mib, is_uma)
+    }
+}
+
+fn split_lane_fast_workers(workers: usize) -> usize {
+    if workers >= 6 {
+        2
+    } else if workers >= 3 {
+        1
+    } else {
+        0
+    }
+}
+
+fn detile_worker_count(cpus: usize) -> usize {
+    (cpus / 5).clamp(2, 4)
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -1615,10 +1643,11 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let base_workers = larp_gpu::cpus::threads(larp_gpu::cpus::Pool::Storage).clamp(2, 8);
-        let default_workers = cap_workers_for_discrete_vram(
+        let default_workers = default_worker_count(
             base_workers,
             larp_gpu::probe_max_vram_bytes().unwrap_or(0) >> 20,
             larp_gpu::is_uma_if_ready(),
+            total_ram_gib(),
         );
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
@@ -1627,17 +1656,18 @@ fn scheduler() -> Option<&'static Scheduler> {
             .map(|n| n.clamp(1, 64))
             .unwrap_or(default_workers);
         // WP-5.8B / WP-6.0 split-lane DirectStorage:
-        // Dedicate `fast_workers` (NORMAL priority) strictly to small urgent reads
-        // (`!is_bulk_request`) so 4 MiB terrain/BCPack reads never head-of-line block
-        // small frame/streaming reads, while the remaining bulk workers run at
-        // `BELOW_NORMAL` priority (unless `LARP_DSTORAGE_PRIORITY=normal`) so heavy
-        // background decompression never starves the 8 recording threads or submit.
-        let fast_workers = if workers >= 10 {
-            2
-        } else if workers >= 3 {
-            1
+        // Dedicate `fast_workers` (NORMAL priority, unpinned) strictly to small urgent
+        // non-bulk reads (`!is_bulk_request`) so multi-MiB terrain/BCPack bursts never
+        // head-of-line block map, animation, UI, or small entity reads, while the
+        // remaining bulk workers run at `BELOW_NORMAL` priority (unless
+        // `LARP_DSTORAGE_PRIORITY=normal`) so heavy background decompression never
+        // starves the recording threads or submit.
+        let fast_workers = split_lane_fast_workers(workers);
+        let bulk_workers = workers.saturating_sub(fast_workers);
+        let unpin_pending = if bulk_workers <= 3 {
+            BACKLOG_UNPIN_PENDING_SMALL
         } else {
-            0
+            BACKLOG_UNPIN_PENDING
         };
         let keep_normal = std::env::var("LARP_DSTORAGE_PRIORITY")
             .ok()
@@ -1652,7 +1682,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 };
                 std::thread::Builder::new()
                     .name(name)
-                    .spawn(move || work(scheduler, fast_only, !fast_only && !keep_normal))
+                    .spawn(move || work(scheduler, fast_only, !fast_only && !keep_normal, unpin_pending))
                     .is_ok()
             })
             .count();
@@ -1730,11 +1760,16 @@ fn detile_pool(scheduler: &'static Scheduler) -> &'static DetilePool {
     static STARTED: std::sync::Once = std::sync::Once::new();
     let pool = POOL.get().expect("initialized");
     STARTED.call_once(|| {
-        for i in 0..2usize {
+        let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let detile_workers = detile_worker_count(cpus);
+        for i in 0..detile_workers {
             let _ = std::thread::Builder::new()
                 .name(format!("dstorage-detile-{i}"))
                 .spawn(move || {
-                    crate::modules::placement::bulk_thread("dstorage-detile");
+                    // Keep `dstorage-detile` unpinned (at `BELOW_NORMAL` priority) because
+                    // `mips::landed()` directly gates `lanes.finish_into()` batch status
+                    // completion; pinning it to saturated E-cores stalls mip/status delivery
+                    // while `BELOW_NORMAL` still prevents preempting P-core frame threads.
                     below_normal();
                     let mut wakes: Vec<usize> = Vec::with_capacity(8);
                     loop {
@@ -1762,7 +1797,7 @@ fn detile_pool(scheduler: &'static Scheduler) -> &'static DetilePool {
                     }
                 });
         }
-        tracing::info!("dstorage: 2 async detile workers started (dstorage-detile-0/1)");
+        tracing::info!(workers = detile_workers, "dstorage: async detile workers started");
     });
     pool
 }
@@ -1811,15 +1846,17 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
-/// Large or BCPack-compressed reads routed off the dedicated urgent fast-lane
-/// workers so small urgent streaming/frame reads never suffer HoL stalls and
-/// heavy chunks never steal NORMAL-priority cores from title recording threads.
+/// Large or heavy BCPack/zlib reads routed off the dedicated urgent fast-lane
+/// workers so small urgent streaming/map/animation/UI reads (`<= 256 KiB` plain
+/// zlib, `<= 64 KiB` small BCPack mips, `< 512 KiB` plain) never suffer HoL
+/// stalls and multi-MiB chunks never steal NORMAL-priority cores from title
+/// recording threads.
 #[inline]
 fn is_bulk_request(r: &Request) -> bool {
-    (r.options & BCPACK) != 0
-        || ((r.options & ZLIB) != 0 && r.destination_size >= (64 << 10))
-        || r.source_size >= (512 << 10)
-        || r.destination_size >= (512 << 10)
+    let size = r.destination_size.max(r.source_size);
+    ((r.options & BCPACK) != 0 && size > EXPRESS_SMALL_MIP_BYTES)
+        || ((r.options & ZLIB) != 0 && size > EXPRESS_MAX_BYTES)
+        || size >= (512 << 10)
 }
 
 /// Whether bulk DirectStorage workers temporarily boost to `THREAD_PRIORITY_NORMAL`
@@ -1859,9 +1896,24 @@ fn prefetch_enabled() -> bool {
 }
 
 const BURST_BOOST_PENDING: usize = 4;
+const BACKLOG_UNPIN_PENDING: usize = 32;
+const BACKLOG_UNPIN_PENDING_SMALL: usize = 16;
+const BACKLOG_REPIN_PENDING: usize = 4;
 const WORK_BATCH_BULK: usize = 16;
 const WORK_BATCH_FAST: usize = 8;
 const WORK_BATCH_MAX_SRC_BYTES: u64 = 16 << 20;
+const WORK_BATCH_MAX_BCPACK_DST_BYTES: u64 = 1 << 20;
+
+#[inline]
+fn next_backlog_unpinned(currently_unpinned: bool, pending: usize, high_water: usize) -> bool {
+    if pending >= high_water {
+        true
+    } else if pending <= BACKLOG_REPIN_PENDING {
+        false
+    } else {
+        currently_unpinned
+    }
+}
 
 /// Per-worker reusable scratch vectors for multi-op concurrent `ioring::read_batch`.
 /// Trims excess retained capacity after sustained low usage (`4x` over peak need
@@ -2083,11 +2135,14 @@ fn batch_needs_archive_read(request: &Request, into: Option<&Destination>) -> bo
 /// submits all archive file reads concurrently in ONE Win11 `IoRing` batch
 /// (`QD=16–64` per worker!), decompresses/writes destinations, and offloads
 /// `mips::landed()` detiling to `dstorage-detile-*` so I/O workers stay saturated.
-fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
+fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool, unpin_pending: usize) {
     static WORKER_IDX: AtomicUsize = AtomicUsize::new(0);
-    crate::modules::placement::prefer_background_ideal_core(WORKER_IDX.fetch_add(1, Ordering::Relaxed));
+    if drop_in_play {
+        crate::modules::placement::prefer_background_ideal_core(WORKER_IDX.fetch_add(1, Ordering::Relaxed));
+    }
     let mut is_below_normal = false;
     let mut burst_boosted = false;
+    let mut backlog_unpinned = false;
     let do_prefetch = prefetch_enabled();
     let use_ioring = ioring::enabled();
     let mip_normal = mip_normal_priority_enabled();
@@ -2135,8 +2190,9 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
                 continue;
             }
             while batch.is_empty() {
-                if drop_in_play && burst_boosted {
+                if drop_in_play {
                     burst_boosted = false;
+                    backlog_unpinned = false;
                 }
                 let holds_reuse = reuse::holding();
                 let holds_scratch = scratch.holding() || scratch::holds_reader() || holds_unbuf_scratch();
@@ -2196,8 +2252,8 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
                 None
             };
             if drop_in_play {
+                let pending: usize = lanes.lanes.values().map(|l| l.reads.len()).sum();
                 if burst_boost_enabled() {
-                    let pending: usize = lanes.lanes.values().map(|l| l.reads.len()).sum();
                     if pending >= BURST_BOOST_PENDING {
                         burst_boosted = true;
                     } else if pending == 0 {
@@ -2206,6 +2262,7 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
                 } else {
                     burst_boosted = false;
                 }
+                backlog_unpinned = next_backlog_unpinned(backlog_unpinned, pending, unpin_pending);
             }
             idle_since = None;
             next
@@ -2218,7 +2275,7 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
             scheduler.notify_finished();
         }
         if drop_in_play {
-            crate::modules::placement::bulk_thread("dstorage");
+            crate::modules::placement::bulk_thread_dynamic("dstorage", !backlog_unpinned);
             let want_below = !larp_gpu::pipeline::holding_input() && !burst_boosted;
             if want_below != is_below_normal {
                 is_below_normal = want_below;
@@ -2761,6 +2818,11 @@ fn drop_unrun_command(command: Command) {
 const EXPRESS_MAX_BYTES: u32 = 256 << 10;
 const EXPRESS_SMALL_MIP_BYTES: u32 = 64 << 10;
 const EXPRESS_SCAN_WINDOW: usize = 16;
+/// Deeper scan window exclusively for dedicated `dstorage-fast-*` workers so
+/// `costliest_first` sorting huge BCPack textures to the head of a batch never
+/// hides trailing Express / non-bulk reads (map, animations, UI, small entities)
+/// from the fast lane while still checking WAW/RAW/WAR against every earlier read.
+const FAST_LANE_SCAN_WINDOW: usize = 256;
 /// Staging headroom reserved for Express reads while bulk world reads run.
 const EXPRESS_STAGING_RESERVE: u64 = 8 << 20;
 
@@ -2802,13 +2864,19 @@ fn requests_conflict(earlier: &QueuedRequest, later: &QueuedRequest) -> bool {
 
 impl Lanes {
     /// Finds the highest-priority non-overlapping Express-eligible read within
-    /// the first [`EXPRESS_SCAN_WINDOW`] queued reads of each lane so small UI
-    /// and minimap reads preempt bulk world bursts without breaking WAW/RAW/WAR
-    /// ordering against earlier queued or running reads.
-    fn pick_express(&self, fast_only: bool, saw_overlap: &mut bool) -> Option<(u64, usize)> {
+    /// the scan window (`EXPRESS_SCAN_WINDOW` for bulk workers, `FAST_LANE_SCAN_WINDOW`
+    /// for dedicated `fast_only` workers so `costliest_first` bulk heads never
+    /// starve trailing urgent reads) without breaking WAW/RAW/WAR ordering
+    /// against earlier queued or running reads.
+    fn pick_express(&self, fast_only: bool, saw_blocked: &mut bool) -> Option<(u64, usize)> {
+        let window = if fast_only {
+            FAST_LANE_SCAN_WINDOW
+        } else {
+            EXPRESS_SCAN_WINDOW
+        };
         let mut best: Option<(std::cmp::Reverse<usize>, u64, u64, u64, usize)> = None;
         for (&id, lane) in &self.lanes {
-            let scan = lane.reads.len().min(EXPRESS_SCAN_WINDOW);
+            let scan = lane.reads.len().min(window);
             for pos in 0..scan {
                 let (seq, ref req, _, ref into) = lane.reads[pos];
                 if fast_only && is_bulk_request(req) {
@@ -2819,13 +2887,13 @@ impl Lanes {
                 }
                 let staging = staging_bytes(req);
                 if self.staged > 0 && self.staged.saturating_add(staging) > self.staging {
+                    *saw_blocked = true;
                     continue;
                 }
-                if conflicts_with_running(lane, req) {
-                    *saw_overlap = true;
-                    continue;
-                }
-                if (0..pos).any(|i| requests_conflict(&lane.reads[i].1, req)) {
+                if conflicts_with_running(lane, req)
+                    || (0..pos).any(|i| requests_conflict(&lane.reads[i].1, req))
+                {
+                    *saw_blocked = true;
                     continue;
                 }
                 let rank = (std::cmp::Reverse(lane.class), self.clock[lane.class], seq);
@@ -2839,12 +2907,56 @@ impl Lanes {
         best.map(|(_, _, _, id, pos)| (id, pos))
     }
 
+    /// Fallback scan for dedicated `fast_only` workers when no Express read is
+    /// ready: locates the highest-priority non-conflicting non-bulk read within
+    /// [`FAST_LANE_SCAN_WINDOW`] past leading bulk reads while respecting
+    /// `bulk_limit` (`EXPRESS_STAGING_RESERVE`) and WAW/RAW/WAR hazards.
+    fn pick_fast_non_bulk(&self, bulk_limit: u64, saw_blocked: &mut bool) -> Option<(u64, usize)> {
+        let clock = self.clock;
+        let staged = self.staged;
+        let staging = self.staging;
+        let oldest = self.oldest;
+        let mut best: Option<((u64, std::cmp::Reverse<usize>, u64, u64), u64, usize)> = None;
+        for (&id, lane) in &self.lanes {
+            let scan = lane.reads.len().min(FAST_LANE_SCAN_WINDOW);
+            for pos in 0..scan {
+                let (seq, ref req, _, ref into) = lane.reads[pos];
+                if is_bulk_request(req) {
+                    continue;
+                }
+                let bytes = staging_bytes(req);
+                let limit = if is_express_read(req, into.is_some()) || bytes == 0 {
+                    staging
+                } else {
+                    bulk_limit
+                };
+                if staged > 0 && staged.saturating_add(bytes) > limit {
+                    *saw_blocked = true;
+                    continue;
+                }
+                if conflicts_with_running(lane, req)
+                    || (0..pos).any(|i| requests_conflict(&lane.reads[i].1, req))
+                {
+                    *saw_blocked = true;
+                    continue;
+                }
+                let within = if oldest { seq } else { lane.clock };
+                let rank = (clock[lane.class], std::cmp::Reverse(lane.class), within, seq);
+                if best.is_none_or(|(b, _, _)| rank < b) {
+                    best = Some((rank, id, pos));
+                }
+                break;
+            }
+        }
+        best.map(|(_, id, pos)| (id, pos))
+    }
+
     /// Starts the next read: prefers non-overlapping Express UI/minimap reads
-    /// within the first [`EXPRESS_SCAN_WINDOW`] entries per lane (backed by
-    /// [`EXPRESS_STAGING_RESERVE`]), otherwise selects the class with the least
-    /// virtual time, from its oldest batch (`oldest`) or least-bytes lane (`fair`),
-    /// preserving ButterCreme's split-lane `fast_only` isolation and bounded
-    /// `MAX_HOL_BYPASS` when the winning read temporarily exceeds remaining staging space.
+    /// within the lane scan window (backed by [`EXPRESS_STAGING_RESERVE`]),
+    /// otherwise selects the class with the least virtual time, from its oldest
+    /// batch (`oldest`) or least-bytes lane (`fair`), preserving ButterCreme's
+    /// split-lane `fast_only` isolation and bounded `MAX_HOL_BYPASS` when the
+    /// winning read temporarily exceeds remaining staging space.
     fn start(&mut self, fast_only: bool) -> Option<Job> {
         if let Some(blocked) = self.blocked {
             let still_front = self
@@ -2857,14 +2969,23 @@ impl Lanes {
             }
         }
 
-        let mut saw_overlap = false;
-        let (id, pos) = if let Some(express) = self.pick_express(fast_only, &mut saw_overlap) {
+        let staging = self.staging;
+        let bulk_limit = staging.saturating_sub(EXPRESS_STAGING_RESERVE).max(staging / 2);
+        let mut saw_blocked = false;
+        let (id, pos) = if let Some(express) = self.pick_express(fast_only, &mut saw_blocked) {
             express
+        } else if fast_only {
+            if let Some(fast) = self.pick_fast_non_bulk(bulk_limit, &mut saw_blocked) {
+                fast
+            } else {
+                if saw_blocked {
+                    self.starved = true;
+                }
+                return None;
+            }
         } else {
             let clock = self.clock;
             let staged = self.staged;
-            let staging = self.staging;
-            let bulk_limit = staging.saturating_sub(EXPRESS_STAGING_RESERVE).max(staging / 2);
             let oldest = self.oldest;
             let key = |l: &Lane, seq: u64| {
                 let within = if oldest { seq } else { l.clock };
@@ -2880,24 +3001,20 @@ impl Lanes {
                 };
                 staged == 0 || staged.saturating_add(bytes) <= limit
             };
-            let eligible_class = |r: &QueuedRequest| !fast_only || !is_bulk_request(r);
             let winner = self
                 .lanes
                 .iter()
                 .filter_map(|(&id, l)| {
                     let (seq, req, _, into) = l.reads.front()?;
-                    if !eligible_class(req) {
-                        return None;
-                    }
                     if conflicts_with_running(l, req) {
-                        saw_overlap = true;
+                        saw_blocked = true;
                         return None;
                     }
                     Some((key(l, *seq), id, *seq, staging_bytes(req), is_express_read(req, into.is_some())))
                 })
                 .min_by_key(|&(k, _, _, _, _)| k);
             let Some((_, winner_id, winner_seq, winner_staging, winner_express)) = winner else {
-                if saw_overlap {
+                if saw_blocked {
                     self.starved = true;
                 }
                 return None;
@@ -2912,14 +3029,14 @@ impl Lanes {
                 winner_id
             } else {
                 let bypasses = self.blocked.map_or(0, |b| b.bypasses);
-                if !fast_only && self.blocked.is_none_or(|b| b.seq != winner_seq) {
+                if self.blocked.is_none_or(|b| b.seq != winner_seq) {
                     self.blocked = Some(BlockedWinner {
                         lane: winner_id,
                         seq: winner_seq,
                         bypasses,
                     });
                 }
-                if !fast_only && bypasses >= MAX_HOL_BYPASS {
+                if bypasses >= MAX_HOL_BYPASS {
                     self.starved = true;
                     stats::refused();
                     return None;
@@ -2929,8 +3046,7 @@ impl Lanes {
                     .iter()
                     .filter_map(|(&id, l)| {
                         let (seq, req, _, into) = l.reads.front()?;
-                        (eligible_class(req)
-                            && !conflicts_with_running(l, req)
+                        (!conflicts_with_running(l, req)
                             && fits(staging_bytes(req), req, into.is_some()))
                             .then_some((key(l, *seq), id))
                     })
@@ -2941,9 +3057,7 @@ impl Lanes {
                     stats::refused();
                     return None;
                 };
-                if !fast_only
-                    && let Some(blocked) = &mut self.blocked
-                {
+                if let Some(blocked) = &mut self.blocked {
                     blocked.bypasses += 1;
                 }
                 bypass_id
@@ -2980,21 +3094,26 @@ impl Lanes {
     }
 
     /// Pops up to `max_batch` non-conflicting eligible jobs in ONE lock
-    /// acquisition, bounded by `WORK_BATCH_MAX_SRC_BYTES` so no single worker
-    /// starves peer workers during huge multi-MiB texture bursts.
+    /// acquisition, bounded by `WORK_BATCH_MAX_SRC_BYTES` and
+    /// `WORK_BATCH_MAX_BCPACK_DST_BYTES` so no single worker hoards medium/large
+    /// BCPack texture decodes from peer workers during streaming bursts.
     fn start_batch(&mut self, fast_only: bool, max_batch: usize, out: &mut Vec<Job>) {
         let mut bytes = 0u64;
+        let mut bcpack_dst = 0u64;
         for _ in 0..max_batch.max(1) {
             let Some(job) = self.start(fast_only) else {
                 break;
             };
             let src_sz = u64::from(job.request.source_size);
-            let is_large_bcpack = (job.request.options & BCPACK) != 0 && job.request.destination_size >= (1 << 20);
+            if (job.request.options & BCPACK) != 0 {
+                bcpack_dst = bcpack_dst.saturating_add(u64::from(job.request.destination_size));
+            }
             bytes = bytes.saturating_add(src_sz);
             out.push(job);
-            // Large BCPack textures take milliseconds of CPU decode; let peer
-            // workers grab subsequent jobs immediately instead of hoarding them.
-            if is_large_bcpack || bytes >= WORK_BATCH_MAX_SRC_BYTES {
+            // BCPack textures take milliseconds of CPU decode; cap cumulative
+            // decoded output bytes per worker batch so peer bulk workers grab
+            // subsequent textures immediately instead of one worker hoarding 16.
+            if bcpack_dst >= WORK_BATCH_MAX_BCPACK_DST_BYTES || bytes >= WORK_BATCH_MAX_SRC_BYTES {
                 break;
             }
         }
@@ -3615,9 +3734,9 @@ extern "system" fn submit(this: QueueRef) {
     };
     tracing::trace!(commands = submitted, "dstorage: submit");
     wake_status_addrs(&mut wakes);
-    if submitted == 1 {
-        scheduler.work.notify_one();
-    } else if submitted > 1 {
+    if submitted > 0 {
+        // Wake all workers so a single-command bulk submit can never be
+        // swallowed by a `fast_only` worker going straight back to sleep.
         scheduler.work.notify_all();
     }
 }
@@ -5378,5 +5497,146 @@ mod queue_tests {
         let reused_small = s.take_retained(8 << 10);
         assert_eq!(reused_small.as_ptr(), small_ptr);
         s.give_retained(reused_small, 8 << 10);
+    }
+
+    #[test]
+    fn ram_aware_worker_count_split_lane_detile_and_backlog_hysteresis() {
+        // Ample host RAM (>= 24 GiB) keeps full CPU-scaled workers even on 8 GB discrete GPUs.
+        assert_eq!(default_worker_count(8, 7899, false, Some(31)), 8);
+        assert_eq!(default_worker_count(8, 8192, false, Some(24)), 8);
+        // Tight/unknown host RAM preserves the 4-worker V4-B1 OOM guard on <= 8.5 GiB discrete GPUs.
+        assert_eq!(default_worker_count(8, 7899, false, Some(16)), 4);
+        assert_eq!(default_worker_count(8, 7899, false, None), 4);
+        // UMA APUs and > 8.5 GiB discrete GPUs stay uncapped even at 16 GiB RAM.
+        assert_eq!(default_worker_count(8, 7899, true, Some(16)), 8);
+        assert_eq!(default_worker_count(8, 12_288, false, Some(16)), 8);
+
+        // Split-lane fast worker counts & detile scaling.
+        assert_eq!(split_lane_fast_workers(8), 2);
+        assert_eq!(split_lane_fast_workers(6), 2);
+        assert_eq!(split_lane_fast_workers(4), 1);
+        assert_eq!(split_lane_fast_workers(2), 0);
+        assert_eq!(detile_worker_count(8), 2);
+        assert_eq!(detile_worker_count(16), 3);
+        assert_eq!(detile_worker_count(24), 4);
+
+        // Backlog E-core relief hysteresis (`[4, 32]`).
+        assert!(!next_backlog_unpinned(false, 10, BACKLOG_UNPIN_PENDING));
+        assert!(next_backlog_unpinned(false, 32, BACKLOG_UNPIN_PENDING));
+        assert!(next_backlog_unpinned(true, 10, BACKLOG_UNPIN_PENDING));
+        assert!(!next_backlog_unpinned(true, 4, BACKLOG_UNPIN_PENDING));
+    }
+
+    #[test]
+    fn fast_lane_reaches_express_zlib_and_non_bulk_past_costliest_first_bulk_batch() {
+        let mut lanes = test_lanes(128 << 20);
+        lanes.oldest = true;
+        let status_arr: Array = Instance::create(
+            Object::new("dstorage status array", &STATUS_VTABLE),
+            StatusArray { entries: Box::new([AtomicI32::new(E_PENDING)]) },
+        )
+        .cast();
+        let lane = lanes.lanes.get_mut(&0).unwrap();
+        // Enqueue 24 huge BCPack textures (> EXPRESS_SCAN_WINDOW = 16) plus
+        // trailing urgent reads: 128 KiB plain-ZLIB (map/animation), 48 KiB
+        // small BCPack mip, 320 KiB plain read, and a conflicting 16 KiB Express
+        // read that overlaps bulk read 0.
+        for i in 0..24usize {
+            let bulk = mem_req(
+                0x100_0000 + i * 0x40_0000,
+                2 << 20,
+                0x8000_0000 + i * 0x10_0000,
+                1 << 20,
+                MEMORY_SOURCE | (7 << 1),
+                i as u64,
+            );
+            lane.unsubmitted.push(Command::Read(QueuedRequest::new(bulk), None));
+        }
+        let zlib_128k = mem_req(0x2000_0000, 128 << 10, 0x9000_0000, 64 << 10, MEMORY_SOURCE | ZLIB, 101);
+        let small_bcpack = mem_req(0x2010_0000, 48 << 10, 0x9010_0000, 24 << 10, MEMORY_SOURCE | (7 << 1), 102);
+        let plain_320k = mem_req(0x2020_0000, 320 << 10, 0x9020_0000, 320 << 10, MEMORY_SOURCE, 103);
+        let conflict_16k = mem_req(0x100_0400, 16 << 10, 0x9030_0000, 16 << 10, MEMORY_SOURCE, 104);
+        assert!(!is_bulk_request(&zlib_128k));
+        assert!(!is_bulk_request(&small_bcpack));
+        assert!(!is_bulk_request(&plain_320k));
+        assert!(is_bulk_request(&mem_req(0x2030_0000, 512 << 10, 0x9040_0000, 256 << 10, MEMORY_SOURCE | ZLIB, 105)));
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(zlib_128k), None));
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(small_bcpack), None));
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(plain_320k), None));
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(conflict_16k), None));
+        add_ref_instance(status_arr);
+        lane.unsubmitted.push(Command::Status(Status {
+            array: status_arr,
+            index: 0,
+            submitted: Stamp::now(),
+        }));
+        lanes.submit(0);
+
+        // `costliest_first` places all 24 huge BCPack textures at indices 0..24.
+        assert!(is_bulk_request(&lanes.lanes[&0].reads[0].1));
+        assert!(is_bulk_request(&lanes.lanes[&0].reads[23].1));
+
+        // Bulk worker still honors `EXPRESS_SCAN_WINDOW = 16` and starts bulk read 0.
+        let b0 = lanes.start(false).expect("bulk worker starts head bulk read");
+        assert_eq!(b0.request.tag, 0);
+
+        // Fast worker reaches right past the 23 remaining bulk reads to drain
+        // the 48 KiB small BCPack (higher cost, sorted first among Express),
+        // 128 KiB plain-ZLIB, and 320 KiB non-bulk plain reads.
+        let f1 = lanes.start(true).expect("fast worker picks 48 KiB small BCPack Express");
+        let f2 = lanes.start(true).expect("fast worker picks 128 KiB ZLIB Express");
+        let f3 = lanes.start(true).expect("fast worker picks 320 KiB non-bulk plain");
+        assert_eq!([f1.request.tag, f2.request.tag, f3.request.tag], [102, 101, 103]);
+
+        // Conflicting 16 KiB Express read stays blocked while bulk read 0 runs
+        // and marks `starved` so fast workers wake when bulk read 0 finishes.
+        lanes.starved = false;
+        assert!(lanes.start(true).is_none());
+        assert!(lanes.starved);
+
+        // Completing fast reads early must NOT flip the status entry before bulk finishes.
+        lanes.finish(&f1, Ok(()));
+        lanes.finish(&f2, Ok(()));
+        lanes.finish(&f3, Ok(()));
+        // SAFETY: `status_arr` is alive until released below.
+        assert_eq!(unsafe { (*status_arr).state.entries[0].load(Ordering::Acquire) }, E_PENDING);
+
+        // Once bulk read 0 finishes, conflicting 16 KiB Express read is unblocked.
+        lanes.finish(&b0, Ok(()));
+        let f4 = lanes.start(true).expect("conflicting express runs after bulk 0 finishes");
+        assert_eq!(f4.request.tag, 104);
+        lanes.finish(&f4, Ok(()));
+        // Drain remaining 23 bulk reads and confirm status flips to S_OK at the end.
+        while let Some(job) = lanes.start(false) {
+            lanes.finish(&job, Ok(()));
+        }
+        assert_eq!(unsafe { (*status_arr).state.entries[0].load(Ordering::Acquire) }, S_OK);
+        release(status_arr);
+    }
+
+    #[test]
+    fn start_batch_caps_cumulative_bcpack_output_to_avoid_worker_hoarding() {
+        let mut lanes = test_lanes(128 << 20);
+        let lane = lanes.lanes.get_mut(&0).unwrap();
+        for i in 0..16usize {
+            let r = mem_req(
+                0x100_0000 + i * 0x10_0000,
+                512 << 10,
+                0x8000_0000 + i * 0x8_0000,
+                200 << 10,
+                MEMORY_SOURCE | (7 << 1),
+                i as u64,
+            );
+            lane.unsubmitted.push(Command::Read(QueuedRequest::new(r), None));
+        }
+        lanes.submit(0);
+
+        let mut batch = Vec::new();
+        lanes.start_batch(false, WORK_BATCH_BULK, &mut batch);
+        assert_eq!(batch.len(), 2, "two 512 KiB BCPack reads hit the 1 MiB batch cap");
+        assert_eq!(lanes.lanes[&0].reads.len(), 14, "remaining 14 stay available to peer workers");
+        for job in batch {
+            lanes.finish(&job, Ok(()));
+        }
     }
 }
