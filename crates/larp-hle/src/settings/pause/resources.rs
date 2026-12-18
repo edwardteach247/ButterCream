@@ -5,12 +5,19 @@
 use std::{ops::Range, sync::OnceLock};
 
 pub(super) const PREFIX_LEN: usize = 4096;
+/// Byte span of the stock `PREFAB_List_Item_Settings` row cloned by [`screen`]
+/// to create `PREFAB_List_Item_LarpSettings`.
+const SCREEN_ROW_SPAN: Range<usize> = 42_533..49_476;
 
 pub(super) struct Resource {
     prefix: &'static str,
     original: &'static str,
     pub size: usize,
     edit: fn(&[u8]) -> Vec<u8>,
+    /// Whether `crate::exitgame::patch_inflated` may have rewritten
+    /// `ExitGameVisible` -> `SavingAvailable` inside this resource before the
+    /// pause reader opens it.
+    allow_exitgame: bool,
     pub patched: OnceLock<Vec<u8>>,
 }
 
@@ -20,7 +27,26 @@ impl Resource {
     }
 
     pub fn patch(&self, original: &[u8]) -> Option<Vec<u8>> {
-        (blake3::hash(original).to_hex().as_str() == self.original).then(|| (self.edit)(original))
+        if blake3::hash(original).to_hex().as_str() == self.original {
+            return Some((self.edit)(original));
+        }
+        if !self.allow_exitgame {
+            return None;
+        }
+        let mut restored = original.to_vec();
+        let name_range = crate::exitgame::undo_in_place_for_verify(&mut restored)?;
+        if blake3::hash(&restored).to_hex().as_str() != self.original {
+            return None;
+        }
+        if name_range.start < SCREEN_ROW_SPAN.end && name_range.end > SCREEN_ROW_SPAN.start {
+            tracing::warn!(
+                range = ?name_range,
+                clone_span = ?SCREEN_ROW_SPAN,
+                "pause menu: exitgame binding overlaps cloned Settings row; skipping Settings PC patch"
+            );
+            return None;
+        }
+        Some((self.edit)(original))
     }
 }
 
@@ -30,6 +56,7 @@ pub(super) static RESOURCES: [Resource; 2] = [
         original: "59c81740e002a54dceca862864511dc964e4be007b849cf9b01739eec336feb5",
         size: 106_766,
         edit: screen,
+        allow_exitgame: true,
         patched: OnceLock::new(),
     },
     Resource {
@@ -37,6 +64,7 @@ pub(super) static RESOURCES: [Resource; 2] = [
         original: "22339b366acc34cad6db56ebf0ce7b7a7be8a9aa7a6ee0f015c8555ae278a0d4",
         size: 10_614,
         edit: flow,
+        allow_exitgame: false,
         patched: OnceLock::new(),
     },
 ];
@@ -67,7 +95,7 @@ fn clone_object(
 fn screen(source: &[u8]) -> Vec<u8> {
     let row = clone_object(
         source,
-        42_533..49_476,
+        SCREEN_ROW_SPAN,
         &[
             (43_104..43_120, "to_larp_settings", true),
             (44_918..44_948, "PREFAB_List_Item_LarpSettings", true),
@@ -76,7 +104,7 @@ fn screen(source: &[u8]) -> Vec<u8> {
             (48_906..48_922, "LARP_PAUSE_SETTINGS", true),
         ],
     );
-    let (before, after) = source.split_at(49_476);
+    let (before, after) = source.split_at(SCREEN_ROW_SPAN.end);
     [before, &row, after].concat()
 }
 
@@ -215,6 +243,7 @@ mod tests {
             original: Box::leak(blake3::hash(&source).to_hex().to_string().into_boxed_str()),
             size: source.len(),
             edit: |_| vec![1],
+            allow_exitgame: false,
             patched: OnceLock::new(),
         };
         assert!(resource.matches(prefix));
@@ -224,5 +253,69 @@ mod tests {
         assert_eq!(source.len(), resource.size);
         assert!(resource.matches(blake3::hash(&source[..PREFIX_LEN])));
         assert_eq!(resource.patch(&source), None);
+    }
+
+    #[test]
+    fn screen_accepts_exitgame_patch_preserves_saving_available_and_rejects_corruption() {
+        let binding = crate::exitgame::binding_bytes();
+        let patched_binding = crate::exitgame::patched_binding_bytes();
+        for binding_at in [10_000usize, 70_000usize] {
+            assert!(binding_at + binding.len() <= SCREEN_ROW_SPAN.start || binding_at >= SCREEN_ROW_SPAN.end);
+            let mut stock = fixture(106_766, &[]);
+            stock[binding_at..binding_at + binding.len()].copy_from_slice(binding);
+            let resource = Resource {
+                prefix: Box::leak(blake3::hash(&stock[..PREFIX_LEN]).to_hex().to_string().into_boxed_str()),
+                original: Box::leak(blake3::hash(&stock).to_hex().to_string().into_boxed_str()),
+                size: stock.len(),
+                edit: screen,
+                allow_exitgame: true,
+                patched: OnceLock::new(),
+            };
+
+            let mut with_exit = stock.clone();
+            assert!(crate::exitgame::apply_binding_in_place_for_test(&mut with_exit));
+            assert_eq!(with_exit.len(), stock.len());
+
+            let out = resource.patch(&with_exit).expect("exitgame-patched screen validates");
+            let count_saving = out.windows(b"SavingAvailable".len()).filter(|w| *w == b"SavingAvailable").count();
+            assert_eq!(count_saving, 1, "SavingAvailable must stay active without duplicating onto LarpSettings");
+            assert_eq!(out.windows(patched_binding.len()).filter(|w| *w == patched_binding).count(), 1);
+            assert!(out.windows(b"PREFAB_List_Item_LarpSettings".len()).any(|w| w == b"PREFAB_List_Item_LarpSettings"));
+
+            // Unrelated single-bit corruption is still rejected even when exitgame binding matches.
+            let mut corrupted = with_exit.clone();
+            corrupted[5_000] ^= 1;
+            assert_eq!(resource.patch(&corrupted), None);
+
+            // Non-screen resources (`allow_exitgame: false`) reject the exitgame mutation.
+            let flow_like = Resource {
+                prefix: resource.prefix,
+                original: resource.original,
+                size: resource.size,
+                edit: screen,
+                allow_exitgame: false,
+                patched: OnceLock::new(),
+            };
+            assert_eq!(flow_like.patch(&with_exit), None);
+        }
+
+        // Overlapping `SCREEN_ROW_SPAN` is rejected so `SavingAvailable` cannot be duplicated.
+        let overlap_at = 43_500usize;
+        let mut stock = fixture(106_766, &[]);
+        stock[overlap_at..overlap_at + binding.len()].copy_from_slice(binding);
+        let resource = Resource {
+            prefix: Box::leak(blake3::hash(&stock[..PREFIX_LEN]).to_hex().to_string().into_boxed_str()),
+            original: Box::leak(blake3::hash(&stock).to_hex().to_string().into_boxed_str()),
+            size: stock.len(),
+            edit: screen,
+            allow_exitgame: true,
+            patched: OnceLock::new(),
+        };
+        let mut with_exit = stock.clone();
+        assert!(crate::exitgame::apply_binding_in_place_for_test(&mut with_exit));
+        assert_eq!(resource.patch(&with_exit), None);
+
+        // Sanity check the cloned Settings prefab field length matches `PREFAB_List_Item_Settings\0`.
+        assert_eq!(44_948 - 44_918, 4 + b"PREFAB_List_Item_Settings\0".len());
     }
 }
