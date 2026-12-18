@@ -51,11 +51,14 @@ const WORKING_SET_GDKX_FLAG: u32 = 0x2000_0000;
 static PHYS_PAGES_TOTAL: AtomicUsize = AtomicUsize::new(0);
 static PHYS_PAGES_GPU_OPT: AtomicUsize = AtomicUsize::new(0);
 static ALLOC_DEFAULT_BYTES: AtomicUsize = AtomicUsize::new(0);
-/// Trusted layout registry for live `XMemAllocDefault` blocks keyed by user pointer (`#4929`).
-static ALLOC_REGISTRY: OnceLock<Mutex<HashMap<usize, Layout>>> = OnceLock::new();
+/// Trusted 32-shard layout registry for live `XMemAllocDefault` blocks keyed by user pointer
+/// (`#4929`; sharded after `error_890/mothercore` `0306298`, GPL-3.0-or-later).
+static ALLOC_REGISTRY: [LazyLock<Mutex<HashMap<usize, Layout>>>; 32] =
+    [const { LazyLock::new(|| Mutex::new(HashMap::new())) }; 32];
 
-fn alloc_registry() -> &'static Mutex<HashMap<usize, Layout>> {
-    ALLOC_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+fn alloc_registry_for(user: usize) -> &'static Mutex<HashMap<usize, Layout>> {
+    // Mix higher bits so page-aligned blocks also spread across shards.
+    &ALLOC_REGISTRY[((user >> 6) ^ (user >> 14)) & (ALLOC_REGISTRY.len() - 1)]
 }
 
 fn register_block(
@@ -507,16 +510,27 @@ fn virtual_alloc_with(
     protect: u32,
     commit_span: impl FnMut(&Range<usize>, u32, u32) -> Result<(), u32>,
 ) -> *mut c_void {
+    virtual_alloc_aligned(base, size, kind, flags, protect, 0, commit_span)
+}
+
+fn virtual_alloc_aligned(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    flags: u64,
+    protect: u32,
+    mut alignment: usize,
+    commit_span: impl FnMut(&Range<usize>, u32, u32) -> Result<(), u32>,
+) -> *mut c_void {
     let (asked_kind, asked_protect) = (kind, protect);
     let (lowest, highest) = address_range(flags);
+    if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M {
+        alignment = alignment.max(2 * MIB);
+    }
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
-        Alignment: if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M {
-            2 * MIB
-        } else {
-            0
-        },
+        Alignment: alignment,
     };
     let mut protect = match protect & HOST_PROTECTION {
         0 => PAGE_NOACCESS,
@@ -873,16 +887,21 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
     if attributes & ALLOC_32BIT != 0 {
-        return XMemVirtualAlloc(
+        let alignment = 1usize << (attributes >> ALIGNMENT_SHIFT & 0x1f).max(4);
+        // The host aligns below 4 GiB to its 64 KiB allocation granularity;
+        // finer requests already hold, and both attempts take any coarser one.
+        return virtual_alloc_aligned(
             std::ptr::null_mut(),
             size,
             MEM_RESERVE | MEM_COMMIT,
             GRAPHICS | ADDRESS_32BIT,
             PAGE_READWRITE,
+            if alignment > PAGE { alignment } else { 0 },
+            commit_private,
         );
     }
     alloc_default(size, attributes, |user, layout| {
-        register_block(alloc_registry(), user, layout, |registry| registry.try_reserve(1))
+        register_block(alloc_registry_for(user), user, layout, |registry| registry.try_reserve(1))
     })
 }
 
@@ -930,7 +949,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             return;
         }
         let user = address.cast::<u8>();
-        let Some(layout) = alloc_registry().lock().unwrap_or_else(|e| e.into_inner()).remove(&(user as usize)) else {
+        let Some(layout) = alloc_registry_for(user as usize).lock().unwrap_or_else(|e| e.into_inner()).remove(&(user as usize)) else {
             tracing::warn!(
                 "xmem: free of {:#x}, which is no live block of this allocator; nothing is freed",
                 user as usize
@@ -1801,6 +1820,11 @@ pub extern "system" fn XMemMapPhysicalPages(
         if !slices.is_empty() && shown_already_slices(&va, base, &slices) {
             larp_gpu::mapping_note(3, n as u64);
             return address;
+        } else if pages.is_null() && unmapped_already(&va, base, n) {
+            if n > 0 {
+                larp_gpu::mapping_note(3, n as u64);
+            }
+            return address;
         }
         let (from, to) = compute_range(&va);
         let _changing = larp_gpu::title_memory_remapping(from, to - from);
@@ -1814,6 +1838,11 @@ pub extern "system" fn XMemMapPhysicalPages(
         if !slices.is_empty() && shown_already_slices(&va, base, &slices) {
             larp_gpu::mapping_note(3, n as u64);
             return address;
+        } else if pages.is_null() && unmapped_already(&va, base, n) {
+            if n > 0 {
+                larp_gpu::mapping_note(3, n as u64);
+            }
+            return address;
         }
         compute_range(&va)
     };
@@ -1822,6 +1851,11 @@ pub extern "system" fn XMemMapPhysicalPages(
         let mut va = lock_va(&res_va);
         if !slices.is_empty() && shown_already_slices(&va, base, &slices) {
             larp_gpu::mapping_note(3, n as u64);
+            return address;
+        } else if pages.is_null() && unmapped_already(&va, base, n) {
+            if n > 0 {
+                larp_gpu::mapping_note(3, n as u64);
+            }
             return address;
         }
         let (from2, to2) = compute_range(&va);
@@ -1941,6 +1975,29 @@ fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> b
     true
 }
 
+/// Whether no mapped view in `va` overlaps `[base, base + n * PAGE)`: unmapping
+/// it changes nothing and needs neither `title_memory_remapping` nor `unmap`.
+/// Views do not overlap, so only the last start strictly below `end` can reach
+/// into `[base, end)` from the left (`skuza-oss/vodka` `d494eb0`,
+/// `error_890/mothercore` `0306298`).
+fn unmapped_already(va: &ReservationVa, base: usize, n: usize) -> bool {
+    if n == 0 {
+        return true;
+    }
+    let Some(end) = n.checked_mul(PAGE).and_then(|len| base.checked_add(len)) else {
+        return false;
+    };
+    if base == 0 || !base.is_multiple_of(PAGE) {
+        return false;
+    }
+    va.views.range(..end).next_back().is_none_or(|(&at, &(size, _))| {
+        size != 0
+            && at.is_multiple_of(PAGE)
+            && size.is_multiple_of(PAGE)
+            && at.checked_add(size).is_some_and(|to| to <= base)
+    })
+}
+
 /// Whether `want` is already shown at `at` by a view in `va`.
 fn shown_already_one(va: &ReservationVa, at: usize, want: &Slice) -> bool {
     va.views
@@ -2019,22 +2076,22 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     // whole, a gap over a page that does not change). Resolve slices + owning
     // reservations under leaf lock `PAGES` first, then drop `PAGES` before
     // locking at most one `ReservationVa` at a time.
-    let shown: Vec<bool> = if n == 0 || pages.is_null() {
-        vec![false; n]
+    let shown: Vec<bool> = if n == 0 {
+        Vec::new()
     } else {
-        let probes: Vec<Option<(usize, Arc<Mutex<ReservationVa>>, Slice)>> = {
+        let probes: Vec<Option<(usize, Arc<Mutex<ReservationVa>>, Option<Slice>)>> = {
             let tbl = pages_table();
             (0..n)
                 .map(|i| {
+                    let at = address(i) as usize;
                     if clear(i) {
-                        return None;
+                        return Some((at, tbl.reservation_for(at), None));
                     }
                     // SAFETY: inside the title's `n` pages.
                     let page = unsafe { *pages.add(i) };
                     let slice = tbl.placed(page)?;
-                    let at = address(i) as usize;
                     let va = tbl.reservation_for(at);
-                    Some((at, va, slice))
+                    Some((at, va, Some(slice)))
                 })
                 .collect()
         };
@@ -2053,7 +2110,10 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
                 if !Arc::ptr_eq(va, next_va) {
                     break;
                 }
-                out[i] = shown_already_one(&guard, at, want);
+                out[i] = match want.as_ref() {
+                    Some(slice) => shown_already_one(&guard, at, slice),
+                    None => unmapped_already(&guard, at, 1),
+                };
                 i += 1;
             }
         }

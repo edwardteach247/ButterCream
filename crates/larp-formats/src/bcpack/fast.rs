@@ -377,9 +377,11 @@ pub fn unpack(
 }
 
 /// [`unpack`], its records (one per block, [`records_len`] bytes) in
-/// `records` when given: a caller's buffer kept between calls, emptied and
-/// zeroed to the length first, so that the decode reads what it would read
-/// from a fresh one and writes the same bytes. `None`: as [`unpack`].
+/// `records` when given: a caller's buffer kept between calls. It is extended
+/// with zeroes only when shorter than the needed length (never re-zeroed on
+/// reuse): all three lane decoders (`wide::lanes`, `avx2::lanes`, and scalar
+/// `lanes`) overwrite every byte of `0..len` before returning `Ok`, and `Err`
+/// returns before any block is read or `dst` is touched. `None`: as [`unpack`].
 pub fn unpack_in(
     bc: u8,
     src: &[u8],
@@ -440,11 +442,18 @@ fn unpack_into(
     let count = dst.len() / block;
     let stride = widths.len() * per;
     let mut own;
-    let records: &mut Vec<u8> = match scratch {
+    // Grow with zeroes only when shorter than `len` so reused buffers avoid a
+    // full per-decode memset (up to ~32 MiB on 4K BC7). Note: `avx2::lanes`
+    // performs unmasked `_mm_loadu_si128`/`_mm256_loadu_si256` blend-stores and
+    // all lane decoders take `&mut [u8]`, so newly grown memory stays initialized
+    // while already-initialized bytes are reused without clearing (every byte in
+    // `0..len` is overwritten on `Ok`; adapted from `18-larpcity-neo` `344631a`).
+    let records: &mut [u8] = match scratch {
         Some(kept) => {
-            kept.clear();
-            kept.resize(len, 0);
-            kept
+            if kept.len() < len {
+                kept.resize(len, 0);
+            }
+            &mut kept[..len]
         }
         None => {
             own = vec![0u8; len];
@@ -1089,5 +1098,34 @@ mod tests {
         assert!(pending.finish_packed().is_err());
         let fine = pool.submit(8, Box::new(|_| {}));
         assert!(fine.finish_packed().is_ok(), "the pool still works");
+    }
+
+    #[test]
+    fn unpack_in_reuses_kept_buffer_without_rezeroing_and_matches_unpack() {
+        let t = synth::uniform_tables();
+        let (src, _) = synth::stream(&t, 1, 16, 0x1181);
+        let len = records_len(1, 16 * 8).unwrap();
+        let mut kept = vec![0x5Au8; len + 32];
+        let mut dst = vec![0u8; 16 * 8];
+        // A failing decode on empty input returns before reading records and does not zero the buffer.
+        assert!(unpack_in(1, &[], &mut dst, &t, None, Some(&mut kept)).is_err());
+        assert!(kept[len..].iter().all(|&b| b == 0x5A));
+        assert_eq!(kept[0], 0x5A);
+
+        let mut want = vec![0u8; 16 * 8];
+        let expected = unpack(1, &src, &mut want, &t, None).unwrap();
+        for mode in [
+            LaneMode::Scalar,
+            #[cfg(target_arch = "x86_64")]
+            LaneMode::Avx2,
+            LaneMode::Auto,
+        ] {
+            kept.fill(0xA5);
+            dst.fill(0);
+            let got = unpack_into(1, &src, &mut dst, &t, None, mode, Some(&mut kept)).unwrap();
+            assert_eq!(got, expected);
+            assert_eq!(dst, want);
+            assert!(kept[len..].iter().all(|&b| b == 0xA5));
+        }
     }
 }
