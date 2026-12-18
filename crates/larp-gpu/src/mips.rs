@@ -538,6 +538,44 @@ struct Mips {
     overridden: crate::host::FastMap<usize, (std::sync::Weak<Hosted>, Content, usize, Option<Arc<Hosted>>)>,
 }
 
+/// Fast lock-free check so periodic override pruning skips `MIPS` when no
+/// overridden textures are tracked (`04-jaxe 6a57cb3`).
+static HAS_OVERRIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Removes dead `Weak<Hosted>` entries from `Mips::overridden` and drops their
+/// original backup `Arc<Hosted>`s outside `MIPS` lock (COM releases can enter
+/// the driver). Returns the number of dead entries removed.
+pub(crate) fn prune_override_backups() -> usize {
+    if !HAS_OVERRIDDEN.load(Ordering::Acquire) {
+        return 0;
+    }
+    let mut dropped = Vec::new();
+    let mut removed = 0usize;
+    {
+        let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = g.as_mut() else {
+            HAS_OVERRIDDEN.store(false, Ordering::Release);
+            return 0;
+        };
+        m.overridden.retain(|_, (weak, _, _, backup)| {
+            if weak.strong_count() > 0 {
+                return true;
+            }
+            removed += 1;
+            if let Some(orig) = backup.take() {
+                dropped.push(orig);
+            }
+            false
+        });
+        if m.overridden.is_empty() {
+            HAS_OVERRIDDEN.store(false, Ordering::Release);
+        }
+    }
+    // Drop backup `Arc<Hosted>`s outside `MIPS` lock.
+    drop(dropped);
+    removed
+}
+
 #[inline]
 fn is_paintable_2d(d: &D3D12_RESOURCE_DESC) -> bool {
     d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -598,52 +636,67 @@ fn override_repaint_impl(paints: &[(Content, crate::texture_override::Paint)], o
         .map(|(c, p)| ((c.path, c.index), p))
         .collect();
     // Collect `(hosted, content, paint, optional_backup_spec)` under `MIPS` lock.
-    let targets: Vec<(Arc<Hosted>, Content, crate::texture_override::Paint, Option<([u32; 14], u32)>)> =
-        with_mips(|m| {
-            m.overridden.retain(|_, (w, ..)| w.strong_count() > 0);
-            let mut seen = crate::host::FastSet::default();
-            let mut out = Vec::new();
-            let mut consider = |hosted: &Arc<Hosted>, content: Content, key: [u32; 14], first: u32| {
-                let Some(&paint) = wanted.get(&(content.path, content.index)) else {
-                    return;
-                };
-                if !is_paintable_2d(hosted.desc()) {
-                    return;
-                }
-                let ptr = Arc::as_ptr(hosted) as usize;
-                if !seen.insert(ptr) {
-                    return;
-                }
-                let paint_ptr = Arc::as_ptr(paint) as usize;
-                let existing = m.overridden.get(&ptr).filter(|(w, ..)| w.strong_count() > 0);
-                if only_new && existing.is_some_and(|(_, _, prev_paint, _)| *prev_paint == paint_ptr) {
-                    return;
-                }
-                let need_backup = existing.is_none();
-                out.push((
-                    hosted.clone(),
-                    content,
-                    paint.clone(),
-                    need_backup.then_some((key, first)),
-                ));
-            };
-            for (name, stored) in &m.store.by_name {
-                consider(
-                    &stored.hosted,
-                    Content { path: name.path, index: name.index },
-                    stored.key,
-                    name.first,
-                );
+    let (targets, dropped_backups): (
+        Vec<(Arc<Hosted>, Content, crate::texture_override::Paint, Option<([u32; 14], u32)>)>,
+        Vec<Arc<Hosted>>,
+    ) = with_mips(|m| {
+        let mut dropped = Vec::new();
+        m.overridden.retain(|_, (w, _, _, backup)| {
+            if w.strong_count() > 0 {
+                return true;
             }
-            for slot in &m.slots {
-                if let Some(r) = slot.record.as_deref()
-                    && let (Some(content), Some((first, _, hosted))) = (r.range.content, r.shown.as_ref())
-                {
-                    consider(hosted, content, r.key, *first);
-                }
+            if let Some(orig) = backup.take() {
+                dropped.push(orig);
             }
-            out
+            false
         });
+        if m.overridden.is_empty() {
+            HAS_OVERRIDDEN.store(false, Ordering::Release);
+        }
+        let mut seen = crate::host::FastSet::default();
+        let mut out = Vec::new();
+        let mut consider = |hosted: &Arc<Hosted>, content: Content, key: [u32; 14], first: u32| {
+            let Some(&paint) = wanted.get(&(content.path, content.index)) else {
+                return;
+            };
+            if !is_paintable_2d(hosted.desc()) {
+                return;
+            }
+            let ptr = Arc::as_ptr(hosted) as usize;
+            if !seen.insert(ptr) {
+                return;
+            }
+            let paint_ptr = Arc::as_ptr(paint) as usize;
+            let existing = m.overridden.get(&ptr).filter(|(w, ..)| w.strong_count() > 0);
+            if only_new && existing.is_some_and(|(_, _, prev_paint, _)| *prev_paint == paint_ptr) {
+                return;
+            }
+            let need_backup = existing.is_none();
+            out.push((
+                hosted.clone(),
+                content,
+                paint.clone(),
+                need_backup.then_some((key, first)),
+            ));
+        };
+        for (name, stored) in &m.store.by_name {
+            consider(
+                &stored.hosted,
+                Content { path: name.path, index: name.index },
+                stored.key,
+                name.first,
+            );
+        }
+        for slot in &m.slots {
+            if let Some(r) = slot.record.as_deref()
+                && let (Some(content), Some((first, _, hosted))) = (r.range.content, r.shown.as_ref())
+            {
+                consider(hosted, content, r.key, *first);
+            }
+        }
+        (out, dropped)
+    });
+    drop(dropped_backups);
     if targets.is_empty() {
         return 0;
     }
@@ -690,6 +743,9 @@ fn override_repaint_impl(paints: &[(Content, crate::texture_override::Paint)], o
                     })
                     .or_insert((weak, content, paint_ptr, backup));
             }
+            if !m.overridden.is_empty() {
+                HAS_OVERRIDDEN.store(true, Ordering::Release);
+            }
         });
     }
     count
@@ -711,12 +767,16 @@ fn override_restore_many(contents: &[Content]) -> usize {
         .iter()
         .map(|c| (c.path, c.index))
         .collect();
-    with_mips(|m| {
+    let (restored, dropped_backups) = with_mips(|m| {
         let mut ops = Vec::new();
         let mut restored = 0usize;
         let mut drop_kept = Vec::new();
+        let mut dropped = Vec::new();
         m.overridden.retain(|_, (weak, content, _, backup)| {
             let Some(hosted) = weak.upgrade() else {
+                if let Some(orig) = backup.take() {
+                    dropped.push(orig);
+                }
                 return false;
             };
             if !clearing.contains(&(content.path, content.index)) {
@@ -731,10 +791,15 @@ fn override_restore_many(contents: &[Content]) -> usize {
                         subresources: (0..mips).map(|mip| (mip, mip)).collect(),
                     });
                     restored += 1;
+                } else {
+                    dropped.push(orig);
                 }
             }
             false
         });
+        if m.overridden.is_empty() {
+            HAS_OVERRIDDEN.store(false, Ordering::Release);
+        }
         for (&name, stored) in &m.store.by_name {
             if clearing.contains(&(name.path, name.index)) && stored.users == 0 {
                 drop_kept.push(name);
@@ -750,8 +815,10 @@ fn override_restore_many(contents: &[Content]) -> usize {
         if !ops.is_empty() {
             queue(ops);
         }
-        restored
-    })
+        (restored, dropped)
+    });
+    drop(dropped_backups);
+    restored
 }
 
 fn override_listed(min: u32, max: u32) -> Vec<(Content, u32, u32, i32)> {
@@ -1854,6 +1921,7 @@ pub fn landed(into: Destination, ok: bool) {
                     e.2 = paint_ptr;
                 })
                 .or_insert((weak, content, paint_ptr, None));
+            HAS_OVERRIDDEN.store(true, Ordering::Release);
         }
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
@@ -3448,6 +3516,58 @@ pub(crate) fn submission() {
     }
 }
 
+static SPILL_TRIM_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Periodic / spill-guard trim hook (`57-larp-more-better af6892c`): trims kept
+/// mip textures when VRAM approaches or exceeds the card budget target. Must be
+/// invoked **outside** `MIPS` lock; refreshes DXGI budget figures first and
+/// retires evicted resources after releasing `MIPS`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn trim_if_needed() {
+    if KEPT_COUNT.load(Relaxed) == 0 {
+        return;
+    }
+    let tight = crate::cardmem::figures().is_some_and(|f| f.used.saturating_add(f.reserve()) >= f.target());
+    if !tight {
+        return;
+    }
+    let (evicted, evicted_resources) = {
+        let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = g.as_mut() else { return };
+        if !m.store.kept_is_empty() {
+            m.store.trim();
+        }
+        (std::mem::take(&mut m.store.evicted), std::mem::take(&mut m.store.evicted_resources))
+    };
+    if !evicted_resources.is_empty() {
+        crate::host::retire_release(0, evicted_resources);
+    }
+    if !evicted.is_empty() {
+        crate::host::reap_now(0, evicted);
+    }
+}
+
+/// Records a deferred `WddmSpillGuard` trim request without acquiring `MIPS`
+/// (safe to invoke from `cardmem` even while `MIPS` is held on this thread).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn request_spill_trim() {
+    SPILL_TRIM_PENDING.store(true, Ordering::Release);
+}
+
+/// Runs `trim_all` (e.g. `cardmem::trim_spill`) outside `MIPS` when a spill trim
+/// was queued via [`request_spill_trim`]. Returns whether `trim_all` ran.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn drain_spill_trim(trim_all: impl FnOnce()) -> bool {
+    if !SPILL_TRIM_PENDING.load(Ordering::Relaxed) {
+        return false;
+    }
+    if !SPILL_TRIM_PENDING.swap(false, Ordering::AcqRel) {
+        return false;
+    }
+    trim_all();
+    true
+}
+
 // ---------------------------------------------------------------------------
 // Streamed-texture heap compaction (`LarpCity PR #5691` via `VODKA v0.6.0`).
 // Relocates settled textures out of <=50%-full pool heaps into denser existing
@@ -3985,6 +4105,13 @@ thread_local! {
 /// rests in the shader-read and copy-source states
 /// (`crate::texevents::Hosted::for_loaded`). Its range is noted for this
 /// thread's place ([`placed_pages`]). Never 0.
+pub(crate) static VIEWS_BEFORE_COPY: AtomicU64 = AtomicU64::new(0);
+pub(crate) static UNLANDED_VIEWS: AtomicU64 = AtomicU64::new(0);
+
+fn inline_loaded_detile(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("inline"))
+}
+
 pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let _zone = larp_tracy::zone!("mips: a loaded texture handed out");
     add(LOADED_HANDED, 1);
@@ -4039,9 +4166,16 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let mut ops = Vec::new();
     match (&shape, &hosted) {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
-            // Pre-create the placed host texture asynchronously on `larp-textures`
-            // in parallel with CPU detiling so `Host::mips_send` finds it ready.
-            crate::texevents::prewarm_texture(hosted.clone());
+            static INLINE_DETILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let inline = *INLINE_DETILE.get_or_init(|| {
+                inline_loaded_detile(std::env::var("LARP_LOADED_DETILE").ok().as_deref())
+            });
+            if !inline {
+                // Pre-create the placed host texture asynchronously on `larp-textures`
+                // in parallel with CPU detiling so `Host::mips_send` finds it ready.
+                // (ButterCreme already detiles loaded handles synchronously inline here.)
+                crate::texevents::prewarm_texture(hosted.clone());
+            }
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false, false, None);
             let layout = shape.layout();
@@ -4753,9 +4887,11 @@ unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRI
     let mut out = Vec::with_capacity(parts.iter().map(|(_, f)| f.Footprint.Depth as usize * rows * row_bytes).sum());
     for (_, f) in parts {
         let pitch = f.Footprint.RowPitch as usize;
-        for row in 0..f.Footprint.Depth as usize * rows {
-            // SAFETY: the caller's.
-            let from = unsafe { std::slice::from_raw_parts(base.add(f.Offset as usize + row * pitch), row_bytes) };
+        let count = f.Footprint.Depth as usize * rows;
+        let (count, bytes) = if pitch == row_bytes && count != 0 { (1, count * row_bytes) } else { (count, row_bytes) };
+        for row in 0..count {
+            // SAFETY: the caller holds the footprint. With no row padding its rows are contiguous.
+            let from = unsafe { std::slice::from_raw_parts(base.add(f.Offset as usize + row * pitch), bytes) };
             out.extend_from_slice(from);
         }
     }
@@ -4970,6 +5106,8 @@ pub(crate) fn remade(n: u64) {
 /// premises found wrong since the start, when one of the counts moved since
 /// the line last said them.
 pub(crate) fn line(frames: f64) {
+    let views_before_copy = VIEWS_BEFORE_COPY.swap(0, Relaxed);
+    let unlanded_views = UNLANDED_VIEWS.swap(0, Relaxed);
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
@@ -5075,7 +5213,13 @@ pub(crate) fn line(frames: f64) {
     if sum != SAID.swap(sum, Relaxed) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
-        tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+        tracing::warn!(
+            "mip handles: premises found wrong since the start (each said once): {}; \
+             views_before_copy={views_before_copy} unlanded_views={unlanded_views}",
+            all.join("; ")
+        );
+    } else if unlanded_views != 0 {
+        tracing::info!("mip handles: views_before_copy={views_before_copy} unlanded_views={unlanded_views}");
     }
 }
 
@@ -5284,5 +5428,63 @@ mod paced_tests {
         assert_eq!(cache.entries.len(), FOOTPRINT_TLS_SLOTS);
         assert!(cache.get(mk(0)).is_none(), "oldest slot overwritten round-robin");
         assert_eq!(cache.get(mk(FOOTPRINT_TLS_SLOTS as u64 + 3)).map(|v| v.3), Some(FOOTPRINT_TLS_SLOTS as u64 + 4));
+    }
+
+    #[test]
+    fn packed_rows_keep_depth_planes_and_skip_padding_between_rows() {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT};
+
+        let footprint = |offset, pitch, depth| D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: offset,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { RowPitch: pitch, Depth: depth, ..Default::default() },
+        };
+        let parts = [(2, footprint(1, 2, 2)), (6, footprint(10, 3, 1))];
+        let mapped = [0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 9, 10, 0, 11, 12];
+        // SAFETY: the two footprints occupy bytes 1..9 and 10..15 in mapped.
+        let image = unsafe { super::tight(mapped.as_ptr(), &parts, 2, 2) };
+        assert_eq!(image, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    }
+
+    #[test]
+    fn loaded_detile_parser_defaults_to_worker() {
+        for value in [None, Some("worker"), Some(""), Some("unknown")] {
+            assert!(!super::inline_loaded_detile(value));
+        }
+        assert!(super::inline_loaded_detile(Some("inline")));
+        assert!(super::inline_loaded_detile(Some(" InLiNe ")));
+    }
+
+    #[test]
+    fn spill_trim_request_drains_once_outside_lock() {
+        super::SPILL_TRIM_PENDING.store(false, std::sync::atomic::Ordering::Release);
+        let mut ran = 0usize;
+        assert!(!super::drain_spill_trim(|| ran += 1));
+        assert_eq!(ran, 0);
+        super::request_spill_trim();
+        super::request_spill_trim();
+        assert!(super::drain_spill_trim(|| ran += 1));
+        assert_eq!(ran, 1);
+        assert!(!super::drain_spill_trim(|| ran += 1));
+    }
+
+    #[test]
+    fn prune_override_backups_drops_dead_weak_entries() {
+        use std::sync::Arc;
+        use crate::texevents::Hosted;
+
+        let live = Hosted::dummy_for_test();
+        let backup = Hosted::dummy_for_test();
+        let backup_weak = Arc::downgrade(&backup);
+        let key = Arc::as_ptr(&live) as usize;
+        super::with_mips(|m| {
+            m.overridden.insert(key, (Arc::downgrade(&live), super::Content { path: 1, index: 2 }, 3, Some(backup)));
+            super::HAS_OVERRIDDEN.store(true, std::sync::atomic::Ordering::Release);
+        });
+        assert_eq!(super::prune_override_backups(), 0);
+        assert!(backup_weak.upgrade().is_some());
+        drop(live);
+        assert_eq!(super::prune_override_backups(), 1);
+        assert!(backup_weak.upgrade().is_none());
+        assert_eq!(super::prune_override_backups(), 0);
     }
 }
