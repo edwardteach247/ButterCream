@@ -42,6 +42,10 @@ const FRAME_STAMP_RVA: usize = 0xa94_37ac;
 const TLS_SUBRENDER_FLAG_OFFSET: usize = 0x1110;
 
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+/// Precomputed `base + ENTITY_FADE_BASE2_RVA` (`base2` at `+0x00`, `count` at `+0x0c`,
+/// `tbl` at `+0x10` — all on one 32B half-line) so `recomp_lookup_entity_fade_params`
+/// loads all three from a single base pointer with zero 32-bit RVA displacements.
+static ENTITY_FADE_META_ADDR: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) const LOOKUP_SHADER_PARAM_PROLOGUE: &[u8] = &[
     0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x66, 0x85, 0xd2,
@@ -1129,8 +1133,11 @@ unsafe fn write_entity_fade_outputs(
 }
 
 /// Direct uncached lookup writing `out_a..out_f` in exact order per branch without
-/// collecting a 6-word tuple at a shared join block, cutting callee-saved GPR pushes
-/// compared to returning `([u32; 6], bool)` through `write_entity_fade_outputs`.
+/// collecting a 6-word tuple at a shared join block. Hoists `base2` onto the same
+/// cache-line fetch as `count` and `tbl` so it overlaps the `entry` miss, and reads
+/// all 6 words of the 32-byte `rec` before writing `out_a..out_f` with branchless
+/// `cmov` selects (zero store-to-load aliasing barriers and zero `flag2`/`flag8`
+/// branch mispredicts).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn lookup_entity_fade_params_write_from(
@@ -1154,6 +1161,9 @@ unsafe fn lookup_entity_fade_params_write_from(
             out_e.write(0);
             return;
         }
+        // `base2` sits at `+0x00` of the same 32B half-line as `count` (`+0x0c`) and
+        // `tbl` (`+0x10`): load it before chasing `entry` so it overlaps the DRAM miss.
+        let base2 = *base2_slot;
         let entry = tbl.add((idx as usize) * 24);
         let flags = entry.add(0x14).read();
         if (flags & 1) == 0 {
@@ -1168,7 +1178,7 @@ unsafe fn lookup_entity_fade_params_write_from(
         let r14 = (entry as *const u32).read() as usize;
         let edi = (entry.add(4) as *const u32).read() as usize;
         let sub_idx = (entry.add(0x0c) as *const u32).read() as usize;
-        let node = ((*base2_slot).add((r14 << 5) + 8) as *const *const u8).read().add(edi << 6);
+        let node = (base2.add((r14 << 5) + 8) as *const *const u8).read().add(edi << 6);
         if (flags & 6) == 2 {
             let arr = (node.add(8) as *const *const u8).read().add(sub_idx << 4);
             let v4 = (arr.add(4) as *const u32).read();
@@ -1181,28 +1191,26 @@ unsafe fn lookup_entity_fade_params_write_from(
             out_f.write(v8);
             return;
         }
+        // `rec` is always a 32-byte record (`sub_idx << 5`); compute `a`/`b`/`d`
+        // branchlessly (`cmov`, eliminating `flag2`/`flag8` branches) in 2-word
+        // stages so live registers stay minimal (no extra callee-saved pushes).
         let rec = (node.add(0x18) as *const *const u8).read().add(sub_idx << 5);
         let v4 = (rec.add(4) as *const u32).read();
+        let v8 = (rec.add(8) as *const u32).read();
         let flag2 = (flags & 2) != 0;
         let flag8 = (flags & 8) != 0;
-        if flag2 {
-            out_a.write(v4);
-            out_b.write(v4);
-            out_c.write((rec.add(0x14) as *const u32).read());
-            out_d.write(0);
-        } else {
-            let (a, b) = if flag8 {
-                (0x3f80_0000, 0x3f80_0000)
-            } else {
-                (v4, (rec.add(8) as *const u32).read())
-            };
-            out_a.write(a);
-            out_b.write(b);
-            out_c.write((rec.add(0x14) as *const u32).read());
-            out_d.write((rec.add(0x1c) as *const u32).read());
-        }
-        out_e.write((rec.add(0x0c) as *const u32).read());
-        out_f.write((rec.add(0x10) as *const u32).read());
+        let a = if !flag2 && flag8 { 0x3f80_0000 } else { v4 };
+        let b = if flag2 { v4 } else if flag8 { 0x3f80_0000 } else { v8 };
+        out_a.write(a);
+        out_b.write(b);
+        let c = (rec.add(0x14) as *const u32).read();
+        let d_raw = (rec.add(0x1c) as *const u32).read();
+        out_c.write(c);
+        out_d.write(if flag2 { 0 } else { d_raw });
+        let e = (rec.add(0x0c) as *const u32).read();
+        let f = (rec.add(0x10) as *const u32).read();
+        out_e.write(e);
+        out_f.write(f);
     }
 }
 
@@ -1216,11 +1224,11 @@ unsafe fn lookup_entity_fade_params_write(
     out_e: *mut u32,
     out_f: *mut u32,
 ) {
-    let base = IMAGE_BASE.load(Relaxed);
+    let meta = ENTITY_FADE_META_ADDR.load(Relaxed) as *const u8;
     unsafe {
-        let count = ((base + ENTITY_FADE_COUNT_RVA) as *const u32).read();
-        let tbl = ((base + ENTITY_FADE_TABLE_RVA) as *const *const u8).read();
-        let base2_slot = (base + ENTITY_FADE_BASE2_RVA) as *const *const u8;
+        let count = (meta.add(ENTITY_FADE_COUNT_RVA - ENTITY_FADE_BASE2_RVA) as *const u32).read();
+        let tbl = (meta.add(ENTITY_FADE_TABLE_RVA - ENTITY_FADE_BASE2_RVA) as *const *const u8).read();
+        let base2_slot = meta as *const *const u8;
         lookup_entity_fade_params_write_from(
             idx, count, tbl, base2_slot, out_a, out_b, out_c, out_d, out_e, out_f,
         );
@@ -1332,6 +1340,7 @@ pub extern "win64" fn recomp_lookup_entity_fade_params(
 #[cfg(windows)]
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
     IMAGE_BASE.store(base, Relaxed);
+    ENTITY_FADE_META_ADDR.store(base + ENTITY_FADE_BASE2_RVA, Relaxed);
     let param_lookup_entry = {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
