@@ -58,6 +58,10 @@ const JOIN_SPIN_ITERS: u32 = 128;
 const MIN_SLICE_ITEMS: u32 = 96;
 const CHUNK_SIZE: u32 = 24;
 const D918_SLAB_SIZE: u32 = 256;
+const D918_MID_SLAB_SIZE: u32 = 128;
+const D918_TAIL_SLAB_SIZE: u32 = 64;
+const D918_MID_THRESHOLD: u32 = 2048;
+const D918_TAIL_THRESHOLD: u32 = 512;
 const D918_REFILL_HEADROOM: u32 = 64;
 
 // Cloned code regions (RVAs from image base; verified 0 indirect jumps via full `.pdata` closure).
@@ -716,6 +720,118 @@ fn emit_spinlock_call_wrapper(
     cw.emit(&disp_unlock.to_le_bytes());
     cw.emit(&[0x00]);
     cw.emit_rel32_at(&[0xFF, 0x25], ret_save_addr)?; // jmp qword ptr [ret_save]
+    Ok(entry)
+}
+
+/// Emits a per-worker cold refill helper for `d918` material staging (`V5-A4`):
+/// - Clobbers only `eax` and `EFLAGS` (saves/restores `rcx`, `rdx`, `r8`, `r9`;
+///   zero XMM touches and stack-alignment-agnostic).
+/// - Adaptive slab tapering (`256` -> `128` below 2048 remaining -> `64` below
+///   512 remaining), clamped to `min(slab, remaining)` via `lock cmpxchg` so
+///   `[d918_next]` NEVER overshoots `[d918_gcap]` (`8192`).
+/// - Contiguous in-place extension when `[w_d918_cap] == [d918_next]` (`0`
+///   abandoned slots).
+/// - Tail-preservation guard: never abandons `have` slots in the current slab
+///   to take a non-contiguous tail slab with `grant <= have`.
+fn emit_d918_refill_fn(
+    cw: &mut CodeWriter,
+    d918_next_addr: usize,
+    d918_gcap_addr: usize,
+    w_d918_addr: usize,
+    w_d918_cap_addr: usize,
+) -> anyhow::Result<usize> {
+    cw.align(16);
+    let entry = cw.pc();
+
+    cw.emit(&[0x51, 0x52, 0x41, 0x50, 0x41, 0x51]); // push rcx, rdx, r8, r9
+    cw.emit_rel32_at(&[0x44, 0x8B, 0x05], w_d918_cap_addr)?; // mov r8d, [w_cap]
+    cw.emit_rel32_at(&[0x44, 0x0F, 0xB7, 0x0D], w_d918_addr)?; // movzx r9d, word ptr [w_cur]
+
+    // r9d = have = cap_w.saturating_sub(cur_w)
+    cw.emit(&[0x44, 0x89, 0xC0]); // mov eax, r8d
+    cw.emit(&[0x44, 0x29, 0xC8]); // sub eax, r9d
+    cw.emit(&[0x73, 0x02]); // jnb +2
+    cw.emit(&[0x31, 0xC0]); // xor eax, eax
+    cw.emit(&[0x41, 0x89, 0xC1]); // mov r9d, eax
+
+    // Re-check headroom (keeps standalone calls & fast-path consistent).
+    cw.emit(&[0x41, 0x83, 0xF9, D918_REFILL_HEADROOM as u8]); // cmp r9d, 64
+    let jae_done_headroom = cw.buf.len();
+    cw.emit(&[0x0F, 0x83, 0, 0, 0, 0]); // jae .done
+
+    cw.emit_rel32_at(&[0x8B, 0x05], d918_next_addr)?; // mov eax, [d918_next]
+
+    let retry_pc = cw.pc();
+    cw.emit_rel32_at(&[0x8B, 0x0D], d918_gcap_addr)?; // mov ecx, [d918_gcap]
+    cw.emit(&[0x39, 0xC8]); // cmp eax, ecx (next >= gcap?)
+    let jae_done_full = cw.buf.len();
+    cw.emit(&[0x0F, 0x83, 0, 0, 0, 0]); // jae .done
+    cw.emit(&[0x29, 0xC1]); // sub ecx, eax (ecx = rem = gcap - next > 0)
+
+    // Adaptive slab taper in edx: 256 (>= 2048), 128 (512..2048), 64 (< 512).
+    cw.emit(&[0xBA]);
+    cw.emit(&D918_SLAB_SIZE.to_le_bytes()); // mov edx, 256
+    cw.emit(&[0x81, 0xF9]);
+    cw.emit(&D918_MID_THRESHOLD.to_le_bytes()); // cmp ecx, 2048
+    let jae_slab_1 = cw.buf.len();
+    cw.emit(&[0x73, 0x00]); // jae .slab_chosen
+    cw.emit(&[0xBA]);
+    cw.emit(&D918_MID_SLAB_SIZE.to_le_bytes()); // mov edx, 128
+    cw.emit(&[0x81, 0xF9]);
+    cw.emit(&D918_TAIL_THRESHOLD.to_le_bytes()); // cmp ecx, 512
+    let jae_slab_2 = cw.buf.len();
+    cw.emit(&[0x73, 0x00]); // jae .slab_chosen
+    cw.emit(&[0xBA]);
+    cw.emit(&D918_TAIL_SLAB_SIZE.to_le_bytes()); // mov edx, 64
+
+    let slab_chosen_off = cw.buf.len();
+    cw.buf[jae_slab_1 + 1] = (slab_chosen_off - (jae_slab_1 + 2)) as u8;
+    cw.buf[jae_slab_2 + 1] = (slab_chosen_off - (jae_slab_2 + 2)) as u8;
+
+    // ecx = grant = min(rem, slab)  (1 <= grant <= rem)
+    cw.emit(&[0x39, 0xD1]); // cmp ecx, edx
+    cw.emit(&[0x76, 0x02]); // jbe +2
+    cw.emit(&[0x89, 0xD1]); // mov ecx, edx
+
+    // Contiguous check: cap_w != 0 && cap_w == next
+    cw.emit(&[0x45, 0x85, 0xC0]); // test r8d, r8d
+    let jz_non_contig = cw.buf.len();
+    cw.emit(&[0x74, 0x00]); // jz .non_contig
+    cw.emit(&[0x41, 0x39, 0xC0]); // cmp r8d, eax
+    let jne_non_contig = cw.buf.len();
+    cw.emit(&[0x75, 0x00]); // jne .non_contig
+
+    // Contiguous extension: extend [w_cur .. next + grant) with 0 abandoned slots.
+    cw.emit(&[0x8D, 0x14, 0x08]); // lea edx, [rax + rcx]
+    cw.emit_rel32_at(&[0xF0, 0x0F, 0xB1, 0x15], d918_next_addr)?; // lock cmpxchg [d918_next], edx
+    cw.emit_rel32_at(&[0x0F, 0x85], retry_pc)?; // jne .retry
+    cw.emit_rel32_at(&[0x89, 0x15], w_d918_cap_addr)?; // mov [w_cap], edx
+    let jmp_done_contig = cw.buf.len();
+    cw.emit(&[0xE9, 0, 0, 0, 0]); // jmp .done
+
+    let non_contig_off = cw.buf.len();
+    cw.buf[jz_non_contig + 1] = (non_contig_off - (jz_non_contig + 2)) as u8;
+    cw.buf[jne_non_contig + 1] = (non_contig_off - (jne_non_contig + 2)) as u8;
+
+    // Non-contiguous: refuse to abandon `have` slots for `grant <= have`.
+    cw.emit(&[0x44, 0x39, 0xC9]); // cmp ecx, r9d (grant <= have?)
+    let jbe_done_keep = cw.buf.len();
+    cw.emit(&[0x0F, 0x86, 0, 0, 0, 0]); // jbe .done
+    cw.emit(&[0x8D, 0x14, 0x08]); // lea edx, [rax + rcx]
+    cw.emit_rel32_at(&[0xF0, 0x0F, 0xB1, 0x15], d918_next_addr)?; // lock cmpxchg [d918_next], edx
+    cw.emit_rel32_at(&[0x0F, 0x85], retry_pc)?; // jne .retry
+    cw.emit_rel32_at(&[0x66, 0x89, 0x05], w_d918_addr)?; // mov [w_cur], ax
+    cw.emit_rel32_at(&[0x89, 0x15], w_d918_cap_addr)?; // mov [w_cap], edx
+
+    let done_off = cw.buf.len();
+    for pos in [jae_done_headroom, jae_done_full, jbe_done_keep] {
+        let rel = (done_off as i64 - (pos + 6) as i64) as i32;
+        cw.buf[pos + 2..pos + 6].copy_from_slice(&rel.to_le_bytes());
+    }
+    let rel_contig = (done_off as i64 - (jmp_done_contig + 5) as i64) as i32;
+    cw.buf[jmp_done_contig + 1..jmp_done_contig + 5].copy_from_slice(&rel_contig.to_le_bytes());
+
+    cw.emit(&[0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0xC3]); // pop r9, r8, rdx, rcx; ret
     Ok(entry)
 }
 
@@ -1688,35 +1804,21 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
                 region_clones[0] + (0x0326_5FEA - R_MAIN_START)
             };
 
+            let stub_d918_refill = emit_d918_refill_fn(
+                &mut cw,
+                d918_next_addr,
+                d918_gcap_addr,
+                w_d918_addr,
+                w_d918_cap_addr,
+            )?;
+
             let emit_d918_refill = |cw: &mut CodeWriter| -> anyhow::Result<()> {
                 cw.emit_rel32_at(&[0x0F, 0xB7, 0x05], w_d918_addr)?; // movzx eax, word ptr [w_d918]
                 cw.emit(&[0x05]);
-                cw.emit(&D918_REFILL_HEADROOM.to_le_bytes()); // add eax, 128
+                cw.emit(&D918_REFILL_HEADROOM.to_le_bytes()); // add eax, 64
                 cw.emit_rel32_at(&[0x3B, 0x05], w_d918_cap_addr)?; // cmp eax, [w_d918_cap]
-                let jbe_ok = cw.buf.len();
-                cw.emit(&[0x76, 0x00]);
-                // Pre-check global pool before xadd so `d918_next` never runs away past `d918_gcap`!
-                cw.emit_rel32_at(&[0x8B, 0x05], d918_next_addr)?; // mov eax, [d918_next]
-                cw.emit_rel32_at(&[0x3B, 0x05], d918_gcap_addr)?; // cmp eax, [d918_gcap]
-                let jae_pre = cw.buf.len();
-                cw.emit(&[0x73, 0x00]);
-                cw.emit(&[0xB8]);
-                cw.emit(&D918_SLAB_SIZE.to_le_bytes()); // mov eax, 512
-                cw.emit_rel32_at(&[0xF0, 0x0F, 0xC1, 0x05], d918_next_addr)?; // lock xadd [d918_next], eax
-                cw.emit_rel32_at(&[0x3B, 0x05], d918_gcap_addr)?; // cmp eax, [d918_gcap]
-                let jae_ok = cw.buf.len();
-                cw.emit(&[0x73, 0x00]);
-                cw.emit_rel32_at(&[0x66, 0x89, 0x05], w_d918_addr)?; // mov [w_d918], ax
-                cw.emit(&[0x05]);
-                cw.emit(&D918_SLAB_SIZE.to_le_bytes()); // add eax, 512
-                cw.emit_rel32_at(&[0x3B, 0x05], d918_gcap_addr)?; // cmp eax, [d918_gcap]
-                cw.emit(&[0x76, 0x06]); // jbe +6
-                cw.emit_rel32_at(&[0x8B, 0x05], d918_gcap_addr)?; // mov eax, [d918_gcap]
-                cw.emit_rel32_at(&[0x89, 0x05], w_d918_cap_addr)?; // mov [w_d918_cap], eax
-                let ok_off = cw.buf.len();
-                cw.buf[jbe_ok + 1] = (ok_off - (jbe_ok + 2)) as u8;
-                cw.buf[jae_pre + 1] = (ok_off - (jae_pre + 2)) as u8;
-                cw.buf[jae_ok + 1] = (ok_off - (jae_ok + 2)) as u8;
+                cw.emit(&[0x76, 0x05]); // jbe +5 (skip 5-byte call when headroom >= 64)
+                cw.emit_call_rel32(stub_d918_refill)?;
                 Ok(())
             };
 
@@ -2168,8 +2270,8 @@ unsafe fn setup_worker_partitions(
         return None;
     }
 
-    // All 4 slice workers dynamically pull `D918_SLAB_SIZE`-slot `d918` slabs on chunk boundaries.
-    let d918_slice_cap = cap_d918;
+    // All 4 slice workers dynamically pull tapered CAS-clamped `d918` slabs on chunk boundaries.
+    let d918_slice_cap = cap_d918.min(u32::from(u16::MAX));
     unsafe {
         (shared_data_addr(OFF_D918_NEXT) as *mut u32).write(u32::from(cur_d918));
         (shared_data_addr(OFF_D918_GLOBAL_CAP) as *mut u32).write(d918_slice_cap);
@@ -2215,20 +2317,13 @@ unsafe fn merge_worker_partitions(
     let mut max_644c = unsafe { ((base + BSS_644C) as *const u32).read() };
 
     let next_d918 = unsafe { (shared_data_addr(OFF_D918_NEXT) as *const u32).read() };
-    let slice_used = next_d918.min(d918_slice_cap) as u16;
-    if slice_used > max_d918 {
-        max_d918 = slice_used;
-    }
-    if next_d918 >= d918_slice_cap && !WARN_TIGHT_ONCE.swap(true, Ordering::Relaxed) {
-        tracing::warn!(
-            next = next_d918,
-            cap = d918_slice_cap,
-            "p78_parallel: dynamic d918 slab pool reached ceiling"
-        );
-    }
-
     for w in 0..NUM_WORKERS {
         unsafe {
+            let d = (worker_data_addr(w, OFF_D918) as *const u16).read();
+            let d_clamped = u32::from(d).min(d918_slice_cap) as u16;
+            if d_clamped > max_d918 {
+                max_d918 = d_clamped;
+            }
             let e = (worker_data_addr(w, OFF_647E) as *const u16).read();
             if e > c647e_starts[w] && e > max_647e {
                 max_647e = e;
@@ -2238,6 +2333,14 @@ unsafe fn merge_worker_partitions(
                 max_644c = c;
             }
         }
+    }
+    if next_d918 >= d918_slice_cap && !WARN_TIGHT_ONCE.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            next = next_d918,
+            used = max_d918,
+            cap = d918_slice_cap,
+            "p78_parallel: dynamic d918 slab pool reached ceiling"
+        );
     }
     unsafe {
         ((base + BSS_D918) as *mut u16).write(max_d918);
@@ -2691,6 +2794,232 @@ mod tests {
             assert_eq!(indirect_calls, 1);
             assert!(jumped_back);
         }
+    }
+
+    #[test]
+    fn d918_refill_fn_decodes_cleanly_tapers_and_clamps_to_exact_cap() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        let page = unsafe {
+            VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+        } as usize;
+        assert_ne!(page, 0);
+
+        let next_addr = page + 0x800;
+        let gcap_addr = page + 0x804;
+        let w_cur_addr = page + 0x808;
+        let w_cap_addr = page + 0x80C;
+
+        let mut cw = CodeWriter::new(page, 0x400);
+        let entry = emit_d918_refill_fn(&mut cw, next_addr, gcap_addr, w_cur_addr, w_cap_addr).unwrap();
+        assert_eq!(entry, page);
+        assert!(cw.buf.len() <= 0x400);
+
+        // Decode every instruction via `iced-x86` to verify clean x86-64 encodings.
+        let mut dec = Decoder::with_ip(64, &cw.buf, page as u64, DecoderOptions::NONE);
+        let mut instr = Instruction::default();
+        let mut insn_count = 0usize;
+        while dec.can_decode() {
+            dec.decode_out(&mut instr);
+            assert!(!instr.is_invalid(), "invalid insn in d918 refill fn at {:#x}", instr.ip());
+            insn_count += 1;
+        }
+        assert!(insn_count >= 25);
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(cw.buf.as_ptr(), page as *mut u8, cw.buf.len());
+            FlushInstructionCache(GetCurrentProcess(), page as *const c_void, cw.buf.len());
+        }
+
+        // Invoke through inline asm verifying `rcx`, `rdx`, `r8`, `r9`, and `rsp` are preserved.
+        let call_refill = || unsafe {
+            let (c_out, d_out, r8_out, r9_out, rsp_in, rsp_out): (u64, u64, u64, u64, u64, u64);
+            std::arch::asm!(
+                "mov {ri}, rsp",
+                "call {f}",
+                "mov {ro}, rsp",
+                f = in(reg) entry,
+                ri = out(reg) rsp_in,
+                ro = out(reg) rsp_out,
+                inout("rcx") 0x1111_2222_3333_4444u64 => c_out,
+                inout("rdx") 0x5555_6666_7777_8888u64 => d_out,
+                inout("r8")  0x9999_AAAA_BBBB_CCCCu64 => r8_out,
+                inout("r9")  0xDDDD_EEEE_FFFF_0001u64 => r9_out,
+                out("rax") _,
+            );
+            assert_eq!(c_out, 0x1111_2222_3333_4444u64);
+            assert_eq!(d_out, 0x5555_6666_7777_8888u64);
+            assert_eq!(r8_out, 0x9999_AAAA_BBBB_CCCCu64);
+            assert_eq!(r9_out, 0xDDDD_EEEE_FFFF_0001u64);
+            assert_eq!(rsp_out, rsp_in);
+        };
+
+        let set_state = |next: u32, gcap: u32, cur: u16, cap: u32| unsafe {
+            (next_addr as *mut u32).write(next);
+            (gcap_addr as *mut u32).write(gcap);
+            (w_cur_addr as *mut u16).write(cur);
+            (w_cap_addr as *mut u32).write(cap);
+        };
+        let get_state = || unsafe {
+            (
+                (next_addr as *const u32).read(),
+                (w_cur_addr as *const u16).read(),
+                (w_cap_addr as *const u32).read(),
+            )
+        };
+
+        // 1. Initial claim far from cap (`c21-maxfps` starting at next=4, gcap=8192): full 256 slab.
+        set_state(4, 8192, 0, 0);
+        call_refill();
+        assert_eq!(get_state(), (260, 4, 260));
+
+        // 2. Sufficient headroom (`have == 64`): no refill.
+        set_state(260, 8192, 196, 260);
+        call_refill();
+        assert_eq!(get_state(), (260, 196, 260));
+
+        // 3. Contiguous in-place extension (`w_cap == next`): extends without abandoning 60 unused slots!
+        set_state(260, 8192, 200, 260);
+        call_refill();
+        assert_eq!(get_state(), (516, 200, 516));
+
+        // 4. Mid taper (`rem = 1992 < 2048`, non-contiguous): grants 128 slab.
+        set_state(6200, 8192, 5000, 5020);
+        call_refill();
+        assert_eq!(get_state(), (6328, 6200, 6328));
+
+        // 5. Tail taper (`rem = 392 < 512`, non-contiguous): grants 64 slab.
+        set_state(7800, 8192, 7000, 7010);
+        call_refill();
+        assert_eq!(get_state(), (7864, 7800, 7864));
+
+        // 6. Tail-preservation guard: never abandon 50 slots just to claim 32 remaining slots!
+        set_state(8160, 8192, 7700, 7750);
+        call_refill();
+        assert_eq!(get_state(), (8160, 7700, 7750));
+
+        // 7. Exact cap clamping (`rem = 20`, `have = 0`): advances `next` to EXACTLY 8192 (never 8196!).
+        set_state(8172, 8192, 8100, 8100);
+        call_refill();
+        assert_eq!(get_state(), (8192, 8172, 8192));
+
+        // 8. Contiguous near exact cap (`rem = 12`, `have = 40`): extends to 8192 with 0 slots wasted!
+        set_state(8180, 8192, 8140, 8180);
+        call_refill();
+        assert_eq!(get_state(), (8192, 8140, 8192));
+
+        // 9. Saturated cap (`next == 8192`): no-op, never overflows cap or clobbers worker slab.
+        set_state(8192, 8192, 8180, 8192);
+        call_refill();
+        assert_eq!(get_state(), (8192, 8180, 8192));
+
+        unsafe { VirtualFree(page as *mut c_void, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn d918_refill_fn_concurrent_workers_saturate_cap_without_overflow_or_overlap() {
+        use std::sync::atomic::AtomicU8;
+        use std::sync::{Arc, Barrier};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        const CAP: usize = 8192;
+        let page = unsafe {
+            VirtualAlloc(std::ptr::null(), 8192, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+        } as usize;
+        assert_ne!(page, 0);
+
+        let next_addr = page + 0x1000;
+        let gcap_addr = page + 0x1004;
+        let mut cw = CodeWriter::new(page, 0x1000);
+        let mut entries = [0usize; NUM_WORKERS];
+        let mut w_cur_addrs = [0usize; NUM_WORKERS];
+        let mut w_cap_addrs = [0usize; NUM_WORKERS];
+        for w in 0..NUM_WORKERS {
+            w_cur_addrs[w] = page + 0x1100 + w * 64;
+            w_cap_addrs[w] = page + 0x1104 + w * 64;
+            entries[w] = emit_d918_refill_fn(
+                &mut cw,
+                next_addr,
+                gcap_addr,
+                w_cur_addrs[w],
+                w_cap_addrs[w],
+            )
+            .unwrap();
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(cw.buf.as_ptr(), page as *mut u8, cw.buf.len());
+            FlushInstructionCache(GetCurrentProcess(), page as *const c_void, cw.buf.len());
+        }
+
+        for start_next in [0u32, 4, 7900, 8191, 8192] {
+            unsafe {
+                (next_addr as *mut u32).write(start_next);
+                (gcap_addr as *mut u32).write(CAP as u32);
+                for w in 0..NUM_WORKERS {
+                    (w_cur_addrs[w] as *mut u16).write(0);
+                    (w_cap_addrs[w] as *mut u32).write(0);
+                }
+            }
+            let claimed: Arc<Vec<AtomicU8>> =
+                Arc::new((0..CAP).map(|_| AtomicU8::new(0)).collect());
+            let barrier = Arc::new(Barrier::new(NUM_WORKERS));
+            let mut handles = Vec::with_capacity(NUM_WORKERS);
+
+            for w in 0..NUM_WORKERS {
+                let entry = entries[w];
+                let cur_a = w_cur_addrs[w];
+                let cap_a = w_cap_addrs[w];
+                let claimed = Arc::clone(&claimed);
+                let barrier = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    let f: extern "C" fn() = unsafe { std::mem::transmute(entry) };
+                    barrier.wait();
+                    let mut prev_end = 0u32;
+                    for step in 0..256u32 {
+                        f();
+                        let cur = unsafe { (cur_a as *const u16).read() } as u32;
+                        let cap = unsafe { (cap_a as *const u32).read() };
+                        assert!(cap <= CAP as u32, "worker {w} w_cap={cap} exceeded cap={CAP}");
+                        assert!(cur <= cap, "worker {w} w_cur={cur} > w_cap={cap}");
+                        // Claim any newly granted sub-range `[max(cur, prev_end) .. cap)` in bitmap.
+                        let mark_from = cur.max(prev_end);
+                        for idx in mark_from..cap {
+                            let prev = claimed[idx as usize].fetch_add(1, Ordering::Relaxed);
+                            assert_eq!(prev, 0, "slot {idx} double-claimed by worker {w}");
+                        }
+                        if cap > prev_end {
+                            prev_end = cap;
+                        }
+                        // Simulate consuming a chunk of 17..35 entries from the worker's slab.
+                        let consume = 17 + ((step + w as u32 * 7) % 19);
+                        let new_cur = cur.saturating_add(consume).min(cap);
+                        unsafe { (cur_a as *mut u16).write(new_cur as u16) };
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            let final_next = unsafe { (next_addr as *const u32).read() };
+            assert!(
+                final_next <= CAP as u32,
+                "start={start_next}: d918_next={final_next} overflowed cap={CAP}"
+            );
+            assert_eq!(
+                final_next, CAP as u32,
+                "start={start_next}: expected exact saturation at cap={CAP}"
+            );
+            // Verify every single slot in `[start_next .. CAP)` was claimed exactly once.
+            for idx in (start_next as usize)..CAP {
+                assert_eq!(claimed[idx].load(Ordering::Relaxed), 1, "start={start_next} slot {idx}");
+            }
+        }
+
+        unsafe { VirtualFree(page as *mut c_void, 0, MEM_RELEASE) };
     }
 }
 
