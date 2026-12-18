@@ -1066,7 +1066,7 @@ fn record_change(start: u64, end: u64, taken: bool, buffer: bool) {
 /// acquires `CHANGES`, `RANGED`, `RANGED_ENTRIES`, `RANGED_PLACED`, and (only
 /// if any point lies in `[FRAMED_FROM, FRAMED_TO)`) `OPEN_SETS` at most once
 /// for the whole batch instead of `N` times.
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) fn changed_points(points: &[u64]) {
     changed_points_inner(points, true);
 }
@@ -3994,7 +3994,7 @@ fn read_staged_placed_entry_ctx<R>(
 /// `&'static Entry` + `key` without re-decoding `carried_entry`, re-walking
 /// `TABLE`/`PLACED_TABLE`, or jumping into `#[cold] finish_take_ctx_slow`.
 #[derive(Clone, Copy)]
-#[repr(align(32))]
+#[repr(align(16))]
 pub(crate) enum QuickHint {
     None,
     Kept(*const Kept),
@@ -4013,7 +4013,7 @@ pub(crate) enum QuickHint {
 
 const _: () = {
     assert!(std::mem::size_of::<QuickHint>() == 32);
-    assert!(std::mem::align_of::<QuickHint>() == 32);
+    assert!(std::mem::align_of::<QuickHint>() == 16);
 };
 
 /// Result of inline [`quick_lookup_ctx`] for `draw::State::list_entry` (replaces
