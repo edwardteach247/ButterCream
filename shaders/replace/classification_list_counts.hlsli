@@ -67,8 +67,12 @@ ByteAddressBuffer view_shifts : register(t253, space1);
 static const uint MAX_BYTE = 2147483584u;
 static const uint MAX_ELEMENT = 134217727u;
 
-// The group's tiles in each class (the console's group-shared dwords 800-824, 0x1020).
+// The group's tiles in each class (the console's group-shared dwords 800-824, 0x1020),
+// and whether any lane in the group is live (W11B-1, after larp-more-better v0.6.2:
+// under padded tile-row pitches thread 0 can fall in right-margin padding while later
+// lanes wrap onto live rows).
 groupshared uint totals[25];
+groupshared uint any_live;
 
 // The heap slot of the list entry for byte b of a table (its user-data dword's value).
 uint list_word(uint table, uint b) { return table_lists.Load(((table + b) >> 5u) << 2u); }
@@ -108,6 +112,7 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     uint4 k = cv.Load4(min(ce_heap ? (ce << 4u) : 0u, MAX_BYTE));
     uint count = k.y;
     uint width = k.z;
+    if (width == 0u || (group << 10u) >= count) return;
 
     uint x, y;
     divide(gid, width, y, x);
@@ -135,7 +140,11 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
 
     if (t < 25u)
         totals[t] = 0u;
+    if (t == 0u)
+        any_live = 0u;
     GroupMemoryBarrierWithGroupSync();          // 0xf38
+    if (live)
+        InterlockedOr(any_live, 1u);
     while (mask != 0u)
     {
         InterlockedAdd(totals[firstbitlow(mask)], 1u);
@@ -143,9 +152,9 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     }
     GroupMemoryBarrierWithGroupSync();          // 0xfac
 
-    // 0x102c-0x1238: thread 0, when it is live, stores the totals at bytes 4 c of element s6 of table 1
-    // +0x40's buffer (stride 100).
-    if (t == 0u && live)
+    // 0x102c-0x1238: thread 0, when any thread in the group is live (not only thread 0),
+    // stores the totals at bytes 4 c of element s6 of table 1 +0x40's buffer (stride 100).
+    if (t == 0u && any_live != 0u)
     {
         uint be = list_word(table1, 64u);
         uint bs = view_shift(be);
