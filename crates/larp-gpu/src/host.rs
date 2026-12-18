@@ -954,6 +954,7 @@ pub(crate) unsafe fn queue_execute(queue: &ID3D12CommandQueue, lists: &[Option<I
         return;
     }
     crate::residency::gate_queue(queue);
+    let _note = crate::stall::doing(crate::stall::Doing::CardSubmit, lists.len() as u64);
     // SAFETY: caller upholds D3D12 ExecuteCommandLists contract.
     unsafe { queue.ExecuteCommandLists(lists) };
 }
@@ -3313,6 +3314,8 @@ fn sweep() {
     crate::heapfeed::trim_uploads(finished, now);
     crate::heaps::trim_idle(now);
     over_budget_reclaim(now);
+    let _ = crate::mips::drain_spill_trim(crate::cardmem::trim_spill);
+    crate::cardmem::trim_spill();
     crate::memman::budget_tick();
 }
 
@@ -4229,7 +4232,15 @@ static SUBMITTING: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomi
 fn submitting(phase: u64, lists: usize) {
     SUBMITTING[1].store(lists as u64, Ordering::Relaxed);
     SUBMITTING[2].store(now_us(), Ordering::Relaxed);
-    SUBMITTING[0].store(phase, Ordering::Relaxed);
+    SUBMITTING[0].store(phase, Ordering::Release);
+}
+
+/// Current submission phase and elapsed milliseconds in that phase for
+/// `crate::stall`'s 100 ms watchdog lease (`57-larp-more-better af6892c`).
+pub(crate) fn submitting_phase() -> (u64, u64) {
+    let phase = SUBMITTING[0].load(Ordering::Acquire);
+    let since = SUBMITTING[2].load(Ordering::Relaxed);
+    (phase, now_us().saturating_sub(since) / 1000)
 }
 
 /// What the submitting thread is doing now and for how long (the stall
@@ -4280,10 +4291,13 @@ pub(crate) fn removal_context() -> String {
         STARTED.load(Ordering::Relaxed),
         FINISHED.load(Ordering::Relaxed),
     );
-    let trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = write!(text, "; the last {} things done, newest last:", trail.len());
-    for (at, thread, what) in trail.iter() {
-        let _ = write!(text, "\n  {:.1} ms before, thread {thread}: {what}", ms(*at));
+    if let Ok(trail) = TRAIL.try_lock() {
+        let _ = write!(text, "; the last {} things done, newest last:", trail.len());
+        for (at, thread, what) in trail.iter() {
+            let _ = write!(text, "\n  {:.1} ms before, thread {thread}: {what}", ms(*at));
+        }
+    } else {
+        text.push_str("; object trail unavailable");
     }
     text
 }
@@ -4400,7 +4414,7 @@ pub(crate) fn log_removal_context() {
         tracing::error!("{line}");
     }
     crate::tdr::note_removal_reason(reason);
-    QUEUE_RINGS[0].with_flights_diag(|gfx| {
+    let logged = QUEUE_RINGS[0].with_flights_diag(|gfx| {
         QUEUE_RINGS[1].with_flights_diag(|cmp| {
             let mut flights: Vec<&Flight> = Vec::with_capacity(gfx.len() + cmp.len());
             flights.extend_from_slice(gfx);
@@ -4409,8 +4423,11 @@ pub(crate) fn log_removal_context() {
             if !flights.is_empty() {
                 say_flights(&flights, "in the line at the removal", 0, true);
             }
-        });
+        })
     });
+    if !matches!(logged, Some(Some(()))) {
+        tracing::error!("device removal: line of flights unavailable");
+    }
 }
 
 /// Time spent in submissions since the last frame-rate line, in
@@ -4521,20 +4538,40 @@ fn clock_both(state: &mut ClockState) {
 /// other queue put on it, in order, notes from when the queue stands at
 /// the wait (what was sent before it has run) until the other queue has
 /// reached the wait's value.
+/// Bounded device-lost-aware fence wait for background `CardClock` telemetry
+/// threads (never blocks forever in raw `INFINITE` on TDR or `WAIT_FAILED`).
+fn wait_clock_fence(fence: &ID3D12Fence, value: u64, event: HANDLE) -> bool {
+    use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    // SAFETY: plain query; `fence` and the caller's dedicated auto-reset `event`.
+    unsafe {
+        let cur = fence.GetCompletedValue();
+        if cur == u64::MAX || lost() {
+            return false;
+        }
+        if cur >= value {
+            return true;
+        }
+        if fence.SetEventOnCompletion(value, event).is_err() {
+            return false;
+        }
+        loop {
+            let res = WaitForSingleObject(event, 1000);
+            if res == WAIT_OBJECT_0 {
+                return true;
+            }
+            if res != WAIT_TIMEOUT || lost() || fence.GetCompletedValue() == u64::MAX {
+                return false;
+            }
+        }
+    }
+}
+
 fn card_clock_held(clock: &'static CardClock, queue: usize) {
     // SAFETY: a plain event of our own.
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
         return;
     };
-    let reached = |fence: &ID3D12Fence, value: u64| {
-        // SAFETY: a plain query; the fence and this thread's event.
-        unsafe {
-            let cur = fence.GetCompletedValue();
-            if cur != u64::MAX && cur < value && fence.SetEventOnCompletion(value, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
-            }
-        }
-    };
+    let reached = |fence: &ID3D12Fence, value: u64| wait_clock_fence(fence, value, event);
     let other = crate::queues::other(queue);
     loop {
         let (before, value) = {
@@ -4547,7 +4584,12 @@ fn card_clock_held(clock: &'static CardClock, queue: usize) {
                 state = clock.waits[queue].wait(state).unwrap_or_else(|e| e.into_inner());
             }
         };
-        reached(&clock.fences[queue], before);
+        if !reached(&clock.fences[queue], before) {
+            if lost() {
+                break;
+            }
+            continue;
+        }
         if fence_reached(&clock.host[other], value) {
             continue;
         }
@@ -4556,12 +4598,15 @@ fn card_clock_held(clock: &'static CardClock, queue: usize) {
             state.held[queue] = Some(std::time::Instant::now());
             clock_both(&mut state);
         }
-        reached(&clock.host[other], value);
+        let ok = reached(&clock.host[other], value);
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(since) = state.held[queue].take() {
             CARD_CLOCK_US[4 + queue].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         clock_both(&mut state);
+        if !ok && lost() {
+            break;
+        }
     }
 }
 
@@ -4589,11 +4634,8 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
             }
             state.sent[queue]
         };
-        // SAFETY: the clock's fence and this thread's event.
-        unsafe {
-            if clock.fences[queue].SetEventOnCompletion(target, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
-            }
+        if !wait_clock_fence(&clock.fences[queue], target, event) && lost() {
+            break;
         }
         seen = target;
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -4902,6 +4944,12 @@ pub(crate) fn bulk_thread(pool: &'static str) {
     }
 }
 
+/// Whether the host GPU device has been latched as removed/lost.
+#[inline]
+pub(crate) fn lost() -> bool {
+    crate::heaps::device_lost()
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`LARP_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
@@ -4909,10 +4957,11 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     crate::hdrauto::restore();
     let mut text = what.to_string();
     let mut removed = false;
-    if let Some(host) = host() {
+    if let Some(host) = host_if_initialized() {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             removed = true;
+            crate::heaps::mark_device_lost();
             text.push_str(&format!("; device removed: {e}"));
             log_removal_context();
         }
@@ -7545,6 +7594,7 @@ impl PlanePass {
         match Self::make(steps, format) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
+                crate::heaps::creation_lost(&e, "depth plane graphics pipeline");
                 tracing::warn!(
                     error = %e,
                     steps,
@@ -7578,6 +7628,9 @@ impl PlanePass {
 
     fn make(steps: bool, format: DXGI_FORMAT) -> windows::core::Result<PlanePipeline> {
         use windows::core::s;
+        if lost() {
+            return Err(windows::core::Error::empty());
+        }
         let device = &host().ok_or_else(windows::core::Error::empty)?.device;
         let vs = compile(PLANE_CORNERS, s!("corner"), s!("vs_5_1"))?;
         let source = if steps { PLANE_STEPS } else { PLANE_FLOATS };
@@ -11885,12 +11938,11 @@ impl QueueFlightRing {
         f(&overflow)
     }
 
-    /// Safe diagnostic snapshot across arbitrary threads using `diag_guard`.
-    /// Uses a per-ring `diag_lock` so callers inspecting `QUEUE_RINGS[0]` and
-    /// `QUEUE_RINGS[1]` together (`log_removal_context`, `removal_data_in_line`,
-    /// `unfinished_flights`) do not self-deadlock on a shared static mutex.
-    fn with_flights_diag<R>(&self, f: impl FnOnce(&[&Flight]) -> R) -> R {
-        let _dl = self.diag_lock.lock().unwrap_or_else(|e| e.into_inner());
+    /// Safe non-blocking diagnostic snapshot across arbitrary threads using
+    /// `diag_guard`. Uses `try_lock()` on the per-ring `diag_lock` so device-
+    /// removal or hang diagnostics never block on a contended or poisoned ring.
+    fn with_flights_diag<R>(&self, f: impl FnOnce(&[&Flight]) -> R) -> Option<R> {
+        let _dl = self.diag_lock.try_lock().ok()?;
         let mut h = self.head.0.load(Ordering::Acquire);
         loop {
             self.diag_guard.0.store(h, Ordering::SeqCst);
@@ -11919,7 +11971,7 @@ impl QueueFlightRing {
                 out.push(unsafe { &*ptr });
             }
         }
-        f(&out)
+        Some(f(&out))
     }
 
     /// Consumer-only (`larp-relay`): inspects `(number, fence, has_cpu_writeback)` of head.
@@ -18541,6 +18593,8 @@ impl Host {
         let t_all = hitch_on.then(std::time::Instant::now);
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
+        let _ = crate::mips::drain_spill_trim(crate::cardmem::trim_spill);
+        crate::cardmem::trim_spill();
         let t_sub = hitch_on.then(std::time::Instant::now);
         if async_mips_encode_on() {
             ensure_mips_encoder_started();
@@ -19537,6 +19591,7 @@ impl Host {
                 true
             }
             Err(e) => {
+                crate::heaps::creation_lost(&e, "card compare compute pipeline");
                 tracing::warn!(error = %e, "copies in the card's memory: off; the compare pass could not be made");
                 false
             }
@@ -19682,6 +19737,7 @@ impl Host {
                 Some(inflight)
             }
             Err(e) => {
+                crate::heaps::creation_lost(&e, "card fetch compute pipeline");
                 tracing::warn!(error = %e, "card copies' pieces: no fetch inside flights; they are fetched after their flight lands");
                 None
             }
@@ -20327,9 +20383,27 @@ impl Host {
                 queue_execute(graphics, &[Some(list.cast::<ID3D12CommandList>()?)]);
                 queue_signal(graphics, fence, sent)?;
                 self.card_sent(crate::queues::GRAPHICS);
-                fence.SetEventOnCompletion(sent, event)?;
-                let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
-                WaitForSingleObject(event, INFINITE);
+                let cur = fence.GetCompletedValue();
+                if cur == u64::MAX {
+                    return Err(self
+                        .device
+                        .GetDeviceRemovedReason()
+                        .err()
+                        .unwrap_or_else(windows::core::Error::empty));
+                }
+                if cur < sent {
+                    fence.SetEventOnCompletion(sent, event)?;
+                    let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
+                    wait_card(event, "a level read back");
+                    let done = fence.GetCompletedValue();
+                    if done == u64::MAX || done < sent {
+                        return Err(self
+                            .device
+                            .GetDeviceRemovedReason()
+                            .err()
+                            .unwrap_or_else(windows::core::Error::empty));
+                    }
+                }
                 Ok(())
             })()
         };
@@ -20488,10 +20562,28 @@ impl Host {
                 let after = *order;
                 drop(order);
                 self.card_sent(crate::queues::GRAPHICS);
-                fence.SetEventOnCompletion(sent, event)?;
-                let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
-                WaitForSingleObject(event, INFINITE);
-                drop(waiting);
+                let cur = fence.GetCompletedValue();
+                if cur == u64::MAX {
+                    return Err(self
+                        .device
+                        .GetDeviceRemovedReason()
+                        .err()
+                        .unwrap_or_else(windows::core::Error::empty));
+                }
+                if cur < sent {
+                    fence.SetEventOnCompletion(sent, event)?;
+                    let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
+                    wait_card(event, "card copies fetched");
+                    drop(waiting);
+                    let done = fence.GetCompletedValue();
+                    if done == u64::MAX || done < sent {
+                        return Err(self
+                            .device
+                            .GetDeviceRemovedReason()
+                            .err()
+                            .unwrap_or_else(windows::core::Error::empty));
+                    }
+                }
                 Ok(after)
             })()
         };
@@ -24069,17 +24161,26 @@ impl Host {
                         // (the title's watchdog after about 30 s)
                         // and nothing said which lists were on the card.
                         #[cfg(feature = "diagnostics")]
-                        if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
+                        if !card_event_ready(WaitForSingleObject(self.event, 5000), "a host submission") {
                             let held = if timing() { &runs[i..=i] } else { &runs[..] };
-                            tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
+                            tracing::warn!(
+                                lists = held.len(),
+                                submission = this_submission,
+                                queues = %self.hang_summary(),
+                                "host submission: not finished after 5 s; its lists follow"
+                            );
+                            let _ = crate::cardmem::trim_spill_now();
                             for (n, run) in held.iter().enumerate() {
                                 let pipelines = run.pipeline_names();
-                                let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
-                                tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
-                                // (all of them: the one the card stopped in may be the
-                                // list's first, as vkd3d-proton's breadcrumbs showed)
-                                for note in notes.iter().take(400) {
-                                    tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
+                                if let Ok(notes) = run.notes.try_lock() {
+                                    tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
+                                    // (all of them: the one the card stopped in may be the
+                                    // list's first, as vkd3d-proton's breadcrumbs showed)
+                                    for note in notes.iter().take(400) {
+                                        tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
+                                    }
+                                } else {
+                                    tracing::warn!("  unfinished list {n}: notes unavailable, pipelines {pipelines:?}");
                                 }
                             }
                             wait_long(self.event, "a host submission");
@@ -24088,7 +24189,16 @@ impl Host {
                         #[cfg(not(feature = "diagnostics"))]
                         {
                             let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                            WaitForSingleObject(self.event, INFINITE);
+                            let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
+                            if !card_event_ready(WaitForSingleObject(self.event, 5000), "a host submission") {
+                                tracing::warn!(
+                                    submission = this_submission,
+                                    queues = %self.hang_summary(),
+                                    "host submission: not finished after 5 s; trimming spare card memory"
+                                );
+                                let _ = crate::cardmem::trim_spill_now();
+                                cardwait::wait(self.event, "a host submission");
+                            }
                         }
                         stood(started);
                         working(true);
@@ -24241,16 +24351,19 @@ impl Host {
     /// Device-removed report matching against all flights still in the line (`#566`).
     #[cfg(feature = "diagnostics")]
     fn removal_data_in_line(&self) -> String {
-        QUEUE_RINGS[0].with_flights_diag(|gfx| {
-            QUEUE_RINGS[1].with_flights_diag(|cmp| {
-                let runs: Vec<&HostList> = gfx
-                    .iter()
-                    .chain(cmp.iter())
-                    .flat_map(|f| f.order.iter().filter_map(|&i| f.lists.get(i).map(crate::list::Detached::host)))
-                    .collect();
-                self.removal_data(&runs)
+        QUEUE_RINGS[0]
+            .with_flights_diag(|gfx| {
+                QUEUE_RINGS[1].with_flights_diag(|cmp| {
+                    let runs: Vec<&HostList> = gfx
+                        .iter()
+                        .chain(cmp.iter())
+                        .flat_map(|f| f.order.iter().filter_map(|&i| f.lists.get(i).map(crate::list::Detached::host)))
+                        .collect();
+                    self.removal_data(&runs)
+                })
             })
-        })
+            .flatten()
+            .unwrap_or_else(|| self.removal_data(&[]))
     }
 
     /// With `LARP_D3D12_DRED`: the faulting address and the allocations
@@ -24399,7 +24512,9 @@ impl Host {
                     // by another thread or for a flight already sent, fall back to `SENT_NOTES`
                     // (`52-larp-on-arc 2230423`).
                     let sent_fallback = || -> Vec<(u32, String)> {
-                        let all = SENT_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+                        let Ok(all) = SENT_NOTES.try_lock() else {
+                            return Vec::new();
+                        };
                         let Some(notes) = list.and_then(|l| all.get(&(l as usize))) else {
                             return Vec::new();
                         };
@@ -24415,7 +24530,9 @@ impl Host {
                             .collect()
                     };
                     let markers: Vec<(u32, String)> = run.map_or_else(sent_fallback, |r| {
-                        let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
+                        let Ok(notes) = r.notes.try_lock() else {
+                            return Vec::new();
+                        };
                         history
                             .iter()
                             .enumerate()
@@ -24591,16 +24708,17 @@ impl HostList {
                             &mut heap,
                         )
                         .ok()?;
-                    device
-                        .CreateCommittedResource(
-                            &readback,
-                            D3D12_HEAP_FLAG_NONE,
-                            &desc,
-                            D3D12_RESOURCE_STATE_COPY_DEST,
-                            None,
-                            &mut back,
-                        )
-                        .ok()?;
+                    if let Err(e) = device.CreateCommittedResource(
+                        &readback,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut back,
+                    ) {
+                        crate::heaps::creation_lost(&e, "timestamp readback buffer");
+                        return None;
+                    }
                 }
                 crate::hostmem::committed(Pool::Diagnostics, &readback, back.as_ref()?);
                 Some((heap?, back?))
@@ -29718,9 +29836,12 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
             let Some(list) = f.lists.get(n).map(crate::list::Detached::host) else { continue };
             let pipelines = list.pipeline_names();
             #[cfg(feature = "diagnostics")]
-            let notes = list.notes.lock().unwrap_or_else(|e| e.into_inner());
+            let notes = list.notes.try_lock().ok();
             #[cfg(feature = "diagnostics")]
-            let count = format!("{} commands noted, ", notes.len());
+            let count = match notes.as_ref() {
+                Some(n) => format!("{} commands noted, ", n.len()),
+                None => "notes unavailable, ".to_owned(),
+            };
             #[cfg(not(feature = "diagnostics"))]
             let count = "";
             say!(
@@ -29732,7 +29853,9 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
                 f.order.len()
             );
             #[cfg(feature = "diagnostics")]
-            if i < noted {
+            if i < noted
+                && let Some(notes) = notes.as_ref()
+            {
                 for note in notes.iter().take(400) {
                     say!("{what}, submission {}, list {n} command: {}", f.number, note.0.chars().take(6000).collect::<String>());
                 }
@@ -29748,7 +29871,7 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
 /// when a wait for the card does not end ([`wait_card`]).
 #[cfg(feature = "diagnostics")]
 fn unfinished_flights() {
-    QUEUE_RINGS[0].with_flights_diag(|gfx| {
+    let logged = QUEUE_RINGS[0].with_flights_diag(|gfx| {
         QUEUE_RINGS[1].with_flights_diag(|cmp| {
             let mut flights: Vec<&Flight> = Vec::with_capacity(gfx.len() + cmp.len());
             flights.extend_from_slice(gfx);
@@ -29759,8 +29882,11 @@ fn unfinished_flights() {
                 return;
             }
             say_flights(&flights, "unfinished", 1, false);
-        });
+        })
     });
+    if !matches!(logged, Some(Some(()))) {
+        tracing::warn!("unfinished: line of flights unavailable");
+    }
 }
 
 /// Diagnostics: the rest of a wait for the card that already took long, in
@@ -29826,10 +29952,15 @@ pub(super) fn should_feed_card_wait_watchdog(elapsed: std::time::Duration) -> bo
     elapsed >= CARD_WAIT_FEED_AFTER && elapsed <= CARD_WAIT_FEED_MOST
 }
 
-pub(super) fn maybe_feed_card_wait_watchdog(elapsed: std::time::Duration) {
-    if !should_feed_card_wait_watchdog(elapsed) {
-        return;
-    }
+/// Whether a title watchdog heartbeat feeder has been registered.
+#[inline]
+pub(crate) fn title_watchdog_known() -> bool {
+    WATCHDOG_FEEDER.load(Ordering::Acquire) != 0
+}
+
+/// Feeds the title's registered watchdog heartbeat once (used by `crate::stall`
+/// while a `SubmissionStall` 1 s lease is active).
+pub(crate) fn feed_title_watchdog() {
     let raw = WATCHDOG_FEEDER.load(Ordering::Acquire);
     if raw != 0 {
         CARD_WAIT_FEEDS.fetch_add(1, Ordering::Relaxed);
@@ -29837,6 +29968,13 @@ pub(super) fn maybe_feed_card_wait_watchdog(elapsed: std::time::Duration) {
         let feeder: fn() = unsafe { std::mem::transmute(raw) };
         feeder();
     }
+}
+
+pub(super) fn maybe_feed_card_wait_watchdog(elapsed: std::time::Duration) {
+    if !should_feed_card_wait_watchdog(elapsed) {
+        return;
+    }
+    feed_title_watchdog();
 }
 
 /// `W9A-12` (`20-tequila`, `LARP_LIST_TYPE_GUARD`, default ON): validates that
@@ -29915,17 +30053,37 @@ fn typed_for_queue(
     Some(kept)
 }
 
+/// Interprets a `WaitForSingleObject` return value (`04-jaxe 6a57cb3`):
+/// `WAIT_OBJECT_0` => `true`, `WAIT_TIMEOUT` => `false`, anything else
+/// (including `WAIT_FAILED`) fails cleanly with the OS error instead of
+/// treating a failed wait as signalled.
+#[inline]
+pub(super) fn card_event_ready(result: windows::Win32::Foundation::WAIT_EVENT, what: &str) -> bool {
+    use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    if result == WAIT_OBJECT_0 {
+        true
+    } else if result == WAIT_TIMEOUT {
+        false
+    } else {
+        let err = std::io::Error::last_os_error();
+        fail(format_args!(
+            "card wait: WaitForSingleObject failed on {what} (code {:#x}, {err})",
+            result.0
+        ));
+    }
+}
+
 #[cfg(feature = "diagnostics")]
 fn wait_long(event: HANDLE, what: &str) {
     let started = std::time::Instant::now() - std::time::Duration::from_secs(10);
     loop {
         maybe_feed_card_wait_watchdog(started.elapsed());
         // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
+        if card_event_ready(unsafe { WaitForSingleObject(event, 1000) }, what) {
             return;
         }
         // SAFETY: a plain query.
-        if let Some(host) = host()
+        if let Some(host) = host_if_initialized()
             && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
         {
             fail(format_args!(
@@ -30202,10 +30360,12 @@ fn wait_card(event: HANDLE, what: &'static str) {
     {
         let started = std::time::Instant::now();
         // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 10_000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
+        if card_event_ready(unsafe { WaitForSingleObject(event, 10_000) }, what) {
             return;
         }
-        tracing::warn!(what, "card wait: not ended after 10 s");
+        let queues = host_if_initialized().map_or_else(String::new, |h| format!("; {}", h.hang_summary()));
+        tracing::warn!(what, "card wait: not ended after 10 s{queues}");
+        let _ = crate::cardmem::trim_spill_now();
         unfinished_flights();
         wait_long(event, what);
         tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
@@ -30430,7 +30590,60 @@ impl Host {
         unsafe { queue_signal(&self.queues[crate::queues::GRAPHICS], fence, value) }
     }
 
+    /// Non-blocking snapshot of queue fences, waits, and head-of-line flights
+    /// for slow-wait and hang-bound diagnostics (`52-larp-on-arc 8fae6f1a`).
+    pub(crate) fn hang_summary(&self) -> String {
+        use std::fmt::Write;
+        let fmt_fence = |fence: &ID3D12Fence| -> String {
+            // SAFETY: plain read-only fence query (`u64::MAX` on device removal).
+            match unsafe { fence.GetCompletedValue() } {
+                u64::MAX => "removed".to_owned(),
+                v => v.to_string(),
+            }
+        };
+        let waited = self.waited.try_lock().ok().map(|w| *w);
+        let mut out = format!(
+            "queues(compute={}):",
+            crate::queues::compute_queue()
+        );
+        for (q, label) in [(crate::queues::GRAPHICS, "gfx"), (crate::queues::COMPUTE, "cmp")] {
+            let sig = self.signalled[q].load(Ordering::Acquire);
+            let done = fmt_fence(&self.fences[q]);
+            let w = waited.map_or_else(|| "busy".to_owned(), |arr| arr[q].to_string());
+            let head = QUEUE_RINGS[q].with_flights_diag(|fs| {
+                (fs.len(), fs.first().map(|f| (f.number, f.fence)))
+            });
+            match head {
+                Some((len, Some((num, fv)))) => {
+                    let _ = write!(out, " {label}({done}/{sig}, wait={w}, ring={len}, head=#{num}@{fv})");
+                }
+                Some((len, None)) => {
+                    let _ = write!(out, " {label}({done}/{sig}, wait={w}, ring={len})");
+                }
+                None => {
+                    let _ = write!(out, " {label}({done}/{sig}, wait={w}, ring=busy)");
+                }
+            }
+        }
+        let _ = write!(
+            out,
+            " copy({}/{}, q={}) stream({}/{}) tiles({}/{}); {}",
+            fmt_fence(&self.copy_fence),
+            self.copy_sent.load(Ordering::Acquire),
+            self.copy_queued.load(Ordering::Acquire),
+            fmt_fence(&self.stream_copy_fence),
+            self.stream_copy_sent.load(Ordering::Acquire),
+            fmt_fence(&self.tiles_fence),
+            self.tiles_sent.load(Ordering::Acquire),
+            submitting_now(),
+        );
+        out
+    }
+
     pub(crate) fn read_back_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        if lost() {
+            return None;
+        }
         // A piece of a heap of ours (`crate::heaps`): a copy fills what is
         // read from it.
         if let Some(buffer) = crate::heaps::buffer(
@@ -30481,6 +30694,7 @@ impl Host {
                 note_buffer("read-back", b, size);
             }),
             Err(e) => {
+                crate::heaps::creation_lost(&e, "read-back buffer");
                 tracing::warn!(error = %e, size, "host buffers: no read-back buffer");
                 None
             }
@@ -30491,6 +30705,9 @@ impl Host {
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn upload_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if lost() {
+            return None;
+        }
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         // A piece of a heap of ours (`crate::heaps`): the CPU fills what it
@@ -30556,6 +30773,7 @@ impl Host {
                 data.cast(),
             )),
             Err(e) => {
+                crate::heaps::creation_lost(&e, "upload buffer");
                 tracing::warn!(error = %e, size, "host buffers: no upload buffer");
                 None
             }
@@ -34015,14 +34233,19 @@ impl Host {
     /// to complete (`07-oceandrive` `d6a8f568` `LARP_AMD_REMAP_SYNC`).
     pub(crate) fn wait_copies_idle(&self) {
         let wait_one = |fence: &ID3D12Fence, target: u64| {
-            if target == 0 || fence_completed_value(fence) >= target {
+            if target == 0 || lost() {
+                return;
+            }
+            // SAFETY: live D3D12 fence; raw `u64::MAX` signals device removal.
+            let cur = unsafe { fence.GetCompletedValue() };
+            if cur == u64::MAX || cur >= target {
                 return;
             }
             // SAFETY: live D3D12 fence; temporary auto-reset event avoids contention.
             unsafe {
                 if let Ok(event) = CreateEventW(None, false, false, None) {
                     if fence.SetEventOnCompletion(target, event).is_ok() {
-                        WaitForSingleObject(event, INFINITE);
+                        wait_card(event, "copy queues idle");
                     }
                     let _ = windows::Win32::Foundation::CloseHandle(event);
                 }
@@ -34329,7 +34552,7 @@ impl Host {
     /// Creates a persistently CPU-mapped `D3D12_HEAP_TYPE_CUSTOM` `WRITE_BACK` `L0`
     /// buffer for AMD APU UMA direct diff-copy uploads (`17-revive` `1e63a6f`, GPL-3.0).
     pub(crate) fn uav_buffer_wb_l0(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        if !uma_opt() {
+        if !uma_opt() || lost() {
             return None;
         }
         let heap = D3D12_HEAP_PROPERTIES {
@@ -34362,7 +34585,11 @@ impl Host {
                 &mut resource,
             )
         };
-        let resource = hr.ok().and(resource)?;
+        if let Err(e) = &hr {
+            crate::heaps::creation_lost(e, "WB L0 UAV buffer");
+            return None;
+        }
+        let resource = resource?;
         let mut mapped = std::ptr::null_mut();
         // SAFETY: CPU-accessible custom write-back L0 resource; persistent map.
         if unsafe { resource.Map(0, None, Some(&mut mapped)) }.is_err() || mapped.is_null() {
@@ -34376,7 +34603,7 @@ impl Host {
     /// for direct ReBAR CPU writes (`Shadow::uploaded_copy` slabs & large buffers).
     #[track_caller]
     pub(crate) fn uav_buffer_direct(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        if !Self::bufobj_direct_enabled() || !self.gpu_upload_supported() {
+        if !Self::bufobj_direct_enabled() || !self.gpu_upload_supported() || lost() {
             return None;
         }
         let heap = D3D12_HEAP_PROPERTIES {
@@ -34423,7 +34650,11 @@ impl Host {
                 note_buffer("unordered access (GPU_UPLOAD direct)", &b, size);
                 Some((b, data.cast()))
             }
-            _ => None,
+            Err(e) => {
+                crate::heaps::creation_lost(&e, "direct GPU_UPLOAD UAV buffer");
+                None
+            }
+            Ok(()) => None,
         }
     }
 
@@ -34479,6 +34710,9 @@ impl Host {
     /// counted in `pool` (`crate::hostmem`); committed, so zeroed.
     #[track_caller]
     pub(crate) fn shared_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if lost() {
+            return None;
+        }
         crate::made::at("shared buffer", size);
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
@@ -34530,6 +34764,7 @@ impl Host {
                 data.cast(),
             )),
             Err(e) => {
+                crate::heaps::creation_lost(&e, "shared buffer");
                 tracing::warn!(error = %e, size, "host buffers: no shared buffer");
                 None
             }
@@ -34555,6 +34790,9 @@ impl Host {
         size: u64,
         uav: bool,
     ) -> Option<(ID3D12Resource, *mut u8)> {
+        if lost() {
+            return None;
+        }
         #[derive(Clone, Copy)]
         enum Kind {
             GpuUpload,
@@ -34698,6 +34936,7 @@ impl Host {
                 data.cast(),
             )),
             Err(e) => {
+                crate::heaps::creation_lost(&e, "card-mapped buffer");
                 tracing::warn!(error = %e, size, "host buffers: no buffer in the card's memory that the CPU maps");
                 None
             }
@@ -34709,6 +34948,9 @@ impl Host {
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn uav_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        if lost() {
+            return None;
+        }
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
@@ -34749,6 +34991,7 @@ impl Host {
                 note_buffer("unordered access", b, size);
             }),
             Err(e) => {
+                crate::heaps::creation_lost(&e, "unordered-access buffer");
                 tracing::warn!(error = %e, size, "host buffers: no unordered-access buffer");
                 None
             }
@@ -34764,6 +35007,9 @@ impl Host {
         size: u64,
         placement: Option<(&ID3D12Heap, u64)>,
     ) -> Option<ID3D12Resource> {
+        if lost() {
+            return None;
+        }
         if placement.is_none()
             && Self::placed_shadows_enabled()
             && let Some(buffer) = crate::heaps::buffer_enhanced(
@@ -34823,6 +35069,7 @@ impl Host {
         match made {
             Ok(()) => buffer,
             Err(error) => {
+                crate::heaps::creation_lost(&error, "GPU-owned title buffer");
                 tracing::warn!(%error, size, placed = placement.is_some(), "host buffers: no GPU-owned title buffer");
                 None
             }
@@ -35037,7 +35284,10 @@ thread_local! {
 fn last_notes(runs: &[&HostList]) -> String {
     let mut text = String::new();
     for (i, r) in runs.iter().enumerate() {
-        let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(notes) = r.notes.try_lock() else {
+            text.push_str(&format!("; list {i} of {}: notes unavailable", runs.len()));
+            continue;
+        };
         for (n, _) in notes.iter().rev().take(6).rev() {
             text.push_str(&format!("; list {i} of {}, of its {}: {n}", runs.len(), notes.len()));
         }
@@ -37585,7 +37835,9 @@ mod pending_write_tests {
         let r0 = QueueFlightRing::new();
         let r1 = QueueFlightRing::new();
         let seen = r0.with_flights_diag(|gfx| r1.with_flights_diag(|cmp| (gfx.len(), cmp.len())));
-        assert_eq!(seen, (0, 0));
+        assert_eq!(seen, Some(Some((0, 0))));
+        let _held = r0.diag_lock.lock().unwrap();
+        assert_eq!(r0.with_flights_diag(|gfx| gfx.len()), None);
     }
 
     #[test]
