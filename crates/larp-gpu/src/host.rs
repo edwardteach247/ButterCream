@@ -23167,8 +23167,7 @@ impl Host {
         {
             let other = crate::queues::other(queue);
             let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[queue];
-            // SAFETY: a plain query.
-            let done = unsafe { self.fences[other].GetCompletedValue() };
+            let done = fence_completed_value(&self.fences[other]);
             crate::queues::sent(queue, self.signalled[other].load(Ordering::Acquire) > waited.max(done));
         }
         #[cfg(not(feature = "diagnostics"))]
@@ -23327,7 +23326,7 @@ impl Host {
         {
             let other = crate::queues::other(queue);
             let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[queue];
-            let done = unsafe { self.fences[other].GetCompletedValue() };
+            let done = fence_completed_value(&self.fences[other]);
             crate::queues::sent(queue, self.signalled[other].load(Ordering::Acquire) > waited.max(done));
         }
         #[cfg(not(feature = "diagnostics"))]
@@ -23463,7 +23462,7 @@ impl Host {
         {
             let other = crate::queues::other(queue);
             let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[queue];
-            let done = unsafe { self.fences[other].GetCompletedValue() };
+            let done = fence_completed_value(&self.fences[other]);
             crate::queues::sent(queue, self.signalled[other].load(Ordering::Acquire) > waited.max(done));
         }
         #[cfg(not(feature = "diagnostics"))]

@@ -143,8 +143,7 @@ pub(crate) fn create_resident_heap(
                     Ok(()) => {
                         // Wait on this background warmer thread so the heap is
                         // 100% resident in VRAM before any foreground list uses it.
-                        // SAFETY: plain fence query / event wait on our fence.
-                        if unsafe { rf.fence.GetCompletedValue() } < target {
+                        if crate::host::fence_completed_value(&rf.fence) < target {
                             RESIDENT_EVENT.with(|ev| {
                                 if let Some(ev) = ev
                                     && unsafe { rf.fence.SetEventOnCompletion(target, ev.0) }.is_ok()
@@ -152,7 +151,7 @@ pub(crate) fn create_resident_heap(
                                     unsafe { WaitForSingleObject(ev.0, 10_000) };
                                 } else {
                                     let t0 = std::time::Instant::now();
-                                    while unsafe { rf.fence.GetCompletedValue() } < target
+                                    while crate::host::fence_completed_value(&rf.fence) < target
                                         && t0.elapsed().as_secs() < 10
                                     {
                                         std::thread::yield_now();

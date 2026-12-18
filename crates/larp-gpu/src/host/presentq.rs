@@ -226,14 +226,12 @@ fn wait(queue: &ID3D12CommandQueue, fence: &ID3D12Fence, value: u64, issued: u64
         broke(Z_CYCLE, format_args!("{what}: wait for {value} > signalled {issued}; skipped"));
         return false;
     }
-    // SAFETY: plain fence query and queue Wait on already-signalled value.
-    unsafe {
-        if fence.GetCompletedValue() >= value {
-            return true;
-        }
-        if let Err(e) = super::queue_wait(queue, fence, value) {
-            super::fail(format_args!("present queue: {what}: queue.Wait failed ({e})"));
-        }
+    if super::fence_completed_value(fence) >= value {
+        return true;
+    }
+    // SAFETY: live queue and already-signalled fence value.
+    if let Err(e) = unsafe { super::queue_wait(queue, fence, value) } {
+        super::fail(format_args!("present queue: {what}: queue.Wait failed ({e})"));
     }
     true
 }
@@ -307,9 +305,7 @@ pub(crate) fn back_buffer_sent(host: &Host) {
 /// `p.ahead` present copy command lists safely without waiting on `GRAPHICS`).
 pub(crate) fn completed_copy(host: &Host) -> u64 {
     let Some(s) = side(host) else { return 0 };
-    // SAFETY: plain fence query.
-    let v = unsafe { s.copy_done.GetCompletedValue() };
-    if v == u64::MAX { 0 } else { v }
+    super::fence_completed_value(&s.copy_done)
 }
 
 /// Executes a closed command list that writes to a swap-chain back buffer on the
@@ -358,8 +354,7 @@ pub(crate) fn execute_present_list(
     wait(main, &s.copy_done, copy_val, copy_val, "graphics queue behind present copy");
     if sync_wait {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        // SAFETY: plain fence query.
-        while unsafe { s.copy_done.GetCompletedValue() } < copy_val && std::time::Instant::now() < until {
+        while super::fence_completed_value(&s.copy_done) < copy_val && std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_micros(100));
         }
     }
@@ -424,9 +419,8 @@ pub(crate) fn idle(host: &Host) {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
     let want_done = s.done_sent.load(Relaxed);
     let want_copy = s.copy_done_sent.load(Relaxed);
-    // SAFETY: plain fence queries.
-    while (unsafe { s.done.GetCompletedValue() } < want_done
-        || unsafe { s.copy_done.GetCompletedValue() } < want_copy)
+    while (super::fence_completed_value(&s.done) < want_done
+        || super::fence_completed_value(&s.copy_done) < want_copy)
         && std::time::Instant::now() < until
     {
         std::thread::sleep(std::time::Duration::from_micros(200));
