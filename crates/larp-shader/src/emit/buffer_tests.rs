@@ -1024,4 +1024,64 @@ mod gpu {
             });
         }
     }
+
+    /// Proves `v_msad_u8` lowers via native DXIL `Msad` (`dx.op.tertiary.i32` op 50,
+    /// `SFI0 |= 0x40`), validates with `dxil.dll`, and matches RDNA2 `v_msad_u8` semantics
+    /// bit-for-bit on both real GPU and WARP (`47-clancy-larp 39f68f1`, `W12D-9d`).
+    #[test]
+    fn v_msad_u8_native_dxil_validates_and_matches_isa_on_gpu_and_warp() {
+        const fn vop3(op: u16, dst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+            [
+                0x35 << 26 | (op as u32 & 0x3FF) << 16 | dst as u32,
+                (src2 as u32 & 0x1FF) << 18 | (src1 as u32 & 0x1FF) << 9 | (src0 as u32 & 0x1FF),
+            ]
+        }
+        // RDNA2 reference: `src1` (`b`) masks bytes (0 byte -> skipped).
+        let model_msad = |a: u32, b: u32, d: u32| -> u32 {
+            let mut sum = d;
+            for i in 0..4u32 {
+                let ab = (a >> (8 * i)) & 0xFF;
+                let bb = (b >> (8 * i)) & 0xFF;
+                if bb != 0 {
+                    sum = sum.wrapping_add(ab.abs_diff(bb));
+                }
+            }
+            sum
+        };
+        // v_msad_u8 v0, v1, v2, v3 (VOP3 0x171)
+        let body = vop3(0x171, 0, vgpr(1), vgpr(2), vgpr(3));
+        let shader = build_valu_cs(&body);
+        let c = crate::dxbc::Container::parse(&shader.dxil).expect("parse DXBC");
+        let sfi0 = u64::from_le_bytes(
+            c.part(crate::dxbc::FourCC(*b"SFI0")).expect("SFI0").data[..8]
+                .try_into()
+                .unwrap(),
+        );
+        assert_ne!(
+            sfi0 & 0x40,
+            0,
+            "v_msad_u8 must declare SHADER_EXTENSIONS_11_1 (SFI0 0x40)"
+        );
+        if let Some(ir) = super::super::dxc_opt::disassemble_dxil(&shader.dxil) {
+            assert!(
+                ir.contains("@dx.op.tertiary.i32(i32 50,"),
+                "v_msad_u8 must emit native DXIL Msad (op 50):\n{ir}"
+            );
+        }
+        let cases: &[[u32; 4]] = &[
+            [0x1020_3040, 0x0000_0000, 0x0000_0000, 0], // all reference bytes 0 -> 0
+            [0x1020_3040, 0x0000_0000, 0x0000_002A, 0], // all reference bytes 0 -> accum
+            [0x0000_0000, 0x0102_0304, 0x0000_0000, 0], // src0=0, ref!=0 -> 1+2+3+4=10
+            [0xFF00_8010, 0x00FF_7F10, 0x0000_0005, 0], // byte3 masked, byte2 diff=255, byte1 diff=1, byte0 diff=0 + 5
+            [0x0102_0304, 0x0403_0201, 0x0000_0100, 0], // symmetric differences + accum
+            [0xFFFF_FFFF, 0x0101_0101, 0xFFFF_FF00, 0], // wrapping u32 accum overflow
+        ];
+        run_cases(&shader, cases, |backend, [a, b, d, _], got| {
+            let want = model_msad(a, b, d);
+            assert_eq!(
+                got, want,
+                "v_msad_u8/{backend}: a={a:#010x} b={b:#010x} d={d:#010x} got={got:#x} want={want:#x}"
+            );
+        });
+    }
 }

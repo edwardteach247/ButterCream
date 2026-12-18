@@ -486,9 +486,9 @@ pub fn selective_skips_enabled() -> bool {
 /// Default `all` (every program with a dominating natural exit, unlocking dynamic mesh counts
 /// and cutting VGPR pressure across compute/graphics loops); `lights` restricts to the 32
 /// `Gather_Classified_*` shaders; `0` / `off` disables.
-pub fn loop_fold() -> bool {
+fn loop_fold_asked() -> u8 {
     static ASKED: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    let asked = *ASKED.get_or_init(|| {
+    *ASKED.get_or_init(|| {
         let val = std::env::var("LARP_LOOP_FOLD")
             .ok()
             .or_else(|| std::env::var("JAXE_LOOP_FOLD").ok());
@@ -498,12 +498,25 @@ pub fn loop_fold() -> bool {
             Some("all") | Some("1") | None => 2,
             _ => 2,
         }
-    });
-    match asked {
+    })
+}
+
+/// Which programs fold jump-closed loop limits to a dominating natural exit (`lower::fold_limits`).
+/// Default (`all` / `1` / unset): fold all programs; `lights`: fold light gathers + non-pixel
+/// barrier programs ([`loop_fold_barriers`]); `0` / `off`: disable.
+pub fn loop_fold() -> bool {
+    match loop_fold_asked() {
         0 => false,
         2 => true,
         _ => FOLDED_PROGRAMS.binary_search(&by_hash::current_hash()).is_ok(),
     }
+}
+
+/// When `LARP_LOOP_FOLD=lights` restricts folding to light gathers, still fold loops in
+/// non-pixel group programs with an `s_barrier` (`04-jaxe 0401b6b`, `W12D-7a`) so a lane
+/// stopped by the iteration limit still reaches the group barrier instead of hanging.
+pub fn loop_fold_barriers() -> bool {
+    loop_fold_asked() == 1
 }
 
 /// `LARP_BUFFER_BOUND_CLAMP`: whether `Shader::op` injects `UMin(offset, 0x7fff_ffc0 / 0x07ff_ffff)`

@@ -424,8 +424,14 @@ pub(crate) mod flags {
     pub const DOUBLES: u64 = 1 << 2;
     /// ForceEarlyDepthStencil (no `SFI0` bit).
     pub const EARLY_DEPTH: u64 = 1 << 3;
+    /// Enable11_1ShaderExtensions (`m_bEnable11_1ShaderExtensions`, bit 7):
+    /// required by `dx.op.tertiary.i32(50, ...)` (`Msad`), `SFI0` bit `0x40`.
+    pub const SHADER_EXTENSIONS_11_1: u64 = 1 << 7;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
+    /// UAVs in non-pixel, non-compute stages (`VS`/`GS`/`MS` root UAVs), `SFI0` bit `0x4`
+    /// (`65-sixmoon cb3acd4` / `VIctory-7900XTX 9a6c829`, `W12D-5d`).
+    pub const UAVS_EVERY_STAGE: u64 = 1 << 16;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
     /// SM 6.2+ native 16-bit shader types (`UseNativeLowPrecision | EnableMinPrecision`).
@@ -1637,6 +1643,13 @@ impl Shader {
 
     fn serialize(mut self, ud_size: u32, opt_summary: super::bitcode::opt::OptSummary) -> Vec<u8> {
         self.m.verify_after("final");
+        // Unordered views outside pixel and compute programs (root UAVs for memory by
+        // address), as DXIL / DXC requires (`65-sixmoon cb3acd4` / `VIctory-7900XTX 9a6c829`,
+        // `W12D-5d`).
+        let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
+        if !self.root_uavs.is_empty() && !self.pixel && !compute {
+            self.flags |= flags::UAVS_EVERY_STAGE;
+        }
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -2103,6 +2116,12 @@ impl Shader {
             let mut features = 0u64;
             if self.flags & flags::DOUBLES != 0 {
                 features |= 0x1;
+            }
+            if self.flags & flags::UAVS_EVERY_STAGE != 0 {
+                features |= 0x4;
+            }
+            if self.flags & flags::SHADER_EXTENSIONS_11_1 != 0 {
+                features |= 0x40;
             }
             if self.flags & flags::STENCIL_REF != 0 {
                 features |= 0x200;
@@ -2992,5 +3011,82 @@ mod w12d_tests {
                 "expected NonUniformResourceIndex (i1 true) preserved even with heap_first_lane=false:\n{ir}"
             );
         }
+    }
+
+    #[test]
+    fn uavs_every_stage_set_on_vs_ms_gs_and_omitted_on_ps_cs() {
+        let sfi0_flags = |dxil: &[u8]| -> u64 {
+            let c = crate::dxbc::Container::parse(dxil).expect("parse DXBC");
+            let sfi0 = c.part(crate::dxbc::FourCC(*b"SFI0")).expect("SFI0");
+            u64::from_le_bytes(sfi0.data[..8].try_into().unwrap())
+        };
+        let build_with_root_uav = |pixel: bool, threads: Option<[u32; 3]>, mesh: bool| {
+            let mut s = Shader::new(pixel);
+            s.threads = threads;
+            if mesh {
+                s.mesh = Some(Mesh {
+                    max_vertices: 3,
+                    max_primitives: 1,
+                    topology: 2,
+                });
+            }
+            if !pixel && threads.is_none() {
+                s.outputs.push(super::super::container::SigElement {
+                    name: "SV_Position".into(),
+                    index: 0,
+                    kind: 3,
+                    comp: 9,
+                    interp: 0,
+                    row: Some(0),
+                    col: 0,
+                    cols: 4,
+                    usage: 0xF,
+                    half: false,
+                });
+            }
+            let b = s.entry;
+            let h = s.root_uav_handle(0);
+            let zero = s.m.i32(0);
+            let iu = s.m.undef(s.t.i32);
+            let mask = s.m.i8(1);
+            let align = s.m.i32(4);
+            s.op(
+                b,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                s.t.void,
+                140,
+                &[h, zero, iu, zero, iu, iu, iu, mask, align],
+            );
+            if !pixel && threads.is_none() {
+                let zf = s.m.f32(0);
+                for c in 0..4u8 {
+                    let col = s.m.i8(c);
+                    s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[zero, zero, col, zf]);
+                }
+            }
+            s.m.terminate(b, super::super::bitcode::Term::Ret);
+            let mut dxil = s.finish();
+            if !mesh
+                && let Ok(mut v) = super::super::validator::Validator::load(
+                    super::super::validator::Validator::default_path().as_deref(),
+                )
+            {
+                v.validate(&mut dxil).expect("DXIL validation failed");
+            }
+            dxil
+        };
+        // VS with root UAV -> sets UAVS_EVERY_STAGE (SFI0 |= 0x4) and validates via dxil.dll.
+        let vs = build_with_root_uav(false, None, false);
+        assert_ne!(sfi0_flags(&vs) & 0x4, 0, "VS with root UAV must set SFI0 0x4");
+        // MS with root UAV -> sets UAVS_EVERY_STAGE (SFI0 |= 0x4).
+        let ms = build_with_root_uav(false, Some([32, 1, 1]), true);
+        assert_ne!(sfi0_flags(&ms) & 0x4, 0, "MS with root UAV must set SFI0 0x4");
+        // CS with root UAV -> must NOT set UAVS_EVERY_STAGE.
+        let cs = build_with_root_uav(false, Some([1, 1, 1]), false);
+        assert_eq!(sfi0_flags(&cs) & 0x4, 0, "CS with root UAV must not set SFI0 0x4");
+        // PS with root UAV -> must NOT set UAVS_EVERY_STAGE.
+        let ps = build_with_root_uav(true, None, false);
+        assert_eq!(sfi0_flags(&ps) & 0x4, 0, "PS with root UAV must not set SFI0 0x4");
     }
 }

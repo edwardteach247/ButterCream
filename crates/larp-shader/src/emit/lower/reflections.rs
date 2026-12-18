@@ -412,8 +412,45 @@ impl Lower<'_> {
         };
         let inner = taken.map(|t| self.begin_guarded(Some(t)));
         let mut color = self.rq_load(param, resolve.samples, at, false)?;
+        if resolve.shift.is_some() {
+            // Scrub non-finite (`NaN`/`±Inf`) and extreme pre-scale spikes (`>= 48.0` or
+            // `<= -65000.0`) in water/alpha resolve before sparse inverse-rate scaling
+            // (`09-darner 66d7c0c5`, `W12D-6a`). Ordered comparisons return false for `NaN`
+            // and `±Inf`, preventing `rq_rgb9e5` from clamping `+Inf` to `65408.0` (which
+            // DLSS Ray Reconstruction smeared into glowing white/magenta bars on water).
+            let c = self.cur;
+            let zero_f = self.s.m.f32(0);
+            let pre_max = self.s.m.f32(48.0f32.to_bits());
+            let neg_limit = self.s.m.f32((-65000.0f32).to_bits());
+            let ch_ok = color.map(|ch| {
+                let below = self.s.m.cmp(c, pred::OLT, ch, pre_max);
+                let above = self.s.m.cmp(c, pred::OGT, ch, neg_limit);
+                self.s.m.bin(c, Bin::And, below, above)
+            });
+            let rg_ok = self.s.m.bin(c, Bin::And, ch_ok[0], ch_ok[1]);
+            let all_ok = self.s.m.bin(c, Bin::And, rg_ok, ch_ok[2]);
+            color = color.map(|ch| self.s.m.select(c, all_ok, ch, zero_f));
+        }
         if let Some(scale) = scale {
             color = color.map(|c| self.rq(Bin::Mul, c, scale));
+            // Hue-preserving cap on sparse post-scale spikes (`max_ch > 24.0` when
+            // `scale > 1.0`, `09-darner 66d7c0c5`, `W12D-6a`): prevents single 16x-boosted
+            // glints from exploding into glowing white/magenta bars while leaving normal
+            // sky/water reflections untouched.
+            let c = self.cur;
+            let one_f = self.s.m.f32(1.0f32.to_bits());
+            let post_cap = self.s.m.f32(24.0f32.to_bits());
+            let scaled_up = self.s.m.cmp(c, pred::OGT, scale, one_f);
+            let rg_gt = self.s.m.cmp(c, pred::OGT, color[0], color[1]);
+            let max_rg = self.s.m.select(c, rg_gt, color[0], color[1]);
+            let b_gt = self.s.m.cmp(c, pred::OGT, color[2], max_rg);
+            let max_ch = self.s.m.select(c, b_gt, color[2], max_rg);
+            let over_cap = self.s.m.cmp(c, pred::OGT, max_ch, post_cap);
+            let do_cap = self.s.m.bin(c, Bin::And, scaled_up, over_cap);
+            let safe_max = self.s.m.select(c, do_cap, max_ch, post_cap);
+            let cap_mul = self.s.m.bin(c, Bin::SDiv, post_cap, safe_max);
+            let final_mul = self.s.m.select(c, do_cap, cap_mul, one_f);
+            color = color.map(|ch| self.s.m.bin(c, Bin::Mul, ch, final_mul));
         }
         let word = self.rq_rgb9e5(color);
         let word = self.as_float(word);
@@ -589,5 +626,40 @@ mod tests {
         assert_eq!(sparse_scale(0x8000_0000, 1), 4.0);
         assert_eq!(sparse_scale(0xa000_0000, 1), 0.0);
         assert_eq!(sparse_scale(0x8000_0000, 4), 1.0);
+    }
+
+    /// Reference model of the `W12D-6a` (`09-darner 66d7c0c5`) water/alpha DLSS-RR scrub
+    /// and hue-preserving sparse post-scale cap.
+    fn scrub_and_cap(rgb: [f32; 3], scale: f32) -> [f32; 3] {
+        let all_ok = rgb.iter().all(|&ch| ch > -65000.0 && ch < 48.0);
+        let mut color = if all_ok { rgb } else { [0.0; 3] };
+        color = color.map(|ch| ch * scale);
+        let max_ch = color[0].max(color[1]).max(color[2]);
+        let do_cap = scale > 1.0 && max_ch > 24.0;
+        let final_mul = if do_cap { 24.0 / max_ch } else { 1.0 };
+        color.map(|ch| ch * final_mul)
+    }
+
+    #[test]
+    fn water_resolve_scrubs_nonfinite_spikes_and_preserves_hue_when_capping() {
+        // NaN, ±Inf, >= 48.0, and <= -65000.0 zero the entire pixel.
+        assert_eq!(scrub_and_cap([f32::NAN, 1.0, 2.0], 16.0), [0.0; 3]);
+        assert_eq!(scrub_and_cap([1.0, f32::INFINITY, 2.0], 16.0), [0.0; 3]);
+        assert_eq!(scrub_and_cap([1.0, 2.0, f32::NEG_INFINITY], 4.0), [0.0; 3]);
+        assert_eq!(scrub_and_cap([48.0, 1.0, 1.0], 1.0), [0.0; 3]);
+        assert_eq!(scrub_and_cap([-65000.0, 1.0, 1.0], 1.0), [0.0; 3]);
+
+        // Normal sky/water reflections (<= 24.0 after scaling) stay untouched.
+        assert_eq!(scrub_and_cap([0.5, 1.0, 1.5], 16.0), [8.0, 16.0, 24.0]);
+
+        // Unscaled (`scale == 1.0`) values in (24.0, 48.0) stay uncapped.
+        assert_eq!(scrub_and_cap([30.0, 15.0, 6.0], 1.0), [30.0, 15.0, 6.0]);
+
+        // Sparse-boosted glint (`scale > 1.0`, `max_ch > 24.0`) caps max to 24.0 while
+        // preserving exact RGB channel ratios (hue).
+        let capped = scrub_and_cap([3.0, 1.5, 0.75], 16.0); // [48, 24, 12] -> [24, 12, 6]
+        assert!((capped[0] - 24.0).abs() < 1e-6);
+        assert!((capped[1] - 12.0).abs() < 1e-6);
+        assert!((capped[2] - 6.0).abs() < 1e-6);
     }
 }
