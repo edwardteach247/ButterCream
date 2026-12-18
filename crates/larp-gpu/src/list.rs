@@ -1355,6 +1355,30 @@ static IDLE_BYTES: [std::sync::atomic::AtomicU64; 3] =
 /// Override via `LARP_IDLE_LISTS_MAX=<N>` (default: 256 `DIRECT`, 48 `COMPUTE`/`COPY`,
 /// 64 MiB byte cap — 4x tighter than the original 1024 cap without triggering
 /// `CreateCommandList` kernel allocation churn at 60-144 FPS).
+/// Whether host command memory is kept without dropping excess allocators
+/// (`LARP_COMMAND_MEMORY`, default `keep` on Intel Windows via
+/// [`crate::host::is_intel_windows`], `release` elsewhere; `02-larpcity 92a9e408`).
+pub(crate) fn keep_command_memory() -> bool {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| {
+        let keep = match std::env::var("LARP_COMMAND_MEMORY")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("release" | "0" | "off" | "false" | "no") => false,
+            Some("keep" | "1" | "on" | "true" | "yes") => true,
+            _ => crate::host::is_intel_windows(),
+        };
+        if keep {
+            tracing::info!("command memory: keeping reset command allocators (LARP_COMMAND_MEMORY=keep)");
+        }
+        keep
+    })
+}
+
 const IDLE_BYTES_MOST: u64 = 64 << 20;
 
 #[inline]
@@ -1813,7 +1837,7 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                     continue;
                 }
                 host.release();
-                let bytes = host.scratch_kept();
+                let bytes = host.idle_bytes();
                 if push_idle_one_into(
                     &IDLE[kind],
                     &IDLE_COUNT[kind],
@@ -1936,7 +1960,7 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                     host.release_owned_with_id(id, &mut reap);
                 }
             }
-            let bytes = host.scratch_kept();
+            let bytes = host.idle_bytes();
             to_idle[kind].push(Idle(host, bytes));
             projected[kind] += 1;
         }
@@ -2940,7 +2964,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
                     }
                     let kind = old.alloc_kind();
                     let (max_count, max_bytes) = idle_most(kind);
-                    let bytes = old.scratch_kept();
+                    let bytes = old.idle_bytes();
                     if let Err(rejected) = push_idle_one_into(
                         &IDLE[kind],
                         &IDLE_COUNT[kind],
@@ -2976,7 +3000,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
                 }
                 let kind = old.alloc_kind();
                 let (max_count, max_bytes) = idle_most(kind);
-                let bytes = old.scratch_kept();
+                let bytes = old.idle_bytes();
                 if let Err(rejected) = push_idle_one_into(
                     &IDLE[kind],
                     &IDLE_COUNT[kind],

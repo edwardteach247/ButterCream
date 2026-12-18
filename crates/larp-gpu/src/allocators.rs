@@ -15,8 +15,9 @@
 //! list opened on it holds a [`Lease`] until its recording is done with:
 //! the list is opened again (its submission has finished by then), given
 //! back once its flight has landed, or dropped. When the frame has moved on
-//! and every lease is back, the allocator is reset and kept for the next
-//! thread that needs one. The lists the card may still run hold their
+//! and every lease is back, the allocator is reset and kept (up to [`HOME_MOST`]
+//! reset allocators per kind, unless [`crate::list::keep_command_memory`] is set)
+//! for its owning thread's next need. The lists the card may still run hold their
 //! leases, and only those: that is what keeps an allocator from being reset
 //! under them, whichever thread recorded, submitted or landed them.
 
@@ -37,6 +38,19 @@ const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] = [
     D3D12_COMMAND_LIST_TYPE_COMPUTE,
 ];
 
+/// Maximum reset allocators of one kind retained per thread [`Home`] pool
+/// (`02-larpcity 92a9e408`). Excess allocators returned after a startup burst
+/// are dropped outside the pool lock unless [`crate::list::keep_command_memory`]
+/// exempts the host (e.g. Intel Windows).
+const HOME_MOST: usize = 16;
+
+/// Whether a [`Home`] already holding `kept` reset allocators of one kind keeps
+/// one more: below [`HOME_MOST`], or always when `keep_all` is set.
+#[inline]
+fn home_keeps(kept: usize, keep_all: bool) -> bool {
+    keep_all || kept < HOME_MOST
+}
+
 /// Per-thread LIFO pool of reset allocators by kind (`DIRECT`, `COPY`, `COMPUTE`).
 /// Keeping each thread's allocators affine to their owning thread prevents
 /// heavy render-thread allocators (which grow to peak command size forever across
@@ -50,9 +64,16 @@ impl<T> Home<T> {
         Self { by_kind: Mutex::new([Vec::new(), Vec::new(), Vec::new()]) }
     }
 
-    fn push(&self, kind: usize, item: T, free_count: &AtomicUsize) {
-        self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].push(item);
+    /// Keeps `item` for a later [`Home::pop`] if [`home_keeps`] permits, else
+    /// returns it so the caller drops it outside the pool lock.
+    fn keep(&self, kind: usize, item: T, keep_all: bool, free_count: &AtomicUsize) -> Option<T> {
+        let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
+        if !home_keeps(by_kind[kind].len(), keep_all) {
+            return Some(item);
+        }
+        by_kind[kind].push(item);
         free_count.fetch_add(1, Relaxed);
+        None
     }
 
     fn pop(&self, kind: usize, free_count: &AtomicUsize) -> Option<T> {
@@ -314,7 +335,12 @@ fn resetter() -> Option<&'static Arc<Resetter>> {
                             }
                             reset_now(&next);
                             let kind = next.kind;
-                            home.push(kind, next, &FREE_COUNT);
+                            if let Some(over) =
+                                home.keep(kind, next, crate::list::keep_command_memory(), &FREE_COUNT)
+                            {
+                                COUNTS[DROPPED].fetch_add(1, Relaxed);
+                                drop(over);
+                            }
                         }
                     })
                     .is_ok()
@@ -401,7 +427,12 @@ fn free_batch(mut batch: Vec<Arc<Pooled>>) {
         }
         reset_now(&pooled);
         let kind = pooled.kind;
-        home.push(kind, pooled, &FREE_COUNT);
+        if let Some(over) =
+            home.keep(kind, pooled, crate::list::keep_command_memory(), &FREE_COUNT)
+        {
+            COUNTS[DROPPED].fetch_add(1, Relaxed);
+            drop(over);
+        }
     }
 }
 
@@ -682,7 +713,12 @@ fn take(
 /// Opens the closed list `list`, of `kind`, for recording on one of this
 /// thread's allocators: the lease it holds until its recording is done
 /// with. The list's earlier submission need not have finished.
+#[track_caller]
 pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<Lease> {
+    if crate::host::dred_on() {
+        let at = std::panic::Location::caller();
+        crate::host::dred_name(list, &format!("larp {}:{}", at.file(), at.line()));
+    }
     // SAFETY: a closed list of ours, onto an allocator of its type no other
     // list is recording on.
     open_with(kind, |allocator| unsafe { list.Reset(allocator, None) }).map(|(lease, ())| lease)
@@ -690,10 +726,16 @@ pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::co
 
 /// A new list of `kind`, open for recording on one of this thread's
 /// allocators, and its lease.
+#[track_caller]
 pub(crate) fn create(kind: usize, device: &ID3D12Device) -> windows::core::Result<(Lease, ID3D12GraphicsCommandList)> {
     // SAFETY: plain object creation, on an allocator of its type no other
     // list is recording on.
-    open_with(kind, |allocator| unsafe { device.CreateCommandList(0, KINDS[kind], allocator, None) })
+    let made = open_with(kind, |allocator| unsafe { device.CreateCommandList(0, KINDS[kind], allocator, None) })?;
+    if crate::host::dred_on() {
+        let at = std::panic::Location::caller();
+        crate::host::dred_name(&made.1, &format!("larp {}:{}", at.file(), at.line()));
+    }
+    Ok(made)
 }
 
 /// A new list of `kind`, closed, on no allocator ([`open`] opens it).
@@ -708,11 +750,13 @@ const RESET: usize = 1;
 const LISTS: usize = 2;
 const SKIPPED: usize = 3;
 const ALIVE: usize = 4;
+const DROPPED: usize = 5;
 /// Since the last report: allocators a list was opened on in a frame
 /// (counted once a frame each), allocator resets, lists opened on them,
 /// host lists a submission did not send as they held nothing
-/// ([`skipped`]); and allocators alive.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// ([`skipped`]), allocators alive, and reset allocators dropped because their
+/// thread already kept [`HOME_MOST`] of their kind.
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// A submission did not send a host list: it was given back with nothing
 /// recorded since (a title list submitted again with no reset).
@@ -737,7 +781,8 @@ pub(crate) fn sent_untouched() {
 /// made).
 pub(crate) fn log(frames: f64) {
     release_idle_everywhere();
-    let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
+    let [used, reset, lists, skipped, dropped] =
+        [USED, RESET, LISTS, SKIPPED, DROPPED].map(|i| COUNTS[i].swap(0, Relaxed));
     let free = FREE_COUNT.load(Relaxed);
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
@@ -748,12 +793,14 @@ pub(crate) fn log(frames: f64) {
     let untouched = "";
     tracing::debug!(
         "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset; \
-         {} alive, {free} of them reset and free; host lists not sent as they held nothing {:.1}{untouched}",
+         {} alive, {free} of them reset and free, {:.1} reset and dropped as their thread kept {HOME_MOST} of their \
+         kind; host lists not sent as they held nothing {:.1}{untouched}",
         used as f64 / frames,
         lists as f64 / frames,
         lists as f64 / used.max(1) as f64,
         reset as f64 / frames,
         COUNTS[ALIVE].load(Relaxed),
+        dropped as f64 / frames,
         skipped as f64 / frames,
     );
 }
@@ -766,10 +813,10 @@ mod tests {
     fn home_lifo_and_free_count_accounting() {
         let count = AtomicUsize::new(0);
         let home: Home<u32> = Home::new();
-        home.push(DIRECT, 1, &count);
-        home.push(DIRECT, 2, &count);
-        home.push(COPY, 10, &count);
-        home.push(COMPUTE, 20, &count);
+        assert!(home.keep(DIRECT, 1, false, &count).is_none());
+        assert!(home.keep(DIRECT, 2, false, &count).is_none());
+        assert!(home.keep(COPY, 10, false, &count).is_none());
+        assert!(home.keep(COMPUTE, 20, false, &count).is_none());
         assert_eq!(count.load(Relaxed), 4);
         assert_eq!(home.pop(DIRECT, &count), Some(2));
         assert_eq!(home.pop(DIRECT, &count), Some(1));
@@ -784,8 +831,8 @@ mod tests {
         let count = AtomicUsize::new(0);
         let home = Arc::new(Home::<u32>::new());
         let weak = Arc::downgrade(&home);
-        home.push(DIRECT, 7, &count);
-        home.push(COMPUTE, 8, &count);
+        assert!(home.keep(DIRECT, 7, false, &count).is_none());
+        assert!(home.keep(COMPUTE, 8, false, &count).is_none());
         assert_eq!(count.load(Relaxed), 2);
         let drained = home.drain_all(&count);
         assert_eq!(drained.len(), 2);
@@ -799,10 +846,10 @@ mod tests {
         let count = AtomicUsize::new(0);
         let home: Home<u32> = Home::new();
         for i in 0..5 {
-            home.push(DIRECT, i, &count);
+            assert!(home.keep(DIRECT, i, false, &count).is_none());
         }
         for i in 0..3 {
-            home.push(COMPUTE, i, &count);
+            assert!(home.keep(COMPUTE, i, false, &count).is_none());
         }
         assert_eq!(count.load(Relaxed), 8);
         let dropped = home.trim_to(2, &count);
@@ -855,5 +902,33 @@ mod tests {
         assert!(per_list_for(Some("1"), false, IntelGen::Other));
         assert_eq!(default_list_cut_for(Some("128"), false, IntelGen::Other), 128);
         assert_eq!(default_list_cut_for(Some("0"), true, IntelGen::Battlemage), 0);
+    }
+
+    #[test]
+    fn home_caps_per_kind_at_home_most_unless_exempt() {
+        assert!(home_keeps(0, false));
+        assert!(home_keeps(HOME_MOST - 1, false));
+        assert!(!home_keeps(HOME_MOST, false));
+        assert!(home_keeps(HOME_MOST + 100, true));
+
+        let count = AtomicUsize::new(0);
+        let home: Home<usize> = Home::new();
+        for i in 0..HOME_MOST {
+            assert!(home.keep(DIRECT, i, false, &count).is_none());
+        }
+        assert_eq!(home.keep(DIRECT, 1000, false, &count), Some(1000));
+        assert_eq!(count.load(Relaxed), HOME_MOST);
+        assert!(home.keep(COPY, 2000, false, &count).is_none());
+        assert!(home.keep(COMPUTE, 3000, false, &count).is_none());
+        assert_eq!(count.load(Relaxed), HOME_MOST + 2);
+        assert_eq!(home.pop(DIRECT, &count), Some(HOME_MOST - 1));
+        assert!(home.keep(DIRECT, 4000, false, &count).is_none());
+        assert_eq!(home.drain_all(&count).len(), HOME_MOST + 2);
+        assert_eq!(count.load(Relaxed), 0);
+
+        for i in 0..(HOME_MOST * 3) {
+            assert!(home.keep(DIRECT, i, true, &count).is_none());
+        }
+        assert_eq!(count.load(Relaxed), HOME_MOST * 3);
     }
 }

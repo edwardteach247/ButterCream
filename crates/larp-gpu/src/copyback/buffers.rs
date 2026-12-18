@@ -639,6 +639,32 @@ pub(crate) fn forget(resource: usize) {
     release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
 }
 
+/// Previews whether [`written`] would schedule any readback copy for `runs`,
+/// without consuming pending `first` copies or changing accounting (`04-jaxe 6a57cb3`).
+pub(crate) fn will_copy(runs: &[Vec<&HostList>]) -> bool {
+    let kepts = kept();
+    if kepts.by_resource.is_empty() {
+        return false;
+    }
+    if !kepts.first.is_empty() {
+        return true;
+    }
+    let mut hit = false;
+    for group in runs {
+        for run in group {
+            run.visit_wrote(|resource, _| {
+                if !hit && kepts.by_resource.contains_key(&resource) {
+                    hit = true;
+                }
+            });
+            if hit {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The buffers to copy behind a submission of `runs`: of each texture the
 /// runs' lists moved into a write state, and each asked for since the last
 /// submission with a host copy already made.
@@ -858,6 +884,15 @@ pub fn item_free(block: usize) -> bool {
     true
 }
 
+/// Returns `(RowPitch, rows)` if `block` is a live layer-owned `ItemBlock`
+/// (`01-vodka 0baee1c`).
+pub fn item_pitch_and_rows(block: usize) -> Option<(u32, u32)> {
+    if block == 0 {
+        return None;
+    }
+    kept().items.get(&block).map(|b| (b.footprint.Footprint.RowPitch, b.rows))
+}
+
 // ----- The check (diagnostics) -----
 
 /// The title reads the buffer at `address` (a reader's pointer: a
@@ -1019,5 +1054,12 @@ mod water_fallback_tests {
         assert_eq!(water_size(129, 3, Some((192, 4))), (768, 2304));
         assert_eq!(water_size(65, 2, Some((65, 4))), (512, 1024));
         assert_eq!(water_size(17, 4, None), (512, 2048));
+    }
+
+    #[test]
+    fn item_pitch_and_rows_ignores_missing_blocks_and_empty_runs_do_not_copy() {
+        assert_eq!(super::item_pitch_and_rows(0), None);
+        assert_eq!(super::item_pitch_and_rows(usize::MAX), None);
+        assert!(!super::will_copy(&[]));
     }
 }
