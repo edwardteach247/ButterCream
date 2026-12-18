@@ -20,8 +20,8 @@ use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
 use windows_sys::Win32::System::Memory::{
     GetLargePageMinimum, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RELEASE, MEM_RESERVE,
-    PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc,
-    VirtualFree, VirtualProtect,
+    MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READONLY,
+    PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -41,6 +41,91 @@ static MANUAL_LARGE_PAGES: AtomicBool = AtomicBool::new(false);
 static MANUAL_FINALIZED: AtomicBool = AtomicBool::new(false);
 static STUB_SLAB_CUR: AtomicUsize = AtomicUsize::new(0);
 static STUB_SLAB_END: AtomicUsize = AtomicUsize::new(0);
+
+/// Lock-free mapped PE image span registry (`[base, end)`) covering both
+/// manually mapped `2 MiB MEM_LARGE_PAGES` / `LARP_MANUAL_MAP_TEST` images
+/// (which Windows reports as `MEM_PRIVATE` rather than `MEM_IMAGE`) and
+/// standard `LoadLibraryExW` modules. Safe to query from inside VEH handlers
+/// (`console_insn::insertq_thunk`).
+const MAX_MAPPED_IMAGES: usize = 64;
+const SLOT_BUSY: usize = 1;
+static MAPPED_IMAGE_BASES: [AtomicUsize; MAX_MAPPED_IMAGES] =
+    [const { AtomicUsize::new(0) }; MAX_MAPPED_IMAGES];
+static MAPPED_IMAGE_ENDS: [AtomicUsize; MAX_MAPPED_IMAGES] =
+    [const { AtomicUsize::new(0) }; MAX_MAPPED_IMAGES];
+
+fn register_mapped_image(base: usize, size: usize) {
+    if base <= SLOT_BUSY || size == 0 {
+        return;
+    }
+    let Some(end) = base.checked_add(size) else {
+        return;
+    };
+    for i in 0..MAX_MAPPED_IMAGES {
+        if MAPPED_IMAGE_BASES[i]
+            .compare_exchange(0, SLOT_BUSY, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            MAPPED_IMAGE_ENDS[i].store(end, Ordering::Release);
+            MAPPED_IMAGE_BASES[i].store(base, Ordering::Release);
+            return;
+        }
+    }
+    tracing::warn!(
+        base = format_args!("{base:#x}"),
+        size = format_args!("{size:#x}"),
+        "mapped image span registry full ({MAX_MAPPED_IMAGES} entries)"
+    );
+}
+
+fn unregister_mapped_image(base: usize) {
+    if base <= SLOT_BUSY {
+        return;
+    }
+    for i in 0..MAX_MAPPED_IMAGES {
+        if MAPPED_IMAGE_BASES[i]
+            .compare_exchange(base, SLOT_BUSY, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            MAPPED_IMAGE_ENDS[i].store(0, Ordering::Release);
+            MAPPED_IMAGE_BASES[i].store(0, Ordering::Release);
+            return;
+        }
+    }
+}
+
+/// Returns `true` if `at` lies inside any PE image mapped by `larp-loader`
+/// (including `2 MiB MEM_LARGE_PAGES` and `4 KiB` manually mapped executables
+/// whose `VirtualQuery` `Type` is `MEM_PRIVATE`). Lock-free and VEH-safe.
+#[inline]
+pub(crate) fn in_mapped_image(at: u64) -> bool {
+    let Ok(addr) = usize::try_from(at) else {
+        return false;
+    };
+    if addr <= SLOT_BUSY {
+        return false;
+    }
+    for i in 0..MAX_MAPPED_IMAGES {
+        let base = MAPPED_IMAGE_BASES[i].load(Ordering::Acquire);
+        if base <= SLOT_BUSY {
+            continue;
+        }
+        let end = MAPPED_IMAGE_ENDS[i].load(Ordering::Acquire);
+        if addr >= base && addr < end {
+            return true;
+        }
+    }
+    false
+}
+
+/// Pure predicate for `protect_for_patch` on `MEM_LARGE_PAGES` spans where
+/// Windows rejects `VirtualProtect`: if the span already has `RWX` protection,
+/// requests for `RWX` or `RW` are already satisfied without changing protection.
+#[inline]
+fn large_page_already_writable(current_prot: u32, requested_prot: u32) -> bool {
+    (current_prot & 0xFF) == PAGE_EXECUTE_READWRITE
+        && matches!(requested_prot & 0xFF, PAGE_EXECUTE_READWRITE | PAGE_READWRITE)
+}
 
 /// Returns `true` if `addr` lies inside a manually mapped `2 MiB MEM_LARGE_PAGES` image.
 #[inline(always)]
@@ -109,7 +194,8 @@ pub unsafe fn protect_for_patch(addr: usize, len: usize, new_prot: u32, old: &mu
         *old = PAGE_EXECUTE_READWRITE;
         return true;
     }
-    let (p_addr, p_len) = if is_large_page_image(addr) {
+    let large = is_large_page_image(addr);
+    let (p_addr, p_len) = if large {
         let g = MANUAL_GRANULARITY.load(Ordering::Relaxed).max(2 << 20);
         let start = addr & !(g - 1);
         let end = addr.saturating_add(len.max(1)).next_multiple_of(g);
@@ -117,7 +203,20 @@ pub unsafe fn protect_for_patch(addr: usize, len: usize, new_prot: u32, old: &mu
     } else {
         (addr, len)
     };
-    unsafe { VirtualProtect(p_addr as *const c_void, p_len, new_prot, old) != 0 }
+    if unsafe { VirtualProtect(p_addr as *const c_void, p_len, new_prot, old) } != 0 {
+        return true;
+    }
+    if large {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let got = unsafe {
+            VirtualQuery(addr as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
+        };
+        if got != 0 && large_page_already_writable(info.Protect, new_prot) {
+            *old = info.Protect & 0xFF;
+            return true;
+        }
+    }
+    false
 }
 
 /// Companion to [`protect_for_patch`], restoring protection after a patch write.
@@ -128,7 +227,8 @@ pub unsafe fn restore_after_patch(addr: usize, len: usize, old: u32) {
     if is_manual_rwx_prelaunch(addr) {
         return;
     }
-    let (p_addr, p_len) = if is_large_page_image(addr) {
+    let large = is_large_page_image(addr);
+    let (p_addr, p_len) = if large {
         let g = MANUAL_GRANULARITY.load(Ordering::Relaxed).max(2 << 20);
         let start = addr & !(g - 1);
         let end = addr.saturating_add(len.max(1)).next_multiple_of(g);
@@ -138,6 +238,19 @@ pub unsafe fn restore_after_patch(addr: usize, len: usize, old: u32) {
     };
     let mut ignored = 0u32;
     if unsafe { VirtualProtect(p_addr as *const c_void, p_len, old, &mut ignored) } == 0 {
+        if large {
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let got = unsafe {
+                VirtualQuery(
+                    addr as *const c_void,
+                    &mut info,
+                    size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            if got != 0 && (info.Protect & 0xFF) == (old & 0xFF) {
+                return;
+            }
+        }
         tracing::warn!(
             addr = format_args!("{p_addr:#x}"),
             len = format_args!("{p_len:#x}"),
@@ -451,6 +564,7 @@ fn try_load_manual(prepared: &PreparedImage, path: PathBuf, want_large_pages: bo
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "larp-image".to_owned());
     crate::crash::register_manual_module(base, total_alloc_size, mod_name);
+    register_mapped_image(base, info.size_of_image as usize);
 
     let loaded = LoadedImage {
         module: mem as HMODULE,
@@ -543,6 +657,7 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         "image mapped"
     );
     let _ = ensure_guest_pdata_registered(loaded.base(), &loaded.path);
+    register_mapped_image(loaded.base(), loaded.info.size_of_image as usize);
     crate::threads::mapped(&loaded);
     Ok(loaded)
 }
@@ -1156,6 +1271,7 @@ impl LoadedImage {
     /// image may be used afterwards.
     pub unsafe fn unload(self) {
         let base = self.base();
+        unregister_mapped_image(base);
         crate::threads::unmapped(base);
         if let Some(m) = self.manual {
             #[link(name = "kernel32")]
@@ -1254,5 +1370,47 @@ mod tests {
         assert_eq!(chunk_protection_for_sections(&sections, 0x400_000, 0x600_000), PAGE_READWRITE);
         // [8MiB..10MiB): beyond sections -> RO
         assert_eq!(chunk_protection_for_sections(&sections, 0x800_000, 0xA00_000), PAGE_READONLY);
+    }
+
+    #[test]
+    fn mapped_image_registry_tracks_large_page_and_standard_spans() {
+        let base_a = 0x1_4000_0000usize;
+        let size_a = 0x0B06_D000usize;
+        let base_b = 0x7FF8_2000_0000usize;
+        let size_b = 0x0040_0000usize;
+
+        assert!(!in_mapped_image(0));
+        assert!(!in_mapped_image(1));
+        assert!(!in_mapped_image(base_a as u64));
+
+        register_mapped_image(base_a, size_a);
+        register_mapped_image(base_b, size_b);
+
+        assert!(!in_mapped_image((base_a - 1) as u64));
+        assert!(in_mapped_image(base_a as u64));
+        assert!(in_mapped_image((base_a + 0x55B_1811) as u64));
+        assert!(in_mapped_image((base_a + size_a - 1) as u64));
+        assert!(!in_mapped_image((base_a + size_a) as u64));
+
+        assert!(in_mapped_image(base_b as u64));
+        assert!(in_mapped_image((base_b + size_b - 1) as u64));
+        assert!(!in_mapped_image((base_b + size_b) as u64));
+        assert!(!in_mapped_image(u64::MAX));
+
+        unregister_mapped_image(base_a);
+        assert!(!in_mapped_image((base_a + 0x1000) as u64));
+        assert!(in_mapped_image((base_b + 0x1000) as u64));
+
+        unregister_mapped_image(base_b);
+        assert!(!in_mapped_image((base_b + 0x1000) as u64));
+    }
+
+    #[test]
+    fn large_page_writable_fallback_only_accepts_existing_rwx() {
+        assert!(large_page_already_writable(PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_READWRITE));
+        assert!(large_page_already_writable(PAGE_EXECUTE_READWRITE, PAGE_READWRITE));
+        assert!(!large_page_already_writable(PAGE_EXECUTE_READWRITE, PAGE_READONLY));
+        assert!(!large_page_already_writable(PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE));
+        assert!(!large_page_already_writable(PAGE_READONLY, PAGE_READWRITE));
     }
 }

@@ -20,7 +20,7 @@ fn enabled(ram_gib: Option<u64>, setting: Option<&str>) -> bool {
             || v.eq_ignore_ascii_case("false")
             || v.eq_ignore_ascii_case("no")
     });
-    ram_gib.is_some_and(|gib| gib > 32) && not_disabled
+    ram_gib.is_some_and(|gib| gib >= 30) && not_disabled
 }
 
 pub(super) fn idle() -> bool {
@@ -232,13 +232,20 @@ mod tests {
 
     #[test]
     fn idle_hydration_respects_switch_ram_and_memory_floor() {
+        assert!(!enabled(Some(16), None));
+        assert!(!enabled(Some(29), None));
+        assert!(!enabled(Some(29), Some("1")));
+        assert!(enabled(Some(30), None));
+        assert!(enabled(Some(31), None));
+        assert!(enabled(Some(32), None));
+        assert!(enabled(Some(32), Some("1")));
         assert!(enabled(Some(64), None));
         assert!(enabled(Some(33), Some("1")));
+        assert!(!enabled(Some(32), Some("0")));
         assert!(!enabled(Some(64), Some("0")));
         assert!(!enabled(Some(64), Some(" OFF ")));
         assert!(!enabled(Some(64), Some("false")));
         assert!(!enabled(Some(64), Some("no")));
-        assert!(!enabled(Some(32), Some("1")));
         assert!(!enabled(None, Some("1")));
 
         assert!(enough_room(Some((LOW_COMMIT, MIN_AVAIL_PHYS)), CommitPressure::Normal, Some(MIN_AVAIL_VRAM)));
