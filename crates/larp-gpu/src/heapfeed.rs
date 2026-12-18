@@ -334,6 +334,10 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
 
 /// The transient pool's title range `[from, to)` ([`transient_pool`]).
 static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Bounding envelope `[min, max)` of all `layer_wrote` writes inside the fed heap
+/// so a single `WriteBufferImmediate` outside Frame Heaps 1–3 / Transient Pool
+/// never permanently forces all bulk `WriteBack > 16 KiB` writes onto `DIRECT_LOCKS`.
+static LAYER_ENV: [AtomicUsize; 2] = [AtomicUsize::new(usize::MAX), AtomicUsize::new(0)];
 
 /// The title's transient pool is `[range.0, range.1)` of title memory: the
 /// check leaves it out ([`flipped`]).
@@ -542,6 +546,12 @@ struct FrameHeapWindow {
     flips: AtomicU64,
     /// Whether `current` holds at least one verified `count >= 3` slice.
     has_current: AtomicBool,
+    /// Whether `all_current` includes any `1 <= count < 3` Frame Heap 1–3 slice
+    /// (not eligible for 2-frame-ahead selective ReBAR, but strictly disjoint
+    /// from `gpupool` for lockless `Event::WriteBack`).
+    has_sub3: AtomicBool,
+    /// Active `(from, to)` slices for ALL Frame Heaps 1–3 (`count >= 1`).
+    all_current: [[AtomicUsize; 2]; FRAME_HEAP_SLOTS],
     /// Serializes per-frame-flip publishers.
     write_lock: Mutex<()>,
 }
@@ -557,21 +567,32 @@ impl FrameHeapWindow {
             prev_rings: [const { [const { [AtomicUsize::new(0), AtomicUsize::new(0)] }; FRAME_HEAP_SLOTS] }; 2],
             flips: AtomicU64::new(0),
             has_current: AtomicBool::new(false),
+            has_sub3: AtomicBool::new(false),
+            all_current: [const { [AtomicUsize::new(0), AtomicUsize::new(0)] }; FRAME_HEAP_SLOTS],
             write_lock: Mutex::new(()),
         }
     }
 
     fn publish(&self, slots: &[(usize, usize, usize)]) {
         let mut next = [(0usize, 0usize); FRAME_HEAP_SLOTS];
+        let mut next_all = [(0usize, 0usize); FRAME_HEAP_SLOTS];
         let mut any_valid = false;
-        for (dst, &(base, size, count)) in next.iter_mut().zip(slots.iter()) {
-            if count >= 3
+        let mut any_sub3 = false;
+        for ((dst, dst_all), &(base, size, count)) in
+            next.iter_mut().zip(next_all.iter_mut()).zip(slots.iter())
+        {
+            if count >= 1
                 && base != 0
                 && size > 0
                 && let Some(end) = base.checked_add(size)
             {
-                *dst = (base, end);
-                any_valid = true;
+                *dst_all = (base, end);
+                if count >= 3 {
+                    *dst = (base, end);
+                    any_valid = true;
+                } else {
+                    any_sub3 = true;
+                }
             }
         }
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -615,11 +636,14 @@ impl FrameHeapWindow {
             self.prev_rings[0][h][1].store(old_current[h].1, Ordering::Relaxed);
             self.current[h][0].store(next[h].0, Ordering::Relaxed);
             self.current[h][1].store(next[h].1, Ordering::Relaxed);
+            self.all_current[h][0].store(next_all[h].0, Ordering::Relaxed);
+            self.all_current[h][1].store(next_all[h].1, Ordering::Relaxed);
         }
         self.disjoint_mask.store(disjoint_mask, Ordering::Relaxed);
         self.ready.store(next_flips >= 2, Ordering::Relaxed);
         self.flips.store(next_flips, Ordering::Relaxed);
         self.has_current.store(any_valid, Ordering::Relaxed);
+        self.has_sub3.store(any_sub3, Ordering::Relaxed);
         self.seq.store(s.wrapping_add(2), Ordering::Release);
     }
 
@@ -682,9 +706,10 @@ impl FrameHeapWindow {
         self.is_safe_ahead_range_seq(from, to, event).is_some()
     }
 
-    /// Lock-free check on CL0: returns `true` iff `[from, to)` lies strictly
-    /// inside an active verified `count >= 3` Frame Heap 1–3 slice (`current[0..3]`),
-    /// proving it is disjoint from `gpupool` (`RecordPool` / `Material`).
+    /// Lock-free check on CL0 (plus `all_current` when any Frame Heap 1–3 has
+    /// `count < 3`): returns `true` iff `[from, to)` lies strictly inside an
+    /// active Frame Heap 1–3 slice, proving it is disjoint from `gpupool`
+    /// (`RecordPool` / `Material`).
     #[inline]
     fn contains_current(&self, from: usize, to: usize) -> bool {
         if from >= to {
@@ -703,6 +728,16 @@ impl FrameHeapWindow {
                 if cf != 0 && from >= cf && to <= ct {
                     inside = true;
                     break;
+                }
+            }
+            if !inside && self.has_sub3.load(Ordering::Relaxed) {
+                for slot in &self.all_current {
+                    let cf = slot[0].load(Ordering::Relaxed);
+                    let ct = slot[1].load(Ordering::Relaxed);
+                    if cf != 0 && from >= cf && to <= ct {
+                        inside = true;
+                        break;
+                    }
                 }
             }
             std::sync::atomic::fence(Ordering::Acquire);
@@ -880,11 +915,39 @@ const fn needs_stripe_lock_with(event: Event, len: usize, lockless: bool) -> boo
     }
 }
 
-/// Range-aware stripe-lock predicate (`C19-2`): bulk `Event::WriteBack > 16 KiB`
-/// strictly inside bump-allocated Frame Heaps 1–3 (`FRAME_HEAPS.current`) is
-/// disjoint from `gpupool` (`RecordPool` / `Material`) and skips `DIRECT_LOCKS`
-/// + 64 KiB `copy_chunked` WCB-drain stalls whenever `layer_wrote` has not
-/// touched the fed heap.
+/// Range-aware stripe-lock predicate (`C19-2` + `C21-4`): bulk `Event::WriteBack > 16 KiB`
+/// strictly inside bump-allocated Frame Heaps 1–3 (`FRAME_HEAPS`, including `count < 3`)
+/// or the Transient Pool (`transient`) is disjoint from `gpupool` (`RecordPool` /
+/// `Material`) and skips `DIRECT_LOCKS` + `copy_chunked` WCB-drain stalls whenever
+/// `layer_wrote` has not overlapped `[from, to)`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn needs_stripe_lock_for_range_ex(
+    event: Event,
+    from: usize,
+    to: usize,
+    lockless: bool,
+    known_in_fh: bool,
+    layer_overlaps: bool,
+    transient: (usize, usize),
+    fh_window: &FrameHeapWindow,
+) -> bool {
+    if !needs_stripe_lock_with(event, to - from, lockless) {
+        return false;
+    }
+    if lockless
+        && event == Event::WriteBack
+        && !layer_overlaps
+        && (known_in_fh
+            || fh_window.contains_current(from, to)
+            || (transient.0 < transient.1 && from >= transient.0 && to <= transient.1))
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
 #[inline(always)]
 fn needs_stripe_lock_for_range_with(
     event: Event,
@@ -895,17 +958,7 @@ fn needs_stripe_lock_for_range_with(
     layer_seen: bool,
     fh_window: &FrameHeapWindow,
 ) -> bool {
-    if !needs_stripe_lock_with(event, to - from, lockless) {
-        return false;
-    }
-    if lockless
-        && event == Event::WriteBack
-        && !layer_seen
-        && (known_in_fh || fh_window.contains_current(from, to))
-    {
-        return false;
-    }
-    true
+    needs_stripe_lock_for_range_ex(event, from, to, lockless, known_in_fh, layer_seen, (0, 0), fh_window)
 }
 
 /// Whether a direct `GPU_UPLOAD` write of `len` bytes for `event` requires
@@ -1195,13 +1248,13 @@ pub(crate) fn copy_signaled(copy_gen: u64, fence_val: u64) {
         fence_val,
     );
 }
-/// 2048-way cache-line-padded address-striped futex locks (8 KiB granularity ->
-/// 16 MiB wrap, 8x finer than 64 KiB so concurrent DrawPacket / WriteBack
-/// announcements on disjoint ranges within a 64 KiB page avoid false collisions
-/// while typical <=8 KiB writes stay inside ONE stripe with a single atomic pair).
+/// 2048-way cache-line-padded address-striped futex locks (16 KiB granularity ->
+/// 32 MiB wrap, cutting multi-stripe atomic `cmpxchg`/`xchg` WCB drains and 16 MiB
+/// wrap-aliasing collisions in half across the 182 MiB fed heap while small
+/// `<= 16 KiB` `WriteBack`s and `Transient*` are already lockless).
 /// Uncontended lock/unlock is a single `cmpxchg`/`xchg`; contention spins briefly
-/// (64 stepped pauses + `SwitchToThread`) then sleeps via `WaitOnAddress`.
-const DIRECT_STRIPE_SHIFT: usize = 13;
+/// (64 pauses + `SwitchToThread`) then sleeps via `WaitOnAddress`.
+const DIRECT_STRIPE_SHIFT: usize = 14;
 const DIRECT_STRIPES: usize = 2048;
 
 /// Bounded spin -> yield -> 1 ms sleep backoff (`P1-Z13`) for waiting on
@@ -1303,7 +1356,7 @@ impl StripeLock {
                 }
                 continue;
             }
-            if spins < 8 {
+            if spins < 64 {
                 spins += 1;
                 std::hint::spin_loop();
                 continue;
@@ -2156,13 +2209,25 @@ fn dispatch_direct_write(
     lockless: bool,
     known_in_fh: bool,
 ) {
-    let use_locks = needs_stripe_lock_for_range_with(
+    let layer_overlaps = if META.layer_in_fed_heap.load(Ordering::Acquire) {
+        let lmin = LAYER_ENV[0].load(Ordering::Acquire);
+        let lmax = LAYER_ENV[1].load(Ordering::Acquire);
+        from < lmax && to > lmin
+    } else {
+        false
+    };
+    let transient = (
+        TRANSIENT[0].load(Ordering::Relaxed) as usize,
+        TRANSIENT[1].load(Ordering::Relaxed) as usize,
+    );
+    let use_locks = needs_stripe_lock_for_range_ex(
         event,
         from,
         to,
         lockless,
         known_in_fh,
-        META.layer_in_fed_heap.load(Ordering::Acquire),
+        layer_overlaps,
+        transient,
         &FRAME_HEAPS,
     );
     if outside_cards_own_envelope(from, to) {
@@ -2566,6 +2631,10 @@ pub(crate) fn layer_wrote(at: usize, len: usize) {
     let end = META.range[1].load(Ordering::Acquire) as usize;
     let start = META.range[0].load(Ordering::Relaxed) as usize;
     if end != 0 && at < end && at.saturating_add(len) > start {
+        let from = at.max(start);
+        let to = at.saturating_add(len).min(end);
+        LAYER_ENV[0].fetch_min(from, Ordering::AcqRel);
+        LAYER_ENV[1].fetch_max(to, Ordering::AcqRel);
         META.layer_in_fed_heap.store(true, Ordering::Release);
         written(at, len, Event::Layer);
     }
@@ -4547,5 +4616,58 @@ mod tests {
         for ev in [Event::RecordPool, Event::Material, Event::Layer] {
             assert!(needs_stripe_lock_for_range_with(ev, 0x6000_0000, 0x6000_1000, true, true, false, &win));
         }
+
+        // Double-buffered (`count == 2`) Frame Heap 1–3 is excluded from 2-frame-ahead
+        // selective ReBAR (`is_safe_ahead_range`), yet still bypasses `DIRECT_LOCKS`
+        // for disjoint bulk `WriteBack > 16 KiB` via `all_current`.
+        let win2 = FrameHeapWindow::new();
+        win2.publish(&[(0x8000_0000, sz, 2), (0x8100_0000, sz, 3)]);
+        assert!(win2.contains_current(0x8000_0000, 0x8010_0000));
+        assert!(win2.contains_current(0x8100_0000, 0x8110_0000));
+        assert_eq!(win2.is_safe_ahead_range_seq(0x8000_0000, 0x8010_0000, Event::WriteBack), None);
+        assert!(!needs_stripe_lock_for_range_ex(
+            Event::WriteBack,
+            0x8000_0000,
+            0x8010_0000,
+            true,
+            false,
+            false,
+            (0, 0),
+            &win2,
+        ));
+
+        // Transient-pool bulk `WriteBack > 16 KiB` bypasses `DIRECT_LOCKS` unless
+        // overlapped by `layer_wrote`.
+        let transient = (0x9000_0000, 0x9100_0000);
+        assert!(!needs_stripe_lock_for_range_ex(
+            Event::WriteBack,
+            0x9001_0000,
+            0x9005_0000,
+            true,
+            false,
+            false,
+            transient,
+            &win2,
+        ));
+        assert!(needs_stripe_lock_for_range_ex(
+            Event::WriteBack,
+            0x9001_0000,
+            0x9005_0000,
+            true,
+            false,
+            true,
+            transient,
+            &win2,
+        ));
+        assert!(needs_stripe_lock_for_range_ex(
+            Event::WriteBack,
+            0x90FF_0000,
+            0x9101_0000,
+            true,
+            false,
+            false,
+            transient,
+            &win2,
+        ));
     }
 }
