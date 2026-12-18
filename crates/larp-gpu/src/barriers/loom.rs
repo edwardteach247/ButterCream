@@ -2264,9 +2264,14 @@ fn narrow_sync_after_for_dispatch_scoped(
                             raw_after
                         },
                     ),
-                    LAYOUT_SHADER_RESOURCE => (ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE),
+                    // D3D12 Enhanced Barriers spec (Debug Layer id=1331): `AccessBefore =
+                    // ACCESS_NO_ACCESS` is ONLY valid when `LayoutBefore == LAYOUT_UNDEFINED`
+                    // or `SyncBefore == SYNC_NONE`. For same-layout SRV / GENERIC_READ owed
+                    // textures (`SyncBefore = SYNC_COMPUTE_SHADING`), use read-only
+                    // `ACCESS_SHADER_RESOURCE` (valid in all three layouts, zero cache flush).
+                    LAYOUT_SHADER_RESOURCE => (ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE),
                     LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => (
-                        ACCESS_NO_ACCESS,
+                        ACCESS_SHADER_RESOURCE,
                         if raw_after == ACCESS_COMMON || raw_after == ACCESS_NO_ACCESS {
                             ACCESS_SHADER_RESOURCE
                         } else {
@@ -3257,7 +3262,7 @@ mod tests {
         assert_eq!(os.buffers[0].access, [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE]);
         assert_eq!(os.textures.len(), 2);
         assert_eq!(os.textures[0].layout, [LAYOUT_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE]);
-        assert_eq!(os.textures[0].access, [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE]);
+        assert_eq!(os.textures[0].access, [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE]);
         assert_eq!(os.textures[1].layout, [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS]);
         assert_eq!(os.textures[1].access, [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS]);
 
