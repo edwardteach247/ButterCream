@@ -718,6 +718,7 @@ pub(crate) fn add(n: N, by: u64) {
 }
 
 #[cold]
+#[inline(never)]
 fn add_local(n: N, by: u64) {
     LOCAL.with(|l| {
         let c = &l.counts[n as usize];

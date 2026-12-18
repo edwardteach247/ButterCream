@@ -3149,8 +3149,10 @@ fn words_for_placed_buffer_srv_aligned(
 
 #[cold]
 #[inline(never)]
-fn words_for_placed_buffer_srv_miss_lanes(lanes: &[u64; 12], h: u64, address: u64) -> [u32; 2] {
-    let words24 = AlignedShapeWords::from_u64s(*lanes);
+unsafe fn words_for_placed_buffer_srv_miss_raw(rp: *const u32, dp: *const u32, h: u64, address: u64) -> [u32; 2] {
+    // SAFETY: caller verified `rp` points to 14 `u32`s (`rp[0] == 1`) and `dp` points to 16 `u32`s (`dp[1] == 1`).
+    let (lanes, _) = unsafe { load_placed_buffer_srv_lanes(rp, dp) };
+    let words24 = AlignedShapeWords::from_u64s(lanes);
     words_for_placed_buffer_srv_miss(&words24, h, address)
 }
 
@@ -4003,6 +4005,56 @@ pub(crate) fn is_live_placed_buffer(handle: u64) -> bool {
     }
 }
 
+/// Like [`is_live_placed_buffer`], caching kind-0 (`VIEWS` table entry) liveness
+/// by `(generation << 32) | i` across one `heap_pass` `slots.retain` pass so
+/// thousands of stale slots sharing view-table entries acquire `VIEWS.read()`
+/// at most once per unique entry.
+pub(crate) fn is_live_placed_buffer_cached(
+    handle: u64,
+    cache: &mut crate::host::FastMap<u64, bool>,
+) -> bool {
+    if handle == 0 {
+        return false;
+    }
+    let [tag, i, generation] = read_record::<3>(handle);
+    if tag != VIEW_TAG {
+        return false;
+    }
+    match generation >> KIND_SHIFT {
+        0 => {
+            let key = (u64::from(generation) << 32) | u64::from(i);
+            if let Some(&live) = cache.get(&key) {
+                return live;
+            }
+            let live = if !bound::placed_active() {
+                let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+                views.list.get(i).is_some_and(|(view, current)| {
+                    current == generation
+                        && matches!(view, View::Placed(_, resource, _) if resource[0] == 1)
+                })
+            } else {
+                matches!(view_at(i, generation), Some(View::Placed(_, resource, _)) if resource[0] == 1)
+            };
+            cache.insert(key, live);
+            live
+        }
+        CONSTANT => false,
+        PLACED => {
+            if is_ring_named(i, generation) {
+                let bits = payload(i, generation) & ((1 << PLACED_ADDRESS_BITS) - 1);
+                matches!(setnames::view(bits), Some(View::Placed(_, resource, _)) if resource[0] == 1)
+            } else {
+                placed_buffer_shape(i, generation).is_some()
+            }
+        }
+        MIP => {
+            let p = payload(i, generation);
+            shape_at((p >> PLACED_ADDRESS_BITS) as usize).is_some_and(|(w, _)| w.0[0] == 1)
+        }
+        _ => false,
+    }
+}
+
 /// The address in the record words `i` and `generation`, if they name a
 /// view of placed memory whole ([`placed_words`]).
 pub(crate) fn placed_address(i: u32, generation: u32) -> Option<u64> {
@@ -4251,7 +4303,7 @@ fn create_placed_srv_buffer_non_dim1(
 /// avoiding 32B `vmovdqu` cache-line splits on 8B-aligned guest stack structs
 /// and mixed-width store-to-load forwarding stalls through `AlignedShapeWords`.
 #[inline(always)]
-unsafe fn load_placed_buffer_srv_lanes(rp: *const u32, dp: *const u32) -> ([u64; 12], u64) {
+pub(super) unsafe fn load_placed_buffer_srv_lanes(rp: *const u32, dp: *const u32) -> ([u64; 12], u64) {
     // SAFETY: caller verified `rp` points to 14 `u32`s (`rp[0] == 1`) and
     // `dp` points to 16 `u32`s (`dp[1] == 1`). Words `dp[12..16]` are unused.
     unsafe {
@@ -4299,29 +4351,34 @@ unsafe fn load_placed_buffer_srv_lanes(rp: *const u32, dp: *const u32) -> ([u64;
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn finish_placed_srv_shader_slot(
+unsafe fn finish_placed_srv_shader_slot(
     heap: &Heap,
     index: u32,
     handle: u64,
     i: u32,
     generation: u32,
-    lanes: &[u64; 12],
+    rp: *const u32,
+    dp: *const u32,
     address: u64,
     carried: [u32; 5],
     precomputed_stride: Option<u32>,
 ) {
     write_words(handle, i, generation, Some(carried));
     if let Some(Some(host)) = heap.host.get() {
-        host.mirror_written_buffer_srv_lanes(
-            index,
-            handle,
-            i,
-            generation,
-            lanes,
-            address,
-            precomputed_stride,
-            stage::is_carried_bytes(&carried),
-        );
+        // SAFETY: caller verified `rp` (`rp[0] == 1`) and `dp` (`dp[1] == 1`) remain live for this call.
+        unsafe {
+            host.mirror_written_buffer_srv_raw(
+                index,
+                handle,
+                i,
+                generation,
+                rp,
+                dp,
+                address,
+                precomputed_stride,
+                stage::is_carried_bytes(&carried),
+            );
+        }
     } else {
         mirror_slot(heap, index, handle, host::By::Write);
     }
@@ -4353,7 +4410,9 @@ pub(crate) extern "system" fn create_placed_srv(
             create_placed_srv_buffer_non_dim1(resource, desc, handle);
             return;
         }
-        // SAFETY: `r0 == 1` and `dp[1] == 1`.
+        // SAFETY: `r0 == 1` and `dp[1] == 1`. Keep `lanes` strictly in SSA registers
+        // (never pass `&lanes` to any `#[inline(never)]` callee) so LLVM avoids
+        // spilling all 96 bytes onto the stack with cache-line-splitting `vmovdqu` loads.
         let (lanes, address) = unsafe { load_placed_buffer_srv_lanes(rp, dp) };
         let h = shape_hash_u64s(false, &lanes);
         let [i, generation] = if address >> PLACED_ADDRESS_BITS == 0
@@ -4366,11 +4425,47 @@ pub(crate) extern "system" fn create_placed_srv(
             }
             placed_words(n, address)
         } else {
-            words_for_placed_buffer_srv_miss_lanes(&lanes, h, address)
+            // SAFETY: `rp` and `dp` remain live and validated (`r0 == 1 && dp[1] == 1`).
+            unsafe { words_for_placed_buffer_srv_miss_raw(rp, dp, h, address) }
         };
-        let (carried, precomputed_stride) = stage::carry_placed_buffer_srv_lanes(&lanes, address, i, generation);
+        let width = lanes[2];
+        let format = lanes[7] as u32;
+        let first_element = lanes[9];
+        let num_elements = lanes[10] as u32;
+        let stride = (lanes[10] >> 32) as u32;
+        let flags = (lanes[11] as u32) as i32;
+        // SAFETY: `rp` and `dp` remain live and validated (`r0 == 1 && dp[1] == 1`).
+        let (carried, precomputed_stride) = unsafe {
+            stage::carry_placed_buffer_srv_raw(
+                rp,
+                dp,
+                width,
+                format,
+                first_element,
+                num_elements,
+                stride,
+                flags,
+                address,
+                i,
+                generation,
+            )
+        };
         if let Some((heap, index)) = shader_slot(handle) {
-            finish_placed_srv_shader_slot(heap, index, handle, i, generation, &lanes, address, carried, precomputed_stride);
+            // SAFETY: `rp` and `dp` remain live and validated (`r0 == 1 && dp[1] == 1`).
+            unsafe {
+                finish_placed_srv_shader_slot(
+                    heap,
+                    index,
+                    handle,
+                    i,
+                    generation,
+                    rp,
+                    dp,
+                    address,
+                    carried,
+                    precomputed_stride,
+                );
+            }
         } else {
             write_words_unstriped(handle, i, generation, Some(carried));
         }
@@ -5311,5 +5406,29 @@ mod null_view_tests {
             parse_raw_record(&staged_raw),
             ParsedRecord::Staged(Record { i: 42, generation: 1, carried: [7, 8, 9, 10, 11] })
         ));
+    }
+
+    #[test]
+    fn is_live_placed_buffer_cached_matches_uncached_and_caches_kind0() {
+        let mut cache = crate::host::FastMap::default();
+        assert!(!is_live_placed_buffer_cached(0, &mut cache));
+        assert!(cache.is_empty());
+
+        let mut rec = [VIEW_TAG, 0xDEAD, 1u32, 0, 0, 0, 0, 0];
+        let handle = rec.as_ptr() as u64;
+        assert_eq!(is_live_placed_buffer(handle), is_live_placed_buffer_cached(handle, &mut cache));
+        assert_eq!(cache.len(), 1);
+        // Repeat lookup hits cache cleanly without inserting another entry.
+        let key = (1u64 << 32) | 0xDEADu64;
+        assert_eq!(cache.get(&key), Some(&false));
+        assert!(!is_live_placed_buffer_cached(handle, &mut cache));
+        assert_eq!(cache.len(), 1);
+
+        // Constant inline record does not insert into kind-0 cache.
+        let [ci, cg] = constant_words(0x1_2345_6700, 512).unwrap();
+        rec[1] = ci;
+        rec[2] = cg;
+        assert!(!is_live_placed_buffer_cached(rec.as_ptr() as u64, &mut cache));
+        assert_eq!(cache.len(), 1);
     }
 }

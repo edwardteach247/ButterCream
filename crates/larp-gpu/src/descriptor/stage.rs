@@ -3652,21 +3652,13 @@ impl Taken {
     }
 
     /// Prefetches the underlying `Shadow` or `HostTexture` CL0 pointer carried by
-    /// `KeptFast` so `draw::readable_staged` overlaps its L3/DRAM fetch with
-    /// `Seen` checks and call setup.
+    /// `KeptFast` (or CL1 `Kept::texture` for non-fast placed/aliased textures) so
+    /// `draw::readable_staged` overlaps its L3/DRAM fetch with `Seen` checks and call setup.
     #[cfg(not(feature = "diagnostics"))]
     #[inline(always)]
     pub(crate) fn prefetch_target(&self) {
-        #[cfg(target_arch = "x86_64")]
         if let Shows::Kept(k) = self.shows {
-            let k = live_ref(k);
-            let ptr: *const u8 = match &k.fast {
-                KeptFast::Buffer { shadow, .. } => Arc::as_ptr(shadow).cast(),
-                KeptFast::ShaderTexture { copy, .. } => Arc::as_ptr(copy).cast(),
-                KeptFast::None => return,
-            };
-            // SAFETY: `prefetcht0` is an architectural hint that never faults.
-            unsafe { core::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), core::arch::x86_64::_MM_HINT_T0) };
+            prefetch_kept_target(live_ref(k));
         }
     }
 
@@ -4183,6 +4175,36 @@ pub(crate) fn finish_take_ctx(r: &Record, live: &Live, ctx: &StageLookupCtx, hin
     finish_take_ctx_ref(r, live, ctx, hint)
 }
 
+/// Prefetches the target `Shadow` / `HostTexture` CL0 pointed to by `k.fast`,
+/// or `Kept` CL1 (`Kept::texture` at offset 64) for non-fast placed/aliased textures.
+#[cfg(not(feature = "diagnostics"))]
+#[inline(always)]
+fn prefetch_kept_target(k: &Kept) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = match &k.fast {
+            KeptFast::Buffer { shadow, .. } => Arc::as_ptr(shadow).cast(),
+            KeptFast::ShaderTexture { copy, .. } => Arc::as_ptr(copy).cast(),
+            KeptFast::None => {
+                if k.has_texture {
+                    // SAFETY: `Kept` is >= 128 bytes; `prefetcht0` is a non-faulting hint.
+                    unsafe {
+                        core::arch::x86_64::_mm_prefetch(
+                            std::ptr::from_ref(k).cast::<i8>().add(64),
+                            core::arch::x86_64::_MM_HINT_T0,
+                        );
+                    }
+                }
+                return;
+            }
+        };
+        // SAFETY: `prefetcht0` is an architectural hint that never faults.
+        unsafe { core::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), core::arch::x86_64::_MM_HINT_T0) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = k;
+}
+
 /// By-reference entry point of [`finish_take_ctx`] so callers holding `&StageLookupCtx`
 /// and `&QuickHint` avoid copying 64B/32B structs on the fast path, and
 /// merges `TableEntry` / `PlacedEntry` into one shared path without a 4-way jump table.
@@ -4217,6 +4239,11 @@ pub(crate) fn finish_take_ctx_ref(r: &Record, live: &Live, ctx: &StageLookupCtx,
                     (k.key >> 32) as u32 == expected_gen
                 };
             if matches {
+                // Issue the `Shadow` / `HostTexture` / `Kept::texture` prefetch BEFORE
+                // `touch`, `MOVED_*`, and the 144 KiB `put_kept_synced` probe so its
+                // L3/DRAM fetch overlaps across ~50 instructions before `readable_staged`.
+                #[cfg(not(feature = "diagnostics"))]
+                prefetch_kept_target(k);
                 let flags = (key >> 32) as u32 & KEY_FLAGS_MASK;
                 touch(&entry.used, ctx.frame_now.get());
                 let domain_clean = if is_placed {
@@ -5030,40 +5057,47 @@ pub(crate) fn carry_placed_buffer_srv(
     }
 }
 
-/// Like [`carry_placed_buffer_srv`], reading descriptor fields directly from
-/// 12 `u64` lanes (`create_placed_srv` fast path) without constructing `[u32; 24]`.
+/// Like [`carry_placed_buffer_srv`], accepting scalar descriptor fields directly
+/// from registers on the `create_placed_srv` fast path so `lanes` never spills
+/// to the stack; only the cold non-fed fallback re-reads `(rp, dp)`.
 #[inline(always)]
-pub(super) fn carry_placed_buffer_srv_lanes(
-    lanes: &[u64; 12],
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn carry_placed_buffer_srv_raw(
+    rp: *const u32,
+    dp: *const u32,
+    width: u64,
+    format: u32,
+    first_element: u64,
+    num_elements: u32,
+    stride: u32,
+    flags: i32,
     address: u64,
     i: u32,
     generation: u32,
 ) -> ([u32; 5], Option<u32>) {
     match carry_placed_buffer_srv_classify(i, generation, || {
-        let width = lanes[2];
-        let format = lanes[7] as u32;
-        let first_element = lanes[9];
-        let num_elements = lanes[10] as u32;
-        let stride = (lanes[10] >> 32) as u32;
-        let flags = (lanes[11] as u32) as i32;
         super::host::fed_bytes_with_stride_inner(format, stride, flags, first_element, num_elements, address, width)
     }) {
         Ok(res) => res,
-        Err((kind, way)) => carry_placed_buffer_srv_non_fed_lanes(lanes, address, i, generation, kind, way),
+        // SAFETY: caller verified `rp` (`rp[0] == 1`) and `dp` (`dp[1] == 1`) remain valid.
+        Err((kind, way)) => unsafe { carry_placed_buffer_srv_non_fed_raw(rp, dp, address, i, generation, kind, way) },
     }
 }
 
 #[cold]
 #[inline(never)]
-fn carry_placed_buffer_srv_non_fed_lanes(
-    lanes: &[u64; 12],
+unsafe fn carry_placed_buffer_srv_non_fed_raw(
+    rp: *const u32,
+    dp: *const u32,
     address: u64,
     i: u32,
     generation: u32,
     kind: u32,
     way: Way,
 ) -> ([u32; 5], Option<u32>) {
-    let words24 = super::lanes_to_words24(lanes);
+    // SAFETY: caller verified `rp` (`rp[0] == 1`) and `dp` (`dp[1] == 1`) remain valid.
+    let (lanes, _) = unsafe { super::load_placed_buffer_srv_lanes(rp, dp) };
+    let words24 = super::lanes_to_words24(&lanes);
     carry_placed_buffer_srv_non_fed(&words24, address, i, generation, kind, way)
 }
 
