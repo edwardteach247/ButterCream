@@ -1050,9 +1050,128 @@ pub(super) fn effect(f: &Func) -> Effect {
 const RAW_RUN_LIMIT: u64 = 0x7FFF_FFB0;
 
 impl Module {
+    /// Whether an `f32` value `x` being narrowed via `fptrunc` to `half` still needs the
+    /// 10-instruction NaN-payload preservation sequence (`02-larpcity` `0a7a86bd`, W11D-7f).
+    ///
+    /// Returns `false` (skipping both the 10-op sequence and the `fcmp uno` that would
+    /// otherwise poison [`Self::strict_fp_insts`]) whenever `x` is provably finite (`bounded`),
+    /// `nan_guard`-sanitized, or produced by float arithmetic / filtering / `dot*` / cycle-safe
+    /// loop accumulators (which never carry an arbitrary loaded NaN payload). Returns `true`
+    /// for raw memory/cbuffer/input loads so bit-packed RAGE NaN payloads remain exact.
+    pub(crate) fn f32_needs_f16_nan_payload_guard(&self, x: V) -> bool {
+        let mut visiting = Vec::new();
+        let mut steps = PACKED_HALF_STEPS;
+        !self.f32_no_nan_payload_within(x, &mut visiting, &mut steps)
+    }
+
+    fn f32_no_nan_payload_within(&self, x: V, visiting: &mut Vec<u32>, steps: &mut u32) -> bool {
+        let Some(left) = steps.checked_sub(1) else {
+            return false;
+        };
+        *steps = left;
+        let V::Inst(i) = x else {
+            return self.float_k(x).is_some_and(|k| !k.is_nan());
+        };
+        if visiting.contains(&i) {
+            return true;
+        }
+        // Provably finite floats can never be NaN, so `fcmp uno f, f` is statically false.
+        if self.bounded(x, 8).is_some() {
+            return true;
+        }
+        let is_sign_mask = |v: V| matches!(self.int_k(v), Some((_, 0x7FFF_FFFF | 0x8000_0000)));
+        match &self.insts[i as usize].op {
+            Op::Cast(Cast::Bitcast, y) => self.f32_no_nan_payload_within(*y, visiting, steps),
+            Op::Cast(op, _) => {
+                matches!(op, Cast::FpExt | Cast::FpTrunc | Cast::SiToFp | Cast::UiToFp)
+            }
+            Op::Bin(Bin::And | Bin::Or | Bin::Xor, a, b) => {
+                if is_sign_mask(*b) {
+                    self.f32_no_nan_payload_within(*a, visiting, steps)
+                } else if is_sign_mask(*a) {
+                    self.f32_no_nan_payload_within(*b, visiting, steps)
+                } else {
+                    false
+                }
+            }
+            Op::Bin(Bin::Sub, a, b)
+                if matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float)
+                    && self.float_k(*a).is_some_and(|k| k.to_bits() == 0x8000_0000) =>
+            {
+                self.f32_no_nan_payload_within(*b, visiting, steps)
+            }
+            Op::Bin(..) => {
+                matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float)
+            }
+            Op::Select(cond, a, b) => {
+                // `Select(UNO(y, y), safe, y)` or `Select(ORD(y, y), y, safe)` (`nan_guard`):
+                // when `y` is NaN, the safe arm is chosen, so `y` cannot pass a NaN payload out.
+                if let V::Inst(ci) = *cond {
+                    match self.insts[ci as usize].op {
+                        Op::Cmp(pred::UNO, y, z) if y == z && *b == y => {
+                            return self.f32_no_nan_payload_within(*a, visiting, steps);
+                        }
+                        Op::Cmp(pred::ORD, y, z) if y == z && *a == y => {
+                            return self.f32_no_nan_payload_within(*b, visiting, steps);
+                        }
+                        _ => {}
+                    }
+                }
+                self.f32_no_nan_payload_within(*a, visiting, steps)
+                    && self.f32_no_nan_payload_within(*b, visiting, steps)
+            }
+            Op::Phi(incoming) => {
+                if incoming.is_empty() {
+                    return false;
+                }
+                visiting.push(i);
+                let has_non_cycle = incoming
+                    .iter()
+                    .any(|&(y, _)| !matches!(y, V::Inst(yi) if visiting.contains(&yi)));
+                let ok = has_non_cycle
+                    && incoming
+                        .iter()
+                        .all(|&(y, _)| self.f32_no_nan_payload_within(y, visiting, steps));
+                visiting.pop();
+                ok
+            }
+            Op::Extract(y, _) => self.f32_no_nan_payload_within(*y, visiting, steps),
+            Op::Call(f, args) => self.funcs[*f as usize]
+                .name
+                .strip_prefix("dx.op.")
+                .is_some_and(|name| {
+                    if name.starts_with("unary.f32")
+                        && args.first().and_then(|&op| self.int_value(op)) == Some(6)
+                    {
+                        return args
+                            .get(1)
+                            .is_some_and(|&y| self.f32_no_nan_payload_within(y, visiting, steps));
+                    }
+                    [
+                        "unary.f32",
+                        "binary.f32",
+                        "tertiary.f32",
+                        "legacyF16ToF32",
+                        "sample",
+                        "dot2",
+                        "dot3",
+                        "dot4",
+                    ]
+                    .iter()
+                    .any(|op| name.starts_with(op))
+                }),
+            _ => false,
+        }
+    }
+
     /// Re-wraps or folds native `half` `Add`/`Sub`/`Mul` and `tertiary.f16` FMad
     /// instructions when folding/constant-propagation turns an operand into `±0.0h`
     /// after lowering (`02-larpcity` `0a7a86bd`, W11D-7f).
+    ///
+    /// Skips exact IEEE identities (`x + -0.0h`, `x - +0.0h`) and LLVM canonical `fneg`
+    /// (`-0.0h - x`, emitted for every negated half source in `half_hsrc`/`packed_hsrc`),
+    /// lowers `FMad(a, b, -0.0h)` to 1-op `half` `Mul`, and respects `NSZ` (`0x08`) outside
+    /// [`Self::strict_fp_insts`] on signed-zero-only guards while always preserving `0 * Inf = NaN`.
     fn guard_folded_half_zeros(&mut self) -> bool {
         if !self.types.iter().any(|t| matches!(t, TypeDef::Half)) {
             return false;
@@ -1236,6 +1355,14 @@ impl Module {
             }
         }
 
+        let nsz = self.fast_math_flags & 0x08 != 0;
+        let strict_fp = nsz.then(|| self.strict_fp_insts());
+        let allow_nsz = |id: u32| {
+            nsz && !strict_fp
+                .as_ref()
+                .is_some_and(|s| s.get(id as usize).copied().unwrap_or(true))
+        };
+
         let mut repl: FxHashMap<u32, V> = FxHashMap::default();
         for b in 0..self.blocks.len() {
             let body = std::mem::take(&mut self.blocks[b].body);
@@ -1271,6 +1398,13 @@ impl Module {
                             } else {
                                 continue;
                             }
+                        } else if zero_bits == 0x8000 || allow_nsz(id) {
+                            // `zero_bits == 0x8000` covers exact IEEE identities (`x + -0.0h`,
+                            // `-0.0h + x`, `x - +0.0h`) and LLVM canonical `fneg` (`-0.0h - x`):
+                            // even if folded by a driver, signed zero is preserved bit-for-bit.
+                            // For `zero_bits == 0x0000`, `NSZ` outside `strict_fp_insts` makes
+                            // signed zero insignificant.
+                            continue;
                         } else {
                             let g = self.emit_half_zero_sum_guard(
                                 b,
@@ -1309,7 +1443,10 @@ impl Module {
                             } else {
                                 self.emit_half_mul_guard(b, zero_bits, other)
                             };
-                            if let Some(cz) = zc {
+                            if let Some(cz) = zc
+                                && cz == 0x0000
+                                && !allow_nsz(id)
+                            {
                                 let raw = self.bin(b, Bin::Add, prod, c);
                                 let g = self.emit_half_zero_sum_guard(b, cz, prod, 0x8000, raw);
                                 if let V::Inst(gid) = g {
@@ -1321,23 +1458,26 @@ impl Module {
                             }
                         } else {
                             let cz = zc.expect("Fma candidate has a zero operand");
-                            let f32t = self.float();
-                            let f16t = self.half();
-                            let widen = |m: &mut Self, v: V| -> V {
-                                if let Some(k) = const_half(m, v)
-                                    && (k & 0x7FFF) <= 0x7C00
-                                {
-                                    m.f32(f16_to_f32(k).to_bits())
-                                } else {
-                                    m.cast(b, Cast::FpExt, v, f32t)
-                                }
-                            };
-                            let (fa, fb) = (widen(self, a), widen(self, fb_in));
-                            let prod32 = self.bin(b, Bin::Mul, fa, fb);
-                            let h = self.cast(b, Cast::FpTrunc, prod32, f16t);
-                            if cz == 0x8000 {
-                                h
+                            if cz == 0x8000 || allow_nsz(id) {
+                                // `fma(a, b, -0.0h)` is bit-for-bit identical to `half Mul(a, b)`
+                                // in IEEE-754 RNE (and `fma(a, b, +0.0h)` differs only on signed
+                                // zero, which `NSZ` outside `strict_fp_insts` allows).
+                                self.bin(b, Bin::Mul, a, fb_in)
                             } else {
+                                let f32t = self.float();
+                                let f16t = self.half();
+                                let widen = |m: &mut Self, v: V| -> V {
+                                    if let Some(k) = const_half(m, v)
+                                        && (k & 0x7FFF) <= 0x7C00
+                                    {
+                                        m.f32(f16_to_f32(k).to_bits())
+                                    } else {
+                                        m.cast(b, Cast::FpExt, v, f32t)
+                                    }
+                                };
+                                let (fa, fb) = (widen(self, a), widen(self, fb_in));
+                                let prod32 = self.bin(b, Bin::Mul, fa, fb);
+                                let h = self.cast(b, Cast::FpTrunc, prod32, f16t);
                                 let i32t = self.int(32);
                                 let bits = self.cast(b, Cast::Bitcast, prod32, i32t);
                                 let neg0 = self.i32(0x8000_0000);
@@ -7212,6 +7352,14 @@ impl Module {
                         _ => {}
                     }
                 }
+                // Provably finite floats can never be NaN, so `UNO`/`ORD` folds statically
+                // (eliminating late-exposed dead NaN guards before `strict_fp_insts`).
+                if matches!(p, pred::UNO | pred::ORD)
+                    && self.bounded(a, 8).is_some()
+                    && (a == b || self.bounded(b, 8).is_some())
+                {
+                    return Some(self.bool(p == pred::ORD));
+                }
                 // Strict D3D-ULP value-range fold (`17-revive` `6583831`): a value
                 // provably finite and bounded away from zero can never equal `±0.0`.
                 if let Some(x) = self.zero_tested(a, b)
@@ -9973,7 +10121,12 @@ impl Module {
                     let total_dwords = (cur_end - run_start) / 4;
                     let can_merge = if run.len() < 2 {
                         false
-                    } else if run[0].clamped_2gb || run[0].shift.is_some() {
+                    } else if run[0].clamped_2gb {
+                        // Only a peeled 2 GiB clamp (`UMin(addr, 0x7FFF_FFC0)`) can saturate and
+                        // diverge between scalar and vector loads (matching `d2.rs` `if first.clamped`).
+                        // Unclamped shifted loads (`LARP_BUFFER_BOUND_CLAMP=0` on native Windows) peel
+                        // only `UMax(off, off + shift)`, where `shift < 2 GiB` ensures any `u32` wrap
+                        // is >2 GiB OOB on both scalar and vector D3D12 `ByteAddressBuffer` loads.
                         let span = 4 * (total_dwords - 1);
                         let shift_max = match run[0].shift {
                             None => Some(0u64),
@@ -18781,6 +18934,69 @@ mod tests {
         assert!(count > 0, "no .cdxil files found in {dir}");
         println!("Validated {count} real GTA 6 shaders with dxil.dll!");
     }
+
+    #[test]
+    fn coalesce_raw_loads_merges_unclamped_shifted_and_refuses_unbounded_clamped() {
+        let run_case = |clamped_2gb: bool| -> usize {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let table = s.root_srv_handle(SLOT_TABLES);
+            let shifts = s.root_srv_handle(SLOT_SHIFTS);
+            let zero = s.m.i32(0);
+            let four = s.m.i32(4);
+            let top = s.m.i32(31);
+            let word_ld = raw(&mut s, b, table, zero, true);
+            let word_f = s.m.extract(b, word_ld, 0);
+            let word = s.m.cast(b, Cast::Bitcast, word_f, s.t.i32);
+            let word_hi = s.m.bin(b, Bin::LShr, word, top);
+            let in_heap = s.m.cmp(b, pred::NE, word_hi, zero);
+            let heap_off = s.m.bin(b, Bin::Shl, word, four);
+            let sh_ld = raw(&mut s, b, shifts, zero, true);
+            let sh_f = s.m.extract(b, sh_ld, 0);
+            let sh_val = s.m.cast(b, Cast::Bitcast, sh_f, s.t.i32);
+            let shift = s.m.select(b, in_heap, heap_off, sh_val);
+            let handle = s.heap_handle(b, word, false, false, (11, 0));
+            // Unbounded dynamic base (as in `CS_Gather_Classified_2` light index * stride).
+            let ptr = s.m.global("dyn_idx", s.t.i32, 3);
+            let dyn_base = s.m.load(b, ptr);
+            let limit = s.m.i32(0x7fff_ffc0);
+            let out = s.m.global("out_f", s.t.f32, 3);
+            let mut vals = Vec::new();
+            for k in [0u32, 4, 8, 12] {
+                let off = if k == 0 {
+                    dyn_base
+                } else {
+                    let dk = s.m.i32(k);
+                    s.m.bin(b, Bin::Add, dyn_base, dk)
+                };
+                let biased = s.m.bin(b, Bin::Add, off, shift);
+                let mut addr = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 39, &[off, biased]);
+                if clamped_2gb {
+                    addr = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[addr, limit]);
+                }
+                let ld = raw(&mut s, b, handle, addr, true);
+                vals.push(s.m.extract(b, ld, 0));
+            }
+            for ex in vals {
+                s.m.store(b, out, ex);
+            }
+            s.m.terminate(b, Term::Ret);
+            s.m.coalesce_raw_loads();
+            calls(&s.m, b, "dx.op.rawBufferLoad.f32").len()
+        };
+        // 2 setup loads (`table`, `shifts`) + 1 coalesced `Load4` = 3 when unclamped (Windows).
+        assert_eq!(
+            run_case(false),
+            3,
+            "unclamped shifted dynamic raw SRV loads must coalesce into one Load4"
+        );
+        // 2 setup loads + 4 unmerged scalar loads = 6 when 2 GiB clamp is peeled and unbounded.
+        assert_eq!(
+            run_case(true),
+            6,
+            "clamped unbounded shifted raw SRV loads must stay unmerged to prevent saturation"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -22666,5 +22882,163 @@ mod pr3145_tests {
         assert_eq!(count_handles(&m, entry), 0);
         assert_eq!(count_handles(&m, left), 2);
         assert_eq!(count_handles(&m, right), 2);
+    }
+
+    #[test]
+    fn guard_folded_half_zeros_skips_fneg_identities_and_simplifies_fma_neg_zero() {
+        let build = |fast_math_flags: u64, strict_c: bool| -> (Module, usize, usize, usize, usize, usize) {
+            let mut m = Module::default();
+            m.fast_math_flags = fast_math_flags;
+            let b = m.new_block();
+            let f16t = m.half();
+            let i32t = m.int(32);
+            let ptr = m.global("h", f16t, 3);
+            let out = m.global("out", f16t, 3);
+            let x = m.load(b, ptr);
+            let y = m.load(b, ptr);
+            let neg0 = m.f16(0x8000);
+            let pos0 = m.f16(0x0000);
+            // 1) Canonical fneg `Sub(-0.0h, x)`, exact identities `Add(x, -0.0h)` and `Sub(x, +0.0h)`.
+            let fneg_x = m.bin(b, Bin::Sub, neg0, x);
+            let add_neg0 = m.bin(b, Bin::Add, x, neg0);
+            let sub_pos0 = m.bin(b, Bin::Sub, x, pos0);
+            // 2) Signed-zero-sensitive `Add(x, +0.0h)` and `Sub(+0.0h, x)`.
+            let add_pos0 = m.bin(b, Bin::Add, x, pos0);
+            let sub_from_pos0 = m.bin(b, Bin::Sub, pos0, x);
+            // 3) `FMad(x, y, -0.0h)` and `FMad(x, y, +0.0h)`.
+            let fma_ty = m.func_ty(f16t, vec![i32t, f16t, f16t, f16t]);
+            let fma_f = m.function("dx.op.tertiary.f16", fma_ty, Some(Attr::ReadNone), false);
+            let k46 = m.i32(46);
+            let fma_neg0 = m.call(b, fma_f, vec![k46, x, y, neg0]);
+            let fma_pos0 = m.call(b, fma_f, vec![k46, x, y, pos0]);
+            // 4) `Mul(+0.0h, x)` must ALWAYS stay guarded for `0 * Inf = NaN`.
+            let mul_zero = m.bin(b, Bin::Mul, pos0, x);
+            if strict_c {
+                m.keep_strict(add_pos0);
+                m.keep_strict(sub_from_pos0);
+                m.keep_strict(fma_pos0);
+            }
+            for v in [fneg_x, add_neg0, sub_pos0, add_pos0, sub_from_pos0, fma_neg0, fma_pos0, mul_zero] {
+                m.store(b, out, v);
+            }
+            m.terminate(b, Term::Ret);
+            let before = m.blocks[b].body.len();
+            m.guard_folded_half_zeros();
+            let selects = m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&id| matches!(m.insts[id as usize].op, Op::Select(..)))
+                .count();
+            let fpexts = m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&id| matches!(m.insts[id as usize].op, Op::Cast(Cast::FpExt, _)))
+                .count();
+            let half_muls = m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&id| {
+                    matches!(m.insts[id as usize].op, Op::Bin(Bin::Mul, a, bb) if a == x && bb == y)
+                })
+                .count();
+            let after = m.blocks[b].body.len();
+            (m, before, after, selects, fpexts, half_muls)
+        };
+
+        // Strict signed-zero mode (`fast_math_flags == 0`):
+        // - `fneg_x`, `add_neg0`, `sub_pos0` add 0 selects.
+        // - `add_pos0` & `sub_from_pos0` add 1 select each (2 total).
+        // - `fma_neg0` lowers directly to 1-op `Bin::Mul(x, y)` (0 fpext).
+        // - `fma_pos0` keeps f32 widen + 1 select (2 fpexts, 1 select).
+        // - `mul_zero` emits 2 selects (`emit_half_mul_guard`).
+        let (_, _, _, selects_strict, fpexts_strict, muls_strict) = build(0, false);
+        assert_eq!(selects_strict, 5, "strict: 2 zero-sum + 1 fma(+0) + 2 mul-zero selects");
+        assert_eq!(fpexts_strict, 2, "strict: only fma(+0) widens to f32, not fma(-0)");
+        assert_eq!(muls_strict, 1, "strict: fma(-0) lowers directly to 1-op half Mul");
+
+        // NSZ (`0x08`) on non-strict instructions:
+        // - Only `mul_zero` remains guarded (2 selects); both `fma(-0)` and `fma(+0)` lower to 1-op half Mul.
+        let (_, _, _, selects_nsz, fpexts_nsz, muls_nsz) = build(0x18, false);
+        assert_eq!(selects_nsz, 2, "NSZ: only 0*Inf=NaN mul guard keeps selects");
+        assert_eq!(fpexts_nsz, 0, "NSZ: neither fma(-0) nor fma(+0) widens to f32");
+        assert_eq!(muls_nsz, 2, "NSZ: both fma(-0) and fma(+0) lower to 1-op half Mul");
+
+        // NSZ with `strict_fp_insts()` explicitly marking signed-zero ops preserves all strict guards.
+        let (_, _, _, selects_pin, fpexts_pin, _) = build(0x18, true);
+        assert_eq!(selects_pin, selects_strict, "strict_fp_insts overrides NSZ");
+        assert_eq!(fpexts_pin, fpexts_strict, "strict_fp_insts preserves fma(+0) widen");
+    }
+
+    #[test]
+    fn f32_needs_f16_nan_payload_guard_skips_computed_loop_phi_dot_and_bounded() {
+        let mut m = Module::default();
+        let entry = m.new_block();
+        let lp = m.new_block();
+        let exit = m.new_block();
+        let f32t = m.float();
+        let i32t = m.int(32);
+        let i1t = m.int(1);
+        let ptr = m.global("in_f", f32t, 3);
+        let cond_ptr = m.global("c", i1t, 3);
+        let loaded = m.load(entry, ptr);
+        let cond = m.load(entry, cond_ptr);
+        // 1) Raw loaded f32 -> MUST keep NaN payload guard.
+        assert!(m.f32_needs_f16_nan_payload_guard(loaded));
+        // 2) Negated/abs loaded f32 -> MUST still keep NaN payload guard.
+        let neg0 = m.f32(0x8000_0000);
+        let neg_loaded = m.bin(entry, Bin::Sub, neg0, loaded);
+        assert!(m.f32_needs_f16_nan_payload_guard(neg_loaded));
+        // 3) `dx.op.dot3` -> float arithmetic, no guard needed.
+        let dot_ty = m.func_ty(f32t, vec![i32t, f32t, f32t, f32t, f32t, f32t, f32t]);
+        let dot_f = m.function("dx.op.dot3.f32", dot_ty, Some(Attr::ReadNone), false);
+        let k55 = m.i32(55);
+        let dotted = m.call(entry, dot_f, vec![k55, loaded, loaded, loaded, loaded, loaded, loaded]);
+        assert!(!m.f32_needs_f16_nan_payload_guard(dotted));
+        // 4) Commutative sign mask on computed float -> no guard needed.
+        let dot_i = m.cast(entry, Cast::Bitcast, dotted, i32t);
+        let sign_bit = m.i32(0x8000_0000);
+        let flipped = m.bin(entry, Bin::Xor, sign_bit, dot_i);
+        let flipped_f = m.cast(entry, Cast::Bitcast, flipped, f32t);
+        assert!(!m.f32_needs_f16_nan_payload_guard(flipped_f));
+        // 5) `nan_guard` (`Select(UNO(loaded, loaded), 0.0, loaded)`) -> cannot be NaN, no guard needed.
+        let zero = m.f32(0.0f32.to_bits());
+        let is_nan = m.cmp(entry, pred::UNO, loaded, loaded);
+        let guarded = m.select(entry, is_nan, zero, loaded);
+        assert!(!m.f32_needs_f16_nan_payload_guard(guarded));
+        // 6) `saturate(loaded)` -> bounded finite, no guard needed (and `UNO` folds to `false`).
+        let un_ty = m.func_ty(f32t, vec![i32t, f32t]);
+        let un_f = m.function("dx.op.unary.f32", un_ty, Some(Attr::ReadNone), false);
+        let k7 = m.i32(7);
+        let sat = m.call(entry, un_f, vec![k7, loaded]);
+        assert!(!m.f32_needs_f16_nan_payload_guard(sat));
+        let sat_uno = m.cmp(entry, pred::UNO, sat, sat);
+        let sat_ord = m.cmp(entry, pred::ORD, sat, sat);
+        let out_b = m.global("out_b", i1t, 3);
+        m.store(entry, out_b, sat_uno);
+        m.store(entry, out_b, sat_ord);
+        m.terminate(entry, Term::Br(lp));
+        // 7) Cycle-safe loop phi selecting between itself and computed `dotted`:
+        // `is_computed` fails on cycles, while `f32_needs_f16_nan_payload_guard` proves it safe.
+        let phi_acc = m.phi(lp, f32t);
+        let next_acc = m.select(lp, cond, phi_acc, dotted);
+        m.set_phi(phi_acc, vec![(zero, entry), (next_acc, lp)]);
+        m.terminate(lp, Term::CondBr(cond, lp, exit));
+        m.terminate(exit, Term::Ret);
+        assert!(!m.is_computed(phi_acc), "baseline is_computed hits step limit on loop phi");
+        assert!(!m.f32_needs_f16_nan_payload_guard(phi_acc), "cycle-safe check proves loop phi safe");
+
+        // Verify `UNO`/`ORD` on bounded `sat` fold to `false`/`true`.
+        m.optimise(FOLD | DEAD);
+        let stores: Vec<V> = m.blocks[entry]
+            .body
+            .iter()
+            .filter_map(|&id| match m.insts[id as usize].op {
+                Op::Store(_, v) => Some(v),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stores.len(), 2);
+        assert_eq!(m.int_k(stores[0]), Some((1, 0)), "UNO on bounded saturate folds to false");
+        assert_eq!(m.int_k(stores[1]), Some((1, 1)), "ORD on bounded saturate folds to true");
     }
 }
