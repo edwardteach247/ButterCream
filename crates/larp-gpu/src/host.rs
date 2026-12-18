@@ -308,6 +308,10 @@ struct ScopedSendTracker {
     /// Per-kind `COMPUTE` fence value of the latest `COMPUTE` flight that may
     /// read or transition resources written by a `GRAPHICS` send of that kind.
     compute_reader_fence: [std::sync::atomic::AtomicU64; SEND_KIND_COUNT],
+    /// Per-kind frame number of the latest `COMPUTE` flight that consumed that
+    /// `SEND_*` kind (0 = never), used to narrow `pre_marked` and `sends_signal`
+    /// splits on `GRAPHICS` to kinds async compute actually consumes.
+    compute_reader_frame: [std::sync::atomic::AtomicU64; SEND_KIND_COUNT],
     /// Highest `COMPUTE` fence whose flight ever bound/clobbered a view heap
     /// (can access bindless textures via `ResourceDescriptorHeap` / tables).
     compute_bindless_fence: std::sync::atomic::AtomicU64,
@@ -323,6 +327,7 @@ impl ScopedSendTracker {
             gfx_send_fence: [const { std::sync::atomic::AtomicU64::new(0) }; SEND_KIND_COUNT],
             gfx_send_gen: [const { std::sync::atomic::AtomicU64::new(0) }; SEND_KIND_COUNT],
             compute_reader_fence: [const { std::sync::atomic::AtomicU64::new(0) }; SEND_KIND_COUNT],
+            compute_reader_frame: [const { std::sync::atomic::AtomicU64::new(0) }; SEND_KIND_COUNT],
             compute_bindless_fence: std::sync::atomic::AtomicU64::new(0),
             compute_unknown_fence: std::sync::atomic::AtomicU64::new(0),
         }
@@ -375,6 +380,7 @@ impl ScopedSendTracker {
         &self,
         reader_mask: u8,
         fence: u64,
+        frame: u64,
         uses_view_heap: bool,
         unknown_touch: bool,
         scoped: bool,
@@ -383,9 +389,11 @@ impl ScopedSendTracker {
             return;
         }
         let mask = if !scoped || unknown_touch { SEND_MASK_ALL } else { reader_mask };
+        let stamp = frame.max(1);
         for k in 0..SEND_KIND_COUNT {
             if (mask & (1u8 << k)) != 0 {
                 self.compute_reader_fence[k].fetch_max(fence, Ordering::Release);
+                self.compute_reader_frame[k].fetch_max(stamp, Ordering::Release);
             }
         }
         if !scoped || unknown_touch || uses_view_heap {
@@ -394,6 +402,20 @@ impl ScopedSendTracker {
         if unknown_touch {
             self.compute_unknown_fence.fetch_max(fence, Ordering::Release);
         }
+    }
+
+    /// Bitmask of `SEND_*` kinds consumed by async `COMPUTE` within `window` frames
+    /// of `frame`. When `!scoped`, any recently active compute reader fails closed
+    /// to `SEND_MASK_ALL`.
+    fn active_compute_reader_mask(&self, frame: u64, window: u64, scoped: bool) -> u8 {
+        let mut active = 0u8;
+        for k in 0..SEND_KIND_COUNT {
+            let f = self.compute_reader_frame[k].load(Ordering::Acquire);
+            if f != 0 && frame.saturating_sub(f) <= window {
+                active |= 1u8 << k;
+            }
+        }
+        if !scoped && active != 0 { SEND_MASK_ALL } else { active }
     }
 
     fn required_compute_fence(&self, kind: usize, scoped: bool) -> (u64, bool) {
@@ -7788,9 +7810,13 @@ impl<'a> PreBatch<'a> {
         }
     }
 
+    /// Splices a pre-recorded `PreparedMipsBatch` DIRECT list ahead of `self.open`
+    /// without prematurely closing `self.open`: `placedrt` and `object_send` only
+    /// touch `HostTexture`s (disjoint from `texevents::Hosted` mip textures), while
+    /// `texture_drain`, `owned_readback`, and any merged slot-0 prelude run inside
+    /// `self.open` and therefore still execute strictly after `small`.
     fn push_closed_for(&mut self, small: Small, kind: usize) {
         self.sends_mask |= ScopedSendTracker::effective_mask(kind, scoped_sends_on());
-        self.flush_open();
         self.trace.last_step = "mips_prepared_splice";
         self.trace.mips_prepared_spliced = self.trace.mips_prepared_spliced.saturating_add(1);
         self.lists.push(Some(small.1.list.clone().into()));
@@ -19767,32 +19793,40 @@ impl Host {
                 }
             }
             MipsCmd::Direct(direct_cmd) => {
-                for h in &batch.seen_hosted {
-                    let sf = h.stream_fence();
-                    if sf != 0 {
-                        self.require_upload_fence_local(sf);
-                    }
-                }
-                if batch.needs_compute_wait {
-                    self.graphics_send_scoped(crate::queues::SEND_MIP_HANDLES, pre.is_some());
-                } else if pre.is_none() {
-                    self.mark_send_pending(crate::queues::SEND_MIP_HANDLES);
-                }
-                if let Some(pre_batch) = pre {
-                    pre_batch.push_closed_for(direct_cmd, crate::queues::SEND_MIP_HANDLES);
-                } else {
-                    self.behind_upload(crate::queues::GRAPHICS);
-                    let cmd_list: ID3D12CommandList = direct_cmd.1.list.clone().into();
-                    // SAFETY: pre-recorded closed command list; buffers/textures retained below.
-                    crate::submitzones::host(|| {
-                        self.exec_leaving(
-                            crate::queues::GRAPHICS,
-                            &[Some(cmd_list)],
-                            crate::sendjoin::Leaves::Nothing,
-                        );
-                    });
+                let has_gpu_cmds =
+                    batch.waves_count > 0 || batch.barriers_count > 0 || batch.gpu_scratch.is_some();
+                if !has_gpu_cmds {
+                    // Empty `Op::Shows` / skipped batch: recycle DIRECT list without
+                    // submitting an empty command list or setting `SEND_MIP_HANDLES`.
                     keep_small(number, direct_cmd, Vec::new());
-                    self.card_sent(crate::queues::GRAPHICS);
+                } else {
+                    for h in &batch.seen_hosted {
+                        let sf = h.stream_fence();
+                        if sf != 0 {
+                            self.require_upload_fence_local(sf);
+                        }
+                    }
+                    if batch.needs_compute_wait {
+                        self.graphics_send_scoped(crate::queues::SEND_MIP_HANDLES, pre.is_some());
+                    } else if pre.is_none() {
+                        self.mark_send_pending(crate::queues::SEND_MIP_HANDLES);
+                    }
+                    if let Some(pre_batch) = pre {
+                        pre_batch.push_closed_for(direct_cmd, crate::queues::SEND_MIP_HANDLES);
+                    } else {
+                        self.behind_upload(crate::queues::GRAPHICS);
+                        let cmd_list: ID3D12CommandList = direct_cmd.1.list.clone().into();
+                        // SAFETY: pre-recorded closed command list; buffers/textures retained below.
+                        crate::submitzones::host(|| {
+                            self.exec_leaving(
+                                crate::queues::GRAPHICS,
+                                &[Some(cmd_list)],
+                                crate::sendjoin::Leaves::Nothing,
+                            );
+                        });
+                        keep_small(number, direct_cmd, Vec::new());
+                        self.card_sent(crate::queues::GRAPHICS);
+                    }
                 }
             }
         }
@@ -22911,18 +22945,32 @@ impl Host {
         }
         let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
+        let mut needs_signal = false;
         let mut jobs = jobs.into_iter().peekable();
         for &end in ends {
-            self.notify_title_send(queue);
-            presentq::title_send(self, queue);
-            crate::cardzones::sending(self, queue);
-            self.execute_split(submitted, queue, &lists[start..end])?;
-            marks.push(self.signal_with(submitted, queue, record_for_copy)?);
-            crate::queues::marked(queue);
+            let prior_fence = marks
+                .last()
+                .copied()
+                .unwrap_or_else(|| self.signalled[queue].load(Ordering::Acquire));
+            let (do_exec, do_signal) = send_group_step(start, end, needs_signal, prior_fence != 0);
+            if do_exec {
+                self.notify_title_send(queue);
+                presentq::title_send(self, queue);
+                crate::cardzones::sending(self, queue);
+                self.execute_split(submitted, queue, &lists[start..end])?;
+                start = end;
+            }
+            if do_signal {
+                marks.push(self.signal_with(submitted, queue, record_for_copy)?);
+                crate::queues::marked(queue);
+                needs_signal = false;
+            } else {
+                marks.push(prior_fence);
+            }
             while let Some((_, job)) = jobs.next_if(|&(at, _)| at <= end) {
                 job(&self.queues[queue]);
+                needs_signal = true;
             }
-            start = end;
         }
         let rest = &lists[start..];
         if !rest.is_empty() {
@@ -23415,13 +23463,35 @@ impl Host {
     }
 
     fn sends_signal(&self, submitted: &mut [u64; 2], late: bool) {
+        let _ = self.sends_signal_for_submit(submitted, late, false, SEND_MASK_ALL);
+    }
+
+    /// Signals `GRAPHICS` behind immediate sends when async compute actively reads
+    /// any pending send kind (or when `rt_graphics_tiles_made` must advance
+    /// `last_rt_touch_fence[GRAPHICS]`). On a late `GRAPHICS` submission where no
+    /// active compute reader consumes `pending` and `!rt_tiles`, returns `pending`
+    /// so the caller publishes those bits at this submission's normal fence instead
+    /// of emitting a redundant intermediate `Signal` + `queue_op` flush.
+    fn sends_signal_for_submit(
+        &self,
+        submitted: &mut [u64; 2],
+        late: bool,
+        defer_to_graphics_submit: bool,
+        active_compute_mask: u8,
+    ) -> u8 {
         let pending = self.scoped_sends.take_pending_mask();
         if !late {
-            return;
+            return 0;
         }
         let rt_tiles = self.rt_graphics_tiles_made.load(Ordering::Acquire);
         if pending == 0 && !rt_tiles {
-            return;
+            return 0;
+        }
+        if defer_to_graphics_submit
+            && !rt_tiles
+            && !pre_needs_compute_split(pending, active_compute_mask)
+        {
+            return pending;
         }
         let rt_tiles = rt_tiles && self.rt_graphics_tiles_made.swap(false, Ordering::AcqRel);
         match self.signal(submitted, crate::queues::GRAPHICS) {
@@ -23433,6 +23503,7 @@ impl Host {
             }
             Err(e) => fail(format_args!("the sends to the graphics queue could not be followed by a signal ({e})")),
         }
+        0
     }
 
     /// Tile mappings of reserved buffers (`crate::sparse`) go to the
@@ -25191,20 +25262,24 @@ impl Host {
             None => (None, Vec::new(), None),
         };
         static LAST_COMPUTE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let scoped_sends = scoped_sends_on();
+        let cur_frame = crate::frame::current();
+        let active_compute_mask = if late && crate::queues::compute_queue() {
+            self.scoped_sends.active_compute_reader_mask(cur_frame, 4, scoped_sends)
+        } else {
+            0
+        };
         let mut merged_slot0_into_pre = false;
         if defer_preludes_for_prebatch
             && let Some(pre) = pre_lists.as_mut()
             && pre.has_open()
         {
-            let last_c_now = LAST_COMPUTE_FRAME.load(Ordering::Relaxed);
-            let pre_compute_active_now = last_c_now != 0
-                && crate::frame::current().saturating_sub(last_c_now) <= 4;
             if can_merge_leading_into_prebatch(
                 true,
                 fold_barriers,
                 true,
                 pre.sends_mask,
-                pre_compute_active_now,
+                pre_needs_compute_split(pre.sends_mask, active_compute_mask),
                 card_pre_exec.is_empty(),
                 ends,
                 rt_at.iter().map(|&(p, _)| p),
@@ -25263,13 +25338,14 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
-        self.sends_signal(&mut submitted, late);
+        let deferred_pending_sends =
+            self.sends_signal_for_submit(&mut submitted, late, is_graphics, active_compute_mask);
         let prepared = std::time::Instant::now();
         if late && queue == crate::queues::COMPUTE {
-            LAST_COMPUTE_FRAME.store(crate::frame::current().max(1), Ordering::Relaxed);
+            LAST_COMPUTE_FRAME.store(cur_frame.max(1), Ordering::Relaxed);
         }
         let last_c = LAST_COMPUTE_FRAME.load(Ordering::Relaxed);
-        let compute_active = last_c != 0 && crate::frame::current().saturating_sub(last_c) <= 8;
+        let compute_active = last_c != 0 && cur_frame.saturating_sub(last_c) <= 8;
         let compute_in_flight = late
             && queue == crate::queues::GRAPHICS
             && !compute_active
@@ -25288,7 +25364,6 @@ impl Host {
         let mut pre_count = 0usize;
         let mut pre_sends_mask: u8 = 0;
         let mut pre_marked = false;
-        let scoped_sends = scoped_sends_on();
         if late {
             let (mut pre_vec, mut sends_mask) = match pre_lists.take() {
                 Some(batch) => batch.finish(),
@@ -25321,18 +25396,24 @@ impl Host {
                 } else {
                     lists.splice(0..0, pre_vec);
                 }
-                // When title async compute is actively submitting and title draws
-                // follow `[pre_lists..., card_before...]` with non-zero `pre_sends_mask`,
-                // place a fence mark right after them so subsequent compute submissions
-                // needing those kinds wait only for the upload/card-sync prefix.
-                let pre_compute_active = last_c != 0
-                    && crate::frame::current().saturating_sub(last_c) <= 4;
-                if !merged_slot0_into_pre && pre_sends_mask != 0 && pre_count < lists.len() && pre_compute_active {
-                    ends.insert(0, pre_count);
-                    for g in &mut groups_of {
-                        *g += 1;
+                // Place an early fence mark right after `[pre_lists..., card_before...]`
+                // ONLY when recent async `COMPUTE` actually consumes a bit in
+                // `pre_sends_mask`; otherwise keep one contiguous `ExecuteCommandLists`
+                // and publish `pre_sends_mask` at the submission's end `fence` (always
+                // conservative / exact if a later compute pass starts reading that kind).
+                if !merged_slot0_into_pre
+                    && pre_count < lists.len()
+                    && pre_needs_compute_split(pre_sends_mask, active_compute_mask)
+                {
+                    if ends.first() == Some(&pre_count) {
+                        pre_marked = true;
+                    } else {
+                        ends.insert(0, pre_count);
+                        for g in &mut groups_of {
+                            *g += 1;
+                        }
+                        pre_marked = true;
                     }
-                    pre_marked = true;
                 }
             }
         }
@@ -25486,6 +25567,7 @@ impl Host {
                 self.scoped_sends.publish_compute_reader(
                     compute_send_mask_val,
                     fence,
+                    cur_frame,
                     uses_view_heap,
                     touch.is_none(),
                     scoped_sends,
@@ -25544,9 +25626,14 @@ impl Host {
             for directory in staged_directories {
                 directory.read_by(queue, fence);
             }
-            if (pre_count > 0 || merged_slot0_into_pre) && pre_sends_mask != 0 {
+            let publish_mask = if pre_count > 0 || merged_slot0_into_pre {
+                pre_sends_mask | deferred_pending_sends
+            } else {
+                deferred_pending_sends
+            };
+            if publish_mask != 0 {
                 let pre_fence = if pre_marked { marks.first().copied().unwrap_or(fence) } else { fence };
-                self.scoped_sends.publish_gfx_fence(pre_sends_mask, pre_fence);
+                self.scoped_sends.publish_gfx_fence(publish_mask, pre_fence);
             }
             let back = declared_writes(runs);
             let closed = closed_ranges(runs);
@@ -37932,6 +38019,25 @@ fn share_trailing_prelude(has_prelude: bool, enabled: bool) -> bool {
     enabled && has_prelude
 }
 
+/// True iff `pre_sends_mask` overlaps at least one `SEND_*` kind actively
+/// consumed by async `COMPUTE`, warranting an early `pre_marked` fence split.
+#[inline]
+fn pre_needs_compute_split(pre_sends_mask: u8, active_compute_reader_mask: u8) -> bool {
+    (pre_sends_mask & active_compute_reader_mask) != 0
+}
+
+/// Decides for a single cut `end` inside [`Host::send_groups_with`] whether to
+/// execute `&lists[start..end]` and whether to emit a queue `Signal`. Prevents
+/// empty `ExecuteCommandLists(&[])` and duplicate `Signal`s on leading-0 or
+/// duplicate `ends` entries while preserving exact `marks.len() == ends.len()`
+/// and fencing any `QueueJob` that ran after the previous signal.
+#[inline]
+fn send_group_step(start: usize, end: usize, needs_signal: bool, has_prior_fence: bool) -> (bool, bool) {
+    let do_exec = end > start;
+    let do_signal = do_exec || needs_signal || !has_prior_fence;
+    (do_exec, do_signal)
+}
+
 /// True iff the submission's leading prelude (`lists[0]` or a solo trailing
 /// barrier when `lists` is empty) can be appended directly onto `PreBatch`'s
 /// already-open `SmallCmd` without crossing a fence mark (`ends`), RT boundary,
@@ -39718,12 +39824,12 @@ mod pending_write_tests {
         }
 
         let t = ScopedSendTracker::new();
-        // Flight 10: view-heap compute reader.
-        t.publish_compute_reader(heap | buf_only, 10, true, false, true);
-        // Flight 11: pure buffer dispatch (no view heap, no named textures).
-        t.publish_compute_reader(buf_only, 11, false, false, true);
-        // Flight 12: named-texture-only compute (no view heap).
-        t.publish_compute_reader(named_only, 12, false, false, true);
+        // Flight 10: view-heap compute reader (frame 100).
+        t.publish_compute_reader(heap | buf_only, 10, 100, true, false, true);
+        // Flight 11: pure buffer dispatch (no view heap, no named textures, frame 102).
+        t.publish_compute_reader(buf_only, 11, 102, false, false, true);
+        // Flight 12: named-texture-only compute (no view heap, frame 105).
+        t.publish_compute_reader(named_only, 12, 105, false, false, true);
 
         // `SEND_EVENT_TEXTURES` / `SEND_MIP_HANDLES` stop at Flight 10 (not 12).
         assert_eq!(t.required_compute_fence(SEND_EVENT_TEXTURES, true), (10, false));
@@ -39734,6 +39840,20 @@ mod pending_write_tests {
         // `SEND_OBJECT_TEXTURES` sees Flight 12 (`bindless` stays at 10).
         assert_eq!(t.required_compute_fence(SEND_OBJECT_TEXTURES, true), (12, false));
         assert_eq!(t.bindless_compute_fence(), 10);
+
+        // Per-kind active compute reader window (`window = 4`): at frame 105, Flight 10
+        // (frame 100) has expired while Flight 11 (frame 102, buffers/tiles) and Flight 12
+        // (frame 105, object textures + placed RT) remain active.
+        let active_105 = t.active_compute_reader_mask(105, 4, true);
+        assert_eq!(active_105, buf_only | named_only);
+        assert!(!pre_needs_compute_split(SEND_BIT_MIP_HANDLES | SEND_BIT_EVENT_TEXTURES, active_105));
+        assert!(pre_needs_compute_split(SEND_BIT_OBJECT_TEXTURES, active_105));
+        assert!(pre_needs_compute_split(SEND_BIT_COPIES, active_105));
+        // Once all compute readers age out (> 4 frames), zero pre_marked splits fire.
+        assert_eq!(t.active_compute_reader_mask(110, 4, true), 0);
+        assert!(!pre_needs_compute_split(SEND_MASK_ALL, t.active_compute_reader_mask(110, 4, true)));
+        // With `scoped = false`, any recently active compute reader fails closed to SEND_MASK_ALL.
+        assert_eq!(t.active_compute_reader_mask(105, 4, false), SEND_MASK_ALL);
 
         // Narrowing `SEND_OBJECT_TEXTURES` past Flight 12 when Flight 12 does not name `tex_A`.
         let flights_disjoint = [(10u64, heap, Some(false)), (11, buf_only, Some(false)), (12, named_only, Some(false))];
@@ -39755,22 +39875,38 @@ mod pending_write_tests {
         t.publish_gfx_fence(SEND_BIT_MIP_HANDLES, 40);
         assert_eq!(t.required_gfx_fence(0, false), 40);
         assert_eq!(t.required_compute_fence(SEND_EVENT_TEXTURES, false), (12, false));
-        t.publish_compute_reader(0, 15, false, false, false);
+        t.publish_compute_reader(0, 15, 106, false, false, false);
         assert_eq!(t.required_compute_fence(SEND_EVENT_TEXTURES, true), (15, false));
         assert_eq!(t.bindless_compute_fence(), 15);
+        assert_eq!(t.active_compute_reader_mask(106, 4, true), SEND_MASK_ALL);
     }
 
     #[test]
     fn send_all_unknown_touch_marks_why_send_and_no_global_bypass() {
         use crate::queues::{SEND_EVENT_TEXTURES, SEND_TILES};
         let t = ScopedSendTracker::new();
-        t.publish_compute_reader(0, 7, false, true, true);
+        t.publish_compute_reader(0, 7, 50, false, true, true);
         assert_eq!(t.required_compute_fence(SEND_EVENT_TEXTURES, true), (7, true));
         assert_eq!(t.required_compute_fence(SEND_TILES, true), (7, true));
         assert_eq!(t.unknown_compute_fence(), 7);
+        assert_eq!(t.active_compute_reader_mask(50, 4, true), SEND_MASK_ALL);
         // Out-of-range kind fails closed to SEND_MASK_ALL.
         assert_eq!(ScopedSendTracker::effective_mask(99, true), SEND_MASK_ALL);
         assert_eq!(t.required_compute_fence(99, true), (7, true));
+    }
+
+    #[test]
+    fn send_group_step_skips_empty_execs_and_duplicate_signals_while_fencing_jobs() {
+        // Non-empty range always executes and signals.
+        assert_eq!(send_group_step(0, 3, false, true), (true, true));
+        assert_eq!(send_group_step(3, 5, false, true), (true, true));
+        // Empty range with a prior fence and no intervening QueueJob skips both exec and signal.
+        assert_eq!(send_group_step(0, 0, false, true), (false, false));
+        assert_eq!(send_group_step(3, 3, false, true), (false, false));
+        // Empty range after a QueueJob skips exec(&[]) but still signals after the job.
+        assert_eq!(send_group_step(3, 3, true, true), (false, true));
+        // Very first submission with no prior fence ever still signals without exec(&[]).
+        assert_eq!(send_group_step(0, 0, false, false), (false, true));
     }
 
     #[test]
