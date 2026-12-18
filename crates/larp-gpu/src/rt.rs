@@ -6363,7 +6363,7 @@ fn record_copy(
     let compute = compute_pending.is_some();
     // Declared before `map_guard` so any `Lease::drop` runs strictly outside `MAP.write()`.
     let mut staging: Option<Lease> = None;
-    let mut use_staging = false;
+    let mut use_staging;
     let mut staging_attempts = 0u8;
     let mut map_guard = map();
     loop {

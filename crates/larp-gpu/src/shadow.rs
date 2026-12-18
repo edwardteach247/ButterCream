@@ -936,53 +936,66 @@ impl IntervalSet {
     }
 }
 
-/// Exact declared ranges live in `set` (closed-only in `closed`) for `Flights`,
-/// while `covered` and `open_covered` back `O(log N + k)` overlap queries and
-/// `O((k + 1) log N)` snapshot carving and flight releases on `BTreeMap`.
+/// Inner state of [`Pending`], allocated lazily on the first shader write or
+/// close declaration so read-only and GPU-owned shadows avoid carrying two
+/// `BTreeMap`s + two `FastSet`s + four scratch `Vec`s inline (preserving
+/// `size_of::<Shadow>() <= 1024` in `shadow_cache_line_layout`). Once
+/// allocated, the `Box` and its capacities stay retained across clears.
 #[derive(Default)]
-struct Pending {
+struct PendingInner {
     set: crate::host::FastSet<(usize, usize)>,
     closed: crate::host::FastSet<(usize, usize)>,
     covered: IntervalSet,
     open_covered: IntervalSet,
 }
 
+/// Exact declared ranges live in `set` (closed-only in `closed`) for `Flights`,
+/// while `covered` and `open_covered` back `O(log N + k)` overlap queries and
+/// `O((k + 1) log N)` snapshot carving and flight releases on `BTreeMap`.
+#[derive(Default)]
+struct Pending {
+    inner: Option<Box<PendingInner>>,
+}
+
 impl Pending {
+    #[inline]
+    fn inner_mut(&mut self) -> &mut PendingInner {
+        self.inner.get_or_insert_with(Box::default)
+    }
+
     #[cfg(any(test, feature = "diagnostics"))]
     fn len(&self) -> usize {
-        self.set.len()
+        self.inner.as_ref().map_or(0, |i| i.set.len())
     }
 
     fn is_empty(&self) -> bool {
-        self.set.is_empty()
+        self.inner.as_ref().is_none_or(|i| i.set.is_empty())
     }
 
     #[cfg(any(test, feature = "diagnostics"))]
     fn contains(&self, range: &(usize, usize)) -> bool {
-        self.set.contains(range)
-    }
-
-    fn closed(&self, range: &(usize, usize)) -> bool {
-        !self.closed.is_empty() && self.closed.contains(range)
+        self.inner.as_ref().is_some_and(|i| i.set.contains(range))
     }
 
     fn insert_closed(&mut self, range: (usize, usize)) -> bool {
-        if !self.set.insert(range) {
+        let i = self.inner_mut();
+        if !i.set.insert(range) {
             return false;
         }
-        self.closed.insert(range);
-        self.covered.insert(range.0, range.1);
+        i.closed.insert(range);
+        i.covered.insert(range.0, range.1);
         true
     }
 
     fn insert_open(&mut self, range: (usize, usize)) -> bool {
-        let inserted = self.set.insert(range);
-        let reopened = !inserted && self.closed.remove(&range);
+        let i = self.inner_mut();
+        let inserted = i.set.insert(range);
+        let reopened = !inserted && i.closed.remove(&range);
         if inserted {
-            self.covered.insert(range.0, range.1);
+            i.covered.insert(range.0, range.1);
         }
         if inserted || reopened {
-            self.open_covered.insert(range.0, range.1);
+            i.open_covered.insert(range.0, range.1);
         }
         inserted || reopened
     }
@@ -995,41 +1008,56 @@ impl Pending {
         base: usize,
         out: &mut Vec<(usize, usize)>,
     ) -> bool {
-        if self.set.contains(&range) {
-            if !self.closed(&range) {
+        let i = self.inner_mut();
+        if i.set.contains(&range) {
+            if i.closed.is_empty() || !i.closed.remove(&range) {
                 return false;
             }
-            self.closed.remove(&range);
         } else {
-            self.set.insert(range);
-            self.covered.insert(range.0, range.1);
+            i.set.insert(range);
+            i.covered.insert(range.0, range.1);
         }
-        self.open_covered
+        i.open_covered
             .insert_carving(range.0, range.1, clamp_from, clamp_to, base, out);
         true
     }
 
     fn overlaps_clamped(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
-        self.covered.overlaps_clamped(from, to)
+        self.inner
+            .as_ref()
+            .map_or_else(Vec::new, |i| i.covered.overlaps_clamped(from, to))
     }
 
     fn overlaps_open_clamped(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
-        self.open_covered.overlaps_clamped(from, to)
+        self.inner
+            .as_ref()
+            .map_or_else(Vec::new, |i| i.open_covered.overlaps_clamped(from, to))
     }
 
     fn remove_many(&mut self, ranges: &[(usize, usize)]) {
+        let Some(i) = self.inner.as_deref_mut() else {
+            return;
+        };
         for &r in ranges {
-            if self.set.remove(&r) {
-                self.covered.remove(r.0, r.1);
-                if !self.closed.remove(&r) {
-                    self.open_covered.remove(r.0, r.1);
+            if i.set.remove(&r) {
+                i.covered.remove(r.0, r.1);
+                if !i.closed.remove(&r) {
+                    i.open_covered.remove(r.0, r.1);
                 }
             }
         }
-        if self.set.is_empty() {
-            debug_assert!(self.closed.is_empty());
-            debug_assert!(self.covered.is_empty());
-            debug_assert!(self.open_covered.is_empty());
+        if i.set.is_empty() {
+            debug_assert!(i.closed.is_empty());
+            debug_assert!(i.covered.is_empty());
+            debug_assert!(i.open_covered.is_empty());
+        }
+    }
+
+    #[cfg(test)]
+    fn assert_invariants(&self) {
+        if let Some(i) = self.inner.as_deref() {
+            i.covered.assert_invariants();
+            i.open_covered.assert_invariants();
         }
     }
 }
@@ -12260,8 +12288,7 @@ mod cold_skip_and_dirty4k_tests {
         assert_eq!(parts, [(20, 60)]);
         assert_eq!(p.overlaps_clamped(90, 170), [(100, 160)]);
         assert_eq!(p.overlaps_open_clamped(90, 170), [(120, 160)]);
-        p.covered.assert_invariants();
-        p.open_covered.assert_invariants();
+        p.assert_invariants();
 
         // Reopening (100, 140) carves only the still-uncovered [100, 120) -> [0, 20).
         parts.clear();
@@ -12278,15 +12305,15 @@ mod cold_skip_and_dirty4k_tests {
         assert!(flag.load(Ordering::Acquire));
         assert_eq!(p.overlaps_clamped(0, 300), [(120, 160)]);
         assert_eq!(p.overlaps_open_clamped(0, 300), [(120, 160)]);
-        p.covered.assert_invariants();
-        p.open_covered.assert_invariants();
+        p.assert_invariants();
 
         // Removing the last range empties both interval sets and clears `flag`.
         p.remove_many(&[(120, 160)]);
         assert!(super::clear_pending_if_empty(&flag, &p));
         assert!(!flag.load(Ordering::Acquire));
-        assert!(p.covered.is_empty());
-        assert!(p.open_covered.is_empty());
+        assert!(p.is_empty());
+        assert!(p.overlaps_clamped(0, 300).is_empty());
+        assert!(p.overlaps_open_clamped(0, 300).is_empty());
     }
 
     #[test]

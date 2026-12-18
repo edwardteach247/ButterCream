@@ -349,7 +349,6 @@ impl Snapshot {
 
 /// Checks `used + grown + bytes <= target` without u64 overflow (`02-larpcity #6911`).
 #[inline]
-#[cfg(test)]
 fn fits_growth(used: u64, grown: u64, bytes: u64, target: u64) -> bool {
     u128::from(used) + u128::from(grown) + u128::from(bytes) <= u128::from(target)
 }
@@ -856,7 +855,7 @@ pub(crate) fn trim_spill_caches() {
     crate::texheap::trim_empty_for_commit_pressure();
     crate::rt::trim_pools();
     crate::mips::trim_kept(crate::commit_pressure::CommitPressure::Critical);
-    crate::heaps::trim_idle(crate::host::moment());
+    crate::heaps::trim_idle(crate::host::now_ms());
     let _ = crate::heaps::trim_empty_over_budget();
     crate::ownedslab::sweep();
 }
