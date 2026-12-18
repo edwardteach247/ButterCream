@@ -9,6 +9,11 @@
 //! (`report_unhandled`, which the runtime calls ahead of the title's own)
 //! and appended to the crash log, with the title's last debug output, which
 //! often states the reason. Panics of ours go to the crash log too.
+//!
+//! Heap corruption (`0xC0000374`) is the exception: the unhandled filter
+//! does not run for it, and the damaged heap cannot be used to describe it,
+//! so the vectored handler reports it at once without allocating (see
+//! `heap_report`).
 
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
@@ -33,6 +38,8 @@ pub(crate) const MAX_FRAMES: usize = 40;
 
 /// The file crash reports are appended to, besides being printed.
 static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+/// Pre-opened append handle for allocation-free `0xC0000374` reporting (`01-vodka 7fc23cf`).
+static SEH_LOG: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
 /// Tags crash reports with `zrox_mode=off|bench|trainer` for clean bug triage.
 static ZROX_MODE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
@@ -51,6 +58,12 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
         crate::crash_dump::prepare(folder);
     }
     if LOG.set(file).is_ok() {
+        if let Some(handle) = LOG
+            .get()
+            .and_then(|path| std::fs::OpenOptions::new().create(true).append(true).open(path).ok())
+        {
+            let _ = SEH_LOG.set(handle);
+        }
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             print(info);
@@ -149,15 +162,24 @@ pub fn report_crashes() {
     crate::tls_watch::install();
 }
 
+/// `STATUS_HEAP_CORRUPTION`: ntdll found a damaged heap block (double free,
+/// write past an allocation). Nothing continues after it.
+const HEAP_CORRUPTION: i32 = 0xC000_0374_u32 as i32;
+
 /// What the vectored handler reports as it happens.
-const FATAL: [i32; 6] = [
+const FATAL: [i32; 7] = [
     EXCEPTION_ACCESS_VIOLATION,
     EXCEPTION_ILLEGAL_INSTRUCTION,
     EXCEPTION_PRIV_INSTRUCTION,
     EXCEPTION_INT_DIVIDE_BY_ZERO,
     EXCEPTION_STACK_OVERFLOW,
     EXCEPTION_BREAKPOINT,
+    HEAP_CORRUPTION,
 ];
+
+fn is_fatal(code: i32) -> bool {
+    FATAL.contains(&code)
+}
 
 /// Faulting places that are given a full first-chance report only a few times (`04-jaxe`).
 const REPORT_SITES: usize = 32;
@@ -242,18 +264,19 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
             return false;
         }
         let code = context.Rip as *const u8;
-        match code.cast::<[u8; 3]>().read_unaligned() {
-            [0x0f, 0x01, 0xfc] => ((context.Rax & !63) as *mut u8).write_bytes(0, 64),
-            [0x0f, 0x01, 0xfa] => {}
-            [0x0f, 0x01, 0xfb] => std::thread::yield_now(),
+        // Only bytes inside the faulting instruction's page are read: the next
+        // page may not be mapped (`18-larpcity-neo 4c0d9f0`).
+        let room = 0x1000 - (context.Rip as usize & 0xfff);
+        let mut bytes = [0u8; 32];
+        let n = room.min(bytes.len());
+        std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
+        let slice = &bytes[..n];
+        match slice {
+            [0x0f, 0x01, 0xfc, ..] => ((context.Rax & !63) as *mut u8).write_bytes(0, 64),
+            [0x0f, 0x01, 0xfa, ..] => {}
+            [0x0f, 0x01, 0xfb, ..] => std::thread::yield_now(),
             _ => {
-                // Only bytes inside the faulting instruction's page are read: the next page may
-                // not be mapped.
-                let room = 0x1000 - (context.Rip as usize & 0xfff);
-                let mut bytes = [0u8; 32];
-                let n = room.min(bytes.len());
-                std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
-                if let Some(pass) = clwb_loop(&bytes[..n]) {
+                if let Some(pass) = clwb_loop(slice) {
                     // A whole write-back loop in one exception (see `clwb_loop`).
                     let limit = *gpr(context, pass.limit);
                     let base = gpr(context, pass.base);
@@ -274,7 +297,7 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                     context.Rip += len as u64;
                     return true;
                 }
-                let Some(len) = sse4a(code, &mut context.Anonymous.FltSave.XmmRegisters) else {
+                let Some(len) = sse4a(slice, &mut context.Anonymous.FltSave.XmmRegisters) else {
                     return false;
                 };
                 context.Rip += len as u64;
@@ -406,28 +429,31 @@ fn cmp_flags(a: u64, b: u64) -> u32 {
 const CMP_FLAGS: u32 = 0x8d5;
 
 /// SSE4a's `extrq`/`insertq` (register forms, the only ones there are) on
-/// the saved XMM registers; returns the instruction's length.
-unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
-    // SAFETY: the caller's code bytes are readable up to the instruction's end.
-    let b = |i: usize| unsafe { code.add(i).read() };
-    let prefix = b(0);
-    let (rex, at) = if b(1) & 0xf0 == 0x40 {
-        (b(1), 2)
+/// the saved XMM registers; returns the instruction's length. `code` is the
+/// page-bounded snapshot of the faulting instruction's readable bytes.
+fn sse4a(code: &[u8], xmm: &mut [M128A; 16]) -> Option<usize> {
+    if code.len() < 2 {
+        return None;
+    }
+    let prefix = code[0];
+    let (rex, at) = if code[1] & 0xf0 == 0x40 {
+        (code[1], 2)
     } else {
         (0, 1)
     };
-    if !matches!(prefix, 0x66 | 0xf2) || b(at) != 0x0f || !matches!(b(at + 1), 0x78 | 0x79) {
+    let op = *code.get(at + 1)?;
+    if !matches!(prefix, 0x66 | 0xf2) || *code.get(at)? != 0x0f || !matches!(op, 0x78 | 0x79) {
         return None;
     }
-    let modrm = b(at + 2);
+    let modrm = *code.get(at + 2)?;
     if modrm >> 6 != 3 {
         return None;
     }
     let dst = usize::from((modrm >> 3) & 7 | (rex & 4) << 1);
     let src = usize::from(modrm & 7 | (rex & 1) << 3);
-    let immediate = b(at + 1) == 0x78;
+    let immediate = op == 0x78;
     let (fields, len) = if immediate {
-        ((b(at + 3), b(at + 4)), at + 5)
+        ((*code.get(at + 3)?, *code.get(at + 4)?), at + 5)
     } else {
         // extrq reads its fields from src's low half, insertq from its high.
         let f = if prefix == 0x66 { xmm[src].Low } else { xmm[src].High as u64 };
@@ -448,6 +474,120 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
         xmm[dst].Low = xmm[dst].Low & !(mask << at_bit) | value;
     }
     Some(len)
+}
+
+/// Frame-pool "no room" `int3` in retail `b99f876b74d4a77f` and the site that
+/// reads a pool's packed low/high word (`09-darner 62dfe406`).
+const POOL_BREAK: (usize, [u8; 5]) = (0x31f50, [0xcc, 0x48, 0x89, 0xe9, 0xe8]);
+const POOL_STATE_READ: (usize, [u8; 11]) = (
+    0x31ee0,
+    [0x48, 0x8d, 0x05, 0x59, 0xc4, 0x77, 0x07, 0x4e, 0x8b, 0x34, 0xe0],
+);
+/// Continuation after the read and flag test (with state reloaded into `r14`).
+const POOL_GOES_ON: usize = 0x31ef4;
+/// Array of the six per-frame graphics pool state words.
+const POOL_STATES: usize = 0x77a_e340;
+/// Maximum wait for frame-pool initialization during startup.
+const POOL_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[derive(Debug, PartialEq, Eq)]
+enum PoolBreak {
+    Other,
+    NeverSetUp,
+    GoesOn { state: u64, at: u64 },
+}
+
+/// Waits when a worker hits the `+0x31f50` frame-pool `int3` during startup
+/// after reading `0` before the setup thread has initialized the six pool words
+/// (`09-darner 62dfe406`). Leaves non-zero (genuinely full) pools untouched.
+///
+/// # Safety
+/// `info` is a live `EXCEPTION_POINTERS` delivered by Windows VEH.
+unsafe fn pool_not_set_up_yet(info: *mut EXCEPTION_POINTERS) -> bool {
+    // SAFETY: `info` and its record/context pointers are valid for the VEH call.
+    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    if record.ExceptionCode != EXCEPTION_BREAKPOINT {
+        return false;
+    }
+    let at = record.ExceptionAddress as usize;
+    let started = std::time::Instant::now();
+    let read = |addr: u64, buf: &mut [u8]| diagnostic_read(addr as usize, buf);
+    match pool_goes_on(at, context.R12, context.R14, || module_of(at), read, POOL_WAIT) {
+        PoolBreak::Other => false,
+        PoolBreak::NeverSetUp => {
+            tracing::warn!(
+                pool = context.R12,
+                "crash: title queried uninitialized frame pool and it remained 0 after wait; leaving stop"
+            );
+            false
+        }
+        PoolBreak::GoesOn { state, at } => {
+            static TOLD: AtomicU32 = AtomicU32::new(0);
+            if TOLD.fetch_add(1, Relaxed) < 8 {
+                tracing::warn!(
+                    pool = context.R12,
+                    waited_ms = started.elapsed().as_millis() as u64,
+                    "crash: waited for startup frame-pool initialization; resuming allocation"
+                );
+            }
+            context.R14 = state;
+            context.Rip = at;
+            true
+        }
+    }
+}
+
+fn pool_goes_on(
+    at: usize,
+    r12: u64,
+    r14: u64,
+    site: impl FnOnce() -> Option<String>,
+    read: impl Fn(u64, &mut [u8]) -> bool,
+    most: std::time::Duration,
+) -> PoolBreak {
+    if r14 != 0 || r12 >= 6 {
+        return PoolBreak::Other;
+    }
+    let Some(site) = site() else {
+        return PoolBreak::Other;
+    };
+    let Some((module, offset)) = split_module_offset(&site) else {
+        return PoolBreak::Other;
+    };
+    if !is_retail_image(module) || offset != POOL_BREAK.0 {
+        return PoolBreak::Other;
+    }
+    let Some(base) = at.checked_sub(POOL_BREAK.0) else {
+        return PoolBreak::Other;
+    };
+    let (mut here, mut code) = ([0u8; 5], [0u8; 11]);
+    if !read(at as u64, &mut here)
+        || here != POOL_BREAK.1
+        || !read((base + POOL_STATE_READ.0) as u64, &mut code)
+        || code != POOL_STATE_READ.1
+    {
+        return PoolBreak::Other;
+    }
+    let word = (base + POOL_STATES + r12 as usize * 8) as u64;
+    let state = || {
+        let mut bytes = [0u8; 8];
+        read(word, &mut bytes).then(|| u64::from_le_bytes(bytes))
+    };
+    match pool_written(state, most) {
+        Some(state) => PoolBreak::GoesOn { state, at: (base + POOL_GOES_ON) as u64 },
+        None => PoolBreak::NeverSetUp,
+    }
+}
+
+fn pool_written(state: impl Fn() -> Option<u64>, most: std::time::Duration) -> Option<u64> {
+    let started = std::time::Instant::now();
+    loop {
+        match state()? {
+            0 if started.elapsed() < most => std::thread::sleep(std::time::Duration::from_millis(1)),
+            0 => return None,
+            now => return Some(now),
+        }
+    }
 }
 
 /// Known benign title `int3` assertion sites whose `int3; jmp short` (`0xcc 0xeb`)
@@ -512,6 +652,11 @@ unsafe fn skip_title_assert(info: *mut EXCEPTION_POINTERS) -> bool {
 }
 
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+    // A fault raised inside the heap-corruption report (e.g. unwinding a
+    // damaged frame) must bypass recovery, emulation, and recursive reporting.
+    if heap_report::reporting_on_this_thread() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
     // SAFETY: the system passes valid exception pointers.
     if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
@@ -523,6 +668,10 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     // SAFETY: the system passes valid exception pointers.
     if unsafe { emulate_amd_only(info) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    // SAFETY: the system passes valid exception pointers.
+    if unsafe { pool_not_set_up_yet(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: the system passes valid exception pointers.
@@ -544,7 +693,15 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         };
         (record.ExceptionCode, record.ExceptionAddress as usize, data)
     };
-    if FATAL.contains(&code) {
+    if code == HEAP_CORRUPTION {
+        // SAFETY: `info` points to the live heap-corruption exception being dispatched.
+        unsafe { heap_report::report(info) };
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if heap_report::started() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if is_fatal(code) {
         // SAFETY: `info` points to live exception record and context for this VEH call.
         unsafe { crate::fixup_miss::report(&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
         match REPEATS.note(fault_key(code, at, data)) {
@@ -595,6 +752,16 @@ pub(crate) fn default_on(value: Option<&str>) -> bool {
 /// `info` comes from the system, for an exception being dispatched.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     // SAFETY: forwarded from the caller.
+    let code = unsafe { (*(*info).ExceptionRecord).ExceptionCode };
+    if code == HEAP_CORRUPTION {
+        // SAFETY: forwarded from the caller.
+        unsafe { heap_report::report(info) };
+        return;
+    }
+    if heap_report::started() {
+        return;
+    }
+    // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
     // SAFETY: as above.
     unsafe { dump(info) };
@@ -629,6 +796,34 @@ unsafe fn instruction_bytes(at: usize) -> String {
     let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, n) };
     let hex: Vec<_> = bytes.iter().map(|b| format!("{b:02x}")).collect();
     hex.join(" ")
+}
+
+/// Reads `bytes.len()` bytes from `address` via `ReadProcessMemory` so stale or
+/// unmapped diagnostic pointers return `false` instead of faulting (`01-vodka 7fc23cf`).
+fn diagnostic_read(address: usize, bytes: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    if address == 0 || address.checked_add(bytes.len()).is_none() {
+        return false;
+    }
+    let mut copied = 0usize;
+    // SAFETY: `bytes` is a valid writable slice; the kernel validates `address`.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            address as *const _,
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+            &mut copied,
+        )
+    };
+    ok != 0 && copied == bytes.len()
+}
+
+fn diagnostic_bytes<const N: usize>(address: usize) -> Option<[u8; N]> {
+    let mut bytes = [0u8; N];
+    diagnostic_read(address, &mut bytes).then_some(bytes)
 }
 
 /// Reads a `u32` only when `[at, at + 4)` is committed readable memory.
@@ -780,6 +975,45 @@ unsafe fn thrown(p: &[usize]) -> Option<String> {
 /// Retail 1.0.2.1 title image prefix (`larp-image-<blake3[..16]>.dll`).
 const RETAIL_IMAGE_PREFIX: &str = "larp-image-b99f876b74d4a77f";
 
+fn is_retail_image(module: &str) -> bool {
+    let lower = module.to_ascii_lowercase();
+    lower.starts_with(RETAIL_IMAGE_PREFIX) || lower == "game_scarlett_master.exe"
+}
+
+fn split_module_offset(site: &str) -> Option<(&str, usize)> {
+    let (module, off_hex) = site.rsplit_once("+0x")?;
+    let offset = usize::from_str_radix(off_hex, 16).ok()?;
+    Some((module, offset))
+}
+
+/// Known retail 1.0.2.1 title assertion RVAs and the registers carrying their
+/// diagnostics (offsets and meanings attributed to `46-ravana 9c7fadae`).
+const KNOWN_STOPS: [(usize, &str); 4] = [
+    (
+        0x3_1F50,
+        "title assertion: per-frame graphics pool exhausted at top (r12=pool, r14=bottom|(top<<32), r15=requested top)",
+    ),
+    (
+        0x3_202C,
+        "title assertion: per-frame graphics pool exhausted at bottom (r12=pool, r14=bottom|(top<<32), rsi=requested bottom)",
+    ),
+    (
+        0x4DA_6315,
+        "title assertion: resource pointer outside its data blocks (rdx=pointer, rax=blocks)",
+    ),
+    (
+        0x524_8F91,
+        "title assertion: worker-thread object pool full / empty free list (rcx=pool, eax=head, 0x1fffe=empty; LARP_POOL_ROOM doubles these pools unless set to 0)",
+    ),
+];
+
+fn known_stop(offset: usize) -> Option<&'static str> {
+    KNOWN_STOPS
+        .iter()
+        .find(|&&(known, _)| known == offset)
+        .map(|&(_, meaning)| meaning)
+}
+
 /// Guard so sibling thread stacks are dumped at most once for a title watchdog abort.
 static WATCHDOG_STACKS_DUMPED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -804,8 +1038,7 @@ fn title_watchdog_reason(
     if written != Some(0) {
         return None;
     }
-    let lower = module.to_ascii_lowercase();
-    if !lower.starts_with(RETAIL_IMAGE_PREFIX) && lower != "game_scarlett_master.exe" {
+    if !is_retail_image(module) {
         return None;
     }
     let mut expected = [0u8; 11];
@@ -845,15 +1078,23 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     // SAFETY: the system passes valid exception pointers.
     let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
     let code = record.ExceptionCode;
+    if code == HEAP_CORRUPTION {
+        // SAFETY: forwarded from the caller.
+        unsafe { heap_report::report(info) };
+        return;
+    }
+    if heap_report::started() {
+        return;
+    }
     let at = record.ExceptionAddress as usize;
     let p = record.ExceptionInformation;
+    let site = module_of(at);
+    let parsed_site = site.as_deref().and_then(split_module_offset);
     let watchdog = if code == EXCEPTION_ACCESS_VIOLATION
         && record.NumberParameters >= 2
         && p[0] == 1
         && readable(at, 11)
-        && let Some(site) = module_of(at)
-        && let Some((module, off_hex)) = site.split_once("+0x")
-        && let Ok(offset) = usize::from_str_radix(off_hex, 16)
+        && let Some((module, offset)) = parsed_site
     {
         // SAFETY: `readable(at, 11)` confirmed `[at, at + 11)` is committed readable memory.
         let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, 11) };
@@ -861,6 +1102,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     } else {
         None
     };
+    let known = parsed_site
+        .filter(|(module, _)| is_retail_image(module))
+        .and_then(|(_, offset)| known_stop(offset));
     let detail = if code == EXCEPTION_ACCESS_VIOLATION {
         let kind = match p[0] {
             0 => "read",
@@ -888,13 +1132,16 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         text.push_str(&l);
         text.push('\n');
     };
+    let location = site.unwrap_or_else(|| format!("{at:#x}"));
     line(format!(
-        "larp: {what} {:#010x} at {}{detail}",
+        "larp: {what} {:#010x} at {location}{detail}",
         code as u32,
-        locate(at)
     ));
     if let Some(why) = &watchdog {
         line(format!("  {why}"));
+    }
+    if let Some(why) = known {
+        line(format!("  known stop: {why}"));
     }
     // A crash a refused commit may explain: the refusal and the system's
     // commit, with what the player can do, before the frames too (`W9A-9`).
@@ -984,38 +1231,55 @@ pub(crate) struct Aligned16(pub(crate) CONTEXT);
 /// pushes no more than `MAX_FRAMES`, so it does not allocate when `frames`
 /// has that capacity (another thread may be suspended holding the heap).
 pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
+    walk_frames(context, low, high, |_, pc| {
+        if frames.len() < MAX_FRAMES {
+            frames.push(pc);
+        }
+    });
+}
+
+fn walk_frames(context: CONTEXT, low: usize, high: usize, mut frame_at: impl FnMut(usize, u64)) {
     // `RtlVirtualUnwind` writes the context with 16-byte aligned stores, and
     // windows-sys declares `CONTEXT` without that alignment: a by-value copy on
     // the stack can land 8 bytes off and fault (seen in a debug build).
     let mut aligned = Aligned16(context);
     let context = &mut aligned.0;
-    frames.push(context.Rip);
-    while frames.len() < MAX_FRAMES {
+    frame_at(0, context.Rip);
+    for i in 1..MAX_FRAMES {
         // Stop where reading the stack would fault inside this handler.
         let rsp = context.Rsp as usize;
-        if rsp < low || rsp + 8 > high {
+        let Some(rsp_end) = rsp.checked_add(8) else {
+            break;
+        };
+        if rsp < low || rsp_end > high {
             break;
         }
         let mut image = 0;
         // SAFETY: looks up the function table entry covering `Rip`, if any.
         let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
         if entry.is_null() {
-            // SAFETY: `rsp` is inside this thread's stack.
-            context.Rip = unsafe { (rsp as *const u64).read() };
-            context.Rsp += 8;
+            let Some(ret) = diagnostic_bytes::<8>(rsp) else {
+                break;
+            };
+            context.Rip = u64::from_le_bytes(ret);
+            context.Rsp = rsp_end as u64;
         } else {
             // A function that keeps a frame register is unwound through it:
             // RtlVirtualUnwind reads the stack at that register. Walking a
             // thread that was stopped anywhere (`stacks::dump_stacks`), the
             // register can hold anything, and the read faulted inside ntdll.
             // Stop where it does not point into this thread's stack.
-            // SAFETY: `entry` is the table entry the lookup gave for `image`;
-            // its unwind information lies in that image, the frame register
-            // in the low four bits of its fourth byte.
-            let frame_register = unsafe {
-                let info = image as usize + (*entry).Anonymous.UnwindInfoAddress as usize;
-                (info as *const u8).add(3).read() & 0x0F
+            // SAFETY: `entry` is the table entry the lookup gave for `image`.
+            let unwind_rva = unsafe { (*entry).Anonymous.UnwindInfoAddress as usize };
+            let Some(byte3) = (image as usize)
+                .checked_add(unwind_rva)
+                .and_then(|info| info.checked_add(3))
+                .and_then(diagnostic_bytes::<1>)
+                .map(|b| b[0])
+            else {
+                break;
             };
+            let frame_register = byte3 & 0x0F;
             if frame_register != 0 {
                 let value = register(context, frame_register) as usize;
                 if value < low || value >= high {
@@ -1040,7 +1304,7 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
         if context.Rip == 0 {
             break;
         }
-        frames.push(context.Rip);
+        frame_at(i, context.Rip);
     }
 }
 
@@ -1287,6 +1551,282 @@ fn memory_at(address: usize) -> String {
     }
 }
 
+/// Allocation-free report for [`HEAP_CORRUPTION`] (`01-vodka 7fc23cf`).
+/// The heap is damaged and its lock may be held, so nothing here allocates,
+/// logs via `tracing`, or acquires the loader lock: lines format into a stack
+/// buffer, modules are resolved via `VirtualQuery` + checked PEB reads (plus a
+/// non-blocking `MANUAL_MODULES.try_lock()` fallback for large-page mappings),
+/// and each line is written with `WriteFile` to the pre-opened crash log first
+/// and then stderr.
+mod heap_report {
+    use std::fmt::Write as _;
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_POINTERS, EXCEPTION_RECORD};
+    use windows_sys::Win32::System::Memory::{MEM_IMAGE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use windows_sys::Win32::System::Threading::{GetCurrentThreadId, GetCurrentThreadStackLimits};
+
+    use super::{MANUAL_MODULES, MAX_FRAMES, SEH_LOG, diagnostic_bytes, diagnostic_read, walk_frames, zrox_mode};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(which: u32) -> HANDLE;
+        fn WriteFile(
+            file: HANDLE,
+            bytes: *const u8,
+            len: u32,
+            written: *mut u32,
+            overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    const STD_ERROR_HANDLE: u32 = -12_i32 as u32;
+    const STACK_WORDS: usize = 32;
+
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    static REPORTER: AtomicU32 = AtomicU32::new(0);
+
+    pub(super) fn started() -> bool {
+        REPORTED.load(Ordering::Acquire)
+    }
+
+    pub(super) fn reporting_on_this_thread() -> bool {
+        let reporter = REPORTER.load(Ordering::Acquire);
+        // SAFETY: `GetCurrentThreadId` has no preconditions.
+        reporter != 0 && reporter == unsafe { GetCurrentThreadId() }
+    }
+
+    pub(super) struct Line {
+        bytes: [u8; 256],
+        len: usize,
+    }
+
+    impl Line {
+        pub(super) const fn new() -> Self {
+            Self { bytes: [0; 256], len: 0 }
+        }
+
+        pub(super) fn finish(&mut self) -> &[u8] {
+            self.bytes[self.len] = b'\n';
+            &self.bytes[..=self.len]
+        }
+    }
+
+    impl std::fmt::Write for Line {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            // Reserve the final byte for '\n' and keep valid UTF-8 boundaries.
+            let mut n = s.len().min(self.bytes.len() - 1 - self.len);
+            while n > 0 && !s.is_char_boundary(n) {
+                n -= 1;
+            }
+            self.bytes[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+            self.len += n;
+            Ok(())
+        }
+    }
+
+    fn write_all(handle: HANDLE, mut bytes: &[u8]) {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return;
+        }
+        while !bytes.is_empty() {
+            let mut written = 0u32;
+            // SAFETY: valid buffer of `len` bytes and a synchronous Win32 handle.
+            let ok = unsafe {
+                WriteFile(
+                    handle,
+                    bytes.as_ptr(),
+                    bytes.len().min(u32::MAX as usize) as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 || written == 0 {
+                return;
+            }
+            bytes = &bytes[(written as usize).min(bytes.len())..];
+        }
+    }
+
+    fn image_base(address: usize) -> Option<usize> {
+        // SAFETY: zeroed `MEMORY_BASIC_INFORMATION` is valid.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: queries virtual memory metadata without dereferencing `address`.
+        let n = unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) };
+        (n != 0 && info.Type == MEM_IMAGE && !info.AllocationBase.is_null())
+            .then_some(info.AllocationBase as usize)
+    }
+
+    fn image_name(base: usize, name: &mut [u16; 128]) -> Option<usize> {
+        let word = |at: usize| diagnostic_bytes::<8>(at).map(usize::from_le_bytes);
+        let peb: usize;
+        // SAFETY: `gs:[0x60]` holds the current process's PEB pointer on x86-64 Windows.
+        unsafe {
+            std::arch::asm!("mov {}, gs:[0x60]", out(reg) peb, options(nostack, readonly, preserves_flags));
+        }
+        let head = word(peb.wrapping_add(0x18))?.wrapping_add(0x10);
+        let mut entry = word(head)?;
+        for _ in 0..4096 {
+            if entry == head {
+                return None;
+            }
+            if word(entry.wrapping_add(0x30))? == base {
+                let bytes = u16::from_le_bytes(diagnostic_bytes(entry.wrapping_add(0x58))?);
+                let units = (usize::from(bytes) / 2).min(name.len());
+                let buffer = word(entry.wrapping_add(0x60))?;
+                // SAFETY: `units` `u16` elements of `name` viewed as writable bytes.
+                let out = unsafe { std::slice::from_raw_parts_mut(name.as_mut_ptr().cast::<u8>(), units * 2) };
+                return diagnostic_read(buffer, out).then_some(units);
+            }
+            entry = word(entry)?;
+        }
+        None
+    }
+
+    pub(super) fn locate(out: &mut Line, address: usize) {
+        let mut name = [0u16; 128];
+        if let Some(base) = image_base(address)
+            && let Some(units) = image_name(base, &mut name)
+            && units > 0
+        {
+            for c in char::decode_utf16(name[..units].iter().copied()) {
+                let _ = out.write_char(c.unwrap_or(char::REPLACEMENT_CHARACTER));
+            }
+            let _ = write!(out, "+{:#x}", address.wrapping_sub(base));
+        } else if let Ok(list) = MANUAL_MODULES.try_lock()
+            && let Some((base, _, label)) = list.iter().find(|(b, e, _)| address >= *b && address < *e)
+        {
+            let _ = write!(out, "{label}+{:#x}", address.wrapping_sub(*base));
+        } else {
+            let _ = write!(out, "{address:#x}");
+        }
+    }
+
+    pub(super) fn stack_word(rsp: usize, index: usize, low: usize, high: usize) -> Result<u64, &'static str> {
+        let Some(at) = index
+            .checked_mul(8)
+            .and_then(|offset| rsp.checked_add(offset))
+            .filter(|&at| at >= low && at.checked_add(8).is_some_and(|end| end <= high))
+        else {
+            return Err("off-stack");
+        };
+        diagnostic_bytes::<8>(at).map(u64::from_le_bytes).ok_or("unreadable")
+    }
+
+    fn write_core(handle: HANDLE, record: &EXCEPTION_RECORD, context: &CONTEXT, low: usize, high: usize) {
+        let emit = |line: &mut Line| write_all(handle, line.finish());
+
+        let mut line = Line::new();
+        let _ = write!(line, "larp: unhandled exception {:#010x} at ", record.ExceptionCode as u32);
+        locate(&mut line, record.ExceptionAddress as usize);
+        let _ = write!(line, " (heap corruption: reported before the process ends, without using the heap)");
+        emit(&mut line);
+
+        let count = (record.NumberParameters as usize).min(record.ExceptionInformation.len());
+        if count > 0 {
+            let mut line = Line::new();
+            let _ = write!(line, "  parameters:");
+            for p in &record.ExceptionInformation[..count] {
+                let _ = write!(line, " {p:#x}");
+            }
+            emit(&mut line);
+        }
+
+        let mut line = Line::new();
+        let _ = write!(
+            line,
+            "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
+            context.Rax, context.Rbx, context.Rcx, context.Rdx, context.Rsi, context.Rdi, context.Rsp, context.Rbp
+        );
+        emit(&mut line);
+        let mut line = Line::new();
+        let _ = write!(
+            line,
+            "  r8 {:#x} r9 {:#x} r10 {:#x} r11 {:#x} r12 {:#x} r13 {:#x} r14 {:#x} r15 {:#x}",
+            context.R8, context.R9, context.R10, context.R11, context.R12, context.R13, context.R14, context.R15
+        );
+        emit(&mut line);
+
+        let rsp = context.Rsp as usize;
+        for row in (0..STACK_WORDS).step_by(4) {
+            let mut line = Line::new();
+            let _ = write!(line, "  stack rsp+{:#04x}:", row * 8);
+            for i in row..row + 4 {
+                match stack_word(rsp, i, low, high) {
+                    Ok(word) => {
+                        let _ = write!(line, " {word:#018x}");
+                    }
+                    Err(why) => {
+                        let _ = write!(line, " {why}");
+                    }
+                }
+            }
+            emit(&mut line);
+        }
+    }
+
+    fn write_frames(handle: HANDLE, frames: &[u64]) {
+        for (index, &pc) in frames.iter().enumerate() {
+            let mut line = Line::new();
+            let _ = write!(line, "  #{index:<2} ");
+            locate(&mut line, pc as usize);
+            write_all(handle, line.finish());
+        }
+    }
+
+    /// # Safety
+    /// `info` points to the live `EXCEPTION_POINTERS` for the exception being dispatched.
+    pub(super) unsafe fn report(info: *const EXCEPTION_POINTERS) {
+        if REPORTED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        // SAFETY: `GetCurrentThreadId` has no preconditions.
+        REPORTER.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+        // SAFETY: caller guarantees `info` points to valid exception record and context.
+        let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
+        // SAFETY: `STD_ERROR_HANDLE` is a valid standard handle selector.
+        let stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+        let log = SEH_LOG.get().map_or(std::ptr::null_mut(), |file| file.as_raw_handle());
+        let has_log = !log.is_null() && log != INVALID_HANDLE_VALUE;
+        let (mut low, mut high) = (0usize, 0usize);
+        // SAFETY: queries the current thread's stack bounds.
+        unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+
+        let mut line = Line::new();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let _ = write!(
+            line,
+            "unix time {now}, process {}, zrox_mode={}",
+            std::process::id(),
+            zrox_mode()
+        );
+        write_all(log, line.finish());
+        write_core(log, record, context, low, high);
+        if !has_log {
+            write_core(stderr, record, context, low, high);
+        }
+
+        let mut frames = [0u64; MAX_FRAMES];
+        let mut count = 0usize;
+        walk_frames(*context, low, high, |i, pc| {
+            frames[i] = pc;
+            count = i + 1;
+        });
+        write_frames(log, &frames[..count]);
+
+        if has_log {
+            write_core(stderr, record, context, low, high);
+        }
+        write_frames(stderr, &frames[..count]);
+    }
+}
+
 #[cfg(test)]
 mod w9_commit_tests {
     use super::*;
@@ -1332,6 +1872,319 @@ mod w9_commit_tests {
         }
         for off in [Some("0"), Some("0 "), Some("OFF"), Some("false"), Some(" no")] {
             assert!(!default_on(off), "{off:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod w11_crash_tests {
+    use super::*;
+    use std::fmt::Write as _;
+    use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn pool_written_waits_for_init_and_respects_timeout() {
+        assert_eq!(pool_written(|| Some(0x4000_0000_0000_0000), Duration::ZERO), Some(0x4000_0000_0000_0000));
+        let word = std::sync::Arc::new(AtomicU64::new(0));
+        let writer = {
+            let word = word.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                word.store(0x0010_0000_0000_0000, Ordering::Release);
+            })
+        };
+        assert_eq!(pool_written(|| Some(word.load(Ordering::Acquire)), Duration::from_secs(5)), Some(0x0010_0000_0000_0000));
+        writer.join().unwrap();
+        let started = Instant::now();
+        assert_eq!(pool_written(|| Some(0), Duration::from_millis(25)), None);
+        assert!(started.elapsed() >= Duration::from_millis(20));
+        assert_eq!(pool_written(|| None, Duration::from_secs(5)), None);
+    }
+
+    fn pool_image(base: usize, word: u64) -> impl Fn(u64, &mut [u8]) -> bool {
+        move |at, buf: &mut [u8]| {
+            let at = at as usize;
+            let from: &[u8] = if at == base + POOL_BREAK.0 {
+                &POOL_BREAK.1
+            } else if at == base + POOL_STATE_READ.0 {
+                &POOL_STATE_READ.1
+            } else if at == base + POOL_STATES + 8 {
+                &word.to_le_bytes()
+            } else {
+                return false;
+            };
+            buf.copy_from_slice(&from[..buf.len()]);
+            true
+        }
+    }
+
+    #[test]
+    fn pool_break_only_recovers_uninitialized_retail_pool() {
+        let base = 0x7ff8_0000_0000usize;
+        let at = base + POOL_BREAK.0;
+        let here = || Some("larp-image-b99f876b74d4a77f.dll+0x31f50".to_owned());
+        let size = 0x0040_0000_0000_0000u64;
+        let short = Duration::from_millis(5);
+        assert_eq!(
+            pool_goes_on(at, 1, 0, here, pool_image(base, size), short),
+            PoolBreak::GoesOn { state: size, at: (base + POOL_GOES_ON) as u64 }
+        );
+        let raw = || Some("Game_Scarlett_Master.exe+0x31f50".to_owned());
+        assert!(matches!(pool_goes_on(at, 1, 0, raw, pool_image(base, size), short), PoolBreak::GoesOn { .. }));
+        assert_eq!(pool_goes_on(at, 1, 0, here, pool_image(base, 0), short), PoolBreak::NeverSetUp);
+        let unasked = || -> Option<String> { panic!("module_of should not be called") };
+        assert_eq!(pool_goes_on(at, 1, size, unasked, pool_image(base, size), short), PoolBreak::Other);
+        assert_eq!(pool_goes_on(at, 6, 0, unasked, pool_image(base, size), short), PoolBreak::Other);
+        let elsewhere = || Some("larp-image-b99f876b74d4a77f.dll+0x131f50".to_owned());
+        assert_eq!(pool_goes_on(at, 1, 0, elsewhere, pool_image(base, size), short), PoolBreak::Other);
+        let other = || Some("larp-image-0000000000000000.dll+0x31f50".to_owned());
+        assert_eq!(pool_goes_on(at, 1, 0, other, pool_image(base, size), short), PoolBreak::Other);
+        assert_eq!(pool_goes_on(0x10, 1, 0, here, pool_image(base, size), short), PoolBreak::Other);
+        assert_eq!(pool_goes_on(at, 1, 0, here, |_, _| false, short), PoolBreak::Other);
+        assert_eq!(pool_goes_on(at, 2, 0, here, pool_image(base, size), short), PoolBreak::NeverSetUp);
+        assert_eq!(POOL_STATE_READ.0 + POOL_STATE_READ.1.len() + 9, POOL_GOES_ON);
+        assert_eq!(POOL_BREAK.1[0], 0xcc);
+    }
+
+    #[test]
+    fn sse4a_rejects_truncated_page_end_slices_and_decodes_valid_extrq() {
+        let mut xmm = [M128A { Low: 0, High: 0 }; 16];
+        for short in [
+            &[][..],
+            &[0x66],
+            &[0x66, 0x0f],
+            &[0x66, 0x41, 0x0f],
+            &[0x66, 0x0f, 0x79],
+            &[0x66, 0x0f, 0x78, 0xc0],
+            &[0x66, 0x0f, 0x78, 0xc0, 0x08],
+            &[0x66, 0x41, 0x0f, 0x78, 0xc0, 0x08],
+        ] {
+            assert_eq!(sse4a(short, &mut xmm), None, "{short:02x?}");
+        }
+        xmm[0].Low = 0x1234_5678_9abc_def0;
+        // extrq xmm0, 8, 4 -> 0xef
+        assert_eq!(sse4a(&[0x66, 0x0f, 0x78, 0xc0, 8, 4], &mut xmm), Some(6));
+        assert_eq!(xmm[0].Low, 0xef);
+    }
+
+    #[test]
+    fn known_stops_label_four_retail_assertions_only() {
+        for rva in [0x3_1F50, 0x3_202C, 0x4DA_6315, 0x524_8F91] {
+            let text = known_stop(rva).unwrap_or_else(|| panic!("missing known stop {rva:#x}"));
+            assert!(!text.contains("RAVANA_POOL_ROOM"));
+            assert_eq!(known_stop(rva - 1), None);
+            assert_eq!(known_stop(rva + 1), None);
+        }
+        assert!(known_stop(0x524_8F91).unwrap().contains("LARP_POOL_ROOM"));
+    }
+
+    #[test]
+    fn fatal_codes_include_heap_corruption() {
+        for (code, fatal) in [
+            (EXCEPTION_ACCESS_VIOLATION, true),
+            (EXCEPTION_ILLEGAL_INSTRUCTION, true),
+            (EXCEPTION_PRIV_INSTRUCTION, true),
+            (EXCEPTION_INT_DIVIDE_BY_ZERO, true),
+            (EXCEPTION_STACK_OVERFLOW, true),
+            (EXCEPTION_BREAKPOINT, true),
+            (0xC000_0374_u32 as i32, true),
+            (CPP_EXCEPTION, false),
+            (0x4001_0006, false),
+            (0xC000_0409_u32 as i32, false),
+            (0, false),
+        ] {
+            assert_eq!(is_fatal(code), fatal, "{:#010x}", code as u32);
+        }
+    }
+
+    #[test]
+    fn heap_report_line_truncates_on_utf8_boundary_and_keeps_newline() {
+        let mut line = heap_report::Line::new();
+        let _ = write!(line, "larp: {}", "é".repeat(200));
+        let bytes = line.finish();
+        assert!(bytes.len() <= 256);
+        assert_eq!(bytes.last(), Some(&b'\n'));
+        assert!(std::str::from_utf8(bytes).is_ok());
+
+        let mut line = heap_report::Line::new();
+        heap_report::locate(&mut line, 0x10);
+        assert_eq!(line.finish(), b"0x10\n");
+    }
+
+    #[test]
+    fn heap_report_stack_words_stay_within_bounds() {
+        let words = [0x11_u64, 0x22, 0x33, 0x44, 0x55];
+        let base = words.as_ptr() as usize;
+        let (low, high) = (base, base + 32);
+        assert_eq!(heap_report::stack_word(base, 0, low, high), Ok(0x11));
+        assert_eq!(heap_report::stack_word(base, 3, low, high), Ok(0x44));
+        assert_eq!(heap_report::stack_word(base, 4, low, high), Err("off-stack"));
+        assert_eq!(heap_report::stack_word(base - 8, 0, low, high), Err("off-stack"));
+        assert_eq!(heap_report::stack_word(usize::MAX - 7, 1, 0, usize::MAX), Err("off-stack"));
+        assert_eq!(heap_report::stack_word(8, usize::MAX, 0, usize::MAX), Err("off-stack"));
+        assert_eq!(heap_report::stack_word(0x10, 0, 0, 0x1000), Err("unreadable"));
+    }
+
+    static HELD: AtomicU8 = AtomicU8::new(0);
+
+    fn child_with_heap_locked(log: std::path::PathBuf) {
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+        };
+        use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapLock};
+        use windows_sys::Win32::System::Threading::Sleep;
+
+        // SAFETY: suppresses Windows fault dialog in this isolated child process.
+        unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
+        log_crashes_to(log);
+        std::thread::spawn(|| {
+            // SAFETY: intentionally holds the process heap lock until process exit.
+            let held = unsafe { HeapLock(GetProcessHeap()) } != 0;
+            HELD.store(if held { 1 } else { 2 }, Ordering::Release);
+            // SAFETY: sleeps forever while holding the lock.
+            unsafe { Sleep(u32::MAX) };
+        });
+        let held = loop {
+            match HELD.load(Ordering::Acquire) {
+                0 => std::hint::spin_loop(),
+                state => break state == 1,
+            }
+        };
+        if !held {
+            end_process(97);
+        }
+    }
+
+    fn end_process(code: u32) -> ! {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        // SAFETY: terminates this isolated child test process without touching the heap.
+        unsafe { TerminateProcess(GetCurrentProcess(), code) };
+        unreachable!();
+    }
+
+    fn run_child(var: &str) -> (bool, Option<i32>, String, String) {
+        use std::io::Read as _;
+
+        let exe = std::env::current_exe().unwrap();
+        let log = exe.with_file_name(format!("{}-{}.log", var.to_ascii_lowercase(), std::process::id()));
+        let _ = std::fs::remove_file(&log);
+        let mut child = std::process::Command::new(&exe)
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture", "--test-threads=1"])
+            .env(var, &log)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let drain = |mut pipe: Box<dyn std::io::Read + Send>| {
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let _ = pipe.read_to_end(&mut bytes);
+                bytes
+            })
+        };
+        let stdout = drain(Box::new(child.stdout.take().unwrap()));
+        let stderr = drain(Box::new(child.stderr.take().unwrap()));
+        let started = Instant::now();
+        let ended = loop {
+            if child.try_wait().unwrap().is_some() {
+                break true;
+            }
+            if started.elapsed() > Duration::from_secs(30) {
+                let _ = child.kill();
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let status = child.wait().unwrap();
+        let _ = stdout.join();
+        let stderr = String::from_utf8_lossy(&stderr.join().unwrap()).into_owned();
+        let file = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_file(&log);
+        (ended, status.code(), stderr, file)
+    }
+
+    #[test]
+    fn heap_corruption_crash_is_reported_without_the_heap() {
+        const CHILD: &str = "LARP_TEST_HEAP_CORRUPTION_LOG";
+        if let Some(log) = std::env::var_os(CHILD) {
+            use windows_sys::Win32::System::Diagnostics::Debug::RaiseException;
+
+            unsafe extern "system" fn end(info: *mut EXCEPTION_POINTERS) -> i32 {
+                // SAFETY: live exception pointers from Windows VEH.
+                let code = unsafe { (*(*info).ExceptionRecord).ExceptionCode };
+                if code == HEAP_CORRUPTION {
+                    end_process(code as u32);
+                }
+                EXCEPTION_CONTINUE_SEARCH
+            }
+            // SAFETY: handlers remain valid until process termination.
+            unsafe {
+                AddVectoredExceptionHandler(1, Some(handler));
+                AddVectoredExceptionHandler(0, Some(end));
+            }
+            child_with_heap_locked(log.into());
+            // SAFETY: raises non-continuable `STATUS_HEAP_CORRUPTION`.
+            unsafe { RaiseException(HEAP_CORRUPTION as u32, 1, 0, std::ptr::null()) };
+            unreachable!();
+        }
+        let (ended, code, stderr, file) = run_child(CHILD);
+        assert!(ended, "heap report blocked on locked heap:\n{stderr}");
+        assert_eq!(code, Some(HEAP_CORRUPTION), "{stderr}");
+        let exe = std::env::current_exe().unwrap();
+        let binary = exe.file_name().unwrap().to_string_lossy().to_ascii_lowercase();
+        for report in [&stderr, &file] {
+            let lower = report.to_ascii_lowercase();
+            assert_eq!(lower.matches("larp: unhandled exception 0xc0000374 at ").count(), 1, "{report}");
+            assert!(
+                lower.lines().any(|l| l.trim_start().starts_with('#') && l.contains(&format!(" {binary}+0x"))),
+                "missing frame in {binary}:\n{report}"
+            );
+            assert!(lower.contains("\n  stack rsp+0x00: 0x"), "{report}");
+        }
+        assert!(file.starts_with("unix time "), "{file}");
+        assert!(file.lines().next().unwrap().contains("zrox_mode=off"), "{file}");
+        assert!(file.find("\n  stack rsp+0xe0:").unwrap() < file.find("\n  #0 ").unwrap(), "{file}");
+    }
+
+    #[test]
+    fn exceptions_after_heap_corruption_skip_heap_reporting() {
+        const CHILD: &str = "LARP_TEST_HEAP_CORRUPTION_THEN_FAULT_LOG";
+        const PASSED_ON: u32 = 0x2A;
+        if let Some(log) = std::env::var_os(CHILD) {
+            use windows_sys::Win32::System::Diagnostics::Debug::{EXCEPTION_RECORD, RtlCaptureContext};
+
+            child_with_heap_locked(log.into());
+            // SAFETY: zeroed `CONTEXT` is valid before `RtlCaptureContext`.
+            let mut context = Aligned16(unsafe { std::mem::zeroed() });
+            // SAFETY: 16-byte aligned writable `CONTEXT`.
+            unsafe { RtlCaptureContext(&mut context.0) };
+            // SAFETY: zeroed `EXCEPTION_RECORD` is valid.
+            let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+            record.ExceptionCode = HEAP_CORRUPTION;
+            record.ExceptionAddress = context.0.Rip as *mut _;
+            let mut info = EXCEPTION_POINTERS { ExceptionRecord: &mut record, ContextRecord: &mut context.0 };
+            // SAFETY: valid pointers for the call.
+            unsafe { handler(&mut info) };
+            record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+            record.NumberParameters = 2;
+            record.ExceptionInformation[0] = 0;
+            record.ExceptionInformation[1] = 0x10;
+            // SAFETY: valid pointers for the call.
+            if unsafe { handler(&mut info) } != EXCEPTION_CONTINUE_SEARCH {
+                end_process(98);
+            }
+            // SAFETY: valid pointers for the call.
+            unsafe { report_unhandled(&info) };
+            end_process(PASSED_ON);
+        }
+        let (ended, code, stderr, file) = run_child(CHILD);
+        assert!(ended, "nested fault blocked on locked heap:\n{stderr}");
+        assert_eq!(code, Some(PASSED_ON as i32), "{stderr}");
+        for report in [&stderr, &file] {
+            let lower = report.to_ascii_lowercase();
+            assert_eq!(lower.matches("larp: unhandled exception 0xc0000374 at ").count(), 1, "{report}");
+            assert!(!lower.contains("0xc0000005"), "{report}");
         }
     }
 }
