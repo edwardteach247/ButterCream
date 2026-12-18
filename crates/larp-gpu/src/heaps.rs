@@ -50,11 +50,15 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::{Condvar, Mutex, Once, OnceLock};
-use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::E_OUTOFMEMORY;
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
@@ -352,6 +356,79 @@ fn prewarm_enabled() -> bool {
     })
 }
 
+/// Set once a D3D12 creation observes a removed/hung device (`47-clancy-larp`
+/// `0a004a2`/`94a275f`/`d2b807e`): subsequent creations return `None` without
+/// issuing further driver calls. Exposed as `pub(crate)` so `host.rs` and
+/// `pipeline/host.rs` can delegate `host::lost()` / `host::creation_lost()`.
+static DEVICE_LOST: AtomicBool = AtomicBool::new(false);
+
+/// Whether a creation has already observed the host device removed.
+#[inline]
+pub(crate) fn device_lost() -> bool {
+    DEVICE_LOST.load(Ordering::Acquire)
+}
+
+/// Latches the removed-device flag directly (e.g. from `host::fail`).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn mark_device_lost() {
+    DEVICE_LOST.store(true, Ordering::Release);
+}
+
+#[inline]
+fn is_loss_code(code: HRESULT) -> bool {
+    matches!(
+        code,
+        DXGI_ERROR_DEVICE_HUNG
+            | DXGI_ERROR_DEVICE_REMOVED
+            | DXGI_ERROR_DEVICE_RESET
+            | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    )
+}
+
+fn loss_of(e: &windows::core::Error, removed: impl FnOnce() -> windows::core::Result<()>) -> bool {
+    let code = e.code();
+    if code == DXGI_ERROR_DEVICE_REMOVED {
+        return true;
+    }
+    match removed() {
+        Ok(()) => false,
+        Err(r) => is_loss_code(r.code()) || is_loss_code(code),
+    }
+}
+
+/// Checks whether creation error `e` indicates a removed host device. On the
+/// first loss, latches [`DEVICE_LOST`] and reports via `host::fail` on a
+/// dedicated `larp-device-lost` thread (with inline fallback if thread spawn
+/// fails per `47-clancy-larp d2b807e`). Out-of-memory on a healthy device
+/// returns `false`.
+pub(crate) fn creation_lost(e: &windows::core::Error, what: &str) -> bool {
+    if device_lost() {
+        return true;
+    }
+    let removed = || {
+        crate::host::host_if_initialized().map_or(Ok(()), |host| {
+            // SAFETY: plain query of the live device.
+            unsafe { host.device.GetDeviceRemovedReason() }
+        })
+    };
+    if !loss_of(e, removed) {
+        return false;
+    }
+    if !DEVICE_LOST.swap(true, Ordering::AcqRel) {
+        let text = format!("host GPU failure: {what} on a removed device: {e}");
+        let inline = text.clone();
+        if std::thread::Builder::new()
+            .name("larp-device-lost".into())
+            .spawn(move || crate::host::fail(format_args!("{text}")))
+            .is_err()
+        {
+            crate::host::fail(format_args!("{inline}"));
+        }
+    }
+    true
+}
+
 /// Per-kind bitmask of pools awaiting background `create_resident_heap` prewarm.
 /// Off-thread `DestroyHeap` drops run on a dedicated `larp-heap-retire` thread so
 /// slow WDDM destruction never delays urgent prewarm heap creation.
@@ -435,6 +512,17 @@ const fn trim_idle_cap_for(kind: usize, card_pressure: bool, tight_vram: bool) -
         // Idle `CardPinned` spares retire after `IDLE_MS` -> 0 MiB steady-state VRAM cost.
         6 => 0,
         _ => spare_cap_for(kind, card_pressure, tight_vram),
+    }
+}
+
+/// Preserves at least 1 empty card spare while heap creation is cooling down,
+/// retrying, or permanently refused (`41-allan 79d1f0b` / `hodenbaer` VODKA #1541).
+#[inline]
+const fn spare_cap_with_cooldown(kind: usize, base: usize, creation_ready: bool) -> usize {
+    if is_card_idx(kind) && !creation_ready && base < 1 {
+        1
+    } else {
+        base
     }
 }
 
@@ -562,15 +650,22 @@ fn start_warmer() {
                         if !need {
                             break;
                         }
+                        if device_lost() {
+                            break;
+                        }
                         let desc = heap_desc(kind);
                         // Runs off the critical path (POOLS not held), pre-warming WDDM residency
                         // via `EnqueueMakeResident` before entering the spare pool.
-                        let Ok(heap) = crate::residency::create_resident_heap(
+                        let heap = match crate::residency::create_resident_heap(
                             &host.device,
                             &desc,
                             Some(residency_priority(kind)),
-                        ) else {
-                            break;
+                        ) {
+                            Ok(h) => h,
+                            Err(e) => {
+                                let _ = creation_lost(&e, "a prewarmed heap's creation");
+                                break;
+                            }
                         };
                         crate::made::at("heap of placed buffers (prewarmed)", hs);
                         crate::hostmem::heap_of_pieces(kind.place(), hs);
@@ -631,7 +726,7 @@ pub(crate) fn prewarm_boot() {
 }
 
 fn request_warm(kind: Kind) {
-    if !prewarm_enabled() {
+    if !prewarm_enabled() || device_lost() {
         return;
     }
     if kind.is_card() {
@@ -763,6 +858,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         TakeAttempt::Unavailable => return None,
         TakeAttempt::Grow(attempt) => attempt,
     };
+    if device_lost() {
+        return None;
+    }
     let hs = heap_size(kind);
     let desc = heap_desc(kind);
     let mut heap: Option<ID3D12Heap> = None;
@@ -773,6 +871,11 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         crate::hitch::record_extra(crate::hitch::Extra::CreateHeap, t0.elapsed().as_micros() as u64, hs);
     }
     let Some(heap) = made.as_ref().ok().and(heap) else {
+        if let Err(e) = &made
+            && creation_lost(e, "a heap of placed buffers' creation")
+        {
+            return None;
+        }
         let error = made.err().map(|err| err.code());
         let notice = pool(kind as usize).creation.failed(attempt, error, Instant::now);
         match notice {
@@ -911,7 +1014,11 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
                 || crate::cardmem::settling()
                 || crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 92));
         let tight = tight_card_vram(kind);
-        let spare_cap = spare_cap_for(kind, card_pressure, tight);
+        let spare_cap = spare_cap_with_cooldown(
+            kind,
+            spare_cap_for(kind, card_pressure, tight),
+            pool.creation.is_ready(),
+        );
         if now_empty && should_release_immediately(kind, pool.empty_count, spare_cap, card_pressure) {
             pool.total_free -= hs;
             pool.empty_count -= 1;
@@ -944,6 +1051,7 @@ pub(crate) fn trim_idle(now: u64) {
         let spare_cap = trim_idle_cap_for(kind, card_pressure, tight);
         let Ok(mut guard) = POOLS[kind].try_lock() else { continue };
         let p = &mut *guard;
+        let spare_cap = spare_cap_with_cooldown(kind, spare_cap, p.creation.is_ready());
         if p.empty_count <= spare_cap {
             continue;
         }
@@ -1013,10 +1121,14 @@ pub(crate) fn trim_empty_over_budget() -> (usize, u64) {
         let hs = heap_size_idx(kind);
         let Ok(mut guard) = POOLS[kind].try_lock() else { continue };
         let p = &mut *guard;
-        if p.empty_count == 0 {
+        let keep = spare_cap_with_cooldown(kind, 0, p.creation.is_ready());
+        if p.empty_count <= keep {
             continue;
         }
         for slot in &mut p.heaps {
+            if p.empty_count <= keep {
+                break;
+            }
             if slot.as_ref().is_some_and(|h| h.empty(hs))
                 && let Some(h) = slot.take()
             {
@@ -1131,6 +1243,34 @@ impl Piece {
     }
 }
 
+/// Normalizes a placed buffer's `InitialState` for `CreatePlacedResource`
+/// (`02-larpcity df50b06c`).
+///
+/// Per D3D12 rules, buffers on `DEFAULT` (`Card*`), `GPU_UPLOAD` (`CardUpload`),
+/// and `CUSTOM` (`Shared`) heaps start in `D3D12_RESOURCE_STATE_COMMON` (except
+/// `RAYTRACING_ACCELERATION_STRUCTURE` on `DEFAULT` heaps), while `UPLOAD`
+/// starts in `GENERIC_READ` and `READBACK` in `COPY_DEST`.
+pub(crate) fn placed_buffer_initial_state(
+    kind: Kind,
+    requested: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_STATES {
+    match kind {
+        Kind::Upload => D3D12_RESOURCE_STATE_GENERIC_READ,
+        Kind::ReadBack => D3D12_RESOURCE_STATE_COPY_DEST,
+        Kind::Card | Kind::CardGeometry | Kind::CardTransient | Kind::CardPinned
+            if requested == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE =>
+        {
+            requested
+        }
+        Kind::Card
+        | Kind::CardGeometry
+        | Kind::CardTransient
+        | Kind::CardPinned
+        | Kind::CardUpload
+        | Kind::Shared => D3D12_RESOURCE_STATE_COMMON,
+    }
+}
+
 /// A buffer of `size` bytes of `kind` for `pool`, placed in a heap of ours,
 /// starting in `state` with `flags`; `None` where it is too large for one
 /// or no heap can be made (the caller makes a committed one, as before).
@@ -1145,10 +1285,11 @@ pub(crate) fn buffer(
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
     let len = size.max(1).next_multiple_of(STEP);
-    if len > MOST {
+    if len > MOST || device_lost() {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
+    let initial_state = placed_buffer_initial_state(kind, state);
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -1162,10 +1303,15 @@ pub(crate) fn buffer(
     };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: a heap of ours and a piece of it nothing else lies in.
-    let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
+    let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, initial_state, None, &mut made) };
     let Some(buffer) = placed.as_ref().ok().and(made) else {
         // No placed buffer was counted, so roll back the range without charging a release.
         put_back(kind as usize, number, at, len);
+        if let Err(e) = &placed
+            && creation_lost(e, "a placed buffer's creation")
+        {
+            return None;
+        }
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
@@ -1192,7 +1338,7 @@ pub(crate) fn buffer_enhanced(
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
     let len = size.max(1).next_multiple_of(STEP);
-    if len > MOST {
+    if len > MOST || device_lost() {
         return None;
     }
     let device10 = device.cast::<ID3D12Device10>().ok()?;
@@ -1215,6 +1361,11 @@ pub(crate) fn buffer_enhanced(
     };
     let Some(buffer) = placed.as_ref().ok().and(made) else {
         put_back(kind as usize, number, at, len);
+        if let Err(e) = &placed
+            && creation_lost(e, "an enhanced placed buffer's creation")
+        {
+            return None;
+        }
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
@@ -1401,7 +1552,7 @@ impl Drop for Tiles {
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
-    if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
+    if len == 0 || !len.is_multiple_of(STEP) || len > MOST || device_lost() {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -1533,5 +1684,63 @@ mod tests {
             }
         }
         assert!(fuller((2, 4), (0, 12)) && fuller((0, 12), (1, 12)));
+    }
+
+    #[test]
+    fn placed_buffer_initial_state_normalizes_buffers_to_d3d12_rules() {
+        for kind in [Kind::Card, Kind::CardGeometry, Kind::CardTransient, Kind::CardPinned] {
+            assert_eq!(
+                placed_buffer_initial_state(kind, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                D3D12_RESOURCE_STATE_COMMON
+            );
+            assert_eq!(
+                placed_buffer_initial_state(kind, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE),
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE
+            );
+        }
+        for kind in [Kind::Shared, Kind::CardUpload] {
+            assert_eq!(
+                placed_buffer_initial_state(kind, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE),
+                D3D12_RESOURCE_STATE_COMMON
+            );
+            assert_eq!(
+                placed_buffer_initial_state(kind, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                D3D12_RESOURCE_STATE_COMMON
+            );
+        }
+        assert_eq!(
+            placed_buffer_initial_state(Kind::Upload, D3D12_RESOURCE_STATE_COMMON),
+            D3D12_RESOURCE_STATE_GENERIC_READ
+        );
+        assert_eq!(
+            placed_buffer_initial_state(Kind::ReadBack, D3D12_RESOURCE_STATE_COMMON),
+            D3D12_RESOURCE_STATE_COPY_DEST
+        );
+    }
+
+    #[test]
+    fn loss_of_distinguishes_removed_device_from_healthy_oom() {
+        use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY};
+        for code in [E_INVALIDARG, E_OUTOFMEMORY, E_FAIL] {
+            assert!(!loss_of(&code.into(), || Ok(())), "{code:?}");
+        }
+        assert!(loss_of(&E_OUTOFMEMORY.into(), || Err(DXGI_ERROR_DEVICE_REMOVED.into())));
+        assert!(loss_of(&E_FAIL.into(), || Err(DXGI_ERROR_DEVICE_HUNG.into())));
+        assert!(!loss_of(&E_INVALIDARG.into(), || Err(E_FAIL.into())));
+        assert!(loss_of(&DXGI_ERROR_DEVICE_REMOVED.into(), || panic!("must not query")));
+        assert!(loss_of(&DXGI_ERROR_DEVICE_RESET.into(), || Err(E_FAIL.into())));
+        assert!(!loss_of(&DXGI_ERROR_DEVICE_HUNG.into(), || Ok(())));
+    }
+
+    #[test]
+    fn cooldown_preserves_one_empty_card_spare() {
+        for kind in [Kind::Card, Kind::CardGeometry, Kind::CardTransient, Kind::CardPinned, Kind::CardUpload] {
+            let k = kind as usize;
+            assert_eq!(spare_cap_with_cooldown(k, 0, true), 0);
+            assert_eq!(spare_cap_with_cooldown(k, 0, false), 1);
+            assert_eq!(spare_cap_with_cooldown(k, 2, false), 2);
+        }
+        // PC pools are unaffected by card cooldown clamping.
+        assert_eq!(spare_cap_with_cooldown(Kind::Upload as usize, 0, false), 0);
     }
 }

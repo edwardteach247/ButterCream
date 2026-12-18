@@ -173,6 +173,7 @@ static OWNED_SEQ: AtomicUsize = AtomicUsize::new(0);
 /// `OWNED` (`take`, `untake`, `own`) to validate per-thread slow-path caches.
 static OWNED_GEN: AtomicU64 = AtomicU64::new(0);
 static OWNED_POOL_COUNT: AtomicUsize = AtomicUsize::new(0); // `usize::MAX` => overflow
+static OWNED_POOL_PLACEMENT: AtomicU64 = AtomicU64::new(0);
 static OWNED_POOL_SPANS: [(AtomicUsize, AtomicUsize); OWNED_POOL_INLINE] =
     [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; OWNED_POOL_INLINE];
 static OWNED_TAKEN_MIN: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -533,6 +534,7 @@ fn owned_publish_pools(owned: &BTreeMap<usize, (usize, Owner)>) {
     let seq = OWNED_SEQ.load(Relaxed);
     OWNED_SEQ.store(seq.wrapping_add(1), Release);
     std::sync::atomic::fence(Release);
+    OWNED_POOL_PLACEMENT.store(POOL_PLACEMENTS.load(Relaxed), Relaxed);
     if overflow {
         OWNED_POOL_COUNT.store(usize::MAX, Relaxed);
     } else {
@@ -1528,6 +1530,10 @@ pub(crate) fn pool_ranges() -> Vec<(usize, usize)> {
 /// The alias pool's reservations the title has made ([`own`]): one for each
 /// time it places the pool, the first and at every frame reset.
 static POOL_PLACEMENTS: AtomicU64 = AtomicU64::new(0);
+/// Bumped whenever the alias pool is placed or a pool reservation is cut by
+/// another reservation, so `poolheap::replaced_due` observes cuts without a
+/// new placement (`01-vodka 658fe2e`).
+static POOL_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// How many times the title has reserved its alias pool: a reservation at
 /// addresses an earlier one had is another placement, with other pages
@@ -1536,9 +1542,15 @@ pub(crate) fn pool_placements() -> u64 {
     POOL_PLACEMENTS.load(Relaxed)
 }
 
-/// The alias pool's reservation that holds `address`.
+/// Monotonic generation bumped on every alias-pool placement or cut.
+pub(crate) fn pool_generation() -> u64 {
+    POOL_GEN.load(Acquire)
+}
+
+/// Atomically returns the alias pool's placement counter paired with the
+/// reservation containing `address` (`01-vodka 658fe2e`).
 #[inline]
-pub(crate) fn pool_range_of(address: usize) -> Option<(usize, usize)> {
+pub(crate) fn pool_at(address: usize) -> Option<(u64, (usize, usize))> {
     if !ANY_OWNED.load(Acquire) {
         return None;
     }
@@ -1548,6 +1560,7 @@ pub(crate) fn pool_range_of(address: usize) -> Option<(usize, usize)> {
             std::hint::spin_loop();
             continue;
         }
+        let placement = OWNED_POOL_PLACEMENT.load(Relaxed);
         let raw_count = OWNED_POOL_COUNT.load(Relaxed);
         let pool_overflow = raw_count > OWNED_POOL_INLINE;
         let pool_count = if pool_overflow { 0 } else { raw_count };
@@ -1562,13 +1575,37 @@ pub(crate) fn pool_range_of(address: usize) -> Option<(usize, usize)> {
         }
         std::sync::atomic::fence(Acquire);
         if OWNED_SEQ.load(Relaxed) == s1 {
-            if found.is_some() || !pool_overflow {
-                return found;
+            if let Some(range) = found {
+                return Some((placement, range));
+            }
+            if !pool_overflow {
+                return None;
             }
             break;
         }
     }
-    owned_map().range(..=address).next_back().filter(|(_, v)| v.1 == Owner::Pool && address < v.0).map(|(&s, v)| (s, v.0))
+    let owned = owned_map();
+    let placement = POOL_PLACEMENTS.load(Relaxed);
+    owned
+        .range(..=address)
+        .next_back()
+        .filter(|(_, v)| v.1 == Owner::Pool && address < v.0)
+        .map(|(&s, v)| (placement, (s, v.0)))
+}
+
+/// Atomically returns the current alias-pool placement and all remaining pool
+/// reservations belonging to it, including fragments after cuts.
+pub(crate) fn pool_snapshot() -> (u64, Vec<(usize, usize)>) {
+    let owned = owned_map();
+    let placement = POOL_PLACEMENTS.load(Relaxed);
+    let ranges = owned.iter().filter(|(_, v)| v.1 == Owner::Pool).map(|(&s, v)| (s, v.0)).collect();
+    (placement, ranges)
+}
+
+/// The alias pool's reservation that holds `address`.
+#[inline]
+pub(crate) fn pool_range_of(address: usize) -> Option<(usize, usize)> {
+    pool_at(address).map(|(_, range)| range)
 }
 
 /// The pages of title memory in `[from, to)` that show a physical page now,
@@ -1821,6 +1858,7 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
                 "alias pool: its reservation (its memory is the GPU's)"
             );
             owned_publish_pools(&owned);
+            POOL_GEN.fetch_add(1, Release);
             ANY_OWNED.store(!owned.is_empty(), Release);
             OWNED_GEN.fetch_add(1, Release);
             drop(owned);
@@ -1829,9 +1867,15 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
             }
             return;
         }
+        owned_publish_pools(&owned);
+        POOL_GEN.fetch_add(1, Release);
+        ANY_OWNED.store(!owned.is_empty(), Release);
+        OWNED_GEN.fetch_add(1, Release);
+        return;
     } else {
         let cut: Vec<(usize, usize)> =
             meeting(&owned, base, end).filter(|r| r.2 == Owner::Pool).map(|r| (r.0, r.1)).collect();
+        let did_cut = !cut.is_empty();
         for (b, e) in cut {
             tracing::debug!(
                 base = format_args!("{b:#x}"),
@@ -1847,10 +1891,13 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
                 owned.insert(end, (e, Owner::Pool));
             }
         }
+        owned_publish_pools(&owned);
+        if did_cut {
+            POOL_GEN.fetch_add(1, Release);
+        }
+        ANY_OWNED.store(!owned.is_empty(), Release);
+        OWNED_GEN.fetch_add(1, Release);
     }
-    owned_publish_pools(&owned);
-    ANY_OWNED.store(!owned.is_empty(), Release);
-    OWNED_GEN.fetch_add(1, Release);
 }
 
 /// The title reserved `[base, base + len)` with these arguments of
@@ -2878,6 +2925,19 @@ mod tests {
         own(pool_base, pool_len, 0, 0, 0, false);
         assert_eq!(pool_range_of(pool_base + 0x400), None);
         assert!(!owned(pool_base + 0x100, 0x200));
+
+        // Verify `pool_at` and `pool_snapshot` reflect cuts atomically without bumping placement.
+        let p_base = 0x7000_2000_0000usize;
+        own(p_base, 0x4_0000, POOL.0, POOL.1, POOL.2, false);
+        let (pl, r) = pool_at(p_base + 0x100).unwrap();
+        assert_eq!(r, (p_base, p_base + 0x4_0000));
+        let gen_before = pool_generation();
+        own(p_base + 0x1_0000, 0x1_0000, 0, 0, 0, false);
+        assert!(pool_generation() > gen_before);
+        assert_eq!(pool_at(p_base + 0x100), Some((pl, (p_base, p_base + 0x1_0000))));
+        assert_eq!(pool_at(p_base + 0x1_0000), None);
+        assert_eq!(pool_snapshot(), (pl, vec![(p_base, p_base + 0x1_0000), (p_base + 0x2_0000, p_base + 0x4_0000)]));
+        own(p_base, 0x4_0000, 0, 0, 0, false);
     }
 
     #[test]

@@ -186,6 +186,12 @@ impl Figures {
         self.budget.saturating_sub(margin.max(MARGIN_LEAST))
     }
 
+    /// Whether current usage exceeds the active non-zero budget.
+    #[inline]
+    pub(crate) fn over_budget(&self) -> bool {
+        self.budget != 0 && self.used > self.budget
+    }
+
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
@@ -233,7 +239,9 @@ fn uma_budget_cap_for(dedicated: u64, shared: u64, os_total: u64, full_uma_mode:
         return 0;
     }
     let total_uma = dedicated.saturating_add(os_total);
-    if total_uma >= (28 << 30) {
+    if total_uma >= (56 << 30) {
+        dedicated.max(20 << 30)
+    } else if total_uma >= (28 << 30) {
         dedicated.max(15 << 30)
     } else if total_uma >= (20 << 30) {
         10_752 << 20
@@ -561,6 +569,7 @@ fn look() -> (Option<Snapshot>, u64) {
         let f = s.local;
         if f.budget != 0 {
             note_spike(f);
+            check_wddm_spill_guard(f);
             if s.under_pressure() {
                 let excess = f.used.saturating_sub(f.target()).max(if s.spill_pressure() { 64 << 20 } else { 0 });
                 if excess > 0 {
@@ -732,6 +741,167 @@ static PRESSURE: Mutex<Pressure> = Mutex::new(Pressure::new());
 
 /// Post-spill card heap residency repromotion (`12-funk-larp 485522a7`): once VRAM
 /// crosses `f.budget` and later settles `>= 128 MiB` below budget, re-apply `Critical`
+const SPILL_GUARD_MIN_DEDICATED: u64 = 7 << 30;
+const SPILL_GUARD_MAX_DEDICATED: u64 = 17 << 30;
+const SPILL_SUSTAINED_LOOKS: u32 = 12;
+const SPILL_TRIM_COOLDOWN_LOOKS: u32 = 30;
+
+#[inline]
+const fn spill_guard_eligible(dedicated: u64) -> bool {
+    dedicated >= SPILL_GUARD_MIN_DEDICATED && dedicated <= SPILL_GUARD_MAX_DEDICATED
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct WddmSpillAction {
+    warn: bool,
+    trim: bool,
+    sustained: u32,
+}
+
+/// Sustained WDDM VRAM over-budget detector (`57-larp-more-better af6892c`).
+/// Tracks consecutive over-budget `look()` samples on `7..=17 GiB` GPUs and
+/// latches a deferred trim after 12 sustained looks with a 30-look cooldown.
+#[derive(Default)]
+struct WddmSpillGuard {
+    over_streak: u32,
+    cooldown: u32,
+    warned: bool,
+}
+
+impl WddmSpillGuard {
+    const fn new() -> Self {
+        Self { over_streak: 0, cooldown: 0, warned: false }
+    }
+
+    fn observe(&mut self, dedicated: u64, figures: Figures) -> WddmSpillAction {
+        if !spill_guard_eligible(dedicated) {
+            self.over_streak = 0;
+            return WddmSpillAction::default();
+        }
+        if figures.system > 0 && figures.used > figures.system {
+            self.over_streak = self.over_streak.saturating_add(1);
+            if self.over_streak >= SPILL_SUSTAINED_LOOKS {
+                let warn = !self.warned;
+                self.warned = true;
+                let trim = self.cooldown == 0;
+                if trim {
+                    self.cooldown = SPILL_TRIM_COOLDOWN_LOOKS;
+                } else {
+                    self.cooldown -= 1;
+                }
+                return WddmSpillAction { warn, trim, sustained: self.over_streak };
+            }
+        } else {
+            self.over_streak = 0;
+            self.cooldown = self.cooldown.saturating_sub(1);
+        }
+        WddmSpillAction { warn: false, trim: false, sustained: self.over_streak }
+    }
+}
+
+static WDDM_SPILL_GUARD: Mutex<WddmSpillGuard> = Mutex::new(WddmSpillGuard::new());
+static SPILL_TRIM_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SPILL_TRIM_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn check_wddm_spill_guard(figures: Figures) {
+    let dedicated = crate::host::host_if_initialized().map_or(0, |h| h.adapter_memory());
+    if !spill_guard_eligible(dedicated) {
+        return;
+    }
+    let action = WDDM_SPILL_GUARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .observe(dedicated, figures);
+    if action.warn {
+        tracing::warn!(
+            used_mb = figures.used >> 20,
+            budget_mb = figures.system >> 20,
+            dedicated_mb = dedicated >> 20,
+            sustained_looks = action.sustained,
+            "WDDM VRAM budget exceeded; consider lowering RT/GI/streaming settings"
+        );
+    }
+    if action.trim {
+        SPILL_TRIM_ASKED.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Whether `WddmSpillGuard` has latched a deferred cache trim waiting to run
+/// outside the `MIPS` lock.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn spill_trim_pending() -> bool {
+    SPILL_TRIM_ASKED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Runs [`trim_spill_caches`] if `WddmSpillGuard` latched a trim request.
+/// Must be called **outside** the `MIPS` lock.
+#[allow(dead_code)]
+pub(crate) fn trim_spill() {
+    if !SPILL_TRIM_ASKED.load(Relaxed)
+        || !SPILL_TRIM_ASKED.swap(false, std::sync::atomic::Ordering::AcqRel)
+    {
+        return;
+    }
+    trim_spill_caches();
+}
+
+/// Trims non-required GPU caches across subsystems without touching
+/// `Class::Required` or `Class::TitleDemand`. Must be called **outside** the
+/// `MIPS` lock (`57-larp-more-better af6892c`).
+#[allow(dead_code)]
+pub(crate) fn trim_spill_caches() {
+    crate::texheap::request_trim(crate::texheap::block_size().max(64 << 20));
+    crate::texheap::trim_empty_for_commit_pressure();
+    crate::rt::trim_pools();
+    crate::mips::trim_kept(crate::commit_pressure::CommitPressure::Critical);
+    crate::heaps::trim_idle(crate::host::now_ms());
+    let _ = crate::heaps::trim_empty_over_budget();
+    crate::ownedslab::sweep();
+}
+
+#[allow(dead_code)]
+struct SpillTrimRunning;
+
+impl Drop for SpillTrimRunning {
+    fn drop(&mut self) {
+        SPILL_TRIM_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Outcome of [`trim_spill_now`].
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpillTrim {
+    Started,
+    StillRunning,
+    NoThread,
+}
+
+/// Spawns an asynchronous `larp-spill-trim` worker (at most one in flight) to
+/// break WDDM paging storms without blocking the caller.
+#[allow(dead_code)]
+pub(crate) fn trim_spill_now() -> SpillTrim {
+    if SPILL_TRIM_RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return SpillTrim::StillRunning;
+    }
+    let running = SpillTrimRunning;
+    let spawned = std::thread::Builder::new().name("larp-spill-trim".into()).spawn(move || {
+        let _running = running;
+        let started = Instant::now();
+        trim_spill_caches();
+        tracing::info!(
+            "card memory: the stalled submission's trim took {} ms",
+            started.elapsed().as_millis()
+        );
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "card memory: no thread for the stalled submission's trim");
+        return SpillTrim::NoThread;
+    }
+    SpillTrim::Started
+}
+
 /// residency priority to all live card heaps so WDDM promotes them back out of system RAM.
 const SPILL_CLEAR: u64 = 128 << 20;
 static SPILLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -801,7 +971,8 @@ pub(crate) fn pressure_tick() {
     let fig = cached_figures().filter(|f| f.budget != 0);
     if let Some(f) = fig {
         repromote_after_spill(f);
-        let _ = crate::pager::elastic_tick(f.used, f.target());
+        let elastic_cap = elastic_cap_for(f, ASKED.load(Relaxed));
+        let _ = crate::pager::elastic_tick(f.used, elastic_cap);
     }
     if tracing::enabled!(tracing::Level::INFO) {
         let now_ms = spike_now_ms();
@@ -868,16 +1039,46 @@ pub fn texture_drop_status() -> String {
     }
 }
 
+/// Elastic streaming ceiling by VRAM tier (`48-amer 77c3047` cherry-pick):
+/// on unasked `6.5..=9 GiB` (8 GB-class) GPUs, cap the elastic target at
+/// `(budget - 384 MiB).min(6,400 MiB)` (never above `f.target()`) so DLSS/FG
+/// stays clear of the ~7 GB WDDM paging cliff.
+#[inline]
+fn elastic_cap_for(f: Figures, asked: u64) -> u64 {
+    let default_cap = f.target();
+    if asked == 0 && f.budget > (6_656 << 20) && f.budget <= (9_216 << 20) {
+        let safe_8gb = f.budget.saturating_sub(384 << 20).min(6_400 << 20);
+        return default_cap.min(safe_8gb);
+    }
+    default_cap
+}
+
+/// Whether the parts together (usage, copies placed and heaps grown since the
+/// look, and requested bytes) stay within `target` without wrapping (`47-clancy-larp 88e7a72`).
+#[inline]
+fn stays_under(target: u64, parts: [u64; 4]) -> bool {
+    parts
+        .iter()
+        .try_fold(0u64, |total, &part| total.checked_add(part))
+        .is_some_and(|total| total <= target)
+}
+
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
 /// what those heaps grew by since the frame's look, stays at or under the
-/// target. With no figures, they may.
+/// target. On AMD cards, also include `PLACED_SINCE` (`47-clancy-larp 88e7a72` /
+/// `VODKA 19c68e6`). With no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(s), at_look) = look() else { return true };
     if s.local.budget == 0 {
         return true;
     }
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    fits_growth(s.local.used, grown, bytes, s.local.target())
+    let placed = if crate::host::host_if_initialized().is_some_and(|h| h.is_amd()) {
+        PLACED_SINCE.load(Relaxed)
+    } else {
+        0
+    };
+    stays_under(s.local.target(), [s.local.used, placed, grown, bytes])
 }
 
 /// Whether the card should use low-VRAM limits (`budget < LOW_VRAM_UNDER`, or
@@ -930,40 +1131,58 @@ fn placeable_cap(budget: u64, low_vram: bool) -> u64 {
 /// `1..=2048` overrides): lowers the copy-placement cap on cards under 13 GiB so
 /// NGX / Streamline features keep dedicated VRAM headroom.
 const DLSS_RESERVE_UNDER: u64 = 13 << 30;
-const DEFAULT_DLSS_RESERVE_MB: u64 = 512;
+const UPSCALER_ROOM: u64 = 512 << 20;
+const FG_BASE_ROOM: u64 = 512 << 20;
+const FG_EXTRA_FRAME_ROOM: u64 = 128 << 20;
 
-fn parse_dlss_reserve_mb(v: Option<&str>) -> u64 {
-    let Some(raw) = v.map(str::trim).filter(|s| !s.is_empty()) else {
-        return DEFAULT_DLSS_RESERVE_MB << 20;
-    };
+/// Explicit `LARP_DLSS_VRAM_RESERVE_MB` override (`None` = auto stacked RR+FG+MFG,
+/// `Some(0)` = disabled, `Some(bytes)` = fixed override in bytes).
+fn parse_dlss_reserve_override(v: Option<&str>) -> Option<u64> {
+    let raw = v.map(str::trim).filter(|s| !s.is_empty())?;
     if matches!(raw.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
-        return 0;
+        return Some(0);
     }
-    match raw.parse::<u64>() {
-        Ok(mb) if (1..=2048).contains(&mb) => mb << 20,
-        _ => DEFAULT_DLSS_RESERVE_MB << 20,
-    }
+    raw.parse::<u64>().ok().filter(|mb| (1..=2048).contains(mb)).map(|mb| mb << 20)
 }
 
-fn dlss_vram_reserve() -> u64 {
-    static RESERVE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *RESERVE.get_or_init(|| {
-        let bytes = parse_dlss_reserve_mb(std::env::var("LARP_DLSS_VRAM_RESERVE_MB").ok().as_deref());
-        if bytes > 0 {
+fn dlss_vram_reserve_override() -> Option<u64> {
+    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let ov = parse_dlss_reserve_override(std::env::var("LARP_DLSS_VRAM_RESERVE_MB").ok().as_deref());
+        if let Some(bytes) = ov {
             tracing::debug!(
                 reserve_mb = bytes >> 20,
-                "cardmem: reserving VRAM headroom under 13 GiB when DLSS RR or FG is active (LARP_DLSS_VRAM_RESERVE_MB=0 disables)"
+                "cardmem: VRAM feature reserve override (LARP_DLSS_VRAM_RESERVE_MB)"
             );
         }
-        bytes
+        ov
     })
 }
 
-fn rr_or_fg_active() -> bool {
-    crate::dlss::rr_active()
-        || crate::dlssfg::running().is_some()
-        || crate::dlssfg::asked_count() > 0
-        || crate::xefg::presents()
+/// Stacked NGX / Streamline / XeFG VRAM headroom (`vodka v0.7.6` via `16-darlinglucia c75b97f`):
+/// `512 MiB` RR + `512 MiB` FG + `128 MiB` per extra generated frame (capped at 2 extra for 4x MFG).
+#[inline]
+fn feature_reserve_bytes(rr: bool, fg_generated_each: u32) -> u64 {
+    let mut reserve = 0u64;
+    if rr {
+        reserve += UPSCALER_ROOM;
+    }
+    if fg_generated_each > 0 {
+        let extra = u64::from(fg_generated_each.saturating_sub(1).min(2));
+        reserve += FG_BASE_ROOM + extra * FG_EXTRA_FRAME_ROOM;
+    }
+    reserve
+}
+
+fn active_fg_generated_each() -> u32 {
+    let dlss_fg = crate::dlssfg::generated_each()
+        .max(u32::from(crate::dlssfg::running().is_some()))
+        .max(crate::dlssfg::asked_count());
+    // Check `xefg::on()` pre-first-present as well as `xefg::presents()`.
+    let xe_fg = crate::dlssfg::asked_xess_multiplier()
+        .saturating_sub(1)
+        .max(u32::from(crate::xefg::on() || crate::xefg::presents()));
+    dlss_fg.max(xe_fg)
 }
 
 pub(crate) fn effective_placeable_cap(budget: u64) -> u64 {
@@ -971,12 +1190,19 @@ pub(crate) fn effective_placeable_cap(budget: u64) -> u64 {
         Some(p) => budget / 100 * p,
         None => placeable_cap(budget, low_vram()),
     };
-    let reserve = dlss_vram_reserve();
-    if reserve > 0 && budget < DLSS_RESERVE_UNDER && rr_or_fg_active() {
-        base.saturating_sub(reserve)
-    } else {
-        base
+    if budget >= DLSS_RESERVE_UNDER {
+        return base;
     }
+    let rr = crate::dlss::rr_active();
+    let fg_each = active_fg_generated_each();
+    if !rr && fg_each == 0 {
+        return base;
+    }
+    let reserve = match dlss_vram_reserve_override() {
+        Some(explicit) => explicit,
+        None => feature_reserve_bytes(rr, fg_each),
+    };
+    base.saturating_sub(reserve.min(base / 2))
 }
 
 pub(crate) fn placed_since() -> u64 {
@@ -1646,5 +1872,79 @@ mod tests {
 
         assert_eq!(reserve_untracked_bytes(10_500 << 20, 9_000 << 20), 1_500 << 20);
         assert_eq!(reserve_untracked_bytes(8_000 << 20, 8_500 << 20), 0);
+    }
+
+    #[test]
+    fn wave11_elastic_cap_amd_growth_feature_reserve_and_uma_64gb() {
+        use super::{
+            Figures, elastic_cap_for, feature_reserve_bytes, stays_under, uma_budget_cap_for,
+        };
+        // W11C-7b: 8 GiB unasked capped at min(budget - 384 MiB, 6400 MiB, target()).
+        let f6 = Figures { budget: 5_152 << 20, system: 5_152 << 20, used: 0 };
+        assert_eq!(elastic_cap_for(f6, 0), f6.target());
+        let f8 = Figures { budget: 7_400 << 20, system: 7_400 << 20, used: 0 };
+        assert_eq!(elastic_cap_for(f8, 0), 6_400 << 20);
+        let f8_asked = Figures { budget: 7_400 << 20, system: 7_400 << 20, used: 0 };
+        assert_eq!(elastic_cap_for(f8_asked, 7_400 << 20), f8_asked.target());
+        let f12 = Figures { budget: 11_264 << 20, system: 11_264 << 20, used: 0 };
+        assert_eq!(elastic_cap_for(f12, 0), f12.target());
+
+        // W11C-7c: checked_add growth sum with PLACED_SINCE.
+        assert!(stays_under(100, [70, 10, 15, 5]));
+        assert!(!stays_under(100, [70, 10, 15, 6]));
+        assert!(!stays_under(u64::MAX, [u64::MAX, 1, 0, 1]));
+
+        // W11C-7d: stacked RR + FG + MFG reserve.
+        assert_eq!(feature_reserve_bytes(false, 0), 0);
+        assert_eq!(feature_reserve_bytes(true, 0), 512 << 20);
+        assert_eq!(feature_reserve_bytes(false, 1), 512 << 20);
+        assert_eq!(feature_reserve_bytes(true, 1), 1_024 << 20);
+        assert_eq!(feature_reserve_bytes(true, 3), 1_280 << 20);
+        assert_eq!(feature_reserve_bytes(true, 7), 1_280 << 20);
+
+        // W11C-7i: clean-room 64 GB+ UMA Auto Mode tier.
+        assert_eq!(uma_budget_cap_for(4 << 30, 32 << 30, 60 << 30, true), 20 << 30);
+        assert_eq!(uma_budget_cap_for(24 << 30, 32 << 30, 40 << 30, true), 24 << 30);
+        assert_eq!(uma_budget_cap_for(4 << 30, 16 << 30, 50 << 30, true), 15 << 30);
+    }
+
+    #[test]
+    fn wddm_spill_guard_triggers_after_sustained_looks_with_cooldown_and_tier_bounds() {
+        use super::{
+            Figures, SPILL_SUSTAINED_LOOKS, SPILL_TRIM_COOLDOWN_LOOKS, WddmSpillAction,
+            WddmSpillGuard,
+        };
+        let over = Figures { budget: 12 << 30, system: 12 << 30, used: (12 << 30) + 1 };
+        let ok = Figures { budget: 12 << 30, system: 12 << 30, used: 10 << 30 };
+
+        // Out-of-tier GPUs (<7 GiB or >17 GiB) are never tripped.
+        let mut excluded = WddmSpillGuard::new();
+        for dedicated in [6 << 30, 24 << 30] {
+            for _ in 0..(SPILL_SUSTAINED_LOOKS + 5) {
+                assert_eq!(excluded.observe(dedicated, over), WddmSpillAction::default());
+            }
+        }
+
+        let mut g = WddmSpillGuard::new();
+        for i in 1..SPILL_SUSTAINED_LOOKS {
+            let a = g.observe(12 << 30, over);
+            assert_eq!(a, WddmSpillAction { warn: false, trim: false, sustained: i });
+        }
+        // 12th look warns once and triggers trim.
+        assert_eq!(
+            g.observe(12 << 30, over),
+            WddmSpillAction { warn: true, trim: true, sustained: SPILL_SUSTAINED_LOOKS }
+        );
+        // Cooldown suppresses trim for 30 looks, then fires again without re-warning.
+        for _ in 0..SPILL_TRIM_COOLDOWN_LOOKS {
+            let a = g.observe(12 << 30, over);
+            assert!(!a.warn && !a.trim);
+        }
+        let again = g.observe(12 << 30, over);
+        assert!(!again.warn && again.trim);
+
+        // Dropping back under budget resets the streak.
+        assert_eq!(g.observe(12 << 30, ok), WddmSpillAction::default());
+        assert_eq!(g.observe(12 << 30, over).sustained, 1);
     }
 }

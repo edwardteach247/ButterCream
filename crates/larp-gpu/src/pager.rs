@@ -962,8 +962,16 @@ fn elastic_next(
     if refused_new {
         *calm = 0;
         *cool = 0;
-        if current < most && card.saturating_add(ELASTIC_STEP) <= target {
-            return Some(current.saturating_add(ELASTIC_STEP).min(most));
+        // Hold at the ceiling while a step still fits (`01-vodka 7132b81`);
+        // when over target and growth no longer fits, fall through to shrink
+        // toward `base` (floored at `used`).
+        if current <= most && card.saturating_add(ELASTIC_STEP) <= target {
+            let next = current.saturating_add(ELASTIC_STEP).min(most);
+            return (next != current).then_some(next);
+        }
+        if current > base && card > target {
+            let floor = base.max(used.div_ceil(ELASTIC_STEP).saturating_mul(ELASTIC_STEP));
+            return (current > floor).then(|| current.saturating_sub(ELASTIC_STEP).max(floor));
         }
         return None;
     }
@@ -3514,5 +3522,25 @@ mod tests {
             auto_stream_budget_for_adapter_with_ram(figs(10 * GIB), 4 * GIB, Some(true), 20 * GIB, true),
             4_096 * MIB
         );
+    }
+
+    #[test]
+    fn elastic_next_shrinks_when_over_target_despite_refusals() {
+        let step = ELASTIC_STEP;
+        let base = 2 * step;
+        let most = 6 * step;
+        let target = 10 * step;
+        let used = base + 1;
+        let (mut calm, mut cool) = (0, 0);
+        // Over target + refusal -> shrinks toward `used` rounded up to step (3 * step).
+        assert_eq!(elastic_next(5 * step, base, most, used, true, target + 1, target, &mut calm, &mut cool), Some(4 * step));
+        assert_eq!(elastic_next(4 * step, base, most, used, true, target + 1, target, &mut calm, &mut cool), Some(3 * step));
+        assert_eq!(elastic_next(3 * step, base, most, used, true, target + 1, target, &mut calm, &mut cool), None);
+        // At ceiling and room fits -> holds steady (None, no shrink).
+        assert_eq!(elastic_next(most, base, most, used, true, target - step, target, &mut calm, &mut cool), None);
+        // At ceiling and over target -> shrinks by one step.
+        assert_eq!(elastic_next(most, base, most, used, true, target + 1, target, &mut calm, &mut cool), Some(5 * step));
+        // Below target with room -> grows.
+        assert_eq!(elastic_next(3 * step, base, most, used, true, target - step, target, &mut calm, &mut cool), Some(4 * step));
     }
 }
