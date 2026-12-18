@@ -7251,6 +7251,447 @@ impl Drop for HostList {
 /// [`Host::own_pair`]).
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
+/// Rate-limited warning whenever defensive `PreBatch` / upload validation skips
+/// an invalid D3D12 copy or barrier rather than poisoning the command list with
+/// `E_INVALIDARG (0x80070057)` on `Close()`.
+#[cold]
+#[inline(never)]
+fn warn_skipped_upload_cmd(site: &'static str, why: &'static str) {
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 16 || n.is_power_of_two() {
+        tracing::warn!(
+            site,
+            why,
+            skipped_total = n,
+            frame = crate::frame::current(),
+            "upload batch: skipped invalid D3D12 command before Close() (rate-limited)"
+        );
+    }
+}
+
+/// Maps any D3D12 Enhanced Barrier texture layout onto a layout legal on a
+/// `D3D12_COMMAND_LIST_TYPE_DIRECT` command list (`(mapped, changed)`).
+///
+/// D3D12 strictly forbids `D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_*` (`24..=29`),
+/// `VIDEO_*` (`12..=17`), and console `LAYOUT_DISPLAYED` (`31`) on `DIRECT`
+/// command lists — recording any of them causes `ID3D12GraphicsCommandList::Close()`
+/// to fail with `E_INVALIDARG (0x80070057)`.
+#[inline]
+fn direct_legal_layout(layout: u32) -> (u32, bool) {
+    match layout {
+        x if x == crate::barriers::LAYOUT_UNDEFINED => (x, false),
+        0..=11 | 18..=23 => (layout, false),
+        x if x == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON.0 as u32 => (crate::barriers::LAYOUT_COMMON, true),
+        x if x == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ.0 as u32 => {
+            (crate::barriers::LAYOUT_GENERIC_READ, true)
+        }
+        x if x == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS.0 as u32 => {
+            (crate::barriers::LAYOUT_UNORDERED_ACCESS, true)
+        }
+        x if x == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE.0 as u32 => {
+            (crate::barriers::LAYOUT_SHADER_RESOURCE, true)
+        }
+        x if x == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE.0 as u32 => {
+            (crate::barriers::LAYOUT_COPY_SOURCE, true)
+        }
+        x if x == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST.0 as u32 => {
+            (crate::barriers::LAYOUT_COPY_DEST, true)
+        }
+        _ => (crate::barriers::LAYOUT_COMMON, true),
+    }
+}
+
+/// Verifies that a `D3D12_BARRIER_SUBRESOURCE_RANGE` (`sub: [u32; 6]`) is valid
+/// for a texture of `shape = [mips, slices, planes]`.
+#[inline]
+fn valid_barrier_subresource_range(shape: [u32; 3], sub: [u32; 6]) -> bool {
+    let [mips, slices, planes] = shape;
+    let Some(total) = mips.checked_mul(slices).and_then(|n| n.checked_mul(planes)) else {
+        return false;
+    };
+    if total == 0 {
+        return false;
+    }
+    if sub[1] == 0 {
+        return sub[0] == u32::MAX || sub[0] < total;
+    }
+    sub[3] > 0
+        && sub[5] > 0
+        && sub[0] < mips
+        && sub[0].checked_add(sub[1]).is_some_and(|e| e <= mips)
+        && sub[2] < slices
+        && sub[2].checked_add(sub[3]).is_some_and(|e| e <= slices)
+        && sub[4] < planes
+        && sub[4].checked_add(sub[5]).is_some_and(|e| e <= planes)
+}
+
+/// Sanitizes one `barriers::Texture` entry for recording on a `DIRECT` command
+/// list (`PreBatch` / `object_send` / `present`).
+///
+/// Returns `None` if the barrier must be dropped (out-of-range subresource or
+/// redundant identical single-purpose copy/SRV layout transition after
+/// remapping); otherwise returns `Some((modified, state_update))` where
+/// `state_update` is `Some((sub, new_after_layout))` whenever `layout[1]` was
+/// rewritten (e.g. `COMPUTE_QUEUE_*` -> universal layout, or `LAYOUT_UNDEFINED`
+/// -> `LAYOUT_COMMON` on a write-back bracket so uploaded data is preserved).
+fn sanitize_direct_texture_barrier(
+    b: &mut crate::barriers::Texture,
+    shape: [u32; 3],
+    rewrite_undef_after: bool,
+) -> Option<(bool, Option<([u32; 6], u32)>)> {
+    const ACCESS_NO_ACCESS: u32 = D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32;
+    if !valid_barrier_subresource_range(shape, b.sub) {
+        return None;
+    }
+    let mut changed = false;
+    let mut state_update: Option<([u32; 6], u32)> = None;
+
+    let (l0, c0) = direct_legal_layout(b.layout[0]);
+    if c0 {
+        b.layout[0] = l0;
+        let (acc, sync) = crate::barriers::layout_default_access_sync(l0);
+        b.access[0] = acc;
+        b.sync[0] = sync;
+        changed = true;
+    }
+
+    if rewrite_undef_after && b.layout[1] == crate::barriers::LAYOUT_UNDEFINED {
+        // Never transition an uploaded texture back to `LAYOUT_UNDEFINED` (which
+        // discards the upload just written); settle in `LAYOUT_COMMON` instead
+        // (compatible with any subsequent title `LayoutBefore = UNDEFINED` or `COMMON`).
+        b.layout[1] = crate::barriers::LAYOUT_COMMON;
+        b.sync[1] = crate::barriers::SYNC_ALL;
+        b.access[1] = crate::barriers::ACCESS_COMMON;
+        changed = true;
+        state_update = Some((b.sub, crate::barriers::LAYOUT_COMMON));
+    } else {
+        let (l1, c1) = direct_legal_layout(b.layout[1]);
+        if c1 {
+            b.layout[1] = l1;
+            let (acc, sync) = crate::barriers::layout_default_access_sync(l1);
+            b.access[1] = acc;
+            b.sync[1] = sync;
+            changed = true;
+            state_update = Some((b.sub, l1));
+        }
+    }
+
+    // Enforce D3D12 Enhanced Barrier `(layout, sync, access)` invariants on both sides.
+    for side in 0..2 {
+        if b.layout[side] == crate::barriers::LAYOUT_UNDEFINED {
+            if b.access[side] != ACCESS_NO_ACCESS {
+                b.access[side] = ACCESS_NO_ACCESS;
+                changed = true;
+            }
+            if b.sync[side] != crate::barriers::SYNC_NONE && b.sync[side] != crate::barriers::SYNC_ALL {
+                b.sync[side] = crate::barriers::SYNC_ALL;
+                changed = true;
+            }
+        } else {
+            if (b.sync[side] & crate::barriers::SYNC_ALL) != 0 && b.sync[side] != crate::barriers::SYNC_ALL {
+                b.sync[side] = crate::barriers::SYNC_ALL;
+                changed = true;
+            }
+            if b.sync[side] == crate::barriers::SYNC_NONE && b.access[side] != ACCESS_NO_ACCESS {
+                b.sync[side] = crate::barriers::SYNC_ALL;
+                changed = true;
+            }
+        }
+    }
+
+    // Drop redundant no-op copy/SRV same-layout transition created by remapping
+    // (e.g. `COMPUTE_QUEUE_COPY_DEST -> COPY_DEST`).
+    if changed
+        && b.layout[0] == b.layout[1]
+        && matches!(
+            b.layout[0],
+            crate::barriers::LAYOUT_COPY_DEST
+                | crate::barriers::LAYOUT_COPY_SOURCE
+                | crate::barriers::LAYOUT_SHADER_RESOURCE
+        )
+    {
+        return None;
+    }
+
+    Some((changed, state_update))
+}
+
+/// Sanitizes a `(there, from)` bracket barrier pair produced by `barriers::bracket`
+/// for safe execution on a `DIRECT` command list (`PreBatch` / `present`).
+///
+/// Returns `(sanitized_or_dropped_count, host_layout_updates)`.
+fn sanitize_direct_bracket_pair(
+    there: &mut Vec<crate::barriers::Texture>,
+    from: &mut Vec<crate::barriers::Texture>,
+    shape: [u32; 3],
+    rewrite_undef_after: bool,
+) -> (u32, Vec<([u32; 6], u32)>) {
+    let mut sanitized = 0u32;
+    let mut updates = Vec::new();
+    let mut keep_there = Vec::with_capacity(there.len());
+    for mut b in there.drain(..) {
+        match sanitize_direct_texture_barrier(&mut b, shape, false) {
+            Some((changed, _)) => {
+                if changed {
+                    sanitized += 1;
+                }
+                keep_there.push(b);
+            }
+            None => sanitized += 1,
+        }
+    }
+    *there = keep_there;
+
+    let mut keep_from = Vec::with_capacity(from.len());
+    for mut b in from.drain(..) {
+        match sanitize_direct_texture_barrier(&mut b, shape, rewrite_undef_after) {
+            Some((changed, upd)) => {
+                if changed {
+                    sanitized += 1;
+                }
+                if let Some(u) = upd {
+                    updates.push(u);
+                }
+                keep_from.push(b);
+            }
+            None => sanitized += 1,
+        }
+    }
+    *from = keep_from;
+
+    (sanitized, updates)
+}
+
+#[inline]
+fn dxgi_format_planes(format: DXGI_FORMAT) -> u32 {
+    match format {
+        DXGI_FORMAT_R32G8X24_TYPELESS
+        | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+        | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+        | DXGI_FORMAT_X32_TYPELESS_G8X24_UINT
+        | DXGI_FORMAT_R24G8_TYPELESS
+        | DXGI_FORMAT_D24_UNORM_S8_UINT
+        | DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+        | DXGI_FORMAT_X24_TYPELESS_G8_UINT
+        | DXGI_FORMAT_NV12
+        | DXGI_FORMAT_P010
+        | DXGI_FORMAT_P016
+        | DXGI_FORMAT_NV11 => 2,
+        _ => 1,
+    }
+}
+
+/// `(element_bytes, block_width, block_height)` for standard DXGI formats.
+#[inline]
+fn dxgi_format_block(format: DXGI_FORMAT) -> Option<(u64, u64, u64)> {
+    match format.0 as u32 {
+        1..=4 => Some((16, 1, 1)),
+        5..=8 => Some((12, 1, 1)),
+        9..=18 => Some((8, 1, 1)),
+        19..=47 | 67 | 87..=93 => Some((4, 1, 1)),
+        68 | 69 => Some((4, 2, 1)),
+        48..=59 | 85 | 86 | 115 => Some((2, 1, 1)),
+        60..=65 => Some((1, 1, 1)),
+        70..=72 | 79..=81 => Some((8, 4, 4)),
+        73..=78 | 82..=84 | 94..=99 => Some((16, 4, 4)),
+        _ => None,
+    }
+}
+
+#[inline]
+fn texture_subresource_count(desc: &D3D12_RESOURCE_DESC) -> Option<(u32, u32, u32)> {
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || desc.Width == 0 || desc.Height == 0 {
+        return None;
+    }
+    let mips = u32::from(desc.MipLevels).max(1);
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(desc.DepthOrArraySize).max(1)
+    };
+    let planes = dxgi_format_planes(desc.Format);
+    let total = mips.checked_mul(slices)?.checked_mul(planes)?;
+    Some((mips, slices, total))
+}
+
+/// Validates (and upgrades any `_TYPELESS` footprint format in place for) a
+/// buffer-to-texture `CopyTextureRegion` (`PLACED_FOOTPRINT` -> `SUBRESOURCE_INDEX`)
+/// before recording it onto a command list.
+fn validate_buffer_to_texture_copy(
+    dst_desc: &D3D12_RESOURCE_DESC,
+    src_buf_width: u64,
+    subresource: u32,
+    footprint: &mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) -> Result<(), &'static str> {
+    const PLACEMENT: u64 = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
+    const PITCH_ALIGN: u32 = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+    if dst_desc.SampleDesc.Count > 1 {
+        return Err("msaa destination texture");
+    }
+    let (mips, _slices, total_subs) = texture_subresource_count(dst_desc).ok_or("invalid destination texture desc")?;
+    if subresource >= total_subs {
+        return Err("destination subresource out of bounds");
+    }
+    if footprint.Offset == u64::MAX || !footprint.Offset.is_multiple_of(PLACEMENT) {
+        return Err("unaligned or sentinel footprint offset");
+    }
+    let concrete = crate::texevents::concrete_copy_format(footprint.Footprint.Format)
+        .ok_or("unknown or multi-plane typeless footprint format")?;
+    footprint.Footprint.Format = concrete;
+    let f = &footprint.Footprint;
+    if f.Width == 0 || f.Height == 0 || f.Depth == 0 || f.RowPitch == 0 || !f.RowPitch.is_multiple_of(PITCH_ALIGN) {
+        return Err("zero extent or unaligned row pitch");
+    }
+    let mip = subresource % mips;
+    let mip_w = dst_desc.Width.checked_shr(mip).unwrap_or(0).max(1);
+    let mip_h = u64::from(dst_desc.Height).checked_shr(mip).unwrap_or(0).max(1);
+    let mip_d = if dst_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        u32::from(dst_desc.DepthOrArraySize).checked_shr(mip).unwrap_or(0).max(1)
+    } else {
+        1
+    };
+    if let Some((elem, bw, bh)) = dxgi_format_block(concrete) {
+        let max_w = mip_w.checked_next_multiple_of(bw).ok_or("mip width overflow")?;
+        let max_h = mip_h.checked_next_multiple_of(bh).ok_or("mip height overflow")?;
+        if u64::from(f.Width) > max_w || u64::from(f.Height) > max_h || f.Depth > mip_d {
+            return Err("footprint extent exceeds destination mip");
+        }
+        let rows_per_slice = u64::from(f.Height).div_ceil(bh);
+        let total_rows = rows_per_slice.checked_mul(u64::from(f.Depth)).ok_or("footprint rows overflow")?;
+        let last_row = u64::from(f.Width).div_ceil(bw).checked_mul(elem).ok_or("footprint row bytes overflow")?;
+        if u64::from(f.RowPitch) < last_row {
+            return Err("row pitch smaller than row bytes");
+        }
+        let span = u64::from(f.RowPitch)
+            .checked_mul(total_rows.saturating_sub(1))
+            .and_then(|s| s.checked_add(last_row))
+            .ok_or("footprint span overflow")?;
+        if footprint.Offset.checked_add(span).is_none_or(|end| end > src_buf_width) {
+            return Err("footprint exceeds source upload buffer");
+        }
+    } else {
+        if u64::from(f.Width) > mip_w || u64::from(f.Height) > mip_h || f.Depth > mip_d {
+            return Err("footprint extent exceeds destination mip");
+        }
+        if footprint.Offset.checked_add(u64::from(f.RowPitch)).is_none_or(|end| end > src_buf_width) {
+            return Err("footprint exceeds source upload buffer");
+        }
+    }
+    Ok(())
+}
+
+/// Validates a texture-to-texture `CopyTextureRegion` (`SUBRESOURCE_INDEX` -> `SUBRESOURCE_INDEX`).
+fn validate_texture_to_texture_copy(
+    src_desc: &D3D12_RESOURCE_DESC,
+    dst_desc: &D3D12_RESOURCE_DESC,
+    src_raw: usize,
+    dst_raw: usize,
+    src_sub: u32,
+    dst_sub: u32,
+) -> Result<(), &'static str> {
+    if src_raw == dst_raw && src_sub == dst_sub {
+        return Err("self-copy of identical texture subresource");
+    }
+    if src_desc.SampleDesc.Count != dst_desc.SampleDesc.Count {
+        return Err("mismatched sample counts");
+    }
+    let (src_mips, _, src_total) = texture_subresource_count(src_desc).ok_or("invalid source texture desc")?;
+    let (dst_mips, _, dst_total) = texture_subresource_count(dst_desc).ok_or("invalid destination texture desc")?;
+    if src_sub >= src_total || dst_sub >= dst_total {
+        return Err("texture copy subresource out of bounds");
+    }
+    let s_mip = src_sub % src_mips;
+    let d_mip = dst_sub % dst_mips;
+    let sw = src_desc.Width.checked_shr(s_mip).unwrap_or(0).max(1);
+    let sh = u64::from(src_desc.Height).checked_shr(s_mip).unwrap_or(0).max(1);
+    let dw = dst_desc.Width.checked_shr(d_mip).unwrap_or(0).max(1);
+    let dh = u64::from(dst_desc.Height).checked_shr(d_mip).unwrap_or(0).max(1);
+    if sw > dw || sh > dh {
+        return Err("source mip larger than destination mip");
+    }
+    Ok(())
+}
+
+/// Validates a `CopyBufferRegion` call against D3D12 bounds and same-resource overlap rules.
+fn validate_buffer_copy(
+    dst_raw: usize,
+    dst_width: u64,
+    dst_off: u64,
+    src_raw: usize,
+    src_width: u64,
+    src_off: u64,
+    len: u64,
+) -> Result<(), &'static str> {
+    if len == 0 {
+        return Err("zero-length buffer copy");
+    }
+    let dst_end = dst_off.checked_add(len).ok_or("destination offset overflow")?;
+    if dst_end > dst_width {
+        return Err("destination buffer copy out of bounds");
+    }
+    let src_end = src_off.checked_add(len).ok_or("source offset overflow")?;
+    if src_end > src_width {
+        return Err("source buffer copy out of bounds");
+    }
+    if dst_raw == src_raw && dst_off < src_end && src_off < dst_end {
+        return Err("overlapping self-copy in buffer");
+    }
+    Ok(())
+}
+
+/// Diagnostic counters recorded on [`PreBatch`] so any future `Close()` failure
+/// reports exact command mix and context even without `LARP_D3D12_DEBUG=1`.
+#[derive(Default, Clone, Copy, Debug)]
+struct PreBatchTrace {
+    opened_lists: u32,
+    reused_list: bool,
+    last_step: &'static str,
+    placedrt_clears: u32,
+    object_uploads: u32,
+    object_copies: u32,
+    object_barriers: u32,
+    object_sanitized_barriers: u32,
+    object_copy_first_feed: u32,
+    mips_inline_ops: u32,
+    mips_prepared_spliced: u32,
+    texture_drain_uploads: u32,
+    texture_drain_copies: u32,
+    owned_readback_copies: u32,
+    prelude_work_items: u32,
+    skipped_invalid_cmds: u32,
+    rr_active: bool,
+    water_clears_total: u64,
+}
+
+impl PreBatchTrace {
+    fn summary(&self, number: u64, sends_mask: u8, frame: u64) -> String {
+        let last = if self.last_step.is_empty() { "none" } else { self.last_step };
+        format!(
+            "list_type=DIRECT sub={number} frame={frame} sends_mask={sends_mask:#x} reused={} opened={} \
+             last_step={last} rr_active={} water_clears={} placedrt={} obj_up={}/{} obj_bar={}(san={}) \
+             copy_ff={} mips_in={} mips_pre={} tex_drain={}/{} owned={} prelude={} skipped={}",
+            self.reused_list,
+            self.opened_lists,
+            self.rr_active,
+            self.water_clears_total,
+            self.placedrt_clears,
+            self.object_uploads,
+            self.object_copies,
+            self.object_barriers,
+            self.object_sanitized_barriers,
+            self.object_copy_first_feed,
+            self.mips_inline_ops,
+            self.mips_prepared_spliced,
+            self.texture_drain_uploads,
+            self.texture_drain_copies,
+            self.owned_readback_copies,
+            self.prelude_work_items,
+            self.skipped_invalid_cmds,
+        )
+    }
+}
+
 /// Shared pre-submission command list merging `object_send`, `mips_send`,
 /// `texture_drain` (non-presentq), and readback `small_and_heap_send` into ONE
 /// `ID3D12GraphicsCommandList` open/close pair per late graphics submission.
@@ -7262,6 +7703,7 @@ struct PreBatch<'a> {
     retained: Vec<ID3D12Resource>,
     lists: Vec<Option<ID3D12CommandList>>,
     sends_mask: u8,
+    trace: PreBatchTrace,
 }
 
 impl<'a> PreBatch<'a> {
@@ -7274,6 +7716,12 @@ impl<'a> PreBatch<'a> {
             retained: Vec::new(),
             lists: Vec::new(),
             sends_mask: 0,
+            trace: PreBatchTrace {
+                last_step: "none",
+                rr_active: crate::gbuffer::watching(),
+                water_clears_total: crate::texevents::water_clears_queued(),
+                ..PreBatchTrace::default()
+            },
         }
     }
 
@@ -7284,31 +7732,32 @@ impl<'a> PreBatch<'a> {
 
     fn open_cmd(&mut self) -> &SmallCmd {
         if self.open.is_none() {
-            let Some(small) = self.host.small_list() else {
+            let Some((small, reused)) = self.host.small_list_with_origin() else {
                 fail(format_args!("no host list for the pre-submission upload batch"));
             };
             crate::cardzones::layer_at(&small.1.list, 0, "layer: pre-submit uploads");
             self.open = Some(small);
+            self.trace.opened_lists = self.trace.opened_lists.saturating_add(1);
+            self.trace.reused_list = reused;
         }
         &self.open.as_ref().unwrap().1
     }
 
-    fn open_list(&mut self) -> &ID3D12GraphicsCommandList {
-        &self.open_cmd().list
+    fn cmd_for(&mut self, kind: usize) -> &SmallCmd {
+        self.sends_mask |= ScopedSendTracker::effective_mask(kind, scoped_sends_on());
+        self.open_cmd()
+    }
+
+    fn cmd_without_sends_at(&mut self) -> &SmallCmd {
+        self.open_cmd()
     }
 
     fn list_for(&mut self, kind: usize) -> &ID3D12GraphicsCommandList {
-        self.sends_mask |= ScopedSendTracker::effective_mask(kind, scoped_sends_on());
-        self.open_list()
+        &self.cmd_for(kind).list
     }
 
     fn list7_for(&mut self, kind: usize) -> &ID3D12GraphicsCommandList7 {
-        self.sends_mask |= ScopedSendTracker::effective_mask(kind, scoped_sends_on());
-        &self.open_cmd().list7
-    }
-
-    fn list_without_sends_at(&mut self) -> &ID3D12GraphicsCommandList {
-        self.open_list()
+        &self.cmd_for(kind).list7
     }
 
     fn hold_shadows(&mut self, shadows: Vec<std::sync::Arc<crate::shadow::Shadow>>) {
@@ -7325,7 +7774,13 @@ impl<'a> PreBatch<'a> {
             // SAFETY: open pre-submit list owned exclusively by this submission.
             match unsafe { cmd.list.Close() } {
                 Ok(()) => self.lists.push(Some(cmd.list.clone().into())),
-                Err(e) => fail(format_args!("the pre-submission upload batch did not close ({e})")),
+                Err(e) => {
+                    let diag = self.trace.summary(self.number, self.sends_mask, crate::frame::current());
+                    // Drop the poisoned command list before its allocator lease; never recycle it.
+                    drop(cmd);
+                    drop(lease);
+                    fail(format_args!("the pre-submission upload batch did not close ({e}) [{diag}]"));
+                }
             }
             let held = std::mem::take(&mut self.held);
             let retained = std::mem::take(&mut self.retained);
@@ -7336,6 +7791,8 @@ impl<'a> PreBatch<'a> {
     fn push_closed_for(&mut self, small: Small, kind: usize) {
         self.sends_mask |= ScopedSendTracker::effective_mask(kind, scoped_sends_on());
         self.flush_open();
+        self.trace.last_step = "mips_prepared_splice";
+        self.trace.mips_prepared_spliced = self.trace.mips_prepared_spliced.saturating_add(1);
         self.lists.push(Some(small.1.list.clone().into()));
         keep_small(self.number, small, Vec::new());
     }
@@ -15751,6 +16208,10 @@ impl Host {
     /// submission has finished, or a new one. [`keep_small`] keeps it once
     /// it is closed and sent.
     fn small_list(&self) -> Option<Small> {
+        self.small_list_with_origin().map(|(small, _)| small)
+    }
+
+    fn small_list_with_origin(&self) -> Option<(Small, bool)> {
         let mut kept = READY_SMALL_LISTS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -15762,21 +16223,21 @@ impl Host {
                 .unwrap_or_else(|e| e.into_inner())
                 .pop();
         }
-        let cmd = match kept {
-            Some(cmd) => cmd,
+        let (cmd, reused) = match kept {
+            Some(cmd) => (cmd, true),
             None => {
                 let list = self.closed_list(crate::allocators::DIRECT)?;
                 let list7 = list
                     .cast::<ID3D12GraphicsCommandList7>()
                     .unwrap_or_else(|e| fail(format_args!("no host barrier interface ({e})")));
                 let list10 = list.cast::<ID3D12GraphicsCommandList10>().ok();
-                SmallCmd { list, list7, list10 }
+                (SmallCmd { list, list7, list10 }, false)
             }
         };
         match crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, &cmd.list)) {
-            Ok(lease) => Some((lease, cmd)),
+            Ok(lease) => Some(((lease, cmd), reused)),
             Err(e) => {
-                tracing::warn!(error = %e, "submissions: a list sent ahead of one did not open");
+                tracing::warn!(error = %e, reused, "submissions: a list sent ahead of one did not open");
                 None
             }
         }
@@ -15795,10 +16256,20 @@ impl Host {
         crate::cardzones::layer_close(&cmd.list);
         // SAFETY: an open list of ours; closed also where nothing was
         // recorded, as a list kept is.
-        let closed = unsafe { cmd.list.Close() }.is_ok();
-        let out = closed.then(|| cmd.list.clone().into());
-        keep_small(number, (lease, cmd), Vec::new());
-        out
+        match unsafe { cmd.list.Close() } {
+            Ok(()) => {
+                let out = cmd.list.clone().into();
+                keep_small(number, (lease, cmd), Vec::new());
+                Some(out)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "submissions: sync_list did not close; retiring without recycling");
+                // Never recycle a failed/unclosed command list into `READY_SMALL_LISTS`.
+                drop(cmd);
+                drop(lease);
+                None
+            }
+        }
     }
 
     /// Records contiguous maintenance before the next title list or fence,
@@ -16031,25 +16502,38 @@ impl Host {
                     }
                 }
                 PreludeWork::Fills(fills) => {
-                    let mut chunks: FastSet<usize> = FastSet::default();
-                    let mut read = Vec::new();
-                    // SAFETY: the title lists keep the source and scratch buffers alive through the submission.
-                    unsafe {
-                        crate::barriers::card_copy_buffers_before_on(
-                            list7,
-                            fills.iter().map(|(_, _, shadow, _, _)| &shadow.buffer),
-                        );
-                        for (chunk, at, shadow, from, len) in fills {
-                            list.CopyBufferRegion(&chunk, at, &shadow.buffer, from, len);
-                            if chunks.insert(chunk.as_raw() as usize) {
-                                read.push(transition(
-                                    &chunk,
-                                    D3D12_RESOURCE_STATE_COPY_DEST,
-                                    D3D12_RESOURCE_STATE_GENERIC_READ,
-                                ));
+                    if !fills.is_empty() {
+                        let mut chunks: FastSet<usize> = FastSet::default();
+                        let mut widths: FastMap<usize, u64> = FastMap::default();
+                        let mut read = Vec::new();
+                        // SAFETY: the title lists keep the source and scratch buffers alive through the submission.
+                        unsafe {
+                            crate::barriers::card_copy_buffers_before_on(
+                                list7,
+                                fills.iter().map(|(_, _, shadow, _, _)| &shadow.buffer),
+                            );
+                            for (chunk, at, shadow, from, len) in fills {
+                                let dst_raw = chunk.as_raw() as usize;
+                                let src_raw = shadow.buffer.as_raw() as usize;
+                                let dst_w = *widths.entry(dst_raw).or_insert_with(|| chunk.GetDesc().Width);
+                                let src_w = *widths.entry(src_raw).or_insert_with(|| shadow.buffer.GetDesc().Width);
+                                if let Err(why) = validate_buffer_copy(dst_raw, dst_w, at, src_raw, src_w, from, len) {
+                                    warn_skipped_upload_cmd("prelude_fills", why);
+                                    continue;
+                                }
+                                list.CopyBufferRegion(&chunk, at, &shadow.buffer, from, len);
+                                if chunks.insert(dst_raw) {
+                                    read.push(transition(
+                                        &chunk,
+                                        D3D12_RESOURCE_STATE_COPY_DEST,
+                                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                                    ));
+                                }
+                            }
+                            if !read.is_empty() {
+                                list.ResourceBarrier(&read);
                             }
                         }
-                        list.ResourceBarrier(&read);
                     }
                 }
             }
@@ -16773,31 +17257,55 @@ impl Host {
                     || (send.copy.is_slab() && t.names_slab_buffer(send.copy.buffer.as_raw() as usize))
             })
         });
-        let record_owned = |list: &ID3D12GraphicsCommandList| unsafe {
+        let mut owned_copies = 0u32;
+        let mut owned_skipped = 0u32;
+        let mut record_owned = |list: &ID3D12GraphicsCommandList| unsafe {
             crate::barriers::card_copy_buffers_before_on_cmd(list, owned.iter().map(|send| &send.copy.buffer));
             let mut seen_copies = FastSet::default();
             let mut seen_dsts = FastSet::default();
+            let mut widths: FastMap<usize, u64> = FastMap::default();
             let mut back_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
             for send in &owned {
+                let dst_raw = send.copy.buffer.as_raw() as usize;
+                let src_raw = send.upload.as_raw() as usize;
+                let dst_w = *widths.entry(dst_raw).or_insert_with(|| send.copy.buffer.GetDesc().Width);
+                let src_w = *widths.entry(src_raw).or_insert_with(|| send.upload.GetDesc().Width);
+                let Some(dst_off) = send.copy.base().checked_add(send.at) else {
+                    owned_skipped = owned_skipped.saturating_add(1);
+                    warn_skipped_upload_cmd("owned_readback", "base+at overflow");
+                    continue;
+                };
+                if let Err(why) = validate_buffer_copy(dst_raw, dst_w, dst_off, src_raw, src_w, send.offset, send.len) {
+                    owned_skipped = owned_skipped.saturating_add(1);
+                    warn_skipped_upload_cmd("owned_readback", why);
+                    continue;
+                }
                 let copy_key = std::sync::Arc::as_ptr(&send.copy) as usize;
                 if !seen_copies.insert(copy_key) {
                     crate::barriers::card_copy_buffers_before_on_cmd(list, std::iter::once(&send.copy.buffer));
                 }
-                list.CopyBufferRegion(
-                    &send.copy.buffer,
-                    send.copy.base() + send.at,
-                    &send.upload,
-                    send.offset,
-                    send.len,
-                );
+                list.CopyBufferRegion(&send.copy.buffer, dst_off, &send.upload, send.offset, send.len);
+                owned_copies = owned_copies.saturating_add(1);
                 if send.tail > 0
                     && let Some(z) = self.zeros()
                 {
+                    let z_raw = z.as_raw() as usize;
                     for (at, len) in zero_pieces(send.len, send.tail) {
-                        list.CopyBufferRegion(&send.copy.buffer, send.copy.base() + at, z, 0, len);
+                        let Some(z_dst) = send.copy.base().checked_add(at) else {
+                            owned_skipped = owned_skipped.saturating_add(1);
+                            warn_skipped_upload_cmd("owned_readback_tail", "base+at overflow");
+                            continue;
+                        };
+                        if let Err(why) = validate_buffer_copy(dst_raw, dst_w, z_dst, z_raw, ZEROS_LEN, 0, len) {
+                            owned_skipped = owned_skipped.saturating_add(1);
+                            warn_skipped_upload_cmd("owned_readback_tail", why);
+                            continue;
+                        }
+                        list.CopyBufferRegion(&send.copy.buffer, z_dst, z, 0, len);
+                        owned_copies = owned_copies.saturating_add(1);
                     }
                 }
-                if seen_dsts.insert(send.copy.buffer.as_raw() as usize) {
+                if seen_dsts.insert(dst_raw) {
                     back_barriers.push(transition(
                         &send.copy.buffer,
                         D3D12_RESOURCE_STATE_COPY_DEST,
@@ -16812,6 +17320,9 @@ impl Host {
         let t_own = hitch_on.then(std::time::Instant::now);
         let standalone = if let Some(batch) = pre.as_deref_mut() {
             record_owned(batch.list_for(crate::queues::SEND_READBACK));
+            batch.trace.last_step = "owned_readback";
+            batch.trace.owned_readback_copies = batch.trace.owned_readback_copies.saturating_add(owned_copies);
+            batch.trace.skipped_invalid_cmds = batch.trace.skipped_invalid_cmds.saturating_add(owned_skipped);
             None
         } else {
             let Some((lease, cmd)) = self.small_list() else {
@@ -18551,9 +19062,17 @@ impl Host {
                 unsafe {
                     for &i in &copy_upload_indices {
                         let upload = &drained.uploads[i];
+                        let buf_cap = upload.buffer_capacity();
+                        let dst_desc = upload.hosted.desc();
                         let Some((buffer, copies)) = upload.copies() else { continue };
                         let Some(texture) = upload.hosted.made() else { continue };
-                        for (subresource, footprint) in copies {
+                        for (subresource, mut footprint) in copies {
+                            if let Err(why) =
+                                validate_buffer_to_texture_copy(dst_desc, buf_cap, subresource, &mut footprint)
+                            {
+                                warn_skipped_upload_cmd("texture_drain_copy", why);
+                                continue;
+                            }
                             let to = D3D12_TEXTURE_COPY_LOCATION {
                                 pResource: std::mem::transmute_copy(texture),
                                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -18588,32 +19107,51 @@ impl Host {
                 } else if pre.is_none() {
                     self.mark_send_pending(crate::queues::SEND_EVENT_TEXTURES);
                 }
+                let mut seen_copy_ptrs = FastSet::with_capacity_and_hasher(direct_textures.len(), Default::default());
                 let to_copy: Vec<D3D12_RESOURCE_BARRIER> = direct_textures
                     .iter()
                     .filter_map(|(h, texture)| {
+                        if !seen_copy_ptrs.insert(texture.as_raw() as usize) {
+                            return None;
+                        }
                         // Recycled or `COMMON`-resting textures start in `rest()` or `first_state()`.
                         let state = if h.ready() { h.rest() } else { h.first_state() };
                         (state != D3D12_RESOURCE_STATE_COPY_DEST)
                             .then(|| transition(texture, state, D3D12_RESOURCE_STATE_COPY_DEST))
                     })
                     .collect();
+                let mut seen_read_ptrs = FastSet::with_capacity_and_hasher(direct_textures.len(), Default::default());
                 let to_read: Vec<D3D12_RESOURCE_BARRIER> = direct_textures
                     .iter()
                     .filter_map(|(h, texture)| {
+                        if !seen_read_ptrs.insert(texture.as_raw() as usize) {
+                            return None;
+                        }
                         let rest = h.rest();
                         (rest != D3D12_RESOURCE_STATE_COPY_DEST)
                             .then(|| transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, rest))
                     })
                     .collect();
-                let record_tex = |list: &ID3D12GraphicsCommandList| unsafe {
+                let mut drain_copies = 0u32;
+                let mut drain_skipped = 0u32;
+                let mut record_tex = |list: &ID3D12GraphicsCommandList| unsafe {
                     if !to_copy.is_empty() {
                         list.ResourceBarrier(&to_copy);
                     }
                     for &i in &direct_upload_indices {
                         let upload = &drained.uploads[i];
+                        let buf_cap = upload.buffer_capacity();
+                        let dst_desc = upload.hosted.desc();
                         let Some((buffer, copies)) = upload.copies() else { continue };
                         let Some(texture) = upload.hosted.made() else { continue };
-                        for (subresource, footprint) in copies {
+                        for (subresource, mut footprint) in copies {
+                            if let Err(why) =
+                                validate_buffer_to_texture_copy(dst_desc, buf_cap, subresource, &mut footprint)
+                            {
+                                drain_skipped = drain_skipped.saturating_add(1);
+                                warn_skipped_upload_cmd("texture_drain_direct", why);
+                                continue;
+                            }
                             let to = D3D12_TEXTURE_COPY_LOCATION {
                                 pResource: std::mem::transmute_copy(texture),
                                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -18625,6 +19163,7 @@ impl Host {
                                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
                             };
                             list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                            drain_copies = drain_copies.saturating_add(1);
                         }
                     }
                     if !to_read.is_empty() {
@@ -18633,6 +19172,15 @@ impl Host {
                 };
                 if let Some(batch) = pre {
                     record_tex(batch.list_for(crate::queues::SEND_EVENT_TEXTURES));
+                    batch.trace.last_step = "texture_drain";
+                    batch.trace.texture_drain_uploads = batch
+                        .trace
+                        .texture_drain_uploads
+                        .saturating_add(direct_upload_indices.len() as u32);
+                    batch.trace.texture_drain_copies =
+                        batch.trace.texture_drain_copies.saturating_add(drain_copies);
+                    batch.trace.skipped_invalid_cmds =
+                        batch.trace.skipped_invalid_cmds.saturating_add(drain_skipped);
                 } else {
                     let Some((lease, cmd)) = self.small_list() else {
                         fail(format_args!("no host list for the texture events' uploads"));
@@ -18867,7 +19415,15 @@ impl Host {
                     (|| -> windows::core::Result<()> {
                         for &(op_idx, dst) in &copy_ops {
                             if let Op::Upload { buffer, copies, .. } = &ops[op_idx] {
-                                for &(subresource, footprint) in copies {
+                                let dst_desc = seen[dst].hosted.desc();
+                                let buf_cap = buffer.capacity_bytes();
+                                for &(subresource, mut footprint) in copies {
+                                    if let Err(why) =
+                                        validate_buffer_to_texture_copy(dst_desc, buf_cap, subresource, &mut footprint)
+                                    {
+                                        warn_skipped_upload_cmd("mips_async_copy", why);
+                                        continue;
+                                    }
                                     let to = D3D12_TEXTURE_COPY_LOCATION {
                                         pResource: std::mem::transmute_copy(&seen[dst].texture),
                                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -18952,6 +19508,7 @@ impl Host {
             }
         }
         let gpu_scratch_ref = gpu_scratch.as_ref().map(|(b, _)| b);
+        let gpu_scratch_size = gpu_scratch.as_ref().map_or(0, |&(_, sz)| sz);
         // SAFETY: open DIRECT list owned exclusively by `larp-mips-encode`; all referenced
         // textures and upload buffers stay alive until spliced and retired on `larp-submit`.
         let recorded = unsafe {
@@ -18962,6 +19519,7 @@ impl Host {
                                   seen: &[Seen],
                                   ops: &[Op],
                                   gpu_scratch_ref: Option<&ID3D12Resource>,
+                                  gpu_scratch_size: u64,
                                   gpu_op_offsets: &FastMap<usize, u64>,
                                   barriers: &mut Vec<D3D12_RESOURCE_BARRIER>,
                                   wave: &mut Vec<(usize, Option<usize>, usize)>,
@@ -18976,7 +19534,15 @@ impl Host {
                     for &(op_idx, src_opt, dst) in wave.iter() {
                         match &ops[op_idx] {
                             Op::Upload { buffer, copies, .. } => {
-                                for &(subresource, footprint) in copies {
+                                let dst_desc = seen[dst].hosted.desc();
+                                let buf_cap = buffer.capacity_bytes();
+                                for &(subresource, mut footprint) in copies {
+                                    if let Err(why) =
+                                        validate_buffer_to_texture_copy(dst_desc, buf_cap, subresource, &mut footprint)
+                                    {
+                                        warn_skipped_upload_cmd("mips_async_upload", why);
+                                        continue;
+                                    }
                                     let to = D3D12_TEXTURE_COPY_LOCATION {
                                         pResource: std::mem::transmute_copy(&seen[dst].texture),
                                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -18996,8 +19562,22 @@ impl Host {
                                 else {
                                     continue;
                                 };
+                                let dst_desc = seen[dst].hosted.desc();
                                 for &(subresource, mut footprint) in &batch.copies {
-                                    footprint.Offset += slice_off;
+                                    let Some(off) = footprint.Offset.checked_add(slice_off) else {
+                                        warn_skipped_upload_cmd("mips_async_gpudetile", "offset overflow");
+                                        continue;
+                                    };
+                                    footprint.Offset = off;
+                                    if let Err(why) = validate_buffer_to_texture_copy(
+                                        dst_desc,
+                                        gpu_scratch_size,
+                                        subresource,
+                                        &mut footprint,
+                                    ) {
+                                        warn_skipped_upload_cmd("mips_async_gpudetile", why);
+                                        continue;
+                                    }
                                     let to = D3D12_TEXTURE_COPY_LOCATION {
                                         pResource: std::mem::transmute_copy(&seen[dst].texture),
                                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -19013,7 +19593,22 @@ impl Host {
                             }
                             Op::Copy { subresources, .. } => {
                                 let src = src_opt.unwrap();
+                                let src_desc = seen[src].hosted.desc();
+                                let dst_desc = seen[dst].hosted.desc();
+                                let src_raw = seen[src].texture.as_raw() as usize;
+                                let dst_raw = seen[dst].texture.as_raw() as usize;
                                 for &(source, destination) in subresources {
+                                    if let Err(why) = validate_texture_to_texture_copy(
+                                        src_desc,
+                                        dst_desc,
+                                        src_raw,
+                                        dst_raw,
+                                        source,
+                                        destination,
+                                    ) {
+                                        warn_skipped_upload_cmd("mips_async_texcopy", why);
+                                        continue;
+                                    }
                                     let to = D3D12_TEXTURE_COPY_LOCATION {
                                         pResource: std::mem::transmute_copy(&seen[dst].texture),
                                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -19052,7 +19647,7 @@ impl Host {
                                 role.resize(seen.len(), 0);
                             }
                             if role[dst] == 1 {
-                                flush_wave(list, &seen, &ops, gpu_scratch_ref, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls);
+                                flush_wave(list, &seen, &ops, gpu_scratch_ref, gpu_scratch_size, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls);
                             }
                             move_to(&mut seen, dst, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             role[dst] = 2;
@@ -19072,7 +19667,7 @@ impl Host {
                                 role.resize(seen.len(), 0);
                             }
                             if role[dst] == 1 {
-                                flush_wave(list, &seen, &ops, gpu_scratch_ref, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls);
+                                flush_wave(list, &seen, &ops, gpu_scratch_ref, gpu_scratch_size, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls);
                             }
                             move_to(&mut seen, dst, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             role[dst] = 2;
@@ -19085,11 +19680,17 @@ impl Host {
                             ) else {
                                 continue;
                             };
+                            if src == dst || seen[src].texture.as_raw() == seen[dst].texture.as_raw() {
+                                // Never emit conflicting COPY_SOURCE + COPY_DEST transitions on the
+                                // same ALL_SUBRESOURCES resource in a single ResourceBarrier call.
+                                warn_skipped_upload_cmd("mips_async_texcopy", "src and dst are identical texture");
+                                continue;
+                            }
                             if role.len() < seen.len() {
                                 role.resize(seen.len(), 0);
                             }
-                            if src == dst || role[src] == 2 || role[dst] == 1 {
-                                flush_wave(list, &seen, &ops, gpu_scratch_ref, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls);
+                            if role[src] == 2 || role[dst] == 1 {
+                                flush_wave(list, &seen, &ops, gpu_scratch_ref, gpu_scratch_size, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls);
                             }
                             move_to(&mut seen, src, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
                             move_to(&mut seen, dst, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
@@ -19107,7 +19708,7 @@ impl Host {
                     }
                 }
                 if !wave.is_empty() {
-                    flush_wave(list, &seen, &ops, gpu_scratch_ref, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls);
+                    flush_wave(list, &seen, &ops, gpu_scratch_ref, gpu_scratch_size, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls);
                 }
                 for i in 0..seen.len() {
                     let rest = seen[i].hosted.rest();
@@ -19535,7 +20136,18 @@ impl Host {
                         (|| -> windows::core::Result<()> {
                             for &(op_idx, dst) in &copy_ops {
                                 if let Op::Upload { buffer, copies, .. } = &ops[op_idx] {
-                                    for &(subresource, footprint) in copies {
+                                    let dst_desc = seen[dst].hosted.desc();
+                                    let buf_cap = buffer.capacity_bytes();
+                                    for &(subresource, mut footprint) in copies {
+                                        if let Err(why) = validate_buffer_to_texture_copy(
+                                            dst_desc,
+                                            buf_cap,
+                                            subresource,
+                                            &mut footprint,
+                                        ) {
+                                            warn_skipped_upload_cmd("mips_inline_copy", why);
+                                            continue;
+                                        }
                                         let to = D3D12_TEXTURE_COPY_LOCATION {
                                             pResource: std::mem::transmute_copy(&seen[dst].texture),
                                             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -19685,6 +20297,8 @@ impl Host {
             }
         }
         let gpu_scratch_ref = gpu_scratch.as_ref().map(|(b, _)| b);
+        let gpu_scratch_size = gpu_scratch.as_ref().map_or(0, |&(_, sz)| sz);
+        let mut inline_skipped = 0u32;
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
@@ -19702,12 +20316,14 @@ impl Host {
                                   seen: &[Seen],
                                   ops: &[Op],
                                   gpu_scratch_ref: Option<&ID3D12Resource>,
+                                  gpu_scratch_size: u64,
                                   gpu_op_offsets: &FastMap<usize, u64>,
                                   barriers: &mut Vec<D3D12_RESOURCE_BARRIER>,
                                   wave: &mut Vec<(usize, Option<usize>, usize)>,
                                   role: &mut [u8],
                                   waves: &mut u32,
-                                  barrier_calls: &mut u32| {
+                                  barrier_calls: &mut u32,
+                                  skipped: &mut u32| {
                     if !barriers.is_empty() {
                         list.ResourceBarrier(barriers);
                         *barrier_calls += 1;
@@ -19716,7 +20332,16 @@ impl Host {
                     for &(op_idx, src_opt, dst) in wave.iter() {
                         match &ops[op_idx] {
                             Op::Upload { buffer, copies, .. } => {
-                                for &(subresource, footprint) in copies {
+                                let dst_desc = seen[dst].hosted.desc();
+                                let buf_cap = buffer.capacity_bytes();
+                                for &(subresource, mut footprint) in copies {
+                                    if let Err(why) =
+                                        validate_buffer_to_texture_copy(dst_desc, buf_cap, subresource, &mut footprint)
+                                    {
+                                        *skipped = skipped.saturating_add(1);
+                                        warn_skipped_upload_cmd("mips_inline_upload", why);
+                                        continue;
+                                    }
                                     let to = D3D12_TEXTURE_COPY_LOCATION {
                                         pResource: std::mem::transmute_copy(&seen[dst].texture),
                                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -19736,8 +20361,24 @@ impl Host {
                                 else {
                                     continue;
                                 };
+                                let dst_desc = seen[dst].hosted.desc();
                                 for &(subresource, mut footprint) in &batch.copies {
-                                    footprint.Offset += slice_off;
+                                    let Some(off) = footprint.Offset.checked_add(slice_off) else {
+                                        *skipped = skipped.saturating_add(1);
+                                        warn_skipped_upload_cmd("mips_inline_gpudetile", "offset overflow");
+                                        continue;
+                                    };
+                                    footprint.Offset = off;
+                                    if let Err(why) = validate_buffer_to_texture_copy(
+                                        dst_desc,
+                                        gpu_scratch_size,
+                                        subresource,
+                                        &mut footprint,
+                                    ) {
+                                        *skipped = skipped.saturating_add(1);
+                                        warn_skipped_upload_cmd("mips_inline_gpudetile", why);
+                                        continue;
+                                    }
                                     let to = D3D12_TEXTURE_COPY_LOCATION {
                                         pResource: std::mem::transmute_copy(&seen[dst].texture),
                                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -19753,7 +20394,23 @@ impl Host {
                             }
                             Op::Copy { subresources, .. } => {
                                 let src = src_opt.unwrap();
+                                let src_desc = seen[src].hosted.desc();
+                                let dst_desc = seen[dst].hosted.desc();
+                                let src_raw = seen[src].texture.as_raw() as usize;
+                                let dst_raw = seen[dst].texture.as_raw() as usize;
                                 for &(source, destination) in subresources {
+                                    if let Err(why) = validate_texture_to_texture_copy(
+                                        src_desc,
+                                        dst_desc,
+                                        src_raw,
+                                        dst_raw,
+                                        source,
+                                        destination,
+                                    ) {
+                                        *skipped = skipped.saturating_add(1);
+                                        warn_skipped_upload_cmd("mips_inline_texcopy", why);
+                                        continue;
+                                    }
                                     let to = D3D12_TEXTURE_COPY_LOCATION {
                                         pResource: std::mem::transmute_copy(&seen[dst].texture),
                                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -19792,7 +20449,7 @@ impl Host {
                                 role.resize(seen.len(), 0);
                             }
                             if role[dst] == 1 {
-                                flush_wave(&list, &seen, &ops, gpu_scratch_ref, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls);
+                                flush_wave(&list, &seen, &ops, gpu_scratch_ref, gpu_scratch_size, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls, &mut inline_skipped);
                             }
                             move_to(&mut seen, dst, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             role[dst] = 2;
@@ -19812,7 +20469,7 @@ impl Host {
                                 role.resize(seen.len(), 0);
                             }
                             if role[dst] == 1 {
-                                flush_wave(&list, &seen, &ops, gpu_scratch_ref, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls);
+                                flush_wave(&list, &seen, &ops, gpu_scratch_ref, gpu_scratch_size, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls, &mut inline_skipped);
                             }
                             move_to(&mut seen, dst, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             role[dst] = 2;
@@ -19825,11 +20482,18 @@ impl Host {
                             ) else {
                                 continue;
                             };
+                            if src == dst || seen[src].texture.as_raw() == seen[dst].texture.as_raw() {
+                                // Never emit conflicting COPY_SOURCE + COPY_DEST transitions on the
+                                // same ALL_SUBRESOURCES resource in a single ResourceBarrier call.
+                                inline_skipped = inline_skipped.saturating_add(1);
+                                warn_skipped_upload_cmd("mips_inline_texcopy", "src and dst are identical texture");
+                                continue;
+                            }
                             if role.len() < seen.len() {
                                 role.resize(seen.len(), 0);
                             }
-                            if src == dst || role[src] == 2 || role[dst] == 1 {
-                                flush_wave(&list, &seen, &ops, gpu_scratch_ref, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls);
+                            if role[src] == 2 || role[dst] == 1 {
+                                flush_wave(&list, &seen, &ops, gpu_scratch_ref, gpu_scratch_size, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls, &mut inline_skipped);
                             }
                             move_to(&mut seen, src, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
                             move_to(&mut seen, dst, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
@@ -19847,7 +20511,7 @@ impl Host {
                     }
                 }
                 if !wave.is_empty() {
-                    flush_wave(&list, &seen, &ops, gpu_scratch_ref, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls);
+                    flush_wave(&list, &seen, &ops, gpu_scratch_ref, gpu_scratch_size, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls, &mut inline_skipped);
                 }
                 for i in 0..seen.len() {
                     let rest = seen[i].hosted.rest();
@@ -19884,6 +20548,11 @@ impl Host {
             Ok(b) => b,
             Err(e) => fail(format_args!("the mip handles' copies could not be sent ({e})")),
         };
+        if let Some(batch) = pre.as_deref_mut() {
+            batch.trace.last_step = "mips_inline";
+            batch.trace.mips_inline_ops = batch.trace.mips_inline_ops.saturating_add(ops_len as u32);
+            batch.trace.skipped_invalid_cmds = batch.trace.skipped_invalid_cmds.saturating_add(inline_skipped);
+        }
         let t_record = hitch_on.then(std::time::Instant::now);
         for s in &seen {
             s.hosted.drained();
@@ -20015,6 +20684,7 @@ impl Host {
                 })
             })
         };
+        let mut copy_first_feed_count = 0u32;
         let uploads = if copy_first_feed_on && !crate::draw::is_null_exec() {
             let mut host_counts: FastMap<usize, u32> =
                 FastMap::with_capacity_and_hasher(uploads.len(), Default::default());
@@ -20025,15 +20695,17 @@ impl Host {
             let mut gfx_uploads = Vec::with_capacity(uploads.len());
             for u in uploads {
                 let ptr = std::sync::Arc::as_ptr(&u.host) as usize;
+                // SAFETY: live D3D12 texture owned by `u.host`.
+                let d = unsafe { u.host.texture.GetDesc() };
                 let eligible = u.first_feed
                     && host_counts.get(&ptr).copied().unwrap_or(0) == 1
-                    && (u.host.flags() & 0x2) == 0
+                    && crate::resource::copy_queue_eligible(&d)
                     && u.host
                         .layouts()
                         .iter()
                         .all(|&(_, l)| l == crate::barriers::LAYOUT_COMMON);
                 if eligible {
-                    copy_uploads.push(u);
+                    copy_uploads.push((u, d));
                 } else {
                     gfx_uploads.push(u);
                 }
@@ -20041,14 +20713,22 @@ impl Host {
             if !copy_uploads.is_empty()
                 && let Some((lease, copy_cmd)) = self.copy_list()
             {
+                copy_first_feed_count = copy_uploads.len() as u32;
                 let mut total_bytes: usize = 0;
                 // SAFETY: open COPY list; resources are kept alive until `copy_fence` / `number`.
                 let recorded = unsafe {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
-                        for u in &copy_uploads {
+                        for (u, dst_desc) in &copy_uploads {
                             total_bytes = total_bytes.saturating_add(u.len as usize);
                             let from_buf = u.buffer.resource();
-                            for &(subresource, footprint) in &u.copies {
+                            let buf_cap = u.buffer.capacity_bytes();
+                            for &(subresource, mut footprint) in &u.copies {
+                                if let Err(why) =
+                                    validate_buffer_to_texture_copy(dst_desc, buf_cap, subresource, &mut footprint)
+                                {
+                                    warn_skipped_upload_cmd("object_send_copy_ff", why);
+                                    continue;
+                                }
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
                                     pResource: std::mem::transmute_copy(&u.host.texture),
                                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -20072,6 +20752,7 @@ impl Host {
                 if let Err(e) = recorded {
                     fail(format_args!("copy-queue first_feed object upload failed to record ({e})"));
                 }
+                let copy_uploads: Vec<_> = copy_uploads.into_iter().map(|(u, _)| u).collect();
                 if async_copy_submit_on() {
                     let signal_copy_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
                     enqueue_copy_job(CopyJob::FrameTextureCopyList {
@@ -20104,12 +20785,18 @@ impl Host {
                     }
                 }
             } else if !copy_uploads.is_empty() {
-                gfx_uploads.extend(copy_uploads);
+                gfx_uploads.extend(copy_uploads.into_iter().map(|(u, _)| u));
             }
             gfx_uploads
         } else {
             uploads
         };
+        if let Some(batch) = pre.as_deref_mut()
+            && copy_first_feed_count > 0
+        {
+            batch.trace.object_copy_first_feed =
+                batch.trace.object_copy_first_feed.saturating_add(copy_first_feed_count);
+        }
         if uploads.is_empty() {
             return Vec::new();
         }
@@ -20142,25 +20829,70 @@ impl Host {
         }
         let t2 = hitch.then(std::time::Instant::now);
         // Each unique texture is taken once to the copy layout and once out of it.
+        // Sanitize enhanced texture barriers for `DIRECT` lists: remap any
+        // `COMPUTE_QUEUE_*` layouts (illegal on `DIRECT` lists -> `E_INVALIDARG 0x80070057`
+        // on `Close()`) and settle `LAYOUT_UNDEFINED` write-backs in `LAYOUT_COMMON`
+        // so freshly uploaded bytes are preserved.
         let mut to_copy = Vec::with_capacity(unique_hosts.len());
         let mut back = Vec::with_capacity(unique_hosts.len());
+        let mut sanitized_barriers = 0u32;
+        let mut dst_descs: FastMap<usize, D3D12_RESOURCE_DESC> =
+            FastMap::with_capacity_and_hasher(unique_hosts.len(), Default::default());
         let subresources: usize = uploads.iter().map(|u| u.copies.len()).sum();
         for host_tex in &unique_hosts {
-            let (there, from) = crate::barriers::bracket(host_tex, crate::barriers::ACCESS_COPY_DEST);
+            let ptr = std::sync::Arc::as_ptr(host_tex) as usize;
+            // SAFETY: live D3D12 texture owned by `host_tex`.
+            dst_descs.insert(ptr, unsafe { host_tex.texture.GetDesc() });
+            if host_tex.rest().is_some() {
+                sanitized_barriers = sanitized_barriers.saturating_add(1);
+                warn_skipped_upload_cmd("object_send_bracket", "skipped enhanced barrier on legacy-state texture");
+                continue;
+            }
+            let (mut there, mut from) = crate::barriers::bracket(host_tex, crate::barriers::ACCESS_COPY_DEST);
+            let (san, state_updates) = sanitize_direct_bracket_pair(&mut there, &mut from, host_tex.shape(), true);
+            sanitized_barriers = sanitized_barriers.saturating_add(san);
+            for (sub, layout) in state_updates {
+                host_tex.stated(sub, layout);
+            }
             to_copy.extend(there);
             back.extend(from);
         }
         let staged = self.stage_objects(number, &uploads);
-        let record_objs = |list: &ID3D12GraphicsCommandList| unsafe {
-            crate::barriers::record_textures(list, &to_copy);
+        let stage_width = staged
+            .as_ref()
+            // SAFETY: live D3D12 staging buffer.
+            .map_or(0, |(stage, _)| unsafe { stage.buffer().GetDesc().Width });
+        let mut obj_copies = 0u32;
+        let mut obj_skipped = 0u32;
+        let barrier_count = (to_copy.len() + back.len()) as u32;
+        let mut record_objs = |cmd: &SmallCmd| unsafe {
+            crate::barriers::record_textures7(&cmd.list7, &to_copy);
             for (idx, u) in uploads.iter().enumerate() {
+                let ptr = std::sync::Arc::as_ptr(&u.host) as usize;
+                let Some(dst_desc) = dst_descs.get(&ptr) else {
+                    obj_skipped = obj_skipped.saturating_add(1);
+                    continue;
+                };
                 for &(subresource, mut footprint) in &u.copies {
-                    let from_buf = if let Some((stage, places)) = staged.as_ref() {
-                        footprint.Offset = footprint.Offset - u.at + places[idx];
-                        stage.buffer()
+                    let (from_buf, buf_cap) = if let Some((stage, places)) = staged.as_ref() {
+                        let Some(rel) = footprint.Offset.checked_sub(u.at).and_then(|d| d.checked_add(places[idx]))
+                        else {
+                            obj_skipped = obj_skipped.saturating_add(1);
+                            warn_skipped_upload_cmd("object_send_staged", "staged footprint offset under/overflow");
+                            continue;
+                        };
+                        footprint.Offset = rel;
+                        (stage.buffer(), stage_width)
                     } else {
-                        u.buffer.resource()
+                        (u.buffer.resource(), u.buffer.capacity_bytes())
                     };
+                    if let Err(why) =
+                        validate_buffer_to_texture_copy(dst_desc, buf_cap, subresource, &mut footprint)
+                    {
+                        obj_skipped = obj_skipped.saturating_add(1);
+                        warn_skipped_upload_cmd("object_send", why);
+                        continue;
+                    }
                     let to = D3D12_TEXTURE_COPY_LOCATION {
                         pResource: std::mem::transmute_copy(&u.host.texture),
                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -20171,25 +20903,33 @@ impl Host {
                         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
                     };
-                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                    cmd.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                    obj_copies = obj_copies.saturating_add(1);
                 }
             }
-            crate::barriers::record_textures(list, &back);
+            crate::barriers::record_textures7(&cmd.list7, &back);
         };
         let batched = pre.is_some();
         let t3 = hitch.then(std::time::Instant::now);
         if let Some(batch) = pre.as_deref_mut() {
             if any_bindless {
-                record_objs(batch.list_for(crate::queues::SEND_OBJECT_TEXTURES));
+                record_objs(batch.cmd_for(crate::queues::SEND_OBJECT_TEXTURES));
             } else {
-                record_objs(batch.list_without_sends_at());
+                record_objs(batch.cmd_without_sends_at());
             }
+            batch.trace.last_step = "object_send";
+            batch.trace.object_uploads = batch.trace.object_uploads.saturating_add(uploads.len() as u32);
+            batch.trace.object_copies = batch.trace.object_copies.saturating_add(obj_copies);
+            batch.trace.object_barriers = batch.trace.object_barriers.saturating_add(barrier_count);
+            batch.trace.object_sanitized_barriers =
+                batch.trace.object_sanitized_barriers.saturating_add(sanitized_barriers);
+            batch.trace.skipped_invalid_cmds = batch.trace.skipped_invalid_cmds.saturating_add(obj_skipped);
         } else {
             let Some((lease, cmd)) = self.small_list() else {
                 fail(format_args!("no host list for the texture events' uploads into texture objects"));
             };
             crate::cardzones::layer(&cmd.list, true, "layer: uploads into texture objects");
-            record_objs(&cmd.list);
+            record_objs(&cmd);
             crate::cardzones::layer_close(&cmd.list);
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -23872,7 +24612,10 @@ impl Host {
         if crate::placedrt::has_pending() {
             if let Some(pre) = pre_lists.as_mut() {
                 let mut retained = Vec::new();
-                if crate::placedrt::drain_into(self, pre.list7_for(SEND_PLACED_RT), &mut retained) > 0 {
+                let cleared = crate::placedrt::drain_into(self, pre.list7_for(SEND_PLACED_RT), &mut retained);
+                if cleared > 0 {
+                    pre.trace.last_step = "placedrt";
+                    pre.trace.placedrt_clears = pre.trace.placedrt_clears.saturating_add(cleared as u32);
                     pre.hold_resources(retained);
                 }
             } else {
@@ -24471,7 +25214,10 @@ impl Host {
                     && lists.first().is_some_and(Option::is_none)
                 {
                     let (_, mut work) = pending_preludes.remove(0);
+                    let work_n = work.len() as u32;
                     Self::record_prelude(pre.open_cmd(), &mut work);
+                    pre.trace.last_step = "prelude_merge";
+                    pre.trace.prelude_work_items = pre.trace.prelude_work_items.saturating_add(work_n);
                     recycle_prelude_vec(work, free_prelude_vecs);
                     merged_slot0_into_pre = true;
                 } else if let Some(solo) = leading_solo.take()
@@ -24481,7 +25227,10 @@ impl Host {
                     let mut work = free_prelude_vecs.pop().unwrap_or_default();
                     queue_barriers(&mut work, batches);
                     if !work.is_empty() {
+                        let work_n = work.len() as u32;
                         Self::record_prelude(pre.open_cmd(), &mut work);
+                        pre.trace.last_step = "prelude_merge";
+                        pre.trace.prelude_work_items = pre.trace.prelude_work_items.saturating_add(work_n);
                     }
                     recycle_prelude_vec(work, free_prelude_vecs);
                     crate::allocators::skipped();
@@ -24493,7 +25242,10 @@ impl Host {
                     let mut work = free_prelude_vecs.pop().unwrap_or_default();
                     queue_barriers(&mut work, batches);
                     if !work.is_empty() {
+                        let work_n = work.len() as u32;
                         Self::record_prelude(pre.open_cmd(), &mut work);
+                        pre.trace.last_step = "prelude_merge";
+                        pre.trace.prelude_work_items = pre.trace.prelude_work_items.saturating_add(work_n);
                     }
                     recycle_prelude_vec(work, free_prelude_vecs);
                     crate::allocators::skipped();
@@ -33460,8 +34212,16 @@ impl Host {
                 crate::barriers::ACCESS_SHADER_RESOURCE
             };
             let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
+            let (_, shown_updates) = sanitize_direct_bracket_pair(&mut read, &mut unread, shown.shape(), false);
+            for (sub, layout) in shown_updates {
+                shown.stated(sub, layout);
+            }
             for plane in &over {
-                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
+                let (mut there, mut from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
+                let (_, plane_updates) = sanitize_direct_bracket_pair(&mut there, &mut from, plane.0.shape(), false);
+                for (sub, layout) in plane_updates {
+                    plane.0.stated(sub, layout);
+                }
                 read.extend(there);
                 unread.extend(from);
             }
@@ -39242,5 +40002,190 @@ mod pending_write_tests {
         assert!(HOLDING_SCREEN.with(std::cell::Cell::get));
         drop(guard);
         assert!(!HOLDING_SCREEN.with(std::cell::Cell::get));
+    }
+
+    #[test]
+    fn direct_bracket_sanitizer_remaps_compute_queue_layouts_and_undefined_writebacks() {
+        const ACCESS_NO_ACCESS: u32 = D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32;
+        let compute_uav = D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS.0 as u32;
+        let compute_srv = D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE.0 as u32;
+        let compute_gr = D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ.0 as u32;
+        let compute_cs = D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE.0 as u32;
+        let shape = [1, 1, 1];
+
+        // Case 1: shallow-water UAV texture left in COMPUTE_QUEUE_UNORDERED_ACCESS (26)
+        // bracketed on a DIRECT PreBatch list (`object_send`) -> remapped to universal UNORDERED_ACCESS (3).
+        let mut there = vec![crate::barriers::texture_for_test(
+            [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
+            [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COPY_DEST],
+            [compute_uav, crate::barriers::LAYOUT_COPY_DEST],
+            0x1000,
+            crate::barriers::WHOLE,
+        )];
+        let mut from = vec![crate::barriers::texture_for_test(
+            [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
+            [crate::barriers::ACCESS_COPY_DEST, crate::barriers::ACCESS_COMMON],
+            [crate::barriers::LAYOUT_COPY_DEST, compute_uav],
+            0x1000,
+            crate::barriers::WHOLE,
+        )];
+        let (san, updates) = sanitize_direct_bracket_pair(&mut there, &mut from, shape, true);
+        assert_eq!(san, 2);
+        assert_eq!(there.len(), 1);
+        assert_eq!(from.len(), 1);
+        assert_eq!(there[0].layout, [crate::barriers::LAYOUT_UNORDERED_ACCESS, crate::barriers::LAYOUT_COPY_DEST]);
+        assert_eq!(from[0].layout, [crate::barriers::LAYOUT_COPY_DEST, crate::barriers::LAYOUT_UNORDERED_ACCESS]);
+        assert_eq!(updates, vec![(crate::barriers::WHOLE, crate::barriers::LAYOUT_UNORDERED_ACCESS)]);
+
+        // Verify all remaining COMPUTE_QUEUE_* variants remap cleanly off 24..=29.
+        for (raw, expected) in [
+            (compute_srv, crate::barriers::LAYOUT_SHADER_RESOURCE),
+            (compute_gr, crate::barriers::LAYOUT_GENERIC_READ),
+            (compute_cs, crate::barriers::LAYOUT_COPY_SOURCE),
+            (31u32, crate::barriers::LAYOUT_COMMON),
+        ] {
+            assert_eq!(direct_legal_layout(raw), (expected, true));
+        }
+
+        // Case 2: LAYOUT_UNDEFINED upload bracket settles back in LAYOUT_COMMON (never discards upload).
+        let mut there_u = vec![crate::barriers::texture_for_test(
+            [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
+            [ACCESS_NO_ACCESS, crate::barriers::ACCESS_COPY_DEST],
+            [crate::barriers::LAYOUT_UNDEFINED, crate::barriers::LAYOUT_COPY_DEST],
+            0x2000,
+            crate::barriers::WHOLE,
+        )];
+        let mut from_u = vec![crate::barriers::texture_for_test(
+            [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
+            [crate::barriers::ACCESS_COPY_DEST, ACCESS_NO_ACCESS],
+            [crate::barriers::LAYOUT_COPY_DEST, crate::barriers::LAYOUT_UNDEFINED],
+            0x2000,
+            crate::barriers::WHOLE,
+        )];
+        let (san_u, upd_u) = sanitize_direct_bracket_pair(&mut there_u, &mut from_u, shape, true);
+        assert_eq!(san_u, 1);
+        assert_eq!(there_u[0].layout, [crate::barriers::LAYOUT_UNDEFINED, crate::barriers::LAYOUT_COPY_DEST]);
+        assert_eq!(there_u[0].access[0], ACCESS_NO_ACCESS);
+        assert_eq!(from_u[0].layout, [crate::barriers::LAYOUT_COPY_DEST, crate::barriers::LAYOUT_COMMON]);
+        assert_eq!(from_u[0].access[1], crate::barriers::ACCESS_COMMON);
+        assert_eq!(upd_u, vec![(crate::barriers::WHOLE, crate::barriers::LAYOUT_COMMON)]);
+
+        // Case 3: out-of-range subresource barrier is dropped instead of poisoning PreBatch.
+        let mut oob_there = vec![crate::barriers::texture_for_test(
+            [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
+            [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COPY_DEST],
+            [crate::barriers::LAYOUT_SHADER_RESOURCE, crate::barriers::LAYOUT_COPY_DEST],
+            0x3000,
+            [5, 0, 0, 0, 0, 0],
+        )];
+        let mut oob_from = Vec::new();
+        let (san_oob, _) = sanitize_direct_bracket_pair(&mut oob_there, &mut oob_from, [1, 1, 1], true);
+        assert_eq!(san_oob, 1);
+        assert!(oob_there.is_empty());
+    }
+
+    #[test]
+    fn copy_validators_catch_invalid_prebatch_commands_and_upgrade_typeless() {
+        let tex_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 512,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                Width: 256,
+                Height: 256,
+                Depth: 1,
+                RowPitch: 1024,
+            },
+        };
+        assert!(validate_buffer_to_texture_copy(&tex_desc, 512 + 256 * 1024, 0, &mut fp).is_ok());
+        assert_eq!(fp.Footprint.Format, DXGI_FORMAT_R32_FLOAT);
+
+        // Buffer overrun, unaligned offset, OOB subresource, MSAA destination rejected.
+        assert!(validate_buffer_to_texture_copy(&tex_desc, 512 + 256 * 1024 - 1, 0, &mut fp).is_err());
+        assert!(validate_buffer_to_texture_copy(&tex_desc, 1 << 20, 1, &mut fp).is_err());
+        fp.Offset = 256;
+        assert!(validate_buffer_to_texture_copy(&tex_desc, 1 << 20, 0, &mut fp).is_err());
+        fp.Offset = 0;
+        let mut msaa = tex_desc;
+        msaa.SampleDesc.Count = 4;
+        assert!(validate_buffer_to_texture_copy(&msaa, 1 << 20, 0, &mut fp).is_err());
+
+        // BC7 1x1 mip uses 4x4 block footprint -> must be accepted!
+        let bc7_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 16,
+            Height: 16,
+            DepthOrArraySize: 1,
+            MipLevels: 5,
+            Format: DXGI_FORMAT_BC7_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let mut bc7_mip4 = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: DXGI_FORMAT_BC7_UNORM,
+                Width: 4,
+                Height: 4,
+                Depth: 1,
+                RowPitch: 256,
+            },
+        };
+        assert!(validate_buffer_to_texture_copy(&bc7_desc, 256, 4, &mut bc7_mip4).is_ok());
+
+        // Texture-to-texture self-copy & OOB checks.
+        assert!(validate_texture_to_texture_copy(&tex_desc, &tex_desc, 0x100, 0x100, 0, 0).is_err());
+        assert!(validate_texture_to_texture_copy(&tex_desc, &tex_desc, 0x100, 0x200, 0, 0).is_ok());
+        assert!(validate_texture_to_texture_copy(&tex_desc, &tex_desc, 0x100, 0x200, 1, 0).is_err());
+
+        // Buffer copy bounds & overlap checks.
+        assert!(validate_buffer_copy(0x10, 4096, 0, 0x20, 4096, 0, 0).is_err());
+        assert!(validate_buffer_copy(0x10, 4096, 4000, 0x20, 4096, 0, 128).is_err());
+        assert!(validate_buffer_copy(0x10, 4096, 100, 0x10, 4096, 150, 100).is_err());
+        assert!(validate_buffer_copy(0x10, 4096, 0, 0x10, 4096, 256, 256).is_ok());
+    }
+
+    #[test]
+    fn prebatch_trace_summary_preserves_exit_code_prefix_and_metadata() {
+        let trace = PreBatchTrace {
+            opened_lists: 1,
+            reused_list: true,
+            last_step: "object_send",
+            placedrt_clears: 2,
+            object_uploads: 10,
+            object_copies: 10,
+            object_barriers: 20,
+            object_sanitized_barriers: 4,
+            object_copy_first_feed: 0,
+            mips_inline_ops: 0,
+            mips_prepared_spliced: 1,
+            texture_drain_uploads: 3,
+            texture_drain_copies: 5,
+            owned_readback_copies: 1,
+            prelude_work_items: 2,
+            skipped_invalid_cmds: 1,
+            rr_active: true,
+            water_clears_total: 1,
+        };
+        let summary = trace.summary(777, 0x15, 190000);
+        let msg = format!(
+            "the pre-submission upload batch did not close (The parameter is incorrect. (0x80070057)) [{summary}]"
+        );
+        assert!(msg.starts_with("the pre-submission upload batch did not close (The parameter is incorrect. (0x80070057))"));
+        assert!(msg.contains("list_type=DIRECT"));
+        assert!(msg.contains("last_step=object_send"));
+        assert!(msg.contains("rr_active=true"));
+        assert!(msg.contains("water_clears=1"));
+        assert!(msg.contains("obj_bar=20(san=4)"));
+        assert!(msg.contains("skipped=1"));
     }
 }
