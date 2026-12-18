@@ -444,7 +444,10 @@ unsafe fn probe_shader_param_hit(
                 // and skip loading `val` whenever key or low tag bits reject the slot.
                 let pair_p = (table.add(usize::from(off)) as *const u32).add(usize::from(slot) * 2);
                 let packed = pair_p.read();
-                if (packed & !3u32) == (needle << 2) {
+                // `needle` is already 30-bit (`key & 0x3fff_ffff`), so `(packed >> 2) == needle`
+                // compares directly against the register-resident `needle` instead of spilling
+                // `needle << 2` onto the stack in `lookup_shader_param_multi_avx2`.
+                if (packed >> 2) == needle {
                     return Some((packed & 3) == 0 && pair_p.add(1).read() != u32::MAX);
                 }
             } else {
