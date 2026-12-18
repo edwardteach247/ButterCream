@@ -24,6 +24,7 @@
 #include "D3D12MemAlloc.h"
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <mutex>
 #include <new>
 #include <tuple>
@@ -142,18 +143,44 @@ struct AllocInfoCached {
 };
 
 static const size_t ALLOC_INFO_CACHE_CAP = 16384;
-static const size_t TLS_INFO_SLOTS = 128;
+static const size_t TLS_INFO_SLOTS = 512;
 
 typedef int (*LarpMayGrowFn)(UINT64 block_bytes);
 
-static const int POOL_COUNT = 7;
-// Pool [2] holds regular RT/DS targets; Pool [6] holds large/MSAA RT/DS targets;
-// neither target pool is relocated by compaction.
+// Pool layout:
+//  [0]     regular non-RT/DS <= 512 KiB (or all regular non-RT/DS when !sharded)
+//  [1]     regular non-RT/DS > 512 KiB
+//  [2]     RT/DS targets (MSAA allowed, optional high residency priority)
+//  [3..7]  4 KiB/tight small non-RT/DS <= 16 KiB (up to 4 thread-sticky shards of `small_block`;
+//          1 shard on low-VRAM 8 GB GPUs so peak slack is <= prior single-pool slack)
+//  [7..9]  4 KiB/tight small non-RT/DS 16..128 KiB (up to 2 thread-sticky shards of `small_block`;
+//          1 shard on low-VRAM 8 GB GPUs)
+//  [9]     4 KiB/tight small non-RT/DS 128 KiB..1 MiB (`block`)
+//  [10]    large non-RT/DS (> block, up to large_block = max(2*block, 64 MiB))
+//  [11]    large / MSAA RT/DS targets (up to large_block, eliminates CreateCommittedResource3)
+static const int REGULAR_SMALL_POOL = 0;
+static const int REGULAR_LARGE_POOL = 1;
 static const int TARGET_POOL = 2;
-static const int LARGE_NON_RT_POOL = 5;
-static const int LARGE_RT_DS_POOL = 6;
+static const int SMALL_TINY_BASE = 3;
+static const int SMALL_TINY_SHARDS = 4;
+static const int SMALL_MID_BASE = 7;
+static const int SMALL_MID_SHARDS = 2;
+static const int SMALL_LARGE_POOL = 9;
+static const int LARGE_NON_RT_POOL = 10;
+static const int LARGE_RT_DS_POOL = 11;
+static const int POOL_COUNT = 12;
+
 static const UINT64 REGULAR_SPLIT_BYTES = 512ULL << 10;
-static const UINT64 SMALL_SPLIT_BYTES = 16ULL << 10;
+static const UINT64 SMALL_TINY_SPLIT_BYTES = 16ULL << 10;
+static const UINT64 SMALL_MID_SPLIT_BYTES = 128ULL << 10;
+
+static UINT64 small_block_for(UINT64 block) {
+    const UINT64 quarter = block / 4ULL;
+    const UINT64 lo = 4ULL << 20;
+    const UINT64 hi = 16ULL << 20;
+    const UINT64 clamped = quarter < lo ? lo : (quarter > hi ? hi : quarter);
+    return clamped < block ? clamped : block;
+}
 
 static UINT64 large_block_for(UINT64 block) {
     const UINT64 doubled = block * 2ULL;
@@ -163,84 +190,58 @@ static UINT64 large_block_for(UINT64 block) {
 
 struct Heaps {
     D3D12MA::Allocator* allocator;
-    // [0] regular non-RT/DS <= 512 KiB (or all regular non-RT/DS when !sharded),
-    // [1] regular non-RT/DS > 512 KiB,
-    // [2] RT/DS targets (MSAA allowed, optional high residency priority),
-    // [3] 4 KiB small non-RT/DS <= 16 KiB (or all 4 KiB small when !sharded),
-    // [4] 4 KiB small non-RT/DS > 16 KiB,
-    // [5] large non-RT/DS (> block, up to large_block = max(2*block, 64 MiB)),
-    // [6] large / MSAA RT/DS targets (up to large_block, eliminates CreateCommittedResource3).
     D3D12MA::Pool* pools[POOL_COUNT];
     UINT64 block;
+    UINT64 small_block;
     UINT64 large_block;
+    int small_tiny_shards;
+    int small_mid_shards;
     bool sharded;
     bool tight_alignment;
     SRWLOCK info_lock;
     std::unordered_map<AllocInfoKey, AllocInfoCached, AllocInfoKeyHash> info_cache;
 };
 
-// Lock-free private-data wrapper around `D3D12MA::Allocation` (Stage 2.2, Wall 16):
-// per-block taken bytes live directly in `D3D12MA::MemoryBlock::m_LarpTakenBytes`,
-// eliminating the global `taken_lock` mutex + `std::unordered_map` on every alloc/free.
-struct Piece final : IUnknown {
-    std::atomic<ULONG> refs{1};
-    D3D12MA::Allocation* allocation;
-    ID3D12Heap* heap;
-    UINT64 size;
-    // Pool index `0..POOL_COUNT-1`, or `-1` for a committed own-heap texture.
-    int pool;
-
-    Piece(D3D12MA::Allocation* a, int p)
-        : allocation(a), heap(a->GetHeap()), size(a->GetSize()), pool(p) {}
-
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
-        if (IsEqualIID(riid, IID_IUnknown)) {
-            *out = static_cast<IUnknown*>(this);
-            AddRef();
-            return S_OK;
-        }
-        *out = nullptr;
-        return E_NOINTERFACE;
-    }
-    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
-    ULONG STDMETHODCALLTYPE Release() override {
-        const ULONG left = --refs;
-        if (left == 0) {
-            allocation->Release();
-            delete this;
-        }
-        return left;
-    }
-};
-
-static Piece* piece_for(Heaps* /*heaps*/, D3D12MA::Allocation* allocation, int pool) noexcept {
-    Piece* piece = new (std::nothrow) Piece(allocation, pool);
-    if (!piece) {
-        allocation->Release();
-        return nullptr;
-    }
-    return piece;
+// Direct `D3D12MA::Allocation` private-data ownership (Cycle 20):
+// `D3D12MA::Allocation` already inherits `D3D12MA::IUnknownImpl : IUnknown` and
+// lives in sharded `PoolAllocator<Allocation>` slabs, so attaching it directly
+// via `SetPrivateDataInterface(PIECE, allocation)` eliminates per-texture CRT
+// `new Piece` / `delete this` heap allocations while preserving exact COM
+// refcount lifetime safety across cloned `ID3D12Resource` handles.
+// Pool index (`0..POOL_COUNT-1`, or `-1` for committed own-heap) is stored in
+// `Allocation::m_pPrivateData` encoded as `(pool + 1)`.
+static inline void* encode_pool_idx(int pool) noexcept {
+    return reinterpret_cast<void*>(static_cast<intptr_t>(pool + 1));
 }
 
-static Piece* piece_of(ID3D12Resource* texture) {
+static inline int decode_pool_idx(void* raw) noexcept {
+    return static_cast<int>(reinterpret_cast<intptr_t>(raw)) - 1;
+}
+
+static D3D12MA::Allocation* alloc_of(ID3D12Resource* texture) {
     IUnknown* held = nullptr;
     UINT size = sizeof(held);
     if (FAILED(texture->GetPrivateData(PIECE, &size, &held)) || size != sizeof(held) || !held) return nullptr;
-    return static_cast<Piece*>(held);
+    return static_cast<D3D12MA::Allocation*>(held);
 }
 
-static HRESULT made_at(ID3D12Device* device, Piece* piece, const D3D12_RESOURCE_DESC* desc,
-                       D3D12_RESOURCE_STATES state, ID3D12Resource** texture) {
+static HRESULT made_at(ID3D12Device* device, D3D12MA::Allocation* allocation, const D3D12_RESOURCE_DESC* desc,
+                       D3D12_RESOURCE_STATES state, ID3D12Resource** texture, UINT64* out_heap) {
     *texture = nullptr;
-    HRESULT hr = device->CreatePlacedResource(piece->heap, piece->allocation->GetOffset(), desc, state, nullptr,
+    if (out_heap) *out_heap = 0;
+    ID3D12Heap* const heap = allocation->GetHeap();
+    const int pool_idx = decode_pool_idx(allocation->GetPrivateData());
+    HRESULT hr = device->CreatePlacedResource(heap, allocation->GetOffset(), desc, state, nullptr,
                                               IID_PPV_ARGS(texture));
-    if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
+    if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, allocation);
     // Destroy an unattached placed resource BEFORE releasing its backing allocation.
     if (FAILED(hr) && *texture) {
         (*texture)->Release();
         *texture = nullptr;
+    } else if (SUCCEEDED(hr) && out_heap && pool_idx >= 0) {
+        *out_heap = reinterpret_cast<UINT64>(heap);
     }
-    piece->Release();
+    allocation->Release();
     return hr;
 }
 
@@ -265,21 +266,106 @@ static bool sharded_pools_enabled() {
     return !(eq_ci("0", 1) || eq_ci("off", 3) || eq_ci("false", 5));
 }
 
-static int pick_pool_index(Heaps* heaps, bool on_small, int target, UINT64 size, UINT sample_count) {
+struct PoolGroup {
+    int base;
+    int count;
+};
+
+static inline uint32_t tls_small_shard_id() noexcept {
+    static std::atomic<uint32_t> next{0};
+    static thread_local uint32_t shard = next.fetch_add(1, std::memory_order_relaxed);
+    return shard;
+}
+
+static bool is_small_block_pool(const Heaps* heaps, int pool_idx) {
+    if (!heaps->sharded) return false;
+    return (pool_idx >= SMALL_TINY_BASE && pool_idx < SMALL_TINY_BASE + SMALL_TINY_SHARDS) ||
+           (pool_idx >= SMALL_MID_BASE && pool_idx < SMALL_MID_BASE + SMALL_MID_SHARDS);
+}
+
+static PoolGroup pick_pool_group(const Heaps* heaps, bool on_small, int target, UINT64 size, UINT sample_count) {
     if (target) {
-        return (size > heaps->block || sample_count > 1) ? LARGE_RT_DS_POOL : TARGET_POOL;
+        return (size > heaps->block || sample_count > 1) ? PoolGroup{LARGE_RT_DS_POOL, 1} : PoolGroup{TARGET_POOL, 1};
     }
     if (size > heaps->block) {
-        return LARGE_NON_RT_POOL;
+        return PoolGroup{LARGE_NON_RT_POOL, 1};
     }
     if (on_small) {
-        return (heaps->sharded && size > SMALL_SPLIT_BYTES) ? 4 : 3;
+        if (!heaps->sharded) {
+            return PoolGroup{SMALL_TINY_BASE, 1};
+        }
+        if (size <= SMALL_TINY_SPLIT_BYTES) {
+            return PoolGroup{SMALL_TINY_BASE, heaps->small_tiny_shards};
+        }
+        if (size <= SMALL_MID_SPLIT_BYTES && heaps->small_mid_shards > 0) {
+            return PoolGroup{SMALL_MID_BASE, heaps->small_mid_shards};
+        }
+        return PoolGroup{SMALL_LARGE_POOL, 1};
     }
-    return (heaps->sharded && size > REGULAR_SPLIT_BYTES) ? 1 : 0;
+    return (heaps->sharded && size > REGULAR_SPLIT_BYTES) ? PoolGroup{REGULAR_LARGE_POOL, 1}
+                                                          : PoolGroup{REGULAR_SMALL_POOL, 1};
 }
 
 static UINT64 pool_block_size(const Heaps* heaps, int pool_idx) {
-    return (pool_idx == LARGE_NON_RT_POOL || pool_idx == LARGE_RT_DS_POOL) ? heaps->large_block : heaps->block;
+    if (pool_idx == LARGE_NON_RT_POOL || pool_idx == LARGE_RT_DS_POOL) return heaps->large_block;
+    if (is_small_block_pool(heaps, pool_idx)) return heaps->small_block;
+    return heaps->block;
+}
+
+// Allocates from a 1- or N-shard pool group:
+// 1. Tries this thread's sticky shard with `NEVER_ALLOCATE` (zero cross-shard lock contention).
+// 2. On multi-shard groups, probes sibling shards with `NEVER_ALLOCATE` before minting a new
+//    heap block so unbalanced per-thread churn never wastes VRAM.
+// 3. Only if all shards are full does it query `late_grow` / grow a block on the sticky shard.
+static HRESULT allocate_in_pool_group(Heaps* heaps, PoolGroup group, const D3D12_RESOURCE_ALLOCATION_INFO* info,
+                                      BOOL grow, LarpMayGrowFn late_grow, D3D12MA::Allocation** out_alloc,
+                                      int* out_pool_idx, UINT32* out_how) {
+    *out_alloc = nullptr;
+    const int count = group.count > 0 ? group.count : 1;
+    const int s0 = (count > 1) ? static_cast<int>(tls_small_shard_id() % static_cast<uint32_t>(count)) : 0;
+    const int primary_idx = group.base + s0;
+    const UINT64 grow_bytes = pool_block_size(heaps, primary_idx);
+    // Use D3D12MA's default O(1) TLSF first-fit (`nextListIndex`) instead of
+    // `STRATEGY_MIN_MEMORY` (which linearly walks `prevListIndex` under the
+    // exclusive pool mutex, causing 35-51 ms `create_tex` lock-convoy hitches).
+    const D3D12MA::ALLOCATION_FLAGS fit = texheap_fit_strategy();
+
+    D3D12MA::ALLOCATION_DESC in = {};
+    in.Flags = D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE | fit;
+    HRESULT hr = E_OUTOFMEMORY;
+    for (int k = 0; k < count; ++k) {
+        const int idx = group.base + ((s0 + k) % count);
+        D3D12MA::Pool* const pool = heaps->pools[idx];
+        if (!pool) continue;
+        in.CustomPool = pool;
+        in.pPrivateData = encode_pool_idx(idx);
+        hr = heaps->allocator->AllocateMemory(&in, info, out_alloc);
+        if (SUCCEEDED(hr) && *out_alloc) {
+            *out_pool_idx = idx;
+            return S_OK;
+        }
+    }
+
+    in.CustomPool = heaps->pools[primary_idx];
+    in.pPrivateData = encode_pool_idx(primary_idx);
+    in.Flags = fit;
+    if (late_grow != nullptr) {
+        const int may = late_grow(grow_bytes);
+        hr = heaps->allocator->AllocateMemory(&in, info, out_alloc);
+        if (!may) {
+            *out_how = 1;
+        }
+    } else {
+        hr = heaps->allocator->AllocateMemory(&in, info, out_alloc);
+        if (!grow) {
+            *out_how = 1;
+        }
+    }
+    if (SUCCEEDED(hr) && *out_alloc) {
+        *out_pool_idx = primary_idx;
+        return S_OK;
+    }
+    return FAILED(hr) ? hr : E_OUTOFMEMORY;
 }
 
 struct AllocInfoTlsEntry {
@@ -294,7 +380,7 @@ static D3D12_HEAP_FLAGS holds(int target) {
     return target ? D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES : D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
 }
 
-// The allocator and its pools of heaps of `block` bytes.
+// The allocator and its pools of heaps of `block` / `small_block` / `large_block` bytes.
 extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, int rtds_high_priority, Heaps** heaps) {
     *heaps = nullptr;
     D3D12MA::ALLOCATOR_DESC desc = {};
@@ -304,23 +390,41 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
     desc.Flags = D3D12MA::ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED;
     Heaps made = {};
     made.block = block;
+    made.small_block = small_block_for(block);
     made.large_block = large_block_for(block);
     const bool sharded = sharded_pools_enabled();
+    const bool low_vram = g_texheap_low_vram.load(std::memory_order_relaxed) != 0;
+    made.sharded = sharded;
+    made.small_tiny_shards = (sharded && !low_vram) ? SMALL_TINY_SHARDS : 1;
+    made.small_mid_shards = !sharded ? 0 : (low_vram ? 1 : SMALL_MID_SHARDS);
+
+    auto pool_needed = [&](int i) -> bool {
+        if (i >= SMALL_TINY_BASE + made.small_tiny_shards && i < SMALL_TINY_BASE + SMALL_TINY_SHARDS) return false;
+        if (i >= SMALL_MID_BASE + made.small_mid_shards && i < SMALL_MID_BASE + SMALL_MID_SHARDS) return false;
+        if (i == SMALL_LARGE_POOL && !sharded) return false;
+        return true;
+    };
+
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made.allocator);
     for (int i = 0; SUCCEEDED(hr) && i < POOL_COUNT; ++i) {
+        if (!pool_needed(i)) {
+            made.pools[i] = nullptr;
+            continue;
+        }
         const bool is_target = (i == TARGET_POOL || i == LARGE_RT_DS_POOL);
         const bool is_large = (i == LARGE_NON_RT_POOL || i == LARGE_RT_DS_POOL);
+        const bool is_small = is_small_block_pool(&made, i);
         D3D12MA::POOL_DESC pool = {};
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(is_target) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
         // Non-RT/DS pools never hold MSAA textures; denying MSAA drops D3D12 heap
         // alignment from 4 MiB to 64 KiB, saving WDDM padding.
         pool.Flags = is_target ? D3D12MA::POOL_FLAG_NONE : D3D12MA::POOL_FLAG_MSAA_TEXTURES_ALWAYS_COMMITTED;
-        pool.BlockSize = is_large ? made.large_block : block;
+        pool.BlockSize = is_large ? made.large_block : (is_small ? made.small_block : block);
         // Keep one block warm for primary pools ([0] regular <=512 KiB, [2] RT/DS targets,
-        // [3] 4 KiB <=16 KiB) so transitions never stall on 0<->1 block churn; overflow &
-        // large pools ([1], [4], [5], [6]) start at 0 blocks and pop pre-warmed spares on demand.
-        pool.MinBlockCount = (i == 0 || i == 2 || i == 3) ? 1 : 0;
+        // [3] primary <=16 KiB small shard); sibling shards & overflow/large pools start at
+        // 0 blocks and pop pre-warmed spares on demand.
+        pool.MinBlockCount = (i == REGULAR_SMALL_POOL || i == TARGET_POOL || i == SMALL_TINY_BASE) ? 1 : 0;
         if (rtds_high_priority && is_target) {
             pool.ResidencyPriority = D3D12_RESIDENCY_PRIORITY_HIGH;
         }
@@ -342,7 +446,10 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
     out->allocator = made.allocator;
     for (int i = 0; i < POOL_COUNT; ++i) out->pools[i] = made.pools[i];
     out->block = block;
+    out->small_block = made.small_block;
     out->large_block = made.large_block;
+    out->small_tiny_shards = made.small_tiny_shards;
+    out->small_mid_shards = made.small_mid_shards;
     out->sharded = sharded;
     out->tight_alignment = probe_tight_alignment(device);
     InitializeSRWLock(&out->info_lock);
@@ -461,10 +568,12 @@ static bool cached_alloc_info(Heaps* heaps, ID3D12Device* device, const D3D12_RE
     computed.whole = device->GetResourceAllocationInfo(0, 1, &desc);
     if (computed.whole.SizeInBytes == UINT64_MAX) return false;
     computed.small_4k = computed.whole;
-    computed.has_small = on_4k(device, &desc, &computed.small_4k);
-    const D3D12_RESOURCE_ALLOCATION_INFO& cur_best = computed.has_small ? computed.small_4k : computed.whole;
-    computed.tight = cur_best;
-    computed.has_tight = heaps->tight_alignment && on_tight(device, asked, heaps->block, &cur_best, &computed.tight);
+    computed.tight = computed.whole;
+    // When Agility SDK tight alignment is supported, probe it first against `whole`:
+    // tight alignment is always <= 4 KiB alignment, so skipping `on_4k` when `on_tight`
+    // succeeds cuts cold-shape `GetResourceAllocationInfo` calls from 3 -> 2.
+    computed.has_tight = heaps->tight_alignment && on_tight(device, asked, heaps->block, &computed.whole, &computed.tight);
+    computed.has_small = !computed.has_tight && on_4k(device, &desc, &computed.small_4k);
 
     AcquireSRWLockExclusive(&heaps->info_lock);
     if (heaps->info_cache.size() < ALLOC_INFO_CACHE_CAP) {
@@ -478,6 +587,34 @@ static bool cached_alloc_info(Heaps* heaps, ID3D12Device* device, const D3D12_RE
     return true;
 }
 
+// Cached `GetResourceAllocationInfo(0, 1, desc).SizeInBytes` for `HostTexture::new`,
+// turning per-texture D3D12 runtime crossings into a lock-free TLS L1 lookup.
+extern "C" UINT64 larp_d3d12ma_alloc_bytes(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc) {
+    if (!device || !desc) return 0;
+    if (heaps) {
+        const bool is_tight = (desc->Flags & LARP_TIGHT_ALIGNMENT_FLAG) != 0;
+        const bool is_4k = !is_tight && desc->Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
+        const bool is_default_align = !is_tight && (desc->Alignment == 0 ||
+            desc->Alignment == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT ||
+            (desc->Alignment == D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT && desc->SampleDesc.Count > 1));
+        if (is_tight || is_4k || is_default_align) {
+            D3D12_RESOURCE_DESC base = *desc;
+            base.Alignment = 0;
+            if (is_tight) {
+                base.Flags = static_cast<D3D12_RESOURCE_FLAGS>(base.Flags & ~LARP_TIGHT_ALIGNMENT_FLAG);
+            }
+            AllocInfoCached info = {};
+            if (cached_alloc_info(heaps, device, &base, &info)) {
+                if (is_tight && info.has_tight) return info.tight.SizeInBytes;
+                if (is_4k && info.has_small) return info.small_4k.SizeInBytes;
+                if (is_default_align) return info.whole.SizeInBytes;
+            }
+        }
+    }
+    const D3D12_RESOURCE_ALLOCATION_INFO info = device->GetResourceAllocationInfo(0, 1, desc);
+    return info.SizeInBytes == UINT64_MAX ? 0 : info.SizeInBytes;
+}
+
 // A texture of `desc` in `state`, placed in a piece of `info`'s size and alignment (what the device
 // answered for `desc`) of a heap, of the pool of the textures on 4 KiB with `on_small`; `how` as
 // `larp_d3d12ma_texture`'s, without the 4. When `late_grow` is non-null, existing heaps are tried
@@ -485,8 +622,9 @@ static bool cached_alloc_info(Heaps* heaps, ID3D12Device* device, const D3D12_RE
 // block is actually needed (eliminating per-texture `cardmem::may_grow` lock traffic).
 static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
                      const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, D3D12_RESOURCE_STATES state, BOOL grow,
-                     LarpMayGrowFn late_grow, ID3D12Resource** texture, UINT32* how) {
+                     LarpMayGrowFn late_grow, ID3D12Resource** texture, UINT64* out_heap, UINT32* how) {
     *texture = nullptr;
+    if (out_heap) *out_heap = 0;
     *how = 0;
     const int target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
     D3D12MA::Allocation* allocation = nullptr;
@@ -497,48 +635,22 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
         own.ExtraHeapFlags = holds(target);
         own.Flags = D3D12MA::ALLOCATION_FLAG_COMMITTED;
+        own.pPrivateData = encode_pool_idx(-1);
         hr = heaps->allocator->AllocateMemory(&own, info, &allocation);
         *how = 2;
     } else {
-        pool_idx = pick_pool_index(heaps, on_small, target, info->SizeInBytes, desc->SampleDesc.Count);
-        const UINT64 grow_bytes = pool_block_size(heaps, pool_idx);
-        D3D12MA::ALLOCATION_DESC in = {};
-        in.CustomPool = heaps->pools[pool_idx];
-        // Use D3D12MA's default O(1) TLSF first-fit (`nextListIndex`) instead of
-        // `STRATEGY_MIN_MEMORY` (which linearly walks `prevListIndex` under the
-        // exclusive pool mutex, causing 35-51 ms `create_tex` lock-convoy hitches).
-        const D3D12MA::ALLOCATION_FLAGS fit = texheap_fit_strategy();
-        if (late_grow != nullptr) {
-            in.Flags = D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE | fit;
-            hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
-            if (FAILED(hr)) {
-                const int may = late_grow(grow_bytes);
-                in.Flags = fit;
-                hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
-                if (!may) {
-                    *how = 1;
-                }
-            }
-        } else {
-            in.Flags = (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE) | fit;
-            hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
-            if (FAILED(hr) && !grow) {
-                in.Flags = fit;
-                hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
-                *how = 1;
-            }
-        }
+        const PoolGroup group = pick_pool_group(heaps, on_small, target, info->SizeInBytes, desc->SampleDesc.Count);
+        hr = allocate_in_pool_group(heaps, group, info, grow, late_grow, &allocation, &pool_idx, how);
     }
-    if (FAILED(hr)) return hr;
-    Piece* piece = piece_for(heaps, allocation, pool_idx);
-    if (!piece) return E_OUTOFMEMORY;
-    return made_at(device, piece, desc, state, texture);
+    if (FAILED(hr) || !allocation) return FAILED(hr) ? hr : E_OUTOFMEMORY;
+    return made_at(device, allocation, desc, state, texture, out_heap);
 }
 
 static HRESULT texture_with(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
                             D3D12_RESOURCE_STATES state, BOOL grow, LarpMayGrowFn late_grow,
-                            ID3D12Resource** texture, UINT64* bytes, UINT32* how, UINT64* saved) {
+                            ID3D12Resource** texture, UINT64* out_heap, UINT64* bytes, UINT32* how, UINT64* saved) {
     *texture = nullptr;
+    if (out_heap) *out_heap = 0;
     *how = 0;
     *saved = 0;
     AllocInfoCached info_set = {};
@@ -549,7 +661,7 @@ static HRESULT texture_with(Heaps* heaps, ID3D12Device* device, const D3D12_RESO
         desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(desc.Flags | LARP_TIGHT_ALIGNMENT_FLAG);
         const bool use_small_pool = info_set.tight.Alignment < 65536 && info_set.tight.SizeInBytes <= (1ULL << 20);
         *bytes = info_set.tight.SizeInBytes;
-        if (SUCCEEDED(place(heaps, device, &desc, &info_set.tight, use_small_pool, state, grow, late_grow, texture, how))) {
+        if (SUCCEEDED(place(heaps, device, &desc, &info_set.tight, use_small_pool, state, grow, late_grow, texture, out_heap, how))) {
             *how += 4;
             *saved = info_set.whole.SizeInBytes - info_set.tight.SizeInBytes;
             return S_OK;
@@ -559,7 +671,7 @@ static HRESULT texture_with(Heaps* heaps, ID3D12Device* device, const D3D12_RESO
     if (info_set.has_small) {
         desc.Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
         *bytes = info_set.small_4k.SizeInBytes;
-        if (SUCCEEDED(place(heaps, device, &desc, &info_set.small_4k, true, state, grow, late_grow, texture, how))) {
+        if (SUCCEEDED(place(heaps, device, &desc, &info_set.small_4k, true, state, grow, late_grow, texture, out_heap, how))) {
             *how += 4;
             *saved = info_set.whole.SizeInBytes - info_set.small_4k.SizeInBytes;
             return S_OK;
@@ -567,7 +679,7 @@ static HRESULT texture_with(Heaps* heaps, ID3D12Device* device, const D3D12_RESO
         desc.Alignment = 0;
     }
     *bytes = info_set.whole.SizeInBytes;
-    return place(heaps, device, &desc, &info_set.whole, false, state, grow, late_grow, texture, how);
+    return place(heaps, device, &desc, &info_set.whole, false, state, grow, late_grow, texture, out_heap, how);
 }
 
 // A texture of `asked` in `state`, placed in a piece of a heap; `bytes` is the piece's size. With
@@ -579,15 +691,17 @@ static HRESULT texture_with(Heaps* heaps, ID3D12Device* device, const D3D12_RESO
 extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
                                            D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
                                            UINT64* bytes, UINT32* how, UINT64* saved) {
-    return texture_with(heaps, device, asked, state, grow, nullptr, texture, bytes, how, saved);
+    return texture_with(heaps, device, asked, state, grow, nullptr, texture, nullptr, bytes, how, saved);
 }
 
 // `larp_d3d12ma_texture` with late budget query: tries existing heaps first and queries `late_grow`
-// only when a pool needs a new block.
+// only when a pool needs a new block, also returning `out_heap` (`0` for own-heap) so callers can
+// skip an immediate `GetPrivateData(PIECE)` COM query.
 extern "C" HRESULT larp_d3d12ma_texture_late(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
                                                 D3D12_RESOURCE_STATES state, LarpMayGrowFn late_grow,
-                                                ID3D12Resource** texture, UINT64* bytes, UINT32* how, UINT64* saved) {
-    return texture_with(heaps, device, asked, state, TRUE, late_grow, texture, bytes, how, saved);
+                                                ID3D12Resource** texture, UINT64* out_heap, UINT64* bytes,
+                                                UINT32* how, UINT64* saved) {
+    return texture_with(heaps, device, asked, state, TRUE, late_grow, texture, out_heap, bytes, how, saved);
 }
 
 static HRESULT alloc_with(
@@ -623,40 +737,15 @@ static HRESULT alloc_with(
     if (info.SizeInBytes > heaps->large_block || (desc.SampleDesc.Count > 1 && !target)) {
         return E_OUTOFMEMORY;
     }
-    const int pool_idx = pick_pool_index(heaps, on_small, target, info.SizeInBytes, desc.SampleDesc.Count);
-    const UINT64 grow_bytes = pool_block_size(heaps, pool_idx);
-    D3D12MA::ALLOCATION_DESC in = {};
-    in.CustomPool = heaps->pools[pool_idx];
-    const D3D12MA::ALLOCATION_FLAGS fit = texheap_fit_strategy();
+    const PoolGroup group = pick_pool_group(heaps, on_small, target, info.SizeInBytes, desc.SampleDesc.Count);
     D3D12MA::Allocation* allocation = nullptr;
-    HRESULT hr;
+    int pool_idx = -1;
     UINT32 how = 0;
-    if (late_grow != nullptr) {
-        in.Flags = D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE | fit;
-        hr = heaps->allocator->AllocateMemory(&in, &info, &allocation);
-        if (FAILED(hr)) {
-            const int may = late_grow(grow_bytes);
-            in.Flags = fit;
-            hr = heaps->allocator->AllocateMemory(&in, &info, &allocation);
-            if (!may) {
-                how = 1;
-            }
-        }
-    } else {
-        in.Flags = (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE) | fit;
-        hr = heaps->allocator->AllocateMemory(&in, &info, &allocation);
-        if (FAILED(hr) && !grow) {
-            in.Flags = fit;
-            hr = heaps->allocator->AllocateMemory(&in, &info, &allocation);
-            how = 1;
-        }
-    }
+    HRESULT hr = allocate_in_pool_group(heaps, group, &info, grow, late_grow, &allocation, &pool_idx, &how);
     if (FAILED(hr) || !allocation) return FAILED(hr) ? hr : E_OUTOFMEMORY;
-    Piece* piece = piece_for(heaps, allocation, pool_idx);
-    if (!piece) return E_OUTOFMEMORY;
-    *out_heap = piece->heap;
-    *out_offset = piece->allocation->GetOffset();
-    *out_piece = piece;
+    *out_heap = allocation->GetHeap();
+    *out_offset = allocation->GetOffset();
+    *out_piece = allocation;
     *out_bytes = info.SizeInBytes;
     *out_alignment = desc.Alignment;
     if (used_tight) {
@@ -695,22 +784,22 @@ extern "C" HRESULT larp_d3d12ma_alloc_late(
                       out_alignment, out_how, out_saved);
 }
 
-// Attaches `piece` to `texture`'s private data and drops the caller's temporary ref on
-// `piece` ONLY on success (on failure the caller must drop `texture` first and then call
+// Attaches `allocation` to `texture`'s private data and drops the caller's temporary ref on
+// `allocation` ONLY on success (on failure the caller must drop `texture` first and then call
 // `larp_d3d12ma_release_piece(piece)` so the resource never outlives its allocation).
 extern "C" HRESULT larp_d3d12ma_attach_piece(ID3D12Resource* texture, void* piece_raw) {
-    Piece* piece = static_cast<Piece*>(piece_raw);
-    HRESULT hr = texture->SetPrivateDataInterface(PIECE, piece);
+    D3D12MA::Allocation* alloc = static_cast<D3D12MA::Allocation*>(piece_raw);
+    HRESULT hr = texture->SetPrivateDataInterface(PIECE, alloc);
     if (SUCCEEDED(hr)) {
-        piece->Release();
+        alloc->Release();
     }
     return hr;
 }
 
-// Releases an unattached `piece` (when `CreatePlacedResource2` fails).
+// Releases an unattached `allocation` (when `CreatePlacedResource2` fails).
 extern "C" void larp_d3d12ma_release_piece(void* piece_raw) {
     if (piece_raw) {
-        static_cast<Piece*>(piece_raw)->Release();
+        static_cast<D3D12MA::Allocation*>(piece_raw)->Release();
     }
 }
 
@@ -729,6 +818,7 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
     *count = 0;
     *bytes = 0;
     for (D3D12MA::Pool* pool : heaps->pools) {
+        if (!pool) continue;
         D3D12MA::Statistics s = {};
         pool->GetStatistics(&s);
         *count += s.BlockCount;
@@ -742,14 +832,14 @@ extern "C" void larp_d3d12ma_where(Heaps* /*heaps*/, ID3D12Resource* texture, UI
     *heap = 0;
     *taken = 0;
     *size = 0;
-    Piece* piece = piece_of(texture);
-    if (!piece) return;
-    if (piece->pool >= 0) {
-        *heap = reinterpret_cast<UINT64>(piece->heap);
-        *taken = piece->allocation->GetBlockTakenBytes();
-        *size = piece->allocation->GetBlockSize();
+    D3D12MA::Allocation* alloc = alloc_of(texture);
+    if (!alloc) return;
+    if (decode_pool_idx(alloc->GetPrivateData()) >= 0) {
+        *heap = reinterpret_cast<UINT64>(alloc->GetHeap());
+        *taken = alloc->GetBlockTakenBytes();
+        *size = alloc->GetBlockSize();
     }
-    piece->Release();
+    alloc->Release();
 }
 
 // Sparse non-target pool heaps holding at most `most` thousandths of block size,
@@ -805,30 +895,40 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
 // Relocates `old` into a denser existing heap of the same non-target pool
 // (`NEVER_ALLOCATE` — never mints a new heap; lock-free density check).
 extern "C" HRESULT larp_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
-                                         D3D12_RESOURCE_STATES state, ID3D12Resource** texture, UINT64* bytes) {
+                                         D3D12_RESOURCE_STATES state, ID3D12Resource** texture, UINT64* out_heap,
+                                         UINT64* bytes) {
     *texture = nullptr;
+    if (out_heap) *out_heap = 0;
     *bytes = 0;
-    Piece* from = piece_of(old);
+    D3D12MA::Allocation* from = alloc_of(old);
     if (!from) return E_FAIL;
-    const int pool = from->pool;
-    ID3D12Heap* const old_heap = from->heap;
-    const UINT64 old_taken = from->allocation->GetBlockTakenBytes();
+    const int pool = decode_pool_idx(from->GetPrivateData());
+    ID3D12Heap* const old_heap = from->GetHeap();
+    const UINT64 old_taken = from->GetBlockTakenBytes();
+    D3D12_RESOURCE_ALLOCATION_INFO info = {};
+    info.SizeInBytes = from->GetSize();
+    info.Alignment = from->GetAlignment();
     from->Release();
-    if (pool < 0 || pool == TARGET_POOL || pool == LARGE_RT_DS_POOL) return E_FAIL;
+    if (pool < 0 || pool >= POOL_COUNT || pool == TARGET_POOL || pool == LARGE_RT_DS_POOL || !heaps->pools[pool]) {
+        return E_FAIL;
+    }
 #if defined(_MSC_VER) || !defined(_WIN32)
     const D3D12_RESOURCE_DESC desc = old->GetDesc();
 #else
     D3D12_RESOURCE_DESC desc;
     old->GetDesc(&desc);
 #endif
-    const D3D12_RESOURCE_ALLOCATION_INFO info = device->GetResourceAllocationInfo(0, 1, &desc);
+    if (info.SizeInBytes == 0 || info.Alignment == 0) {
+        info = device->GetResourceAllocationInfo(0, 1, &desc);
+    }
     if (info.SizeInBytes == UINT64_MAX || info.SizeInBytes == 0) return E_FAIL;
     D3D12MA::ALLOCATION_DESC in = {};
     in.CustomPool = heaps->pools[pool];
+    in.pPrivateData = encode_pool_idx(pool);
     in.Flags = static_cast<D3D12MA::ALLOCATION_FLAGS>(texheap_fit_strategy() | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
     D3D12MA::Allocation* allocation = nullptr;
     HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &allocation);
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr) || !allocation) return FAILED(hr) ? hr : E_FAIL;
     bool denser = false;
     if (allocation->GetHeap() != old_heap) {
         const UINT64 new_size = allocation->GetSize();
@@ -841,9 +941,7 @@ extern "C" HRESULT larp_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, ID3
         return E_FAIL;
     }
     const UINT64 size = allocation->GetSize();
-    Piece* piece = piece_for(heaps, allocation, pool);
-    if (!piece) return E_OUTOFMEMORY;
-    hr = made_at(device, piece, &desc, state, texture);
+    hr = made_at(device, allocation, &desc, state, texture, out_heap);
     if (SUCCEEDED(hr)) *bytes = size;
     return hr;
 }
