@@ -74,6 +74,43 @@ pub const STATE_UNORDERED_ACCESS: u32 = 1 << 1;
 pub const STATE_COMPUTE_READ: u32 = 1 << 2;
 pub const STATE_PIXEL_COMPUTE_READ: u32 = (1 << 3) | (1 << 2);
 
+/// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
+/// barriers give them (`ffxGetDX12StateFromResourceState`).
+pub(crate) fn legacy_state(state: u32) -> u32 {
+    const MAP: [(u32, u32); 9] = [
+        (STATE_UNORDERED_ACCESS, 0x8),
+        (STATE_COMPUTE_READ, 0x40),
+        (1 << 3, 0x80),  // pixel read
+        (1 << 4, 0x800), // copy source
+        (1 << 5, 0x400), // copy destination
+        (1 << 6, 0x200), // indirect argument
+        (1 << 8, 0x4),   // render target
+        (1 << 9, 0x10),  // depth attachment
+        (1 << 0, 0),     // common
+    ];
+    MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
+}
+
+/// The legacy D3D12 state of a texture the title names in `state`, where that
+/// state is one a texture can hold: an unsupported bit, or no state, is `None`
+/// rather than silently mapping to `COMMON` (`47-clancy-larp 42c7341`).
+///
+/// A texture may combine read states, but a write layout stands alone.
+pub(crate) fn texture_legacy_state(state: u32) -> Option<u32> {
+    const READS: u32 = STATE_PIXEL_COMPUTE_READ | (1 << 4);
+    const SINGLE: u32 = STATE_COMMON | STATE_UNORDERED_ACCESS | (1 << 5) | (1 << 8) | (1 << 9);
+    let readable = state != 0 && state & !READS == 0;
+    (readable || (state.is_power_of_two() && state & SINGLE != 0)).then(|| legacy_state(state))
+}
+
+/// Pre-exposure clamped into the valid domain (finite and strictly positive),
+/// else `1.0` (`0` is the title's unset value, so `odd` is true only for
+/// non-finite or negative inputs; `02-larpcity 3e602471`).
+pub(crate) fn sanitize_pre_exposure(v: f32) -> (f32, bool) {
+    let odd = !v.is_finite() || v < 0.0;
+    (if v.is_finite() && v > 0.0 { v } else { 1.0 }, odd)
+}
+
 /// `ffxOverrideVersion`: chained to context creation to select a specific provider version id.
 #[repr(C)]
 pub struct OverrideVersion {
@@ -131,6 +168,7 @@ pub fn surface_format(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMA
         DXGI_FORMAT_R32G32B32A32_UINT => 2,
         DXGI_FORMAT_R32G32B32A32_FLOAT => 3,
         DXGI_FORMAT_R16G16B16A16_FLOAT => 4,
+        DXGI_FORMAT_R32G32B32_FLOAT => 5,
         DXGI_FORMAT_R32G32_FLOAT => 6,
         DXGI_FORMAT_X32_TYPELESS_G8X24_UINT | DXGI_FORMAT_X24_TYPELESS_G8_UINT | DXGI_FORMAT_R8_UINT => 7,
         DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_D24_UNORM_S8_UINT | DXGI_FORMAT_R24_UNORM_X8_TYPELESS | DXGI_FORMAT_R32_UINT => 8,
@@ -145,6 +183,7 @@ pub fn surface_format(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMA
         DXGI_FORMAT_R10G10B10A2_UNORM => 17,
         DXGI_FORMAT_R16G16_FLOAT => 18,
         DXGI_FORMAT_R16G16_UINT => 19,
+        DXGI_FORMAT_R16G16_SINT => 20,
         DXGI_FORMAT_R16_FLOAT => 21,
         DXGI_FORMAT_R16_UINT => 22,
         DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_R16_UNORM => 23,
@@ -171,28 +210,126 @@ pub fn surface_format(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMA
     }
 }
 
+/// What a dispatch reads a resource as; chooses how a typeless texture's bits
+/// are named (especially which plane of a depth-stencil texture; `02-larpcity 3e602471`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Slot {
+    /// Colour, a mask, the exposure or an output.
+    Color,
+    Depth,
+    MotionVectors,
+}
+
+/// Typed `FfxApiSurfaceFormat`s that can view a texture of the typeless
+/// `format`, with the runtime's default view first (float for 16/32-bit
+/// channels, depth for depth-stencil families).
+fn typed_views(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> &'static [u32] {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    match format {
+        DXGI_FORMAT_R32G32B32A32_TYPELESS => &[3, 2],
+        DXGI_FORMAT_R16G16B16A16_TYPELESS => &[4],
+        DXGI_FORMAT_R32G32_TYPELESS => &[6],
+        DXGI_FORMAT_R32G8X24_TYPELESS => &[28, 7],
+        DXGI_FORMAT_R24G8_TYPELESS => &[8, 7],
+        DXGI_FORMAT_R8G8B8A8_TYPELESS => &[10, 11, 12],
+        DXGI_FORMAT_B8G8R8A8_TYPELESS => &[14, 15],
+        DXGI_FORMAT_R10G10B10A2_TYPELESS => &[17],
+        DXGI_FORMAT_R16G16_TYPELESS => &[18, 19, 20],
+        DXGI_FORMAT_R16_TYPELESS => &[21, 22, 23, 24],
+        DXGI_FORMAT_R8_TYPELESS => &[25, 7, 39],
+        DXGI_FORMAT_R8G8_TYPELESS => &[26, 27],
+        DXGI_FORMAT_R32_TYPELESS => &[28, 8],
+        _ => &[],
+    }
+}
+
+/// Resolves the `FfxApiSurfaceFormat` for a host texture of `host_format` that
+/// the title described as `title_ffx_format` (`0`: none) when read in `slot`.
+///
+/// Typed host formats are preserved as-is. Typeless depth/motion-vector inputs
+/// never stay typeless, and depth slots always pick the depth plane rather than
+/// a stencil-only view (`02-larpcity 3e602471`).
+pub(crate) fn resolve_typeless_format(
+    host_format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    title_ffx_format: u32,
+    slot: Slot,
+) -> u32 {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    const R32_UINT: u32 = 8;
+    const R16_FLOAT: u32 = 21;
+    const R16_UNORM: u32 = 23;
+    const R32_FLOAT: u32 = 28;
+    if slot == Slot::Depth {
+        match host_format {
+            DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_X32_TYPELESS_G8X24_UINT | DXGI_FORMAT_R32_TYPELESS => {
+                return R32_FLOAT;
+            }
+            DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_X24_TYPELESS_G8_UINT => return R32_UINT,
+            DXGI_FORMAT_R16_TYPELESS => {
+                return if title_ffx_format == R16_FLOAT { R16_FLOAT } else { R16_UNORM };
+            }
+            _ => {}
+        }
+    }
+    let views = typed_views(host_format);
+    if views.contains(&title_ffx_format) {
+        return title_ffx_format;
+    }
+    match (slot, views) {
+        (Slot::Depth | Slot::MotionVectors, [first, ..]) => *first,
+        _ => surface_format(host_format),
+    }
+}
+
+/// `FfxApiResourceUsage` of a host texture of `format` created with `flags`.
+/// Typeless depth-stencil resources with `ALLOW_DEPTH_STENCIL` receive
+/// `DEPTH_TARGET` (plus `STENCIL_TARGET` for packed stencil families;
+/// `47-clancy-larp 62e5fb2`, `02-larpcity 3e602471`).
+pub(crate) fn resource_usage(
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS,
+) -> u32 {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    const UAV: u32 = 1 << 1;
+    const DEPTH_TARGET: u32 = 1 << 2;
+    const STENCIL_TARGET: u32 = 1 << 5;
+    let is_depth = flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    let mut usage = match format {
+        DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_D32_FLOAT => DEPTH_TARGET,
+        DXGI_FORMAT_D24_UNORM_S8_UINT | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => DEPTH_TARGET | STENCIL_TARGET,
+        DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_R32_TYPELESS if is_depth => DEPTH_TARGET,
+        DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_R32G8X24_TYPELESS if is_depth => DEPTH_TARGET | STENCIL_TARGET,
+        _ if is_depth => DEPTH_TARGET,
+        _ => 0,
+    };
+    if flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+        usage |= UAV;
+    }
+    usage
+}
+
 /// `ffxApiGetResourceDX12`: a texture of the host device in `state`, as a
 /// description names it.
 pub fn resource(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> Resource {
+    resource_with_format(texture, state, 0, Slot::Color)
+}
+
+/// [`resource`], resolved for `slot` with the title's stated
+/// `FfxApiSurfaceFormat` (`0`: none).
+pub(crate) fn resource_with_format(
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    state: u32,
+    title_ffx_format: u32,
+    slot: Slot,
+) -> Resource {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     };
-    use windows::Win32::Graphics::Dxgi::Common::*;
     // SAFETY: a live resource.
     let desc = unsafe { texture.GetDesc() };
-    /// `FfxApiResourceUsage`.
-    const DEPTH_TARGET: u32 = 1 << 2;
-    const STENCIL_TARGET: u32 = 1 << 5;
-    const UAV: u32 = 1 << 1;
-    let mut usage = match desc.Format {
-        DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_D32_FLOAT => DEPTH_TARGET,
-        DXGI_FORMAT_D24_UNORM_S8_UINT | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => DEPTH_TARGET | STENCIL_TARGET,
-        _ => 0,
-    };
-    if desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
-        usage |= UAV;
-    }
     // `FfxApiResourceType` (`ffxApiGetResourceDX12`): buffer 0, 1D 1, 2D 2,
     // cube 3 (a 2D texture of six layers), 3D 4.
     let kind = match (desc.Dimension, desc.DepthOrArraySize) {
@@ -206,13 +343,13 @@ pub fn resource(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, 
         resource: texture.as_raw(),
         description: ResourceDescription {
             kind,
-            format: surface_format(desc.Format),
+            format: resolve_typeless_format(desc.Format, title_ffx_format, slot),
             width: desc.Width as u32,
             height: desc.Height,
             depth: u32::from(desc.DepthOrArraySize),
             mip_count: u32::from(desc.MipLevels),
             flags: 0,
-            usage,
+            usage: resource_usage(desc.Format, desc.Flags),
         },
         state,
     }
@@ -441,6 +578,75 @@ pub fn provider_with(api: &Api, context: &mut Context) -> Option<String> {
 /// The version a made context runs, as the runtime names it.
 pub fn provider(library: Library, context: &mut Context) -> Option<String> {
     provider_with(api(library)?, context)
+}
+
+/// Bounded distinct-ID provider creation order: `pinned` first (if any), then
+/// the runtime's default (`None`, no override), then every remaining offered
+/// provider ID once in the order listed (`02-larpcity 3e602471`).
+pub(crate) fn provider_fallback_order(pinned: Option<u64>, offered: &[(u64, String)]) -> Vec<Option<u64>> {
+    let mut order = Vec::with_capacity(offered.len().saturating_add(2));
+    if let Some(id) = pinned {
+        order.push(Some(id));
+    }
+    order.push(None);
+    for &(id, _) in offered {
+        if !order.contains(&Some(id)) {
+            order.push(Some(id));
+        }
+    }
+    order
+}
+
+/// Attempts context creation across [`provider_fallback_order`] on AMD's
+/// runtime until one succeeds (DittoSR is tried once with `None`).
+pub(crate) fn create_context_with_fallback<T, F>(
+    label: &str,
+    env_var: &str,
+    library: Library,
+    pinned: Option<&(u64, String)>,
+    offered: &[(u64, String)],
+    mut try_create: F,
+) -> Result<T, String>
+where
+    F: FnMut(Option<u64>) -> Result<T, String>,
+{
+    if library != Library::Amd {
+        return try_create(None);
+    }
+    let name = |attempt: Option<u64>| {
+        attempt.map_or("the runtime's default", |id| {
+            offered
+                .iter()
+                .chain(pinned)
+                .find(|(offered_id, _)| *offered_id == id)
+                .map_or("?", |(_, name)| name.as_str())
+        })
+    };
+    let order = provider_fallback_order(pinned.map(|(id, _)| *id), offered);
+    let mut why = String::new();
+    for (i, &attempt) in order.iter().enumerate() {
+        match try_create(attempt) {
+            Ok(context) => {
+                if i > 0 {
+                    tracing::info!(provider = name(attempt), "{label}: fallback provider succeeded");
+                }
+                return Ok(context);
+            }
+            Err(err) => {
+                if let Some(&next) = order.get(i + 1) {
+                    tracing::warn!(
+                        provider = name(attempt),
+                        pinned_by = pinned.filter(|(id, _)| attempt == Some(*id)).map(|_| env_var),
+                        next = name(next),
+                        %err,
+                        "{label}: a provider failed context creation; trying the next one"
+                    );
+                }
+                why = err;
+            }
+        }
+    }
+    Err(why)
 }
 
 /// Loads a runtime once the host device is made: AMD's from
@@ -830,5 +1036,87 @@ mod cyboman_tests {
         assert!(!paths_match(&dir.join("a\\x.dll"), &dir.join("b\\x.dll")));
         assert!(paths_match(&dir.join("a\\X.DLL"), &dir.join("a\\x.dll")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod format_and_fallback_tests {
+    use super::{
+        Library, Slot, create_context_with_fallback, legacy_state, provider_fallback_order, resolve_typeless_format,
+        resource_usage, sanitize_pre_exposure, surface_format, texture_legacy_state,
+    };
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    #[test]
+    fn typeless_depth_usage_and_slot_resolution() {
+        let ds = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        const DEPTH_TARGET: u32 = 1 << 2;
+        const STENCIL_TARGET: u32 = 1 << 5;
+        const UAV: u32 = 1 << 1;
+        assert_eq!(resource_usage(DXGI_FORMAT_R32_TYPELESS, ds), DEPTH_TARGET);
+        assert_eq!(resource_usage(DXGI_FORMAT_R16_TYPELESS, ds), DEPTH_TARGET);
+        assert_eq!(resource_usage(DXGI_FORMAT_R24G8_TYPELESS, ds), DEPTH_TARGET | STENCIL_TARGET);
+        assert_eq!(resource_usage(DXGI_FORMAT_R32G8X24_TYPELESS, ds), DEPTH_TARGET | STENCIL_TARGET);
+        assert_eq!(resource_usage(DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_NONE), 0);
+        assert_eq!(resource_usage(DXGI_FORMAT_R16G16B16A16_FLOAT, uav), UAV);
+        // Missing formats added for 3e602471.
+        assert_eq!(surface_format(DXGI_FORMAT_R32G32B32_FLOAT), 5);
+        assert_eq!(surface_format(DXGI_FORMAT_R16G16_SINT), 20);
+        // Depth slot refuses stencil-only views (R8_UINT = 7) and resolves depth planes.
+        assert_eq!(resolve_typeless_format(DXGI_FORMAT_R32G8X24_TYPELESS, 7, Slot::Depth), 28);
+        assert_eq!(resolve_typeless_format(DXGI_FORMAT_R24G8_TYPELESS, 7, Slot::Depth), 8);
+        assert_eq!(resolve_typeless_format(DXGI_FORMAT_R32_TYPELESS, 0, Slot::Depth), 28);
+        assert_eq!(resolve_typeless_format(DXGI_FORMAT_R16_TYPELESS, 0, Slot::Depth), 23);
+        assert_eq!(resolve_typeless_format(DXGI_FORMAT_R16_TYPELESS, 21, Slot::Depth), 21);
+        // Color slot retains stencil view if title asked for it; MV defaults to float.
+        assert_eq!(resolve_typeless_format(DXGI_FORMAT_R24G8_TYPELESS, 7, Slot::Color), 7);
+        assert_eq!(resolve_typeless_format(DXGI_FORMAT_R16G16_TYPELESS, 0, Slot::MotionVectors), 18);
+        assert_eq!(resolve_typeless_format(DXGI_FORMAT_R16G16_TYPELESS, 20, Slot::MotionVectors), 20);
+        // Typed host format is preserved regardless of title hint.
+        assert_eq!(resolve_typeless_format(DXGI_FORMAT_R16G16B16A16_FLOAT, 29, Slot::Color), 4);
+    }
+
+    #[test]
+    fn texture_legacy_state_rejects_invalid_and_mixed_writes() {
+        assert_eq!(texture_legacy_state(0), None);
+        assert_eq!(texture_legacy_state(1 << 6), None);
+        assert_eq!(texture_legacy_state((1 << 1) | (1 << 2)), None);
+        assert_eq!(texture_legacy_state(1 << 0), Some(0));
+        assert_eq!(texture_legacy_state(1 << 1), Some(0x8));
+        assert_eq!(texture_legacy_state((1 << 2) | (1 << 3)), Some(legacy_state((1 << 2) | (1 << 3))));
+    }
+
+    #[test]
+    fn sanitize_pre_exposure_and_provider_fallback_order() {
+        assert_eq!(sanitize_pre_exposure(0.5), (0.5, false));
+        assert_eq!(sanitize_pre_exposure(0.0), (1.0, false));
+        assert_eq!(sanitize_pre_exposure(-1.0), (1.0, true));
+        assert_eq!(sanitize_pre_exposure(f32::NAN), (1.0, true));
+        assert_eq!(sanitize_pre_exposure(f32::INFINITY), (1.0, true));
+        let offered = vec![
+            (10, "4.0.0".to_owned()),
+            (20, "3.1.6".to_owned()),
+            (10, "4.0.0-dup".to_owned()),
+        ];
+        assert_eq!(provider_fallback_order(Some(20), &offered), vec![Some(20), None, Some(10)]);
+        let mut tried = Vec::new();
+        let res = create_context_with_fallback("FSR", "LARP_FSR_VERSION", Library::Amd, Some(&(20, "3.1.6".to_owned())), &offered, |id| {
+            tried.push(id);
+            if id == Some(10) { Ok(42u32) } else { Err("no".to_owned()) }
+        });
+        assert_eq!(res, Ok(42));
+        assert_eq!(tried, vec![Some(20), None, Some(10)]);
+        // DittoSR tries only None once.
+        let mut ditto = Vec::new();
+        let dres: Result<u32, _> = create_context_with_fallback("DittoSR", "LARP_FSR_VERSION", Library::Ditto, None, &offered, |id| {
+            ditto.push(id);
+            Err("no".to_owned())
+        });
+        assert!(dres.is_err());
+        assert_eq!(ditto, vec![None]);
     }
 }
