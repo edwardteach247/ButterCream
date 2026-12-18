@@ -873,6 +873,14 @@ impl Module {
         }
     }
 
+    fn inst_in_block(&self, id: u32, block: usize, def_block: Option<&[usize]>) -> bool {
+        if let Some(db) = def_block {
+            db.get(id as usize).copied() == Some(block)
+        } else {
+            self.blocks[block].body.binary_search(&id).is_ok()
+        }
+    }
+
     /// The `half` whose bits the dword `x` holds in its low or `high` half, found through the
     /// masks, shifts, selects and joins that packed it there. `phis` is keyed by
     /// `(dword_phi, high, keep_nan_payload)` so callers that preserve NaN payloads do not share
@@ -885,11 +893,42 @@ impl Module {
         keep_nan_payload: bool,
         phis: &mut FxHashMap<(V, bool, bool), V>,
     ) -> Option<V> {
-        self.packed_half_within(at, x, high, keep_nan_payload, Some(phis), &mut {
-            PACKED_HALF_STEPS
-        })
+        self.packed_half_within(
+            at,
+            x,
+            high,
+            keep_nan_payload,
+            Some(phis),
+            None,
+            false,
+            &mut { PACKED_HALF_STEPS },
+        )
     }
 
+    /// Block-local variant of [`Self::packed_half`] for pressure-constrained `AllBlockLocal`
+    /// profiles (`Aggressive*` / `AggressiveSinkRematWide`): unwraps same-block packing and
+    /// `narrowed_with_nan` without creating parallel `half` phis beside live `i32` phis or
+    /// stretching packed halves / `i1` select predicates across blocks.
+    pub(crate) fn packed_half_local(
+        &mut self,
+        at: usize,
+        x: V,
+        high: bool,
+        keep_nan_payload: bool,
+    ) -> Option<V> {
+        self.packed_half_within(
+            at,
+            x,
+            high,
+            keep_nan_payload,
+            None,
+            None,
+            true,
+            &mut { PACKED_HALF_STEPS },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn packed_half_within(
         &mut self,
         at: usize,
@@ -897,6 +936,8 @@ impl Module {
         high: bool,
         keep_nan_payload: bool,
         mut phis: Option<&mut FxHashMap<(V, bool, bool), V>>,
+        def_block: Option<&[usize]>,
+        block_local: bool,
         steps: &mut u32,
     ) -> Option<V> {
         *steps = steps.checked_sub(1)?;
@@ -906,10 +947,32 @@ impl Module {
             return (!opt::is_snan_f16(bits)).then(|| self.f16(bits));
         }
         let V::Inst(i) = x else { return None };
+        // `narrowed_with_nan` replaces one guarded `i32` with its single `fptrunc` `half`
+        // without cloning a `Select` or extending an `i1` predicate; always allow it even
+        // when `block_local` is set.
+        if let Op::Select(c, a, b) = self.insts[i as usize].op
+            && !high
+            && !keep_nan_payload
+            && let Some(h) = self.narrowed_with_nan(c, a, b)
+        {
+            return Some(h);
+        }
+        if block_local && !self.inst_in_block(i, at, def_block) {
+            return None;
+        }
         match self.insts[i as usize].op {
             Op::Cast(Cast::Bitcast, V::Inst(f)) => match self.insts[f as usize].op {
                 Op::Cast(Cast::Bitcast, y) if self.int_bits(self.type_of(y)) == Some(32) => self
-                    .packed_half_within(at, y, high, keep_nan_payload, phis.as_deref_mut(), steps),
+                    .packed_half_within(
+                        at,
+                        y,
+                        high,
+                        keep_nan_payload,
+                        phis.as_deref_mut(),
+                        def_block,
+                        block_local,
+                        steps,
+                    ),
                 _ => None,
             },
             Op::Cast(Cast::ZExt, _) if high && self.is_widened_i16(x) => Some(self.f16(0)),
@@ -936,6 +999,8 @@ impl Module {
                         high,
                         keep_nan_payload,
                         phis.as_deref_mut(),
+                        def_block,
+                        block_local,
                         steps,
                     ),
                     0 => Some(self.f16(0)),
@@ -950,7 +1015,16 @@ impl Module {
                 } else {
                     return None;
                 };
-                self.packed_half_within(at, y, high, keep_nan_payload, phis.as_deref_mut(), steps)
+                self.packed_half_within(
+                    at,
+                    y,
+                    high,
+                    keep_nan_payload,
+                    phis.as_deref_mut(),
+                    def_block,
+                    block_local,
+                    steps,
+                )
             }
             Op::Bin(op @ (Bin::Shl | Bin::LShr), y, by) if self.int_k(by) == Some((32, 16)) => {
                 if (op == Bin::Shl) == high {
@@ -960,34 +1034,49 @@ impl Module {
                         !high,
                         keep_nan_payload,
                         phis.as_deref_mut(),
+                        def_block,
+                        block_local,
                         steps,
                     )
                 } else {
                     Some(self.f16(0))
                 }
             }
-            Op::Select(c, a, b)
-                if !high && !keep_nan_payload && let Some(h) = self.narrowed_with_nan(c, a, b) =>
-            {
-                Some(h)
-            }
             Op::Select(c, a, b) => {
-                let a = self.packed_half_within(
+                // Never clone a cross-block `Select` into consumer block `at`: that stretches
+                // the `i1` predicate and both half arms across intermediate blocks (leaving
+                // pure-half cross-block joins to `retype_packed_half_joins`/`retype_half_joins`
+                // in-place at their defining block).
+                if !self.inst_in_block(i, at, def_block) {
+                    return None;
+                }
+                let saved_len = self.blocks[at].body.len();
+                let Some(a) = self.packed_half_within(
                     at,
                     a,
                     high,
                     keep_nan_payload,
                     phis.as_deref_mut(),
+                    def_block,
+                    block_local,
                     steps,
-                )?;
-                let b = self.packed_half_within(
+                ) else {
+                    self.blocks[at].body.truncate(saved_len);
+                    return None;
+                };
+                let Some(b) = self.packed_half_within(
                     at,
                     b,
                     high,
                     keep_nan_payload,
                     phis.as_deref_mut(),
+                    def_block,
+                    block_local,
                     steps,
-                )?;
+                ) else {
+                    self.blocks[at].body.truncate(saved_len);
+                    return None;
+                };
                 Some(if a == b { a } else { self.select(at, c, a, b) })
             }
             Op::Phi(ref incoming) => {
@@ -1006,6 +1095,8 @@ impl Module {
                             high,
                             keep_nan_payload,
                             phis.as_deref_mut(),
+                            def_block,
+                            block_local,
                             steps,
                         )?,
                         from,
