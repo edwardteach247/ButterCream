@@ -513,6 +513,14 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_IA_DEDUP",
     "LARP_RT_GATHER_BARRIER",
     "LARP_RT_PRIMARY_ISOLATE",
+    // Per-shader / runtime sibling-worker flags (`LARP_AMD_REPLACE_EXCLUDE` and
+    // `LARP_COMMITTED_GUARD` are scoped via `shader_replace::entry_identity`;
+    // `LARP_PHONE_SCREEN` is keyed per-shader via `by_hash::rules_for` -> `entry_scope`,
+    // so none should bust the full warm manifest; `LARP_RT_SER` is already listed above).
+    "LARP_AMD_REPLACE_EXCLUDE",
+    "LARP_COMMITTED_GUARD",
+    "LARP_PLACED_UNMAP_EVICT",
+    "LARP_PHONE_SCREEN",
 ];
 
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[
@@ -1267,6 +1275,10 @@ mod tests {
             "LARP_IA_DEDUP",
             "LARP_RT_GATHER_BARRIER",
             "LARP_RT_PRIMARY_ISOLATE",
+            "LARP_AMD_REPLACE_EXCLUDE",
+            "LARP_COMMITTED_GUARD",
+            "LARP_PLACED_UNMAP_EVICT",
+            "LARP_PHONE_SCREEN",
             "LARP_FG_VBLANK_PACE",
             "LARP_HDR_WHITE_CLIP",
             "LARP_HDR_DITHER",

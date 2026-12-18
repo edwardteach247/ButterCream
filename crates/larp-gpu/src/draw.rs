@@ -13122,6 +13122,10 @@ impl State {
                 crate::barriers::cull_chain_wait(list, false);
             }
         }
+        let rt_order = crate::rtgather::around_flags(p.rt_gather_primary_far, p.rt_gather_irradiance_far);
+        if rt_order.before {
+            crate::barriers::full(list);
+        }
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -13136,10 +13140,6 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
         list.note_compute_work();
-        let rt_order = crate::rtgather::around_flags(p.rt_gather_primary_far, p.rt_gather_irradiance_far);
-        if rt_order.before {
-            crate::barriers::full(list);
-        }
         let (dx, dy, dz) = if infinite_gpu_sim() == InfiniteGpuSim::Tiny {
             (1, 1, 1)
         } else {
@@ -20166,6 +20166,13 @@ impl State {
     ) -> bool {
         if !rt_synced_before {
             crate::barriers::raytracing_uav_sync(list);
+            // GH #10F: `in_flight()` stops scanning backward at `BARRIER`, so re-emit
+            // the DRED program marker after `raytracing_uav_sync` before `DispatchRays`
+            // (zero cost when `!dred_on()`).
+            #[cfg(not(feature = "diagnostics"))]
+            list.note_program(|| self.program_text("dispatch_rays"));
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("dispatch_rays {dx}x{dy}x{dz}"), true));
         }
         match ser.dispatch_rays(&list.list, dx, dy, dz) {
             Ok(()) => {

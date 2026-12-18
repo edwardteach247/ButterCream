@@ -988,7 +988,7 @@ pub fn menu_choices(
                 crate::nvprofile::HeapTarget::ByPath => larp_hle::NvHeapTarget::ByPath,
             };
             larp_hle::note_nv_shader_heap(info.mb, target);
-            tracing::debug!(
+            tracing::info!(
                 mb = ?info.mb,
                 target = ?info.target,
                 "nvprofile: startup shader heap reported to device-removed advice"
