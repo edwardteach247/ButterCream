@@ -24290,8 +24290,8 @@ impl<'a> Lower<'a> {
                 let h = self.handle(site, src, false, (11 | u, 0))?;
                 let mask = self.s.m.i8(1);
                 let align = self.s.m.i32(4);
-                let b = self.cur;
                 let dword = |l: &mut Self, at: V| {
+                    let b = l.cur;
                     let r = l.s.op(
                         b,
                         "rawBufferLoad.f32",
@@ -24304,13 +24304,18 @@ impl<'a> Lower<'a> {
                     l.as_int(f)
                 };
                 let low = dword(self, aligned);
-                let mut x = self.s.m.bin(b, Bin::LShr, low, shift);
+                let mut x = self.s.m.bin(self.cur, Bin::LShr, low, shift);
+                // Speculating the straddling second dword load unconditionally can fault
+                // at a 2-byte-unaligned allocation or descriptor edge; guard it dynamically
+                // (`57-larp-more-better` `af6892c`, W11D+-1).
                 if bits == 16 {
+                    let second = self.begin_guarded(Some(straddles));
                     let high = dword(self, next);
-                    let high = self.s.m.bin(b, Bin::Shl, high, k8);
-                    let high = self.s.m.select(b, straddles, high, zero);
-                    x = self.s.m.bin(b, Bin::Or, x, high);
+                    let high = self.s.m.bin(self.cur, Bin::Shl, high, k8);
+                    let high = self.end_guarded(second, &[(high, zero)])[0];
+                    x = self.s.m.bin(self.cur, Bin::Or, x, high);
                 }
+                let b = self.cur;
                 x = self.s.m.bin(b, Bin::And, x, ones);
                 if signed {
                     let up = self.s.m.i32(32 - bits);
@@ -24455,11 +24460,16 @@ impl<'a> Lower<'a> {
             let regs = if d16 { count.div_ceil(2) } else { count };
             let mut vals =
                 self.vgprs(inst, data.as_ref().ok_or("buffer store data")?, regs as u8)?;
+            let d16_integer = if d16 && typed && !halves {
+                self.integer_view(src)?
+            } else {
+                None
+            };
             if d16 {
-                // Moving halves (`halves`), each 16 bits as they are.
-                // Otherwise:
-                // shortcut: d16 data is taken as f16 (integer formats would
-                // keep 16 bits), widened for the 32-bit float store.
+                // Moving halves (`halves`), each 16 bits as they are. Otherwise d16 data is
+                // taken as f16, widened for the 32-bit float store; through a heap integer
+                // view ([`Self::integer_view`]), zero- or sign-extend the 16-bit integer
+                // instead (`57-larp-more-better` `af6892c`, #100, W11D+-1).
                 let mut wide = Vec::new();
                 for k in 0..count {
                     let mut x = vals[(k / 2) as usize];
@@ -24473,10 +24483,24 @@ impl<'a> Lower<'a> {
                         continue;
                     }
                     let f32t = self.s.t.f32;
-                    let f = self
+                    let mut f = self
                         .s
                         .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
-                    wide.push(self.as_int(f));
+                    if d16_integer.is_some() {
+                        // Guard float NaNs before selecting integer bits so negative SINT16
+                        // values (`0xFFFF_xxxx`) are not sanitized as NaNs downstream.
+                        f = self.nan_guard(f, NanGuard::RawStore);
+                    }
+                    let mut w = self.as_int(f);
+                    if let Some((int, signed)) = d16_integer {
+                        let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
+                        let zero_ext = self.s.m.bin(c, Bin::And, x, low);
+                        let up = self.s.m.bin(c, Bin::Shl, x, k16);
+                        let sign_ext = self.s.m.bin(c, Bin::AShr, up, k16);
+                        let n = self.s.m.select(c, signed, sign_ext, zero_ext);
+                        w = self.s.m.select(c, int, n, w);
+                    }
+                    wide.push(w);
                 }
                 vals = wide;
             }
@@ -24507,7 +24531,11 @@ impl<'a> Lower<'a> {
                     args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                     for x in vals {
                         let f = self.as_float(x);
-                        args.push(self.nan_guard(f, NanGuard::RawStore));
+                        args.push(if d16_integer.is_some() {
+                            f
+                        } else {
+                            self.nan_guard(f, NanGuard::RawStore)
+                        });
                     }
                     (69, "bufferStore.f32")
                 }
@@ -24674,7 +24702,14 @@ impl<'a> Lower<'a> {
         };
         if d16 {
             // Two f16 channels per VGPR (an odd last high half 0); moving
-            // halves (`halves`), the 16 bits of each as they are.
+            // halves (`halves`), the 16 bits of each as they are, and the low
+            // 16 bits of each through a heap integer view (`57-larp-more-better`
+            // `af6892c`, #100, W11D+-1).
+            let integer = if typed && !halves {
+                self.integer_view(src)?
+            } else {
+                None
+            };
             let k16 = self.s.m.i32(16);
             for k in 0..count.div_ceil(2) {
                 let mut x = None;
@@ -24685,7 +24720,16 @@ impl<'a> Lower<'a> {
                         self.s.m.bin(c, Bin::And, f, low)
                     } else {
                         // (rounded to nearest even by the memory unit, as image d16 data)
-                        self.f16_bits(f, false, "buffer_d16", false)
+                        let h = self.f16_bits(f, false, "buffer_d16", false);
+                        match integer {
+                            Some((int, _)) => {
+                                let bits = self.as_int(f);
+                                let low = self.s.m.i32(0xffff);
+                                let low = self.s.m.bin(c, Bin::And, bits, low);
+                                self.s.m.select(c, int, low, h)
+                            }
+                            None => h,
+                        }
                     };
                     x = Some(match x {
                         Some(hi) => {

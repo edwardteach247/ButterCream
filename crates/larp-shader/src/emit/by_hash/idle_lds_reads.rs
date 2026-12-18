@@ -62,4 +62,7 @@
     0xbad01f53f53248e5, // plane-shot LDS fault (#3531 / #2410)
     // CS_TraceShadowRays_ScreenSpaceOnlyFullRes: LDS[0] read at 0x6324 where v1=0 under EXEC only (`20-tequila`).
     0xeb9a057a81d18c42,
+    // `57-larp-more-better` `af6892c` (#67/#88, W11D+-2):
+    0x34992f2b65a789a5, // TemporalResolve1_Alpha
+    0x67353810417f6c19, // CS_CalcRTClassificationListCounts
 ]
