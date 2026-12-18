@@ -491,6 +491,51 @@ fn try_merge_buffer_pair(a: Buffer, b: Buffer) -> Option<Buffer> {
     Some(Buffer { sync, access, ..a })
 }
 
+/// Fuses a pending non-split buffer barrier `dst` on the exact same `(resource, offset, size)`
+/// with an immediately following `clamp_before` buffer barrier `clamp` (zero intervening GPU
+/// work), eliminating back-to-back `Barrier()` calls on indirect-argument buffers when the
+/// title's `EXECUTE_INDIRECT` barrier and `clamp_before`'s `COMPUTE_SHADING` barrier differ
+/// on both sync sides.
+#[inline]
+pub(super) fn try_fuse_buffer_with_clamp(dst: Buffer, clamp: Buffer) -> Option<Buffer> {
+    if dst.resource != clamp.resource
+        || dst.offset != clamp.offset
+        || dst.size != clamp.size
+        || has_split(dst.sync)
+        || has_split(clamp.sync)
+        || dst.sync[0] == SYNC_NONE
+        || dst.sync[1] == SYNC_NONE
+        || clamp.sync[0] == SYNC_NONE
+        || clamp.sync[1] == SYNC_NONE
+        || dst.access[0] == ACCESS_NO_ACCESS
+        || dst.access[1] == ACCESS_NO_ACCESS
+        || clamp.access[0] == ACCESS_NO_ACCESS
+        || clamp.access[1] == ACCESS_NO_ACCESS
+    {
+        return None;
+    }
+    if let Some(m) = try_merge_buffer_pair(dst, clamp) {
+        return Some(m);
+    }
+    let sync = [merge_sync(dst.sync[0], clamp.sync[0]), merge_sync(dst.sync[1], clamp.sync[1])];
+    let access = [
+        merge_access(dst.access[0], clamp.access[0]),
+        merge_access(dst.access[1], clamp.access[1]),
+    ];
+    if merge_introduces_unsafe_copy_common(sync, access, dst.access, clamp.access) {
+        return None;
+    }
+    // Also decline if merging introduces `ACCESS_COMMON` alongside `SYNC_COPY` on `SyncBefore`.
+    if sync != [SYNC_ALL, SYNC_ALL]
+        && (sync[0] & SYNC_COPY) != 0
+        && access[0] == ACCESS_COMMON
+        && (dst.access[0] != ACCESS_COMMON || clamp.access[0] != ACCESS_COMMON)
+    {
+        return None;
+    }
+    Some(Buffer { sync, access, ..dst })
+}
+
 #[inline]
 fn tex_subsumes(big: Texture, small: Texture) -> bool {
     big.resource == small.resource
