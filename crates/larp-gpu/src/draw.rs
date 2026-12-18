@@ -14260,8 +14260,7 @@ impl State {
                     .map(|(k, _)| k as u32)
                     .collect();
                 for index in &table_plan.indexed {
-                    let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
-                    entries.push(index.byte_offset.wrapping_add(constant << index.shift) / 32);
+                    entries.push(self.indexed_entry(compute, index));
                 }
                 entries.sort_unstable();
                 entries.dedup();
@@ -21462,7 +21461,34 @@ impl State {
     #[cold]
     #[inline(never)]
     fn rrspec_traced_cold(&self, trace: usize, p: &HostPipeline) {
-        crate::rrspec::traced(trace, &self.table_views(p, true));
+        // Zero-alloc hit-distance triplet lookup (`67-moist-larp f87001a`, `W12C-2`,
+        // GPL-3.0-or-later): inspect `named_bits` + `indexed` directly and read only
+        // entries `17..=19` into a stack array, deferring `table_views()` solely to
+        // the one-shot missing-guide diagnostic warning.
+        let roots = self.roots_ref(true);
+        for stage in &p.stages {
+            for table_plan in &stage.plan.tables {
+                let Some(&Root::Table(table)) = roots.get(usize::from(table_plan.slot)) else {
+                    continue;
+                };
+                let indexed = table_plan.indexed.iter().map(|index| self.indexed_entry(true, index));
+                if let Some(triplet) = rrspec_find_triplet(
+                    stage.shader.stage,
+                    table_plan.slot,
+                    &table_plan.named_bits,
+                    indexed,
+                    |k| crate::descriptor::view(table + u64::from(k) * 32),
+                    |v| matches!(crate::descriptor::texture_of(v), Some((_, true))),
+                ) {
+                    crate::rrspec::traced(trace, &triplet);
+                    return;
+                }
+            }
+        }
+        static MISSING_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !MISSING_WARNED.swap(true, Ordering::Relaxed) {
+            crate::rrspec::traced(trace, &self.table_views(p, true));
+        }
     }
 
     #[cold]
@@ -21841,7 +21867,7 @@ impl State {
                             if is_compute
                                 && let Some(trace) = crate::rrspec::trace_of(p)
                             {
-                                crate::rrspec::traced(trace, &self.table_views(p, true));
+                                self.rrspec_traced_cold(trace, p);
                             }
                             if is_compute {
                                 self.note_dispatched();
@@ -23481,6 +23507,63 @@ impl State {
         }
         true
     }
+}
+
+/// Zero-alloc lookup for `crate::rrspec`'s reflections hit-distance UAV triplet
+/// (`entries 17..=19`, ported from `67-moist-larp f87001a`, `W12C-2`, GPL-3.0-or-later).
+///
+/// Inspects `named_bits[0]` and any dynamic `indexed_entries` for all three bits `17..=19`
+/// before calling `view_at`, then resolves only those three entries onto the stack and
+/// verifies every one is a UAV texture view (`crate::descriptor::texture_of == Some((_, true))`).
+fn rrspec_find_triplet<F, P, I>(
+    stage: &'static str,
+    slot: u8,
+    named_bits: &[u64],
+    indexed_entries: I,
+    mut view_at: F,
+    mut is_uav_texture: P,
+) -> Option<[crate::descriptor::TableView; 3]>
+where
+    I: IntoIterator<Item = u32>,
+    F: FnMut(u32) -> Option<View>,
+    P: FnMut(&View) -> bool,
+{
+    const HIT_ENTRY: u32 = 18;
+    const PREV_ENTRY: u32 = HIT_ENTRY - 1;
+    const NEXT_ENTRY: u32 = HIT_ENTRY + 1;
+    const TRIPLET_MASK: u64 = (1u64 << PREV_ENTRY) | (1u64 << HIT_ENTRY) | (1u64 << NEXT_ENTRY);
+
+    let mut mask = named_bits.first().copied().unwrap_or(0) & TRIPLET_MASK;
+    if mask != TRIPLET_MASK {
+        for k in indexed_entries {
+            if (PREV_ENTRY..=NEXT_ENTRY).contains(&k) {
+                mask |= 1u64 << k;
+                if mask == TRIPLET_MASK {
+                    break;
+                }
+            }
+        }
+    }
+    if mask != TRIPLET_MASK {
+        return None;
+    }
+    let v17 = view_at(PREV_ENTRY)?;
+    if !is_uav_texture(&v17) {
+        return None;
+    }
+    let v18 = view_at(HIT_ENTRY)?;
+    if !is_uav_texture(&v18) {
+        return None;
+    }
+    let v19 = view_at(NEXT_ENTRY)?;
+    if !is_uav_texture(&v19) {
+        return None;
+    }
+    Some([
+        crate::descriptor::TableView { stage, slot, entry: PREV_ENTRY, view: v17 },
+        crate::descriptor::TableView { stage, slot, entry: HIT_ENTRY, view: v18 },
+        crate::descriptor::TableView { stage, slot, entry: NEXT_ENTRY, view: v19 },
+    ])
 }
 
 /// The thread groups that hold `threads` threads in each dimension of a
@@ -28105,5 +28188,96 @@ mod r2_integration_tests {
             }
         }
         assert_eq!(calls, 64, "every unique watch range must be computed exactly once");
+    }
+
+    #[test]
+    fn rrspec_find_triplet_covers_named_indexed_mixed_and_rejects_incomplete_or_readonly() {
+        let uav_tex = |r: usize| View::Unordered(r, 0, None);
+        let srv_tex = |r: usize| View::Shader(r, None);
+        let is_uav = |v: &View| matches!(v, View::Unordered(r, _, _) if *r != 0);
+        let uav_res = |v: &View| match v {
+            View::Unordered(r, _, _) => Some(*r),
+            _ => None,
+        };
+        let mut lookups = 0usize;
+
+        // 1. Missing entry in bitmask skips `view_at` entirely (0 descriptor reads).
+        let incomplete_bits = [(1u64 << 17) | (1u64 << 18)];
+        let miss = rrspec_find_triplet(
+            "cs",
+            3,
+            &incomplete_bits,
+            [0, 5, 20, u32::MAX],
+            |_| {
+                lookups += 1;
+                Some(uav_tex(0x1000))
+            },
+            is_uav,
+        );
+        assert!(miss.is_none());
+        assert_eq!(lookups, 0, "incomplete triplet mask must perform zero descriptor lookups");
+
+        // 2. Full named_bits hit reads ONLY entries 17..=19 and returns exact stack triplet.
+        let full_bits = [(1u64 << 17) | (1u64 << 18) | (1u64 << 19)];
+        let mut seen_entries = Vec::new();
+        let hit = rrspec_find_triplet(
+            "cs",
+            4,
+            &full_bits,
+            std::iter::empty(),
+            |k| {
+                seen_entries.push(k);
+                Some(uav_tex(0x2000 + k as usize))
+            },
+            is_uav,
+        )
+        .expect("named triplet hit");
+        assert_eq!(seen_entries, vec![17, 18, 19]);
+        assert_eq!(hit.each_ref().map(|tv| (tv.slot, tv.entry)), [(4, 17), (4, 18), (4, 19)]);
+        assert_eq!(uav_res(&hit[1].view), Some(0x2000 + 18));
+
+        // 3. Mixed named_bits + dynamic indexed entry completes triplet.
+        let mixed = rrspec_find_triplet(
+            "cs",
+            2,
+            &[(1u64 << 17) | (1u64 << 19)],
+            [99, 18, 20],
+            |k| Some(uav_tex(0x3000 + k as usize)),
+            is_uav,
+        )
+        .expect("mixed named + indexed triplet hit");
+        assert_eq!(uav_res(&mixed[1].view), Some(0x3000 + 18));
+
+        // 4. All-indexed triplet (empty named_bits) succeeds cleanly.
+        let indexed_only = rrspec_find_triplet(
+            "cs",
+            1,
+            &[],
+            [19, 17, 18],
+            |k| Some(uav_tex(0x4000 + k as usize)),
+            is_uav,
+        )
+        .expect("indexed-only triplet hit");
+        assert_eq!(uav_res(&indexed_only[1].view), Some(0x4000 + 18));
+
+        // 5. Read-only SRV or missing view at any of 17..=19 rejects cleanly.
+        let ro_reject = rrspec_find_triplet(
+            "cs",
+            4,
+            &full_bits,
+            std::iter::empty(),
+            |k| Some(if k == 18 { srv_tex(0x5018) } else { uav_tex(0x5000 + k as usize) }),
+            is_uav,
+        );
+        assert!(ro_reject.is_none());
+        let missing_reject = rrspec_find_triplet(
+            "cs",
+            4,
+            &full_bits,
+            std::iter::empty(),
+            |k| (k != 19).then(|| uav_tex(0x6000 + k as usize)),
+            is_uav,
+        );
+        assert!(missing_reject.is_none());
     }
 }
