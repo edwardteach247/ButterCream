@@ -539,6 +539,9 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
+    /// Dynamic descriptor-heap handles in this shader are forced non-uniform
+    /// (`LARP_HEAP_NONUNIFORM` / `RDNA2_HEAP_NONUNIFORM`, `04-jaxe 7509446`, `W12D-1`).
+    force_nonuniform: bool,
     /// The pixel stage of a quad-mask variant (`lower.rs` `QUAD_MASK`): it
     /// kills by the mask and never gets early depth (`12-funk-larp 0ea0850e`).
     pub quad_mask: bool,
@@ -654,6 +657,7 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             ordered_views: false,
+            force_nonuniform: super::lower::heap_nonuniform_here(),
             quad_mask: false,
             console_late_only: false,
             threads: None,
@@ -1169,6 +1173,9 @@ impl Shader {
         force_nonuniform: bool,
     ) -> V {
         let nonuniform = nonuniform || (!matches!(index, V::Const(_)) && force_nonuniform);
+        if force_nonuniform {
+            self.force_nonuniform = true;
+        }
         let index = if first_lane
             && self.pixel
             && !nonuniform
@@ -1445,8 +1452,9 @@ impl Shader {
         self.m
             .set_cap_heap_handle_hoist(self.pixel && super::cap_handle_hoist_on());
         let amd_heap_forms = super::heap_first_lane();
+        let force_nonuniform = self.force_nonuniform || super::lower::heap_nonuniform_here();
         self.m.set_keep_first_lane(amd_heap_forms && self.pixel);
-        self.m.set_keep_non_uniform(amd_heap_forms);
+        self.m.set_keep_non_uniform(amd_heap_forms || force_nonuniform);
         let mut passes = super::shader_opt()
             & (super::bitcode::opt::MODULE | super::bitcode::opt::GUARDED_FACTS);
         let is_compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
@@ -2938,3 +2946,51 @@ const JOIN_EDGE_PROGRAMS: &[u64] = &[
     0xede59e0c382bd4d9,
     0xfb251bdc3c450bd3,
 ];
+
+#[cfg(test)]
+mod w12d_tests {
+    use super::*;
+
+    #[test]
+    fn force_nonuniform_keeps_nonuniform_flag_when_heap_first_lane_is_off() {
+        let prev_rdna2 = super::super::lower::TEST_HOST_RDNA2.replace(Some(true));
+        let progs = super::super::lower::heap_nonuniform_programs();
+        assert!(progs.contains(&0x3e28_ebd6_128b_d351));
+        assert!(progs.contains(&0x3e7c_51f5_a390_d0f0));
+
+        // Simulate `heap_first_lane() == false` (default on non-AMD test thread) while
+        // `0x3e7c_51f5_a390_d0f0` forces dynamic heap handles non-uniform.
+        let mut s = Shader::new(false);
+        s.threads = Some([8, 4, 1]);
+        let b = s.entry;
+        // Load a uniform dynamic index from user data (so uniformity analysis WOULD strip
+        // `NonUniformResourceIndex` if `set_keep_non_uniform` were false).
+        let ud = s.user_data_handle();
+        s.user_data = 4;
+        let zero = s.m.i32(0);
+        let row = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[ud, zero]);
+        let idx = s.m.extract(b, row, 0);
+        let h = s.heap_handle_with_amd(b, idx, false, false, (11 | 0x1000, 0), false, true);
+        let iu = s.m.undef(s.t.i32);
+        let mask = s.m.i8(1);
+        let align = s.m.i32(4);
+        s.op(
+            b,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[h, zero, iu, idx, iu, iu, iu, mask, align],
+        );
+        s.m.terminate(b, super::super::bitcode::Term::Ret);
+        let dxil = s.finish();
+        super::super::lower::TEST_HOST_RDNA2.set(prev_rdna2);
+
+        if let Some(ir) = super::super::dxc_opt::disassemble_dxil(&dxil) {
+            assert!(
+                ir.contains("createHandleFromHeap") && ir.contains("i1 false, i1 true)"),
+                "expected NonUniformResourceIndex (i1 true) preserved even with heap_first_lane=false:\n{ir}"
+            );
+        }
+    }
+}
