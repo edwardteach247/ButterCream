@@ -14235,6 +14235,13 @@ impl State {
         crate::passrec::before(list, p, what, || self.record_views(p, compute), targets, depth)
     }
 
+    /// The shader adds byte offsets in 32 bits and selects a 32-byte entry.
+    #[inline]
+    fn indexed_entry(&self, compute: bool, index: &larp_shader::resource::RootIndexedView) -> u32 {
+        let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
+        index.byte_offset.wrapping_add(constant << index.shift) / 32
+    }
+
     /// Collects the views named by `p`'s root descriptor tables (used on-demand
     /// by `crate::gametaa`, `crate::rrspec`, and diagnostics `crate::passrec`).
     fn table_views(&self, p: &HostPipeline, compute: bool) -> Vec<crate::descriptor::TableView> {
@@ -19346,11 +19353,516 @@ impl State {
         0
     }
 
-    /// `V4-D1` DXR 1.2 OMM draw-time capture (called ONLY behind
+    /// Resolves the pixel shader's alpha texture (named table SRVs, root-indexed
+    /// table SRVs, or bindless resource-heap indices in root constants / CBVs) and
+    /// whether its foliage sampler prefers `CLAMP` over `WRAP`.
+    #[cold]
+    #[inline(never)]
+    fn resolve_omm_ps_alpha(
+        &self,
+        ps: &crate::pipeline::host::Stage,
+        view_heap: &crate::descriptor::Heap,
+        host_heap: &crate::descriptor::host::HostHeap,
+    ) -> Option<(usize, std::sync::Arc<crate::resource::HostTexture>, u64, bool)> {
+        use crate::rt::omm;
+
+        const TARGET_DEPTH_UNORDERED: u32 = (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0
+            | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0
+            | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) as u32;
+
+        let try_handle = |handle: u64| -> Option<(usize, std::sync::Arc<crate::resource::HostTexture>, u64)> {
+            let raw_view = crate::descriptor::view(handle)?;
+            let view = crate::descriptor::host::placed_texture(&raw_view).unwrap_or(raw_view);
+            let View::Shader(res_id, _) = view else {
+                return None;
+            };
+            if res_id == 0 || self.depth == res_id || self.targets.contains(&res_id) {
+                return None;
+            }
+            let tex = crate::resource::host_copy_made(res_id as This)?;
+            if tex.rest().is_some() || (tex.flags() & TARGET_DEPTH_UNORDERED) != 0 {
+                return None;
+            }
+            // SAFETY: live shared host texture copy retained by `Arc`.
+            let desc = unsafe { tex.texture.GetDesc() };
+            if desc.Width < 2 || desc.Height < 2 {
+                return None;
+            }
+            let srv_fmt = omm::validate_texture2d_srv_desc(&desc)?;
+            if !omm_format_has_alpha(srv_fmt) {
+                return None;
+            }
+            Some((res_id, tex, handle))
+        };
+
+        let mut picked: Option<(usize, std::sync::Arc<crate::resource::HostTexture>, u64)> = None;
+        'tables: for table_plan in &ps.plan.tables {
+            let Some(&Root::Table(table)) = self.graphics.get(usize::from(table_plan.slot)) else {
+                continue;
+            };
+            for (k, named) in table_plan.named.iter().enumerate() {
+                let k32 = k as u32;
+                if named.is_none() || k32 >= LIST_MOST {
+                    continue;
+                }
+                if let Some(hit) = try_handle(table + u64::from(k32) * 32) {
+                    picked = Some(hit);
+                    break 'tables;
+                }
+            }
+            for index in &table_plan.indexed {
+                let k32 = self.indexed_entry(false, index);
+                if k32 >= LIST_MOST {
+                    continue;
+                }
+                if let Some(hit) = try_handle(table + u64::from(k32) * 32) {
+                    picked = Some(hit);
+                    break 'tables;
+                }
+            }
+        }
+
+        let ps_t = ps.translated();
+        if picked.is_none() {
+            let ps_bindless = ps.plan.tables.iter().any(|tp| tp.every_slot)
+                || ps_t.used.iter().any(|u| u.root == RootType::ResourceHeap);
+            if ps_bindless {
+                let max_slots = host_heap.count();
+                let mut words = [0u32; 64];
+                let mut words_len = 0usize;
+                for u in &ps_t.used {
+                    if words_len >= words.len() {
+                        break;
+                    }
+                    if u.root == RootType::Constants {
+                        if let Some(Root::Constants) = self.graphics.get(usize::from(u.slot))
+                            && let Some(rc) = self.root_constants[0].get(usize::from(u.slot))
+                        {
+                            for &w in rc.as_slice() {
+                                if words_len >= words.len() {
+                                    break;
+                                }
+                                words[words_len] = w;
+                                words_len += 1;
+                            }
+                        }
+                    } else if u.root == RootType::Table
+                        && u.kind == ResourceType::Cbv
+                        && let Some(&Root::Table(table_va)) = self.graphics.get(usize::from(u.slot))
+                        && let Some(View::Constant(addr, size)) =
+                            crate::descriptor::view(table_va + u64::from(u.table_offset_dwords) * 4)
+                    {
+                        let mut bytes = [0u8; 256];
+                        let n = (usize::try_from(size).unwrap_or(256).min(bytes.len())) & !3;
+                        if n > 0 && crate::host::read_into(addr as *const u8, &mut bytes[..n]) {
+                            for chunk in bytes[..n].chunks_exact(4) {
+                                if words_len >= words.len() {
+                                    break;
+                                }
+                                words[words_len] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                                words_len += 1;
+                            }
+                        }
+                    }
+                }
+                let mut seen = [0u32; 32];
+                let mut seen_len = 0usize;
+                for &w in &words[..words_len] {
+                    if w == 0 || w >= max_slots || seen[..seen_len].contains(&w) {
+                        continue;
+                    }
+                    if seen_len >= seen.len() {
+                        break;
+                    }
+                    seen[seen_len] = w;
+                    seen_len += 1;
+                    if let Some(handle) = view_heap.handle(w)
+                        && let Some(hit) = try_handle(handle)
+                    {
+                        picked = Some(hit);
+                        break;
+                    }
+                }
+            }
+        }
+
+        let (alpha_res, alpha_tex, alpha_handle) = picked?;
+        let mut table_modes = [0u32; 16];
+        let mut table_modes_len = 0usize;
+        for u in &ps_t.used {
+            if u.kind != ResourceType::Sampler || u.root != RootType::Table {
+                continue;
+            }
+            if table_modes_len + 2 > table_modes.len() {
+                break;
+            }
+            let Some(&Root::Table(table)) = self.graphics.get(usize::from(u.slot)) else {
+                continue;
+            };
+            let Some(view) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else {
+                continue;
+            };
+            let (addr_u, addr_v) = match view {
+                View::Sampler(words) => (words[1], words[2]),
+                View::ConsoleSampler(words) => {
+                    let desc = crate::sampler::console(&words, false);
+                    (desc.AddressU.0 as u32, desc.AddressV.0 as u32)
+                }
+                _ => continue,
+            };
+            table_modes[table_modes_len] = addr_u;
+            table_modes[table_modes_len + 1] = addr_v;
+            table_modes_len += 2;
+        }
+        let sampler_clamp = omm_ps_prefers_clamp(
+            &ps_t.host.static_samplers,
+            ps_t.host.global_samplers_mask,
+            &table_modes[..table_modes_len],
+        );
+        Some((alpha_res, alpha_tex, alpha_handle, sampler_clamp))
+    }
+
+    /// `V5-B1` mesh-shader and bindless/vertexless foliage OMM capture: extracts
+    /// geometry/vertex/index SRV buffer spans (root SRVs, named + indexed table
+    /// SRVs, and bindless root-constant slots) and registers position spans ->
+    /// UV/alpha-texture/sampler mappings with `rt/omm.rs`.
+    #[cold]
+    #[inline(never)]
+    fn capture_mesh_omm_source_cold(&mut self, p: &HostPipeline, is_mesh: bool) {
+        use crate::rt::omm;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
+
+        const MAX_MESH_BUFS_PER_DRAW: usize = 24;
+        let view_heap_this = self.heaps[0];
+        let view_heap = (view_heap_this != 0).then(|| crate::descriptor::heap(view_heap_this as This));
+        let host_heap = view_heap.and_then(|h| h.host());
+
+        let mut spans: [omm::MeshGeomSpan; MAX_MESH_BUFS_PER_DRAW] = [omm::MeshGeomSpan {
+            title_va: 0,
+            len_bytes: 0,
+            dxgi_fmt: 0,
+            stride: 0,
+            is_raw: false,
+        }; MAX_MESH_BUFS_PER_DRAW];
+        let mut span_len = 0usize;
+
+        let push_span = |spans: &mut [omm::MeshGeomSpan; MAX_MESH_BUFS_PER_DRAW],
+                         span_len: &mut usize,
+                         cand: omm::MeshGeomSpan| {
+            if cand.title_va == 0 || cand.len_bytes == 0 {
+                return;
+            }
+            for cur in &mut spans[..*span_len] {
+                if cur.title_va == cand.title_va {
+                    if cur.stride == 0 && cand.stride > 0 {
+                        cur.stride = cand.stride;
+                        cur.is_raw = cand.is_raw;
+                    } else if cur.is_raw && !cand.is_raw && cand.stride > 0 {
+                        cur.stride = cand.stride;
+                        cur.is_raw = false;
+                    }
+                    if cur.dxgi_fmt == 0 && cand.dxgi_fmt > 0 {
+                        cur.dxgi_fmt = cand.dxgi_fmt;
+                    }
+                    if cand.len_bytes > cur.len_bytes {
+                        cur.len_bytes = cand.len_bytes;
+                    }
+                    return;
+                }
+            }
+            if *span_len < MAX_MESH_BUFS_PER_DRAW {
+                spans[*span_len] = cand;
+                *span_len += 1;
+            }
+        };
+
+        if !is_mesh && p.slots != 0 {
+            let mut rem = p.slots;
+            while rem != 0 {
+                let slot = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                let v = self.vertex[slot];
+                if v.address == 0 || v.size == 0 {
+                    continue;
+                }
+                let dxgi_fmt = p
+                    .inputs
+                    .iter()
+                    .find(|e| e.slot as usize == slot && !e.per_instance)
+                    .map_or(0, |e| e.format);
+                push_span(
+                    &mut spans,
+                    &mut span_len,
+                    omm::MeshGeomSpan {
+                        title_va: v.address,
+                        len_bytes: u64::from(v.size),
+                        dxgi_fmt,
+                        stride: v.stride,
+                        is_raw: false,
+                    },
+                );
+            }
+        }
+
+        let target_stage = if is_mesh { "mesh" } else { "vertex" };
+        for stage in p.stages.iter().filter(|s| s.shader.stage == target_stage) {
+            for &(slot, _) in &stage.root_srvs {
+                if slot >= larp_shader::emit::SLOT_DIRECT_BASE {
+                    continue;
+                }
+                if let Some(&Root::View(addr, size)) = self.graphics.get(usize::from(slot))
+                    && addr != 0
+                {
+                    let len = if size > 0 {
+                        size
+                    } else {
+                        self.memo
+                            .find_ref(addr, 1, Asker::RootSrv)
+                            .map_or(0, |s| s.left(addr))
+                    };
+                    if len > 0 {
+                        push_span(
+                            &mut spans,
+                            &mut span_len,
+                            omm::MeshGeomSpan {
+                                title_va: addr,
+                                len_bytes: len,
+                                dxgi_fmt: DXGI_FORMAT_R32_TYPELESS.0 as u32,
+                                stride: 4,
+                                is_raw: true,
+                            },
+                        );
+                    }
+                }
+            }
+            for table_plan in &stage.plan.tables {
+                let Some(&Root::Table(table)) = self.graphics.get(usize::from(table_plan.slot)) else {
+                    continue;
+                };
+                for (k, named) in table_plan.named.iter().enumerate() {
+                    let k32 = k as u32;
+                    if named.is_none() || k32 >= LIST_MOST {
+                        continue;
+                    }
+                    let Some(view) = crate::descriptor::view(table + u64::from(k32) * 32) else {
+                        continue;
+                    };
+                    if let Some((addr, len, dxgi_fmt, view_stride, is_raw)) = omm_inspect_buffer_view(&view) {
+                        let stride = if view_stride > 0 {
+                            view_stride
+                        } else {
+                            table_plan
+                                .used
+                                .iter()
+                                .find(|u| u.kind == ResourceType::Srv && u.table_offset_dwords / 8 == k32)
+                                .map_or(0, |u| u.stride)
+                        };
+                        push_span(
+                            &mut spans,
+                            &mut span_len,
+                            omm::MeshGeomSpan { title_va: addr, len_bytes: len, dxgi_fmt, stride, is_raw },
+                        );
+                    }
+                }
+                for index in &table_plan.indexed {
+                    let k32 = self.indexed_entry(false, index);
+                    if k32 >= LIST_MOST {
+                        continue;
+                    }
+                    let Some(view) = crate::descriptor::view(table + u64::from(k32) * 32) else {
+                        continue;
+                    };
+                    if let Some((addr, len, dxgi_fmt, stride, is_raw)) = omm_inspect_buffer_view(&view) {
+                        push_span(
+                            &mut spans,
+                            &mut span_len,
+                            omm::MeshGeomSpan { title_va: addr, len_bytes: len, dxgi_fmt, stride, is_raw },
+                        );
+                    }
+                }
+            }
+            let st_t = stage.translated();
+            let geom_bindless = stage.plan.tables.iter().any(|tp| tp.every_slot)
+                || st_t.used.iter().any(|u| u.root == RootType::ResourceHeap);
+            if geom_bindless
+                && let (Some(vh), Some(hh)) = (view_heap, host_heap)
+            {
+                let max_slots = hh.count();
+                let mut seen = [0u32; 24];
+                let mut seen_len = 0usize;
+                for (slot, root) in self.graphics.iter().enumerate() {
+                    if !matches!(root, Root::Constants) {
+                        continue;
+                    }
+                    let Some(rc) = self.root_constants[0].get(slot) else {
+                        continue;
+                    };
+                    for &w in rc.as_slice() {
+                        if w == 0 || w >= max_slots || seen[..seen_len].contains(&w) {
+                            continue;
+                        }
+                        if seen_len >= seen.len() {
+                            break;
+                        }
+                        seen[seen_len] = w;
+                        seen_len += 1;
+                        if let Some(handle) = vh.handle(w)
+                            && let Some(view) = crate::descriptor::view(handle)
+                            && let Some((addr, len, dxgi_fmt, stride, is_raw)) = omm_inspect_buffer_view(&view)
+                        {
+                            push_span(
+                                &mut spans,
+                                &mut span_len,
+                                omm::MeshGeomSpan { title_va: addr, len_bytes: len, dxgi_fmt, stride, is_raw },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if span_len == 0 {
+            return;
+        }
+        let spans_slice = &spans[..span_len];
+        for s in spans_slice {
+            omm_note_observed_buf_cached(
+                s.title_va,
+                s.len_bytes,
+                s.dxgi_fmt,
+                if s.is_raw { 0 } else { s.stride },
+                is_mesh,
+            );
+        }
+
+        let Some(ps) = p.stages.iter().find(|s| s.shader.stage == "pixel") else {
+            return;
+        };
+        let (Some(view_heap), Some(host_heap)) = (view_heap, host_heap) else {
+            return;
+        };
+        let Some((uv_idx, uv_fmt)) = omm::pick_mesh_uv_index(spans_slice) else {
+            return;
+        };
+        let uv_span = spans_slice[uv_idx];
+        let uv_elem_bytes: u64 = if uv_fmt == omm::bake::UvFormat::F32x2 { 8 } else { 4 };
+        if u64::from(uv_span.stride) < uv_elem_bytes || uv_span.len_bytes < uv_elem_bytes {
+            return;
+        }
+        let Some(uv_shadow) = self
+            .memo
+            .find_ref(uv_span.title_va, uv_span.len_bytes.max(1), Asker::TableView)
+            .cloned()
+        else {
+            return;
+        };
+        let uv_backed = uv_span.len_bytes.min(uv_shadow.left(uv_span.title_va));
+        if uv_backed < 4 || uv_backed < uv_elem_bytes || uv_backed < u64::from(uv_span.stride) {
+            return;
+        }
+        let uv_gpu_va = uv_shadow.gpu(uv_span.title_va);
+        if uv_gpu_va == 0 {
+            return;
+        }
+        let Some((alpha_res, alpha_tex, alpha_handle, sampler_clamp)) =
+            self.resolve_omm_ps_alpha(ps, view_heap, host_heap)
+        else {
+            return;
+        };
+        let alpha_srv = view_heap
+            .index(alpha_handle)
+            .map_or(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0 }, |idx| host_heap.gpu_handle(idx));
+
+        let pos_stride_hint = spans_slice
+            .iter()
+            .enumerate()
+            .find_map(|(i, s)| {
+                (omm::is_mesh_position_span(spans_slice, i, uv_idx) && !s.is_raw && s.stride > 0)
+                    .then_some(s.stride)
+            })
+            .unwrap_or(0);
+        let generation = omm_source_generation(
+            pos_stride_hint,
+            uv_span.title_va,
+            uv_gpu_va,
+            uv_backed,
+            uv_span.stride,
+            0,
+            uv_fmt as u32,
+            alpha_res,
+            alpha_tex.texture.as_raw() as usize,
+            alpha_srv.ptr,
+            sampler_clamp,
+        );
+
+        let mut any_pos = false;
+        let mut all_tls_hit = true;
+        for (i, s) in spans_slice.iter().enumerate() {
+            if !omm::is_mesh_position_span(spans_slice, i, uv_idx) {
+                continue;
+            }
+            any_pos = true;
+            if !omm_tls_vertex_hit(s.title_va, generation) {
+                all_tls_hit = false;
+                break;
+            }
+        }
+        if !any_pos || all_tls_hit {
+            return;
+        }
+
+        let mut all_reg_hit = true;
+        for (i, s) in spans_slice.iter().enumerate() {
+            if !omm::is_mesh_position_span(spans_slice, i, uv_idx) {
+                continue;
+            }
+            if !omm::has_vertex_source(s.title_va, generation) {
+                all_reg_hit = false;
+                break;
+            }
+        }
+        if all_reg_hit {
+            for (i, s) in spans_slice.iter().enumerate() {
+                if omm::is_mesh_position_span(spans_slice, i, uv_idx) {
+                    omm_tls_vertex_store(s.title_va, generation);
+                }
+            }
+            return;
+        }
+
+        let source = omm::AlphaSource {
+            uv_gpu_va,
+            uv_buf_bytes: uv_backed,
+            uv_stride: uv_span.stride,
+            uv_offset: 0,
+            uv_format: uv_fmt as u32,
+            srv_heap: host_heap.heap.clone(),
+            alpha_srv,
+            cutoff: 0.5,
+            alpha_channel: 3,
+            flags: 0,
+            level: omm::bake::configured_level(),
+            format: omm::bake::configured_format(),
+            generation,
+            source_kind: if is_mesh { omm::SourceKind::Mesh } else { omm::SourceKind::Bindless },
+            sampler_clamp,
+            uv_refresh: Some((std::sync::Arc::clone(&uv_shadow), uv_span.title_va)),
+            keep: vec![uv_shadow.buffer.clone(), alpha_tex.texture.clone()],
+            alpha_host_tex: Some(alpha_tex),
+        };
+        let _ = omm::register_mesh_spans(spans_slice, uv_idx, source);
+        for (i, s) in spans_slice.iter().enumerate() {
+            if omm::is_mesh_position_span(spans_slice, i, uv_idx) {
+                omm_tls_vertex_store(s.title_va, generation);
+            }
+        }
+    }
+
+    /// `V4-D1` / `V5-B1` DXR 1.2 OMM draw-time capture (called ONLY behind
     /// `crate::rt::omm::is_capture_active()`, so RTX 30 / AMD / disabled hosts
     /// pay one predicted-not-taken branch and zero calls, allocs, or locks).
-    /// Records observed IA/mesh draw buffers and registers IA position-span ->
-    /// UV/alpha-texture mappings keyed by the **title** vertex buffer VA
+    /// Records observed IA/mesh draw buffers and registers position-span ->
+    /// UV/alpha-texture/sampler mappings keyed by the **title** vertex buffer VA
     /// (`rt.rs` resolves via `omm::source_for_vertex_with_header(title_vb, ...)`).
     #[cold]
     #[inline(never)]
@@ -19361,50 +19873,11 @@ impl State {
             return;
         }
         if p.mesh {
-            let mut noted = 0usize;
-            const MAX_MESH_BUFS_PER_DRAW: usize = 16;
-            for stage in p.stages.iter().filter(|s| s.shader.stage == "mesh") {
-                for &(slot, _) in &stage.root_srvs {
-                    if noted >= MAX_MESH_BUFS_PER_DRAW {
-                        return;
-                    }
-                    if let Some(&Root::View(addr, size)) = self.graphics.get(usize::from(slot))
-                        && addr != 0
-                        && size != 0
-                    {
-                        omm_note_observed_buf_cached(addr, size, 0, 0, true);
-                        noted += 1;
-                    }
-                }
-                for table_plan in &stage.plan.tables {
-                    let Some(&Root::Table(table)) = self.graphics.get(usize::from(table_plan.slot)) else {
-                        continue;
-                    };
-                    for (k, named) in table_plan.named.iter().enumerate() {
-                        if noted >= MAX_MESH_BUFS_PER_DRAW {
-                            return;
-                        }
-                        let k32 = k as u32;
-                        if named.is_none() || k32 >= LIST_MOST {
-                            continue;
-                        }
-                        let Some(view) = crate::descriptor::view(table + u64::from(k32) * 32) else {
-                            continue;
-                        };
-                        if let Some((dxgi_fmt, stride)) = omm_srv_buffer_meta(&view)
-                            && let Some((addr, len)) = crate::descriptor::host::buffer_range(&view)
-                            && addr != 0
-                            && len != 0
-                        {
-                            omm_note_observed_buf_cached(addr, len, dxgi_fmt, stride, true);
-                            noted += 1;
-                        }
-                    }
-                }
-            }
+            self.capture_mesh_omm_source_cold(p, true);
             return;
         }
         if p.slots == 0 {
+            self.capture_mesh_omm_source_cold(p, false);
             return;
         }
         let mut rem = p.slots;
@@ -19427,6 +19900,7 @@ impl State {
             return;
         };
         let Some((pos_in, uv_in, uv_fmt)) = omm_pick_ia_inputs(&p.inputs) else {
+            self.capture_mesh_omm_source_cold(p, false);
             return;
         };
         let pos_v = self.vertex[pos_in.slot as usize];
@@ -19459,59 +19933,9 @@ impl State {
             return;
         };
 
-        let mut picked_alpha: Option<(usize, std::sync::Arc<crate::resource::HostTexture>, u64)> = None;
-        let try_handle = |handle: u64| -> Option<(usize, std::sync::Arc<crate::resource::HostTexture>, u64)> {
-            let raw_view = crate::descriptor::view(handle)?;
-            let view = crate::descriptor::host::placed_texture(&raw_view).unwrap_or(raw_view);
-            let View::Shader(res_id, _) = view else {
-                return None;
-            };
-            if self.depth == res_id || self.targets.contains(&res_id) {
-                return None;
-            }
-            let tex = crate::resource::host_copy_made(res_id as This)?;
-            const TARGET_DEPTH_UNORDERED: u32 = (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0
-                | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0
-                | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) as u32;
-            if tex.rest().is_some() || (tex.flags() & TARGET_DEPTH_UNORDERED) != 0 {
-                return None;
-            }
-            // SAFETY: live shared host texture copy retained by `Arc`.
-            let desc = unsafe { tex.texture.GetDesc() };
-            let srv_fmt = omm::validate_texture2d_srv_desc(&desc)?;
-            if !omm_format_has_alpha(srv_fmt) {
-                return None;
-            }
-            Some((res_id, tex, handle))
-        };
-        'tables: for table_plan in &ps.plan.tables {
-            let Some(&Root::Table(table)) = self.graphics.get(usize::from(table_plan.slot)) else {
-                continue;
-            };
-            for (k, named) in table_plan.named.iter().enumerate() {
-                let k32 = k as u32;
-                if named.is_none() || k32 >= LIST_MOST {
-                    continue;
-                }
-                if let Some(hit) = try_handle(table + u64::from(k32) * 32) {
-                    picked_alpha = Some(hit);
-                    break 'tables;
-                }
-            }
-            for index in &table_plan.indexed {
-                let constant =
-                    self.user_value(false, index.constant_slot, RootType::Constants, index.constant_dword);
-                let k32 = index.byte_offset.wrapping_add(constant << index.shift) / 32;
-                if k32 >= LIST_MOST {
-                    continue;
-                }
-                if let Some(hit) = try_handle(table + u64::from(k32) * 32) {
-                    picked_alpha = Some(hit);
-                    break 'tables;
-                }
-            }
-        }
-        let Some((alpha_res, alpha_tex, alpha_handle)) = picked_alpha else {
+        let Some((alpha_res, alpha_tex, alpha_handle, sampler_clamp)) =
+            self.resolve_omm_ps_alpha(ps, view_heap, host_heap)
+        else {
             return;
         };
 
@@ -19540,6 +19964,7 @@ impl State {
             alpha_res,
             alpha_tex.texture.as_raw() as usize,
             alpha_srv.ptr,
+            sampler_clamp,
         );
         if omm_tls_vertex_hit(pos_title_va, generation) {
             return;
@@ -19563,6 +19988,7 @@ impl State {
             format: omm::bake::configured_format(),
             generation,
             source_kind: omm::SourceKind::Ia,
+            sampler_clamp,
             uv_refresh: Some((std::sync::Arc::clone(&uv_shadow), uv_v.address)),
             keep: vec![uv_shadow.buffer.clone(), alpha_tex.texture.clone()],
             alpha_host_tex: Some(alpha_tex),
@@ -21404,6 +21830,9 @@ impl State {
                             if !is_compute {
                                 if inputs_standing {
                                     self.mdei_note_standing_inputs(list, p.slots, exec_kind == INDEXED);
+                                    if crate::rt::omm::is_capture_active() && (p.mesh || p.slots == 0) {
+                                        self.capture_omm_source_cold(p);
+                                    }
                                 } else if crate::rt::omm::is_capture_active() {
                                     self.capture_omm_source_cold(p);
                                 }
@@ -22008,6 +22437,9 @@ impl State {
                                 }
                                 if inputs_standing {
                                     self.mdei_note_standing_inputs(list, p.slots, need_ibv);
+                                    if crate::rt::omm::is_capture_active() && (p.mesh || p.slots == 0) {
+                                        self.capture_omm_source_cold(p);
+                                    }
                                 } else if crate::rt::omm::is_capture_active() {
                                     self.capture_omm_source_cold(p);
                                 }
@@ -26809,9 +27241,14 @@ fn omm_format_has_alpha(fmt: DXGI_FORMAT) -> bool {
     )
 }
 
-/// Extracts `(dxgi_format, stride)` from a read-only buffer SRV descriptor.
-fn omm_srv_buffer_meta(view: &View) -> Option<(u32, u32)> {
+/// Extracts `(title_va, len_bytes, dxgi_format, stride, is_raw)` from a
+/// read-only buffer SRV descriptor (`V5-B1`, adapted from `47-clancy-larp`, GPL-3.0-or-later).
+fn omm_inspect_buffer_view(view: &View) -> Option<(u64, u64, u32, u32, bool)> {
     const BUFFER: u32 = 1;
+    let (va, len) = crate::descriptor::host::buffer_range(view)?;
+    if va == 0 || len == 0 {
+        return None;
+    }
     let words: &[u32; 10] = match view {
         View::Shader(_, Some(desc)) => desc,
         View::Placed(false, resource, desc) if resource[0] == BUFFER => desc[..10].try_into().ok()?,
@@ -26830,15 +27267,53 @@ fn omm_srv_buffer_meta(view: &View) -> Option<(u32, u32)> {
     }
     // SAFETY: `ViewDimension == D3D12_SRV_DIMENSION_BUFFER`.
     let buf = unsafe { desc.Anonymous.Buffer };
+    let is_raw = (buf.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0) != 0;
     let fmt = desc.Format.0 as u32;
     let stride = if buf.StructureByteStride > 0 {
         buf.StructureByteStride
-    } else if (buf.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0) != 0 {
+    } else if is_raw {
         4
     } else {
         crate::resource::element(fmt).map_or(0, |(b, _)| b as u32)
     };
-    Some((fmt, stride))
+    Some((va, len, fmt, stride, is_raw))
+}
+
+/// Returns `true` when the pixel shader's foliage samplers unambiguously prefer
+/// `CLAMP` (`D3D12_TEXTURE_ADDRESS_MODE_CLAMP == 3`) over `WRAP` (`1`).
+fn omm_ps_prefers_clamp(
+    static_samplers: &[larp_shader::emit::StaticSampler],
+    global_samplers_mask: u32,
+    table_modes: &[u32],
+) -> bool {
+    const WRAP: u32 = D3D12_TEXTURE_ADDRESS_MODE_WRAP.0 as u32;
+    const CLAMP: u32 = D3D12_TEXTURE_ADDRESS_MODE_CLAMP.0 as u32;
+    let mut saw_clamp = false;
+    let mut saw_wrap = false;
+    let mut note = |mode: u32| {
+        if mode == WRAP {
+            saw_wrap = true;
+        } else if mode == CLAMP {
+            saw_clamp = true;
+        }
+    };
+    for s in static_samplers {
+        note(s.address[0]);
+        note(s.address[1]);
+    }
+    let mut mask = global_samplers_mask;
+    while mask != 0 {
+        let idx = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        if let Some(words) = larp_shader::emit::CANONICAL_SAMPLERS.get(idx) {
+            note(words[1]);
+            note(words[2]);
+        }
+    }
+    for &mode in table_modes {
+        note(mode);
+    }
+    saw_clamp && !saw_wrap
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -26853,6 +27328,7 @@ fn omm_source_generation(
     alpha_res: usize,
     alpha_tex_ptr: usize,
     alpha_srv_ptr: u64,
+    sampler_clamp: bool,
 ) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mix = |h: &mut u64, v: u64| {
@@ -26864,7 +27340,7 @@ fn omm_source_generation(
     mix(&mut h, uv_gpu_va);
     mix(&mut h, uv_buf_bytes);
     mix(&mut h, u64::from(uv_stride) | (u64::from(uv_offset) << 32));
-    mix(&mut h, u64::from(uv_format));
+    mix(&mut h, u64::from(uv_format) | (u64::from(sampler_clamp) << 32));
     mix(&mut h, alpha_res as u64);
     mix(&mut h, alpha_tex_ptr as u64);
     mix(&mut h, alpha_srv_ptr);
@@ -27302,11 +27778,70 @@ mod r2_integration_tests {
         assert!(!omm_format_has_alpha(DXGI_FORMAT_R8G8_UNORM));
         assert!(!omm_format_has_alpha(DXGI_FORMAT_B8G8R8X8_UNORM));
 
-        let g1 = omm_source_generation(16, 0x1000, 0x2000, 512, 8, 0, 1, 10, 20, 30);
-        let g2 = omm_source_generation(16, 0x1000, 0x2000, 512, 8, 0, 1, 11, 20, 30);
+        let g1 = omm_source_generation(16, 0x1000, 0x2000, 512, 8, 0, 1, 10, 20, 30, false);
+        let g2 = omm_source_generation(16, 0x1000, 0x2000, 512, 8, 0, 1, 11, 20, 30, false);
+        let g3 = omm_source_generation(16, 0x1000, 0x2000, 512, 8, 0, 1, 10, 20, 30, true);
         assert_ne!(g1, 0);
         assert_ne!(g2, 0);
         assert_ne!(g1, g2);
+        assert_ne!(g1, g3);
+    }
+
+    #[test]
+    fn omm_inspect_buffer_view_and_sampler_clamp_match_mesh_foliage_contract() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+
+        let placed_srv = |base_va: u64, fmt: DXGI_FORMAT, first_elem: u64, num_elems: u32, stride: u32, raw: bool| {
+            let mut resource = [0u32; 14];
+            resource[0] = D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32;
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: fmt,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: first_elem,
+                        NumElements: num_elems,
+                        StructureByteStride: stride,
+                        Flags: if raw { D3D12_BUFFER_SRV_FLAG_RAW } else { D3D12_BUFFER_SRV_FLAG_NONE },
+                    },
+                },
+            };
+            let mut words = [0u32; 16];
+            // SAFETY: 40-byte copy of `D3D12_SHADER_RESOURCE_VIEW_DESC` into first 10 dwords.
+            let src = unsafe { std::slice::from_raw_parts(std::ptr::from_ref(&desc).cast::<u32>(), 10) };
+            words[..10].copy_from_slice(src);
+            words[10] = base_va as u32;
+            words[11] = (base_va >> 32) as u32;
+            View::Placed(false, resource, words)
+        };
+
+        let base = 0x7000_1000u64;
+        assert_eq!(
+            omm_inspect_buffer_view(&placed_srv(base, DXGI_FORMAT_R16G16_UNORM, 10, 100, 0, false)),
+            Some((base + 40, 400, DXGI_FORMAT_R16G16_UNORM.0 as u32, 4, false))
+        );
+        assert_eq!(
+            omm_inspect_buffer_view(&placed_srv(base, DXGI_FORMAT_UNKNOWN, 2, 64, 12, false)),
+            Some((base + 24, 768, DXGI_FORMAT_UNKNOWN.0 as u32, 12, false))
+        );
+        assert_eq!(
+            omm_inspect_buffer_view(&placed_srv(base, DXGI_FORMAT_R32_TYPELESS, 8, 256, 0, true)),
+            Some((base + 32, 1024, DXGI_FORMAT_R32_TYPELESS.0 as u32, 4, true))
+        );
+        assert_eq!(
+            omm_inspect_buffer_view(&placed_srv(base, DXGI_FORMAT_R16_UINT, 0, 120, 0, false)),
+            Some((base, 240, DXGI_FORMAT_R16_UINT.0 as u32, 2, false))
+        );
+
+        // Sampler clamp preference: CLAMP-only => true; any WRAP or none => false.
+        // CANONICAL_SAMPLERS[0] has AddressU/V = 3 (CLAMP); [1] has AddressU/V = 1 (WRAP).
+        assert!(omm_ps_prefers_clamp(&[], 1 << 0, &[]));
+        assert!(!omm_ps_prefers_clamp(&[], 1 << 1, &[]));
+        assert!(!omm_ps_prefers_clamp(&[], (1 << 0) | (1 << 1), &[]));
+        assert!(omm_ps_prefers_clamp(&[], 0, &[3, 3]));
+        assert!(!omm_ps_prefers_clamp(&[], 0, &[3, 1]));
+        assert!(!omm_ps_prefers_clamp(&[], 0, &[]));
     }
 
     #[test]
