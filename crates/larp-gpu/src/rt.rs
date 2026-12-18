@@ -5080,17 +5080,31 @@ impl Job {
         self.decodes.iter().map(|d| decoded_indices(d.2)).sum::<u64>().max(256)
     }
 
+    /// Whether this build must run as a full build rather than `PERFORM_UPDATE`:
+    /// either explicitly forced (e.g. an empty-meshlet refit fallback) or backed by
+    /// quantized positions whose NaN sanitizer can flip active/degenerate triangles
+    /// between frames (`W12A-2`, `18-larpcity-neo 46b4dc1+9400f26`, `#170`, GPL-3.0-or-later).
+    #[inline]
+    fn forbids_update(&self) -> bool {
+        self.force_rebuild || !self.positions.is_empty()
+    }
+
     /// An earlier build at this destination supersedes the map snapshot for this reservation.
     fn reservation_with_prior(
         &self,
         prior: Option<&Job>,
         mapped: impl FnOnce() -> Option<BuildSource>,
     ) -> BuildPlan {
-        let current = if self.flags & 0x20 == 0 || self.force_rebuild {
+        let current = if self.flags & 0x20 == 0 || self.forbids_update() {
             None
         } else if let Some(prior) = prior {
             (!prior.refused).then_some(BuildSource {
-                layout: (prior.top, prior.flags & 0x1 != 0, prior.flags & !0x20, prior.geom_sig),
+                layout: (
+                    prior.top,
+                    structure_updatable(prior.flags, !prior.positions.is_empty()),
+                    prior.flags & !0x20,
+                    prior.geom_sig,
+                ),
                 bytes: prior.placed_bytes,
                 gpu: self.dest,
             })
@@ -5107,7 +5121,7 @@ impl Job {
     }
 
     fn plan(&self, current: Option<BuildSource>, gpu: u64) -> BuildPlan {
-        let current = if self.force_rebuild { None } else { current };
+        let current = if self.forbids_update() { None } else { current };
         plan_build(current, self.top, self.flags, self.geom_sig, gpu, self.info.ResultDataMaxSizeInBytes)
     }
 }
@@ -5313,7 +5327,7 @@ fn refit_route(
 ) -> (Refit, Option<Option<BlockRange>>) {
     if let Some(st) = standing {
         if st.refit_lease {
-            let in_place = !job.force_rebuild
+            let in_place = !job.forbids_update()
                 && st
                     .ready_source
                     .is_some_and(|src| src.can_update(job.top, job.flags, job.geom_sig, src.gpu));
@@ -10868,7 +10882,7 @@ fn record_jobs(
                         || job.rehydrate
                         || job.decodes.is_empty()
                         || job.flags & 0x20 == 0
-                        || job.force_rebuild
+                        || job.forbids_update()
                     {
                         continue;
                     }
@@ -10897,7 +10911,7 @@ fn record_jobs(
                 && job.cached.is_none()
                 && !job.top
                 && !job.decodes.is_empty()
-                && (job.flags & 0x1 != 0)
+                && structure_updatable(job.flags, !job.positions.is_empty())
                 && let Some(cached) = CachedDecodes::take(&job.decodes, |g| decode_limit(job, g))
             {
                 for entry in cached.entries.as_slice() {
@@ -12118,7 +12132,7 @@ fn record_jobs(
                     block_range,
                     sparse_loc,
                     top: job.top,
-                    updatable: flags & 0x1 != 0,
+                    updatable: structure_updatable(flags, !job.positions.is_empty()),
                     build_flags: flags & !0x20,
                     geom_sig: job.geom_sig,
                     holds,
@@ -13054,11 +13068,19 @@ fn build_ranges_into(
     }
 }
 
+/// Whether a built structure is eligible to act as a future `PERFORM_UPDATE` source:
+/// requires `ALLOW_UPDATE` (`0x1`) and no sanitized quantized positions (`W12A-2`,
+/// `18-larpcity-neo 46b4dc1+9400f26`, `#170`, GPL-3.0-or-later).
+#[inline]
+const fn structure_updatable(flags: u32, has_quantized_positions: bool) -> bool {
+    flags & 0x1 != 0 && !has_quantized_positions
+}
+
 /// Can the job take a cached update source before the batch records? A preceding build at
 /// this destination supersedes the snapshot. The GPU address must equal the title destination:
 /// a slab lease can map that same title address to different host storage (`#6887`).
 fn standing(job: &Job, earlier: &[Job], source: BuildSource) -> bool {
-    !job.force_rebuild
+    !job.forbids_update()
         && source.can_update(job.top, job.flags, job.geom_sig, job.dest)
         && !earlier.iter().any(|j| j.dest == job.dest)
 }
@@ -16602,6 +16624,59 @@ mod live_parts_tests {
         assert!(job_from_header(dest, mk_hdr(0x21, &[cleared]), None, true).is_none());
         assert!(job_from_header(dest, mk_hdr(0x21, &[cleared, cleared]), None, true).is_none());
         assert!(job_from_header(dest, mk_hdr(0x21, &[sibling, invalid]), None, true).is_none());
+    }
+
+    #[test]
+    fn sanitized_quantized_positions_forbid_perform_update() {
+        use super::{BuildSource, Job, standing, structure_updatable};
+        let dest = 0x5000_0000u64;
+        let sig = 0xCAFE_BABE_1234_5678u64;
+
+        // `structure_updatable` gates `ALLOW_UPDATE` on the absence of quantized positions.
+        assert!(structure_updatable(0x01, false));
+        assert!(structure_updatable(0x21, false));
+        assert!(!structure_updatable(0x01, true));
+        assert!(!structure_updatable(0x21, true));
+        assert!(!structure_updatable(0x00, false));
+
+        let mut quantized_update = Job::refusal(dest);
+        quantized_update.refused = false;
+        quantized_update.flags = 0x21; // ALLOW_UPDATE | PERFORM_UPDATE
+        quantized_update.geom_sig = sig;
+        quantized_update.info.ResultDataMaxSizeInBytes = 8192;
+        quantized_update.positions.push((0, (0x1000, 0), 36, 8));
+
+        let valid_source = BuildSource { layout: (false, true, 0x01, sig), bytes: 4096, gpu: dest };
+        assert!(quantized_update.forbids_update());
+        // Even with an updatable standing source of identical signature, `plan()` and `standing()`
+        // must force a full rebuild (`flags` stripped of `0x20`, `source = 0`, full bytes).
+        let plan = quantized_update.plan(Some(valid_source), dest);
+        assert!(!plan.updating());
+        assert_eq!(plan.flags, 0x01);
+        assert_eq!(plan.source, 0);
+        assert_eq!(plan.bytes, 8192);
+        assert!(!standing(&quantized_update, &[], valid_source));
+
+        // Same-batch reservation: a subsequent plain update job cannot `PERFORM_UPDATE`
+        // an earlier BLAS in the same batch that was built from quantized positions.
+        let mut prior_quantized = Job::refusal(dest);
+        prior_quantized.refused = false;
+        prior_quantized.flags = 0x01;
+        prior_quantized.geom_sig = sig;
+        prior_quantized.placed_bytes = 4096;
+        prior_quantized.positions.push((0, (0x1000, 0), 36, 8));
+
+        let mut follow_up = Job::refusal(dest);
+        follow_up.refused = false;
+        follow_up.flags = 0x21;
+        follow_up.geom_sig = sig;
+        follow_up.info.ResultDataMaxSizeInBytes = 8192;
+        assert!(!follow_up.forbids_update());
+        let follow_plan = follow_up.reservation(&[prior_quantized], || Some(valid_source));
+        assert!(!follow_plan.updating());
+        assert_eq!(follow_plan.flags, 0x01);
+        assert_eq!(follow_plan.source, 0);
+        assert_eq!(follow_plan.bytes, 8192);
     }
 
     #[test]
