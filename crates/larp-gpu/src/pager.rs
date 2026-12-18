@@ -1019,9 +1019,28 @@ fn rescale_large_categories(
     }
 }
 
+/// Lock-free-fast-path pause settlement (GH #9): when the pager goes idle after a
+/// streaming/menu pause clears, `alloc_map`/`free_map` stops firing and `elastic_tick`
+/// otherwise returns early while `CEILING != 0` (or fixed-budget `ELASTIC_BASE == 0`).
+pub(crate) fn tick_pause() {
+    if LOWERED.load(Relaxed) == 0 || (CEILING.load(Relaxed) == 0 && PAUSE_SAID.load(Relaxed) == 0) {
+        return;
+    }
+    let Some(title) = TITLE.get() else {
+        return;
+    };
+    // SAFETY: `g_sys_pause_q` byte in mapped title image.
+    let paused = (title.pause != 0 && unsafe { (title.pause as *const u8).read_volatile() } & STREAMING_PAUSE != 0)
+        || paused_now();
+    if !paused {
+        let _ = Locked::take().settle();
+    }
+}
+
 /// Periodic elastic stream budget tick (`12-funk-larp 485522a7`, `47-clancy-larp 3944eff/84d6553`,
 /// `48-amer 43caa0d`), called from `cardmem::pressure_tick` outside title locks.
 pub(crate) fn elastic_tick(card: u64, target: u64) -> Option<u64> {
+    tick_pause();
     let base = ELASTIC_BASE.load(Relaxed);
     if base == 0 || ARENA[1].load(Ordering::Acquire) == 0 || CEILING.load(Relaxed) != 0 {
         ELASTIC_STALLED_FRAMES.store(0, Relaxed);

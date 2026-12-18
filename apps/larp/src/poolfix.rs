@@ -357,18 +357,22 @@ struct WorkerPoolSpec {
     stride: u32,
 }
 
-/// The three retail worker-thread object pools (attributed to `46-ravana ab3d2b8c`).
-const WORKER_POOLS: [WorkerPoolSpec; 3] = [
+/// Retail lock-free object pools doubled under `LARP_POOL_ROOM` (first 3 attributed to
+/// `46-ravana ab3d2b8c`; 4th `0x77e92dfa` 48-byte pointer-set node pool fixes GH #12
+/// `0x80000003` at `title+0x3e42d40`, 18-bit index packing `<= 0x3_FFE0`, 0 fixed-size
+/// companion arrays).
+const WORKER_POOLS: [WorkerPoolSpec; 4] = [
     WorkerPoolSpec { call_rva: 0x5AB_B940, mov_r8d_rva: 0x5AB_B92D, hash: 0x1EFC_75E3, global_rva: 0x98F_14D0, stride: 192 },
     WorkerPoolSpec { call_rva: 0x5AB_BA40, mov_r8d_rva: 0x5AB_BA2D, hash: 0xDA79_3F18, global_rva: 0x98F_14D8, stride: 544 },
     WorkerPoolSpec { call_rva: 0x5AB_BE40, mov_r8d_rva: 0x5AB_BE2D, hash: 0x89FD_A7D2, global_rva: 0x98F_14E0, stride: 224 },
+    WorkerPoolSpec { call_rva: 0x1D4_B890, mov_r8d_rva: 0x1D4_B87D, hash: 0x77E9_2DFA, global_rva: 0x98C_C210, stride: 48 },
 ];
 
 static WORKER_LOOKUP_AT: AtomicUsize = AtomicUsize::new(0);
 static WORKER_BASE: AtomicUsize = AtomicUsize::new(0);
 static WORKER_GROWN: AtomicBool = AtomicBool::new(false);
-static WORKER_ASKED: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
-static WORKER_PEAKS: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+static WORKER_ASKED: [AtomicU32; WORKER_POOLS.len()] = [const { AtomicU32::new(0) }; WORKER_POOLS.len()];
+static WORKER_PEAKS: [AtomicU32; WORKER_POOLS.len()] = [const { AtomicU32::new(0) }; WORKER_POOLS.len()];
 static WORKER_TELEMETRY_STARTED: AtomicBool = AtomicBool::new(false);
 
 fn parse_pool_room_enabled(value: Option<&str>) -> bool {
@@ -488,7 +492,9 @@ fn spawn_worker_pool_telemetry() {
                 if base == 0 {
                     continue;
                 }
-                let samples = [0, 1, 2].map(|i| format_worker_pool_slot(base, i, &WORKER_POOLS[i]));
+                let samples = std::array::from_fn::<_, { WORKER_POOLS.len() }, _>(|i| {
+                    format_worker_pool_slot(base, i, &WORKER_POOLS[i])
+                });
                 if !any_seen && !samples.iter().any(Option::is_some) {
                     continue;
                 }
@@ -499,6 +505,7 @@ fn spawn_worker_pool_telemetry() {
                     pool_192 = %labels[0],
                     pool_544 = %labels[1],
                     pool_224 = %labels[2],
+                    pool_48_set = %labels[3],
                     asked = ?asked,
                     grown = WORKER_GROWN.load(Ordering::Acquire),
                     "poolfix: worker-thread object pools used/peak/room ({WORKER_POOL_ENV})"
@@ -529,7 +536,8 @@ fn install_worker_pools(blake3_hex: &str, base: usize) {
         spawn_worker_pool_telemetry();
         return;
     }
-    let mut expected_calls = [[0u8; 5]; 3];
+    let total_pools = WORKER_POOLS.len();
+    let mut expected_calls = [[0u8; 5]; WORKER_POOLS.len()];
     for (idx, spec) in WORKER_POOLS.iter().enumerate() {
         let want_mov = expected_mov_r8d(spec.hash);
         let mut got_mov = [0u8; 6];
@@ -537,7 +545,7 @@ fn install_worker_pools(blake3_hex: &str, base: usize) {
             tracing::warn!(
                 hash = format_args!("{:#010x}", spec.hash),
                 rva = format_args!("{:#x}", spec.mov_r8d_rva),
-                "poolfix: worker pool mov r8d hash mismatch; left all 3 pools stock ({WORKER_POOL_ENV})"
+                "poolfix: worker pool mov r8d hash mismatch; left all {total_pools} pools stock ({WORKER_POOL_ENV})"
             );
             spawn_worker_pool_telemetry();
             return;
@@ -550,7 +558,7 @@ fn install_worker_pools(blake3_hex: &str, base: usize) {
             tracing::warn!(
                 hash = format_args!("{:#010x}", spec.hash),
                 rva = format_args!("{:#x}", spec.call_rva),
-                "poolfix: worker pool call site mismatch; left all 3 pools stock ({WORKER_POOL_ENV})"
+                "poolfix: worker pool call site mismatch; left all {total_pools} pools stock ({WORKER_POOL_ENV})"
             );
             spawn_worker_pool_telemetry();
             return;
@@ -573,7 +581,7 @@ fn install_worker_pools(blake3_hex: &str, base: usize) {
     }
     if placed > 0 {
         WORKER_GROWN.store(true, Ordering::Release);
-        tracing::info!("poolfix: worker-thread object pool 2x growth installed ({placed}/3 sites, cap {WORKER_POOL_CAP:#x})");
+        tracing::info!("poolfix: worker-thread object pool 2x growth installed ({placed}/{total_pools} sites, cap {WORKER_POOL_CAP:#x})");
     }
     spawn_worker_pool_telemetry();
 }

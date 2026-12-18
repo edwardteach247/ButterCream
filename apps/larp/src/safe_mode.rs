@@ -342,6 +342,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             value: pipelines_dir(cache_dir).to_string_lossy().into_owned(),
             why: "a separate pipeline cache; stale or corrupt normal caches are not read",
         },
+        Override {
+            var: "LARP_RT_SER",
+            value: "0".to_owned(),
+            why: "DXR 1.2 SER off; stay on the baseline ray-query compute path (GH #13)",
+        },
     ];
     if strict {
         overrides.extend([
