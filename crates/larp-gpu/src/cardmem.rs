@@ -570,6 +570,7 @@ fn look() -> (Option<Snapshot>, u64) {
         let f = s.local;
         if f.budget != 0 {
             note_spike(f);
+            check_wddm_spill_guard(f);
             if s.under_pressure() {
                 let excess = f.used.saturating_sub(f.target()).max(if s.spill_pressure() { 64 << 20 } else { 0 });
                 if excess > 0 {
@@ -741,6 +742,166 @@ static PRESSURE: Mutex<Pressure> = Mutex::new(Pressure::new());
 
 /// Post-spill card heap residency repromotion (`12-funk-larp 485522a7`): once VRAM
 /// crosses `f.budget` and later settles `>= 128 MiB` below budget, re-apply `Critical`
+const SPILL_GUARD_MIN_DEDICATED: u64 = 7 << 30;
+const SPILL_GUARD_MAX_DEDICATED: u64 = 17 << 30;
+const SPILL_SUSTAINED_LOOKS: u32 = 12;
+const SPILL_TRIM_COOLDOWN_LOOKS: u32 = 30;
+
+#[inline]
+const fn spill_guard_eligible(dedicated: u64) -> bool {
+    dedicated >= SPILL_GUARD_MIN_DEDICATED && dedicated <= SPILL_GUARD_MAX_DEDICATED
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct WddmSpillAction {
+    warn: bool,
+    trim: bool,
+    sustained: u32,
+}
+
+/// Sustained WDDM VRAM over-budget detector (`57-larp-more-better af6892c`).
+/// Tracks consecutive over-budget `look()` samples on `7..=17 GiB` GPUs and
+/// latches a deferred trim after 12 sustained looks with a 30-look cooldown.
+#[derive(Default)]
+struct WddmSpillGuard {
+    over_streak: u32,
+    cooldown: u32,
+    warned: bool,
+}
+
+impl WddmSpillGuard {
+    const fn new() -> Self {
+        Self { over_streak: 0, cooldown: 0, warned: false }
+    }
+
+    fn observe(&mut self, dedicated: u64, figures: Figures) -> WddmSpillAction {
+        if !spill_guard_eligible(dedicated) {
+            self.over_streak = 0;
+            return WddmSpillAction::default();
+        }
+        if figures.system > 0 && figures.used > figures.system {
+            self.over_streak = self.over_streak.saturating_add(1);
+            if self.over_streak >= SPILL_SUSTAINED_LOOKS {
+                let warn = !self.warned;
+                self.warned = true;
+                let trim = self.cooldown == 0;
+                if trim {
+                    self.cooldown = SPILL_TRIM_COOLDOWN_LOOKS;
+                } else {
+                    self.cooldown -= 1;
+                }
+                return WddmSpillAction { warn, trim, sustained: self.over_streak };
+            }
+        } else {
+            self.over_streak = 0;
+            self.cooldown = self.cooldown.saturating_sub(1);
+        }
+        WddmSpillAction { warn: false, trim: false, sustained: self.over_streak }
+    }
+}
+
+static WDDM_SPILL_GUARD: Mutex<WddmSpillGuard> = Mutex::new(WddmSpillGuard::new());
+static SPILL_TRIM_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SPILL_TRIM_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn check_wddm_spill_guard(figures: Figures) {
+    let dedicated = crate::host::host_if_initialized().map_or(0, |h| h.adapter_memory());
+    if !spill_guard_eligible(dedicated) {
+        return;
+    }
+    let action = WDDM_SPILL_GUARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .observe(dedicated, figures);
+    if action.warn {
+        tracing::warn!(
+            used_mb = figures.used >> 20,
+            budget_mb = figures.system >> 20,
+            dedicated_mb = dedicated >> 20,
+            sustained_looks = action.sustained,
+            "WDDM VRAM budget exceeded; consider lowering RT/GI/streaming settings"
+        );
+    }
+    if action.trim {
+        SPILL_TRIM_ASKED.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Whether `WddmSpillGuard` has latched a deferred cache trim waiting to run
+/// outside the `MIPS` lock.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn spill_trim_pending() -> bool {
+    SPILL_TRIM_ASKED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Runs [`trim_spill_caches`] if `WddmSpillGuard` latched a trim request.
+/// Must be called **outside** the `MIPS` lock.
+#[allow(dead_code)]
+pub(crate) fn trim_spill() {
+    if !SPILL_TRIM_ASKED.load(Relaxed)
+        || !SPILL_TRIM_ASKED.swap(false, std::sync::atomic::Ordering::AcqRel)
+    {
+        return;
+    }
+    trim_spill_caches();
+}
+
+/// Trims non-required GPU caches across subsystems without touching
+/// `Class::Required` or `Class::TitleDemand`. Must be called **outside** the
+/// `MIPS` lock (`57-larp-more-better af6892c`).
+#[allow(dead_code)]
+pub(crate) fn trim_spill_caches() {
+    crate::texheap::request_trim(crate::texheap::block_size().max(64 << 20));
+    crate::texheap::trim_empty_for_commit_pressure();
+    crate::rt::trim_pools();
+    crate::mips::trim_kept(crate::commit_pressure::CommitPressure::Critical);
+    crate::heaps::trim_idle(crate::host::moment());
+    let _ = crate::heaps::trim_empty_over_budget();
+}
+
+#[allow(dead_code)]
+struct SpillTrimRunning;
+
+impl Drop for SpillTrimRunning {
+    fn drop(&mut self) {
+        SPILL_TRIM_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Outcome of [`trim_spill_now`].
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpillTrim {
+    Started,
+    StillRunning,
+    NoThread,
+}
+
+/// Spawns an asynchronous `larp-spill-trim` worker (at most one in flight) to
+/// break WDDM paging storms without blocking the caller.
+#[allow(dead_code)]
+pub(crate) fn trim_spill_now() -> SpillTrim {
+    if SPILL_TRIM_RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return SpillTrim::StillRunning;
+    }
+    let running = SpillTrimRunning;
+    let spawned = std::thread::Builder::new().name("larp-spill-trim".into()).spawn(move || {
+        let _running = running;
+        let started = Instant::now();
+        trim_spill_caches();
+        tracing::info!(
+            "card memory: the stalled submission's trim took {} ms",
+            started.elapsed().as_millis()
+        );
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "card memory: no thread for the stalled submission's trim");
+        return SpillTrim::NoThread;
+    }
+    SpillTrim::Started
+}
+
 /// residency priority to all live card heaps so WDDM promotes them back out of system RAM.
 const SPILL_CLEAR: u64 = 128 << 20;
 static SPILLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1745,5 +1906,45 @@ mod tests {
         assert_eq!(uma_budget_cap_for(4 << 30, 32 << 30, 60 << 30, true), 20 << 30);
         assert_eq!(uma_budget_cap_for(24 << 30, 32 << 30, 40 << 30, true), 24 << 30);
         assert_eq!(uma_budget_cap_for(4 << 30, 16 << 30, 50 << 30, true), 15 << 30);
+    }
+
+    #[test]
+    fn wddm_spill_guard_triggers_after_sustained_looks_with_cooldown_and_tier_bounds() {
+        use super::{
+            Figures, SPILL_SUSTAINED_LOOKS, SPILL_TRIM_COOLDOWN_LOOKS, WddmSpillAction,
+            WddmSpillGuard,
+        };
+        let over = Figures { budget: 12 << 30, system: 12 << 30, used: (12 << 30) + 1 };
+        let ok = Figures { budget: 12 << 30, system: 12 << 30, used: 10 << 30 };
+
+        // Out-of-tier GPUs (<7 GiB or >17 GiB) are never tripped.
+        let mut excluded = WddmSpillGuard::new();
+        for dedicated in [6 << 30, 24 << 30] {
+            for _ in 0..(SPILL_SUSTAINED_LOOKS + 5) {
+                assert_eq!(excluded.observe(dedicated, over), WddmSpillAction::default());
+            }
+        }
+
+        let mut g = WddmSpillGuard::new();
+        for i in 1..SPILL_SUSTAINED_LOOKS {
+            let a = g.observe(12 << 30, over);
+            assert_eq!(a, WddmSpillAction { warn: false, trim: false, sustained: i });
+        }
+        // 12th look warns once and triggers trim.
+        assert_eq!(
+            g.observe(12 << 30, over),
+            WddmSpillAction { warn: true, trim: true, sustained: SPILL_SUSTAINED_LOOKS }
+        );
+        // Cooldown suppresses trim for 30 looks, then fires again without re-warning.
+        for _ in 0..SPILL_TRIM_COOLDOWN_LOOKS {
+            let a = g.observe(12 << 30, over);
+            assert!(!a.warn && !a.trim);
+        }
+        let again = g.observe(12 << 30, over);
+        assert!(!again.warn && again.trim);
+
+        // Dropping back under budget resets the streak.
+        assert_eq!(g.observe(12 << 30, ok), WddmSpillAction::default());
+        assert_eq!(g.observe(12 << 30, over).sustained, 1);
     }
 }
