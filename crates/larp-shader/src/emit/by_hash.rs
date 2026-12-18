@@ -1186,14 +1186,12 @@ pub(crate) fn loop_limit_of(h: u64) -> Option<u32> {
 }
 
 /// Per-program loop iteration cap override for `h`: checks [`FIRE_LISTS`] (`64`) first, then
-/// [`LOOP_LIMITS`] (`1 << 14`). Wire into `Lower::stage_loop_limit` in `lower.rs` post-merge.
-#[allow(dead_code)]
+/// [`LOOP_LIMITS`] (`1 << 14`).
 pub(crate) fn own_loop_limit(h: u64) -> Option<u32> {
     fire_list_limit_of(h).or_else(|| loop_limit_of(h))
 }
 
 /// Per-program loop iteration cap override for the shader currently being lowered on this thread.
-#[allow(dead_code)]
 pub(crate) fn current_loop_limit() -> Option<u32> {
     own_loop_limit(current_hash())
 }
@@ -1204,8 +1202,6 @@ pub(crate) fn latches_kept_of(h: u64) -> bool {
 }
 
 /// Whether the program currently being lowered keeps its loop latches unfolded on AMD.
-/// Wire into `Lower::folded_latch` in `lower.rs` post-merge.
-#[allow(dead_code)]
 pub(crate) fn current_latches_kept() -> bool {
     latches_kept_of(current_hash())
 }

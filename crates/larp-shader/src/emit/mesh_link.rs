@@ -167,19 +167,6 @@ fn retain_signature(fields: &mut Vec<SigElement>, keep: &[bool]) -> Vec<Option<u
     ids
 }
 
-/// Keeps `PSG1` signature indices sound with `dx.op.storePrimitiveOutput` calls in bitcode
-/// (`usage != 0` marks written primitive elements) until `Module::remap_primitive_interface`
-/// is wired in `bitcode.rs` post-merge: any element at or before the last written primitive
-/// output retains its slot while all unread trailing `usage == 0` attributes are pruned.
-fn safe_prim_keep(prims: &[SigElement], keep_prim: &[bool]) -> Vec<bool> {
-    let last_written = prims.iter().rposition(|p| p.usage != 0);
-    keep_prim
-        .iter()
-        .enumerate()
-        .map(|(i, &k)| k || last_written.is_some_and(|w| i <= w))
-        .collect()
-}
-
 pub(super) fn apply(s: &mut Shader) -> Result<(), &'static str> {
     REQUEST.with_borrow(|request| match request {
         None => Ok(()),
@@ -202,8 +189,10 @@ pub(super) fn apply(s: &mut Shader) -> Result<(), &'static str> {
                 s.m.remap_interface(&out_ids, false)?;
             }
             if !s.prims.is_empty() {
-                let safe_keep = safe_prim_keep(&s.prims, &keep_prim);
-                let _prim_ids = retain_signature(&mut s.prims, &safe_keep);
+                let prim_ids = retain_signature(&mut s.prims, &keep_prim);
+                if s.prims.len() != prim_ids.len() {
+                    s.m.remap_primitive_interface(&prim_ids)?;
+                }
             }
             Ok(())
         }
@@ -380,9 +369,9 @@ mod tests {
             "pruned OSG1 + PSG1 must fit within 32 KiB"
         );
 
-        // Soundness guard: a written PSG1 element (`usage != 0`) stays pinned so
-        // `storePrimitiveOutput` bitcode IDs never dangle, while trailing `usage == 0`
-        // unread primitive attributes are still pruned cleanly.
+        // Interior unread written PSG1 element (`usage != 0`) is now compacted cleanly
+        // via `Module::remap_primitive_interface`, leaving only system values when no
+        // pixel primitive inputs exist.
         let mut s_written = Shader::new(false);
         s_written.mesh = Some(Mesh {
             max_vertices: 64,
@@ -395,8 +384,8 @@ mod tests {
         };
         s_written.prims = vec![cull, written_prim, p_unread];
         scoped(Link::Mesh(vec![]), || apply(&mut s_written).unwrap());
-        assert_eq!(s_written.prims.len(), 2);
-        assert_eq!(s_written.prims[1].index, 0);
+        assert_eq!(s_written.prims.len(), 1);
+        assert_eq!(s_written.prims[0].name, "SV_CullPrimitive");
     }
 
     #[test]

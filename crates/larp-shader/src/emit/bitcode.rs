@@ -2554,12 +2554,32 @@ impl Module {
         ids: &[Option<u32>],
         pixel: bool,
     ) -> Result<(), &'static str> {
+        self.remap_interface_kind(ids, pixel, false)
+    }
+
+    /// Remaps `PSG1` per-primitive output signature IDs (`dx.op.storePrimitiveOutput.*`)
+    /// when pruning unread mesh-shader primitive attributes (`W12D-2`).
+    pub(super) fn remap_primitive_interface(
+        &mut self,
+        ids: &[Option<u32>],
+    ) -> Result<(), &'static str> {
+        self.remap_interface_kind(ids, false, true)
+    }
+
+    fn remap_interface_kind(
+        &mut self,
+        ids: &[Option<u32>],
+        pixel: bool,
+        primitive: bool,
+    ) -> Result<(), &'static str> {
         let mut changes = Vec::new();
         for b in &self.blocks {
             for &id in &b.body {
                 let Op::Call(f, args) = &self.insts[id as usize].op else { continue };
                 let op = self.funcs[*f as usize].name.as_str();
-                let relevant = if pixel {
+                let relevant = if primitive {
+                    op.starts_with("dx.op.storePrimitiveOutput.")
+                } else if pixel {
                     op.starts_with("dx.op.loadInput.")
                         || op.starts_with("dx.op.attributeAtVertex.")
                         || op.starts_with("dx.op.evalCentroid.")

@@ -25701,7 +25701,7 @@ impl<'a> Lower<'a> {
             LOOP_LIMIT if self.wave_loops.contains(&to) => 1 << 12,
             LOOP_LIMIT if self.s.pixel => 1 << 7,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
+            LOOP_LIMIT => super::by_hash::current_loop_limit().unwrap_or(1 << 12),
             named => named,
         }
     }
@@ -25712,6 +25712,9 @@ impl<'a> Lower<'a> {
     /// `LARP_LOOP_FOLD=lights`, also fold non-pixel group programs with an `s_barrier`
     /// (`super::loop_fold_barriers()`, `04-jaxe 0401b6b`, `W12D-7a`).
     fn fold_limits(&mut self) {
+        if super::by_hash::current_latches_kept() {
+            return;
+        }
         let (p, st) = (self.x.p, self.x.st);
         let has_barrier = || {
             !self.s.pixel
