@@ -6086,6 +6086,20 @@ fn lately_put<const N: usize>(cache: &[std::sync::atomic::AtomicUsize; N], slot:
     cache[p].store(key, Ordering::Relaxed);
 }
 
+/// Branchless 4-way MRU insert after a confirmed `lately_has == false` miss
+/// (omitting the redundant `a == key` branch in `hold_copy_miss` / `hold_copies`).
+#[inline(always)]
+fn lately_put_miss<const N: usize>(cache: &[std::sync::atomic::AtomicUsize; N], slot: usize, key: usize) {
+    let p = slot & !3;
+    let a = cache[p].load(Ordering::Relaxed);
+    let b = cache[p + 1].load(Ordering::Relaxed);
+    let c = cache[p + 2].load(Ordering::Relaxed);
+    cache[p + 3].store(c, Ordering::Relaxed);
+    cache[p + 2].store(b, Ordering::Relaxed);
+    cache[p + 1].store(a, Ordering::Relaxed);
+    cache[p].store(key, Ordering::Relaxed);
+}
+
 /// Evicts all 4 `uses_read_lately` class tags (`READ=0`, `UAV=1`, `RT=2`, `DEPTH=3`)
 /// for `key` (`key & 3 == 0`) from all 4 ways of its cache set.
 #[inline(always)]
@@ -11182,7 +11196,10 @@ impl<K: std::hash::Hash + Eq + Copy, V> GenIndexMap<K, V> {
                 return None;
             }
             if meta == wanted {
-                let item = &self.items[idx as usize];
+                debug_assert!((idx as usize) < self.items.len());
+                // SAFETY: `meta == wanted` carries the live `epoch_hi`, so `idx`
+                // was pushed into `self.items` in the current epoch.
+                let item = unsafe { self.items.get_unchecked(idx as usize) };
                 if item.0 == *key {
                     return Some(&item.1);
                 }
@@ -11209,14 +11226,18 @@ impl<K: std::hash::Hash + Eq + Copy, V> GenIndexMap<K, V> {
             if (meta & Self::EPOCH_MASK) != epoch_hi {
                 let new_idx = self.items.len();
                 self.items.push((key, make()));
-                // SAFETY: `i <= mask < self.index.len()`.
+                // SAFETY: `i <= mask < self.index.len()` and `new_idx == self.items.len() - 1`.
                 unsafe {
                     *self.index.get_unchecked_mut(i) = (wanted, new_idx as u32);
+                    return (&mut self.items.get_unchecked_mut(new_idx).1, true);
                 }
-                return (&mut self.items[new_idx].1, true);
             }
-            if meta == wanted && self.items[idx as usize].0 == key {
-                return (&mut self.items[idx as usize].1, false);
+            if meta == wanted {
+                debug_assert!((idx as usize) < self.items.len());
+                // SAFETY: `meta == wanted` carries the live `epoch_hi`, so `idx < self.items.len()`.
+                if unsafe { self.items.get_unchecked(idx as usize).0 == key } {
+                    return (unsafe { &mut self.items.get_unchecked_mut(idx as usize).1 }, false);
+                }
             }
             i = (i + 1) & mask;
         }
@@ -24387,6 +24408,8 @@ impl Host {
 
     /// Drops `self.submitted` across a blocking [`Self::settle_unlocked`] wait
     /// and re-acquires it before returning (`Wall V2-7`).
+    #[cold]
+    #[inline(never)]
     fn settle_guard<'a>(&'a self, submitted: &mut Option<std::sync::MutexGuard<'a, [u64; 2]>>, why: usize) {
         drop(submitted.take());
         self.settle_unlocked(why);
@@ -24427,7 +24450,7 @@ impl Host {
         queue: usize,
         after: [u64; 2],
         unique: bool,
-        mut reflex: Option<&mut crate::reflex::Presentation<'_>>,
+        reflex: Option<&mut crate::reflex::Presentation<'_>>,
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         struct FlightSubmitGuard(u64);
         impl Drop for FlightSubmitGuard {
@@ -24938,19 +24961,20 @@ impl Host {
                 let has_job = job.is_some();
                 let released = list.released();
                 let hudless = list.hudless();
-                let list_foldable = fold_barriers
-                    && !released
-                    && !has_job
-                    && list.alloc_kind() == crate::allocators::DIRECT
-                    && rt_boundary.is_none()
-                    && hudless == 0;
                 let ends_at_write = list.ends_at_write();
                 let write_mark = late && (ends_at_write || has_job);
                 #[cfg(feature = "diagnostics")]
                 let separate = !late && timing();
                 #[cfg(not(feature = "diagnostics"))]
                 let separate = false;
-                if list_foldable && list.is_barrier_only() {
+                if fold_barriers
+                    && list.is_barrier_only()
+                    && !released
+                    && !has_job
+                    && list.alloc_kind() == crate::allocators::DIRECT
+                    && rt_boundary.is_none()
+                    && hudless == 0
+                {
                     if passthrough && prelude.is_empty() && pending_solo.is_none() && !separate {
                         if i == 0 {
                             crate::cardzones::layers_before(0, queue);
@@ -24994,9 +25018,9 @@ impl Host {
                     continue;
                 }
                 let skip_empty = skip_empty_on
+                    && !gpu_work
                     && !released
                     && was_untouched
-                    && !gpu_work
                     && !ends_at_write
                     && !has_job
                     && hudless == 0;
@@ -25637,27 +25661,27 @@ impl Host {
             }
             let back = declared_writes(runs);
             let closed = closed_ranges(runs);
-            let mut backs: Vec<(usize, usize)> = Vec::new();
-            for l in runs {
-                if !l.has_raw_backs.load(Ordering::Relaxed) {
-                    continue;
-                }
-                let d = l.deferred();
-                for &(_, at, layout) in &d.backs {
-                    if layout.title_bytes > 0 {
-                        backs.push((at, at.saturating_add(layout.title_bytes)));
-                    }
-                }
-            }
             // Each write counts from the signal behind its list's group.
+            let mut backs: Vec<(usize, usize)> = Vec::new();
             let mut writes: Vec<(usize, crate::queue::Written, usize, u64)> = Vec::new();
             for (l, &group) in runs.iter().zip(&groups_of) {
-                if !l.has_writes.load(Ordering::Relaxed) {
+                let has_backs = l.has_raw_backs.load(Ordering::Relaxed);
+                let has_writes = l.has_writes.load(Ordering::Relaxed);
+                if !(has_backs | has_writes) {
                     continue;
                 }
-                let mark = marks.get(group).copied().unwrap_or(fence);
-                let d = l.deferred();
-                writes.extend(d.writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)));
+                let d = l.deferred_ro();
+                if has_backs {
+                    for &(_, at, layout) in &d.backs {
+                        if layout.title_bytes > 0 {
+                            backs.push((at, at.saturating_add(layout.title_bytes)));
+                        }
+                    }
+                }
+                if has_writes {
+                    let mark = marks.get(group).copied().unwrap_or(fence);
+                    writes.extend(d.writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)));
+                }
             }
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             crate::watchdog::mark(crate::watchdog::SUBMIT, crate::watchdog::IDLE);
@@ -25683,6 +25707,50 @@ impl Host {
             working(was_working);
             return Some((submitted, sent));
         }
+        self.submit_sync(
+            runs,
+            lists,
+            #[cfg(feature = "diagnostics")]
+            firsts,
+            submitted,
+            this_submission,
+            has_rt_work,
+            &rt_at,
+            card,
+            reflex,
+            started,
+            prepared,
+            was_working,
+            #[cfg(feature = "diagnostics")]
+            lock,
+            #[cfg(feature = "diagnostics")]
+            before,
+        );
+        None
+    }
+
+    /// Out-of-line cold path for synchronous (`!late`) submissions so [`Host::submit`]
+    /// keeps a compact hot I-cache footprint and straight-line branch layout.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn submit_sync(
+        &self,
+        runs: &[&HostList],
+        lists: &[Option<ID3D12CommandList>],
+        #[cfg(feature = "diagnostics")] firsts: &[usize],
+        mut submitted: std::sync::MutexGuard<'_, [u64; 2]>,
+        this_submission: u64,
+        has_rt_work: bool,
+        rt_at: &[(usize, crate::rt::buildq::Boundary)],
+        card: Option<CardPlan>,
+        mut reflex: Option<&mut crate::reflex::Presentation<'_>>,
+        started: std::time::Instant,
+        prepared: std::time::Instant,
+        was_working: bool,
+        #[cfg(feature = "diagnostics")] lock: u64,
+        #[cfg(feature = "diagnostics")] before: u64,
+    ) {
         // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
         let groups: Vec<&[Option<ID3D12CommandList>]> = if timing() {
@@ -25692,10 +25760,10 @@ impl Host {
                 .map(|(&a, &b)| &lists[a..b])
                 .collect()
         } else {
-            vec![&lists[..]]
+            vec![lists]
         };
         #[cfg(not(feature = "diagnostics"))]
-        let groups = [&lists[..]];
+        let groups = [lists];
         crate::submitzones::to(crate::submitzones::Place::Sync);
         submitting(2, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
@@ -25705,7 +25773,7 @@ impl Host {
         self.behind_copies(crate::queues::GRAPHICS);
         self.behind_upload_all(crate::queues::GRAPHICS);
         if !rt_at.is_empty() && crate::sparse::rt_enabled() {
-            crate::rt::buildq::wait_boundary_records(&rt_at, None);
+            crate::rt::buildq::wait_boundary_records(rt_at, None);
             if crate::sparse::has_pending() {
                 crate::sparse::send(self);
             }
@@ -25732,7 +25800,7 @@ impl Host {
                             crate::rt::buildq::sync_sent(
                                 &self.fences[crate::queues::GRAPHICS],
                                 value,
-                                &rt_at,
+                                rt_at,
                                 sync_rt_tiles,
                             );
                         }
@@ -25752,7 +25820,7 @@ impl Host {
                         // and nothing said which lists were on the card.
                         #[cfg(feature = "diagnostics")]
                         if !card_event_ready(WaitForSingleObject(self.event, 5000), "a host submission") {
-                            let held = if timing() { &runs[i..=i] } else { &runs[..] };
+                            let held = if timing() { &runs[i..=i] } else { runs };
                             tracing::warn!(
                                 lists = held.len(),
                                 submission = this_submission,
@@ -25835,7 +25903,7 @@ impl Host {
             let _ = (i, started);
         }
         #[cfg(feature = "diagnostics")]
-        let _ = &firsts;
+        let _ = firsts;
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::Release);
         let gpu = prepared.elapsed();
@@ -25935,7 +26003,6 @@ impl Host {
         drop(submitted);
         bury(this_submission);
         working(was_working);
-        None
     }
 
     /// Device-removed report matching against all flights still in the line (`#566`).
@@ -28962,7 +29029,9 @@ impl HostList {
 
     #[inline(always)]
     fn deferred(&self) -> FastMutexGuard<'_, Deferred> {
-        self.has_deferred_any.store(true, Ordering::Relaxed);
+        if !self.has_deferred_any.load(Ordering::Relaxed) {
+            self.has_deferred_any.store(true, Ordering::Relaxed);
+        }
         self.deferred.lock()
     }
 
@@ -30294,7 +30363,7 @@ impl HostList {
                 .copies_held
                 .get_or_insert_with(copy, || self.note_shadow_held_with(shadow, is_direct));
             if let (Some(cache), Some(t)) = (cache, tagged) {
-                lately_put(&cache.held_lately, slot, t);
+                lately_put_miss(&cache.held_lately, slot, t);
             }
             #[cfg(feature = "diagnostics")]
             {
@@ -30369,7 +30438,7 @@ impl HostList {
             .get_or_insert_with(copy, || self.note_shadow_held_with(shadow, is_direct));
         drop(deferred);
         if let Some((cache, t)) = cache_tag {
-            lately_put(&cache.held_lately, slot, t);
+            lately_put_miss(&cache.held_lately, slot, t);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -30627,13 +30696,13 @@ impl HostList {
     #[inline(always)]
     fn needs_heavy_submit_steps(&self, direct_trust: bool) -> bool {
         cfg!(feature = "diagnostics")
-            || self.has_copies.load(Ordering::Relaxed)
-            || (!direct_trust && self.has_held_spans.load(Ordering::Relaxed))
-            || self.has_heap_pass_unsubmitted.load(Ordering::Relaxed)
-            || self.has_rt_built.load(Ordering::Relaxed)
-            || self.has_at_close.load(Ordering::Relaxed)
-            || self.has_card_declared.load(Ordering::Relaxed)
-            || self.has_card_closed.load(Ordering::Relaxed)
+            || (self.has_copies.load(Ordering::Relaxed)
+                | (!direct_trust & self.has_held_spans.load(Ordering::Relaxed))
+                | self.has_heap_pass_unsubmitted.load(Ordering::Relaxed)
+                | self.has_rt_built.load(Ordering::Relaxed)
+                | self.has_at_close.load(Ordering::Relaxed)
+                | self.has_card_declared.load(Ordering::Relaxed)
+                | self.has_card_closed.load(Ordering::Relaxed))
     }
 
     /// Stamps `Shadow::note_submitted(this_submission)` for a tracked-only list
