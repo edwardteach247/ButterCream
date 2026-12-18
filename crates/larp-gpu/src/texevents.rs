@@ -202,16 +202,107 @@ impl Shape {
     }
 }
 
+/// Resolves a DXGI resource format into a concrete typed format valid for
+/// `D3D12_SUBRESOURCE_FOOTPRINT::Format` in `CopyTextureRegion` (`E_INVALIDARG
+/// 0x80070057` is returned by `Close()` if a `_TYPELESS` or `UNKNOWN` format is
+/// placed inside `PlacedFootprint.Footprint.Format`).
+///
+/// Multi-plane depth-stencil formats (`R32G8X24_TYPELESS`, `R24G8_TYPELESS`,
+/// `D32_FLOAT_S8X24_UINT`, `D24_UNORM_S8_UINT`) cannot be uploaded as a single
+/// color footprint and return `None`.
+#[inline]
+pub(crate) fn concrete_copy_format(
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+) -> Option<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    match format {
+        DXGI_FORMAT_UNKNOWN
+        | DXGI_FORMAT_R32G8X24_TYPELESS
+        | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+        | DXGI_FORMAT_R24G8_TYPELESS
+        | DXGI_FORMAT_D24_UNORM_S8_UINT => None,
+        DXGI_FORMAT_R32G32B32A32_TYPELESS => Some(DXGI_FORMAT_R32G32B32A32_UINT),
+        DXGI_FORMAT_R32G32B32_TYPELESS => Some(DXGI_FORMAT_R32G32B32_UINT),
+        DXGI_FORMAT_R16G16B16A16_TYPELESS => Some(DXGI_FORMAT_R16G16B16A16_UINT),
+        DXGI_FORMAT_R32G32_TYPELESS => Some(DXGI_FORMAT_R32G32_UINT),
+        DXGI_FORMAT_R10G10B10A2_TYPELESS => Some(DXGI_FORMAT_R10G10B10A2_UNORM),
+        DXGI_FORMAT_R8G8B8A8_TYPELESS => Some(DXGI_FORMAT_R8G8B8A8_UNORM),
+        DXGI_FORMAT_R16G16_TYPELESS => Some(DXGI_FORMAT_R16G16_UINT),
+        DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT => Some(DXGI_FORMAT_R32_FLOAT),
+        DXGI_FORMAT_R8G8_TYPELESS => Some(DXGI_FORMAT_R8G8_UNORM),
+        DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_D16_UNORM => Some(DXGI_FORMAT_R16_UINT),
+        DXGI_FORMAT_R8_TYPELESS => Some(DXGI_FORMAT_R8_UNORM),
+        DXGI_FORMAT_BC1_TYPELESS => Some(DXGI_FORMAT_BC1_UNORM),
+        DXGI_FORMAT_BC2_TYPELESS => Some(DXGI_FORMAT_BC2_UNORM),
+        DXGI_FORMAT_BC3_TYPELESS => Some(DXGI_FORMAT_BC3_UNORM),
+        DXGI_FORMAT_BC4_TYPELESS => Some(DXGI_FORMAT_BC4_UNORM),
+        DXGI_FORMAT_BC5_TYPELESS => Some(DXGI_FORMAT_BC5_UNORM),
+        DXGI_FORMAT_B8G8R8A8_TYPELESS => Some(DXGI_FORMAT_B8G8R8A8_UNORM),
+        DXGI_FORMAT_B8G8R8X8_TYPELESS => Some(DXGI_FORMAT_B8G8R8X8_UNORM),
+        DXGI_FORMAT_BC6H_TYPELESS => Some(DXGI_FORMAT_BC6H_UF16),
+        DXGI_FORMAT_BC7_TYPELESS => Some(DXGI_FORMAT_BC7_UNORM),
+        other => Some(other),
+    }
+}
+
+/// Validates and normalizes one `GetCopyableFootprints` entry against D3D12
+/// `CopyTextureRegion` rules (`u64::MAX` sentinel, concrete format, pitch/offset
+/// alignment, non-zero extents, and checked base offset addition).
+fn validate_copyable_footprint(
+    mut footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    rows: u32,
+    base_offset: u64,
+) -> Option<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> {
+    const PITCH_ALIGN: u32 = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+    if footprint.Offset == u64::MAX || rows == 0 || rows == u32::MAX {
+        return None;
+    }
+    let concrete = concrete_copy_format(footprint.Footprint.Format)?;
+    footprint.Footprint.Format = concrete;
+    let f = &footprint.Footprint;
+    if f.Width == 0 || f.Height == 0 || f.Depth == 0 || f.RowPitch == 0 || !f.RowPitch.is_multiple_of(PITCH_ALIGN) {
+        return None;
+    }
+    let offset = footprint.Offset.checked_add(base_offset)?;
+    if !offset.is_multiple_of(PLACEMENT) {
+        return None;
+    }
+    footprint.Offset = offset;
+    Some(footprint)
+}
+
+/// Checks that a freshly created host texture matches the key copy-affecting
+/// geometry fields of `described` so footprints computed from `described` never
+/// overrun or mismatch the actual `ID3D12Resource`.
+#[inline]
+fn made_desc_matches(made: &D3D12_RESOURCE_DESC, described: &D3D12_RESOURCE_DESC) -> bool {
+    (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
+        == (described.Dimension, described.Width, described.Height, described.DepthOrArraySize, described.MipLevels)
+        && (made.Format, made.SampleDesc.Count) == (described.Format, described.SampleDesc.Count)
+}
+
 /// The footprints of the subresources from `first` on of a texture with
 /// the host description `d`, for title levels from `base` on: of one slice
 /// (or a 3D texture) every subresource from `first`; of several slices the
 /// levels from `first` of each slice.
 fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprints> {
     let host = crate::host::host()?;
-    let mips = u32::from(d.MipLevels).max(1);
-    let three_d = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-    let slices = if three_d { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
-    let subresources = mips * slices;
+    if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+        || d.Width == 0
+        || d.Height == 0
+        || d.SampleDesc.Count > 1
+    {
+        return None;
+    }
+    let mut query_desc = *d;
+    query_desc.Format = concrete_copy_format(d.Format)?;
+    let mips = u32::from(query_desc.MipLevels).max(1);
+    let three_d = query_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let slices = if three_d { 1 } else { u32::from(query_desc.DepthOrArraySize).max(1) };
+    let subresources = mips.checked_mul(slices)?;
+    if subresources == 0 {
+        return None;
+    }
     // The ranges of subresources copied, each (first, count).
     let ranges: Vec<(u32, u32)> = if first == 0 || slices == 1 {
         let first = first.min(subresources - 1);
@@ -225,14 +316,14 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
     let mut total = 0u64;
     for (start, count) in ranges {
         // (A next range starts on the placement alignment; the first at 0.)
-        total = total.next_multiple_of(PLACEMENT);
+        total = total.checked_next_multiple_of(PLACEMENT)?;
         let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
         let mut rows = vec![0u32; count as usize];
-        let mut bytes = 0;
+        let mut bytes = 0u64;
         // SAFETY: outputs for `count` subresources.
         unsafe {
             host.device.GetCopyableFootprints(
-                d,
+                &query_desc,
                 start,
                 count,
                 0,
@@ -242,14 +333,28 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
                 Some(&mut bytes),
             );
         }
-        for (i, (mut footprint, rows)) in footprints.into_iter().zip(rows).enumerate() {
-            footprint.Offset += total;
+        // D3D12 writes `u64::MAX` on invalid/unsupported descriptions instead of returning an HRESULT.
+        if bytes == 0 || bytes == u64::MAX {
+            tracing::warn!(
+                desc = ?query_desc,
+                start,
+                count,
+                bytes,
+                "texevents: GetCopyableFootprints returned invalid size; skipping upload"
+            );
+            return None;
+        }
+        for (i, (footprint, row_count)) in footprints.into_iter().zip(rows).enumerate() {
+            let footprint = validate_copyable_footprint(footprint, row_count, total)?;
             let sub = start + i as u32;
             let (mip, slice) = if three_d { (sub, 0) } else { (sub % mips, sub / mips) };
-            parts.push(crate::texture::Part { mip: base + mip, slice, footprint, rows });
+            parts.push(crate::texture::Part { mip: base + mip, slice, footprint, rows: row_count });
             subs.push(sub);
         }
-        total += bytes;
+        total = total.checked_add(bytes)?;
+    }
+    if parts.is_empty() || total == 0 {
+        return None;
     }
     Some(Footprints { parts, subresources: subs, total })
 }
@@ -879,6 +984,19 @@ impl Hosted {
                     // Do NOT write `Some(None)` into `self.made`: allow drain to retry later.
                     return;
                 };
+                // SAFETY: plain query on a live resource; verifies what footprints go by.
+                let made = unsafe { texture.GetDesc() };
+                if !made_desc_matches(&made, &self.desc) {
+                    #[cfg(feature = "diagnostics")]
+                    MADE_UNLIKE.fetch_add(1, Relaxed);
+                    tracing::error!(
+                        ?made,
+                        described = ?self.desc,
+                        "texture events: early host texture description mismatch; retiring instead of binding"
+                    );
+                    crate::host::retire_release(0, texture);
+                    return;
+                }
                 (texture, bytes, None)
             }
         };
@@ -986,22 +1104,28 @@ impl Hosted {
                         let _ = self.made.set(None);
                         return None;
                     };
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        // SAFETY: plain query on a live resource; verifies what footprints go by.
-                        let made = unsafe { texture.GetDesc() };
-                        let d = &self.desc;
-                        let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
-                            != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
-                            || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
-                        if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
+                    // SAFETY: plain query on a live resource; verifies what footprints go by.
+                    let made = unsafe { texture.GetDesc() };
+                    if !made_desc_matches(&made, &self.desc) {
+                        #[cfg(feature = "diagnostics")]
+                        let first = MADE_UNLIKE.fetch_add(1, Relaxed) == 0;
+                        #[cfg(not(feature = "diagnostics"))]
+                        let first = {
+                            static SAID: AtomicBool = AtomicBool::new(false);
+                            !SAID.swap(true, Relaxed)
+                        };
+                        if first {
                             tracing::error!(
                                 ?made,
-                                described = ?d,
+                                described = ?self.desc,
                                 "texture events: a host texture was made with another description than the one its levels' \
-                                 footprints were worked out from (said once; counted)"
+                                 footprints were worked out from (said once; retiring mismatched texture)"
                             );
                         }
+                        crate::host::retire_release(0, texture);
+                        NOT_MADE.fetch_add(1, Relaxed);
+                        let _ = self.made.set(None);
+                        return None;
                     }
                     let _ = host;
                     (texture, bytes)
@@ -4493,6 +4617,15 @@ pub(crate) fn water_clear_enabled() -> bool {
     })
 }
 
+static WATER_CLEARS_QUEUED: AtomicU64 = AtomicU64::new(0);
+
+/// Total shallow-water GPU zero-clears queued via [`zero_water_set`] / [`zeroed`]
+/// (reported on `PreBatch` close failure diagnostics).
+#[inline]
+pub(crate) fn water_clears_queued() -> u64 {
+    WATER_CLEARS_QUEUED.load(Relaxed)
+}
+
 /// Queues one shared zeroed upload sourcing all ten shallow-water Set A targets
 /// (`W9C-8` / `37-legend f097f56`, GPL-3.0-or-later).
 pub(crate) fn zero_water_set(
@@ -4528,6 +4661,9 @@ pub(crate) fn zero_water_set(
     }
     let (buffer, offset, data) =
         upload_then(largest, |_| true, |_, cut| cut).ok_or("water zero upload unavailable")?;
+    if !offset.is_multiple_of(PLACEMENT) || offset.checked_add(largest).is_none_or(|end| end > buffer.capacity_bytes()) {
+        return Err("water zero upload cut out of bounds");
+    }
     // SAFETY: private mapped upload cut of `largest` bytes.
     unsafe { std::ptr::write_bytes(data, 0, largest as usize) };
     with_queue(|q| {
@@ -4545,6 +4681,7 @@ pub(crate) fn zero_water_set(
         }
         OBJECTS_WAITING.store(true, std::sync::atomic::Ordering::Release);
     });
+    WATER_CLEARS_QUEUED.fetch_add(1, Relaxed);
     tracing::info!(?formats, largest, "water set A: one shared zero source");
     Ok(bytes)
 }
@@ -5021,6 +5158,7 @@ pub fn zeroed(resource: usize) -> Result<u64, &'static str> {
     unsafe { std::ptr::write_bytes(memory.cast_mut(), 0, size as usize) };
     let flagged = !crate::resource::title_fills(this);
     let wrote = crate::texture::host_wrote(resource);
+    WATER_CLEARS_QUEUED.fetch_add(1, Relaxed);
     lock_written(this, WRITE_LOCK, flagged, wrote);
     Ok(size)
 }
@@ -5635,6 +5773,13 @@ impl Upload {
     /// finished.
     pub(crate) fn buffer(&self) -> Option<Arc<crate::host::PooledUpload>> {
         self.from.as_ref().map(|(buffer, _, _)| buffer.clone())
+    }
+
+    /// Cached capacity in bytes of the upload buffer backing [`Upload::copies`]
+    /// (`0` if none), avoiding a COM `GetDesc()` per copy during validation.
+    #[inline]
+    pub(crate) fn buffer_capacity(&self) -> u64 {
+        self.from.as_ref().map_or(0, |(buffer, _, _)| buffer.capacity_bytes())
     }
 
     /// The upload buffer, and per subresource of the host texture the
@@ -7141,6 +7286,80 @@ mod object_dedup_and_water_tests {
         }
         d.MipLevels = 2;
         assert!(!water_shape(1, [256; 2], &d));
+    }
+
+    #[test]
+    fn concrete_copy_format_resolves_typeless_and_rejects_multiplane_or_unknown() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        assert_eq!(concrete_copy_format(DXGI_FORMAT_UNKNOWN), None);
+        assert_eq!(concrete_copy_format(DXGI_FORMAT_R24G8_TYPELESS), None);
+        assert_eq!(concrete_copy_format(DXGI_FORMAT_R32G8X24_TYPELESS), None);
+        assert_eq!(concrete_copy_format(DXGI_FORMAT_R32_TYPELESS), Some(DXGI_FORMAT_R32_FLOAT));
+        assert_eq!(concrete_copy_format(DXGI_FORMAT_R32G32_TYPELESS), Some(DXGI_FORMAT_R32G32_UINT));
+        assert_eq!(concrete_copy_format(DXGI_FORMAT_R8G8B8A8_TYPELESS), Some(DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert_eq!(concrete_copy_format(DXGI_FORMAT_BC7_TYPELESS), Some(DXGI_FORMAT_BC7_UNORM));
+        assert_eq!(concrete_copy_format(DXGI_FORMAT_R32_FLOAT), Some(DXGI_FORMAT_R32_FLOAT));
+        assert_eq!(concrete_copy_format(DXGI_FORMAT_R16G16_FLOAT), Some(DXGI_FORMAT_R16G16_FLOAT));
+    }
+
+    #[test]
+    fn validate_copyable_footprint_rejects_sentinels_alignment_and_upgrades_typeless() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                Width: 256,
+                Height: 256,
+                Depth: 1,
+                RowPitch: 1024,
+            },
+        };
+        let ok = validate_copyable_footprint(fp, 256, 512).expect("typeless footprint upgrades cleanly");
+        assert_eq!(ok.Offset, 512);
+        assert_eq!(ok.Footprint.Format, DXGI_FORMAT_R32_FLOAT);
+
+        // `GetCopyableFootprints` failure sentinels must never pass.
+        fp.Offset = u64::MAX;
+        assert!(validate_copyable_footprint(fp, 256, 0).is_none());
+        fp.Offset = 0;
+        assert!(validate_copyable_footprint(fp, u32::MAX, 0).is_none());
+        assert!(validate_copyable_footprint(fp, 0, 0).is_none());
+        // Unaligned offset or row pitch rejected.
+        assert!(validate_copyable_footprint(fp, 256, 256).is_none());
+        fp.Footprint.RowPitch = 300;
+        assert!(validate_copyable_footprint(fp, 256, 0).is_none());
+        // Unknown / multi-plane typeless format rejected.
+        fp.Footprint.RowPitch = 1024;
+        fp.Footprint.Format = DXGI_FORMAT_UNKNOWN;
+        assert!(validate_copyable_footprint(fp, 256, 0).is_none());
+        fp.Footprint.Format = DXGI_FORMAT_R24G8_TYPELESS;
+        assert!(validate_copyable_footprint(fp, 256, 0).is_none());
+    }
+
+    #[test]
+    fn made_desc_matches_detects_geometry_or_format_drift() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let base = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 4,
+            Format: DXGI_FORMAT_BC7_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        assert!(made_desc_matches(&base, &base));
+        let mut wrong_mips = base;
+        wrong_mips.MipLevels = 3;
+        assert!(!made_desc_matches(&wrong_mips, &base));
+        let mut wrong_fmt = base;
+        wrong_fmt.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        assert!(!made_desc_matches(&wrong_fmt, &base));
+        let mut msaa = base;
+        msaa.SampleDesc.Count = 4;
+        assert!(!made_desc_matches(&msaa, &base));
     }
 }
 
