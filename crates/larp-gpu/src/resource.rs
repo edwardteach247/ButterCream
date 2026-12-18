@@ -2645,6 +2645,9 @@ fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -
     let Some(host) = crate::host::host() else {
         return 0;
     };
+    if let Some(bytes) = crate::texheap::cached_alloc_bytes(host, &desc) {
+        return bytes;
+    }
     // SAFETY: a plain query on a live device.
     unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
 }
@@ -4376,7 +4379,7 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<(windows::Win32::G
             crate::host::legal_for(d.flags, crate::host::texture_state(COPY_DEST)) as i32,
         )
     };
-    let (texture, bytes) = crate::texheap::texture(host, (&raw const d).cast(), state)?;
+    let (texture, bytes) = crate::texheap::texture_placed(host, (&raw const d).cast(), state)?;
     crate::host::name(&texture, || format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags));
     crate::host::note_texture("placed texture", &texture);
     Some((texture, bytes))

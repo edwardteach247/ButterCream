@@ -295,13 +295,33 @@ fn is_rtds(spec: SpareSpec) -> bool {
 }
 
 #[inline]
+pub(crate) const fn small_block_size_for(block: u64) -> u64 {
+    let quarter = block / 4;
+    let lo = 4 << 20;
+    let hi = 16 << 20;
+    let clamped = if quarter < lo {
+        lo
+    } else if quarter > hi {
+        hi
+    } else {
+        quarter
+    };
+    if clamped < block { clamped } else { block }
+}
+
+#[inline]
+fn small_block_size() -> u64 {
+    small_block_size_for(block_size())
+}
+
+#[inline]
 fn large_block_size() -> u64 {
     (block_size().saturating_mul(2)).max(64 << 20)
 }
 
 #[inline]
 fn is_pooled_block_size(size: u64) -> bool {
-    size == block_size() || size == large_block_size()
+    size == block_size() || size == large_block_size() || size == small_block_size()
 }
 
 #[inline]
@@ -310,6 +330,18 @@ fn bucket_target_for(spec: SpareSpec, effective_base: usize, has_rtds: bool, reg
         // Large / MSAA pools (> block, up to max(2*block, 64 MiB)): keep at most 1
         // pre-warmed spare per bucket while headroom allows (`effective_base >= 6`).
         return usize::from(effective_base >= 6);
+    }
+    if spec.size < regular_block {
+        // Sharded small (<=128 KiB) non-RT/DS pools (`small_block`, 4-16 MiB):
+        // keep 2 warm spares when headroom is comfortable (`effective_base >= 6`),
+        // 1 at `3..5`, and 0 under heavy pressure.
+        return if effective_base >= 6 {
+            2
+        } else if effective_base >= 3 {
+            1
+        } else {
+            0
+        };
     }
     let rtds_share = if effective_base >= 10 {
         3
@@ -648,8 +680,8 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
         let idx = match st.buckets.iter().position(|b| b.spec == spec) {
             Some(i) => i,
             None => {
-                // Keep at most 6 distinct texture heap specs (regular + large, non-RTDS + RTDS).
-                if st.buckets.len() >= 6 {
+                // Keep at most 8 distinct texture heap specs (small, regular, large × non-RTDS/RTDS).
+                if st.buckets.len() >= 8 {
                     return std::ptr::null_mut();
                 }
                 st.buckets.push(SpareBucket { spec, heaps: Vec::new(), in_flight: 0 });
@@ -732,10 +764,16 @@ unsafe extern "C" {
         state: i32,
         late_grow: extern "C" fn(u64) -> i32,
         texture: *mut *mut c_void,
+        out_heap: *mut u64,
         bytes: *mut u64,
         how: *mut u32,
         saved: *mut u64,
     ) -> HRESULT;
+    fn larp_d3d12ma_alloc_bytes(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        desc: *const D3D12_RESOURCE_DESC,
+    ) -> u64;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
     fn larp_d3d12ma_alloc_late(
@@ -763,6 +801,7 @@ unsafe extern "C" {
         old: *mut c_void,
         state: i32,
         texture: *mut *mut c_void,
+        out_heap: *mut u64,
         bytes: *mut u64,
     ) -> HRESULT;
 }
@@ -961,6 +1000,14 @@ fn preseed_boot_spares(block: u64) {
             flags: (D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0 | D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0) as u32,
         },
     ];
+    let small = small_block_size_for(block);
+    if small < block {
+        specs.push(SpareSpec {
+            size: small,
+            alignment: 64 << 10,
+            flags: (D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0 | D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES.0) as u32,
+        });
+    }
     let large = large_block_size();
     if large > block && effective_spare_target() >= 6 {
         specs.push(SpareSpec {
@@ -978,7 +1025,7 @@ fn preseed_boot_spares(block: u64) {
     {
         let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
         for spec in specs {
-            if !st.buckets.iter().any(|b| b.spec == spec) && st.buckets.len() < 6 {
+            if !st.buckets.iter().any(|b| b.spec == spec) && st.buckets.len() < 8 {
                 st.buckets.push(SpareBucket { spec, heaps: Vec::new(), in_flight: 0 });
             }
         }
@@ -1052,6 +1099,50 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
     }
 }
 
+// Consume-once thread-local handoff `(res_raw, heap_id)` from `texture_placed` /
+// `relocate` to the immediately following `heap_of(&texture)` on the same thread
+// (eliminating a D3D12 `GetPrivateData(PIECE)` COM crossing on every created or
+// relocated placed texture while remaining strictly ABA-safe).
+thread_local! {
+    static LAST_PLACED_HEAP: std::cell::Cell<(usize, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[inline]
+fn record_last_placed_heap(res_raw: usize, heap: u64) {
+    LAST_PLACED_HEAP.with(|cell| cell.set((res_raw, heap)));
+}
+
+#[inline]
+fn clear_last_placed_heap() {
+    LAST_PLACED_HEAP.with(|cell| cell.set((0, 0)));
+}
+
+#[inline]
+fn take_last_placed_heap(res_raw: usize) -> Option<u64> {
+    if res_raw == 0 {
+        return None;
+    }
+    LAST_PLACED_HEAP.with(|cell| {
+        let (ptr, heap) = cell.get();
+        if ptr == res_raw {
+            cell.set((0, 0));
+            Some(heap)
+        } else {
+            None
+        }
+    })
+}
+
+/// Cached `GetResourceAllocationInfo(0, 1, desc).SizeInBytes` backed by
+/// `shim.cpp`'s TLS L1 + SRWLOCK shape cache (`None` before D3D12MA init).
+#[inline]
+pub(crate) fn cached_alloc_bytes(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC) -> Option<u64> {
+    let allocator = ALLOCATOR.get()?;
+    // SAFETY: live allocator, device, and valid `desc` pointer.
+    let bytes = unsafe { larp_d3d12ma_alloc_bytes(allocator.0, host.device.as_raw(), desc) };
+    (bytes != 0).then_some(bytes)
+}
+
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
 /// piece of a heap of the allocator's (module comment: whether one may be
 /// made for it). `None`, said once, if the allocator or the host refuses
@@ -1062,12 +1153,35 @@ pub(crate) fn texture(
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<(ID3D12Resource, u64)> {
+    clear_last_placed_heap();
+    texture_inner(host, desc, state, false)
+}
+
+/// As [`texture`], additionally seeding the consume-once TLS `heap_of` handoff
+/// for callers (`resource::placed_host_texture` -> `texevents::Hosted`) that
+/// immediately query `texheap::heap_of(&texture)` on the same thread.
+#[track_caller]
+pub(crate) fn texture_placed(
+    host: &crate::host::Host,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<(ID3D12Resource, u64)> {
+    texture_inner(host, desc, state, true)
+}
+
+#[track_caller]
+fn texture_inner(
+    host: &crate::host::Host,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    record_heap_hint: bool,
+) -> Option<(ID3D12Resource, u64)> {
     if crate::heaps::device_lost() {
         return None;
     }
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
-    let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+    let (mut heap_id, mut bytes, mut how, mut saved) = (0u64, 0u64, 0u32, 0u64);
     let t0 = crate::hitch::enabled().then(std::time::Instant::now);
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours. `late_may_grow`
@@ -1080,6 +1194,7 @@ pub(crate) fn texture(
             state.0,
             late_may_grow,
             &mut texture,
+            &mut heap_id,
             &mut bytes,
             &mut how,
             &mut saved,
@@ -1124,6 +1239,9 @@ pub(crate) fn texture(
         crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
     }
     crate::made::at("texture placed in a heap", bytes);
+    if record_heap_hint {
+        record_last_placed_heap(texture as usize, heap_id);
+    }
     // SAFETY: a reference the call gave us.
     Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
 }
@@ -1470,6 +1588,9 @@ pub(crate) fn compaction_wanted(pooled: u64, taken: u64, block: u64, _card_over:
 
 /// The pool heap holding `texture` as a non-zero ID (`None` for own-heap or unplaced).
 pub(crate) fn heap_of(texture: &ID3D12Resource) -> Option<u64> {
+    if let Some(heap) = take_last_placed_heap(texture.as_raw() as usize) {
+        return (heap != 0).then_some(heap);
+    }
     let allocator = ALLOCATOR.get()?;
     let (mut heap, mut taken, mut size) = (0u64, 0u64, 0u64);
     // SAFETY: live allocator & resource, our own out pointers.
@@ -1499,6 +1620,7 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
     }
     let allocator = ALLOCATOR.get()?;
     let mut texture = std::ptr::null_mut();
+    let mut heap_id = 0u64;
     let mut bytes = 0u64;
     // SAFETY: plain desc query on a live resource.
     let desc = unsafe { old.GetDesc() };
@@ -1515,6 +1637,7 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
             old.as_raw(),
             initial.0,
             &mut texture,
+            &mut heap_id,
             &mut bytes,
         )
     };
@@ -1524,6 +1647,7 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
         }
         return None;
     }
+    record_last_placed_heap(texture as usize, heap_id);
     // SAFETY: `larp_d3d12ma_relocate` transferred one COM ref to us.
     Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
 }
@@ -1631,6 +1755,43 @@ mod tests {
         assert_eq!(super::bucket_target_for(large_non_rtds, 10, true, BLOCK_LOW_VRAM), 1);
         assert_eq!(super::bucket_target_for(large_non_rtds, 6, true, BLOCK_LOW_VRAM), 1);
         assert_eq!(super::bucket_target_for(large_non_rtds, 5, true, BLOCK_LOW_VRAM), 0);
+
+        // Sharded small (<=128 KiB) block sizing & spare targets across 8/12/16+ GB GPUs.
+        assert_eq!(super::small_block_size_for(8 << 20), 4 << 20);
+        assert_eq!(super::small_block_size_for(16 << 20), 4 << 20);
+        assert_eq!(super::small_block_size_for(32 << 20), 8 << 20);
+        assert_eq!(super::small_block_size_for(64 << 20), 16 << 20);
+        assert_eq!(super::small_block_size_for(128 << 20), 16 << 20);
+        let small_non_rtds = super::SpareSpec {
+            size: super::small_block_size_for(BLOCK_LOW_VRAM),
+            alignment: 64 << 10,
+            flags: non_rtds.flags,
+        };
+        assert_eq!(super::bucket_target_for(small_non_rtds, 12, true, BLOCK_LOW_VRAM), 2);
+        assert_eq!(super::bucket_target_for(small_non_rtds, 6, true, BLOCK_LOW_VRAM), 2);
+        assert_eq!(super::bucket_target_for(small_non_rtds, 5, true, BLOCK_LOW_VRAM), 1);
+        assert_eq!(super::bucket_target_for(small_non_rtds, 3, true, BLOCK_LOW_VRAM), 1);
+        assert_eq!(super::bucket_target_for(small_non_rtds, 2, true, BLOCK_LOW_VRAM), 0);
+    }
+
+    #[test]
+    fn texheap_last_placed_heap_tls_is_consume_once_and_aba_safe() {
+        super::clear_last_placed_heap();
+        assert_eq!(super::take_last_placed_heap(0x1000), None);
+        super::record_last_placed_heap(0x1000, 0xDEAD_BEEF);
+        // Mismatched resource pointer must not consume the hint.
+        assert_eq!(super::take_last_placed_heap(0x2000), None);
+        // Exact resource pointer hits once and immediately clears to prevent ABA.
+        assert_eq!(super::take_last_placed_heap(0x1000), Some(0xDEAD_BEEF));
+        assert_eq!(super::take_last_placed_heap(0x1000), None);
+        // Own-heap texture (`heap_id == 0`) still consumes once as `Some(0)`.
+        super::record_last_placed_heap(0x3000, 0);
+        assert_eq!(super::take_last_placed_heap(0x3000), Some(0));
+        assert_eq!(super::take_last_placed_heap(0x3000), None);
+        // `clear_last_placed_heap` scrubs any unconsumed hint.
+        super::record_last_placed_heap(0x4000, 0xCAFE);
+        super::clear_last_placed_heap();
+        assert_eq!(super::take_last_placed_heap(0x4000), None);
     }
 
     #[test]

@@ -1054,6 +1054,18 @@ static void AddDetailedStatisticsUnusedRange(DetailedStatistics& inoutStats, UIN
 #ifndef _D3D12MA_MUTEX
 
 #ifndef D3D12MA_MUTEX
+#ifdef _WIN32
+    class Mutex
+    {
+    public:
+        Mutex() { InitializeSRWLock(&m_Lock); }
+        void Lock() { AcquireSRWLockExclusive(&m_Lock); }
+        void Unlock() { ReleaseSRWLockExclusive(&m_Lock); }
+
+    private:
+        SRWLOCK m_Lock;
+    };
+#else
     class Mutex
     {
     public:
@@ -1063,6 +1075,7 @@ static void AddDetailedStatisticsUnusedRange(DetailedStatistics& inoutStats, UIN
     private:
         std::mutex m_Mutex;
     };
+#endif
     #define D3D12MA_MUTEX Mutex
 #endif
 
@@ -3020,37 +3033,74 @@ void IntrusiveLinkedList<ItemTypeTraits>::RemoveAll()
 
 #ifndef _D3D12MA_ALLOCATION_OBJECT_ALLOCATOR
 /*
-Thread-safe wrapper over PoolAllocator free list, for allocation of Allocation objects.
+Thread-safe sharded wrapper over PoolAllocator free lists, for allocation of
+Allocation objects without a single cross-pool global lock convoy between
+streaming texture workers and off-thread COM release storms.
 */
 class AllocationObjectAllocator
 {
     D3D12MA_CLASS_NO_COPY(AllocationObjectAllocator);
 public:
+    static constexpr UINT SHARD_COUNT = 8;
+
     AllocationObjectAllocator(const ALLOCATION_CALLBACKS& allocationCallbacks, bool useMutex)
-		: m_UseMutex(useMutex), m_Allocator(allocationCallbacks, 1024) {}
+        : m_UseMutex(useMutex),
+          m_Shards{
+              Shard(allocationCallbacks, 256),
+              Shard(allocationCallbacks, 256),
+              Shard(allocationCallbacks, 256),
+              Shard(allocationCallbacks, 256),
+              Shard(allocationCallbacks, 256),
+              Shard(allocationCallbacks, 256),
+              Shard(allocationCallbacks, 256),
+              Shard(allocationCallbacks, 256),
+          } {}
 
     template<typename... Types>
     Allocation* Allocate(Types... args);
     void Free(Allocation* alloc);
 
 private:
-    D3D12MA_MUTEX m_Mutex;
+    struct Shard
+    {
+        D3D12MA_CLASS_NO_COPY(Shard);
+    public:
+        Shard(const ALLOCATION_CALLBACKS& allocationCallbacks, UINT firstBlockCapacity)
+            : m_Allocator(allocationCallbacks, firstBlockCapacity) {}
+        D3D12MA_MUTEX m_Mutex;
+        PoolAllocator<Allocation> m_Allocator;
+        char m_Pad[64];
+    };
+
+    static UINT CurrentThreadShard()
+    {
+        static std::atomic<UINT> s_Next{0};
+        static thread_local UINT t_Shard = s_Next.fetch_add(1, std::memory_order_relaxed) & (SHARD_COUNT - 1);
+        return t_Shard;
+    }
+
     bool m_UseMutex;
-    PoolAllocator<Allocation> m_Allocator;
+    Shard m_Shards[SHARD_COUNT];
 };
 
 #ifndef _D3D12MA_ALLOCATION_OBJECT_ALLOCATOR_FUNCTIONS
 template<typename... Types>
 Allocation* AllocationObjectAllocator::Allocate(Types... args)
 {
-    MutexLock mutexLock(m_Mutex, m_UseMutex);
-    return m_Allocator.Alloc(std::forward<Types>(args)...);
+    const UINT shard = CurrentThreadShard();
+    Shard& s = m_Shards[shard];
+    MutexLock mutexLock(s.m_Mutex, m_UseMutex);
+    Allocation* alloc = s.m_Allocator.Alloc(std::forward<Types>(args)...);
+    alloc->m_PackedData.SetAllocShard(shard);
+    return alloc;
 }
 
 void AllocationObjectAllocator::Free(Allocation* alloc)
 {
-    MutexLock mutexLock(m_Mutex, m_UseMutex);
-    m_Allocator.Free(alloc);
+    const UINT shard = alloc->m_PackedData.GetAllocShard() & (SHARD_COUNT - 1);
+    Shard& s = m_Shards[shard];
+    MutexLock mutexLock(s.m_Mutex, m_UseMutex);
+    s.m_Allocator.Free(alloc);
 }
 #endif // _D3D12MA_ALLOCATION_OBJECT_ALLOCATOR_FUNCTIONS
 #endif // _D3D12MA_ALLOCATION_OBJECT_ALLOCATOR
