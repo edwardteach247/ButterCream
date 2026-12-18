@@ -1898,6 +1898,7 @@ impl BatchScratch {
         }
     }
 
+    #[allow(dead_code)]
     pub(super) fn take(&mut self, len: usize) -> Vec<u8> {
         self.in_use_bytes = self.in_use_bytes.saturating_add(len);
         self.tracker.note(self.in_use_bytes);
@@ -1919,6 +1920,7 @@ impl BatchScratch {
         v
     }
 
+    #[allow(dead_code)]
     pub(super) fn give(&mut self, mut v: Vec<u8>) {
         self.in_use_bytes = self.in_use_bytes.saturating_sub(v.len());
         if self.bufs.len() < WORK_BATCH_BULK && v.capacity() <= (4 << 20) {
