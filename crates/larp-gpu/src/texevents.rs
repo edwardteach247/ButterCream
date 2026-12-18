@@ -562,7 +562,9 @@ pub(crate) struct Hosted {
     viewed: Mutex<Vec<([u32; 10], ViewNote)>>,
     /// View words of the event that described it ([`placed`]), made ahead when `view_age()` is on.
     first_view: OnceLock<[u32; 10]>,
-    #[cfg(feature = "diagnostics")]
+    /// The first title level from which every level's bytes were present at the
+    /// last read that went into a copy (`NEVER_READ` / `NONE_THERE`): used by
+    /// `LARP_FILLED_LEVELS` ([`find`], [`filled_read`]) and `crate::texlevels`.
     present: std::sync::atomic::AtomicU32,
 }
 // SAFETY: D3D12 resources are free-threaded.
@@ -655,8 +657,7 @@ impl Hosted {
             early_counted: AtomicU64::new(0),
             viewed: Mutex::new(Vec::new()),
             first_view: OnceLock::new(),
-            #[cfg(feature = "diagnostics")]
-            present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+            present: std::sync::atomic::AtomicU32::new(NEVER_READ),
         })
     }
 
@@ -685,8 +686,7 @@ impl Hosted {
             early_counted: AtomicU64::new(0),
             viewed: Mutex::new(Vec::new()),
             first_view: OnceLock::new(),
-            #[cfg(feature = "diagnostics")]
-            present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+            present: std::sync::atomic::AtomicU32::new(NEVER_READ),
         })
     }
 
@@ -782,7 +782,6 @@ impl Hosted {
             early_counted: AtomicU64::new(0),
             viewed: Mutex::new(Vec::new()),
             first_view: OnceLock::new(),
-            #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(self.present.load(Relaxed)),
         })
     }
@@ -945,13 +944,12 @@ impl Hosted {
         self.clear_early_counted();
     }
 
-    /// Diagnostics: a read of `shape`'s levels at `address` for a copy into
-    /// it found `missing` bytes of them not there: the first level from
-    /// which all were there is noted ([`complete_from`]).
-    #[cfg(feature = "diagnostics")]
-    fn read_for_copy(&self, address: u64, shape: &Shape, missing: u64) {
+    /// A read of `shape`'s levels at `address` for a copy into `self` found
+    /// `missing` bytes of them not there: records the first level from which
+    /// all bytes were present ([`complete_from`]) and returns the previous value.
+    fn read_for_copy(&self, address: u64, shape: &Shape, missing: u64) -> u32 {
         let present = if missing == 0 { shape.held } else { complete_from(address, shape) };
-        self.present.store(present, Relaxed);
+        self.present.swap(present, Relaxed)
     }
 
     /// The texture, made now if none needed it before (`by`: who asks; one
@@ -1726,10 +1724,13 @@ fn read_late_inner(late: &Late, by_drain: bool, wait_if_reading: bool) -> bool {
     if by_drain {
         add(DEFERRED, 1);
     }
-    #[cfg(feature = "diagnostics")]
-    late.hosted.read_for_copy(late.address, &late.shape, _missing);
-    // (Bytes not there are counted in diagnostics builds only.)
-    if hash.is_some() || _missing > 0 {
+    if cfg!(feature = "diagnostics") || filled_on() {
+        let before = late.hosted.read_for_copy(late.address, &late.shape, _missing);
+        if filled_on() {
+            filled_read(late, before);
+        }
+    }
+    if hash.is_some() || (cfg!(feature = "diagnostics") && _missing > 0) {
         with_registry(|r| {
             if let Some(e) = r.entries.get_mut(&late.address)
                 && Arc::ptr_eq(&e.hosted, &late.hosted)
@@ -1931,6 +1932,9 @@ struct Queue {
     uploads: Vec<Pending>,
     /// Title slots the events wrote, to make at the drain.
     mirrors: Vec<u64>,
+    /// Title slots showing a placed texture whose first resident mip level
+    /// changed (`LARP_FILLED_LEVELS`), remade after its copy at the drain.
+    remakes: Vec<u64>,
     /// Title slots to make null at the drain if their host slot still shows
     /// that texture (its memory was released).
     unbind: Vec<(u64, Arc<Hosted>)>,
@@ -2226,7 +2230,6 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
             read.resize(size, 0);
         }
         let bytes = &mut read[..size];
-        #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
         let mut missing = 0;
         for &(at, len) in runs {
             let (at, len) = (at as usize, len as usize);
@@ -2239,9 +2242,8 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
             };
             if !read_ok {
                 add(UNREADABLE + reader as usize, 1);
-                #[cfg(feature = "diagnostics")]
-                {
-                    missing += (len as u64).saturating_sub(crate::texture::mapped_bytes(from as *const u8, len));
+                if cfg!(feature = "diagnostics") || filled_on() {
+                    missing += (len as u64).saturating_sub(mapped_bytes(from as *const u8, len));
                 }
                 // The piecewise copy skips what is not there: zeros first,
                 // not the bytes of an earlier read of this thread's.
@@ -2282,23 +2284,310 @@ fn not_there(r: &Registry, entry: (u64, u64), shape: &Shape, missing: u64, at_dr
     follow(NOT_THERE, entry, None, frame, seen);
 }
 
-/// Diagnostics: the first title level of `shape` from which every level's
-/// bytes at `address` are there now (by 64 KiB block,
-/// `crate::texture::mapped_bytes`), the levels from `l` on being the pieces
-/// [`runs`] gives for `l` (the smaller levels first in each slice). Where
-/// the layout's slices are not the title's (3D, thick), all or nothing.
-/// `crate::texlevels::NONE_THERE`: not even the smallest level.
-#[cfg(feature = "diagnostics")]
+/// The first title level of `shape` from which every level's bytes at `address`
+/// are there now (by 64 KiB block, `crate::texture::mapped_bytes`), the levels
+/// from `l` on being the pieces [`runs`] gives for `l` (the smaller levels
+/// first in each slice). Where the layout's slices are not the title's (3D,
+/// thick), all or nothing. `crate::texlevels::NONE_THERE`: not even the
+/// smallest level.
 fn complete_from(address: u64, shape: &Shape) -> u32 {
     let there = |pieces: &[(u64, u64)]| {
-        pieces.iter().all(|&(at, len)| crate::texture::mapped_bytes((address + at) as *const u8, len as usize) >= len)
+        pieces.iter().all(|&(at, len)| mapped_bytes((address + at) as *const u8, len as usize) >= len)
     };
     (shape.held..shape.layout.desc.mips.max(shape.held + 1))
         .find(|&level| match runs(&shape.layout, level) {
             Some(pieces) => there(&pieces),
             None => level == shape.held && there(&shape.runs),
         })
-        .unwrap_or(crate::texlevels::NONE_THERE)
+        .unwrap_or(NONE_THERE)
+}
+
+/// Sentinel values matching `crate::texlevels::{NEVER_READ, NONE_THERE}` (the
+/// `texlevels` module itself is gated behind `#[cfg(feature = "diagnostics")]`).
+const NEVER_READ: u32 = u32::MAX;
+const NONE_THERE: u32 = u32::MAX - 1;
+#[cfg(feature = "diagnostics")]
+const _: () = assert!(NEVER_READ == crate::texlevels::NEVER_READ && NONE_THERE == crate::texlevels::NONE_THERE);
+
+#[cfg(feature = "diagnostics")]
+#[inline]
+fn mapped_bytes(at: *const u8, len: usize) -> u64 {
+    crate::texture::mapped_bytes(at, len)
+}
+
+/// Mirrors `crate::texture::mapped_bytes` (currently `#[cfg(feature = "diagnostics")]`)
+/// using `K32QueryWorkingSetEx` (never `VirtualQuery`). Round 1B can drop the
+/// cfg gate on `texture::mapped_bytes` and call it directly.
+#[cfg(not(feature = "diagnostics"))]
+fn mapped_bytes(at: *const u8, len: usize) -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if len == 0 {
+        return 0;
+    }
+    let start = at as usize;
+    let end = start.saturating_add(len);
+    if !crate::texture::committed(at, 1) && !crate::texture::committed((end - 1) as *const u8, 1) {
+        return 0;
+    }
+    const BLOCK: usize = 64 << 10;
+    const KERNEL_PAGE: usize = 4096;
+    let last_byte = start.saturating_add(len - 1);
+    let (first, last) = (start / BLOCK, last_byte / BLOCK);
+    // SAFETY: plain data.
+    let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
+    let mut there = 0u64;
+    let mut block = first;
+    while block <= last {
+        let n = (last - block + 1).min(info.len());
+        for (i, entry) in info[..n].iter_mut().enumerate() {
+            let lo = ((block + i) * BLOCK).max(start);
+            entry.VirtualAddress = (lo & !(KERNEL_PAGE - 1)) as *mut _;
+        }
+        // SAFETY: `n` entries of the size given; our own process.
+        let asked = unsafe {
+            K32QueryWorkingSetEx(
+                GetCurrentProcess(),
+                info.as_mut_ptr().cast(),
+                (n * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32,
+            )
+        } != 0;
+        for (i, entry) in info[..n].iter().enumerate() {
+            let base = (block + i) * BLOCK;
+            let lo = base.max(start);
+            let hi = base.saturating_add(BLOCK).min(end);
+            let probe = (lo & !(KERNEL_PAGE - 1)) as *const u8;
+            // SAFETY: plain data the query filled in.
+            let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
+            let mut byte = [0u8];
+            if valid || crate::host::read_into(probe, &mut byte) {
+                there += (hi - lo) as u64;
+            }
+        }
+        block += n;
+    }
+    there
+}
+
+/// `LARP_FILLED_LEVELS` (on by default; `0`/`off`/`false` disables; ported from
+/// `57-larp-more-better af6892c`): a placed texture whose read found finer-mip
+/// pages uncommitted is shown from the first level whose bytes were all present
+/// ([`find`], [`shown_from`]); its staged SRVs are invalidated and bindless
+/// slots queued for remake when that level changes ([`filled_read`]), and its
+/// guest pages are re-checked every [`WATCH_FRAMES`] frames ([`filled_watch`]).
+fn filled_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_FILLED_LEVELS").ok().as_deref().map(str::trim),
+            Some("0") | Some("off") | Some("OFF") | Some("false") | Some("FALSE")
+        );
+        tracing::info!(on, "textures: views start at the first level whose bytes are there (LARP_FILLED_LEVELS)");
+        on
+    })
+}
+
+fn shown_from(held: u32, present: u32, end: u32) -> u32 {
+    if filled_on() { shown_from_levels(held, present, end) } else { held }
+}
+
+fn shown_from_levels(held: u32, present: u32, end: u32) -> u32 {
+    if present > held && present < end { present } else { held }
+}
+
+const WATCH_FRAMES: u64 = 8;
+const WATCH_MOST_MIN: usize = 256;
+const WATCH_MOST_MAX: usize = 1024;
+/// Per-scan CPU budget on the drain path so a large incomplete backlog cannot stall a submit.
+const WATCH_BUDGET_US: u64 = 500;
+
+struct LackingWatch {
+    entries: BTreeMap<u64, u64>,
+    cursor: Option<u64>,
+}
+
+impl LackingWatch {
+    const fn new() -> Self {
+        Self { entries: BTreeMap::new(), cursor: None }
+    }
+
+    fn insert(&mut self, address: u64, frame: u64) -> usize {
+        self.entries.entry(address).or_insert(frame);
+        self.entries.len()
+    }
+
+    fn complete(&mut self, address: u64) -> Option<usize> {
+        self.entries.remove(&address)?;
+        if self.entries.is_empty() {
+            self.cursor = None;
+        }
+        Some(self.entries.len())
+    }
+
+    fn take_batch(&self, max_items: usize) -> Vec<u64> {
+        use std::ops::Bound;
+        if self.entries.is_empty() || max_items == 0 {
+            return Vec::new();
+        }
+        let want = max_items.min(self.entries.len());
+        let mut out = Vec::with_capacity(want);
+        match self.cursor {
+            Some(last) => {
+                for (&addr, _) in self.entries.range((Bound::Excluded(last), Bound::Unbounded)).take(want) {
+                    out.push(addr);
+                }
+                if out.len() < want {
+                    let rem = want - out.len();
+                    for (&addr, _) in self.entries.range((Bound::Unbounded, Bound::Included(last))).take(rem) {
+                        out.push(addr);
+                    }
+                }
+            }
+            None => {
+                for (&addr, _) in self.entries.iter().take(want) {
+                    out.push(addr);
+                }
+            }
+        }
+        out
+    }
+
+    fn commit_scan(&mut self, last_processed: Option<u64>, done: &[u64]) -> usize {
+        for addr in done {
+            self.entries.remove(addr);
+        }
+        if self.entries.is_empty() {
+            self.cursor = None;
+        } else if let Some(last) = last_processed {
+            self.cursor = Some(last);
+        }
+        self.entries.len()
+    }
+}
+
+fn adaptive_batch_size(incomplete_total: usize) -> usize {
+    if incomplete_total == 0 {
+        0
+    } else if incomplete_total <= 512 {
+        incomplete_total.min(WATCH_MOST_MIN)
+    } else {
+        (incomplete_total / 2).clamp(WATCH_MOST_MIN, WATCH_MOST_MAX)
+    }
+}
+
+static LACKING: Mutex<LackingWatch> = Mutex::new(LackingWatch::new());
+static LACKING_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static FILLED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn lacking() -> std::sync::MutexGuard<'static, LackingWatch> {
+    LACKING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn slots_showing(address: u64) -> Vec<u64> {
+    with_registry(|r| r.by_address.get(&address).map(|v| v.iter().map(|(h, _)| *h).collect()).unwrap_or_default())
+}
+
+fn filled_read(late: &Late, before: u32) {
+    let (held, end) = (late.shape.held, late.shape.base + late.shape.levels);
+    let now = late.hosted.present.load(Relaxed);
+    let frame = crate::frame::current();
+    if now != held {
+        let total = lacking().insert(late.address, frame);
+        LACKING_COUNT.store(total, std::sync::atomic::Ordering::Release);
+        let n = FILLED[0].fetch_add(1, Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(
+                reads = n,
+                remade = FILLED[1].load(Relaxed),
+                read_again = FILLED[2].load(Relaxed),
+                incomplete_total = total,
+                address = format_args!("{:#x}", late.address),
+                held,
+                first_with_bytes = now,
+                "textures: a read found levels without bytes; its views start at the first level with bytes \
+                 (LARP_FILLED_LEVELS; said at powers of two)"
+            );
+        }
+    } else if LACKING_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0
+        && let Some(total) = lacking().complete(late.address)
+    {
+        LACKING_COUNT.store(total, std::sync::atomic::Ordering::Release);
+    }
+    if shown_from_levels(held, before, end) == shown_from_levels(held, now, end) {
+        return;
+    }
+    let slots = slots_showing(late.address);
+    crate::descriptor::stage::placed_mip_changed(late.address);
+    FILLED[1].fetch_add(slots.len() as u64, Relaxed);
+    if !slots.is_empty() {
+        with_queue(|q| q.remakes.extend(slots));
+    }
+}
+
+fn filled_watch() {
+    if LACKING_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let frame = crate::frame::current();
+    let last = LAST.load(Relaxed);
+    if frame < last + WATCH_FRAMES || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let addresses = {
+        let l = lacking();
+        let total = l.entries.len();
+        LACKING_COUNT.store(total, std::sync::atomic::Ordering::Release);
+        if total == 0 {
+            return;
+        }
+        l.take_batch(adaptive_batch_size(total))
+    };
+    if addresses.is_empty() {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let mut done = Vec::new();
+    let mut last_processed = None;
+    for (idx, address) in addresses.into_iter().enumerate() {
+        if idx > 0 && idx.is_multiple_of(16) && began.elapsed().as_micros() as u64 >= WATCH_BUDGET_US {
+            break;
+        }
+        last_processed = Some(address);
+        let Some((shape, hosted)) =
+            with_registry(|r| r.entries.get(&address).map(|e| (e.shape.clone(), e.hosted.clone())))
+        else {
+            done.push(address);
+            continue;
+        };
+        let present = hosted.present.load(Relaxed);
+        if present == shape.held {
+            done.push(address);
+            continue;
+        }
+        if present == NEVER_READ || hosted.queued.load(Relaxed) > 0 {
+            continue;
+        }
+        if complete_from(address, &shape) >= present {
+            continue;
+        }
+        let _one = EVENT.lock().unwrap_or_else(|e| e.into_inner());
+        with_registry(|r| {
+            if !r.entries.get(&address).is_some_and(|e| Arc::ptr_eq(&e.hosted, &hosted)) {
+                return;
+            }
+            FILLED[2].fetch_add(1, Relaxed);
+            hosted.queued.fetch_add(1, Relaxed);
+            let late = Late::new(hosted.clone(), shape.clone(), address);
+            with_queue(|q| q.uploads.push(Pending { late: late.clone(), frame }));
+            send_late(&late);
+        });
+        if began.elapsed().as_micros() as u64 >= WATCH_BUDGET_US {
+            break;
+        }
+    }
+    let total = lacking().commit_scan(last_processed, &done);
+    LACKING_COUNT.store(total, std::sync::atomic::Ordering::Release);
 }
 
 /// Diagnostics, `crate::draw` `readable`: a stage binds `view` (a placed
@@ -2712,7 +3001,8 @@ fn find(r: &Registry, view: &View) -> Found {
     let Ok(mut words) = <[u32; 10]>::try_from(&desc[..10]) else {
         return Found { texture: Err(Miss::Other), miss: None, clamped };
     };
-    if e.shape.held > 0 && !from_level(&mut words, e.shape.base, e.shape.held, e.shape.levels) {
+    let held = shown_from(e.shape.held, e.hosted.present.load(Relaxed), e.shape.base + e.shape.levels);
+    if held > 0 && !from_level(&mut words, e.shape.base, held, e.shape.levels) && e.shape.held > 0 {
         return Found { texture: Err(Miss::Other), miss: Some(NO_TEXTURE_OTHER), clamped };
     }
     Found { texture: Ok((e.hosted.clone(), words)), miss: None, clamped }
@@ -5333,6 +5623,10 @@ pub(crate) struct Drained {
     pub(crate) unbind: Vec<(u64, Arc<Hosted>)>,
     pub(crate) uploads: Vec<Upload>,
     pub(crate) mirrors: Vec<u64>,
+    /// Slots made again after the drain's copy when a placed texture's first
+    /// resident mip level changes (`LARP_FILLED_LEVELS`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) remakes: Vec<u64>,
 }
 
 /// What waits for the submission about to start (`Host::texture_send`):
@@ -5355,6 +5649,9 @@ pub(crate) fn take() -> Option<Drained> {
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
+    if filled_on() {
+        filled_watch();
+    }
     static DRAIN_SEQ: AtomicU64 = AtomicU64::new(1);
     let drain_id = loop {
         let id = DRAIN_SEQ.fetch_add(1, Relaxed);
@@ -5362,7 +5659,7 @@ pub(crate) fn take() -> Option<Drained> {
             break id;
         }
     };
-    let (pending, mirrors, unbind) = loop {
+    let (pending, mirrors, unbind, remakes) = loop {
         let unread: Vec<Arc<Late>> = with_queue(|q| {
             let unread = |p: &&Pending| {
                 p.late.left_by.load(std::sync::atomic::Ordering::Acquire) != drain_id
@@ -5396,19 +5693,19 @@ pub(crate) fn take() -> Option<Drained> {
                 let (kept, ready): (Vec<Pending>, Vec<Pending>) =
                     std::mem::take(&mut q.uploads).into_iter().partition(is_left);
                 q.uploads = kept;
-                if ready.is_empty() && q.unbind.is_empty() {
+                if ready.is_empty() && q.unbind.is_empty() && q.remakes.is_empty() {
                     return Some(None);
                 }
                 // Retain pending mirrors while deferred uploads remain queued for the allocator.
                 (ready, Vec::new())
             } else {
-                if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
+                if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() && q.remakes.is_empty() {
                     return Some(None);
                 }
                 (std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors))
             };
             q.taken();
-            Some(Some((ready, mirrors, std::mem::take(&mut q.unbind))))
+            Some(Some((ready, mirrors, std::mem::take(&mut q.unbind), std::mem::take(&mut q.remakes))))
         });
         match taken {
             Some(taken) => break taken?,
@@ -5437,7 +5734,7 @@ pub(crate) fn take() -> Option<Drained> {
     }
     #[cfg(feature = "diagnostics")]
     add(DRAIN_US, began.elapsed().as_micros() as u64);
-    Some(Drained { unbind, uploads, mirrors })
+    Some(Drained { unbind, uploads, mirrors, remakes })
 }
 
 /// The fallback host shader-read state for non-copy-eligible registry textures.
@@ -6806,5 +7103,91 @@ mod object_dedup_and_water_tests {
         }
         d.MipLevels = 2;
         assert!(!water_shape(1, [256; 2], &d));
+    }
+}
+
+#[cfg(test)]
+mod reading_and_filled_tests {
+    use std::cell::RefCell;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn reading_guard_reverts_on_unwind_and_respects_release_and_epoch() {
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let Some(shape) = handle_shape(&key, 0) else { return };
+        let late = Late::new(Hosted::dummy_for_test(), shape.clone(), 0x7E57_0000_1000);
+        let q = RefCell::new(Queue { bytes: 4096, epoch: 7, ..Queue::default() });
+        let mut reading = late.begin_read(false, false, |ep, n| q.borrow_mut().unreserve(ep, n)).unwrap();
+        reading.reserve(&mut q.borrow_mut(), 16384);
+        assert_eq!(q.borrow().bytes, 20480);
+        assert!(late.begin_read(true, false, |_, _| {}).is_none());
+        let panicked = catch_unwind(AssertUnwindSafe(move || {
+            let _r = reading;
+            panic!("simulated detile panic");
+        }));
+        assert!(panicked.is_err());
+        assert!(matches!(*late.state(), Bytes::Waiting));
+        assert_eq!(q.borrow().bytes, 4096);
+
+        // Concurrent release across a drain epoch keeps the newer epoch's bytes untouched.
+        let mut reading = late.begin_read(false, false, |ep, n| q.borrow_mut().unreserve(ep, n)).unwrap();
+        reading.reserve(&mut q.borrow_mut(), 8192);
+        assert_eq!(drop_for_release(&late.state, &late.settled), Some(0));
+        q.borrow_mut().taken();
+        q.borrow_mut().bytes = 1234;
+        assert!(!reading.settle(Bytes::Read(None, 8192)));
+        assert!(matches!(*late.state(), Bytes::Dropped));
+        assert_eq!(q.borrow().bytes, 1234);
+
+        // settle_miss leaves undecided hosted texture waiting and removes permanently unmade ones.
+        let undecided = Hosted::dummy_for_test();
+        let late_u = Late::new(Arc::clone(&undecided), shape.clone(), 0x7E57_0000_2000);
+        let r = late_u.begin_read(true, true, |_, _| {}).unwrap();
+        assert!(settle_miss(r));
+        assert!(matches!(*late_u.state(), Bytes::Waiting));
+
+        let unmade = Hosted::dummy_for_test();
+        let _ = unmade.made.set(None);
+        let late_m = Late::new(unmade, shape, 0x7E57_0000_3000);
+        let r = late_m.begin_read(true, true, |_, _| {}).unwrap();
+        assert!(!settle_miss(r));
+        assert!(matches!(*late_m.state(), Bytes::Read(None, 0)));
+    }
+
+    #[test]
+    fn hosted_unlanded_flag_clears_on_drained_and_set_sent() {
+        let h = Hosted::dummy_for_test();
+        assert!(!h.unlanded());
+        h.set_unlanded(true);
+        assert!(h.unlanded());
+        h.drained();
+        assert!(!h.unlanded());
+        h.set_unlanded(true);
+        h.set_sent(42);
+        assert!(!h.unlanded());
+    }
+
+    #[test]
+    fn shown_from_levels_and_lacking_watch_rotate_and_complete() {
+        assert_eq!(shown_from_levels(0, NEVER_READ, 4), 0);
+        assert_eq!(shown_from_levels(0, NONE_THERE, 4), 0);
+        assert_eq!(shown_from_levels(0, 2, 4), 2);
+        assert_eq!(shown_from_levels(2, 1, 4), 2);
+        assert_eq!(shown_from_levels(1, 4, 4), 1);
+
+        let mut w = LackingWatch::new();
+        assert_eq!(w.insert(0x1000, 1), 1);
+        assert_eq!(w.insert(0x2000, 1), 2);
+        assert_eq!(w.insert(0x3000, 2), 3);
+        assert_eq!(w.insert(0x2000, 99), 3);
+        assert_eq!(w.take_batch(2), vec![0x1000, 0x2000]);
+        assert_eq!(w.commit_scan(Some(0x2000), &[0x1000]), 2);
+        assert_eq!(w.take_batch(2), vec![0x3000, 0x2000]);
+        assert_eq!(w.complete(0x2000), Some(1));
+        assert_eq!(w.complete(0x3000), Some(0));
+        assert_eq!(w.cursor, None);
     }
 }

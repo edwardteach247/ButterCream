@@ -1940,6 +1940,23 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+pub(crate) type TextureTable = std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>>;
+
+/// Locks the live texture object set so deferred bindless paging retries can
+/// keep a resolved title texture alive while creating its SRV/UAV.
+#[inline(never)]
+pub(crate) fn lock_texture_table() -> TextureTable {
+    textures()
+}
+
+/// Locks the live texture object set and returns the guard only if `resource`
+/// is still registered (`57-larp-more-better af6892c`).
+#[inline(never)]
+pub(crate) fn lock_live_texture(resource: usize) -> Option<TextureTable> {
+    let live = textures();
+    live.contains(&resource).then_some(live)
+}
+
 /// The title textures the host renders to or writes (targets, depth,
 /// unordered access), by the address of their memory, oldest live writer first:
 /// what a view the title places in that memory in another format shows
@@ -2080,12 +2097,28 @@ pub(crate) fn cast_at(
     desc: &[u32; 14],
     format: u32,
 ) -> Option<Result<(This, std::sync::Arc<HostTexture>), Left>> {
+    cast_at_checked(address, desc, format, None)
+}
+
+/// As [`cast_at`], additionally verifying `written` is still present in `live`
+/// (`TEXTURES` lock, acquired before `TARGETS_AT`) when called from a deferred
+/// bindless paging retry (`57-larp-more-better af6892c`).
+pub(crate) fn cast_at_checked(
+    address: u64,
+    desc: &[u32; 14],
+    format: u32,
+    live: Option<&TextureTable>,
+) -> Option<Result<(This, std::sync::Arc<HostTexture>), Left>> {
     // SAFETY: 56 bytes in the description's layout.
     let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let written = {
         // Under the table's lock: a texture leaves it before it is freed.
         let targets = targets_at().read().unwrap_or_else(|e| e.into_inner());
-        let written = *targets.get(&address)?.last()? as This;
+        let written = *targets.get(&address)?.last()?;
+        if live.is_some_and(|live| !live.contains(&written)) {
+            return None;
+        }
+        let written = written as This;
         let w = &resource(written).desc;
         if !crate::formatviews::pair(w.format, format) {
             return None;
