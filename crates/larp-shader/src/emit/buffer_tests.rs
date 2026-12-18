@@ -934,4 +934,94 @@ mod gpu {
             });
         }
     }
+
+    /// Proves 64-bit integer compares (`v_cmp_*_u64` / `v_cmp_*_i64`) lower via 32-bit
+    /// dword pairs (`hi_cmp || (hi == hi2 && lo_u_cmp)`), dropping `flags::INT64` (`SFI0`
+    /// `0x8000`) and matching Rust `u64`/`i64` semantics bit-for-bit on GPU + WARP
+    /// (`alexdeliu/rdna2-conformance b14208d`, `W11D++-1`).
+    #[test]
+    fn int64_ordered_compares_use_32bit_pairs_and_drop_int64_flag() {
+        const fn vop3(op: u16, dst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+            [
+                0x35 << 26 | (op as u32 & 0x3FF) << 16 | dst as u32,
+                (src2 as u32 & 0x1FF) << 18 | (src1 as u32 & 0x1FF) << 9 | (src0 as u32 & 0x1FF),
+            ]
+        }
+        let sfi0_flags = |dxil: &[u8]| -> u64 {
+            let c = crate::dxbc::Container::parse(dxil).expect("parse DXBC");
+            let sfi0 = c.part(crate::dxbc::FourCC(*b"SFI0")).expect("SFI0");
+            u64::from_le_bytes(sfi0.data[..8].try_into().unwrap())
+        };
+        let pairs: &[(u64, u64)] = &[
+            (0, 0),
+            (0, 1),
+            (1, 0),
+            (0x0000_0001_0000_0000, 0x0000_0000_FFFF_FFFF),
+            (0x0000_0000_FFFF_FFFF, 0x0000_0001_0000_0000),
+            (0x0000_0001_7FFF_FFFF, 0x0000_0001_8000_0000),
+            (0x0000_0001_8000_0000, 0x0000_0001_7FFF_FFFF),
+            (0xFFFF_FFFF_7FFF_FFFF, 0xFFFF_FFFF_8000_0000), // negative i64 crossing lo sign bit
+            (0xFFFF_FFFF_8000_0000, 0xFFFF_FFFF_7FFF_FFFF),
+            ((-2i64) as u64, (-1i64) as u64),
+            ((-1i64) as u64, (-2i64) as u64),
+            ((-1i64) as u64, 0),
+            (0, (-1i64) as u64),
+            (i64::MIN as u64, i64::MAX as u64),
+            (i64::MAX as u64, i64::MIN as u64),
+            (u64::MAX, u64::MAX),
+            (u64::MAX, 0),
+            (0, u64::MAX),
+        ];
+        let inputs: Vec<[u32; 4]> = pairs
+            .iter()
+            .map(|&(a, b)| [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32])
+            .collect();
+
+        let ops: &[(&str, u16, fn(u64, u64) -> bool)] = &[
+            ("lt_i64", 0x0a1, |a, b| (a as i64) < (b as i64)),
+            ("eq_i64", 0x0a2, |a, b| (a as i64) == (b as i64)),
+            ("le_i64", 0x0a3, |a, b| (a as i64) <= (b as i64)),
+            ("gt_i64", 0x0a4, |a, b| (a as i64) > (b as i64)),
+            ("ne_i64", 0x0a5, |a, b| (a as i64) != (b as i64)),
+            ("ge_i64", 0x0a6, |a, b| (a as i64) >= (b as i64)),
+            ("lt_u64", 0x0e1, |a, b| a < b),
+            ("eq_u64", 0x0e2, |a, b| a == b),
+            ("le_u64", 0x0e3, |a, b| a <= b),
+            ("gt_u64", 0x0e4, |a, b| a > b),
+            ("ne_u64", 0x0e5, |a, b| a != b),
+            ("ge_u64", 0x0e6, |a, b| a >= b),
+        ];
+
+        for &(label, op, expect) in ops {
+            let mut body = Vec::new();
+            // v_cmp_<op> vcc_lo (106), v[1:2], v[3:4]
+            body.extend_from_slice(&vop3(op, 106, vgpr(1), vgpr(3), 0));
+            // v_cndmask_b32 v0, 0 (128), 1 (129), vcc_lo (106)
+            body.extend_from_slice(&vop3(0x101, 0, 128, 129, 106));
+            let shader = build_valu_cs(&body);
+            assert_eq!(
+                sfi0_flags(&shader.dxil) & 0x8000,
+                0,
+                "{label}: SFI0 must NOT declare INT64 (0x8000)"
+            );
+            if let Some(ir) = super::super::dxc_opt::disassemble_dxil(&shader.dxil) {
+                let body_start = ir.find("define void @main()").expect("main body");
+                let body_end = ir[body_start..].find("\n}").expect("main end") + body_start;
+                let main_body = &ir[body_start..body_end];
+                assert!(
+                    !main_body.contains("i64"),
+                    "{label}: @main must not contain i64 ops:\n{main_body}"
+                );
+            }
+            run_cases(&shader, &inputs, |backend, [a_lo, a_hi, b_lo, b_hi], got| {
+                let a = u64::from(a_lo) | (u64::from(a_hi) << 32);
+                let b = u64::from(b_lo) | (u64::from(b_hi) << 32);
+                let want = u32::from(expect(a, b));
+                assert_eq!(
+                    got, want,
+                    "{label}/{backend}: a={a:#018x} b={b:#018x} got={got} want={want}"
+                );
+            });
+        }
+    }
 }
