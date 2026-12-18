@@ -130,18 +130,51 @@ pub(crate) const WAIT_GFX_FLUSH_PROLOGUE: &[u8] = &[
 // ---------------------------------------------------------------------------
 // Global runtime state (written once at install before any title thread runs).
 
-/// Non-zero misaligned sentinel so lock/unlock check `lock as usize == SYNC_HOT.murmur3_cs_addr`
+/// Non-zero misaligned 48-bit sentinel packed into `SYNC_FAST_PACKED` so
+/// `recomp_critical_section_lock` and `unlock` check `lock as usize == murmur_addr`
 /// in a single branch without a separate `!lock.is_null()` test.
-const MURMUR3_CS_UNINIT: usize = usize::MAX;
+const MURMUR3_CS_UNINIT: usize = 1;
+const SYNC_FAST_ADDR_MASK: u64 = (1u64 << 48) - 1;
+const SYNC_FAST_TLS_SHIFT: u32 = 48;
 
-/// Read-mostly hot globals packed into one isolated 64-byte cache line so
-/// `recomp_critical_section_lock` reads `murmur3_cs_addr` and `direct_tls_offset`
-/// from the same cache line with zero false sharing against mutable atomics.
+/// Single 64-bit atomic packing `(direct_tls_offset << 48) | murmur3_cs_addr`
+/// (`direct_tls_offset` is a Win64 TEB `TlsSlots` offset `< 0x2000`; `murmur3_cs_addr`
+/// is a canonical 48-bit user-mode VA). Packing both fields into ONE atomic
+/// prevents LLVM global-SROA from splitting `murmur3_cs_addr` (`.data`) and
+/// `direct_tls_offset` (`.bss`) 46 MiB apart across two cache lines & DTLB pages.
+static SYNC_FAST_PACKED: AtomicU64 = AtomicU64::new(MURMUR3_CS_UNINIT as u64);
+
+#[cfg(test)]
+#[inline]
+fn pack_sync_fast(murmur_addr: usize, tls_off: usize) -> u64 {
+    let addr = (murmur_addr as u64) & SYNC_FAST_ADDR_MASK;
+    let off = if tls_off <= u16::MAX as usize { tls_off as u64 } else { 0 };
+    (off << SYNC_FAST_TLS_SHIFT) | addr
+}
+
+#[inline]
+#[cfg(any(windows, test))]
+fn sync_fast_set_murmur_addr(addr: usize) {
+    debug_assert!((addr as u64) <= SYNC_FAST_ADDR_MASK);
+    let masked = (addr as u64) & SYNC_FAST_ADDR_MASK;
+    let _ = SYNC_FAST_PACKED.fetch_update(Release, Relaxed, |cur| {
+        Some((cur & !SYNC_FAST_ADDR_MASK) | masked)
+    });
+}
+
+#[inline]
+#[cfg(any(target_arch = "x86_64", test))]
+fn sync_fast_set_tls_offset(off: usize) {
+    let hi = if off <= u16::MAX as usize { (off as u64) << SYNC_FAST_TLS_SHIFT } else { 0 };
+    let _ = SYNC_FAST_PACKED.fetch_update(Release, Relaxed, |cur| {
+        Some((cur & SYNC_FAST_ADDR_MASK) | hi)
+    });
+}
+
+/// Read-mostly globals packed into one isolated 64-byte cache line with zero
+/// false sharing against mutable atomics.
 #[repr(C, align(64))]
 struct SyncHotGlobals {
-    murmur3_cs_addr: AtomicUsize,
-    #[cfg(target_arch = "x86_64")]
-    direct_tls_offset: AtomicUsize,
     image_base: AtomicUsize,
     streaming_mgr_slot: AtomicUsize,
     init_tls_tid_addr: AtomicUsize,
@@ -150,9 +183,6 @@ struct SyncHotGlobals {
 }
 
 static SYNC_HOT: SyncHotGlobals = SyncHotGlobals {
-    murmur3_cs_addr: AtomicUsize::new(MURMUR3_CS_UNINIT),
-    #[cfg(target_arch = "x86_64")]
-    direct_tls_offset: AtomicUsize::new(0),
     image_base: AtomicUsize::new(0),
     streaming_mgr_slot: AtomicUsize::new(0),
     init_tls_tid_addr: AtomicUsize::new(0),
@@ -552,7 +582,7 @@ fn murmur3_release_exclusive_cold() {
 #[cfg(windows)]
 #[inline(always)]
 pub(crate) fn murmur3_srw_active() -> bool {
-    SYNC_HOT.murmur3_cs_addr.load(Relaxed) != MURMUR3_CS_UNINIT
+    (SYNC_FAST_PACKED.load(Relaxed) & SYNC_FAST_ADDR_MASK) != MURMUR3_CS_UNINIT as u64
 }
 
 #[cfg(windows)]
@@ -655,7 +685,7 @@ unsafe extern "C" fn current_title_tls_block_fallback() -> *mut u8 {
     #[cfg(target_arch = "x86_64")]
     {
         if let Some(off) = larp_loader::direct_tls_block_offset() {
-            SYNC_HOT.direct_tls_offset.store(off, Relaxed);
+            sync_fast_set_tls_offset(off);
         }
         let block = unsafe { larp_loader::current_title_tls_block() };
         if block != 0 {
@@ -681,7 +711,7 @@ unsafe extern "C" fn current_title_tls_block_fallback() -> *mut u8 {
 pub(crate) unsafe fn current_title_tls_block_fast() -> *mut u8 {
     #[cfg(target_arch = "x86_64")]
     {
-        let off = SYNC_HOT.direct_tls_offset.load(Relaxed);
+        let off = (SYNC_FAST_PACKED.load(Relaxed) >> SYNC_FAST_TLS_SHIFT) as usize;
         if off != 0 {
             let block: usize;
             // SAFETY: `off` came from `larp_loader::direct_tls_block_offset()`
@@ -971,8 +1001,11 @@ unsafe extern "C" fn recomp_critical_section_tls_fallback_cold(lock: *mut u8) {
 }
 
 pub extern "win64" fn recomp_critical_section_lock(lock: *mut u8) {
+    // Single 64-bit load yields both `murmur3_cs_addr` (low 48 bits) and
+    // `direct_tls_offset` (high 16 bits) from one cache line / one DTLB entry.
+    let fast_packed = SYNC_FAST_PACKED.load(Relaxed);
     #[cfg(windows)]
-    if lock as usize == SYNC_HOT.murmur3_cs_addr.load(Relaxed) {
+    if lock as usize == (fast_packed & SYNC_FAST_ADDR_MASK) as usize {
         murmur3_write_lock_cold();
         return;
     }
@@ -988,7 +1021,29 @@ pub extern "win64" fn recomp_critical_section_lock(lock: *mut u8) {
             p = in(reg) lock,
             options(nostack, readonly, preserves_flags),
         );
-        let tls = current_title_tls_block_fast();
+        let tls = {
+            #[cfg(target_arch = "x86_64")]
+            {
+                let off = (fast_packed >> SYNC_FAST_TLS_SHIFT) as usize;
+                if off != 0 {
+                    let block: usize;
+                    core::arch::asm!(
+                        "mov {out}, gs:[{off}]",
+                        off = in(reg) off,
+                        out = out(reg) block,
+                        options(nostack, readonly, preserves_flags),
+                    );
+                    block as *mut u8
+                } else {
+                    core::ptr::null_mut()
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let _ = fast_packed;
+                core::ptr::null_mut()
+            }
+        };
         if tls.is_null() {
             recomp_critical_section_tls_fallback_cold(lock);
             return;
@@ -1314,7 +1369,7 @@ unsafe fn critical_section_unlock_core(lock: *mut u8) -> bool {
 
 pub extern "win64" fn recomp_critical_section_unlock(lock: *mut u8) {
     #[cfg(windows)]
-    if lock as usize == SYNC_HOT.murmur3_cs_addr.load(Relaxed) {
+    if lock as usize == (SYNC_FAST_PACKED.load(Relaxed) & SYNC_FAST_ADDR_MASK) as usize {
         murmur3_write_unlock_cold();
         return;
     }
@@ -1760,7 +1815,7 @@ pub(crate) fn init_base(base: usize) {
     SYNC_HOT.streaming_mgr_slot.store(base + STREAMING_MGR_PTR_RVA, Relaxed);
     SYNC_HOT.title_tls_index.store(larp_loader::title_tls_index().unwrap_or(0) as usize, Relaxed);
     #[cfg(target_arch = "x86_64")]
-    SYNC_HOT.direct_tls_offset.store(larp_loader::direct_tls_block_offset().unwrap_or(0), Relaxed);
+    sync_fast_set_tls_offset(larp_loader::direct_tls_block_offset().unwrap_or(0));
     let _ = cs_spin_cap();
 }
 
@@ -1909,7 +1964,7 @@ pub(crate) unsafe fn apply(
         }
     }
     if cs_lock_ok && cs_unlock_ok {
-        SYNC_HOT.murmur3_cs_addr.store(base + MURMUR3_PTR_CS_RVA, Release);
+        sync_fast_set_murmur_addr(base + MURMUR3_PTR_CS_RVA);
         tracing::info!(
             cs = format_args!("{:#x}", base + MURMUR3_PTR_CS_RVA),
             slots = MURMUR3_READER_SLOTS,
@@ -2319,5 +2374,22 @@ mod tests {
         assert_eq!(before, after, "exited threads must release their reader slots");
         assert_eq!(MURMUR3_WRITER.claimed_count.load(Acquire) as usize, after);
         assert!(MURMUR3_SLOTS.iter().all(|s| s.active.load(Acquire) == 0));
+    }
+
+    #[test]
+    fn sync_fast_packed_preserves_murmur_addr_and_tls_offset_in_single_u64() {
+        let p = pack_sync_fast(0x0000_7ff7_1234_5678, 0x1520);
+        assert_eq!((p & SYNC_FAST_ADDR_MASK) as usize, 0x0000_7ff7_1234_5678);
+        assert_eq!((p >> SYNC_FAST_TLS_SHIFT) as usize, 0x1520);
+
+        // Sentinel is odd and never collides with aligned addresses or null.
+        let uninit = pack_sync_fast(MURMUR3_CS_UNINIT, 0);
+        assert_eq!((uninit & SYNC_FAST_ADDR_MASK) as usize, 1);
+        assert_eq!((uninit >> SYNC_FAST_TLS_SHIFT) as usize, 0);
+
+        // Overflowing TLS offset falls back to 0 cleanly without corrupting addr.
+        let over = pack_sync_fast(0x1498_c1878, 0x1_0000);
+        assert_eq!((over & SYNC_FAST_ADDR_MASK) as usize, 0x1498_c1878);
+        assert_eq!((over >> SYNC_FAST_TLS_SHIFT) as usize, 0);
     }
 }

@@ -2,12 +2,14 @@
 .SYNOPSIS
     2-Stage Fat-LTO + LLVM Profile-Guided Optimization (PGO) build pipeline for ButterCreme-FullNative.
 .DESCRIPTION
-    Stage 1 compiles an instrumented release binary (`lto=false`, `codegen-units=16`, `--cfg larp_pgo_gen`)
-    so `bench_ipc` explicitly flushes `__llvm_profile_write_file()` before `std::process::exit(0)` on
-    Windows. Training runs execute `tour-explosion maxfps144` and `tour-explosion 1440p` (full multi-biome
-    city tour + Z-ROX vehicle-spawn & explosion chaos) against an isolated `LARP_CACHE_DIR`.
-    `llvm-profdata merge` combines all `.profraw` files into `merged.profdata`. Stage 2 compiles the
-    final Fat-LTO (`lto="fat"`, `codegen-units=1`) + PGO + `x86-64-v3` release binary.
+    Stage 1 compiles an instrumented release binary (`lto="thin"`, `codegen-units=16`, `--cfg larp_pgo_gen`)
+    so cross-crate inlining and CFG hashes stay closely aligned with Stage 2 Fat-LTO while keeping Stage 1
+    parallel and fast, and `bench_ipc` explicitly flushes `__llvm_profile_write_file()` before
+    `std::process::exit(0)` on Windows. Training runs execute `tour-explosion maxfps144`, `tour-explosion 1440p`,
+    and `tour-explosion infgpu` (CPU-bound hot paths + full multi-biome city tour + Z-ROX vehicle-spawn &
+    explosion chaos) against an isolated `LARP_CACHE_DIR`. `llvm-profdata merge` combines all `.profraw` files
+    into `merged.profdata`. Stage 2 compiles the final Fat-LTO (`lto="fat"`, `codegen-units=1`) + PGO +
+    `x86-64-v3` release binary.
 .EXAMPLE
     .\scripts\build-pgo.ps1
 .EXAMPLE
@@ -57,9 +59,9 @@ try {
         Remove-Item -Path (Join-Path $PgoDir '*.profraw') -ErrorAction SilentlyContinue
         Remove-Item -Path $merged -ErrorAction SilentlyContinue
 
-        Write-Host '[build-pgo] Stage 1: building PGO-instrumented release binary (lto=false, cgu=16)...'
+        Write-Host '[build-pgo] Stage 1: building PGO-instrumented release binary (lto=thin, cgu=16)...'
         $env:CARGO_ENCODED_RUSTFLAGS = ((@('-C', "profile-generate=$PgoDir", '-C', 'target-cpu=x86-64-v3', '-C', 'target-feature=+crt-static', '--cfg', 'larp_pgo_gen') + $remapFlags) -join $sep)
-        & cargo build --release --config 'profile.release.lto=false' --config 'profile.release.codegen-units=16' -p larp -F larp-hle/pgo-generate
+        & cargo build --release --config 'profile.release.lto="thin"' --config 'profile.release.codegen-units=16' -p larp -F larp-hle/pgo-generate
         if ($LASTEXITCODE -ne 0) { throw "Stage 1 build failed (exit $LASTEXITCODE)." }
 
         # Remove any build-script / proc-macro profraw files produced during cargo build.
@@ -67,15 +69,26 @@ try {
 
         $profPat = Join-Path $PgoDir 'larp-train-%p-%m.profraw'
         $benchScript = Join-Path $repoRoot 'scripts\bench\buttercreme-bench.ps1'
+        $larpExe = Join-Path $repoRoot 'target\release\larp.exe'
 
         Write-Host "[build-pgo] Ensuring warm PSO cache in '$CacheDir' before training..."
         $prevCacheDir = [Environment]::GetEnvironmentVariable('LARP_CACHE_DIR', 'Process')
-        $env:LARP_CACHE_DIR = $CacheDir
-        & (Join-Path $repoRoot 'target\release\larp.exe') precompile --used-only --if-needed --progress
-        [Environment]::SetEnvironmentVariable('LARP_CACHE_DIR', $prevCacheDir, 'Process')
-        if ($LASTEXITCODE -ne 0) { throw "PGO precompile --if-needed failed (exit $LASTEXITCODE)." }
+        $prevProfFile = [Environment]::GetEnvironmentVariable('LLVM_PROFILE_FILE', 'Process')
+        try {
+            $env:LARP_CACHE_DIR = $CacheDir
+            # Route instrumented precompile profile output to a discarded temp pattern so
+            # shader compilation counts never leak into `$PgoDir` or repo root.
+            $env:LLVM_PROFILE_FILE = Join-Path $PgoDir 'precompile-discard-%p.profraw'
+            & cmd.exe /c "`"$larpExe`" precompile --used-only --if-needed --progress 2>&1"
+            $precompileExit = $LASTEXITCODE
+        } finally {
+            [Environment]::SetEnvironmentVariable('LARP_CACHE_DIR', $prevCacheDir, 'Process')
+            [Environment]::SetEnvironmentVariable('LLVM_PROFILE_FILE', $prevProfFile, 'Process')
+            Remove-Item -Path (Join-Path $PgoDir 'precompile-discard-*.profraw') -Force -ErrorAction SilentlyContinue
+        }
+        if ($precompileExit -ne 0) { throw "PGO precompile --if-needed failed (exit $precompileExit)." }
 
-        Write-Host '[build-pgo] Training 1/2: tour-explosion maxfps (144 Hz)...'
+        Write-Host '[build-pgo] Training 1/3: tour-explosion maxfps (144 Hz)...'
         & $benchScript -Tour explosion -Profile release -Mode maxfps -Cycle 0 -Label pgo-train-explosion-maxfps144 -OutRoot $TrainOutRoot -ExtraEnv @{
             LARP_CACHE_DIR    = $CacheDir
             LARP_WARM         = $WarmMode
@@ -84,13 +97,21 @@ try {
         }
         if ($LASTEXITCODE -ne 0) { throw "Training tour 1 failed (exit $LASTEXITCODE)." }
 
-        Write-Host '[build-pgo] Training 2/2: tour-explosion 1440p...'
+        Write-Host '[build-pgo] Training 2/3: tour-explosion 1440p...'
         & $benchScript -Tour explosion -Profile release -Mode 1440p -Cycle 0 -Label pgo-train-explosion-1440p -OutRoot $TrainOutRoot -ExtraEnv @{
             LARP_CACHE_DIR    = $CacheDir
             LARP_WARM         = $WarmMode
             LLVM_PROFILE_FILE = $profPat
         }
         if ($LASTEXITCODE -ne 0) { throw "Training tour 2 failed (exit $LASTEXITCODE)." }
+
+        Write-Host '[build-pgo] Training 3/3: tour-explosion infgpu (CPU-bound hot paths)...'
+        & $benchScript -Tour explosion -Profile release -Mode infgpu -Cycle 0 -Label pgo-train-explosion-infgpu -OutRoot $TrainOutRoot -ExtraEnv @{
+            LARP_CACHE_DIR    = $CacheDir
+            LARP_WARM         = $WarmMode
+            LLVM_PROFILE_FILE = $profPat
+        }
+        if ($LASTEXITCODE -ne 0) { throw "Training tour 3 failed (exit $LASTEXITCODE)." }
 
         $raws = @(Get-ChildItem -LiteralPath $PgoDir -Filter 'larp-train-*.profraw' | Where-Object { $_.Length -gt 1000000 })
         if ($raws.Count -eq 0) {
