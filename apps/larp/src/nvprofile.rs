@@ -3,10 +3,13 @@
 //!
 //! Combines `09-darner` (`870b08c6`: full-path `own_path()` DRS update) and
 //! `02-larpcity` (`#5925` `fc99aee`: isolated DXCache `0x00199FFF`, cap
-//! `0x00AC8497`, global profile read, and foreign-profile refusal guard).
+//! `0x00AC8497`, global profile read, and foreign-profile refusal guard),
+//! `45-larp-frontier` (`d087873` / LMB v0.5.1: `-182` ambiguous-name fallback
+//! and base-profile shader-heap lookup), and `57-larp-more-better` (`af6892c`:
+//! skip DXCache edits & guard `--remove` when `LARP_CACHE_DIR` is set).
 //! GPL-3.0-or-later.
 
-use std::ffi::c_void;
+use std::ffi::{OsStr, c_void};
 
 use anyhow::{Context, Result, bail};
 
@@ -41,6 +44,9 @@ const OK: i32 = 0;
 const SETTING_NOT_FOUND: i32 = -160;
 const PROFILE_NOT_FOUND: i32 = -163;
 const EXECUTABLE_NOT_FOUND: i32 = -166;
+/// `NVAPI_EXECUTABLE_PATH_IS_AMBIGUOUS`: bare executable name is registered in
+/// more than one DRS profile; retry by full executable path (`45-larp-frontier d087873`).
+const EXECUTABLE_PATH_IS_AMBIGUOUS: i32 = -182;
 const INVALID_USER_PRIVILEGE: i32 = -137;
 const ACCESS_DENIED: i32 = -175;
 
@@ -326,6 +332,27 @@ pub fn own_path() -> Result<String> {
     lookup_name(path.to_str().context("executable path is not valid Unicode")?)
 }
 
+/// Resolves a bare executable name to the matching full path beside the running
+/// binary (or the binary itself) when NvAPI reports `-182` ambiguity.
+fn exe_beside_path(exe: &str, own_full: Option<&str>) -> Option<String> {
+    if exe.contains(['\\', '/']) {
+        return None;
+    }
+    if let Some(full) = own_full
+        && let Some((_, bare)) = full.rsplit_once(['\\', '/'])
+        && bare.eq_ignore_ascii_case(exe)
+    {
+        return lookup_name(full).ok();
+    }
+    let running = std::env::current_exe().ok()?;
+    let candidate = if running.file_name()?.to_str()?.eq_ignore_ascii_case(exe) {
+        running
+    } else {
+        running.with_file_name(exe)
+    };
+    lookup_name(candidate.to_str()?).ok()
+}
+
 fn status_names(own: &str, extra: &[String]) -> Result<Vec<String>> {
     let mut names = vec![lookup_name(own)?];
     for exe in extra {
@@ -364,6 +391,7 @@ struct Api {
     save_settings: unsafe extern "C" fn(Session) -> i32,
     find_profile: unsafe extern "C" fn(Session, *const u16, *mut Handle) -> i32,
     get_current_global_profile: unsafe extern "C" fn(Session, *mut Handle) -> i32,
+    get_base_profile: unsafe extern "C" fn(Session, *mut Handle) -> i32,
     create_profile: unsafe extern "C" fn(Session, *mut Profile, *mut Handle) -> i32,
     delete_profile: unsafe extern "C" fn(Session, Handle) -> i32,
     create_application: unsafe extern "C" fn(Session, Handle, *mut Application) -> i32,
@@ -425,6 +453,7 @@ impl Api {
                 save_settings: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session) -> i32>(get(0xFCBC_7E14, "NvAPI_DRS_SaveSettings")?),
                 find_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *const u16, *mut Handle) -> i32>(get(0x7E4A_9A0B, "NvAPI_DRS_FindProfileByName")?),
                 get_current_global_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *mut Handle) -> i32>(get(0x617B_FF9F, "NvAPI_DRS_GetCurrentGlobalProfile")?),
+                get_base_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *mut Handle) -> i32>(get(0xDA84_66A0, "NvAPI_DRS_GetBaseProfile")?),
                 create_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *mut Profile, *mut Handle) -> i32>(get(0xCC17_6068, "NvAPI_DRS_CreateProfile")?),
                 delete_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle) -> i32>(get(0x1709_3206, "NvAPI_DRS_DeleteProfile")?),
                 create_application: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, *mut Application) -> i32>(get(0x4347_A9DE, "NvAPI_DRS_CreateApplication")?),
@@ -480,6 +509,26 @@ impl Drs {
         }
     }
 
+    fn base_profile(&self) -> Result<Handle> {
+        let mut handle: Handle = std::ptr::null_mut();
+        // SAFETY: live session and valid out-pointer.
+        match unsafe { (self.api.get_base_profile)(self.session, &mut handle) } {
+            OK => Ok(handle),
+            status => bail!("NvAPI_DRS_GetBaseProfile failed ({status})"),
+        }
+    }
+
+    /// Reads the shader heap from the current global profile, falling back to
+    /// the driver's base profile (`45-larp-frontier d087873` / LMB v0.5.1).
+    fn global_or_base_heap(&self) -> Result<Option<u32>> {
+        if let Ok(global) = self.global_profile()
+            && let Some(bytes) = self.heap(global)?
+        {
+            return Ok(Some(bytes));
+        }
+        self.heap(self.base_profile()?)
+    }
+
     fn application(&self, exe: &str) -> Result<Option<MatchedApp<Handle>>> {
         let name = unicode(exe);
         let mut handle: Handle = std::ptr::null_mut();
@@ -493,7 +542,7 @@ impl Drs {
                 profile: handle,
                 name: from_unicode(&app.app_name),
             })),
-            EXECUTABLE_NOT_FOUND => Ok(None),
+            EXECUTABLE_NOT_FOUND | EXECUTABLE_PATH_IS_AMBIGUOUS => Ok(None),
             status => bail!("NvAPI_DRS_FindApplicationByName({exe}) failed ({status})"),
         }
     }
@@ -678,6 +727,7 @@ trait DrsBackend {
     fn set_dxcache_cap(&mut self, profile: Self::ProfileHandle, mb: u32) -> Result<()>;
     fn dxcache_cap(&self, profile: Self::ProfileHandle) -> Result<Option<u32>>;
     fn global_dxcache_cap(&self) -> Result<Option<u32>>;
+    fn global_or_base_heap(&self) -> Result<Option<u32>>;
     fn save(&mut self) -> Result<()>;
 }
 
@@ -730,6 +780,10 @@ impl DrsBackend for Drs {
 
     fn global_dxcache_cap(&self) -> Result<Option<u32>> {
         Drs::dxcache_cap(self, Drs::global_profile(self)?)
+    }
+
+    fn global_or_base_heap(&self) -> Result<Option<u32>> {
+        Drs::global_or_base_heap(self)
     }
 
     fn save(&mut self) -> Result<()> {
@@ -824,6 +878,38 @@ pub fn format_exe_command(exe: &std::path::Path) -> String {
     }
 }
 
+fn find_application_or_full<H>(
+    exe: &str,
+    own_full: Option<&str>,
+    mut find: impl FnMut(&str) -> Result<Option<MatchedApp<H>>>,
+) -> Result<Option<MatchedApp<H>>> {
+    if let Some(app) = find(exe)? {
+        return Ok(Some(app));
+    }
+    if let Some(full) = exe_beside_path(exe, own_full) {
+        if let Some(app) = find(&full)? {
+            return Ok(Some(app));
+        }
+        let slash = full.replace('\\', "/");
+        if slash != full {
+            return find(&slash);
+        }
+    }
+    Ok(None)
+}
+
+fn effective_heap_bytes<B: DrsBackend>(
+    drs: &B,
+    app_profile: Option<B::ProfileHandle>,
+) -> Option<u32> {
+    if let Some(profile) = app_profile
+        && let Ok(Some(bytes)) = drs.heap(profile)
+    {
+        return Some(bytes);
+    }
+    drs.global_or_base_heap().ok().flatten()
+}
+
 /// Silent read-only startup classification of the running executable's NVIDIA shader heap
 /// and profile ownership (`02-larpcity 390b460b` `#130`). Returns `None` on non-NVIDIA hosts
 /// or when NvAPI DRS cannot be opened.
@@ -836,7 +922,7 @@ pub fn startup_heap(own_exe: Option<&std::path::Path>) -> Option<StartupHeap> {
     let (app, same_profile) = effective_application(&exe_str, |key| drs.application(key)).ok()?;
     let (mb, target) = match app {
         Some(app) => {
-            let mb = drs.heap(app.profile).ok()?.map(heap_mib);
+            let mb = effective_heap_bytes(&drs, Some(app.profile)).map(heap_mib);
             let name = drs.profile_name(app.profile).ok()?;
             let target = if !same_profile {
                 HeapTarget::ByPath
@@ -847,7 +933,10 @@ pub fn startup_heap(own_exe: Option<&std::path::Path>) -> Option<StartupHeap> {
             };
             (mb, target)
         }
-        None => (None, HeapTarget::Ours(own_exe.map(format_exe_command))),
+        None => (
+            effective_heap_bytes(&drs, None).map(heap_mib),
+            HeapTarget::Ours(own_exe.map(format_exe_command)),
+        ),
     };
     Some(StartupHeap { mb, target })
 }
@@ -856,42 +945,55 @@ pub fn startup_heap(own_exe: Option<&std::path::Path>) -> Option<StartupHeap> {
 /// `None` if no NVIDIA driver is present (or lookup failed),
 /// `Some(None)` if `exe` has no shader heap override (driver default 512 MiB),
 /// or `Some(Some(mb))` for the effective MiB size. Accepts full paths (`own_path()`)
-/// as well as bare names so NVIDIA App full-path overrides are reflected accurately.
+/// as well as bare names, retries bare names by full path on `-182` ambiguity,
+/// and falls back to the global/base profile when the executable profile has no
+/// override (`45-larp-frontier d087873` / LMB v0.5.1).
 pub fn query_heap_mb(exe: &str) -> Option<Option<u32>> {
     let key = lookup_name(exe).ok()?;
     let drs = Drs::open().ok()?;
-    let app = drs.application(&key).ok()?;
-    match app {
-        Some(app) => Some(drs.heap(app.profile).ok()?.map(heap_mib)),
-        None => Some(None),
-    }
+    let own = own_path().ok();
+    let app = find_application_or_full(&key, own.as_deref(), |k| drs.application(k)).ok()?;
+    let bytes = effective_heap_bytes(&drs, app.map(|a| a.profile));
+    Some(bytes.map(heap_mib))
 }
 
 fn report_heap(drs: &impl DrsBackend, exe: &str) -> Result<(Option<u32>, bool)> {
-    let (app, same_profile) = effective_application(exe, |key| drs.application(key))?;
+    let own = own_path().ok();
+    let (app, same_profile) = effective_application(exe, |key| {
+        find_application_or_full(key, own.as_deref(), |k| drs.application(k))
+    })?;
     let label = if same_profile {
         exe.rsplit('\\').next().unwrap_or(exe)
     } else {
         exe
     };
+    let inherited = drs.global_or_base_heap().ok().flatten();
     let bytes = if let Some(app) = app {
         let name = drs.profile_name(app.profile)?;
-        let bytes = drs.heap(app.profile)?;
+        let own_bytes = drs.heap(app.profile)?;
         let dir = drs.dxcache_dir(app.profile)?;
         let cap = drs.dxcache_cap(app.profile)?;
+        let heap_desc = match (own_bytes, inherited) {
+            (Some(b), _) => describe(Some(b)),
+            (None, Some(b)) => format!("{} (inherited from global/base profile)", describe(Some(b))),
+            (None, None) => describe(None),
+        };
         println!(
-            "{label}: profile \"{name}\", matched application \"{}\" (lookup \"{exe}\"), shader heap {}, dxcache dir {}, dxcache cap {}",
+            "{label}: profile \"{name}\", matched application \"{}\" (lookup \"{exe}\"), shader heap {heap_desc}, dxcache dir {}, dxcache cap {}",
             app.name,
-            describe(bytes),
             describe_dxcache_dir(dir.as_deref()),
             describe_dxcache_cap(cap, false),
         );
-        bytes
+        own_bytes.or(inherited)
     } else {
+        let heap_desc = match inherited {
+            Some(b) => format!("{} (inherited from global/base profile)", describe(Some(b))),
+            None => describe(None),
+        };
         println!(
-            "{label}: in no profile, shader heap not set (the driver's 512 MiB), dxcache dir not set (driver default); lookup \"{exe}\""
+            "{label}: in no profile, shader heap {heap_desc}, dxcache dir not set (driver default); lookup \"{exe}\""
         );
-        None
+        inherited
     };
     if !same_profile {
         eprintln!(
@@ -999,7 +1101,10 @@ fn install_with<B: DrsBackend>(
     // Pre-flight inspect every executable before creating or mutating any profile.
     let mut targets = Vec::with_capacity(exes.len());
     for exe in exes {
-        let action = match drs.profile_of(exe)? {
+        let matched = find_application_or_full(exe, own_full_path, |k| drs.application(k))?
+            .map(|app| Ok::<_, anyhow::Error>((app.profile, drs.profile_name(app.profile)?)))
+            .transpose()?;
+        let action = match matched {
             Some((_, name)) if name == PROFILE => TargetAction::AlreadyInOurs,
             Some((handle, name)) => {
                 if !opts.allow_existing_profile {
@@ -1101,14 +1206,51 @@ fn install_with<B: DrsBackend>(
     Ok(())
 }
 
+fn strip_dxcache_for_preset(opts: &InstallOptions, preset_cache_set: bool) -> (InstallOptions, bool) {
+    if !preset_cache_set {
+        return (opts.clone(), false);
+    }
+    let stripped = opts.dxcache_dir.is_some() || opts.dxcache_mb.is_some();
+    let mut effective = opts.clone();
+    effective.dxcache_dir = None;
+    effective.dxcache_mb = None;
+    (effective, stripped)
+}
+
+fn remove_refusal(cache_dir: Option<&OsStr>, force: bool) -> Option<String> {
+    let preset = cache_dir.filter(|v| !v.is_empty())?;
+    (!force).then(|| {
+        format!(
+            "LARP_CACHE_DIR is set ({}), so this run belongs to a preset cache; removing the profile \"{PROFILE}\" \
+             would change the driver settings every run of this executable uses. Pass --force to remove it anyway",
+            preset.to_string_lossy()
+        )
+    })
+}
+
 pub fn install(opts: &InstallOptions, exes: &[String]) -> Result<()> {
     validate_install_options(opts)?;
+    let preset_set = std::env::var_os("LARP_CACHE_DIR").is_some_and(|v| !v.is_empty());
+    let (effective, stripped) = strip_dxcache_for_preset(opts, preset_set);
+    if stripped {
+        println!("NVIDIA DXCache: left as it is (LARP_CACHE_DIR is set)");
+    }
+    if effective.heap_mb.is_none() && effective.dxcache_dir.is_none() && effective.dxcache_mb.is_none() {
+        return Ok(());
+    }
     let mut drs = Drs::open()?;
     let own = own_path().ok();
-    install_with(&mut drs, opts, exes, own.as_deref())
+    install_with(&mut drs, &effective, exes, own.as_deref())
 }
 
 pub fn remove() -> Result<()> {
+    remove_with_force(false)
+}
+
+pub fn remove_with_force(force: bool) -> Result<()> {
+    if let Some(refusal) = remove_refusal(std::env::var_os("LARP_CACHE_DIR").as_deref(), force) {
+        bail!(refusal);
+    }
     let drs = Drs::open()?;
     match drs.find_profile(PROFILE)? {
         Some(handle) => {
@@ -1199,5 +1341,56 @@ mod tests {
             format_exe_command(std::path::Path::new(r"C:\My Games\ButterCreme\larp.exe")),
             r#"& "C:\My Games\ButterCreme\larp.exe""#
         );
+    }
+
+    #[test]
+    fn preset_cache_strips_dxcache_edits_and_guards_remove() {
+        let opts = InstallOptions {
+            heap_mb: Some(2048),
+            dxcache_dir: Some(r"C:\Cache\nv".to_owned()),
+            dxcache_mb: Some(16384),
+            allow_existing_profile: false,
+        };
+        let (unchanged, stripped) = strip_dxcache_for_preset(&opts, false);
+        assert!(!stripped);
+        assert_eq!(unchanged, opts);
+
+        let (kept, stripped) = strip_dxcache_for_preset(&opts, true);
+        assert!(stripped);
+        assert_eq!(kept.heap_mb, Some(2048));
+        assert_eq!(kept.dxcache_dir, None);
+        assert_eq!(kept.dxcache_mb, None);
+
+        assert!(remove_refusal(None, false).is_none());
+        assert!(remove_refusal(Some(OsStr::new("")), false).is_none());
+        assert!(remove_refusal(Some(OsStr::new(r"D:\bench\cache")), true).is_none());
+        let msg = remove_refusal(Some(OsStr::new(r"D:\bench\cache")), false).unwrap();
+        assert!(msg.contains("LARP_CACHE_DIR"));
+        assert!(msg.contains("--force"));
+    }
+
+    #[test]
+    fn ambiguous_bare_name_falls_back_to_full_path_and_base_heap() {
+        let found = find_application_or_full("larp.exe", Some(r"C:\Games\larp.exe"), |key| {
+            if key == r"C:\Games\larp.exe" {
+                Ok(Some(MatchedApp { profile: 7u32, name: key.to_owned() }))
+            } else {
+                Ok(None)
+            }
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(found.profile, 7);
+
+        let slash = find_application_or_full("larp.exe", Some(r"C:\Games\larp.exe"), |key| {
+            if key == "C:/Games/larp.exe" {
+                Ok(Some(MatchedApp { profile: 9u32, name: key.to_owned() }))
+            } else {
+                Ok(None)
+            }
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(slash.profile, 9);
     }
 }

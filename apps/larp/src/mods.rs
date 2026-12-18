@@ -20,6 +20,7 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const DISABLED_DIR: &str = "disabled";
@@ -27,12 +28,105 @@ const ORDER_FILE: &str = "load-order.txt";
 const OFF_MARKER: &str = "all-off.txt";
 /// Plugin hosts that load the `.asi` files beside them themselves.
 const ASI_HOSTS: &[&str] = &["vicehook.dll"];
+const NVIDIA_VENDOR_ID: u32 = 0x10DE;
 
 static MFG_LOADED: AtomicBool = AtomicBool::new(false);
+static DLSS_UNLOCKED_LOADED: AtomicBool = AtomicBool::new(false);
+static WINMM_PROXY: OnceLock<PathBuf> = OnceLock::new();
 
 #[allow(dead_code)]
 pub fn mfg_loaded() -> bool {
-    MFG_LOADED.load(Ordering::Relaxed)
+    MFG_LOADED.load(Ordering::Acquire)
+}
+
+#[allow(dead_code)]
+pub fn dlss_unlocked_loaded() -> bool {
+    DLSS_UNLOCKED_LOADED.load(Ordering::Acquire)
+}
+
+/// Identifies a `DLSS Unlocked` mod by filename stem (`51-larp-battlemage 5953452`).
+fn is_dlss_unlocked_path(path: &Path) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let norm: String = stem
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    norm.contains("dlssunlocked")
+}
+
+/// Returns whether a DXGI adapter is NVIDIA Blackwell (RTX 50), excluding
+/// Ada/workstation `RTX 5000` / `RTX 5000 Ada` / `Quadro RTX 5000`
+/// (`51-larp-battlemage 5953452`, `12-funk-larp 4b04d63`).
+fn is_blackwell_adapter(vendor_id: u32, device_id: u32, description: &str) -> bool {
+    if vendor_id != NVIDIA_VENDOR_ID {
+        return false;
+    }
+    match device_id {
+        0x2B80..=0x2DFF | 0x2F00..=0x2F7F => return true,
+        0x1E00..=0x25FF | 0x2680..=0x28FF => return false,
+        _ => {}
+    }
+    let upper = description.to_ascii_uppercase();
+    if upper.contains("BLACKWELL") {
+        return true;
+    }
+    let has_ada = upper.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "ADA");
+    upper.contains("RTX 50") && !upper.contains("QUADRO") && !upper.contains("RTX 5000") && !has_ada
+}
+
+#[cfg(windows)]
+fn is_primary_gpu_blackwell() -> bool {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
+
+    // SAFETY: `CreateDXGIFactory1` is a standard COM factory entrypoint with no preconditions.
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+        return false;
+    };
+    let wanted = std::env::var("LARP_ADAPTER")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    let wanted_index = wanted.as_deref().and_then(|s| s.parse::<u32>().ok());
+    let wanted_sub = wanted
+        .as_deref()
+        .filter(|s| s.parse::<u32>().is_err())
+        .map(str::to_ascii_lowercase);
+    let mut best: Option<(u64, bool)> = None;
+    for index in 0..32u32 {
+        // SAFETY: `factory` is a valid `IDXGIFactory1`.
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
+            break;
+        };
+        // SAFETY: `adapter` is a valid `IDXGIAdapter1`.
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            continue;
+        };
+        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+            continue;
+        }
+        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..end]);
+        let blackwell = is_blackwell_adapter(desc.VendorId, desc.DeviceId, &name);
+        if wanted_index == Some(index) {
+            return blackwell;
+        }
+        if wanted_sub.as_deref().is_some_and(|sub| name.to_ascii_lowercase().contains(sub)) {
+            return blackwell;
+        }
+        let vram = desc.DedicatedVideoMemory as u64;
+        if best.is_none_or(|(best_vram, _)| vram > best_vram) {
+            best = Some((vram, blackwell));
+        }
+    }
+    best.is_some_and(|(_, blackwell)| blackwell)
+}
+
+#[cfg(not(windows))]
+fn is_primary_gpu_blackwell() -> bool {
+    false
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -165,6 +259,11 @@ fn apply_order(order: &[String], files: &mut [PathBuf]) {
     });
 }
 
+fn is_appledouble(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"._"))
+}
+
 fn mod_files(folder: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(folder) else {
         return Vec::new();
@@ -172,7 +271,7 @@ fn mod_files(folder: &Path) -> Vec<PathBuf> {
     entries
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| path.is_file() && is_mod_ext(path))
+        .filter(|path| !is_appledouble(path) && path.is_file() && is_mod_ext(path))
         .collect()
 }
 
@@ -249,8 +348,75 @@ fn load_folders(
     }
 }
 
+fn load_dlss_unlocked_from(
+    dirs: &[PathBuf],
+    flag: &AtomicBool,
+    mut load: impl FnMut(&Path) -> Result<(), u32>,
+    mut event: impl FnMut(ModEvent),
+) -> (HashSet<String>, usize, usize) {
+    if dirs.iter().any(|dir| is_all_off(dir)) {
+        return (HashSet::new(), 0, 0);
+    }
+    let lower = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase());
+    let mut attempted = HashSet::new();
+    let mut seen_hosts = HashSet::new();
+    let (mut loaded, mut failed) = (0usize, 0usize);
+    for dir in dirs {
+        let mut files = mod_files(dir);
+        apply_order(&read_order(dir), &mut files);
+        let has_host = files
+            .iter()
+            .any(|p| lower(p).is_some_and(|n| ASI_HOSTS.contains(&n.as_str()) && !seen_hosts.contains(&n)));
+        for path in &files {
+            if let Some(name) = lower(path)
+                && ASI_HOSTS.contains(&name.as_str())
+            {
+                seen_hosts.insert(name);
+            }
+        }
+        for path in files {
+            if !is_dlss_unlocked_path(&path) || (has_host && has_ext(&path, "asi")) {
+                continue;
+            }
+            let Some(name) = lower(&path) else {
+                continue;
+            };
+            if !attempted.insert(name) {
+                continue;
+            }
+            if let Err(reason) = check_safe_mod_path(&path) {
+                event(ModEvent::SkippedUnsafe(path, reason));
+                continue;
+            }
+            match load(&path) {
+                Ok(()) => {
+                    flag.store(true, Ordering::Release);
+                    loaded += 1;
+                    event(ModEvent::Loaded(path));
+                }
+                Err(code) => {
+                    failed += 1;
+                    event(ModEvent::Failed(path, code));
+                }
+            }
+        }
+    }
+    (attempted, loaded, failed)
+}
+
+#[cfg(test)]
 fn load_from(
     dirs: &[PathBuf],
+    load: impl FnMut(&Path) -> Result<(), u32>,
+    event: impl FnMut(ModEvent),
+) {
+    load_from_skipping(dirs, &HashSet::new(), (0, 0), load, event);
+}
+
+fn load_from_skipping(
+    dirs: &[PathBuf],
+    skip: &HashSet<String>,
+    (pre_loaded, pre_failed): (usize, usize),
     load: impl FnMut(&Path) -> Result<(), u32>,
     mut event: impl FnMut(ModEvent),
 ) {
@@ -260,9 +426,19 @@ fn load_from(
     }
     let folders = dirs
         .iter()
-        .map(|dir| (read_order(dir), mod_files(dir)))
+        .map(|dir| {
+            let mut files = mod_files(dir);
+            if !skip.is_empty() {
+                files.retain(|p| {
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                        .is_none_or(|n| !skip.contains(&n))
+                });
+            }
+            (read_order(dir), files)
+        })
         .collect();
-    let (mut loaded, mut failed, mut left, mut disabled) = (0, 0, 0, 0);
+    let (mut loaded, mut failed, mut left, mut disabled) = (pre_loaded, pre_failed, 0, 0);
     load_folders(folders, load, |e| {
         match e {
             ModEvent::Loaded(_) => loaded += 1,
@@ -340,21 +516,73 @@ fn find_mfg_dll() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MfgRefusal {
+    DlssUnlocked,
+    Blackwell,
+}
+
+fn external_mfg_refusal(dlss_unlocked: bool, blackwell: bool) -> Option<MfgRefusal> {
+    if dlss_unlocked {
+        Some(MfgRefusal::DlssUnlocked)
+    } else if blackwell {
+        Some(MfgRefusal::Blackwell)
+    } else {
+        None
+    }
+}
+
 /// Loads MFG Unlocker before D3D12 / Streamline initialization when requested.
 pub fn load_mfg() {
-    let Some(dll) = find_mfg_dll() else {
+    let dll = find_mfg_dll();
+    let proxy = WINMM_PROXY.get();
+    if dll.is_none() && proxy.is_none() {
         if std::env::var("LARP_MFG_UNLOCKER").is_ok_and(|v| v.trim() == "1") {
             tracing::warn!(
                 "LARP_MFG_UNLOCKER=1 set, but winmm.dll was not found in mfg\\, %LOCALAPPDATA%\\larp\\mfg\\, or %LOCALAPPDATA%\\darner\\mfg\\"
             );
         }
         return;
+    }
+    let blackwell = is_primary_gpu_blackwell();
+    if blackwell
+        && let Some(proxy_path) = proxy
+    {
+        tracing::warn!(
+            path = %proxy_path.display(),
+            "MFG Unlocker: a winmm.dll proxy is loaded beside larp.exe on an RTX 50 (Blackwell) GPU, \
+             which already has native MFG; remove it if device removal occurs"
+        );
+    }
+    let Some(dll) = dll else {
+        return;
     };
+    match external_mfg_refusal(dlss_unlocked_loaded(), blackwell) {
+        Some(MfgRefusal::DlssUnlocked) => {
+            tracing::warn!(
+                path = %dll.display(),
+                "MFG Unlocker (external) not loaded: DLSS Unlocked is already active (avoids 0xC0000005 crash in nvngx_dlss.dll)"
+            );
+            eprintln!(
+                "MFG Unlocker (external) skipped: DLSS Unlocked is already active (loading both crashes nvngx_dlss.dll)."
+            );
+            return;
+        }
+        Some(MfgRefusal::Blackwell) => {
+            tracing::warn!(
+                path = %dll.display(),
+                "MFG Unlocker (external) not loaded: Blackwell (RTX 50) already has native MFG; built-in unlocker remains available"
+            );
+            eprintln!("MFG Unlocker (external) skipped: RTX 50 GPUs already have native multi frame generation.");
+            return;
+        }
+        None => {}
+    }
     match load_library(&dll) {
         Ok(()) => {
-            MFG_LOADED.store(true, Ordering::Relaxed);
-            tracing::info!(path = %dll.display(), "MFG Unlocker loaded (Backspace opens its menu)");
-            eprintln!("MFG Unlocker loaded ({}). Backspace opens its menu.", dll.display());
+            MFG_LOADED.store(true, Ordering::Release);
+            tracing::info!(path = %dll.display(), "MFG Unlocker loaded (F7 opens its menu)");
+            eprintln!("MFG Unlocker loaded ({}). F7 opens its menu.", dll.display());
         }
         Err(code) => {
             tracing::warn!(path = %dll.display(), error = code, "MFG Unlocker failed to load");
@@ -366,6 +594,9 @@ pub fn load_mfg() {
 fn report(event: ModEvent) {
     match event {
         ModEvent::Loaded(dll) => {
+            if is_dlss_unlocked_path(&dll) {
+                DLSS_UNLOCKED_LOADED.store(true, Ordering::Release);
+            }
             let name = file_stem(&dll);
             tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
             eprintln!("Mod {name} loaded ({}).", dll.display());
@@ -409,12 +640,13 @@ fn report(event: ModEvent) {
 
 /// Loads `.dll` and `.asi` mods (honouring `load-order.txt`, `disabled\`, and `all-off.txt`),
 /// unless `LARP_NO_MODS=1`.
+#[allow(dead_code)]
 pub fn load_mods() {
     if std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1") {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
         return;
     }
-    load_from(&mod_dirs(), load_library, report);
+    load_from_skipping(&mod_dirs(), &HashSet::new(), (0, 0), load_library, report);
 }
 
 /// Returns whether `VISE_STATUS_TOGGLE_VK` should be defaulted to `"0"` so
@@ -468,14 +700,26 @@ fn ensure_vise_status_default() {
     }
 }
 
-/// Loads `winmm.dll` (a proxy beside `larp.exe`, else Windows' own), MFG
-/// Unlocker and `mods\`, in that order.
+/// Loads `winmm.dll` (a proxy beside `larp.exe`, else Windows' own), any
+/// `DLSS Unlocked` mod (so `load_mfg` can refuse conflicting external
+/// `MFGUnlocker`), MFG Unlocker, and the remaining `mods\`, in that order.
 pub fn load_all(host: crate::host_name::Guard) {
     #[cfg(windows)]
     ensure_vise_status_default();
     load_winmm(host.shown_as());
+    let mods_disabled = std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1");
+    let dirs = if mods_disabled { Vec::new() } else { mod_dirs() };
+    let (preloaded, pre_loaded, pre_failed) = if mods_disabled {
+        (HashSet::new(), 0, 0)
+    } else {
+        load_dlss_unlocked_from(&dirs, &DLSS_UNLOCKED_LOADED, load_library, report)
+    };
     load_mfg();
-    load_mods();
+    if mods_disabled {
+        tracing::info!("mods: off (LARP_NO_MODS=1)");
+    } else {
+        load_from_skipping(&dirs, &preloaded, (pre_loaded, pre_failed), load_library, report);
+    }
     drop(host);
 }
 
@@ -515,6 +759,9 @@ fn load_winmm(host_name: Option<&str>) {
     let n = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) };
     let system = String::from_utf16_lossy(&system[..n as usize]).to_ascii_lowercase();
     let is_system = path.to_ascii_lowercase().starts_with(&system);
+    if !is_system {
+        let _ = WINMM_PROXY.set(PathBuf::from(&path));
+    }
     let kind = if is_system { "Windows' own" } else { "proxy beside larp" };
     let when = if already { "already loaded at startup" } else { "loaded now" };
     let host = host_name.map_or("real name".to_owned(), |n| format!("shown as {n}"));
@@ -693,5 +940,85 @@ mod tests {
 
         temp.write("bin/vise_core.dll", "");
         assert!(has_vise_payload(&[mods], Some(&exe)));
+    }
+
+    #[test]
+    fn skips_macos_appledouble_sidecars() {
+        let temp = Temp::new("appledouble");
+        let real = temp.write("mods/real.dll", "");
+        temp.write("mods/._real.dll", "");
+        temp.write("mods/._ghost.asi", "");
+        let off = temp.write("mods/disabled/off.dll", "");
+        temp.write("mods/disabled/._off.dll", "");
+        assert_eq!(
+            from(&[&temp.0.join("mods")], &[]),
+            vec![
+                ModEvent::Loaded(real),
+                ModEvent::Disabled(off),
+                ModEvent::Summary { loaded: 1, failed: 0, disabled: 1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn blackwell_detection_excludes_rtx_5000_ada_and_workstation() {
+        use super::{MfgRefusal, NVIDIA_VENDOR_ID, external_mfg_refusal, is_blackwell_adapter};
+        assert!(!is_blackwell_adapter(0x1002, 0x2B85, "AMD Radeon"));
+        assert!(is_blackwell_adapter(NVIDIA_VENDOR_ID, 0x2B85, "NVIDIA GeForce RTX 5090"));
+        assert!(!is_blackwell_adapter(NVIDIA_VENDOR_ID, 0x2684, "NVIDIA GeForce RTX 4090"));
+        assert!(!is_blackwell_adapter(NVIDIA_VENDOR_ID, 0x26B2, "NVIDIA RTX 5000 Ada Generation"));
+        assert!(!is_blackwell_adapter(NVIDIA_VENDOR_ID, 0, "NVIDIA RTX 5000 Ada Generation"));
+        assert!(!is_blackwell_adapter(NVIDIA_VENDOR_ID, 0, "NVIDIA RTX 5000"));
+        assert!(!is_blackwell_adapter(NVIDIA_VENDOR_ID, 0, "Quadro RTX 5000"));
+        assert!(is_blackwell_adapter(NVIDIA_VENDOR_ID, 0, "NVIDIA GeForce RTX 5070"));
+        assert!(is_blackwell_adapter(NVIDIA_VENDOR_ID, 0, "NVIDIA RTX PRO 5000 Blackwell"));
+
+        assert_eq!(external_mfg_refusal(false, false), None);
+        assert_eq!(external_mfg_refusal(false, true), Some(MfgRefusal::Blackwell));
+        assert_eq!(external_mfg_refusal(true, false), Some(MfgRefusal::DlssUnlocked));
+        assert_eq!(external_mfg_refusal(true, true), Some(MfgRefusal::DlssUnlocked));
+    }
+
+    #[test]
+    fn dlss_unlocked_preload_sets_flag_only_on_success_and_skips_duplicates() {
+        use super::{AtomicBool, Ordering, is_dlss_unlocked_path, load_dlss_unlocked_from, load_from_skipping};
+        assert!(is_dlss_unlocked_path(Path::new(r"C:\mods\DLSSUnlocked.dll")));
+        assert!(is_dlss_unlocked_path(Path::new(r"C:\mods\dlss-unlocked.asi")));
+        assert!(!is_dlss_unlocked_path(Path::new(r"C:\mods\ViceHook.dll")));
+
+        let temp = Temp::new("dlssu");
+        let mods = temp.0.join("mods");
+        temp.write("mods/ViceHook.dll", "");
+        temp.write("mods/DLSSUnlocked.asi", "");
+        temp.write("mods/dlss_unlocked.dll", "");
+        temp.write("mods/other.dll", "");
+
+        let fail_flag = AtomicBool::new(false);
+        let (attempted, loaded, failed) = load_dlss_unlocked_from(&[mods.clone()], &fail_flag, |_| Err(126), |_| {});
+        assert!(!fail_flag.load(Ordering::Acquire));
+        assert_eq!((loaded, failed), (0, 1));
+        assert!(attempted.contains("dlss_unlocked.dll"));
+        assert!(!attempted.contains("dlssunlocked.asi"));
+
+        let ok_flag = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        let (attempted, loaded, failed) = load_dlss_unlocked_from(
+            &[mods.clone()],
+            &ok_flag,
+            |p| {
+                seen.push(p.file_name().unwrap().to_string_lossy().into_owned());
+                Ok(())
+            },
+            |_| {},
+        );
+        assert!(ok_flag.load(Ordering::Acquire));
+        assert_eq!((loaded, failed), (1, 0));
+        assert_eq!(seen, vec!["dlss_unlocked.dll"]);
+
+        let mut events = Vec::new();
+        load_from_skipping(&[mods], &attempted, (loaded, failed), |_| Ok(()), |e| events.push(e));
+        assert!(!events.iter().any(|e| matches!(e, ModEvent::Loaded(p) if p.ends_with("dlss_unlocked.dll"))));
+        assert!(events.iter().any(|e| matches!(e, ModEvent::LeftToHost { asi, .. } if asi.ends_with("DLSSUnlocked.asi"))));
+        assert_eq!(events.last(), Some(&ModEvent::Summary { loaded: 3, failed: 0, disabled: 0 }));
     }
 }

@@ -34,14 +34,15 @@
 //! no memory of the title's behind these addresses to fall back on.
 //! In diagnostics builds the water's samplers and the query step judge the
 //! buffers they read (`larp_gpu::copyback` `check`); in a release build
-//! no reader is detoured.
+//! only the optional photo layout correction hooks CPU readers.
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
 #[cfg(feature = "diagnostics")]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
-use larp_game::hooks::{CopyBack, Function};
+use larp_game::hooks::{CallSite, CopyBack, Function};
 use larp_hle::copyback::buffers::{self, Case};
 
 /// The table of the build and where the image is.
@@ -55,8 +56,16 @@ struct At {
 
 /// Retail 1.0.2.1 BLAKE3 prefix & verified set A globals (`37-legend f097f56`).
 const RETAIL_1_0_2_1_PREFIX: &str = "b99f876b74d4a77f";
+/// Full retail 1.0.2.1 BLAKE3 gating the phone-photo linear layout pitch fix (`01-vodka 0baee1c`).
+const RETAIL_1_0_2_1_BLAKE3: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 const RETAIL_WATER_SIZE: usize = 0x76B_41D8;
 const RETAIL_WATER_POINTERS: [usize; 2] = [0x76B_4260, 0x76B_4300];
+const RETAIL_LINEAR_LAYOUT_INIT: usize = 0x1F7_A220;
+const RETAIL_LINEAR_LAYOUT_INITS: [CallSite; 3] = [
+    CallSite { rva: 0x249_ABBA, bytes: [0xE8, 0x61, 0xF6, 0xAD, 0xFF] },
+    CallSite { rva: 0x249_C28C, bytes: [0xE8, 0x8F, 0xDF, 0xAD, 0xFF] },
+    CallSite { rva: 0x249_C75B, bytes: [0xE8, 0xC0, 0xDA, 0xAD, 0xFF] },
+];
 
 static AT: OnceLock<At> = OnceLock::new();
 
@@ -423,6 +432,8 @@ extern "system" fn free_copy_dest(item: u64) -> u64 {
     unsafe {
         let destination = get::<u64>(item + 0x50);
         if destination != 0 {
+            // Remove metadata before freeing so address reuse cannot observe stale pitch/rows.
+            forget_item_layout(destination as usize);
             if !buffers::item_free(destination as usize) {
                 t.call1(t.c.calls.free, destination);
             }
@@ -430,6 +441,132 @@ extern "system" fn free_copy_dest(item: u64) -> u64 {
         }
     }
     0
+}
+
+/// Active gate for the three phone-photo/thumbnail `LinearLayout` readers
+/// (`01-vodka 0baee1c`); enabled only when all three call sites match and patch.
+static PHOTO_LAYOUTS: AtomicBool = AtomicBool::new(false);
+
+/// Local `(row_pitch, rows)` metadata for live layer-owned readback blocks,
+/// used until `larp_gpu::copyback::buffers::item_pitch_and_rows` is exposed.
+static ITEM_LAYOUTS: LazyLock<Mutex<HashMap<usize, (u32, u32)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn compute_item_layout(pitch: u32, rows_bytes: u64, depth: u64) -> Option<(u32, u32)> {
+    if pitch == 0 || !pitch.is_multiple_of(256) || rows_bytes == 0 || depth == 0 {
+        return None;
+    }
+    let slice_bytes = u64::from(pitch).checked_mul(depth)?;
+    if !rows_bytes.is_multiple_of(slice_bytes) {
+        return None;
+    }
+    let rows = u32::try_from(rows_bytes / slice_bytes).ok()?;
+    (rows > 0).then_some((pitch, rows))
+}
+
+fn record_item_layout(block: usize, pitch: u32, rows_bytes: u64, depth: u64) {
+    if block == 0 {
+        return;
+    }
+    let mut map = ITEM_LAYOUTS.lock().unwrap_or_else(|e| e.into_inner());
+    match compute_item_layout(pitch, rows_bytes, depth) {
+        Some(meta) => {
+            map.insert(block, meta);
+        }
+        None => {
+            map.remove(&block);
+        }
+    }
+}
+
+fn forget_item_layout(block: usize) {
+    if block == 0 {
+        return;
+    }
+    ITEM_LAYOUTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&block);
+}
+
+fn item_pitch_and_rows(block: usize) -> Option<(u32, u32)> {
+    if block == 0 {
+        return None;
+    }
+    ITEM_LAYOUTS.lock().unwrap_or_else(|e| e.into_inner()).get(&block).copied()
+}
+
+fn linear_layout_pitches(orig_pitch: u32, orig_rows: u32, block_pitch: u32, block_rows: u32) -> Option<(u32, u32)> {
+    if block_pitch > orig_pitch && block_rows == orig_rows && block_rows > 0 {
+        Some((block_pitch, block_pitch.checked_mul(block_rows)?))
+    } else {
+        None
+    }
+}
+
+fn install_photo_layouts<E: std::fmt::Display>(
+    sites: &[CallSite; 3],
+    matches: impl Fn(&CallSite) -> bool,
+    mut install: impl FnMut(&CallSite) -> Result<(), E>,
+    enabled: &AtomicBool,
+) {
+    if let Some(site) = sites.iter().find(|site| !matches(site)) {
+        tracing::warn!(rva = format_args!("{:#x}", site.rva), "copies back: photo layout call mismatch; skipping pitch fix");
+        return;
+    }
+    for site in sites {
+        if let Err(error) = install(site) {
+            tracing::warn!(rva = format_args!("{:#x}", site.rva), %error, "copies back: photo layout hook failed; pitch fix inactive");
+            return;
+        }
+    }
+    enabled.store(true, Ordering::Release);
+    tracing::debug!("hook: phone photo linear layout pitch fix installed (3/3 sites)");
+}
+
+extern "system" fn linear_layout_init(layout: u64, desc: u64) -> u64 {
+    let t = at();
+    // SAFETY: the three verified sites invoke this two-argument initializer on
+    // the reader's stack layout and the live readback item's descriptor (`item + 8`).
+    unsafe {
+        let original: extern "system" fn(u64, u64) -> u64 = std::mem::transmute(t.f(RETAIL_LINEAR_LAYOUT_INIT));
+        init_photo_layout(layout, desc, |a, b| original(a, b), &PHOTO_LAYOUTS, item_pitch_and_rows)
+    }
+}
+
+/// # Safety
+/// `original` accepts `(layout, desc)`, and the caller owns the live readback
+/// item through its last pixel read.
+unsafe fn init_photo_layout(
+    layout: u64,
+    desc: u64,
+    original: impl FnOnce(u64, u64) -> u64,
+    enabled: &AtomicBool,
+    lookup: impl FnOnce(usize) -> Option<(u32, u32)>,
+) -> u64 {
+    let result = original(layout, desc);
+    let (layout, desc) = (layout as usize, desc as usize);
+    if !enabled.load(Ordering::Acquire)
+        || layout == 0
+        || desc <= 8
+        || layout.checked_add(0x23).is_none()
+        || desc.checked_add(0x4F).is_none()
+    {
+        return result;
+    }
+    // SAFETY: `desc = item + 8`; verify `item + 0x18` still equals `item + 0x50`
+    // (cleared in `free_copy_dest`) so stale/reused descriptors are ignored.
+    unsafe {
+        let block = get::<usize>(desc + 0x10);
+        if block == 0 || block != get::<usize>(desc + 0x48) {
+            return result;
+        }
+        if let Some((pitch, rows)) = lookup(block)
+            && let Some((row, slice)) = linear_layout_pitches(get(layout + 0x18), get(layout + 0x20), pitch, rows)
+        {
+            for offset in [0x08, 0x18] {
+                put(layout + offset, row);
+                put(layout + offset + 4, slice);
+            }
+        }
+    }
+    result
 }
 
 /// Whether an item of a card-written texture was said.
@@ -479,11 +616,13 @@ pub(crate) unsafe fn item_block(item: usize, resource: usize, layout: usize) -> 
         let level = get::<u32>(item + 0x40);
         let slice = get::<u32>(item + 0x44);
         let rows = u64::from(get::<u32>(item + 0x24));
+        let depth = if get::<u8>(item + 0xE) == 3 { u64::from(get::<u16>(item + 0xC)).max(1) } else { 1 };
         let want = layout_size.max(rows) as u32;
         let block = match buffers::item_block(resource, level, slice, pitch, want) {
             Ok(block) => block as u64,
             Err(why) => stop("no block for a readback item of a texture the card writes", why),
         };
+        record_item_layout(block as usize, pitch, rows, depth);
         put::<u64>(item + 0x50, block);
         put::<u64>(item + 0x18, block);
         put::<u32>(item + 0x24, layout_size as u32);
@@ -655,5 +794,120 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
             }
         }
     }
+    if blake3_hex.eq_ignore_ascii_case(RETAIL_1_0_2_1_BLAKE3) {
+        install_photo_layouts(
+            &RETAIL_LINEAR_LAYOUT_INITS,
+            // SAFETY: full retail 1.0.2.1 BLAKE3 matched; each RVA names a 5-byte call in `.text`.
+            |site| unsafe { get::<[u8; 5]>(base + site.rva) == site.bytes },
+            // SAFETY: all three call sites matched; no title thread runs yet.
+            |site| unsafe {
+                larp_loader::call_site(base + site.rva, &site.bytes, linear_layout_init as *const () as usize)
+            },
+            &PHOTO_LAYOUTS,
+        );
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retail_photo_layout_calls_decode_to_initializer() {
+        for site in RETAIL_LINEAR_LAYOUT_INITS {
+            assert_eq!(site.bytes[0], 0xE8);
+            let rel = i32::from_le_bytes(site.bytes[1..5].try_into().unwrap());
+            assert_eq!((site.rva as i64 + 5 + rel as i64) as usize, RETAIL_LINEAR_LAYOUT_INIT);
+        }
+    }
+
+    #[test]
+    fn photo_hooks_require_all_three_sites() {
+        let sites = [0, 1, 2].map(|rva| CallSite { rva, bytes: [0; 5] });
+        for fail in 0..3 {
+            let enabled = AtomicBool::new(false);
+            install_photo_layouts::<&str>(&sites, |s| s.rva != fail, |_| unreachable!(), &enabled);
+            assert!(!enabled.load(Ordering::Relaxed));
+        }
+        for fail in 0..=3 {
+            let enabled = AtomicBool::new(false);
+            let mut tried = Vec::new();
+            install_photo_layouts(
+                &sites,
+                |_| true,
+                |s| {
+                    assert!(!enabled.load(Ordering::Relaxed));
+                    tried.push(s.rva);
+                    if s.rva == fail { Err("fail") } else { Ok(()) }
+                },
+                &enabled,
+            );
+            assert_eq!(tried, &([0, 1, 2])[..(fail + 1).min(3)]);
+            assert_eq!(enabled.load(Ordering::Acquire), fail == 3);
+        }
+    }
+
+    #[test]
+    fn linear_layout_and_item_metadata_helpers() {
+        assert_eq!(linear_layout_pitches(3456, 536, 3584, 536), Some((3584, 1_921_024)));
+        assert_eq!(linear_layout_pitches(3840, 536, 3840, 536), None);
+        assert_eq!(linear_layout_pitches(3456, 536, 3584, 134), None);
+        assert_eq!(linear_layout_pitches(1, 2, 1 << 31, 2), None);
+        assert_eq!(compute_item_layout(3584, 3584 * 536, 1), Some((3584, 536)));
+        assert_eq!(compute_item_layout(3584, 3584 * 536 * 2, 2), Some((3584, 536)));
+        assert_eq!(compute_item_layout(3500, 3500 * 536, 1), None);
+        assert_eq!(compute_item_layout(3584, 3584 * 536 + 1, 1), None);
+
+        record_item_layout(0xDEAD_BEE0, 3584, 3584 * 536, 1);
+        assert_eq!(item_pitch_and_rows(0xDEAD_BEE0), Some((3584, 536)));
+        forget_item_layout(0xDEAD_BEE0);
+        assert_eq!(item_pitch_and_rows(0xDEAD_BEE0), None);
+    }
+
+    #[test]
+    fn photo_readers_update_only_pitch_pairs_when_enabled_and_live() {
+        for (enabled, destination, metadata, adjust) in [
+            (false, 17, Some((3584, 536)), false),
+            (true, 0, Some((3584, 536)), false),
+            (true, 19, Some((3584, 536)), false),
+            (true, 17, None, false),
+            (true, 17, Some((3456, 536)), false),
+            (true, 17, Some((3584, 536)), true),
+        ] {
+            let mut item = [0usize; 11];
+            item[3] = 17;
+            item[10] = destination;
+            let desc = item.as_ptr() as u64 + 8;
+            let mut fields = [0xA5A5_A5A5u32; 12];
+            let layout = fields.as_mut_ptr() as u64;
+            let mut expected = fields;
+            expected[6] = 3456;
+            expected[8] = 536;
+            // SAFETY: live item and layout cover every accessed offset.
+            let out = unsafe {
+                init_photo_layout(
+                    layout,
+                    desc,
+                    |a, _| {
+                        put(a as usize + 0x18, 3456u32);
+                        put(a as usize + 0x20, 536u32);
+                        42
+                    },
+                    &AtomicBool::new(enabled),
+                    |_| metadata,
+                )
+            };
+            if adjust {
+                expected[2..4].copy_from_slice(&[3584, 1_921_024]);
+                expected[6..8].copy_from_slice(&[3584, 1_921_024]);
+            }
+            assert_eq!(out, 42);
+            assert_eq!(fields, expected);
+        }
+        for (a, b) in [(0, 16), (16, 0), (16, 8), (u64::MAX, 16), (16, u64::MAX)] {
+            // SAFETY: closure does not dereference pointers; guard returns before deref.
+            assert_eq!(unsafe { init_photo_layout(a, b, |x, y| x ^ y, &AtomicBool::new(true), |_| unreachable!()) }, a ^ b);
+        }
+    }
 }
