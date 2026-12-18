@@ -391,9 +391,10 @@ pub fn run(
     crate::poolfix::install(&hash, image.base());
     crate::poolfull::install(&hash, image.base());
     crate::vehfree::install(&hash, image.base(), image.info().size_of_image as usize);
-    // Opt-in water disturber generation ordering (LARP_WATER_DISTURBER_ORDER=1, 49-sousa-larp PR #31).
+    // Opt-in water disturber generation ordering and intra-pass count-tear guard
+    // (`LARP_WATER_DISTURBER_ORDER=1|probe`; `49-sousa-larp dfd9733`, `02-larpcity ccc1262b`).
     // SAFETY: mapped title image; no title thread runs yet.
-    unsafe { crate::water_order::install(&hash, image.base())? };
+    unsafe { crate::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
     // Install RAGE 9 CPU micro-arch optimizations (LARP_PSO_CACHE, LARP_CAS_TO_LOCK_ADD,
     // LARP_DIV4_PATCH, LARP_FAST_TANF, LARP_FAST_SCAN_4DA9EC0) on byte-verified retail build.
     if larp_game::hooks::hooks(&hash).and_then(|h| h.subrender).is_some() {
