@@ -284,6 +284,7 @@ mod gpu {
             slot_views: l.slot_views,
             user_data_reg: l.user_data_reg,
             packed_t252: l.packed_t252,
+            direct_constants: l.direct_constants,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
@@ -442,6 +443,35 @@ mod gpu {
             for k in 1..16 {
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + k * step };
                 device.CreateUnorderedAccessView(&target, None, Some(&uav), at);
+            }
+            let mut _indirection = None;
+            if super::super::shader::indirection_table_enabled() {
+                let ind_slot = super::super::shader::indirection_view_slot() as usize;
+                if ind_slot < 16 {
+                    let b = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                    let mut q = std::ptr::null_mut();
+                    b.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
+                    for idx in 0..64u32 {
+                        q.cast::<u32>().add(idx as usize).write(idx);
+                    }
+                    b.Unmap(0, None);
+                    let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: DXGI_FORMAT_R32_TYPELESS,
+                        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_SRV {
+                                FirstElement: 0,
+                                NumElements: 64,
+                                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                                ..Default::default()
+                            },
+                        },
+                    };
+                    let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + ind_slot * step };
+                    device.CreateShaderResourceView(&b, Some(&srv), at);
+                    _indirection = Some(b);
+                }
             }
             let strides = buffer(device, 1 << 16, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
             let mut p = std::ptr::null_mut();
@@ -831,5 +861,227 @@ mod gpu {
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             v.validate(&mut dxil).expect("Wave 5 VS viewIdState DXIL validation failed");
         }
+    }
+
+    /// Proves `v_cvt_pkrtz_f16_f32` (`VOP2` op `0x2f`) produces bit-exact IEEE-754 half
+    /// RTZ bits on BOTH the real host GPU and WARP when `LARP_HOST_FLOAT` bit 32 is ON
+    /// (`legacyF32ToF16`) AND when bit 32 is OFF (`use_w6` integer-widened RTZ), specifically
+    /// ensuring `>= 65520.0` rounds to `0x7BFF` (`65504.0`) and `-65520.0` to `0xFBFF`
+    /// (`-65504.0`) rather than overflowing to `±Inf` (`0x7C00`/`0xFC00`).
+    #[test]
+    fn f16_rtz_pack_bit_exact_with_host_float_bit32_on_and_off() {
+        struct Restore(Option<u32>, Option<bool>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                lower::set_test_host_float_bits(self.0);
+                lower::TEST_NATIVE_16BIT.set(self.1);
+            }
+        }
+        // VOP2 `v_cvt_pkrtz_f16_f32 v0, v1, v2`: packs RTZ(v1) into low16 and RTZ(v2) into hi16.
+        let pkrtz: u32 = (0x2f << 25) | (0 << 17) | (2 << 9) | u32::from(vgpr(1));
+        let cases: &[(u32, u32)] = &[
+            (65520.0f32.to_bits(), (-65520.0f32).to_bits()),
+            (65536.0f32.to_bits(), (-65536.0f32).to_bits()),
+            (f32::MAX.to_bits(), (-f32::MAX).to_bits()),
+            (65504.0f32.to_bits(), (-65504.0f32).to_bits()),
+            (0x477F_EFFF, 0xC77F_EFFF), // ±65519.996
+            (0.0f32.to_bits(), (-0.0f32).to_bits()),
+            (0x0000_0001, 0x8000_0001), // ±f32 min denormal -> ±0.0
+            (0x3300_0000, 0x3300_0001), // 2^-25 (0x0000), 2^-25 + eps (0x0000)
+            (0x337F_FFFF, 0x3380_0000), // 2^-24 - eps (0x0000), 2^-24 (0x0001)
+            (0xB300_0001, 0xB380_0000), // -(2^-25 + eps) (0x8000), -2^-24 (0x8001)
+            (0x387F_E000, 0xB87F_E000), // ±1023.5 * 2^-24 (0x03FF, 0x83FF)
+            (0x387F_FFFF, 0x3880_0000), // 2^-14 - eps (0x03FF), 2^-14 (0x0400)
+            (f32::INFINITY.to_bits(), f32::NEG_INFINITY.to_bits()),
+            (0x7FC0_0000, 0x7FC0_0000), // canonical qNaN -> 0x7E00
+        ];
+        let inputs: Vec<[u32; 4]> = cases.iter().map(|&(a, b)| [a, b, 0, 0]).collect();
+
+        for (label, hf_bits) in [("bit32_on", 0b1111_1111u32), ("bit32_off_w6", 0b0000_0111u32)] {
+            let _restore = Restore(
+                lower::set_test_host_float_bits(Some(hf_bits)),
+                lower::TEST_NATIVE_16BIT.replace(Some(true)),
+            );
+            let shader = build_valu_cs(&[pkrtz]);
+            run_cases(&shader, &inputs, |backend, [a, b, ..], got| {
+                let want_lo = lower::half_bits(a, true);
+                let want_hi = lower::half_bits(b, true);
+                let got_lo = got & 0xFFFF;
+                let got_hi = got >> 16;
+                let is_nan = |bits: u32| (bits & 0x7FFF_FFFF) > 0x7F80_0000;
+                if is_nan(a) {
+                    assert!(
+                        (got_lo & 0x7FFF) > 0x7C00,
+                        "{label}/{backend}: lo NaN {a:#010x} -> {got_lo:#06x} (expected NaN)"
+                    );
+                } else {
+                    assert_eq!(
+                        got_lo, want_lo,
+                        "{label}/{backend}: lo f32 {a:#010x} -> {got_lo:#06x}, want {want_lo:#06x}"
+                    );
+                }
+                if is_nan(b) {
+                    assert!(
+                        (got_hi & 0x7FFF) > 0x7C00,
+                        "{label}/{backend}: hi NaN {b:#010x} -> {got_hi:#06x} (expected NaN)"
+                    );
+                } else {
+                    assert_eq!(
+                        got_hi, want_hi,
+                        "{label}/{backend}: hi f32 {b:#010x} -> {got_hi:#06x}, want {want_hi:#06x}"
+                    );
+                }
+            });
+        }
+    }
+
+    /// Proves 64-bit integer compares (`v_cmp_*_u64` / `v_cmp_*_i64`) lower via 32-bit
+    /// dword pairs (`hi_cmp || (hi == hi2 && lo_u_cmp)`), dropping `flags::INT64` (`SFI0`
+    /// `0x8000`) and matching Rust `u64`/`i64` semantics bit-for-bit on GPU + WARP
+    /// (`alexdeliu/rdna2-conformance b14208d`, `W11D++-1`).
+    #[test]
+    fn int64_ordered_compares_use_32bit_pairs_and_drop_int64_flag() {
+        const fn vop3(op: u16, dst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+            [
+                0x35 << 26 | (op as u32 & 0x3FF) << 16 | dst as u32,
+                (src2 as u32 & 0x1FF) << 18 | (src1 as u32 & 0x1FF) << 9 | (src0 as u32 & 0x1FF),
+            ]
+        }
+        let sfi0_flags = |dxil: &[u8]| -> u64 {
+            let c = crate::dxbc::Container::parse(dxil).expect("parse DXBC");
+            let sfi0 = c.part(crate::dxbc::FourCC(*b"SFI0")).expect("SFI0");
+            u64::from_le_bytes(sfi0.data[..8].try_into().unwrap())
+        };
+        let pairs: &[(u64, u64)] = &[
+            (0, 0),
+            (0, 1),
+            (1, 0),
+            (0x0000_0001_0000_0000, 0x0000_0000_FFFF_FFFF),
+            (0x0000_0000_FFFF_FFFF, 0x0000_0001_0000_0000),
+            (0x0000_0001_7FFF_FFFF, 0x0000_0001_8000_0000),
+            (0x0000_0001_8000_0000, 0x0000_0001_7FFF_FFFF),
+            (0xFFFF_FFFF_7FFF_FFFF, 0xFFFF_FFFF_8000_0000), // negative i64 crossing lo sign bit
+            (0xFFFF_FFFF_8000_0000, 0xFFFF_FFFF_7FFF_FFFF),
+            ((-2i64) as u64, (-1i64) as u64),
+            ((-1i64) as u64, (-2i64) as u64),
+            ((-1i64) as u64, 0),
+            (0, (-1i64) as u64),
+            (i64::MIN as u64, i64::MAX as u64),
+            (i64::MAX as u64, i64::MIN as u64),
+            (u64::MAX, u64::MAX),
+            (u64::MAX, 0),
+            (0, u64::MAX),
+        ];
+        let inputs: Vec<[u32; 4]> = pairs
+            .iter()
+            .map(|&(a, b)| [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32])
+            .collect();
+
+        let ops: &[(&str, u16, fn(u64, u64) -> bool)] = &[
+            ("lt_i64", 0x0a1, |a, b| (a as i64) < (b as i64)),
+            ("eq_i64", 0x0a2, |a, b| (a as i64) == (b as i64)),
+            ("le_i64", 0x0a3, |a, b| (a as i64) <= (b as i64)),
+            ("gt_i64", 0x0a4, |a, b| (a as i64) > (b as i64)),
+            ("ne_i64", 0x0a5, |a, b| (a as i64) != (b as i64)),
+            ("ge_i64", 0x0a6, |a, b| (a as i64) >= (b as i64)),
+            ("lt_u64", 0x0e1, |a, b| a < b),
+            ("eq_u64", 0x0e2, |a, b| a == b),
+            ("le_u64", 0x0e3, |a, b| a <= b),
+            ("gt_u64", 0x0e4, |a, b| a > b),
+            ("ne_u64", 0x0e5, |a, b| a != b),
+            ("ge_u64", 0x0e6, |a, b| a >= b),
+        ];
+
+        for &(label, op, expect) in ops {
+            let mut body = Vec::new();
+            // v_cmp_<op> vcc_lo (106), v[1:2], v[3:4]
+            body.extend_from_slice(&vop3(op, 106, vgpr(1), vgpr(3), 0));
+            // v_cndmask_b32 v0, 0 (128), 1 (129), vcc_lo (106)
+            body.extend_from_slice(&vop3(0x101, 0, 128, 129, 106));
+            let shader = build_valu_cs(&body);
+            assert_eq!(
+                sfi0_flags(&shader.dxil) & 0x8000,
+                0,
+                "{label}: SFI0 must NOT declare INT64 (0x8000)"
+            );
+            if let Some(ir) = super::super::dxc_opt::disassemble_dxil(&shader.dxil) {
+                let body_start = ir.find("define void @main()").expect("main body");
+                let body_end = ir[body_start..].find("\n}").expect("main end") + body_start;
+                let main_body = &ir[body_start..body_end];
+                assert!(
+                    !main_body.contains("i64"),
+                    "{label}: @main must not contain i64 ops:\n{main_body}"
+                );
+            }
+            run_cases(&shader, &inputs, |backend, [a_lo, a_hi, b_lo, b_hi], got| {
+                let a = u64::from(a_lo) | (u64::from(a_hi) << 32);
+                let b = u64::from(b_lo) | (u64::from(b_hi) << 32);
+                let want = u32::from(expect(a, b));
+                assert_eq!(
+                    got, want,
+                    "{label}/{backend}: a={a:#018x} b={b:#018x} got={got} want={want}"
+                );
+            });
+        }
+    }
+
+    /// Proves `v_msad_u8` lowers via native DXIL `Msad` (`dx.op.tertiary.i32` op 50,
+    /// `SFI0 |= 0x40`), validates with `dxil.dll`, and matches RDNA2 `v_msad_u8` semantics
+    /// bit-for-bit on both real GPU and WARP (`47-clancy-larp 39f68f1`, `W12D-9d`).
+    #[test]
+    fn v_msad_u8_native_dxil_validates_and_matches_isa_on_gpu_and_warp() {
+        const fn vop3(op: u16, dst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+            [
+                0x35 << 26 | (op as u32 & 0x3FF) << 16 | dst as u32,
+                (src2 as u32 & 0x1FF) << 18 | (src1 as u32 & 0x1FF) << 9 | (src0 as u32 & 0x1FF),
+            ]
+        }
+        // RDNA2 reference: `src1` (`b`) masks bytes (0 byte -> skipped).
+        let model_msad = |a: u32, b: u32, d: u32| -> u32 {
+            let mut sum = d;
+            for i in 0..4u32 {
+                let ab = (a >> (8 * i)) & 0xFF;
+                let bb = (b >> (8 * i)) & 0xFF;
+                if bb != 0 {
+                    sum = sum.wrapping_add(ab.abs_diff(bb));
+                }
+            }
+            sum
+        };
+        // v_msad_u8 v0, v1, v2, v3 (VOP3 0x171)
+        let body = vop3(0x171, 0, vgpr(1), vgpr(2), vgpr(3));
+        let shader = build_valu_cs(&body);
+        let c = crate::dxbc::Container::parse(&shader.dxil).expect("parse DXBC");
+        let sfi0 = u64::from_le_bytes(
+            c.part(crate::dxbc::FourCC(*b"SFI0")).expect("SFI0").data[..8]
+                .try_into()
+                .unwrap(),
+        );
+        assert_ne!(
+            sfi0 & 0x40,
+            0,
+            "v_msad_u8 must declare SHADER_EXTENSIONS_11_1 (SFI0 0x40)"
+        );
+        if let Some(ir) = super::super::dxc_opt::disassemble_dxil(&shader.dxil) {
+            assert!(
+                ir.contains("@dx.op.tertiary.i32(i32 50,"),
+                "v_msad_u8 must emit native DXIL Msad (op 50):\n{ir}"
+            );
+        }
+        let cases: &[[u32; 4]] = &[
+            [0x1020_3040, 0x0000_0000, 0x0000_0000, 0], // all reference bytes 0 -> 0
+            [0x1020_3040, 0x0000_0000, 0x0000_002A, 0], // all reference bytes 0 -> accum
+            [0x0000_0000, 0x0102_0304, 0x0000_0000, 0], // src0=0, ref!=0 -> 1+2+3+4=10
+            [0xFF00_8010, 0x00FF_7F10, 0x0000_0005, 0], // byte3 masked, byte2 diff=255, byte1 diff=1, byte0 diff=0 + 5
+            [0x0102_0304, 0x0403_0201, 0x0000_0100, 0], // symmetric differences + accum
+            [0xFFFF_FFFF, 0x0101_0101, 0xFFFF_FF00, 0], // wrapping u32 accum overflow
+        ];
+        run_cases(&shader, cases, |backend, [a, b, d, _], got| {
+            let want = model_msad(a, b, d);
+            assert_eq!(
+                got, want,
+                "v_msad_u8/{backend}: a={a:#010x} b={b:#010x} d={d:#010x} got={got:#x} want={want:#x}"
+            );
+        });
     }
 }

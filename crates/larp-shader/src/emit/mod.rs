@@ -99,6 +99,9 @@
 mod alike;
 pub mod amd;
 mod bitcode;
+/// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
+#[cfg(test)]
+mod buffer_tests;
 /// The wave-wide retry of SCC joined behind a per-lane skip, by thread-group size.
 #[cfg(test)]
 mod widen_tests;
@@ -114,7 +117,7 @@ mod f16native;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod fp16_probe;
 pub mod hdr_join;
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 pub mod hpairs;
 mod interphigh;
@@ -147,6 +150,7 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+pub use amd::separate_texture_size_handles;
 pub use bitcode::opt::scene_opt_enabled;
 pub use by_hash::{
     glass_rays, glass_rays_refused, reflection_program, reflection_quality,
@@ -482,9 +486,9 @@ pub fn selective_skips_enabled() -> bool {
 /// Default `all` (every program with a dominating natural exit, unlocking dynamic mesh counts
 /// and cutting VGPR pressure across compute/graphics loops); `lights` restricts to the 32
 /// `Gather_Classified_*` shaders; `0` / `off` disables.
-pub fn loop_fold() -> bool {
+fn loop_fold_asked() -> u8 {
     static ASKED: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    let asked = *ASKED.get_or_init(|| {
+    *ASKED.get_or_init(|| {
         let val = std::env::var("LARP_LOOP_FOLD")
             .ok()
             .or_else(|| std::env::var("JAXE_LOOP_FOLD").ok());
@@ -494,12 +498,25 @@ pub fn loop_fold() -> bool {
             Some("all") | Some("1") | None => 2,
             _ => 2,
         }
-    });
-    match asked {
+    })
+}
+
+/// Which programs fold jump-closed loop limits to a dominating natural exit (`lower::fold_limits`).
+/// Default (`all` / `1` / unset): fold all programs; `lights`: fold light gathers + non-pixel
+/// barrier programs ([`loop_fold_barriers`]); `0` / `off`: disable.
+pub fn loop_fold() -> bool {
+    match loop_fold_asked() {
         0 => false,
         2 => true,
         _ => FOLDED_PROGRAMS.binary_search(&by_hash::current_hash()).is_ok(),
     }
+}
+
+/// When `LARP_LOOP_FOLD=lights` restricts folding to light gathers, still fold loops in
+/// non-pixel group programs with an `s_barrier` (`04-jaxe 0401b6b`, `W12D-7a`) so a lane
+/// stopped by the iteration limit still reaches the group barrier instead of hanging.
+pub fn loop_fold_barriers() -> bool {
+    loop_fold_asked() == 1
 }
 
 /// `LARP_BUFFER_BOUND_CLAMP`: whether `Shader::op` injects `UMin(offset, 0x7fff_ffc0 / 0x07ff_ffff)`
@@ -1842,11 +1859,12 @@ fn kills_go_on_read() -> &'static (NoLiveQuads, Vec<String>) {
 /// Pixel programs known to cause `0x887A0006` device removals or tinted-glass
 /// rendering faults on AMD Windows drivers (`amdxc64.dll`) unless killed lanes exit
 /// immediately (`without_live_quads`). Must remain sorted for `binary_search`.
-const AMD_UNSAFE_KILLS_GO_ON: [u64; 6] = [
+const AMD_UNSAFE_KILLS_GO_ON: [u64; 7] = [
     0x35df_f737_5942_8365,
     0x43fc_2af1_f709_20f1,
     0x59b1_ba49_4f18_c894,
     0xb375_6505_5f2f_7d3b,
+    0xb8ca_32a6_899b_87fb, // PS_OctaSLODFireReZ (`04-jaxe 60bcd99`, `W12D-1`)
     0xc10e_7d95_d826_6d2a,
     0xc5d4_ff74_b695_d1f2, // tinted glass (`01-vodka` `b487da3`, #1928 / RDNA #87, W11D-7e)
 ];
@@ -1868,8 +1886,25 @@ fn kills_go_on_takes(asked: &NoLiveQuads, host: bool, hash: u64) -> bool {
 }
 
 fn kills_go_on_key_of(asked: &NoLiveQuads, host: bool, rdna2: bool) -> Option<String> {
-    if !host || (rdna2 && matches!(asked, NoLiveQuads::ByHost)) {
+    if !host {
         return None;
+    }
+    if matches!(asked, NoLiveQuads::ByHost) {
+        if rdna2 {
+            return None;
+        }
+        // Keep `ByHost` cache-distinct from explicit `LARP_KILLS_GO_ON=all` and embed the
+        // exclusion list so adding/removing an unsafe hash automatically invalidates AMD
+        // entries (`04-jaxe 60bcd99`, `W12D-1`).
+        let mut key = String::from("all-except:");
+        for (i, hash) in AMD_UNSAFE_KILLS_GO_ON.iter().enumerate() {
+            if i != 0 {
+                key.push(',');
+            }
+            use std::fmt::Write;
+            let _ = write!(key, "{hash:016x}");
+        }
+        return Some(key);
     }
     asked.key(true)
 }
@@ -3720,10 +3755,148 @@ mod live_quads_host_tests {
         let amd_kgo = kills_go_on_host_for(AMD, false);
         assert!(kills_go_on_takes_on(&NoLiveQuads::ByHost, amd_kgo, false, SAMPLE_HASH));
         assert!(!kills_go_on_takes_on(&NoLiveQuads::ByHost, amd_kgo, true, SAMPLE_HASH));
-        assert_eq!(kills_go_on_key_of(&NoLiveQuads::ByHost, amd_kgo, false).as_deref(), Some("all"));
+        assert!(!kills_go_on_takes_on(
+            &NoLiveQuads::ByHost,
+            amd_kgo,
+            false,
+            0xb8ca_32a6_899b_87fb,
+        ));
+        assert!(kills_go_on_takes_on(
+            &NoLiveQuads::All,
+            amd_kgo,
+            false,
+            0xb8ca_32a6_899b_87fb,
+        ));
+        assert!(AMD_UNSAFE_KILLS_GO_ON.windows(2).all(|w| w[0] < w[1]));
+        let by_host_key = kills_go_on_key_of(&NoLiveQuads::ByHost, amd_kgo, false).unwrap();
+        let all_key = kills_go_on_key_of(&NoLiveQuads::All, amd_kgo, false).unwrap();
+        assert_ne!(by_host_key, all_key, "ByHost key must not alias explicit all");
+        assert_eq!(all_key, "all");
+        for hash in AMD_UNSAFE_KILLS_GO_ON {
+            assert!(
+                by_host_key.contains(&format!("{hash:016x}")),
+                "ByHost key must embed {hash:016x}: {by_host_key}"
+            );
+        }
+        assert_eq!(kills_go_on_key_of(&NoLiveQuads::ByHost, amd_kgo, true), None);
 
         assert!(NoLiveQuads::ByHost.said(INTEL, false).contains("Intel cards under Windows"));
         assert!(NoLiveQuads::ByHost.said(AMD, false).contains("AMD cards under Windows"));
         assert!(NoLiveQuads::ByHost.said(INTEL, true).contains("an Intel card under Wine"));
+    }
+}
+
+#[cfg(test)]
+mod cache_key_completeness_tests {
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+
+    fn collect_rs_files(base: &Path, dir: &Path, out: &mut BTreeSet<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect_rs_files(base, &path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.insert(
+                    path.strip_prefix(base)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
+            }
+        }
+    }
+
+    fn core_source_paths(crate_root: &Path) -> BTreeSet<String> {
+        let lib = std::fs::read_to_string(crate_root.join("src/lib.rs")).unwrap();
+        let start = lib.find("pub fn sources()").unwrap();
+        let body = &lib[start..];
+        let end = body.find("\n}").unwrap();
+        body[..end]
+            .split("include_str!(\"")
+            .skip(1)
+            .map(|rest| rest[..rest.find('"').unwrap()].to_owned())
+            .collect()
+    }
+
+    /// Verifies that every `.rs` source file under `crates/larp-shader/src/` that
+    /// participates in shader translation is covered by the cache fingerprint/hash list
+    /// (`crate::sources()` -> `crate::SOURCES`, `crate::SCOPED_DIGESTS`, `emit::amd::source()`,
+    /// or per-program hash tables under `emit/by_hash/` and `emit/sites/`), so future
+    /// translator edits can never silently produce stale shader caches (`04-jaxe 0401b6b`,
+    /// `W12E-3a`).
+    #[test]
+    fn every_translator_file_is_keyed() {
+        /// Modules compiled strictly under `#[cfg(test)]` (zero production translation code).
+        const TEST_ONLY: &[&str] = &[
+            "emit/buffer_tests.rs",
+            "emit/widen_tests.rs",
+            "ir/tests.rs",
+        ];
+        /// AMD-only policy file hashed into the cache key exclusively on AMD hosts via
+        /// `emit::amd::source()`.
+        const AMD_ONLY: &str = "emit/amd.rs";
+
+        let crate_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let src_dir = crate_root.join("src");
+        let mut on_disk = BTreeSet::new();
+        collect_rs_files(&src_dir, &src_dir, &mut on_disk);
+
+        let core = core_source_paths(&crate_root);
+        let scoped: BTreeSet<String> = crate::SCOPED_DIGESTS
+            .iter()
+            .map(|(path, _)| (*path).to_owned())
+            .collect();
+
+        assert_eq!(
+            core.len(),
+            crate::sources().len(),
+            "lib.rs::sources() duplicate or unparsed entry"
+        );
+        assert_eq!(
+            crate::SOURCE_FILES.parse::<usize>().unwrap(),
+            core.len(),
+            "LARP_SHADER_SOURCE_FILES must match lib.rs::sources()"
+        );
+        assert!(
+            !crate::emit::amd::source().is_empty(),
+            "emit::amd::source() must expose emit/amd.rs for AMD cache keys"
+        );
+
+        let overlap: Vec<&String> = core.intersection(&scoped).collect();
+        assert!(
+            overlap.is_empty(),
+            "files listed in both sources() and SCOPED_DIGESTS: {overlap:?}"
+        );
+        assert!(
+            !core.contains(AMD_ONLY) && !scoped.contains(AMD_ONLY),
+            "{AMD_ONLY} must stay isolated to emit::amd::source() (zero NVIDIA/Intel rebuilds)"
+        );
+
+        let stale_core: Vec<&String> = core.difference(&on_disk).collect();
+        assert!(stale_core.is_empty(), "sources() names missing files: {stale_core:?}");
+        let stale_scoped: Vec<&String> = scoped.difference(&on_disk).collect();
+        assert!(
+            stale_scoped.is_empty(),
+            "SCOPED_DIGESTS names missing files: {stale_scoped:?}"
+        );
+
+        let is_hash_table =
+            |f: &str| f.starts_with("emit/by_hash/") || f.starts_with("emit/sites/");
+        let missing: Vec<&String> = on_disk
+            .iter()
+            .filter(|f| {
+                let s = f.as_str();
+                !core.contains(s)
+                    && !scoped.contains(s)
+                    && s != AMD_ONLY
+                    && !is_hash_table(s)
+                    && !TEST_ONLY.contains(&s)
+            })
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "translator source files missing from cache key (add to lib.rs::sources() or build.rs::SCOPED_SOURCES): {missing:?}"
+        );
     }
 }

@@ -72,7 +72,8 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
     // Validator 1.6 writes one name per element in element order, repeats
     // included, except that system values share theirs (it keys names by
     // the semantic's string, which is one static string per system value);
-    // the rows sorted by register (unallocated last).
+    // the validator breaks register ties by serialized semantic offset,
+    // independent of the channel mask (`63-sixseven fb10fca` / `LarpCity faf162a6`, `W11D++-2`).
     let mut offsets: Vec<u32> = Vec::new();
     let mut next = 8 + 32 * elements.len() as u32;
     let mut names = Vec::new();
@@ -90,9 +91,7 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
         }
     }
     let mut order: Vec<usize> = (0..elements.len()).collect();
-    // `37-legend b70d16f` (`W8D-5`): stable sort by `row` only so packed columns on
-    // the same row keep their declaration order (eliminates 78 DXIL validator errors!).
-    order.sort_by_key(|&i| elements[i].row.unwrap_or(u32::MAX));
+    order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), offsets[i]));
     for i in order {
         let (e, offset) = (&elements[i], offsets[i]);
         let used = e.usage << e.col;
@@ -529,6 +528,92 @@ mod tests {
             o.copy_from_slice(&s.to_le_bytes());
         }
         out
+    }
+
+    #[test]
+    fn packed_rows_keep_semantic_offset_tiebreak_and_channel_masks() {
+        let fields = [(Some(2), 2), (None, 0), (Some(2), 1), (Some(1), 0)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (row, col))| SigElement {
+                name: "TEXCOORD".repeat(10),
+                index: i as u32,
+                kind: 0,
+                comp: 9,
+                interp: 2,
+                row,
+                col,
+                cols: 1,
+                usage: 1,
+                half: false,
+            })
+            .collect::<Vec<_>>();
+        for input in [true, false] {
+            let data = signature(&fields, input);
+            let rows = data[8..].chunks_exact(32).take(fields.len());
+            for (row, index) in rows.zip([3usize, 0, 2, 1]) {
+                let word = |at| u32::from_le_bytes(row[at..at + 4].try_into().unwrap());
+                assert_eq!(word(8), index as u32);
+                assert_eq!(
+                    word(4) as usize,
+                    8 + fields.len() * 32 + index * (fields[index].name.len() + 1)
+                );
+                let mask = 1 << fields[index].col;
+                assert_eq!(row[24], mask);
+                assert_eq!(row[25], if input { mask } else { mask ^ 15 });
+            }
+        }
+
+        // Tie-break on the same row when an element shares an earlier system-value name offset:
+        // element 2 (`SV_ClipDistance`, index 1, shares offset of element 0) must sort ahead of
+        // element 1 (`TEXCOORD`, larger name offset) on row 1.
+        let tied = vec![
+            SigElement {
+                name: "SV_ClipDistance".into(),
+                index: 0,
+                kind: 6,
+                comp: 9,
+                interp: 2,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0xF,
+                half: false,
+            },
+            SigElement {
+                name: "TEXCOORD".into(),
+                index: 0,
+                kind: 0,
+                comp: 9,
+                interp: 2,
+                row: Some(1),
+                col: 0,
+                cols: 2,
+                usage: 0x3,
+                half: false,
+            },
+            SigElement {
+                name: "SV_ClipDistance".into(),
+                index: 1,
+                kind: 6,
+                comp: 9,
+                interp: 2,
+                row: Some(1),
+                col: 2,
+                cols: 2,
+                usage: 0x3,
+                half: false,
+            },
+        ];
+        let data = signature(&tied, false);
+        let rows: Vec<_> = data[8..].chunks_exact(32).take(3).collect();
+        let off = |r: &[u8]| u32::from_le_bytes(r[4..8].try_into().unwrap());
+        let idx = |r: &[u8]| u32::from_le_bytes(r[8..12].try_into().unwrap());
+        assert_eq!(idx(rows[0]), 0);
+        assert_eq!(idx(rows[1]), 1, "shared SV_ClipDistance offset must sort ahead of TEXCOORD");
+        assert_eq!(off(rows[1]), off(rows[0]));
+        assert_eq!(idx(rows[2]), 0);
+        assert!(off(rows[2]) > off(rows[1]));
     }
 
     #[test]
