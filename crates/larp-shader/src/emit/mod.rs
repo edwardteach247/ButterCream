@@ -2061,28 +2061,31 @@ pub fn emit(
     f16native::begin();
     let gone = by_hash::gone_all() || by_hash::stripped_gone(c);
     let loops_open = by_hash::loops_open(c);
-    let r = ir::with_gone(gone, || {
-        ir::with_loops_open(loops_open, || {
-            let met = (native.stage == HwStage::Cs)
-                .then(|| met_at_entry_barrier(native, p, st))
-                .flatten();
-            let (p, st, io, res) = match &met {
-                Some((p, st, io, res)) => (p, st, io, res),
-                None => (p, st, io, res),
-            };
-            match emit_forms(c, native, p, st, io, res) {
-                // A descriptor only measured: once more with eight-dword loads taken for 2D
-                // images ([`lower::with_measured_descriptors`]).
-                Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
-                    lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
+    let sound_legacy = by_hash::sound_legacy_muls(c);
+    let r = lower::with_sound_legacy_muls(sound_legacy, || {
+        ir::with_gone(gone, || {
+            ir::with_loops_open(loops_open, || {
+                let met = (native.stage == HwStage::Cs)
+                    .then(|| met_at_entry_barrier(native, p, st))
+                    .flatten();
+                let (p, st, io, res) = match &met {
+                    Some((p, st, io, res)) => (p, st, io, res),
+                    None => (p, st, io, res),
+                };
+                match emit_forms(c, native, p, st, io, res) {
+                    // A descriptor only measured: once more with eight-dword loads taken for 2D
+                    // images ([`lower::with_measured_descriptors`]).
+                    Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
+                        lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
+                    }
+                    // A lane mask no ballot gives: error-path-only retry synthesizing its dwords
+                    // from the scalar bitwise op that wrote it (`56-mothercore` `21a110b`, W11D-7g).
+                    Err(ShaderError::Unsupported { what, .. }) if what == lower::MASK_ELSEWHERE => {
+                        lower::with_mask_numbers(|| emit_forms(c, native, p, st, io, res))
+                    }
+                    r => r,
                 }
-                // A lane mask no ballot gives: error-path-only retry synthesizing its dwords
-                // from the scalar bitwise op that wrote it (`56-mothercore` `21a110b`, W11D-7g).
-                Err(ShaderError::Unsupported { what, .. }) if what == lower::MASK_ELSEWHERE => {
-                    lower::with_mask_numbers(|| emit_forms(c, native, p, st, io, res))
-                }
-                r => r,
-            }
+            })
         })
     });
     if f16native::f16_native() != f16native::F16Native::Off

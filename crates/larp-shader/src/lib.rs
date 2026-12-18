@@ -7,6 +7,7 @@
 //! console-only intrinsics, so the GFX10 code is translated in general.
 
 pub mod bvh;
+pub mod det;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
@@ -66,9 +67,9 @@ include!(concat!(env!("OUT_DIR"), "/scoped_digests.rs"));
 pub fn sources() -> &'static [&'static str] {
     &[
         include_str!("bvh.rs"),
+        include_str!("det.rs"),
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
-        include_str!("emit/alike.rs"),
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/bases.rs"),
         include_str!("emit/bitcode/d2.rs"),
@@ -99,7 +100,6 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt/signs.rs"),
         include_str!("emit/bitcode/opt/trial.rs"),
         include_str!("emit/bitcode/opt/widen.rs"),
-        include_str!("emit/bitcode/pairs.rs"),
         include_str!("emit/bitcode/pass.rs"),
         include_str!("emit/bitcode/verify.rs"),
         include_str!("emit/by_hash.rs"),
@@ -113,11 +113,9 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/host.rs"),
         include_str!("emit/hpairs.rs"),
         include_str!("emit/interphigh.rs"),
-        include_str!("emit/intersect.rs"),
         include_str!("emit/levers.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/lower/keep_old.rs"),
-        include_str!("emit/lower/perm.rs"),
         include_str!("emit/lower/reflections.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/mesh_bounds.rs"),
@@ -126,14 +124,11 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/meshexact.rs"),
         include_str!("emit/mod.rs"),
         include_str!("emit/origins.rs"),
-        include_str!("emit/own_bits.rs"),
         include_str!("emit/postfx.rs"),
         include_str!("emit/rect.rs"),
         include_str!("emit/replay.rs"),
-        include_str!("emit/rayquery.rs"),
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
-        include_str!("emit/sites.rs"),
         include_str!("emit/store_provenance.rs"),
         include_str!("emit/threading.rs"),
         include_str!("emit/tile_balance.rs"),

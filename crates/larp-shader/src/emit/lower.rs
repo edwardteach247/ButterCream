@@ -7952,6 +7952,24 @@ fn compute_wave32() -> bool {
     *ON.get_or_init(|| parse_switch_on("LARP_COMPUTE_WAVE32"))
 }
 
+thread_local! {
+    /// See [`with_sound_legacy_muls`].
+    static SOUND_LEGACY_MULS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with `LARP_HOST_FLOAT` bit 3 (`legacy_mul -> FMul`) suppressed for the current
+/// program so `0 * NaN/Inf = 0` remains guarded (`57-larp-more-better` `af6892c`, W11D+-4a).
+pub(super) fn with_sound_legacy_muls<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SOUND_LEGACY_MULS.set(self.0);
+        }
+    }
+    let _restore = Restore(SOUND_LEGACY_MULS.replace(on));
+    f()
+}
+
 /// Bit 3 (`legacy_mul -> FMul`) scoped strictly to `Cs` and `Ps`: `Ms`/`Vs` keep
 /// exact `0 * NaN/Inf = 0` for ped skinning / morph-target meshlets.
 #[inline]
@@ -7978,8 +7996,8 @@ pub(crate) fn host_float_bit4_flags(stage: HwStage) -> u64 {
     }
 }
 
-/// Bit 6 (`Cs`/`Ps` only): hardware `legacyF32ToF16` for RNE f32->f16, IEEE-mode
-/// `med3` bypass, 1-op `fract`, and 4-op `trig_turns`.
+/// Bit 6 (`Cs`/`Ps` only): IEEE-mode `med3` bypass, 1-op `fract`, and 4-op `trig_turns`
+/// (no longer overrides `exact=true` / RNE `f32->f16` narrowing; W11D+-4a).
 #[inline]
 pub(crate) fn host_float_bit6_active(stage: HwStage) -> bool {
     host_float_bits() & 64 != 0 && matches!(stage, HwStage::Cs | HwStage::Ps)
@@ -12372,10 +12390,7 @@ impl<'a> Lower<'a> {
     /// is live (default), or [`Self::f16_emulated`] (43 ops) when `LARP_F16_NATIVE=0`.
     fn f16_bits(&mut self, f: V, rtz: bool, kind: &str, exact: bool) -> V {
         let c = self.cur;
-        if self.fast_fp()
-            || (rtz && host_float_bits() & 32 != 0)
-            || (!rtz && host_float_bit6_active(self.x.native.stage))
-        {
+        if self.fast_fp() || (rtz && host_float_bits() & 32 != 0) {
             return self
                 .s
                 .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
@@ -13263,7 +13278,7 @@ impl<'a> Lower<'a> {
                 || self.s.m.finite_nonzero(b, 12)
                 || (self.s.m.bounded(a, 12).is_some() && self.s.m.bounded(b, 12).is_some()));
         let fast = provably_safe
-            || host_float_bit3_active(self.x.native.stage)
+            || (host_float_bit3_active(self.x.native.stage) && !SOUND_LEGACY_MULS.get())
             || (super::shader_opt() & super::FAST_MUL_LEGACY != 0
                 && !self.has_class_check
                 && !self.s.m.may_be_non_finite(a, 3)
