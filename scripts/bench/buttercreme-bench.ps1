@@ -312,6 +312,8 @@ if ($tourMode) {
     $envMap["LARP_BENCH_AUTO_EXIT"] = "1"
     $envMap["LARP_SKIP_INTRO"] = "1"
     $envMap["LARP_SKIP_BINK"] = "1"
+    $envMap["VIPER_OFF"] = "1"
+    $envMap["LARP_NO_MODS"] = "1"
 }
 foreach ($k in $ExtraEnv.Keys) {
     $envMap[$k] = [string]$ExtraEnv[$k]

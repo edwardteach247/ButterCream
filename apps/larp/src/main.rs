@@ -502,6 +502,10 @@ fn main() -> Result<()> {
             texture_api::install();
             let host = host_name::apply();
             advisor::check(own_exe.as_deref());
+            if zrox_load::requested() {
+                // SAFETY: single-threaded startup before any DLL/mod/title thread starts.
+                unsafe { std::env::set_var("VIPER_OFF", "1") };
+            }
             mods::load_all(host);
             if let Some(marker) = &marker {
                 marker.arm_for_run();
@@ -559,6 +563,10 @@ fn main() -> Result<()> {
                 // Before anything that can pull a mod in (see `host_name::apply`).
                 let host = host_name::apply();
                 advisor::check(own_exe.as_deref());
+                if zrox_load::requested() {
+                    // SAFETY: single-threaded startup before any DLL/mod/title thread starts.
+                    unsafe { std::env::set_var("VIPER_OFF", "1") };
+                }
                 mods::load_all(host);
             }
             if let Some(marker) = &marker {

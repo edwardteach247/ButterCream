@@ -318,6 +318,21 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "no mods are loaded; a mod can crash the title",
         },
         Override {
+            var: "VIPER_OFF",
+            value: "1".to_owned(),
+            why: "VIper mod loader off: a mod can crash the title",
+        },
+        Override {
+            var: "LARP_ZROX",
+            value: "0".to_owned(),
+            why: "Z-ROX trainer off in Safe Mode",
+        },
+        Override {
+            var: "LARP_ZROX_DLL",
+            value: String::new(),
+            why: "no Z-ROX trainer DLL in Safe Mode",
+        },
+        Override {
             var: "LARP_MFG_UNLOCKER",
             value: "0".to_owned(),
             why: "MFG Unlocker off: its loader is not asked",
@@ -513,6 +528,9 @@ mod tests {
     fn safe_turns_off_the_optional_pieces() {
         let plan = safe_plan();
         assert_eq!(value(&plan, "LARP_NO_MODS"), Some("1"));
+        assert_eq!(value(&plan, "VIPER_OFF"), Some("1"));
+        assert_eq!(value(&plan, "LARP_ZROX"), Some("0"));
+        assert_eq!(value(&plan, "LARP_ZROX_DLL"), Some(""));
         assert_eq!(value(&plan, "LARP_MFG_UNLOCKER"), Some("0"));
         assert_eq!(value(&plan, "LARP_MFG_UNLOCKER_DLL"), Some(""));
         assert_eq!(value(&plan, "LARP_FRAME_GENERATION"), Some("off"));
@@ -531,6 +549,9 @@ mod tests {
     fn strict_adds_no_upscaler_and_no_replacement_shaders() {
         let plan = plan(true, true, &cache(), Given::default());
         assert!(plan.strict);
+        assert_eq!(value(&plan, "VIPER_OFF"), Some("1"));
+        assert_eq!(value(&plan, "LARP_ZROX"), Some("0"));
+        assert_eq!(value(&plan, "LARP_ZROX_DLL"), Some(""));
         assert_eq!(value(&plan, "LARP_UPSCALER"), Some("off"));
         assert_eq!(value(&plan, "LARP_SHADER_REPLACE"), Some("0"));
         // Already safe's, not a duplicate.

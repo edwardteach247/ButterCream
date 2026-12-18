@@ -87,11 +87,28 @@ fn find_dll(env_override: Option<String>, candidates: &[PathBuf]) -> Result<Path
     bail!("could not locate required Z-ROX mod DLL (checked: {})", tried.join(", "))
 }
 
+fn mods_disabled_env() -> bool {
+    std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1")
+}
+
+fn trainer_allowed(no_mods: bool, has_zrox: bool, has_zrox_dll: bool) -> bool {
+    !no_mods && (has_zrox || has_zrox_dll)
+}
+
+fn requested_from(has_bench: bool, has_zrox: bool, has_zrox_dll: bool, no_mods: bool) -> bool {
+    has_bench || trainer_allowed(no_mods, has_zrox, has_zrox_dll)
+}
+
 /// Fast check whether any Z-ROX mod (`LARP_BENCH` or `LARP_ZROX`) was requested.
+/// `Mode::Bench` (`LARP_BENCH`) remains active even when `LARP_NO_MODS=1`, while
+/// `Mode::Trainer` (`LARP_ZROX` / `LARP_ZROX_DLL`) is disabled by `LARP_NO_MODS=1`.
 pub fn requested() -> bool {
-    non_empty_env("LARP_BENCH").is_some()
-        || non_empty_env("LARP_ZROX").is_some()
-        || non_empty_env("LARP_ZROX_DLL").is_some()
+    requested_from(
+        non_empty_env("LARP_BENCH").is_some(),
+        non_empty_env("LARP_ZROX").is_some(),
+        non_empty_env("LARP_ZROX_DLL").is_some(),
+        mods_disabled_env(),
+    )
 }
 
 pub fn detect_mode() -> Result<Mode> {
@@ -114,7 +131,13 @@ pub fn detect_mode() -> Result<Mode> {
         let auto_exit = non_empty_env("LARP_BENCH_AUTO_EXIT").is_some();
         return Ok(Mode::Bench { tour_path, dll_path, phases_out, auto_exit });
     }
-    if non_empty_env("LARP_ZROX").is_some() || non_empty_env("LARP_ZROX_DLL").is_some() {
+    let has_zrox = non_empty_env("LARP_ZROX").is_some();
+    let has_zrox_dll = non_empty_env("LARP_ZROX_DLL").is_some();
+    if has_zrox || has_zrox_dll {
+        if mods_disabled_env() {
+            tracing::info!("zrox_load: trainer disabled (LARP_NO_MODS=1)");
+            return Ok(Mode::Off);
+        }
         let dir = exe_dir();
         let dll_candidates = [
             dir.join("zrox").join("zrox_trainer.dll"),
@@ -365,11 +388,22 @@ pub fn install(
 
 #[cfg(test)]
 mod tests {
-    use super::SAFE_TRAINER_CONFIG;
+    use super::{SAFE_TRAINER_CONFIG, requested_from, trainer_allowed};
 
     #[test]
     fn safe_trainer_config_avoids_f11_profiler_collision() {
         assert!(SAFE_TRAINER_CONFIG.contains("spawn_prop = \"none\""));
         assert!(!SAFE_TRAINER_CONFIG.contains("\"F11\""));
+    }
+
+    #[test]
+    fn no_mods_disables_trainer_but_keeps_bench() {
+        assert!(!trainer_allowed(true, true, false));
+        assert!(!trainer_allowed(true, false, true));
+        assert!(trainer_allowed(false, true, false));
+        assert!(!requested_from(false, true, true, true));
+        assert!(requested_from(true, false, false, true));
+        assert!(requested_from(true, true, false, true));
+        assert!(requested_from(false, true, false, false));
     }
 }
