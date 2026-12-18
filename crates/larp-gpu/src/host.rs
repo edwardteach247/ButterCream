@@ -7465,38 +7465,138 @@ fn sanitize_direct_bracket_pair(
 ) -> (u32, Vec<([u32; 6], u32)>) {
     let mut sanitized = 0u32;
     let mut updates = Vec::new();
-    let mut keep_there = Vec::with_capacity(there.len());
-    for mut b in there.drain(..) {
-        match sanitize_direct_texture_barrier(&mut b, shape, false) {
-            Some((changed, _)) => {
-                if changed {
-                    sanitized += 1;
-                }
-                keep_there.push(b);
+    there.retain_mut(|b| match sanitize_direct_texture_barrier(b, shape, false) {
+        Some((changed, _)) => {
+            if changed {
+                sanitized += 1;
             }
-            None => sanitized += 1,
+            true
         }
-    }
-    *there = keep_there;
-
-    let mut keep_from = Vec::with_capacity(from.len());
-    for mut b in from.drain(..) {
-        match sanitize_direct_texture_barrier(&mut b, shape, rewrite_undef_after) {
-            Some((changed, upd)) => {
-                if changed {
-                    sanitized += 1;
-                }
-                if let Some(u) = upd {
-                    updates.push(u);
-                }
-                keep_from.push(b);
+        None => {
+            sanitized += 1;
+            false
+        }
+    });
+    from.retain_mut(|b| match sanitize_direct_texture_barrier(b, shape, rewrite_undef_after) {
+        Some((changed, upd)) => {
+            if changed {
+                sanitized += 1;
             }
-            None => sanitized += 1,
+            if let Some(u) = upd {
+                updates.push(u);
+            }
+            true
         }
-    }
-    *from = keep_from;
+        None => {
+            sanitized += 1;
+            false
+        }
+    });
 
     (sanitized, updates)
+}
+
+/// Tracks active destination byte intervals `[start, end)` per buffer resource
+/// inside a `CopyBufferRegion` batch (`owned_readback` / `small_send`). Disjoint
+/// writes to the same buffer share a single wave with zero mid-loop barriers;
+/// an overlapping write returns `true` so the caller emits one narrow
+/// `SYNC_COPY / ACCESS_COPY_DEST -> SYNC_COPY / ACCESS_COPY_DEST` barrier and
+/// starts a fresh wave for that buffer.
+#[derive(Default)]
+struct OwnedCopyWaves {
+    ranges: FastMap<usize, Vec<(u64, u64)>>,
+}
+
+impl OwnedCopyWaves {
+    fn note(&mut self, dst_raw: usize, start: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let end = start.saturating_add(len);
+        let entry = self.ranges.entry(dst_raw).or_default();
+        if entry.iter().any(|&(a, b)| start < b && a < end) {
+            entry.clear();
+            entry.push((start, end));
+            true
+        } else {
+            entry.push((start, end));
+            false
+        }
+    }
+}
+
+/// Returns `true` if any two distinct entries in `resources` share the same
+/// underlying `ID3D12Resource` pointer or overlap in a `poolheap` heap span,
+/// requiring per-upload barrier ordering instead of batching all `to_copy` and
+/// `back` transitions together.
+fn object_send_has_resource_aliasing(resources: &[(usize, Option<(usize, u64, u64)>)]) -> bool {
+    for i in 0..resources.len() {
+        let (raw_i, span_i) = resources[i];
+        for &(raw_j, span_j) in &resources[i + 1..] {
+            if raw_i == raw_j {
+                return true;
+            }
+            if let (Some((h_i, s_i, e_i)), Some((h_j, s_j, e_j))) = (span_i, span_j)
+                && h_i == h_j
+                && s_i < e_j
+                && s_j < e_i
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+unsafe fn record_buffer_copy_waw7(list7: &ID3D12GraphicsCommandList7, resource: &ID3D12Resource) {
+    let barrier = D3D12_BUFFER_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COPY,
+        SyncAfter: D3D12_BARRIER_SYNC_COPY,
+        AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+        AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST,
+        pResource: unsafe { std::mem::transmute_copy(resource) },
+        Offset: 0,
+        Size: u64::MAX,
+    };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &barrier },
+    };
+    unsafe { list7.Barrier(&[group]) };
+}
+
+#[inline]
+unsafe fn record_texture_subresource_copy_waw7(
+    list7: &ID3D12GraphicsCommandList7,
+    resource: &ID3D12Resource,
+    subresource: u32,
+) {
+    let barrier = D3D12_TEXTURE_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COPY,
+        SyncAfter: D3D12_BARRIER_SYNC_COPY,
+        AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+        AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST,
+        LayoutBefore: D3D12_BARRIER_LAYOUT_COPY_DEST,
+        LayoutAfter: D3D12_BARRIER_LAYOUT_COPY_DEST,
+        pResource: unsafe { std::mem::transmute_copy(resource) },
+        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+            IndexOrFirstMipLevel: subresource,
+            NumMipLevels: 0,
+            FirstArraySlice: 0,
+            NumArraySlices: 0,
+            FirstPlane: 0,
+            NumPlanes: 0,
+        },
+        Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+    };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_TEXTURE,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &barrier },
+    };
+    unsafe { list7.Barrier(&[group]) };
 }
 
 #[inline]
@@ -17306,9 +17406,10 @@ impl Host {
         });
         let mut owned_copies = 0u32;
         let mut owned_skipped = 0u32;
-        let mut record_owned = |list: &ID3D12GraphicsCommandList| unsafe {
+        let mut record_owned = |cmd: &SmallCmd| unsafe {
+            let list = &cmd.list;
             crate::barriers::card_copy_buffers_before_on_cmd(list, owned.iter().map(|send| &send.copy.buffer));
-            let mut seen_copies = FastSet::default();
+            let mut copy_waves = OwnedCopyWaves::default();
             let mut seen_dsts = FastSet::default();
             let mut widths: FastMap<usize, u64> = FastMap::default();
             let mut back_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
@@ -17327,9 +17428,8 @@ impl Host {
                     warn_skipped_upload_cmd("owned_readback", why);
                     continue;
                 }
-                let copy_key = std::sync::Arc::as_ptr(&send.copy) as usize;
-                if !seen_copies.insert(copy_key) {
-                    crate::barriers::card_copy_buffers_before_on_cmd(list, std::iter::once(&send.copy.buffer));
+                if copy_waves.note(dst_raw, dst_off, send.len) {
+                    record_buffer_copy_waw7(&cmd.list7, &send.copy.buffer);
                 }
                 list.CopyBufferRegion(&send.copy.buffer, dst_off, &send.upload, send.offset, send.len);
                 owned_copies = owned_copies.saturating_add(1);
@@ -17347,6 +17447,9 @@ impl Host {
                             owned_skipped = owned_skipped.saturating_add(1);
                             warn_skipped_upload_cmd("owned_readback_tail", why);
                             continue;
+                        }
+                        if copy_waves.note(dst_raw, z_dst, len) {
+                            record_buffer_copy_waw7(&cmd.list7, &send.copy.buffer);
                         }
                         list.CopyBufferRegion(&send.copy.buffer, z_dst, z, 0, len);
                         owned_copies = owned_copies.saturating_add(1);
@@ -17366,7 +17469,7 @@ impl Host {
         };
         let t_own = hitch_on.then(std::time::Instant::now);
         let standalone = if let Some(batch) = pre.as_deref_mut() {
-            record_owned(batch.list_for(crate::queues::SEND_READBACK));
+            record_owned(batch.cmd_for(crate::queues::SEND_READBACK));
             batch.trace.last_step = "owned_readback";
             batch.trace.owned_readback_copies = batch.trace.owned_readback_copies.saturating_add(owned_copies);
             batch.trace.skipped_invalid_cmds = batch.trace.skipped_invalid_cmds.saturating_add(owned_skipped);
@@ -17376,7 +17479,7 @@ impl Host {
                 fail(format_args!("no host list to send readback/slab objects' bytes up"));
             };
             crate::cardzones::layer(&cmd.list, true, "layer: readback and slab objects' bytes up");
-            record_owned(&cmd.list);
+            record_owned(&cmd);
             crate::cardzones::layer_close(&cmd.list);
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -17498,13 +17601,23 @@ impl Host {
                 // What shaders of submissions before wrote, first (resource-scoped Enhanced Buffer Barriers).
                 crate::barriers::card_copy_buffers_before_on_cmd(&cmd.list, owned.iter().map(|send| &send.copy.buffer));
                 // In the order they were made: a later one holds later bytes.
+                let mut copy_waves = OwnedCopyWaves::default();
                 for send in &owned {
-                    cmd.list.CopyBufferRegion(&send.copy.buffer, send.copy.base() + send.at, &send.upload, send.offset, send.len);
+                    let dst_raw = send.copy.buffer.as_raw() as usize;
+                    let dst_off = send.copy.base() + send.at;
+                    if copy_waves.note(dst_raw, dst_off, send.len) {
+                        record_buffer_copy_waw7(&cmd.list7, &send.copy.buffer);
+                    }
+                    cmd.list.CopyBufferRegion(&send.copy.buffer, dst_off, &send.upload, send.offset, send.len);
                     if send.tail > 0
                         && let Some(z) = self.zeros()
                     {
                         for (at, len) in zero_pieces(send.len, send.tail) {
-                            cmd.list.CopyBufferRegion(&send.copy.buffer, send.copy.base() + at, z, 0, len);
+                            let z_dst = send.copy.base() + at;
+                            if copy_waves.note(dst_raw, z_dst, len) {
+                                record_buffer_copy_waw7(&cmd.list7, &send.copy.buffer);
+                            }
+                            cmd.list.CopyBufferRegion(&send.copy.buffer, z_dst, z, 0, len);
                         }
                     }
                 }
@@ -20740,6 +20853,8 @@ impl Host {
             })
         };
         let mut copy_first_feed_count = 0u32;
+        let mut dst_descs: FastMap<usize, D3D12_RESOURCE_DESC> =
+            FastMap::with_capacity_and_hasher(uploads.len(), Default::default());
         let uploads = if copy_first_feed_on && !crate::draw::is_null_exec() {
             let mut host_counts: FastMap<usize, u32> =
                 FastMap::with_capacity_and_hasher(uploads.len(), Default::default());
@@ -20751,7 +20866,7 @@ impl Host {
             for u in uploads {
                 let ptr = std::sync::Arc::as_ptr(&u.host) as usize;
                 // SAFETY: live D3D12 texture owned by `u.host`.
-                let d = unsafe { u.host.texture.GetDesc() };
+                let d = *dst_descs.entry(ptr).or_insert_with(|| unsafe { u.host.texture.GetDesc() });
                 let eligible = u.first_feed
                     && host_counts.get(&ptr).copied().unwrap_or(0) == 1
                     && crate::resource::copy_queue_eligible(&d)
@@ -20883,34 +20998,48 @@ impl Host {
             });
         }
         let t2 = hitch.then(std::time::Instant::now);
-        // Each unique texture is taken once to the copy layout and once out of it.
+        // Each unique texture is taken once to the copy layout and once out of it
+        // in two batched `record_textures7` calls, unless two distinct `HostTexture`s
+        // share an underlying `ID3D12Resource` or overlap in a `poolheap` heap
+        // (in which case we fall back to strict per-upload bracket ordering).
         // Sanitize enhanced texture barriers for `DIRECT` lists: remap any
         // `COMPUTE_QUEUE_*` layouts (illegal on `DIRECT` lists -> `E_INVALIDARG 0x80070057`
         // on `Close()`) and settle `LAYOUT_UNDEFINED` write-backs in `LAYOUT_COMMON`
         // so freshly uploaded bytes are preserved.
-        let mut to_copy = Vec::with_capacity(unique_hosts.len());
-        let mut back = Vec::with_capacity(unique_hosts.len());
         let mut sanitized_barriers = 0u32;
-        let mut dst_descs: FastMap<usize, D3D12_RESOURCE_DESC> =
-            FastMap::with_capacity_and_hasher(unique_hosts.len(), Default::default());
         let subresources: usize = uploads.iter().map(|u| u.copies.len()).sum();
         for host_tex in &unique_hosts {
             let ptr = std::sync::Arc::as_ptr(host_tex) as usize;
             // SAFETY: live D3D12 texture owned by `host_tex`.
-            dst_descs.insert(ptr, unsafe { host_tex.texture.GetDesc() });
-            if host_tex.rest().is_some() {
-                sanitized_barriers = sanitized_barriers.saturating_add(1);
-                warn_skipped_upload_cmd("object_send_bracket", "skipped enhanced barrier on legacy-state texture");
-                continue;
+            dst_descs.entry(ptr).or_insert_with(|| unsafe { host_tex.texture.GetDesc() });
+        }
+        let has_aliasing = unique_hosts.len() > 1 && {
+            let entries: Vec<(usize, Option<(usize, u64, u64)>)> = unique_hosts
+                .iter()
+                .map(|h| (h.texture.as_raw() as usize, crate::poolheap::span_of(&h.texture)))
+                .collect();
+            object_send_has_resource_aliasing(&entries)
+        };
+        let mut to_copy = Vec::new();
+        let mut back = Vec::new();
+        if !has_aliasing {
+            to_copy.reserve(unique_hosts.len());
+            back.reserve(unique_hosts.len());
+            for host_tex in &unique_hosts {
+                if host_tex.rest().is_some() {
+                    sanitized_barriers = sanitized_barriers.saturating_add(1);
+                    warn_skipped_upload_cmd("object_send_bracket", "skipped enhanced barrier on legacy-state texture");
+                    continue;
+                }
+                let (mut there, mut from) = crate::barriers::bracket(host_tex, crate::barriers::ACCESS_COPY_DEST);
+                let (san, state_updates) = sanitize_direct_bracket_pair(&mut there, &mut from, host_tex.shape(), true);
+                sanitized_barriers = sanitized_barriers.saturating_add(san);
+                for (sub, layout) in state_updates {
+                    host_tex.stated(sub, layout);
+                }
+                to_copy.extend(there);
+                back.extend(from);
             }
-            let (mut there, mut from) = crate::barriers::bracket(host_tex, crate::barriers::ACCESS_COPY_DEST);
-            let (san, state_updates) = sanitize_direct_bracket_pair(&mut there, &mut from, host_tex.shape(), true);
-            sanitized_barriers = sanitized_barriers.saturating_add(san);
-            for (sub, layout) in state_updates {
-                host_tex.stated(sub, layout);
-            }
-            to_copy.extend(there);
-            back.extend(from);
         }
         let staged = self.stage_objects(number, &uploads);
         let stage_width = staged
@@ -20919,15 +21048,23 @@ impl Host {
             .map_or(0, |(stage, _)| unsafe { stage.buffer().GetDesc().Width });
         let mut obj_copies = 0u32;
         let mut obj_skipped = 0u32;
-        let barrier_count = (to_copy.len() + back.len()) as u32;
+        let mut barrier_count = (to_copy.len() + back.len()) as u32;
+        let track_subresource_waw = !has_aliasing && uploads.len() > unique_hosts.len();
         let mut record_objs = |cmd: &SmallCmd| unsafe {
-            crate::barriers::record_textures7(&cmd.list7, &to_copy);
-            for (idx, u) in uploads.iter().enumerate() {
+            let mut written_subs: FastSet<(usize, u32)> = if track_subresource_waw {
+                FastSet::with_capacity_and_hasher(subresources, Default::default())
+            } else {
+                FastSet::default()
+            };
+            let mut emit_upload_copies = |idx: usize, check_waw: bool, barrier_count: &mut u32| {
+                let u = &uploads[idx];
                 let ptr = std::sync::Arc::as_ptr(&u.host) as usize;
                 let Some(dst_desc) = dst_descs.get(&ptr) else {
                     obj_skipped = obj_skipped.saturating_add(1);
-                    continue;
+                    return;
                 };
+                let raw_res = u.host.texture.as_raw() as usize;
+                let can_enhanced = u.host.rest().is_none();
                 for &(subresource, mut footprint) in &u.copies {
                     let (from_buf, buf_cap) = if let Some((stage, places)) = staged.as_ref() {
                         let Some(rel) = footprint.Offset.checked_sub(u.at).and_then(|d| d.checked_add(places[idx]))
@@ -20948,6 +21085,14 @@ impl Host {
                         warn_skipped_upload_cmd("object_send", why);
                         continue;
                     }
+                    if check_waw && !written_subs.insert((raw_res, subresource)) {
+                        if can_enhanced {
+                            record_texture_subresource_copy_waw7(&cmd.list7, &u.host.texture, subresource);
+                            *barrier_count = barrier_count.saturating_add(1);
+                        }
+                        written_subs.retain(|&(r, _)| r != raw_res);
+                        written_subs.insert((raw_res, subresource));
+                    }
                     let to = D3D12_TEXTURE_COPY_LOCATION {
                         pResource: std::mem::transmute_copy(&u.host.texture),
                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -20961,8 +21106,39 @@ impl Host {
                     cmd.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                     obj_copies = obj_copies.saturating_add(1);
                 }
+            };
+            if !has_aliasing {
+                crate::barriers::record_textures7(&cmd.list7, &to_copy);
+                for idx in 0..uploads.len() {
+                    emit_upload_copies(idx, track_subresource_waw, &mut barrier_count);
+                }
+                crate::barriers::record_textures7(&cmd.list7, &back);
+            } else {
+                for (idx, u) in uploads.iter().enumerate() {
+                    let from_barriers = if u.host.rest().is_some() {
+                        sanitized_barriers = sanitized_barriers.saturating_add(1);
+                        warn_skipped_upload_cmd(
+                            "object_send_bracket",
+                            "skipped enhanced barrier on legacy-state texture",
+                        );
+                        Vec::new()
+                    } else {
+                        let (mut there, mut from) =
+                            crate::barriers::bracket(&u.host, crate::barriers::ACCESS_COPY_DEST);
+                        let (san, state_updates) =
+                            sanitize_direct_bracket_pair(&mut there, &mut from, u.host.shape(), true);
+                        sanitized_barriers = sanitized_barriers.saturating_add(san);
+                        for (sub, layout) in state_updates {
+                            u.host.stated(sub, layout);
+                        }
+                        barrier_count = barrier_count.saturating_add((there.len() + from.len()) as u32);
+                        crate::barriers::record_textures7(&cmd.list7, &there);
+                        from
+                    };
+                    emit_upload_copies(idx, false, &mut barrier_count);
+                    crate::barriers::record_textures7(&cmd.list7, &from_barriers);
+                }
             }
-            crate::barriers::record_textures7(&cmd.list7, &back);
         };
         let batched = pre.is_some();
         let t3 = hitch.then(std::time::Instant::now);
@@ -23033,6 +23209,8 @@ impl Host {
         let mut marks = Vec::with_capacity(ends.len());
         let mut jobs = jobs.into_iter().peekable();
         let (mut start, mut e, mut r) = (0, 0, 0);
+        let mut needs_signal = false;
+        let mut last_signal = self.signalled[queue].load(Ordering::Acquire);
         loop {
             while let Some((_, b)) = rt.get(r) {
                 if b.launches.is_empty() && !crate::rt::buildq::has_unwaited_on(queue) {
@@ -23045,19 +23223,36 @@ impl Host {
                 (None, None) => break,
                 (a, b) => (*a.unwrap_or(&usize::MAX)).min(b.map_or(usize::MAX, |b| b.0)),
             };
-            if at > start {
+            let launches = rt[r..].iter().take_while(|b| b.0 == at).any(|b| !b.1.launches.is_empty());
+            let is_end = ends.get(e) == Some(&at);
+            let (do_exec, do_signal) = send_group_rt_step(start, at, is_end, launches, needs_signal, last_signal != 0);
+            if do_exec {
                 self.notify_title_send(queue);
                 presentq::title_send(self, queue);
                 crate::cardzones::sending(self, queue);
                 self.execute_split(submitted, queue, &lists[start..at])?;
                 start = at;
             }
-            let launches = rt[r..].iter().take_while(|b| b.0 == at).any(|b| !b.1.launches.is_empty());
-            let is_end = ends.get(e) == Some(&at);
-            let mut mark = if is_end || launches { Some(self.signal(submitted, queue)?) } else { None };
+            let mut mark = if is_end || launches {
+                if do_signal {
+                    let m = self.signal(submitted, queue)?;
+                    last_signal = m;
+                    needs_signal = false;
+                    if is_end {
+                        crate::queues::marked(queue);
+                    }
+                    Some(m)
+                } else {
+                    Some(last_signal)
+                }
+            } else {
+                if do_exec {
+                    needs_signal = true;
+                }
+                None
+            };
             while ends.get(e) == Some(&at) {
                 marks.push(mark.unwrap_or_default());
-                crate::queues::marked(queue);
                 e += 1;
             }
             if launches && crate::sparse::rt_enabled() {
@@ -23075,7 +23270,10 @@ impl Host {
                     if self.rt_graphics_tiles_made.load(Ordering::Acquire) {
                         self.sends_signal(submitted, true);
                         if queue == crate::queues::GRAPHICS {
-                            mark = Some(self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire));
+                            let m = self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire);
+                            mark = Some(m);
+                            last_signal = m;
+                            needs_signal = false;
                         }
                     }
                     rt_tiles_wait = self.behind_rt_tiles(queue);
@@ -23103,6 +23301,7 @@ impl Host {
             if is_end {
                 while let Some((_, job)) = jobs.next_if(|&(pos, _)| pos <= at) {
                     job(&self.queues[queue]);
+                    needs_signal = true;
                 }
             }
         }
@@ -24981,6 +25180,9 @@ impl Host {
                         }
                         list.layouts_submitted();
                         if write_mark {
+                            if lists.is_empty() && pre_lists.is_some() && fold_barriers && !cardzones_on {
+                                leading_solo = Some(list);
+                            }
                             lists.push(Some(list.list.clone().into()));
                             groups_of.push(ends.len());
                             ends.push(lists.len());
@@ -38241,6 +38443,31 @@ fn send_group_step(start: usize, end: usize, needs_signal: bool, has_prior_fence
     (do_exec, do_signal)
 }
 
+/// Decides for a single cut `at` inside [`Host::send_groups_rt`] whether to
+/// execute `&lists[start..at]` and whether to emit a queue `Signal`. Always
+/// signals when `launches` is true so `rt::buildq` waits behind any preceding
+/// copy-fence wait, deferred sends, or executed lists; for `is_end && !launches`
+/// delegates to [`send_group_step`] so empty cuts reuse the prior fence.
+#[inline]
+fn send_group_rt_step(
+    start: usize,
+    at: usize,
+    is_end: bool,
+    launches: bool,
+    needs_signal: bool,
+    has_prior_fence: bool,
+) -> (bool, bool) {
+    let do_exec = at > start;
+    let do_signal = if launches {
+        true
+    } else if is_end {
+        send_group_step(start, at, needs_signal, has_prior_fence).1
+    } else {
+        false
+    };
+    (do_exec, do_signal)
+}
+
 /// True iff the submission's leading prelude (`lists[0]` or a solo trailing
 /// barrier when `lists` is empty) can be appended directly onto `PreBatch`'s
 /// already-open `SmallCmd` without crossing a fence mark (`ends`), RT boundary,
@@ -40126,6 +40353,60 @@ mod pending_write_tests {
         assert_eq!(send_group_step(3, 3, true, true), (false, true));
         // Very first submission with no prior fence ever still signals without exec(&[]).
         assert_eq!(send_group_step(0, 0, false, false), (false, true));
+    }
+
+    #[test]
+    fn send_group_rt_step_reuses_prior_fence_on_empty_end_and_signals_launches() {
+        // Non-empty cut for end or launch executes and signals.
+        assert_eq!(send_group_rt_step(0, 2, true, false, false, true), (true, true));
+        assert_eq!(send_group_rt_step(0, 2, false, true, false, true), (true, true));
+        // Wait-only RT boundary executes without signalling.
+        assert_eq!(send_group_rt_step(0, 2, false, false, false, true), (true, false));
+        assert_eq!(send_group_rt_step(2, 2, false, false, true, true), (false, false));
+        // Empty end cut without launch reuses prior fence unless a prior job/wait-exec needs signal.
+        assert_eq!(send_group_rt_step(0, 0, true, false, false, true), (false, false));
+        assert_eq!(send_group_rt_step(2, 2, true, false, true, true), (false, true));
+        assert_eq!(send_group_rt_step(0, 0, true, false, false, false), (false, true));
+        // Launch at an empty cut still signals so buildq waits behind copy/deferred waits.
+        assert_eq!(send_group_rt_step(0, 0, false, true, false, true), (false, true));
+        assert_eq!(send_group_rt_step(0, 0, true, true, false, true), (false, true));
+    }
+
+    #[test]
+    fn owned_copy_waves_skip_disjoint_and_barrier_overlaps() {
+        let mut waves = OwnedCopyWaves::default();
+        // Disjoint writes to the same buffer share one wave (0 mid-loop barriers).
+        assert!(!waves.note(0x1000, 0, 64));
+        assert!(!waves.note(0x1000, 64, 64));
+        assert!(!waves.note(0x1000, 256, 32));
+        // Separate buffer never conflicts.
+        assert!(!waves.note(0x2000, 0, 128));
+        // Overlapping write on 0x1000 triggers ONE barrier and starts a new wave with [120, 184).
+        assert!(waves.note(0x1000, 120, 64));
+        // Old interval [0, 64) was cleared by the barrier, so writing [0, 64) now needs no barrier.
+        assert!(!waves.note(0x1000, 0, 64));
+        // Re-overlapping [120, 184) triggers a barrier again.
+        assert!(waves.note(0x1000, 128, 16));
+        // Zero-length write never triggers a barrier.
+        assert!(!waves.note(0x1000, 128, 0));
+    }
+
+    #[test]
+    fn object_send_aliasing_detects_shared_resource_and_poolheap_overlap() {
+        // Distinct resources with non-pooled or disjoint poolheap spans can batch.
+        assert!(!object_send_has_resource_aliasing(&[
+            (0x10, None),
+            (0x20, Some((0xA, 0, 4096))),
+            (0x30, Some((0xA, 4096, 8192))),
+            (0x40, Some((0xB, 0, 4096))),
+        ]));
+        // Duplicate underlying ID3D12Resource pointer forces per-upload ordering.
+        assert!(object_send_has_resource_aliasing(&[(0x10, None), (0x10, None)]));
+        // Overlapping poolheap byte ranges on the same heap force per-upload ordering.
+        assert!(object_send_has_resource_aliasing(&[
+            (0x10, Some((0xA, 0, 8192))),
+            (0x20, Some((0xA, 4096, 12288))),
+        ]));
     }
 
     #[test]
