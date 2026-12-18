@@ -888,7 +888,7 @@ pub(crate) fn work(list: &HostList) {
         None
     };
     if held_rt.is_some() || s.has_pending.load(Acquire) || s.has_deferred_gfx.load(Acquire) {
-        flush_slow_with(list, true, held_rt, &[], &[]);
+        flush_slow_with(list, true, held_rt, &[], &[], &[]);
     } else if s.has_res_chains.load(Acquire) {
         s.clear_res_chains_slow();
     }
@@ -915,7 +915,7 @@ pub(crate) fn layer(list: &HostList) {
             super::rtpar::settle(list);
             None
         };
-        flush_slow_with(list, true, held_rt, &[], &[]);
+        flush_slow_with(list, true, held_rt, &[], &[], &[]);
     } else if s.has_res_chains.load(Acquire) {
         s.clear_res_chains_slow();
     }
@@ -939,7 +939,7 @@ pub(crate) fn flush(list: &HostList) {
     if held_rt.is_none() && !s.has_pending.load(Acquire) && !s.has_deferred_gfx.load(Acquire) {
         return;
     }
-    flush_slow_with(list, false, held_rt, &[], &[]);
+    flush_slow_with(list, false, held_rt, &[], &[], &[]);
 }
 
 /// Compute dispatch about to be recorded: settles any held RT barrier and flushes
@@ -1043,7 +1043,7 @@ pub(super) fn flush_with_global(list: &HostList, g: Global) -> bool {
         return false;
     }
     let held_rt = super::rtpar::take_held(list, s.has_raytracing());
-    flush_slow_with(list, true, held_rt, &[g], &[]);
+    flush_slow_with(list, true, held_rt, &[g], &[], &[]);
     true
 }
 
@@ -1104,7 +1104,31 @@ pub(super) fn flush_with_buffers(list: &HostList, buffers: &[Buffer]) -> bool {
         return false;
     }
     let held_rt = super::rtpar::take_held(list, s.has_raytracing());
-    flush_slow_with(list, true, held_rt, &[], buffers);
+    flush_slow_with(list, true, held_rt, &[], buffers, &[]);
+    true
+}
+
+/// Immediately flushes any pending/owed/RT barriers merged with `textures` (e.g. `texture::alias`
+/// copy-bracket barriers) into a single `Barrier()` call. Returns `false` when idle or graph is
+/// off so caller can fall back to `loom::work` + `record_textures7`.
+#[inline]
+pub(crate) fn flush_with_textures(list: &HostList, textures: &[Texture]) -> bool {
+    list.loom.mark_rt_producers_dirty();
+    if textures.is_empty() || !on() || !super::graph::on() {
+        return false;
+    }
+    let s = &list.loom;
+    if s.chain.load(Relaxed) != 0 {
+        s.chain.store(0, Relaxed);
+    }
+    if !s.has_pending_or_owed_or_rt() {
+        if s.has_res_chains.load(Acquire) {
+            s.clear_res_chains_slow();
+        }
+        return false;
+    }
+    let held_rt = super::rtpar::take_held(list, s.has_raytracing());
+    flush_slow_with(list, true, held_rt, &[], &[], textures);
     true
 }
 
@@ -1150,6 +1174,7 @@ fn flush_slow_with(
     extra_global: Option<Global>,
     tail_globals: &[Global],
     tail_buffers: &[Buffer],
+    tail_textures: &[Texture],
 ) {
     let s = &list.loom;
     let mut p = s.pending.lock();
@@ -1158,9 +1183,9 @@ fn flush_slow_with(
     }
     s.has_pending.store(false, Release);
     s.has_deferred_gfx.store(false, Release);
-    let has_tail = !tail_globals.is_empty() || !tail_buffers.is_empty();
-    if !tail_buffers.is_empty() && p.has_splits() {
-        p.record_conflicting_splits(list, tail_buffers, &[]);
+    let has_tail = !tail_globals.is_empty() || !tail_buffers.is_empty() || !tail_textures.is_empty();
+    if (!tail_buffers.is_empty() || !tail_textures.is_empty()) && p.has_splits() {
+        p.record_conflicting_splits(list, tail_buffers, tail_textures);
     }
     if p.has_splits() {
         if !(super::graph::on()
@@ -1176,7 +1201,7 @@ fn flush_slow_with(
     }
     if has_tail {
         if super::graph::on() {
-            if !p.try_merge_incoming(tail_globals, tail_buffers, &[]) {
+            if !p.try_merge_incoming(tail_globals, tail_buffers, tail_textures) {
                 if !p.is_empty() || p.owed.is_some() {
                     if let Some(owed) = p.owed.take() {
                         push_owed_global(&mut p.globals, owed.global(), true);
@@ -1184,11 +1209,11 @@ fn flush_slow_with(
                     p.record(list);
                 }
                 p.copy_after = false;
-                p.push(tail_globals, tail_buffers, &[]);
+                p.push(tail_globals, tail_buffers, tail_textures);
             }
         } else {
             p.copy_after = false;
-            p.push(tail_globals, tail_buffers, &[]);
+            p.push(tail_globals, tail_buffers, tail_textures);
         }
     }
     if let Some(owed) = p.owed.take() {
@@ -1462,7 +1487,7 @@ pub(crate) fn title(
             s.chain.store(0, Relaxed);
         }
         if held_rt.is_some() || s.has_pending.load(Acquire) || s.has_deferred_gfx.load(Acquire) {
-            flush_slow_with(list, true, held_rt, &[], &[]);
+            flush_slow_with(list, true, held_rt, &[], &[], &[]);
         } else if s.has_res_chains.load(Acquire) {
             s.clear_res_chains_slow();
         }
@@ -2502,6 +2527,45 @@ mod tests {
         );
         assert!(!try_fuse_clamp_tail_buffers(&mut p_common, &[clamp_src]));
         assert_eq!(p_common.buffers.len(), 1);
+    }
+
+    #[test]
+    fn alias_texture_tail_fuses_with_pending_loom_barriers() {
+        let mut p = Pending::default();
+        // Title transitioned source texture `0x700` from RT -> SRV (buffered in Loom).
+        p.push(
+            &[],
+            &[],
+            &[tex(
+                [SYNC_RENDER_TARGET, SYNC_ALL_SHADING],
+                [super::super::ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+                [super::super::LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+                0x700,
+            )],
+        );
+        // `texture::alias` arrives with `there` (source SRV -> COPY_SOURCE) + GH #7 `to_before`
+        // (dest COMMON -> COMMON SRV -> COPY_DEST on `0x800`).
+        let tail = [
+            tex(
+                [SYNC_ALL_SHADING, SYNC_COPY],
+                [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE],
+                [LAYOUT_SHADER_RESOURCE, super::super::LAYOUT_COPY_SOURCE],
+                0x700,
+            ),
+            tex(
+                [SYNC_ALL_SHADING, SYNC_COPY],
+                [ACCESS_SHADER_RESOURCE, super::super::ACCESS_COPY_DEST],
+                [LAYOUT_COMMON, LAYOUT_COMMON],
+                0x800,
+            ),
+        ];
+        assert!(p.try_merge_incoming(&[], &[], &tail));
+        assert_eq!(p.textures.len(), 2);
+        // Source fused directly RT -> COPY_SOURCE; GH #7 dest barrier preserved intact.
+        assert_eq!(p.textures[0].layout, [super::super::LAYOUT_RENDER_TARGET, super::super::LAYOUT_COPY_SOURCE]);
+        assert_eq!(p.textures[0].sync, [SYNC_RENDER_TARGET, SYNC_COPY]);
+        assert_eq!(p.textures[1].resource, 0x800 as *mut _);
+        assert_eq!(p.textures[1].access, [ACCESS_SHADER_RESOURCE, super::super::ACCESS_COPY_DEST]);
     }
 
     #[test]
