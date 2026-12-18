@@ -1197,6 +1197,45 @@ const C_UPDATE_UNSIZED: usize = 55;
 /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
 /// from [`C_PREBUILD_ZERO`].
 const C_REFUSED: usize = 56;
+/// Structure copies refused because source and destination overlap and could not
+/// be staged (or had zero/overflowing bounds), or because compaction size grew
+/// after the initial unlocked read (`47-clancy-larp e71ee54`/`fc2425f`,
+/// `12-funk-larp 828a816`).
+static C_COPY_OVERLAP: AtomicU64 = AtomicU64::new(0);
+static C_COMPACT_CHANGED: AtomicU64 = AtomicU64::new(0);
+static C_COPY_OVERLAPPED_STAGED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether overlapping `CopyRaytracingAccelerationStructure` calls are staged
+/// through a temporary `Lease` + barrier + `CLONE` (`LARP_RT_COPY_DISJOINT`,
+/// default ON; `0`/`off`/`false`/`no` disables).
+fn copy_disjoint() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_RT_COPY_DISJOINT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Whether `[source, source + source_len)` and `[dest, dest + dest_len)` are
+/// non-empty, non-overflowing, and share no byte (`47-clancy-larp e71ee54`).
+#[inline]
+fn disjoint_copy(source: u64, source_len: u64, dest: u64, dest_len: u64) -> bool {
+    let (Some(source_end), Some(dest_end)) = (source.checked_add(source_len), dest.checked_add(dest_len)) else {
+        return false;
+    };
+    source_len != 0 && dest_len != 0 && (source_end <= dest || dest_end <= source)
+}
+
+/// Returns whether a compaction copy planned for `compact` must be refused
+/// given the source's rechecked `(compactable, current_size)` under `MAP`
+/// (`47-clancy-larp fc2425f`): refuses `!compactable`, missing/pending size,
+/// and growth (`Some(n) > compact`), while permitting benign shrinkage (`<=`).
+#[inline]
+fn compaction_recheck_refuse(compact: Option<u64>, compactable: bool, current: Option<u64>) -> bool {
+    compact.is_some() && (!compactable || current.is_none_or(|n| Some(n) > compact))
+}
+
 /// Structure buffers made before streamed memory's range was reserved that meet it
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
@@ -6202,13 +6241,87 @@ fn record_copy(
     compute_pending: Option<&Arc<buildq::Pending>>,
 ) -> bool {
     let compute = compute_pending.is_some();
+    // Declared before `map_guard` so any `Lease::drop` runs strictly outside `MAP.write()`.
+    let mut staging: Option<Lease> = None;
+    let mut use_staging = false;
+    let mut staging_attempts = 0u8;
     let mut map_guard = map();
+    loop {
+        use_staging = false;
+        let m = map_guard.get_or_insert_with(StructureMap::new);
+        let Some(from) = m.get(&source) else {
+            C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
+            let old = gone(m, dest);
+            drop(map_guard);
+            drop(old);
+            return false;
+        };
+        // Recheck under `MAP` that the source is still compactable and its
+        // compacted size did not grow since the unlocked read (`fc2425f`).
+        let recheck_size = if compact.is_some() {
+            from.compacted_size_nowait().ok().flatten()
+        } else {
+            None
+        };
+        if compaction_recheck_refuse(compact, from.compactable, recheck_size) {
+            C_COMPACT_CHANGED.fetch_add(1, Ordering::Relaxed);
+            let old = gone(m, dest);
+            drop(map_guard);
+            drop(old);
+            return false;
+        }
+        if !disjoint_copy(from.gpu, from.size, dest, size) {
+            if from.size == 0
+                || size == 0
+                || from.gpu.checked_add(from.size).is_none()
+                || dest.checked_add(size).is_none()
+            {
+                C_COPY_OVERLAP.fetch_add(1, Ordering::Relaxed);
+                let old = gone(m, dest);
+                drop(map_guard);
+                drop(old);
+                return false;
+            }
+            if copy_disjoint() {
+                let need = from.size.max(size);
+                let (fg, fs) = (from.gpu, from.size);
+                let fits = staging.as_ref().is_some_and(|s| {
+                    s.len >= need && disjoint_copy(s.gpu, s.len, fg, fs) && disjoint_copy(s.gpu, s.len, dest, size)
+                });
+                if !fits {
+                    drop(map_guard);
+                    staging = if staging_attempts < 2 {
+                        staging_attempts += 1;
+                        Lease::take_in(need, true)
+                    } else {
+                        None
+                    };
+                    if staging.is_none() {
+                        C_COPY_OVERLAP.fetch_add(1, Ordering::Relaxed);
+                        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                        if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                            tracing::warn!(
+                                source = format_args!("{source:#x}"),
+                                dest = format_args!("{dest:#x}"),
+                                "host ray tracing: overlapping structure copy could not allocate staging lease; refused (first 8)"
+                            );
+                        }
+                        let mut mg = map();
+                        let old = mg.as_mut().and_then(|m| gone(m, dest));
+                        drop(mg);
+                        drop(old);
+                        return false;
+                    }
+                    map_guard = map();
+                    continue;
+                }
+                use_staging = true;
+            }
+        }
+        break;
+    }
     let m = map_guard.get_or_insert_with(StructureMap::new);
-    let Some(from) = m.get(&source) else {
-        C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
-        gone(m, dest);
-        return false;
-    };
+    let from = m.get(&source).expect("verified source under MAP above");
     let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
     let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
     let omm_arrays = from.omm_arrays.clone();
@@ -6339,7 +6452,33 @@ fn record_copy(
         } else {
             l4.ResourceBarrier(&pre_barriers[..pre_len]);
         }
-        l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
+        if let Some(lease) = staging.as_ref().filter(|_| use_staging) {
+            l4.CopyRaytracingAccelerationStructure(lease.gpu, from_gpu, how);
+            if enhanced {
+                let stage_barrier = RawBufferBarrier::new(
+                    &lease.resource,
+                    [
+                        D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+                        D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+                    ],
+                    [
+                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+                    ],
+                );
+                rt_buffer_barriers(l, &[stage_barrier]);
+            } else {
+                l4.ResourceBarrier(&[uav_barrier_for(&lease.resource)]);
+            }
+            l4.CopyRaytracingAccelerationStructure(
+                gpu,
+                lease.gpu,
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE,
+            );
+            C_COPY_OVERLAPPED_STAGED.fetch_add(1, Ordering::Relaxed);
+        } else {
+            l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
+        }
     }
     let mut compute_bound = false;
     if let (Some(f), Some(r)) = (&from_range, &copy_pass_range) {
@@ -6411,6 +6550,12 @@ fn record_copy(
     keep_span(l, &from_span);
     keep_span(l, &span);
     if let Some(lease) = from_lease {
+        l.hold(Box::new(lease));
+    }
+    if use_staging
+        && let Some(lease) = staging.take()
+    {
+        l.keep(&lease.resource);
         l.hold(Box::new(lease));
     }
     let (ready_fence, abandoned) = if let Some(p) = compute_pending {
@@ -16181,5 +16326,26 @@ mod live_parts_tests {
         assert!(!shadow_span_contains(0x1000, 0x2000, 0x0fff, 1));
         assert!(!shadow_span_contains(u64::MAX - 16, u64::MAX, u64::MAX - 8, u64::MAX));
         assert!(shadow_span_contains(u64::MAX - 16, u64::MAX, u64::MAX - 8, 8));
+    }
+
+    #[test]
+    fn rt_copy_disjoint_and_compaction_growth_recheck() {
+        use super::{compaction_recheck_refuse, disjoint_copy};
+        assert!(disjoint_copy(0x1000, 0x400, 0x1400, 0x200));
+        assert!(disjoint_copy(0x1400, 0x200, 0x1000, 0x400));
+        assert!(!disjoint_copy(0x1000, 0x400, 0x1000, 0x100));
+        assert!(!disjoint_copy(0x1000, 0x400, 0x1100, 0x100));
+        assert!(!disjoint_copy(0x1000, 0x400, 0x0f00, 0x200));
+        assert!(!disjoint_copy(0x1000, 0, 0x2000, 0x100));
+        assert!(!disjoint_copy(0x1000, 0x100, 0x2000, 0));
+        assert!(!disjoint_copy(u64::MAX - 1, 2, 0x10, 0x10));
+
+        // Clones are never refused; compaction refuses only !compactable, missing, or growth.
+        assert!(!compaction_recheck_refuse(None, false, None));
+        assert!(!compaction_recheck_refuse(Some(512), true, Some(512)));
+        assert!(!compaction_recheck_refuse(Some(512), true, Some(256))); // benign shrinkage allowed
+        assert!(compaction_recheck_refuse(Some(512), true, Some(513))); // growth refused
+        assert!(compaction_recheck_refuse(Some(512), true, None));
+        assert!(compaction_recheck_refuse(Some(512), false, Some(512)));
     }
 }
