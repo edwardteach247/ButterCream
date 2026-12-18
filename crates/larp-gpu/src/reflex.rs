@@ -64,7 +64,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
-use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 use windows::core::Interface;
@@ -323,7 +323,8 @@ pub fn status() -> String {
 /// Whether DLSS frame generation is running now: Streamline's, Skodar's, or
 /// larp's own NGX DLSS path (`09-darner f7a3eed5`).
 fn dlss_generating() -> bool {
-    let streamline = crate::slfg::live() || (crate::dlssfg::skodar_asked() && crate::skodar::ready());
+    let sl_active = crate::slfg::live() && (crate::dlssfg::dlss_chosen() || crate::slfg::generating() != 0);
+    let streamline = sl_active || (crate::dlssfg::skodar_asked() && crate::skodar::ready());
     (streamline && crate::dlssfg::asked_count() != 0)
         || (crate::dlssfg::generated_each() != 0
             && crate::dlssfg::running() == Some(crate::dlssfg::Generator::Dlss))
@@ -357,7 +358,8 @@ fn wanted_now() -> u8 {
         });
         return Mode::Off as u8;
     }
-    let streamline = crate::slfg::live() || (crate::dlssfg::skodar_asked() && crate::skodar::ready());
+    let sl_active = crate::slfg::live() && (crate::dlssfg::dlss_chosen() || crate::slfg::generating() != 0);
+    let streamline = sl_active || (crate::dlssfg::skodar_asked() && crate::skodar::ready());
     let fg_needs = streamline && crate::dlssfg::asked_count() != 0;
     let dlss_fg = dlss_generating();
     if !TICKED.load(Relaxed) && !fg_needs {
@@ -414,7 +416,7 @@ fn give() {
     // including On <-> Boost and refused changes. No frame lock across NVAPI.
     // If Sleep or Present is using the current mode, leave GIVEN unchanged
     // so the next apply_mode retries without waiting for the driver.
-    let Some(last) = submitting().reset() else { return };
+    let Some(last) = SUBMITTING.reset() else { return };
     *invalid_through = last;
     let on = wanted != Mode::Off as u8;
     // Off with NVAPI never loaded: nothing to tell the driver.
@@ -549,6 +551,9 @@ type Frame = (u64, bool);
 struct Submitting {
     active: bool,
     last: u64,
+    /// Highest frame number ever handed to a presentation; preserved across resets
+    /// so Reflex and Streamline present IDs stay strictly monotonic (`50-larp-nerr 4cc382fd`).
+    last_presented: u64,
     // Token users reserve the mode, not the mutex, across driver calls.
     users: usize,
     tick: u64,
@@ -556,6 +561,12 @@ struct Submitting {
     built: u64,
     posted: VecDeque<Frame>,
     current: Option<Frame>,
+    /// Begun frame whose `SubmitStart` has not yet been delivered; 0: none.
+    unstarted: u64,
+    /// Frame whose `SubmitStart` is currently being delivered outside the lock; 0: none.
+    starting: u64,
+    #[cfg(test)]
+    waiters: usize,
     presenting: u64,
 }
 
@@ -564,22 +575,95 @@ struct Submitting {
 /// than this are of items that did not come to the origin event.
 const POSTED: usize = 4;
 
-static SUBMITTING: LazyLock<Mutex<Submitting>> = LazyLock::new(Mutex::default);
+struct State {
+    frames: Mutex<Submitting>,
+    start_done: Condvar,
+}
 
-fn submitting() -> std::sync::MutexGuard<'static, Submitting> {
-    SUBMITTING.lock().unwrap_or_else(PoisonError::into_inner)
+impl State {
+    const fn new(frames: Submitting) -> Self {
+        Self { frames: Mutex::new(frames), start_done: Condvar::new() }
+    }
+
+    fn default() -> Self {
+        Self::new(Submitting::default())
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Submitting> {
+        self.frames.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wait_start<'a>(&self, guard: MutexGuard<'a, Submitting>) -> MutexGuard<'a, Submitting> {
+        #[cfg(test)]
+        {
+            let mut guard = guard;
+            guard.waiters += 1;
+            let mut guard = self.start_done.wait(guard).unwrap_or_else(PoisonError::into_inner);
+            guard.waiters -= 1;
+            guard
+        }
+        #[cfg(not(test))]
+        self.start_done.wait(guard).unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn finish_start(&self, frame: u64) -> bool {
+        let mut frames = self.lock();
+        if frames.starting == frame {
+            frames.starting = 0;
+            self.start_done.notify_all();
+        }
+        frames.presenting == frame
+    }
+
+    fn reset(&self) -> Option<u64> {
+        let mut frames = self.lock();
+        let had_starting = frames.starting != 0;
+        let last = frames.reset()?;
+        if had_starting {
+            self.start_done.notify_all();
+        }
+        Some(last)
+    }
+}
+
+/// Clears [`Submitting::starting`] and notifies waiters once a claimed
+/// `SubmitStart` callback returns or unwinds (`02-larpcity ed482da1`).
+struct FinishStart<'a> {
+    state: &'a State,
+    frame: u64,
+}
+
+impl FinishStart<'_> {
+    fn finish_presenting(mut self) -> bool {
+        let frame = std::mem::take(&mut self.frame);
+        self.state.finish_start(frame)
+    }
+}
+
+impl Drop for FinishStart<'_> {
+    fn drop(&mut self) {
+        if self.frame != 0 {
+            let _ = self.state.finish_start(self.frame);
+        }
+    }
+}
+
+static SUBMITTING: LazyLock<State> = LazyLock::new(State::default);
+
+fn submitting() -> MutexGuard<'static, Submitting> {
+    SUBMITTING.lock()
 }
 
 /// Read a token and exclude a mode reset in the same critical section.
 /// Sleep and Present can overlap, including on different frames.
 struct Token<'a> {
-    state: &'a Mutex<Submitting>,
+    state: &'a State,
     frame: u64,
 }
 
 impl<'a> Token<'a> {
-    fn acquire(state: &'a Mutex<Submitting>, select: impl FnOnce(&mut Submitting) -> u64) -> Option<Self> {
-        let mut frames = state.lock().unwrap_or_else(PoisonError::into_inner);
+    fn acquire(state: &'a State, select: impl FnOnce(&mut Submitting) -> u64) -> Option<Self> {
+        let mut frames = state.lock();
         let frame = select(&mut frames);
         if frame == 0 {
             return None;
@@ -588,7 +672,7 @@ impl<'a> Token<'a> {
         Some(Self { state, frame })
     }
 
-    fn tick(state: &'a Mutex<Submitting>) -> Option<Self> {
+    fn tick(state: &'a State) -> Option<Self> {
         Self::acquire(state, |frames| {
             if !frames.active {
                 return 0;
@@ -601,7 +685,7 @@ impl<'a> Token<'a> {
 
 impl Drop for Token<'_> {
     fn drop(&mut self) {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).users -= 1;
+        self.state.lock().users -= 1;
     }
 }
 
@@ -786,8 +870,49 @@ pub(crate) fn submit_begin() {
     apply_mode();
     pace::frame_begins();
     let frame = submitting().begin_submission();
-    if frame != 0 && !pace::submit_owed(frame) {
-        mark(frame, Kind::SubmitStart);
+    if frame != 0 {
+        if pace::submit_owed(frame) {
+            let mut frames = submitting();
+            if frames.unstarted == frame {
+                frames.unstarted = 0;
+            }
+        } else {
+            start_submission(&SUBMITTING, &mark);
+        }
+    }
+}
+
+/// Serialized `SubmitStart` delivery for the current unstarted frame; competing
+/// submitters wait until the active `SubmitStart` callback returns (`02-larpcity ed482da1`).
+#[allow(dead_code)]
+pub(crate) fn submit_started() {
+    start_submission(&SUBMITTING, &mark);
+}
+
+fn start_submission(state: &State, marker: &dyn Fn(u64, Kind)) {
+    let frame = {
+        let mut frames = state.lock();
+        let wait_starting = frames.starting;
+        let observed = frames.unstarted;
+        loop {
+            if frames.starting != 0
+                && (frames.starting == wait_starting
+                    || (observed != 0 && (frames.starting == observed || frames.unstarted == observed)))
+            {
+                frames = state.wait_start(frames);
+                continue;
+            }
+            if observed != 0 && frames.unstarted == observed {
+                frames.unstarted = 0;
+                frames.starting = observed;
+                break observed;
+            }
+            break 0;
+        }
+    };
+    if frame != 0 {
+        let _finish = FinishStart { state, frame };
+        marker(frame, Kind::SubmitStart);
     }
 }
 
@@ -796,13 +921,23 @@ impl Submitting {
         if !self.active {
             return 0;
         }
-        let frame = self.posted.pop_front().unwrap_or_else(|| (self.number(), false));
+        let mut chosen = None;
+        while let Some(frame) = self.posted.pop_front() {
+            if frame.0 != 0 && frame.0 <= self.last_presented {
+                NOT_RUN.fetch_add(1, Relaxed);
+                continue;
+            }
+            chosen = Some(frame);
+            break;
+        }
+        let frame = chosen.unwrap_or_else(|| (self.number(), false));
         self.current = Some(frame);
+        self.unstarted = frame.0;
         frame.0
     }
 
     fn number(&mut self) -> u64 {
-        self.last += 1;
+        self.last = self.last.max(self.last_presented) + 1;
         self.last
     }
 
@@ -812,7 +947,14 @@ impl Submitting {
         }
         // Never reuse a number, including after a refused mode change.
         ACTIVE_ATOMIC.store(false, Relaxed);
-        *self = Self { last: self.last, ..Self::default() };
+        let last = self.last.max(self.last_presented);
+        *self = Self {
+            last,
+            last_presented: self.last_presented,
+            #[cfg(test)]
+            waiters: self.waiters,
+            ..Self::default()
+        };
         Some(self.last)
     }
 
@@ -820,8 +962,12 @@ impl Submitting {
         if !self.active {
             return (0, false);
         }
-        let frame = self.current.take().unwrap_or_else(|| (self.number(), false));
+        let frame = match self.current.take() {
+            Some(f) if f.0 > self.last_presented => f,
+            _ => (self.number(), false),
+        };
         self.presenting = frame.0;
+        self.last_presented = frame.0;
         frame
     }
 }
@@ -830,14 +976,14 @@ impl Submitting {
 pub(crate) struct Presentation<'a> {
     frame: u64,
     token: Option<Token<'a>>,
-    state: &'a Mutex<Submitting>,
+    state: &'a State,
     marker: &'a (dyn Fn(u64, Kind) + Sync),
     submitted: bool,
 }
 
 impl<'a> Presentation<'a> {
-    fn begin(state: &'a Mutex<Submitting>, marker: &'a (dyn Fn(u64, Kind) + Sync)) -> Self {
-        let (frame, ticked) = state.lock().unwrap_or_else(PoisonError::into_inner).take_frame();
+    fn begin(state: &'a State, marker: &'a (dyn Fn(u64, Kind) + Sync)) -> Self {
+        let (frame, ticked) = state.lock().take_frame();
         if frame != 0 {
             if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
         }
@@ -845,7 +991,7 @@ impl<'a> Presentation<'a> {
     }
 
     pub(crate) fn id(&self) -> u64 {
-        if self.frame != 0 && self.state.lock().unwrap_or_else(PoisonError::into_inner).presenting == self.frame {
+        if self.frame != 0 && self.state.lock().presenting == self.frame {
             self.frame
         } else {
             0
@@ -863,9 +1009,51 @@ impl<'a> Presentation<'a> {
         self.token.as_ref().map_or(0, |token| token.frame)
     }
 
+    fn ensure_started(&self) -> bool {
+        if self.frame == 0 {
+            return false;
+        }
+        let claimed = {
+            let mut state = self.state.lock();
+            let wait_starting = state.starting;
+            loop {
+                if state.presenting != self.frame {
+                    return false;
+                }
+                if state.starting != 0
+                    && (state.starting == wait_starting
+                        || state.starting == self.frame
+                        || state.unstarted == self.frame)
+                {
+                    state = self.state.wait_start(state);
+                    continue;
+                }
+                if state.unstarted == self.frame {
+                    state.unstarted = 0;
+                    state.starting = self.frame;
+                    break true;
+                }
+                break false;
+            }
+        };
+        if claimed {
+            let finish = FinishStart { state: self.state, frame: self.frame };
+            (self.marker)(self.frame, Kind::SubmitStart);
+            return finish.finish_presenting();
+        }
+        true
+    }
+
+    /// Marks the frame's submission start before its own GPU work executes,
+    /// waiting for any competing submitter's in-flight `SubmitStart` first.
+    #[allow(dead_code)]
+    pub(crate) fn start(&self) {
+        let _ = self.ensure_started();
+    }
+
     /// Ends submission after the last composition list has been sent.
     pub(crate) fn submitted(&mut self) {
-        if !self.submitted && self.id() != 0 {
+        if !self.submitted && self.ensure_started() {
             pace::pay_submit(Some(self.frame));
             (self.marker)(self.frame, Kind::SubmitEnd);
         }
@@ -887,9 +1075,12 @@ impl<'a> Presentation<'a> {
 
     fn clear(&mut self) {
         if self.frame != 0 {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self.state.lock();
             if state.presenting == self.frame {
                 state.presenting = 0;
+            }
+            if state.unstarted == self.frame {
+                state.unstarted = 0;
             }
             self.frame = 0;
         }
@@ -1090,37 +1281,45 @@ mod tests {
 
     #[test]
     fn reflex_markers_bracket_present_after_submission_with_one_fg_token() {
-        let state = Mutex::new(Submitting {
+        let state = State::new(Submitting {
             active: true,
             last: 42,
             posted: VecDeque::from([(41, true), (42, false)]),
             ..Default::default()
         });
-        assert_eq!(state.lock().unwrap().begin_submission(), 41);
+        assert_eq!(state.lock().begin_submission(), 41);
         let events = StdMutex::new(Vec::new());
         let mark = |frame, kind| events.lock().unwrap().push((frame, kind));
         let mut present = Presentation::begin(&state, &mark);
         assert!(events.lock().unwrap().is_empty());
         present.submitted();
-        assert_eq!(*events.lock().unwrap(), [(41, Kind::SubmitEnd)]);
+        assert_eq!(*events.lock().unwrap(), [(41, Kind::SubmitStart), (41, Kind::SubmitEnd)]);
         assert_eq!(present.pin(), 41);
         let result = present.present(|| {
-            assert_eq!(*events.lock().unwrap(), [(41, Kind::SubmitEnd), (41, Kind::PresentStart)]);
-            assert_eq!(state.lock().unwrap().presenting, 41);
+            assert_eq!(
+                *events.lock().unwrap(),
+                [(41, Kind::SubmitStart), (41, Kind::SubmitEnd), (41, Kind::PresentStart)]
+            );
+            assert_eq!(state.lock().presenting, 41);
             -1
         });
         assert_eq!(result, -1);
         assert_eq!(present.id(), 0);
         assert_eq!(
             *events.lock().unwrap(),
-            [(41, Kind::SubmitEnd), (41, Kind::PresentStart), (41, Kind::PresentEnd)]
+            [
+                (41, Kind::SubmitStart),
+                (41, Kind::SubmitEnd),
+                (41, Kind::PresentStart),
+                (41, Kind::PresentEnd),
+            ]
         );
-        assert_eq!(state.lock().unwrap().begin_submission(), 42);
+        assert_eq!(state.lock().begin_submission(), 42);
     }
 
     #[test]
     fn reflex_mode_reset_respects_pinned_tokens_and_invalidates_stale_frames() {
-        let state = Mutex::new(Submitting {
+        let state = State::new(Submitting {
             active: true,
             last: 61,
             current: Some((61, true)),
@@ -1131,19 +1330,20 @@ mod tests {
         let mut present = Presentation::begin(&state, &mark);
         present.submitted();
         let sleep = Token::tick(&state).expect("active tick");
-        assert_eq!(state.lock().unwrap().reset(), None);
+        assert_eq!(state.reset(), None);
         assert_eq!(sleep.frame, 62);
         let tag = present.pin();
         drop(sleep);
-        assert_eq!(state.lock().unwrap().reset(), None);
+        assert_eq!(state.reset(), None);
         assert_eq!(tag, 61);
-        present.present(|| assert_eq!(state.lock().unwrap().reset(), None));
+        present.present(|| assert_eq!(state.reset(), None));
         assert_eq!(
             *events.lock().unwrap(),
             [(61, Kind::SubmitEnd), (61, Kind::PresentStart), (61, Kind::PresentEnd)]
         );
         let mut stale = Presentation::begin(&state, &mark);
-        assert_eq!(state.lock().unwrap().reset(), Some(63));
+        assert_eq!(state.reset(), Some(63));
+        assert_eq!(state.lock().last_presented, 63);
         assert_eq!(stale.pin(), 0);
         assert_eq!(stale.present(|| 17), 17);
         assert_eq!(events.lock().unwrap().len(), 3);
@@ -1151,7 +1351,7 @@ mod tests {
 
     #[test]
     fn reflex_submit_end_precedes_fence_wait_only_on_success() {
-        let state = Mutex::new(Submitting { active: true, ..Default::default() });
+        let state = State::new(Submitting { active: true, ..Default::default() });
         let events = StdMutex::new(Vec::new());
         let mark = |frame, kind| events.lock().unwrap().push((frame, kind));
         let mut present = Presentation::begin(&state, &mark);
@@ -1168,6 +1368,41 @@ mod tests {
             *events.lock().unwrap(),
             [(1, Kind::SubmitEnd), (1, Kind::PresentStart), (1, Kind::PresentEnd)]
         );
+    }
+
+    #[test]
+    fn reflex_present_ids_stay_monotonic_and_clear_abandoned_unstarted() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Presentation<'static>>();
+
+        let state = State::new(Submitting {
+            active: true,
+            last: 12,
+            last_presented: 12,
+            posted: VecDeque::from([(11, true), (12, true), (15, true)]),
+            ..Default::default()
+        });
+        assert_eq!(state.lock().begin_submission(), 15);
+        assert_eq!(state.lock().unstarted, 15);
+        let events = StdMutex::new(Vec::new());
+        let mark = |frame, kind| events.lock().unwrap().push((frame, kind));
+        let mut p15 = Presentation::begin(&state, &mark);
+        assert_eq!(p15.id(), 15);
+        state.lock().unstarted = 15;
+        p15.clear();
+        assert_eq!(state.lock().unstarted, 0);
+
+        state.lock().current = Some((14, true));
+        let p_fresh = Presentation::begin(&state, &mark);
+        assert_eq!(p_fresh.id(), 16);
+        assert_eq!(state.lock().last_presented, 16);
+        drop(p_fresh);
+
+        state.lock().posted.push_back((17, true));
+        assert_eq!(state.lock().begin_submission(), 17);
+        start_submission(&state, &mark);
+        start_submission(&state, &mark);
+        assert_eq!(*events.lock().unwrap(), [(17, Kind::SubmitStart)]);
     }
 
     #[test]
