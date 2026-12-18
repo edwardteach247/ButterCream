@@ -3968,6 +3968,7 @@ pub(crate) fn view(handle: u64) -> Option<View> {
 /// `matches!(view(handle), Some(View::Placed(_, resource, _)) if resource[0] == 1)`
 /// without constructing or cloning a 128-byte [`View`] on the hot `heap_pass`
 /// `defer_taken` path.
+#[cfg(test)]
 pub(crate) fn is_live_placed_buffer(handle: u64) -> bool {
     if handle == 0 {
         return false;
@@ -4005,7 +4006,7 @@ pub(crate) fn is_live_placed_buffer(handle: u64) -> bool {
     }
 }
 
-/// Like [`is_live_placed_buffer`], caching kind-0 (`VIEWS` table entry) liveness
+/// Like `is_live_placed_buffer`, caching kind-0 (`VIEWS` table entry) liveness
 /// by `(generation << 32) | i` across one `heap_pass` `slots.retain` pass so
 /// thousands of stale slots sharing view-table entries acquire `VIEWS.read()`
 /// at most once per unique entry.
