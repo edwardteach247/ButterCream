@@ -9261,10 +9261,11 @@ impl Module {
                             if kinds_apart(&index_kinds, p, v) {
                                 continue;
                             }
+                            let pk = index_kinds[p as usize];
                             if let V::Inst(i) = v
                                 && let Some(dst) = index_kinds.get_mut(i as usize)
                             {
-                                *dst |= index_kinds[p as usize];
+                                *dst |= pk;
                             }
                             repl[p as usize] = Some(v);
                             again = true;
