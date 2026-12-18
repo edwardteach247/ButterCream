@@ -4723,6 +4723,13 @@ fn presents_ahead() -> std::sync::MutexGuard<'static, Option<PresentsAhead>> {
     PRESENTS_AHEAD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// V5-A6: Lock-free accumulators for adaptive `LARP_FRAME_AHEAD` (`pacing.rs`),
+/// swapped every ~333 ms off the submit critical path in `Meter::frame()`.
+static ADAPTIVE_GPU_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ADAPTIVE_AIR_SUM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ADAPTIVE_LANDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ADAPTIVE_LAND_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A present sent ahead as submission `flown`, with `air` earlier ones not
 /// finished, whose `Present` took `call`.
 fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
@@ -4730,6 +4737,7 @@ fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
     if flown <= finished() {
         LAST_LANDED_FRAME.fetch_max(frame, Ordering::Release);
     }
+    ADAPTIVE_AIR_SUM.fetch_add(air, Ordering::Relaxed);
     let mut p = presents_ahead();
     let p = p.get_or_insert_with(PresentsAhead::default);
     let us = call.as_micros() as u64;
@@ -4757,6 +4765,8 @@ fn presents_landed(last: u64) {
         max_frame = max_frame.max(frame);
         let us = since.elapsed().as_micros() as u64;
         p.land = (p.land.0 + 1, p.land.1 + us, p.land.2.max(us));
+        ADAPTIVE_LANDED.fetch_add(1, Ordering::Relaxed);
+        ADAPTIVE_LAND_US.fetch_add(us, Ordering::Relaxed);
     }
     if max_frame > 0 {
         LAST_LANDED_FRAME.fetch_max(max_frame, Ordering::Release);
@@ -14809,6 +14819,9 @@ static BATCH_EFFECTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// `LARP_FRAME_AHEAD`: whether `fence`'s signal of `value` (or later) is in the line with
 /// zero flights ahead of it that still land into title memory ("strict" release point).
 pub(crate) fn ahead_strict(fence: usize, value: u64) -> Option<bool> {
+    if crate::pacing::adaptive_suppresses_frame_ahead() {
+        return Some(false);
+    }
     if !SIDE_EVENTS_NONEMPTY.load(Ordering::Acquire) {
         return None;
     }
@@ -15508,7 +15521,9 @@ fn relay_worker() {
         }
         RELAY_WATCHING_MASK.store(0, Ordering::Relaxed);
         if !idle {
-            RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let wait_us = waiting.elapsed().as_micros() as u64;
+            RELAY_STATS[2].fetch_add(wait_us, Ordering::Relaxed);
+            ADAPTIVE_GPU_WAIT_US.fetch_add(wait_us, Ordering::Relaxed);
         }
     }
 }
@@ -26109,8 +26124,10 @@ impl Host {
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::Release);
         let gpu = prepared.elapsed();
+        let gpu_us = gpu.as_micros() as u64;
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
-        SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+        SUBMISSION_US[1].fetch_add(gpu_us, Ordering::Relaxed);
+        ADAPTIVE_GPU_WAIT_US.fetch_add(gpu_us, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
@@ -33300,18 +33317,123 @@ unsafe impl Send for PresentFlipJob {}
 /// Published waitable swapchain handle (`0` when disabled or under uncapped tearing)
 /// for Wave B.2 Unified Start-of-Frame Pacing (`reflex::tick_begin`).
 static WAITABLE_HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// V5-A6: Most recent (`N-1`) and previous (`N-2`) `GRAPHICS` queue fence values
+/// signalled by `present_inner`, used for lock-free uncapped-tearing Frame-Start
+/// fence gating when GPU-bound (`frame_ahead == 0`) with waitable swapchain OFF.
+static LAST_PRESENT_GFX_FENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PREV_PRESENT_GFX_FENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn record_present_gfx_fence(fence: u64) {
+    if fence != 0 {
+        let prev = LAST_PRESENT_GFX_FENCE.swap(fence, Ordering::AcqRel);
+        if prev != 0 {
+            PREV_PRESENT_GFX_FENCE.store(prev, Ordering::Release);
+        }
+    }
+}
+
+#[inline]
+fn should_use_uncapped_fence_gate(
+    waitable_active: bool,
+    infgpu: bool,
+    gpu_bound_zero_ahead: bool,
+    reflex_sleep_pacing: bool,
+    fg_active: bool,
+) -> bool {
+    !waitable_active && !infgpu && gpu_bound_zero_ahead && !reflex_sleep_pacing && !fg_active
+}
+
+#[inline]
+fn uncapped_tearing_fence_gate_active() -> bool {
+    should_use_uncapped_fence_gate(
+        WAITABLE_HANDLE.load(Ordering::Acquire) != 0,
+        crate::draw::infinite_gpu_sim() != crate::draw::InfiniteGpuSim::Off,
+        crate::pacing::should_gate_frame_start_fence(),
+        crate::reflex::is_sleep_pacing(),
+        crate::slfg::live()
+            || crate::xefg::presents()
+            || crate::dlssfg::running().is_some()
+            || crate::dlssfg::generated_each() != 0,
+    )
+}
+
+struct LocalFenceEvent(HANDLE);
+
+impl Drop for LocalFenceEvent {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: thread-owned Win32 event handle created by `CreateEventW`.
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+}
+
+/// Lock-free bounded GPU fence wait on `host.fences[GRAPHICS]` using a per-thread
+/// auto-reset Win32 event (zero mutex contention; single `GetCompletedValue` fast path).
+fn wait_graphics_fence_bounded(target: u64) {
+    if target == 0 || lost() {
+        return;
+    }
+    let Some(host) = host_if_initialized() else {
+        return;
+    };
+    let fence = &host.fences[crate::queues::GRAPHICS];
+    // SAFETY: `ID3D12Fence::GetCompletedValue` is free-threaded.
+    let cur = unsafe { fence.GetCompletedValue() };
+    if cur >= target || cur == u64::MAX {
+        return;
+    }
+    let _zone = larp_tracy::zone!("frame start: uncapped tearing present fence gate");
+    thread_local! {
+        static EVENT: LocalFenceEvent = {
+            // SAFETY: plain anonymous auto-reset event owned by this thread.
+            let h = unsafe { CreateEventW(None, false, false, None) }.unwrap_or_default();
+            LocalFenceEvent(h)
+        };
+    }
+    EVENT.with(|ev| {
+        if ev.0.is_invalid() {
+            return;
+        }
+        // SAFETY: free-threaded `SetEventOnCompletion` with this thread's own auto-reset event.
+        if unsafe { fence.SetEventOnCompletion(target, ev.0) }.is_ok() {
+            unsafe {
+                WaitForSingleObject(ev.0, 250);
+            }
+        }
+    });
+}
 
 /// Waits on the swapchain's frame-latency waitable object at Frame Start (before
 /// simulation reads input), never on `larp-submit` at frame end (Wave B.2 / Wall V2-12).
+/// Under uncapped tearing (`WAITABLE_HANDLE == 0`) when GPU-bound (`frame_ahead == 0`)
+/// and Reflex sleep is not pacing, gates on the prior presented frame's `GRAPHICS` fence (`V5-A6`).
 pub(crate) fn wait_waitable_frame_start() {
-    let raw = WAITABLE_HANDLE.load(Ordering::Acquire);
-    if raw == 0 || crate::draw::is_null_exec() {
+    if crate::draw::is_null_exec() {
         return;
     }
-    let _zone = larp_tracy::zone!("swap chain waitable latency (frame start)");
-    // SAFETY: live waitable handle published by `Presenter` and cleared before close.
-    unsafe {
-        WaitForSingleObject(windows::Win32::Foundation::HANDLE(raw as *mut _), 1000);
+    let raw = WAITABLE_HANDLE.load(Ordering::Acquire);
+    if raw != 0 {
+        let _zone = larp_tracy::zone!("swap chain waitable latency (frame start)");
+        // SAFETY: live waitable handle published by `Presenter` and cleared before close.
+        unsafe {
+            WaitForSingleObject(windows::Win32::Foundation::HANDLE(raw as *mut _), 1000);
+        }
+        return;
+    }
+    if uncapped_tearing_fence_gate_active() {
+        wait_graphics_fence_bounded(LAST_PRESENT_GFX_FENCE.load(Ordering::Acquire));
+    }
+}
+
+/// V5-A6: Submit-thread backpressure guard for `frame::wait()` under uncapped tearing.
+/// Waits only on `PREV_PRESENT_GFX_FENCE` (`N-2`) when GPU-bound (`frame_ahead == 0`)
+/// and neither waitable swapchain nor Reflex sleep is active, capping queued frames
+/// without stalling Frame `N` submission behind Frame `N-1`.
+pub(crate) fn wait_frame_origin_fence_gate() {
+    if uncapped_tearing_fence_gate_active() {
+        wait_graphics_fence_bounded(PREV_PRESENT_GFX_FENCE.load(Ordering::Acquire));
     }
 }
 
@@ -33706,6 +33828,8 @@ impl Plots {
 struct Meter {
     since: std::time::Instant,
     frames: u32,
+    adaptive_since: std::time::Instant,
+    adaptive_frames: u32,
     logged_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
@@ -33726,6 +33850,8 @@ impl Meter {
         Meter {
             since: now,
             frames: 0,
+            adaptive_since: now,
+            adaptive_frames: 0,
             logged_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
@@ -33790,7 +33916,22 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        self.adaptive_frames += 1;
         self.logged_frames += 1;
+        let adaptive_elapsed = self.adaptive_since.elapsed();
+        if adaptive_elapsed >= std::time::Duration::from_millis(333) {
+            let frames = std::mem::take(&mut self.adaptive_frames);
+            self.adaptive_since = std::time::Instant::now();
+            crate::pacing::observe_frame_ahead_window(crate::pacing::WindowSample {
+                wall_us: adaptive_elapsed.as_micros() as u64,
+                frames,
+                gpu_wait_us: ADAPTIVE_GPU_WAIT_US.swap(0, Ordering::Relaxed),
+                air_sum: ADAPTIVE_AIR_SUM.swap(0, Ordering::Relaxed),
+                landed: ADAPTIVE_LANDED.swap(0, Ordering::Relaxed),
+                land_us_sum: ADAPTIVE_LAND_US.swap(0, Ordering::Relaxed),
+                infgpu: crate::draw::infinite_gpu_sim() != crate::draw::InfiniteGpuSim::Off,
+            });
+        }
         self.plots.frame();
         crate::overlay::perf::frame();
         crate::cardzones::frame();
@@ -34990,6 +35131,9 @@ impl Host {
             };
             presentq::back_buffer_sent(self);
             presentq::handed(D3D12_RESOURCE_STATE_PRESENT);
+            if !pq_live && !crate::draw::is_null_exec() {
+                record_present_gfx_fence(self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire));
+            }
             if let Some(t0) = copy_t0 {
                 crate::hitch::record_extra(crate::hitch::Extra::PresentCopy, t0.elapsed().as_micros() as u64, frame);
             }
@@ -39937,6 +40081,32 @@ mod pending_write_tests {
         let wine = borderless_style(maximized, true);
         assert_eq!(wine & (WS_MAXIMIZE.0 as isize), 0);
         assert_ne!(wine & (WS_POPUP.0 as isize), 0);
+    }
+
+    #[test]
+    fn uncapped_tearing_fence_gate_honors_waitable_infgpu_reflex_and_fg_guards() {
+        // Active ONLY when waitable=off, infgpu=off, gpu_bound_zero_ahead=on, reflex_sleep=off, fg=off.
+        assert!(should_use_uncapped_fence_gate(false, false, true, false, false));
+        // Suppressed whenever waitable swapchain, infgpu, CPU-bound, Reflex sleep, or FG owns pacing.
+        assert!(!should_use_uncapped_fence_gate(true, false, true, false, false));
+        assert!(!should_use_uncapped_fence_gate(false, true, true, false, false));
+        assert!(!should_use_uncapped_fence_gate(false, false, false, false, false));
+        assert!(!should_use_uncapped_fence_gate(false, false, true, true, false));
+        assert!(!should_use_uncapped_fence_gate(false, false, true, false, true));
+
+        let saved_last = LAST_PRESENT_GFX_FENCE.swap(0, Ordering::AcqRel);
+        let saved_prev = PREV_PRESENT_GFX_FENCE.swap(0, Ordering::AcqRel);
+        record_present_gfx_fence(0);
+        assert_eq!(LAST_PRESENT_GFX_FENCE.load(Ordering::Acquire), 0);
+        assert_eq!(PREV_PRESENT_GFX_FENCE.load(Ordering::Acquire), 0);
+        record_present_gfx_fence(10);
+        assert_eq!(LAST_PRESENT_GFX_FENCE.load(Ordering::Acquire), 10);
+        assert_eq!(PREV_PRESENT_GFX_FENCE.load(Ordering::Acquire), 0);
+        record_present_gfx_fence(20);
+        assert_eq!(LAST_PRESENT_GFX_FENCE.load(Ordering::Acquire), 20);
+        assert_eq!(PREV_PRESENT_GFX_FENCE.load(Ordering::Acquire), 10);
+        LAST_PRESENT_GFX_FENCE.store(saved_last, Ordering::Release);
+        PREV_PRESENT_GFX_FENCE.store(saved_prev, Ordering::Release);
     }
 
     #[test]
