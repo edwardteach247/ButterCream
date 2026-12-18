@@ -505,6 +505,10 @@ extern "system" fn tiling(
     if l.thick {
         return E_NOTIMPL;
     }
+    // SAFETY: `count` is null or points to the caller's input entry count.
+    if !count.is_null() && unsafe { *count } != 0 && out.is_null() {
+        return E_INVALIDARG;
+    }
     let standard = l.first_tail_mip;
     let tail = standard < c.mips;
     let tail_tiles = match standard {

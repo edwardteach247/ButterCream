@@ -90,8 +90,29 @@ const BACKLOG: usize = 2400;
 /// (bits 4-5 of byte 7): 3, the right channel on the speaker.
 const ENABLE_SPEAKER_VOLUME: u8 = 0x20;
 const ENABLE_AUDIO_CONTROL: u8 = 0x80;
+const ENABLE_AUDIO_CONTROL2: u8 = 0x80;
 const SPEAKER_VOLUME: u8 = 0x64;
 const PATH_SPEAKER: u8 = 0x30;
+const SPEAKER_PREAMP: u8 = 0x02;
+const AUDIO_CONTROL2: usize = 37;
+
+/// Police-radio emitter route-6 hooks (`LARP_DS_POLICE_RADIO`, default ON;
+/// adapted from `57-larp-more-better` `af6892c`).
+const RADIO_GROUP_STORE: usize = 0xb9_a3bd;
+const RADIO_GROUP_STORE_BYTES: [u8; 9] = [0x66, 0x41, 0x89, 0x84, 0x24, 0x82, 0x03, 0x00, 0x00];
+const RADIO_ROUTE_STORE: [u8; 9] = [0x41, 0xc6, 0x84, 0x24, 0x94, 0x03, 0x00, 0x00, 0x06];
+const RADIO_UPDATE: usize = 0xb9_9f80;
+const RADIO_UPDATE_PROLOGUE: [u8; 19] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0x08,
+    0x04, 0x00, 0x00,
+];
+const RADIO_SOUND_B: usize = 0x18;
+const SOUND_OF_HANDLE: usize = 0x4da_31b0;
+const SOUND_OF_HANDLE_PROLOGUE: [u8; 5] = [0x44, 0x0f, 0xb6, 0x41, 0x06];
+const SOUND_STOP: usize = 0x95_19a0;
+const SOUND_STOP_PROLOGUE: [u8; 6] = [0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
+const SOUND_STOP_HASH: u32 = 0x7585_d45d;
+const RADIO_SEEN_MAX: usize = 64;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -111,12 +132,38 @@ static PAN_SEND_AT: AtomicUsize = AtomicUsize::new(0);
 /// it in the same routing call.
 static TV_GROUP: AtomicI32 = AtomicI32::new(-1);
 static CASE_AT: AtomicUsize = AtomicUsize::new(0);
+/// Linear gain applied to `Pad` speaker samples (`LARP_DS_SPEAKER_GAIN_DB`, default `0.0` dB).
+static SPEAKER_GAIN: AtomicU32 = AtomicU32::new(0x3f80_0000);
+/// Whether police radio routing is enabled and currently active (`RADIO_ROUTED` read by stub).
+static RADIO_ENABLED: AtomicBool = AtomicBool::new(false);
+static RADIO_ROUTED: AtomicU32 = AtomicU32::new(0);
+static RADIO_GEN: AtomicU32 = AtomicU32::new(0);
+static RADIO_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static RADIO_SEEN: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
 /// The group's samples from the mixer to the player.
 static RING: Mutex<VecDeque<f32>> = Mutex::new(VecDeque::new());
 
+fn off_word(raw: &str) -> bool {
+    matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+}
+
 /// `LARP_DS_SPEAKER=0` leaves the speaker out.
 fn enabled() -> bool {
-    std::env::var("LARP_DS_SPEAKER").map_or(true, |v| v.trim() != "0")
+    std::env::var("LARP_DS_SPEAKER").map_or(true, |v| !off_word(&v))
+}
+
+/// `LARP_DS_POLICE_RADIO=0` leaves police radio on the main TV output.
+fn police_radio_wanted() -> bool {
+    std::env::var("LARP_DS_POLICE_RADIO").map_or(true, |v| !off_word(&v))
+}
+
+fn speaker_gain_from_text(raw: Option<&str>) -> f32 {
+    let db = raw
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|db| db.is_finite())
+        .map(|db| db.clamp(-24.0, 24.0))
+        .unwrap_or(0.0);
+    10f32.powf(db / 20.0)
 }
 
 
@@ -162,7 +209,46 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         jump_site_local(base + SELECTOR_6, &SELECTOR_6_BYTES, selector_6 as *const () as usize)
             .map_err(|e| format!("the selector-6 case: {e}"))?;
     }
+    let gain = speaker_gain_from_text(std::env::var("LARP_DS_SPEAKER_GAIN_DB").ok().as_deref());
+    SPEAKER_GAIN.store(gain.to_bits(), Ordering::Relaxed);
     INSTALLED.store(true, Ordering::Release);
+    if police_radio_wanted() {
+        let radio_sites: [(usize, &[u8]); 4] = [
+            (RADIO_GROUP_STORE, &RADIO_GROUP_STORE_BYTES),
+            (RADIO_UPDATE, &RADIO_UPDATE_PROLOGUE),
+            (SOUND_OF_HANDLE, &SOUND_OF_HANDLE_PROLOGUE),
+            (SOUND_STOP, &SOUND_STOP_PROLOGUE),
+        ];
+        // SAFETY: caller guarantees mapped build 1.0.2.1 image before title threads run.
+        let radio_match = radio_sites.iter().all(|&(rva, bytes)| unsafe {
+            std::slice::from_raw_parts((base + rva) as *const u8, bytes.len()) == bytes
+        });
+        if radio_match {
+            // SAFETY: verified sites; `RADIO_UPDATE_PROLOGUE` has only pushes and `sub rsp, 0x408`.
+            let hooked = unsafe {
+                larp_loader::detour(
+                    base + RADIO_UPDATE,
+                    &RADIO_UPDATE_PROLOGUE,
+                    &[],
+                    radio_update as *const () as usize,
+                    &RADIO_ORIGINAL,
+                )
+                .and_then(|()| {
+                    larp_loader::call_stub(
+                        base + RADIO_GROUP_STORE,
+                        &RADIO_GROUP_STORE_BYTES,
+                        &radio_store_stub(),
+                    )
+                })
+            };
+            match hooked {
+                Ok(()) => RADIO_ENABLED.store(true, Ordering::Release),
+                Err(e) => tracing::warn!(error = %e, "DualSense: speaker: police radio hook skipped"),
+            }
+        } else {
+            tracing::debug!("DualSense: speaker: police radio hook sites differ; skipping");
+        }
+    }
     Ok(())
 }
 
@@ -352,12 +438,70 @@ extern "system" fn selector_6() {
     )
 }
 
+/// Runs the displaced police-radio group store and, while `RADIO_ROUTED != 0`,
+/// sets its output selector to 6 (`Pad`) without clobbering registers or flags.
+fn radio_store_stub() -> Vec<u8> {
+    let mut code = Vec::with_capacity(48);
+    code.extend_from_slice(&RADIO_GROUP_STORE_BYTES);
+    code.extend_from_slice(&[0x50, 0x9c]); // push rax; pushfq
+    code.extend_from_slice(&[0x48, 0xb8]); // mov rax, &RADIO_ROUTED
+    code.extend_from_slice(&(&RADIO_ROUTED as *const AtomicU32 as u64).to_le_bytes());
+    code.extend_from_slice(&[0x83, 0x38, 0x00]); // cmp dword [rax], 0
+    code.extend_from_slice(&[0x74, RADIO_ROUTE_STORE.len() as u8]); // je skip
+    code.extend_from_slice(&RADIO_ROUTE_STORE); // mov byte [r12 + 0x394], 6
+    code.extend_from_slice(&[0x9d, 0x58, 0xc3]); // popfq; pop rax; ret
+    code
+}
+
+fn radio_needs_restart(seen: &mut Vec<(usize, u32)>, emitter: usize, generation: u32) -> bool {
+    if generation == 0 {
+        return false;
+    }
+    if let Some(entry) = seen.iter_mut().find(|(e, _)| *e == emitter) {
+        if entry.1 == generation {
+            return false;
+        }
+        entry.1 = generation;
+        return true;
+    }
+    if seen.len() >= RADIO_SEEN_MAX {
+        seen.remove(0);
+    }
+    seen.push((emitter, generation));
+    true
+}
+
+extern "system" fn radio_update(emitter: usize, a: usize, b: usize, c: usize) -> usize {
+    let generation = RADIO_GEN.load(Ordering::Relaxed);
+    let restart = emitter != 0 && radio_needs_restart(&mut lock(&RADIO_SEEN), emitter, generation);
+    let base = BASE.load(Ordering::Acquire);
+    if restart && base != 0 {
+        // SAFETY: verified `SOUND_OF_HANDLE` and `SOUND_STOP` prologues in build 1.0.2.1.
+        unsafe {
+            let sound_of: extern "system" fn(usize) -> usize = std::mem::transmute(base + SOUND_OF_HANDLE);
+            let stop: extern "system" fn(usize, u8, u32) = std::mem::transmute(base + SOUND_STOP);
+            let sound = sound_of(emitter + RADIO_SOUND_B);
+            if sound != 0 {
+                stop(sound, 1, SOUND_STOP_HASH);
+            }
+        }
+    }
+    // SAFETY: trampoline populated by `larp_loader::detour` before enabling the hook.
+    let original: extern "system" fn(usize, usize, usize, usize) -> usize =
+        unsafe { std::mem::transmute(RADIO_ORIGINAL.load(Ordering::Acquire)) };
+    original(emitter, a, b, c)
+}
+
 /// Whether selector 6 goes to `Pad` now, and the report's audio fields: set
 /// by the player while it plays the pad's USB audio (the speaker's
 /// channel), cleared when it stops.
 pub(super) fn route(on: bool) {
     let on = on && INSTALLED.load(Ordering::Acquire) && GROUP_ID.load(Ordering::Acquire) >= 0;
     if ROUTED.swap(u32::from(on), Ordering::AcqRel) != u32::from(on) {
+        let radio = u32::from(on && RADIO_ENABLED.load(Ordering::Acquire));
+        if RADIO_ROUTED.swap(radio, Ordering::AcqRel) != radio {
+            RADIO_GEN.fetch_add(1, Ordering::Relaxed);
+        }
         if on {
             EVER.store(true, Ordering::Relaxed);
             tracing::info!("DualSense: speaker: selector 6 (phone, calls, radio) on the pad's speaker and the television, as on the PS5");
@@ -405,6 +549,10 @@ pub(super) fn set_report(e: &mut [u8], audio: Audio) {
             e[0] |= ENABLE_AUDIO_CONTROL | ENABLE_SPEAKER_VOLUME;
             e[5] = SPEAKER_VOLUME;
             e[7] = (e[7] & !0x30) | PATH_SPEAKER;
+            if e.len() > AUDIO_CONTROL2 {
+                e[1] |= ENABLE_AUDIO_CONTROL2;
+                e[AUDIO_CONTROL2] = SPEAKER_PREAMP;
+            }
         }
         Audio::Restored => {
             e[0] |= ENABLE_AUDIO_CONTROL;
@@ -444,7 +592,14 @@ pub(super) unsafe fn take(group: usize) {
         if super::logging() {
             stats::input(samples);
         }
-        ring.extend(samples.iter().map(|&s| if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 }));
+        let gain = f32::from_bits(SPEAKER_GAIN.load(Ordering::Relaxed));
+        ring.extend(samples.iter().map(|&s| {
+            if s.is_finite() {
+                (s * gain).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        }));
         let over = ring.len().saturating_sub(BACKLOG);
         if over > 0 {
             ring.drain(..over);
@@ -548,7 +703,7 @@ mod tests {
         e[0] = 0x0d;
         e[10] = 0x21;
         set_report(&mut e, Audio::Speaker);
-        assert_eq!((e[0], e[5], e[7], e[10]), (0x0d | 0xa0, 0x64, 0x30, 0x21));
+        assert_eq!((e[0], e[1], e[5], e[7], e[10], e[AUDIO_CONTROL2]), (0x0d | 0xa0, 0x80, 0x64, 0x30, 0x21, SPEAKER_PREAMP));
         set_report(&mut e, Audio::Restored);
         assert_eq!(e[7] & 0x30, 0);
         assert_eq!(e[0] & 0x80, 0x80);
@@ -565,5 +720,23 @@ mod tests {
         assert_eq!(audio(Audio::Untouched, false), Audio::Untouched);
         assert_eq!(audio(Audio::Speaker, false), Audio::Restored);
         assert_eq!(audio(Audio::Restored, false), Audio::Untouched);
+    }
+
+    #[test]
+    fn speaker_gain_and_radio_stub_are_well_formed() {
+        assert!((speaker_gain_from_text(None) - 1.0).abs() < 1e-6);
+        assert!((speaker_gain_from_text(Some("6")) - 10f32.powf(6.0 / 20.0)).abs() < 1e-4);
+        assert!((speaker_gain_from_text(Some("999")) - 10f32.powf(24.0 / 20.0)).abs() < 1e-4);
+        assert!((speaker_gain_from_text(Some("-999")) - 10f32.powf(-24.0 / 20.0)).abs() < 1e-6);
+        let stub = radio_store_stub();
+        assert_eq!(&stub[..9], &RADIO_GROUP_STORE_BYTES);
+        let end = stub.len();
+        assert_eq!(&stub[end - 3..], &[0x9d, 0x58, 0xc3]);
+        assert_eq!(&stub[end - 3 - RADIO_ROUTE_STORE.len()..end - 3], &RADIO_ROUTE_STORE);
+        let mut seen = Vec::new();
+        assert!(!radio_needs_restart(&mut seen, 0x1000, 0));
+        assert!(radio_needs_restart(&mut seen, 0x1000, 1));
+        assert!(!radio_needs_restart(&mut seen, 0x1000, 1));
+        assert!(radio_needs_restart(&mut seen, 0x1000, 2));
     }
 }

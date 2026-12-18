@@ -17,7 +17,7 @@
 //! goes to the right stick as before. Nothing is hooked unless the hook's
 //! prologue matches that build's bytes.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -41,6 +41,12 @@ const HUD_STD_STATE_VFN: usize = 0x04df_8430;
 const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): weapon / equipment / radio wheel
 const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
+
+/// Opt-in camera FOV handoff hook (`LARP_FOV_ZOOM=1`, `57-larp-more-better` PR #25 `e747ec0`).
+const FOV_PUBLISH_CALL: usize = 0x00c6_cb20;
+const FOV_PUBLISH_TARGET: usize = 0x00f5_1cb0;
+const FOV_PUBLISH_LEA_RCX: [u8; 8] = [0x48, 0x8d, 0x8c, 0x24, 0xd0, 0x01, 0x00, 0x00];
+const CAM_FRAME_FOV_OFF: usize = 0x50;
 
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
@@ -100,7 +106,24 @@ static CAM_DY: AtomicI32 = AtomicI32::new(0);
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 /// Last hand-out state, for a second camera blending in the same engine tick.
 static BLEND_LATCH: Mutex<BlendLatch> = Mutex::new(BlendLatch::new());
+static LIVE_FOV_BITS: AtomicU32 = AtomicU32::new(0);
+static BASE_FOV_BITS: AtomicU32 = AtomicU32::new(0);
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// Opt-in focal-length FOV zoom sensitivity scaling (`LARP_FOV_ZOOM=1`, default OFF).
+static FOV_ZOOM_WANTED: LazyLock<bool> = LazyLock::new(|| {
+    std::env::var("LARP_FOV_ZOOM")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+});
+/// Optional multiplier for focal-length FOV zoom sensitivity (`LARP_ZOOM_SENS`, default `1.0`).
+static ZOOM_SENS_MULT: LazyLock<f32> = LazyLock::new(|| {
+    std::env::var("LARP_ZOOM_SENS")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(1.0)
+        .clamp(0.1, 4.0)
+});
 
 /// `LARP_MOUSE_CAMERA=direct`, with mouse and keyboard on.
 static WANTED: LazyLock<bool> = LazyLock::new(|| {
@@ -193,7 +216,17 @@ fn note_hud_menu(last: &AtomicU8, state: HudMenuState) -> bool {
     changed
 }
 
-/// Refreshes the cached radial-wheel state from the 8 ms input poll thread.
+/// Refreshes and returns whether any UI/pause/shop menu or radial wheel is active.
+pub fn refresh_ui_or_wheel_cache() -> bool {
+    let (wheel, hud_menu) = refresh_hud_state_cache();
+    wheel || hud_menu.blocks_vehicle_overrides()
+}
+
+/// Whether any UI/pause/shop menu or radial wheel is currently active.
+pub fn is_ui_or_wheel_active() -> bool {
+    let (wheel, hud_menu) = query_hud_state();
+    wheel || hud_menu.blocks_vehicle_overrides()
+}
 #[allow(dead_code)]
 pub fn refresh_radial_wheel_cache() -> bool {
     refresh_hud_state_cache().0
@@ -300,8 +333,13 @@ fn look_returned(block: u64) {
         unsafe {
             let zoom_x = (block as *const u8).add(0x30).cast::<f32>().read_unaligned();
             let zoom_y = (block as *const u8).add(0x34).cast::<f32>().read_unaligned();
-            let sx = if zoom_x.is_finite() && (0.02..=2.0).contains(&zoom_x) { zoom_x } else { 1.0 };
-            let sy = if zoom_y.is_finite() && (0.02..=2.0).contains(&zoom_y) { zoom_y } else { 1.0 };
+            // Widen the lower bound from 0.02 to 0.002 so high-zoom scopes do not snap back to 1.0
+            // (`57-larp-more-better` PR #25 `e747ec0`).
+            let (raw_sx, raw_sy) = (
+                if zoom_x.is_finite() && (0.002..=2.0).contains(&zoom_x) { zoom_x } else { 1.0 },
+                if zoom_y.is_finite() && (0.002..=2.0).contains(&zoom_y) { zoom_y } else { 1.0 },
+            );
+            let (sx, sy) = fov_zoom_scale(raw_sx, raw_sy);
             // Z up, right handed: the mouse right (+dx) turns clockwise
             // (-heading), the mouse up (-dy) raises the pitch.
             let dh = -(dx as f32) * sens * sx;
@@ -495,6 +533,43 @@ fn query_hud_state() -> (bool, HudMenuState) {
     }
 }
 
+unsafe extern "C" fn fov_published(regs: *mut larp_loader::callhook::Regs) {
+    // SAFETY: `callhook::redirect_call` verified `lea rcx, [rsp+0x1d0]; call 0x00f5_1cb0`.
+    let frame = unsafe { (*regs).rcx };
+    if !ptr_ok(frame) {
+        return;
+    }
+    // SAFETY: `frame` points to the live camera frame struct with vertical FOV at `+0x50`.
+    let fov = unsafe { ((frame as usize + CAM_FRAME_FOV_OFF) as *const f32).read_unaligned() };
+    if fov.is_finite() && (1.0..=130.0).contains(&fov) {
+        LIVE_FOV_BITS.store(fov.to_bits(), Ordering::Relaxed);
+        if !mouse::right_mouse_held() && (35.0..=120.0).contains(&fov) {
+            BASE_FOV_BITS.store(fov.to_bits(), Ordering::Relaxed);
+        }
+    }
+}
+
+fn fov_zoom_scale(raw_sx: f32, raw_sy: f32) -> (f32, f32) {
+    if !*FOV_ZOOM_WANTED {
+        return (raw_sx, raw_sy);
+    }
+    let live_fov = f32::from_bits(LIVE_FOV_BITS.load(Ordering::Relaxed));
+    let base_raw = f32::from_bits(BASE_FOV_BITS.load(Ordering::Relaxed));
+    let base_fov = if base_raw.is_finite() && (35.0..=120.0).contains(&base_raw) {
+        base_raw
+    } else {
+        54.0
+    };
+    if live_fov.is_finite() && (1.0..130.0).contains(&live_fov) && live_fov < base_fov * 0.92 {
+        let half_tan = |deg: f32| (f64::from(deg).to_radians() * 0.5).tan();
+        let ratio = (half_tan(live_fov) / half_tan(base_fov)).clamp(0.005, 1.0) as f32;
+        let scaled = (ratio * *ZOOM_SENS_MULT).clamp(0.002, 2.0);
+        (scaled, scaled)
+    } else {
+        (raw_sx, raw_sy)
+    }
+}
+
 /// Whether the title shows its weapon / equipment / radio wheel
 /// (`hud_quick_select`), and no pause or shop menu.
 pub fn is_radial_wheel_active() -> bool {
@@ -535,6 +610,22 @@ pub unsafe fn install(base: usize) {
         return;
     }
     BASE.store(base, Ordering::Release);
+    if *FOV_ZOOM_WANTED
+        && img_size > FOV_PUBLISH_CALL + 5
+        && bytes(base, FOV_PUBLISH_CALL - 8, FOV_PUBLISH_LEA_RCX.len()) == FOV_PUBLISH_LEA_RCX
+    {
+        // SAFETY: byte-verified `lea rcx, [rsp+0x1d0]; call 0x00f5_1cb0` on build 1.0.2.1;
+        // `fov_published` does not modify `regs.ret`.
+        match unsafe {
+            larp_loader::callhook::redirect_call(base + FOV_PUBLISH_CALL, base + FOV_PUBLISH_TARGET, fov_published)
+        } {
+            Ok(()) => tracing::info!(
+                mult = *ZOOM_SENS_MULT,
+                "mouse zoom: focal-length FOV handoff hook installed (LARP_FOV_ZOOM=1)"
+            ),
+            Err(e) => tracing::warn!(error = %e, "mouse zoom: FOV handoff hook skipped"),
+        }
+    }
     // SAFETY: `LOOK_PULL_PROLOGUE` is 8 pure push bytes with zero RIP-relative operands;
     // `detour` runs `look_detour` with balanced CALL/RET (zero RSB poisoning, `W8A-9`).
     match unsafe {

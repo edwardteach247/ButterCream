@@ -715,6 +715,70 @@ fn current_thread() -> *mut c_void {
     host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void)()
 }
 
+/// Selects the highest allowed logical processor (secondary SMT sibling when
+/// SMT is active) on the last `1..=3` physical cores for soft background hints.
+/// Returns an empty list on CPUs with fewer than 4 physical cores
+/// (origin `skuza-oss/vodka` PR #3364, via `16-darlinglucia` `c75b97f`, GPL-3.0-or-later).
+fn background_ideal_cpus(cores: &[(u8, u64)], allowed: u64) -> Vec<u32> {
+    if cores.len() < 4 || allowed == 0 {
+        return Vec::new();
+    }
+    let tail = (cores.len() / 2).clamp(1, 3);
+    let mut cpus = Vec::with_capacity(tail);
+    for &(_, siblings) in cores.iter().rev().take(tail) {
+        let usable = siblings & allowed;
+        if usable != 0 {
+            cpus.push(63u32 - usable.leading_zeros());
+        }
+    }
+    cpus
+}
+
+/// Parses `LARP_DSTORAGE_TAIL_SMT` (strictly opt-in; default OFF).
+fn tail_smt_opt_in(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Applies a soft `SetThreadIdealProcessor` hint for background DirectStorage
+/// workers on uniform SMT CPUs (e.g. 6C/12T or 8C/16T where [`bound_to`] is `None`)
+/// when `LARP_DSTORAGE_TAIL_SMT=1` (opt-in OFF by default).
+pub(crate) fn prefer_background_ideal_core(worker_idx: usize) {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        tail_smt_opt_in(std::env::var("LARP_DSTORAGE_TAIL_SMT").ok().as_deref())
+    });
+    if !enabled || mode() == Mode::Free || bound_to().is_some() {
+        return;
+    }
+    static TARGETS: OnceLock<Vec<u32>> = OnceLock::new();
+    let targets = TARGETS.get_or_init(|| {
+        let Ok(cores) = classed_cores() else {
+            return Vec::new();
+        };
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        if get(process, &mut allowed, &mut system) == 0 {
+            return Vec::new();
+        }
+        let cpus = background_ideal_cpus(&cores, allowed as u64);
+        if !cpus.is_empty() {
+            let mask = cpus.iter().fold(0u64, |acc, &cpu| acc | (1u64 << cpu));
+            tracing::info!(
+                cpus = listed(mask),
+                "thread placement: background DirectStorage workers prefer tail SMT siblings (LARP_DSTORAGE_TAIL_SMT)"
+            );
+        }
+        cpus
+    });
+    if targets.is_empty() {
+        return;
+    }
+    let cpu = targets[worker_idx % targets.len()];
+    let set_ideal = host!("kernel32.dll", "SetThreadIdealProcessor": extern "system" fn(*mut c_void, u32) -> u32);
+    let _ = set_ideal(current_thread(), cpu);
+}
+
 /// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
 const FTZ_DAZ: u32 = 0x8000 | 0x0040;
 
@@ -1315,6 +1379,46 @@ pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i3
     done
 }
 
+/// The title's `SetThreadPriorityBoost` calls: all, asking boost off, held back.
+static THREAD_BOOST_CALLS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// `SetThreadPriorityBoost` interception sharing `LARP_PRIORITY_BOOST`
+/// (adapted from `TrustNo1/Darner` `31fd6961`, GPL-3.0-or-later).
+pub extern "system" fn SetThreadPriorityBoost(thread: *mut c_void, disable: i32) -> i32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let set = host!("kernel32.dll", "SetThreadPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32);
+    let mode = boost_mode();
+    if mode == Boost::Off {
+        return set(thread, disable);
+    }
+    let n = THREAD_BOOST_CALLS[0].fetch_add(1, Relaxed) + 1;
+    if disable != 0 {
+        THREAD_BOOST_CALLS[1].fetch_add(1, Relaxed);
+    }
+    if disable != 0 && mode == Boost::Keep {
+        THREAD_BOOST_CALLS[2].fetch_add(1, Relaxed);
+        if n <= 4 {
+            tracing::info!(
+                disable,
+                calls = n,
+                "priority boost (LARP_PRIORITY_BOOST=keep): title SetThreadPriorityBoost asked wake boost off; answered done, not passed on"
+            );
+        }
+        return 1;
+    }
+    let done = set(thread, disable);
+    if n <= 4 {
+        tracing::info!(
+            disable,
+            done,
+            calls = n,
+            "priority boost (LARP_PRIORITY_BOOST={}): title SetThreadPriorityBoost passed on as asked",
+            boost_text()
+        );
+    }
+    done
+}
+
 fn boost_start() {
     if boost_mode() == Boost::Off {
         return;
@@ -1346,6 +1450,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(SetThreadPriority),
             hle_export!(CreateThread),
             hle_export!(SetProcessPriorityBoost),
+            hle_export!(SetThreadPriorityBoost),
         ],
     }
 }

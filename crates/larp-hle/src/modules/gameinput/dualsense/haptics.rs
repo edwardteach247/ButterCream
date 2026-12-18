@@ -583,7 +583,9 @@ mod player {
             let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let list = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
             for i in 0..list.GetCount()? {
-                let device = list.Item(i)?;
+                let Ok(device) = list.Item(i) else {
+                    continue;
+                };
                 let Ok(store) = device.OpenPropertyStore(STGM_READ) else {
                     continue;
                 };
@@ -600,13 +602,30 @@ mod player {
                 if !(name.contains("DualSense") || name.contains("Wireless Controller")) {
                     continue;
                 }
-                let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-                let format = client.GetMixFormat()?;
+                let client: IAudioClient = match device.Activate(CLSCTX_ALL, None) {
+                    Ok(client) => client,
+                    Err(error) => {
+                        tracing::debug!(name, %error, "DualSense: haptics: skipping unavailable controller endpoint");
+                        continue;
+                    }
+                };
+                let format = match client.GetMixFormat() {
+                    Ok(format) if !format.is_null() => format,
+                    Ok(_) => {
+                        tracing::debug!(name, "DualSense: haptics: skipping controller endpoint with null mix format");
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::debug!(name, %error, "DualSense: haptics: skipping controller endpoint whose mix format failed");
+                        continue;
+                    }
+                };
                 let channels = (*format).nChannels;
                 CoTaskMemFree(Some(format as *const _));
                 if channels == 4 {
                     return Ok(Some((device, name)));
                 }
+                tracing::debug!(name, channels, "DualSense: haptics: skipping non-4-channel controller endpoint");
             }
             Ok(None)
         }
@@ -649,6 +668,10 @@ mod player {
         unsafe {
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
             let format = client.GetMixFormat()?;
+            if format.is_null() {
+                tracing::warn!(name, "DualSense: haptics: controller returned null mix format; retrying");
+                return Ok(true);
+            }
             let f = *format;
             let float = f.wFormatTag == FLOAT_TAG
                 || (f.wFormatTag == EXTENSIBLE_TAG
