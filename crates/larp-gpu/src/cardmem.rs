@@ -186,6 +186,12 @@ impl Figures {
         self.budget.saturating_sub(margin.max(MARGIN_LEAST))
     }
 
+    /// Whether current usage exceeds the active non-zero budget.
+    #[inline]
+    pub(crate) fn over_budget(&self) -> bool {
+        self.budget != 0 && self.used > self.budget
+    }
+
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
@@ -233,7 +239,9 @@ fn uma_budget_cap_for(dedicated: u64, shared: u64, os_total: u64, full_uma_mode:
         return 0;
     }
     let total_uma = dedicated.saturating_add(os_total);
-    if total_uma >= (28 << 30) {
+    if total_uma >= (56 << 30) {
+        dedicated.max(20 << 30)
+    } else if total_uma >= (28 << 30) {
         dedicated.max(15 << 30)
     } else if total_uma >= (20 << 30) {
         10_752 << 20
@@ -341,6 +349,7 @@ impl Snapshot {
 
 /// Checks `used + grown + bytes <= target` without u64 overflow (`02-larpcity #6911`).
 #[inline]
+#[cfg(test)]
 fn fits_growth(used: u64, grown: u64, bytes: u64, target: u64) -> bool {
     u128::from(used) + u128::from(grown) + u128::from(bytes) <= u128::from(target)
 }
@@ -801,7 +810,8 @@ pub(crate) fn pressure_tick() {
     let fig = cached_figures().filter(|f| f.budget != 0);
     if let Some(f) = fig {
         repromote_after_spill(f);
-        let _ = crate::pager::elastic_tick(f.used, f.target());
+        let elastic_cap = elastic_cap_for(f, ASKED.load(Relaxed));
+        let _ = crate::pager::elastic_tick(f.used, elastic_cap);
     }
     if tracing::enabled!(tracing::Level::INFO) {
         let now_ms = spike_now_ms();
@@ -868,16 +878,46 @@ pub fn texture_drop_status() -> String {
     }
 }
 
+/// Elastic streaming ceiling by VRAM tier (`48-amer 77c3047` cherry-pick):
+/// on unasked `6.5..=9 GiB` (8 GB-class) GPUs, cap the elastic target at
+/// `(budget - 384 MiB).min(6,400 MiB)` (never above `f.target()`) so DLSS/FG
+/// stays clear of the ~7 GB WDDM paging cliff.
+#[inline]
+fn elastic_cap_for(f: Figures, asked: u64) -> u64 {
+    let default_cap = f.target();
+    if asked == 0 && f.budget > (6_656 << 20) && f.budget <= (9_216 << 20) {
+        let safe_8gb = f.budget.saturating_sub(384 << 20).min(6_400 << 20);
+        return default_cap.min(safe_8gb);
+    }
+    default_cap
+}
+
+/// Whether the parts together (usage, copies placed and heaps grown since the
+/// look, and requested bytes) stay within `target` without wrapping (`47-clancy-larp 88e7a72`).
+#[inline]
+fn stays_under(target: u64, parts: [u64; 4]) -> bool {
+    parts
+        .iter()
+        .try_fold(0u64, |total, &part| total.checked_add(part))
+        .is_some_and(|total| total <= target)
+}
+
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
 /// what those heaps grew by since the frame's look, stays at or under the
-/// target. With no figures, they may.
+/// target. On AMD cards, also include `PLACED_SINCE` (`47-clancy-larp 88e7a72` /
+/// `VODKA 19c68e6`). With no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(s), at_look) = look() else { return true };
     if s.local.budget == 0 {
         return true;
     }
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    fits_growth(s.local.used, grown, bytes, s.local.target())
+    let placed = if crate::host::host_if_initialized().is_some_and(|h| h.is_amd()) {
+        PLACED_SINCE.load(Relaxed)
+    } else {
+        0
+    };
+    stays_under(s.local.target(), [s.local.used, placed, grown, bytes])
 }
 
 /// Whether the card should use low-VRAM limits (`budget < LOW_VRAM_UNDER`, or
@@ -930,40 +970,58 @@ fn placeable_cap(budget: u64, low_vram: bool) -> u64 {
 /// `1..=2048` overrides): lowers the copy-placement cap on cards under 13 GiB so
 /// NGX / Streamline features keep dedicated VRAM headroom.
 const DLSS_RESERVE_UNDER: u64 = 13 << 30;
-const DEFAULT_DLSS_RESERVE_MB: u64 = 512;
+const UPSCALER_ROOM: u64 = 512 << 20;
+const FG_BASE_ROOM: u64 = 512 << 20;
+const FG_EXTRA_FRAME_ROOM: u64 = 128 << 20;
 
-fn parse_dlss_reserve_mb(v: Option<&str>) -> u64 {
-    let Some(raw) = v.map(str::trim).filter(|s| !s.is_empty()) else {
-        return DEFAULT_DLSS_RESERVE_MB << 20;
-    };
+/// Explicit `LARP_DLSS_VRAM_RESERVE_MB` override (`None` = auto stacked RR+FG+MFG,
+/// `Some(0)` = disabled, `Some(bytes)` = fixed override in bytes).
+fn parse_dlss_reserve_override(v: Option<&str>) -> Option<u64> {
+    let raw = v.map(str::trim).filter(|s| !s.is_empty())?;
     if matches!(raw.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
-        return 0;
+        return Some(0);
     }
-    match raw.parse::<u64>() {
-        Ok(mb) if (1..=2048).contains(&mb) => mb << 20,
-        _ => DEFAULT_DLSS_RESERVE_MB << 20,
-    }
+    raw.parse::<u64>().ok().filter(|mb| (1..=2048).contains(mb)).map(|mb| mb << 20)
 }
 
-fn dlss_vram_reserve() -> u64 {
-    static RESERVE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *RESERVE.get_or_init(|| {
-        let bytes = parse_dlss_reserve_mb(std::env::var("LARP_DLSS_VRAM_RESERVE_MB").ok().as_deref());
-        if bytes > 0 {
+fn dlss_vram_reserve_override() -> Option<u64> {
+    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let ov = parse_dlss_reserve_override(std::env::var("LARP_DLSS_VRAM_RESERVE_MB").ok().as_deref());
+        if let Some(bytes) = ov {
             tracing::debug!(
                 reserve_mb = bytes >> 20,
-                "cardmem: reserving VRAM headroom under 13 GiB when DLSS RR or FG is active (LARP_DLSS_VRAM_RESERVE_MB=0 disables)"
+                "cardmem: VRAM feature reserve override (LARP_DLSS_VRAM_RESERVE_MB)"
             );
         }
-        bytes
+        ov
     })
 }
 
-fn rr_or_fg_active() -> bool {
-    crate::dlss::rr_active()
-        || crate::dlssfg::running().is_some()
-        || crate::dlssfg::asked_count() > 0
-        || crate::xefg::presents()
+/// Stacked NGX / Streamline / XeFG VRAM headroom (`vodka v0.7.6` via `16-darlinglucia c75b97f`):
+/// `512 MiB` RR + `512 MiB` FG + `128 MiB` per extra generated frame (capped at 2 extra for 4x MFG).
+#[inline]
+fn feature_reserve_bytes(rr: bool, fg_generated_each: u32) -> u64 {
+    let mut reserve = 0u64;
+    if rr {
+        reserve += UPSCALER_ROOM;
+    }
+    if fg_generated_each > 0 {
+        let extra = u64::from(fg_generated_each.saturating_sub(1).min(2));
+        reserve += FG_BASE_ROOM + extra * FG_EXTRA_FRAME_ROOM;
+    }
+    reserve
+}
+
+fn active_fg_generated_each() -> u32 {
+    let dlss_fg = crate::dlssfg::generated_each()
+        .max(u32::from(crate::dlssfg::running().is_some()))
+        .max(crate::dlssfg::asked_count());
+    // Check `xefg::on()` pre-first-present as well as `xefg::presents()`.
+    let xe_fg = crate::dlssfg::asked_xess_multiplier()
+        .saturating_sub(1)
+        .max(u32::from(crate::xefg::on() || crate::xefg::presents()));
+    dlss_fg.max(xe_fg)
 }
 
 pub(crate) fn effective_placeable_cap(budget: u64) -> u64 {
@@ -971,12 +1029,19 @@ pub(crate) fn effective_placeable_cap(budget: u64) -> u64 {
         Some(p) => budget / 100 * p,
         None => placeable_cap(budget, low_vram()),
     };
-    let reserve = dlss_vram_reserve();
-    if reserve > 0 && budget < DLSS_RESERVE_UNDER && rr_or_fg_active() {
-        base.saturating_sub(reserve)
-    } else {
-        base
+    if budget >= DLSS_RESERVE_UNDER {
+        return base;
     }
+    let rr = crate::dlss::rr_active();
+    let fg_each = active_fg_generated_each();
+    if !rr && fg_each == 0 {
+        return base;
+    }
+    let reserve = match dlss_vram_reserve_override() {
+        Some(explicit) => explicit,
+        None => feature_reserve_bytes(rr, fg_each),
+    };
+    base.saturating_sub(reserve.min(base / 2))
 }
 
 pub(crate) fn placed_since() -> u64 {
@@ -1646,5 +1711,39 @@ mod tests {
 
         assert_eq!(reserve_untracked_bytes(10_500 << 20, 9_000 << 20), 1_500 << 20);
         assert_eq!(reserve_untracked_bytes(8_000 << 20, 8_500 << 20), 0);
+    }
+
+    #[test]
+    fn wave11_elastic_cap_amd_growth_feature_reserve_and_uma_64gb() {
+        use super::{
+            Figures, elastic_cap_for, feature_reserve_bytes, stays_under, uma_budget_cap_for,
+        };
+        // W11C-7b: 8 GiB unasked capped at min(budget - 384 MiB, 6400 MiB, target()).
+        let f6 = Figures { budget: 5_152 << 20, system: 5_152 << 20, used: 0 };
+        assert_eq!(elastic_cap_for(f6, 0), f6.target());
+        let f8 = Figures { budget: 7_400 << 20, system: 7_400 << 20, used: 0 };
+        assert_eq!(elastic_cap_for(f8, 0), 6_400 << 20);
+        let f8_asked = Figures { budget: 7_400 << 20, system: 7_400 << 20, used: 0 };
+        assert_eq!(elastic_cap_for(f8_asked, 7_400 << 20), f8_asked.target());
+        let f12 = Figures { budget: 11_264 << 20, system: 11_264 << 20, used: 0 };
+        assert_eq!(elastic_cap_for(f12, 0), f12.target());
+
+        // W11C-7c: checked_add growth sum with PLACED_SINCE.
+        assert!(stays_under(100, [70, 10, 15, 5]));
+        assert!(!stays_under(100, [70, 10, 15, 6]));
+        assert!(!stays_under(u64::MAX, [u64::MAX, 1, 0, 1]));
+
+        // W11C-7d: stacked RR + FG + MFG reserve.
+        assert_eq!(feature_reserve_bytes(false, 0), 0);
+        assert_eq!(feature_reserve_bytes(true, 0), 512 << 20);
+        assert_eq!(feature_reserve_bytes(false, 1), 512 << 20);
+        assert_eq!(feature_reserve_bytes(true, 1), 1_024 << 20);
+        assert_eq!(feature_reserve_bytes(true, 3), 1_280 << 20);
+        assert_eq!(feature_reserve_bytes(true, 7), 1_280 << 20);
+
+        // W11C-7i: clean-room 64 GB+ UMA Auto Mode tier.
+        assert_eq!(uma_budget_cap_for(4 << 30, 32 << 30, 60 << 30, true), 20 << 30);
+        assert_eq!(uma_budget_cap_for(24 << 30, 32 << 30, 40 << 30, true), 24 << 30);
+        assert_eq!(uma_budget_cap_for(4 << 30, 16 << 30, 50 << 30, true), 15 << 30);
     }
 }
