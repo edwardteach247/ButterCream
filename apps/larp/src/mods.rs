@@ -136,6 +136,7 @@ enum ModEvent {
     LeftToHost { asi: PathBuf, host: PathBuf },
     Disabled(PathBuf),
     SkippedUnsafe(PathBuf, &'static str),
+    SkippedWrongLoader(PathBuf, &'static str),
     Off(PathBuf),
     Summary { loaded: usize, failed: usize, disabled: usize },
 }
@@ -224,6 +225,163 @@ fn check_safe_mod_path(path: &Path) -> Result<(), &'static str> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WrongLoaderKind {
+    Viper,
+    Zrox,
+}
+
+impl WrongLoaderKind {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Viper => "VIper mod DLL — place in viper\\mods\\, not native mods\\",
+            Self::Zrox => "Z-ROX linked mod DLL — load via LARP_ZROX_DLL or switch to VIper Trainer",
+        }
+    }
+}
+
+/// Fast zero-dependency PE header + export-table inspector (`G1.1`).
+///
+/// Rejects `#![no_std]` VIper (`VIPER_LINK`) and Z-ROX (`ZROX_LINK`) linked mod DLLs
+/// (`AddressOfEntryPoint == 0`) if accidentally dropped into native `mods\`.
+/// Normal native DLLs (including `viper_asi.dll`, which has a real `DllMain`) exit
+/// immediately after inspecting the PE optional header (`AddressOfEntryPoint != 0`).
+fn classify_wrong_loader_pe_bytes(bytes: &[u8]) -> Option<WrongLoaderKind> {
+    let read_u16 = |off: usize| -> Option<u16> {
+        let s = bytes.get(off..off.checked_add(2)?)?;
+        Some(u16::from_le_bytes([s[0], s[1]]))
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let s = bytes.get(off..off.checked_add(4)?)?;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+
+    if bytes.get(0..2) != Some(b"MZ") {
+        return None;
+    }
+    let pe_off = read_u32(0x3c)? as usize;
+    if bytes.get(pe_off..pe_off.checked_add(4)?) != Some(b"PE\0\0") {
+        return None;
+    }
+    let num_sections = read_u16(pe_off.checked_add(6)?)? as usize;
+    let opt_size = read_u16(pe_off.checked_add(20)?)? as usize;
+    let opt_off = pe_off.checked_add(24)?;
+    if opt_size < 0x68 || opt_off.checked_add(opt_size)? > bytes.len() {
+        return None;
+    }
+
+    let magic = read_u16(opt_off)?;
+    // AddressOfEntryPoint is at optional header offset 0x10 for both PE32 and PE32+.
+    let entry_point = read_u32(opt_off.checked_add(0x10)?)?;
+    if entry_point != 0 {
+        return None;
+    }
+
+    // DataDirectory[0] (Export Table): offset 0x70 in PE32+ (0x20B), 0x60 in PE32 (0x10B).
+    let (num_rvas_off, dir_off) = match magic {
+        0x20B => (0x6cusize, 0x70usize),
+        0x10B => (0x5cusize, 0x60usize),
+        _ => return None,
+    };
+    if opt_size < dir_off + 8 {
+        return None;
+    }
+    let num_rvas = read_u32(opt_off + num_rvas_off)?;
+    if num_rvas == 0 {
+        return None;
+    }
+    let export_rva = read_u32(opt_off + dir_off)?;
+    let export_size = read_u32(opt_off + dir_off + 4)?;
+    if export_rva == 0 || export_size < 40 {
+        return None;
+    }
+
+    let sec_off = opt_off.checked_add(opt_size)?;
+    let rva_to_off = |rva: u32| -> Option<usize> {
+        let rva_u64 = u64::from(rva);
+        for i in 0..num_sections.min(128) {
+            let s = sec_off.checked_add(i.checked_mul(40)?)?;
+            let virt_size = u64::from(read_u32(s + 8)?);
+            let virt_addr = u64::from(read_u32(s + 12)?);
+            let raw_size = u64::from(read_u32(s + 16)?);
+            let raw_ptr = u64::from(read_u32(s + 20)?);
+            let span = virt_size.max(raw_size);
+            if rva_u64 >= virt_addr && rva_u64 < virt_addr.saturating_add(span) {
+                let delta = rva_u64 - virt_addr;
+                if delta < raw_size {
+                    return usize::try_from(raw_ptr.checked_add(delta)?).ok();
+                }
+            }
+        }
+        None
+    };
+
+    let exp_off = rva_to_off(export_rva)?;
+    let num_names = read_u32(exp_off.checked_add(24)?)?.min(4096) as usize;
+    let names_rva = read_u32(exp_off.checked_add(32)?)?;
+    if num_names == 0 || names_rva == 0 {
+        return None;
+    }
+    let names_off = rva_to_off(names_rva)?;
+    let mut found_zrox = false;
+    for i in 0..num_names {
+        let name_rva = read_u32(names_off.checked_add(i.checked_mul(4)?)?)?;
+        let Some(name_off) = rva_to_off(name_rva) else {
+            continue;
+        };
+        let tail = bytes.get(name_off..bytes.len().min(name_off.saturating_add(64)))?;
+        let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+        match &tail[..end] {
+            b"VIPER_LINK" => return Some(WrongLoaderKind::Viper),
+            b"ZROX_LINK" => found_zrox = true,
+            _ => {}
+        }
+    }
+    found_zrox.then_some(WrongLoaderKind::Zrox)
+}
+
+fn check_wrong_loader_pe(path: &Path) -> Option<WrongLoaderKind> {
+    use std::io::Read;
+    let mut f = fs::File::open(path).ok()?;
+    let mut hdr = [0u8; 4096];
+    let n = f.read(&mut hdr).ok()?;
+    let head = &hdr[..n];
+    // Fast path: non-PE or normal native DLL with non-zero AddressOfEntryPoint.
+    if head.get(0..2) != Some(b"MZ") {
+        return None;
+    }
+    let pe_off = u32::from_le_bytes(head.get(0x3c..0x40)?.try_into().ok()?) as usize;
+    if pe_off + 24 + 0x14 <= head.len() {
+        if head.get(pe_off..pe_off + 4) != Some(b"PE\0\0") {
+            return None;
+        }
+        let ep = u32::from_le_bytes(head.get(pe_off + 24 + 0x10..pe_off + 24 + 0x14)?.try_into().ok()?);
+        if ep != 0 {
+            return None;
+        }
+    }
+    // Entry point is 0 (or headers extend beyond 4 KiB): read file (capped at 32 MiB) to inspect exports.
+    let len = f.metadata().ok()?.len();
+    if len == 0 || len > 32 * 1024 * 1024 {
+        return None;
+    }
+    let mut full = Vec::with_capacity(len as usize);
+    full.extend_from_slice(head);
+    f.read_to_end(&mut full).ok()?;
+    classify_wrong_loader_pe_bytes(&full)
+}
+
+fn env_truthy(key: &str) -> bool {
+    std::env::var(key).ok().is_some_and(|v| {
+        let s = v.trim();
+        s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("yes")
+    })
+}
+
+fn is_viper_asi_name(name_lower: &str) -> bool {
+    name_lower == "viper_asi.dll"
+}
+
 fn parse_order(text: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     text.trim_start_matches('\u{feff}')
@@ -298,6 +456,10 @@ fn load_folders(
     let mut load_one = |path: PathBuf, event: &mut dyn FnMut(ModEvent)| -> bool {
         if let Err(reason) = check_safe_mod_path(&path) {
             event(ModEvent::SkippedUnsafe(path, reason));
+            return false;
+        }
+        if let Some(kind) = check_wrong_loader_pe(&path) {
+            event(ModEvent::SkippedWrongLoader(path, kind.message()));
             return false;
         }
         match load(&path) {
@@ -623,6 +785,11 @@ fn report(event: ModEvent) {
             tracing::warn!(mod_name = %name, path = %dll.display(), reason, "mod skipped (unsafe path)");
             eprintln!("Mod {name}: skipped ({reason}).");
         }
+        ModEvent::SkippedWrongLoader(dll, reason) => {
+            let name = file_stem(&dll);
+            tracing::warn!(mod_name = %name, path = %dll.display(), reason, "mod skipped (wrong loader)");
+            eprintln!("Mod {name}: skipped ({reason}); running without it.");
+        }
         ModEvent::Off(marker) => {
             tracing::info!(marker = %marker.display(), "mods: off");
             eprintln!("mods: off ({} exists)", marker.display());
@@ -704,16 +871,38 @@ fn ensure_vise_status_default() {
 /// `DLSS Unlocked` mod (so `load_mfg` can refuse conflicting external
 /// `MFGUnlocker`), MFG Unlocker, and the remaining `mods\`, in that order.
 pub fn load_all(host: crate::host_name::Guard) {
-    #[cfg(windows)]
-    ensure_vise_status_default();
-    load_winmm(host.shown_as());
     let mods_disabled = std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1");
+    #[cfg(windows)]
+    if !mods_disabled {
+        ensure_vise_status_default();
+    }
+    load_winmm(host.shown_as(), mods_disabled);
     let dirs = if mods_disabled { Vec::new() } else { mod_dirs() };
-    let (preloaded, pre_loaded, pre_failed) = if mods_disabled {
+    let (mut preloaded, pre_loaded, pre_failed) = if mods_disabled {
         (HashSet::new(), 0, 0)
     } else {
         load_dlss_unlocked_from(&dirs, &DLSS_UNLOCKED_LOADED, load_library, report)
     };
+    if !mods_disabled {
+        let zrox_owns_hook = crate::zrox_load::requested();
+        let viper_off = env_truthy("VIPER_OFF");
+        if zrox_owns_hook || viper_off {
+            let has_viper_asi = dirs
+                .iter()
+                .flat_map(|d| mod_files(d))
+                .any(|p| p.file_name().is_some_and(|n| is_viper_asi_name(&n.to_string_lossy().to_ascii_lowercase())));
+            if has_viper_asi {
+                if zrox_owns_hook {
+                    tracing::info!(
+                        "mods: skipping VIper (viper_asi.dll) because LARP_BENCH / LARP_ZROX owns 0x01BA_E8B0"
+                    );
+                } else {
+                    tracing::info!("mods: skipping VIper (viper_asi.dll) (VIPER_OFF=1)");
+                }
+            }
+            preloaded.insert("viper_asi.dll".to_owned());
+        }
+    }
     load_mfg();
     if mods_disabled {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
@@ -724,7 +913,7 @@ pub fn load_all(host: crate::host_name::Guard) {
 }
 
 #[cfg(windows)]
-fn load_winmm(host_name: Option<&str>) {
+fn load_winmm(host_name: Option<&str>, skip_proxy: bool) {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, LoadLibraryW};
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
@@ -732,16 +921,30 @@ fn load_winmm(host_name: Option<&str>) {
     fn wide(s: &OsStr) -> Vec<u16> {
         s.encode_wide().chain(Some(0)).collect()
     }
-    let beside = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|d| d.join("winmm.dll")))
-        .filter(|p| p.is_file());
+    let mut system_buf = [0u16; 260];
+    // SAFETY: our own buffer and its length.
+    let sys_n = unsafe { GetSystemDirectoryW(system_buf.as_mut_ptr(), system_buf.len() as u32) };
+    let system_dir = String::from_utf16_lossy(&system_buf[..sys_n as usize]);
+    let system_lower = system_dir.to_ascii_lowercase();
+
+    let beside = if skip_proxy {
+        None
+    } else {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|d| d.join("winmm.dll")))
+            .filter(|p| p.is_file())
+    };
     let name = wide("winmm.dll".as_ref());
     // SAFETY: NUL-terminated name.
     let mut module = unsafe { GetModuleHandleW(name.as_ptr()) };
     let already = !module.is_null();
     if module.is_null() {
-        let target = beside.as_ref().map_or(name.clone(), |p| wide(p.as_os_str()));
+        let target = if skip_proxy && !system_dir.is_empty() {
+            wide(Path::new(&system_dir).join("winmm.dll").as_os_str())
+        } else {
+            beside.as_ref().map_or(name.clone(), |p| wide(p.as_os_str()))
+        };
         // SAFETY: NUL-terminated path or name.
         module = unsafe { LoadLibraryW(target.as_ptr()) };
     }
@@ -754,15 +957,17 @@ fn load_winmm(host_name: Option<&str>) {
     // SAFETY: our own buffer and its length.
     let n = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
     let path = String::from_utf16_lossy(&path[..n as usize]);
-    let mut system = [0u16; 260];
-    // SAFETY: our own buffer and its length.
-    let n = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) };
-    let system = String::from_utf16_lossy(&system[..n as usize]).to_ascii_lowercase();
-    let is_system = path.to_ascii_lowercase().starts_with(&system);
+    let is_system = path.to_ascii_lowercase().starts_with(&system_lower);
     if !is_system {
         let _ = WINMM_PROXY.set(PathBuf::from(&path));
     }
-    let kind = if is_system { "Windows' own" } else { "proxy beside larp" };
+    let kind = if is_system && skip_proxy {
+        "Windows' own (proxy skipped: LARP_NO_MODS=1)"
+    } else if is_system {
+        "Windows' own"
+    } else {
+        "proxy beside larp"
+    };
     let when = if already { "already loaded at startup" } else { "loaded now" };
     let host = host_name.map_or("real name".to_owned(), |n| format!("shown as {n}"));
     tracing::info!(path = %path, kind, when, host = %host, "winmm.dll");
@@ -774,7 +979,7 @@ fn load_winmm(host_name: Option<&str>) {
 }
 
 #[cfg(not(windows))]
-fn load_winmm(_host_name: Option<&str>) {}
+fn load_winmm(_host_name: Option<&str>, _skip_proxy: bool) {}
 
 #[cfg(test)]
 mod tests {
@@ -1020,5 +1225,87 @@ mod tests {
         assert!(!events.iter().any(|e| matches!(e, ModEvent::Loaded(p) if p.ends_with("dlss_unlocked.dll"))));
         assert!(events.iter().any(|e| matches!(e, ModEvent::LeftToHost { asi, .. } if asi.ends_with("DLSSUnlocked.asi"))));
         assert_eq!(events.last(), Some(&ModEvent::Summary { loaded: 3, failed: 0, disabled: 0 }));
+    }
+
+    fn build_minimal_pe64(entry_point: u32, exports: &[&str]) -> Vec<u8> {
+        let pe_off = 0x80usize;
+        let opt_size = 0xF0usize;
+        let sec_off = pe_off + 24 + opt_size;
+        let raw_ptr = 0x400usize;
+        let sec_rva = 0x1000u32;
+
+        // Build export directory + name pointers + NUL-terminated names in `.rdata`.
+        let mut rdata = vec![0u8; 40];
+        let names_rva = sec_rva + rdata.len() as u32;
+        let name_ptrs_off = rdata.len();
+        rdata.resize(name_ptrs_off + exports.len() * 4, 0);
+        for (i, &name) in exports.iter().enumerate() {
+            let str_rva = sec_rva + rdata.len() as u32;
+            rdata[name_ptrs_off + i * 4..name_ptrs_off + (i + 1) * 4]
+                .copy_from_slice(&str_rva.to_le_bytes());
+            rdata.extend_from_slice(name.as_bytes());
+            rdata.push(0);
+        }
+        rdata[24..28].copy_from_slice(&(exports.len() as u32).to_le_bytes());
+        rdata[32..36].copy_from_slice(&names_rva.to_le_bytes());
+
+        let total_len = raw_ptr + rdata.len().max(0x200);
+        let mut buf = vec![0u8; total_len];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3c..0x40].copy_from_slice(&(pe_off as u32).to_le_bytes());
+        buf[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+        buf[pe_off + 6..pe_off + 8].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections
+        buf[pe_off + 20..pe_off + 22].copy_from_slice(&(opt_size as u16).to_le_bytes());
+
+        let opt = pe_off + 24;
+        buf[opt..opt + 2].copy_from_slice(&0x20Bu16.to_le_bytes()); // PE32+
+        buf[opt + 0x10..opt + 0x14].copy_from_slice(&entry_point.to_le_bytes());
+        buf[opt + 0x6c..opt + 0x70].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+        if !exports.is_empty() {
+            buf[opt + 0x70..opt + 0x74].copy_from_slice(&sec_rva.to_le_bytes());
+            buf[opt + 0x74..opt + 0x78].copy_from_slice(&(rdata.len() as u32).to_le_bytes());
+        }
+
+        buf[sec_off..sec_off + 6].copy_from_slice(b".rdata");
+        buf[sec_off + 8..sec_off + 12].copy_from_slice(&(rdata.len() as u32).to_le_bytes());
+        buf[sec_off + 12..sec_off + 16].copy_from_slice(&sec_rva.to_le_bytes());
+        buf[sec_off + 16..sec_off + 20].copy_from_slice(&(rdata.len() as u32).to_le_bytes());
+        buf[sec_off + 20..sec_off + 24].copy_from_slice(&(raw_ptr as u32).to_le_bytes());
+        buf[raw_ptr..raw_ptr + rdata.len()].copy_from_slice(&rdata);
+        buf
+    }
+
+    #[test]
+    fn wrong_loader_pe_guard_rejects_viper_and_zrox_no_std_dlls_only() {
+        use super::{WrongLoaderKind, classify_wrong_loader_pe_bytes};
+
+        let native_dll = build_minimal_pe64(0x1000, &["DllMain"]);
+        let viper_asi = build_minimal_pe64(0x1234, &["VIPER_LINK"]);
+        let viper_mod = build_minimal_pe64(0, &["VIPER_LINK"]);
+        let zrox_mod = build_minimal_pe64(0, &["ZROX_LINK"]);
+        let no_ep_other = build_minimal_pe64(0, &["SomeResourceOnlyExport"]);
+
+        assert_eq!(classify_wrong_loader_pe_bytes(&native_dll), None);
+        assert_eq!(classify_wrong_loader_pe_bytes(&viper_asi), None);
+        assert_eq!(classify_wrong_loader_pe_bytes(&viper_mod), Some(WrongLoaderKind::Viper));
+        assert_eq!(classify_wrong_loader_pe_bytes(&zrox_mod), Some(WrongLoaderKind::Zrox));
+        assert_eq!(classify_wrong_loader_pe_bytes(&no_ep_other), None);
+        assert_eq!(classify_wrong_loader_pe_bytes(b""), None);
+        assert_eq!(classify_wrong_loader_pe_bytes(b"MZtruncated"), None);
+
+        let temp = Temp::new("wrong-loader-pe");
+        let mods = temp.0.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        let p_native = mods.join("viper_asi.dll");
+        let p_viper = mods.join("viper_trainer.dll");
+        let p_zrox = mods.join("zrox_trainer.dll");
+        std::fs::write(&p_native, &native_dll).unwrap();
+        std::fs::write(&p_viper, &viper_mod).unwrap();
+        std::fs::write(&p_zrox, &zrox_mod).unwrap();
+
+        let events = from(&[&mods], &[]);
+        assert!(events.contains(&ModEvent::Loaded(p_native)));
+        assert!(events.contains(&ModEvent::SkippedWrongLoader(p_viper, WrongLoaderKind::Viper.message())));
+        assert!(events.contains(&ModEvent::SkippedWrongLoader(p_zrox, WrongLoaderKind::Zrox.message())));
     }
 }
