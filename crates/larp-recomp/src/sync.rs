@@ -130,20 +130,36 @@ pub(crate) const WAIT_GFX_FLUSH_PROLOGUE: &[u8] = &[
 // ---------------------------------------------------------------------------
 // Global runtime state (written once at install before any title thread runs).
 
-static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
-static INIT_TLS_TID_ADDR: AtomicUsize = AtomicUsize::new(0);
-static CRIT_SECTION_WAIT_ADDR: AtomicUsize = AtomicUsize::new(0);
-static STREAMING_MGR_SLOT: AtomicUsize = AtomicUsize::new(0);
-/// Cached `larp_loader::title_tls_index().unwrap_or(0)` populated once in `init_base`,
-/// eliminating `Option<u32>` sentinel checks on every critical-section lock/unlock.
-static TITLE_TLS_INDEX: AtomicUsize = AtomicUsize::new(0);
-/// Cached `larp_loader::direct_tls_block_offset().unwrap_or(0)` (`TEB->TlsSlots`
-/// byte offset in `0x1480..0x1680`, always non-zero when `LARP_TLS_DIRECT` is
-/// active). Keeping a crate-local atomic avoids indirect cross-crate GOT loads
-/// and keeps the unwinding fallback out-of-line behind an `extern "C"` boundary
-/// so `extern "win64"` entry points emit no SEH frames.
-#[cfg(target_arch = "x86_64")]
-static DIRECT_TLS_OFFSET: AtomicUsize = AtomicUsize::new(0);
+/// Non-zero misaligned sentinel so lock/unlock check `lock as usize == SYNC_HOT.murmur3_cs_addr`
+/// in a single branch without a separate `!lock.is_null()` test.
+const MURMUR3_CS_UNINIT: usize = usize::MAX;
+
+/// Read-mostly hot globals packed into one isolated 64-byte cache line so
+/// `recomp_critical_section_lock` reads `murmur3_cs_addr` and `direct_tls_offset`
+/// from the same cache line with zero false sharing against mutable atomics.
+#[repr(C, align(64))]
+struct SyncHotGlobals {
+    murmur3_cs_addr: AtomicUsize,
+    #[cfg(target_arch = "x86_64")]
+    direct_tls_offset: AtomicUsize,
+    image_base: AtomicUsize,
+    streaming_mgr_slot: AtomicUsize,
+    init_tls_tid_addr: AtomicUsize,
+    crit_section_wait_addr: AtomicUsize,
+    title_tls_index: AtomicUsize,
+}
+
+static SYNC_HOT: SyncHotGlobals = SyncHotGlobals {
+    murmur3_cs_addr: AtomicUsize::new(MURMUR3_CS_UNINIT),
+    #[cfg(target_arch = "x86_64")]
+    direct_tls_offset: AtomicUsize::new(0),
+    image_base: AtomicUsize::new(0),
+    streaming_mgr_slot: AtomicUsize::new(0),
+    init_tls_tid_addr: AtomicUsize::new(0),
+    crit_section_wait_addr: AtomicUsize::new(0),
+    title_tls_index: AtomicUsize::new(0),
+};
+
 /// Relocated `wait_semaphores` table address & full non-consecutive index-byte->thread_idx
 /// LUT populated from `subrender::wait_semaphores_info()` (supports up to 15 recording workers
 /// across disjoint index blocks like `[21..=25, 40..=44]` with zero multi-row table collisions).
@@ -169,10 +185,6 @@ static WAIT_SEM_INDEX_LUT: [std::sync::atomic::AtomicU8; 128] = {
 /// and drain active reader slots (plus the overflow counter beyond 128 live
 /// threads) with exponential `spin_loop` backoff (`1..=64`) + `WaitOnAddress`.
 const MURMUR3_PTR_CS_RVA: usize = 0x098C_1878;
-/// Non-zero misaligned sentinel so lock/unlock check `lock as usize == MURMUR3_CS_ADDR`
-/// in a single branch without a separate `!lock.is_null()` test.
-const MURMUR3_CS_UNINIT: usize = usize::MAX;
-static MURMUR3_CS_ADDR: AtomicUsize = AtomicUsize::new(MURMUR3_CS_UNINIT);
 
 #[cfg(windows)]
 const MURMUR3_READER_SLOTS: usize = 128;
@@ -540,7 +552,7 @@ fn murmur3_release_exclusive_cold() {
 #[cfg(windows)]
 #[inline(always)]
 pub(crate) fn murmur3_srw_active() -> bool {
-    MURMUR3_CS_ADDR.load(Relaxed) != MURMUR3_CS_UNINIT
+    SYNC_HOT.murmur3_cs_addr.load(Relaxed) != MURMUR3_CS_UNINIT
 }
 
 #[cfg(windows)]
@@ -643,7 +655,7 @@ unsafe extern "C" fn current_title_tls_block_fallback() -> *mut u8 {
     #[cfg(target_arch = "x86_64")]
     {
         if let Some(off) = larp_loader::direct_tls_block_offset() {
-            DIRECT_TLS_OFFSET.store(off, Relaxed);
+            SYNC_HOT.direct_tls_offset.store(off, Relaxed);
         }
         let block = unsafe { larp_loader::current_title_tls_block() };
         if block != 0 {
@@ -658,7 +670,7 @@ unsafe extern "C" fn current_title_tls_block_fallback() -> *mut u8 {
             out(reg) tls_array,
             options(nostack, pure, readonly),
         );
-        *tls_array.add(TITLE_TLS_INDEX.load(Relaxed))
+        *tls_array.add(SYNC_HOT.title_tls_index.load(Relaxed))
     }
 }
 
@@ -669,7 +681,7 @@ unsafe extern "C" fn current_title_tls_block_fallback() -> *mut u8 {
 pub(crate) unsafe fn current_title_tls_block_fast() -> *mut u8 {
     #[cfg(target_arch = "x86_64")]
     {
-        let off = DIRECT_TLS_OFFSET.load(Relaxed);
+        let off = SYNC_HOT.direct_tls_offset.load(Relaxed);
         if off != 0 {
             let block: usize;
             // SAFETY: `off` came from `larp_loader::direct_tls_block_offset()`
@@ -905,7 +917,7 @@ unsafe extern "C" fn recomp_critical_section_contended_cold(lock: *mut u8, state
     let state_atomic = unsafe { &*(lock as *const AtomicU64) };
     let desired = (u64::from(tid) << 32) | 1;
     let slow_wait: CritSectionWaitFn =
-        unsafe { std::mem::transmute(CRIT_SECTION_WAIT_ADDR.load(Relaxed)) };
+        unsafe { std::mem::transmute(SYNC_HOT.crit_section_wait_addr.load(Relaxed)) };
     unsafe { critical_section_lock_contended_impl(lock, state_atomic, state, tid, desired, slow_wait) };
 }
 
@@ -914,7 +926,7 @@ unsafe extern "C" fn recomp_critical_section_contended_cold(lock: *mut u8, state
 #[cold]
 #[inline(never)]
 unsafe extern "C" fn recomp_critical_section_init_and_lock_cold(lock: *mut u8, tid_slot: *mut u32) {
-    let init_tid: InitTlsTidFn = unsafe { std::mem::transmute(INIT_TLS_TID_ADDR.load(Relaxed)) };
+    let init_tid: InitTlsTidFn = unsafe { std::mem::transmute(SYNC_HOT.init_tls_tid_addr.load(Relaxed)) };
     let tid = unsafe { init_tid_cold(tid_slot, init_tid) };
     let desired = (u64::from(tid) << 32) | 1;
     let state_atomic = unsafe { &*(lock as *const AtomicU64) };
@@ -960,12 +972,22 @@ unsafe extern "C" fn recomp_critical_section_tls_fallback_cold(lock: *mut u8) {
 
 pub extern "win64" fn recomp_critical_section_lock(lock: *mut u8) {
     #[cfg(windows)]
-    if lock as usize == MURMUR3_CS_ADDR.load(Relaxed) {
+    if lock as usize == SYNC_HOT.murmur3_cs_addr.load(Relaxed) {
         murmur3_write_lock_cold();
         return;
     }
     // SAFETY: globals initialized once at install before any title thread runs.
     unsafe {
+        // Issue `PREFETCHW` (`0F 0D /1` — architectural NOP on CPUs without `prfchw`,
+        // exclusive `RdBlkM` RFO + DTLB walk start on Zen 4 / Intel Broadwell+) so the
+        // lock's cache-line acquisition overlaps the TEB -> TLS -> TID dependency chain
+        // before `LOCK CMPXCHG` executes.
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!(
+            "prefetchw [{p}]",
+            p = in(reg) lock,
+            options(nostack, readonly, preserves_flags),
+        );
         let tls = current_title_tls_block_fast();
         if tls.is_null() {
             recomp_critical_section_tls_fallback_cold(lock);
@@ -1135,9 +1157,9 @@ unsafe fn mark_streaming_bit_raw_inner(mgr: *const u8, id: u32) {
 /// place (and `+0x2595da0` frees `mgr` on shutdown), so an unhooked 503-pointer
 /// mirror is not provably sound across re-init/teardown.
 pub extern "win64" fn recomp_mark_streaming_bit(base_id: u32, packed: u32) {
-    // SAFETY: `STREAMING_MGR_SLOT` points to `[image_base + 0x764b240]`.
+    // SAFETY: `SYNC_HOT.streaming_mgr_slot` points to `[image_base + 0x764b240]`.
     unsafe {
-        let mgr_slot = STREAMING_MGR_SLOT.load(Relaxed) as *const *const u8;
+        let mgr_slot = SYNC_HOT.streaming_mgr_slot.load(Relaxed) as *const *const u8;
         let mgr = mgr_slot.read();
         let low = packed & 0x003f_ffff;
         let delta = if low == 0x003f_ffff { u32::MAX } else { low };
@@ -1204,8 +1226,8 @@ unsafe fn mpmc_drain_queue_inner(q: *mut u8, handle_item: DrainItemFn) {
 }
 
 pub extern "win64" fn recomp_mpmc_drain_queue(q: *mut u8) {
-    let base = IMAGE_BASE.load(Relaxed);
-    // SAFETY: `IMAGE_BASE` is initialized once before detours are installed.
+    let base = SYNC_HOT.image_base.load(Relaxed);
+    // SAFETY: `SYNC_HOT.image_base` is initialized once before detours are installed.
     unsafe {
         let handle_item: DrainItemFn = std::mem::transmute(base + MPMC_DRAIN_ITEM_RVA);
         mpmc_drain_queue_inner(q, handle_item);
@@ -1220,7 +1242,7 @@ type CritSectionWakeFn = unsafe extern "win64" fn(*mut u8);
 #[cold]
 #[inline(never)]
 unsafe extern "C" fn critical_section_wake_cold(lock: *mut u8) {
-    let base = IMAGE_BASE.load(Relaxed);
+    let base = SYNC_HOT.image_base.load(Relaxed);
     let wake: CritSectionWakeFn = unsafe { std::mem::transmute(base + CRIT_SECTION_WAKE_RVA) };
     unsafe { wake(lock) };
 }
@@ -1254,7 +1276,7 @@ unsafe extern "C" fn critical_section_unlock_zero_low_and_wake_cold(lock: *mut u
 /// `0xffff_ffff` and decrementing `low` by 1.
 #[inline(always)]
 fn critical_section_unlock_xadd_delta(state: u64) -> u64 {
-    0xffff_fffe_ffff_ffffu64.wrapping_sub(state & 0xffff_ffff_0000_0000)
+    (u64::from(!(state >> 32) as u32) << 32).wrapping_sub(1)
 }
 
 /// Core wait-free `LOCK XADD` unlock logic used by unit tests without invoking the
@@ -1292,7 +1314,7 @@ unsafe fn critical_section_unlock_core(lock: *mut u8) -> bool {
 
 pub extern "win64" fn recomp_critical_section_unlock(lock: *mut u8) {
     #[cfg(windows)]
-    if lock as usize == MURMUR3_CS_ADDR.load(Relaxed) {
+    if lock as usize == SYNC_HOT.murmur3_cs_addr.load(Relaxed) {
         murmur3_write_unlock_cold();
         return;
     }
@@ -1490,7 +1512,7 @@ pub extern "win64" fn recomp_rwlock_acquire_read(lock: *mut u8) {
         let state_atomic = &*(lock as *const AtomicU32);
         let mut state = state_atomic.load(Relaxed);
         if (state & 0x0100_0000) != 0 {
-            let base = IMAGE_BASE.load(Relaxed);
+            let base = SYNC_HOT.image_base.load(Relaxed);
             if rwlock_thread_id(base) == (lock.add(0x18) as *const u64).read() {
                 return;
             }
@@ -1507,7 +1529,7 @@ pub extern "win64" fn recomp_rwlock_acquire_read(lock: *mut u8) {
                 }
             } else {
                 if base_cached == 0 {
-                    base_cached = IMAGE_BASE.load(Relaxed);
+                    base_cached = SYNC_HOT.image_base.load(Relaxed);
                     if (state & 0x0100_0000) != 0
                         && rwlock_thread_id(base_cached) == (lock.add(0x18) as *const u64).read()
                     {
@@ -1530,7 +1552,7 @@ pub extern "win64" fn recomp_rwlock_acquire_read(lock: *mut u8) {
 }
 
 pub extern "win64" fn recomp_rwlock_acquire_write(lock: *mut u8) {
-    let base = IMAGE_BASE.load(Relaxed);
+    let base = SYNC_HOT.image_base.load(Relaxed);
     // SAFETY: verified against `+0x00fd6e0`.
     unsafe {
         let tid = rwlock_thread_id(base);
@@ -1573,7 +1595,7 @@ pub extern "win64" fn recomp_rwlock_acquire_write(lock: *mut u8) {
 #[cold]
 #[inline(never)]
 unsafe fn rwlock_wake_waiters_cold(lock: *mut u8, state_atomic: &AtomicU32, cur: u32) {
-    let base = IMAGE_BASE.load(Relaxed);
+    let base = SYNC_HOT.image_base.load(Relaxed);
     unsafe { rwlock_wake_waiters(lock, state_atomic, cur, base) };
 }
 
@@ -1583,7 +1605,7 @@ pub extern "win64" fn recomp_rwlock_unlock_read(lock: *mut u8) {
     unsafe {
         let state_atomic = &*(lock as *const AtomicU32);
         if (state_atomic.load(Relaxed) & 0x0100_0000) != 0 {
-            let base = IMAGE_BASE.load(Relaxed);
+            let base = SYNC_HOT.image_base.load(Relaxed);
             if rwlock_thread_id(base) == (lock.add(0x18) as *const u64).read() {
                 return;
             }
@@ -1615,7 +1637,7 @@ pub extern "win64" fn recomp_rwlock_unlock_write(lock: *mut u8) {
 type FlushWaitObjFn = unsafe extern "win64" fn(*mut u8, u32);
 
 pub extern "win64" fn recomp_wait_gfx_flush_sync(sync_ptr: *mut u32, mode: u8, flag: u8) {
-    let base = IMAGE_BASE.load(Relaxed);
+    let base = SYNC_HOT.image_base.load(Relaxed);
     // SAFETY: verified against `+0x0037a50` + `subrender::tag_stub` (`+0x0037a5d`).
     unsafe {
         let tls = current_title_tls_block();
@@ -1672,7 +1694,7 @@ pub extern "win64" fn recomp_wait_gfx_flush_sync(sync_ptr: *mut u32, mode: u8, f
 #[cold]
 #[inline(never)]
 unsafe fn rwlock_release_shared_wake_cold(rw: *mut u8, state_atom: &AtomicU32, mut cur: u32) {
-    let base = IMAGE_BASE.load(Relaxed);
+    let base = SYNC_HOT.image_base.load(Relaxed);
     unsafe {
         if (cur & 0x00ff_0000) != 0 {
             while (cur & 0x00ff_0000) != 0 {
@@ -1732,13 +1754,13 @@ pub extern "win64" fn recomp_rwlock_release_shared_direct(rw: *mut u8) {
 /// `core_rt`, `stream_gc`) even when `VICTORY_RECOMP_SYNC=0`.
 #[cfg(windows)]
 pub(crate) fn init_base(base: usize) {
-    IMAGE_BASE.store(base, Relaxed);
-    INIT_TLS_TID_ADDR.store(base + INIT_TLS_TID_RVA, Relaxed);
-    CRIT_SECTION_WAIT_ADDR.store(base + CRIT_SECTION_WAIT_RVA, Relaxed);
-    STREAMING_MGR_SLOT.store(base + STREAMING_MGR_PTR_RVA, Relaxed);
-    TITLE_TLS_INDEX.store(larp_loader::title_tls_index().unwrap_or(0) as usize, Relaxed);
+    SYNC_HOT.image_base.store(base, Relaxed);
+    SYNC_HOT.init_tls_tid_addr.store(base + INIT_TLS_TID_RVA, Relaxed);
+    SYNC_HOT.crit_section_wait_addr.store(base + CRIT_SECTION_WAIT_RVA, Relaxed);
+    SYNC_HOT.streaming_mgr_slot.store(base + STREAMING_MGR_PTR_RVA, Relaxed);
+    SYNC_HOT.title_tls_index.store(larp_loader::title_tls_index().unwrap_or(0) as usize, Relaxed);
     #[cfg(target_arch = "x86_64")]
-    DIRECT_TLS_OFFSET.store(larp_loader::direct_tls_block_offset().unwrap_or(0), Relaxed);
+    SYNC_HOT.direct_tls_offset.store(larp_loader::direct_tls_block_offset().unwrap_or(0), Relaxed);
     let _ = cs_spin_cap();
 }
 
@@ -1887,7 +1909,7 @@ pub(crate) unsafe fn apply(
         }
     }
     if cs_lock_ok && cs_unlock_ok {
-        MURMUR3_CS_ADDR.store(base + MURMUR3_PTR_CS_RVA, Release);
+        SYNC_HOT.murmur3_cs_addr.store(base + MURMUR3_PTR_CS_RVA, Release);
         tracing::info!(
             cs = format_args!("{:#x}", base + MURMUR3_PTR_CS_RVA),
             slots = MURMUR3_READER_SLOTS,

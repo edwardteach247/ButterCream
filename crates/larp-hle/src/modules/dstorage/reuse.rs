@@ -43,7 +43,7 @@ pub(super) const CAP: usize = 16 << 20;
 pub(super) const STEP: usize = 64 << 10;
 
 /// How long a worker goes without work before it gives its buffers back.
-pub(super) const IDLE: Duration = Duration::from_secs(5);
+pub(super) const IDLE: Duration = Duration::from_secs(15);
 
 /// Whether the workers keep buffers: unless `LARP_DSTORAGE_REUSE` is `0`
 /// (or `off`).
@@ -234,28 +234,47 @@ impl Slot<'_> {
         Slot { kept: None }
     }
 
+    /// Tries to borrow `len` bytes from the worker's kept buffer (growing
+    /// geometrically once non-empty, within the cap and budget), returning
+    /// `None` if reuse is disabled, `len > cap`, or the budget is full.
+    /// Callers with an uninit-capable consumer (e.g. `inflate_owned`) can use
+    /// `None` to allocate without pre-zeroing.
+    pub(super) fn try_get_kept(&mut self, len: usize) -> Option<&mut [u8]> {
+        let (kept, budget) = self.kept.as_mut()?;
+        if len <= kept.len() {
+            return Some(&mut kept[..len]);
+        }
+        if len > budget.cap {
+            return None;
+        }
+        let needed = len.next_multiple_of(STEP);
+        let grown = if kept.is_empty() {
+            needed
+        } else {
+            needed.max(kept.len().saturating_mul(2)).min(budget.cap)
+        };
+        let want = if budget.reserve(grown - kept.len()) {
+            grown
+        } else if grown > needed && budget.reserve(needed - kept.len()) {
+            needed
+        } else {
+            return None;
+        };
+        // The old one is freed before the new one is made: never both.
+        **kept = Vec::new();
+        **kept = vec![0; want];
+        Some(&mut kept[..len])
+    }
+
     /// A buffer of exactly `len` bytes for the request: the front of the
     /// kept one (grown first if it is short, within the cap and the
     /// budget), else a fresh one, as before. A kept one's bytes are older
     /// requests'; its writer fills all of it or the request fails.
     pub(super) fn get(&mut self, len: usize) -> Buf<'_> {
-        let Some((kept, budget)) = self.kept.as_mut() else {
-            return Buf::Fresh(vec![0; len]);
-        };
-        if len <= kept.len() {
-            return Buf::Kept(&mut kept[..len]);
+        match self.try_get_kept(len) {
+            Some(bytes) => Buf::Kept(bytes),
+            None => Buf::Fresh(vec![0; len]),
         }
-        if len > budget.cap {
-            return Buf::Fresh(vec![0; len]);
-        }
-        let want = len.next_multiple_of(STEP);
-        if !budget.reserve(want - kept.len()) {
-            return Buf::Fresh(vec![0; len]);
-        }
-        // The old one is freed before the new one is made: never both.
-        **kept = Vec::new();
-        **kept = vec![0; want];
-        Buf::Kept(&mut kept[..len])
     }
 }
 
@@ -267,8 +286,8 @@ pub(super) struct Records<'a> {
 
 impl Records<'_> {
     /// The kept buffer for a decode whose records take `len` bytes, with
-    /// room for them (grown first if short, within the cap and the budget);
-    /// `None`: the decoder allocates its own, as before. The decoder
+    /// room for them (grown geometrically once non-empty, within the cap and
+    /// budget); `None`: the decoder allocates its own, as before. The decoder
     /// empties and zeroes it to `len` itself (`bcpack::unpack_in`).
     pub(super) fn get(&mut self, len: usize) -> Option<&mut Vec<u8>> {
         let (kept, held, budget) = self.kept.as_mut()?;
@@ -278,10 +297,19 @@ impl Records<'_> {
         if len > budget.cap {
             return None;
         }
-        let want = len.next_multiple_of(STEP);
-        if !budget.reserve(want - **held) {
+        let needed = len.next_multiple_of(STEP);
+        let grown = if **held == 0 {
+            needed
+        } else {
+            needed.max((**held).saturating_mul(2)).min(budget.cap)
+        };
+        let want = if budget.reserve(grown - **held) {
+            grown
+        } else if grown > needed && budget.reserve(needed - **held) {
+            needed
+        } else {
             return None;
-        }
+        };
         **kept = Vec::new();
         **kept = Vec::with_capacity(want);
         **held = want;
@@ -440,6 +468,32 @@ mod tests {
             let (mut source, _, mut records) = off.slots();
             assert!(matches!(source.get(100), Buf::Fresh(_)));
             assert!(records.get(100).is_none());
+        });
+    }
+
+    #[test]
+    fn geometric_growth_and_budget_fallback_avoid_step_churn() {
+        alone(|| {
+            // Budget fits 3*STEP (not 4*STEP): 1*STEP -> 2*STEP doubles, then asking for
+            // 2*STEP+1 falls back from 4*STEP to exact 3*STEP instead of failing.
+            let b = budget(3 * STEP, 4 * STEP);
+            let mut kept = Kept::start_in(true, b);
+            let (mut source, ..) = kept.slots();
+            assert_eq!(source.try_get_kept(1000).unwrap().len(), 1000);
+            assert_eq!(b.held(), STEP);
+            let grown_ptr = source.try_get_kept(STEP + 1).unwrap().as_ptr();
+            assert_eq!(b.held(), 2 * STEP);
+            // Subsequent request within 2*STEP reuses the exact same allocation.
+            assert_eq!(source.try_get_kept(2 * STEP).unwrap().as_ptr(), grown_ptr);
+            // Next request exceeds 2*STEP; doubling (4*STEP) exceeds budget (3*STEP),
+            // so it falls back cleanly to exact 3*STEP.
+            assert_eq!(source.try_get_kept(2 * STEP + 1).unwrap().len(), 2 * STEP + 1);
+            assert_eq!(b.held(), 3 * STEP);
+            // Exceeding budget returns None so callers can use uninit fresh allocation.
+            assert!(source.try_get_kept(3 * STEP + 1).is_none());
+            drop(kept);
+            hand_back();
+            assert_eq!(b.held(), 0);
         });
     }
 }

@@ -105,7 +105,7 @@ const QUEUE_ENTRIES: usize = 16_384;
 const PRESSURE_LOOK_MS: u64 = 500;
 const PRESSURE_HOLD_MS: u64 = 3_000;
 /// Idle timeout after which the writer releases its scratch and recycled buffers.
-const WRITER_IDLE: Duration = Duration::from_secs(5);
+const WRITER_IDLE: Duration = Duration::from_secs(15);
 /// Bounded cross-thread recycle pool for `Kept` writer-queue buffers.
 const KEPT_POOL_MAX: usize = 16;
 const KEPT_POOL_BYTES: usize = 32 << 20;
@@ -121,8 +121,9 @@ const ZLIB_STORE_MIN_BYTES: u32 = 16 * 1024;
 /// DILIH ran 4 GB at ~90 % hits while turning (AO261/AO262); 8 leaves room
 /// for more of the map.
 const DEFAULT_CAP_GB: u64 = 8;
-/// Separate budget for opt-in plain-ZLIB entries (`LARP_DSTORAGE_ZLIB_CAP_MB`, MiB).
-const DEFAULT_ZLIB_CAP_MB: u64 = 8192;
+/// Separate budget for opt-in plain-ZLIB entries (`LARP_DSTORAGE_ZLIB_CAP_MB`, MiB):
+/// half of `DEFAULT_CAP_GB` (8 GiB) so opt-in plain-ZLIB persistence cannot starve BCPack entries.
+const DEFAULT_ZLIB_CAP_MB: u64 = 4096;
 /// No growing `data.bin` below this much free room on its drive.
 #[cfg(not(test))]
 const MIN_FREE: u64 = 20 << 30;
@@ -1286,7 +1287,11 @@ impl Reader {
     fn take_scratch(&mut self, len: usize) -> Vec<u8> {
         super::scratch::note_reader(len);
         let mut buf = std::mem::take(&mut self.scratch);
-        buf.resize(len, 0);
+        // Preserve initialized high-water length across smaller reads so later
+        // larger reads never re-zero warm pages (`Stored` slices `[start..end]`).
+        if buf.len() < len {
+            buf.resize(len, 0);
+        }
         buf
     }
 
@@ -1488,16 +1493,33 @@ impl Wanted<'_> {
         let head_len = RECORD_HEAD + loc.path_len as usize;
         let body = loc.offset + head_len as u64;
         READER.with_borrow_mut(|reader| {
-            let mut head = reader.take_scratch(head_len);
-            let Some((f, ahead)) = reader.file_for(&store.data) else {
-                reader.return_scratch(head);
-                return Err(Unread::NoReader);
+            let mut stack_head = [0u8; 512];
+            let mut heap_head = if head_len > stack_head.len() {
+                Some(reader.take_scratch(head_len))
+            } else {
+                None
             };
-            let ok = ahead.read(f, &mut head[..head_len], loc.offset).is_ok()
-                && ahead.read(f, out, body).is_ok()
-                && self.head_is_mine(&head[..head_len], loc)
-                && (!verify_crc || zlib_rs::crc32::crc32(0, out) == loc.crc);
-            reader.return_scratch(head);
+            let head: &mut [u8] = match heap_head.as_mut() {
+                Some(v) => &mut v[..head_len],
+                None => &mut stack_head[..head_len],
+            };
+            let ok = match reader.file_for(&store.data) {
+                Some((f, ahead)) => {
+                    ahead.read(f, head, loc.offset).is_ok()
+                        && ahead.read(f, out, body).is_ok()
+                        && self.head_is_mine(head, loc)
+                        && (!verify_crc || zlib_rs::crc32::crc32(0, out) == loc.crc)
+                }
+                None => {
+                    if let Some(v) = heap_head {
+                        reader.return_scratch(v);
+                    }
+                    return Err(Unread::NoReader);
+                }
+            };
+            if let Some(v) = heap_head {
+                reader.return_scratch(v);
+            }
             if ok { Ok(n) } else { Err(Unread::Bad) }
         })
     }
@@ -2035,5 +2057,22 @@ mod tests {
 
         drop(files2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reader_scratch_preserves_initialized_high_water_length() {
+        let mut r = Reader::new();
+        let mut big = r.take_scratch(4096);
+        big[3000] = 0x5A;
+        let ptr = big.as_ptr();
+        r.return_scratch(big);
+        let small = r.take_scratch(128);
+        assert_eq!(small.as_ptr(), ptr);
+        assert!(small.len() >= 4096);
+        assert_eq!(small[3000], 0x5A, "small take must not truncate/re-zero warm tail");
+        r.return_scratch(small);
+        let big2 = r.take_scratch(4096);
+        assert_eq!(big2.as_ptr(), ptr);
+        assert_eq!(big2[3000], 0x5A);
     }
 }
