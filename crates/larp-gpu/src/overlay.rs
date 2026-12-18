@@ -1655,7 +1655,7 @@ fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
     }
 }
 
-pub(crate) use copy::record;
+pub(crate) use copy::{CompositePanel, CompositePrep, Held, prepare_composite, record, record_after};
 
 /// A painted picture blended over the back buffer by each pixel's alpha:
 /// one triangle whose pixel shader reads the picture from an upload
@@ -2140,6 +2140,207 @@ mod copy {
         })
     }
 
+    /// Opaque cursor marking the last overlay `Place` already folded into the
+    /// present pass so [`record_after`] can draw any subsequent visible panels
+    /// strictly in order without exposing `Place`.
+    #[derive(Clone, Copy)]
+    pub(crate) struct CompositeAfter(Place);
+
+    /// Read-only snapshot of a blended overlay panel prepared for single-pass
+    /// compositing in `planes::record_with_overlay`.
+    pub(crate) struct CompositePanel {
+        pub(crate) buffer: ID3D12Resource,
+        pub(crate) at: (u32, u32),
+        pub(crate) size: (u32, u32),
+        pub(crate) pitch: u32,
+        pub(crate) needs_psr_barrier: bool,
+        pub(crate) held: Held,
+    }
+
+    /// Snapshot returned by [`prepare_composite`] when the primary visible
+    /// overlay panel is a blended `CardSlot` that can fold into `planes`.
+    pub(crate) struct CompositeSnapshot {
+        pub(crate) primary: CompositePanel,
+        pub(crate) after: CompositeAfter,
+        pub(crate) has_remaining: bool,
+    }
+
+    /// Result of inspecting/preparing visible overlay panels for single-pass
+    /// present compositing.
+    pub(crate) enum CompositePrep {
+        /// No overlay panel is visible or fits on screen (skip overlay pass).
+        Empty,
+        /// First drawable panel is an opaque `CopyTextureRegion` upload (prefers `COPY_DEST`).
+        Opaque,
+        /// First drawable panel is a blended `CardSlot` ready to fold into `planes`.
+        Fold(CompositeSnapshot),
+    }
+
+    enum PreparedPlace {
+        Blended {
+            card: Arc<CardSlot>,
+            upload: Option<Arc<UploadSlot>>,
+            at: (u32, u32),
+            size: (u32, u32),
+            pitch: u32,
+            needs_psr_barrier: bool,
+        },
+        Opaque {
+            slot: Arc<UploadSlot>,
+            footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+            at: (u32, u32),
+        },
+    }
+
+    fn build_blended(
+        d: &Drawn,
+        width: u32,
+        height: u32,
+        place: Place,
+        upload: Option<Arc<UploadSlot>>,
+        needs_psr_barrier: bool,
+    ) -> Option<PreparedPlace> {
+        let (card, footprint) = d.card.as_ref()?;
+        let f = footprint.Footprint;
+        if f.Width == 0 || f.Height == 0 || f.Width > width || f.Height > height {
+            return None;
+        }
+        let at = match place {
+            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
+            _ => ((width - f.Width) / 2, (height - f.Height) / 2),
+        };
+        if at.0 >= width || at.1 >= height {
+            return None;
+        }
+        Some(PreparedPlace::Blended {
+            card: Arc::clone(card),
+            upload,
+            at,
+            size: (f.Width, f.Height),
+            pitch: f.RowPitch,
+            needs_psr_barrier,
+        })
+    }
+
+    fn build_opaque(d: &Drawn, width: u32, height: u32, place: Place) -> Option<PreparedPlace> {
+        let (slot, footprint) = d.buffer.as_ref()?;
+        let f = footprint.Footprint;
+        let inset = d.inset;
+        if f.Width + inset > width || f.Height + inset > height {
+            return None;
+        }
+        let at = match place {
+            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
+            Place::Corner => {
+                let x = if CORNER_RIGHT.load(AtomicOrdering::Relaxed) {
+                    width.saturating_sub(f.Width + inset)
+                } else {
+                    inset
+                };
+                let y = if CORNER_BOTTOM.load(AtomicOrdering::Relaxed) {
+                    height.saturating_sub(f.Height + inset)
+                } else {
+                    inset
+                };
+                (x, y)
+            }
+            Place::Top => ((width - f.Width) / 2, inset),
+        };
+        Some(PreparedPlace::Opaque {
+            slot: Arc::clone(slot),
+            footprint: *footprint,
+            at,
+        })
+    }
+
+    /// Prepares the first drawable overlay panel for single-pass compositing in
+    /// `planes::record_with_overlay` without touching the back buffer. Returns
+    /// [`CompositePrep::Empty`] when nothing fits/needs drawing,
+    /// [`CompositePrep::Opaque`] when the first panel uses `CopyTextureRegion`
+    /// (preserving the `COPY_DEST` fast path), or [`CompositePrep::Fold`] with
+    /// the blended `CardSlot` snapshot ready to composite alongside the scene.
+    pub(crate) fn prepare_composite(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        format: DXGI_FORMAT,
+        width: u32,
+        height: u32,
+    ) -> CompositePrep {
+        if !super::shown() {
+            return CompositePrep::Empty;
+        }
+        let Some(texel) = texel(format) else {
+            return CompositePrep::Empty;
+        };
+        if !super::blend::ready(host, format) {
+            return CompositePrep::Opaque;
+        }
+        for (idx, &place) in PLACES.iter().enumerate() {
+            if !SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire) {
+                continue;
+            }
+            match prepare_place(host, list, None, format, texel, width, height, place) {
+                None => continue,
+                Some(PreparedPlace::Opaque { .. }) => return CompositePrep::Opaque,
+                Some(PreparedPlace::Blended {
+                    card,
+                    upload,
+                    at,
+                    size,
+                    pitch,
+                    needs_psr_barrier,
+                }) => {
+                    let has_remaining = PLACES[idx + 1..]
+                        .iter()
+                        .any(|&p| SLOTS[p as usize].shown.load(std::sync::atomic::Ordering::Acquire));
+                    let buffer = card.resource.clone();
+                    let held = Held(HeldInner::Card { card, upload });
+                    return CompositePrep::Fold(CompositeSnapshot {
+                        primary: CompositePanel {
+                            buffer,
+                            at,
+                            size,
+                            pitch,
+                            needs_psr_barrier,
+                            held,
+                        },
+                        after: CompositeAfter(place),
+                        has_remaining,
+                    });
+                }
+            }
+        }
+        CompositePrep::Empty
+    }
+
+    /// Records any visible overlay panels strictly after `after` in `PLACES`
+    /// order (used when multiple panels are visible simultaneously and the first
+    /// blended panel was already folded into `planes::record_with_overlay`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_after(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        state: &mut D3D12_RESOURCE_STATES,
+        format: DXGI_FORMAT,
+        width: u32,
+        height: u32,
+        after: CompositeAfter,
+    ) -> Option<Vec<Held>> {
+        if !super::shown() {
+            return None;
+        }
+        let texel = texel(format)?;
+        let buffers: Vec<Held> = PLACES
+            .iter()
+            .skip_while(|&&p| p != after.0)
+            .skip(1)
+            .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
+            .filter_map(|&place| record_one(host, list, back, state, format, texel, width, height, place))
+            .collect();
+        (!buffers.is_empty()).then_some(buffers)
+    }
+
     /// Records into `list` the panels shown onto `back` (tracking its current
     /// resource state via `state` so blended panels transition directly to
     /// `RENDER_TARGET` without redundant `COPY_DEST` round-trips), drawing a
@@ -2166,19 +2367,23 @@ mod copy {
         (!buffers.is_empty()).then_some(buffers)
     }
 
-    /// [`record`] for the panel at `place`.
+    /// Updates `DRAWN[place]` if dirty (rasterizing and uploading into its
+    /// `CardSlot` or `UploadSlot`) and returns the ready-to-draw placement.
+    /// When `back_state` is `None` (called from [`prepare_composite`]), any
+    /// non-ReBAR dirty `CardSlot` copy leaves `needs_psr_barrier = true` so
+    /// `planes::record_with_overlay` can fold `card: COPY_DEST -> PSR` with
+    /// `back: PRESENT -> RENDER_TARGET` in one `ResourceBarrier` call.
     #[allow(clippy::too_many_arguments)]
-    fn record_one(
+    fn prepare_place(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
-        back: &ID3D12Resource,
-        state: &mut D3D12_RESOURCE_STATES,
+        back_state: Option<(&ID3D12Resource, &mut D3D12_RESOURCE_STATES)>,
         format: DXGI_FORMAT,
         texel: Texel,
         width: u32,
         height: u32,
         place: Place,
-    ) -> Option<Held> {
+    ) -> Option<PreparedPlace> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
         let scale_tag = if place == Place::Corner {
@@ -2249,7 +2454,7 @@ mod copy {
                 if should_skip_card_upload(d.blend, d.card.is_some(), d.card_digest, digest) {
                     d.number = number;
                     d.hdr_white_bits = white_bits;
-                    return blended(host, list, back, state, format, width, height, d, place, None);
+                    return build_blended(d, width, height, place, None, false);
                 }
                 let pitch = u64::from(picture.width) * 4;
                 let need = pitch * u64::from(picture.height);
@@ -2258,9 +2463,9 @@ mod copy {
                 // and 0 card barriers). Only acquire an `UploadSlot` on non-ReBAR `DEFAULT` fallback.
                 let Some(card_slot) = d.acquire_card_slot(host, need) else {
                     return if d.blend {
-                        blended(host, list, back, state, format, width, height, d, place, None)
+                        build_blended(d, width, height, place, None, false)
                     } else {
-                        copied(list, back, state, width, height, d, place)
+                        build_opaque(d, width, height, place)
                     };
                 };
                 let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
@@ -2273,6 +2478,7 @@ mod copy {
                         RowPitch: pitch as u32,
                     },
                 };
+                let mut needs_psr_barrier = false;
                 let keep_upload = if !card_slot.data.is_null() {
                     // Direct persistently mapped VRAM (`GPU_UPLOAD` / `WB L0`): exclusively owned
                     // (`strong_count == 1`), `capacity >= need`, zero `CopyBufferRegion` or barriers.
@@ -2295,9 +2501,9 @@ mod copy {
                             d.card_pool.truncate(4);
                         }
                         return if d.blend {
-                            blended(host, list, back, state, format, width, height, d, place, None)
+                            build_blended(d, width, height, place, None, false)
                         } else {
-                            copied(list, back, state, width, height, d, place)
+                            build_opaque(d, width, height, place)
                         };
                     };
                     // SAFETY: `upload_slot` is exclusively owned (`strong_count == 1`) with `capacity >= need`.
@@ -2308,23 +2514,34 @@ mod copy {
                     // Common State Promotion implicitly promotes `card_slot` to `COPY_DEST` on
                     // `CopyBufferRegion` with zero pre-copy barrier. Fold the post-copy
                     // `COPY_DEST -> PIXEL_SHADER_RESOURCE` transition with `back -> RENDER_TARGET`
-                    // into ONE single `ResourceBarrier` call whenever `blended` will draw.
-                    let will_draw_back = picture.width <= width && picture.height <= height;
-                    let plan = post_copy_barrier_plan(*state, will_draw_back);
+                    // into ONE single `ResourceBarrier` call whenever the panel will draw.
+                    let will_draw_back =
+                        picture.width > 0 && picture.height > 0 && picture.width <= width && picture.height <= height;
                     // SAFETY: open command list; `card_slot` (`DEFAULT`, `COMMON`) and `upload_slot`
                     // (`UPLOAD`) are both >= `need` bytes and retained via `Held` until completion.
                     unsafe {
                         list.CopyBufferRegion(&card_slot.resource, 0, &upload_slot.resource, 0, need);
-                        if plan.fold_back_to_rt {
-                            list.ResourceBarrier(&[
-                                crate::host::transition(
+                        if let Some((back, state)) = back_state {
+                            let plan = post_copy_barrier_plan(*state, will_draw_back);
+                            if plan.fold_back_to_rt {
+                                list.ResourceBarrier(&[
+                                    crate::host::transition(
+                                        &card_slot.resource,
+                                        D3D12_RESOURCE_STATE_COPY_DEST,
+                                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                    ),
+                                    crate::host::transition(back, *state, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                                ]);
+                                *state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                            } else {
+                                list.ResourceBarrier(&[crate::host::transition(
                                     &card_slot.resource,
                                     D3D12_RESOURCE_STATE_COPY_DEST,
                                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                                ),
-                                crate::host::transition(back, *state, D3D12_RESOURCE_STATE_RENDER_TARGET),
-                            ]);
-                            *state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                                )]);
+                            }
+                        } else if will_draw_back {
+                            needs_psr_barrier = true;
                         } else {
                             list.ResourceBarrier(&[crate::host::transition(
                                 &card_slot.resource,
@@ -2348,16 +2565,16 @@ mod copy {
                 d.hdr_white_bits = white_bits;
                 d.inset = 0;
                 d.blend = true;
-                return blended(host, list, back, state, format, width, height, d, place, keep_upload);
+                return build_blended(d, width, height, place, keep_upload, needs_psr_barrier);
             }
             let pitch = (picture.width as u64 * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
             let need = pitch * u64::from(picture.height);
             let Some(slot) = d.take_slot(host, need) else {
                 return if d.blend {
-                    blended(host, list, back, state, format, width, height, d, place, None)
+                    build_blended(d, width, height, place, None, false)
                 } else {
-                    copied(list, back, state, width, height, d, place)
+                    build_opaque(d, width, height, place)
                 };
             };
             let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
@@ -2386,49 +2603,50 @@ mod copy {
             d.blend = false;
         }
         if d.blend {
-            return blended(host, list, back, state, format, width, height, d, place, None);
+            build_blended(d, width, height, place, None, false)
+        } else {
+            build_opaque(d, width, height, place)
         }
-        copied(list, back, state, width, height, d, place)
     }
 
-    fn copied(
+    /// [`record`] for the panel at `place`.
+    #[allow(clippy::too_many_arguments)]
+    fn record_one(
+        host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
         back: &ID3D12Resource,
         state: &mut D3D12_RESOURCE_STATES,
+        format: DXGI_FORMAT,
+        texel: Texel,
         width: u32,
         height: u32,
-        d: &Drawn,
         place: Place,
     ) -> Option<Held> {
-        let (slot, footprint) = d.buffer.as_ref()?;
-        let buffer = &slot.resource;
-        let f = footprint.Footprint;
-        let inset = d.inset;
-        if f.Width + inset > width || f.Height + inset > height {
-            return None;
-        }
-        let (x, y) = match place {
-            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => {
-                let x = if CORNER_RIGHT.load(AtomicOrdering::Relaxed) {
-                    width.saturating_sub(f.Width + inset)
-                } else {
-                    inset
-                };
-                let y = if CORNER_BOTTOM.load(AtomicOrdering::Relaxed) {
-                    height.saturating_sub(f.Height + inset)
-                } else {
-                    inset
-                };
-                (x, y)
+        match prepare_place(host, list, Some((back, state)), format, texel, width, height, place)? {
+            PreparedPlace::Blended { card, upload, at, size, pitch, .. } => {
+                super::blend::draw(host, list, back, state, format, (width, height), &card.resource, pitch, at, size)
+                    .then(|| Held(HeldInner::Card { card, upload }))
             }
-            Place::Top => ((width - f.Width) / 2, inset),
-        };
+            PreparedPlace::Opaque { slot, footprint, at } => {
+                copied_prepared(list, back, state, &slot, footprint, at)
+            }
+        }
+    }
+
+    fn copied_prepared(
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        state: &mut D3D12_RESOURCE_STATES,
+        slot: &Arc<UploadSlot>,
+        footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        (x, y): (u32, u32),
+    ) -> Option<Held> {
+        let buffer = &slot.resource;
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(buffer) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
         };
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: as above.
@@ -2447,34 +2665,6 @@ mod copy {
             list.CopyTextureRegion(&to, x, y, 0, &from, None);
         }
         Some(Held(HeldInner::Upload(Arc::clone(slot))))
-    }
-
-    /// The painted picture in `d`, blended over the middle or corner of the output
-    /// from its device-local [`CardSlot`].
-    #[allow(clippy::too_many_arguments)]
-    fn blended(
-        host: &crate::host::Host,
-        list: &ID3D12GraphicsCommandList,
-        back: &ID3D12Resource,
-        state: &mut D3D12_RESOURCE_STATES,
-        format: DXGI_FORMAT,
-        width: u32,
-        height: u32,
-        d: &Drawn,
-        place: Place,
-        upload: Option<Arc<UploadSlot>>,
-    ) -> Option<Held> {
-        let (card, footprint) = d.card.as_ref()?;
-        let f = footprint.Footprint;
-        if f.Width > width || f.Height > height {
-            return None;
-        }
-        let at = match place {
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
-            _ => ((width - f.Width) / 2, (height - f.Height) / 2),
-        };
-        super::blend::draw(host, list, back, state, format, (width, height), &card.resource, f.RowPitch, at, (f.Width, f.Height))
-            .then(|| Held(HeldInner::Card { card: Arc::clone(card), upload }))
     }
 }
 

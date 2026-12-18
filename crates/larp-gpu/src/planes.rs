@@ -230,6 +230,61 @@ float4 composite(Corner c) : SV_Target {
 }
 "#;
 
+/// Single-pass 1:1 scene copy + blended overlay composite shader (`C21-2`):
+/// replaces `CopyResource(back, scene)` + `COPY_DEST -> RENDER_TARGET` WFI +
+/// separate `overlay::blend::draw` with ONE fullscreen pass reading `ov_scene`
+/// via exact texel `Load` and blending `ov_picture` only on covered pixels
+/// (reproducing `overlay::blend` SDR / scRGB / HDR10-PQ math verbatim).
+const OVERLAY_COMPOSITE_SOURCE: &str = r#"
+Texture2D<float4> ov_scene : register(t0);
+ByteAddressBuffer ov_picture : register(t1);
+cbuffer OvParams : register(b0) {
+    uint ov_left;
+    uint ov_top;
+    uint ov_pitch;
+    uint ov_linear_light;
+    uint ov_wide;
+    uint ov_high;
+    uint ov_pq;
+    float ov_paper_white;
+};
+static const float PQ_M1 = 0.1593017578125, PQ_M2 = 78.84375;
+static const float PQ_C1 = 0.8359375, PQ_C2 = 18.8515625, PQ_C3 = 18.6875;
+static const float3x3 BT709_TO_BT2020 = {
+    0.6274039, 0.3292830, 0.0433131,
+    0.0690973, 0.9195404, 0.0113623,
+    0.0163914, 0.0880133, 0.8955953,
+};
+float4 corner(uint i : SV_VertexID) : SV_Position {
+    float2 uv = float2(float(i & 1), float(i >> 1)) * 2.0;
+    return float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+}
+float4 scene_with_overlay(float4 at : SV_Position) : SV_Target {
+    int2 pos = int2(at.xy);
+    float4 bg = ov_scene.Load(int3(pos, 0));
+    int2 rel = pos - int2(ov_left, ov_top);
+    if (uint(rel.x) < ov_wide && uint(rel.y) < ov_high) {
+        uint word = ov_picture.Load(uint(rel.y) * ov_pitch + uint(rel.x) * 4u);
+        float4 ov = float4(word & 255u, (word >> 8u) & 255u, (word >> 16u) & 255u, word >> 24u) / 255.0;
+        if (ov_linear_light != 0u) {
+            float3 lo = ov.rgb / 12.92;
+            float3 hi = pow((ov.rgb + 0.055) / 1.055, 2.4);
+            ov.rgb = lerp(hi, lo, step(ov.rgb, 0.04045));
+            if (ov_pq == 0u) {
+                ov.rgb *= ov_paper_white / 80.0;
+            }
+        }
+        if (ov_pq != 0u) {
+            ov.rgb = mul(BT709_TO_BT2020, pow(ov.rgb, 2.2)) * (ov_paper_white / 10000.0);
+            float3 q = pow(saturate(ov.rgb), PQ_M1);
+            ov.rgb = pow((PQ_C1 + PQ_C2 * q) / (1.0 + PQ_C3 * q), PQ_M2);
+        }
+        bg.rgb = lerp(bg.rgb, ov.rgb, ov.a);
+    }
+    return bg;
+}
+"#;
+
 /// Live exposure offset in EV (`LARP_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
 static EXPOSURE_EV: AtomicU32 = AtomicU32::new(0);
 
@@ -272,6 +327,7 @@ enum Paint {
     Overlay,
     OverlayArea,
     Composite,
+    SceneWithOverlay,
 }
 
 impl Paint {
@@ -290,6 +346,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
+    overlay_root: Option<ID3D12RootSignature>,
     made: Mutex<Vec<(i32, Paint, bool, Option<ID3D12PipelineState>)>>,
     /// Cached copy of the HDR10 PQ back buffer for gamma-2.2 shader HUD blending.
     under: Mutex<Under>,
@@ -371,6 +428,7 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
 impl Pass {
     fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
         let root = Self::make_root(device, 2)?;
+        let overlay_root = Self::make_overlay_root(device).ok();
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         // SAFETY: plain heap creation and queries.
         unsafe {
@@ -387,9 +445,72 @@ impl Pass {
                 views,
                 next: AtomicU32::new(0),
                 root,
+                overlay_root,
                 made: Mutex::default(),
                 under: Mutex::default(),
             })
+        }
+    }
+
+    fn serialize_overlay_root() -> windows::core::Result<windows::Win32::Graphics::Direct3D::ID3DBlob> {
+        let range = D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+        };
+        let params = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: &range,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: 0,
+                        Num32BitValues: 8,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 1, RegisterSpace: 0 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            },
+        ];
+        let desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: params.len() as u32,
+            pParameters: params.as_ptr(),
+            NumStaticSamplers: 0,
+            pStaticSamplers: std::ptr::null(),
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        // SAFETY: `desc` points at live stack `params` and `range` through the call.
+        unsafe {
+            let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
+            blob.ok_or_else(windows::core::Error::empty)
+        }
+    }
+
+    fn make_overlay_root(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+        let blob = Self::serialize_overlay_root()?;
+        // SAFETY: `blob` stays live while `CreateRootSignature` reads its bytes.
+        unsafe {
+            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            device.CreateRootSignature(0, bytes)
         }
     }
 
@@ -456,7 +577,12 @@ impl Pass {
         if let Some((_, _, _, pipeline)) = made.iter().find(|m| (m.0, m.1, m.2) == (format.0, paint, om_blend)) {
             return pipeline.clone();
         }
-        let pipeline = match Self::make(device, format, paint, om_blend, &self.root) {
+        let root = if paint == Paint::SceneWithOverlay {
+            self.overlay_root.as_ref()?
+        } else {
+            &self.root
+        };
+        let pipeline = match Self::make(device, format, paint, om_blend, root) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
                 tracing::warn!(error = %e, format = format.0, ?paint, om_blend, "present planes: no pipeline for this draw mode");
@@ -469,13 +595,23 @@ impl Pass {
 
     fn make(device: &ID3D12Device, format: DXGI_FORMAT, paint: Paint, om_blend: bool, root: &ID3D12RootSignature) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
-        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let entry = match paint {
-            Paint::Composite => s!("composite"),
-            Paint::VideoArea | Paint::OverlayArea => s!("area"),
-            Paint::Video | Paint::Overlay => s!("texel"),
+        let (vs, ps) = if paint == Paint::SceneWithOverlay {
+            (
+                crate::host::compile(OVERLAY_COMPOSITE_SOURCE, s!("corner"), s!("vs_5_1"))?,
+                crate::host::compile(OVERLAY_COMPOSITE_SOURCE, s!("scene_with_overlay"), s!("ps_5_1"))?,
+            )
+        } else {
+            let entry = match paint {
+                Paint::Composite => s!("composite"),
+                Paint::VideoArea | Paint::OverlayArea => s!("area"),
+                Paint::Video | Paint::Overlay => s!("texel"),
+                Paint::SceneWithOverlay => unreachable!(),
+            };
+            (
+                crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?,
+                crate::host::compile(SOURCE, entry, s!("ps_5_1"))?,
+            )
         };
-        let ps = crate::host::compile(SOURCE, entry, s!("ps_5_1"))?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -686,6 +822,126 @@ pub(crate) fn record_composite(
     record_draw(host, list, back, size, format, video, Some(ui), Paint::Composite, ui_flags)
 }
 
+/// Whether `planes::record_with_overlay` can fold a blended overlay panel into
+/// the 1:1 scene present pass for `format`.
+pub(crate) fn overlay_composite_ready(host: &crate::host::Host, format: DXGI_FORMAT) -> bool {
+    if !matches!(
+        format,
+        DXGI_FORMAT_R8G8B8A8_UNORM
+            | DXGI_FORMAT_B8G8R8A8_UNORM
+            | DXGI_FORMAT_R10G10B10A2_UNORM
+            | DXGI_FORMAT_R16G16B16A16_FLOAT
+    ) {
+        return false;
+    }
+    let Some(pass) = pass(&host.device) else {
+        return false;
+    };
+    pass.overlay_root.is_some() && pass.pipeline(&host.device, format, Paint::SceneWithOverlay, false).is_some()
+}
+
+/// Folds the 1:1 primary scene copy and one blended overlay `CardSlot` panel
+/// into a single `RENDER_TARGET` draw pass, avoiding `CopyResource` + the
+/// `COPY_DEST -> RENDER_TARGET` WFI stall on `back`. Batches any pending
+/// non-ReBAR `panel.buffer` `COPY_DEST -> PIXEL_SHADER_RESOURCE` barrier with
+/// `back -> RENDER_TARGET` in one `ResourceBarrier` call.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_with_overlay(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    state: &mut D3D12_RESOURCE_STATES,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    scene: Surface<'_>,
+    panel: &crate::overlay::CompositePanel,
+) -> bool {
+    if panel.size.0 == 0 || panel.size.1 == 0 || panel.at.0 >= size[0] || panel.at.1 >= size[1] {
+        return false;
+    }
+    let Some(pass) = pass(&host.device) else {
+        return false;
+    };
+    let Some(overlay_root) = pass.overlay_root.as_ref() else {
+        return false;
+    };
+    let Some(pipeline) = pass.pipeline(&host.device, format, Paint::SceneWithOverlay, false) else {
+        return false;
+    };
+    let slot = 2 * (pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS);
+    let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: scene.1,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+        },
+    };
+    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
+    let target = host.rtv(0, Some(back), None);
+    let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
+    let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_pq_active());
+    let pw = if crate::hdr::hdr_active() { crate::hdr::paper_white() } else { 80.0 };
+    let words = [
+        panel.at.0,
+        panel.at.1,
+        panel.pitch,
+        linear,
+        panel.size.0,
+        panel.size.1,
+        pq,
+        pw.to_bits(),
+    ];
+    // SAFETY: an open list; a slot of our heap; live scene, back buffer, and
+    // retained `panel.buffer` (kept alive via `panel.held` until completion).
+    unsafe {
+        let cpu0 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
+        host.device.CreateShaderResourceView(scene.0, Some(&view), cpu0);
+        crate::shows::wrote(cpu0, Some(scene.0), "as a pass's view of the scene plane (overlay composite)");
+        if panel.needs_psr_barrier {
+            if *state != D3D12_RESOURCE_STATE_RENDER_TARGET {
+                list.ResourceBarrier(&[
+                    crate::host::transition(
+                        &panel.buffer,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    ),
+                    crate::host::transition(back, *state, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                ]);
+                *state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            } else {
+                list.ResourceBarrier(&[crate::host::transition(
+                    &panel.buffer,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                )]);
+            }
+        } else if *state != D3D12_RESOURCE_STATE_RENDER_TARGET {
+            list.ResourceBarrier(&[crate::host::transition(back, *state, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            *state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        }
+        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        list.SetGraphicsRootSignature(overlay_root);
+        list.SetPipelineState(&pipeline);
+        list.SetGraphicsRootDescriptorTable(0, gpu);
+        list.SetGraphicsRoot32BitConstants(1, words.len() as u32, words.as_ptr().cast(), 0);
+        list.SetGraphicsRootShaderResourceView(2, panel.buffer.GetGPUVirtualAddress());
+        list.OMSetRenderTargets(1, Some(&target), false, None);
+        list.RSSetViewports(&[D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: size[0] as f32,
+            Height: size[1] as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }]);
+        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
+        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+        list.DrawInstanced(3, 1, 0, 0);
+    }
+    true
+}
+
 fn fit_ui_aspect(size: [u32; 2], ui: &ID3D12Resource) -> bool {
     if crate::hud_layout::active() || larp_core::NATIVE_OUTPUT.get() != Some(&(size[0], size[1])) {
         return false;
@@ -808,6 +1064,18 @@ mod tests {
             let code = crate::host::compile(SOURCE, entry, s!("ps_5_1")).unwrap();
             assert!(!code.is_empty());
         }
+    }
+
+    #[test]
+    fn overlay_composite_shader_and_root_signature_compile() {
+        use windows::core::s;
+        let vs = crate::host::compile(OVERLAY_COMPOSITE_SOURCE, s!("corner"), s!("vs_5_1")).unwrap();
+        let ps = crate::host::compile(OVERLAY_COMPOSITE_SOURCE, s!("scene_with_overlay"), s!("ps_5_1")).unwrap();
+        let rs = Pass::serialize_overlay_root().unwrap();
+        assert!(!vs.is_empty());
+        assert!(!ps.is_empty());
+        // SAFETY: `rs` is a live `ID3DBlob` returned by `D3D12SerializeRootSignature`.
+        assert!(unsafe { rs.GetBufferSize() } > 0);
     }
 
     #[test]
