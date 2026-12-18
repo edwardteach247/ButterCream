@@ -20544,6 +20544,38 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// A 64-bit integer source as `(lo, hi)` 32-bit dwords (register pair; inline constants
+    /// sign-extend; literals and `NULL` zero-extend). Avoids `i64` / `flags::INT64`.
+    fn src64_pair(&mut self, inst: &Inst, k: usize) -> Result<(V, V), Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        if v.abs >> k & 1 != 0 || v.neg >> k & 1 != 0 || v.sdwa.is_some() || v.dpp.is_some() {
+            return Err("64-bit operand modifiers");
+        }
+        let op = *v.src.get(k).ok_or("a missing operand")?;
+        let pair = |l: &mut Self, r: Reg, r1: Reg| -> Result<(V, V), Why> {
+            let lo = l.i32_of(inst.read(r).ok_or("an unread operand")?)?;
+            let hi = l.i32_of(inst.read(r1).ok_or("an unread operand")?)?;
+            Ok((lo, hi))
+        };
+        match op {
+            Operand::Vector { reg, .. } => pair(self, Reg::V(reg), Reg::V(reg + 1)),
+            Operand::Scalar { code, .. } if code != NULL => {
+                pair(self, Reg::S(code), Reg::S(code + 1))
+            }
+            Operand::Const(k) if inline64(k).is_some() => {
+                let x = inline64(k).expect("checked");
+                Ok((self.s.m.i32(x as u32), self.s.m.i32((x >> 32) as u32)))
+            }
+            _ => {
+                // Literals and the null register: zero-extended.
+                let x = self.operand(inst, &op)?;
+                Ok((x, self.s.m.i32(0)))
+            }
+        }
+    }
+
     /// A 64-bit source (a register pair; inline constants sign-extend).
     fn src64(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
@@ -22134,22 +22166,49 @@ impl<'a> Lower<'a> {
                 }
             }
             "u64" | "i64" => {
-                let (a, b) = (self.src64(inst, 0)?, self.src64(inst, 1)?);
+                // Lower 64-bit integer compares via 32-bit dword pairs instead of `join64` +
+                // `i64` `icmp` (`alexdeliu/rdna2-conformance b14208d`, `W11D++-1`): avoids AMD
+                // RDNA2/3/4 overlapping-CBV-dword `i64` ordered-`icmp` miscompiles and drops
+                // `flags::INT64`.
+                let ((a_lo, a_hi), (b_lo, b_hi)) =
+                    (self.src64_pair(inst, 0)?, self.src64_pair(inst, 1)?);
                 let signed = ty == "i64";
-                let p = match op {
-                    "eq" => pred::EQ,
-                    "ne" | "lg" => pred::NE,
-                    "lt" if signed => pred::SLT,
-                    "le" if signed => pred::SLE,
-                    "gt" if signed => pred::SGT,
-                    "ge" if signed => pred::SGE,
-                    "lt" => pred::IULT,
-                    "le" => pred::IULE,
-                    "gt" => pred::IUGT,
-                    "ge" => pred::IUGE,
+                match op {
+                    "eq" => {
+                        let lo_eq = self.s.m.cmp(c, pred::EQ, a_lo, b_lo);
+                        let hi_eq = self.s.m.cmp(c, pred::EQ, a_hi, b_hi);
+                        self.s.m.bin(c, Bin::And, hi_eq, lo_eq)
+                    }
+                    "ne" | "lg" => {
+                        let lo_ne = self.s.m.cmp(c, pred::NE, a_lo, b_lo);
+                        let hi_ne = self.s.m.cmp(c, pred::NE, a_hi, b_hi);
+                        self.s.m.bin(c, Bin::Or, hi_ne, lo_ne)
+                    }
+                    "lt" | "le" | "gt" | "ge" => {
+                        let hi_p = match op {
+                            "lt" | "le" if signed => pred::SLT,
+                            "lt" | "le" => pred::IULT,
+                            _ if signed => pred::SGT,
+                            _ => pred::IUGT,
+                        };
+                        let lo_p = match op {
+                            "lt" => pred::IULT,
+                            "le" => pred::IULE,
+                            "gt" => pred::IUGT,
+                            _ => pred::IUGE,
+                        };
+                        let hi_cmp = self.s.m.cmp(c, hi_p, a_hi, b_hi);
+                        let hi_eq = self.s.m.cmp(c, pred::EQ, a_hi, b_hi);
+                        let lo_cmp = self.s.m.cmp(c, lo_p, a_lo, b_lo);
+                        let tie = self.s.m.bin(c, Bin::And, hi_eq, lo_cmp);
+                        self.s.m.bin(c, Bin::Or, hi_cmp, tie)
+                    }
+                    "f" | "t" => {
+                        self.lane(inst, Some(op == "t"));
+                        return Ok(());
+                    }
                     _ => return Err("a 64-bit compare"),
-                };
-                self.s.m.cmp(c, p, a, b)
+                }
             }
             "u32" | "i32" | "u16" | "i16" => {
                 let (a, b) = if ty.ends_with("16") {
