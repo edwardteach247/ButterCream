@@ -28,22 +28,16 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Runtime-only environment variables that do not affect a pipeline blob's name.
 const RUNTIME_ONLY: &[&str] = &[
     "LARP_PRELOAD",
-    "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
-    "LARP_KEEP_WORLD_LOAD",
     "LARP_KEEP_USED_PSOS",
     "LARP_KEEP_USED_SIBLINGS",
     "LARP_QUAD_PREWARM",
-    "LARP_QUAD_VARIANT_WAIT",
     "LARP_PIPELINE_WAIT_MS",
-    "LARP_PIPELINE_HOLD_PRIORITY",
     "LARP_COMMITTED_RT_PLACED_TEST",
     "LARP_OWNED_SLABS",
     "LARP_VRAM_RESERVE",
     "LARP_POOLHEAP_FIT",
     "LARP_POOLHEAP_NOT_ZEROED",
-    "LARP_TIGHT_ALIGNMENT",
-    "LARP_TEXHEAP_FIT",
     "LARP_STREAM_HARD_CAP",
     "LARP_INFLATE_CACHE_MB",
     "LARP_DSTORAGE_ZLIB_CACHE_MB",
@@ -118,6 +112,15 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_AMBIENT_ALPHA",
     "LARP_AMBIENT_SPECULAR",
     "LARP_AMBIENT_SPECULAR_ALPHA",
+    "LARP_AMBIENT_RED_SCRUB",
+    "LARP_AMBIENT_CELL_RISE",
+    "LARP_AMBIENT_CHROMA_SCRUB",
+    "LARP_AMBIENT_CLEAN",
+    "LARP_AMBIENT_FILTER",
+    "LARP_AMBIENT_MOST",
+    "LARP_AMBIENT_PROBE_OUTLIERS",
+    "LARP_AMBIENT_SETTLE",
+    "LARP_AMBIENT_SPECULAR_BOUND",
     "LARP_MISS_GLASS_DEPTH",
     "LARP_RAYMISS_SKIP",
     "LARP_RT_OFF_FOG",
@@ -131,22 +134,14 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_AMD_REMAP_SYNC",
     "LARP_GAME_LANGUAGE",
     "LARP_STALL_WATCH",
-    "LARP_STALL_MS",
     "LARP_OWNED",
     "LARP_SAFE_MODE",
-    "LARP_OVERLAY_SCALE",
     "LARP_GANTT_FRAME",
     "LARP_F10_STAGED",
-    "LARP_F9_STYLE",
-    "LARP_FSR_RR",
-    "LARP_WRONGGPU",
-    "LARP_NR",
-    "LARP_XESS_UNLOCK_MFG",
     "LARP_NATIVE_MINIGAME_POINTING",
     "LARP_KEY_QUARANTINE",
     "LARP_UI_MOUSE",
     "LARP_FAST_HEAP_TABLES",
-    "LARP_PIPELINE_BLOBS_MEMORY_MB",
     "LARP_PIPELINE_WORKERS",
     "LARP_WORKER_STACK_MB",
     "LARP_WARM",
@@ -171,12 +166,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PAD_FILE",
     "LARP_BENCH_AUTO_EXIT",
     "LARP_FRAME_RATE",
-    "LARP_INPUT_SCRIPT",
     "LARP_STALL_S",
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
-    "LARP_DSP_REVERB",
     "LARP_SUBRENDER_WORKERS",
     "LARP_CONTROLS",
     "LARP_PROMPTS",
@@ -197,7 +190,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RAY_TRACING",
     "LARP_REFLECTION_RESOLUTION",
     "LARP_MAX_SETTINGS",
-    "LARP_STREAM_BUDGET",
     "LARP_ULTRA_HIGH_FPS_TEST",
     "LARP_VRS_DOWNSAMPLE",
     "LARP_PIPELINES_RELEASE",
@@ -239,19 +231,14 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DIRECT_BUFFERS_HOST",
     "LARP_DIRECT_SRV_ALIGN",
     "LARP_CACHE_KEY_RV",
-    "LARP_AMBIENT_DIFFUSE",
-    "LARP_AMBIENT_GLOSS",
-    "LARP_RED_SCRUB",
     "LARP_SAFE_STRICT",
     "LARP_MENU_INPUT_HOLD",
     "LARP_DS_HID",
     "LARP_DS_TOUCHPAD",
-    "LARP_DS_BT_HAPTICS",
     "LARP_DS_BT_HAPTICS_BUFFER",
     "LARP_SWITCH",
     "LARP_SWITCH_IDS",
     "LARP_SMOOTH_STEERING",
-    "LARP_SOFT_TRIGGER",
     "LARP_KEYBOARD_LAYOUT",
     "LARP_GAMEPAD_HIDE_CURSOR",
     "LARP_SCOPE_ZOOM",
@@ -306,7 +293,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_MAX_1D_DISPATCH",
     "LARP_WC_DECOMMIT_OWNED",
     "LARP_XMEM_COMMIT_WHOLE",
-    "LARP_XMEM_VIEW_PAGES",
     "LARP_THROTTLE_NV_COMPILER",
     "LARP_THROTTLE_NV_COMPILER_IDLE",
     "LARP_MIPS_AHEAD",
@@ -336,12 +322,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_HDR",
     "LARP_HDR_PAPER_WHITE",
     "LARP_HDR_MAX_NITS",
-    "LARP_HDR_REFRESH",
     "LARP_HDR_AUTO",
     "LARP_SKIP_INTRO",
     "LARP_SKIP_BINK",
     "LARP_NO_MODS",
-    "LARP_CONSOLE",
     "LARP_COMMIT_PRESSURE",
     "LARP_RAMP_KEEP",
     "LARP_VIEW_KEEP",
@@ -404,7 +388,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RT_RECORD_SCRATCH",
     "LARP_RT_OMM",
     "LARP_RT_MEGAKERNEL",
-    "LARP_RT_MEGAKERNEL_SM66",
     "LARP_PIX",
     "LARP_CAPTURE_FULL",
     "LARP_CAPTURE_FULLRES",
@@ -420,15 +403,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DS_PARITY",
     "LARP_XMA_RING_BOUNDS",
     "LARP_STORE_FLAGS_CACHE",
-    "LARP_BUG_BUNDLE",
-    "LARP_W4_STAND_IDLE",
-    "LARP_W4_SAFECOPY",
-    "LARP_PRECOMPILE_PROCS",
-    "LARP_PRECOMPILE_THREADS",
-    "LARP_LETTERBOX",
-    "LARP_FLIGHT",
-    "LARP_SPIN_FLOOR",
-    "LARP_SYSDEP_FUTEX",
+    "LARP_NO_LETTERBOX",
+    "LARP_FLIGHT_RECORDER",
+    "LARP_CS_SPIN_FLOOR",
     "LARP_SHADER_CERT",
     "LARP_STORE_PROVENANCE",
     "LARP_BUG_REPORTS",
@@ -451,14 +428,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ASYNC_RESIDENT",
     "LARP_AGS",
     "LARP_FSR_CYBOMAN_PATH",
-    "LARP_FULL_SIZE_REFLECTIONS",
     "LARP_TITLEFIXES",
     "LARP_PSO_STALL_PRIORITY",
     "LARP_MIP_POOL_PRESSURE",
     "LARP_STAGING_KEEP_S",
     "LARP_AUTO_DETILE_BYTES",
-    "LARP_CBV_COOLING",
-    "LARP_QPC_PACE",
     "LARP_TEARING",
     "LARP_FSR_VERSION",
     "LARP_DSTORAGE_OVERLAPPED",
@@ -528,6 +502,97 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SEND_AS_PREPARED",
     "LARP_SEND_AS_PREPARED_PARTS",
     "LARP_SENDPREP_PARTS",
+    // V5-A6 / V5-A7 verified runtime-only pacing, display, present, submit, encode, HLE, and UI switches.
+    "LARP_FRAME_AHEAD",
+    "LARP_FRAME_PACING",
+    "LARP_EVEN_PACING",
+    "LARP_WAITABLE_LATENCY",
+    "LARP_DISPLAY_MODE",
+    "LARP_NO_TEARING",
+    "LARP_PRESENT_QUEUE",
+    "LARP_PRESENT_QUEUE_PARTS",
+    "LARP_PRESENT_SIZE",
+    "LARP_PRESENT_WAIT_MS",
+    "LARP_FAST_PRESENT_SUBMIT",
+    "LARP_D3D12_DRED",
+    "LARP_CARD_CLOCK",
+    "LARP_CARD_WAIT",
+    "LARP_ANTILAG2",
+    "LARP_ANTILAG2_FG",
+    "LARP_PIX_CAPTURE_FRAME",
+    "LARP_RENDERDOC_CAPTURE_FRAME",
+    "LARP_PARALLEL_ENCODE_CHUNK",
+    "LARP_PARALLEL_ENCODE_THRESHOLD",
+    "LARP_PARALLEL_ENCODE_WEIGHT",
+    "LARP_PARALLEL_ENCODE_WORKERS",
+    "LARP_AHEAD_SELECTIVE_REBAR",
+    "LARP_AHEAD_UNBLOCK_READBACKS",
+    "LARP_HEAP_PASS_ASYNC",
+    "LARP_HEAP_PASS_PAR",
+    "LARP_HEAP_PASS_PREWARM",
+    "LARP_D3D_BG_IDLE",
+    "LARP_SLOW_CALL_MS",
+    "LARP_MID_HITCH_MS",
+    "LARP_SYNC_LOG",
+    "LARP_PHASE_LOG",
+    "LARP_PHASE_AWARE_SPIN",
+    "LARP_SYSDEP_EXACT_WAKE",
+    "LARP_SYSDEP_LINKED_RECHECK",
+    "LARP_SYSDEP_RENDER_PARK",
+    "LARP_JOB_FUTEX",
+    "LARP_RECOMP_CS_SPIN_CAP",
+    "LARP_RECOMP_DIRECT_LIST",
+    "LARP_RECOMP_TUPDATE_OPT",
+    "LARP_DIRECT_TABLE_BRIDGE",
+    "LARP_RAGE_REFCOUNT_PATCH",
+    "LARP_RECOMP",
+    "LARP_SUBMIT_COALESCE",
+    "LARP_SUBMIT_COALESCE_ACROSS_SIGNALS",
+    "LARP_ASYNC_SUBMIT",
+    "LARP_ASYNC_COPY_SUBMIT",
+    "LARP_ASYNC_UPLOAD_QUEUE",
+    "LARP_STREAM_COPY_QUEUE",
+    "LARP_AFTERMATH",
+    "LARP_FSR4_INT8",
+    "LARP_FSR_RR_VALIDATION",
+    "LARP_WRONGGPU_MODEL_M",
+    "LARP_DLSSG_UNLOCK",
+    "LARP_MFG_UNLOCKER",
+    "LARP_XESS_FG",
+    "LARP_XESS_FG_UNCAPPED",
+    "LARP_SL_BUFFERS",
+    "LARP_SLFG_MATRICES",
+    "LARP_STREAMLINE_LOG",
+    "LARP_STREAMLINE_VERIFY",
+    "LARP_MONITOR",
+    "LARP_EXPOSURE",
+    "LARP_SHARPENING",
+    "LARP_SHARPENER",
+    "LARP_SHARPEN_MODE",
+    "LARP_HUD_PLACEMENT",
+    "LARP_HUD_SCALE",
+    "LARP_TEXTURE_DETAIL",
+    "LARP_GRAPHICS",
+    "LARP_FIRST_PERSON",
+    "LARP_KEY_ICONS",
+    "LARP_LANGUAGE",
+    "LARP_EXIT_GAME",
+    "LARP_CVV",
+    "LARP_DS_BT_HAPTICS_GAIN_DB",
+    "LARP_DS_HAPTICS",
+    "LARP_DS_TRIGGERS",
+    "LARP_DS_TRIGGER_RUMBLE",
+    "LARP_DS_TRIGGER_STRENGTH",
+    "LARP_DS_LIGHTBAR",
+    "LARP_DS_SPEAKER",
+    "LARP_DUALSENSE",
+    "LARP_MOUSE_SENS",
+    "LARP_MOUSE_INVERT_Y",
+    "LARP_MOUSE_LINEAR_LOOK",
+    "LARP_MOUSE_CAMERA_SENS",
+    "LARP_WHEEL_SCROLL_INVERT",
+    "LARP_ULTRAWIDE_LETTERBOX",
+    "LARP_STRETCH",
     // Raw `LARP_HOST_NATIVE16` is mirrored via resolved `native_f16()` in
     // `translation_settings_for` (matching `shader_cache::host_profile_hash`).
     "LARP_HOST_NATIVE16",
@@ -549,7 +614,6 @@ const RUNTIME_ONLY_PREFIXES: &[&str] = &[
     "LARP_SKIP_",
     "LARP_FG_",
     "LARP_MODS_",
-    "LARP_STREAM_BUDGET",
     "LARP_SAVES_",
     "LARP_DATA_",
     "LARP_HDR_",
@@ -558,6 +622,7 @@ const RUNTIME_ONLY_PREFIXES: &[&str] = &[
 ];
 
 const PLACES: &[&str] = &[
+    "LARP_GAME_DIR",
     "LARP_DATA_DIR",
     "LARP_CACHE_DIR",
     "LARP_PIPELINE_CACHE_DIR",
@@ -568,6 +633,7 @@ const PLACES: &[&str] = &[
     "LARP_CONTROLS_INI",
     "LARP_DLSS_PATH",
     "LARP_FSR_PATH",
+    "LARP_FSR4_INT8_PATH",
     "LARP_XESS_PATH",
     "LARP_DITTOSR_PATH",
     "LARP_STREAMLINE_DIR",
@@ -577,6 +643,7 @@ const PLACES: &[&str] = &[
     "LARP_DLSSG_HOST_PATH",
     "LARP_IGDEXT_PATH",
     "LARP_AGS_PATH",
+    "LARP_AFTERMATH_PATH",
     "LARP_NR",
 ];
 
@@ -1221,7 +1288,6 @@ mod tests {
             "LARP_RT_RECORD_SCRATCH",
             "LARP_RT_OMM",
             "LARP_RT_MEGAKERNEL",
-            "LARP_RT_MEGAKERNEL_SM66",
             "LARP_PIX",
             "LARP_CAPTURE_FULL",
             "LARP_CAPTURE_FULLRES",
@@ -1242,14 +1308,11 @@ mod tests {
             "LARP_ASYNC_RESIDENT",
             "LARP_AGS",
             "LARP_FSR_CYBOMAN_PATH",
-            "LARP_FULL_SIZE_REFLECTIONS",
             "LARP_TITLEFIXES",
             "LARP_PSO_STALL_PRIORITY",
             "LARP_MIP_POOL_PRESSURE",
             "LARP_STAGING_KEEP_S",
             "LARP_AUTO_DETILE_BYTES",
-            "LARP_CBV_COOLING",
-            "LARP_QPC_PACE",
             "LARP_D3D_BG_CORES",
             "LARP_DSTORAGE_UNBUFFERED",
             "LARP_SCOPED_SENDS",
@@ -1310,17 +1373,196 @@ mod tests {
             "LARP_FG_VBLANK_PACE",
             "LARP_HDR_WHITE_CLIP",
             "LARP_HDR_DITHER",
+            "LARP_AMBIENT_RED_SCRUB",
+            "LARP_CS_SPIN_FLOOR",
+            "LARP_NO_LETTERBOX",
+            "LARP_FLIGHT_RECORDER",
+            "LARP_FRAME_AHEAD",
+            "LARP_FRAME_PACING",
+            "LARP_EVEN_PACING",
+            "LARP_WAITABLE_LATENCY",
+            "LARP_DISPLAY_MODE",
+            "LARP_D3D12_DRED",
+            "LARP_ANTILAG2",
+            "LARP_PARALLEL_ENCODE_WORKERS",
         ] {
             assert!(!affects_blobs(OsStr::new(var)), "{var} must be zero-cache runtime-only");
         }
         assert_ne!(translation_settings_for(0), translation_settings_for(1));
     }
 
+    /// Scans a Rust source file for quoted uppercase env-var-like string literals
+    /// (`"LARP_..."`, `"RAVANA_..."`, etc.) in a single O(n) pass.
+    fn collect_quoted_env_tokens(bytes: &[u8], out: &mut std::collections::HashSet<String>) {
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                let start = i + 1;
+                let mut j = start;
+                let mut valid = j < bytes.len() && bytes[j].is_ascii_uppercase();
+                let mut has_underscore = false;
+                while j < bytes.len() && bytes[j] != b'"' {
+                    let b = bytes[j];
+                    if b == b'_' {
+                        has_underscore = true;
+                    } else if !b.is_ascii_uppercase() && !b.is_ascii_digit() {
+                        valid = false;
+                        break;
+                    }
+                    j += 1;
+                }
+                if valid && has_underscore && j < bytes.len() && bytes[j] == b'"' && j - start >= 5 {
+                    if let Ok(token) = std::str::from_utf8(&bytes[start..j]) {
+                        out.insert(token.to_owned());
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /// Scans only explicit `var("...")` / `var_os("...")` calls (used for `manifest.rs`
+    /// and `precompile.rs` so mirror constant tables cannot hide phantom entries).
+    fn collect_direct_env_reads(text: &str, out: &mut std::collections::HashSet<String>) {
+        for needle in ["var(\"", "var_os(\""] {
+            let mut rest = text;
+            while let Some(pos) = rest.find(needle) {
+                rest = &rest[pos + needle.len()..];
+                if let Some(end) = rest.find('"') {
+                    let token = &rest[..end];
+                    if token.len() >= 5
+                        && token.contains('_')
+                        && token.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                    {
+                        out.insert(token.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    fn walk_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|n| n == "target" || n == ".git") {
+                    continue;
+                }
+                walk_rs_files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
     #[test]
-    fn runtime_only_has_no_duplicate_keys() {
-        let mut seen = std::collections::HashSet::with_capacity(RUNTIME_ONLY.len());
+    fn runtime_only_entries_all_have_live_code_references() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("crates/larp-gpu must live under workspace root");
+        let mut files = Vec::new();
+        walk_rs_files(&root.join("crates"), &mut files);
+        walk_rs_files(&root.join("apps"), &mut files);
+        assert!(files.len() > 50, "expected workspace Rust sources under {}", root.display());
+
+        let mut live = std::collections::HashSet::with_capacity(2048);
+        for file in files {
+            let Ok(text) = std::fs::read_to_string(&file) else { continue };
+            let norm = file.to_string_lossy().replace('\\', "/");
+            if norm.ends_with("crates/larp-gpu/src/pipeline/manifest.rs")
+                || norm.ends_with("apps/larp/src/precompile.rs")
+            {
+                collect_direct_env_reads(&text, &mut live);
+            } else {
+                collect_quoted_env_tokens(text.as_bytes(), &mut live);
+            }
+        }
+
+        let missing_runtime: Vec<&str> = RUNTIME_ONLY
+            .iter()
+            .copied()
+            .filter(|&k| !live.contains(k))
+            .collect();
+        assert!(
+            missing_runtime.is_empty(),
+            "phantom entries in manifest::RUNTIME_ONLY with zero live references: {missing_runtime:?}"
+        );
+
+        let missing_places: Vec<&str> = PLACES
+            .iter()
+            .copied()
+            .filter(|&k| !live.contains(k))
+            .collect();
+        assert!(
+            missing_places.is_empty(),
+            "phantom entries in manifest::PLACES with zero live references: {missing_places:?}"
+        );
+
+        let dead_prefixes: Vec<&str> = RUNTIME_ONLY_PREFIXES
+            .iter()
+            .copied()
+            .filter(|&p| !live.iter().any(|k| k.starts_with(p)))
+            .collect();
+        assert!(
+            dead_prefixes.is_empty(),
+            "phantom prefixes in manifest::RUNTIME_ONLY_PREFIXES matching zero live vars: {dead_prefixes:?}"
+        );
+    }
+
+    #[test]
+    fn runtime_only_has_no_duplicates_or_shader_keyed_overlap() {
+        let mut seen = std::collections::HashSet::with_capacity(RUNTIME_ONLY.len() + PLACES.len());
         for &key in RUNTIME_ONLY {
             assert!(seen.insert(key), "duplicate key in manifest::RUNTIME_ONLY: {key}");
+        }
+        for &key in PLACES {
+            assert!(
+                seen.insert(key),
+                "duplicate key in manifest::PLACES or overlap with RUNTIME_ONLY: {key}"
+            );
+        }
+        let mut seen_prefixes = std::collections::HashSet::with_capacity(RUNTIME_ONLY_PREFIXES.len());
+        for &prefix in RUNTIME_ONLY_PREFIXES {
+            assert!(
+                seen_prefixes.insert(prefix),
+                "duplicate prefix in manifest::RUNTIME_ONLY_PREFIXES: {prefix}"
+            );
+        }
+
+        // No exact entry in RUNTIME_ONLY or PLACES may shadow a shader-keyed switch
+        // (except `LARP_HOST_NATIVE16`, which is explicitly hashed via resolved
+        // `native_f16()` in `translation_settings_for`).
+        let switches: std::collections::HashSet<&str> = larp_shader::SWITCHES.iter().copied().collect();
+        let bad_overlap: Vec<&str> = RUNTIME_ONLY
+            .iter()
+            .chain(PLACES.iter())
+            .copied()
+            .filter(|&k| k != "LARP_HOST_NATIVE16" && switches.contains(k))
+            .collect();
+        assert!(
+            bad_overlap.is_empty(),
+            "shader-keyed larp_shader::SWITCHES entries must not appear in RUNTIME_ONLY/PLACES: {bad_overlap:?}"
+        );
+
+        // Critical non-SWITCHES shader-keyed vars must remain cache-affecting (`affects_blobs == true`).
+        for shader_keyed in [
+            "LARP_HEAT_HAZE",
+            "LARP_HOST_FLOAT",
+            "LARP_PS_UNIFORM_SKIP",
+            "LARP_GLOBAL_ROOT_SIG",
+            "LARP_DISTANT_RT_SHADOWS",
+            "LARP_SHADER_REPLACE",
+            "LARP_SCENE_OPT",
+            "LARP_ULTRA_GI_REFLECTIONS",
+        ] {
+            assert!(
+                affects_blobs(OsStr::new(shader_keyed)),
+                "shader-keyed env var {shader_keyed} must NOT be excluded from warm manifest identity"
+            );
         }
     }
 }

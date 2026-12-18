@@ -496,6 +496,10 @@ pub(crate) extern "system" fn wait(
         background_hold();
     }
     if issues_token(kind, hr, flags) {
+        // V5-A6: Under uncapped tearing when GPU-bound (`frame_ahead == 0`) and
+        // neither waitable swapchain nor Reflex sleep is pacing, ensure at most
+        // one uncompleted present is queued ahead of frame origin.
+        crate::host::wait_frame_origin_fence_gate();
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         // Wave B.2 (Wall V2-12): offload periodic `old_pool_tick`/`pressure_tick`
