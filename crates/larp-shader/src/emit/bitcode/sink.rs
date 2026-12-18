@@ -42,8 +42,9 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use super::opt::Effect;
-use super::{Module, Op, Term, TypeDef, V, for_each_operand};
+use super::opt::{Effect, FxHashSet};
+use super::opt::pressure::{HALF_REG, ScalarPressure, can_revisit_without};
+use super::{Bin, FxHashMap, Module, Op, Term, TypeDef, V, for_each_operand};
 
 /// Instructions without effect.
 pub const SINK_PURE: u32 = 1;
@@ -534,6 +535,400 @@ impl Module {
         }
         planted
     }
+
+    /// Whether `i` is a pure, lane-independent address/offset/cast/shift/cheap-ALU
+    /// instruction eligible for `V5-C1` pressure-guided sinking.
+    fn is_pressure_sinkable(&self, effects: &[Effect], i: u32) -> bool {
+        if self.class(effects, i) != Effect::Pure {
+            return false;
+        }
+        match &self.insts[i as usize].op {
+            Op::Gep(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) => true,
+            Op::Bin(
+                Bin::Add
+                | Bin::Sub
+                | Bin::Mul
+                | Bin::And
+                | Bin::Or
+                | Bin::Xor
+                | Bin::Shl
+                | Bin::LShr
+                | Bin::AShr,
+                ..,
+            ) => true,
+            Op::Extract(V::Inst(src), _) => {
+                matches!(
+                    &self.insts[*src as usize].op,
+                    Op::Call(f, _)
+                        if self.funcs[*f as usize]
+                            .name
+                            .starts_with("dx.op.cbufferLoadLegacy.")
+                )
+            }
+            Op::Call(f, args) => {
+                let func = &self.funcs[*f as usize];
+                if func.attr != Some(super::Attr::ReadNone) {
+                    return false;
+                }
+                let Some(name) = func.name.strip_prefix("dx.op.") else {
+                    return false;
+                };
+                if name.starts_with("loadInput.") {
+                    return false;
+                }
+                if name.starts_with("unary.")
+                    && args
+                        .first()
+                        .and_then(|&v| self.int_k(v))
+                        .is_some_and(|(_, code)| (DERIV_FIRST..=DERIV_LAST).contains(&(code as i64)))
+                {
+                    return false;
+                }
+                name.starts_with("unary.")
+                    || name.starts_with("unaryBits.")
+                    || name.starts_with("binary.")
+                    || name.starts_with("tertiary.")
+                    || name.starts_with("legacyF")
+                    || name.starts_with("isSpecialFloat.")
+                    || name.starts_with("dot")
+            }
+            _ => false,
+        }
+    }
+
+    /// `V5-C1` pressure-guided sinking: triggers strictly when `peak_scalars >= threshold_scalars`
+    /// (zero extra work on low-pressure shaders!) and sinks single-use / same-dom pure address,
+    /// constant-offset, bitcast, shift, and cheap ALU chains into their consumer block (or down
+    /// inside a hot block) without ever entering a deeper loop, crossing a `dx.op.barrier` or
+    /// side effect, or increasing live scalar pressure.
+    pub(crate) fn pressure_sink(&mut self, threshold_scalars: usize) -> PressureSinkStats {
+        let Some(mut p) = ScalarPressure::analyze(self) else {
+            return PressureSinkStats::default();
+        };
+        let mut stats = PressureSinkStats {
+            initial_peak_scalars: p.peak_scalars,
+            final_peak_scalars: p.peak_scalars,
+            sunk_cross_block: 0,
+            sunk_intra_block: 0,
+        };
+        if p.peak_scalars < threshold_scalars {
+            return stats;
+        }
+        let mut changed_any = false;
+        for round in 0..4 {
+            if round > 0 {
+                let Some(next_p) = ScalarPressure::analyze(self) else {
+                    break;
+                };
+                p = next_p;
+                if p.peak_scalars < threshold_scalars {
+                    break;
+                }
+            }
+            let (cross, intra) = self.pressure_sink_round(&p, threshold_scalars);
+            stats.sunk_cross_block += cross;
+            stats.sunk_intra_block += intra;
+            if cross + intra == 0 {
+                break;
+            }
+            changed_any = true;
+        }
+        if changed_any && let Some(final_p) = ScalarPressure::analyze(self) {
+            stats.final_peak_scalars = final_p.peak_scalars;
+        }
+        stats
+    }
+
+    fn pressure_sink_round(&mut self, p: &ScalarPressure, threshold_scalars: usize) -> (u32, u32) {
+        let nb = self.blocks.len();
+        let ni = self.insts.len();
+        let effects = self.effects();
+        let hot = p.hot_blocks(threshold_scalars);
+        let threshold_half = threshold_scalars.saturating_mul(HALF_REG);
+
+        let is_barrier = |m: &Module, id: u32| -> bool {
+            matches!(
+                &m.insts[id as usize].op,
+                Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.barrier"
+            )
+        };
+        let blk_has_barrier: Vec<bool> = (0..nb)
+            .map(|b| self.blocks[b].body.iter().any(|&id| is_barrier(self, id)))
+            .collect();
+        let any_barrier = blk_has_barrier.iter().any(|&x| x);
+
+        let mut home = p.def_block.clone();
+        let mut users: Vec<Vec<u32>> = vec![Vec::new(); ni];
+        let mut term_users: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+        for &b in &p.tree.order {
+            let blk = &self.blocks[b];
+            for &id in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(x) = v
+                        && (x as usize) < ni
+                        && users[x as usize].last() != Some(&id)
+                    {
+                        users[x as usize].push(id);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(x), ..)) = blk.term
+                && (x as usize) < ni
+            {
+                term_users.entry(x).or_default().push(b);
+            }
+        }
+
+        let mut hot_span: Vec<bool> = (0..ni)
+            .map(|id| p.spans_hot_region(id as u32, &hot))
+            .collect();
+        let mut live_in_extra: Vec<FxHashSet<u32>> = vec![FxHashSet::default(); nb];
+        let mut placed: FxHashSet<u32> = FxHashSet::default();
+        let mut revisit_cache: FxHashMap<(usize, usize), bool> = FxHashMap::default();
+
+        let order: Vec<u32> = p
+            .tree
+            .order
+            .iter()
+            .flat_map(|&b| self.blocks[b].body.iter().copied())
+            .collect();
+
+        let mut sunk_cross = 0u32;
+        let mut sunk_intra = 0u32;
+
+        for &id in order.iter().rev() {
+            let h = home[id as usize];
+            if h == usize::MAX || !self.is_pressure_sinkable(&effects, id) {
+                continue;
+            }
+            // Gather current use sites of `id`.
+            let mut at: Vec<At> = Vec::new();
+            for &u in &users[id as usize] {
+                let ub = home[u as usize];
+                if ub == usize::MAX {
+                    continue;
+                }
+                if let Op::Phi(inc) = &self.insts[u as usize].op {
+                    for &(v, from) in inc {
+                        if v == V::Inst(id) && from < nb && (from == 0 || p.tree.idom[from] != usize::MAX) {
+                            at.push((from, self.blocks[from].body.len()));
+                        }
+                    }
+                } else {
+                    let pos = self.blocks[ub]
+                        .body
+                        .iter()
+                        .position(|&x| x == u)
+                        .unwrap_or(self.blocks[ub].body.len());
+                    at.push((ub, pos));
+                }
+            }
+            if let Some(bs) = term_users.get(&id) {
+                for &b in bs {
+                    at.push((b, self.blocks[b].body.len()));
+                }
+            }
+            if at.is_empty() {
+                continue;
+            }
+
+            // Nearest common dominator of all uses, walked out of any deeper/distinct loop
+            // or irreducible cycle.
+            let mut dst = at[0].0;
+            for &(ub, _) in &at[1..] {
+                dst = p.tree.common(dst, ub);
+            }
+            if !p.tree.dominates(h, dst) {
+                continue;
+            }
+            let mut walked = false;
+            while dst != h {
+                let loop_ok = p.same_or_outer_loop(h, dst)
+                    && !*revisit_cache
+                        .entry((dst, h))
+                        .or_insert_with(|| can_revisit_without(self, dst, h));
+                if loop_ok {
+                    break;
+                }
+                dst = p.tree.idom[dst];
+                walked = true;
+            }
+
+            let Some(pos_i) = self.blocks[h].body.iter().position(|&x| x == id) else {
+                continue;
+            };
+            let pos_t = if walked {
+                self.blocks[dst].body.len()
+            } else {
+                at.iter()
+                    .filter(|a| a.0 == dst)
+                    .map(|a| a.1)
+                    .min()
+                    .unwrap_or(self.blocks[dst].body.len())
+            };
+
+            if dst == h {
+                if !hot[h] || pos_t <= pos_i + 1 {
+                    continue;
+                }
+                if self.blocks[h].body[pos_i + 1..pos_t]
+                    .iter()
+                    .all(|x| placed.contains(x))
+                {
+                    continue;
+                }
+                // Only shorten intra-block ranges that actually cross a high-pressure point.
+                let pts = &p.block_points_half[h];
+                let crosses_peak = if pos_t <= pts.len() {
+                    pts[pos_i + 1..pos_t].iter().any(|&v| v >= threshold_half)
+                } else {
+                    hot[h]
+                };
+                if !crosses_peak {
+                    continue;
+                }
+            } else {
+                // Cross-block: must participate in a high-pressure region (or be part of
+                // a sinking chain whose consumer just crossed a high-pressure region).
+                if !hot_span[id as usize] && !hot[h] && !hot[dst] {
+                    continue;
+                }
+            }
+
+            // Never cross a `dx.op.barrier` on any path between `(h, pos_i)` and `(dst, pos_t)`.
+            if any_barrier {
+                let crosses_barrier = if dst == h {
+                    self.blocks[h].body[pos_i + 1..pos_t]
+                        .iter()
+                        .any(|&x| is_barrier(self, x))
+                } else if self.blocks[h].body[pos_i + 1..]
+                    .iter()
+                    .any(|&x| is_barrier(self, x))
+                    || self.blocks[dst].body[..pos_t]
+                        .iter()
+                        .any(|&x| is_barrier(self, x))
+                {
+                    true
+                } else {
+                    let mut seen = vec![false; nb];
+                    let mut stack = Vec::new();
+                    for &pr in &p.tree.preds[dst] {
+                        if pr != h && !seen[pr] {
+                            seen[pr] = true;
+                            stack.push(pr);
+                        }
+                    }
+                    let mut found = false;
+                    while let Some(cur) = stack.pop() {
+                        if blk_has_barrier[cur] {
+                            found = true;
+                            break;
+                        }
+                        for &pr in &p.tree.preds[cur] {
+                            if pr != h && !seen[pr] {
+                                seen[pr] = true;
+                                stack.push(pr);
+                            }
+                        }
+                    }
+                    found
+                };
+                if crosses_barrier {
+                    continue;
+                }
+            }
+
+            // Pressure cost model in half-register units: never lengthen more scalar width
+            // than we free.
+            let freed_half = if p.half_weights[id as usize] > 0 {
+                usize::from(p.half_weights[id as usize])
+            } else if p.is_pred[id as usize] && p.block_peak_preds[h] > 7 {
+                1
+            } else {
+                continue;
+            };
+
+            let mut cost_half = 0usize;
+            let mut has_sinkable_operand = false;
+            let mut seen_ops: Vec<u32> = Vec::new();
+            for_each_operand(&self.insts[id as usize].op, |v| {
+                let V::Inst(o) = v else { return };
+                if (o as usize) >= ni || home[o as usize] == usize::MAX || seen_ops.contains(&o) {
+                    return;
+                }
+                seen_ops.push(o);
+                if self.is_pressure_sinkable(&effects, o) {
+                    has_sinkable_operand = true;
+                }
+                let ow = usize::from(p.half_weights[o as usize]);
+                if ow == 0 {
+                    return;
+                }
+                let live_there = if dst == h {
+                    p.is_live_out(h, o)
+                        || term_users.get(&o).is_some_and(|bs| bs.contains(&h))
+                        || users[o as usize].iter().any(|&u| {
+                            u != id
+                                && home[u as usize] == h
+                                && self.blocks[h]
+                                    .body
+                                    .iter()
+                                    .position(|&x| x == u)
+                                    .is_some_and(|up| up >= pos_t)
+                        })
+                } else {
+                    home[o as usize] == dst
+                        || p.is_live_in(dst, o)
+                        || live_in_extra[dst].contains(&o)
+                };
+                if !live_there {
+                    cost_half += ow;
+                }
+            });
+
+            // Admit strictly pressure-reducing moves (`cost < freed`), cross-block neutral
+            // moves (narrowing live ranges & letting chains follow), or intra-block neutral
+            // moves when an operand can follow as a chain.
+            if cost_half > freed_half
+                || (cost_half == freed_half && dst == h && !has_sinkable_operand)
+            {
+                continue;
+            }
+
+            // Perform move.
+            self.blocks[h].body.remove(pos_i);
+            let ins_pos = if dst == h && pos_t > pos_i {
+                pos_t - 1
+            } else {
+                pos_t
+            };
+            self.blocks[dst].body.insert(ins_pos, id);
+            home[id as usize] = dst;
+            placed.insert(id);
+
+            if dst == h {
+                sunk_intra += 1;
+            } else {
+                sunk_cross += 1;
+                for o in seen_ops {
+                    if home[o as usize] != dst {
+                        live_in_extra[dst].insert(o);
+                        hot_span[o as usize] = true;
+                    }
+                }
+            }
+        }
+        (sunk_cross, sunk_intra)
+    }
+}
+
+/// Summary of one [`Module::pressure_sink`] run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PressureSinkStats {
+    pub initial_peak_scalars: usize,
+    pub final_peak_scalars: usize,
+    pub sunk_cross_block: u32,
+    pub sunk_intra_block: u32,
 }
 
 #[cfg(test)]
@@ -755,5 +1150,135 @@ mod tests {
             _ => None,
         }).collect();
         assert_eq!(ks, vec![1, 0]);
+    }
+
+    #[test]
+    fn pressure_sink_skips_low_pressure_and_reduces_high_pressure_chains() {
+        // Low-pressure shader (< 48 scalars): zero work, untouched.
+        let (mut low, _, _) = diamond();
+        let before = low.write();
+        let st_low = low.pressure_sink(48);
+        assert_eq!(st_low.sunk_cross_block + st_low.sunk_intra_block, 0);
+        assert_eq!(low.write(), before);
+
+        // High-pressure synthetic shader: `entry` computes 24 derived address/shift/bitcast
+        // chains from 1 shared base `x` before a 40-scalar hot middle block, consumed only in `use_blk`.
+        // Peak starts at 1 + 24 + 40 = 65 scalars; sinking all 24 chains into `use_blk` drops peak to 41!
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let ptr_i = m.global("in_i", i32t, 3);
+        let ptr_f = m.global("out_f", f32t, 3);
+        let entry = m.new_block();
+        let hot = m.new_block();
+        let use_blk = m.new_block();
+
+        let base = m.load(entry, ptr_i);
+        let k1 = m.i32(1);
+        let mut chains = Vec::new();
+        for k in 1..=24u32 {
+            let ck = m.i32(k * 4);
+            let off = m.bin(entry, Bin::Add, base, ck);
+            let sh = m.bin(entry, Bin::Shl, off, k1);
+            let f = m.cast(entry, Cast::Bitcast, sh, f32t);
+            chains.push(f);
+        }
+        m.terminate(entry, Term::Br(hot));
+
+        // Hot middle block keeps 40 scalars simultaneously live alongside the 24 chains.
+        let pads: Vec<V> = (0..40).map(|_| m.load(hot, ptr_i)).collect();
+        for &p in &pads {
+            m.store(hot, ptr_i, p);
+        }
+        m.terminate(hot, Term::Br(use_blk));
+
+        // Consumer uses `base` (already live!) and every derived chain.
+        m.store(use_blk, ptr_i, base);
+        for &f in &chains {
+            m.store(use_blk, ptr_f, f);
+        }
+        m.terminate(use_blk, Term::Ret);
+
+        let st = m.pressure_sink(48);
+        m.verify().expect("valid SSA after pressure_sink");
+        assert!(
+            st.initial_peak_scalars >= 64,
+            "expected >= 64 initial peak scalars, got {st:?}"
+        );
+        assert!(
+            st.final_peak_scalars <= 42,
+            "sinking 24 chains must drop peak live scalars to <= 42, got {st:?}"
+        );
+        assert!(
+            st.sunk_cross_block >= 72,
+            "all 24x3 chain instructions should sink into use_blk: {st:?}"
+        );
+    }
+
+    #[test]
+    fn pressure_sink_respects_loop_depth_barriers_and_side_effects() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let ptr = m.global("g", i32t, 3);
+        let bty = m.func_ty(void, vec![i32t, i32t]);
+        m.ptr(bty);
+        let bar = m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+
+        let entry = m.new_block();
+        let lp = m.new_block();
+        let post = m.new_block();
+        let exit = m.new_block();
+
+        let base = m.load(entry, ptr);
+        let k4 = m.i32(4);
+        let k80 = m.i32(80);
+        let k9 = m.i32(9);
+        // 1. Pure value used only inside deeper loop `lp`: MUST stay out of `lp`!
+        let for_loop = m.bin(entry, Bin::Add, base, k4);
+        // 2. Pure value separated from `post` by a barrier in `entry`: MUST NOT cross barrier!
+        let before_bar = m.bin(entry, Bin::Xor, base, k4);
+        // 3. Memory load (side-effect/read): MUST NOT be sunk even without a barrier!
+        let mem_read = m.load(entry, ptr);
+        m.call(entry, bar, vec![k80, k9]);
+        // 4. Pad 50 live values across `lp` so peak >= 48 triggers pressure_sink.
+        let pads: Vec<V> = (0..50).map(|_| m.load(entry, ptr)).collect();
+        m.terminate(entry, Term::Br(lp));
+
+        let iv = m.phi(lp, i32t);
+        let next = m.bin(lp, Bin::Add, iv, for_loop);
+        let cond = m.cmp(lp, pred::IULT, next, k4);
+        m.set_phi(iv, vec![(k4, entry), (next, lp)]);
+        m.terminate(lp, Term::CondBr(cond, lp, post));
+
+        m.store(post, ptr, before_bar);
+        m.store(post, ptr, mem_read);
+        m.store(post, ptr, base);
+        for &p in &pads {
+            m.store(post, ptr, p);
+        }
+        m.terminate(post, Term::Br(exit));
+        m.terminate(exit, Term::Ret);
+
+        let _ = m.pressure_sink(48);
+        m.verify().expect("valid SSA after guarded pressure_sink");
+
+        let V::Inst(for_loop_id) = for_loop else { panic!() };
+        let V::Inst(before_bar_id) = before_bar else { panic!() };
+        let V::Inst(mem_read_id) = mem_read else { panic!() };
+        assert!(
+            m.blocks[entry].body.contains(&for_loop_id) && !m.blocks[lp].body.contains(&for_loop_id),
+            "must NEVER sink into deeper loop"
+        );
+        assert!(
+            m.blocks[entry].body.contains(&before_bar_id)
+                && !m.blocks[post].body.contains(&before_bar_id),
+            "must NEVER sink across dx.op.barrier"
+        );
+        assert!(
+            m.blocks[entry].body.contains(&mem_read_id)
+                && !m.blocks[post].body.contains(&mem_read_id),
+            "must NEVER sink memory loads"
+        );
     }
 }
