@@ -1116,11 +1116,10 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return false };
     // SAFETY: a live D3D12 buffer resource.
     let base = unsafe { src.GetGPUVirtualAddress() };
-    let (src_gpu, args_offset) = match src_offset.checked_add(bytes).filter(|&end| end <= u64::from(u32::MAX)) {
-        Some(_) => (base, src_offset as u32),
-        None => (base + src_offset, 0),
+    let Some((src_gpu, args_offset)) = resolve_clamp_va_window(base, src_offset, bytes) else {
+        return false;
     };
-    if !src_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+    if !budget.is_multiple_of(4) {
         return false;
     }
     list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
@@ -1184,6 +1183,49 @@ fn clamp_into_at(
     recorded
 }
 
+/// Computes the output scratch byte span written by `record_clamp_at` for
+/// clamp mode `how` (`IN_PARTS`, `RECT_EXPAND_INDEXED`, or in-stride copy).
+#[inline]
+fn clamp_dst_bytes(how: u32, src_bytes: u64, records: u32) -> Option<u64> {
+    if (how & IN_PARTS) != 0 {
+        u64::from(records).checked_mul(u64::from(SPLIT) * PART_BYTES)
+    } else if (how & RECT_EXPAND_INDEXED) != 0 {
+        u64::from(records).checked_mul(16)
+    } else {
+        Some(src_bytes)
+    }
+}
+
+/// Resolves `(gpu_base, byte_offset_u32)` for a 4-byte-aligned indirect clamp
+/// source or count GPU VA window, rejecting zero bases, misaligned addresses,
+/// and any `u64` address wrap across `[base + offset, base + offset + bytes)`
+/// (`W12A-12`, `18-larpcity-neo 61e20ca`, `#154`, `Assaf112`, GPL-3.0-or-later).
+#[inline]
+fn resolve_clamp_va_window(base: u64, offset: u64, bytes: u64) -> Option<(u64, u32)> {
+    if base == 0 || !base.is_multiple_of(4) || !offset.is_multiple_of(4) {
+        return None;
+    }
+    let abs_start = base.checked_add(offset)?;
+    abs_start.checked_add(bytes)?;
+    match offset.checked_add(bytes).filter(|&end| end <= u64::from(u32::MAX)) {
+        Some(_) => Some((base, offset as u32)),
+        None => Some((abs_start, 0)),
+    }
+}
+
+/// Resolves the 4-byte-aligned destination GPU VA `dst_base + dst_at` for
+/// `record_clamp_at`, rejecting zero bases, misalignment, and any `u64` wrap
+/// across `[dst_base + dst_at, dst_base + dst_at + dst_bytes)` (`W12A-12`).
+#[inline]
+fn resolve_clamp_dst_va(dst_base: u64, dst_at: u64, dst_bytes: u64) -> Option<u64> {
+    if dst_base == 0 || !dst_base.is_multiple_of(4) || !dst_at.is_multiple_of(4) {
+        return None;
+    }
+    let dst_gpu = dst_base.checked_add(dst_at)?;
+    dst_gpu.checked_add(dst_bytes)?;
+    Some(dst_gpu)
+}
+
 /// Records the clamp, the records written from `dst_at` bytes into `dst`,
 /// with no barrier and no transition ([`record_passes`]). `how`:
 /// [`IN_PARTS`], one dispatch in parts ([`bound_split`]); 0, not. False,
@@ -1208,39 +1250,28 @@ fn record_clamp_at(
     ) else {
         return false;
     };
-    // SAFETY: live D3D12 buffer resources.
-    let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + dst_at) };
-    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+    let Some(dst_bytes) = clamp_dst_bytes(how, bytes, records) else {
+        return false;
+    };
+    if !budget.is_multiple_of(4) {
         return false;
     }
-    let (src_gpu, args_offset) = match src_offset
-        .checked_add(bytes)
-        .filter(|&end| end <= u64::from(u32::MAX))
-    {
-        Some(_) => (src_base, src_offset as u32),
-        None => {
-            let Some(rebased) = src_base.checked_add(src_offset) else {
-                return false;
-            };
-            (rebased, 0)
-        }
+    // SAFETY: live D3D12 buffer resources.
+    let (src_base, dst_base) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress()) };
+    let Some(dst_gpu) = resolve_clamp_dst_va(dst_base, dst_at, dst_bytes) else {
+        return false;
+    };
+    let Some((src_gpu, args_offset)) = resolve_clamp_va_window(src_base, src_offset, bytes) else {
+        return false;
     };
     let (count_gpu, has_count, count_offset) = match count {
         Some((buf, off)) => {
             // SAFETY: a live D3D12 buffer resource.
             let base = unsafe { buf.GetGPUVirtualAddress() };
-            if !base.is_multiple_of(4) {
+            let Some((gpu, c_off)) = resolve_clamp_va_window(base, off, 4) else {
                 return false;
-            }
-            match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
-                Some(_) => (base, 1u32, off as u32),
-                None => {
-                    let Some(rebased) = base.checked_add(off) else {
-                        return false;
-                    };
-                    (rebased, 1u32, 0u32)
-                }
-            }
+            };
+            (gpu, 1u32, c_off)
         }
         None => (src_gpu, 0u32, 0u32),
     };
@@ -2862,5 +2893,37 @@ mod tests {
         let n_big = collect_unique_buffer_raws(input, &mut stack_big, &mut overflow_big);
         assert_eq!(n_big, 21);
         assert_eq!(overflow_big, (1..=21).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn clamp_va_guards_reject_wrapped_and_misaligned_gpu_ranges() {
+        // Normal window within u32 offset keeps original base.
+        assert_eq!(resolve_clamp_va_window(0x1000, 64, 128), Some((0x1000, 64)));
+        // Offset + bytes > u32::MAX rebases cleanly onto `base + offset`.
+        let big_off = u64::from(u32::MAX) - 3;
+        assert_eq!(
+            resolve_clamp_va_window(0x1_0000_0000, big_off, 16),
+            Some((0x1_0000_0000 + big_off, 0))
+        );
+        // Wrapped `base + offset` or `base + offset + bytes` MUST be rejected (`W12A-12`).
+        assert_eq!(resolve_clamp_va_window(u64::MAX - 15, 16, 4), None);
+        assert_eq!(resolve_clamp_va_window(u64::MAX - 15, 8, 12), None);
+        assert_eq!(resolve_clamp_va_window(u64::MAX - 3, 0, 4), None);
+        // Zero base or misaligned base/offset rejected.
+        assert_eq!(resolve_clamp_va_window(0, 0, 16), None);
+        assert_eq!(resolve_clamp_va_window(0x1002, 0, 16), None);
+        assert_eq!(resolve_clamp_va_window(0x1000, 2, 16), None);
+
+        // Destination VA span guards (`dst_base + dst_at + dst_bytes`).
+        assert_eq!(resolve_clamp_dst_va(0x2000, 256, 96), Some(0x2100));
+        assert_eq!(resolve_clamp_dst_va(u64::MAX - 15, 16, 12), None);
+        assert_eq!(resolve_clamp_dst_va(u64::MAX - 15, 4, 16), None);
+        assert_eq!(resolve_clamp_dst_va(0, 0, 16), None);
+        assert_eq!(resolve_clamp_dst_va(0x2000, 2, 16), None);
+
+        // Destination byte sizing for normal, split, and indexed rect-expand modes.
+        assert_eq!(clamp_dst_bytes(0, 64, 4), Some(64));
+        assert_eq!(clamp_dst_bytes(IN_PARTS, 12, 1), Some(u64::from(SPLIT) * PART_BYTES));
+        assert_eq!(clamp_dst_bytes(RECT_EXPAND_INDEXED, 80, 4), Some(64));
     }
 }
