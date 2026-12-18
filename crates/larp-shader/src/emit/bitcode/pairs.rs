@@ -180,9 +180,14 @@ impl Module {
     /// dword, the group meets, each wave's first lane adds 64 and the wave takes what it
     /// found. In the entry block, which every thread runs.
     pub fn pair_lanes(&mut self, counter: Option<(V, u32, u32)>) -> Result<(), Why> {
-        // (no group memory but the counter's)
+        // Multi-wave paired groups (`counter.is_some()`) share group memory across host waves
+        // that cannot synchronize at a barrier; a single console wave (`counter.is_none()`) is
+        // one host wave and carries its group memory & barriers (`02-larpcity` `c35dbc4c` #6131).
         let own = counter.map(|c| c.0);
-        if (0..self.globals.len()).any(|g| self.globals[g].init.is_none() && own != Some(V::Global(g as u32))) {
+        let one_wave = counter.is_none();
+        if !one_wave
+            && (0..self.globals.len()).any(|g| self.globals[g].init.is_none() && own != Some(V::Global(g as u32)))
+        {
             return Err(MEMORY);
         }
         let (rpo, preds, _) = self.analyze();
@@ -306,6 +311,7 @@ impl Module {
                     return Err(NOT_KNOWN);
                 }
                 match code {
+                    BARRIER if !one_wave => return Err(MEMORY),
                     BARRIER if head[b].is_some() => {
                         let Op::Call(_, args) = &inst.op else { unreachable!() };
                         let waits = args
@@ -506,6 +512,7 @@ impl Module {
             reads: usize,
             writes: Vec<Option<Place>>,
             updates: usize,
+            both: usize,
         }
         impl Tally {
             fn add(&mut self, access: Access, place: Option<Place>) {
@@ -513,16 +520,17 @@ impl Module {
                     Access::Read => self.reads += 1,
                     Access::Write => self.writes.push(place),
                     Access::Update => self.updates += 1,
-                    Access::Both => {
-                        self.reads += 1;
-                        self.writes.push(place);
-                    }
+                    Access::Both => self.both += 1,
                 }
             }
             fn in_order(&self) -> bool {
-                match (self.reads, self.writes.len(), self.updates) {
-                    (_, 0, 0) | (0, 1, 0) | (0, 0, _) => true,
-                    (0, _, 0) => {
+                // Match `02-larpcity` `c35dbc4c` (#6131): a single returning atomic alone inside
+                // a per-lane guarded region (e.g. `ds_add_rtn_u32` under EXEC) pairs cleanly
+                // when lane 0 runs then lane 1; combining it with any other shared read/write
+                // or a second returning atomic in the same region is refused.
+                match (self.reads, self.writes.len(), self.updates, self.both) {
+                    (_, 0, 0, 0) | (0, 1, 0, 0) | (0, 0, _, 0) | (0, 0, 0, 1) => true,
+                    (0, _, 0, 0) => {
                         let mut taken = std::collections::BTreeSet::new();
                         self.writes
                             .iter()
@@ -979,5 +987,74 @@ impl Pairing<'_> {
             _ => return Err(NOT_KNOWN),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod one_wave_lds_tests {
+    use super::*;
+    use crate::emit::shader::Shader;
+
+    fn one_wave_lds_shader(group: u32, with_barrier: bool) -> Shader {
+        let mut s = Shader::new(false);
+        s.threads = Some([group, 1, 1]);
+        s.wave_size = Some(64);
+        s.lds_dwords = 64;
+        let (b, i32t, void) = (s.entry, s.t.i32, s.t.void);
+        let lane = s.op(b, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let lds = s.lds();
+        let ptr = s.m.element(b, lds, lane);
+        s.m.store(b, ptr, lane);
+        if with_barrier {
+            let mode = s.m.i32(1 | 8);
+            s.op(b, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        }
+        s.m.load(b, ptr);
+        s.m.terminate(b, Term::Ret);
+        s
+    }
+
+    #[test]
+    fn one_wave_group_allows_lds_and_barrier_while_multi_wave_refuses() {
+        let mut s = one_wave_lds_shader(64, true);
+        s.pair_lanes(1 | 8).expect("64-thread single wave should pair with LDS + barrier");
+        assert_eq!(s.threads, Some([32, 1, 1]));
+        assert_eq!(s.wave_size, Some(32));
+
+        let mut multi = one_wave_lds_shader(128, false);
+        assert_eq!(multi.pair_lanes(1 | 8), Err(MEMORY));
+
+        let mut multi_bar = one_wave_lds_shader(128, true);
+        assert_eq!(multi_bar.pair_lanes(1 | 8), Err(MEMORY));
+    }
+
+    #[test]
+    fn single_returning_atomic_in_per_lane_region_pairs_but_mixed_refuses() {
+        let build = |extra_load: bool| {
+            let mut m = Module::default();
+            let i32t = m.int(32);
+            let f_lane = m.dx_func("waveGetLaneIndex", Attr::ReadNone, i32t, &[]);
+            let arr = m.array(64, i32t);
+            let lds = m.global("lds", arr, GROUP_SHARED);
+            let (entry, then_b, join_b) = (m.new_block(), m.new_block(), m.new_block());
+            let k_lane = m.i32(WAVE_LANE_INDEX as u32);
+            let lane = m.call(entry, V::Func(f_lane), vec![k_lane]);
+            let k16 = m.i32(16);
+            let cond = m.cmp(entry, pred::IULT, lane, k16);
+            m.terminate(entry, Term::CondBr(cond, then_b, join_b));
+            let ptr = m.element(then_b, lds, lane);
+            let one = m.i32(1);
+            let old = m.atomic(then_b, Rmw::Add, ptr, one);
+            if extra_load {
+                let _ = m.load(then_b, ptr);
+            }
+            m.terminate(then_b, Term::Br(join_b));
+            let phi = m.phi(join_b, i32t);
+            m.set_phi(phi, vec![(old, then_b), (one, entry)]);
+            m.terminate(join_b, Term::Ret);
+            m
+        };
+        assert_eq!(build(false).pair_lanes(None), Ok(()));
+        assert_eq!(build(true).pair_lanes(None), Err(SHARED_IN_REGION));
     }
 }

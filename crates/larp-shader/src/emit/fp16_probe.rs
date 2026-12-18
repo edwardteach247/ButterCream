@@ -227,7 +227,9 @@ fn expected(r: &Record) -> [[Option<u16>; 2]; OUT] {
     // Of two zeros DXIL names neither the larger: the lowering asks for neither.
     let zeros = (a | b) & 0x7FFF == 0;
     let pick = |f: fn(f32, f32) -> f32| (!zeros).then(|| narrowed(f(fa, fb).to_bits()));
-    let saturated = narrowed(fa.clamp(0.0, 1.0).to_bits()) & 0x7FFF;
+    // DXIL `saturate(NaN)` returns `0.0` (unlike Rust `f32::clamp`, which preserves `NaN`);
+    // matches `02-larpcity` `0a7a86bd` (`fa.max(0.0).min(1.0)`).
+    let saturated = narrowed(fa.max(0.0).min(1.0).to_bits()) & 0x7FFF;
     let compares = expected_compares(fa, fb);
     let wide = fa.to_bits();
     let wide = (!is_nan(a)).then_some(wide);
@@ -851,7 +853,8 @@ pub(super) mod tests {
             let queue: ID3D12CommandQueue =
                 unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()) }.unwrap();
             let verdict = check(&device, Some(&queue));
-            if verdict.is_err() {
+            if let Err(why) = verdict {
+                eprintln!("{name}: fp16 probe failed: {why}");
                 continue;
             }
             let recs = records(2, 1 << 16);
@@ -865,6 +868,14 @@ pub(super) mod tests {
             )
             .unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(wrong(&recs, &got), None, "{name} passes the check");
+            eprintln!("{name}: fp16 probe PASSED ({} extra records verified)", recs.len());
         }
+    }
+
+    #[test]
+    fn expected_saturate_nan_returns_zero() {
+        assert_eq!(expected(&[0x7fc0_0000, 0x7e00, 0x3c00, 0x4000])[6][0], Some(0x0000));
+        assert_eq!(expected(&[0, 0xBC00, 0, 0])[6][0], Some(0x0000)); // -1.0 -> 0.0
+        assert_eq!(expected(&[0, 0x4000, 0, 0])[6][0], Some(0x3C00)); //  2.0 -> 1.0
     }
 }
