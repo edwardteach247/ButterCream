@@ -286,6 +286,15 @@ impl Chain {
     }
 }
 
+/// Graphics shader stages owed after a compute-dispatch `SyncAfter` narrowing
+/// (`V5-A2`): covers VS/HS/DS/GS/AS/MS (`VERTEX_SHADING`) and PS (`PIXEL_SHADING`)
+/// without re-stalling `SYNC_COMPUTE_SHADING` (already ordered by Barrier #1).
+const OWED_GFX_AFTER: u32 = SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING;
+
+/// Cap on per-resource scoped `owed_buffers` / `owed_textures` before overflow
+/// folds safely into the global `Owed` accumulator.
+const MAX_OWED_SCOPED: usize = 16;
+
 /// Owed graphics-side wait accumulated from narrowed `SyncAfter` entries.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct Owed {
@@ -311,6 +320,7 @@ impl Owed {
         }
     }
 
+    #[cfg(test)]
     fn join(&mut self, other: Owed) {
         self.before |= other.before;
         self.access_before |= other.access_before;
@@ -319,8 +329,13 @@ impl Owed {
         self.any_after |= other.any_after;
     }
 
-    fn global(self) -> Global {
-        let sync = [self.before | SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING];
+    fn global_with_rt(self, include_rt: bool) -> Global {
+        let after = if include_rt {
+            OWED_GFX_AFTER | SYNC_RAYTRACING
+        } else {
+            OWED_GFX_AFTER
+        };
+        let sync = [self.before | SYNC_COMPUTE_SHADING, after];
         let g = Global {
             sync,
             access: [
@@ -336,6 +351,11 @@ impl Owed {
         } else {
             g
         }
+    }
+
+    #[cfg(test)]
+    fn global(self) -> Global {
+        self.global_with_rt(false)
     }
 }
 
@@ -356,6 +376,31 @@ thread_local! {
         std::cell::RefCell::new(super::graph::SplitScratch::default());
 }
 
+/// Deferred graphics-side waits accumulated when compute dispatches narrow
+/// `SyncAfter` (`V5-A2`), boxed lazily out of `Pending` so `Pending` stays
+/// compact (`<= 200 B`) while steady-state lists reuse buffers with 0 allocs.
+#[derive(Default)]
+struct OwedState {
+    global: Option<Owed>,
+    buffers: Vec<Buffer>,
+    textures: Vec<Texture>,
+    tex_bloom: u64,
+}
+
+impl OwedState {
+    #[inline]
+    fn is_non_empty(&self) -> bool {
+        self.global.is_some() || !self.buffers.is_empty() || !self.textures.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.global = None;
+        self.buffers.clear();
+        self.textures.clear();
+        self.tex_bloom = 0;
+    }
+}
+
 /// Buffered barriers on a `HostList` awaiting the next command.
 #[derive(Default)]
 struct Pending {
@@ -365,7 +410,7 @@ struct Pending {
     buf_bloom: u64,
     tex_bloom: u64,
     calls: u32,
-    owed: Option<Owed>,
+    owed_state: Option<Box<OwedState>>,
     /// Open `D3D12_BARRIER_SYNC_SPLIT` End halves owed before the next graphics
     /// work, conflicting barrier on the same resource, or list close (`V3-4.4`).
     /// (Buffers are intentionally never split; see `split_gfx_only_textures`.)
@@ -484,6 +529,33 @@ impl Pending {
         self.split_tex_bloom = 0;
     }
 
+    fn clear_owed(&mut self) {
+        if let Some(os) = self.owed_state.as_deref_mut() {
+            os.clear();
+        }
+    }
+
+    #[inline]
+    fn has_owed(&self) -> bool {
+        self.owed_state.as_deref().is_some_and(OwedState::is_non_empty)
+    }
+
+    #[inline]
+    fn has_owed_textures(&self) -> bool {
+        self.owed_state.as_deref().is_some_and(|os| !os.textures.is_empty())
+    }
+
+    #[inline]
+    fn has_deferred_gfx(&self) -> bool {
+        self.has_owed() || self.has_splits()
+    }
+
+    #[inline]
+    #[cfg(test)]
+    fn owed_mut(&mut self) -> &mut OwedState {
+        self.owed_state.get_or_insert_with(|| Box::new(OwedState::default()))
+    }
+
     fn clear_res_chains(&mut self) {
         self.res_chains.clear();
         self.res_chain_bloom = 0;
@@ -597,6 +669,148 @@ impl Pending {
         self.split_tex_bloom = 0;
         super::graph::count(super::graph::C_SPLITS_MERGED_FLUSH, 1);
         true
+    }
+
+    /// Records any remaining scoped `owed_textures` in their own `Barrier()` call
+    /// before incoming or pending texture barriers that touch overlapping subresources.
+    fn record_owed_textures(&mut self, list: &HostList, include_rt: bool) {
+        let Some(os) = self.owed_state.as_deref_mut() else {
+            return;
+        };
+        if os.textures.is_empty() {
+            return;
+        }
+        if include_rt {
+            for t in &mut os.textures {
+                t.sync[1] |= SYNC_RAYTRACING;
+            }
+        }
+        let n = os.textures.len() as u64;
+        let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
+        let mut empty_g = Vec::new();
+        let mut empty_b = Vec::new();
+        super::record_in_place(
+            &list.list7,
+            is_compute,
+            &mut empty_g,
+            &mut empty_b,
+            &mut os.textures,
+        );
+        os.textures.clear();
+        os.tex_bloom = 0;
+        count(C_DEFERRED, n);
+    }
+
+    /// Flushes only the scoped `owed_textures` that overlap incoming `textures`
+    /// (falling back to flushing all `owed_textures` on any discard/`LAYOUT_UNDEFINED`
+    /// barrier for alias-pool safety) so same-layout owed texture barriers ALWAYS
+    /// execute before any subsequent layout transition on those subresources.
+    fn record_conflicting_owed_textures(
+        &mut self,
+        list: &HostList,
+        textures: &[Texture],
+        include_rt: bool,
+    ) {
+        if textures.is_empty() || !self.has_owed_textures() {
+            return;
+        }
+        if textures.iter().any(|t| t.discards_contents() || t.flags != 0) {
+            self.record_owed_textures(list, include_rt);
+            return;
+        }
+        let Some(os) = self.owed_state.as_deref_mut() else {
+            return;
+        };
+        SPLIT_SCRATCH.with_borrow_mut(|scratch| {
+            scratch.bufs.clear();
+            let moved = partition_conflicting_tex_splits(
+                &mut os.textures,
+                &mut os.tex_bloom,
+                &mut scratch.texs,
+                textures,
+            );
+            if moved == 0 {
+                return;
+            }
+            if include_rt {
+                for t in &mut scratch.texs {
+                    t.sync[1] |= SYNC_RAYTRACING;
+                }
+            }
+            let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
+            let mut empty_g = Vec::new();
+            super::record_in_place(
+                &list.list7,
+                is_compute,
+                &mut empty_g,
+                &mut scratch.bufs,
+                &mut scratch.texs,
+            );
+            scratch.texs.clear();
+            if scratch.texs.capacity() > 256 {
+                scratch.texs = Vec::new();
+            }
+            count(C_DEFERRED, moved as u64);
+        });
+    }
+
+    /// Moves `owed`, `owed_buffers`, and (when disjoint from `self.textures`)
+    /// `owed_textures` into `self` for single-call emission. Returns `true` when
+    /// `owed_textures` conflicted with `self.textures` (or a discard) and
+    /// remains pending for `record_owed_textures(list, false)` before `self.record`.
+    fn drain_owed_into_pending(&mut self, graph_on: bool, include_rt: bool) -> bool {
+        let Some(os) = self.owed_state.as_deref_mut() else {
+            return false;
+        };
+        if let Some(owed) = os.global.take() {
+            push_owed_global(&mut self.globals, owed.global_with_rt(include_rt), graph_on);
+        }
+        if !os.buffers.is_empty() {
+            let mut added = 0u64;
+            for mut b in os.buffers.drain(..) {
+                if include_rt {
+                    b.sync[1] |= SYNC_RAYTRACING;
+                }
+                let covered = self.globals.iter().any(|&g| global_covers_buffer(g, b))
+                    || self.buffers.iter().any(|&e| super::buffer_subsumed_by(b, e));
+                if !covered {
+                    self.buf_bloom |= ptr_bloom_bits(b.resource);
+                    self.buffers.push(b);
+                    added += 1;
+                }
+            }
+            if added != 0 {
+                count(C_DEFERRED, added);
+            }
+        }
+        if os.textures.is_empty() {
+            return false;
+        }
+        if include_rt {
+            for t in &mut os.textures {
+                t.sync[1] |= SYNC_RAYTRACING;
+            }
+        }
+        let conflict = self.textures.iter().any(|t| t.discards_contents() || t.flags != 0)
+            || os.textures.iter().any(|ot| {
+                let bits = ptr_bloom_bits(ot.resource);
+                (self.tex_bloom & bits) == bits
+                    && self
+                        .textures
+                        .iter()
+                        .any(|t| t.resource == ot.resource && super::sub_ranges_overlap(t.sub, ot.sub))
+            });
+        if conflict {
+            return true;
+        }
+        let n = os.textures.len() as u64;
+        for t in os.textures.drain(..) {
+            self.tex_bloom |= ptr_bloom_bits(t.resource);
+            self.textures.push(t);
+        }
+        os.tex_bloom = 0;
+        count(C_DEFERRED, n);
+        false
     }
 
     #[inline]
@@ -813,7 +1027,7 @@ pub(super) fn hold_copy_after(list: &HostList, g: Global) -> bool {
     }
     let s = &list.loom;
     let mut p = s.pending.lock();
-    if p.calls != 0 || p.owed.is_some() {
+    if p.calls != 0 || p.has_owed() {
         return false;
     }
     p.push(&[g], &[], &[]);
@@ -830,7 +1044,7 @@ pub(super) fn copy_before(list: &HostList) -> bool {
     }
     let s = &list.loom;
     let mut p = s.pending.lock();
-    if !(p.copy_after && p.calls == 1 && p.buffers.is_empty() && p.textures.is_empty() && p.owed.is_none()) {
+    if !(p.copy_after && p.calls == 1 && p.buffers.is_empty() && p.textures.is_empty() && !p.has_owed()) {
         return false;
     }
     p.clear_pending();
@@ -860,11 +1074,11 @@ pub(crate) fn opened(list: &HostList) {
         s.has_deferred_gfx.store(false, Release);
         s.has_res_chains.store(false, Release);
     }
-    if had || p.has_splits() || !p.res_chains.is_empty() || !p.is_empty() || p.owed.is_some() {
+    if had || p.has_deferred_gfx() || !p.res_chains.is_empty() || !p.is_empty() {
         p.clear_pending();
         p.clear_splits();
         p.clear_res_chains();
-        p.owed = None;
+        p.clear_owed();
     }
 }
 
@@ -1047,11 +1261,10 @@ pub(super) fn flush_with_global(list: &HostList, g: Global) -> bool {
     true
 }
 
-/// Buffers post-copy scoped buffer barriers (`buffer_copy_after`) into `Pending` when
-/// `LARP_BARRIER_GRAPH` is active. Caller must ensure all buffer resources are kept alive
-/// on `list` until reset.
-pub(super) fn push_buffers(list: &HostList, buffers: &[Buffer]) -> bool {
-    list.loom.mark_rt_producers_dirty();
+fn push_buffers_inner(list: &HostList, buffers: &[Buffer], mark_rt_dirty: bool) -> bool {
+    if mark_rt_dirty {
+        list.loom.mark_rt_producers_dirty();
+    }
     if buffers.is_empty()
         || !on()
         || !super::graph::on()
@@ -1067,7 +1280,7 @@ pub(super) fn push_buffers(list: &HostList, buffers: &[Buffer]) -> bool {
     let mut p = s.pending.lock();
     s.clear_res_chains_locked(&mut p);
     p.record_conflicting_splits(list, buffers, &[]);
-    if s.has_deferred_gfx.load(Relaxed) && p.owed.is_none() && !p.has_splits() {
+    if s.has_deferred_gfx.load(Relaxed) && !p.has_deferred_gfx() {
         s.has_deferred_gfx.store(false, Release);
     }
     if let Some(rt_g) = held_rt {
@@ -1080,6 +1293,64 @@ pub(super) fn push_buffers(list: &HostList, buffers: &[Buffer]) -> bool {
         }
         p.copy_after = false;
         p.push(&[], buffers, &[]);
+    }
+    s.has_pending.store(true, Release);
+    true
+}
+
+/// Buffers post-copy scoped buffer barriers (`buffer_copy_after`) into `Pending` when
+/// `LARP_BARRIER_GRAPH` is active. Caller must ensure all buffer resources are kept alive
+/// on `list` until reset.
+pub(super) fn push_buffers(list: &HostList, buffers: &[Buffer]) -> bool {
+    push_buffers_inner(list, buffers, true)
+}
+
+/// Buffers post-compute scoped buffer barriers (e.g. `window_visibility_buffers`) into
+/// `Pending` when `LARP_BARRIER_GRAPH` is active without marking non-compute RT producers
+/// dirty. Caller must ensure all buffer resources are kept alive on `list` until reset.
+pub(super) fn push_compute_buffers(list: &HostList, buffers: &[Buffer]) -> bool {
+    push_buffers_inner(list, buffers, false)
+}
+
+/// Buffers post-copy scoped texture barriers (e.g. `texture::alias` / copy-bracket
+/// restore barriers) into `Pending` when `LARP_BARRIER_GRAPH` is active so they coalesce
+/// with subsequent title or copy barriers. Caller must keep all referenced texture
+/// resources alive on `list` until reset.
+pub(crate) fn push_textures(list: &HostList, textures: &[Texture]) -> bool {
+    list.loom.mark_rt_producers_dirty();
+    if textures.is_empty()
+        || !on()
+        || !super::graph::on()
+        || !(barrier_coalesce() || sync_after_compute() || sync_split())
+    {
+        return false;
+    }
+    let s = &list.loom;
+    if s.chain.load(Relaxed) != 0 {
+        s.chain.store(0, Relaxed);
+    }
+    let held_rt = super::rtpar::take_held(list, s.has_raytracing());
+    let mut p = s.pending.lock();
+    s.clear_res_chains_locked(&mut p);
+    p.record_conflicting_splits(list, &[], textures);
+    p.record_conflicting_owed_textures(
+        list,
+        textures,
+        s.has_raytracing.load(Acquire) || crate::rt::active(),
+    );
+    if s.has_deferred_gfx.load(Relaxed) && !p.has_deferred_gfx() {
+        s.has_deferred_gfx.store(false, Release);
+    }
+    if let Some(rt_g) = held_rt {
+        p.copy_after = false;
+        p.push(&[rt_g], &[], &[]);
+    }
+    if !p.try_merge_incoming(&[], &[], textures) {
+        if !p.is_empty() {
+            p.record(list);
+        }
+        p.copy_after = false;
+        p.push(&[], &[], textures);
     }
     s.has_pending.store(true, Release);
     true
@@ -1129,6 +1400,34 @@ pub(crate) fn flush_with_textures(list: &HostList, textures: &[Texture]) -> bool
     }
     let held_rt = super::rtpar::take_held(list, s.has_raytracing());
     flush_slow_with(list, true, held_rt, &[], &[], textures);
+    true
+}
+
+/// Immediately flushes any pending/owed/RT barriers merged with both `buffers` and
+/// `textures` (e.g. owned-buffer `read_back` pre-copy barriers) into a single
+/// `Barrier()` call. Returns `false` when idle or graph is off.
+#[inline]
+pub(super) fn flush_with_buffers_and_textures(
+    list: &HostList,
+    buffers: &[Buffer],
+    textures: &[Texture],
+) -> bool {
+    list.loom.mark_rt_producers_dirty();
+    if (buffers.is_empty() && textures.is_empty()) || !on() || !super::graph::on() {
+        return false;
+    }
+    let s = &list.loom;
+    if s.chain.load(Relaxed) != 0 {
+        s.chain.store(0, Relaxed);
+    }
+    if !s.has_pending_or_owed_or_rt() {
+        if s.has_res_chains.load(Acquire) {
+            s.clear_res_chains_slow();
+        }
+        return false;
+    }
+    let held_rt = super::rtpar::take_held(list, s.has_raytracing());
+    flush_slow_with(list, true, held_rt, &[], buffers, textures);
     true
 }
 
@@ -1183,13 +1482,17 @@ fn flush_slow_with(
     }
     s.has_pending.store(false, Release);
     s.has_deferred_gfx.store(false, Release);
+    let include_rt = s.has_raytracing.load(Acquire) || crate::rt::active();
     let has_tail = !tail_globals.is_empty() || !tail_buffers.is_empty() || !tail_textures.is_empty();
     if (!tail_buffers.is_empty() || !tail_textures.is_empty()) && p.has_splits() {
         p.record_conflicting_splits(list, tail_buffers, tail_textures);
     }
+    if !tail_textures.is_empty() && p.has_owed_textures() {
+        p.record_conflicting_owed_textures(list, tail_textures, include_rt);
+    }
     if p.has_splits() {
         if !(super::graph::on()
-            && (!p.is_empty() || p.owed.is_some() || extra_global.is_some() || has_tail)
+            && (!p.is_empty() || p.has_owed() || extra_global.is_some() || has_tail)
             && p.try_absorb_splits_into_pending())
         {
             p.record_splits(list);
@@ -1202,9 +1505,9 @@ fn flush_slow_with(
     if has_tail {
         if super::graph::on() {
             if !p.try_merge_incoming(tail_globals, tail_buffers, tail_textures) {
-                if !p.is_empty() || p.owed.is_some() {
-                    if let Some(owed) = p.owed.take() {
-                        push_owed_global(&mut p.globals, owed.global(), true);
+                if !p.is_empty() || p.has_owed() {
+                    if p.drain_owed_into_pending(true, include_rt) {
+                        p.record_owed_textures(list, false);
                     }
                     p.record(list);
                 }
@@ -1216,10 +1519,18 @@ fn flush_slow_with(
             p.push(tail_globals, tail_buffers, tail_textures);
         }
     }
-    if let Some(owed) = p.owed.take() {
-        push_owed_global(&mut p.globals, owed.global(), super::graph::on());
+    if p.has_owed() && p.drain_owed_into_pending(super::graph::on(), include_rt) {
+        p.record_owed_textures(list, false);
     }
     p.record(list);
+}
+
+#[inline]
+fn global_covers_buffer(g: Global, b: Buffer) -> bool {
+    super::sync_covers(g.sync[0], b.sync[0])
+        && super::sync_covers(g.sync[1], b.sync[1])
+        && super::access_covers(g.access[0], b.access[0])
+        && super::access_covers(g.access[1], b.access[1])
 }
 
 #[inline]
@@ -1254,27 +1565,28 @@ fn widen_split_tex_after_rt(t: &mut Texture) {
     }
 }
 
-/// Drains deferred graphics-side barriers (`owed` and open `split_texs`) before a
-/// Direct-list `DispatchRays` (`#10C`). Returns `true` when `p.split_texs` could
-/// not be absorbed disjointly into `p.textures` and must be emitted via
-/// `p.record_splits(list)` before `p.record_opt`.
+/// Drains deferred graphics-side barriers (`owed`, `owed_buffers`, `owed_textures`,
+/// and open `split_texs`) before a Direct-list `DispatchRays` (`#10C`), adding
+/// `SYNC_RAYTRACING` onto every deferred `SyncAfter`. Returns `true` when
+/// `p.split_texs` or `p.owed_textures` could not be absorbed disjointly into
+/// `p.textures` and must be emitted before `p.record_opt`.
 fn prepare_raytracing_deferred(p: &mut Pending, graph_on: bool, has_tail: bool) -> bool {
-    let mut record_splits_first = false;
+    let mut record_deferred_first = false;
     if p.has_splits() {
         for st in &mut p.split_texs {
             widen_split_tex_after_rt(st);
         }
         if !(graph_on
-            && (!p.is_empty() || p.owed.is_some() || has_tail)
+            && (!p.is_empty() || p.has_owed() || has_tail)
             && p.try_absorb_splits_into_pending())
         {
-            record_splits_first = true;
+            record_deferred_first = true;
         }
     }
-    if let Some(owed) = p.owed.take() {
-        push_owed_global(&mut p.globals, owed.global(), graph_on);
+    if p.has_owed() && p.drain_owed_into_pending(graph_on, true) {
+        record_deferred_first = true;
     }
-    record_splits_first
+    record_deferred_first
 }
 
 fn widen_and_check_raytracing_for(pb: &mut Pending, has_raytracing: bool, req: Global) -> bool {
@@ -1370,9 +1682,10 @@ fn flush_dispatch_slow_for(
     // empty or `rt_global_covered` later becomes `true`) and skip re-narrowing or
     // re-splitting on Direct-list `DispatchRays`.
     let drain_rt_deferred = for_raytracing && !is_compute_list;
-    if drain_rt_deferred && (p.owed.is_some() || p.has_splits() || s.has_deferred_gfx.load(Relaxed)) {
+    if drain_rt_deferred && (p.has_deferred_gfx() || s.has_deferred_gfx.load(Relaxed)) {
         if prepare_raytracing_deferred(&mut p, graph_on, !tail_buffers.is_empty()) {
             p.record_splits(list);
+            p.record_owed_textures(list, false);
         }
         s.has_deferred_gfx.store(false, Release);
     }
@@ -1393,21 +1706,19 @@ fn flush_dispatch_slow_for(
         }
         let mut narrowed = 0u32;
         if sync_after_compute() && !drain_rt_deferred {
-            let (n, owed) = narrow_sync_after_for_dispatch_target(
+            let n = narrow_sync_after_for_dispatch_scoped(
                 &mut pb.globals,
                 &mut pb.buffers,
                 &mut pb.textures,
                 sync_after_copy(),
                 target_sync,
+                !is_compute_list,
+                &mut pb.owed_state,
             );
             narrowed = n;
             if n > 0 {
                 count(C_SYNC_AFTER, u64::from(n));
                 if !is_compute_list {
-                    match &mut pb.owed {
-                        Some(existing) => existing.join(owed),
-                        none => *none = Some(owed),
-                    }
                     s.has_deferred_gfx.store(true, Release);
                 }
             }
@@ -1436,7 +1747,7 @@ fn flush_dispatch_slow_for(
     }
     if !tail_buffers.is_empty() {
         p.record_conflicting_splits(list, tail_buffers, &[]);
-        if s.has_deferred_gfx.load(Relaxed) && p.owed.is_none() && !p.has_splits() {
+        if s.has_deferred_gfx.load(Relaxed) && !p.has_deferred_gfx() {
             s.has_deferred_gfx.store(false, Release);
         }
         if graph_on
@@ -1560,10 +1871,15 @@ pub(crate) fn title(
         return false;
     }
     let mut p = s.pending.lock();
-    // Close any open `SYNC_SPLIT` end-half touching an incoming resource BEFORE
-    // pushing or recording the new barrier on that resource.
+    // Close any open `SYNC_SPLIT` end-half or scoped `owed_textures` touching an
+    // incoming resource BEFORE pushing or recording the new barrier on that resource.
     p.record_conflicting_splits(list, buffers, textures);
-    if s.has_deferred_gfx.load(Relaxed) && p.owed.is_none() && !p.has_splits() {
+    p.record_conflicting_owed_textures(
+        list,
+        textures,
+        has_rt || crate::rt::active(),
+    );
+    if s.has_deferred_gfx.load(Relaxed) && !p.has_deferred_gfx() {
         s.has_deferred_gfx.store(false, Release);
     }
     // `V3-4.4`: per-resource scoped compute chain revival (`read.buffers` & `read.textures`).
@@ -1772,32 +2088,69 @@ fn widen_sync_for_raytracing_side(
     }
 }
 
-/// Right before a compute dispatch: narrows `SyncAfter` on pure compute-UAV global,
-/// buffer, and texture barriers from broader shading masks to `SYNC_COMPUTE_SHADING`
-/// (keeping `SYNC_COPY` where allowed), accumulating the owed graphics wait.
-///
-/// Strictly requires pure compute-UAV `before` (`LarpCeption a521335`) so
-/// `RENDER_TARGET`, `DEPTH_STENCIL`, and `COPY` write scopes are never dropped.
-/// (Loop 9 triage: `SRV -> UAV` WAR narrowing was tested and rejected — turning scoped
-/// `SRV -> UAV` barriers into +15..23 extra `Owed` global barriers/frame stalled
-/// interleaved graphics draws in Beach Night / Panorama by -0.5..-0.8 FPS.)
-#[cfg(test)]
-fn narrow_sync_after_for_dispatch(
-    globals: &mut [Global],
-    buffers: &mut [Buffer],
-    textures: &mut [Texture],
-    allow_copy_after: bool,
-) -> (u32, Owed) {
-    narrow_sync_after_for_dispatch_target(globals, buffers, textures, allow_copy_after, SYNC_COMPUTE_SHADING)
+fn push_owed_buffer(
+    owed_buffers: &mut Vec<Buffer>,
+    owed_global: &mut Option<Owed>,
+    b: Buffer,
+) {
+    if let Some(existing) = owed_buffers.iter_mut().find(|e| e.resource == b.resource) {
+        existing.sync[0] |= b.sync[0];
+        existing.access[0] = super::merge_access(existing.access[0], b.access[0]);
+        existing.access[1] = super::merge_access(existing.access[1], b.access[1]);
+        return;
+    }
+    if owed_buffers.len() < MAX_OWED_SCOPED {
+        owed_buffers.push(b);
+    } else {
+        owed_global
+            .get_or_insert_with(Owed::default)
+            .add(b.sync[0], b.access[0], b.access[1]);
+    }
 }
 
-fn narrow_sync_after_for_dispatch_target(
+fn push_owed_texture(
+    owed_textures: &mut Vec<Texture>,
+    owed_tex_bloom: &mut u64,
+    owed_global: &mut Option<Owed>,
+    t: Texture,
+) {
+    if let Some(existing) = owed_textures
+        .iter_mut()
+        .find(|e| e.resource == t.resource && e.sub == t.sub && e.layout == t.layout)
+    {
+        existing.sync[0] |= t.sync[0];
+        existing.access[0] = super::merge_access(existing.access[0], t.access[0]);
+        existing.access[1] = super::merge_access(existing.access[1], t.access[1]);
+        return;
+    }
+    let conflicts_layout = owed_textures
+        .iter()
+        .any(|e| e.resource == t.resource && super::sub_ranges_overlap(e.sub, t.sub));
+    if !conflicts_layout && owed_textures.len() < MAX_OWED_SCOPED {
+        *owed_tex_bloom |= ptr_bloom_bits(t.resource);
+        owed_textures.push(t);
+    } else {
+        owed_global
+            .get_or_insert_with(Owed::default)
+            .add(t.sync[0], ACCESS_UNORDERED_ACCESS, t.access[1]);
+    }
+}
+
+/// Right before a compute dispatch: narrows `SyncAfter` on pure compute-UAV global,
+/// buffer, and texture barriers from broader shading masks to `target_sync`
+/// (keeping `SYNC_COPY` where allowed), recording resource-scoped `owed_buffers`
+/// and same-layout `owed_textures` (`V5-A2`, avoiding global `Owed` WFI promotion)
+/// and global `Owed` only for narrowed global barriers or overflow (>16).
+#[allow(clippy::too_many_arguments)]
+fn narrow_sync_after_for_dispatch_scoped(
     globals: &mut [Global],
     buffers: &mut [Buffer],
     textures: &mut [Texture],
     allow_copy_after: bool,
     target_sync: u32,
-) -> (u32, Owed) {
+    collect_owed: bool,
+    owed_state: &mut Option<Box<OwedState>>,
+) -> u32 {
     let narrows = |after: u32, access: u32| {
         after & !target_sync != 0
             && after & SYNC_HAS_COMPUTE != 0
@@ -1812,7 +2165,7 @@ fn narrow_sync_after_for_dispatch_target(
             && access != ACCESS_COMMON
             && access & !(ACCESS_COMPUTE | ACCESS_COPY_SOURCE) == 0
     };
-    let (mut n, mut owed) = (0u32, Owed::default());
+    let mut n = 0u32;
     for g in globals.iter_mut() {
         let before_compute_uav = g.sync[0] == SYNC_COMPUTE_SHADING
             && (g.access[0] == ACCESS_UNORDERED_ACCESS || g.access[0] == ACCESS_COMMON);
@@ -1821,11 +2174,23 @@ fn narrow_sync_after_for_dispatch_target(
         }
         if narrows(g.sync[1], g.access[1]) {
             g.sync[1] = target_sync;
-            owed.add(g.sync[0], g.access[0], g.access[1]);
+            if collect_owed {
+                let os = owed_state.get_or_insert_with(|| Box::new(OwedState::default()));
+                os.global
+                    .get_or_insert_with(Owed::default)
+                    .add(g.sync[0], g.access[0], g.access[1]);
+            }
             n += 1;
         } else if narrows_copy(g.sync[1], g.access[1]) {
             g.sync[1] = target_sync | (g.sync[1] & SYNC_COPY);
-            owed.add(g.sync[0], g.access[0], g.access[1] & !ACCESS_COPY_SOURCE);
+            if collect_owed {
+                let os = owed_state.get_or_insert_with(|| Box::new(OwedState::default()));
+                os.global.get_or_insert_with(Owed::default).add(
+                    g.sync[0],
+                    g.access[0],
+                    g.access[1] & !ACCESS_COPY_SOURCE,
+                );
+            }
             n += 1;
         }
     }
@@ -1835,13 +2200,31 @@ fn narrow_sync_after_for_dispatch_target(
         if !before_compute_uav {
             continue;
         }
-        if narrows(b.sync[1], b.access[1]) {
+        let owed_after = if narrows(b.sync[1], b.access[1]) {
             b.sync[1] = target_sync;
-            owed.add(b.sync[0], b.access[0], b.access[1]);
-            n += 1;
+            Some(b.access[1])
         } else if narrows_copy(b.sync[1], b.access[1]) {
             b.sync[1] = target_sync | (b.sync[1] & SYNC_COPY);
-            owed.add(b.sync[0], b.access[0], b.access[1] & !ACCESS_COPY_SOURCE);
+            let a = b.access[1] & !ACCESS_COPY_SOURCE;
+            Some(if a == 0 { ACCESS_COMMON } else { a })
+        } else {
+            None
+        };
+        if let Some(after_acc) = owed_after {
+            if collect_owed {
+                let os = owed_state.get_or_insert_with(|| Box::new(OwedState::default()));
+                push_owed_buffer(
+                    &mut os.buffers,
+                    &mut os.global,
+                    Buffer {
+                        sync: [SYNC_COMPUTE_SHADING, OWED_GFX_AFTER],
+                        access: [b.access[0], after_acc],
+                        resource: b.resource,
+                        offset: 0,
+                        size: u64::MAX,
+                    },
+                );
+            }
             n += 1;
         }
     }
@@ -1853,10 +2236,9 @@ fn narrow_sync_after_for_dispatch_target(
         if !before_compute_uav {
             continue;
         }
-        if narrows(t.sync[1], t.access[1]) && compute_layout(t.layout[1]) {
+        let owed_access = if narrows(t.sync[1], t.access[1]) && compute_layout(t.layout[1]) {
             t.sync[1] = target_sync;
-            owed.add(t.sync[0], t.access[0], t.access[1]);
-            n += 1;
+            Some(t.access[1])
         } else if deep
             && let Some(owed_access) = super::deep::narrow_generic_read(
                 t,
@@ -1866,11 +2248,102 @@ fn narrow_sync_after_for_dispatch_target(
             )
         {
             t.sync[1] |= target_sync;
-            owed.add(t.sync[0], t.access[0], owed_access);
+            Some(owed_access)
+        } else {
+            None
+        };
+        if let Some(raw_after) = owed_access {
+            if collect_owed {
+                let l1 = t.layout[1];
+                let (before_acc, after_acc) = match l1 {
+                    LAYOUT_UNORDERED_ACCESS => (
+                        ACCESS_UNORDERED_ACCESS,
+                        if raw_after == ACCESS_COMMON || raw_after == ACCESS_NO_ACCESS {
+                            ACCESS_UNORDERED_ACCESS
+                        } else {
+                            raw_after
+                        },
+                    ),
+                    LAYOUT_SHADER_RESOURCE => (ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE),
+                    LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => (
+                        ACCESS_NO_ACCESS,
+                        if raw_after == ACCESS_COMMON || raw_after == ACCESS_NO_ACCESS {
+                            ACCESS_SHADER_RESOURCE
+                        } else {
+                            raw_after
+                        },
+                    ),
+                    _ => (
+                        ACCESS_UNORDERED_ACCESS,
+                        if raw_after == ACCESS_NO_ACCESS {
+                            ACCESS_COMMON
+                        } else {
+                            raw_after
+                        },
+                    ),
+                };
+                let os = owed_state.get_or_insert_with(|| Box::new(OwedState::default()));
+                push_owed_texture(
+                    &mut os.textures,
+                    &mut os.tex_bloom,
+                    &mut os.global,
+                    Texture {
+                        sync: [SYNC_COMPUTE_SHADING, OWED_GFX_AFTER],
+                        access: [before_acc, after_acc],
+                        layout: [l1, l1],
+                        resource: t.resource,
+                        sub: t.sub,
+                        flags: 0,
+                    },
+                );
+            }
             n += 1;
         }
     }
-    (n, owed)
+    n
+}
+
+#[cfg(test)]
+fn narrow_sync_after_for_dispatch(
+    globals: &mut [Global],
+    buffers: &mut [Buffer],
+    textures: &mut [Texture],
+    allow_copy_after: bool,
+) -> (u32, Owed) {
+    narrow_sync_after_for_dispatch_target(globals, buffers, textures, allow_copy_after, SYNC_COMPUTE_SHADING)
+}
+
+#[cfg(test)]
+fn narrow_sync_after_for_dispatch_target(
+    globals: &mut [Global],
+    buffers: &mut [Buffer],
+    textures: &mut [Texture],
+    allow_copy_after: bool,
+    target_sync: u32,
+) -> (u32, Owed) {
+    let mut owed_state = None;
+    let n = narrow_sync_after_for_dispatch_scoped(
+        globals,
+        buffers,
+        textures,
+        allow_copy_after,
+        target_sync,
+        true,
+        &mut owed_state,
+    );
+    let mut combined = Owed::default();
+    if let Some(os) = owed_state {
+        if let Some(g) = os.global {
+            combined.join(g);
+        }
+        for b in os.buffers {
+            combined.add(b.sync[0], b.access[0], b.access[1]);
+        }
+        for t in os.textures {
+            combined.add(t.sync[0], ACCESS_UNORDERED_ACCESS, t.access[1]);
+        }
+    }
+    (n, combined)
 }
 
 /// Splits graphics-only-consumer `Texture` barriers right before a compute
@@ -2117,7 +2590,7 @@ mod tests {
         assert_eq!(textures[1].sync[1], SYNC_COMPUTE_SHADING);
         assert_eq!(textures[2].sync[1], SYNC_COMPUTE_SHADING | SYNC_COPY);
         let g_owed = owed.global();
-        assert_eq!(g_owed.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING]);
+        assert_eq!(g_owed.sync, [SYNC_COMPUTE_SHADING, OWED_GFX_AFTER]);
         assert_eq!(g_owed.access, [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE]);
     }
 
@@ -2327,7 +2800,8 @@ mod tests {
         assert_eq!(globals[0].sync[1], CS_RT);
         assert_eq!(buffers[0].sync[1], CS_RT);
         assert_eq!(textures[0].sync[1], CS_RT | SYNC_COPY);
-        assert_eq!(owed.global().sync, [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING]);
+        assert_eq!(owed.global().sync, [SYNC_COMPUTE_SHADING, OWED_GFX_AFTER]);
+        assert_eq!(owed.global_with_rt(true).sync, [SYNC_COMPUTE_SHADING, OWED_GFX_AFTER | SYNC_RAYTRACING]);
 
         widen_sync_for_raytracing_side(&mut globals, &mut buffers, &mut textures, 1);
         assert_eq!(globals[1].sync[1], CS_RT);
@@ -2364,17 +2838,18 @@ mod tests {
             assert_eq!(globals[0].sync[1], SYNC_COMPUTE_SHADING);
 
             let mut p = Pending::default();
-            p.owed = Some(owed);
+            p.owed_mut().global = Some(owed);
             assert!(p.is_empty());
 
-            // Subsequent `dispatch_raytracing` on a Direct list drains `p.owed` and emits
+            // Subsequent `dispatch_raytracing` on a Direct list drains `p.owed_state` and emits
             // a global barrier whose `SyncAfter` includes `SYNC_RAYTRACING`.
             assert!(!prepare_raytracing_deferred(&mut p, true, false));
-            assert!(p.owed.is_none());
+            assert!(!p.has_owed());
             let _ = widen_and_check_raytracing(&mut p, false);
             assert_eq!(p.globals.len(), 1);
             assert_ne!(p.globals[0].sync[1] & SYNC_RAYTRACING, 0);
-            assert_ne!(p.globals[0].sync[1] & SYNC_ALL_SHADING, 0);
+            assert_eq!(p.globals[0].sync[1], OWED_GFX_AFTER | SYNC_RAYTRACING);
+            assert_eq!(p.globals[0].sync[1] & SYNC_COMPUTE_SHADING, 0);
             assert_eq!(p.globals[0].access, [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE]);
 
             // Graph optimization preserves `SYNC_RAYTRACING` coverage on `SyncAfter`.
@@ -2410,7 +2885,7 @@ mod tests {
             &[],
             &[],
         );
-        p.owed = Some(Owed {
+        p.owed_mut().global = Some(Owed {
             before: SYNC_COMPUTE_SHADING,
             access_before: ACCESS_UNORDERED_ACCESS,
             access_after: ACCESS_SHADER_RESOURCE,
@@ -2421,7 +2896,7 @@ mod tests {
         p.split_texs.push(rt_split);
         p.split_tex_bloom = ptr_bloom_bits(srv_split.resource) | ptr_bloom_bits(rt_split.resource);
         assert!(!prepare_raytracing_deferred(&mut p, true, false));
-        assert!(p.owed.is_none());
+        assert!(!p.has_owed());
         assert!(!p.has_splits());
         let covered = widen_and_check_raytracing(&mut p, true);
         assert!(covered);
@@ -2741,5 +3216,122 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn scoped_owed_keeps_buffers_and_textures_off_global_and_handles_conflicts() {
+        let mut p = Pending::default();
+        let mut buffers = [buf(
+            [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            0x1100,
+        )];
+        let mut textures = [
+            tex(
+                [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+                [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+                0x2200,
+            ),
+            tex(
+                [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+                [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+                [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS],
+                0x3300,
+            ),
+        ];
+        let n = narrow_sync_after_for_dispatch_scoped(
+            &mut [],
+            &mut buffers,
+            &mut textures,
+            true,
+            SYNC_COMPUTE_SHADING,
+            true,
+            &mut p.owed_state,
+        );
+        assert_eq!(n, 3);
+        let os = p.owed_state.as_deref().expect("owed_state allocated");
+        assert!(os.global.is_none(), "scoped buffer/texture narrowing must not emit global Owed");
+        assert_eq!(os.buffers.len(), 1);
+        assert_eq!(os.buffers[0].sync, [SYNC_COMPUTE_SHADING, OWED_GFX_AFTER]);
+        assert_eq!(os.buffers[0].access, [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE]);
+        assert_eq!(os.textures.len(), 2);
+        assert_eq!(os.textures[0].layout, [LAYOUT_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE]);
+        assert_eq!(os.textures[0].access, [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE]);
+        assert_eq!(os.textures[1].layout, [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS]);
+        assert_eq!(os.textures[1].access, [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS]);
+
+        // Draining into an empty Pending absorbs all scoped owed entries with 0 globals.
+        assert!(!p.drain_owed_into_pending(true, false));
+        assert!(p.globals.is_empty());
+        assert_eq!(p.buffers.len(), 1);
+        assert_eq!(p.textures.len(), 2);
+        assert!(!p.has_owed());
+
+        // RT drain adds `SYNC_RAYTRACING` onto scoped owed buffers and textures while
+        // keeping `SYNC_COMPUTE_SHADING` off `SyncAfter`, and flags overlapping textures.
+        let mut p2 = Pending::default();
+        p2.push(
+            &[],
+            &[],
+            &[tex(
+                [SYNC_ALL_SHADING, SYNC_RENDER_TARGET],
+                [ACCESS_SHADER_RESOURCE, ACCESS_RENDER_TARGET],
+                [LAYOUT_SHADER_RESOURCE, LAYOUT_RENDER_TARGET],
+                0x2200,
+            )],
+        );
+        let mut b2 = [buf(
+            [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            0x4400,
+        )];
+        let mut t2 = [tex(
+            [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+            0x2200,
+        )];
+        let n2 = narrow_sync_after_for_dispatch_scoped(
+            &mut [],
+            &mut b2,
+            &mut t2,
+            true,
+            SYNC_COMPUTE_SHADING,
+            true,
+            &mut p2.owed_state,
+        );
+        assert_eq!(n2, 2);
+        assert!(prepare_raytracing_deferred(&mut p2, true, false));
+        assert_eq!(p2.buffers.len(), 1);
+        assert_eq!(p2.buffers[0].sync, [SYNC_COMPUTE_SHADING, OWED_GFX_AFTER | SYNC_RAYTRACING]);
+        let rem = &p2.owed_state.as_deref().unwrap().textures;
+        assert_eq!(rem.len(), 1);
+        assert_eq!(rem[0].sync, [SYNC_COMPUTE_SHADING, OWED_GFX_AFTER | SYNC_RAYTRACING]);
+
+        // Overflow (>16 distinct buffers) folds cleanly into global `Owed`.
+        let mut os_over = Some(Box::new(OwedState::default()));
+        let mut many: Vec<Buffer> = (1..=18usize)
+            .map(|i| {
+                buf(
+                    [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+                    [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                    i * 0x100,
+                )
+            })
+            .collect();
+        let nm = narrow_sync_after_for_dispatch_scoped(
+            &mut [],
+            &mut many,
+            &mut [],
+            true,
+            SYNC_COMPUTE_SHADING,
+            true,
+            &mut os_over,
+        );
+        assert_eq!(nm, 18);
+        let os_over = os_over.unwrap();
+        assert_eq!(os_over.buffers.len(), MAX_OWED_SCOPED);
+        assert!(os_over.global.is_some());
     }
 }
