@@ -183,6 +183,15 @@ fn painter() -> Option<SyncSender<Snapshot>> {
         .map(|_| to)
 }
 
+fn pixels_unchanged(
+    last: Option<&(u32, u32, Vec<[u8; 4]>)>,
+    w: u32,
+    h: u32,
+    pixels: &[[u8; 4]],
+) -> bool {
+    last.is_some_and(|(lw, lh, lpx)| *lw == w && *lh == h && lpx.as_slice() == pixels)
+}
+
 fn paint_loop(from: Receiver<Snapshot>) {
     #[cfg(windows)]
     {
@@ -195,22 +204,33 @@ fn paint_loop(from: Receiver<Snapshot>) {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
     }
+    let mut last_published: Option<(u32, u32, Vec<[u8; 4]>)> = None;
     while let Ok(mut s) = from.recv() {
         // Only the newest.
         while let Ok(newer) = from.try_recv() {
             s = newer;
         }
         if RECORDER.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            last_published = None;
             continue;
         }
         let mut canvas = small::paint(&s, s.height);
         shade(&mut canvas.px, canvas.w, |_| 0.9 * super::panels::opacity());
-        let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
+        let pixels = straight(&canvas.px);
+        // Skip publishing and GPU upload when the painted F9 pill pixels are byte-for-byte
+        // identical to the currently shown strip (e.g. steady FPS / static screen).
+        if pixels_unchanged(last_published.as_ref(), canvas.w, canvas.h, &pixels) {
+            continue;
+        }
+        let strip = Arc::new((canvas.w, canvas.h, pixels.clone()));
         // Under the record's lock, which a change of size takes: a picture made as the panel is
         // hidden is not shown after.
         let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_some() && super::perf::size() == super::perf::Size::Small {
             super::show_painted_in_corner(shows(strip));
+            last_published = Some((canvas.w, canvas.h, pixels));
+        } else {
+            last_published = None;
         }
     }
 }
@@ -312,6 +332,18 @@ mod tests {
         assert!(received <= WORKER_QUEUE_CAP);
         drop(from);
         assert!(!try_submit_to(&to, mk(60.0)), "disconnected receiver must request respawn");
+    }
+
+    #[test]
+    fn painted_pixels_unchanged_skips_identical_strip_and_detects_diffs() {
+        let px = vec![[18, 14, 12, 220], [244, 201, 122, 255]];
+        let prev = (2u32, 1u32, px.clone());
+        assert!(!pixels_unchanged(None, 2, 1, &px));
+        assert!(pixels_unchanged(Some(&prev), 2, 1, &px));
+        assert!(!pixels_unchanged(Some(&prev), 1, 2, &px));
+        let mut changed = px.clone();
+        changed[1][3] = 254;
+        assert!(!pixels_unchanged(Some(&prev), 2, 1, &changed));
     }
 
     /// The 1 % low is shown from 100 frames and includes the whole slow tail.
