@@ -2269,7 +2269,14 @@ fn paired_or_fallback(
         None if !host_wave32 => chosen,
         Some(Ok((shader, wave))) if wave != Some(64) => Ok(shader),
         Some(_) if !host_wave32 => chosen,
-        _ => Err(ShaderError::Unsupported {
+        Some(Ok(_)) => Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "one-wave split-LDS counter atomics: lane pairs asked for 64-lane waves",
+        }),
+        Some(Err(ShaderError::Unsupported { offset, what })) => {
+            Err(ShaderError::Unsupported { offset, what })
+        }
+        Some(Err(_)) | None => Err(ShaderError::Unsupported {
             offset: 0,
             what: "one-wave compute shader with multiple returning LDS counter atomics across split host waves; lane pairs refused",
         }),
