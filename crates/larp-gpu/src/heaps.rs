@@ -515,6 +515,17 @@ const fn trim_idle_cap_for(kind: usize, card_pressure: bool, tight_vram: bool) -
     }
 }
 
+/// Preserves at least 1 empty card spare while heap creation is cooling down,
+/// retrying, or permanently refused (`41-allan 79d1f0b` / `hodenbaer` VODKA #1541).
+#[inline]
+const fn spare_cap_with_cooldown(kind: usize, base: usize, creation_ready: bool) -> usize {
+    if is_card_idx(kind) && !creation_ready && base < 1 {
+        1
+    } else {
+        base
+    }
+}
+
 #[inline]
 fn tight_card_vram(kind: usize) -> bool {
     is_card_idx(kind)
@@ -1003,7 +1014,11 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
                 || crate::cardmem::settling()
                 || crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 92));
         let tight = tight_card_vram(kind);
-        let spare_cap = spare_cap_for(kind, card_pressure, tight);
+        let spare_cap = spare_cap_with_cooldown(
+            kind,
+            spare_cap_for(kind, card_pressure, tight),
+            pool.creation.is_ready(),
+        );
         if now_empty && should_release_immediately(kind, pool.empty_count, spare_cap, card_pressure) {
             pool.total_free -= hs;
             pool.empty_count -= 1;
@@ -1036,6 +1051,7 @@ pub(crate) fn trim_idle(now: u64) {
         let spare_cap = trim_idle_cap_for(kind, card_pressure, tight);
         let Ok(mut guard) = POOLS[kind].try_lock() else { continue };
         let p = &mut *guard;
+        let spare_cap = spare_cap_with_cooldown(kind, spare_cap, p.creation.is_ready());
         if p.empty_count <= spare_cap {
             continue;
         }
@@ -1105,10 +1121,14 @@ pub(crate) fn trim_empty_over_budget() -> (usize, u64) {
         let hs = heap_size_idx(kind);
         let Ok(mut guard) = POOLS[kind].try_lock() else { continue };
         let p = &mut *guard;
-        if p.empty_count == 0 {
+        let keep = spare_cap_with_cooldown(kind, 0, p.creation.is_ready());
+        if p.empty_count <= keep {
             continue;
         }
         for slot in &mut p.heaps {
+            if p.empty_count <= keep {
+                break;
+            }
             if slot.as_ref().is_some_and(|h| h.empty(hs))
                 && let Some(h) = slot.take()
             {
@@ -1710,5 +1730,17 @@ mod tests {
         assert!(loss_of(&DXGI_ERROR_DEVICE_REMOVED.into(), || panic!("must not query")));
         assert!(loss_of(&DXGI_ERROR_DEVICE_RESET.into(), || Err(E_FAIL.into())));
         assert!(!loss_of(&DXGI_ERROR_DEVICE_HUNG.into(), || Ok(())));
+    }
+
+    #[test]
+    fn cooldown_preserves_one_empty_card_spare() {
+        for kind in [Kind::Card, Kind::CardGeometry, Kind::CardTransient, Kind::CardPinned, Kind::CardUpload] {
+            let k = kind as usize;
+            assert_eq!(spare_cap_with_cooldown(k, 0, true), 0);
+            assert_eq!(spare_cap_with_cooldown(k, 0, false), 1);
+            assert_eq!(spare_cap_with_cooldown(k, 2, false), 2);
+        }
+        // PC pools are unaffected by card cooldown clamping.
+        assert_eq!(spare_cap_with_cooldown(Kind::Upload as usize, 0, false), 0);
     }
 }
