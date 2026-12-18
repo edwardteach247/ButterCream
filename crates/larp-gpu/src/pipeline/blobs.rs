@@ -223,6 +223,7 @@ struct Store {
 
 const PACK_FILE: &str = "blobs.pack";
 const PACK_IDX_FILE: &str = "blobs.pack.idx";
+const PACK_LOCK_FILE: &str = "blobs.pack.lock";
 const PACK_MAGIC: &[u8; 8] = b"VICPACK1";
 const PACK_IDX_MAGIC: &[u8; 8] = b"VICPIDX1";
 const PACK_REC_HDR: usize = 16 + 8 + 16; // key + len + blake3_16
@@ -949,6 +950,7 @@ impl LibShardVault {
 }
 
 struct PackWriterState {
+    lock: Option<std::fs::File>,
     file: Option<std::fs::File>,
     write_offset: u64,
     dirty: bool,
@@ -958,14 +960,45 @@ struct PackVault {
     dir: PathBuf,
     pack_path: PathBuf,
     idx_path: PathBuf,
+    lock_path: PathBuf,
     mapped: Option<Arc<PackMapping>>,
     reader: OnceLock<std::fs::File>,
     index: ShardedPackIndex,
     writer: Mutex<PackWriterState>,
+    read_only: AtomicBool,
+    warned_read_only: AtomicBool,
     migrating: Mutex<crate::host::FastSet<[u8; 16]>>,
     pack_hits: AtomicU64,
     pack_appends: AtomicU64,
     pack_migrated: AtomicU64,
+}
+
+/// Acquires an exclusive non-blocking OS lock on the sidecar `blobs.pack.lock`
+/// file (`57-larp-more-better af6892c`, W11C+-2). Locking a sidecar rather than
+/// `blobs.pack` avoids Windows mandatory-lock interference with concurrent
+/// `seek_read` and `PackMapping` reads.
+fn acquire_pack_lock(lock_path: &Path) -> Option<std::fs::File> {
+    let file = match std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+    {
+        Ok(file) => file,
+        Err(err) => {
+            tracing::warn!(error = %err, path = %lock_path.display(), "pipeline blobs: pack lock file unavailable, opening read-only");
+            return None;
+        }
+    };
+    match file.try_lock() {
+        Ok(()) => Some(file),
+        Err(std::fs::TryLockError::WouldBlock) => None,
+        Err(std::fs::TryLockError::Error(err)) => {
+            tracing::warn!(error = %err, path = %lock_path.display(), "pipeline blobs: pack lock failed, opening read-only");
+            None
+        }
+    }
 }
 
 #[inline]
@@ -990,6 +1023,23 @@ impl PackVault {
     fn open(dir: &Path) -> Arc<Self> {
         let pack_path = dir.join(PACK_FILE);
         let idx_path = dir.join(PACK_IDX_FILE);
+        let lock_path = dir.join(PACK_LOCK_FILE);
+        // Only acquire eagerly when `dir` already exists so `open()` never creates
+        // empty directories prematurely; `append()` acquires lazily after `create_dir_all`.
+        let (lock, read_only) = if dir.is_dir() {
+            match acquire_pack_lock(&lock_path) {
+                Some(file) => (Some(file), false),
+                None => (None, true),
+            }
+        } else {
+            (None, false)
+        };
+        if read_only {
+            tracing::warn!(
+                path = %lock_path.display(),
+                "pipeline blobs: blobs.pack lock held by another handle, opening read-only"
+            );
+        }
         let mut index = crate::host::FastMap::default();
         let mut valid_len = 0u64;
         let mut dirty = false;
@@ -1037,19 +1087,38 @@ impl PackVault {
             dir: dir.to_path_buf(),
             pack_path,
             idx_path,
+            lock_path,
             mapped,
             reader: OnceLock::new(),
             index: ShardedPackIndex::from_flat(index),
             writer: Mutex::new(PackWriterState {
+                lock,
                 file: None,
                 write_offset: valid_len,
-                dirty,
+                dirty: dirty && !read_only,
             }),
+            read_only: AtomicBool::new(read_only),
+            warned_read_only: AtomicBool::new(read_only),
             migrating: Mutex::new(crate::host::FastSet::default()),
             pack_hits: AtomicU64::new(0),
             pack_appends: AtomicU64::new(0),
             pack_migrated: AtomicU64::new(0),
         })
+    }
+
+    #[inline]
+    fn is_read_only(&self) -> bool {
+        self.read_only.load(Acquire)
+    }
+
+    fn mark_read_only(&self) {
+        self.read_only.store(true, Release);
+        if !self.warned_read_only.swap(true, Relaxed) {
+            tracing::warn!(
+                path = %self.lock_path.display(),
+                "pipeline blobs: blobs.pack lock held by another handle, switching to read-only"
+            );
+        }
     }
 
     fn try_load_index(
@@ -1250,15 +1319,28 @@ impl PackVault {
         use std::io::{Seek, SeekFrom, Write};
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
-        if blob.is_empty() {
+        if blob.is_empty() || self.is_read_only() {
             return Ok(false);
         }
         if !replace && self.contains(&key) {
             return Ok(false);
         }
         let mut ws = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_read_only() {
+            return Ok(false);
+        }
         if !replace && self.contains(&key) {
             return Ok(false);
+        }
+        if ws.lock.is_none() {
+            std::fs::create_dir_all(&self.dir)?;
+            match acquire_pack_lock(&self.lock_path) {
+                Some(lock) => ws.lock = Some(lock),
+                None => {
+                    self.mark_read_only();
+                    return Ok(false);
+                }
+            }
         }
         if ws.file.is_none() {
             std::fs::create_dir_all(&self.dir)?;
@@ -1310,14 +1392,43 @@ impl PackVault {
     }
 
     fn flush_index(&self) {
+        let _ = self.flush_index_with(|file| file.sync_data());
+    }
+
+    fn flush_index_with(
+        &self,
+        mut sync_pack: impl FnMut(&std::fs::File) -> std::io::Result<()>,
+    ) -> std::io::Result<bool> {
+        use std::io::Write;
+        static IDX_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        if self.is_read_only() {
+            return Ok(false);
+        }
         let pack_len = {
             let ws = self.writer.lock().unwrap_or_else(|e| e.into_inner());
             if !ws.dirty || ws.write_offset <= PACK_MAGIC.len() as u64 {
-                return;
+                return Ok(false);
+            }
+            // Flush appended `.pack` payload bytes to disk before publishing any
+            // `.idx` entry that references them (`57-larp-more-better af6892c`, W11C+-2).
+            if let Some(file) = ws.file.as_ref()
+                && let Err(err) = sync_pack(file)
+            {
+                tracing::warn!(
+                    error = %err,
+                    path = %self.pack_path.display(),
+                    "pipeline blobs: syncing blobs.pack before index flush failed; keeping previous index"
+                );
+                return Err(err);
             }
             ws.write_offset
         };
-        let snapshot: Vec<([u8; 16], PackEntry)> = self.index.snapshot();
+        let snapshot: Vec<([u8; 16], PackEntry)> = self
+            .index
+            .snapshot()
+            .into_iter()
+            .filter(|(_, entry)| entry.offset.checked_add(entry.len).is_some_and(|end| end <= pack_len))
+            .collect();
         let body_len = PACK_IDX_HDR + snapshot.len() * PACK_IDX_REC;
         let mut buf = Vec::with_capacity(body_len + PACK_IDX_TRAILER);
         buf.extend_from_slice(PACK_IDX_MAGIC);
@@ -1331,17 +1442,27 @@ impl PackVault {
         }
         let trailer = blake3::hash(&buf);
         buf.extend_from_slice(&trailer.as_bytes()[..16]);
-        let tmp = self.idx_path.with_extension(format!("idx.{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, &buf)
-            .and_then(|()| std::fs::rename(&tmp, &self.idx_path))
-            .is_ok()
-        {
-            let mut ws = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-            if ws.write_offset == pack_len {
-                ws.dirty = false;
+        let seq = IDX_TMP_SEQ.fetch_add(1, Relaxed);
+        let tmp = self.idx_path.with_extension(format!("idx.{}.{seq}.tmp", std::process::id()));
+        let write_tmp = || -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&buf)?;
+            file.sync_data()?;
+            drop(file);
+            std::fs::rename(&tmp, &self.idx_path)
+        };
+        match write_tmp() {
+            Ok(()) => {
+                let mut ws = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+                if ws.write_offset == pack_len {
+                    ws.dirty = false;
+                }
+                Ok(true)
             }
-        } else {
-            let _ = std::fs::remove_file(&tmp);
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(err)
+            }
         }
     }
 
@@ -1976,6 +2097,7 @@ fn read(store: &Store, name: &str) -> Found {
                 // on the background writer thread so subsequent runs read via
                 // zero-copy mmap with zero NTFS opens or cache invalidation.
                 if let Some(pack) = &store.pack
+                    && !pack.is_read_only()
                     && let Some(key) = parse_blob_key(name)
                     && pack.mark_migrating(key)
                 {
@@ -3117,6 +3239,9 @@ pub(super) fn finish_offline_writes() -> Result<(), &'static str> {
     while COUNTS.queue.load(Relaxed) != 0 && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(10));
     }
+    if let Some(pack) = store().and_then(|s| s.pack.as_ref()) {
+        pack.flush_index();
+    }
     if COUNTS.queue.load(Relaxed) != 0
         || WRITER_SKIPPED.load(Relaxed) != 0
         || COUNTS.write_failed.load(Relaxed) != 0
@@ -4121,5 +4246,87 @@ mod w11_blobs_tests {
         let store_plain = Store::new_with_options(root, Scope::NativeWindows(Some(id_plain)), false, false);
         let store_rdoc = Store::new_with_options(root, Scope::NativeWindows(Some(id_plain)), false, true);
         assert_ne!(store_plain.entries, store_rdoc.entries);
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Relaxed);
+        let dir = std::env::temp_dir().join(format!("larp-w11-blobs-{label}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn pack_vault_lock_contention_falls_back_to_read_only() {
+        let dir = temp_dir("pack-lock");
+        let first = PackVault::open(&dir);
+        assert!(!dir.exists(), "open must not create missing dir eagerly");
+        assert!(!first.is_read_only());
+
+        let k1 = [0x11u8; 16];
+        let k2 = [0x22u8; 16];
+        assert!(first.append(k1, b"blob-one", false).unwrap());
+        first.flush_index();
+        assert!(dir.join(PACK_LOCK_FILE).exists());
+
+        let second = PackVault::open(&dir);
+        assert!(second.is_read_only(), "contended handle must fall back to read-only");
+        match second.read(&k1) {
+            Found::Blob(b) => assert_eq!(b.as_slice(), b"blob-one"),
+            _ => panic!("read-only handle must still read existing packed blob"),
+        }
+        let idx_before = std::fs::read(dir.join(PACK_IDX_FILE)).unwrap();
+        let pack_len_before = std::fs::metadata(dir.join(PACK_FILE)).unwrap().len();
+        assert!(!second.append(k2, b"blocked", false).unwrap());
+        assert!(!second.flush_index_with(|_| panic!("read-only flush must not sync")).unwrap());
+        assert_eq!(std::fs::read(dir.join(PACK_IDX_FILE)).unwrap(), idx_before);
+        assert_eq!(std::fs::metadata(dir.join(PACK_FILE)).unwrap().len(), pack_len_before);
+        assert!(!second.contains(&k2));
+
+        drop(second);
+        drop(first);
+
+        let third = PackVault::open(&dir);
+        assert!(!third.is_read_only(), "lock must be released when owner drops");
+        assert!(third.append(k2, b"blob-two", false).unwrap());
+        drop(third);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_vault_syncs_pack_before_writing_index() {
+        let dir = temp_dir("pack-sync");
+        let vault = PackVault::open(&dir);
+        let k1 = [0x33u8; 16];
+        assert!(vault.append(k1, b"durable-payload", false).unwrap());
+
+        let idx_path = dir.join(PACK_IDX_FILE);
+        assert!(!idx_path.exists());
+        let err = vault.flush_index_with(|_| Err(std::io::Error::other("injected sync failure")));
+        assert!(err.is_err());
+        assert!(!idx_path.exists(), "failed pack sync must not publish index");
+        assert!(vault.writer.lock().unwrap().dirty, "failed pack sync must keep dirty flag");
+
+        let mut synced_before_idx = false;
+        let flushed = vault
+            .flush_index_with(|file| {
+                assert!(!idx_path.exists(), "index must not exist before pack sync_data completes");
+                synced_before_idx = true;
+                file.sync_data()
+            })
+            .unwrap();
+        assert!(flushed);
+        assert!(synced_before_idx);
+        assert!(idx_path.exists());
+        assert!(!vault.writer.lock().unwrap().dirty);
+
+        drop(vault);
+        let reopened = PackVault::open(&dir);
+        match reopened.read(&k1) {
+            Found::Blob(b) => assert_eq!(b.as_slice(), b"durable-payload"),
+            _ => panic!("reopened pack must read flushed entry"),
+        }
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
