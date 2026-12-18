@@ -83,26 +83,50 @@ pub(super) fn slim() -> Slim {
     })
 }
 
+fn parse_bool_opt(raw: Option<&str>) -> Option<bool> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "off" | "false" | "no") => Some(false),
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        _ => None,
+    }
+}
+
+/// Resolves whether two-pool rehydrated BLAS compaction (`STAGING_SLABS` -> persistent `SLABS`)
+/// is active (`W11A+-6b`, `57-larp-more-better af6892c`): explicit `LARP_RT_REHYDRATE_COMPACT`
+/// wins, `LARP_RT_REHYDRATE_SLIM=0|off|false|no` opts out, and otherwise it is enabled only when
+/// `dedicated > 0` and the adapter is not AMD (`0x1002`).
+fn rehydrate_compact_for(compact_env: Option<&str>, slim_env: Option<&str>, dedicated: u64, is_amd: bool) -> bool {
+    if let Some(explicit) = parse_bool_opt(compact_env) {
+        return explicit;
+    }
+    if parse_bool_opt(slim_env) == Some(false) {
+        return false;
+    }
+    dedicated > 0 && !is_amd
+}
+
 /// Whether rehydrated BLAS two-pool compaction (`STAGING_SLABS` -> persistent `SLABS`,
-/// `W9C-5` / `17-revive 8e77947`) is active: enabled by default unless
-/// `LARP_RT_REHYDRATE_COMPACT=0` (or `LARP_RT_REHYDRATE_SLIM=0` explicitly opts out).
+/// `W9C-5` / `17-revive 8e77947`, guarded by `W11A+-6b` `57-larp-more-better af6892c`) is active.
+/// Does not latch before `Host` is initialized so an early `dedicated == 0` query cannot mask the
+/// real adapter.
 pub(super) fn rehydrate_compact_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let explicit_compact = std::env::var("LARP_RT_REHYDRATE_COMPACT").ok();
+    let explicit_slim = std::env::var("LARP_RT_REHYDRATE_SLIM").ok();
+    let Some(host) = crate::host::host_if_initialized() else {
+        return rehydrate_compact_for(explicit_compact.as_deref(), explicit_slim.as_deref(), 0, false);
+    };
+    let dedicated = host.adapter_memory();
+    let is_amd = host.is_amd();
     *ON.get_or_init(|| {
-        let explicit_compact = std::env::var("LARP_RT_REHYDRATE_COMPACT").ok();
-        let on = match explicit_compact.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-            Some("0" | "off" | "false" | "no") => false,
-            Some("1" | "on" | "true" | "yes") => true,
-            _ => {
-                // Respect explicit `LARP_RT_REHYDRATE_SLIM=0|off` opt-out; otherwise
-                // two-pool `STAGING_SLABS -> SLABS` compaction is safe & ON by default.
-                !std::env::var("LARP_RT_REHYDRATE_SLIM").is_ok_and(|v| {
-                    matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-                })
-            }
-        };
+        let on = rehydrate_compact_for(explicit_compact.as_deref(), explicit_slim.as_deref(), dedicated, is_amd);
         tracing::info!(
             on,
+            dedicated_mb = dedicated >> 20,
+            is_amd,
             "rt: two-pool rehydrated BLAS compaction STAGING_SLABS -> SLABS (LARP_RT_REHYDRATE_COMPACT=0 disables)"
         );
         on
@@ -784,6 +808,19 @@ mod tests {
         assert_eq!(parse(Some("positions"), false), Ok(Slim { compact: false, positions: true }));
         assert_eq!(parse(Some("2"), false), Err("2".to_owned()));
         assert_eq!(parse(Some("compact,shadows"), false), Err("compact,shadows".to_owned()));
+    }
+
+    #[test]
+    fn rehydrate_compact_excludes_zero_dedicated_and_amd_unless_overridden() {
+        assert!(!rehydrate_compact_for(None, None, 0, false));
+        assert!(!rehydrate_compact_for(None, None, 0, true));
+        assert!(!rehydrate_compact_for(None, None, 16 << 30, true));
+        assert!(rehydrate_compact_for(None, None, 12 << 30, false));
+        assert!(!rehydrate_compact_for(None, Some("0"), 12 << 30, false));
+        assert!(!rehydrate_compact_for(None, Some("off"), 12 << 30, false));
+        assert!(rehydrate_compact_for(None, Some("positions"), 12 << 30, false));
+        assert!(rehydrate_compact_for(Some("1"), Some("0"), 0, true));
+        assert!(!rehydrate_compact_for(Some("0"), Some("1"), 24 << 30, false));
     }
 
     #[test]
