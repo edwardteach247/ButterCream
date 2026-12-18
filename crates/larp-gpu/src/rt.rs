@@ -8930,7 +8930,9 @@ fn geometry_from_words_core(
             Ok(g) => g,
             Err(r @ (Refusal::NoCopy | Refusal::Header)) if allow_empty_meshlet && index_format == 53 => {
                 match inspect_ib(ib) {
-                    crate::bvh::PackedIndices::Cleared | crate::bvh::PackedIndices::Unreadable => {
+                    crate::bvh::PackedIndices::Cleared
+                    | crate::bvh::PackedIndices::Unreadable
+                    | crate::bvh::PackedIndices::Invalid => {
                         copies.truncate(copies_mark, shadow_cache.as_deref_mut());
                         return Ok(make_empty_geometry_result(desc, stride, vertex_format, Refusal::Unreadable));
                     }
@@ -8979,14 +8981,15 @@ fn geometry_from_words_core(
         _ => {
             let len = match inspect_ib(ib) {
                 crate::bvh::PackedIndices::Bytes(len) => len,
-                crate::bvh::PackedIndices::Cleared | crate::bvh::PackedIndices::Unreadable => {
+                crate::bvh::PackedIndices::Cleared
+                | crate::bvh::PackedIndices::Unreadable
+                | crate::bvh::PackedIndices::Invalid => {
                     if allow_empty_meshlet {
                         copies.truncate(copies_mark, shadow_cache.as_deref_mut());
                         return Ok(make_empty_geometry_result(desc, stride, vertex_format, Refusal::Unreadable));
                     }
                     return Err(Refusal::Unreadable);
                 }
-                crate::bvh::PackedIndices::Invalid => return Err(Refusal::Unreadable),
             };
             let hit = match find_shadow(copies, shadow_cache.as_deref_mut(), ib, len) {
                 Ok(hit) => hit,
@@ -16553,6 +16556,7 @@ mod live_parts_tests {
         let null_ib = mk_geom(1, 53, 6, 18, 0, 0, 0, 12);
         let unmapped_ib = mk_geom(1, 53, 16, 12, 0, 0x2000, 0, 8);
         let invalid = mk_geom(1, 53, 16, 36, 0, invalid_ib.as_ptr() as u64, 0, 8);
+        let invalid_with_unmapped_vb = mk_geom(1, 53, 16, 36, 12, invalid_ib.as_ptr() as u64, 0x2000, 8);
 
         let dest = 0x4000_0000u64;
         for (label, bad) in [
@@ -16560,6 +16564,8 @@ mod live_parts_tests {
             ("cleared_with_unmapped_vb", cleared_with_unmapped_vb),
             ("null_ib", null_ib),
             ("unmapped_ib", unmapped_ib),
+            ("invalid_ib", invalid),
+            ("invalid_with_unmapped_vb", invalid_with_unmapped_vb),
         ] {
             let descs = [sibling, bad];
             let mut job = job_from_header(dest, mk_hdr(0x21, &descs), None, true)
@@ -16617,13 +16623,17 @@ mod live_parts_tests {
         }
 
         // Non-PERFORM_UPDATE build, rehydrate (`allow_empty_refit = false`), single-geometry BLAS,
-        // all-cleared BLAS, and implausible triangle-count headers must still refuse.
+        // and all-empty BLASes must still refuse for both cleared and invalid packed-index headers.
         let pair = [sibling, cleared];
         assert!(job_from_header(dest, mk_hdr(0x01, &pair), None, true).is_none());
         assert!(job_from_header(dest, mk_hdr(0x21, &pair), None, false).is_none());
         assert!(job_from_header(dest, mk_hdr(0x21, &[cleared]), None, true).is_none());
         assert!(job_from_header(dest, mk_hdr(0x21, &[cleared, cleared]), None, true).is_none());
-        assert!(job_from_header(dest, mk_hdr(0x21, &[sibling, invalid]), None, true).is_none());
+        let invalid_pair = [sibling, invalid];
+        assert!(job_from_header(dest, mk_hdr(0x01, &invalid_pair), None, true).is_none());
+        assert!(job_from_header(dest, mk_hdr(0x21, &invalid_pair), None, false).is_none());
+        assert!(job_from_header(dest, mk_hdr(0x21, &[invalid]), None, true).is_none());
+        assert!(job_from_header(dest, mk_hdr(0x21, &[invalid, invalid]), None, true).is_none());
     }
 
     #[test]
