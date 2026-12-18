@@ -95,8 +95,9 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandAllocator, ID3D12CommandQueue, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
-use windows::core::Interface;
+use windows::Win32::Graphics::Dxgi::{DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, IDXGISwapChain3};
+use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+use windows::core::{Interface, PCWSTR};
 
 use crate::dlss::{Map, Params, succeeded};
 use crate::host::{Host, HostList, transition};
@@ -387,18 +388,25 @@ pub(crate) fn swap_chain_buffers(plain: u32) -> u32 {
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
+    if crate::xefg::presents() {
+        let cap_note = match crate::xefg::capped() {
+            Some((req, cap)) => format!(" ({req}x requested; capped at {cap}x on non-Intel GPUs — 3x/4x require Intel Arc)"),
+            None => String::new(),
+        };
+        return match crate::xefg::status() {
+            Some((ver, each)) if !ver.is_empty() => format!("Intel XeSS FG {ver}: {each}x{cap_note}"),
+            Some((_, each)) => format!("Intel XeSS FG: {each}x{cap_note}"),
+            None => format!("Intel XeSS FG: waiting for world frames{cap_note}"),
+        };
+    }
     let asked = asked();
     if asked == 0 {
         return String::new();
     }
-    if crate::xefg::presents() {
-        return match crate::xefg::status() {
-            Some((ver, each)) if !ver.is_empty() => format!("Intel XeSS FG {ver}: {each}x"),
-            Some((_, each)) => format!("Intel XeSS FG: {each}x"),
-            None => "Intel XeSS FG: waiting for world frames".to_owned(),
-        };
-    }
     if ASKED_GENERATOR.load(Relaxed) == 6 {
+        if crate::queues::bars_xess_fg() {
+            return "Intel XeSS FG: restart to switch off the automatic hardware compute queue on Intel Arc".to_owned();
+        }
         return "Intel XeSS FG: restart to create the XeSS swap chain".to_owned();
     }
     if (dlss_chosen() || crate::slfg::generating() != 0)
@@ -1169,6 +1177,18 @@ pub(crate) fn discard_recording(list: This) {
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
 }
 
+/// Drops any pending FG inputs for a failed/skipped upscaler dispatch so stale
+/// depth/motion vectors are not fed into the next present (`01-vodka 0e53bc9`).
+pub(crate) fn missed_upscale(list: Option<This>) {
+    match list {
+        Some(l) if !l.is_null() => discard_recording(l),
+        _ => {
+            *held(&SUBMITTED) = None;
+            *held(&SL_EARLIER) = None;
+        }
+    }
+}
+
 /// The title submits `lists`, in this order, on the thread that presents:
 /// on the card's queue now, or held by their queue and run by the next
 /// present at the latest (`crate::queue::release_held`).
@@ -1655,6 +1675,10 @@ struct Presenting {
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
     /// The pictures still to show of the title's last frame, with their times.
     waiting: VecDeque<(Instant, Shown)>,
+    /// Strictly opt-in fixed-refresh 2x FSR FG queue (`LARP_FG_VBLANK_PACE=1`): `(shown, blanks)`.
+    vblank_waiting: VecDeque<(Shown, u32)>,
+    /// Display vblank duration for the swap chain's containing output.
+    blank: Duration,
     /// The title's last present, and the time between its presents.
     last: Option<Instant>,
     interval: Duration,
@@ -1926,6 +1950,14 @@ unsafe impl Send for NgxFeature {}
 unsafe impl Sync for NgxFeature {}
 
 static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
+/// Guards swap-chain back-buffer copy-to-present and resize against concurrent
+/// pacer presents (`42-yotikz 2ab6805`). Lock order: strictly AFTER [`PRESENTING`].
+static SCREEN: Mutex<()> = Mutex::new(());
+
+/// Acquires [`SCREEN`] to guard copy-to-present or `ResizeBuffers` against the FG pacer.
+pub(crate) fn screen() -> MutexGuard<'static, ()> {
+    held(&SCREEN)
+}
 /// True while an undrained `Presenting` owner remains parked in `PRESENTING`
 /// or `SKODAR_SIDE` waiting for its fence to catch up (`02-larpcity 7a13e445`).
 static DRAIN_PENDING: AtomicBool = AtomicBool::new(false);
@@ -2020,6 +2052,8 @@ impl Presenting {
             refused: None,
             retiring: Vec::new(),
             waiting: VecDeque::new(),
+            vblank_waiting: VecDeque::new(),
+            blank: blank_of(swap_chain),
             last: None,
             interval: Duration::from_micros(33_333),
             earlier: None,
@@ -2223,9 +2257,22 @@ impl Presenting {
     }
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
-    /// list of ours, with the planes over it, then presented.
+    /// list of ours, with the planes over it, then presented under [`SCREEN`].
     fn show(&mut self, host: &Host, shown: Shown, mut reflex: Option<&mut Presentation<'_>>) {
-        let Some(pictures) = self.pictures.clone() else { return };
+        let _screen = screen();
+        let pending = self.draw_to_back(host, shown, reflex.as_deref_mut());
+        if let Some(pending) = pending {
+            Self::present_pending(host, pending, 0, reflex);
+        }
+    }
+
+    fn draw_to_back(
+        &mut self,
+        host: &Host,
+        shown: Shown,
+        mut reflex: Option<&mut Presentation<'_>>,
+    ) -> Option<(IDXGISwapChain3, bool)> {
+        let pictures = self.pictures.clone()?;
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -2236,7 +2283,7 @@ impl Presenting {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
-        let Ok(back) = back else { return };
+        let Ok(back) = back else { return None };
         crate::host::presentq::back_buffer_written(host);
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
@@ -2335,20 +2382,33 @@ impl Presenting {
         }
         if ran {
             crate::host::presentq::handed(D3D12_RESOURCE_STATE_PRESENT);
-            self.present(host, reflex);
+            let is_fsr = matches!(self.feature.as_deref().map(|f| &f.of), Some(Of::Fsr(_)));
+            Some((self.swap_chain.clone(), is_fsr))
+        } else {
+            None
         }
     }
 
-    fn present(&self, host: &Host, reflex: Option<&mut Presentation<'_>>) {
+    fn present_pending(
+        host: &Host,
+        (swap_chain, is_fsr): (IDXGISwapChain3, bool),
+        blanks: u32,
+        reflex: Option<&mut Presentation<'_>>,
+    ) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        if matches!(self.feature.as_deref().map(|f| &f.of), Some(Of::Fsr(_))) {
-            crate::antilag::before_fg_present(&self.swap_chain);
+        if is_fsr {
+            crate::antilag::before_fg_present(&swap_chain);
         }
         crate::host::presentq::before_present(host);
-        crate::framecap::pace(false, false);
-        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        let (interval, flags) = crate::host::present_args();
-        let took = crate::host::presented(host.present_swap_chain_args(&self.swap_chain, interval, flags, reflex));
+        if blanks == 0 {
+            crate::framecap::pace(false, false);
+        }
+        let (interval, flags) = if blanks > 0 {
+            (blanks, DXGI_PRESENT(0))
+        } else {
+            crate::host::present_args()
+        };
+        let took = crate::host::presented(host.present_swap_chain_args(&swap_chain, interval, flags, reflex));
         crate::host::presentq::after_present(host);
         if took {
             PRESENTED.fetch_add(1, Relaxed);
@@ -2360,6 +2420,19 @@ impl Presenting {
     fn catch_up(&mut self, host: &Host) -> bool {
         let mut showed_late = false;
         self.anchor = None;
+        let vblank = std::mem::take(&mut self.vblank_waiting);
+        for (shown, _) in vblank {
+            match shown {
+                Shown::Generated(_) => {
+                    DROPPED.fetch_add(1, Relaxed);
+                }
+                Shown::Kept => {
+                    LATE.fetch_add(1, Relaxed);
+                    self.show(host, Shown::Kept, None);
+                    showed_late = true;
+                }
+            }
+        }
         let waiting = std::mem::take(&mut self.waiting);
         for (_, shown) in waiting {
             match shown {
@@ -2920,6 +2993,7 @@ pub(crate) fn present_with_descs(
     let Some(p) = presenting.as_mut() else { return false };
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
+        p.blank = blank_of(swap_chain);
     }
     // What still waits is shown in the window as it was when it was made.
     let late = p.catch_up(host);
@@ -3486,6 +3560,19 @@ pub(crate) fn present_with_descs(
         return true;
     }
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    if !late && vblank_pace_active(generator, each) {
+        let parts = vblank_steps(p.interval, p.blank);
+        vblank_said(parts, p.interval, p.blank);
+        if parts.0 > 0 {
+            MIDFRAME_TARGET.store(0, Release);
+            p.anchor = None;
+            p.vblank_waiting.push_back((Shown::Generated(0), parts.0));
+            p.vblank_waiting.push_back((Shown::Kept, parts.1));
+            drop(presenting);
+            WAITING.notify_one();
+            return true;
+        }
+    }
     // Show the first generated frame immediately unless catch-up just
     // presented the previous real frame. Queue the rest in either case.
     let before = p.sent;
@@ -3792,6 +3879,7 @@ impl StreamlineRecovery {
 
 fn take_for_resize() -> Result<Option<Presenting>, ()> {
     MIDFRAME_TARGET.store(0, Release);
+    crate::xefg::before_resize();
     crate::skodar::resizing();
     match take_drained(&SKODAR_SIDE, Presenting::wait) {
         Ok(side) => *held(&SKODAR_SIDE) = side,
@@ -3805,8 +3893,9 @@ fn take_for_resize() -> Result<Option<Presenting>, ()> {
     *held(&SL_HUDLESS_SCRATCH) = None;
     let drained = take_drained(&PRESENTING, |p| {
         p.mid.observe.clear();
-        DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
+        DROPPED.fetch_add((p.waiting.len() + p.vblank_waiting.len()) as u64, Relaxed);
         p.waiting.clear();
+        p.vblank_waiting.clear();
         p.anchor = None;
         p.anew = true;
         p.earlier = None;
@@ -3856,6 +3945,20 @@ pub(crate) fn before_resize_checked() -> bool {
             false
         }
     }
+}
+
+/// Like [`before_resize_checked`], returning the [`SCREEN`] guard so the caller
+/// can hold it across `ResizeBuffers` (`42-yotikz 2ab6805`). Lock order: drains
+/// `PRESENTING`, then acquires `PRESENTING -> SCREEN` and drops `PRESENTING`.
+#[allow(dead_code)]
+pub(crate) fn before_resize_guarded() -> Option<MutexGuard<'static, ()>> {
+    if !before_resize_checked() {
+        return None;
+    }
+    let _presenting = held(&PRESENTING);
+    let guard = screen();
+    drop(_presenting);
+    Some(guard)
 }
 
 /// The swap chain's buffers are about to be made again: nothing of ours
@@ -3979,12 +4082,88 @@ fn anchor_wait_limit(interval: Duration, most: Duration, mid_armed: bool) -> Dur
     }
 }
 
+/// Strictly opt-in (`LARP_FG_VBLANK_PACE=1`, default OFF): fixed-refresh 2x FSR FG
+/// sync-interval pacing via `Present(blanks, DXGI_PRESENT(0))` (`42-yotikz 3db14be`).
+/// Automatically disabled when tearing/VRR is active, generator != FSR, or `each > 1`.
+fn vblank_pace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_FG_VBLANK_PACE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+fn vblank_pace_allowed(opt_in: bool, generator: Generator, each: u32, tearing: bool) -> bool {
+    opt_in && generator == Generator::Fsr && each == 1 && !tearing
+}
+
+fn vblank_pace_active(generator: Generator, each: u32) -> bool {
+    let tearing = (crate::host::present_flags().0 & DXGI_PRESENT_ALLOW_TEARING.0) != 0;
+    vblank_pace_allowed(vblank_pace_on(), generator, each, tearing)
+}
+
+fn blank_of(swap_chain: &IDXGISwapChain3) -> Duration {
+    // SAFETY: live swap chain and plain Win32 display query.
+    unsafe {
+        (|| -> Option<Duration> {
+            let output = swap_chain.GetContainingOutput().ok()?;
+            let device_name = output.GetDesc().ok()?.DeviceName;
+            let mut mode = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+            if !EnumDisplaySettingsW(PCWSTR(device_name.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode).as_bool() {
+                return None;
+            }
+            (mode.dmDisplayFrequency != 0).then(|| Duration::from_secs(1) / mode.dmDisplayFrequency)
+        })()
+    }
+    .unwrap_or(Duration::from_micros(16_667))
+}
+
+fn vblank_steps(frame: Duration, blank: Duration) -> (u32, u32) {
+    let blanks = frame.as_secs_f64() / blank.as_secs_f64().max(1e-6);
+    if blanks < 2.0 {
+        return (0, 0);
+    }
+    let first = ((blanks / 2.0).round() as u32).clamp(1, 4);
+    (first, (blanks as u32).saturating_sub(first).clamp(1, 4))
+}
+
+fn vblank_said(steps: (u32, u32), frame: Duration, blank: Duration) {
+    static LAST: Mutex<Option<(Instant, (u32, u32))>> = Mutex::new(None);
+    let mut last = held(&LAST);
+    if !last.is_none_or(|(at, said)| said != steps && at.elapsed() >= Duration::from_secs(1)) {
+        return;
+    }
+    *last = Some((Instant::now(), steps));
+    tracing::info!(
+        "frame generation (vblank pace): generated {} blanks, kept {} blanks (blank {:.2} ms, frame {:.1} ms)",
+        steps.0,
+        steps.1,
+        blank.as_secs_f64() * 1000.0,
+        frame.as_secs_f64() * 1000.0
+    );
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
+        if let Some((shown, blanks)) = presenting.as_mut().and_then(|p| p.vblank_waiting.pop_front()) {
+            // Lock order: `PRESENTING` is already held while taking `SCREEN`; drop
+            // `PRESENTING` before blocking on `Present(blanks, 0)`, then drop `SCREEN`
+            // before re-acquiring `PRESENTING`.
+            let screen_guard = screen();
+            let pending = presenting.as_mut().and_then(|p| p.draw_to_back(host, shown, None));
+            drop(presenting);
+            if let Some(pending) = pending {
+                Presenting::present_pending(host, pending, blanks, None);
+            }
+            drop(screen_guard);
+            presenting = held(&PRESENTING);
+            continue;
+        }
         if let Some(p) = presenting.as_mut()
             && midframe_on()
         {
@@ -5029,5 +5208,19 @@ mod fg_mv_and_generation_tests {
         mid.note_queue_depth(ms(1), step);
         mid.reset_for_mode_switch();
         assert_eq!(mid.target_for_present(target), target);
+    }
+
+    #[test]
+    fn vblank_pace_is_opt_in_fsr_2x_fixed_refresh_only() {
+        use super::{Generator, vblank_pace_allowed, vblank_steps};
+        use std::time::Duration;
+        assert!(vblank_pace_allowed(true, Generator::Fsr, 1, false));
+        assert!(!vblank_pace_allowed(false, Generator::Fsr, 1, false));
+        assert!(!vblank_pace_allowed(true, Generator::Fsr, 1, true));
+        assert!(!vblank_pace_allowed(true, Generator::Fsr, 2, false));
+        assert!(!vblank_pace_allowed(true, Generator::Dlss, 1, false));
+        let blank_120 = Duration::from_secs(1) / 120;
+        assert_eq!(vblank_steps(Duration::from_millis(33), blank_120), (2, 1));
+        assert_eq!(vblank_steps(Duration::from_millis(12), blank_120), (0, 0));
     }
 }

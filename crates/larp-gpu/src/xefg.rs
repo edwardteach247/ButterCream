@@ -5,11 +5,11 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicU32, AtomicU64,
+    AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::{
@@ -28,12 +28,16 @@ const SUCCESS: i32 = 0;
 const INIT_INVERTED_DEPTH: u32 = 1 << 0;
 const INIT_HIGH_RES_MV: u32 = 1 << 2;
 const INIT_JITTERED_MV: u32 = 1 << 4;
+const RES_HUDLESS_COLOR: u32 = 0;
 const RES_DEPTH: u32 = 1;
 const RES_MOTION_VECTOR: u32 = 2;
 const RV_ONLY_NOW: u32 = 1;
-/// Auto UI composition mode (`51-larp-battlemage f49af38`): lets Intel XeFG handle UI without
-/// tagging `RES_HUDLESS_COLOR` or dropping frames when hudless capture is absent.
+/// Auto UI composition mode (`51-larp-battlemage f49af38`).
 const UI_MODE_AUTO: u32 = 0;
+/// No UI composition (`48-amer 77c3047`).
+const UI_MODE_NONE: u32 = 1;
+/// Backbuffer + hudless UI composition (`48-amer 77c3047`, default unless `LARP_XEFG_UI_MODE=none|auto`).
+const UI_MODE_BACKBUFFER_HUDLESS: u32 = 4;
 const LOG_WARNING: u32 = 2;
 const XELL_SIMULATION_START: u32 = 0;
 const XELL_SIMULATION_END: u32 = 1;
@@ -117,6 +121,24 @@ const _: () = {
     assert!(size_of::<Properties>() == 40);
 };
 
+type Destroy = unsafe extern "C" fn(Handle) -> i32;
+
+/// SDK 3.0.2 releases proxy COM references, then FG, then XeLL (`01-vodka 0e53bc9`).
+struct Owned(Handle, Destroy);
+
+impl Owned {
+    fn transfer(self) -> Handle {
+        std::mem::ManuallyDrop::new(self).0
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        // SAFETY: a successful create handed this guard sole ownership.
+        unsafe { (self.1)(self.0) };
+    }
+}
+
 struct Api {
     create: unsafe extern "C" fn(*mut c_void, *mut Handle) -> i32,
     set_logging: unsafe extern "C" fn(Handle, u32, LogFn, *mut c_void) -> i32,
@@ -168,23 +190,81 @@ pub(crate) fn on() -> bool {
     asked() > 0
 }
 
+fn parse_ui_mode(raw: Option<&str>) -> u32 {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("none" | "1") => UI_MODE_NONE,
+        Some("auto" | "0") => UI_MODE_AUTO,
+        _ => UI_MODE_BACKBUFFER_HUDLESS,
+    }
+}
+
+fn configured_ui_mode() -> u32 {
+    static MODE: OnceLock<u32> = OnceLock::new();
+    *MODE.get_or_init(|| parse_ui_mode(std::env::var("LARP_XEFG_UI_MODE").ok().as_deref()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Startup {
+    Disabled,
+    Pending,
+    Active,
+    PlainFallback,
+}
+
+static STARTUP: AtomicU8 = AtomicU8::new(Startup::Pending as u8);
+static CAPPED_TO: AtomicU32 = AtomicU32::new(0);
+static NEXT_ID: AtomicU32 = AtomicU32::new(0);
+static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
+static GENERATED: AtomicU64 = AtomicU64::new(0);
+
+fn phase(requested: bool, state: u8) -> Startup {
+    if !requested {
+        Startup::Disabled
+    } else if state == Startup::Active as u8 {
+        Startup::Active
+    } else if state == Startup::PlainFallback as u8 {
+        Startup::PlainFallback
+    } else {
+        Startup::Pending
+    }
+}
+
+fn startup() -> Startup {
+    phase(on(), STARTUP.load(Acquire))
+}
+
+/// True while XeSS-FG owns (or is pending creation of) latency pacing via XeLL.
+/// Once startup falls back to plain presentation, returns `false` so Reflex resumes (`01-vodka 0e53bc9`).
+pub(crate) fn reserves_latency() -> bool {
+    matches!(startup(), Startup::Pending | Startup::Active)
+}
+
 pub(crate) fn presents() -> bool {
-    CHAIN_PRESENTS.load(Acquire)
+    startup() == Startup::Active
 }
 
 pub(crate) fn shown_each() -> u32 {
     SHOWN_EACH.load(Relaxed).max(1)
 }
 
-static CHAIN_PRESENTS: AtomicBool = AtomicBool::new(false);
-/// Latched after a fatal `swap_chain` failure so `host::present` stops retrying/leaking XeFG (`48-amer b6fe0ca`).
-static FAILED: AtomicBool = AtomicBool::new(false);
-static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
-static GENERATED: AtomicU64 = AtomicU64::new(0);
-
 pub(crate) fn status() -> Option<(String, u32)> {
+    if !presents() {
+        return None;
+    }
     let each = SHOWN_EACH.load(Relaxed);
     (each > 1).then(|| (VERSION.get().cloned().unwrap_or_default(), each))
+}
+
+/// If XeSS-FG was clamped below the requested multiplier (e.g. 2x on non-Intel GPUs),
+/// returns `(requested, active)` (`16-darlinglucia aae84bc`).
+pub(crate) fn capped() -> Option<(u32, u32)> {
+    if !presents() {
+        return None;
+    }
+    let cap = CAPPED_TO.load(Relaxed);
+    let req = asked();
+    (cap > 0 && req > cap).then_some((req, cap))
 }
 
 /// Checks whether Intel XeSS Frame Generation (`libxess_fg.dll` + `libxell.dll`)
@@ -385,17 +465,189 @@ unsafe extern "C" fn log(message: *const c_char, level: u32, _: *mut c_void) {
     }
 }
 
+/// Decoupled pipelined XeLL simulation vs submit/present marker tracks
+/// (`51-larp-battlemage 1a36d71` + `c9da7fd`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubmitPhase {
+    Idle,
+    Submitting(Instant),
+    Submitted,
+    Presenting,
+    Closed,
+}
+
+#[derive(Clone, Copy)]
+struct SimInFlight {
+    id: u32,
+    started: Instant,
+}
+
+struct MarkerCycle {
+    id: u32,
+    next_sim_id: u32,
+    sim_in_flight: Option<SimInFlight>,
+    sim_started_ids: [Option<u32>; 4],
+    completed_sims: [Option<(u32, Duration)>; 4],
+    submit: SubmitPhase,
+    submit_marked: bool,
+    active: Duration,
+}
+
+impl MarkerCycle {
+    fn new(id: u32) -> Self {
+        Self {
+            id,
+            next_sim_id: id,
+            sim_in_flight: None,
+            sim_started_ids: [None; 4],
+            completed_sims: [None; 4],
+            submit: SubmitPhase::Idle,
+            submit_marked: false,
+            active: Duration::ZERO,
+        }
+    }
+
+    fn simulation_start(&mut self, now: Instant) -> Option<u32> {
+        let min_id = if self.submit == SubmitPhase::Idle {
+            self.id
+        } else {
+            self.id.wrapping_add(1)
+        };
+        if let Some(old) = self.sim_in_flight {
+            if (min_id.wrapping_sub(old.id) as i32) > 0 {
+                self.sim_in_flight = None;
+            } else {
+                return None;
+            }
+        }
+        let cand = if (self.next_sim_id.wrapping_sub(min_id) as i32) < 0 {
+            min_id
+        } else {
+            self.next_sim_id
+        };
+        if (cand.wrapping_sub(self.id) as i32) > 2 {
+            return None;
+        }
+        self.sim_in_flight = Some(SimInFlight { id: cand, started: now });
+        self.sim_started_ids[(cand as usize) & 3] = Some(cand);
+        self.next_sim_id = cand.wrapping_add(1);
+        Some(cand)
+    }
+
+    fn simulation_end(&mut self, id: u32, now: Instant) -> bool {
+        let Some(in_flight) = self.sim_in_flight else { return false };
+        if in_flight.id != id {
+            return false;
+        }
+        self.sim_in_flight = None;
+        let dur = now.saturating_duration_since(in_flight.started);
+        self.completed_sims[(id as usize) & 3] = Some((id, dur));
+        true
+    }
+
+    fn render_submit_start(&mut self, now: Instant) -> Option<u32> {
+        if self.submit != SubmitPhase::Idle {
+            return None;
+        }
+        self.submit = SubmitPhase::Submitting(now);
+        let slot = &mut self.sim_started_ids[(self.id as usize) & 3];
+        self.submit_marked = *slot == Some(self.id);
+        if self.submit_marked {
+            *slot = None;
+        }
+        Some(self.id)
+    }
+
+    fn take_sim_duration(&mut self, id: u32) -> Duration {
+        let slot = &mut self.completed_sims[(id as usize) & 3];
+        match *slot {
+            Some((sid, dur)) if sid == id => {
+                *slot = None;
+                dur
+            }
+            _ => Duration::ZERO,
+        }
+    }
+
+    fn seal(&mut self, now: Instant) -> f32 {
+        match self.submit {
+            SubmitPhase::Submitting(start) => {
+                let sim = self.take_sim_duration(self.id);
+                self.active = sim + now.saturating_duration_since(start);
+                self.submit = SubmitPhase::Submitted;
+            }
+            SubmitPhase::Idle => {
+                self.active = self.take_sim_duration(self.id);
+                self.submit = SubmitPhase::Closed;
+            }
+            SubmitPhase::Submitted | SubmitPhase::Presenting | SubmitPhase::Closed => {}
+        }
+        frame_render_time_ms(self.active.as_secs_f32() * 1000.0)
+    }
+
+    fn before_present(&mut self, now: Instant) -> bool {
+        self.seal(now);
+        if self.submit != SubmitPhase::Submitted {
+            return false;
+        }
+        self.submit = SubmitPhase::Presenting;
+        true
+    }
+
+    fn advance(&mut self) {
+        self.id = self.id.wrapping_add(1);
+        self.submit = SubmitPhase::Idle;
+        self.submit_marked = false;
+        self.active = Duration::ZERO;
+    }
+
+    fn next_unused_id(&self) -> u32 {
+        let next_present = self.id.wrapping_add(1);
+        if (self.next_sim_id.wrapping_sub(next_present) as i32) > 0 {
+            self.next_sim_id
+        } else {
+            next_present
+        }
+    }
+
+    fn reset_for_resize(&mut self) {
+        *self = Self::new(self.next_unused_id());
+    }
+}
+
+static SIM_HOOK_SEEN: AtomicBool = AtomicBool::new(false);
+static MARKER_BUSY: AtomicU64 = AtomicU64::new(0);
+static MARKER_ERRORS: AtomicU64 = AtomicU64::new(0);
+static SIM_START_SKIPS: AtomicU64 = AtomicU64::new(0);
+static SIM_END_SKIPS: AtomicU64 = AtomicU64::new(0);
+static SUBMIT_SKIPS: AtomicU64 = AtomicU64::new(0);
+
 struct Running {
     fg: Handle,
     xell: Handle,
-    id: u32,
+    cycle: MarkerCycle,
     flags: u32,
+    ui_mode: u32,
     enabled: bool,
     tagged: bool,
     /// Frame id last passed to `xellSleep` (`48-amer b6fe0ca`): prevents double-sleep per id.
     slept: Option<u32>,
-    /// Timestamp of the last tagged present for `frame_render_time` (`51-larp-battlemage f49af38`).
+    /// Timestamp of the last tagged present for `frame_render_time` when legacy markers drive `tag()`.
     last_present: Option<Instant>,
+}
+
+impl Running {
+    fn mark_id(&mut self, api: &Api, id: u32, marker: u32, close_submit: bool) -> bool {
+        // SAFETY: `RUNNING` pins XeLL and serializes each transition with its SDK call.
+        if unsafe { (api.xell_marker)(self.xell, id, marker) } != SUCCESS {
+            if close_submit {
+                self.cycle.submit = SubmitPhase::Closed;
+            }
+            MARKER_ERRORS.fetch_add(1, Relaxed);
+            return false;
+        }
+        true
+    }
 }
 
 // SAFETY: accessed only under `RUNNING` mutex.
@@ -407,6 +659,129 @@ fn held() -> std::sync::MutexGuard<'static, Option<Running>> {
     RUNNING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn try_marker_id(
+    marker: u32,
+    skips: &AtomicU64,
+    close_submit: bool,
+    transition: impl FnOnce(&mut MarkerCycle) -> Option<u32>,
+    on_mark_err: impl FnOnce(&mut MarkerCycle),
+) -> Option<u32> {
+    if !presents() {
+        return None;
+    }
+    let Ok(api) = API.get()? else { return None };
+    if let Ok(mut running) = RUNNING.try_lock() {
+        if let Some(r) = running.as_mut()
+            && let Some(id) = transition(&mut r.cycle)
+        {
+            if r.mark_id(api, id, marker, close_submit) {
+                return Some(id);
+            }
+            on_mark_err(&mut r.cycle);
+        }
+    } else {
+        MARKER_BUSY.fetch_add(1, Relaxed);
+    }
+    skips.fetch_add(1, Relaxed);
+    None
+}
+
+/// Pipelined XeLL simulation-start marker (for `ingame_tick` wiring in Round 1B).
+#[allow(dead_code)]
+pub fn simulation_start() -> Option<u32> {
+    SIM_HOOK_SEEN.store(true, Relaxed);
+    try_marker_id(
+        XELL_SIMULATION_START,
+        &SIM_START_SKIPS,
+        false,
+        |c| c.simulation_start(Instant::now()),
+        |c| {
+            if let Some(f) = c.sim_in_flight.take() {
+                c.sim_started_ids[(f.id as usize) & 3] = None;
+            }
+        },
+    )
+}
+
+/// Pipelined XeLL simulation-end marker (for `ingame_tick` wiring in Round 1B).
+#[allow(dead_code)]
+pub fn simulation_end(frame: Option<u32>) {
+    if let Some(id) = frame {
+        try_marker_id(
+            XELL_SIMULATION_END,
+            &SIM_END_SKIPS,
+            false,
+            |c| c.simulation_end(id, Instant::now()).then_some(id),
+            |_| {},
+        );
+    }
+}
+
+/// Pipelined XeLL render-submit-start marker (for frame-origin wiring in Round 1B).
+#[allow(dead_code)]
+pub(crate) fn render_submit_start() {
+    if !presents() {
+        return;
+    }
+    let Some(Ok(api)) = API.get() else { return };
+    if let Ok(mut running) = RUNNING.try_lock() {
+        if let Some(r) = running.as_mut()
+            && let Some(id) = r.cycle.render_submit_start(Instant::now())
+        {
+            if r.cycle.submit_marked && !r.mark_id(api, id, XELL_RENDERSUBMIT_START, false) {
+                r.cycle.submit_marked = false;
+            }
+            return;
+        }
+    } else {
+        MARKER_BUSY.fetch_add(1, Relaxed);
+    }
+    SUBMIT_SKIPS.fetch_add(1, Relaxed);
+}
+
+/// Advances the XeLL marker cycle past any in-flight pipelined simulation and pauses FG on resize.
+pub(crate) fn before_resize() {
+    let mut running = held();
+    let (Some(r), Some(api)) = (running.as_mut(), api()) else { return };
+    r.cycle.reset_for_resize();
+    NEXT_ID.store(r.cycle.next_unused_id(), Relaxed);
+    r.slept = None;
+    set_enabled(api, r, false);
+}
+
+fn activate<C, R>(
+    requested: u32,
+    state: &AtomicU8,
+    capped: &AtomicU32,
+    shown: &AtomicU32,
+    slot: &mut Option<R>,
+    attempt: impl FnOnce() -> Result<(C, R, u32), String>,
+) -> Option<C> {
+    if phase(requested != 0, state.load(Acquire)) != Startup::Pending {
+        return None;
+    }
+    match attempt() {
+        Ok((chain, running, multiplier)) => {
+            *slot = Some(running);
+            shown.store(0, Relaxed);
+            capped.store(if multiplier < requested { multiplier } else { 0 }, Relaxed);
+            state.store(Startup::Active as u8, Release);
+            Some(chain)
+        }
+        Err(why) => {
+            shown.store(0, Relaxed);
+            capped.store(0, Relaxed);
+            tracing::warn!(why, "XeSS frame generation declined the swap chain, using plain presentation");
+            state.store(Startup::PlainFallback as u8, Release);
+            None
+        }
+    }
+}
+
+fn checked(stage: &str, code: i32) -> Result<(), String> {
+    if code == SUCCESS { Ok(()) } else { Err(format!("{stage} ({code})")) }
+}
+
 pub(crate) fn swap_chain(
     factory: &IDXGIFactory2,
     device: &ID3D12Device,
@@ -414,46 +789,49 @@ pub(crate) fn swap_chain(
     hwnd: HWND,
     desc: &DXGI_SWAP_CHAIN_DESC1,
 ) -> Option<IDXGISwapChain3> {
-    if !on() || FAILED.load(Acquire) {
+    if startup() != Startup::Pending {
         return None;
     }
-    let api = api()?;
-    let cleanup = |fg: Handle, xell: Handle| {
-        if !fg.is_null() {
-            // SAFETY: created context handle from `xefgSwapChainD3D12CreateContext`.
-            unsafe { (api.destroy)(fg) };
-        }
-        if !xell.is_null() {
-            // SAFETY: created context handle from `xellD3D12CreateContext`.
-            unsafe { (api.xell_destroy)(xell) };
-        }
-    };
+    let mut slot = held();
+    activate(asked(), &STARTUP, &CAPPED_TO, &SHOWN_EACH, &mut slot, || {
+        build(factory, device, queue, hwnd, desc)
+    })
+}
+
+fn build(
+    factory: &IDXGIFactory2,
+    device: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+    hwnd: HWND,
+    desc: &DXGI_SWAP_CHAIN_DESC1,
+) -> Result<(IDXGISwapChain3, Running, u32), String> {
+    if crate::queues::bars_xess_fg() {
+        return Err(
+            "Intel automatic hardware COMPUTE queue is active (avoids Event ID 4101 hang); restart with XeSS-FG enabled or set LARP_COMPUTE_QUEUE=direct"
+                .into(),
+        );
+    }
+    let api = API.get_or_init(load).as_ref().map_err(|why| format!("loading: {why}"))?;
     let mut xell = null_mut();
     // SAFETY: live device and out slot.
-    if unsafe { (api.xell_create)(device.as_raw(), &mut xell) } != SUCCESS || xell.is_null() {
-        tracing::warn!("XeSS frame generation: XeLL could not be made; presenting without it");
-        FAILED.store(true, Release);
-        return None;
+    checked("XeLL create", unsafe { (api.xell_create)(device.as_raw(), &mut xell) })?;
+    if xell.is_null() {
+        return Err("null XeLL handle".into());
     }
+    let latency = Owned(xell, api.xell_destroy);
     // SAFETY: live XeLL context.
-    unsafe {
-        (api.xell_sleep_mode)(
-            xell,
-            &SleepParams {
-                minimum_interval_us: 0,
-                bits: 1,
-            },
-        )
-    };
+    checked("XeLL sleep mode", unsafe {
+        (api.xell_sleep_mode)(xell, &SleepParams { minimum_interval_us: 0, bits: 1 })
+    })?;
     let mut fg = null_mut();
     // SAFETY: live device and out slot.
-    if unsafe { (api.create)(device.as_raw(), &mut fg) } != SUCCESS || fg.is_null() {
-        tracing::warn!("XeSS frame generation: not supported on this device; presenting without it");
-        cleanup(null_mut(), xell);
-        FAILED.store(true, Release);
-        return None;
+    checked("FG create", unsafe { (api.create)(device.as_raw(), &mut fg) })?;
+    if fg.is_null() {
+        return Err("null FG handle".into());
     }
+    let generation = Owned(fg, api.destroy);
     let flags = INIT_INVERTED_DEPTH;
+    let ui_mode = configured_ui_mode();
     let params = InitParams {
         application_swap_chain: null_mut(),
         init_flags: flags,
@@ -465,90 +843,76 @@ pub(crate) fn swap_chain(
         temp_texture_heap: null_mut(),
         texture_heap_offset: 0,
         pipeline_library: null_mut(),
-        ui_mode: UI_MODE_AUTO,
+        ui_mode,
     };
     let mut chain = null_mut();
     // SAFETY: live handles and params outliving call.
-    let code = unsafe {
-        (api.set_logging)(fg, LOG_WARNING, log, null_mut());
-        (api.set_latency)(fg, xell);
-        let code = (api.init_from_desc)(
-            fg,
-            hwnd,
-            desc,
-            null(),
-            queue.as_raw(),
-            factory.as_raw(),
-            &params,
-        );
-        if code == SUCCESS {
-            (api.swap_chain_ptr)(fg, &IDXGISwapChain4::IID, &mut chain)
-        } else {
-            code
+    unsafe {
+        if let Err(why) = checked("logging", (api.set_logging)(fg, LOG_WARNING, log, null_mut())) {
+            tracing::debug!(why, "XeSS FG logging unavailable");
         }
-    };
-    if code != SUCCESS || chain.is_null() {
-        tracing::warn!(
-            code,
-            "XeSS frame generation: its swap chain could not be made; presenting without it"
-        );
-        cleanup(fg, xell);
-        FAILED.store(true, Release);
-        return None;
+        checked("latency binding", (api.set_latency)(fg, xell))?;
+        checked(
+            "initialization",
+            (api.init_from_desc)(fg, hwnd, desc, null(), queue.as_raw(), factory.as_raw(), &params),
+        )?;
+        checked("proxy fetch", (api.swap_chain_ptr)(fg, &IDXGISwapChain4::IID, &mut chain))?;
     }
+    if chain.is_null() {
+        return Err("null proxy".into());
+    }
+    // SAFETY: SDK hands out an owned `IDXGISwapChain4` reference; drops before `generation` and `latency` on error.
+    let proxy = unsafe { IDXGISwapChain4::from_raw(chain) };
     let mut props = Properties::default();
     // SAFETY: live handle and output struct.
-    unsafe { (api.properties)(fg, &mut props) };
+    checked("properties", unsafe { (api.properties)(fg, &mut props) })?;
     let uncapped = std::env::var_os("LARP_XESS_FG_UNCAPPED")
         .or_else(|| std::env::var_os("JAXE_XESS_FG_UNCAPPED"))
         .is_some_and(|v| v == "1");
+    let req = asked();
+    let most = props.max_supported_interpolations;
     let interpolated = if uncapped {
-        asked() - 1
+        req.saturating_sub(1)
     } else {
-        (asked() - 1).min(props.max_supported_interpolations.max(1))
+        req.saturating_sub(1).min(most)
     };
-    // SAFETY: live handle.
-    let set = unsafe { (api.set_interpolated)(fg, interpolated) };
-    if set != SUCCESS {
+    if interpolated == 0 {
+        return Err("no supported interpolation count".into());
+    }
+    let max_mult = most.saturating_add(1);
+    let actual_mult = interpolated.saturating_add(1);
+    if !uncapped && req > max_mult {
         tracing::warn!(
-            code = set,
-            interpolated,
-            "XeSS frame generation: the multiplier was refused"
+            asked = req,
+            max_mult,
+            actual = actual_mult,
+            "XeSS frame generation: requested {req}x, but Intel libxess_fg caps non-Intel GPUs at {max_mult}x (3x/4x require Intel Arc); using {actual_mult}x"
         );
     }
+    // SAFETY: live handle.
+    checked("interpolation count", unsafe { (api.set_interpolated)(fg, interpolated) })?;
+    let swap_chain = proxy.cast().map_err(|e| format!("proxy cast: {e}"))?;
     tracing::info!(
         version = VERSION.get().map_or("?", String::as_str),
-        asked = asked(),
-        most = props.max_supported_interpolations + 1,
-        multiplier = interpolated + 1,
-        ui_mode = "auto",
+        asked = req,
+        most = max_mult,
+        multiplier = actual_mult,
+        ui_mode,
         "XeSS frame generation: its swap chain presents"
     );
-    // SAFETY: SDK hands out an owned IDXGISwapChain4 reference; commit state
-    // only after `.cast()` succeeds so a fallback plain swap chain never sees
-    // `CHAIN_PRESENTS == true` or leaks handles.
-    let chain = match unsafe { IDXGISwapChain4::from_raw(chain) }.cast() {
-        Ok(sc) => sc,
-        Err(e) => {
-            tracing::warn!(error = %e, "XeSS frame generation: swap chain did not cast to IDXGISwapChain3; presenting without it");
-            cleanup(fg, xell);
-            FAILED.store(true, Release);
-            return None;
-        }
-    };
-    *held() = Some(Running {
-        fg,
-        xell,
-        id: 0,
+    let start_id = NEXT_ID.load(Relaxed);
+    let running = Running {
+        fg: generation.transfer(),
+        xell: latency.transfer(),
+        cycle: MarkerCycle::new(start_id),
         flags,
+        ui_mode,
         enabled: false,
         tagged: false,
         slept: None,
         last_present: None,
-    });
-    SHOWN_EACH.store(0, Relaxed);
-    CHAIN_PRESENTS.store(true, Release);
-    Some(chain)
+    };
+    Ok((swap_chain, running, actual_mult))
 }
 
 fn flat(m: [[f32; 4]; 4]) -> [f32; 16] {
@@ -582,36 +946,52 @@ fn sanitize_motion_scale(scale: [f32; 2]) -> [f32; 2] {
     scale.map(|v| if v == 0.0 || !v.is_finite() { 1.0 } else { v })
 }
 
-/// XeLL's wait before frame `r.id`, once per id (`48-amer b6fe0ca`).
+fn claim_sleep(slept: &mut Option<u32>, id: u32) -> bool {
+    slept.replace(id) != Some(id)
+}
+
+/// XeLL's wait before frame `r.cycle.id`, once per id even on failure (`01-vodka 0e53bc9`).
 fn sleep(api: &Api, r: &mut Running) {
-    if r.slept != Some(r.id) {
+    let id = r.cycle.id;
+    if claim_sleep(&mut r.slept, id) {
         // SAFETY: live XeLL context.
-        unsafe { (api.xell_sleep)(r.xell, r.id) };
-        r.slept = Some(r.id);
+        let code = unsafe { (api.xell_sleep)(r.xell, id) };
+        if code != SUCCESS {
+            tracing::warn!(code, id, "XeLL sleep failed");
+        }
     }
 }
 
 #[must_use]
 pub(crate) fn tag(
     list: &ID3D12GraphicsCommandList,
-    _hudless: &ID3D12Resource,
-    _hudless_state: D3D12_RESOURCE_STATES,
-    _size: [u32; 2],
+    hudless: &ID3D12Resource,
+    hudless_state: D3D12_RESOURCE_STATES,
+    size: [u32; 2],
 ) -> Option<crate::dlssfg::CopyLease> {
     let mut running = held();
     let r = running.as_mut()?;
     let api = api()?;
-    let id = r.id;
-    sleep(api, r);
-    // SAFETY: live XeLL handle.
-    unsafe {
-        for marker in [
-            XELL_SIMULATION_START,
-            XELL_SIMULATION_END,
-            XELL_RENDERSUBMIT_START,
-        ] {
-            (api.xell_marker)(r.xell, id, marker);
+    let id = r.cycle.id;
+    let now = Instant::now();
+    let pipelined = SIM_HOOK_SEEN.load(Relaxed);
+    if !pipelined && r.cycle.submit == SubmitPhase::Idle {
+        sleep(api, r);
+        if let Some(sim_id) = r.cycle.simulation_start(now) {
+            r.mark_id(api, sim_id, XELL_SIMULATION_START, false);
+            if r.cycle.simulation_end(sim_id, now) {
+                r.mark_id(api, sim_id, XELL_SIMULATION_END, false);
+            }
         }
+        if let Some(sub_id) = r.cycle.render_submit_start(now)
+            && r.cycle.submit_marked
+        {
+            r.mark_id(api, sub_id, XELL_RENDERSUBMIT_START, true);
+        }
+    }
+    let active_ms = r.cycle.seal(now);
+    if pipelined {
+        sleep(api, r);
     }
     r.tagged = false;
     let Some(input) = crate::dlssfg::take_for_xefg() else {
@@ -664,8 +1044,13 @@ pub(crate) fn tag(
     let (view, projection) = input
         .camera
         .map_or((IDENTITY, IDENTITY), |(v, p)| (flat(v), flat(p)));
-    let now = Instant::now();
-    let frame_ms = if r.enabled { elapsed_frame_ms(r.last_present, now) } else { 0.0 };
+    let frame_ms = if pipelined && active_ms > 0.0 {
+        active_ms
+    } else if r.enabled {
+        elapsed_frame_ms(r.last_present, now)
+    } else {
+        0.0
+    };
     let constants = FrameConstants {
         view,
         projection,
@@ -690,6 +1075,14 @@ pub(crate) fn tag(
                 raw,
                 id,
                 &tag_res(RES_MOTION_VECTOR, &input.vectors, input.vectors_size, rest),
+            );
+        }
+        if code == SUCCESS && r.ui_mode != UI_MODE_NONE {
+            code = (api.tag_resource)(
+                r.fg,
+                raw,
+                id,
+                &tag_res(RES_HUDLESS_COLOR, hudless, size, hudless_state),
             );
         }
         if code == SUCCESS {
@@ -760,15 +1153,19 @@ fn set_enabled(api: &Api, r: &mut Running, on: bool) {
 }
 
 pub(crate) fn before_present() {
-    let running = held();
-    let (Some(r), Some(api)) = (running.as_ref(), api()) else {
+    let mut running = held();
+    let (Some(r), Some(api)) = (running.as_mut(), api()) else {
         return;
     };
-    // SAFETY: live XeLL / XeFG handles.
-    unsafe {
-        (api.xell_marker)(r.xell, r.id, XELL_RENDERSUBMIT_END);
-        (api.set_present_id)(r.fg, r.id);
-        (api.xell_marker)(r.xell, r.id, XELL_PRESENT_START);
+    let id = r.cycle.id;
+    let submitted = r.cycle.before_present(Instant::now());
+    let marked = submitted
+        && r.cycle.submit_marked
+        && r.mark_id(api, id, XELL_RENDERSUBMIT_END, true);
+    // SAFETY: live XeFG handle needs its id even when XeLL markers were skipped.
+    unsafe { (api.set_present_id)(r.fg, id) };
+    if marked {
+        r.mark_id(api, id, XELL_PRESENT_START, true);
     }
 }
 
@@ -778,12 +1175,14 @@ pub(crate) fn after_present() {
         return;
     };
     let mut status = PresentStatus::default();
-    // SAFETY: live XeLL / XeFG handles and output struct.
-    unsafe {
-        (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END);
-        (api.last_status)(r.fg, &mut status);
+    if r.cycle.submit == SubmitPhase::Presenting && r.cycle.submit_marked {
+        let id = r.cycle.id;
+        r.mark_id(api, id, XELL_PRESENT_END, true);
     }
-    r.id = r.id.wrapping_add(1);
+    // SAFETY: live XeFG handle and output struct.
+    unsafe { (api.last_status)(r.fg, &mut status) };
+    r.cycle.advance();
+    NEXT_ID.store(r.cycle.next_unused_id(), Relaxed);
     // Start the next frame's latency pacing here on the presenting thread (`48-amer b6fe0ca`).
     sleep(api, r);
     COUNTS[PRESENTS].fetch_add(1, Relaxed);
@@ -853,5 +1252,76 @@ mod tests {
         assert!((elapsed_frame_ms(Some(t0), t1) - 16.667).abs() < 0.01);
         assert_eq!(sanitize_motion_scale([0.0, f32::NAN]), [1.0, 1.0]);
         assert_eq!(sanitize_motion_scale([-1920.0, 1080.0]), [-1920.0, 1080.0]);
+        assert_eq!(parse_ui_mode(None), UI_MODE_BACKBUFFER_HUDLESS);
+        assert_eq!(parse_ui_mode(Some("hudless")), UI_MODE_BACKBUFFER_HUDLESS);
+        assert_eq!(parse_ui_mode(Some("none")), UI_MODE_NONE);
+        assert_eq!(parse_ui_mode(Some("1")), UI_MODE_NONE);
+        assert_eq!(parse_ui_mode(Some("auto")), UI_MODE_AUTO);
+        assert_eq!(parse_ui_mode(Some("0")), UI_MODE_AUTO);
+    }
+
+    #[test]
+    fn startup_is_terminal_sleep_once_and_owned_drops_reverse() {
+        for state in [Startup::Pending, Startup::Active, Startup::PlainFallback] {
+            assert_eq!(phase(false, state as u8), Startup::Disabled);
+            assert_eq!(phase(true, state as u8), state);
+        }
+        let mut slept = None;
+        for id in [0, 1, u32::MAX, 0] {
+            assert!(claim_sleep(&mut slept, id));
+            assert!(!claim_sleep(&mut slept, id));
+        }
+        static ORDER: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        unsafe extern "C" fn destroy(h: Handle) -> i32 {
+            ORDER.lock().unwrap().push(h as usize);
+            SUCCESS
+        }
+        ORDER.lock().unwrap().clear();
+        let state = AtomicU8::new(Startup::Pending as u8);
+        let cap = AtomicU32::new(0);
+        let shown = AtomicU32::new(0);
+        let mut slot = None;
+        let failed: Option<u32> = activate(4, &state, &cap, &shown, &mut slot, || {
+            let _a = Owned(1usize as Handle, destroy);
+            let _b = Owned(2usize as Handle, destroy);
+            Err("boom".into())
+        });
+        assert_eq!(failed, None);
+        assert_eq!(phase(true, state.load(Acquire)), Startup::PlainFallback);
+        assert_eq!(*ORDER.lock().unwrap(), [2, 1]);
+        assert_eq!(activate(4, &state, &cap, &shown, &mut slot, || -> Result<(u32, (), u32), String> { panic!() }), None);
+    }
+
+    #[test]
+    fn marker_cycle_decouples_pipelined_sim_and_expires_stale_in_flight() {
+        let mut c = MarkerCycle::new(10);
+        let t0 = Instant::now();
+        assert_eq!(c.simulation_start(t0), Some(10));
+        assert_eq!(c.simulation_start(t0 + Duration::from_millis(1)), None);
+        assert_eq!(c.render_submit_start(t0 + Duration::from_millis(2)), Some(10));
+        assert!(c.submit_marked);
+        assert_eq!(c.seal(t0 + Duration::from_millis(4)), 2.0);
+        assert!(c.before_present(t0 + Duration::from_millis(4)));
+        c.advance();
+        assert_eq!(c.id, 11);
+        assert!(!c.submit_marked);
+        // Missed simulation_end(10) expires once min_id advances past 10.
+        assert_eq!(c.simulation_start(t0 + Duration::from_millis(5)), Some(11));
+        assert!(!c.simulation_end(10, t0 + Duration::from_millis(6)));
+        assert!(c.simulation_end(11, t0 + Duration::from_millis(7)));
+
+        // Non-ticked frame keeps submit_marked == false while still tracking submit time.
+        let mut loading = MarkerCycle::new(50);
+        assert_eq!(loading.render_submit_start(t0 + Duration::from_millis(10)), Some(50));
+        assert!(!loading.submit_marked);
+        assert_eq!(loading.seal(t0 + Duration::from_millis(13)), 3.0);
+
+        // Resize past u32::MAX wraparound invalidates stale simulation id.
+        let mut wrap = MarkerCycle::new(u32::MAX - 1);
+        assert_eq!(wrap.render_submit_start(t0), Some(u32::MAX - 1));
+        assert_eq!(wrap.simulation_start(t0), Some(u32::MAX));
+        wrap.reset_for_resize();
+        assert_eq!(wrap.id, 0);
+        assert!(!wrap.simulation_end(u32::MAX, t0));
     }
 }
