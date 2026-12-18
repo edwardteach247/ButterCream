@@ -157,6 +157,32 @@ pub(super) fn narrow_generic_read(
     Some(t.access[1] & !ACCESS_COPY_SOURCE)
 }
 
+/// Drops same-layout, non-discard, pure read-to-read transitions (unless flagged in `no_elide`).
+/// Used by `barriers::title_groups` when `graph::narrow_textures_masked` already performed
+/// RT/DSV `SyncBefore` narrowing and `Read::has_tex_ro_noop` flagged at least one candidate.
+pub(super) fn drop_readonly_noops(textures: &mut Vec<Texture>, no_elide: &[bool]) -> u32 {
+    let mut dropped = 0u32;
+    let mut idx = 0usize;
+    textures.retain(|t| {
+        let protected = no_elide.get(idx).copied().unwrap_or(false);
+        idx += 1;
+        if !protected
+            && t.layout[0] == t.layout[1]
+            && t.layout[0] != LAYOUT_UNDEFINED
+            && t.flags == 0
+            && t.access[0] != ACCESS_COMMON
+            && t.access[1] != ACCESS_COMMON
+            && ((t.access[0] | t.access[1]) & !READ_ONLY) == 0
+        {
+            dropped += 1;
+            false
+        } else {
+            true
+        }
+    });
+    dropped
+}
+
 /// Refines a title call's texture barriers in-place:
 /// - Drops same-layout, non-discard, pure read-to-read transitions (unless flagged in `no_elide`).
 /// - Narrows `SyncBefore` on transitions leaving `RENDER_TARGET` or `DEPTH_STENCIL_WRITE`
@@ -284,5 +310,20 @@ mod tests {
         assert_eq!(list[0].sync[0], SYNC_RENDER_TARGET);
         assert_eq!(list[1].sync[0], SYNC_DEPTH_STENCIL);
         assert_eq!(list[2].sync, [SYNC_ALL_SHADING; 2]);
+
+        // `drop_readonly_noops` drops only unprotected read-to-read no-ops without rewriting RT/DSV.
+        let mut ro_list = vec![
+            tex([SYNC_ALL_SHADING; 2], [ACCESS_SHADER_RESOURCE; 2], [LAYOUT_GENERIC_READ; 2]),
+            tex([SYNC_ALL_SHADING; 2], [ACCESS_SHADER_RESOURCE; 2], [LAYOUT_GENERIC_READ; 2]),
+            tex(
+                [SYNC_ALL_SHADING; 2],
+                [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_RENDER_TARGET, LAYOUT_GENERIC_READ],
+            ),
+        ];
+        assert_eq!(drop_readonly_noops(&mut ro_list, &[false, true, false]), 1);
+        assert_eq!(ro_list.len(), 2);
+        assert_eq!(ro_list[0].layout, [LAYOUT_GENERIC_READ; 2]);
+        assert_eq!(ro_list[1].sync[0], SYNC_ALL_SHADING);
     }
 }
