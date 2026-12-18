@@ -3,17 +3,19 @@
     2-Stage Fat-LTO + LLVM Profile-Guided Optimization (PGO) build pipeline for ButterCreme-FullNative.
 .DESCRIPTION
     Stage 1 compiles an instrumented release binary (`lto="thin"`, `codegen-units=16`, `--cfg larp_pgo_gen`)
-    so cross-crate inlining and CFG hashes stay closely aligned with Stage 2 Fat-LTO while keeping Stage 1
+    so cross-crate inlining and CFG hashes stay closely aligned with Stage 2 while keeping Stage 1
     parallel and fast, and `bench_ipc` explicitly flushes `__llvm_profile_write_file()` before
     `std::process::exit(0)` on Windows. Training runs execute `tour-explosion maxfps144`, `tour-explosion 1440p`,
     and `tour-explosion infgpu` (CPU-bound hot paths + full multi-biome city tour + Z-ROX vehicle-spawn &
     explosion chaos) against an isolated `LARP_CACHE_DIR`. `llvm-profdata merge` combines all `.profraw` files
-    into `merged.profdata`. Stage 2 compiles the final Fat-LTO (`lto="fat"`, `codegen-units=1`) + PGO +
-    `x86-64-v3` release binary.
+    into `merged.profdata`. Stage 2 compiles the final PGO + `x86-64-v3` release binary (default `lto="fat"`,
+    `codegen-units=1`; opt-in `-Stage2Lto thin`, `-Stage2Cgu <n>`, and `-HotCallsiteThreshold <n>` for LTO/inliner A/B).
 .EXAMPLE
     .\scripts\build-pgo.ps1
 .EXAMPLE
     .\scripts\build-pgo.ps1 -SkipTrain
+.EXAMPLE
+    .\scripts\build-pgo.ps1 -SkipTrain -Stage2Lto thin -Stage2Cgu 1 -HotCallsiteThreshold 750
 #>
 [CmdletBinding()]
 param(
@@ -21,6 +23,12 @@ param(
     [string]$TrainOutRoot = '<WORKSPACE>\runs\buttercreme-fullnative\pgo-train-runs',
     [string]$CacheDir = $(Join-Path $env:LOCALAPPDATA 'larp\cache'),
     [string]$WarmMode = 'used_only',
+    [ValidateSet('fat', 'thin')]
+    [string]$Stage2Lto = 'fat',
+    [ValidateRange(1, 256)]
+    [int]$Stage2Cgu = 1,
+    [ValidateRange(0, 100000)]
+    [int]$HotCallsiteThreshold = 0,
     [switch]$SkipTrain,
     [switch]$AlsoBuildDiag,
     [switch]$AlsoBuildDiagAndTracy
@@ -129,9 +137,25 @@ try {
         throw "-SkipTrain requested, but '$merged' does not exist."
     }
 
-    Write-Host "[build-pgo] Stage 2: building final Fat-LTO + LLVM PGO release binary using $merged..."
-    $env:CARGO_ENCODED_RUSTFLAGS = ((@('-C', "profile-use=$merged", '-C', 'target-cpu=x86-64-v3', '-C', 'target-feature=+crt-static') + $remapFlags) -join $sep)
-    & cargo build --release -p larp
+    $stage2Rustflags = @('-C', "profile-use=$merged", '-C', 'target-cpu=x86-64-v3', '-C', 'target-feature=+crt-static')
+    if ($HotCallsiteThreshold -gt 0) {
+        $stage2Rustflags += @('-C', "llvm-args=-hot-callsite-threshold=$HotCallsiteThreshold")
+    }
+    $stage2Rustflags += $remapFlags
+
+    $stage2CargoArgs = @('build', '--release')
+    if ($Stage2Lto -eq 'thin') {
+        $stage2CargoArgs += @('--config', 'profile.release.lto="thin"')
+    }
+    if ($Stage2Cgu -ne 1) {
+        $stage2CargoArgs += @('--config', "profile.release.codegen-units=$Stage2Cgu")
+    }
+    $stage2CargoArgs += @('-p', 'larp')
+
+    $threshNote = if ($HotCallsiteThreshold -gt 0) { ", hot-callsite-threshold=$HotCallsiteThreshold" } else { '' }
+    Write-Host "[build-pgo] Stage 2: building final PGO release binary (lto=$Stage2Lto, cgu=$Stage2Cgu$threshNote) using $merged..."
+    $env:CARGO_ENCODED_RUSTFLAGS = ($stage2Rustflags -join $sep)
+    & cargo @stage2CargoArgs
     if ($LASTEXITCODE -ne 0) { throw "Stage 2 PGO release build failed (exit $LASTEXITCODE)." }
 
     if ($AlsoBuildDiag -or $AlsoBuildDiagAndTracy) {

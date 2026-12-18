@@ -1038,10 +1038,10 @@ unsafe fn prefetch_t0_ptr(p: *const u8) {
 /// multiple L1I/iTLB pages, with rare dirty-slot callbacks outlined behind
 /// `extern "C"` boundaries so the 3 descriptor-copy loops stay compact with
 /// zero SEH frames, zero stack scratch arrays, and a single `vzeroupper` at
-/// epilogue. Uses a compact register-carried 1-ahead pipeline (1.0x load per
-/// entry/flag/view/desc_ptr instead of 3-4x redundant lookahead reloads) with
-/// `prefetcht0(next_desc)` overlapped across `copy_desc32` so all 3 loops stay
-/// compact in Zen 4's OpCache while still hiding descriptor L2/L3 latency.
+/// epilogue. Uses 3-stage `prefetcht0` across `views/flags -> view -> desc_ptr`
+/// (guarded by `flag == 0 && !view.is_null()`) plus upfront UAV/CBV priming
+/// and explicit 256-bit copies to overlap L1D/L2/L3 misses across the 36 KiB
+/// `ctx` view/flag tables and random heap descriptors with `copy_desc32`.
 #[inline(never)]
 unsafe fn fill_gfx_table_native(
     base: usize,
@@ -1062,14 +1062,15 @@ unsafe fn fill_gfx_table_native(
         // Prime the first UAV/CBV table entries while the preceding SRV loop runs.
         #[cfg(target_arch = "x86_64")]
         if n_srv != 0 {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
             if n_cbv != 0 {
                 let s0 = (*cbv_entries & 0x7FF) as usize;
-                prefetch_t0_ptr((ring_ctx.sub(0xB6C0) as *const u16).add(s0).cast());
-                prefetch_t0_ptr((ring_ctx.sub(0xD240) as *const *const u8).add(s0).cast());
+                _mm_prefetch((ring_ctx.sub(0xB6C0) as *const u16).add(s0).cast(), _MM_HINT_T0);
+                _mm_prefetch((ring_ctx.sub(0xD240) as *const *const u8).add(s0).cast(), _MM_HINT_T0);
             }
             if n_uav != 0 {
                 let s0 = (*uav_entries & 0x7FF) as usize;
-                prefetch_t0_ptr((ring_ctx.sub(0xEDC0) as *const *const u8).add(s0).cast());
+                _mm_prefetch((ring_ctx.sub(0xEDC0) as *const *const u8).add(s0).cast(), _MM_HINT_T0);
             }
         }
 
@@ -1078,65 +1079,52 @@ unsafe fn fill_gfx_table_native(
             let srv_flags = ring_ctx.sub(0xC580) as *mut u16;
             let srv_views = ring_ctx.sub(0x12740) as *mut *const u8;
             let null_srvs = (base + GFX_NULL_SRV_DESCS_RVA) as *const *const u8;
-            let mut e = *srv_entries;
-            let mut slot = (e & 0x7FF) as usize;
-            let mut flag_val = *srv_flags.add(slot);
-            let mut desc_ptr = if flag_val == 0 {
-                let view = *srv_views.add(slot);
-                if !view.is_null() {
+            for i in 0..n_srv {
+                #[cfg(target_arch = "x86_64")]
+                if i + 1 < n_srv {
+                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                    if i + 2 < n_srv {
+                        if i + 3 < n_srv {
+                            let s3 = (*srv_entries.add(i + 3) & 0x7FF) as usize;
+                            _mm_prefetch(srv_flags.add(s3).cast(), _MM_HINT_T0);
+                            _mm_prefetch(srv_views.add(s3).cast(), _MM_HINT_T0);
+                        }
+                        let s2 = (*srv_entries.add(i + 2) & 0x7FF) as usize;
+                        if *srv_flags.add(s2) == 0 {
+                            let v2 = *srv_views.add(s2);
+                            if !v2.is_null() {
+                                _mm_prefetch(v2.add(0x18).cast(), _MM_HINT_T0);
+                            }
+                        }
+                    }
+                    let s1 = (*srv_entries.add(i + 1) & 0x7FF) as usize;
+                    if *srv_flags.add(s1) == 0 {
+                        let v1 = *srv_views.add(s1);
+                        if !v1.is_null() {
+                            let d1 = *(v1.add(0x18) as *const *const u8);
+                            _mm_prefetch(d1.cast(), _MM_HINT_T0);
+                        }
+                    }
+                }
+                let e = *srv_entries.add(i);
+                let slot = (e & 0x7FF) as usize;
+                let flag_ptr = srv_flags.add(slot);
+                let view_ptr = srv_views.add(slot);
+                let flag_val = *flag_ptr;
+                let view = if flag_val != 0 {
+                    *flag_ptr = 0;
+                    resolve_dirty_gfx_srv_cold(base, ctx, slot, view_ptr, flag_val)
+                } else {
+                    *view_ptr
+                };
+                let desc_ptr = if !view.is_null() {
                     *(view.add(0x18) as *const *const u8)
                 } else {
                     let kind = if (e as i16) < 0 { 4 } else { ((e >> 12) & 3) as usize };
                     *null_srvs.add(kind)
-                }
-            } else {
-                std::ptr::null()
-            };
-            let mut i = 0usize;
-            loop {
-                if flag_val != 0 {
-                    let flag_ptr = srv_flags.add(slot);
-                    *flag_ptr = 0;
-                    let view = resolve_dirty_gfx_srv_cold(base, ctx, slot, srv_views.add(slot), flag_val);
-                    desc_ptr = if !view.is_null() {
-                        *(view.add(0x18) as *const *const u8)
-                    } else {
-                        let kind = if (e as i16) < 0 { 4 } else { ((e >> 12) & 3) as usize };
-                        *null_srvs.add(kind)
-                    };
-                }
-                let next_i = i + 1;
-                let (ne, nslot, nflag, ndesc) = if next_i < n_srv {
-                    let ne = *srv_entries.add(next_i);
-                    let nslot = (ne & 0x7FF) as usize;
-                    let nflag = *srv_flags.add(nslot);
-                    let ndesc = if nflag == 0 {
-                        let nv = *srv_views.add(nslot);
-                        if !nv.is_null() {
-                            let nd = *(nv.add(0x18) as *const *const u8);
-                            prefetch_t0_ptr(nd);
-                            nd
-                        } else {
-                            let kind = if (ne as i16) < 0 { 4 } else { ((ne >> 12) & 3) as usize };
-                            *null_srvs.add(kind)
-                        }
-                    } else {
-                        std::ptr::null()
-                    };
-                    (ne, nslot, nflag, ndesc)
-                } else {
-                    (0, 0, 0, std::ptr::null())
                 };
                 let dst_off = ((e >> 11) & 0x7FE0) as usize;
                 copy_desc32(desc_ptr, dst.add(dst_off));
-                i = next_i;
-                if i == n_srv {
-                    break;
-                }
-                e = ne;
-                slot = nslot;
-                flag_val = nflag;
-                desc_ptr = ndesc;
             }
         }
 
@@ -1144,42 +1132,39 @@ unsafe fn fill_gfx_table_native(
         if n_uav != 0 {
             let uav_views = ring_ctx.sub(0xEDC0) as *const *const u8;
             let null_uavs = (base + GFX_NULL_UAV_DESCS_RVA) as *const *const u8;
-            let mut e = *uav_entries;
-            let mut desc_ptr = {
-                let view = *uav_views.add((e & 0x7FF) as usize);
-                if !view.is_null() {
+            for i in 0..n_uav {
+                #[cfg(target_arch = "x86_64")]
+                if i + 1 < n_uav {
+                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                    if i + 2 < n_uav {
+                        if i + 3 < n_uav {
+                            let s3 = (*uav_entries.add(i + 3) & 0x7FF) as usize;
+                            _mm_prefetch(uav_views.add(s3).cast(), _MM_HINT_T0);
+                        }
+                        let s2 = (*uav_entries.add(i + 2) & 0x7FF) as usize;
+                        let v2 = *uav_views.add(s2);
+                        if !v2.is_null() {
+                            _mm_prefetch(v2.add(0x18).cast(), _MM_HINT_T0);
+                        }
+                    }
+                    let s1 = (*uav_entries.add(i + 1) & 0x7FF) as usize;
+                    let v1 = *uav_views.add(s1);
+                    if !v1.is_null() {
+                        let d1 = *(v1.add(0x18) as *const *const u8);
+                        _mm_prefetch(d1.cast(), _MM_HINT_T0);
+                    }
+                }
+                let e = *uav_entries.add(i);
+                let slot = (e & 0x7FF) as usize;
+                let view = *uav_views.add(slot);
+                let desc_ptr = if !view.is_null() {
                     *(view.add(0x18) as *const *const u8)
                 } else {
                     let kind = if (e as i16) < 0 { 4 } else { ((e >> 12) & 3) as usize };
                     *null_uavs.add(kind)
-                }
-            };
-            let mut i = 0usize;
-            loop {
-                let next_i = i + 1;
-                let (ne, ndesc) = if next_i < n_uav {
-                    let ne = *uav_entries.add(next_i);
-                    let nv = *uav_views.add((ne & 0x7FF) as usize);
-                    let nd = if !nv.is_null() {
-                        let nd = *(nv.add(0x18) as *const *const u8);
-                        prefetch_t0_ptr(nd);
-                        nd
-                    } else {
-                        let kind = if (ne as i16) < 0 { 4 } else { ((ne >> 12) & 3) as usize };
-                        *null_uavs.add(kind)
-                    };
-                    (ne, nd)
-                } else {
-                    (0, std::ptr::null())
                 };
                 let dst_off = ((e >> 11) & 0x7FE0) as usize;
                 copy_desc32(desc_ptr, dst.add(dst_off));
-                i = next_i;
-                if i == n_uav {
-                    break;
-                }
-                e = ne;
-                desc_ptr = ndesc;
             }
         }
 
@@ -1188,62 +1173,51 @@ unsafe fn fill_gfx_table_native(
             let cbv_flags = ring_ctx.sub(0xB6C0) as *mut u16;
             let cbv_views = ring_ctx.sub(0xD240) as *mut *const u8;
             let null_cbv_desc = *((base + GFX_NULL_CBV_DESC_RVA) as *const *const u8);
-            let mut e = *cbv_entries;
-            let mut slot = (e & 0x7FF) as usize;
-            let mut flag_val = *cbv_flags.add(slot);
-            let mut desc_ptr = if flag_val == 0 {
-                let view = *cbv_views.add(slot);
-                if !view.is_null() {
+            for k in 0..n_cbv {
+                #[cfg(target_arch = "x86_64")]
+                if k + 1 < n_cbv {
+                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                    if k + 2 < n_cbv {
+                        if k + 3 < n_cbv {
+                            let s3 = (*cbv_entries.add(k + 3) & 0x7FF) as usize;
+                            _mm_prefetch(cbv_flags.add(s3).cast(), _MM_HINT_T0);
+                            _mm_prefetch(cbv_views.add(s3).cast(), _MM_HINT_T0);
+                        }
+                        let s2 = (*cbv_entries.add(k + 2) & 0x7FF) as usize;
+                        if *cbv_flags.add(s2) == 0 {
+                            let v2 = *cbv_views.add(s2);
+                            if !v2.is_null() {
+                                _mm_prefetch(v2.add(0x38).cast(), _MM_HINT_T0);
+                            }
+                        }
+                    }
+                    let s1 = (*cbv_entries.add(k + 1) & 0x7FF) as usize;
+                    if *cbv_flags.add(s1) == 0 {
+                        let v1 = *cbv_views.add(s1);
+                        if !v1.is_null() {
+                            let d1 = *(v1.add(0x38) as *const *const u8);
+                            _mm_prefetch(d1.cast(), _MM_HINT_T0);
+                        }
+                    }
+                }
+                let e = *cbv_entries.add(k);
+                let slot = (e & 0x7FF) as usize;
+                let flag_ptr = cbv_flags.add(slot);
+                let view_ptr = cbv_views.add(slot);
+                let flag_val = *flag_ptr;
+                let view = if flag_val != 0 {
+                    *flag_ptr = 0;
+                    resolve_dirty_gfx_cbv_cold(base, ctx, slot, view_ptr, flag_val)
+                } else {
+                    *view_ptr
+                };
+                let desc_ptr = if !view.is_null() {
                     *(view.add(0x38) as *const *const u8)
                 } else {
                     null_cbv_desc
-                }
-            } else {
-                std::ptr::null()
-            };
-            let mut k = 0usize;
-            loop {
-                if flag_val != 0 {
-                    let flag_ptr = cbv_flags.add(slot);
-                    *flag_ptr = 0;
-                    let view = resolve_dirty_gfx_cbv_cold(base, ctx, slot, cbv_views.add(slot), flag_val);
-                    desc_ptr = if !view.is_null() {
-                        *(view.add(0x38) as *const *const u8)
-                    } else {
-                        null_cbv_desc
-                    };
-                }
-                let next_k = k + 1;
-                let (ne, nslot, nflag, ndesc) = if next_k < n_cbv {
-                    let ne = *cbv_entries.add(next_k);
-                    let nslot = (ne & 0x7FF) as usize;
-                    let nflag = *cbv_flags.add(nslot);
-                    let ndesc = if nflag == 0 {
-                        let nv = *cbv_views.add(nslot);
-                        if !nv.is_null() {
-                            let nd = *(nv.add(0x38) as *const *const u8);
-                            prefetch_t0_ptr(nd);
-                            nd
-                        } else {
-                            null_cbv_desc
-                        }
-                    } else {
-                        std::ptr::null()
-                    };
-                    (ne, nslot, nflag, ndesc)
-                } else {
-                    (0, 0, 0, std::ptr::null())
                 };
                 let dst_off = ((e >> 11) & 0x7FE0) as usize;
                 copy_desc32(desc_ptr, dst.add(dst_off));
-                k = next_k;
-                if k == n_cbv {
-                    break;
-                }
-                e = ne;
-                slot = nslot;
-                flag_val = nflag;
-                desc_ptr = ndesc;
             }
         }
     }
