@@ -3785,3 +3785,118 @@ mod live_quads_host_tests {
         assert!(NoLiveQuads::ByHost.said(INTEL, true).contains("an Intel card under Wine"));
     }
 }
+
+#[cfg(test)]
+mod cache_key_completeness_tests {
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+
+    fn collect_rs_files(base: &Path, dir: &Path, out: &mut BTreeSet<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect_rs_files(base, &path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.insert(
+                    path.strip_prefix(base)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
+            }
+        }
+    }
+
+    fn core_source_paths(crate_root: &Path) -> BTreeSet<String> {
+        let lib = std::fs::read_to_string(crate_root.join("src/lib.rs")).unwrap();
+        let start = lib.find("pub fn sources()").unwrap();
+        let body = &lib[start..];
+        let end = body.find("\n}").unwrap();
+        body[..end]
+            .split("include_str!(\"")
+            .skip(1)
+            .map(|rest| rest[..rest.find('"').unwrap()].to_owned())
+            .collect()
+    }
+
+    /// Verifies that every `.rs` source file under `crates/larp-shader/src/` that
+    /// participates in shader translation is covered by the cache fingerprint/hash list
+    /// (`crate::sources()` -> `crate::SOURCES`, `crate::SCOPED_DIGESTS`, `emit::amd::source()`,
+    /// or per-program hash tables under `emit/by_hash/` and `emit/sites/`), so future
+    /// translator edits can never silently produce stale shader caches (`04-jaxe 0401b6b`,
+    /// `W12E-3a`).
+    #[test]
+    fn every_translator_file_is_keyed() {
+        /// Modules compiled strictly under `#[cfg(test)]` (zero production translation code).
+        const TEST_ONLY: &[&str] = &[
+            "emit/buffer_tests.rs",
+            "emit/widen_tests.rs",
+            "ir/tests.rs",
+        ];
+        /// AMD-only policy file hashed into the cache key exclusively on AMD hosts via
+        /// `emit::amd::source()`.
+        const AMD_ONLY: &str = "emit/amd.rs";
+
+        let crate_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let src_dir = crate_root.join("src");
+        let mut on_disk = BTreeSet::new();
+        collect_rs_files(&src_dir, &src_dir, &mut on_disk);
+
+        let core = core_source_paths(&crate_root);
+        let scoped: BTreeSet<String> = crate::SCOPED_DIGESTS
+            .iter()
+            .map(|(path, _)| (*path).to_owned())
+            .collect();
+
+        assert_eq!(
+            core.len(),
+            crate::sources().len(),
+            "lib.rs::sources() duplicate or unparsed entry"
+        );
+        assert_eq!(
+            crate::SOURCE_FILES.parse::<usize>().unwrap(),
+            core.len(),
+            "LARP_SHADER_SOURCE_FILES must match lib.rs::sources()"
+        );
+        assert!(
+            !crate::emit::amd::source().is_empty(),
+            "emit::amd::source() must expose emit/amd.rs for AMD cache keys"
+        );
+
+        let overlap: Vec<&String> = core.intersection(&scoped).collect();
+        assert!(
+            overlap.is_empty(),
+            "files listed in both sources() and SCOPED_DIGESTS: {overlap:?}"
+        );
+        assert!(
+            !core.contains(AMD_ONLY) && !scoped.contains(AMD_ONLY),
+            "{AMD_ONLY} must stay isolated to emit::amd::source() (zero NVIDIA/Intel rebuilds)"
+        );
+
+        let stale_core: Vec<&String> = core.difference(&on_disk).collect();
+        assert!(stale_core.is_empty(), "sources() names missing files: {stale_core:?}");
+        let stale_scoped: Vec<&String> = scoped.difference(&on_disk).collect();
+        assert!(
+            stale_scoped.is_empty(),
+            "SCOPED_DIGESTS names missing files: {stale_scoped:?}"
+        );
+
+        let is_hash_table =
+            |f: &str| f.starts_with("emit/by_hash/") || f.starts_with("emit/sites/");
+        let missing: Vec<&String> = on_disk
+            .iter()
+            .filter(|f| {
+                let s = f.as_str();
+                !core.contains(s)
+                    && !scoped.contains(s)
+                    && s != AMD_ONLY
+                    && !is_hash_table(s)
+                    && !TEST_ONLY.contains(&s)
+            })
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "translator source files missing from cache key (add to lib.rs::sources() or build.rs::SCOPED_SOURCES): {missing:?}"
+        );
+    }
+}
