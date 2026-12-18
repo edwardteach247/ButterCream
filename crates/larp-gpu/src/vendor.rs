@@ -15,9 +15,11 @@
 //! NVIDIA card as AMD's: there [`nvidia_only`] lets everything be tried, as
 //! before.
 
+use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
+use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
@@ -26,11 +28,14 @@ pub const NVIDIA: u32 = 0x10DE;
 pub const AMD: u32 = 0x1002;
 pub const INTEL: u32 = 0x8086;
 
-/// The host card's PCI vendor id; 0 until the device is made or where it
+/// The host card's physical PCI vendor id; 0 until the device is made or where it
 /// cannot be asked.
 static VENDOR: AtomicU32 = AtomicU32::new(0);
-/// The host card's PCI device id; 0 until the device is made.
+/// The host card's physical PCI device id; 0 until the device is made.
 static DEVICE: AtomicU32 = AtomicU32::new(0);
+/// The DXGI-reported vendor id from `IDXGIAdapter1::GetDesc1()` (retained for UI/DLSS/Reflex
+/// when a proxy `dxgi.dll` / OptiScaler spoofs the DXGI identity over real AMD/Intel silicon).
+static REPORTED_VENDOR: AtomicU32 = AtomicU32::new(0);
 /// The host card's dedicated video memory in MiB; 0 until the device is made.
 static OWN_MB: AtomicU32 = AtomicU32::new(0);
 /// The line [`at_device`] wrote.
@@ -53,9 +58,15 @@ pub fn vendor() -> u32 {
     VENDOR.load(Relaxed)
 }
 
-/// The host card's PCI device id (0: not known).
+/// The host card's physical PCI device id (0: not known).
 pub fn device() -> u32 {
     DEVICE.load(Relaxed)
+}
+
+/// The DXGI-reported PCI vendor id (falls back to [`vendor`] when unset).
+pub fn reported_vendor() -> u32 {
+    let v = REPORTED_VENDOR.load(Relaxed);
+    if v != 0 { v } else { vendor() }
 }
 
 /// The host card's dedicated video memory in MiB (0: not known).
@@ -245,10 +256,11 @@ pub(crate) fn is_intel_native() -> bool {
     vendor() == INTEL && !crate::host::on_wine()
 }
 
-/// Ok where NVIDIA's features may be tried: an NVIDIA card, a card not
-/// known, or any card under Wine (module comment); else why not.
+/// Ok where NVIDIA's features may be tried: an NVIDIA card (or DXGI-reported
+/// NVIDIA proxy such as OptiScaler), a card not known, or any card under Wine
+/// (module comment); else why not.
 pub(crate) fn nvidia_only() -> Result<(), String> {
-    nvidia_only_for(vendor(), crate::host::on_wine())
+    nvidia_only_for(reported_vendor(), crate::host::on_wine())
 }
 
 fn nvidia_only_for(vendor: u32, wine: bool) -> Result<(), String> {
@@ -313,14 +325,140 @@ fn plan(vendor: u32, native_wave64: bool) -> String {
     said.join("; ")
 }
 
+const KMTQAITYPE_PHYSICALADAPTERDEVICEIDS: i32 = 31;
+
+#[repr(C)]
+struct D3dkmtOpenAdapterFromLuid {
+    adapter_luid: LUID,
+    h_adapter: u32,
+}
+
+#[repr(C)]
+struct D3dkmtQueryAdapterInfo {
+    h_adapter: u32,
+    r#type: i32,
+    private_driver_data: *mut c_void,
+    private_driver_data_size: u32,
+}
+
+#[repr(C)]
+struct D3dkmtCloseAdapter {
+    h_adapter: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct D3dkmtDeviceIds {
+    vendor_id: u32,
+    device_id: u32,
+    sub_vendor_id: u32,
+    sub_system_id: u32,
+    revision_id: u32,
+    bus_type: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct D3dkmtQueryDeviceIds {
+    physical_adapter_index: u32,
+    device_ids: D3dkmtDeviceIds,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<D3dkmtDeviceIds>() == 24);
+    assert!(std::mem::size_of::<D3dkmtQueryDeviceIds>() == 28);
+};
+
+type OpenAdapterFromLuidFn = unsafe extern "system" fn(*mut D3dkmtOpenAdapterFromLuid) -> i32;
+type QueryAdapterInfoFn = unsafe extern "system" fn(*mut D3dkmtQueryAdapterInfo) -> i32;
+type CloseAdapterFn = unsafe extern "system" fn(*const D3dkmtCloseAdapter) -> i32;
+
+struct D3dkmtFns {
+    open_from_luid: OpenAdapterFromLuidFn,
+    query_adapter_info: QueryAdapterInfoFn,
+    close_adapter: CloseAdapterFn,
+}
+
+fn d3dkmt_fns() -> Option<&'static D3dkmtFns> {
+    static FNS: OnceLock<Option<D3dkmtFns>> = OnceLock::new();
+    FNS.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        };
+        let dll: Vec<u16> = "gdi32.dll\0".encode_utf16().collect();
+        // SAFETY: NUL-terminated System32 DLL name; `gdi32.dll` stays loaded for process lifetime.
+        unsafe {
+            let module = LoadLibraryExW(dll.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if module.is_null() {
+                return None;
+            }
+            let open = GetProcAddress(module, c"D3DKMTOpenAdapterFromLuid".as_ptr().cast())?;
+            let query = GetProcAddress(module, c"D3DKMTQueryAdapterInfo".as_ptr().cast())?;
+            let close = GetProcAddress(module, c"D3DKMTCloseAdapter".as_ptr().cast())?;
+            Some(D3dkmtFns {
+                open_from_luid: std::mem::transmute::<_, OpenAdapterFromLuidFn>(open),
+                query_adapter_info: std::mem::transmute::<_, QueryAdapterInfoFn>(query),
+                close_adapter: std::mem::transmute::<_, CloseAdapterFn>(close),
+            })
+        }
+    })
+    .as_ref()
+}
+
+/// Queries the kernel WDDM driver directly for the physical adapter's real PCI
+/// `(VendorId, DeviceId)` by LUID (`47-clancy-larp fd336b3`, `ka1qux`,
+/// GPL-3.0-or-later), defeating proxy `dxgi.dll`/OptiScaler spoofing on native
+/// Windows. Returns `None` on Wine or error for safe fallback to `GetDesc1()`.
+fn query_physical_pci_ids(luid: LUID) -> Option<(u32, u32)> {
+    if crate::host::on_wine() {
+        return None;
+    }
+    let fns = d3dkmt_fns()?;
+    let mut open = D3dkmtOpenAdapterFromLuid {
+        adapter_luid: luid,
+        h_adapter: 0,
+    };
+    // SAFETY: valid `D3DKMT_OPENADAPTERFROMLUID` struct passed to `gdi32.dll`.
+    if unsafe { (fns.open_from_luid)(&mut open) } < 0 || open.h_adapter == 0 {
+        return None;
+    }
+    let mut ids = D3dkmtQueryDeviceIds::default();
+    let mut query = D3dkmtQueryAdapterInfo {
+        h_adapter: open.h_adapter,
+        r#type: KMTQAITYPE_PHYSICALADAPTERDEVICEIDS,
+        private_driver_data: (&raw mut ids).cast(),
+        private_driver_data_size: std::mem::size_of::<D3dkmtQueryDeviceIds>() as u32,
+    };
+    // SAFETY: valid opened adapter handle and 28-byte `D3DKMT_QUERY_DEVICE_IDS` buffer.
+    let status = unsafe { (fns.query_adapter_info)(&mut query) };
+    // SAFETY: closes the handle obtained from `D3DKMTOpenAdapterFromLuid`.
+    let _ = unsafe { (fns.close_adapter)(&D3dkmtCloseAdapter { h_adapter: open.h_adapter }) };
+    (status >= 0 && ids.device_ids.vendor_id != 0)
+        .then_some((ids.device_ids.vendor_id, ids.device_ids.device_id))
+}
+
+/// Resolves `(real_vendor, real_device, spoofed)` preferring WDDM kernel
+/// physical PCI IDs over DXGI's `GetDesc1()` when available and non-zero.
+fn resolve_pci_ids(
+    reported_vendor: u32,
+    reported_device: u32,
+    physical: Option<(u32, u32)>,
+) -> (u32, u32, bool) {
+    match physical {
+        Some((v, d)) if v != 0 => (v, d, v != reported_vendor || d != reported_device),
+        _ => (reported_vendor, reported_device, false),
+    }
+}
+
 /// The host device is made: finds its card's maker and features, tells the
 /// translator its wave size, and says it all in one line (the log, and
 /// [`line`] for the start's output).
 pub(crate) fn at_device(device: &ID3D12Device) {
-    // SAFETY: plain factory and adapter queries.
+    // SAFETY: plain adapter LUID, factory, and adapter queries.
+    let luid = unsafe { device.GetAdapterLuid() };
     let adapter = unsafe {
         CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
+            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(luid))
             .ok()
     };
     // SAFETY: as above.
@@ -333,8 +471,11 @@ pub(crate) fn at_device(device: &ID3D12Device) {
         .as_ref()
         .and_then(|a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok())
         .unwrap_or(0) as u64;
-    VENDOR.store(desc.VendorId, Relaxed);
-    DEVICE.store(desc.DeviceId, Relaxed);
+    let (real_vendor, real_device, spoofed) =
+        resolve_pci_ids(desc.VendorId, desc.DeviceId, query_physical_pci_ids(luid));
+    VENDOR.store(real_vendor, Relaxed);
+    DEVICE.store(real_device, Relaxed);
+    REPORTED_VENDOR.store(desc.VendorId, Relaxed);
     OWN_MB.store((desc.DedicatedVideoMemory >> 20).min(u32::MAX as usize) as u32, Relaxed);
     crate::pipeline::set_driver_version(umd);
 
@@ -343,10 +484,10 @@ pub(crate) fn at_device(device: &ID3D12Device) {
     let asked = std::env::var("LARP_HOST_MAX_WAVE").ok();
     let wave = effective_max_wave(caps.waves.0, caps.waves.1, asked.as_deref());
     larp_shader::emit::set_host_max_wave(wave);
-    larp_shader::emit::set_host_vendor(desc.VendorId);
-    larp_shader::emit::set_host_nvidia(desc.VendorId == NVIDIA);
-    larp_shader::emit::set_host_amd(desc.VendorId == AMD);
-    larp_shader::emit::amd::set_host_gpu(desc.VendorId, desc.DeviceId);
+    larp_shader::emit::set_host_vendor(real_vendor);
+    larp_shader::emit::set_host_nvidia(real_vendor == NVIDIA);
+    larp_shader::emit::set_host_amd(real_vendor == AMD);
+    larp_shader::emit::amd::set_host_gpu(real_vendor, real_device);
     larp_shader::emit::set_host_native_16bit(caps.native_16bit);
     larp_shader::emit::set_host_shader_model(caps.shader_model);
     larp_shader::emit::set_host_rt_tier(caps.rt_tier);
@@ -358,7 +499,7 @@ pub(crate) fn at_device(device: &ID3D12Device) {
         caps.shader_model >= 0x69 && caps.rt_tier >= 12 && caps.ser_actually_reorders,
     );
     let ps_keep_waterfall_default = crate::host::ps_keep_waterfall_default_for(
-        desc.VendorId == AMD,
+        real_vendor == AMD,
         larp_shader::emit::on_wine(),
         crate::host::barycentrics_supported(device) == Some(false),
     );
@@ -380,14 +521,30 @@ pub(crate) fn at_device(device: &ID3D12Device) {
     let card = String::from_utf16_lossy(&desc.Description)
         .trim_end_matches('\0')
         .to_owned();
+    if spoofed {
+        tracing::warn!(
+            real_vendor = format_args!("{real_vendor:#06x}"),
+            real_device = format_args!("{real_device:#06x}"),
+            real_name = name(real_vendor),
+            reported_vendor = format_args!("{:#06x}", desc.VendorId),
+            reported_device = format_args!("{:#06x}", desc.DeviceId),
+            reported_name = %card,
+            "host GPU: DXGI adapter spoofing detected (proxy dxgi.dll / OptiScaler); using physical WDDM PCI IDs for hardware workarounds while keeping reported identity for UI/DLSS"
+        );
+    }
+    let spoof_note = if spoofed {
+        format!("; DXGI reported {} {:#06x}/{:#06x}", name(desc.VendorId), desc.VendorId, desc.DeviceId)
+    } else {
+        String::new()
+    };
     let sm = caps.shader_model;
     let line = format!(
-        "{} {card} (vendor {:#06x}, device {:#06x}), driver {}; SM {}.{}, waves {}-{} lanes{}, mesh shaders {}, ray \
+        "{} {card} (vendor {:#06x}, device {:#06x}{spoof_note}), driver {}; SM {}.{}, waves {}-{} lanes{}, mesh shaders {}, ray \
          tracing tier {}.{}, render passes tier {}, work graphs tier {}.{}, int64 ops {}, GPU upload heaps (ReBAR) {}, {} MiB own memory; {}",
-        name(desc.VendorId),
-        desc.VendorId,
-        desc.DeviceId,
-        driver_text(desc.VendorId, umd),
+        name(real_vendor),
+        real_vendor,
+        real_device,
+        driver_text(real_vendor, umd),
         sm >> 4,
         sm & 0xf,
         caps.waves.0,
@@ -406,7 +563,7 @@ pub(crate) fn at_device(device: &ID3D12Device) {
         if caps.int64 { "yes" } else { "no" },
         if caps.upload_heaps { "yes" } else { "no" },
         desc.DedicatedVideoMemory >> 20,
-        plan(desc.VendorId, wave >= 64),
+        plan(real_vendor, wave >= 64),
     );
     let missing = caps.missing();
     let line = if missing.is_empty() {
@@ -500,5 +657,16 @@ mod tests {
         assert_eq!(intel_gen_of(INTEL, 0x56A0), IntelGen::Alchemist);
         assert_eq!(intel_gen_of(INTEL, 0xE20B), IntelGen::Battlemage);
         assert_eq!(intel_gen_of(NVIDIA, 0xE20B), IntelGen::Other);
+    }
+
+    #[test]
+    fn resolve_pci_ids_prefers_physical_wddm_ids_and_detects_spoofing() {
+        // Proxy dxgi.dll / OptiScaler spoofing AMD RX 9070 XT as NVIDIA RTX 5090.
+        assert_eq!(resolve_pci_ids(NVIDIA, 0x2B85, Some((AMD, 0x7550))), (AMD, 0x7550, true));
+        // Unspoofed native match.
+        assert_eq!(resolve_pci_ids(NVIDIA, 0x2B85, Some((NVIDIA, 0x2B85))), (NVIDIA, 0x2B85, false));
+        // Wine / query error / zero vendor safely falls back to DXGI GetDesc1().
+        assert_eq!(resolve_pci_ids(INTEL, 0xE20B, None), (INTEL, 0xE20B, false));
+        assert_eq!(resolve_pci_ids(AMD, 0x744C, Some((0, 0))), (AMD, 0x744C, false));
     }
 }
