@@ -770,6 +770,32 @@ mod player {
         name.contains("DualSense") || name.contains("Wireless Controller")
     }
 
+    /// Picks the first matching DualSense candidate whose probed channel count
+    /// is 4, skipping non-DualSense endpoints and any candidate whose probe
+    /// fails (e.g. a stale or asleep Bluetooth "Wireless Controller" endpoint).
+    pub(super) fn select_endpoint<D, E, I, F>(candidates: I, mut probe_channels: F) -> Option<(D, String)>
+    where
+        I: IntoIterator<Item = (D, String)>,
+        F: FnMut(&D, &str) -> Result<u16, E>,
+        E: std::fmt::Display,
+    {
+        for (device, name) in candidates {
+            if !is_dualsense(&name) {
+                continue;
+            }
+            match probe_channels(&device, &name) {
+                Ok(4) => return Some((device, name)),
+                Ok(channels) => {
+                    tracing::debug!(name, channels, "haptics: skipping non-4-channel controller endpoint");
+                }
+                Err(error) => {
+                    tracing::debug!(name, %error, "haptics: skipping unavailable controller endpoint");
+                }
+            }
+        }
+        None
+    }
+
     /// The controller's endpoint: a render endpoint by its name, with 4 channels.
     unsafe fn find() -> windows::core::Result<Option<(IMMDevice, String)>> {
         // SAFETY: COM calls with parameters built here; the property and the
@@ -778,8 +804,12 @@ mod player {
             let devices: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let list = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
-            for i in 0..list.GetCount()? {
-                let device = list.Item(i)?;
+            let count = list.GetCount()?;
+            let mut candidates = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let Ok(device) = list.Item(i) else {
+                    continue;
+                };
                 let Ok(store) = device.OpenPropertyStore(STGM_READ) else {
                     continue;
                 };
@@ -793,18 +823,18 @@ mod player {
                     String::new()
                 };
                 let _ = PropVariantClear(&mut value);
-                if !is_dualsense(&name) {
-                    continue;
-                }
+                candidates.push((device, name));
+            }
+            Ok(select_endpoint(candidates, |device, _| {
                 let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
                 let format = client.GetMixFormat()?;
+                if format.is_null() {
+                    return Ok(0);
+                }
                 let channels = (*format).nChannels;
                 CoTaskMemFree(Some(format as *const _));
-                if channels == 4 {
-                    return Ok(Some((device, name)));
-                }
-            }
-            Ok(None)
+                Ok::<u16, windows::core::Error>(channels)
+            }))
         }
     }
 
@@ -814,6 +844,10 @@ mod player {
         unsafe {
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
             let format = client.GetMixFormat()?;
+            if format.is_null() {
+                tracing::warn!(name, "haptics: controller returned null mix format; retrying");
+                return Ok(());
+            }
             let f = *format;
             let float = f.wFormatTag == FLOAT_TAG
                 || (f.wFormatTag == EXTENSIBLE_TAG && f.cbSize >= 22 && {

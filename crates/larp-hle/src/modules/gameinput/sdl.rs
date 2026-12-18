@@ -355,6 +355,9 @@ impl Source for Sdl {
 /// Starts SDL on a thread of its own and, once its gamepads run and the pads
 /// there are open, the source over them; why not, when it does not start.
 pub(super) fn start() -> Result<Box<dyn Source>, String> {
+    if !super::sdl_allowed(std::env::var("LARP_SDL").ok().as_deref()) {
+        return Err("disabled by LARP_SDL".into());
+    }
     let shared = Arc::new(Shared {
         pads: Mutex::new([None; PADS]),
         rumble: Mutex::new([None; PADS]),

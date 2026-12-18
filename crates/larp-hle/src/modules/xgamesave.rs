@@ -662,7 +662,7 @@ impl Provider {
 
     fn remaining(&self) -> u64 {
         let _saves = saves_lock();
-        remaining(&self.root)
+        remaining(used_bytes(&self.root), disk_free(&self.root))
     }
 
     fn container(&self, name: &str) -> Container {
@@ -674,10 +674,20 @@ impl Provider {
 }
 
 /// Quota left under a provider's root, or less if the host disk is fuller.
-fn remaining(root: &Path) -> u64 {
-    QUOTA
-        .saturating_sub(used_bytes(root))
-        .min(storage::disk_free(root).unwrap_or(0))
+fn remaining(used: u64, free: Option<u64>) -> u64 {
+    let quota = QUOTA.saturating_sub(used);
+    free.map_or(quota, |bytes| quota.min(bytes))
+}
+
+fn disk_free(root: &Path) -> Option<u64> {
+    let free = storage::disk_free(root);
+    if free.is_none() {
+        static WARN: std::sync::Once = std::sync::Once::new();
+        WARN.call_once(|| {
+            tracing::warn!(root = %root.display(), "game save: disk space unknown, relying on provider quota and write errors");
+        });
+    }
+    free
 }
 
 /// Why an update writing `written` bytes, `replaced` of them over blobs it
@@ -685,36 +695,51 @@ fn remaining(root: &Path) -> u64 {
 /// past the host disk's `free` bytes, which is not the user's quota (the
 /// new version is written before the old one goes, so nothing it replaces
 /// counts there).
-fn no_room(written: u64, replaced: u64, used: u64, free: u64) -> Option<HRESULT> {
-    if written > QUOTA.saturating_sub(used) + replaced {
+fn no_room(written: u64, replaced: u64, used: u64, free: Option<u64>) -> Option<HRESULT> {
+    if written > replaced && written - replaced > QUOTA.saturating_sub(used) {
         Some(QUOTA_EXCEEDED)
-    } else if written > free {
+    } else if free.is_some_and(|bytes| written > bytes) {
         Some(OUT_OF_LOCAL_STORAGE)
     } else {
         None
     }
 }
 
-fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
-    tracing::warn!(dir = %dir.display(), %e, "game save: failed");
-    if e.kind() == std::io::ErrorKind::StorageFull {
+fn save_status(op: &str, container: &str, hr: HRESULT, cause: impl std::fmt::Display) -> HRESULT {
+    if hr != S_OK {
+        tracing::warn!(op, container, hresult = format_args!("0x{hr:08X}"), %cause, "game save failed");
+    }
+    hr
+}
+
+fn io_error(op: &str, name: &str, dir: &Path, e: &std::io::Error) -> HRESULT {
+    let hr = if e.kind() == std::io::ErrorKind::StorageFull {
         OUT_OF_LOCAL_STORAGE
     } else {
         NO_ACCESS
-    }
+    };
+    save_status(op, name, hr, format_args!("{}: {e}", dir.display()))
 }
 
 impl Update {
     /// Applies the update as one new version of the container under the caller's FIFO turn.
-    fn submit(&self, _turn: order::Turn<'_>) -> HRESULT {
+    fn submit(&self, turn: order::Turn<'_>) -> HRESULT {
+        self.submit_with_space(turn, |root| (used_bytes(root), disk_free(root)))
+    }
+
+    fn submit_with_space(
+        &self,
+        _turn: order::Turn<'_>,
+        space: impl FnOnce(&Path) -> (u64, Option<u64>),
+    ) -> HRESULT {
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return io_error(&self.dir, &e),
+            Err(e) => return io_error("submit", &self.name, &self.dir, &e),
         };
         if current.as_ref().is_some_and(|v| v.name != self.name) {
             // Another container's name hashes alike: never mix the two.
-            return NO_ACCESS;
+            return save_status("submit", &self.name, NO_ACCESS, "container name hash collision");
         }
         // The blobs after the update: name → new data or the kept file.
         let mut blobs: Vec<(&str, Source<'_>)> = current
@@ -739,7 +764,7 @@ impl Update {
             })
             .sum();
         if written > MAX_UPDATE {
-            return UPDATE_TOO_BIG;
+            return save_status("submit", &self.name, UPDATE_TOO_BIG, "update exceeds 16 MiB");
         }
         let replaced: u64 = current.as_ref().map_or(0, |v| {
             let sizes = v.sizes();
@@ -747,15 +772,23 @@ impl Update {
             changed.map(|(_, size)| size).sum()
         });
         let root = self.dir.parent().unwrap_or(&self.dir);
-        let free = storage::disk_free(root).unwrap_or(0);
-        if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
-            return hr;
+        let (used, free) = space(root);
+        if let Some(hr) = no_room(written as u64, replaced, used, free) {
+            let reason = if hr == QUOTA_EXCEEDED { "provider quota exceeded" } else { "insufficient disk space" };
+            return save_status(
+                "submit",
+                &self.name,
+                hr,
+                format_args!("{reason}: written={written} replaced={replaced} used={used} free={free:?}"),
+            );
         }
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
-        let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else { return NO_ACCESS };
+        let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else {
+            return save_status("submit", &self.name, NO_ACCESS, "version number overflow");
+        };
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
-            return io_error(&self.dir, &e);
+            return io_error("submit", &self.name, &self.dir, &e);
         }
         // The old version is garbage now; a crash here leaves it for later.
         if let Some(old) = &current {
@@ -796,12 +829,12 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     match current_named(&dir, name) {
         Ok(Some(_)) => {}
         Ok(None) => return S_OK,
-        Err(e) => return io_error(&dir, &e),
+        Err(e) => return io_error("delete", name, &dir, &e),
     }
     let gone = dir.with_extension("gone");
     let _ = std::fs::remove_dir_all(&gone);
     if let Err(e) = std::fs::rename(&dir, &gone) {
-        return io_error(&dir, &e);
+        return io_error("delete", name, &dir, &e);
     }
     let _ = std::fs::remove_dir_all(&gone);
     S_OK
@@ -813,10 +846,10 @@ fn reportable_size(size: u64) -> Option<u32> {
 }
 
 fn read_blob(dir: &Path, path: &Path, name: &str) -> Result<Vec<u8>, HRESULT> {
-    let mut file = std::fs::File::open(path).map_err(|e| io_error(dir, &e))?;
-    let len = file.metadata().map_err(|e| io_error(dir, &e))?.len();
+    let mut file = std::fs::File::open(path).map_err(|e| io_error("read", name, path, &e))?;
+    let len = file.metadata().map_err(|e| io_error("read", name, path, &e))?.len();
     #[cfg(test)]
-    read_tests::resize_after_metadata(path).map_err(|e| io_error(dir, &e))?;
+    read_tests::resize_after_metadata(path).map_err(|e| io_error("read", name, path, &e))?;
     read_blob_from(&mut file, len, dir, name)
 }
 
@@ -863,7 +896,7 @@ fn read_blob_from<R: std::io::Read>(
     std::io::Read::by_ref(&mut reader)
         .take(expected_len.saturating_add(1))
         .read_to_end(&mut data)
-        .map_err(|e| io_error(dir, &e))?;
+        .map_err(|e| io_error("read", name, dir, &e))?;
     if data.len() != expected {
         static RESIZED: Once = Once::new();
         RESIZED.call_once(|| {
@@ -884,13 +917,15 @@ fn read_blob_from<R: std::io::Read>(
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
     let _saves = saves_lock();
     let version = current_named(&c.dir, &c.name)
-        .map_err(|e| io_error(&c.dir, &e))?
-        .ok_or(BLOB_NOT_FOUND)?;
+        .map_err(|e| io_error("read", &c.name, &c.dir, &e))?
+        .ok_or_else(|| save_status("read", &c.name, BLOB_NOT_FOUND, "container missing"))?;
     let names = names.unwrap_or_else(|| version.blobs.clone());
     names
         .into_iter()
         .map(|name| {
-            let i = version.blobs.iter().position(|b| *b == name).ok_or(BLOB_NOT_FOUND)?;
+            let i = version.blobs.iter().position(|b| *b == name).ok_or_else(|| {
+                save_status("read", &c.name, BLOB_NOT_FOUND, format_args!("missing blob {name:?}"))
+            })?;
             let data = read_blob(&c.dir, &version.blob(i), &name)?;
             Ok((name, data))
         })
@@ -1041,16 +1076,26 @@ extern "system" fn delete_async(
     name: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let hr = match (get(provider), text(name)) {
-        (Some(p), Some(name)) if valid_container(&name) => delete(&p.root, &name),
-        (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
-        _ => E_INVALIDARG,
+    let name = text(name);
+    let hr = match (get(provider), name.as_deref()) {
+        (Some(p), Some(n)) if valid_container(n) => delete(&p.root, n),
+        (Some(_), Some(n)) => save_status("delete", n, INVALID_CONTAINER_NAME, "invalid container name"),
+        (_, n) => save_status("delete", n.unwrap_or("<unknown>"), E_INVALIDARG, "invalid provider or name"),
     };
-    xasync::finished(block, (&raw const DELETE).cast(), hr)
+    let started = xasync::finished(block, (&raw const DELETE).cast(), hr);
+    save_status("delete", name.as_deref().unwrap_or("<unknown>"), started, "XAsyncBegin failed")
+}
+fn result_status(op: &str, block: *mut AsyncBlock, hr: HRESULT) -> HRESULT {
+    match hr {
+        S_OK | NO_ACCESS | OUT_OF_LOCAL_STORAGE | QUOTA_EXCEEDED | UPDATE_TOO_BIG
+        | BLOB_NOT_FOUND | INVALID_CONTAINER_NAME => hr,
+        _ => save_status(op, "<unknown>", hr, format_args!("XAsyncGetResult failed for block {block:p}")),
+    }
 }
 extern "system" fn delete_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
-    xasync::XAsyncGetResult(block, (&raw const DELETE).cast(), 0, none, none.cast())
+    let hr = xasync::XAsyncGetResult(block, (&raw const DELETE).cast(), 0, none, none.cast());
+    result_status("delete result", block, hr)
 }
 
 /// Reports the container if it exists; a missing one is no error, the
@@ -1146,7 +1191,7 @@ extern "system" fn read_blobs(
     out: *mut u8,
 ) -> HRESULT {
     let Some(c) = get(container) else {
-        return E_INVALIDARG;
+        return save_status("read", "<unknown>", E_INVALIDARG, "invalid container handle");
     };
     // SAFETY: the title passes its count.
     let wanted = unsafe { count.as_ref() }.copied().unwrap_or(0);
@@ -1159,11 +1204,11 @@ extern "system" fn read_blobs(
         Err(hr) => return hr,
     };
     if out.is_null() || size < bytes.len() {
-        return BUFFER_TOO_SMALL;
+        return save_status("read", &c.name, BUFFER_TOO_SMALL, "null or undersized blob buffer");
     }
     // SAFETY: the buffer holds `size` bytes, checked above.
     unsafe { out.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
-    put(count, blobs.len() as u32)
+    save_status("read", &c.name, put(count, blobs.len() as u32), "invalid count pointer")
 }
 
 /// Read at once; the result holds the layout with pointers relative to the
@@ -1175,11 +1220,15 @@ extern "system" fn read_async(
     count: u32,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let result = match get(container) {
+    let container = get(container);
+    let result = match container {
         Some(c) => read(c, names(blob_names, count)).and_then(|blobs| layout(&blobs, 0)),
-        None => Err(E_INVALIDARG),
+        None => Err(save_status("read", "<unknown>", E_INVALIDARG, "invalid container handle")),
     };
-    xasync::finished_with(block, (&raw const READ).cast(), result)
+    // Completion may close the handle before `finished_with` returns.
+    let name = container.map(|c| c.name.clone());
+    let started = xasync::finished_with(block, (&raw const READ).cast(), result);
+    save_status("read", name.as_deref().unwrap_or("<unknown>"), started, "XAsyncBegin failed")
 }
 extern "system" fn read_result(
     _: This,
@@ -1193,10 +1242,10 @@ extern "system" fn read_result(
     // The documented error for a small buffer; the result stays for a
     // retry with a larger one.
     if hr == xasync::E_NOT_SUFFICIENT_BUFFER {
-        return BUFFER_TOO_SMALL;
+        return save_status("read result", "<unknown>", BUFFER_TOO_SMALL, "null or undersized blob buffer");
     }
     if hr < 0 {
-        return hr;
+        return result_status("read result", block, hr);
     }
     // The first name follows the blob array, so its offset gives the count.
     let blobs = if used == 0 {
@@ -1214,7 +1263,7 @@ extern "system" fn read_result(
             }
         }
     }
-    put(count, blobs as u32)
+    save_status("read result", "<unknown>", put(count, blobs as u32), "invalid count pointer")
 }
 
 extern "system" fn create_update(
@@ -1274,26 +1323,36 @@ extern "system" fn delete_blob(_: This, update: *mut Arc<Update>, name: *const c
             Arc::make_mut(update).changes.push((name, None));
             S_OK
         }
-        _ => E_INVALIDARG,
+        (update, _) => save_status(
+            "delete blob",
+            update.map_or("<unknown>", |u| u.name.as_str()),
+            E_INVALIDARG,
+            "invalid update handle or blob name",
+        ),
     }
 }
 
 extern "system" fn submit_async(_: This, update: *const Arc<Update>, block: *mut AsyncBlock) -> HRESULT {
     let identity = (&raw const SUBMIT).cast();
     let Some(snapshot) = get(update).cloned() else {
-        return xasync::finished(block, identity, E_INVALIDARG);
+        let hr = save_status("submit", "<unknown>", E_INVALIDARG, "invalid update handle");
+        let started = xasync::finished(block, identity, hr);
+        return save_status("submit", "<unknown>", started, "XAsyncBegin failed");
     };
+    let name = snapshot.name.clone();
     // Run disk commit and `sync_all()` off the title thread in strict FIFO order
     // (`01-vodka` `xgamesave/order.rs`). Cancellation ends the wait, not the
     // accepted commit; any subsequent read/delete acquires a later FIFO ticket.
-    SAVES.schedule(
+    let started = SAVES.schedule(
         || xasync::pending_status(block, identity),
         move |turn| snapshot.submit(turn),
-    )
+    );
+    save_status("submit", &name, started, "XAsyncBegin failed")
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
-    xasync::XAsyncGetResult(block, (&raw const SUBMIT).cast(), 0, none, none.cast())
+    let hr = xasync::XAsyncGetResult(block, (&raw const SUBMIT).cast(), 0, none, none.cast());
+    result_status("submit result", block, hr)
 }
 
 static VTABLE: Methods<41> = Methods([

@@ -7,7 +7,7 @@
 
 use std::ffi::{c_char, c_void};
 
-use super::xasync::{self, AsyncBlock, E_ILLEGAL_METHOD_CALL};
+use super::xasync::{self, AsyncBlock, E_ILLEGAL_METHOD_CALL, E_INVALIDARG};
 use super::xgameruntime::{
     Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, put_string, text, token,
 };
@@ -332,7 +332,7 @@ extern "system" fn install_async(
 }
 
 /// The game's own store id maps to its installation; nothing else is
-/// installed.
+/// installed, and any other id gets the documented `E_INVALIDARG`.
 extern "system" fn package_identifier(
     _: This,
     store_id: *const c_char,
@@ -344,7 +344,7 @@ extern "system" fn package_identifier(
         Some(id) if !title.store_id.is_empty() && id == title.store_id => {
             put_string(&xpackage::identifier(), size, buffer, std::ptr::null_mut())
         }
-        _ => xpackage::NO_PACKAGE,
+        _ => E_INVALIDARG,
     }
 }
 

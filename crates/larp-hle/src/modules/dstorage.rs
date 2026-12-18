@@ -141,7 +141,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 1;
     const OPEN_EXISTING: u32 = 3;
-    if path.is_null() {
+    if path.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
     // Goes through `files`, so paths on our virtual drives work too.
@@ -181,6 +181,9 @@ extern "system" fn create_status_array(
     iid: *const Guid,
     out: Out,
 ) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
     tracing::debug!(
         capacity,
         name = text(name),
@@ -212,6 +215,9 @@ extern "system" fn create_queue(
     iid: *const Guid,
     out: Out,
 ) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
     // SAFETY: the title passes its description (null tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -682,6 +688,112 @@ fn read_overlapped_chunk(
     Err(std::io::Error::from_raw_os_error(err as i32))
 }
 
+thread_local! {
+    /// Whether the worker's current read is a texture mip (`Destination::Buffer`)
+    /// or High/Realtime priority lane (`LARP_DSTORAGE_MIP_NORMAL_PRIO`).
+    static READ_FOREGROUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `FILE_IO_PRIORITY_HINT_INFO` at an eight-byte-aligned address.
+#[repr(C, align(8))]
+struct AlignedIoHint(windows_sys::Win32::Storage::FileSystem::FILE_IO_PRIORITY_HINT_INFO);
+
+fn on_wine() -> bool {
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookup in ntdll, always loaded.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
+
+fn default_on_flag(raw: Option<&str>) -> bool {
+    raw.map(str::trim)
+        .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off") && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("no"))
+}
+
+fn opt_in_flag(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// `LARP_DSTORAGE_LOW_IO_PRIO` (default ON outside Wine; `0|off` disables):
+/// routes background bulk archive reads through separate handles hinted
+/// `IoPriorityHintLow` (after `larp-more-better` v0.6.1 B8 / `recompdev/tequila` `ae01ee1`).
+fn low_io_priority_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    !on_wine() && *ON.get_or_init(|| default_on_flag(std::env::var("LARP_DSTORAGE_LOW_IO_PRIO").ok().as_deref()))
+}
+
+/// `LARP_DSTORAGE_MIP_NORMAL_PRIO` (default ON; `0|off` disables): keeps texture
+/// mip reads and High/Realtime lanes on normal-priority handles.
+fn mip_normal_priority_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| default_on_flag(std::env::var("LARP_DSTORAGE_MIP_NORMAL_PRIO").ok().as_deref()))
+}
+
+/// `LARP_DSTORAGE_STORE_ZLIB` (strictly opt-in, default OFF; `1|on` enables):
+/// gates plain-ZLIB decoded-result store persistence alongside BCPack
+/// (`skuza-oss/vodka` `2475487`).
+pub(super) fn store_zlib_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| opt_in_flag(std::env::var("LARP_DSTORAGE_STORE_ZLIB").ok().as_deref()))
+}
+
+#[inline]
+fn store_wanted<'a>(request: &Request, file: Option<&'a store::FileId>) -> Option<store::Wanted<'a>> {
+    if request.options & BCPACK == 0 && !(request.options & ZLIB != 0 && store_zlib_enabled()) {
+        return None;
+    }
+    store::wanted(request, file)
+}
+
+#[inline]
+fn read_is_foreground(mip_normal: bool, class: usize, into: Option<&Destination>) -> bool {
+    mip_normal && (class >= 2 || matches!(into, Some(Destination::Buffer(_))))
+}
+
+fn reopen_read_handle(file: &std::fs::File, flags: u32) -> Option<std::fs::File> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
+    const GENERIC_READ: u32 = 0x8000_0000;
+    // SAFETY: `file` is an open read-only handle; returned handle is owned solely by us.
+    let handle = unsafe { ReOpenFile(file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, flags) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        None
+    } else {
+        // SAFETY: freshly opened handle owned exclusively by the returned `File`.
+        Some(unsafe { std::fs::File::from_raw_handle(handle) })
+    }
+}
+
+fn hint_low_io_priority(reader: &std::fs::File) {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_IO_PRIORITY_HINT_INFO, FileIoPriorityHintInfo, IoPriorityHintLow,
+        SetFileInformationByHandle,
+    };
+    let hint = AlignedIoHint(FILE_IO_PRIORITY_HINT_INFO { PriorityHint: IoPriorityHintLow });
+    // SAFETY: `reader` and the aligned hint struct live through this synchronous call.
+    let accepted = unsafe {
+        SetFileInformationByHandle(
+            reader.as_raw_handle(),
+            FileIoPriorityHintInfo,
+            (&raw const hint.0).cast(),
+            size_of::<FILE_IO_PRIORITY_HINT_INFO>() as u32,
+        )
+    } != 0;
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        tracing::info!(
+            accepted,
+            error = (!accepted).then(|| std::io::Error::last_os_error().to_string()),
+            "dstorage: LARP_DSTORAGE_LOW_IO_PRIO first background reader"
+        );
+    });
+}
+
 struct File {
     path: String,
     file: std::fs::File,
@@ -692,11 +804,15 @@ struct File {
     /// worker threads execute concurrently without serializing on the Windows
     /// kernel synchronous `FILE_OBJECT->Lock` (`file` stays synchronous for `seek_read`).
     overlapped: Option<std::fs::File>,
+    /// Lazy `IoPriorityHintLow` counterpart to `overlapped` for bulk reads.
+    overlapped_low: OnceLock<Option<std::fs::File>>,
     /// `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` handle bypassing Windows'
     /// Cache Manager for large streaming archive reads (`LARP_DSTORAGE_UNBUFFERED`).
     /// Lazily verified and fail-closed via `unbuffered_state` if rejected with
     /// `ERROR_INVALID_PARAMETER` (87).
     unbuffered: Option<std::fs::File>,
+    /// Lazy `IoPriorityHintLow` counterpart to `unbuffered` for bulk reads.
+    unbuffered_low: OnceLock<Option<std::fs::File>>,
     unbuffered_sector: usize,
     unbuffered_min_bytes: usize,
     unbuffered_state: AtomicU8,
@@ -706,6 +822,8 @@ struct File {
     /// Per-worker reopened handles so concurrent `seek_read` calls don't
     /// serialize on Windows' kernel `FILE_OBJECT` lock (#3951, ~4x faster).
     readers: Mutex<Vec<std::fs::File>>,
+    /// Separate `IoPriorityHintLow` reopened sync reader pool for bulk reads.
+    readers_low: Mutex<Vec<std::fs::File>>,
     no_readers: AtomicBool,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
@@ -763,12 +881,15 @@ impl File {
             #[cfg(windows)]
             mapping: prefetch::Mapping::default(),
             overlapped,
+            overlapped_low: OnceLock::new(),
             unbuffered,
+            unbuffered_low: OnceLock::new(),
             unbuffered_sector,
             unbuffered_min_bytes,
             unbuffered_state,
             file_len,
             readers: Mutex::new(Vec::new()),
+            readers_low: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(hdd),
             id,
         }
@@ -776,10 +897,51 @@ impl File {
 
     #[inline]
     fn active_unbuffered(&self, len: usize) -> Option<(&std::fs::File, usize)> {
+        self.active_unbuffered_for(len, true)
+    }
+
+    #[inline]
+    fn active_unbuffered_for(&self, len: usize, foreground: bool) -> Option<(&std::fs::File, usize)> {
         if len < self.unbuffered_min_bytes || self.unbuffered_state.load(Ordering::Acquire) == UNBUF_DISABLED {
             return None;
         }
-        self.unbuffered.as_ref().map(|f| (f, self.unbuffered_sector))
+        self.unbuffered_for(foreground).map(|f| (f, self.unbuffered_sector))
+    }
+
+    #[inline]
+    fn overlapped_for(&self, foreground: bool) -> Option<&std::fs::File> {
+        let base = self.overlapped.as_ref()?;
+        if foreground || !low_io_priority_enabled() {
+            return Some(base);
+        }
+        self.overlapped_low
+            .get_or_init(|| {
+                let reopened = reopen_read_handle(
+                    &self.file,
+                    windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED,
+                )?;
+                hint_low_io_priority(&reopened);
+                Some(reopened)
+            })
+            .as_ref()
+            .or(Some(base))
+    }
+
+    #[inline]
+    fn unbuffered_for(&self, foreground: bool) -> Option<&std::fs::File> {
+        let base = self.unbuffered.as_ref()?;
+        if foreground || !low_io_priority_enabled() {
+            return Some(base);
+        }
+        self.unbuffered_low
+            .get_or_init(|| {
+                let (reopened, _) =
+                    open_unbuffered_handle(&self.file, &self.path, UnbufferedMode::On, false, self.file_len)?;
+                hint_low_io_priority(&reopened);
+                Some(reopened)
+            })
+            .as_ref()
+            .or(Some(base))
     }
 
     #[inline]
@@ -838,27 +1000,30 @@ impl File {
         }
     }
 
-    fn reader(&self) -> Option<std::fs::File> {
-        if let Some(reader) = self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
-            return Some(reader);
+    fn reader_for(&self, foreground: bool) -> Option<(std::fs::File, bool)> {
+        let low = !foreground && low_io_priority_enabled();
+        let pool = if low { &self.readers_low } else { &self.readers };
+        if let Some(reader) = pool.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Some((reader, low));
         }
         if self.no_readers.load(Ordering::Relaxed) {
             return None;
         }
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
-        const GENERIC_READ: u32 = 0x8000_0000;
-        // SAFETY: `self.file` is an open handle; the reopened handle is owned by us.
-        let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        let Some(reader) = reopen_read_handle(&self.file, 0) else {
             if !self.no_readers.swap(true, Ordering::Relaxed) {
                 tracing::debug!(error = %std::io::Error::last_os_error(), "dstorage: ReOpenFile failed; using shared handle");
             }
             return None;
+        };
+        if low {
+            hint_low_io_priority(&reader);
         }
-        // SAFETY: freshly opened handle owned exclusively by this `File`.
-        Some(unsafe { std::fs::File::from_raw_handle(handle) })
+        Some((reader, low))
+    }
+
+    fn return_reader(&self, reader: std::fs::File, low: bool) {
+        let pool = if low { &self.readers_low } else { &self.readers };
+        pool.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }
 }
 
@@ -1048,8 +1213,14 @@ impl Drop for File {
     fn drop(&mut self) {
         // Record specific closing handles BEFORE Rust drops the OS handles so
         // worker IoRings only invalidate when one of their registered handles closes.
+        if let Some(Some(ub)) = self.unbuffered_low.get() {
+            ioring::on_file_closed_handle(ub.as_raw_handle().cast::<c_void>());
+        }
         if let Some(ub) = &self.unbuffered {
             ioring::on_file_closed_handle(ub.as_raw_handle().cast::<c_void>());
+        }
+        if let Some(Some(ov)) = self.overlapped_low.get() {
+            ioring::on_file_closed_handle(ov.as_raw_handle().cast::<c_void>());
         }
         if let Some(ov) = &self.overlapped {
             ioring::on_file_closed_handle(ov.as_raw_handle().cast::<c_void>());
@@ -1390,6 +1561,8 @@ unsafe impl Send for Lane {}
 struct Job {
     lane: u64,
     seq: u64,
+    /// The lane's priority class (0 low, 1 normal, 2 high, 3 real-time).
+    class: usize,
     request: QueuedRequest,
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
@@ -1834,13 +2007,14 @@ fn batch_needs_archive_read(request: &Request, into: Option<&Destination>) -> bo
         return check_file_range(request).is_ok();
     }
     let bc = ((options & BCPACK) >> 1) as u8;
-    if bc != 0 {
-        if let Some(wanted) = store::wanted(request, file_id(request)) {
+    if bc != 0 || ((options & ZLIB != 0) && store_zlib_enabled()) {
+        if let Some(wanted) = store_wanted(request, file_id(request)) {
             if wanted.may_be_cached() {
                 return false;
             }
         }
-    } else if options & ZLIB != 0 {
+    }
+    if bc == 0 && options & ZLIB != 0 {
         let size = request.destination_size as usize;
         if zlib_ram_cache().accepts(size) {
             if let Some(fid) = file_id(request) {
@@ -1858,10 +2032,13 @@ fn batch_needs_archive_read(request: &Request, into: Option<&Destination>) -> bo
 /// (`QD=16–64` per worker!), decompresses/writes destinations, and offloads
 /// `mips::landed()` detiling to `dstorage-detile-*` so I/O workers stay saturated.
 fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
+    static WORKER_IDX: AtomicUsize = AtomicUsize::new(0);
+    crate::modules::placement::prefer_background_ideal_core(WORKER_IDX.fetch_add(1, Ordering::Relaxed));
     let mut is_below_normal = false;
     let mut burst_boosted = false;
     let do_prefetch = prefetch_enabled();
     let use_ioring = ioring::enabled();
+    let mip_normal = mip_normal_priority_enabled();
     let max_batch = if fast_only { WORK_BATCH_FAST } else { WORK_BATCH_BULK };
     let mut batch: Vec<Job> = Vec::with_capacity(max_batch);
     let mut done_now: Vec<(Job, Result<Served, HRESULT>)> = Vec::with_capacity(max_batch);
@@ -2094,8 +2271,8 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
                     }
                     continue;
                 }
-                if bc != 0 {
-                    if let (Some(_), Some(wanted)) = (store_handles, store::wanted(req, file_id(req)))
+                if bc != 0 || ((opts & ZLIB != 0) && store_zlib_enabled()) {
+                    if let (Some(_), Some(wanted)) = (store_handles, store_wanted(req, file_id(req)))
                         && let Some(loc) = stats::timed(Phase::Store, || wanted.find())
                     {
                         if store_direct_ok
@@ -2137,12 +2314,13 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
                     let mut op_min_bytes: Vec<usize> = Vec::with_capacity(planned_ops);
                     for (idx, slot) in batch_slots.iter_mut().enumerate() {
                         let req = &batch[idx].request;
+                        let foreground = read_is_foreground(mip_normal, batch[idx].class, batch[idx].into.as_ref());
                         match slot {
                             Some(BatchSlot::Archive(buf, _)) => {
                                 // SAFETY: job holds `QueuedRequest` ref on `File`; `buf` is unique to `idx`.
                                 let entry = unsafe { &*req.source.cast::<Instance<File>>() };
                                 let sync_file = &entry.state.file;
-                                let ioring_file = entry.state.overlapped.as_ref().unwrap_or(sync_file);
+                                let ioring_file = entry.state.overlapped_for(foreground).unwrap_or(sync_file);
                                 let out = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr(), buf.len()) };
                                 op_min_bytes.push(out.len());
                                 ops.push(ioring::BatchReadOp {
@@ -2167,9 +2345,9 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
                                         && is_unbuffered_aligned(out.as_ptr() as usize, range.offset, out.len(), s)
                                 });
                                 let ioring_file = if use_ub {
-                                    entry.state.unbuffered.as_ref().unwrap()
+                                    entry.state.unbuffered_for(foreground).unwrap()
                                 } else {
-                                    entry.state.overlapped.as_ref().unwrap_or(sync_file)
+                                    entry.state.overlapped_for(foreground).unwrap_or(sync_file)
                                 };
                                 // On EOF tails, Windows returns `file_len - range.offset < range.len`;
                                 // require only `head_skip + req_len` bytes to satisfy the request.
@@ -2201,9 +2379,9 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
                                         && is_unbuffered_aligned(out.as_ptr() as usize, req.offset, out.len(), s)
                                 });
                                 let ioring_file = if use_ub {
-                                    entry.state.unbuffered.as_ref().unwrap()
+                                    entry.state.unbuffered_for(foreground).unwrap()
                                 } else {
-                                    entry.state.overlapped.as_ref().unwrap_or(sync_file)
+                                    entry.state.overlapped_for(foreground).unwrap_or(sync_file)
                                 };
                                 op_min_bytes.push(out.len());
                                 ops.push(ioring::BatchReadOp {
@@ -2305,6 +2483,7 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
             let slot = batch_slots.get_mut(idx).and_then(Option::take);
             let mut give_back: Option<Vec<u8>> = None;
             let mut give_back_aligned: Option<(AlignedBuf, usize)> = None;
+            READ_FOREGROUND.set(read_is_foreground(mip_normal, job.class, job.into.as_ref()));
             let result = caught(&job.request, || match slot {
                 Some(BatchSlot::PlainDirect(op_i)) => match batch_op_results[op_i] {
                     Ok(_) => Ok(Served::Plain),
@@ -2384,6 +2563,7 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
                 }
                 None => execute_with_preread(&job.request, job.into.as_ref(), next.as_ref(), None),
             });
+            READ_FOREGROUND.set(false);
             if let Some(v) = give_back {
                 scratch.give(v);
             }
@@ -2678,6 +2858,7 @@ impl Lanes {
         Some(Job {
             lane: id,
             seq,
+            class,
             request,
             into,
             staging,
@@ -3012,7 +3193,7 @@ impl Request {
             let Some(id) = entry.id.as_ref() else {
                 return;
             };
-            if store::wanted(next, Some(id)).is_some_and(|wanted| wanted.may_be_cached()) {
+            if store_wanted(next, Some(id)).is_some_and(|wanted| wanted.may_be_cached()) {
                 return;
             }
             entry
@@ -3462,7 +3643,7 @@ fn execute_with_preread(
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
-    let wanted = store::wanted(request, file_id(request));
+    let wanted = store_wanted(request, file_id(request));
     let found = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.find()));
     if let (Some(found_in), Some(loc)) = (&wanted, found) {
         // (`LARP_DSTORAGE_HIT_DIRECT`) Into a transient buffer, our own memory,
@@ -3540,9 +3721,8 @@ fn execute_with_preread(
         cache_bytes = None;
         let source = if let Some(raw) = preread_once.take() {
             if bc != 0 && request.options & ZLIB != 0 {
-                let mut packed = bounce_slot.get(request.intermediate_size as usize);
-                let n = inflate(raw, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
-                reuse::Source::Inflated(packed, n)
+                inflate_intermediate(raw, request.intermediate_size as usize, &mut bounce_slot)
+                    .map_err(|hr| fail(hr, "zlib"))?
             } else {
                 reuse::Source::Title(raw)
             }
@@ -3638,9 +3818,8 @@ fn unpacked_source<'a>(
 ) -> Result<reuse::Source<'a>, HRESULT> {
     let source = read_source(request, slot).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = inflate_slot.get(request.intermediate_size as usize);
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
-        return Ok(reuse::Source::Inflated(packed, n));
+        return inflate_intermediate(&source, request.intermediate_size as usize, inflate_slot)
+            .map_err(|hr| fail(request, hr, "zlib"));
     }
     Ok(source)
 }
@@ -3965,14 +4144,58 @@ fn use_libdeflate() -> bool {
     })
 }
 
+thread_local! {
+    static LIBDEFLATE: std::cell::RefCell<Option<larp_deflate::Decompressor>> =
+        std::cell::RefCell::new(larp_deflate::Decompressor::new());
+}
+
+/// Inflates into a freshly allocated `Vec<u8>` without pre-zeroing via
+/// `Decompressor::zlib_uninit` when `libdeflate` is active (`skuza-oss/vodka`
+/// `2475487`, `LadrilloEnBici/Allan` `6dc4780`), falling back to zero-filled
+/// [`inflate_into`] for raw-deflate or missing-Adler-32 streams.
+fn inflate_owned(source: &[u8], size: usize) -> Result<Vec<u8>, HRESULT> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size).map_err(|_| E_OUTOFMEMORY)?;
+    if size != 0 && use_libdeflate() {
+        let decoded = LIBDEFLATE.with_borrow_mut(|slot| {
+            slot.as_mut()
+                .and_then(|d| d.zlib_uninit(source, &mut bytes.spare_capacity_mut()[..size]).ok())
+        });
+        if let Some(written) = decoded
+            && written <= size
+        {
+            // SAFETY: `zlib_uninit` returned `Ok(written)` and initialized `..written`.
+            unsafe { bytes.set_len(written) };
+            return Ok(bytes);
+        }
+    }
+    bytes.resize(size, 0);
+    let written = inflate_into(source, &mut bytes)?;
+    bytes.truncate(written);
+    Ok(bytes)
+}
+
+fn inflate_intermediate<'a>(
+    source: &[u8],
+    size: usize,
+    slot: &'a mut reuse::Slot<'_>,
+) -> Result<reuse::Source<'a>, HRESULT> {
+    if !reuse::on() {
+        let bytes = stats::timed(Phase::Inflate, || inflate_owned(source, size))?;
+        let n = bytes.len();
+        return Ok(reuse::Source::Inflated(reuse::Buf::Fresh(bytes), n));
+    }
+    let mut packed = slot.get(size);
+    let n = inflate(source, &mut packed)?;
+    Ok(reuse::Source::Inflated(packed, n))
+}
+
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     inflate_into_mode(source, out, use_libdeflate())
 }
 
 fn inflate_into_mode(source: &[u8], out: &mut [u8], libdeflate: bool) -> Result<usize, HRESULT> {
     thread_local! {
-        static LIBDEFLATE: std::cell::RefCell<Option<larp_deflate::Decompressor>> =
-            std::cell::RefCell::new(larp_deflate::Decompressor::new());
         static RAW_INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(false, 15));
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
@@ -4101,6 +4324,24 @@ fn transient_read_error(error: &std::io::Error) -> bool {
     matches!(error.raw_os_error(), Some(8 | 14 | 1450 | 1451 | 1452 | 1453 | 1455))
 }
 
+/// Win32 `ERROR_NO_SYSTEM_RESOURCES` (1450): transient kernel pool/MDL exhaustion.
+const ERROR_NO_SYSTEM_RESOURCES: i32 = 1450;
+/// Floor chunk size when halving reads on Win32 1450 (`larpcity/larp` `40614d5e`).
+const MIN_READ_CHUNK: usize = 64 << 10;
+
+/// Halves `want` down toward [`MIN_READ_CHUNK`] rounded to a multiple of `align`
+/// (preserving sector alignment for unbuffered handles). Returns `None` once at
+/// or below the floor so the caller proceeds to transient backoff retries.
+fn shrink_chunk_on_1450(want: usize, align: usize) -> Option<usize> {
+    let align = align.max(1);
+    let floor = MIN_READ_CHUNK.next_multiple_of(align);
+    if want <= floor {
+        return None;
+    }
+    let half = (want / 2) / align * align;
+    Some(half.max(floor))
+}
+
 fn note_retried_read(error: &std::io::Error) {
     static SAID: AtomicBool = AtomicBool::new(false);
     if !SAID.swap(true, Ordering::Relaxed) {
@@ -4131,16 +4372,21 @@ fn read_unbuffered_aligned(
     }
     let mut done = 0usize;
     let mut waited = 0usize;
+    let mut chunk_cap = buf.len();
     while done < required {
-        let rem = buf.len() - done;
-        let can_ioring = use_ioring && entry.is_unbuffered_probed() && rem > IORING_REG_BOUNCE_MAX;
+        let Some(at) = u64::try_from(done).ok().and_then(|n| offset.checked_add(n)) else {
+            return Some(Err(END_OF_FILE));
+        };
+        let want = (buf.len() - done).min(chunk_cap);
+        let can_ioring = use_ioring && entry.is_unbuffered_probed() && want > IORING_REG_BOUNCE_MAX;
         let read_res = if can_ioring {
-            ioring::read_with_fallback(ub, &entry.file, &mut buf[done..], offset + done as u64)
+            ioring::read_with_fallback(ub, &entry.file, &mut buf[done..done + want], at)
         } else {
-            read_overlapped_chunk(ub.as_raw_handle(), &mut buf[done..], offset + done as u64)
+            read_overlapped_chunk(ub.as_raw_handle(), &mut buf[done..done + want], at)
         };
         match read_res {
             Ok(0) => return Some(Err(END_OF_FILE)),
+            Ok(n) if n > want => return Some(Err(E_FAIL)),
             Ok(n) => {
                 if !can_ioring {
                     entry.mark_unbuffered_ok();
@@ -4160,6 +4406,11 @@ fn read_unbuffered_aligned(
                 entry.disable_unbuffered(&error);
                 return None;
             }
+            Err(error) if error.raw_os_error() == Some(ERROR_NO_SYSTEM_RESOURCES)
+                && shrink_chunk_on_1450(want, sector).is_some() =>
+            {
+                chunk_cap = shrink_chunk_on_1450(want, sector).unwrap();
+            }
             Err(error) if transient_read_error(&error) && waited < RETRY_WAITS.len() => {
                 note_retried_read(&error);
                 std::thread::sleep(std::time::Duration::from_millis(RETRY_WAITS[waited]));
@@ -4171,8 +4422,14 @@ fn read_unbuffered_aligned(
     Some(Ok(()))
 }
 
-fn read_from_unbuffered(entry: &File, offset: u64, out: &mut [u8], use_ioring: bool) -> Option<Result<(), HRESULT>> {
-    let (ub, sector) = entry.active_unbuffered(out.len())?;
+fn read_from_unbuffered(
+    entry: &File,
+    offset: u64,
+    out: &mut [u8],
+    use_ioring: bool,
+    foreground: bool,
+) -> Option<Result<(), HRESULT>> {
+    let (ub, sector) = entry.active_unbuffered_for(out.len(), foreground)?;
     if is_unbuffered_aligned(out.as_ptr() as usize, offset, out.len(), sector) {
         return read_unbuffered_aligned(entry, ub, sector, offset, out, out.len(), use_ioring);
     }
@@ -4192,33 +4449,46 @@ fn read_entry_into(entry: &File, offset: u64, out: &mut [u8], use_ioring: bool) 
     if out.is_empty() {
         return Ok(());
     }
-    if let Some(res) = read_from_unbuffered(entry, offset, out, use_ioring) {
+    let foreground = READ_FOREGROUND.get();
+    if let Some(res) = read_from_unbuffered(entry, offset, out, use_ioring, foreground) {
         return res;
     }
-    let use_overlapped = !use_ioring && overlapped_io_enabled() && entry.overlapped.is_some();
-    let owned = (!use_overlapped && (!use_ioring || entry.overlapped.is_none()))
-        .then(|| entry.reader())
+    let ov_handle = entry.overlapped_for(foreground);
+    let use_overlapped = !use_ioring && overlapped_io_enabled() && ov_handle.is_some();
+    let owned = (!use_overlapped && (!use_ioring || ov_handle.is_none()))
+        .then(|| entry.reader_for(foreground))
         .flatten();
-    let sync_file = owned.as_ref().unwrap_or(&entry.file);
-    let ioring_file = entry.overlapped.as_ref().unwrap_or(sync_file);
+    let sync_file = owned.as_ref().map_or(&entry.file, |(f, _)| f);
+    let ioring_file = ov_handle.unwrap_or(sync_file);
     let mut done = 0;
     let mut waited = 0;
+    let mut chunk_cap = out.len();
     let result = loop {
         if done == out.len() {
             break Ok(());
         }
+        let Some(at) = u64::try_from(done).ok().and_then(|n| offset.checked_add(n)) else {
+            break Err(END_OF_FILE);
+        };
+        let want = (out.len() - done).min(chunk_cap);
         let read_res = if use_ioring {
-            ioring::read_with_fallback(ioring_file, sync_file, &mut out[done..], offset + done as u64)
-        } else if let Some(ov) = entry.overlapped.as_ref().filter(|_| use_overlapped) {
-            read_overlapped_chunk(ov.as_raw_handle(), &mut out[done..], offset + done as u64)
+            ioring::read_with_fallback(ioring_file, sync_file, &mut out[done..done + want], at)
+        } else if let Some(ov) = ov_handle.filter(|_| use_overlapped) {
+            read_overlapped_chunk(ov.as_raw_handle(), &mut out[done..done + want], at)
         } else {
-            sync_file.seek_read(&mut out[done..], offset + done as u64)
+            sync_file.seek_read(&mut out[done..done + want], at)
         };
         match read_res {
             Ok(0) => break Err(END_OF_FILE),
+            Ok(n) if n > want => break Err(E_FAIL),
             Ok(n) => {
                 done += n;
                 waited = 0;
+            }
+            Err(error) if error.raw_os_error() == Some(ERROR_NO_SYSTEM_RESOURCES)
+                && shrink_chunk_on_1450(want, 1).is_some() =>
+            {
+                chunk_cap = shrink_chunk_on_1450(want, 1).unwrap();
             }
             Err(error) if transient_read_error(&error) && waited < RETRY_WAITS.len() => {
                 note_retried_read(&error);
@@ -4228,8 +4498,8 @@ fn read_entry_into(entry: &File, offset: u64, out: &mut [u8], use_ioring: bool) 
             Err(error) => break Err(from_win32(&error)),
         }
     };
-    if let Some(reader) = owned {
-        entry.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
+    if let Some((reader, low)) = owned {
+        entry.return_reader(reader, low);
     }
     result
 }
@@ -4808,7 +5078,7 @@ mod queue_tests {
             let slice = abuf.as_mut_slice(aligned_len);
             slice.fill(0);
             assert_eq!(
-                read_from_unbuffered(&f_on, sector as u64, slice, use_ioring),
+                read_from_unbuffered(&f_on, sector as u64, slice, use_ioring, true),
                 Some(Ok(())),
                 "aligned direct use_ioring={use_ioring}"
             );
@@ -4833,7 +5103,7 @@ mod queue_tests {
                 let mut storage = vec![0xCCu8; len + 1];
                 let out = &mut storage[1..];
                 assert_eq!(
-                    read_from_unbuffered(&f_on, off as u64, out, use_ioring),
+                    read_from_unbuffered(&f_on, off as u64, out, use_ioring, true),
                     Some(Ok(())),
                     "off={off} len={len} use_ioring={use_ioring}"
                 );
@@ -4897,5 +5167,48 @@ mod queue_tests {
 
         drop((f_off, f_hdd, f_auto, f_on, f_bad));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn shrink_chunk_on_1450_halves_to_floor_and_keeps_alignment() {
+        assert_eq!(shrink_chunk_on_1450(512 << 10, 1), Some(256 << 10));
+        assert_eq!(shrink_chunk_on_1450(128 << 10, 1), Some(64 << 10));
+        assert_eq!(shrink_chunk_on_1450(64 << 10, 1), None);
+        assert_eq!(shrink_chunk_on_1450(16 << 10, 1), None);
+        assert_eq!(shrink_chunk_on_1450(174_837, 1), Some(87_418));
+        assert_eq!(shrink_chunk_on_1450(87_418, 1), Some(64 << 10));
+        // Unbuffered 4 KiB alignment preserved on odd sector multiples.
+        assert_eq!(shrink_chunk_on_1450(45 * 4096, 4096), Some(22 * 4096));
+        assert_eq!(shrink_chunk_on_1450(17 * 4096, 4096), Some(16 * 4096));
+        assert_eq!(shrink_chunk_on_1450(16 * 4096, 4096), None);
+        // Oversized sector stays aligned to sector.
+        assert_eq!(shrink_chunk_on_1450(256 << 10, 128 << 10), Some(128 << 10));
+        assert_eq!(shrink_chunk_on_1450(128 << 10, 128 << 10), None);
+    }
+
+    #[test]
+    fn foreground_io_priority_and_flag_helpers() {
+        assert!(!read_is_foreground(true, 0, None));
+        assert!(!read_is_foreground(true, 1, Some(&Destination::Title)));
+        assert!(read_is_foreground(true, 2, None));
+        assert!(read_is_foreground(true, 3, Some(&Destination::Title)));
+        assert!(!read_is_foreground(false, 3, None));
+        assert!(default_on_flag(None));
+        assert!(default_on_flag(Some("1")));
+        assert!(!default_on_flag(Some("0")));
+        assert!(!default_on_flag(Some("off")));
+        assert!(!opt_in_flag(None));
+        assert!(!opt_in_flag(Some("0")));
+        assert!(opt_in_flag(Some("1")));
+        assert!(opt_in_flag(Some("on")));
+    }
+
+    #[test]
+    fn factory_rejects_null_output_upfront() {
+        let missing = [b'x' as u16, 0];
+        assert_eq!(open_file(&FACTORY_OBJECT, missing.as_ptr(), std::ptr::null(), std::ptr::null_mut()), E_INVALIDARG);
+        assert_eq!(create_status_array(&FACTORY_OBJECT, 4, std::ptr::null(), std::ptr::null(), std::ptr::null_mut()), E_INVALIDARG);
+        let desc = QueueDesc { source_type: 0, capacity: 8, priority: 0, name: std::ptr::null(), unknown: 1 };
+        assert_eq!(create_queue(&FACTORY_OBJECT, &desc, std::ptr::null(), std::ptr::null_mut()), E_INVALIDARG);
     }
 }

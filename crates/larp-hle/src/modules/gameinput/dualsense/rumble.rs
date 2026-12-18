@@ -41,6 +41,8 @@ const SHAKE: usize = 0x112_d920;
 const SHAKE_ENTRY: [u8; 12] = [0x48, 0x83, 0xec, 0x38, 0xc5, 0xf2, 0x59, 0x05, 0x64, 0xa8, 0x71, 0x05];
 const TRACKS: usize = 0x223_4860;
 const TRACKS_ENTRY: [u8; 12] = [0x48, 0x83, 0xec, 0x38, 0xc5, 0xf2, 0x59, 0x05, 0x24, 0x39, 0x61, 0x04];
+/// Both helpers' displaced `vmulss` instructions read this same `f32` (`Nerr/larp-nerr` `0e13cf52`).
+const SHAKE_MULTIPLIER: usize = 0x684_8190;
 /// The two-motor submit and the pad-shake manager the helpers hand it.
 const SUBMIT: usize = 0x112_d9d0;
 const MANAGER: usize = 0xab7_78d0;
@@ -127,8 +129,19 @@ fn ps5_shake(v: f32) -> (i32, i32) {
     (level, level)
 }
 
-/// The Xbox build's, exactly as `0x14112d920` makes them.
-fn xbox_shake(v: f32) -> (i32, i32) {
+/// The Xbox build's, exactly as `0x14112d920` makes them (scaling by the
+/// displaced live vibration-slider multiplier before clamping; shared by
+/// gameplay shakes and rumble tracks, leaving `ps5_shake`/`curve`/`xbox_split` untouched).
+fn xbox_shake(intensity: f32) -> (i32, i32) {
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: `install` verified both entries in the mapped retail image; the
+    // title updates this aligned float when the vibration setting changes.
+    let multiplier = unsafe { std::ptr::read_volatile((base + SHAKE_MULTIPLIER) as *const f32) };
+    xbox_levels(intensity, multiplier)
+}
+
+fn xbox_levels(intensity: f32, multiplier: f32) -> (i32, i32) {
+    let v = intensity * multiplier;
     let v = if v.is_nan() || v < 0.0 { 0.0 } else { v.min(1.0) };
     if v == 0.0 {
         return (0, 0);
@@ -182,12 +195,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gameplay_and_tracks_use_the_same_title_multiplier() {
+        for (rva, entry) in [(SHAKE, SHAKE_ENTRY), (TRACKS, TRACKS_ENTRY)] {
+            let disp = i32::from_le_bytes(entry[8..12].try_into().unwrap());
+            assert_eq!((rva + entry.len()).wrapping_add_signed(disp as isize), SHAKE_MULTIPLIER);
+        }
+    }
+
+    #[test]
     fn shake_levels() {
-        assert_eq!(xbox_shake(0.0), (0, 0));
-        assert_eq!(xbox_shake(0.02), (0, 5));
-        assert_eq!(xbox_shake(0.5), (120, 125));
-        assert_eq!(xbox_shake(0.95), (192, 250));
-        assert_eq!(xbox_shake(-1.0), (0, 0));
+        for (intensity, reduced, full, ps5) in [
+            (0.00, (0, 0), (0, 0), 1),
+            (0.05, (0, 4), (0, 13), 13),
+            (0.10, (0, 7), (0, 25), 26),
+            (0.25, (0, 16), (80, 63), 64),
+            (0.50, (0, 32), (120, 125), 128),
+            (0.75, (0, 47), (160, 187), 191),
+            (1.00, (80, 63), (200, 250), 255),
+        ] {
+            assert_eq!(xbox_levels(intensity, 0.25), reduced);
+            assert_eq!(xbox_levels(intensity, 1.0), full);
+            assert_eq!(ps5_shake(intensity), (ps5, ps5));
+        }
+        assert_eq!(xbox_levels(1.0, 0.0), (0, 0));
+        assert_eq!(xbox_levels(2.0, 0.25), (120, 125));
+        assert_eq!(xbox_levels(2.0, 1.0), (200, 250));
+        assert_eq!(xbox_levels(0.02, 1.0), (0, 5));
+        assert_eq!(xbox_levels(0.95, 1.0), (192, 250));
+        assert_eq!(xbox_levels(-1.0, 1.0), (0, 0));
         assert_eq!(ps5_shake(0.02), (6, 6));
         assert_eq!(ps5_shake(0.5), (128, 128));
         assert_eq!(ps5_shake(2.0), (255, 255));
