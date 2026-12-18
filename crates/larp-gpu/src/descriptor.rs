@@ -1174,6 +1174,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(align(16))]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -1191,6 +1192,12 @@ pub(crate) enum View {
     /// followed by the memory address and console fields).
     Placed(bool, [u32; 14], [u32; 16]),
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<View>() == 128);
+    assert!(std::mem::align_of::<View>() == 16);
+    assert!(std::mem::size_of::<Option<View>>() == 128);
+};
 
 impl View {
     /// Whether the view reads buffer memory (constant buffers, buffer views
@@ -1947,13 +1954,57 @@ const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 /// [`normalize_placed_desc`]).
 type Shape = (bool, [u32; 14], [u32; 10]);
 
-/// 64-byte-aligned `OnceLock<Shape>` (`128 B = 2` exact cache lines) stored in
-/// [`SHAPE_PAGES`] so `placed_of` / `shape_at` copies never straddle a third
-/// 64-byte cache line (unlike the old 104-byte stride).
+/// 64-byte-aligned lock-free shape entry (`128 B = 2` exact cache lines) stored
+/// in [`SHAPE_PAGES`] with `words` at offset `0` (32-byte aligned = 3 exact AVX2
+/// vectors) so `cached_shape_number` / `shape_indexed` / `placed_of` never hit
+/// the `+4`/`+60` 64-byte cache-line splits from wrapping `OnceLock<Shape>`.
 #[repr(C, align(64))]
-struct AlignedShape(std::sync::OnceLock<Shape>);
+struct AlignedShape {
+    words: std::cell::UnsafeCell<AlignedShapeWords>,
+    unordered: std::cell::UnsafeCell<bool>,
+    ready: std::sync::atomic::AtomicBool,
+}
+
+// SAFETY: `words` and `unordered` are written at most once under `VIEWS`' write
+// lock before `ready` transitions `false -> true` with `Release` ordering;
+// readers only dereference them after observing `ready == true` with `Acquire`.
+unsafe impl Sync for AlignedShape {}
+
+impl AlignedShape {
+    const fn new() -> Self {
+        Self {
+            words: std::cell::UnsafeCell::new(AlignedShapeWords([0; 24])),
+            unordered: std::cell::UnsafeCell::new(false),
+            ready: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Initializes this slot once while the caller holds `VIEWS`' write lock.
+    fn set_once(&self, unordered: bool, words: AlignedShapeWords) {
+        if self.ready.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        // SAFETY: sole writer under `VIEWS.write()`, unpublished until `Release`.
+        unsafe {
+            self.words.get().write(words);
+            self.unordered.get().write(unordered);
+        }
+        self.ready.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[inline(always)]
+    fn get(&self) -> Option<(&AlignedShapeWords, bool)> {
+        if !self.ready.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        // SAFETY: `Acquire` synchronizes with `Release` in `set_once`, after
+        // which `words` and `unordered` are immutable for the lifetime of the process.
+        Some(unsafe { (&*self.words.get(), *self.unordered.get()) })
+    }
+}
 
 const _: () = {
+    assert!(std::mem::offset_of!(AlignedShape, words) == 0);
     assert!(std::mem::size_of::<AlignedShape>() == 128);
     assert!(std::mem::align_of::<AlignedShape>() == 64);
 };
@@ -1966,8 +2017,9 @@ static SHAPE_PAGES: [std::sync::OnceLock<Box<[AlignedShape]>>; SHAPES / SHAPE_PA
 const SHAPE_PAGE: usize = 1 << 10;
 
 /// The shape numbered `n`.
-fn shape_at(n: usize) -> Option<&'static Shape> {
-    SHAPE_PAGES.get(n / SHAPE_PAGE)?.get()?.get(n % SHAPE_PAGE)?.0.get()
+#[inline(always)]
+fn shape_at(n: usize) -> Option<(&'static AlignedShapeWords, bool)> {
+    SHAPE_PAGES.get(n / SHAPE_PAGE)?.get()?.get(n % SHAPE_PAGE)?.get()
 }
 
 /// The shapes' numbers by their words' hash ([`shape_hash`]), read with no
@@ -1988,13 +2040,19 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
 struct AlignedShapeWords([u32; 24]);
 
 impl AlignedShapeWords {
-    #[cfg(test)]
     #[inline(always)]
     fn from_parts(resource: &[u32; 14], rest: &[u32; 10]) -> Self {
         let mut w = [0u32; 24];
         w[..14].copy_from_slice(resource);
         w[14..].copy_from_slice(rest);
         Self(w)
+    }
+
+    #[inline(always)]
+    fn split_parts(&self) -> (&[u32; 14], &[u32; 10]) {
+        let (res, rest) = self.0.split_at(14);
+        // SAFETY/infallible: `self.0` has length 24, so `res` has len 14 and `rest` has len 10.
+        (res.try_into().unwrap(), rest.try_into().unwrap())
     }
 
     #[inline(always)]
@@ -2192,9 +2250,9 @@ fn shape_tag(h: u64) -> u32 {
     ((h as u32) << SHAPE_TAG_SHIFT) & SHAPE_TAG_MASK
 }
 
-/// The number of `shape`, whose hash is `h`, from [`SHAPE_INDEX`]; the
-/// place for its number if it has none.
-fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
+/// The number of `(unordered, words)`, whose hash is `h`, from [`SHAPE_INDEX`];
+/// the place for its number if it has none.
+fn shape_indexed_words(unordered: bool, words: &AlignedShapeWords, h: u64) -> Result<u32, usize> {
     const _: () = assert!((SHAPES * 2).is_power_of_two());
     const _: () = assert!(SHAPES <= SHAPE_INDEX_MASK as usize);
     let mask = (SHAPES * 2) - 1;
@@ -2207,7 +2265,7 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
         }
         if (entry & SHAPE_TAG_MASK) == tag {
             let n = (entry & SHAPE_INDEX_MASK) - 1;
-            if shape_at(n as usize).is_some_and(|s| *s == *shape) {
+            if shape_at(n as usize).is_some_and(|(w, u)| u == unordered && aligned_words_eq(w, words)) {
                 return Ok(n);
             }
         }
@@ -2239,14 +2297,15 @@ pub(crate) fn shapes_line(frames: f64) {
     );
 }
 
-/// 32-set × 2-way (`64` entries = `8 KiB` = 2 pages per thread, down from
-/// `16 KiB` = 4 pages) 64-byte-aligned inline hot-shape front cache ahead of
-/// `SHAPE_NUMBERS` -> `SHAPE_PAGES`, cutting L1 DTLB pressure in half while
-/// eliminating direct-mapped 2-shape conflict thrashing.
+/// 128-entry direct-mapped (`16 KiB` = 4 pages per thread) 64-byte-aligned
+/// inline hot-shape front cache ahead of `SHAPE_NUMBERS` -> `SHAPE_PAGES`.
+/// Restored from 32-set × 2-way (64 entries, `eb6e965`): halving capacity
+/// doubled conflict misses into `cached_shape_number` (`+0.08%` cycles) while
+/// adding way-select branches (`+0.09%` cycles in `create_placed_srv`) with no
+/// L1 DTLB savings (`40.85 -> 39.77 PTI`).
 /// Each slot is exactly 128 bytes (2 cache lines) with `words: AlignedShapeWords`
 /// at offset 32 (32-byte aligned, zero cache-line splits).
-const HOT_SHAPES_SETS: usize = 32;
-const HOT_SHAPES_WAYS: usize = 2;
+const HOT_SHAPES_LEN: usize = 128;
 
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
@@ -2254,16 +2313,14 @@ struct HotShapeSlot {
     hash: u64,
     stored: u32,
     unordered: bool,
-    /// On way 0 of a set, bit 0 tracks the next victim way (`0` or `1`).
-    victim: u8,
-    _pad: [u8; 18],
+    _pad: [u8; 19],
     words: AlignedShapeWords,
 }
 
 const _: () = {
     assert!(std::mem::offset_of!(HotShapeSlot, words) == 32);
     assert!(std::mem::size_of::<HotShapeSlot>() == 128);
-    assert!(std::mem::size_of::<[[HotShapeSlot; HOT_SHAPES_WAYS]; HOT_SHAPES_SETS]>() == 8192);
+    assert!(std::mem::size_of::<[HotShapeSlot; HOT_SHAPES_LEN]>() == 16384);
 };
 
 impl HotShapeSlot {
@@ -2271,15 +2328,14 @@ impl HotShapeSlot {
         hash: 0,
         stored: 0,
         unordered: false,
-        victim: 0,
-        _pad: [0; 18],
+        _pad: [0; 19],
         words: AlignedShapeWords([0; 24]),
     };
 }
 
 thread_local! {
-    static HOT_SHAPES: std::cell::UnsafeCell<[[HotShapeSlot; HOT_SHAPES_WAYS]; HOT_SHAPES_SETS]> =
-        const { std::cell::UnsafeCell::new([[HotShapeSlot::EMPTY; HOT_SHAPES_WAYS]; HOT_SHAPES_SETS]) };
+    static HOT_SHAPES: std::cell::UnsafeCell<[HotShapeSlot; HOT_SHAPES_LEN]> =
+        const { std::cell::UnsafeCell::new([HotShapeSlot::EMPTY; HOT_SHAPES_LEN]) };
     /// Compact 32 KiB L1-resident TLS cache mapping shape hash -> `(hash_hi32, number + 1)`
     /// (instead of storing 100-byte `Shape` copies = 409 KiB/thread). Verified collision-free
     /// via lock-free read-only `shape_at(number)`.
@@ -2288,117 +2344,119 @@ thread_local! {
     static REFUSED_SHAPES: std::cell::RefCell<Vec<Shape>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Returns the thread's `HOT_SHAPES` set array base via a 1-instruction closure so
+/// Returns the thread's `HOT_SHAPES` base pointer via a 1-instruction closure so
 /// `LocalKey::with` always inlines straight into `create_placed_srv` instead of
 /// compiling out-of-line and spilling all 12 `u64` shape lanes (96 B) to the stack.
 #[inline(always)]
-fn hot_shapes_ptr() -> *mut [HotShapeSlot; HOT_SHAPES_WAYS] {
-    HOT_SHAPES.with(std::cell::UnsafeCell::get).cast::<[HotShapeSlot; HOT_SHAPES_WAYS]>()
+fn hot_shapes_ptr() -> *mut HotShapeSlot {
+    HOT_SHAPES.with(std::cell::UnsafeCell::get).cast::<HotShapeSlot>()
 }
 
 #[inline(always)]
 fn hot_shape_slot_eq_u64s(slot: &HotShapeSlot, lanes: &[u64; 12]) -> bool {
     let sp = slot.words.0.as_ptr().cast::<u64>();
     // SAFETY: `HotShapeSlot::words` is 32-byte aligned and 96 bytes = 12 `u64`s.
-    // Scalar 64-bit loads match the 8-byte lane registers/spills in `create_placed_srv`
-    // (avoiding Zen 4's 8B->32B `vmovdqa` STLF stalls, dynamic `and rsp, -0x20` stack
-    // realignment, and `vzeroupper`) with zero cache-line splits.
+    // Branchless 3-accumulator scalar XOR-OR avoids Zen 4 8B->32B STLF stalls,
+    // dynamic `and rsp, -0x20` realignment, `vzeroupper`, and the 12-branch
+    // sequential chain (`cmp + jne`) on the ~99% hash-match hot path.
     unsafe {
-        *sp == lanes[0]
-            && *sp.add(1) == lanes[1]
-            && *sp.add(2) == lanes[2]
-            && *sp.add(3) == lanes[3]
-            && *sp.add(4) == lanes[4]
-            && *sp.add(5) == lanes[5]
-            && *sp.add(6) == lanes[6]
-            && *sp.add(7) == lanes[7]
-            && *sp.add(8) == lanes[8]
-            && *sp.add(9) == lanes[9]
-            && *sp.add(10) == lanes[10]
-            && *sp.add(11) == lanes[11]
+        let d0 = (*sp ^ lanes[0])
+            | (*sp.add(1) ^ lanes[1])
+            | (*sp.add(2) ^ lanes[2])
+            | (*sp.add(3) ^ lanes[3]);
+        let d1 = (*sp.add(4) ^ lanes[4])
+            | (*sp.add(5) ^ lanes[5])
+            | (*sp.add(6) ^ lanes[6])
+            | (*sp.add(7) ^ lanes[7]);
+        let d2 = (*sp.add(8) ^ lanes[8])
+            | (*sp.add(9) ^ lanes[9])
+            | (*sp.add(10) ^ lanes[10])
+            | (*sp.add(11) ^ lanes[11]);
+        (d0 | d1 | d2) == 0
     }
 }
 
 #[inline(always)]
 fn hot_shape_lookup_u64s(h: u64, unordered: bool, lanes: &[u64; 12]) -> Option<u32> {
-    // SAFETY: leaf TLS access, no re-entrancy; index is masked to `0..HOT_SHAPES_SETS`.
-    let set = unsafe { &*hot_shapes_ptr().add((h as usize) & (HOT_SHAPES_SETS - 1)) };
-    let slot = if set[0].stored != 0 && set[0].hash == h && set[0].unordered == unordered {
-        &set[0]
-    } else if set[1].stored != 0 && set[1].hash == h && set[1].unordered == unordered {
-        &set[1]
+    // SAFETY: leaf TLS access, no re-entrancy; index is masked to `0..HOT_SHAPES_LEN`.
+    let slot = unsafe { &*hot_shapes_ptr().add((h as usize) & (HOT_SHAPES_LEN - 1)) };
+    if slot.hash == h
+        && slot.stored != 0
+        && slot.unordered == unordered
+        && hot_shape_slot_eq_u64s(slot, lanes)
+    {
+        Some(slot.stored - 1)
     } else {
-        return None;
-    };
-    hot_shape_slot_eq_u64s(slot, lanes).then_some(slot.stored - 1)
+        None
+    }
 }
 
 #[inline(always)]
 fn hot_shape_lookup_aligned(h: u64, unordered: bool, words: &AlignedShapeWords) -> Option<u32> {
-    // SAFETY: leaf TLS access, no re-entrancy; index is masked to `0..HOT_SHAPES_SETS`.
-    let set = unsafe { &*hot_shapes_ptr().add((h as usize) & (HOT_SHAPES_SETS - 1)) };
-    let slot = if set[0].stored != 0 && set[0].hash == h && set[0].unordered == unordered {
-        &set[0]
-    } else if set[1].stored != 0 && set[1].hash == h && set[1].unordered == unordered {
-        &set[1]
+    // SAFETY: leaf TLS access, no re-entrancy; index is masked to `0..HOT_SHAPES_LEN`.
+    let slot = unsafe { &*hot_shapes_ptr().add((h as usize) & (HOT_SHAPES_LEN - 1)) };
+    if slot.hash == h
+        && slot.stored != 0
+        && slot.unordered == unordered
+        && aligned_words_eq(&slot.words, words)
+    {
+        Some(slot.stored - 1)
     } else {
-        return None;
-    };
-    aligned_words_eq(&slot.words, words).then_some(slot.stored - 1)
+        None
+    }
 }
 
 #[inline(always)]
 fn hot_shape_lookup(h: u64, shape: &Shape) -> Option<u32> {
-    // SAFETY: leaf TLS access, no re-entrancy; index is masked to `0..HOT_SHAPES_SETS`.
-    let set = unsafe { &*hot_shapes_ptr().add((h as usize) & (HOT_SHAPES_SETS - 1)) };
-    let slot = if set[0].stored != 0 && set[0].hash == h && set[0].unordered == shape.0 {
-        &set[0]
-    } else if set[1].stored != 0 && set[1].hash == h && set[1].unordered == shape.0 {
-        &set[1]
-    } else {
-        return None;
-    };
-    let sw = &slot.words.0;
-    (sw[..14] == shape.1 && sw[14..] == shape.2).then_some(slot.stored - 1)
+    // SAFETY: leaf TLS access, no re-entrancy; index is masked to `0..HOT_SHAPES_LEN`.
+    let slot = unsafe { &*hot_shapes_ptr().add((h as usize) & (HOT_SHAPES_LEN - 1)) };
+    if slot.hash == h && slot.stored != 0 && slot.unordered == shape.0 {
+        let sw = &slot.words.0;
+        if sw[..14] == shape.1 && sw[14..] == shape.2 {
+            return Some(slot.stored - 1);
+        }
+    }
+    None
 }
 
 #[inline(always)]
-fn hot_shape_put(h: u64, shape: &Shape, number: u32) {
-    // SAFETY: leaf TLS access, no re-entrancy; index is masked to `0..HOT_SHAPES_SETS`.
-    let set = unsafe { &mut *hot_shapes_ptr().add((h as usize) & (HOT_SHAPES_SETS - 1)) };
-    let way = if set[0].stored == 0 || (set[0].hash == h && set[0].unordered == shape.0) {
-        set[0].victim = 1;
-        0
-    } else if set[1].stored == 0 || (set[1].hash == h && set[1].unordered == shape.0) {
-        set[0].victim = 0;
-        1
-    } else {
-        let w = usize::from(set[0].victim & 1);
-        set[0].victim = (w ^ 1) as u8;
-        w
-    };
-    let slot = &mut set[way];
+fn hot_shape_put_words(h: u64, unordered: bool, words: &AlignedShapeWords, number: u32) {
+    // SAFETY: leaf TLS access, no re-entrancy; index is masked to `0..HOT_SHAPES_LEN`.
+    let slot = unsafe { &mut *hot_shapes_ptr().add((h as usize) & (HOT_SHAPES_LEN - 1)) };
     slot.hash = h;
     slot.stored = number + 1;
-    slot.unordered = shape.0;
-    slot.words.0[..14].copy_from_slice(&shape.1);
-    slot.words.0[14..].copy_from_slice(&shape.2);
+    slot.unordered = unordered;
+    slot.words = *words;
+}
+
+#[cfg(test)]
+#[inline(always)]
+fn hot_shape_put(h: u64, shape: &Shape, number: u32) {
+    let words = AlignedShapeWords::from_parts(&shape.1, &shape.2);
+    hot_shape_put_words(h, shape.0, &words, number);
 }
 
 /// A cached shape number, or a cached refusal when the bounded shape table
 /// cannot represent the shape. `None` means this thread has not cached it.
 #[inline]
-fn cached_shape_number(kept: &[(u32, u32)], at: usize, h: u64, shape: &Shape) -> Option<Option<u32>> {
+fn cached_shape_number(
+    kept: &[(u32, u32)],
+    at: usize,
+    h: u64,
+    unordered: bool,
+    words: &AlignedShapeWords,
+) -> Option<Option<u32>> {
     let &(tag, stored) = kept.get(at)?;
     if stored == 0 || tag != (h >> 32) as u32 {
         return None;
     }
     if stored == SHAPE_REFUSED {
-        return REFUSED_SHAPES.with_borrow(|r| r.contains(shape).then_some(None));
+        let shape = words.to_shape(unordered);
+        return REFUSED_SHAPES.with_borrow(|r| r.contains(&shape).then_some(None));
     }
     let number = stored - 1;
-    if shape_at(number as usize) == Some(shape) {
-        hot_shape_put(h, shape, number);
+    if shape_at(number as usize).is_some_and(|(w, u)| u == unordered && aligned_words_eq(w, words)) {
+        hot_shape_put_words(h, unordered, words, number);
         Some(Some(number))
     } else {
         None
@@ -2406,17 +2464,18 @@ fn cached_shape_number(kept: &[(u32, u32)], at: usize, h: u64, shape: &Shape) ->
 }
 
 /// Remember a positive or negative shape-number lookup in the thread-local cache.
-fn remember_shape_number(shape: &Shape, h: u64, at: usize, number: u32) {
+fn remember_shape_number(unordered: bool, words: &AlignedShapeWords, h: u64, at: usize, number: u32) {
     let tag = (h >> 32) as u32;
     let stored = if number == SHAPE_REFUSED {
+        let shape = words.to_shape(unordered);
         REFUSED_SHAPES.with_borrow_mut(|r| {
-            if r.len() < 64 && !r.contains(shape) {
-                r.push(*shape);
+            if r.len() < 64 && !r.contains(&shape) {
+                r.push(shape);
             }
         });
         SHAPE_REFUSED
     } else {
-        hot_shape_put(h, shape, number);
+        hot_shape_put_words(h, unordered, words, number);
         number + 1
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
@@ -2425,6 +2484,52 @@ fn remember_shape_number(shape: &Shape, h: u64, at: usize, number: u32) {
         }
         kept[at] = (tag, stored);
     });
+}
+
+/// The number of `(unordered, words)` (with precomputed hash `h`) from the
+/// thread's cache, [`SHAPE_INDEX`], or under [`VIEWS`]' lock only for a new shape.
+fn shape_number_hashed_words(unordered: bool, words: &AlignedShapeWords, h: u64) -> Option<u32> {
+    #[cfg(feature = "diagnostics")]
+    let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(number) = hot_shape_lookup_aligned(h, unordered, words) {
+        #[cfg(feature = "diagnostics")]
+        had(0);
+        return Some(number);
+    }
+    let at = h as usize & (SHAPE_NUMBERS_KEPT - 1);
+    match SHAPE_NUMBERS.with_borrow(|kept| cached_shape_number(kept, at, h, unordered, words)) {
+        Some(Some(number)) => {
+            #[cfg(feature = "diagnostics")]
+            had(0);
+            return Some(number);
+        }
+        Some(None) => return None,
+        None => {}
+    }
+    let n = match shape_indexed_words(unordered, words, h) {
+        Ok(n) => {
+            #[cfg(feature = "diagnostics")]
+            had(1);
+            n
+        }
+        Err(_) => {
+            #[cfg(feature = "diagnostics")]
+            had(2);
+            match VIEWS
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .shape_words(unordered, *words, h)
+            {
+                Some(n) => n,
+                None => {
+                    remember_shape_number(unordered, words, h, at, SHAPE_REFUSED);
+                    return None;
+                }
+            }
+        }
+    };
+    remember_shape_number(unordered, words, h, at, n);
+    Some(n)
 }
 
 /// The number of `shape` (with precomputed hash `h`) from the thread's cache,
@@ -2437,43 +2542,11 @@ fn shape_number_hashed(shape: &Shape, h: u64) -> Option<u32> {
         had(0);
         return Some(number);
     }
-    let at = h as usize & (SHAPE_NUMBERS_KEPT - 1);
-    match SHAPE_NUMBERS.with_borrow(|kept| cached_shape_number(kept, at, h, shape)) {
-        Some(Some(number)) => {
-            #[cfg(feature = "diagnostics")]
-            had(0);
-            return Some(number);
-        }
-        Some(None) => return None,
-        None => {}
-    }
-    let n = match shape_indexed(shape, h) {
-        Ok(n) => {
-            #[cfg(feature = "diagnostics")]
-            had(1);
-            n
-        }
-        Err(_) => {
-            #[cfg(feature = "diagnostics")]
-            had(2);
-            match VIEWS
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .shape(*shape, h)
-            {
-                Some(n) => n,
-                None => {
-                    remember_shape_number(shape, h, at, SHAPE_REFUSED);
-                    return None;
-                }
-            }
-        }
-    };
-    remember_shape_number(shape, h, at, n);
-    Some(n)
+    let words = AlignedShapeWords::from_parts(&shape.1, &shape.2);
+    shape_number_hashed_words(shape.0, &words, h)
 }
 
-/// The number of `shape` ([`Views::shape`]): from the thread's own list
+/// The number of `shape` ([`Views::shape_words`]): from the thread's own list
 /// where it is there, else from [`SHAPE_INDEX`], and under [`VIEWS`]' lock
 /// only for a shape that has none yet.
 fn shape_number(shape: &Shape) -> Option<u32> {
@@ -2483,24 +2556,29 @@ fn shape_number(shape: &Shape) -> Option<u32> {
 
 /// Inserts a shape whose hash `h` already missed both TLS and [`SHAPE_INDEX`]
 /// (from [`shape_known`]) under [`VIEWS`]' lock without re-hashing or re-probing.
-fn shape_insert_missed(shape: &Shape, h: u64) -> Option<u32> {
+fn shape_insert_missed_words(unordered: bool, words: &AlignedShapeWords, h: u64) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     SHAPES_NUMBERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let at = h as usize & (SHAPE_NUMBERS_KEPT - 1);
     match VIEWS
         .write()
         .unwrap_or_else(|e| e.into_inner())
-        .shape(*shape, h)
+        .shape_words(unordered, *words, h)
     {
         Some(n) => {
-            remember_shape_number(shape, h, at, n);
+            remember_shape_number(unordered, words, h, at, n);
             Some(n)
         }
         None => {
-            remember_shape_number(shape, h, at, SHAPE_REFUSED);
+            remember_shape_number(unordered, words, h, at, SHAPE_REFUSED);
             None
         }
     }
+}
+
+fn shape_insert_missed(shape: &Shape, h: u64) -> Option<u32> {
+    let words = AlignedShapeWords::from_parts(&shape.1, &shape.2);
+    shape_insert_missed_words(shape.0, &words, h)
 }
 
 /// Checks whether `shape` already has a permanent shape number without allocating one.
@@ -2513,25 +2591,26 @@ fn shape_known(shape: &Shape, h: u64) -> Option<Option<u32>> {
         had(0);
         return Some(Some(number));
     }
-    shape_known_slow(shape, h)
+    let words = AlignedShapeWords::from_parts(&shape.1, &shape.2);
+    shape_known_slow_words(shape.0, &words, h)
 }
 
 #[inline(never)]
-fn shape_known_slow(shape: &Shape, h: u64) -> Option<Option<u32>> {
+fn shape_known_slow_words(unordered: bool, words: &AlignedShapeWords, h: u64) -> Option<Option<u32>> {
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let at = h as usize & (SHAPE_NUMBERS_KEPT - 1);
-    if let Some(cached) = SHAPE_NUMBERS.with_borrow(|kept| cached_shape_number(kept, at, h, shape)) {
+    if let Some(cached) = SHAPE_NUMBERS.with_borrow(|kept| cached_shape_number(kept, at, h, unordered, words)) {
         #[cfg(feature = "diagnostics")]
         if cached.is_some() {
             had(0);
         }
         return Some(cached);
     }
-    if let Ok(n) = shape_indexed(shape, h) {
+    if let Ok(n) = shape_indexed_words(unordered, words, h) {
         #[cfg(feature = "diagnostics")]
         had(1);
-        remember_shape_number(shape, h, at, n);
+        remember_shape_number(unordered, words, h, at, n);
         return Some(Some(n));
     }
     None
@@ -2539,14 +2618,14 @@ fn shape_known_slow(shape: &Shape, h: u64) -> Option<Option<u32>> {
 
 #[cold]
 #[inline(never)]
-fn named_words_cold(shape: &Shape, h: u64, address: u64, view: View) -> Option<[u32; 2]> {
+fn named_words_cold(unordered: bool, words: &AlignedShapeWords, h: u64, address: u64, view: View) -> Option<[u32; 2]> {
     if !stage::per_frame(&view) || setnames::recurring(h) {
-        return shape_insert_missed(shape, h).map(|n| placed_words(n, address));
+        return shape_insert_missed_words(unordered, words, h).map(|n| placed_words(n, address));
     }
     if let Some(name) = setnames::name(&view) {
         return Some(placed_words(setnames::FRAMED_SHAPE, name));
     }
-    shape_insert_missed(shape, h).map(|n| placed_words(n, address))
+    shape_insert_missed_words(unordered, words, h).map(|n| placed_words(n, address))
 }
 
 fn named_words(view: &View, shape: &Shape, address: u64) -> Option<[u32; 2]> {
@@ -2714,8 +2793,9 @@ pub(super) fn placed_buffer_shape(i: u32, generation: u32) -> Option<(bool, u64,
     }
     let payload = payload(i, generation);
     let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-    let (unordered, resource, rest) = shape_at((payload >> PLACED_ADDRESS_BITS) as usize)?;
-    (resource[0] == 1).then_some((*unordered, address, resource, rest))
+    let (words, unordered) = shape_at((payload >> PLACED_ADDRESS_BITS) as usize)?;
+    let (resource, rest) = words.split_parts();
+    (resource[0] == 1).then_some((unordered, address, resource, rest))
 }
 
 /// The view of placed memory [`placed_words`] named, or of a mip handle
@@ -2727,7 +2807,8 @@ fn placed_of(i: u32, generation: u32) -> Option<View> {
         return setnames::view(bits);
     }
     let address = if generation >> KIND_SHIFT == MIP { crate::mips::from_record(bits) } else { bits };
-    let &(unordered, resource, rest) = shape_at((payload >> PLACED_ADDRESS_BITS) as usize)?;
+    let (words, unordered) = shape_at((payload >> PLACED_ADDRESS_BITS) as usize)?;
+    let (resource, rest) = words.split_parts();
     let desc = [
         rest[0],
         rest[1],
@@ -2746,7 +2827,7 @@ fn placed_of(i: u32, generation: u32) -> Option<View> {
         0,
         0,
     ];
-    Some(View::Placed(unordered, resource, desc))
+    Some(View::Placed(unordered, *resource, desc))
 }
 
 /// The record words that name the view of the mip handle `handle` with
@@ -2778,11 +2859,11 @@ fn ownerless_cap() -> usize {
 }
 
 impl Views {
-    /// The number of `shape`, a new one if it is not there yet; `None` when
-    /// the shapes are full (the view is then a table entry).
-    fn shape(&mut self, shape: Shape, h: u64) -> Option<u32> {
+    /// The number of `(unordered, words)`, a new one if it is not there yet;
+    /// `None` when the shapes are full (the view is then a table entry).
+    fn shape_words(&mut self, unordered: bool, words: AlignedShapeWords, h: u64) -> Option<u32> {
         // (Another thread may have numbered it since the caller looked.)
-        let place = match shape_indexed(&shape, h) {
+        let place = match shape_indexed_words(unordered, &words, h) {
             Ok(n) => return Some(n),
             Err(place) => place,
         };
@@ -2791,8 +2872,8 @@ impl Views {
         }
         let at = self.shapes;
         let page = SHAPE_PAGES[at / SHAPE_PAGE]
-            .get_or_init(|| (0..SHAPE_PAGE).map(|_| AlignedShape(std::sync::OnceLock::new())).collect());
-        let _ = page[at % SHAPE_PAGE].0.set(shape);
+            .get_or_init(|| (0..SHAPE_PAGE).map(|_| AlignedShape::new()).collect());
+        page[at % SHAPE_PAGE].set_once(unordered, words);
         self.shapes += 1;
         SHAPE_INDEX[place].store(shape_tag(h) | (at as u32 + 1), std::sync::atomic::Ordering::Release);
         bound::shapes_reached(self.shapes);
@@ -3080,10 +3161,9 @@ fn words_for_placed_buffer_srv_miss(
     h: u64,
     address: u64,
 ) -> [u32; 2] {
-    let shape = words24.to_shape(false);
     if address >> PLACED_ADDRESS_BITS == 0 {
         if setnames::on() {
-            match shape_known_slow(&shape, h) {
+            match shape_known_slow_words(false, words24, h) {
                 Some(Some(n)) => {
                     #[cfg(feature = "diagnostics")]
                     NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3092,14 +3172,14 @@ fn words_for_placed_buffer_srv_miss(
                 Some(None) => {}
                 None => {
                     let view = placed_srv_view_from_words(&words24.0, address);
-                    if let Some(words) = named_words_cold(&shape, h, address, view) {
+                    if let Some(words) = named_words_cold(false, words24, h, address, view) {
                         #[cfg(feature = "diagnostics")]
                         NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         return words;
                     }
                 }
             }
-        } else if let Some(n) = shape_number_hashed(&shape, h) {
+        } else if let Some(n) = shape_number_hashed_words(false, words24, h) {
             #[cfg(feature = "diagnostics")]
             NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return placed_words(n, address);
@@ -3197,7 +3277,7 @@ pub(crate) fn views_kept() -> [u64; 8] {
         views.index.len(),
         views.list.len() - views.list.free_len() - views.placed_free.len()
     );
-    let shape = size_of::<std::sync::OnceLock<Shape>>() as u64;
+    let shape = size_of::<AlignedShape>() as u64;
     let (constants, placed) = views.list.count_kinds();
     [
         views.list.len() as u64,
@@ -3880,6 +3960,47 @@ pub(crate) fn view(handle: u64) -> Option<View> {
         return None;
     }
     view_at(i, generation)
+}
+
+/// Fast check equivalent to
+/// `matches!(view(handle), Some(View::Placed(_, resource, _)) if resource[0] == 1)`
+/// without constructing or cloning a 128-byte [`View`] on the hot `heap_pass`
+/// `defer_taken` path.
+pub(crate) fn is_live_placed_buffer(handle: u64) -> bool {
+    if handle == 0 {
+        return false;
+    }
+    let [tag, i, generation] = read_record::<3>(handle);
+    if tag != VIEW_TAG {
+        return false;
+    }
+    match generation >> KIND_SHIFT {
+        0 => {
+            if !bound::placed_active() {
+                let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+                let Some((view, current)) = views.list.get(i) else {
+                    return false;
+                };
+                return current == generation
+                    && matches!(view, View::Placed(_, resource, _) if resource[0] == 1);
+            }
+            matches!(view_at(i, generation), Some(View::Placed(_, resource, _)) if resource[0] == 1)
+        }
+        CONSTANT => false,
+        PLACED => {
+            if is_ring_named(i, generation) {
+                let bits = payload(i, generation) & ((1 << PLACED_ADDRESS_BITS) - 1);
+                matches!(setnames::view(bits), Some(View::Placed(_, resource, _)) if resource[0] == 1)
+            } else {
+                placed_buffer_shape(i, generation).is_some()
+            }
+        }
+        MIP => {
+            let p = payload(i, generation);
+            shape_at((p >> PLACED_ADDRESS_BITS) as usize).is_some_and(|(w, _)| w.0[0] == 1)
+        }
+        _ => false,
+    }
 }
 
 /// The address in the record words `i` and `generation`, if they name a
@@ -5125,7 +5246,7 @@ mod null_view_tests {
     }
 
     #[test]
-    fn hot_shape_2way_lookup_detects_single_bit_diffs_and_retains_set_collisions() {
+    fn hot_shape_direct_mapped_detects_single_bit_diffs_and_aligned_shape_roundtrips() {
         let mut raw_res = [0u32; 14];
         raw_res[0] = 1;
         raw_res[4] = 4096;
@@ -5139,7 +5260,8 @@ mod null_view_tests {
         let (lanes, addr) = unsafe { load_placed_buffer_srv_lanes(raw_res.as_ptr(), raw_desc.as_ptr()) };
         assert_eq!(addr, 0x1000);
         let h = shape_hash_u64s(false, &lanes);
-        let shape = AlignedShapeWords::from_u64s(lanes).to_shape(false);
+        let words = AlignedShapeWords::from_u64s(lanes);
+        let shape = words.to_shape(false);
         assert_eq!(h, shape_hash(&shape));
         hot_shape_put(h, &shape, 777);
         assert_eq!(hot_shape_lookup_u64s(h, false, &lanes), Some(777));
@@ -5149,20 +5271,22 @@ mod null_view_tests {
             flipped[lane] ^= 1u64 << 17;
             assert_eq!(hot_shape_lookup_u64s(h, false, &flipped), None, "lane {lane} mismatch must miss");
         }
-        // 2-way set retention: two distinct shapes mapping to the same set (`h2 & 31 == h & 31`)
-        // both remain resident simultaneously without evicting each other.
+        // Two distinct indices across the 128-entry direct-mapped table coexist without evicting each other.
         let mut lanes2 = lanes;
         lanes2[10] ^= 0x5555;
         let shape2 = AlignedShapeWords::from_u64s(lanes2).to_shape(false);
-        let h2 = (h & (HOT_SHAPES_SETS as u64 - 1)) | ((h ^ 0x1234_5678_9ABC_DE00) & !(HOT_SHAPES_SETS as u64 - 1));
-        assert_ne!(h2, h);
+        let h2 = h.wrapping_add(64); // collides in a 64-entry table, distinct in 128-entry direct-mapped
         hot_shape_put(h2, &shape2, 888);
         assert_eq!(hot_shape_lookup_u64s(h, false, &lanes), Some(777));
         assert_eq!(hot_shape_lookup_u64s(h2, false, &lanes2), Some(888));
-        // Updating an existing entry in-place keeps the peer way resident.
-        hot_shape_put(h, &shape, 779);
-        assert_eq!(hot_shape_lookup_u64s(h, false, &lanes), Some(779));
-        assert_eq!(hot_shape_lookup_u64s(h2, false, &lanes2), Some(888));
+        // `AlignedShape` stores `words` at offset 0 (64B-aligned) and publishes once lock-free.
+        let entry = AlignedShape::new();
+        assert!(entry.get().is_none());
+        entry.set_once(false, words);
+        let (got_words, got_u) = entry.get().expect("published AlignedShape");
+        assert!(!got_u);
+        assert!(aligned_words_eq(got_words, &words));
+        assert_eq!(got_words.split_parts(), (&shape.1, &shape.2));
     }
 
     #[test]
