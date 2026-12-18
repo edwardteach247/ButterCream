@@ -247,8 +247,9 @@ mod host {
         RtlAddFunctionTable,
     };
     use windows_sys::Win32::System::Memory::{
-        MEM_IMAGE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
-        PAGE_EXECUTE_WRITECOPY, PAGE_READWRITE, VirtualProtect, VirtualQuery,
+        MEM_IMAGE, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
+        PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_READWRITE, VirtualProtect,
+        VirtualQuery,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -416,6 +417,22 @@ mod host {
         written
     }
 
+    /// Accepts standard `MEM_IMAGE` executable pages as well as `MEM_PRIVATE`
+    /// executable pages inside a manually mapped PE image (e.g. `2 MiB MEM_LARGE_PAGES`
+    /// or `LARP_MANUAL_MAP_TEST`), while rejecting unmapped private JIT/heap pages and
+    /// any non-executable protection.
+    pub(super) fn is_executable_image_region(
+        mem_type: u32,
+        protect: u32,
+        in_mapped: bool,
+    ) -> bool {
+        (mem_type == MEM_IMAGE || (mem_type == MEM_PRIVATE && in_mapped))
+            && matches!(
+                protect & 0xFF,
+                PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+            )
+    }
+
     fn in_image_code(at: u64) -> bool {
         // SAFETY: MEMORY_BASIC_INFORMATION is plain data.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -428,10 +445,10 @@ mod host {
             )
         };
         got != 0
-            && info.Type == MEM_IMAGE
-            && matches!(
-                info.Protect & 0xFF,
-                PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+            && is_executable_image_region(
+                info.Type,
+                info.Protect,
+                info.Type == MEM_PRIVATE && crate::windows::in_mapped_image(at),
             )
     }
 
@@ -450,6 +467,7 @@ mod host {
             page = fresh as u64;
             used = 0;
             PAGE.store(page, Relaxed);
+            USED.store(0, Relaxed);
         }
         let thunk = page + used as u64;
         let rva = |offset: usize| (thunk - page) as u32 + offset as u32;
@@ -489,7 +507,9 @@ mod host {
             }
             std::ptr::copy_nonoverlapping(slot.bytes.as_ptr(), thunk as *mut u8, slot.bytes.len());
             std::ptr::copy_nonoverlapping(table.as_ptr(), functions, count);
-            VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut was);
+            if VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut was) == 0 {
+                return Err("its thunk page cannot be made executable");
+            }
             FlushInstructionCache(GetCurrentProcess(), thunk as _, SLOT);
         }
         USED.store((used + SLOT) as u64, Relaxed);
@@ -613,6 +633,41 @@ mod tests {
                 (0, 0, 0)
             );
             assert!(slot.functions + 24 <= SLOT);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn executable_image_region_accepts_large_page_private_mapped_images() {
+        use super::host::is_executable_image_region;
+        use windows_sys::Win32::System::Memory::{
+            MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, PAGE_EXECUTE, PAGE_EXECUTE_READ,
+            PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_NOACCESS, PAGE_NOCACHE,
+            PAGE_READONLY, PAGE_READWRITE,
+        };
+
+        // Standard LoadLibraryExW image (`MEM_IMAGE`) with executable readable protections.
+        for prot in [PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY] {
+            assert!(is_executable_image_region(MEM_IMAGE, prot, false));
+            assert!(is_executable_image_region(MEM_IMAGE, prot, true));
+            assert!(is_executable_image_region(MEM_IMAGE, prot | PAGE_NOCACHE, false));
+        }
+
+        // Manually mapped `2 MiB MEM_LARGE_PAGES` / `LARP_MANUAL_MAP_TEST` (`MEM_PRIVATE`)
+        // inside a tracked PE image span MUST be accepted so Intel CPUs patch instead of VEH-emulating.
+        for prot in [PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY] {
+            assert!(is_executable_image_region(MEM_PRIVATE, prot, true));
+            assert!(is_executable_image_region(MEM_PRIVATE, prot | PAGE_NOCACHE, true));
+            // Arbitrary `MEM_PRIVATE` memory outside mapped PE images MUST remain rejected.
+            assert!(!is_executable_image_region(MEM_PRIVATE, prot, false));
+            // File/section mappings (`MEM_MAPPED`) are never accepted.
+            assert!(!is_executable_image_region(MEM_MAPPED, prot, true));
+        }
+
+        // Non-executable (or execute-only unreadable) protections MUST always be rejected.
+        for bad in [0, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_EXECUTE] {
+            assert!(!is_executable_image_region(MEM_IMAGE, bad, true));
+            assert!(!is_executable_image_region(MEM_PRIVATE, bad, true));
         }
     }
 
