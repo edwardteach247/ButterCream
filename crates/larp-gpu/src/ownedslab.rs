@@ -835,8 +835,13 @@ fn reuse_env_enabled() -> bool {
     })
 }
 
+#[inline]
+const fn reuse_enabled_for(wired: bool, env_on: bool) -> bool {
+    wired && env_on
+}
+
 fn reuse_enabled() -> bool {
-    ZERO_FLUSH_WIRED.load(Acquire) && reuse_env_enabled()
+    reuse_enabled_for(ZERO_FLUSH_WIRED.load(Acquire), reuse_env_enabled())
 }
 
 fn budget_gate_enabled() -> bool {
@@ -1273,8 +1278,13 @@ mod tests {
         assert_eq!(second.heap_id, first.heap_id);
         drop((first, second));
         assert_eq!(tight_slabs.counts.reserved.load(Relaxed), 0);
-        // Safety latch stays off until `host.rs` calls `mark_zero_flush_wired()`.
-        assert!(!reuse_enabled());
+        // Safety latch stays off until `host.rs` calls `mark_zero_flush_wired()`;
+        // an earlier live test in the same binary may have already initialized
+        // `Host`, so verify both the pure latch rule and its live atomic coupling.
+        assert!(!reuse_enabled_for(false, true));
+        assert!(!reuse_enabled_for(true, false));
+        assert!(reuse_enabled_for(true, true));
+        assert_eq!(reuse_enabled(), ZERO_FLUSH_WIRED.load(Acquire) && reuse_env_enabled());
     }
 
     #[test]

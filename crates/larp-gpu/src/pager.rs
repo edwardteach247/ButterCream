@@ -87,7 +87,7 @@
 //! slots all handed out), and one that does not match is refused and said
 //! loudly ([`breach`]).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 use std::time::Duration;
@@ -597,6 +597,25 @@ const SOFT_GEN_STEP: u64 = 1u64 << 16;
 const SOFT_QUEUED_BIT: u64 = 1u64 << 63;
 const SOFT_GEN_MASK: u64 = !(SOFT_QUEUED_BIT | SOFT_SUB_MASK);
 
+/// Calm-RAM hysteresis for `LARP_DECOMMIT_UPLOADED=1` (`C19-2`):
+/// When total physical RAM exceeds `SOFT_CALM_MIN_TOTAL_RAM` (>20 GiB, keeping
+/// 8 GB and 16 GB systems strictly aggressive at 0 ms), available physical RAM
+/// and commit headroom are both `>= WARM_HEADROOM_NORMAL` (6 GiB),
+/// `commit_pressure::current() == Normal`, and `memman::budget_hint() != BUDGET_SOFT`,
+/// hold newly uploaded texture pages in a bounded deferred queue for
+/// `SOFT_CALM_COOLDOWN_MS` (10 s) up to `SOFT_CALM_DEFER_CAP` (256 MiB).
+/// Short-lived streaming textures freed during that window return cleanly to
+/// `WarmPool` with zero `VirtualFree(MEM_DECOMMIT)` and zero `dstorage::inflate_into`
+/// demand-zero `KiPageFault`s; long-lived textures still age out and coalesce
+/// into contiguous multi-64KiB `VirtualFree` runs; any pressure transition
+/// flushes the entire deferred queue immediately.
+const SOFT_CALM_COOLDOWN_MS: u64 = 10_000;
+const SOFT_CALM_DEFER_CAP: usize = 256 << 20;
+const SOFT_CALM_MIN_TOTAL_RAM: u64 = 20 << 30;
+/// Maximum contiguous 64 KiB pages coalesced into one `VirtualFree` call
+/// (`<= 64` guarantees every `PAGE_LOCKS[idx & 63]` stripe in the run is unique).
+const SOFT_MAX_COALESCE_PAGES: usize = 64;
+
 struct SoftMeta {
     base: usize,
     pages: usize,
@@ -727,6 +746,44 @@ fn install_soft_decommit_veh() {
 /// Enqueues strictly interior 4 KiB pages of `[at, at + len)` for off-thread
 /// `VirtualFree(MEM_DECOMMIT)` on `larp-vm-reaper`, stamping each 64 KiB page's
 /// `SOFT_QUEUED_BIT` and ownership generation so freeing/reallocation never races.
+/// Pure policy deciding whether uploaded-page soft-decommit runs immediately
+/// (`0 ms`, aggressive) or waits `SOFT_CALM_COOLDOWN_MS` on calm `>20 GiB` hosts.
+fn soft_decommit_cooldown_ms(
+    total_phys: Option<u64>,
+    avail_phys: Option<u64>,
+    commit: Option<(u64, u64)>,
+    commit_level: crate::commit_pressure::CommitPressure,
+    memman_hint: u8,
+) -> u64 {
+    if commit_level != crate::commit_pressure::CommitPressure::Normal
+        || memman_hint == crate::memman::BUDGET_SOFT
+    {
+        return 0;
+    }
+    let Some(total) = total_phys else {
+        return 0;
+    };
+    if total <= SOFT_CALM_MIN_TOTAL_RAM {
+        return 0;
+    }
+    let Some(avail) = avail_phys else {
+        return 0;
+    };
+    let commit_headroom = commit.map(|(used, limit)| limit.saturating_sub(used));
+    let min_headroom = match commit_headroom {
+        Some(c) => avail.min(c),
+        None => avail,
+    };
+    if min_headroom < WARM_HEADROOM_NORMAL {
+        0
+    } else {
+        SOFT_CALM_COOLDOWN_MS
+    }
+}
+
+/// Enqueues strictly interior 4 KiB pages of `[at, at + len)` for off-thread
+/// `VirtualFree(MEM_DECOMMIT)` on `larp-vm-reaper`, stamping each 64 KiB page's
+/// `SOFT_QUEUED_BIT` and ownership generation so freeing/reallocation never races.
 pub(crate) fn enqueue_soft_decommit(at: usize, len: usize) -> u64 {
     if len < 4096 || !decommit_uploaded_enabled() {
         return 0;
@@ -742,7 +799,7 @@ pub(crate) fn enqueue_soft_decommit(at: usize, len: usize) -> u64 {
     if start >= end || start < sm.base || end > sm.base + sm.pages * PAGE {
         return 0;
     }
-    let mut jobs: Vec<(u32, u16, u64)> = Vec::new();
+    let mut jobs: Vec<(u32, u16, u64, usize)> = Vec::new();
     let mut queued_bytes = 0u64;
     let mut cur = start;
     while cur < end {
@@ -764,20 +821,32 @@ pub(crate) fn enqueue_soft_decommit(at: usize, len: usize) -> u64 {
             }
         };
         if let Some(g) = snap_gen {
-            jobs.push((p64 as u32, sub_mask, g));
-            queued_bytes += (count_sub * 4096) as u64;
+            let bytes = count_sub * 4096;
+            jobs.push((p64 as u32, sub_mask, g, bytes));
+            queued_bytes += bytes as u64;
         }
         cur = page_end;
     }
     if !jobs.is_empty() {
+        let cooldown_ms = cached_soft_cooldown_ms();
         let r = vm_reaper();
-        let mut q = r.queue.lock().unwrap_or_else(|e| e.into_inner());
-        let was_empty = q.is_empty();
-        for (p64, sub_mask, snap_gen) in jobs {
-            q.push(ReapJob::Soft { p64, sub_mask, snap_gen });
-        }
+        let mut q = r.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let should_wake = if cooldown_ms == 0 {
+            let was_idle = q.queue.is_empty();
+            for (p64, sub_mask, snap_gen, _) in jobs {
+                q.queue.push(ReapJob::Soft { p64, sub_mask, snap_gen });
+            }
+            was_idle
+        } else {
+            let was_empty = q.deferred.is_empty() && q.queue.is_empty();
+            let ready_at_ms = crate::host::now_ms().saturating_add(cooldown_ms);
+            for (p64, sub_mask, snap_gen, bytes) in jobs {
+                q.deferred.push(DeferredSoft { p64, sub_mask, snap_gen, bytes, ready_at_ms });
+            }
+            was_empty || q.deferred.bytes > SOFT_CALM_DEFER_CAP
+        };
         drop(q);
-        if was_empty {
+        if should_wake {
             r.wake.notify_one();
         }
     }
@@ -906,27 +975,132 @@ fn execute_soft_decommit(p64: u32, sub_mask: u16, snap_gen: u64) {
         let bytes = (run as usize) * 4096;
         // SAFETY: interior 4 KiB pages of live uploaded chunk; VEH guards any fault.
         if unsafe { VirtualFree(addr as *mut _, bytes, MEM_DECOMMIT) } != 0 {
-            COMMITTED.fetch_sub(bytes as u64, Relaxed);
-            let total = SOFT_DECOMMIT_BYTES.fetch_add(bytes as u64, Relaxed) + bytes as u64;
-            add(DECOMMITS, 1);
-            // Periodic release-visible telemetry every 256 MiB peak milestone (1 atomic load fast path).
-            static PEAK_MILESTONE: AtomicU64 = AtomicU64::new(0);
-            let step = total >> 28; // 256 MiB chunks
-            if step > PEAK_MILESTONE.load(Relaxed) {
-                let prev = PEAK_MILESTONE.fetch_max(step, Relaxed);
-                if step > prev {
-                    tracing::info!(
-                        soft_decommitted_mb = total >> 20,
-                        arena_committed_mb = COMMITTED.load(Relaxed) >> 20,
-                        write_faults = SOFT_WRITE_FAULTS.load(Relaxed),
-                        read_faults = SOFT_READ_FAULTS.load(Relaxed),
-                        geom_tripped = GEOMETRY_DECOMMIT_TRIPPED.load(Relaxed),
-                        "pager: soft-decommit milestone"
-                    );
-                }
-            }
+            record_soft_decommit_bytes(bytes as u64);
         } else {
             sm.meta[idx].fetch_and(!u64::from(run_mask), Ordering::Release);
+        }
+    }
+}
+
+/// Logs periodic soft-decommit telemetry every 256 MiB peak milestone (1 atomic load fast path).
+#[inline]
+fn record_soft_decommit_bytes(bytes: u64) {
+    COMMITTED.fetch_sub(bytes, Relaxed);
+    let total = SOFT_DECOMMIT_BYTES.fetch_add(bytes, Relaxed) + bytes;
+    add(DECOMMITS, 1);
+    static PEAK_MILESTONE: AtomicU64 = AtomicU64::new(0);
+    let step = total >> 28; // 256 MiB chunks
+    if step > PEAK_MILESTONE.load(Relaxed) {
+        let prev = PEAK_MILESTONE.fetch_max(step, Relaxed);
+        if step > prev {
+            tracing::info!(
+                soft_decommitted_mb = total >> 20,
+                arena_committed_mb = COMMITTED.load(Relaxed) >> 20,
+                write_faults = SOFT_WRITE_FAULTS.load(Relaxed),
+                read_faults = SOFT_READ_FAULTS.load(Relaxed),
+                geom_tripped = GEOMETRY_DECOMMIT_TRIPPED.load(Relaxed),
+                "pager: soft-decommit milestone"
+            );
+        }
+    }
+}
+
+/// Executes a batch of `ReapJob::Soft` entries, coalescing contiguous full-64KiB
+/// pages (`sub_mask == 0xFFFF`, up to `SOFT_MAX_COALESCE_PAGES = 64` = 4 MiB)
+/// into a single `VirtualFree(MEM_DECOMMIT)` syscall while holding strictly
+/// unique ascending `PAGE_LOCKS` read guards (deadlock-free with single-stripe
+/// writers in `clear_pages_soft_on_free` / VEH / `ensure_small_slots_committed`).
+fn execute_soft_decommit_batch(jobs: &[(u32, u16, u64)]) {
+    use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
+    if jobs.is_empty() {
+        return;
+    }
+    let Some(sm) = SOFT_META.get() else {
+        return;
+    };
+    let mut i = 0usize;
+    while i < jobs.len() {
+        let (p0, m0, g0) = jobs[i];
+        // Fast lock-free stale skip before taking any `PAGE_LOCKS` guard.
+        let idx0 = p0 as usize;
+        if idx0 >= sm.pages || m0 == 0 || (sm.meta[idx0].load(Ordering::Acquire) & SOFT_GEN_MASK) != g0 {
+            i += 1;
+            continue;
+        }
+        // Only coalesce runs of >= 2 strictly contiguous full-64KiB pages.
+        if m0 != 0xFFFF {
+            execute_soft_decommit(p0, m0, g0);
+            i += 1;
+            continue;
+        }
+        let mut run_len = 1usize;
+        while run_len < SOFT_MAX_COALESCE_PAGES && i + run_len < jobs.len() {
+            let (pn, mn, gn) = jobs[i + run_len];
+            let expected_p = p0.wrapping_add(run_len as u32);
+            let idxn = pn as usize;
+            if pn != expected_p
+                || mn != 0xFFFF
+                || idxn >= sm.pages
+                || (sm.meta[idxn].load(Ordering::Acquire) & SOFT_GEN_MASK) != gn
+            {
+                break;
+            }
+            run_len += 1;
+        }
+        if run_len == 1 {
+            execute_soft_decommit(p0, m0, g0);
+            i += 1;
+            continue;
+        }
+        // Acquire read guards in strictly ascending stripe order (`0..64`, unique because `run_len <= 64`).
+        let mut stripes: [usize; SOFT_MAX_COALESCE_PAGES] = [0; SOFT_MAX_COALESCE_PAGES];
+        for (slot, offset) in stripes[..run_len].iter_mut().zip(0..run_len) {
+            *slot = (idx0 + offset) & 63;
+        }
+        stripes[..run_len].sort_unstable();
+        let mut guards = Vec::with_capacity(run_len);
+        for &s in &stripes[..run_len] {
+            guards.push(PAGE_LOCKS[s].read().unwrap_or_else(|e| e.into_inner()));
+        }
+        // Claim full 0xFFFF bits across a contiguous live prefix; break on any page
+        // that went stale, is under a storage read, or already had partial soft bits.
+        let mut claimed = 0usize;
+        while claimed < run_len {
+            let idx = idx0 + claimed;
+            let expected_gen = jobs[i + claimed].2;
+            let page_base = sm.base + idx * PAGE;
+            let cur = sm.meta[idx].load(Ordering::Acquire);
+            if (cur & SOFT_GEN_MASK) != expected_gen || (cur & SOFT_SUB_MASK) != 0 || State::written(page_base, 0) {
+                break;
+            }
+            if sm.meta[idx]
+                .compare_exchange(cur, cur | SOFT_SUB_MASK, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                break;
+            }
+            claimed += 1;
+        }
+        if claimed > 0 {
+            let run_addr = sm.base + idx0 * PAGE;
+            let run_bytes = claimed * PAGE;
+            // SAFETY: interior 4 KiB pages of live uploaded chunks; VEH guards any fault.
+            if unsafe { VirtualFree(run_addr as *mut _, run_bytes, MEM_DECOMMIT) } != 0 {
+                record_soft_decommit_bytes(run_bytes as u64);
+            } else {
+                for offset in 0..claimed {
+                    sm.meta[idx0 + offset].fetch_and(!SOFT_SUB_MASK, Ordering::Release);
+                }
+            }
+        }
+        drop(guards);
+        if claimed < run_len {
+            // Handle the page that stopped coalescing via single-page path (may be partial or stale).
+            let (pf, mf, gf) = jobs[i + claimed];
+            execute_soft_decommit(pf, mf, gf);
+            i += claimed + 1;
+        } else {
+            i += claimed;
         }
     }
 }
@@ -1101,6 +1275,7 @@ fn clear_arena() {
 fn close_current_arena_locked() {
     ARENA_GEN.fetch_add(1, Ordering::AcqRel);
     clear_arena();
+    clear_deferred_soft_on_close();
     let old = state().take();
     if let Some(mut st) = old {
         let mut batch = st.drain_warm_pool_all();
@@ -1400,7 +1575,9 @@ enum Kind {
 struct Block {
     order: u8,
     kind: Kind,
-    /// Its first pages that are committed: its chunk's.
+    /// Exact rounded-up 64 KiB pages handed out to the title (`pager_exact_enabled()` + `counted`).
+    requested: u32,
+    /// Prefix 64 KiB pages currently `MEM_COMMIT` in this block (`committed >= requested`).
     committed: u32,
 }
 
@@ -1453,23 +1630,61 @@ fn warm_cap_for_headroom(avail_phys: Option<u64>, commit: Option<(u64, u64)>) ->
     }
 }
 
+fn warm_cap_for_headroom_with_pressure(
+    avail_phys: Option<u64>,
+    commit: Option<(u64, u64)>,
+    commit_level: crate::commit_pressure::CommitPressure,
+) -> usize {
+    let base = warm_cap_for_headroom(avail_phys, commit);
+    match commit_level {
+        crate::commit_pressure::CommitPressure::Critical => WARM_CAP_CRITICAL,
+        crate::commit_pressure::CommitPressure::Tight => base.min(WARM_CAP_LOW),
+        crate::commit_pressure::CommitPressure::Normal => base,
+    }
+}
+
+/// Refreshes both `WarmPool` cap and calm soft-decommit cooldown strictly OUTSIDE
+/// `Locked::take()` and `STATE.lock()` at most once per `WARM_HEADROOM_REFRESH`
+/// (250 ms, CAS-guarded so concurrent threads never duplicate OS memory queries).
+fn refresh_headroom_policy() -> (usize, u64) {
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static CACHED_CAP: AtomicUsize = AtomicUsize::new(WARM_CAP_NORMAL);
+    static CACHED_SOFT_COOLDOWN_MS: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let prev = LAST_MS.load(Relaxed);
+    if prev != 0 && now.saturating_sub(prev) < WARM_HEADROOM_REFRESH.as_millis() as u64 {
+        return (CACHED_CAP.load(Relaxed), CACHED_SOFT_COOLDOWN_MS.load(Relaxed));
+    }
+    let next_ts = now.max(1);
+    if LAST_MS
+        .compare_exchange(prev, next_ts, Ordering::AcqRel, Relaxed)
+        .is_err()
+    {
+        return (CACHED_CAP.load(Relaxed), CACHED_SOFT_COOLDOWN_MS.load(Relaxed));
+    }
+    let total_phys = crate::host::total_physical_ram();
+    let avail_phys = crate::host::available_physical_ram();
+    let commit = crate::host::system_commit();
+    let commit_level = crate::commit_pressure::current();
+    let memman_hint = crate::memman::budget_hint();
+    let cap = warm_cap_for_headroom_with_pressure(avail_phys, commit, commit_level);
+    let cooldown = soft_decommit_cooldown_ms(total_phys, avail_phys, commit, commit_level, memman_hint);
+    CACHED_CAP.store(cap, Relaxed);
+    CACHED_SOFT_COOLDOWN_MS.store(cooldown, Relaxed);
+    (cap, cooldown)
+}
+
 /// Computes the current `WarmPool` cap strictly OUTSIDE `Locked::take()` and `STATE.lock()`
 /// (`#6758`, lock-free 250 ms cache).
 fn cached_warm_cap() -> usize {
     if let Some(cap) = warm_cap_override() {
         return cap;
     }
-    static LAST_MS: AtomicU64 = AtomicU64::new(0);
-    static CACHED_CAP: AtomicUsize = AtomicUsize::new(WARM_CAP_NORMAL);
-    let now = crate::host::now_ms();
-    let prev = LAST_MS.load(Relaxed);
-    if prev != 0 && now.saturating_sub(prev) < WARM_HEADROOM_REFRESH.as_millis() as u64 {
-        return CACHED_CAP.load(Relaxed);
-    }
-    let cap = warm_cap_for_headroom(crate::host::available_physical_ram(), crate::host::system_commit());
-    CACHED_CAP.store(cap, Relaxed);
-    LAST_MS.store(now.max(1), Relaxed);
-    cap
+    refresh_headroom_policy().0
+}
+
+fn cached_soft_cooldown_ms() -> u64 {
+    refresh_headroom_policy().1
 }
 
 /// One decommit item deferred outside `STATE.lock()` (`#6758`), carrying
@@ -1810,15 +2025,98 @@ enum ReapJob {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeferredSoft {
+    p64: u32,
+    sub_mask: u16,
+    snap_gen: u64,
+    bytes: usize,
+    ready_at_ms: u64,
+}
+
+/// Bounded FIFO age-out ring for calm-RAM uploaded-page soft-decommit hysteresis.
+struct SoftDeferQueue {
+    entries: VecDeque<DeferredSoft>,
+    bytes: usize,
+}
+
+impl SoftDeferQueue {
+    fn new() -> Self {
+        Self { entries: VecDeque::new(), bytes: 0 }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn push(&mut self, item: DeferredSoft) {
+        self.bytes = self.bytes.saturating_add(item.bytes);
+        self.entries.push_back(item);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+
+    /// Drains every entry that is past `now_ms`, exceeds `cap`, or must flush
+    /// immediately (`flush_all`). Returns the earliest remaining `ready_at_ms`
+    /// if any entries stay deferred.
+    fn drain_due(&mut self, now_ms: u64, cap: usize, flush_all: bool, out: &mut Vec<(u32, u16, u64)>) -> Option<u64> {
+        while let Some(&front) = self.entries.front() {
+            if !flush_all && self.bytes <= cap && front.ready_at_ms > now_ms {
+                return Some(front.ready_at_ms);
+            }
+            self.entries.pop_front();
+            self.bytes = self.bytes.saturating_sub(front.bytes);
+            out.push((front.p64, front.sub_mask, front.snap_gen));
+        }
+        None
+    }
+}
+
+struct ReaperQueues {
+    queue: Vec<ReapJob>,
+    deferred: SoftDeferQueue,
+}
+
 struct VmReaper {
-    queue: Mutex<Vec<ReapJob>>,
+    queues: Mutex<ReaperQueues>,
     wake: std::sync::Condvar,
 }
 
+fn clear_deferred_soft_on_close() {
+    if let Some(r) = VM_REAPER_INSTANCE.get() {
+        let mut q = r.queues.lock().unwrap_or_else(|e| e.into_inner());
+        q.deferred.clear();
+    }
+}
+
+/// Immediately flushes any calm-deferred soft-decommit jobs onto `larp-vm-reaper`
+/// (e.g. after a Windows `ERROR_COMMITMENT_LIMIT` failure) so commit returns ASAP.
+fn flush_deferred_soft_now() {
+    let Some(r) = VM_REAPER_INSTANCE.get() else {
+        return;
+    };
+    let mut due = Vec::new();
+    {
+        let mut q = r.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = q.deferred.drain_due(u64::MAX, 0, true, &mut due);
+        if due.is_empty() {
+            return;
+        }
+        for (p64, sub_mask, snap_gen) in due {
+            q.queue.push(ReapJob::Soft { p64, sub_mask, snap_gen });
+        }
+    }
+    r.wake.notify_one();
+}
+
+static VM_REAPER_INSTANCE: OnceLock<VmReaper> = OnceLock::new();
+
 fn vm_reaper() -> &'static VmReaper {
-    static REAPER: OnceLock<VmReaper> = OnceLock::new();
-    let r = REAPER.get_or_init(|| VmReaper {
-        queue: Mutex::new(Vec::new()),
+    let r = VM_REAPER_INSTANCE.get_or_init(|| VmReaper {
+        queues: Mutex::new(ReaperQueues { queue: Vec::new(), deferred: SoftDeferQueue::new() }),
         wake: std::sync::Condvar::new(),
     });
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -1834,14 +2132,41 @@ fn vm_reaper() -> &'static VmReaper {
                     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
                 let mut batch: Vec<ReapJob> = Vec::new();
+                let mut soft_batch: Vec<(u32, u16, u64)> = Vec::new();
                 let mut to_give: Vec<(u64, usize, u32, usize, DecommitGuard)> = Vec::new();
                 loop {
                     {
-                        let mut q = r.queue.lock().unwrap_or_else(|e| e.into_inner());
-                        while q.is_empty() {
+                        let mut q = r.queues.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if !q.queue.is_empty() {
+                                std::mem::swap(&mut q.queue, &mut batch);
+                            }
+                            if !q.deferred.is_empty() {
+                                let flush_all = cached_soft_cooldown_ms() == 0;
+                                let now = crate::host::now_ms();
+                                let next_due = q.deferred.drain_due(
+                                    now,
+                                    SOFT_CALM_DEFER_CAP,
+                                    flush_all,
+                                    &mut soft_batch,
+                                );
+                                if !batch.is_empty() || !soft_batch.is_empty() {
+                                    break;
+                                }
+                                if let Some(ready_at) = next_due {
+                                    let wait_ms = ready_at.saturating_sub(now).clamp(1, 250);
+                                    let (guard, _) = r
+                                        .wake
+                                        .wait_timeout(q, Duration::from_millis(wait_ms))
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    q = guard;
+                                    continue;
+                                }
+                            } else if !batch.is_empty() {
+                                break;
+                            }
                             q = r.wake.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
-                        std::mem::swap(&mut *q, &mut batch);
                     }
                     for job in batch.drain(..) {
                         match job {
@@ -1860,9 +2185,13 @@ fn vm_reaper() -> &'static VmReaper {
                                 to_give.push((arena_gen, base, page, order, _guard));
                             }
                             ReapJob::Soft { p64, sub_mask, snap_gen } => {
-                                execute_soft_decommit(p64, sub_mask, snap_gen);
+                                soft_batch.push((p64, sub_mask, snap_gen));
                             }
                         }
+                    }
+                    if !soft_batch.is_empty() {
+                        execute_soft_decommit_batch(&soft_batch);
+                        soft_batch.clear();
                     }
                     if !to_give.is_empty() {
                         let mut st = state();
@@ -1887,11 +2216,11 @@ fn enqueue_decommit_batch(base: usize, arena_gen: u64, items: Vec<PendingDecommi
         return;
     }
     let r = vm_reaper();
-    let mut q = r.queue.lock().unwrap_or_else(|e| e.into_inner());
-    let was_empty = q.is_empty();
+    let mut q = r.queues.lock().unwrap_or_else(|e| e.into_inner());
+    let was_empty = q.queue.is_empty();
     for item in items {
         if let Some(order) = item.order {
-            q.push(ReapJob::Block {
+            q.queue.push(ReapJob::Block {
                 arena_gen,
                 base,
                 page: item.page,
@@ -1938,9 +2267,10 @@ fn finish_decommits(batch: PendingBatch) {
 fn drain_vm_reaper_into(st: &mut State) {
     let r = vm_reaper();
     let batch = {
-        let mut q = r.queue.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *q)
+        let mut q = r.queues.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut q.queue)
     };
+    let mut soft_batch = Vec::new();
     for job in batch {
         match job {
             ReapJob::Block {
@@ -1960,9 +2290,12 @@ fn drain_vm_reaper_into(st: &mut State) {
                 }
             }
             ReapJob::Soft { p64, sub_mask, snap_gen } => {
-                execute_soft_decommit(p64, sub_mask, snap_gen);
+                soft_batch.push((p64, sub_mask, snap_gen));
             }
         }
+    }
+    if !soft_batch.is_empty() {
+        execute_soft_decommit_batch(&soft_batch);
     }
 }
 
@@ -2062,7 +2395,7 @@ impl State {
             return true;
         }
         if let Some((&block_page, b)) = self.blocks.range(..=first_page).next_back() {
-            let block_end = block_page.saturating_add(b.committed);
+            let block_end = block_page.saturating_add(b.requested);
             return last_page < block_end;
         }
         false
@@ -2113,8 +2446,12 @@ impl State {
 
     fn give_with_cap(&mut self, page: u32, order: usize, committed: u32, had_pieces: bool, warm_cap: usize) {
         let address = self.address(page);
-        let (had_soft, already_decommitted) = clear_pages_soft_on_free(page, committed);
-        let can_warm = !had_pieces && !had_soft;
+        let (_had_soft, already_decommitted) = clear_pages_soft_on_free(page, committed);
+        // `clear_pages_soft_on_free` bumped `SOFT_GEN_STEP` under `PAGE_LOCKS.write()`,
+        // invalidating any queued or calm-deferred `ReapJob::Soft`. When zero 4 KiB
+        // sub-pages were actually decommitted (`already_decommitted == 0`), the block
+        // is still 100% `MEM_COMMIT` and safe to reuse through `WarmPool`.
+        let can_warm = !had_pieces && already_decommitted == 0;
         if Self::written(address, order) {
             self.resting.push((page, order, committed, already_decommitted, can_warm));
             add(RESTED, 1);
@@ -2122,6 +2459,10 @@ impl State {
         }
         if can_warm {
             self.release_or_stage(page, order, committed, warm_cap);
+        } else if already_decommitted >= u64::from(committed).saturating_mul(PAGE as u64) {
+            // Every 4 KiB page of this block is already `MEM_RESERVE` (soft-decommitted);
+            // skip redundant `VirtualFree(MEM_DECOMMIT)` and return the buddy block directly.
+            self.buddy.give(page, order);
         } else {
             self.pending_decommits.push(PendingDecommit {
                 page,
@@ -2165,6 +2506,8 @@ impl State {
         for (page, order, committed, already_decommitted, can_warm) in ready {
             if can_warm && already_decommitted == 0 {
                 self.release_or_stage(page, order, committed, warm_cap);
+            } else if already_decommitted >= u64::from(committed).saturating_mul(PAGE as u64) {
+                self.buddy.give(page, order);
             } else {
                 self.pending_decommits.push(PendingDecommit {
                     page,
@@ -2227,7 +2570,12 @@ impl State {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages decommitted");
         let Some(len) = (pages as usize).checked_mul(PAGE) else { return };
-        if at.checked_add(len).is_none() {
+        if len == 0 || at.checked_add(len).is_none() {
+            return;
+        }
+        // Every 4 KiB page of `[at, at + len)` was already soft-decommitted under
+        // `PAGE_LOCKS` before `clear_pages_soft_on_free` cleared its metadata.
+        if already_decommitted >= len as u64 {
             return;
         }
         let started = std::time::Instant::now();
@@ -2252,13 +2600,13 @@ impl State {
         }
     }
 
-    fn take_pages(&mut self, order: usize, committed: u32, warm_cap: usize) -> Result<u32, TakeErr> {
+    fn take_pages(&mut self, order: usize, committed: u32, warm_cap: usize) -> Result<(u32, u32), TakeErr> {
         if order > MAX_ORDER || committed == 0 {
             return Err(TakeErr::Room);
         }
         self.settle_with_cap(warm_cap);
         if let Some((page, prev_committed)) = self.warm.pop_for(order, committed) {
-            if prev_committed < committed {
+            let actual_committed = if prev_committed < committed {
                 if let Err(commit_limit) = self.commit(page + prev_committed, committed - prev_committed) {
                     self.warm.push(page, order, prev_committed);
                     return Err(if commit_limit {
@@ -2269,16 +2617,29 @@ impl State {
                         TakeErr::Room
                     });
                 }
+                committed
             } else if prev_committed > committed {
-                self.pending_decommits.push(PendingDecommit {
-                    page: page + committed,
-                    order: None,
-                    committed: prev_committed - committed,
-                    already_decommitted: 0,
-                });
-            }
+                // Under calm/non-critical RAM (`warm_cap > 0`), retain the extra
+                // committed tail pages inside the already-allocated buddy block
+                // rather than issuing a synchronous `order: None` tail-trim
+                // `VirtualFree` on the `alloc_map` caller thread. Under critical
+                // RAM or reclaim retry (`warm_cap == 0`), trim immediately.
+                if warm_cap > 0 {
+                    prev_committed
+                } else {
+                    self.pending_decommits.push(PendingDecommit {
+                        page: page + committed,
+                        order: None,
+                        committed: prev_committed - committed,
+                        already_decommitted: 0,
+                    });
+                    committed
+                }
+            } else {
+                committed
+            };
             add(WARM_HITS, 1);
-            return Ok(page);
+            return Ok((page, actual_committed));
         }
         add(WARM_MISSES, 1);
         let page = match self.buddy.take(order) {
@@ -2309,7 +2670,7 @@ impl State {
                 TakeErr::Room
             });
         }
-        Ok(page)
+        Ok((page, committed))
     }
 
     fn block_with_cap(&mut self, bytes: u64, kind: Kind, warm_cap: usize) -> Result<usize, TakeErr> {
@@ -2323,12 +2684,12 @@ impl State {
         if order > MAX_ORDER {
             return Err(TakeErr::Room);
         }
-        let Ok(committed) = u32::try_from(rounded / PAGE as u64) else {
+        let Ok(requested) = u32::try_from(rounded / PAGE as u64) else {
             return Err(TakeErr::Room);
         };
-        match self.take_pages(order, committed, warm_cap) {
-            Ok(page) => {
-                self.blocks.insert(page, Block { order: order as u8, kind, committed });
+        match self.take_pages(order, requested, warm_cap) {
+            Ok((page, actual_committed)) => {
+                self.blocks.insert(page, Block { order: order as u8, kind, requested, committed: actual_committed });
                 self.counted = self.counted.saturating_add(rounded);
                 Ok(self.address(page))
             }
@@ -2367,19 +2728,19 @@ impl State {
             return None;
         };
         let block_span = (PAGE as u64).checked_shl(u32::from(b.order)).unwrap_or(0);
-        let committed_bytes = u64::from(b.committed).saturating_mul(PAGE as u64);
+        let requested_bytes = u64::from(b.requested).saturating_mul(PAGE as u64);
         let size_ok = if pager_exact_enabled() {
-            rounded != 0 && rounded == committed_bytes
+            rounded != 0 && rounded == requested_bytes
         } else {
             block_span >= rounded
         };
         if b.kind != kind || !size_ok {
             breach(format_args!(
-                "{what}: {address:#x}+{bytes:#x} does not match the block handed out there ({:?}, span {:#x}, committed {:#x}); \
+                "{what}: {address:#x}+{bytes:#x} does not match the block handed out there ({:?}, span {:#x}, requested {:#x}); \
                  nothing is given back",
                 b.kind,
                 block_span,
-                committed_bytes
+                requested_bytes
             ));
             return None;
         }
@@ -2403,7 +2764,7 @@ impl State {
             });
         }
         self.give_with_cap(page, b.order as usize, total_committed, had_pieces, warm_cap);
-        self.counted = self.counted.saturating_sub(u64::from(b.committed).saturating_mul(PAGE as u64));
+        self.counted = self.counted.saturating_sub(requested_bytes);
         Some(b)
     }
 
@@ -2472,7 +2833,7 @@ impl State {
             return Err(TakeErr::Room);
         }
         let page = match self.take_pages(0, 1, warm_cap) {
-            Ok(page) => page,
+            Ok((page, _)) => page,
             Err(TakeErr::Reclaim) => return Err(TakeErr::Reclaim),
             Err(TakeErr::CommitLimit) => {
                 refuse(REFUSED_COMMIT, PAGE as u64);
@@ -2806,7 +3167,10 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
                 backoff_refusal(RefusalKind::Budget);
                 return false;
             }
-            Handed::RefusedChunks { kind, freed_budget, freed_cpu_slots, freed_gpu_slots } => {
+            Handed::RefusedChunks { kind, freed_budget, freed_cpu_slots, freed_gpu_slots, hit_commit_limit } => {
+                if hit_commit_limit {
+                    flush_deferred_soft_now();
+                }
                 let gen_before_wake = kind.epoch();
                 notify_freed(freed_budget, freed_cpu_slots, freed_gpu_slots);
                 rebase_refusal_spin(kind, gen_before_wake);
@@ -2836,6 +3200,7 @@ enum Handed {
         freed_budget: bool,
         freed_cpu_slots: bool,
         freed_gpu_slots: bool,
+        hit_commit_limit: bool,
     },
 }
 
@@ -2971,6 +3336,7 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8, warm_cap: usize) -> (Handed
                 freed_budget,
                 freed_cpu_slots,
                 freed_gpu_slots,
+                hit_commit_limit,
             },
             pending,
         );
@@ -3053,7 +3419,7 @@ pub unsafe fn free_map(map: *mut u8) {
         let Some(b) = st.unblock_with_cap(at, bytes, if gpu { Kind::Gpu } else { Kind::Cpu }, "a map's chunk", warm_cap) else {
             continue;
         };
-        let exact_bytes = u64::from(b.committed).saturating_mul(PAGE as u64);
+        let exact_bytes = u64::from(b.requested).saturating_mul(PAGE as u64);
         let before = t.used();
         if before < exact_bytes {
             breach(format_args!(
@@ -3356,7 +3722,7 @@ mod tests {
         let base = 0x1000_0000usize;
         let mut st = State::new(base, 64);
         // Live 4-page block at page 8 with only first 3 pages committed (192 KiB).
-        st.blocks.insert(8, Block { order: 2, kind: Kind::Gpu, committed: 3 });
+        st.blocks.insert(8, Block { order: 2, kind: Kind::Gpu, requested: 3, committed: 3 });
         // Live small page at page 20 (64 KiB).
         st.small.insert(20, Small { gpu: true, had_piece: false, used: 0x000F });
 
@@ -3561,5 +3927,138 @@ mod tests {
         assert_eq!(elastic_next(most, base, most, used, true, target + 1, target, &mut calm, &mut cool), Some(5 * step));
         // Below target with room -> grows.
         assert_eq!(elastic_next(3 * step, base, most, used, true, target - step, target, &mut calm, &mut cool), Some(4 * step));
+    }
+
+    #[test]
+    fn soft_decommit_cooldown_respects_ram_tier_pressure_and_memman() {
+        use crate::commit_pressure::CommitPressure;
+        const GIB: u64 = 1 << 30;
+        let calm_commit = Some((12 * GIB, 36 * GIB)); // 24 GiB commit headroom
+        let tight_commit = Some((32 * GIB, 36 * GIB)); // 4 GiB commit headroom (< 6 GiB)
+
+        // 32 GB calm host (>= 6 GiB phys & commit, Normal commit, Calm memman) -> hysteresis active.
+        assert_eq!(
+            soft_decommit_cooldown_ms(Some(32 * GIB), Some(14 * GIB), calm_commit, CommitPressure::Normal, crate::memman::BUDGET_CALM),
+            SOFT_CALM_COOLDOWN_MS
+        );
+        // 8 GB and 16 GB systems stay strictly aggressive (0 ms) even with ample free RAM.
+        assert_eq!(
+            soft_decommit_cooldown_ms(Some(8 * GIB), Some(6 * GIB), calm_commit, CommitPressure::Normal, crate::memman::BUDGET_CALM),
+            0
+        );
+        assert_eq!(
+            soft_decommit_cooldown_ms(Some(16 * GIB), Some(10 * GIB), calm_commit, CommitPressure::Normal, crate::memman::BUDGET_CALM),
+            0
+        );
+        // Missing OS metrics fall back conservatively to 0 ms.
+        assert_eq!(
+            soft_decommit_cooldown_ms(None, Some(14 * GIB), calm_commit, CommitPressure::Normal, crate::memman::BUDGET_CALM),
+            0
+        );
+        assert_eq!(
+            soft_decommit_cooldown_ms(Some(32 * GIB), None, calm_commit, CommitPressure::Normal, crate::memman::BUDGET_CALM),
+            0
+        );
+        // Low physical headroom (< 6 GiB) or low commit headroom (< 6 GiB) -> immediate 0 ms.
+        assert_eq!(
+            soft_decommit_cooldown_ms(Some(32 * GIB), Some(5 * GIB), calm_commit, CommitPressure::Normal, crate::memman::BUDGET_CALM),
+            0
+        );
+        assert_eq!(
+            soft_decommit_cooldown_ms(Some(32 * GIB), Some(14 * GIB), tight_commit, CommitPressure::Normal, crate::memman::BUDGET_CALM),
+            0
+        );
+        // CommitPressure Tight/Critical and memman BUDGET_SOFT -> immediate 0 ms.
+        assert_eq!(
+            soft_decommit_cooldown_ms(Some(32 * GIB), Some(14 * GIB), calm_commit, CommitPressure::Tight, crate::memman::BUDGET_CALM),
+            0
+        );
+        assert_eq!(
+            soft_decommit_cooldown_ms(Some(32 * GIB), Some(14 * GIB), calm_commit, CommitPressure::Critical, crate::memman::BUDGET_CALM),
+            0
+        );
+        assert_eq!(
+            soft_decommit_cooldown_ms(Some(32 * GIB), Some(14 * GIB), calm_commit, CommitPressure::Normal, crate::memman::BUDGET_SOFT),
+            0
+        );
+        // WarmPool cap also tightens under CommitPressure Tight/Critical.
+        assert_eq!(warm_cap_for_headroom_with_pressure(Some(14 * GIB), calm_commit, CommitPressure::Normal), WARM_CAP_NORMAL);
+        assert_eq!(warm_cap_for_headroom_with_pressure(Some(14 * GIB), calm_commit, CommitPressure::Tight), WARM_CAP_LOW);
+        assert_eq!(warm_cap_for_headroom_with_pressure(Some(14 * GIB), calm_commit, CommitPressure::Critical), WARM_CAP_CRITICAL);
+    }
+
+    #[test]
+    fn soft_defer_queue_holds_until_cooldown_and_flushes_on_cap_or_pressure() {
+        let mut q = SoftDeferQueue::new();
+        q.push(DeferredSoft { p64: 10, sub_mask: 0xFFFF, snap_gen: 0, bytes: PAGE, ready_at_ms: 11_000 });
+        q.push(DeferredSoft { p64: 11, sub_mask: 0xFFFF, snap_gen: 0, bytes: PAGE, ready_at_ms: 12_000 });
+        q.push(DeferredSoft { p64: 12, sub_mask: 0xFFFF, snap_gen: 0, bytes: PAGE, ready_at_ms: 13_000 });
+        assert_eq!(q.bytes, 3 * PAGE);
+
+        // Before deadline and within cap -> nothing drained, returns earliest deadline.
+        let mut out = Vec::new();
+        assert_eq!(q.drain_due(10_500, 4 * PAGE, false, &mut out), Some(11_000));
+        assert!(out.is_empty());
+
+        // Over cap -> drains oldest until bytes <= cap.
+        assert_eq!(q.drain_due(10_500, 2 * PAGE, false, &mut out), Some(12_000));
+        assert_eq!(out, vec![(10, 0xFFFF, 0)]);
+        assert_eq!(q.bytes, 2 * PAGE);
+        out.clear();
+
+        // Past ready_at_ms for page 11 -> drains page 11 only.
+        assert_eq!(q.drain_due(12_000, 4 * PAGE, false, &mut out), Some(13_000));
+        assert_eq!(out, vec![(11, 0xFFFF, 0)]);
+        out.clear();
+
+        // Pressure (`flush_all = true`) -> drains everything immediately.
+        assert_eq!(q.drain_due(12_000, 4 * PAGE, true, &mut out), None);
+        assert_eq!(out, vec![(12, 0xFFFF, 0)]);
+        assert!(q.is_empty());
+        assert_eq!(q.bytes, 0);
+    }
+
+    #[test]
+    fn warm_pool_keeps_overcommitted_tail_when_calm_and_trims_when_critical() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+        let pages = 32u32;
+        let len = pages as usize * PAGE;
+        // SAFETY: test-owned reservation freed at end of test.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(base, 0);
+        let mut st = State::new(base, pages);
+
+        // Allocate 4-page block (order 2, 256 KiB), free -> enters WarmPool with 4 committed pages.
+        let a1 = st.block_with_cap((4 * PAGE) as u64, Kind::Gpu, WARM_CAP_NORMAL).expect("alloc 4 pages");
+        st.unblock_with_cap(a1, (4 * PAGE) as u64, Kind::Gpu, "test", WARM_CAP_NORMAL).expect("unblock 4 pages");
+        assert_eq!(st.warm.bytes, 4 * PAGE);
+
+        // Reuse same order-2 block for a 3-page (192 KiB) request under calm RAM:
+        // must NOT enqueue a synchronous tail-trim PendingDecommit, yet exact size/counted stays 3 pages.
+        let a2 = st.block_with_cap((3 * PAGE) as u64, Kind::Gpu, WARM_CAP_NORMAL).expect("alloc 3 pages");
+        assert_eq!(a2, a1);
+        assert!(st.pending_decommits.is_empty(), "calm warm reuse must not trigger tail-trim VirtualFree");
+        assert_eq!(st.counted, (3 * PAGE) as u64);
+        assert!(st.range_committed(a2, a2 + 3 * PAGE));
+        assert!(!st.range_committed(a2, a2 + 4 * PAGE));
+
+        // Unblocking with exact 3-page request succeeds and returns all 4 committed pages to WarmPool.
+        let freed = st.unblock_with_cap(a2, (3 * PAGE) as u64, Kind::Gpu, "test", WARM_CAP_NORMAL).expect("unblock 3 pages");
+        assert_eq!(freed.requested, 3);
+        assert_eq!(freed.committed, 4);
+        assert_eq!(st.counted, 0);
+        assert_eq!(st.warm.bytes, 4 * PAGE);
+
+        // Under critical RAM (`warm_cap == 0`), reusing for 3 pages DOES stage the 1-page tail trim.
+        let a3 = st.block_with_cap((3 * PAGE) as u64, Kind::Gpu, 0).expect("alloc 3 pages critical");
+        assert_eq!(a3, a1);
+        assert_eq!(st.pending_decommits.len(), 1);
+        assert_eq!(st.pending_decommits[0].order, None);
+        assert_eq!(st.pending_decommits[0].committed, 1);
+
+        st.unblock_with_cap(a3, (3 * PAGE) as u64, Kind::Gpu, "test", 0).expect("unblock 3 pages critical");
+        st.drain_recycled();
+        // SAFETY: matching reservation from VirtualAlloc above.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 }
