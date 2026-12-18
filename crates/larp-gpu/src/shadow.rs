@@ -8366,6 +8366,68 @@ fn diff_copy_title_range_wb(title_start: u64, dst_base: *mut u8, mut off: usize,
     }
 }
 
+/// Minimum buffer size (`256 KiB`) for `watch::writes_fresh` dirty-page skipping
+/// in `direct_bufobj_upload` (both `wb_l0` and discrete ReBAR `GPU_UPLOAD` `bufobj`s).
+const DIRECT_WATCH_MIN_LEN: usize = 256 << 10;
+/// Sentinel stored in `Shadow::watch_since` once `watch::writes_fresh` reports
+/// the range is not write-watched (`None`) or a discrete `bufobj` proves to be
+/// a full-rewrite ring (`>= 75%` dirty for `WATCH_FULL_STREAK_LIMIT` closes in a row).
+const WATCH_UNAVAILABLE: u64 = u64::MAX;
+const WATCH_SINCE_MASK: u64 = (1u64 << 62) - 1;
+const WATCH_STREAK_SHIFT: u32 = 62;
+const WATCH_FULL_STREAK_LIMIT: u64 = 3;
+
+#[inline]
+fn unpack_watch_since(raw: u64) -> Option<(u64, u64)> {
+    if raw == WATCH_UNAVAILABLE {
+        None
+    } else {
+        Some((raw & WATCH_SINCE_MASK, raw >> WATCH_STREAK_SHIFT))
+    }
+}
+
+#[inline]
+fn pack_watch_since(since: u64, full_streak: u64) -> u64 {
+    if full_streak >= WATCH_FULL_STREAK_LIMIT {
+        WATCH_UNAVAILABLE
+    } else {
+        (full_streak << WATCH_STREAK_SHIFT) | (since & WATCH_SINCE_MASK)
+    }
+}
+
+/// Coalesces dirty 64 KiB pages (`asked > since`) clipped to `[start, end)` into
+/// contiguous `(lo, hi)` byte offsets relative to `start`, returning `(spans, dirty_pages)`.
+fn coalesce_dirty_spans(
+    start: usize,
+    end: usize,
+    since: u64,
+    pages: &[(usize, u64)],
+) -> (Vec<(usize, usize)>, usize) {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut dirty_pages = 0usize;
+    for &(page, asked) in pages {
+        if asked <= since {
+            continue;
+        }
+        let p_start = page * PAGE;
+        let p_end = p_start + PAGE;
+        let lo = p_start.max(start) - start;
+        let hi = p_end.min(end) - start;
+        if lo >= hi {
+            continue;
+        }
+        dirty_pages += 1;
+        if let Some(last) = spans.last_mut()
+            && last.1 == lo
+        {
+            last.1 = hi;
+        } else {
+            spans.push((lo, hi));
+        }
+    }
+    (spans, dirty_pages)
+}
+
 /// Direct ReBAR `GPU_UPLOAD` (or AMD APU UMA `WB L0`) write of a `bufobj` or
 /// `taken_ring` shadow when no recorded list, in-flight GPU submission, or
 /// copy-queue upload references it.
@@ -8392,39 +8454,39 @@ fn direct_bufobj_upload(shadow: &Arc<Shadow>, why: Upload) {
         let start = shadow.start as usize;
         let end = start + len;
         if matches!(why, Upload::First) {
+            // Query write-watch BEFORE `read_title` so concurrent title writes
+            // during the copy set fresh dirty bits for the next upload.
+            if len >= DIRECT_WATCH_MIN_LEN {
+                let next = match crate::watch::writes_fresh(start, end) {
+                    Some((now, _, true)) => pack_watch_since(now, 0),
+                    Some((_, _, false)) => 0,
+                    None => WATCH_UNAVAILABLE,
+                };
+                shadow.watch_since.store(next, Ordering::Relaxed);
+            }
             if !crate::host::read_title(shadow.start as *const u8, into) {
                 into.fill(0);
             }
-            if len >= 256 << 10 {
-                let mark = crate::watch::writes_fresh(start, end)
-                    .and_then(|(now, _, fresh)| fresh.then_some(now))
-                    .unwrap_or(0);
-                shadow.watch_since.store(mark, Ordering::Relaxed);
-            }
-        } else if len >= 256 << 10 {
-            let since = shadow.watch_since.load(Ordering::Relaxed);
+        } else if len >= DIRECT_WATCH_MIN_LEN
+            && let Some((since, _)) = unpack_watch_since(shadow.watch_since.load(Ordering::Relaxed))
+        {
             match crate::watch::writes_fresh(start, end) {
                 Some((now, pages, true)) if since != 0 => {
-                    for (page, asked) in pages {
-                        if asked > since {
-                            let p_start = page * PAGE;
-                            let p_end = p_start + PAGE;
-                            let lo = p_start.max(start) - start;
-                            let hi = p_end.min(end) - start;
-                            if lo < hi {
-                                diff_copy_title_range_wb(shadow.start, into.as_mut_ptr(), lo, hi);
-                            }
-                        }
+                    let (spans, _) = coalesce_dirty_spans(start, end, since, &pages);
+                    for (lo, hi) in spans {
+                        diff_copy_title_range_wb(shadow.start, into.as_mut_ptr(), lo, hi);
                     }
-                    shadow.watch_since.store(now, Ordering::Relaxed);
+                    shadow.watch_since.store(pack_watch_since(now, 0), Ordering::Relaxed);
                 }
                 Some((now, _, fresh)) => {
                     diff_copy_title_range_wb(shadow.start, into.as_mut_ptr(), 0, len);
-                    shadow.watch_since.store(if fresh { now } else { 0 }, Ordering::Relaxed);
+                    shadow
+                        .watch_since
+                        .store(if fresh { pack_watch_since(now, 0) } else { 0 }, Ordering::Relaxed);
                 }
                 None => {
                     diff_copy_title_range_wb(shadow.start, into.as_mut_ptr(), 0, len);
-                    shadow.watch_since.store(0, Ordering::Relaxed);
+                    shadow.watch_since.store(WATCH_UNAVAILABLE, Ordering::Relaxed);
                 }
             }
         } else {
@@ -8449,6 +8511,7 @@ fn direct_bufobj_upload(shadow: &Arc<Shadow>, why: Upload) {
         BUFOBJ_DIRECT_WRITTEN.store(true, Ordering::Release);
         return;
     }
+    let mut wrote_wc = true;
     if let Some(object) = &shadow.uploaded {
         let sent_why = match why {
             Upload::First => crate::bufobj::Sent::First,
@@ -8467,10 +8530,73 @@ fn direct_bufobj_upload(shadow: &Arc<Shadow>, why: Upload) {
         }
         #[cfg(not(feature = "diagnostics"))]
         {
-            if !crate::host::read_title(shadow.start as *const u8, into) {
-                into.fill(0);
+            if len >= DIRECT_WATCH_MIN_LEN && object_pages() && !matches!(why, Upload::Readback) {
+                let start = shadow.start as usize;
+                let end = start + len;
+                if matches!(why, Upload::First) {
+                    let next = match crate::watch::writes_fresh(start, end) {
+                        Some((now, _, true)) => pack_watch_since(now, 0),
+                        Some((_, _, false)) => 0,
+                        None => WATCH_UNAVAILABLE,
+                    };
+                    shadow.watch_since.store(next, Ordering::Relaxed);
+                    if !crate::host::read_title(shadow.start as *const u8, into) {
+                        into.fill(0);
+                    }
+                    crate::bufobj::sent(object, sent_why, into);
+                } else if let Some((since, streak)) = unpack_watch_since(shadow.watch_since.load(Ordering::Relaxed)) {
+                    match crate::watch::writes_fresh(start, end) {
+                        Some((now, pages, true)) if since != 0 => {
+                            let total_pages = end.div_ceil(PAGE).saturating_sub(start / PAGE).max(1);
+                            let (spans, dirty_pages) = coalesce_dirty_spans(start, end, since, &pages);
+                            let mut copied = 0usize;
+                            for (lo, hi) in spans {
+                                let dst = &mut into[lo..hi];
+                                if !crate::host::read_title((shadow.start + lo as u64) as *const u8, dst) {
+                                    dst.fill(0);
+                                }
+                                copied += hi - lo;
+                            }
+                            let next_streak = if dirty_pages.saturating_mul(4) >= total_pages.saturating_mul(3) {
+                                streak + 1
+                            } else {
+                                0
+                            };
+                            shadow
+                                .watch_since
+                                .store(pack_watch_since(now, next_streak), Ordering::Relaxed);
+                            wrote_wc = copied > 0;
+                            crate::bufobj::sent(object, sent_why, &into[..copied]);
+                        }
+                        Some((now, _, fresh)) => {
+                            if !crate::host::read_title(shadow.start as *const u8, into) {
+                                into.fill(0);
+                            }
+                            shadow
+                                .watch_since
+                                .store(if fresh { pack_watch_since(now, streak) } else { 0 }, Ordering::Relaxed);
+                            crate::bufobj::sent(object, sent_why, into);
+                        }
+                        None => {
+                            if !crate::host::read_title(shadow.start as *const u8, into) {
+                                into.fill(0);
+                            }
+                            shadow.watch_since.store(WATCH_UNAVAILABLE, Ordering::Relaxed);
+                            crate::bufobj::sent(object, sent_why, into);
+                        }
+                    }
+                } else {
+                    if !crate::host::read_title(shadow.start as *const u8, into) {
+                        into.fill(0);
+                    }
+                    crate::bufobj::sent(object, sent_why, into);
+                }
+            } else {
+                if !crate::host::read_title(shadow.start as *const u8, into) {
+                    into.fill(0);
+                }
+                crate::bufobj::sent(object, sent_why, into);
             }
-            crate::bufobj::sent(object, sent_why, into);
         }
     } else {
         if !crate::host::read_title(shadow.start as *const u8, into) {
@@ -8489,15 +8615,18 @@ fn direct_bufobj_upload(shadow: &Arc<Shadow>, why: Upload) {
     }
     if !tail.is_empty() {
         tail.fill(0);
+        wrote_wc = true;
     }
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: architectural WC store fence on the writing core so partial WC
-    // line-fill buffers reach PCIe/VRAM before any other core submits GPU work.
-    unsafe {
-        std::arch::x86_64::_mm_sfence();
+    if wrote_wc {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: architectural WC store fence on the writing core so partial WC
+        // line-fill buffers reach PCIe/VRAM before any other core submits GPU work.
+        unsafe {
+            std::arch::x86_64::_mm_sfence();
+        }
+        BUFOBJ_DIRECT_WRITTEN.store(true, Ordering::Release);
     }
     shadow.tail_zeroed.store(true, Ordering::Relaxed);
-    BUFOBJ_DIRECT_WRITTEN.store(true, Ordering::Release);
 }
 
 /// Page granularity for non-direct buffer-object partial uploads (`LARP_OBJECT_PAGES`).
@@ -13189,5 +13318,47 @@ mod shadow_dir_tests {
         })
         .join()
         .expect("worker thread completed");
+    }
+
+    #[test]
+    fn direct_watch_since_pack_backoff_and_coalesce_dirty_spans() {
+        use super::{
+            PAGE, WATCH_FULL_STREAK_LIMIT, WATCH_UNAVAILABLE, coalesce_dirty_spans, pack_watch_since,
+            unpack_watch_since,
+        };
+
+        assert_eq!(unpack_watch_since(0), Some((0, 0)));
+        let p0 = pack_watch_since(12345, 0);
+        assert_eq!(unpack_watch_since(p0), Some((12345, 0)));
+        let p2 = pack_watch_since(987_654, 2);
+        assert_eq!(unpack_watch_since(p2), Some((987_654, 2)));
+        assert_eq!(pack_watch_since(987_654, WATCH_FULL_STREAK_LIMIT), WATCH_UNAVAILABLE);
+        assert_eq!(unpack_watch_since(WATCH_UNAVAILABLE), None);
+
+        // Unaligned start/end with adjacent and disjoint dirty 64 KiB pages.
+        let start = 2 * PAGE + 0x1000;
+        let len = 5 * PAGE + 0x2000;
+        let end = start + len;
+        let pages = [
+            (2, 10), // stale (<= since=10)
+            (3, 11), // dirty
+            (4, 12), // dirty, contiguous with page 3
+            (5, 9),  // stale
+            (6, 15), // dirty
+            (7, 16), // dirty tail partial page, contiguous with page 6
+        ];
+        let (spans, dirty_pages) = coalesce_dirty_spans(start, end, 10, &pages);
+        assert_eq!(dirty_pages, 4);
+        assert_eq!(
+            spans,
+            vec![
+                (3 * PAGE - start, 5 * PAGE - start),
+                (6 * PAGE - start, len),
+            ]
+        );
+        // No dirty pages -> empty spans.
+        let (empty_spans, empty_dirty) = coalesce_dirty_spans(start, end, 20, &pages);
+        assert!(empty_spans.is_empty());
+        assert_eq!(empty_dirty, 0);
     }
 }
