@@ -2706,6 +2706,9 @@ pub(crate) fn written_for_constants(list: &crate::host::HostList, buffer: &ID3D1
 /// Records a compute-to-compute UAV execution+memory barrier (`SYNC_COMPUTE_SHADING` ->
 /// `SYNC_COMPUTE_SHADING`, `ACCESS_UNORDERED_ACCESS` -> `ACCESS_UNORDERED_ACCESS`) into `list`.
 pub(crate) fn compute_uav_sync(list: &crate::host::HostList) {
+    // Also invoked right after `ClearUnorderedAccessViewFloat` (`ambient.rs`), so mark
+    // non-compute RT producer scopes dirty (fail-closed for GH #10D).
+    list.loom.mark_rt_producers_dirty();
     record(
         &list.list7,
         &[Global {
@@ -2747,15 +2750,56 @@ pub(crate) const fn raytracing_uav_barrier() -> Global {
     }
 }
 
-/// `V4-D4`: Records [`raytracing_uav_barrier`] into `list`. Used strictly on
-/// the DXR 1.2 SER `DispatchRays` path so regular compute dispatches remain on
-/// narrow [`compute_uav_sync`].
+/// Narrowed DXR 1.2 SER `DispatchRays` global barrier used ONLY when
+/// `loom::ListState::rt_producers_clean` proves a full [`raytracing_uav_barrier`]
+/// already drained all `COPY` / `BUILD_RTAS` / `COPY_RTAS` / `CLEAR_UAV` producers
+/// on this list with zero intervening copies, RTAS builds/copies, clears, draws, or
+/// foreign work (e.g. `post_temporal_sync_cold` immediately after `DispatchRays`, or
+/// consecutive compute/RT dispatches).
+#[inline]
+pub(super) const fn raytracing_compute_uav_barrier() -> Global {
+    const CS_RT: u32 = SYNC_COMPUTE_SHADING | SYNC_RAYTRACING;
+    Global {
+        sync: [CS_RT, CS_RT],
+        access: [
+            ACCESS_UNORDERED_ACCESS,
+            ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_CONSTANT_BUFFER,
+        ],
+    }
+}
+
+/// Selects [`raytracing_compute_uav_barrier`] when `producers_clean` is proven,
+/// otherwise fails closed to the full GH `#10D` [`raytracing_uav_barrier`].
+#[inline]
+pub(super) const fn raytracing_barrier_for(producers_clean: bool) -> Global {
+    if producers_clean {
+        raytracing_compute_uav_barrier()
+    } else {
+        raytracing_uav_barrier()
+    }
+}
+
+/// `V4-D4`: Records [`raytracing_uav_barrier`] (or [`raytracing_compute_uav_barrier`]
+/// when `loom::ListState::rt_producers_clean` proves non-compute RT producers are already
+/// drained) into `list`. Used strictly on the DXR 1.2 SER `DispatchRays` path so regular
+/// compute dispatches remain on narrow [`compute_uav_sync`].
 #[cold]
 #[inline(never)]
 pub(crate) fn raytracing_uav_sync(list: &crate::host::HostList) {
-    let g = raytracing_uav_barrier();
+    let producers_clean = list.loom.rt_producers_clean();
+    let g = raytracing_barrier_for(producers_clean);
+    if (barrier_flags() & BF_DEDUP_GLOBAL) != 0
+        && !list.loom.has_pending_or_owed_or_rt()
+        && list.last_global_barrier().is_some_and(|prev| graph::global_dominates(prev, g))
+    {
+        return;
+    }
     list.set_stage_state(advance_stage_state_on_global(list.stage_state(), g));
     record(&list.list7, &[g], &[], &[]);
+    list.set_last_global_barrier(g);
+    if !producers_clean {
+        list.loom.mark_rt_producers_clean();
+    }
 }
 
 /// `V4-D4`: Records that DXR 1.2 SER `DispatchRays` ran on `list`, bumping
@@ -4308,6 +4352,20 @@ pub(crate) enum Wait {
     Dump,
 }
 
+impl Wait {
+    #[inline]
+    fn is_dump(self) -> bool {
+        #[cfg(feature = "diagnostics")]
+        {
+            self == Self::Dump
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            false
+        }
+    }
+}
+
 fn parse_scoped_copy_barriers(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
@@ -4467,7 +4525,8 @@ pub(crate) fn clamp_before(list: &HostList, src: &ID3D12Resource, count: Option<
         loom::dispatch(list);
         return;
     }
-    let (mut sync_before, access_before) = if exact_clamp_sync_enabled() {
+    let exact_clamp = exact_clamp_sync_enabled();
+    let (mut sync_before, access_before) = if exact_clamp {
         (
             SYNC_COMPUTE_SHADING | SYNC_COPY | SYNC_CLEAR_UAV,
             ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST,
@@ -4475,10 +4534,15 @@ pub(crate) fn clamp_before(list: &HostList, src: &ID3D12Resource, count: Option<
     } else {
         (SYNC_ALL, ACCESS_COMMON)
     };
-    if (list.stage_state() & STAGE_RAYTRACING) != 0 && (sync_before & SYNC_ALL) == 0 {
+    let st = list.stage_state();
+    let bflags = barrier_flags();
+    if exact_clamp && (bflags & BF_NARROW) != 0 && (st & STAGE_CLEAR_UAV) == 0 {
+        sync_before &= !SYNC_CLEAR_UAV;
+    }
+    if (st & STAGE_RAYTRACING) != 0 && (sync_before & SYNC_ALL) == 0 {
         sync_before |= SYNC_RAYTRACING;
     }
-    if (barrier_flags() & BF_DEDUP_GLOBAL) != 0
+    if (bflags & BF_DEDUP_GLOBAL) != 0
         && let Some(prev) = list.last_global_barrier()
         && global_subsumed_by(
             Global {
@@ -4737,6 +4801,16 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
         return;
     }
     let is_copy_after = batch && matches!(wait, Wait::BufferCopyAfter | Wait::TextureCopyAfter);
+    let g = wait.global();
+    if !is_copy_after
+        && !wait.is_dump()
+        && !matches!(wait, Wait::WindowVisibility | Wait::BlackwellDofAfter)
+        && (barrier_flags() & BF_DEDUP_GLOBAL) != 0
+        && !list.loom.has_pending_or_owed_or_rt()
+        && list.last_global_barrier().is_some_and(|prev| graph::global_dominates(prev, g))
+    {
+        return;
+    }
     if is_copy_after {
         loom::work(list);
     }
@@ -4754,7 +4828,6 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
     list.mark_gpu_barrier_work();
-    let g = wait.global();
     list.set_stage_state(advance_stage_state_on_global(list.stage_state(), g));
     if is_copy_after && loom::hold_copy_after(list, g) {
         copybatch::held();
@@ -4775,6 +4848,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
         loom::work(list);
     }
     record(&list.list7, &[g], &[], &[]);
+    list.set_last_global_barrier(g);
 }
 
 /// W8A-6 (`01-vodka 7e11294`) + W9A+-3 (`26-mandy d16e4e2c1`/`d45466954`):
@@ -4880,6 +4954,7 @@ pub(crate) fn card_copy_before(
     dst_was_readable: bool,
 ) {
     use windows::core::Interface;
+    list.loom.mark_rt_producers_dirty();
     let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
     let (barriers, count) = card_copy_barriers_before_with_rt(
         is_compute,
@@ -4900,6 +4975,7 @@ pub(crate) fn card_copy_after(
     dst: &ID3D12Resource,
 ) {
     use windows::core::Interface;
+    list.loom.mark_rt_producers_dirty();
     let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
     let (barriers, count) = card_copy_barriers_after_with_rt(
         is_compute,
@@ -7469,6 +7545,12 @@ pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
 #[cold]
 #[inline(never)]
 pub(crate) fn full(list: &HostList) {
+    if (barrier_flags() & BF_DEDUP_GLOBAL) != 0
+        && !list.loom.has_pending_or_owed_or_rt()
+        && list.last_global_barrier().is_some_and(|prev| global_subsumed_by(FULL, prev))
+    {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     {
         list.note_op(|| format!("wait (ours, around RT gather): global {}", FULL.text()));
@@ -7483,6 +7565,7 @@ pub(crate) fn full(list: &HostList) {
     }
     loom::work(list);
     record(&list.list7, &[FULL], &[], &[]);
+    list.set_last_global_barrier(FULL);
 }
 
 /// W4A (`crate::cullfirst::cull_wait_chain`): inserts a full global barrier
@@ -8457,6 +8540,24 @@ mod scoped_copy_tests {
         assert_ne!(st_after_cs_rt & STAGE_RAYTRACING, 0, "CS|RT barrier must not clear before ALL");
         let st_after_all = advance_stage_state_on_global(st_after_cs_rt, FULL);
         assert_eq!(st_after_all & STAGE_RAYTRACING, 0);
+
+        // `raytracing_barrier_for` fails closed to full GH #10D when producers are dirty,
+        // and narrows to valid compute+RT barrier only when `producers_clean == true`.
+        assert_eq!(raytracing_barrier_for(false), rt_uav);
+        let rt_clean = raytracing_barrier_for(true);
+        assert_eq!(rt_clean.sync, [CS_RT, CS_RT]);
+        assert_eq!(
+            rt_clean.access,
+            [
+                ACCESS_UNORDERED_ACCESS,
+                ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_CONSTANT_BUFFER
+            ]
+        );
+        assert!(rt_clean.global_takes());
+        assert_eq!(sanitize_compute_global(&rt_clean), Some(rt_clean));
+        assert!(!global_subsumed_by(rt_uav, rt_clean));
+        assert!(global_subsumed_by(rt_clean, rt_uav));
+        assert!(global_subsumed_by(rt_clean, FULL));
     }
 
     #[test]

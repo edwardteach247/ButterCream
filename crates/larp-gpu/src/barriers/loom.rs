@@ -165,6 +165,13 @@ pub(crate) struct ListState {
     /// subsequent Loom chain narrowings preserve `SYNC_RAYTRACING` alongside
     /// `SYNC_COMPUTE_SHADING` until drained or reset.
     has_raytracing: AtomicBool,
+    /// Set to `true` ONLY after a full GH `#10D` [`super::raytracing_uav_barrier`]
+    /// (or subsuming `FULL`) has drained all prior `COPY` / `BUILD_RTAS` / `COPY_RTAS` /
+    /// `CLEAR_UAV` producers on this list; cleared back to `false` (fail-closed) on list
+    /// open and on any non-dispatch work, copy, RTAS build/copy, clear, or side-effect
+    /// barrier. While `true`, subsequent `DispatchRays` / `post_temporal_sync_cold` barriers
+    /// safely narrow to [`super::raytracing_compute_uav_barrier`].
+    rt_producers_clean: AtomicBool,
     /// Stamped in [`opened`] from `list.alloc_kind() == allocators::COMPUTE` (defaults to
     /// `false` so [`Self::discard_trailing_rt_barrier`] fails closed on non-compute or
     /// freshly constructed lists).
@@ -182,6 +189,23 @@ impl ListState {
     #[inline(always)]
     pub(super) fn has_raytracing(&self) -> bool {
         self.has_raytracing.load(Acquire)
+    }
+
+    #[inline(always)]
+    pub(super) fn rt_producers_clean(&self) -> bool {
+        self.rt_producers_clean.load(Acquire)
+    }
+
+    #[inline(always)]
+    pub(super) fn mark_rt_producers_clean(&self) {
+        self.rt_producers_clean.store(true, Release);
+    }
+
+    #[inline(always)]
+    pub(super) fn mark_rt_producers_dirty(&self) {
+        if self.rt_producers_clean.load(Relaxed) {
+            self.rt_producers_clean.store(false, Release);
+        }
     }
 
     #[inline(always)]
@@ -783,6 +807,7 @@ fn count(i: usize, n: u64) {
 
 /// `LARP_COPY_BATCH_BARRIERS`: holds a copy-after wait in the buffer if empty.
 pub(super) fn hold_copy_after(list: &HostList, g: Global) -> bool {
+    list.loom.mark_rt_producers_dirty();
     if !on() || !(barrier_coalesce() || sync_after_compute()) {
         return false;
     }
@@ -799,6 +824,7 @@ pub(super) fn hold_copy_after(list: &HostList, g: Global) -> bool {
 
 /// `LARP_COPY_BATCH_BARRIERS`: consumes a held copy-after wait when immediately followed by copy-before.
 pub(super) fn copy_before(list: &HostList) -> bool {
+    list.loom.mark_rt_producers_dirty();
     if !on() || !list.loom.has_pending.load(Acquire) {
         return false;
     }
@@ -823,6 +849,7 @@ pub(crate) fn opened(list: &HostList) {
     s.chain_access.store(0, Relaxed);
     s.chain_any.store(false, Relaxed);
     s.has_raytracing.store(false, Relaxed);
+    s.rt_producers_clean.store(false, Relaxed);
     s.is_compute.store(list.alloc_kind() == crate::allocators::COMPUTE, Relaxed);
     let mut p = s.pending.lock();
     let had = s.has_pending.load(Relaxed)
@@ -846,6 +873,7 @@ pub(crate) fn opened(list: &HostList) {
 /// graphics wait. Lock-free when idle (`V4-A4`).
 #[inline]
 pub(crate) fn work(list: &HostList) {
+    list.loom.mark_rt_producers_dirty();
     if !on() {
         return;
     }
@@ -872,6 +900,7 @@ pub(crate) fn work(list: &HostList) {
 /// buffered (so back-to-back `rt::record_jobs` calls can overlap).
 #[inline]
 pub(crate) fn layer(list: &HostList) {
+    list.loom.mark_rt_producers_dirty();
     if !on() {
         return;
     }
@@ -896,6 +925,7 @@ pub(crate) fn layer(list: &HostList) {
 #[inline]
 #[allow(dead_code)]
 pub(crate) fn flush(list: &HostList) {
+    list.loom.mark_rt_producers_dirty();
     if !on() {
         return;
     }
@@ -998,6 +1028,7 @@ pub(super) fn push_global(list: &HostList, g: Global) -> bool {
 /// should record `g` directly (with compute chain cleared).
 #[inline]
 pub(super) fn flush_with_global(list: &HostList, g: Global) -> bool {
+    list.loom.mark_rt_producers_dirty();
     if !on() || !super::graph::on() {
         return false;
     }
@@ -1020,6 +1051,7 @@ pub(super) fn flush_with_global(list: &HostList, g: Global) -> bool {
 /// `LARP_BARRIER_GRAPH` is active. Caller must ensure all buffer resources are kept alive
 /// on `list` until reset.
 pub(super) fn push_buffers(list: &HostList, buffers: &[Buffer]) -> bool {
+    list.loom.mark_rt_producers_dirty();
     if buffers.is_empty()
         || !on()
         || !super::graph::on()
@@ -1057,6 +1089,7 @@ pub(super) fn push_buffers(list: &HostList, buffers: &[Buffer]) -> bool {
 /// Returns `false` when idle or graph is off so caller can emit directly.
 #[inline]
 pub(super) fn flush_with_buffers(list: &HostList, buffers: &[Buffer]) -> bool {
+    list.loom.mark_rt_producers_dirty();
     if buffers.is_empty() || !on() || !super::graph::on() {
         return false;
     }
@@ -1219,13 +1252,65 @@ fn prepare_raytracing_deferred(p: &mut Pending, graph_on: bool, has_tail: bool) 
     record_splits_first
 }
 
-fn widen_and_check_raytracing(pb: &mut Pending, has_raytracing: bool) -> bool {
+fn widen_and_check_raytracing_for(pb: &mut Pending, has_raytracing: bool, req: Global) -> bool {
     widen_sync_for_raytracing_side(&mut pb.globals, &mut pb.buffers, &mut pb.textures, 1);
     if has_raytracing {
         widen_sync_for_raytracing_side(&mut pb.globals, &mut pb.buffers, &mut pb.textures, 0);
     }
-    let req = super::raytracing_uav_barrier();
     pb.globals.iter().any(|g| super::global_subsumed_by(req, *g))
+}
+
+#[cfg(test)]
+fn widen_and_check_raytracing(pb: &mut Pending, has_raytracing: bool) -> bool {
+    widen_and_check_raytracing_for(pb, has_raytracing, super::raytracing_uav_barrier())
+}
+
+/// Fuses `clamp_before` trailing buffer barriers directly into `Pending::buffers` when
+/// `try_merge_incoming` declined solely because a pending barrier on the same buffer
+/// differed on both sync sides (e.g. title `CS -> EXECUTE_INDIRECT` followed by clamp
+/// `CS|COPY -> CS`). Validates all entries atomically before mutating `p.buffers`.
+fn try_fuse_clamp_tail_buffers(p: &mut Pending, tail_buffers: &[Buffer]) -> bool {
+    if p.is_empty() || tail_buffers.is_empty() || tail_buffers.len() > 2 {
+        return false;
+    }
+    let mut plan: [(Option<usize>, Buffer); 2] = [(None, tail_buffers[0]), (None, tail_buffers[0])];
+    for (k, b) in tail_buffers.iter().enumerate() {
+        let mut hit: Option<usize> = None;
+        for (idx, existing) in p.buffers.iter().enumerate() {
+            if existing.resource == b.resource {
+                if hit.is_some() {
+                    return false;
+                }
+                hit = Some(idx);
+            }
+        }
+        if let Some(idx) = hit {
+            if k == 1 && plan[0].0 == Some(idx) {
+                return false;
+            }
+            let Some(fused) = super::graph::try_fuse_buffer_with_clamp(p.buffers[idx], *b) else {
+                return false;
+            };
+            plan[k] = (Some(idx), fused);
+        } else {
+            plan[k] = (None, *b);
+        }
+    }
+    let mut fused_count = 0u64;
+    for &(slot, buf) in &plan[..tail_buffers.len()] {
+        if let Some(idx) = slot {
+            p.buffers[idx] = buf;
+            fused_count += 1;
+        } else {
+            p.buf_bloom |= ptr_bloom_bits(buf.resource);
+            p.buffers.push(buf);
+        }
+    }
+    p.copy_after = false;
+    p.calls += 1;
+    super::graph::count(super::graph::C_BUFFERS_MERGED, fused_count);
+    super::graph::count(super::graph::C_PENDING_MERGES, 1);
+    true
 }
 
 #[cold]
@@ -1248,6 +1333,8 @@ fn flush_dispatch_slow_for(
     } else {
         SYNC_COMPUTE_SHADING
     };
+    let rt_producers_clean = for_raytracing && s.rt_producers_clean.load(Acquire);
+    let rt_req = super::raytracing_barrier_for(rt_producers_clean);
     let mut rt_global_covered = false;
     let mut did_opt = false;
     let graph_on = super::graph::on();
@@ -1301,7 +1388,15 @@ fn flush_dispatch_slow_for(
             }
         }
         if for_raytracing {
-            rt_global_covered = widen_and_check_raytracing(pb, s.has_raytracing.load(Acquire));
+            rt_global_covered = widen_and_check_raytracing_for(pb, s.has_raytracing.load(Acquire), rt_req);
+            if !rt_global_covered {
+                // Fuse `rt_req` into this non-empty flush so `DispatchRays` emits ONE `Barrier()`
+                // call instead of two back-to-back calls (preserves GH #10D & #10F: `draw.rs`
+                // records `note_program` after `loom_dispatch_raytracing` before `DispatchRays`).
+                pb.push(&[rt_req], &[], &[]);
+                list.set_stage_state(super::advance_stage_state_on_global(list.stage_state(), rt_req));
+                rt_global_covered = true;
+            }
         }
         // `V3-4.4`: split graphics-only-consumer Buffer & Texture barriers into
         // true D3D12 `SYNC_SPLIT` pairs across intervening compute dispatches.
@@ -1319,7 +1414,9 @@ fn flush_dispatch_slow_for(
         if s.has_deferred_gfx.load(Relaxed) && p.owed.is_none() && !p.has_splits() {
             s.has_deferred_gfx.store(false, Release);
         }
-        if graph_on && p.try_merge_incoming(&[], tail_buffers, &[]) {
+        if graph_on
+            && (p.try_merge_incoming(&[], tail_buffers, &[]) || try_fuse_clamp_tail_buffers(&mut p, tail_buffers))
+        {
             did_opt = false;
         } else {
             if !p.is_empty() {
@@ -1331,6 +1428,9 @@ fn flush_dispatch_slow_for(
         }
     }
     p.record_opt(list, !did_opt);
+    if for_raytracing && rt_global_covered && !rt_producers_clean {
+        s.rt_producers_clean.store(true, Release);
+    }
     rt_global_covered
 }
 
@@ -1357,6 +1457,7 @@ pub(crate) fn title(
     };
     count(C_TITLE_CALLS, 1);
     if side_effects {
+        s.mark_rt_producers_dirty();
         if s.chain.load(Relaxed) != 0 {
             s.chain.store(0, Relaxed);
         }
@@ -2316,6 +2417,91 @@ mod tests {
         p.split_tex_bloom = ptr_bloom_bits(srv_split.resource);
         assert!(prepare_raytracing_deferred(&mut p, true, false));
         assert_eq!(p.split_texs[0].sync, [SYNC_SPLIT, SYNC_PIXEL_SHADING | SYNC_RAYTRACING]);
+
+        // 4. `rt_producers_clean` fails closed by default (`false`), requiring full GH #10D
+        // until drained; once clean, widened compute+RT globals subsume the narrow RT barrier.
+        let state = ListState::default();
+        assert!(!state.rt_producers_clean());
+        state.mark_rt_producers_clean();
+        assert!(state.rt_producers_clean());
+        state.mark_rt_producers_dirty();
+        assert!(!state.rt_producers_clean());
+
+        let cs_global = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [
+                ACCESS_UNORDERED_ACCESS,
+                ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_CONSTANT_BUFFER,
+            ],
+        };
+        let mut p_dirty = Pending::default();
+        p_dirty.push(&[cs_global], &[], &[]);
+        assert!(
+            !widen_and_check_raytracing_for(&mut p_dirty, true, super::super::raytracing_barrier_for(false)),
+            "dirty producers must NOT be subsumed by a compute-only global barrier (GH #10D)"
+        );
+        let mut p_clean = Pending::default();
+        p_clean.push(&[cs_global], &[], &[]);
+        assert!(
+            widen_and_check_raytracing_for(&mut p_clean, true, super::super::raytracing_barrier_for(true)),
+            "clean producers are subsumed once widened to CS|RT UAV -> UAV|SRV|CBV"
+        );
+    }
+
+    #[test]
+    fn clamp_tail_buffer_fuses_with_pending_execute_indirect_barrier() {
+        let src = 0x1000 as *mut std::ffi::c_void;
+        let count = 0x2000 as *mut std::ffi::c_void;
+        let title_indirect = Buffer {
+            sync: [SYNC_COMPUTE_SHADING, super::super::SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_UNORDERED_ACCESS, super::super::ACCESS_INDIRECT_ARGUMENT],
+            resource: src,
+            offset: 0,
+            size: u64::MAX,
+        };
+        let clamp_src = Buffer {
+            sync: [SYNC_COMPUTE_SHADING | SYNC_COPY, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS | super::super::ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+            resource: src,
+            offset: 0,
+            size: u64::MAX,
+        };
+        let clamp_count = Buffer { resource: count, ..clamp_src };
+
+        let mut p = Pending::default();
+        p.push(&[], &[title_indirect], &[]);
+        assert!(!p.try_merge_incoming(&[], &[clamp_src, clamp_count], &[]));
+        assert!(try_fuse_clamp_tail_buffers(&mut p, &[clamp_src, clamp_count]));
+        assert_eq!(p.buffers.len(), 2);
+        assert_eq!(p.buffers[0].resource, src);
+        assert_eq!(
+            p.buffers[0].sync,
+            [SYNC_COMPUTE_SHADING | SYNC_COPY, super::super::SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING]
+        );
+        assert_eq!(
+            p.buffers[0].access,
+            [
+                ACCESS_UNORDERED_ACCESS | super::super::ACCESS_COPY_DEST,
+                super::super::ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE
+            ]
+        );
+        assert_eq!(p.buffers[1].resource, count);
+
+        // Guard: unsafe `ACCESS_COMMON` + `SYNC_COPY` or `ACCESS_NO_ACCESS` / `SYNC_SPLIT` must NOT fuse.
+        let mut p_common = Pending::default();
+        p_common.push(
+            &[],
+            &[Buffer {
+                sync: [SYNC_COMPUTE_SHADING, super::super::SYNC_EXECUTE_INDIRECT],
+                access: [ACCESS_COMMON, super::super::ACCESS_INDIRECT_ARGUMENT],
+                resource: src,
+                offset: 0,
+                size: u64::MAX,
+            }],
+            &[],
+        );
+        assert!(!try_fuse_clamp_tail_buffers(&mut p_common, &[clamp_src]));
+        assert_eq!(p_common.buffers.len(), 1);
     }
 
     #[test]
