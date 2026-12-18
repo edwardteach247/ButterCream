@@ -1201,12 +1201,34 @@ type ShadowSlot = std::sync::Mutex<Option<ID3D12PipelineState>>;
 static SHADOWS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<ShadowSlot>>>> =
     std::sync::LazyLock::new(Default::default);
 
+#[inline]
+fn should_share_shadow_pso(
+    name: &str,
+    dynamic: bool,
+    warming: bool,
+    pix_or_rdoc: bool,
+    cached_only: bool,
+) -> bool {
+    if cached_only {
+        return false;
+    }
+    // Share non-dynamic exact-state PSOs via weak `SHADOWS` refs too
+    // (`DelusionalWizard/Delusion 5121e31`, W11C-8c).
+    dynamic || (!warming && !pix_or_rdoc && name.len() == 32)
+}
+
 fn shadow_pipeline(
     name: &str,
     dynamic: bool,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<(ID3D12PipelineState, Option<Arc<ShadowSlot>>)> {
-    if !dynamic {
+    if !should_share_shadow_pso(
+        name,
+        dynamic,
+        super::blobs::is_warming(),
+        crate::pix::capturing() || super::blobs::renderdoc_loaded(),
+        super::blobs::is_cached_only(),
+    ) {
         return create().map(|pso| (pso, None));
     }
     let slot = {
@@ -1226,7 +1248,7 @@ fn shadow_pipeline(
     let pso = match entry.as_ref() {
         Some(pso) => {
             // Record the blob name on `SHADOWS` cache hit so the warm manifest
-            // still captures dynamic-depth-bias shadow pipelines (Extra-5C-3).
+            // still captures shared dynamic-depth-bias and exact-state pipelines (Extra-5C-3, W11C-8c).
             super::blobs::note_last_name(name);
             pso.clone()
         }
@@ -1405,6 +1427,18 @@ pub(crate) struct HostPipeline {
     /// True on NVIDIA Blackwell for `c89f7bd38af4f529` (`CS_SceneColorTemporalResolveDualOutputDOFAware`)
     /// so `draw.rs` emits a post-dispatch compute UAV barrier (`W8A-19` clean-room).
     pub(crate) post_temporal_barrier: bool,
+    /// Precomputed: `a1f6cdf8874960a9` (`CS_DistanceWindowEmissivesCulling`,
+    /// `larpcity/larp e06dad52`, W11A-5) so `draw.rs` avoids per-dispatch string compares.
+    #[allow(dead_code)]
+    pub(crate) window_visibility_barrier: bool,
+    /// Precomputed: `3592426e3e9142d8` far-structure primary RT gather tracing RTAS
+    /// (`cuddlyblanket/larp-frontier 44bb4db` / `ka1qux/clancy-larp de8f57a`, W11A-11).
+    #[allow(dead_code)]
+    pub(crate) rt_gather_primary_far: bool,
+    /// Precomputed: `b58eb3ca6ee46427` far-structure irradiance RT gather tracing RTAS
+    /// (`cuddlyblanket/larp-frontier 44bb4db` / `ka1qux/clancy-larp de8f57a`, W11A-11).
+    #[allow(dead_code)]
+    pub(crate) rt_gather_irradiance_far: bool,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Vec<Input>,
@@ -1441,6 +1475,61 @@ unsafe impl Send for HostPipeline {}
 // SAFETY: as above.
 unsafe impl Sync for HostPipeline {}
 
+/// Precomputed compute barrier classification (`W11A-5` / `W11A-11`).
+#[inline]
+fn classify_compute_barriers(hash: &str, traces_structures: bool) -> (bool, bool, bool) {
+    (
+        hash.eq_ignore_ascii_case("a1f6cdf8874960a9"),
+        traces_structures && hash.eq_ignore_ascii_case("3592426e3e9142d8"),
+        traces_structures && hash.eq_ignore_ascii_case("b58eb3ca6ee46427"),
+    )
+}
+
+/// Per-stage lean (unpromoted) retry schedule for VS+PS 64-DWORD root-signature
+/// overflow (`skuza-oss/vodka b487da3`, W11D-9c).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum LeanStages {
+    None,
+    Vertex,
+    Pixel,
+    All,
+}
+
+impl LeanStages {
+    #[inline]
+    fn of(self, i: usize) -> bool {
+        matches!((self, i), (Self::All, _) | (Self::Vertex, 0) | (Self::Pixel, 1))
+    }
+
+    fn retry(
+        self,
+        cost: u32,
+        pair: bool,
+        promoted: &[bool],
+        available: impl Fn(usize) -> bool,
+    ) -> Option<Self> {
+        if cost <= larp_shader::emit::ROOT_DWORDS || !promoted.contains(&true) {
+            return None;
+        }
+        if !pair {
+            return (self == Self::None).then_some(Self::All);
+        }
+        debug_assert_eq!(promoted.len(), 2);
+        [Self::Vertex, Self::Pixel, Self::All].into_iter().find(|&candidate| {
+            candidate > self
+                && promoted
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &has)| !candidate.of(i) || (has && available(i)))
+        })
+    }
+
+    #[inline]
+    fn can_fallback(self, fallback: bool, index: usize, quad: bool, replaced: bool) -> bool {
+        !fallback && !self.of(index) && !quad && replaced
+    }
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
@@ -1466,9 +1555,9 @@ impl HostPipeline {
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
         let dynamic = g.is_some_and(|g| g.host_raster(true).1.is_some()) && host()?.dynamic_depth_bias;
-        let made = Self::build(shaders, g, quad, dynamic, false, false, true);
-        if dynamic && made.is_none() && !super::blobs::passed_over() {
-            return Self::build(shaders, g, quad, false, false, false, true);
+        let made = Self::build(shaders, g, quad, dynamic, false, LeanStages::None, true);
+        if dynamic && made.is_none() && !super::blobs::passed_over() && !super::blobs::is_cached_only() {
+            return Self::build(shaders, g, quad, false, false, LeanStages::None, true);
         }
         made
     }
@@ -1479,11 +1568,12 @@ impl HostPipeline {
         quad: bool,
         dynamic: bool,
         fallback: bool,
-        lean: bool,
+        lean: LeanStages,
         allow_fixed: bool,
     ) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         let warming = super::blobs::is_warming();
+        let cached_only = super::blobs::is_cached_only();
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
             [cs] if cs.stage == "compute" => Some(cs),
@@ -1521,15 +1611,28 @@ impl HostPipeline {
             let pixel = find("pixel");
             let (first_unpacked, pixel_unpacked) =
                 if larp_shader::emit::hpairs::level() == larp_shader::emit::hpairs::Level::On {
-                    let first_t = first_shader.translated()?;
+                    let first_t = if cached_only {
+                        first_shader.translated.get()?.as_ref()?
+                    } else {
+                        first_shader.translated()?
+                    };
                     let pixel_t = match pixel {
-                        Some(ps) => Some(ps.translated()?),
+                        Some(ps) => Some(if cached_only {
+                            ps.translated.get()?.as_ref()?
+                        } else {
+                            ps.translated()?
+                        }),
                         None => None,
                     };
                     let first_replaced = !fallback && first_t.replaced;
                     let pixel_replaced = pixel_t.map(|p| !fallback && p.replaced);
+                    let packs = if cached_only {
+                        *first_shader.packs_outputs.get()?
+                    } else {
+                        first_shader.packs_outputs()
+                    };
                     larp_shader::emit::hpairs::unpacked_stages(
-                        first_shader.packs_outputs(),
+                        packs,
                         first_replaced,
                         pixel_replaced,
                         hpairs_primitive(g),
@@ -1547,6 +1650,25 @@ impl HostPipeline {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
         fn translation(s: &Shader, quad: bool, fallback: bool, lean: bool, unpacked: bool) -> Option<&Translated> {
+            if super::blobs::is_cached_only() {
+                let slot = if unpacked {
+                    match (lean, quad) {
+                        (true, true) => &s.quad_lean_unpacked,
+                        (true, false) => &s.lists_unpacked,
+                        (false, true) => &s.quad_unpacked,
+                        (false, false) => &s.unpacked,
+                    }
+                } else if lean {
+                    if quad { &s.quad_lean } else { &s.lists }
+                } else if quad {
+                    &s.quad
+                } else if fallback && s.translated.get().and_then(Option::as_ref).is_some_and(|t| t.replaced) {
+                    &s.unreplaced
+                } else {
+                    &s.translated
+                };
+                return slot.get().and_then(Option::as_ref);
+            }
             if unpacked {
                 if lean {
                     if quad {
@@ -1573,13 +1695,10 @@ impl HostPipeline {
                 s.translated()
             }
         }
-        let can_fallback = !fallback
-            && !lean
-            && stages
-                .iter()
-                .any(|&(s, _, q, u)| !q && !u && s.translated().is_some_and(|t| t.replaced));
-        for &(s, _, quad, unpacked) in &stages {
-            translation(s, quad, fallback, lean, unpacked)?;
+        let mut can_fallback = false;
+        for (i, &(s, _, quad, unpacked)) in stages.iter().enumerate() {
+            let selected = translation(s, quad, fallback, lean.of(i), unpacked)?;
+            can_fallback |= !unpacked && lean.can_fallback(fallback, i, quad, selected.replaced);
         }
         if compute.is_none() && g.is_none() {
             return refuse("graphics state not kept (plain description)", shaders);
@@ -1594,17 +1713,17 @@ impl HostPipeline {
             compute.is_none()
                 && stages.len() >= 2
                 && is_shared_sys_srv(slot)
-                && stages.iter().all(|&(s, _, q, u)| {
-                    translation(s, q, fallback, lean, u).is_some_and(|tr| tr.host.root_srvs.contains(&slot))
+                && stages.iter().enumerate().all(|(i, &(s, _, q, u))| {
+                    translation(s, q, fallback, lean.of(i), u).is_some_and(|tr| tr.host.root_srvs.contains(&slot))
                 })
         };
         let mut shared_sys_srvs: Vec<(u8, u32)> = Vec::new();
         // What the card lacks (`crate::hostcaps`): said here once a reason, not left to the
         // driver's refusal of each pipeline.
         let caps = crate::hostcaps::of(&host.device);
-        for &(s, _, quad, unpacked) in &stages {
+        for (i, &(s, _, quad, unpacked)) in stages.iter().enumerate() {
             if let Some(why) =
-                caps.lacks(crate::hostcaps::features(&translation(s, quad, fallback, lean, unpacked)?.host.dxil))
+                caps.lacks(crate::hostcaps::features(&translation(s, quad, fallback, lean.of(i), unpacked)?.host.dxil))
             {
                 return refuse(why, shaders);
             }
@@ -1618,21 +1737,21 @@ impl HostPipeline {
             && mesh.is_none()
             && g.is_some_and(|g| g.topology.0 == RECTANGLES)
             && stages.first().is_some_and(|&(vs_shader, _, vs_quad, vs_unpacked)| {
-                let Some(vs_t) = translation(vs_shader, vs_quad, fallback, lean, vs_unpacked) else {
+                let Some(vs_t) = translation(vs_shader, vs_quad, fallback, lean.of(0), vs_unpacked) else {
                     return false;
                 };
                 let vs_dxil = vs_t.dxil();
                 let ps_dxil = stages
                     .get(1)
                     .and_then(|&(ps_shader, _, ps_quad, ps_unpacked)| {
-                        translation(ps_shader, ps_quad, fallback, lean, ps_unpacked)
+                        translation(ps_shader, ps_quad, fallback, lean.of(1), ps_unpacked)
                     })
                     .map(|t| t.dxil());
                 zero_gs_rect_eligible(&vs_shader.hash, vs_t.replaced, &vs_dxil, ps_dxil.as_deref())
             });
         let cache = true;
-        let has_any_static_samplers = stages.iter().any(|&(s, _, quad, unpacked)| {
-            translation(s, quad, fallback, lean, unpacked)
+        let has_any_static_samplers = stages.iter().enumerate().any(|(i, &(s, _, quad, unpacked))| {
+            translation(s, quad, fallback, lean.of(i), unpacked)
                 .is_some_and(|tr| !tr.host.static_samplers.is_empty() || tr.host.global_samplers_mask != 0)
         });
         let fixed_list = if allow_fixed
@@ -1640,7 +1759,7 @@ impl HostPipeline {
             && !crate::host::on_wine()
         {
             compute.and_then(|cs| {
-                let tr = translation(cs, false, fallback, lean, false)?;
+                let tr = translation(cs, false, fallback, lean.of(0), false)?;
                 FixedList::prove(cs, tr, &tr.plan().tables)
             })
         } else {
@@ -1671,8 +1790,9 @@ impl HostPipeline {
             let hoisted_user_data = if constants_first(is_amd) {
                 let wanted = stages
                     .iter()
-                    .map(|&(shader, visibility, quad, unpacked)| {
-                        let h = &translation(shader, quad, fallback, lean, unpacked)?.host;
+                    .enumerate()
+                    .map(|(i, &(shader, visibility, quad, unpacked))| {
+                        let h = &translation(shader, quad, fallback, lean.of(i), unpacked)?.host;
                         Some((h.user_data_dwords(), u32::from(h.user_data_reg), visibility))
                     })
                     .collect::<Option<Vec<_>>>()?;
@@ -1681,7 +1801,8 @@ impl HostPipeline {
                 vec![None; stages.len()]
             };
             for (stage_idx, &(shader, visibility, quad, unpacked)) in stages.iter().enumerate() {
-                let translated = translation(shader, quad, fallback, lean, unpacked)?;
+                let stage_lean = lean.of(stage_idx);
+                let translated = translation(shader, quad, fallback, stage_lean, unpacked)?;
                 let stage_stores = translated.stores;
                 let t = &translated.host;
                 combined_global_samplers |= t.global_samplers_mask;
@@ -1819,7 +1940,7 @@ impl HostPipeline {
                 for (n, s) in t.static_samplers.iter().enumerate() {
                     push_static_sampler(&mut samplers, &mut sampler_keys, s, n as u32, SAMPLER_SPACE, visibility);
                 }
-                let stage_fallback = fallback && !quad && !lean && !unpacked && shader.translated().is_some_and(|t| t.replaced);
+                let stage_fallback = fallback && !quad && !stage_lean && !unpacked && shader.translated().is_some_and(|t| t.replaced);
                 let (layer_constants, layer_constants_cbv) = if !stage_fallback && crate::shader_replace::layer_constants(&shader.hash) {
                     let param = params.len() as u32;
                     param_keys.push(RootParamKey::Constants {
@@ -1895,10 +2016,54 @@ impl HostPipeline {
             let rs_flags = root_flags(compute.is_some(), mesh.is_some(), has_pixel, has_inputs, host.mesh_shaders());
             note_root_cost(&params);
             let desc_key = RootSigKey { flags: rs_flags.0, params: param_keys, samplers: sampler_keys };
-            let can_lean = !lean
-                && stages.iter().any(|&(s, _, q, u)| {
-                    translation(s, q, fallback, false, u).is_some_and(|t| !t.host.direct_constants.is_empty())
-                });
+            let root_dwords = root_cost(&params).0;
+            let can_lean = stages.iter().enumerate().any(|(i, &(s, _, q, u))| {
+                !lean.of(i)
+                    && translation(s, q, fallback, false, u).is_some_and(|t| !t.host.direct_constants.is_empty())
+            });
+            if root_dwords > larp_shader::emit::ROOT_DWORDS {
+                if fixed_list.is_some() {
+                    tracing::warn!(
+                        ?shaders,
+                        root_dwords,
+                        "host root signature: fixed-list root SRV exceeded 64-dword budget, retrying tabled"
+                    );
+                    return Self::build(shaders, g, quad, dynamic, fallback, lean, false);
+                }
+                if lean != LeanStages::All {
+                    let pair = mesh.is_none() && compute.is_none() && find("pixel").is_some() && stages.len() == 2;
+                    let promoted: Vec<bool> = stages
+                        .iter()
+                        .map(|&(s, _, q, u)| {
+                            translation(s, q, fallback, false, u).is_some_and(|t| !t.host.direct_constants.is_empty())
+                        })
+                        .collect();
+                    if let Some(next) = lean.retry(root_dwords, pair, &promoted, |i| {
+                        let (s, _, q, u) = stages[i];
+                        translation(s, q, fallback, true, u).is_some()
+                    }) {
+                        static SAID: std::sync::Once = std::sync::Once::new();
+                        SAID.call_once(|| {
+                            tracing::warn!(
+                                ?shaders,
+                                root_dwords,
+                                ?next,
+                                "host root signature: promoted direct views exceeded 64-dword budget, retrying per-stage lean (said once)"
+                            );
+                        });
+                        return Self::build(shaders, g, quad, dynamic, fallback, next, allow_fixed);
+                    }
+                    if pair && can_fallback {
+                        tracing::warn!(
+                            ?shaders,
+                            root_dwords,
+                            "host root signature: exceeded 64-dword budget with a shader replacement, retrying with the translation"
+                        );
+                        return Self::build(shaders, g, quad, dynamic, true, LeanStages::None, allow_fixed);
+                    }
+                }
+                return refuse("root signature exceeds 64 DWORDs", shaders);
+            }
             let (root, root_blob) = match root_signature(&host.device, &desc_key, &params, &samplers, rs_flags) {
                 Ok(root) => root,
                 Err(e) if fixed_list.is_some() => {
@@ -1912,7 +2077,7 @@ impl HostPipeline {
                         quad,
                         "host root signature: promoted direct views exceeded 64-dword budget, retrying lean"
                     );
-                    return Self::build(shaders, g, quad, dynamic, fallback, true, allow_fixed);
+                    return Self::build(shaders, g, quad, dynamic, fallback, LeanStages::All, allow_fixed);
                 }
                 Err(e) if can_fallback && !super::make::out_of_memory(&e) => {
                     tracing::warn!(
@@ -1920,7 +2085,7 @@ impl HostPipeline {
                         ?shaders,
                         "host root signature: refused with a shader replacement, retrying with the translation"
                     );
-                    return Self::build(shaders, g, quad, dynamic, true, lean, allow_fixed);
+                    return Self::build(shaders, g, quad, dynamic, true, LeanStages::None, allow_fixed);
                 }
                 Err(e) => {
                     super::make::note_graphics_error(&e);
@@ -1933,17 +2098,19 @@ impl HostPipeline {
         let build_stages = |stage_bindings: Vec<StageBindingTuple>| -> Vec<Stage> {
             stages
                 .iter()
+                .enumerate()
                 .zip(stage_bindings)
                 .map(
                     |(
-                        &(shader, _, quad, unpacked),
+                        (stage_idx, &(shader, _, quad, unpacked)),
                         (user_data, layer_constants, layer_constants_cbv, root_cbvs, mut root_srvs, root_uavs),
                     )| {
+                        let stage_lean = lean.of(stage_idx);
                         let translated =
-                            translation(shader, quad, fallback, lean, unpacked).expect("validated shader translation");
+                            translation(shader, quad, fallback, stage_lean, unpacked).expect("validated shader translation");
                         let t = &translated.host;
                         let stage_fallback =
-                            fallback && !quad && !lean && !unpacked && shader.translated().is_some_and(|t| t.replaced);
+                            fallback && !quad && !stage_lean && !unpacked && shader.translated().is_some_and(|t| t.replaced);
                         let mut tables_param = None;
                         let mut strides_param = None;
                         let mut shifts_param = None;
@@ -1977,7 +2144,7 @@ impl HostPipeline {
                                 && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                             heap_structures: !stage_fallback && crate::shader_replace::heap_structures(&shader.hash),
                             quad,
-                            lean,
+                            lean: stage_lean,
                             fallback: stage_fallback,
                             unpacked,
                             layer_constants,
@@ -1989,32 +2156,57 @@ impl HostPipeline {
                 )
                 .collect()
         };
-        // From here the serialized root only names cached PSO blobs; the driver
-        // has already received the unmodified root signature.
-        let root_blob: std::borrow::Cow<'_, [u8]> = if sampler_places.is_empty() {
-            std::borrow::Cow::Borrowed(&root_blob)
-        } else {
-            let mut combined = Vec::with_capacity(root_blob.len() + sampler_places.len());
-            combined.extend_from_slice(&root_blob);
-            combined.extend_from_slice(&sampler_places);
-            std::borrow::Cow::Owned(combined)
-        };
-        let codes: Vec<Option<crate::memman::Code<'_>>> = stages
+        // From here the serialized root plus `sampler_places` only names cached
+        // PSO blobs; hash them without concatenating into a temporary buffer.
+        let stage_codes: Vec<Option<(usize, crate::memman::Code<'_>)>> = stages
             .iter()
-            .map(|&(s, _, quad, unpacked)| translation(s, quad, fallback, lean, unpacked).map(|t| t.dxil()))
+            .enumerate()
+            .map(|(i, &(s, _, quad, unpacked))| {
+                translation(s, quad, fallback, lean.of(i), unpacked)
+                    .map(|t| (std::ptr::from_ref(t) as usize, t.dxil()))
+            })
             .collect();
+        let can_cache_name = quad_stage.is_none()
+            && stages.iter().all(|&(s, _, _, _)| {
+                s.hash.len() == 16 && s.hash.bytes().all(|b| b.is_ascii_hexdigit())
+            });
+        let name_stages = |kind: &'static str, indices: &[usize], state: &str| -> String {
+            let mut slices = [&[][..]; 2];
+            let mut keyed = [(0usize, &[][..]); 2];
+            let mut any_shared = false;
+            let len = indices.len().min(2);
+            for (slot, &idx) in indices.iter().take(len).enumerate() {
+                if let Some((tr_ptr, code)) = stage_codes.get(idx).and_then(Option::as_ref) {
+                    let bytes: &[u8] = code;
+                    slices[slot] = bytes;
+                    keyed[slot] = (*tr_ptr, bytes);
+                    if matches!(code, crate::memman::Code::Shared(_)) {
+                        any_shared = true;
+                    }
+                }
+            }
+            if !can_cache_name {
+                super::blobs::name_root_places(kind, &root_blob, &sampler_places, &slices[..len], state)
+            } else if any_shared {
+                super::blobs::name_cached_keyed(kind, &root_blob, &sampler_places, &keyed[..len], state)
+            } else {
+                super::blobs::name_cached(kind, &root_blob, &sampler_places, &slices[..len], state)
+            }
+        };
         let code = |i: usize| {
-            codes.get(i).and_then(Option::as_ref).map_or(D3D12_SHADER_BYTECODE::default(), |c| {
-                D3D12_SHADER_BYTECODE {
+            stage_codes
+                .get(i)
+                .and_then(Option::as_ref)
+                .map_or(D3D12_SHADER_BYTECODE::default(), |(_, c)| D3D12_SHADER_BYTECODE {
                     pShaderBytecode: c.as_ptr().cast(),
                     BytecodeLength: c.len(),
-                }
-            })
+                })
         };
         if compute.is_some() {
             let cs_stage = &stages[0];
-            let cs_tr = translation(cs_stage.0, cs_stage.2, fallback, lean, cs_stage.3)?;
-            let cs_fallback = fallback && !cs_stage.2 && !lean && !cs_stage.3 && cs_stage.0.translated().is_some_and(|t| t.replaced);
+            let cs_lean = lean.of(0);
+            let cs_tr = translation(cs_stage.0, cs_stage.2, fallback, cs_lean, cs_stage.3)?;
+            let cs_fallback = fallback && !cs_stage.2 && !cs_lean && !cs_stage.3 && cs_stage.0.translated().is_some_and(|t| t.replaced);
             let cs_heap_structures = !cs_fallback && crate::shader_replace::heap_structures(&cs_stage.0.hash);
             let omm_flag_raw = crate::rt::omm::pipeline_flag();
             let wants_omm = omm_flag_raw != 0 && (cs_tr.plan().structures || cs_heap_structures);
@@ -2026,7 +2218,7 @@ impl HostPipeline {
                     Flags: flags,
                     ..Default::default()
                 };
-                let name = super::blobs::name("compute", &root_blob, &[code_bytes(&code(0))], tag);
+                let name = name_stages("compute", &[0], tag);
                 if !warming || !super::blobs::has_blob_on_disk(&name) {
                     super::blobs::label(format!("{shaders:?}"));
                 }
@@ -2077,7 +2269,7 @@ impl HostPipeline {
                         "host pipeline: refused with a shader replacement, retrying with the translation"
                     );
                     host.log_messages();
-                    return Self::build(shaders, g, quad, dynamic, true, lean, allow_fixed);
+                    return Self::build(shaders, g, quad, dynamic, true, LeanStages::None, allow_fixed);
                 }
                 Err(e) => {
                     super::make::note_graphics_error(&e);
@@ -2124,6 +2316,9 @@ impl HostPipeline {
                 .first()
                 .is_some_and(|s| s.shader.hash.eq_ignore_ascii_case("c89f7bd38af4f529"))
                 && crate::host::host().is_some_and(|h| h.is_nvidia_blackwell());
+            let (window_visibility_barrier, rt_gather_primary_far, rt_gather_irradiance_far) = stages
+                .first()
+                .map_or((false, false, false), |s| classify_compute_barriers(&s.shader.hash, s.plan.structures));
             let ser = if !fallback {
                 stages
                     .first()
@@ -2164,6 +2359,9 @@ impl HostPipeline {
                 indirect_bound,
                 sr_shift,
                 post_temporal_barrier,
+                window_visibility_barrier,
+                rt_gather_primary_far,
+                rt_gather_irradiance_far,
                 name,
                 name_id,
                 slots: 0,
@@ -2205,8 +2403,12 @@ impl HostPipeline {
             D3D12_PIPELINE_STATE_FLAG_NONE
         };
         if let Some(first) = mesh {
-            let ms = translation(stages[0].0, stages[0].2, fallback, lean, stages[0].3)?;
+            let ms = translation(stages[0].0, stages[0].2, fallback, lean.of(0), stages[0].3)?;
             let linked = if ms.link_mesh && !ms.replaced && !any_unpacked {
+                if cached_only {
+                    // Leave CPU-side mesh signature linking to on-demand loads.
+                    return None;
+                }
                 match mesh_code(first, ms, find("pixel"), quad) {
                     Ok(pair) => Some(pair),
                     Err(error) => {
@@ -2224,7 +2426,17 @@ impl HostPipeline {
                     .unwrap_or_else(|| code_bytes(&code(1)));
                 // "triangles": the stream names its topology (`mesh_pipeline`).
                 let name = g.with_described_raster(raster, quad, depth_bias.is_some(), |state| {
-                    super::blobs::name("mesh triangles", &root_blob, &[mesh_bytes, pixel_bytes], state)
+                    if pair.is_some() {
+                        super::blobs::name_root_places(
+                            "mesh triangles",
+                            &root_blob,
+                            &sampler_places,
+                            &[mesh_bytes, pixel_bytes],
+                            state,
+                        )
+                    } else {
+                        name_stages("mesh triangles", &[0, 1], state)
+                    }
                 });
                 if !warming || !super::blobs::has_blob_on_disk(&name) {
                     super::blobs::label(format!("{shaders:?}"));
@@ -2275,7 +2487,7 @@ impl HostPipeline {
                         "host mesh pipeline: refused with a shader replacement, retrying with the translation"
                     );
                     host.log_messages();
-                    return Self::build(shaders, Some(g), quad, dynamic, true, lean, allow_fixed);
+                    return Self::build(shaders, Some(g), quad, dynamic, true, LeanStages::None, allow_fixed);
                 }
                 Err(e) => {
                     super::make::note_graphics_error(&e);
@@ -2320,6 +2532,9 @@ impl HostPipeline {
                 indirect_bound: crate::indirect::BoundClass::Unread,
                 sr_shift: SrShift::None,
                 post_temporal_barrier: false,
+                window_visibility_barrier: false,
+                rt_gather_primary_far: false,
+                rt_gather_irradiance_far: false,
                 name,
                 name_id,
                 slots: 0,
@@ -2343,9 +2558,9 @@ impl HostPipeline {
         if g.topology.0 == RECTANGLES && !zero_gs_rect {
             let ps_dxil = stages
                 .get(1)
-                .and_then(|&(s, _, quad, unpacked)| translation(s, quad, fallback, lean, unpacked))
+                .and_then(|&(s, _, quad, unpacked)| translation(s, quad, fallback, lean.of(1), unpacked))
                 .map(|t| t.dxil());
-            let vs_dxil = translation(stages[0].0, stages[0].2, fallback, lean, stages[0].3)?.dxil();
+            let vs_dxil = translation(stages[0].0, stages[0].2, fallback, lean.of(0), stages[0].3)?.dxil();
             match larp_shader::emit::rect_list_gs(&vs_dxil, ps_dxil.as_deref()) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
@@ -2394,24 +2609,15 @@ impl HostPipeline {
         // has a name of its own on disk; the others keep theirs.
         let name = |gs: Option<&Vec<u8>>| {
             g.with_described_raster(raster, quad, depth_bias.is_some(), |state| match gs {
-                Some(gs) => super::blobs::name(
+                Some(gs) => super::blobs::name_root_places(
                     "graphics rectangles",
                     &root_blob,
+                    &sampler_places,
                     &[code_bytes(&code(0)), code_bytes(&code(1)), &gs[..]],
                     state,
                 ),
-                None if zero_gs_rect => super::blobs::name(
-                    "graphics rectangles zero-gs",
-                    &root_blob,
-                    &[code_bytes(&code(0)), code_bytes(&code(1))],
-                    state,
-                ),
-                None => super::blobs::name(
-                    "graphics",
-                    &root_blob,
-                    &[code_bytes(&code(0)), code_bytes(&code(1))],
-                    state,
-                ),
+                None if zero_gs_rect => name_stages("graphics rectangles zero-gs", &[0, 1], state),
+                None => name_stages("graphics", &[0, 1], state),
             })
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
@@ -2478,7 +2684,7 @@ impl HostPipeline {
                     "host pipeline: refused with a shader replacement, retrying with the translation"
                 );
                 host.log_messages();
-                return Self::build(shaders, Some(g), quad, dynamic, true, lean, allow_fixed);
+                return Self::build(shaders, Some(g), quad, dynamic, true, LeanStages::None, allow_fixed);
             }
             Err(e) => {
                 super::make::note_graphics_error(&e);
@@ -2533,6 +2739,9 @@ impl HostPipeline {
             indirect_bound: crate::indirect::BoundClass::Unread,
             sr_shift: SrShift::None,
             post_temporal_barrier: false,
+            window_visibility_barrier: false,
+            rt_gather_primary_far: false,
+            rt_gather_irradiance_far: false,
             name,
             name_id,
             slots: if zero_gs_rect { 0 } else { g.slots() },
@@ -3034,7 +3243,7 @@ fn try_global_root_signature<'a>(
     mesh: bool,
     stages: &[(&'a Arc<Shader>, D3D12_SHADER_VISIBILITY, bool, bool)],
     fallback: bool,
-    lean: bool,
+    lean: LeanStages,
     translation: fn(&'a Shader, bool, bool, bool, bool) -> Option<&'a Translated>,
 ) -> Option<(ID3D12RootSignature, Arc<[u8]>, Vec<StageBindingTuple>, Vec<u8>)> {
     if !larp_shader::emit::global_root_sig_enabled() {
@@ -3051,14 +3260,15 @@ fn try_global_root_signature<'a>(
     let use_global_gfx = !compute && larp_shader::emit::global_gfx_rs_enabled();
 
     let mut bindings = Vec::with_capacity(stages.len());
-    for &(shader, visibility, quad, unpacked) in stages {
-        let stage_fallback = fallback && !quad && !lean && !unpacked && shader.translated().is_some_and(|t| t.replaced);
+    for (stage_idx, &(shader, visibility, quad, unpacked)) in stages.iter().enumerate() {
+        let stage_lean = lean.of(stage_idx);
+        let stage_fallback = fallback && !quad && !stage_lean && !unpacked && shader.translated().is_some_and(|t| t.replaced);
         if (!stage_fallback && crate::shader_replace::layer_constants(&shader.hash))
             || hdr_join_needs_cbv(&shader.hash)
         {
             return None;
         }
-        let t = &translation(shader, quad, fallback, lean, unpacked)?.host;
+        let t = &translation(shader, quad, fallback, stage_lean, unpacked)?.host;
         if !t.static_samplers.is_empty() || (!direct_cbv_global && !t.root_cbvs.is_empty()) {
             return None;
         }
@@ -3952,5 +4162,65 @@ mod graphics_state_tests {
         alpha.blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
         alpha.blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
         assert!(is_alpha_blend_pipeline(&alpha));
+    }
+
+    #[test]
+    fn compute_barrier_flags_match_expected_hashes_and_rtas() {
+        assert_eq!(classify_compute_barriers("a1f6cdf8874960a9", false), (true, false, false));
+        assert_eq!(classify_compute_barriers("A1F6CDF8874960A9", true), (true, false, false));
+        assert_eq!(classify_compute_barriers("3592426e3e9142d8", false), (false, false, false));
+        assert_eq!(classify_compute_barriers("3592426e3e9142d8", true), (false, true, false));
+        assert_eq!(classify_compute_barriers("b58eb3ca6ee46427", false), (false, false, false));
+        assert_eq!(classify_compute_barriers("b58eb3ca6ee46427", true), (false, false, true));
+        assert_eq!(classify_compute_barriers("0000000000000000", true), (false, false, false));
+    }
+
+    #[test]
+    fn shadow_pso_sharing_policy_gates_dynamic_and_exact_state() {
+        let key32 = "0123456789abcdef0123456789abcdef";
+        assert!(should_share_shadow_pso(key32, true, true, true, false));
+        assert!(should_share_shadow_pso(key32, false, false, false, false));
+        assert!(!should_share_shadow_pso(key32, false, true, false, false));
+        assert!(!should_share_shadow_pso(key32, false, false, true, false));
+        assert!(!should_share_shadow_pso("short", false, false, false, false));
+        assert!(!should_share_shadow_pso(key32, true, false, false, true));
+        assert!(!should_share_shadow_pso(key32, false, false, false, true));
+    }
+
+    #[test]
+    fn lean_stages_retry_schedule_and_fallback() {
+        use LeanStages::{All, None as Normal, Pixel, Vertex};
+        let max = larp_shader::emit::ROOT_DWORDS;
+        for cost in [max - 1, max, max + 1, max + 2] {
+            let over = cost > max;
+            assert_eq!(Normal.retry(cost, true, &[true, true], |_| true), over.then_some(Vertex));
+            assert_eq!(Normal.retry(cost, true, &[true, true], |i| i == 1), over.then_some(Pixel));
+            assert_eq!(Normal.retry(cost, true, &[true, true], |_| false), None);
+        }
+        assert_eq!(Pixel.retry(max + 2, true, &[true, true], |i| i == 1), None);
+        assert_eq!(Normal.retry(max + 2, false, &[true], |_| true), Some(All));
+        assert_eq!(Normal.retry(max + 2, false, &[true, true], |_| true), Some(All));
+        assert_eq!(Normal.retry(max + 2, true, &[false, true], |_| true), Some(Pixel));
+        assert_eq!(Normal.retry(max + 2, true, &[false, false], |_| true), None);
+
+        let chain = |cost: &dyn Fn(LeanStages) -> u32| {
+            let mut lean = Normal;
+            let mut out = vec![lean];
+            while let Some(next) = lean.retry(cost(lean), true, &[true, true], |_| true) {
+                lean = next;
+                out.push(lean);
+            }
+            out
+        };
+        assert_eq!(chain(&|l| max + 2 - 2 * u32::from(l.of(0)) - 2 * u32::from(l.of(1))), [Normal, Vertex]);
+        assert_eq!(chain(&|l| max + 3 - u32::from(l.of(0)) - 4 * u32::from(l.of(1))), [Normal, Vertex, Pixel]);
+        assert_eq!(chain(&|l| max + 3 - 2 * u32::from(l.of(0)) - 2 * u32::from(l.of(1))), [Normal, Vertex, Pixel, All]);
+
+        assert!(Vertex.can_fallback(false, 1, false, true));
+        assert!(!Vertex.can_fallback(false, 0, false, true));
+        assert!(!Vertex.can_fallback(false, 1, true, true));
+        assert!(!Vertex.can_fallback(true, 1, false, true));
+        assert!(!Pixel.can_fallback(false, 1, false, true));
+        assert!(!All.can_fallback(false, 0, false, true));
     }
 }

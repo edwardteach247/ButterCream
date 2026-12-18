@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+mod hydrate;
 #[path = "measured.rs"]
 mod measured;
 mod warm;
@@ -916,7 +917,8 @@ impl Pending {
         let offline = OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
         let resident = !offline && self.keep_resident.load(Ordering::Relaxed);
         let lazy = self.lazy.load(Ordering::Relaxed);
-        let warming = (!self.computes() || lazy) && !resident && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let retain_compute = self.computes() && !lazy && keep_compute(&self.key);
+        let warming = !retain_compute && !resident && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let defer = warming && !offline && defer_warmup();
         let scope = self.entry_scope();
         let expected = if warming && !defer { super::manifest::expected(&self.key, scope) } else { None };
@@ -1005,8 +1007,9 @@ impl Pending {
             );
         }
         let compute = made.is_some() && self.computes() && !self.lazy.load(Ordering::Relaxed);
+        let retain_compute = compute && keep_compute(&self.key);
         let keep = !offline
-            && (made.is_none() || compute || resident || {
+            && (made.is_none() || retain_compute || resident || {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                 let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
                 if !asked {
@@ -1358,6 +1361,8 @@ fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
         if !p.computes() && !p.keep_resident.load(Ordering::Relaxed) {
             super::created::note_used(&p.key);
+        } else if p.computes() {
+            super::created::note_dispatched(&p.key);
         }
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
@@ -1640,6 +1645,74 @@ fn pipeline_wait_budget() -> Option<Duration> {
         }
         budget
     })
+}
+
+/// Opt-in selective compute PSO retention (`LARP_KEEP_COMPUTE`, default `all`;
+/// `dispatched` retains only previously dispatched compute PSOs, adapted from
+/// `larpcity/larp 28722094` / `sousanamain/larp`, W11C-8a).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeepCompute {
+    All,
+    Dispatched,
+}
+
+fn parse_keep_compute(value: Option<&std::ffi::OsStr>) -> KeepCompute {
+    let Some(raw) = value else {
+        return KeepCompute::All;
+    };
+    let Some(text) = raw.to_str() else {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!("LARP_KEEP_COMPUTE is not valid UTF-8; keeping all compute pipelines");
+        }
+        return KeepCompute::All;
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+        KeepCompute::All
+    } else if trimmed.eq_ignore_ascii_case("dispatched") {
+        KeepCompute::Dispatched
+    } else {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(value = trimmed, "unrecognized LARP_KEEP_COMPUTE; keeping all compute pipelines");
+        }
+        KeepCompute::All
+    }
+}
+
+fn keep_compute_for(mode: KeepCompute, waits: bool, listed: &HashSet<String>, key: &str) -> bool {
+    match mode {
+        KeepCompute::All => true,
+        KeepCompute::Dispatched => !waits || listed.is_empty() || listed.contains(key),
+    }
+}
+
+fn keep_compute(key: &str) -> bool {
+    static MODE: OnceLock<KeepCompute> = OnceLock::new();
+    static LISTED: OnceLock<HashSet<String>> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        let mode = parse_keep_compute(std::env::var_os("LARP_KEEP_COMPUTE").as_deref());
+        if mode == KeepCompute::Dispatched {
+            tracing::info!(
+                waits = waits_for_all(),
+                "pipelines: retaining only previously dispatched compute pipelines (LARP_KEEP_COMPUTE=dispatched)"
+            );
+        }
+        mode
+    });
+    if mode == KeepCompute::All || !waits_for_all() {
+        return true;
+    }
+    let listed = LISTED.get_or_init(|| {
+        let listed = super::created::dispatched();
+        tracing::info!(
+            count = listed.len(),
+            "pipelines: compute pipelines dispatched in earlier runs (LARP_KEEP_COMPUTE)"
+        );
+        listed
+    });
+    keep_compute_for(mode, true, listed, key)
 }
 
 /// Whether a draw or dispatch whose pipeline is being made waits for it,
@@ -2680,6 +2753,7 @@ pub(crate) fn pressure_pass() {
 
 /// Opt-in `LARP_MEMORY_EXPERIMENT`: removes cache-only pipelines unused >= 120 s.
 pub(crate) fn trim_unused() {
+    super::blobs::disable_name_prefix_cache();
     let now = crate::host::now_ms();
     let mut released = Vec::new();
     if let Some(shared) = SHARED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -2881,17 +2955,43 @@ enum PrebindMode {
     All,
 }
 
-fn default_prebind_mode(ram_gib: Option<u64>) -> PrebindMode {
-    // Wave E.2: prebinding ALL unused geometry PSOs on 32 GiB hosts burned +860 MB
-    // and 4-7 cores during gameplay; instead, default `>= 30 GiB` hosts to gently
-    // rate-limited `BlockingOnly` (`!is_async_geometry() || quad_of` — only ~200-600
-    // VFX/explosion/fullscreen PSOs that would block a foreground draw!), keeping
-    // `All` on `>= 64 GiB` workstations (`LARP_PSO_PREBIND=0|blocking|compact|all`).
+const NV_SHADER_HEAP_UNSET: u32 = u32::MAX;
+const NV_SHADER_HEAP_COMPACT_MAX_MB: u32 = 512;
+static NV_SHADER_HEAP_MB: AtomicU32 = AtomicU32::new(NV_SHADER_HEAP_UNSET);
+
+/// Records the NVIDIA driver shader-cache/heap size in MiB (clean-room, W11C-8g)
+/// so [`default_prebind_mode`] downgrades `All` to `BlockingOnly` when `<= 512 MiB`.
+/// Re-export via `pipeline.rs` and call from startup (`nvprofile::query_heap_mb`).
+#[allow(dead_code)]
+pub fn set_nv_shader_heap_mb(mb: Option<u32>) {
+    let encoded = mb.map_or(NV_SHADER_HEAP_UNSET, |v| v.min(NV_SHADER_HEAP_UNSET - 1));
+    NV_SHADER_HEAP_MB.store(encoded, Ordering::Relaxed);
+}
+
+fn nv_shader_heap_mb() -> Option<u32> {
+    let raw = NV_SHADER_HEAP_MB.load(Ordering::Relaxed);
+    (raw != NV_SHADER_HEAP_UNSET).then_some(raw)
+}
+
+fn default_prebind_mode_raw(ram_gib: Option<u64>) -> PrebindMode {
     match ram_gib {
         Some(gib) if gib >= 64 => PrebindMode::All,
         Some(gib) if gib >= 30 => PrebindMode::BlockingOnly,
         _ => PrebindMode::Off,
     }
+}
+
+fn default_prebind_mode_for(ram_gib: Option<u64>, nv_heap_mb: Option<u32>) -> PrebindMode {
+    let base = default_prebind_mode_raw(ram_gib);
+    if base == PrebindMode::All && nv_heap_mb.is_some_and(|mb| mb <= NV_SHADER_HEAP_COMPACT_MAX_MB) {
+        PrebindMode::BlockingOnly
+    } else {
+        base
+    }
+}
+
+fn default_prebind_mode(ram_gib: Option<u64>) -> PrebindMode {
+    default_prebind_mode_for(ram_gib, nv_shader_heap_mb())
 }
 
 fn prebind_mode() -> PrebindMode {
@@ -2903,7 +3003,20 @@ fn prebind_mode() -> PrebindMode {
             Some("blocking") => PrebindMode::BlockingOnly,
             Some("all" | "full" | "1" | "on" | "true") => PrebindMode::All,
             Some("compact") => PrebindMode::Compact,
-            _ => default_prebind_mode(crate::host::total_physical_ram().map(|b| b >> 30)),
+            _ => {
+                let ram_gib = crate::host::total_physical_ram().map(|b| b >> 30);
+                let heap_mb = nv_shader_heap_mb();
+                let mode = default_prebind_mode_for(ram_gib, heap_mb);
+                if default_prebind_mode_raw(ram_gib) == PrebindMode::All && mode != PrebindMode::All {
+                    tracing::info!(
+                        ?ram_gib,
+                        nv_shader_heap_mb = heap_mb.unwrap_or(0),
+                        ?mode,
+                        "pipelines: downgrading default PSO prebind for compact NVIDIA shader heap"
+                    );
+                }
+                mode
+            }
         }
     })
 }
@@ -3894,11 +4007,21 @@ fn progress() {
         let mut eta_tracker = BannerEta::new();
         let mut last = (0u64, Instant::now());
         let mut commit_checked_at: Option<Instant> = None;
+        let mut was_commit_paused = false;
+        let mut last_pause_evict: Option<Instant> = None;
         let mut wake_seq = 0u64;
         loop {
             if commit_checked_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
-                commit_checked_at = Some(Instant::now());
+                let now = Instant::now();
+                commit_checked_at = Some(now);
                 let _ = crate::commit_pressure::sample_and_note();
+                if !OFFLINE_PRECOMPILE.load(Ordering::Relaxed) {
+                    let paused = DEFER_GRAPHICS_WARMUP.load(Ordering::Relaxed)
+                        || crate::commit_pressure::current() != crate::commit_pressure::CommitPressure::Normal;
+                    if should_evict_while_commit_paused(paused, &mut was_commit_paused, &mut last_pause_evict, now) {
+                        spawn_evict_disk_backed();
+                    }
+                }
             }
             let poll = if shown.is_some() || WAITING.load(Ordering::Relaxed) > 0 {
                 Duration::from_millis(100)
@@ -4758,13 +4881,49 @@ fn start_queued_batch<'a>(tasks: impl IntoIterator<Item = &'a Arc<Pending>>) {
     }
 }
 
-fn next(worker: usize, priority_only: bool) -> (Arc<Pending>, bool) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NextLane {
+    Queued,
+    Requested,
+    Hydrate,
+}
+
+fn next_with_hydration(
+    worker: usize,
+    priority_only: bool,
+    mut hydration: Option<&mut hydrate::Pass>,
+) -> (Arc<Pending>, NextLane) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let burst = full_compile_burst();
         let allow_bg = !priority_only || burst;
-        if let Some(item) = queue.pop(worker, allow_bg) {
-            return item;
+        if let Some((p, requested)) = queue.pop(worker, allow_bg) {
+            return (p, if requested { NextLane::Requested } else { NextLane::Queued });
+        }
+        if !priority_only
+            && let Some(pass) = hydration.as_deref_mut()
+            && !pass.exhausted()
+        {
+            if !bulk_building() && pass.delay().is_zero() && hydrate::idle() {
+                drop(queue);
+                let ready = pass.prepare();
+                queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                if WAITING.load(Ordering::Relaxed) != 0 {
+                    continue;
+                }
+                if ready
+                    && !bulk_building()
+                    && hydrate::idle()
+                    && let Some(p) = pass.claim(&mut queue)
+                {
+                    return (p, NextLane::Hydrate);
+                }
+            } else if pass.delay().is_zero() {
+                pass.postpone();
+            }
+            let delay = pass.delay().max(hydrate::GAP);
+            queue = AVAILABLE.wait_timeout(queue, delay).unwrap_or_else(|e| e.into_inner()).0;
+            continue;
         }
         if allow_bg {
             queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -5036,6 +5195,8 @@ fn spawn_worker(pool_idx: usize, in_play: usize, total_workers: usize, preload_c
         let mut boot_prio = true;
         let mut parked = false;
         let mut offloaded = false;
+        let hydrate_eligible = !priority_only && pool_idx == 1 && in_play >= 2;
+        let mut hydration: Option<Option<hydrate::Pass>> = None;
         loop {
             let burst = full_compile_burst();
             if !fp.enabled && pool_idx >= in_play && !burst {
@@ -5063,8 +5224,33 @@ fn spawn_worker(pool_idx: usize, in_play: usize, total_workers: usize, preload_c
             if !priority_only || burst {
                 compile_memory_wait(pool_idx, total_workers);
             }
+            if hydrate_eligible && hydration.is_none() && WORLD_ENTERED.load(Ordering::Acquire) {
+                hydration = Some(hydrate::Pass::new());
+            }
             let asked = Instant::now();
-            let (p, requested) = next(slot, priority_only);
+            let (p, lane) = next_with_hydration(
+                slot,
+                priority_only,
+                hydration.as_mut().and_then(Option::as_mut),
+            );
+            if lane == NextLane::Hydrate {
+                if let Some(Some(pass)) = hydration.as_mut() {
+                    hydrate::run_hydrate(pass, &p);
+                }
+                // Restore base priority in case `wait_for` boosted `maker_tid` during a draw race.
+                // SAFETY: a plain call on our own thread.
+                unsafe {
+                    use windows::Win32::System::Threading::*;
+                    let base = if boot_prio || priority_only {
+                        THREAD_PRIORITY_NORMAL
+                    } else {
+                        THREAD_PRIORITY_LOWEST
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), base);
+                }
+                continue;
+            }
+            let requested = lane == NextLane::Requested;
             let burst_now = full_compile_burst();
             if !offloaded && should_offload_worker_now(burst_now, boot_prio, priority_only) {
                 crate::host::bulk_thread("pipelines");
@@ -5226,18 +5412,58 @@ fn say_drained() {
             // live title recording thread inside `make_here` and never re-scanning
             // 19k+ shaders on late mid-gameplay batches to free 0 MB).
             static EVICTED_ONCE: std::sync::Once = std::sync::Once::new();
-            EVICTED_ONCE.call_once(|| {
-                let _ = std::thread::Builder::new().name("larp-shader-evict".into()).spawn(|| {
-                    // SAFETY: plain call on our own thread.
-                    unsafe {
-                        use windows::Win32::System::Threading::*;
-                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                    }
-                    super::evict_disk_backed();
-                });
-            });
+            EVICTED_ONCE.call_once(spawn_evict_disk_backed);
             crate::drivercache::trigger_early_trim();
         }
+    }
+}
+
+const COMMIT_PAUSED_EVICT_RETRY: Duration = Duration::from_secs(30);
+
+/// Returns `true` on a rising `paused` edge and every 30 s while `paused` stays
+/// true (`larpcity/larp 86df00ec`, W11C-8a).
+fn should_evict_while_commit_paused(
+    paused: bool,
+    was_paused: &mut bool,
+    last_evict: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    if !paused {
+        *was_paused = false;
+        return false;
+    }
+    if !*was_paused || last_evict.is_none_or(|t| now.saturating_duration_since(t) >= COMMIT_PAUSED_EVICT_RETRY) {
+        *was_paused = true;
+        *last_evict = Some(now);
+        return true;
+    }
+    false
+}
+
+/// Runs `super::evict_disk_backed()` off-thread at below-normal priority,
+/// ensuring at most one eviction scan runs at a time.
+fn spawn_evict_disk_backed() {
+    static EVICT_RUNNING: AtomicBool = AtomicBool::new(false);
+    if EVICT_RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            EVICT_RUNNING.store(false, Ordering::Release);
+        }
+    }
+    let spawned = std::thread::Builder::new().name("larp-shader-evict".into()).spawn(|| {
+        let _guard = Guard;
+        // SAFETY: plain call on our own thread.
+        unsafe {
+            use windows::Win32::System::Threading::*;
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+        super::evict_disk_backed();
+    });
+    if spawned.is_err() {
+        EVICT_RUNNING.store(false, Ordering::Release);
     }
 }
 
@@ -6512,5 +6738,57 @@ mod tests {
             assert!(got.bytes().all(|b| b == b'a'));
         }
         assert_eq!(making_on_this_thread(), None);
+    }
+
+    #[test]
+    fn commit_paused_evict_retry_fires_on_edge_and_every_30s() {
+        let t0 = Instant::now();
+        let mut was = false;
+        let mut last = None;
+        assert!(!should_evict_while_commit_paused(false, &mut was, &mut last, t0));
+        assert!(should_evict_while_commit_paused(true, &mut was, &mut last, t0));
+        assert!(!should_evict_while_commit_paused(true, &mut was, &mut last, t0 + Duration::from_secs(29)));
+        assert!(should_evict_while_commit_paused(true, &mut was, &mut last, t0 + Duration::from_secs(30)));
+        assert!(!should_evict_while_commit_paused(true, &mut was, &mut last, t0 + Duration::from_secs(59)));
+        assert!(should_evict_while_commit_paused(true, &mut was, &mut last, t0 + Duration::from_secs(60)));
+        assert!(!should_evict_while_commit_paused(false, &mut was, &mut last, t0 + Duration::from_secs(61)));
+        // Fresh rising edge fires immediately even within 30 s.
+        assert!(should_evict_while_commit_paused(true, &mut was, &mut last, t0 + Duration::from_secs(62)));
+    }
+
+    #[test]
+    fn keep_compute_switch_parsing_and_fallback() {
+        use std::ffi::OsStr;
+        let parse = |v: Option<&str>| parse_keep_compute(v.map(OsStr::new));
+        for all in [None, Some(""), Some("  "), Some("all"), Some(" ALL "), Some("0"), Some("1"), Some("bogus")] {
+            assert_eq!(parse(all), KeepCompute::All);
+        }
+        for disp in ["dispatched", "DISPATCHED", " dispatched ", "Dispatched\r"] {
+            assert_eq!(parse(Some(disp)), KeepCompute::Dispatched);
+        }
+        let empty = HashSet::new();
+        let hist = HashSet::from(["aa11".to_owned()]);
+        assert!(keep_compute_for(KeepCompute::All, true, &hist, "unseen"));
+        assert!(keep_compute_for(KeepCompute::Dispatched, true, &empty, "unseen"));
+        assert!(keep_compute_for(KeepCompute::Dispatched, false, &hist, "unseen"));
+        assert!(keep_compute_for(KeepCompute::Dispatched, true, &hist, "aa11"));
+        assert!(!keep_compute_for(KeepCompute::Dispatched, true, &hist, "unseen"));
+    }
+
+    #[test]
+    fn default_prebind_mode_caps_all_when_nv_shader_heap_is_small() {
+        assert_eq!(default_prebind_mode_for(Some(64), None), PrebindMode::All);
+        assert_eq!(default_prebind_mode_for(Some(64), Some(1024)), PrebindMode::All);
+        assert_eq!(default_prebind_mode_for(Some(64), Some(513)), PrebindMode::All);
+        assert_eq!(default_prebind_mode_for(Some(64), Some(512)), PrebindMode::BlockingOnly);
+        assert_eq!(default_prebind_mode_for(Some(64), Some(256)), PrebindMode::BlockingOnly);
+        assert_eq!(default_prebind_mode_for(Some(32), Some(512)), PrebindMode::BlockingOnly);
+        assert_eq!(default_prebind_mode_for(Some(16), Some(512)), PrebindMode::Off);
+        set_nv_shader_heap_mb(Some(512));
+        assert_eq!(default_prebind_mode(Some(64)), PrebindMode::BlockingOnly);
+        set_nv_shader_heap_mb(Some(u32::MAX));
+        assert_eq!(default_prebind_mode(Some(64)), PrebindMode::All);
+        set_nv_shader_heap_mb(None);
+        assert_eq!(default_prebind_mode(Some(64)), PrebindMode::All);
     }
 }
