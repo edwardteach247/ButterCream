@@ -752,7 +752,7 @@ struct IntervalSet {
 }
 
 impl IntervalSet {
-    #[cfg(any(test, debug_assertions))]
+    #[inline]
     fn is_empty(&self) -> bool {
         self.spans.is_empty()
     }
