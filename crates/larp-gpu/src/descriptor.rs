@@ -1987,18 +1987,6 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
 #[derive(Clone, Copy)]
 struct AlignedShapeWords([u32; 24]);
 
-/// 32-byte-aligned 12-lane (`96 B = 3 × 32 B`) shape buffer for
-/// [`create_placed_srv`] so stack spills and AVX2 comparisons against
-/// [`HotShapeSlot::words`] never straddle a 64-byte cache line.
-#[repr(C, align(32))]
-#[derive(Clone, Copy)]
-struct AlignedShapeLanes([u64; 12]);
-
-const _: () = {
-    assert!(std::mem::size_of::<AlignedShapeLanes>() == 96);
-    assert!(std::mem::align_of::<AlignedShapeLanes>() == 32);
-};
-
 impl AlignedShapeWords {
     #[cfg(test)]
     #[inline(always)]
@@ -2251,37 +2239,47 @@ pub(crate) fn shapes_line(frames: f64) {
     );
 }
 
-/// 128-entry 64-byte-aligned direct-mapped inline hot-shape front cache (`16 KiB`/thread,
-/// half of Zen 4's 32 KiB L1D) ahead of `SHAPE_NUMBERS` -> `SHAPE_PAGES`.
-/// Each slot is exactly 128 bytes (2 cache lines) with `words: AlignedShapeWords` at
-/// offset 32 so AVX2 comparison uses 3 aligned 32-byte loads with zero cache-line splits.
-const HOT_SHAPES_LEN: usize = 128;
+/// 32-set × 2-way (`64` entries = `8 KiB` = 2 pages per thread, down from
+/// `16 KiB` = 4 pages) 64-byte-aligned inline hot-shape front cache ahead of
+/// `SHAPE_NUMBERS` -> `SHAPE_PAGES`, cutting L1 DTLB pressure in half while
+/// eliminating direct-mapped 2-shape conflict thrashing.
+/// Each slot is exactly 128 bytes (2 cache lines) with `words: AlignedShapeWords`
+/// at offset 32 (32-byte aligned, zero cache-line splits).
+const HOT_SHAPES_SETS: usize = 32;
+const HOT_SHAPES_WAYS: usize = 2;
 
 #[repr(C, align(64))]
+#[derive(Clone, Copy)]
 struct HotShapeSlot {
     hash: u64,
     stored: u32,
     unordered: bool,
-    _pad: [u8; 19],
+    /// On way 0 of a set, bit 0 tracks the next victim way (`0` or `1`).
+    victim: u8,
+    _pad: [u8; 18],
     words: AlignedShapeWords,
 }
 
-const _: () = assert!(std::mem::offset_of!(HotShapeSlot, words) == 32);
-const _: () = assert!(std::mem::size_of::<HotShapeSlot>() == 128);
+const _: () = {
+    assert!(std::mem::offset_of!(HotShapeSlot, words) == 32);
+    assert!(std::mem::size_of::<HotShapeSlot>() == 128);
+    assert!(std::mem::size_of::<[[HotShapeSlot; HOT_SHAPES_WAYS]; HOT_SHAPES_SETS]>() == 8192);
+};
 
 impl HotShapeSlot {
     const EMPTY: Self = Self {
         hash: 0,
         stored: 0,
         unordered: false,
-        _pad: [0; 19],
+        victim: 0,
+        _pad: [0; 18],
         words: AlignedShapeWords([0; 24]),
     };
 }
 
 thread_local! {
-    static HOT_SHAPES: std::cell::UnsafeCell<[HotShapeSlot; HOT_SHAPES_LEN]> =
-        const { std::cell::UnsafeCell::new([HotShapeSlot::EMPTY; HOT_SHAPES_LEN]) };
+    static HOT_SHAPES: std::cell::UnsafeCell<[[HotShapeSlot; HOT_SHAPES_WAYS]; HOT_SHAPES_SETS]> =
+        const { std::cell::UnsafeCell::new([[HotShapeSlot::EMPTY; HOT_SHAPES_WAYS]; HOT_SHAPES_SETS]) };
     /// Compact 32 KiB L1-resident TLS cache mapping shape hash -> `(hash_hi32, number + 1)`
     /// (instead of storing 100-byte `Shape` copies = 409 KiB/thread). Verified collision-free
     /// via lock-free read-only `shape_at(number)`.
@@ -2290,81 +2288,96 @@ thread_local! {
     static REFUSED_SHAPES: std::cell::RefCell<Vec<Shape>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Returns the thread's `HOT_SHAPES` array base via a 1-instruction closure so
+/// Returns the thread's `HOT_SHAPES` set array base via a 1-instruction closure so
 /// `LocalKey::with` always inlines straight into `create_placed_srv` instead of
 /// compiling out-of-line and spilling all 12 `u64` shape lanes (96 B) to the stack.
 #[inline(always)]
-fn hot_shapes_ptr() -> *mut HotShapeSlot {
-    HOT_SHAPES.with(std::cell::UnsafeCell::get).cast::<HotShapeSlot>()
+fn hot_shapes_ptr() -> *mut [HotShapeSlot; HOT_SHAPES_WAYS] {
+    HOT_SHAPES.with(std::cell::UnsafeCell::get).cast::<[HotShapeSlot; HOT_SHAPES_WAYS]>()
 }
 
 #[inline(always)]
-fn hot_shape_lookup_u64s(h: u64, unordered: bool, lanes: &AlignedShapeLanes) -> Option<u32> {
-    // SAFETY: leaf TLS access, no re-entrancy; index is masked to `0..HOT_SHAPES_LEN`.
-    let slot = unsafe { &*hot_shapes_ptr().add((h as usize) & (HOT_SHAPES_LEN - 1)) };
-    if slot.stored != 0 && slot.hash == h && slot.unordered == unordered {
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_endian = "little"))]
-        let eq = {
-            use core::arch::x86_64::*;
-            // SAFETY: both `slot.words.0` (offset 32 in 64B-aligned `HotShapeSlot`) and
-            // `lanes.0` (`AlignedShapeLanes`) are 32-byte aligned and 96 bytes (3 × 32B).
-            unsafe {
-                let ap = slot.words.0.as_ptr().cast::<__m256i>();
-                let bp = lanes.0.as_ptr().cast::<__m256i>();
-                let x0 = _mm256_xor_si256(_mm256_load_si256(ap), _mm256_load_si256(bp));
-                let x1 = _mm256_xor_si256(_mm256_load_si256(ap.add(1)), _mm256_load_si256(bp.add(1)));
-                let x2 = _mm256_xor_si256(_mm256_load_si256(ap.add(2)), _mm256_load_si256(bp.add(2)));
-                let any = _mm256_or_si256(_mm256_or_si256(x0, x1), x2);
-                _mm256_testz_si256(any, any) != 0
-            }
-        };
-        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_endian = "little")))]
-        let eq = {
-            let sp = slot.words.0.as_ptr().cast::<u64>();
-            let l = &lanes.0;
-            // SAFETY: `HotShapeSlot::words` is 32-byte aligned and 96 bytes = 12 `u64`s.
-            unsafe {
-                let d0 = (*sp ^ l[0]) | (*sp.add(1) ^ l[1]) | (*sp.add(2) ^ l[2]) | (*sp.add(3) ^ l[3]);
-                let d1 = (*sp.add(4) ^ l[4]) | (*sp.add(5) ^ l[5]) | (*sp.add(6) ^ l[6]) | (*sp.add(7) ^ l[7]);
-                let d2 = (*sp.add(8) ^ l[8]) | (*sp.add(9) ^ l[9]) | (*sp.add(10) ^ l[10]) | (*sp.add(11) ^ l[11]);
-                (d0 | d1 | d2) == 0
-            }
-        };
-        if eq {
-            return Some(slot.stored - 1);
-        }
+fn hot_shape_slot_eq_u64s(slot: &HotShapeSlot, lanes: &[u64; 12]) -> bool {
+    let sp = slot.words.0.as_ptr().cast::<u64>();
+    // SAFETY: `HotShapeSlot::words` is 32-byte aligned and 96 bytes = 12 `u64`s.
+    // Scalar 64-bit loads match the 8-byte lane registers/spills in `create_placed_srv`
+    // (avoiding Zen 4's 8B->32B `vmovdqa` STLF stalls, dynamic `and rsp, -0x20` stack
+    // realignment, and `vzeroupper`) with zero cache-line splits.
+    unsafe {
+        *sp == lanes[0]
+            && *sp.add(1) == lanes[1]
+            && *sp.add(2) == lanes[2]
+            && *sp.add(3) == lanes[3]
+            && *sp.add(4) == lanes[4]
+            && *sp.add(5) == lanes[5]
+            && *sp.add(6) == lanes[6]
+            && *sp.add(7) == lanes[7]
+            && *sp.add(8) == lanes[8]
+            && *sp.add(9) == lanes[9]
+            && *sp.add(10) == lanes[10]
+            && *sp.add(11) == lanes[11]
     }
-    None
+}
+
+#[inline(always)]
+fn hot_shape_lookup_u64s(h: u64, unordered: bool, lanes: &[u64; 12]) -> Option<u32> {
+    // SAFETY: leaf TLS access, no re-entrancy; index is masked to `0..HOT_SHAPES_SETS`.
+    let set = unsafe { &*hot_shapes_ptr().add((h as usize) & (HOT_SHAPES_SETS - 1)) };
+    let slot = if set[0].stored != 0 && set[0].hash == h && set[0].unordered == unordered {
+        &set[0]
+    } else if set[1].stored != 0 && set[1].hash == h && set[1].unordered == unordered {
+        &set[1]
+    } else {
+        return None;
+    };
+    hot_shape_slot_eq_u64s(slot, lanes).then_some(slot.stored - 1)
 }
 
 #[inline(always)]
 fn hot_shape_lookup_aligned(h: u64, unordered: bool, words: &AlignedShapeWords) -> Option<u32> {
-    // SAFETY: leaf TLS access, no re-entrancy; index is masked to `0..HOT_SHAPES_LEN`.
-    let slot = unsafe { &*hot_shapes_ptr().add((h as usize) & (HOT_SHAPES_LEN - 1)) };
-    if slot.stored != 0 && slot.hash == h && slot.unordered == unordered && aligned_words_eq(&slot.words, words) {
-        Some(slot.stored - 1)
+    // SAFETY: leaf TLS access, no re-entrancy; index is masked to `0..HOT_SHAPES_SETS`.
+    let set = unsafe { &*hot_shapes_ptr().add((h as usize) & (HOT_SHAPES_SETS - 1)) };
+    let slot = if set[0].stored != 0 && set[0].hash == h && set[0].unordered == unordered {
+        &set[0]
+    } else if set[1].stored != 0 && set[1].hash == h && set[1].unordered == unordered {
+        &set[1]
     } else {
-        None
-    }
+        return None;
+    };
+    aligned_words_eq(&slot.words, words).then_some(slot.stored - 1)
 }
 
 #[inline(always)]
 fn hot_shape_lookup(h: u64, shape: &Shape) -> Option<u32> {
-    // SAFETY: leaf TLS access, no re-entrancy; index is masked to `0..HOT_SHAPES_LEN`.
-    let slot = unsafe { &*hot_shapes_ptr().add((h as usize) & (HOT_SHAPES_LEN - 1)) };
-    if slot.stored != 0 && slot.hash == h && slot.unordered == shape.0 {
-        let sw = &slot.words.0;
-        if sw[..14] == shape.1 && sw[14..] == shape.2 {
-            return Some(slot.stored - 1);
-        }
-    }
-    None
+    // SAFETY: leaf TLS access, no re-entrancy; index is masked to `0..HOT_SHAPES_SETS`.
+    let set = unsafe { &*hot_shapes_ptr().add((h as usize) & (HOT_SHAPES_SETS - 1)) };
+    let slot = if set[0].stored != 0 && set[0].hash == h && set[0].unordered == shape.0 {
+        &set[0]
+    } else if set[1].stored != 0 && set[1].hash == h && set[1].unordered == shape.0 {
+        &set[1]
+    } else {
+        return None;
+    };
+    let sw = &slot.words.0;
+    (sw[..14] == shape.1 && sw[14..] == shape.2).then_some(slot.stored - 1)
 }
 
 #[inline(always)]
 fn hot_shape_put(h: u64, shape: &Shape, number: u32) {
-    // SAFETY: leaf TLS access, no re-entrancy; index is masked to `0..HOT_SHAPES_LEN`.
-    let slot = unsafe { &mut *hot_shapes_ptr().add((h as usize) & (HOT_SHAPES_LEN - 1)) };
+    // SAFETY: leaf TLS access, no re-entrancy; index is masked to `0..HOT_SHAPES_SETS`.
+    let set = unsafe { &mut *hot_shapes_ptr().add((h as usize) & (HOT_SHAPES_SETS - 1)) };
+    let way = if set[0].stored == 0 || (set[0].hash == h && set[0].unordered == shape.0) {
+        set[0].victim = 1;
+        0
+    } else if set[1].stored == 0 || (set[1].hash == h && set[1].unordered == shape.0) {
+        set[0].victim = 0;
+        1
+    } else {
+        let w = usize::from(set[0].victim & 1);
+        set[0].victim = (w ^ 1) as u8;
+        w
+    };
+    let slot = &mut set[way];
     slot.hash = h;
     slot.stored = number + 1;
     slot.unordered = shape.0;
@@ -3900,8 +3913,11 @@ pub(crate) struct Record {
 
 /// Parsed 32-byte view record decoded in a single read (avoiding separate
 /// `staged_record` + `view` seqlock round-trips for constant and empty slots).
+/// 16-byte aligned (matching the x86-64 stack ABI so callers like `list_entry`
+/// avoid dynamic `and rsp, -0x20` stack realignment while keeping 16-byte
+/// `vmovdqa xmm` loads aligned).
 #[derive(Clone, Copy)]
-#[repr(align(32))]
+#[repr(align(16))]
 pub(crate) enum ParsedRecord {
     Staged(Record),
     Constant(u64, u32),
@@ -3910,7 +3926,7 @@ pub(crate) enum ParsedRecord {
 
 const _: () = {
     assert!(std::mem::size_of::<ParsedRecord>() == 32);
-    assert!(std::mem::align_of::<ParsedRecord>() == 32);
+    assert!(std::mem::align_of::<ParsedRecord>() == 16);
 };
 
 /// Parses an already-loaded 32-byte slot (`[u64; 4]`) with zero extra memory
@@ -4114,13 +4130,13 @@ fn create_placed_srv_buffer_non_dim1(
 /// avoiding 32B `vmovdqu` cache-line splits on 8B-aligned guest stack structs
 /// and mixed-width store-to-load forwarding stalls through `AlignedShapeWords`.
 #[inline(always)]
-unsafe fn load_placed_buffer_srv_lanes(rp: *const u32, dp: *const u32) -> (AlignedShapeLanes, u64) {
+unsafe fn load_placed_buffer_srv_lanes(rp: *const u32, dp: *const u32) -> ([u64; 12], u64) {
     // SAFETY: caller verified `rp` points to 14 `u32`s (`rp[0] == 1`) and
     // `dp` points to 16 `u32`s (`dp[1] == 1`). Words `dp[12..16]` are unused.
     unsafe {
         #[cfg(target_endian = "little")]
         {
-            let lanes = AlignedShapeLanes([
+            let lanes = [
                 1u64,
                 rp.add(2).cast::<u64>().read_unaligned(),
                 rp.add(4).cast::<u64>().read_unaligned(),
@@ -4133,14 +4149,14 @@ unsafe fn load_placed_buffer_srv_lanes(rp: *const u32, dp: *const u32) -> (Align
                 dp.add(4).cast::<u64>().read_unaligned(),
                 dp.add(6).cast::<u64>().read_unaligned(),
                 u64::from(dp.add(8).read_unaligned()),
-            ]);
+            ];
             let address = dp.add(10).cast::<u64>().read_unaligned();
             (lanes, address)
         }
         #[cfg(not(target_endian = "little"))]
         {
             let pack = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
-            let lanes = AlignedShapeLanes([
+            let lanes = [
                 1u64,
                 pack(rp.add(2).read_unaligned(), rp.add(3).read_unaligned()),
                 pack(rp.add(4).read_unaligned(), rp.add(5).read_unaligned()),
@@ -4153,7 +4169,7 @@ unsafe fn load_placed_buffer_srv_lanes(rp: *const u32, dp: *const u32) -> (Align
                 pack(dp.add(4).read_unaligned(), dp.add(5).read_unaligned()),
                 pack(dp.add(6).read_unaligned(), dp.add(7).read_unaligned()),
                 u64::from(dp.add(8).read_unaligned()),
-            ]);
+            ];
             let address = pack(dp.add(10).read_unaligned(), dp.add(11).read_unaligned());
             (lanes, address)
         }
@@ -4218,7 +4234,7 @@ pub(crate) extern "system" fn create_placed_srv(
         }
         // SAFETY: `r0 == 1` and `dp[1] == 1`.
         let (lanes, address) = unsafe { load_placed_buffer_srv_lanes(rp, dp) };
-        let h = shape_hash_u64s(false, &lanes.0);
+        let h = shape_hash_u64s(false, &lanes);
         let [i, generation] = if address >> PLACED_ADDRESS_BITS == 0
             && let Some(n) = hot_shape_lookup_u64s(h, false, &lanes)
         {
@@ -4229,11 +4245,11 @@ pub(crate) extern "system" fn create_placed_srv(
             }
             placed_words(n, address)
         } else {
-            words_for_placed_buffer_srv_miss_lanes(&lanes.0, h, address)
+            words_for_placed_buffer_srv_miss_lanes(&lanes, h, address)
         };
-        let (carried, precomputed_stride) = stage::carry_placed_buffer_srv_lanes(&lanes.0, address, i, generation);
+        let (carried, precomputed_stride) = stage::carry_placed_buffer_srv_lanes(&lanes, address, i, generation);
         if let Some((heap, index)) = shader_slot(handle) {
-            finish_placed_srv_shader_slot(heap, index, handle, i, generation, &lanes.0, address, carried, precomputed_stride);
+            finish_placed_srv_shader_slot(heap, index, handle, i, generation, &lanes, address, carried, precomputed_stride);
         } else {
             write_words_unstriped(handle, i, generation, Some(carried));
         }
@@ -4952,7 +4968,7 @@ mod null_view_tests {
         // SAFETY: `buf_res` has 14 `u32`s (`buf_res[0] == 1`) and `desc` has 16 (`desc[1] == 1`).
         let (lanes, addr) = unsafe { load_placed_buffer_srv_lanes(buf_res.as_ptr(), desc.as_ptr()) };
         assert_eq!(addr, 0x0000_0001_DEAD_BEEF);
-        let expected = AlignedShapeWords::from_u64s(lanes.0);
+        let expected = AlignedShapeWords::from_u64s(lanes);
         let mut norm_res = buf_res;
         norm_res[1] = 0;
         norm_res[13] = 0;
@@ -4962,11 +4978,11 @@ mod null_view_tests {
         norm_rest[9] = 0;
         assert_eq!(expected.0, AlignedShapeWords::from_parts(&norm_res, &norm_rest).0);
         let bh = shape_hash(&(false, norm_res, norm_rest));
-        assert_eq!(shape_hash_u64s(false, &lanes.0), bh);
+        assert_eq!(shape_hash_u64s(false, &lanes), bh);
         hot_shape_put(bh, &(false, norm_res, norm_rest), 77);
         assert_eq!(hot_shape_lookup_u64s(bh, false, &lanes), Some(77));
         assert_eq!(hot_shape_lookup_u64s(bh, true, &lanes), None);
-        assert_eq!(lanes_to_words24(&lanes.0), expected.0);
+        assert_eq!(lanes_to_words24(&lanes), expected.0);
     }
 
     #[test]
@@ -5109,7 +5125,7 @@ mod null_view_tests {
     }
 
     #[test]
-    fn aligned_shape_lanes_hot_lookup_detects_single_bit_diffs() {
+    fn hot_shape_2way_lookup_detects_single_bit_diffs_and_retains_set_collisions() {
         let mut raw_res = [0u32; 14];
         raw_res[0] = 1;
         raw_res[4] = 4096;
@@ -5122,17 +5138,31 @@ mod null_view_tests {
         raw_desc[10] = 0x1000;
         let (lanes, addr) = unsafe { load_placed_buffer_srv_lanes(raw_res.as_ptr(), raw_desc.as_ptr()) };
         assert_eq!(addr, 0x1000);
-        let h = shape_hash_u64s(false, &lanes.0);
-        let shape = AlignedShapeWords::from_u64s(lanes.0).to_shape(false);
+        let h = shape_hash_u64s(false, &lanes);
+        let shape = AlignedShapeWords::from_u64s(lanes).to_shape(false);
         assert_eq!(h, shape_hash(&shape));
         hot_shape_put(h, &shape, 777);
         assert_eq!(hot_shape_lookup_u64s(h, false, &lanes), Some(777));
         assert_eq!(hot_shape_lookup_u64s(h, true, &lanes), None);
         for lane in 0..12 {
             let mut flipped = lanes;
-            flipped.0[lane] ^= 1u64 << 17;
+            flipped[lane] ^= 1u64 << 17;
             assert_eq!(hot_shape_lookup_u64s(h, false, &flipped), None, "lane {lane} mismatch must miss");
         }
+        // 2-way set retention: two distinct shapes mapping to the same set (`h2 & 31 == h & 31`)
+        // both remain resident simultaneously without evicting each other.
+        let mut lanes2 = lanes;
+        lanes2[10] ^= 0x5555;
+        let shape2 = AlignedShapeWords::from_u64s(lanes2).to_shape(false);
+        let h2 = (h & (HOT_SHAPES_SETS as u64 - 1)) | ((h ^ 0x1234_5678_9ABC_DE00) & !(HOT_SHAPES_SETS as u64 - 1));
+        assert_ne!(h2, h);
+        hot_shape_put(h2, &shape2, 888);
+        assert_eq!(hot_shape_lookup_u64s(h, false, &lanes), Some(777));
+        assert_eq!(hot_shape_lookup_u64s(h2, false, &lanes2), Some(888));
+        // Updating an existing entry in-place keeps the peer way resident.
+        hot_shape_put(h, &shape, 779);
+        assert_eq!(hot_shape_lookup_u64s(h, false, &lanes), Some(779));
+        assert_eq!(hot_shape_lookup_u64s(h2, false, &lanes2), Some(888));
     }
 
     #[test]
