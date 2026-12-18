@@ -531,7 +531,17 @@ fn spare_pool() -> &'static Arc<SparePool> {
                             // Runs off-thread on `larp-texheap-warm` so intentionally excluded from
                             // foreground `Extra::CreateHeap` hitch attribution; pre-warms WDDM
                             // residency via `EnqueueMakeResident` before entering the spare pool.
-                            crate::residency::create_resident_heap(&host.device, &desc, prio).ok()
+                            if crate::heaps::device_lost() {
+                                None
+                            } else {
+                                match crate::residency::create_resident_heap(&host.device, &desc, prio) {
+                                    Ok(h) => Some(h),
+                                    Err(e) => {
+                                        let _ = crate::heaps::creation_lost(&e, "a prewarmed texture heap's creation");
+                                        None
+                                    }
+                                }
+                            }
                         } else {
                             std::thread::sleep(std::time::Duration::from_millis(25));
                             None
@@ -758,7 +768,7 @@ unsafe extern "C" {
 }
 
 extern "C" fn late_may_grow(block: u64) -> i32 {
-    i32::from(crate::cardmem::may_grow(block))
+    i32::from(!crate::heaps::device_lost() && crate::cardmem::may_grow(block))
 }
 
 /// The size of a heap of the pools':
@@ -1052,6 +1062,9 @@ pub(crate) fn texture(
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<(ID3D12Resource, u64)> {
+    if crate::heaps::device_lost() {
+        return None;
+    }
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
@@ -1087,6 +1100,9 @@ pub(crate) fn texture(
         }
     }
     if made.is_err() || texture.is_null() {
+        if made.is_err() && crate::heaps::creation_lost(&made.into(), "a placed texture's creation") {
+            return None;
+        }
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::error!(
@@ -1128,7 +1144,7 @@ pub(crate) fn place_texture2(
     clear_value: Option<*const D3D12_CLEAR_VALUE>,
     casts: Option<&[DXGI_FORMAT]>,
 ) -> Option<ID3D12Resource> {
-    if !placed_title_enabled() {
+    if !placed_title_enabled() || crate::heaps::device_lost() {
         return None;
     }
     let allocator = allocator(host)?;
@@ -1157,6 +1173,9 @@ pub(crate) fn place_texture2(
         )
     };
     if alloc_hr.is_err() || heap_raw.is_null() || piece.is_null() {
+        if alloc_hr.is_err() {
+            let _ = crate::heaps::creation_lost(&alloc_hr.into(), "a placed texture allocation");
+        }
         return None;
     }
     let mut placed_desc = *desc1;
@@ -1183,9 +1202,12 @@ pub(crate) fn place_texture2(
             &mut texture,
         )
     };
-    let Some(tex) = created.ok().and(texture) else {
+    let Some(tex) = created.as_ref().ok().and(texture) else {
         // SAFETY: `piece` was returned by `larp_d3d12ma_alloc` and not attached.
         unsafe { larp_d3d12ma_release_piece(piece) };
+        if let Err(e) = &created {
+            let _ = crate::heaps::creation_lost(e, "an enhanced placed texture's creation");
+        }
         return None;
     };
     // SAFETY: `tex` is live; on success `larp_d3d12ma_attach_piece` attaches `piece`
@@ -1310,6 +1332,9 @@ pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64)> {
 /// for hardware `COPY` DMA uploads or `COPY_DEST` otherwise.
 pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option<(ID3D12Resource, u64)> {
     use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+    if crate::heaps::device_lost() {
+        return None;
+    }
     let allocator = ALLOCATOR.get()?;
     let mut texture = std::ptr::null_mut();
     let mut bytes = 0u64;
@@ -1332,6 +1357,9 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
         )
     };
     if hr.is_err() || texture.is_null() {
+        if hr.is_err() {
+            let _ = crate::heaps::creation_lost(&hr.into(), "a relocated texture's creation");
+        }
         return None;
     }
     // SAFETY: `larp_d3d12ma_relocate` transferred one COM ref to us.
