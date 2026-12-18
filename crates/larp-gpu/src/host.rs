@@ -27924,17 +27924,6 @@ impl HostList {
         )
     }
 
-    /// The layout of subresource `subresource` of host texture `copy` at this
-    /// point in the list, starting from its submitted layout and applying this
-    /// list's own barrier entries for `copy` in order.
-    pub(crate) fn layout_of_now(
-        &self,
-        copy: &std::sync::Arc<crate::resource::HostTexture>,
-        subresource: u32,
-    ) -> Option<u32> {
-        self.layout_of_now_sourced(copy, subresource).map(|(layout, _)| layout)
-    }
-
     /// Current per-subresource (or `WHOLE`) host layouts of `copy` at this
     /// point of the list's recording, each tagged with `from_in_list`
     /// (`17-revive` `e1e6790` / `#145`).

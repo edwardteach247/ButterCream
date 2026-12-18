@@ -41,7 +41,7 @@ pub fn mode() -> u8 {
                 Ok("0" | "off" | "false") => OFF,
                 Ok("verify") => VERIFY,
                 Ok("2") => TWO,
-                Err(_) | Ok("" | "1" | "on" | "true") => ONE,
+                Err(_) | Ok("" | "auto" | "1" | "on" | "true") => ONE,
                 Ok(other) => {
                     tracing::warn!("frame ahead (LARP_FRAME_AHEAD): `{other}` is not 0, verify, 1, or 2; defaulting to 1");
                     ONE

@@ -152,7 +152,7 @@ impl Target {
             Target::HdrTonemap { .. } => Some("neutral (RenoDRT Reference preset)"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
-            Target::Reflex => Some("off"),
+            Target::Reflex => Some("on (NVIDIA)"),
             Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
