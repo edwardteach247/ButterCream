@@ -19,7 +19,176 @@
 //! queries; no lock of the submission path is taken.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicIsize, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// Runtime health of the active frame generator (`57-larp-more-better af6892c`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FgHealth {
+    Off,
+    Active,
+    Paused,
+    Fallback,
+}
+
+impl FgHealth {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Active => "active",
+            Self::Paused => "paused",
+            Self::Fallback => "fallback",
+        }
+    }
+}
+
+/// Snapshot of active frame-generation health, multiplier, and backend name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FgStatus {
+    pub health: FgHealth,
+    pub factor: u8,
+    pub name: &'static str,
+}
+
+pub(crate) enum FgSource {
+    Streamline { shown: u32, asked: u32, on: bool },
+    Xe { shown: u32, on: bool },
+    Skodar { shown: u32, asked: u32 },
+    Host(crate::dlssfg::Generator, u32),
+    Off,
+}
+
+pub(crate) fn fg_status_from(source: FgSource) -> FgStatus {
+    let active = |shown: u32, name| FgStatus { health: FgHealth::Active, factor: shown.min(255) as u8, name };
+    let paused = |asked: u32, name| FgStatus { health: FgHealth::Paused, factor: (asked.min(5) + 1) as u8, name };
+    match source {
+        FgSource::Streamline { shown, .. } if shown > 1 => active(shown, "DLSS"),
+        FgSource::Streamline { asked, on: true, .. } if asked > 0 => {
+            FgStatus { health: FgHealth::Fallback, factor: 1, name: "DLSS" }
+        }
+        FgSource::Streamline { asked, .. } if asked > 0 => paused(asked, "DLSS"),
+        FgSource::Xe { shown, .. } if shown > 1 => active(shown, "XeSS"),
+        FgSource::Xe { on: true, .. } => paused(1, "XeSS"),
+        FgSource::Skodar { shown, .. } if shown > 1 => active(shown, crate::dlssfg::Generator::Skodar.name()),
+        FgSource::Skodar { asked, .. } if asked > 0 => paused(asked, crate::dlssfg::Generator::Skodar.name()),
+        FgSource::Host(g, each) if each > 0 => active(each.saturating_add(1), g.name()),
+        _ => FgStatus { health: FgHealth::Off, factor: 1, name: "" },
+    }
+}
+
+/// Queries the current live frame-generation health across Streamline, XeSS-FG, Skodar, and host FG.
+pub fn fg_status() -> FgStatus {
+    let source = if crate::slfg::live() {
+        FgSource::Streamline {
+            shown: crate::slfg::shown_per_frame(),
+            asked: crate::dlssfg::asked_count(),
+            on: crate::slfg::asked_per_frame() > 1,
+        }
+    } else if crate::xefg::presents() || crate::xefg::on() {
+        FgSource::Xe {
+            shown: if crate::xefg::presents() { crate::xefg::shown_each() } else { 1 },
+            on: crate::xefg::on(),
+        }
+    } else {
+        match crate::dlssfg::running() {
+            Some(crate::dlssfg::Generator::Skodar) => FgSource::Skodar {
+                shown: crate::skodar::shown_each(),
+                asked: crate::dlssfg::asked_count(),
+            },
+            Some(g) => FgSource::Host(g, crate::dlssfg::generated_each()),
+            None => FgSource::Off,
+        }
+    };
+    fg_status_from(source)
+}
+
+/// Mean absolute frame-to-frame delta (ms) over valid samples (`57-larp-more-better af6892c`).
+pub fn jitter_ms(samples: impl IntoIterator<Item = f32>) -> f32 {
+    let mut prev: Option<f32> = None;
+    let mut sum = 0.0f64;
+    let mut pairs = 0u64;
+    for ms in samples {
+        if !ms.is_finite() || ms <= 0.0 {
+            continue;
+        }
+        if let Some(p) = prev {
+            sum += f64::from((ms - p).abs());
+            pairs += 1;
+        }
+        prev = Some(ms);
+    }
+    if pairs > 0 { (sum / pairs as f64) as f32 } else { 0.0 }
+}
+
+/// Last completed CPU frame time (excluding present wait) from `larp_core::flight`.
+pub fn cpu_frame_ms() -> Option<f32> {
+    let ms = larp_core::flight::last_cpu_ms();
+    (ms.is_finite() && ms > 0.0).then_some(ms)
+}
+
+/// Warmup duration after leaving a loading screen before 1% / 0.1% lows resume accumulating.
+pub(super) const WARMUP_AFTER_LOAD: Duration = Duration::from_secs(2);
+static LOADING: AtomicBool = AtomicBool::new(false);
+static LOADING_EPOCH: AtomicU32 = AtomicU32::new(0);
+
+/// Pauses and clears 1% / 0.1% low windows while `loading` is true, and triggers a
+/// 2 s warmup window when loading finishes (`57-larp-more-better af6892c`).
+pub fn set_loading(loading: bool) {
+    if LOADING.swap(loading, Ordering::AcqRel) != loading {
+        LOADING_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// Whether the title is currently flagged as loading (1% low sampling paused).
+#[inline]
+pub fn is_loading() -> bool {
+    LOADING.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(super) fn loading_epoch() -> u32 {
+    LOADING_EPOCH.load(Ordering::Acquire)
+}
+
+/// Tracks loading transitions and the 2 s post-load warmup for 1% / 0.1% low sampling.
+#[derive(Clone, Copy, Debug)]
+struct LowGate {
+    epoch: u32,
+    warmup_until: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LowGateStep {
+    cleared: bool,
+    record: bool,
+    label: Option<&'static str>,
+}
+
+impl LowGate {
+    fn new(epoch: u32) -> Self {
+        Self { epoch, warmup_until: None }
+    }
+
+    fn observe(&mut self, now: Instant, loading: bool, epoch: u32) -> LowGateStep {
+        let mut cleared = false;
+        if loading || epoch != self.epoch {
+            cleared = true;
+            self.epoch = epoch;
+            self.warmup_until = if loading { None } else { Some(now + WARMUP_AFTER_LOAD) };
+        }
+        if loading {
+            return LowGateStep { cleared, record: false, label: Some("loading") };
+        }
+        if let Some(until) = self.warmup_until {
+            if now < until {
+                return LowGateStep { cleared, record: false, label: Some("warmup") };
+            }
+            self.warmup_until = None;
+            cleared = true;
+        }
+        LowGateStep { cleared, record: true, label: None }
+    }
+}
 
 /// Latency telemetry source reported to the F9 Full panel (`02-larpcity #6897`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,7 +432,7 @@ pub(crate) fn frame_lows(iter: impl Iterator<Item = f32>) -> Option<[f32; 3]> {
 static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
 const UNREAD: u32 = u32::MAX;
 /// Live Bottleneck Advisor (F2) toggle: appends plain-English diagnostics (or shows alone when F9 is off).
-static ADVISOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ADVISOR: AtomicBool = AtomicBool::new(false);
 /// Epoch incremented by `reset_lows()` (`F9+R`) so the 1%/0.1%/worst minute window clears immediately.
 static RESET_EPOCH: AtomicU32 = AtomicU32::new(0);
 
@@ -458,6 +627,12 @@ pub(crate) fn second(busy_percent: f64, copied_mb: f64, prep_ms: f64) {
     PREP_MS.store((prep_ms as f32).to_bits(), Ordering::Relaxed);
 }
 
+/// GPU busy fraction in `[0.0, 1.0]` from the latest 1 s host meter sample, or `None` before the first.
+pub fn busy_share() -> Option<f32> {
+    let v = f32::from_bits(BUSY.load(Ordering::Relaxed));
+    (v.is_finite() && (0.0..=100.0).contains(&v)).then_some(v / 100.0)
+}
+
 pub(crate) use sampler::frame;
 
 mod sampler {
@@ -503,6 +678,11 @@ mod sampler {
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, u64)>,
+        /// Loading pause/clear + 2 s post-load warmup gate for 1% / 0.1% lows.
+        low_gate: super::LowGate,
+        low_label: Option<&'static str>,
+        /// Smoothed CPU frame time (ms, excluding present wait) from `larp_core::flight`.
+        cpu_ms: Option<f32>,
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
@@ -539,20 +719,39 @@ mod sampler {
                 minute_ms: 0.0,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                low_gate: super::LowGate::new(super::loading_epoch()),
+                low_label: None,
+                cpu_ms: None,
             });
         }
         let s = held.as_mut().expect("made above");
         s.toggles = t;
-        if s.refreshed.is_some() {
+        let loading = super::is_loading();
+        let gate = s.low_gate.observe(now, loading, super::loading_epoch());
+        s.low_label = gate.label;
+        if gate.cleared {
+            s.minute.clear();
+            s.minute_ms = 0.0;
+            if loading {
+                s.times.clear();
+                s.cpu_ms = None;
+            }
+        }
+        if !loading && s.refreshed.is_some() {
             let ms = now.duration_since(s.last).as_secs_f32() * 1000.0;
             s.times.push_back(ms);
             if s.times.len() > GRAPH {
                 s.times.pop_front();
             }
-            s.minute.push_back(ms);
-            s.minute_ms += ms;
-            while s.minute.len() > 1 && s.minute_ms - s.minute[0] >= LOWS_OVER_MS {
-                s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
+            if gate.record {
+                s.minute.push_back(ms);
+                s.minute_ms += ms;
+                while s.minute.len() > 1 && s.minute_ms - s.minute[0] >= LOWS_OVER_MS {
+                    s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
+                }
+            }
+            if let Some(cpu) = super::cpu_frame_ms() {
+                s.cpu_ms = Some(s.cpu_ms.map_or(cpu, |prev| prev * 0.8 + cpu * 0.2));
             }
         }
         s.last = now;
@@ -587,6 +786,29 @@ mod sampler {
             band: Band::Plain,
             spans: vec![span(0, label, Tone::Dim), right(value, tone)],
         }
+    }
+
+    /// Frame-generation health row styled strictly with ButterCreme semantic status tokens.
+    fn fg_row(fg: super::FgStatus) -> Option<Row> {
+        let (text, tone) = match fg.health {
+            super::FgHealth::Off => return None,
+            super::FgHealth::Active => (format!("{} {}x", fg.name, fg.factor.max(2)), Tone::Rgb(super::super::ok_rgb())),
+            super::FgHealth::Paused => (format!("{} paused", fg.name), Tone::Rgb(super::super::warn_rgb())),
+            super::FgHealth::Fallback => (format!("{} fallback", fg.name), Tone::Rgb(super::super::danger_rgb())),
+        };
+        Some(line("FG", text, tone))
+    }
+
+    /// Frame-pacing jitter row styled strictly with ButterCreme semantic status tokens.
+    fn pacing_row(jitter: f32) -> Row {
+        let tone = if jitter <= 1.0 {
+            Tone::Rgb(super::super::ok_rgb())
+        } else if jitter <= 3.0 {
+            Tone::Rgb(super::super::warn_rgb())
+        } else {
+            Tone::Rgb(super::super::danger_rgb())
+        };
+        line("Pacing", format!("{jitter:.1} ms jtr"), tone)
     }
 
     /// Integrity row directly under pipelines (`37-legend 4357d25`): session draws/dispatches/
@@ -819,7 +1041,7 @@ mod sampler {
             } else {
                 match (self.presents.front(), self.presents.back()) {
                     (Some(&(t0, c0)), Some(&(t1, c1)))
-                        if (each > 0 || crate::xefg::on()) && t1 > t0 =>
+                        if (each > 0 || crate::xefg::presents()) && t1 > t0 =>
                     {
                         Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
                     }
@@ -930,8 +1152,9 @@ mod sampler {
                 rows.push(line(larp_core::i18n::text("perf.01pct_low"), rate_and_time(low(0.001)), Tone::Value));
                 rows.push(line(larp_core::i18n::text("perf.longest"), rate_and_time(slowest[0]), Tone::Dim));
             } else {
+                let placeholder = self.low_label.unwrap_or("-");
                 for key in ["perf.1pct_low", "perf.01pct_low", "perf.longest"] {
-                    rows.push(line(larp_core::i18n::text(key), "-", Tone::Dim));
+                    rows.push(line(larp_core::i18n::text(key), placeholder, Tone::Dim));
                 }
             }
             if !busy.is_nan() {
@@ -956,6 +1179,16 @@ mod sampler {
             }
             if !prep.is_nan() {
                 rows.push(line("CPU prep", format!("{prep:.1} ms"), Tone::Value));
+            }
+            if let Some(cpu) = self.cpu_ms.or_else(super::cpu_frame_ms) {
+                rows.push(line("CPU frame", format!("{cpu:.1} ms"), Tone::Value));
+            }
+            if let Some(fg) = fg_row(super::fg_status()) {
+                rows.push(fg);
+            }
+            if self.times.len() >= 4 {
+                let tail = self.times.len().saturating_sub(60);
+                rows.push(pacing_row(super::jitter_ms(self.times.iter().skip(tail).copied())));
             }
             if let Some((src, total_ms, queue_ms)) = super::latency_snapshot() {
                 rows.push(latency_row(src, total_ms, queue_ms));
@@ -1131,6 +1364,69 @@ mod sampler {
             let composed = shown_row(-1, 0).expect("DXGI composed");
             assert_eq!(composed.spans[1].text, "composed");
             assert_eq!(composed.spans[1].tone, Tone::Fixed);
+        }
+
+        #[test]
+        fn low_gate_pauses_and_clears_on_loading_then_warms_up_two_seconds() {
+            let t0 = Instant::now();
+            let mut gate = super::super::LowGate::new(0);
+            assert_eq!(gate.observe(t0, false, 0), super::super::LowGateStep { cleared: false, record: true, label: None });
+            assert_eq!(
+                gate.observe(t0 + Duration::from_millis(100), true, 1),
+                super::super::LowGateStep { cleared: true, record: false, label: Some("loading") }
+            );
+            assert_eq!(
+                gate.observe(t0 + Duration::from_millis(500), false, 2),
+                super::super::LowGateStep { cleared: true, record: false, label: Some("warmup") }
+            );
+            assert_eq!(
+                gate.observe(t0 + Duration::from_millis(2499), false, 2),
+                super::super::LowGateStep { cleared: false, record: false, label: Some("warmup") }
+            );
+            assert_eq!(
+                gate.observe(t0 + Duration::from_millis(2500), false, 2),
+                super::super::LowGateStep { cleared: true, record: true, label: None }
+            );
+            assert_eq!(
+                gate.observe(t0 + Duration::from_millis(2600), false, 2),
+                super::super::LowGateStep { cleared: false, record: true, label: None }
+            );
+        }
+
+        #[test]
+        fn fg_health_and_jitter_pacing_classify_cleanly_within_columns() {
+            use super::super::{FgHealth, FgSource, FgStatus, fg_status_from, jitter_ms};
+            assert_eq!(
+                fg_status_from(FgSource::Streamline { shown: 4, asked: 3, on: true }),
+                FgStatus { health: FgHealth::Active, factor: 4, name: "DLSS" }
+            );
+            assert_eq!(
+                fg_status_from(FgSource::Streamline { shown: 1, asked: 2, on: true }),
+                FgStatus { health: FgHealth::Fallback, factor: 1, name: "DLSS" }
+            );
+            assert_eq!(
+                fg_status_from(FgSource::Streamline { shown: 1, asked: 2, on: false }),
+                FgStatus { health: FgHealth::Paused, factor: 3, name: "DLSS" }
+            );
+            assert_eq!(
+                fg_status_from(FgSource::Xe { shown: 2, on: true }),
+                FgStatus { health: FgHealth::Active, factor: 2, name: "XeSS" }
+            );
+            assert_eq!(
+                fg_status_from(FgSource::Xe { shown: 1, on: true }),
+                FgStatus { health: FgHealth::Paused, factor: 2, name: "XeSS" }
+            );
+            assert_eq!(fg_status_from(FgSource::Off).health, FgHealth::Off);
+            assert!(fg_row(fg_status_from(FgSource::Off)).is_none());
+            let fb = fg_row(fg_status_from(FgSource::Streamline { shown: 1, asked: 1, on: true })).unwrap();
+            assert_eq!(fb.spans[1].text, "DLSS fallback");
+            assert!(fb.spans[1].column + fb.spans[1].text.len() as u16 <= COLUMNS);
+
+            assert_eq!(jitter_ms([16.0, 16.0, 16.0]), 0.0);
+            assert!((jitter_ms([10.0, 14.0, 10.0, f32::NAN, -1.0]) - 4.0).abs() < 1e-5);
+            let p_row = pacing_row(1.4);
+            assert_eq!(p_row.spans[1].text, "1.4 ms jtr");
+            assert_eq!(p_row.spans[1].column + p_row.spans[1].text.len() as u16, COLUMNS);
         }
     }
 }

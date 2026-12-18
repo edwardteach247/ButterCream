@@ -3,7 +3,11 @@
 //! the small and medium panels sit in, how dark the shade behind the panels
 //! is, and which of their parts show.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use super::OverlayPalette;
 
 /// A part of the panels that can be hidden.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,4 +159,333 @@ pub(crate) fn place((w, h): (u32, u32), (width, height): (u32, u32), margin: u32
     let x = if right { room_x.saturating_sub(margin) } else { margin.min(room_x) };
     let y = if bottom { room_y.saturating_sub(margin) } else { margin.min(room_y) };
     (x, y)
+}
+
+/// Duration a settings undo toast stays actionable (`57-larp-more-better af6892c`).
+pub const UNDO_DURATION: Duration = Duration::from_secs(5);
+
+/// Foreground, background, and border RGB triplet derived from [`OverlayPalette`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BadgeColors {
+    pub bg: [u8; 3],
+    pub fg: [u8; 3],
+    pub border: [u8; 3],
+}
+
+/// When a settings change takes effect (`W11E+-1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum When {
+    Now,
+    Reset,
+    Start,
+}
+
+impl When {
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Now => "Live",
+            Self::Reset => "Next reset",
+            Self::Start => "Restart",
+        }
+    }
+
+    /// Strict ButterCreme palette styling; gold (`accent`) badges always use
+    /// `accent_fg` (`#1A110C` dark espresso ink, never white text on gold).
+    pub const fn colors(self, p: &OverlayPalette) -> BadgeColors {
+        match self {
+            Self::Now => BadgeColors { bg: p.surface, fg: p.ok, border: p.ok },
+            Self::Reset => BadgeColors { bg: p.accent, fg: p.accent_fg, border: p.accent },
+            Self::Start => BadgeColors { bg: p.surface, fg: p.warn, border: p.warn },
+        }
+    }
+}
+
+/// Snapshot of setting keys and their prior values captured for a 5 s Undo action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UndoEntry {
+    pub label: String,
+    pub previous: Vec<(String, String)>,
+}
+
+/// Single-slot transient undo toast that expires after [`UNDO_DURATION`] (5 s).
+#[derive(Clone, Debug)]
+pub struct UndoToast {
+    entry: Option<(UndoEntry, Instant)>,
+    duration: Duration,
+}
+
+impl Default for UndoToast {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UndoToast {
+    pub const fn new() -> Self {
+        Self { entry: None, duration: UNDO_DURATION }
+    }
+
+    pub const fn with_duration(duration: Duration) -> Self {
+        Self { entry: None, duration }
+    }
+
+    pub fn push(&mut self, entry: UndoEntry, now: Instant) {
+        self.entry = Some((entry, now));
+    }
+
+    pub fn clear(&mut self) {
+        self.entry = None;
+    }
+
+    pub fn active(&self, now: Instant) -> Option<(&UndoEntry, Duration)> {
+        let (entry, at) = self.entry.as_ref()?;
+        let elapsed = now.saturating_duration_since(*at);
+        (elapsed < self.duration).then(|| (entry, self.duration - elapsed))
+    }
+
+    pub fn expire(&mut self, now: Instant) -> bool {
+        if self.entry.is_some() && self.active(now).is_none() {
+            self.entry = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn take_if_active(&mut self, now: Instant) -> Option<UndoEntry> {
+        if self.active(now).is_some() {
+            self.entry.take().map(|(e, _)| e)
+        } else {
+            self.entry = None;
+            None
+        }
+    }
+
+    /// Toast surface colours (elevated espresso card, cream ink, berry frosting border).
+    pub const fn colors(p: &OverlayPalette) -> BadgeColors {
+        BadgeColors { bg: p.bg_elevated, fg: p.fg, border: p.accent_2 }
+    }
+
+    /// Action pill colours (`Undo` button: buttercreme gold fill with dark espresso ink).
+    pub const fn action_colors(p: &OverlayPalette) -> BadgeColors {
+        BadgeColors { bg: p.accent, fg: p.accent_fg, border: p.accent }
+    }
+}
+
+static UNDO_TOAST: Mutex<UndoToast> = Mutex::new(UndoToast::new());
+
+/// Records a 5 s undoable change and shows a top banner toast in the overlay.
+pub fn push_undo_toast(label: impl Into<String>, previous: Vec<(String, String)>) {
+    let label = label.into();
+    let entry = UndoEntry { label: label.clone(), previous };
+    UNDO_TOAST.lock().unwrap_or_else(|e| e.into_inner()).push(entry, Instant::now());
+    super::show_toast_at_top(&label, "Press Undo within 5s to revert.", UNDO_DURATION);
+}
+
+/// Returns the active undo toast label and remaining duration, if still within 5 s.
+pub fn undo_toast_remaining() -> Option<(String, Duration)> {
+    let mut toast = UNDO_TOAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    toast.expire(now);
+    toast.active(now).map(|(e, rem)| (e.label.clone(), rem))
+}
+
+/// Consumes the active undo toast entry if it has not yet expired, hiding the top banner.
+pub fn take_undo_toast() -> Option<UndoEntry> {
+    let mut toast = UNDO_TOAST.lock().unwrap_or_else(|e| e.into_inner());
+    let taken = toast.take_if_active(Instant::now());
+    drop(toast);
+    if taken.is_some() {
+        super::hide_top();
+    }
+    taken
+}
+
+/// Known incompatible settings combinations surfaced by the F10 menu (`57-larp-more-better af6892c`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConflictKind {
+    RayReconstructionRequiresDlss,
+    Fixed60HighFg,
+}
+
+impl ConflictKind {
+    pub const ALL: [Self; 2] = [Self::RayReconstructionRequiresDlss, Self::Fixed60HighFg];
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::RayReconstructionRequiresDlss => "Ray Reconstruction mismatch",
+            Self::Fixed60HighFg => "High FG under 60 FPS cap",
+        }
+    }
+
+    pub const fn why(self) -> &'static str {
+        match self {
+            Self::RayReconstructionRequiresDlss => "DLSS Ray Reconstruction requires DLSS as the active upscaler.",
+            Self::Fixed60HighFg => "3x+ frame generation under a 60 FPS cap leaves <= 20 real FPS.",
+        }
+    }
+
+    pub const fn fix_label(self) -> &'static str {
+        match self {
+            Self::RayReconstructionRequiresDlss => "Disable RR",
+            Self::Fixed60HighFg => "Set FG 2x",
+        }
+    }
+
+    /// Suggested `(settings_key, value)` pair to resolve the conflict.
+    pub const fn fix_pair(self) -> (&'static str, &'static str) {
+        match self {
+            Self::RayReconstructionRequiresDlss => ("ray_reconstruction", "off"),
+            Self::Fixed60HighFg => ("frame_generation", "2x"),
+        }
+    }
+}
+
+/// Detects active setting conflicts (`W11E+-1`).
+pub fn detect_conflicts(
+    ray_reconstruction: bool,
+    upscaler_is_dlss: bool,
+    fps_cap: Option<u32>,
+    fg_factor: u32,
+) -> Vec<ConflictKind> {
+    let mut out = Vec::new();
+    if ray_reconstruction && !upscaler_is_dlss {
+        out.push(ConflictKind::RayReconstructionRequiresDlss);
+    }
+    if fps_cap.is_some_and(|cap| cap > 0 && cap <= 60) && fg_factor >= 3 {
+        out.push(ConflictKind::Fixed60HighFg);
+    }
+    out
+}
+
+/// Banner model and ButterCreme-styled colours for an active settings conflict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConflictBanner {
+    pub kind: ConflictKind,
+    pub title: &'static str,
+    pub why: &'static str,
+    pub fix_label: &'static str,
+}
+
+impl ConflictBanner {
+    pub const fn from_kind(kind: ConflictKind) -> Self {
+        Self {
+            kind,
+            title: kind.title(),
+            why: kind.why(),
+            fix_label: kind.fix_label(),
+        }
+    }
+
+    /// Banner surface colours (espresso hover surface, cream ink, danger rose border).
+    pub const fn colors(p: &OverlayPalette) -> BadgeColors {
+        BadgeColors { bg: p.surface_hover, fg: p.fg, border: p.danger }
+    }
+
+    /// Fix action button colours (buttercreme gold fill with dark espresso ink).
+    pub const fn fix_button_colors(p: &OverlayPalette) -> BadgeColors {
+        BadgeColors { bg: p.accent, fg: p.accent_fg, border: p.accent }
+    }
+
+    /// Renders this conflict banner as a `Panel` using active ButterCreme tokens.
+    pub fn to_panel(&self) -> super::Panel {
+        use super::{Band, Panel, Row, Span, Tone};
+        let p = super::palette();
+        let columns = (self.why.len().max(self.title.len() + self.fix_label.len() + 6)).clamp(36, 72) as u16;
+        Panel {
+            columns,
+            rows: vec![
+                Row {
+                    band: Band::Title,
+                    spans: vec![
+                        Span { column: 0, text: self.title.to_owned(), tone: Tone::Rgb(p.danger) },
+                        Span {
+                            column: columns.saturating_sub(self.fix_label.len() as u16 + 2),
+                            text: format!("[{}]", self.fix_label),
+                            tone: Tone::Rgb(p.accent),
+                        },
+                    ],
+                },
+                Row {
+                    band: Band::Plain,
+                    spans: vec![Span { column: 0, text: self.why.to_owned(), tone: Tone::Text }],
+                },
+            ],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn when_badges_and_conflict_buttons_use_buttercreme_palette_and_dark_ink_on_gold() {
+        let p = OverlayPalette::BUTTERCREME;
+        assert_eq!(p.accent, [0xF4, 0xC9, 0x7A]);
+        assert_eq!(p.accent_fg, [0x1A, 0x11, 0x0C]);
+        assert_eq!(When::Now.badge(), "Live");
+        assert_eq!(When::Reset.badge(), "Next reset");
+        assert_eq!(When::Start.badge(), "Restart");
+
+        // Never white/cream text on Whipped Buttercreme Gold.
+        let reset = When::Reset.colors(&p);
+        assert_eq!(reset.bg, [0xF4, 0xC9, 0x7A]);
+        assert_eq!(reset.fg, [0x1A, 0x11, 0x0C]);
+        assert_ne!(reset.fg, [0xFF, 0xF5, 0xE4]);
+        assert_ne!(reset.fg, [0xFF, 0xFF, 0xFF]);
+
+        let undo_btn = UndoToast::action_colors(&p);
+        assert_eq!((undo_btn.bg, undo_btn.fg), (p.accent, p.accent_fg));
+        let undo_card = UndoToast::colors(&p);
+        assert_eq!(undo_card.border, [0xF0, 0x6E, 0x9C]);
+
+        let fix_btn = ConflictBanner::fix_button_colors(&p);
+        assert_eq!((fix_btn.bg, fix_btn.fg), (p.accent, p.accent_fg));
+        assert_eq!(When::Now.colors(&p).fg, [0x6E, 0xE7, 0xA8]);
+        assert_eq!(When::Start.colors(&p).fg, [0xF5, 0xB9, 0x42]);
+        assert_eq!(ConflictBanner::colors(&p).border, [0xF2, 0x6D, 0x7D]);
+    }
+
+    #[test]
+    fn undo_toast_expires_after_five_seconds_and_takes_once() {
+        let mut toast = UndoToast::new();
+        let t0 = Instant::now();
+        toast.push(
+            UndoEntry {
+                label: "Auto-fixed conflict".into(),
+                previous: vec![("frame_generation".into(), "4x".into())],
+            },
+            t0,
+        );
+        let (entry, rem) = toast.active(t0 + Duration::from_secs(2)).expect("active at 2s");
+        assert_eq!(entry.label, "Auto-fixed conflict");
+        assert_eq!(rem, Duration::from_secs(3));
+        assert!(toast.active(t0 + UNDO_DURATION).is_none(), "expired at 5s");
+
+        toast.push(UndoEntry { label: "Second".into(), previous: vec![] }, t0);
+        assert_eq!(toast.take_if_active(t0 + Duration::from_secs(1)).map(|e| e.label).as_deref(), Some("Second"));
+        assert!(toast.take_if_active(t0 + Duration::from_secs(1)).is_none());
+    }
+
+    #[test]
+    fn conflict_detection_flags_rr_mismatch_and_fixed_60_high_fg() {
+        assert!(detect_conflicts(false, false, Some(60), 2).is_empty());
+        assert!(detect_conflicts(true, true, Some(120), 4).is_empty());
+        assert_eq!(
+            detect_conflicts(true, false, None, 1),
+            vec![ConflictKind::RayReconstructionRequiresDlss]
+        );
+        assert_eq!(
+            detect_conflicts(false, true, Some(60), 3),
+            vec![ConflictKind::Fixed60HighFg]
+        );
+        assert_eq!(
+            detect_conflicts(true, false, Some(60), 4),
+            vec![ConflictKind::RayReconstructionRequiresDlss, ConflictKind::Fixed60HighFg]
+        );
+        let banner = ConflictBanner::from_kind(ConflictKind::Fixed60HighFg);
+        assert_eq!(banner.kind.fix_pair(), ("frame_generation", "2x"));
+        assert_eq!(banner.to_panel().rows.len(), 2);
+    }
 }

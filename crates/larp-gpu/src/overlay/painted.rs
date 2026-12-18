@@ -41,6 +41,9 @@ struct Recorder {
     last_paint: f64,
     /// When the last frame was noted.
     last_frame: Option<Instant>,
+    /// Loading-state epoch and post-load 2 s warmup deadline (`W11E+-1`).
+    loading_epoch: u32,
+    warmup_until: Option<Instant>,
     to_paint: Option<SyncSender<Snapshot>>,
 }
 
@@ -67,17 +70,31 @@ pub(super) fn frame(presents: u64) {
         counts: (presents, 0.0, 0),
         last_paint: -1e9,
         last_frame: None,
+        loading_epoch: super::perf::loading_epoch(),
+        warmup_until: None,
         to_paint: painter(),
     });
     let at = Instant::now();
+    let loading = super::perf::is_loading();
+    let epoch = super::perf::loading_epoch();
+    if loading || epoch != r.loading_epoch {
+        r.minute.clear();
+        r.last_frame = None;
+        r.loading_epoch = epoch;
+        r.warmup_until = if loading { None } else { Some(at + Duration::from_secs(2)) };
+    }
     let now = at.duration_since(r.start).as_secs_f64() * 1000.0;
     // (The time since the last frame: none at the first.)
-    let ms = r
-        .last_frame
-        .replace(at)
-        .map_or(0.0, |last| at.duration_since(last).as_secs_f32() * 1000.0);
+    let ms = if loading {
+        0.0
+    } else {
+        r.last_frame
+            .replace(at)
+            .map_or(0.0, |last| at.duration_since(last).as_secs_f32() * 1000.0)
+    };
     r.counts.2 += 1;
-    if ms > 0.0 && now >= WARM_MS {
+    let warmed = !loading && now >= WARM_MS && r.warmup_until.is_none_or(|until| at >= until);
+    if ms > 0.0 && warmed {
         r.minute.push_back((now, ms));
         while r.minute.front().is_some_and(|f| now - f.0 > MINUTE_MS) {
             r.minute.pop_front();
@@ -265,6 +282,8 @@ mod tests {
             counts: (0, 0.0, 0),
             last_paint: -1e9,
             last_frame: None,
+            loading_epoch: 0,
+            warmup_until: None,
             to_paint: Some(to_paint),
         }
     }
