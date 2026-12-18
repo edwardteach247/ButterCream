@@ -850,18 +850,20 @@ fn build_downsample_barriers(
             Subresources: sub,
             Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
         });
-        after.push(D3D12_TEXTURE_BARRIER {
-            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-            SyncAfter: orig_sync,
-            AccessBefore: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-            AccessAfter: orig_access,
-            LayoutBefore: D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
-            LayoutAfter: D3D12_BARRIER_LAYOUT(src_layout as i32),
-            // SAFETY: caller keeps `src` alive across the barrier call.
-            pResource: unsafe { std::mem::transmute_copy(&src_raw) },
-            Subresources: sub,
-            Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
-        });
+        if !is_undef {
+            after.push(D3D12_TEXTURE_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                SyncAfter: orig_sync,
+                AccessBefore: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                AccessAfter: orig_access,
+                LayoutBefore: D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+                LayoutAfter: D3D12_BARRIER_LAYOUT(src_layout as i32),
+                // SAFETY: caller keeps `src` alive across the barrier call.
+                pResource: unsafe { std::mem::transmute_copy(&src_raw) },
+                Subresources: sub,
+                Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+            });
+        }
     }
     before.push(D3D12_TEXTURE_BARRIER {
         SyncBefore: D3D12_BARRIER_SYNC_PIXEL_SHADING,
@@ -1197,6 +1199,32 @@ mod tests {
         );
         assert_eq!(before2.len(), 1);
         assert_eq!(after2.len(), 1);
+    }
+
+    #[test]
+    fn downsample_barriers_never_emit_layout_undefined_as_layout_after() {
+        let src_ptr = 0x1000usize as *mut core::ffi::c_void;
+        let dst_ptr = 0x2000usize as *mut core::ffi::c_void;
+        let (before, after) = build_downsample_barriers(
+            src_ptr,
+            crate::barriers::LAYOUT_UNDEFINED,
+            dst_ptr,
+        );
+        // `src` transitions UNDEFINED -> SHADER_RESOURCE before dispatch, but is
+        // never transitioned back to LAYOUT_UNDEFINED afterward (`W12A-11`).
+        assert_eq!(before.len(), 2);
+        assert_eq!(before[0].LayoutBefore, D3D12_BARRIER_LAYOUT_UNDEFINED);
+        assert_eq!(before[0].LayoutAfter, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE);
+        assert_eq!(before[0].SyncBefore, D3D12_BARRIER_SYNC_NONE);
+        assert_eq!(before[0].AccessBefore, D3D12_BARRIER_ACCESS_NO_ACCESS);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].LayoutAfter, D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE);
+        for b in before.iter().chain(after.iter()) {
+            assert_ne!(
+                b.LayoutAfter, D3D12_BARRIER_LAYOUT_UNDEFINED,
+                "D3D12 Enhanced Barriers forbid LAYOUT_UNDEFINED as LayoutAfter"
+            );
+        }
     }
 
     #[test]
