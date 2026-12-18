@@ -10274,9 +10274,14 @@ pub(crate) type FastMap<K, V> = std::collections::HashMap<K, V, FastHash>;
 pub(crate) type FastSet<K> = std::collections::HashSet<K, FastHash>;
 
 #[inline(always)]
-fn gen_hash<K: std::hash::Hash>(key: &K) -> usize {
+fn gen_hash_u64<K: std::hash::Hash>(key: &K) -> u64 {
     use std::hash::BuildHasher;
-    FastHash::default().hash_one(key) as usize
+    FastHash::default().hash_one(key)
+}
+
+#[inline(always)]
+fn gen_hash<K: std::hash::Hash>(key: &K) -> usize {
+    gen_hash_u64(key) as usize
 }
 
 /// Generation-stamped open-addressing set for per-list `Copy` keys (`kept_ids`,
@@ -10594,14 +10599,18 @@ impl<K: std::hash::Hash + Eq + Copy + Default, V: Copy + Default> Reuse for GenM
     }
 }
 
-/// Dense-items + generation-stamped hash index map for `Arc`-owning per-list maps
-/// (`copies_held`, `wrote`, `named`): `drain()` and `iter()` walk only the
-/// contiguous live `items` slice (zero sparse hash-bucket scanning) and index
-/// invalidation is a single O(1) `epoch` bump (~2 ns).
+/// Dense-items + generation-and-tag-stamped hash index map for `Arc`-owning
+/// per-list maps (`copies_held`, `wrote`, `named`): `drain()` and `iter()` walk
+/// only the contiguous live `items` slice (zero sparse hash-bucket scanning),
+/// index invalidation is a single O(1) `epoch` bump (~2 ns), and packing a
+/// 16-bit hash fingerprint tag alongside the 16-bit epoch inside `index[i].0`
+/// rejects 99.9985% of linear-probe collisions without touching `items`
+/// (eliminating cold pointer-chase L1/L2 DTLB and cache misses in `hold_copy_miss`).
 pub(crate) struct GenIndexMap<K, V> {
     items: Vec<(K, V)>,
+    /// `(meta, item_idx)` where `meta = ((epoch as u32) << 16) | key_tag_u16`.
     index: Vec<(u32, u32)>,
-    epoch: u32,
+    epoch: u16,
 }
 
 impl<K, V> Default for GenIndexMap<K, V> {
@@ -10612,6 +10621,13 @@ impl<K, V> Default for GenIndexMap<K, V> {
 }
 
 impl<K: std::hash::Hash + Eq + Copy, V> GenIndexMap<K, V> {
+    const EPOCH_MASK: u32 = 0xFFFF_0000;
+
+    #[inline(always)]
+    fn tag_of(h: u64) -> u32 {
+        (((h >> 32) ^ (h >> 16)) as u32) & 0xFFFF
+    }
+
     #[inline(always)]
     pub(crate) fn is_empty(&self) -> bool {
         self.items.is_empty()
@@ -10632,27 +10648,29 @@ impl<K: std::hash::Hash + Eq + Copy, V> GenIndexMap<K, V> {
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             self.epoch = 1;
-            for (g, _) in &mut self.index {
-                *g = 0;
-            }
+            self.index.fill((0, 0));
         }
     }
 
     #[cold]
     fn grow_index(&mut self) {
         let new_cap = if self.index.is_empty() {
+            self.items.reserve(10);
             16
         } else {
             self.index.len().checked_mul(2).expect("GenIndexMap capacity overflow")
         };
         let mask = new_cap - 1;
         let mut next = vec![(0u32, 0u32); new_cap];
+        const EPOCH_ONE_HI: u32 = 1u32 << 16;
         for (item_idx, (k, _)) in self.items.iter().enumerate() {
-            let mut i = gen_hash(k) & mask;
-            while next[i].0 == 1 {
+            let h = gen_hash_u64(k);
+            let meta = EPOCH_ONE_HI | Self::tag_of(h);
+            let mut i = (h as usize) & mask;
+            while next[i].0 != 0 {
                 i = (i + 1) & mask;
             }
-            next[i] = (1, item_idx as u32);
+            next[i] = (meta, item_idx as u32);
         }
         self.index = next;
         self.epoch = 1;
@@ -10668,17 +10686,23 @@ impl<K: std::hash::Hash + Eq + Copy, V> GenIndexMap<K, V> {
         if self.items.is_empty() {
             return None;
         }
+        debug_assert!(self.index.len().is_power_of_two());
         let mask = self.index.len() - 1;
-        let cur_epoch = self.epoch;
-        let mut i = gen_hash(key) & mask;
+        let epoch_hi = u32::from(self.epoch) << 16;
+        let h = gen_hash_u64(key);
+        let wanted = epoch_hi | Self::tag_of(h);
+        let mut i = (h as usize) & mask;
         loop {
-            let (g, idx) = self.index[i];
-            if g != cur_epoch {
+            // SAFETY: `self.items` is non-empty so `self.index.len()` is a power of two >= 16 and `i <= mask`.
+            let (meta, idx) = unsafe { *self.index.get_unchecked(i) };
+            if (meta & Self::EPOCH_MASK) != epoch_hi {
                 return None;
             }
-            let item = &self.items[idx as usize];
-            if item.0 == *key {
-                return Some(&item.1);
+            if meta == wanted {
+                let item = &self.items[idx as usize];
+                if item.0 == *key {
+                    return Some(&item.1);
+                }
             }
             i = (i + 1) & mask;
         }
@@ -10686,21 +10710,29 @@ impl<K: std::hash::Hash + Eq + Copy, V> GenIndexMap<K, V> {
 
     #[inline]
     pub(crate) fn get_or_insert_with(&mut self, key: K, make: impl FnOnce() -> V) -> (&mut V, bool) {
-        if (self.items.len() + 1) * 4 > self.index.len() * 3 {
+        // 62.5% max load factor cuts miss probe clusters ~2x while keeping buckets 8 B each.
+        if (self.items.len() + 1) * 8 > self.index.len() * 5 {
             self.grow_index();
         }
+        debug_assert!(self.index.len().is_power_of_two());
         let mask = self.index.len() - 1;
-        let cur_epoch = self.epoch;
-        let mut i = gen_hash(&key) & mask;
+        let epoch_hi = u32::from(self.epoch) << 16;
+        let h = gen_hash_u64(&key);
+        let wanted = epoch_hi | Self::tag_of(h);
+        let mut i = (h as usize) & mask;
         loop {
-            let (g, idx) = self.index[i];
-            if g != cur_epoch {
+            // SAFETY: `grow_index` ensures `self.index.len()` is a power of two >= 16 and `i <= mask`.
+            let (meta, idx) = unsafe { *self.index.get_unchecked(i) };
+            if (meta & Self::EPOCH_MASK) != epoch_hi {
                 let new_idx = self.items.len();
                 self.items.push((key, make()));
-                self.index[i] = (cur_epoch, new_idx as u32);
+                // SAFETY: `i <= mask < self.index.len()`.
+                unsafe {
+                    *self.index.get_unchecked_mut(i) = (wanted, new_idx as u32);
+                }
                 return (&mut self.items[new_idx].1, true);
             }
-            if self.items[idx as usize].0 == key {
+            if meta == wanted && self.items[idx as usize].0 == key {
                 return (&mut self.items[idx as usize].1, false);
             }
             i = (i + 1) & mask;
@@ -29372,7 +29404,7 @@ impl HostList {
             self.has_copies_held.store(true, Ordering::Relaxed);
         }
         if is_direct {
-            shadow.note_held();
+            shadow.note_held_direct();
             if !self.has_direct_held.load(Ordering::Relaxed) {
                 self.has_direct_held.store(true, Ordering::Relaxed);
             }
@@ -29417,8 +29449,11 @@ impl HostList {
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::COPIES_HELD_AGAIN, 1);
                 continue;
             }
+            let is_direct = shadow.has_direct();
             let deferred = deferred_guard.get_or_insert_with(|| self.deferred());
-            let (_, first) = deferred.copies_held.get_or_insert_with(copy, || self.note_shadow_held(shadow));
+            let (_, first) = deferred
+                .copies_held
+                .get_or_insert_with(copy, || self.note_shadow_held_with(shadow, is_direct));
             if let (Some(cache), Some(t)) = (cache, tagged) {
                 lately_put(&cache.held_lately, slot, t);
             }
@@ -29461,12 +29496,14 @@ impl HostList {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: `Shadow` is `#[repr(C, align(64))]`, so `ArcInner<Shadow>`'s
         // strong/weak refcounts live on the preceding 64-byte line (`copy - 64`).
-        // `_mm_prefetch` is non-faulting and overlaps the refcount fill with
-        // `FastMutex::lock` and `GenIndexMap` probing on first-time holds.
+        // `prefetchw` requests Exclusive/Modified ownership ahead of `Arc::clone`'s
+        // `LOCK XADD`, overlapping the RFO fill with `FastMutex::lock` and
+        // tagged `GenIndexMap` probing on first-time holds.
         unsafe {
-            std::arch::x86_64::_mm_prefetch(
-                copy.wrapping_sub(std::mem::align_of::<crate::shadow::Shadow>()) as *const i8,
-                std::arch::x86_64::_MM_HINT_T0,
+            std::arch::asm!(
+                "prefetchw [{0}]",
+                in(reg) copy.wrapping_sub(std::mem::align_of::<crate::shadow::Shadow>()) as *const u8,
+                options(nostack, preserves_flags, readonly),
             );
         }
         if is_direct {
@@ -38314,7 +38351,7 @@ mod pending_write_tests {
         }
         assert_eq!(imap.len(), 32);
         assert_eq!(imap.get(&25).map(String::as_str), Some("v5"));
-        imap.epoch = u32::MAX;
+        imap.epoch = u16::MAX;
         let drained: Vec<_> = imap.drain().collect();
         assert_eq!(drained.len(), 32);
         assert!(imap.is_empty());
@@ -38322,6 +38359,21 @@ mod pending_write_tests {
         let (_, inserted) = imap.get_or_insert_with(25, || "fresh".to_string());
         assert!(inserted);
         assert_eq!(imap.get(&25).map(String::as_str), Some("fresh"));
+        // Verify reuse + high-collision inserts across epoch wrap keep exact lookups.
+        imap.reuse();
+        assert!(imap.is_empty());
+        assert_eq!(imap.get(&25), None);
+        for i in 0..200usize {
+            let k = i.wrapping_mul(64) ^ 0x1000_0000;
+            let (_, ins) = imap.get_or_insert_with(k, || format!("k{i}"));
+            assert!(ins);
+        }
+        assert_eq!(imap.len(), 200);
+        for i in 0..200usize {
+            let k = i.wrapping_mul(64) ^ 0x1000_0000;
+            assert_eq!(imap.get(&k).map(String::as_str), Some(format!("k{i}").as_str()));
+            assert_eq!(imap.get(&(k + 1)), None);
+        }
     }
 
     #[test]
