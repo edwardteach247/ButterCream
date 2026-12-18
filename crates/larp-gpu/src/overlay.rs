@@ -1866,17 +1866,21 @@ mod copy {
     unsafe impl Send for CardSlot {}
     unsafe impl Sync for CardSlot {}
 
-    /// Token returned to callers (`host.rs`, `dlssfg.rs`) so their retire
-    /// queues keep buffers alive until the GPU finishes reading them.
     #[derive(Clone)]
     #[allow(dead_code)]
-    pub(crate) enum Held {
+    enum HeldInner {
         Upload(Arc<UploadSlot>),
         Card {
             card: Arc<CardSlot>,
             upload: Option<Arc<UploadSlot>>,
         },
     }
+
+    /// Token returned to callers (`host.rs`, `dlssfg.rs`) so their retire
+    /// queues keep buffers alive until the GPU finishes reading them.
+    #[derive(Clone)]
+    #[allow(dead_code)]
+    pub(crate) struct Held(HeldInner);
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, or a device-local [`CardSlot`] for the blend pass.
@@ -2298,7 +2302,7 @@ mod copy {
             }
             list.CopyTextureRegion(&to, x, y, 0, &from, None);
         }
-        Some(Held::Upload(Arc::clone(slot)))
+        Some(Held(HeldInner::Upload(Arc::clone(slot))))
     }
 
     /// The painted picture in `d`, blended over the middle or corner of the output
@@ -2326,7 +2330,7 @@ mod copy {
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         super::blend::draw(host, list, back, state, format, (width, height), &card.resource, f.RowPitch, at, (f.Width, f.Height))
-            .then(|| Held::Card { card: Arc::clone(card), upload })
+            .then(|| Held(HeldInner::Card { card: Arc::clone(card), upload }))
     }
 }
 
