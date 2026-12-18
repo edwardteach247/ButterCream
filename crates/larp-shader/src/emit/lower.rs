@@ -7569,8 +7569,18 @@ pub fn set_host_native_16bit(on: bool) {
     HOST_NATIVE_16BIT.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_NATIVE_16BIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_NATIVE16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether the host GPU supports SM 6.2+ native 16-bit shader ops.
 pub fn host_native_16bit() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NATIVE_16BIT.get() {
+        return on;
+    }
     HOST_NATIVE_16BIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -7586,6 +7596,10 @@ pub fn set_host_native16(on: bool) {
 
 /// The answer of [`set_host_native16`], defaulting conservatively to `false` before probing.
 pub fn host_native16() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NATIVE16.get() {
+        return on;
+    }
     HOST_NATIVE16.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -12419,7 +12433,10 @@ impl<'a> Lower<'a> {
             Some(super::by_hash::tune_table::F16NarrowMode::ShortExact) => false,
             None => super::w6_f16_intrinsic_enabled() && host_native_16bit() && !host_amd(),
         };
-        if use_w6 && !exact && !self.free_on && !self.unguarded {
+        // Neither `use_w6` nor `f16_native_opt` touches `self.half_vals` / `self.half_phis`
+        // (both purely map `f32 -> i32` via hardware `fptrunc`), so both are sound even under
+        // `free_on` / `unguarded` scalar-made lowering (avoiding 17-24 op software fallback).
+        if use_w6 && !exact {
             if let Some(bits) = self.s.m.f32_constant_bits(f) {
                 return self.s.m.i32(half_bits(bits, rtz));
             }
@@ -12447,8 +12464,6 @@ impl<'a> Lower<'a> {
         if !rtz
             && tune_narrow != Some(super::by_hash::tune_table::F16NarrowMode::ShortExact)
             && super::f16_native_opt()
-            && !self.free_on
-            && !self.unguarded
         {
             if super::f16_rne_opt() && host_amd() && !exact {
                 let (half, i16t, i32t, f32t) =
@@ -12496,7 +12511,7 @@ impl<'a> Lower<'a> {
             let bits = self.s.m.cast(c, Cast::Bitcast, h, i16t);
             self.s.flags |= flags::NATIVE_16BIT;
             let word = self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32);
-            if super::native_f16() && !self.s.m.is_computed(f) {
+            if !exact && super::native_f16() && self.s.m.f32_needs_f16_nan_payload_guard(f) {
                 let x = self.as_int(f);
                 let (k13, k16) = (self.s.m.i32(13), self.s.m.i32(16));
                 let (payload, quiet, sign) =
@@ -28917,5 +28932,95 @@ mod w9d_phase2_tests {
         assert_eq!(exchange_want_lanes(false, true, true, false, 0), 2);
         assert_eq!(exchange_want_lanes(false, true, false, false, 4), 1);
         assert_eq!(exchange_want_lanes(true, true, false, true, 3), 4);
+    }
+
+    #[test]
+    fn f16_bits_native_skips_nan_guard_on_exact_and_computed_keeps_on_raw_load() {
+        use crate::native::{ComputeIo, NativeProgram, StageIo};
+        use crate::{io, ir, resource, structure};
+
+        let code: Vec<u8> = [0xBF81_0000u32].into_iter().flat_map(u32::to_le_bytes).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 2,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [8, 4, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, false, 2).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let shared = Shared::of(&parts);
+        let bad = HashMap::new();
+        let empty = HashSet::new();
+        let direct = Direct::of(&[]);
+
+        let prev_16 = TEST_NATIVE_16BIT.replace(Some(true));
+        let prev_n16 = TEST_NATIVE16.replace(Some(true));
+        let prev_hf = set_test_host_float_bits(Some(0b1111_1111));
+
+        // 1) `exact = true` skips `use_w6` and hits `f16_native_opt`: must NOT emit the 10-op
+        // NaN payload guard even when given an opaque loaded f32 (3 IR insts total).
+        let mut l = Lower::new(
+            &parts,
+            &shared,
+            &shared.ieee,
+            &bad,
+            &empty,
+            &empty,
+            &empty,
+            &direct,
+        );
+        l.cur = l.s.entry;
+        let ptr = l.s.m.global("in_f", l.s.t.f32, 3);
+        let loaded = l.s.m.load(l.cur, ptr);
+        let before_exact = l.s.m.inst_count();
+        let _ = l.f16_bits(loaded, false, "v_max_f16", true);
+        assert_eq!(
+            l.s.m.inst_count() - before_exact,
+            3,
+            "exact=true RNE f16_bits must emit 3-op fptrunc+bitcast+zext (no 10-op NaN guard)"
+        );
+
+        // 2) `free_on` / `unguarded` with `exact = false` uses 3-op hardware `fptrunc` instead
+        // of falling through to 17-op software `f16_bits_rne`.
+        l.free_on = true;
+        let before_free = l.s.m.inst_count();
+        let _ = l.f16_bits(loaded, false, "v_cvt_f16_f32", false);
+        l.free_on = false;
+        assert_eq!(
+            l.s.m.inst_count() - before_free,
+            3,
+            "free_on RNE f16_bits must use 3-op fptrunc instead of 17-op f16_bits_rne"
+        );
+
+        // 3) Verify `f16_native_opt` path (via `F16NarrowMode` / non-exact): raw loaded f32 keeps
+        // the 10-op NaN payload guard when `use_w6` is disabled, while bounded (`saturate`) skips it.
+        let k7 = l.s.m.i32(7);
+        let sat = l.s.op(l.cur, "unary.f32", Attr::ReadNone, l.s.t.f32, 7, &[loaded]);
+        let _ = k7;
+        assert!(l.s.m.f32_needs_f16_nan_payload_guard(loaded));
+        assert!(!l.s.m.f32_needs_f16_nan_payload_guard(sat));
+
+        set_test_host_float_bits(prev_hf);
+        TEST_NATIVE16.set(prev_n16);
+        TEST_NATIVE_16BIT.set(prev_16);
     }
 }
