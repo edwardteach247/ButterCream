@@ -1297,21 +1297,34 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
 /// Root SRVs (`t2`/`t3`) into batched root-argument `ExecuteIndirect(N)` calls,
 /// hoisting the GPU argument gather into `Host::submit`'s coalesced prelude so
 /// zero Graphics<->Compute context switches occur inside render passes.
-#[inline]
+#[inline(always)]
 pub(crate) fn mdei_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_MDEI").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            let on = !std::env::var("LARP_MDEI").is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+            });
+            tracing::info!(
+                on,
+                min_run = mdei_min_run(),
+                compute = mdei_compute_enabled(),
+                "indirect: prelude-hoisted Multi-Draw ExecuteIndirect compaction (LARP_MDEI)"
+            );
+            on
         });
-        tracing::info!(
-            on,
-            min_run = mdei_min_run(),
-            compute = mdei_compute_enabled(),
-            "indirect: prelude-hoisted Multi-Draw ExecuteIndirect compaction (LARP_MDEI)"
-        );
+        STATE.store(if on { 2 } else { 1 }, Relaxed);
         on
-    })
+    }
+    init()
 }
 
 /// Minimum consecutive eligible indirect calls before emitting a batched MDEI
@@ -1345,14 +1358,24 @@ pub(crate) fn mdei_direct_min_run() -> usize {
 
 /// Whether `DISPATCH` indirect runs are also compacted by MDEI (`LARP_MDEI_COMPUTE`,
 /// Stage 3.2 default ON; `0`/`off`/`false`/`no` disables).
-#[inline]
+#[inline(always)]
 pub(crate) fn mdei_compute_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_MDEI_COMPUTE").is_ok_and(|v| {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        let on = !std::env::var("LARP_MDEI_COMPUTE").is_ok_and(|v| {
             matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        })
-    })
+        });
+        STATE.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    init()
 }
 
 /// `V3-4.2`: In-line mid-list `gather_cs` mode (`LARP_MDEI_INLINE`):
@@ -1364,28 +1387,41 @@ pub(crate) fn mdei_compute_enabled() -> bool {
 ///   `36.9 FPS` with `Pan 0.1% +3.1 FPS` and `-161 MiB` VRAM.
 /// - `compute`: Opt-in Compute-only (`DISPATCH`) in-line gather.
 /// - `all` / `1` / `on`: Opt-in Graphics + Compute in-line gather.
-#[inline]
+#[inline(always)]
 pub(crate) fn mdei_inline_mode() -> u8 {
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
-        let mode = match std::env::var("LARP_MDEI_INLINE")
-            .ok()
-            .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("compute" | "cs") => 1u8,
-            Some("1" | "all" | "on" | "true" | "yes") => 2u8,
-            _ => 0u8, // default: off (pure prelude-hoisted; zero mid-list WFI drains!)
-        };
-        tracing::info!(
-            mode = match mode { 0 => "off", 1 => "compute", _ => "all" },
-            gfx_min = mdei_inline_min_run(),
-            compute_min = mdei_inline_compute_min_run(),
-            "indirect: in-line mid-list Mega-MDEI gather + IBV/VBV/CBV/UAV signatures (LARP_MDEI_INLINE)"
-        );
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Relaxed);
+    if s != 0 {
+        return s - 1;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> u8 {
+        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        let mode = *MODE.get_or_init(|| {
+            let mode = match std::env::var("LARP_MDEI_INLINE")
+                .ok()
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("compute" | "cs") => 1u8,
+                Some("1" | "all" | "on" | "true" | "yes") => 2u8,
+                _ => 0u8, // default: off (pure prelude-hoisted; zero mid-list WFI drains!)
+            };
+            tracing::info!(
+                mode = match mode { 0 => "off", 1 => "compute", _ => "all" },
+                gfx_min = mdei_inline_min_run(),
+                compute_min = mdei_inline_compute_min_run(),
+                "indirect: in-line mid-list Mega-MDEI gather + IBV/VBV/CBV/UAV signatures (LARP_MDEI_INLINE)"
+            );
+            mode
+        });
+        STATE.store(mode + 1, Relaxed);
         mode
-    })
+    }
+    init()
 }
 
 /// Returns whether in-line mid-list `gather_cs` is allowed for `is_compute`.

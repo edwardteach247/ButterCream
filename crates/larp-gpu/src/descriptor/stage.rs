@@ -1270,10 +1270,24 @@ fn buffer_seq_isolated(raw: Option<&str>) -> bool {
 /// ([`BUFFER_SEQ`]), which placed-texture changes do not move; with
 /// `LARP_BUFFER_SEQ_ISOLATE=0`, returns [`seq`] as before.
 #[cfg_attr(not(test), allow(dead_code))]
-#[inline]
+#[inline(always)]
 pub(crate) fn buffer_seq() -> u64 {
-    static ISOLATE: OnceLock<bool> = OnceLock::new();
-    if *ISOLATE.get_or_init(|| buffer_seq_isolated(std::env::var("LARP_BUFFER_SEQ_ISOLATE").ok().as_deref())) {
+    use std::sync::atomic::AtomicU8;
+    static ISOLATE: AtomicU8 = AtomicU8::new(0);
+    let state = ISOLATE.load(Relaxed);
+    let isolated = if state != 0 {
+        state == 2
+    } else {
+        #[cold]
+        #[inline(never)]
+        fn init() -> bool {
+            let on = buffer_seq_isolated(std::env::var("LARP_BUFFER_SEQ_ISOLATE").ok().as_deref());
+            ISOLATE.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+        init()
+    };
+    if isolated {
         BUFFER_SEQ.load(SeqCst)
     } else {
         seq()
