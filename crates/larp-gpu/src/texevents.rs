@@ -3841,15 +3841,48 @@ pub(crate) fn due() -> Vec<u64> {
     due
 }
 
-/// Slots that show a texture whose memory the title released: the
-/// submission whose lists were the last sent when the drain heard of it,
-/// the frame then, the slot and the texture.
-static LINGER: Mutex<Vec<(u64, u64, u64, Arc<Hosted>)>> = Mutex::new(Vec::new());
+/// A slot that shows a texture whose memory the title released.
+struct Lingering {
+    /// The submission whose lists were the last sent when the drain heard of it.
+    number: u64,
+    /// The frame when the linger began.
+    since: u64,
+    /// The submission after the last started once [`linger_frames`] frames had
+    /// elapsed and `crate::slotfree::may_stamp()` allowed stamping; 0 until then.
+    stamp: u64,
+    handle: u64,
+    hosted: Arc<Hosted>,
+}
+
+impl Lingering {
+    /// Two-phase linger (`20-tequila` `e0120c4`, GPL-3.0-or-later): wait `wait`
+    /// frames, then stamp `max(started + 1, number)` when `can_stamp` is true,
+    /// and complete only once both `number` and `stamp` have finished (never in
+    /// the call that stamps).
+    fn step(&mut self, frame: u64, started: u64, finished: u64, wait: u64, can_stamp: bool) -> bool {
+        if self.stamp == 0 && can_stamp && self.since.saturating_add(wait) <= frame {
+            self.stamp = started.saturating_add(1).max(self.number);
+        }
+        self.stamp != 0 && self.number <= finished && self.stamp <= finished
+    }
+}
+
+static LINGER: Mutex<Vec<Lingering>> = Mutex::new(Vec::new());
 static LINGERING: AtomicU64 = AtomicU64::new(0);
 
-/// Frames a slot keeps a released texture: the title's own wait between a
-/// range's last view and its free (`g_frame_render_counter + 2`).
+/// Minimum frames a slot keeps a released texture (`g_frame_render_counter + 2`,
+/// which assumed double buffering); [`linger_frames`] raises it to
+/// `max(swap_buffers, 3)`.
 const LINGER_FRAMES: u64 = 2;
+
+const fn linger_frames_for(buffers: u64) -> u64 {
+    let floor = if LINGER_FRAMES > 3 { LINGER_FRAMES } else { 3 };
+    if buffers > floor { buffers } else { floor }
+}
+
+fn linger_frames() -> u64 {
+    linger_frames_for(crate::slotfree::swap_buffers())
+}
 
 /// The slot at `handle` shows `hosted`, whose memory the title released
 /// (the drain ahead of submission `number`, `Host::texture_drain`). The
@@ -3859,8 +3892,8 @@ const LINGER_FRAMES: u64 = 2;
 /// copy): until it is made from a record ([`hold`] takes the released
 /// texture for what the slot shows, and a record of the same texture is
 /// held on it until its copy runs before every reader), or else until
-/// submission `number` and every one before it have finished and
-/// [`LINGER_FRAMES`] frames have gone by ([`lingered`]).
+/// [`linger_frames`] frames have gone by, nothing is queued ahead, and the
+/// `started + 1` stamp (at least `number`) has finished ([`lingered`]).
 pub(crate) fn linger_many(items: Vec<(u64, Arc<Hosted>)>, number: u64) {
     if items.is_empty() {
         return;
@@ -3872,7 +3905,7 @@ pub(crate) fn linger_many(items: Vec<(u64, Arc<Hosted>)>, number: u64) {
         let mut all = LINGER.lock().unwrap_or_else(|e| e.into_inner());
         all.reserve(items.len());
         for (handle, hosted) in items {
-            all.push((number, frame, handle, hosted));
+            all.push(Lingering { number, since: frame, stamp: 0, handle, hosted });
         }
     }
     LINGERING.fetch_add(count, Relaxed);
@@ -3890,6 +3923,11 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         return Vec::new();
     }
     let frame = crate::frame::current();
+    let (started, wait, can_stamp) = (
+        crate::host::started(),
+        linger_frames(),
+        crate::slotfree::may_stamp(),
+    );
     let holding = (HOLDING.load(Relaxed) > 0).then(held);
     let mut over = Vec::new();
     {
@@ -3899,13 +3937,12 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         let freed_held = |handle: &u64| freed_holding.as_ref().is_some_and(|f| f.contains_key(handle));
         let mut i = 0;
         while i < all.len() {
-            let (number, since, handle, _) = &all[i];
-            if *number <= finished
-                && since + LINGER_FRAMES <= frame
-                && !holding.as_ref().is_some_and(|h| h.contains_key(handle))
-                && !freed_held(handle)
+            let one = &mut all[i];
+            if one.step(frame, started, finished, wait, can_stamp)
+                && !holding.as_ref().is_some_and(|h| h.contains_key(&one.handle))
+                && !freed_held(&one.handle)
             {
-                let (_, _, handle, hosted) = all.swap_remove(i);
+                let Lingering { handle, hosted, .. } = all.swap_remove(i);
                 over.push((handle, hosted));
             } else {
                 i += 1;
@@ -4021,10 +4058,11 @@ pub(crate) fn released(start: usize, len: usize) {
 
 /// GPU memory `[at, at + len)` of the streaming allocator's arena went
 /// back (`crate::pager`: a release of GPU chunks, or the mip code's unmap).
-/// Called with the allocator's lock held: this takes the lock of the
-/// staged views' entries, then two locks of its own, and calls nothing
-/// else.
+/// Called with the allocator's lock held: evicts `PLACED_TEXTURES` in range
+/// (leaf locks only; deferred resource release runs on `slotfree::send`), then
+/// takes the staged views' lock and two locks of its own.
 pub fn unmapped(at: usize, len: usize) {
+    crate::resource::placed_unmapped(at as u64, len as u64);
     let _ = release(at as u64, len as u64, UNMAPS);
 }
 
@@ -7189,5 +7227,47 @@ mod reading_and_filled_tests {
         assert_eq!(w.complete(0x2000), Some(1));
         assert_eq!(w.complete(0x3000), Some(0));
         assert_eq!(w.cursor, None);
+    }
+
+    #[test]
+    fn linger_is_two_phase_and_scales_with_swap_buffers() {
+        assert_eq!(linger_frames_for(2), 3);
+        assert_eq!(linger_frames_for(3), 3);
+        assert_eq!(linger_frames_for(4), 4);
+
+        let wait = linger_frames_for(3);
+        let mut one = Lingering {
+            number: 5,
+            since: 10,
+            stamp: 0,
+            handle: 0x1000,
+            hosted: Hosted::dummy_for_test(),
+        };
+        for frame in 10..10 + wait {
+            assert!(!one.step(frame, 50, 50, wait, true));
+            assert_eq!(one.stamp, 0);
+        }
+        // Submit-ahead busy: never stamps until `can_stamp` is true.
+        assert!(!one.step(10 + wait, 50, 50, wait, false));
+        assert_eq!(one.stamp, 0);
+        // Stamps `started + 1 = 51`: never completes in the stamping call.
+        assert!(!one.step(10 + wait, 50, 50, wait, true));
+        assert_eq!(one.stamp, 51);
+        // Later stamp does not overwrite, and completion waits for 51 to finish.
+        assert!(!one.step(11 + wait, 60, 50, wait, true));
+        assert_eq!(one.stamp, 51);
+        assert!(one.step(11 + wait, 60, 51, wait, false));
+
+        // Stamp never precedes `number`.
+        let mut ahead = Lingering {
+            number: 9,
+            since: 0,
+            stamp: 0,
+            handle: 0x2000,
+            hosted: Hosted::dummy_for_test(),
+        };
+        assert!(!ahead.step(10, 7, 8, 3, true));
+        assert_eq!(ahead.stamp, 9);
+        assert!(ahead.step(10, 9, 9, 3, true));
     }
 }

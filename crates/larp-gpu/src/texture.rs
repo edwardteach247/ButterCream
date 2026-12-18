@@ -208,6 +208,78 @@ unsafe impl Send for Through {}
 // SAFETY: as above.
 unsafe impl Sync for Through {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AliasBarrierSpec {
+    sync: [u32; 2],
+    access: [u32; 2],
+    layout: [u32; 2],
+}
+
+/// Before-copy (WAR) and after-copy (RAW) Enhanced barrier specs for a `COMMON`
+/// alias destination (`20-tequila` `e0120c4`, GPL-3.0-or-later).
+const ALIAS_COMMON_SPECS: [AliasBarrierSpec; 2] = [
+    AliasBarrierSpec {
+        sync: [crate::barriers::SYNC_ALL_SHADING, crate::barriers::SYNC_COPY],
+        access: [crate::barriers::ACCESS_SHADER_RESOURCE, crate::barriers::ACCESS_COPY_DEST],
+        layout: [crate::barriers::LAYOUT_COMMON, crate::barriers::LAYOUT_COMMON],
+    },
+    AliasBarrierSpec {
+        sync: [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL_SHADING],
+        access: [crate::barriers::ACCESS_COPY_DEST, crate::barriers::ACCESS_SHADER_RESOURCE],
+        layout: [crate::barriers::LAYOUT_COMMON, crate::barriers::LAYOUT_COMMON],
+    },
+];
+
+/// Returns `(before_copy, after_copy)` Enhanced texture barriers on a `COMMON`
+/// alias destination. Reuses `barriers::around` to populate private `resource`
+/// and `flags` fields, then writes `ALIAS_COMMON_SPECS` so the texture stays in
+/// `LAYOUT_COMMON`. Emitted via `barriers::record_textures7` so compute command
+/// lists automatically sanitize `SYNC_ALL_SHADING`.
+fn alias_common_barriers(texture: &ID3D12Resource, sub: [u32; 6]) -> [crate::barriers::Texture; 2] {
+    let [mut before, mut after] = crate::barriers::around(
+        texture,
+        sub,
+        crate::barriers::LAYOUT_COMMON,
+        crate::barriers::ACCESS_COPY_DEST,
+    );
+    before.sync = ALIAS_COMMON_SPECS[0].sync;
+    before.access = ALIAS_COMMON_SPECS[0].access;
+    before.layout = ALIAS_COMMON_SPECS[0].layout;
+    after.sync = ALIAS_COMMON_SPECS[1].sync;
+    after.access = ALIAS_COMMON_SPECS[1].access;
+    after.layout = ALIAS_COMMON_SPECS[1].layout;
+    [before, after]
+}
+
+/// Builds `(before_copy, after_copy)` Enhanced barriers on alias destination
+/// `to_copy` (even on a list's first copy, since an earlier list in a coalesced
+/// `ExecuteCommandLists` batch may have sampled `to_copy`). Leaves legacy-state
+/// textures (`rest().is_some()`) untouched so Enhanced and legacy barriers are
+/// never mixed.
+fn alias_dest_barriers(
+    list: &HostList,
+    to_copy: &crate::resource::HostTexture,
+) -> (Vec<crate::barriers::Texture>, Vec<crate::barriers::Texture>) {
+    if to_copy.rest().is_some() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    for (sub, layout, _) in list.layouts_now_sourced(to_copy) {
+        if layout == crate::barriers::LAYOUT_UNDEFINED {
+            continue;
+        }
+        let [b, a] = if layout == crate::barriers::LAYOUT_COMMON {
+            alias_common_barriers(&to_copy.texture, sub)
+        } else {
+            crate::barriers::around(&to_copy.texture, sub, layout, crate::barriers::ACCESS_COPY_DEST)
+        };
+        before.push(b);
+        after.push(a);
+    }
+    (before, after)
+}
+
 /// The copy plans of [`alias`], by the placed view's texture.
 static PLANS: Mutex<Option<HashMap<usize, Arc<CachedAliasPlan>>>> = Mutex::new(None);
 
@@ -402,10 +474,13 @@ pub(crate) fn alias(list: &HostList, placed: This, owner: crate::resource::Textu
             if crate::amdgen::remap_sync_active() {
                 crate::barriers::sync_wait(list);
             }
-            let (there, back) = crate::barriers::bracket_layer_copy(list, &from_copy, None);
+            let (mut there, mut back) = crate::barriers::bracket_layer_copy(list, &from_copy, None);
+            let (to_before, to_after) = alias_dest_barriers(list, &to_copy);
+            there.extend(to_before);
             crate::barriers::record_textures7(&list.list7, &there);
             // SAFETY: an open list and live compatible textures in COPY_SOURCE/COPY_DEST.
             unsafe { list.list.CopyResource(to, from) };
+            back.extend(to_after);
             crate::barriers::record_textures7(&list.list7, &back);
             list.alias_refreshed(&to_copy, &from_copy, write_epoch);
             true
@@ -469,7 +544,8 @@ pub(crate) fn alias(list: &HostList, placed: This, owner: crate::resource::Textu
             if crate::amdgen::remap_sync_active() {
                 crate::barriers::sync_wait(list);
             }
-            let (there, back) = crate::barriers::bracket_layer_copy(list, &from_copy, None);
+            let (there, mut back) = crate::barriers::bracket_layer_copy(list, &from_copy, None);
+            let (to_before, to_after) = alias_dest_barriers(list, &to_copy);
             crate::barriers::record_textures7(&list.list7, &there);
             // SAFETY: an open list and live resources; the buffer is as big as
             // the footprints and rests in the common state between copies.
@@ -482,6 +558,10 @@ pub(crate) fn alias(list: &HostList, placed: This, owner: crate::resource::Textu
                 }
                 list.list
                     .ResourceBarrier(&[crate::host::transition(&through.buffer, written_state, read)]);
+            }
+            crate::barriers::record_textures7(&list.list7, &to_before);
+            // SAFETY: as above; `to_before` orders prior shader reads of `to` ahead of the write.
+            unsafe {
                 for (index, (_, of_read)) in through.parts.iter().enumerate() {
                     list.list
                         .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
@@ -489,6 +569,7 @@ pub(crate) fn alias(list: &HostList, placed: This, owner: crate::resource::Textu
                 list.list
                     .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
             }
+            back.extend(to_after);
             crate::barriers::record_textures7(&list.list7, &back);
             list.alias_refreshed(&to_copy, &from_copy, write_epoch);
             list.keep(&through.buffer);
@@ -867,5 +948,19 @@ mod alias_tests {
         let r2 = tex_desc(DXGI_FORMAT_R32_FLOAT, 256, 256, 1, D3D12_RESOURCE_FLAG_NONE);
         assert!(!super::through_fits(&w, &r, &w2, &r));
         assert!(!super::through_fits(&w, &r, &w, &r2));
+    }
+
+    #[test]
+    fn alias_common_barriers_bracket_copy_with_war_and_raw() {
+        use crate::barriers::{
+            ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE, LAYOUT_COMMON, SYNC_ALL_SHADING, SYNC_COPY,
+        };
+        let [before, after] = super::ALIAS_COMMON_SPECS;
+        assert_eq!(before.sync, [SYNC_ALL_SHADING, SYNC_COPY]);
+        assert_eq!(before.access, [ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST]);
+        assert_eq!(before.layout, [LAYOUT_COMMON, LAYOUT_COMMON]);
+        assert_eq!(after.sync, [SYNC_COPY, SYNC_ALL_SHADING]);
+        assert_eq!(after.access, [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE]);
+        assert_eq!(after.layout, [LAYOUT_COMMON, LAYOUT_COMMON]);
     }
 }
