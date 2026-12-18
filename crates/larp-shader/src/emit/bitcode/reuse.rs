@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 
 use super::opt::{Effect, map_operands};
 use super::uniformity::{Control, uniform};
-use super::{Bin, Const, Module, Op, V};
+use super::{Bin, Const, FxHashMap, MdDef, Module, Op, V};
 
 /// A descriptor index made of group-uniform values. Keep the leaves as SSA
 /// values, so different reads or different dynamic definitions never match.
@@ -776,6 +776,81 @@ fn is_srv(m: &Module, handle: V) -> bool {
     parts
         .first()
         .is_some_and(|&kind| matches!(m.int_k(V::Const(kind)), Some((32, 10..=12))))
+}
+
+/// 16-instruction in-block reuse of identical `cbufferLoadLegacy`, `rawBufferLoad`,
+/// and `bufferLoad` calls (`54-opex` `82d156a`, `subbonan`, GPL-3.0-or-later, W12D-9b).
+///
+/// Narrowing masks can make two reads identical after the last merge. Keys on the
+/// entire call (overload, handle, offset, element offset, mask, alignment, and row
+/// SSA value), clears on any `Effect::Writes` (stores, atomics, barriers, discards),
+/// and requires all uses of the duplicate load to be local `Op::Extract`s within the
+/// 16-instruction window of the earlier load so register live ranges never widen.
+pub(super) fn local_buffer_loads(m: &mut Module) -> bool {
+    if m.blocks.is_empty() {
+        return false;
+    }
+    let effects = m.effects();
+    let reached = m.reached();
+    let mut seen: FxHashMap<(u32, &[V]), (usize, u32)> = FxHashMap::default();
+    let mut repl: Vec<(u32, u32)> = Vec::new();
+    let mut uses: Option<Vec<u32>> = None;
+    for (b, blk) in m.blocks.iter().enumerate() {
+        if !reached[b] {
+            continue;
+        }
+        seen.clear();
+        for (pos, &id) in blk.body.iter().enumerate() {
+            if m.class(&effects, id) == Effect::Writes {
+                seen.clear();
+                continue;
+            }
+            let Op::Call(f, args) = &m.insts[id as usize].op else {
+                continue;
+            };
+            let name = &m.funcs[*f as usize].name;
+            if !name.starts_with("dx.op.cbufferLoadLegacy.")
+                && !name.starts_with("dx.op.rawBufferLoad.")
+                && !name.starts_with("dx.op.bufferLoad.")
+            {
+                continue;
+            }
+            let first = seen.entry((*f, args.as_slice())).or_insert((pos, id));
+            if pos - first.0 > 16 {
+                *first = (pos, id);
+            } else if first.1 != id {
+                let end = (first.0 + 17).min(blk.body.len());
+                let extracts = blk.body[pos + 1..end]
+                    .iter()
+                    .filter(|&&i| {
+                        matches!(m.insts[i as usize].op, Op::Extract(V::Inst(x), _) if x == id)
+                    })
+                    .count();
+                let counts = uses.get_or_insert_with(|| {
+                    let mut c = m.instruction_uses();
+                    for md in &m.mds {
+                        if let MdDef::Value(_, V::Inst(u)) = *md {
+                            c[u as usize] = c[u as usize].saturating_add(1);
+                        }
+                    }
+                    c
+                });
+                let total = counts[id as usize] as usize;
+                if total > 0 && extracts == total {
+                    repl.push((id, first.1));
+                }
+            }
+        }
+    }
+    if repl.is_empty() {
+        return false;
+    }
+    let mut values = vec![None; m.insts.len()];
+    for (id, first) in repl {
+        values[id as usize] = Some(V::Inst(first));
+    }
+    m.rewrite_values(&values);
+    true
 }
 
 #[cfg(test)]
