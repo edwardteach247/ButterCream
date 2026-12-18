@@ -474,6 +474,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 // overlaps this iteration's weight math; the value is unused when
                 // this record ends the cell's probe list.
                 uint3 pRawNext = probeBuf.Load3(raw_off(probeBase, (probeIdx + gridStride) * 12u));
+                // W11B-6a (`04-jaxe 6a57cb3`): skip non-finite probe depths (+Inf/NaN; -Inf broke above),
+                // preserving the prefetched next-layer record.
+                if ((asuint(pZ) & 0x7f800000u) == 0x7f800000u)
+                {
+                    pRaw = pRawNext;
+                    continue;
+                }
                 float2 pUV  = (float2(pWord0 & 8191u, (pWord0 >> 13u) & 8191u) + 0.5f) * cam68.zw;
                 float2 pNdc = float2(mad(pUV.x, 2.0f, -1.0f), mad(pUV.y, -2.0f, 1.0f));
                 float3 pPos = reconstruct_ray(pNdc, cam8, cam24, cam40) * pZ;
@@ -611,7 +618,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                    select(k == 1u, topWeight.y,
                    select(k == 2u, topWeight.z,
                    select(k == 3u, topWeight.w, 0.0f))));
-        bool active = select(isFallback, shWSum == 0.0f, (pw > 0.0f) & (pid != -1));
+        // W11B-6a (`04-jaxe 6a57cb3`): a failed reservoir can also have no spatial fallback.
+        bool active = (pid >= 0) & select(isFallback, shWSum == 0.0f, pw > 0.0f);
         if (active)
         {
             float3 rgb = eval_probe_sh(shBuf, shBase, pid, shB);
@@ -665,7 +673,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                        select(k == 1u, topWeight.y,
                        select(k == 2u, topWeight.z,
                        select(k == 3u, topWeight.w, 0.0f))));
-            bool active = select(isFb, transWSum == 0.0f, pw > 0.0f);
+            bool active = (pid >= 0) & select(isFb, transWSum == 0.0f, pw > 0.0f);
             if (active)
             {
                 float3 rgb = unpack_rgb9e5(asuint(transProbeBuf[min(asuint(pid), BUF_MAX_INDEX)].x));
@@ -742,10 +750,12 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         outDiffU[pix] = float4(diffFinal, 0.0f);
     }
 
-    // 11. Store GI roughness/probe-age metadata.
+    // 11. Store GI roughness/probe-age metadata (W11B-6a: skip lookup when reservoir & fallback missing).
     const uint probeMetaIdx = min(asuint(selectedProbe), BUF_MAX_INDEX);
     Buffer<float4> probeAgeBuf = ResourceDescriptorHeap[min(tab0_1472.x, NULL_VIEW_SLOT)];
-    uint  ageByte = asuint(probeAgeBuf[probeMetaIdx].y);
+    uint ageByte = 0u;
+    if (selectedProbe >= 0)
+        ageByte = asuint(probeAgeBuf[probeMetaIdx].y);
     float agePow  = asfloat(cbMain.Load(min(cbMainBase + 128u, RAW_MAX_OFFSET)));
     float ageVal  = exp2(agePow * log2(mad(-0.00392156886f, (float)ageByte, 1.0f)));
 
@@ -761,19 +771,25 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     const bool doSpec2   = ((giFlags >> 3u) & 1u) != 0u;
     const bool isEvenPix = ((pixX | pixY) & 1u) == 0u;
 
+    const bool hasSelProbe = selectedProbe >= 0;
     RWTexture2D<float4> outSpec1Tex = ResourceDescriptorHeap[min(tab1_320.z, NULL_VIEW_SLOT)];
-    if (!doSpec1)
+    if (!doSpec1 || !hasSelProbe)
     {
         outSpec1Tex[pix] = 0.0f;
     }
+    if (doSpec2 && !hasSelProbe)
+    {
+        RWTexture2D<float4> outSpec2Tex = ResourceDescriptorHeap[min(tab1_320.w, NULL_VIEW_SLOT)];
+        outSpec2Tex[pix] = 0.0f;
+    }
 
     uint3 selProbeRaw = 0u;
-    if (doSpec1 | doSpec2 | isEvenPix)
+    if (hasSelProbe && (doSpec1 || doSpec2 || isEvenPix))
     {
         selProbeRaw = probeBuf.Load3(raw_off(probeBase, asuint(selectedProbe) * 12u));
     }
 
-    if (doSpec1 | doSpec2)
+    if (hasSelProbe && (doSpec1 || doSpec2))
     {
         Texture2D<float4> probeAtlasTex = ResourceDescriptorHeap[min(tab0_2496.y, NULL_VIEW_SLOT)];
         float2 invAtlasSize = asfloat(giBuf.Load2(raw_off(giBase, 1812u)));
@@ -866,7 +882,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     }
 
     // 13. Half-resolution 6-5-5 probe depth-offset output (even pixels only).
-    if (isEvenPix)
+    if (isEvenPix && hasSelProbe)
     {
         float2 pNdc = float2(
             mad(cam68.z + cam68.z, (float)(selProbeRaw.x & 8191u) + 0.5f, -1.0f),

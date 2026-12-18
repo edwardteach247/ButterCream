@@ -279,6 +279,10 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
+/// W11B-6a (`04-jaxe 6a57cb3`, GPL-3.0-or-later): RTGI gather replacements whose
+/// `CommittedRayT()` reads require `LARP_COMMITTED_GUARD` (`intel/` variant) on AMD as well.
+const AMD_COMMITTED_GUARD_HASHES: &[u64] = &[0x3592_426e_3e91_42d8, 0xb58e_b3ca_6ee4_6427];
+
 /// W8B-6: pure predicate for `LARP_COMMITTED_GUARD` (defaults to Intel Arc on native Windows).
 fn committed_guard_for(override_val: Option<&str>, is_intel_win: bool) -> bool {
     match override_val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
@@ -288,13 +292,26 @@ fn committed_guard_for(override_val: Option<&str>, is_intel_win: bool) -> bool {
     }
 }
 
-/// W8B-6: true on native Windows Intel Arc (or `LARP_COMMITTED_GUARD=1`), zero impact on NVIDIA/AMD.
-fn committed_guard() -> bool {
+/// W8B-6 / W11B-6a: pure per-program predicate for `LARP_COMMITTED_GUARD`.
+/// Explicit `LARP_COMMITTED_GUARD=1/0` overrides every vendor; otherwise enabled on native
+/// Windows Intel Arc (all guarded replacements) and AMD for [`AMD_COMMITTED_GUARD_HASHES`].
+fn committed_guard_for_hash(
+    hash: ReplacementHash,
+    override_val: Option<&str>,
+    is_intel_win: bool,
+    is_amd: bool,
+) -> bool {
+    committed_guard_for(override_val, is_intel_win || (is_amd && AMD_COMMITTED_GUARD_HASHES.contains(&hash.0)))
+}
+
+/// W8B-6 / W11B-6a: true on native Windows Intel Arc, on AMD for [`AMD_COMMITTED_GUARD_HASHES`],
+/// or when `LARP_COMMITTED_GUARD=1`; zero impact on NVIDIA.
+fn committed_guard_for_program(hash: ReplacementHash) -> bool {
     let env = std::env::var("LARP_COMMITTED_GUARD").ok();
     if NO_HOST.load(Relaxed) {
-        return committed_guard_for(env.as_deref(), false);
+        return committed_guard_for_hash(hash, env.as_deref(), false, false);
     }
-    committed_guard_for(env.as_deref(), crate::host::is_intel_windows())
+    committed_guard_for_hash(hash, env.as_deref(), crate::host::is_intel_windows(), amd_vendor())
 }
 
 /// W9B-7 (`52-larp-on-arc`): Intel Arc architecture family used strictly to dispatch
@@ -426,6 +443,10 @@ fn nvidia_vendor() -> bool {
     !NO_HOST.load(Relaxed) && crate::vendor::vendor() == crate::vendor::NVIDIA
 }
 
+fn amd_vendor() -> bool {
+    !NO_HOST.load(Relaxed) && crate::vendor::vendor() == crate::vendor::AMD
+}
+
 fn skip_audited_w10b1(hash: &str, stage: &str) -> bool {
     if stage == "compute" && hash.eq_ignore_ascii_case(FROXEL_MARCH_16) {
         static SKIP: OnceLock<bool> = OnceLock::new();
@@ -437,6 +458,34 @@ fn skip_audited_w10b1(hash: &str, stage: &str) -> bool {
         return skip_deferred_textured_for(val.as_deref(), nvidia_vendor());
     }
     false
+}
+
+/// W11B-6b (`47-clancy-larp a2ca94b` + `18f7b72`, after `fablinoo/kelvaroq` 0.3.1-test.46,
+/// GPL-3.0-or-later): compute replacements an AMD card leaves to the translation when
+/// `LARP_AMD_REPLACE_EXCLUDE` is unset. `a1bf269d5b19f025` (`CS_SortRayTiles`, the scattering
+/// chain's wave32 radix sort) costs more on AMD than the translation, which runs in native
+/// wave64. Set `LARP_AMD_REPLACE_EXCLUDE` to a list of hashes (separated by spaces, commas,
+/// semicolons, or tabs) to override, or to `""` to keep every replacement.
+const AMD_EXCLUDED: &[&str] = &["a1bf269d5b19f025"];
+
+fn amd_excluded_for(hash: &str, stage: &str, amd: bool, asked: Option<&str>) -> bool {
+    if !amd || stage != "compute" {
+        return false;
+    }
+    match asked {
+        Some(list) => list
+            .split([' ', ',', ';', '\t'])
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .any(|h| h.eq_ignore_ascii_case(hash)),
+        None => AMD_EXCLUDED.iter().any(|h| h.eq_ignore_ascii_case(hash)),
+    }
+}
+
+fn amd_excluded(hash: &str, stage: &str) -> bool {
+    static ASKED: OnceLock<Option<String>> = OnceLock::new();
+    let asked = ASKED.get_or_init(|| std::env::var("LARP_AMD_REPLACE_EXCLUDE").ok());
+    amd_excluded_for(hash, stage, amd_vendor(), asked.as_deref())
 }
 
 // Contains work from Larp-Lite (oplite/Larp-Lite), GPL-3.0-or-later.
@@ -504,11 +553,12 @@ fn tile64_enabled() -> bool {
 }
 
 /// Selects the active variant of `file`: rejects `intel_only` files on non-Intel GPUs
-/// (`0` NVIDIA/AMD change), selects Battlemage (`battlemage/`) or Intel (`intel/`) on Intel,
-/// V3-5.1 `indirection/` when `LARP_INDIRECTION_TABLE=1`, or active opt-in W8B-4 variants
-/// (`shadow-history*`, `noise-shuffle`, `tile64`), then wide-heap (`heap-2097152/`) on
-/// 2M-slot heaps, then SM 6.10 (`6_10/`), then SM 6.9 (`6_9/`), else base (SM 6.6).
-fn select_variant(file: &File) -> Option<&File> {
+/// (`0` NVIDIA/AMD change), selects Battlemage (`battlemage/`) or guarded (`intel/`) on Intel
+/// (and AMD for [`AMD_COMMITTED_GUARD_HASHES`]), V3-5.1 `indirection/` when
+/// `LARP_INDIRECTION_TABLE=1`, or active opt-in W8B-4 variants (`shadow-history*`,
+/// `noise-shuffle`, `tile64`), then wide-heap (`heap-2097152/`) on 2M-slot heaps, then SM 6.10
+/// (`6_10/`), then SM 6.9 (`6_9/`), else base (SM 6.6).
+fn select_variant(hash: ReplacementHash, file: &File) -> Option<&File> {
     if file.intel_only && !intel_low_scratch() {
         return None;
     }
@@ -521,7 +571,7 @@ fn select_variant(file: &File) -> Option<&File> {
         } else {
             bmg
         }
-    } else if committed_guard()
+    } else if committed_guard_for_program(hash)
         && let Some(intel) = file.intel.as_deref()
     {
         if indirection_on && let Some(ind) = intel.indirection.as_deref() {
@@ -570,7 +620,7 @@ fn select_variant(file: &File) -> Option<&File> {
 fn file(hash: ReplacementHash, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let file = files().get(&(hash, stage))?;
-    select_variant(file)
+    select_variant(hash, file)
 }
 
 /// True when an active replacement DXIL exists for `(hash, stage)` and binds
@@ -583,6 +633,7 @@ pub(crate) fn binds_space0_sampler(hash: &str, stage: &str) -> bool {
         || skip_gated_mesh_foliage(hash, stage)
         || skip_shadow_classifier(hash, stage)
         || skip_audited_w10b1(hash, stage)
+        || amd_excluded(hash, stage)
     {
         return false;
     }
@@ -637,7 +688,9 @@ pub(crate) fn positions_read() -> bool {
         let read = FOLDER
             .get()
             .and_then(|f| f.as_ref().ok())
-            .is_none_or(|files| files.values().any(|f| select_variant(f).is_some_and(reads_positions)));
+            .is_none_or(|files| {
+                files.iter().any(|(&(hash, _), f)| select_variant(hash, f).is_some_and(reads_positions))
+            });
         tracing::info!(read, "shader replacements: the triangles' positions read from the layer's copies");
         read
     })
@@ -719,6 +772,7 @@ pub(crate) fn entry_identity(hash: &str, stage: &str) -> [u8; 32] {
         || skip_gated_mesh_foliage(hash, stage)
         || skip_shadow_classifier(hash, stage)
         || skip_audited_w10b1(hash, stage)
+        || amd_excluded(hash, stage)
     {
         return *blake3::hash(b"entry-replace:none").as_bytes();
     }
@@ -1912,6 +1966,7 @@ pub(crate) fn has_file(hash: &str, stage: &str) -> bool {
         || skip_gated_mesh_foliage(hash, stage)
         || skip_shadow_classifier(hash, stage)
         || skip_audited_w10b1(hash, stage)
+        || amd_excluded(hash, stage)
     {
         return false;
     }
@@ -1953,6 +2008,16 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         || skip_shadow_classifier(hash, stage)
         || skip_audited_w10b1(hash, stage)
     {
+        return None;
+    }
+    if amd_excluded(hash, stage) {
+        if ReplacementHash::parse(hash).and_then(|h| file(h, stage)).is_some() {
+            tracing::info!(
+                hash,
+                stage,
+                "shader replacement left out on this AMD card: the translation is used (LARP_AMD_REPLACE_EXCLUDE)"
+            );
+        }
         return None;
     }
     if stage == "compute"
@@ -2180,6 +2245,7 @@ pub fn ser_raygen(hash: &str, host: &HostShader) -> Option<SerRayGen> {
         || switched_off()
         || FOLDER.get().and_then(|f| f.as_ref().ok()).is_none()
         || skipped_by_filter(hash)
+        || amd_excluded(hash, "compute")
     {
         return None;
     }
@@ -2602,6 +2668,13 @@ pub fn untranslated(hash: &str, stage: &str) {
 /// A program with a spilled user-data table is refused (its parameters'
 /// dwords are not where the layout says), as is a layout parameter of another
 /// kind.
+/// W11B-6c (`47-clancy-larp f5989a2`, paired with `W11D-7b`): replaces a static sampler's
+/// `D3D12_FILTER` reduction mode bits (`0x180`: min `0x100`, max `0x180`) with the comparison
+/// reduction (`0x80`) rather than ORing `0x80` (which turned min `0x100` into max `0x180`).
+const fn comparison_filter(filter: u32) -> u32 {
+    (filter & !0x180) | 0x80
+}
+
 pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> Option<HostShader> {
     let file = file(ReplacementHash::parse(hash)?, stage)?;
     let f = file.interface.as_ref()?;
@@ -2683,7 +2756,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
     for &(words, compare) in &f.samplers {
         let mut s = StaticSampler::from_words(words);
         if compare {
-            s.filter |= 0x80;
+            s.filter = comparison_filter(s.filter);
         }
         host.samplers.push(words);
         host.static_samplers.push(s);
@@ -3637,5 +3710,62 @@ mod tests {
             "Unguarded raw heap .Interlocked* calls found outside #else of LARP_COMMITTED_GUARD:\n{}",
             offenders.join("\n")
         );
+    }
+
+    #[test]
+    fn committed_guard_for_hash_enables_amd_rtgi_gathers_only() {
+        let g0 = ReplacementHash::parse("3592426e3e9142d8").unwrap();
+        let g1 = ReplacementHash::parse("b58eb3ca6ee46427").unwrap();
+        let other = ReplacementHash::parse("002e93a6cc2aa355").unwrap();
+
+        // Default: Intel Windows gets all; AMD gets only the 2 RTGI gathers; NVIDIA gets none.
+        for h in [g0, g1, other] {
+            assert!(committed_guard_for_hash(h, None, true, false));
+            assert!(!committed_guard_for_hash(h, None, false, false));
+        }
+        assert!(committed_guard_for_hash(g0, None, false, true));
+        assert!(committed_guard_for_hash(g1, None, false, true));
+        assert!(!committed_guard_for_hash(other, None, false, true));
+
+        // Explicit LARP_COMMITTED_GUARD=0/1 overrides every vendor and hash.
+        assert!(!committed_guard_for_hash(g0, Some("0"), false, true));
+        assert!(!committed_guard_for_hash(g1, Some("off"), true, false));
+        assert!(committed_guard_for_hash(other, Some("1"), false, true));
+        assert!(committed_guard_for_hash(other, Some("true"), false, false));
+    }
+
+    #[test]
+    fn amd_excluded_for_handles_default_overrides_and_delimiters() {
+        const SORT: &str = "a1bf269d5b19f025";
+        const OTHER: &str = "191ecaed66eea3b1";
+
+        // Default unset: excludes CS_SortRayTiles on AMD compute only.
+        assert!(amd_excluded_for(SORT, "compute", true, None));
+        assert!(amd_excluded_for("A1BF269D5B19F025", "compute", true, None));
+        assert!(!amd_excluded_for(SORT, "compute", false, None));
+        assert!(!amd_excluded_for(SORT, "pixel", true, None));
+        assert!(!amd_excluded_for(OTHER, "compute", true, None));
+
+        // Set but empty or delimiter-only: keeps every replacement.
+        assert!(!amd_excluded_for(SORT, "compute", true, Some("")));
+        assert!(!amd_excluded_for(SORT, "compute", true, Some(" , ;\t ")));
+        assert!(!amd_excluded_for("", "compute", true, Some(" , ")));
+
+        // Custom list overrides default, ignores empty tokens, and is ASCII case-insensitive.
+        let list = Some(" 191ECAED66EEA3B1,, ; 3592426e3e9142d8\t");
+        assert!(amd_excluded_for(OTHER, "compute", true, list));
+        assert!(amd_excluded_for("3592426e3e9142d8", "compute", true, list));
+        assert!(!amd_excluded_for(SORT, "compute", true, list));
+        assert!(!amd_excluded_for(OTHER, "compute", false, list));
+        assert!(!amd_excluded_for(OTHER, "pixel", true, list));
+    }
+
+    #[test]
+    fn comparison_filter_replaces_reduction_bits() {
+        assert_eq!(comparison_filter(0x15), 0x95);
+        assert_eq!(comparison_filter(0x95), 0x95);
+        assert_eq!(comparison_filter(0x115), 0x95);
+        assert_eq!(comparison_filter(0x195), 0x95);
+        assert_eq!(comparison_filter(0x155), 0xd5);
     }
 }
