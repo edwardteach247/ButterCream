@@ -92,10 +92,43 @@ const _: () = {
     assert!(std::mem::size_of::<DispatchUpscale>() == 0x1B0);
 };
 
+const DEPTH: usize = 1;
+const MOTION_VECTORS: usize = 2;
 const OUTPUT: usize = 6;
 /// The inputs the dispatch cannot do without: colour, depth, motion
 /// vectors.
 const REQUIRED: [usize; 3] = [0, 1, 2];
+/// Optional mask/exposure slots omitted when aliasing fails or targeting output.
+const OPTIONAL: [usize; 3] = [3, 4, 5];
+/// `D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION`: no FSR input/output side may exceed this.
+const MAX_SIDE: u32 = 16384;
+
+fn slot(i: usize) -> ffx::Slot {
+    match i {
+        DEPTH => ffx::Slot::Depth,
+        MOTION_VECTORS => ffx::Slot::MotionVectors,
+        _ => ffx::Slot::Color,
+    }
+}
+
+fn sizes_fit(render: [u32; 2], upscale: [u32; 2]) -> bool {
+    crate::dlss::sizes_usable(render, upscale) && render.iter().chain(&upscale).all(|&side| side <= MAX_SIDE)
+}
+
+fn past_maxima(render: [u32; 2], upscale: [u32; 2], max_render: [u32; 2], max_upscale: [u32; 2]) -> bool {
+    (0..2).any(|i| render[i] > max_render[i] || upscale[i] > max_upscale[i])
+}
+
+fn destroy_refused_context(api: &ffx::Api, context: &mut ffx::Context) {
+    if !context.is_null() {
+        // SAFETY: non-null context handed back alongside an error from `api.create`, unused elsewhere.
+        let destroyed = unsafe { (api.destroy)(context, std::ptr::null()) };
+        if destroyed != ffx::OK {
+            tracing::warn!(result = destroyed, "FSR: failed to destroy context returned on create error");
+        }
+        *context = std::ptr::null_mut();
+    }
+}
 
 /// `FFX_UPSCALE_ENABLE_*` create flags the frame generation is told.
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
@@ -220,6 +253,10 @@ fn cyboman_target(variant: ffx::CybomanVariant) -> Option<(&'static ffx::Api, Op
 }
 
 fn resolve_target(choice: VersionChoice) -> Option<(&'static ffx::Api, Option<(u64, String)>)> {
+    resolve_target_with_default(choice).map(|(api, selected, _)| (api, selected))
+}
+
+fn resolve_target_with_default(choice: VersionChoice) -> Option<(&'static ffx::Api, Option<(u64, String)>, bool)> {
     let stock = ffx::api(ffx::Library::Amd)?;
     let raw_env = (choice == VersionChoice::Auto)
         .then(|| std::env::var("LARP_FSR_VERSION").ok())
@@ -228,14 +265,13 @@ fn resolve_target(choice: VersionChoice) -> Option<(&'static ffx::Api, Option<(u
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto") && !s.eq_ignore_ascii_case("default"));
+    let by_default = choice == VersionChoice::Auto && env.is_none();
     if let Some(variant) = requested_cyboman(choice, env) {
-        return Some(cyboman_target(variant).unwrap_or((stock, None)));
+        let (api, sel) = cyboman_target(variant).unwrap_or((stock, None));
+        return Some((api, sel, by_default));
     }
-    if choice == VersionChoice::Auto
-        && env.is_none()
-        && let Some(lite) = cyboman_target(ffx::CybomanVariant::LiteExact)
-    {
-        return Some(lite);
+    if by_default && let Some((api, sel)) = cyboman_target(ffx::CybomanVariant::LiteExact) {
+        return Some((api, sel, true));
     }
     let want: Option<String> = match choice {
         VersionChoice::Fsr3 => Some("3".to_owned()),
@@ -259,7 +295,7 @@ fn resolve_target(choice: VersionChoice) -> Option<(&'static ffx::Api, Option<(u
         let offered = ffx::versions_with(stock, ffx::CREATE_UPSCALE);
         match_version(&offered, &w).map(|(id, name)| (id, name.to_owned()))
     });
-    Some((stock, selected))
+    Some((stock, selected, by_default))
 }
 
 /// If a Cyboman FSR 4 variant is requested but unavailable on this run, returns the reason.
@@ -320,6 +356,7 @@ struct Runtime {
     /// One caller at a time (`crate::ffx::Api`).
     context: Mutex<ffx::Context>,
     max_render: [u32; 2],
+    max_upscale: [u32; 2],
     reset_next: AtomicBool,
 }
 
@@ -368,15 +405,8 @@ const FFX_EXPOSED_COLOUR_DIVISOR: f32 = 9.6;
 const TITLE_EXPOSURE_PRE_SCALE: f32 = FFX_EXPOSED_COLOUR_DIVISOR / TITLE_EXPOSURE_EV_OFFSET;
 
 fn effective_pre_exposure(title_pre_exposure: f32, has_exposure_texture: bool) -> f32 {
-    if !has_exposure_texture {
-        return title_pre_exposure;
-    }
-    let base = if title_pre_exposure.is_finite() && title_pre_exposure > 0.0 {
-        title_pre_exposure
-    } else {
-        1.0
-    };
-    base * TITLE_EXPOSURE_PRE_SCALE
+    let base = ffx::sanitize_pre_exposure(title_pre_exposure).0;
+    if has_exposure_texture { base * TITLE_EXPOSURE_PRE_SCALE } else { base }
 }
 
 #[cfg(test)]
@@ -384,8 +414,14 @@ mod pre_exposure_tests {
     use super::{TITLE_EXPOSURE_PRE_SCALE, effective_pre_exposure};
 
     #[test]
-    fn fsr_pre_exposure_scales_only_when_exposure_texture_is_bound() {
+    fn fsr_pre_exposure_sanitizes_and_scales_when_exposure_texture_is_bound() {
         assert_eq!(effective_pre_exposure(1.0, false), 1.0);
+        assert_eq!(effective_pre_exposure(2.5, false), 2.5);
+        assert_eq!(effective_pre_exposure(0.0, false), 1.0);
+        assert_eq!(effective_pre_exposure(-0.5, false), 1.0);
+        assert_eq!(effective_pre_exposure(f32::NAN, false), 1.0);
+        assert_eq!(effective_pre_exposure(f32::INFINITY, false), 1.0);
+        assert_eq!(effective_pre_exposure(f32::NEG_INFINITY, false), 1.0);
         assert!((effective_pre_exposure(1.0, true) - TITLE_EXPOSURE_PRE_SCALE).abs() < 1e-7);
         assert!((effective_pre_exposure(2.0, true) - 2.0 * TITLE_EXPOSURE_PRE_SCALE).abs() < 1e-7);
         assert!((effective_pre_exposure(0.0, true) - TITLE_EXPOSURE_PRE_SCALE).abs() < 1e-7);
@@ -450,47 +486,38 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         );
         (Context { runtime: None }, if result == ffx::OK { ffx::ERROR } else { result })
     };
-    let (api, selected) = match library {
-        ffx::Library::Amd => match resolve_target(asked_version()) {
+    if !sizes_fit(title.max_render, title.max_upscale) {
+        return refused(
+            &format!(
+                "maxima render {}x{} and output {}x{} have a side of 0 or past {MAX_SIDE}",
+                title.max_render[0], title.max_render[1], title.max_upscale[0], title.max_upscale[1]
+            ),
+            ffx::PARAMETER,
+        );
+    }
+    let (api, selected, by_default) = match library {
+        ffx::Library::Amd => match resolve_target_with_default(asked_version()) {
             Some(target) => target,
             None => return refused("no FidelityFX runtime", ffx::ERROR),
         },
         ffx::Library::Ditto => match ffx::api(ffx::Library::Ditto) {
-            Some(api) => (api, None),
+            Some(api) => (api, None, false),
             None => return refused("no FidelityFX runtime", ffx::ERROR),
         },
     };
     if ffx::device_removed() {
         return refused("the host device is removed", ffx::ERROR);
     }
-    let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
+    let Some(backend_base) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
-    let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
-    let mut override_desc = selected.map(|(id, vname)| {
+    if let Some((id, ref vname)) = selected {
         tracing::info!(
             choice = ?asked_version(),
             selected = %vname,
             id = format_args!("{id:#x}"),
             "FSR: selecting upscaler version"
         );
-        ffx::OverrideVersion { header: Header::new(ffx::OVERRIDE_VERSION), version_id: id }
-    });
-    if version.is_some() {
-        if let Some(ref mut ov) = override_desc {
-            version_desc.header.next = &mut ov.header;
-        }
-        backend.header.next = &mut version_desc.header;
-    } else if let Some(ref mut ov) = override_desc {
-        backend.header.next = &mut ov.header;
     }
-    let mut create = CreateUpscale {
-        header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
-        flags: title.flags,
-        max_render: title.max_render,
-        max_upscale: title.max_upscale,
-        message: Some(message as Message),
-    };
-    let mut context: ffx::Context = std::ptr::null_mut();
     // (What the context takes of the card is in no pool of the account:
     // the system's figures around its making say it.)
     let memory = |when| {
@@ -498,15 +525,58 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
             host.log_video_memory(when);
         }
     };
+    let mut last_result = ffx::OK;
+    let mut try_create = |override_id: Option<u64>| -> Result<ffx::Context, String> {
+        let mut backend = backend_base;
+        let mut override_desc = override_id.map(|id| ffx::OverrideVersion {
+            header: Header::new(ffx::OVERRIDE_VERSION),
+            version_id: id,
+        });
+        let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
+        if version.is_some() {
+            if let Some(ref mut ov) = override_desc {
+                version_desc.header.next = &mut ov.header;
+            }
+            backend.header.next = &mut version_desc.header;
+        } else if let Some(ref mut ov) = override_desc {
+            backend.header.next = &mut ov.header;
+        }
+        let mut create = CreateUpscale {
+            header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
+            flags: title.flags,
+            max_render: title.max_render,
+            max_upscale: title.max_upscale,
+            message: Some(message as Message),
+        };
+        let mut context: ffx::Context = std::ptr::null_mut();
+        // SAFETY: the runtime's call with a freshly linked chain of our stack descriptions, alive for the call.
+        let result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+        last_result = result;
+        if result == ffx::OK && !context.is_null() {
+            Ok(context)
+        } else {
+            destroy_refused_context(api, &mut context);
+            Err(format!("FidelityFX result {result}"))
+        }
+    };
     memory("right before the upscaler's FidelityFX context is made");
-    // SAFETY: the runtime's call with a chain of our descriptions, alive
-    // for the call.
-    let result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+    // Retry without the default `override_desc` (and across bounded distinct offered providers)
+    // only when the version was picked by default; explicit user choices are not second-guessed
+    // (`47-clancy-larp ab5cd57`+`da73dcf`, `02-larpcity 3e602471`).
+    let made = if library == ffx::Library::Amd && by_default {
+        let offered = ffx::versions_with(api, ffx::CREATE_UPSCALE);
+        ffx::create_context_with_fallback(name, "LARP_FSR_VERSION", library, selected.as_ref(), &offered, try_create)
+    } else {
+        try_create(selected.as_ref().map(|(id, _)| *id))
+    };
     memory("right after the upscaler's FidelityFX context is made");
-    if result != ffx::OK || context.is_null() {
-        *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = None;
-        return refused("the runtime refused it", result);
-    }
+    let mut context = match made {
+        Ok(context) => context,
+        Err(why) => {
+            *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return refused(&format!("the runtime refused it ({why})"), last_result);
+        }
+    };
     CREATED.fetch_add(1, Relaxed);
     let running = ffx::provider_with(api, &mut context);
     tracing::info!(
@@ -525,6 +595,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
                 api,
                 context: Mutex::new(context),
                 max_render: title.max_render,
+                max_upscale: title.max_upscale,
                 reset_next: AtomicBool::new(false),
             })),
         },
@@ -559,18 +630,7 @@ pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
 /// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
 /// barriers give them (`ffxGetDX12StateFromResourceState`).
 pub(crate) fn legacy_state(state: u32) -> u32 {
-    const MAP: [(u32, u32); 9] = [
-        (ffx::STATE_UNORDERED_ACCESS, 0x8),
-        (ffx::STATE_COMPUTE_READ, 0x40),
-        (1 << 3, 0x80),   // pixel read
-        (1 << 4, 0x800),  // copy source
-        (1 << 5, 0x400),  // copy destination
-        (1 << 6, 0x200),  // indirect argument
-        (1 << 8, 0x4),    // render target
-        (1 << 9, 0x10),   // depth attachment
-        (1 << 0, 0),      // common
-    ];
-    MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
+    ffx::legacy_state(state)
 }
 
 fn once_failed(what: &str, result: u32) {
@@ -692,8 +752,27 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         return ffx::ERROR;
     };
     if ffx::device_removed() {
+        runtime.reset_next.store(true, Relaxed);
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
+    }
+    if !sizes_fit(title.render, title.upscale) {
+        runtime.reset_next.store(true, Relaxed);
+        SKIPPED.fetch_add(1, Relaxed);
+        crate::dlss::refuse_sizes(runtime.library.name(), title.render, title.upscale);
+        return ffx::PARAMETER;
+    }
+    if past_maxima(title.render, title.upscale, runtime.max_render, runtime.max_upscale) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                render = format_args!("{}x{}", title.render[0], title.render[1]),
+                upscale = format_args!("{}x{}", title.upscale[0], title.upscale[1]),
+                max_render = format_args!("{}x{}", runtime.max_render[0], runtime.max_render[1]),
+                max_upscale = format_args!("{}x{}", runtime.max_upscale[0], runtime.max_upscale[1]),
+                "upscaler (FidelityFX): dispatch exceeds context maxima; passing through to runtime (said once)"
+            );
+        }
     }
     if crate::nr::on() {
         neural(&title, ctx_flags, title_list);
@@ -703,32 +782,69 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         let named = title.resources.map(|r| r.resource as This);
-        // Resolve aliased inputs BEFORE transitions so aliased textures can still
-        // receive their alias copy (`27-cnf-kittygasm` `c6773b2`).
-        let host: Vec<_> = (0..7)
-            .map(|i| match i {
-                OUTPUT => crate::dlss::output_resource(list, named[i]),
-                _ => crate::dlss::input_resource(list, named[i]),
-            })
-            .collect();
+        // Resolve aliased inputs BEFORE transitions (deduplicated by pointer) so aliased
+        // textures receive their alias copy once before any state moves (`47-clancy-larp 6e4f09c`,
+        // `02-larpcity 3e602471`).
+        let mut placed = [crate::dlss::Placed::No; 7];
+        for i in 0..7 {
+            if i == OUTPUT || named[i].is_null() {
+                continue;
+            }
+            if let Some(prev) = (0..i).find(|&j| j != OUTPUT && named[j] == named[i]) {
+                placed[i] = placed[prev];
+            } else {
+                placed[i] = crate::dlss::place_alias(list, named[i]);
+            }
+        }
+        let read: [This; 7] = std::array::from_fn(|i| {
+            if i != OUTPUT && placed[i] == crate::dlss::Placed::Stale {
+                std::ptr::null_mut() as This
+            } else if OPTIONAL.contains(&i) && !named[OUTPUT].is_null() && named[i] == named[OUTPUT] {
+                std::ptr::null_mut() as This
+            } else {
+                named[i]
+            }
+        });
+        let host: [Option<&windows::Win32::Graphics::Direct3D12::ID3D12Resource>; 7] = std::array::from_fn(|i| {
+            let r = read[i];
+            if r.is_null() {
+                return None;
+            }
+            match i {
+                OUTPUT => crate::dlss::output_resource(list, r),
+                _ => crate::dlss::input_prepared(list, r, placed[i]),
+            }
+        });
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).
+        // Placed alias views are left in `STATE_COMMON` by their copy and are never transitioned.
         let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
         let use_common_bridge = runtime.library == ffx::Library::Amd;
         let mut bridged = [false; 7];
         let mut pre_common: Vec<crate::barriers::Texture> = Vec::new();
         let mut post_common: Vec<crate::barriers::Texture> = Vec::new();
         let mut moved: Vec<(usize, u32, u32)> = Vec::new();
-        if use_common_bridge {
-            for i in 0..7 {
-                if host[i].is_none() {
-                    continue;
-                }
-                let Some((copy, _)) = crate::resource::host_side(named[i]) else { continue };
+        let mut seen_ptrs = [std::ptr::null_mut() as This; 7];
+        let mut seen_len = 0usize;
+        for i in 0..7 {
+            if host[i].is_none() || placed[i] != crate::dlss::Placed::No {
+                continue;
+            }
+            let r = read[i];
+            if crate::resource::alias_of(r).is_some() {
+                continue;
+            }
+            let Some((copy, _)) = crate::resource::host_side(r) else { continue };
+            if seen_ptrs[..seen_len].contains(&r) {
+                continue;
+            }
+            seen_ptrs[seen_len] = r;
+            seen_len += 1;
+            let needs_move = title.resources[i].state & needs(i) == 0;
+            if use_common_bridge {
                 if copy.rest().is_some() {
                     continue;
                 }
-                let needs_move = title.resources[i].state & needs(i) == 0;
                 let mut ranges = list.stated_layouts(&copy);
                 if resolve_bridge_ranges(&mut ranges, i, title.resources[i].state, needs_move) {
                     for (sub, layout) in ranges {
@@ -740,17 +856,13 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 } else if needs_move {
                     moved.push((i, legacy_state(title.resources[i].state), legacy_state(needs(i))));
                 }
+            } else if needs_move {
+                moved.push((i, legacy_state(title.resources[i].state), legacy_state(needs(i))));
             }
-        } else {
-            moved = (0..7)
-                .filter(|&i| host[i].is_some() && crate::resource::host_side(named[i]).is_some())
-                .filter(|&i| title.resources[i].state & needs(i) == 0)
-                .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
-                .collect();
         }
         crate::barriers::record_textures7(&list.list7, &pre_common);
         for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
+            crate::barriers::title_transition(list, read[i] as usize, u32::MAX, from, to);
         }
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result = None;
@@ -799,6 +911,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                                 Ok(true) => {
                                     crate::rr::eval_succeeded();
                                     crate::rr::took(true);
+                                    runtime.reset_next.store(true, Relaxed);
                                     rr_replaced_upscaler = true;
                                     result = Some(ffx::OK);
                                 }
@@ -892,10 +1005,16 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 d.header.next = std::ptr::null_mut();
                 d.command_list = list.list.as_raw();
                 for (i, resource) in d.resources.iter_mut().enumerate() {
-                    let stated = if bridged[i] {
+                    let is_bridged = bridged[i]
+                        || (!read[i].is_null() && (0..7).any(|j| bridged[j] && read[j] == read[i]));
+                    let moved_state = moved
+                        .iter()
+                        .find(|&&(m, _, _)| !read[i].is_null() && read[m] == read[i])
+                        .map(|&(m, _, _)| needs(m));
+                    let stated = if is_bridged || (i != OUTPUT && placed[i] == crate::dlss::Placed::Current) {
                         ffx::STATE_COMMON
-                    } else if moved.iter().any(|m| m.0 == i) {
-                        needs(i)
+                    } else if let Some(s) = moved_state {
+                        s
                     } else {
                         title.resources[i].state
                     };
@@ -905,7 +1024,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                         ffx::resource(clean, ffx::STATE_PIXEL_COMPUTE_READ)
                     } else {
                         match host[i] {
-                            Some(h) => ffx::resource(h, stated),
+                            Some(h) => ffx::resource_with_format(h, stated, title.resources[i].description.format, slot(i)),
                             None => ffx::Resource::NONE,
                         }
                     };
@@ -913,15 +1032,24 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 let sharpness = crate::sharpen::strength();
                 d.sharpen = u8::from(sharpness > 0.0);
                 d.sharpness = sharpness;
-                if runtime.library == ffx::Library::Amd {
-                    d.pre_exposure = effective_pre_exposure(d.pre_exposure, host[3].is_some());
-                }
-                if runtime.reset_next.swap(false, Relaxed) {
+                d.pre_exposure = if runtime.library == ffx::Library::Amd {
+                    effective_pre_exposure(d.pre_exposure, host[3].is_some())
+                } else {
+                    ffx::sanitize_pre_exposure(d.pre_exposure).0
+                };
+                crate::cardzones::own(list, "layer: FidelityFX upscaler (FSR/DittoSR)");
+                let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+                let forced_reset = runtime.reset_next.swap(false, Relaxed);
+                if forced_reset && d.reset == 0 {
+                    static SAID_RESET: AtomicU64 = AtomicU64::new(0);
+                    if SAID_RESET.fetch_add(1, Relaxed) < 3 {
+                        tracing::info!(
+                            "upscaler (FidelityFX): history restarted after a skipped or refused dispatch (said 3 times at most)"
+                        );
+                    }
                     d.reset = 1;
                 }
                 effective_reset = d.reset != 0;
-                crate::cardzones::own(list, "layer: FidelityFX upscaler (FSR/DittoSR)");
-                let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
                 let auto_reactive = if runtime.library == ffx::Library::Amd && host[4].is_none() {
                     host[0].and_then(|color| {
                         crate::fsr_reactive::generate(
@@ -942,12 +1070,18 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 }
                 // SAFETY: the runtime's context, an open host list and live
                 // host resources.
-                result = Some(unsafe { (runtime.api.dispatch)(&mut *context, &d.header) });
+                let r = unsafe { (runtime.api.dispatch)(&mut *context, &d.header) };
+                if r != ffx::OK {
+                    runtime.reset_next.store(true, Relaxed);
+                }
+                result = Some(r);
                 if let Some(mask) = auto_reactive {
                     crate::fsr_reactive::finish(list, mask);
                 }
             }
         } else {
+            runtime.reset_next.store(true, Relaxed);
+            crate::rr::shed_guides_if_pressured(crate::rr::vram_headroom());
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -959,7 +1093,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             }
         }
         for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+            crate::barriers::title_transition(list, read[i] as usize, u32::MAX, to, from);
         }
         crate::barriers::record_textures7(&list.list7, &post_common);
         let Some(result) = result else { return };
@@ -995,6 +1129,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         );
     });
     if !ran {
+        runtime.reset_next.store(true, Relaxed);
         SKIPPED.fetch_add(1, Relaxed);
     }
     code
@@ -1079,5 +1214,19 @@ mod fsr_bridge_and_version_tests {
         assert_eq!(partial[7], mip);
         let expected_srv = crate::barriers::made_in(crate::barriers::LAYOUT_SHADER_RESOURCE, false);
         assert!(partial[..7].iter().all(|entry| entry.1 == expected_srv));
+    }
+
+    #[test]
+    fn sizes_fit_and_past_maxima_guard_bounds() {
+        assert!(super::sizes_fit([1, 1], [16384, 16384]));
+        assert!(!super::sizes_fit([0, 720], [1920, 1080]));
+        assert!(!super::sizes_fit([1280, 0], [1920, 1080]));
+        assert!(!super::sizes_fit([1280, 720], [0, 1080]));
+        assert!(!super::sizes_fit([1280, 720], [1920, 0]));
+        assert!(!super::sizes_fit([16385, 720], [1920, 1080]));
+        assert!(!super::sizes_fit([1280, 720], [1920, 16385]));
+        assert!(!super::past_maxima([1280, 720], [1920, 1080], [1280, 720], [1920, 1080]));
+        assert!(super::past_maxima([1281, 720], [1920, 1080], [1280, 720], [1920, 1080]));
+        assert!(super::past_maxima([1280, 720], [1920, 1081], [1280, 720], [1920, 1080]));
     }
 }

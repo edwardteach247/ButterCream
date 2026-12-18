@@ -619,6 +619,32 @@ pub(crate) fn reset_guides(keep_frame: Option<u64>) {
     let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
 }
 
+/// Minimum local VRAM headroom required to keep cached RR guide targets alive
+/// across skipped/menu frames (`02-larpcity aeee6dc0`).
+const ROOM_TO_KEEP: u64 = 256 << 20;
+
+/// Current local VRAM headroom in bytes when known.
+pub(crate) fn vram_headroom() -> Option<u64> {
+    crate::cardmem::figures().map(|f| f.budget.saturating_sub(f.used))
+}
+
+/// True when reported VRAM headroom is below [`ROOM_TO_KEEP`].
+pub(crate) fn under_pressure(headroom: Option<u64>) -> bool {
+    headroom.is_some_and(|room| room < ROOM_TO_KEEP)
+}
+
+/// Drops cached convert / FSR-RR guide targets under VRAM pressure while leaving
+/// any in-flight command-list references intact (`02-larpcity aeee6dc0`).
+pub(crate) fn shed_guides_if_pressured(headroom: Option<u64>) -> bool {
+    if under_pressure(headroom) {
+        convert::release_targets();
+        fsr_rr::release_targets();
+        true
+    } else {
+        false
+    }
+}
+
 pub(crate) fn release_guides() {
     reset_guides(None);
     convert::release_targets();
@@ -696,6 +722,9 @@ pub(crate) fn gather(
     if !ready() {
         return None;
     }
+    // Shed cached guide targets on menu/loading frames under VRAM pressure before
+    // returning the frame's own fallback reason (`02-larpcity aeee6dc0`).
+    let pressured = shed_guides_if_pressured(vram_headroom());
     let map = match map() {
         None => return fallback("LARP_RR_GBUFFER=none disables G-buffer detection"),
         Some(Err(why)) => return fallback(&format!("LARP_RR_GBUFFER invalid: {why}")),
@@ -719,6 +748,9 @@ pub(crate) fn gather(
     let fresh = now.saturating_sub(limit)..=now;
     if !fresh.contains(&bound.frame) {
         return fallback(&format!("G-buffer {} not bound in the last {limit} frames", gbuffer::pass_key(&map.pass)));
+    }
+    if pressured {
+        return fallback("VRAM headroom below 256 MiB keep threshold");
     }
     let mut held = Vec::new();
     sources::evaluation();
