@@ -289,6 +289,11 @@ pub(crate) struct Shadow {
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
     held: crate::finals::Held,
+    /// Lock-free hint mirroring `!self.pending.is_empty()` (`W11C-7h`, `02-larpcity 97b769c1`
+    /// adapted from `sher1y/Jagermeister`, GPL-3.0-or-later): stored `true` (`Release`) inside
+    /// `publish_pending_write` under `pending`'s lock and cleared `false` (`Release`) only when
+    /// `pending` is empty under `pending`'s lock. Placed after `held` to preserve CL0..CL6 offsets.
+    has_pending: std::sync::atomic::AtomicBool,
 }
 
 /// The host heap a copy's buffer is placed over (at `origin`), and the buffers
@@ -733,49 +738,347 @@ pub(crate) fn relay_fetched(number: u64) {
 /// ranges of every flight in the air was searched from the start each
 /// time.
 ///
-/// `closed` holds the ranges declared only by [`Shadow::closing`]: closed
-/// to refreshes and with no snapshot (nothing of them is put back).
-#[derive(Default)]
-struct Pending {
-    list: Vec<(usize, usize)>,
-    set: crate::host::FastSet<(usize, usize)>,
-    closed: crate::host::FastSet<(usize, usize)>,
+/// Reference-counted disjoint interval map (`W11C-7h`, `02-larpcity 97b769c1`
+/// adapted from `sher1y/Jagermeister`, GPL-3.0-or-later).
+///
+/// Invariants:
+/// - Every entry `s -> (e, c)` satisfies `s < e` and `c >= 1`.
+/// - Segments are disjoint (`e1 <= s2`) and adjacent equal-count segments are coalesced.
+#[derive(Default, Debug, Clone)]
+struct IntervalSet {
+    spans: BTreeMap<usize, (usize, u32)>,
+    gap_scratch: Vec<(usize, usize)>,
+    remove_scratch: Vec<usize>,
 }
 
-impl Pending {
-    fn contains(&self, range: &(usize, usize)) -> bool {
-        self.set.contains(range)
+impl IntervalSet {
+    #[cfg(any(test, debug_assertions))]
+    fn is_empty(&self) -> bool {
+        self.spans.is_empty()
     }
 
-    fn push(&mut self, range: (usize, usize)) {
-        if self.set.insert(range) {
-            self.list.push(range);
+    fn push_part(out: &mut Vec<(usize, usize)>, from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
+        if let Some(last) = out.last_mut()
+            && last.1 == from
+        {
+            last.1 = to;
+        } else {
+            out.push((from, to));
         }
     }
 
-    fn retain(&mut self, mut keep: impl FnMut(&(usize, usize)) -> bool) {
-        let (set, closed) = (&mut self.set, &mut self.closed);
-        self.list.retain(|r| {
-            let kept = keep(r);
-            if !kept {
-                set.remove(r);
-                closed.remove(r);
+    fn split_at(&mut self, x: usize) {
+        let tail = self.spans.range_mut(..x).next_back().and_then(|(_, (e, c))| {
+            if *e > x {
+                let old_e = *e;
+                *e = x;
+                Some((old_e, *c))
+            } else {
+                None
             }
-            kept
         });
+        if let Some((old_e, c)) = tail {
+            self.spans.insert(x, (old_e, c));
+        }
     }
 
-    /// Whether `range` is declared only as closed ([`Shadow::closing`]).
-    fn closed(&self, range: &(usize, usize)) -> bool {
-        !self.closed.is_empty() && self.closed.contains(range)
+    fn coalesce_at(&mut self, x: usize) {
+        let Some(&(e2, c2)) = self.spans.get(&x) else {
+            return;
+        };
+        let merged = self.spans.range_mut(..x).next_back().is_some_and(|(_, (e1, c1))| {
+            if *e1 == x && *c1 == c2 {
+                *e1 = e2;
+                true
+            } else {
+                false
+            }
+        });
+        if merged {
+            self.spans.remove(&x);
+        }
+    }
+
+    fn insert_inner(
+        &mut self,
+        from: usize,
+        to: usize,
+        carve: Option<(usize, usize, usize, &mut Vec<(usize, usize)>)>,
+    ) {
+        if from >= to {
+            return;
+        }
+        self.split_at(from);
+        self.split_at(to);
+        let mut cursor = from;
+        let mut first_gap: Option<(usize, usize)> = None;
+        let Self { spans, gap_scratch, .. } = self;
+        gap_scratch.clear();
+        for (&s, &mut (e, ref mut c)) in spans.range_mut(from..to) {
+            if s > cursor {
+                if first_gap.is_none() {
+                    first_gap = Some((cursor, s));
+                } else {
+                    gap_scratch.push((cursor, s));
+                }
+            }
+            *c = c.saturating_add(1);
+            cursor = e;
+        }
+        if cursor < to {
+            if first_gap.is_none() {
+                first_gap = Some((cursor, to));
+            } else {
+                gap_scratch.push((cursor, to));
+            }
+        }
+        if let Some((clamp_from, clamp_to, base, out)) = carve
+            && clamp_from < clamp_to
+        {
+            debug_assert!(from <= clamp_from && clamp_to <= to);
+            for (ga, gb) in first_gap.into_iter().chain(gap_scratch.iter().copied()) {
+                let ca = ga.max(clamp_from);
+                let cb = gb.min(clamp_to);
+                if ca < cb {
+                    Self::push_part(out, ca - base, cb - base);
+                }
+            }
+        }
+        for (ga, gb) in first_gap.into_iter().chain(gap_scratch.drain(..)) {
+            spans.insert(ga, (gb, 1));
+        }
+        self.coalesce_at(from);
+        self.coalesce_at(to);
+    }
+
+    fn insert(&mut self, from: usize, to: usize) {
+        self.insert_inner(from, to, None);
+    }
+
+    fn insert_carving(
+        &mut self,
+        from: usize,
+        to: usize,
+        clamp_from: usize,
+        clamp_to: usize,
+        base: usize,
+        out: &mut Vec<(usize, usize)>,
+    ) {
+        self.insert_inner(from, to, Some((clamp_from, clamp_to, base, out)));
+    }
+
+    fn remove(&mut self, from: usize, to: usize) {
+        if from >= to || self.spans.is_empty() {
+            return;
+        }
+        self.split_at(from);
+        self.split_at(to);
+        let mut first_remove: Option<usize> = None;
+        let Self { spans, remove_scratch, .. } = self;
+        remove_scratch.clear();
+        for (&s, &mut (_e, ref mut c)) in spans.range_mut(from..to) {
+            if *c <= 1 {
+                if first_remove.is_none() {
+                    first_remove = Some(s);
+                } else {
+                    remove_scratch.push(s);
+                }
+            } else {
+                *c -= 1;
+            }
+        }
+        for s in first_remove.into_iter().chain(remove_scratch.drain(..)) {
+            spans.remove(&s);
+        }
+        self.coalesce_at(from);
+        self.coalesce_at(to);
+    }
+
+    fn overlaps_clamped(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        if from >= to || self.spans.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Some((&_s, &(e, _c))) = self.spans.range(..from).next_back()
+            && e > from
+        {
+            Self::push_part(&mut out, from, e.min(to));
+            if e >= to {
+                return out;
+            }
+        }
+        for (&s, &(e, _c)) in self.spans.range(from..to) {
+            Self::push_part(&mut out, s, e.min(to));
+            if e >= to {
+                break;
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    fn assert_invariants(&self) {
+        let mut prev: Option<(usize, usize, u32)> = None;
+        for (&s, &(e, c)) in &self.spans {
+            assert!(s < e, "empty/inverted segment [{s}, {e})");
+            assert!(c >= 1, "zero-count segment [{s}, {e})");
+            if let Some((ps, pe, pc)) = prev {
+                assert!(pe <= s, "overlapping segments [{ps}, {pe}) and [{s}, {e})");
+                if pe == s {
+                    assert_ne!(pc, c, "uncoalesced adjacent equal-count segments");
+                }
+            }
+            prev = Some((s, e, c));
+        }
     }
 }
 
-impl std::ops::Deref for Pending {
-    type Target = [(usize, usize)];
-    fn deref(&self) -> &[(usize, usize)] {
-        &self.list
+/// Inner state of [`Pending`], allocated lazily on the first shader write or
+/// close declaration so read-only and GPU-owned shadows avoid carrying two
+/// `BTreeMap`s + two `FastSet`s + four scratch `Vec`s inline (preserving
+/// `size_of::<Shadow>() <= 1024` in `shadow_cache_line_layout`). Once
+/// allocated, the `Box` and its capacities stay retained across clears.
+#[derive(Default)]
+struct PendingInner {
+    set: crate::host::FastSet<(usize, usize)>,
+    closed: crate::host::FastSet<(usize, usize)>,
+    covered: IntervalSet,
+    open_covered: IntervalSet,
+}
+
+/// Exact declared ranges live in `set` (closed-only in `closed`) for `Flights`,
+/// while `covered` and `open_covered` back `O(log N + k)` overlap queries and
+/// `O((k + 1) log N)` snapshot carving and flight releases on `BTreeMap`.
+#[derive(Default)]
+struct Pending {
+    inner: Option<Box<PendingInner>>,
+}
+
+impl Pending {
+    #[inline]
+    fn inner_mut(&mut self) -> &mut PendingInner {
+        self.inner.get_or_insert_with(Box::default)
     }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn len(&self) -> usize {
+        self.inner.as_ref().map_or(0, |i| i.set.len())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.inner.as_ref().is_none_or(|i| i.set.is_empty())
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn contains(&self, range: &(usize, usize)) -> bool {
+        self.inner.as_ref().is_some_and(|i| i.set.contains(range))
+    }
+
+    fn insert_closed(&mut self, range: (usize, usize)) -> bool {
+        let i = self.inner_mut();
+        if !i.set.insert(range) {
+            return false;
+        }
+        i.closed.insert(range);
+        i.covered.insert(range.0, range.1);
+        true
+    }
+
+    fn insert_open(&mut self, range: (usize, usize)) -> bool {
+        let i = self.inner_mut();
+        let inserted = i.set.insert(range);
+        let reopened = !inserted && i.closed.remove(&range);
+        if inserted {
+            i.covered.insert(range.0, range.1);
+        }
+        if inserted || reopened {
+            i.open_covered.insert(range.0, range.1);
+        }
+        inserted || reopened
+    }
+
+    fn insert_open_carving(
+        &mut self,
+        range: (usize, usize),
+        clamp_from: usize,
+        clamp_to: usize,
+        base: usize,
+        out: &mut Vec<(usize, usize)>,
+    ) -> bool {
+        let i = self.inner_mut();
+        if i.set.contains(&range) {
+            if i.closed.is_empty() || !i.closed.remove(&range) {
+                return false;
+            }
+        } else {
+            i.set.insert(range);
+            i.covered.insert(range.0, range.1);
+        }
+        i.open_covered
+            .insert_carving(range.0, range.1, clamp_from, clamp_to, base, out);
+        true
+    }
+
+    fn overlaps_clamped(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        self.inner
+            .as_ref()
+            .map_or_else(Vec::new, |i| i.covered.overlaps_clamped(from, to))
+    }
+
+    fn overlaps_open_clamped(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        self.inner
+            .as_ref()
+            .map_or_else(Vec::new, |i| i.open_covered.overlaps_clamped(from, to))
+    }
+
+    fn remove_many(&mut self, ranges: &[(usize, usize)]) {
+        let Some(i) = self.inner.as_deref_mut() else {
+            return;
+        };
+        for &r in ranges {
+            if i.set.remove(&r) {
+                i.covered.remove(r.0, r.1);
+                if !i.closed.remove(&r) {
+                    i.open_covered.remove(r.0, r.1);
+                }
+            }
+        }
+        if i.set.is_empty() {
+            debug_assert!(i.closed.is_empty());
+            debug_assert!(i.covered.is_empty());
+            debug_assert!(i.open_covered.is_empty());
+        }
+    }
+
+    #[cfg(test)]
+    fn assert_invariants(&self) {
+        if let Some(i) = self.inner.as_deref() {
+            i.covered.assert_invariants();
+            i.open_covered.assert_invariants();
+        }
+    }
+}
+
+#[inline]
+fn publish_pending_write<R>(
+    flag: &std::sync::atomic::AtomicBool,
+    pending: &mut Pending,
+    mutate: impl FnOnce(&mut Pending) -> R,
+) -> R {
+    flag.store(true, Ordering::Release);
+    mutate(pending)
+}
+
+#[inline]
+fn clear_pending_if_empty(flag: &std::sync::atomic::AtomicBool, pending: &Pending) -> bool {
+    if !pending.is_empty() {
+        return false;
+    }
+    flag.store(false, Ordering::Release);
+    true
 }
 
 #[derive(Default)]
@@ -3142,6 +3445,7 @@ impl Shadow {
             flights: Mutex::default(),
             before: Mutex::default(),
             held: Default::default(),
+            has_pending: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -3265,17 +3569,16 @@ impl Shadow {
                         crate::copyheaps::buffer(size, |heap, offset| h.owned_title_buffer(size, Some((heap, offset))))
                     {
                         (buf, None)
-                    } else if let Some((buf, placed)) = (if window {
-                        crate::ownedslab::place_window(size)
+                    } else if let Some((buf, placed)) = if window {
+                        crate::ownedslab::place_window(size).and_then(|(heap, offset, placed)| {
+                            let buf = h
+                                .owned_title_buffer(size, Some((&heap, offset)))
+                                .filter(|b| crate::poolheap::hold(b, &heap))?;
+                            Some((buf, placed))
+                        })
                     } else {
-                        crate::ownedslab::place(size)
-                    })
-                    .and_then(|(heap, offset, placed)| {
-                        let buf = h
-                            .owned_title_buffer(size, Some((&heap, offset)))
-                            .filter(|b| crate::poolheap::hold(b, &heap))?;
-                        Some((buf, placed))
-                    }) {
+                        crate::ownedslab::owned_buffer(size)
+                    } {
                         (buf, Some(placed))
                     } else {
                         (h.owned_title_buffer(size, None)?, None)
@@ -3649,14 +3952,12 @@ impl Shadow {
         if self.owned {
             return;
         }
-        let range = (address, address + len);
+        let range = (address, address.saturating_add(len));
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        self.flights.lock().unwrap_or_else(|e| e.into_inner()).declare(range, PREPARED.load(Ordering::Relaxed));
-        if pending.contains(&range) {
-            return;
-        }
-        pending.push(range);
-        pending.closed.insert(range);
+        publish_pending_write(&self.has_pending, &mut pending, |pending| {
+            self.flights.lock().unwrap_or_else(|e| e.into_inner()).declare(range, PREPARED.load(Ordering::Relaxed));
+            pending.insert_closed(range);
+        });
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
@@ -3668,70 +3969,65 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
-        if self.owned {
+        self.writing_many(&[(address, len)]);
+    }
+
+    /// Batched variant of [`Shadow::writing`]: declares all `(address, len)`
+    /// ranges for this copy in one `pending` / `flights` lock acquisition and
+    /// one `SNAPS.extend` (`W11C-7h`, `02-larpcity 97b769c1`).
+    pub(crate) fn writing_many(&self, ranges: &[(usize, usize)]) {
+        if ranges.is_empty() || self.owned {
             return;
         }
         if self.mapped {
-            MAPPED[3].fetch_add(1, Ordering::Relaxed);
+            MAPPED[3].fetch_add(ranges.len() as u64, Ordering::Relaxed);
         }
-        let range = (address, address + len);
+        let prepared = PREPARED.load(Ordering::Relaxed);
         let mut pending = locked(&self.pending, 2);
         #[cfg(feature = "diagnostics")]
         {
-            SNAP_STATS[0].fetch_add(1, Ordering::Relaxed);
+            SNAP_STATS[0].fetch_add(ranges.len() as u64, Ordering::Relaxed);
             SNAP_STATS[1].fetch_add(pending.len() as u64, Ordering::Relaxed);
         }
         // Counted for this submission (once), whether or not an earlier one
         // still holds the range (the copy-back runs on its own thread).
-        {
-            let mut flights = locked(&self.flights, 3);
-            #[cfg(feature = "diagnostics")]
-            SNAP_STATS[11].fetch_add(flights.0.len() as u64, Ordering::Relaxed);
-            flights.declare(range, PREPARED.load(Ordering::Relaxed));
-        }
-        // Dispatches declare the same ranges thousands of times. A range
-        // declared closed only (`closing`) has no snapshot yet: it gets one
-        // now, as a range shaders write.
-        if pending.contains(&range) {
-            if !pending.closed(&range) || self.card.is_some() {
-                return;
-            }
-            pending.closed.remove(&range);
-        }
+        let mut flights = locked(&self.flights, 3);
+        #[cfg(feature = "diagnostics")]
+        SNAP_STATS[11].fetch_add(flights.0.len() as u64, Ordering::Relaxed);
         // In the card's memory: no snapshot. What shaders wrote is found on
         // the card (`Host::card_before` reads the declared ranges from the
         // lists).
         if self.card.is_some() {
-            pending.push(range);
+            publish_pending_write(&self.has_pending, &mut pending, |pending| {
+                for &(address, len) in ranges {
+                    let range = (address, address.saturating_add(len));
+                    flights.declare(range, prepared);
+                    pending.insert_open(range);
+                }
+            });
+            drop(flights);
             return;
         }
-        // The parts no declared range holds yet: their bytes are taken now,
-        // just after the range's refresh (a part declared earlier has not
-        // been refreshed since, and keeps the bytes taken then).
-        let mut parts = vec![self.inside(address, len)];
-        for &(a, e) in pending.iter() {
-            // (Most declared ranges lie elsewhere in the copy. A closed
-            // range has no bytes in the snapshot.)
-            if e <= address || a >= address + len || (a, e) == range || pending.closed(&(a, e)) {
-                continue;
+        let start = self.start as usize;
+        let mut parts = Vec::new();
+        publish_pending_write(&self.has_pending, &mut pending, |pending| {
+            for &(address, len) in ranges {
+                let range = (address, address.saturating_add(len));
+                flights.declare(range, prepared);
+                let (off_from, off_to) = self.inside(address, len);
+                pending.insert_open_carving(
+                    range,
+                    start.saturating_add(off_from),
+                    start.saturating_add(off_to),
+                    start,
+                    &mut parts,
+                );
             }
-            let (a, e) = self.inside(a, e - a);
-            let mut rest = Vec::with_capacity(parts.len() + 1);
-            for (from, to) in parts {
-                if e <= from || a >= to {
-                    rest.push((from, to));
-                    continue;
-                }
-                if from < a {
-                    rest.push((from, a));
-                }
-                if e < to {
-                    rest.push((e, to));
-                }
-            }
-            parts = rest;
+        });
+        drop(flights);
+        if parts.is_empty() {
+            return;
         }
-        pending.push(range);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         if self.mapped {
@@ -3930,14 +4226,9 @@ impl Shadow {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
         if !free.is_empty() {
-            if free.len() <= 8 {
-                pending.retain(|r| !free.contains(r));
-            } else {
-                let free: crate::host::FastSet<(usize, usize)> = free.into_iter().collect();
-                pending.retain(|r| !free.contains(r));
-            }
+            pending.remove_many(&free);
         }
-        if !pending.is_empty() || self.card.is_some() {
+        if !clear_pending_if_empty(&self.has_pending, &pending) || self.card.is_some() {
             return;
         }
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -3969,7 +4260,7 @@ impl Shadow {
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
-        !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        self.has_pending.load(Ordering::Acquire)
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
@@ -3986,18 +4277,15 @@ impl Shadow {
     /// the page than the declared ones).
     pub(crate) fn stale_why(&self, address: usize, len: usize) -> Option<usize> {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let (from, to) = (address.max(start), (address + len).min(end));
-        if from >= to {
+        let (from, to) = (address.max(start), address.saturating_add(len).min(end));
+        if from >= to || !self.has_pending.load(Ordering::Acquire) {
             return None;
         }
-        let busy: Vec<(usize, usize)> = self
+        let busy = self
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|&&(a, e)| a < to && e > from)
-            .map(|&(a, e)| (a.max(from), e.min(to)))
-            .collect();
+            .overlaps_clamped(from, to);
         if busy.is_empty() {
             return None;
         }
@@ -4033,22 +4321,19 @@ impl Shadow {
     /// ran out. Pages done before that stay done.
     pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let (from, to) = (address.max(start), (address + len).min(end));
+        let (from, to) = (address.max(start), address.saturating_add(len).min(end));
         // Memory the GPU owns: the title's bytes are never put in.
-        if from >= to || self.owned {
+        if from >= to || self.owned || !self.has_pending.load(Ordering::Acquire) {
             return false;
         }
         // Not the closed ranges ([`Shadow::closing`]): a card copy of a
         // flight writes them over whatever is put in now, and the step
         // that reads them is itself done on the card behind it.
-        let busy: Vec<(usize, usize)> = {
-            let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            pending
-                .iter()
-                .filter(|&&(a, e)| a < to && e > from && !pending.closed(&(a, e)))
-                .map(|&(a, e)| (a.max(from), e.min(to)))
-                .collect()
-        };
+        let busy = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .overlaps_open_clamped(from, to);
         if busy.is_empty() {
             return false;
         }
@@ -4160,18 +4445,18 @@ impl Shadow {
             return 0;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let (from, to) = (address.max(start), (address + len).min(end));
+        let (from, to) = (address.max(start), address.saturating_add(len).min(end));
         if from >= to {
             return 0;
         }
-        let mut busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .copied()
-            .filter(|&(a, e)| a < to && e > from)
-            .collect();
+        let busy = if self.has_pending.load(Ordering::Acquire) {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .overlaps_clamped(from, to)
+        } else {
+            Vec::new()
+        };
         // Diagnostics: the bytes left alone under shader writes
         // (`crate::askwhy`).
         #[cfg(feature = "diagnostics")]
@@ -4195,8 +4480,8 @@ impl Shadow {
         if !busy.is_empty() {
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
-            // gaps whole cost ~1 s per frame).
-            busy.sort_unstable();
+            // gaps whole cost ~1 s per frame). `busy` is already sorted and
+            // disjoint from `Pending::overlaps_clamped`.
             let mut gaps = Vec::new();
             let mut at = from;
             for (a, e) in busy {
@@ -4692,13 +4977,13 @@ impl Shadow {
     /// writing, cut to title memory `[from, to)`: what a refresh leaves
     /// alone, as [`Shadow::update`] does.
     fn busy(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return Vec::new();
+        }
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|&&(a, e)| a < to && e > from)
-            .map(|&(a, e)| (a.max(from), e.min(to)))
-            .collect()
+            .overlaps_clamped(from, to)
     }
 
     /// Whether shaders read and write this copy in the card's own memory
@@ -11131,17 +11416,21 @@ pub(crate) fn place_move(copy: &Arc<Shadow>) -> bool {
 /// For device-removed reports: the copy of title memory whose host range
 /// starts closest below host GPU address `va`, and where `va` is in it.
 pub(crate) fn near(va: u64) -> String {
-    let mut all: Vec<(u64, u64, u64)> = buffers()
+    // Non-blocking snapshot during device-removal reporting (`01-vodka 658fe2e`):
+    // a thread holding `BUFFERS` or `LOOSE` may be unwinding or waiting on `fail()`.
+    let Ok(buffers) = BUFFERS.try_read() else {
+        return "; title memory copies unavailable (buffers)".into();
+    };
+    let mut all: Vec<(u64, u64, u64)> = buffers
         .values()
         .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len)))
         .collect();
-    all.extend(
-        LOOSE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .map(|s| (s.gpu, s.start, s.len)),
-    );
+    drop(buffers);
+    let Ok(loose) = LOOSE.try_lock() else {
+        return "; title memory copies unavailable (loose)".into();
+    };
+    all.extend(loose.values().map(|s| (s.gpu, s.start, s.len)));
+    drop(loose);
     let below = all.iter().filter(|c| c.0 <= va).max();
     let above = all.iter().filter(|c| c.0 > va).min();
     let mut text = match below {
@@ -11163,6 +11452,15 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fault_lookup_skips_busy_shadow_tables() {
+        let busy = BUFFERS.write().unwrap();
+        assert!(near(1).contains("unavailable (buffers)"));
+        drop(busy);
+        let _busy = LOOSE.lock().unwrap();
+        assert!(near(1).contains("unavailable (loose)"));
+    }
 
     /// The memory line's count of windows: each copy once, and apart those
     /// the sweep cannot let go, by what keeps them.
@@ -11964,6 +12262,58 @@ mod cold_skip_and_dirty4k_tests {
             assert!(mutex_off > place_off && mutex_off / 64 > place_cl);
         }
         assert_eq!(offset_of!(Shadow, copied) % 64, 0);
+    }
+
+    #[test]
+    fn pending_interval_set_carves_reopens_and_maintains_has_pending_flag() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut p = super::Pending::default();
+        let flag = AtomicBool::new(false);
+        assert!(super::clear_pending_if_empty(&flag, &p));
+        assert!(!flag.load(Ordering::Acquire));
+
+        // Closed range blocks `overlaps_clamped` but NOT `overlaps_open_clamped`.
+        assert!(super::publish_pending_write(&flag, &mut p, |p| p.insert_closed((100, 140))));
+        assert!(flag.load(Ordering::Acquire));
+        assert_eq!(p.len(), 1);
+        assert!(p.contains(&(100, 140)));
+        assert_eq!(p.overlaps_clamped(90, 150), [(100, 140)]);
+        assert!(p.overlaps_open_clamped(90, 150).is_empty());
+
+        // Overlapping open carve still takes [120, 160) shifted by base=100.
+        let mut parts = Vec::new();
+        assert!(super::publish_pending_write(&flag, &mut p, |p| {
+            p.insert_open_carving((120, 160), 120, 160, 100, &mut parts)
+        }));
+        assert_eq!(parts, [(20, 60)]);
+        assert_eq!(p.overlaps_clamped(90, 170), [(100, 160)]);
+        assert_eq!(p.overlaps_open_clamped(90, 170), [(120, 160)]);
+        p.assert_invariants();
+
+        // Reopening (100, 140) carves only the still-uncovered [100, 120) -> [0, 20).
+        parts.clear();
+        assert!(super::publish_pending_write(&flag, &mut p, |p| {
+            p.insert_open_carving((100, 140), 100, 140, 100, &mut parts)
+        }));
+        assert_eq!(parts, [(0, 20)]);
+        assert!(!p.insert_open_carving((100, 140), 100, 140, 100, &mut parts));
+        assert_eq!(p.overlaps_open_clamped(0, 300), [(100, 160)]);
+
+        // Removing one overlapping range preserves the other's coverage and keeps `flag` set.
+        p.remove_many(&[(100, 140), (999, 1000)]);
+        assert!(!super::clear_pending_if_empty(&flag, &p));
+        assert!(flag.load(Ordering::Acquire));
+        assert_eq!(p.overlaps_clamped(0, 300), [(120, 160)]);
+        assert_eq!(p.overlaps_open_clamped(0, 300), [(120, 160)]);
+        p.assert_invariants();
+
+        // Removing the last range empties both interval sets and clears `flag`.
+        p.remove_many(&[(120, 160)]);
+        assert!(super::clear_pending_if_empty(&flag, &p));
+        assert!(!flag.load(Ordering::Acquire));
+        assert!(p.is_empty());
+        assert!(p.overlaps_clamped(0, 300).is_empty());
+        assert!(p.overlaps_open_clamped(0, 300).is_empty());
     }
 
     #[test]

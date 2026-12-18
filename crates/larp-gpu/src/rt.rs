@@ -405,7 +405,7 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let sparse = if pix_capture_mode() {
         None
     } else {
-        Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions)
+        Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_COMMON, Class::Positions)
     };
     let pool = match &sparse {
         Some(s) => {
@@ -1002,6 +1002,7 @@ fn buffer_in(
     what: &'static str,
 ) -> Option<ID3D12Resource> {
     let host = host()?;
+    let state = crate::heaps::placed_buffer_initial_state(kind, state);
     let width = size.max(256).next_multiple_of(256);
     let (use_enhanced_rtas, rtas_flags) = rtas_buffer_flags(state, enhanced_barriers());
     if use_enhanced_rtas {
@@ -1196,6 +1197,45 @@ const C_UPDATE_UNSIZED: usize = 55;
 /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
 /// from [`C_PREBUILD_ZERO`].
 const C_REFUSED: usize = 56;
+/// Structure copies refused because source and destination overlap and could not
+/// be staged (or had zero/overflowing bounds), or because compaction size grew
+/// after the initial unlocked read (`47-clancy-larp e71ee54`/`fc2425f`,
+/// `12-funk-larp 828a816`).
+static C_COPY_OVERLAP: AtomicU64 = AtomicU64::new(0);
+static C_COMPACT_CHANGED: AtomicU64 = AtomicU64::new(0);
+static C_COPY_OVERLAPPED_STAGED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether overlapping `CopyRaytracingAccelerationStructure` calls are staged
+/// through a temporary `Lease` + barrier + `CLONE` (`LARP_RT_COPY_DISJOINT`,
+/// default ON; `0`/`off`/`false`/`no` disables).
+fn copy_disjoint() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_RT_COPY_DISJOINT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Whether `[source, source + source_len)` and `[dest, dest + dest_len)` are
+/// non-empty, non-overflowing, and share no byte (`47-clancy-larp e71ee54`).
+#[inline]
+fn disjoint_copy(source: u64, source_len: u64, dest: u64, dest_len: u64) -> bool {
+    let (Some(source_end), Some(dest_end)) = (source.checked_add(source_len), dest.checked_add(dest_len)) else {
+        return false;
+    };
+    source_len != 0 && dest_len != 0 && (source_end <= dest || dest_end <= source)
+}
+
+/// Returns whether a compaction copy planned for `compact` must be refused
+/// given the source's rechecked `(compactable, current_size)` under `MAP`
+/// (`47-clancy-larp fc2425f`): refuses `!compactable`, missing/pending size,
+/// and growth (`Some(n) > compact`), while permitting benign shrinkage (`<=`).
+#[inline]
+fn compaction_recheck_refuse(compact: Option<u64>, compactable: bool, current: Option<u64>) -> bool {
+    compact.is_some() && (!compactable || current.is_none_or(|n| Some(n) > compact))
+}
+
 /// Structure buffers made before streamed memory's range was reserved that meet it
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
@@ -1372,6 +1412,10 @@ struct Structure {
     refit_lease: bool,
     /// `W8C-1` (DXR 1.2 Hardware OMM): linked OMM array GPU VAs per geometry (0 = unlinked).
     omm_arrays: Vec<u64>,
+    /// OMM array buffers this bottom level's build named (`W11A-9`, `56-mothercore c7473d5`):
+    /// kept on the structure and propagated into [`LiveEntry`] / [`Holds`] so top levels built
+    /// over it keep the arrays alive after the bottom level is replaced or ended.
+    omms: Option<Arc<Omms>>,
 }
 
 #[inline]
@@ -2018,9 +2062,9 @@ fn map_read() -> std::sync::RwLockReadGuard<'static, Option<StructureMap>> {
 static BOTTOMS: AtomicU64 = AtomicU64::new(1);
 
 /// What the instance pass reads of a bottom level, with the chunks of its span (what a top
-/// level built over it holds of its memory); `None` for a top level.
+/// level built over it holds of its memory) and its OMM array set identity; `None` for a top level.
 #[allow(clippy::type_complexity)]
-fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)> {
+fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>, usize)> {
     use windows::core::Interface;
     (!s.top).then(|| {
         (
@@ -2028,6 +2072,7 @@ fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)>
             s.resource.as_raw() as usize,
             s.range.as_ref().map_or(0, |r| r.as_ptr() as usize),
             s.span.as_ref().map(|p| p.chunks()),
+            s.omms.as_ref().map_or(0, |o| Arc::as_ptr(o) as usize),
         )
     })
 }
@@ -2223,6 +2268,43 @@ fn top_cache_remove(at: u64) {
     }
 }
 
+/// Returns `old` cloned unless `new` points to the same `Arc` allocation.
+fn unless_same<T>(old: &Option<Arc<T>>, new: &Option<Arc<T>>) -> Option<Arc<T>> {
+    match (old, new) {
+        (Some(o), Some(n)) if Arc::ptr_eq(o, n) => None,
+        (Some(o), _) => Some(o.clone()),
+        _ => None,
+    }
+}
+
+/// Contents of a replaced structure kept on the recording `HostList` until the list's GPU work
+/// completes (`W11A-9`, `56-mothercore c7473d5`): prevents record-time release from racing the
+/// in-flight command list (and works for both inline graphics and `buildq` async-compute lists).
+struct ReplacedKeep {
+    #[allow(dead_code)]
+    holds: Option<Arc<Holds>>,
+    #[allow(dead_code)]
+    span: Option<Arc<Span>>,
+    #[allow(dead_code)]
+    omms: Option<Arc<Omms>>,
+}
+
+fn replaced_keep(
+    old: &Structure,
+    new_top: bool,
+    new_holds: &Option<Arc<Holds>>,
+    new_span: &Option<Arc<Span>>,
+    new_omms: &Option<Arc<Omms>>,
+) -> Option<ReplacedKeep> {
+    let (holds, span) = if old.top && new_top {
+        (unless_same(&old.holds, new_holds), unless_same(&old.span, new_span))
+    } else {
+        (None, None)
+    };
+    let omms = if !old.top { unless_same(&old.omms, new_omms) } else { None };
+    (holds.is_some() || span.is_some() || omms.is_some()).then_some(ReplacedKeep { holds, span, omms })
+}
+
 /// Maps `s` at `at`, returning any replaced structure so callers can drop it
 /// OUTSIDE `MAP.write()` (avoiding nested `POOL`/`SPARSE`/`SLABS`/`DECODE_SLABS` locks).
 #[must_use]
@@ -2331,6 +2413,7 @@ fn build_live_chunk<'a>(iter: impl Iterator<Item = (u64, &'a Structure)>) -> Opt
             lease: s.lease.clone(),
             span: s.span.clone(),
             range: s.range.as_ref().map(RangeOwner::arc),
+            omms: s.omms.clone(),
         });
     }
     if offsets.is_empty() {
@@ -2400,6 +2483,7 @@ struct LiveEntry {
     lease: Option<Arc<Lease>>,
     span: Option<Arc<Span>>,
     range: Option<Arc<Range>>,
+    omms: Option<Arc<Omms>>,
 }
 
 /// Byte layout of the packed GPU buffer holding a [`Live`] snapshot's `(table, offsets)`
@@ -2654,6 +2738,7 @@ impl Live {
             let buffers = self.unique_buffers.clone();
             let mut leases = Vec::new();
             let mut spans = Vec::new();
+            let mut omms = Vec::new();
             let mut ranges = Vec::with_capacity(self.entries.len());
             for e in &self.entries {
                 if let Some(l) = &e.lease {
@@ -2665,8 +2750,12 @@ impl Live {
                 if let Some(r) = &e.range {
                     ranges.push(r.clone());
                 }
+                if let Some(o) = &e.omms {
+                    omms.push(o.clone());
+                }
             }
-            (Arc::new(Holds::Explicit { buffers, leases, spans }), Arc::new(ranges))
+            dedup_omms(&mut omms);
+            (Arc::new(Holds::Explicit { buffers, leases, spans, omms }), Arc::new(ranges))
         });
         (h.clone(), r.clone())
     }
@@ -2693,6 +2782,7 @@ impl Live {
             let mut buffers: Vec<ID3D12Resource> = Vec::with_capacity(8);
             let mut leases = Vec::new();
             let mut spans = Vec::new();
+            let mut omms = Vec::new();
             let mut ranges = Vec::with_capacity(indices.len());
             let mut ci = 0usize;
             for idx in indices {
@@ -2714,14 +2804,19 @@ impl Live {
                 if let Some(r) = &e.range {
                     ranges.push(r.clone());
                 }
+                if let Some(o) = &e.omms {
+                    omms.push(o.clone());
+                }
             }
-            return (Arc::new(Holds::Explicit { buffers, leases, spans }), Arc::new(ranges));
+            dedup_omms(&mut omms);
+            return (Arc::new(Holds::Explicit { buffers, leases, spans, omms }), Arc::new(ranges));
         }
         let n_unique = self.unique_buffers.len();
         let mut seen_bits = vec![0u64; n_unique.div_ceil(64)];
         let mut buffers: Vec<ID3D12Resource> = Vec::with_capacity(8);
         let mut leases = Vec::new();
         let mut spans = Vec::new();
+        let mut omms = Vec::new();
         let mut ranges = Vec::with_capacity(indices.len());
         for idx in indices {
             let e = &self.entries[idx];
@@ -2741,8 +2836,12 @@ impl Live {
             if let Some(r) = &e.range {
                 ranges.push(r.clone());
             }
+            if let Some(o) = &e.omms {
+                omms.push(o.clone());
+            }
         }
-        (Arc::new(Holds::Explicit { buffers, leases, spans }), Arc::new(ranges))
+        dedup_omms(&mut omms);
+        (Arc::new(Holds::Explicit { buffers, leases, spans, omms }), Arc::new(ranges))
     }
 }
 
@@ -2825,6 +2924,31 @@ static TABLES: AtomicU64 = AtomicU64::new(0);
 /// The last [`Live`] made and the count of [`BOTTOMS`] it was made at.
 static LIVE: std::sync::RwLock<Option<(u64, Arc<Live>)>> = std::sync::RwLock::new(None);
 
+/// Removes and returns a cached [`Live`] snapshot only if it was already obsolete at the previous
+/// sweep (`W11C-7j`, `01-vodka 658fe2e`), skipping a busy lock via `try_write`.
+fn take_stale_live<T>(
+    cache: &std::sync::RwLock<Option<(u64, T)>>,
+    current: u64,
+    previous: &AtomicU64,
+) -> Option<(u64, T)> {
+    let cutoff = previous.swap(current, Ordering::Relaxed).min(current);
+    let mut kept = cache.try_write().ok()?;
+    if kept.as_ref().is_none_or(|(at, _)| *at >= cutoff) {
+        return None;
+    }
+    kept.take()
+}
+
+/// Retires a stale cached [`Live`] snapshot outside `LIVE`'s lock once per host sweep
+/// (`W11C-7j`, `01-vodka 658fe2e`). Standing top levels and recordings retain their own `Arc`s.
+#[allow(dead_code)]
+pub(crate) fn trim_live_tables() {
+    static PREVIOUS: AtomicU64 = AtomicU64::new(0);
+    if let Some((_, old)) = take_stale_live(&LIVE, BOTTOMS.load(Ordering::Acquire), &PREVIOUS) {
+        crate::host::retire(old);
+    }
+}
+
 /// The bottom levels alive now ([`Live`]): the one made last while no bottom level changed
 /// since, else made here (the map is locked for the reading of its entries only).
 fn live() -> Arc<Live> {
@@ -2870,6 +2994,7 @@ fn live() -> Arc<Live> {
                     lease: s.lease.clone(),
                     span: s.span.clone(),
                     range: s.range.as_ref().map(RangeOwner::arc),
+                    omms: s.omms.clone(),
                 });
             }
         }
@@ -2992,6 +3117,29 @@ fn live_chunked() -> Arc<Live> {
     live
 }
 
+/// The OMM array buffers one bottom level's build named (`W11A-9`, `56-mothercore c7473d5`):
+/// held together so a structure and any top level built over it keep those arrays alive.
+struct Omms(#[allow(dead_code)] Vec<ID3D12Resource>);
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Omms {}
+// SAFETY: as above.
+unsafe impl Sync for Omms {}
+
+impl Omms {
+    fn of(links: &[Option<omm::OmmLink>]) -> Option<Arc<Omms>> {
+        let arrays: Vec<ID3D12Resource> = links.iter().flatten().map(|l| l.array.clone()).collect();
+        (!arrays.is_empty()).then(|| Arc::new(Omms(arrays)))
+    }
+}
+
+#[inline]
+fn dedup_omms(omms: &mut Vec<Arc<Omms>>) {
+    if omms.len() > 1 {
+        omms.sort_unstable_by_key(|o| Arc::as_ptr(o) as usize);
+        omms.dedup_by_key(|o| Arc::as_ptr(o) as usize);
+    }
+}
+
 /// What a top level holds of the bottom levels alive when it was built ([`Live`]): the buffers
 /// they lie in, each once (the arena's [`Block`], the [`Slab`]s), the prebuilt ones'
 /// ranges ([`Lease`]) and the spans of the others' bytes in a reserved block ([`Span`]), so
@@ -3007,6 +3155,8 @@ enum Holds {
         leases: Vec<Arc<Lease>>,
         #[allow(dead_code)]
         spans: Vec<Arc<Span>>,
+        #[allow(dead_code)]
+        omms: Vec<Arc<Omms>>,
     },
     Chunks {
         #[allow(dead_code)]
@@ -3142,11 +3292,17 @@ pub(crate) fn released(at: usize, len: usize) {
 /// Beside it, from the same look-up, the address of that top level's instance array
 /// ([`SLOT_INSTANCES`]): for the empty top level, or one with no instances, the pool's start
 /// (a top level with no instances has no hit, so it is not read).
-/// Hold back the first N RT-tracing frames after a 30-frame gap without tracing
-/// (`30-port-gellhorn 08c5d70`, GPL-3.0-or-later): defaults to 60 frames on AMD
-/// (prevents world-entry `0x887A0006` hangs) and 0 on NVIDIA/Intel.
-const HOLD_GAP: u64 = 30;
+/// One-shot hold-back step (`W11A-10`, `47-clancy-larp 4498185`): latches `start` on the run's
+/// first non-zero trace frame and never re-arms after pause/map/loading gaps (which previously
+/// left temporal RT buffers stale as coloured grain). Returns `(held, started)`.
+fn rt_hold_step(start: &AtomicU64, now: u64, frames: u64) -> (bool, bool) {
+    let started = start.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    (now.saturating_sub(start.load(Ordering::Relaxed)) < frames, started)
+}
 
+/// Hold back the first N RT-tracing frames once at world entry (`30-port-gellhorn 08c5d70`,
+/// GPL-3.0-or-later; one-shot fix from `47-clancy-larp 4498185`): defaults to 60 frames on AMD
+/// (prevents world-entry `0x887A0006` hangs) and 0 on NVIDIA/Intel.
 fn rt_held_back() -> bool {
     static FRAMES: OnceLock<u64> = OnceLock::new();
     let frames = *FRAMES.get_or_init(|| {
@@ -3156,7 +3312,8 @@ fn rt_held_back() -> bool {
         if n > 0 {
             tracing::info!(
                 frames = n,
-                "host ray tracing: holding back first frames after gap (LARP_RT_HOLD_FRAMES)"
+                amd,
+                "host ray tracing: holding back first {n} frames at world entry, once a run (LARP_RT_HOLD_FRAMES=0 traces them)"
             );
         }
         n
@@ -3164,14 +3321,16 @@ fn rt_held_back() -> bool {
     if frames == 0 {
         return false;
     }
-    static START: AtomicU64 = AtomicU64::new(0);
-    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
     let now = crate::frame::current();
-    let last = LAST.swap(now, Ordering::Relaxed);
-    if last == u64::MAX || now > last.saturating_add(HOLD_GAP) {
-        START.store(now, Ordering::Relaxed);
+    if now == 0 {
+        return false;
     }
-    now < START.load(Ordering::Relaxed).saturating_add(frames)
+    static START: AtomicU64 = AtomicU64::new(0);
+    let (held, started) = rt_hold_step(&START, now, frames);
+    if started {
+        tracing::info!(frame = now, frames, "host ray tracing: traces held for {frames} frames (world entered)");
+    }
+    held
 }
 
 pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u32) -> Option<(u64, u64)> {
@@ -3900,7 +4059,7 @@ pub(crate) fn freed(at: u64) -> bool {
         return true;
     }
     // The title's arena first: its entries take a lock of the title's.
-    if crate::bvh::in_arena(at) && crate::bvh::handed_out(at) != 0 {
+    if crate::bvh::arena_place(at).is_some_and(|handed| handed != 0) {
         if !try_defer_free_at(at) {
             end_at(at);
             arrays_end(at, 1);
@@ -3960,14 +4119,13 @@ impl BlockRange {
 /// reserved buffer and `dest`'s offset in it. `None`: in no block of ours. Calls the arena's
 /// entries, which take a lock of the title's: with no lock of the layer held.
 fn range_at(dest: u64) -> Option<BlockRange> {
-    let in_arena = crate::bvh::in_arena(dest);
-    let handed = if in_arena { crate::bvh::handed_out(dest) } else { 0 };
+    let arena_handed = crate::bvh::arena_place(dest);
     let b = blocks_read();
     let (&base, block) = b.by_gpu.range(..=dest).next_back()?;
     if dest >= base + block.len {
         return None;
     }
-    let range = if in_arena {
+    let range = if let Some(handed) = arena_handed {
         block.arena.store(true, Ordering::Relaxed);
         handed
     } else if dest == base {
@@ -5510,22 +5668,30 @@ fn title_scratch(
     Some((gpu, range))
 }
 
-/// The compacted-size asks from pre-read `(count, ptr)` of a build description.
+/// The compacted-size asks from pre-read `(count, ptr)` of a build description
+/// (`02-larpcity c68ecc2f` active-byte page-boundary guard).
 fn post_asks_from(n: u32, at: u64) -> OneOrMany<u64> {
+    const STRIDE: usize = 16;
+    const ACTIVE: usize = 12;
     if n == 0 || at == 0 {
         return OneOrMany::Empty;
     }
     let count = n.min(16) as usize;
     let mut asks = OneOrMany::with_capacity(count);
-    let mut buf = [[0u32; 4]; 16];
-    // SAFETY: plain `[u32; 4]` array of `count * 16` bytes.
-    let bytes = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), count * 16) };
-    let ok = crate::host::read_title_known(at as *const u8, bytes);
+    // Stop after the last entry's 12 active bytes so trailing 4-byte padding
+    // never faults on an adjacent unmapped page.
+    let mut buf = [0u8; 16 * STRIDE];
+    let span = (count - 1) * STRIDE + ACTIVE;
+    let ok = at.checked_add(span as u64).is_some() && crate::host::read_title_known(at as *const u8, &mut buf[..span]);
     for p in 0..count {
         let (dest, kind) = if ok {
-            (u64::from(buf[p][0]) | (u64::from(buf[p][1]) << 32), buf[p][2])
+            let off = p * STRIDE;
+            let dest = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+            let kind = u32::from_le_bytes(buf[off + 8..off + 12].try_into().unwrap());
+            (dest, kind)
         } else {
-            let Some(w) = read::<[u32; 4]>(at + p as u64 * 16) else { continue };
+            let Some(addr) = at.checked_add((p as u64) * STRIDE as u64) else { continue };
+            let Some(w) = read::<[u32; 3]>(addr) else { continue };
             (u64::from(w[0]) | (u64::from(w[1]) << 32), w[2])
         };
         if dest == 0 {
@@ -6046,6 +6212,7 @@ fn reuse(dest: u64, hit: cache::Hit, rehydrate_fp: Option<RehydrateFingerprint>)
                 abandoned: Arc::new(AtomicBool::new(false)),
                 refit_lease: false,
                 omm_arrays: Vec::new(),
+                omms: None,
             },
         )
     };
@@ -6194,16 +6361,91 @@ fn record_copy(
     compute_pending: Option<&Arc<buildq::Pending>>,
 ) -> bool {
     let compute = compute_pending.is_some();
+    // Declared before `map_guard` so any `Lease::drop` runs strictly outside `MAP.write()`.
+    let mut staging: Option<Lease> = None;
+    let mut use_staging;
+    let mut staging_attempts = 0u8;
     let mut map_guard = map();
+    loop {
+        use_staging = false;
+        let m = map_guard.get_or_insert_with(StructureMap::new);
+        let Some(from) = m.get(&source) else {
+            C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
+            let old = gone(m, dest);
+            drop(map_guard);
+            drop(old);
+            return false;
+        };
+        // Recheck under `MAP` that the source is still compactable and its
+        // compacted size did not grow since the unlocked read (`fc2425f`).
+        let recheck_size = if compact.is_some() {
+            from.compacted_size_nowait().ok().flatten()
+        } else {
+            None
+        };
+        if compaction_recheck_refuse(compact, from.compactable, recheck_size) {
+            C_COMPACT_CHANGED.fetch_add(1, Ordering::Relaxed);
+            let old = gone(m, dest);
+            drop(map_guard);
+            drop(old);
+            return false;
+        }
+        if !disjoint_copy(from.gpu, from.size, dest, size) {
+            if from.size == 0
+                || size == 0
+                || from.gpu.checked_add(from.size).is_none()
+                || dest.checked_add(size).is_none()
+            {
+                C_COPY_OVERLAP.fetch_add(1, Ordering::Relaxed);
+                let old = gone(m, dest);
+                drop(map_guard);
+                drop(old);
+                return false;
+            }
+            if copy_disjoint() {
+                let need = from.size.max(size);
+                let (fg, fs) = (from.gpu, from.size);
+                let fits = staging.as_ref().is_some_and(|s| {
+                    s.len >= need && disjoint_copy(s.gpu, s.len, fg, fs) && disjoint_copy(s.gpu, s.len, dest, size)
+                });
+                if !fits {
+                    drop(map_guard);
+                    staging = if staging_attempts < 2 {
+                        staging_attempts += 1;
+                        Lease::take_in(need, true)
+                    } else {
+                        None
+                    };
+                    if staging.is_none() {
+                        C_COPY_OVERLAP.fetch_add(1, Ordering::Relaxed);
+                        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                        if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                            tracing::warn!(
+                                source = format_args!("{source:#x}"),
+                                dest = format_args!("{dest:#x}"),
+                                "host ray tracing: overlapping structure copy could not allocate staging lease; refused (first 8)"
+                            );
+                        }
+                        let mut mg = map();
+                        let old = mg.as_mut().and_then(|m| gone(m, dest));
+                        drop(mg);
+                        drop(old);
+                        return false;
+                    }
+                    map_guard = map();
+                    continue;
+                }
+                use_staging = true;
+            }
+        }
+        break;
+    }
     let m = map_guard.get_or_insert_with(StructureMap::new);
-    let Some(from) = m.get(&source) else {
-        C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
-        gone(m, dest);
-        return false;
-    };
+    let from = m.get(&source).expect("verified source under MAP above");
     let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
     let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
     let omm_arrays = from.omm_arrays.clone();
+    let omms = from.omms.clone();
     // A compacted structure takes updates as its source did (D3D12 keeps in it what an
     // update needs while ALLOW_UPDATE is set, and an update's output needs its input's
     // bytes: the title updates it in place, in the range of the compacted size) and is not
@@ -6331,7 +6573,33 @@ fn record_copy(
         } else {
             l4.ResourceBarrier(&pre_barriers[..pre_len]);
         }
-        l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
+        if let Some(lease) = staging.as_ref().filter(|_| use_staging) {
+            l4.CopyRaytracingAccelerationStructure(lease.gpu, from_gpu, how);
+            if enhanced {
+                let stage_barrier = RawBufferBarrier::new(
+                    &lease.resource,
+                    [
+                        D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+                        D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+                    ],
+                    [
+                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+                    ],
+                );
+                rt_buffer_barriers(l, &[stage_barrier]);
+            } else {
+                l4.ResourceBarrier(&[uav_barrier_for(&lease.resource)]);
+            }
+            l4.CopyRaytracingAccelerationStructure(
+                gpu,
+                lease.gpu,
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE,
+            );
+            C_COPY_OVERLAPPED_STAGED.fetch_add(1, Ordering::Relaxed);
+        } else {
+            l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
+        }
     }
     let mut compute_bound = false;
     if let (Some(f), Some(r)) = (&from_range, &copy_pass_range) {
@@ -6405,12 +6673,21 @@ fn record_copy(
     if let Some(lease) = from_lease {
         l.hold(Box::new(lease));
     }
+    if use_staging
+        && let Some(lease) = staging.take()
+    {
+        l.keep(&lease.resource);
+        l.hold(Box::new(lease));
+    }
     let (ready_fence, abandoned) = if let Some(p) = compute_pending {
         let (rf, ab) = buildq::handles(p);
         (Some(rf), ab)
     } else {
         (None, Arc::new(AtomicBool::new(false)))
     };
+    let kept_overwritten = m
+        .get(&dest)
+        .and_then(|o| replaced_keep(o, top, &holds, &span, &omms));
     let old = put(
         m,
         dest,
@@ -6438,9 +6715,13 @@ fn record_copy(
             abandoned: Arc::clone(&abandoned),
             refit_lease: false,
             omm_arrays,
+            omms,
         },
     );
     drop(map_guard);
+    if let Some(keep) = kept_overwritten {
+        l.hold(Box::new(keep));
+    }
     drop(old);
     if !top && omm::device_ok() {
         omm::move_blas_omms(source, dest);
@@ -10179,10 +10460,13 @@ fn record_jobs(
         0
     };
     let compact_rehydrates = slim::compact_active();
+    let compact_title_spills = slim::title_spill_compact_enabled();
     // Prefer draining queued compactions on async streaming rehydrate batches (`larp-rt-record`,
     // off `p78: build_b`; `record_inner` already noted `rt_write` on the title list), falling
     // back to the sync `defer_list` call on frames without rehydrates.
-    if compact_rehydrates && ((rehydrate && compute_pending.is_some()) || defer_list.is_some()) {
+    if (compact_rehydrates || compact_title_spills)
+        && ((rehydrate && compute_pending.is_some()) || defer_list.is_some())
+    {
         slim::compact_waiting(l, defer_list, compute_pending);
     }
     l.mark_gpu_work();
@@ -10867,6 +11151,7 @@ fn record_jobs(
                         }
                         sc.prealloc_ranges[k] = m
                             .get(&job.dest)
+                            .filter(|s| !s.top)
                             .and_then(|s| s.range.as_ref())
                             .filter(|r| r.is_exclusive() && r.len >= len)
                             .map(RangeOwner::arc);
@@ -10898,6 +11183,7 @@ fn record_jobs(
     let mut in_place_pos = 0u64;
     let jobs_ptr = jobs.as_ptr();
     let jobs_len = jobs.len();
+    let mut kept_overwritten: Vec<ReplacedKeep> = Vec::new();
     {
         // Keep `MAP` locked across contiguous title-allocated jobs in steady state,
         // releasing cleanly whenever sparse-span growth, lazy `post_build`, rehydrate
@@ -11182,7 +11468,7 @@ fn record_jobs(
                     // second `m.get(&job.dest)` hash lookup, polling `buildq::completed_value()`
                     // at most once per `record_jobs` call for `resized_at`.
                     let (own_range, resized, compacted, decoded) = if let Some(s) = current {
-                        let own = if !job.top && write_array && s.gpu == gpu {
+                        let own = if !job.top && !s.top && write_array && s.gpu == gpu {
                             let (len, triangles) = sc
                                 .copy_lens
                                 .get(k)
@@ -11229,6 +11515,7 @@ fn record_jobs(
             }
             let mut inputs =
                 host_inputs_with(ft_mode, min_mem, pos_blas_flag, job.top, flags, job.count, &job.geometries, instance_descs);
+            let omms = chosen_omm.as_ref().and_then(|_| Omms::of(&omm_links));
             let omm_arrays = if let Some((pin, _, _, arrays)) = chosen_omm {
                 for link in omm_links.iter().flatten() {
                     l.keep(&link.array);
@@ -11399,7 +11686,18 @@ fn record_jobs(
             }
             let (compacted, updated) = if updating { (existing_compacted, slot) } else { (slot, None) };
             let decoded = sc.job_decoded.get(k).and_then(Clone::clone).or(existing_decoded);
-            let slim_wait = if do_rehydrate_staging {
+            let admit_slim = do_rehydrate_staging
+                || (compact_title_spills
+                    && slim::compact_title_spill_eligible(
+                        rehydrate,
+                        job.top,
+                        updating,
+                        compactable,
+                        flags,
+                        lease.as_ref().is_some_and(|l| !l.cached.load(Ordering::Relaxed)),
+                        size,
+                    ));
+            let slim_wait = if admit_slim {
                 lease
                     .as_ref()
                     .zip(compacted.as_ref())
@@ -11425,6 +11723,12 @@ fn record_jobs(
             };
             let block_range = job.block.as_ref().map_or(0, |b| b.range);
             let sparse_loc = job.block.as_mut().and_then(|b| b.sparse.take());
+            if let Some(keep) = m
+                .get(&job.dest)
+                .and_then(|o| replaced_keep(o, job.top, &holds, &span, &omms))
+            {
+                kept_overwritten.push(keep);
+            }
             if let Some(old) = put(
                 m,
                 job.dest,
@@ -11452,6 +11756,7 @@ fn record_jobs(
                     abandoned,
                     refit_lease: job.leased,
                     omm_arrays,
+                    omms,
                 },
             ) {
                 sc.dropped_structures.push(old);
@@ -11523,6 +11828,9 @@ fn record_jobs(
     }
     hold_vec(l, &mut sc.held_leases);
     hold_vec(l, &mut sc.held_tlas_ranges);
+    if !kept_overwritten.is_empty() {
+        l.hold(Box::new(kept_overwritten));
+    }
     for (idx, &n) in [C_REHYDRATES, C_TOPS, C_UPDATES, C_BUILDS].into_iter().zip(&kind_counts) {
         if n != 0 {
             C[idx].fetch_add(n, Ordering::Relaxed);
@@ -12423,6 +12731,21 @@ fn populate_instance_arrays(jobs: &mut [Job]) {
     }
 }
 
+/// Inserts `made` into `entry` unless an existing value already satisfies `fits`
+/// (`W11A-9`, `04-jaxe 6a57cb3`). Returns `(winner, to_drop_outside_lock, replaced_smaller)`.
+fn publish_instance_array<T: Clone>(
+    entry: &mut Option<T>,
+    fits: impl FnOnce(&T) -> bool,
+    made: T,
+) -> (T, Option<T>, bool) {
+    if let Some(existing) = entry.as_ref().filter(|e| fits(e)) {
+        return (existing.clone(), Some(made), false);
+    }
+    let displaced = entry.replace(made.clone());
+    let moved = displaced.is_some();
+    (made, displaced, moved)
+}
+
 fn instance_array(job: &Job) -> Option<Arc<Range>> {
     let _zone = larp_tracy::zone!("rt::instance_array");
     let prof_t0 = p78_prof_enabled().then(std::time::Instant::now);
@@ -12431,14 +12754,24 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
         if let Some(r) = arrays().get(&job.dest).filter(|r| r.len >= len) {
             return Some(r.clone());
         }
-        // (the title's arena entries take a lock of its own: with none of ours held)
+        // (the title's arena entries and `allocate` take locks of their own: keep outside `arrays()`)
         let given = range_at(job.dest).map_or(0, |r| r.range);
         let most = top_asks().range(..=given).map(|(_, &count)| count).max().unwrap_or(0);
         let made = allocate(u64::from(most.max(job.count)) * 4, 0, true)?;
-        if arrays().insert(job.dest, made.clone()).is_some() {
+        let (winner, drop_outside, moved) = {
+            let mut a = arrays();
+            let mut slot = a.remove(&job.dest);
+            let res = publish_instance_array(&mut slot, |r| r.len >= len, made);
+            if let Some(kept) = slot {
+                a.insert(job.dest, kept);
+            }
+            res
+        };
+        drop(drop_outside);
+        if moved {
             POS[X_ARRAYS_MOVED].fetch_add(1, Ordering::Relaxed);
         }
-        Some(made)
+        Some(winner)
     })();
     if let Some(t0) = prof_t0 {
         P78_RT_PROF.inst_arr_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -16173,5 +16506,65 @@ mod live_parts_tests {
         assert!(!shadow_span_contains(0x1000, 0x2000, 0x0fff, 1));
         assert!(!shadow_span_contains(u64::MAX - 16, u64::MAX, u64::MAX - 8, u64::MAX));
         assert!(shadow_span_contains(u64::MAX - 16, u64::MAX, u64::MAX - 8, 8));
+    }
+
+    #[test]
+    fn rt_copy_disjoint_and_compaction_growth_recheck() {
+        use super::{compaction_recheck_refuse, disjoint_copy};
+        assert!(disjoint_copy(0x1000, 0x400, 0x1400, 0x200));
+        assert!(disjoint_copy(0x1400, 0x200, 0x1000, 0x400));
+        assert!(!disjoint_copy(0x1000, 0x400, 0x1000, 0x100));
+        assert!(!disjoint_copy(0x1000, 0x400, 0x1100, 0x100));
+        assert!(!disjoint_copy(0x1000, 0x400, 0x0f00, 0x200));
+        assert!(!disjoint_copy(0x1000, 0, 0x2000, 0x100));
+        assert!(!disjoint_copy(0x1000, 0x100, 0x2000, 0));
+        assert!(!disjoint_copy(u64::MAX - 1, 2, 0x10, 0x10));
+
+        // Clones are never refused; compaction refuses only !compactable, missing, or growth.
+        assert!(!compaction_recheck_refuse(None, false, None));
+        assert!(!compaction_recheck_refuse(Some(512), true, Some(512)));
+        assert!(!compaction_recheck_refuse(Some(512), true, Some(256))); // benign shrinkage allowed
+        assert!(compaction_recheck_refuse(Some(512), true, Some(513))); // growth refused
+        assert!(compaction_recheck_refuse(Some(512), true, None));
+        assert!(compaction_recheck_refuse(Some(512), false, Some(512)));
+    }
+
+    #[test]
+    fn rt_hold_once_stale_live_trim_and_instance_array_toctou() {
+        use std::sync::{Arc, RwLock, atomic::AtomicU64};
+        use super::{publish_instance_array, rt_hold_step, take_stale_live, unless_same};
+
+        // W11A-10: one-shot hold at first non-zero frame; never re-arms after a huge gap.
+        let start = AtomicU64::new(0);
+        assert_eq!(rt_hold_step(&start, 100, 60), (true, true));
+        assert_eq!(rt_hold_step(&start, 159, 60), (true, false));
+        assert_eq!(rt_hold_step(&start, 160, 60), (false, false));
+        assert_eq!(rt_hold_step(&start, 10_000, 60), (false, false));
+        assert_eq!(start.load(std::sync::atomic::Ordering::Relaxed), 100);
+
+        // W11C-7j: retires only when already obsolete at the previous sweep, and skips busy locks.
+        let cache: RwLock<Option<(u64, &'static str)>> = RwLock::new(Some((1, "v1")));
+        let prev = AtomicU64::new(0);
+        assert_eq!(take_stale_live(&cache, 1, &prev), None);
+        assert_eq!(take_stale_live(&cache, 2, &prev), None); // became obsolete after previous sweep
+        {
+            let _read = cache.read().unwrap();
+            assert_eq!(take_stale_live(&cache, 2, &prev), None); // busy lock skipped
+        }
+        assert_eq!(take_stale_live(&cache, 2, &prev), Some((1, "v1")));
+        assert_eq!(take_stale_live(&cache, 3, &prev), None);
+
+        // W11A-9: `unless_same` & `publish_instance_array` TOCTOU recheck.
+        let a = Some(Arc::new(10u32));
+        let b = Some(Arc::new(20u32));
+        assert!(unless_same(&a, &a.clone()).is_none());
+        assert_eq!(unless_same(&a, &b).as_deref(), Some(&10));
+        assert!(unless_same(&None::<Arc<u32>>, &b).is_none());
+
+        let mut slot: Option<u32> = None;
+        assert_eq!(publish_instance_array(&mut slot, |&v| v >= 16, 32), (32, None, false));
+        assert_eq!(publish_instance_array(&mut slot, |&v| v >= 16, 64), (32, Some(64), false));
+        assert_eq!(publish_instance_array(&mut slot, |&v| v >= 48, 64), (64, Some(32), true));
+        assert_eq!(slot, Some(64));
     }
 }

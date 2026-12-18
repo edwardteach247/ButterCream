@@ -83,26 +83,50 @@ pub(super) fn slim() -> Slim {
     })
 }
 
+fn parse_bool_opt(raw: Option<&str>) -> Option<bool> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "off" | "false" | "no") => Some(false),
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        _ => None,
+    }
+}
+
+/// Resolves whether two-pool rehydrated BLAS compaction (`STAGING_SLABS` -> persistent `SLABS`)
+/// is active (`W11A+-6b`, `57-larp-more-better af6892c`): explicit `LARP_RT_REHYDRATE_COMPACT`
+/// wins, `LARP_RT_REHYDRATE_SLIM=0|off|false|no` opts out, and otherwise it is enabled only when
+/// `dedicated > 0` and the adapter is not AMD (`0x1002`).
+fn rehydrate_compact_for(compact_env: Option<&str>, slim_env: Option<&str>, dedicated: u64, is_amd: bool) -> bool {
+    if let Some(explicit) = parse_bool_opt(compact_env) {
+        return explicit;
+    }
+    if parse_bool_opt(slim_env) == Some(false) {
+        return false;
+    }
+    dedicated > 0 && !is_amd
+}
+
 /// Whether rehydrated BLAS two-pool compaction (`STAGING_SLABS` -> persistent `SLABS`,
-/// `W9C-5` / `17-revive 8e77947`) is active: enabled by default unless
-/// `LARP_RT_REHYDRATE_COMPACT=0` (or `LARP_RT_REHYDRATE_SLIM=0` explicitly opts out).
+/// `W9C-5` / `17-revive 8e77947`, guarded by `W11A+-6b` `57-larp-more-better af6892c`) is active.
+/// Does not latch before `Host` is initialized so an early `dedicated == 0` query cannot mask the
+/// real adapter.
 pub(super) fn rehydrate_compact_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let explicit_compact = std::env::var("LARP_RT_REHYDRATE_COMPACT").ok();
+    let explicit_slim = std::env::var("LARP_RT_REHYDRATE_SLIM").ok();
+    let Some(host) = crate::host::host_if_initialized() else {
+        return rehydrate_compact_for(explicit_compact.as_deref(), explicit_slim.as_deref(), 0, false);
+    };
+    let dedicated = host.adapter_memory();
+    let is_amd = host.is_amd();
     *ON.get_or_init(|| {
-        let explicit_compact = std::env::var("LARP_RT_REHYDRATE_COMPACT").ok();
-        let on = match explicit_compact.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-            Some("0" | "off" | "false" | "no") => false,
-            Some("1" | "on" | "true" | "yes") => true,
-            _ => {
-                // Respect explicit `LARP_RT_REHYDRATE_SLIM=0|off` opt-out; otherwise
-                // two-pool `STAGING_SLABS -> SLABS` compaction is safe & ON by default.
-                !std::env::var("LARP_RT_REHYDRATE_SLIM").is_ok_and(|v| {
-                    matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-                })
-            }
-        };
+        let on = rehydrate_compact_for(explicit_compact.as_deref(), explicit_slim.as_deref(), dedicated, is_amd);
         tracing::info!(
             on,
+            dedicated_mb = dedicated >> 20,
+            is_amd,
             "rt: two-pool rehydrated BLAS compaction STAGING_SLABS -> SLABS (LARP_RT_REHYDRATE_COMPACT=0 disables)"
         );
         on
@@ -113,6 +137,64 @@ pub(super) fn rehydrate_compact_enabled() -> bool {
 /// `LARP_RT_REHYDRATE_COMPACT` default-ON or `LARP_RT_REHYDRATE_SLIM=compact`).
 pub(super) fn compact_active() -> bool {
     slim().compact || rehydrate_compact_enabled()
+}
+
+/// Dedicated VRAM ceiling below which eligible leased non-updatable title BLAS spills
+/// auto-compact (`W11C-7g`, `01-vodka 41441a0` A2): default OFF on `>= 12 GiB` per Bucket 3.
+const TITLE_SPILL_COMPACT_UNDER: u64 = 12 << 30;
+
+fn title_spill_compact_for(env: Option<&str>, dedicated: u64, is_amd: bool) -> bool {
+    if let Some(explicit) = parse_bool_opt(env) {
+        return explicit;
+    }
+    dedicated > 0 && dedicated < TITLE_SPILL_COMPACT_UNDER && !is_amd
+}
+
+/// Whether eligible leased non-updatable compactable title BLAS spills are queued for
+/// compaction (`LARP_RT_COMPACT_TITLE_SPILLS`, `W11C-7g`, `01-vodka 41441a0` A2).
+/// Default OFF on `>= 12 GiB`, `dedicated == 0`, and AMD; does not latch before `Host` is ready.
+pub(super) fn title_spill_compact_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let env = std::env::var("LARP_RT_COMPACT_TITLE_SPILLS").ok();
+    let Some(host) = crate::host::host_if_initialized() else {
+        return title_spill_compact_for(env.as_deref(), 0, false);
+    };
+    let dedicated = host.adapter_memory();
+    let is_amd = host.is_amd();
+    *ON.get_or_init(|| {
+        let on = title_spill_compact_for(env.as_deref(), dedicated, is_amd);
+        if on {
+            tracing::info!(
+                dedicated_mb = dedicated >> 20,
+                is_amd,
+                "rt: compacting eligible leased static title BLAS spills (LARP_RT_COMPACT_TITLE_SPILLS=0 disables)"
+            );
+        }
+        on
+    })
+}
+
+/// Admission predicate for queuing a non-rehydrate leased title BLAS spill into [`wait_batch`].
+#[inline]
+pub(super) fn compact_title_spill_eligible(
+    rehydrate: bool,
+    top: bool,
+    updating: bool,
+    compactable: bool,
+    flags: u32,
+    leased_uncached: bool,
+    size: u64,
+) -> bool {
+    !rehydrate
+        && !top
+        && !updating
+        && compactable
+        && (flags & 0x1 == 0)
+        && leased_uncached
+        && size >= REHYDRATE_COMPACT_MIN_BYTES
 }
 
 /// Minimum uncompacted size for two-pool staging compaction (`16 KiB`, raised from
@@ -259,6 +341,8 @@ fn add(at: usize, n: u64) {
 
 fn same(s: &Structure, lease: &Arc<Lease>, post: &Arc<PostBuild>, slot: u32) -> bool {
     !s.top
+        && !s.updatable
+        && s.compactable
         && s.lease.as_ref().is_some_and(|l| Arc::ptr_eq(l, lease))
         && s.compacted.as_ref().is_some_and(|c| Arc::ptr_eq(&c.0, post) && c.1 == slot)
         && !lease.cached.load(Ordering::Relaxed)
@@ -727,7 +811,7 @@ pub(super) fn second() {
         return;
     }
     let slim = slim();
-    let compact = compact_active();
+    let compact = compact_active() || title_spill_compact_enabled();
     if !compact && !slim.positions {
         return;
     }
@@ -784,6 +868,40 @@ mod tests {
         assert_eq!(parse(Some("positions"), false), Ok(Slim { compact: false, positions: true }));
         assert_eq!(parse(Some("2"), false), Err("2".to_owned()));
         assert_eq!(parse(Some("compact,shadows"), false), Err("compact,shadows".to_owned()));
+    }
+
+    #[test]
+    fn rehydrate_compact_excludes_zero_dedicated_and_amd_unless_overridden() {
+        assert!(!rehydrate_compact_for(None, None, 0, false));
+        assert!(!rehydrate_compact_for(None, None, 0, true));
+        assert!(!rehydrate_compact_for(None, None, 16 << 30, true));
+        assert!(rehydrate_compact_for(None, None, 12 << 30, false));
+        assert!(!rehydrate_compact_for(None, Some("0"), 12 << 30, false));
+        assert!(!rehydrate_compact_for(None, Some("off"), 12 << 30, false));
+        assert!(rehydrate_compact_for(None, Some("positions"), 12 << 30, false));
+        assert!(rehydrate_compact_for(Some("1"), Some("0"), 0, true));
+        assert!(!rehydrate_compact_for(Some("0"), Some("1"), 24 << 30, false));
+    }
+
+    #[test]
+    fn title_spill_compact_is_low_vram_gated_and_rejects_updatable() {
+        assert!(!title_spill_compact_for(None, 0, false));
+        assert!(title_spill_compact_for(None, 8 << 30, false));
+        assert!(title_spill_compact_for(None, 10 << 30, false));
+        assert!(!title_spill_compact_for(None, 8 << 30, true));
+        assert!(!title_spill_compact_for(None, 12 << 30, false));
+        assert!(!title_spill_compact_for(None, 32 << 30, false));
+        assert!(title_spill_compact_for(Some("1"), 32 << 30, true));
+        assert!(!title_spill_compact_for(Some("0"), 8 << 30, false));
+
+        assert!(compact_title_spill_eligible(false, false, false, true, 0, true, REHYDRATE_COMPACT_MIN_BYTES));
+        assert!(!compact_title_spill_eligible(true, false, false, true, 0, true, REHYDRATE_COMPACT_MIN_BYTES));
+        assert!(!compact_title_spill_eligible(false, true, false, true, 0, true, REHYDRATE_COMPACT_MIN_BYTES));
+        assert!(!compact_title_spill_eligible(false, false, true, true, 0, true, REHYDRATE_COMPACT_MIN_BYTES));
+        assert!(!compact_title_spill_eligible(false, false, false, false, 0, true, REHYDRATE_COMPACT_MIN_BYTES));
+        assert!(!compact_title_spill_eligible(false, false, false, true, 0x1, true, REHYDRATE_COMPACT_MIN_BYTES));
+        assert!(!compact_title_spill_eligible(false, false, false, true, 0, false, REHYDRATE_COMPACT_MIN_BYTES));
+        assert!(!compact_title_spill_eligible(false, false, false, true, 0, true, REHYDRATE_COMPACT_MIN_BYTES - 1));
     }
 
     #[test]

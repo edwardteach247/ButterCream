@@ -531,7 +531,17 @@ fn spare_pool() -> &'static Arc<SparePool> {
                             // Runs off-thread on `larp-texheap-warm` so intentionally excluded from
                             // foreground `Extra::CreateHeap` hitch attribution; pre-warms WDDM
                             // residency via `EnqueueMakeResident` before entering the spare pool.
-                            crate::residency::create_resident_heap(&host.device, &desc, prio).ok()
+                            if crate::heaps::device_lost() {
+                                None
+                            } else {
+                                match crate::residency::create_resident_heap(&host.device, &desc, prio) {
+                                    Ok(h) => Some(h),
+                                    Err(e) => {
+                                        let _ = crate::heaps::creation_lost(&e, "a prewarmed texture heap's creation");
+                                        None
+                                    }
+                                }
+                            }
                         } else {
                             std::thread::sleep(std::time::Duration::from_millis(25));
                             None
@@ -758,7 +768,7 @@ unsafe extern "C" {
 }
 
 extern "C" fn late_may_grow(block: u64) -> i32 {
-    i32::from(crate::cardmem::may_grow(block))
+    i32::from(!crate::heaps::device_lost() && crate::cardmem::may_grow(block))
 }
 
 /// The size of a heap of the pools':
@@ -1052,6 +1062,9 @@ pub(crate) fn texture(
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<(ID3D12Resource, u64)> {
+    if crate::heaps::device_lost() {
+        return None;
+    }
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
@@ -1087,6 +1100,9 @@ pub(crate) fn texture(
         }
     }
     if made.is_err() || texture.is_null() {
+        if made.is_err() && crate::heaps::creation_lost(&made.into(), "a placed texture's creation") {
+            return None;
+        }
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::error!(
@@ -1128,7 +1144,7 @@ pub(crate) fn place_texture2(
     clear_value: Option<*const D3D12_CLEAR_VALUE>,
     casts: Option<&[DXGI_FORMAT]>,
 ) -> Option<ID3D12Resource> {
-    if !placed_title_enabled() {
+    if !placed_title_enabled() || crate::heaps::device_lost() {
         return None;
     }
     let allocator = allocator(host)?;
@@ -1157,6 +1173,9 @@ pub(crate) fn place_texture2(
         )
     };
     if alloc_hr.is_err() || heap_raw.is_null() || piece.is_null() {
+        if alloc_hr.is_err() {
+            let _ = crate::heaps::creation_lost(&alloc_hr.into(), "a placed texture allocation");
+        }
         return None;
     }
     let mut placed_desc = *desc1;
@@ -1183,9 +1202,12 @@ pub(crate) fn place_texture2(
             &mut texture,
         )
     };
-    let Some(tex) = created.ok().and(texture) else {
+    let Some(tex) = created.as_ref().ok().and(texture) else {
         // SAFETY: `piece` was returned by `larp_d3d12ma_alloc` and not attached.
         unsafe { larp_d3d12ma_release_piece(piece) };
+        if let Err(e) = &created {
+            let _ = crate::heaps::creation_lost(e, "an enhanced placed texture's creation");
+        }
         return None;
     };
     // SAFETY: `tex` is live; on success `larp_d3d12ma_attach_piece` attaches `piece`
@@ -1271,6 +1293,168 @@ pub(crate) fn trim_empty_for_commit_pressure() {
     }
 }
 
+/// Total bytes currently sitting idle in `SPARE_POOL`.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn empty_spare_bytes() -> u64 {
+    SPARE_BYTES.load(Ordering::Relaxed)
+}
+
+/// Normal per-look compaction limits, quadrupled when `used > target()`
+/// (`51-larp-battlemage e6533d5`).
+#[allow(dead_code)]
+pub(crate) const COMPACT_MOST_BYTES: u64 = 32 << 20;
+#[allow(dead_code)]
+pub(crate) const COMPACT_MOST_TEXTURES: usize = 48;
+#[allow(dead_code)]
+pub(crate) const COMPACT_MOST_REFUSED: u32 = 4;
+const COMPACT_NEAR: u64 = 256 << 20;
+const COMPACT_PROACTIVE_UNDER: u64 = 10 << 30;
+
+#[allow(dead_code)]
+#[inline]
+pub(crate) const fn compact_limits(card_over: bool) -> (u64, usize, u32) {
+    if card_over {
+        (128 << 20, 192, 16)
+    } else {
+        (COMPACT_MOST_BYTES, COMPACT_MOST_TEXTURES, COMPACT_MOST_REFUSED)
+    }
+}
+
+/// Lock-free wake flag for `CompactionGate` when a pooled texture is freed
+/// under `MIPS` (`51-larp-battlemage e6533d5`).
+static POOLED_FREED: AtomicBool = AtomicBool::new(false);
+
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn notify_pooled_release() {
+    POOLED_FREED.store(true, Ordering::Relaxed);
+}
+
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn take_pooled_freed() -> bool {
+    POOLED_FREED.swap(false, Ordering::Relaxed)
+}
+
+/// Flight-gated compaction scheduler with 1..=64-frame exponential backoff on
+/// empty scans (`51-larp-battlemage e6533d5`). Exposed for `mips.rs` to wire.
+#[allow(dead_code)]
+#[derive(Default)]
+pub(crate) struct CompactionGate {
+    last_compact_flight: u64,
+    was_over: bool,
+    skip_frames: u64,
+    retry_at: u64,
+}
+
+#[allow(dead_code)]
+impl CompactionGate {
+    pub(crate) fn notify_freed(&mut self) {
+        self.skip_frames = 0;
+        self.retry_at = 0;
+    }
+
+    pub(crate) fn ready(&mut self, frame: u64, finished: u64, card_over: bool) -> bool {
+        if card_over && !self.was_over {
+            self.notify_freed();
+        }
+        self.was_over = card_over;
+        finished >= self.last_compact_flight && frame >= self.retry_at
+    }
+
+    pub(crate) fn scanned(&mut self, frame: u64, flight: u64, moved: usize) {
+        if moved > 0 {
+            self.last_compact_flight = flight;
+            self.notify_freed();
+        } else {
+            self.skip_frames = (self.skip_frames * 2).clamp(1, 64);
+            self.retry_at = frame.saturating_add(1 + self.skip_frames);
+        }
+    }
+}
+
+/// Returns `Some(card_over)` when compaction may run:
+/// - `< 10 GiB` GPUs (`0 < budget < 10 GiB`): proactive fragmentation scans
+///   whenever figures are available (`51-larp-battlemage e6533d5`).
+/// - `>= 10 GiB` GPUs (16–32 GB): preserves the `COMPACT_NEAR` (256 MiB)
+///   margin so roomy cards skip scans until near target.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn compaction_pressure_for(figures: Option<(u64, u64)>, budget: u64) -> Option<bool> {
+    let (used, target) = figures?;
+    if budget > 0 && budget < COMPACT_PROACTIVE_UNDER {
+        Some(used > target)
+    } else {
+        (used > target.saturating_sub(COMPACT_NEAR)).then_some(used > target)
+    }
+}
+
+/// Excludes whole idle spare blocks when measuring fragmentation in occupied
+/// pooled heaps (`40-delusion 5121e31`).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn compaction_occupied_bytes(pooled: u64, taken: u64, empty: u64) -> u64 {
+    pooled.saturating_sub(empty).max(taken.min(pooled))
+}
+
+/// Gradual idle spare-reserve release tracker (`40-delusion 5121e31`): waits
+/// 5 s without spare consumption, then releases at most 1 block per second
+/// above the headroom-adjusted floor.
+#[allow(dead_code)]
+#[derive(Default)]
+struct Reserve {
+    previous: Option<u64>,
+    quiet_since: Option<std::time::Instant>,
+    last_release: Option<std::time::Instant>,
+}
+
+#[allow(dead_code)]
+impl Reserve {
+    fn sample(&mut self, now: std::time::Instant, empty: u64, room: u64, block: u64) -> bool {
+        use std::time::Duration;
+        if block == 0 {
+            return false;
+        }
+        let floor = block.saturating_mul(2);
+        if self.previous.replace(empty).is_some_and(|n| n > empty) {
+            self.quiet_since = Some(now);
+        }
+        let quiet = now.saturating_duration_since(*self.quiet_since.get_or_insert(now));
+        let extra = if room >= 1024 << 20 { 2 } else if room >= 512 << 20 { 1 } else { 0 };
+        let target = floor.saturating_add(block.saturating_mul(extra));
+        empty >= target.saturating_add(block)
+            && quiet >= Duration::from_secs(5)
+            && self.last_release.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1))
+    }
+}
+
+/// Gradually releases at most one idle spare texture heap per second after 5 s
+/// of quiet spare usage when VRAM headroom shrinks (`40-delusion 5121e31`).
+#[allow(dead_code)]
+pub(crate) fn trim_reserve(room: Option<u64>) {
+    static STATE: std::sync::LazyLock<Mutex<Reserve>> = std::sync::LazyLock::new(Default::default);
+    let Some(room) = room else { return };
+    let empty = empty_spare_bytes();
+    if empty == 0 {
+        return;
+    }
+    let block = block_size();
+    let now = std::time::Instant::now();
+    let eligible = {
+        let mut st = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ok = st.sample(now, empty, room, block);
+        if ok {
+            st.last_release = Some(now);
+            st.previous = Some(empty.saturating_sub(block));
+        }
+        ok
+    };
+    if eligible {
+        request_trim(block);
+    }
+}
+
 /// Whether stranded free space across pooled texture heaps warrants compaction
 /// (`LarpCity #5691` + `26-mandy e9d164e48`): pin minimum floor to `(192 << 20).max(block * 3)`
 /// so small 8/16/32 MiB heaps don't thrash compaction on 16-96 MiB slack (-4.5% FPS / 2.3x hitches).
@@ -1310,6 +1494,9 @@ pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64)> {
 /// for hardware `COPY` DMA uploads or `COPY_DEST` otherwise.
 pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option<(ID3D12Resource, u64)> {
     use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+    if crate::heaps::device_lost() {
+        return None;
+    }
     let allocator = ALLOCATOR.get()?;
     let mut texture = std::ptr::null_mut();
     let mut bytes = 0u64;
@@ -1332,6 +1519,9 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
         )
     };
     if hr.is_err() || texture.is_null() {
+        if hr.is_err() {
+            let _ = crate::heaps::creation_lost(&hr.into(), "a relocated texture's creation");
+        }
         return None;
     }
     // SAFETY: `larp_d3d12ma_relocate` transferred one COM ref to us.
@@ -1441,5 +1631,58 @@ mod tests {
         assert_eq!(super::bucket_target_for(large_non_rtds, 10, true, BLOCK_LOW_VRAM), 1);
         assert_eq!(super::bucket_target_for(large_non_rtds, 6, true, BLOCK_LOW_VRAM), 1);
         assert_eq!(super::bucket_target_for(large_non_rtds, 5, true, BLOCK_LOW_VRAM), 0);
+    }
+
+    #[test]
+    fn compaction_gate_limits_pressure_and_reserve_helpers() {
+        use std::time::{Duration, Instant};
+        use super::{
+            CompactionGate, Reserve, compact_limits, compaction_occupied_bytes,
+            compaction_pressure_for,
+        };
+
+        assert_eq!(compact_limits(false), (32 << 20, 48, 4));
+        assert_eq!(compact_limits(true), (128 << 20, 192, 16));
+
+        let target = 7_000 << 20;
+        // < 10 GiB is proactive; >= 10 GiB preserves COMPACT_NEAR (256 MiB).
+        assert_eq!(compaction_pressure_for(Some((0, target)), 8 << 30), Some(false));
+        assert_eq!(compaction_pressure_for(Some((target + 1, target)), 8 << 30), Some(true));
+        assert_eq!(compaction_pressure_for(Some((target - (256 << 20), target)), 16 << 30), None);
+        assert_eq!(compaction_pressure_for(Some((target - (256 << 20) + 1, target)), 16 << 30), Some(false));
+        assert_eq!(compaction_pressure_for(None, 8 << 30), None);
+
+        let b = BLOCK_LOW_VRAM;
+        assert_eq!(compaction_occupied_bytes(12 * b, 6 * b, 6 * b), 6 * b);
+        assert_eq!(compaction_occupied_bytes(12 * b, 6 * b, 14 * b), 6 * b);
+        assert_eq!(compaction_occupied_bytes(12 * b, 14 * b, 0), 12 * b);
+
+        let mut gate = CompactionGate::default();
+        assert!(gate.ready(10, 40, false));
+        gate.scanned(10, 44, 1);
+        gate.notify_freed();
+        assert!(!gate.ready(11, 43, true));
+        assert!(gate.ready(11, 44, true));
+        let mut frame = 20;
+        for skip in [1u64, 2, 4, 8, 16, 32, 64, 64] {
+            assert!(gate.ready(frame, 44, false));
+            gate.scanned(frame, 44, 0);
+            assert!(!gate.ready(frame + skip, 44, false));
+            frame += skip + 1;
+        }
+        gate.notify_freed();
+        assert!(gate.ready(frame, 44, false));
+
+        let t = Instant::now();
+        let mut r = Reserve::default();
+        assert!(!r.sample(t, 5 * b, 0, b));
+        assert!(!r.sample(t + Duration::from_secs(4), 5 * b, 0, b));
+        assert!(r.sample(t + Duration::from_secs(5), 5 * b, 0, b));
+        r.last_release = Some(t + Duration::from_secs(5));
+        assert!(!r.sample(t + Duration::from_secs(5), 5 * b, 0, b));
+        // Spare consumption resets quiet timer.
+        assert!(!r.sample(t + Duration::from_secs(6), 4 * b, 0, b));
+        assert!(!r.sample(t + Duration::from_secs(10), 4 * b, 0, b));
+        assert!(r.sample(t + Duration::from_secs(11), 4 * b, 0, b));
     }
 }
