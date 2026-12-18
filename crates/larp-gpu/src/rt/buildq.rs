@@ -579,7 +579,7 @@ pub(crate) fn wait_pending(p: &Pending) {
             }
         } else {
             let start = std::time::Instant::now();
-            while unsafe { q.fence.GetCompletedValue() } < v && start.elapsed().as_secs() < 5 {
+            while crate::host::fence_completed_value(&q.fence) < v && start.elapsed().as_secs() < 5 {
                 std::thread::yield_now();
             }
         }
@@ -1134,6 +1134,7 @@ fn launch_ready(
         }
     })();
     if let Err(e) = sent {
+        drop(value);
         crate::host::fail(format_args!("LARP_RT_BUILD_QUEUE=compute: launch failed ({e})"));
     }
     *value += 1;
