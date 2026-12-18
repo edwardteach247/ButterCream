@@ -2363,6 +2363,23 @@ fn coalesce_texture_barriers_tail(shape: [u32; 3], barriers: &mut Vec<Texture>, 
     barriers.extend(out);
 }
 
+/// Coalesces per-subresource texture barriers for a texture of `shape = [mips, slices, planes]`
+/// into `WHOLE` or minimal 3D subresource boxes.
+pub(crate) fn coalesce_texture_barriers(shape: [u32; 3], barriers: &mut Vec<Texture>) {
+    coalesce_texture_barriers_tail(shape, barriers, 0);
+}
+
+#[cfg(test)]
+pub(crate) fn texture_for_test(
+    sync: [u32; 2],
+    access: [u32; 2],
+    layout: [u32; 2],
+    resource: usize,
+    sub: [u32; 6],
+) -> Texture {
+    Texture { sync, access, layout, resource: resource as *mut core::ffi::c_void, sub, flags: 0 }
+}
+
 fn bracket_copy_with(
     list: &HostList,
     texture: &crate::resource::HostTexture,
@@ -4345,6 +4362,26 @@ impl Wait {
             Wait::BufferCopyAfter | Wait::TextureCopyAfter => {
                 Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] }
             }
+            Wait::WindowVisibility if scoped => Global {
+                sync: [
+                    SYNC_COMPUTE_SHADING,
+                    SYNC_ALL_SHADING
+                        | SYNC_EXECUTE_INDIRECT
+                        | SYNC_INDEX_INPUT
+                        | SYNC_COPY
+                        | if raytracing { SYNC_RAYTRACING } else { 0 },
+                ],
+                access: [
+                    ACCESS_UNORDERED_ACCESS,
+                    ACCESS_SHADER_RESOURCE
+                        | ACCESS_UNORDERED_ACCESS
+                        | ACCESS_INDIRECT_ARGUMENT
+                        | ACCESS_VERTEX_BUFFER
+                        | ACCESS_INDEX_BUFFER
+                        | ACCESS_CONSTANT_BUFFER
+                        | ACCESS_COPY_SOURCE,
+                ],
+            },
             Wait::WindowVisibility => Global {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
@@ -4710,6 +4747,14 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     list.set_stage_state(advance_stage_state_on_global(list.stage_state(), g));
     if is_copy_after && loom::hold_copy_after(list, g) {
         copybatch::held();
+        return;
+    }
+    // Post-dispatch waits (`WindowVisibility`, `BlackwellDofAfter`) order the
+    // preceding compute dispatch against future consumers rather than an
+    // immediately following raw host copy: buffer them in Loom so they coalesce
+    // with any subsequent title barrier and avoid prematurely draining unrelated
+    // deferred `owed` / `SYNC_SPLIT` graphics waits between compute dispatches.
+    if matches!(wait, Wait::WindowVisibility | Wait::BlackwellDofAfter) && loom::push_global(list, g) {
         return;
     }
     if !is_copy_after && loom::flush_with_global(list, g) {
@@ -8018,15 +8063,41 @@ mod scoped_copy_tests {
 
     #[test]
     fn window_visibility_and_blackwell_dof_wait_barriers() {
-        let win = Wait::WindowVisibility.global_for_mode(false, false, false);
-        assert_eq!(win.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL]);
-        assert_eq!(win.access, [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
-        assert_eq!(Wait::WindowVisibility.global_for_mode(true, true, true), win);
+        let win_full = Wait::WindowVisibility.global_for_mode(false, false, false);
+        assert_eq!(win_full.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL]);
+        assert_eq!(win_full.access, [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
+        assert!(win_full.global_takes() && win_full.orders_indirect());
+
+        for rt in [false, true] {
+            let win_scoped = Wait::WindowVisibility.global_for_mode(true, rt, false);
+            assert_eq!(win_scoped.sync[0], SYNC_COMPUTE_SHADING);
+            assert_eq!(win_scoped.access[0], ACCESS_UNORDERED_ACCESS);
+            assert_eq!(
+                win_scoped.sync[1] & (SYNC_ALL | SYNC_RENDER_TARGET | SYNC_DEPTH_STENCIL),
+                0
+            );
+            assert_ne!(win_scoped.sync[1] & SYNC_ALL_SHADING, 0);
+            assert_ne!(win_scoped.sync[1] & SYNC_EXECUTE_INDIRECT, 0);
+            assert_ne!(win_scoped.sync[1] & SYNC_INDEX_INPUT, 0);
+            assert_ne!(win_scoped.sync[1] & SYNC_COPY, 0);
+            assert_eq!((win_scoped.sync[1] & SYNC_RAYTRACING) != 0, rt);
+            assert!(win_scoped.global_takes(), "scoped WindowVisibility must pass global_takes");
+            assert!(win_scoped.orders_indirect(), "scoped WindowVisibility must order ExecuteIndirect");
+            let compute = sanitize_compute_global(&win_scoped)
+                .expect("scoped WindowVisibility must survive compute queue sanitization");
+            assert_eq!(compute.sync[0], SYNC_COMPUTE_SHADING);
+            assert_eq!(compute.access[0], ACCESS_UNORDERED_ACCESS);
+            assert_ne!(compute.sync[1] & SYNC_COMPUTE_SHADING, 0);
+            assert_ne!(compute.sync[1] & SYNC_EXECUTE_INDIRECT, 0);
+            assert_eq!(compute.sync[1] & SYNC_INDEX_INPUT, 0);
+            assert!(compute.global_takes() && compute.orders_indirect());
+        }
 
         let dof = Wait::BlackwellDofAfter.global_for_mode(false, false, false);
         assert_eq!(dof.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING]);
         assert_eq!(dof.access, [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE]);
         assert_eq!(Wait::BlackwellDofAfter.global_for_mode(true, true, true), dof);
+        assert!(dof.global_takes());
     }
 
     #[test]
