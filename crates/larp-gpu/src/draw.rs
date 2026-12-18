@@ -962,6 +962,69 @@ struct ListView {
     width: u64,
 }
 
+/// Fast-path guard around `crate::tablefill::add` for diagnostics/card-times-only
+/// counters (all `N` except `N::Dropped` and `N::OddLayouts`). Keeps
+/// `tablefill::add_local` + `cardzones::init_times` out of hot `bind_inner`,
+/// `stage_lists_stand_miss`, and `Sent::constants` under Fat-LTO/PGO (`C21-3`).
+#[inline(always)]
+fn tablefill_add(n: crate::tablefill::N, by: u64) {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::tablefill::add(n, by);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        if STATE.load(Ordering::Relaxed) != 1 {
+            tablefill_add_cold(&STATE, n, by);
+        }
+    }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+#[cold]
+#[inline(never)]
+fn tablefill_add_cold(state: &std::sync::atomic::AtomicU8, n: crate::tablefill::N, by: u64) {
+    let mut s = state.load(Ordering::Relaxed);
+    if s == 0 {
+        s = if crate::cardzones::times() { 2 } else { 1 };
+        state.store(s, Ordering::Relaxed);
+    }
+    if s == 2 {
+        crate::tablefill::add(n, by);
+    }
+}
+
+/// 16-byte-aligned `[usize; 2]` pair (`view_heap, sampler_heap`) so `State::heaps`,
+/// `State::host_heaps`, and `State::heap_tables[i].1` never straddle a 64-byte
+/// cache-line boundary (`+0x38` split in `State::bind_inner`).
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(C, align(16))]
+struct HeapPair([usize; 2]);
+
+impl std::ops::Deref for HeapPair {
+    type Target = [usize; 2];
+
+    #[inline(always)]
+    fn deref(&self) -> &[usize; 2] {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for HeapPair {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [usize; 2] {
+        &mut self.0
+    }
+}
+
+impl PartialEq<[usize; 2]> for HeapPair {
+    #[inline(always)]
+    fn eq(&self, other: &[usize; 2]) -> bool {
+        self.0 == *other
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     hud_radar_group: u8,
@@ -972,7 +1035,7 @@ pub(crate) struct State {
     cull_chain_dispatched: bool,
     pipeline: usize,
     /// View heap, sampler heap.
-    heaps: [usize; 2],
+    heaps: HeapPair,
     graphics: Vec<Root>,
     compute: Vec<Root>,
     /// Reusable inline-16 backing storage for `Root::Constants` slots (graphics, compute).
@@ -1090,7 +1153,7 @@ pub(crate) struct State {
     host_roots: [usize; 2],
     /// The root arguments the host list has under those root signatures.
     sent: Sent,
-    host_heaps: [usize; 2],
+    host_heaps: HeapPair,
     /// Cached `stage::region_in(&host_heap.heap)` for `host_heaps[0]`, updated
     /// once per `SetDescriptorHeaps` instead of queried on every `State::bind`.
     host_heaps_staged: bool,
@@ -1098,7 +1161,7 @@ pub(crate) struct State {
     /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
     /// asked the list about: a bind of the same takes no lock of the list's.
     /// Cached `(list_id, heaps, gpu)` for `heap_buffers` ([0]) and `view_shifts` ([1]).
-    heap_tables: [(u64, [usize; 2], u64); 2],
+    heap_tables: [(u64, HeapPair, u64); 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -3801,10 +3864,11 @@ enum At {
 /// Where a stage's bind reads a table's list ([`State::table_lists`]): the
 /// root parameter, the list's words (the table's, or the stage's own: the
 /// table's with unsigned twins in place, or longer than the table), and
-/// where they lie. Packed to 32 bytes (32-byte aligned) so inline `starts_buf`
-/// entries in `stage_lists` never straddle 64-byte cache-line boundaries.
+/// where they lie. Packed to 32 bytes with 16-byte ABI alignment so stack
+/// arrays in `stage_lists` / `stage_lists_stand_miss` avoid dynamic
+/// `and rsp, -0x20` stack realignment.
 #[derive(Clone, Copy)]
-#[repr(C, align(32))]
+#[repr(C, align(16))]
 struct Placed {
     chunk: usize,
     offset: u64,
@@ -3844,7 +3908,11 @@ impl Source {
 const _: () = {
     assert!(std::mem::size_of::<Source>() == 8);
     assert!(std::mem::size_of::<Placed>() == 32);
-    assert!(std::mem::align_of::<Placed>() == 32);
+    assert!(std::mem::align_of::<Placed>() == 16);
+    assert!(std::mem::align_of::<State>() >= 64);
+    assert!(std::mem::offset_of!(State, heaps) % 16 == 0);
+    assert!(std::mem::offset_of!(State, host_heaps) % 16 == 0);
+    assert!(std::mem::offset_of!(State, heap_tables) % 16 == 0);
 };
 
 /// The staged slots (`crate::descriptor::stage::numbered`) a draw state's
@@ -4607,25 +4675,45 @@ fn constants_or_fill<T>(
 /// `LARP_DIRECT_BUFFERS_HOST` (default ON whenever `LARP_DIRECT_BUFFERS` is active;
 /// `0`/`off`/`false` disables): binds live GPU host copies instead of stale CPU title
 /// memory for promoted buffer views (`Mangrove` `ROOT-VIEWS-FIX-1`).
+#[inline(always)]
 fn direct_buffers_host() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_DIRECT_BUFFERS_HOST").is_ok_and(|v| {
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        let on = !std::env::var("LARP_DIRECT_BUFFERS_HOST").is_ok_and(|v| {
             matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        })
-    })
+        });
+        STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+        on
+    }
+    init()
 }
 
 /// `LARP_DIRECT_SRV_ALIGN`: `4` relaxes direct root-SRV alignment to 4 bytes; default `16`.
+#[inline(always)]
 fn direct_srv_align() -> u64 {
-    static ALIGN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *ALIGN.get_or_init(|| {
-        if std::env::var("LARP_DIRECT_SRV_ALIGN").is_ok_and(|v| v.trim() == "4") {
-            4
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return u64::from(s);
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> u64 {
+        let align = if std::env::var("LARP_DIRECT_SRV_ALIGN").is_ok_and(|v| v.trim() == "4") {
+            4u8
         } else {
-            16
-        }
-    })
+            16u8
+        };
+        STATE.store(align, Ordering::Relaxed);
+        u64::from(align)
+    }
+    init()
 }
 
 const DIRECT_CBV_KEY: u32 = 1 << 30;
@@ -5417,11 +5505,21 @@ impl HeapMirrorPool {
     }
 }
 
+#[inline(always)]
 fn heap_pass_parallel_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(std::env::var("LARP_HEAP_PASS_PAR").ok().as_deref(), Some("0" | "false" | "off"))
-    })
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        let on = !matches!(std::env::var("LARP_HEAP_PASS_PAR").ok().as_deref(), Some("0" | "false" | "off"));
+        STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+        on
+    }
+    init()
 }
 
 /// `LARP_HEAP_PASS_ASYNC` (default ON, `=0` disables): runs the once-per-frame
@@ -5429,54 +5527,93 @@ fn heap_pass_parallel_enabled() -> bool {
 /// thread instead of convoy-blocking all 8 game recording workers on
 /// `WHOLE_PASS.lock()`, synchronizing on `larp-submit` only before a list that
 /// uses the heap is submitted to the GPU.
+#[inline(always)]
 fn heap_pass_async_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !matches!(
-            std::env::var("LARP_HEAP_PASS_ASYNC").ok().as_deref(),
-            Some("0" | "false" | "off" | "no")
-        );
-        if !on {
-            tracing::info!("LARP_HEAP_PASS_ASYNC=0: running heap_pass inline on recording thread");
-        }
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            let on = !matches!(
+                std::env::var("LARP_HEAP_PASS_ASYNC").ok().as_deref(),
+                Some("0" | "false" | "off" | "no")
+            );
+            if !on {
+                tracing::info!("LARP_HEAP_PASS_ASYNC=0: running heap_pass inline on recording thread");
+            }
+            on
+        });
+        STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
         on
-    })
+    }
+    init()
 }
 
 /// `LARP_HEAP_PASS_PREWARM` (default ON; `0`/`off`/`false`/`no` disables):
 /// incrementally mirrors cold buffer descriptors on `larp-heap-pass` during
 /// the loading screen (`world_frames_drawn() == 0`) so World Frame 0 runs a
 /// small incremental delta (~1–3 ms) instead of an 85k–90k-slot `all=true` cliff.
+#[inline(always)]
 fn heap_pass_prewarm_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !matches!(
-            std::env::var("LARP_HEAP_PASS_PREWARM").ok().as_deref(),
-            Some("0" | "false" | "off" | "no")
-        );
-        if !on {
-            tracing::info!("LARP_HEAP_PASS_PREWARM=0: loading-screen heap_pass prewarm disabled");
-        }
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            let on = !matches!(
+                std::env::var("LARP_HEAP_PASS_PREWARM").ok().as_deref(),
+                Some("0" | "false" | "off" | "no")
+            );
+            if !on {
+                tracing::info!("LARP_HEAP_PASS_PREWARM=0: loading-screen heap_pass prewarm disabled");
+            }
+            on
+        });
+        STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
         on
-    })
+    }
+    init()
 }
 
 /// `LARP_VIEW_PASS_CATCHUP` (default ON; `0`/`off` disables; `DropItLikeItsHot`
 /// `viewpass.rs` adapted onto `LARP_HEAP_PASS_ASYNC`): catches up mid-frame
 /// buffer descriptor writes after the frame's async heap pass claimed its stamp,
 /// eliminating 1-frame stale bone/vertex views (ped T-pose / missing weapons).
+#[inline(always)]
 fn view_pass_catchup_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !matches!(
-            std::env::var("LARP_VIEW_PASS_CATCHUP").ok().as_deref(),
-            Some("0" | "false" | "off" | "no")
-        );
-        if !on {
-            tracing::info!("LARP_VIEW_PASS_CATCHUP=0: mid-frame heap buffer catch-up disabled");
-        }
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            let on = !matches!(
+                std::env::var("LARP_VIEW_PASS_CATCHUP").ok().as_deref(),
+                Some("0" | "false" | "off" | "no")
+            );
+            if !on {
+                tracing::info!("LARP_VIEW_PASS_CATCHUP=0: mid-frame heap buffer catch-up disabled");
+            }
+            on
+        });
+        STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
         on
-    })
+    }
+    init()
 }
 
 /// Persistent per-heap buffer view mirror state shared between `run_heap_pass_core`
@@ -7550,7 +7687,7 @@ const SENT_INLINE: usize = 64;
 const SENT_CONST_SLOTS: usize = 4;
 const SENT_WORDS_INLINE: usize = 24;
 
-#[repr(C, align(32))]
+#[repr(C, align(64))]
 #[derive(Clone, Copy)]
 struct InlineConst {
     words: [u32; SENT_WORDS_INLINE],
@@ -7606,28 +7743,45 @@ impl Default for Sent {
 /// Default ON (`LARP_ROOT_ARG_RANGE=0` disables): writes only the changed
 /// `[first..last]` dword span in `Set*Root32BitConstants` instead of
 /// re-emitting the entire root-constant block on every draw.
+#[inline(always)]
 fn root_arg_range_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_ROOT_ARG_RANGE").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            let on = !std::env::var("LARP_ROOT_ARG_RANGE").is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+            });
+            tracing::info!(on, "draw: root-constant delta-range emission (LARP_ROOT_ARG_RANGE)");
+            on
         });
-        tracing::info!(on, "draw: root-constant delta-range emission (LARP_ROOT_ARG_RANGE)");
+        STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
         on
-    })
+    }
+    init()
 }
 
 const _: () = {
-    assert!(std::mem::align_of::<InlineConst>() == 32);
+    assert!(std::mem::size_of::<InlineConst>() == 128);
+    assert!(std::mem::align_of::<InlineConst>() == 64);
     assert!(std::mem::offset_of!(InlineConst, words) == 0);
     assert!(std::mem::align_of::<Sent>() == 64);
     assert!(std::mem::offset_of!(Sent, kinds) == 4);
+    assert!(std::mem::offset_of!(Sent, inline_consts) % 64 == 0);
 };
 
-/// Fused diff-and-update for a 32-byte-aligned [`InlineConst`] (`src.len() <= SENT_WORDS_INLINE`):
+/// Fused diff-and-update for a 64-byte-aligned [`InlineConst`] (`src.len() <= SENT_WORDS_INLINE`):
 /// loads `src` once, returns the minimal changed `[start, end)` span matching
 /// [`constant_diff_span`], and writes the already-loaded registers back into `ic.words[..len]`
-/// without re-loading `src` or branching on `end - start`.
+/// without re-loading `src`. Uses 16-byte SSE2 tails for `9..=12` and `17..=20` so
+/// 8/12/16/20/24-dword blocks perform strictly non-overlapping aligned accesses with
+/// zero 64-byte cache-line splits.
 #[inline(always)]
 fn diff_and_update_inline_const(ic: &mut InlineConst, src: &[u32]) -> Option<(usize, usize)> {
     let len = src.len();
@@ -7641,7 +7795,7 @@ fn diff_and_update_inline_const(ic: &mut InlineConst, src: &[u32]) -> Option<(us
         let dp = ic.words.as_mut_ptr();
         let sp = src.as_ptr();
         if len >= 8 {
-            // SAFETY: `InlineConst` is 32-byte aligned with `words` at offset 0 (`24` `u32`s),
+            // SAFETY: `InlineConst` is 64-byte aligned with `words` at offset 0 (`24` `u32`s),
             // and `8 <= len <= 24` keeps every load/store strictly within `[0, len)`.
             let mask: u32 = unsafe {
                 let a0 = _mm256_load_si256(dp.cast());
@@ -7653,6 +7807,18 @@ fn diff_and_update_inline_const(ic: &mut InlineConst, src: &[u32]) -> Option<(us
                     }
                     _mm256_store_si256(dp.cast(), b0);
                     d0
+                } else if len <= 12 {
+                    let tail = len - 4;
+                    let a1 = _mm_loadu_si128(dp.add(tail).cast());
+                    let b1 = _mm_loadu_si128(sp.add(tail).cast());
+                    let d1 = (!(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(a1, b1))) as u32)) & 0xF;
+                    let m = d0 | (d1 << tail);
+                    if m == 0 {
+                        return None;
+                    }
+                    _mm256_store_si256(dp.cast(), b0);
+                    _mm_storeu_si128(dp.add(tail).cast(), b1);
+                    m
                 } else if len <= 16 {
                     let tail = len - 8;
                     let a1 = _mm256_loadu_si256(dp.add(tail).cast());
@@ -7664,6 +7830,22 @@ fn diff_and_update_inline_const(ic: &mut InlineConst, src: &[u32]) -> Option<(us
                     }
                     _mm256_store_si256(dp.cast(), b0);
                     _mm256_storeu_si256(dp.add(tail).cast(), b1);
+                    m
+                } else if len <= 20 {
+                    let tail = len - 4;
+                    let a1 = _mm256_load_si256(dp.add(8).cast());
+                    let b1 = _mm256_loadu_si256(sp.add(8).cast());
+                    let d1 = (!(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(a1, b1))) as u32)) & 0xFF;
+                    let a2 = _mm_loadu_si128(dp.add(tail).cast());
+                    let b2 = _mm_loadu_si128(sp.add(tail).cast());
+                    let d2 = (!(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(a2, b2))) as u32)) & 0xF;
+                    let m = d0 | (d1 << 8) | (d2 << tail);
+                    if m == 0 {
+                        return None;
+                    }
+                    _mm256_store_si256(dp.cast(), b0);
+                    _mm256_store_si256(dp.add(8).cast(), b1);
+                    _mm_storeu_si128(dp.add(tail).cast(), b2);
                     m
                 } else {
                     let tail = len - 8;
@@ -7764,12 +7946,27 @@ fn constant_diff_span(old: &[u32], new: &[u32]) -> Option<(usize, usize)> {
                 };
                 if len == 8 {
                     d0
+                } else if len <= 12 {
+                    let tail_off = len - 4;
+                    let a = _mm_loadu_si128(op.add(tail_off).cast());
+                    let b = _mm_loadu_si128(np.add(tail_off).cast());
+                    let d1 = (!(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(a, b))) as u32)) & 0xF;
+                    d0 | (d1 << tail_off)
                 } else if len <= 16 {
                     let tail_off = len - 8;
                     let a = _mm256_loadu_si256(op.add(tail_off).cast());
                     let b = _mm256_loadu_si256(np.add(tail_off).cast());
                     let d1 = (!(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(a, b))) as u32)) & 0xFF;
                     d0 | (d1 << tail_off)
+                } else if len <= 20 {
+                    let tail_off = len - 4;
+                    let a1 = _mm256_loadu_si256(op.add(8).cast());
+                    let b1 = _mm256_loadu_si256(np.add(8).cast());
+                    let d1 = (!(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(a1, b1))) as u32)) & 0xFF;
+                    let a2 = _mm_loadu_si128(op.add(tail_off).cast());
+                    let b2 = _mm_loadu_si128(np.add(tail_off).cast());
+                    let d2 = (!(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(a2, b2))) as u32)) & 0xF;
+                    d0 | (d1 << 8) | (d2 << tail_off)
                 } else {
                     let tail_off = len - 8;
                     let a1 = _mm256_loadu_si256(op.add(8).cast());
@@ -7944,11 +8141,31 @@ unsafe fn copy_u32_inline(src: *const u32, dst: *mut u32, n: usize) {
                 _mm_storeu_si128(dst.add(n - 4).cast(), b);
                 return;
             }
+            if n == 8 {
+                _mm256_storeu_si256(dst.cast(), _mm256_loadu_si256(src.cast()));
+                return;
+            }
+            if n <= 12 {
+                let a = _mm256_loadu_si256(src.cast());
+                let b = _mm_loadu_si128(src.add(n - 4).cast());
+                _mm256_storeu_si256(dst.cast(), a);
+                _mm_storeu_si128(dst.add(n - 4).cast(), b);
+                return;
+            }
             if n <= 16 {
                 let a = _mm256_loadu_si256(src.cast());
                 let b = _mm256_loadu_si256(src.add(n - 8).cast());
                 _mm256_storeu_si256(dst.cast(), a);
                 _mm256_storeu_si256(dst.add(n - 8).cast(), b);
+                return;
+            }
+            if n <= 20 {
+                let a = _mm256_loadu_si256(src.cast());
+                let b = _mm256_loadu_si256(src.add(8).cast());
+                let c = _mm_loadu_si128(src.add(n - 4).cast());
+                _mm256_storeu_si256(dst.cast(), a);
+                _mm256_storeu_si256(dst.add(8).cast(), b);
+                _mm_storeu_si128(dst.add(n - 4).cast(), c);
                 return;
             }
             if n <= SENT_WORDS_INLINE {
@@ -8289,14 +8506,14 @@ impl Sent {
     #[cold]
     #[inline(never)]
     fn set_extra(&mut self, c: usize, p: usize, k: u8, value: u64, table: bool) -> bool {
-        use crate::tablefill::{N, add};
+        use crate::tablefill::N;
         let idx = p - SENT_INLINE;
         let extra = &mut self.extra[c];
         if extra.len() <= idx {
             extra.resize(idx + 1, (0, 0));
         }
         if extra[idx] == (k, value) {
-            add(if table { N::RootTablesSame } else { N::RootViewsSame }, 1);
+            tablefill_add(if table { N::RootTablesSame } else { N::RootViewsSame }, 1);
             return false;
         }
         extra[idx] = (k, value);
@@ -8305,23 +8522,23 @@ impl Sent {
 
     #[inline(always)]
     fn record_arg(&mut self, compute: bool, param: u32, kind: Arg, value: u64) -> bool {
-        use crate::tablefill::{N, add};
+        use crate::tablefill::N;
         let table = kind == Arg::Table;
         let c = usize::from(compute);
         let p = param as usize;
         let k = kind as u8;
         if p < SENT_INLINE {
             if self.kinds[c][p] == k && self.values[c][p] == value {
-                add(if table { N::RootTablesSame } else { N::RootViewsSame }, 1);
+                tablefill_add(if table { N::RootTablesSame } else { N::RootViewsSame }, 1);
                 return false;
             }
             self.kinds[c][p] = k;
             self.values[c][p] = value;
-            add(if table { N::RootTables } else { N::RootViews }, 1);
+            tablefill_add(if table { N::RootTables } else { N::RootViews }, 1);
             return true;
         }
         if self.set_extra(c, p, k, value, table) {
-            add(if table { N::RootTables } else { N::RootViews }, 1);
+            tablefill_add(if table { N::RootTables } else { N::RootViews }, 1);
             true
         } else {
             false
@@ -8652,7 +8869,7 @@ impl Sent {
         values: &[u32],
         was_const: bool,
     ) -> Option<(usize, usize)> {
-        use crate::tablefill::{N, add};
+        use crate::tablefill::N;
         let c = usize::from(compute);
         let p = param as usize;
         let range_enabled = self.root_arg_range;
@@ -8687,7 +8904,7 @@ impl Sent {
             if had_words.len() == values.len() {
                 if range_enabled {
                     let Some((s, e)) = constant_diff_span(had_words.as_slice(), values) else {
-                        add(N::RootConstantsSame, 1);
+                        tablefill_add(N::RootConstantsSame, 1);
                         return None;
                     };
                     // SAFETY: `s <= e <= had_words.len() == values.len()`; disjoint slices.
@@ -8695,7 +8912,7 @@ impl Sent {
                     Some((s, e))
                 } else {
                     if had_words.as_slice() == values {
-                        add(N::RootConstantsSame, 1);
+                        tablefill_add(N::RootConstantsSame, 1);
                         return None;
                     }
                     // SAFETY: equal lengths; disjoint slices.
@@ -8706,7 +8923,7 @@ impl Sent {
                 let common = had_words.len().min(values.len());
                 if values.len() <= had_words.len() {
                     let Some((s, e)) = constant_diff_span(&had_words[..common], values) else {
-                        add(N::RootConstantsSame, 1);
+                        tablefill_add(N::RootConstantsSame, 1);
                         return None;
                     };
                     // SAFETY: `s <= e <= values.len() <= had_words.len()`; disjoint slices.
@@ -8739,7 +8956,7 @@ impl Sent {
     /// An open list with the root signature of `param` set; `values` covers
     /// the parameter.
     unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
-        use crate::tablefill::{N, add};
+        use crate::tablefill::N;
         let c = usize::from(compute);
         let p = param as usize;
         let k = Arg::Constants as u8;
@@ -8755,10 +8972,10 @@ impl Sent {
                 let len = values.len();
                 if ic.len as usize == len {
                     let Some((start, end)) = diff_and_update_inline_const(ic, values) else {
-                        add(N::RootConstantsSame, 1);
+                        tablefill_add(N::RootConstantsSame, 1);
                         return;
                     };
-                    add(N::RootConstants, 1);
+                    tablefill_add(N::RootConstants, 1);
                     let (l, count) = (&list.list, (end - start) as u32);
                     // SAFETY: the caller's; D3D12 preserves untouched words outside [start, end).
                     unsafe {
@@ -8785,7 +9002,7 @@ impl Sent {
             self.capture_constants(compute, param, values);
             return;
         }
-        use crate::tablefill::{N, add};
+        use crate::tablefill::N;
         let c = usize::from(compute);
         let p = param as usize;
         let k = Arg::Constants as u8;
@@ -8825,7 +9042,7 @@ impl Sent {
                 if old_len == values.len() {
                     if range_enabled {
                         let Some((s, e)) = constant_diff_span(&buf[..old_len], values) else {
-                            add(N::RootConstantsSame, 1);
+                            tablefill_add(N::RootConstantsSame, 1);
                             return;
                         };
                         // SAFETY: `s < e <= values.len() <= SENT_WORDS_INLINE`, non-overlapping.
@@ -8835,7 +9052,7 @@ impl Sent {
                         (s, e)
                     } else {
                         if &buf[..old_len] == values {
-                            add(N::RootConstantsSame, 1);
+                            tablefill_add(N::RootConstantsSame, 1);
                             return;
                         }
                         unsafe {
@@ -8847,7 +9064,7 @@ impl Sent {
                     let common = old_len.min(values.len());
                     if values.len() <= old_len {
                         let Some((s, e)) = constant_diff_span(&buf[..common], values) else {
-                            add(N::RootConstantsSame, 1);
+                            tablefill_add(N::RootConstantsSame, 1);
                             return;
                         };
                         unsafe {
@@ -8898,7 +9115,7 @@ impl Sent {
             }
             extra[idx].0 = k;
         }
-        add(N::RootConstants, 1);
+        tablefill_add(N::RootConstants, 1);
         let (l, count) = (&list.list, (end - start) as u32);
         // SAFETY: the caller's; D3D12 preserves untouched words outside [start, end).
         unsafe {
@@ -9150,7 +9367,7 @@ impl State {
         *ui_halved = false;
         *cull_chain_dispatched = false;
         *pipeline = 0;
-        *heaps = [0; 2];
+        *heaps = HeapPair([0; 2]);
         graphics.reuse();
         compute.reuse();
         let mut vmask = *vertex_mask;
@@ -9214,9 +9431,9 @@ impl State {
         *host_depth_bias = None;
         *dirty = false;
         *host_roots = [0; 2];
-        *host_heaps = [0; 2];
+        *host_heaps = HeapPair([0; 2]);
         *host_heaps_staged = false;
-        *heap_tables = [(0, [0; 2], 0); 2];
+        *heap_tables = Default::default();
         dynamic.reuse();
         if !held.is_empty() {
             for h in held.drain(..) {
@@ -9971,6 +10188,7 @@ impl State {
                 next[usize::from(samplers)] = h as usize;
             }
         }
+        let next = HeapPair(next);
         if next != self.heaps {
             self.heaps = next;
             self.heap_tables = Default::default();
@@ -10205,7 +10423,7 @@ impl State {
             self.table_slots_dirty[c] |= slot_dirty_lo;
         }
         if filled != 0 {
-            crate::tablefill::add(crate::tablefill::N::Fills, filled);
+            tablefill_add(crate::tablefill::N::Fills, filled);
         }
         if dirty_mask != 0 {
             self.mdei_table_dirty_mask[c] |= dirty_mask;
@@ -10686,7 +10904,7 @@ impl State {
         if downsampled {
             if !kept_heaps {
                 self.host_heaps_staged = false;
-                self.host_heaps = [0; 2];
+                self.host_heaps = HeapPair([0; 2]);
             }
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
@@ -10775,7 +10993,7 @@ impl State {
     pub(crate) fn host_heaps_and_compute_lost(&mut self) {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
-        self.host_heaps = [0; 2];
+        self.host_heaps = HeapPair([0; 2]);
         self.bump_draw_state();
     }
 
@@ -10873,7 +11091,7 @@ impl State {
         self.host_pipeline = 0;
         self.host_depth_bias = None;
         self.host_roots = [0; 2];
-        self.host_heaps = [0; 2];
+        self.host_heaps = HeapPair([0; 2]);
         self.host_heaps_staged = false;
         self.input_vertex = None;
         self.input_index = None;
@@ -12017,28 +12235,28 @@ impl State {
     ) {
         let _zu = larp_tracy::zone_fine!("bind: user_data");
         if dwords_usize <= 64 {
-            #[repr(C, align(32))]
+            #[repr(C, align(16))]
             struct AlignedU32x64([std::mem::MaybeUninit<u32>; 64]);
             let mut stack_buf = AlignedU32x64([const { std::mem::MaybeUninit::uninit() }; 64]);
             let buf_ptr = stack_buf.0.as_mut_ptr().cast::<u32>();
-            // SAFETY: `stack_buf` is 32-byte aligned and holds 64 `u32`s (`256 B`);
-            // rounding the zeroing up to 16/32/64 dwords stays strictly in bounds and
-            // replaces `zero_u32_inline`'s 6 variable-bit branches with 1–2 branches.
+            // SAFETY: `stack_buf` is 16-byte aligned (matching Win64 ABI without
+            // dynamic `and rsp, -0x20`) and holds 64 `u32`s (`256 B`); rounding
+            // zeroing up to 16/32/64 dwords stays strictly in bounds.
             #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
             unsafe {
                 use std::arch::x86_64::*;
                 let z = _mm256_setzero_si256();
                 let p = buf_ptr.cast::<__m256i>();
-                _mm256_store_si256(p, z);
-                _mm256_store_si256(p.add(1), z);
+                _mm256_storeu_si256(p, z);
+                _mm256_storeu_si256(p.add(1), z);
                 if dwords_usize > 16 {
-                    _mm256_store_si256(p.add(2), z);
-                    _mm256_store_si256(p.add(3), z);
+                    _mm256_storeu_si256(p.add(2), z);
+                    _mm256_storeu_si256(p.add(3), z);
                     if dwords_usize > 32 {
-                        _mm256_store_si256(p.add(4), z);
-                        _mm256_store_si256(p.add(5), z);
-                        _mm256_store_si256(p.add(6), z);
-                        _mm256_store_si256(p.add(7), z);
+                        _mm256_storeu_si256(p.add(4), z);
+                        _mm256_storeu_si256(p.add(5), z);
+                        _mm256_storeu_si256(p.add(6), z);
+                        _mm256_storeu_si256(p.add(7), z);
                     }
                 }
             }
@@ -15195,7 +15413,7 @@ impl State {
                 }
             }
             if table_plan.every_slot {
-                crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
+                tablefill_add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
             }
             for &(k, kind, raw) in viewed.iter() {
                 let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind, raw, stores)?;
@@ -15295,22 +15513,22 @@ impl State {
                     Source::TableSlot(s) => {
                         let built = self.built_existing_mut(compute, At::Slot(s));
                         (built.chunk, built.offset, built.ring_quad_abs) = (p.chunk, p.offset, ring_quad);
-                        crate::tablefill::add(crate::tablefill::N::Copied, 1);
+                        tablefill_add(crate::tablefill::N::Copied, 1);
                     }
                     Source::TablePersistent(id) => {
                         let built = self.built_existing_mut(compute, At::Persistent(id));
                         (built.chunk, built.offset, built.ring_quad_abs) = (p.chunk, p.offset, ring_quad);
-                        crate::tablefill::add(crate::tablefill::N::Copied, 1);
+                        tablefill_add(crate::tablefill::N::Copied, 1);
                     }
                     Source::SlotTableSlot(s) => {
                         let built = self.built_existing_mut(compute, At::Slot(s));
                         (built.slot_chunk, built.slot_offset) = (p.chunk, p.offset);
-                        crate::tablefill::add(crate::tablefill::N::Copied, 1);
+                        tablefill_add(crate::tablefill::N::Copied, 1);
                     }
                     Source::SlotTablePersistent(id) => {
                         let built = self.built_existing_mut(compute, At::Persistent(id));
                         (built.slot_chunk, built.slot_offset) = (p.chunk, p.offset);
-                        crate::tablefill::add(crate::tablefill::N::Copied, 1);
+                        tablefill_add(crate::tablefill::N::Copied, 1);
                     }
                     Source::Own(_) => {}
                 }
@@ -15676,9 +15894,9 @@ impl State {
                 }
             };
             if let Some((owed, placed_if_simple)) = fast_placed {
-                crate::tablefill::add(crate::tablefill::N::Found, 1);
+                tablefill_add(crate::tablefill::N::Found, 1);
                 if owed == 0 {
-                    crate::tablefill::add(crate::tablefill::N::Skipped, 1);
+                    tablefill_add(crate::tablefill::N::Skipped, 1);
                 }
                 if let Some(placed) = placed_if_simple {
                     if first_chunk == 0 {
@@ -16009,7 +16227,7 @@ impl State {
             s.carried_slow += 1;
             return Some(());
         }
-        self.stand_carry_entry_miss(ctx, built, stage_ctx_cache, s, i, old, in_range, &record, same_record)
+        self.stand_carry_entry_miss(ctx, built, stage_ctx_cache, s, i, old, in_range, &record.0, same_record)
     }
 
     #[inline(never)]
@@ -16023,7 +16241,7 @@ impl State {
         i: usize,
         old: u32,
         in_range: bool,
-        record: &RawRecord,
+        record: &[u64; 4],
         same_record: bool,
     ) -> Option<()> {
         let k = old & crate::tablefill::INDEX;
@@ -16031,7 +16249,7 @@ impl State {
         let own = Own::of(old);
         let kept = (same_record && (old & UNBUILT) == 0 && own != Own::Place)
             .then(|| (own, unpack_table_slot(built.words[k as usize])));
-        let may_be_bytes = in_range && crate::descriptor::stage::is_carried_bytes_raw(&record.0);
+        let may_be_bytes = in_range && crate::descriptor::stage::is_carried_bytes_raw(record);
         if !may_be_bytes && kept.is_none() && s.unbuilt && !s.reads.has_fast(s.reads_single, s.reads_bits0, k) {
             s.bytes_dirty |= (old & ENTRY_BYTES) != 0;
             let w = (k as usize) >> 6;
@@ -16039,12 +16257,12 @@ impl State {
             built.owed += 1;
             s.owing_lo = s.owing_lo.min(w);
             s.owing_hi = s.owing_hi.max(w + 1);
-            built.records[i] = *record;
+            built.records[i] = RawRecord(*record);
             built.entries[i] = mark_unbuilt(old);
             return Some(());
         }
         let parsed = if in_range {
-            crate::descriptor::parse_raw_record(&record.0)
+            crate::descriptor::parse_raw_record(record)
         } else {
             crate::descriptor::ParsedRecord::Empty
         };
@@ -16078,7 +16296,7 @@ impl State {
             built.owed += 1;
             s.owing_lo = s.owing_lo.min(w);
             s.owing_hi = s.owing_hi.max(w + 1);
-            built.records[i] = *record;
+            built.records[i] = RawRecord(*record);
             built.entries[i] = mark_unbuilt(old);
             return Some(());
         }
@@ -16090,7 +16308,7 @@ impl State {
             let slot_word = &mut built.words[k as usize];
             s.changed |= word != *slot_word;
             *slot_word = word;
-            built.records[i] = *record;
+            built.records[i] = RawRecord(*record);
             built.entries[i] = walked_bytes(old);
             return Some(());
         }
@@ -16189,7 +16407,7 @@ impl State {
         let slot_word = &mut built.words[k as usize];
         s.changed |= packed != *slot_word;
         *slot_word = packed;
-        built.records[i] = *record;
+        built.records[i] = RawRecord(*record);
         built.entries[i] = walked(old, &entry, is_bytes, entry_packed_shift);
         Some(())
     }
@@ -16258,7 +16476,7 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let packed_null = pack_table_word_from(req.shifts, title_null, req.pack_t252);
         #[cfg(not(feature = "diagnostics"))]
-        let mut prev_rec: Option<(RawRecord, ResourceType, bool, Entry, u32)> = None;
+        let mut prev_rec: Option<([u64; 4], ResourceType, bool, Entry, u32)> = None;
         let n_entries = built.entries.len();
         assert!(
             built.words.len() >= n_words
@@ -16289,22 +16507,22 @@ impl State {
             let in_range = all_in_heap || k < req.in_heap;
             let is_read = req.reads.has_fast(reads_single, reads_bits0, k);
             let handle_k = req.table + u64::from(k) * 32;
-            let record = if !in_range {
-                NO_RECORD
+            let record: [u64; 4] = if !in_range {
+                NO_RECORD.0
             } else if is_transient {
                 // SAFETY: an entry of the thread-private transient table in the view heap, 32 bytes.
-                RawRecord(unsafe { (handle_k as *const [u64; 4]).read_unaligned() })
+                unsafe { (handle_k as *const [u64; 4]).read_unaligned() }
             } else {
-                RawRecord(crate::descriptor::read_raw_record(handle_k))
+                crate::descriptor::read_raw_record(handle_k)
             };
-            let may_be_bytes = in_range && crate::descriptor::stage::is_carried_bytes_raw(&record.0);
+            let may_be_bytes = in_range && crate::descriptor::stage::is_carried_bytes_raw(&record);
             if !may_be_bytes && !is_read && unbuilt {
                 let w = (k as usize) >> 6;
                 // SAFETY: `tablefill::entries` guarantees `k < count <= n_words`; checked before loop.
                 unsafe {
                     *owing_ptr.add(w) |= 1u64 << (k & 63);
                     *at_ptr.add(k as usize) = i as u16 + 1;
-                    records_ptr.add(i).write(record);
+                    records_ptr.add(i).write(RawRecord(record));
                     *entries_ptr.add(i) = mark_unbuilt(e);
                 }
                 owed += 1;
@@ -16313,7 +16531,7 @@ impl State {
                 continue;
             }
             let parsed = if in_range {
-                crate::descriptor::parse_raw_record(&record.0)
+                crate::descriptor::parse_raw_record(&record)
             } else {
                 crate::descriptor::ParsedRecord::Empty
             };
@@ -16350,7 +16568,7 @@ impl State {
                 unsafe {
                     *words_ptr.add(k as usize) = word;
                     *at_ptr.add(k as usize) = i as u16 + 1;
-                    records_ptr.add(i).write(record);
+                    records_ptr.add(i).write(RawRecord(record));
                     *entries_ptr.add(i) = walked_bytes(e);
                 }
                 continue;
@@ -16362,7 +16580,7 @@ impl State {
                 unsafe {
                     *owing_ptr.add(w) |= 1u64 << (k & 63);
                     *at_ptr.add(k as usize) = i as u16 + 1;
-                    records_ptr.add(i).write(record);
+                    records_ptr.add(i).write(RawRecord(record));
                     *entries_ptr.add(i) = mark_unbuilt(e);
                 }
                 owed += 1;
@@ -16441,7 +16659,7 @@ impl State {
                             && let Some((pr, pk, pread, pe, ppacked)) = prev_rec
                             && pk == kind
                             && (!is_read || pread)
-                            && record_eq_32(&pr, &record)
+                            && pr == record
                         {
                             Some((pe, Some(ppacked)))
                         } else {
@@ -16531,7 +16749,7 @@ impl State {
             unsafe {
                 *words_ptr.add(k as usize) = packed;
                 *at_ptr.add(k as usize) = i as u16 + 1;
-                records_ptr.add(i).write(record);
+                records_ptr.add(i).write(RawRecord(record));
                 *entries_ptr.add(i) = next_e;
             }
         }
@@ -16559,12 +16777,12 @@ impl State {
             (self.part, req.list_id, self.live.serial(), ctx.heap_key, req.writes);
         (built.counts, built.count, built.layout, built.layout_hdr, built.made) =
             (req.now, count, req.layout, tablefill::layout_header(req.layout), true);
-        tablefill::add(
+        tablefill_add(
             if matches!(req.described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient },
             1,
         );
-        tablefill::add(N::Entries, built.entries.len() as u64);
-        tablefill::add(N::Bytes, built.bytes.len() as u64);
+        tablefill_add(N::Entries, built.entries.len() as u64);
+        tablefill_add(N::Bytes, built.bytes.len() as u64);
         Some(true)
     }
 
@@ -16581,7 +16799,7 @@ impl State {
         // Taken again by the function that built it: a word that changed
         // (a staged view's slot moved) is written with the rest anew, as
         // the draws recorded before read the list where it lies.
-        tablefill::add(N::Retaken, 1);
+        tablefill_add(N::Retaken, 1);
         let stage_ctx = stage_ctx_ref(req.stage_ctx_cache, req.now.moved);
         let owing_words = built.word_len.div_ceil(64);
         if built.owing.len() != owing_words {
@@ -16723,10 +16941,10 @@ impl State {
         let need_opened = opened && (built.lasts_mask & LASTS_MASK_OPENING) != 0;
         if need_emptied || need_opened {
             if need_emptied {
-                tablefill::add(N::Emptied, 1);
+                tablefill_add(N::Emptied, 1);
             }
             if need_opened {
-                tablefill::add(N::Opened, 1);
+                tablefill_add(N::Opened, 1);
             }
             let owing_words = built.word_len.div_ceil(64);
             if built.owing.len() != owing_words {
@@ -16853,7 +17071,7 @@ impl State {
         now_shift_epoch: u64,
         built: &mut Built,
     ) -> bool {
-        use crate::tablefill::{self, N};
+        use crate::tablefill::N;
         if (built.stage_domains & crate::descriptor::stage::DOMAIN_SHARED_FRAMED) != 0
             || built.heap != heap_key
             || built.writes != writes
@@ -16908,7 +17126,7 @@ impl State {
         built.found.clear();
         Self::stand_reowe_all(built, now);
         (built.part, built.list, built.live) = (self.part, list_id, self.live.serial());
-        tablefill::add(N::Found, 1);
+        tablefill_add(N::Found, 1);
         true
     }
 
@@ -17023,6 +17241,82 @@ impl State {
         Some(())
     }
 
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn stand_carry_unclean_loop<'a>(
+        &mut self,
+        ctx: &ListEntryCtx<'_>,
+        host: &'a crate::descriptor::host::HostHeap,
+        shifts_cache: &mut Option<&'a [std::sync::atomic::AtomicU8]>,
+        built: &mut Built,
+        stage_ctx_cache: &mut Option<crate::descriptor::stage::StageLookupCtx>,
+        n_entries: usize,
+        table: u64,
+        first: u32,
+        in_heap: u32,
+        list_id: u64,
+        now: &'a Counts,
+        reads: &'a Reads<'a>,
+        reads_single: bool,
+        reads_bits0: u64,
+        owing_words: usize,
+        all_in_heap: bool,
+        counts_clean: bool,
+        shifts_clean: bool,
+        emptied: bool,
+        opened: bool,
+        pack_t252: bool,
+        unbuilt: bool,
+        init_dynamic_slots: bool,
+        touched_counts: &mut bool,
+    ) -> Option<(u64, bool, bool, bool, bool, u8, usize, usize)> {
+        let mut carry = CarryLoopState {
+            shifts: get_shifts(shifts_cache, host, pack_t252),
+            table,
+            first,
+            in_heap,
+            list_id,
+            now,
+            reads,
+            reads_single,
+            reads_bits0,
+            hv_range: None,
+            title_null: host.title_null(),
+            owing_words,
+            owing_lo: usize::MAX,
+            owing_hi: 0,
+            carried_slow: 0,
+            lasts_mask: 0,
+            all_in_heap,
+            counts_clean,
+            shifts_clean,
+            emptied,
+            opened,
+            pack_t252,
+            unbuilt,
+            has_packed_shift: false,
+            has_dynamic_slots: init_dynamic_slots,
+            changed: false,
+            bytes_dirty: false,
+            touched_counts: false,
+        };
+        for i in 0..n_entries {
+            self.stand_carry_entry_unclean(ctx, built, stage_ctx_cache, &mut carry, i)?;
+        }
+        *touched_counts |= carry.touched_counts;
+        Some((
+            carry.carried_slow,
+            carry.changed,
+            carry.bytes_dirty,
+            carry.has_packed_shift,
+            carry.has_dynamic_slots,
+            carry.lasts_mask,
+            carry.owing_lo,
+            carry.owing_hi,
+        ))
+    }
+
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn stand(
@@ -17114,10 +17408,15 @@ impl State {
                     && built.word_len <= built.words.len()
                     && built.word_len <= built.at.len();
                 if !shape_ok {
-                    once!(
-                        built.count,
-                        "descriptor tables: carried transient table shape mismatched its backing vectors; rebuilding"
-                    );
+                    #[cold]
+                    #[inline(never)]
+                    fn warn_carried_shape_mismatch_cold(count: u32) {
+                        once!(
+                            count,
+                            "descriptor tables: carried transient table shape mismatched its backing vectors; rebuilding"
+                        );
+                    }
+                    warn_carried_shape_mismatch_cold(built.count);
                 }
                 shape_ok
             };
@@ -17147,40 +17446,6 @@ impl State {
                     all_in_heap && counts_clean && shifts_clean && !cfg!(feature = "diagnostics");
                 let (reads_single, reads_bits0) = reads.fast_keys();
                 let init_dynamic_slots = built.has_dynamic_slots;
-                macro_rules! make_carry {
-                    ($owed_lo:expr, $owed_hi:expr, $bdirty:expr) => {
-                        CarryLoopState {
-                            shifts: get_shifts!(),
-                            table,
-                            first,
-                            in_heap,
-                            list_id,
-                            now: &now,
-                            reads: &reads,
-                            reads_single,
-                            reads_bits0,
-                            hv_range: None,
-                            title_null: host.title_null(),
-                            owing_words,
-                            owing_lo: $owed_lo,
-                            owing_hi: $owed_hi,
-                            carried_slow: 0,
-                            lasts_mask: 0,
-                            all_in_heap,
-                            counts_clean,
-                            shifts_clean,
-                            emptied,
-                            opened,
-                            pack_t252,
-                            unbuilt,
-                            has_packed_shift: false,
-                            has_dynamic_slots: init_dynamic_slots,
-                            changed: false,
-                            bytes_dirty: $bdirty,
-                            touched_counts: false,
-                        }
-                    };
-                }
                 let (carried, changed, bytes_dirty, has_packed_shift, has_dynamic_slots, lasts_mask, owing_lo, owing_hi) = if fast_carry_ok {
                     // Tight Zen 4 Op-Cache fast carry loop: compare each 32-byte record
                     // directly via `record_eq_32_ptr` without copying `raw` on hits,
@@ -17238,11 +17503,14 @@ impl State {
                             }
                         }
                         non_fast += 1;
+                        // Hold stack-local `raw` as `[u64; 4]` (align 8, not 32B `RawRecord`)
+                        // so `stage_lists_stand_miss` avoids dynamic `and rsp, -0x20` while
+                        // `built.records: Vec<RawRecord>` keeps 32-byte heap alignment.
                         // SAFETY: `rec_ptr` and `src_ptr` are valid 32-byte reads as above.
-                        let raw = unsafe { if same_record { *rec_ptr } else { RawRecord(src_ptr.read_unaligned()) } };
+                        let raw: [u64; 4] = unsafe { if same_record { (*rec_ptr).0 } else { src_ptr.read_unaligned() } };
                         if !same_record
                             && unbuilt
-                            && !crate::descriptor::stage::is_carried_bytes_raw(&raw.0)
+                            && !crate::descriptor::stage::is_carried_bytes_raw(&raw)
                             && !reads.has_fast(reads_single, reads_bits0, k)
                         {
                             bytes_dirty |= (old & ENTRY_BYTES) != 0;
@@ -17250,7 +17518,7 @@ impl State {
                             // SAFETY: `k < count <= word_len` and `i < n_entries`.
                             unsafe {
                                 *owing_ptr.add(w) |= 1u64 << (k & 63);
-                                *rec_ptr = raw;
+                                *rec_ptr = RawRecord(raw);
                                 *entries_ptr.add(i) = mark_unbuilt(old);
                             }
                             owed += 1;
@@ -17319,32 +17587,48 @@ impl State {
                         )
                     }
                 } else {
-                    let mut carry = make_carry!(usize::MAX, 0, false);
-                    for i in 0..n_entries {
-                        self.stand_carry_entry_unclean(&ctx, built, stage_ctx_cache, &mut carry, i)?;
-                    }
-                    touched_counts |= carry.touched_counts;
-                    (
-                        carry.carried_slow,
-                        carry.changed,
-                        carry.bytes_dirty,
-                        carry.has_packed_shift,
-                        carry.has_dynamic_slots,
-                        carry.lasts_mask,
-                        carry.owing_lo,
-                        carry.owing_hi,
-                    )
+                    self.stand_carry_unclean_loop(
+                        &ctx,
+                        host,
+                        &mut shifts_cache,
+                        built,
+                        stage_ctx_cache,
+                        n_entries,
+                        table,
+                        first,
+                        in_heap,
+                        list_id,
+                        &now,
+                        &reads,
+                        reads_single,
+                        reads_bits0,
+                        owing_words,
+                        all_in_heap,
+                        counts_clean,
+                        shifts_clean,
+                        emptied,
+                        opened,
+                        pack_t252,
+                        unbuilt,
+                        init_dynamic_slots,
+                        &mut touched_counts,
+                    )?
                 };
                 built.has_packed_shift = has_packed_shift;
                 built.has_dynamic_slots = has_dynamic_slots;
                 if bytes_dirty {
-                    built.clear_bytes();
-                    for idx in 0..built.entries.len() {
-                        let e = built.entries[idx];
-                        if (e & ENTRY_BYTES) != 0 {
-                            built.push_byte_slot((e & tablefill::INDEX) as TableSlot);
+                    #[cold]
+                    #[inline(never)]
+                    fn rebuild_built_bytes_cold(built: &mut Built) {
+                        built.clear_bytes();
+                        for idx in 0..built.entries.len() {
+                            let e = built.entries[idx];
+                            if (e & ENTRY_BYTES) != 0 {
+                                built.push_byte_slot((e & crate::tablefill::INDEX) as TableSlot);
+                            }
                         }
                     }
+                    rebuild_built_bytes_cold(built);
                 }
                 built.lasts_mask = lasts_mask;
                 if built.owed == 0 {
@@ -17373,12 +17657,12 @@ impl State {
                     (self.part, list_id, self.live.serial(), heap_key, writes);
                 // `from_before` already verified `built.layout_hdr` matched `layout`.
                 (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
-                tablefill::add(N::BuiltTransient, 1);
-                tablefill::add(N::Entries, built.entries.len() as u64);
-                tablefill::add(N::Bytes, built.bytes.len() as u64);
-                tablefill::add(N::Carries, 1);
-                tablefill::add(N::Carried, carried);
-                tablefill::add(N::CarriesInPlace, u64::from(!changed));
+                tablefill_add(N::BuiltTransient, 1);
+                tablefill_add(N::Entries, built.entries.len() as u64);
+                tablefill_add(N::Bytes, built.bytes.len() as u64);
+                tablefill_add(N::Carries, 1);
+                tablefill_add(N::Carried, carried);
+                tablefill_add(N::CarriesInPlace, u64::from(!changed));
                 // (The work owed by the carried entries this stage reads: below,
                 // as a standing list's; not that of the entries found anew,
                 // whose work this build did.)
@@ -17431,8 +17715,8 @@ impl State {
         if built.owed == 0 {
             built.found.clear();
             if stands {
-                tablefill::add(N::Found, 1);
-                tablefill::add(N::Skipped, 1);
+                tablefill_add(N::Found, 1);
+                tablefill_add(N::Skipped, 1);
             }
             return Some(touched_counts);
         }
@@ -17560,10 +17844,10 @@ impl State {
         if !stands {
             // (A list just built: not a bind of an untouched standing list.)
         } else if worked == 0 {
-            tablefill::add(N::Found, 1);
+            tablefill_add(N::Found, 1);
         } else {
-            tablefill::add(N::Worked, 1);
-            tablefill::add(N::WorkedEntries, worked);
+            tablefill_add(N::Worked, 1);
+            tablefill_add(N::WorkedEntries, worked);
         }
         Some(touched_counts || worked > 0)
     }
@@ -17587,7 +17871,7 @@ impl State {
         word: u32,
         was_bytes: bool,
     ) {
-        use crate::tablefill::{self, N};
+        use crate::tablefill::N;
         let found = if was_bytes {
             bytes_word(list, host, handle, entry_kind(old))
         } else {
@@ -17597,7 +17881,7 @@ impl State {
                 .filter(|e| e.own == Own::of(old))
                 .map(|e| pack_table_word(host, e.word, packed_t252_fast()))
         };
-        tablefill::add(N::CarryCompared, 1);
+        tablefill_add(N::CarryCompared, 1);
         if found == Some(word) {
             return;
         }
@@ -17606,10 +17890,10 @@ impl State {
         // in the thread's new set, and the list's word shows the same view
         // until the list ends (`stage::moved`), as a standing list's does.
         if !was_bytes && Own::of(old) == Own::None && crate::descriptor::stage::of_ended_set(word) {
-            tablefill::add(N::CarrySetEnded, 1);
+            tablefill_add(N::CarrySetEnded, 1);
             return;
         }
-        tablefill::add(N::CarryDifferent, 1);
+        tablefill_add(N::CarryDifferent, 1);
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
             let record = match crate::descriptor::read_parsed_record(handle).1 {
@@ -18563,7 +18847,7 @@ impl State {
         if cacheable && matches!(steady, Some(Steady::Held { .. } | Steady::Any)) {
             self.byte_views.insert((heap_key, raw), (index, list_id));
         }
-        crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
+        tablefill_add(crate::tablefill::N::ByteViews, 1);
         Some(index)
     }
 
@@ -24437,7 +24721,7 @@ mod retained_capacity_tests {
     #[test]
     fn logical_state_roundtrip() {
         let mut s = Box::<State>::default();
-        s.heaps = [0x1111_0000, 0x2222_0000];
+        s.heaps = HeapPair([0x1111_0000, 0x2222_0000]);
         s.set_topology(4);
         s.set_viewports(&[D3D12_VIEWPORT {
             TopLeftX: 0.0,
@@ -24563,7 +24847,7 @@ impl LogicalState {
         self.ui_halved = s.ui_halved;
         self.cull_chain_dispatched = s.cull_chain_dispatched;
         self.pipeline = s.pipeline;
-        self.heaps = s.heaps;
+        self.heaps = s.heaps.0;
         for c in 0..2 {
             let src_roots = if c == 1 { &s.compute } else { &s.graphics };
             let dst_roots = &mut self.roots[c];
@@ -24696,7 +24980,7 @@ impl LogicalState {
         // Restore quad mask AFTER `set_pipeline` (which clears `quad_mask`).
         s.quad_mask = self.quad_mask;
         s.quad_classed = None;
-        s.heaps = self.heaps;
+        s.heaps = HeapPair(self.heaps);
         s.heap_tables = Default::default();
         for c in 0..2 {
             let dst_roots = if c == 1 { &mut s.compute } else { &mut s.graphics };
@@ -25032,7 +25316,7 @@ impl State {
         self.host_pipeline = 0;
         self.host_depth_bias = None;
         self.host_roots = [0; 2];
-        self.host_heaps = [0; 2];
+        self.host_heaps = HeapPair([0; 2]);
         self.host_heaps_staged = false;
         self.input_vertex = None;
         self.input_index = None;
@@ -25191,8 +25475,21 @@ impl State {
     }
 
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
-        static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let skip_enabled = *SKIP.get_or_init(|| std::env::var_os("LARP_RAYMISS_SKIP").is_none_or(|v| v != "0"));
+        static SKIP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        let skip_enabled = match SKIP.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                #[cold]
+                #[inline(never)]
+                fn init(slot: &std::sync::atomic::AtomicU8) -> bool {
+                    let on = std::env::var_os("LARP_RAYMISS_SKIP").is_none_or(|v| v != "0");
+                    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+                    on
+                }
+                init(&SKIP)
+            }
+        };
         sky_miss_should_skip(
             skip_enabled,
             crate::rt::active(),
@@ -25206,13 +25503,24 @@ impl State {
     /// image is cleared to zero so rays that found nothing do not show stale or aliased bytes
     /// (ported from `09-darner`, GPL-3.0-or-later).
     fn clear_miss_image(&mut self, list: &HostList, p: &HostPipeline) {
-        static CLEAR_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let on = *CLEAR_ON.get_or_init(|| {
-            let v = std::env::var("LARP_RAYMISS_CLEAR")
-                .or_else(|_| std::env::var("DARNER_RAYMISS_CLEAR"))
-                .ok();
-            miss_clear_asked(v.as_deref())
-        });
+        static CLEAR_ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        let on = match CLEAR_ON.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                #[cold]
+                #[inline(never)]
+                fn init(slot: &std::sync::atomic::AtomicU8) -> bool {
+                    let v = std::env::var("LARP_RAYMISS_CLEAR")
+                        .or_else(|_| std::env::var("DARNER_RAYMISS_CLEAR"))
+                        .ok();
+                    let on = miss_clear_asked(v.as_deref());
+                    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+                    on
+                }
+                init(&CLEAR_ON)
+            }
+        };
         if !on {
             return;
         }
@@ -25343,10 +25651,21 @@ impl State {
             Role::Miss => self.miss_layer(p),
             _ => 0,
         };
-        static ALPHA_TOO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let alpha_too = *ALPHA_TOO.get_or_init(|| {
-            !std::env::var("LARP_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0")
-        });
+        static ALPHA_TOO: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        let alpha_too = match ALPHA_TOO.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                #[cold]
+                #[inline(never)]
+                fn init(slot: &std::sync::atomic::AtomicU8) -> bool {
+                    let on = !std::env::var("LARP_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0");
+                    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+                    on
+                }
+                init(&ALPHA_TOO)
+            }
+        };
         if role == Role::Miss
             && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA))
         {
@@ -25504,8 +25823,21 @@ impl State {
                             })
                     })
                 };
-                static GLASS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                let glass = *GLASS.get_or_init(|| std::env::var("LARP_MISS_GLASS_DEPTH").map_or(true, |v| v.trim() != "0"));
+                static GLASS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+                let glass = match GLASS.load(Ordering::Relaxed) {
+                    1 => false,
+                    2 => true,
+                    _ => {
+                        #[cold]
+                        #[inline(never)]
+                        fn init(slot: &std::sync::atomic::AtomicU8) -> bool {
+                            let on = std::env::var("LARP_MISS_GLASS_DEPTH").map_or(true, |v| v.trim() != "0");
+                            slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+                            on
+                        }
+                        init(&GLASS)
+                    }
+                };
                 if layer == crate::ambient::MISS_OPAQUE || (glass && layer == crate::ambient::MISS_ALPHA) {
                     table_depth().or_else(usual).or_else(scanned)
                 } else {
@@ -26246,8 +26578,19 @@ fn reflection_rates_word() -> u32 {
     if !larp_shader::emit::reflection_quality() || !crate::dlss::rr_active() {
         return 0;
     }
-    static RATES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *RATES.get_or_init(|| parse_reflection_rates(std::env::var("LARP_REFLECTION_RATES").ok().as_deref()))
+    static RATES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+    let v = RATES.load(Ordering::Relaxed);
+    if v != u32::MAX {
+        return v;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init(slot: &std::sync::atomic::AtomicU32) -> u32 {
+        let v = parse_reflection_rates(std::env::var("LARP_REFLECTION_RATES").ok().as_deref());
+        slot.store(v, Ordering::Relaxed);
+        v
+    }
+    init(&RATES)
 }
 
 #[inline]
