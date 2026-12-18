@@ -58,6 +58,16 @@ pub fn set_host_gpu(vendor: u32, device: u32) {
 /// Active host AMD generation. Falls back to `host_amd()` / `host_rdna2()` when
 /// [`set_host_gpu`] has not been called yet.
 pub fn host() -> Generation {
+    #[cfg(test)]
+    if let Some(amd) = super::lower::test_host_amd() {
+        return if !amd {
+            Generation::NotAmd
+        } else if super::host_rdna2() {
+            Generation::Rdna2
+        } else {
+            Generation::Other
+        };
+    }
     match HOST.load(Ordering::Relaxed) {
         0 => Generation::NotAmd,
         1 => Generation::Older,
@@ -79,7 +89,36 @@ pub fn host() -> Generation {
 
 /// Whether the active host is an AMD GPU.
 pub fn on() -> bool {
+    #[cfg(test)]
+    if let Some(amd) = super::lower::test_host_amd() {
+        return amd;
+    }
     host() != Generation::NotAmd || super::host_amd()
+}
+
+/// Programs whose texture size queries keep the texture's own heap handle on AMD hosts
+/// (`Lower::size_view_handle`), as on every other host (`47-clancy-larp 220be5e`, `W12D-1`).
+/// `amdxc64` crashes compiling pipelines for these four ray-traced ped-head resolves
+/// (`ped_standard_head` and `ped_standard_lod_head`) when `getDimensions` takes a separate
+/// non-uniform handle. Must remain sorted for `binary_search`.
+const SHARED_TEXTURE_SIZES: &[u64] = &[
+    0x203f_78ef_ece5_bbdf, // ped_standard_lod_head:CS_RaytracingResolve_b1139868
+    0x4e69_dc87_70bf_27fc, // ped_standard_lod_head:CS_RaytracingResolve_ae7b7f3c
+    0xa126_6cc7_391a_e0d6, // ped_standard_head:CS_RaytracingResolve_b1139868
+    0xa732_84b6_0aa3_03ed, // ped_standard_head:CS_RaytracingResolve_ae7b7f3c
+];
+
+/// Whether program `hash` must keep the texture's own heap handle for `getDimensions` on AMD.
+pub fn shared_texture_sizes(hash: u64) -> bool {
+    SHARED_TEXTURE_SIZES.binary_search(&hash).is_ok()
+}
+
+/// Whether texture `getDimensions` queries take a dedicated non-uniform heap handle on the
+/// active host: enabled on AMD RDNA 3/4, disabled on RDNA 2 (where `amdxc64` crashes on 16+
+/// RX 6000 RT resolve compute pipelines) and non-AMD hosts (`47-clancy-larp b5137d1` +
+/// `04-jaxe 519df9f`, `W12D-1`).
+pub fn separate_texture_size_handles() -> bool {
+    on() && !super::host_rdna2() && host() != Generation::Rdna2
 }
 
 /// Raw source text of this module, hashed into the shader cache key only on AMD hosts.
@@ -102,5 +141,32 @@ mod tests {
         assert_eq!(generation_of(AMD, 0x73BF), Generation::Rdna2);
         assert_eq!(generation_of(AMD, 0x731F), Generation::Older);
         assert_eq!(generation_of(AMD, 0x15BF), Generation::Other);
+    }
+
+    #[test]
+    fn separate_texture_size_handles_skips_rdna2_non_amd_and_ped_head_resolves() {
+        assert!(SHARED_TEXTURE_SIZES.windows(2).all(|w| w[0] < w[1]));
+        for hash in [
+            0xa126_6cc7_391a_e0d6u64,
+            0xa732_84b6_0aa3_03ed,
+            0x203f_78ef_ece5_bbdf,
+            0x4e69_dc87_70bf_27fc,
+        ] {
+            assert!(shared_texture_sizes(hash), "missing {hash:#018x}");
+        }
+        assert!(!shared_texture_sizes(0x0123_4567_89ab_cdef));
+
+        let check = |amd: bool, rdna2: bool| {
+            let prev_amd = super::super::lower::TEST_HOST_AMD.replace(Some(amd));
+            let prev_rdna2 = super::super::lower::TEST_HOST_RDNA2.replace(Some(rdna2));
+            let res = separate_texture_size_handles();
+            super::super::lower::TEST_HOST_RDNA2.set(prev_rdna2);
+            super::super::lower::TEST_HOST_AMD.set(prev_amd);
+            res
+        };
+        assert!(!check(false, false));
+        assert!(!check(false, true));
+        assert!(!check(true, true));
+        assert!(check(true, false));
     }
 }

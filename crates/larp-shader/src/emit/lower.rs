@@ -7327,7 +7327,16 @@ pub fn set_host_amd(on: bool) {
 
 /// Whether the host GPU is AMD's ([`set_host_amd`]).
 pub fn host_amd() -> bool {
+    #[cfg(test)]
+    if let Some(amd) = TEST_HOST_AMD.get() {
+        return amd;
+    }
     HOST_AMD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(super) fn test_host_amd() -> Option<bool> {
+    TEST_HOST_AMD.get()
 }
 
 /// AMD-only native float forms (`LARP_AMD_NATIVE_FLOAT`, `44-lumegx-rdna1 6548792`, W9D+-4).
@@ -7338,6 +7347,10 @@ pub(super) fn native_float() -> bool {
 
 #[cfg(test)]
 thread_local! {
+    /// For tests on this thread: [`host_amd`] as given, whatever [`set_host_amd`] says.
+    pub(super) static TEST_HOST_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: [`host_rdna2`] as given, whatever [`set_host_rdna2`] says.
+    pub(super) static TEST_HOST_RDNA2: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// For tests on this thread: [`host_amd_windows`] as given, whatever
     /// [`set_host_amd`] and `on_wine` say.
     pub(super) static TEST_HOST_AMD_WINDOWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -7369,13 +7382,21 @@ pub fn set_host_rdna2(rdna2: bool) {
 
 /// Whether the host GPU needs RDNA 2-specific descriptor-heap workarounds ([`set_host_rdna2`]).
 pub fn host_rdna2() -> bool {
+    #[cfg(test)]
+    if let Some(rdna2) = TEST_HOST_RDNA2.get() {
+        return rdna2;
+    }
     HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Sorted list of program hashes whose dynamic descriptor-heap handles must be marked
 /// non-uniform on Windows AMD RDNA 2 (`amdxc64.dll`), preventing GPU page faults on
-/// first-cutscene / damage-effect compute dispatches (`37-legend d2447ea`).
-const RDNA2_HEAP_NONUNIFORM: &[u64] = &[0x3e28_ebd6_128b_d351];
+/// projected decals (`0x3e28_ebd6_128b_d351`, `37-legend d2447ea`) and indirect lighting
+/// (`0x3e7c_51f5_a390_d0f0`, `04-jaxe 7509446`, `W12D-1`).
+const RDNA2_HEAP_NONUNIFORM: &[u64] = &[
+    0x3e28_ebd6_128b_d351,
+    0x3e7c_51f5_a390_d0f0,
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NonUniformOverride {
@@ -17253,10 +17274,11 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         // Measured: the entry is a view of the host's with a size.
-        // Use a dedicated non-uniform handle so AMD's `amdxc64` never merges
-        // `getDimensions` with a uniform load handle (null read at 0x8, +0x861b9f).
+        // Use a dedicated non-uniform handle where required so AMD's `amdxc64` never merges
+        // `getDimensions` with a uniform load handle (null read at 0x8, +0x861b9f), while
+        // preserving shared texture handles on RDNA 2 and RX 7000 ped-head resolves (`W12D-1`).
         self.note_slot(&src);
-        let h = self.size_view_handle(site, &src, props)?;
+        let h = self.size_view_handle(site, &src, props, image.is_none())?;
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
@@ -17758,16 +17780,25 @@ impl<'a> Lower<'a> {
     }
 
     /// A dedicated non-uniform handle for `dx.op.getDimensions` on a loaded
-    /// descriptor view on non-NVIDIA hosts. AMD's `amdxc64` crashes (`+0x861b9f`,
+    /// descriptor view where required. AMD's `amdxc64` crashes (`+0x861b9f`,
     /// null read at 0x8) when `getDimensions` shares a uniform heap handle with
-    /// buffer loads; NVIDIA handles shared uniform handles without waterfalling.
+    /// buffer loads; on AMD RDNA 3/4, texture size queries take a dedicated handle
+    /// too (`amd::separate_texture_size_handles()`), except on RDNA 2 (where 16+
+    /// RX 6000 RT resolves crash) and the four RX 7000 ped-head RT resolves
+    /// (`amd::shared_texture_sizes()`, `47-clancy-larp b5137d1+220be5e`, `W12D-1`).
+    /// Waterfall loads always go through `self.handle`.
     fn size_view_handle(
         &mut self,
         site: Site,
         src: &Source,
         props: (u32, u32),
+        buffer: bool,
     ) -> Result<V, Why> {
-        if !host_nvidia()
+        let own_texture_size = super::amd::separate_texture_size_handles()
+            && !super::amd::shared_texture_sizes(super::by_hash::current_hash());
+        let separate = if buffer { !host_nvidia() } else { own_texture_size };
+        if separate
+            && !self.x.res.waterfall.loads.contains(&site)
             && let Source::Loaded { load, first } = src
         {
             let index = self.heap_index(*load, *first, false)?;
@@ -22943,7 +22974,7 @@ impl<'a> Lower<'a> {
             // out reads 1 (UAVs: one level).
             // Use `size_view_handle` so AMD `amdxc64` never merges `getDimensions`
             // with a uniform load handle (`#1723`, `+0x861b9f`).
-            let h = self.size_view_handle(site, src, props)?;
+            let h = self.size_view_handle(site, src, props, false)?;
             let mip = if uav {
                 self.s.m.undef(self.s.t.i32)
             } else {
@@ -23061,7 +23092,7 @@ impl<'a> Lower<'a> {
             let read_coords = if op == 81 { spatial } else { coords };
             // Dedicated `getDimensions` handle when `*unorm` queries level 0 size (`#1723`).
             let unorm_size_h = if *unorm {
-                Some(self.size_view_handle(site, src, load_props)?)
+                Some(self.size_view_handle(site, src, load_props, false)?)
             } else {
                 None
             };
@@ -23185,7 +23216,7 @@ impl<'a> Lower<'a> {
                 && let [w0, w1, w2, w3, ..] = w[..]
                 && point_rounds(w0, w2)
             {
-                let size_h = self.size_view_handle(site, src, load_props)?;
+                let size_h = self.size_view_handle(site, src, load_props, false)?;
                 let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
                 let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
                 let zero = self.s.m.i32(0);
@@ -23344,7 +23375,7 @@ impl<'a> Lower<'a> {
                         args.push(clamp);
                         Some(("sampleGrad.f32", 63))
                     } else {
-                        let size_h = self.size_view_handle(site, src, load_props)?;
+                        let size_h = self.size_view_handle(site, src, load_props, false)?;
                         let i32t = self.s.t.i32;
                         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
                         let z = self.s.m.i32(0);
@@ -23447,7 +23478,7 @@ impl<'a> Lower<'a> {
                         let max_safe_lod = self.s.m.f32(31.0f32.to_bits());
                         let lod = self.binary(36, lod, max_safe_lod); // bound before FpToUi
                         let lod = self.unary(26, lod); // round to nearest
-                        let size_h = self.size_view_handle(site, src, load_props)?;
+                        let size_h = self.size_view_handle(site, src, load_props, false)?;
                         let mip_raw = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
                         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
                         let zero_i = self.s.m.i32(0);

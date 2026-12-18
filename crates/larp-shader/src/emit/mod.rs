@@ -150,6 +150,7 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+pub use amd::separate_texture_size_handles;
 pub use bitcode::opt::scene_opt_enabled;
 pub use by_hash::{
     glass_rays, glass_rays_refused, reflection_program, reflection_quality,
@@ -1845,11 +1846,12 @@ fn kills_go_on_read() -> &'static (NoLiveQuads, Vec<String>) {
 /// Pixel programs known to cause `0x887A0006` device removals or tinted-glass
 /// rendering faults on AMD Windows drivers (`amdxc64.dll`) unless killed lanes exit
 /// immediately (`without_live_quads`). Must remain sorted for `binary_search`.
-const AMD_UNSAFE_KILLS_GO_ON: [u64; 6] = [
+const AMD_UNSAFE_KILLS_GO_ON: [u64; 7] = [
     0x35df_f737_5942_8365,
     0x43fc_2af1_f709_20f1,
     0x59b1_ba49_4f18_c894,
     0xb375_6505_5f2f_7d3b,
+    0xb8ca_32a6_899b_87fb, // PS_OctaSLODFireReZ (`04-jaxe 60bcd99`, `W12D-1`)
     0xc10e_7d95_d826_6d2a,
     0xc5d4_ff74_b695_d1f2, // tinted glass (`01-vodka` `b487da3`, #1928 / RDNA #87, W11D-7e)
 ];
@@ -1871,8 +1873,25 @@ fn kills_go_on_takes(asked: &NoLiveQuads, host: bool, hash: u64) -> bool {
 }
 
 fn kills_go_on_key_of(asked: &NoLiveQuads, host: bool, rdna2: bool) -> Option<String> {
-    if !host || (rdna2 && matches!(asked, NoLiveQuads::ByHost)) {
+    if !host {
         return None;
+    }
+    if matches!(asked, NoLiveQuads::ByHost) {
+        if rdna2 {
+            return None;
+        }
+        // Keep `ByHost` cache-distinct from explicit `LARP_KILLS_GO_ON=all` and embed the
+        // exclusion list so adding/removing an unsafe hash automatically invalidates AMD
+        // entries (`04-jaxe 60bcd99`, `W12D-1`).
+        let mut key = String::from("all-except:");
+        for (i, hash) in AMD_UNSAFE_KILLS_GO_ON.iter().enumerate() {
+            if i != 0 {
+                key.push(',');
+            }
+            use std::fmt::Write;
+            let _ = write!(key, "{hash:016x}");
+        }
+        return Some(key);
     }
     asked.key(true)
 }
@@ -3723,7 +3742,30 @@ mod live_quads_host_tests {
         let amd_kgo = kills_go_on_host_for(AMD, false);
         assert!(kills_go_on_takes_on(&NoLiveQuads::ByHost, amd_kgo, false, SAMPLE_HASH));
         assert!(!kills_go_on_takes_on(&NoLiveQuads::ByHost, amd_kgo, true, SAMPLE_HASH));
-        assert_eq!(kills_go_on_key_of(&NoLiveQuads::ByHost, amd_kgo, false).as_deref(), Some("all"));
+        assert!(!kills_go_on_takes_on(
+            &NoLiveQuads::ByHost,
+            amd_kgo,
+            false,
+            0xb8ca_32a6_899b_87fb,
+        ));
+        assert!(kills_go_on_takes_on(
+            &NoLiveQuads::All,
+            amd_kgo,
+            false,
+            0xb8ca_32a6_899b_87fb,
+        ));
+        assert!(AMD_UNSAFE_KILLS_GO_ON.windows(2).all(|w| w[0] < w[1]));
+        let by_host_key = kills_go_on_key_of(&NoLiveQuads::ByHost, amd_kgo, false).unwrap();
+        let all_key = kills_go_on_key_of(&NoLiveQuads::All, amd_kgo, false).unwrap();
+        assert_ne!(by_host_key, all_key, "ByHost key must not alias explicit all");
+        assert_eq!(all_key, "all");
+        for hash in AMD_UNSAFE_KILLS_GO_ON {
+            assert!(
+                by_host_key.contains(&format!("{hash:016x}")),
+                "ByHost key must embed {hash:016x}: {by_host_key}"
+            );
+        }
+        assert_eq!(kills_go_on_key_of(&NoLiveQuads::ByHost, amd_kgo, true), None);
 
         assert!(NoLiveQuads::ByHost.said(INTEL, false).contains("Intel cards under Windows"));
         assert!(NoLiveQuads::ByHost.said(AMD, false).contains("AMD cards under Windows"));
