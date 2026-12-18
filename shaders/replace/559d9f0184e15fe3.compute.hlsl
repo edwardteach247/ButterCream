@@ -45,6 +45,7 @@ RWTexture2D<float4> heap_rwtex2d(uint i) { RWTexture2D<float4> r = ResourceDescr
 // console's view (larp_shader::emit::SLOT_SHIFTS, t253 space1): added to every byte offset through a
 // view from the heap, except where the sum passes 2^32, as the translation does.
 ByteAddressBuffer view_shifts : register(t253, space1);
+#include "intel_table_atomics.hlsli"
 uint shifted(uint slot, uint off) { uint s = view_shifts.Load<uint>(min(slot, 2097151u) * 4); uint b = off + s; return b < s ? off : b; }
 ByteAddressBuffer heap_srv_raw(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> heap_tex2d(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
@@ -1965,7 +1966,12 @@ void comp_main()
                 if (firstbitlow(_5641) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
                 {
                     uint _5655;
+#ifdef LARP_COMMITTED_GUARD
+                    uint _5655_slot = min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT);
+                    intel_table_atomic_add(_5655_slot, shifted(_5655_slot, (_372 >> 2u) * 4 + 0), countbits(_5641), _5655);
+#else
                     heap_uav_raw(min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedAdd(shifted(min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT), (_372 >> 2u) * 4 + 0), countbits(_5641), _5655);
+#endif
                     _5656 = _5655;
                 }
                 else
@@ -2003,7 +2009,12 @@ void comp_main()
                 if (firstbitlow(_5408) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
                 {
                     uint _5422;
+#ifdef LARP_COMMITTED_GUARD
+                    uint _5422_slot = min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT);
+                    intel_table_atomic_add(_5422_slot, shifted(_5422_slot, (min(0u, 2147483584u) >> 2u) * 4 + 0), countbits(_5408), _5422);
+#else
                     heap_uav_raw(min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedAdd(shifted(min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT), (min(0u, 2147483584u) >> 2u) * 4 + 0), countbits(_5408), _5422);
+#endif
                     _5423 = _5422;
                 }
                 else
@@ -2018,7 +2029,12 @@ void comp_main()
                 if (asuint(table_cbv(asuint(asfloat(_47.Load<uint>((_5120 >> 2u) * 4 + 0))), 5u)).y > _5447)
                 {
                     uint _5459;
+#ifdef LARP_COMMITTED_GUARD
+                    uint _5459_slot = min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT);
+                    intel_table_atomic_max(_5459_slot, shifted(_5459_slot, (min(4u, 2147483584u) >> 2u) * 4 + 0), _5447, _5459);
+#else
                     heap_uav_raw(min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedMax(shifted(min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT), (min(4u, 2147483584u) >> 2u) * 4 + 0), _5447, _5459);
+#endif
                     if (!_5353)
                     {
                         uint4 _5467 = WaveActiveBallot(true);
@@ -2027,7 +2043,12 @@ void comp_main()
                         if (firstbitlow(_5468) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
                         {
                             uint _5481;
+#ifdef LARP_COMMITTED_GUARD
+                            uint _5481_slot = min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT);
+                            intel_table_atomic_add(_5481_slot, shifted(_5481_slot, (_372 >> 2u) * 4 + 0), countbits(_5468), _5481);
+#else
                             heap_uav_raw(min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedAdd(shifted(min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT), (_372 >> 2u) * 4 + 0), countbits(_5468), _5481);
+#endif
                             _5482 = _5481;
                         }
                         else

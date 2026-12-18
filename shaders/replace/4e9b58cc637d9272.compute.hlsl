@@ -44,6 +44,10 @@ static const uint MAX_ELEMENT = 134217727u;
 // their exclusive sums over the waves; 800..824 the group's first element per class. 928: the count of the
 // group's host waves, for the numbering of the threads.
 groupshared uint lds[929];
+// Whether any lane in the group is live (W11B-1, after larp-more-better v0.6.2:
+// under padded tile-row pitches thread 0 can fall in right-margin padding while later
+// lanes wrap onto live rows).
+groupshared uint any_live;
 // Per host wave h (0..31): dwords h * 26 + c its count of lanes in class c, h * 26 + 25 whether it has a live
 // lane; written before the barrier 0xf24, read after it by the other host wave of the console wave.
 groupshared uint xch[32 * 26];
@@ -68,7 +72,7 @@ void divide(uint n, uint d, out uint q, out uint r)
 
 [numthreads(1024, 1, 1)]
 [WaveSize(32)]
-void main(uint3 group_id : SV_GroupID)
+void main(uint3 group_id : SV_GroupID, uint index : SV_GroupIndex)
 {
     uint4 u = ud[1u];
     uint table0 = u.x;
@@ -76,7 +80,11 @@ void main(uint3 group_id : SV_GroupID)
     uint group = group_id.x + u.z;              // s6
 
     // The numbering of the console's threads: host wave by host wave, in the order they come.
-    lds[928u] = 0u;
+    if (index == 0u)
+    {
+        lds[928u] = 0u;
+        any_live = 0u;
+    }
     GroupMemoryBarrierWithGroupSync();
     uint first;
     InterlockedAdd(lds[928u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, first);
@@ -95,6 +103,7 @@ void main(uint3 group_id : SV_GroupID)
     uint4 k = cv.Load4(min(ce_heap ? (ce << 4u) : 0u, MAX_BYTE));
     uint count = k.y;
     uint width = k.z;
+    if (width == 0u || (group << 10u) >= count) return;
     // 0x38: table 0 +0x780, the typed buffer read at 0x124 and written at 0x10e4.
     RWBuffer<uint> words = ResourceDescriptorHeap[min(list_word(table0, 1920u), NULL_SLOT)];
 
@@ -121,12 +130,6 @@ void main(uint3 group_id : SV_GroupID)
         live = true;
     }
 
-    // Thread 0's test (0xfc-0x130 for gid = s6 << 10), which every thread makes for itself: thread 0 alone
-    // clears the counts (0x27c-0xf1c) and makes their sums (0xfb0-0x1040), and only when it is live.
-    uint x0, y0;
-    divide(group << 10u, width, y0, x0);
-    bool live0 = edge_x > float(x0 << 4u) && edge_y > float(y0 << 4u) && (group << 10u) < count;
-
     // 0x138-0x270: its classes, two, as a mask; the lists are of classes 0 to 24 (0xfa0, 0x10f8).
     uint mask = live ? (rt_tile_classes(word, k.x) & 0x1FFFFFFu) : 0u;
 
@@ -144,10 +147,15 @@ void main(uint3 group_id : SV_GroupID)
             xch[host_wave * 26u + c] = n;
     }
     if (lane == 0u)
+    {
         xch[host_wave * 26u + 25u] = (live_lanes != 0u) ? 1u : 0u;
+        if (live_lanes != 0u)
+            InterlockedOr(any_live, 1u);
+    }
 
-    // 0x27c-0xf1c: the counts cleared, dwords 0 to 799, when thread 0 is live.
-    if (live0 && t < 800u)
+    // 0x27c-0xf1c: clear the counts unconditionally (LDS-only) so groups whose thread 0
+    // lies in right-margin padding still start from zero when later lanes are live.
+    if (t < 800u)
         lds[t] = 0u;
     GroupMemoryBarrierWithGroupSync();          // 0xf24
 
@@ -163,10 +171,10 @@ void main(uint3 group_id : SV_GroupID)
     }
     GroupMemoryBarrierWithGroupSync();          // 0xfac
 
-    // 0xfb0-0x1040, when thread 0 is live, class c by thread c: the counts made exclusive sums over the 16
-    // waves (0xfec), and the group's first element, the dword at element s6, byte 4 c of table 1 +0x40 (its
-    // stride 100; descriptor 0xfb8, load 0x1028).
-    if (live0 && t < 25u)
+    // 0xfb0-0x1040, when any thread in the group is live (not only thread 0), class c by thread c:
+    // the counts made exclusive sums over the 16 waves (0xfec), and the group's first element, the
+    // dword at element s6, byte 4 c of table 1 +0x40 (its stride 100; descriptor 0xfb8, load 0x1028).
+    if (any_live != 0u && t < 25u)
     {
         uint c = t;
         uint sum = 0u;

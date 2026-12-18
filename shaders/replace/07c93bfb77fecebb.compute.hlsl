@@ -37,6 +37,9 @@ static uint _15973;
 ByteAddressBuffer _54 : register(t252, space1);
 RaytracingAccelerationStructure scene0 : register(t248, space1); // structure view 0 (.views): the pass's fixed view
 ByteAddressBuffer _62 : register(t255, space1);
+#define LARP_HAS_VIEW_STRIDES
+#define LARP_VIEW_STRIDES_BUF _62
+#include "intel_table_atomics.hlsli"
 cbuffer _69_71 : register(b0, space0)
 {
     float4 _71_m0[2] : packoffset(c0); // user data 0 to 7
@@ -4082,7 +4085,12 @@ void comp_main()
                 if (((_14959 != 0u) ? firstbitlow(_14959) : ((_14960 == 0u) ? _14962 : (_14962 + 32u))) == _14977)
                 {
                     uint _14992;
+#ifdef LARP_COMMITTED_GUARD
+                    uint _14992_slot = min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT);
+                    intel_table_atomic_add(_14992_slot, shifted(_14992_slot, (min(0u, 2147483584u) >> 2u) * 4 + 0), countbits(_14959) + countbits(_14960), _14992);
+#else
                     heap_uav_raw(min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedAdd(shifted(min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT), (min(0u, 2147483584u) >> 2u) * 4 + 0), countbits(_14959) + countbits(_14960), _14992);
+#endif
                     _14993 = _14992;
                 }
                 else
@@ -4100,7 +4108,12 @@ void comp_main()
                 if (_823 > _15012)
                 {
                     uint _15024;
+#ifdef LARP_COMMITTED_GUARD
+                    uint _15024_slot = min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT);
+                    intel_table_atomic_max(_15024_slot, shifted(_15024_slot, (min(4u, 2147483584u) >> 2u) * 4 + 0), _15012, _15024);
+#else
                     heap_uav_raw(min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedMax(shifted(min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT), (min(4u, 2147483584u) >> 2u) * 4 + 0), _15012, _15024);
+#endif
                     if (!(((1u & (_315 >> 4u)) == 1u) ? ((_13703 != 0u) ? (!_14858) : true) : true))
                     {
                         uint4 _15028 = WaveActiveBallot(true);
@@ -4112,7 +4125,12 @@ void comp_main()
                         if (((_15030 != 0u) ? firstbitlow(_15030) : ((_15031 == 0u) ? _15033 : (_15033 + 32u))) == _14977)
                         {
                             uint _15052;
+#ifdef LARP_COMMITTED_GUARD
+                            uint _15052_slot = min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT);
+                            intel_table_atomic_add(_15052_slot, shifted(_15052_slot, (_555 >> 2u) * 4 + 0), countbits(_15030) + countbits(_15031), _15052);
+#else
                             heap_uav_raw(min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedAdd(shifted(min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT), (_555 >> 2u) * 4 + 0), countbits(_15030) + countbits(_15031), _15052);
+#endif
                             _15053 = _15052;
                         }
                         else

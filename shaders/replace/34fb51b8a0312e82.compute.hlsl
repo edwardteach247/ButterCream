@@ -9,7 +9,8 @@
 // - ResourceDescriptorHeap: CBVs, raw SRVs, Texture2D<float4>, RWTexture2D<float4> via tab0 / tab1
 //
 // Optimizations vs translated DXIL (2,110 IR insts, 83 raw loads, 155 selects, 98 branches):
-// - Native [WaveSize(32)] [numthreads(8, 4, 1)] (1 exact Ampere wave per thread group).
+// W11B-5 (`20-tequila 960efe5`, after `a00b326`): two 8x4 waves per host group (Ada caps 24 groups/SM).
+// - Native [WaveSize(32)] [numthreads(8, 8, 1)].
 // - Coalesces tab1 descriptor table fetches into Load3/Load4 batches (28 scalar loads -> 9).
 // - Vectorizes all 4 bilateral reprojection taps into branchless float4 SIMD + single uniform normal check.
 // - Skips 5 history/AO texture gathers + HDR blend when disoccluded (wSum <= 0).
@@ -115,7 +116,7 @@ float3 weighted_gather_rgb(float4 w, float4 gR, float4 gG, float4 gB)
 }
 
 [WaveSize(32)]
-[numthreads(8, 4, 1)]
+[numthreads(8, 8, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
 {
     const uint2 pix = dtid.xy;
