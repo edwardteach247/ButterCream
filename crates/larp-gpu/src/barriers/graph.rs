@@ -491,6 +491,51 @@ fn try_merge_buffer_pair(a: Buffer, b: Buffer) -> Option<Buffer> {
     Some(Buffer { sync, access, ..a })
 }
 
+/// Fuses a pending non-split buffer barrier `dst` on the exact same `(resource, offset, size)`
+/// with an immediately following `clamp_before` buffer barrier `clamp` (zero intervening GPU
+/// work), eliminating back-to-back `Barrier()` calls on indirect-argument buffers when the
+/// title's `EXECUTE_INDIRECT` barrier and `clamp_before`'s `COMPUTE_SHADING` barrier differ
+/// on both sync sides.
+#[inline]
+pub(super) fn try_fuse_buffer_with_clamp(dst: Buffer, clamp: Buffer) -> Option<Buffer> {
+    if dst.resource != clamp.resource
+        || dst.offset != clamp.offset
+        || dst.size != clamp.size
+        || has_split(dst.sync)
+        || has_split(clamp.sync)
+        || dst.sync[0] == SYNC_NONE
+        || dst.sync[1] == SYNC_NONE
+        || clamp.sync[0] == SYNC_NONE
+        || clamp.sync[1] == SYNC_NONE
+        || dst.access[0] == ACCESS_NO_ACCESS
+        || dst.access[1] == ACCESS_NO_ACCESS
+        || clamp.access[0] == ACCESS_NO_ACCESS
+        || clamp.access[1] == ACCESS_NO_ACCESS
+    {
+        return None;
+    }
+    if let Some(m) = try_merge_buffer_pair(dst, clamp) {
+        return Some(m);
+    }
+    let sync = [merge_sync(dst.sync[0], clamp.sync[0]), merge_sync(dst.sync[1], clamp.sync[1])];
+    let access = [
+        merge_access(dst.access[0], clamp.access[0]),
+        merge_access(dst.access[1], clamp.access[1]),
+    ];
+    if merge_introduces_unsafe_copy_common(sync, access, dst.access, clamp.access) {
+        return None;
+    }
+    // Also decline if merging introduces `ACCESS_COMMON` alongside `SYNC_COPY` on `SyncBefore`.
+    if sync != [SYNC_ALL, SYNC_ALL]
+        && (sync[0] & SYNC_COPY) != 0
+        && access[0] == ACCESS_COMMON
+        && (dst.access[0] != ACCESS_COMMON || clamp.access[0] != ACCESS_COMMON)
+    {
+        return None;
+    }
+    Some(Buffer { sync, access, ..dst })
+}
+
 #[inline]
 fn tex_subsumes(big: Texture, small: Texture) -> bool {
     big.resource == small.resource
@@ -660,8 +705,8 @@ fn intersect_sync(sync: u32, exact_sync: u32) -> u32 {
     out
 }
 
-/// Constant-time check for Direct-list concrete texture sides that are already minimal
-/// under stateless layout-only narrowing (covering ~96% of the v1.0.2.1 game's enhanced `BarrierX`
+/// Branchless constant-time check for Direct-list concrete texture sides that are already
+/// minimal under stateless layout-only narrowing (covering ~96% of the v1.0.2.1 game's enhanced `BarrierX`
 /// entries, where the title already supplies exact `SYNC_RENDER_TARGET` / `SYNC_DEPTH_STENCIL`
 /// / `SYNC_COPY` and `SYNC_ALL_SHADING` is already minimal without stage tracking).
 #[inline(always)]
@@ -673,22 +718,28 @@ fn texture_side_already_minimal_direct(layout: u32, sync: u32, access: u32) -> b
         | SYNC_COMPUTE_SHADING
         | SYNC_RAYTRACING;
     const _: () = assert!((expand_sync(SHADING_SUBSET) & !expand_sync(SYNC_ALL_SHADING)) == 0);
-    if access == ACCESS_COMMON {
-        return false;
-    }
-    match layout {
-        LAYOUT_SHADER_RESOURCE | LAYOUT_DIRECT_SHADER_RESOURCE => (sync & !SHADING_SUBSET) == 0,
-        LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS => (sync & !(SHADING_SUBSET | SYNC_CLEAR_UAV)) == 0,
-        LAYOUT_RENDER_TARGET => sync == SYNC_RENDER_TARGET,
-        LAYOUT_DEPTH_STENCIL_WRITE | LAYOUT_DEPTH_STENCIL_READ => sync == SYNC_DEPTH_STENCIL,
-        LAYOUT_COPY_SOURCE
-        | LAYOUT_DIRECT_COPY_SOURCE
-        | LAYOUT_COMPUTE_COPY_SOURCE
-        | LAYOUT_COPY_DEST
-        | LAYOUT_DIRECT_COPY_DEST
-        | LAYOUT_COMPUTE_COPY_DEST => sync == SYNC_COPY,
-        _ => false,
-    }
+    const MINIMAL_SYNC_DIRECT: [u32; 32] = {
+        let mut t = [0u32; 32];
+        t[LAYOUT_RENDER_TARGET as usize] = SYNC_RENDER_TARGET;
+        t[LAYOUT_UNORDERED_ACCESS as usize] = SHADING_SUBSET | SYNC_CLEAR_UAV;
+        t[LAYOUT_DEPTH_STENCIL_WRITE as usize] = SYNC_DEPTH_STENCIL;
+        t[LAYOUT_DEPTH_STENCIL_READ as usize] = SYNC_DEPTH_STENCIL;
+        t[LAYOUT_SHADER_RESOURCE as usize] = SHADING_SUBSET;
+        t[LAYOUT_COPY_SOURCE as usize] = SYNC_COPY;
+        t[LAYOUT_COPY_DEST as usize] = SYNC_COPY;
+        t[LAYOUT_DIRECT_UNORDERED_ACCESS as usize] = SHADING_SUBSET | SYNC_CLEAR_UAV;
+        t[LAYOUT_DIRECT_SHADER_RESOURCE as usize] = SHADING_SUBSET;
+        t[LAYOUT_DIRECT_COPY_SOURCE as usize] = SYNC_COPY;
+        t[LAYOUT_DIRECT_COPY_DEST as usize] = SYNC_COPY;
+        t[LAYOUT_COMPUTE_COPY_SOURCE as usize] = SYNC_COPY;
+        t[LAYOUT_COMPUTE_COPY_DEST as usize] = SYNC_COPY;
+        t
+    };
+    // Because single-bit entries (`RENDER_TARGET`, `DEPTH_STENCIL`, `COPY`) and `0` entries
+    // require `sync != SYNC_NONE`, `(sync & !allowed) == 0` is bit-for-bit identical to the
+    // multi-arm `match layout` without any layout-dependent branches.
+    let allowed = if layout < 32 { MINIMAL_SYNC_DIRECT[layout as usize] } else { 0 };
+    (sync != SYNC_NONE) & (access != ACCESS_COMMON) & ((sync & !allowed) == 0)
 }
 
 #[inline(always)]
@@ -828,9 +879,12 @@ fn narrow_texture_side_slow(
 /// or skipped on protected/discard transitions).
 #[inline(always)]
 fn narrow_before_rt_dsv(t: &mut Texture) -> bool {
-    let s0 = t.sync[0];
     let l0 = t.layout[0];
-    if (l0 != LAYOUT_RENDER_TARGET && l0 != LAYOUT_DEPTH_STENCIL_WRITE) || s0 == SYNC_NONE || s0 == SYNC_SPLIT {
+    if (l0 != LAYOUT_RENDER_TARGET) & (l0 != LAYOUT_DEPTH_STENCIL_WRITE) {
+        return false;
+    }
+    let s0 = t.sync[0];
+    if (s0 == SYNC_NONE) | (s0 == SYNC_SPLIT) {
         return false;
     }
     let wide = |own: u32| s0 != own && (s0 & (SYNC_ALL | SYNC_DRAW | SYNC_ALL_SHADING | own)) != 0;
@@ -917,7 +971,17 @@ pub(super) fn narrow_textures_masked(
         let discards = t.discards_contents() || t.flags != 0;
         let mut changed = false;
         if !discards && !protected {
-            changed |= narrow_texture_in_place(t, allow_common, is_compute);
+            let (s0, a0, c0) = narrow_texture_side(t.layout[0], t.sync[0], t.access[0], allow_common, is_compute);
+            let (s1, a1, c1) = narrow_texture_side(t.layout[1], t.sync[1], t.access[1], allow_common, is_compute);
+            if c0 {
+                t.sync[0] = s0;
+                t.access[0] = a0;
+            }
+            if c1 {
+                t.sync[1] = s1;
+                t.access[1] = a1;
+            }
+            changed = c0 | c1;
             if allow_before_rt_dsv && !is_compute {
                 changed |= narrow_before_rt_dsv(t);
             }
@@ -1236,12 +1300,12 @@ pub(super) fn try_merge_slices(
     // 1. Validate buffer compatibility: never place two unmergeable barriers on the same
     //    buffer from consecutive calls into one concurrent `Barrier()` call (preserves ordering).
     if !dst_b.is_empty() && !inc_b.is_empty() {
-        for &b in inc_b {
+        for b in inc_b {
             let mut same_res = 0usize;
-            for &existing in dst_b.iter() {
+            for existing in dst_b.iter() {
                 if existing.resource == b.resource {
                     same_res += 1;
-                    if same_res > 1 || !buffer_can_coexist(existing, b) {
+                    if same_res > 1 || !buffer_can_coexist(*existing, *b) {
                         return false;
                     }
                 }
@@ -1267,9 +1331,9 @@ pub(super) fn try_merge_slices(
         {
             return false;
         }
-        for &t in inc_t {
+        for t in inc_t {
             let mut hit: Option<usize> = None;
-            for (idx, &existing) in dst_t.iter().enumerate() {
+            for (idx, existing) in dst_t.iter().enumerate() {
                 if existing.resource == t.resource && sub_ranges_overlap(existing.sub, t.sub) {
                     if hit.is_some() {
                         // Multiple overlapping entries in `dst_t`: flush conservatively.
@@ -1284,7 +1348,7 @@ pub(super) fn try_merge_slices(
                 if plan.targets.contains(&idx_i32) {
                     return false;
                 }
-                let Some(fused) = try_merge_texture_pair(dst_t[idx], t) else {
+                let Some(fused) = try_merge_texture_pair(dst_t[idx], *t) else {
                     return false;
                 };
                 plan.targets.push(idx_i32);
@@ -1296,13 +1360,13 @@ pub(super) fn try_merge_slices(
         }
         // Apply texture merge plan.
         let mut tex_merged = 0u64;
-        for (i, &t) in inc_t.iter().enumerate() {
+        for (i, t) in inc_t.iter().enumerate() {
             let target = plan.targets[i];
             if target >= 0 {
                 dst_t[target as usize] = plan.merged[i];
                 tex_merged += 1;
             } else {
-                dst_t.push(t);
+                dst_t.push(*t);
             }
         }
         count(C_TEXTURES_MERGED, tex_merged);
@@ -2260,11 +2324,19 @@ mod tests {
             LAYOUT_DEPTH_STENCIL_WRITE,
             LAYOUT_DEPTH_STENCIL_READ,
             LAYOUT_COPY_SOURCE,
+            LAYOUT_DIRECT_COPY_SOURCE,
+            LAYOUT_COMPUTE_COPY_SOURCE,
             LAYOUT_COPY_DEST,
+            LAYOUT_DIRECT_COPY_DEST,
+            LAYOUT_COMPUTE_COPY_DEST,
+            LAYOUT_COMPUTE_SHADER_RESOURCE,
+            LAYOUT_COMPUTE_UNORDERED_ACCESS,
             LAYOUT_COMMON,
             LAYOUT_GENERIC_READ,
+            LAYOUT_UNDEFINED,
         ];
         let syncs = [
+            SYNC_NONE,
             SYNC_ALL,
             SYNC_DRAW,
             SYNC_ALL_SHADING,

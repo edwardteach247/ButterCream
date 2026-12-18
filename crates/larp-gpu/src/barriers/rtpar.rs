@@ -372,6 +372,7 @@ fn settled_global(
 /// omits its pre-build barrier; otherwise any held post-build barrier is settled now
 /// under the same lock acquisition (narrowing `BLAS -> TLAS` when `graph::on()`).
 pub(crate) fn prepare(list: &HostList, ranges: &[(u64, u64)], top: bool) -> Prep {
+    list.loom.mark_rt_producers_dirty();
     let s = &list.loom.rt;
     let use_sorted = sorted_rt();
     let (prep, settle_info) = if s.held.load(Acquire) {
@@ -424,6 +425,7 @@ pub(crate) fn prepare(list: &HostList, ranges: &[(u64, u64)], top: bool) -> Prep
 
 /// Holds the post-build barrier for a call of level `top` writing `ranges` on `list`.
 pub(crate) fn defer(list: &HostList, ranges: &[(u64, u64)], top: bool, syncs: [u32; 2]) {
+    list.loom.mark_rt_producers_dirty();
     let s = &list.loom.rt;
     let use_sorted = sorted_rt();
     let mut h = s.inner.lock().unwrap_or_else(|e| e.into_inner());
