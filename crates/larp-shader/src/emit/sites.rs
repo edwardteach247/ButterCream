@@ -3102,6 +3102,50 @@ fn loops_kept(native: &crate::NativeProgram, p: &Program, q: &Program) -> bool {
     })
 }
 
+/// Per IR block: whether it lies inside a synthetic ray-query `Proceed` candidate loop
+/// (`57-larp-more-better`, used by `one_wave_lds_meetings` so no sync barrier is inserted
+/// inside a divergent candidate loop).
+pub(crate) fn candidate_loops(p: &Program) -> Vec<bool> {
+    let n = p.blocks.len();
+    let mut inside = vec![false; n];
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut index = vec![usize::MAX; n];
+    for (k, &b) in order.iter().enumerate() {
+        index[b] = k;
+    }
+    for (h, block) in p.blocks.iter().enumerate() {
+        let head = block
+            .insts
+            .iter()
+            .any(|i| Synthetic::of(&i.machine).is_some_and(|s| s.kind == Kind::Proceed));
+        if !head || index[h] == usize::MAX {
+            continue;
+        }
+        inside[h] = true;
+        let mut work: Vec<usize> = block
+            .preds
+            .iter()
+            .copied()
+            .filter(|&q| index[q] != usize::MAX && index[q] >= index[h])
+            .collect();
+        let mut seen = vec![false; n];
+        while let Some(b) = work.pop() {
+            if b == h || std::mem::replace(&mut seen[b], true) {
+                continue;
+            }
+            inside[b] = true;
+            work.extend(
+                p.blocks[b]
+                    .preds
+                    .iter()
+                    .copied()
+                    .filter(|&q| index[q] != usize::MAX),
+            );
+        }
+    }
+    inside
+}
+
 /// One line about program `hash` in the log.
 pub(crate) fn note(hash: u64, what: &str) {
     larp_core::out::stderr(format_args!("RT-HOST {hash:016x}: {what}\n"));

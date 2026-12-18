@@ -15,6 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::bitcode::{Bin, V, pred};
 use super::lower::{Lower, reads_mask_as_data};
 use super::wave::{Op, Shape};
 use crate::gfx10::{Fields, Operand};
@@ -235,6 +236,80 @@ impl Lower<'_> {
             Atom::Uniform(u) => self.exchange_ir_uniform(u),
             _ => false,
         })
+    }
+
+    /// Whether IR block `b` routes whole-wave reductions/scans through LDS
+    /// (`57-larp-more-better` `5c6340c`, post-divergent-loop scans).
+    pub(super) fn scans(&self, b: usize) -> bool {
+        !self.local
+            && self
+                .scan
+                .as_ref()
+                .is_some_and(|(_, _, blocks)| blocks.get(b).copied().unwrap_or(false))
+    }
+
+    /// Lowers a whole-wave reduction or prefix scan through LDS after a divergent
+    /// own-exit loop, avoiding Volta+ ITS cross-lane reconvergence hazards.
+    pub(super) fn lds_reduction(&mut self, op: Op, x: V, prefix: Option<bool>, ident: u32) -> V {
+        let (slot, width) = self
+            .scan
+            .as_ref()
+            .map(|&(slot, width, _)| (slot, width))
+            .expect("scans");
+        self.close_span();
+        let thread = self.console_thread();
+        let c = self.cur;
+        let lds = self.s.lds();
+        let base = self.s.m.i32(slot);
+        let own = self.s.m.bin(c, Bin::Add, base, thread);
+        let ptr = self.s.m.element(c, lds, own);
+        self.s.m.store(c, ptr, x);
+        self.group_sync(c);
+        let (high, low) = (self.s.m.i32(!(width - 1)), self.s.m.i32(width - 1));
+        let first = self.s.m.bin(c, Bin::And, thread, high);
+        let lane = self.s.m.bin(c, Bin::And, thread, low);
+        let start = self.s.m.bin(c, Bin::Add, base, first);
+        let group = self.s.threads.map_or(width, |t| t.iter().product());
+        let id = self.s.m.i32(ident);
+        let mut parts: Vec<V> = (0..width)
+            .map(|k| {
+                let kk = self.s.m.i32(k);
+                let index = self.s.m.bin(c, Bin::Add, start, kk);
+                let ptr = self.s.m.element(c, lds, index);
+                let v = self.s.m.load(c, ptr);
+                let v = match prefix {
+                    Some(inclusive) => {
+                        let keep = self.s.m.cmp(
+                            c,
+                            if inclusive { pred::IUGE } else { pred::IUGT },
+                            lane,
+                            kk,
+                        );
+                        self.s.m.select(c, keep, v, id)
+                    }
+                    None => v,
+                };
+                if group % width == 0 {
+                    return v;
+                }
+                let at = self.s.m.bin(c, Bin::Add, first, kk);
+                let k_group = self.s.m.i32(group);
+                let there = self.s.m.cmp(c, pred::IULT, at, k_group);
+                self.s.m.select(c, there, v, id)
+            })
+            .collect();
+        while parts.len() > 1 {
+            parts = parts
+                .chunks(2)
+                .map(|two| match *two {
+                    [lo, hi] => self.combine_reduction_bits(c, op, lo, hi),
+                    [one] => one,
+                    _ => unreachable!(),
+                })
+                .collect();
+        }
+        self.group_sync(c);
+        parts[0]
     }
 
     /// Class-M idempotent reduction elision: if `op` is idempotent (`Min`/`Max`/`Or`/`And`),
