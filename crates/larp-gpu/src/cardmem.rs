@@ -858,6 +858,7 @@ pub(crate) fn trim_spill_caches() {
     crate::mips::trim_kept(crate::commit_pressure::CommitPressure::Critical);
     crate::heaps::trim_idle(crate::host::moment());
     let _ = crate::heaps::trim_empty_over_budget();
+    crate::ownedslab::sweep();
 }
 
 #[allow(dead_code)]
