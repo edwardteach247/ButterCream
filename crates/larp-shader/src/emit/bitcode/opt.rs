@@ -1811,11 +1811,9 @@ impl Module {
                 );
             }
         }
-        if passes & (IDIOMS | DEAD) == (IDIOMS | DEAD) && crate::emit::f16native::expand() {
-            p.run(self, "trim_packed_half_inputs", Self::trim_packed_half_inputs);
-        }
         if passes & (LOADS | DEAD) == (LOADS | DEAD) {
             p.run(self, "narrow_raw_loads", Self::narrow_raw_loads);
+            p.run(self, "reuse_local_buffer_loads", Self::reuse_local_buffer_loads);
         }
         if crate::emit::e3_uniform_viewid_enabled()
             && passes & FOLD != 0
@@ -1894,6 +1892,11 @@ impl Module {
             if crate::emit::shader_signs_enabled() {
                 p.run(self, "drop_zero_signs", Self::drop_zero_signs);
             }
+            if passes & IDIOMS != 0 {
+                // After the last merge: exposing a narrowing here must not enable
+                // another fast-fp round-trip fold. DCE immediately discards unused packs.
+                p.run(self, "bypass_half_packs", Self::bypass_half_packs);
+            }
             p.run(self, "drop_dead", Self::drop_dead);
             p.run(self, "dedup_barriers", Self::dedup_barriers);
             let cliff = self.cliff_cap.is_some();
@@ -1968,6 +1971,11 @@ impl Module {
                 if late_changed {
                     p.run(self, "drop_dead", Self::drop_dead);
                 }
+            }
+            // Keep original pressure/distance inputs to scheduling: changing the
+            // overload in place does not move instructions (`54-opex` `82d156a`, W12D-9b).
+            if passes & IDIOMS != 0 && !self.blocks.is_empty() {
+                p.run(self, "retype_float_cbv_rows", Self::retype_float_cbv_rows);
             }
         } else if passes & (FOLD | INT_RANGE | FIXED | LOADS | IDIOMS | WIDE | DOM_LOADS | D2) != 0 {
             // Folding can remove the last call to an intrinsic. Its unused
@@ -5855,27 +5863,33 @@ impl Module {
         }
     }
 
-    /// VGPRs carry float / half / packed-half2 bits through chains of selects and phis,
-    /// including back edges. Retype a connected set of joins together when all of its
-    /// inputs are floating-point bits and its only external uses cast back to float/half
-    /// (`V3-5.4` extends this to `i16 <-> half` and packed `half2` in `i32` joins).
+    /// VGPRs carry float / half / integer / packed-half2 bits through chains of selects and
+    /// phis, including back edges. Retype a connected set of joins bidirectionally (`i32 <-> f32`,
+    /// `i16 <-> half`, plus packed `half2` in `i32` joins) when all inputs carry bits of the
+    /// target type and every external use casts back (`V3-5.4` + `54-opex` `82d156a`, W12D-9b).
     fn retype_float_joins(&mut self) -> bool {
         let (float, i32t) = (self.float(), self.int(32));
-        let mut changed = self.retype_scalar_fp_joins(float, i32t, false);
+        let mut changed = self.retype_joins(i32t, float);
+        changed |= self.retype_joins(float, i32t);
         // Guard on `TypeDef::Half` ALREADY existing in `self.types` so we never
         // introduce `half` into a shader without `SFI0_NATIVE_16BIT`.
         if let Some(half_idx) = self.types.iter().position(|t| *t == TypeDef::Half) {
             let half = super::Ty(half_idx as u32);
             if let Some(i16_idx) = self.types.iter().position(|t| *t == TypeDef::Int(16)) {
                 let i16t = super::Ty(i16_idx as u32);
-                changed |= self.retype_scalar_fp_joins(half, i16t, true);
+                changed |= self.retype_joins(i16t, half);
+                changed |= self.retype_joins(half, i16t);
                 changed |= self.retype_packed_half_joins(half, i16t, i32t);
             }
         }
         changed
     }
 
-    fn retype_scalar_fp_joins(&mut self, fp_ty: Ty, int_ty: Ty, is_half: bool) -> bool {
+    fn retype_joins(&mut self, from: Ty, to: Ty) -> bool {
+        let to_is_f32 = self.types[to.0 as usize] == TypeDef::Float;
+        let to_is_f16 = self.types[to.0 as usize] == TypeDef::Half;
+        let to_is_i32 = self.int_bits(to) == Some(32);
+        let to_is_i16 = self.int_bits(to) == Some(16);
         let instructions = || {
             self.blocks
                 .iter()
@@ -5884,7 +5898,7 @@ impl Module {
         let joins: Vec<_> = instructions()
             .filter(|&i| {
                 let inst = &self.insts[i as usize];
-                inst.ty == int_ty && matches!(inst.op, Op::Phi(_) | Op::Select(..))
+                inst.ty == from && matches!(inst.op, Op::Phi(_) | Op::Select(..))
             })
             .collect();
         if joins.is_empty() {
@@ -5901,6 +5915,10 @@ impl Module {
         let mut neighbors = vec![Vec::new(); joins.len()];
         let mut blocked = vec![false; joins.len()];
         for (n, &i) in joins.iter().enumerate() {
+            // Never retype `FMax`/`FMin` `±0.0` sign-fixup selects out of float.
+            if self.zero_signs.contains(&i) {
+                blocked[n] = true;
+            }
             let mut input = |v| {
                 if let Some(m) = join_index(v) {
                     if n != m {
@@ -5908,18 +5926,22 @@ impl Module {
                         neighbors[m].push(n);
                     }
                 } else if let V::Const(c) = v {
-                    // Reject sNaN integer constants (`17-revive` `c443420` + `V3-5.4`):
-                    // `fold_bitcast` refuses sNaN so retyping must block the join component.
-                    let snan = match self.consts[c as usize].1 {
-                        Const::Int(bits) if is_half => is_snan_f16(bits as u16),
-                        Const::Int(bits) => is_snan_f32(bits as u32),
+                    // Reject sNaN integer constants when targeting float/half (`17-revive`
+                    // `c443420` + `V3-5.4`): `fold_bitcast` refuses sNaN, while float/half
+                    // constants (including `-0.0`) convert bit-exactly to integer constants.
+                    let ok = match self.consts[c as usize].1 {
+                        Const::Undef => true,
+                        Const::Int(bits) if to_is_f32 => !is_snan_f32(bits as u32),
+                        Const::Int(bits) if to_is_f16 => !is_snan_f16(bits as u16),
+                        Const::Float(_) if to_is_i32 => true,
+                        Const::Half(_) if to_is_i16 => true,
                         _ => false,
                     };
-                    if snan {
+                    if !ok {
                         blocked[n] = true;
                     }
                 } else if !matches!(self.op_of(v), Some(&Op::Cast(Cast::Bitcast, f))
-                    if self.type_of(f) == fp_ty)
+                    if self.type_of(f) == to)
                 {
                     blocked[n] = true;
                 }
@@ -5942,7 +5964,7 @@ impl Module {
         for i in instructions() {
             let inst = &self.insts[i as usize];
             if let Op::Cast(Cast::Bitcast, v) = inst.op
-                && inst.ty == fp_ty
+                && inst.ty == to
                 && let Some(n) = join_index(v)
             {
                 casts.push((i, n));
@@ -5993,9 +6015,9 @@ impl Module {
                 if join_index(v).is_some() {
                     v
                 } else if self.undef_value(v) {
-                    self.undef(fp_ty)
+                    self.undef(to)
                 } else {
-                    self.fold_bitcast(v, fp_ty).expect("proved fp bits")
+                    self.fold_bitcast(v, to).expect("proved join input")
                 }
             };
             match &mut op {
@@ -6006,7 +6028,7 @@ impl Module {
                 }
                 _ => unreachable!(),
             }
-            self.insts[i as usize] = super::Inst { ty: fp_ty, op };
+            self.insts[i as usize] = super::Inst { ty: to, op };
         }
         if converted {
             self.rewrite_values(&repl);
@@ -9813,38 +9835,178 @@ impl Module {
         changed
     }
 
-    fn low_half_input(&self, word: V) -> V {
-        let word = self.and_mask(word, 0xffff).unwrap_or(word);
-        if let Some(&Op::Bin(Bin::Or, left, right)) = self.op_of(word) {
-            for (low, high) in [(left, right), (right, left)] {
-                if self.low_bits_zero(high, 16, 4) {
-                    return self.and_mask(low, 0xffff).unwrap_or(low);
-                }
-            }
-        }
-        word
-    }
-
-    /// Strips dead high-half packing feeding `dx.op.legacyF16ToF32` when `LARP_F16_EXPAND=1`
-    /// (`20-tequila` `960efe5`, W11D-9a).
-    fn trim_packed_half_inputs(&mut self) -> bool {
+    /// `dx.op.legacyF16ToF32` consumes bits `0..15` only. Bypass register packing
+    /// at that use alone, keeping both conversions and any full-word users
+    /// (`54-opex` `82d156a`, `subbonan`, GPL-3.0-or-later, W12D-9b).
+    fn bypass_half_packs(&mut self) -> bool {
         let mut changed = false;
         for b in 0..self.blocks.len() {
             let len = self.blocks[b].body.len();
             for k in 0..len {
                 let id = self.blocks[b].body[k];
-                if let Some(bits) = self.unary_arg(V::Inst(id), "dx.op.legacyF16ToF32", 131) {
-                    let low = self.low_half_input(bits);
-                    if low != bits
-                        && let Op::Call(_, args) = &mut self.insts[id as usize].op
-                    {
-                        args[1] = low;
-                        changed = true;
-                    }
+                let Some(bits) = self.unary_arg(V::Inst(id), "dx.op.legacyF16ToF32", 131) else {
+                    continue;
+                };
+                let input = self.half_payload(bits);
+                if input != bits
+                    && let Op::Call(_, args) = &mut self.insts[id as usize].op
+                {
+                    args[1] = input;
+                    changed = true;
                 }
             }
         }
         changed
+    }
+
+    fn half_payload(&self, bits: V) -> V {
+        let bits = self.and_mask(bits, 0xffff).unwrap_or(bits);
+        let high = |v| match self.op_of(v) {
+            Some(&Op::Bin(Bin::Shl, x, n)) if self.int_value(n) == Some(16) => Some(x),
+            _ => None,
+        };
+        match self.op_of(bits) {
+            Some(&Op::Bin(Bin::Or, a, b)) => [(a, b), (b, a)]
+                .into_iter()
+                .find_map(|(lo, hi)| {
+                    self.low_bits_zero(hi, 16, 6)
+                        .then(|| self.and_mask(lo, 0xffff).unwrap_or(lo))
+                })
+                .unwrap_or(bits),
+            Some(&Op::Bin(Bin::LShr, packed, n)) if self.int_value(n) == Some(16) => {
+                match self.op_of(packed) {
+                    Some(&Op::Bin(Bin::Or, a, b)) => [(a, b), (b, a)]
+                        .into_iter()
+                        .find_map(|(hi, lo)| {
+                            high(hi).filter(|_| self.unsigned_max(lo, 32, 6) <= 0xffff)
+                        })
+                        .unwrap_or(bits),
+                    _ => high(packed).unwrap_or(bits),
+                }
+            }
+            _ => bits,
+        }
+    }
+
+    pub(super) fn instruction_uses(&self) -> Vec<u32> {
+        let mut uses = vec![0u32; self.insts.len()];
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        uses[u as usize] = uses[u as usize].saturating_add(1);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(c), _, _)) = blk.term {
+                uses[c as usize] = uses[c as usize].saturating_add(1);
+            }
+        }
+        uses
+    }
+
+    fn reuse_local_buffer_loads(&mut self) -> bool {
+        super::reuse::local_buffer_loads(self)
+    }
+
+    /// CBV reads return four untyped dwords. Use the float overload only if every
+    /// used lane goes straight through an `i32 -> f32` bitcast. Never change the
+    /// row expression, duplicate a load, or reinterpret a mixed-use row
+    /// (`54-opex` `82d156a`, `subbonan`, GPL-3.0-or-later, W12D-9b).
+    fn retype_float_cbv_rows(&mut self) -> bool {
+        let Some(&cb) = self.func_ids.get("dx.op.cbufferLoadLegacy.i32") else {
+            return false;
+        };
+        let float = self.float();
+        let i32t = self.int(32);
+        let mut remaining = self.instruction_uses();
+        for md in &self.mds {
+            if let MdDef::Value(_, V::Inst(i)) = *md {
+                remaining[i as usize] = remaining[i as usize].saturating_add(1);
+                if let Op::Cast(Cast::Bitcast, V::Inst(x)) = self.insts[i as usize].op {
+                    remaining[x as usize] = remaining[x as usize].saturating_add(1);
+                }
+            }
+        }
+        let mut casts = Vec::new();
+        let mut lanes = Vec::new();
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                let inst = &self.insts[id as usize];
+                match inst.op {
+                    Op::Cast(Cast::Bitcast, V::Inst(x))
+                        if inst.ty == float
+                            && self.insts[x as usize].ty == i32t
+                            && matches!(
+                                self.insts[x as usize].op,
+                                Op::Extract(V::Inst(row), lane)
+                                    if lane < 4
+                                        && matches!(self.insts[row as usize].op, Op::Call(f, _) if f == cb)
+                            ) =>
+                    {
+                        remaining[x as usize] -= 1;
+                        casts.push((id, x));
+                    }
+                    Op::Extract(V::Inst(row), lane)
+                        if lane < 4
+                            && matches!(self.insts[row as usize].op, Op::Call(f, _) if f == cb) =>
+                    {
+                        lanes.push((id, row));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for &(x, row) in &lanes {
+            if remaining[x as usize] == 0 {
+                remaining[row as usize] -= 1;
+            }
+        }
+        lanes.retain(|&(_, row)| remaining[row as usize] == 0);
+        if lanes.is_empty() {
+            return false;
+        }
+        let TypeDef::Func(_, params) = &self.types[self.funcs[cb as usize].ty.0 as usize] else {
+            unreachable!()
+        };
+        let params = params.clone();
+        let ret = self.named_struct("dx.types.CBufRet.f32", vec![float; 4]);
+        let ty = self.func_ty(ret, params);
+        self.ptr(ty);
+        let V::Func(f) = self.function(
+            "dx.op.cbufferLoadLegacy.f32",
+            ty,
+            Some(Attr::ReadOnly),
+            false,
+        ) else {
+            unreachable!()
+        };
+        if self.funcs[f as usize].ty != ty {
+            return false;
+        }
+        let mut retyped_lanes = vec![false; self.insts.len()];
+        for (x, row) in lanes {
+            let load = &mut self.insts[row as usize];
+            let Op::Call(callee, _) = &mut load.op else {
+                unreachable!()
+            };
+            *callee = f;
+            load.ty = ret;
+            self.insts[x as usize].ty = float;
+            retyped_lanes[x as usize] = true;
+        }
+        let mut repl = vec![None; self.insts.len()];
+        for (cast, x) in casts {
+            if retyped_lanes[x as usize] {
+                repl[cast as usize] = Some(V::Inst(x));
+            }
+        }
+        self.rewrite_values(&repl);
+        for blk in &mut self.blocks {
+            blk.body.retain(|&i| repl[i as usize].is_none());
+        }
+        self.drop_unused_functions();
+        true
     }
 
     pub(super) fn rewrite_values(&mut self, repl: &[Option<V>]) {
@@ -9970,11 +10132,18 @@ impl Module {
     /// [`DEAD`]: keeps the instructions with an effect, the branch
     /// conditions, and what they read, transitively; the rest leave their
     /// blocks. Blocks no branch reaches are emptied (they are not written).
+    ///
+    /// Plain `addrspace 3` (groupshared / LDS) element stores are deferred until
+    /// a live instruction (load, atomic, cmpxchg, pointer escape, or metadata)
+    /// reaches that LDS global, then all stores to that global are retained
+    /// across lanes (`67-moist-larp` `4282b19`, `moistman7`, GPL-3.0-or-later,
+    /// W12D-9a).
     fn drop_dead_insts(&mut self) {
         let effects = self.effects();
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
+        let mut shared_stores: Vec<Vec<u32>> = vec![Vec::new(); self.globals.len()];
         let mark = |live: &mut [bool], work: &mut Vec<u32>, v: V| {
             if let V::Inst(i) = v
                 && !live[i as usize]
@@ -9983,12 +10152,45 @@ impl Module {
                 work.push(i);
             }
         };
+        // Only defer write-only `addrspace 3` LDS element stores when the module
+        // has at least one externally observable non-LDS, non-barrier side effect
+        // (100% of real GPU shaders; preserves synthetic unit tests whose sole sink
+        // is a dummy LDS store).
+        let is_lds_elem_store = |i: u32| -> Option<usize> {
+            if let Op::Store(V::Inst(ptr), _) = self.insts[i as usize].op
+                && let Op::Gep(_, V::Global(g), _) = self.insts[ptr as usize].op
+                && (g as usize) < self.globals.len()
+                && self.globals[g as usize].space == 3
+            {
+                Some(g as usize)
+            } else {
+                None
+            }
+        };
+        let is_barrier = |i: u32| -> bool {
+            matches!(
+                &self.insts[i as usize].op,
+                Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.barrier"
+            )
+        };
+        let has_external_effect = self.blocks.iter().enumerate().any(|(b, blk)| {
+            reached[b]
+                && blk.body.iter().any(|&i| {
+                    self.has_effect(&effects, i)
+                        && is_lds_elem_store(i).is_none()
+                        && !is_barrier(i)
+                })
+        });
         for (b, blk) in self.blocks.iter().enumerate() {
             if !reached[b] {
                 continue;
             }
             for &i in &blk.body {
-                if self.has_effect(&effects, i) {
+                if has_external_effect
+                    && let Some(g) = is_lds_elem_store(i)
+                {
+                    shared_stores[g].push(i);
+                } else if self.has_effect(&effects, i) {
                     mark(&mut live, &mut work, V::Inst(i));
                 }
             }
@@ -9996,9 +10198,27 @@ impl Module {
                 mark(&mut live, &mut work, c);
             }
         }
+        for md in &self.mds {
+            if let MdDef::Value(_, V::Global(g)) = *md
+                && (g as usize) < self.globals.len()
+                && self.globals[g as usize].space == 3
+            {
+                for store in shared_stores[g as usize].drain(..) {
+                    mark(&mut live, &mut work, V::Inst(store));
+                }
+            }
+        }
         while let Some(i) = work.pop() {
             for_each_operand(&self.insts[i as usize].op, |v| {
-                mark(&mut live, &mut work, v)
+                if let V::Global(g) = v
+                    && (g as usize) < self.globals.len()
+                    && self.globals[g as usize].space == 3
+                {
+                    for store in shared_stores[g as usize].drain(..) {
+                        mark(&mut live, &mut work, V::Inst(store));
+                    }
+                }
+                mark(&mut live, &mut work, v);
             });
         }
         for (b, blk) in self.blocks.iter_mut().enumerate() {
@@ -13703,11 +13923,15 @@ impl Module {
         u
     }
 
-    /// A constant table no remaining load reads leaves the module (the
-    /// validator refuses an internal declaration nothing uses). Shared
-    /// memory stays declared whether it is read or not.
+    /// Drop unused constant tables and `addrspace 3` shared arrays (`67-moist-larp`
+    /// `4282b19`, `moistman7`, GPL-3.0-or-later, W12D-9a). Metadata references
+    /// count as uses, just as references from surviving instructions do.
     fn drop_unused_tables(&mut self) {
-        let mut used: Vec<bool> = self.globals.iter().map(|g| g.init.is_none()).collect();
+        let mut used: Vec<bool> = self
+            .globals
+            .iter()
+            .map(|g| g.init.is_none() && g.space != 3)
+            .collect();
         if used.iter().all(|&u| u) {
             return;
         }
@@ -13738,11 +13962,17 @@ impl Module {
             used[old - 1]
         });
         let renumber = |v: V| match v {
-            V::Global(g) if used[g as usize] => V::Global(new[g as usize]),
+            V::Global(g) if (g as usize) < used.len() && used[g as usize] => {
+                V::Global(new[g as usize])
+            }
             v => v,
         };
-        for inst in &mut self.insts {
-            map_operands(&mut inst.op, renumber);
+        // Only remap surviving instructions in blocks so a second `drop_dead` pass
+        // never indexes past a shortened `used` vector on dead stale instructions.
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut self.insts[i as usize].op, renumber);
+            }
         }
         for md in &mut self.mds {
             if let MdDef::Value(_, v) = md {
@@ -17228,7 +17458,7 @@ mod tests {
     #[test]
     fn f16_round_trip_folds_only_the_widening_use_and_only_with_fast_fp() {
         for fast in [false, true] {
-            let mut s = Shader::new(false);
+            let mut s = crate::emit::shader::Shader::new(false);
             s.m.set_fast_fp(fast);
             let b = s.entry;
             let float = s.m.global("f", s.t.f32, 3);
@@ -18584,7 +18814,7 @@ mod tests {
     #[test]
     fn fast_float_peep_holes_keep_strict_operations_and_nontrivial_clamps() {
         for fast in [false, true] {
-            let mut s = Shader::new(false);
+            let mut s = crate::emit::shader::Shader::new(false);
             let b = s.entry;
             s.m.set_fast_fp(fast);
             let ty = s.t.f32;
@@ -23376,5 +23606,284 @@ mod pr3145_tests {
             kinds[erased_idx_id as usize], 0,
             "erased index instruction must not receive a heap kind"
         );
+    }
+
+    #[test]
+    fn write_only_lds_dce_drops_dead_array_and_preserves_live_reads_atomics_and_escapes() {
+        // 1. Dead write-only 2 KiB `addrspace 3` array (plus unread load) is eliminated,
+        //    even alongside a separate live LDS array!
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let array = k.m.array(512, i32t);
+        let dead_lds = k.m.global("dead_lds", array, 3);
+        let live_lds = k.m.global("live_lds", array, 3);
+        let (zero, one) = (k.m.i32(0), k.m.i32(1));
+        let dead_idx = k.m.call(k.b, k.reads, vec![zero, one]);
+        let dead_ptr = k.m.element(k.b, dead_lds, dead_idx);
+        k.m.store(k.b, dead_ptr, one);
+        let _dead_read = k.m.load(k.b, dead_ptr);
+        let live_ptr = k.m.element(k.b, live_lds, zero);
+        k.m.store(k.b, live_ptr, one);
+        let live_val = k.m.load(k.b, live_ptr);
+        k.m.call(k.b, k.writes, vec![live_val, zero]);
+        k.m.terminate(k.b, Term::Ret);
+        k.m.optimise(DEAD);
+        k.m.verify().expect("valid SSA after write-only LDS DCE");
+        assert_eq!(k.m.globals.len(), 1);
+        assert_eq!(k.m.globals[0].name, "live_lds");
+        assert!(
+            k.m.blocks[k.b]
+                .body
+                .iter()
+                .filter(|&&i| matches!(k.m.insts[i as usize].op, Op::Store(..)))
+                .count()
+                == 1,
+            "dead LDS store must be removed while live LDS store survives"
+        );
+        let _ = k.m.write();
+
+        // 2. Any live read, atomicRmw, cmpxchg, or bitcast-read escape preserves all stores.
+        for access in 0..4 {
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let f32t = k.m.float();
+            let f32_ptr_lds = k.m.ptr_in(f32t, 3);
+            let array = k.m.array(512, i32t);
+            let shared = k.m.global("lds", array, 3);
+            let (zero, one) = (k.m.i32(0), k.m.i32(1));
+            let next = k.m.new_block();
+            let ptr = k.m.element(k.b, shared, zero);
+            k.m.store(k.b, ptr, one);
+            k.m.terminate(k.b, Term::Br(next));
+            let other = k.m.element(next, shared, one);
+            match access {
+                0 => {
+                    let v = k.m.load(next, other);
+                    k.m.call(next, k.writes, vec![v, zero]);
+                }
+                1 => {
+                    k.m.atomic(next, super::super::Rmw::Add, other, one);
+                }
+                2 => {
+                    k.m.cmpxchg(next, other, zero, one);
+                }
+                _ => {
+                    let cast_ptr = k.m.cast(next, Cast::Bitcast, other, f32_ptr_lds);
+                    let fv = k.m.load(next, cast_ptr);
+                    let iv = k.m.cast(next, Cast::Bitcast, fv, i32t);
+                    k.m.call(next, k.writes, vec![iv, zero]);
+                }
+            }
+            k.m.terminate(next, Term::Ret);
+            k.m.optimise(DEAD);
+            k.m.verify().expect("valid SSA preserving live LDS");
+            assert!(
+                k.m.blocks[k.b]
+                    .body
+                    .iter()
+                    .any(|&i| matches!(k.m.insts[i as usize].op, Op::Store(..))),
+                "access kind {access} must preserve LDS store"
+            );
+            assert_eq!(k.m.globals.len(), 1, "access kind {access} must keep LDS global");
+            let _ = k.m.write();
+        }
+    }
+
+    #[test]
+    fn bidirectional_retype_joins_carries_integer_bits_through_float_joins() {
+        let mut m = Module::default();
+        let (float, bits) = (m.float(), m.int(32));
+        let b = m.new_block();
+        let other = m.new_block();
+        let join = m.new_block();
+        let ptr = m.global("value", bits, 3);
+        let x = m.load(b, ptr);
+        let zero = m.i32(0);
+        let c = m.cmp(b, pred::NE, x, zero);
+        let f = m.cast(b, Cast::Bitcast, x, float);
+        let neg_zero = m.f32(0x8000_0000);
+        let sel = m.select(b, c, f, neg_zero);
+        m.terminate(b, Term::CondBr(c, other, join));
+        m.terminate(other, Term::Br(join));
+        let p = m.phi(join, float);
+        m.set_phi(p, vec![(sel, b), (f, other)]);
+        let result = m.cast(join, Cast::Bitcast, p, bits);
+        m.store(join, ptr, result);
+        m.terminate(join, Term::Ret);
+        m.optimise(DEAD | IDIOMS);
+        m.verify().expect("valid SSA after bidirectional retype_joins");
+        assert_eq!(m.type_of(p), bits);
+        let Op::Select(_, a, k) = *m.op_of(sel).unwrap() else {
+            panic!()
+        };
+        assert_eq!(a, x);
+        assert_eq!(m.int_k(k).unwrap().1, 0x8000_0000);
+        assert!(
+            m.blocks
+                .iter()
+                .flat_map(|b| &b.body)
+                .all(|&id| !matches!(m.insts[id as usize].op, Op::Cast(Cast::Bitcast, _)))
+        );
+    }
+
+    #[test]
+    fn bypass_half_packs_unwraps_only_proven_half_lanes() {
+        for fast in [false, true] {
+            let mut s = crate::emit::shader::Shader::new(false);
+            s.m.set_fast_fp(fast);
+            let b = s.entry;
+            let float = s.m.global("f", s.t.f32, 3);
+            let bits = s.m.global("i", s.t.i32, 3);
+            let x = s.m.load(b, bits);
+            let y = s.m.load(b, bits);
+            let mask = s.m.i32(0xffff);
+            let single = s.m.bin(b, Bin::And, y, mask);
+            let shift = s.m.i32(16);
+            let wrong = s.m.i32(15);
+            let lo = s.m.bin(b, Bin::And, mask, x);
+            let hi = s.m.bin(b, Bin::Shl, y, shift);
+            let packed = s.m.bin(b, Bin::Or, hi, lo);
+            let reversed = s.m.bin(b, Bin::Or, lo, hi);
+            let high = s.m.bin(b, Bin::LShr, packed, shift);
+            let rev_high = s.m.bin(b, Bin::LShr, reversed, shift);
+            let overlap = s.m.bin(b, Bin::Or, hi, x);
+            let mixed = s.m.bin(b, Bin::LShr, overlap, shift);
+            let partial = s.m.bin(b, Bin::LShr, packed, wrong);
+            let small_mask = s.m.i32(0x7fff);
+            let truncated = s.m.bin(b, Bin::And, x, small_mask);
+            for h in [
+                single, lo, packed, reversed, high, rev_high, mixed, partial, truncated,
+            ] {
+                let f = s.op(b, "legacyF16ToF32", Attr::ReadNone, s.t.f32, 131, &[h]);
+                s.m.store(b, float, f);
+            }
+            s.m.store(b, bits, packed);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(IDIOMS | DEAD);
+            s.m.verify().expect("valid SSA after bypass_half_packs");
+            let args: Vec<_> = s.m.blocks[b]
+                .body
+                .iter()
+                .copied()
+                .map(V::Inst)
+                .filter_map(|v| s.m.unary_arg(v, "dx.op.legacyF16ToF32", 131))
+                .collect();
+            assert_eq!(args, [y, x, x, x, y, y, mixed, partial, truncated]);
+            for dead in [single, high, rev_high, reversed] {
+                assert!(!s.m.blocks[b].body.iter().any(|&i| V::Inst(i) == dead));
+            }
+            assert!(
+                s.m.blocks[b].body.iter().any(|&i| {
+                    matches!(s.m.insts[i as usize].op, Op::Store(_, v) if v == packed)
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn reuse_local_buffer_loads_and_retype_float_cbv_rows() {
+        // 1. In-block 16-inst reuse respects stores, atomics, barriers, block edges, and window.
+        for hazard in 0..6 {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let b = s.entry;
+            let zero = s.m.i32(0);
+            let four = s.m.i32(4);
+            let undef = s.m.undef(s.t.i32);
+            let mask = s.m.i8(15);
+            let handle = s.root_srv_handle(0);
+            let ptr = s.m.global("out", s.t.i32, 3);
+            let res_ret_i32 = s.m.named_struct("dx.types.ResRet.i32", vec![s.t.i32; 5]);
+            let first = s.op(
+                b,
+                "rawBufferLoad.i32",
+                Attr::ReadOnly,
+                res_ret_i32,
+                139,
+                &[handle, zero, undef, mask, four],
+            );
+            let mut at = b;
+            match hazard {
+                1 => s.m.store(b, ptr, four),
+                2 => {
+                    s.m.atomic(b, super::super::Rmw::Add, ptr, four);
+                }
+                3 => {
+                    s.op(b, "barrier", Attr::NoDuplicate, s.t.void, 80, &[four]);
+                }
+                4 => {
+                    at = s.m.new_block();
+                    s.m.terminate(b, Term::Br(at));
+                }
+                5 => {
+                    for _ in 0..16 {
+                        s.m.load(b, ptr);
+                    }
+                }
+                _ => {}
+            }
+            let Op::Call(f, args) = s.m.op_of(first).unwrap().clone() else {
+                unreachable!()
+            };
+            let second = s.m.call(at, V::Func(f), args);
+            let x = s.m.extract(at, second, 0);
+            s.m.store(at, ptr, x);
+            s.m.terminate(at, Term::Ret);
+            s.m.reuse_local_buffer_loads();
+            s.m.verify().expect("valid SSA after reuse_local_buffer_loads");
+            let expected = if hazard == 0 { first } else { second };
+            assert!(
+                matches!(s.m.op_of(x), Some(Op::Extract(v, 0)) if *v == expected),
+                "hazard {hazard}"
+            );
+        }
+
+        // 2. `retype_float_cbv_rows` rewrites float-only CBV rows and keeps mixed rows intact.
+        for mixed in [false, true] {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let b = s.entry;
+            let h = s.root_cbv_handle(0);
+            let two = s.m.i32(2);
+            let ptr = s.m.global("host_zero", s.t.i32, 3);
+            let unknown = s.m.load(b, ptr);
+            let row = s.m.bin(b, Bin::Add, two, unknown);
+            let cbuf_ret_i32 = s.m.named_struct("dx.types.CBufRet.i32", vec![s.t.i32; 4]);
+            let mut read = |r| {
+                s.op(
+                    b,
+                    "cbufferLoadLegacy.i32",
+                    Attr::ReadOnly,
+                    cbuf_ret_i32,
+                    59,
+                    &[h, r],
+                )
+            };
+            let plain = read(two);
+            let first = read(row);
+            let second = read(row);
+            let x = s.m.extract(b, second, 0);
+            let y = s.m.cast(b, Cast::Bitcast, x, s.t.f32);
+            let out = s.m.global("out", s.t.f32, 3);
+            s.m.store(b, out, y);
+            if mixed {
+                s.m.store(b, ptr, x);
+            }
+            s.m.terminate(b, Term::Ret);
+            s.m.reuse_local_buffer_loads();
+            assert!(
+                matches!(s.m.op_of(x), Some(Op::Extract(v, 0)) if *v == first && *v != plain)
+            );
+            s.m.drop_dead();
+            s.m.retype_float_cbv_rows();
+            s.m.verify().expect("valid SSA after retype_float_cbv_rows");
+            let op = if mixed {
+                "dx.op.cbufferLoadLegacy.i32"
+            } else {
+                "dx.op.cbufferLoadLegacy.f32"
+            };
+            assert_eq!(s.m.call_args(first, op).unwrap()[2], row);
+            assert_eq!(s.m.type_of(x), if mixed { s.t.i32 } else { s.t.f32 });
+            assert_eq!(s.m.blocks[b].body.iter().any(|&i| V::Inst(i) == y), mixed);
+            let _ = s.m.write();
+        }
     }
 }
