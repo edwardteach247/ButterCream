@@ -233,8 +233,8 @@ pub(crate) fn generation() -> (u32, bool, bool, bool) {
         sl_mult
     } else if each > 0 {
         each + 1
-    } else if crate::xefg::on() {
-        2
+    } else if crate::xefg::presents() {
+        crate::xefg::shown_each()
     } else {
         1
     };

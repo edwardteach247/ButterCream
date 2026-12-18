@@ -2417,6 +2417,14 @@ fn vram_headroom_for_standby_sr() -> bool {
 /// `0` inactive, `1` active (fresh/reset), `2` active with valid temporal history.
 static RR_LIVE_STATE: AtomicU32 = AtomicU32::new(0);
 
+fn dlss_negates(fsr: bool, xess: bool, ngx: Option<bool>) -> bool {
+    !fsr && !xess && ngx == Some(true)
+}
+
+pub(crate) fn signed_jitter(jitter: [f32; 2], negate: bool) -> [f32; 2] {
+    if negate { [-jitter[0], -jitter[1]] } else { jitter }
+}
+
 /// True when DLSS Ray Reconstruction evaluated the most recent frame (`50-larp-nerr c2a97eb`).
 pub fn ray_reconstruction_active() -> bool {
     RR_LIVE_STATE.load(Relaxed) >= 1
@@ -2459,10 +2467,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         resource(0x138),
     );
     let reactive_state: u32 = read(desc, 0x100);
-    let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
-    if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
-        jitter = [-jitter[0], -jitter[1]];
-    }
+    let jitter = signed_jitter(
+        [read(desc, 0x168), read(desc, 0x16C)],
+        dlss_negates(ctx.fsr.is_some(), ctx.xess.is_some(), NGX.get().map(|ngx| ngx.negate_jitter)),
+    );
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
     let render: [u32; 2] = [read(desc, 0x178), read(desc, 0x17C)];
     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
@@ -3586,5 +3594,20 @@ fn choice_status_with_vendor(
             badge: "Ready",
             reason: String::new(),
         },
+    }
+}
+
+#[cfg(test)]
+mod jitter_sign_tests {
+    use super::{dlss_negates, signed_jitter};
+
+    #[test]
+    fn jitter_negation_applies_only_to_ngx_dlss() {
+        let j = [0.25, -0.5];
+        assert_eq!(signed_jitter(j, dlss_negates(false, false, Some(true))), [-0.25, 0.5]);
+        assert_eq!(signed_jitter(j, dlss_negates(true, false, Some(true))), j);
+        assert_eq!(signed_jitter(j, dlss_negates(false, true, Some(true))), j);
+        assert_eq!(signed_jitter(j, dlss_negates(false, false, Some(false))), j);
+        assert_eq!(signed_jitter(j, dlss_negates(false, false, None)), j);
     }
 }

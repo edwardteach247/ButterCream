@@ -697,14 +697,21 @@ pub(crate) fn record_as(
     PASSES.fetch_add(1, Relaxed);
 }
 
+/// Records that an upscaler eligible for our post-upscale sharpener (DLSS or XeSS)
+/// dispatched in linear HDR or SDR so F10 status reflects the active colour space
+/// even when strength is 0 (`51-larp-battlemage c0039a6`).
+pub(crate) fn note_dispatch(hdr: bool) {
+    LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
+    LAST_COLOR_MODE.store(if hdr { ColorMode::LinearHdr } else { ColorMode::Sdr } as u8, Relaxed);
+}
+
 /// Prepares our scratch UAV texture for DLSS to write directly into when
 /// sharpening is active, avoiding a full-frame `CopyTextureRegion` and barriers
 /// on the title's output texture. Returns the scratch texture paired with the
 /// captured strength and filter mode so [`record_from`] always runs with the
 /// exact pipeline validated here.
 pub(crate) fn prepare_dlss_target(output: *mut c_void, hdr: bool) -> Option<(ID3D12Resource, f32, Mode)> {
-    LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
-    LAST_COLOR_MODE.store(if hdr { ColorMode::LinearHdr } else { ColorMode::Sdr } as u8, Relaxed);
+    note_dispatch(hdr);
     let strength = strength();
     if strength <= 0.0 || GIVEN_UP.get().is_some() || LAST_GAMETAA.load(Relaxed) == crate::frame::current().max(1) {
         return None;
@@ -878,26 +885,49 @@ unsafe fn l_dispatch(
 
 /// For the settings menu: which sharpener runs, or why none.
 pub fn status() -> String {
-    if strength() <= 0.0 {
-        return larp_core::i18n::text("status.sharpen_off").to_owned();
-    }
-    let mode_kind = mode();
-    if let Some(why) = GIVEN_UP.get() {
-        return format!("{} failed: {why}.", mode_kind.label());
-    }
     let color = match LAST_COLOR_MODE.load(Relaxed) {
         1 => ColorMode::LinearHdr,
         2 => ColorMode::PqHdr,
         _ => ColorMode::Sdr,
     };
-    match crate::dlss::upscaler() {
-        crate::dlss::DLSS | crate::dlss::DLSS_RR if LAST_DLSS.load(Relaxed) != 0 => {
+    status_for(
+        strength(),
+        mode(),
+        GIVEN_UP.get().map(String::as_str),
+        crate::dlss::upscaler(),
+        LAST_DLSS.load(Relaxed) != 0,
+        LAST_PRESENT.load(Relaxed) != 0,
+        color,
+    )
+}
+
+fn status_for(
+    strength: f32,
+    mode_kind: Mode,
+    given_up: Option<&str>,
+    upscaler: u32,
+    ran_upscaler: bool,
+    ran_present: bool,
+    color: ColorMode,
+) -> String {
+    if !strength.is_finite() || strength <= 0.0 {
+        return larp_core::i18n::text("status.sharpen_off").to_owned();
+    }
+    if let Some(why) = given_up {
+        return format!("{} failed: {why}.", mode_kind.label());
+    }
+    match upscaler {
+        crate::dlss::DLSS | crate::dlss::DLSS_RR if ran_upscaler => {
             format!("{} on DLSS's picture ({}).", mode_kind.label(), color.label())
         }
         crate::dlss::DLSS | crate::dlss::DLSS_RR => format!("{} on DLSS's picture.", mode_kind.label()),
+        crate::dlss::XESS if ran_upscaler => {
+            format!("{} on XeSS's picture ({}).", mode_kind.label(), color.label())
+        }
+        crate::dlss::XESS => format!("{} on XeSS's picture.", mode_kind.label()),
         crate::dlss::FSR | crate::dlss::DITTO => larp_core::i18n::text("status.sharpen_fsr").to_owned(),
         _ => {
-            if LAST_PRESENT.load(Relaxed) != 0 {
+            if ran_present {
                 format!("{} on the title's picture ({}).", mode_kind.label(), color.label())
             } else {
                 format!("{} on the title's picture (before HUD).", mode_kind.label())
@@ -968,5 +998,25 @@ mod tests {
         assert_eq!(mode(), Mode::Cas);
         ask_mode(0);
         assert_eq!(mode(), Mode::Rcas);
+    }
+
+    #[test]
+    fn sharpen_status_reports_xess_and_dlss_live() {
+        assert_eq!(
+            status_for(0.5, Mode::Rcas, None, crate::dlss::XESS, true, false, ColorMode::LinearHdr),
+            "AMD RCAS on XeSS's picture (linear HDR)."
+        );
+        assert_eq!(
+            status_for(0.3, Mode::Cas, None, crate::dlss::XESS, false, false, ColorMode::Sdr),
+            "AMD CAS on XeSS's picture."
+        );
+        assert_eq!(
+            status_for(0.5, Mode::Rcas, Some("err"), crate::dlss::XESS, true, false, ColorMode::Sdr),
+            "AMD RCAS failed: err."
+        );
+        assert_eq!(
+            status_for(f32::NAN, Mode::Rcas, None, crate::dlss::XESS, true, false, ColorMode::Sdr),
+            larp_core::i18n::text("status.sharpen_off")
+        );
     }
 }

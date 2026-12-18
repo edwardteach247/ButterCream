@@ -300,7 +300,7 @@ fn reflex_with_xefg() -> bool {
 
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
-    if crate::xefg::on() && !reflex_with_xefg() {
+    if crate::xefg::reserves_latency() && !reflex_with_xefg() {
         return if WANTED.load(Relaxed) != Mode::Off as u8 {
             "Paused while XeSS frame generation uses Intel XeLL.".to_owned()
         } else {
@@ -349,7 +349,7 @@ fn promoted(wanted: u8, dlss_fg: bool) -> u8 {
 /// `NvAPI_D3D_Sleep()` is not yet called) and when `LARP_REFLEX_SLEEP=0`
 /// is set outside Streamline FG (for the same reason).
 fn wanted_now() -> u8 {
-    if crate::xefg::on() && !reflex_with_xefg() {
+    if crate::xefg::reserves_latency() && !reflex_with_xefg() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::info!(
