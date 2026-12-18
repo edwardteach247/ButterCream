@@ -1538,7 +1538,9 @@ void comp_main()
     }
     precise float _5347 = asfloat(_5309) + asfloat(_5303);
     // The nine values' mean, where the console keeps their sum (the head's departure).
-    precise float _5348 = 0.111111111938953399658203125f * _5347;
+    // Only _4913 selects this sum; keep the half-width atlas ((_175 & 1u) != 0u) and _4852 unchanged,
+    // and saturate to [0, 1] before 6-bit byte packing (keeping BC's linear 1/9, no sqrt).
+    precise float _5348 = ((_175 & 1u) == 0u) ? saturate(0.111111111938953399658203125f * _5347) : _5347;
     uint _5349 = _4913 ? asuint(_5348) : _4852;
     precise float _5355 = 0.5f + asfloat(_1102 ? (_4850 ? _1074 : (_1102 ? asuint((_4837 || (_4843 == 0.0f)) ? 0.0f : _4844) : _4805)) : _4805);
     uint _5369 = _1102 ? ((_925 ? false : (0.0f == asfloat(_4824))) ? 0u : (_1102 ? uint(asfloat(_1102 ? asuint(_5355) : _5349)) : _5349)) : _5349;
