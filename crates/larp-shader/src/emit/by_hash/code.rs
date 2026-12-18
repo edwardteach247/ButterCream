@@ -1780,6 +1780,8 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     // `909d7b7af414d9e0` (`PS_DeferredTextured`, `fnv: 0x9d88_3fda_e7bb_eed0`) was
     // removed because on RTGI-capable GPUs it multiplied phone-screen emissive up to
     // ~2048x at high lux (`L=256`), blowing out player and NPC phones to solid white
-    // (GH #6). Only `909d7b7af414d9e0` is re-keyed via `by_hash::rules_for`.
+    // (GH #6). Replaced by `by_hash::phone_screen()` (`LARP_PHONE_SCREEN`, default `1`,
+    // `44-lumegx-rdna1` `6548792`, GPL-3.0-or-later), which patches only material 24
+    // when `max3(R,G,B) < 2.0` and re-keys only `909d7b7af414d9e0` via tag 49.
 ]
 }
