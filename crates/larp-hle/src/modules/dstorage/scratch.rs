@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// Observation window length checked at worker job/batch boundaries.
-pub(super) const WINDOW: Duration = Duration::from_secs(2);
+pub(super) const WINDOW: Duration = Duration::from_secs(5);
 /// Release threshold multiplier: capacity must be strictly over `RATIO * peak`.
 pub(super) const RATIO: usize = 4;
 /// Minimum retained capacity floor (small buffers stay warm).
@@ -26,7 +26,7 @@ pub(super) const FLOOR: usize = 256 << 10;
 /// Consecutive oversized windows required before releasing (hysteresis).
 pub(super) const SUSTAINED: u8 = 3;
 /// Idle duration after which a waiting worker releases all scratch buffers.
-pub(super) const IDLE: Duration = Duration::from_secs(4);
+pub(super) const IDLE: Duration = Duration::from_secs(15);
 
 static RELEASED_BYTES: AtomicU64 = AtomicU64::new(0);
 static RELEASED_IDLE_BYTES: AtomicU64 = AtomicU64::new(0);
