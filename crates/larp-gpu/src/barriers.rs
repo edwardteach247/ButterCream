@@ -3903,6 +3903,19 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
     }
 }
 
+/// Widens a barrier's `SyncAfter` mask so `SYNC_EXECUTE_INDIRECT` also orders
+/// the indirect-clamp compute shader (`SYNC_COMPUTE_SHADING`), while preserving
+/// D3D12 Enhanced Barriers' invariant that `SYNC_ALL` is never combined with
+/// narrower sync bits (`W11A++-1`, `63-sixseven 77f384b`, `fabionfsc`, GPL-3.0-or-later).
+#[inline]
+fn widen_indirect_sync(scope: &mut u32) {
+    if *scope & SYNC_ALL != 0 {
+        *scope = SYNC_ALL;
+    } else if *scope & SYNC_EXECUTE_INDIRECT != 0 {
+        *scope |= SYNC_COMPUTE_SHADING;
+    }
+}
+
 impl Read {
     /// The kept entries that order execute-indirect after them also order
     /// the clamp's read of the record, a compute shader's (`crate::indirect`)
@@ -3913,9 +3926,7 @@ impl Read {
     fn widen(&mut self) {
         for g in &mut self.kept {
             let before = *g;
-            if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
-                g.sync[1] |= SYNC_COMPUTE_SHADING;
-            }
+            widen_indirect_sync(&mut g.sync[1]);
             if g.access[1] & ACCESS_INDIRECT_ARGUMENT != 0 {
                 g.access[1] |= ACCESS_SHADER_RESOURCE;
             }
@@ -3923,9 +3934,7 @@ impl Read {
         }
         for b in &mut self.buffers {
             let before = *b;
-            if b.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
-                b.sync[1] |= SYNC_COMPUTE_SHADING;
-            }
+            widen_indirect_sync(&mut b.sync[1]);
             if b.access[1] & ACCESS_INDIRECT_ARGUMENT != 0 {
                 b.access[1] |= ACCESS_SHADER_RESOURCE;
             }
@@ -10928,5 +10937,57 @@ mod device_copy_source_tests {
         assert_eq!(BETWEEN_CLEARS.access, [super::ACCESS_RENDER_TARGET, super::ACCESS_RENDER_TARGET]);
         assert_eq!(BETWEEN_COPIES.sync, [SYNC_COPY, SYNC_COPY]);
         assert_eq!(BETWEEN_COPIES.access, [super::ACCESS_COPY_DEST, super::ACCESS_COPY_DEST]);
+    }
+
+    #[test]
+    fn read_widen_normalizes_sync_all_without_combining_narrower_bits() {
+        use super::{
+            ACCESS_INDIRECT_ARGUMENT, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, Buffer, Global, Read,
+            SYNC_ALL, SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT,
+        };
+
+        let mut read = Read::default();
+        read.kept.push(Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL | SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+        });
+        read.kept.push(Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+        });
+        read.kept.push(Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+        });
+        read.buffers.push(Buffer {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL | SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+            resource: 0x1000usize as *mut core::ffi::c_void,
+            offset: 0,
+            size: u64::MAX,
+        });
+        read.buffers.push(Buffer {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+            resource: 0x2000usize as *mut core::ffi::c_void,
+            offset: 0,
+            size: u64::MAX,
+        });
+
+        read.widen();
+
+        // `SYNC_ALL` MUST normalize to pure `SYNC_ALL` (never OR'd with `SYNC_COMPUTE_SHADING`).
+        assert_eq!(read.kept[0].sync[1], SYNC_ALL);
+        assert_eq!(read.kept[0].access[1], ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE);
+        assert_eq!(read.kept[1].sync[1], SYNC_ALL);
+        assert_eq!(read.kept[1].access[1], ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE);
+        // Non-`SYNC_ALL` `SYNC_EXECUTE_INDIRECT` still gains `SYNC_COMPUTE_SHADING`.
+        assert_eq!(read.kept[2].sync[1], SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING);
+        assert_eq!(read.kept[2].access[1], ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE);
+        // Same invariants for resource-scoped buffer barriers.
+        assert_eq!(read.buffers[0].sync[1], SYNC_ALL);
+        assert_eq!(read.buffers[0].access[1], ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE);
+        assert_eq!(read.buffers[1].sync[1], SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING);
+        assert_eq!(read.buffers[1].access[1], ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE);
     }
 }

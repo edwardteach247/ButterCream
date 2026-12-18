@@ -158,6 +158,21 @@ pub(crate) fn srv_bytes(
     let Some(by_offset) = by_offset(device) else {
         return false;
     };
+    if offset.checked_add(size).is_none() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                format = format.0,
+                offset = format_args!("{offset:#x}"),
+                size = format_args!("{size:#x}"),
+                stride,
+                flags = flags.0,
+                "buffer view by byte offset wrapped u64 end: made null (said once)"
+            );
+        });
+        crate::descriptor::host::null_buffer_view(device, at);
+        return false;
+    }
     let by_bytes = Desc {
         format,
         dimension: BYTE_OFFSET,
@@ -203,6 +218,17 @@ fn view_end(first: u64, count: u32, element: u64) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
+/// Computes `(offset, size)` in bytes for a byte-offset buffer SRV, returning
+/// `None` if `first * element`, `count * element`, or `offset + size` overflows
+/// `u64` (`W12A-12`, `18-larpcity-neo 3a9a2eb`, `#155`, `Assaf112`, GPL-3.0-or-later).
+#[inline]
+fn byte_view_range(first: u64, count: u32, element: u64) -> Option<(u64, u64)> {
+    let offset = first.checked_mul(element)?;
+    let size = u64::from(count).checked_mul(element)?;
+    offset.checked_add(size)?;
+    Some((offset, size))
+}
+
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
 /// by byte offset where the device has it, else by element. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a
@@ -241,13 +267,27 @@ pub(crate) fn srv<'a>(
     }
     // SAFETY: the caller's view is a buffer's.
     let view = unsafe { desc.Anonymous.Buffer };
+    let Some((offset, size)) = byte_view_range(view.FirstElement, view.NumElements, element) else {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                format = desc.Format.0,
+                first = view.FirstElement,
+                count = view.NumElements,
+                element,
+                "buffer view by byte offset overflowed u64 range: made null (said once)"
+            );
+        });
+        crate::descriptor::host::null_buffer_view(device, at);
+        return None;
+    };
     let ok = srv_bytes(
         device,
         buffer,
         desc.Format,
         desc.Shader4ComponentMapping,
-        view.FirstElement * element,
-        u64::from(view.NumElements) * element,
+        offset,
+        size,
         view.StructureByteStride,
         view.Flags,
         at,
@@ -287,5 +327,22 @@ mod refused_srv_tests {
         assert!(view_end(4, (ELEMENT_VIEW_LIMIT / 4) as u32, 4) > ELEMENT_VIEW_LIMIT);
         assert!(view_end(0, (1u64 << 30) as u32, 4) > ELEMENT_VIEW_LIMIT);
         assert_eq!(view_end(u64::MAX, 1, 4), u64::MAX);
+    }
+
+    #[test]
+    fn byte_view_range_rejects_u64_mul_and_add_overflow() {
+        use super::byte_view_range;
+
+        assert_eq!(byte_view_range(0, 16, 4), Some((0, 64)));
+        assert_eq!(byte_view_range(1u64 << 30, 1024, 16), Some((16u64 << 30, 16_384)));
+        // `FirstElement * element` overflows u64.
+        assert_eq!(byte_view_range((u64::MAX / 4) + 1, 1, 4), None);
+        // `NumElements * element` overflows u64.
+        assert_eq!(byte_view_range(0, 2, (u64::MAX / 2) + 1), None);
+        // `offset` and `size` each fit in u64, but `offset + size` wraps u64.
+        assert_eq!(byte_view_range(u64::MAX - 4, 2, 4), None);
+        assert_eq!(byte_view_range((u64::MAX / 4) - 1, 2, 4), None);
+        // Exact u64::MAX end without wrap is accepted.
+        assert_eq!(byte_view_range((u64::MAX / 4) - 1, 1, 4), Some((u64::MAX - 7, 4)));
     }
 }

@@ -780,7 +780,7 @@ const RECT_EXPAND_INDEXED: u32 = 32;
 /// `IndirectClampSplitNode`, so skipping `HostList::budget()` eliminates lazy
 /// `WriteBufferImmediate` + legacy `ResourceBarrier` + list-close readback copies.
 #[inline]
-const fn clamp_uses_budget(how: u32) -> bool {
+pub(crate) const fn clamp_uses_budget(how: u32) -> bool {
     (how & (RECT_EXPAND_DRAW | RECT_EXPAND_INDEXED)) == 0
 }
 
@@ -1116,11 +1116,10 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return false };
     // SAFETY: a live D3D12 buffer resource.
     let base = unsafe { src.GetGPUVirtualAddress() };
-    let (src_gpu, args_offset) = match src_offset.checked_add(bytes).filter(|&end| end <= u64::from(u32::MAX)) {
-        Some(_) => (base, src_offset as u32),
-        None => (base + src_offset, 0),
+    let Some((src_gpu, args_offset)) = resolve_clamp_va_window(base, src_offset, bytes) else {
+        return false;
     };
-    if !src_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+    if !budget.is_multiple_of(4) {
         return false;
     }
     list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
@@ -1184,6 +1183,49 @@ fn clamp_into_at(
     recorded
 }
 
+/// Computes the output scratch byte span written by `record_clamp_at` for
+/// clamp mode `how` (`IN_PARTS`, `RECT_EXPAND_INDEXED`, or in-stride copy).
+#[inline]
+fn clamp_dst_bytes(how: u32, src_bytes: u64, records: u32) -> Option<u64> {
+    if (how & IN_PARTS) != 0 {
+        u64::from(records).checked_mul(u64::from(SPLIT) * PART_BYTES)
+    } else if (how & RECT_EXPAND_INDEXED) != 0 {
+        u64::from(records).checked_mul(16)
+    } else {
+        Some(src_bytes)
+    }
+}
+
+/// Resolves `(gpu_base, byte_offset_u32)` for a 4-byte-aligned indirect clamp
+/// source or count GPU VA window, rejecting zero bases, misaligned addresses,
+/// and any `u64` address wrap across `[base + offset, base + offset + bytes)`
+/// (`W12A-12`, `18-larpcity-neo 61e20ca`, `#154`, `Assaf112`, GPL-3.0-or-later).
+#[inline]
+fn resolve_clamp_va_window(base: u64, offset: u64, bytes: u64) -> Option<(u64, u32)> {
+    if base == 0 || !base.is_multiple_of(4) || !offset.is_multiple_of(4) {
+        return None;
+    }
+    let abs_start = base.checked_add(offset)?;
+    abs_start.checked_add(bytes)?;
+    match offset.checked_add(bytes).filter(|&end| end <= u64::from(u32::MAX)) {
+        Some(_) => Some((base, offset as u32)),
+        None => Some((abs_start, 0)),
+    }
+}
+
+/// Resolves the 4-byte-aligned destination GPU VA `dst_base + dst_at` for
+/// `record_clamp_at`, rejecting zero bases, misalignment, and any `u64` wrap
+/// across `[dst_base + dst_at, dst_base + dst_at + dst_bytes)` (`W12A-12`).
+#[inline]
+fn resolve_clamp_dst_va(dst_base: u64, dst_at: u64, dst_bytes: u64) -> Option<u64> {
+    if dst_base == 0 || !dst_base.is_multiple_of(4) || !dst_at.is_multiple_of(4) {
+        return None;
+    }
+    let dst_gpu = dst_base.checked_add(dst_at)?;
+    dst_gpu.checked_add(dst_bytes)?;
+    Some(dst_gpu)
+}
+
 /// Records the clamp, the records written from `dst_at` bytes into `dst`,
 /// with no barrier and no transition ([`record_passes`]). `how`:
 /// [`IN_PARTS`], one dispatch in parts ([`bound_split`]); 0, not. False,
@@ -1208,39 +1250,28 @@ fn record_clamp_at(
     ) else {
         return false;
     };
-    // SAFETY: live D3D12 buffer resources.
-    let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + dst_at) };
-    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+    let Some(dst_bytes) = clamp_dst_bytes(how, bytes, records) else {
+        return false;
+    };
+    if !budget.is_multiple_of(4) {
         return false;
     }
-    let (src_gpu, args_offset) = match src_offset
-        .checked_add(bytes)
-        .filter(|&end| end <= u64::from(u32::MAX))
-    {
-        Some(_) => (src_base, src_offset as u32),
-        None => {
-            let Some(rebased) = src_base.checked_add(src_offset) else {
-                return false;
-            };
-            (rebased, 0)
-        }
+    // SAFETY: live D3D12 buffer resources.
+    let (src_base, dst_base) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress()) };
+    let Some(dst_gpu) = resolve_clamp_dst_va(dst_base, dst_at, dst_bytes) else {
+        return false;
+    };
+    let Some((src_gpu, args_offset)) = resolve_clamp_va_window(src_base, src_offset, bytes) else {
+        return false;
     };
     let (count_gpu, has_count, count_offset) = match count {
         Some((buf, off)) => {
             // SAFETY: a live D3D12 buffer resource.
             let base = unsafe { buf.GetGPUVirtualAddress() };
-            if !base.is_multiple_of(4) {
+            let Some((gpu, c_off)) = resolve_clamp_va_window(base, off, 4) else {
                 return false;
-            }
-            match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
-                Some(_) => (base, 1u32, off as u32),
-                None => {
-                    let Some(rebased) = base.checked_add(off) else {
-                        return false;
-                    };
-                    (rebased, 1u32, 0u32)
-                }
-            }
+            };
+            (gpu, 1u32, c_off)
         }
         None => (src_gpu, 0u32, 0u32),
     };
@@ -2319,9 +2350,15 @@ pub(crate) fn record_mdei_gather_batches(
         &mut src_overflow,
     );
     let src_raws = if src_overflow.is_empty() { &src_stack[..src_n] } else { &src_overflow };
-    let sync_before = D3D12_BARRIER_SYNC_COMPUTE_SHADING
-        | D3D12_BARRIER_SYNC_COPY
-        | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW;
+    let sync_before = if is_compute_queue {
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING
+            | D3D12_BARRIER_SYNC_COPY
+            | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW
+    } else {
+        D3D12_BARRIER_SYNC_ALL_SHADING
+            | D3D12_BARRIER_SYNC_COPY
+            | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW
+    };
     let access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST;
     // SAFETY: open command list; every `src_buf` stays alive inside `batches`.
     unsafe {
@@ -2395,6 +2432,167 @@ pub(crate) fn record_mdei_gather_batches(
             D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
         );
     }
+}
+
+/// Appends a 16-byte-aligned 12-dword [`crate::host::workgraphs::IndirectClampRecord`]
+/// onto an MDEI upload word buffer (`g_src1`) for `MDEI_FLAG_CHAIN_CLAMP` chaining,
+/// returning the dword offset (`clamp_record_off_dw`) or `None` if `words` would
+/// exceed `u32` byte-offset range.
+#[allow(dead_code)]
+pub(crate) fn mdei_pack_chained_clamp(
+    words: &mut Vec<u32>,
+    clamp: crate::host::workgraphs::IndirectClampRecord,
+) -> Option<u32> {
+    let aligned_len = words.len().checked_add(3)? & !3;
+    let end_bytes = aligned_len.checked_add(12)?.checked_mul(4)?;
+    if end_bytes > u32::MAX as usize {
+        return None;
+    }
+    words.resize(aligned_len, 0);
+    let off_dw = aligned_len as u32;
+    words.extend_from_slice(&clamp.to_dwords());
+    Some(off_dw)
+}
+
+/// Records an MDEI gather batch chained with a disjoint `IndirectClampSplitNode`
+/// clamp on the same `(src_buf, dst_buf)` pair (`V5-B3`):
+/// - When D3D12 Work Graphs 1.0 are active (`list10.is_some()`), emits ONE fused
+///   `DispatchGraph` using `MDEI_FLAG_CHAIN_CLAMP` (`MdeiGatherNode -> IndirectClampSplitNode`)
+///   with ONE pre-barrier on `src_buf` and ONE post-barrier on `dst_buf`.
+/// - Otherwise falls back cleanly to standard `record_mdei_gather_batches` +
+///   `record_passes` CS clamp.
+#[allow(dead_code)]
+pub(crate) fn record_mdei_gather_with_chained_clamp(
+    list: &ID3D12GraphicsCommandList,
+    list7: &ID3D12GraphicsCommandList7,
+    list10: Option<&ID3D12GraphicsCommandList10>,
+    is_compute_queue: bool,
+    batch: &MdeiDispatchBatch,
+    chained: &crate::host::workgraphs::MdeiChainedClampSpec,
+) -> bool {
+    use windows::core::Interface;
+
+    if batch.job_count == 0 {
+        return false;
+    }
+    let wg_ready = crate::host::workgraphs::ready() && list10.is_some();
+    if wg_ready
+        && crate::host::workgraphs::build_mdei_gather_record(batch.job_count, batch.jobs_offset_dw, Some(chained))
+            .is_some()
+    {
+        let src_raw = [batch.src_buf.as_raw() as usize];
+        let sync_before = if is_compute_queue {
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                | D3D12_BARRIER_SYNC_COPY
+                | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW
+        } else {
+            D3D12_BARRIER_SYNC_ALL_SHADING
+                | D3D12_BARRIER_SYNC_COPY
+                | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW
+        };
+        let access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST;
+        // SAFETY: open command list; `batch.src_buf` stays alive across the call.
+        unsafe {
+            emit_borrowed_buffer_barriers(
+                list7,
+                &src_raw,
+                sync_before,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                access_before,
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            );
+        }
+        if crate::host::workgraphs::dispatch_mdei_gather_chained(
+            list,
+            list10,
+            is_compute_queue,
+            batch,
+            chained,
+        ) {
+            let dst_raw = [batch.dst_buf.as_raw() as usize];
+            // SAFETY: open command list; `batch.dst_buf` stays alive across the call.
+            unsafe {
+                emit_borrowed_buffer_barriers(
+                    list7,
+                    &dst_raw,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+                );
+            }
+            return true;
+        }
+    }
+
+    // Seamless fallback when Work Graphs are off/unavailable: run MDEI gather, then CS clamp.
+    let Some(c) = clamp() else {
+        return false;
+    };
+    let rec = chained.clamp;
+    if rec.records == 0 || (rec.has_count & 1) != 0 || !workgraph_clamp_eligible(rec.has_count) {
+        return false;
+    }
+    let Some(bytes) = validate_layout(
+        (rec.kind, rec.stride, rec.records),
+        u64::from(rec.args_offset),
+        None,
+    ) else {
+        return false;
+    };
+    let Some(dst_bytes) = clamp_dst_bytes(rec.has_count, bytes, rec.records) else {
+        return false;
+    };
+    // SAFETY: live D3D12 buffer resources inside `batch`.
+    let (src_base, dst_base) = unsafe { (batch.src_buf.GetGPUVirtualAddress(), batch.dst_buf.GetGPUVirtualAddress()) };
+    let Some((src_gpu, args_offset)) = resolve_clamp_va_window(src_base, u64::from(rec.args_offset), bytes) else {
+        return false;
+    };
+    let Some(dst_gpu) = resolve_clamp_dst_va(dst_base, 0, dst_bytes) else {
+        return false;
+    };
+    let budget = if clamp_uses_budget(rec.has_count) {
+        if chained.budget_gpu == 0 {
+            return false;
+        }
+        chained.budget_gpu
+    } else if chained.budget_gpu != 0 {
+        chained.budget_gpu
+    } else {
+        dst_gpu
+    };
+    if !budget.is_multiple_of(4) {
+        return false;
+    }
+    record_mdei_gather_batches(list, list7, list10, is_compute_queue, std::slice::from_ref(batch));
+    let dst_raw = [batch.dst_buf.as_raw() as usize];
+    // SAFETY: open command list; `batch.dst_buf` stays alive across the call.
+    // `record_mdei_gather_batches` transitioned `dst_buf` to `INDIRECT_ARGUMENT`; transition
+    // back to `UNORDERED_ACCESS` before `record_passes` writes the disjoint clamped range.
+    unsafe {
+        emit_borrowed_buffer_barriers(
+            list7,
+            &dst_raw,
+            D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        );
+    }
+    let constants = [rec.kind, rec.stride, rec.records, args_offset, rec.has_count, rec.count_offset];
+    record_passes(c, list, budget, &[(src_gpu, src_gpu, dst_gpu, constants, rec.records)]);
+    // SAFETY: open command list; `batch.dst_buf` stays alive across the call.
+    unsafe {
+        emit_borrowed_buffer_barriers(
+            list7,
+            &dst_raw,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+        );
+    }
+    true
 }
 
 /// `V3-4.2`: Records an **in-line mid-list** `gather_cs` compaction directly on
@@ -2862,5 +3060,47 @@ mod tests {
         let n_big = collect_unique_buffer_raws(input, &mut stack_big, &mut overflow_big);
         assert_eq!(n_big, 21);
         assert_eq!(overflow_big, (1..=21).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn clamp_va_guards_reject_wrapped_and_misaligned_gpu_ranges() {
+        // Normal window within u32 offset keeps original base.
+        assert_eq!(resolve_clamp_va_window(0x1000, 64, 128), Some((0x1000, 64)));
+        // Offset + bytes > u32::MAX rebases cleanly onto `base + offset`.
+        let big_off = u64::from(u32::MAX) - 3;
+        assert_eq!(
+            resolve_clamp_va_window(0x1_0000_0000, big_off, 16),
+            Some((0x1_0000_0000 + big_off, 0))
+        );
+        // Wrapped `base + offset` or `base + offset + bytes` MUST be rejected (`W12A-12`).
+        assert_eq!(resolve_clamp_va_window(u64::MAX - 15, 16, 4), None);
+        assert_eq!(resolve_clamp_va_window(u64::MAX - 15, 8, 12), None);
+        assert_eq!(resolve_clamp_va_window(u64::MAX - 3, 0, 4), None);
+        // Zero base or misaligned base/offset rejected.
+        assert_eq!(resolve_clamp_va_window(0, 0, 16), None);
+        assert_eq!(resolve_clamp_va_window(0x1002, 0, 16), None);
+        assert_eq!(resolve_clamp_va_window(0x1000, 2, 16), None);
+
+        // Destination VA span guards (`dst_base + dst_at + dst_bytes`).
+        assert_eq!(resolve_clamp_dst_va(0x2000, 256, 96), Some(0x2100));
+        assert_eq!(resolve_clamp_dst_va(u64::MAX - 15, 16, 12), None);
+        assert_eq!(resolve_clamp_dst_va(u64::MAX - 15, 4, 16), None);
+        assert_eq!(resolve_clamp_dst_va(0, 0, 16), None);
+        assert_eq!(resolve_clamp_dst_va(0x2000, 2, 16), None);
+
+        // Destination byte sizing for normal, split, and indexed rect-expand modes.
+        assert_eq!(clamp_dst_bytes(0, 64, 4), Some(64));
+        assert_eq!(clamp_dst_bytes(IN_PARTS, 12, 1), Some(u64::from(SPLIT) * PART_BYTES));
+        assert_eq!(clamp_dst_bytes(RECT_EXPAND_INDEXED, 80, 4), Some(64));
+    }
+
+    #[test]
+    fn mdei_pack_chained_clamp_aligns_and_encodes_twelve_dwords() {
+        let mut words = vec![0xAAu32, 0xBB, 0xCC];
+        let clamp = crate::host::workgraphs::IndirectClampRecord::new(2, 12, 129, 64, IN_PARTS, 0, PART, 16_777_215);
+        let off_dw = mdei_pack_chained_clamp(&mut words, clamp).expect("packed chained clamp");
+        assert_eq!(off_dw, 4, "must pad to 16-byte (4-dword) boundary for Load4");
+        assert_eq!(words[3], 0);
+        assert_eq!(&words[off_dw as usize..off_dw as usize + 12], &clamp.to_dwords());
     }
 }
