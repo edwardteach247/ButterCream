@@ -116,8 +116,8 @@ pub use larp_gpu::ask_heat_haze;
 pub use larp_gpu::bug_bundle;
 pub use larp_gpu::hdr;
 pub use larp_gpu::pipeline::{
-    WarmDriverBlobsMode, parse_warm_driver_blobs_mode, precompile, warm_driver_blobs_mark,
-    warm_driver_blobs_mode,
+    WarmDriverBlobsMode, parse_warm_driver_blobs_mode, precompile, set_nv_shader_heap_mb,
+    warm_driver_blobs_mark, warm_driver_blobs_mode,
 };
 pub use larp_gpu::postfx;
 pub use larp_gpu::texture_override;

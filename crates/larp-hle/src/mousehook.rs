@@ -30,6 +30,7 @@ const LOOK_PULL: usize = 0x00e4_e3d0;
 const LOOK_PULL_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
 
 const ENGINE_TIME_MS: usize = 0x0abb_ef40;
+const ENGINE_FRAME: usize = 0x0abb_ef44;
 const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
 const USER_PAUSE: usize = 0x0abb_e2e0;
 const MENU_PAUSE: usize = 0x0abb_e2e1;
@@ -89,6 +90,50 @@ impl BlendLatch {
 
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// PE `SizeOfImage` captured alongside `BASE` so `ENGINE_FRAME` reads stay bounds-checked.
+static IMAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
+/// Optional callback notified on every `LOOK_PULL` return with `(engine_frame, turned)` (W11E-3e).
+static TURN_CALLBACK: std::sync::OnceLock<fn(u32, bool)> = std::sync::OnceLock::new();
+
+/// Registers the callback invoked on `LOOK_PULL` return with `(engine_frame, dx != 0 || dy != 0)`.
+pub fn set_turn_callback(cb: fn(u32, bool)) {
+    let _ = TURN_CALLBACK.set(cb);
+}
+
+fn read_engine_frame(base: usize, img_size: usize) -> Option<u32> {
+    let end = ENGINE_FRAME.checked_add(std::mem::size_of::<u32>())?;
+    if base == 0 || !ptr_ok(base as u64) || end > img_size {
+        return None;
+    }
+    let addr = base.checked_add(ENGINE_FRAME)?;
+    if !ptr_ok(addr as u64) {
+        return None;
+    }
+    // SAFETY: `install` populated `base` and `img_size` from the mapped PE image header.
+    Some(unsafe { (addr as *const u32).read_unaligned() })
+}
+
+fn notify_turn_with(
+    cb: Option<fn(u32, bool)>,
+    read_frame: impl FnOnce() -> Option<u32>,
+    turned: bool,
+) {
+    let Some(cb) = cb else { return };
+    if let Some(frame) = read_frame() {
+        cb(frame, turned);
+    }
+}
+
+fn notify_turn(turned: bool) {
+    notify_turn_with(
+        TURN_CALLBACK.get().copied(),
+        || {
+            let base = BASE.load(Ordering::Acquire);
+            read_engine_frame(base, IMAGE_SIZE.load(Ordering::Acquire))
+        },
+        turned,
+    );
+}
 /// Build-verified image base for pause/frontend probing even when
 /// `LARP_MOUSE_CAMERA=direct` is OFF (`38-neon-tequila 1fcbf04`).
 static PAUSE_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -314,13 +359,16 @@ fn look_returned(block: u64) {
     if !mouse::mouse_captured() {
         clear_motion();
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
+        notify_turn(false);
         return;
     }
     if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
         clear_motion();
+        notify_turn(false);
         return;
     }
     let (dx, dy) = take_motion(block as usize);
+    notify_turn(dx != 0 || dy != 0);
     if dx == 0 && dy == 0 {
         return;
     }
@@ -609,6 +657,7 @@ pub unsafe fn install(base: usize) {
     if !*WANTED {
         return;
     }
+    IMAGE_SIZE.store(img_size, Ordering::Release);
     BASE.store(base, Ordering::Release);
     if *FOV_ZOOM_WANTED
         && img_size > FOV_PUBLISH_CALL + 5
@@ -644,7 +693,39 @@ pub unsafe fn install(base: usize) {
         ),
         Err(e) => {
             BASE.store(0, Ordering::Release);
+            IMAGE_SIZE.store(0, Ordering::Release);
             tracing::warn!(error = %e, "mouse camera: hook not placed; the mouse stays on the right stick");
         }
+    }
+}
+
+#[cfg(test)]
+mod turn_callback_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static RECORDED: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+
+    fn record(frame: u32, turned: bool) {
+        RECORDED.lock().unwrap_or_else(|e| e.into_inner()).push((frame, turned));
+    }
+
+    #[test]
+    fn read_engine_frame_rejects_null_low_and_truncated_images() {
+        assert_eq!(read_engine_frame(0, 0x0B00_0000), None);
+        assert_eq!(read_engine_frame(0x1000, 0x0B00_0000), None);
+        assert_eq!(read_engine_frame(PREFERRED, ENGINE_FRAME), None);
+        assert_eq!(read_engine_frame(PREFERRED, ENGINE_FRAME + 3), None);
+        assert_eq!(read_engine_frame(usize::MAX - 0x10, 0x0B00_0000), None);
+    }
+
+    #[test]
+    fn notify_turn_with_forwards_frame_and_turned_flag_only_when_valid() {
+        RECORDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        notify_turn_with(None, || Some(1), true);
+        notify_turn_with(Some(record), || None, true);
+        notify_turn_with(Some(record), || Some(42), true);
+        notify_turn_with(Some(record), || Some(43), false);
+        assert_eq!(*RECORDED.lock().unwrap_or_else(|e| e.into_inner()), vec![(42, true), (43, false)]);
     }
 }
