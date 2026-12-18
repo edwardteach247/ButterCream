@@ -277,4 +277,8 @@
     // atomics must stay in a single paired host wave so two 32-lane halves cannot
     // interleave emitter sort-key prefixes and base offsets.
     (0x369c_be90_6ea7_2764, Rule::LanePairs),
+    // Particle / ptfx rules (`57-larp-more-better` `af6892c`, #67/#88, W11D+-2).
+    (0xc9da_71da_40af_2e28, Rule::WaveWideMade), // ptfx_CS_PreRenderSprite
+    (0xdf3c_f10a_274e_26ca, Rule::WaveWideMade), // CS_Emit_Static_Cylinder
+    (0xe75a_b410_050a_e3e0, Rule::LanePairs),    // CSVegetationPtFxOBBGpuSpawn
 ]

@@ -185,6 +185,62 @@ pub(crate) fn mode_bits(imm: u16) -> Option<std::ops::Range<u16>> {
 
 pub(crate) const MODE_IEEE: u16 = 9;
 
+/// Instruction-level features scanned for scoped cache-key gating
+/// (`57-larp-more-better` `af6892c` + `02-larpcity` `38d35b8a`, W11D+-4c / W11D-6).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Features {
+    pub bvh: bool,
+    pub perm_or_movrel: bool,
+    pub backward_branch: bool,
+    pub multi_returning_lds_atomics: bool,
+}
+
+impl Features {
+    pub const ALL: Self = Self {
+        bvh: true,
+        perm_or_movrel: true,
+        backward_branch: true,
+        multi_returning_lds_atomics: true,
+    };
+}
+
+/// Scans reachable instructions in `code` for [`Features`]; returns [`Features::ALL`]
+/// fail-closed if `code` cannot be decoded or contains an unnamed opcode.
+pub fn scan_features(code: &[u8]) -> Features {
+    let Ok(insts) = decode(code) else {
+        return Features::ALL;
+    };
+    let mut f = Features::default();
+    let mut rtn_atomics = 0u8;
+    for inst in &insts {
+        let Some(name) = inst.name() else {
+            return Features::ALL;
+        };
+        if name.starts_with("image_bvh") {
+            f.bvh = true;
+        }
+        if name == "v_perm_b32" || name.starts_with("v_movrel") {
+            f.perm_or_movrel = true;
+        }
+        if inst.encoding == Encoding::Sopp
+            && (name == "s_branch" || name.starts_with("s_cbranch_"))
+            && inst.words.first().is_some_and(|&w| (w as i16) < 0)
+        {
+            f.backward_branch = true;
+        }
+        if matches!(name, "ds_add_rtn_u32" | "ds_sub_rtn_u32") {
+            rtn_atomics = rtn_atomics.saturating_add(1);
+            if rtn_atomics >= 2 {
+                f.multi_returning_lds_atomics = true;
+            }
+        }
+        if f == Features::ALL {
+            break;
+        }
+    }
+    f
+}
+
 /// Decodes every instruction reachable from offset 0, sorted by offset.
 pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
     if !code.len().is_multiple_of(4) {
