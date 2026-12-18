@@ -36506,8 +36506,13 @@ impl Host {
         self.uma
     }
 
-    /// PCI vendor ID of the host GPU adapter (e.g. `0x10de` NVIDIA, `0x1002` AMD, `0x8086` Intel).
+    /// Physical PCI vendor ID of the host GPU adapter (e.g. `0x10de` NVIDIA, `0x1002` AMD,
+    /// `0x8086` Intel), preferring WDDM physical IDs from `crate::vendor` over DXGI `GetDesc1()`.
     pub(crate) fn adapter_vendor(&self) -> Option<u32> {
+        let v = crate::vendor::vendor();
+        if v != 0 {
+            return Some(v);
+        }
         self.adapter
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
@@ -36665,15 +36670,14 @@ impl Host {
         }
     }
 
-    /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
+    /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`),
+    /// using the real physical PCI vendor so proxy `dxgi.dll` spoofing never disables AMD workarounds.
     pub(crate) fn is_amd(&self) -> bool {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == crate::vendor::AMD)
+        self.adapter_vendor() == Some(crate::vendor::AMD)
     }
 
-    /// Whether the host GPU adapter is an NVIDIA GPU (`VendorId == 0x10de`).
+    /// Whether the host GPU adapter reports NVIDIA (`VendorId == 0x10de`, preserving
+    /// reported DXGI vendor for Reflex/UI under proxy `dxgi.dll`).
     pub(crate) fn is_nvidia(&self) -> bool {
         self.adapter
             .as_ref()
@@ -36681,8 +36685,12 @@ impl Host {
             .is_some_and(|d| d.VendorId == 0x10de)
     }
 
-    /// PCI `DeviceId` of the host GPU adapter, if known.
+    /// Physical PCI `DeviceId` of the host GPU adapter, if known.
     pub(crate) fn device_id(&self) -> Option<u32> {
+        let d = crate::vendor::device();
+        if d != 0 {
+            return Some(d);
+        }
         self.adapter
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
@@ -36691,43 +36699,36 @@ impl Host {
 
     /// AMD discrete RDNA generation (`None` for non-AMD or APUs/unknown PCI IDs).
     pub(crate) fn amd_generation(&self) -> Option<crate::amdgen::AmdGen> {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .filter(|d| d.VendorId == crate::vendor::AMD)
-            .and_then(|d| crate::amdgen::generation(d.DeviceId))
+        self.is_amd()
+            .then(|| self.device_id().and_then(crate::amdgen::generation))
+            .flatten()
     }
 
     /// Whether the host GPU adapter is an AMD RX 6000 (RDNA 2) GPU.
     pub(crate) fn is_amd_rdna2(&self) -> bool {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == crate::vendor::AMD && is_rdna2_device(d.DeviceId))
+        self.is_amd() && self.device_id().is_some_and(is_rdna2_device)
     }
 
     /// Whether the host GPU adapter is an AMD RX 9000 (RDNA 4) GPU.
     pub(crate) fn is_amd_rdna4(&self) -> bool {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == crate::vendor::AMD && is_rdna4_device(d.DeviceId))
+        self.is_amd() && self.device_id().is_some_and(is_rdna4_device)
     }
 
-    /// Whether the host GPU adapter is an Intel GPU (`VendorId == 0x8086`).
+    /// Whether the host GPU adapter is an Intel GPU (`VendorId == 0x8086`),
+    /// using the real physical PCI vendor so proxy `dxgi.dll` spoofing never disables Intel workarounds.
     pub(crate) fn is_intel(&self) -> bool {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == crate::vendor::INTEL)
+        self.adapter_vendor() == Some(crate::vendor::INTEL)
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
     pub(crate) fn is_discrete_nvidia(&self) -> bool {
+        if self.adapter_vendor() != Some(crate::vendor::NVIDIA) {
+            return false;
+        }
         self.adapter
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
+            .is_some_and(|d| d.DedicatedVideoMemory > 0)
     }
 
     /// Whether the adapter is an NVIDIA Blackwell GPU (RTX 50xx / Blackwell workstation)
@@ -36736,7 +36737,7 @@ impl Host {
     pub(crate) fn is_nvidia_blackwell(&self) -> bool {
         static BLACKWELL: OnceLock<bool> = OnceLock::new();
         *BLACKWELL.get_or_init(|| {
-            if on_wine() {
+            if on_wine() || self.adapter_vendor() != Some(crate::vendor::NVIDIA) {
                 return false;
             }
             let Some(adapter) = self.adapter.as_ref() else {
@@ -36746,9 +36747,6 @@ impl Host {
             let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
                 return false;
             };
-            if desc.VendorId != 0x10de {
-                return false;
-            }
             let len = desc
                 .Description
                 .iter()
