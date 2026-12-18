@@ -169,10 +169,31 @@ fn make(host: &Host) -> windows::core::Result<Side> {
                 tracing::info!("present queue (LARP_PRESENT_QUEUE=1): created Streamline-proxied present queue");
                 (Some(native), Some(proxy))
             } else {
-                let q: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                // Request high priority on the non-SLFG present queue, falling back
+                // to normal priority if refused (`09-darner a23088e2`, GPL-3.0-or-later).
+                let high = D3D12_COMMAND_QUEUE_DESC {
                     Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
                     ..Default::default()
-                })?;
+                };
+                let (q, priority) = match device.CreateCommandQueue::<ID3D12CommandQueue>(&high) {
+                    Ok(q) => (q, "high"),
+                    Err(e) => {
+                        tracing::debug!(
+                            error = %e,
+                            "present queue (LARP_PRESENT_QUEUE=1): high-priority queue refused; falling back to normal"
+                        );
+                        let normal = D3D12_COMMAND_QUEUE_DESC {
+                            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                            ..Default::default()
+                        };
+                        (device.CreateCommandQueue::<ID3D12CommandQueue>(&normal)?, "normal")
+                    }
+                };
+                tracing::info!(
+                    priority,
+                    "present queue (LARP_PRESENT_QUEUE=1): created dedicated present queue"
+                );
                 (Some(q.clone()), Some(q))
             }
         } else {
