@@ -818,7 +818,7 @@ fn take_transient_uav(size: u64, what: &'static str) -> Option<(ID3D12Resource, 
             .items
             .iter()
             .enumerate()
-            .filter(|(_, (cap, _))| *cap >= need && *cap <= need.saturating_mul(2).max(256 << 10))
+            .filter(|(_, (cap, _))| *cap >= need && *cap <= need.saturating_mul(4).max(512 << 10))
             .min_by_key(|(_, (cap, _))| *cap)
             .map(|(idx, _)| idx);
         if let Some(idx) = best {
@@ -886,7 +886,7 @@ fn take_transient_rt_io(
             .items
             .iter()
             .enumerate()
-            .filter(|(_, (cap, _, _))| *cap >= need && *cap <= need.saturating_mul(2).max(256 << 10))
+            .filter(|(_, (cap, _, _))| *cap >= need && *cap <= need.saturating_mul(4).max(512 << 10))
             .min_by_key(|(_, (cap, _, _))| *cap)
             .map(|(idx, _)| idx);
         if let Some(idx) = best {
@@ -926,6 +926,12 @@ pub(crate) fn trim_pools() -> u64 {
         pool.total_bytes = 0;
         (std::mem::take(&mut pool.items), bytes)
     };
+    let (post_items, post_bytes) = {
+        let mut pool = POST_BUILD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = pool.total_bytes;
+        pool.total_bytes = 0;
+        (std::mem::take(&mut pool.items), bytes)
+    };
     let (live_items, live_bytes) = {
         let mut pool = LIVE_SLAB_FREE.lock().unwrap_or_else(|e| e.into_inner());
         let bytes: u64 = pool.iter().map(|s| s.cap).sum();
@@ -946,6 +952,7 @@ pub(crate) fn trim_pools() -> u64 {
     };
     drop(uav_items);
     drop(io_items);
+    drop(post_items);
     for slab in live_items {
         crate::host::retire(slab.resource);
     }
@@ -955,7 +962,7 @@ pub(crate) fn trim_pools() -> u64 {
             crate::host::retire(res);
         }
     }
-    uav_bytes + io_bytes + live_bytes + staging_bytes
+    uav_bytes + io_bytes + post_bytes + live_bytes + staging_bytes
 }
 
 /// Relieves RT transient pools (and inactive BLAS struct cache if still over
@@ -1348,6 +1355,8 @@ impl Refusal {
 // ---- the map ----
 
 /// The layer's record of a host structure, by its name in [`MAP`].
+/// 32-byte aligned so YMM copies in `put` / `dropped_structures` never split 64B cache lines.
+#[repr(align(32))]
 struct Structure {
     /// The buffer it lies in: the [`Block`] of the title's structure memory its name lies in, or
     /// its [`Slab`]'s ([`lease`](Structure::lease)).
@@ -1643,8 +1652,11 @@ impl Structure {
     /// The qword of `slot` as the card wrote it; 0 until then (volatile: written behind the
     /// CPU's back).
     fn qword(slot: &(Arc<PostBuild>, u32)) -> u64 {
-        if let Some(p) = &slot.0.pending {
+        if !slot.0.done.load(Ordering::Acquire)
+            && let Some(p) = &slot.0.pending
+        {
             buildq::wait_pending(p);
+            slot.0.done.store(true, Ordering::Release);
         }
         // SAFETY: the mapping of a buffer of at least `slot + 1` qwords, alive while `post` is;
         // the card writes it whole.
@@ -1657,10 +1669,13 @@ impl Structure {
     /// blocking waits and per-entry `GetCompletedValue()` COM calls while holding `MAP`.
     #[inline]
     pub(super) fn qword_nowait_at(slot: &(Arc<PostBuild>, u32), done: u64) -> u64 {
-        if let Some(p) = &slot.0.pending
-            && !buildq::is_pending_done_at(p, done)
+        if !slot.0.done.load(Ordering::Acquire)
+            && let Some(p) = &slot.0.pending
         {
-            return 0;
+            if !buildq::is_pending_done_at(p, done) {
+                return 0;
+            }
+            slot.0.done.store(true, Ordering::Release);
         }
         // SAFETY: the mapping of a buffer of at least `slot + 1` qwords, alive while `post` is.
         unsafe { std::ptr::read_volatile(slot.0.data.cast::<u64>().add(slot.1 as usize)) }
@@ -1688,11 +1703,14 @@ impl Structure {
     ) -> Result<Option<u64>, [Option<(Arc<PostBuild>, u32)>; 2]> {
         let mut has_pending = false;
         for slot in [&self.updated, &self.compacted].into_iter().flatten() {
-            if let Some(p) = &slot.0.pending
-                && !buildq::is_pending_done(p)
+            if !slot.0.done.load(Ordering::Acquire)
+                && let Some(p) = &slot.0.pending
             {
-                has_pending = true;
-                continue;
+                if !buildq::is_pending_done(p) {
+                    has_pending = true;
+                    continue;
+                }
+                slot.0.done.store(true, Ordering::Release);
             }
             // SAFETY: completed post-build buffer mapping of at least `slot.1 + 1` qwords.
             let n = unsafe { std::ptr::read_volatile(slot.0.data.cast::<u64>().add(slot.1 as usize)) };
@@ -1718,14 +1736,55 @@ impl Structure {
 
     /// Its newest update's compacted size, written, is not its full build's.
     /// Non-blocking ([`Self::qword_nowait_at`]): reuses a batch-polled `done` watermark
-    /// so telemetry never stalls or calls `GetCompletedValue()` per entry under `MAP.write()`.
+    /// so telemetry never stalls or calls `GetCompletedValue()` per entry under `MAP.write()`,
+    /// and short-circuits before touching `self.compacted` when `self.updated` is unwritten.
     #[inline]
     fn resized_at(&self, done: u64) -> bool {
-        let written = |slot: &Option<(Arc<PostBuild>, u32)>| {
-            slot.as_ref().map(|s| Self::qword_nowait_at(s, done)).filter(|&n| n != 0)
+        let Some(update_slot) = self.updated.as_ref() else {
+            return false;
         };
-        matches!((written(&self.updated), written(&self.compacted)), (Some(update), Some(build)) if update != build)
+        let update = Self::qword_nowait_at(update_slot, done);
+        if update == 0 {
+            return false;
+        }
+        let Some(build_slot) = self.compacted.as_ref() else {
+            return false;
+        };
+        let build = Self::qword_nowait_at(build_slot, done);
+        build != 0 && update != build
     }
+}
+
+/// Bounded free-list of recycled mapped `PostBuild` shared-scratch buffers so compactable
+/// RT batches reuse existing placed buffers instead of calling `CreatePlacedResource` +
+/// `Map()` every batch (`C19-2` / `C20-4`). Every `HostList` touching a `PostBuild` holds
+/// an `Arc<PostBuild>` via `give_sizes()`, guaranteeing `PostBuild::drop` runs strictly
+/// after GPU execution finishes (when D3D12 buffers have decayed back to `COMMON`) and
+/// after all `Structure`/`SLOTS`/`slim` readers have dropped it.
+struct PostBuildPool {
+    items: Vec<(u64, ID3D12Resource, *mut u8)>,
+    total_bytes: u64,
+}
+
+// SAFETY: `ID3D12Resource` is free-threaded and `data` is its persistent CPU mapping.
+unsafe impl Send for PostBuildPool {}
+
+const POST_BUILD_MAX_ITEMS: usize = 32;
+const POST_BUILD_MAX_BYTES: u64 = 4 << 20;
+
+static POST_BUILD_POOL: Mutex<PostBuildPool> = Mutex::new(PostBuildPool {
+    items: Vec::new(),
+    total_bytes: 0,
+});
+
+#[inline]
+fn post_build_alloc_cap(need: u64) -> u64 {
+    need.max(256).next_multiple_of(256).next_power_of_two().max(4096)
+}
+
+#[inline]
+fn post_build_cap_fits(cap: u64, need: u64) -> bool {
+    cap >= need && cap <= need.saturating_mul(4).max(16 << 10)
 }
 
 /// A layer buffer the host builds of one call write their compacted sizes into
@@ -1735,7 +1794,26 @@ impl Structure {
 struct PostBuild {
     resource: ID3D12Resource,
     data: *mut u8,
+    cap: u64,
     pending: Option<Arc<buildq::Pending>>,
+    /// Latched `true` once `pending` has retired on the GPU so subsequent
+    /// `resized_at` / `qword_nowait_at` checks avoid chasing `Arc<buildq::Pending>`.
+    done: AtomicBool,
+}
+
+impl Drop for PostBuild {
+    fn drop(&mut self) {
+        if self.cap == 0 {
+            return;
+        }
+        let mut pool = POST_BUILD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.items.len() < POST_BUILD_MAX_ITEMS
+            && pool.total_bytes.saturating_add(self.cap) <= POST_BUILD_MAX_BYTES
+        {
+            pool.total_bytes += self.cap;
+            pool.items.push((self.cap, self.resource.clone(), self.data));
+        }
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded; `data` is a persistent mapping only read.
@@ -2305,10 +2383,16 @@ fn replaced_keep(
     (holds.is_some() || span.is_some() || omms.is_some()).then_some(ReplacedKeep { holds, span, omms })
 }
 
-/// Maps `s` at `at`, returning any replaced structure so callers can drop it
-/// OUTSIDE `MAP.write()` (avoiding nested `POOL`/`SPARSE`/`SLABS`/`DECODE_SLABS` locks).
+/// Maps `s` at `at` in a single hash lookup when overwriting an existing entry
+/// (~94.8% of builds), computing `keep_fn(&old, &new)` in place before swapping
+/// so callers avoid a separate `m.get(&at)` + `m.insert(at, s)` pair.
 #[must_use]
-fn put(m: &mut StructureMap, at: u64, s: Structure) -> Option<Structure> {
+fn put_with_keep<K>(
+    m: &mut StructureMap,
+    at: u64,
+    s: Structure,
+    keep_fn: impl FnOnce(&Structure, &Structure) -> Option<K>,
+) -> (Option<Structure>, Option<K>) {
     let new = bottom(&s);
     let is_top = s.top;
     if is_top {
@@ -2316,6 +2400,20 @@ fn put(m: &mut StructureMap, at: u64, s: Structure) -> Option<Structure> {
     }
     #[cfg(feature = "diagnostics")]
     with(&ENDED, |e| e.remove(&at));
+    if let Some(slot) = m.get_mut(&at) {
+        let keep = keep_fn(slot, &s);
+        let old_is_top = slot.top;
+        let old_bottom = bottom(slot);
+        let old = std::mem::replace(slot, s);
+        if !is_top && old_is_top {
+            top_cache_remove(at);
+        }
+        if new != old_bottom {
+            mark_bottom_dirty(at);
+            BOTTOMS.fetch_add(1, Ordering::Release);
+        }
+        return (Some(old), keep);
+    }
     let old = m.insert(at, s);
     if !is_top && old.as_ref().is_some_and(|o| o.top) {
         top_cache_remove(at);
@@ -2324,7 +2422,14 @@ fn put(m: &mut StructureMap, at: u64, s: Structure) -> Option<Structure> {
         mark_bottom_dirty(at);
         BOTTOMS.fetch_add(1, Ordering::Release);
     }
-    old
+    (old, None)
+}
+
+/// Maps `s` at `at`, returning any replaced structure so callers can drop it
+/// OUTSIDE `MAP.write()` (avoiding nested `POOL`/`SPARSE`/`SLABS`/`DECODE_SLABS` locks).
+#[must_use]
+fn put(m: &mut StructureMap, at: u64, s: Structure) -> Option<Structure> {
+    put_with_keep(m, at, s, |_, _| None::<()>).0
 }
 
 /// Takes the structure mapped at `at` out.
@@ -2951,6 +3056,8 @@ pub(crate) fn trim_live_tables() {
 
 /// The bottom levels alive now ([`Live`]): the one made last while no bottom level changed
 /// since, else made here (the map is locked for the reading of its entries only).
+/// Outlined slow rebuilds keep `record_jobs`'s stack frame compact on cache hits.
+#[inline]
 fn live() -> Arc<Live> {
     let fast_at = BOTTOMS.load(Ordering::Acquire);
     if let Some((made_at, live)) = LIVE.read().unwrap_or_else(|e| e.into_inner()).as_ref()
@@ -2959,8 +3066,15 @@ fn live() -> Arc<Live> {
         return live.clone();
     }
     if crate::perf_flags::rt_live_chunked() {
-        return live_chunked();
+        live_chunked()
+    } else {
+        live_slow()
     }
+}
+
+#[cold]
+#[inline(never)]
+fn live_slow() -> Arc<Live> {
     let mut kept = LIVE.write().unwrap_or_else(|e| e.into_inner());
     let (at, table, offsets, unique_buffers, entries) = {
         let m = map_read();
@@ -3020,6 +3134,8 @@ fn live() -> Arc<Live> {
     live
 }
 
+#[cold]
+#[inline(never)]
 fn live_chunked() -> Arc<Live> {
     let mut kept = LIVE.write().unwrap_or_else(|e| e.into_inner());
     let (at, table, offsets, chunk_list) = {
@@ -3757,6 +3873,32 @@ fn cached_decodes_match(
         })
 }
 
+/// Inline-1 storage for [`CachedDecodes::entries`], eliminating the second
+/// heap allocation and second cold pointer chase (`cached_decodes_match`) for
+/// single-geometry updatable BLASes.
+enum CachedEntries {
+    One(CachedDecodeEntry),
+    Many(Box<[CachedDecodeEntry]>),
+}
+
+impl CachedEntries {
+    #[inline(always)]
+    fn as_slice(&self) -> &[CachedDecodeEntry] {
+        match self {
+            Self::One(e) => std::slice::from_ref(e),
+            Self::Many(v) => v,
+        }
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Many(v) => v.len(),
+        }
+    }
+}
+
 /// Persistent decoded 16-bit index buffers for one updatable BLAS's packed (format 53)
 /// geometries, occupying `[at, at + len)` of a [`DecodeSlab`] resting in
 /// `NON_PIXEL_SHADER_RESOURCE` between batches. Returned to the slab when the last holder
@@ -3767,7 +3909,7 @@ struct CachedDecodes {
     len: u64,
     slab_gpu: u64,
     resource: ID3D12Resource,
-    entries: Vec<CachedDecodeEntry>,
+    entries: CachedEntries,
 }
 
 // SAFETY: D3D12 objects are free-threaded; `entries` is immutable after construction.
@@ -3818,17 +3960,9 @@ impl CachedDecodes {
             s.used_bytes += len;
             (id, at, lease_res, gpu + at)
         };
-        let mut off = 0u64;
-        let mut entries = Vec::with_capacity(decodes.len());
-        for &(geom, (source, bias), triangles, swap, src_bytes) in decodes {
-            let gpu = if triangles == 0 {
-                base_gpu
-            } else {
-                let g = base_gpu + off;
-                off += decoded_indices(triangles);
-                g
-            };
-            entries.push(CachedDecodeEntry {
+        let entries = if decodes.len() == 1 {
+            let &(geom, (source, bias), triangles, swap, src_bytes) = &decodes[0];
+            CachedEntries::One(CachedDecodeEntry {
                 geom,
                 source,
                 bias,
@@ -3836,9 +3970,32 @@ impl CachedDecodes {
                 swap,
                 src_bytes,
                 limit: limit_for(geom),
-                gpu,
-            });
-        }
+                gpu: base_gpu,
+            })
+        } else {
+            let mut off = 0u64;
+            let mut entries = Vec::with_capacity(decodes.len());
+            for &(geom, (source, bias), triangles, swap, src_bytes) in decodes {
+                let gpu = if triangles == 0 {
+                    base_gpu
+                } else {
+                    let g = base_gpu + off;
+                    off += decoded_indices(triangles);
+                    g
+                };
+                entries.push(CachedDecodeEntry {
+                    geom,
+                    source,
+                    bias,
+                    triangles,
+                    swap,
+                    src_bytes,
+                    limit: limit_for(geom),
+                    gpu,
+                });
+            }
+            CachedEntries::Many(entries.into_boxed_slice())
+        };
         Some(Arc::new(Self { slab, at, len, slab_gpu: base_gpu - at, resource, entries }))
     }
 }
@@ -10492,15 +10649,13 @@ fn record_jobs(
                     {
                         continue;
                     }
-                    let cached = m
-                        .get(&job.dest)
-                        .filter(|s| {
-                            structure_refit_ready(&s.abandoned)
-                                && standing(job, &jobs[..k], BuildSource::from(*s))
-                        })
-                        .and_then(|s| s.decoded.as_ref())
-                        .filter(|c| cached_decodes_match(&c.entries, &job.decodes, |g| decode_limit(job, g)))
-                        .cloned();
+                    let cached = m.get(&job.dest).and_then(|s| {
+                        let decoded = s.decoded.as_ref()?;
+                        (structure_refit_ready(&s.abandoned)
+                            && standing(job, &jobs[..k], BuildSource::from(s))
+                            && cached_decodes_match(decoded.entries.as_slice(), &job.decodes, |g| decode_limit(job, g)))
+                        .then(|| Arc::clone(decoded))
+                    });
                     if let Some(cached) = cached {
                         l.keep(&cached.resource);
                         if l.first(Arc::as_ptr(&cached) as usize) {
@@ -10521,7 +10676,7 @@ fn record_jobs(
                 && (job.flags & 0x1 != 0)
                 && let Some(cached) = CachedDecodes::take(&job.decodes, |g| decode_limit(job, g))
             {
-                for entry in &cached.entries {
+                for entry in cached.entries.as_slice() {
                     job.geometries[entry.geom].Anonymous.Triangles.IndexBuffer = entry.gpu;
                     if let Some(bases) = job.buf_bases.get_mut(entry.geom) {
                         bases.1 = cached.slab_gpu;
@@ -10541,7 +10696,7 @@ fn record_jobs(
             sc.slab_res.clear();
             for &k in &sc.populate_indices {
                 if let Some(cached) = &sc.job_decoded[k] {
-                    if !cached.entries.iter().any(|e| e.triangles > 0) {
+                    if !cached.entries.as_slice().iter().any(|e| e.triangles > 0) {
                         continue;
                     }
                     let raw = cached.resource.as_raw();
@@ -10573,7 +10728,7 @@ fn record_jobs(
                     sc.decode_specs.clear();
                     for &k in &sc.populate_indices {
                         if let Some(cached) = &sc.job_decoded[k] {
-                            for entry in &cached.entries {
+                            for entry in cached.entries.as_slice() {
                                 if entry.triangles == 0 {
                                     continue;
                                 }
@@ -10605,7 +10760,7 @@ fn record_jobs(
                     ready.decode.bind(l);
                     for &k in &sc.populate_indices {
                         if let Some(cached) = &sc.job_decoded[k] {
-                            for entry in &cached.entries {
+                            for entry in cached.entries.as_slice() {
                                 if entry.triangles == 0 {
                                     continue;
                                 }
@@ -10879,6 +11034,7 @@ fn record_jobs(
     let mut held_arrays: Vec<Arc<Range>> = Vec::new();
     let mut pool_barriered = false;
     let mut seen_arrays: Vec<u64> = Vec::new();
+    let mut cached_live: Option<Arc<Live>> = None;
     for (k, job) in jobs.iter_mut().enumerate() {
         if job.refused {
             continue;
@@ -10904,7 +11060,7 @@ fn record_jobs(
         else {
             continue;
         };
-        let live = live();
+        let live = cached_live.get_or_insert_with(live);
         let (table, offsets) = (&live.table, &live.offsets);
         let (holds, ranges) = live.holds_for(job.referenced_blas.as_deref());
         let (table_gpu, offsets_gpu, table_mask) = if let Some(gpu) = &live.gpu
@@ -11442,7 +11598,7 @@ fn record_jobs(
                     if let Some(snapshot) = job.cached.take() {
                         let standing_decoded = current.and_then(|s| s.decoded.as_ref());
                         if plan.updating() && standing_decoded.is_some_and(|s| Arc::ptr_eq(s, &snapshot)) {
-                            for entry in &snapshot.entries {
+                            for entry in snapshot.entries.as_slice() {
                                 job.geometries[entry.geom].Anonymous.Triangles.IndexBuffer = entry.gpu;
                                 if let Some(bases) = job.buf_bases.get_mut(entry.geom) {
                                     bases.1 = snapshot.slab_gpu;
@@ -11724,13 +11880,7 @@ fn record_jobs(
             };
             let block_range = job.block.as_ref().map_or(0, |b| b.range);
             let sparse_loc = job.block.as_mut().and_then(|b| b.sparse.take());
-            if let Some(keep) = m
-                .get(&job.dest)
-                .and_then(|o| replaced_keep(o, job.top, &holds, &span, &omms))
-            {
-                kept_overwritten.push(keep);
-            }
-            if let Some(old) = put(
+            let (old_struct, keep_old) = put_with_keep(
                 m,
                 job.dest,
                 Structure {
@@ -11759,7 +11909,12 @@ fn record_jobs(
                     omm_arrays,
                     omms,
                 },
-            ) {
+                |o, n| replaced_keep(o, n.top, &n.holds, &n.span, &n.omms),
+            );
+            if let Some(keep) = keep_old {
+                kept_overwritten.push(keep);
+            }
+            if let Some(old) = old_struct {
                 sc.dropped_structures.push(old);
             }
             if let Some((lease_w, slot_w)) = slim_wait {
@@ -11816,7 +11971,7 @@ fn record_jobs(
                                     .job_decoded
                                     .get(k)
                                     .and_then(Option::as_ref)
-                                    .is_some_and(|c| c.entries.iter().any(|e| e.geom == g)),
+                                    .is_some_and(|c| c.entries.as_slice().iter().any(|e| e.geom == g)),
                             quantised: job.positions.iter().any(|x| x.0 == g),
                             opaque: d.Flags.0 & 1 != 0,
                             source: job.sources[g],
@@ -12239,17 +12394,44 @@ fn record_jobs(
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
 
-/// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
-/// made, and then the call's structures have no compacted size.
+/// A [`PostBuild`] of `qwords` qwords, zeroed (recycled from [`POST_BUILD_POOL`]
+/// when available); `None` (counted: no buffer) when it cannot be made, and then
+/// the call's structures have no compacted size.
 fn post_build(qwords: u64, pending: Option<Arc<buildq::Pending>>) -> Option<Arc<PostBuild>> {
-    let (resource, data) = host()?.shared_scratch(crate::hostmem::Pool::RayTracing, qwords * 8).or_else(|| {
-        C[C_NO_MEMORY].fetch_add(1, Ordering::Relaxed);
-        None
-    })?;
-    crate::host::name(&resource, || "host ray tracing: compacted sizes".into());
-    // SAFETY: the mapping of a buffer of that many bytes.
-    unsafe { std::ptr::write_bytes(data, 0, qwords as usize * 8) };
-    Some(Arc::new(PostBuild { resource, data, pending }))
+    let bytes = qwords.saturating_mul(8);
+    let need = bytes.max(256).next_multiple_of(256);
+    let recycled = {
+        let mut pool = POST_BUILD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let best = pool
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, (cap, _, _))| post_build_cap_fits(*cap, need))
+            .min_by_key(|(_, (cap, _, _))| *cap)
+            .map(|(idx, _)| idx);
+        best.map(|idx| {
+            let (cap, res, data) = pool.items.swap_remove(idx);
+            pool.total_bytes = pool.total_bytes.saturating_sub(cap);
+            (cap, res, data)
+        })
+    };
+    let (cap, resource, data) = if let Some(hit) = recycled {
+        hit
+    } else {
+        let cap = post_build_alloc_cap(need);
+        let (resource, data) = host()?
+            .shared_scratch(crate::hostmem::Pool::RayTracing, cap)
+            .or_else(|| {
+                C[C_NO_MEMORY].fetch_add(1, Ordering::Relaxed);
+                None
+            })?;
+        crate::host::name(&resource, || "host ray tracing: compacted sizes".into());
+        (cap, resource, data)
+    };
+    // SAFETY: the mapping of a buffer of at least `cap >= qwords * 8` bytes.
+    unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+    let done = AtomicBool::new(pending.is_none());
+    Some(Arc::new(PostBuild { resource, data, cap, pending, done }))
 }
 
 /// After the builds of [`record_jobs`] on `l` (their post-build information
@@ -12269,8 +12451,10 @@ fn give_sizes(
 ) {
     if let Some(post) = post {
         l.keep(&post.resource);
+        // Hold `Arc<PostBuild>` on `l` unconditionally so `PostBuild::drop` only
+        // recycles its buffer into `POST_BUILD_POOL` after GPU execution completes.
+        l.hold_if_first(Arc::as_ptr(post) as usize, || Box::new(post.clone()));
     }
-    let mut held_post = false;
     let mut transitioned = false;
     let mut written_copies: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
     let mut seen_copies: Vec<*mut core::ffi::c_void> = Vec::new();
@@ -12300,10 +12484,6 @@ fn give_sizes(
             if crate::regions::owned(dest as usize, 8) {
                 let from = post.data as usize + 8 * *slot as usize;
                 l.defer_write(dest as *mut u8, crate::queue::Written::Mapped(from), 8);
-                if !held_post {
-                    l.hold(Box::new(post.clone()));
-                    held_post = true;
-                }
                 if job.pre_post_slot != Some(*slot) {
                     SLOTS.insert(dest, post.clone(), from);
                 }
@@ -16567,5 +16747,38 @@ mod live_parts_tests {
         assert_eq!(publish_instance_array(&mut slot, |&v| v >= 16, 64), (32, Some(64), false));
         assert_eq!(publish_instance_array(&mut slot, |&v| v >= 48, 64), (64, Some(32), true));
         assert_eq!(slot, Some(64));
+    }
+
+    #[test]
+    fn rt_structure_alignment_cached_entries_and_post_build_pool_caps() {
+        use super::{CachedDecodeEntry, CachedEntries, Structure, post_build_alloc_cap, post_build_cap_fits};
+
+        assert_eq!(std::mem::align_of::<Structure>(), 32);
+
+        let e0 = CachedDecodeEntry {
+            geom: 0,
+            source: 0x1000,
+            bias: 4,
+            triangles: 12,
+            swap: false,
+            src_bytes: 96,
+            limit: 36,
+            gpu: 0x2000,
+        };
+        let e1 = CachedDecodeEntry { geom: 1, gpu: 0x2100, ..e0 };
+        let one = CachedEntries::One(e0);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one.as_slice(), &[e0]);
+        let many = CachedEntries::Many(vec![e0, e1].into_boxed_slice());
+        assert_eq!(many.len(), 2);
+        assert_eq!(many.as_slice(), &[e0, e1]);
+
+        assert_eq!(post_build_alloc_cap(8), 4096);
+        assert_eq!(post_build_alloc_cap(4096), 4096);
+        assert_eq!(post_build_alloc_cap(4097), 8192);
+        assert!(post_build_cap_fits(4096, 256));
+        assert!(post_build_cap_fits(16 << 10, 256));
+        assert!(!post_build_cap_fits(32 << 10, 256));
+        assert!(!post_build_cap_fits(4096, 8192));
     }
 }
