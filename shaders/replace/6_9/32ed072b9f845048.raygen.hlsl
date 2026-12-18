@@ -106,18 +106,26 @@ void comp_main()
         float _205 = mad(_204, _199, 0.0f);
         float _206 = mad(_204, _195, 0.0f);
         float _207 = mad(_204, _202, 0.0f);
-        bool _251;
-        float _253;
-        dx::HitObject _ho1 = dx::HitObject::MakeNop();
-        if (((((((0.0f <= _157) && (!(isnan(_146) || isnan(_146)))) && (!(isnan(_147) || isnan(_147)))) && (!(isnan(_148) || isnan(_148)))) && (!(isnan(_205) || isnan(_205)))) && (!(isnan(_206) || isnan(_206)))) && (!(isnan(_207) || isnan(_207))))
+        bool _251 = false;
+        float _253 = 0.0f;
+        float3 _1orig = float3(_146, _147, _148);
+        float3 _1dir = float3(_205, _206, _207);
+        if (!isnan(_157) && (0.0f <= _157) && all(isfinite(_1orig)) && all(isfinite(_1dir)))
         {
-            RayDesc _1ident = {float3(_146, _147, _148), 0.0f, float3(_205, _206, _207), _157};
+            RayDesc _1ident = {_1orig, 0.0f, _1dir, min(_157, 3.402823466e+38f)};
             // Site 1 (console entry 0x170): structure view 0, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0xd5.
-            _ho1 = larp_ser_trace(_32, 17u, 213u, _1ident);
+            RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1q;
+            _1q.TraceRayInline(_32, 17u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 213u, _1ident);
+            while (_1q.Proceed())
+            {
+            }
+            _251 = _1q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+            if (_251)
+            {
+                _253 = _1q.CommittedRayT();
+            }
         }
-        larp_ser_reorder_hit_miss(_ho1);
-        _251 = _ho1.IsHit();
-        _253 = _251 ? _ho1.GetRayTCurrent() : 0.0f;
+        dx::MaybeReorderThread(_251 ? 1u : 0u, 1u);
         float _259 = 0.039999999105930328369140625f + asfloat(_251 ? asuint(_253) : asuint(_157));
         _264 = (0u != uint(_251)) ? asuint(_259) : 2139095039u;
     }

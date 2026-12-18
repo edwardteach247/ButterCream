@@ -342,19 +342,24 @@ void comp_main()
             bool site1_hit = false;
             float site1_t = 0.0f;
             bool site1_front = false;
-            dx::HitObject site1_ho = dx::HitObject::MakeNop();
-            if ((_687c <= site1_tmax) && !any(isnan(site1_origin)) && !any(isnan(site1_direction)))
+            uint site1_ser_hint = 0u;
+            if (isfinite(_687c) && (_687c >= 0.0f) && !isnan(site1_tmax) && (_687c <= site1_tmax) && all(isfinite(site1_origin)) && all(isfinite(site1_direction)))
             {
-                RayDesc site1_ray = {site1_origin, _687c, site1_direction, site1_tmax};
-                site1_ho = larp_ser_trace(scene0, 128u, 213u, site1_ray);
+                RayDesc site1_ray = {site1_origin, _687c, site1_direction, min(site1_tmax, 3.402823466e+38f)};
+                RayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site1_q;
+                site1_q.TraceRayInline(scene0, 128u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 213u, site1_ray);
+                while (site1_q.Proceed())
+                {
+                }
+                site1_hit = site1_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                if (site1_hit)
+                {
+                    site1_t = site1_q.CommittedRayT();
+                    site1_front = site1_q.CommittedTriangleFrontFace();
+                    site1_ser_hint = (site1_front ? 1u : 2u) | ((site1_q.CommittedInstanceIndex() & 0x3Fu) << 2u);
+                }
             }
-            larp_ser_reorder_facing(site1_ho);
-            site1_hit = site1_ho.IsHit();
-            if (site1_hit)
-            {
-                site1_t = site1_ho.GetRayTCurrent();
-                site1_front = site1_ho.GetHitKind() == HIT_KIND_TRIANGLE_FRONT_FACE;
-            }
+            dx::MaybeReorderThread(site1_ser_hint, 8u);
             // v28 (committed triangle), v25 (t), v18 (hit kind, its value at E on a miss), v33 (count: 0).
             _288 = _287;
             _290 = site1_hit ? (site1_front ? 254u : 255u) : _289;

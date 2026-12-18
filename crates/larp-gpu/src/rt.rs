@@ -104,6 +104,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 pub(crate) mod buildq;
 mod cache;
+pub(crate) mod indirect_rays;
 mod megakernel;
 pub(crate) mod omm;
 mod scratch;
@@ -6787,11 +6788,7 @@ fn record_copy(
     unsafe {
         if enhanced {
             let is_compute = l.alloc_kind() == crate::allocators::COMPUTE;
-            let shading = if is_compute {
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING
-            } else {
-                D3D12_BARRIER_SYNC_ALL_SHADING
-            };
+            let shading = rt_shading_sync(is_compute, true);
             let mut buf_barriers = [RawBufferBarrier::ZERO; 2];
             let mut n = 0usize;
             buf_barriers[n] = RawBufferBarrier::new(
@@ -11398,11 +11395,7 @@ fn record_jobs(
             D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
         };
         if enhanced_io {
-            let pool_after_sync = if l.alloc_kind() == crate::allocators::COMPUTE {
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING
-            } else {
-                D3D12_BARRIER_SYNC_ALL_SHADING
-            };
+            let pool_after_sync = rt_shading_sync(l.alloc_kind() == crate::allocators::COMPUTE, true);
             let total = sc.written.len() + usize::from(had_instances) + usize::from(need_pool_barrier);
             let push_all = |push: &mut dyn FnMut(RawBufferBarrier)| {
                 if had_instances {
@@ -12293,15 +12286,17 @@ fn record_jobs(
             if enhanced {
                 const SYNC: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
                     D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+                        | D3D12_BARRIER_SYNC_RAYTRACING.0
                         | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0,
                 );
-                // SAFETY: an open list; orders compute + earlier RT builds without stalling graphics.
+                // SAFETY: an open list; orders compute + SER DispatchRays + earlier RT builds without stalling graphics.
                 unsafe {
                     rt_global_barrier(
                         l,
                         [SYNC, SYNC],
                         [
                             D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
                                 | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
                             D3D12_BARRIER_ACCESS_SHADER_RESOURCE
                                 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
@@ -12316,13 +12311,16 @@ fn record_jobs(
         } else if !sc.writes.is_empty() && !compute && !settled {
             if enhanced {
                 // SAFETY: an open list; `_pool` lives for `ready` (`'static`) and orders prior
-                // compute writes to the position pool before `write_copies` without a legacy UAV barrier.
+                // compute / DispatchRays accesses to the position pool before `write_copies` without a legacy UAV barrier.
                 unsafe {
                     rt_buffer_barriers(
                         l,
                         &[RawBufferBarrier::new(
                             &ready.copies._pool,
-                            [D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
+                            [
+                                D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_RAYTRACING,
+                                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                            ],
                             [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS],
                         )],
                     );
@@ -12531,11 +12529,7 @@ fn record_jobs(
             let syncs = post_build_syncs(post_build_sync(), is_compute_list).map(|s| s.0 as u32);
             crate::barriers::rt_defer(l, &sc.ranges, top, syncs);
         } else if enhanced {
-            let shading = if is_compute_list || !post_build_sync() {
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING
-            } else {
-                D3D12_BARRIER_SYNC_ALL_SHADING
-            };
+            let shading = rt_shading_sync(is_compute_list, post_build_sync());
             let as_after = shading
                 | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
                 | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE;
@@ -12861,18 +12855,33 @@ fn post_build_sync() -> bool {
     })
 }
 
+/// Shading sync mask covering RTAS / positions-pool readers on the current list type.
+///
+/// On direct lists with full shading enabled, `D3D12_BARRIER_SYNC_ALL_SHADING` already
+/// covers vertex, pixel, compute, and raytracing (`DispatchRays`). On compute command
+/// lists (where `ALL_SHADING` is invalid) or when `LARP_RT_POST_BUILD_SYNC=0`, include
+/// `D3D12_BARRIER_SYNC_RAYTRACING` alongside `D3D12_BARRIER_SYNC_COMPUTE_SHADING` so
+/// DXR 1.2 SER `DispatchRays` never races with same-list RTAS builds/copies or pool writes.
+#[inline]
+const fn rt_shading_sync(compute_list: bool, full_shading: bool) -> D3D12_BARRIER_SYNC {
+    if compute_list || !full_shading {
+        D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_RAYTRACING.0)
+    } else {
+        D3D12_BARRIER_SYNC_ALL_SHADING
+    }
+}
+
 /// Returns `[SyncBefore, SyncAfter]` for the post-build enhanced global barrier.
 fn post_build_syncs(fixed: bool, compute_list: bool) -> [D3D12_BARRIER_SYNC; 2] {
     let build = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
-    let after = D3D12_BARRIER_SYNC_COMPUTE_SHADING | build | D3D12_BARRIER_SYNC_COPY;
+    let after = D3D12_BARRIER_SYNC_COMPUTE_SHADING
+        | D3D12_BARRIER_SYNC_RAYTRACING
+        | build
+        | D3D12_BARRIER_SYNC_COPY;
     if !fixed {
         return [build, after];
     }
-    let shading = if compute_list {
-        D3D12_BARRIER_SYNC_COMPUTE_SHADING
-    } else {
-        D3D12_BARRIER_SYNC_ALL_SHADING
-    };
+    let shading = rt_shading_sync(compute_list, true);
     [build | D3D12_BARRIER_SYNC_COMPUTE_SHADING, after | shading]
 }
 
@@ -16041,14 +16050,16 @@ mod live_parts_tests {
 
     #[test]
     fn post_build_syncs_guards_compute_lists_against_all_shading() {
-        use super::post_build_syncs;
+        use super::{post_build_syncs, rt_shading_sync};
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_BARRIER_SYNC_ALL_SHADING,
             D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
             D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_SYNC_RAYTRACING,
         };
         let build = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
         let compute = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+        let rt = D3D12_BARRIER_SYNC_RAYTRACING;
         let direct = post_build_syncs(true, false);
         assert_eq!(direct[0], build | compute);
         assert_ne!(direct[1].0 & D3D12_BARRIER_SYNC_ALL_SHADING.0, 0);
@@ -16056,6 +16067,14 @@ mod live_parts_tests {
         assert_eq!(comp[0], build | compute);
         assert_eq!(comp[1].0 & D3D12_BARRIER_SYNC_ALL_SHADING.0, 0);
         assert_ne!(comp[1].0 & compute.0, 0);
+        assert_ne!(comp[1].0 & rt.0, 0);
+        // Even with `LARP_RT_POST_BUILD_SYNC=0`, DispatchRays must still synchronize on RTAS builds.
+        let unfixed = post_build_syncs(false, true);
+        assert_eq!(unfixed[1].0 & D3D12_BARRIER_SYNC_ALL_SHADING.0, 0);
+        assert_ne!(unfixed[1].0 & rt.0, 0);
+        assert_eq!(rt_shading_sync(true, true), compute | rt);
+        assert_eq!(rt_shading_sync(false, false), compute | rt);
+        assert_eq!(rt_shading_sync(false, true), D3D12_BARRIER_SYNC_ALL_SHADING);
     }
 
     #[test]
