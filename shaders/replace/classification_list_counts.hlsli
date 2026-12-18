@@ -143,12 +143,18 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     if (t == 0u)
         any_live = 0u;
     GroupMemoryBarrierWithGroupSync();          // 0xf38
-    if (live)
+    // Wave-size-agnostic reduction: one LDS atomic per wave for `any_live` and per active
+    // class bit in `mask` (32x-64x fewer contended groupshared atomics than per-thread ops).
+    if (WaveActiveAnyTrue(live) && WaveIsFirstLane())
         InterlockedOr(any_live, 1u);
-    while (mask != 0u)
+    uint wmask = WaveActiveBitOr(mask);
+    while (wmask != 0u)
     {
-        InterlockedAdd(totals[firstbitlow(mask)], 1u);
-        mask &= mask - 1u;
+        uint bit = firstbitlow(wmask);
+        uint cnt = WaveActiveCountBits((mask & (1u << bit)) != 0u);
+        if (WaveIsFirstLane())
+            InterlockedAdd(totals[bit], cnt);
+        wmask &= wmask - 1u;
     }
     GroupMemoryBarrierWithGroupSync();          // 0xfac
 
