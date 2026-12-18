@@ -5253,6 +5253,14 @@ impl Module {
                     let mut lo = u32::MAX;
                     let mut hi = 0u32;
                     let mut ok = true;
+                    // Do not propagate current-iteration dominating-branch `facts`
+                    // (or fact-conditioned `memo` entries) across `Op::Phi` incoming
+                    // edges: loop back-edges carry previous-iteration values where
+                    // current-iteration branch bounds need not hold (`59-vine-xmem`
+                    // `3a4d8da0`, `Peter`, GPL-3.0-or-later, W12D-4). `clamp_fact(raw)`
+                    // below still applies any `facts.upper` known directly on the Phi.
+                    let empty = Facts::new(0);
+                    let mut fresh_memo = Vec::new();
                     for &(val, _) in inc {
                         if let V::Inst(j) = val
                             && visiting.contains(&j)
@@ -5267,7 +5275,14 @@ impl Module {
                             ok = false;
                             break;
                         }
-                        let r = self.u32_range_memo(val, facts, d, budget, visiting, memo);
+                        let r = self.u32_range_memo(
+                            val,
+                            &empty,
+                            d,
+                            budget,
+                            visiting,
+                            &mut fresh_memo,
+                        );
                         lo = lo.min(r.0);
                         hi = hi.max(r.1);
                     }
@@ -23356,5 +23371,111 @@ mod pr3145_tests {
             2,
             "non-local packed_half creates parallel half phi"
         );
+    }
+
+    #[test]
+    fn u32_range_does_not_leak_branch_facts_across_loop_phi() {
+        // Loop-carried PHI counterexample (W12D-4, `59-vine-xmem` `3a4d8da0`):
+        //   %prev = phi i32 [ 0, entry ], [ %cur, latch ]
+        //   %cur  = phi i32 [ 100, entry ], [ 2, latch ]
+        //   if (%cur < 5) { // true on iter 1, where %cur == 2 and %prev == 100
+        //       %cmp = icmp ule %prev, 4     // must NOT fold to `true`
+        //       %clamped = UMin(%prev, 4)    // must NOT be elided to `%prev`
+        //       %sum = add %cur, %prev       // must NOT leak memoized `%cur <= 4` into `%prev`
+        //   }
+        let mut m = Module::default();
+        let void = m.void();
+        let i1t = m.int(1);
+        let i32t = m.int(32);
+        let bin_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(bin_ty);
+        let dx_bin = m.function("dx.op.binary.i32", bin_ty, Some(Attr::ReadNone), false);
+        let sink_ty = m.func_ty(void, vec![i1t, i32t, i1t]);
+        m.ptr(sink_ty);
+        let sink = m.function("dx.op.sink", sink_ty, Some(Attr::NoUnwind), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+
+        let entry = m.new_block();
+        let header = m.new_block();
+        let then_blk = m.new_block();
+        let latch = m.new_block();
+        let exit = m.new_block();
+
+        let c0 = m.i32(0);
+        let c2 = m.i32(2);
+        let c4 = m.i32(4);
+        let c5 = m.i32(5);
+        let c8 = m.i32(8);
+        let c100 = m.i32(100);
+        let op_umin = m.i32(40);
+
+        m.terminate(entry, Term::Br(header));
+
+        let prev = m.phi(header, i32t);
+        let cur = m.phi(header, i32t);
+        let cur_lt_5 = m.cmp(header, pred::IULT, cur, c5);
+        m.terminate(header, Term::CondBr(cur_lt_5, then_blk, latch));
+
+        // Inside `then_blk`, `facts.upper[cur] = 4`, while `prev == 100` on iter 1.
+        let prev_le_4 = m.cmp(then_blk, pred::IULE, prev, c4);
+        let clamped = m.call(then_blk, dx_bin, vec![op_umin, prev, c4]);
+        // Evaluate `cur` BEFORE `prev` in the same `u32_range` query (`add cur, prev`)
+        // to prove fact-conditioned `memo` entries for `cur` do not leak across `Op::Phi`!
+        let sum = m.bin(then_blk, Bin::Add, cur, prev);
+        let sum_le_8 = m.cmp(then_blk, pred::IULE, sum, c8);
+        m.call(then_blk, sink, vec![prev_le_4, clamped, sum_le_8]);
+        m.terminate(then_blk, Term::Br(exit));
+
+        m.terminate(latch, Term::Br(header));
+        m.terminate(exit, Term::Ret);
+
+        m.set_phi(prev, vec![(c0, entry), (cur, latch)]);
+        m.set_phi(cur, vec![(c100, entry), (c2, latch)]);
+
+        // Direct range-query check with `facts.upper[cur] = 4`:
+        let mut facts = Facts::new(m.insts.len());
+        facts.upper.insert(cur, 4);
+        let mut visiting = Vec::new();
+        assert_eq!(m.u32_range(cur, &facts, 8, &mut visiting), (2, 4));
+        assert_eq!(m.u32_range(prev, &facts, 8, &mut visiting), (0, 100));
+        assert_eq!(m.u32_range(sum, &facts, 8, &mut visiting), (2, 104));
+
+        m.optimise(ALL);
+        m.verify().expect("valid SSA after W12D-4");
+
+        let mut found_sink = false;
+        let mut found_umin = false;
+        for blk in &m.blocks {
+            for &id in &blk.body {
+                if let Op::Call(f, args) = &m.insts[id as usize].op {
+                    if m.funcs[*f as usize].name == "dx.op.sink" {
+                        found_sink = true;
+                        assert_ne!(
+                            m.int_k(args[0]),
+                            Some((1, 1)),
+                            "`icmp ule %prev, 4` must not fold to true under `cur < 5`"
+                        );
+                        assert_ne!(
+                            args[1], prev,
+                            "`UMin(%prev, 4)` must not be elided to `%prev` under `cur < 5`"
+                        );
+                        assert_ne!(
+                            m.int_k(args[2]),
+                            Some((1, 1)),
+                            "`icmp ule (cur + prev), 8` must not fold to true via leaked memo"
+                        );
+                    }
+                    if m.funcs[*f as usize].name == "dx.op.binary.i32"
+                        && args.first().and_then(|&a| m.int_k(a)) == Some((32, 40))
+                    {
+                        found_umin = true;
+                    }
+                }
+            }
+        }
+        assert!(found_sink, "sink call must survive optimization");
+        assert!(found_umin, "UMin(%prev, 4) call must survive optimization");
     }
 }
