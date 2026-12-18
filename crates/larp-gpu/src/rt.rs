@@ -10460,10 +10460,13 @@ fn record_jobs(
         0
     };
     let compact_rehydrates = slim::compact_active();
+    let compact_title_spills = slim::title_spill_compact_enabled();
     // Prefer draining queued compactions on async streaming rehydrate batches (`larp-rt-record`,
     // off `p78: build_b`; `record_inner` already noted `rt_write` on the title list), falling
     // back to the sync `defer_list` call on frames without rehydrates.
-    if compact_rehydrates && ((rehydrate && compute_pending.is_some()) || defer_list.is_some()) {
+    if (compact_rehydrates || compact_title_spills)
+        && ((rehydrate && compute_pending.is_some()) || defer_list.is_some())
+    {
         slim::compact_waiting(l, defer_list, compute_pending);
     }
     l.mark_gpu_work();
@@ -11683,7 +11686,18 @@ fn record_jobs(
             }
             let (compacted, updated) = if updating { (existing_compacted, slot) } else { (slot, None) };
             let decoded = sc.job_decoded.get(k).and_then(Clone::clone).or(existing_decoded);
-            let slim_wait = if do_rehydrate_staging {
+            let admit_slim = do_rehydrate_staging
+                || (compact_title_spills
+                    && slim::compact_title_spill_eligible(
+                        rehydrate,
+                        job.top,
+                        updating,
+                        compactable,
+                        flags,
+                        lease.as_ref().is_some_and(|l| !l.cached.load(Ordering::Relaxed)),
+                        size,
+                    ));
+            let slim_wait = if admit_slim {
                 lease
                     .as_ref()
                     .zip(compacted.as_ref())
