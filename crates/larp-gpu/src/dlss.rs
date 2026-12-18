@@ -1951,6 +1951,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
     static CONTEXTS_CREATED: AtomicU64 = AtomicU64::new(0);
     if CONTEXTS_CREATED.fetch_add(1, Relaxed) > 0 {
         crate::rrdecode::reset();
+        crate::rrspec::reset();
         crate::dlssfg::forget_inputs();
         crate::host::drain_for_context_reset();
     }
@@ -1997,6 +1998,7 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     if crate::rrfixes::on(crate::rrfixes::Fix::Reset) {
         crate::gbuffer::watch(false);
         crate::gbuffer::clear();
+        crate::rrspec::reset();
     }
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
