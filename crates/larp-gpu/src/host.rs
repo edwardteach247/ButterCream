@@ -16078,8 +16078,10 @@ impl Host {
         } else {
             Vec::new()
         };
-        if crate::ownedslab::zeros_waiting() {
-            self.flush_slab_zeros(number);
+        if crate::ownedslab::zeros_waiting()
+            && let Some(fence) = self.flush_slab_zeros(number)
+        {
+            tracker.note_required(fence);
         }
         let t2 = hitch.then(std::time::Instant::now);
         let (owned, up): (Vec<_>, Vec<_>) = owned_all
@@ -16407,8 +16409,10 @@ impl Host {
         } else {
             Vec::new()
         };
-        if crate::ownedslab::zeros_waiting() {
-            self.flush_slab_zeros(number);
+        if crate::ownedslab::zeros_waiting()
+            && let Some(fence) = self.flush_slab_zeros(number)
+        {
+            tracker.note_required(fence);
         }
         let (mut owned, up): (Vec<_>, Vec<_>) = owned_all
             .into_iter()
@@ -16828,7 +16832,7 @@ impl Host {
         let _zone = larp_tracy::zone!("small_send");
         let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
         if crate::ownedslab::zeros_waiting() {
-            self.flush_slab_zeros(number);
+            let _ = self.flush_slab_zeros(number);
         }
         if owned.is_empty() {
             return;
@@ -17886,13 +17890,13 @@ impl Host {
     /// `ExecuteCommandLists` ahead of any overlapping uploads (`01-vodka f6426ea`).
     /// Emits a `COPY_DEST -> COPY_DEST` global Enhanced Barrier so subsequent
     /// copy-queue submissions observe the clears on Enhanced-Barrier buffers.
-    fn flush_slab_zeros(&self, number: u64) {
+    fn flush_slab_zeros(&self, number: u64) -> Option<u64> {
         let zeros = crate::ownedslab::take_pending_zeros();
         if zeros.is_empty() {
-            return;
+            return None;
         }
         let Some(source) = crate::ownedslab::zero_source() else {
-            return;
+            return None;
         };
         let Some((lease, list)) = self.copy_list() else {
             fail(format_args!("no list for copy slab clears"));
@@ -17934,6 +17938,7 @@ impl Host {
             });
             SLAB_ZEROS_FENCE.store(copy_val, Ordering::Release);
             SLAB_ZEROS_UNWAITED.store(true, Ordering::Relaxed);
+            Some(copy_val)
         } else {
             // SAFETY: closed COPY list executed on `copy_queue` ahead of later uploads.
             unsafe {
@@ -17944,6 +17949,7 @@ impl Host {
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
             SLAB_ZEROS_UNWAITED.store(true, Ordering::Relaxed);
+            None
         }
     }
 
@@ -24301,10 +24307,10 @@ impl Host {
         }
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission (merged into `small_and_heap_send` when copy batching is ON).
-        if crate::ownedslab::zeros_waiting() {
-            self.flush_slab_zeros(this_submission);
-        }
         if !crate::perf_flags::opt_copy_batch() {
+            if crate::ownedslab::zeros_waiting() {
+                let _ = self.flush_slab_zeros(this_submission);
+            }
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
             self.pieces_send(this_submission);
         }
@@ -24385,9 +24391,15 @@ impl Host {
         }
         // Signal copy_fence early behind upload work so DMA can complete and
         // signal concurrently with tile mapping and card_before prep.
-        if crate::ownedslab::zeros_waiting() {
-            self.flush_slab_zeros(this_submission);
+        // In `opt_copy_batch()` mode, `small_and_heap_send` just flushed all
+        // pending `ownedslab` zeros ahead of `enqueue_frame_copy_batches`;
+        // do not re-flush future-frame background allocations here (which would
+        // push `SLAB_ZEROS_FENCE` past `copy_tracker.trailing` and defeat C10-3
+        // trailing copy-batch skipping).
+        if !crate::perf_flags::opt_copy_batch() && crate::ownedslab::zeros_waiting() {
+            let _ = self.flush_slab_zeros(this_submission);
         }
+        let submit_zeros_after_send = crate::ownedslab::zeros_queued_on_thread();
         self.signal_copies();
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
@@ -24646,10 +24658,17 @@ impl Host {
                 // Behind every copy the copy queue was sent so far (or the
                 // highest prefix referenced by this submission when trailing
                 // waited `Reader`/`Ahead` batches touch only unreferenced
-                // tracked shadows). Always cover any pending `ownedslab` zero-fill
-                // fence so neither `GRAPHICS` nor `COMPUTE` bypasses a slab clear.
-                if crate::ownedslab::zeros_waiting() {
-                    self.flush_slab_zeros(this_submission);
+                // tracked shadows). Always cover any `ownedslab` zero-fill
+                // flushed for this submission (`SLAB_ZEROS_FENCE`), and only
+                // flush late here if non-batched or if the submit thread itself
+                // allocated a reused slab slot after `small_and_heap_send` (never
+                // letting background future-frame allocations clobber C10-3
+                // trailing copy-batch skipping or add a 0-us GPU copy-queue stall).
+                if (!crate::perf_flags::opt_copy_batch()
+                    || crate::ownedslab::zeros_queued_on_thread() != submit_zeros_after_send)
+                    && crate::ownedslab::zeros_waiting()
+                {
+                    let _ = self.flush_slab_zeros(this_submission);
                 }
                 let copy_wait_limit = copy_wait_limit.max(SLAB_ZEROS_FENCE.load(Ordering::Acquire));
                 self.behind_copies_up_to(queue, copy_wait_limit);
@@ -38795,6 +38814,17 @@ mod pending_write_tests {
         tracker.note_required(14);
         assert_eq!(tracker.floor, 14);
         assert!(tracker.trailing.is_empty());
+
+        // Slab zero-fill flushed before trailing batches updates floor without
+        // defeating subsequent skippable Reader/Ahead batches.
+        let mut z_tracker = CopyFenceTracker::new(20);
+        z_tracker.note_required(21); // flush_slab_zeros fence
+        z_tracker.note_skippable(22, Vec::new()); // trailing skippable batch
+        z_tracker.sync_floor(22);
+        assert_eq!(z_tracker.floor, 21);
+        assert_eq!(z_tracker.trailing.len(), 1);
+        let req = required_copy_fence_for_batches(z_tracker.floor, &[(22, "other")], |&s| s == "mine");
+        assert_eq!(req.max(21), 21, "slab zero fence at 21 must not force wait on trailing batch 22");
     }
 
     #[test]
