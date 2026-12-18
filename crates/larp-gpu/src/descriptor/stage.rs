@@ -6559,6 +6559,7 @@ mod ranged_tests {
 
     #[test]
     fn placed_texture_changes_stay_out_of_buffer_seq_and_parse_flag() {
+        use super::*;
         let counts = || {
             let _log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
             (SEQ.load(SeqCst), BUFFER_SEQ.load(SeqCst))
@@ -6596,7 +6597,7 @@ mod ranged_tests {
             placed_mip_changed(mip_addr);
             let guard = TableGuard::enter();
             if let Some(entry) = PLACED_TABLE.made(&guard, i) {
-                assert_ne!(entry.generation.load(Acquire), generation);
+                assert!(!answers(entry.key.load(Acquire), generation));
             }
             assert!(NAMED.lock().unwrap().as_ref().unwrap().by_record.get(&key).is_none());
             let (after_mip, buf_after_mip) = counts();
