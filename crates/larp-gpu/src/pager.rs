@@ -597,20 +597,20 @@ const SOFT_GEN_STEP: u64 = 1u64 << 16;
 const SOFT_QUEUED_BIT: u64 = 1u64 << 63;
 const SOFT_GEN_MASK: u64 = !(SOFT_QUEUED_BIT | SOFT_SUB_MASK);
 
-/// Calm-RAM hysteresis for `LARP_DECOMMIT_UPLOADED=1` (`C19-2`):
+/// Calm-RAM hysteresis for `LARP_DECOMMIT_UPLOADED=1` (`C19-2`, tightened in `V5-A3`):
 /// When total physical RAM exceeds `SOFT_CALM_MIN_TOTAL_RAM` (>20 GiB, keeping
 /// 8 GB and 16 GB systems strictly aggressive at 0 ms), available physical RAM
 /// and commit headroom are both `>= WARM_HEADROOM_NORMAL` (6 GiB),
 /// `commit_pressure::current() == Normal`, and `memman::budget_hint() != BUDGET_SOFT`,
 /// hold newly uploaded texture pages in a bounded deferred queue for
-/// `SOFT_CALM_COOLDOWN_MS` (10 s) up to `SOFT_CALM_DEFER_CAP` (256 MiB).
+/// `SOFT_CALM_COOLDOWN_MS` (3.5 s) up to `SOFT_CALM_DEFER_CAP` (128 MiB).
 /// Short-lived streaming textures freed during that window return cleanly to
 /// `WarmPool` with zero `VirtualFree(MEM_DECOMMIT)` and zero `dstorage::inflate_into`
 /// demand-zero `KiPageFault`s; long-lived textures still age out and coalesce
 /// into contiguous multi-64KiB `VirtualFree` runs; any pressure transition
 /// flushes the entire deferred queue immediately.
-const SOFT_CALM_COOLDOWN_MS: u64 = 10_000;
-const SOFT_CALM_DEFER_CAP: usize = 256 << 20;
+const SOFT_CALM_COOLDOWN_MS: u64 = 3_500;
+const SOFT_CALM_DEFER_CAP: usize = 128 << 20;
 const SOFT_CALM_MIN_TOTAL_RAM: u64 = 20 << 30;
 /// Maximum contiguous 64 KiB pages coalesced into one `VirtualFree` call
 /// (`<= 64` guarantees every `PAGE_LOCKS[idx & 63]` stripe in the run is unique).
@@ -3930,9 +3930,13 @@ mod tests {
     }
 
     #[test]
-    fn soft_decommit_cooldown_respects_ram_tier_pressure_and_memman() {
+    fn soft_calm_decommit_cooldown_respects_ram_tier_pressure_and_memman() {
         use crate::commit_pressure::CommitPressure;
         const GIB: u64 = 1 << 30;
+        assert_eq!(SOFT_CALM_COOLDOWN_MS, 3_500);
+        assert_eq!(SOFT_CALM_DEFER_CAP, 128 << 20);
+        assert_eq!(SOFT_CALM_MIN_TOTAL_RAM, 20 << 30);
+        assert_eq!(SOFT_MAX_COALESCE_PAGES, 64);
         let calm_commit = Some((12 * GIB, 36 * GIB)); // 24 GiB commit headroom
         let tight_commit = Some((32 * GIB, 36 * GIB)); // 4 GiB commit headroom (< 6 GiB)
 
