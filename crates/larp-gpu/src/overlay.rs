@@ -155,6 +155,27 @@ fn put(place: Place, panel: Panel) -> u64 {
     put_content(place, Content::Panel(panel))
 }
 
+/// Like [`put`], but skips bumping [`NUMBER`] when `place` is already visible
+/// with an identical [`Panel`], avoiding redundant overlay rasterize/upload work
+/// on unchanged refresh ticks (`F9` stats / static `F10` classic menu).
+fn put_dedup(place: Place, panel: Panel) -> u64 {
+    let slot = &SLOTS[place as usize];
+    let mut guard = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
+    let changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.shown.load(Ordering::Acquire)
+        && let Some((existing_number, Content::Panel(prev))) = guard.as_ref()
+        && *prev == panel
+    {
+        return *existing_number;
+    }
+    let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+    *guard = Some((number, Content::Panel(panel)));
+    slot.shown.store(true, Ordering::Release);
+    SHOWN.store(true, Ordering::Release);
+    drop(changing);
+    number
+}
+
 fn take_away(place: Place) {
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     SLOTS[place as usize].shown.store(false, Ordering::Release);
@@ -164,7 +185,7 @@ fn take_away(place: Place) {
 /// Shows `panel` in the middle from the next present on, in place of the
 /// one shown there.
 pub fn show(panel: Panel) {
-    put(Place::Middle, panel);
+    put_dedup(Place::Middle, panel);
 }
 
 /// Shows in the middle, from the next present on, the picture `painter`
@@ -181,7 +202,7 @@ pub fn hide() {
 /// Shows `panel` in the top left corner from the next present on, in place
 /// of the one shown there.
 pub(crate) fn show_in_corner(panel: Panel) {
-    put(Place::Corner, panel);
+    put_dedup(Place::Corner, panel);
 }
 
 /// Shows a painted RGBA picture in the active corner (sleek F9 telemetry pill).
@@ -1857,14 +1878,87 @@ mod copy {
 
     /// Reusable device-local buffer for the blended overlay pass (`09-darner ff136862`
     /// + `baf2e0cc`). Safe to overwrite only when `Arc::strong_count == 1`. Always decays
-    /// to `D3D12_RESOURCE_STATE_COMMON` after submit, so every copy begins from `COMMON`.
+    /// to `D3D12_RESOURCE_STATE_COMMON` after submit. When persistently CPU-mapped
+    /// (`GPU_UPLOAD` ReBAR or AMD APU `WB L0`), `data` is non-null and dirty updates
+    /// write straight into VRAM with zero `CopyBufferRegion` and zero card barriers.
     pub(super) struct CardSlot {
         resource: ID3D12Resource,
+        data: *mut u8,
         capacity: u64,
+        /// True for write-combined `GPU_UPLOAD` VRAM mappings (requires `_mm_sfence`).
+        is_wc: bool,
     }
-    // SAFETY: D3D12 resources are free-threaded; recycled only under `DRAWN` lock when `strong_count == 1`.
+    // SAFETY: D3D12 resources and persistent mappings are free-threaded; recycled and
+    // written exclusively under `DRAWN` lock when `strong_count == 1`.
     unsafe impl Send for CardSlot {}
     unsafe impl Sync for CardSlot {}
+
+    /// 128-bit content fingerprint `(width, height, [h0, h1])` for dirty-skipping
+    /// unchanged painted RGBA panels (`F9` sleek pill / static `F10` painted menu).
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) struct ContentDigest {
+        width: u32,
+        height: u32,
+        lanes: [u64; 2],
+    }
+
+    pub(super) fn rgba_digest(width: u32, height: u32, rgba: &[[u8; 4]]) -> ContentDigest {
+        // Two independent 64-bit SplitMix/WY-style mixing lanes over u64 pairs of pixels.
+        let mut h0: u64 = 0x243F_6A88_85A3_08D3 ^ (u64::from(width) << 32) ^ u64::from(height);
+        let mut h1: u64 = 0x1319_8A2E_0370_7344 ^ (rgba.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut iter = rgba.chunks_exact(2);
+        for pair in &mut iter {
+            let w = u64::from(u32::from_le_bytes(pair[0])) | (u64::from(u32::from_le_bytes(pair[1])) << 32);
+            h0 = (h0 ^ w).wrapping_mul(0xBF58_476D_1CE4_E5B9).rotate_left(27);
+            h1 = (h1.wrapping_add(w ^ 0x94D0_49BB_1331_11EB)).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(31);
+        }
+        if let Some(&last) = iter.remainder().first() {
+            let w = u64::from(u32::from_le_bytes(last)) ^ 0xFF00_0000_0000_0000;
+            h0 = (h0 ^ w).wrapping_mul(0xBF58_476D_1CE4_E5B9).rotate_left(27);
+            h1 = (h1.wrapping_add(w)).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(31);
+        }
+        h0 ^= h0 >> 30;
+        h0 = h0.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h0 ^= h0 >> 27;
+        h1 ^= h1 >> 30;
+        h1 = h1.wrapping_mul(0x94D0_49BB_1331_11EB);
+        h1 ^= h1 >> 31;
+        ContentDigest { width, height, lanes: [h0, h1] }
+    }
+
+    /// Pure decision helper: whether an already-resident blended [`CardSlot`] can be
+    /// reused without re-uploading when `picture` has an identical RGBA content digest.
+    #[inline]
+    pub(super) fn should_skip_card_upload(
+        is_blend: bool,
+        has_card: bool,
+        prev_digest: Option<ContentDigest>,
+        next_digest: ContentDigest,
+    ) -> bool {
+        is_blend && has_card && prev_digest == Some(next_digest)
+    }
+
+    /// Pure barrier-folding plan for non-direct (`DEFAULT` heap) dirty card uploads:
+    /// `card` relies on D3D12 buffer Common State Promotion (`COMMON -> COPY_DEST`)
+    /// so zero pre-copy barrier is emitted, and post-copy `COPY_DEST -> PSR` folds
+    /// with `back: state -> RENDER_TARGET` into a single `ResourceBarrier` call.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) struct PostCopyBarrierPlan {
+        pub(super) fold_back_to_rt: bool,
+        pub(super) barrier_count: usize,
+    }
+
+    #[inline]
+    pub(super) fn post_copy_barrier_plan(
+        back_state: D3D12_RESOURCE_STATES,
+        will_draw_back: bool,
+    ) -> PostCopyBarrierPlan {
+        let fold_back_to_rt = will_draw_back && back_state != D3D12_RESOURCE_STATE_RENDER_TARGET;
+        PostCopyBarrierPlan {
+            fold_back_to_rt,
+            barrier_count: if fold_back_to_rt { 2 } else { 1 },
+        }
+    }
 
     #[derive(Clone)]
     #[allow(dead_code)]
@@ -1892,6 +1986,7 @@ mod copy {
         pool: Vec<Arc<UploadSlot>>,
         card: Option<(Arc<CardSlot>, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
         card_pool: Vec<Arc<CardSlot>>,
+        card_digest: Option<ContentDigest>,
         number: u64,
         theme_epoch: u64,
         hdr_white_bits: u32,
@@ -1957,7 +2052,10 @@ mod copy {
 
         /// Acquires a device-local [`CardSlot`] of at least `need` bytes, reusing
         /// `self.card` in place when `strong_count == 1` or an idle pooled slot;
-        /// preserves `self.card` intact on OOM.
+        /// prefers persistently CPU-mapped VRAM (`WB L0` on UMA / `GPU_UPLOAD` on
+        /// ReBAR) so dirty painted overlays skip `CopyBufferRegion` and barriers
+        /// completely, falling back cleanly to `DEFAULT` heap on non-ReBAR GPUs.
+        /// Preserves `self.card` intact on OOM.
         fn acquire_card_slot(&mut self, host: &crate::host::Host, need: u64) -> Option<Arc<CardSlot>> {
             let max_fit = need.saturating_mul(2).max(64 * 1024);
             if let Some((cur, _)) = &self.card
@@ -1976,14 +2074,21 @@ mod copy {
                 }
                 return Some(slot);
             }
-            let resource = host.uav_buffer(crate::hostmem::Pool::Bind, need)?;
+            let (resource, data, is_wc) = if let Some((res, ptr)) = host.uav_buffer_wb_l0(crate::hostmem::Pool::Bind, need) {
+                (res, ptr, false)
+            } else if let Some((res, ptr)) = host.uav_buffer_direct(crate::hostmem::Pool::Bind, need) {
+                (res, ptr, true)
+            } else {
+                let res = host.uav_buffer(crate::hostmem::Pool::Bind, need)?;
+                (res, std::ptr::null_mut(), false)
+            };
             if let Some((old, _)) = self.card.take() {
                 self.card_pool.push(old);
                 if self.card_pool.len() > 4 {
                     self.card_pool.truncate(4);
                 }
             }
-            Some(Arc::new(CardSlot { resource, capacity: need }))
+            Some(Arc::new(CardSlot { resource, data, capacity: need, is_wc }))
         }
     }
 
@@ -2049,6 +2154,9 @@ mod copy {
         width: u32,
         height: u32,
     ) -> Option<Vec<Held>> {
+        if !super::shown() {
+            return None;
+        }
         let texel = texel(format)?;
         let buffers: Vec<Held> = PLACES
             .iter()
@@ -2088,6 +2196,7 @@ mod copy {
             pool: Vec::new(),
             card: None,
             card_pool: Vec::new(),
+            card_digest: None,
             number: 0,
             theme_epoch: u64::MAX,
             hdr_white_bits: 0,
@@ -2136,53 +2245,24 @@ mod copy {
         };
         if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), false, draw) {
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| can_blend) {
+                let digest = rgba_digest(picture.width, picture.height, rgba);
+                if should_skip_card_upload(d.blend, d.card.is_some(), d.card_digest, digest) {
+                    d.number = number;
+                    d.hdr_white_bits = white_bits;
+                    return blended(host, list, back, state, format, width, height, d, place, None);
+                }
                 let pitch = u64::from(picture.width) * 4;
                 let need = pitch * u64::from(picture.height);
-                // Acquire card & upload without discarding whichever active buffer is currently drawn on OOM.
-                let (upload_slot, card_slot) = if d.blend {
-                    let Some(upload) = d.take_slot(host, need) else {
-                        return blended(host, list, back, state, format, width, height, d, place, None);
+                // Acquire device-local `CardSlot` first (prefers persistently CPU-mapped
+                // `WB L0` / ReBAR `GPU_UPLOAD` VRAM so dirty updates emit 0 `CopyBufferRegion`
+                // and 0 card barriers). Only acquire an `UploadSlot` on non-ReBAR `DEFAULT` fallback.
+                let Some(card_slot) = d.acquire_card_slot(host, need) else {
+                    return if d.blend {
+                        blended(host, list, back, state, format, width, height, d, place, None)
+                    } else {
+                        copied(list, back, state, width, height, d, place)
                     };
-                    let Some(card) = d.acquire_card_slot(host, need) else {
-                        d.pool.push(upload);
-                        if d.pool.len() > 4 {
-                            d.pool.truncate(4);
-                        }
-                        return blended(host, list, back, state, format, width, height, d, place, None);
-                    };
-                    (upload, card)
-                } else {
-                    let Some(card) = d.acquire_card_slot(host, need) else {
-                        return copied(list, back, state, width, height, d, place);
-                    };
-                    let Some(upload) = d.take_slot(host, need) else {
-                        d.card_pool.push(card);
-                        if d.card_pool.len() > 4 {
-                            d.card_pool.truncate(4);
-                        }
-                        return copied(list, back, state, width, height, d, place);
-                    };
-                    (upload, card)
                 };
-                // SAFETY: `upload_slot` is exclusively owned (`strong_count == 1`) with `capacity >= need`.
-                unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), upload_slot.data, rgba.len() * 4) };
-                // D3D12 buffers decay to `COMMON` after submit (`09-darner baf2e0cc`), so always
-                // transition from `COMMON` -> `COPY_DEST` -> `PIXEL_SHADER_RESOURCE`.
-                // SAFETY: open command list; `card_slot` (`DEFAULT`, `COMMON`) and `upload_slot`
-                // (`UPLOAD`) are both >= `need` bytes and retained via `Held` until completion.
-                unsafe {
-                    list.ResourceBarrier(&[crate::host::transition(
-                        &card_slot.resource,
-                        D3D12_RESOURCE_STATE_COMMON,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                    )]);
-                    list.CopyBufferRegion(&card_slot.resource, 0, &upload_slot.resource, 0, need);
-                    list.ResourceBarrier(&[crate::host::transition(
-                        &card_slot.resource,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                    )]);
-                }
                 let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                     Offset: 0,
                     Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -2193,19 +2273,82 @@ mod copy {
                         RowPitch: pitch as u32,
                     },
                 };
-                // Return upload slot to `pool` now; the `Held` clone below keeps it alive for this
-                // copy frame only, so unchanged frames leave `strong_count == 1` for immediate reuse.
-                let keep_upload = Arc::clone(&upload_slot);
-                d.pool.push(upload_slot);
-                if d.pool.len() > 4 {
-                    d.pool.truncate(4);
-                }
+                let keep_upload = if !card_slot.data.is_null() {
+                    // Direct persistently mapped VRAM (`GPU_UPLOAD` / `WB L0`): exclusively owned
+                    // (`strong_count == 1`), `capacity >= need`, zero `CopyBufferRegion` or barriers.
+                    // SAFETY: `card_slot.data` is valid for `card_slot.capacity >= need == rgba.len() * 4` bytes.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), card_slot.data, rgba.len() * 4);
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    if card_slot.is_wc {
+                        // SAFETY: architectural WC store fence so writes reach PCIe/VRAM before submit.
+                        unsafe {
+                            std::arch::x86_64::_mm_sfence();
+                        }
+                    }
+                    None
+                } else {
+                    let Some(upload_slot) = d.take_slot(host, need) else {
+                        d.card_pool.push(card_slot);
+                        if d.card_pool.len() > 4 {
+                            d.card_pool.truncate(4);
+                        }
+                        return if d.blend {
+                            blended(host, list, back, state, format, width, height, d, place, None)
+                        } else {
+                            copied(list, back, state, width, height, d, place)
+                        };
+                    };
+                    // SAFETY: `upload_slot` is exclusively owned (`strong_count == 1`) with `capacity >= need`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), upload_slot.data, rgba.len() * 4);
+                    }
+                    // D3D12 buffers start in `COMMON` (and decay to `COMMON` after submit), so
+                    // Common State Promotion implicitly promotes `card_slot` to `COPY_DEST` on
+                    // `CopyBufferRegion` with zero pre-copy barrier. Fold the post-copy
+                    // `COPY_DEST -> PIXEL_SHADER_RESOURCE` transition with `back -> RENDER_TARGET`
+                    // into ONE single `ResourceBarrier` call whenever `blended` will draw.
+                    let will_draw_back = picture.width <= width && picture.height <= height;
+                    let plan = post_copy_barrier_plan(*state, will_draw_back);
+                    // SAFETY: open command list; `card_slot` (`DEFAULT`, `COMMON`) and `upload_slot`
+                    // (`UPLOAD`) are both >= `need` bytes and retained via `Held` until completion.
+                    unsafe {
+                        list.CopyBufferRegion(&card_slot.resource, 0, &upload_slot.resource, 0, need);
+                        if plan.fold_back_to_rt {
+                            list.ResourceBarrier(&[
+                                crate::host::transition(
+                                    &card_slot.resource,
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                ),
+                                crate::host::transition(back, *state, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                            ]);
+                            *state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                        } else {
+                            list.ResourceBarrier(&[crate::host::transition(
+                                &card_slot.resource,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                            )]);
+                        }
+                    }
+                    // Return upload slot to `pool` now; the `Held` clone below keeps it alive for this
+                    // copy frame only, so unchanged frames leave `strong_count == 1` for immediate reuse.
+                    let keep = Arc::clone(&upload_slot);
+                    d.pool.push(upload_slot);
+                    if d.pool.len() > 4 {
+                        d.pool.truncate(4);
+                    }
+                    Some(keep)
+                };
                 d.card = Some((card_slot, footprint));
+                d.card_digest = Some(digest);
                 d.number = number;
                 d.hdr_white_bits = white_bits;
                 d.inset = 0;
                 d.blend = true;
-                return blended(host, list, back, state, format, width, height, d, place, Some(keep_upload));
+                return blended(host, list, back, state, format, width, height, d, place, keep_upload);
             }
             let pitch = (picture.width as u64 * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
@@ -2235,6 +2378,7 @@ mod copy {
                     d.card_pool.truncate(4);
                 }
             }
+            d.card_digest = None;
             d.buffer = Some((slot, footprint));
             d.number = number;
             d.hdr_white_bits = white_bits;
@@ -2532,5 +2676,74 @@ mod palette_and_slider_tests {
         drop(in_flight);
         let picked2 = copy::pop_reusable_slot(&mut pool, 1024, |c| *c).expect("now-idle slot");
         assert_eq!(*picked2, 1024);
+    }
+
+    #[test]
+    fn dirty_skip_dedup_and_batched_barrier_plan() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET,
+        };
+
+        // 1. RGBA content digest detects single-bit / dimension changes and skips identical frames.
+        let px_a = vec![[0xF4, 0xC9, 0x7A, 255], [0xF0, 0x6E, 0x9C, 200], [0x12, 0x0E, 0x0C, 180]];
+        let mut px_b = px_a.clone();
+        px_b[2][0] ^= 1;
+        let da = copy::rgba_digest(3, 1, &px_a);
+        let da2 = copy::rgba_digest(3, 1, &px_a);
+        let db = copy::rgba_digest(3, 1, &px_b);
+        let d_dim = copy::rgba_digest(1, 3, &px_a);
+        assert_eq!(da, da2);
+        assert_ne!(da, db);
+        assert_ne!(da, d_dim);
+        assert!(copy::should_skip_card_upload(true, true, Some(da), da2));
+        assert!(!copy::should_skip_card_upload(true, true, Some(da), db));
+        assert!(!copy::should_skip_card_upload(true, false, Some(da), da2));
+        assert!(!copy::should_skip_card_upload(false, true, Some(da), da2));
+        assert!(!copy::should_skip_card_upload(true, true, None, da2));
+
+        // 2. Non-ReBAR post-copy barrier folding merges card + back into one Barrier call when back != RT.
+        let folded = copy::post_copy_barrier_plan(D3D12_RESOURCE_STATE_COPY_DEST, true);
+        assert!(folded.fold_back_to_rt);
+        assert_eq!(folded.barrier_count, 2);
+        let already_rt = copy::post_copy_barrier_plan(D3D12_RESOURCE_STATE_RENDER_TARGET, true);
+        assert!(!already_rt.fold_back_to_rt);
+        assert_eq!(already_rt.barrier_count, 1);
+        let no_draw = copy::post_copy_barrier_plan(D3D12_RESOURCE_STATE_COPY_DEST, false);
+        assert!(!no_draw.fold_back_to_rt);
+        assert_eq!(no_draw.barrier_count, 1);
+
+        // 3. Classic `put_dedup` skips bumping sequence number when visible content is unchanged,
+        //    re-publishes when re-shown after hide, and `show_at_top_numbered` stays strictly unique.
+        hide();
+        hide_corner();
+        hide_top();
+        assert!(!shown(), "hidden overlay must report shown() == false");
+
+        let mk_panel = |txt: &str| Panel {
+            columns: 24,
+            rows: vec![Row {
+                band: Band::Plain,
+                spans: vec![Span { column: 0, text: txt.to_owned(), tone: Tone::Value }],
+            }],
+        };
+        let n1 = put_dedup(Place::Corner, mk_panel("60 fps"));
+        assert!(shown());
+        let n2 = put_dedup(Place::Corner, mk_panel("60 fps"));
+        assert_eq!(n1, n2, "identical visible panel must skip sequence bump");
+        let n3 = put_dedup(Place::Corner, mk_panel("61 fps"));
+        assert!(n3 > n2, "changed panel must bump sequence");
+        hide_corner();
+        assert!(!shown());
+        let n4 = put_dedup(Place::Corner, mk_panel("61 fps"));
+        assert!(n4 > n3, "re-showing after hide must bump sequence");
+        hide_corner();
+
+        let t1 = show_at_top_numbered(mk_panel("toast"));
+        let t2 = show_at_top_numbered(mk_panel("toast"));
+        assert!(t2 > t1, "toast sequence numbers must remain strictly unique");
+        hide_top_if(t1);
+        assert!(shown(), "stale toast hide must not dismiss newer toast");
+        hide_top_if(t2);
+        assert!(!shown(), "matching toast hide must clear shown()");
     }
 }
