@@ -6,6 +6,41 @@ use super::*;
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 
+#[test]
+fn phi_cleanup_leaves_unrenamed_orphans_alone() {
+    let mut p = built(&[0x7E02_0214]); // v_mov_b32 v1, s20
+    let mut orphan = p.blocks[0].clone();
+    orphan.insts[0].reads[0].1 = NONE;
+    p.blocks.push(orphan);
+    let order = reverse_postorder(&p.blocks);
+    let p = rename_with_order(p.blocks, true, 16, order);
+    assert_eq!(p.blocks[1].insts[0].reads[0].1, NONE);
+}
+
+#[test]
+fn setreg_keeps_the_skip_feeding_its_mode_phi() {
+    let p = built(&[
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0001, // s_cbranch_execz past the write
+        0xBE81_0387, // s_mov_b32 s1, 7
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0xB981_1801, // s_setreg_b32 hwreg(MODE, 0, 4), s1
+    ]);
+    let mode = instructions(&p, "s_setreg_b32")[0].read(Reg::S(1)).unwrap();
+    assert!(p.blocks.iter().any(|b| b.phis.iter().any(|phi| phi.value == mode)));
+    assert!(without_skips(&p, true).is_none());
+}
+
+#[test]
+fn global_load_to_lds_does_not_define_vdst() {
+    for lds in [false, true] {
+        let p = built(&[0xDC30_8000 | (u32::from(lds) << 13), 0x0300_0001]);
+        let load = instructions(&p, "global_load_dword")[0];
+        assert_eq!(load.write(Reg::V(3)).is_some(), !lds);
+    }
+}
+
 /// The IR of `words` (a wave64 program that ends with `s_endpgm`).
 fn built(words: &[u32]) -> Program {
     built_on(words, true)

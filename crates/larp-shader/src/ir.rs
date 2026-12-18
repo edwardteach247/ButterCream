@@ -907,7 +907,7 @@ fn rename_with_order(
             debug_assert!(!phi.args.contains(&NONE), "{phi:?}");
         }
     }
-    remove_trivial_phis(&mut blocks, values);
+    remove_trivial_phis(&mut blocks, &order, values);
     Program {
         wave64,
         vgprs,
@@ -1527,6 +1527,7 @@ pub(crate) fn without_skips_for(
         let name = inst.name();
         matches!(inst.fields, crate::gfx10::Fields::Sop { .. })
             && !(name.starts_with("s_setpc")
+                || name.starts_with("s_setreg_")
                 || name.starts_with("s_swappc")
                 || name.starts_with("s_call")
                 || name.starts_with("s_rfe")
@@ -2316,7 +2317,7 @@ fn liveness(blocks: &[Block], order: &[usize]) -> (Vec<RegSet>, Vec<RegSet>) {
 
 /// Phis are placed for every live register at every join; those whose
 /// arguments are all one value (or the phi itself) are replaced by it.
-fn remove_trivial_phis(blocks: &mut [Block], values: u32) {
+fn remove_trivial_phis(blocks: &mut [Block], order: &[usize], values: u32) {
     let mut replaced: Vec<Value> = (0..values).map(Value).collect();
     let find = |replaced: &[Value], mut v: Value| {
         while replaced[v.0 as usize] != v {
@@ -2327,8 +2328,8 @@ fn remove_trivial_phis(blocks: &mut [Block], values: u32) {
     let mut changed = true;
     while changed {
         changed = false;
-        for block in blocks.iter_mut() {
-            block.phis.retain(|phi| {
+        for &b in order {
+            blocks[b].phis.retain(|phi| {
                 let mut only = None;
                 for &a in &phi.args {
                     let a = find(&replaced, a);
@@ -2347,7 +2348,9 @@ fn remove_trivial_phis(blocks: &mut [Block], values: u32) {
             });
         }
     }
-    for block in blocks {
+    // Only reachable blocks were renamed. Orphans still have NONE reads.
+    for &b in order {
+        let block = &mut blocks[b];
         for phi in &mut block.phis {
             for a in &mut phi.args {
                 *a = find(&replaced, *a);
@@ -2717,12 +2720,15 @@ fn effects(
             addr,
             data,
             saddr,
+            lds,
             ..
         } => {
             for o in [addr, data, saddr].into_iter().flatten() {
                 regs(o, &mut push_read)?;
             }
-            if let Some(d) = dst {
+            if let Some(d) = dst
+                && !lds
+            {
                 regs(d, &mut |reg| w.push((reg, NONE)))?;
             }
         }

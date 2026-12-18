@@ -104,7 +104,16 @@ pub struct Bools {
     born: Vec<usize>,
     ids: Map<Atom, u32>,
     overflow: bool,
+    /// An atom's number xor this is its variable, and a smaller variable is nearer the root:
+    /// 0 for the earliest atom at the root, [`NEWEST_FIRST`] for the latest.
+    flip: u32,
 }
+
+/// [`Bools::flip`] for a later atom nearer the root (`09-darner 6b94e895`, `W12D-8`).
+/// A branch tests an atom made after those of the conditions it is nested in: `reach and test`
+/// is then a node or two on top of `reach`, whereas the earliest-first order copies all of
+/// `reach` to put the test below it for every block.
+const NEWEST_FIRST: u32 = u32::MAX >> 1;
 
 /// The tables below have small integer keys; SipHash dominated run time.
 type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
@@ -259,6 +268,7 @@ impl Bools {
             born: Vec::new(),
             ids: Map::default(),
             overflow: false,
+            flip: 0,
         }
     }
 
@@ -279,10 +289,26 @@ impl Bools {
         self.overflow = false;
     }
 
+    /// An empty table of each order.
+    #[cfg(test)]
+    pub(crate) fn in_both_orders() -> [Self; 2] {
+        [0, NEWEST_FIRST].map(|flip| Bools {
+            flip,
+            ..Bools::new()
+        })
+    }
+
     /// An empty table that has a variable for each atom of `self`, a later atom nearer
-    /// the root (here, it is the other way round).
-    fn reversed(&self) -> Self {
+    /// the root.
+    fn newest_first(&self) -> Self {
         let mut b = Bools::new();
+        if self.flip == NEWEST_FIRST {
+            b.atoms = self.atoms.clone();
+            b.born = self.born.clone();
+            b.ids = self.ids.clone();
+            b.flip = self.flip;
+            return b;
+        }
         b.atoms = self.atoms.iter().rev().copied().collect();
         b.born = self.born.iter().rev().copied().collect();
         b.ids = b.atoms.iter().enumerate().map(|(v, &a)| (a, v as u32)).collect();
@@ -302,6 +328,7 @@ impl Bools {
             born: self.born.clone(),
             ids: self.ids.clone(),
             overflow: self.overflow,
+            flip: self.flip,
         }
     }
 
@@ -318,7 +345,7 @@ impl Bools {
         let (v, lo, hi) = other.nodes[x.0 as usize];
         let lo = self.import(other, lo, memo);
         let hi = self.import(other, hi, memo);
-        let var = self.ids[&other.atoms[v as usize]];
+        let var = self.ids[&other.atoms[(v ^ other.flip) as usize]] ^ self.flip;
         let var = self.mk(var, Bool::FALSE, Bool::TRUE);
         let r = self.ite(var, hi, lo);
         memo.insert(x, r);
@@ -329,14 +356,14 @@ impl Bools {
     /// and true; `None` for the constants.
     pub fn node(&self, b: Bool) -> Option<(Atom, Bool, Bool)> {
         let (v, lo, hi) = self.nodes[b.0 as usize];
-        (v != TERMINAL).then(|| (self.atoms[v as usize], lo, hi))
+        (v != TERMINAL).then(|| (self.atoms[(v ^ self.flip) as usize], lo, hi))
     }
 
-    /// The atoms `b` depends on, in variable order.
+    /// The atoms `b` depends on, the earliest first.
     pub fn support(&self, b: Bool) -> Vec<Atom> {
-        let mut vars = self.vars(b);
-        vars.sort_unstable();
-        vars.into_iter().map(|v| self.atoms[v as usize]).collect()
+        let mut atoms: Vec<u32> = self.vars(b).into_iter().map(|v| v ^ self.flip).collect();
+        atoms.sort_unstable();
+        atoms.into_iter().map(|a| self.atoms[a as usize]).collect()
     }
 
     fn vars(&self, b: Bool) -> Vec<u32> {
@@ -356,13 +383,13 @@ impl Bools {
         vars
     }
 
-    fn atom(&mut self, atom: Atom, born: usize) -> Bool {
+    pub(crate) fn atom(&mut self, atom: Atom, born: usize) -> Bool {
         let v = *self.ids.entry(atom).or_insert_with(|| {
             self.atoms.push(atom);
             self.born.push(born);
             (self.atoms.len() - 1) as u32
         });
-        self.mk(v, Bool::FALSE, Bool::TRUE)
+        self.mk(v ^ self.flip, Bool::FALSE, Bool::TRUE)
     }
 
     fn grow_buckets(&mut self) {
@@ -672,7 +699,7 @@ impl Bools {
         }
         let lo = self.forget(lo, from, memo);
         let hi = self.forget(hi, from, memo);
-        let r = if self.born[v as usize] >= from {
+        let r = if self.born[(v ^ self.flip) as usize] >= from {
             self.or(lo, hi)
         } else {
             self.mk(v, lo, hi)
@@ -707,7 +734,13 @@ impl Bools {
     /// The variable of `atom` as a boolean, if any function so far depends on it.
     pub(crate) fn var(&mut self, atom: Atom) -> Option<Bool> {
         let v = *self.ids.get(&atom)?;
-        Some(self.mk(v, Bool::FALSE, Bool::TRUE))
+        Some(self.mk(v ^ self.flip, Bool::FALSE, Bool::TRUE))
+    }
+
+    /// `b` where `atom`, which it depends on, is `value`.
+    pub(crate) fn with(&mut self, b: Bool, atom: Atom, value: bool) -> Bool {
+        let v = self.ids[&atom] ^ self.flip;
+        self.restrict(b, v, value, &mut Map::default())
     }
 
     /// `b` with the variable `var` (a [`Self::var`]) replaced by the function `f`.
@@ -734,7 +767,11 @@ impl Bools {
             }
             let lo = go(s, lo, gone, memo);
             let hi = go(s, hi, gone, memo);
-            let r = if gone(s.born[v as usize]) { s.or(lo, hi) } else { s.mk(v, lo, hi) };
+            let r = if gone(s.born[(v ^ s.flip) as usize]) {
+                s.or(lo, hi)
+            } else {
+                s.mk(v, lo, hi)
+            };
             memo.insert(b, r);
             r
         }
@@ -815,6 +852,233 @@ impl Bools {
         r
     }
 
+    /// `b` with the variables `gone` taken either way: what it says of the
+    /// others alone (`59-vine-xmem 23c7a6df`, `W12D-8`).
+    fn exists(&mut self, b: Bool, gone: &Set<u32>, memo: &mut Map<Bool, Bool>) -> Bool {
+        if self.overflow {
+            return Bool::FALSE;
+        }
+        let (v, lo, hi) = self.nodes[b.0 as usize];
+        if v == TERMINAL {
+            return b;
+        }
+        if let Some(&r) = memo.get(&b) {
+            return r;
+        }
+        let lo = self.exists(lo, gone, memo);
+        let hi = self.exists(hi, gone, memo);
+        let r = if gone.contains(&v) {
+            self.or(lo, hi)
+        } else {
+            self.mk(v, lo, hi)
+        };
+        if !self.overflow {
+            memo.insert(b, r);
+        }
+        r
+    }
+
+    /// Number of distinct non-terminal nodes in the ROBDD rooted at `b`.
+    fn dag_size(&self, b: Bool) -> usize {
+        if b == Bool::FALSE || b == Bool::TRUE {
+            return 0;
+        }
+        let mut seen: Set<Bool> = Set::default();
+        let mut stack = vec![b];
+        while let Some(n) = stack.pop() {
+            let (v, lo, hi) = self.nodes[n.0 as usize];
+            if v == TERMINAL || !seen.insert(n) {
+                continue;
+            }
+            stack.extend([lo, hi]);
+        }
+        seen.len()
+    }
+
+    /// True if `b` is a single non-terminal ROBDD node (`x` or `!x`).
+    #[inline]
+    fn is_single_node(&self, b: Bool) -> bool {
+        let (v, lo, hi) = self.nodes[b.0 as usize];
+        v != TERMINAL
+            && (lo == Bool::FALSE || lo == Bool::TRUE)
+            && (hi == Bool::FALSE || hi == Bool::TRUE)
+    }
+
+    /// Existentially quantifies every variable of `c` outside `keep`, returning
+    /// `exists_{v not in keep} c`. Returns `None` if the budget or node headroom is hit.
+    fn project_to(
+        &mut self,
+        c: Bool,
+        keep: &Set<u32>,
+        memo: &mut Map<Bool, Bool>,
+        budget: &mut usize,
+        headroom: usize,
+    ) -> Option<Bool> {
+        if c == Bool::FALSE || c == Bool::TRUE {
+            return Some(c);
+        }
+        if let Some(&r) = memo.get(&c) {
+            return Some(r);
+        }
+        if *budget == 0 || self.overflow || self.nodes.len() >= headroom {
+            return None;
+        }
+        *budget -= 1;
+        let (v, lo, hi) = self.nodes[c.0 as usize];
+        let lo = self.project_to(lo, keep, memo, budget, headroom)?;
+        let r = if !keep.contains(&v) {
+            if lo == Bool::TRUE {
+                Bool::TRUE
+            } else {
+                let hi = self.project_to(hi, keep, memo, budget, headroom)?;
+                self.or(lo, hi)
+            }
+        } else {
+            let hi = self.project_to(hi, keep, memo, budget, headroom)?;
+            self.mk(v, lo, hi)
+        };
+        if self.overflow {
+            return None;
+        }
+        memo.insert(c, r);
+        Some(r)
+    }
+
+    /// Coudert-Madre generalized cofactor (`restrict`): returns a reduced ROBDD `g` with
+    /// `support(g) <= support(f)` and `g & c == f & c`. Returns `None` if budget/headroom
+    /// is exhausted.
+    fn cofactor_restrict(
+        &mut self,
+        f: Bool,
+        c: Bool,
+        memo: &mut Map<(Bool, Bool), Bool>,
+        budget: &mut usize,
+        headroom: usize,
+    ) -> Option<Bool> {
+        if f == Bool::FALSE || f == Bool::TRUE || c == Bool::TRUE {
+            return Some(f);
+        }
+        if c == Bool::FALSE {
+            return Some(Bool::FALSE);
+        }
+        if self.implies(c, f) {
+            return Some(Bool::TRUE);
+        }
+        if self.disjoint(c, f, false) {
+            return Some(Bool::FALSE);
+        }
+        if let Some(&r) = memo.get(&(f, c)) {
+            return Some(r);
+        }
+        if *budget == 0 || self.overflow || self.nodes.len() >= headroom {
+            return None;
+        }
+        *budget -= 1;
+        let (vf, f0, f1) = self.nodes[f.0 as usize];
+        let (vc, c0, c1) = self.nodes[c.0 as usize];
+        let r = match vc.cmp(&vf) {
+            std::cmp::Ordering::Less => {
+                // `vc` does not appear in `f`; existentially project it out of `c` so no
+                // variable outside `support(f)` is ever introduced.
+                let c_or = self.or(c0, c1);
+                if self.overflow {
+                    return None;
+                }
+                self.cofactor_restrict(f, c_or, memo, budget, headroom)?
+            }
+            std::cmp::Ordering::Greater => {
+                let g0 = self.cofactor_restrict(f0, c, memo, budget, headroom)?;
+                let g1 = self.cofactor_restrict(f1, c, memo, budget, headroom)?;
+                self.mk(vf, g0, g1)
+            }
+            std::cmp::Ordering::Equal => {
+                if c0 == Bool::FALSE {
+                    self.cofactor_restrict(f1, c1, memo, budget, headroom)?
+                } else if c1 == Bool::FALSE {
+                    self.cofactor_restrict(f0, c0, memo, budget, headroom)?
+                } else {
+                    let g0 = self.cofactor_restrict(f0, c0, memo, budget, headroom)?;
+                    let g1 = self.cofactor_restrict(f1, c1, memo, budget, headroom)?;
+                    self.mk(vf, g0, g1)
+                }
+            }
+        };
+        if self.overflow {
+            return None;
+        }
+        memo.insert((f, c), r);
+        Some(r)
+    }
+
+    /// Simplifies `f` under care set `care` via generalized cofactor (`restrict`), returning
+    /// `g` with `g & care == f & care`, `support(g) <= support(f)`, and
+    /// `dag_size(g) <= dag_size(given(f, care)) <= dag_size(f)`.
+    ///
+    /// Eliminates redundant disjunctive reachability / enclosing `EXEC` conjuncts that
+    /// single-variable restriction ([`Self::given`]) cannot see (for example, `x & c` where
+    /// `c = (a & b) | (!a & d)` simplifies to `x` under care set `c`).
+    pub(crate) fn simplify_under(&mut self, f: Bool, care: Bool) -> Bool {
+        if care == Bool::FALSE {
+            return Bool::FALSE;
+        }
+        if f == Bool::FALSE || f == Bool::TRUE || care == Bool::TRUE {
+            return f;
+        }
+        if self.implies(care, f) {
+            return Bool::TRUE;
+        }
+        if self.disjoint(care, f, false) {
+            return Bool::FALSE;
+        }
+        // Single-variable forced-atom restriction first: O(|care| + |f|), never grows DAG.
+        let base = self.given(f, care);
+        if base == Bool::FALSE || base == Bool::TRUE || self.is_single_node(base) {
+            return base;
+        }
+        const COFACTOR_HEADROOM: usize = MAX_NODES * 3 / 4;
+        const PROJECT_BUDGET: usize = 8192;
+        const COFACTOR_BUDGET: usize = 8192;
+        if self.overflow || self.nodes.len() >= COFACTOR_HEADROOM {
+            return base;
+        }
+        // By existential projection, for any `g` with `support(g) <= support(base)`:
+        //   g & care == base & care  <==>  g & (exists_{v not in supp(base)} care) == base & ...
+        let keep: Set<u32> = self.vars(base).into_iter().collect();
+        let mut proj_budget = PROJECT_BUDGET;
+        let Some(c_proj) = self.project_to(
+            care,
+            &keep,
+            &mut Map::default(),
+            &mut proj_budget,
+            COFACTOR_HEADROOM,
+        ) else {
+            return base;
+        };
+        if c_proj == Bool::TRUE {
+            return base;
+        }
+        if c_proj == Bool::FALSE {
+            return Bool::FALSE;
+        }
+        let mut cof_budget = COFACTOR_BUDGET;
+        let Some(cand) = self.cofactor_restrict(
+            base,
+            c_proj,
+            &mut Map::default(),
+            &mut cof_budget,
+            COFACTOR_HEADROOM,
+        ) else {
+            return base;
+        };
+        if cand == base {
+            return base;
+        }
+        // Strictly monotonic acceptance: reject cofactor DAG-splitting cases where |cand| > |base|.
+        let cand_key = (self.dag_size(cand), self.vars(cand).len());
+        let base_key = (self.dag_size(base), keep.len());
+        if cand_key < base_key { cand } else { base }
+    }
+
     fn restrict_many(&mut self, b: Bool, forced: &Map<u32, bool>, memo: &mut Map<Bool, Bool>) -> Bool {
         let (bv, lo, hi) = self.nodes[b.0 as usize];
         if bv == TERMINAL {
@@ -835,16 +1099,16 @@ impl Bools {
     }
 }
 
-/// The lane booleans of a [`Bools`] in the opposite variable order, the latest atom at
-/// the root: the form they are lowered to code from.
+/// The lane booleans of a [`Bools`] with the latest atom at the root: the form they are lowered to code from.
 ///
 /// The structurisation creates a branch's condition after the conditions it is nested
-/// in, and its table puts a later atom further from the root. A nested guard (its
-/// parent's and one atom more) then tests that atom at the bottom of every path: it
-/// shares no node with its parent's guard, and code made node by node repeats the whole
-/// parent for each nested guard and each test of one. In this order the nested guard is
-/// a node on the new atom whose other branch is the parent's guard itself, and its code
-/// is the parent's and one instruction. A reduced ordered decision diagram is the
+/// in. With a later atom further from the root, a nested guard (its parent's and one atom
+/// more) tests that atom at the bottom of every path: it shares no node with its parent's
+/// guard, and code made node by node repeats the whole parent for each nested guard and
+/// each test of one. In this order the nested guard is a node on the new atom whose other
+/// branch is the parent's guard itself, and its code is the parent's and one instruction.
+/// (The structurisation's own table has this order too, except for the rare programs it is
+/// too large in: [`structure_wide`].) A reduced ordered decision diagram is the
 /// function under any variable order, so a guard imported here holds in the same lanes
 /// (in diagnostics builds, [`Self::import`] imports each result back and checks that it
 /// is the node it came from).
@@ -861,7 +1125,7 @@ impl Reordered {
     /// An empty table over the atoms of `of`.
     pub(crate) fn new(of: &Bools) -> Self {
         Reordered {
-            b: of.reversed(),
+            b: of.newest_first(),
             from: Map::default(),
             back: None,
         }
@@ -1015,7 +1279,22 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// inside the branch.
 pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
     let _zone = larp_tracy::zone!("shader: structurise");
+    // A later atom nearer the root makes far smaller tables, with fallback to
+    // earliest-first for the rare programs where newest-first overflows.
+    match structure_in(program, wide, NEWEST_FIRST) {
+        Err(e) if e == TOO_LARGE => structure_in(program, wide, 0),
+        r => r,
+    }
+}
+
+/// [`structure_wide`] with its table in the order `flip` ([`Bools::flip`]).
+fn structure_in(
+    program: &Program,
+    wide: &HashSet<usize>,
+    flip: u32,
+) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program)?;
+    l.b.flip = flip;
     l.wide = wide.clone();
     for &b in wide {
         if let Some(slot) = l.wide_bits.get_mut(b) {
@@ -1297,10 +1576,16 @@ impl<'a> Lanes<'a> {
                 }
             }
             exit_exec[b] = now;
-            if let Exit::Branch { .. } = p.blocks[b].exit
+            if let Exit::Branch { taken, not_taken } = p.blocks[b].exit
                 && let Some(last) = p.blocks[b].insts.last()
             {
-                self.when[b] = Some(self.branch(last));
+                let own = self.branch(last);
+                let ahead =
+                    self.index[taken] > self.index[b] && self.index[not_taken] > self.index[b];
+                let wave = now
+                    .filter(|_| ahead)
+                    .and_then(|e| self.alike_branch(last, e));
+                self.when[b] = Some(wave.unwrap_or(own));
                 self.wave_any[b] = self.wave_kind(last);
             }
             // A branch a stripped form left out: the block only goes on, and the lane's
@@ -1412,7 +1697,7 @@ impl<'a> Lanes<'a> {
                     if !sites.is_empty() {
                         brought.push(self.b.and(m, e));
                     }
-                    self.b.given(m, e)
+                    self.b.simplify_under(m, e)
                 })
                 .collect();
             if !sites.is_empty() {
@@ -1441,7 +1726,7 @@ impl<'a> Lanes<'a> {
                             if b.implies(cn, e) {
                                 None
                             } else {
-                                Some(b.given(e, cn))
+                                Some(b.simplify_under(e, cn))
                             }
                         }),
                     })
@@ -1459,7 +1744,9 @@ impl<'a> Lanes<'a> {
                 Exit::Branch { taken, not_taken } => {
                     let w = self.when[n].unwrap_or(Bool::FALSE);
                     let cn = cond[n];
-                    let when = *when_cache.entry((w, cn)).or_insert_with(|| b.given(w, cn));
+                    let when = *when_cache
+                        .entry((w, cn))
+                        .or_insert_with(|| b.simplify_under(w, cn));
                     LaneExit::Branch {
                         when,
                         taken,
@@ -1561,7 +1848,7 @@ impl<'a> Lanes<'a> {
                     leaks.insert(site.block);
                 }
             }
-            left.insert(site.block, self.b.given(gone, cond[site.block]));
+            left.insert(site.block, self.b.simplify_under(gone, cond[site.block]));
         }
         if !sites.is_empty() && self.b.overflow {
             return Err(TOO_LARGE);
@@ -2034,7 +2321,7 @@ impl<'a> Lanes<'a> {
                     && let Some((m, true)) = self.operand(inst, a)
                 {
                     let e = exec.unwrap_or(Bool::TRUE);
-                    let own = self.b.given(m, e);
+                    let own = self.b.simplify_under(m, e);
                     if self.b.implies(m, e)
                         && self.b.support(own).iter().all(|a| matches!(a, Atom::Uniform(_)))
                     {
@@ -2149,6 +2436,59 @@ impl<'a> Lanes<'a> {
         }
     }
 
+    /// The branch closing a block on a lane mask that is EXEC (`exec`, where the branch
+    /// stands) under one condition every lane holds alike: a compare of scalars, or SCC
+    /// (`59-vine-xmem 23c7a6df`, `W12D-8`). Forward branches only: on a loop's back edge
+    /// lanes outside EXEC still leave the loop, and a mask that is EXEC alone stays per-lane.
+    fn alike_branch(&mut self, inst: &Inst, exec: Bool) -> Option<Bool> {
+        let (m, set) = match inst.name() {
+            n @ ("s_cbranch_vccz" | "s_cbranch_vccnz") => {
+                let k = self.key(|r| inst.read(r), VCC)?;
+                (self.mask(k).0, n.ends_with("nz"))
+            }
+            n @ ("s_cbranch_scc0" | "s_cbranch_scc1") => {
+                let scc = inst.read(Reg::Scc)?;
+                if self.scc_every.contains(&scc) {
+                    return None;
+                }
+                (*self.scc_lane.get(&scc)?, n == "s_cbranch_scc1")
+            }
+            _ => return None,
+        };
+        let gone: Set<u32> = self
+            .b
+            .vars(m)
+            .into_iter()
+            .filter(|&v| !self.alike(self.b.atoms[(v ^ self.b.flip) as usize]))
+            .collect();
+        if gone.is_empty() {
+            return None;
+        }
+        let alike = self.b.exists(m, &gone, &mut Map::default());
+        if self.b.overflow
+            || alike == Bool::TRUE
+            || alike == Bool::FALSE
+            || self.b.and(exec, alike) != m
+        {
+            return None;
+        }
+        Some(if set { alike } else { self.b.not(alike) })
+    }
+
+    /// Whether every lane holds `a` alike, running or not: SCC, or the result of a
+    /// compare of scalars and constants.
+    fn alike(&self, a: Atom) -> bool {
+        match a {
+            Atom::Uniform(_) => true,
+            Atom::Lane(v) => self
+                .defs
+                .get(&v)
+                .copied()
+                .is_some_and(|(b, i)| scalar_compare(&self.p.blocks[b].insts[i])),
+            _ => false,
+        }
+    }
+
     /// What a lane knows on entering each block, to a fixpoint. A loop
     /// header forgets what the back edge says about atoms the loop redefines.
     fn paths(&mut self) -> Result<Vec<Bool>, ShaderError> {
@@ -2210,6 +2550,25 @@ const TOO_LARGE: ShaderError = ShaderError::Isa {
     offset: 0,
     reason: "lane conditions too large",
 };
+
+/// A compare of scalars and constants: every lane compares the same values. Not of a
+/// lane mask read as a number (EXEC, VCC), nor of what a lane reads by its own place
+/// (VGPRs, `lds_direct`, attributes).
+fn scalar_compare(inst: &Inst) -> bool {
+    let Fields::Valu(v) = &inst.fields else {
+        return false;
+    };
+    let mask = |c: u8| matches!(c, VCC | EXEC) || c == VCC + 1 || c == EXEC + 1;
+    inst.name().starts_with("v_cmp_")
+        && v.dpp.is_none()
+        && v.sdwa.is_none()
+        && v.src.iter().all(|op| match *op {
+            Operand::Scalar { code, dwords } => (0..dwords).all(|i| !mask(code.wrapping_add(i))),
+            Operand::Const(c) => !(251..=254).contains(&c),
+            Operand::Literal(_) => true,
+            Operand::Vector { .. } | Operand::Attr { .. } => false,
+        })
+}
 
 /// `ir::build` splits irreducible loops; checked again because everything
 /// here assumes a reducible graph.
@@ -2404,5 +2763,378 @@ mod given_tests {
             st.active.contains(&and_val),
             "s10 from s_and_b32 after trampoline jump must stay in st.active"
         );
+    }
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    fn build_words(words: &[u32], wave64: bool) -> Program {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        crate::ir::build(&code, wave64, 16).expect("ir::build")
+    }
+
+    /// Evaluates `x` in `b` where atom `Atom::Lane(Value(a))` takes bit `a` of `lanes`.
+    fn holds(b: &Bools, mut x: Bool, lanes: u32) -> bool {
+        while let Some((atom, lo, hi)) = b.node(x) {
+            let Atom::Lane(Value(a)) = atom else {
+                panic!("{atom:?}");
+            };
+            x = if lanes >> a & 1 != 0 { hi } else { lo };
+        }
+        x == Bool::TRUE
+    }
+
+    /// Whether the lowering's reordered tables make the exact same tree for `x` and `y`.
+    fn alike_reordered(a: &Reordered, x: Bool, b: &Reordered, y: Bool) -> bool {
+        match (a.node(x), b.node(y)) {
+            (None, None) => x == y,
+            (Some((p, l, h)), Some((q, m, i))) => {
+                p == q && alike_reordered(a, l, b, m) && alike_reordered(a, h, b, i)
+            }
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn either_order_gives_the_same_functions() {
+        const ATOMS: u32 = 7;
+        let [mut old, mut new] = Bools::in_both_orders();
+        let mut pool = vec![(Bool::FALSE, Bool::FALSE), (Bool::TRUE, Bool::TRUE)];
+        for a in 0..ATOMS {
+            let atom = Atom::Lane(Value(a));
+            pool.push((old.atom(atom, a as usize), new.atom(atom, a as usize)));
+        }
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for step in 0..600 {
+            let f = pool[next() as usize % pool.len()];
+            let g = pool[next() as usize % pool.len()];
+            let h = pool[next() as usize % pool.len()];
+            let a = next() as u32 % ATOMS;
+            let on = |b: &mut Bools, f: Bool, g: Bool, h: Bool| match step % 6 {
+                0 => b.and(f, g),
+                1 => b.xor(f, g),
+                2 => b.ite(f, g, h),
+                3 => b.given(f, g),
+                4 => b.forget(f, a as usize, &mut Map::default()),
+                _ => b.with(f, Atom::Lane(Value(a)), step % 12 == 5),
+            };
+            let (x, y) = (on(&mut old, f.0, g.0, h.0), on(&mut new, f.1, g.1, h.1));
+            for lanes in 0..1u32 << ATOMS {
+                assert_eq!(holds(&old, x, lanes), holds(&new, y, lanes), "step {step}");
+            }
+            assert_eq!(old.support(x), new.support(y));
+            assert_eq!(old.implies(f.0, g.0), new.implies(f.1, g.1));
+            pool.push((x, y));
+        }
+        let (mut a, mut b) = (Reordered::new(&old), Reordered::new(&new));
+        for &(x, y) in &pool {
+            let (x, y) = (a.import(&old, x).unwrap(), b.import(&new, y).unwrap());
+            assert!(alike_reordered(&a, x, &b, y));
+        }
+    }
+
+    #[test]
+    fn a_later_test_shares_the_condition_it_is_under() {
+        let grown = Bools::in_both_orders().map(|mut b| {
+            let mut reach = Bool::FALSE;
+            for n in 0..64 {
+                let [x, y] =
+                    [2 * n, 2 * n + 1].map(|v| b.atom(Atom::Lane(Value(v)), v as usize));
+                let odd = b.xor(x, y);
+                reach = b.xor(reach, odd);
+            }
+            let test = b.atom(Atom::Lane(Value(128)), 128);
+            let before = b.nodes.len();
+            b.and(reach, test);
+            b.nodes.len() - before
+        });
+        assert!(grown[0] > 200 && grown[1] <= 2, "{grown:?}");
+    }
+
+    #[test]
+    fn a_branch_on_a_compare_of_scalars_goes_with_the_wave() {
+        let p = build_words(
+            &[
+                0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+                0xD4C2_006A, // v_cmp_eq_u32 vcc, s0, 0
+                0x0001_0000,
+                0xBF87_0001, // s_cbranch_vccnz -> 20
+                0x7E02_0280, // v_mov_b32 v1, 0
+                S_ENDPGM,    // 20
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        let LaneExit::Branch {
+            when,
+            taken: 2,
+            not_taken: 1,
+        } = s.exits[0]
+        else {
+            panic!("{:?}", s.exits);
+        };
+        let cmp = p.blocks[0].insts[1].write(Reg::S(VCC)).unwrap();
+        assert_eq!(
+            s.bools.node(when),
+            Some((Atom::Lane(cmp), Bool::FALSE, Bool::TRUE))
+        );
+        assert!(s.guards[1][0].is_some(), "lanes outside EXEC get there too");
+    }
+
+    #[test]
+    fn a_branch_on_a_compare_of_lanes_stays_the_lanes() {
+        let p = build_words(
+            &[
+                0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+                0x7D84_0280, // v_cmp_eq_u32 vcc, 0, v1
+                0xBF87_0001, // s_cbranch_vccnz -> 16
+                0x7E02_0280, // v_mov_b32 v1, 0
+                S_ENDPGM,    // 16
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        let LaneExit::Branch { when, .. } = s.exits[0] else {
+            panic!("{:?}", s.exits);
+        };
+        assert_eq!(s.bools.support(when).len(), 2, "the lane's bit under EXEC");
+    }
+
+    #[test]
+    fn a_loop_closing_on_a_compare_of_scalars_lets_lanes_outside_exec_out() {
+        let p = build_words(
+            &[
+                0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+                0x8000_8100, // 4: s_add_u32 s0, s0, 1
+                0xD4C1_006A, // v_cmp_lt_u32 vcc, s0, s1
+                0x0000_0200,
+                0xBF87_FFFC, // s_cbranch_vccnz -> 4
+                0x7E02_0280, // v_mov_b32 v1, 0
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        let LaneExit::Branch {
+            when,
+            taken: 1,
+            not_taken: 2,
+        } = s.exits[1]
+        else {
+            panic!("{:?}", s.exits);
+        };
+        assert_eq!(s.bools.support(when).len(), 2, "the lane's bit under EXEC");
+    }
+
+    #[test]
+    fn a_branch_on_exec_alone_stays_the_lanes() {
+        let p = build_words(
+            &[
+                0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+                0x8780_7E7E, // s_and_b64 s[0:1], exec, exec
+                0xBF84_0001, // s_cbranch_scc0 -> 16
+                0x7E02_0280, // v_mov_b32 v1, 0
+                S_ENDPGM,    // 16
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        let LaneExit::Branch {
+            when,
+            taken: 2,
+            not_taken: 1,
+        } = s.exits[0]
+        else {
+            panic!("{:?}", s.exits);
+        };
+        assert_eq!(s.bools.support(when).len(), 1, "the lane's EXEC bit");
+    }
+
+    #[test]
+    fn simplify_under_proves_exact_equivalence_exhaustively_in_both_orders() {
+        const ATOMS: u32 = 6;
+        for mut b in Bools::in_both_orders() {
+            let vars: Vec<Bool> = (0..ATOMS)
+                .map(|a| b.atom(Atom::Lane(Value(a)), a as usize))
+                .collect();
+            let mut pool = vec![Bool::FALSE, Bool::TRUE];
+            for &v in &vars {
+                pool.push(v);
+                pool.push(b.not(v));
+            }
+            let mut state = 0xD1B5_4A32_D192_ED03_u64;
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            for _ in 0..120 {
+                let x = pool[next() as usize % pool.len()];
+                let y = pool[next() as usize % pool.len()];
+                let r = match next() % 5 {
+                    0 => b.and(x, y),
+                    1 => b.or(x, y),
+                    2 => b.xor(x, y),
+                    3 => b.not(x),
+                    _ => {
+                        let z = pool[next() as usize % pool.len()];
+                        b.ite(x, y, z)
+                    }
+                };
+                pool.push(r);
+            }
+            // Add disjunctive reachability patterns:
+            //   c1 = (a & b) | (!a & d)
+            //   c2 = (a & b) | (!a & !b)  (equivalence a <-> b)
+            //   c3 = a | b
+            let na = b.not(vars[0]);
+            let nb = b.not(vars[1]);
+            let ab = b.and(vars[0], vars[1]);
+            let nad = b.and(na, vars[2]);
+            let c1 = b.or(ab, nad);
+            let nanb = b.and(na, nb);
+            let c2 = b.or(ab, nanb);
+            let c3 = b.or(vars[0], vars[1]);
+            let x_c1 = b.and(vars[3], c1);
+            let x_c3 = b.and(vars[3], c3);
+            pool.extend([c1, c2, c3, x_c1, x_c3]);
+
+            // Direct structural win checks: `given` leaves all three untouched, while
+            // `simplify_under` collapses them to single-atom tests!
+            assert_eq!(b.given(x_c1, c1), x_c1);
+            assert_eq!(b.simplify_under(x_c1, c1), vars[3]);
+            assert_eq!(b.given(x_c3, c3), x_c3);
+            assert_eq!(b.simplify_under(x_c3, c3), vars[3]);
+            assert_eq!(b.given(ab, c2), ab);
+            let ab_under_c2 = b.simplify_under(ab, c2);
+            assert_eq!(b.dag_size(ab_under_c2), 1);
+            assert_eq!(b.support(ab_under_c2).len(), 1);
+            for env in 0..1u32 << ATOMS {
+                if holds(&b, c2, env) {
+                    assert_eq!(holds(&b, ab_under_c2, env), holds(&b, ab, env));
+                }
+            }
+
+            // Randomized multi-variable exhaustive truth-table verification (2,000 pairs x 64 envs = 128,000 checks per order).
+            let mut strict_wins = 0usize;
+            for _ in 0..2000 {
+                let f = pool[next() as usize % pool.len()];
+                let care = pool[next() as usize % pool.len()];
+                let base = b.given(f, care);
+                let g = b.simplify_under(f, care);
+                let f_supp = b.support(f);
+                let g_supp = b.support(g);
+                assert!(
+                    g_supp.iter().all(|a| f_supp.contains(a)),
+                    "simplify_under introduced an atom outside support(f): {g_supp:?} not in {f_supp:?}"
+                );
+                if care != Bool::FALSE {
+                    assert!(
+                        (b.dag_size(g), g_supp.len()) <= (b.dag_size(base), b.support(base).len()),
+                        "simplify_under inflated BDD beyond given()"
+                    );
+                    if (b.dag_size(g), g_supp.len()) < (b.dag_size(base), b.support(base).len()) {
+                        strict_wins += 1;
+                    }
+                }
+                for env in 0..1u32 << ATOMS {
+                    if holds(&b, care, env) {
+                        assert_eq!(
+                            holds(&b, g, env),
+                            holds(&b, f, env),
+                            "equivalence violated at env={env:#b} for f={f:?} care={care:?} g={g:?}"
+                        );
+                    }
+                }
+            }
+            assert!(
+                strict_wins > 50,
+                "expected simplify_under to strictly shrink many disjunctive BDDs, got {strict_wins}"
+            );
+        }
+    }
+
+    #[test]
+    fn simplify_under_eliminates_disjunctive_reachability_in_structured_cfg() {
+        // Two-arm join whose reachability is `reach = (a & b) | (!a & c)` (neither `a`, `b`,
+        // nor `c` individually forced at the join). A lane mask saved across the join holds
+        // `reach & x`; at the join `simplify_under` must collapse the guard to `x` alone
+        // (1 atom), whereas `given` leaves all 4 atoms.
+        let mut b = Bools::in_both_orders()[1].clone();
+        let [a, p, q, x] = [0, 1, 2, 3].map(|n| b.atom(Atom::Lane(Value(n)), n as usize));
+        let na = b.not(a);
+        let arm1 = b.and(a, p);
+        let arm2 = b.and(na, q);
+        let reach = b.or(arm1, arm2);
+        let guard = b.and(reach, x);
+        // `given` cannot eliminate any variable because none is individually forced by `reach`.
+        let g_given = b.given(guard, reach);
+        assert_eq!(b.support(g_given).len(), 4);
+        // `simplify_under` collapses the 4-atom disjunctive guard down to the 1-atom test `x`.
+        let simplified = b.simplify_under(guard, reach);
+        assert_eq!(simplified, x);
+        assert_eq!(b.support(simplified), vec![Atom::Lane(Value(3))]);
+        assert_eq!(b.dag_size(simplified), 1);
+    }
+
+    #[test]
+    fn simplify_under_handles_10_variable_randomized_bdds_with_exact_truth_table() {
+        const ATOMS: u32 = 10;
+        for mut b in Bools::in_both_orders() {
+            let vars: Vec<Bool> = (0..ATOMS)
+                .map(|a| b.atom(Atom::Lane(Value(a)), a as usize))
+                .collect();
+            let mut pool = vec![Bool::FALSE, Bool::TRUE];
+            for &v in &vars {
+                pool.push(v);
+                pool.push(b.not(v));
+            }
+            let mut state = 0x517C_C1B7_2722_0A95_u64;
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            for _ in 0..80 {
+                let x = pool[next() as usize % pool.len()];
+                let y = pool[next() as usize % pool.len()];
+                let r = match next() % 4 {
+                    0 => b.and(x, y),
+                    1 => b.or(x, y),
+                    2 => b.xor(x, y),
+                    _ => {
+                        let z = pool[next() as usize % pool.len()];
+                        b.ite(x, y, z)
+                    }
+                };
+                pool.push(r);
+            }
+            for _ in 0..250 {
+                let f = pool[next() as usize % pool.len()];
+                let care = pool[next() as usize % pool.len()];
+                let base = b.given(f, care);
+                let g = b.simplify_under(f, care);
+                let f_supp = b.support(f);
+                let g_supp = b.support(g);
+                assert!(g_supp.iter().all(|a| f_supp.contains(a)));
+                if care != Bool::FALSE {
+                    assert!(
+                        (b.dag_size(g), g_supp.len()) <= (b.dag_size(base), b.support(base).len())
+                    );
+                }
+                for env in 0..1u32 << ATOMS {
+                    if holds(&b, care, env) {
+                        assert_eq!(holds(&b, g, env), holds(&b, f, env));
+                    }
+                }
+            }
+        }
     }
 }
