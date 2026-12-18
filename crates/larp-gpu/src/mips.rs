@@ -336,8 +336,446 @@ pub struct TitleSlot {
 
 mod keptagain;
 mod keptorder;
+#[allow(dead_code)]
 mod read_buffers;
 pub use keptorder::order_signals;
+
+/// Tiered, `dirty_len`-zeroed mip read-buffer recycler (`Cycle 18 C18-3`).
+///
+/// Replaces the fixed 4 x 4 MiB VRAM-pressure-gated pool in `read_buffers.rs`
+/// for `mips::Memory`:
+/// - Five size tiers (`256 KiB`, `1 MiB`, `4 MiB`, `8 MiB`, `16 MiB`) cover
+///   both concurrent streaming bursts (>4 in-flight reads) and >4 MiB mip
+///   reads without falling back to per-read `VirtualAlloc`/`VirtualFree`.
+/// - Tracks exact `dirty_len = Memory::len` on recycle so both the background
+///   `larp-mips-zero` worker and inline burst reuse zero only `&mut buf[..dirty_len]`
+///   instead of unconditionally `memset`ing a full 4 MiB slab.
+/// - Reuses already-committed `dirty` slabs on burst misses (avoiding OS zero
+///   page faults and `VirtualFree` churn) while staying strictly bounded by
+///   host RAM / commit-headroom pressure (`48 MiB` calm, `8 MiB` tight, `0` critical)
+///   and decoupling discrete GPUs from VRAM budget pressure.
+mod read_slabs {
+    use std::collections::VecDeque;
+    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    pub(super) const BUCKET_CAPS: [usize; 5] = [
+        256 << 10,
+        1 << 20,
+        4 << 20,
+        8 << 20,
+        16 << 20,
+    ];
+    const BUCKET_MAX_SLOTS: [usize; 5] = [16, 12, 8, 4, 2];
+    const CALM_MAX_BYTES: usize = 48 << 20;
+    const TIGHT_MAX_BYTES: usize = 8 << 20;
+    const CALM_IDLE_MS: u64 = 15_000;
+    const TIGHT_IDLE_MS: u64 = 2_000;
+    const PRESSURE_POLL: Duration = Duration::from_secs(1);
+    const TIGHT_AVAIL_RAM: u64 = 2 << 30;
+    const CRITICAL_AVAIL_RAM: u64 = 1 << 30;
+    const TIGHT_COMMIT_HEADROOM: u64 = 2 << 30;
+    const CRITICAL_COMMIT_HEADROOM: u64 = 1 << 30;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct Policy {
+        pub(super) max_bytes: usize,
+        pub(super) idle_ms: u64,
+    }
+
+    impl Policy {
+        pub(super) const FIXED: Self = Self { max_bytes: CALM_MAX_BYTES, idle_ms: u64::MAX };
+        pub(super) const CALM: Self = Self { max_bytes: CALM_MAX_BYTES, idle_ms: CALM_IDLE_MS };
+        pub(super) const TIGHT: Self = Self { max_bytes: TIGHT_MAX_BYTES, idle_ms: TIGHT_IDLE_MS };
+        pub(super) const CRITICAL: Self = Self { max_bytes: 0, idle_ms: 0 };
+    }
+
+    #[inline]
+    pub(super) fn bucket_for_len(len: usize) -> Option<usize> {
+        BUCKET_CAPS.iter().position(|&cap| len <= cap)
+    }
+
+    #[inline]
+    pub(super) fn bucket_for_cap(cap: usize) -> Option<usize> {
+        BUCKET_CAPS.iter().position(|&c| c == cap)
+    }
+
+    fn parse_enabled(raw: Option<&str>) -> bool {
+        !matches!(
+            raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+    }
+
+    fn pressure_enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            parse_enabled(std::env::var("LARP_READ_BUFFER_PRESSURE").ok().as_deref())
+        })
+    }
+
+    pub(super) fn policy_for(
+        avail_ram: Option<u64>,
+        commit: Option<(u64, u64)>,
+        uma_vram: Option<(u64, u64, u64)>,
+    ) -> Policy {
+        let commit_headroom = commit.map(|(used, limit)| limit.saturating_sub(used));
+        if avail_ram.is_some_and(|a| a < CRITICAL_AVAIL_RAM)
+            || commit_headroom.is_some_and(|h| h < CRITICAL_COMMIT_HEADROOM)
+        {
+            return Policy::CRITICAL;
+        }
+        if let Some((used, target, reserve)) = uma_vram {
+            if used >= target {
+                return Policy::CRITICAL;
+            }
+            if used.saturating_add(reserve) >= target {
+                return Policy::TIGHT;
+            }
+        }
+        if avail_ram.is_some_and(|a| a < TIGHT_AVAIL_RAM)
+            || commit_headroom.is_some_and(|h| h < TIGHT_COMMIT_HEADROOM)
+        {
+            return Policy::TIGHT;
+        }
+        Policy::CALM
+    }
+
+    fn current_policy() -> Policy {
+        if !pressure_enabled() {
+            return Policy::FIXED;
+        }
+        let avail = crate::host::available_physical_ram();
+        let commit = crate::host::system_commit();
+        let uma_vram = if crate::host::uma_opt() {
+            crate::cardmem::cached_figures()
+                .filter(|f| f.budget != 0)
+                .map(|f| (f.used, f.target(), f.reserve()))
+        } else {
+            None
+        };
+        policy_for(avail, commit, uma_vram)
+    }
+
+    fn pool_ms() -> u64 {
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+    }
+
+    pub(super) struct DirtySlab {
+        pub(super) buf: Box<[u8]>,
+        pub(super) dirty_len: usize,
+        pub(super) returned_ms: u64,
+    }
+
+    pub(super) struct PoolState {
+        pub(super) ready: [VecDeque<(Box<[u8]>, u64)>; 5],
+        pub(super) dirty: [VecDeque<DirtySlab>; 5],
+        pub(super) idle_bytes: usize,
+        pub(super) max_bytes: usize,
+    }
+
+    impl PoolState {
+        pub(super) fn new() -> Self {
+            Self {
+                ready: std::array::from_fn(|_| VecDeque::new()),
+                dirty: std::array::from_fn(|_| VecDeque::new()),
+                idle_bytes: 0,
+                max_bytes: CALM_MAX_BYTES,
+            }
+        }
+
+        fn evict_one_oldest(&mut self, dropped: &mut Vec<Box<[u8]>>) -> bool {
+            // Prefer evicting oldest idle `ready` slab first (already clean, least recently used),
+            // then oldest `dirty` slab across all buckets.
+            let mut best_ready: Option<(usize, u64)> = None;
+            for (b, q) in self.ready.iter().enumerate() {
+                if let Some(&(_, ts)) = q.front()
+                    && best_ready.is_none_or(|(_, best_ts)| ts < best_ts)
+                {
+                    best_ready = Some((b, ts));
+                }
+            }
+            if let Some((b, _)) = best_ready
+                && let Some((buf, _)) = self.ready[b].pop_front()
+            {
+                self.idle_bytes = self.idle_bytes.saturating_sub(buf.len());
+                dropped.push(buf);
+                return true;
+            }
+            let mut best_dirty: Option<(usize, u64)> = None;
+            for (b, q) in self.dirty.iter().enumerate() {
+                if let Some(front) = q.front()
+                    && best_dirty.is_none_or(|(_, best_ts)| front.returned_ms < best_ts)
+                {
+                    best_dirty = Some((b, front.returned_ms));
+                }
+            }
+            if let Some((b, _)) = best_dirty
+                && let Some(slab) = self.dirty[b].pop_front()
+            {
+                self.idle_bytes = self.idle_bytes.saturating_sub(slab.buf.len());
+                dropped.push(slab.buf);
+                return true;
+            }
+            false
+        }
+
+        pub(super) fn relax(&mut self, now_ms: u64, policy: Policy, dropped: &mut Vec<Box<[u8]>>) {
+            self.max_bytes = policy.max_bytes;
+            if policy.idle_ms != u64::MAX {
+                for b in 0..BUCKET_CAPS.len() {
+                    while let Some(&(_, ts)) = self.ready[b].front() {
+                        if now_ms.saturating_sub(ts) < policy.idle_ms {
+                            break;
+                        }
+                        if let Some((buf, _)) = self.ready[b].pop_front() {
+                            self.idle_bytes = self.idle_bytes.saturating_sub(buf.len());
+                            dropped.push(buf);
+                        }
+                    }
+                    while let Some(front) = self.dirty[b].front() {
+                        if now_ms.saturating_sub(front.returned_ms) < policy.idle_ms {
+                            break;
+                        }
+                        if let Some(slab) = self.dirty[b].pop_front() {
+                            self.idle_bytes = self.idle_bytes.saturating_sub(slab.buf.len());
+                            dropped.push(slab.buf);
+                        }
+                    }
+                }
+            }
+            while self.idle_bytes > self.max_bytes {
+                if !self.evict_one_oldest(dropped) {
+                    break;
+                }
+            }
+        }
+
+        pub(super) fn push_dirty(
+            &mut self,
+            b: usize,
+            buf: Box<[u8]>,
+            dirty_len: usize,
+            now_ms: u64,
+            dropped: &mut Vec<Box<[u8]>>,
+        ) -> bool {
+            let cap = buf.len();
+            if self.max_bytes == 0 || cap > self.max_bytes {
+                dropped.push(buf);
+                return false;
+            }
+            if self.ready[b].len() + self.dirty[b].len() >= BUCKET_MAX_SLOTS[b] {
+                if let Some((old, _)) = self.ready[b].pop_front() {
+                    self.idle_bytes = self.idle_bytes.saturating_sub(old.len());
+                    dropped.push(old);
+                } else if let Some(old) = self.dirty[b].pop_front() {
+                    self.idle_bytes = self.idle_bytes.saturating_sub(old.buf.len());
+                    dropped.push(old.buf);
+                }
+            }
+            while self.idle_bytes.saturating_add(cap) > self.max_bytes {
+                if !self.evict_one_oldest(dropped) {
+                    dropped.push(buf);
+                    return false;
+                }
+            }
+            self.dirty[b].push_back(DirtySlab {
+                buf,
+                dirty_len: dirty_len.min(cap),
+                returned_ms: now_ms,
+            });
+            self.idle_bytes += cap;
+            true
+        }
+
+        pub(super) fn store_ready(
+            &mut self,
+            b: usize,
+            buf: Box<[u8]>,
+            now_ms: u64,
+            dropped: &mut Vec<Box<[u8]>>,
+        ) {
+            let cap = buf.len();
+            if self.max_bytes == 0 || cap > self.max_bytes {
+                dropped.push(buf);
+                return;
+            }
+            if self.ready[b].len() + self.dirty[b].len() >= BUCKET_MAX_SLOTS[b] {
+                if let Some((old, _)) = self.ready[b].pop_front() {
+                    self.idle_bytes = self.idle_bytes.saturating_sub(old.len());
+                    dropped.push(old);
+                } else {
+                    dropped.push(buf);
+                    return;
+                }
+            }
+            while self.idle_bytes.saturating_add(cap) > self.max_bytes {
+                if !self.evict_one_oldest(dropped) {
+                    dropped.push(buf);
+                    return;
+                }
+            }
+            self.ready[b].push_back((buf, now_ms));
+            self.idle_bytes += cap;
+        }
+
+        pub(super) fn pop_for_acquire(&mut self, b: usize) -> Option<(Box<[u8]>, usize)> {
+            // LIFO from `ready[b]` keeps the warmest L3/TLB pages hot.
+            if let Some((buf, _)) = self.ready[b].pop_back() {
+                self.idle_bytes = self.idle_bytes.saturating_sub(buf.len());
+                return Some((buf, 0));
+            }
+            // Burst fallback: pop an already-committed `dirty` slab from the same
+            // bucket and zero only its `dirty_len` prefix inline instead of
+            // VirtualAlloc + OS zero-fault + VirtualFree.
+            if let Some(slab) = self.dirty[b].pop_back() {
+                self.idle_bytes = self.idle_bytes.saturating_sub(slab.buf.len());
+                return Some((slab.buf, slab.dirty_len));
+            }
+            None
+        }
+
+        fn pop_dirty_for_zeroer(&mut self) -> Option<(usize, DirtySlab)> {
+            // Drain larger buckets first so high-value slabs become ready fastest.
+            for b in (0..BUCKET_CAPS.len()).rev() {
+                if let Some(slab) = self.dirty[b].pop_front() {
+                    self.idle_bytes = self.idle_bytes.saturating_sub(slab.buf.len());
+                    return Some((b, slab));
+                }
+            }
+            None
+        }
+    }
+
+    struct Pool {
+        state: Mutex<PoolState>,
+        wake_zeroer: Condvar,
+    }
+
+    fn pool() -> &'static Pool {
+        static POOL: OnceLock<Pool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let p = Pool {
+                state: Mutex::new(PoolState::new()),
+                wake_zeroer: Condvar::new(),
+            };
+            let _ = std::thread::Builder::new()
+                .name("larp-mips-zero".into())
+                .spawn(zeroer_loop);
+            p
+        })
+    }
+
+    fn zeroer_loop() {
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            };
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+        let p = pool();
+        let mut dropped = Vec::new();
+        loop {
+            dropped.clear();
+            let policy = current_policy();
+            let now = if policy.idle_ms != u64::MAX { pool_ms() } else { 0 };
+            let work = {
+                let mut st = p.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.relax(now, policy, &mut dropped);
+                if let Some(item) = st.pop_dirty_for_zeroer() {
+                    Some(item)
+                } else if !dropped.is_empty() {
+                    None
+                } else if pressure_enabled() && st.idle_bytes > 0 {
+                    drop(p.wake_zeroer.wait_timeout(st, PRESSURE_POLL));
+                    continue;
+                } else {
+                    drop(p.wake_zeroer.wait(st));
+                    continue;
+                }
+            };
+            // Free evicted slabs strictly outside the pool lock.
+            dropped.clear();
+            let Some((b, mut slab)) = work else {
+                continue;
+            };
+            if slab.dirty_len > 0 {
+                let n = slab.dirty_len.min(slab.buf.len());
+                slab.buf[..n].fill(0);
+            }
+            let policy = current_policy();
+            let now = if policy.idle_ms != u64::MAX { pool_ms() } else { 0 };
+            {
+                let mut st = p.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.relax(now, policy, &mut dropped);
+                st.store_ready(b, slab.buf, now, &mut dropped);
+            }
+            dropped.clear();
+        }
+    }
+
+    /// Acquires a zeroed buffer of at least `len` bytes. Returns `(ptr, logical_len, backing_cap)`.
+    /// Every byte in `[0..backing_cap]` is guaranteed zero on return.
+    pub(super) fn acquire(len: usize) -> (*mut u8, usize, usize) {
+        if let Some(b) = bucket_for_len(len) {
+            let cap = BUCKET_CAPS[b];
+            let p = pool();
+            let hit = {
+                let mut st = p.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.pop_for_acquire(b)
+            };
+            if let Some((mut buf, dirty_len)) = hit {
+                if dirty_len > 0 {
+                    let n = dirty_len.min(buf.len());
+                    buf[..n].fill(0);
+                }
+                let backing_cap = buf.len();
+                let ptr = Box::into_raw(buf).cast::<u8>();
+                return (ptr, len, backing_cap);
+            }
+            let policy = current_policy();
+            let alloc_len = if policy.max_bytes >= cap { cap } else { len };
+            let buf = vec![0u8; alloc_len].into_boxed_slice();
+            let ptr = Box::into_raw(buf).cast::<u8>();
+            return (ptr, len, alloc_len);
+        }
+        let buf = vec![0u8; len].into_boxed_slice();
+        let ptr = Box::into_raw(buf).cast::<u8>();
+        (ptr, len, len)
+    }
+
+    /// Releases a buffer returned by [`acquire`]. `dirty_len` is the logical length
+    /// exposed to callers (`[dirty_len..cap]` is guaranteed untouched and still zero).
+    ///
+    /// # Safety
+    /// `ptr` and `cap` must match a live allocation from [`acquire`] and be released once.
+    pub(super) unsafe fn release(ptr: *mut u8, dirty_len: usize, cap: usize) {
+        // SAFETY: reconstructs the exact `Box<[u8]>` leaked by `acquire`.
+        let buf = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, cap)) };
+        let Some(b) = bucket_for_cap(cap) else {
+            return;
+        };
+        let policy = current_policy();
+        if policy.max_bytes == 0 || cap > policy.max_bytes {
+            return;
+        }
+        let now = if policy.idle_ms != u64::MAX { pool_ms() } else { 0 };
+        let p = pool();
+        let mut dropped = Vec::new();
+        let queued = {
+            let mut st = p.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.relax(now, policy, &mut dropped);
+            st.push_dirty(b, buf, dirty_len, now, &mut dropped)
+        };
+        if queued {
+            p.wake_zeroer.notify_one();
+        }
+        // Evicted slabs drop here, outside `p.state`.
+        drop(dropped);
+    }
+}
 
 /// A mip texture's content but its first level: the hash of its mip file's
 /// path (the file record's +36) and the texinfo's index in that file.
@@ -461,10 +899,10 @@ unsafe impl Send for Memory {}
 unsafe impl Sync for Memory {}
 
 impl Memory {
-    /// `len` zeroed bytes, popped from the 4 × 4 MiB off-thread pre-zeroed pool
-    /// when `len <= 4 MiB` (`W8C-4` #2 `read_buffers`).
+    /// `len` zeroed bytes, popped from the tiered `dirty_len`-zeroed off-thread
+    /// recycler (`read_slabs`) when `len <= 16 MiB`.
     fn zeroed(len: usize) -> Arc<Memory> {
-        let (at, len, cap) = read_buffers::acquire(len);
+        let (at, len, cap) = read_slabs::acquire(len);
         Arc::new(Memory { at, len, cap })
     }
 
@@ -481,8 +919,8 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: buffer acquired from `read_buffers::acquire`, released only here.
-        unsafe { read_buffers::release(self.at, self.cap) };
+        // SAFETY: buffer acquired from `read_slabs::acquire`, released only here.
+        unsafe { read_slabs::release(self.at, self.len, self.cap) };
     }
 }
 
@@ -5542,5 +5980,80 @@ mod paced_tests {
         assert_eq!(super::prune_override_backups(), 1);
         assert!(backup_weak.upgrade().is_none());
         assert_eq!(super::prune_override_backups(), 0);
+    }
+
+    #[test]
+    fn read_slabs_tiered_dirty_len_reuse_and_pressure_eviction() {
+        use super::read_slabs::{BUCKET_CAPS, Policy, PoolState, bucket_for_cap, bucket_for_len, policy_for};
+
+        assert_eq!(bucket_for_len(64 << 10), Some(0));
+        assert_eq!(bucket_for_len(256 << 10), Some(0));
+        assert_eq!(bucket_for_len((256 << 10) + 1), Some(1));
+        assert_eq!(bucket_for_len(4 << 20), Some(2));
+        assert_eq!(bucket_for_len(5 << 20), Some(3));
+        assert_eq!(bucket_for_len(12 << 20), Some(4));
+        assert_eq!(bucket_for_len((16 << 20) + 1), None);
+        for (i, &cap) in BUCKET_CAPS.iter().enumerate() {
+            assert_eq!(bucket_for_cap(cap), Some(i));
+        }
+        assert_eq!(bucket_for_cap(12345), None);
+
+        const GB: u64 = 1 << 30;
+        const MB: u64 = 1 << 20;
+        assert_eq!(policy_for(Some(8 * GB), Some((10 * GB, 32 * GB)), None), Policy::CALM);
+        assert_eq!(policy_for(Some(1500 * MB), Some((10 * GB, 32 * GB)), None), Policy::TIGHT);
+        assert_eq!(policy_for(Some(512 * MB), Some((10 * GB, 32 * GB)), None), Policy::CRITICAL);
+        assert_eq!(policy_for(Some(8 * GB), Some((31 * GB + 512 * MB, 32 * GB)), None), Policy::CRITICAL);
+        assert_eq!(policy_for(Some(8 * GB), Some((10 * GB, 32 * GB)), Some((7500 * MB, 8000 * MB, 600 * MB))), Policy::TIGHT);
+        assert_eq!(policy_for(Some(8 * GB), Some((10 * GB, 32 * GB)), Some((8100 * MB, 8000 * MB, 600 * MB))), Policy::CRITICAL);
+
+        // Burst reuse of dirty slab returns exact dirty_len and skips VirtualFree.
+        let mut st = PoolState::new();
+        let mut dropped = Vec::new();
+        let mut buf = vec![0u8; BUCKET_CAPS[0]].into_boxed_slice();
+        buf[..1024].fill(0xAB);
+        assert!(st.push_dirty(0, buf, 1024, 100, &mut dropped));
+        assert_eq!(st.idle_bytes, BUCKET_CAPS[0]);
+        assert!(dropped.is_empty());
+        let (reused, dirty_len) = st.pop_for_acquire(0).expect("dirty burst reuse");
+        assert_eq!(dirty_len, 1024);
+        assert_eq!(st.idle_bytes, 0);
+        assert!(reused[1024..].iter().all(|&b| b == 0));
+
+        // Ready slabs are preferred LIFO, and pressure/idle relax evicts cleanly.
+        st.store_ready(0, vec![0u8; BUCKET_CAPS[0]].into_boxed_slice(), 100, &mut dropped);
+        st.store_ready(1, vec![0u8; BUCKET_CAPS[1]].into_boxed_slice(), 200, &mut dropped);
+        assert_eq!(st.idle_bytes, BUCKET_CAPS[0] + BUCKET_CAPS[1]);
+        st.relax(15_150, Policy::CALM, &mut dropped);
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(st.idle_bytes, BUCKET_CAPS[1]);
+        dropped.clear();
+        st.relax(15_150, Policy::CRITICAL, &mut dropped);
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(st.idle_bytes, 0);
+    }
+
+    #[test]
+    fn read_slabs_acquire_release_zeroes_only_dirty_prefix_and_preserves_zero_invariant() {
+        use super::read_slabs;
+        let len = 4096usize;
+        let (p1, l1, c1) = read_slabs::acquire(len);
+        assert_eq!(l1, len);
+        assert!(c1 >= len);
+        // SAFETY: `p1` owns `c1` bytes from `read_slabs::acquire`.
+        unsafe {
+            let s = std::slice::from_raw_parts_mut(p1, l1);
+            assert!(s.iter().all(|&b| b == 0));
+            s.fill(0x5A);
+            read_slabs::release(p1, l1, c1);
+        }
+        let (p2, l2, c2) = read_slabs::acquire(len * 2);
+        assert_eq!(l2, len * 2);
+        // SAFETY: `p2` owns `c2` bytes from `read_slabs::acquire`.
+        unsafe {
+            let s = std::slice::from_raw_parts(p2, l2);
+            assert!(s.iter().all(|&b| b == 0), "recycled buffer must be zeroed across full requested len");
+            read_slabs::release(p2, l2, c2);
+        }
     }
 }
