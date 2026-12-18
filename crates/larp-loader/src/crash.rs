@@ -2166,10 +2166,14 @@ mod w11_crash_tests {
             let mut info = EXCEPTION_POINTERS { ExceptionRecord: &mut record, ContextRecord: &mut context.0 };
             // SAFETY: valid pointers for the call.
             unsafe { handler(&mut info) };
-            record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
-            record.NumberParameters = 2;
-            record.ExceptionInformation[0] = 0;
-            record.ExceptionInformation[1] = 0x10;
+            // SAFETY: `info.ExceptionRecord` points to our local `record`; not aliased while mutated.
+            unsafe {
+                let rec = &mut *info.ExceptionRecord;
+                rec.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+                rec.NumberParameters = 2;
+                rec.ExceptionInformation[0] = 0;
+                rec.ExceptionInformation[1] = 0x10;
+            }
             // SAFETY: valid pointers for the call.
             if unsafe { handler(&mut info) } != EXCEPTION_CONTINUE_SEARCH {
                 end_process(98);
