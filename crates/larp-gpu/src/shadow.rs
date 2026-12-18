@@ -2864,16 +2864,19 @@ impl Shadow {
         }
     }
 
-    /// Prefetches `Shadow`'s dedicated `held_lists` cache line (CL2) ahead of
-    /// `note_held` / `note_unheld`.
+    /// Prefetches `Shadow`'s dedicated `held_lists` cache line (CL2) with write
+    /// intent (`prefetchw`) ahead of `note_held` / `note_unheld` (`LOCK XADD`),
+    /// avoiding a Shared -> Modified RFO upgrade stall on cross-core lines.
     #[inline(always)]
     pub(crate) fn prefetch_held(&self) {
         #[cfg(target_arch = "x86_64")]
-        // SAFETY: `self.held_lists` is inside a live `Shadow` and `prefetcht0` is a non-faulting hint.
+        // SAFETY: `self.held_lists` is inside a live `Shadow`; `prefetchw` is a
+        // non-faulting architectural cache-hint (NOP on CPUs without 3DNowPrefetch).
         unsafe {
-            std::arch::x86_64::_mm_prefetch(
-                std::ptr::from_ref(&self.held_lists).cast::<i8>(),
-                std::arch::x86_64::_MM_HINT_T0,
+            std::arch::asm!(
+                "prefetchw [{0}]",
+                in(reg) std::ptr::from_ref(&self.held_lists),
+                options(nostack, preserves_flags, readonly),
             );
         }
     }
@@ -2940,6 +2943,15 @@ impl Shadow {
         if !self.direct.is_null() {
             self.held_lists.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    /// Fast variant of [`Self::note_held`] when the caller already checked
+    /// [`Self::has_direct`]. Preserves `SeqCst` for Dekker ordering against
+    /// `can_direct_bufobj_write`.
+    #[inline(always)]
+    pub(crate) fn note_held_direct(&self) {
+        debug_assert!(!self.direct.is_null());
+        self.held_lists.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Releases a `HostList`'s recorded hold on this `direct` shadow after GPU
