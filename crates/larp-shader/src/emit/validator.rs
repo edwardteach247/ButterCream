@@ -8,7 +8,7 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{FreeLibrary, GetProcAddress, LoadLibraryW};
 
 type Hresult = i32;
 
@@ -147,12 +147,15 @@ impl Validator {
             if module.is_null() {
                 return Err(format!("cannot load {}", String::from_utf16_lossy(&name)));
             }
-            let create = GetProcAddress(module, c"DxcCreateInstance".as_ptr().cast())
-                .ok_or("dxil.dll lacks DxcCreateInstance")?;
+            let Some(create) = GetProcAddress(module, c"DxcCreateInstance".as_ptr().cast()) else {
+                FreeLibrary(module);
+                return Err("dxil.dll lacks DxcCreateInstance".into());
+            };
             let create: CreateInstance = std::mem::transmute(create);
             let mut object = std::ptr::null_mut();
             let hr = create(&CLSID_DXC_VALIDATOR, &IID_IDXC_VALIDATOR, &mut object);
             if hr < 0 || object.is_null() {
+                FreeLibrary(module);
                 return Err(format!("DxcCreateInstance(validator) failed: {hr:#x}"));
             }
             Ok(Validator {

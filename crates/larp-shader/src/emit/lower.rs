@@ -23447,7 +23447,7 @@ impl<'a> Lower<'a> {
             } else if typed {
                 // shortcut: typed stores are taken to write all four channels
                 // of a float format.
-                if count != 4 || *offen || *offset != 0 {
+                if count != 4 || *offen || matches!(off, V::Inst(_)) || *offset != 0 {
                     return Err("a typed buffer store of some channels or at an offset");
                 }
                 if let Some(place) = half {
@@ -25051,11 +25051,16 @@ fn is_type_neutral_passthrough(u: &Inst, regs: &[Reg]) -> bool {
                 | "s_not_b32"
         ),
         Fields::Ds { addr, data, .. } => {
-            matches!(name, "ds_swizzle_b32" | "ds_bpermute_b32")
-                && regs.iter().all(|&r| {
-                    data.iter().any(|&d| operand_has_reg(d, r))
-                        && !addr.is_some_and(|a| operand_has_reg(a, r))
-                })
+            if name == "ds_swizzle_b32" {
+                // `ds_swizzle_b32` carries its source value in `addr` with no `data` operand.
+                regs.iter().all(|&r| addr.is_some_and(|a| operand_has_reg(a, r)))
+            } else {
+                name == "ds_bpermute_b32"
+                    && regs.iter().all(|&r| {
+                        data.iter().any(|&d| operand_has_reg(d, r))
+                            && !addr.is_some_and(|a| operand_has_reg(a, r))
+                    })
+            }
         }
         _ => false,
     }
@@ -25154,10 +25159,14 @@ fn is_int_only_consumer(u: &Inst, regs: &[Reg]) -> bool {
                 && !data.is_some_and(|d| operand_has_reg(d, r))
                 && !operand_has_reg(*rsrc, r)
         }),
-        Fields::Ds { addr, data, .. } => regs.iter().all(|&r| {
-            addr.is_some_and(|a| operand_has_reg(a, r))
-                && !data.iter().any(|&d| operand_has_reg(d, r))
-        }),
+        Fields::Ds { addr, data, .. } => {
+            // `ds_swizzle_b32`'s `addr` field holds its source value, not an integer address.
+            name != "ds_swizzle_b32"
+                && regs.iter().all(|&r| {
+                    addr.is_some_and(|a| operand_has_reg(a, r))
+                        && !data.iter().any(|&d| operand_has_reg(d, r))
+                })
+        }
         Fields::Smem {
             soffset,
             base,
