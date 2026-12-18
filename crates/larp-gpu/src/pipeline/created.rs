@@ -426,6 +426,10 @@ fn save_to(
             noted.fresh_used.extend(new_used);
         }
     };
+    if let Err(error) = std::fs::create_dir_all(dir) {
+        put_back(fresh_shaders, fresh, fresh_quads, fresh_used);
+        return Some(Err(error));
+    }
     let disk = match disk {
         Some(disk) => disk,
         slot => match Disk::read(dir) {

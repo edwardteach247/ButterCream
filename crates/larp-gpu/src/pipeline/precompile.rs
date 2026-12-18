@@ -225,12 +225,7 @@ impl Plan {
 /// Computes the exact native Windows scope folder under `pipelines` matching
 /// `pipeline::blobs`'s scope naming (`blobs-windows-v1-<adapter>-<driver>-<mode>-sdk<sdk>`).
 pub(crate) fn scope_dir(pipelines: &Path, identity: WindowsIdentity) -> PathBuf {
-    let adapter = blake3::Hash::from_bytes(identity.adapter);
-    let mode = if identity.pix { "pix" } else { "plain" };
-    pipelines.join(format!(
-        "blobs-windows-v1-{adapter}-{:016x}-{mode}-sdk{}",
-        identity.driver, identity.sdk
-    ))
+    super::blobs::native_scope_dir(pipelines, identity, super::blobs::renderdoc_loaded())
 }
 
 /// The blob scope folder under `pipelines` of the first high-performance
@@ -803,6 +798,10 @@ pub fn work(
     let made_count = AtomicUsize::new(0);
     let blob_count = AtomicUsize::new(0);
     let records = std::sync::Mutex::new(Vec::<([u8; 32], Marker)>::new());
+    // Serializes `@pc start`/`@pc done` emissions and device-removed exit so
+    // no peer thread can emit `Event::Done(ord, false)` once the device is lost
+    // and hide the culprit ordinal from parent `ShardRun` bisection (W11A-24f).
+    let event_lock = std::sync::Mutex::new(());
 
     std::thread::scope(|s| {
         for _ in 0..worker.threads.clamp(1, jobs.len().max(1)) {
@@ -814,7 +813,10 @@ pub fn work(
                     else {
                         break;
                     };
-                    report(Event::Start(ordinal));
+                    {
+                        let _guard = event_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        report(Event::Start(ordinal));
+                    }
                     let ok = job.as_ref().is_some_and(|job| {
                         let quad = quads.contains(&job.key);
                         let (made, blobs) = job
@@ -838,7 +840,24 @@ pub fn work(
                     if ok {
                         made_count.fetch_add(1, Ordering::Relaxed);
                     }
-                    report(Event::Done(ordinal, ok));
+                    {
+                        let _guard = event_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        // SAFETY: read-only device-removed query on the live precompile device.
+                        if !ok
+                            && let Err(reason) = unsafe { host.device.GetDeviceRemovedReason() }
+                            && should_exit_on_device_removed(ok, true)
+                        {
+                            // Keep `_guard` held across `exit(4)` so the parent sees every
+                            // active ordinal still in flight and isolates the offending one
+                            // (`52-larp-on-arc dc77170a`, W11A-24f).
+                            eprintln!(
+                                "precompile [{}]: DEVICE REMOVED during ordinal {ordinal}: {reason}; exiting so parent isolates culprit",
+                                worker.shard
+                            );
+                            std::process::exit(DEVICE_REMOVED_EXIT_CODE);
+                        }
+                        report(Event::Done(ordinal, ok));
+                    }
                 }
             });
         }
@@ -870,6 +889,13 @@ pub fn work(
         markers,
         failed_writes,
     })
+}
+
+const DEVICE_REMOVED_EXIT_CODE: i32 = 4;
+
+#[inline]
+fn should_exit_on_device_removed(ok: bool, device_removed: bool) -> bool {
+    !ok && device_removed
 }
 
 fn make_recording_blobs(
@@ -1139,5 +1165,14 @@ mod tests {
         assert!(merge_roots(&private, &main).is_err());
         assert_eq!(std::fs::read(main.join(ROOTS_FILE)).unwrap(), list(&[b"a"]));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn device_removed_abort_triggers_only_on_failed_recipe() {
+        assert_ne!(DEVICE_REMOVED_EXIT_CODE, 0);
+        assert!(should_exit_on_device_removed(false, true));
+        assert!(!should_exit_on_device_removed(false, false));
+        assert!(!should_exit_on_device_removed(true, true));
+        assert!(!should_exit_on_device_removed(true, false));
     }
 }

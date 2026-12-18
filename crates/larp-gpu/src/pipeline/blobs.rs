@@ -67,6 +67,11 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 /// Keeps compiled pipelines and the lists of the title's creations in
 /// `dir` from now on.
 pub fn use_pipeline_cache(dir: PathBuf) {
+    // The launcher can point elsewhere and process-local PSOs never create a
+    // blob shard; ensure the root directory exists for `created::save` (W11E-6f).
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        tracing::warn!(%error, path = %dir.display(), "pipeline cache directory unavailable");
+    }
     let _ = DIR.set(dir);
 }
 
@@ -98,6 +103,58 @@ pub(crate) fn set_windows_identity(identity: Option<WindowsIdentity>) {
 enum Scope<'a> {
     NativeWindows(Option<WindowsIdentity>),
     Wine { pix: bool, vkd3d: Option<&'a str> },
+}
+
+/// Whether `renderdoc.dll` is injected into this process (checked once via
+/// `GetModuleHandleW` without incrementing its refcount). RenderDoc wraps
+/// `ID3D12Device1::CreatePipelineLibrary` and rejects native `-plain` shards,
+/// so it must stay isolated in its own `-rdoc` scope.
+pub(super) fn renderdoc_loaded() -> bool {
+    static LOADED: OnceLock<bool> = OnceLock::new();
+    *LOADED.get_or_init(|| {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::core::w;
+        // SAFETY: read-only lookup for an already-loaded module; refcount unchanged.
+        unsafe { GetModuleHandleW(w!("renderdoc.dll")) }.is_ok()
+    })
+}
+
+/// Mode suffix embedded in native Windows pipeline-blob scope directories
+/// (`blobs-windows-v1-<adapter>-<driver>-<mode>-sdk<sdk>`).
+pub(super) fn native_scope_mode(pix: bool, renderdoc: bool) -> &'static str {
+    match (pix, renderdoc) {
+        (true, true) => "pix-rdoc",
+        (true, false) => "pix",
+        (false, true) => "rdoc",
+        (false, false) => "plain",
+    }
+}
+
+/// Native Windows pipeline-blob scope directory for `identity` and `renderdoc`.
+pub(super) fn native_scope_dir(root: &Path, identity: WindowsIdentity, renderdoc: bool) -> PathBuf {
+    let adapter = blake3::Hash::from_bytes(identity.adapter);
+    let mode = native_scope_mode(identity.pix, renderdoc);
+    root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}-sdk{}", identity.driver, identity.sdk))
+}
+
+fn scope_entries_dir(root: &Path, scope: &Scope<'_>, renderdoc: bool) -> Option<PathBuf> {
+    match scope {
+        Scope::NativeWindows(Some(identity)) => Some(native_scope_dir(root, *identity, renderdoc)),
+        Scope::NativeWindows(None) => None,
+        Scope::Wine { pix: true, .. } if renderdoc => Some(root.join("blobs-pix-rdoc")),
+        Scope::Wine { pix: false, .. } if renderdoc => Some(root.join("blobs-rdoc")),
+        Scope::Wine { pix: true, .. } => Some(root.join("blobs-pix")),
+        Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
+        Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
+    }
+}
+
+/// Whether `LibShardVault::open` may unlink a shard whose index is invalid or
+/// whose `CreatePipelineLibrary` call returned `Err(_)`. Under RenderDoc, the
+/// wrapped device rejects native shards, so we never delete shard files on disk.
+#[inline]
+fn should_prune_failed_lib_shard(renderdoc: bool) -> bool {
+    !renderdoc
 }
 
 type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
@@ -467,12 +524,18 @@ impl LibShardVault {
         let mut total_keys = 0usize;
         let mut total_bytes = 0usize;
         let mut stale_removed = 0u32;
+        let mut skipped_unloaded = 0u32;
+        let prune_on_err = should_prune_failed_lib_shard(renderdoc_loaded());
 
         for (_id, lib_path, idx_path) in shard_files {
             let Some(keys) = Self::read_idx(&idx_path) else {
-                let _ = std::fs::remove_file(&lib_path);
-                let _ = std::fs::remove_file(&idx_path);
-                stale_removed += 1;
+                if prune_on_err {
+                    let _ = std::fs::remove_file(&lib_path);
+                    let _ = std::fs::remove_file(&idx_path);
+                    stale_removed += 1;
+                } else {
+                    skipped_unloaded += 1;
+                }
                 continue;
             };
             let Ok(meta) = std::fs::metadata(&lib_path) else { continue };
@@ -500,11 +563,23 @@ impl LibShardVault {
                 }
                 Err(_) => {
                     drop(mapping);
-                    let _ = std::fs::remove_file(&lib_path);
-                    let _ = std::fs::remove_file(&idx_path);
-                    stale_removed += 1;
+                    if prune_on_err {
+                        let _ = std::fs::remove_file(&lib_path);
+                        let _ = std::fs::remove_file(&idx_path);
+                        stale_removed += 1;
+                    } else {
+                        skipped_unloaded += 1;
+                    }
                 }
             }
+        }
+
+        if skipped_unloaded > 0 {
+            tracing::warn!(
+                skipped_unloaded,
+                dir = %dir.display(),
+                "pipeline library: skipped incompatible shards without deleting (renderdoc.dll loaded)"
+            );
         }
 
         if !sealed.is_empty() || stale_removed > 0 {
@@ -1285,17 +1360,11 @@ impl Store {
     }
 
     fn new_with_pack(root: &Path, scope: Scope<'_>, use_pack: bool) -> Self {
-        let entries = match scope {
-            Scope::NativeWindows(Some(identity)) => {
-                let adapter = blake3::Hash::from_bytes(identity.adapter);
-                let mode = if identity.pix { "pix" } else { "plain" };
-                Some(root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}-sdk{}", identity.driver, identity.sdk)))
-            }
-            Scope::NativeWindows(None) => None,
-            Scope::Wine { pix: true, .. } => Some(root.join("blobs-pix")),
-            Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
-            Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
-        };
+        Self::new_with_options(root, scope, use_pack, renderdoc_loaded())
+    }
+
+    fn new_with_options(root: &Path, scope: Scope<'_>, use_pack: bool, renderdoc: bool) -> Self {
+        let entries = scope_entries_dir(root, &scope, renderdoc);
         let pack = if use_pack {
             entries.as_deref().map(PackVault::open)
         } else {
@@ -1312,7 +1381,7 @@ impl Store {
     }
 
     fn lib_vault(&self) -> Option<&Arc<LibShardVault>> {
-        if !pipeline_library_enabled() {
+        if !pipeline_library_enabled() || renderdoc_loaded() {
             return None;
         }
         let entries = self.entries.as_deref()?;
@@ -1479,8 +1548,9 @@ fn store() -> Option<&'static Store> {
                 Scope::Wine { pix, vkd3d }
             }
         };
-        let adopt = matches!(scope, Scope::NativeWindows(Some(WindowsIdentity { pix: false, .. })));
-        let store = Store::new(dir, scope);
+        let renderdoc = renderdoc_loaded();
+        let adopt = !renderdoc && matches!(scope, Scope::NativeWindows(Some(WindowsIdentity { pix: false, .. })));
+        let store = Store::new_with_options(dir, scope, blobs_pack_enabled(), renderdoc);
         if let Some(entries) = &store.entries {
             let adopted = adopt && adopt_legacy(dir, entries);
             tracing::debug!(folder = %entries.display(), adopted_legacy_blobs = adopted, "pipeline blobs: scoped entries");
@@ -3995,5 +4065,61 @@ mod w9_blobs_tests {
         assert!(matches!(probe.status, WarmDriverBlobsStatus::Off | WarmDriverBlobsStatus::Unavailable));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod w11_blobs_tests {
+    use super::*;
+
+    #[test]
+    fn renderdoc_scope_mode_and_shard_pruning_isolate_plain_cache() {
+        assert_eq!(native_scope_mode(false, false), "plain");
+        assert_eq!(native_scope_mode(true, false), "pix");
+        assert_eq!(native_scope_mode(false, true), "rdoc");
+        assert_eq!(native_scope_mode(true, true), "pix-rdoc");
+
+        let root = Path::new("cache-root");
+        let id_plain = WindowsIdentity { adapter: [0x11; 32], driver: 0x1234, pix: false, sdk: 620 };
+        let id_pix = WindowsIdentity { pix: true, ..id_plain };
+        let plain_dir = scope_entries_dir(root, &Scope::NativeWindows(Some(id_plain)), false).unwrap();
+        let rdoc_dir = scope_entries_dir(root, &Scope::NativeWindows(Some(id_plain)), true).unwrap();
+        let pix_dir = scope_entries_dir(root, &Scope::NativeWindows(Some(id_pix)), false).unwrap();
+        let pix_rdoc_dir = scope_entries_dir(root, &Scope::NativeWindows(Some(id_pix)), true).unwrap();
+        assert!(plain_dir.to_string_lossy().ends_with("-plain-sdk620"));
+        assert!(rdoc_dir.to_string_lossy().ends_with("-rdoc-sdk620"));
+        assert!(pix_dir.to_string_lossy().ends_with("-pix-sdk620"));
+        assert!(pix_rdoc_dir.to_string_lossy().ends_with("-pix-rdoc-sdk620"));
+        assert_ne!(plain_dir, rdoc_dir);
+        assert_ne!(pix_dir, pix_rdoc_dir);
+        assert_eq!(scope_entries_dir(root, &Scope::NativeWindows(None), true), None);
+
+        assert_eq!(
+            scope_entries_dir(root, &Scope::Wine { pix: false, vkd3d: None }, false),
+            Some(root.join("blobs"))
+        );
+        assert_eq!(
+            scope_entries_dir(root, &Scope::Wine { pix: false, vkd3d: Some("abc") }, false),
+            Some(root.join("blobs-abc"))
+        );
+        assert_eq!(
+            scope_entries_dir(root, &Scope::Wine { pix: false, vkd3d: Some("abc") }, true),
+            Some(root.join("blobs-rdoc"))
+        );
+        assert_eq!(
+            scope_entries_dir(root, &Scope::Wine { pix: true, vkd3d: None }, false),
+            Some(root.join("blobs-pix"))
+        );
+        assert_eq!(
+            scope_entries_dir(root, &Scope::Wine { pix: true, vkd3d: Some("abc") }, true),
+            Some(root.join("blobs-pix-rdoc"))
+        );
+
+        assert!(should_prune_failed_lib_shard(false));
+        assert!(!should_prune_failed_lib_shard(true));
+
+        let store_plain = Store::new_with_options(root, Scope::NativeWindows(Some(id_plain)), false, false);
+        let store_rdoc = Store::new_with_options(root, Scope::NativeWindows(Some(id_plain)), false, true);
+        assert_ne!(store_plain.entries, store_rdoc.entries);
     }
 }
