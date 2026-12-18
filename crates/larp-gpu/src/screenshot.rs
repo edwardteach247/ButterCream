@@ -488,11 +488,11 @@ fn copy_bgr24_to_clipboard(bgr24: &[u8], [width, height]: [u32; 2]) -> bool {
 }
 
 fn wait(fence: &ID3D12Fence) -> Result<(), String> {
+    if crate::host::fence_completed_value(fence) >= 1 {
+        return Ok(());
+    }
     // SAFETY: live fence and owned Win32 event closed before returning.
     unsafe {
-        if fence.GetCompletedValue() >= 1 {
-            return Ok(());
-        }
         let event = CreateEventW(None, false, false, None).map_err(|e| format!("no event ({e})"))?;
         let waited = fence
             .SetEventOnCompletion(1, event)

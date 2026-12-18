@@ -1006,8 +1006,7 @@ pub(crate) struct InputCompletion {
 
 impl InputCompletion {
     pub(crate) fn finished(&self) -> bool {
-        // SAFETY: a live fence retained from Streamline.
-        unsafe { self.fence.GetCompletedValue() >= self.value }
+        crate::host::fence_completed_value(&self.fence) >= self.value
     }
 }
 

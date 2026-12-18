@@ -5262,8 +5262,9 @@ impl Plan {
 }
 
 /// The [`Plan`] of title level `level` of `hosted` (of `shape`).
+/// Reuses the 32-entry TLS offset-0 `GetCopyableFootprints` cache and patches
+/// each slice's `Offset` (`04-jaxe 519df9f`, `MrEikka`, GPL-3.0-or-later).
 fn plan(shape: &Shape, hosted: &Hosted, level: u32) -> Option<Plan> {
-    let host = crate::host::host()?;
     let d = hosted.desc();
     let three_d = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
     let slices = if three_d { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
@@ -5272,17 +5273,12 @@ fn plan(shape: &Shape, hosted: &Hosted, level: u32) -> Option<Plan> {
     let (mut total, mut rows, mut row_bytes) = (0u64, 0u32, 0u64);
     for slice in 0..slices {
         let sub = subresource(shape, hosted, level, slice)?;
-        let mut f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-        let mut bytes = 0u64;
+        let (mut f, r, rb, bytes) = footprint(d, sub)?;
         total = total.next_multiple_of(PLACEMENT);
-        // SAFETY: outputs for one subresource.
-        unsafe {
-            host.device.GetCopyableFootprints(d, sub, 1, total, Some(&mut f), Some(&mut rows), Some(&mut row_bytes), Some(&mut bytes));
-        }
-        if bytes == u64::MAX || bytes == 0 {
-            return None;
-        }
-        total += bytes;
+        f.Offset = total;
+        rows = r;
+        row_bytes = rb;
+        total = total.checked_add(bytes)?;
         parts.push((sub, f));
     }
     let host_level = level.checked_sub(base)?;

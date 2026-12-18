@@ -211,6 +211,7 @@ impl IndirectionTable {
         self.phys_cap
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn live_phys(&self) -> u32 {
         self.live_phys.load(Ordering::Relaxed)
@@ -727,6 +728,7 @@ pub(crate) fn slot_table_ring_current_quad() -> u64 {
 /// command list resets without wrap-around overwrite while this frame is in flight.
 /// Returns `true` iff `quad_abs` is still safe (`cur_quad - quad_abs <= 1` AFTER
 /// publishing the bumped retire frame).
+#[cfg(not(feature = "diagnostics"))]
 #[inline]
 pub(crate) fn slot_table_ring_touch_quad(quad_abs: u64) -> bool {
     let Some(r) = SLOT_TABLE_RING.get().and_then(Option::as_ref) else {
