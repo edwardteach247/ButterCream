@@ -1725,7 +1725,10 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, overwrite: b
     }
     wait_for_room(len as u64);
     let ring_cut = if (len as u64) <= OWN_UPLOAD {
-        UPLOAD_RING.lock().unwrap_or_else(|e| e.into_inner()).try_cut_raii(len as u64, 16)
+        // Align `>= 64 B` WC upload-ring cuts to 64 B so `larp_read_in_place_avx2_wide_start`
+        // takes its straight-line aligned WC store burst path without head alignment splits.
+        let align = if len >= 64 { 64 } else { 16 };
+        UPLOAD_RING.lock().unwrap_or_else(|e| e.into_inner()).try_cut_raii(len as u64, align)
     } else {
         None
     };
