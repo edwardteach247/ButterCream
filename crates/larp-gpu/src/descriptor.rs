@@ -871,6 +871,9 @@ impl Drop for Heap {
         // Defer dropping the host descriptor heap until in-flight GPU work
         // that may still have it bound finishes (`56-mothercore da828bd`, GPL-3.0-or-later).
         if let Some(Some(host)) = self.host.take() {
+            if host::PAGING_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                host.forget_paging_slots();
+            }
             crate::host::retire(host);
         }
     }

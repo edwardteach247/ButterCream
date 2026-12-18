@@ -11,16 +11,18 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, E_NOINTERFACE, E_NOTIMPL, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, E_NOINTERFACE, E_NOTIMPL, ERROR_TIMEOUT, HANDLE, WAIT_FAILED};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FENCE_FLAG_NONE, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT,
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_FLAGS, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT,
-    D3D12_RESIDENCY_FLAG_NONE, D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH,
-    D3D12_RESIDENCY_PRIORITY_LOW, D3D12_RESIDENCY_PRIORITY_MINIMUM, ID3D12CommandQueue,
-    ID3D12Device, ID3D12Device1, ID3D12Device3, ID3D12Fence, ID3D12Heap, ID3D12Pageable,
-    ID3D12Resource,
+    D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET, D3D12_RESIDENCY_FLAG_NONE, D3D12_RESIDENCY_PRIORITY,
+    D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW, D3D12_RESIDENCY_PRIORITY_MINIMUM,
+    ID3D12CommandQueue, ID3D12Device, ID3D12Device1, ID3D12Device3, ID3D12DeviceChild, ID3D12Fence,
+    ID3D12Heap, ID3D12Pageable, ID3D12Resource,
 };
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
 
@@ -193,6 +195,7 @@ pub(crate) fn create_resident_heap(
 // Default ON; `LARP_ASYNC_RESIDENT=0` (or off/false/no) disables.
 
 struct PagingFence {
+    device: usize,
     fence: ID3D12Fence,
     value: u64,
 }
@@ -283,6 +286,7 @@ impl QueueGateCache {
 /// Retains the COM resource until its paging fence signals so concurrent
 /// title-side destruction cannot race with an in-flight `EnqueueMakeResident`.
 struct PendingTexture {
+    device: usize,
     resource: ID3D12Resource,
     fence: ID3D12Fence,
     value: u64,
@@ -315,6 +319,47 @@ static WAITED_QUEUES: QueueGateCache = QueueGateCache::new();
 static PRUNE_SKIP: AtomicU64 = AtomicU64::new(0);
 /// `[enqueued, refused, cpu_waits, queue_waits]`.
 static ASYNC_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Set after a bounded paging fence wait times out; pauses new async paging
+/// enqueues until `AsyncPaging::pending` drains (`57-larp-more-better af6892c`).
+static PAGING_BACKOFF: AtomicBool = AtomicBool::new(false);
+const SETTLE_WAIT: Duration = Duration::from_millis(50);
+const GATE_WAIT: Duration = Duration::from_secs(2);
+const PAGING_FALLBACK_POLL: Duration = Duration::from_millis(1);
+
+thread_local! {
+    static PAGING_EVENT: Option<HANDLE> =
+        // SAFETY: unnamed auto-reset event intentionally left open so a late
+        // fence signal after timeout can never hit a closed/reused handle.
+        unsafe { CreateEventW(None, false, false, None) }.ok();
+}
+
+#[inline]
+fn may_page_async(room: Option<u64>, backing_off: bool) -> bool {
+    !backing_off && room != Some(0)
+}
+
+#[inline]
+fn admits_async_paging() -> bool {
+    may_page_async(crate::cardmem::room().1, PAGING_BACKOFF.load(Ordering::Acquire))
+}
+
+/// Derives a consistent device identity key from any D3D12 device child via
+/// `ID3D12DeviceChild::GetDevice`.
+fn device_key_of(child: &ID3D12DeviceChild) -> Option<usize> {
+    let mut dev: Option<ID3D12Device> = None;
+    // SAFETY: live D3D12 device child; out pointer receives an owning AddRef.
+    unsafe { child.GetDevice(&mut dev) }
+        .ok()
+        .and(dev)
+        .map(|d| d.as_raw() as usize)
+}
+
+/// Returns `true` only when the queue's owning device matches the pending
+/// residency entry's device; mismatch or missing key fails closed to CPU wait.
+#[inline]
+fn gate_uses_queue_wait(queue_dev_key: Option<usize>, pending_device: usize) -> bool {
+    queue_dev_key == Some(pending_device)
+}
 
 fn async_paging() -> std::sync::MutexGuard<'static, AsyncPaging> {
     ASYNC_PAGING.lock().unwrap_or_else(|e| e.into_inner())
@@ -385,7 +430,8 @@ pub(crate) fn async_texture_heap_flag(device: &ID3D12Device) -> D3D12_HEAP_FLAGS
         crate::host::on_wine(),
         crate::draw::is_null_exec(),
         ENQUEUE_SUPPORTED.load(Ordering::Relaxed),
-    ) {
+    ) && admits_async_paging()
+    {
         D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT
     } else {
         D3D12_HEAP_FLAG_NONE
@@ -396,7 +442,8 @@ pub(crate) fn async_texture_heap_flag(device: &ID3D12Device) -> D3D12_HEAP_FLAGS
 /// paging queue. Returns `false` if rejected so the caller drops it and falls
 /// back to a synchronous resident `CreateCommittedResource3`.
 pub(crate) fn enqueue_texture(device: &ID3D12Device, resource: &ID3D12Resource) -> bool {
-    if !ENQUEUE_SUPPORTED.load(Ordering::Relaxed) {
+    if !ENQUEUE_SUPPORTED.load(Ordering::Relaxed) || !admits_async_paging() {
+        ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
         return false;
     }
     let Ok(pageable) = resource.cast::<ID3D12Pageable>() else {
@@ -405,20 +452,24 @@ pub(crate) fn enqueue_texture(device: &ID3D12Device, resource: &ID3D12Resource) 
     let Some(AsyncDevice(Some(paging_device))) = ASYNC_DEVICE.get() else {
         return false;
     };
+    let device_key = device_key_of(resource).unwrap_or_else(|| device.as_raw() as usize);
     let mut retired = Vec::new();
     let free = {
         let mut p = async_paging();
         if p.free.is_empty() && !p.pending.is_empty() {
             prune_async(&mut p, &mut retired);
         }
-        p.free.pop()
+        p.free
+            .iter()
+            .rposition(|f| f.device == device_key)
+            .map(|i| p.free.swap_remove(i))
     };
     drop(retired);
     let mut f = match free {
         Some(f) => f,
         // SAFETY: plain fence creation on live device.
         None => match unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) } {
-            Ok(fence) => PagingFence { fence, value: 0 },
+            Ok(fence) => PagingFence { device: device_key, fence, value: 0 },
             Err(_) => {
                 ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
                 return false;
@@ -432,7 +483,12 @@ pub(crate) fn enqueue_texture(device: &ID3D12Device, resource: &ID3D12Resource) 
     // SAFETY: live device3, pageable, and dedicated fence not shared with any
     // other in-flight enqueue; caller has not published `resource` yet.
     let asked = unsafe {
-        paging_device.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_NONE, &[Some(pageable)], &f.fence, value)
+        paging_device.EnqueueMakeResident(
+            D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET,
+            &[Some(pageable)],
+            &f.fence,
+            value,
+        )
     };
     let mut p = async_paging();
     if let Err(e) = asked {
@@ -455,6 +511,10 @@ pub(crate) fn enqueue_texture(device: &ID3D12Device, resource: &ID3D12Resource) 
     // bumping `ASYNC_STATE`, retaining a COM ref, or waking `gate_queue`.
     // SAFETY: plain fence completion query (`u64::MAX` once the device is removed).
     let completed = unsafe { f.fence.GetCompletedValue() };
+    if completed == u64::MAX {
+        ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
     if completed >= value {
         if can_recycle_fence(completed, value) {
             p.free.push(f);
@@ -464,6 +524,7 @@ pub(crate) fn enqueue_texture(device: &ID3D12Device, resource: &ID3D12Resource) 
     }
     p.epoch = p.epoch.wrapping_add(1).max(1);
     p.pending.push(PendingTexture {
+        device: device_key,
         resource: resource.clone(),
         fence: f.fence,
         value,
@@ -483,31 +544,40 @@ fn prune_async(p: &mut AsyncPaging, retired: &mut Vec<ID3D12Resource>) {
             let done = p.pending.swap_remove(i);
             retired.push(done.resource);
             if can_recycle_fence(completed, done.value) {
-                p.free.push(PagingFence { fence: done.fence, value: done.value });
+                p.free.push(PagingFence { device: done.device, fence: done.fence, value: done.value });
             }
         } else {
             i += 1;
         }
     }
     if p.pending.is_empty() {
+        PAGING_BACKOFF.store(false, Ordering::Release);
         ASYNC_STATE.store(0, Ordering::Release);
     }
 }
 
 /// Inserts a GPU `queue.Wait` for every still-pending async texture residency
-/// that `queue` has not already waited on. Single `Acquire` load when idle, and
-/// skips locking while `queue` has already waited on the current generation.
+/// that `queue` has not already waited on. If a queue wait cannot be placed and
+/// the bounded [`GATE_WAIT`] CPU fallback fails (timeout or device removal),
+/// returns `Err` so the caller can abort submission.
 #[inline]
-pub(crate) fn gate_queue(queue: &ID3D12CommandQueue) {
+pub(crate) fn gate(queue: &ID3D12CommandQueue) -> windows::core::Result<()> {
     let epoch = ASYNC_STATE.load(Ordering::Acquire);
     if epoch == 0 {
-        return;
+        return Ok(());
     }
-    gate_queue_slow(queue, epoch);
+    gate_queue_slow(queue, epoch)
+}
+
+/// Compatibility wrapper over [`gate`] preserving the existing infallible call
+/// site until Round 1B propagates `Result` in `Host`.
+#[inline]
+pub(crate) fn gate_queue(queue: &ID3D12CommandQueue) {
+    let _ = gate(queue);
 }
 
 #[cold]
-fn gate_queue_slow(queue: &ID3D12CommandQueue, seen_gen: u64) {
+fn gate_queue_slow(queue: &ID3D12CommandQueue, seen_gen: u64) -> windows::core::Result<()> {
     let key = queue.as_raw() as usize;
     if WAITED_QUEUES.is_gated(key, seen_gen) {
         // Still try-prune periodically so a completed resource is never pinned
@@ -521,8 +591,9 @@ fn gate_queue_slow(queue: &ID3D12CommandQueue, seen_gen: u64) {
             }
             drop(retired);
         }
-        return;
+        return Ok(());
     }
+    let queue_dev_key = device_key_of(queue);
     let mut retired = Vec::new();
     let mut fallback = Vec::new();
     {
@@ -531,6 +602,19 @@ fn gate_queue_slow(queue: &ID3D12CommandQueue, seen_gen: u64) {
         let cur_epoch = p.epoch;
         for e in &mut p.pending {
             if e.waited.contains(key) {
+                continue;
+            }
+            if !gate_uses_queue_wait(queue_dev_key, e.device) {
+                fallback.push((e.fence.clone(), e.value));
+                ASYNC_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        queue_device = ?queue_dev_key,
+                        pending_device = e.device,
+                        "residency: device key mismatch in gate; falling back to CPU wait (said once)"
+                    );
+                }
                 continue;
             }
             // SAFETY: live command queue and paging fence on the same device.
@@ -556,20 +640,161 @@ fn gate_queue_slow(queue: &ID3D12CommandQueue, seen_gen: u64) {
             WAITED_QUEUES.mark_locked(key, cur_epoch);
         }
     }
-    for (fence, value) in fallback {
-        wait_for_fence(&fence, value);
-    }
-    drop(retired);
-}
-
-fn wait_for_fence(fence: &ID3D12Fence, value: u64) {
-    // SAFETY: null event waits synchronously until `value` or device removal.
-    unsafe {
-        if fence.SetEventOnCompletion(value, HANDLE::default()).is_err() {
-            while fence.GetCompletedValue() < value {
-                std::thread::yield_now();
+    let mut result = Ok(());
+    if !fallback.is_empty() {
+        let deadline = Instant::now() + GATE_WAIT;
+        for (fence, value) in fallback {
+            if let Err(err) = wait_for(&fence, value, deadline) {
+                result = Err(err);
+                break;
             }
         }
+    }
+    drop(retired);
+    result
+}
+
+#[derive(Clone)]
+pub(crate) struct PublicationFence {
+    fence: ID3D12Fence,
+    value: u64,
+}
+
+// SAFETY: `ID3D12Fence` is free-threaded.
+unsafe impl Send for PublicationFence {}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Publication {
+    Ready,
+    Waiting,
+    Lost,
+}
+
+impl PublicationFence {
+    #[inline(never)]
+    pub(crate) fn status(&self) -> Publication {
+        // SAFETY: plain fence query on a live fence.
+        match unsafe { self.fence.GetCompletedValue() } {
+            u64::MAX => Publication::Lost,
+            value if value >= self.value => Publication::Ready,
+            _ => Publication::Waiting,
+        }
+    }
+}
+
+/// Ensures `resource` is resident before publishing an SRV/UAV into a descriptor
+/// slot (`57-larp-more-better af6892c`). Returns `Ok(())` when resident,
+/// `Err(Some(fence))` when still paging (nonblocking, backed off, or timed out
+/// after [`SETTLE_WAIT`]), or `Err(None)` on device removal.
+#[inline]
+pub(crate) fn settle(resource: &ID3D12Resource, nonblocking: bool) -> Result<(), Option<PublicationFence>> {
+    if ASYNC_STATE.load(Ordering::Acquire) == 0 {
+        return Ok(());
+    }
+    settle_pending(resource, nonblocking)
+}
+
+#[inline(never)]
+fn settle_pending(resource: &ID3D12Resource, nonblocking: bool) -> Result<(), Option<PublicationFence>> {
+    let mut retired = Vec::new();
+    let key = resource.as_raw() as usize;
+    let waits: Vec<_> = {
+        let mut p = async_paging();
+        let waits = p
+            .pending
+            .iter()
+            .filter(|e| e.resource.as_raw() as usize == key)
+            .map(|e| PublicationFence { fence: e.fence.clone(), value: e.value })
+            .collect();
+        prune_async(&mut p, &mut retired);
+        waits
+    };
+    drop(retired);
+    let mut deadline = None;
+    for wait in waits {
+        match wait.status() {
+            Publication::Ready => continue,
+            Publication::Lost => return Err(None),
+            Publication::Waiting => {}
+        }
+        if !nonblocking && !PAGING_BACKOFF.load(Ordering::Acquire) {
+            ASYNC_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+            let _zone = larp_tracy::zone!("residency: a view waits for its texture");
+            let deadline = *deadline.get_or_insert_with(|| Instant::now() + SETTLE_WAIT);
+            if wait_for(&wait.fence, wait.value, deadline).is_ok() {
+                continue;
+            }
+            if wait.status() == Publication::Lost {
+                return Err(None);
+            }
+        }
+        return Err(Some(wait));
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn wait_for(fence: &ID3D12Fence, value: u64, deadline: Instant) -> windows::core::Result<()> {
+    let _note = crate::stall::doing(crate::stall::Doing::CardWait, value);
+    let result = wait_until(
+        value,
+        deadline,
+        // SAFETY: query a live fence.
+        || unsafe { fence.GetCompletedValue() },
+        // SAFETY: live fence; the event handle stays open after a timeout.
+        |event| unsafe { fence.SetEventOnCompletion(value, event) },
+    );
+    if let Err(error) = &result
+        && error.code() == ERROR_TIMEOUT.to_hresult()
+    {
+        let p = async_paging();
+        let first = !p.pending.is_empty() && !PAGING_BACKOFF.swap(true, Ordering::AcqRel);
+        drop(p);
+        if first {
+            tracing::warn!(value, "residency: paging fence timed out; pausing async paging until the queue drains");
+        }
+    }
+    result
+}
+
+#[inline(never)]
+fn wait_until(
+    value: u64,
+    deadline: Instant,
+    mut completed: impl FnMut() -> u64,
+    register: impl FnOnce(HANDLE) -> windows::core::Result<()>,
+) -> windows::core::Result<()> {
+    let mut done = completed();
+    if done < value && Instant::now() < deadline {
+        let mut event = PAGING_EVENT.with(|event| *event).filter(|&event| register(event).is_ok());
+        let mut spins = 32;
+        while done < value {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            if let Some(handle) = event {
+                let rem_ms = left.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
+                // SAFETY: the TLS event handle stays open through this wait.
+                if unsafe { WaitForSingleObject(handle, rem_ms) } == WAIT_FAILED {
+                    event = None;
+                }
+            } else if spins > 0 {
+                spins -= 1;
+                std::hint::spin_loop();
+            } else {
+                std::thread::sleep(left.min(PAGING_FALLBACK_POLL));
+            }
+            done = completed();
+        }
+    }
+    if done < value {
+        done = completed();
+    }
+    match done {
+        u64::MAX => Err(DXGI_ERROR_DEVICE_REMOVED.into()),
+        done if done >= value => Ok(()),
+        _ => Err(ERROR_TIMEOUT.to_hresult().into()),
     }
 }
 
@@ -794,5 +1019,101 @@ mod tests {
             cache.mark_locked(0x10000 + i * 0x10, 5);
         }
         assert!(!cache.is_gated(0x99990, 1));
+    }
+
+    #[test]
+    fn bounded_paging_admission_device_keys_and_wait_until() {
+        use std::cell::Cell;
+        use std::os::windows::io::{AsRawHandle, BorrowedHandle};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{Duration, Instant};
+        use windows::Win32::Foundation::{E_NOTIMPL, ERROR_TIMEOUT, HANDLE, WAIT_TIMEOUT};
+        use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
+        use windows::Win32::System::Threading::{SetEvent, WaitForSingleObject};
+
+        assert!(super::gate_uses_queue_wait(Some(0x1000), 0x1000));
+        assert!(!super::gate_uses_queue_wait(Some(0x2000), 0x1000));
+        assert!(!super::gate_uses_queue_wait(None, 0x1000));
+
+        assert!(super::may_page_async(Some(256 << 20), false));
+        assert!(super::may_page_async(None, false));
+        assert!(!super::may_page_async(Some(0), false));
+        assert!(!super::may_page_async(Some(256 << 20), true));
+        assert!(!super::may_page_async(None, true));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        super::wait_until(7, deadline, || 7, |_| panic!("completed fence must not register")).unwrap();
+
+        let completed = AtomicU64::new(0);
+        let mut queries = 0;
+        std::thread::scope(|scope| {
+            super::wait_until(
+                7,
+                deadline,
+                || {
+                    queries += 1;
+                    completed.load(Ordering::Acquire)
+                },
+                |event| {
+                    // SAFETY: the TLS event handle stays open through the scoped thread.
+                    let event = unsafe { BorrowedHandle::borrow_raw(event.0) };
+                    let completed = &completed;
+                    scope.spawn(move || {
+                        std::thread::sleep(Duration::from_millis(10));
+                        completed.store(7, Ordering::Release);
+                        // SAFETY: event handle is still open.
+                        unsafe { SetEvent(HANDLE(event.as_raw_handle())) }.unwrap();
+                    });
+                    Ok(())
+                },
+            )
+            .unwrap();
+        });
+        assert_eq!(queries, 2);
+        assert!(Instant::now() < deadline);
+
+        let event = Cell::new(None::<HANDLE>);
+        let mut reports = [0, 0, 7].into_iter();
+        super::wait_until(
+            7,
+            Instant::now() + Duration::from_secs(2),
+            || {
+                let done = reports.next().unwrap();
+                if done == 0
+                    && let Some(handle) = event.get()
+                {
+                    // SAFETY: event handle is still open.
+                    unsafe { SetEvent(handle) }.unwrap();
+                }
+                done
+            },
+            |handle| {
+                event.set(Some(handle));
+                // SAFETY: event handle is still open.
+                unsafe { SetEvent(handle) }
+            },
+        )
+        .unwrap();
+        assert!(reports.next().is_none());
+        // SAFETY: event handle is still open.
+        assert_eq!(unsafe { WaitForSingleObject(event.get().unwrap(), 0) }, WAIT_TIMEOUT);
+
+        let removed = super::wait_until(1, Instant::now() + Duration::from_secs(2), || u64::MAX, |_| {
+            panic!("removed device must not register")
+        })
+        .unwrap_err();
+        assert_eq!(removed.code(), DXGI_ERROR_DEVICE_REMOVED);
+
+        let mut recheck = [0, 1].into_iter();
+        super::wait_until(1, Instant::now(), || recheck.next().unwrap(), |_| {
+            panic!("expired deadline must not register")
+        })
+        .unwrap();
+
+        for registration in [Ok(()), Err(E_NOTIMPL.into())] {
+            let began = Instant::now();
+            let err = super::wait_until(1, began + Duration::from_millis(5), || 0, |_| registration).unwrap_err();
+            assert_eq!(err.code(), ERROR_TIMEOUT.to_hresult());
+        }
     }
 }
