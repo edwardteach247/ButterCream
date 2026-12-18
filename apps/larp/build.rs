@@ -32,9 +32,13 @@ use std::time::SystemTime;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=CARGO_MANIFEST_DIR");
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .expect("CARGO_MANIFEST_DIR must be set by Cargo");
     // V3-1.0.3: Track `.git/HEAD` + its resolved ref + `packed-refs` so `BC_BUILD_ID`
     // in `stdout.log` never prints a stale commit SHA after new commits.
-    let git_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join(".git");
+    let git_dir = manifest_dir.join("..").join("..").join(".git");
     let head_path = git_dir.join("HEAD");
     if head_path.is_file() {
         println!("cargo:rerun-if-changed={}", head_path.display());
@@ -723,7 +727,10 @@ fn tokens(text: &str) -> Vec<(usize, usize)> {
 type CompileJob = (PathBuf, PathBuf, &'static str, Option<u32>, CompilerTier, bool, bool, &'static [&'static str]);
 
 fn replacements() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .expect("CARGO_MANIFEST_DIR must be set by Cargo");
+    let repo = manifest_dir.join("..").join("..");
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
     let sources_6_9 = sources.join("6_9");
@@ -743,7 +750,7 @@ fn replacements() {
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
-    let mut include = modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs"));
+    let mut include = modified(&manifest_dir.join("build.rs"));
     newest_include(&shaders, &mut include);
     let primary_dxc = dxc();
     let compiler_6_9 = dxc_6_9(&primary_dxc);
