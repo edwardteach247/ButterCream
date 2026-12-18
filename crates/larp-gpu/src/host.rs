@@ -8181,6 +8181,16 @@ pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
     }
 }
 
+/// Names a host command list only when DRED is active (`09-darner 382ff40c`).
+/// Strictly zero-cost (single cached atomic/bool read) when `!dred_on()`.
+#[inline]
+pub(crate) fn dred_name(list: &ID3D12GraphicsCommandList, text: &str) {
+    if dred_on() {
+        // SAFETY: plain `SetName` on a live D3D12 command list.
+        let _ = unsafe { list.SetName(&windows::core::HSTRING::from(text)) };
+    }
+}
+
 /// One in [`ALIVE`]`[0]` while it lives (a host list), and one in
 /// [`LISTS`]`[3]` until it is first reset.
 struct Counted {
@@ -14847,6 +14857,10 @@ impl Host {
                 let list: ID3D12GraphicsCommandList =
                     self.device
                         .CreateCommandList(0, list_type, &allocator, None)?;
+                if dred_on() {
+                    let at = std::panic::Location::caller();
+                    dred_name(&list, &format!("larp {}:{}", at.file(), at.line()));
+                }
                 list.Close()?;
                 Ok((allocator, list))
             })()
@@ -24344,12 +24358,26 @@ impl Host {
             while let Some(p) = plain.as_ref() {
                 let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
                 if done < p.BreadcrumbCount && !p.pCommandHistory.is_null() {
+                    let list_name = (!p.pCommandListDebugNameW.is_null())
+                        .then(|| p.pCommandListDebugNameW.to_string().ok())
+                        .flatten()
+                        .filter(|s| !s.is_empty());
+                    let queue_name = (!p.pCommandQueueDebugNameW.is_null())
+                        .then(|| p.pCommandQueueDebugNameW.to_string().ok())
+                        .flatten()
+                        .filter(|s| !s.is_empty());
+                    let label = match (list_name.as_deref(), queue_name.as_deref()) {
+                        (Some(l), Some(q)) => format!(" '{l}' on '{q}'"),
+                        (Some(l), None) => format!(" '{l}'"),
+                        (None, Some(q)) => format!(" on '{q}'"),
+                        (None, None) => String::new(),
+                    };
                     // W8A-10 (18-larpcity-neo 4c6c7248): DRED keeps only the last 65,536
                     // operations in a ring buffer even as `BreadcrumbCount` grows past 64K.
                     // Never build an OOB slice over `pCommandHistory` or misalign marker notes!
                     const DRED_HISTORY_RING: u32 = 65_536;
                     if p.BreadcrumbCount > DRED_HISTORY_RING {
-                        text.push_str(&format!("; a list stopped at command {done} of {}", p.BreadcrumbCount));
+                        text.push_str(&format!("; a list{label} stopped at command {done} of {}", p.BreadcrumbCount));
                         if done < p.BreadcrumbCount - DRED_HISTORY_RING {
                             text.push_str(" (history overwritten)");
                         } else {
@@ -24362,7 +24390,7 @@ impl Host {
                     let history =
                         std::slice::from_raw_parts(p.pCommandHistory, p.BreadcrumbCount as usize);
                     text.push_str(&format!(
-                        "; a list stopped at command {done} of {} (op {})",
+                        "; a list{label} stopped at command {done} of {} (op {})",
                         p.BreadcrumbCount, history[done as usize].0
                     ));
                     let list = p.pCommandList.as_ref().map(|l| l.as_raw());
@@ -28095,6 +28123,38 @@ impl HostList {
         let (data, gpu) = (s.chunks[s.current].0.data, s.chunks[s.current].0.gpu);
         let place = place.then(|| (lent(&s.chunks[s.current].0.buffer), 0));
         Some((place, gpu, size, data as *mut u8))
+    }
+
+    /// Exact post-release GPU buffer bytes retained by this `HostList` while
+    /// parked in `list::IDLE` (`51-larp-battlemage ed58f64`).
+    /// Note: `queries` and `zones` readback buffers live in `query.rs`/`cardzones.rs`
+    /// and are accounted separately if/when those modules expose `readback_bytes()`.
+    pub(crate) fn idle_bytes(&self) -> u64 {
+        let mut total = self.scratch_kept();
+        if let Some((_, cap)) = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            total = total.saturating_add(*cap);
+        }
+        if self.has_card_constants.load(Ordering::Relaxed) {
+            if let Some((buf, _, _, _, _)) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                // SAFETY: live D3D12 buffer owned by this list.
+                total = total.saturating_add(unsafe { buf.GetDesc() }.Width);
+            }
+            for old in self.card_constants_old.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                // SAFETY: live D3D12 buffer owned by this list.
+                total = total.saturating_add(unsafe { old.GetDesc() }.Width);
+            }
+        }
+        if self.budget.get().is_some_and(Option::is_some) {
+            total = total.saturating_add(256);
+        }
+        if self.card_budget.get().is_some_and(Option::is_some) {
+            total = total.saturating_add(256);
+        }
+        #[cfg(feature = "diagnostics")]
+        if self.stamps.get().is_some_and(Option::is_some) {
+            total = total.saturating_add(u64::from(STAMPS) * 8);
+        }
+        total
     }
 
     /// The bytes of scratch chunks the list holds now (after a reset:
