@@ -181,6 +181,7 @@ static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 static EARLY_PENDING: AtomicBool = AtomicBool::new(false);
 static RETRIM_PENDING: AtomicBool = AtomicBool::new(false);
 static WARM_MAPPED: AtomicBool = AtomicBool::new(false);
+static COLD_COMPILED: AtomicBool = AtomicBool::new(false);
 static LAST_MAPPED_MB: AtomicU64 = AtomicU64::new(0);
 static TRIMMED_VIEWS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
@@ -188,6 +189,50 @@ static TRIMMED_VIEWS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// (`>= 1 GiB`) mapped cache file (`01-vodka a40d8cf`).
 pub(crate) fn warm_mapped() -> bool {
     WARM_MAPPED.load(Ordering::Relaxed)
+}
+
+/// Pure predicate for [`cold_dxcache`]: only native Windows NVIDIA hosts with
+/// `drivercache` trimming active, no `>= 1 GiB` `DXCache\*.nvph` view mapped
+/// yet, and no completed in-world cold compile yet can hit NVIDIA's first-time
+/// 4–12 s synchronous `.nvph` mapping stall on an uncached PSO compile (`V5-A4`).
+fn cold_dxcache_for(
+    active: bool,
+    is_native_nvidia: bool,
+    warm_mapped: bool,
+    cold_compiled: bool,
+) -> bool {
+    active && is_native_nvidia && !warm_mapped && !cold_compiled
+}
+
+/// Whether an uncached in-world PSO compile can still trigger NVIDIA's initial
+/// lazy multi-GiB `DXCache\*.nvph` map (`V5-A4`).
+pub(crate) fn cold_dxcache() -> bool {
+    let is_native_nvidia =
+        !crate::host::on_wine() && crate::host::host().is_some_and(|h| h.is_nvidia());
+    cold_dxcache_for(
+        active(),
+        is_native_nvidia,
+        warm_mapped(),
+        COLD_COMPILED.load(Ordering::Relaxed),
+    )
+}
+
+/// Records that an in-world cold PSO compile completed (`blobs::MADE` advanced
+/// after startup hold ended). On native Windows NVIDIA where startup skipped
+/// probing (`MADE == 0`), this marks `.nvph` as no longer cold-unmapped and
+/// wakes the trim thread once (subject to `should_keep_warm` on `>= 48 GiB`
+/// hosts) so any late-mapped `.nvph` view is trimmed once cleanly (`V5-A4`).
+pub(crate) fn note_cold_compile() {
+    if crate::host::on_wine() || !crate::host::host().is_some_and(|h| h.is_nvidia()) {
+        return;
+    }
+    if !COLD_COMPILED.swap(true, Ordering::AcqRel) && active() && !warm_mapped() {
+        second();
+        let (lock, cv) = &WAKE;
+        let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *pending = true;
+        cv.notify_one();
+    }
 }
 
 /// Last observed total mapped NVIDIA DXCache size in MiB.
@@ -477,6 +522,10 @@ fn run(every: u64) {
         let freed = before.saturating_sub(after);
         let mb = |b: u64| b >> 20;
         if again {
+            // Record newly observed view bases even on `long_wait` / low-RAM retrims
+            // so a late-mapped view is not trimmed again as "fresh" on the next
+            // periodic tick (`V5-A4`).
+            record_trimmed_views(&views, &mut done);
             if freed < MIN_PRESSURE_GAIN_BYTES {
                 zero_gain_streak = zero_gain_streak.saturating_add(1);
                 let cooldown = pressure_backoff(base_period, zero_gain_streak);
@@ -508,15 +557,7 @@ fn run(every: u64) {
         } else {
             zero_gain_streak = 0;
             next_pressure_at = None;
-            done.extend(views.iter().map(|v| v.0));
-            {
-                let mut trimmed = TRIMMED_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-                for &(base, _) in &views {
-                    if !trimmed.contains(&base) {
-                        trimmed.push(base);
-                    }
-                }
-            }
+            record_trimmed_views(&views, &mut done);
             // Once the driver cache view is trimmed, immediately back off to
             // `IDLE_POLL_SECS` (300s) instead of re-walking the VAS every 60s.
             period = base_period.max(Duration::from_secs(IDLE_POLL_SECS));
@@ -538,6 +579,22 @@ fn run(every: u64) {
 /// The views of `found` whose base is not among those taken out already.
 fn fresh(found: Vec<(usize, usize)>, done: &[usize]) -> Vec<(usize, usize)> {
     found.into_iter().filter(|v| !done.contains(&v.0)).collect()
+}
+
+/// Records trimmed view base addresses in both `run()`'s local `done` list and
+/// the global `TRIMMED_VIEWS` set without duplicates.
+fn record_trimmed_views(views: &[(usize, usize)], done: &mut Vec<usize>) {
+    for &(base, _) in views {
+        if !done.contains(&base) {
+            done.push(base);
+        }
+    }
+    let mut trimmed = TRIMMED_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    for &(base, _) in views {
+        if !trimmed.contains(&base) {
+            trimmed.push(base);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1229,6 +1286,32 @@ mod tests {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view.cast() });
             CloseHandle(section);
         }
+    }
+
+    #[test]
+    fn cold_dxcache_gate_only_fires_on_unwarmed_native_nvidia() {
+        // Native NVIDIA + trim active + not yet warm-mapped + no cold compile yet -> cold!
+        assert!(cold_dxcache_for(true, true, false, false));
+        // Already warm-mapped at startup -> not cold.
+        assert!(!cold_dxcache_for(true, true, true, false));
+        // An in-world cold compile already completed -> driver already mapped `.nvph`.
+        assert!(!cold_dxcache_for(true, true, false, true));
+        // Non-NVIDIA / Wine -> never uses NVIDIA `.nvph`.
+        assert!(!cold_dxcache_for(true, false, false, false));
+        // `LARP_DRIVER_CACHE_TRIM=0` -> disabled.
+        assert!(!cold_dxcache_for(false, true, false, false));
+    }
+
+    #[test]
+    fn record_trimmed_views_prevents_redundant_late_retrim() {
+        let views = vec![(0x7FF0_0000_0000usize, 16 << 30)];
+        let mut done = Vec::new();
+        record_trimmed_views(&views, &mut done);
+        record_trimmed_views(&views, &mut done);
+        assert_eq!(done, vec![0x7FF0_0000_0000usize]);
+        assert!(fresh(views, &done).is_empty());
+        // With `has_done == true`, periodic ticks skip VAS walks unless low RAM or explicit retrim.
+        assert!(should_skip_scan(false, false, false, !done.is_empty(), true, 1, None));
     }
 
     #[test]
