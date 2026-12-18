@@ -378,6 +378,70 @@ mod tests {
             assert_eq!(ctrl.observe(infgpu_sample), (1, false));
             assert!(!ctrl.should_gate_frame_start(true));
         }
+
+        // Balanced MaxFPS (~94.5% GPU busy, 0.95x land) and >166 FPS menu/loading bursts
+        // must never enter frame_ahead=0.
+        let balanced_maxfps = WindowSample {
+            wall_us: 333_000,
+            frames: 18,
+            gpu_wait_us: 314_700, // 94.5%
+            air_sum: 16,
+            landed: 18,
+            land_us_sum: 316_000, // ~0.95x
+            infgpu: false,
+        };
+        for _ in 0..20 {
+            assert_eq!(ctrl.observe(balanced_maxfps), (1, false));
+        }
+        let menu_burst = WindowSample {
+            wall_us: 333_000,
+            frames: 120, // 2.7 ms/frame menu
+            gpu_wait_us: 325_000,
+            air_sum: 120,
+            landed: 120,
+            land_us_sum: 600_000,
+            infgpu: false,
+        };
+        for _ in 0..10 {
+            assert_eq!(ctrl.observe(menu_burst), (1, false));
+        }
+
+        // Early starvation bailout: if entering frame_ahead=0 causes GPU busy to collapse
+        // <= 82%, recover quickly and hold cooldown so regime oscillation cannot happen.
+        let mut osc = AdaptiveFrameAhead::new(FrameAheadConfig::Auto);
+        let deep_gpu = WindowSample {
+            wall_us: 333_000,
+            frames: 15,
+            gpu_wait_us: 326_000,
+            air_sum: 16,
+            landed: 15,
+            land_us_sum: 400_000,
+            infgpu: false,
+        };
+        assert_eq!(osc.observe(deep_gpu), (1, false));
+        assert_eq!(osc.observe(deep_gpu), (1, false));
+        assert_eq!(osc.observe(deep_gpu), (0, true));
+        let starved = WindowSample {
+            wall_us: 333_000,
+            frames: 18,
+            gpu_wait_us: 220_000, // 66% GPU busy after dropping to 0
+            air_sum: 0,
+            landed: 18,
+            land_us_sum: 150_000,
+            infgpu: false,
+        };
+        let mut bailed = false;
+        for _ in 0..6 {
+            if osc.observe(starved) == (1, false) {
+                bailed = true;
+                break;
+            }
+        }
+        assert!(bailed, "must bail out quickly when frame_ahead=0 starves the GPU");
+        assert!(osc.cooldown_windows > 0, "bailout must engage anti-oscillation cooldown");
+        for _ in 0..10 {
+            assert_eq!(osc.observe(deep_gpu), (1, false), "cooldown must prevent immediate re-entry");
+        }
     }
 
     #[test]
@@ -815,23 +879,36 @@ struct AdaptiveFrameAhead {
     land_ema_pm: u32,
     enter_streak: u8,
     exit_streak: u8,
+    windows_in_zero: u16,
+    cooldown_windows: u16,
 }
 
 impl AdaptiveFrameAhead {
     const MIN_WINDOW_US: u64 = 150_000;
     const MIN_WINDOW_FRAMES: u32 = 4;
-    /// Enter GPU-bound (`1 -> 0`): >= 93.0% sustained GPU busy AND (>= 60% post-present
-    /// land ratio OR >= 0.5 earlier presents flying), held for 3 consecutive windows (~1.0 s).
-    const ENTER_BUSY_PM: u32 = 930;
-    const ENTER_LAND_PM: u32 = 600;
-    const ENTER_AIR_PM: u32 = 500;
+    /// Ignore ultra-short menu/fade frames (< 6 ms, > 166 FPS) when entering GPU-bound mode.
+    const MIN_ENTER_FRAME_US: u64 = 6_000;
+    /// Enter GPU-bound (`1 -> 0`): >= 95.0% sustained GPU busy AND >= 1.10x post-present
+    /// land ratio (over 1 full frame queued on GPU) AND >= 0.65 earlier presents flying,
+    /// held for 3 consecutive windows (~1.0 s). Keeps balanced CPU/GPU regimes (`maxfps`
+    /// @ ~94% GPU / 0.70-1.05x land) at `frame_ahead = 1` with zero throughput loss.
+    const ENTER_BUSY_PM: u32 = 950;
+    const ENTER_LAND_PM: u32 = 1_100;
+    const ENTER_AIR_PM: u32 = 650;
     const ENTER_STREAK: u8 = 3;
     /// Exit GPU-bound (`0 -> 1`): <= 78.0% GPU busy, OR (<= 85.0% GPU busy AND <= 35%
-    /// post-present land ratio), held for 6 consecutive windows (~2.0 s) so 1440p never oscillates.
+    /// post-present land ratio), held for 6 consecutive windows (~2.0 s).
     const EXIT_BUSY_LOW_PM: u32 = 780;
     const EXIT_BUSY_MID_PM: u32 = 850;
     const EXIT_LAND_PM: u32 = 350;
     const EXIT_STREAK: u8 = 6;
+    /// Fast GPU-starvation bailout: if dropping to `frame_ahead = 0` starves the GPU
+    /// (busy <= 82.0%) within the first ~8 s (24 windows), recover to `1` in 2 windows
+    /// and apply a ~30 s cooldown (90 windows) to eliminate regime oscillation.
+    const STARVE_BUSY_PM: u32 = 820;
+    const STARVE_WINDOW_LIMIT: u16 = 24;
+    const STARVE_STREAK: u8 = 2;
+    const COOLDOWN_WINDOWS: u16 = 90;
 
     fn new(config: FrameAheadConfig) -> Self {
         Self {
@@ -842,6 +919,8 @@ impl AdaptiveFrameAhead {
             land_ema_pm: 0,
             enter_streak: 0,
             exit_streak: 0,
+            windows_in_zero: 0,
+            cooldown_windows: 0,
         }
     }
 
@@ -886,27 +965,43 @@ impl AdaptiveFrameAhead {
         }
 
         if !self.gpu_bound {
-            let enter = self.busy_ema_pm >= Self::ENTER_BUSY_PM
-                && (self.land_ema_pm >= Self::ENTER_LAND_PM || air_pm >= Self::ENTER_AIR_PM);
-            if enter {
-                self.enter_streak = self.enter_streak.saturating_add(1);
-                if self.enter_streak >= Self::ENTER_STREAK {
-                    self.gpu_bound = true;
-                    self.enter_streak = 0;
-                    self.exit_streak = 0;
-                }
-            } else {
+            if self.cooldown_windows > 0 {
+                self.cooldown_windows -= 1;
                 self.enter_streak = 0;
+            } else {
+                let enter = frame_us >= Self::MIN_ENTER_FRAME_US
+                    && self.busy_ema_pm >= Self::ENTER_BUSY_PM
+                    && self.land_ema_pm >= Self::ENTER_LAND_PM
+                    && air_pm >= Self::ENTER_AIR_PM;
+                if enter {
+                    self.enter_streak = self.enter_streak.saturating_add(1);
+                    if self.enter_streak >= Self::ENTER_STREAK {
+                        self.gpu_bound = true;
+                        self.enter_streak = 0;
+                        self.exit_streak = 0;
+                        self.windows_in_zero = 0;
+                    }
+                } else {
+                    self.enter_streak = 0;
+                }
             }
         } else {
-            let exit = self.busy_ema_pm <= Self::EXIT_BUSY_LOW_PM
+            self.windows_in_zero = self.windows_in_zero.saturating_add(1);
+            let early_starve =
+                self.windows_in_zero <= Self::STARVE_WINDOW_LIMIT && self.busy_ema_pm <= Self::STARVE_BUSY_PM;
+            let exit = early_starve
+                || self.busy_ema_pm <= Self::EXIT_BUSY_LOW_PM
                 || (self.busy_ema_pm <= Self::EXIT_BUSY_MID_PM && self.land_ema_pm <= Self::EXIT_LAND_PM);
             if exit {
                 self.exit_streak = self.exit_streak.saturating_add(1);
-                if self.exit_streak >= Self::EXIT_STREAK {
+                let needed = if early_starve { Self::STARVE_STREAK } else { Self::EXIT_STREAK };
+                if self.exit_streak >= needed {
                     self.gpu_bound = false;
                     self.exit_streak = 0;
                     self.enter_streak = 0;
+                    if early_starve {
+                        self.cooldown_windows = Self::COOLDOWN_WINDOWS;
+                    }
                 }
             } else {
                 self.exit_streak = 0;
