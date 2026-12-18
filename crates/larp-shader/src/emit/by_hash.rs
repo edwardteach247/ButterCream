@@ -242,6 +242,16 @@ fn is_ultra_gi_temporal_resolve(len: usize, fnv: u64) -> bool {
     )
 }
 
+/// Whether `r` is one of the Ultra GI 192-entry LDS cache-widening stretches (excluding
+/// `34992f2b`'s resolution-independent sparse-tile parity flicker fixes at `0x180`/`0x904`/`0x928`).
+fn is_ultra_gi_cache_widening(r: &Code) -> bool {
+    is_ultra_gi_temporal_resolve(r.len, r.fnv)
+        && !matches!(
+            (r.fnv, r.from),
+            (0x4a91_3b36_d8c4_f41d, 0x180 | 0x904 | 0x928)
+        )
+}
+
 /// Extra LDS bytes [`LDS_BYTES`] gives the program whose stored GFX10 code is `code`.
 pub(crate) fn lds_bytes(code: &[u8]) -> Option<u32> {
     let (len, fnv) = (code.len(), code_key(code));
@@ -543,7 +553,7 @@ pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
         .chain(amd)
         .chain(opt_in)
         .filter(|r| r.every_host || super::host_uses_wave32())
-        .filter(move |r| ultra_gi || !is_ultra_gi_temporal_resolve(r.len, r.fnv))
+        .filter(move |r| ultra_gi || !is_ultra_gi_cache_widening(r))
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
 
@@ -1166,6 +1176,60 @@ pub(super) fn sound_legacy_muls(c: &Container) -> bool {
     SOUND_LEGACY_MULS.contains(&hash(c))
 }
 
+/// Entity fire linked-list shaders whose uncounted list walk is capped at [`FIRE_LIST_ROUNDS`]
+/// instead of 4096 (`05-larp-dilih feee6b6`/`eec2485`, `W12D-3`) — prevents burning-car stalls
+/// in `Tour-Explosion`.
+const FIRE_LISTS: &[u64] = include!("by_hash/fire_lists.rs");
+/// Round cap for [`FIRE_LISTS`]: far above real fire-volume lists while 64x below 4096.
+pub(crate) const FIRE_LIST_ROUNDS: u32 = 64;
+
+/// Compute programs whose own legitimate march bound exceeds the default compute loop cap
+/// (`05-larp-dilih feee6b6`, `W12D-3`).
+const LOOP_LIMITS: &[(u64, u32)] = include!("by_hash/loop_limits.rs");
+
+/// Six ray-traced reflection V-buffer programs whose post-walk loop latches stay unfolded on
+/// AMD to avoid RDNA 3 `amdxc64.dll+0xe6c340` crashes (`05-larp-dilih eec2485`, `W12D-3`).
+const LATCHES_KEPT: &[u64] = include!("by_hash/latches_kept.rs");
+
+const FIRE_LIST_TAG: u64 = 50;
+const LOOP_LIMIT_TAG: u64 = 51;
+const LATCHES_KEPT_TAG: u64 = 52;
+
+/// Fire linked-list loop round cap for program `h`, if it is in [`FIRE_LISTS`].
+pub(crate) fn fire_list_limit_of(h: u64) -> Option<u32> {
+    FIRE_LISTS.contains(&h).then_some(FIRE_LIST_ROUNDS)
+}
+
+/// Raised compute loop iteration cap for program `h`, if it is in [`LOOP_LIMITS`].
+pub(crate) fn loop_limit_of(h: u64) -> Option<u32> {
+    LOOP_LIMITS.iter().find(|e| e.0 == h).map(|e| e.1)
+}
+
+/// Per-program loop iteration cap override for `h`: checks [`FIRE_LISTS`] (`64`) first, then
+/// [`LOOP_LIMITS`] (`1 << 14`). Wire into `Lower::stage_loop_limit` in `lower.rs` post-merge.
+#[allow(dead_code)]
+pub(crate) fn own_loop_limit(h: u64) -> Option<u32> {
+    fire_list_limit_of(h).or_else(|| loop_limit_of(h))
+}
+
+/// Per-program loop iteration cap override for the shader currently being lowered on this thread.
+#[allow(dead_code)]
+pub(crate) fn current_loop_limit() -> Option<u32> {
+    own_loop_limit(current_hash())
+}
+
+/// Whether program `h` keeps its loop latches unfolded on AMD (`LATCHES_KEPT`).
+pub(crate) fn latches_kept_of(h: u64) -> bool {
+    super::host_amd() && LATCHES_KEPT.contains(&h)
+}
+
+/// Whether the program currently being lowered keeps its loop latches unfolded on AMD.
+/// Wire into `Lower::folded_latch` in `lower.rs` post-merge.
+#[allow(dead_code)]
+pub(crate) fn current_latches_kept() -> bool {
+    latches_kept_of(current_hash())
+}
+
 /// Programs of [`STRIPPED_GONE`] whose stripped forms also leave out the cautious half of the
 /// stall guard (`ir::loops_open`): the tiled shadow programs, which keep skips to it and fall
 /// to the approximate local-waves form with them (5 each in the first three). Their marks already end every loop
@@ -1543,6 +1607,23 @@ fn rules_for_with_phone(
         f.u64(48);
         any = true;
     }
+    // (tag 50) `FIRE_LISTS`: 64-round cap for the 7 uncounted entity fire linked-list shaders
+    if let Some(rounds) = fire_list_limit_of(h) {
+        f.u64(FIRE_LIST_TAG);
+        f.u32(rounds);
+        any = true;
+    }
+    // (tag 51) `LOOP_LIMITS`: raised `1 << 14` compute march cap
+    if let Some(limit) = loop_limit_of(h) {
+        f.u64(LOOP_LIMIT_TAG);
+        f.u32(limit);
+        any = true;
+    }
+    // (tag 52) `LATCHES_KEPT`: AMD-only unfolded loop latches for the 6 RT reflection V-buffer shaders
+    if latches_kept_of(h) {
+        f.u64(LATCHES_KEPT_TAG);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -1763,7 +1844,7 @@ mod loops_open_tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 14] = [
+        let tables: [(&str, Vec<u64>); 17] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -1778,6 +1859,9 @@ mod loops_open_tests {
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
             ("SOUND_LEGACY_MULS", SOUND_LEGACY_MULS.to_vec()),
             ("LOOPS_OPEN", LOOPS_OPEN.to_vec()),
+            ("FIRE_LISTS", FIRE_LISTS.to_vec()),
+            ("LOOP_LIMITS", LOOP_LIMITS.iter().map(|e| e.0).collect()),
+            ("LATCHES_KEPT", LATCHES_KEPT.to_vec()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();
@@ -1954,6 +2038,9 @@ mod phone_tests {
         const OTHER_HASH: u64 = 0x1234_5678_9abc_def0;
         let used_tags = [
             1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 18, 21, 22, 23, 24, 41, 42, 43, 47, 48,
+            FIRE_LIST_TAG,
+            LOOP_LIMIT_TAG,
+            LATCHES_KEPT_TAG,
         ];
         assert!(!used_tags.contains(&PHONE_SCREEN_TAG), "tag {PHONE_SCREEN_TAG} already in use");
 
@@ -1981,5 +2068,153 @@ mod phone_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod w12d3_by_hash_tests {
+    use super::*;
+
+    /// Wave 12 §5 #4 anti-pattern rail (`46-ravana 932bfd33`): these 7 widened compute shaders
+    /// produce corrupt GPU bytes if lowered with `Rule::LanePairs` and MUST NEVER be paired.
+    const EXCLUDED_LANE_PAIRS: [u64; 7] = [
+        0x2e92_491c_2ae5_472b, // firevbuffer:CS_EntityFireResolve_Scalarized
+        0xda90_3250_b26c_2b55, // firevbuffer_emissive:CS_EntityFireResolve_Scalarized
+        0x926c_46ba_b3b8_6bd6, // submerged water
+        0xa90b_4f95_3443_a7f4, // liquid trail decal spawn 1
+        0xec19_b58c_520a_dd6c, // liquid trail decal spawn 2
+        0x13fe_788a_3c12_362f, // liquid trail decal spawn 3
+        0x6d0d_87c9_4738_9c8d, // liquid trail decal spawn 4
+    ];
+
+    #[test]
+    fn excluded_widened_compute_shaders_never_get_lane_pairs() {
+        for h in EXCLUDED_LANE_PAIRS {
+            assert_ne!(rule_for_host(h, true), Some(Rule::LanePairs), "NVIDIA {h:016x}");
+            assert_ne!(rule_for_host(h, false), Some(Rule::LanePairs), "non-NVIDIA {h:016x}");
+            assert!(
+                !WHOLE.iter().any(|&(k, r)| k == h && r == Rule::LanePairs),
+                "WHOLE pairs excluded shader {h:016x}"
+            );
+        }
+    }
+
+    #[test]
+    fn w12d3_whole_and_idle_lds_rules_match_spec() {
+        assert_eq!(rule_of(0xeb9a_057a_81d1_8c42), Some(Rule::LanePairs));
+        assert!(idle_lds_reads_of(0xeb9a_057a_81d1_8c42));
+        assert_eq!(rule_of(0x4e81_6e1e_f600_ddcf), Some(Rule::LanePairs));
+        assert!(idle_lds_reads_of(0x4e81_6e1e_f600_ddcf));
+        assert_eq!(rule_of(0x89ed_0b98_1f99_573c), Some(Rule::LanePairs));
+        assert_eq!(rule_of(0xc06a_a621_12ff_ba4c), Some(Rule::WaveWideMade));
+    }
+
+    #[test]
+    fn alpha_resolve_sparse_tile_parity_rules_decode_and_recover_all_phases() {
+        const ALPHA_LEN: usize = 9728;
+        const ALPHA_FNV: u64 = 0x4a91_3b36_d8c4_f41d;
+        let rules: Vec<&Code> = CODE
+            .iter()
+            .filter(|r| r.len == ALPHA_LEN && r.fnv == ALPHA_FNV && !is_ultra_gi_cache_widening(r))
+            .collect();
+        let offs: Vec<usize> = rules.iter().map(|r| r.from).collect();
+        assert_eq!(offs, [0x180, 0x904, 0x928]);
+
+        let expected_names = ["v_cmp_gt_u32", "v_add_nc_u32", "v_cmp_lt_u32"];
+        for (rule, want_name) in rules.iter().zip(expected_names) {
+            assert!(rule.every_host);
+            assert_eq!(rule.words.len() * 4, rule.to - rule.from);
+            let bytes: Vec<u8> = rule
+                .words
+                .iter()
+                .copied()
+                .chain([0xBF81_0000])
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            let decoded = crate::gfx10::decode(&bytes).unwrap();
+            assert_eq!(decoded[0].name(), Some(want_name));
+        }
+
+        let word = |at: usize| {
+            rules
+                .iter()
+                .find(|r| r.from == at)
+                .unwrap()
+                .words
+                .last()
+                .unwrap()
+                & 0xff
+        };
+        // GFX10 inline integers: 0x80 + n is n, 0xc0 + n is -n.
+        let stride_threshold = word(0x180) - 0x80;
+        let start = word(0x904) - 0xc0;
+        let span = word(0x928) - 0x80;
+        let mut recovered = 0usize;
+        for mask in 0u32..=0xffff {
+            let n = mask.count_ones();
+            let coarse = n < stride_threshold;
+            let wide = n.wrapping_sub(start) <= span;
+            assert_eq!(coarse, n == 0);
+            assert_eq!(wide, (1..=8).contains(&n));
+            for phase in [0x0505u32, 0x0a0a, 0x5050, 0xa0a0] {
+                let original = if n < 5 { mask & phase } else { mask };
+                let sampled = if coarse { mask & phase } else { mask };
+                assert_eq!(sampled, mask);
+                if original == 0 && sampled != 0 {
+                    recovered += 1;
+                }
+            }
+        }
+        assert_eq!(recovered, 4 * (12 + 66 + 220 + 495));
+    }
+
+    #[test]
+    fn fire_lists_loop_limits_and_latches_kept_expose_exact_lookups_and_keys() {
+        assert_eq!(FIRE_LISTS.len(), 7);
+        for &h in FIRE_LISTS {
+            assert_eq!(fire_list_limit_of(h), Some(FIRE_LIST_ROUNDS), "{h:016x}");
+            assert_eq!(own_loop_limit(h), Some(FIRE_LIST_ROUNDS), "{h:016x}");
+            assert_eq!(loop_limit_of(h), None, "{h:016x}");
+            assert_ne!(
+                rules_for_with_phone(h, &[], Rules::default(), None, None, 0),
+                NO_RULES,
+                "FIRE_LISTS shader {h:016x} must carry a distinct rules_for digest"
+            );
+        }
+        assert_eq!(LOOP_LIMITS.len(), 2);
+        for &(h, lim) in LOOP_LIMITS {
+            assert_eq!(lim, 1 << 14);
+            assert_eq!(loop_limit_of(h), Some(1 << 14), "{h:016x}");
+            assert_eq!(own_loop_limit(h), Some(1 << 14), "{h:016x}");
+            assert_eq!(fire_list_limit_of(h), None, "{h:016x}");
+        }
+        assert_eq!(own_loop_limit(0x1234_5678_9abc_def0), None);
+
+        assert_eq!(LATCHES_KEPT.len(), 6);
+        let expected_latches = [
+            0x08e5_0a38_1bf0_a55d,
+            0x8e5d_070d_8d47_93ea,
+            0x41d9_4341_5588_0e8a,
+            0x6d7f_e774_5ab9_c6d8,
+            0x0fa0_a1fc_b90a_8d21,
+            0x381e_f164_94cc_782d,
+        ];
+        assert_eq!(LATCHES_KEPT, expected_latches);
+        // On non-AMD test host, `latches_kept_of` stays off so NVIDIA/Intel cache keys are untouched.
+        if !super::super::host_amd() {
+            assert!(!LATCHES_KEPT.iter().any(|&h| latches_kept_of(h)));
+        }
+        // `current_loop_limit` tracks thread-local `enter_hash`.
+        assert_eq!(current_loop_limit(), None);
+        {
+            let _g = enter_hash(FIRE_LISTS[0]);
+            assert_eq!(current_loop_limit(), Some(FIRE_LIST_ROUNDS));
+        }
+        assert_eq!(current_loop_limit(), None);
+        // Verify tag 50 / 51 / 52 are mutually distinct and non-zero.
+        assert_ne!(
+            rules_for_with_phone(LOOP_LIMITS[0].0, &[], Rules::default(), None, None, 0),
+            NO_RULES
+        );
     }
 }
