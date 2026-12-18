@@ -550,6 +550,8 @@ pub(crate) struct Shader {
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
     pub wave_size: Option<u32>,
+    /// True if a compute shader reads `USER_GROUP_BASE` (`widen_32_groups` skips it).
+    pub group_base: bool,
     /// Flatten 2D/3D compute thread groups to `[group, 1, 1]` even when `t[0] % wave == 0`
     /// so every 32-lane host warp holds consecutive `flattenedThreadIdInGroup` indices
     /// without a `wave_base()` LDS counter/barrier (`LARP_WAVE32_NATIVE=1`).
@@ -619,6 +621,7 @@ impl Shader {
         m.ptr(main_ty);
         let main = m.function("main", main_ty, None, true);
         let entry = m.new_block();
+        super::bitcode::opt::reset_wave4_notes();
         Shader {
             m,
             t: Types {
@@ -655,6 +658,7 @@ impl Shader {
             console_late_only: false,
             threads: None,
             wave_size: None,
+            group_base: false,
             force_flat_group: false,
             lds_dwords: 0,
             lds: None,
@@ -1551,6 +1555,23 @@ impl Shader {
             if !self.pixel && super::skip_gates_enabled() {
                 self.m.skip_gates();
                 self.m.verify_after("skip_gates");
+            } else if self.pixel && super::bitcode::opt::ps_uniform_skip_enabled() {
+                if self.m.skip_gates_pixel_uniform() > 0 {
+                    self.m.verify_after("skip_gates_pixel_uniform");
+                }
+            }
+            if let Some(threads) = self.threads
+                && !self.pixel
+                && self.mesh.is_none()
+                && self.geometry.is_none()
+                && self.wave_size.is_none()
+                && self.lds_dwords == 0
+                && self.lds.is_none()
+                && super::bitcode::opt::widen_32_groups()
+                && let Some(host) = self.m.widen_thread_groups(threads, self.group_base)
+            {
+                self.threads = Some(host);
+                self.m.verify_after("widen_thread_groups");
             }
             if super::lower::flag_gates_wanted() {
                 super::lower::note_flag_gates(self.m.flag_gates());

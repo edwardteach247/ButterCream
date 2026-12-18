@@ -1933,6 +1933,16 @@ pub fn live_quads_lowered() -> [u32; 2] {
     lower::take_live_quads()
 }
 
+/// Host thread group of the last emission on this thread when `LARP_WIDEN_32_GROUPS=1` widened it.
+pub fn widened_group() -> Option<[u32; 3]> {
+    bitcode::opt::widened_group()
+}
+
+/// Cross-lane reads deduplicated during the last emission on this thread.
+pub fn lane_reads_deduped() -> u32 {
+    bitcode::opt::lane_reads_deduped()
+}
+
 /// The kills of `container`'s pixel program whose killed lanes go on with their quad
 /// ([`structure::live_quad_sources`]): mask operations whose result an `s_wqm` reads and whose
 /// SCC a branch reads. Zero for any other program, and for one that does not build.
