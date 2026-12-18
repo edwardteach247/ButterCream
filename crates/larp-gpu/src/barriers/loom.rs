@@ -932,9 +932,16 @@ pub(crate) fn dispatch(list: &HostList) {
     let _ = flush_dispatch_slow_for(list, false, held_rt, &[]);
 }
 
+#[inline(always)]
+fn needs_raytracing_flush(has_held_rt: bool, has_pending: bool, has_deferred_gfx: bool) -> bool {
+    has_held_rt || has_pending || has_deferred_gfx
+}
+
 /// `V4-D4`: DXR 1.2 SER `DispatchRays` about to be recorded: settles any held RT
-/// build barrier and flushes buffered barriers while preserving and widening
-/// `SYNC_RAYTRACING` on `SyncAfter` (leaving regular compute [`dispatch`] untouched).
+/// build barrier and flushes buffered barriers (plus any deferred `owed` /
+/// `split_texs` barriers narrowed by earlier regular `Dispatch` calls on a Direct
+/// list) while preserving and widening `SYNC_RAYTRACING` on `SyncAfter` (leaving
+/// regular compute [`dispatch`] untouched).
 /// Returns `true` if a flushed pending global barrier already subsumes
 /// [`super::raytracing_uav_barrier`].
 #[cold]
@@ -949,7 +956,12 @@ pub(crate) fn dispatch_raytracing(list: &HostList) -> bool {
         super::rtpar::settle(list);
         None
     };
-    if held_rt.is_none() && !list.loom.has_pending.load(Acquire) {
+    let s = &list.loom;
+    if !needs_raytracing_flush(
+        held_rt.is_some(),
+        s.has_pending.load(Acquire),
+        s.has_deferred_gfx.load(Acquire),
+    ) {
         return false;
     }
     flush_dispatch_slow_for(list, true, held_rt, &[])
@@ -1166,6 +1178,56 @@ fn push_owed_global(globals: &mut Vec<Global>, wait: Global, graph_on: bool) {
     count(C_DEFERRED, 1);
 }
 
+#[inline]
+fn widen_split_tex_after_rt(t: &mut Texture) {
+    const SHADING_AFTER: u32 = SYNC_DRAW
+        | SYNC_VERTEX_SHADING
+        | SYNC_PIXEL_SHADING
+        | SYNC_ALL_SHADING
+        | SYNC_NON_PIXEL_SHADING
+        | SYNC_COMPUTE_SHADING;
+    if (t.sync[1] & SHADING_AFTER) != 0
+        && (t.sync[1] & (SYNC_ALL | SYNC_SPLIT)) == 0
+        && t.access[1] != ACCESS_NO_ACCESS
+        && (t.access[1] == ACCESS_COMMON || (t.access[1] & !ACCESS_COMPUTE) == 0)
+        && compute_layout(t.layout[1])
+    {
+        t.sync[1] |= SYNC_RAYTRACING;
+    }
+}
+
+/// Drains deferred graphics-side barriers (`owed` and open `split_texs`) before a
+/// Direct-list `DispatchRays` (`#10C`). Returns `true` when `p.split_texs` could
+/// not be absorbed disjointly into `p.textures` and must be emitted via
+/// `p.record_splits(list)` before `p.record_opt`.
+fn prepare_raytracing_deferred(p: &mut Pending, graph_on: bool, has_tail: bool) -> bool {
+    let mut record_splits_first = false;
+    if p.has_splits() {
+        for st in &mut p.split_texs {
+            widen_split_tex_after_rt(st);
+        }
+        if !(graph_on
+            && (!p.is_empty() || p.owed.is_some() || has_tail)
+            && p.try_absorb_splits_into_pending())
+        {
+            record_splits_first = true;
+        }
+    }
+    if let Some(owed) = p.owed.take() {
+        push_owed_global(&mut p.globals, owed.global(), graph_on);
+    }
+    record_splits_first
+}
+
+fn widen_and_check_raytracing(pb: &mut Pending, has_raytracing: bool) -> bool {
+    widen_sync_for_raytracing_side(&mut pb.globals, &mut pb.buffers, &mut pb.textures, 1);
+    if has_raytracing {
+        widen_sync_for_raytracing_side(&mut pb.globals, &mut pb.buffers, &mut pb.textures, 0);
+    }
+    let req = super::raytracing_uav_barrier();
+    pb.globals.iter().any(|g| super::global_subsumed_by(req, *g))
+}
+
 #[cold]
 fn flush_dispatch_slow_for(
     list: &HostList,
@@ -1189,6 +1251,19 @@ fn flush_dispatch_slow_for(
     let mut rt_global_covered = false;
     let mut did_opt = false;
     let graph_on = super::graph::on();
+    // `#10C`: `DispatchRays` executes in `SYNC_RAYTRACING`, not `SYNC_COMPUTE_SHADING`.
+    // Prior regular `Dispatch` calls on a Direct list narrow `SYNC_ALL_SHADING` /
+    // `SYNC_NON_PIXEL_SHADING` into `p.owed` and/or leave open `SYNC_SPLIT` texture
+    // end halves in `p.split_texs`. Drain both unconditionally (even when `p` is
+    // empty or `rt_global_covered` later becomes `true`) and skip re-narrowing or
+    // re-splitting on Direct-list `DispatchRays`.
+    let drain_rt_deferred = for_raytracing && !is_compute_list;
+    if drain_rt_deferred && (p.owed.is_some() || p.has_splits() || s.has_deferred_gfx.load(Relaxed)) {
+        if prepare_raytracing_deferred(&mut p, graph_on, !tail_buffers.is_empty()) {
+            p.record_splits(list);
+        }
+        s.has_deferred_gfx.store(false, Release);
+    }
     if !p.is_empty() {
         let pb = &mut *p;
         if graph_on
@@ -1205,7 +1280,7 @@ fn flush_dispatch_slow_for(
             did_opt = true;
         }
         let mut narrowed = 0u32;
-        if sync_after_compute() {
+        if sync_after_compute() && !drain_rt_deferred {
             let (n, owed) = narrow_sync_after_for_dispatch_target(
                 &mut pb.globals,
                 &mut pb.buffers,
@@ -1226,16 +1301,11 @@ fn flush_dispatch_slow_for(
             }
         }
         if for_raytracing {
-            widen_sync_for_raytracing_side(&mut pb.globals, &mut pb.buffers, &mut pb.textures, 1);
-            if s.has_raytracing.load(Acquire) {
-                widen_sync_for_raytracing_side(&mut pb.globals, &mut pb.buffers, &mut pb.textures, 0);
-            }
-            let req = super::raytracing_uav_barrier();
-            rt_global_covered = pb.globals.iter().any(|g| super::global_subsumed_by(req, *g));
+            rt_global_covered = widen_and_check_raytracing(pb, s.has_raytracing.load(Acquire));
         }
         // `V3-4.4`: split graphics-only-consumer Buffer & Texture barriers into
         // true D3D12 `SYNC_SPLIT` pairs across intervening compute dispatches.
-        if sync_split() && !is_compute_list {
+        if sync_split() && !is_compute_list && !for_raytracing {
             let split_n = split_gfx_only_textures(&mut pb.textures, &mut pb.split_texs, &mut pb.split_tex_bloom);
             if split_n > 0 {
                 count(C_SYNC_SPLIT, u64::from(split_n));
@@ -2147,6 +2217,105 @@ mod tests {
         assert_eq!(narrow_to_compute_target(&mut chain_g, c1, CS_RT), 1);
         assert_eq!(chain_g[0].sync[0], CS_RT);
         assert_eq!(narrow_to_compute_target(&mut chain_g, c1, CS_RT), 0);
+    }
+
+    #[test]
+    fn raytracing_dispatch_flushes_owed_and_split_barriers_from_prior_dispatch() {
+        assert!(!needs_raytracing_flush(false, false, false));
+        assert!(needs_raytracing_flush(true, false, false));
+        assert!(needs_raytracing_flush(false, true, false));
+        assert!(needs_raytracing_flush(false, false, true));
+
+        // 1. Prior regular `Dispatch` narrows `SYNC_ALL_SHADING` (and `SYNC_NON_PIXEL_SHADING`)
+        // to `SYNC_COMPUTE_SHADING`, leaving `owed` with `has_pending == false`.
+        for orig_after in [SYNC_ALL_SHADING, SYNC_NON_PIXEL_SHADING] {
+            let mut globals = [Global {
+                sync: [SYNC_COMPUTE_SHADING, orig_after],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            }];
+            let (n, owed) = narrow_sync_after_for_dispatch(&mut globals, &mut [], &mut [], true);
+            assert_eq!(n, 1);
+            assert_eq!(globals[0].sync[1], SYNC_COMPUTE_SHADING);
+
+            let mut p = Pending::default();
+            p.owed = Some(owed);
+            assert!(p.is_empty());
+
+            // Subsequent `dispatch_raytracing` on a Direct list drains `p.owed` and emits
+            // a global barrier whose `SyncAfter` includes `SYNC_RAYTRACING`.
+            assert!(!prepare_raytracing_deferred(&mut p, true, false));
+            assert!(p.owed.is_none());
+            let _ = widen_and_check_raytracing(&mut p, false);
+            assert_eq!(p.globals.len(), 1);
+            assert_ne!(p.globals[0].sync[1] & SYNC_RAYTRACING, 0);
+            assert_ne!(p.globals[0].sync[1] & SYNC_ALL_SHADING, 0);
+            assert_eq!(p.globals[0].access, [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE]);
+
+            // Graph optimization preserves `SYNC_RAYTRACING` coverage on `SyncAfter`.
+            super::super::graph::optimize_batch_for_opts(
+                &mut p.globals,
+                &mut p.buffers,
+                &mut p.textures,
+                false,
+                false,
+                false,
+            );
+            assert_eq!(p.globals.len(), 1);
+            assert_ne!(super::super::expand_sync(p.globals[0].sync[1]) & SYNC_RAYTRACING, 0);
+        }
+
+        // 2. Open `SYNC_SPLIT` texture end halves and `p.owed` are BOTH drained even when a
+        // pending `SYNC_ALL` barrier causes `rt_global_covered == true`.
+        let srv_split = tex(
+            [SYNC_SPLIT, SYNC_PIXEL_SHADING],
+            [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+            0x500,
+        );
+        let rt_split = tex(
+            [SYNC_SPLIT, SYNC_RENDER_TARGET],
+            [ACCESS_SHADER_RESOURCE, ACCESS_RENDER_TARGET],
+            [LAYOUT_SHADER_RESOURCE, LAYOUT_RENDER_TARGET],
+            0x600,
+        );
+        let mut p = Pending::default();
+        p.push(
+            &[Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] }],
+            &[],
+            &[],
+        );
+        p.owed = Some(Owed {
+            before: SYNC_COMPUTE_SHADING,
+            access_before: ACCESS_UNORDERED_ACCESS,
+            access_after: ACCESS_SHADER_RESOURCE,
+            any_before: false,
+            any_after: false,
+        });
+        p.split_texs.push(srv_split);
+        p.split_texs.push(rt_split);
+        p.split_tex_bloom = ptr_bloom_bits(srv_split.resource) | ptr_bloom_bits(rt_split.resource);
+        assert!(!prepare_raytracing_deferred(&mut p, true, false));
+        assert!(p.owed.is_none());
+        assert!(!p.has_splits());
+        let covered = widen_and_check_raytracing(&mut p, true);
+        assert!(covered);
+        assert_eq!(p.textures.len(), 2);
+        assert_eq!(p.textures[0].sync, [SYNC_SPLIT, SYNC_PIXEL_SHADING | SYNC_RAYTRACING]);
+        // Non-shading render-target split end half is NOT widened with `SYNC_RAYTRACING`.
+        assert_eq!(p.textures[1].sync, [SYNC_SPLIT, SYNC_RENDER_TARGET]);
+
+        // 3. Conflicting split end half forces separate `record_splits` first.
+        let mut p = Pending::default();
+        p.push(&[], &[], &[tex(
+            [SYNC_ALL_SHADING, SYNC_COPY],
+            [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE],
+            [LAYOUT_SHADER_RESOURCE, super::super::LAYOUT_COPY_SOURCE],
+            0x500,
+        )]);
+        p.split_texs.push(srv_split);
+        p.split_tex_bloom = ptr_bloom_bits(srv_split.resource);
+        assert!(prepare_raytracing_deferred(&mut p, true, false));
+        assert_eq!(p.split_texs[0].sync, [SYNC_SPLIT, SYNC_PIXEL_SHADING | SYNC_RAYTRACING]);
     }
 
     #[test]

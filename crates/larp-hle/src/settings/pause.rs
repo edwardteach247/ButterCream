@@ -115,51 +115,131 @@ unsafe extern "C" fn observe_rbf_stream(regs: *mut Regs) {
     let Some(resource) = resources::RESOURCES.iter().find(|r| r.matches(prefix)) else {
         return;
     };
-    let patched = if let Some(patched) = resource.patched.get() {
-        patched
+    let (shadow, buffer) = if let Some(patched) = resource.patched.get() {
+        let buf = patched.to_vec();
+        let filled = buf.len();
+        make_shadow_stream(fields, position, filled, buf)
     } else {
         let Some(read) = READ_STREAM.get() else {
             return;
         };
         let mut staging = vec![0u8; capacity];
         staging[..size].copy_from_slice(first);
+        // `READ_STREAM` (`0x1451d2260`) calls `fiDevice::Read([vtable+0x50])`
+        // with NO explicit offset argument, so reading through a shallow copy
+        // of `fiStream` still advances the shared `fiHandle` cursor. Once
+        // `read` has been invoked, NEVER return without installing a shadow
+        // stream holding the already-read bytes (keeping `fields[0]`/`fields[1]`
+        // so longer modded files refill from the exact offset `fiHandle` sits at).
         let mut reader = fields;
         reader[2] = staging.as_mut_ptr() as u64;
+        let expected = resource.size - position as usize;
         let mut original = vec![0u8; resource.size];
         // SAFETY: copied stream reads from backing reader into `original`.
         let read_count = unsafe {
             read(
                 reader.as_mut_ptr(),
                 original.as_mut_ptr().add(position as usize),
-                (original.len() - position as usize) as u32,
+                expected as u32,
             )
         };
-        if read_count as usize != original.len() - position as usize {
-            tracing::warn!("pause menu: incomplete RBF resource read");
-            return;
+        if read_count as usize != expected {
+            tracing::warn!(
+                read_count = read_count as i32,
+                expected,
+                "pause menu: incomplete RBF resource read; installing fallback shadow stream"
+            );
+            fallback_shadow_stream(fields, position, first, original, read_count, &[])
+        } else {
+            original[..position as usize].copy_from_slice(&first[..position as usize]);
+            if let Some(patched) = resource.patch(&original) {
+                tracing::info!(
+                    bytes = patched.len(),
+                    "pause menu: patched native RBF resource"
+                );
+                let cached = resource.patched.get_or_init(|| patched);
+                let buf = cached.to_vec();
+                let filled = buf.len();
+                make_shadow_stream(fields, position, filled, buf)
+            } else {
+                tracing::warn!(
+                    "pause menu: RBF resource failed its content check; installing fallback shadow stream"
+                );
+                let tail = staging_unread_tail(&reader, &staging, resource.size);
+                fallback_shadow_stream(fields, position, first, original, read_count, tail)
+            }
         }
-        original[..position as usize].copy_from_slice(b"RBF0");
-        let Some(patched) = resource.patch(&original) else {
-            tracing::warn!("pause menu: RBF resource failed its content check");
-            return;
-        };
-        tracing::info!(
-            bytes = patched.len(),
-            "pause menu: patched native RBF resource"
-        );
-        resource.patched.get_or_init(|| patched)
     };
-    let mut buffer = patched.to_vec();
-    let mut shadow = Box::new(fields);
-    shadow[2] = buffer.as_mut_ptr() as u64;
-    shadow[4] = ((buffer.len() as u64) << 32) | u64::from(position);
-    shadow[5] = buffer.len() as u64;
-    // SAFETY: constructor stores rdx as its input stream.
+    // SAFETY: constructor stores rdx as its input stream; `shadow` and `buffer`
+    // stay heap-pinned inside `STREAMS` until `destroy_rbf_reader` releases them.
     unsafe { (*regs).rdx = shadow.as_ptr() as u64 };
     STREAMS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push((shadow, buffer));
+}
+
+/// Builds a heap-pinned `fiStream` shadow copy backed by `buf` while keeping
+/// `fields[0]` (`fiDevice*`) and `fields[1]` (`fiHandle`) intact.
+fn make_shadow_stream(
+    fields: [u64; 6],
+    position: u32,
+    filled: usize,
+    mut buf: Vec<u8>,
+) -> (Box<[u64; 6]>, Vec<u8>) {
+    let mut shadow = Box::new(fields);
+    shadow[2] = buf.as_mut_ptr() as u64;
+    shadow[3] = 0;
+    shadow[4] = ((filled as u64) << 32) | u64::from(position);
+    shadow[5] = buf.len() as u64;
+    (shadow, buf)
+}
+
+/// Returns any unread bytes that `READ_STREAM` buffered ahead into `staging`
+/// beyond `read_end` (possible if a modded file is longer than `resource.size`
+/// and the final read refilled `staging`), when the reader's file offset and
+/// cursor line up exactly with `read_end`.
+fn staging_unread_tail<'a>(reader: &[u64; 6], staging: &'a [u8], read_end: usize) -> &'a [u8] {
+    let r_pos = reader[4] as u32 as usize;
+    let r_size = (reader[4] >> 32) as usize;
+    if r_pos < r_size
+        && r_size <= staging.len()
+        && reader[3].checked_add(r_pos as u64) == Some(read_end as u64)
+    {
+        &staging[r_pos..r_size]
+    } else {
+        &[]
+    }
+}
+
+/// Constructs the fallback shadow `fiStream` after `READ_STREAM` has run and
+/// either returned a short/error count or failed full-content validation.
+fn fallback_shadow_stream(
+    fields: [u64; 6],
+    position: u32,
+    first: &[u8],
+    mut original: Vec<u8>,
+    read_count: u32,
+    tail: &[u8],
+) -> (Box<[u64; 6]>, Vec<u8>) {
+    let pos = position as usize;
+    let expected = original.len().saturating_sub(pos);
+    let (filled, buf) = if (read_count as i32) < 0 {
+        // Error return (e.g. `-1`): keep `filled = first.len()` from the
+        // untouched pre-buffered `first` slice only (`valid_read = 0`).
+        let buf = first.to_vec();
+        (buf.len(), buf)
+    } else {
+        let valid_read = (read_count as usize).min(expected);
+        let filled = pos + valid_read;
+        original[..pos].copy_from_slice(&first[..pos]);
+        original.truncate(filled);
+        if valid_read == expected && !tail.is_empty() {
+            original.extend_from_slice(tail);
+        }
+        (original.len(), original)
+    };
+    make_shadow_stream(fields, position, filled, buf)
 }
 
 unsafe extern "system" fn destroy_rbf_reader(reader: *mut u8) {
@@ -280,5 +360,65 @@ mod tests {
         );
         release_shadow_stream(stream);
         assert!(STREAMS.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn fallback_shadow_stream_handles_mismatch_short_read_and_error() {
+        let fields = [
+            0x1111_0000_0000_0000u64, // fiDevice*
+            0x2222_0000_0000_0001u64, // fiHandle
+            0x3333_0000_0000_0002u64, // original buffer
+            0,                        // file offset
+            (16u64 << 32) | 4,        // filled=16, position=4
+            64u64,                    // capacity=64
+        ];
+        let mut first = vec![0xabu8; 16];
+        first[..4].copy_from_slice(b"RBF0");
+
+        // (a) Hash mismatch after full read (plus optional buffered staging tail).
+        let mut original = vec![0x00u8; 32];
+        original[4..].copy_from_slice(&[0xcdu8; 28]);
+        let (shadow, buf) = fallback_shadow_stream(fields, 4, &first, original, 28, &[0xef, 0x01]);
+        assert_eq!(shadow[0], fields[0]);
+        assert_eq!(shadow[1], fields[1]);
+        assert_eq!(shadow[2], buf.as_ptr() as u64);
+        assert_eq!(shadow[3], 0);
+        assert_eq!(buf.len(), 34);
+        assert_eq!(shadow[4], (34u64 << 32) | 4);
+        assert_eq!(shadow[5], 34);
+        assert_eq!(&buf[..4], b"RBF0");
+        assert_eq!(&buf[4..32], &[0xcdu8; 28]);
+        assert_eq!(&buf[32..34], &[0xef, 0x01]);
+
+        // (b) Short read (EOF at 12 bytes total -> read_count = 8).
+        let mut original = vec![0x99u8; 32];
+        original[4..12].copy_from_slice(&[0x42u8; 8]);
+        let (shadow, buf) = fallback_shadow_stream(fields, 4, &first, original, 8, &[0xff]);
+        assert_eq!(shadow[2], buf.as_ptr() as u64);
+        assert_eq!(shadow[3], 0);
+        assert_eq!(buf.len(), 12);
+        assert_eq!(shadow[4], (12u64 << 32) | 4);
+        assert_eq!(shadow[5], 12);
+        assert_eq!(&buf[..4], b"RBF0");
+        assert_eq!(&buf[4..12], &[0x42u8; 8]);
+
+        // (c) Negative `-1` read error keeps `filled = first.len()` from untouched `first` only.
+        let original = vec![0x77u8; 32];
+        let (shadow, buf) = fallback_shadow_stream(fields, 4, &first, original, (-1i32) as u32, &[]);
+        assert_eq!(shadow[2], buf.as_ptr() as u64);
+        assert_eq!(shadow[3], 0);
+        assert_eq!(buf, first);
+        assert_eq!(shadow[4], (16u64 << 32) | 4);
+        assert_eq!(shadow[5], 16);
+
+        // `staging_unread_tail` returns unread bytes only when offsets align.
+        let staging = [0x10u8, 0x20, 0x30, 0x40];
+        let mut reader = fields;
+        reader[3] = 30;
+        reader[4] = (4u64 << 32) | 2;
+        assert_eq!(staging_unread_tail(&reader, &staging, 32), &[0x30, 0x40]);
+        assert_eq!(staging_unread_tail(&reader, &staging, 31), &[]);
+        reader[4] = (4u64 << 32) | 4;
+        assert_eq!(staging_unread_tail(&reader, &staging, 34), &[]);
     }
 }
