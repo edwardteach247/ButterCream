@@ -544,7 +544,7 @@ impl<T> BufferUsers<T> {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     fn publish(
         &self,
         installed: &mut Installed<T>,
@@ -720,6 +720,8 @@ impl Pending {
     // Use the ordinary placed-buffer maker without dereferencing a title
     // object that may already have been released. Its descriptor words are
     // identical, and the address and width came from the same record.
+    #[cold]
+    #[inline(never)]
     fn for_submit(self, view: View) -> Option<View> {
         let unordered = matches!(view, View::Unordered(..));
         let words = match view {
@@ -1403,6 +1405,7 @@ struct PendingSlot {
 pub(crate) static PAGING_COUNT: AtomicUsize = AtomicUsize::new(0);
 static PAGING_SLOTS: LazyLock<Mutex<HashMap<PagingKey, PendingSlot>>> = LazyLock::new(Mutex::default);
 
+#[cold]
 #[inline(never)]
 fn queue_paging_slot(
     key: PagingKey,
@@ -1420,6 +1423,7 @@ fn queue_paging_slot(
     PAGING_COUNT.store(slots.len(), Release);
 }
 
+#[cold]
 #[inline(never)]
 fn remove_paging_slot(key: PagingKey, ticket: u64) -> bool {
     let mut slots = PAGING_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -4410,6 +4414,8 @@ impl HostHeap {
         pick
     }
 
+    #[cold]
+    #[inline(never)]
     fn lets_go(&self, index: u32, unchanged: bool, view: Option<&View>, heaps: &[usize]) -> Option<usize> {
         let kept = self.kept.clone_at(index as usize)?;
         let heap = crate::poolheap::heap_of(&kept)?;
@@ -4965,6 +4971,7 @@ impl HostHeap {
         }
     }
 
+    #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn make_from_null_slot(
@@ -5206,27 +5213,8 @@ impl HostHeap {
             return None;
         }
         let mut view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
-        let retry_event = retry.map(|_| view.as_ref().is_some_and(crate::texevents::takes));
         let (resolved_retry, source_guard) = if let Some(pending) = retry {
-            let view = view.as_ref()?;
-            // SAFETY: plain device-removal query on live device.
-            if unsafe { host()?.device.GetDeviceRemovedReason() }.is_err() {
-                return None;
-            }
-            match view {
-                View::Placed(false, resource, _) if resource[0] != 1 && retry_event == Some(false) => {
-                    let (resolved, guard) = resolve_placed_retry(view)?;
-                    (Some(resolved), guard)
-                }
-                View::Shader(..) | View::Unordered(..) => {
-                    if let Some(source) = pending.source {
-                        (None, Some(crate::resource::lock_live_texture(source)?))
-                    } else {
-                        (None, None)
-                    }
-                }
-                _ => (None, None),
-            }
+            resolve_paging_retry_cold(pending, view.as_ref()?)?
         } else {
             (None, None)
         };
@@ -5537,7 +5525,7 @@ impl HostHeap {
                     .and_then(|w| w.extent);
                 let mut local_shadow = None;
                 let res = make_with_shadow_ext(
-                    resolved_retry.as_ref().unwrap_or(&view),
+                    resolved_retry.as_deref().unwrap_or(&view),
                     self.cpu(phys),
                     extent,
                     selected.take(),
@@ -7750,6 +7738,7 @@ fn make_with_shadow(
     make_with_shadow_ext(view, at, None, None, out_shadow, &mut failure, bindless, &mut paging)
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn make_with_shadow_ext(
     view: &View,
@@ -8029,6 +8018,7 @@ pub(crate) fn slot_textures_created() -> u64 {
 /// [`make_event`] of what the registry had for the view when it was read
 /// (`crate::texevents` `lookup`; a title slot's making, `judged`: what
 /// `crate::texevents::hold` judged), borrowing `found` without cloning COM refs.
+#[inline(never)]
 fn make_event_found_ref<'a>(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     found: &'a Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
@@ -8112,6 +8102,7 @@ fn make_event_found_ref<'a>(
 /// [`make_event`] of what the registry had for the view when it was read
 /// (`crate::texevents` `lookup`; a title slot's making, `judged`: what
 /// `crate::texevents::hold` judged).
+#[inline(never)]
 fn make_event_found(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     found: Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
@@ -8181,6 +8172,34 @@ pub(crate) static PREVIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 /// Resolves a non-registry placed texture view during a deferred paging retry
 /// while holding `TEXTURES` if cast against a live written title texture
 /// (`57-larp-more-better af6892c`).
+#[cold]
+#[inline(never)]
+fn resolve_paging_retry_cold(
+    pending: &PendingSlot,
+    view: &View,
+) -> Option<(Option<Box<View>>, Option<crate::resource::TextureTable>)> {
+    // SAFETY: plain device-removal query on live device.
+    if unsafe { host()?.device.GetDeviceRemovedReason() }.is_err() {
+        return None;
+    }
+    let retry_event = crate::texevents::takes(view);
+    match view {
+        View::Placed(false, resource, _) if resource[0] != 1 && !retry_event => {
+            let (resolved, guard) = resolve_placed_retry(view)?;
+            Some((Some(Box::new(resolved)), guard))
+        }
+        View::Shader(..) | View::Unordered(..) => {
+            if let Some(source) = pending.source {
+                Some((None, Some(crate::resource::lock_live_texture(source)?)))
+            } else {
+                Some((None, None))
+            }
+        }
+        _ => Some((None, None)),
+    }
+}
+
+#[cold]
 #[inline(never)]
 fn resolve_placed_retry(view: &View) -> Option<(View, Option<crate::resource::TextureTable>)> {
     let View::Placed(false, resource, desc) = view else { return None };
@@ -8390,6 +8409,7 @@ pub(crate) mod texture_check {
 /// Binds `Host`'s 1x1 mid-grey texture at `at` for a plain 2D shader view and
 /// returns it for [`HostHeap::keep_shown`]. Anything else, 2D arrays included
 /// (a one-slice stand-in cannot serve slices past 0), gets [`null_for`].
+#[inline(never)]
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<&'static ID3D12Resource> {
     const TEXTURE2D: u32 = 4;
     let is_2d = match view {
