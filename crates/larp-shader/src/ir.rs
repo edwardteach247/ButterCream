@@ -2400,6 +2400,40 @@ pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
         .map_or_else(Vec::new, |e| e.0.into_iter().map(|(r, _)| r).collect())
 }
 
+/// Whether a VALU opcode preserves part of its old destination VGPR
+/// (accumulator ops, `v_fma_mix{lo,hi}_f16`, or 16-bit/8-bit scalar-result
+/// ops that keep untouched bits of the destination register;
+/// `57-larp-more-better` `af6892c`, W11D+-3).
+pub(crate) fn keeps_dst_bits(name: &str) -> bool {
+    if matches!(
+        name,
+        "v_fmac_f32"
+            | "v_fmac_legacy_f32"
+            | "v_mac_f32"
+            | "v_mac_legacy_f32"
+            | "v_fmac_f16"
+            | "v_mac_f16"
+            | "v_pk_fmac_f16"
+            | "v_dot2c_f32_f16"
+            | "v_dot4c_i32_i8"
+    ) {
+        return true;
+    }
+    if name.starts_with("v_cmp") || name.starts_with("v_pk_") || name.starts_with("v_cvt_pk") {
+        return false;
+    }
+    if name.contains("mixlo") || name.contains("mixhi") {
+        return true;
+    }
+    name.split('_')
+        .find(|t| {
+            t.len() > 1
+                && t[1..].chars().all(|c| c.is_ascii_digit())
+                && matches!(&t[..1], "f" | "i" | "u" | "b")
+        })
+        .is_some_and(|t| t.ends_with("16") || t.ends_with('8'))
+}
+
 /// Maximum hardware VGPR count per GFX10 wave (`crate::fold`).
 pub const MAX_VGPRS: u16 = 256;
 
@@ -2583,6 +2617,11 @@ fn effects(
                     }
                 }
                 "v_div_fmas_f32" | "v_div_fmas_f64" => push_mask(VCC, &mut push_read),
+                _ if keeps_dst_bits(name) => {
+                    if let Some(d @ Operand::Vector { .. }) = &v.dst {
+                        regs(d, &mut push_read)?;
+                    }
+                }
                 _ => {}
             }
             if name.starts_with("v_interp_") || src_indexed || dst_indexed {
