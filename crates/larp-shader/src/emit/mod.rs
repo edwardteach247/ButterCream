@@ -111,6 +111,8 @@ mod counted;
 pub(crate) mod dxc_opt;
 mod exchanges;
 mod f16native;
+#[cfg(any(feature = "host", all(test, windows)))]
+pub mod fp16_probe;
 pub mod hdr_join;
 #[cfg(feature = "host")]
 pub mod host;
@@ -166,12 +168,14 @@ pub use lower::{
     direct_alone, direct_buffers, direct_buffers_srv, direct_cbv, direct_views,
     exchange_pair_enabled, f16_carry_free,
     flag_gates_lowered, global_gfx_rs_enabled, global_root_sig_enabled, hdr_clamp_on,
-    heap_nonuniform_programs, host_amd, host_amd_windows, host_float_bits, host_max_wave, host_native_16bit,
+    heap_nonuniform_programs, host_amd, host_amd_windows, host_float_bits, host_max_wave,
+    host_native_16bit, host_native16,
     host_native_amd, host_nvidia, host_rdna2, host_rt_tier, host_shader_model, host_supports_dxr12,
     host_supports_sm610, host_supports_work_graphs, host_ultra_gi_reflections, host_uses_wave32,
     host_work_graphs_tier, nan_guard_on, packed_t252_enabled, pingpong_exchange_enabled,
     ps_keep_waterfall_enabled, raw_store_i16_enabled, root_views, rv_free_begin, rv_free_end,
-    rv_note_lowered, set_host_amd, set_host_max_wave, set_host_native_16bit, set_host_nvidia,
+    rv_note_lowered, set_host_amd, set_host_max_wave, set_host_native_16bit, set_host_native16,
+    set_host_nvidia,
     set_host_rdna2, set_host_rt_tier, set_host_shader_model, set_host_ultra_gi_reflections,
     set_host_work_graphs_tier, set_ps_keep_waterfall_default, shader_specialize,
     target_shader_model,
@@ -575,6 +579,40 @@ const ALL_FP16_OPTS: u32 = OPT_NATIVE_F16 | OPT_F16_RNE | OPT_F16_OPS | OPT_F16_
 
 pub(crate) fn f16_native_opt() -> bool {
     host_native_16bit() && (shader_opt() & OPT_NATIVE_F16 != 0)
+}
+
+/// What `LARP_HOST_NATIVE16` asks for (`None` when unset or unrecognized;
+/// `02-larpcity` `0a7a86bd`, W11D-7f).
+pub fn native16_env_override() -> Option<bool> {
+    std::env::var("LARP_HOST_NATIVE16").ok().and_then(|v| {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => Some(true),
+            "0" | "off" | "false" | "no" => Some(false),
+            _ => None,
+        }
+    })
+}
+
+/// Resolves whether a host may use probe-verified native 16-bit lowering (`02-larpcity`
+/// `0a7a86bd`, W11D-7f): `checked` is `Some(passed)` after [`fp16_probe::check`] or `None`
+/// offline (where `LARP_HOST_NATIVE16=1` is required).
+pub fn resolve_host_native16(checked: Option<bool>, asked: Option<bool>) -> bool {
+    match (checked, asked) {
+        (_, Some(false)) => false,
+        (Some(passed), _) => passed,
+        (None, asked) => asked == Some(true),
+    }
+}
+
+/// Whether `LARP_SHADER_OPT` enables native 16-bit FP16 lowering (`OPT_NATIVE_F16`).
+pub fn native_f16_asked() -> bool {
+    shader_opt() & OPT_NATIVE_F16 != 0
+}
+
+/// Whether probe-verified native FP16 lowering is active (`02-larpcity` `0a7a86bd`, W11D-7f).
+/// Defaults conservatively to `false` until [`set_host_native16`] reports a passing probe.
+pub fn native_f16() -> bool {
+    native_f16_asked() && host_native16()
 }
 
 pub(crate) fn f16_rne_opt() -> bool {

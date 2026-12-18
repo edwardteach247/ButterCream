@@ -2304,6 +2304,9 @@ pub(super) struct Lower<'a> {
     /// chained `f16` / `v_pk_*_f16` ops stay in native 16-bit registers without
     /// redundant pack/unpack/bitcast round-trips.
     half_vals: FxHashMap<(Value, bool), V>,
+    /// Phis of `half` beside phis of dwords, keyed by `(dword_phi, high, keep_nan_payload)`
+    /// (`02-larpcity` `0a7a86bd`, W11D-7f).
+    half_phis: FxHashMap<(V, bool, bool), V>,
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     pub(super) cur: usize,
@@ -7571,6 +7574,21 @@ pub fn host_native_16bit() -> bool {
     HOST_NATIVE_16BIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// See [`set_host_native16`].
+static HOST_NATIVE16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the host device passed [`super::fp16_probe::check`] (native SM 6.2 `half` rounding,
+/// fused `FMad`, denormals, signed zeros, and all 13 compares match the console). Defaults to
+/// `false` until probed or set (`02-larpcity` `0a7a86bd`, W11D-7f).
+pub fn set_host_native16(on: bool) {
+    HOST_NATIVE16.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The answer of [`set_host_native16`], defaulting conservatively to `false` before probing.
+pub fn host_native16() -> bool {
+    HOST_NATIVE16.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Highest D3D12 shader model reported by the host GPU (`0x66` = 6.6, `0x69` = 6.9, `0x6a` = 6.10).
 static HOST_SHADER_MODEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0x66);
 /// D3D12 raytracing tier reported by the host GPU (`11` = 1.1, `12` = 1.2 SER/OMM).
@@ -9159,6 +9177,7 @@ impl<'a> Lower<'a> {
             vals: FxHashMap::default(),
             floats: FxHashMap::default(),
             half_vals: FxHashMap::default(),
+            half_phis: FxHashMap::default(),
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: HashMap::new(),
@@ -12433,10 +12452,28 @@ impl<'a> Lower<'a> {
                 return self.s.m.bin(c, Bin::Or, r, sign);
             }
             let (half, i16t) = (self.s.m.half(), self.s.m.int(16));
+            if let Some(bits) = self.s.m.float_k(f) {
+                return self.s.m.i32(half_bits(bits.to_bits(), false));
+            }
             let h = self.s.m.cast(c, Cast::FpTrunc, f, half);
             let bits = self.s.m.cast(c, Cast::Bitcast, h, i16t);
             self.s.flags |= flags::NATIVE_16BIT;
-            return self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32);
+            let word = self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32);
+            if super::native_f16() && !self.s.m.is_computed(f) {
+                let x = self.as_int(f);
+                let (k13, k16) = (self.s.m.i32(13), self.s.m.i32(16));
+                let (payload, quiet, sign) =
+                    (self.s.m.i32(0x3FF), self.s.m.i32(0x7E00), self.s.m.i32(0x8000));
+                let t = self.s.m.bin(c, Bin::LShr, x, k13);
+                let t = self.s.m.bin(c, Bin::And, t, payload);
+                let t = self.s.m.bin(c, Bin::Or, t, quiet);
+                let s = self.s.m.bin(c, Bin::LShr, x, k16);
+                let s = self.s.m.bin(c, Bin::And, s, sign);
+                let nan = self.s.m.bin(c, Bin::Or, t, s);
+                let is_nan = self.s.m.cmp(c, pred::UNO, f, f);
+                return self.s.m.select(c, is_nan, nan, word);
+            }
+            return word;
         }
         use super::f16native::{F16Native, f16_native};
         let mode = f16_native();
@@ -20705,7 +20742,10 @@ impl<'a> Lower<'a> {
             Some(h) => h,
             None => {
                 let bits = self.half_src(inst, k)?;
-                self.i32_to_half(bits)
+                self.s
+                    .m
+                    .packed_half(self.cur, bits, false, false, &mut self.half_phis)
+                    .unwrap_or_else(|| self.i32_to_half(bits))
             }
         };
         if v.abs >> k & 1 != 0 {
@@ -20738,7 +20778,10 @@ impl<'a> Lower<'a> {
             Some(h) => h,
             None => {
                 let bits = self.packed_src(inst, k, high, true)?;
-                self.i32_to_half(bits)
+                self.s
+                    .m
+                    .packed_half(self.cur, bits, false, false, &mut self.half_phis)
+                    .unwrap_or_else(|| self.i32_to_half(bits))
             }
         };
         let neg = if high { v.neg_hi } else { v.neg };

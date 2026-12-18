@@ -308,6 +308,9 @@ fn host_profile_hash(omit_rv_switches: bool) -> [u8; 32] {
         hash.update(larp_shader::emit::amd::source().as_bytes());
     }
     hash.update(&[u8::from(larp_shader::emit::host_native_16bit())]);
+    if larp_shader::emit::native_f16() {
+        hash.update(b"native_f16");
+    }
     hash.update(&[u8::from(larp_shader::emit::dxc_opt_active())]);
     if larp_shader::emit::dxc_opt_active()
         && let Some(fp) = larp_shader::emit::dxc_opt_fingerprint()
@@ -353,6 +356,9 @@ fn host_profile_hash(omit_rv_switches: bool) -> [u8; 32] {
         u8::from(larp_shader::emit::host_ultra_gi_reflections()),
     ]);
     for name in larp_shader::SWITCHES {
+        if *name == "LARP_HOST_NATIVE16" {
+            continue;
+        }
         if omit_rv_switches && RV_SWITCHES.contains(name) {
             continue;
         }
