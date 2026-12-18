@@ -7930,8 +7930,8 @@ pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
 ///   NEVER contracting unfused `v_mac`/`v_mad` to `FMad`)
 /// - bit 4: stage-scoped LLVM 3.7 FastMathFlags (`Cs: 0x1F`, `Ps: 0x18`/`0x19`, `Ms/Vs: 0x18`)
 /// - bit 5: hardware `dx.op.legacyF32ToF16` for RTZ f32->f16 packing
-/// - bit 6: `Cs`/`Ps` hardware `dx.op.legacyF32ToF16` for RNE f32->f16, native `med3` in IEEE
-///   mode, 1-op `fract`, and 4-op `trig_turns`
+/// - bit 6: `Cs`/`Ps` native `med3` in IEEE mode, 1-op `fract`, and 4-op `trig_turns`
+///   (RNE f32->f16 stays on exact `use_w6` `fptrunc` because DXIL `legacyF32ToF16` is RTZ)
 /// - bit 7: DXIL `0x19` (`UnsafeAlgebra|nsz|arcp`) on `Ps` and `0x18` (`nsz|arcp`) on `Ms`/`Vs`.
 /// Defaults to `255` (`0b1111_1111`) on NVIDIA and `0` on non-NVIDIA (`resolve_host_float_bits`).
 pub fn host_float_bits() -> u32 {
@@ -20801,6 +20801,27 @@ impl<'a> Lower<'a> {
             .op(self.cur, "tertiary.f16", Attr::ReadNone, f16t, 46, &[a, b, acc])
     }
 
+    /// Whether `half_hsrc` / `packed_hsrc` should keep `packed_half` block-local without
+    /// creating parallel `half` phis (`self.half_phis`) beside live `i32` phis: active on
+    /// `AllBlockLocal` pressure-relief profiles (`Aggressive*` / `AggressiveSinkRematWide`)
+    /// where pure-half joins are retyped in-place by `retype_packed_half_joins`/`retype_half_joins`.
+    #[inline]
+    fn half_unpack_block_local(&self) -> bool {
+        Self::half_unpack_block_local_for(super::by_hash::current_opt_profile())
+    }
+
+    #[inline]
+    fn half_unpack_block_local_for(profile: super::by_hash::OptProfile) -> bool {
+        use super::by_hash::OptProfile;
+        matches!(
+            profile,
+            OptProfile::Aggressive
+                | OptProfile::AggressiveRemat
+                | OptProfile::AggressiveSinkRemat
+                | OptProfile::AggressiveSinkRematWide
+        )
+    }
+
     /// Native SM 6.2/6.6 `half` source `k` of a 16-bit VALU instruction,
     /// hitting `self.half_vals` first to avoid pack/unpack round-trips across
     /// chained `f16` ops, with `abs`/`neg` applied natively in `half`.
@@ -20823,10 +20844,14 @@ impl<'a> Lower<'a> {
             Some(h) => h,
             None => {
                 let bits = self.half_src(inst, k)?;
-                self.s
-                    .m
-                    .packed_half(self.cur, bits, false, false, &mut self.half_phis)
-                    .unwrap_or_else(|| self.i32_to_half(bits))
+                let unpacked = if self.half_unpack_block_local() {
+                    self.s.m.packed_half_local(self.cur, bits, false, false)
+                } else {
+                    self.s
+                        .m
+                        .packed_half(self.cur, bits, false, false, &mut self.half_phis)
+                };
+                unpacked.unwrap_or_else(|| self.i32_to_half(bits))
             }
         };
         if v.abs >> k & 1 != 0 {
@@ -20859,10 +20884,14 @@ impl<'a> Lower<'a> {
             Some(h) => h,
             None => {
                 let bits = self.packed_src(inst, k, high, true)?;
-                self.s
-                    .m
-                    .packed_half(self.cur, bits, false, false, &mut self.half_phis)
-                    .unwrap_or_else(|| self.i32_to_half(bits))
+                let unpacked = if self.half_unpack_block_local() {
+                    self.s.m.packed_half_local(self.cur, bits, false, false)
+                } else {
+                    self.s
+                        .m
+                        .packed_half(self.cur, bits, false, false, &mut self.half_phis)
+                };
+                unpacked.unwrap_or_else(|| self.i32_to_half(bits))
             }
         };
         let neg = if high { v.neg_hi } else { v.neg };
@@ -29022,5 +29051,19 @@ mod w9d_phase2_tests {
         set_test_host_float_bits(prev_hf);
         TEST_NATIVE16.set(prev_n16);
         TEST_NATIVE_16BIT.set(prev_16);
+    }
+
+    #[test]
+    fn half_unpack_block_local_gates_only_all_block_local_profiles() {
+        use super::super::by_hash::OptProfile;
+        assert!(Lower::half_unpack_block_local_for(OptProfile::Aggressive));
+        assert!(Lower::half_unpack_block_local_for(OptProfile::AggressiveRemat));
+        assert!(Lower::half_unpack_block_local_for(OptProfile::AggressiveSinkRemat));
+        assert!(Lower::half_unpack_block_local_for(OptProfile::AggressiveSinkRematWide));
+        assert!(!Lower::half_unpack_block_local_for(OptProfile::Auto));
+        assert!(!Lower::half_unpack_block_local_for(OptProfile::Standard));
+        assert!(!Lower::half_unpack_block_local_for(OptProfile::BalancedSinkRematWide));
+        assert!(!Lower::half_unpack_block_local_for(OptProfile::NoHoistWide));
+        assert!(!Lower::half_unpack_block_local_for(OptProfile::WideLoads));
     }
 }
