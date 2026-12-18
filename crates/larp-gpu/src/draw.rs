@@ -1196,7 +1196,9 @@ pub(crate) struct State {
     /// Per-host-list mirror of the last VBVs/IBV emitted (`LARP_IA_DEDUP`, default ON,
     /// `20-tequila 64ef212`, W11C-2) so redundant `IASetVertexBuffers`/`IASetIndexBuffer`
     /// calls are skipped across title re-binds and `buffer_seq`/frame rollovers.
-    ia_mirror: HostIaMirror,
+    /// Boxed lazily so the 560-byte VBV mirror stays off `State`'s hot cache lines
+    /// on compute/mesh lists that never bind vertex/index buffers.
+    ia_mirror: Option<Box<HostIaMirror>>,
     /// The host copies those recordings named (whether the index buffer's,
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
@@ -2546,7 +2548,9 @@ impl State {
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
-        self.ia_mirror.forget();
+        if let Some(m) = self.ia_mirror.as_deref_mut() {
+            m.forget();
+        }
         self.input_copies.clear();
         self.clear_rect_indirect_cache();
         // The staged slots its lists named may be given back.
@@ -3725,24 +3729,51 @@ enum At {
 /// Where a stage's bind reads a table's list ([`State::table_lists`]): the
 /// root parameter, the list's words (the table's, or the stage's own: the
 /// table's with unsigned twins in place, or longer than the table), and
-/// where they lie.
+/// where they lie. Packed to 32 bytes (32-byte aligned) so inline `starts_buf`
+/// entries in `stage_lists` never straddle 64-byte cache-line boundaries.
 #[derive(Clone, Copy)]
+#[repr(C, align(32))]
 struct Placed {
-    slot: u8,
-    source: Source,
-    len: usize,
     chunk: usize,
     offset: u64,
+    source: Source,
+    len: u32,
+    slot: u8,
 }
 
 #[derive(Clone, Copy)]
 enum Source {
-    Table(At),
-    /// Materialized `slot_words` copy of a table's list (`Built::slot_chunk`).
-    SlotTable(At),
+    TableSlot(u8),
+    TablePersistent(u32),
+    SlotTableSlot(u8),
+    SlotTablePersistent(u32),
     /// From this word of `Scratch::words` on.
-    Own(usize),
+    Own(u32),
 }
+
+impl Source {
+    #[inline(always)]
+    fn table(at: At) -> Self {
+        match at {
+            At::Slot(s) => Self::TableSlot(s),
+            At::Persistent(p) => Self::TablePersistent(p),
+        }
+    }
+
+    #[inline(always)]
+    fn slot_table(at: At) -> Self {
+        match at {
+            At::Slot(s) => Self::SlotTableSlot(s),
+            At::Persistent(p) => Self::SlotTablePersistent(p),
+        }
+    }
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<Source>() == 8);
+    assert!(std::mem::size_of::<Placed>() == 32);
+    assert!(std::mem::align_of::<Placed>() == 32);
+};
 
 /// The staged slots (`crate::descriptor::stage::numbered`) a draw state's
 /// tables named in its host list, a bit each: named (the state's lists
@@ -9052,7 +9083,9 @@ impl State {
         memo.clear_into(reap);
         *input_vertex = None;
         *input_index = None;
-        ia_mirror.forget();
+        if let Some(m) = ia_mirror.as_deref_mut() {
+            m.forget();
+        }
         input_copies.reuse();
         if *has_rect_indirect_cache {
             for slot in rect_indirect_cache.iter_mut() {
@@ -9136,6 +9169,9 @@ impl State {
         bytes += self.built_pool_bytes;
         if self.stage_bind_cache.is_some() {
             bytes += std::mem::size_of::<[[[StageBindCache; STAGE_BIND_WAYS]; 4]; 2]>();
+        }
+        if self.ia_mirror.is_some() {
+            bytes += std::mem::size_of::<HostIaMirror>();
         }
         if let Some(built) = &self.lent {
             bytes += std::mem::size_of::<Built>() + built.retained_bytes();
@@ -9413,7 +9449,7 @@ fn stage_lists_lone_table(
         starts.push(Placed {
             slot: span.slot,
             source: Source::Own(0),
-            len: span.words,
+            len: span.words as u32,
             chunk: 0,
             offset: 0,
         });
@@ -9429,7 +9465,8 @@ fn stage_lists_lone_table(
     }
 }
 
-#[inline(always)]
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn stage_lists_fast_slot_table(
     b: &Built,
@@ -9437,7 +9474,7 @@ fn stage_lists_fast_slot_table(
     reads: Reads<'_>,
     at: At,
     slot: u8,
-    len: usize,
+    len: u32,
     needs_strip: bool,
     needs_slot_views: bool,
     no_byte_slots: bool,
@@ -9450,7 +9487,7 @@ fn stage_lists_fast_slot_table(
     {
         return Some(Placed {
             slot,
-            source: Source::SlotTable(at),
+            source: Source::slot_table(at),
             len,
             chunk: b.slot_chunk,
             offset: b.slot_offset,
@@ -9483,7 +9520,7 @@ fn stage_lists_fast_slot_table(
         if need_mask == 0 && !needs_strip {
             return Some(Placed {
                 slot,
-                source: Source::Table(at),
+                source: Source::table(at),
                 len,
                 chunk: b.chunk,
                 offset: b.offset,
@@ -9492,7 +9529,7 @@ fn stage_lists_fast_slot_table(
         if need_mask == b.slot_mask {
             return Some(Placed {
                 slot,
-                source: Source::SlotTable(at),
+                source: Source::slot_table(at),
                 len,
                 chunk: b.slot_chunk,
                 offset: b.slot_offset,
@@ -9528,6 +9565,9 @@ impl State {
         if let Some(h) = hp {
             self.resolved_pipeline = (next, Some(h));
             self.pipeline_traces = (next, h.traces_structures);
+            if !h.stages.is_empty() {
+                prefetch_t0(h.stages.as_ptr());
+            }
         } else {
             self.resolved_pipeline = (0, None);
             self.pipeline_traces = (0, false);
@@ -10603,7 +10643,9 @@ impl State {
         self.host_heaps_staged = false;
         self.input_vertex = None;
         self.input_index = None;
-        self.ia_mirror.forget();
+        if let Some(m) = self.ia_mirror.as_deref_mut() {
+            m.forget();
+        }
         self.ff_host_set = 0;
         self.host_topology = 0;
         let mut dirty = FF_TARGETS; // Always restore targets (or clear to 0 targets after twin_out/foreign).
@@ -10956,7 +10998,12 @@ impl State {
                 // SAFETY: `views[..count]` was zeroed and initialized; an open list with live host buffers.
                 unsafe {
                     let slice = std::slice::from_raw_parts(views.as_ptr().cast::<D3D12_VERTEX_BUFFER_VIEW>(), count);
-                    if !ia_dedup_enabled() || self.ia_mirror.need_vb(list.id(), slice) {
+                    if !ia_dedup_enabled()
+                        || self
+                            .ia_mirror
+                            .get_or_insert_with(HostIaMirror::new_boxed)
+                            .need_vb(list.id(), slice)
+                    {
                         l.IASetVertexBuffers(0, Some(slice));
                     }
                     let track = count.min(MDEI_VBV_SLOTS_TRACKED);
@@ -10990,7 +11037,12 @@ impl State {
                 Format: DXGI_FORMAT(v.format as i32),
             };
             // SAFETY: an open list; the view names a live host buffer.
-            if !ia_dedup_enabled() || self.ia_mirror.need_ib(list.id(), &view) {
+            if !ia_dedup_enabled()
+                || self
+                    .ia_mirror
+                    .get_or_insert_with(HostIaMirror::new_boxed)
+                    .need_ib(list.id(), &view)
+            {
                 unsafe { l.IASetIndexBuffer(Some(&view)) };
             }
             self.mdei_run.last_bound_ibv = view;
@@ -11283,6 +11335,10 @@ impl State {
         let mut bound_lists: Option<Option<BoundLists<'_>>> = None;
         let mut stage_counts: Option<Counts> = None;
         let mut stage_ctx_cache: Option<crate::descriptor::stage::StageLookupCtx> = None;
+        if let Some(s0) = p.stages.first() {
+            prefetch_t0(s0.translated());
+            prefetch_t0(&*s0.plan);
+        }
         let bflags = bind_flags();
         let pack_t252 = (bflags & BIND_FLAG_PACKED_T252) != 0;
         let w4_stats = (bflags & BIND_FLAG_W4_STATS) != 0;
@@ -14837,7 +14893,7 @@ impl State {
             } else if c != chunk_state.0 {
                 chunk_state.1 = false;
             }
-            starts.push(Placed { slot, source: Source::Table(at), len, chunk: c, offset: built.offset });
+            starts.push(Placed { slot, source: Source::table(at), len: len as u32, chunk: c, offset: built.offset });
         } else if twins.is_empty()
             && frame_word.is_none()
             && reach as usize <= len
@@ -14852,7 +14908,7 @@ impl State {
             } else if c != chunk_state.0 {
                 chunk_state.1 = false;
             }
-            starts.push(Placed { slot, source: Source::SlotTable(at), len, chunk: c, offset: built.slot_offset });
+            starts.push(Placed { slot, source: Source::slot_table(at), len: len as u32, chunk: c, offset: built.slot_offset });
         } else {
             if reach > built.count {
                 once!(
@@ -14933,10 +14989,16 @@ impl State {
                 } else if chunk != chunk_state.0 {
                     chunk_state.1 = false;
                 }
-                starts.push(Placed { slot, source: Source::SlotTable(at), len, chunk, offset });
+                starts.push(Placed { slot, source: Source::slot_table(at), len: len as u32, chunk, offset });
             } else {
                 chunk_state.1 = false;
-                starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
+                starts.push(Placed {
+                    slot,
+                    source: Source::Own(start as u32),
+                    len: (words.len() - start) as u32,
+                    chunk: 0,
+                    offset: 0,
+                });
             }
         }
         Some(())
@@ -14956,7 +15018,7 @@ impl State {
             let (chunk, offset, _) = self.put(list, heap_key, host, words)?;
             for p in starts.iter_mut() {
                 if let Source::Own(start) = p.source {
-                    (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
+                    (p.chunk, p.offset) = (chunk, offset + u64::from(start) * 4);
                 }
             }
         }
@@ -14968,39 +15030,52 @@ impl State {
         // lists in the first chunk, then those in the second.
         let mut target = starts.iter().find(|p| matches!(p.source, Source::Own(_))).unwrap_or(&starts[0]).chunk;
         for _ in 0..3 {
-            let away: usize = starts.iter().filter(|p| p.chunk != target).map(|p| p.len).sum();
+            let away: usize = starts.iter().filter(|p| p.chunk != target).map(|p| p.len as usize).sum();
             if away == 0 {
                 break;
             }
             let (chunk, offset, to, ring_quad) = self.place(list, heap_key, host, away)?;
             let mut at = 0;
             for p in starts.iter_mut().filter(|p| p.chunk != target) {
+                let p_len = p.len as usize;
                 {
                     let from: &[u32] = match p.source {
-                        Source::Table(table) => self.built_ref(compute, table).word_slice(),
-                        Source::SlotTable(table) => &self.built_ref(compute, table).slot_words,
-                        Source::Own(start) => &words[start..start + p.len],
+                        Source::TableSlot(s) => self.built_ref(compute, At::Slot(s)).word_slice(),
+                        Source::TablePersistent(id) => self.built_ref(compute, At::Persistent(id)).word_slice(),
+                        Source::SlotTableSlot(s) => &self.built_ref(compute, At::Slot(s)).slot_words,
+                        Source::SlotTablePersistent(id) => &self.built_ref(compute, At::Persistent(id)).slot_words,
+                        Source::Own(start) => &words[start as usize..start as usize + p_len],
                     };
                     // SAFETY: room for `away` words at `to`, of the list's
                     // scratch memory, which nothing else writes; `at` and
                     // the list's length are within it.
-                    unsafe { copy_u32_seq_inline(from.as_ptr(), to.add(at), p.len) };
+                    unsafe { copy_u32_seq_inline(from.as_ptr(), to.add(at), p_len) };
                 }
                 (p.chunk, p.offset) = (chunk, offset + at as u64 * 4);
                 match p.source {
-                    Source::Table(table) => {
-                        let built = self.built_existing_mut(compute, table);
+                    Source::TableSlot(s) => {
+                        let built = self.built_existing_mut(compute, At::Slot(s));
                         (built.chunk, built.offset, built.ring_quad_abs) = (p.chunk, p.offset, ring_quad);
                         crate::tablefill::add(crate::tablefill::N::Copied, 1);
                     }
-                    Source::SlotTable(table) => {
-                        let built = self.built_existing_mut(compute, table);
+                    Source::TablePersistent(id) => {
+                        let built = self.built_existing_mut(compute, At::Persistent(id));
+                        (built.chunk, built.offset, built.ring_quad_abs) = (p.chunk, p.offset, ring_quad);
+                        crate::tablefill::add(crate::tablefill::N::Copied, 1);
+                    }
+                    Source::SlotTableSlot(s) => {
+                        let built = self.built_existing_mut(compute, At::Slot(s));
+                        (built.slot_chunk, built.slot_offset) = (p.chunk, p.offset);
+                        crate::tablefill::add(crate::tablefill::N::Copied, 1);
+                    }
+                    Source::SlotTablePersistent(id) => {
+                        let built = self.built_existing_mut(compute, At::Persistent(id));
                         (built.slot_chunk, built.slot_offset) = (p.chunk, p.offset);
                         crate::tablefill::add(crate::tablefill::N::Copied, 1);
                     }
                     Source::Own(_) => {}
                 }
-                at += p.len;
+                at += p_len;
             }
             target = chunk;
         }
@@ -15018,9 +15093,11 @@ impl State {
     ) -> Option<(u64, u32)> {
         let StageListsPackReq { list, host, heap_key, compute } = *req;
         let from: &[u32] = match p.source {
-            Source::Table(table) => self.built_ref(compute, table).word_slice(),
-            Source::SlotTable(table) => &self.built_ref(compute, table).slot_words,
-            Source::Own(start) => &words[start..start + p.len],
+            Source::TableSlot(s) => self.built_ref(compute, At::Slot(s)).word_slice(),
+            Source::TablePersistent(id) => self.built_ref(compute, At::Persistent(id)).word_slice(),
+            Source::SlotTableSlot(s) => &self.built_ref(compute, At::Slot(s)).slot_words,
+            Source::SlotTablePersistent(id) => &self.built_ref(compute, At::Persistent(id)).slot_words,
+            Source::Own(start) => &words[start as usize..start as usize + p.len as usize],
         };
         let padded = span.padded(from, host.title_null());
         let (chunk, at, _) = self.put(list, heap_key, host, &padded)?;
@@ -15259,8 +15336,8 @@ impl State {
                     } else if !needs_strip && no_byte_slots {
                         Some(Placed {
                             slot,
-                            source: Source::Table(at),
-                            len,
+                            source: Source::table(at),
+                            len: len as u32,
                             chunk: b.chunk,
                             offset: b.offset,
                         })
@@ -15271,7 +15348,7 @@ impl State {
                             reads,
                             at,
                             slot,
-                            len,
+                            len as u32,
                             needs_strip,
                             needs_slot_views,
                             no_byte_slots,
@@ -15331,8 +15408,8 @@ impl State {
                 {
                     Some(Placed {
                         slot,
-                        source: Source::Table(at),
-                        len: built.word_len,
+                        source: Source::table(at),
+                        len: built.word_len as u32,
                         chunk: built.chunk,
                         offset: built.offset,
                     })
@@ -15402,9 +15479,11 @@ impl State {
                 for &(dword, end, computed) in &table_plan.constant_reads {
                     let k = (dword / 8) as usize;
                     let word = match placed.source {
-                        Source::Table(at) => self.built_ref(compute, at).word_slice().get(k).copied(),
-                        Source::SlotTable(at) => self.built_ref(compute, at).slot_words.get(k).copied(),
-                        Source::Own(start) => words[start..start + placed.len].get(k).copied(),
+                        Source::TableSlot(s) => self.built_ref(compute, At::Slot(s)).word_slice().get(k).copied(),
+                        Source::TablePersistent(id) => self.built_ref(compute, At::Persistent(id)).word_slice().get(k).copied(),
+                        Source::SlotTableSlot(s) => self.built_ref(compute, At::Slot(s)).slot_words.get(k).copied(),
+                        Source::SlotTablePersistent(id) => self.built_ref(compute, At::Persistent(id)).slot_words.get(k).copied(),
+                        Source::Own(start) => words[start as usize..start as usize + placed.len as usize].get(k).copied(),
                     };
                     if word.is_some_and(|w| w & larp_shader::emit::CONSTANTS_IN_HEAP != 0)
                         && let Some(View::Constant(address, size)) = crate::descriptor::view(table + k as u64 * 32)
@@ -15443,9 +15522,11 @@ impl State {
         if crate::shows::stale_any() {
             for p in starts_slice.iter() {
                 let list_words: &[u32] = match p.source {
-                    Source::Table(table) => self.built_ref(compute, table).word_slice(),
-                    Source::SlotTable(table) => &self.built_ref(compute, table).slot_words,
-                    Source::Own(start) => &words_slice[start..start + p.len],
+                    Source::TableSlot(s) => self.built_ref(compute, At::Slot(s)).word_slice(),
+                    Source::TablePersistent(id) => self.built_ref(compute, At::Persistent(id)).word_slice(),
+                    Source::SlotTableSlot(s) => &self.built_ref(compute, At::Slot(s)).slot_words,
+                    Source::SlotTablePersistent(id) => &self.built_ref(compute, At::Persistent(id)).slot_words,
+                    Source::Own(start) => &words_slice[start as usize..start as usize + p.len as usize],
                 };
                 crate::shows::listed(list_words, |slot| host.cpu(unpack_table_slot(slot)).ptr, || program_of(self.pipeline, t));
             }
@@ -15475,7 +15556,7 @@ impl State {
         };
         if let Some(span) = fixed_list {
             let p = starts_slice.first()?;
-            let bound = match span.binding(view.base, view.width, p.offset, p.len) {
+            let bound = match span.binding(view.base, view.width, p.offset, p.len as usize) {
                 Some(b) => b,
                 None => {
                     let pack_req = StageListsPackReq { list, host, heap_key, compute };
@@ -18823,7 +18904,9 @@ impl State {
         if cpu_rects {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
-            self.ia_mirror.forget_vb();
+            if let Some(m) = self.ia_mirror.as_deref_mut() {
+                m.forget_vb();
+            }
         }
         if ran {
             crate::barriers::loom_work(list);
@@ -20539,7 +20622,7 @@ impl State {
     }
 
     #[cfg(not(feature = "diagnostics"))]
-    #[inline(always)]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn prepare_indirect_draw(
         &mut self,
@@ -21469,11 +21552,15 @@ impl State {
         }
         if union_vbv_len > 0 {
             self.input_vertex = None;
-            self.ia_mirror.forget_vb();
+            if let Some(m) = self.ia_mirror.as_deref_mut() {
+                m.forget_vb();
+            }
         }
         if union_has_ibv {
             self.input_index = None;
-            self.ia_mirror.forget_ib();
+            if let Some(m) = self.ia_mirror.as_deref_mut() {
+                m.forget_ib();
+            }
         }
         self.invalidate_last_draw();
         self.finish_mdei_flush(list, kind, compute, writes_uav);
@@ -21862,11 +21949,15 @@ impl State {
         }
         if vbv_count > 0 {
             self.input_vertex = None;
-            self.ia_mirror.forget_vb();
+            if let Some(m) = self.ia_mirror.as_deref_mut() {
+                m.forget_vb();
+            }
         }
         if has_ibv {
             self.input_index = None;
-            self.ia_mirror.forget_ib();
+            if let Some(m) = self.ia_mirror.as_deref_mut() {
+                m.forget_ib();
+            }
         }
         self.invalidate_last_draw();
 
@@ -22044,10 +22135,22 @@ fn ia_dedup_for(raw: Option<&str>) -> bool {
     !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
-#[inline]
+#[inline(always)]
 fn ia_dedup_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| ia_dedup_for(std::env::var("LARP_IA_DEDUP").ok().as_deref()))
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        let on = ia_dedup_for(std::env::var("LARP_IA_DEDUP").ok().as_deref());
+        STATE.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    init()
 }
 
 #[derive(Clone, Copy, Default)]
@@ -22059,6 +22162,11 @@ struct HostIaMirror {
 }
 
 impl HostIaMirror {
+    #[cold]
+    #[inline(never)]
+    fn new_boxed() -> Box<Self> {
+        Box::default()
+    }
     #[inline]
     fn forget(&mut self) {
         self.known_vb = 0;
@@ -22152,11 +22260,17 @@ fn order_window_visibility_cold(list: &HostList) {
 /// returns early before `rr::hit::snapshot` takes ownership (`57-larp-more-better af6892c`).
 struct RrResolveGuard(Option<u64>);
 
+#[cold]
+#[inline(never)]
+fn invalidate_rr_resolve_cold(frame: u64) {
+    crate::rr::hit::invalidate_for_frame(frame);
+}
+
 impl Drop for RrResolveGuard {
-    #[inline]
+    #[inline(always)]
     fn drop(&mut self) {
         if let Some(frame) = self.0 {
-            crate::rr::hit::invalidate_for_frame(frame);
+            invalidate_rr_resolve_cold(frame);
         }
     }
 }
@@ -24213,7 +24327,9 @@ impl LogicalState {
         s.index = self.index;
         s.input_vertex = None;
         s.input_index = None;
-        s.ia_mirror.forget();
+        if let Some(m) = s.ia_mirror.as_deref_mut() {
+            m.forget();
+        }
         if self.targets_set {
             s.set_targets_resolved(
                 &self.target_handles,
@@ -24459,11 +24575,20 @@ impl State {
         Some((source, cbv_refl_size))
     }
 
-    #[inline]
+    #[inline(always)]
     fn arm_rr_resolve_guard(&self) -> RrResolveGuard {
+        if crate::dlss::rr_active() {
+            self.arm_rr_resolve_guard_cold()
+        } else {
+            RrResolveGuard(None)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn arm_rr_resolve_guard_cold(&self) -> RrResolveGuard {
         RrResolveGuard(
-            (crate::dlss::rr_active()
-                && crate::rr::hit::wanted()
+            (crate::rr::hit::wanted()
                 && crate::pipeline::first_program_is(self.pipeline as This, crate::rr::hit::RESOLVE))
             .then(crate::frame::current),
         )
@@ -24491,7 +24616,9 @@ impl State {
         self.host_heaps_staged = false;
         self.input_vertex = None;
         self.input_index = None;
-        self.ia_mirror.forget();
+        if let Some(m) = self.ia_mirror.as_deref_mut() {
+            m.forget();
+        }
         self.ff_host_set = 0;
         self.host_topology = 0;
         let mut dirty = FF_TARGETS;
