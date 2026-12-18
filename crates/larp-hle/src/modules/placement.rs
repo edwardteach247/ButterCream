@@ -568,15 +568,70 @@ fn overflow_lesser_cores_mask(allowed: u64) -> u64 {
     split_lesser_cores(lesser, share).0
 }
 
+/// Warm-cache fallback frame threshold before `LARP_BULK_CORES=after_warm`
+/// transitions bulk pools to E-cores (matches `dstorage`'s 180-frame boot window
+/// so pools stay unpinned through splash screens and initial world streaming).
+const WARM_FALLBACK_FRAMES: u64 = 180;
+
+#[inline]
+fn warm_over_state(holding_input: bool, seen_hold: bool, frame: u64) -> (bool, bool) {
+    if holding_input {
+        return (false, true);
+    }
+    (seen_hold || frame >= WARM_FALLBACK_FRAMES, seen_hold)
+}
+
 fn warm_over() -> bool {
     static SEEN_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if larp_gpu::pipeline::holding_input() {
+    let (over, next_seen) = warm_over_state(
+        larp_gpu::pipeline::holding_input(),
+        SEEN_HOLD.load(Relaxed),
+        larp_gpu::frame::current(),
+    );
+    if next_seen {
         SEEN_HOLD.store(true, Relaxed);
-        return false;
     }
-    // On warm-cache boots `holding_input()` never triggers; flip true once
-    // rendering is underway (>= 30 presented frames) so bulk pools actually pin.
-    SEEN_HOLD.load(Relaxed) || larp_gpu::frame::current() >= 30
+    over
+}
+
+/// Decides whether a dynamically-managed bulk worker thread should transition
+/// affinity: `Some(true)` pins to `slow_cores()`, `Some(false)` restores its
+/// pre-pin process affinity mask, and `None` leaves affinity unchanged.
+#[inline]
+fn next_bulk_pin_action(
+    mode: BulkMode,
+    warm: bool,
+    currently_pinned: bool,
+    want_pinned: bool,
+) -> Option<bool> {
+    match mode {
+        BulkMode::Off => currently_pinned.then_some(false),
+        BulkMode::On => (!currently_pinned).then_some(true),
+        BulkMode::AfterWarm => {
+            if !warm {
+                return currently_pinned.then_some(false);
+            }
+            if want_pinned != currently_pinned {
+                Some(want_pinned)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn log_bulk_pin_once(pool: &'static str, before: usize, mask: usize) {
+    static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.contains(&pool) {
+        said.push(pool);
+        tracing::info!(
+            pool,
+            before = listed(before as u64),
+            now = listed(mask as u64),
+            "bulk cores: pinned pool workers to slow/E-cores (LARP_BULK_CORES=0 disables)"
+        );
+    }
 }
 
 /// Pins the calling bulk worker thread of `pool` to E-cores (`slow_cores()`)
@@ -601,16 +656,50 @@ pub fn bulk_thread(pool: &'static str) {
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     let before = set(current_thread(), mask);
     if before != 0 {
-        static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if !said.contains(&pool) {
-            said.push(pool);
-            tracing::info!(
-                pool,
-                before = listed(before as u64),
-                now = listed(mask as u64),
-                "bulk cores: pinned pool workers to slow/E-cores (LARP_BULK_CORES=0 disables)"
-            );
+        log_bulk_pin_once(pool, before, mask);
+    }
+}
+
+/// Like [`bulk_thread`], but in default `LARP_BULK_CORES=after_warm` mode lets
+/// streaming workers (`dstorage` bulk) temporarily release their E-core affinity
+/// back to the process mask while a deep streaming backlog drains (still at
+/// `BELOW_NORMAL` priority, never preempting `NORMAL`/`ABOVE_NORMAL` frame
+/// threads), then re-pin cleanly once calm. Zero syscalls on non-hybrid CPUs or
+/// when steady.
+pub(crate) fn bulk_thread_dynamic(pool: &'static str, want_pinned: bool) {
+    thread_local! {
+        // 0 = unpinned, 1 = pinned to slow_cores, 2 = permanently inactive
+        static STATE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+        static SAVED_MASK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    let state = STATE.get();
+    if state == 2 {
+        return;
+    }
+    let mode = bulk_mode();
+    let Some(mask) = slow_cores().filter(|_| matches!(mode, BulkMode::On | BulkMode::AfterWarm)) else {
+        STATE.set(2);
+        return;
+    };
+    let currently_pinned = state == 1;
+    let warm = mode == BulkMode::On || warm_over();
+    let Some(action) = next_bulk_pin_action(mode, warm, currently_pinned, want_pinned) else {
+        return;
+    };
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    if action {
+        let before = set(current_thread(), mask);
+        if before != 0 {
+            if SAVED_MASK.get() == 0 {
+                SAVED_MASK.set(before);
+            }
+            STATE.set(1);
+            log_bulk_pin_once(pool, before, mask);
+        }
+    } else {
+        let restore = SAVED_MASK.get();
+        if restore != 0 && set(current_thread(), restore) != 0 {
+            STATE.set(0);
         }
     }
 }
@@ -1573,5 +1662,29 @@ mod tests {
         assert_eq!(cap_title_priority(PRIORITY_ABOVE_NORMAL), PRIORITY_ABOVE_NORMAL);
         assert_eq!(cap_title_priority(0), 0);
         assert_eq!(cap_title_priority(PRIORITY_TIME_CRITICAL), PRIORITY_TIME_CRITICAL);
+    }
+
+    #[test]
+    fn bulk_pin_waits_past_boot_splash_and_unpins_on_backlog_in_after_warm() {
+        use super::{BulkMode, WARM_FALLBACK_FRAMES, next_bulk_pin_action, warm_over_state};
+        // Splash/boot frames before 180 stay unpinned so initial streaming uses all cores.
+        assert_eq!(warm_over_state(false, false, 30), (false, false));
+        assert_eq!(warm_over_state(false, false, WARM_FALLBACK_FRAMES - 1), (false, false));
+        assert_eq!(warm_over_state(false, false, WARM_FALLBACK_FRAMES), (true, false));
+        // Shader warm (`holding_input=true`) defers pinning and flips immediately once released.
+        assert_eq!(warm_over_state(true, false, 200), (false, true));
+        assert_eq!(warm_over_state(false, true, 5), (true, true));
+
+        // `AfterWarm`: stays unpinned while warming, pins when calm, unpins during deep backlog.
+        assert_eq!(next_bulk_pin_action(BulkMode::AfterWarm, false, false, true), None);
+        assert_eq!(next_bulk_pin_action(BulkMode::AfterWarm, true, false, true), Some(true));
+        assert_eq!(next_bulk_pin_action(BulkMode::AfterWarm, true, true, true), None);
+        assert_eq!(next_bulk_pin_action(BulkMode::AfterWarm, true, true, false), Some(false));
+        assert_eq!(next_bulk_pin_action(BulkMode::AfterWarm, true, false, false), None);
+        // Explicit `On` always pins; `Off` never pins.
+        assert_eq!(next_bulk_pin_action(BulkMode::On, false, false, false), Some(true));
+        assert_eq!(next_bulk_pin_action(BulkMode::On, true, true, false), None);
+        assert_eq!(next_bulk_pin_action(BulkMode::Off, true, false, true), None);
+        assert_eq!(next_bulk_pin_action(BulkMode::Off, true, true, true), Some(false));
     }
 }
