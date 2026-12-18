@@ -34293,7 +34293,45 @@ impl Host {
             let hdr_composite = !sl_valid_hwnd && !xefg_live && over.len() == 1 && crate::hdr::hdr_active();
             let sharpen_present = crate::dlss::upscaler() == crate::dlss::OWN && crate::sharpen::strength() > 0.0;
             let want_copy_first = whole && !hdr_composite;
-            let reads = if want_copy_first && !sharpen_present {
+            let capture_wanted = crate::capture::wanted(frame);
+            let shot_mode = crate::screenshot::take();
+            let srv_allowed = (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == D3D12_RESOURCE_FLAG_NONE
+                && (desc.Format == format
+                    || matches!(
+                        desc.Format,
+                        DXGI_FORMAT_R8G8B8A8_TYPELESS
+                            | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                            | DXGI_FORMAT_B8G8R8A8_TYPELESS
+                            | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                            | DXGI_FORMAT_R10G10B10A2_TYPELESS
+                            | DXGI_FORMAT_R16G16B16A16_TYPELESS
+                    ));
+            #[cfg(feature = "diagnostics")]
+            let diag_overlay_fold_blocked = slot.is_none() || crate::passrec::on();
+            #[cfg(not(feature = "diagnostics"))]
+            let diag_overlay_fold_blocked = false;
+            let try_fold_overlay = can_fold_present_overlay(
+                want_copy_first,
+                over.is_empty(),
+                sl_valid_hwnd,
+                xefg_live,
+                read_now,
+                shot_mode.is_some(),
+                srv_allowed,
+                crate::overlay::shown(),
+                diag_overlay_fold_blocked,
+            ) && crate::planes::overlay_composite_ready(self, format);
+            let (mut folded_overlay, overlay_empty_skip) = if try_fold_overlay {
+                match crate::overlay::prepare_composite(self, list, format, width, height) {
+                    crate::overlay::CompositePrep::Fold(snap) => (Some(snap), false),
+                    crate::overlay::CompositePrep::Empty => (None, true),
+                    crate::overlay::CompositePrep::Opaque => (None, false),
+                }
+            } else {
+                (None, false)
+            };
+            let fold_overlay = folded_overlay.is_some();
+            let reads = if want_copy_first && !sharpen_present && !fold_overlay {
                 crate::barriers::ACCESS_COPY_SOURCE
             } else {
                 crate::barriers::ACCESS_SHADER_RESOURCE
@@ -34327,7 +34365,7 @@ impl Host {
             } else {
                 None
             };
-            let copy_first = want_copy_first && (!sharpen_present || sharpened.is_some());
+            let copy_first = want_copy_first && (!sharpen_present || sharpened.is_some()) && !fold_overlay;
             let scene_tex: &ID3D12Resource = sharpened.as_ref().unwrap_or(texture);
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
@@ -34337,31 +34375,56 @@ impl Host {
                 list.ResourceBarrier(&[transition(&back, *state, next)]);
                 *state = next;
             };
+            let mut overlay: Option<Vec<crate::overlay::Held>> = None;
+            let mut overlay_done = false;
             let mut composed = false;
-            if copy_first {
-                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                list.CopyResource(&back, scene_tex);
-            }
-            if drawn {
-                to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                composed = !copy_first
-                    && !sl_valid_hwnd
-                    && !xefg_live
-                    && match &over[..] {
-                        [(ui, viewed, ui_flags, _)] => crate::planes::record_composite(
+            if let Some(snap) = folded_overlay.take() {
+                if crate::planes::record_with_overlay(
+                    self,
+                    list,
+                    &back,
+                    &mut state,
+                    [width, height],
+                    format,
+                    (scene_tex, format),
+                    &snap.primary,
+                ) {
+                    let mut held = Vec::with_capacity(if snap.has_remaining { 3 } else { 1 });
+                    held.push(snap.primary.held);
+                    if snap.has_remaining
+                        && let Some(more) = crate::overlay::record_after(
                             self,
                             list,
                             &back,
-                            [width, height],
+                            &mut state,
                             format,
-                            (scene_tex, format),
-                            (&ui.texture, *viewed),
-                            *ui_flags,
-                        ),
-                        _ => false,
-                    };
-                if !composed && !copy_first {
-                    crate::planes::record(
+                            width,
+                            height,
+                            snap.after,
+                        )
+                    {
+                        held.extend(more);
+                    }
+                    overlay = Some(held);
+                    overlay_done = true;
+                } else {
+                    // Graceful fallback if `planes` declined the composite pipeline:
+                    // finish any pending non-ReBAR `CardSlot` barrier + scene draw,
+                    // then let `overlay::record` render normally below.
+                    if snap.primary.needs_psr_barrier {
+                        list.ResourceBarrier(&[
+                            transition(
+                                &snap.primary.buffer,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                            ),
+                            transition(&back, state, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                        ]);
+                        state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                    } else {
+                        to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    }
+                    let _ = crate::planes::record(
                         self,
                         list,
                         &back,
@@ -34372,6 +34435,44 @@ impl Host {
                         false,
                         crate::planes::UiFlags::default(),
                     );
+                    overlay = Some(vec![snap.primary.held]);
+                }
+            } else {
+                if copy_first {
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                    list.CopyResource(&back, scene_tex);
+                }
+                if drawn {
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    composed = !copy_first
+                        && !sl_valid_hwnd
+                        && !xefg_live
+                        && match &over[..] {
+                            [(ui, viewed, ui_flags, _)] => crate::planes::record_composite(
+                                self,
+                                list,
+                                &back,
+                                [width, height],
+                                format,
+                                (scene_tex, format),
+                                (&ui.texture, *viewed),
+                                *ui_flags,
+                            ),
+                            _ => false,
+                        };
+                    if !composed && !copy_first {
+                        crate::planes::record(
+                            self,
+                            list,
+                            &back,
+                            [width, height],
+                            format,
+                            scene_tex,
+                            format,
+                            false,
+                            crate::planes::UiFlags::default(),
+                        );
+                    }
                 }
             }
             // Streamline: tag depth, motion vectors, and HUD-less colour right
@@ -34518,12 +34619,12 @@ impl Host {
             } else {
                 false
             };
-            if drawn && !composed {
+            if !fold_overlay && drawn && !composed {
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true, plane.2);
                 }
             }
-            let capture = crate::capture::wanted(frame)
+            let capture = capture_wanted
                 .then(|| {
                     if drawn {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -34543,17 +34644,22 @@ impl Host {
                     }
                 })
                 .flatten();
-            let shot = crate::screenshot::take().and_then(|mode| {
+            let shot = shot_mode.and_then(|mode| {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 crate::screenshot::record(self, list, &back, format, mode)
             });
             // The layer's panel over the frame, if one shows (transitions directly
-            // from `state` to `RENDER_TARGET` when blended, skipping `COPY_DEST`).
-            let overlay = if crate::overlay::shown() {
-                crate::overlay::record(self, list, &back, &mut state, format, width, height)
-            } else {
-                None
-            };
+            // from `state` to `RENDER_TARGET` when blended, skipping `COPY_DEST`;
+            // skipped completely when already folded into `planes::record_with_overlay`
+            // or confirmed empty by `overlay::prepare_composite`).
+            if !overlay_done && !overlay_empty_skip && crate::overlay::shown() {
+                if let Some(more) = crate::overlay::record(self, list, &back, &mut state, format, width, height) {
+                    match &mut overlay {
+                        Some(existing) => existing.extend(more),
+                        None => overlay = Some(more),
+                    }
+                }
+            }
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
@@ -38019,6 +38125,34 @@ fn share_trailing_prelude(has_prelude: bool, enabled: bool) -> bool {
     enabled && has_prelude
 }
 
+/// Pure gate for folding the F9/painted overlay composite into `planes::record_with_overlay`
+/// during single-plane `Host::present` (`C21-2`). Preserves HUD-less `-CaptureWorld` PNGs,
+/// bug-bundle captures, screenshots, Streamline FG, XeFG, two-plane presents, and
+/// `DENY_SHADER_RESOURCE` primary planes 100%.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn can_fold_present_overlay(
+    want_copy_first: bool,
+    over_empty: bool,
+    sl_valid_hwnd: bool,
+    xefg_live: bool,
+    read_now: bool,
+    shot_pending: bool,
+    srv_allowed: bool,
+    overlay_shown: bool,
+    diag_blocked: bool,
+) -> bool {
+    want_copy_first
+        && over_empty
+        && !sl_valid_hwnd
+        && !xefg_live
+        && !read_now
+        && !shot_pending
+        && srv_allowed
+        && overlay_shown
+        && !diag_blocked
+}
+
 /// True iff `pre_sends_mask` overlaps at least one `SEND_*` kind actively
 /// consumed by async `COMPUTE`, warranting an early `pre_marked` fence split.
 #[inline]
@@ -39893,6 +40027,22 @@ mod pending_write_tests {
         // Out-of-range kind fails closed to SEND_MASK_ALL.
         assert_eq!(ScopedSendTracker::effective_mask(99, true), SEND_MASK_ALL);
         assert_eq!(t.required_compute_fence(99, true), (7, true));
+    }
+
+    #[test]
+    fn present_overlay_fold_gate_preserves_hudless_captures_fg_and_two_plane() {
+        // Common 1440p single-plane present with F9/F10 visible folds cleanly.
+        assert!(can_fold_present_overlay(true, true, false, false, false, false, true, true, false));
+        // Every safety exclusion disables folding immediately.
+        assert!(!can_fold_present_overlay(false, true, false, false, false, false, true, true, false));
+        assert!(!can_fold_present_overlay(true, false, false, false, false, false, true, true, false));
+        assert!(!can_fold_present_overlay(true, true, true, false, false, false, true, true, false));
+        assert!(!can_fold_present_overlay(true, true, false, true, false, false, true, true, false));
+        assert!(!can_fold_present_overlay(true, true, false, false, true, false, true, true, false));
+        assert!(!can_fold_present_overlay(true, true, false, false, false, true, true, true, false));
+        assert!(!can_fold_present_overlay(true, true, false, false, false, false, false, true, false));
+        assert!(!can_fold_present_overlay(true, true, false, false, false, false, true, false, false));
+        assert!(!can_fold_present_overlay(true, true, false, false, false, false, true, true, true));
     }
 
     #[test]
