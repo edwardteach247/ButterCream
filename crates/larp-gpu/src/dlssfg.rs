@@ -2792,12 +2792,10 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     result
 }
 
-/// A plane the title lays over its picture (a title texture's host copy)
-/// and the format it is read in.
-pub(crate) type Over<'a> = (&'a crate::resource::HostTexture, DXGI_FORMAT, crate::planes::UiFlags);
-
-/// Like [`Over`], carrying the caller's already-queried `D3D12_RESOURCE_DESC`
-/// so [`present_with_descs`] avoids repeating `GetDesc()` on every present (`50-larp-nerr 4cc382fd`).
+/// A plane the title lays over its picture (a title texture's host copy),
+/// the format it is read in, its UI flags, and the caller's already-queried
+/// `D3D12_RESOURCE_DESC` so [`present_with_descs`] avoids repeating `GetDesc()`
+/// on every present (`50-larp-nerr 4cc382fd`).
 pub(crate) type OverWithDesc<'a> =
     (&'a crate::resource::HostTexture, DXGI_FORMAT, crate::planes::UiFlags, D3D12_RESOURCE_DESC);
 
@@ -2916,39 +2914,12 @@ fn switch(
 }
 
 /// The title presents `shown` (a title texture's host copy of `size`)
-/// with the planes `over` it, in a window of `window`; `format` is the
-/// swap chain's, which fits `shown`. True: its picture is shown by us,
-/// after the frames generated before it. False: the caller presents it as
-/// it always did (`plain`: it has to, the frame is read back at once), and
-/// nothing of ours waits to be shown.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn present(
-    host: &Host,
-    swap_chain: &IDXGISwapChain3,
-    shown: &crate::resource::HostTexture,
-    over: &[Over],
-    size: [u32; 2],
-    window: [u32; 2],
-    format: DXGI_FORMAT,
-    plain: bool,
-    reflex: &mut Presentation<'_>,
-) -> bool {
-    if over.is_empty() {
-        return present_with_descs(host, swap_chain, shown, &[], size, window, format, plain, reflex);
-    }
-    let with_descs: Vec<OverWithDesc> = over
-        .iter()
-        .map(|&(tex, fmt, flags)| {
-            // SAFETY: live title texture host copy.
-            let desc = unsafe { tex.texture.GetDesc() };
-            (tex, fmt, flags, desc)
-        })
-        .collect();
-    present_with_descs(host, swap_chain, shown, &with_descs, size, window, format, plain, reflex)
-}
-
-/// Like [`present`], accepting pre-queried [`OverWithDesc`] plane descriptors
-/// so `Host::present` avoids a redundant `GetDesc()` per overlay plane.
+/// with the planes `over` it (carrying pre-queried [`OverWithDesc`] plane
+/// descriptors so `Host::present` avoids a redundant `GetDesc()` per overlay
+/// plane), in a window of `window`; `format` is the swap chain's, which fits
+/// `shown`. True: its picture is shown by us, after the frames generated before
+/// it. False: the caller presents it as it always did (`plain`: it has to, the
+/// frame is read back at once), and nothing of ours waits to be shown.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn present_with_descs(
     host: &Host,
@@ -3932,8 +3903,9 @@ fn take_for_resize() -> Result<Option<Presenting>, ()> {
     }
 }
 
-/// Like [`before_resize`], returning `true` only when every in-flight FG fence
-/// actually reached its target (never `u64::MAX` device loss or timeout).
+/// Drains frame generation before the swap chain's buffers are recreated,
+/// returning `true` only when every in-flight FG fence actually reached its
+/// target (never `u64::MAX` device loss or timeout).
 pub(crate) fn before_resize_checked() -> bool {
     match take_for_resize() {
         Ok(drained) => {
@@ -3959,12 +3931,6 @@ pub(crate) fn before_resize_guarded() -> Option<MutexGuard<'static, ()>> {
     let guard = screen();
     drop(_presenting);
     Some(guard)
-}
-
-/// The swap chain's buffers are about to be made again: nothing of ours
-/// waits to be shown, and no list of ours that names a buffer still runs.
-pub(crate) fn before_resize() {
-    let _ = before_resize_checked();
 }
 
 /// Drains frame generation, drops its swap-chain reference outside the pacer lock

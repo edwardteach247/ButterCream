@@ -143,8 +143,7 @@ pub(crate) fn create_resident_heap(
                     Ok(()) => {
                         // Wait on this background warmer thread so the heap is
                         // 100% resident in VRAM before any foreground list uses it.
-                        // SAFETY: plain fence query / event wait on our fence.
-                        if unsafe { rf.fence.GetCompletedValue() } < target {
+                        if crate::host::fence_completed_value(&rf.fence) < target {
                             RESIDENT_EVENT.with(|ev| {
                                 if let Some(ev) = ev
                                     && unsafe { rf.fence.SetEventOnCompletion(target, ev.0) }.is_ok()
@@ -152,7 +151,7 @@ pub(crate) fn create_resident_heap(
                                     unsafe { WaitForSingleObject(ev.0, 10_000) };
                                 } else {
                                     let t0 = std::time::Instant::now();
-                                    while unsafe { rf.fence.GetCompletedValue() } < target
+                                    while crate::host::fence_completed_value(&rf.fence) < target
                                         && t0.elapsed().as_secs() < 10
                                     {
                                         std::thread::yield_now();
@@ -190,7 +189,7 @@ pub(crate) fn create_resident_heap(
 // Committed read-only default-heap textures (`(flags & 0x7) == 0`) are created
 // with `D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT` on native Windows and queued onto
 // `ID3D12Device3::EnqueueMakeResident` with one dedicated fence per in-flight
-// enqueue (the paging queue need not signal fences in order). `gate_queue`
+// enqueue (the paging queue need not signal fences in order). `gate`
 // inserts a GPU `ID3D12CommandQueue::Wait` once per queue before submission.
 // Default ON; `LARP_ASYNC_RESIDENT=0` (or off/false/no) disables.
 
@@ -311,7 +310,7 @@ unsafe impl Sync for AsyncDevice {}
 static ASYNC_DEVICE: OnceLock<AsyncDevice> = OnceLock::new();
 static ASYNC_PAGING: Mutex<AsyncPaging> = Mutex::new(AsyncPaging { free: Vec::new(), pending: Vec::new(), epoch: 0 });
 /// `0` when `AsyncPaging::pending` is empty; otherwise the nonzero monotonic
-/// generation of the most recently pushed pending texture. Lets [`gate_queue`]
+/// generation of the most recently pushed pending texture. Lets [`gate`]
 /// return without locking when idle or when the queue already waited on `gen`.
 static ASYNC_STATE: AtomicU64 = AtomicU64::new(0);
 static WAITED_QUEUES: QueueGateCache = QueueGateCache::new();
@@ -508,7 +507,7 @@ pub(crate) fn enqueue_texture(device: &ID3D12Device, resource: &ID3D12Resource) 
     }
     f.value = value;
     // If WDDM already completed residency synchronously, recycle the fence without
-    // bumping `ASYNC_STATE`, retaining a COM ref, or waking `gate_queue`.
+    // bumping `ASYNC_STATE`, retaining a COM ref, or waking `gate`.
     // SAFETY: plain fence completion query (`u64::MAX` once the device is removed).
     let completed = unsafe { f.fence.GetCompletedValue() };
     if completed == u64::MAX {
@@ -567,13 +566,6 @@ pub(crate) fn gate(queue: &ID3D12CommandQueue) -> windows::core::Result<()> {
         return Ok(());
     }
     gate_queue_slow(queue, epoch)
-}
-
-/// Compatibility wrapper over [`gate`] preserving the existing infallible call
-/// site until Round 1B propagates `Result` in `Host`.
-#[inline]
-pub(crate) fn gate_queue(queue: &ID3D12CommandQueue) {
-    let _ = gate(queue);
 }
 
 #[cold]

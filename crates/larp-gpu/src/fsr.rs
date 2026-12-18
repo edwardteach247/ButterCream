@@ -344,6 +344,131 @@ pub fn version(library: ffx::Library) -> Option<String> {
     })
 }
 
+/// History older than this (e.g. after pause menu or loading screen) is reset
+/// even when dispatches stayed contiguous, matching `dlss.rs` (`L5 02b71a8`).
+const HISTORY_KEPT: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[inline]
+fn history_is_old(since: Option<std::time::Duration>) -> bool {
+    since.is_some_and(|gap| gap > HISTORY_KEPT)
+}
+
+/// Stack-allocated enhanced texture barrier list for the common <= 7 single-range
+/// upscaler resources, overflowing to a heap `Vec` only if multi-subresource
+/// overrides exceed 7 entries (`04-jaxe 519df9f`, `MrEikka`, GPL-3.0-or-later).
+struct InlineTextures {
+    inline: [std::mem::MaybeUninit<crate::barriers::Texture>; 7],
+    len: usize,
+    spill: Vec<crate::barriers::Texture>,
+}
+
+impl InlineTextures {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [const { std::mem::MaybeUninit::uninit() }; 7],
+            len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, item: crate::barriers::Texture) {
+        if !self.spill.is_empty() {
+            self.spill.push(item);
+        } else if self.len < self.inline.len() {
+            self.inline[self.len].write(item);
+            self.len += 1;
+        } else {
+            self.spill.reserve(self.inline.len() + 1);
+            for slot in &self.inline {
+                // SAFETY: all `inline.len()` entries were initialized before spilling.
+                self.spill.push(unsafe { slot.assume_init() });
+            }
+            self.spill.push(item);
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[crate::barriers::Texture] {
+        if !self.spill.is_empty() {
+            &self.spill
+        } else {
+            // SAFETY: `inline[..len]` are initialized `Copy` `barriers::Texture` values.
+            unsafe { std::slice::from_raw_parts(self.inline.as_ptr().cast(), self.len) }
+        }
+    }
+}
+
+/// Stack-allocated pre/post upscaler transition plan avoiding per-frame heap `Vec`s
+/// and batching transitions into a single `Barrier()` call (`04-jaxe 519df9f`,
+/// `MrEikka`, GPL-3.0-or-later) while preserving BC `common_bridge`/alias/twin guards.
+struct UpscalePlan {
+    bridged: [bool; 7],
+    pre_common: InlineTextures,
+    post_common: InlineTextures,
+    moved_slots: [usize; 7],
+    pre_moves: [crate::barriers::Transition; 7],
+    post_moves: [crate::barriers::Transition; 7],
+    moved_len: usize,
+}
+
+impl UpscalePlan {
+    const EMPTY_MOVE: crate::barriers::Transition =
+        crate::barriers::Transition { resource: 0, sub: u32::MAX, before: 0, after: 0 };
+
+    #[inline]
+    fn new() -> Self {
+        Self {
+            bridged: [false; 7],
+            pre_common: InlineTextures::new(),
+            post_common: InlineTextures::new(),
+            moved_slots: [0; 7],
+            pre_moves: [Self::EMPTY_MOVE; 7],
+            post_moves: [Self::EMPTY_MOVE; 7],
+            moved_len: 0,
+        }
+    }
+
+    #[inline]
+    fn push_move(&mut self, slot: usize, resource: usize, from: u32, to: u32) {
+        let idx = self.moved_len;
+        debug_assert!(idx < 7);
+        self.moved_slots[idx] = slot;
+        self.pre_moves[idx] = crate::barriers::Transition { resource, sub: u32::MAX, before: from, after: to };
+        self.post_moves[idx] = crate::barriers::Transition { resource, sub: u32::MAX, before: to, after: from };
+        self.moved_len = idx + 1;
+    }
+
+    #[inline]
+    fn was_moved(&self, slot: usize) -> bool {
+        self.moved_slots[..self.moved_len].contains(&slot)
+    }
+
+    #[inline]
+    fn moved_slot_for(&self, read: &[This; 7], i: usize) -> Option<usize> {
+        if read[i].is_null() {
+            return None;
+        }
+        self.moved_slots[..self.moved_len]
+            .iter()
+            .copied()
+            .find(|&m| read[m] == read[i])
+    }
+
+    #[inline]
+    fn record_pre(&self, list: &crate::host::HostList) {
+        crate::barriers::record_textures7(&list.list7, self.pre_common.as_slice());
+        crate::barriers::title_transitions(list, &self.pre_moves[..self.moved_len]);
+    }
+
+    #[inline]
+    fn record_post(&self, list: &crate::host::HostList) {
+        crate::barriers::title_transitions(list, &self.post_moves[..self.moved_len]);
+        crate::barriers::record_textures7(&list.list7, self.post_common.as_slice());
+    }
+}
+
 /// The runtime's context. Destroyed when the last share goes: the title's
 /// context's, and each host list's that recorded a dispatch of it
 /// ([`crate::host::HostList::hold`]), let go once it has run: the runtime
@@ -358,6 +483,8 @@ struct Runtime {
     max_render: [u32; 2],
     max_upscale: [u32; 2],
     reset_next: AtomicBool,
+    /// Wall-clock time of the last successful evaluation (reset history if > 1 s old).
+    last_good: Mutex<Option<std::time::Instant>>,
 }
 
 // SAFETY: the runtime's handle, used under its lock.
@@ -597,6 +724,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
                 max_render: title.max_render,
                 max_upscale: title.max_upscale,
                 reset_next: AtomicBool::new(false),
+                last_good: Mutex::new(None),
             })),
         },
         ffx::OK,
@@ -820,10 +948,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         // Placed alias views are left in `STATE_COMMON` by their copy and are never transitioned.
         let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
         let use_common_bridge = runtime.library == ffx::Library::Amd;
-        let mut bridged = [false; 7];
-        let mut pre_common: Vec<crate::barriers::Texture> = Vec::new();
-        let mut post_common: Vec<crate::barriers::Texture> = Vec::new();
-        let mut moved: Vec<(usize, u32, u32)> = Vec::new();
+        let mut plan = UpscalePlan::new();
         let mut seen_ptrs = [std::ptr::null_mut() as This; 7];
         let mut seen_len = 0usize;
         for i in 0..7 {
@@ -849,27 +974,31 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 if resolve_bridge_ranges(&mut ranges, i, title.resources[i].state, needs_move) {
                     for (sub, layout) in ranges {
                         let [to_common, from_common] = crate::barriers::common_bridge(&copy.texture, sub, layout);
-                        pre_common.push(to_common);
-                        post_common.push(from_common);
+                        plan.pre_common.push(to_common);
+                        plan.post_common.push(from_common);
                     }
-                    bridged[i] = true;
+                    plan.bridged[i] = true;
                 } else if needs_move {
-                    moved.push((i, legacy_state(title.resources[i].state), legacy_state(needs(i))));
+                    plan.push_move(i, r as usize, legacy_state(title.resources[i].state), legacy_state(needs(i)));
                 }
             } else if needs_move {
-                moved.push((i, legacy_state(title.resources[i].state), legacy_state(needs(i))));
+                plan.push_move(i, r as usize, legacy_state(title.resources[i].state), legacy_state(needs(i)));
             }
         }
-        crate::barriers::record_textures7(&list.list7, &pre_common);
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, read[i] as usize, u32::MAX, from, to);
+        plan.record_pre(list);
+        let mut missing = [0usize; 4];
+        let mut missing_len = 0usize;
+        for i in REQUIRED.into_iter().chain([OUTPUT]) {
+            if host[i].is_none() {
+                missing[missing_len] = i;
+                missing_len += 1;
+            }
         }
-        let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result = None;
         let mut effective_reset = title.reset != 0;
         let mut denoised_colour: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> = None;
         let mut rr_replaced_upscaler = false;
-        if missing.is_empty() {
+        if missing_len == 0 {
             crate::barriers::loom_work(list);
             list.mark_gpu_work();
             // Optional AMD FSR Ray Regeneration or WrongGPU DLSS-RR Preset F (`crate::rr`).
@@ -879,10 +1008,10 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 let motion_res = host[2].unwrap();
                 let output_res = host[OUTPUT].unwrap();
                 let stated_legacy = |i: usize| {
-                    if bridged[i] {
+                    if plan.bridged[i] {
                         return 0;
                     }
-                    let s = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
+                    let s = if plan.was_moved(i) { needs(i) } else { title.resources[i].state };
                     legacy_state(s)
                 };
                 if let Some(guides) = crate::rr::gather(list, title.render, ctx_flags, Some(colour_res)) {
@@ -950,10 +1079,10 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             // Optional WrongGPU DLSS Model M Super Resolution (pairs with FSR-RR or runs solo).
             if !rr_replaced_upscaler && crate::rr::wronggpu_sr::active() {
                 let stated_legacy = |i: usize| {
-                    if bridged[i] {
+                    if plan.bridged[i] {
                         return 0;
                     }
-                    let s = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
+                    let s = if plan.was_moved(i) { needs(i) } else { title.resources[i].state };
                     legacy_state(s)
                 };
                 let (colour_res, colour_state) = match denoised_colour.as_ref() {
@@ -961,6 +1090,15 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     None => (host[0].unwrap(), stated_legacy(0)),
                 };
                 let exp_opt = host[3].map(|e| (e, stated_legacy(3)));
+                let now = std::time::Instant::now();
+                let stale_history = history_is_old(
+                    runtime
+                        .last_good
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .map(|at| now.saturating_duration_since(at)),
+                );
+                let sr_reset = title.reset != 0 || runtime.reset_next.load(Relaxed) || stale_history;
                 let sr_params = crate::rr::DispatchParams {
                     colour: colour_res,
                     depth: host[1].unwrap(),
@@ -977,7 +1115,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     planes: title.planes,
                     fov: title.fov,
                     ctx_flags,
-                    reset: title.reset != 0 || runtime.reset_next.load(Relaxed),
+                    reset: sr_reset,
                 };
                 crate::cardzones::own(list, "layer: WrongGPU Model M");
                 match crate::rr::wronggpu_sr::evaluate(
@@ -990,6 +1128,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 ) {
                     Ok(true) => {
                         runtime.reset_next.store(false, Relaxed);
+                        *runtime.last_good.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+                        effective_reset = sr_reset;
                         rr_replaced_upscaler = true;
                         result = Some(ffx::OK);
                     }
@@ -1005,12 +1145,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 d.header.next = std::ptr::null_mut();
                 d.command_list = list.list.as_raw();
                 for (i, resource) in d.resources.iter_mut().enumerate() {
-                    let is_bridged = bridged[i]
-                        || (!read[i].is_null() && (0..7).any(|j| bridged[j] && read[j] == read[i]));
-                    let moved_state = moved
-                        .iter()
-                        .find(|&&(m, _, _)| !read[i].is_null() && read[m] == read[i])
-                        .map(|&(m, _, _)| needs(m));
+                    let is_bridged = plan.bridged[i]
+                        || (!read[i].is_null() && (0..7).any(|j| plan.bridged[j] && read[j] == read[i]));
+                    let moved_state = plan.moved_slot_for(&read, i).map(needs);
                     let stated = if is_bridged || (i != OUTPUT && placed[i] == crate::dlss::Placed::Current) {
                         ffx::STATE_COMMON
                     } else if let Some(s) = moved_state {
@@ -1039,12 +1176,22 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 };
                 crate::cardzones::own(list, "layer: FidelityFX upscaler (FSR/DittoSR)");
                 let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+                let now = std::time::Instant::now();
+                let stale_history = history_is_old(
+                    runtime
+                        .last_good
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .map(|at| now.saturating_duration_since(at)),
+                );
                 let forced_reset = runtime.reset_next.swap(false, Relaxed);
-                if forced_reset && d.reset == 0 {
+                if (forced_reset || stale_history) && d.reset == 0 {
                     static SAID_RESET: AtomicU64 = AtomicU64::new(0);
                     if SAID_RESET.fetch_add(1, Relaxed) < 3 {
                         tracing::info!(
-                            "upscaler (FidelityFX): history restarted after a skipped or refused dispatch (said 3 times at most)"
+                            forced_reset,
+                            stale_history,
+                            "upscaler (FidelityFX): history restarted after a skipped/refused dispatch or >1s pause (said 3 times at most)"
                         );
                     }
                     d.reset = 1;
@@ -1071,8 +1218,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 // SAFETY: the runtime's context, an open host list and live
                 // host resources.
                 let r = unsafe { (runtime.api.dispatch)(&mut *context, &d.header) };
-                if r != ffx::OK {
+                if r == ffx::OK {
+                    *runtime.last_good.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+                } else {
                     runtime.reset_next.store(true, Relaxed);
+                    *runtime.last_good.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 }
                 result = Some(r);
                 if let Some(mask) = auto_reactive {
@@ -1086,16 +1236,13 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
                 tracing::warn!(
-                    missing = ?missing,
+                    missing = ?&missing[..missing_len],
                     "upscaler (FidelityFX): a dispatch recorded nothing; a resource the title named (by its place: colour 0, depth 1, \
                      motion vectors 2, output 6) has no host copy, and the output keeps what it had (said once; counted)"
                 );
             }
         }
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, read[i] as usize, u32::MAX, to, from);
-        }
-        crate::barriers::record_textures7(&list.list7, &post_common);
+        plan.record_post(list);
         let Some(result) = result else { return };
         // The runtime left the list in a state of its own.
         state.after_foreign(list);
@@ -1228,5 +1375,38 @@ mod fsr_bridge_and_version_tests {
         assert!(!super::past_maxima([1280, 720], [1920, 1080], [1280, 720], [1920, 1080]));
         assert!(super::past_maxima([1281, 720], [1920, 1080], [1280, 720], [1920, 1080]));
         assert!(super::past_maxima([1280, 720], [1920, 1081], [1280, 720], [1920, 1080]));
+    }
+
+    #[test]
+    fn history_pause_reset_and_stack_upscale_plan() {
+        use std::time::Duration;
+        assert!(!super::history_is_old(None));
+        assert!(!super::history_is_old(Some(Duration::from_millis(500))));
+        assert!(!super::history_is_old(Some(Duration::from_secs(1))));
+        assert!(super::history_is_old(Some(Duration::from_millis(1001))));
+
+        let mut plan = super::UpscalePlan::new();
+        let read = [
+            0x1000usize as super::This,
+            0x2000usize as super::This,
+            std::ptr::null_mut(),
+            0x1000usize as super::This,
+            0x4000usize as super::This,
+            std::ptr::null_mut(),
+            0x6000usize as super::This,
+        ];
+        plan.push_move(0, 0x1000, 0x8, 0x40);
+        plan.push_move(4, 0x4000, 0x8, 0x40);
+        assert!(plan.was_moved(0));
+        assert!(plan.was_moved(4));
+        assert!(!plan.was_moved(1));
+        assert_eq!(plan.moved_slot_for(&read, 0), Some(0));
+        assert_eq!(plan.moved_slot_for(&read, 3), Some(0));
+        assert_eq!(plan.moved_slot_for(&read, 2), None);
+        assert_eq!(plan.moved_len, 2);
+        assert_eq!(plan.pre_moves[0].before, 0x8);
+        assert_eq!(plan.pre_moves[0].after, 0x40);
+        assert_eq!(plan.post_moves[0].before, 0x40);
+        assert_eq!(plan.post_moves[0].after, 0x8);
     }
 }

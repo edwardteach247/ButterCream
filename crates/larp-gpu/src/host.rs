@@ -2694,6 +2694,30 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
     if n == 1 {
         return vec![vec![0]];
     }
+    // Fast path (`63-sixseven 94c99a5`, `fabionfsc`, GPL-3.0-or-later): when a
+    // batch of `n >= 16` copies ends with one copy covering every earlier copy's
+    // destination byte range on the same buffer, skip TLS scratch, sorting, and
+    // interval merging entirely.
+    if n >= 16 {
+        let (last_to, last_at, last_len) = get(n - 1);
+        if let Some(last_end) = last_at.checked_add(last_len) {
+            let mut all_covered = true;
+            for i in 0..(n - 1) {
+                let (to, at, len) = get(i);
+                let Some(end) = at.checked_add(len) else {
+                    all_covered = false;
+                    break;
+                };
+                if to != last_to || at < last_at || end > last_end {
+                    all_covered = false;
+                    break;
+                }
+            }
+            if all_covered {
+                return vec![vec![n - 1]];
+            }
+        }
+    }
     thread_local! {
         static COPY_RUNS_SCRATCH: std::cell::RefCell<(
             Vec<(usize, u64, u64, u32)>,
@@ -2714,9 +2738,7 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
     COPY_RUNS_SCRATCH.with(|cell| {
         let (items, state, cluster_spans, run_map, scratch, gen_ctr) = &mut *cell.borrow_mut();
         items.clear();
-        if items.capacity() < n {
-            items.reserve(n - items.capacity());
-        }
+        items.reserve(n);
         let mut any_zero = false;
         for i in 0..n {
             let (to, at, len) = get(i);
@@ -2940,6 +2962,33 @@ mod copy_runs_tests {
             let expected = copy_runs_ref(&case);
             let actual = copy_runs_core(case.len(), |i| case[i]);
             assert_eq!(actual, expected, "fuzz case failed: {case:?}");
+        }
+    }
+
+    #[test]
+    fn copy_runs_final_superseding_fast_path_and_reserve_growth() {
+        // 20 smaller writes all covered by the final full-range copy -> single run `[19]`.
+        let mut covered: Vec<(usize, u64, u64)> = (0..19)
+            .map(|i| (42, (i as u64) * 16, if i == 7 { 0 } else { 32 }))
+            .collect();
+        covered.push((42, 0, 1024));
+        assert_eq!(copy_runs_core(covered.len(), |i| covered[i]), vec![vec![19]]);
+        assert_eq!(copy_runs_core(covered.len(), |i| covered[i]), copy_runs_ref(&covered));
+
+        // Near-miss: one earlier copy extends 1 byte past the final copy's end.
+        let mut past_end = covered.clone();
+        past_end[10] = (42, 1000, 25);
+        assert_eq!(copy_runs_core(past_end.len(), |i| past_end[i]), copy_runs_ref(&past_end));
+
+        // Near-miss: one earlier copy targets a different destination buffer.
+        let mut other_buf = covered.clone();
+        other_buf[5] = (99, 0, 16);
+        assert_eq!(copy_runs_core(other_buf.len(), |i| other_buf[i]), copy_runs_ref(&other_buf));
+
+        // Exercise TLS `items.reserve(n)` growth across increasing batch sizes (64 -> 96 -> 160).
+        for n in [16usize, 64, 96, 160] {
+            let case: Vec<(usize, u64, u64)> = (0..n).map(|i| (1, (i as u64) * 8, 8)).collect();
+            assert_eq!(copy_runs_core(case.len(), |i| case[i]), copy_runs_ref(&case));
         }
     }
 }
@@ -3759,8 +3808,12 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
+    // Load `FINISHED` before `STARTED` (`18-larpcity-neo e59fa77+232f3cd`):
+    // `started <= finished` then proves every submission active at the later
+    // `STARTED` load had already completed before `FINISHED` was observed.
+    let finished = FINISHED.load(Ordering::Acquire);
     let started = STARTED.load(Ordering::Acquire);
-    if started <= FINISHED.load(Ordering::Acquire) {
+    if started <= finished {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
         return;
@@ -3790,8 +3843,9 @@ static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 const REAPER_BYTE_BUDGET: usize = 256 * 1024 * 1024;
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
+    let finished = FINISHED.load(Ordering::Acquire);
     let started = STARTED.load(Ordering::Acquire);
-    if started <= FINISHED.load(Ordering::Acquire) {
+    if started <= finished {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         reap_now(bytes, object);
         return;
@@ -3813,8 +3867,9 @@ pub(crate) fn retire_release_many<T: Send + 'static>(entries: usize, bytes: usiz
     if object.is_empty() {
         return;
     }
+    let finished = FINISHED.load(Ordering::Acquire);
     let started = STARTED.load(Ordering::Acquire);
-    if started <= FINISHED.load(Ordering::Acquire) {
+    if started <= finished {
         RETIREMENTS[0].fetch_add(entries as u64, Ordering::Relaxed);
         reap_now(bytes, object);
         return;
@@ -3857,6 +3912,39 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
             .map(|_| tx)
     })
     .as_ref()
+}
+
+/// Effective byte weight charged against `REAPER_BYTE_BUDGET` (`02-larpcity db915815e`,
+/// GPL-3.0-or-later): `Arc` handles with `strong_count > 1` only decrement a refcount
+/// when dropped and do not hold backing memory exclusively inside `larp-reaper`, so
+/// skip charging shared refs against the 256 MiB budget.
+fn reaper_charge_bytes(bytes: usize, obj: &(dyn std::any::Any + Send)) -> usize {
+    if bytes == 0 {
+        return 0;
+    }
+    if let Some(shadow) = obj.downcast_ref::<std::sync::Arc<crate::shadow::Shadow>>() {
+        return if std::sync::Arc::strong_count(shadow) > 1 { 0 } else { bytes };
+    }
+    if let Some(shadows) = obj.downcast_ref::<Vec<std::sync::Arc<crate::shadow::Shadow>>>() {
+        return shadows
+            .iter()
+            .filter(|s| std::sync::Arc::strong_count(s) <= 1)
+            .fold(0usize, |acc, s| acc.saturating_add(usize::try_from(s.span().1).unwrap_or(usize::MAX)))
+            .min(bytes);
+    }
+    if let Some(uploads) = obj.downcast_ref::<Vec<std::sync::Arc<PooledUpload>>>() {
+        return uploads
+            .iter()
+            .filter(|u| std::sync::Arc::strong_count(u) <= 1)
+            .fold(0usize, |acc, u| {
+                acc.saturating_add(usize::try_from(u.capacity_bytes()).unwrap_or(usize::MAX))
+            })
+            .min(bytes);
+    }
+    if let Some(upload) = obj.downcast_ref::<std::sync::Arc<PooledUpload>>() {
+        return if std::sync::Arc::strong_count(upload) > 1 { 0 } else { bytes };
+    }
+    bytes
 }
 
 /// Drops what waited for submissions up to `finished`.
@@ -3913,12 +4001,16 @@ fn bury(finished: u64) {
     }
     let batch_bytes = release_done
         .iter()
-        .fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
+        .fold(0usize, |acc, (_, b, obj)| acc.saturating_add(reaper_charge_bytes(*b, obj.as_ref())));
     if crate::perf_flags::opt_release_held()
         && batch_bytes <= REAPER_BYTE_BUDGET
         && let Some(tx) = reaper_tx()
     {
-        let prev = REAPER_BYTES.fetch_add(batch_bytes, Ordering::Relaxed);
+        let prev = if batch_bytes != 0 {
+            REAPER_BYTES.fetch_add(batch_bytes, Ordering::Relaxed)
+        } else {
+            REAPER_BYTES.load(Ordering::Relaxed)
+        };
         if prev.saturating_add(batch_bytes) <= REAPER_BYTE_BUDGET {
             if let Err(
                 std::sync::mpsc::TrySendError::Full((bytes, batch))
@@ -3932,7 +4024,9 @@ fn bury(finished: u64) {
             }
             return;
         }
-        REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
+        if batch_bytes != 0 {
+            REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
+        }
     }
     drop(release_done);
 }
@@ -3972,17 +4066,22 @@ pub(crate) fn drain_for_context_reset() {
 /// Immediately offloads an already-settled release-only object to `larp-reaper`
 /// when `LARP_OPT_RELEASE_HELD` is active and within budget; else drops inline.
 pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
+    let charge = reaper_charge_bytes(bytes, &object);
     if crate::perf_flags::opt_release_held()
-        && bytes <= REAPER_BYTE_BUDGET
+        && charge <= REAPER_BYTE_BUDGET
         && let Some(tx) = reaper_tx()
     {
-        let prev = REAPER_BYTES.fetch_add(bytes, Ordering::Relaxed);
-        if prev.saturating_add(bytes) <= REAPER_BYTE_BUDGET {
-            let entry: ReleaseEntry = (0, bytes, Box::new(object));
+        let prev = if charge != 0 {
+            REAPER_BYTES.fetch_add(charge, Ordering::Relaxed)
+        } else {
+            REAPER_BYTES.load(Ordering::Relaxed)
+        };
+        if prev.saturating_add(charge) <= REAPER_BYTE_BUDGET {
+            let entry: ReleaseEntry = (0, charge, Box::new(object));
             if let Err(
                 std::sync::mpsc::TrySendError::Full((b, batch))
                 | std::sync::mpsc::TrySendError::Disconnected((b, batch)),
-            ) = tx.try_send((bytes, vec![entry]))
+            ) = tx.try_send((charge, vec![entry]))
             {
                 if b != 0 {
                     REAPER_BYTES.fetch_sub(b, Ordering::Relaxed);
@@ -3991,7 +4090,9 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
             }
             return;
         }
-        REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+        if charge != 0 {
+            REAPER_BYTES.fetch_sub(charge, Ordering::Relaxed);
+        }
     }
     drop(object);
 }
@@ -15115,6 +15216,21 @@ pub(crate) fn batch_has_cpu_steps(lists: &[crate::list::Detached]) -> bool {
 }
 
 fn lander(worker_idx: usize, workers: usize) {
+    // Abort immediately if a `larp-land-*` worker unwinds (`L5 02b71a8`,
+    // `18-larpcity-neo d105ee4`): without recycling, `LAND_QUEUE` would grow
+    // unboundedly until the process zombie-OOMs.
+    struct AbortOnPanic(usize);
+    impl Drop for AbortOnPanic {
+        fn drop(&mut self) {
+            tracing::error!(
+                worker = self.0,
+                "submissions: larp-land worker panicked; aborting immediately to prevent unbounded flight growth"
+            );
+            larp_core::logging::flush_bounded(std::time::Duration::from_millis(250));
+            std::process::abort();
+        }
+    }
+    let _abort_on_panic = AbortOnPanic(worker_idx);
     frame_thread();
     // Keep worker 0 at ABOVE_NORMAL (matching baseline single lander so allocator/list
     // reuse never starves), while overflow worker(s) stay at NORMAL priority so they
@@ -21257,18 +21373,34 @@ impl Host {
         };
         let _host = crate::submitzones::within(crate::submitzones::Kind::Host);
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.sent[queue] += 1;
+        let next = state.sent[queue] + 1;
         // SAFETY: our queue and the clock's fence.
-        let _ = unsafe { queue_signal(&self.queues[queue], &clock.fences[queue], state.sent[queue]) };
-        if state.idle[queue].take().is_some() {
-            if let Some((since, worked_then)) = state.none.take() {
-                CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
-                CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
+        match unsafe { queue_signal(&self.queues[queue], &clock.fences[queue], next) } {
+            Ok(()) => {
+                state.sent[queue] = next;
+                if state.idle[queue].take().is_some() {
+                    if let Some((since, worked_then)) = state.none.take() {
+                        CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
+                    }
+                    clock_both(&mut state);
+                }
+                drop(state);
+                clock.sent[queue].notify_one();
             }
-            clock_both(&mut state);
+            Err(e) => {
+                drop(state);
+                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        queue,
+                        value = next,
+                        error = %e,
+                        "card's clock: fence signal failed; leaving sent counter unchanged (said once)"
+                    );
+                }
+            }
         }
-        drop(state);
-        clock.sent[queue].notify_one();
     }
 
     /// Whether the host has what copies in the card's memory need (three
@@ -23035,8 +23167,7 @@ impl Host {
         {
             let other = crate::queues::other(queue);
             let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[queue];
-            // SAFETY: a plain query.
-            let done = unsafe { self.fences[other].GetCompletedValue() };
+            let done = fence_completed_value(&self.fences[other]);
             crate::queues::sent(queue, self.signalled[other].load(Ordering::Acquire) > waited.max(done));
         }
         #[cfg(not(feature = "diagnostics"))]
@@ -23195,7 +23326,7 @@ impl Host {
         {
             let other = crate::queues::other(queue);
             let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[queue];
-            let done = unsafe { self.fences[other].GetCompletedValue() };
+            let done = fence_completed_value(&self.fences[other]);
             crate::queues::sent(queue, self.signalled[other].load(Ordering::Acquire) > waited.max(done));
         }
         #[cfg(not(feature = "diagnostics"))]
@@ -23331,7 +23462,7 @@ impl Host {
         {
             let other = crate::queues::other(queue);
             let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[queue];
-            let done = unsafe { self.fences[other].GetCompletedValue() };
+            let done = fence_completed_value(&self.fences[other]);
             crate::queues::sent(queue, self.signalled[other].load(Ordering::Acquire) > waited.max(done));
         }
         #[cfg(not(feature = "diagnostics"))]
@@ -28465,8 +28596,11 @@ impl HostList {
 
     /// At submission: the list that runs just before this one with the
     /// fills done on the card ([`fill_late`]) and/or MDEI gather dispatches,
-    /// if it has any (compute queue path).
-    fn prelude(&self, noted: &mut PreludeNotes) -> Option<ID3D12CommandList> {
+    /// if it has any (compute queue path). When `repeat_sync` is requested and
+    /// a prelude is recorded, merges `barriers::sync_on` into `LEASE_PRELUDE`
+    /// (matching graphics `queue_prelude`) and clears `*repeat_sync`
+    /// (`58-lmb-biscuit 78e7394`, `Utkarsh Mahajan`, GPL-3.0-or-later).
+    fn prelude(&self, noted: &mut PreludeNotes, repeat_sync: &mut bool) -> Option<ID3D12CommandList> {
         let has_fills = self.has_card_fills.load(Ordering::Relaxed)
             && self.has_card_fills.swap(false, Ordering::Relaxed);
         let has_mdei = self.has_mdei_pre.load(Ordering::Relaxed);
@@ -28489,16 +28623,25 @@ impl HostList {
         else {
             fail(format_args!("no host list for a prelude"));
         };
-        let list7: Option<ID3D12GraphicsCommandList7> = if mdei_batches.is_some() {
+        let want_sync = *repeat_sync;
+        let list7: Option<ID3D12GraphicsCommandList7> = if want_sync || mdei_batches.is_some() {
             list.cast().ok()
         } else {
             None
         };
+        let sync_in_prelude = want_sync && list7.is_some();
         // SAFETY: the prelude's last submission has finished (the list's
         // has: a host list is submitted again only after that); the
         // buffers are live.
         let recorded = unsafe {
             self.open_side(LEASE_PRELUDE, list).and_then(|()| {
+                if sync_in_prelude
+                    && let Some(l7) = list7.as_ref()
+                {
+                    crate::cardzones::layer(list, false, "layer: title's waits for earlier work, recorded again");
+                    crate::barriers::sync_on(l7);
+                    crate::cardzones::layer_close(list);
+                }
                 if !fills.is_empty() {
                     crate::cardzones::layer(list, false, "layer: preludes");
                     FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
@@ -28549,6 +28692,9 @@ impl HostList {
             fail(format_args!("a host prelude did not record ({e})"));
         }
         self.closed_side(LEASE_PRELUDE);
+        if sync_in_prelude {
+            *repeat_sync = false;
+        }
         drop(fills);
         Some(list.clone().into())
     }
@@ -36360,8 +36506,13 @@ impl Host {
         self.uma
     }
 
-    /// PCI vendor ID of the host GPU adapter (e.g. `0x10de` NVIDIA, `0x1002` AMD, `0x8086` Intel).
+    /// Physical PCI vendor ID of the host GPU adapter (e.g. `0x10de` NVIDIA, `0x1002` AMD,
+    /// `0x8086` Intel), preferring WDDM physical IDs from `crate::vendor` over DXGI `GetDesc1()`.
     pub(crate) fn adapter_vendor(&self) -> Option<u32> {
+        let v = crate::vendor::vendor();
+        if v != 0 {
+            return Some(v);
+        }
         self.adapter
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
@@ -36519,15 +36670,14 @@ impl Host {
         }
     }
 
-    /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
+    /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`),
+    /// using the real physical PCI vendor so proxy `dxgi.dll` spoofing never disables AMD workarounds.
     pub(crate) fn is_amd(&self) -> bool {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == crate::vendor::AMD)
+        self.adapter_vendor() == Some(crate::vendor::AMD)
     }
 
-    /// Whether the host GPU adapter is an NVIDIA GPU (`VendorId == 0x10de`).
+    /// Whether the host GPU adapter reports NVIDIA (`VendorId == 0x10de`, preserving
+    /// reported DXGI vendor for Reflex/UI under proxy `dxgi.dll`).
     pub(crate) fn is_nvidia(&self) -> bool {
         self.adapter
             .as_ref()
@@ -36535,8 +36685,12 @@ impl Host {
             .is_some_and(|d| d.VendorId == 0x10de)
     }
 
-    /// PCI `DeviceId` of the host GPU adapter, if known.
+    /// Physical PCI `DeviceId` of the host GPU adapter, if known.
     pub(crate) fn device_id(&self) -> Option<u32> {
+        let d = crate::vendor::device();
+        if d != 0 {
+            return Some(d);
+        }
         self.adapter
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
@@ -36545,43 +36699,36 @@ impl Host {
 
     /// AMD discrete RDNA generation (`None` for non-AMD or APUs/unknown PCI IDs).
     pub(crate) fn amd_generation(&self) -> Option<crate::amdgen::AmdGen> {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .filter(|d| d.VendorId == crate::vendor::AMD)
-            .and_then(|d| crate::amdgen::generation(d.DeviceId))
+        self.is_amd()
+            .then(|| self.device_id().and_then(crate::amdgen::generation))
+            .flatten()
     }
 
     /// Whether the host GPU adapter is an AMD RX 6000 (RDNA 2) GPU.
     pub(crate) fn is_amd_rdna2(&self) -> bool {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == crate::vendor::AMD && is_rdna2_device(d.DeviceId))
+        self.is_amd() && self.device_id().is_some_and(is_rdna2_device)
     }
 
     /// Whether the host GPU adapter is an AMD RX 9000 (RDNA 4) GPU.
     pub(crate) fn is_amd_rdna4(&self) -> bool {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == crate::vendor::AMD && is_rdna4_device(d.DeviceId))
+        self.is_amd() && self.device_id().is_some_and(is_rdna4_device)
     }
 
-    /// Whether the host GPU adapter is an Intel GPU (`VendorId == 0x8086`).
+    /// Whether the host GPU adapter is an Intel GPU (`VendorId == 0x8086`),
+    /// using the real physical PCI vendor so proxy `dxgi.dll` spoofing never disables Intel workarounds.
     pub(crate) fn is_intel(&self) -> bool {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == crate::vendor::INTEL)
+        self.adapter_vendor() == Some(crate::vendor::INTEL)
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
     pub(crate) fn is_discrete_nvidia(&self) -> bool {
+        if self.adapter_vendor() != Some(crate::vendor::NVIDIA) {
+            return false;
+        }
         self.adapter
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
+            .is_some_and(|d| d.DedicatedVideoMemory > 0)
     }
 
     /// Whether the adapter is an NVIDIA Blackwell GPU (RTX 50xx / Blackwell workstation)
@@ -36590,7 +36737,7 @@ impl Host {
     pub(crate) fn is_nvidia_blackwell(&self) -> bool {
         static BLACKWELL: OnceLock<bool> = OnceLock::new();
         *BLACKWELL.get_or_init(|| {
-            if on_wine() {
+            if on_wine() || self.adapter_vendor() != Some(crate::vendor::NVIDIA) {
                 return false;
             }
             let Some(adapter) = self.adapter.as_ref() else {
@@ -36600,9 +36747,6 @@ impl Host {
             let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
                 return false;
             };
-            if desc.VendorId != 0x10de {
-                return false;
-            }
             let len = desc
                 .Description
                 .iter()
@@ -38466,10 +38610,17 @@ impl Host {
     ) {
         let job = list.take_queue_job();
         let has_job = job.is_some();
-        if repeat_sync && let Some(sync) = self.sync_list(this_submission) {
+        let mut repeat_sync = repeat_sync;
+        let prelude = list.prelude(noted, &mut repeat_sync);
+        if repeat_sync {
+            let Some(sync) = self.sync_list(this_submission) else {
+                fail(format_args!(
+                    "submissions: required repeat-list sync could not be recorded for compute run"
+                ));
+            };
             lists.push(Some(sync));
         }
-        if let Some(p) = list.prelude(noted) {
+        if let Some(p) = prelude {
             lists.push(Some(p));
         }
         crate::cardzones::layers_before(i, queue);
