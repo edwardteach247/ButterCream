@@ -405,7 +405,7 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let sparse = if pix_capture_mode() {
         None
     } else {
-        Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions)
+        Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_COMMON, Class::Positions)
     };
     let pool = match &sparse {
         Some(s) => {
@@ -1002,6 +1002,7 @@ fn buffer_in(
     what: &'static str,
 ) -> Option<ID3D12Resource> {
     let host = host()?;
+    let state = crate::heaps::placed_buffer_initial_state(kind, state);
     let width = size.max(256).next_multiple_of(256);
     let (use_enhanced_rtas, rtas_flags) = rtas_buffer_flags(state, enhanced_barriers());
     if use_enhanced_rtas {

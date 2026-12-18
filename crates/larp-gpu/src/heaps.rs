@@ -1131,6 +1131,34 @@ impl Piece {
     }
 }
 
+/// Normalizes a placed buffer's `InitialState` for `CreatePlacedResource`
+/// (`02-larpcity df50b06c`).
+///
+/// Per D3D12 rules, buffers on `DEFAULT` (`Card*`), `GPU_UPLOAD` (`CardUpload`),
+/// and `CUSTOM` (`Shared`) heaps start in `D3D12_RESOURCE_STATE_COMMON` (except
+/// `RAYTRACING_ACCELERATION_STRUCTURE` on `DEFAULT` heaps), while `UPLOAD`
+/// starts in `GENERIC_READ` and `READBACK` in `COPY_DEST`.
+pub(crate) fn placed_buffer_initial_state(
+    kind: Kind,
+    requested: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_STATES {
+    match kind {
+        Kind::Upload => D3D12_RESOURCE_STATE_GENERIC_READ,
+        Kind::ReadBack => D3D12_RESOURCE_STATE_COPY_DEST,
+        Kind::Card | Kind::CardGeometry | Kind::CardTransient | Kind::CardPinned
+            if requested == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE =>
+        {
+            requested
+        }
+        Kind::Card
+        | Kind::CardGeometry
+        | Kind::CardTransient
+        | Kind::CardPinned
+        | Kind::CardUpload
+        | Kind::Shared => D3D12_RESOURCE_STATE_COMMON,
+    }
+}
+
 /// A buffer of `size` bytes of `kind` for `pool`, placed in a heap of ours,
 /// starting in `state` with `flags`; `None` where it is too large for one
 /// or no heap can be made (the caller makes a committed one, as before).
@@ -1149,6 +1177,7 @@ pub(crate) fn buffer(
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
+    let initial_state = placed_buffer_initial_state(kind, state);
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -1162,7 +1191,7 @@ pub(crate) fn buffer(
     };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: a heap of ours and a piece of it nothing else lies in.
-    let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
+    let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, initial_state, None, &mut made) };
     let Some(buffer) = placed.as_ref().ok().and(made) else {
         // No placed buffer was counted, so roll back the range without charging a release.
         put_back(kind as usize, number, at, len);
@@ -1533,5 +1562,37 @@ mod tests {
             }
         }
         assert!(fuller((2, 4), (0, 12)) && fuller((0, 12), (1, 12)));
+    }
+
+    #[test]
+    fn placed_buffer_initial_state_normalizes_buffers_to_d3d12_rules() {
+        for kind in [Kind::Card, Kind::CardGeometry, Kind::CardTransient, Kind::CardPinned] {
+            assert_eq!(
+                placed_buffer_initial_state(kind, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                D3D12_RESOURCE_STATE_COMMON
+            );
+            assert_eq!(
+                placed_buffer_initial_state(kind, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE),
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE
+            );
+        }
+        for kind in [Kind::Shared, Kind::CardUpload] {
+            assert_eq!(
+                placed_buffer_initial_state(kind, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE),
+                D3D12_RESOURCE_STATE_COMMON
+            );
+            assert_eq!(
+                placed_buffer_initial_state(kind, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                D3D12_RESOURCE_STATE_COMMON
+            );
+        }
+        assert_eq!(
+            placed_buffer_initial_state(Kind::Upload, D3D12_RESOURCE_STATE_COMMON),
+            D3D12_RESOURCE_STATE_GENERIC_READ
+        );
+        assert_eq!(
+            placed_buffer_initial_state(Kind::ReadBack, D3D12_RESOURCE_STATE_COMMON),
+            D3D12_RESOURCE_STATE_COPY_DEST
+        );
     }
 }
