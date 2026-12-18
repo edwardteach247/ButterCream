@@ -109,9 +109,11 @@ impl Event {
 /// How many [`Event`]s there are.
 const EVENTS: usize = 9;
 
-/// Read-mostly configuration and fed-heap bounds packed onto one 64-byte cache
-/// line so mutable `QUEUED` and copy-fence counters never false-share with them.
-#[repr(align(64))]
+/// Read-mostly configuration, fed-heap bounds, and `cards_own` envelope packed
+/// onto one 64-byte cache line (`size_of == 64`) so `written()` checks range,
+/// direct pointer, feature gates, and `outside_cards_own_envelope` in a single
+/// L1D cache line while mutable `QUEUED` and copy-fence counters stay isolated.
+#[repr(C, align(64))]
 struct ReadMostlyMeta {
     /// Whether the title-side hooks are all in ([`hooked`]).
     hooked: AtomicBool,
@@ -126,12 +128,22 @@ struct ReadMostlyMeta {
     selective_rebar_cache: AtomicU8,
     /// Fast `AtomicU8`-cached gate for `LARP_HEAPFEED_LOCKLESS` (`0=uninit, 1=off, 2=on`).
     lockless_direct_cache: AtomicU8,
+    /// Latches `true` if `layer_wrote` ever targets the fed heap, conservatively
+    /// re-enabling `DIRECT_LOCKS` for Frame Heap 1–3 bulk `WriteBack` ranges.
+    layer_in_fed_heap: AtomicBool,
+    _pad: [u8; 2],
     /// The heap's title range `[start, end)` once its card buffer is made (`0, 0`
     /// before): asked with no lock. Set once, under the feed's lock.
     range: [AtomicU64; 2],
     /// Persistent write-combined CPU mapping of the fed graphics heap when backed
     /// by `D3D12_HEAP_TYPE_GPU_UPLOAD` (`0` = standard DEFAULT VRAM + copy-queue path).
     direct_ptr: AtomicUsize,
+    /// Seqlock-protected mirror of `CARDS_OWN_META.{seq, min, max}` (updated once
+    /// per frame flip while render thread is idle) so `outside_cards_own_envelope`
+    /// never touches a second cache line on the hot `written()` path.
+    cards_own_seq: AtomicU64,
+    cards_own_min: AtomicUsize,
+    cards_own_max: AtomicUsize,
 }
 
 static META: ReadMostlyMeta = ReadMostlyMeta {
@@ -140,8 +152,13 @@ static META: ReadMostlyMeta = ReadMostlyMeta {
     not_fed: AtomicBool::new(false),
     selective_rebar_cache: AtomicU8::new(0),
     lockless_direct_cache: AtomicU8::new(0),
+    layer_in_fed_heap: AtomicBool::new(false),
+    _pad: [0; 2],
     range: [const { AtomicU64::new(0) }; 2],
     direct_ptr: AtomicUsize::new(0),
+    cards_own_seq: AtomicU64::new(0),
+    cards_own_min: AtomicUsize::new(usize::MAX),
+    cards_own_max: AtomicUsize::new(0),
 };
 
 /// The title-side hooks are all in: announcements will come. Without this
@@ -665,6 +682,37 @@ impl FrameHeapWindow {
         self.is_safe_ahead_range_seq(from, to, event).is_some()
     }
 
+    /// Lock-free check on CL0: returns `true` iff `[from, to)` lies strictly
+    /// inside an active verified `count >= 3` Frame Heap 1–3 slice (`current[0..3]`),
+    /// proving it is disjoint from `gpupool` (`RecordPool` / `Material`).
+    #[inline]
+    fn contains_current(&self, from: usize, to: usize) -> bool {
+        if from >= to {
+            return false;
+        }
+        for _ in 0..2 {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let mut inside = false;
+            for slot in &self.current {
+                let cf = slot[0].load(Ordering::Relaxed);
+                let ct = slot[1].load(Ordering::Relaxed);
+                if cf != 0 && from >= cf && to <= ct {
+                    inside = true;
+                    break;
+                }
+            }
+            std::sync::atomic::fence(Ordering::Acquire);
+            if self.seq.load(Ordering::Acquire) == s1 {
+                return inside;
+            }
+        }
+        false
+    }
+
     /// Classifies which copy-fence domain(s) (`COPY_MASK_FH` and/or
     /// `COPY_MASK_OTHER`) a copy-queue fallback write `[from, to)` touches.
     /// Once `flips >= 2`, `{current, prev_rings[0], prev_rings[1]}` covers all
@@ -832,6 +880,34 @@ const fn needs_stripe_lock_with(event: Event, len: usize, lockless: bool) -> boo
     }
 }
 
+/// Range-aware stripe-lock predicate (`C19-2`): bulk `Event::WriteBack > 16 KiB`
+/// strictly inside bump-allocated Frame Heaps 1–3 (`FRAME_HEAPS.current`) is
+/// disjoint from `gpupool` (`RecordPool` / `Material`) and skips `DIRECT_LOCKS`
+/// + 64 KiB `copy_chunked` WCB-drain stalls whenever `layer_wrote` has not
+/// touched the fed heap.
+#[inline(always)]
+fn needs_stripe_lock_for_range_with(
+    event: Event,
+    from: usize,
+    to: usize,
+    lockless: bool,
+    known_in_fh: bool,
+    layer_seen: bool,
+    fh_window: &FrameHeapWindow,
+) -> bool {
+    if !needs_stripe_lock_with(event, to - from, lockless) {
+        return false;
+    }
+    if lockless
+        && event == Event::WriteBack
+        && !layer_seen
+        && (known_in_fh || fh_window.contains_current(from, to))
+    {
+        return false;
+    }
+    true
+}
+
 /// Whether a direct `GPU_UPLOAD` write of `len` bytes for `event` requires
 /// per-8-KiB `DIRECT_LOCKS` serialization.
 #[cfg(test)]
@@ -950,7 +1026,6 @@ fn any_thread_fh_slot_in_flight() -> bool {
 }
 
 enum DirectFlight {
-    Slot(&'static AtomicU32, u32),
     Stripe(usize),
     FhStripe(usize),
 }
@@ -979,7 +1054,6 @@ fn enter_direct_flight_stripe(from: usize, fh_pre_ok: bool) -> (DirectFlight, u6
 #[inline(always)]
 fn exit_direct_flight(flight: DirectFlight) {
     match flight {
-        DirectFlight::Slot(depth, prev) => depth.store(prev, Ordering::Release),
         DirectFlight::Stripe(idx) => {
             DIRECT_IN_FLIGHT[idx].0.fetch_sub(1, Ordering::Release);
         }
@@ -1313,8 +1387,9 @@ fn lock_single_stripe(addr: usize) -> SingleStripeGuard {
 }
 
 /// Maximum consecutive non-wrapping 8 KiB stripes acquired opportunistically via
-/// `try_lock` in one batched [`copy_chunked`] transfer (up to 64 KiB per `take()`).
-const MAX_STRIPE_BATCH: usize = 8;
+/// `try_lock` in one batched [`copy_chunked`] transfer (up to 256 KiB per `take()`,
+/// cutting `avx2_wide` warmup/drain restarts by 4x on bulk `gpupool` writes).
+const MAX_STRIPE_BATCH: usize = 32;
 
 /// Acquires the stripe covering `cur` with a blocking `lock()`, then extends up
 /// to [`MAX_STRIPE_BATCH`] strictly consecutive ascending non-wrapping stripes
@@ -1372,11 +1447,14 @@ fn copy_chunked(start: usize, direct: usize, a: usize, b: usize) {
     let mut cur = a;
     while cur < b {
         let (start_idx, count, locked_end) = lock_stripe_run(cur, b);
+        let dst = (direct + (cur - start)) as *mut u8;
+        take(cur, dst, locked_end - cur);
         if locked_end < b {
             #[cfg(target_arch = "x86_64")]
             {
                 let next_lock_idx = (locked_end >> DIRECT_STRIPE_SHIFT) & (DIRECT_STRIPES - 1);
-                // SAFETY: non-faulting read prefetch of the next static stripe lock.
+                // SAFETY: non-faulting read prefetch of the next static stripe lock
+                // right before unlocking the current run.
                 unsafe {
                     std::arch::x86_64::_mm_prefetch(
                         (&DIRECT_LOCKS[next_lock_idx] as *const StripeLock).cast::<i8>(),
@@ -1384,10 +1462,7 @@ fn copy_chunked(start: usize, direct: usize, a: usize, b: usize) {
                     );
                 }
             }
-            crate::safecopy::prefetch_read_nta(locked_end as *const u8, b - locked_end);
         }
-        let dst = (direct + (cur - start)) as *mut u8;
-        take(cur, dst, locked_end - cur);
         unlock_stripe_run(start_idx, count);
         cur = locked_end;
     }
@@ -1417,19 +1492,20 @@ static CARDS_OWN_SLOTS: [[AtomicUsize; 2]; CARDS_OWN_INLINE_CAP] =
     [const { [AtomicUsize::new(0), AtomicUsize::new(0)] }; CARDS_OWN_INLINE_CAP];
 static CARDS_OWN: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
 
-/// Lock-free envelope check: returns `true` when `[from, to)` lies strictly
-/// outside every GPU-owned frame-heap range (skipping the 16-load seqlock + scan).
-#[inline]
+/// Lock-free envelope check on `META` (same 64B cache line as `range` & `direct_ptr`):
+/// returns `true` when `[from, to)` lies strictly outside every GPU-owned frame-heap
+/// range (skipping the 16-load seqlock + scan and avoiding a second cache line).
+#[inline(always)]
 fn outside_cards_own_envelope(from: usize, to: usize) -> bool {
-    let s1 = CARDS_OWN_META.seq.load(Ordering::Acquire);
+    let s1 = META.cards_own_seq.load(Ordering::Acquire);
     if s1 & 1 != 0 {
         return false;
     }
-    let min = CARDS_OWN_META.min.load(Ordering::Relaxed);
-    let max = CARDS_OWN_META.max.load(Ordering::Relaxed);
+    let min = META.cards_own_min.load(Ordering::Relaxed);
+    let max = META.cards_own_max.load(Ordering::Relaxed);
     let outside = to <= min || from >= max;
     std::sync::atomic::fence(Ordering::Acquire);
-    outside && CARDS_OWN_META.seq.load(Ordering::Relaxed) == s1
+    outside && META.cards_own_seq.load(Ordering::Relaxed) == s1
 }
 
 /// Reads the inline `cards_own` snapshot without any atomic RMW. Returns `None`
@@ -2070,6 +2146,143 @@ fn can_direct_slow(from: usize, to: usize, event: Event, fh_target: u64, other_t
     }
 }
 
+#[inline(always)]
+fn dispatch_direct_write(
+    start: usize,
+    direct: usize,
+    from: usize,
+    to: usize,
+    event: Event,
+    lockless: bool,
+    known_in_fh: bool,
+) {
+    let use_locks = needs_stripe_lock_for_range_with(
+        event,
+        from,
+        to,
+        lockless,
+        known_in_fh,
+        META.layer_in_fed_heap.load(Ordering::Acquire),
+        &FRAME_HEAPS,
+    );
+    if outside_cards_own_envelope(from, to) {
+        direct_write_whole(start, direct, from, to, event, use_locks);
+    } else {
+        direct_write_checked(start, direct, from, to, event, use_locks);
+    }
+}
+
+/// Handles frame-ahead selective ReBAR (`17E-1`), lazy copy-fence clearing, and
+/// fallback copy-queue ingestion when the single-check fast path in [`written`]
+/// sees `ahead::is_outstanding()` or a non-zero copy fence.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn written_slow_or_ahead(
+    address: usize,
+    end: usize,
+    len: usize,
+    start: usize,
+    stop: usize,
+    direct: usize,
+    from: usize,
+    to: usize,
+    event: Event,
+    slot: &'static ThreadDirectSlot,
+) {
+    // 1. If not in frame-ahead, lazily retire any completed GPU copy fences back to 0.
+    if !crate::queue::ahead::is_outstanding() && copy_dma_idle() {
+        let prev = slot.depth.load(Ordering::Relaxed);
+        slot.depth.store(prev + 1, Ordering::Relaxed);
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        let fh_target = COPY_FENCES.frame_heap_fence.load(Ordering::Acquire);
+        let other_target = COPY_FENCES.other_fence.load(Ordering::Acquire);
+        if ((fh_target | other_target) == 0 && !crate::queue::ahead::is_outstanding())
+            || can_direct_slow(from, to, event, fh_target, other_target, false)
+        {
+            dispatch_direct_write(start, direct, from, to, event, true, false);
+            slot.depth.store(prev, Ordering::Release);
+            return;
+        }
+        slot.depth.store(prev, Ordering::Release);
+    }
+    // 2. Selective Frame-Ahead (`17E-1`): verified `count >= 3` Frame Heaps 1–3
+    //    stay on lockless direct ReBAR whenever `frame_heap_fence` is idle.
+    if matches!(event, Event::WriteBack | Event::Flip)
+        && selective_rebar_enabled()
+        && frame_heap_copy_dma_idle()
+        && let Some(fh_seq) = FRAME_HEAPS.is_safe_ahead_range_seq(from, to, event)
+    {
+        let prev = slot.fh_depth.load(Ordering::Relaxed);
+        slot.fh_depth.store(prev + 1, Ordering::Relaxed);
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        let fh_target = COPY_FENCES.frame_heap_fence.load(Ordering::Acquire);
+        if (fh_target == 0 && FRAME_HEAPS.seq.load(Ordering::Acquire) == fh_seq)
+            || can_direct_slow(from, to, event, fh_target, u64::MAX, true)
+        {
+            #[cfg(feature = "diagnostics")]
+            {
+                DIAG_FH_AHEAD_WRITES.fetch_add(1, Ordering::Relaxed);
+                DIAG_FH_AHEAD_BYTES.fetch_add((to - from) as u64, Ordering::Relaxed);
+            }
+            dispatch_direct_write(start, direct, from, to, event, true, true);
+            slot.fh_depth.store(prev, Ordering::Release);
+            return;
+        }
+        slot.fh_depth.store(prev, Ordering::Release);
+    }
+    written_fallback(address, end, len, start, stop, direct, event);
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn written_stripe_or_fallback(
+    address: usize,
+    end: usize,
+    len: usize,
+    start: usize,
+    stop: usize,
+    direct: usize,
+    from: usize,
+    to: usize,
+    event: Event,
+    lockless: bool,
+) {
+    let general_pre_ok = !crate::queue::ahead::is_outstanding() && copy_dma_idle();
+    let fh_seq = if !general_pre_ok
+        && matches!(event, Event::WriteBack | Event::Flip)
+        && selective_rebar_enabled()
+        && frame_heap_copy_dma_idle()
+    {
+        FRAME_HEAPS.is_safe_ahead_range_seq(from, to, event)
+    } else {
+        None
+    };
+    let fh_only = fh_seq.is_some();
+    if general_pre_ok || fh_only {
+        let (flight, fh_target, other_target) = enter_direct_flight_stripe(from, fh_only);
+        let can_direct = if !fh_only {
+            ((fh_target | other_target) == 0 && !crate::queue::ahead::is_outstanding())
+                || can_direct_slow(from, to, event, fh_target, other_target, false)
+        } else {
+            (fh_target == 0 && FRAME_HEAPS.seq.load(Ordering::Acquire) == fh_seq.unwrap_or(1))
+                || can_direct_slow(from, to, event, fh_target, other_target, true)
+        };
+        if can_direct {
+            #[cfg(feature = "diagnostics")]
+            if fh_only {
+                DIAG_FH_AHEAD_WRITES.fetch_add(1, Ordering::Relaxed);
+                DIAG_FH_AHEAD_BYTES.fetch_add((to - from) as u64, Ordering::Relaxed);
+            }
+            dispatch_direct_write(start, direct, from, to, event, lockless, fh_only);
+            exit_direct_flight(flight);
+            return;
+        }
+        exit_direct_flight(flight);
+    }
+    written_fallback(address, end, len, start, stop, direct, event);
+}
+
 pub fn written(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
         return;
@@ -2092,78 +2305,36 @@ pub fn written(address: usize, len: usize, event: Event) {
         written_fallback(address, end, len, start, stop, direct, event);
         return;
     }
-    // Safe direct write path into GPU_UPLOAD ReBAR VRAM:
-    // - Normal (`!ahead::is_outstanding()`): allowed when BOTH copy fences are
-    //   idle (`copy_dma_idle()`).
-    // - Selective Frame-Ahead (`17E-1`, `LARP_AHEAD_SELECTIVE_REBAR=1`): even
-    //   while `ahead::is_outstanding()` (or while `other_fence` drains
-    //   `TransientPool` DMA), verified `count >= 3` Frame Heaps 1–3
-    //   (`Event::WriteBack | Event::Flip`) strictly disjoint from the previous
-    //   2 frames' active bases stay on direct ReBAR whenever
-    //   `frame_heap_fence` is idle. `TransientPool`, `Material`,
-    //   `RecordPool`, `InstanceLists`, `gpupool`, and `<3`-buffered heaps ALWAYS
-    //   fall through to `copy_queue` + `ahead::copy_barrier` (0% HUD/Map risk).
+    // Only issue NTA prefetches for `>= 256 B` streaming transfers; tiny
+    // announcements like 92 B `drawpacket_build` are freshly written in L1D.
     let copy_len = to - from;
-    crate::safecopy::prefetch_read_nta(from as *const u8, copy_len);
-    let general_pre_ok = !crate::queue::ahead::is_outstanding() && copy_dma_idle();
-    let fh_seq = if !general_pre_ok
-        && matches!(event, Event::WriteBack | Event::Flip)
-        && selective_rebar_enabled()
-        && frame_heap_copy_dma_idle()
+    if copy_len >= 256 {
+        crate::safecopy::prefetch_read_nta(from as *const u8, copy_len);
+    }
+    let lockless = lockless_direct_enabled();
+    if lockless
+        && let Some(slot_idx) = thread_direct_slot()
     {
-        FRAME_HEAPS.is_safe_ahead_range_seq(from, to, event)
-    } else {
-        None
-    };
-    let fh_only = fh_seq.is_some();
-    if general_pre_ok || fh_only {
-        let lockless = lockless_direct_enabled();
-        let (flight, fh_target, other_target) = if lockless
-            && let Some(slot_idx) = thread_direct_slot()
-        {
-            let slot = &DIRECT_SLOTS[slot_idx & (MAX_DIRECT_THREADS - 1)];
-            let depth = if fh_only { &slot.fh_depth } else { &slot.depth };
-            let prev = depth.load(Ordering::Relaxed);
-            // Plain MOV into thread-private L1 cacheline; paired with
-            // `FlushProcessWriteBuffers()` on the rare fallback copy-queue path.
-            depth.store(prev + 1, Ordering::Relaxed);
-            std::sync::atomic::compiler_fence(Ordering::SeqCst);
-            let fh_target = COPY_FENCES.frame_heap_fence.load(Ordering::Acquire);
-            let other_target = if fh_only { u64::MAX } else { COPY_FENCES.other_fence.load(Ordering::Acquire) };
-            (DirectFlight::Slot(depth, prev), fh_target, other_target)
-        } else {
-            enter_direct_flight_stripe(from, fh_only)
-        };
-        // Re-verify `ahead::is_outstanding()`, selective Frame Heap window `seq`,
-        // and domain copy fence(s) AFTER entering `DirectFlight` (Dekker!).
-        // When `fh_only` succeeded and `FRAME_HEAPS.seq` matches the validated even
-        // `fh_seq`, the window has not rotated so we skip calling `can_direct_slow`
-        // and re-scanning `current`/`prev_rings`.
-        let can_direct = if !fh_only {
-            ((fh_target | other_target) == 0 && !crate::queue::ahead::is_outstanding())
-                || can_direct_slow(from, to, event, fh_target, other_target, false)
-        } else {
-            (fh_target == 0 && FRAME_HEAPS.seq.load(Ordering::Acquire) == fh_seq.unwrap_or(1))
-                || can_direct_slow(from, to, event, fh_target, other_target, true)
-        };
-        if can_direct {
-            #[cfg(feature = "diagnostics")]
-            if fh_only {
-                DIAG_FH_AHEAD_WRITES.fetch_add(1, Ordering::Relaxed);
-                DIAG_FH_AHEAD_BYTES.fetch_add(copy_len as u64, Ordering::Relaxed);
-            }
-            let use_locks = needs_stripe_lock_with(event, copy_len, lockless);
-            if outside_cards_own_envelope(from, to) {
-                direct_write_whole(start, direct, from, to, event, use_locks);
-            } else {
-                direct_write_checked(start, direct, from, to, event, use_locks);
-            }
-            exit_direct_flight(flight);
+        let slot = &DIRECT_SLOTS[slot_idx & (MAX_DIRECT_THREADS - 1)];
+        let prev = slot.depth.load(Ordering::Relaxed);
+        // Plain MOV into thread-private L1 cacheline; paired with
+        // `FlushProcessWriteBuffers()` on the rare fallback copy-queue path.
+        // Single-check Dekker: load `COPY_FENCES` and `ahead::is_outstanding()`
+        // ONCE instead of twice on the steady-state direct ReBAR fast path.
+        slot.depth.store(prev + 1, Ordering::Relaxed);
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        let fh_target = COPY_FENCES.frame_heap_fence.load(Ordering::Acquire);
+        let other_target = COPY_FENCES.other_fence.load(Ordering::Acquire);
+        if (fh_target | other_target) == 0 && !crate::queue::ahead::is_outstanding() {
+            dispatch_direct_write(start, direct, from, to, event, true, false);
+            slot.depth.store(prev, Ordering::Release);
             return;
         }
-        exit_direct_flight(flight);
+        slot.depth.store(prev, Ordering::Release);
+        written_slow_or_ahead(address, end, len, start, stop, direct, from, to, event, slot);
+        return;
     }
-    written_fallback(address, end, len, start, stop, direct, event);
+    written_stripe_or_fallback(address, end, len, start, stop, direct, from, to, event, lockless);
 }
 
 #[cold]
@@ -2395,6 +2566,7 @@ pub(crate) fn layer_wrote(at: usize, len: usize) {
     let end = META.range[1].load(Ordering::Acquire) as usize;
     let start = META.range[0].load(Ordering::Relaxed) as usize;
     if end != 0 && at < end && at.saturating_add(len) > start {
+        META.layer_in_fed_heap.store(true, Ordering::Release);
         written(at, len, Event::Layer);
     }
 }
@@ -2418,9 +2590,12 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
         let env_max = joined.last().map_or(0, |r| r.1);
         let seq = CARDS_OWN_META.seq.load(Ordering::Relaxed);
         CARDS_OWN_META.seq.store(seq.wrapping_add(1), Ordering::Release);
+        META.cards_own_seq.store(seq.wrapping_add(1), Ordering::Release);
         std::sync::atomic::fence(Ordering::Release);
         CARDS_OWN_META.min.store(env_min, Ordering::Relaxed);
         CARDS_OWN_META.max.store(env_max, Ordering::Relaxed);
+        META.cards_own_min.store(env_min, Ordering::Relaxed);
+        META.cards_own_max.store(env_max, Ordering::Relaxed);
         if joined.len() <= CARDS_OWN_INLINE_CAP {
             for (slot, &(a, b)) in CARDS_OWN_SLOTS.iter().zip(joined.iter()) {
                 slot[0].store(a, Ordering::Relaxed);
@@ -2430,6 +2605,7 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
         } else {
             CARDS_OWN_META.len.store(CARDS_OWN_INLINE_CAP + 1, Ordering::Relaxed);
         }
+        META.cards_own_seq.store(seq.wrapping_add(2), Ordering::Release);
         CARDS_OWN_META.seq.store(seq.wrapping_add(2), Ordering::Release);
         *guard = joined.clone();
     }
@@ -4289,5 +4465,87 @@ mod tests {
             .is_safe_ahead_range_seq(0x1003_0000, 0x1003_1000, Event::WriteBack)
             .expect("disjoint tail accepted");
         assert_ne!(s2, s);
+    }
+
+    #[test]
+    fn meta_hot_line_packs_cards_own_and_fh_writeback_bypasses_stripe_locks() {
+        // Entire ReadMostlyMeta (including cards_own envelope mirror) stays in ONE 64B line.
+        assert_eq!(std::mem::size_of::<ReadMostlyMeta>(), 64);
+        assert_eq!(std::mem::align_of::<ReadMostlyMeta>(), 64);
+
+        // `cards_own` updates `META`'s envelope mirror atomically.
+        cards_own(&[(0x5000_0000, 0x5010_0000), (0x5020_0000, 0x5030_0000)]);
+        assert!(outside_cards_own_envelope(0x4FFF_0000, 0x5000_0000));
+        assert!(outside_cards_own_envelope(0x5030_0000, 0x5040_0000));
+        assert!(!outside_cards_own_envelope(0x5008_0000, 0x5009_0000));
+        assert!(!outside_cards_own_envelope(0x5015_0000, 0x5016_0000));
+        cards_own(&[]);
+        assert!(outside_cards_own_envelope(0x5008_0000, 0x5009_0000));
+
+        // Disjoint Frame Heap 1–3 bulk `WriteBack > 16 KiB` skips `DIRECT_LOCKS`
+        // while `gpupool` `WriteBack > 16 KiB`, `RecordPool`, `Material`, `Layer`,
+        // or any write after `layer_seen == true` continues to serialize.
+        let win = FrameHeapWindow::new();
+        let sz = 0x20_0000usize;
+        win.publish(&[(0x6000_0000, sz, 3), (0x6100_0000, sz, 3), (0x6200_0000, sz, 3)]);
+        assert!(win.contains_current(0x6000_0000, 0x6010_0000));
+        assert!(win.contains_current(0x6101_0000, 0x6120_0000));
+        assert!(!win.contains_current(0x601F_0000, 0x6020_0001));
+        assert!(!win.contains_current(0x7000_0000, 0x7010_0000));
+
+        // Inside Frame Heap 1–3, lockless=true, layer_seen=false -> NO stripe locks!
+        assert!(!needs_stripe_lock_for_range_with(
+            Event::WriteBack,
+            0x6000_0000,
+            0x6010_0000,
+            true,
+            false,
+            false,
+            &win,
+        ));
+        // Already known in FH (selective frame-ahead) -> NO stripe locks!
+        assert!(!needs_stripe_lock_for_range_with(
+            Event::WriteBack,
+            0x7000_0000,
+            0x7010_0000,
+            true,
+            true,
+            false,
+            &win,
+        ));
+        // Outside Frame Heap 1–3 (`gpupool` bulk WriteBack > 16 KiB) -> MUST lock!
+        assert!(needs_stripe_lock_for_range_with(
+            Event::WriteBack,
+            0x7000_0000,
+            0x7010_0000,
+            true,
+            false,
+            false,
+            &win,
+        ));
+        // Once `layer_seen == true`, Frame Heap bulk WriteBack conservatively locks again.
+        assert!(needs_stripe_lock_for_range_with(
+            Event::WriteBack,
+            0x6000_0000,
+            0x6010_0000,
+            true,
+            true,
+            true,
+            &win,
+        ));
+        // When `lockless == false`, always locks.
+        assert!(needs_stripe_lock_for_range_with(
+            Event::WriteBack,
+            0x6000_0000,
+            0x6010_0000,
+            false,
+            true,
+            false,
+            &win,
+        ));
+        // RecordPool / Material / Layer ALWAYS lock even if address happens to match.
+        for ev in [Event::RecordPool, Event::Material, Event::Layer] {
+            assert!(needs_stripe_lock_for_range_with(ev, 0x6000_0000, 0x6000_1000, true, true, false, &win));
+        }
     }
 }
