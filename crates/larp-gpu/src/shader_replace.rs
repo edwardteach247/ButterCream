@@ -860,9 +860,9 @@ pub fn open() -> Result<(), String> {
                 );
                 return Ok(HashMap::new());
             }
-            folder().and_then(|dir| {
+            folder_with_kind().and_then(|(dir, bundled)| {
                 let _ = READ_IDENTITY.set(folder_identity(&dir));
-                read(&dir)
+                read(&dir, bundled)
             })
         })
         .as_ref()
@@ -936,26 +936,54 @@ fn first_folder(looked: &[PathBuf]) -> Option<PathBuf> {
     Some(first.clone())
 }
 
-/// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
-/// [`switched_off`]), else the first valid candidate of [`candidates`].
-pub(crate) fn folder() -> Result<PathBuf, String> {
+/// Whether a `LARP_SHADER_REPLACE`-named folder is the packaged folder beside `exe`
+/// (including via a relative or uncanonicalized path).
+fn is_packaged_folder(dir: &Path, exe: &Path) -> bool {
+    let Some(parent) = exe.parent() else { return false };
+    let beside = parent.join("shader-replace");
+    dir == beside || matches!((dir.canonicalize(), beside.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// W11A-24c (`02-larpcity 719b7e4e`): default candidates and `<exe_dir>/shader-replace`
+/// (even when explicitly named by a packaged launcher) are treated as bundled; custom
+/// `LARP_SHADER_REPLACE` folders remain user-supplied so in-memory digest repair stays on.
+fn is_bundled_folder(named: Option<&Path>, exe: Option<&Path>) -> bool {
+    match named {
+        Some(dir) => exe.is_some_and(|e| is_packaged_folder(dir, e)),
+        None => true,
+    }
+}
+
+/// The replacements' folder and whether it is bundled (strict DXIL digest verification)
+/// rather than a user-supplied override folder (in-memory digest repair allowed).
+fn folder_with_kind() -> Result<(PathBuf, bool), String> {
     if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE") {
-        return Ok(PathBuf::from(dir));
+        let dir = PathBuf::from(dir);
+        let exe = std::env::current_exe().ok();
+        let bundled = is_bundled_folder(Some(&dir), exe.as_deref());
+        return Ok((dir, bundled));
     }
     let exe = std::env::current_exe()
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
     let at = exe.parent().unwrap_or(Path::new("."));
     let looked = candidates(at);
-    first_folder(&looked).ok_or_else(|| {
+    let dir = first_folder(&looked).ok_or_else(|| {
         let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
         format!(
             "no replacement shaders: none of these folders exists: {} (LARP_SHADER_REPLACE=<folder> names another)",
             looked.join(", ")
         )
-    })
+    })?;
+    Ok((dir, true))
 }
 
-fn read(dir: &Path) -> Result<Replacements, String> {
+/// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
+/// [`switched_off`]), else the first valid candidate of [`candidates`].
+pub(crate) fn folder() -> Result<PathBuf, String> {
+    folder_with_kind().map(|(dir, _)| dir)
+}
+
+fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
     let entries = std::fs::read_dir(dir)
@@ -1012,7 +1040,7 @@ fn read(dir: &Path) -> Result<Replacements, String> {
                 "shader replacement: rebuilt PQ output HDR tone mapping taken (LARP_HDR_PQ_REBUILD)"
             );
         }
-        match load(&path) {
+        match load(&path, bundled) {
             Ok((key, file)) => {
                 if hdr {
                     tracing::info!(file = %path.display(), "shader replacement: HDR tone mapping (crate::tonemap)");
@@ -1083,7 +1111,7 @@ fn read(dir: &Path) -> Result<Replacements, String> {
         if !path.is_file() {
             return None;
         }
-        match load(path) {
+        match load(path, bundled) {
             Ok((_, mut child)) => {
                 child.views.clone_from(&parent.views);
                 child.interface.clone_from(&parent.interface);
@@ -1110,7 +1138,7 @@ fn read(dir: &Path) -> Result<Replacements, String> {
         let Some(fname) = parent.path.file_name() else { return };
         let path = sub.join(fname);
         if path.is_file() {
-            match load(&path) {
+            match load(&path, bundled) {
                 Ok((_, mut at)) => {
                     at.views.clone_from(&parent.views);
                     at.interface.clone_from(&parent.interface);
@@ -1140,7 +1168,7 @@ fn read(dir: &Path) -> Result<Replacements, String> {
         if !qpath.is_file() {
             return;
         }
-        match load(&qpath) {
+        match load(&qpath, bundled) {
             Ok((_, q)) => {
                 target.quad = Some(Box::new((q.bytes, q.bindings, dword)));
             }
@@ -1161,7 +1189,7 @@ fn read(dir: &Path) -> Result<Replacements, String> {
         if !path.is_file() {
             return None;
         }
-        match load(&path) {
+        match load(&path, bundled) {
             Ok((_, mut rg)) => {
                 rg.views.clone_from(&parent.views);
                 rg.interface.clone_from(&parent.interface);
@@ -1204,7 +1232,7 @@ fn read(dir: &Path) -> Result<Replacements, String> {
         attach_quad(file, dir, k, &mut refused);
         let path = wide_dir.join(file.path.file_name().expect("loaded from the folder"));
         if path.is_file() {
-            match load(&path) {
+            match load(&path, bundled) {
                 Ok((_, mut wide)) => {
                     wide.views.clone_from(&file.views);
                     wide.interface.clone_from(&file.interface);
@@ -1275,12 +1303,12 @@ fn read(dir: &Path) -> Result<Replacements, String> {
             if files.contains_key(&k) {
                 continue;
             }
-            match load(&ipath) {
+            match load(&ipath, bundled) {
                 Ok((_, mut f)) => {
                     f.intel_only = true;
                     let wpath = intel_wide_dir.join(name);
                     if wpath.is_file() {
-                        match load(&wpath) {
+                        match load(&wpath, bundled) {
                             Ok((_, mut w)) => {
                                 w.intel_only = true;
                                 f.wide = Some(Box::new(w));
@@ -1438,9 +1466,28 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
     Ok(f)
 }
 
+/// W11A-24c (`02-larpcity 719b7e4e`, after Kebab `92c17553`): returns whether a
+/// user-supplied container needed an in-memory digest repair. Bundled containers
+/// with a digest mismatch are rejected without mutating `bytes[4..20]`.
+fn check_digest(bytes: &mut [u8], bundled: bool) -> Result<bool, String> {
+    if bytes.len() < 20 {
+        return Err("missing DXIL digest".to_owned());
+    }
+    let digest = larp_shader::emit::container_digest(bytes);
+    let stored = &mut bytes[4..20];
+    if stored == digest {
+        return Ok(false);
+    }
+    if bundled {
+        return Err("invalid DXIL digest, restore shader-replace from the matching release".to_owned());
+    }
+    stored.copy_from_slice(&digest);
+    Ok(true)
+}
+
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
-fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
+fn load(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let Some((hash, stage, kind)) = key(name, ".hdr.dxil")
         .or_else(|| key(name, ".quad.dxil"))
@@ -1465,11 +1512,7 @@ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
         return Err("it has a root signature of its own (RTS0); the host's is made from the translation".to_owned());
     }
     let bindings = bindings(&c)?;
-    let digest = larp_shader::emit::container_digest(&bytes);
-    let digest_set = bytes[4..20] != digest;
-    if digest_set {
-        bytes[4..20].copy_from_slice(&digest);
-    }
+    let digest_set = check_digest(&mut bytes, bundled)?;
     let file = File {
         path: path.to_owned(),
         bytes,
@@ -1512,22 +1555,31 @@ fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
 
 fn psv0_bindings(psv: &[u8]) -> Result<Vec<Binding>, String> {
     let word = |at: usize| {
-        psv.get(at..at + 4)
+        at.checked_add(4)
+            .and_then(|end| psv.get(at..end))
             .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
             .ok_or_else(|| "a PSV0 part cut short".to_owned())
     };
     let info = word(0)? as usize;
-    let count = word(4 + info)? as usize;
+    let count_at = info.checked_add(4).ok_or_else(|| "a PSV0 part cut short".to_owned())?;
+    let count = word(count_at)? as usize;
     if count == 0 {
         return Ok(Vec::new());
     }
-    let stride = word(8 + info)? as usize;
+    let stride_at = info.checked_add(8).ok_or_else(|| "a PSV0 part cut short".to_owned())?;
+    let stride = word(stride_at)? as usize;
     if stride < 16 {
         return Err(format!("PSV0 resource records of {stride} bytes"));
     }
+    let table_at = info.checked_add(12).ok_or_else(|| "a PSV0 part cut short".to_owned())?;
+    // W11A-24c (`02-larpcity 719b7e4e`): the last record must include even the
+    // fields the host does not read, without overflowing `info + 12 + count * stride`.
+    if count > psv.len().saturating_sub(table_at) / stride {
+        return Err("PSV0 resource table extends past the part".to_owned());
+    }
     (0..count)
         .map(|i| {
-            let at = 12 + info + i * stride;
+            let at = table_at + i * stride;
             Ok(Binding {
                 kind: word(at)?,
                 space: word(at + 4)?,
@@ -2741,6 +2793,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn corrupt_bundled_shader_is_rejected_without_rewriting_its_digest() {
+        let mut short = [0u8; 19];
+        assert!(check_digest(&mut short, true).is_err());
+        assert!(check_digest(&mut short, false).is_err());
+
+        let mut bytes = [0u8; 32];
+        let digest = larp_shader::emit::container_digest(&bytes);
+        bytes[4..20].copy_from_slice(&digest);
+        assert_eq!(check_digest(&mut bytes, true), Ok(false));
+
+        // Corrupt payload: bundled rejects without rewriting bytes[4..20].
+        bytes[31] ^= 1;
+        assert!(check_digest(&mut bytes, true).is_err());
+        assert_eq!(&bytes[4..20], &digest);
+
+        // User-supplied folder repairs the digest in memory and then passes strict check.
+        assert_eq!(check_digest(&mut bytes, false), Ok(true));
+        assert_eq!(check_digest(&mut bytes, true), Ok(false));
+
+        // Bundled folder classification: unset env or `<exe_dir>/shader-replace` is bundled;
+        // a distinct user-supplied directory is not.
+        let exe = Path::new(r"C:\game\larp.exe");
+        assert!(is_bundled_folder(None, Some(exe)));
+        assert!(is_bundled_folder(None, None));
+        assert!(is_bundled_folder(Some(Path::new(r"C:\game\shader-replace")), Some(exe)));
+        assert!(!is_bundled_folder(Some(Path::new(r"C:\custom\shader-replace")), Some(exe)));
+        assert!(!is_bundled_folder(Some(Path::new(r"C:\custom\shader-replace")), None));
+    }
+
+    #[test]
+    fn psv0_requires_full_declared_records_without_overflow() {
+        let mut bytes = [0u8; 36];
+        bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&24u32.to_le_bytes());
+        assert_eq!(psv0_bindings(&bytes).unwrap().len(), 1);
+        // Missing final byte of the 24-byte record's unread flags field.
+        assert!(psv0_bindings(&bytes[..35]).is_err());
+        // Huge count must be rejected cleanly without overflow or allocation.
+        bytes[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(psv0_bindings(&bytes).is_err());
+        // Huge info offset must not overflow.
+        let mut bad_info = [0u8; 16];
+        bad_info[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(psv0_bindings(&bad_info).is_err());
+        // Stride < 16 is rejected.
+        let mut bad_stride = [0u8; 36];
+        bad_stride[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bad_stride[8..12].copy_from_slice(&12u32.to_le_bytes());
+        assert!(psv0_bindings(&bad_stride).is_err());
+    }
+
+    #[test]
     fn replacement_lookup_keeps_the_same_filename_rules() {
         let (hash, stage, kind) = key("0000023456789abc.compute.dxil", ".dxil").unwrap();
         assert_eq!(hash.0, 0x0000_0234_5678_9abc);
@@ -2952,7 +3056,7 @@ mod tests {
             return;
         }
         let before = REFUSED.load(Relaxed);
-        let loaded = read(&dir).expect("read compiled target/shader-replace");
+        let loaded = read(&dir, true).expect("read compiled target/shader-replace");
         let after = REFUSED.load(Relaxed);
         assert_eq!(after - before, 0, "compiled target/shader-replace had refused files");
         let quad_count = loaded.values().filter(|f| f.quad.is_some()).count();
@@ -3284,7 +3388,7 @@ mod tests {
             )
             .unwrap();
             // Note: intentionally NO `indirection/<hash>.compute.dxil`.
-            let loaded = read(&tmp.0).expect("read temp shader-replace");
+            let loaded = read(&tmp.0, false).expect("read temp shader-replace");
             let key = (ReplacementHash::parse(hash).unwrap(), "compute");
             let f = loaded.get(&key).expect("compute parent loaded");
             assert!(f.indirection.is_none());
