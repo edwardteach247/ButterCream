@@ -3848,17 +3848,23 @@ pub(crate) struct Record {
 /// Parsed 32-byte view record decoded in a single read (avoiding separate
 /// `staged_record` + `view` seqlock round-trips for constant and empty slots).
 #[derive(Clone, Copy)]
+#[repr(align(32))]
 pub(crate) enum ParsedRecord {
     Staged(Record),
     Constant(u64, u32),
     Empty,
 }
 
+const _: () = {
+    assert!(std::mem::size_of::<ParsedRecord>() == 32);
+    assert!(std::mem::align_of::<ParsedRecord>() == 32);
+};
+
 /// Parses an already-loaded 32-byte slot (`[u64; 4]`) with zero extra memory
 /// loads or stripe seqlock fences (used for thread-private immutable transient
 /// descriptor tables and snapshots).
 #[inline]
-pub(crate) fn parse_raw_record(raw: [u64; 4]) -> ParsedRecord {
+pub(crate) fn parse_raw_record(raw: &[u64; 4]) -> ParsedRecord {
     let tag = raw[0] as u32;
     if tag != VIEW_TAG {
         return ParsedRecord::Empty;
@@ -3905,7 +3911,8 @@ pub(crate) fn read_raw_record(handle: u64) -> [u64; 4] {
 #[inline(always)]
 pub(crate) fn read_parsed_record(handle: u64) -> ([u64; 4], ParsedRecord) {
     let raw = read_raw_record(handle);
-    (raw, parse_raw_record(raw))
+    let parsed = parse_raw_record(&raw);
+    (raw, parsed)
 }
 
 /// Resolves the [`View`] named by an already-read [`Record`] without reading
@@ -4765,13 +4772,13 @@ mod null_view_tests {
 
     #[test]
     fn parse_raw_record_decodes_empty_constant_and_staged_identically() {
-        assert!(matches!(parse_raw_record([0, 0, 0, 0]), ParsedRecord::Empty));
+        assert!(matches!(parse_raw_record(&[0, 0, 0, 0]), ParsedRecord::Empty));
 
         let addr = 0x1234_5678_9000u64;
         let size = 4096u32;
         let [ci, cgen] = constant_words(addr, size).expect("aligned CBV fits in record");
         let raw_cbv = [u64::from(VIEW_TAG) | (u64::from(ci) << 32), u64::from(cgen), 0, 0];
-        match parse_raw_record(raw_cbv) {
+        match parse_raw_record(&raw_cbv) {
             ParsedRecord::Constant(a, s) => {
                 assert_eq!(a, addr);
                 assert_eq!(s, size);
@@ -4785,7 +4792,7 @@ mod null_view_tests {
             u64::from(22u32) | (u64::from(33u32) << 32),
             u64::from(44u32) | (u64::from(55u32) << 32),
         ];
-        match parse_raw_record(raw_staged) {
+        match parse_raw_record(&raw_staged) {
             ParsedRecord::Staged(r) => {
                 assert_eq!(r.i, 42);
                 assert_eq!(r.generation, 7);
@@ -5054,11 +5061,11 @@ mod null_view_tests {
         assert_eq!(raw, [0; 4]);
         assert!(matches!(parsed, ParsedRecord::Empty));
 
-        assert!(matches!(parse_raw_record([0; 4]), ParsedRecord::Empty));
+        assert!(matches!(parse_raw_record(&[0; 4]), ParsedRecord::Empty));
 
         let [ci, cg] = constant_words(0x1_2345_6700, 512).unwrap();
         let const_raw = [u64::from(VIEW_TAG) | (u64::from(ci) << 32), u64::from(cg), 0, 0];
-        assert!(matches!(parse_raw_record(const_raw), ParsedRecord::Constant(0x1_2345_6700, 512)));
+        assert!(matches!(parse_raw_record(&const_raw), ParsedRecord::Constant(0x1_2345_6700, 512)));
 
         let staged_raw = [
             u64::from(VIEW_TAG) | (42u64 << 32),
@@ -5067,7 +5074,7 @@ mod null_view_tests {
             10u64 | (11u64 << 32),
         ];
         assert!(matches!(
-            parse_raw_record(staged_raw),
+            parse_raw_record(&staged_raw),
             ParsedRecord::Staged(Record { i: 42, generation: 1, carried: [7, 8, 9, 10, 11] })
         ));
     }

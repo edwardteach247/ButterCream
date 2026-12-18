@@ -2309,32 +2309,13 @@ fn get_hv_range(
     }
 }
 
-#[inline(always)]
-fn get_stage_ctx<'a>(
-    local: &'a mut Option<crate::descriptor::stage::StageLookupCtx>,
-    cache: &mut Option<crate::descriptor::stage::StageLookupCtx>,
-    moved: [u64; 3],
-) -> &'a crate::descriptor::stage::StageLookupCtx {
-    match local {
-        Some(c) => c,
-        slot @ None => {
-            *slot = Some(stage_ctx_for(cache, moved));
-            match slot {
-                Some(c) => c,
-                None => unreachable!(),
-            }
-        }
-    }
-}
-
 /// Initializes `CarryLoopState` directly inside `slot` on the first miss of
 /// `State::stand`'s fast carry loop (`all_in_heap && counts_clean && shifts_clean`),
-/// keeping the `Some` path flat inline and avoiding an outlined
-/// `Option::get_or_insert_with` closure call with 22 captured references.
-#[cold]
+/// keeping the `Some` path flat inline while staying in hot `.text` (not `#[cold]`,
+/// since transient carry builds hit this routinely).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn init_fast_carry_state_cold<'a, 'b>(
+fn init_fast_carry_state<'a, 'b>(
     slot: &'b mut Option<CarryLoopState<'a>>,
     host: &'a crate::descriptor::host::HostHeap,
     shifts_cache: &mut Option<&'a [std::sync::atomic::AtomicU8]>,
@@ -2342,8 +2323,8 @@ fn init_fast_carry_state_cold<'a, 'b>(
     first: u32,
     in_heap: u32,
     list_id: u64,
-    now: &Counts,
-    reads: &Reads<'a>,
+    now: &'a Counts,
+    reads: &'a Reads<'a>,
     reads_single: bool,
     reads_bits0: u64,
     owing_words: usize,
@@ -2361,13 +2342,12 @@ fn init_fast_carry_state_cold<'a, 'b>(
     };
     *slot = Some(CarryLoopState {
         shifts,
-        stage_ctx_local: None,
         table,
         first,
         in_heap,
         list_id,
-        now: *now,
-        reads: *reads,
+        now,
+        reads,
         reads_single,
         reads_bits0,
         hv_range: None,
@@ -2398,14 +2378,13 @@ fn init_fast_carry_state_cold<'a, 'b>(
 
 struct CarryLoopState<'a> {
     shifts: &'a [std::sync::atomic::AtomicU8],
-    stage_ctx_local: Option<crate::descriptor::stage::StageLookupCtx>,
     table: u64,
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     first: u32,
     in_heap: u32,
     list_id: u64,
-    now: Counts,
-    reads: Reads<'a>,
+    now: &'a Counts,
+    reads: &'a Reads<'a>,
     reads_single: bool,
     reads_bits0: u64,
     hv_range: Option<Option<(u64, u64)>>,
@@ -2662,10 +2641,21 @@ const _: () = assert!(crate::tablefill::INDEX <= TableSlot::MAX as u32);
 /// fill is at another point of the list than the fill before. A single
 /// slot of the list's own is taken again for the same record, as at a walk
 /// again. A list no word of which changed keeps its place too.
+/// 32-byte-aligned descriptor record cached in [`Built::records`] so AVX2
+/// 32-byte loads/stores never straddle a 64-byte cache-line boundary.
+#[repr(C, align(32))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RawRecord([u64; 4]);
+
+const _: () = {
+    assert!(std::mem::size_of::<RawRecord>() == 32);
+    assert!(std::mem::align_of::<RawRecord>() == 32);
+};
+
 /// Sentinel value in [`Built::records`] for an entry past the heap's end
-/// (`NO_RECORD[0] as u32 == u32::MAX != VIEW_TAG`), letting `records` store
-/// cache-line-aligned 32-byte `[u64; 4]` instead of 40-byte `Option<[u64; 4]>`.
-const NO_RECORD: [u64; 4] = [u64::MAX, 0, 0, 0];
+/// (`NO_RECORD.0[0] as u32 == u32::MAX != VIEW_TAG`), letting `records` store
+/// cache-line-aligned 32-byte [`RawRecord`]s instead of 40-byte `Option<[u64; 4]>`.
+const NO_RECORD: RawRecord = RawRecord([u64::MAX, 0, 0, 0]);
 
 #[repr(C, align(64))]
 #[derive(Default)]
@@ -2761,7 +2751,7 @@ struct Built {
     /// [`OWN_SHIFT`]).
     entries: Vec<u32>,
     /// By entry, the 32 bytes of the record its word was found from (none past the heap's end).
-    records: Vec<[u64; 4]>,
+    records: Vec<RawRecord>,
 
     // --- Cache line 4 (256..320 B): words/at headers & bookkeeping ---
     /// The list: a word per slot, at least one, kept at high-water length.
@@ -3650,35 +3640,35 @@ impl Lasts {
 }
 
 #[inline(always)]
-fn record_eq_32(a: &[u64; 4], b: &[u64; 4]) -> bool {
+fn record_eq_32(a: &RawRecord, b: &RawRecord) -> bool {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     {
         use std::arch::x86_64::*;
-        // SAFETY: `[u64; 4]` is 32 contiguous readable bytes.
+        // SAFETY: `RawRecord` is 32-byte aligned and 32 contiguous readable bytes.
         unsafe {
-            let va = _mm256_loadu_si256(a.as_ptr().cast());
-            let vb = _mm256_loadu_si256(b.as_ptr().cast());
+            let va = _mm256_load_si256(a.0.as_ptr().cast());
+            let vb = _mm256_load_si256(b.0.as_ptr().cast());
             let x = _mm256_xor_si256(va, vb);
             _mm256_testz_si256(x, x) != 0
         }
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
     {
-        ((a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3])) == 0
+        ((a.0[0] ^ b.0[0]) | (a.0[1] ^ b.0[1]) | (a.0[2] ^ b.0[2]) | (a.0[3] ^ b.0[3])) == 0
     }
 }
 
 /// Direct pointer-to-pointer 32-byte record equality without copying `b` to the stack
-/// (hot carry path in `State::stand`).
+/// (hot carry path in `State::stand`). `a` is a 32-byte-aligned [`RawRecord`].
 /// # Safety
-/// Both `a` and `b` must point to 32 readable bytes.
+/// `a` must be 32-byte aligned and readable; `b` must point to 32 readable bytes.
 #[inline(always)]
-unsafe fn record_eq_32_ptr(a: *const [u64; 4], b: *const [u64; 4]) -> bool {
+unsafe fn record_eq_32_ptr(a: *const RawRecord, b: *const [u64; 4]) -> bool {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     {
         use std::arch::x86_64::*;
         unsafe {
-            let va = _mm256_loadu_si256(a.cast());
+            let va = _mm256_load_si256(a.cast());
             let vb = _mm256_loadu_si256(b.cast());
             let x = _mm256_xor_si256(va, vb);
             _mm256_testz_si256(x, x) != 0
@@ -3686,7 +3676,10 @@ unsafe fn record_eq_32_ptr(a: *const [u64; 4], b: *const [u64; 4]) -> bool {
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
     {
-        unsafe { record_eq_32(&*a, &b.read_unaligned()) }
+        unsafe {
+            let b = RawRecord(b.read_unaligned());
+            record_eq_32(&*a, &b)
+        }
     }
 }
 
@@ -14876,7 +14869,7 @@ impl State {
                         && let Some(&e) = built.entries.get(entry_idx)
                     {
                         let raw = built.records.get(entry_idx).copied().unwrap_or(NO_RECORD);
-                        viewed.push((u32::from(k), entry_kind(e), raw));
+                        viewed.push((u32::from(k), entry_kind(e), raw.0));
                         if bi < 64 {
                             viewed_mask |= 1u64 << bi;
                         }
@@ -15625,7 +15618,7 @@ impl State {
         let handle_k = s.table + u64::from(k) * 32;
         let (in_range, record) = if s.all_in_heap || k < s.in_heap {
             // SAFETY: an entry of the thread-private transient table in the view heap, 32 bytes.
-            (true, unsafe { (handle_k as *const [u64; 4]).read_unaligned() })
+            (true, RawRecord(unsafe { (handle_k as *const [u64; 4]).read_unaligned() }))
         } else {
             (false, NO_RECORD)
         };
@@ -15725,7 +15718,7 @@ impl State {
         i: usize,
         old: u32,
         in_range: bool,
-        record: &[u64; 4],
+        record: &RawRecord,
         same_record: bool,
     ) -> Option<()> {
         let k = old & crate::tablefill::INDEX;
@@ -15733,7 +15726,7 @@ impl State {
         let own = Own::of(old);
         let kept = (same_record && (old & UNBUILT) == 0 && own != Own::Place)
             .then(|| (own, unpack_table_slot(built.words[k as usize])));
-        let may_be_bytes = in_range && crate::descriptor::stage::is_carried_bytes_raw(*record);
+        let may_be_bytes = in_range && crate::descriptor::stage::is_carried_bytes_raw(&record.0);
         if !may_be_bytes && kept.is_none() && s.unbuilt && !s.reads.has_fast(s.reads_single, s.reads_bits0, k) {
             s.bytes_dirty |= (old & ENTRY_BYTES) != 0;
             let w = (k as usize) >> 6;
@@ -15746,14 +15739,14 @@ impl State {
             return Some(());
         }
         let parsed = if in_range {
-            crate::descriptor::parse_raw_record(*record)
+            crate::descriptor::parse_raw_record(&record.0)
         } else {
             crate::descriptor::ParsedRecord::Empty
         };
         let bytes_word = if may_be_bytes
             && let crate::descriptor::ParsedRecord::Staged(r) = &parsed
         {
-            let placed_active = cached_placed_active(&s.stage_ctx_local, stage_ctx_cache);
+            let placed_active = cached_placed_active(stage_ctx_cache);
             let hv_range = get_hv_range(&mut s.hv_range, ctx.host);
             bytes_word_from_range_ctx(
                 ctx.list,
@@ -15849,7 +15842,7 @@ impl State {
                 if let Some(e) = inline_const {
                     e
                 } else {
-                    let stage_ctx = get_stage_ctx(&mut s.stage_ctx_local, stage_ctx_cache, s.now.moved);
+                    let stage_ctx = stage_ctx_ref(stage_ctx_cache, s.now.moved);
                     let mut entry_touched = false;
                     let e = self.list_entry(
                         ctx,
@@ -15904,7 +15897,6 @@ impl State {
         built: &mut Built,
     ) -> Option<bool> {
         use crate::tablefill::{self, N};
-        let mut stage_ctx_local: Option<crate::descriptor::stage::StageLookupCtx> = None;
         let _ = req.first;
         built.clean_active_slots();
         built.slot_chunk = 0;
@@ -15961,7 +15953,7 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let packed_null = pack_table_word_from(req.shifts, title_null, req.pack_t252);
         #[cfg(not(feature = "diagnostics"))]
-        let mut prev_rec: Option<([u64; 4], ResourceType, bool, Entry, u32)> = None;
+        let mut prev_rec: Option<(RawRecord, ResourceType, bool, Entry, u32)> = None;
         let n_entries = built.entries.len();
         assert!(
             built.words.len() >= n_words
@@ -15994,11 +15986,11 @@ impl State {
                 NO_RECORD
             } else if is_transient {
                 // SAFETY: an entry of the thread-private transient table in the view heap, 32 bytes.
-                unsafe { (handle_k as *const [u64; 4]).read_unaligned() }
+                RawRecord(unsafe { (handle_k as *const [u64; 4]).read_unaligned() })
             } else {
-                crate::descriptor::read_raw_record(handle_k)
+                RawRecord(crate::descriptor::read_raw_record(handle_k))
             };
-            let may_be_bytes = in_range && crate::descriptor::stage::is_carried_bytes_raw(record);
+            let may_be_bytes = in_range && crate::descriptor::stage::is_carried_bytes_raw(&record.0);
             if !may_be_bytes && !is_read && unbuilt {
                 let w = (k as usize) >> 6;
                 // SAFETY: `tablefill::entries` guarantees `k < count <= n_words`; checked before loop.
@@ -16014,14 +16006,14 @@ impl State {
                 continue;
             }
             let parsed = if in_range {
-                crate::descriptor::parse_raw_record(record)
+                crate::descriptor::parse_raw_record(&record.0)
             } else {
                 crate::descriptor::ParsedRecord::Empty
             };
             let bytes_word = if may_be_bytes
                 && let crate::descriptor::ParsedRecord::Staged(r) = &parsed
             {
-                let placed_active = cached_placed_active(&stage_ctx_local, req.stage_ctx_cache);
+                let placed_active = cached_placed_active(req.stage_ctx_cache);
                 bytes_word_from_range_ctx(
                     ctx.list,
                     req.list_id,
@@ -16152,7 +16144,7 @@ impl State {
                         if let Some(pair) = dup_hit {
                             pair
                         } else {
-                            let stage_ctx = get_stage_ctx(&mut stage_ctx_local, req.stage_ctx_cache, req.now.moved);
+                            let stage_ctx = stage_ctx_ref(req.stage_ctx_cache, req.now.moved);
                             #[cfg(not(feature = "diagnostics"))]
                             if ctx.staged_here && is_transient && all_in_heap && i + 1 < n_entries {
                                 // SAFETY: `i + 1 < n_entries == built.entries.len()`.
@@ -16281,7 +16273,7 @@ impl State {
         // (a staged view's slot moved) is written with the rest anew, as
         // the draws recorded before read the list where it lies.
         tablefill::add(N::Retaken, 1);
-        let stage_ctx = stage_ctx_for(req.stage_ctx_cache, req.now.moved);
+        let stage_ctx = stage_ctx_ref(req.stage_ctx_cache, req.now.moved);
         let owing_words = built.word_len.div_ceil(64);
         if built.owing.len() != owing_words {
             built.owing.clear();
@@ -16339,9 +16331,8 @@ impl State {
             let pre_parsed = built
                 .records
                 .get(i)
-                .copied()
-                .filter(|&r| r != NO_RECORD)
-                .map(crate::descriptor::parse_raw_record);
+                .filter(|&&r| r != NO_RECORD)
+                .map(|r| crate::descriptor::parse_raw_record(&r.0));
             let entry = self.list_entry(
                 ctx,
                 k < req.in_heap,
@@ -16350,7 +16341,7 @@ impl State {
                 read_k,
                 kept,
                 pre_parsed.as_ref(),
-                &stage_ctx,
+                stage_ctx,
                 None,
             );
             let Some(entry) = entry else {
@@ -16657,7 +16648,7 @@ impl State {
                 && built.owes(k)
                 && (!has_found || !built.found.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0))
             {
-                let stage_ctx = stage_ctx_for(stage_ctx_cache, now.moved);
+                let stage_ctx = stage_ctx_ref(stage_ctx_cache, now.moved);
                 let i = usize::from(built.at[k as usize]) - 1;
                 let e = built.entries[i];
                 let handle_k = table + u64::from(k) * 32;
@@ -16665,9 +16656,8 @@ impl State {
                 let cached_raw = built.records.get(i);
                 if (e & UNBUILT) != 0 {
                     let pre_parsed = cached_raw
-                        .copied()
-                        .filter(|&r| r != NO_RECORD)
-                        .map(crate::descriptor::parse_raw_record);
+                        .filter(|&&r| r != NO_RECORD)
+                        .map(|r| crate::descriptor::parse_raw_record(&r.0));
                     let mut entry_touched = false;
                     let Some(entry) = self.list_entry(
                         ctx,
@@ -16677,7 +16667,7 @@ impl State {
                         true,
                         None,
                         pre_parsed.as_ref(),
-                        &stage_ctx,
+                        stage_ctx,
                         Some(&mut entry_touched),
                     ) else {
                         built.made = false;
@@ -16852,13 +16842,12 @@ impl State {
                     ($owed_lo:expr, $owed_hi:expr, $bdirty:expr) => {
                         CarryLoopState {
                             shifts: get_shifts!(),
-                            stage_ctx_local: None,
                             table,
                             first,
                             in_heap,
                             list_id,
-                            now,
-                            reads,
+                            now: &now,
+                            reads: &reads,
                             reads_single,
                             reads_bits0,
                             hv_range: None,
@@ -16941,10 +16930,10 @@ impl State {
                         }
                         non_fast += 1;
                         // SAFETY: `rec_ptr` and `src_ptr` are valid 32-byte reads as above.
-                        let raw = unsafe { if same_record { *rec_ptr } else { src_ptr.read_unaligned() } };
+                        let raw = unsafe { if same_record { *rec_ptr } else { RawRecord(src_ptr.read_unaligned()) } };
                         if !same_record
                             && unbuilt
-                            && !crate::descriptor::stage::is_carried_bytes_raw(raw)
+                            && !crate::descriptor::stage::is_carried_bytes_raw(&raw.0)
                             && !reads.has_fast(reads_single, reads_bits0, k)
                         {
                             bytes_dirty |= (old & ENTRY_BYTES) != 0;
@@ -16963,7 +16952,7 @@ impl State {
                         built.owed = owed;
                         let c = match carry_opt {
                             Some(ref mut c) => c,
-                            ref mut slot @ None => init_fast_carry_state_cold(
+                            ref mut slot @ None => init_fast_carry_state(
                                 slot,
                                 host,
                                 &mut shifts_cache,
@@ -17154,7 +17143,7 @@ impl State {
             if both == 0 {
                 continue;
             }
-            let stage_ctx = stage_ctx_for(stage_ctx_cache, now.moved);
+            let stage_ctx = stage_ctx_ref(stage_ctx_cache, now.moved);
             let base = at as u32 * 64;
             let mut cleared = 0u64;
             while both != 0 {
@@ -17176,9 +17165,8 @@ impl State {
                 let cached_raw = built.records.get(i);
                 if (e & UNBUILT) != 0 {
                     let pre_parsed = cached_raw
-                        .copied()
-                        .filter(|&r| r != NO_RECORD)
-                        .map(crate::descriptor::parse_raw_record);
+                        .filter(|&&r| r != NO_RECORD)
+                        .map(|r| crate::descriptor::parse_raw_record(&r.0));
                     let mut entry_touched = false;
                     let Some(entry) = self.list_entry(
                         &ctx,
@@ -17188,7 +17176,7 @@ impl State {
                         true,
                         None,
                         pre_parsed.as_ref(),
-                        &stage_ctx,
+                        stage_ctx,
                         Some(&mut entry_touched),
                     ) else {
                         built.made = false;
@@ -17351,8 +17339,8 @@ impl State {
         handle: u64,
         kind: ResourceType,
         stores: bool,
-        cached_raw: Option<&[u64; 4]>,
-        stage_ctx: crate::descriptor::stage::StageLookupCtx,
+        cached_raw: Option<&RawRecord>,
+        stage_ctx: &crate::descriptor::stage::StageLookupCtx,
     ) -> Option<Lasts> {
         use crate::descriptor::{ParsedRecord, stage};
         if title.is_none() {
@@ -17375,7 +17363,7 @@ impl State {
             }
         }
         let parsed = match cached_raw {
-            Some(&raw) if raw != NO_RECORD => crate::descriptor::parse_raw_record(raw),
+            Some(raw) if *raw != NO_RECORD => crate::descriptor::parse_raw_record(&raw.0),
             _ => crate::descriptor::read_parsed_record(handle).1,
         };
         match parsed {
@@ -17973,13 +17961,12 @@ impl State {
         crate::nullviews::clear();
         let cold_view = match parsed {
             ParsedRecord::Staged(r) if staged_here => {
-                // Direct inline quick lookup (zero closure instantiations):
-                // checks fast-skip flags (`OF_NOTHING`, `LIST_STEADY_TEX`,
-                // `FED_HELD_READ`) and `Seen` ONCE inline before falling back
-                // to `finish_take_ctx`.
-                let stage_ctx_val = *stage_ctx;
+                // Direct inline quick lookup (zero closure instantiations and zero
+                // 64B `StageLookupCtx` copies): checks fast-skip flags (`OF_NOTHING`,
+                // `LIST_STEADY_TEX`, `FED_HELD_READ`) and `Seen` ONCE inline before
+                // falling back to `list_entry_finish_take`.
                 let mut known_seen: (u32, usize, u8) = (0, 0, 0);
-                let kept_hint = match stage::quick_lookup_ctx(&r, stage_ctx_val) {
+                let kept_hint = match stage::quick_lookup_ctx(&r, stage_ctx) {
                     stage::QuickLookup::Hit(q, hint) => {
                         #[cfg(not(feature = "diagnostics"))]
                         {
@@ -17988,7 +17975,7 @@ impl State {
                                     || (q.list_steady_tex() && kind == ResourceType::Srv)
                                     || (q.fed_held_read() && kind != ResourceType::Uav && self.fed_held_list == list.id()));
                             if fast_skip {
-                                stage_ctx_val.cache_quick_hint(hint);
+                                stage_ctx.cache_quick_hint(&hint);
                                 return Some(Entry {
                                     word: q.index,
                                     owed: false,
@@ -18009,14 +17996,14 @@ impl State {
                         {
                             stage::prefetch_quick_hint(&hint);
                         }
-                        if let Some(n) = stage_ctx_val.numbered(q.index) {
+                        if let Some(n) = stage_ctx.numbered(q.index) {
                             let (named, ready) = self.seen.named_and_ready(n, kind);
                             if !named {
                                 #[cfg(not(feature = "diagnostics"))]
                                 if !read {
                                     // Unread first-sight staged slot: already staged & live, so mark
                                     // `named` directly without chasing cold `Kept` L3 cache lines.
-                                    stage_ctx_val.cache_quick_hint(hint);
+                                    stage_ctx.cache_quick_hint(&hint);
                                     self.seen.mark_named(n, q.texture);
                                     return Some(Entry {
                                         word: q.index,
@@ -18028,7 +18015,7 @@ impl State {
                                     });
                                 }
                             } else if ready.is_some() || !read {
-                                stage_ctx_val.cache_quick_hint(hint);
+                                stage_ctx.cache_quick_hint(&hint);
                                 #[cfg(feature = "diagnostics")]
                                 self.repeat_checked(list, &r, read && !q.texture);
                                 count_view(if q.carried { Sight::Carried } else { Sight::Table });
@@ -18098,7 +18085,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         let &ListEntryCtx { list, stores, .. } = ctx;
-        let cold_view = match stage::finish_take_ctx_ref(r, &self.live, stage_ctx, *kept_hint) {
+        let cold_view = match stage::finish_take_ctx_ref(r, &self.live, stage_ctx, kept_hint) {
             Got::Staged(taken) => {
                 if let Some(t) = touched_counts.as_deref_mut() {
                     *t = true;
@@ -18220,7 +18207,7 @@ impl State {
         stores: bool,
     ) -> Option<u32> {
         let list_id = list.id();
-        let cacheable = raw != NO_RECORD && kind != ResourceType::Uav;
+        let cacheable = raw != NO_RECORD.0 && kind != ResourceType::Uav;
         let mut parsed_view: Option<Option<View>> = None;
         if cacheable && let Some(&(index, held_list)) = self.byte_views.get(&(heap_key, raw)) {
             if held_list == list_id {
@@ -18228,7 +18215,7 @@ impl State {
             }
             // Mid-list cut onto a new `HostList`: the single slot & held resource still
             // stand for this submission, so only re-note readability on the new host list.
-            let view = view_from_parsed(crate::descriptor::parse_raw_record(raw));
+            let view = view_from_parsed(crate::descriptor::parse_raw_record(&raw));
             if let Some(view) = view {
                 let steady = readable(list, kind, &view, None, stores, &mut self.cast_use_dirty, &mut self.cast_use, &mut self.fed_held_list);
                 if matches!(steady, Some(Steady::Held { .. } | Steady::Any)) {
@@ -18242,8 +18229,8 @@ impl State {
         }
         let view = if let Some(cached) = parsed_view {
             cached
-        } else if raw != NO_RECORD {
-            view_from_parsed(crate::descriptor::parse_raw_record(raw))
+        } else if raw != NO_RECORD.0 {
+            view_from_parsed(crate::descriptor::parse_raw_record(&raw))
         } else {
             view_from_parsed(crate::descriptor::read_parsed_record(handle).1)
         };
@@ -22554,13 +22541,8 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
 /// emptied. Shaders' writes through a copy whose writes do not stay are
 /// declared at every use.
 #[inline(always)]
-fn cached_placed_active(
-    local: &Option<crate::descriptor::stage::StageLookupCtx>,
-    cache: &Option<crate::descriptor::stage::StageLookupCtx>,
-) -> bool {
-    if let Some(c) = local {
-        c.placed_active
-    } else if let Some(c) = cache {
+fn cached_placed_active(cache: &Option<crate::descriptor::stage::StageLookupCtx>) -> bool {
+    if let Some(c) = cache {
         c.placed_active
     } else {
         crate::descriptor::stage::placed_active()
@@ -22568,31 +22550,29 @@ fn cached_placed_active(
 }
 
 #[inline(never)]
-fn stage_ctx_miss(
-    cache: &mut Option<crate::descriptor::stage::StageLookupCtx>,
+fn stage_ctx_miss_ref<'a>(
+    cache: &'a mut Option<crate::descriptor::stage::StageLookupCtx>,
     moved: [u64; 3],
-) -> crate::descriptor::stage::StageLookupCtx {
+) -> &'a crate::descriptor::stage::StageLookupCtx {
     if let Some(c) = cache.as_mut() {
         c.refresh_if_moved(moved);
-        *c
     } else {
-        let c = crate::descriptor::stage::StageLookupCtx::capture(moved);
-        *cache = Some(c);
-        c
+        *cache = Some(crate::descriptor::stage::StageLookupCtx::capture(moved));
     }
+    // SAFETY: `cache` is guaranteed `Some` on both branches above.
+    unsafe { cache.as_ref().unwrap_unchecked() }
 }
 
 #[inline(always)]
-fn stage_ctx_for(
-    cache: &mut Option<crate::descriptor::stage::StageLookupCtx>,
+fn stage_ctx_ref<'a>(
+    cache: &'a mut Option<crate::descriptor::stage::StageLookupCtx>,
     moved: [u64; 3],
-) -> crate::descriptor::stage::StageLookupCtx {
-    if let Some(c) = cache.as_ref()
-        && c.moved == moved
-    {
-        return *c;
+) -> &'a crate::descriptor::stage::StageLookupCtx {
+    if cache.as_ref().is_some_and(|c| c.moved == moved) {
+        // SAFETY: checked `is_some_and` above.
+        return unsafe { cache.as_ref().unwrap_unchecked() };
     }
-    stage_ctx_miss(cache, moved)
+    stage_ctx_miss_ref(cache, moved)
 }
 
 #[cold]
