@@ -1881,8 +1881,11 @@ pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 const BARRIER_FLAG_DISCARD: u32 = 1;
 
 impl Texture {
+    #[inline(always)]
     fn discards_contents(&self) -> bool {
-        self.flags & BARRIER_FLAG_DISCARD != 0 || self.layout.contains(&LAYOUT_UNDEFINED)
+        ((self.flags & BARRIER_FLAG_DISCARD) != 0)
+            | (self.layout[0] == LAYOUT_UNDEFINED)
+            | (self.layout[1] == LAYOUT_UNDEFINED)
     }
 }
 
@@ -2076,15 +2079,23 @@ fn side_special(layout: u32, access: u32, sync: u32, depth_unordered: bool, exac
 
 #[inline(always)]
 fn side_with(layout: u32, access: u32, sync: u32, depth_unordered: bool, exact_srv: bool) -> (u32, u32, u32) {
-    let special = (!exact_srv)
-        | (layout == LAYOUT_UNDEFINED)
+    let is_undef = layout == LAYOUT_UNDEFINED;
+    let special = (!exact_srv & !is_undef)
         | (layout == LAYOUT_DISPLAYED)
         | (depth_unordered & (layout == LAYOUT_UNORDERED_ACCESS));
     if special {
         return side_special(layout, access, sync, depth_unordered, exact_srv);
     }
     let force_all = ((sync & SYNC_ALL) != 0) | ((sync == SYNC_NONE) & (access != ACCESS_NO_ACCESS));
-    (layout, access, if force_all { SYNC_ALL } else { sync })
+    let out_access = if is_undef { ACCESS_NO_ACCESS } else { access };
+    let out_sync = if is_undef {
+        UNDEFINED_SYNC
+    } else if force_all {
+        SYNC_ALL
+    } else {
+        sync
+    };
+    (layout, out_access, out_sync)
 }
 
 #[inline(always)]
@@ -2961,16 +2972,29 @@ impl Default for CopyLut {
     }
 }
 
-/// 4-slot per-call texture resolution ring cache (`W9C-4` / Moonshot v6
-/// `54-opex 2a2b7c6f`) avoiding repeated `resource::host_side_ref` +
-/// `depth_and_unordered` + `copy_lut` probes on multi-subresource barriers.
-#[derive(Default)]
-struct RecentTexSlot {
+/// Register-resident 1-entry cache for consecutive multi-subresource barriers on the
+/// same title texture inside a single `read_into` call (borrows `Twin` directly from
+/// `resource::host_side_ref` with zero `Arc::clone` / `Drop` overhead).
+#[derive(Clone, Copy)]
+struct LastTex<'a> {
     resource: usize,
     at: usize,
-    tex_raw: usize,
+    tex_raw: *mut core::ffi::c_void,
     depth_unordered: bool,
-    twin: Option<std::sync::Arc<crate::resource::Twin>>,
+    twin: Option<&'a std::sync::Arc<crate::resource::Twin>>,
+}
+
+impl Default for LastTex<'_> {
+    #[inline(always)]
+    fn default() -> Self {
+        Self {
+            resource: 0,
+            at: 0,
+            tex_raw: std::ptr::null_mut(),
+            depth_unordered: false,
+            twin: None,
+        }
+    }
 }
 
 /// What a title call states, read. Laid out hot-to-cold (`#[repr(C)]`) so `read_into`
@@ -2994,8 +3018,6 @@ pub(crate) struct Read {
     pub(crate) orders_indirect: bool,
     /// Folded during [`Read::keep`]: whether `self.kept` contains [`FULL`].
     has_full: bool,
-    /// Whether this call is on a direct command list.
-    direct: bool,
     /// Folded during [`Read::texture`]: whether any emitted texture barrier
     /// discards contents (`DISCARD` flag or `LAYOUT_UNDEFINED`).
     invalidates_twin: bool,
@@ -3006,9 +3028,6 @@ pub(crate) struct Read {
     /// True iff any cold side-effect vector (`buffer_copies`, `twins`, `forget`,
     /// `aliased_*`, `twin_*`) was pushed during this call (collapses 7 empty checks into 1).
     has_cold: bool,
-    recent_len: u8,
-    recent_cursor: u8,
-    recent_has_twin: bool,
     /// Per-texture bitmasks (indices `0..64`) folded during [`Read::texture_with`] so a
     /// single depth-twin or aliased-zero texture does not suppress narrowing on unrelated
     /// textures in the same batch.
@@ -3033,9 +3052,6 @@ pub(crate) struct Read {
     says: Vec<(usize, bool)>,
     /// Reusable scratch buffer for `shadow::existing_copies` (0 allocs per barrier call).
     copy_scratch: Vec<std::sync::Arc<crate::shadow::Shadow>>,
-    // ---- Warm multi-texture ring cache ----
-    /// 4-slot ring cache of recently resolved title textures within this call.
-    recent_tex: [RecentTexSlot; 4],
     // ---- Cold side-effect & diagnostics storage ----
     /// Host `Shadow`s keeping scoped buffer `ID3D12Resource`s alive when `list` is `None`.
     buffer_copies: Vec<std::sync::Arc<crate::shadow::Shadow>>,
@@ -3148,15 +3164,24 @@ fn read_buffer_single_copy(
     true
 }
 
+/// Prefetches the cache lines of `crate::resource::Resource` read by buffer/texture
+/// barrier lookups (`desc` in CL 0/1, `backing` in CL 1, `host: Hosted` in CL 2).
 #[inline(always)]
-fn prefetch_t0(addr: usize) {
+fn prefetch_resource_t0(addr: usize, with_host: bool) {
     #[cfg(target_arch = "x86_64")]
     if addr >= 0x10000 {
         // SAFETY: x86 `prefetcht0` is a non-faulting hint even on unmapped addresses.
-        unsafe { core::arch::x86_64::_mm_prefetch(addr as *const i8, core::arch::x86_64::_MM_HINT_T0) };
+        unsafe {
+            let p = addr as *const i8;
+            core::arch::x86_64::_mm_prefetch(p, core::arch::x86_64::_MM_HINT_T0);
+            core::arch::x86_64::_mm_prefetch(p.add(64), core::arch::x86_64::_MM_HINT_T0);
+            if with_host {
+                core::arch::x86_64::_mm_prefetch(p.add(128), core::arch::x86_64::_MM_HINT_T0);
+            }
+        }
     }
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = addr;
+    let _ = (addr, with_host);
 }
 
 #[cold]
@@ -3200,12 +3225,7 @@ fn read_buffer_multi_nolist(
 }
 
 #[inline(always)]
-fn read_buffer_group_fast(
-    list: &HostList,
-    records: &[BufferRecord],
-    read: &mut Read,
-    dir_pin: &mut Option<crate::shadow::DirPin>,
-) {
+fn read_buffer_group_fast(list: &HostList, records: &[BufferRecord], read: &mut Read) {
     const _: () = assert!(
         (SYNC_SPLIT & SYNC_IMAGE) == 0
             && (BUFFER_ACCESS_MASK & !ACCESS_IMAGE) == ACCESS_STREAM_OUTPUT
@@ -3218,14 +3238,14 @@ fn read_buffer_group_fast(
     let mut last_access_key: u64 = 0;
     let mut last_res: usize = 0;
     let mut last_bytes: Option<(*mut u8, u64)> = None;
-    let mut last_held_raw: usize = 0;
+    let mut last_held_raw: [usize; 2] = [0; 2];
     // 1-entry single-copy result cache on consecutive records sharing `r.resource` with
     // distinct `(sync, access)`: `0` = uncached/multi, `usize::MAX` = `NoneBacked`, else
     // raw `ID3D12Resource` pointer already held on `list`.
     let mut last_scoped_raw: usize = 0;
     for (idx, r) in records.iter().enumerate() {
         if let Some(next) = records.get(idx + 2) {
-            prefetch_t0(next.resource);
+            prefetch_resource_t0(next.resource, false);
         }
         let sync_key = u64::from(r.sync[0]) | (u64::from(r.sync[1]) << 32);
         let access_key = u64::from(r.access[0]) | (u64::from(r.access[1]) << 32);
@@ -3237,14 +3257,24 @@ fn read_buffer_group_fast(
         last_sync_key = sync_key;
         last_access_key = access_key;
         let g = Global { sync: r.sync, access: r.access };
-        let non_empty_sync = (r.sync[0] != SYNC_NONE) & (r.sync[1] != SYNC_NONE);
-        let is_rar = is_buffer_readonly_access(r.access[0]) & is_buffer_readonly_access(r.access[1]);
-        if (r.resource != 0) & non_empty_sync & buffer_barrier_eligible(r.sync, r.access) {
-            if is_rar {
+        if (r.sync[0] == SYNC_NONE) | (r.sync[1] == SYNC_NONE) {
+            read.take(g);
+            continue;
+        }
+        if is_buffer_readonly_access(r.access[0]) & is_buffer_readonly_access(r.access[1]) {
+            // `is_buffer_readonly_access` excludes `ACCESS_NO_ACCESS`, and `(SYNC_SPLIT & SYNC_IMAGE) == 0`,
+            // so `g.known()` + non-split reduces to two bitmask checks.
+            if (((r.sync[0] | r.sync[1]) & !SYNC_IMAGE) == 0)
+                & (((r.access[0] | r.access[1]) & !ACCESS_IMAGE) == 0)
+            {
                 #[cfg(feature = "diagnostics")]
                 stats::add(stats::BUFFER_RAR_ELIDED, 1);
                 continue;
             }
+            read.take(g);
+            continue;
+        }
+        if (r.resource != 0) & buffer_barrier_eligible(r.sync, r.access) {
             if r.resource == last_res {
                 if last_scoped_raw != 0 {
                     if last_scoped_raw != usize::MAX {
@@ -3266,17 +3296,15 @@ fn read_buffer_group_fast(
                 last_bytes = crate::resource::buffer_bytes(r.resource as crate::object::This);
             }
             if let Some((ptr, len)) = last_bytes {
-                if dir_pin.is_none() && records.len() - idx > 1 {
-                    *dir_pin = crate::shadow::dir_pin();
-                }
                 let mut single_raw = 0usize;
                 let mut count_seen = 0u32;
                 match crate::shadow::existing_copies_with(ptr as u64, len, &mut read.copy_scratch, |shadow| {
                     let raw = shadow.buffer.as_raw();
                     let raw_addr = raw as usize;
-                    if raw_addr != last_held_raw {
+                    if (raw_addr != last_held_raw[0]) & (raw_addr != last_held_raw[1]) {
                         list.hold_copy(shadow);
-                        last_held_raw = raw_addr;
+                        last_held_raw[1] = last_held_raw[0];
+                        last_held_raw[0] = raw_addr;
                     }
                     single_raw = raw_addr;
                     count_seen += 1;
@@ -3302,18 +3330,6 @@ fn read_buffer_group_fast(
                 }
             }
             // `read.take` handles `ACCESS_STREAM_OUTPUT` (outside `ACCESS_IMAGE`) identically to `read_buffer_group_slow`.
-            read.take(g);
-            continue;
-        }
-        let valid_rar = g.known()
-            & non_empty_sync
-            & (r.sync[0] != SYNC_SPLIT)
-            & (r.sync[1] != SYNC_SPLIT)
-            & is_rar;
-        if valid_rar {
-            #[cfg(feature = "diagnostics")]
-            stats::add(stats::BUFFER_RAR_ELIDED, 1);
-            continue;
         }
         read.take(g);
     }
@@ -3326,7 +3342,6 @@ fn read_buffer_group_slow(
     list: Option<&HostList>,
     records: &[BufferRecord],
     read: &mut Read,
-    dir_pin: &mut Option<crate::shadow::DirPin>,
     scoped_buf: bool,
     scoped_multi: bool,
     war_no_access: bool,
@@ -3342,7 +3357,7 @@ fn read_buffer_group_slow(
     let mut last_scoped_raw: usize = 0;
     for (idx, r) in records.iter().enumerate() {
         if let Some(next) = records.get(idx + 2) {
-            prefetch_t0(next.resource);
+            prefetch_resource_t0(next.resource, false);
         }
         let g = Global { sync: r.sync, access: r.access };
         if r.resource != 0 && (r.resource, r.sync, r.access) == last_key {
@@ -3394,9 +3409,6 @@ fn read_buffer_group_slow(
             None
         };
         if let Some((ptr, len)) = bytes {
-            if dir_pin.is_none() && records.len() - idx > 1 {
-                *dir_pin = crate::shadow::dir_pin();
-            }
             if scoped_multi {
                 if let Some(list) = list {
                     let mut single_raw = 0usize;
@@ -3443,10 +3455,6 @@ fn read_buffer_group_slow(
 
 #[inline(never)]
 fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut Read, bflags: u16) {
-    // Lazily acquire the `ShadowDir` EBR pin only when `GROUP_BUFFER` has >= 2 remaining
-    // eligible records, skipping the TLS `try_with` + `SeqCst XCHG` on pure-texture,
-    // all-RAR, and 1-buffer barrier calls.
-    let mut dir_pin: Option<crate::shadow::DirPin> = None;
     // Unconditional `.clear()` on `Copy`-element scratch `Vec`s (1 store each, zero branches).
     read.kept.clear();
     read.buffers.clear();
@@ -3462,11 +3470,9 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
     if !read.copies.is_empty() {
         read.copies.clear();
     }
-    read.clear_recent_tex();
     if read.has_cold {
         read.clear_cold();
     }
-    read.direct = list.is_none_or(|l| l.alloc_kind() != crate::allocators::COMPUTE);
     read.refused = 0;
     read.invalidates_twin = false;
     read.tex_twin_hi = false;
@@ -3494,6 +3500,7 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
         let scoped_buf = (bflags & BF_SCOPED_BUFFER) != 0;
         let scoped_multi = scoped_buf && (bflags & BF_SCOPED_MULTI) != 0;
         let war_no_access = (bflags & BF_WAR_NO_ACCESS) != 0;
+        let mut last_tex = LastTex::default();
         for group in groups {
             if group.records.is_null() | (group.count == 0) | (group.count > MOST_RECORDS) {
                 read.record_unknown_group();
@@ -3517,9 +3524,9 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
                     if scoped_multi && !war_no_access
                         && let Some(list) = list
                     {
-                        read_buffer_group_fast(list, records, read, &mut dir_pin);
+                        read_buffer_group_fast(list, records, read);
                     } else {
-                        read_buffer_group_slow(list, records, read, &mut dir_pin, scoped_buf, scoped_multi, war_no_access);
+                        read_buffer_group_slow(list, records, read, scoped_buf, scoped_multi, war_no_access);
                     }
                 }
                 GROUP_TEXTURE => {
@@ -3534,10 +3541,11 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
                     read.tex_no_elide.reserve(records.len());
                     read.says.reserve(records.len());
                     let exact_srv = exact_srv_layout();
-                    let multi_tex = (groups.len() > 1) | (records.len() > 1);
+                    let direct = list.is_none_or(|l| l.alloc_kind() != crate::allocators::COMPUTE);
+                    let discard_mode = discard_zero_mode();
                     for (idx, r) in records.iter().enumerate() {
                         if let Some(next) = records.get(idx + 2) {
-                            prefetch_t0(next.resource);
+                            prefetch_resource_t0(next.resource, true);
                         }
                         #[cfg(feature = "diagnostics")]
                         {
@@ -3550,7 +3558,7 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
                                 read.told.push((r.resource, r.layout[1]));
                             }
                         }
-                        read.texture_with(r, exact_srv, multi_tex);
+                        read.texture_with(r, exact_srv, direct, discard_mode, &mut last_tex);
                     }
                 }
                 _ => {
@@ -3950,24 +3958,6 @@ impl Read {
         (is_aliased_clear, is_aliased_copy)
     }
 
-    #[inline(always)]
-    fn clear_recent_tex(&mut self) {
-        if self.recent_has_twin {
-            self.clear_recent_tex_twins();
-        }
-        self.recent_len = 0;
-        self.recent_cursor = 0;
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn clear_recent_tex_twins(&mut self) {
-        for slot in &mut self.recent_tex {
-            slot.twin = None;
-        }
-        self.recent_has_twin = false;
-    }
-
     #[cold]
     #[inline(never)]
     fn record_unknown_group(&mut self) {
@@ -3985,27 +3975,19 @@ impl Read {
     }
 
     /// says to the list and to the texture's twin.
-    fn texture_with(&mut self, r: &TextureRecord, exact_srv: bool, multi_tex: bool) {
+    fn texture_with<'a>(
+        &mut self,
+        r: &TextureRecord,
+        exact_srv: bool,
+        direct: bool,
+        discard_mode: DiscardZeroMode,
+        last_tex: &mut LastTex<'a>,
+    ) {
         use windows::core::Interface;
-        let resource = r.resource as crate::object::This;
-        let mut cached_hit = None;
-        if self.recent_len != 0 {
-            let has_any_twin = self.recent_has_twin;
-            for slot in &self.recent_tex[..self.recent_len as usize] {
-                if slot.resource == r.resource {
-                    cached_hit = Some((
-                        slot.at,
-                        slot.tex_raw as *mut core::ffi::c_void,
-                        slot.depth_unordered,
-                        if has_any_twin { slot.twin.clone() } else { None },
-                    ));
-                    break;
-                }
-            }
-        }
-        let (at, tex_raw, depth_unordered, twin_opt) = if let Some(hit) = cached_hit {
-            hit
+        let (at, tex_raw, depth_unordered, twin_opt) = if (r.resource != 0) & (r.resource == last_tex.resource) {
+            (last_tex.at, last_tex.tex_raw, last_tex.depth_unordered, last_tex.twin)
         } else {
+            let resource = r.resource as crate::object::This;
             let Some((copy, twin_ref)) = crate::resource::host_side_ref(resource) else {
                 self.refused += 1;
                 return;
@@ -4059,34 +4041,28 @@ impl Read {
                     at
                 }
             };
-            let twin_owned = twin_ref.clone();
-            if multi_tex {
-                self.recent_has_twin |= twin_owned.is_some();
-                let slot_idx = self.recent_cursor as usize;
-                self.recent_tex[slot_idx] = RecentTexSlot {
-                    resource: r.resource,
-                    at,
-                    tex_raw: tex_raw as usize,
-                    depth_unordered,
-                    twin: twin_owned.clone(),
-                };
-                self.recent_cursor = (self.recent_cursor + 1) & 3;
-                if self.recent_len < 4 {
-                    self.recent_len += 1;
-                }
-            }
-            (at, tex_raw, depth_unordered, twin_owned)
+            let twin_opt = twin_ref.as_ref();
+            *last_tex = LastTex {
+                resource: r.resource,
+                at,
+                tex_raw,
+                depth_unordered,
+                twin: twin_opt,
+            };
+            (at, tex_raw, depth_unordered, twin_opt)
         };
         let before = side_with(r.layout[0], r.access[0], r.sync[0], depth_unordered, exact_srv);
         let after = side_with(r.layout[1], r.access[1], r.sync[1], depth_unordered, exact_srv);
         let has_twin = twin_opt.is_some();
-        if let Some(ref twin) = twin_opt {
+        if let Some(twin) = twin_opt {
             self.texture_twin(r, at, twin);
         }
         let tex_idx = self.textures.len();
+        let is_discard = (r.layout[0] == LAYOUT_UNDEFINED) | ((r.flags & 1) != 0);
+        let copy_ref = &self.copies[at];
         #[cfg(feature = "diagnostics")]
-        if self.copies[at].aliased_depth() {
-            if r.layout[0] == LAYOUT_UNDEFINED || (r.flags & 1) != 0 {
+        if copy_ref.aliased_depth() {
+            if is_discard {
                 crate::poolheap::shared_depth::note_depth_barrier(0);
             } else if r.layout[1] == LAYOUT_DEPTH_STENCIL_WRITE {
                 crate::poolheap::shared_depth::note_depth_barrier(1);
@@ -4094,19 +4070,19 @@ impl Read {
                 crate::poolheap::shared_depth::note_depth_barrier(2);
             }
         }
-        let (is_aliased_clear, is_aliased_copy) = if self.direct
-            && (r.layout[0] == LAYOUT_UNDEFINED || (r.flags & 1) != 0)
+        let (is_aliased_clear, is_aliased_copy) = if direct
+            && is_discard
             && should_zero_on_discard(
-                discard_zero_mode(),
-                self.copies[at].aliased(),
-                self.copies[at].in_alias_pool(),
-                self.copies[at].clear_color().is_some(),
+                discard_mode,
+                copy_ref.aliased(),
+                copy_ref.in_alias_pool(),
+                copy_ref.clear_color().is_some(),
                 false,
             )
         {
             self.texture_aliased(r, tex_idx, at, after.0)
         } else {
-            self.copies[at].clear_known_zero_at_birth();
+            copy_ref.clear_known_zero_at_birth();
             (false, false)
         };
         let tex = Texture {
@@ -4122,14 +4098,10 @@ impl Read {
         self.invalidates_twin |= discards;
         let special_bit = if tex_idx < 64 { 1u64 << tex_idx } else { 0 };
         let is_hi = tex_idx >= 64;
-        if has_twin {
-            self.tex_twin_mask |= special_bit;
-            self.tex_twin_hi |= is_hi;
-        }
-        if aliased_zero {
-            self.tex_aliased_zero_mask |= special_bit;
-            self.tex_aliased_zero_hi |= is_hi;
-        }
+        self.tex_twin_mask |= special_bit & 0u64.wrapping_sub(u64::from(has_twin));
+        self.tex_twin_hi |= is_hi & has_twin;
+        self.tex_aliased_zero_mask |= special_bit & 0u64.wrapping_sub(u64::from(aliased_zero));
+        self.tex_aliased_zero_hi |= is_hi & aliased_zero;
         self.textures.push(tex);
         self.tex_no_elide.push(has_twin | aliased_zero | discards);
         self.says.push((at, aliased_zero | written_layout(r.layout[1])));
@@ -6186,7 +6158,6 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if !read.copies.is_empty() {
             read.copies.clear();
         }
-        read.clear_recent_tex();
         if read.has_cold {
             read.clear_cold();
         }
@@ -9739,6 +9710,14 @@ mod device_copy_source_tests {
             (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_ALL)
         );
         assert_eq!(
+            side_with(LAYOUT_UNDEFINED, ACCESS_SHADER_RESOURCE, SYNC_NONE, true, false),
+            (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_ALL)
+        );
+        assert_eq!(
+            side_with(LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, true, true),
+            (LAYOUT_COMMON, ACCESS_COMMON, SYNC_COMPUTE_SHADING | SYNC_COPY)
+        );
+        assert_eq!(
             side_with(LAYOUT_DISPLAYED, ACCESS_COMMON, SYNC_COPY, false, true),
             (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL)
         );
@@ -9746,6 +9725,65 @@ mod device_copy_source_tests {
             side_with(LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_NONE, false, true),
             (LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_ALL)
         );
+        // Branchless `Texture::discards_contents` parity.
+        let mk_tex = |l0, l1, flags| super::Texture {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+            layout: [l0, l1],
+            resource: std::ptr::null_mut(),
+            sub: super::WHOLE,
+            flags,
+        };
+        assert!(!mk_tex(LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE, 0).discards_contents());
+        assert!(mk_tex(LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE, super::BARRIER_FLAG_DISCARD).discards_contents());
+        assert!(mk_tex(LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET, 0).discards_contents());
+        assert!(mk_tex(LAYOUT_RENDER_TARGET, LAYOUT_UNDEFINED, 0).discards_contents());
+        // `read_into` buffer record handling: SYNC_NONE drop counts, RAR elision, and unknown-bit FULL fallback.
+        let records = [
+            super::BufferRecord {
+                sync: [SYNC_NONE, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE],
+                resource: 0,
+                offset: 0,
+                size: u64::MAX,
+            },
+            super::BufferRecord {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_NONE],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_NO_ACCESS],
+                resource: 0,
+                offset: 0,
+                size: u64::MAX,
+            },
+            super::BufferRecord {
+                sync: [SYNC_PIXEL_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+                resource: 0,
+                offset: 0,
+                size: u64::MAX,
+            },
+            super::BufferRecord {
+                sync: [SYNC_COMPUTE_SHADING, 0x0800_0000],
+                access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+                resource: 0,
+                offset: 0,
+                size: u64::MAX,
+            },
+        ];
+        let group = super::Group {
+            kind: super::GROUP_BUFFER,
+            count: records.len() as u32,
+            records: records.as_ptr().cast::<u8>(),
+        };
+        let mut r = super::Read::default();
+        super::read_into(
+            None,
+            1,
+            (&group as *const super::Group).cast::<u8>(),
+            &mut r,
+            super::BF_SCOPED_BUFFER | super::BF_SCOPED_MULTI,
+        );
+        assert_eq!(r.dropped, [1, 1]);
+        assert_eq!(r.kept, vec![super::FULL]);
         // Packed `CopyLut` stays at 1 KiB (16 B/entry * 64).
         assert_eq!(std::mem::size_of::<super::CopyLut>(), 1024);
         // `around_layout_sync_access` narrows concrete non-UAV layouts while keeping
