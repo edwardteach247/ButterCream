@@ -546,6 +546,7 @@ impl TrackedEntry {
     }
 }
 
+#[repr(C, align(64))]
 #[derive(Clone, Copy, Default)]
 struct BufSlot {
     stamp: u32,
@@ -553,14 +554,24 @@ struct BufSlot {
     entry: TrackedEntry,
 }
 
+#[repr(C, align(64))]
 #[derive(Default)]
 struct TexSlot {
     stamp: u32,
-    tex_raw: usize,
     whole_valid: bool,
+    tex_raw: usize,
     whole: TrackedEntry,
-    subs: Vec<([u32; 6], TrackedEntry)>,
+    subs: Option<Box<Vec<([u32; 6], TrackedEntry)>>>,
 }
+
+impl TexSlot {
+    #[inline(always)]
+    fn subs_is_empty(&self) -> bool {
+        self.subs.as_deref().is_none_or(Vec::is_empty)
+    }
+}
+
+const _: () = assert!(size_of::<BufSlot>() == 64 && size_of::<TexSlot>() == 64);
 
 #[derive(Clone, Copy)]
 struct BufPass {
@@ -811,9 +822,8 @@ fn lookup_tex_prev(slot: &TexSlot, sub: [u32; 6], stage_gen: u32) -> Option<Trac
         slot.whole_valid.then_some(slot.whole)
     } else {
         slot.subs
-            .iter()
-            .find(|&&(s, _)| s == sub)
-            .map(|&(_, e)| e)
+            .as_deref()
+            .and_then(|subs| subs.iter().find(|&&(s, _)| s == sub).map(|&(_, e)| e))
             .or_else(|| slot.whole_valid.then_some(slot.whole))
     };
     entry.filter(|e| e.stage_gen == stage_gen)
@@ -828,21 +838,24 @@ fn write_tex_slot(
     sub_dirty_slots: &mut Vec<u16>,
 ) {
     if sub == WHOLE {
-        if !slot.subs.is_empty() {
-            slot.subs.clear();
+        if let Some(subs) = slot.subs.as_deref_mut()
+            && !subs.is_empty()
+        {
+            subs.clear();
         }
         slot.whole = entry;
         slot.whole_valid = true;
     } else {
         slot.whole_valid = false;
-        let was_empty = slot.subs.is_empty();
+        let subs = slot.subs.get_or_insert_with(|| Box::new(Vec::new()));
+        let was_empty = subs.is_empty();
         if !was_empty {
-            slot.subs.retain(|&(s, _)| s == sub || !sub_ranges_overlap(s, sub));
+            subs.retain(|&(s, _)| s == sub || !sub_ranges_overlap(s, sub));
         }
-        if let Some((_, existing)) = slot.subs.iter_mut().find(|(s, _)| *s == sub) {
+        if let Some((_, existing)) = subs.iter_mut().find(|(s, _)| *s == sub) {
             *existing = entry;
         } else {
-            slot.subs.push((sub, entry));
+            subs.push((sub, entry));
         }
         if was_empty && slot_idx <= u16::MAX as usize {
             sub_dirty_slots.push(slot_idx as u16);
@@ -871,7 +884,9 @@ impl ListBarrierTracker {
             self.sub_dirty_slots.clear();
         } else if let Some(slots) = self.tex_slots.as_mut() {
             for idx in self.sub_dirty_slots.drain(..) {
-                slots[idx as usize].subs.clear();
+                if let Some(subs) = slots[idx as usize].subs.as_deref_mut() {
+                    subs.clear();
+                }
             }
             self.tex_stamp = self.tex_stamp.wrapping_add(1);
             if self.tex_stamp == 0 {
@@ -998,14 +1013,14 @@ impl ListBarrierTracker {
                 while new_slots[idx].stamp == 1 {
                     idx = (idx + 1) & mask;
                 }
-                let subs = std::mem::take(&mut s.subs);
-                if !subs.is_empty() && idx <= u16::MAX as usize {
+                let subs = s.subs.take();
+                if subs.as_deref().is_some_and(|v| !v.is_empty()) && idx <= u16::MAX as usize {
                     self.sub_dirty_slots.push(idx as u16);
                 }
                 new_slots[idx] = TexSlot {
                     stamp: 1,
-                    tex_raw: s.tex_raw,
                     whole_valid: s.whole_valid,
+                    tex_raw: s.tex_raw,
                     whole: s.whole,
                     subs,
                 };
@@ -1060,7 +1075,7 @@ impl ListBarrierTracker {
                 s.stamp = cur_stamp;
                 s.tex_raw = tex_raw;
                 s.whole_valid = false;
-                debug_assert!(s.subs.is_empty());
+                debug_assert!(s.subs_is_empty());
                 self.tex_len += 1;
                 return (idx, false, grew);
             }
@@ -1086,8 +1101,8 @@ impl ListBarrierTracker {
         };
         self.tex_slots.as_deref().unwrap()[idx as usize]
             .subs
-            .iter()
-            .any(|&(s, _)| s == sub)
+            .as_deref()
+            .is_some_and(|subs| subs.iter().any(|&(s, _)| s == sub))
     }
 
     /// Title-keyed buffer barrier narrowing & same-list `UAV -> UAV` elision
@@ -2981,6 +2996,7 @@ struct LastTex<'a> {
     at: usize,
     tex_raw: *mut core::ffi::c_void,
     depth_unordered: bool,
+    birth_cleared: bool,
     twin: Option<&'a std::sync::Arc<crate::resource::Twin>>,
 }
 
@@ -2992,6 +3008,7 @@ impl Default for LastTex<'_> {
             at: 0,
             tex_raw: std::ptr::null_mut(),
             depth_unordered: false,
+            birth_cleared: false,
             twin: None,
         }
     }
@@ -4008,6 +4025,15 @@ impl Read {
             let depth_unordered = crate::resource::depth_and_unordered(resource);
             let tex_raw = copy.texture.as_raw();
             let copy_ptr = std::sync::Arc::as_ptr(copy);
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: x86 `prefetcht0` is a non-faulting hint; warms `HostTexture`'s
+            // tail cache line (`known_zero_at_birth`) while `copies` dedup + `side_with` run.
+            unsafe {
+                core::arch::x86_64::_mm_prefetch(
+                    copy_ptr.cast::<i8>().wrapping_add(192),
+                    core::arch::x86_64::_MM_HINT_T0,
+                );
+            }
             let at = if self.copies.is_empty() {
                 // 1st texture in this barrier call: skip `copy_gen` / `copy_lut` completely.
                 self.copies.push(std::sync::Arc::clone(copy));
@@ -4055,6 +4081,7 @@ impl Read {
                 at,
                 tex_raw,
                 depth_unordered,
+                birth_cleared: false,
                 twin: twin_opt,
             };
             (at, tex_raw, depth_unordered, twin_opt)
@@ -4088,9 +4115,13 @@ impl Read {
                 false,
             )
         {
+            last_tex.birth_cleared = true;
             self.texture_aliased(r, tex_idx, at, after.0)
         } else {
-            copy_ref.clear_known_zero_at_birth();
+            if !last_tex.birth_cleared {
+                copy_ref.clear_known_zero_at_birth();
+                last_tex.birth_cleared = true;
+            }
             (false, false)
         };
         let tex = Texture {
@@ -8760,7 +8791,7 @@ mod scoped_copy_tests {
         assert!(tracker.buf_slots.is_some());
         assert!(tracker.tex_slots.is_some());
         assert!(!tracker.has_tex_sub(tex0_raw, mip0));
-        assert!(tracker.tex_slots.as_deref().unwrap().iter().all(|s| s.subs.is_empty()));
+        assert!(tracker.tex_slots.as_deref().unwrap().iter().all(TexSlot::subs_is_empty));
 
         // Re-inserting after `clear()` must NOT elide.
         let mut b_fresh = vec![uav_buf];
