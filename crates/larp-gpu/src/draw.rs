@@ -3610,6 +3610,7 @@ fn mark_unbuilt(entry: u32) -> u32 {
 /// list stands (a copy whose card buffer is the layer's, held by the list;
 /// a constant view's place; the null slot).
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 #[repr(u32)]
 enum Lasts {
     Counts = 0,
@@ -3829,6 +3830,27 @@ impl SeenSlot {
     };
 }
 
+const SEEN_FAST_LEN: usize = 64;
+
+#[derive(Clone, Copy, Default)]
+#[repr(C, align(16))]
+struct SeenFastEntry {
+    n: usize,
+    slot: SeenSlot,
+}
+
+impl SeenFastEntry {
+    const ZERO: Self = Self {
+        n: 0,
+        slot: SeenSlot::ZERO,
+    };
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<SeenFastEntry>() == 16);
+    assert!(std::mem::align_of::<SeenFastEntry>() == 16);
+};
+
 struct Seen {
     /// The state's serial in the order of lists the epochs stand under.
     live: u64,
@@ -3843,10 +3865,18 @@ struct Seen {
     buf_epoch: u16,
     tex_epoch: u16,
     obj_epoch: u16,
+    /// Per-page `live_epoch` filter (`1 KiB` for 512 pages) so first-sight checks
+    /// on pages untouched in the current `live_epoch` return `ZERO` without
+    /// dereferencing cold 4 KiB pages or consuming L1 DTLB entries.
+    page_epoch: Vec<u16>,
     /// 2-level 4 KiB paged slot table (`n >> 9`, `n & 511`) so sparse high slot
     /// indices never allocate megabytes of empty holes.
     pages: Vec<Option<Box<[SeenSlot; SEEN_PAGE_LEN]>>>,
     alloc_pages: usize,
+    /// Coherent 64-entry (1 KiB) L1-resident direct-mapped front cache of hot
+    /// `SeenSlot`s, avoiding scattered 4 KiB page chases on repeat sights with
+    /// zero clearing work on `clear()` (every slot carries `live_gen` + epochs).
+    fast: [SeenFastEntry; SEEN_FAST_LEN],
     /// How often the buffer views' bits (`read`, `write`), the texture
     /// views' (`texture`) and the buffer objects' (`object_read`) were
     /// emptied, each with `named` too: while one stands, every bit of its
@@ -3869,8 +3899,10 @@ impl Default for Seen {
             buf_epoch: 1,
             tex_epoch: 1,
             obj_epoch: 1,
+            page_epoch: Vec::new(),
             pages: Vec::new(),
             alloc_pages: 0,
+            fast: [SeenFastEntry::ZERO; SEEN_FAST_LEN],
             buffers_emptied: 0,
             textures_emptied: 0,
             objects_emptied: 0,
@@ -3912,8 +3944,28 @@ impl Steady {
 
 impl Seen {
     #[inline(always)]
-    fn slot(&self, n: usize) -> SeenSlot {
+    fn fast_idx(n: usize) -> usize {
+        (n ^ (n >> 6)) & (SEEN_FAST_LEN - 1)
+    }
+
+    #[inline(always)]
+    fn prefetch_slot(&self, n: usize) {
         let p = n >> SEEN_PAGE_SHIFT;
+        if let Some(Some(page)) = self.pages.get(p) {
+            prefetch_t0(std::ptr::from_ref(&page[n & SEEN_PAGE_MASK]));
+        }
+    }
+
+    #[inline(always)]
+    fn slot(&self, n: usize) -> SeenSlot {
+        let f = self.fast[Self::fast_idx(n)];
+        if f.n == n && (f.slot.live_gen & LIVE_EPOCH_MASK) == self.live_epoch {
+            return f.slot;
+        }
+        let p = n >> SEEN_PAGE_SHIFT;
+        if self.page_epoch.get(p).copied().unwrap_or(0) != self.live_epoch {
+            return SeenSlot::ZERO;
+        }
         if let Some(Some(page)) = self.pages.get(p) {
             page[n & SEEN_PAGE_MASK]
         } else {
@@ -3936,6 +3988,7 @@ impl Seen {
     fn ensure_page_cold(&mut self, p: usize) {
         if p >= self.pages.len() {
             self.pages.resize_with(p + 1, || None);
+            self.page_epoch.resize(p + 1, 0);
         }
         if self.pages[p].is_none() {
             self.alloc_pages += 1;
@@ -3955,6 +4008,8 @@ impl Seen {
         for page in self.pages.iter_mut().flatten() {
             page.fill(SeenSlot::ZERO);
         }
+        self.page_epoch.fill(0);
+        self.fast.fill(SeenFastEntry::ZERO);
     }
 
     #[cold]
@@ -3966,6 +4021,11 @@ impl Seen {
                 s.buf_gen = 0;
                 s.aux_gen = 0;
             }
+        }
+        for f in &mut self.fast {
+            f.slot.list_gen = 0;
+            f.slot.buf_gen = 0;
+            f.slot.aux_gen = 0;
         }
     }
 
@@ -4063,23 +4123,28 @@ impl Seen {
     #[cfg_attr(feature = "diagnostics", allow(dead_code))]
     #[inline(always)]
     fn mark_named(&mut self, n: usize, texture: bool) {
-        let live_gen = self.live_epoch | if texture { LIVE_TEX_BIT } else { 0 };
-        let slot = self.slot_mut(n);
-        // Zero all readiness epochs whenever `n` is named in a fresh `live` serial
-        // so stale `aux_gen`/`list_gen`/`buf_gen` values from a prior `live` can never alias.
-        *slot = SeenSlot {
+        let live_epoch = self.live_epoch;
+        let live_gen = live_epoch | if texture { LIVE_TEX_BIT } else { 0 };
+        let val = SeenSlot {
             live_gen,
             list_gen: 0,
             buf_gen: 0,
             aux_gen: 0,
         };
+        // Zero all readiness epochs whenever `n` is named in a fresh `live` serial
+        // so stale `aux_gen`/`list_gen`/`buf_gen` values from a prior `live` can never alias.
+        *self.slot_mut(n) = val;
+        // SAFETY: `slot_mut(n)` ensured `page_epoch.len() == pages.len() > (n >> SEEN_PAGE_SHIFT)`.
+        unsafe { *self.page_epoch.get_unchecked_mut(n >> SEEN_PAGE_SHIFT) = live_epoch };
+        self.fast[Self::fast_idx(n)] = SeenFastEntry { n, slot: val };
     }
 
     /// Fuses [`Self::mark_named`] and [`Self::made_ready_fast`] into a single
     /// two-level `slot_mut(n)` page lookup for first-sight staged entries.
     #[inline(always)]
     fn mark_named_and_ready(&mut self, n: usize, texture: bool, steady: Option<Steady>) {
-        let live_gen = self.live_epoch | if texture { LIVE_TEX_BIT } else { 0 };
+        let live_epoch = self.live_epoch;
+        let live_gen = live_epoch | if texture { LIVE_TEX_BIT } else { 0 };
         let list_epoch = self.list_epoch;
         let buf_epoch = self.buf_epoch;
         let tex_epoch = self.tex_epoch;
@@ -4095,8 +4160,11 @@ impl Seen {
             Some(Steady::Texture) => (0, 0, tex_epoch),
             Some(Steady::ListTexture) => (list_epoch | LIST_TEX_PERM, 0, 0),
         };
-        let slot = self.slot_mut(n);
-        *slot = SeenSlot { live_gen, list_gen, buf_gen, aux_gen };
+        let val = SeenSlot { live_gen, list_gen, buf_gen, aux_gen };
+        *self.slot_mut(n) = val;
+        // SAFETY: `slot_mut(n)` ensured `page_epoch.len() == pages.len() > (n >> SEEN_PAGE_SHIFT)`.
+        unsafe { *self.page_epoch.get_unchecked_mut(n >> SEEN_PAGE_SHIFT) = live_epoch };
+        self.fast[Self::fast_idx(n)] = SeenFastEntry { n, slot: val };
     }
 
     fn clear(&mut self) {
@@ -4106,7 +4174,9 @@ impl Seen {
         (self.live, self.list, self.refresh, self.textures) = (0, 0, 0, 0);
         if self.alloc_pages > SEEN_KEEP_PAGES {
             self.pages = Vec::new();
+            self.page_epoch = Vec::new();
             self.alloc_pages = 0;
+            self.fast.fill(SeenFastEntry::ZERO);
             self.live_epoch = 1;
             self.list_epoch = 1;
             self.buf_epoch = 1;
@@ -4170,34 +4240,40 @@ impl Seen {
         let buf_epoch = self.buf_epoch;
         let tex_epoch = self.tex_epoch;
         let obj_epoch = self.obj_epoch;
-        let s = self.slot_mut(n);
-        match steady {
-            Steady::Held { writes } => {
-                let flags = LIST_OWNED_READ | if writes { LIST_OWNED_WRITE } else { 0 };
-                let prev = if (s.list_gen & LIST_EPOCH_MASK) == list_epoch { s.list_gen } else { list_epoch };
-                s.list_gen = prev | flags;
-            }
-            Steady::Object => {
-                s.aux_gen = obj_epoch;
-            }
-            Steady::Read => {
-                let prev = if (s.buf_gen & BUF_EPOCH_MASK) == buf_epoch { s.buf_gen } else { buf_epoch };
-                s.buf_gen = prev | BUF_READ;
-            }
-            Steady::Any => {
-                // (A view of nothing is a texture view to `quick` too.)
-                s.buf_gen = buf_epoch | BUF_READ | BUF_WRITE;
-                if (s.live_gen & LIVE_TEX_BIT) != 0 {
+        let updated = {
+            let s = self.slot_mut(n);
+            match steady {
+                Steady::Held { writes } => {
+                    let flags = LIST_OWNED_READ | if writes { LIST_OWNED_WRITE } else { 0 };
+                    let prev = if (s.list_gen & LIST_EPOCH_MASK) == list_epoch { s.list_gen } else { list_epoch };
+                    s.list_gen = prev | flags;
+                }
+                Steady::Object => {
+                    s.aux_gen = obj_epoch;
+                }
+                Steady::Read => {
+                    let prev = if (s.buf_gen & BUF_EPOCH_MASK) == buf_epoch { s.buf_gen } else { buf_epoch };
+                    s.buf_gen = prev | BUF_READ;
+                }
+                Steady::Any => {
+                    // (A view of nothing is a texture view to `quick` too.)
+                    s.buf_gen = buf_epoch | BUF_READ | BUF_WRITE;
+                    if (s.live_gen & LIVE_TEX_BIT) != 0 {
+                        s.aux_gen = tex_epoch;
+                    }
+                }
+                Steady::Texture => {
                     s.aux_gen = tex_epoch;
                 }
+                Steady::ListTexture => {
+                    let prev = if (s.list_gen & LIST_EPOCH_MASK) == list_epoch { s.list_gen } else { list_epoch };
+                    s.list_gen = prev | LIST_TEX_PERM;
+                }
             }
-            Steady::Texture => {
-                s.aux_gen = tex_epoch;
-            }
-            Steady::ListTexture => {
-                let prev = if (s.list_gen & LIST_EPOCH_MASK) == list_epoch { s.list_gen } else { list_epoch };
-                s.list_gen = prev | LIST_TEX_PERM;
-            }
+            *s
+        };
+        if (updated.live_gen & LIVE_EPOCH_MASK) == self.live_epoch {
+            self.fast[Self::fast_idx(n)] = SeenFastEntry { n, slot: updated };
         }
     }
 
@@ -4219,6 +4295,9 @@ impl Seen {
                 for s in page.iter_mut() {
                     s.buf_gen = 0;
                 }
+            }
+            for f in &mut self.fast {
+                f.slot.buf_gen = 0;
             }
             self.buf_epoch = 1;
         } else {
@@ -4246,6 +4325,11 @@ impl Seen {
                     if (s.live_gen & LIVE_TEX_BIT) != 0 {
                         s.aux_gen = 0;
                     }
+                }
+            }
+            for f in &mut self.fast {
+                if (f.slot.live_gen & LIVE_TEX_BIT) != 0 {
+                    f.slot.aux_gen = 0;
                 }
             }
             self.tex_epoch = 1;
@@ -4278,6 +4362,11 @@ impl Seen {
                     }
                 }
             }
+            for f in &mut self.fast {
+                if (f.slot.live_gen & LIVE_TEX_BIT) == 0 {
+                    f.slot.aux_gen = 0;
+                }
+            }
             self.obj_epoch = 1;
         } else {
             self.obj_epoch = next;
@@ -4287,6 +4376,7 @@ impl Seen {
 
     fn retained_bytes(&self) -> usize {
         retained_vec_bytes(&self.pages)
+            + retained_vec_bytes(&self.page_epoch)
             + self.alloc_pages * (SEEN_PAGE_LEN * std::mem::size_of::<SeenSlot>())
     }
 }
@@ -18041,6 +18131,9 @@ impl State {
                 if !read || matches!(kept_hint, stage::QuickHint::Kept(_)) {
                     stage::prefetch_quick_hint(&kept_hint);
                 }
+                if known_seen.2 != 0 {
+                    self.seen.prefetch_slot(known_seen.1);
+                }
                 return self.list_entry_finish_take(
                     ctx,
                     &r,
@@ -18087,6 +18180,10 @@ impl State {
         let &ListEntryCtx { list, stores, .. } = ctx;
         let cold_view = match stage::finish_take_ctx_ref(r, &self.live, stage_ctx, kept_hint) {
             Got::Staged(taken) => {
+                #[cfg(not(feature = "diagnostics"))]
+                if read {
+                    taken.prefetch_target();
+                }
                 if let Some(t) = touched_counts.as_deref_mut() {
                     *t = true;
                 }
@@ -23013,16 +23110,28 @@ fn readable_unstaged(
 /// safe without holding extra `Arc`s because `HostList` pins every accepted
 /// resource until reset.
 #[cfg(not(feature = "diagnostics"))]
-const READABLE_L1_LEN: usize = 32;
+const READABLE_L1_LEN: usize = 64;
 
 #[cfg(not(feature = "diagnostics"))]
-#[derive(Default)]
 struct ReadableL1Cache {
     shadow_list: u64,
     shadows: [usize; READABLE_L1_LEN],
     tex_list: u64,
     tex_writes: u64,
     textures: [usize; READABLE_L1_LEN],
+}
+
+#[cfg(not(feature = "diagnostics"))]
+impl Default for ReadableL1Cache {
+    fn default() -> Self {
+        Self {
+            shadow_list: 0,
+            shadows: [0; READABLE_L1_LEN],
+            tex_list: 0,
+            tex_writes: 0,
+            textures: [0; READABLE_L1_LEN],
+        }
+    }
 }
 
 #[cfg(not(feature = "diagnostics"))]
@@ -23139,7 +23248,12 @@ fn readable_staged(
                 }
                 res
             }
-            crate::descriptor::stage::StagedFast::ShaderTexture { resource, copy, placed } => {
+            crate::descriptor::stage::StagedFast::ShaderTexture {
+                resource,
+                copy,
+                placed,
+                no_write_or_rest,
+            } => {
                 let list_id = list.id();
                 let tex_writes = list.texture_writes();
                 let ptr = std::sync::Arc::as_ptr(copy) as usize;
@@ -23148,9 +23262,7 @@ fn readable_staged(
                     return Some(Steady::Texture);
                 }
                 const SHADER_READ: u32 = 0x40 | 0x80;
-                const RT_DS_UAV: u32 = 0x1 | 0x2 | 0x8;
                 list.uses(resource as This, copy, SHADER_READ);
-                let no_write_or_rest = (copy.flags() & RT_DS_UAV) == 0 && copy.rest().is_none();
                 if !placed || no_write_or_rest {
                     if no_write_or_rest {
                         readable_cache.insert_texture(list_id, tex_writes, ptr);
@@ -26069,5 +26181,93 @@ mod r2_integration_tests {
         assert!(!blackwell_dof_barrier_for(true, true));
         assert!(!blackwell_dof_barrier_for(false, false));
         assert!(!blackwell_dof_barrier_for(false, true));
+    }
+
+    #[test]
+    fn seen_page_epoch_and_fast_cache_coherency() {
+        let mut seen = Seen::default();
+        seen.live = 1;
+        seen.list = 10;
+
+        // Untouched slot misses cleanly via `page_epoch` without allocating a page.
+        assert_eq!(seen.named_and_ready(5, ResourceType::Srv), (false, None));
+        assert_eq!(seen.alloc_pages, 0);
+
+        // Two distinct slots on different pages that collide in `Seen::fast` (`fast_idx(5) == fast_idx(5 + 4096)`).
+        let n1 = 5usize;
+        let n2 = 5usize + (SEEN_FAST_LEN << 6); // 5 + 4096: same `n ^ (n >> 6)` mod 64!
+        assert_eq!(Seen::fast_idx(n1), Seen::fast_idx(n2));
+        assert_ne!(n1 >> SEEN_PAGE_SHIFT, n2 >> SEEN_PAGE_SHIFT);
+
+        seen.mark_named(n1, false);
+        assert_eq!(seen.named_and_ready(n1, ResourceType::Srv), (true, None));
+        seen.made_ready_fast(n1, Steady::Read);
+        assert_eq!(seen.named_and_ready(n1, ResourceType::Srv), (true, Some(Lasts::Counts)));
+        assert_eq!(seen.named_and_ready(n1, ResourceType::Uav), (true, None));
+
+        // Colliding `n2` evicts `n1` from `fast`; `n1` must still read coherently from `pages`.
+        seen.mark_named_and_ready(n2, true, Some(Steady::Texture));
+        assert_eq!(seen.named_and_ready(n2, ResourceType::Srv), (true, Some(Lasts::Counts)));
+        assert_eq!(seen.named_and_ready(n2, ResourceType::Uav), (true, None));
+        assert_eq!(seen.named_and_ready(n1, ResourceType::Srv), (true, Some(Lasts::Counts)));
+
+        // Upgrade `n1` via `made_ready_fast(Held { writes: true })` and verify both SRV & UAV.
+        seen.made_ready_fast(n1, Steady::Held { writes: true });
+        assert_eq!(seen.named_and_ready(n1, ResourceType::Srv), (true, Some(Lasts::List)));
+        assert_eq!(seen.named_and_ready(n1, ResourceType::Uav), (true, Some(Lasts::List)));
+
+        // Buffer refresh invalidates `Steady::Read` (`buf_epoch`), including across `BUF_EPOCH_MASK` wrap.
+        let n_read = 100usize;
+        seen.mark_named_and_ready(n_read, false, Some(Steady::Read));
+        assert_eq!(seen.named_and_ready(n_read, ResourceType::Srv), (true, Some(Lasts::Counts)));
+        seen.refreshes_clear_cold(1);
+        assert_eq!(seen.named_and_ready(n_read, ResourceType::Srv), (true, None));
+        assert_eq!(seen.named_and_ready(n1, ResourceType::Srv), (true, Some(Lasts::List)));
+
+        seen.buf_epoch = BUF_EPOCH_MASK;
+        seen.made_ready_fast(n_read, Steady::Read);
+        assert_eq!(seen.named_and_ready(n_read, ResourceType::Srv), (true, Some(Lasts::Counts)));
+        seen.refreshes_clear_cold(2);
+        assert_eq!(seen.buf_epoch, 1);
+        assert_eq!(seen.named_and_ready(n_read, ResourceType::Srv), (true, None));
+
+        // Texture writes invalidate `Steady::Texture` (including wrap) without touching `ListTexture` or `Object`.
+        let n_list_tex = 101usize;
+        let n_obj = 102usize;
+        seen.mark_named_and_ready(n_list_tex, true, Some(Steady::ListTexture));
+        seen.mark_named_and_ready(n_obj, false, Some(Steady::Object));
+        seen.tex_epoch = u16::MAX;
+        seen.made_ready_fast(n2, Steady::Texture);
+        assert_eq!(seen.named_and_ready(n2, ResourceType::Srv), (true, Some(Lasts::Counts)));
+        seen.textures_clear_cold(1);
+        assert_eq!(seen.tex_epoch, 1);
+        assert_eq!(seen.named_and_ready(n2, ResourceType::Srv), (true, None));
+        assert_eq!(seen.named_and_ready(n_list_tex, ResourceType::Srv), (true, Some(Lasts::List)));
+        assert_eq!(seen.named_and_ready(n_obj, ResourceType::Srv), (true, Some(Lasts::Opening)));
+
+        // Object lock invalidates `Steady::Object` (including wrap) without touching texture `aux_gen`.
+        seen.made_ready_fast(n2, Steady::Texture);
+        seen.obj_epoch = u16::MAX;
+        seen.made_ready_fast(n_obj, Steady::Object);
+        assert_eq!(seen.named_and_ready(n_obj, ResourceType::Srv), (true, Some(Lasts::Opening)));
+        seen.objects_clear_cold(1);
+        assert_eq!(seen.obj_epoch, 1);
+        assert_eq!(seen.named_and_ready(n_obj, ResourceType::Srv), (true, None));
+        assert_eq!(seen.named_and_ready(n2, ResourceType::Srv), (true, Some(Lasts::Counts)));
+
+        // Normal `clear()` bumps `live_epoch` and invalidates both `page_epoch` and `fast` in O(1).
+        seen.clear();
+        seen.live = 2;
+        assert_eq!(seen.named_and_ready(n1, ResourceType::Srv), (false, None));
+        assert_eq!(seen.named_and_ready(n2, ResourceType::Srv), (false, None));
+        assert_eq!(seen.named_and_ready(n_list_tex, ResourceType::Srv), (false, None));
+
+        // `live_epoch` wrap past `LIVE_EPOCH_MASK` zeroes pages, `page_epoch`, and `fast`.
+        seen.live_epoch = LIVE_EPOCH_MASK;
+        seen.mark_named_and_ready(n1, false, Some(Steady::Held { writes: false }));
+        assert_eq!(seen.named_and_ready(n1, ResourceType::Srv), (true, Some(Lasts::List)));
+        seen.clear();
+        assert_eq!(seen.live_epoch, 1);
+        assert_eq!(seen.named_and_ready(n1, ResourceType::Srv), (false, None));
     }
 }
