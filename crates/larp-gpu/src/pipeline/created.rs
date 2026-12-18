@@ -65,6 +65,9 @@ const QUADS_FILE: &str = "quad-pipelines.txt";
 /// Prewarmed and kept resident on subsequent runs so first-draw PSO creation
 /// never stalls a recording thread mid-frame.
 const USED_FILE: &str = "used-pipelines.txt";
+/// The keys of compute pipelines actually dispatched by the title, a line each
+/// (`note_dispatched`; `LARP_KEEP_COMPUTE=dispatched`, `larpcity/larp 28722094`).
+const DISPATCHED_FILE: &str = "dispatched-pipelines.txt";
 
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -148,88 +151,103 @@ impl Record {
     }
 }
 
-/// Compact 16-byte pipeline key (32 ASCII hex digits packed inline, avoiding
-/// ~168,000 duplicate `String` heap blocks across `Noted::keys` + `Disk::keys`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum CompactKey16 {
-    Hex([u8; 16]),
-    Other(Box<str>),
+/// Packs `2 * N` lowercase ASCII hex digits into `N` bytes; any other text is
+/// hashed with BLAKE3 so equal inputs still map to equal keys without heap
+/// allocation (`recompdev/tequila fea934e`, W11C-8d).
+fn packed<const N: usize>(text: &str) -> [u8; N] {
+    let mut out = [0u8; N];
+    let hex = text.as_bytes();
+    let nibble = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    if hex.len() == 2 * N
+        && out.iter_mut().zip(hex.chunks_exact(2)).all(|(o, pair)| match (nibble(pair[0]), nibble(pair[1])) {
+            (Some(hi), Some(lo)) => {
+                *o = (hi << 4) | lo;
+                true
+            }
+            _ => false,
+        })
+    {
+        return out;
+    }
+    out.copy_from_slice(&blake3::hash(hex).as_bytes()[..N]);
+    out
 }
+
+/// Compact 16-byte pipeline key (32 lowercase hex digits packed inline, no heap allocation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct CompactKey16([u8; 16]);
 
 impl CompactKey16 {
     fn parse(s: &str) -> Self {
-        if let Some(raw) = parse_hex_16(s) {
-            Self::Hex(raw)
-        } else {
-            Self::Other(s.into())
-        }
+        Self(packed(s))
+    }
+
+    fn from_raw(raw: [u8; 16]) -> Self {
+        Self(raw)
     }
 }
 
-/// Compact 8-byte shader hash (16 ASCII hex digits packed into `u64`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum CompactKey8 {
-    Hex(u64),
-    Other(Box<str>),
+impl std::fmt::Display for CompactKey16 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+    }
 }
+
+/// Compact 8-byte shader hash (16 lowercase hex digits packed inline, no heap allocation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct CompactKey8([u8; 8]);
 
 impl CompactKey8 {
     fn parse(s: &str) -> Self {
-        if s.len() == 16
-            && let Ok(v) = u64::from_str_radix(s, 16)
-        {
-            Self::Hex(v)
-        } else {
-            Self::Other(s.into())
-        }
+        Self(packed(s))
     }
-}
 
-fn parse_hex_16(s: &str) -> Option<[u8; 16]> {
-    let b = s.as_bytes();
-    if b.len() != 32 {
-        return None;
+    fn from_raw(raw: [u8; 8]) -> Self {
+        Self(raw)
     }
-    let hex = |c: u8| -> Option<u8> {
-        match c {
-            b'0'..=b'9' => Some(c - b'0'),
-            b'a'..=b'f' => Some(c - b'a' + 10),
-            b'A'..=b'F' => Some(c - b'A' + 10),
-            _ => None,
-        }
-    };
-    let mut out = [0u8; 16];
-    for i in 0..16 {
-        out[i] = (hex(b[2 * i])? << 4) | hex(b[2 * i + 1])?;
-    }
-    Some(out)
 }
 
 /// This run's creations: their keys and their shaders' hashes, and what
 /// of them is not looked up in the files yet (records by key, containers
-/// by hash); and the pipelines a draw asked a quad mask variant of.
+/// by hash); and the pipelines a draw or dispatch asked for.
 #[derive(Default)]
 struct Noted {
     keys: crate::host::FastSet<CompactKey16>,
     fresh: Vec<(CompactKey16, Vec<u8>)>,
     shaders: crate::host::FastSet<CompactKey8>,
     fresh_shaders: Vec<Arc<Shader>>,
-    quads: HashSet<String>,
-    fresh_quads: Vec<String>,
-    used: HashSet<String>,
-    fresh_used: Vec<String>,
+    quads: crate::host::FastSet<CompactKey16>,
+    fresh_quads: Vec<CompactKey16>,
+    used: crate::host::FastSet<CompactKey16>,
+    fresh_used: Vec<CompactKey16>,
+    dispatched: crate::host::FastSet<CompactKey16>,
+    fresh_dispatched: Vec<CompactKey16>,
 }
 
 impl Noted {
     fn note(&mut self, key: &str, record: &Record, shaders: &[Arc<Shader>]) {
         let compact = CompactKey16::parse(key);
-        if self.keys.insert(compact.clone()) {
+        if self.keys.insert(compact) {
             self.fresh.push((compact, record.body()));
             for shader in shaders {
                 if self.shaders.insert(CompactKey8::parse(&shader.hash)) {
                     self.fresh_shaders.push(Arc::clone(shader));
                 }
             }
+        }
+    }
+
+    fn note_dispatched(&mut self, key: &str) {
+        if !is_valid_dispatched_key(key) {
+            return;
+        }
+        let compact = CompactKey16::parse(key);
+        if self.dispatched.insert(compact) {
+            self.fresh_dispatched.push(compact);
         }
     }
 }
@@ -255,8 +273,9 @@ pub(crate) fn note_quad(key: &str) {
     }
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     let noted = noted.get_or_insert_with(Noted::default);
-    if noted.quads.insert(key.to_owned()) {
-        noted.fresh_quads.push(key.to_owned());
+    let compact = CompactKey16::parse(key);
+    if noted.quads.insert(compact) {
+        noted.fresh_quads.push(compact);
     }
 }
 
@@ -267,9 +286,20 @@ pub(crate) fn note_used(key: &str) {
     }
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     let noted = noted.get_or_insert_with(Noted::default);
-    if noted.used.insert(key.to_owned()) {
-        noted.fresh_used.push(key.to_owned());
+    let compact = CompactKey16::parse(key);
+    if noted.used.insert(compact) {
+        noted.fresh_used.push(compact);
     }
+}
+
+/// A dispatch asked for the compute pipeline with `key` (called at most once
+/// per pipeline per run from `make::ready_slow`, W11C-8a).
+pub(crate) fn note_dispatched(key: &str) {
+    if super::blobs::dir().is_none() {
+        return;
+    }
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    noted.get_or_insert_with(Noted::default).note_dispatched(key);
 }
 
 /// Whether anything waits for a save.
@@ -279,6 +309,7 @@ pub(crate) fn waiting() -> bool {
             || !n.fresh_shaders.is_empty()
             || !n.fresh_quads.is_empty()
             || !n.fresh_used.is_empty()
+            || !n.fresh_dispatched.is_empty()
     })
 }
 
@@ -299,8 +330,10 @@ struct Disk {
     whole: u64,
     shaders: crate::host::FastSet<CompactKey8>,
     shaders_whole: u64,
-    quads: HashSet<String>,
-    used: HashSet<String>,
+    quads: crate::host::FastSet<CompactKey16>,
+    used: crate::host::FastSet<CompactKey16>,
+    dispatched: crate::host::FastSet<CompactKey16>,
+    dispatched_loaded: bool,
 }
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
@@ -310,7 +343,7 @@ impl Disk {
         let catalog = Catalog::open(&dir.join(FILE), list_whole)?;
         let mut keys = crate::host::FastSet::default();
         let whole = visit_listed(catalog.bytes(), |record| {
-            keys.insert(CompactKey16::Hex(record.key_bytes()));
+            keys.insert(CompactKey16::from_raw(record.key_bytes()));
         });
         drop(catalog);
         let (shaders, shaders_whole) = shader_index(&dir.join(SHADERS_FILE))?;
@@ -319,9 +352,49 @@ impl Disk {
             whole,
             shaders,
             shaders_whole,
-            quads: read_lines(dir, QUADS_FILE),
-            used: read_lines(dir, USED_FILE),
+            quads: read_packed_lines(dir, QUADS_FILE),
+            used: read_packed_lines(dir, USED_FILE),
+            dispatched: crate::host::FastSet::default(),
+            dispatched_loaded: false,
         })
+    }
+
+    fn save_dispatched(&mut self, path: &Path, pending: &[CompactKey16]) -> io::Result<()> {
+        let already_loaded = self.dispatched_loaded;
+        if !already_loaded {
+            let existing = match std::fs::read(path) {
+                Ok(bytes) => dispatched_index(&bytes),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => crate::host::FastSet::default(),
+                Err(e) => return Err(e),
+            };
+            self.dispatched = existing;
+            self.dispatched_loaded = true;
+        }
+        if !pending.iter().any(|key| !self.dispatched.contains(key)) {
+            return Ok(());
+        }
+        let mut merged = if already_loaded {
+            let mut on_disk = match std::fs::read(path) {
+                Ok(bytes) => dispatched_index(&bytes),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => crate::host::FastSet::default(),
+                Err(e) => return Err(e),
+            };
+            on_disk.extend(self.dispatched.iter().copied());
+            on_disk
+        } else {
+            self.dispatched.clone()
+        };
+        merged.extend(pending.iter().copied());
+        let mut sorted: Vec<CompactKey16> = merged.iter().copied().collect();
+        sorted.sort_unstable();
+        let mut payload = String::with_capacity(sorted.len().saturating_mul(33));
+        for key in sorted {
+            use std::fmt::Write as _;
+            let _ = writeln!(payload, "{key}");
+        }
+        write_dispatched_atomic(path, payload.as_bytes())?;
+        self.dispatched = merged;
+        Ok(())
     }
 }
 
@@ -405,7 +478,7 @@ fn save_to(
     noted: &Mutex<Option<Noted>>,
     append_shaders: impl FnOnce(&Path, u64, &[Arc<Shader>]) -> io::Result<u64>,
 ) -> Option<io::Result<(usize, usize)>> {
-    let (fresh, fresh_shaders, fresh_quads, fresh_used) = {
+    let (fresh, fresh_shaders, fresh_quads, fresh_used, fresh_dispatched) = {
         let mut noted = noted.lock().unwrap_or_else(|e| e.into_inner());
         let noted = noted.as_mut()?;
         (
@@ -413,21 +486,28 @@ fn save_to(
             std::mem::take(&mut noted.fresh_shaders),
             std::mem::take(&mut noted.fresh_quads),
             std::mem::take(&mut noted.fresh_used),
+            std::mem::take(&mut noted.fresh_dispatched),
         )
     };
-    if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() && fresh_used.is_empty() {
+    if fresh.is_empty()
+        && fresh_shaders.is_empty()
+        && fresh_quads.is_empty()
+        && fresh_used.is_empty()
+        && fresh_dispatched.is_empty()
+    {
         return None;
     }
-    let put_back = |new_shaders, new, new_quads: Vec<String>, new_used: Vec<String>| {
+    let put_back = |new_shaders, new, new_quads: Vec<CompactKey16>, new_used: Vec<CompactKey16>, new_dispatched: Vec<CompactKey16>| {
         if let Some(noted) = noted.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
             noted.fresh.extend::<Vec<_>>(new);
             noted.fresh_quads.extend(new_quads);
             noted.fresh_used.extend(new_used);
+            noted.fresh_dispatched.extend(new_dispatched);
         }
     };
     if let Err(error) = std::fs::create_dir_all(dir) {
-        put_back(fresh_shaders, fresh, fresh_quads, fresh_used);
+        put_back(fresh_shaders, fresh, fresh_quads, fresh_used, fresh_dispatched);
         return Some(Err(error));
     }
     let disk = match disk {
@@ -435,7 +515,7 @@ fn save_to(
         slot => match Disk::read(dir) {
             Ok(index) => slot.insert(index),
             Err(error) => {
-                put_back(fresh_shaders, fresh, fresh_quads, fresh_used);
+                put_back(fresh_shaders, fresh, fresh_quads, fresh_used, fresh_dispatched);
                 return Some(Err(error));
             }
         },
@@ -454,7 +534,7 @@ fn save_to(
                 disk.shaders.extend(new_shaders.iter().map(|s| CompactKey8::parse(&s.hash)));
             }
             Err(e) => {
-                put_back(new_shaders, new, new_quads, new_used);
+                put_back(new_shaders, new, new_quads, new_used, fresh_dispatched);
                 return Some(Err(e));
             }
         }
@@ -463,7 +543,7 @@ fn save_to(
         match append(&dir.join(FILE), disk.whole, TAG, new.iter().map(|(_, body)| body.as_slice())) {
             Ok(whole) => disk.whole = whole,
             Err(e) => {
-                put_back(Vec::new(), new, new_quads, new_used);
+                put_back(Vec::new(), new, new_quads, new_used, fresh_dispatched);
                 return Some(Err(e));
             }
         }
@@ -477,7 +557,7 @@ fn save_to(
         match written {
             Ok(()) => disk.quads.extend(new_quads),
             Err(e) => {
-                put_back(Vec::new(), Vec::new(), new_quads, new_used);
+                put_back(Vec::new(), Vec::new(), new_quads, new_used, fresh_dispatched);
                 return Some(Err(e));
             }
         }
@@ -493,10 +573,17 @@ fn save_to(
                 tracing::info!(added, total_used = disk.used.len(), "pipelines: recorded drawn graphics keys for warm residency");
             }
             Err(e) => {
-                put_back(Vec::new(), Vec::new(), Vec::new(), new_used);
+                put_back(Vec::new(), Vec::new(), Vec::new(), new_used, fresh_dispatched);
                 return Some(Err(e));
             }
         }
+    }
+    if !fresh_dispatched.is_empty()
+        && (!disk.dispatched_loaded || fresh_dispatched.iter().any(|key| !disk.dispatched.contains(key)))
+        && let Err(e) = disk.save_dispatched(&dir.join(DISPATCHED_FILE), &fresh_dispatched)
+    {
+        put_back(Vec::new(), Vec::new(), Vec::new(), Vec::new(), fresh_dispatched);
+        return Some(Err(e));
     }
     Some(Ok((count, disk.keys.len())))
 }
@@ -524,8 +611,7 @@ fn shader_index(path: &Path) -> io::Result<(crate::host::FastSet<CompactKey8>, u
     let catalog = Catalog::open(path, shader_whole)?;
     let mut shaders = crate::host::FastSet::default();
     let whole = visit_shaders_with_offsets(catalog.bytes(), |h, _, _| {
-        let prefix = u64::from_be_bytes(h.as_bytes()[..8].try_into().unwrap());
-        shaders.insert(CompactKey8::Hex(prefix));
+        shaders.insert(CompactKey8::from_raw(h.as_bytes()[..8].try_into().unwrap()));
     });
     Ok((shaders, whole))
 }
@@ -606,6 +692,55 @@ pub(crate) fn used() -> HashSet<String> {
 fn read_lines(dir: &Path, name: &str) -> HashSet<String> {
     let listed = std::fs::read_to_string(dir.join(name)).unwrap_or_default();
     listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
+}
+
+fn read_packed_lines(dir: &Path, name: &str) -> crate::host::FastSet<CompactKey16> {
+    let Ok(listed) = std::fs::read_to_string(dir.join(name)) else {
+        return crate::host::FastSet::default();
+    };
+    listed.lines().filter(|l| !l.is_empty()).map(CompactKey16::parse).collect()
+}
+
+/// Requires 32 lowercase ASCII hex digits so keys round-trip losslessly through [`CompactKey16`].
+fn is_valid_dispatched_key(key: &str) -> bool {
+    key.len() == 32 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn write_dispatched_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("dispatched-pipelines.{}.{seq}.tmp", std::process::id()));
+    let written = File::create(&tmp)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_data()
+        })
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+fn dispatched_index(bytes: &[u8]) -> crate::host::FastSet<CompactKey16> {
+    let whole = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    bytes[..whole]
+        .split(|&b| b == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .map(str::trim)
+        .filter(|key| is_valid_dispatched_key(key))
+        .map(CompactKey16::parse)
+        .collect()
+}
+
+fn dispatched_in(dir: &Path) -> HashSet<String> {
+    std::fs::read(dir.join(DISPATCHED_FILE))
+        .map_or_else(|_| HashSet::new(), |bytes| dispatched_index(&bytes).into_iter().map(|k| k.to_string()).collect())
+}
+
+/// Compute pipeline keys dispatched in earlier runs (drops any torn trailing line).
+pub(crate) fn dispatched() -> HashSet<String> {
+    super::blobs::dir().map_or_else(HashSet::new, |dir| dispatched_in(dir))
 }
 
 /// One creation read back from the file.
@@ -847,30 +982,108 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("larp_used_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let ka = format!("{:032x}", 0xaaa111u64);
+        let kb = format!("{:032x}", 0xbbb222u64);
+        let kc = format!("{:032x}", 0xccc333u64);
         let noted = Mutex::new(Some(Noted::default()));
         {
             let mut guard = noted.lock().unwrap();
             let n = guard.as_mut().unwrap();
-            for key in ["aaa111", "bbb222", "aaa111"] {
-                if n.used.insert(key.to_owned()) {
-                    n.fresh_used.push(key.to_owned());
+            for key in [&ka, &kb, &ka] {
+                let c = CompactKey16::parse(key);
+                if n.used.insert(c) {
+                    n.fresh_used.push(c);
                 }
             }
         }
         let mut disk = None;
         assert!(save_to(&dir, &mut disk, &noted, append_shaders).unwrap().is_ok());
         let loaded = read_lines(&dir, USED_FILE);
-        assert_eq!(loaded, HashSet::from(["aaa111".to_owned(), "bbb222".to_owned()]));
+        assert_eq!(loaded, HashSet::from([ka.clone(), kb.clone()]));
         // Second save of same key should not duplicate lines.
         {
             let mut guard = noted.lock().unwrap();
-            guard.as_mut().unwrap().fresh_used.push("aaa111".to_owned());
-            guard.as_mut().unwrap().fresh_used.push("ccc333".to_owned());
+            guard.as_mut().unwrap().fresh_used.push(CompactKey16::parse(&ka));
+            guard.as_mut().unwrap().fresh_used.push(CompactKey16::parse(&kc));
         }
         assert!(save_to(&dir, &mut disk, &noted, append_shaders).unwrap().is_ok());
         let raw = std::fs::read_to_string(dir.join(USED_FILE)).unwrap();
         assert_eq!(raw.lines().count(), 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_keys_are_inline_and_round_trip_hex() {
+        assert_eq!(std::mem::size_of::<CompactKey16>(), 16);
+        assert_eq!(std::mem::size_of::<CompactKey8>(), 8);
+        let hex32 = "0123456789abcdef00112233445566ff";
+        assert_eq!(CompactKey16::parse(hex32).to_string(), hex32);
+        let made = super::super::make::key_of(std::iter::once(("vertex", "0123456789abcdef")), None);
+        assert_eq!(CompactKey16::parse(&made).to_string(), made);
+        for odd in ["", "short", "0123456789ABCDEF0123456789ABCDEF", "0123456789abcdef0123456789abcdeg"] {
+            assert_eq!(CompactKey16::parse(odd), CompactKey16::parse(odd));
+            assert_ne!(CompactKey16::parse(odd), CompactKey16::parse(hex32));
+        }
+        let h = blake3::hash(b"shader-bytes");
+        assert_eq!(
+            CompactKey8::from_raw(h.as_bytes()[..8].try_into().unwrap()),
+            CompactKey8::parse(&h.to_hex()[..16])
+        );
+    }
+
+    #[test]
+    fn dispatched_keys_save_atomically_merge_torn_tail_and_create_missing_dir() {
+        let dir = std::env::temp_dir().join(format!("larp_dispatched_w11_{}", std::process::id())).join("nested");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        let ka = "a".repeat(32);
+        let kb = "b".repeat(32);
+        let kc = "c".repeat(32);
+        let kd = "d".repeat(32);
+
+        let noted = Mutex::new(Some(Noted::default()));
+        {
+            let mut g = noted.lock().unwrap();
+            let n = g.as_mut().unwrap();
+            n.note_dispatched(&kb);
+            n.note_dispatched(&ka);
+            n.note_dispatched("short-invalid");
+            n.note_dispatched(&"A".repeat(32));
+        }
+        let mut disk = None;
+        // Also covers W11E-6f: `save_to` creates a missing nested directory.
+        assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Ok((0, 0)))));
+        let path = dir.join(DISPATCHED_FILE);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{ka}\n{kb}\n"));
+
+        // Overwrite with an extra key and a torn last line (no newline); fresh save merges & drops tail.
+        let raw_seed = [kc.as_bytes(), b"\r\nnot-hex\n\xff\xfe\n", kd.as_bytes()].concat();
+        std::fs::write(&path, raw_seed).unwrap();
+        assert_eq!(dispatched_in(&dir), HashSet::from([kc.clone()]));
+        {
+            let mut g = noted.lock().unwrap();
+            g.as_mut().unwrap().note_dispatched(&kd);
+        }
+        assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Ok((0, 0)))));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{ka}\n{kb}\n{kc}\n{kd}\n"));
+
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![DISPATCHED_FILE]);
+
+        // Failure restores `fresh_dispatched` for retry.
+        let ke = "e".repeat(32);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        noted.lock().unwrap().as_mut().unwrap().note_dispatched(&ke);
+        assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Err(_))));
+        assert_eq!(noted.lock().unwrap().as_ref().unwrap().fresh_dispatched, vec![CompactKey16::parse(&ke)]);
+        std::fs::remove_dir(&path).unwrap();
+        assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Ok((0, 0)))));
+        assert!(dispatched_in(&dir).contains(&ke));
+
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     #[test]

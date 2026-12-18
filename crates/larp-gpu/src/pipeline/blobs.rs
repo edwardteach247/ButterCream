@@ -751,6 +751,34 @@ impl LibShardVault {
         (evicted, bytes)
     }
 
+    fn lookup_shard_if_loaded(&self, key: &[u8; 16]) -> Option<Arc<SealedLibShard>> {
+        let s = (key[0] as usize) & (PACK_INDEX_SHARDS - 1);
+        let shard_idx = *self.index[s].try_read().ok()?.get(key)?;
+        let slot = {
+            let sealed = self.sealed.try_read().ok()?;
+            sealed.get(shard_idx as usize)?.clone()
+        };
+        let loaded = slot.loaded.try_read().ok()?.as_ref()?.clone();
+        Some(loaded)
+    }
+
+    fn try_load_if_loaded(
+        &self,
+        key: &[u8; 16],
+        name: &str,
+        load_lib: &impl Fn(&ID3D12PipelineLibrary1, windows::core::PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    ) -> Option<ID3D12PipelineState> {
+        let shard = self.lookup_shard_if_loaded(key)?;
+        let wname = encode_wide_key(name)?;
+        match load_lib(&shard.lib, windows::core::PCWSTR(wname.as_ptr())) {
+            Ok(pso) => {
+                self.lib_hits.fetch_add(1, Relaxed);
+                Some(pso)
+            }
+            Err(_) => None,
+        }
+    }
+
     fn try_load(
         &self,
         key: &[u8; 16],
@@ -1263,6 +1291,18 @@ impl PackVault {
             std::hint::black_box(acc);
         }
         true
+    }
+
+    fn read_bounded(&self, key: &[u8; 16], max_payload: usize) -> Option<BlobData> {
+        let entry = self.index.get(key)?;
+        let len = usize::try_from(entry.len).ok()?;
+        if len == 0 || len > max_payload {
+            return None;
+        }
+        match self.read(key) {
+            Found::Blob(blob) => Some(blob),
+            Found::Absent | Found::Damaged => None,
+        }
     }
 
     fn read(&self, key: &[u8; 16]) -> Found {
@@ -2012,7 +2052,6 @@ fn name_prefix_enabled() -> bool {
 
 /// Permanently disables and clears the pointer-keyed BLAKE3 name prefix cache
 /// (called when `make::trim_unused` may drop `Arc<Shader>` entries, preventing ABA).
-#[allow(dead_code)]
 pub(super) fn disable_name_prefix_cache() {
     NAME_PREFIX_DISABLED.store(true, Release);
     if let Some(cache) = NAME_PREFIXES.get() {
@@ -2145,10 +2184,19 @@ fn header(blob: &[u8]) -> [u8; HEADER] {
     header
 }
 
+#[derive(Clone, Copy)]
+struct CacheOnly {
+    remaining: usize,
+    idle: fn() -> bool,
+}
+
 thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    /// Idle hydration mode ([`cached_only`], `57-larp-more-better af6892c`, W11C+-3):
+    /// loads persisted blobs only within `remaining` bytes while `idle()` stays true.
+    static CACHE_ONLY: std::cell::Cell<Option<CacheOnly>> = const { std::cell::Cell::new(None) };
     /// The blob name of the pipeline [`pipeline`] (or the `SHADOWS` cache)
     /// last saw on this thread ([`take_last_name`]), for `super::manifest`.
     static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -2182,6 +2230,39 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, 
     let made = make();
     let (_, passed) = WARMING.replace((false, false));
     (made, passed)
+}
+
+/// Runs `make` loading persisted blobs only (no cold compile, no shader
+/// translation, no cache writes or migrations), bounded by `*limit` bytes and
+/// aborted early whenever `idle()` returns `false`.
+pub(super) fn cached_only<T>(limit: &mut usize, idle: fn() -> bool, make: impl FnOnce() -> T) -> T {
+    struct Reset<'a> {
+        limit: &'a mut usize,
+        prev: Option<CacheOnly>,
+        prev_warming: (bool, bool),
+    }
+    impl Drop for Reset<'_> {
+        fn drop(&mut self) {
+            if let Some(cur) = CACHE_ONLY.replace(self.prev) {
+                *self.limit = cur.remaining;
+            }
+            WARMING.set(self.prev_warming);
+        }
+    }
+    let prev = CACHE_ONLY.replace(Some(CacheOnly { remaining: *limit, idle }));
+    let prev_warming = WARMING.replace((false, false));
+    let _reset = Reset { limit, prev, prev_warming };
+    make()
+}
+
+/// Whether the current thread is inside [`cached_only`] idle hydration.
+pub(super) fn is_cached_only() -> bool {
+    CACHE_ONLY.get().is_some()
+}
+
+fn defer_cached<T>() -> windows::core::Result<T> {
+    WARMING.set((false, true));
+    Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT))
 }
 
 /// Whether [`pipeline`] passed over the creation it was last asked for on
@@ -2232,6 +2313,48 @@ enum Found {
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
     Damaged,
+}
+
+/// Reads a persisted blob for idle hydration without inspecting `pending`,
+/// triggering `PackMigrate`, or touching loose-file timestamps, and checks
+/// `max_payload` before reading/allocating the payload.
+fn read_for_hydration(store: &Store, name: &str, max_payload: usize) -> Option<BlobData> {
+    if max_payload == 0 {
+        return None;
+    }
+    if store.pending_count.load(Acquire) > 0
+        && store.pending.try_lock().is_ok_and(|p| p.contains_key(name))
+    {
+        return None;
+    }
+    let dir = store.entries.as_ref()?;
+    if let Some(pack) = &store.pack
+        && let Some(key) = parse_blob_key(name)
+    {
+        if let Some(blob) = pack.read_bounded(&key, max_payload) {
+            return Some(blob);
+        }
+        if pack.contains(&key) {
+            return None;
+        }
+    }
+    let path = path_of(dir, name);
+    let meta = std::fs::metadata(&path).ok()?;
+    let file_len = meta.len();
+    if !meta.is_file() || file_len <= HEADER as u64 || file_len - HEADER as u64 > max_payload as u64 {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let payload_len = bytes.len().checked_sub(HEADER)?;
+    if payload_len == 0
+        || payload_len > max_payload
+        || &bytes[..8] != TAG
+        || u64::from_le_bytes(bytes[8..16].try_into().ok()?) != payload_len as u64
+        || bytes[16..HEADER] != blake3::hash(&bytes[HEADER..]).as_bytes()[..16]
+    {
+        return None;
+    }
+    Some(BlobData::File(bytes))
 }
 
 /// The entry named `name`: still in the writer's queue, in the mmap `blobs.pack`
@@ -2636,6 +2759,29 @@ pub(crate) fn pipeline_with_lib(
         create(blob).map_err(|error| creation_failure(error, || unsafe { device.GetDeviceRemovedReason() }))
     };
     let store = cache.then(store).flatten();
+    if let Some(pass) = CACHE_ONLY.get() {
+        note_last_name(name);
+        if !(pass.idle)() {
+            return defer_cached();
+        }
+        if let Some(s) = store
+            && let Some(key) = parse_blob_key(name)
+            && let Some(Some(vault)) = s.lib_vault.get()
+        {
+            let kind_idx = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
+            let created = Instant::now();
+            let loaded_pso = {
+                let _call = call("hydrate", name);
+                vault.try_load_if_loaded(&key, name, &load_lib)
+            };
+            if let Some(pso) = loaded_pso {
+                COUNTS.with_blob[kind_idx].add(created.elapsed());
+                LOADED.fetch_add(1, Relaxed);
+                return Ok(pso);
+            }
+        }
+        return pipeline_in_mode(store, name, kind, &wrapped_create, cached_blob, false);
+    }
     if let Some(s) = store
         && let Some(key) = parse_blob_key(name)
         && let Some(vault) = s.lib_vault()
@@ -2729,6 +2875,33 @@ fn pipeline_in_mode<T>(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
+    if let Some(mut pass) = CACHE_ONLY.get() {
+        let left = pass.remaining.min(16 << 20);
+        if left == 0 || !(pass.idle)() {
+            return defer_cached();
+        }
+        let Some(blob) = store.and_then(|s| read_for_hydration(s, name, left)) else {
+            return defer_cached();
+        };
+        let slice = blob.as_slice();
+        if !(pass.idle)() {
+            return defer_cached();
+        }
+        pass.remaining = pass.remaining.saturating_sub(slice.len());
+        CACHE_ONLY.set(Some(pass));
+        let started = Instant::now();
+        let made = {
+            let _call = call("hydrate", name);
+            create(Some(slice))
+        };
+        if made.is_ok() {
+            COUNTS.with_blob[kind].add(started.elapsed());
+            COUNTS.blob_bytes[kind].fetch_add(slice.len() as u64, Relaxed);
+            LOADED.fetch_add(1, Relaxed);
+            return made;
+        }
+        return defer_cached();
+    }
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(blob) => {
             let slice = blob.as_slice();
@@ -4541,5 +4714,84 @@ mod w11_blobs_tests {
             expected_2
         );
         assert_eq!(LAST_STAGE_BUCKET.get(), bucket_2);
+    }
+
+    #[test]
+    fn cached_only_reads_persisted_blobs_respects_budget_and_yields() {
+        let dir = temp_dir("cached-only");
+        let store = Store::new_with_options(&dir, Scope::Wine { pix: false, vkd3d: None }, false, false);
+        let entries = store.entries.as_ref().unwrap();
+        let key_ok = "0123456789abcdef0123456789abcdef";
+        let key_miss = "fedcba9876543210fedcba9876543210";
+        let payload = b"hydrated-pso-blob";
+        write(entries, key_ok, payload, false);
+
+        // Hit within budget deducts exact payload bytes and never calls cold create.
+        let mut limit = 100usize;
+        let res = cached_only(&mut limit, || true, || {
+            pipeline_in_mode(
+                Some(&store),
+                key_ok,
+                "graphics",
+                |blob| {
+                    assert_eq!(blob.expect("must supply persisted blob"), payload);
+                    Ok(42u32)
+                },
+                |_| panic!("must not serialize cached blob during hydration"),
+                true,
+            )
+        });
+        assert_eq!(res.unwrap(), 42);
+        assert_eq!(limit, 100 - payload.len());
+        assert!(!is_cached_only());
+
+        // Missing entry yields `Err` and sets `passed_over` without calling `create`.
+        let mut limit_miss = 100usize;
+        let res_miss = cached_only(&mut limit_miss, || true, || {
+            let r = pipeline_in_mode::<u32>(
+                Some(&store),
+                key_miss,
+                "graphics",
+                |_| panic!("missing entry must not invoke create"),
+                |_| unreachable!(),
+                false,
+            );
+            assert!(passed_over());
+            r
+        });
+        assert!(res_miss.is_err());
+        assert_eq!(limit_miss, 100);
+
+        // Oversized entry relative to remaining budget is skipped without creating.
+        let mut tiny = payload.len() - 1;
+        let res_tiny = cached_only(&mut tiny, || true, || {
+            pipeline_in_mode::<u32>(
+                Some(&store),
+                key_ok,
+                "graphics",
+                |_| panic!("oversized entry must not invoke create"),
+                |_| unreachable!(),
+                false,
+            )
+        });
+        assert!(res_tiny.is_err());
+        assert_eq!(tiny, payload.len() - 1);
+
+        // Non-idle predicate yields immediately.
+        let mut limit_busy = 100usize;
+        let res_busy = cached_only(&mut limit_busy, || false, || {
+            pipeline_in_mode::<u32>(
+                Some(&store),
+                key_ok,
+                "graphics",
+                |_| panic!("non-idle pass must yield before create"),
+                |_| unreachable!(),
+                false,
+            )
+        });
+        assert!(res_busy.is_err());
+        assert_eq!(limit_busy, 100);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

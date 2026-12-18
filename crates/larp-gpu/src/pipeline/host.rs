@@ -1227,7 +1227,7 @@ fn shadow_pipeline(
         dynamic,
         super::blobs::is_warming(),
         crate::pix::capturing() || super::blobs::renderdoc_loaded(),
-        false,
+        super::blobs::is_cached_only(),
     ) {
         return create().map(|pso| (pso, None));
     }
@@ -1556,7 +1556,7 @@ impl HostPipeline {
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
         let dynamic = g.is_some_and(|g| g.host_raster(true).1.is_some()) && host()?.dynamic_depth_bias;
         let made = Self::build(shaders, g, quad, dynamic, false, LeanStages::None, true);
-        if dynamic && made.is_none() && !super::blobs::passed_over() {
+        if dynamic && made.is_none() && !super::blobs::passed_over() && !super::blobs::is_cached_only() {
             return Self::build(shaders, g, quad, false, false, LeanStages::None, true);
         }
         made
@@ -1573,6 +1573,7 @@ impl HostPipeline {
     ) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         let warming = super::blobs::is_warming();
+        let cached_only = super::blobs::is_cached_only();
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
             [cs] if cs.stage == "compute" => Some(cs),
@@ -1610,15 +1611,28 @@ impl HostPipeline {
             let pixel = find("pixel");
             let (first_unpacked, pixel_unpacked) =
                 if larp_shader::emit::hpairs::level() == larp_shader::emit::hpairs::Level::On {
-                    let first_t = first_shader.translated()?;
+                    let first_t = if cached_only {
+                        first_shader.translated.get()?.as_ref()?
+                    } else {
+                        first_shader.translated()?
+                    };
                     let pixel_t = match pixel {
-                        Some(ps) => Some(ps.translated()?),
+                        Some(ps) => Some(if cached_only {
+                            ps.translated.get()?.as_ref()?
+                        } else {
+                            ps.translated()?
+                        }),
                         None => None,
                     };
                     let first_replaced = !fallback && first_t.replaced;
                     let pixel_replaced = pixel_t.map(|p| !fallback && p.replaced);
+                    let packs = if cached_only {
+                        *first_shader.packs_outputs.get()?
+                    } else {
+                        first_shader.packs_outputs()
+                    };
                     larp_shader::emit::hpairs::unpacked_stages(
-                        first_shader.packs_outputs(),
+                        packs,
                         first_replaced,
                         pixel_replaced,
                         hpairs_primitive(g),
@@ -1636,6 +1650,25 @@ impl HostPipeline {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
         fn translation(s: &Shader, quad: bool, fallback: bool, lean: bool, unpacked: bool) -> Option<&Translated> {
+            if super::blobs::is_cached_only() {
+                let slot = if unpacked {
+                    match (lean, quad) {
+                        (true, true) => &s.quad_lean_unpacked,
+                        (true, false) => &s.lists_unpacked,
+                        (false, true) => &s.quad_unpacked,
+                        (false, false) => &s.unpacked,
+                    }
+                } else if lean {
+                    if quad { &s.quad_lean } else { &s.lists }
+                } else if quad {
+                    &s.quad
+                } else if fallback && s.translated.get().and_then(Option::as_ref).is_some_and(|t| t.replaced) {
+                    &s.unreplaced
+                } else {
+                    &s.translated
+                };
+                return slot.get().and_then(Option::as_ref);
+            }
             if unpacked {
                 if lean {
                     if quad {
@@ -2372,6 +2405,10 @@ impl HostPipeline {
         if let Some(first) = mesh {
             let ms = translation(stages[0].0, stages[0].2, fallback, lean.of(0), stages[0].3)?;
             let linked = if ms.link_mesh && !ms.replaced && !any_unpacked {
+                if cached_only {
+                    // Leave CPU-side mesh signature linking to on-demand loads.
+                    return None;
+                }
                 match mesh_code(first, ms, find("pixel"), quad) {
                     Ok(pair) => Some(pair),
                     Err(error) => {
