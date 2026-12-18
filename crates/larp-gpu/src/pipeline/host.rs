@@ -33,41 +33,147 @@ fn linked_code(
     Ok(code)
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct MeshCode {
     mesh: Vec<u8>,
     pixel: Option<Vec<u8>>,
 }
 
+/// How the consumer pixel stage participates in `mesh_link` (`W12D-2`).
+#[derive(Clone, Copy)]
+enum MeshPixelLink<'a> {
+    /// Depth-only pipeline (or synthetic quad-mask-only pixel stage): keep system values only.
+    NoPixel,
+    /// Translated pixel stage: prune unused generic inputs via `shader_cache::linked_pixel`
+    /// and pass the pruned pixel DXIL into `shader_cache::linked_mesh`.
+    Translate { ps: &'a Shader, translated: &'a Translated, quad: bool },
+    /// Replaced pixel stage (`shader_replace` DXIL): retain the replacement pixel bytecode
+    /// as-is and feed its `ISG1` input signature directly into `shader_cache::linked_mesh`.
+    ReplacedDxil { ps_hash: &'a str, dxil: &'a [u8] },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct MeshLinkKey {
+    mesh_hash: String,
+    pixel_hash: Option<String>,
+    quad: bool,
+    pixel_replaced: bool,
+    pixel_dxil_digest: Option<[u8; 32]>,
+}
+
+static MESH_LINK_CACHE: OnceLock<std::sync::Mutex<crate::host::FastMap<MeshLinkKey, Result<Arc<MeshCode>, String>>>> =
+    OnceLock::new();
+
+/// Whether a mesh pipeline should run `mesh_link` (`W12D-2`): runs on regular,
+/// warm-manifest, and `cached_only` hydration paths alike (skipping only replaced
+/// mesh shaders, unpacked half-pair stages, or unpromoted lean translations whose
+/// host contract cannot match `shader_cache::linked_*`).
+#[inline]
+fn should_link_mesh(
+    ms_link_mesh: bool,
+    ms_replaced: bool,
+    any_unpacked: bool,
+    ms_lean: bool,
+    pixel_lean_unreplaced: bool,
+) -> bool {
+    ms_link_mesh && !ms_replaced && !any_unpacked && !ms_lean && !pixel_lean_unreplaced
+}
+
+fn select_mesh_pixel_link<'a>(
+    pixel: Option<(&'a Shader, &'a Translated, &'a [u8])>,
+    quad: bool,
+) -> MeshPixelLink<'a> {
+    match pixel {
+        None => MeshPixelLink::NoPixel,
+        Some((ps, translated, dxil)) if translated.replaced => {
+            MeshPixelLink::ReplacedDxil { ps_hash: &ps.hash, dxil }
+        }
+        Some((ps, translated, _)) => MeshPixelLink::Translate { ps, translated, quad },
+    }
+}
+
+fn mesh_link_key(mesh_hash: &str, pixel: MeshPixelLink<'_>) -> MeshLinkKey {
+    match pixel {
+        MeshPixelLink::NoPixel => MeshLinkKey {
+            mesh_hash: mesh_hash.to_owned(),
+            pixel_hash: None,
+            quad: false,
+            pixel_replaced: false,
+            pixel_dxil_digest: None,
+        },
+        MeshPixelLink::Translate { ps, quad, .. } => MeshLinkKey {
+            mesh_hash: mesh_hash.to_owned(),
+            pixel_hash: Some(ps.hash.clone()),
+            quad,
+            pixel_replaced: false,
+            pixel_dxil_digest: None,
+        },
+        MeshPixelLink::ReplacedDxil { ps_hash, dxil } => MeshLinkKey {
+            mesh_hash: mesh_hash.to_owned(),
+            pixel_hash: Some(ps_hash.to_owned()),
+            quad: false,
+            pixel_replaced: true,
+            pixel_dxil_digest: Some(*blake3::hash(dxil).as_bytes()),
+        },
+    }
+}
+
+fn mesh_code_with(
+    pixel: MeshPixelLink<'_>,
+    ms_container: &[u8],
+    ms: &Translated,
+    link_pixel: impl FnOnce(&[u8], bool) -> Result<larp_shader::emit::HostShader, String>,
+    link_mesh: impl FnOnce(&[u8], Option<&[u8]>) -> Result<larp_shader::emit::HostShader, String>,
+) -> Result<MeshCode, String> {
+    if ms_container.is_empty() {
+        return Err("missing mesh container".into());
+    }
+    let (linked_pixel, consumer_dxil): (Option<Vec<u8>>, Option<&[u8]>) = match pixel {
+        MeshPixelLink::NoPixel => (None, None),
+        MeshPixelLink::ReplacedDxil { dxil, .. } => {
+            if dxil.is_empty() {
+                return Err("missing replacement pixel DXIL".into());
+            }
+            (None, Some(dxil))
+        }
+        MeshPixelLink::Translate { ps, translated, quad } => {
+            let ps_container = ps.container.get(crate::memman::Kind::Container);
+            if ps_container.is_empty() {
+                return Err("missing pixel container".into());
+            }
+            let code = linked_code(translated, link_pixel(&ps_container, quad)?)?;
+            (Some(code), None)
+        }
+    };
+    let consumer = linked_pixel.as_deref().or(consumer_dxil);
+    let linked = link_mesh(ms_container, consumer)?;
+    Ok(MeshCode {
+        mesh: linked_code(ms, linked)?,
+        pixel: linked_pixel,
+    })
+}
+
 fn mesh_code(
     first: &Shader,
     ms: &Translated,
-    pixel: Option<&Arc<Shader>>,
-    quad: bool,
-) -> Result<MeshCode, String> {
-    let pixel = if let Some(ps) = pixel {
-        let t = if quad {
-            ps.quad_translated()
-        } else {
-            ps.translated()
-        }
-        .ok_or("missing pixel translation")?;
-        if t.replaced {
-            return Err("pixel replacement has an independent interface".into());
-        }
-        let ps_container = ps.container.get(crate::memman::Kind::Container);
-        Some(linked_code(
-            t,
-            crate::shader_cache::linked_pixel(&ps_container, quad)?,
-        )?)
-    } else {
-        None
-    };
+    pixel: MeshPixelLink<'_>,
+) -> Result<Arc<MeshCode>, String> {
+    let key = mesh_link_key(&first.hash, pixel);
+    let cache = MESH_LINK_CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+        return hit;
+    }
     let ms_container = first.container.get(crate::memman::Kind::Container);
-    let linked = crate::shader_cache::linked_mesh(&ms_container, pixel.as_deref())?;
-    Ok(MeshCode {
-        mesh: linked_code(ms, linked)?,
+    let result = mesh_code_with(
         pixel,
-    })
+        &ms_container,
+        ms,
+        crate::shader_cache::linked_pixel,
+        crate::shader_cache::linked_mesh,
+    )
+    .map(Arc::new);
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, result.clone());
+    result
 }
 
 /// Interns an input-layout semantic name (`POSITION`, `TEXCOORD`, etc.) into a
@@ -2401,12 +2507,31 @@ impl HostPipeline {
         };
         if let Some(first) = mesh {
             let ms = translation(stages[0].0, stages[0].2, fallback, lean.of(0), stages[0].3)?;
-            let linked = if ms.link_mesh && !ms.replaced && !any_unpacked {
-                if cached_only {
-                    // Leave CPU-side mesh signature linking to on-demand loads.
-                    return None;
+            let pixel_stage = if find("pixel").is_some() { stages.get(1).copied() } else { None };
+            let pixel_t = match pixel_stage {
+                Some((ps, _, ps_quad, ps_unpacked)) => {
+                    Some((ps, translation(ps, ps_quad, fallback, lean.of(1), ps_unpacked)?))
                 }
-                match mesh_code(first, ms, find("pixel"), quad) {
+                None => None,
+            };
+            let pixel_lean_unreplaced = pixel_t.is_some_and(|(_, t)| !t.replaced && lean.of(1));
+            let linked = if should_link_mesh(
+                ms.link_mesh,
+                ms.replaced,
+                any_unpacked,
+                lean.of(0),
+                pixel_lean_unreplaced,
+            ) {
+                let pixel_bytes = stage_codes
+                    .get(1)
+                    .and_then(Option::as_ref)
+                    .map(|(_, c)| &**c)
+                    .unwrap_or(&[]);
+                let pixel_link = select_mesh_pixel_link(
+                    pixel_t.map(|(ps, t)| (ps.as_ref(), t, pixel_bytes)),
+                    quad,
+                );
+                match mesh_code(first, ms, pixel_link) {
                     Ok(pair) => Some(pair),
                     Err(error) => {
                         tracing::warn!(%error, ?shaders, "mesh link failed, retaining original stages");
@@ -2465,8 +2590,8 @@ impl HostPipeline {
                     )
                 })
             };
-            let made = match create(linked.as_ref()) {
-                Err(e) if linked.is_some() && !super::blobs::passed_over() => {
+            let made = match create(linked.as_deref()) {
+                Err(e) if linked.is_some() && !super::blobs::passed_over() && !cached_only => {
                     tracing::warn!(error = %e, ?shaders, "linked mesh pipeline refused, retrying original stages");
                     host.log_messages();
                     create(None)
@@ -4219,5 +4344,116 @@ mod graphics_state_tests {
         assert!(!Vertex.can_fallback(true, 1, false, true));
         assert!(!Pixel.can_fallback(false, 1, false, true));
         assert!(!All.can_fallback(false, 0, false, true));
+    }
+
+    #[test]
+    fn mesh_link_gating_and_replaced_pixel_signature_wiring() {
+        use larp_shader::HwStage;
+        use larp_shader::emit::HostShader;
+
+        assert!(should_link_mesh(true, false, false, false, false));
+        assert!(!should_link_mesh(false, false, false, false, false));
+        assert!(!should_link_mesh(true, true, false, false, false));
+        assert!(!should_link_mesh(true, false, true, false, false));
+        assert!(!should_link_mesh(true, false, false, true, false));
+        assert!(!should_link_mesh(true, false, false, false, true));
+
+        let make_host = |stage: HwStage, dxil: Vec<u8>| HostShader {
+            stage,
+            dxil,
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            global_samplers_mask: 0,
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            user_data_reg: 0,
+            packed_t252: false,
+            direct_constants: Vec::new(),
+        };
+        let make_translated = |stage: HwStage, replaced: bool| Translated {
+            host: make_host(stage, Vec::new()),
+            dxil: crate::memman::Spillable::empty(),
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            replaced,
+            link_mesh: stage == HwStage::Ms,
+            reload: None,
+            store_provenance: None,
+            plan: OnceLock::new(),
+        };
+
+        let ms_t = make_translated(HwStage::Ms, false);
+        let ms_container = b"dummy-ms-container";
+        let repl_dxil = b"DXBC-replacement-ps-dxil";
+
+        // 1. Depth-only (`NoPixel`): does not invoke `link_pixel`, feeds `None` to `link_mesh`.
+        let depth_only = mesh_code_with(
+            MeshPixelLink::NoPixel,
+            ms_container,
+            &ms_t,
+            |_, _| panic!("depth-only mesh link must not translate a pixel stage"),
+            |src, consumer| {
+                assert_eq!(src, ms_container);
+                assert_eq!(consumer, None);
+                Ok(make_host(HwStage::Ms, b"linked-ms-depth".to_vec()))
+            },
+        )
+        .expect("depth-only mesh link succeeds");
+        assert_eq!(depth_only, MeshCode { mesh: b"linked-ms-depth".to_vec(), pixel: None });
+
+        // 2. Replaced pixel DXIL (`ReplacedDxil`): retains replacement pixel bytecode (`pixel: None`)
+        //    and passes its DXIL directly into `link_mesh` so `mesh_link::mesh` reads its `ISG1`.
+        let mut seen_consumer = Vec::new();
+        let replaced = mesh_code_with(
+            MeshPixelLink::ReplacedDxil { ps_hash: "0123456789abcdef", dxil: repl_dxil },
+            ms_container,
+            &ms_t,
+            |_, _| panic!("replaced pixel shader must not call linked_pixel"),
+            |src, consumer| {
+                assert_eq!(src, ms_container);
+                seen_consumer = consumer.expect("replacement DXIL forwarded").to_vec();
+                Ok(make_host(HwStage::Ms, b"linked-ms-repl".to_vec()))
+            },
+        )
+        .expect("replaced pixel mesh link succeeds");
+        assert_eq!(seen_consumer, repl_dxil);
+        assert_eq!(replaced, MeshCode { mesh: b"linked-ms-repl".to_vec(), pixel: None });
+
+        // 3. Key separation: depth-only vs replaced pixel DXIL vs alternate replacement DXIL bytes.
+        let k_none = mesh_link_key("aaaa000011112222", MeshPixelLink::NoPixel);
+        let k_r1 = mesh_link_key(
+            "aaaa000011112222",
+            MeshPixelLink::ReplacedDxil { ps_hash: "0123456789abcdef", dxil: repl_dxil },
+        );
+        let k_r2 = mesh_link_key(
+            "aaaa000011112222",
+            MeshPixelLink::ReplacedDxil { ps_hash: "0123456789abcdef", dxil: b"DXBC-replacement-ps-quad" },
+        );
+        assert_ne!(k_none, k_r1);
+        assert_ne!(k_r1, k_r2);
+
+        // 4. Contract drift rejection: changing root signature fields fails cleanly.
+        let mut bad_host = make_host(HwStage::Ms, b"linked-ms-bad".to_vec());
+        bad_host.root_cbvs.push(0);
+        let err = mesh_code_with(
+            MeshPixelLink::NoPixel,
+            ms_container,
+            &ms_t,
+            |_, _| unreachable!(),
+            |_, _| Ok(bad_host),
+        )
+        .unwrap_err();
+        assert!(err.contains("host contract"), "unexpected error: {err}");
     }
 }
