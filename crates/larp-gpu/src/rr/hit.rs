@@ -679,7 +679,7 @@ mod tests {
         assert_eq!(read_cbv_refl_size(addr as u64, 8), Some([1112.0, 624.0]));
         assert!(crate::regions::take(addr, 8));
         assert_eq!(read_cbv_refl_size(addr as u64, 8), None);
-        assert!(crate::regions::untake(addr));
+        assert!(crate::regions::untake(addr).is_some());
         assert_eq!(read_cbv_refl_size(addr as u64, 8), Some([1112.0, 624.0]));
     }
 }
