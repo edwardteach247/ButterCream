@@ -1270,10 +1270,24 @@ fn buffer_seq_isolated(raw: Option<&str>) -> bool {
 /// ([`BUFFER_SEQ`]), which placed-texture changes do not move; with
 /// `LARP_BUFFER_SEQ_ISOLATE=0`, returns [`seq`] as before.
 #[cfg_attr(not(test), allow(dead_code))]
-#[inline]
+#[inline(always)]
 pub(crate) fn buffer_seq() -> u64 {
-    static ISOLATE: OnceLock<bool> = OnceLock::new();
-    if *ISOLATE.get_or_init(|| buffer_seq_isolated(std::env::var("LARP_BUFFER_SEQ_ISOLATE").ok().as_deref())) {
+    use std::sync::atomic::AtomicU8;
+    static ISOLATE: AtomicU8 = AtomicU8::new(0);
+    let state = ISOLATE.load(Relaxed);
+    let isolated = if state != 0 {
+        state == 2
+    } else {
+        #[cold]
+        #[inline(never)]
+        fn init() -> bool {
+            let on = buffer_seq_isolated(std::env::var("LARP_BUFFER_SEQ_ISOLATE").ok().as_deref());
+            ISOLATE.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+        init()
+    };
+    if isolated {
         BUFFER_SEQ.load(SeqCst)
     } else {
         seq()
@@ -1385,6 +1399,11 @@ enum KeptFast {
         resource: usize,
         #[cfg_attr(feature = "diagnostics", allow(dead_code))]
         placed: bool,
+        /// Precomputed `(copy.flags() & RT_DS_UAV) == 0 && copy.rest().is_none()`
+        /// (both immutable on `HostTexture`), avoiding cold `HostTexture` field loads
+        /// in `draw::readable_staged`. Fits in trailing padding (`size_of == 32`).
+        #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+        no_write_or_rest: bool,
     },
 }
 
@@ -2714,29 +2733,41 @@ impl SharedSet {
 }
 
 /// Loop-invariant context captured once per `State::stand` / `read_entry` batch
-/// so per-entry `quick_lookup_ctx` / `finish_take_ctx` / `read_staged_ctx` avoid
+/// so per-entry `quick_lookup_ctx` / `finish_take_ctx_ref` / `read_staged_ctx` avoid
 /// reloading global atomics (`placed_active`, `stage_tls_cache_enabled`,
 /// `moved_domains`, `frame::current`, and `REGION` `OnceLock` base/slots) on
 /// every descriptor entry.
+///
+/// Cache-line-aligned (`64 B`) with a `NonZeroU64` niche in `frame_now` so
+/// `Option<StageLookupCtx>` is also an exact 64-byte single cache line with
+/// zero cross-line splits.
 #[derive(Clone, Copy)]
+#[repr(C, align(64))]
 pub(crate) struct StageLookupCtx {
     pub(crate) moved: [u64; 3],
-    frame_now: u64,
-    heap_base: u32,
-    heap_slots: u32,
-    pub(crate) placed_active: bool,
+    frame_now: std::num::NonZeroU64,
     /// Pre-resolved, epoch-synced pointer to this thread's heap-allocated
     /// [`StageTlsCache`] (null when TLS cache is disabled). Valid for the
     /// thread's lifetime (`StageTlsBox` never moves or reallocates it), and
     /// `!Send`/`!Sync` prevents crossing threads.
     tls: *mut StageTlsCache,
+    heap_base: u32,
+    heap_slots: u32,
+    pub(crate) placed_active: bool,
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<StageLookupCtx>() == 64);
+    assert!(std::mem::align_of::<StageLookupCtx>() == 64);
+    assert!(std::mem::size_of::<Option<StageLookupCtx>>() == 64);
+    assert!(std::mem::align_of::<Option<StageLookupCtx>>() == 64);
+};
 
 impl StageLookupCtx {
     #[inline(never)]
     pub(crate) fn capture(moved_val: [u64; 3]) -> Self {
         let frame = crate::frame::current();
-        let frame_now = frame + 1;
+        let frame_now = std::num::NonZeroU64::new(frame.wrapping_add(1)).unwrap_or(std::num::NonZeroU64::MIN);
         let (tls, heap_base, heap_slots) = if stage_tls_cache_enabled() {
             let bucket = frame & STAGE_TLS_FRAME_MASK;
             let ptr = STAGE_TLS.with(StageTlsBox::get_mut_ptr);
@@ -2760,10 +2791,10 @@ impl StageLookupCtx {
         Self {
             moved: moved_val,
             frame_now,
+            tls,
             heap_base,
             heap_slots,
             placed_active: super::bound::placed_active(),
-            tls,
         }
     }
 
@@ -2776,7 +2807,7 @@ impl StageLookupCtx {
         if self.moved != moved_val {
             self.moved = moved_val;
             if !self.tls.is_null() {
-                let bucket = (self.frame_now - 1) & STAGE_TLS_FRAME_MASK;
+                let bucket = (self.frame_now.get() - 1) & STAGE_TLS_FRAME_MASK;
                 // SAFETY: `self.tls` belongs to the calling thread (`StageLookupCtx` is `!Send`).
                 unsafe { (&mut *self.tls).sync_epoch(moved_val, bucket) };
             }
@@ -2849,8 +2880,8 @@ impl StageLookupCtx {
     /// `draw::State::list_entry`, avoiding double TLS writes + double `MOVED_*`
     /// Acquire loads when first-sight reads fall straight into `finish_take_ctx`.
     #[inline(always)]
-    pub(crate) fn cache_quick_hint(&self, hint: QuickHint) {
-        match hint {
+    pub(crate) fn cache_quick_hint(&self, hint: &QuickHint) {
+        match *hint {
             QuickHint::TableEntry { key, words, .. } | QuickHint::PlacedEntry { key, words, .. } => {
                 let index = key as u32;
                 let flags = (key >> 32) as u32 & KEY_FLAGS_MASK;
@@ -3308,7 +3339,7 @@ pub(crate) fn is_carried_bytes(carried: &[u32; 5]) -> bool {
 /// Fast check directly on raw 32-byte record words (`[u64; 4]`) before calling
 /// `parse_raw_record` (`raw[3] as u32 == carried[3]`, `raw[3] >> 32 == carried[4]`).
 #[inline(always)]
-pub(crate) fn is_carried_bytes_raw(raw: [u64; 4]) -> bool {
+pub(crate) fn is_carried_bytes_raw(raw: &[u64; 4]) -> bool {
     raw[3] as u32 == BYTES && (raw[3] >> 32) != 0
 }
 
@@ -3451,6 +3482,7 @@ pub(crate) enum StagedFast<'a> {
         resource: usize,
         copy: &'a Arc<crate::resource::HostTexture>,
         placed: bool,
+        no_write_or_rest: bool,
     },
     Texture {
         view: &'a View,
@@ -3529,11 +3561,12 @@ impl Taken {
                     KeptFast::Buffer { shadow, address, len } => {
                         return StagedFast::Buffer { shadow, address: *address, len: *len };
                     }
-                    KeptFast::ShaderTexture { copy, resource, placed } if is_srv => {
+                    KeptFast::ShaderTexture { copy, resource, placed, no_write_or_rest } if is_srv => {
                         return StagedFast::ShaderTexture {
                             resource: *resource,
                             copy,
                             placed: *placed,
+                            no_write_or_rest: *no_write_or_rest,
                         };
                     }
                     _ => {}
@@ -3556,6 +3589,25 @@ impl Taken {
                     StagedFast::Other { view: &f.view }
                 }
             }
+        }
+    }
+
+    /// Prefetches the underlying `Shadow` or `HostTexture` CL0 pointer carried by
+    /// `KeptFast` so `draw::readable_staged` overlaps its L3/DRAM fetch with
+    /// `Seen` checks and call setup.
+    #[cfg(not(feature = "diagnostics"))]
+    #[inline(always)]
+    pub(crate) fn prefetch_target(&self) {
+        #[cfg(target_arch = "x86_64")]
+        if let Shows::Kept(k) = self.shows {
+            let k = live_ref(k);
+            let ptr: *const u8 = match &k.fast {
+                KeptFast::Buffer { shadow, .. } => Arc::as_ptr(shadow).cast(),
+                KeptFast::ShaderTexture { copy, .. } => Arc::as_ptr(copy).cast(),
+                KeptFast::None => return,
+            };
+            // SAFETY: `prefetcht0` is an architectural hint that never faults.
+            unsafe { core::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), core::arch::x86_64::_MM_HINT_T0) };
         }
     }
 
@@ -3752,7 +3804,7 @@ pub(crate) fn read_staged_ctx<R>(
     r: &Record,
     word: u32,
     live: &Live,
-    ctx: StageLookupCtx,
+    ctx: &StageLookupCtx,
     is_ready: impl FnOnce(bool) -> Option<R>,
 ) -> ReadStaged<R> {
     debug_assert!(live.serial() != 0, "a staged view read for a list not live");
@@ -3872,7 +3924,7 @@ pub(crate) fn read_staged_ctx<R>(
 fn read_staged_placed_entry_ctx<R>(
     r: &Record,
     word: u32,
-    ctx: StageLookupCtx,
+    ctx: &StageLookupCtx,
     is_ready: impl FnOnce(bool) -> Option<R>,
 ) -> ReadStaged<R> {
     if r.carried[3] != ENTRY {
@@ -3916,7 +3968,7 @@ fn read_staged_placed_entry_ctx<R>(
         return ReadStaged::Ready(ready, texture);
     }
     if let Some(kept) = kept_answering(e, key, generation, Some(words)) {
-        touch(&e.used, ctx.frame_now);
+        touch(&e.used, ctx.frame_now.get());
         ctx.tls_put_kept(words, word, flags, kept);
         return ReadStaged::Found(Taken {
             shows: Shows::Kept(kept),
@@ -3937,11 +3989,12 @@ fn read_staged_placed_entry_ctx<R>(
     ReadStaged::Miss
 }
 
-/// Carry-over handle from [`quick_lookup_ctx`] to [`finish_take_ctx`] so
+/// Carry-over handle from [`quick_lookup_ctx`] to [`finish_take_ctx_ref`] so
 /// first-sight reads resolve `kept_answering` directly from the already-fetched
 /// `&'static Entry` + `key` without re-decoding `carried_entry`, re-walking
 /// `TABLE`/`PLACED_TABLE`, or jumping into `#[cold] finish_take_ctx_slow`.
 #[derive(Clone, Copy)]
+#[repr(align(32))]
 pub(crate) enum QuickHint {
     None,
     Kept(*const Kept),
@@ -3958,14 +4011,19 @@ pub(crate) enum QuickHint {
     },
 }
 
+const _: () = {
+    assert!(std::mem::size_of::<QuickHint>() == 32);
+    assert!(std::mem::align_of::<QuickHint>() == 32);
+};
+
 /// Result of inline [`quick_lookup_ctx`] for `draw::State::list_entry` (replaces
 /// the `on_quick` closure, eliminating out-of-line closure instantiations).
 pub(crate) enum QuickLookup {
     /// Staged slot + flags resolved inline; [`QuickHint`] carries either the
     /// TLS-cached `Kept` pointer or the already-resolved `TABLE`/`PLACED_TABLE`
-    /// entry so `finish_take_ctx` skips a second lookup.
+    /// entry so `finish_take_ctx_ref` skips a second lookup.
     Hit(Quick, QuickHint),
-    /// Entry not in quick tables or TLS; caller falls back to [`finish_take_ctx`].
+    /// Entry not in quick tables or TLS; caller falls back to [`finish_take_ctx_ref`].
     Miss,
 }
 
@@ -3973,7 +4031,7 @@ pub(crate) enum QuickLookup {
 /// `KEPT_SLOT` / `STAGE_TLS` / `TABLE` / `PLACED_TABLE` / `carried` with zero
 /// closure calls so `list_entry` can check fast-skip flags and `Seen` inline.
 #[inline]
-pub(crate) fn quick_lookup_ctx(r: &Record, ctx: StageLookupCtx) -> QuickLookup {
+pub(crate) fn quick_lookup_ctx(r: &Record, ctx: &StageLookupCtx) -> QuickLookup {
     match r.generation >> KIND_SHIFT {
         0 => {
             if ctx.placed_active {
@@ -4026,7 +4084,7 @@ pub(crate) fn quick_lookup_ctx(r: &Record, ctx: StageLookupCtx) -> QuickLookup {
 }
 
 #[inline(always)]
-fn quick_lookup_placed_entry_ctx(r: &Record, ctx: StageLookupCtx) -> QuickLookup {
+fn quick_lookup_placed_entry_ctx(r: &Record, ctx: &StageLookupCtx) -> QuickLookup {
     if r.carried[3] != ENTRY {
         return QuickLookup::Miss;
     }
@@ -4062,17 +4120,17 @@ fn quick_lookup_placed_entry_ctx(r: &Record, ctx: StageLookupCtx) -> QuickLookup
 /// `draw::State::list_entry` needs `readable()` on a first-sight / owed hit.
 #[inline]
 #[allow(dead_code)]
-pub(crate) fn finish_take_ctx(r: &Record, live: &Live, ctx: StageLookupCtx, hint: QuickHint) -> Got {
-    finish_take_ctx_ref(r, live, &ctx, hint)
+pub(crate) fn finish_take_ctx(r: &Record, live: &Live, ctx: &StageLookupCtx, hint: &QuickHint) -> Got {
+    finish_take_ctx_ref(r, live, ctx, hint)
 }
 
 /// By-reference entry point of [`finish_take_ctx`] so callers holding `&StageLookupCtx`
-/// avoid copying 56 bytes (and triggering AVX2 `vzeroupper`) on the fast path, and
+/// and `&QuickHint` avoid copying 64B/32B structs on the fast path, and
 /// merges `TableEntry` / `PlacedEntry` into one shared path without a 4-way jump table.
 #[inline(always)]
-pub(crate) fn finish_take_ctx_ref(r: &Record, live: &Live, ctx: &StageLookupCtx, hint: QuickHint) -> Got {
+pub(crate) fn finish_take_ctx_ref(r: &Record, live: &Live, ctx: &StageLookupCtx, hint: &QuickHint) -> Got {
     debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
-    if let QuickHint::Kept(kept) = hint {
+    if let QuickHint::Kept(kept) = *hint {
         let domain = if r.generation >> KIND_SHIFT == 0 { DOMAIN_TABLE } else { DOMAIN_PLACED };
         return Got::Staged(Taken {
             shows: Shows::Kept(kept),
@@ -4081,7 +4139,7 @@ pub(crate) fn finish_take_ctx_ref(r: &Record, live: &Live, ctx: &StageLookupCtx,
             domain,
         });
     }
-    let entry_hint = match hint {
+    let entry_hint = match *hint {
         QuickHint::TableEntry { entry, key, words } => Some((entry, key, r.generation, words, false)),
         QuickHint::PlacedEntry { entry, key, generation, words } => Some((entry, key, generation, words, true)),
         QuickHint::None | QuickHint::Kept(_) => None,
@@ -4101,7 +4159,7 @@ pub(crate) fn finish_take_ctx_ref(r: &Record, live: &Live, ctx: &StageLookupCtx,
                 };
             if matches {
                 let flags = (key >> 32) as u32 & KEY_FLAGS_MASK;
-                touch(&entry.used, ctx.frame_now);
+                touch(&entry.used, ctx.frame_now.get());
                 let domain_clean = if is_placed {
                     MOVED_PLACED.load(Acquire) == ctx.moved[1]
                 } else {
@@ -4141,7 +4199,7 @@ fn finish_take_ctx_slow(r: &Record, live: &Live, ctx: &StageLookupCtx) -> Got {
                     {
                         let index = key as u32;
                         let flags = (key >> 32) as u32 & KEY_FLAGS_MASK;
-                        touch(&e.used, ctx.frame_now);
+                        touch(&e.used, ctx.frame_now.get());
                         ctx.tls_put_kept(words, index, flags, kept);
                         return Got::Staged(Taken {
                             shows: Shows::Kept(kept),
@@ -4156,26 +4214,26 @@ fn finish_take_ctx_slow(r: &Record, live: &Live, ctx: &StageLookupCtx) -> Got {
         }
         PLACED => {
             let got = if r.carried[3] == ENTRY {
-                finish_take_placed_entry_ctx(r, *ctx)
+                finish_take_placed_entry_ctx(r, ctx)
             } else if let Some(c) = carried(r) {
                 if let Some(taken) = take_carried(&c) {
                     return Got::Staged(taken);
                 }
-                take_placed_ctx(r.i, r.generation, true, Some(*ctx))
+                take_placed_ctx(r.i, r.generation, true, Some(ctx))
             } else {
-                take_placed_ctx(r.i, r.generation, true, Some(*ctx))
+                take_placed_ctx(r.i, r.generation, true, Some(ctx))
             };
             if matches!(got, Got::Gone) && super::is_ring_named(r.i, r.generation) {
                 super::setnames::note_expired();
             }
             got
         }
-        MIP => finish_take_placed_entry_ctx(r, *ctx),
+        MIP => finish_take_placed_entry_ctx(r, ctx),
         _ => Got::Gone,
     }
 }
 
-fn finish_take_placed_entry_ctx(r: &Record, ctx: StageLookupCtx) -> Got {
+fn finish_take_placed_entry_ctx(r: &Record, ctx: &StageLookupCtx) -> Got {
     if r.carried[3] != ENTRY {
         return take_placed_ctx(r.i, r.generation, true, Some(ctx));
     }
@@ -4194,7 +4252,7 @@ fn finish_take_placed_entry_ctx(r: &Record, ctx: StageLookupCtx) -> Got {
     {
         let index = key as u32;
         let flags = (key >> 32) as u32 & KEY_FLAGS_MASK;
-        touch(&e.used, ctx.frame_now);
+        touch(&e.used, ctx.frame_now.get());
         ctx.tls_put_kept(words, index, flags, kept);
         return Got::Staged(Taken {
             shows: Shows::Kept(kept),
@@ -4553,7 +4611,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     take_placed_ctx(i, generation, make, None)
 }
 
-fn take_placed_ctx(i: u32, generation: u32, make: bool, ctx: Option<StageLookupCtx>) -> Got {
+fn take_placed_ctx(i: u32, generation: u32, make: bool, ctx: Option<&StageLookupCtx>) -> Got {
     let key = u64::from(generation) << 32 | u64::from(i);
     if let Some(c) = ctx
         && let Some(kept) = c.tls_get_shared(key)
@@ -4813,10 +4871,13 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         && let Some(copy) = tex.side.copy.as_ref()
         && let View::Shader(resource, _) = tex.placed.as_ref().unwrap_or(&view)
     {
+        const RT_DS_UAV: u32 = 0x1 | 0x2 | 0x8;
+        let no_write_or_rest = (copy.flags() & RT_DS_UAV) == 0 && copy.rest().is_none();
         KeptFast::ShaderTexture {
             copy: Arc::clone(copy),
             resource: *resource,
             placed: tex.placed.is_some(),
+            no_write_or_rest,
         }
     } else {
         KeptFast::None
@@ -6319,10 +6380,14 @@ mod ranged_tests {
         touch(&used, 9);
         assert_eq!(used.load(Relaxed), 9);
 
-        // `StageLookupCtx::frame_now` matches `now()` (`frame + 1`, never 0).
+        // `StageLookupCtx::frame_now` matches `now()` (`frame + 1`, never 0)
+        // and `Option<StageLookupCtx>` fits in a single 64-byte cache line.
+        assert_eq!(size_of::<StageLookupCtx>(), 64);
+        assert_eq!(align_of::<StageLookupCtx>(), 64);
+        assert_eq!(size_of::<Option<StageLookupCtx>>(), 64);
         let ctx = StageLookupCtx::capture([0; 3]);
-        assert!(ctx.frame_now >= 1);
-        assert_eq!(ctx.frame_now, now());
+        assert!(ctx.frame_now.get() >= 1);
+        assert_eq!(ctx.frame_now.get(), now());
     }
 
     #[test]
