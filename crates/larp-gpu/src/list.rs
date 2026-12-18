@@ -3242,7 +3242,6 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 }
 
 pub(crate) fn barrier_on(list: &crate::host::HostList, barriers: &[Barrier]) {
-    crate::barriers::loom_work(list);
     list.note_barrier_after_write();
     thread_local! {
         static TRANSITIONS: std::cell::RefCell<Vec<crate::barriers::Transition>> =
@@ -3357,6 +3356,7 @@ pub(crate) fn barrier_on(list: &crate::host::HostList, barriers: &[Barrier]) {
         }
     });
     if !host.is_empty() {
+        crate::barriers::loom_work(list);
         #[cfg(feature = "diagnostics")]
         crate::barriers::other_barrier(list);
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
@@ -3382,6 +3382,9 @@ pub(crate) fn barrier_on(list: &crate::host::HostList, barriers: &[Barrier]) {
 #[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) fn uses(list: &crate::host::HostList, resource: This, state: u32) {
     if let Some((copy, _)) = crate::resource::host_side(resource) {
+        if copy.rest().is_some() {
+            crate::barriers::loom_work(list);
+        }
         list.uses(resource, &copy, state);
     }
 }
@@ -3534,7 +3537,6 @@ pub(crate) fn copy_buffer_region_on(
     src_offset: u64,
     len: u64,
 ) {
-    crate::barriers::loom_work(list);
     if let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
     {
@@ -3578,7 +3580,6 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
 }
 
 pub(crate) fn copy_resource_on(list: &crate::host::HostList, dst: This, src: This) {
-    crate::barriers::loom_work(list);
     if let (Some(to), Some(from)) = (
         crate::resource::host_resource(dst),
         crate::resource::host_resource(src),
@@ -3604,11 +3605,19 @@ pub(crate) fn copy_resource_on(list: &crate::host::HostList, dst: This, src: Thi
         list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
         list.leave_mesh_pipeline();
         list.mark_gpu_work();
-        crate::barriers::record_textures7(&list.list7, &to_copy);
+        if !crate::barriers::loom_flush_with_textures(list, &to_copy) {
+            crate::barriers::loom_work(list);
+            crate::barriers::record_textures7(&list.list7, &to_copy);
+        }
         // SAFETY: an open list and live textures.
         unsafe { list.list.CopyResource(to, from) };
         crate::fsr_reactive::after_title_copy(list, src, from, to);
-        crate::barriers::record_textures7(&list.list7, &back_from_copy);
+        if !back_from_copy.is_empty() {
+            list.keep(from);
+            if !crate::barriers::loom_push_textures(list, &back_from_copy) {
+                crate::barriers::record_textures7(&list.list7, &back_from_copy);
+            }
+        }
     } else if let (Some((to, a)), Some((from, b))) = (
         crate::resource::buffer_bytes(dst),
         crate::resource::buffer_bytes(src),
@@ -3722,7 +3731,6 @@ pub(crate) fn copy_texture_region_on(
     source_box: Option<[u32; 6]>,
 ) {
     list.leave_mesh_pipeline();
-    crate::barriers::loom_work(list);
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
@@ -3859,7 +3867,10 @@ pub(crate) fn copy_texture_region_on(
         assert!(align_of::<[u32; 6]>() == align_of::<D3D12_BOX>());
     };
     list.mark_gpu_work();
-    crate::barriers::record_textures7(&list.list7, &copy_bracket.0);
+    if !crate::barriers::loom_flush_with_textures(list, &copy_bracket.0) {
+        crate::barriers::loom_work(list);
+        crate::barriers::record_textures7(&list.list7, &copy_bracket.0);
+    }
     // SAFETY: an open list; both locations in the host's layout, naming
     // live resources; the box is the title's (same layout).
     unsafe {
@@ -3872,7 +3883,16 @@ pub(crate) fn copy_texture_region_on(
             host_box,
         )
     };
-    crate::barriers::record_textures7(&list.list7, &copy_bracket.1);
+    if !copy_bracket.1.is_empty() {
+        if let Some(src_tex) = crate::resource::host_resource(src.resource) {
+            list.keep(src_tex);
+            if !crate::barriers::loom_push_textures(list, &copy_bracket.1) {
+                crate::barriers::record_textures7(&list.list7, &copy_bracket.1);
+            }
+        } else {
+            crate::barriers::record_textures7(&list.list7, &copy_bracket.1);
+        }
+    }
 }
 
 /// The buffer and offset a buffer-to-texture copy reads `bytes` of title
@@ -4011,11 +4031,10 @@ fn read_back(
         to.resource = buffer.as_raw().cast_const().cast();
         to.footprint = placed;
         // Source texture is already in `COPY_SOURCE` via the title's barrier (or bracketed
-        // above for DCC-compressed `SHADER_RESOURCE`); scope the host shadow buffer barrier
-        // directly to `buffer` instead of `SYNC_ALL`.
-        crate::barriers::buffer_copy_before(list, None, Some(&buffer));
+        // above for DCC-compressed `SHADER_RESOURCE`); fuse the scoped host shadow buffer
+        // barrier, any texture bracket, and pending Loom barriers into one `Barrier()` call.
+        crate::barriers::buffer_and_texture_copy_before(list, None, Some(&buffer), &to_copy);
         list.mark_gpu_work();
-        crate::barriers::record_textures7(&list.list7, &to_copy);
         // SAFETY: an open list; both locations in the host's layout, naming
         // a live texture and the live host copy, which the list keeps; the
         // footprint lies in the copy (checked above); the box is the
@@ -4024,7 +4043,12 @@ fn read_back(
             list.list
                 .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
         };
-        crate::barriers::record_textures7(&list.list7, &back_from_copy);
+        if !back_from_copy.is_empty() {
+            list.keep(texture);
+            if !crate::barriers::loom_push_textures(list, &back_from_copy) {
+                crate::barriers::record_textures7(&list.list7, &back_from_copy);
+            }
+        }
         crate::barriers::buffer_copy_after(list, None, Some(&buffer));
         return Ok(());
     }
@@ -4054,12 +4078,20 @@ fn read_back(
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
     list.mark_gpu_work();
-    crate::barriers::record_textures7(&list.list7, &to_copy);
+    if !crate::barriers::loom_flush_with_textures(list, &to_copy) {
+        crate::barriers::loom_work(list);
+        crate::barriers::record_textures7(&list.list7, &to_copy);
+    }
     unsafe {
         list.list
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
-    crate::barriers::record_textures7(&list.list7, &back_from_copy);
+    if !back_from_copy.is_empty() {
+        list.keep(texture);
+        if !crate::barriers::loom_push_textures(list, &back_from_copy) {
+            crate::barriers::record_textures7(&list.list7, &back_from_copy);
+        }
+    }
     list.defer_read_back(buffer, data, layout);
     Ok(())
 }
@@ -4108,8 +4140,19 @@ pub(crate) fn copy_into_block(
     let texture = &copy.texture;
     let title = copy.rest().is_none();
     let bracket = if title {
-        match copy_bracket(list.layout_of_now(&copy, subresource)) {
+        let Some((layout, from_in_list)) = list.layout_of_now_sourced(&copy, subresource) else {
+            return false;
+        };
+        match copy_bracket(Some(layout)) {
             CopyBracket::Invalid => return false,
+            CopyBracket::Unbracketed if from_in_list && crate::barriers::scoped_copy_barriers() => {
+                crate::barriers::texture_copy_same_layout(
+                    texture,
+                    [subresource, 0, 0, 0, 0, 0],
+                    layout,
+                    crate::rt::active(),
+                )
+            }
             CopyBracket::Unbracketed => None,
             CopyBracket::Around(l) => Some(crate::barriers::around(
                 texture,
@@ -4121,7 +4164,6 @@ pub(crate) fn copy_into_block(
     } else {
         None
     };
-    crate::barriers::loom_work(list);
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
         crate::texture::used(resource);
@@ -4131,9 +4173,15 @@ pub(crate) fn copy_into_block(
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
     list.mark_gpu_work();
     match &bracket {
-        Some([there, _]) => crate::barriers::record_textures(&list.list, std::slice::from_ref(there)),
+        Some([there, _]) => {
+            let slice = std::slice::from_ref(there);
+            if !crate::barriers::loom_flush_with_textures(list, slice) {
+                crate::barriers::loom_work(list);
+                crate::barriers::record_textures7(&list.list7, slice);
+            }
+        }
         None if title => crate::barriers::wait(list, crate::barriers::Wait::TextureCopyBefore),
-        None => {}
+        None => crate::barriers::loom_work(list),
     }
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
@@ -4151,7 +4199,13 @@ pub(crate) fn copy_into_block(
         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
     }
     match &bracket {
-        Some([_, back]) => crate::barriers::record_textures(&list.list, std::slice::from_ref(back)),
+        Some([_, back]) => {
+            list.keep(texture);
+            let slice = std::slice::from_ref(back);
+            if !crate::barriers::loom_push_textures(list, slice) {
+                crate::barriers::record_textures7(&list.list7, slice);
+            }
+        }
         None if title => crate::barriers::wait(list, crate::barriers::Wait::TextureCopyAfter),
         None => {}
     }

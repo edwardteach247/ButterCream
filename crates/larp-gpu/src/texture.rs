@@ -492,7 +492,17 @@ pub(crate) fn alias(list: &HostList, placed: This, owner: crate::resource::Textu
             // SAFETY: an open list and live compatible textures in COPY_SOURCE/COPY_DEST.
             unsafe { list.list.CopyResource(to, from) };
             back.extend(to_after);
-            crate::barriers::record_textures7(&list.list7, &back);
+            if !back.is_empty() {
+                if !crate::amdgen::remap_sync_active() {
+                    list.keep(&from_copy.texture);
+                    list.keep(&to_copy.texture);
+                    if !crate::barriers::loom_push_textures(list, &back) {
+                        crate::barriers::record_textures7(&list.list7, &back);
+                    }
+                } else {
+                    crate::barriers::record_textures7(&list.list7, &back);
+                }
+            }
             list.alias_refreshed(&to_copy, &from_copy, write_epoch);
             true
         }
@@ -585,7 +595,17 @@ pub(crate) fn alias(list: &HostList, placed: This, owner: crate::resource::Textu
                     .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
             }
             back.extend(to_after);
-            crate::barriers::record_textures7(&list.list7, &back);
+            if !back.is_empty() {
+                if !crate::amdgen::remap_sync_active() {
+                    list.keep(&from_copy.texture);
+                    list.keep(&to_copy.texture);
+                    if !crate::barriers::loom_push_textures(list, &back) {
+                        crate::barriers::record_textures7(&list.list7, &back);
+                    }
+                } else {
+                    crate::barriers::record_textures7(&list.list7, &back);
+                }
+            }
             list.alias_refreshed(&to_copy, &from_copy, write_epoch);
             list.keep(&through.buffer);
             true
