@@ -1631,7 +1631,7 @@ pub(super) fn narrow_rtas_sync(
     if is_compute_list {
         if (g.sync[1] & SYNC_ALL) == 0 {
             g.sync[1] &= !SYNC_ALL_SHADING;
-            g.sync[1] |= SYNC_COMPUTE_SHADING | RTAS_BUILD_STAGE;
+            g.sync[1] |= SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | RTAS_BUILD_STAGE;
         }
     } else if has_dispatch_rays && (g.sync[1] & SYNC_ALL) == 0 {
         g.sync[1] |= SYNC_RAYTRACING | RTAS_BUILD_STAGE;

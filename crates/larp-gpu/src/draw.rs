@@ -21675,6 +21675,19 @@ impl State {
         dz: u32,
         rt_synced_before: bool,
     ) -> bool {
+        // D3D12_RAYTRACING_MAX_DISPATCH_RAYS_THREADS = 2^30; fall back to compute if exceeded.
+        const MAX_DISPATCH_RAYS_THREADS: u64 = 1u64 << 30;
+        let tpg = ser.threads_per_group();
+        let w = u64::from(dx).saturating_mul(u64::from(tpg[0]));
+        let h = u64::from(dy).saturating_mul(u64::from(tpg[1]));
+        let d = u64::from(dz).saturating_mul(u64::from(tpg[2]));
+        if w > u64::from(u32::MAX)
+            || h > u64::from(u32::MAX)
+            || d > u64::from(u32::MAX)
+            || w.saturating_mul(h).saturating_mul(d) > MAX_DISPATCH_RAYS_THREADS
+        {
+            return false;
+        }
         if !rt_synced_before {
             crate::barriers::raytracing_uav_sync(list);
             // GH #10F: `in_flight()` stops scanning backward at `BARRIER`, so re-emit
@@ -21685,6 +21698,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("dispatch_rays {dx}x{dy}x{dz}"), true));
         }
+        list.keep(ser.sbt_resource());
         match ser.dispatch_rays(&list.list, dx, dy, dz) {
             Ok(()) => {
                 crate::barriers::note_raytracing_work(list);

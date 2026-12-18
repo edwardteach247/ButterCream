@@ -27484,6 +27484,7 @@ impl HostList {
     pub(crate) fn note_rt_write(&self) {
         self.rt_write.store(true, Ordering::Relaxed);
         self.dirty.store(true, Ordering::Relaxed);
+        self.loom.mark_rt_producers_dirty();
         self.note_all_stages();
         self.bump_indirect_epoch();
         self.note_prior_indirect_hazard();

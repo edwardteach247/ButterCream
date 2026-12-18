@@ -25,60 +25,39 @@ uint larp_ser_local_index_32()
     return DispatchRaysIndex().x & 31u;
 }
 
-// Traces a ray via DXR 1.2 `dx::HitObject::TraceRay` without invoking
-// ClosestHit/Miss shaders (safe with a 1-entry RayGen-only SBT).
-dx::HitObject larp_ser_trace(
-    RaytracingAccelerationStructure scene,
-    uint ray_flags,
-    uint instance_mask,
-    RayDesc ray)
-{
-    LarpSerEmptyPayload payload;
-    payload.unused = 0u;
-    return dx::HitObject::TraceRay(
-        scene,
-        ray_flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES,
-        instance_mask,
-        0u,
-        0u,
-        0u,
-        ray,
-        payload);
-}
+// NOTE (V5-B2 / GH #10E/#13): All `6_9/*.raygen.hlsl` SER shaders use inline
+// `RayQuery<...>` + hint-only `dx::MaybeReorderThread(hint, bits)` because the
+// RayGen-only RTPSO has NULL `HitGroupTable` and `MissShaderTable` (calling
+// `dx::HitObject::TraceRay` / `MaybeReorderThread(HitObject, ...)` with NULL
+// hit/miss tables is DXR 1.2 spec UB and caused Blackwell 0x887A0006 TDRs).
 
-// Reorders threads by hit/miss + instance/geometry coherence for divergent
-// post-trace shading / surface-cache fetches (e.g. DeferredGather).
-void larp_ser_reorder_material(dx::HitObject hit)
+// Hint-only coherence reorder helpers safe with a 1-entry RayGen-only SBT.
+void larp_ser_reorder_material_hint(bool hit, uint instance_idx, uint geom_idx)
 {
     uint hint = 0u;
-    if (hit.IsHit())
+    if (hit)
     {
         hint = 0x1000u
-            | ((hit.GetInstanceIndex() & 0xFFu) << 4u)
-            | (hit.GetGeometryIndex() & 0xFu);
+            | ((instance_idx & 0xFFu) << 4u)
+            | (geom_idx & 0xFu);
     }
-    dx::MaybeReorderThread(hit, hint, 13u);
+    dx::MaybeReorderThread(hint, 13u);
 }
 
-// Reorders threads by hit/miss coherence (e.g. shadow passes where misses
-// cascade to a second trace or skip stores).
-void larp_ser_reorder_hit_miss(dx::HitObject hit)
+void larp_ser_reorder_hit_miss_hint(bool hit)
 {
-    uint hint = hit.IsHit() ? 1u : 0u;
-    dx::MaybeReorderThread(hit, hint, 1u);
+    dx::MaybeReorderThread(hit ? 1u : 0u, 1u);
 }
 
-// Reorders threads by hit + front/back facing + instance coherence (e.g.
-// multi-ray depth / back-face classification loops).
-void larp_ser_reorder_facing(dx::HitObject hit)
+void larp_ser_reorder_facing_hint(bool hit, bool front_face, uint instance_idx)
 {
     uint hint = 0u;
-    if (hit.IsHit())
+    if (hit)
     {
-        uint facing = (hit.GetHitKind() == HIT_KIND_TRIANGLE_FRONT_FACE) ? 1u : 2u;
-        hint = facing | ((hit.GetInstanceIndex() & 0x3Fu) << 2u);
+        uint facing = front_face ? 1u : 2u;
+        hint = facing | ((instance_idx & 0x3Fu) << 2u);
     }
-    dx::MaybeReorderThread(hit, hint, 8u);
+    dx::MaybeReorderThread(hint, 8u);
 }
 
 #endif

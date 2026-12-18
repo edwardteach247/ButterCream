@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{AcqRel, Acquire, Relax
 use super::{
     ACCESS_COPY_SOURCE, ACCESS_RTAS_READ, ACCESS_RTAS_WRITE, ACCESS_SHADER_RESOURCE,
     ACCESS_UNORDERED_ACCESS, Global, SYNC_ALL_SHADING, SYNC_BUILD_RTAS, SYNC_COMPUTE_SHADING,
-    SYNC_COPY, SYNC_COPY_RTAS,
+    SYNC_COPY, SYNC_COPY_RTAS, SYNC_RAYTRACING,
 };
 use crate::host::HostList;
 
@@ -104,7 +104,7 @@ static C: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// shading is included (D3D12 rejects graphics sync bits on compute lists).
 pub(crate) fn post_global(syncs: [u32; 2], is_compute_list: bool) -> Global {
     let shading = if is_compute_list {
-        SYNC_COMPUTE_SHADING
+        SYNC_COMPUTE_SHADING | SYNC_RAYTRACING
     } else {
         SYNC_ALL_SHADING
     };
@@ -488,6 +488,7 @@ fn settle_slow(list: &HostList) -> bool {
         return false;
     };
     super::record_plain(&list.list7, &[g], &[], &[]);
+    list.loom.mark_rt_producers_dirty();
     true
 }
 

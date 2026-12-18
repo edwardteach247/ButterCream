@@ -202,7 +202,7 @@ impl ListState {
     }
 
     #[inline(always)]
-    pub(super) fn mark_rt_producers_dirty(&self) {
+    pub(crate) fn mark_rt_producers_dirty(&self) {
         if self.rt_producers_clean.load(Relaxed) {
             self.rt_producers_clean.store(false, Release);
         }
