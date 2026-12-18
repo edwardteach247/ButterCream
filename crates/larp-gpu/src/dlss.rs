@@ -191,8 +191,59 @@ fn resolved_scale(scale: f32, console: crate::console::Console, upscaler: u32, o
     scale
 }
 
+/// Independent DLSS Ray Reconstruction render scale (`u32::MAX` = unread env,
+/// `0` = follow `ASKED_SCALE`, otherwise `f32` bits; `LARP_DLSS_RR_SCALE`).
+const RR_SCALE_UNREAD: u32 = u32::MAX;
+static ASKED_RR_SCALE: AtomicU32 = AtomicU32::new(RR_SCALE_UNREAD);
+
+pub(crate) fn parse_rr_scale_value(raw: &str) -> Option<f32> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" | "default" => None,
+        "native" | "dlaa" => Some(1.0),
+        "quality" => Some(2.0 / 3.0),
+        "balanced" => Some(0.58),
+        "performance" | "perf" => Some(0.5),
+        "ultra performance" | "ultra-performance" | "ultra_performance" | "ultraperf" => Some(1.0 / 3.0),
+        other => other.parse::<f32>().ok().filter(|s| s.is_finite() && *s > 0.0),
+    }
+}
+
+fn rr_scale_bits() -> u32 {
+    let bits = ASKED_RR_SCALE.load(Relaxed);
+    if bits != RR_SCALE_UNREAD {
+        return bits;
+    }
+    let init = std::env::var("LARP_DLSS_RR_SCALE")
+        .ok()
+        .and_then(|v| parse_rr_scale_value(&v))
+        .map_or(0, f32::to_bits);
+    let _ = ASKED_RR_SCALE.compare_exchange(RR_SCALE_UNREAD, init, Relaxed, Relaxed);
+    ASKED_RR_SCALE.load(Relaxed)
+}
+
+/// Independent render scale when DLSS Ray Reconstruction is active
+/// (`None` follows `upscaler_mode`; `57-larp-more-better af6892c` `rr_mode`).
+pub fn ask_rr_scale(scale: Option<f64>) {
+    let bits = scale
+        .map(|s| s as f32)
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map_or(0, f32::to_bits);
+    ASKED_RR_SCALE.store(bits, Relaxed);
+}
+
+/// Current independent RR render scale override, or `None` when following `upscaler_mode`.
+pub fn asked_rr_scale() -> Option<f32> {
+    let bits = rr_scale_bits();
+    (bits != 0).then(|| f32::from_bits(bits))
+}
+
 fn asked_scale_for(upscaler: u32) -> f32 {
-    let raw = f32::from_bits(ASKED_SCALE.load(Relaxed));
+    let raw = if upscaler == DLSS_RR {
+        let rr = rr_scale_bits();
+        if rr != 0 { f32::from_bits(rr) } else { f32::from_bits(ASKED_SCALE.load(Relaxed)) }
+    } else {
+        f32::from_bits(ASKED_SCALE.load(Relaxed))
+    };
     let scale = resolved_scale(raw, crate::console::current(), upscaler, BUDGETED_OUTPUT.get().copied());
     if scale != raw {
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -380,6 +431,7 @@ pub(crate) fn perf_scaling() -> (&'static str, [u32; 4], f32) {
         DLSS_RR => "DLSS-RR",
         FSR => "FSR",
         DITTO => "DittoSR",
+        XESS => "XeSS",
         _ => "Native",
     };
     let sizes = [
@@ -396,6 +448,13 @@ pub(crate) fn perf_scaling() -> (&'static str, [u32; 4], f32) {
 /// was told anything (for the settings menu).
 pub(crate) fn on() -> bool {
     upscaler() != OWN
+}
+
+/// Last dispatched `(render, upscale)` sizes when both are non-zero (lock-free read).
+pub(crate) fn live_sizes() -> Option<([u32; 2], [u32; 2])> {
+    let render = [SIZES[0].load(Relaxed), SIZES[1].load(Relaxed)];
+    let upscale = [SIZES[2].load(Relaxed), SIZES[3].load(Relaxed)];
+    sizes_usable(render, upscale).then_some((render, upscale))
 }
 
 /// Whether DLSS Ray Reconstruction is the active or requested upscaler.
@@ -2201,9 +2260,76 @@ fn input(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
     input_resource(list, resource).map(ID3D12Resource::as_raw)
 }
 
+/// Whether an upscaler can accept a dispatch with these dimensions (neither
+/// render nor output side is zero; `47-clancy-larp 89edb50`).
+pub(crate) fn sizes_usable(render: [u32; 2], upscale: [u32; 2]) -> bool {
+    !render.contains(&0) && !upscale.contains(&0)
+}
+
+/// Logs once that a dispatch with unusable dimensions was skipped.
+pub(crate) fn refuse_sizes(upscaler: &str, render: [u32; 2], upscale: [u32; 2]) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        tracing::warn!(
+            upscaler,
+            render = format_args!("{}x{}", render[0], render[1]),
+            upscale = format_args!("{}x{}", upscale[0], upscale[1]),
+            "upscaler: dispatch with unusable dimensions skipped; output kept as-is (said once; counted)"
+        );
+    }
+}
+
+/// Whether an input is a format-aliased view placed over another texture
+/// (`crate::resource::alias_of`) and whether its copy succeeded
+/// (`02-larpcity 3e602471`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Placed {
+    No,
+    Current,
+    Stale,
+}
+
+/// Copies a placed alias view into its own `COMMON` host texture before any
+/// input transitions run.
+pub(crate) fn place_alias(list: &crate::host::HostList, resource: This) -> Placed {
+    if resource.is_null() {
+        return Placed::No;
+    }
+    match crate::resource::alias_of(resource) {
+        None => Placed::No,
+        Some(source) => {
+            if crate::texture::alias(list, resource, source) {
+                Placed::Current
+            } else {
+                Placed::Stale
+            }
+        }
+    }
+}
+
+/// Consumes an input whose alias state was already resolved by [`place_alias`].
+pub(crate) fn input_prepared<'a>(
+    list: &crate::host::HostList,
+    resource: This,
+    placed: Placed,
+) -> Option<&'a ID3D12Resource> {
+    const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+    if resource.is_null() || placed == Placed::Stale {
+        return None;
+    }
+    #[cfg(feature = "diagnostics")]
+    if placed != Placed::Current
+        && let Some(t) = crate::resource::host_resource(resource)
+        && crate::texture::title_written(t)
+    {
+        crate::texture::used(resource);
+    }
+    crate::list::uses(list, resource, NON_PIXEL_SHADER_RESOURCE);
+    crate::resource::host_resource(resource)
+}
+
 /// As [`input`], the host copy itself (for [`crate::fsr`]).
 pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a ID3D12Resource> {
-    const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     if resource.is_null() {
         return None;
     }
@@ -2217,7 +2343,7 @@ pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = aliased;
-    crate::list::uses(list, resource, NON_PIXEL_SHADER_RESOURCE);
+    crate::list::uses(list, resource, 0x40);
     crate::resource::host_resource(resource)
 }
 
@@ -2350,6 +2476,14 @@ fn vram_headroom_for_standby_sr() -> bool {
 /// `0` inactive, `1` active (fresh/reset), `2` active with valid temporal history.
 static RR_LIVE_STATE: AtomicU32 = AtomicU32::new(0);
 
+fn dlss_negates(fsr: bool, xess: bool, ngx: Option<bool>) -> bool {
+    !fsr && !xess && ngx == Some(true)
+}
+
+pub(crate) fn signed_jitter(jitter: [f32; 2], negate: bool) -> [f32; 2] {
+    if negate { [-jitter[0], -jitter[1]] } else { jitter }
+}
+
 /// True when DLSS Ray Reconstruction evaluated the most recent frame (`50-larp-nerr c2a97eb`).
 pub fn ray_reconstruction_active() -> bool {
     RR_LIVE_STATE.load(Relaxed) >= 1
@@ -2392,10 +2526,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         resource(0x138),
     );
     let reactive_state: u32 = read(desc, 0x100);
-    let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
-    if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
-        jitter = [-jitter[0], -jitter[1]];
-    }
+    let jitter = signed_jitter(
+        [read(desc, 0x168), read(desc, 0x16C)],
+        dlss_negates(ctx.fsr.is_some(), ctx.xess.is_some(), NGX.get().map(|ngx| ngx.negate_jitter)),
+    );
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
     let render: [u32; 2] = [read(desc, 0x178), read(desc, 0x17C)];
     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
@@ -2445,7 +2579,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         pre_exposure,
         frame_ms,
     );
-    if upscale[0] > 0 {
+    if upscale[0] > 0 && render[0] > 0 {
         crate::mip_bias::set_scale(Some(render[0] as f32 / upscale[0] as f32));
     }
     if let Some(fsr) = &ctx.fsr {
@@ -2455,8 +2589,18 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         return crate::xess::dispatch(xess, desc, title_list);
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
+    if !sizes_usable(render, upscale) {
+        SKIPPED.fetch_add(1, Relaxed);
+        refuse_sizes("DLSS", render, upscale);
+        return FFX_PARAMETER;
+    }
     let title_render = render;
     let render = if crop_padding() { crop_grid_padding(render, upscale) } else { render };
+    if !sizes_usable(render, upscale) {
+        SKIPPED.fetch_add(1, Relaxed);
+        refuse_sizes("DLSS", render, upscale);
+        return FFX_PARAMETER;
+    }
     if render != title_render {
         static SAID_CROP: AtomicBool = AtomicBool::new(false);
         if !SAID_CROP.swap(true, Relaxed) {
@@ -2470,7 +2614,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     }
     let mut code = FFX_ERROR;
     let mut ran = false;
-    let (title_depth, title_vectors) = (depth, vectors);
+    let (title_color, title_depth, title_vectors, title_exposure, title_out) = (color, depth, vectors, exposure, out);
     let planes: [f32; 2] = [read(desc, 0x19C), read(desc, 0x1A0)];
     let fov: f32 = read(desc, 0x1A4);
     let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
@@ -2478,6 +2622,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         ran = true;
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
+            if ctx.rr && crate::rr::under_pressure(crate::rr::vram_headroom()) {
+                crate::rrdecode::reset();
+            }
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -2518,6 +2665,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
         let rr_inputs = rr_inputs.and_then(Result::ok);
         let rr = rr_inputs.is_some() || held.is_some();
+        if ctx.rr && !rr && crate::rr::under_pressure(crate::rr::vram_headroom()) {
+            // Release cached decoded DLSS-RR guide buffers on skipped menu/loading frames under VRAM pressure;
+            // in-flight command lists retain their own `Arc` / COM references (`02-larpcity aeee6dc0`).
+            crate::rrdecode::reset();
+        }
         // The feature for these sizes, made on this list if it is not yet.
         // NGX's creation records into the list (`make_feature`), failed or
         // not: the list's state is NGX's from then on.
@@ -2756,9 +2908,29 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         };
         // Opt-in reactive mask (`0xD8` -> `DLSS.Input.Bias.Current.Color.Mask`).
         // Never bind `0x108` (`transparencyAndComposition`) to legacy `TransparencyLayer`.
-        let want_reactive = reactive_mask_enabled(ngx, rr) && !reactive.is_null();
+        let want_reactive = reactive_mask_enabled(ngx, rr) && !reactive.is_null() && reactive != title_out;
         let reactive_bound: Option<(ID3D12Resource, Option<u32>)> = if want_reactive {
-            input_resource(list, reactive).and_then(|res| {
+            let same_as_input = [title_color, title_depth, title_vectors, title_exposure].contains(&reactive);
+            let has_host_side = crate::resource::host_side(reactive).is_some();
+            let valid_state = crate::ffx::texture_legacy_state(reactive_state);
+            if valid_state.is_none() && !same_as_input {
+                static SAID_STATE: AtomicBool = AtomicBool::new(false);
+                if !SAID_STATE.swap(true, Relaxed) {
+                    tracing::warn!(
+                        state = format_args!("{reactive_state:#x}"),
+                        "DLSS: skipping title reactive mask with unsupported texture state (said once)"
+                    );
+                }
+            }
+            let (placed, host_res) = if same_as_input {
+                (Placed::No, has_host_side.then(|| crate::resource::host_resource(reactive)).flatten())
+            } else if valid_state.is_some() && has_host_side {
+                let p = place_alias(list, reactive);
+                (p, input_prepared(list, reactive, p))
+            } else {
+                (Placed::Stale, None)
+            };
+            host_res.and_then(|res| {
                 // SAFETY: live D3D12 resource.
                 let d = unsafe { res.GetDesc() };
                 let ok_fmt = matches!(
@@ -2769,9 +2941,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 );
                 let ok_size = d.Width >= u64::from(render[0]) && d.Height >= render[1];
                 if ok_fmt && ok_size {
-                    let before = crate::fsr::legacy_state(reactive_state);
-                    let need_barrier = (reactive_state & crate::ffx::STATE_COMPUTE_READ == 0) && before != 0x40;
-                    Some((res.clone(), need_barrier.then_some(before)))
+                    let is_alias = placed == Placed::Current || crate::resource::alias_of(reactive).is_some();
+                    let restore = (!same_as_input && !is_alias && has_host_side)
+                        .then_some(valid_state)
+                        .flatten()
+                        .filter(|&before| (reactive_state & crate::ffx::STATE_COMPUTE_READ == 0) && before != 0x40);
+                    Some((res.clone(), restore))
                 } else {
                     None
                 }
@@ -3478,5 +3653,20 @@ fn choice_status_with_vendor(
             badge: "Ready",
             reason: String::new(),
         },
+    }
+}
+
+#[cfg(test)]
+mod jitter_sign_tests {
+    use super::{dlss_negates, signed_jitter};
+
+    #[test]
+    fn jitter_negation_applies_only_to_ngx_dlss() {
+        let j = [0.25, -0.5];
+        assert_eq!(signed_jitter(j, dlss_negates(false, false, Some(true))), [-0.25, 0.5]);
+        assert_eq!(signed_jitter(j, dlss_negates(true, false, Some(true))), j);
+        assert_eq!(signed_jitter(j, dlss_negates(false, true, Some(true))), j);
+        assert_eq!(signed_jitter(j, dlss_negates(false, false, Some(false))), j);
+        assert_eq!(signed_jitter(j, dlss_negates(false, false, None)), j);
     }
 }

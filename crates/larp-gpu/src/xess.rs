@@ -273,6 +273,45 @@ pub(crate) struct Context {
 
 static EVALUATED: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
+static SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+impl Context {
+    /// Marks every cached runtime in this context as requiring a history reset
+    /// after a skipped or refused dispatch (`01-vodka 0e53bc9`).
+    pub(crate) fn skipped(&self) {
+        if let Some(modes) = self.runtime.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            modes.current.state.lock().unwrap_or_else(|e| e.into_inner()).evaluated = false;
+            if let Some(other) = &modes.other {
+                other.state.lock().unwrap_or_else(|e| e.into_inner()).evaluated = false;
+            }
+        }
+        SKIPPED.fetch_add(1, Relaxed);
+    }
+}
+
+impl RuntimeState {
+    fn begin(&mut self, requested: bool) -> bool {
+        let prior = std::mem::take(&mut self.evaluated);
+        requested || !prior
+    }
+}
+
+fn set_changed<T: PartialEq>(cached: &mut T, value: T, set: impl FnOnce() -> i32) -> Result<(), i32> {
+    if *cached != value {
+        let code = set();
+        if code < SUCCESS {
+            return Err(code);
+        }
+        *cached = value;
+    }
+    Ok(())
+}
+
+/// Returns `true` when the live `upscaler_sharpening` slider should run the
+/// sharpening pass on XeSS output (`51-larp-battlemage c0039a6`).
+fn should_record_xess_sharpen(strength: f32) -> bool {
+    strength.is_finite() && strength > 0.0
+}
 
 pub(crate) fn create(flags: u32, max_render: [u32; 2]) -> Context {
     Context {
@@ -751,8 +790,11 @@ fn raw(r: Option<&ID3D12Resource>) -> *mut c_void {
 pub(crate) fn dispatch(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
     const FFX_OK: u32 = 0;
     const FFX_ERROR: u32 = 1;
+    const FFX_PARAMETER: u32 = 4;
     let _zone = larp_tracy::zone!("upscaler: XeSS dispatch");
     let Some(api) = API.get() else {
+        ctx.skipped();
+        crate::dlssfg::missed_upscale(Some(title_list));
         return FFX_ERROR;
     };
     let read = |o: usize| -> usize {
@@ -770,13 +812,19 @@ pub(crate) fn dispatch(ctx: &Context, desc: *const u8, title_list: This) -> u32 
     let named: [This; 7] = std::array::from_fn(|i| read(0x18 + i * 0x30) as This);
     let states: [u32; 7] = std::array::from_fn(|i| u32_at(0x18 + i * 0x30 + 0x28));
     // Sanitize jitter & motion-vector scale ONCE so XeSS and FG see identical inputs (`03-gimzzy 3f843ff`).
-    let mut jitter = crate::dlss::sanitize_jitter([f32_at(0x168), f32_at(0x16C)]);
-    if negate_jitter() {
-        jitter = [-jitter[0], -jitter[1]];
-    }
+    let jitter = crate::dlss::signed_jitter(
+        crate::dlss::sanitize_jitter([f32_at(0x168), f32_at(0x16C)]),
+        negate_jitter(),
+    );
     let scale = crate::dlss::sanitize_mv_scale([f32_at(0x170), f32_at(0x174)]);
     let render = [u32_at(0x178), u32_at(0x17C)];
     let upscale = [u32_at(0x180), u32_at(0x184)];
+    if !crate::dlss::sizes_usable(render, upscale) {
+        ctx.skipped();
+        crate::dlss::refuse_sizes("XeSS", render, upscale);
+        crate::dlssfg::missed_upscale(Some(title_list));
+        return FFX_PARAMETER;
+    }
     // SAFETY: reset byte in dispatch desc.
     let title_reset = unsafe { desc.add(0x198).read() } != 0;
     let output = Size {
@@ -785,6 +833,8 @@ pub(crate) fn dispatch(ctx: &Context, desc: *const u8, title_list: This) -> u32 
     };
     // Skip execution cleanly if the host D3D12 device was removed (`03-gimzzy e86d422`).
     if crate::host::host().is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_err()) {
+        ctx.skipped();
+        crate::dlssfg::missed_upscale(Some(title_list));
         return FFX_ERROR;
     }
     // Optional external Neural Rendering pre-upscale cut (`03-gimzzy e86d422`).
@@ -820,7 +870,9 @@ pub(crate) fn dispatch(ctx: &Context, desc: *const u8, title_list: This) -> u32 
         }
     }
     let mut code = FFX_ERROR;
+    let mut ran_list = false;
     crate::list::with_state(title_list, |list, state| {
+        ran_list = true;
         const COMPUTE_READ: u32 = 1 << 2;
         const UNORDERED: u32 = 1 << 1;
         const EXPOSURE: usize = 3;
@@ -877,58 +929,75 @@ pub(crate) fn dispatch(ctx: &Context, desc: *const u8, title_list: This) -> u32 
         };
         let mut result = None;
         let mut effective_reset = title_reset;
+        let mut sharpen_target = None;
+        let hdr = ctx.flags & FFX_HDR != 0;
         if let (Some((runtime, switched)), Some(color_tex), Some(depth_tex), Some(motion_tex), Some(output_tex)) =
             (selected.as_ref(), host_color, host_depth, host_motion, host_output)
         {
             list.mark_gpu_work();
             let mut rs = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
-            if *switched {
-                rs.evaluated = false;
-            }
-            if rs.velocity_scale != scale {
-                // SAFETY: live XeSS context handle.
-                unsafe { (api.velocity_scale)(rs.handle, scale[0], scale[1]) };
-                rs.velocity_scale = scale;
-            }
             let mut next_had_nonzero_jitter = rs.had_nonzero_jitter;
             effective_reset = compute_reset_history(
-                title_reset || !rs.evaluated,
+                rs.begin(title_reset || *switched),
                 jitter,
                 &mut next_had_nonzero_jitter,
             );
-            let sanitized = record_sanitize(list, &mut rs.sanitizer, color_tex, render);
-            let color_ptr = sanitized.as_ref().map_or_else(|| color_tex.as_raw(), ID3D12Resource::as_raw);
-            let params = ExecuteParams {
-                color: color_ptr,
-                velocity: motion_tex.as_raw(),
-                depth: depth_tex.as_raw(),
-                exposure: raw(host_exposure),
-                responsive: std::ptr::null_mut(),
-                output: output_tex.as_raw(),
-                jitter,
-                exposure_scale: 1.0,
-                reset: u32::from(effective_reset),
-                input: Size {
-                    x: render[0],
-                    y: render[1],
-                },
-                bases: [Size::default(); 6],
-                descriptor_heap: std::ptr::null_mut(),
-                descriptor_heap_offset: 0,
-            };
-            crate::barriers::loom_work(list);
-            // SAFETY: live XeSS context, open host list, live D3D12 resources.
-            let r = unsafe { (api.execute)(rs.handle, list.list.as_raw(), &params) };
-            if let Some(ref tex) = sanitized {
-                restore_sanitize_uav(list, tex);
+            let handle = rs.handle;
+            // SAFETY: live XeSS context handle under its state lock.
+            if let Err(err_code) = set_changed(&mut rs.velocity_scale, scale, || unsafe {
+                (api.velocity_scale)(handle, scale[0], scale[1])
+            }) {
+                drop(rs);
+                result = Some((err_code, Arc::clone(runtime), false));
+            } else {
+                sharpen_target = if should_record_xess_sharpen(crate::sharpen::strength()) {
+                    crate::sharpen::prepare_dlss_target(output_tex.as_raw(), hdr)
+                } else {
+                    crate::sharpen::note_dispatch(hdr);
+                    None
+                };
+                let xess_out_ptr = sharpen_target.as_ref().map_or_else(
+                    || output_tex.as_raw(),
+                    |(scratch, _, _)| {
+                        list.keep(scratch);
+                        scratch.as_raw()
+                    },
+                );
+                let sanitized = record_sanitize(list, &mut rs.sanitizer, color_tex, render);
+                let color_ptr = sanitized.as_ref().map_or_else(|| color_tex.as_raw(), ID3D12Resource::as_raw);
+                let params = ExecuteParams {
+                    color: color_ptr,
+                    velocity: motion_tex.as_raw(),
+                    depth: depth_tex.as_raw(),
+                    exposure: raw(host_exposure),
+                    responsive: std::ptr::null_mut(),
+                    output: xess_out_ptr,
+                    jitter,
+                    exposure_scale: 1.0,
+                    reset: u32::from(effective_reset),
+                    input: Size {
+                        x: render[0],
+                        y: render[1],
+                    },
+                    bases: [Size::default(); 6],
+                    descriptor_heap: std::ptr::null_mut(),
+                    descriptor_heap_offset: 0,
+                };
+                crate::barriers::loom_work(list);
+                // SAFETY: live XeSS context, open host list, live D3D12 resources.
+                let r = unsafe { (api.execute)(rs.handle, list.list.as_raw(), &params) };
+                if let Some(ref tex) = sanitized {
+                    restore_sanitize_uav(list, tex);
+                }
+                rs.evaluated = r >= SUCCESS;
+                if r >= SUCCESS {
+                    rs.had_nonzero_jitter = next_had_nonzero_jitter;
+                }
+                drop(rs);
+                result = Some((r, Arc::clone(runtime), true));
             }
-            rs.evaluated = r == SUCCESS;
-            if r == SUCCESS {
-                rs.had_nonzero_jitter = next_had_nonzero_jitter;
-            }
-            drop(rs);
-            result = Some((r, Arc::clone(runtime)));
         } else {
+            ctx.skipped();
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
                 tracing::warn!(
@@ -936,14 +1005,28 @@ pub(crate) fn dispatch(ctx: &Context, desc: *const u8, title_list: This) -> u32 
                 );
             }
         }
+        let succeeded_ok = matches!(result, Some((r, _, true)) if r >= SUCCESS);
+        if succeeded_ok
+            && let (Some((src, strength, mode)), Some(output_tex)) = (sharpen_target.as_ref(), host_output)
+        {
+            crate::sharpen::record_from(list, state, src, output_tex.as_raw(), hdr, *strength, *mode);
+        }
         for &(i, from, to) in &moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
         }
-        let Some((result, runtime)) = result else { return };
-        state.after_foreign(list);
+        let Some((result, runtime, executed)) = result else {
+            crate::dlssfg::missed_upscale(Some(title_list));
+            return;
+        };
+        if executed && sharpen_target.is_none() {
+            state.after_foreign(list);
+        } else if executed && !succeeded_ok {
+            state.after_foreign(list);
+        }
         list.hold(Box::new(runtime));
-        if result != SUCCESS {
+        if result < SUCCESS {
             FAILED.fetch_add(1, Relaxed);
+            crate::dlssfg::missed_upscale(Some(title_list));
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
                 tracing::error!(
@@ -974,6 +1057,10 @@ pub(crate) fn dispatch(ctx: &Context, desc: *const u8, title_list: This) -> u32 
             },
         );
     });
+    if !ran_list {
+        ctx.skipped();
+        crate::dlssfg::missed_upscale(None);
+    }
     code
 }
 
@@ -1031,5 +1118,34 @@ mod tests {
         let bytecode = crate::host::compile(&sanitize_source(), s!("main"), s!("cs_5_1"))
             .expect("pre-XeSS HDR sanitizer HLSL must compile");
         assert!(!bytecode.is_empty());
+    }
+
+    #[test]
+    fn xess_setter_retry_and_live_sharpen_gate() {
+        let mut cached = [1.0f32, 1.0];
+        assert_eq!(set_changed(&mut cached, [2.0, -2.0], || -1), Err(-1));
+        assert_eq!(cached, [1.0, 1.0]);
+        assert_eq!(set_changed(&mut cached, [2.0, -2.0], || 1), Ok(()));
+        assert_eq!(cached, [2.0, -2.0]);
+        assert_eq!(set_changed(&mut cached, [2.0, -2.0], || panic!("already cached")), Ok(()));
+
+        let mut rs = RuntimeState {
+            handle: std::ptr::null_mut(),
+            velocity_scale: [1.0, 1.0],
+            evaluated: false,
+            had_nonzero_jitter: false,
+            sanitizer: None,
+        };
+        assert!(rs.begin(false));
+        rs.evaluated = true;
+        assert!(!rs.begin(false));
+        assert!(rs.begin(false), "begin clears evaluated until execute succeeds");
+
+        for off in [0.0, -0.0, -0.2, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(!should_record_xess_sharpen(off));
+        }
+        for on in [0.05, 0.3, 1.0] {
+            assert!(should_record_xess_sharpen(on));
+        }
     }
 }

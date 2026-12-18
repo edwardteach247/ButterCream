@@ -74,29 +74,75 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
+/// True when `compute_queue()` chose a hardware `COMPUTE` queue automatically
+/// (env unset or `auto`), so [`bars_xess_fg`] can prevent mid-session XeSS-FG
+/// activation on Intel Arc (`52-larp-on-arc df0a7ad1`).
+static AUTO_COMPUTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn resolve_compute_queue(raw: Option<&str>, one_queue: bool, is_intel: bool, xefg_active: bool) -> (bool, bool) {
+    if one_queue {
+        return (false, false);
+    }
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "direct" | "off") => (false, false),
+        Some("compute" | "1" | "on") => (true, false),
+        None | Some("" | "auto") => {
+            if is_intel && xefg_active {
+                (false, true)
+            } else {
+                (true, true)
+            }
+        }
+        Some(_) => (true, false),
+    }
+}
+
 /// `LARP_COMPUTE_QUEUE=compute` (default ON when `!one()`): host queue
 /// [`COMPUTE`] is a true `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (and the
 /// title's compute lists use compute allocators/lists); `direct`/`0`/`off`
 /// falls back to a second direct queue. Disabled when `LARP_ONE_QUEUE=1`.
+///
+/// On Intel GPUs (`VendorId == 0x8086`), when unset or `auto`, defers to
+/// `DIRECT` if XeSS-FG is requested at startup to avoid `igfxnd` CCS0/RCS
+/// hangs (`Event ID 4101`, `52-larp-on-arc 8fae6f1a`+`df0a7ad1`).
 pub(crate) fn compute_queue() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let text = std::env::var("LARP_COMPUTE_QUEUE").unwrap_or_default();
-        let on = match text.trim().to_ascii_lowercase().as_str() {
-            "0" | "direct" | "off" => false,
-            "" | "compute" | "1" | "on" => !one(),
-            other => {
-                tracing::warn!("host queues: LARP_COMPUTE_QUEUE={other} is not compute or direct; using compute");
-                !one()
-            }
-        };
+        let raw = std::env::var("LARP_COMPUTE_QUEUE").ok();
+        let trimmed = raw.as_deref().unwrap_or("").trim();
+        let lowered = trimmed.to_ascii_lowercase();
+        let is_intel = crate::host::is_intel_vendor();
+        let xefg_active = is_intel && crate::xefg::on();
+        let known = matches!(lowered.as_str(), "" | "auto" | "0" | "direct" | "off" | "compute" | "1" | "on");
+        if !known {
+            tracing::warn!(
+                "host queues: LARP_COMPUTE_QUEUE={trimmed} is not compute, auto, or direct; using compute"
+            );
+        }
+        let (on, auto) = resolve_compute_queue(raw.as_deref(), one(), is_intel, xefg_active);
+        AUTO_COMPUTE.store(on && auto, std::sync::atomic::Ordering::Relaxed);
         if on {
             tracing::info!(
-                "host queues: LARP_COMPUTE_QUEUE=compute; title compute queues run on a D3D12 compute queue"
+                "host queues: LARP_COMPUTE_QUEUE={}; title compute queues run on a D3D12 compute queue",
+                if trimmed.is_empty() { "compute" } else { trimmed }
+            );
+        } else if is_intel && auto && xefg_active {
+            tracing::info!(
+                "host queues: hardware COMPUTE queue deferred to DIRECT on Intel while XeSS-FG is active \
+                 (avoids Event ID 4101 CCS0/RCS hang; set LARP_COMPUTE_QUEUE=compute to force)"
             );
         }
         on
     })
+}
+
+/// True on Intel GPUs when the automatic hardware `COMPUTE` queue is active,
+/// barring mid-session XeSS-FG activation (restart required; `LARP_COMPUTE_QUEUE=compute`
+/// explicit overrides are left to the user). Always `false` on NVIDIA/AMD.
+pub(crate) fn bars_xess_fg() -> bool {
+    crate::host::is_intel_vendor()
+        && compute_queue()
+        && AUTO_COMPUTE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The D3D12 command queue/list type for host queue [`COMPUTE`].
@@ -143,6 +189,22 @@ mod tests {
         assert_eq!(other(COMPUTE), GRAPHICS);
         assert_eq!(name(GRAPHICS), "graphics");
         assert_eq!(name(COMPUTE), "compute");
+    }
+
+    #[test]
+    fn intel_auto_compute_queue_defers_for_xess_fg_without_affecting_other_vendors() {
+        // Non-Intel vendors keep hardware compute queue regardless of XeSS-FG.
+        assert_eq!(resolve_compute_queue(None, false, false, true), (true, true));
+        assert_eq!(resolve_compute_queue(Some("auto"), false, false, true), (true, true));
+        // Intel defers to DIRECT when unset/auto and XeSS-FG is active.
+        assert_eq!(resolve_compute_queue(None, false, true, true), (false, true));
+        assert_eq!(resolve_compute_queue(Some("auto"), false, true, true), (false, true));
+        assert_eq!(resolve_compute_queue(None, false, true, false), (true, true));
+        // Explicit `compute`/`1` stays enabled and non-auto; `direct`/`0` disables.
+        assert_eq!(resolve_compute_queue(Some("compute"), false, true, true), (true, false));
+        assert_eq!(resolve_compute_queue(Some("1"), false, true, true), (true, false));
+        assert_eq!(resolve_compute_queue(Some("direct"), false, true, false), (false, false));
+        assert_eq!(resolve_compute_queue(None, true, true, false), (false, false));
     }
 }
 

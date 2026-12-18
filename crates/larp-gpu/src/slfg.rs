@@ -39,10 +39,11 @@ pub(crate) mod abi;
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicI32, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock, RwLock, TryLockError};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
@@ -450,7 +451,8 @@ fn load_and_init() -> Result<(), String> {
     }
     let adapter = default_adapter();
     let luid = adapter.as_ref().map(|a| a.1);
-    let supported = |feature: u32, name: &str| -> bool {
+    let mut last_hint = "";
+    let mut supported = |feature: u32, name: &str| -> bool {
         let Some(luid) = luid else { return false };
         let info = abi::AdapterInfo {
             base: abi::BaseStructure::new(abi::ADAPTER_INFO, 1),
@@ -465,7 +467,15 @@ fn load_and_init() -> Result<(), String> {
             tracing::info!(requirements = needs, "Streamline: {name} is supported on this GPU");
             true
         } else {
-            tracing::warn!(requirements = needs, "Streamline: {name} is not supported here: {} ({code})", abi::result_name(code));
+            let hint = unsupported_hint(code, Some(luid));
+            if !hint.is_empty() {
+                last_hint = hint;
+            }
+            tracing::warn!(
+                requirements = needs,
+                "Streamline: {name} is not supported here: {} ({code}){hint}",
+                abi::result_name(code)
+            );
             false
         }
     };
@@ -479,7 +489,9 @@ fn load_and_init() -> Result<(), String> {
         "Streamline loaded (manual hooking, no downloads)"
     );
     if !(framegen && reflex) {
-        return Err("DLSS Frame Generation or Reflex is not supported on this adapter (see above)".into());
+        return Err(format!(
+            "DLSS Frame Generation or Reflex is not supported on this adapter{last_hint} (see above)"
+        ));
     }
     SUPPORTED.store(true, Release);
     Ok(())
@@ -504,18 +516,79 @@ fn requirements(sl: &Sl, feature: u32) -> String {
     )
 }
 
-fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
-    if let Some(chosen) = crate::host::chosen_adapter() {
-        return Some(chosen);
-    }
-    // SAFETY: plain factory and adapter queries.
-    unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let adapter = factory.EnumAdapters1(0).ok()?;
-        let desc = adapter.GetDesc1().ok()?;
+#[derive(Clone, Debug, PartialEq)]
+struct Adapter {
+    name: String,
+    luid: LUID,
+    flags: u32,
+}
+
+impl From<DXGI_ADAPTER_DESC1> for Adapter {
+    fn from(desc: DXGI_ADAPTER_DESC1) -> Self {
         let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-        Some((String::from_utf16_lossy(&desc.Description[..len]), desc.AdapterLuid))
+        Adapter { name: String::from_utf16_lossy(&desc.Description[..len]), luid: desc.AdapterLuid, flags: desc.Flags }
     }
+}
+
+static ASKED_ADAPTER: OnceLock<LUID> = OnceLock::new();
+
+fn warn_if_device_adapter_differs(device: LUID) {
+    if let Some(asked) = ASKED_ADAPTER.get().filter(|asked| **asked != device) {
+        tracing::warn!(?asked, ?device, "Streamline was asked about another adapter than the host device's");
+    }
+}
+
+fn host_adapter(by_performance: Vec<Adapter>, by_output: impl FnOnce() -> Vec<Adapter>) -> Option<Adapter> {
+    by_performance
+        .into_iter()
+        .find(|a| a.flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
+        .or_else(|| by_output().into_iter().next())
+}
+
+fn adapters_by_performance() -> Vec<Adapter> {
+    // SAFETY: plain DXGI 1.6 factory and adapter enumeration.
+    let Ok(factory) = (unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) }) else {
+        return Vec::new();
+    };
+    (0..)
+        .map_while(|i| {
+            // SAFETY: live factory, ascending index terminated on `DXGI_ERROR_NOT_FOUND`.
+            unsafe { factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) }.ok()
+        })
+        // SAFETY: live adapter.
+        .filter_map(|a| unsafe { a.GetDesc1() }.ok())
+        .map(Adapter::from)
+        .collect()
+}
+
+fn adapters_by_output() -> Vec<Adapter> {
+    // SAFETY: plain DXGI 1.1 factory and adapter enumeration.
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+        return Vec::new();
+    };
+    (0..)
+        // SAFETY: live factory.
+        .map_while(|i| unsafe { factory.EnumAdapters1(i) }.ok())
+        // SAFETY: live adapter.
+        .filter_map(|a| unsafe { a.GetDesc1() }.ok())
+        .map(Adapter::from)
+        .collect()
+}
+
+fn unsupported_hint(code: i32, adapter: Option<LUID>) -> &'static str {
+    match (code, adapter) {
+        (abi::RESULT_OS_DISABLED_HWS, Some(luid)) => crate::hags::Hags::of(luid).disabled_hint(),
+        (abi::RESULT_OS_DISABLED_HWS, None) => crate::hags::Hags::Off.disabled_hint(),
+        (abi::RESULT_DRIVER_OUT_OF_DATE, _) => " (update the NVIDIA driver)",
+        _ => "",
+    }
+}
+
+fn default_adapter() -> Option<(String, LUID)> {
+    let chosen = crate::host::chosen_adapter()
+        .or_else(|| host_adapter(adapters_by_performance(), adapters_by_output).map(|a| (a.name, a.luid)))?;
+    let _ = ASKED_ADAPTER.set(chosen.1);
+    Some(chosen)
 }
 
 unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
@@ -663,6 +736,10 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     if !SUPPORTED.load(Acquire) {
         return None;
     }
+    // SAFETY: live D3D12 device.
+    let luid = unsafe { device.GetAdapterLuid() };
+    warn_if_device_adapter_differs(luid);
+    crate::mfg_unlock::set_device_adapter(luid);
     let sl = SL.get()?;
     crate::mfg_unlock::before_streamline_start();
     // SAFETY: the native device.
@@ -1058,6 +1135,65 @@ static FG_STATUS: AtomicU32 = AtomicU32::new(0);
 static TAGGED: AtomicU64 = AtomicU64::new(0);
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
+
+/// Periodic 600-present Streamline FG diagnostic tally (`03-gimzzy 6a1c900`).
+#[derive(Clone, Copy)]
+enum PresentWhy {
+    Generating,
+    NotAsked,
+    NoReflexFrame,
+    NoToken,
+    Held,
+    NoInputs,
+    InputsRefused,
+    SetRefused,
+    StateUnread,
+    ShowsNone,
+}
+
+const WHY_TEXT: [&str; 10] = [
+    "generating",
+    "off: not asked for (F10 frame generation off, or another generator)",
+    "off: no Reflex frame number",
+    "off: no frame token",
+    "off: held by settle/re-arm",
+    "off: no depth and motion vectors",
+    "off: Streamline refused the frame's inputs",
+    "off: DLSS-G refused the settings",
+    "on: DLSS-G's state could not be read",
+    "on: DLSS-G shows no generated frame",
+];
+const REPORT_EVERY: u32 = 600;
+static TALLY: [AtomicU32; WHY_TEXT.len()] = [const { AtomicU32::new(0) }; WHY_TEXT.len()];
+static NOTED: AtomicU32 = AtomicU32::new(0);
+static SET_CODE: AtomicI32 = AtomicI32::new(0);
+static LAST_NO_TOKEN: AtomicBool = AtomicBool::new(false);
+
+fn report_why(counts: &[u32]) -> String {
+    counts
+        .iter()
+        .zip(WHY_TEXT)
+        .filter(|(n, _)| **n != 0)
+        .map(|(n, text)| format!("{n} {text}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn note_why(why: PresentWhy) {
+    TALLY[why as usize].fetch_add(1, Relaxed);
+    if NOTED.fetch_add(1, Relaxed) + 1 < REPORT_EVERY {
+        return;
+    }
+    NOTED.store(0, Relaxed);
+    let counts: [u32; WHY_TEXT.len()] = std::array::from_fn(|i| TALLY[i].swap(0, Relaxed));
+    tracing::info!(
+        set_options_code = SET_CODE.load(Relaxed),
+        status = format_args!("{:#x}", FG_STATUS.load(Relaxed)),
+        last_missing_input = crate::dlssfg::missing_input(),
+        "Frame generation, last {REPORT_EVERY} presents: {}",
+        report_why(&counts)
+    );
+}
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
 fn dlssg_result_ok(code: i32) -> bool {
@@ -1153,14 +1289,17 @@ pub(crate) fn tag_on_list(
         return (false, None);
     }
     let Some(sl) = SL.get() else { return (false, None) };
-    let wanted = crate::dlssfg::asked_count();
+    let wanted = if crate::dlssfg::dlss_chosen() { crate::dlssfg::asked_count() } else { 0 };
     if frame == 0 {
+        LAST_NO_TOKEN.store(false, Relaxed);
         return (false, None);
     }
     let Some(token) = frame_token(sl, index(frame)) else {
+        LAST_NO_TOKEN.store(true, Relaxed);
         once!(warn, frame, "Streamline: no frame token");
         return (false, None);
     };
+    LAST_NO_TOKEN.store(false, Relaxed);
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let inputs = crate::dlssfg::for_streamline(wanted != 0);
     let (previous_sizes, now) = {
@@ -1263,7 +1402,7 @@ pub(crate) fn before_present(
     }
     let Some(functions) = FUNCTIONS.get() else { return };
     PRESENTS.fetch_add(1, Relaxed);
-    let wanted = crate::dlssfg::asked_count();
+    let wanted = if crate::dlssfg::dlss_chosen() { crate::dlssfg::asked_count() } else { 0 };
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = guard.get_or_insert_with(State::default);
     if frame == 0 {
@@ -1272,6 +1411,8 @@ pub(crate) fn before_present(
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
         switch(functions, state, false, wanted, size, format);
+        drop(guard);
+        note_why(if wanted == 0 { PresentWhy::NotAsked } else { PresentWhy::NoReflexFrame });
         return;
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
@@ -1289,18 +1430,38 @@ pub(crate) fn before_present(
         );
         GAVE_UP.store(true, Release);
         FG_PER.store(1, Relaxed);
+        drop(guard);
+        note_why(PresentWhy::SetRefused);
         return;
     }
-    if wanted != 0 && !state.on {
-        let why = if !tagged {
-            crate::fgresume::Why::NoWorld
-        } else if !dlssg_result_ok(state.last_set) {
-            crate::fgresume::Why::Refused(state.last_set)
+    if !state.on {
+        let diag_why = if wanted == 0 {
+            PresentWhy::NotAsked
+        } else if LAST_NO_TOKEN.swap(false, Relaxed) {
+            PresentWhy::NoToken
+        } else if !state.had_inputs {
+            PresentWhy::NoInputs
+        } else if !tagged {
+            PresentWhy::InputsRefused
+        } else if !enable || cycling {
+            PresentWhy::Held
         } else {
-            crate::fgresume::Why::Failed
+            PresentWhy::SetRefused
         };
+        let watch_why = (wanted != 0).then(|| {
+            if !tagged {
+                crate::fgresume::Why::NoWorld
+            } else if !dlssg_result_ok(state.last_set) {
+                crate::fgresume::Why::Refused(state.last_set)
+            } else {
+                crate::fgresume::Why::Failed
+            }
+        });
         drop(guard);
-        note_watch(Some(why), tagged);
+        note_why(diag_why);
+        if let Some(why) = watch_why {
+            note_watch(Some(why), tagged);
+        }
     }
 }
 
@@ -1380,6 +1541,7 @@ fn switch(
     // SAFETY: filled options for viewport 0, on the presenting thread.
     let code = unsafe { set_options(&viewport, &options) };
     state.last_set = code;
+    SET_CODE.store(code, Relaxed);
     tracing::info!(
         on,
         restart,
@@ -1433,9 +1595,15 @@ pub(crate) fn after_present(swap_chain: &IDXGISwapChain3) {
         );
     }
     if !dlssg_result_ok(code) {
+        note_why(PresentWhy::StateUnread);
         note_watch(Some(crate::fgresume::Why::NoState(code)), true);
         return;
     }
+    note_why(if state.num_frames_actually_presented > 1 {
+        PresentWhy::Generating
+    } else {
+        PresentWhy::ShowsNone
+    });
     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
     if state.num_frames_actually_presented > 1 {
@@ -1787,6 +1955,9 @@ pub(crate) fn generating() -> u32 {
 
 /// For the layer's menu: what Streamline does, or why it does not.
 pub(crate) fn status() -> Option<String> {
+    if !crate::dlssfg::dlss_chosen() && generating() == 0 {
+        return None;
+    }
     if !backend_streamline() && !live() && WHY_NOT.get().is_none() {
         return None;
     }
@@ -1921,5 +2092,25 @@ mod slfg_stability_tests {
         assert_eq!(parse_rsync_iflip("[RSYNC] fullscreen iFlip is 1"), Some(true));
         assert_eq!(parse_rsync_iflip("[RSYNC] fullscreen iFlip is 0"), Some(false));
         assert_eq!(parse_rsync_iflip("unrelated streamline log"), None);
+
+        // Periodic 600-present diagnostic tally (`03-gimzzy 6a1c900`).
+        let mut counts = [0u32; WHY_TEXT.len()];
+        counts[PresentWhy::Generating as usize] = 2;
+        counts[PresentWhy::ShowsNone as usize] = 598;
+        assert_eq!(report_why(&counts), "2 generating; 598 on: DLSS-G shows no generated frame");
+
+        // Multi-GPU adapter selection skips software adapters and falls back to output order.
+        let sw = Adapter {
+            name: "WARP".into(),
+            luid: LUID { LowPart: 1, HighPart: 0 },
+            flags: DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32,
+        };
+        let dgpu = Adapter { name: "RTX".into(), luid: LUID { LowPart: 2, HighPart: 0 }, flags: 0 };
+        let igpu = Adapter { name: "iGPU".into(), luid: LUID { LowPart: 3, HighPart: 0 }, flags: 0 };
+        assert_eq!(host_adapter(vec![sw.clone(), dgpu.clone()], || vec![igpu.clone()]), Some(dgpu));
+        assert_eq!(host_adapter(vec![sw], || vec![igpu.clone()]), Some(igpu));
+        assert_eq!(unsupported_hint(abi::RESULT_DRIVER_OUT_OF_DATE, None), " (update the NVIDIA driver)");
+        assert!(!unsupported_hint(abi::RESULT_OS_DISABLED_HWS, None).is_empty());
+        assert_eq!(unsupported_hint(abi::RESULT_OK, None), "");
     }
 }
