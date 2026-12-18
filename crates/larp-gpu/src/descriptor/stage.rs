@@ -1399,6 +1399,11 @@ enum KeptFast {
         resource: usize,
         #[cfg_attr(feature = "diagnostics", allow(dead_code))]
         placed: bool,
+        /// Precomputed `(copy.flags() & RT_DS_UAV) == 0 && copy.rest().is_none()`
+        /// (both immutable on `HostTexture`), avoiding cold `HostTexture` field loads
+        /// in `draw::readable_staged`. Fits in trailing padding (`size_of == 32`).
+        #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+        no_write_or_rest: bool,
     },
 }
 
@@ -3477,6 +3482,7 @@ pub(crate) enum StagedFast<'a> {
         resource: usize,
         copy: &'a Arc<crate::resource::HostTexture>,
         placed: bool,
+        no_write_or_rest: bool,
     },
     Texture {
         view: &'a View,
@@ -3555,11 +3561,12 @@ impl Taken {
                     KeptFast::Buffer { shadow, address, len } => {
                         return StagedFast::Buffer { shadow, address: *address, len: *len };
                     }
-                    KeptFast::ShaderTexture { copy, resource, placed } if is_srv => {
+                    KeptFast::ShaderTexture { copy, resource, placed, no_write_or_rest } if is_srv => {
                         return StagedFast::ShaderTexture {
                             resource: *resource,
                             copy,
                             placed: *placed,
+                            no_write_or_rest: *no_write_or_rest,
                         };
                     }
                     _ => {}
@@ -3582,6 +3589,25 @@ impl Taken {
                     StagedFast::Other { view: &f.view }
                 }
             }
+        }
+    }
+
+    /// Prefetches the underlying `Shadow` or `HostTexture` CL0 pointer carried by
+    /// `KeptFast` so `draw::readable_staged` overlaps its L3/DRAM fetch with
+    /// `Seen` checks and call setup.
+    #[cfg(not(feature = "diagnostics"))]
+    #[inline(always)]
+    pub(crate) fn prefetch_target(&self) {
+        #[cfg(target_arch = "x86_64")]
+        if let Shows::Kept(k) = self.shows {
+            let k = live_ref(k);
+            let ptr: *const u8 = match &k.fast {
+                KeptFast::Buffer { shadow, .. } => Arc::as_ptr(shadow).cast(),
+                KeptFast::ShaderTexture { copy, .. } => Arc::as_ptr(copy).cast(),
+                KeptFast::None => return,
+            };
+            // SAFETY: `prefetcht0` is an architectural hint that never faults.
+            unsafe { core::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), core::arch::x86_64::_MM_HINT_T0) };
         }
     }
 
@@ -4845,10 +4871,13 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         && let Some(copy) = tex.side.copy.as_ref()
         && let View::Shader(resource, _) = tex.placed.as_ref().unwrap_or(&view)
     {
+        const RT_DS_UAV: u32 = 0x1 | 0x2 | 0x8;
+        let no_write_or_rest = (copy.flags() & RT_DS_UAV) == 0 && copy.rest().is_none();
         KeptFast::ShaderTexture {
             copy: Arc::clone(copy),
             resource: *resource,
             placed: tex.placed.is_some(),
+            no_write_or_rest,
         }
     } else {
         KeptFast::None
