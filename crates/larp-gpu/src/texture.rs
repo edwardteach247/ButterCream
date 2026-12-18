@@ -439,7 +439,9 @@ pub(crate) fn alias(list: &HostList, placed: This, owner: crate::resource::Textu
     if !first && !written && !alias_dirty {
         return true;
     }
-    crate::barriers::loom_work(list);
+    if to_copy.rest().is_some() {
+        crate::barriers::loom_work(list);
+    }
     crate::list::uses(list, placed, COPY_DEST);
     // Texture-to-texture alias copy never writes any indirect-argument buffer.
     crate::formatviews::add(crate::formatviews::N::Copies, 1);
@@ -476,13 +478,17 @@ pub(crate) fn alias(list: &HostList, placed: This, owner: crate::resource::Textu
                 );
             }
             list.mark_gpu_work();
-            if crate::amdgen::remap_sync_active() {
-                crate::barriers::sync_wait(list);
-            }
             let (mut there, mut back) = crate::barriers::bracket_layer_copy(list, &from_copy, None);
             let (to_before, to_after) = alias_dest_barriers(list, &to_copy);
             there.extend(to_before);
-            crate::barriers::record_textures7(&list.list7, &there);
+            if crate::amdgen::remap_sync_active() {
+                crate::barriers::loom_work(list);
+                crate::barriers::sync_wait(list);
+                crate::barriers::record_textures7(&list.list7, &there);
+            } else if !crate::barriers::loom_flush_with_textures(list, &there) {
+                crate::barriers::loom_work(list);
+                crate::barriers::record_textures7(&list.list7, &there);
+            }
             // SAFETY: an open list and live compatible textures in COPY_SOURCE/COPY_DEST.
             unsafe { list.list.CopyResource(to, from) };
             back.extend(to_after);
@@ -546,12 +552,16 @@ pub(crate) fn alias(list: &HostList, placed: This, owner: crate::resource::Textu
                 );
             }
             list.mark_gpu_work();
-            if crate::amdgen::remap_sync_active() {
-                crate::barriers::sync_wait(list);
-            }
             let (there, mut back) = crate::barriers::bracket_layer_copy(list, &from_copy, None);
             let (to_before, to_after) = alias_dest_barriers(list, &to_copy);
-            crate::barriers::record_textures7(&list.list7, &there);
+            if crate::amdgen::remap_sync_active() {
+                crate::barriers::loom_work(list);
+                crate::barriers::sync_wait(list);
+                crate::barriers::record_textures7(&list.list7, &there);
+            } else if !crate::barriers::loom_flush_with_textures(list, &there) {
+                crate::barriers::loom_work(list);
+                crate::barriers::record_textures7(&list.list7, &there);
+            }
             // SAFETY: an open list and live resources; the buffer is as big as
             // the footprints and rests in the common state between copies.
             unsafe {

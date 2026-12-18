@@ -106,8 +106,9 @@ mod s3_fastclear_test;
 
 pub(crate) use loom::ListState as LoomState;
 pub(crate) use loom::{
-    dispatch as loom_dispatch, dispatch_raytracing as loom_dispatch_raytracing, layer as loom_layer,
-    opened as loom_opened, second as loom_second, work as loom_work,
+    dispatch as loom_dispatch, dispatch_raytracing as loom_dispatch_raytracing,
+    flush_with_textures as loom_flush_with_textures, layer as loom_layer, opened as loom_opened,
+    second as loom_second, work as loom_work,
 };
 pub(crate) use rtpar::{
     Prep as RtPrep, defer as rt_defer, on as rt_parallel, prepare as rt_prepare,
@@ -2459,14 +2460,16 @@ pub(crate) fn layout_default_access_sync(layout: u32) -> (u32, u32) {
         }
         LAYOUT_DIRECT_GENERIC_READ => (ACCESS_COMMON, SYNC_ALL),
         LAYOUT_RENDER_TARGET => (ACCESS_RENDER_TARGET, SYNC_RENDER_TARGET),
-        LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS => {
-            (ACCESS_UNORDERED_ACCESS, SYNC_ALL)
+        LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS => {
+            (ACCESS_UNORDERED_ACCESS, SYNC_ALL_SHADING | SYNC_CLEAR_UAV)
+        }
+        LAYOUT_COMPUTE_UNORDERED_ACCESS => {
+            (ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | SYNC_CLEAR_UAV)
         }
         LAYOUT_DEPTH_STENCIL_WRITE => (ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ, SYNC_DEPTH_STENCIL),
         LAYOUT_DEPTH_STENCIL_READ => (ACCESS_DEPTH_STENCIL_READ, SYNC_DEPTH_STENCIL),
-        LAYOUT_SHADER_RESOURCE | LAYOUT_DIRECT_SHADER_RESOURCE | LAYOUT_COMPUTE_SHADER_RESOURCE => {
-            (ACCESS_SHADER_RESOURCE, SYNC_ALL_SHADING)
-        }
+        LAYOUT_SHADER_RESOURCE | LAYOUT_DIRECT_SHADER_RESOURCE => (ACCESS_SHADER_RESOURCE, SYNC_ALL_SHADING),
+        LAYOUT_COMPUTE_SHADER_RESOURCE => (ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING | SYNC_RAYTRACING),
         LAYOUT_COPY_SOURCE | LAYOUT_DIRECT_COPY_SOURCE | LAYOUT_COMPUTE_COPY_SOURCE => (ACCESS_COPY_SOURCE, SYNC_COPY),
         LAYOUT_COPY_DEST | LAYOUT_DIRECT_COPY_DEST | LAYOUT_COMPUTE_COPY_DEST => (ACCESS_COPY_DEST, SYNC_COPY),
         LAYOUT_RESOLVE_SOURCE => (ACCESS_RESOLVE_SOURCE, SYNC_RESOLVE),
@@ -2534,14 +2537,18 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
 }
 
 /// Returns `(sync, access)` for transitioning out of and back into `layout` inside [`around`].
-/// Concrete single-purpose non-UAV layouts use [`layout_default_access_sync`] to avoid
-/// unnecessary `SYNC_ALL` / `go_idle` stalls; `UNDEFINED`, `*COMMON`, `*GENERIC_READ`, and
-/// `*UNORDERED_ACCESS` stay conservative.
+/// Concrete single-purpose layouts (including `*UNORDERED_ACCESS`, which only permits
+/// `ACCESS_UNORDERED_ACCESS` on shading + clear-UAV stages) use [`layout_default_access_sync`]
+/// to avoid unnecessary `SYNC_ALL` / `go_idle` stalls; `UNDEFINED`, `*COMMON`, and
+/// `*GENERIC_READ` stay conservative.
 #[inline]
 fn around_layout_sync_access(layout: u32) -> (u32, u32) {
     match layout {
         LAYOUT_UNDEFINED => (UNDEFINED_SYNC, ACCESS_NO_ACCESS),
         LAYOUT_RENDER_TARGET
+        | LAYOUT_UNORDERED_ACCESS
+        | LAYOUT_DIRECT_UNORDERED_ACCESS
+        | LAYOUT_COMPUTE_UNORDERED_ACCESS
         | LAYOUT_DEPTH_STENCIL_WRITE
         | LAYOUT_DEPTH_STENCIL_READ
         | LAYOUT_SHADER_RESOURCE
@@ -10040,17 +10047,31 @@ mod device_copy_source_tests {
         assert_eq!(r.kept, vec![super::FULL]);
         // Packed `CopyLut` stays at 1 KiB (16 B/entry * 64).
         assert_eq!(std::mem::size_of::<super::CopyLut>(), 1024);
-        // `around_layout_sync_access` narrows concrete non-UAV layouts while keeping
-        // UNDEFINED, *COMMON, *GENERIC_READ, and *UNORDERED_ACCESS conservative.
+        // `around_layout_sync_access` narrows concrete single-purpose layouts (including
+        // `*UNORDERED_ACCESS`) while keeping UNDEFINED, *COMMON, and *GENERIC_READ conservative.
         assert_eq!(super::around_layout_sync_access(LAYOUT_UNDEFINED), (super::UNDEFINED_SYNC, ACCESS_NO_ACCESS));
         assert_eq!(super::around_layout_sync_access(LAYOUT_RENDER_TARGET), (super::SYNC_RENDER_TARGET, super::ACCESS_RENDER_TARGET));
         assert_eq!(super::around_layout_sync_access(LAYOUT_SHADER_RESOURCE), (SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE));
+        assert_eq!(
+            super::around_layout_sync_access(super::LAYOUT_COMPUTE_SHADER_RESOURCE),
+            (SYNC_COMPUTE_SHADING | super::SYNC_RAYTRACING, ACCESS_SHADER_RESOURCE)
+        );
         assert_eq!(super::around_layout_sync_access(super::LAYOUT_COPY_SOURCE), (SYNC_COPY, super::ACCESS_COPY_SOURCE));
         assert_eq!(super::around_layout_sync_access(LAYOUT_COMMON), (SYNC_ALL, ACCESS_COMMON));
         assert_eq!(super::around_layout_sync_access(LAYOUT_GENERIC_READ), (SYNC_ALL, ACCESS_COMMON));
         assert_eq!(super::around_layout_sync_access(LAYOUT_DIRECT_GENERIC_READ), (SYNC_ALL, ACCESS_COMMON));
-        assert_eq!(super::around_layout_sync_access(LAYOUT_UNORDERED_ACCESS), (SYNC_ALL, ACCESS_COMMON));
-        assert_eq!(super::around_layout_sync_access(LAYOUT_DIRECT_UNORDERED_ACCESS), (SYNC_ALL, ACCESS_COMMON));
+        assert_eq!(
+            super::around_layout_sync_access(LAYOUT_UNORDERED_ACCESS),
+            (SYNC_ALL_SHADING | super::SYNC_CLEAR_UAV, ACCESS_UNORDERED_ACCESS)
+        );
+        assert_eq!(
+            super::around_layout_sync_access(LAYOUT_DIRECT_UNORDERED_ACCESS),
+            (SYNC_ALL_SHADING | super::SYNC_CLEAR_UAV, ACCESS_UNORDERED_ACCESS)
+        );
+        assert_eq!(
+            super::around_layout_sync_access(super::LAYOUT_COMPUTE_UNORDERED_ACCESS),
+            (SYNC_COMPUTE_SHADING | super::SYNC_RAYTRACING | super::SYNC_CLEAR_UAV, ACCESS_UNORDERED_ACCESS)
+        );
         // `Global::known` bitwise fast path accepts valid masks and `ACCESS_NO_ACCESS`, rejects unknown bits.
         assert!(Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE] }.known());
         assert!(!Global { sync: [SYNC_ALL, 0x0800_0000], access: [ACCESS_COMMON, ACCESS_COMMON] }.known());
