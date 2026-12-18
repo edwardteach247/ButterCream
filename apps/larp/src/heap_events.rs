@@ -1069,7 +1069,7 @@ fn setter_stripe(material: usize) -> usize {
 
 /// A setter of the material's instances in flight on this thread, from
 /// before its function to after its announcement.
-struct Setting(usize);
+struct Setting(&'static AtomicU64);
 
 impl Setting {
     /// Entered before the title's function: the increment is a locked
@@ -1078,8 +1078,8 @@ impl Setting {
     /// (the handle's store, the stamp's test).
     #[inline]
     fn new(material: usize) -> Self {
-        let stripe = setter_stripe(material);
-        SETTERS.stripes[stripe].0.fetch_add(EPOCH_ONE | 1, Ordering::SeqCst);
+        let stripe = &SETTERS.stripes[setter_stripe(material)].0;
+        stripe.fetch_add(EPOCH_ONE | 1, Ordering::SeqCst);
         Setting(stripe)
     }
 }
@@ -1088,7 +1088,7 @@ impl Drop for Setting {
     /// Left after the setter's announcement is queued.
     #[inline]
     fn drop(&mut self) {
-        let prev = SETTERS.stripes[self.0].0.fetch_sub(1, Ordering::SeqCst);
+        let prev = self.0.fetch_sub(1, Ordering::SeqCst);
         if (prev as u32) == 1 && SETTERS.waiters.load(Ordering::SeqCst) > 0 {
             let _g = SETTERS.wait_lock.lock().unwrap_or_else(PoisonError::into_inner);
             SETTERS.done.notify_all();
@@ -1100,9 +1100,8 @@ impl Drop for Setting {
 /// waits until no setter of that stripe is in flight (its announcement is queued).
 #[cold]
 #[inline(never)]
-fn setters_done(stripe_idx: usize) {
+fn setters_done(stripe: &'static AtomicU64) {
     seen(BIND_WHILE_SETTING, 1);
-    let stripe = &SETTERS.stripes[stripe_idx].0;
     if (stripe.load(Ordering::SeqCst) as u32) == 0 {
         return;
     }
@@ -1159,16 +1158,14 @@ extern "system" fn material_created(material: usize) -> u64 {
 extern "system" fn material_param_set(material: usize, param: usize, source: usize, size: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { original(MATERIAL_SET_PARAM) };
-    if !heapfeed::on() {
+    // A byte, in the low byte of its register; parameter 0 writes nothing.
+    let param_byte = param & 0xff;
+    if param_byte == 0 || !heapfeed::on() {
         return original(material, param, source, size);
     }
     let _setting = Setting::new(material);
     let result = original(material, param, source, size);
-    // A byte, in the low byte of its register.
-    let param = param & 0xff;
-    if param != 0
-        && let Some((t, _)) = TABLE.get()
-    {
+    if let Some((t, _)) = TABLE.get() {
         let m = &t.materials;
         // SAFETY: the material the title passed, alive at the return: its
         // shader's parameter table (read only when not 0) and the block it
@@ -1177,7 +1174,7 @@ extern "system" fn material_param_set(material: usize, param: usize, source: usi
             if let Some(of) = instances(t, material).filter(|of| of.handles != 0) {
                 let params: usize = load(of.shader + m.params_at);
                 if params != 0 {
-                    let k = load::<u16>(params + m.param_stride * (param - 1) + m.param_block_at);
+                    let k = load::<u16>(params + m.param_stride * (param_byte - 1) + m.param_block_at);
                     block_written(t, &of, usize::from(k));
                 }
             }
@@ -1285,10 +1282,10 @@ unsafe fn announce_material_written(ptr: usize, bytes: usize) {
 
 #[cold]
 #[inline(never)]
-extern "C" fn material_binding_sync_cold(stripe_idx: usize) {
+extern "C" fn material_binding_sync_cold(stripe: &'static AtomicU64) {
     fence(Ordering::SeqCst);
-    if (SETTERS.stripes[stripe_idx].0.load(Ordering::Relaxed) as u32) != 0 {
-        setters_done(stripe_idx);
+    if (stripe.load(Ordering::Relaxed) as u32) != 0 {
+        setters_done(stripe);
     }
 }
 
@@ -1365,7 +1362,7 @@ extern "system" fn material_binding_fallback_cold(material: usize, ctx: usize, d
             return result;
         }
     }
-    material_binding_sync_cold(stripe_idx);
+    material_binding_sync_cold(stripe);
     result
 }
 
@@ -1376,20 +1373,38 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        if descriptor == 0 || !heapfeed::on() || !larp_recomp::render::material_bind_enabled() {
-            return material_binding_fallback_cold(material, ctx, descriptor);
-        }
-        // Overlap `material` and `descriptor` cache-line fetches with the stripe atomic load.
+        let stripe = &SETTERS.stripes[setter_stripe(material)].0;
+        // Start fetching `material`, `descriptor`, and `stripe` immediately so
+        // their L2/L3 latency overlaps with the enable checks below.
         #[cfg(target_arch = "x86_64")]
-        // SAFETY: x86-64 always guarantees SSE (`_mm_prefetch` is a non-faulting hint).
+        // SAFETY: x86-64 guarantees SSE (`_mm_prefetch` is a non-faulting hint).
         unsafe {
             use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
             _mm_prefetch(material as *const i8, _MM_HINT_T0);
             _mm_prefetch(descriptor as *const i8, _MM_HINT_T0);
+            _mm_prefetch((stripe as *const AtomicU64).cast::<i8>(), _MM_HINT_T0);
         }
-        let stripe_idx = setter_stripe(material);
-        let stripe = &SETTERS.stripes[stripe_idx].0;
-        let before = stripe.load(Ordering::Relaxed);
+        if material == 0 || descriptor == 0 || !heapfeed::on() || !larp_recomp::render::material_bind_enabled() {
+            return material_binding_fallback_cold(material, ctx, descriptor);
+        }
+        // `Acquire` emits a plain `mov` on x86-64 while preventing LLVM from hoisting
+        // `*(mat)` / `*(mat + 0x30)` ahead of the `before` epoch snapshot.
+        let before = stripe.load(Ordering::Acquire);
+        // Hide the dependent `mat -> m0` and `mat+0x30 -> buf_tbl` pointer chases
+        // behind `IMAGE_BASE`, `FRAME_STAMP`, and `*descriptor` loads in the fused callee.
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `material != 0` and `recomp_bind_shader_material_params_fused`
+        // unconditionally reads `*(mat)` and `*(mat + 0x30)` on entry; `_mm_prefetch`
+        // never faults even if either target pointer is null.
+        unsafe {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            let mat = material as *const u8;
+            let m0 = *(mat as *const *const i8);
+            let buf_tbl = *(mat.add(0x30) as *const *const i8);
+            _mm_prefetch(m0, _MM_HINT_T0);
+            _mm_prefetch(buf_tbl, _MM_HINT_T0);
+            _mm_prefetch(buf_tbl.wrapping_add(64), _MM_HINT_T0);
+        }
         // Fused single-pass bind + unstamped material announcement (eliminates double
         // walk of `mat -> shader -> handles` and `descriptor` bytecode stream).
         let saw_zero = unsafe {
@@ -1406,7 +1421,7 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
                 return 0;
             }
         }
-        material_binding_sync_cold(stripe_idx);
+        material_binding_sync_cold(stripe);
         0
     }
 }
