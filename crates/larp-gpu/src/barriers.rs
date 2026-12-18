@@ -4255,6 +4255,12 @@ pub(crate) enum Wait {
     TextureCopyBefore,
     /// After a texture-involved copy on the card (`CopyTextureRegion`): always full `SYNC_ALL`.
     TextureCopyAfter,
+    /// After `CS_DistanceWindowEmissivesCulling` (`a1f6cdf8874960a9`, `02-larpcity e06dad52`,
+    /// W11A-5): orders its window visibility list and draw arguments before later queue work.
+    WindowVisibility,
+    /// After the DOF temporal resolve compute dispatch (`c89f7bd38af4f529`) on native Windows
+    /// NVIDIA Blackwell (`47-clancy-larp dc046a0`, W11A-6), before typed history SRV reads.
+    BlackwellDofAfter,
     /// Before the byte dump's copies (`LARP_DUMP_DRAW_BYTES`).
     #[cfg(feature = "diagnostics")]
     Dump,
@@ -4325,6 +4331,14 @@ impl Wait {
             Wait::BufferCopyAfter | Wait::TextureCopyAfter => {
                 Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] }
             }
+            Wait::WindowVisibility => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+            },
+            Wait::BlackwellDofAfter => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            },
             #[cfg(feature = "diagnostics")]
             Wait::Dump if copy_source => COPY_SOURCE_WAIT,
             #[cfg(feature = "diagnostics")]
@@ -4348,6 +4362,8 @@ impl Wait {
             Wait::BufferCopyAfter => "after a buffer copy on the card",
             Wait::TextureCopyBefore => "before a texture copy on the card",
             Wait::TextureCopyAfter => "after a texture copy on the card",
+            Wait::WindowVisibility => "after the window visibility dispatch",
+            Wait::BlackwellDofAfter => "after Blackwell DOF temporal resolve",
             Wait::Dump => "before the dump's copies of the draw above",
         }
     }
@@ -4358,6 +4374,8 @@ impl Wait {
             Wait::BufferCopyBefore | Wait::TextureCopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::BufferCopyAfter | Wait::TextureCopyAfter => stats::SITE_COPY_AFTER,
+            Wait::WindowVisibility => stats::SITE_WINDOW_VISIBILITY,
+            Wait::BlackwellDofAfter => stats::SITE_BLACKWELL_DOF_AFTER,
             Wait::Dump => stats::SITE_DUMP,
         }
     }
@@ -7250,6 +7268,29 @@ pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
     recorded(list, stats::SITE_SYNC);
 }
 
+/// Records a full global barrier (`SYNC_ALL` / `ACCESS_COMMON`, [`FULL`]) on
+/// `list`, flushing any buffered loom barriers cleanly: orders the
+/// far-structure ray-tracing gathers on AMD RDNA 2/3/4 and Intel Arc
+/// (`crate::rtgather`, `45-larp-frontier 44bb4db`, W11A-11).
+#[cold]
+#[inline(never)]
+pub(crate) fn full(list: &HostList) {
+    #[cfg(feature = "diagnostics")]
+    {
+        list.note_op(|| format!("wait (ours, around RT gather): global {}", FULL.text()));
+        recorded(list, stats::SITE_SYNC);
+        crate::passes::by(stats::SITE_SYNC);
+    }
+    list.mark_gpu_barrier_work();
+    list.note_barriers(&[FULL], &[], &[]);
+    list.set_stage_state(advance_stage_state_on_global(list.stage_state(), FULL));
+    if loom::flush_with_global(list, FULL) {
+        return;
+    }
+    loom::work(list);
+    record(&list.list7, &[FULL], &[], &[]);
+}
+
 /// W4A (`crate::cullfirst::cull_wait_chain`): inserts a full global barrier
 /// before/after culling compute shaders when `LARP_CULL_WAIT_CHAIN=1` (diagnostic
 /// mode verifying whether a culling chain races with downstream mesh/draw work).
@@ -7751,7 +7792,9 @@ pub(crate) mod stats {
     pub(crate) const SYNC_DECODED_NARROWED: usize = 35;
     pub(crate) const BUFFER_RAR_ELIDED: usize = 36;
     pub(crate) const BUFFER_WAR_NARROWED: usize = 37;
-    const COUNTERS: usize = 38;
+    pub(crate) const SITE_WINDOW_VISIBILITY: usize = 38;
+    pub(crate) const SITE_BLACKWELL_DOF_AFTER: usize = 39;
+    const COUNTERS: usize = 40;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -7925,7 +7968,7 @@ pub(crate) mod stats {
         tracing::debug!(
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
              {:.1} after copies on the card, {:.1} before the dump's copies, {:.1} for pipeline syncs, {:.1} after a \
-             clamp; {:.1} of these between \
+             clamp, {:.1} after window visibility, {:.1} after Blackwell DOF; {:.1} of these between \
              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
              syncs seen: {:.1} 0x420, {:.1} 0x418",
             c[SITE_TITLE],
@@ -7935,6 +7978,8 @@ pub(crate) mod stats {
             c[SITE_DUMP],
             c[SITE_SYNC],
             c[SITE_CLAMP_AFTER],
+            c[SITE_WINDOW_VISIBILITY],
+            c[SITE_BLACKWELL_DOF_AFTER],
             c[BETWEEN_DRAWS],
             c[SYNC_420],
             c[SYNC_418],
@@ -7945,6 +7990,19 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod scoped_copy_tests {
     use super::*;
+
+    #[test]
+    fn window_visibility_and_blackwell_dof_wait_barriers() {
+        let win = Wait::WindowVisibility.global_for_mode(false, false, false);
+        assert_eq!(win.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL]);
+        assert_eq!(win.access, [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
+        assert_eq!(Wait::WindowVisibility.global_for_mode(true, true, true), win);
+
+        let dof = Wait::BlackwellDofAfter.global_for_mode(false, false, false);
+        assert_eq!(dof.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING]);
+        assert_eq!(dof.access, [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE]);
+        assert_eq!(Wait::BlackwellDofAfter.global_for_mode(true, true, true), dof);
+    }
 
     #[test]
     fn scoped_buffer_copy_wait_omits_rt_ds_and_keeps_texture_full() {

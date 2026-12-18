@@ -1429,15 +1429,12 @@ pub(crate) struct HostPipeline {
     pub(crate) post_temporal_barrier: bool,
     /// Precomputed: `a1f6cdf8874960a9` (`CS_DistanceWindowEmissivesCulling`,
     /// `larpcity/larp e06dad52`, W11A-5) so `draw.rs` avoids per-dispatch string compares.
-    #[allow(dead_code)]
     pub(crate) window_visibility_barrier: bool,
     /// Precomputed: `3592426e3e9142d8` far-structure primary RT gather tracing RTAS
     /// (`cuddlyblanket/larp-frontier 44bb4db` / `ka1qux/clancy-larp de8f57a`, W11A-11).
-    #[allow(dead_code)]
     pub(crate) rt_gather_primary_far: bool,
     /// Precomputed: `b58eb3ca6ee46427` far-structure irradiance RT gather tracing RTAS
     /// (`cuddlyblanket/larp-frontier 44bb4db` / `ka1qux/clancy-larp de8f57a`, W11A-11).
-    #[allow(dead_code)]
     pub(crate) rt_gather_irradiance_far: bool,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
