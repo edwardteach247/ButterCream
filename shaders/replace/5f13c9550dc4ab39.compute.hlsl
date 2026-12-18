@@ -81,7 +81,6 @@ struct SPIRV_Cross_Input
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
-groupshared uint _41[512];
 static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _531;
 
 void comp_main()
@@ -179,7 +178,6 @@ void comp_main()
         float _472 = 0.5f + float((_288 <= _423) ? (_423 - _288) : _423);
         float _473 = 0.5f + float((_343 <= (_418 ? (_415 - _343) : _415)) ? (1u + _421) : _421);
         float _474 = _469 * _346;
-        _41[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
         float _481 = _472 * _349;
         float _485 = _473 * _349;
         float _492 = 0.0f - asfloat(heap_ByteAddressBuffer(_304).Load<uint>((min(((_323 < _313) ? 276u : _323), 2147483584u) >> 2u) * 4 + 0));
