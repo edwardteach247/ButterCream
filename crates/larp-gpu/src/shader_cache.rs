@@ -276,7 +276,6 @@ pub(crate) fn dir() -> Option<PathBuf> {
 
 /// Drains pending asynchronous shader-cache writes (bounded 2 s wait) for
 /// process shutdown (`W11C-8b`).
-#[allow(dead_code)]
 pub(crate) fn flush() {
     if let Some(cache) = CACHE.get() {
         cache.flush();

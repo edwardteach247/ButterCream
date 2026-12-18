@@ -5374,6 +5374,38 @@ fn create() -> windows::core::Result<Host> {
             Type: crate::queues::compute_type(),
             ..Default::default()
         })?;
+        // W11D-7f: probe native 16-bit FP arithmetic once on the host device before any
+        // shader translation or warm-manifest load (honoring `LARP_HOST_NATIVE16`).
+        {
+            let asked = larp_shader::emit::native16_env_override();
+            let checked = if asked == Some(false) || !larp_shader::emit::host_native_16bit() {
+                Some(false)
+            } else {
+                let res = larp_shader::emit::fp16_probe::check(&device, Some(&compute));
+                if let Err(ref err) = res {
+                    let removed = device.GetDeviceRemovedReason();
+                    if larp_shader::emit::native_f16_asked() {
+                        tracing::warn!(
+                            error = %err,
+                            device_removed = ?removed,
+                            "fp16 probe failed; disabling native f16 shader lowering"
+                        );
+                    } else {
+                        tracing::debug!(error = %err, device_removed = ?removed, "fp16 probe failed");
+                    }
+                }
+                Some(res.is_ok())
+            };
+            let resolved = larp_shader::emit::resolve_host_native16(checked, asked);
+            larp_shader::emit::set_host_native16(resolved);
+            tracing::info!(
+                resolved,
+                checked = ?checked,
+                asked = ?asked,
+                hw_native_16bit = larp_shader::emit::host_native_16bit(),
+                "host native f16 probe"
+            );
+        }
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let compute_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let uma: Option<bool> = {

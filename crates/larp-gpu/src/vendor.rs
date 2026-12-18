@@ -346,6 +346,7 @@ pub(crate) fn at_device(device: &ID3D12Device) {
     larp_shader::emit::set_host_vendor(desc.VendorId);
     larp_shader::emit::set_host_nvidia(desc.VendorId == NVIDIA);
     larp_shader::emit::set_host_amd(desc.VendorId == AMD);
+    larp_shader::emit::amd::set_host_gpu(desc.VendorId, desc.DeviceId);
     larp_shader::emit::set_host_native_16bit(caps.native_16bit);
     larp_shader::emit::set_host_shader_model(caps.shader_model);
     larp_shader::emit::set_host_rt_tier(caps.rt_tier);
