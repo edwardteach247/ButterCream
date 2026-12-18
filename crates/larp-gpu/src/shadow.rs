@@ -2938,6 +2938,7 @@ impl Shadow {
     /// Notes that a `HostList` recorded a reference to this `direct` shadow
     /// (`Deferred::copies_held`), blocking in-place direct CPU overwrites until
     /// that list retires and clears.
+    #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn note_held(&self) {
         if !self.direct.is_null() {
