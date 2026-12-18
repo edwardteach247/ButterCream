@@ -964,9 +964,14 @@ impl PadActivity {
         self.stick_down[slot].store(false, Ordering::Relaxed);
     }
 
+    fn any_recent(&self, now: u64) -> bool {
+        self.until.iter().any(|until| now < until.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
     fn maps_keys(&self, mode: mouse::ControlsMode, ever_used: bool, now: u64) -> bool {
         match mode {
-            mouse::ControlsMode::Auto => !self.until.iter().any(|until| now < until.load(Ordering::Relaxed)),
+            mouse::ControlsMode::Auto => !self.any_recent(now),
             mouse::ControlsMode::Mnk => true,
             // Preserve the legacy keyboard stand-in in pad mode.
             mouse::ControlsMode::Pad => !ever_used,
@@ -974,10 +979,56 @@ impl PadActivity {
     }
 }
 
+static MIXED_INPUT_INIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MIXED_INPUT_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn parse_mixed_input_env(raw: Option<&str>, mode: mouse::ControlsMode) -> bool {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => mode != mouse::ControlsMode::Pad,
+    }
+}
+
+/// Whether mixed-input mode bypasses the 300 ms pad-to-KB+M lockout (`LARP_MIXED_INPUT=1|0`, #66).
+pub fn mixed_input_enabled() -> bool {
+    if !MIXED_INPUT_INIT.load(Ordering::Acquire) {
+        let on = parse_mixed_input_env(
+            std::env::var("LARP_MIXED_INPUT").ok().as_deref(),
+            mouse::controls_mode(),
+        );
+        MIXED_INPUT_ENABLED.store(on, Ordering::Relaxed);
+        MIXED_INPUT_INIT.store(true, Ordering::Release);
+    }
+    MIXED_INPUT_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Updates mixed-input lockout bypass at runtime (`#66`).
+pub fn set_mixed_input_enabled(on: bool) {
+    MIXED_INPUT_ENABLED.store(on, Ordering::Relaxed);
+    MIXED_INPUT_INIT.store(true, Ordering::Release);
+}
+
+fn mixed_maps_keys(mode: mouse::ControlsMode, mixed: bool, pad_recent: bool, ever_used: bool) -> bool {
+    match mode {
+        mouse::ControlsMode::Auto => mixed || !pad_recent,
+        mouse::ControlsMode::Mnk => true,
+        mouse::ControlsMode::Pad => !ever_used,
+    }
+}
+
 static ACTIVITY: PadActivity = PadActivity::new();
 
 fn maps_keys() -> bool {
-    ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
+    if mouse::live_disabled_by_user() {
+        return false;
+    }
+    mixed_maps_keys(
+        mouse::controls_mode(),
+        mixed_input_enabled(),
+        ACTIVITY.any_recent(now()),
+        HOST_PAD_USED.load(Ordering::Relaxed),
+    )
 }
 
 #[cfg(test)]
@@ -1541,13 +1592,14 @@ fn menu_input(
         .fold(0, |all, (_, action)| all | action);
     for pad in pads.iter().flatten() {
         // Controller toggle for the F10 settings menu:
-        // Xbox Guide / PS / Switch Home (`ae21fca`), View+Menu, or LB+RB+View.
+        // Xbox Guide / PS / Switch Home (`ae21fca`), and (when `LARP_OVERLAY_PAD_CHORD`
+        // is enabled, default ON) View+Menu or LB+RB+View.
         const CHORD_VIEW_MENU: u32 = VIEW | MENU;
         const CHORD_BUMPERS_VIEW: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
-        if (pad.buttons & GUIDE) != 0
-            || (pad.buttons & CHORD_VIEW_MENU) == CHORD_VIEW_MENU
-            || (pad.buttons & CHORD_BUMPERS_VIEW) == CHORD_BUMPERS_VIEW
-        {
+        let pad_chord = overlay_pad_chord_enabled()
+            && ((pad.buttons & CHORD_VIEW_MENU) == CHORD_VIEW_MENU
+                || (pad.buttons & CHORD_BUMPERS_VIEW) == CHORD_BUMPERS_VIEW);
+        if (pad.buttons & GUIDE) != 0 || pad_chord {
             held |= menu::TOGGLE;
         }
         held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
@@ -1800,6 +1852,7 @@ struct State {
     drop_pause: drop_pause::DropPause,
     takeover: takeover::Takeover,
     view_chords: [ViewChord; PADS],
+    pad_pressure: [mouse::PadPressure; PADS],
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
@@ -1901,6 +1954,7 @@ impl Hub {
                 drop_pause: Default::default(),
                 takeover: Default::default(),
                 view_chords: [ViewChord::default(); PADS],
+                pad_pressure: Default::default(),
                 taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -2136,27 +2190,57 @@ impl State {
         let mut events = std::mem::take(&mut self.pending);
         #[cfg(windows)]
         mouse::retake_after_release();
+        let pressure_mode = mouse::pad_partial_trigger_mode();
+        let pad_chord = overlay_pad_chord_enabled();
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
+            self.pad_pressure = Default::default();
             keys.clear();
         } else {
-            // `26-mandy` `ViewChord`: hold standalone View 100 ms so `View+Menu` /
-            // `LB+RB+View` F10 chords do not leak View (world map) to the title,
-            // handing back short taps for 150 ms.
             for (slot, pad) in pads.iter_mut().enumerate() {
                 match pad {
                     Some(p) => {
-                        p.buttons = self.view_chords[slot].step(p.buttons, p.buttons, now_inst);
+                        *p = self.pad_pressure[slot].apply(*p, pressure_mode, false);
+                        if pad_chord {
+                            // `26-mandy` `ViewChord`: hold standalone View 100 ms so `View+Menu` /
+                            // `LB+RB+View` F10 chords do not leak View (world map) to the title.
+                            p.buttons = self.view_chords[slot].step(p.buttons, p.buttons, now_inst);
+                        } else {
+                            self.view_chords[slot] = ViewChord::default();
+                        }
                     }
-                    None => self.view_chords[slot] = ViewChord::default(),
+                    None => {
+                        self.pad_pressure[slot] = mouse::PadPressure::default();
+                        self.view_chords[slot] = ViewChord::default();
+                    }
                 }
             }
         }
-        let mapped = !blocked && maps_keys();
+        let mnk_disabled = mouse::live_disabled_by_user();
+        let truekeys = mouse::truekeys_active();
+        if mnk_disabled {
+            // F10 M&K disabled (#86): release latched virtual pad/tap state immediately;
+            // keep keyboard keys unstripped when TrueKeys owns native PC input (#117).
+            if !truekeys {
+                keys.clear();
+            }
+            self.taps = Default::default();
+            mouse::clear_latched_input();
+        }
+        let mapped = !blocked && !mnk_disabled && maps_keys();
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
             // Relative mouse packets received during the other device's turn
             // must not all become one turn of the camera on hand-off.
-            mouse::discard_motion();
+            if mapped {
+                mouse::discard_motion();
+            } else {
+                if mnk_disabled {
+                    mouse::clear_latched_input();
+                } else {
+                    mouse::clear_latched_state();
+                }
+                self.taps = Default::default();
+            }
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
@@ -2267,11 +2351,38 @@ impl State {
     }
 }
 
+/// Whether `LARP_SDL` permits loading `SDL3.dll` (`0`/`off`/`false`/`no` skips SDL
+/// so controller faults can be isolated to XInput + native HID; `01-vodka 7fc23cf`).
+pub(super) fn sdl_allowed(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Whether controller `View+Menu` / `LB+RB+View` F10 chords and the 100 ms `ViewChord`
+/// delay are enabled (`LARP_OVERLAY_PAD_CHORD=0` disables the delay; default ON).
+fn overlay_pad_chord_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_OVERLAY_PAD_CHORD").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
+
 /// The host's input: tries SDL3 first (which now coexists with native PlayStation
 /// and Switch HID readers via `SDL_JOYSTICK_HIDAPI_PS4/PS5/SWITCH=0` + empty-slot
 /// merging), falling back to XInput + native PlayStation/Switch HID when `SDL3.dll`
-/// is unavailable.
+/// is unavailable or disabled via `LARP_SDL=0`.
 fn host() -> Box<dyn Source> {
+    let asked = std::env::var_os("LARP_SDL");
+    let asked = asked.as_deref().map(|v| v.to_string_lossy());
+    if !sdl_allowed(asked.as_deref()) {
+        grace::XINPUT_HOST.store(true, Ordering::Relaxed);
+        tracing::info!(
+            "host pads: XInput + native HID; LARP_SDL={} skips SDL3.dll",
+            asked.as_deref().unwrap_or_default().trim()
+        );
+        return Box::new(host::Host::default());
+    }
     match sdl::start() {
         Ok(sdl) => sdl,
         Err(why) => {
@@ -3116,7 +3227,8 @@ mod host {
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_DELETE, VK_DOWN, VK_INSERT,
+        VK_PRIOR, VK_RETURN,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -3358,6 +3470,94 @@ mod host {
         }
     }
 
+    // Both Enter keys share VK_RETURN, and with Num Lock off the keypad shares
+    // VKs with the navigation cluster. Track the window message's extended bit
+    // while keeping the lock-free `RIM_TYPEKEYBOARD` bitmap as the held gate
+    // (`02-larpcity de8a18c8`).
+    fn shared_key(vk: u16) -> bool {
+        matches!(vk, VK_RETURN | VK_PRIOR..=VK_DOWN | VK_INSERT | VK_DELETE)
+    }
+
+    #[derive(Clone, Copy)]
+    struct KeySides {
+        plain: bool,
+        extended: bool,
+    }
+
+    type KeyTable = [KeySides; 256];
+    const NO_KEYS: KeyTable = [KeySides { plain: false, extended: false }; 256];
+    struct SharedKeys(Mutex<Option<KeyTable>>);
+
+    static SHARED_KEYS: SharedKeys = SharedKeys::new();
+
+    /// Records the Win32 extended-key bit (bit 24) before routing keys to the menu.
+    pub(super) fn keyboard_message(message: u32, wparam: usize, lparam: isize) {
+        SHARED_KEYS.message(message, wparam, lparam);
+    }
+
+    impl SharedKeys {
+        const fn new() -> Self {
+            Self(Mutex::new(None))
+        }
+
+        fn message(&self, message: u32, wparam: usize, lparam: isize) {
+            use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+            let down = match message {
+                wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN => true,
+                wm::WM_KEYUP | wm::WM_SYSKEYUP => false,
+                wm::WM_SETFOCUS => {
+                    *lock(&self.0) = Some(NO_KEYS);
+                    return;
+                }
+                wm::WM_KILLFOCUS => {
+                    *lock(&self.0) = None;
+                    return;
+                }
+                _ => return,
+            };
+            let Ok(vk) = u8::try_from(wparam) else { return };
+            if shared_key(u16::from(vk)) {
+                let mut keys = lock(&self.0);
+                let keys = keys.get_or_insert(NO_KEYS);
+                let sides = &mut keys[usize::from(vk)];
+                if lparam & (1 << 24) != 0 {
+                    sides.extended = down;
+                } else {
+                    sides.plain = down;
+                }
+            }
+        }
+
+        fn sides(&self, vk: u8) -> KeySides {
+            if let Some(keys) = lock(&self.0).as_ref() {
+                return keys[usize::from(vk)];
+            }
+            let enter = u16::from(vk) == VK_RETURN;
+            KeySides { plain: enter, extended: !enter }
+        }
+
+        fn push_vk(&self, vk: u8, scan: u32, out: &mut Vec<KeyState>) {
+            let key = |scan_code| KeyState {
+                scan_code,
+                virtual_key: vk,
+                ..Default::default()
+            };
+            if !shared_key(u16::from(vk)) || scan == 0 {
+                out.push(key(scan));
+                return;
+            }
+            let sides = self.sides(vk);
+            let base = scan & 0xFF;
+            if sides.plain {
+                out.push(key(base));
+            }
+            if sides.extended {
+                out.push(key(base | 0xE000));
+            }
+        }
+    }
+
     /// Keys held down while our process has focus, none without it.
     /// V3-2.9: Reads the lock-free 256-bit `WM_INPUT` (`RIM_TYPEKEYBOARD`) bitmap
     /// (`0` Win32 syscalls/sec vs `122,000/s` `GetAsyncKeyState`!), falling back to
@@ -3383,11 +3583,7 @@ mod host {
                     if vk < 0x08 || vk == 0xFF || (0x10..=0x12).contains(&vk) {
                         continue;
                     }
-                    out.push(KeyState {
-                        scan_code: scan_codes[usize::from(vk)],
-                        virtual_key: vk,
-                        ..Default::default()
-                    });
+                    SHARED_KEYS.push_vk(vk, scan_codes[usize::from(vk)], &mut out);
                 }
             }
             return out;
@@ -3399,14 +3595,40 @@ mod host {
             }
             // SAFETY: plain query.
             if unsafe { GetAsyncKeyState(i32::from(vk)) } < 0 {
-                out.push(KeyState {
-                    scan_code: scan_codes[usize::from(vk)],
-                    virtual_key: vk,
-                    ..Default::default()
-                });
+                SHARED_KEYS.push_vk(vk, scan_codes[usize::from(vk)], &mut out);
             }
         }
         out
+    }
+
+    #[cfg(test)]
+    mod shared_key_tests {
+        use super::*;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_UP;
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        #[test]
+        fn shared_virtual_keys_distinguish_extended_and_plain_sides() {
+            const EXTENDED: isize = 1 << 24;
+            let kb = SharedKeys::new();
+            let emit = |vk: u16, scan: u32| {
+                let mut out = Vec::new();
+                kb.push_vk(vk as u8, scan, &mut out);
+                out.into_iter().map(|k| k.scan_code).collect::<Vec<_>>()
+            };
+            assert_eq!(emit(VK_RETURN, 0x1C), vec![0x1C]);
+            assert_eq!(emit(VK_UP, 0x48), vec![0xE048]);
+            kb.message(wm::WM_SETFOCUS, 0, 0);
+            assert!(emit(VK_RETURN, 0x1C).is_empty());
+            kb.message(wm::WM_KEYDOWN, usize::from(VK_RETURN), EXTENDED);
+            assert_eq!(emit(VK_RETURN, 0x1C), vec![0xE01C]);
+            kb.message(wm::WM_KEYDOWN, usize::from(VK_RETURN), 0);
+            assert_eq!(emit(VK_RETURN, 0x1C), vec![0x1C, 0xE01C]);
+            kb.message(wm::WM_KEYUP, usize::from(VK_RETURN), EXTENDED);
+            assert_eq!(emit(VK_RETURN, 0x1C), vec![0x1C]);
+            kb.message(wm::WM_KILLFOCUS, 0, 0);
+            assert_eq!(emit(VK_RETURN, 0x1C), vec![0x1C]);
+        }
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
@@ -3491,5 +3713,36 @@ mod menu_share {
             return 0;
         }
         MENU_BUTTONS
+    }
+}
+
+#[cfg(test)]
+mod w11_switch_tests {
+    use super::mouse::ControlsMode::{Auto, Mnk, Pad};
+    use super::{mixed_maps_keys, parse_mixed_input_env, sdl_allowed};
+
+    #[test]
+    fn larp_sdl_off_values_skip_sdl_and_others_keep_it() {
+        for off in ["0", "off", "OFF", "false", "False", "no", "NO", " 0 ", "off\n"] {
+            assert!(!sdl_allowed(Some(off)), "{off:?}");
+        }
+        for on in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("yes"), Some("auto")] {
+            assert!(sdl_allowed(on), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn mixed_input_bypasses_auto_lockout_only_when_enabled() {
+        assert!(parse_mixed_input_env(None, Auto));
+        assert!(parse_mixed_input_env(None, Mnk));
+        assert!(!parse_mixed_input_env(None, Pad));
+        assert!(!parse_mixed_input_env(Some("0"), Auto));
+        assert!(parse_mixed_input_env(Some("1"), Pad));
+        assert!(mixed_maps_keys(Auto, true, true, true));
+        assert!(!mixed_maps_keys(Auto, false, true, true));
+        assert!(mixed_maps_keys(Auto, false, false, true));
+        assert!(mixed_maps_keys(Mnk, false, true, true));
+        assert!(!mixed_maps_keys(Pad, true, false, true));
+        assert!(mixed_maps_keys(Pad, true, false, false));
     }
 }

@@ -1009,6 +1009,7 @@ mod host {
     struct Pad {
         /// This connection's: a pad that reconnects gets a new one.
         id: u64,
+        kind: Sony,
         path: Vec<u16>,
         /// The pad's Bluetooth address, the same over USB and Bluetooth:
         /// one pad seen through both is opened once.
@@ -1052,9 +1053,22 @@ mod host {
             });
         });
         LazyLock::force(&STARTED);
+        static PREFER_DUALSENSE: LazyLock<bool> = LazyLock::new(|| {
+            std::env::var("LARP_PREFER_DUALSENSE").is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+            })
+        });
+        static PREFER_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let now = Instant::now();
         out.clear();
-        for pad in lock().iter() {
+        let pads = lock();
+        let prefer = *PREFER_DUALSENSE
+            && pads.len() > 1
+            && pads.iter().any(|p| p.state.is_some() && p.kind == Sony::DualSense);
+        if PREFER_ACTIVE.swap(prefer, Ordering::Relaxed) != prefer {
+            tracing::info!(prefer, "DualSense priority for duplicate PlayStation inputs (LARP_PREFER_DUALSENSE)");
+        }
+        for pad in pads.iter().filter(|p| !prefer || p.kind == Sony::DualSense) {
             if let Some(mut state) = pad.state {
                 if let Some((bits, until)) = pad.pulse
                     && now < until
@@ -1268,6 +1282,7 @@ mod host {
                     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
                     pads.push(Pad {
                         id,
+                        kind: pad,
                         path: path.clone(),
                         mac,
                         state: None,
@@ -1459,22 +1474,25 @@ mod host {
                             super::super::touchpad::parse_report(kind, report, bluetooth);
                         let (create_held, click_held) = raw_clicks(kind, report, bluetooth);
                         let now = Instant::now();
+                        let map_generation = crate::mapmouse::active_input_generation();
                         let out = touchpad.update(
                             touchpad_mode,
                             &packets,
                             click_held,
-                            crate::mapmouse::is_map_active(),
+                            map_generation.is_some(),
                             crate::settings::is_open(),
                             now,
                         );
                         if out.click_as_menu {
                             apply_split_click(&mut state, create_held);
                         }
-                        if out.map_pan != [0.0, 0.0] {
-                            crate::mapmouse::on_touchpad_drag(out.map_pan[0], out.map_pan[1]);
-                        }
-                        if out.map_zoom != 0 {
-                            crate::mapmouse::on_touchpad_zoom(out.map_zoom);
+                        if let Some(generation) = map_generation {
+                            if out.map_pan != [0.0, 0.0] {
+                                crate::mapmouse::on_touchpad_drag(generation, out.map_pan[0], out.map_pan[1]);
+                            }
+                            if out.map_zoom != 0 {
+                                crate::mapmouse::on_touchpad_zoom(generation, out.map_zoom);
+                            }
                         }
                         if out.clear_pulse {
                             pulse_update = Some(None);
