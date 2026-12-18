@@ -27,7 +27,8 @@ pub(super) fn on() -> bool {
 }
 
 pub(super) type Table = (usize, ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);
-pub(super) type Desc = (D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>);
+/// `(desc, job_index, Option<(post_buf_index, slot)>)`.
+pub(super) type Desc = (D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<(u32, u32)>);
 pub(super) type BuildMem = (Result<u64, u64>, u64, u64);
 pub(super) type Top = (u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>);
 
@@ -37,6 +38,7 @@ pub(super) struct Lists {
     pub(super) written: Vec<(ID3D12Resource, RecycledRtIo)>,
     pub(super) tables: Vec<Table>,
     pub(super) descs: Vec<Desc>,
+    pub(super) post_bufs: Vec<(Arc<PostBuild>, u64)>,
     pub(super) scratch_at: Vec<BuildMem>,
     pub(super) writes: Vec<(usize, Arc<Range>)>,
     pub(super) tops: Vec<Top>,
@@ -114,6 +116,7 @@ impl Drop for Guard {
         lists.tops.clear();
         lists.writes.clear();
         lists.scratch_at.clear();
+        lists.post_bufs.clear();
         lists.descs.clear();
         lists.tables.clear();
         lists.written.clear();

@@ -248,6 +248,7 @@ pub(super) fn built_cache_enabled() -> bool {
     })
 }
 
+#[cfg(test)]
 pub(super) fn key_from_header(hdr_words: [u32; 6]) -> Option<Keyed> {
     let mut last_committed = (0u64, 0u64);
     key_from_header_with(hdr_words, &mut last_committed, None, &[], None, false, crate::bvh::packed_indices)

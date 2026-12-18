@@ -5038,6 +5038,10 @@ struct Job {
     /// Pre-assigned slot index inside the batch's pre-allocated `PostBuild` buffer
     /// (set at async enqueue time so `size_copied()` hits `SLOTS` with zero stall).
     pre_post_slot: Option<u32>,
+    /// Index into `record_jobs`'s `pre_posts` slice when `pre_post_slot.is_some()`
+    /// (allows coalesced pure-BLAS `AsyncRecordPayload::Builds` batches to retain
+    /// each enqueue call's pre-registered `PostBuild` buffer).
+    pre_post_buf: u16,
     /// Optional O(1) static rehydrate dedup fingerprint (`P6A`).
     rehydrate_fp: Option<RehydrateFingerprint>,
     /// `LARP_RT_REFIT_LEASE` (`55-larp-lite`): an update routed into a layer
@@ -9625,6 +9629,124 @@ pub(super) fn note_wait_rec_fast() {
     }
 }
 
+/// Maximum BLAS jobs coalesced into a single `record_jobs` wave on `larp-rt-record`
+/// when consecutive pure-BLAS `AsyncRecordPayload::Builds` jobs target the same
+/// `buildq::Pending` compute list and `rehydrate` flag.
+const MAX_COALESCED_BLAS_JOBS: usize = 64;
+
+type CacheAfterBatch = (Vec<(u64, cache::Keyed, u64)>, Arc<AtomicBool>);
+
+struct PoppedRecordJob {
+    job: AsyncRecordJob,
+    pre_posts: Vec<Arc<PostBuild>>,
+    extra_cache_after: Vec<CacheAfterBatch>,
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn can_coalesce_blas_builds(
+    same_pending: bool,
+    first_rehydrate: bool,
+    next_rehydrate: bool,
+    first_has_top: bool,
+    next_has_top: bool,
+    cur_jobs: usize,
+    next_jobs: usize,
+    pre_posts_len: usize,
+    waiters: usize,
+) -> bool {
+    waiters == 0
+        && same_pending
+        && first_rehydrate == next_rehydrate
+        && !first_has_top
+        && !next_has_top
+        && cur_jobs + next_jobs <= MAX_COALESCED_BLAS_JOBS
+        && pre_posts_len < u16::MAX as usize
+}
+
+/// Pops the front `AsyncRecordJob` from `st.queue` and opportunistically merges
+/// consecutive queued pure-BLAS `AsyncRecordPayload::Builds` targeting the exact
+/// same `buildq::Pending` list and `rehydrate` flag into one `record_jobs` call
+/// (merging separate 1-BLAS `write_copies` -> `BuildRTAS` pairs into 1 megakernel
+/// pass + 1 parallel BLAS wave). Stops immediately when `st.waiters > 0` or a
+/// TLAS / `Copy` / `Free*` / different-list job is encountered.
+fn pop_coalesced_record_job(st: &mut AsyncRecordState) -> Option<PoppedRecordJob> {
+    let mut first = st.queue.pop_front()?;
+    let mut pre_posts: Vec<Arc<PostBuild>> = Vec::new();
+    let mut extra_cache_after: Vec<CacheAfterBatch> = Vec::new();
+    if let AsyncRecordPayload::Builds {
+        ref pending,
+        ref mut copies,
+        ref mut jobs,
+        rehydrate,
+        ref mut pre_post,
+        ..
+    } = first.payload
+    {
+        if let Some((pb, _)) = pre_post.take() {
+            pre_posts.push(pb);
+        }
+        let first_has_top = jobs.iter().any(|j| j.top);
+        if !first_has_top {
+            while st.waiters == 0 && jobs.len() < MAX_COALESCED_BLAS_JOBS {
+                let can_merge = match st.queue.front() {
+                    Some(AsyncRecordJob {
+                        payload:
+                            AsyncRecordPayload::Builds {
+                                pending: next_pending,
+                                jobs: next_jobs,
+                                rehydrate: next_rehydrate,
+                                ..
+                            },
+                        ..
+                    }) => can_coalesce_blas_builds(
+                        Arc::ptr_eq(pending, next_pending),
+                        rehydrate,
+                        *next_rehydrate,
+                        first_has_top,
+                        next_jobs.iter().any(|j| j.top),
+                        jobs.len(),
+                        next_jobs.len(),
+                        pre_posts.len(),
+                        st.waiters,
+                    ),
+                    _ => false,
+                };
+                if !can_merge {
+                    break;
+                }
+                let next = st.queue.pop_front().expect("checked non-empty");
+                first.seq = next.seq;
+                first.post_dests.extend(next.post_dests);
+                if let AsyncRecordPayload::Builds {
+                    copies: next_copies,
+                    jobs: mut next_jobs,
+                    pre_post: next_pre_post,
+                    cache_after: next_cache_after,
+                    ..
+                } = next.payload
+                {
+                    copies.extend(next_copies);
+                    if let Some((pb, _)) = next_pre_post {
+                        let buf_idx = pre_posts.len() as u16;
+                        pre_posts.push(pb);
+                        for j in &mut next_jobs {
+                            if j.pre_post_slot.is_some() {
+                                j.pre_post_buf = buf_idx;
+                            }
+                        }
+                    }
+                    jobs.extend(next_jobs);
+                    if let Some(ca) = next_cache_after {
+                        extra_cache_after.push(ca);
+                    }
+                }
+            }
+        }
+    }
+    Some(PoppedRecordJob { job: first, pre_posts, extra_cache_after })
+}
+
 fn async_record_worker() -> &'static AsyncRecordWorker {
     RT_RECORD_WORKER.get_or_init(|| {
         let worker = AsyncRecordWorker {
@@ -9654,24 +9776,24 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                     );
                 }
                 let w = RT_RECORD_WORKER.wait();
-                let mut next_job: Option<AsyncRecordJob> = None;
+                let mut next_job: Option<PoppedRecordJob> = None;
                 loop {
-                    let job = match next_job.take() {
+                    let popped = match next_job.take() {
                         Some(j) => j,
                         None => {
                             let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
                             while st.queue.is_empty() {
                                 st = w.work_cv.wait(st).unwrap_or_else(|e| e.into_inner());
                             }
-                            st.queue.pop_front().expect("non-empty")
+                            pop_coalesced_record_job(&mut st).expect("non-empty")
                         }
                     };
                     {
                         let _zone = larp_tracy::zone!("rt::async_record_batch");
+                        let PoppedRecordJob { job, pre_posts, extra_cache_after } = popped;
                         let AsyncRecordJob { seq, ready, payload, post_dests } = job;
-                        // Defer dropping `jobs` / `pre_buf` / `post_dests` / `pending` / `keeps`
+                        // Defer dropping `jobs` / `pre_posts` / `post_dests` / `pending` / `keeps`
                         // until after `RT_RECORD_DONE` is published and waiters are woken.
-                        let mut drop_pre_post: Option<Arc<PostBuild>> = None;
                         let mut drop_pending: Option<Arc<buildq::Pending>> = None;
                         let mut drop_keeps: TopKeeps = TopKeeps::Empty;
                         let mut done_range: Option<(u64, u64)> = None;
@@ -9682,7 +9804,7 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                                 copies,
                                 mut jobs,
                                 rehydrate,
-                                pre_post,
+                                pre_post: _,
                                 cache_after,
                                 pending_keeps,
                             } => {
@@ -9691,10 +9813,6 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                                     if !copies.is_empty() {
                                         c.hold(Box::new(copies));
                                     }
-                                    let (mut pre_buf, mut pre_slots) = match pre_post {
-                                        Some((p, s)) => (Some(p), s),
-                                        None => (None, 0),
-                                    };
                                     for run in build_runs(&mut jobs) {
                                         record_jobs(
                                             ready,
@@ -9703,11 +9821,9 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                                             run,
                                             rehydrate,
                                             Some(&pending),
-                                            &mut pre_buf,
-                                            &mut pre_slots,
+                                            &pre_posts,
                                         );
                                     }
-                                    drop_pre_post = pre_buf;
                                 });
                                 if recorded.is_some() {
                                     if !pending_keeps.is_empty() {
@@ -9718,7 +9834,7 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                                             }
                                         });
                                     }
-                                    if let Some((keyed, sent)) = cache_after {
+                                    for (keyed, sent) in cache_after.into_iter().chain(extra_cache_after) {
                                         for (dest, k, bytes) in keyed {
                                             let _ = cache::built_with_sent(Arc::clone(&sent), dest, k, bytes);
                                         }
@@ -9798,8 +9914,8 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                             // so `drain_deferred_ready()` and `launch_or_defer()` cannot miss each other.
                             RT_RECORD_DONE.store(seq, Ordering::SeqCst);
                             let wake = st.waiters > 0;
-                            // Pop the next queued job under the same lock to halve mutex acquisitions.
-                            next_job = st.queue.pop_front();
+                            // Pop & coalesce the next queued job under the same lock to halve mutex acquisitions.
+                            next_job = pop_coalesced_record_job(&mut st);
                             wake
                         };
                         if wake {
@@ -9807,7 +9923,7 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                         }
                         buildq::drain_deferred_ready();
                         drop(drop_jobs);
-                        drop(drop_pre_post);
+                        drop(pre_posts);
                         drop(drop_keeps);
                         drop(post_dests);
                         drop(drop_pending);
@@ -9903,14 +10019,17 @@ fn enqueue_async_record(
             let mut next_slot = 0u32;
             let mut slot_inserts: Vec<(u64, usize)> = Vec::new();
             for j in &mut jobs {
-                if !j.refused && (j.flags & ALLOW_COMPACTION) != 0 && !j.posts.is_empty() {
+                if !j.refused && (j.flags & ALLOW_COMPACTION) != 0 {
                     let s = next_slot;
                     next_slot += 1;
                     j.pre_post_slot = Some(s);
-                    let from = pb.data as usize + 8 * s as usize;
-                    for &dest in &j.posts {
-                        if !crate::pieces::holds(dest, 8) && crate::regions::owned(dest as usize, 8) {
-                            slot_inserts.push((dest, from));
+                    j.pre_post_buf = 0;
+                    if !j.posts.is_empty() {
+                        let from = pb.data as usize + 8 * s as usize;
+                        for &dest in &j.posts {
+                            if !crate::pieces::holds(dest, 8) && crate::regions::owned(dest as usize, 8) {
+                                slot_inserts.push((dest, from));
+                            }
                         }
                     }
                 }
@@ -10379,10 +10498,8 @@ fn record_inner(
                     if !held.is_empty() {
                         c.hold(Box::new(held));
                     }
-                    let mut no_pre_post = None;
-                    let mut no_pre_slots = 0u32;
                     for run in build_runs(&mut jobs) {
-                        record_jobs(ready, c, Some(t), run, rehydrate, Some(&p), &mut no_pre_post, &mut no_pre_slots);
+                        record_jobs(ready, c, Some(t), run, rehydrate, Some(&p), &[]);
                     }
                     if let Some(items) = keyed.take()
                         && !items.is_empty()
@@ -10417,10 +10534,8 @@ fn record_inner(
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
         copies.refresh_all(l);
         let mut passes = false;
-        let mut no_pre_post = None;
-        let mut no_pre_slots = 0u32;
         for run in build_runs(&mut jobs) {
-            passes |= record_jobs(ready, l, Some(l), run, rehydrate, None, &mut no_pre_post, &mut no_pre_slots);
+            passes |= record_jobs(ready, l, Some(l), run, rehydrate, None, &[]);
         }
         if passes {
             // Our passes set the compute root signature and pipeline.
@@ -10541,6 +10656,18 @@ fn post_slot<T: Clone>(post: Option<&T>, sizes: bool, slots: &mut u32) -> Option
     })
 }
 
+#[inline]
+fn register_post_buf(post_bufs: &mut Vec<(Arc<PostBuild>, u64)>, pb: &Arc<PostBuild>) -> u32 {
+    if let Some(idx) = post_bufs.iter().position(|(existing, _)| Arc::ptr_eq(existing, pb)) {
+        return idx as u32;
+    }
+    // SAFETY: `pb.resource` is a live committed buffer.
+    let gpu = unsafe { pb.resource.GetGPUVirtualAddress() };
+    let idx = post_bufs.len() as u32;
+    post_bufs.push((Arc::clone(pb), gpu));
+    idx
+}
+
 /// [`record`] on the host list `l` (`compute`: true when recording onto the dedicated
 /// `LARP_RT_BUILD_QUEUE=compute` list, so layer-owned scratch is used instead of transient
 /// title scratch); whether a pass of ours ran.
@@ -10552,8 +10679,7 @@ fn record_jobs(
     jobs: &mut [Job],
     rehydrate: bool,
     compute_pending: Option<&Arc<buildq::Pending>>,
-    pre_post: &mut Option<Arc<PostBuild>>,
-    pre_slots: &mut u32,
+    pre_posts: &[Arc<PostBuild>],
 ) -> bool {
     if jobs.is_empty() {
         return false;
@@ -10576,7 +10702,7 @@ fn record_jobs(
                 continue;
             }
             tf_count += j.transforms.len();
-            if j.flags & ALLOW_COMPACTION != 0 {
+            if j.flags & ALLOW_COMPACTION != 0 && j.pre_post_slot.is_none() {
                 compactable_count += 1;
             }
             if !j.positions.is_empty() {
@@ -11271,11 +11397,11 @@ fn record_jobs(
     let mut scratch_len = 0u64;
     let mut scratch_wave_cur = 0u64;
     let mut scratch_wave_idx = 0u32;
-    // Reserve room for every possible full-build fallback, but allocate only when a
-    // recorded build actually needs a slot (compacted updates usually need none; `#6887`).
-    let mut post_capacity = if pre_post.is_some() { None } else { Some(compactable_count) };
-    let mut post: Option<Arc<PostBuild>> = pre_post.clone();
-    let mut slots = if pre_post.is_some() { *pre_slots } else { 0u32 };
+    // Reserve room for every possible full-build fallback not already covered by
+    // a pre-allocated `pre_posts` buffer, allocating lazily only if a build needs a slot (`#6887`).
+    let mut post_capacity = (compactable_count > 0).then_some(compactable_count);
+    let mut post: Option<Arc<PostBuild>> = None;
+    let mut slots = 0u32;
     // Shared per-batch handles for `compute_pending` (0 per-job `Arc` allocations
     // or `PendingMeta` lock acquisitions) or inline (`!compute`) lists.
     let compute_handles = compute_pending.map(|p| buildq::handles(p));
@@ -11590,7 +11716,9 @@ fn record_jobs(
                     let standing_compactable = current.filter(|_| plan.updating()).map(|s| s.compactable);
                     let compactable = plan.flags & ALLOW_COMPACTION != 0 && standing_compactable.unwrap_or(true);
                     let sizes = takes_size(plan.flags, standing_compactable, !job.posts.is_empty());
-                    if sizes && let Some(capacity) = post_capacity.take() {
+                    let has_pre_post = job.pre_post_slot.is_some()
+                        && (job.pre_post_buf as usize) < pre_posts.len();
+                    if sizes && !has_pre_post && let Some(capacity) = post_capacity.take() {
                         batch_map = None;
                         post = post_build(capacity, compute_pending.cloned());
                         continue;
@@ -11818,12 +11946,16 @@ fn record_jobs(
                 range.map(RangeOwner::new)
             };
             // Its compacted size's qword (`#6364`: omitted for updates of already-compacted structures).
-            let slot = if let (Some(pb), Some(pre_idx)) = (post.as_ref(), job.pre_post_slot) {
-                Some((pb.clone(), pre_idx))
+            let slot = if !sizes {
+                None
+            } else if let Some(pre_idx) = job.pre_post_slot
+                && let Some(pb) = pre_posts.get(job.pre_post_buf as usize)
+            {
+                Some((Arc::clone(pb), pre_idx))
             } else {
-                post_slot(post.as_ref(), sizes, &mut slots)
+                post_slot(post.as_ref(), true, &mut slots)
             };
-            let at = slot.as_ref().map(|s| s.1);
+            let at = slot.as_ref().map(|(pb, s)| (register_post_buf(&mut sc.post_bufs, pb), *s));
             if job.top {
                 sc.tops.push((job.dest, resource.clone(), gpu, span.clone(), holds.clone()));
             }
@@ -12035,7 +12167,7 @@ fn record_jobs(
     let enhanced = enhanced_io;
     let bottoms = sc.descs.iter().any(|(_, k, _)| !jobs[*k].top);
     let tops_only = !sc.tops.is_empty() && !bottoms;
-    let parallel = parallel_builds(jobs, &sc.descs, post.is_some(), tops_only, bottoms);
+    let parallel = parallel_builds(jobs, &sc.descs, !sc.post_bufs.is_empty(), tops_only, bottoms);
     if parallel.is_some() {
         build_ranges_into(&sc.descs, &sc.scratch_at, base, &mut sc.ranges);
     }
@@ -12049,11 +12181,9 @@ fn record_jobs(
     // compute shaders on this list may have written skinned vertices; on static
     // rehydrate or dedicated-compute RT builds, only the positions pool (if written)
     // and post-build transition need ordering.
-    let mut before_arr = [
-        std::mem::MaybeUninit::<D3D12_RESOURCE_BARRIER>::uninit(),
-        std::mem::MaybeUninit::<D3D12_RESOURCE_BARRIER>::uninit(),
-    ];
-    let mut before_len = 0usize;
+    let mut legacy_before: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+    let mut need_uav_before = false;
+    let mut need_pool_uav_before = false;
     if !overlap {
         if !rehydrate && !compute {
             if enhanced {
@@ -12077,8 +12207,7 @@ fn record_jobs(
                     );
                 }
             } else {
-                before_arr[before_len].write(uav_barrier());
-                before_len += 1;
+                need_uav_before = true;
             }
         } else if !sc.writes.is_empty() {
             if enhanced {
@@ -12095,34 +12224,29 @@ fn record_jobs(
                     );
                 }
             } else {
-                before_arr[before_len].write(uav_barrier_for(&ready.copies._pool));
-                before_len += 1;
+                need_pool_uav_before = true;
             }
         }
     }
-    if pre_post.is_some() {
-        *pre_slots = slots;
-    }
-    if let Some(p) = &post
-        && parallel.is_none()
-        && l.first((p.resource.as_raw() as usize) ^ 0x5057_0000)
-    {
-        before_arr[before_len].write(transition(
-            &p.resource,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        ));
-        before_len += 1;
-    }
-    if before_len > 0 {
-        // SAFETY: `before_arr[..before_len]` are initialized; open list; drop explicitly after call.
-        unsafe {
-            let slice = std::slice::from_raw_parts(before_arr.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), before_len);
-            l4.ResourceBarrier(slice);
-            for b in &mut before_arr[..before_len] {
-                b.assume_init_drop();
+    if parallel.is_none() && !sc.post_bufs.is_empty() {
+        for (p, _) in &sc.post_bufs {
+            if l.first((p.resource.as_raw() as usize) ^ 0x5057_0000) {
+                legacy_before.push(transition(
+                    &p.resource,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ));
             }
         }
+    }
+    if need_uav_before {
+        legacy_before.push(uav_barrier());
+    } else if need_pool_uav_before {
+        legacy_before.push(uav_barrier_for(&ready.copies._pool));
+    }
+    if !legacy_before.is_empty() {
+        // SAFETY: `legacy_before` holds initialized barriers on an open list.
+        unsafe { l4.ResourceBarrier(&legacy_before) };
     }
     l.note_rt_write();
     if compute
@@ -12147,8 +12271,6 @@ fn record_jobs(
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
     unsafe {
-        // (the post-build buffer's GPU address: a live buffer)
-        let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
         let multi_desc = sc.descs.len() > 1;
         let has_title_scratch = sc.scratch_at.iter().any(|(a, _, _)| a.is_ok());
         let mut active_has_top = false;
@@ -12286,8 +12408,8 @@ fn record_jobs(
                 built_any = true;
             }
             desc.ScratchAccelerationStructureData = s_addr;
-            let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                DestBuffer: post_gpu + 8 * u64::from(s),
+            let info = slot.map(|(pb_idx, s)| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                DestBuffer: sc.post_bufs[pb_idx as usize].1 + 8 * u64::from(s),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
@@ -12310,7 +12432,7 @@ fn record_jobs(
             let as_after = shading
                 | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
                 | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE;
-            let total_barriers = built_resources.len() + usize::from(has_writes) + usize::from(post.is_some());
+            let total_barriers = built_resources.len() + usize::from(has_writes) + sc.post_bufs.len();
             let emit_barriers = |push: &mut dyn FnMut(RawBufferBarrier)| {
                 for res in built_resources {
                     push(RawBufferBarrier::new(
@@ -12335,7 +12457,7 @@ fn record_jobs(
                         ],
                     ));
                 }
-                if let Some(p) = &post {
+                for (p, _) in &sc.post_bufs {
                     push(RawBufferBarrier::new(
                         &p.resource,
                         [
@@ -12382,7 +12504,7 @@ fn record_jobs(
     for (dest, resource, gpu, span, holds) in &sc.tops {
         shown_built(l, defer_list, compute_pending, *dest, resource, *gpu, span, holds);
     }
-    give_sizes(l, post.as_ref(), jobs, &sc.descs, parallel.is_some());
+    give_sizes(l, &sc.post_bufs, jobs, &sc.descs, parallel.is_some());
     if let Some((scratch_res, recycle)) = scratch {
         l.keep(&scratch_res);
         l.hold(Box::new(recycle));
@@ -12444,18 +12566,19 @@ fn post_build(qwords: u64, pending: Option<Arc<buildq::Pending>>) -> Option<Arc<
 /// memory, or that has no copy, is not answered (counted).
 fn give_sizes(
     l: &HostList,
-    post: Option<&Arc<PostBuild>>,
+    post_bufs: &[(Arc<PostBuild>, u64)],
     jobs: &[Job],
-    descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
+    descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<(u32, u32)>)],
     held: bool,
 ) {
-    if let Some(post) = post {
+    for (post, _) in post_bufs {
         l.keep(&post.resource);
         // Hold `Arc<PostBuild>` on `l` unconditionally so `PostBuild::drop` only
         // recycles its buffer into `POST_BUILD_POOL` after GPU execution completes.
         l.hold_if_first(Arc::as_ptr(post) as usize, || Box::new(post.clone()));
     }
-    let mut transitioned = false;
+    let mut settled_for_copy = false;
+    let mut transitioned: Vec<bool> = Vec::new();
     let mut written_copies: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
     let mut seen_copies: Vec<*mut core::ffi::c_void> = Vec::new();
     for (_, k, slot) in descs {
@@ -12463,13 +12586,14 @@ fn give_sizes(
         if job.posts.is_empty() {
             continue;
         }
-        let (Some(post), Some(slot)) = (post, slot) else {
+        let Some((pb_idx, slot)) = *slot else {
             // Built without ALLOW_COMPACTION, or the call's post-build buffer could not be
             // made.
             let why = if job.flags & ALLOW_COMPACTION == 0 { C_POST_UNFLAGGED } else { C_POST_NO_BUFFER };
             C[why].fetch_add(job.posts.len() as u64, Ordering::Relaxed);
             continue;
         };
+        let post = &post_bufs[pb_idx as usize].0;
         for &dest in &job.posts {
             // At a piece's address (`crate::pieces`): not memory; refused.
             if crate::pieces::holds(dest, 8) {
@@ -12482,9 +12606,9 @@ fn give_sizes(
             // the slot remembers its answer for the title's own copy of it into the entry's
             // readback buffer ([`size_copied`]), which is what its CPU reads.
             if crate::regions::owned(dest as usize, 8) {
-                let from = post.data as usize + 8 * *slot as usize;
+                let from = post.data as usize + 8 * slot as usize;
                 l.defer_write(dest as *mut u8, crate::queue::Written::Mapped(from), 8);
-                if job.pre_post_slot != Some(*slot) {
+                if job.pre_post_slot != Some(slot) {
                     SLOTS.insert(dest, post.clone(), from);
                 }
                 continue;
@@ -12494,9 +12618,13 @@ fn give_sizes(
                 C[C_POST_NO_COPY].fetch_add(1, Ordering::Relaxed);
                 continue;
             };
-            if !transitioned {
-                if held {
+            if transitioned.is_empty() {
+                transitioned.resize(post_bufs.len(), false);
+            }
+            if !transitioned[pb_idx as usize] {
+                if held && !settled_for_copy {
                     crate::barriers::rt_settle(l);
+                    settled_for_copy = true;
                 }
                 // SAFETY: an open list; post-build writes are ordered before COPY_SOURCE.
                 unsafe {
@@ -12506,13 +12634,13 @@ fn give_sizes(
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
                     )]);
                 }
-                transitioned = true;
+                transitioned[pb_idx as usize] = true;
             }
             copy.refresh(l, dest, 8, Ask::sized(Who::RtRange, 8));
             copy.gpu_writes(l, dest, 8);
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
-            unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
+            unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(slot), 8) };
             let raw = copy.buffer.as_raw();
             if !seen_copies.contains(&raw) {
                 seen_copies.push(raw);
@@ -12721,7 +12849,7 @@ unsafe fn rt_global_barrier(
 /// Returns `Some(is_top)` if `record_jobs` can hold its post-build barrier via `barriers::rtpar`.
 fn parallel_builds(
     jobs: &[Job],
-    descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
+    descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<(u32, u32)>)],
     post: bool,
     tops_only: bool,
     bottoms: bool,
@@ -12753,7 +12881,7 @@ fn hold_vec<T: Send + 'static>(l: &HostList, v: &mut Vec<T>) {
 
 /// GPU VA intervals `[start, end)` written by a batch's builds (scratch + destination).
 fn build_ranges_into(
-    descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
+    descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<(u32, u32)>)],
     scratch_at: &[(Result<u64, u64>, u64, u64)],
     base: u64,
     ranges: &mut Vec<(u64, u64)>,
@@ -16780,5 +16908,24 @@ mod live_parts_tests {
         assert!(post_build_cap_fits(16 << 10, 256));
         assert!(!post_build_cap_fits(32 << 10, 256));
         assert!(!post_build_cap_fits(4096, 8192));
+    }
+
+    #[test]
+    fn blas_async_record_coalescing_rules() {
+        use super::{MAX_COALESCED_BLAS_JOBS, can_coalesce_blas_builds};
+
+        // Pure-BLAS builds on the same pending list + rehydrate flag coalesce up to cap.
+        assert!(can_coalesce_blas_builds(true, false, false, false, false, 1, 1, 1, 0));
+        assert!(can_coalesce_blas_builds(true, true, true, false, false, 16, 48, 16, 0));
+        // Exceeding cap stops coalescing.
+        assert!(!can_coalesce_blas_builds(true, false, false, false, false, MAX_COALESCED_BLAS_JOBS, 1, 0, 0));
+        // Different pending list or different rehydrate flag stops coalescing.
+        assert!(!can_coalesce_blas_builds(false, false, false, false, false, 1, 1, 0, 0));
+        assert!(!can_coalesce_blas_builds(true, false, true, false, false, 1, 1, 0, 0));
+        // TLAS in either batch stops coalescing so TOP_CACHE / TopKeepAlive publishes immediately.
+        assert!(!can_coalesce_blas_builds(true, false, false, true, false, 1, 1, 0, 0));
+        assert!(!can_coalesce_blas_builds(true, false, false, false, true, 1, 1, 0, 0));
+        // Active waiter stops coalescing so blocking caller wakes on earliest seq.
+        assert!(!can_coalesce_blas_builds(true, false, false, false, false, 1, 1, 0, 1));
     }
 }
