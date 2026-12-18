@@ -17,9 +17,15 @@
 //!   `20_000..=40_000` (bounded by the 40,000-slot static BSS per-frame
 //!   deferred-free ring, as well as strictly below `u16::MAX`, `0x1FFFF`, and
 //!   `0x600000 / 48` checked in `FUN_140cc0f80`).
+//!
+//! Also doubles the three retail 1.0.2.1 worker-thread object pools
+//! (`192`, `544`, and `224` bytes; prevents the `0x1FFFE` empty free-list
+//! `int3` assertion at `title+0x5248f91`), capped at `0x1FFF0`, with
+//! 10-second `used/peak/room` telemetry (`LARP_POOL_ROOM`, default ON;
+//! offsets and pool hashes attributed to `46-ravana ab3d2b8c`).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::{Function, RecordPools};
 
@@ -250,9 +256,14 @@ unsafe fn restore_code_bytes(target: usize, orig: &[u8]) {
     }
 }
 
-/// Installs the render record pool and 32-byte GPU record pool expansion hooks
-/// before title code runs.
+/// Installs the render record pool, 32-byte GPU record pool, and worker-thread
+/// object pool expansion hooks before title code runs.
 pub fn install(blake3_hex: &str, base: usize) {
+    install_record_pools(blake3_hex, base);
+    install_worker_pools(blake3_hex, base);
+}
+
+fn install_record_pools(blake3_hex: &str, base: usize) {
     let raw = std::env::var("LARP_RECORD_POOL").ok();
     let cfg = match parse_config(raw.as_deref()) {
         Ok(Some(c)) => c,
@@ -323,6 +334,248 @@ pub fn install(blake3_hex: &str, base: usize) {
             tracing::warn!("poolfix: {why}");
         }
     }
+}
+
+/// Retail 1.0.2.1 executable BLAKE3 for the worker-thread object pool hooks.
+const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+const WORKER_POOL_ENV: &str = "LARP_POOL_ROOM";
+const WORKER_LOOKUP_RVA: usize = 0x50C_EF40;
+const WORKER_LOOKUP_PROLOGUE: [u8; 6] = [0x85, 0xD2, 0x74, 0x2A, 0x41, 0x89];
+/// Strict ceiling under the 17-bit `0x1FFFE` empty free-list sentinel.
+const WORKER_POOL_CAP: u32 = 0x1_FFF0;
+const WORKER_POOL_SCALE: u32 = 2;
+const WORKER_ROOM_OFF: usize = 0x0C;
+const WORKER_USED_OFF: usize = 0x10;
+const WORKER_TELEMETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[derive(Clone, Copy)]
+struct WorkerPoolSpec {
+    call_rva: usize,
+    mov_r8d_rva: usize,
+    hash: u32,
+    global_rva: usize,
+    stride: u32,
+}
+
+/// The three retail worker-thread object pools (attributed to `46-ravana ab3d2b8c`).
+const WORKER_POOLS: [WorkerPoolSpec; 3] = [
+    WorkerPoolSpec { call_rva: 0x5AB_B940, mov_r8d_rva: 0x5AB_B92D, hash: 0x1EFC_75E3, global_rva: 0x98F_14D0, stride: 192 },
+    WorkerPoolSpec { call_rva: 0x5AB_BA40, mov_r8d_rva: 0x5AB_BA2D, hash: 0xDA79_3F18, global_rva: 0x98F_14D8, stride: 544 },
+    WorkerPoolSpec { call_rva: 0x5AB_BE40, mov_r8d_rva: 0x5AB_BE2D, hash: 0x89FD_A7D2, global_rva: 0x98F_14E0, stride: 224 },
+];
+
+static WORKER_LOOKUP_AT: AtomicUsize = AtomicUsize::new(0);
+static WORKER_BASE: AtomicUsize = AtomicUsize::new(0);
+static WORKER_GROWN: AtomicBool = AtomicBool::new(false);
+static WORKER_ASKED: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+static WORKER_PEAKS: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+static WORKER_TELEMETRY_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn parse_pool_room_enabled(value: Option<&str>) -> bool {
+    !value.is_some_and(|raw| {
+        matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+/// Doubles `asked`, capped at `WORKER_POOL_CAP`, without ever shrinking an
+/// already-larger requested capacity.
+const fn worker_pool_target(asked: u32) -> u32 {
+    let doubled = asked.saturating_mul(WORKER_POOL_SCALE);
+    let ceiling = if asked > WORKER_POOL_CAP { asked } else { WORKER_POOL_CAP };
+    if doubled > ceiling { ceiling } else { doubled }
+}
+
+fn expected_mov_r8d(hash: u32) -> [u8; 6] {
+    let le = hash.to_le_bytes();
+    [0x41, 0xB8, le[0], le[1], le[2], le[3]]
+}
+
+fn expected_call_rel32(call_rva: usize, target_rva: usize) -> Option<[u8; 5]> {
+    let next = call_rva.checked_add(5)? as i128;
+    let delta = target_rva as i128 - next;
+    let rel = i32::try_from(delta).ok()?;
+    let le = rel.to_le_bytes();
+    Some([0xE8, le[0], le[1], le[2], le[3]])
+}
+
+extern "system" fn hook_worker_pool_size(buckets: usize, count: u32, hash: u32, fallback: u32) -> u32 {
+    let addr = WORKER_LOOKUP_AT.load(Ordering::Acquire);
+    // SAFETY: verified retail pool-size lookup stored before call sites are retargeted.
+    let orig: extern "system" fn(usize, u32, u32, u32) -> u32 = unsafe { std::mem::transmute(addr) };
+    let asked = orig(buckets, count, hash, fallback);
+    let Some(idx) = WORKER_POOLS.iter().position(|spec| spec.hash == hash) else {
+        return asked;
+    };
+    let room = worker_pool_target(asked);
+    WORKER_ASKED[idx].store(asked, Ordering::Relaxed);
+    tracing::info!(
+        hash = format_args!("{hash:#010x}"),
+        stride = WORKER_POOLS[idx].stride,
+        asked,
+        room,
+        "poolfix: expanded worker-thread object pool ({WORKER_POOL_ENV})"
+    );
+    room
+}
+
+fn read_process_bytes(address: usize, out: &mut [u8]) -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn ReadProcessMemory(
+            process: isize,
+            base: *const core::ffi::c_void,
+            buf: *mut core::ffi::c_void,
+            size: usize,
+            read: *mut usize,
+        ) -> i32;
+    }
+    if address < 0x1_0000 || address.checked_add(out.len()).is_none() {
+        return false;
+    }
+    let mut copied = 0usize;
+    // SAFETY: `out` is writable for `out.len()` bytes; kernel validates `address`.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            address as *const core::ffi::c_void,
+            out.as_mut_ptr().cast(),
+            out.len(),
+            &mut copied,
+        )
+    };
+    ok != 0 && copied == out.len()
+}
+
+fn read_process_u32(address: usize) -> Option<u32> {
+    let mut buf = [0u8; 4];
+    read_process_bytes(address, &mut buf).then(|| u32::from_le_bytes(buf))
+}
+
+fn read_process_ptr(address: usize) -> Option<usize> {
+    let mut buf = [0u8; 8];
+    read_process_bytes(address, &mut buf)
+        .then(|| usize::try_from(u64::from_le_bytes(buf)).ok())
+        .flatten()
+        .filter(|&ptr| ptr >= 0x1_0000)
+}
+
+fn format_worker_pool_slot(base: usize, idx: usize, spec: &WorkerPoolSpec) -> Option<String> {
+    let ptr = base.checked_add(spec.global_rva).and_then(read_process_ptr)?;
+    let used = read_process_u32(ptr.checked_add(WORKER_USED_OFF)?)?;
+    let room = read_process_u32(ptr.checked_add(WORKER_ROOM_OFF)?)?;
+    let peak = WORKER_PEAKS[idx].fetch_max(used, Ordering::Relaxed).max(used);
+    Some(format!("{used}/{peak}/{room}"))
+}
+
+fn spawn_worker_pool_telemetry() {
+    if cfg!(test) {
+        return;
+    }
+    if WORKER_TELEMETRY_STARTED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("larp-worker-pools".to_owned())
+        .spawn(|| {
+            let mut any_seen = false;
+            loop {
+                std::thread::sleep(WORKER_TELEMETRY_INTERVAL);
+                let base = WORKER_BASE.load(Ordering::Acquire);
+                if base == 0 {
+                    continue;
+                }
+                let samples = [0, 1, 2].map(|i| format_worker_pool_slot(base, i, &WORKER_POOLS[i]));
+                if !any_seen && !samples.iter().any(Option::is_some) {
+                    continue;
+                }
+                any_seen = true;
+                let labels = samples.map(|s| s.unwrap_or_else(|| "-".to_owned()));
+                let asked = WORKER_ASKED.each_ref().map(|a| a.load(Ordering::Relaxed));
+                tracing::info!(
+                    pool_192 = %labels[0],
+                    pool_544 = %labels[1],
+                    pool_224 = %labels[2],
+                    asked = ?asked,
+                    grown = WORKER_GROWN.load(Ordering::Acquire),
+                    "poolfix: worker-thread object pools used/peak/room ({WORKER_POOL_ENV})"
+                );
+            }
+        });
+}
+
+fn install_worker_pools(blake3_hex: &str, base: usize) {
+    if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
+        return;
+    }
+    let raw = std::env::var(WORKER_POOL_ENV).ok();
+    let enabled = parse_pool_room_enabled(raw.as_deref());
+    WORKER_BASE.store(base, Ordering::Release);
+    if !enabled {
+        tracing::info!("poolfix: worker-thread pool growth disabled ({WORKER_POOL_ENV}=0/off); telemetry remains active");
+        spawn_worker_pool_telemetry();
+        return;
+    }
+    let mut prologue = [0u8; WORKER_LOOKUP_PROLOGUE.len()];
+    if !read_process_bytes(base.wrapping_add(WORKER_LOOKUP_RVA), &mut prologue)
+        || prologue != WORKER_LOOKUP_PROLOGUE
+    {
+        tracing::warn!(
+            "poolfix: worker pool lookup at title+{WORKER_LOOKUP_RVA:#x} bytes mismatch; left stock ({WORKER_POOL_ENV})"
+        );
+        spawn_worker_pool_telemetry();
+        return;
+    }
+    let mut expected_calls = [[0u8; 5]; 3];
+    for (idx, spec) in WORKER_POOLS.iter().enumerate() {
+        let want_mov = expected_mov_r8d(spec.hash);
+        let mut got_mov = [0u8; 6];
+        if !read_process_bytes(base.wrapping_add(spec.mov_r8d_rva), &mut got_mov) || got_mov != want_mov {
+            tracing::warn!(
+                hash = format_args!("{:#010x}", spec.hash),
+                rva = format_args!("{:#x}", spec.mov_r8d_rva),
+                "poolfix: worker pool mov r8d hash mismatch; left all 3 pools stock ({WORKER_POOL_ENV})"
+            );
+            spawn_worker_pool_telemetry();
+            return;
+        }
+        let Some(want_call) = expected_call_rel32(spec.call_rva, WORKER_LOOKUP_RVA) else {
+            return;
+        };
+        let mut got_call = [0u8; 5];
+        if !read_process_bytes(base.wrapping_add(spec.call_rva), &mut got_call) || got_call != want_call {
+            tracing::warn!(
+                hash = format_args!("{:#010x}", spec.hash),
+                rva = format_args!("{:#x}", spec.call_rva),
+                "poolfix: worker pool call site mismatch; left all 3 pools stock ({WORKER_POOL_ENV})"
+            );
+            spawn_worker_pool_telemetry();
+            return;
+        }
+        expected_calls[idx] = want_call;
+    }
+    WORKER_LOOKUP_AT.store(base + WORKER_LOOKUP_RVA, Ordering::Release);
+    let hook = hook_worker_pool_size as *const () as usize;
+    let mut placed = 0usize;
+    for (spec, call_bytes) in WORKER_POOLS.iter().zip(expected_calls.iter()) {
+        // SAFETY: exact retail image mapped at `base`, all bytes verified above, no title thread runs yet.
+        match unsafe { larp_loader::call_site(base + spec.call_rva, call_bytes, hook) } {
+            Ok(()) => placed += 1,
+            Err(e) => tracing::warn!(
+                hash = format_args!("{:#010x}", spec.hash),
+                rva = format_args!("{:#x}", spec.call_rva),
+                "poolfix: worker pool call site not retargeted: {e}"
+            ),
+        }
+    }
+    if placed > 0 {
+        WORKER_GROWN.store(true, Ordering::Release);
+        tracing::info!("poolfix: worker-thread object pool 2x growth installed ({placed}/3 sites, cap {WORKER_POOL_CAP:#x})");
+    }
+    spawn_worker_pool_telemetry();
 }
 
 #[cfg(test)]
@@ -419,6 +672,34 @@ mod tests {
         );
         for orig in &origs {
             assert_eq!(orig.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn worker_pool_sizing_and_call_encoding() {
+        assert!(parse_pool_room_enabled(None));
+        assert!(parse_pool_room_enabled(Some("")));
+        assert!(parse_pool_room_enabled(Some("1")));
+        assert!(parse_pool_room_enabled(Some("on")));
+        for off in ["0", "off", "FALSE", " no "] {
+            assert!(!parse_pool_room_enabled(Some(off)), "{off:?}");
+        }
+        assert_eq!(worker_pool_target(0), 0);
+        assert_eq!(worker_pool_target(1), 2);
+        assert_eq!(worker_pool_target(20_000), 40_000);
+        assert_eq!(worker_pool_target(WORKER_POOL_CAP / 2 + 1), WORKER_POOL_CAP);
+        assert_eq!(worker_pool_target(WORKER_POOL_CAP), WORKER_POOL_CAP);
+        assert_eq!(worker_pool_target(WORKER_POOL_CAP + 7), WORKER_POOL_CAP + 7);
+        assert_eq!(WORKER_POOL_CAP, 0x1_FFF0);
+        assert_eq!(MAX_RECORD_COUNT, 40_000);
+        for spec in WORKER_POOLS {
+            let mov = expected_mov_r8d(spec.hash);
+            assert_eq!(&mov[..2], &[0x41, 0xB8]);
+            assert_eq!(u32::from_le_bytes(mov[2..6].try_into().unwrap()), spec.hash);
+            let call = expected_call_rel32(spec.call_rva, WORKER_LOOKUP_RVA).expect("rel32");
+            assert_eq!(call[0], 0xE8);
+            let rel = i32::from_le_bytes(call[1..5].try_into().unwrap());
+            assert_eq!((spec.call_rva as i64 + 5 + rel as i64) as usize, WORKER_LOOKUP_RVA);
         }
     }
 }

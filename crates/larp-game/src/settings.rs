@@ -505,6 +505,7 @@ pub const SETTINGS: &[Setting] = &[
             c("7680x1440", size(7680, 1440)),
             c("5760x1080", size(5760, 1080)),
             c("5120x2880", size(5120, 2880)),
+            c("5120x2160", size(5120, 2160)),
             c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
             c("3840x1200", size(3840, 1200)),
@@ -1378,7 +1379,8 @@ pub const SETTINGS: &[Setting] = &[
     untested("ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
     untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun: Medium at least when RT is full (Low left blocky shadows).", 0x588, Kind::I32, QUALITY_MEDIUM_UP, When::Now),
-    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now),
+    // Boot-time local RT shadow pool is 1 slot at Low vs 33 at Medium+ (`12-funk-larp f4785db`, W11A-21).
+    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Start("the title sizes the local RT shadow pool once at boot (1 slot at Low, 33 at Medium+)")),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
@@ -1391,7 +1393,8 @@ pub const SETTINGS: &[Setting] = &[
     untested("ssro_sample_count", "Screen-space samples", "Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now),
     untested("transfer_queues_enabled", "Transfer queues", "Lets the title use its transfer queues.", 0x5c4, Kind::Bool, SWITCH, When::Now),
     untested("tree_quality", "Tree quality", "Quality of trees.", 0x5c8, Kind::I32, QUALITY, When::Now),
-    untested("tree_tessellation_enabled", "Tree tessellation", "Tessellation of trees.", 0x5cc, Kind::Bool, SWITCH, When::Now),
+    // Changing tree tessellation mid-run causes geometry corruption (`57-larp-more-better af6892c`, W11A+-6a).
+    untested("tree_tessellation_enabled", "Tree tessellation", "Tessellation of trees.", 0x5cc, Kind::Bool, SWITCH, When::Start("tessellation changes require a restart to avoid geometry corruption")),
     untested("imposter_quality", "Imposter quality", "Quality of imposters (flat stand-ins for distant objects).", 0x5d0, Kind::I32, QUALITY, When::Now),
     untested("vehicle_lod_bias", "Vehicle detail bias", "Detail bias of vehicles.", 0x5d4, Kind::F32, &[c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
     untested("vehicle_max_texture_quality", "Vehicle texture limit", "Highest texture quality of vehicles.", 0x5d8, Kind::I32, QUALITY, When::Now),
@@ -1524,5 +1527,28 @@ mod level_tests {
                 assert!(pair[0].1 <= pair[1].0, "fw_settings offset collision: {pair:?}");
             }
         }
+    }
+
+    #[test]
+    fn w11_boot_only_guards_and_5k2k_preset() {
+        let rt_local = SETTINGS.iter().find(|s| s.key == "rt_local_shadows").expect("rt_local_shadows");
+        assert_eq!(rt_local.target, field(0x58c, Kind::I32));
+        assert_eq!(rt_local.choices, QUALITY);
+        assert!(matches!(rt_local.when, super::When::Start(_)));
+
+        let tree_tess = SETTINGS.iter().find(|s| s.key == "tree_tessellation_enabled").expect("tree_tessellation_enabled");
+        assert_eq!(tree_tess.target, field(0x5cc, Kind::Bool));
+        assert_eq!(tree_tess.choices, super::SWITCH);
+        assert!(matches!(tree_tess.when, super::When::Start(_)));
+
+        let res = SETTINGS.iter().find(|s| s.key == "resolution").expect("resolution");
+        let idx = res.choices.iter().position(|c| c.text == "5120x2160").expect("5120x2160 preset");
+        assert_eq!(super::size_of(res.choices[idx].value), (5120, 2160));
+        assert_eq!(res.choices[idx - 1].text, "5120x2880");
+        assert_eq!(res.choices[idx + 1].text, "3840x2400");
+        let mut names: Vec<&str> = res.choices.iter().map(|c| c.text).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), res.choices.len(), "duplicate resolution preset");
     }
 }

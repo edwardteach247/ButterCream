@@ -4,6 +4,9 @@
 //! Dynamic weather progression and seasonal schedule fixes, installed before
 //! the title runs (`larp_game::hooks::Weather`).
 //!
+//! Atomic install/rollback and trampoline zero-checks ported from
+//! `04-jaxe 6a57cb3` and `12-funk-larp 76ff15e`.
+//!
 //! All seasonal weather equivalences and cycle/subseason hashes are discovered
 //! at runtime from the title's own loaded in-memory `SetEntry` / `CycleEntry` /
 //! `DayPattern` tables — no title data tables or asset strings are embedded.
@@ -737,9 +740,12 @@ extern "system" fn hook_find_weather_in_season(type_idx: i32, out_day_off: *mut 
 /// in free roam, while preserving active mission, atmosphere preset, and scripted-only
 /// (e.g. hurricane) weather transitions.
 extern "system" fn hook_handoff_to_dynamic(type_idx: i32, allow_fallback: u8) {
+    let orig_addr = ORIG_HANDOFF_TO_DYNAMIC.load(Ordering::Acquire);
+    if orig_addr == 0 {
+        return;
+    }
     let t = at();
-    let orig: extern "system" fn(i32, u8) =
-        unsafe { std::mem::transmute(ORIG_HANDOFF_TO_DYNAMIC.load(Ordering::Acquire)) };
+    let orig: extern "system" fn(i32, u8) = unsafe { std::mem::transmute(orig_addr) };
     orig(type_idx, allow_fallback);
 
     unsafe {
@@ -985,8 +991,11 @@ extern "system" fn hook_update_overtime(allow_complete: u8) -> u8 {
                     active_presets,
                     scripted_after,
                 ) {
-                    let handoff: extern "system" fn(i32, u8) =
-                        std::mem::transmute(ORIG_HANDOFF_TO_DYNAMIC.load(Ordering::Acquire));
+                    let handoff_addr = ORIG_HANDOFF_TO_DYNAMIC.load(Ordering::Acquire);
+                    if handoff_addr == 0 {
+                        return done;
+                    }
+                    let handoff: extern "system" fn(i32, u8) = std::mem::transmute(handoff_addr);
                     handoff(over_before, 1);
                     if get::<i32>(t.g(g.force_type_idx)) >= 0 && get::<i32>(t.g(g.over_type_idx)) == -1 {
                         t.clear_forced_weather();
@@ -1537,6 +1546,60 @@ fn env_enabled(var: &str) -> bool {
 }
 
 /// Installs the dynamic weather/season fixes (`LARP_WEATHER_FIX`, opt-in) and
+/// Atomically places the 1 byte patch + 10 detours; if any site fails, rolls
+/// back every previously placed site and zeroes all trampoline pointers
+/// (including the failing detour's slot) so the title is never half-patched
+/// (`04-jaxe 6a57cb3`).
+fn install_all_atomic<FPatch, FDetour, FRestore>(
+    w: Weather,
+    base: usize,
+    detours: &[(&str, Function, usize, &AtomicUsize); 10],
+    mut apply_patch: FPatch,
+    mut apply_detour: FDetour,
+    mut restore_bytes: FRestore,
+) -> Result<usize, String>
+where
+    FPatch: FnMut(usize, &[u8], &[u8]) -> Result<(), String>,
+    FDetour: FnMut(usize, &[u8], &[usize], usize, &AtomicUsize) -> Result<(), String>,
+    FRestore: FnMut(usize, &[u8]),
+{
+    let p = w.overtime_persist_patch;
+    apply_patch(base + p.rva, p.old, p.new)
+        .map_err(|e| format!("overtime persist patch at title+{:#x} failed: {e}", p.rva))?;
+
+    let mut placed_detours: Vec<(usize, &'static [u8], &AtomicUsize)> = Vec::with_capacity(detours.len());
+    for &(name, f, hook, original) in detours {
+        if let Err(e) = apply_detour(base + f.rva, f.entry, f.rip_relative, hook, original) {
+            original.store(0, Ordering::Release);
+            for (addr, orig_bytes, orig_tramp) in placed_detours.into_iter().rev() {
+                restore_bytes(addr, orig_bytes);
+                orig_tramp.store(0, Ordering::Release);
+            }
+            restore_bytes(base + p.rva, p.old);
+            return Err(format!(
+                "{name} at title+{:#x} not detoured: {e}; rolled back all weather hooks",
+                f.rva
+            ));
+        }
+        placed_detours.push((base + f.rva, f.entry, original));
+    }
+
+    Ok(1 + placed_detours.len())
+}
+
+/// Restores original instructions over a patched or detoured site during rollback.
+unsafe fn restore_code_bytes(target: usize, orig: &[u8]) {
+    let mut current = vec![0u8; orig.len()];
+    // SAFETY: mapped code verified readable at `target`; reading current bytes
+    // lets `larp_loader::patch` restore `orig` via `VirtualProtect` + flush.
+    unsafe { core::ptr::copy_nonoverlapping(target as *const u8, current.as_mut_ptr(), orig.len()) };
+    if current != orig
+        && let Err(e) = unsafe { larp_loader::patch(target, &current, orig) }
+    {
+        tracing::error!("weather: rollback at {target:#x} failed: {e}");
+    }
+}
+
 /// universal rain fix (`LARP_RAIN_FIX`) in the mapped image at `base` (`size` bytes).
 /// Call before the title runs.
 pub fn install(blake3_hex: &str, base: usize, size: usize) {
@@ -1555,8 +1618,6 @@ pub fn install(blake3_hex: &str, base: usize, size: usize) {
         tracing::debug!("weather: no hook table for this build");
         return;
     };
-
-    let _ = AT.set(At { w, base });
 
     if rain_on {
         let c = w.rain_check;
@@ -1577,8 +1638,15 @@ pub fn install(blake3_hex: &str, base: usize, size: usize) {
             // SAFETY: exact build image mapped at `base`, before any title thread starts;
             // `detour` verifies `f.entry` before patching.
             match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &ORIG_UPDATE_DYNAMIC) } {
-                Ok(()) => tracing::info!("weather: rain fix alone (weather step at title+{:#x})", f.rva),
-                Err(e) => tracing::warn!("weather: rain fix off: update_dynamic at title+{:#x} not detoured: {e}", f.rva),
+                Ok(()) => {
+                    let _ = AT.set(At { w, base });
+                    tracing::info!("weather: rain fix alone (weather step at title+{:#x})", f.rva);
+                }
+                Err(e) => {
+                    ORIG_UPDATE_DYNAMIC.store(0, Ordering::Release);
+                    RAIN_ON.store(false, Ordering::Release);
+                    tracing::warn!("weather: rain fix off: update_dynamic at title+{:#x} not detoured: {e}", f.rva);
+                }
             }
         }
         return;
@@ -1599,24 +1667,10 @@ pub fn install(blake3_hex: &str, base: usize, size: usize) {
         w.weather_clock_load,
     ];
     if !image_bytes_match(base, size, p.rva, p.old) || !entries.iter().all(|f| image_bytes_match(base, size, f.rva, f.entry)) {
+        RAIN_ON.store(false, Ordering::Release);
         tracing::warn!("weather: a site does not match; nothing placed");
         return;
     }
-
-    // Fix 1: 3-byte surgical patch (`mov r8b, 1` -> `mov r8b, bl`).
-    let mut placed = 0usize;
-    // SAFETY: the table is for this exact image (its BLAKE3 hash), mapped at
-    // `base`, and no title code runs yet; `patch` checks `p.old` before writing.
-    let patch_ok = match unsafe { larp_loader::patch(base + p.rva, p.old, p.new) } {
-        Ok(()) => {
-            placed += 1;
-            true
-        }
-        Err(e) => {
-            tracing::warn!("weather: overtime persist patch at title+{:#x} skipped: {e}", p.rva);
-            false
-        }
-    };
 
     let detours: [(&str, Function, usize, &AtomicUsize); 10] = [
         (
@@ -1681,28 +1735,36 @@ pub fn install(blake3_hex: &str, base: usize, size: usize) {
         ),
     ];
 
-    let mut detours_ok = 0usize;
-    for (name, f, hook, original) in detours {
-        // SAFETY: exact build image mapped at `base`, before any title thread
-        // starts; `detour` verifies `f.entry` before patching.
-        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
-            Ok(()) => {
-                placed += 1;
-                detours_ok += 1;
-            }
-            Err(e) => tracing::warn!("weather: {name} at title+{:#x} not detoured: {e}", f.rva),
-        }
-    }
-
     let expected = 1 + detours.len();
-    if should_activate_weather_fix(patch_ok, detours_ok, detours.len()) {
-        WEATHER_FIX_ON.store(true, Ordering::Release);
-        tracing::info!("weather: dynamic weather & season fixes installed ({placed}/{expected} hooks)");
-    } else {
-        tracing::warn!(
-            "weather: partial hook install ({placed}/{expected}; patch_ok={patch_ok}, detours={detours_ok}/{}); leaving weather fix disabled",
-            detours.len()
-        );
+    match install_all_atomic(
+        w,
+        base,
+        &detours,
+        |addr, old, new| {
+            // SAFETY: exact build image mapped at `base`, before any title thread starts.
+            unsafe { larp_loader::patch(addr, old, new) }.map_err(|e| e.to_string())
+        },
+        |addr, entry, rip_rel, hook, orig| {
+            // SAFETY: exact build image mapped at `base`, before any title thread starts.
+            unsafe { larp_loader::detour(addr, entry, rip_rel, hook, orig) }.map_err(|e| e.to_string())
+        },
+        |addr, orig| {
+            // SAFETY: `addr` was just patched by `install_all_atomic` inside the mapped image.
+            unsafe { restore_code_bytes(addr, orig) }
+        },
+    ) {
+        Ok(placed) if should_activate_weather_fix(true, detours.len(), detours.len()) => {
+            let _ = AT.set(At { w, base });
+            WEATHER_FIX_ON.store(true, Ordering::Release);
+            tracing::info!("weather: dynamic weather & season fixes installed ({placed}/{expected} hooks)");
+        }
+        Ok(_) => {
+            RAIN_ON.store(false, Ordering::Release);
+        }
+        Err(why) => {
+            RAIN_ON.store(false, Ordering::Release);
+            tracing::warn!("weather: {why}; leaving weather fix disabled");
+        }
     }
 }
 
@@ -1782,5 +1844,60 @@ mod tests {
         assert!(!should_activate_weather_fix(true, 9, 10));
         assert!(!should_activate_weather_fix(true, 0, 10));
         assert!(!should_activate_weather_fix(false, 0, 10));
+    }
+
+    #[test]
+    fn partial_install_rolls_back_patch_detours_and_trampolines() {
+        let w = larp_game::hooks::hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.weather)
+            .expect("1.0.2.1 weather hook table");
+        let origs: [AtomicUsize; 10] = std::array::from_fn(|_| AtomicUsize::new(0));
+        let detours = [
+            ("clear_weather_persist", w.clear_weather_persist, 1, &origs[0]),
+            ("reset_weather_overrides", w.reset_weather_overrides, 2, &origs[1]),
+            ("find_weather_in_season", w.find_weather_in_season, 3, &origs[2]),
+            ("handoff_to_dynamic", w.handoff_to_dynamic, 4, &origs[3]),
+            ("eval_offset_hours", w.eval_offset_hours, 5, &origs[4]),
+            ("get_prev_day_pattern", w.get_prev_day_pattern, 6, &origs[5]),
+            ("update_dynamic", w.update_dynamic, 7, &origs[6]),
+            ("update_overtime", w.update_overtime, 8, &origs[7]),
+            ("weather_clock_save", w.weather_clock_save, 9, &origs[8]),
+            ("weather_clock_load", w.weather_clock_load, 10, &origs[9]),
+        ];
+        let patched: std::cell::RefCell<std::collections::BTreeMap<usize, Vec<u8>>> =
+            std::cell::RefCell::new(std::collections::BTreeMap::new());
+        let mut calls = 0usize;
+        let base = 0x1000_0000usize;
+        let res = install_all_atomic(
+            w,
+            base,
+            &detours,
+            |addr, _old, new| {
+                patched.borrow_mut().insert(addr, new.to_vec());
+                Ok(())
+            },
+            |addr, entry, _rip, _hook, orig| {
+                calls += 1;
+                orig.store(0xCAFE_0000 + calls, Ordering::Release);
+                if calls == 4 {
+                    return Err("injected failure on handoff_to_dynamic".to_owned());
+                }
+                patched.borrow_mut().insert(addr, vec![0xE9; entry.len()]);
+                Ok(())
+            },
+            |addr, orig_bytes| {
+                patched.borrow_mut().insert(addr, orig_bytes.to_vec());
+            },
+        );
+        assert!(res.is_err());
+        assert!(AT.get().is_none());
+        let patched = patched.borrow();
+        assert_eq!(patched.get(&(base + w.overtime_persist_patch.rva)).map(Vec::as_slice), Some(w.overtime_persist_patch.old));
+        assert_eq!(patched.get(&(base + w.clear_weather_persist.rva)).map(Vec::as_slice), Some(w.clear_weather_persist.entry));
+        assert_eq!(patched.get(&(base + w.reset_weather_overrides.rva)).map(Vec::as_slice), Some(w.reset_weather_overrides.entry));
+        assert_eq!(patched.get(&(base + w.find_weather_in_season.rva)).map(Vec::as_slice), Some(w.find_weather_in_season.entry));
+        for orig in &origs {
+            assert_eq!(orig.load(Ordering::Acquire), 0);
+        }
     }
 }
