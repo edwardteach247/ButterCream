@@ -131,46 +131,11 @@ impl AtClose {
             let _ = closed;
             // Batch global lock checks (OWNED, COMMITTED, SPANS, VIEWS) once across the
             // bounding source span instead of per 256 B-4 KB fill (larpcity #5409).
-            let mut failed: Vec<usize> = Vec::new();
-            let batched = if let Some((min_src, span)) = source_bounds(&self.fills) {
-                if !crate::regions::touches_taken(min_src, span) {
-                    if crate::regions::in_committed_heap(min_src, span) {
-                        for (i, &(dst, src, len)) in self.fills.iter().enumerate() {
-                            if len > 0 && !crate::safecopy::copy_known(src as *const u8, dst as *mut u8, len) {
-                                failed.push(i);
-                            }
-                        }
-                        true
-                    } else if let Some(_held) = crate::watch::title_memory_reading_now(min_src, span) {
-                        if crate::titleviews::shown(min_src, span) {
-                            for (i, &(dst, src, len)) in self.fills.iter().enumerate() {
-                                if len > 0 && !crate::safecopy::copy_known(src as *const u8, dst as *mut u8, len) {
-                                    failed.push(i);
-                                }
-                            }
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            } else {
-                true
-            };
-            // `_held` drops above before any `copy_mapped` fallback (watch.rs non-reentrancy).
-            if !batched {
-                for &(dst, src, len) in &self.fills {
-                    crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
-                }
-            } else if !failed.is_empty() {
-                for i in failed {
-                    let (dst, src, len) = self.fills[i];
-                    crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
-                }
+            // The span's read guard is dropped before any `copy_mapped` fallback
+            // (watch.rs non-reentrancy), and `copy_batch` returns `&fills[i..]` on the
+            // first fault so retries preserve original write order (`51-larp-battlemage 2d7bf19`).
+            for &(dst, src, len) in copy_batch(&self.fills) {
+                crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
             }
         }
         self.fills.clear();
@@ -261,7 +226,8 @@ pub(crate) fn line(frames: f64) {
 
 /// The span of title memory the sources of `fills` (`(dst, src, len)`)
 /// lie in: its start and length, from the first byte of the lowest to the
-/// end of the highest, empty fills left out.
+/// end of the highest, empty fills left out. Returns `None` on empty input or
+/// when `src + len` overflows (a truncated bound cannot cover the copy).
 #[cfg_attr(feature = "diagnostics", allow(dead_code))]
 fn source_bounds(fills: &[(usize, usize, usize)]) -> Option<(usize, usize)> {
     let mut min_src = usize::MAX;
@@ -269,10 +235,39 @@ fn source_bounds(fills: &[(usize, usize, usize)]) -> Option<(usize, usize)> {
     for &(_, src, len) in fills {
         if len > 0 {
             min_src = min_src.min(src);
-            max_end = max_end.max(src.saturating_add(len));
+            max_end = max_end.max(src.checked_add(len)?);
         }
     }
     (max_end > min_src).then(|| (min_src, max_end - min_src))
+}
+
+/// Returns the suffix of `fills` that still needs individual `copy_mapped`
+/// checks. Stops at the first faulting `copy_known` so the retry and all later
+/// writes remain in their original order (`51-larp-battlemage 2d7bf19`).
+#[cfg(not(feature = "diagnostics"))]
+fn copy_batch(fills: &[(usize, usize, usize)]) -> &[(usize, usize, usize)] {
+    let Some((min_src, span)) = source_bounds(fills) else {
+        return fills;
+    };
+    if crate::regions::touches_taken(min_src, span) {
+        return fills;
+    }
+    let _held;
+    if !crate::regions::in_committed_heap(min_src, span) {
+        let Some(guard) = crate::watch::title_memory_reading_now(min_src, span) else {
+            return fills;
+        };
+        _held = guard;
+        if !crate::titleviews::shown(min_src, span) {
+            return fills;
+        }
+    }
+    for (i, &(dst, src, len)) in fills.iter().enumerate() {
+        if len > 0 && !crate::safecopy::copy_known(src as *const u8, dst as *mut u8, len) {
+            return &fills[i..];
+        }
+    }
+    &[]
 }
 
 #[cfg(test)]
@@ -282,12 +277,14 @@ mod source_bounds_tests {
     #[test]
     fn the_span_runs_from_the_lowest_source_to_the_highest_end() {
         assert_eq!(source_bounds(&[]), None);
-        assert_eq!(source_bounds(&[(1, 0x5000, 0), (2, 0x9000, 0)]), None);
+        assert_eq!(source_bounds(&[(1, 0x5000, 0), (2, usize::MAX, 0)]), None);
         assert_eq!(source_bounds(&[(1, 0x5000, 0x100)]), Some((0x5000, 0x100)));
         assert_eq!(
             source_bounds(&[(1, 0x8000, 0x40), (2, 0x5000, 0x100), (3, 0x1000, 0), (4, 0x6000, 0x1000)]),
             Some((0x5000, 0x3040))
         );
-        assert_eq!(source_bounds(&[(1, usize::MAX - 4, 16)]), Some((usize::MAX - 4, 4)));
+        assert_eq!(source_bounds(&[(1, usize::MAX - 4, 4)]), Some((usize::MAX - 4, 4)));
+        assert_eq!(source_bounds(&[(1, usize::MAX, 1)]), None);
+        assert_eq!(source_bounds(&[(1, 0x1000, 4), (2, usize::MAX - 4, 16)]), None);
     }
 }
