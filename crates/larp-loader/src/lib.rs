@@ -95,6 +95,35 @@ pub use windows::{
     restore_after_patch,
 };
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Set to `true` by `apps/larp` only when `viper_asi.dll` actually loads at startup.
+/// When `false` (default, `VIPER_OFF=1`, or `LARP_NO_MODS=1`), zero compatibility skips run.
+static VIPER_COMPAT: AtomicBool = AtomicBool::new(false);
+
+/// Marks whether `viper_asi.dll` was loaded during startup.
+pub fn set_viper_compat(active: bool) {
+    VIPER_COMPAT.store(active, Ordering::Release);
+}
+
+/// Returns whether surgical VIper Framework compatibility is active:
+/// - Explicit `LARP_VIPER_COMPAT=0|off|false|no` always disables it (e.g. for future
+///   upstream VIper releases that natively accept ButterCreme's inline TLS & large pages).
+/// - Explicit `LARP_VIPER_COMPAT=1|on|true|yes` forces it on (for A/B measurement).
+/// - Otherwise returns `true` iff `viper_asi.dll` was actually loaded (`0%` default cost).
+pub fn viper_compat_active() -> bool {
+    if let Ok(raw) = std::env::var("LARP_VIPER_COMPAT") {
+        let s = raw.trim();
+        if s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("no") {
+            return false;
+        }
+        if s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("yes") {
+            return true;
+        }
+    }
+    VIPER_COMPAT.load(Ordering::Acquire)
+}
+
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.
 pub const DLL_PROCESS_ATTACH: u32 = 1;
 /// `DLL_PROCESS_DETACH`.

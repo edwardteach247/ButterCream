@@ -1931,6 +1931,14 @@ pub(crate) unsafe fn apply(
     let mut cs_lock_ok = false;
     let mut cs_unlock_ok = false;
     for t in &targets {
+        if super::should_skip_for_viper_compat(t.offset) {
+            tracing::info!(
+                func = t.name,
+                offset = format_args!("{:#x}", t.offset),
+                "surgical recomp [sync]: deferred for VIper compatibility (VIPER_OFF=1 or LARP_VIPER_COMPAT=0 restores)"
+            );
+            continue;
+        }
         let status = unsafe { super::install_detour(base, size, pool, t) };
         match status {
             RecompStatus::Done => {

@@ -410,6 +410,24 @@ pub(crate) unsafe fn verify_target(base: usize, size: usize, target: &FunctionTa
     }
 }
 
+/// The 6 exact retail `1.0.2.1` `larp-recomp` detour RVAs whose entry prologues are
+/// verified verbatim by upstream VIper Framework (`v0.3.12`). Skipped ONLY when
+/// `larp_loader::viper_compat_active()` is `true` (leaving all 67+ other `larp-recomp`
+/// functions active, and imposing zero cost when VIper is absent or disabled).
+pub(crate) const VIPER_CONFLICTING_RECOMP_RVAS: &[usize] = &[
+    sync::CRIT_SECTION_LOCK_RVA,          // 0x0000_4B40 (LOCK_ENTER)
+    lookup::FIND_KEY_IN_CHAINED_TABLES_RVA, // 0x0007_46E0 (SKEL_CONVERT_BONE_ID_TO_IDX)
+    sync::RWLOCK_REL_READ_RVA,            // 0x002C_59F0 (READ_LOCK_LEAVE)
+    sync::CRIT_SECTION_UNLOCK_RVA,        // 0x04D9_DAB0 (LOCK_LEAVE)
+    core_rt::PED_FIND_ACTIVE_TASK_IN_TREE_RVA, // 0x04F3_EA40 (TASK_FIND_ACTIVE_OF_TYPE)
+    core_rt::UNLINK_POOL_LIST_NODE_RVA,   // 0x050C_B0E0 (STREAMING_REF_RELEASE)
+];
+
+#[inline]
+pub(crate) fn should_skip_for_viper_compat(offset: usize) -> bool {
+    larp_loader::viper_compat_active() && VIPER_CONFLICTING_RECOMP_RVAS.contains(&offset)
+}
+
 #[cfg(windows)]
 pub(crate) unsafe fn install_detour(
     base: usize,
@@ -417,6 +435,9 @@ pub(crate) unsafe fn install_detour(
     pool: &mut DetourPool,
     target: &FunctionTarget,
 ) -> RecompStatus {
+    if should_skip_for_viper_compat(target.offset) {
+        return RecompStatus::Differs;
+    }
     let verified = unsafe { verify_target(base, size, target) };
     if verified != RecompStatus::Done {
         return verified;

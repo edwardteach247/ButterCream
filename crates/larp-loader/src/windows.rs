@@ -304,10 +304,20 @@ pub struct BindReport {
 }
 
 fn large_pages_enabled() -> bool {
-    !matches!(
-        std::env::var("LARP_LARGE_PAGES").ok().as_deref().map(str::trim),
-        Some("0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO")
-    )
+    let raw = std::env::var("LARP_LARGE_PAGES").ok();
+    match raw.as_deref().map(str::trim) {
+        Some("0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO") => false,
+        Some("1" | "true" | "on" | "yes" | "TRUE" | "ON" | "YES") => true,
+        _ => {
+            if crate::viper_compat_active() {
+                tracing::info!(
+                    "V3-2.4 2 MiB MEM_LARGE_PAGES deferred for VIper compatibility (upstream v0.3.12 VirtualProtect 87 on 2 MiB pages; VIPER_OFF=1 or LARP_VIPER_COMPAT=0 restores)"
+                );
+                return false;
+            }
+            true
+        }
+    }
 }
 
 fn manual_map_test_enabled() -> bool {

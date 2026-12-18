@@ -759,6 +759,17 @@ fn report(event: ModEvent) {
             if is_dlss_unlocked_path(&dll) {
                 DLSS_UNLOCKED_LOADED.store(true, Ordering::Release);
             }
+            if dll
+                .file_name()
+                .is_some_and(|n| is_viper_asi_name(&n.to_string_lossy().to_ascii_lowercase()))
+            {
+                larp_loader::set_viper_compat(true);
+                if larp_loader::viper_compat_active() {
+                    tracing::info!(
+                        "mods: VIper (viper_asi.dll) loaded — surgical compatibility active (6 recomp detours + 6 TLS sites deferred; set VIPER_OFF=1 or LARP_VIPER_COMPAT=0 to disable)"
+                    );
+                }
+            }
             let name = file_stem(&dll);
             tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
             eprintln!("Mod {name} loaded ({}).", dll.display());

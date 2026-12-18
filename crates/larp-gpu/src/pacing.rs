@@ -881,6 +881,7 @@ struct AdaptiveFrameAhead {
     exit_streak: u8,
     windows_in_zero: u16,
     cooldown_windows: u16,
+    starve_count: u8,
 }
 
 impl AdaptiveFrameAhead {
@@ -903,12 +904,12 @@ impl AdaptiveFrameAhead {
     const EXIT_LAND_PM: u32 = 350;
     const EXIT_STREAK: u8 = 6;
     /// Fast GPU-starvation bailout: if dropping to `frame_ahead = 0` starves the GPU
-    /// (busy <= 82.0%) within the first ~8 s (24 windows), recover to `1` in 2 windows
-    /// and apply a ~30 s cooldown (90 windows) to eliminate regime oscillation.
+    /// (busy <= 82.0%) within the first ~20 s (60 windows), recover to `1` in 2 windows
+    /// and apply exponential backoff (`180 -> 600 -> 1800` windows = ~1 -> 3.3 -> 10 min)
+    /// so balanced CPU/GPU regimes like `maxfps` never oscillate.
     const STARVE_BUSY_PM: u32 = 820;
-    const STARVE_WINDOW_LIMIT: u16 = 24;
+    const STARVE_WINDOW_LIMIT: u16 = 60;
     const STARVE_STREAK: u8 = 2;
-    const COOLDOWN_WINDOWS: u16 = 90;
 
     fn new(config: FrameAheadConfig) -> Self {
         Self {
@@ -921,6 +922,7 @@ impl AdaptiveFrameAhead {
             exit_streak: 0,
             windows_in_zero: 0,
             cooldown_windows: 0,
+            starve_count: 0,
         }
     }
 
@@ -1000,7 +1002,12 @@ impl AdaptiveFrameAhead {
                     self.exit_streak = 0;
                     self.enter_streak = 0;
                     if early_starve {
-                        self.cooldown_windows = Self::COOLDOWN_WINDOWS;
+                        self.starve_count = self.starve_count.saturating_add(1);
+                        self.cooldown_windows = match self.starve_count {
+                            1 => 180,
+                            2 => 600,
+                            _ => 1800,
+                        };
                     }
                 }
             } else {

@@ -498,7 +498,8 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     } else {
         None
     };
-    let thunks = if direct_disp.is_none() {
+    let viper_compat = crate::viper_compat_active();
+    let thunks = if direct_disp.is_none() || viper_compat {
         const THUNK_BLOCK_LEN: usize = 16 * THUNK_SIZE;
         let image_len = info.size_of_image as usize;
         let (block, from_slab) =
@@ -511,6 +512,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
         None
     };
     let mut patched = 0;
+    let mut viper_thunked = 0usize;
     for section in info
         .sections
         .iter()
@@ -529,6 +531,17 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
         // SAFETY: writable now, and no title code runs yet.
         let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, len) };
         patched += match direct_disp {
+            Some(disp) if viper_compat => {
+                let (d, t) = patch_direct_with_viper_thunks(
+                    code,
+                    section.rva as usize,
+                    start,
+                    disp,
+                    thunks.unwrap(),
+                );
+                viper_thunked += t;
+                d + t
+            }
             Some(disp) => patch_direct(code, disp),
             None => patch(code, start, thunks.unwrap()),
         };
@@ -541,16 +554,97 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     // SAFETY: see `index_at`; `.data` is writable.
     unsafe { index_at.write(0) };
     if let Some(disp) = direct_disp {
-        tracing::info!(
-            index,
-            patched,
-            gs_offset = format_args!("{disp:#x}"),
-            "static TLS: inline TEB direct redirect (LARP_TLS_DIRECT=1, 0 call thunks)"
-        );
+        if viper_compat {
+            tracing::info!(
+                index,
+                patched,
+                direct = patched.saturating_sub(viper_thunked),
+                viper_thunked,
+                gs_offset = format_args!("{disp:#x}"),
+                "static TLS: inline TEB direct redirect with surgical VIper signature thunks (VIPER_OFF=1 or LARP_VIPER_COMPAT=0 restores 100% direct)"
+            );
+        } else {
+            tracing::info!(
+                index,
+                patched,
+                gs_offset = format_args!("{disp:#x}"),
+                "static TLS: inline TEB direct redirect (LARP_TLS_DIRECT=1, 0 call thunks)"
+            );
+        }
     } else {
         tracing::debug!(index, patched, "static TLS: redirected via call thunks");
     }
     Ok(patched)
+}
+
+/// The 6 exact retail `1.0.2.1` signature windows verified by upstream VIper Framework
+/// (`v0.3.12`) whose verified bytes include a `mov r64, gs:[0x58]` TLS read.
+/// Upstream `viper-loader::same_code()` accepts `call rel32; nop4` at these sites while
+/// the remaining `53,240 / 53,246` (99.99%) TLS sites stay fast inline `gs:[disp32]`.
+const VIPER_TLS_SIGNATURE_WINDOWS: &[(usize, usize)] = &[
+    (0x0000_4B40, 0x0000_4B60), // LOCK_ENTER (+18)
+    (0x0006_5FD0, 0x0006_5FF0), // POP_SCRIPT_CONTEXT (+10)
+    (0x002C_59F0, 0x002C_5A10), // READ_LOCK_LEAVE (+16)
+    (0x0064_3CD0, 0x0064_3CF0), // ASSET_MANAGER (+5)
+    (0x0064_4920, 0x0064_4940), // JOB_CHANNEL_LEAVE (+19)
+    (0x04F6_1F00, 0x04F6_1F20), // CURRENT_SCRIPT_READ (+0)
+];
+
+#[inline]
+fn is_viper_tls_signature_rva(rva: usize) -> bool {
+    VIPER_TLS_SIGNATURE_WINDOWS
+        .iter()
+        .any(|&(lo, hi)| rva >= lo && rva < hi)
+}
+
+/// Hybrid direct+thunk TLS redirect used ONLY when VIper compatibility is active:
+/// keeps 99.99% of TLS reads at zero-call inline `mov r64, gs:[disp32]`, and emits
+/// `call thunks[r]; nop4` strictly on the 6 upstream VIper-verified signature sites.
+fn patch_direct_with_viper_thunks(
+    code: &mut [u8],
+    section_rva: usize,
+    at: usize,
+    disp32: u32,
+    thunks: usize,
+) -> (usize, usize) {
+    if code.len() < LOAD_LEN {
+        return (0, 0);
+    }
+    let disp = disp32.to_le_bytes();
+    let limit = code.len() - LOAD_LEN + 1;
+    let mut direct_count = 0usize;
+    let mut thunk_count = 0usize;
+    let mut i = 0usize;
+    while i < limit {
+        let Some(rel) = memchr::memchr(0x65, &code[i..limit]) else {
+            break;
+        };
+        i += rel;
+        let c = &code[i..i + LOAD_LEN];
+        let rex = c[1];
+        let reg = usize::from((c[3] >> 3) & 7) | if rex & 4 != 0 { 8 } else { 0 };
+        if (rex == 0x48 || rex == 0x4C)
+            && c[2] == 0x8B
+            && c[3] & 0xC7 == 0x04
+            && c[4..] == [0x25, 0x58, 0, 0, 0]
+            && reg != 4
+        {
+            if is_viper_tls_signature_rva(section_rva + i) {
+                let rel_call = (thunks + reg * THUNK_SIZE) as i64 - (at + i + 5) as i64;
+                code[i] = 0xE8;
+                code[i + 1..i + 5].copy_from_slice(&(rel_call as i32).to_le_bytes());
+                code[i + 5..i + 9].copy_from_slice(&[0x0F, 0x1F, 0x40, 0x00]);
+                thunk_count += 1;
+            } else {
+                code[i + 5..i + 9].copy_from_slice(&disp);
+                direct_count += 1;
+            }
+            i += LOAD_LEN;
+        } else {
+            i += 1;
+        }
+    }
+    (direct_count, thunk_count)
 }
 
 /// Rewrites each `mov r64, gs:[0x58]` in `code` in place to
@@ -892,5 +986,28 @@ mod tests {
             try_stub_slab_near_with(site, 0x1000, 0, 16, MAX_REL32_DIST, |_, _| Some(site + 0x1000)),
             None
         );
+    }
+
+    #[test]
+    fn hybrid_viper_tls_patch_only_thunks_six_signature_windows() {
+        // Section starting at RVA 0x4B00:
+        // - offset 0x52 -> RVA 0x4B52 (inside LOCK_ENTER 0x4B40..0x4B60) -> must use call thunk + nop4
+        // - offset 0x80 -> RVA 0x4B80 (outside VIper windows) -> must stay inline gs:[disp32]
+        let mut code = vec![0x90u8; 0x100];
+        let mov_rax_tls: [u8; 9] = [0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00];
+        code[0x52..0x5B].copy_from_slice(&mov_rax_tls);
+        code[0x80..0x89].copy_from_slice(&mov_rax_tls);
+        let section_rva = 0x4B00usize;
+        let at = 0x1_4000_4B00usize;
+        let thunks = 0x1_4001_0000usize;
+        let disp = 0x1520u32;
+
+        let (direct, thunked) =
+            patch_direct_with_viper_thunks(&mut code, section_rva, at, disp, thunks);
+        assert_eq!((direct, thunked), (1, 1));
+        assert_eq!(code[0x52], 0xE8, "VIper LOCK_ENTER TLS load must use call thunk");
+        assert_eq!(&code[0x57..0x5B], &[0x0F, 0x1F, 0x40, 0x00]);
+        assert_eq!(&code[0x80..0x85], &mov_rax_tls[0..5], "ordinary TLS load stays inline direct");
+        assert_eq!(u32::from_le_bytes(code[0x85..0x89].try_into().unwrap()), disp);
     }
 }
