@@ -34566,17 +34566,7 @@ impl Host {
             let want_copy_first = whole && !hdr_composite;
             let capture_wanted = crate::capture::wanted(frame);
             let shot_mode = crate::screenshot::take();
-            let srv_allowed = (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == D3D12_RESOURCE_FLAG_NONE
-                && (desc.Format == format
-                    || matches!(
-                        desc.Format,
-                        DXGI_FORMAT_R8G8B8A8_TYPELESS
-                            | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-                            | DXGI_FORMAT_B8G8R8A8_TYPELESS
-                            | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
-                            | DXGI_FORMAT_R10G10B10A2_TYPELESS
-                            | DXGI_FORMAT_R16G16B16A16_TYPELESS
-                    ));
+            let srv_allowed = present_scene_srv_allowed(desc.Flags, desc.Format, format, shown.casts());
             #[cfg(feature = "diagnostics")]
             let diag_overlay_fold_blocked = slot.is_none() || crate::passrec::on();
             #[cfg(not(feature = "diagnostics"))]
@@ -34646,7 +34636,7 @@ impl Host {
                 list.ResourceBarrier(&[transition(&back, *state, next)]);
                 *state = next;
             };
-            let mut overlay: Option<Vec<crate::overlay::Held>> = None;
+            let mut overlay: Option<OverlayHeld> = None;
             let mut overlay_done = false;
             let mut composed = false;
             if let Some(snap) = folded_overlay.take() {
@@ -34660,10 +34650,9 @@ impl Host {
                     (scene_tex, format),
                     &snap.primary,
                 ) {
-                    let mut held = Vec::with_capacity(if snap.has_remaining { 3 } else { 1 });
-                    held.push(snap.primary.held);
+                    let primary = snap.primary.held;
                     if snap.has_remaining
-                        && let Some(more) = crate::overlay::record_after(
+                        && let Some(mut more) = crate::overlay::record_after(
                             self,
                             list,
                             &back,
@@ -34674,9 +34663,11 @@ impl Host {
                             snap.after,
                         )
                     {
-                        held.extend(more);
+                        more.push(primary);
+                        overlay = Some(OverlayHeld::Many(more));
+                    } else {
+                        overlay = Some(OverlayHeld::One(primary));
                     }
-                    overlay = Some(held);
                     overlay_done = true;
                 } else {
                     // Graceful fallback if `planes` declined the composite pipeline:
@@ -34706,7 +34697,7 @@ impl Host {
                         false,
                         crate::planes::UiFlags::default(),
                     );
-                    overlay = Some(vec![snap.primary.held]);
+                    overlay = Some(OverlayHeld::One(snap.primary.held));
                 }
             } else {
                 if copy_first {
@@ -34924,10 +34915,17 @@ impl Host {
             // skipped completely when already folded into `planes::record_with_overlay`
             // or confirmed empty by `overlay::prepare_composite`).
             if !overlay_done && !overlay_empty_skip && crate::overlay::shown() {
-                if let Some(more) = crate::overlay::record(self, list, &back, &mut state, format, width, height) {
-                    match &mut overlay {
-                        Some(existing) => existing.extend(more),
-                        None => overlay = Some(more),
+                if let Some(mut more) = crate::overlay::record(self, list, &back, &mut state, format, width, height) {
+                    match overlay.take() {
+                        None => overlay = Some(OverlayHeld::Many(more)),
+                        Some(OverlayHeld::One(one)) => {
+                            more.push(one);
+                            overlay = Some(OverlayHeld::Many(more));
+                        }
+                        Some(OverlayHeld::Many(mut existing)) => {
+                            existing.extend(more);
+                            overlay = Some(OverlayHeld::Many(existing));
+                        }
                     }
                 }
             }
@@ -38396,6 +38394,46 @@ fn share_trailing_prelude(has_prelude: bool, enabled: bool) -> bool {
     enabled && has_prelude
 }
 
+/// Zero-allocation single-panel keep-alive wrapper for `Host::present` overlay
+/// handles, avoiding per-frame `Vec::with_capacity(1)` heap allocations on the
+/// steady-state single-panel `Fold` path.
+#[derive(Clone)]
+enum OverlayHeld {
+    One(crate::overlay::Held),
+    Many(Vec<crate::overlay::Held>),
+}
+
+/// Verifies whether `planes::record_with_overlay` can legally create a
+/// `CreateShaderResourceView(scene, Format = swap_format)` on the presented
+/// primary surface without D3D12 format mismatch. Allows exact format matches,
+/// matching `*_TYPELESS` families, and concrete `*_UNORM_SRGB` surfaces only
+/// when `swap_format` is in the resource's castable format list (`casts`).
+#[inline]
+fn present_scene_srv_allowed(
+    desc_flags: D3D12_RESOURCE_FLAGS,
+    desc_format: DXGI_FORMAT,
+    swap_format: DXGI_FORMAT,
+    casts: &[u32],
+) -> bool {
+    if (desc_flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != D3D12_RESOURCE_FLAG_NONE {
+        return false;
+    }
+    if desc_format == swap_format {
+        return true;
+    }
+    match (desc_format, swap_format) {
+        (DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM)
+        | (DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM)
+        | (DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM)
+        | (DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT) => true,
+        (DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM)
+        | (DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM) => {
+            casts.contains(&(swap_format.0 as u32))
+        }
+        _ => false,
+    }
+}
+
 /// Pure gate for folding the F9/painted overlay composite into `planes::record_with_overlay`
 /// during single-plane `Host::present` (`C21-2`). Preserves HUD-less `-CaptureWorld` PNGs,
 /// bug-bundle captures, screenshots, Streamline FG, XeFG, two-plane presents, and
@@ -40339,6 +40377,46 @@ mod pending_write_tests {
         assert!(!can_fold_present_overlay(true, true, false, false, false, false, false, true, false));
         assert!(!can_fold_present_overlay(true, true, false, false, false, false, true, false, false));
         assert!(!can_fold_present_overlay(true, true, false, false, false, false, true, true, true));
+    }
+
+    #[test]
+    fn present_scene_srv_allowed_gates_formats_and_casts() {
+        let ok = D3D12_RESOURCE_FLAG_NONE;
+        let deny = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+
+        // Exact swapchain formats pass when DENY_SHADER_RESOURCE is clear.
+        assert!(present_scene_srv_allowed(ok, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, &[]));
+        assert!(present_scene_srv_allowed(ok, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, &[]));
+        assert!(present_scene_srv_allowed(ok, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, &[]));
+        assert!(!present_scene_srv_allowed(deny, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, &[]));
+
+        // Matching TYPELESS families pass; mismatched TYPELESS families fail.
+        assert!(present_scene_srv_allowed(ok, DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM, &[]));
+        assert!(present_scene_srv_allowed(ok, DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, &[]));
+        assert!(present_scene_srv_allowed(ok, DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM, &[]));
+        assert!(present_scene_srv_allowed(ok, DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT, &[]));
+        assert!(!present_scene_srv_allowed(ok, DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM, &[]));
+
+        // Concrete _SRGB requires explicit castable format list entry for swap_format.
+        assert!(!present_scene_srv_allowed(ok, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM, &[]));
+        assert!(present_scene_srv_allowed(
+            ok,
+            DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            &[DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32],
+        ));
+        assert!(!present_scene_srv_allowed(
+            ok,
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            &[DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32],
+        ));
+        assert!(present_scene_srv_allowed(
+            ok,
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            &[DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32],
+        ));
     }
 
     #[test]
