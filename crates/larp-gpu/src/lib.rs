@@ -106,6 +106,9 @@ mod rrdecode;
 mod rrfixes;
 mod rrhold;
 mod rrspec;
+/// Full barriers around the far-structure ray-tracing gathers on AMD RDNA 2/3/4 and Intel Arc
+/// (`LARP_RT_GATHER_BARRIER`, `LARP_RT_PRIMARY_ISOLATE`), after Kelvaroq (`45-larp-frontier 44bb4db`).
+mod rtgather;
 mod upscale_fallback;
 pub mod postfx;
 pub mod ffx;

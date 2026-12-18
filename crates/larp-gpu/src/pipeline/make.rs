@@ -2962,7 +2962,6 @@ static NV_SHADER_HEAP_MB: AtomicU32 = AtomicU32::new(NV_SHADER_HEAP_UNSET);
 /// Records the NVIDIA driver shader-cache/heap size in MiB (clean-room, W11C-8g)
 /// so [`default_prebind_mode`] downgrades `All` to `BlockingOnly` when `<= 512 MiB`.
 /// Re-export via `pipeline.rs` and call from startup (`nvprofile::query_heap_mb`).
-#[allow(dead_code)]
 pub fn set_nv_shader_heap_mb(mb: Option<u32>) {
     let encoded = mb.map_or(NV_SHADER_HEAP_UNSET, |v| v.min(NV_SHADER_HEAP_UNSET - 1));
     NV_SHADER_HEAP_MB.store(encoded, Ordering::Relaxed);
@@ -2990,6 +2989,7 @@ fn default_prebind_mode_for(ram_gib: Option<u64>, nv_heap_mb: Option<u32>) -> Pr
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn default_prebind_mode(ram_gib: Option<u64>) -> PrebindMode {
     default_prebind_mode_for(ram_gib, nv_shader_heap_mb())
 }

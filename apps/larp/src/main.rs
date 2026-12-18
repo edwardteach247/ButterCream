@@ -322,6 +322,9 @@ enum Command {
             conflicts_with_all = ["mb", "isolate_dxcache", "dxcache_dir", "dxcache_mb", "allow_existing_profile"]
         )]
         remove: bool,
+        /// Force removal of a profile that also contains non-LARP executables or settings (requires `--remove`).
+        #[arg(long, requires = "remove")]
+        force: bool,
         /// Extra executable names to include alongside `larp.exe`.
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
@@ -601,6 +604,7 @@ fn main() -> Result<()> {
             dxcache_mb,
             allow_existing_profile,
             remove,
+            force,
             exes,
         } => {
             let own = std::env::current_exe()
@@ -608,7 +612,7 @@ fn main() -> Result<()> {
                 .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
             let names = nvprofile::exe_names(own.as_deref(), &exes);
             if remove {
-                nvprofile::remove()
+                nvprofile::remove_with_force(force)
             } else if mb.is_some() || isolate_dxcache || dxcache_dir.is_some() || dxcache_mb.is_some() {
                 let dir = if let Some(dir) = dxcache_dir {
                     Some(nvprofile::prepare_dxcache_dir(&dir)?)

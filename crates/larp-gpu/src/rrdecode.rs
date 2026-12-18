@@ -246,6 +246,7 @@ pub(crate) fn reset() {
     let old_heaps = std::mem::take(&mut *FREE_HEAPS.lock().unwrap_or_else(|e| e.into_inner()));
     drop(old_out);
     drop(old_heaps);
+    crate::rr::hit::release();
 }
 
 pub(crate) fn output(
@@ -408,6 +409,14 @@ pub(crate) fn record(
     }
     list.hold(Box::new(heap));
     list.hold(Box::new(outputs.clone()));
+    if crate::rr::hit::wanted()
+        && let Some(snap) = crate::rr::hit::newest()
+        && snap.size[0] > 0
+        && snap.size[1] > 0
+    {
+        list.keep(&snap.texture);
+        list.hold(Box::new(snap.lease));
+    }
     Ok(outputs)
 }
 

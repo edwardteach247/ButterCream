@@ -1520,10 +1520,12 @@ impl PackVault {
 }
 
 impl Store {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(root: &Path, scope: Scope<'_>) -> Self {
         Self::new_with_pack(root, scope, blobs_pack_enabled())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new_with_pack(root: &Path, scope: Scope<'_>, use_pack: bool) -> Self {
         Self::new_with_options(root, scope, use_pack, renderdoc_loaded())
     }
