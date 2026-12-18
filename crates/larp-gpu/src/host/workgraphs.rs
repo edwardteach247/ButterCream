@@ -37,6 +37,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use windows::Win32::Foundation::{CloseHandle, E_FAIL, HANDLE};
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface, PCWSTR};
 
@@ -136,7 +137,6 @@ impl QueueLane {
 /// Flag bits on [`MdeiGatherRecord::flags`].
 /// When set, `MdeiGatherNode` group 0 reads a 12-dword [`IndirectClampRecord`]
 /// from `g_src1` at `clamp_record_off_dw * 4` and emits it to `IndirectClampSplitNode`.
-#[allow(dead_code)]
 pub(crate) const MDEI_FLAG_CHAIN_CLAMP: u32 = 1 << 0;
 
 /// Input record for `MdeiGatherNode` (32 bytes, `SV_DispatchGrid` at offset 0).
@@ -154,13 +154,85 @@ pub(crate) struct MdeiGatherRecord {
 impl MdeiGatherRecord {
     /// Attaches a chained `IndirectClampSplitNode` record stored at
     /// `clamp_record_off_dw` inside the `g_src1` upload buffer.
-    #[allow(dead_code)]
     #[inline]
     pub(crate) const fn with_chained_clamp(mut self, clamp_record_off_dw: u32) -> Self {
         self.flags |= MDEI_FLAG_CHAIN_CLAMP;
         self.clamp_record_off_dw = clamp_record_off_dw;
         self
     }
+}
+
+/// Companion `IndirectClampSplitNode` payload chained directly from `MdeiGatherNode`
+/// inside a single `DispatchGraph` via [`MDEI_FLAG_CHAIN_CLAMP`] (`V5-B3`).
+///
+/// The caller packs `clamp.to_dwords()` at 16-byte-aligned dword offset
+/// `clamp_record_off_dw` inside `batch.upload_buf` (`g_src1`) via
+/// [`crate::indirect::mdei_pack_chained_clamp`], ensures `clamp` reads `batch.src_buf`
+/// (`g_src0`) and writes a disjoint region at offset 0 of `batch.dst_buf` (`g_dst0`),
+/// and provides a 4-byte-aligned `budget_gpu` (`g_dst1`) whenever
+/// [`crate::indirect::clamp_uses_budget`] is true.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MdeiChainedClampSpec {
+    pub clamp_record_off_dw: u32,
+    pub clamp: IndirectClampRecord,
+    pub budget_gpu: u64,
+}
+
+/// Builds and validates a [`MdeiGatherRecord`], optionally chaining a companion
+/// `IndirectClampSplitNode` dispatch via [`MDEI_FLAG_CHAIN_CLAMP`].
+pub(crate) fn build_mdei_gather_record(
+    job_count: u32,
+    jobs_offset_dw: u32,
+    chained: Option<&MdeiChainedClampSpec>,
+) -> Option<MdeiGatherRecord> {
+    if job_count == 0 {
+        return None;
+    }
+    let groups_x = job_count.div_ceil(64);
+    if groups_x > crate::indirect::PART {
+        return None;
+    }
+    let mut rec = MdeiGatherRecord {
+        dispatch_grid: [groups_x, 1, 1],
+        job_count,
+        jobs_offset_dw,
+        flags: 0,
+        clamp_record_off_dw: 0,
+        _pad: 0,
+    };
+    if let Some(ch) = chained {
+        let clamp = ch.clamp;
+        if clamp.records == 0 {
+            return None;
+        }
+        let clamp_groups = clamp.dispatch_grid[0];
+        if clamp_groups == 0 || clamp_groups > crate::indirect::PART {
+            return None;
+        }
+        if clamp.records.div_ceil(64) > crate::indirect::PART {
+            return None;
+        }
+        // `g_src1` holds the MDEI upload buffer, so a chained clamp cannot bind a
+        // separate count buffer (bit 0) or run diagnostic checks (bit 3).
+        if (clamp.has_count & 1) != 0 || !crate::indirect::workgraph_clamp_eligible(clamp.has_count) {
+            return None;
+        }
+        if !ch.clamp_record_off_dw.is_multiple_of(4) {
+            return None;
+        }
+        // Ensure `clamp_record_off_dw * 4 + 48` fits in u32 for `g_src1.Load4(cb + 32)`.
+        ch.clamp_record_off_dw.checked_mul(4)?.checked_add(48)?;
+        if crate::indirect::clamp_uses_budget(clamp.has_count)
+            && (ch.budget_gpu == 0 || !ch.budget_gpu.is_multiple_of(4))
+        {
+            return None;
+        }
+        if ch.budget_gpu != 0 && !ch.budget_gpu.is_multiple_of(4) {
+            return None;
+        }
+        rec = rec.with_chained_clamp(ch.clamp_record_off_dw);
+    }
+    Some(rec)
 }
 
 const _: () = {
@@ -288,7 +360,6 @@ pub(crate) const CULL_FLAG_MESH_NODE_HANDOFF: u32 = 1 << 1;
 /// a chained 32-byte `RtBatchRecord` read from `g_src0` at `chain_offset_bytes`
 /// to `RtTrianglesNode` (caller must guarantee `g_src1..g_src3` are readable and
 /// do not alias `g_dst0`).
-#[allow(dead_code)]
 pub(crate) const RT_BATCH_FLAG_CHAIN_TRIANGLES: u32 = 1 << 0;
 
 /// Flag bits on [`RtPrepEntryRecord::flags`].
@@ -308,6 +379,53 @@ pub(crate) struct RtBatchRecord {
     pub kind: u32,
     pub flags: u32,
     pub chain_offset_bytes: u32,
+}
+
+impl RtBatchRecord {
+    /// Packs this 32-byte record into 8 dwords matching `wg_load_chained_batch`
+    /// (`g_src0.Load4(byte_off)` + `Load4(byte_off + 16)`).
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) const fn to_dwords(self) -> [u32; 8] {
+        [
+            self.dispatch_grid[0],
+            self.dispatch_grid[1],
+            self.dispatch_grid[2],
+            self.item_count,
+            self.item_offset_bytes,
+            self.kind,
+            self.flags,
+            self.chain_offset_bytes,
+        ]
+    }
+
+    /// Builds an `RtTrianglesNode` batch record (`kind = 2`).
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) const fn for_triangles(
+        total_groups: u32,
+        item_count: u32,
+        item_offset_bytes: u32,
+    ) -> Self {
+        Self {
+            dispatch_grid: [if total_groups == 0 { 1 } else { total_groups }, 1, 1],
+            item_count,
+            item_offset_bytes,
+            kind: 2,
+            flags: 0,
+            chain_offset_bytes: 0,
+        }
+    }
+
+    /// Marks this single-group `RtDecodeNode` or `RtPositionsNode` record to chain
+    /// directly into `RtTrianglesNode` via [`RT_BATCH_FLAG_CHAIN_TRIANGLES`].
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) const fn with_chained_triangles(mut self, chain_offset_bytes: u32) -> Self {
+        self.flags |= RT_BATCH_FLAG_CHAIN_TRIANGLES;
+        self.chain_offset_bytes = chain_offset_bytes;
+        self
+    }
 }
 
 const _: () = {
@@ -422,6 +540,15 @@ pub(crate) struct MeshNodeSpec {
 }
 
 impl MeshNodeSpec {
+    /// Canonical Tier 1.1 Generic Program Mesh Node paired with `CullMeshBridgeNode`.
+    pub(crate) fn cull_mesh_node() -> Self {
+        Self {
+            program_name: "CullMeshDraw".to_owned(),
+            mesh_export: "CullMeshDrawMesh".to_owned(),
+            pixel_export: Some("CullMeshDrawPixel".to_owned()),
+        }
+    }
+
     /// Returns `true` iff `program_name` and `mesh_export` are non-empty and
     /// any optional `pixel_export` is also non-empty.
     #[inline]
@@ -455,7 +582,7 @@ pub(crate) struct StateObjectBlueprint {
 
 impl StateObjectBlueprint {
     /// Builds the canonical unified Work Graph blueprint for a device reporting
-    /// `work_graphs_tier`.
+    /// `work_graphs_tier` (without automatically attaching mesh nodes).
     pub(crate) fn unified(work_graphs_tier: i32) -> Self {
         Self {
             program_name: PROGRAM_NAME.to_owned(),
@@ -466,10 +593,21 @@ impl StateObjectBlueprint {
         }
     }
 
+    /// Builds the live runtime blueprint for `work_graphs_tier`:
+    /// - Tier 1.0 (`< 11`): compute-only unified graph (zero `GENERIC_PROGRAM` subobjects).
+    /// - Tier 1.1 (`>= 11`): attaches [`MeshNodeSpec::cull_mesh_node`] via [`Self::with_mesh_node`].
+    pub(crate) fn for_tier(work_graphs_tier: i32) -> Self {
+        let bp = Self::unified(work_graphs_tier);
+        if mesh_nodes_supported(work_graphs_tier) {
+            bp.with_mesh_node(MeshNodeSpec::cull_mesh_node())
+        } else {
+            bp
+        }
+    }
+
     /// Attaches a validated Tier 1.1 Mesh Node (`D3D12_GENERIC_PROGRAM_DESC`)
     /// only when the target device reports `WorkGraphsTier >= 11`
     /// (`WORK_GRAPHS_TIER_1_1`). Invalid specs and Tier 1.0 devices fail closed.
-    #[allow(dead_code)]
     pub(crate) fn with_mesh_node(mut self, spec: MeshNodeSpec) -> Self {
         if mesh_nodes_supported(self.work_graphs_tier) && spec.is_valid() {
             self.mesh_nodes.push(spec);
@@ -495,7 +633,7 @@ impl StateObjectBlueprint {
         3 + self.effective_mesh_nodes().len()
     }
 
-    /// Ordered `D3D12_STATE_SUBOBJECT_TYPE` sequence matching the live creation path.
+    /// Ordered `D3D12_STATE_SUBOBJECT_TYPE` summary for the high-level blueprint.
     #[allow(dead_code)]
     pub(crate) fn subobject_types(&self) -> Vec<D3D12_STATE_SUBOBJECT_TYPE> {
         let mesh_count = self.effective_mesh_nodes().len();
@@ -504,6 +642,33 @@ impl StateObjectBlueprint {
         out.push(D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE);
         for _ in 0..mesh_count {
             out.push(D3D12_STATE_SUBOBJECT_TYPE_GENERIC_PROGRAM);
+        }
+        out.push(D3D12_STATE_SUBOBJECT_TYPE_WORK_GRAPH);
+        out
+    }
+
+    /// Exact ordered `D3D12_STATE_SUBOBJECT_TYPE` sequence emitted to
+    /// `CreateStateObject` (including optional extra Tier 1.1 Mesh Node DXIL library
+    /// plus `PRIMITIVE_TOPOLOGY` and `RENDER_TARGET_FORMATS` pipeline state subobjects).
+    #[cfg(test)]
+    pub(crate) fn subobject_types_for_executable(&self, has_extra_dxil: bool) -> Vec<D3D12_STATE_SUBOBJECT_TYPE> {
+        let mesh_count = self.effective_mesh_nodes().len();
+        let mut out = Vec::with_capacity(
+            3 + usize::from(has_extra_dxil) + if mesh_count == 0 { 0 } else { 1 + 2 * mesh_count },
+        );
+        out.push(D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY);
+        if has_extra_dxil {
+            out.push(D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY);
+        }
+        out.push(D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE);
+        if mesh_count > 0 {
+            out.push(D3D12_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY);
+            for _ in 0..mesh_count {
+                out.push(D3D12_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS);
+            }
+            for _ in 0..mesh_count {
+                out.push(D3D12_STATE_SUBOBJECT_TYPE_GENERIC_PROGRAM);
+            }
         }
         out.push(D3D12_STATE_SUBOBJECT_TYPE_WORK_GRAPH);
         out
@@ -552,6 +717,31 @@ pub(crate) const fn should_activate(mode: Mode, wg_tier: i32, shader_model: i32,
 #[inline]
 pub(crate) const fn mesh_nodes_supported(wg_tier: i32) -> bool {
     wg_tier >= crate::hostcaps::WORK_GRAPHS_TIER_1_1
+}
+
+/// Returns `true` when `Host.queues[GRAPHICS]` and `Host.queues[COMPUTE]` are
+/// two independent concurrent `DIRECT` queues (`LARP_COMPUTE_QUEUE=direct` with
+/// `LARP_ONE_QUEUE=0`). Both report `HostList::is_compute_list() == false` and
+/// would otherwise alias `backing[QueueLane::Graphics]` concurrently.
+#[inline]
+pub(crate) const fn queues_alias_direct_lane(compute_queue: bool, one_queue: bool) -> bool {
+    !compute_queue && !one_queue
+}
+
+/// Enhanced Barrier sync scope for Work Graph backing-memory UAV barriers on `lane`.
+/// Compute command lists must strictly use `SYNC_COMPUTE_SHADING` (never `ALL_SHADING`).
+#[inline]
+pub(crate) const fn backing_sync_for_lane(lane: QueueLane, mesh_nodes_ready: bool) -> D3D12_BARRIER_SYNC {
+    match lane {
+        QueueLane::Compute => D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        QueueLane::Graphics => {
+            if mesh_nodes_ready {
+                D3D12_BARRIER_SYNC_ALL_SHADING
+            } else {
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING
+            }
+        }
+    }
 }
 
 /// Computes an aligned Work Graph backing-memory byte size honoring D3D12
@@ -756,33 +946,47 @@ impl BackingSlot {
         self.confirmed_initialized.store(true, Ordering::Release);
     }
 
-    /// Emits a resource-scoped UAV barrier on this backing buffer (used before
-    /// `SetProgram(INITIALIZE)` and after the one-shot prime dispatch).
-    unsafe fn emit_uav_barrier(&self, list: &ID3D12GraphicsCommandList) {
+    /// Emits a zero-alloc borrowed Enhanced Buffer UAV barrier on this backing
+    /// buffer (`UNORDERED_ACCESS -> UNORDERED_ACCESS`, full buffer) so sequential
+    /// `DispatchGraph` calls reusing the same backing memory (in one command list
+    /// or across adjacent submissions on the same queue lane) never overlap on GPU.
+    unsafe fn emit_enhanced_uav_barrier(
+        &self,
+        list7: &ID3D12GraphicsCommandList7,
+        sync: D3D12_BARRIER_SYNC,
+    ) {
         let Some(ref res) = self.resource else {
             return;
         };
-        let mut barrier = D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                    pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
-                }),
+        // SAFETY: `self.resource` stays live for the lifetime of `WorkGraphRuntime`
+        // (or `prime_backing_slot`); `ManuallyDrop` ensures the borrowed ref is not released.
+        let borrowed = unsafe { ID3D12Resource::from_raw(res.as_raw()) };
+        let barrier = D3D12_BUFFER_BARRIER {
+            SyncBefore: sync,
+            SyncAfter: sync,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            pResource: std::mem::ManuallyDrop::new(Some(borrowed)),
+            Offset: 0,
+            Size: u64::MAX,
+        };
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: &barrier,
             },
         };
-        // SAFETY: open command list; cloned COM reference stays live across `ResourceBarrier`.
+        // SAFETY: open command list; `barrier` outlives `Barrier()`.
         unsafe {
-            list.ResourceBarrier(std::slice::from_ref(&barrier));
-            let uav = &mut *barrier.Anonymous.UAV;
-            std::mem::ManuallyDrop::drop(&mut uav.pResource);
+            list7.Barrier(&[group]);
         }
     }
 }
 
 /// Allocates a tiny 256-byte default-heap buffer in `COMMON` state (optionally
-/// `ALLOW_UNORDERED_ACCESS`) for one-shot backing-memory priming so every global
-/// root descriptor is bound cleanly for D3D12 Debug Layer validation.
+/// `ALLOW_UNORDERED_ACCESS`) for one-shot backing-memory priming and default
+/// root-descriptor binding so every global root SRV/UAV is valid for D3D12.
 fn alloc_dummy_buffer(device: &ID3D12Device, uav: bool) -> windows::core::Result<ID3D12Resource> {
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
@@ -831,15 +1035,15 @@ fn prime_backing_slot<T>(
     noop_entrypoint: u32,
     noop_record: &T,
     slot: &BackingSlot,
+    dummy_srv: &ID3D12Resource,
+    dummy_uav: &ID3D12Resource,
 ) -> windows::core::Result<()> {
     if slot.size_bytes == 0 {
         slot.mark_initialized();
         return Ok(());
     }
-    let dummy_srv = alloc_dummy_buffer(device, false)?;
-    let dummy_uav = alloc_dummy_buffer(device, true)?;
     // SAFETY: all created D3D12 objects stay alive until the fence completes (or are
-    // intentionally leaked on timeout while still in-flight to prevent GPU UAF).
+    // intentionally leaked on timeout / device loss while still in-flight to prevent GPU UAF).
     unsafe {
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: list_type,
@@ -865,30 +1069,28 @@ fn prime_backing_slot<T>(
         list10.SetProgram(&set_desc);
         let dispatch_desc = build_single_node_dispatch(noop_entrypoint, std::slice::from_ref(noop_record));
         list10.DispatchGraph(&dispatch_desc);
-        slot.emit_uav_barrier(&list);
+        slot.emit_enhanced_uav_barrier(&list10, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
         list.Close()?;
 
         let cmd_list: ID3D12CommandList = list.cast()?;
         queue.ExecuteCommandLists(&[Some(cmd_list)]);
         queue.Signal(&fence, 1)?;
-        if fence.GetCompletedValue() < 1 {
+        if crate::host::fence_completed_value(&fence) < 1 {
             fence.SetEventOnCompletion(1, event.0)?;
             let _ = WaitForSingleObject(event.0, BACKING_INIT_TIMEOUT_MS);
         }
-        let completed = fence.GetCompletedValue();
-        if completed == u64::MAX {
-            return Err(windows::core::Error::from(E_FAIL));
-        }
+        let completed = crate::host::fence_completed_value(&fence);
         if completed < 1 {
-            // GPU work may still be in flight after timeout; avoid dropping live objects.
+            // GPU work may still be in flight after timeout (or device was removed,
+            // mapped to `0` by `fence_completed_value`); avoid dropping live objects.
             if let Some(ref res) = slot.resource {
                 std::mem::forget(res.clone());
             }
             std::mem::forget((
                 state_object.clone(),
                 root_sig.clone(),
-                dummy_srv,
-                dummy_uav,
+                dummy_srv.clone(),
+                dummy_uav.clone(),
                 list10,
                 list,
                 alloc,
@@ -902,12 +1104,26 @@ fn prime_backing_slot<T>(
     Ok(())
 }
 
+/// Companion Agility SDK 1.620+ Tier 1.1 executable state object owning the
+/// validated `GENERIC_PROGRAM` Mesh Node (`DIRECT` queue only, never breaking
+/// `COMPUTE` queue priming of the unified compute graph).
+struct Tier11MeshRuntime {
+    _state_object: ID3D12StateObject,
+    _program_id: D3D12_PROGRAM_IDENTIFIER,
+    _backing_gfx: BackingSlot,
+}
+
 pub(crate) struct WorkGraphRuntime {
     _state_object: ID3D12StateObject,
     root_sig: ID3D12RootSignature,
     program_id: D3D12_PROGRAM_IDENTIFIER,
     entrypoints: [EntrypointInfo; NodeKind::ALL.len()],
     backing: [BackingSlot; 2],
+    _dummy_srv: ID3D12Resource,
+    dummy_srv_va: u64,
+    _dummy_uav: ID3D12Resource,
+    dummy_uav_va: u64,
+    _tier11_mesh: Option<Tier11MeshRuntime>,
     mesh_nodes_ready: bool,
 }
 
@@ -1075,6 +1291,57 @@ fn compile_work_graph_dxil(dxc: &Path) -> Option<Vec<u8>> {
     bytes.filter(|b| !b.is_empty())
 }
 
+/// Compiles [`TIER_1_1_MESH_NODE_HLSL`] to DXIL library bytecode (`lib_6_9`, falling
+/// back to `lib_6_8` on older DXC builds) via `dxc.exe`. Invoked strictly on Tier 1.1+
+/// devices (`WorkGraphsTier >= 11`); never invoked on Tier 1.0 or older GPUs.
+fn compile_mesh_node_dxil(dxc: &Path) -> Option<Vec<u8>> {
+    let dir = std::env::temp_dir().join("larp-workgraphs");
+    std::fs::create_dir_all(&dir).ok()?;
+    let pid = std::process::id();
+    for target in ["lib_6_9", "lib_6_8"] {
+        let hlsl = dir.join(format!("mesh_node_{pid}_{target}.hlsl"));
+        let dxil = dir.join(format!("mesh_node_{pid}_{target}.dxil"));
+        if std::fs::write(&hlsl, TIER_1_1_MESH_NODE_HLSL).is_err() {
+            continue;
+        }
+        let output = std::process::Command::new(dxc)
+            .args([
+                "-nologo",
+                "-T",
+                target,
+                "-HV",
+                "2021",
+                "-O3",
+                "-Qstrip_reflect",
+                "-Qstrip_debug",
+                "-Fo",
+            ])
+            .arg(&dxil)
+            .arg(&hlsl)
+            .output();
+        let _ = std::fs::remove_file(&hlsl);
+        let Ok(output) = output else {
+            let _ = std::fs::remove_file(&dxil);
+            continue;
+        };
+        if !output.status.success() {
+            let _ = std::fs::remove_file(&dxil);
+            tracing::debug!(
+                target,
+                stderr = %String::from_utf8_lossy(&output.stderr),
+                "work graphs: Tier 1.1 Mesh Node dxc compile declined"
+            );
+            continue;
+        }
+        let bytes = std::fs::read(&dxil).ok();
+        let _ = std::fs::remove_file(&dxil);
+        if let Some(b) = bytes.filter(|b| !b.is_empty()) {
+            return Some(b);
+        }
+    }
+    None
+}
+
 /// Initializes the unified D3D12 Work Graph runtime once if enabled and supported
 /// by hardware (`hostcaps::work_graphs_tier() >= 1`). Fails closed cleanly on any
 /// driver/compiler absence so standard `ExecuteIndirect` / `Megakernel` stay active.
@@ -1090,6 +1357,13 @@ pub(crate) fn init(device: &ID3D12Device, is_blackwell: bool) -> bool {
                 shader_model = format_args!("{sm:#x}"),
                 is_blackwell,
                 "work graphs: inactive (LARP_WORK_GRAPHS=auto|on|off; standard ExecuteIndirect / Megakernel active)"
+            );
+            return None;
+        }
+        let one_queue = crate::queues::for_kind(2) == crate::queues::GRAPHICS;
+        if queues_alias_direct_lane(crate::queues::compute_queue(), one_queue) {
+            tracing::warn!(
+                "work graphs: inactive under dual-DIRECT queue mode (LARP_COMPUTE_QUEUE=direct with LARP_ONE_QUEUE=0) to prevent concurrent backing-memory aliasing"
             );
             return None;
         }
@@ -1119,7 +1393,7 @@ pub(crate) fn init(device: &ID3D12Device, is_blackwell: bool) -> bool {
                     mesh_nodes = rt.mesh_nodes_ready,
                     backing_gfx_kb = rt.backing[0].size_bytes >> 10,
                     backing_cmp_kb = rt.backing[1].size_bytes >> 10,
-                    "work graphs: D3D12 Work Graphs 1.0 executable state object ready (LARP_WORK_GRAPHS)"
+                    "work graphs: D3D12 Work Graphs executable state object ready (LARP_WORK_GRAPHS)"
                 );
                 Some(rt)
             }
@@ -1142,13 +1416,20 @@ fn build_runtime(
     dxil: &[u8],
     tier: i32,
 ) -> windows::core::Result<WorkGraphRuntime> {
-    build_runtime_with_blueprint(device, device5, dxil, &StateObjectBlueprint::unified(tier))
+    let effective_tier = if crate::hostcaps::work_graphs_mesh_nodes() {
+        tier
+    } else {
+        tier.min(crate::hostcaps::WORK_GRAPHS_TIER_1_0)
+    };
+    build_runtime_with_blueprint(device, device5, dxil, &StateObjectBlueprint::for_tier(effective_tier))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_work_graph_state_object(
     device5: &ID3D12Device5,
     root_sig: &ID3D12RootSignature,
     dxil: &[u8],
+    extra_dxil: Option<&[u8]>,
     program_name_w: &[u16],
     ep_ids: &[D3D12_NODE_ID],
     include_all_nodes: bool,
@@ -1158,6 +1439,7 @@ fn create_work_graph_state_object(
         program_name_w: Vec<u16>,
         _export_names_w: Vec<Vec<u16>>,
         export_ptrs: Vec<PCWSTR>,
+        subobject_ptrs: [*const D3D12_STATE_SUBOBJECT; 2],
     }
 
     let dxil_desc = D3D12_DXIL_LIBRARY_DESC {
@@ -1168,29 +1450,27 @@ fn create_work_graph_state_object(
         NumExports: 0,
         pExports: std::ptr::null(),
     };
+    let extra_dxil_desc = extra_dxil.map(|bytes| D3D12_DXIL_LIBRARY_DESC {
+        DXILLibrary: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: bytes.as_ptr().cast(),
+            BytecodeLength: bytes.len(),
+        },
+        NumExports: 0,
+        pExports: std::ptr::null(),
+    });
     let global_rs_desc = D3D12_GLOBAL_ROOT_SIGNATURE {
         pGlobalRootSignature: std::mem::ManuallyDrop::new(Some(root_sig.clone())),
     };
-    let generic_backings: Vec<GenericProgramBacking> = mesh_nodes
+    let prim_topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    let rt_format_descs: Vec<D3D12_RT_FORMAT_ARRAY> = mesh_nodes
         .iter()
         .map(|spec| {
-            let export_names_w: Vec<Vec<u16>> = spec.export_names().into_iter().map(to_wide_nul).collect();
-            let export_ptrs: Vec<PCWSTR> = export_names_w.iter().map(|w| PCWSTR(w.as_ptr())).collect();
-            GenericProgramBacking {
-                program_name_w: to_wide_nul(&spec.program_name),
-                _export_names_w: export_names_w,
-                export_ptrs,
+            let mut arr = D3D12_RT_FORMAT_ARRAY::default();
+            if spec.pixel_export.is_some() {
+                arr.NumRenderTargets = 1;
+                arr.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
             }
-        })
-        .collect();
-    let generic_descs: Vec<D3D12_GENERIC_PROGRAM_DESC> = generic_backings
-        .iter()
-        .map(|b| D3D12_GENERIC_PROGRAM_DESC {
-            ProgramName: PCWSTR(b.program_name_w.as_ptr()),
-            NumExports: b.export_ptrs.len() as u32,
-            pExports: b.export_ptrs.as_ptr(),
-            NumSubobjects: 0,
-            ppSubobjects: std::ptr::null(),
+            arr
         })
         .collect();
     let wg_desc = D3D12_WORK_GRAPH_DESC {
@@ -1206,37 +1486,222 @@ fn create_work_graph_state_object(
         pExplicitlyDefinedNodes: std::ptr::null(),
     };
 
-    let mut subobjects = Vec::with_capacity(3 + generic_descs.len());
+    let mesh_count = mesh_nodes.len();
+    let total_cap = 3 + usize::from(extra_dxil_desc.is_some()) + if mesh_count == 0 { 0 } else { 1 + 2 * mesh_count };
+    // Pre-size `subobjects` to exact final length so pointers into `subobjects`
+    // referenced by `D3D12_GENERIC_PROGRAM_DESC::ppSubobjects` never move.
+    let mut subobjects = Vec::with_capacity(total_cap);
     subobjects.push(D3D12_STATE_SUBOBJECT {
         Type: D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY,
         pDesc: (&raw const dxil_desc).cast(),
     });
+    if let Some(ref extra_desc) = extra_dxil_desc {
+        subobjects.push(D3D12_STATE_SUBOBJECT {
+            Type: D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY,
+            pDesc: (extra_desc as *const D3D12_DXIL_LIBRARY_DESC).cast(),
+        });
+    }
     subobjects.push(D3D12_STATE_SUBOBJECT {
         Type: D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE,
         pDesc: (&raw const global_rs_desc).cast(),
     });
-    for desc in &generic_descs {
+
+    let mut generic_backings: Vec<GenericProgramBacking> = Vec::with_capacity(mesh_count);
+    let mut generic_descs: Vec<D3D12_GENERIC_PROGRAM_DESC> = Vec::with_capacity(mesh_count);
+    if mesh_count > 0 {
+        let topo_idx = subobjects.len();
         subobjects.push(D3D12_STATE_SUBOBJECT {
-            Type: D3D12_STATE_SUBOBJECT_TYPE_GENERIC_PROGRAM,
-            pDesc: (desc as *const D3D12_GENERIC_PROGRAM_DESC).cast(),
+            Type: D3D12_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+            pDesc: (&raw const prim_topology).cast(),
         });
+        let rtv_base_idx = subobjects.len();
+        for rt_arr in &rt_format_descs {
+            subobjects.push(D3D12_STATE_SUBOBJECT {
+                Type: D3D12_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+                pDesc: (rt_arr as *const D3D12_RT_FORMAT_ARRAY).cast(),
+            });
+        }
+        let sub_base = subobjects.as_ptr();
+        for (i, spec) in mesh_nodes.iter().enumerate() {
+            let export_names_w: Vec<Vec<u16>> = spec.export_names().into_iter().map(to_wide_nul).collect();
+            let export_ptrs: Vec<PCWSTR> = export_names_w.iter().map(|w| PCWSTR(w.as_ptr())).collect();
+            // SAFETY: `subobjects` has exact capacity `total_cap` and will not reallocate.
+            let topo_ptr = unsafe { sub_base.add(topo_idx) };
+            let rtv_ptr = unsafe { sub_base.add(rtv_base_idx + i) };
+            generic_backings.push(GenericProgramBacking {
+                program_name_w: to_wide_nul(&spec.program_name),
+                _export_names_w: export_names_w,
+                export_ptrs,
+                subobject_ptrs: [topo_ptr, rtv_ptr],
+            });
+        }
+        for b in &generic_backings {
+            generic_descs.push(D3D12_GENERIC_PROGRAM_DESC {
+                ProgramName: PCWSTR(b.program_name_w.as_ptr()),
+                NumExports: b.export_ptrs.len() as u32,
+                pExports: b.export_ptrs.as_ptr(),
+                NumSubobjects: b.subobject_ptrs.len() as u32,
+                ppSubobjects: b.subobject_ptrs.as_ptr(),
+            });
+        }
+        for desc in &generic_descs {
+            subobjects.push(D3D12_STATE_SUBOBJECT {
+                Type: D3D12_STATE_SUBOBJECT_TYPE_GENERIC_PROGRAM,
+                pDesc: (desc as *const D3D12_GENERIC_PROGRAM_DESC).cast(),
+            });
+        }
     }
     subobjects.push(D3D12_STATE_SUBOBJECT {
         Type: D3D12_STATE_SUBOBJECT_TYPE_WORK_GRAPH,
         pDesc: (&raw const wg_desc).cast(),
     });
+    debug_assert_eq!(subobjects.len(), total_cap);
+    debug_assert_eq!(subobjects.capacity(), total_cap);
     let so_desc = D3D12_STATE_OBJECT_DESC {
         Type: D3D12_STATE_OBJECT_TYPE_EXECUTABLE,
         NumSubobjects: subobjects.len() as u32,
         pSubobjects: subobjects.as_ptr(),
     };
 
-    // SAFETY: all descriptor pointers and backing UTF-16 buffers stay live across `CreateStateObject`.
+    // SAFETY: all descriptor pointers, subobject arrays, and backing UTF-16 buffers stay live across `CreateStateObject`.
     let state_object: windows::core::Result<ID3D12StateObject> = unsafe { device5.CreateStateObject(&so_desc) };
     let mut global_rs_desc = global_rs_desc;
     // SAFETY: drops the cloned `ID3D12RootSignature` reference created above.
     unsafe { std::mem::ManuallyDrop::drop(&mut global_rs_desc.pGlobalRootSignature) };
     state_object
+}
+
+/// Attempts to build the Tier 1.1 Mesh Node executable state object strictly when
+/// `mesh_nodes_supported(tier)` and `has_mesh_nodes` are true, failing closed
+/// cleanly to Tier 1.0 (`mesh_nodes_ready = false`) whenever Mesh Node DXIL is
+/// unavailable or driver creation/priming fails.
+fn resolve_tier11_mesh_runtime<M, E, F>(
+    tier: i32,
+    has_mesh_nodes: bool,
+    extra_dxil: Option<&[u8]>,
+    try_build_tier11: F,
+) -> (Option<M>, bool)
+where
+    F: FnOnce(&[u8]) -> Result<M, E>,
+    E: std::fmt::Display,
+{
+    if !mesh_nodes_supported(tier) || !has_mesh_nodes {
+        return (None, false);
+    }
+    let Some(mesh_dxil) = extra_dxil.filter(|b| !b.is_empty()) else {
+        tracing::info!(
+            work_graphs_tier = tier,
+            "work graphs: Tier 1.1 Mesh Node DXIL unavailable (no lib_6_9 dxc.exe); continuing with Tier 1.0 graph"
+        );
+        return (None, false);
+    };
+    match try_build_tier11(mesh_dxil) {
+        Ok(mesh_rt) => (Some(mesh_rt), true),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                work_graphs_tier = tier,
+                "work graphs: Tier 1.1 GENERIC_PROGRAM Mesh Node state object failed; falling back to Tier 1.0 graph"
+            );
+            (None, false)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_tier11_mesh_runtime(
+    device: &ID3D12Device,
+    device5: &ID3D12Device5,
+    root_sig: &ID3D12RootSignature,
+    base_dxil: &[u8],
+    mesh_dxil: &[u8],
+    program_name_w: &[u16],
+    ep_names_w: &[Vec<u16>],
+    ep_ids: &[D3D12_NODE_ID],
+    include_all_nodes: bool,
+    mesh_nodes: &[&MeshNodeSpec],
+    dummy_srv: &ID3D12Resource,
+    dummy_uav: &ID3D12Resource,
+) -> windows::core::Result<Tier11MeshRuntime> {
+    let state_object = create_work_graph_state_object(
+        device5,
+        root_sig,
+        base_dxil,
+        Some(mesh_dxil),
+        program_name_w,
+        ep_ids,
+        include_all_nodes,
+        mesh_nodes,
+    )?;
+    let props1: ID3D12StateObjectProperties1 = state_object.cast()?;
+    let wg_props: ID3D12WorkGraphProperties = state_object.cast()?;
+    // SAFETY: live executable state object with NUL-terminated UTF-16 program name.
+    let program_id = unsafe { props1.GetProgramIdentifier(PCWSTR(program_name_w.as_ptr())) };
+    let wg_index = unsafe { wg_props.GetWorkGraphIndex(PCWSTR(program_name_w.as_ptr())) };
+    if wg_index == u32::MAX {
+        return Err(windows::core::Error::from(E_FAIL));
+    }
+    let mut mem_reqs = D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS::default();
+    // SAFETY: valid work graph index and output pointer.
+    unsafe { wg_props.GetWorkGraphMemoryRequirements(wg_index, &mut mem_reqs) };
+    let backing_bytes = align_backing_size(
+        mem_reqs.MinSizeInBytes,
+        mem_reqs.MaxSizeInBytes,
+        mem_reqs.SizeGranularityInBytes,
+    );
+    let backing_gfx = BackingSlot::allocate(device, backing_bytes)?;
+    if backing_bytes > 0 {
+        let prep_id = D3D12_NODE_ID {
+            Name: PCWSTR(ep_names_w[NodeKind::RtPrepEntry as usize].as_ptr()),
+            ArrayIndex: 0,
+        };
+        let prep_idx = unsafe { wg_props.GetEntrypointIndex(wg_index, prep_id) };
+        if prep_idx != u32::MAX {
+            let noop = RtPrepEntryRecord::default();
+            prime_backing_slot(
+                device,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &state_object,
+                root_sig,
+                program_id,
+                prep_idx,
+                &noop,
+                &backing_gfx,
+                dummy_srv,
+                dummy_uav,
+            )?;
+        } else {
+            let mdei_id = D3D12_NODE_ID {
+                Name: PCWSTR(ep_names_w[NodeKind::MdeiGather as usize].as_ptr()),
+                ArrayIndex: 0,
+            };
+            let mdei_idx = unsafe { wg_props.GetEntrypointIndex(wg_index, mdei_id) };
+            if mdei_idx == u32::MAX {
+                return Err(windows::core::Error::from(E_FAIL));
+            }
+            let noop = MdeiGatherRecord {
+                dispatch_grid: [1, 1, 1],
+                ..MdeiGatherRecord::default()
+            };
+            prime_backing_slot(
+                device,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &state_object,
+                root_sig,
+                program_id,
+                mdei_idx,
+                &noop,
+                &backing_gfx,
+                dummy_srv,
+                dummy_uav,
+            )?;
+        }
+    }
+    Ok(Tier11MeshRuntime {
+        _state_object: state_object,
+        _program_id: program_id,
+        _backing_gfx: backing_gfx,
+    })
 }
 
 fn build_runtime_with_blueprint(
@@ -1247,6 +1712,10 @@ fn build_runtime_with_blueprint(
 ) -> windows::core::Result<WorkGraphRuntime> {
     let tier = blueprint.work_graphs_tier;
     let root_sig = create_global_root_signature(device)?;
+    let dummy_srv = alloc_dummy_buffer(device, false)?;
+    let dummy_uav = alloc_dummy_buffer(device, true)?;
+    // SAFETY: live committed default-heap dummy buffers.
+    let (dummy_srv_va, dummy_uav_va) = unsafe { (dummy_srv.GetGPUVirtualAddress(), dummy_uav.GetGPUVirtualAddress()) };
     let program_name_w = to_wide_nul(&blueprint.program_name);
     let ep_names_w: Vec<Vec<u16>> = blueprint
         .entrypoints
@@ -1261,49 +1730,18 @@ fn build_runtime_with_blueprint(
         })
         .collect();
 
-    // Never emit `GENERIC_PROGRAM` subobjects when `tier < WORK_GRAPHS_TIER_1_1`.
-    let effective_mesh = blueprint.effective_mesh_nodes();
-    let (state_object, attached_mesh_nodes) = if !effective_mesh.is_empty() {
-        match create_work_graph_state_object(
-            device5,
-            &root_sig,
-            dxil,
-            &program_name_w,
-            &ep_ids,
-            blueprint.include_all_nodes,
-            &effective_mesh,
-        ) {
-            Ok(so) => (so, effective_mesh.len()),
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    mesh_nodes = effective_mesh.len(),
-                    "work graphs: Tier 1.1 GENERIC_PROGRAM state object failed; falling back to Tier 1.0 graph"
-                );
-                let so = create_work_graph_state_object(
-                    device5,
-                    &root_sig,
-                    dxil,
-                    &program_name_w,
-                    &ep_ids,
-                    blueprint.include_all_nodes,
-                    &[],
-                )?;
-                (so, 0)
-            }
-        }
-    } else {
-        let so = create_work_graph_state_object(
-            device5,
-            &root_sig,
-            dxil,
-            &program_name_w,
-            &ep_ids,
-            blueprint.include_all_nodes,
-            &[],
-        )?;
-        (so, 0)
-    };
+    // Always build the Tier 1.0 compute-compatible unified Work Graph first so both
+    // `DIRECT` and `COMPUTE` queue priming stay 100% D3D12-spec-valid.
+    let state_object = create_work_graph_state_object(
+        device5,
+        &root_sig,
+        dxil,
+        None,
+        &program_name_w,
+        &ep_ids,
+        blueprint.include_all_nodes,
+        &[],
+    )?;
 
     let props1: ID3D12StateObjectProperties1 = state_object.cast()?;
     let wg_props: ID3D12WorkGraphProperties = state_object.cast()?;
@@ -1361,6 +1799,8 @@ fn build_runtime_with_blueprint(
                 prep_ep.index,
                 &noop,
                 &backing_gfx,
+                &dummy_srv,
+                &dummy_uav,
             )?;
             prime_backing_slot(
                 device,
@@ -1371,6 +1811,8 @@ fn build_runtime_with_blueprint(
                 prep_ep.index,
                 &noop,
                 &backing_cmp,
+                &dummy_srv,
+                &dummy_uav,
             )?;
         } else if mdei_ep.valid {
             let noop = MdeiGatherRecord {
@@ -1386,6 +1828,8 @@ fn build_runtime_with_blueprint(
                 mdei_ep.index,
                 &noop,
                 &backing_gfx,
+                &dummy_srv,
+                &dummy_uav,
             )?;
             prime_backing_slot(
                 device,
@@ -1396,11 +1840,38 @@ fn build_runtime_with_blueprint(
                 mdei_ep.index,
                 &noop,
                 &backing_cmp,
+                &dummy_srv,
+                &dummy_uav,
             )?;
         } else {
             return Err(windows::core::Error::from(E_FAIL));
         }
     }
+
+    // Never emit `GENERIC_PROGRAM` subobjects when `tier < WORK_GRAPHS_TIER_1_1`.
+    let effective_mesh = blueprint.effective_mesh_nodes();
+    let mesh_dxil = if mesh_nodes_supported(tier) && !effective_mesh.is_empty() {
+        find_dxc_exe().and_then(|dxc| compile_mesh_node_dxil(&dxc))
+    } else {
+        None
+    };
+    let (tier11_mesh, mesh_nodes_ready) =
+        resolve_tier11_mesh_runtime(tier, !effective_mesh.is_empty(), mesh_dxil.as_deref(), |mdx| {
+            build_tier11_mesh_runtime(
+                device,
+                device5,
+                &root_sig,
+                dxil,
+                mdx,
+                &program_name_w,
+                &ep_names_w,
+                &ep_ids,
+                blueprint.include_all_nodes,
+                &effective_mesh,
+                &dummy_srv,
+                &dummy_uav,
+            )
+        });
 
     Ok(WorkGraphRuntime {
         _state_object: state_object,
@@ -1408,7 +1879,12 @@ fn build_runtime_with_blueprint(
         program_id,
         entrypoints,
         backing: [backing_gfx, backing_cmp],
-        mesh_nodes_ready: mesh_nodes_supported(tier) && attached_mesh_nodes > 0,
+        _dummy_srv: dummy_srv,
+        dummy_srv_va,
+        _dummy_uav: dummy_uav,
+        dummy_uav_va,
+        _tier11_mesh: tier11_mesh,
+        mesh_nodes_ready,
     })
 }
 
@@ -1427,9 +1903,10 @@ impl WorkGraphRuntime {
         ep.valid.then_some(ep.index)
     }
 
-    /// Binds the global root signature and sets the Work Graph executable program
-    /// on `list` / `list10`. Passes `INITIALIZE` (preceded by a backing-slot UAV
-    /// barrier) only if the slot has not yet been confirmed initialized by a fence.
+    /// Binds the global root signature, initializes all 6 global root SRV/UAV slots
+    /// (`t0..t3`, `u0..u1`) with valid dummy descriptors so statically-reachable
+    /// downstream nodes never observe undefined bindings, and sets the Work Graph
+    /// executable program on `list` / `list10`.
     unsafe fn bind_program(
         &self,
         list: &ID3D12GraphicsCommandList,
@@ -1441,10 +1918,34 @@ impl WorkGraphRuntime {
         let set_desc = build_set_program_desc(self.program_id, slot.gpu_va, slot.size_bytes, needs_init);
         unsafe {
             if needs_init {
-                slot.emit_uav_barrier(list);
+                slot.emit_enhanced_uav_barrier(list10, backing_sync_for_lane(lane, self.mesh_nodes_ready));
             }
             list.SetComputeRootSignature(&self.root_sig);
+            list.SetComputeRootShaderResourceView(1, self.dummy_srv_va);
+            list.SetComputeRootShaderResourceView(2, self.dummy_srv_va);
+            list.SetComputeRootShaderResourceView(3, self.dummy_srv_va);
+            list.SetComputeRootShaderResourceView(4, self.dummy_srv_va);
+            list.SetComputeRootUnorderedAccessView(5, self.dummy_uav_va);
+            list.SetComputeRootUnorderedAccessView(6, self.dummy_uav_va);
             list10.SetProgram(&set_desc);
+        }
+    }
+
+    /// Executes `DispatchGraph` immediately followed by a backing-memory Enhanced
+    /// UAV barrier so consecutive dispatches sharing `backing[lane]` (within one
+    /// list or across adjacent lists on the same queue) never overlap on the GPU.
+    #[inline]
+    unsafe fn dispatch_graph(
+        &self,
+        list10: &ID3D12GraphicsCommandList10,
+        lane: QueueLane,
+        desc: &D3D12_DISPATCH_GRAPH_DESC,
+    ) {
+        let slot = &self.backing[lane as usize];
+        let sync = backing_sync_for_lane(lane, self.mesh_nodes_ready);
+        unsafe {
+            list10.DispatchGraph(desc);
+            slot.emit_enhanced_uav_barrier(list10, sync);
         }
     }
 }
@@ -1490,7 +1991,7 @@ pub(crate) fn dispatch_mdei_gather(
                 return;
             }
             let desc = build_single_node_dispatch(ep_idx, chunk);
-            list10.DispatchGraph(&desc);
+            rt.dispatch_graph(list10, lane, &desc);
             *dispatches += 1;
             *records_sent += chunk.len() as u64;
         };
@@ -1540,6 +2041,58 @@ pub(crate) fn dispatch_mdei_gather(
     true
 }
 
+/// Dispatches `MdeiGatherNode` chained directly into `IndirectClampSplitNode`
+/// inside a single `DispatchGraph` (`MDEI_FLAG_CHAIN_CLAMP`, `V5-B3`).
+/// Returns `false` cleanly so the caller can fall back to unchained gather + CS clamp.
+pub(crate) fn dispatch_mdei_gather_chained(
+    list: &ID3D12GraphicsCommandList,
+    list10: Option<&ID3D12GraphicsCommandList10>,
+    is_compute_queue: bool,
+    batch: &crate::indirect::MdeiDispatchBatch,
+    chained: &MdeiChainedClampSpec,
+) -> bool {
+    let Some(rt) = WorkGraphRuntime::get() else {
+        return false;
+    };
+    let (Some(list10), Some(ep_mdei), Some(_ep_clamp)) = (
+        list10,
+        rt.entrypoint(NodeKind::MdeiGather),
+        rt.entrypoint(NodeKind::IndirectClampSplit),
+    ) else {
+        note_fallback(NodeKind::MdeiGather);
+        note_fallback(NodeKind::IndirectClampSplit);
+        return false;
+    };
+    let Some(rec) = build_mdei_gather_record(batch.job_count, batch.jobs_offset_dw, Some(chained)) else {
+        note_fallback(NodeKind::MdeiGather);
+        return false;
+    };
+    let lane = QueueLane::from_compute(is_compute_queue);
+    // SAFETY: open command list, immortal `rt`, live resources held inside `batch` and `chained`.
+    unsafe {
+        let src_gpu = batch.src_buf.GetGPUVirtualAddress();
+        let dst_gpu = batch.dst_buf.GetGPUVirtualAddress();
+        if src_gpu == 0 || dst_gpu == 0 || batch.upload_gpu == 0 {
+            note_fallback(NodeKind::MdeiGather);
+            return false;
+        }
+        rt.bind_program(list, list10, lane);
+        list.SetComputeRootShaderResourceView(1, src_gpu);
+        list.SetComputeRootShaderResourceView(2, batch.upload_gpu);
+        list.SetComputeRootUnorderedAccessView(5, dst_gpu);
+        if chained.budget_gpu != 0 {
+            list.SetComputeRootUnorderedAccessView(6, chained.budget_gpu);
+        }
+        let desc = build_single_node_dispatch(ep_mdei, std::slice::from_ref(&rec));
+        rt.dispatch_graph(list10, lane, &desc);
+    }
+    WG_DISPATCHES[NodeKind::MdeiGather as usize].fetch_add(1, Ordering::Relaxed);
+    WG_RECORDS[NodeKind::MdeiGather as usize].fetch_add(1, Ordering::Relaxed);
+    WG_DISPATCHES[NodeKind::IndirectClampSplit as usize].fetch_add(1, Ordering::Relaxed);
+    WG_RECORDS[NodeKind::IndirectClampSplit as usize].fetch_add(1, Ordering::Relaxed);
+    true
+}
+
 /// Dispatches an indirect-argument clamp/split/rect-expand via
 /// `IndirectClampSplitNode`. Returns `false` to fall back cleanly to `indirect::Clamp`.
 #[allow(clippy::too_many_arguments)]
@@ -1585,11 +2138,17 @@ pub(crate) fn dispatch_indirect_clamp(
     unsafe {
         rt.bind_program(&list.list, list10, lane);
         list.list.SetComputeRootShaderResourceView(1, src_gpu);
-        list.list.SetComputeRootShaderResourceView(2, count_gpu);
+        list.list.SetComputeRootShaderResourceView(
+            2,
+            if count_gpu != 0 { count_gpu } else { rt.dummy_srv_va },
+        );
         list.list.SetComputeRootUnorderedAccessView(5, dst_gpu);
-        list.list.SetComputeRootUnorderedAccessView(6, budget_gpu);
+        list.list.SetComputeRootUnorderedAccessView(
+            6,
+            if budget_gpu != 0 { budget_gpu } else { rt.dummy_uav_va },
+        );
         let desc = build_single_node_dispatch(ep_idx, std::slice::from_ref(&rec));
-        list10.DispatchGraph(&desc);
+        rt.dispatch_graph(list10, lane, &desc);
     }
     WG_DISPATCHES[NodeKind::IndirectClampSplit as usize].fetch_add(1, Ordering::Relaxed);
     WG_RECORDS[NodeKind::IndirectClampSplit as usize].fetch_add(1, Ordering::Relaxed);
@@ -1643,7 +2202,7 @@ pub(crate) fn dispatch_cull_mesh_bridge(
         }
         list.list.SetComputeRootUnorderedAccessView(5, dst_args_gpu);
         let desc = build_single_node_dispatch(ep_idx, std::slice::from_ref(&rec));
-        list10.DispatchGraph(&desc);
+        rt.dispatch_graph(list10, lane, &desc);
     }
     WG_DISPATCHES[NodeKind::CullMeshBridge as usize].fetch_add(1, Ordering::Relaxed);
     WG_RECORDS[NodeKind::CullMeshBridge as usize].fetch_add(1, Ordering::Relaxed);
@@ -1772,7 +2331,7 @@ pub(crate) fn dispatch_rt_decode_and_positions(
                     if let Some(prep_idx) = ep_prep {
                         let prep = RtPrepEntryRecord::for_io_pair(*d, *p);
                         let desc = build_single_node_dispatch(prep_idx, std::slice::from_ref(&prep));
-                        list10.DispatchGraph(&desc);
+                        rt.dispatch_graph(list10, lane, &desc);
                         WG_DISPATCHES[NodeKind::RtPrepEntry as usize].fetch_add(1, Ordering::Relaxed);
                         WG_RECORDS[NodeKind::RtPrepEntry as usize].fetch_add(1, Ordering::Relaxed);
                     } else {
@@ -1799,7 +2358,7 @@ pub(crate) fn dispatch_rt_decode_and_positions(
                             },
                         ];
                         let desc = build_multi_node_dispatch(&multi);
-                        list10.DispatchGraph(&desc);
+                        rt.dispatch_graph(list10, lane, &desc);
                         WG_DISPATCHES[NodeKind::RtDecode as usize].fetch_add(1, Ordering::Relaxed);
                         WG_DISPATCHES[NodeKind::RtPositions as usize].fetch_add(1, Ordering::Relaxed);
                     }
@@ -1808,7 +2367,7 @@ pub(crate) fn dispatch_rt_decode_and_positions(
                 } else {
                     bind_io(d.items_va, d.src_base, d.dst_base);
                     let desc = build_single_node_dispatch(ep_d, std::slice::from_ref(&d_rec));
-                    list10.DispatchGraph(&desc);
+                    rt.dispatch_graph(list10, lane, &desc);
                     WG_DISPATCHES[NodeKind::RtDecode as usize].fetch_add(1, Ordering::Relaxed);
                     WG_RECORDS[NodeKind::RtDecode as usize].fetch_add(u64::from(d.item_count), Ordering::Relaxed);
                 }
@@ -1829,7 +2388,7 @@ pub(crate) fn dispatch_rt_decode_and_positions(
                 };
                 bind_io(p.items_va, p.src_base, p.dst_base);
                 let desc = build_single_node_dispatch(ep_p, std::slice::from_ref(&p_rec));
-                list10.DispatchGraph(&desc);
+                rt.dispatch_graph(list10, lane, &desc);
                 WG_DISPATCHES[NodeKind::RtPositions as usize].fetch_add(1, Ordering::Relaxed);
                 WG_RECORDS[NodeKind::RtPositions as usize].fetch_add(u64::from(p.item_count), Ordering::Relaxed);
             }
@@ -1839,7 +2398,7 @@ pub(crate) fn dispatch_rt_decode_and_positions(
 }
 
 /// One pre-grouped RT `TRIANGLES` batch descriptor passed from `rt.rs`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RtTrianglesDispatch {
     pub items_va: u64,
     pub vb_base: u64,
@@ -1848,6 +2407,132 @@ pub(crate) struct RtTrianglesDispatch {
     pub uav_base: u64,
     pub item_count: u32,
     pub total_groups: u32,
+}
+
+/// Producer node stage for [`dispatch_rt_chained_batch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum RtProducerStage {
+    Decode,
+    Positions,
+}
+
+/// Single-group RT producer (`RtDecodeNode` or `RtPositionsNode`) chained directly
+/// into `RtTrianglesNode` inside a single `DispatchGraph` (`RT_BATCH_FLAG_CHAIN_TRIANGLES`).
+///
+/// Matches `workgraphs.hlsl`'s producer-consumer ABI:
+/// - `producer.total_groups == 1` (single-group `Barrier(UAV_MEMORY, DEVICE_SCOPE | GROUP_SYNC)` handoff),
+/// - `producer.items_va == triangles.items_va` (shared `g_src0` item + chained record buffer),
+/// - `producer.src_base == triangles.vb_base` (shared `g_src1`),
+/// - `producer.dst_base == triangles.uav_base` (shared `g_dst0`; caller guarantees disjoint UAV ranges),
+/// - `chain_record_offset_bytes` is 16-byte-aligned inside `g_src0` and holds the 8-dword
+///   [`RtBatchRecord::for_triangles`] payload read by `wg_load_chained_batch`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct RtChainedBatch {
+    pub stage: RtProducerStage,
+    pub producer: RtIoDispatch,
+    pub triangles: RtTrianglesDispatch,
+    pub triangles_item_offset_bytes: u32,
+    pub chain_record_offset_bytes: u32,
+}
+
+/// Validates `batch` against `workgraphs.hlsl`'s `RT_BATCH_FLAG_CHAIN_TRIANGLES`
+/// ABI and returns `(producer_node, producer_record, triangles_record)`.
+#[allow(dead_code)]
+pub(crate) fn build_rt_chained_records(batch: &RtChainedBatch) -> Option<(NodeKind, RtBatchRecord, RtBatchRecord)> {
+    let p = batch.producer;
+    let t = batch.triangles;
+    if p.item_count == 0 || t.item_count == 0 {
+        return None;
+    }
+    if p.total_groups != 1 {
+        return None;
+    }
+    if t.total_groups == 0 || t.total_groups > crate::indirect::PART {
+        return None;
+    }
+    if p.items_va == 0 || p.src_base == 0 || p.dst_base == 0 {
+        return None;
+    }
+    if p.items_va != t.items_va || p.src_base != t.vb_base || p.dst_base != t.uav_base {
+        return None;
+    }
+    if !batch.chain_record_offset_bytes.is_multiple_of(16)
+        || !batch.triangles_item_offset_bytes.is_multiple_of(16)
+        || !p.item_offset_bytes.is_multiple_of(16)
+    {
+        return None;
+    }
+    batch.chain_record_offset_bytes.checked_add(size_of::<RtBatchRecord>() as u32)?;
+    let (node, kind) = match batch.stage {
+        RtProducerStage::Decode => (NodeKind::RtDecode, 0u32),
+        RtProducerStage::Positions => (NodeKind::RtPositions, 1u32),
+    };
+    let producer_rec = RtBatchRecord {
+        dispatch_grid: [1, 1, 1],
+        item_count: p.item_count,
+        item_offset_bytes: p.item_offset_bytes,
+        kind,
+        flags: 0,
+        chain_offset_bytes: 0,
+    }
+    .with_chained_triangles(batch.chain_record_offset_bytes);
+    let tri_rec = RtBatchRecord::for_triangles(t.total_groups, t.item_count, batch.triangles_item_offset_bytes);
+    Some((node, producer_rec, tri_rec))
+}
+
+/// Dispatches a single-group RT producer (`RtDecodeNode` or `RtPositionsNode`)
+/// chained directly into `RtTrianglesNode` inside a single `DispatchGraph`
+/// (`RT_BATCH_FLAG_CHAIN_TRIANGLES`, `V5-B3`).
+///
+/// Caller must pack `tri_rec.to_dwords()` at `batch.chain_record_offset_bytes`
+/// inside `batch.producer.items_va` (`g_src0`). Returns `false` cleanly so caller
+/// can fall back to separate dispatches or `rt::megakernel`.
+#[allow(dead_code)]
+pub(crate) fn dispatch_rt_chained_batch(list: &HostList, batch: &RtChainedBatch) -> bool {
+    let Some(rt) = WorkGraphRuntime::get() else {
+        return false;
+    };
+    let Some((producer_node, producer_rec, _tri_rec)) = build_rt_chained_records(batch) else {
+        let fallback_node = match batch.stage {
+            RtProducerStage::Decode => NodeKind::RtDecode,
+            RtProducerStage::Positions => NodeKind::RtPositions,
+        };
+        note_fallback(fallback_node);
+        note_fallback(NodeKind::RtTriangles);
+        return false;
+    };
+    let (Some(list10), Some(ep_prod), Some(_ep_tri)) = (
+        list.list10.as_ref(),
+        rt.entrypoint(producer_node),
+        rt.entrypoint(NodeKind::RtTriangles),
+    ) else {
+        note_fallback(producer_node);
+        note_fallback(NodeKind::RtTriangles);
+        return false;
+    };
+    let lane = QueueLane::from_compute(list.is_compute_list());
+    let p = batch.producer;
+    let t = batch.triangles;
+    let ib = if t.ib_base != 0 { t.ib_base } else { rt.dummy_srv_va };
+    let tf = if t.tf_base != 0 { t.tf_base } else { rt.dummy_srv_va };
+    // SAFETY: open list, immortal `rt`, live scratch & geometry buffers kept by `list`.
+    unsafe {
+        rt.bind_program(&list.list, list10, lane);
+        list.list.SetComputeRootShaderResourceView(1, p.items_va);
+        list.list.SetComputeRootShaderResourceView(2, p.src_base);
+        list.list.SetComputeRootShaderResourceView(3, ib);
+        list.list.SetComputeRootShaderResourceView(4, tf);
+        list.list.SetComputeRootUnorderedAccessView(5, p.dst_base);
+        let desc = build_single_node_dispatch(ep_prod, std::slice::from_ref(&producer_rec));
+        rt.dispatch_graph(list10, lane, &desc);
+    }
+    WG_DISPATCHES[producer_node as usize].fetch_add(1, Ordering::Relaxed);
+    WG_RECORDS[producer_node as usize].fetch_add(u64::from(p.item_count), Ordering::Relaxed);
+    WG_DISPATCHES[NodeKind::RtTriangles as usize].fetch_add(1, Ordering::Relaxed);
+    WG_RECORDS[NodeKind::RtTriangles as usize].fetch_add(u64::from(t.item_count), Ordering::Relaxed);
+    true
 }
 
 /// Dispatches batched RT `TRIANGLES` position-pool writes via `RtTrianglesNode`.
@@ -1871,23 +2556,26 @@ pub(crate) fn dispatch_rt_triangles(list: &HostList, batches: &[RtTrianglesDispa
     // SAFETY: open list, immortal `rt`, live geometry & position-pool buffers kept by `list`.
     unsafe {
         rt.bind_program(&list.list, list10, lane);
-        let mut last_vb = u64::MAX;
-        let mut last_ib = u64::MAX;
-        let mut last_tf = u64::MAX;
-        let mut last_uav = u64::MAX;
+        let mut last_vb = rt.dummy_srv_va;
+        let mut last_ib = rt.dummy_srv_va;
+        let mut last_tf = rt.dummy_srv_va;
+        let mut last_uav = rt.dummy_uav_va;
         for b in batches {
             list.list.SetComputeRootShaderResourceView(1, b.items_va);
-            if b.vb_base != last_vb {
-                list.list.SetComputeRootShaderResourceView(2, b.vb_base);
-                last_vb = b.vb_base;
+            let vb = if b.vb_base != 0 { b.vb_base } else { rt.dummy_srv_va };
+            let ib = if b.ib_base != 0 { b.ib_base } else { rt.dummy_srv_va };
+            let tf = if b.tf_base != 0 { b.tf_base } else { rt.dummy_srv_va };
+            if vb != last_vb {
+                list.list.SetComputeRootShaderResourceView(2, vb);
+                last_vb = vb;
             }
-            if b.ib_base != last_ib {
-                list.list.SetComputeRootShaderResourceView(3, b.ib_base);
-                last_ib = b.ib_base;
+            if ib != last_ib {
+                list.list.SetComputeRootShaderResourceView(3, ib);
+                last_ib = ib;
             }
-            if b.tf_base != last_tf {
-                list.list.SetComputeRootShaderResourceView(4, b.tf_base);
-                last_tf = b.tf_base;
+            if tf != last_tf {
+                list.list.SetComputeRootShaderResourceView(4, tf);
+                last_tf = tf;
             }
             if b.uav_base != last_uav {
                 list.list.SetComputeRootUnorderedAccessView(5, b.uav_base);
@@ -1902,7 +2590,7 @@ pub(crate) fn dispatch_rt_triangles(list: &HostList, batches: &[RtTrianglesDispa
                 chain_offset_bytes: 0,
             };
             let desc = build_single_node_dispatch(ep_idx, std::slice::from_ref(&rec));
-            list10.DispatchGraph(&desc);
+            rt.dispatch_graph(list10, lane, &desc);
             WG_DISPATCHES[NodeKind::RtTriangles as usize].fetch_add(1, Ordering::Relaxed);
             WG_RECORDS[NodeKind::RtTriangles as usize].fetch_add(u64::from(b.item_count), Ordering::Relaxed);
         }
@@ -1916,6 +2604,40 @@ pub(crate) fn dispatch_rt_triangles(list: &HostList, batches: &[RtTrianglesDispa
 /// compiled via `dxc.exe -T lib_6_8 -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug`
 /// when `LARP_WORK_GRAPHS` activates on a Tier 1.0+ GPU; never invoked on older GPUs.
 pub(crate) const WORK_GRAPH_HLSL: &str = include_str!("workgraphs.hlsl");
+
+/// Agility SDK 1.620+ SM 6.9 Work Graphs Tier 1.1 Mesh Node library paired with
+/// [`MeshNodeSpec::cull_mesh_node`]. Compiled strictly on Tier 1.1+ devices
+/// (`WorkGraphsTier >= 11`); fails closed to Tier 1.0 on any compiler/driver error.
+pub(crate) const TIER_1_1_MESH_NODE_HLSL: &str = r#"
+struct CullMeshDrawRecord {
+    uint3 dispatch_grid : SV_DispatchGrid;
+    uint meshlet_count;
+};
+
+struct CullMeshVertex {
+    float4 pos : SV_Position;
+};
+
+[Shader("node")]
+[NodeLaunch("mesh")]
+[NodeId("CullMeshDraw")]
+[NodeMaxDispatchGrid(65535, 1, 1)]
+[NumThreads(32, 1, 1)]
+[OutputTopology("triangle")]
+void CullMeshDrawMesh(
+    DispatchNodeInputRecord<CullMeshDrawRecord> input,
+    out vertices CullMeshVertex verts[3],
+    out indices uint3 tris[1])
+{
+    SetMeshOutputCounts(0, 0);
+}
+
+[Shader("pixel")]
+float4 CullMeshDrawPixel(CullMeshVertex input) : SV_Target0
+{
+    return float4(0.0f, 0.0f, 0.0f, 0.0f);
+}
+"#;
 
 #[cfg(test)]
 mod tests {
@@ -2245,5 +2967,256 @@ mod tests {
             let needle = format!("fmt == {fmt}u");
             assert!(WORK_GRAPH_HLSL.contains(&needle), "WORK_GRAPH_HLSL missing {needle}");
         }
+    }
+
+    #[test]
+    fn mdei_chained_clamp_record_builder_validates_flags_alignment_and_budget() {
+        let plain = build_mdei_gather_record(129, 32, None).expect("valid unchained MDEI");
+        assert_eq!(plain.dispatch_grid, [3, 1, 1]);
+        assert_eq!(plain.job_count, 129);
+        assert_eq!(plain.jobs_offset_dw, 32);
+        assert_eq!(plain.flags, 0);
+        assert_eq!(plain.clamp_record_off_dw, 0);
+        assert!(build_mdei_gather_record(0, 0, None).is_none());
+        assert!(build_mdei_gather_record(crate::indirect::PART * 64 + 1, 0, None).is_none());
+
+        let clamp = IndirectClampRecord::new(2, 12, 65, 0, 0, 0, crate::indirect::PART, 16_777_215);
+        let valid_spec = MdeiChainedClampSpec {
+            clamp_record_off_dw: 16,
+            clamp,
+            budget_gpu: 0x1000_0000,
+        };
+        let chained = build_mdei_gather_record(64, 0, Some(&valid_spec)).expect("valid chained clamp");
+        assert_eq!(chained.flags, MDEI_FLAG_CHAIN_CLAMP);
+        assert_eq!(chained.clamp_record_off_dw, 16);
+
+        // Rect-expand (bit 4/5) does not consume budget, so budget_gpu == 0 is allowed.
+        let rect_clamp = IndirectClampRecord::new(0, 16, 4, 0, 16, 0, crate::indirect::PART, crate::indirect::PART);
+        let rect_spec = MdeiChainedClampSpec {
+            clamp_record_off_dw: 20,
+            clamp: rect_clamp,
+            budget_gpu: 0,
+        };
+        let rect_rec = build_mdei_gather_record(8, 0, Some(&rect_spec)).expect("rect-expand without budget");
+        assert_eq!(rect_rec.flags, MDEI_FLAG_CHAIN_CLAMP);
+        assert_eq!(rect_rec.clamp_record_off_dw, 20);
+
+        // Rejects count-buffer bit (g_src1 holds MDEI upload buffer) and diag-check bit (bit 3).
+        let with_count = MdeiChainedClampSpec {
+            clamp: IndirectClampRecord::new(2, 12, 8, 0, 1, 0, crate::indirect::PART, crate::indirect::PART),
+            ..valid_spec
+        };
+        assert!(build_mdei_gather_record(8, 0, Some(&with_count)).is_none());
+        let with_check = MdeiChainedClampSpec {
+            clamp: IndirectClampRecord::new(2, 12, 8, 0, 8, 0, crate::indirect::PART, crate::indirect::PART),
+            ..valid_spec
+        };
+        assert!(build_mdei_gather_record(8, 0, Some(&with_check)).is_none());
+
+        // Rejects misaligned clamp_record_off_dw, u32 byte-offset overflow, and missing/unaligned budget.
+        assert!(
+            build_mdei_gather_record(8, 0, Some(&MdeiChainedClampSpec { clamp_record_off_dw: 6, ..valid_spec }))
+                .is_none()
+        );
+        assert!(
+            build_mdei_gather_record(
+                8,
+                0,
+                Some(&MdeiChainedClampSpec {
+                    clamp_record_off_dw: u32::MAX & !3,
+                    ..valid_spec
+                })
+            )
+            .is_none()
+        );
+        assert!(
+            build_mdei_gather_record(8, 0, Some(&MdeiChainedClampSpec { budget_gpu: 0, ..valid_spec })).is_none()
+        );
+        assert!(
+            build_mdei_gather_record(8, 0, Some(&MdeiChainedClampSpec { budget_gpu: 0x1002, ..valid_spec })).is_none()
+        );
+    }
+
+    #[test]
+    fn rt_chained_batch_records_encode_decode_and_positions_handoff_and_reject_invalid() {
+        let base_batch = RtChainedBatch {
+            stage: RtProducerStage::Decode,
+            producer: RtIoDispatch {
+                items_va: 0x1000_0000,
+                item_offset_bytes: 0,
+                src_base: 0x2000_0000,
+                dst_base: 0x3000_0000,
+                item_count: 3,
+                total_groups: 1,
+            },
+            triangles: RtTrianglesDispatch {
+                items_va: 0x1000_0000,
+                vb_base: 0x2000_0000,
+                ib_base: 0x4000_0000,
+                tf_base: 0x5000_0000,
+                uav_base: 0x3000_0000,
+                item_count: 5,
+                total_groups: 12,
+            },
+            triangles_item_offset_bytes: 128,
+            chain_record_offset_bytes: 512,
+        };
+        let (node, prod, tri) = build_rt_chained_records(&base_batch).expect("valid decode->triangles chain");
+        assert_eq!(node, NodeKind::RtDecode);
+        assert_eq!(prod.dispatch_grid, [1, 1, 1]);
+        assert_eq!(prod.kind, 0);
+        assert_eq!(prod.flags, RT_BATCH_FLAG_CHAIN_TRIANGLES);
+        assert_eq!(prod.chain_offset_bytes, 512);
+        assert_eq!(tri.dispatch_grid, [12, 1, 1]);
+        assert_eq!(tri.item_count, 5);
+        assert_eq!(tri.item_offset_bytes, 128);
+        assert_eq!(tri.kind, 2);
+        assert_eq!(tri.to_dwords(), [12, 1, 1, 5, 128, 2, 0, 0]);
+
+        let pos_batch = RtChainedBatch {
+            stage: RtProducerStage::Positions,
+            ..base_batch
+        };
+        let (pos_node, pos_prod, _) = build_rt_chained_records(&pos_batch).expect("valid positions->triangles chain");
+        assert_eq!(pos_node, NodeKind::RtPositions);
+        assert_eq!(pos_prod.kind, 1);
+        assert_eq!(pos_prod.flags, RT_BATCH_FLAG_CHAIN_TRIANGLES);
+
+        // Rejects multi-group producer (HLSL only chains when dispatch_grid.x == 1).
+        let mut multi_group = base_batch;
+        multi_group.producer.total_groups = 2;
+        assert!(build_rt_chained_records(&multi_group).is_none());
+
+        // Rejects mismatched shared root bases.
+        let mut bad_items = base_batch;
+        bad_items.triangles.items_va += 256;
+        assert!(build_rt_chained_records(&bad_items).is_none());
+        let mut bad_vb = base_batch;
+        bad_vb.triangles.vb_base += 256;
+        assert!(build_rt_chained_records(&bad_vb).is_none());
+        let mut bad_uav = base_batch;
+        bad_uav.triangles.uav_base += 256;
+        assert!(build_rt_chained_records(&bad_uav).is_none());
+
+        // Rejects misaligned offsets and u32 overflow.
+        let mut bad_align = base_batch;
+        bad_align.chain_record_offset_bytes = 516;
+        assert!(build_rt_chained_records(&bad_align).is_none());
+        let mut bad_overflow = base_batch;
+        bad_overflow.chain_record_offset_bytes = u32::MAX & !15;
+        assert!(build_rt_chained_records(&bad_overflow).is_none());
+    }
+
+    #[test]
+    fn tier11_mesh_node_blueprint_and_fallback_behavior() {
+        let bp_10 = StateObjectBlueprint::for_tier(crate::hostcaps::WORK_GRAPHS_TIER_1_0);
+        assert!(bp_10.effective_mesh_nodes().is_empty());
+        assert_eq!(
+            bp_10.subobject_types_for_executable(false),
+            vec![
+                D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY,
+                D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE,
+                D3D12_STATE_SUBOBJECT_TYPE_WORK_GRAPH,
+            ]
+        );
+
+        let bp_11 = StateObjectBlueprint::for_tier(crate::hostcaps::WORK_GRAPHS_TIER_1_1);
+        assert_eq!(bp_11.effective_mesh_nodes().len(), 1);
+        assert_eq!(bp_11.effective_mesh_nodes()[0], &MeshNodeSpec::cull_mesh_node());
+        assert_eq!(
+            bp_11.subobject_types_for_executable(true),
+            vec![
+                D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY,
+                D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY,
+                D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE,
+                D3D12_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+                D3D12_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+                D3D12_STATE_SUBOBJECT_TYPE_GENERIC_PROGRAM,
+                D3D12_STATE_SUBOBJECT_TYPE_WORK_GRAPH,
+            ]
+        );
+        for needle in [
+            r#"[NodeLaunch("mesh")]"#,
+            r#"[NodeId("CullMeshDraw")]"#,
+            "CullMeshDrawMesh",
+            "CullMeshDrawPixel",
+        ] {
+            assert!(
+                TIER_1_1_MESH_NODE_HLSL.contains(needle),
+                "TIER_1_1_MESH_NODE_HLSL missing {needle}"
+            );
+        }
+
+        // Tier 1.0 never invokes Tier 1.1 builder and keeps mesh_nodes_ready = false.
+        let mut called = false;
+        let (rt_10, ready_10) = resolve_tier11_mesh_runtime(
+            crate::hostcaps::WORK_GRAPHS_TIER_1_0,
+            true,
+            Some(b"DXBC"),
+            |_| -> Result<u32, &'static str> {
+                called = true;
+                Ok(1)
+            },
+        );
+        assert!(!called);
+        assert_eq!(rt_10, None);
+        assert!(!ready_10);
+
+        // Tier 1.1 with missing or empty DXIL fails closed to Tier 1.0.
+        let (rt_no_dxil, ready_no_dxil) = resolve_tier11_mesh_runtime(
+            crate::hostcaps::WORK_GRAPHS_TIER_1_1,
+            true,
+            None,
+            |_| -> Result<u32, &'static str> { Ok(1) },
+        );
+        assert_eq!(rt_no_dxil, None);
+        assert!(!ready_no_dxil);
+
+        // Tier 1.1 driver/CreateStateObject error fails closed cleanly to Tier 1.0.
+        let (rt_err, ready_err) = resolve_tier11_mesh_runtime(
+            crate::hostcaps::WORK_GRAPHS_TIER_1_1,
+            true,
+            Some(b"DXBC"),
+            |_| -> Result<u32, &'static str> { Err("E_INVALIDARG") },
+        );
+        assert_eq!(rt_err, None);
+        assert!(!ready_err);
+
+        // Tier 1.1 sets mesh_nodes_ready = true strictly when state object creation succeeds.
+        let (rt_ok, ready_ok) = resolve_tier11_mesh_runtime(
+            crate::hostcaps::WORK_GRAPHS_TIER_1_1,
+            true,
+            Some(b"DXBC"),
+            |bytes| -> Result<usize, &'static str> { Ok(bytes.len()) },
+        );
+        assert_eq!(rt_ok, Some(4));
+        assert!(ready_ok);
+    }
+
+    #[test]
+    fn workgraph_queue_aliasing_guard_and_backing_barrier_sync_scope() {
+        // Only dual-DIRECT (`compute_queue == false && one_queue == false`) aliases Graphics backing.
+        assert!(queues_alias_direct_lane(false, false));
+        assert!(!queues_alias_direct_lane(true, false));
+        assert!(!queues_alias_direct_lane(false, true));
+        assert!(!queues_alias_direct_lane(true, true));
+
+        // Compute queue lists strictly use COMPUTE_SHADING even when Tier 1.1 Mesh Nodes are active.
+        assert_eq!(
+            backing_sync_for_lane(QueueLane::Compute, false),
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING
+        );
+        assert_eq!(
+            backing_sync_for_lane(QueueLane::Compute, true),
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING
+        );
+        assert_eq!(
+            backing_sync_for_lane(QueueLane::Graphics, false),
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING
+        );
+        assert_eq!(
+            backing_sync_for_lane(QueueLane::Graphics, true),
+            D3D12_BARRIER_SYNC_ALL_SHADING
+        );
     }
 }
