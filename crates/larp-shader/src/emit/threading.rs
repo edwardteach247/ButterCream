@@ -3,7 +3,8 @@
 //! the other successor, even if an ordinary SSA phi joins their values.
 use crate::gfx10::{Fields, Operand, Valu};
 use crate::ir::{Exit, Program, Reg, Value};
-use crate::structure::{Atom, Bool, LaneExit, Structured};
+use crate::structure::{Atom, Bool, Bools, LaneExit, Structured};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 fn plain(v: &Valu) -> bool {
@@ -101,48 +102,72 @@ pub(super) fn constant_edges(p: &Program, st: &Structured) -> Vec<(usize, usize,
                     .map_or(v, |p| p.args[edge]);
                 constants.get(&input).copied()
             };
-            // Restrict the branch's decision diagram to known comparisons.
-            // Unknown tests stop the proof. Keep the original join for the
-            // other arm, which may still go either way.
-            let mut cond = when;
-            while let Some((Atom::Lane(id), lo, hi)) = st.bools.node(cond) {
-                let Some(inst) = block
+            let known = |id: Value| {
+                let inst = block
                     .insts
                     .iter()
-                    .find(|i| i.writes.iter().any(|&(_, v)| v == id))
-                else {
-                    break;
+                    .find(|i| i.writes.iter().any(|&(_, v)| v == id))?;
+                let Fields::Valu(v) = &inst.fields else {
+                    return None;
                 };
-                let Fields::Valu(v) = &inst.fields else { break };
                 let [left, right] = v.src.as_slice() else {
-                    break;
+                    return None;
                 };
                 let operand = |op| match op {
                     Operand::Vector { reg, dwords: 1 } => value(inst.read(Reg::V(reg))?),
                     _ => immediate(op),
                 };
-                let (Some(x), Some(y)) = (operand(*left), operand(*right)) else {
-                    break;
-                };
+                let (x, y) = (operand(*left)?, operand(*right)?);
                 if !plain(v) {
-                    break;
+                    return None;
                 }
-                let yes = match inst.name() {
-                    "v_cmp_eq_u32" | "v_cmp_eq_i32" => x == y,
-                    "v_cmp_ne_u32" | "v_cmp_ne_i32" => x != y,
-                    _ => break,
-                };
-                cond = if yes { hi } else { lo };
-            }
-            if cond == Bool::TRUE || cond == Bool::FALSE {
-                edges.push((
-                    pred,
-                    join,
-                    if cond == Bool::TRUE { taken } else { not_taken },
-                ));
+                match inst.name() {
+                    "v_cmp_eq_u32" | "v_cmp_eq_i32" => Some(x == y),
+                    "v_cmp_ne_u32" | "v_cmp_ne_i32" => Some(x != y),
+                    _ => None,
+                }
+            };
+            // Keep the original join for the other arm, which may still go either way.
+            if let Some(yes) = decided(&st.bools, when, known) {
+                edges.push((pred, join, if yes { taken } else { not_taken }));
                 break;
             }
         }
     }
     edges
+}
+
+/// What `when` comes to with the comparisons that `known` tells (by the mask each writes),
+/// tested the earliest first whatever the order of the table (`09-darner 6b94e895`, `W12D-8`).
+/// The first test it does not tell stops the proof.
+fn decided(bools: &Bools, when: Bool, known: impl Fn(Value) -> Option<bool>) -> Option<bool> {
+    let (mut bools, mut cond) = (Cow::Borrowed(bools), when);
+    while let Some(first @ Atom::Lane(id)) = bools.support(cond).first().copied() {
+        cond = bools.to_mut().with(cond, first, known(id)?);
+    }
+    match cond {
+        Bool::TRUE => Some(true),
+        Bool::FALSE => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The structurisation's table has either order, and a branch is decided alike in both:
+    /// a test not known stops the proof although a later one would settle it.
+    #[test]
+    fn a_branch_is_decided_alike_in_either_order() {
+        for mut b in Bools::in_both_orders() {
+            let [x, y] = [0, 1].map(|n| b.atom(Atom::Lane(Value(n)), n as usize));
+            let both = b.and(x, y);
+            let only = |n: u32, yes: bool| move |v: Value| (v == Value(n)).then_some(yes);
+            assert_eq!(decided(&b, both, only(0, false)), Some(false));
+            assert_eq!(decided(&b, both, only(1, false)), None);
+            assert_eq!(decided(&b, both, only(0, true)), None);
+            assert_eq!(decided(&b, both, |_| Some(true)), Some(true));
+        }
+    }
 }
