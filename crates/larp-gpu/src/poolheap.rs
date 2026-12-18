@@ -56,8 +56,9 @@
 //! is reserved by asking: a copy made and let go unused (another thread's
 //! was stored first) leaves nothing behind.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -127,6 +128,7 @@ impl Member {
 struct Place {
     heap: usize,
     offset: u64,
+    size: u64,
     desc: D3D12_RESOURCE_DESC,
 }
 
@@ -142,7 +144,7 @@ struct Layout {
     /// using the exact same `shares` graph (so a twin never aliases its own
     /// depth texture, only twins whose parent depth textures share physical pages).
     twin_heap: Option<ID3D12Heap>,
-    twin_places: HashMap<usize, (u64, D3D12_RESOURCE_DESC)>,
+    twin_places: HashMap<usize, (u64, u64, D3D12_RESOURCE_DESC)>,
 }
 
 /// A layout the title replaced: it placed the pool again, or freed the
@@ -301,6 +303,82 @@ static OLD_SINCE: AtomicU64 = AtomicU64::new(0);
 static OLD_EMPTIED: AtomicBool = AtomicBool::new(false);
 static ALIVE_ID: AtomicU64 = AtomicU64::new(1);
 static ALIVE: Mutex<BTreeMap<u64, (u64, String)>> = Mutex::new(BTreeMap::new());
+
+/// Exact `(heap_raw, start, end)` placement spans of live `poolheap`-placed
+/// `ID3D12Resource`s for zero-COM-call exact-overlap alias clear batching
+/// (`barriers.rs`, GH #7). Keyed by raw COM pointer with `watch_id` for
+/// ABA-safe cleanup in [`destroyed`].
+#[derive(Default)]
+struct SpanTable {
+    /// `res_raw -> (watch_id, heap_raw, start, end)`
+    by_res: crate::host::FastMap<usize, (u64, usize, u64, u64)>,
+    /// `watch_id -> res_raw`
+    by_id: crate::host::FastMap<u64, usize>,
+}
+
+impl SpanTable {
+    fn insert(&mut self, id: u64, res_raw: usize, heap_raw: usize, start: u64, size: u64) {
+        if res_raw == 0 || heap_raw == 0 || size == 0 {
+            return;
+        }
+        let end = start.saturating_add(size);
+        if let Some((old_id, ..)) = self.by_res.insert(res_raw, (id, heap_raw, start, end))
+            && old_id != id
+        {
+            self.by_id.remove(&old_id);
+        }
+        self.by_id.insert(id, res_raw);
+    }
+
+    fn remove_by_id(&mut self, id: u64) {
+        if let Some(res_raw) = self.by_id.remove(&id)
+            && self.by_res.get(&res_raw).is_some_and(|e| e.0 == id)
+        {
+            self.by_res.remove(&res_raw);
+        }
+    }
+
+    #[inline]
+    fn lookup(&self, res_raw: usize) -> Option<(usize, u64, u64)> {
+        self.by_res.get(&res_raw).map(|&(_, heap_raw, start, end)| (heap_raw, start, end))
+    }
+}
+
+static PLACED_SPANS: RwLock<Option<SpanTable>> = RwLock::new(None);
+
+thread_local! {
+    /// Pending `(heap_raw, offset, size)` returned by `texture`/`buffer`/`twin`/
+    /// `shared_depth::*` on this thread, consumed by the immediately following
+    /// `hold(resource, heap)` call when `heap_raw` matches (or cleared by `refused`).
+    static LAST_PLACED: Cell<Option<(usize, u64, u64)>> = const { Cell::new(None) };
+}
+
+#[inline]
+fn record_last_placed(heap: &ID3D12Heap, offset: u64, size: u64) {
+    LAST_PLACED.set(Some((raw(heap), offset, size)));
+}
+
+#[inline]
+fn clear_last_placed() {
+    LAST_PLACED.set(None);
+}
+
+#[inline]
+fn take_last_placed_for(heap_raw: usize) -> Option<(usize, u64, u64)> {
+    LAST_PLACED.take().filter(|&(h, _, size)| h == heap_raw && size > 0)
+}
+
+/// Returns the exact `(heap_raw, start, end)` byte span of a live
+/// `poolheap`-placed resource without issuing any D3D12 COM calls (`GetPrivateData`).
+/// Returns `None` for non-pooled or untracked resources (callers fall back conservatively).
+pub(crate) fn span_of(resource: &ID3D12Resource) -> Option<(usize, u64, u64)> {
+    let res_raw = windows::core::Interface::as_raw(resource) as usize;
+    if res_raw == 0 {
+        return None;
+    }
+    let g = PLACED_SPANS.read().unwrap_or_else(|e| e.into_inner());
+    g.as_ref()?.lookup(res_raw)
+}
 
 /// V3-1.1.3: 128 MiB alias-heap slab size (`LARP_POOLHEAP_SLAB_MB`, `0` disables slabbing).
 /// Splitting the 1.03-1.51 GiB alias heap into connected-component 128 MiB slabs backed by
@@ -566,6 +644,9 @@ pub(crate) fn given_back(ranges: &[(usize, usize)]) {
 /// Called from `hostmem::watch` when a pool-placed host resource is destroyed.
 pub(crate) fn destroyed(id: u64) {
     ALIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    if let Some(table) = PLACED_SPANS.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        table.remove_by_id(id);
+    }
 }
 
 /// Called once per frame from `frame.rs` to reclaim orphaned old alias-pool copies.
@@ -740,7 +821,7 @@ pub(crate) fn twin(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12
         let layout = &s.layouts[layout_idx];
         let layout_id = layout.id;
         let heap = layout.twin_heap.as_ref()?;
-        let &(offset, ref laid) = layout.twin_places.get(&address)?;
+        let &(offset, size, ref laid) = layout.twin_places.get(&address)?;
         if !same(laid, desc) {
             None
         } else {
@@ -749,20 +830,28 @@ pub(crate) fn twin(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12
                 None
             } else {
                 member.layout = Some(layout_id);
-                Some((heap.clone(), offset))
+                Some((heap.clone(), offset, size))
             }
         }
     };
     drop(retired);
     demote_heaps(&demote);
-    if found.is_some() {
-        COUNT[PLACED_TWINS].fetch_add(1, Relaxed);
+    match found {
+        Some((heap, offset, size)) => {
+            record_last_placed(&heap, offset, size);
+            COUNT[PLACED_TWINS].fetch_add(1, Relaxed);
+            Some((heap, offset))
+        }
+        None => {
+            clear_last_placed();
+            None
+        }
     }
-    found
 }
 
 /// A placement the host refused: the caller made the copy on its own.
 pub(crate) fn refused() {
+    clear_last_placed();
     COUNT[REFUSED].fetch_add(1, Relaxed);
 }
 
@@ -1010,6 +1099,7 @@ fn held(asked: &windows::core::Result<()>, size: u32) -> bool {
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
 pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
+    let pending = take_last_placed_for(raw(heap));
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
     match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
@@ -1017,6 +1107,11 @@ pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
             use windows::core::Interface;
             if let Ok(obj) = resource.cast::<windows::Win32::Graphics::Direct3D12::ID3D12Object>() {
                 let id = ALIVE_ID.fetch_add(1, Relaxed);
+                if let Some((heap_raw, start, size)) = pending {
+                    let res_raw = resource.as_raw() as usize;
+                    let mut g = PLACED_SPANS.write().unwrap_or_else(|e| e.into_inner());
+                    g.get_or_insert_with(SpanTable::default).insert(id, res_raw, heap_raw, start, size);
+                }
                 let desc = unsafe { resource.GetDesc() };
                 let label = format!("{:?} {}x{} f{}", desc.Dimension.0, desc.Width, desc.Height, desc.Format.0);
                 ALIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(id, (crate::regions::pool_placements(), label));
@@ -1134,19 +1229,29 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
             Some(place) => {
                 let heap = layout.heaps[place.heap].clone();
                 let offset = place.offset;
+                let size = place.size;
                 let member = s.members.get_mut(&address)?;
                 if member.layout.is_some_and(|id| id != layout_id) {
                     None
                 } else {
                     member.layout = Some(layout_id);
-                    Some((heap, offset))
+                    Some((heap, offset, size))
                 }
             }
         }
     };
     drop(retired);
     demote_heaps(&demote);
-    found
+    match found {
+        Some((heap, offset, size)) => {
+            record_last_placed(&heap, offset, size);
+            Some((heap, offset))
+        }
+        None => {
+            clear_last_placed();
+            None
+        }
+    }
 }
 
 enum Why {
@@ -1734,7 +1839,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         });
     }
     let mut twin_heap: Option<ID3D12Heap> = None;
-    let mut twin_places: HashMap<usize, (u64, D3D12_RESOURCE_DESC)> = HashMap::new();
+    let mut twin_places: HashMap<usize, (u64, u64, D3D12_RESOURCE_DESC)> = HashMap::new();
     let mut twin_own = 0u64;
     let mut twin_held = 0u64;
     if !twin_ones.is_empty() {
@@ -1802,7 +1907,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             twin_own = twin_ones.iter().map(|t| t.size).sum();
             twin_held = tdesc.SizeInBytes;
             for (k, t) in twin_ones.iter().enumerate() {
-                twin_places.insert(t.address, (toffsets[k], t.desc));
+                twin_places.insert(t.address, (toffsets[k], t.size, t.desc));
             }
             twin_heap = Some(h);
         } else {
@@ -1839,7 +1944,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let places = ones
         .iter()
         .enumerate()
-        .map(|(i, o)| (o.address, Place { heap: heap_for[i], offset: offsets[i], desc: o.desc }))
+        .map(|(i, o)| (o.address, Place { heap: heap_for[i], offset: offsets[i], size: o.size, desc: o.desc }))
         .collect();
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let id = NEXT_ID.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).expect("layout IDs exhausted");
@@ -2557,8 +2662,10 @@ pub(crate) mod shared_depth {
             || info.SizeInBytes > slot.depth_bytes
             || !slot.depth_offset.is_multiple_of(info.Alignment)
         {
+            clear_last_placed();
             return None;
         }
+        record_last_placed(&slot.depth_heap, slot.depth_offset, slot.depth_bytes);
         STATS[2].fetch_add(1, Relaxed);
         Some((slot.depth_heap.clone(), slot.depth_offset))
     }
@@ -2584,8 +2691,10 @@ pub(crate) mod shared_depth {
             || info.SizeInBytes > slot.twin_bytes
             || !slot.twin_offset.is_multiple_of(info.Alignment)
         {
+            clear_last_placed();
             return None;
         }
+        record_last_placed(heap, slot.twin_offset, slot.twin_bytes);
         STATS[3].fetch_add(1, Relaxed);
         Some((heap.clone(), slot.twin_offset))
     }
@@ -3070,7 +3179,10 @@ mod tests {
             range: POOL,
             placement: 1,
             heaps: Vec::new(),
-            places: HashMap::from([(POOL.0, Place { heap: 0, offset: 0, desc: super::buffer_desc(PAGE as u64) })]),
+            places: HashMap::from([(
+                POOL.0,
+                Place { heap: 0, offset: 0, size: PAGE as u64, desc: super::buffer_desc(PAGE as u64) },
+            )]),
             twin_heap: None,
             twin_places: HashMap::new(),
         });
@@ -3087,5 +3199,46 @@ mod tests {
         assert!(s.remove_member(11, POOL.0));
         assert!(!s.remove_member(10, POOL.0));
         assert!(s.late.is_empty());
+    }
+
+    #[test]
+    fn span_table_tracks_exact_ranges_and_handles_aba_destroy_and_tls_guard() {
+        let mut t = super::SpanTable::default();
+        const HEAP_A: usize = 0x1_0000;
+        const HEAP_B: usize = 0x2_0000;
+        const RES_1: usize = 0xA000;
+        const RES_2: usize = 0xB000;
+
+        // Zero-sized or null pointers are ignored cleanly.
+        t.insert(1, 0, HEAP_A, 0, 4096);
+        t.insert(2, RES_1, 0, 0, 4096);
+        t.insert(3, RES_1, HEAP_A, 0, 0);
+        assert_eq!(t.lookup(RES_1), None);
+
+        // Exact half-open `[start, start + size)` tracking for disjoint resources in one slab.
+        t.insert(10, RES_1, HEAP_A, 0, 16 << 20);
+        t.insert(11, RES_2, HEAP_A, 16 << 20, 8 << 20);
+        assert_eq!(t.lookup(RES_1), Some((HEAP_A, 0, 16 << 20)));
+        assert_eq!(t.lookup(RES_2), Some((HEAP_A, 16 << 20, 24 << 20)));
+
+        // ABA address reuse: new COM object reuses `RES_1` on `HEAP_B` before old `id=10` callback runs.
+        t.insert(12, RES_1, HEAP_B, 4 << 20, 4 << 20);
+        assert_eq!(t.lookup(RES_1), Some((HEAP_B, 4 << 20, 8 << 20)));
+        t.remove_by_id(10); // stale destroy must NOT evict id=12!
+        assert_eq!(t.lookup(RES_1), Some((HEAP_B, 4 << 20, 8 << 20)));
+        t.remove_by_id(12);
+        assert_eq!(t.lookup(RES_1), None);
+        t.remove_by_id(11);
+        assert_eq!(t.lookup(RES_2), None);
+
+        // TLS pending handoff matches exact heap pointer and rejects mismatched heaps (e.g. `ownedslab`).
+        super::LAST_PLACED.set(Some((HEAP_A, 0x10_0000, 0x4_0000)));
+        assert_eq!(super::take_last_placed_for(HEAP_B), None);
+        assert_eq!(super::take_last_placed_for(HEAP_A), None); // consumed even on mismatch
+        super::LAST_PLACED.set(Some((HEAP_A, 0x10_0000, 0x4_0000)));
+        assert_eq!(super::take_last_placed_for(HEAP_A), Some((HEAP_A, 0x10_0000, 0x4_0000)));
+        super::LAST_PLACED.set(Some((HEAP_A, 0x10_0000, 0x4_0000)));
+        super::refused();
+        assert_eq!(super::take_last_placed_for(HEAP_A), None);
     }
 }
