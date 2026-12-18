@@ -58,9 +58,54 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-/// Frames the submit thread must have begun since a free before its stamp
-/// is taken (module comment).
+/// Minimum frames the submit thread must have begun since a free before its
+/// stamp is taken; [`wait_frames`] scales with `max(swap_buffers, FRAMES) + 1`
+/// (`20-tequila` `e0120c4`, GPL-3.0-or-later).
 const FRAMES: u64 = 3;
+
+/// Current swap-chain back-buffer count (shared with `crate::texevents` linger).
+pub(crate) fn swap_buffers() -> u64 {
+    u64::from(crate::host::swap_chain_buffer_count())
+}
+
+/// Frames a freed slot waits before its stamp: `max(buffers, 3) + 1` (4 under
+/// double/triple buffering, 5 under 4 buffers).
+const fn frames_for(buffers: u64) -> u64 {
+    (if buffers > FRAMES { buffers } else { FRAMES }) + 1
+}
+
+/// Frames a freed slot (or evicted placed texture) waits before its fence stamp.
+pub(crate) fn wait_frames() -> u64 {
+    frames_for(swap_buffers())
+}
+
+/// Worker thread name spawned by `crate::queue` for the FIFO async submit lane.
+const SUBMIT_THREAD: &str = "larp-submit";
+
+fn on_submit_worker() -> bool {
+    thread_local! {
+        static IS_SUBMIT: bool = std::thread::current().name() == Some(SUBMIT_THREAD);
+    }
+    IS_SUBMIT
+        .try_with(|&b| b)
+        .unwrap_or_else(|_| std::thread::current().name() == Some(SUBMIT_THREAD))
+}
+
+fn stamp_allowed(busy: bool, on_worker: impl FnOnce() -> bool) -> bool {
+    !busy || on_worker()
+}
+
+/// Whether a fence stamp taken now (`started + 1`) covers every queued
+/// submit-ahead submission (`20-tequila` `e0120c4`, GPL-3.0-or-later). On
+/// `larp-submit` itself the lane is strict FIFO so every earlier job has already
+/// run; off-worker callers must wait until no async submit runs/jobs are pending.
+/// Also shared with `crate::texevents` linger and `crate::resource` eviction.
+pub(crate) fn may_stamp() -> bool {
+    stamp_allowed(
+        crate::queue::pending_submit_runs() != 0 || crate::queue::submit_lane_busy(),
+        on_submit_worker,
+    )
+}
 
 /// Slots waiting at most. The pool holds 327,680; a driven run frees up to
 /// some 2,800 a frame.
@@ -128,12 +173,12 @@ pub fn placed(push: usize) {
 }
 
 #[inline]
-fn publish_hints(q: &QueueState) {
+fn publish_hints(q: &QueueState, wait: u64) {
     QUEUE_LEN.store(q.items.len(), std::sync::atomic::Ordering::Release);
     let next_frame = q
         .items
         .get(q.unstamped)
-        .map_or(u64::MAX, |w| w.frame.saturating_add(FRAMES));
+        .map_or(u64::MAX, |w| w.frame.saturating_add(wait));
     NEXT_FRAME.store(next_frame, std::sync::atomic::Ordering::Release);
     let next_stamp = q
         .items
@@ -143,25 +188,34 @@ fn publish_hints(q: &QueueState) {
     NEXT_STAMP.store(next_stamp, std::sync::atomic::Ordering::Release);
 }
 
-fn drain_locked(
+fn drain_state(
     q: &mut QueueState,
     frame: u64,
     started: u64,
     finished: u64,
+    can_stamp: bool,
+    wait: u64,
     ready: &mut Vec<u64>,
-) -> u64 {
+) -> (u64, u64) {
     let mut early = 0u64;
-    // Stamp only from `unstamped` onward (items before it are already stamped).
-    while let Some(w) = q.items.get_mut(q.unstamped) {
-        if w.stamp != 0 {
+    let mut waited_frames = 0u64;
+    // Two-phase stamp (`20-tequila` `e0120c4`): only stamp when `can_stamp` is
+    // true, and use `started + 1` so an in-flight / currently-recording
+    // submission is never stamped and freed in the same call.
+    if can_stamp {
+        let stamp_value = started.saturating_add(1);
+        // Stamp only from `unstamped` onward (items before it are already stamped).
+        while let Some(w) = q.items.get_mut(q.unstamped) {
+            if w.stamp != 0 {
+                q.unstamped += 1;
+                continue;
+            }
+            if frame < w.frame.saturating_add(wait) {
+                break;
+            }
+            w.stamp = stamp_value;
             q.unstamped += 1;
-            continue;
         }
-        if frame < w.frame + FRAMES {
-            break;
-        }
-        w.stamp = started.max(1);
-        q.unstamped += 1;
     }
     /// Cap non-emergency returns per submission so a post-`CardWait` burst drains
     /// across 2-3 submissions instead of spiking a single `Place::Begin`.
@@ -172,12 +226,28 @@ fn drain_locked(
             break;
         }
         early += u64::from(over && (w.stamp == 0 || finished < w.stamp));
-        FRAME[WAITED_FRAMES].fetch_add(frame.saturating_sub(w.frame), Relaxed);
+        waited_frames = waited_frames.saturating_add(frame.saturating_sub(w.frame));
         ready.push(w.slot);
         q.items.pop_front();
         q.unstamped = q.unstamped.saturating_sub(1);
     }
-    publish_hints(q);
+    (early, waited_frames)
+}
+
+fn drain_locked(
+    q: &mut QueueState,
+    frame: u64,
+    started: u64,
+    finished: u64,
+    can_stamp: bool,
+    wait: u64,
+    ready: &mut Vec<u64>,
+) -> u64 {
+    let (early, waited_frames) = drain_state(q, frame, started, finished, can_stamp, wait, ready);
+    if waited_frames != 0 {
+        FRAME[WAITED_FRAMES].fetch_add(waited_frames, Relaxed);
+    }
+    publish_hints(q, wait);
     early
 }
 
@@ -243,20 +313,20 @@ pub fn defer(slot: u64) {
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
     let frame = crate::frame::current();
     let push = PUSH.load(Relaxed);
-    let (started, finished) = if push != 0 {
-        (crate::host::started(), crate::host::finished())
-    } else {
-        (0, 0)
-    };
+    let finished = if push != 0 { crate::host::finished() } else { 0 };
+    let wait = wait_frames();
     let mut ready = Vec::new();
     let early = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         q.items.push_back(Waiting { slot, frame, stamp: 0 });
         MOST.fetch_max(q.items.len() as u64, Relaxed);
         if push != 0 {
-            drain_locked(&mut q, frame, started, finished, &mut ready)
+            // Never stamp on `defer()`: title threads can run while submissions
+            // are still queued on `larp-submit` ahead of `host::started()`. Only
+            // return slots already stamped by `send()` whose submission finished.
+            drain_locked(&mut q, frame, 0, finished, false, wait, &mut ready)
         } else {
-            publish_hints(&q);
+            publish_hints(&q, wait);
             0
         }
     };
@@ -270,6 +340,7 @@ pub fn defer(slot: u64) {
 /// submission (`Host::submit`). The holds are ended outside the queue's
 /// lock: ending one takes the registry's lock and makes the host slot.
 pub(crate) fn send() {
+    crate::resource::drain_placed_evicted_if_any();
     let push = PUSH.load(Relaxed);
     if push == 0 {
         return;
@@ -280,21 +351,23 @@ pub(crate) fn send() {
     }
     let frame = crate::frame::current();
     let finished = crate::host::finished();
+    let can_stamp = may_stamp();
     if len <= LIMIT
-        && frame < NEXT_FRAME.load(std::sync::atomic::Ordering::Acquire)
+        && (!can_stamp || frame < NEXT_FRAME.load(std::sync::atomic::Ordering::Acquire))
         && finished < NEXT_STAMP.load(std::sync::atomic::Ordering::Acquire)
     {
         return;
     }
-    let started = crate::host::started();
+    let started = if can_stamp { crate::host::started() } else { 0 };
+    let wait = wait_frames();
     let mut ready = Vec::new();
     let early = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         if q.items.is_empty() {
-            publish_hints(&q);
+            publish_hints(&q, wait);
             return;
         }
-        drain_locked(&mut q, frame, started, finished, &mut ready)
+        drain_locked(&mut q, frame, started, finished, can_stamp, wait, &mut ready)
     };
     finish_push(push, ready, early);
 }
@@ -390,4 +463,73 @@ pub(crate) fn line(frames: f64) {
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = frames;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_frames_follow_swap_buffers_and_floor_at_four() {
+        assert_eq!(frames_for(2), 4);
+        assert_eq!(frames_for(3), 4);
+        assert_eq!(frames_for(4), 5);
+        assert_eq!(frames_for(6), 7);
+    }
+
+    #[test]
+    fn stamp_allowed_guards_queued_submit_ahead_work() {
+        assert!(stamp_allowed(false, || panic!("not queried when idle")));
+        assert!(!stamp_allowed(true, || false));
+        assert!(stamp_allowed(true, || true));
+        assert!(!on_submit_worker());
+        let ok = std::thread::Builder::new()
+            .name(SUBMIT_THREAD.into())
+            .spawn(on_submit_worker)
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(ok);
+    }
+
+    #[test]
+    fn defer_never_stamps_and_send_stamps_started_plus_one() {
+        let wait = frames_for(3);
+        let mut q = QueueState { items: VecDeque::new(), unstamped: 0 };
+        q.items.push_back(Waiting { slot: 0x40, frame: 10, stamp: 0 });
+        let mut ready = Vec::new();
+
+        // Not enough frames yet, even with `can_stamp = true` and `finished == started`.
+        for frame in 10..10 + wait {
+            let (early, _) = drain_state(&mut q, frame, 7, 7, true, wait, &mut ready);
+            assert_eq!(early, 0);
+            assert!(ready.is_empty());
+            assert_eq!(q.items[0].stamp, 0);
+        }
+
+        // `defer()` side (`can_stamp = false`): never stamps even well past `wait`.
+        let (early, _) = drain_state(&mut q, 100, 7, 7, false, wait, &mut ready);
+        assert_eq!(early, 0);
+        assert!(ready.is_empty());
+        assert_eq!(q.items[0].stamp, 0);
+        assert_eq!(q.unstamped, 0);
+
+        // `send()` stamps `started + 1 = 8`, so it is NOT returned in the stamping call.
+        let (early, _) = drain_state(&mut q, 10 + wait, 7, 7, true, wait, &mut ready);
+        assert_eq!(early, 0);
+        assert!(ready.is_empty());
+        assert_eq!(q.items[0].stamp, 8);
+        assert_eq!(q.unstamped, 1);
+
+        // Still in flight (`finished == 7`): held back.
+        let _ = drain_state(&mut q, 10 + wait, 8, 7, false, wait, &mut ready);
+        assert!(ready.is_empty());
+
+        // Finished (`finished == 8`): released even from `defer()` (`can_stamp = false`).
+        let (early, waited) = drain_state(&mut q, 10 + wait, 8, 8, false, wait, &mut ready);
+        assert_eq!((early, waited), (0, wait));
+        assert_eq!(ready, [0x40]);
+        assert!(q.items.is_empty());
+        assert_eq!(q.unstamped, 0);
+    }
 }

@@ -4391,6 +4391,155 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<(windows::Win32::G
 static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Evicts placed-texture entries from [`PLACED_TEXTURES`] when their backing
+/// streaming-arena range is unmapped (`20-tequila` `e0120c4`, default on;
+/// `0`/`off` disables).
+fn unmap_evict() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ON,
+        "LARP_PLACED_UNMAP_EVICT",
+        "placed textures of unmapped memory evicted",
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EvictedPlaced {
+    ptr: usize,
+    since: u64,
+    stamp: u64,
+}
+
+impl EvictedPlaced {
+    fn step(&mut self, frame: u64, started: u64, finished: u64, wait: u64, can_stamp: bool) -> bool {
+        if self.stamp == 0 && can_stamp && self.since.saturating_add(wait) <= frame {
+            self.stamp = started.saturating_add(1);
+        }
+        self.stamp != 0 && self.stamp <= finished
+    }
+}
+
+/// Evicted [`PLACED_TEXTURES`] entries awaiting two-phase deferred release off
+/// `pager`'s lock (so raw `This` pointers already handed out by [`texture_at`]
+/// remain valid across in-flight frames without UAF or ABA).
+static PLACED_EVICTED: std::sync::Mutex<Vec<EvictedPlaced>> = std::sync::Mutex::new(Vec::new());
+static PLACED_EVICTED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const PLACED_EVICT_MAX_PER_DRAIN: usize = 256;
+
+fn take_placed_in_range(
+    map: &mut std::collections::BTreeMap<(u64, [u32; 14]), usize>,
+    at: u64,
+    len: u64,
+) -> (Vec<u64>, Vec<usize>) {
+    if len == 0 || map.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let end = at.checked_add(len);
+    let keys: Vec<(u64, [u32; 14])> = map
+        .range((at, [0u32; 14])..)
+        .take_while(|((addr, _), _)| end.is_none_or(|e| *addr < e))
+        .map(|(k, _)| *k)
+        .collect();
+    if keys.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut changed = Vec::with_capacity(keys.len());
+    let mut removed = Vec::with_capacity(keys.len());
+    for key in keys {
+        if let Some(ptr) = map.remove(&key) {
+            if changed.last() != Some(&key.0) {
+                changed.push(key.0);
+            }
+            removed.push(ptr);
+        }
+    }
+    (changed, removed)
+}
+
+/// Removes every [`PLACED_TEXTURES`] entry in `[at, at + len)` when GPU memory
+/// is unmapped (`crate::texevents::unmapped`, called under `pager`'s lock), so
+/// a subsequent warm-pool reuse of the same address cannot hit a stale host
+/// texture. Only leaf locks are taken here; `resource_release` is deferred to
+/// [`drain_placed_evicted_if_any`] on `slotfree::send`.
+pub(crate) fn placed_unmapped(at: u64, len: u64) {
+    if len == 0 || !unmap_evict() {
+        return;
+    }
+    let (changed, removed) = {
+        let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        take_placed_in_range(&mut map, at, len)
+    };
+    if removed.is_empty() {
+        return;
+    }
+    crate::descriptor::stage::placed_textures_changed(&changed);
+    let since = crate::frame::current();
+    let mut q = PLACED_EVICTED.lock().unwrap_or_else(|e| e.into_inner());
+    q.reserve(removed.len());
+    for ptr in removed {
+        q.push(EvictedPlaced { ptr, since, stamp: 0 });
+    }
+    PLACED_EVICTED_COUNT.store(q.len(), std::sync::atomic::Ordering::Release);
+}
+
+fn drain_placed_evicted_queue(
+    q: &mut Vec<EvictedPlaced>,
+    frame: u64,
+    started: u64,
+    finished: u64,
+    wait: u64,
+    can_stamp: bool,
+    max_per_drain: usize,
+) -> Vec<usize> {
+    let mut ready = Vec::new();
+    let mut i = 0;
+    while i < q.len() {
+        let done = q[i].step(frame, started, finished, wait, can_stamp);
+        if done && ready.len() < max_per_drain {
+            ready.push(q.swap_remove(i).ptr);
+        } else {
+            i += 1;
+        }
+    }
+    ready
+}
+
+/// Releases evicted [`PLACED_TEXTURES`] entries whose two-phase frame + fence
+/// wait has elapsed (called from `crate::slotfree::send` with no `pager` lock).
+#[inline]
+pub(crate) fn drain_placed_evicted_if_any() {
+    if PLACED_EVICTED_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0 {
+        drain_placed_evicted_slow();
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn drain_placed_evicted_slow() {
+    let frame = crate::frame::current();
+    let finished = crate::host::finished();
+    let can_stamp = crate::slotfree::may_stamp();
+    let started = if can_stamp { crate::host::started() } else { 0 };
+    let wait = crate::slotfree::wait_frames();
+    let ready = {
+        let mut q = PLACED_EVICTED.lock().unwrap_or_else(|e| e.into_inner());
+        let ready = drain_placed_evicted_queue(
+            &mut q,
+            frame,
+            started,
+            finished,
+            wait,
+            can_stamp,
+            PLACED_EVICT_MAX_PER_DRAIN,
+        );
+        PLACED_EVICTED_COUNT.store(q.len(), std::sync::atomic::Ordering::Release);
+        ready
+    };
+    for ptr in ready {
+        resource_release(ptr as This);
+    }
+}
+
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`]. Diagnostics builds
 /// only: the filler is whatever the title's stack held, so the set has an
@@ -4651,9 +4800,12 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
     }
     S_OK
 }
-/// A texture's Unmap after a lock that may have written it is the title's
-/// statement that its memory holds new contents (`crate::texevents`); the
-/// written range is not used (the title passes none for textures).
+/// A texture's `ID3D12Resource::Unmap` after a CPU lock that may have written
+/// it is the title's statement that its memory holds new contents
+/// (`crate::texevents`); the written range is not used (the title passes none
+/// for textures). Note: this is a CPU write-lock unlock, not a GPU
+/// virtual-memory unmap — `PLACED_TEXTURES` eviction runs in [`placed_unmapped`]
+/// (called from `texevents::unmapped` on pager releases).
 extern "system" fn unmap(this: This, _sub: u32, _written: *const c_void) {
     if resource(this).desc.dimension != BUFFER && !matches!(resource(this).backing, Backing::Handle(_)) {
         crate::texevents::object_unmapped(this);
@@ -5317,5 +5469,64 @@ mod clearable_desc_tests {
         let _ = slot.set(None);
         assert!(slot.get().is_some_and(Option::is_none));
         assert_eq!(twin_view_planes_for(true, true, Some(&depth_uav)), 1);
+    }
+}
+
+#[cfg(test)]
+mod placed_unmap_evict_tests {
+    use super::*;
+
+    #[test]
+    fn take_placed_in_range_evicts_exact_range_and_handles_overflow() {
+        let mut map = std::collections::BTreeMap::new();
+        let d = |w: u32| [3, 0, 0, 0, w, 0, w, 0x10001, 28, 1, 0, 0, 0, 0];
+        map.insert((0x1000, d(4)), 1);
+        map.insert((0x2000, d(8)), 2);
+        map.insert((0x2000, d(16)), 3);
+        map.insert((0x2fff, d(32)), 4);
+        map.insert((0x3000, d(64)), 5);
+        map.insert((u64::MAX, d(2)), 6);
+
+        assert_eq!(take_placed_in_range(&mut map, 0x2000, 0), (vec![], vec![]));
+        let (changed, removed) = take_placed_in_range(&mut map, 0x2000, 0x1000);
+        assert_eq!(changed, vec![0x2000, 0x2fff]);
+        assert_eq!(removed, vec![2, 3, 4]);
+        assert!(map.contains_key(&(0x1000, d(4))));
+        assert!(map.contains_key(&(0x3000, d(64))));
+
+        let (changed, removed) = take_placed_in_range(&mut map, u64::MAX, 1);
+        assert_eq!(changed, vec![u64::MAX]);
+        assert_eq!(removed, vec![6]);
+        assert_eq!(map.len(), 2);
+    }
+
+    #[test]
+    fn drain_placed_evicted_is_two_phase_and_bounded() {
+        let mut q = vec![
+            EvictedPlaced { ptr: 10, since: 1, stamp: 0 },
+            EvictedPlaced { ptr: 20, since: 1, stamp: 0 },
+            EvictedPlaced { ptr: 30, since: 2, stamp: 0 },
+        ];
+        assert!(drain_placed_evicted_queue(&mut q, 4, 9, 9, 4, true, 1).is_empty());
+        assert!(q.iter().all(|e| e.stamp == 0));
+        // `can_stamp = false` does not stamp.
+        assert!(drain_placed_evicted_queue(&mut q, 5, 9, 9, 4, false, 1).is_empty());
+        assert!(q.iter().all(|e| e.stamp == 0));
+        // Frame 5 stamps the two frame-1 entries with 10, never freeing in the same call.
+        assert!(drain_placed_evicted_queue(&mut q, 5, 9, 9, 4, true, 1).is_empty());
+        assert_eq!(q[0].stamp, 10);
+        assert_eq!(q[1].stamp, 10);
+        assert_eq!(q[2].stamp, 0);
+        // Frame 6, `finished = 10`, cap = 1: pops one frame-1 entry and stamps frame-2 entry with 11.
+        let ready = drain_placed_evicted_queue(&mut q, 6, 10, 10, 4, true, 1);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(q.len(), 2);
+        assert!(q.iter().any(|e| e.ptr == 30 && e.stamp == 11));
+        // Drain remaining once 11 finishes.
+        let mut rest = drain_placed_evicted_queue(&mut q, 6, 11, 11, 4, false, 8);
+        rest.extend(ready);
+        rest.sort_unstable();
+        assert_eq!(rest, vec![10, 20, 30]);
+        assert!(q.is_empty());
     }
 }
