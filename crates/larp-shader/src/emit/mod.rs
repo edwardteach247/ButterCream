@@ -1569,18 +1569,56 @@ pub(super) fn has_multi_returning_lds_counters(p: &ir::Program) -> bool {
     first_block.is_some_and(|b| block_in_loop(p, b))
 }
 
-fn pair_lds_counters(c: &Container, native: &NativeProgram, p: &ir::Program) -> bool {
-    host_uses_wave32()
-        && native.wave64
+/// Whether `native` is a compute shader whose thread group is a single 64-lane console wave.
+pub(super) fn one_console_wave(native: &NativeProgram) -> bool {
+    native.wave64
         && matches!(
             native.io,
             crate::native::StageIo::Cs(cs)
-                if cs.threads.iter().product::<u32>() == 64
-                    && cs.lds_bytes().max(by_hash::lds_bytes(&native.code).unwrap_or(0)) > 0
+                if cs.threads.iter().copied().fold(1u32, u32::saturating_mul) == 64
         )
-        && has_multi_returning_lds_counters(p)
-        && (by_hash::hash(c) == 0x369c_be90_6ea7_2764
-            || by_hash::rule(c).is_none())
+}
+
+thread_local! {
+    /// DXIL of each form lowered on this thread with multiple returning LDS counter atomics
+    /// across split 32-lane host waves (`02-larpcity` `38d35b8a`, W11D-6).
+    static SPLIT_LDS_ATOMIC_FORMS: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn pair_lds_counters(c: &Container, native: &NativeProgram, p: &ir::Program, io: &io::Io) -> bool {
+    let crate::native::StageIo::Cs(cs) = native.io else {
+        return false;
+    };
+    if !host_uses_wave32()
+        || !one_console_wave(native)
+        || cs.lds_bytes().max(by_hash::lds_bytes(&native.code).unwrap_or(0)) == 0
+        || (by_hash::hash(c) != 0x369c_be90_6ea7_2764 && by_hash::rule(c).is_some())
+    {
+        return false;
+    }
+    if lower::has_two_shared_returning_lds_atomics(p, &io.inputs, cs.threads) {
+        return true;
+    }
+    // Preserve coverage for other returning LDS atomics (CAS/xchg/append/consume) or any
+    // returning counter executed inside a loop, while exempting provably lane-private
+    // loop-free `ds_add_rtn_u32`/`ds_sub_rtn_u32` ops.
+    let mut has_other_or_loop = false;
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for inst in &blk.insts {
+            let name = inst.name();
+            if is_returning_lds_counter(name)
+                && (!matches!(name, "ds_add_rtn_u32" | "ds_sub_rtn_u32") || block_in_loop(p, b))
+            {
+                has_other_or_loop = true;
+                break;
+            }
+        }
+        if has_other_or_loop {
+            break;
+        }
+    }
+    has_other_or_loop && has_multi_returning_lds_counters(p)
 }
 
 /// Whether [`translate`] of `container` can differ between builds with and without the
@@ -2127,6 +2165,61 @@ fn emit_forms(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    let atomic_mark = SPLIT_LDS_ATOMIC_FORMS.with_borrow(Vec::len);
+    let mut early_paired: Option<Result<(HostShader, Option<u32>), ShaderError>> = None;
+    let chosen = emit_forms_inner(c, native, p, st, io, res, &mut early_paired);
+    let kept_atomics = matches!(&chosen, Ok(shader)
+        if SPLIT_LDS_ATOMIC_FORMS.with_borrow(|forms| forms[atomic_mark..].contains(&shader.dxil)));
+    SPLIT_LDS_ATOMIC_FORMS.with_borrow_mut(|forms| forms.truncate(atomic_mark));
+    let one_wave = one_console_wave(native);
+    if !(kept_atomics && one_wave) {
+        return chosen;
+    }
+    let paired = early_paired.unwrap_or_else(|| {
+        let _rules = by_hash::enter(by_hash::rules(c));
+        let _hash = by_hash::enter_hash(by_hash::hash(c));
+        let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+        lane_pairs(c, native, p)
+    });
+    paired_or_fallback(chosen, Some(paired), host_uses_wave32())
+}
+
+/// Refuses an unsafe Wave32 split-LDS fallback when lane pairing fails for a one-wave
+/// shader with multiple shared returning LDS counter atomics (`02-larpcity` `38d35b8a`).
+/// Preserves [`lower::ONLY_DATA`] so [`emit`] retries once with measured descriptors.
+fn paired_or_fallback(
+    chosen: Result<HostShader, ShaderError>,
+    paired: Option<Result<(HostShader, Option<u32>), ShaderError>>,
+    host_wave32: bool,
+) -> Result<HostShader, ShaderError> {
+    if let Some(Err(ShaderError::Unsupported { offset, what })) = &paired
+        && *what == lower::ONLY_DATA
+    {
+        return Err(ShaderError::Unsupported {
+            offset: *offset,
+            what: *what,
+        });
+    }
+    match paired {
+        None if !host_wave32 => chosen,
+        Some(Ok((shader, wave))) if wave != Some(64) => Ok(shader),
+        Some(_) if !host_wave32 => chosen,
+        _ => Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "one-wave compute shader with multiple returning LDS counter atomics across split host waves; lane pairs refused",
+        }),
+    }
+}
+
+fn emit_forms_inner(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    early_paired: &mut Option<Result<(HostShader, Option<u32>), ShaderError>>,
+) -> Result<HostShader, ShaderError> {
     let known: Option<Known<'_>> = Some((st, io, res));
     // (what an earlier program's lowering on this thread left behind)
     reset_lowering();
@@ -2204,7 +2297,7 @@ fn emit_forms(
     // BEFORE `emit_program` on Wave32 hosts so shaders whose half-wave form compiles but
     // loops forever on inactive lanes or races across returning LDS counter atomics take
     // exact 2-lanes-per-thread pairing immediately.
-    if (by_hash::rule(c) == Some(by_hash::Rule::LanePairs) || pair_lds_counters(c, native, p))
+    if (by_hash::rule(c) == Some(by_hash::Rule::LanePairs) || pair_lds_counters(c, native, p, io))
         && native.stage == HwStage::Cs
         && native.wave64
         && host_uses_wave32()
@@ -2213,6 +2306,7 @@ fn emit_forms(
         if matches!(&paired, Ok((_, wave)) if *wave != Some(64)) {
             return paired.map(|(shader, _)| shader);
         }
+        *early_paired = Some(paired);
     }
     let original = emit_program(c, native, p, st, io, res);
     let original_needs = lower::take_needs();
@@ -3276,6 +3370,9 @@ fn emit_program(
     let mut l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || {
         lower::with_idle_raw_loads(by_hash::idle_raw_loads(c), || lower::lower(&parts))
     })?;
+    if l.split_lds_atomics {
+        SPLIT_LDS_ATOMIC_FORMS.with_borrow_mut(|forms| forms.push(l.dxil.clone()));
+    }
     f16native::attempt(&l.dxil, std::mem::take(&mut l.f16_sites));
     LAST_STORE_PROVENANCE.with(|s| *s.borrow_mut() = Some(l.store_provenance));
     let wave_size = l.wave_size;

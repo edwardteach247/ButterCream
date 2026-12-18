@@ -400,6 +400,9 @@ pub(crate) struct Lowered {
     pub direct_constants: Vec<super::DirectConstant>,
     /// See [`super::HostShader::lds_meetings`].
     pub lds_meetings: [u32; 2],
+    /// The two host waves can disagree on lane order across returning LDS counter atomics
+    /// (`02-larpcity` `38d35b8a`, credit `skuza-oss/vodka` `0585b408`, W11D-6).
+    pub split_lds_atomics: bool,
     pub user_data: Vec<UserData>,
     /// Register index of the user-data CBV (`0` for `b0, space0`; `PS_USER_DATA_REG` for PS under `GlobalGfx`).
     pub user_data_reg: u8,
@@ -3089,6 +3092,286 @@ pub(super) fn own_loop_tests(st: &Structured) -> Option<Vec<bool>> {
         tests[d] = again && rejoin;
     }
     Some(tests)
+}
+
+/// Returns `true` when `p` has at least two returning LDS counter atomics
+/// (`ds_add_rtn_u32` / `ds_sub_rtn_u32`) whose byte address cannot be proven
+/// lane-private (injective across all 64 lanes of `threads` with >= 4-byte stride)
+/// (`02-larpcity` `38d35b8a`, credit `skuza-oss/vodka` `0585b408`, W11D-6).
+pub(super) fn has_two_shared_returning_lds_atomics(
+    p: &Program,
+    inputs: &[(Value, Input)],
+    threads: [u32; 3],
+) -> bool {
+    let io_inputs: HashMap<Value, Input> = inputs.iter().copied().collect();
+    let (full_lo, full_hi) = collect_full_exec(p);
+    let full_exec = FullExec { lo: &full_lo, hi: &full_hi, wave64: p.wave64 };
+    let mut defs: HashMap<Value, &Inst> = HashMap::new();
+    for block in &p.blocks {
+        for inst in &block.insts {
+            for &(_, v) in &inst.writes {
+                defs.insert(v, inst);
+            }
+        }
+    }
+    let mut shared = 0u32;
+    for block in &p.blocks {
+        for inst in &block.insts {
+            if matches!(inst.name(), "ds_add_rtn_u32" | "ds_sub_rtn_u32") {
+                let lane_private = match &inst.fields {
+                    Fields::Ds { addr: Some(Operand::Vector { reg, .. }), .. } => inst
+                        .read(Reg::V(*reg))
+                        .and_then(|v| lds_linear_byte_addr(v, &defs, &io_inputs, &full_exec, 16))
+                        .is_some_and(|coeffs| is_injective_4byte_lds_addr(coeffs, threads)),
+                    _ => false,
+                };
+                if !lane_private {
+                    shared += 1;
+                    if shared >= 2 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn lds_const_u32(op: &Operand) -> Option<u32> {
+    match op {
+        Operand::Const(c @ 128..=208) => crate::resource::inline(*c),
+        Operand::Literal(n) => Some(*n),
+        _ => None,
+    }
+}
+
+struct FullExec<'a> {
+    lo: &'a HashSet<Value>,
+    hi: &'a HashSet<Value>,
+    wave64: bool,
+}
+
+impl FullExec<'_> {
+    fn holds(&self, inst: &Inst) -> bool {
+        inst.read(Reg::S(EXEC)).is_some_and(|v| self.lo.contains(&v))
+            && (!self.wave64 || inst.read(Reg::S(EXEC + 1)).is_some_and(|v| self.hi.contains(&v)))
+    }
+}
+
+fn collect_full_exec(p: &Program) -> (HashSet<Value>, HashSet<Value>) {
+    let mut lo = HashSet::new();
+    let mut hi = HashSet::new();
+    for &(reg, val) in &p.inputs {
+        if reg == Reg::S(EXEC) {
+            lo.insert(val);
+        } else if reg == Reg::S(EXEC + 1) {
+            hi.insert(val);
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &p.blocks {
+            for inst in &block.insts {
+                let name = inst.name();
+                let Fields::Sop { dst: Some(Operand::Scalar { code, .. }), src, .. } = &inst.fields
+                else {
+                    continue;
+                };
+                if name == "s_mov_b32"
+                    && let [Operand::Scalar { code: s, .. }] = src.as_slice()
+                    && let Some(sv) = inst.read(Reg::S(*s))
+                    && let Some(dv) = inst.write(Reg::S(*code))
+                {
+                    if lo.contains(&sv) {
+                        changed |= lo.insert(dv);
+                    }
+                    if hi.contains(&sv) {
+                        changed |= hi.insert(dv);
+                    }
+                } else if name == "s_mov_b64"
+                    && let [Operand::Scalar { code: s, .. }] = src.as_slice()
+                {
+                    if let (Some(sv), Some(dv)) = (inst.read(Reg::S(*s)), inst.write(Reg::S(*code)))
+                        && lo.contains(&sv)
+                    {
+                        changed |= lo.insert(dv);
+                    }
+                    if let (Some(sv), Some(dv)) =
+                        (inst.read(Reg::S(*s + 1)), inst.write(Reg::S(*code + 1)))
+                        && hi.contains(&sv)
+                    {
+                        changed |= hi.insert(dv);
+                    }
+                } else if name.contains("_saveexec_b") {
+                    if let (Some(sv), Some(dv)) =
+                        (inst.read(Reg::S(EXEC)), inst.write(Reg::S(*code)))
+                        && lo.contains(&sv)
+                    {
+                        changed |= lo.insert(dv);
+                    }
+                    if p.wave64
+                        && let (Some(sv), Some(dv)) =
+                            (inst.read(Reg::S(EXEC + 1)), inst.write(Reg::S(*code + 1)))
+                        && hi.contains(&sv)
+                    {
+                        changed |= hi.insert(dv);
+                    }
+                }
+            }
+        }
+    }
+    (lo, hi)
+}
+
+fn lds_linear_byte_addr(
+    v: Value,
+    defs: &HashMap<Value, &Inst>,
+    io_inputs: &HashMap<Value, Input>,
+    full_exec: &FullExec<'_>,
+    depth: u8,
+) -> Option<[u32; 3]> {
+    match io_inputs.get(&v) {
+        Some(&Input::ThreadIdInGroup(0)) => return Some([1, 0, 0]),
+        Some(&Input::ThreadIdInGroup(1)) => return Some([0, 1, 0]),
+        Some(&Input::ThreadIdInGroup(2)) => return Some([0, 0, 1]),
+        _ => {}
+    }
+    if depth == 0 {
+        return None;
+    }
+    let inst = defs.get(&v)?;
+    if !full_exec.holds(inst) {
+        return None;
+    }
+    let Fields::Valu(valu) = &inst.fields else {
+        return None;
+    };
+    if valu.dpp.is_some() || valu.sdwa.is_some() {
+        return None;
+    }
+    let read_vec = |op: &Operand| match op {
+        Operand::Vector { reg, .. } => inst.read(Reg::V(*reg)),
+        _ => None,
+    };
+    let is_uniform = |op: &Operand| {
+        lds_const_u32(op).is_some() || matches!(op, Operand::Scalar { .. })
+    };
+    let scale = |c: [u32; 3], k: u32| -> Option<[u32; 3]> {
+        Some([c[0].checked_mul(k)?, c[1].checked_mul(k)?, c[2].checked_mul(k)?])
+    };
+    let combine = |a: [u32; 3], b: [u32; 3]| -> Option<[u32; 3]> {
+        Some([a[0].checked_add(b[0])?, a[1].checked_add(b[1])?, a[2].checked_add(b[2])?])
+    };
+    match inst.name() {
+        "v_mov_b32" => valu
+            .src
+            .first()
+            .and_then(read_vec)
+            .and_then(|s| lds_linear_byte_addr(s, defs, io_inputs, full_exec, depth - 1)),
+        "v_lshlrev_b32" if valu.src.len() == 2 => {
+            let shift = lds_const_u32(&valu.src[0]).filter(|&s| s < 16)?;
+            let c = read_vec(&valu.src[1])
+                .and_then(|s| lds_linear_byte_addr(s, defs, io_inputs, full_exec, depth - 1))?;
+            scale(c, 1u32 << shift)
+        }
+        "v_mul_lo_u32" | "v_mul_u32_u24" | "v_mul_i32_i24" if valu.src.len() == 2 => {
+            let check = |c_op: &Operand, v_op: &Operand| {
+                let k = lds_const_u32(c_op).filter(|&k| k < 0x10000)?;
+                let c = read_vec(v_op)
+                    .and_then(|s| lds_linear_byte_addr(s, defs, io_inputs, full_exec, depth - 1))?;
+                scale(c, k)
+            };
+            check(&valu.src[0], &valu.src[1]).or_else(|| check(&valu.src[1], &valu.src[0]))
+        }
+        "v_add_nc_u32" | "v_add_u32" if valu.src.len() >= 2 => {
+            if is_uniform(&valu.src[1]) {
+                read_vec(&valu.src[0])
+                    .and_then(|s| lds_linear_byte_addr(s, defs, io_inputs, full_exec, depth - 1))
+            } else if is_uniform(&valu.src[0]) {
+                read_vec(&valu.src[1])
+                    .and_then(|s| lds_linear_byte_addr(s, defs, io_inputs, full_exec, depth - 1))
+            } else {
+                let a = read_vec(&valu.src[0])
+                    .and_then(|s| lds_linear_byte_addr(s, defs, io_inputs, full_exec, depth - 1))?;
+                let b = read_vec(&valu.src[1])
+                    .and_then(|s| lds_linear_byte_addr(s, defs, io_inputs, full_exec, depth - 1))?;
+                combine(a, b)
+            }
+        }
+        "v_lshl_add_u32" if valu.src.len() == 3 => {
+            let shift = lds_const_u32(&valu.src[1]).filter(|&s| s < 16)?;
+            let base = if is_uniform(&valu.src[0]) {
+                [0, 0, 0]
+            } else {
+                let c = read_vec(&valu.src[0])
+                    .and_then(|s| lds_linear_byte_addr(s, defs, io_inputs, full_exec, depth - 1))?;
+                scale(c, 1u32 << shift)?
+            };
+            if is_uniform(&valu.src[2]) {
+                Some(base)
+            } else {
+                let add = read_vec(&valu.src[2])
+                    .and_then(|s| lds_linear_byte_addr(s, defs, io_inputs, full_exec, depth - 1))?;
+                combine(base, add)
+            }
+        }
+        "v_add_lshl_u32" if valu.src.len() == 3 => {
+            let shift = lds_const_u32(&valu.src[2]).filter(|&s| s < 16)?;
+            let a = if is_uniform(&valu.src[0]) {
+                [0, 0, 0]
+            } else {
+                read_vec(&valu.src[0])
+                    .and_then(|s| lds_linear_byte_addr(s, defs, io_inputs, full_exec, depth - 1))?
+            };
+            let b = if is_uniform(&valu.src[1]) {
+                [0, 0, 0]
+            } else {
+                read_vec(&valu.src[1])
+                    .and_then(|s| lds_linear_byte_addr(s, defs, io_inputs, full_exec, depth - 1))?
+            };
+            let sum = combine(a, b)?;
+            scale(sum, 1u32 << shift)
+        }
+        _ => None,
+    }
+}
+
+fn is_injective_4byte_lds_addr(coeffs: [u32; 3], threads: [u32; 3]) -> bool {
+    let Some(total) = threads[0]
+        .checked_mul(threads[1])
+        .and_then(|xy| xy.checked_mul(threads[2]))
+    else {
+        return false;
+    };
+    if total != 64 {
+        return false;
+    }
+    let mut seen = [0u32; 64];
+    let mut count = 0usize;
+    for z in 0..threads[2] {
+        for y in 0..threads[1] {
+            for x in 0..threads[0] {
+                let Some(off) = coeffs[0]
+                    .checked_mul(x)
+                    .and_then(|ax| coeffs[1].checked_mul(y).and_then(|ay| ax.checked_add(ay)))
+                    .and_then(|axy| coeffs[2].checked_mul(z).and_then(|az| axy.checked_add(az)))
+                else {
+                    return false;
+                };
+                if off >= 0x10000 || off % 4 != 0 {
+                    return false;
+                }
+                let word = off / 4;
+                if seen[..count].contains(&word) {
+                    return false;
+                }
+                seen[count] = word;
+                count += 1;
+            }
+        }
+    }
+    count == 64
 }
 
 /// Per IR block: the test of a loop each lane leaves on its own ([`own_loop_tests`]), or a
@@ -8446,7 +8729,9 @@ impl<'a> Lower<'a> {
                     || reads_mask_as_data(x.st, i)
             }) || lane_constant_masks(x.st)
                 // (a branch the wave takes together asks the wave)
-                || !x.st.wide.is_empty();
+                || !x.st.wide.is_empty()
+                // Pairing maps both logical thread IDs through the host lane.
+                || LANE_PAIRS.get();
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
@@ -10123,6 +10408,15 @@ impl<'a> Lower<'a> {
             return Err(unsupported(0, "a join made after the joins were filled"));
         }
         let mesh_shape = self.mesh_shape_now();
+        let split_lds_atomics = self.wave_split
+            && self.split_lds
+            && !LANE_PAIRS.get()
+            && super::one_console_wave(self.x.native)
+            && has_two_shared_returning_lds_atomics(
+                self.x.p,
+                &self.x.io.inputs,
+                self.s.threads.unwrap_or([64, 1, 1]),
+            );
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
@@ -10161,6 +10455,7 @@ impl<'a> Lower<'a> {
             half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
             half_accesses: self.half_accesses,
             lds_meetings: self.lds_counts,
+            split_lds_atomics,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
             direct_constants,
@@ -22630,30 +22925,77 @@ impl<'a> Lower<'a> {
                         // order: (u0,v1) (u1,v1) (u1,v0) (u0,v0).
                         // With an offset too (`image_gather4_l_o`): the
                         // offset is in texels of that level.
-                        // The title's meshlet culling takes a 4x4 block of
-                        // the pyramid as one gather and three offset ones
-                        // ((2,0), (0,2), (2,2)); the three read level 0,
-                        // two texels beside the first one's place, so a
-                        // meshlet three or four texels wide was tested
-                        // against a quarter of what it covers.
-                        // shortcut: the level is rounded to a whole one and
-                        // coordinates past the edge are clamped, whatever
-                        // the sampler says.
+                        // Respect static BORDER address modes so out-of-bounds
+                        // Hi-Z queries return the sampler's border color rather
+                        // than clamping edge occluders off-screen (`02-larpcity` `b824b0d2`).
+                        let ch = dmask.trailing_zeros();
+                        let sampler = match ss {
+                            Source::Constant(w) if w.len() >= 4 => {
+                                Some(super::StaticSampler::from_words([w[0], w[1], w[2], w[3]]))
+                            }
+                            _ => None,
+                        };
                         let lod = addr_packed(self, coord_base, coords)?;
-                        let lod = to_float(self, lod);
+                        let mut lod = to_float(self, lod);
                         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
                         let zero = self.s.m.f32(0);
+                        if let Some(s) = sampler {
+                            if s.mip_lod_bias != 0.0 {
+                                let bias = self.s.m.f32(s.mip_lod_bias.to_bits());
+                                lod = self.s.m.bin(c, Bin::Add, lod, bias);
+                            }
+                            let hi_lod = self.s.m.f32(s.max_lod.to_bits());
+                            let lo_lod = self.s.m.f32(s.min_lod.to_bits());
+                            lod = self.binary(36, lod, hi_lod); // min
+                            lod = self.binary(35, lod, lo_lod); // max
+                        }
                         let lod = self.binary(35, lod, zero); // maximum
+                        let max_safe_lod = self.s.m.f32(31.0f32.to_bits());
+                        let lod = self.binary(36, lod, max_safe_lod); // bound before FpToUi
                         let lod = self.unary(26, lod); // round to nearest
                         let size_h = self.size_view_handle(site, src, load_props)?;
-                        let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
+                        let mip_raw = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
                         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                        let zero_i = self.s.m.i32(0);
+                        let one_i = self.s.m.i32(1);
+                        let base_dims = self.s.op(
+                            c,
+                            "getDimensions",
+                            Attr::ReadOnly,
+                            dims,
+                            72,
+                            &[size_h, zero_i],
+                        );
+                        let levels = self.s.m.extract(c, base_dims, 3);
+                        let levels_safe = self.s.op(
+                            c,
+                            "binary.i32",
+                            Attr::ReadNone,
+                            i32t,
+                            39,
+                            &[levels, one_i],
+                        ); // UMax
+                        let last_mip = self.s.m.bin(c, Bin::Sub, levels_safe, one_i);
+                        let mip = self.s.op(
+                            c,
+                            "binary.i32",
+                            Attr::ReadNone,
+                            i32t,
+                            40,
+                            &[mip_raw, last_mip],
+                        ); // UMin
                         let d = self
                             .s
                             .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[size_h, mip]);
                         let half = self.s.m.f32(0.5f32.to_bits());
                         let one = self.s.m.f32(1.0f32.to_bits());
+                        let is_border = [
+                            sampler.is_some_and(|s| s.address[0] == 4),
+                            sampler.is_some_and(|s| s.address[1] == 4),
+                        ];
                         let (mut lo, mut hi) = ([iu; 2], [iu; 2]);
+                        let (mut in_lo, mut in_hi): ([Option<V>; 2], [Option<V>; 2]) =
+                            ([None, None], [None, None]);
                         for k in 0..2 {
                             let n = self.s.m.extract(c, d, k as u32);
                             let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
@@ -22665,16 +23007,32 @@ impl<'a> Lower<'a> {
                             let by = self.s.m.cast(c, Cast::SiToFp, os[k], f32t);
                             let first = self.s.m.bin(c, Bin::Add, first, by);
                             let next = self.s.m.bin(c, Bin::Add, first, one);
+                            if is_border[k] {
+                                let ge0_lo = self.s.m.cmp(c, pred::OGE, first, zero);
+                                let ltn_lo = self.s.m.cmp(c, pred::OLT, first, n);
+                                in_lo[k] = Some(self.s.m.bin(c, Bin::And, ge0_lo, ltn_lo));
+                                let ge0_hi = self.s.m.cmp(c, pred::OGE, next, zero);
+                                let ltn_hi = self.s.m.cmp(c, pred::OLT, next, n);
+                                in_hi[k] = Some(self.s.m.bin(c, Bin::And, ge0_hi, ltn_hi));
+                            }
                             for (slot, x) in [(&mut lo[k], first), (&mut hi[k], next)] {
                                 let x = self.binary(35, x, zero); // maximum
                                 let x = self.binary(36, x, last); // minimum
                                 *slot = self.s.m.cast(c, Cast::FpToSi, x, i32t);
                             }
                         }
-                        let ch = dmask.trailing_zeros();
+                        let border_val = sampler.map(|s| {
+                            let is_one = s.border == 2 || (s.border == 1 && ch == 3);
+                            self.s.m.f32(if is_one { 1.0f32 } else { 0.0f32 }.to_bits())
+                        });
                         let mut g = [fu; 4];
-                        let texels = [(lo[0], hi[1]), (hi[0], hi[1]), (hi[0], lo[1]), (lo[0], lo[1])];
-                        for (slot, (x, y)) in g.iter_mut().zip(texels) {
+                        let texels = [
+                            (lo[0], hi[1], in_lo[0], in_hi[1]),
+                            (hi[0], hi[1], in_hi[0], in_hi[1]),
+                            (hi[0], lo[1], in_hi[0], in_lo[1]),
+                            (lo[0], lo[1], in_lo[0], in_lo[1]),
+                        ];
+                        for (slot, (x, y, ix, iy)) in g.iter_mut().zip(texels) {
                             let r = self.s.op(
                                 c,
                                 "textureLoad.f32",
@@ -22683,7 +23041,17 @@ impl<'a> Lower<'a> {
                                 66,
                                 &[h, mip, x, y, iu, iu, iu, iu],
                             );
-                            *slot = self.s.m.extract(c, r, ch);
+                            let loaded = self.s.m.extract(c, r, ch);
+                            *slot = match (ix, iy) {
+                                (Some(a), Some(b)) => {
+                                    let in_both = self.s.m.bin(c, Bin::And, a, b);
+                                    self.s.m.select(c, in_both, loaded, border_val.unwrap_or(zero))
+                                }
+                                (Some(a), None) | (None, Some(a)) => {
+                                    self.s.m.select(c, a, loaded, border_val.unwrap_or(zero))
+                                }
+                                (None, None) => loaded,
+                            };
                         }
                         gathered = Some(g);
                         None
