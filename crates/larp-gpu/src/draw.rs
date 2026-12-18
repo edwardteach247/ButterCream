@@ -2266,6 +2266,29 @@ struct StageListsPackReq<'a> {
     compute: bool,
 }
 
+struct StageListsStandReq<'a> {
+    list: &'a HostList,
+    bl: BoundLists<'a>,
+    table_plan: &'a crate::pipeline::host::TablePlan,
+    at: At,
+    slot: u8,
+    table: u64,
+    first: u32,
+    described: Described,
+    writes: u64,
+    now: Counts,
+    pack_t252: bool,
+    now_shift_epoch: u64,
+    reads: Reads<'a>,
+    shared_reads: &'a [crate::pipeline::host::SharedTableRead],
+    reach: u32,
+    compute: bool,
+    stores: bool,
+    needs_slot_views: bool,
+    strip_packed: bool,
+    has_probe_target: bool,
+}
+
 #[inline(always)]
 fn get_shifts<'a>(
     cached: &mut Option<&'a [std::sync::atomic::AtomicU8]>,
@@ -3830,27 +3853,6 @@ impl SeenSlot {
     };
 }
 
-const SEEN_FAST_LEN: usize = 64;
-
-#[derive(Clone, Copy, Default)]
-#[repr(C, align(16))]
-struct SeenFastEntry {
-    n: usize,
-    slot: SeenSlot,
-}
-
-impl SeenFastEntry {
-    const ZERO: Self = Self {
-        n: 0,
-        slot: SeenSlot::ZERO,
-    };
-}
-
-const _: () = {
-    assert!(std::mem::size_of::<SeenFastEntry>() == 16);
-    assert!(std::mem::align_of::<SeenFastEntry>() == 16);
-};
-
 struct Seen {
     /// The state's serial in the order of lists the epochs stand under.
     live: u64,
@@ -3865,18 +3867,10 @@ struct Seen {
     buf_epoch: u16,
     tex_epoch: u16,
     obj_epoch: u16,
-    /// Per-page `live_epoch` filter (`1 KiB` for 512 pages) so first-sight checks
-    /// on pages untouched in the current `live_epoch` return `ZERO` without
-    /// dereferencing cold 4 KiB pages or consuming L1 DTLB entries.
-    page_epoch: Vec<u16>,
     /// 2-level 4 KiB paged slot table (`n >> 9`, `n & 511`) so sparse high slot
     /// indices never allocate megabytes of empty holes.
     pages: Vec<Option<Box<[SeenSlot; SEEN_PAGE_LEN]>>>,
     alloc_pages: usize,
-    /// Coherent 64-entry (1 KiB) L1-resident direct-mapped front cache of hot
-    /// `SeenSlot`s, avoiding scattered 4 KiB page chases on repeat sights with
-    /// zero clearing work on `clear()` (every slot carries `live_gen` + epochs).
-    fast: [SeenFastEntry; SEEN_FAST_LEN],
     /// How often the buffer views' bits (`read`, `write`), the texture
     /// views' (`texture`) and the buffer objects' (`object_read`) were
     /// emptied, each with `named` too: while one stands, every bit of its
@@ -3899,10 +3893,8 @@ impl Default for Seen {
             buf_epoch: 1,
             tex_epoch: 1,
             obj_epoch: 1,
-            page_epoch: Vec::new(),
             pages: Vec::new(),
             alloc_pages: 0,
-            fast: [SeenFastEntry::ZERO; SEEN_FAST_LEN],
             buffers_emptied: 0,
             textures_emptied: 0,
             objects_emptied: 0,
@@ -3944,28 +3936,8 @@ impl Steady {
 
 impl Seen {
     #[inline(always)]
-    fn fast_idx(n: usize) -> usize {
-        (n ^ (n >> 6)) & (SEEN_FAST_LEN - 1)
-    }
-
-    #[inline(always)]
-    fn prefetch_slot(&self, n: usize) {
-        let p = n >> SEEN_PAGE_SHIFT;
-        if let Some(Some(page)) = self.pages.get(p) {
-            prefetch_t0(std::ptr::from_ref(&page[n & SEEN_PAGE_MASK]));
-        }
-    }
-
-    #[inline(always)]
     fn slot(&self, n: usize) -> SeenSlot {
-        let f = self.fast[Self::fast_idx(n)];
-        if f.n == n && (f.slot.live_gen & LIVE_EPOCH_MASK) == self.live_epoch {
-            return f.slot;
-        }
         let p = n >> SEEN_PAGE_SHIFT;
-        if self.page_epoch.get(p).copied().unwrap_or(0) != self.live_epoch {
-            return SeenSlot::ZERO;
-        }
         if let Some(Some(page)) = self.pages.get(p) {
             page[n & SEEN_PAGE_MASK]
         } else {
@@ -3988,7 +3960,6 @@ impl Seen {
     fn ensure_page_cold(&mut self, p: usize) {
         if p >= self.pages.len() {
             self.pages.resize_with(p + 1, || None);
-            self.page_epoch.resize(p + 1, 0);
         }
         if self.pages[p].is_none() {
             self.alloc_pages += 1;
@@ -4008,8 +3979,6 @@ impl Seen {
         for page in self.pages.iter_mut().flatten() {
             page.fill(SeenSlot::ZERO);
         }
-        self.page_epoch.fill(0);
-        self.fast.fill(SeenFastEntry::ZERO);
     }
 
     #[cold]
@@ -4021,11 +3990,6 @@ impl Seen {
                 s.buf_gen = 0;
                 s.aux_gen = 0;
             }
-        }
-        for f in &mut self.fast {
-            f.slot.list_gen = 0;
-            f.slot.buf_gen = 0;
-            f.slot.aux_gen = 0;
         }
     }
 
@@ -4123,28 +4087,23 @@ impl Seen {
     #[cfg_attr(feature = "diagnostics", allow(dead_code))]
     #[inline(always)]
     fn mark_named(&mut self, n: usize, texture: bool) {
-        let live_epoch = self.live_epoch;
-        let live_gen = live_epoch | if texture { LIVE_TEX_BIT } else { 0 };
-        let val = SeenSlot {
+        let live_gen = self.live_epoch | if texture { LIVE_TEX_BIT } else { 0 };
+        let slot = self.slot_mut(n);
+        // Zero all readiness epochs whenever `n` is named in a fresh `live` serial
+        // so stale `aux_gen`/`list_gen`/`buf_gen` values from a prior `live` can never alias.
+        *slot = SeenSlot {
             live_gen,
             list_gen: 0,
             buf_gen: 0,
             aux_gen: 0,
         };
-        // Zero all readiness epochs whenever `n` is named in a fresh `live` serial
-        // so stale `aux_gen`/`list_gen`/`buf_gen` values from a prior `live` can never alias.
-        *self.slot_mut(n) = val;
-        // SAFETY: `slot_mut(n)` ensured `page_epoch.len() == pages.len() > (n >> SEEN_PAGE_SHIFT)`.
-        unsafe { *self.page_epoch.get_unchecked_mut(n >> SEEN_PAGE_SHIFT) = live_epoch };
-        self.fast[Self::fast_idx(n)] = SeenFastEntry { n, slot: val };
     }
 
     /// Fuses [`Self::mark_named`] and [`Self::made_ready_fast`] into a single
     /// two-level `slot_mut(n)` page lookup for first-sight staged entries.
     #[inline(always)]
     fn mark_named_and_ready(&mut self, n: usize, texture: bool, steady: Option<Steady>) {
-        let live_epoch = self.live_epoch;
-        let live_gen = live_epoch | if texture { LIVE_TEX_BIT } else { 0 };
+        let live_gen = self.live_epoch | if texture { LIVE_TEX_BIT } else { 0 };
         let list_epoch = self.list_epoch;
         let buf_epoch = self.buf_epoch;
         let tex_epoch = self.tex_epoch;
@@ -4160,11 +4119,8 @@ impl Seen {
             Some(Steady::Texture) => (0, 0, tex_epoch),
             Some(Steady::ListTexture) => (list_epoch | LIST_TEX_PERM, 0, 0),
         };
-        let val = SeenSlot { live_gen, list_gen, buf_gen, aux_gen };
-        *self.slot_mut(n) = val;
-        // SAFETY: `slot_mut(n)` ensured `page_epoch.len() == pages.len() > (n >> SEEN_PAGE_SHIFT)`.
-        unsafe { *self.page_epoch.get_unchecked_mut(n >> SEEN_PAGE_SHIFT) = live_epoch };
-        self.fast[Self::fast_idx(n)] = SeenFastEntry { n, slot: val };
+        let slot = self.slot_mut(n);
+        *slot = SeenSlot { live_gen, list_gen, buf_gen, aux_gen };
     }
 
     fn clear(&mut self) {
@@ -4174,9 +4130,7 @@ impl Seen {
         (self.live, self.list, self.refresh, self.textures) = (0, 0, 0, 0);
         if self.alloc_pages > SEEN_KEEP_PAGES {
             self.pages = Vec::new();
-            self.page_epoch = Vec::new();
             self.alloc_pages = 0;
-            self.fast.fill(SeenFastEntry::ZERO);
             self.live_epoch = 1;
             self.list_epoch = 1;
             self.buf_epoch = 1;
@@ -4240,40 +4194,34 @@ impl Seen {
         let buf_epoch = self.buf_epoch;
         let tex_epoch = self.tex_epoch;
         let obj_epoch = self.obj_epoch;
-        let updated = {
-            let s = self.slot_mut(n);
-            match steady {
-                Steady::Held { writes } => {
-                    let flags = LIST_OWNED_READ | if writes { LIST_OWNED_WRITE } else { 0 };
-                    let prev = if (s.list_gen & LIST_EPOCH_MASK) == list_epoch { s.list_gen } else { list_epoch };
-                    s.list_gen = prev | flags;
-                }
-                Steady::Object => {
-                    s.aux_gen = obj_epoch;
-                }
-                Steady::Read => {
-                    let prev = if (s.buf_gen & BUF_EPOCH_MASK) == buf_epoch { s.buf_gen } else { buf_epoch };
-                    s.buf_gen = prev | BUF_READ;
-                }
-                Steady::Any => {
-                    // (A view of nothing is a texture view to `quick` too.)
-                    s.buf_gen = buf_epoch | BUF_READ | BUF_WRITE;
-                    if (s.live_gen & LIVE_TEX_BIT) != 0 {
-                        s.aux_gen = tex_epoch;
-                    }
-                }
-                Steady::Texture => {
+        let s = self.slot_mut(n);
+        match steady {
+            Steady::Held { writes } => {
+                let flags = LIST_OWNED_READ | if writes { LIST_OWNED_WRITE } else { 0 };
+                let prev = if (s.list_gen & LIST_EPOCH_MASK) == list_epoch { s.list_gen } else { list_epoch };
+                s.list_gen = prev | flags;
+            }
+            Steady::Object => {
+                s.aux_gen = obj_epoch;
+            }
+            Steady::Read => {
+                let prev = if (s.buf_gen & BUF_EPOCH_MASK) == buf_epoch { s.buf_gen } else { buf_epoch };
+                s.buf_gen = prev | BUF_READ;
+            }
+            Steady::Any => {
+                // (A view of nothing is a texture view to `quick` too.)
+                s.buf_gen = buf_epoch | BUF_READ | BUF_WRITE;
+                if (s.live_gen & LIVE_TEX_BIT) != 0 {
                     s.aux_gen = tex_epoch;
                 }
-                Steady::ListTexture => {
-                    let prev = if (s.list_gen & LIST_EPOCH_MASK) == list_epoch { s.list_gen } else { list_epoch };
-                    s.list_gen = prev | LIST_TEX_PERM;
-                }
             }
-            *s
-        };
-        if (updated.live_gen & LIVE_EPOCH_MASK) == self.live_epoch {
-            self.fast[Self::fast_idx(n)] = SeenFastEntry { n, slot: updated };
+            Steady::Texture => {
+                s.aux_gen = tex_epoch;
+            }
+            Steady::ListTexture => {
+                let prev = if (s.list_gen & LIST_EPOCH_MASK) == list_epoch { s.list_gen } else { list_epoch };
+                s.list_gen = prev | LIST_TEX_PERM;
+            }
         }
     }
 
@@ -4295,9 +4243,6 @@ impl Seen {
                 for s in page.iter_mut() {
                     s.buf_gen = 0;
                 }
-            }
-            for f in &mut self.fast {
-                f.slot.buf_gen = 0;
             }
             self.buf_epoch = 1;
         } else {
@@ -4325,11 +4270,6 @@ impl Seen {
                     if (s.live_gen & LIVE_TEX_BIT) != 0 {
                         s.aux_gen = 0;
                     }
-                }
-            }
-            for f in &mut self.fast {
-                if (f.slot.live_gen & LIVE_TEX_BIT) != 0 {
-                    f.slot.aux_gen = 0;
                 }
             }
             self.tex_epoch = 1;
@@ -4362,11 +4302,6 @@ impl Seen {
                     }
                 }
             }
-            for f in &mut self.fast {
-                if (f.slot.live_gen & LIVE_TEX_BIT) == 0 {
-                    f.slot.aux_gen = 0;
-                }
-            }
             self.obj_epoch = 1;
         } else {
             self.obj_epoch = next;
@@ -4376,7 +4311,6 @@ impl Seen {
 
     fn retained_bytes(&self) -> usize {
         retained_vec_bytes(&self.pages)
-            + retained_vec_bytes(&self.page_epoch)
             + self.alloc_pages * (SEEN_PAGE_LEN * std::mem::size_of::<SeenSlot>())
     }
 }
@@ -9949,7 +9883,8 @@ impl State {
         if slots.len() <= s {
             Self::grow_table_slots(slots, s + 1);
         }
-        let at = &mut slots[s];
+        // SAFETY: `grow_table_slots` resized `slots` to at least `s + 1`.
+        let at = unsafe { slots.get_unchecked_mut(s) };
         at.sync_gen(slot_gen);
         let mut mutated = false;
         if let Some(layout) = layout {
@@ -9961,14 +9896,15 @@ impl State {
             } else {
                 self.table_slots_dirty_hi = true;
             }
-            let live_built = at.built.made || at.built.prior;
-            if live_built {
+            if at.built.made || at.built.prior {
                 if layout != 0 && at.built.layout != 0 && at.built.layout != layout {
                     Self::swap_table_alt_layout(at, &mut self.built_pool, &mut self.built_pool_bytes, layout);
+                    // Preserve `prior` across consecutive fills of the same slot before a draw
+                    // so double-fills still hit incremental carry builds instead of cold rebuilds.
+                    at.built.prior = at.built.made || at.built.prior;
+                } else {
+                    at.built.prior = true;
                 }
-                // Preserve `prior` across consecutive fills of the same slot before a draw
-                // so double-fills still hit incremental carry builds instead of cold rebuilds.
-                at.built.prior = at.built.made || at.built.prior;
                 at.built.made = false;
             }
             (at.table, at.described) = (handle, Described::Transient(layout));
@@ -10026,12 +9962,15 @@ impl State {
         let mut dirty_mask = 0u64;
         let mut slot_dirty_lo = 0u64;
         let mut filled = 0u64;
-        for (idx, entry) in entries.iter().enumerate() {
-            if let Some(next2) = entries.get(idx + 2)
-                && let Some(ns2) = self.table_slots[c].get(next2.slot as usize)
-            {
-                prefetch_t0(ns2 as *const SlotTable);
+        if entries.len() > 1 {
+            let slots_ref = &self.table_slots[c];
+            for next in &entries[1..] {
+                if let Some(ns) = slots_ref.get(next.slot as usize) {
+                    prefetch_t0(ns as *const SlotTable);
+                }
             }
+        }
+        for (idx, entry) in entries.iter().enumerate() {
             if let Some(next) = entries.get(idx + 1)
                 && next.layout != 0
                 && let Some(ns) = self.table_slots[c].get(next.slot as usize)
@@ -15197,6 +15136,83 @@ impl State {
         span.rebased(lv.base, lv.width, at)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn resolve_list_view_cold(
+        &mut self,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        target: usize,
+    ) -> Option<ListView> {
+        if target != 0 && target == crate::descriptor::indirection::slot_table_ring_chunk() {
+            host.slot_table_ring_view().map(|(_, slot, base, width)| {
+                let v = ListView { slot, base, width };
+                self.last_list_view = (heap_key, target, v);
+                v
+            })
+        } else if let Some(&(_, _, view)) = self.list_views.iter().find(|&&(h, c, _)| h == heap_key && c == target) {
+            if target != 0 {
+                self.last_list_view = (heap_key, target, view);
+            }
+            Some(view)
+        } else {
+            None
+        }
+    }
+
+    #[inline(never)]
+    fn stage_lists_stand_miss(
+        &mut self,
+        req: &StageListsStandReq<'_>,
+        stage_ctx_cache: &mut Option<crate::descriptor::stage::StageLookupCtx>,
+        dir_pin: &mut Option<crate::shadow::DirPin>,
+    ) -> Option<(bool, Option<Placed>)> {
+        ensure_dir_pin(dir_pin);
+        let BoundLists { heap, host, heap_key, staged_here } = req.bl;
+        let lent = self.lent.take().unwrap_or_else(Self::new_built_cold);
+        let mut built = std::mem::replace(self.built_mut(req.compute, req.at), lent);
+        let (stand_reads, stand_stores) = if let Some(shared) = req.shared_reads.iter().find(|r| r.slot == req.slot) {
+            (Reads { bits: &shared.named_bits, picks: req.reads.picks }, req.stores || shared.any_stores)
+        } else {
+            (req.reads, req.stores)
+        };
+        let stood = self.stand(
+            req.list,
+            host,
+            heap,
+            heap_key,
+            staged_here,
+            (req.table, req.first, req.described, req.writes),
+            req.now,
+            (req.pack_t252, req.now_shift_epoch),
+            stand_reads,
+            stand_stores,
+            &mut built,
+            stage_ctx_cache,
+        );
+        let stood_placed = if stood.is_some()
+            && !req.has_probe_target
+            && !(req.strip_packed && built.has_packed_shift)
+            && (!req.needs_slot_views
+                || bytes_disjoint_from_slot_views(&built, req.table_plan, req.reads)
+                || built.bytes.is_empty())
+            && req.table_plan.half_dwords.is_empty()
+            && req.reach as usize <= built.word_len
+        {
+            Some(Placed {
+                slot: req.slot,
+                source: Source::table(req.at),
+                len: built.word_len as u32,
+                chunk: built.chunk,
+                offset: built.offset,
+            })
+        } else {
+            None
+        };
+        self.lent = Some(std::mem::replace(self.built_existing_mut(req.compute, req.at), built));
+        Some((stood?, stood_placed))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn stage_lists(
         &mut self,
@@ -15262,7 +15278,7 @@ impl State {
         let mut starts_len = 0usize;
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
-        let BoundLists { heap, host, heap_key, staged_here } = bl;
+        let BoundLists { heap, host, heap_key, staged_here: _ } = bl;
         let c = usize::from(compute);
         let slot_gen = self.slot_table_gen;
         if let Some(tp0) = plan.tables.first() {
@@ -15471,36 +15487,29 @@ impl State {
                     continue;
                 }
             } else {
-                ensure_dir_pin(dir_pin);
-                let lent = self.lent.take().unwrap_or_else(Self::new_built_cold);
-                let mut built = std::mem::replace(self.built_mut(compute, at), lent);
-                let (stand_reads, stand_stores) = if let Some(shared) = shared_reads.iter().find(|r| r.slot == slot) {
-                    (Reads { bits: &shared.named_bits, picks: reads.picks }, stores || shared.any_stores)
-                } else {
-                    (reads, stores)
+                let stand_req = StageListsStandReq {
+                    list,
+                    bl,
+                    table_plan,
+                    at,
+                    slot,
+                    table,
+                    first,
+                    described,
+                    writes,
+                    now,
+                    pack_t252,
+                    now_shift_epoch,
+                    reads,
+                    shared_reads,
+                    reach,
+                    compute,
+                    stores,
+                    needs_slot_views,
+                    strip_packed,
+                    has_probe_target: probe_target.is_some(),
                 };
-                let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described, writes), now, (pack_t252, now_shift_epoch), stand_reads, stand_stores, &mut built, stage_ctx_cache);
-                let stood_placed = if stood.is_some()
-                    && probe_target.is_none()
-                    && !(strip_packed && built.has_packed_shift)
-                    && (!needs_slot_views
-                        || bytes_disjoint_from_slot_views(&built, table_plan, reads)
-                        || built.bytes.is_empty())
-                    && table_plan.half_dwords.is_empty()
-                    && reach as usize <= built.word_len
-                {
-                    Some(Placed {
-                        slot,
-                        source: Source::table(at),
-                        len: built.word_len as u32,
-                        chunk: built.chunk,
-                        offset: built.offset,
-                    })
-                } else {
-                    None
-                };
-                self.lent = Some(std::mem::replace(self.built_existing_mut(compute, at), built));
-                let touched = stood?;
+                let (touched, stood_placed) = self.stage_lists_stand_miss(&stand_req, stage_ctx_cache, dir_pin)?;
                 if touched {
                     *stage_counts = None;
                     if pack_t252 {
@@ -15616,19 +15625,8 @@ impl State {
         }
         let view = if target != 0 && self.last_list_view.0 == heap_key && self.last_list_view.1 == target {
             Some(self.last_list_view.2)
-        } else if target != 0 && target == crate::descriptor::indirection::slot_table_ring_chunk() {
-            host.slot_table_ring_view().map(|(_, slot, base, width)| {
-                let v = ListView { slot, base, width };
-                self.last_list_view = (heap_key, target, v);
-                v
-            })
-        } else if let Some(&(_, _, view)) = self.list_views.iter().find(|&&(h, c, _)| h == heap_key && c == target) {
-            if target != 0 {
-                self.last_list_view = (heap_key, target, view);
-            }
-            Some(view)
         } else {
-            None
+            self.resolve_list_view_cold(host, heap_key, target)
         };
         let view = match view {
             Some(view) if all_same_chunk || starts_slice.iter().all(|p| p.chunk == target) => view,
@@ -16056,6 +16054,8 @@ impl State {
         let words_ptr = built.words.as_mut_ptr();
         let at_ptr = built.at.as_mut_ptr();
         let owing_ptr = built.owing.as_mut_ptr();
+        // Hoist loop-invariant `StageLookupCtx` capture/check out of the per-entry loop.
+        let stage_ctx = (n_entries > 0).then(|| stage_ctx_ref(req.stage_ctx_cache, req.now.moved));
         for i in 0..n_entries {
             if i + 4 < n_entries {
                 // SAFETY: `i + 4 < n_entries == built.entries.len()`.
@@ -16103,7 +16103,8 @@ impl State {
             let bytes_word = if may_be_bytes
                 && let crate::descriptor::ParsedRecord::Staged(r) = &parsed
             {
-                let placed_active = cached_placed_active(req.stage_ctx_cache);
+                // SAFETY: `i < n_entries` guarantees `n_entries > 0` so `stage_ctx` is `Some`.
+                let placed_active = unsafe { stage_ctx.unwrap_unchecked() }.placed_active;
                 bytes_word_from_range_ctx(
                     ctx.list,
                     req.list_id,
@@ -16234,7 +16235,8 @@ impl State {
                         if let Some(pair) = dup_hit {
                             pair
                         } else {
-                            let stage_ctx = stage_ctx_ref(req.stage_ctx_cache, req.now.moved);
+                            // SAFETY: `i < n_entries` guarantees `n_entries > 0` so `stage_ctx` is `Some`.
+                            let stage_ctx = unsafe { stage_ctx.unwrap_unchecked() };
                             #[cfg(not(feature = "diagnostics"))]
                             if ctx.staged_here && is_transient && all_in_heap && i + 1 < n_entries {
                                 // SAFETY: `i + 1 < n_entries == built.entries.len()`.
@@ -16804,7 +16806,7 @@ impl State {
         Some(())
     }
 
-    #[inline(never)]
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn stand(
         &mut self,
@@ -18131,9 +18133,6 @@ impl State {
                 if !read || matches!(kept_hint, stage::QuickHint::Kept(_)) {
                     stage::prefetch_quick_hint(&kept_hint);
                 }
-                if known_seen.2 != 0 {
-                    self.seen.prefetch_slot(known_seen.1);
-                }
                 return self.list_entry_finish_take(
                     ctx,
                     &r,
@@ -18202,65 +18201,70 @@ impl State {
                     (false, Found::Carried) => Sight::Carried,
                     (false, Found::Fallback) => Sight::Fallback,
                 });
-                let (n, was_named, existing_ready) = if known_seen.2 != 0 && index == known_seen.0 {
+                let (n, was_named) = if known_seen.2 != 0 && index == known_seen.0 {
                     let named = known_seen.2 == 2;
                     count_view(if named { Sight::Repeat } else { Sight::First });
-                    (Some(known_seen.1), named, None)
+                    (Some(known_seen.1), named)
+                } else if let Some(n) = stage_ctx.numbered(index) {
+                    let (named, ready) = self.seen.named_and_ready(n, kind);
+                    count_view(if named { Sight::Repeat } else { Sight::First });
+                    if named && let Some(lasts) = ready {
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            drawstat::add(drawstat::LIST_STAGED, 1);
+                            drawstat::add(drawstat::CONSTANTS_OTHER_RECORD, u64::from(kind == ResourceType::Cbv));
+                        }
+                        return Some(Entry {
+                            word: index,
+                            owed: false,
+                            lasts,
+                            own: Own::None,
+                            domain: taken.domain,
+                            list_dynamic: false,
+                        });
+                    }
+                    (Some(n), named)
                 } else {
-                    match stage_ctx.numbered(index) {
-                        Some(n) => {
-                            let (named, ready) = self.seen.named_and_ready(n, kind);
-                            count_view(if named { Sight::Repeat } else { Sight::First });
-                            (Some(n), named, if named { ready } else { None })
-                        }
-                        None => {
-                            count_view(Sight::First);
-                            (None, false, None)
-                        }
-                    }
+                    count_view(Sight::First);
+                    (None, false)
                 };
-                let ready = match existing_ready {
-                    Some(lasts) => Some(lasts),
-                    None => {
-                        let res = if read {
-                            readable_staged(
-                                list,
-                                kind,
-                                &taken,
-                                stores,
-                                &mut self.cast_use_dirty,
-                                &mut self.cast_use,
-                                &mut self.fed_held_list,
-                                #[cfg(not(feature = "diagnostics"))]
-                                &mut self.readable_cache,
-                            )
-                        } else {
-                            None
-                        };
-                        if read && kind == ResourceType::Uav && taken.has_texture() {
-                            self.seen.textures_now(list);
-                        }
-                        let steady_to_store = if why == 0 { res } else { None };
-                        if let Some(n) = n {
-                            let texture = taken.is_texture();
-                            if !was_named {
-                                self.seen.mark_named_and_ready(n, texture, steady_to_store);
-                            } else if let Some(steady) = steady_to_store {
-                                self.seen.made_ready_fast(n, steady);
-                            }
-                            steady_to_store.and_then(|steady| {
-                                let satisfied = match steady {
-                                    Steady::Any => !texture || kind == ResourceType::Srv,
-                                    Steady::Texture | Steady::ListTexture => texture && kind == ResourceType::Srv,
-                                    Steady::Held { writes } => !texture && (kind != ResourceType::Uav || writes),
-                                    Steady::Object | Steady::Read => !texture && kind != ResourceType::Uav,
-                                };
-                                satisfied.then(|| steady.lasts())
-                            })
-                        } else {
-                            None
-                        }
+                let res = if read {
+                    readable_staged(
+                        list,
+                        kind,
+                        &taken,
+                        stores,
+                        &mut self.cast_use_dirty,
+                        &mut self.cast_use,
+                        &mut self.fed_held_list,
+                        #[cfg(not(feature = "diagnostics"))]
+                        &mut self.readable_cache,
+                    )
+                } else {
+                    None
+                };
+                if read && kind == ResourceType::Uav && taken.has_texture() {
+                    self.seen.textures_now(list);
+                }
+                let steady_to_store = if why == 0 { res } else { None };
+                let ready = if let Some(n) = n {
+                    let texture = taken.is_texture();
+                    if !was_named {
+                        self.seen.mark_named_and_ready(n, texture, steady_to_store);
+                    } else if let Some(steady) = steady_to_store {
+                        self.seen.made_ready_fast(n, steady);
                     }
+                    steady_to_store.and_then(|steady| {
+                        let satisfied = match steady {
+                            Steady::Any => !texture || kind == ResourceType::Srv,
+                            Steady::Texture | Steady::ListTexture => texture && kind == ResourceType::Srv,
+                            Steady::Held { writes } => !texture && (kind != ResourceType::Uav || writes),
+                            Steady::Object | Steady::Read => !texture && kind != ResourceType::Uav,
+                        };
+                        satisfied.then(|| steady.lasts())
+                    })
+                } else {
+                    None
                 };
                 #[cfg(feature = "diagnostics")]
                 {
@@ -26184,19 +26188,17 @@ mod r2_integration_tests {
     }
 
     #[test]
-    fn seen_page_epoch_and_fast_cache_coherency() {
+    fn seen_epoch_and_wrap_coherency() {
         let mut seen = Seen::default();
         seen.live = 1;
         seen.list = 10;
 
-        // Untouched slot misses cleanly via `page_epoch` without allocating a page.
+        // Untouched slot misses cleanly without allocating a page.
         assert_eq!(seen.named_and_ready(5, ResourceType::Srv), (false, None));
         assert_eq!(seen.alloc_pages, 0);
 
-        // Two distinct slots on different pages that collide in `Seen::fast` (`fast_idx(5) == fast_idx(5 + 4096)`).
         let n1 = 5usize;
-        let n2 = 5usize + (SEEN_FAST_LEN << 6); // 5 + 4096: same `n ^ (n >> 6)` mod 64!
-        assert_eq!(Seen::fast_idx(n1), Seen::fast_idx(n2));
+        let n2 = 5usize + (1 << (SEEN_PAGE_SHIFT + 3));
         assert_ne!(n1 >> SEEN_PAGE_SHIFT, n2 >> SEEN_PAGE_SHIFT);
 
         seen.mark_named(n1, false);
@@ -26205,7 +26207,6 @@ mod r2_integration_tests {
         assert_eq!(seen.named_and_ready(n1, ResourceType::Srv), (true, Some(Lasts::Counts)));
         assert_eq!(seen.named_and_ready(n1, ResourceType::Uav), (true, None));
 
-        // Colliding `n2` evicts `n1` from `fast`; `n1` must still read coherently from `pages`.
         seen.mark_named_and_ready(n2, true, Some(Steady::Texture));
         assert_eq!(seen.named_and_ready(n2, ResourceType::Srv), (true, Some(Lasts::Counts)));
         assert_eq!(seen.named_and_ready(n2, ResourceType::Uav), (true, None));
@@ -26255,14 +26256,14 @@ mod r2_integration_tests {
         assert_eq!(seen.named_and_ready(n_obj, ResourceType::Srv), (true, None));
         assert_eq!(seen.named_and_ready(n2, ResourceType::Srv), (true, Some(Lasts::Counts)));
 
-        // Normal `clear()` bumps `live_epoch` and invalidates both `page_epoch` and `fast` in O(1).
+        // Normal `clear()` bumps `live_epoch` in O(1).
         seen.clear();
         seen.live = 2;
         assert_eq!(seen.named_and_ready(n1, ResourceType::Srv), (false, None));
         assert_eq!(seen.named_and_ready(n2, ResourceType::Srv), (false, None));
         assert_eq!(seen.named_and_ready(n_list_tex, ResourceType::Srv), (false, None));
 
-        // `live_epoch` wrap past `LIVE_EPOCH_MASK` zeroes pages, `page_epoch`, and `fast`.
+        // `live_epoch` wrap past `LIVE_EPOCH_MASK` zeroes pages cleanly.
         seen.live_epoch = LIVE_EPOCH_MASK;
         seen.mark_named_and_ready(n1, false, Some(Steady::Held { writes: false }));
         assert_eq!(seen.named_and_ready(n1, ResourceType::Srv), (true, Some(Lasts::List)));
