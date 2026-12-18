@@ -8525,6 +8525,84 @@ fn pack_watch_since(since: u64, full_streak: u64) -> u64 {
     }
 }
 
+#[cfg(any(not(feature = "diagnostics"), test))]
+#[inline]
+fn next_watch_streak(streak: u64, dirty_pages: usize, total_pages: usize) -> u64 {
+    if dirty_pages.saturating_mul(4) >= total_pages.saturating_mul(3) {
+        streak + 1
+    } else {
+        0
+    }
+}
+
+/// Adaptive dirty-page write-watch copy into WC `GPU_UPLOAD` memory (`into`,
+/// length `shadow.len`) for both `bufobj` and `taken_ring` direct shadows.
+/// Returns the number of bytes actually copied into WC memory.
+#[cfg(not(feature = "diagnostics"))]
+fn direct_write_watched_wc(shadow: &Shadow, why: Upload, into: &mut [u8]) -> usize {
+    let len = into.len();
+    if len >= DIRECT_WATCH_MIN_LEN && object_pages() && !matches!(why, Upload::Readback) {
+        let start = shadow.start as usize;
+        let end = start + len;
+        if matches!(why, Upload::First) {
+            let next = match crate::watch::writes_fresh(start, end) {
+                Some((now, _, true)) => pack_watch_since(now, 0),
+                Some((_, _, false)) => 0,
+                None => WATCH_UNAVAILABLE,
+            };
+            shadow.watch_since.store(next, Ordering::Relaxed);
+            if !crate::host::read_title(shadow.start as *const u8, into) {
+                into.fill(0);
+            }
+            return len;
+        }
+        if let Some((since, streak)) = unpack_watch_since(shadow.watch_since.load(Ordering::Relaxed)) {
+            match crate::watch::writes_fresh(start, end) {
+                Some((now, pages, true)) if since != 0 => {
+                    let total_pages = end.div_ceil(PAGE).saturating_sub(start / PAGE).max(1);
+                    let (spans, dirty_pages) = coalesce_dirty_spans(start, end, since, &pages);
+                    let mut copied = 0usize;
+                    if let Some(&(lo0, hi0)) = spans.first() {
+                        crate::safecopy::prefetch_read_nta((shadow.start + lo0 as u64) as *const u8, hi0 - lo0);
+                    }
+                    for (lo, hi) in spans {
+                        let dst = &mut into[lo..hi];
+                        if !crate::host::read_title((shadow.start + lo as u64) as *const u8, dst) {
+                            dst.fill(0);
+                        }
+                        copied += hi - lo;
+                    }
+                    let next_streak = next_watch_streak(streak, dirty_pages, total_pages);
+                    shadow
+                        .watch_since
+                        .store(pack_watch_since(now, next_streak), Ordering::Relaxed);
+                    return copied;
+                }
+                Some((now, _, fresh)) => {
+                    if !crate::host::read_title(shadow.start as *const u8, into) {
+                        into.fill(0);
+                    }
+                    shadow
+                        .watch_since
+                        .store(if fresh { pack_watch_since(now, streak) } else { 0 }, Ordering::Relaxed);
+                    return len;
+                }
+                None => {
+                    if !crate::host::read_title(shadow.start as *const u8, into) {
+                        into.fill(0);
+                    }
+                    shadow.watch_since.store(WATCH_UNAVAILABLE, Ordering::Relaxed);
+                    return len;
+                }
+            }
+        }
+    }
+    if !crate::host::read_title(shadow.start as *const u8, into) {
+        into.fill(0);
+    }
+    len
+}
+
 /// Coalesces dirty 64 KiB pages (`asked > since`) clipped to `[start, end)` into
 /// contiguous `(lo, hi)` byte offsets relative to `start`, returning `(spans, dirty_pages)`.
 fn coalesce_dirty_spans(
@@ -8643,8 +8721,7 @@ fn direct_bufobj_upload(shadow: &Arc<Shadow>, why: Upload) {
         BUFOBJ_DIRECT_WRITTEN.store(true, Ordering::Release);
         return;
     }
-    let mut wrote_wc = true;
-    if let Some(object) = &shadow.uploaded {
+    let mut wrote_wc = if let Some(object) = &shadow.uploaded {
         let sent_why = match why {
             Upload::First => crate::bufobj::Sent::First,
             Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
@@ -8659,92 +8736,45 @@ fn direct_bufobj_upload(shadow: &Arc<Shadow>, why: Upload) {
             crate::bufobj::sent(object, sent_why, &beside);
             DIRECT_STATS[0].fetch_add(1, Ordering::Relaxed);
             DIRECT_STATS[1].fetch_add(len as u64, Ordering::Relaxed);
+            true
         }
         #[cfg(not(feature = "diagnostics"))]
         {
-            if len >= DIRECT_WATCH_MIN_LEN && object_pages() && !matches!(why, Upload::Readback) {
-                let start = shadow.start as usize;
-                let end = start + len;
-                if matches!(why, Upload::First) {
-                    let next = match crate::watch::writes_fresh(start, end) {
-                        Some((now, _, true)) => pack_watch_since(now, 0),
-                        Some((_, _, false)) => 0,
-                        None => WATCH_UNAVAILABLE,
-                    };
-                    shadow.watch_since.store(next, Ordering::Relaxed);
-                    if !crate::host::read_title(shadow.start as *const u8, into) {
-                        into.fill(0);
-                    }
-                    crate::bufobj::sent(object, sent_why, into);
-                } else if let Some((since, streak)) = unpack_watch_since(shadow.watch_since.load(Ordering::Relaxed)) {
-                    match crate::watch::writes_fresh(start, end) {
-                        Some((now, pages, true)) if since != 0 => {
-                            let total_pages = end.div_ceil(PAGE).saturating_sub(start / PAGE).max(1);
-                            let (spans, dirty_pages) = coalesce_dirty_spans(start, end, since, &pages);
-                            let mut copied = 0usize;
-                            for (lo, hi) in spans {
-                                let dst = &mut into[lo..hi];
-                                if !crate::host::read_title((shadow.start + lo as u64) as *const u8, dst) {
-                                    dst.fill(0);
-                                }
-                                copied += hi - lo;
-                            }
-                            let next_streak = if dirty_pages.saturating_mul(4) >= total_pages.saturating_mul(3) {
-                                streak + 1
-                            } else {
-                                0
-                            };
-                            shadow
-                                .watch_since
-                                .store(pack_watch_since(now, next_streak), Ordering::Relaxed);
-                            wrote_wc = copied > 0;
-                            crate::bufobj::sent(object, sent_why, &into[..copied]);
-                        }
-                        Some((now, _, fresh)) => {
-                            if !crate::host::read_title(shadow.start as *const u8, into) {
-                                into.fill(0);
-                            }
-                            shadow
-                                .watch_since
-                                .store(if fresh { pack_watch_since(now, streak) } else { 0 }, Ordering::Relaxed);
-                            crate::bufobj::sent(object, sent_why, into);
-                        }
-                        None => {
-                            if !crate::host::read_title(shadow.start as *const u8, into) {
-                                into.fill(0);
-                            }
-                            shadow.watch_since.store(WATCH_UNAVAILABLE, Ordering::Relaxed);
-                            crate::bufobj::sent(object, sent_why, into);
-                        }
-                    }
-                } else {
-                    if !crate::host::read_title(shadow.start as *const u8, into) {
-                        into.fill(0);
-                    }
-                    crate::bufobj::sent(object, sent_why, into);
-                }
+            let copied = direct_write_watched_wc(shadow, why, into);
+            crate::bufobj::sent(object, sent_why, &into[..copied]);
+            copied > 0
+        }
+    } else {
+        let copied = {
+            #[cfg(not(feature = "diagnostics"))]
+            if shadow.readback.is_none() {
+                direct_write_watched_wc(shadow, why, into)
             } else {
                 if !crate::host::read_title(shadow.start as *const u8, into) {
                     into.fill(0);
                 }
-                crate::bufobj::sent(object, sent_why, into);
+                len
             }
-        }
-    } else {
-        if !crate::host::read_title(shadow.start as *const u8, into) {
-            into.fill(0);
-        }
+            #[cfg(feature = "diagnostics")]
+            {
+                if !crate::host::read_title(shadow.start as *const u8, into) {
+                    into.fill(0);
+                }
+                len
+            }
+        };
         if !matches!(why, Upload::Readback) {
             let i = why as usize * 2;
             OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
-            OWNED_UPLOADS[i + 1].fetch_add(len as u64, Ordering::Relaxed);
+            OWNED_UPLOADS[i + 1].fetch_add(copied as u64, Ordering::Relaxed);
         }
         #[cfg(feature = "diagnostics")]
         {
             DIRECT_STATS[2].fetch_add(1, Ordering::Relaxed);
             DIRECT_STATS[3].fetch_add(len as u64, Ordering::Relaxed);
         }
-    }
+        copied > 0
+    };
     if !tail.is_empty() {
         tail.fill(0);
         wrote_wc = true;
@@ -8873,7 +8903,12 @@ unsafe fn copy_to_wc(src: *const u8, dst: *mut u8, len: usize) {
 }
 
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
-    if shadow.len > 0 && shadow.readback.is_none() {
+    let may_watch_skip = shadow.has_direct()
+        && matches!(why, Upload::Written)
+        && (shadow.len as usize) >= DIRECT_WATCH_MIN_LEN
+        && shadow.readback.is_none()
+        && unpack_watch_since(shadow.watch_since.load(Ordering::Relaxed)).is_some_and(|(s, _)| s != 0);
+    if shadow.len > 0 && shadow.readback.is_none() && !may_watch_skip {
         crate::safecopy::prefetch_read_nta(shadow.start as *const u8, shadow.len as usize);
     }
     let by_pages = matches!(why, Upload::Written)
@@ -8928,6 +8963,125 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                     9
                 };
                 DIRECT_STATS[idx].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        // Adaptive dirty-page watch skip on `has_direct()` copy-queue fallbacks
+        // (e.g. `2.5 MiB` `bufobj`s held on open lists and `1-2 MiB` `taken_ring`
+        // buffers): serialized under `direct_guard`, updating `watch_since` ONLY
+        // after staging is reserved (or 0 dirty pages confirmed) so retries stay exact.
+        #[cfg(not(feature = "diagnostics"))]
+        let mut fallback_watch_update: Option<u64> = None;
+        #[cfg(not(feature = "diagnostics"))]
+        if direct_guard.is_some()
+            && matches!(why, Upload::Written)
+            && shadow.readback.is_none()
+            && (shadow.len as usize) >= DIRECT_WATCH_MIN_LEN
+            && object_pages()
+            && let Some((since, streak)) = unpack_watch_since(shadow.watch_since.load(Ordering::Relaxed))
+        {
+            let start = shadow.start as usize;
+            let len = shadow.len as usize;
+            let end = start + len;
+            match crate::watch::writes_fresh(start, end) {
+                Some((now, pages, true)) if since != 0 => {
+                    let total_pages = end.div_ceil(PAGE).saturating_sub(start / PAGE).max(1);
+                    let (spans, dirty_pages) = coalesce_dirty_spans(start, end, since, &pages);
+                    let next_watch = pack_watch_since(now, next_watch_streak(streak, dirty_pages, total_pages));
+                    let dirty_bytes: usize = spans.iter().map(|&(lo, hi)| hi - lo).sum();
+                    if dirty_bytes == 0 {
+                        shadow.watch_since.store(next_watch, Ordering::Relaxed);
+                        if let Some(object) = &shadow.uploaded {
+                            crate::bufobj::sent(object, crate::bufobj::Sent::Close, &[]);
+                        } else {
+                            let i = why as usize * 2;
+                            OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
+                        }
+                        drop(direct_guard);
+                        drop(made);
+                        return;
+                    }
+                    if dirty_bytes < len {
+                        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+                        match sends.staging.cut_from(dirty_bytes as u64, &mut made) {
+                            Ok(piece) => {
+                                let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+                                let epoch = sends.epoch;
+                                let mut from = 0u64;
+                                for (i, &(lo, hi)) in spans.iter().enumerate() {
+                                    if i > 0 {
+                                        sends.staging.shared(arena);
+                                    }
+                                    let span_len = (hi - lo) as u64;
+                                    sends.sends.push(OwnedSend {
+                                        copy: shadow.clone(),
+                                        upload: upload.clone(),
+                                        offset: offset + from,
+                                        at: lo as u64,
+                                        len: span_len,
+                                        tail: 0,
+                                        arena,
+                                        zero_buf: false,
+                                    });
+                                    from += span_len;
+                                }
+                                shadow.queued_copies.fetch_add(spans.len() as u32, Ordering::Release);
+                                OWNED_IN_FLIGHT[epoch].fetch_add(1, Ordering::AcqRel);
+                                OWNED_WAITING.store(true, Ordering::Release);
+                                drop(sends);
+                                let _flight = OwnedFlightGuard(epoch);
+                                // SAFETY: `piece` holds `dirty_bytes` mapped WC bytes pinned by `_flight`.
+                                let dst_all = unsafe { std::slice::from_raw_parts_mut(data, dirty_bytes) };
+                                if let Some(&(lo0, hi0)) = spans.first() {
+                                    crate::safecopy::prefetch_read_nta(
+                                        (shadow.start + lo0 as u64) as *const u8,
+                                        hi0 - lo0,
+                                    );
+                                }
+                                let mut off = 0usize;
+                                for (lo, hi) in spans {
+                                    let n = hi - lo;
+                                    let dst = &mut dst_all[off..off + n];
+                                    if !crate::host::read_title((shadow.start + lo as u64) as *const u8, dst) {
+                                        dst.fill(0);
+                                    }
+                                    off += n;
+                                }
+                                if let Some(object) = &shadow.uploaded {
+                                    crate::bufobj::sent(object, crate::bufobj::Sent::Close, dst_all);
+                                } else {
+                                    let i = why as usize * 2;
+                                    OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
+                                    OWNED_UPLOADS[i + 1].fetch_add(dirty_bytes as u64, Ordering::Relaxed);
+                                }
+                                drop(_flight);
+                                shadow.watch_since.store(next_watch, Ordering::Relaxed);
+                                drop(direct_guard);
+                                drop(made);
+                                return;
+                            }
+                            Err(want) => {
+                                drop(sends);
+                                drop(direct_guard);
+                                drop(made.take());
+                                match want.make() {
+                                    Some(m) => made = Some(m),
+                                    None => {
+                                        no_upload(shadow);
+                                        return;
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    fallback_watch_update = Some(next_watch);
+                }
+                Some((now, _, fresh)) => {
+                    fallback_watch_update = Some(if fresh { pack_watch_since(now, streak) } else { 0 });
+                }
+                None => {
+                    fallback_watch_update = Some(WATCH_UNAVAILABLE);
+                }
             }
         }
         // Strict lock order: `shadow.sent` before `OWNED_SENDS` (never nested with `direct_lock`).
@@ -9016,6 +9170,10 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                 // and sibling uploaders never wait on `read_title` / WC memcpy / hashing!
                 drop(sends);
                 fill_owned_upload(epoch, data, shadow, why, copy_len, sent_guard.as_deref_mut());
+                #[cfg(not(feature = "diagnostics"))]
+                if let Some(next_watch) = fallback_watch_update {
+                    shadow.watch_since.store(next_watch, Ordering::Relaxed);
+                }
                 drop(sent_guard);
                 drop(direct_guard);
                 // (Made for another length: dropped unlocked.)
@@ -13576,5 +13734,12 @@ mod shadow_dir_tests {
         let (empty_spans, empty_dirty) = coalesce_dirty_spans(start, end, 20, &pages);
         assert!(empty_spans.is_empty());
         assert_eq!(empty_dirty, 0);
+
+        // Streak progression: >= 75% dirty increments; < 75% resets to 0.
+        assert_eq!(super::next_watch_streak(0, 3, 4), 1);
+        assert_eq!(super::next_watch_streak(2, 3, 4), 3);
+        assert_eq!(super::next_watch_streak(2, 2, 4), 0);
+        assert_eq!(super::next_watch_streak(1, 0, 16), 0);
+        assert_eq!(pack_watch_since(500, super::next_watch_streak(2, 3, 4)), WATCH_UNAVAILABLE);
     }
 }
