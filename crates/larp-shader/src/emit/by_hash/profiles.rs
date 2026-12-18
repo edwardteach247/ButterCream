@@ -1,117 +1,64 @@
-// The entries of `by_hash::PROFILES`: per-shader optimization profiles (`OptProfile`),
-// keyed by the program's 16-hex BLAKE3 hash. This file is not in `crate::sources()`: each
-// program's cache key takes what applies to it (`crate::emit::rules_for`).
+// The entries of `by_hash::PROFILE_GROUPS`: per-shader optimization profiles (`OptProfile`),
+// grouped by profile to eliminate per-row enum repetition (97 verified hashes across 15 profiles).
+// Not part of `crate::sources()`: each program's cache key takes what applies (`rules_for`).
 //
-// Every entry below was discovered across a 10-profile live RTX 4080 native-4K sweep
-// over the Top-166 active shaders and independently reproduced in combined verification
-// (`n4k-autotune-v1-diag-1`), saving ~1.30+ ms/frame on GfxQ with zero visual change.
+// `V5-C3` audit vs `OptProfile::Auto` (`bitcode/opt.rs:3079`):
+// - 10 `WideLoads` + 3 `BalancedRematWide` entries overlap `Auto`'s low/high-pressure `OptConfig`
+//   tiers (marked below); kept pinned against VGPR/handle threshold drift until live `CardTimes`
+//   A/B confirms retirement (`AGENTS.md` Rule #2).
+// - 23 `AggressiveSinkRematWide` entries are NOT superseded by `Auto` because `lower.rs:20814`
+//   (`half_unpack_block_local_for`) explicitly gates on `OptProfile::Aggressive*` (false for `Auto`).
+// - 7 `Standard` pins guard hot-loop shaders against `Auto` promotion; 54 remaining entries use
+//   distinct `OptConfig` combinations `Auto` never emits.
 &[
-    // --- Verified Compute Shader Winners ---
-    (0x922e1d0ee1e19a85, OptProfile::NoHoist),                  // cs 1.310 -> 0.895 ms (-0.415 ms, -31.7%)
-    (0x5cf00dc39042edaf, OptProfile::BalancedRemat),            // cs 1.469 -> 1.166 ms (-0.303 ms, -20.6%)
-    (0xbe6ce5d849d51127, OptProfile::BalancedSinkRemat),        // cs 0.909 -> 0.810 ms (-0.100 ms, -11.0%)
-    (0x6bb493a39685ddcc, OptProfile::AggressiveRemat),          // cs 0.237 -> 0.140 ms (-0.097 ms, -40.9%)
-    (0x919bafe017d59512, OptProfile::NoHoistWide),              // cs 0.660 -> 0.621 ms (-0.039 ms vs physpack; Exp 13B)
-    (0xf133e35efed2a48a, OptProfile::AggressiveSinkRemat),      // cs 0.170 -> 0.113 ms (-0.057 ms, -33.5%)
-    (0xdf11dcd012cd7382, OptProfile::BalancedRematWide),        // cs 0.991 -> 0.937 ms (-0.054 ms w/ Exp 13A+B)
-    (0x0a5ecfee6b79e13b, OptProfile::AggressiveSinkRemat),      // cs 0.843 -> 0.809 ms (-0.034 ms, -4.0%)
-    (0xa3d1a26ad0c8c2cd, OptProfile::NoFixed),                  // cs 0.106 -> 0.072 ms (-0.034 ms, -32.1%)
-    (0x1c8165626a581de4, OptProfile::NoHoist),                  // cs 0.328 -> 0.297 ms (-0.031 ms, -9.5%)
-    (0x20b78ee12ecdb57d, OptProfile::BalancedSinkRemat),        // cs 0.183 -> 0.159 ms (-0.024 ms, -13.1%)
-    (0xcf7a9d328289d2a8, OptProfile::LoopOnlyDescWide),         // cs 0.095 -> 0.071 ms (-0.024 ms, -25.3%; Exp 13B)
-    (0x348e1e8c414c7eca, OptProfile::NoFixed),                  // cs 0.068 -> 0.051 ms (-0.017 ms, -25.0%)
-    (0x9938c251a313fe28, OptProfile::LoopOnlyDescWide),         // cs 0.063 -> 0.047 ms (-0.016 ms, -25.4%; Exp 13B)
-    (0xab5455fc6abb804f, OptProfile::NoFixed),                  // cs 0.285 -> 0.270 ms (-0.015 ms, -5.3%)
-    (0x9c15f00bc28065f6, OptProfile::AggressiveSinkRematWide),  // cs 0.082 -> 0.068 ms (-0.014 ms, -17.5%; Exp 13B)
-    (0x5a51983c7d66607b, OptProfile::WideLoads),                // cs 0.160 -> 0.146 ms (-0.014 ms, -8.7%; Exp 13B)
-    (0xd6dba265fd10bc2b, OptProfile::AggressiveSinkRematWide),  // cs 0.079 -> 0.066 ms (-0.013 ms, -16.2%; Exp 13B)
-    (0x7a071f906f98311b, OptProfile::WideLoads),                // cs 0.458 -> 0.445 ms (-0.013 ms, -2.8%; Exp 13B)
-    (0x407e2119439e40e1, OptProfile::WideLoads),                // cs* 0.310 -> 0.156 ms (-0.154 ms, -50%; Sweep 2 verified)
-    (0x9be0368502fe75a0, OptProfile::WideLoads),                // cs* 0.123 -> 0.068 ms (-0.055 ms, -45%; Sweep 2 verified)
-    (0xb6df66af105d8b2d, OptProfile::LoopOnlyDescWide),         // cs* 0.135 -> 0.097 ms (-0.038 ms, -28%; Sweep 2 verified)
-    (0xbba90b2f0ff2eada, OptProfile::LoopOnlyDescWide),         // cs 0.756 -> 0.727 ms (-0.029 ms, -3.8%; Sweep 2 verified)
-    (0x5b6eed17c131f881, OptProfile::NoHoistWide),              // cs* 0.196 -> 0.170 ms (-0.026 ms, -13.3%; Sweep 2 verified)
-    (0x231d2daa66789312, OptProfile::LoopOnlyDescWide),         // cs 0.137 -> 0.128 ms (-0.009 ms, -6.6%; Sweep 2 verified)
-    (0xd9978c76c746d809, OptProfile::WideLoads),                // cs 0.129 -> 0.120 ms (-0.009 ms, -7.0%; Sweep 2 verified)
-    (0x9a6eb0b35e956927, OptProfile::LoopOnlyDescWide),         // cs 0.091 -> 0.084 ms (-0.007 ms, -7.7%; Sweep 2 verified)
-
-    // --- Verified Pixel & Paired Mesh Shader Winners ---
-    (0x48e74d16cbfa45e3, OptProfile::BalancedRematWide),        // ps 1.490 -> 1.357 ms (-0.016 ms vs Balanced; Exp 13B)
-    (0xa944b2f732760372, OptProfile::BalancedRematWide),        // ps sibling of 48e74d16 (0.222 ms, identical CFG/ABI)
-    (0xe5a6ec7657990b89, OptProfile::NoHoistWide),              // ps 0.350 -> 0.338 ms (-0.012 ms, -3.4%; Sweep 2 verified)
-    (0x21e71a8255a23fba, OptProfile::NoHoist),                  // ps 0.595 -> 0.545 ms (-0.050 ms, -8.4%)
-    (0x94d281151ca58b4f, OptProfile::LoopOnlyDescWide),         // ps 0.518 -> 0.481 ms (-0.037 ms, -7.1%; Exp 13B)
-    (0xef5409053e14aa82, OptProfile::LoopOnlyDescWide),         // ms paired with 94d281151ca58b4f
-    (0x6695d7f5e3f6d351, OptProfile::WideLoads),                // ps 0.394 -> 0.362 ms (-0.032 ms, -8.1%; 370 scalar loads)
-    (0x818a9a0ec6a53abb, OptProfile::AggressiveSinkRemat),      // ps 0.120 -> 0.110 ms (-0.010 ms, -8.3%)
-    (0x093c64546c55554e, OptProfile::AggressiveSinkRemat),      // ms paired with 818a9a0ec6a53abb
-    (0x78a7a69c077ecfdc, OptProfile::BalancedSinkRemat),        // ps 0.234 -> 0.211 ms (-0.023 ms, -9.8%)
-    (0xb36c288fccc767b0, OptProfile::BalancedSinkRemat),        // ps 0.071 -> 0.053 ms (-0.018 ms, -25.4%)
-    (0x3488a0567a9d10df, OptProfile::WideLoads),                // ps 0.043 -> 0.027 ms (-0.016 ms, -38.3%; Exp 13B)
-    (0x8fc72d8fa74c12f0, OptProfile::WideLoads),                // ms paired with 3488a0567a9d10df
-    (0xa0f0a3c97bd2074d, OptProfile::NoHoistWide),              // ps 0.038 -> 0.022 ms (-0.016 ms, -41.4%; Exp 13B)
-    (0x4ee6e34d8e008c63, OptProfile::NoHoistWide),              // ms paired with a0f0a3c97bd2074d
-    (0x398971d1222d8f95, OptProfile::Aggressive),               // ps 0.120 -> 0.108 ms (-0.012 ms, -10.0%)
-    (0x1cd9bc634417a981, OptProfile::BalancedRemat),            // ps 0.375 -> 0.345 ms (-0.030 ms)
-    (0x3711fdad456538a1, OptProfile::RematOnly),                // ps 0.134 -> 0.121 ms (-0.013 ms, -9.7%)
-    (0xea2eadde55090b27, OptProfile::RematOnly),                // ms paired with 3711fdad456538a1
-
-    // --- Loop 9 + Loop 11 Tour-Explosion Verified WideLoads / Aggressive Winners (RTX 3080 Ti 1440p) ---
-    (0x776d835da5ffa646, OptProfile::AggressiveSinkRematWide),  // cs -22.8% heavy / -26.7% normal vs WideLoads (949 -> 696 us/st)
-    (0xc7feccae4e01e454, OptProfile::AggressiveSinkRematWide),  // cs -27.2%..-42.9% normal vs WideLoads
-    (0x8bbcbda6008eaa37, OptProfile::AggressiveSinkRematWide),  // cs -15.4% heavy / -28.4% normal vs WideLoads
-    (0x0a2ea81ca59d6510, OptProfile::WideLoads),                // ms paired with 19acd330dacc8f32 (-12.1%/draw)
-    (0x19acd330dacc8f32, OptProfile::WideLoads),                // ps 24.8 -> 21.8 us/draw (-12.1%)
-
-    // --- Loop 9 + Loop 11 Verified Reg-Pressure Heavyweights (NoHoistWide / BalancedSinkRematWide / AggressiveSinkRematWide) ---
-    (0x660814153af43185, OptProfile::NoHoistWide),              // cs #1 shader: 246.7 -> 236.5 us/st heavy (-4.1%, -0.30 ms/f vs BalancedSinkRematWide)
-    (0xf8f50ab85e7b10bb, OptProfile::AggressiveSinkRematWide),  // cs (cmpQ) #2 shader: 1196 -> 1042..1091 us/st (-8.8%..-12.9% vs Balanced, -0.154 ms/f)
-    (0xc9da71da40af2e28, OptProfile::BalancedSinkRematWide),    // cs (cmpQ) 0.615 -> 0.546 ms/f (-0.068 ms, -9.6%/disp; NoHoistWide regressed +55% normal)
-    (0x90fe2f65e9e589b5, OptProfile::AggressiveSinkRematWide),  // cs (cmpQ) 83.2 -> 54.2 us/st (-34.9% vs WideLoads, -0.074 ms/f)
-    (0x7842e2ce8ccd9280, OptProfile::NoHoistWide),              // cs 220.3 -> 209.1 us/st heavy (-5.1% vs BalancedSinkRematWide)
-    (0x481d8caa494c661c, OptProfile::BalancedSinkRematWide),    // cs 0.263 -> 0.225 ms/f (-0.038 ms, -14.4%/disp)
-    (0x919d6cf07d39b9f8, OptProfile::NoHoistWide),              // cs 85.6 -> 81.5 us/st heavy (-4.8% vs BalancedSinkRematWide)
-    (0xa53a7977fe762268, OptProfile::BalancedSinkRematWide),    // cs 0.204 -> 0.188 ms/f (-0.016 ms, -6.4%/disp)
-    (0xbc6ca78d5425c179, OptProfile::BalancedSinkRematWide),    // cs 942.7 -> 918.5 us/disp (-2.6%)
-    (0xcd5aaf9ca7c2d8ee, OptProfile::BalancedSinkRematWide),    // cs (cmpQ) 0.063 -> 0.053 ms/f (-4.9%/disp)
-    (0x5a85914b4dbf77fa, OptProfile::BalancedSinkRematWide),    // ps 0.396 -> 0.337 ms/f (-0.060 ms w/ afa8b72f)
-    (0xafa8b72f7a6e0236, OptProfile::BalancedSinkRematWide),    // ms paired with 5a85914b4dbf77fa (-3.9%/draw)
-    (0x51143b3b48a006c2, OptProfile::BalancedSinkRematWide),    // ms paired with 5a85914b4dbf77fa (0.352 -> 0.322 ms, -4.3%/draw)
-    (0xa76402b7158613cf, OptProfile::BalancedSinkRematWide),    // cs 0.224 -> 0.181 ms/f (-0.044 ms, -6.0%/disp)
-    (0x87df99711607dd60, OptProfile::AggressiveSinkRematWide),  // cs fog gather class 19: 974.6 -> 799.2 us/st (-18.0% vs WideLoads, -0.087 ms/f)
-    (0x915ed81ea580a276, OptProfile::AggressiveSinkRematWide),  // cs fog gather class 3: -3.5% heavy / -24.0%..-31.3% normal vs BalancedSinkRematWide
-    (0xb8ca32a6899b87fb, OptProfile::BalancedSinkRematWide),    // ps coastal/city G-buffer (59.8 -> 52.8 us, -11.7%/draw)
-
-    // --- Wave 2 Loop 9 Verified Tour-Explosion Winners (RTX 3080 Ti 1440p, 2-sweep cross-checked) ---
-    (0x5e3dd99e0f067aee, OptProfile::AggressiveSinkRematWide),  // cs 46.0 -> 33.0..35.8 us/st heavy (-22%..-28%)
-    (0x5929399907657ce3, OptProfile::AggressiveSinkRematWide),  // ps 52.2 -> 43.8 us/st w/ afa8b72f (-16.1% heavy)
-    (0xc1d64482b14e4034, OptProfile::AggressiveSinkRematWide),  // vs paired w/ 34b1a6c4 (-32.0% heavy)
-    (0x34b1a6c42a5041a5, OptProfile::AggressiveSinkRematWide),  // ps 24.5 -> 16.7 us/st heavy (-32.0% in S1 & S2)
-    (0xed734c953c0eac78, OptProfile::AggressiveSinkRematWide),  // vs paired w/ 6a17862d (-5.7%..-7.0% heavy)
-    (0x6a17862db2c70793, OptProfile::AggressiveSinkRematWide),  // ps 7.3 -> 6.8 us/st heavy (-5.7%..-7.0%)
-    (0x2561af9577c47289, OptProfile::AggressiveSinkRematWide),  // cs 9.9 -> 8.6..8.8 us/st heavy (-11.9%..-13.7%)
-    (0x56a84ca73fca9a9c, OptProfile::AggressiveSinkRematWide),  // ms paired w/ 02ff1207 (-7%..-35% normal)
-    (0x02ff12078399abd9, OptProfile::AggressiveSinkRematWide),  // ps 62.0 -> 40.1..60.2 us/st normal
-    (0x940c2635dc1312f4, OptProfile::AggressiveSinkRematWide),  // cs 257.2 -> 234.0 us/st normal (-9.0%)
-    (0x42b6510162772158, OptProfile::AggressiveSinkRematWide),  // ms paired w/ 2932083e (-3.5%..-12.5% heavy)
-    (0x2932083e85355dab, OptProfile::AggressiveSinkRematWide),  // ps 53.2 -> 46.5..51.3 us/st heavy
-    (0xdf4b2c7798c14c90, OptProfile::AggressiveSinkRematWide),  // ms paired w/ d9fcb8a4 (-17%..-35% normal)
-    (0xd9fcb8a4425fc59b, OptProfile::AggressiveSinkRematWide),  // ps 13.4 -> 8.8..11.1 us/st normal
-    (0x8c8f0165ddd5199d, OptProfile::BalancedSinkRematWide),    // ms paired w/ 4cde9067 (-15.2% heavy)
-    (0x4cde906781d9b043, OptProfile::BalancedSinkRematWide),    // ps 6.3 -> 5.4 us/st heavy (-15.2%)
-    (0x2dc364df5d3278b8, OptProfile::BalancedSinkRematWide),    // cs -8.6% heavy / -19.5% normal (beats Auto & Agg)
-    (0x31d703207b51549a, OptProfile::BalancedSinkRematWide),    // cs -7.0% heavy / -30.8% normal (beats Auto & Agg)
-    (0x321d411b20a35ef9, OptProfile::BalancedSinkRematWide),    // ms paired w/ 4e1ca500 (-25.2% normal)
-    (0x4e1ca5001eccbd27, OptProfile::BalancedSinkRematWide),    // ps 17.7 -> 13.3 us/st normal (-25.2%)
-    (0xff2afa5e9a460ff0, OptProfile::BalancedSinkRematWide),    // ms paired w/ 3084ebdc (-13.7% normal)
-    (0x3084ebdc38f9b9ec, OptProfile::BalancedSinkRematWide),    // ps 11.7 -> 10.1 us/st normal (-13.7%)
-
-    // --- Explicit Standard Pins (prevent Auto Balanced heuristic from hurting hot-loop shaders) ---
-    (0xbad01f53f53248e5, OptProfile::Standard),                 // cs keep Standard over Balanced (0.264 vs 0.296 ms)
-    (0x117143a278e9a631, OptProfile::Standard),                 // cs keep Standard over Balanced (0.318 vs 0.351 ms)
-    (0x6318f669e4f17d65, OptProfile::Standard),                 // ps keep Standard over Balanced (1.082 vs 1.619 ms)
-    (0x1af4a50c7fb40c97, OptProfile::Standard),                 // ps keep Standard over Balanced (1.072 vs 1.145 ms)
-    (0x8cb27ccf2d50c606, OptProfile::Standard),                 // cs keep Standard
-    (0x982f3cccd5c04294, OptProfile::Standard),                 // cs keep Standard
-    (0x488b12f581b37bfc, OptProfile::Standard),                 // cs keep Standard
+    (OptProfile::AggressiveSinkRematWide, &[
+        0x9c15_f00b_c280_65f6, 0xd6db_a265_fd10_bc2b, 0x776d_835d_a5ff_a646, 0xc7fe_ccae_4e01_e454,
+        0x8bbc_bda6_008e_aa37, 0xf8f5_0ab8_5e7b_10bb, 0x90fe_2f65_e9e5_89b5, 0x87df_9971_1607_dd60,
+        0x915e_d81e_a580_a276, 0x5e3d_d99e_0f06_7aee, 0x5929_3999_0765_7ce3, 0xc1d6_4482_b14e_4034,
+        0x34b1_a6c4_2a50_41a5, 0xed73_4c95_3c0e_ac78, 0x6a17_862d_b2c7_0793, 0x2561_af95_77c4_7289,
+        0x56a8_4ca7_3fca_9a9c, 0x02ff_1207_8399_abd9, 0x940c_2635_dc13_12f4, 0x42b6_5101_6277_2158,
+        0x2932_083e_8535_5dab, 0xdf4b_2c77_98c1_4c90, 0xd9fc_b8a4_425f_c59b,
+    ]),
+    (OptProfile::BalancedSinkRematWide, &[
+        0xc9da_71da_40af_2e28, 0x481d_8caa_494c_661c, 0xa53a_7977_fe76_2268, 0xbc6c_a78d_5425_c179,
+        0xcd5a_af9c_a7c2_d8ee, 0x5a85_914b_4dbf_77fa, 0xafa8_b72f_7a6e_0236, 0x5114_3b3b_48a0_06c2,
+        0xa764_02b7_1586_13cf, 0xb8ca_32a6_899b_87fb, 0x8c8f_0165_ddd5_199d, 0x4cde_9067_81d9_b043,
+        0x2dc3_64df_5d32_78b8, 0x31d7_0320_7b51_549a, 0x321d_411b_20a3_5ef9, 0x4e1c_a500_1ecc_bd27,
+        0xff2a_fa5e_9a46_0ff0, 0x3084_ebdc_38f9_b9ec,
+    ]),
+    // `OptProfile::Auto` default-tier overlap candidates (10): pinned against high-pressure drift.
+    (OptProfile::WideLoads, &[
+        0x5a51_983c_7d66_607b, 0x7a07_1f90_6f98_311b, 0x407e_2119_439e_40e1, 0x9be0_3685_02fe_75a0,
+        0xd997_8c76_c746_d809, 0x6695_d7f5_e3f6_d351, 0x3488_a056_7a9d_10df, 0x8fc7_2d8f_a74c_12f0,
+        0x0a2e_a81c_a59d_6510, 0x19ac_d330_dacc_8f32,
+    ]),
+    (OptProfile::LoopOnlyDescWide, &[
+        0xcf7a_9d32_8289_d2a8, 0x9938_c251_a313_fe28, 0xb6df_66af_105d_8b2d, 0xbba9_0b2f_0ff2_eada,
+        0x231d_2daa_6678_9312, 0x9a6e_b0b3_5e95_6927, 0x94d2_8115_1ca5_8b4f, 0xef54_0905_3e14_aa82,
+    ]),
+    (OptProfile::NoHoistWide, &[
+        0x919b_afe0_17d5_9512, 0x5b6e_ed17_c131_f881, 0xe5a6_ec76_5799_0b89, 0xa0f0_a3c9_7bd2_074d,
+        0x4ee6_e34d_8e00_8c63, 0x6608_1415_3af4_3185, 0x7842_e2ce_8ccd_9280, 0x919d_6cf0_7d39_b9f8,
+    ]),
+    // Explicit Standard pins guarding hot-loop shaders from Auto Balanced/WideLoads promotion.
+    (OptProfile::Standard, &[
+        0xbad0_1f53_f532_48e5, 0x1171_43a2_78e9_a631, 0x6318_f669_e4f1_7d65, 0x1af4_a50c_7fb4_0c97,
+        0x8cb2_7ccf_2d50_c606, 0x982f_3ccc_d5c0_4294, 0x488b_12f5_81b3_7bfc,
+    ]),
+    (OptProfile::AggressiveSinkRemat, &[
+        0xf133_e35e_fed2_a48a, 0x0a5e_cfee_6b79_e13b, 0x818a_9a0e_c6a5_3abb, 0x093c_6454_6c55_554e,
+    ]),
+    (OptProfile::BalancedSinkRemat, &[
+        0xbe6c_e5d8_49d5_1127, 0x20b7_8ee1_2ecd_b57d, 0x78a7_a69c_077e_cfdc, 0xb36c_288f_ccc7_67b0,
+    ]),
+    // `OptProfile::Auto` high-pressure-tier overlap candidates (3): pinned against threshold drift.
+    (OptProfile::BalancedRematWide, &[
+        0xdf11_dcd0_12cd_7382, 0x48e7_4d16_cbfa_45e3, 0xa944_b2f7_3276_0372,
+    ]),
+    (OptProfile::NoFixed, &[0xa3d1_a26a_d0c8_c2cd, 0x348e_1e8c_414c_7eca, 0xab54_55fc_6abb_804f]),
+    (OptProfile::NoHoist, &[0x922e_1d0e_e1e1_9a85, 0x1c81_6562_6a58_1de4, 0x21e7_1a82_55a2_3fba]),
+    (OptProfile::RematOnly, &[0x3711_fdad_4565_38a1, 0xea2e_adde_5509_0b27]),
+    (OptProfile::BalancedRemat, &[0x5cf0_0dc3_9042_edaf, 0x1cd9_bc63_4417_a981]),
+    (OptProfile::AggressiveRemat, &[0x6bb4_93a3_9685_ddcc]),
+    (OptProfile::Aggressive, &[0x3989_71d1_222d_8f95]),
 ]
