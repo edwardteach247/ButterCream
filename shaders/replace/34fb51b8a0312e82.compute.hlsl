@@ -9,11 +9,10 @@
 // - ResourceDescriptorHeap: CBVs, raw SRVs, Texture2D<float4>, RWTexture2D<float4> via tab0 / tab1
 //
 // Optimizations vs translated DXIL (2,110 IR insts, 83 raw loads, 155 selects, 98 branches):
-// Bucket 3 hardware tradeoff: (8, 8, 1) (W11B-5, 20-tequila 960efe5 for Ada's 24-group/SM cap)
-// regressed RTX 3080 Ti (Ampere) by +30% in Auto F11 (0.146 -> 0.190 ms) and +69% in Nsight
-// Graphics (0.145 -> 0.246 ms) due to halved SM occupancy / VGPR pressure at 64 threads/group.
-// Default stays [numthreads(8, 4, 1)] (one 32-lane wave per group).
-// - Native [WaveSize(32)] [numthreads(8, 4, 1)].
+// W11B-5 (`20-tequila 960efe5`, after `a00b326`): two 8x4 waves per host group (Ada caps 24 groups/SM).
+// Refreshed Auto F11 1440p DT A/B (`04e82ae`) proved (8, 8, 1) is faster even on Ampere
+// (0.190 ms vs 0.223 ms for (8, 4, 1), +17% regression when reverted).
+// - Native [WaveSize(32)] [numthreads(8, 8, 1)].
 // - Coalesces tab1 descriptor table fetches into Load3/Load4 batches (28 scalar loads -> 9).
 // - Vectorizes all 4 bilateral reprojection taps into branchless float4 SIMD + single uniform normal check.
 // - Skips 5 history/AO texture gathers + HDR blend when disoccluded (wSum <= 0).
@@ -119,7 +118,7 @@ float3 weighted_gather_rgb(float4 w, float4 gR, float4 gG, float4 gB)
 }
 
 [WaveSize(32)]
-[numthreads(8, 4, 1)]
+[numthreads(8, 8, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
 {
     const uint2 pix = dtid.xy;
