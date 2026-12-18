@@ -61,13 +61,48 @@ mod fpclass;
 mod gfx_flow;
 mod guarded_facts;
 mod half_lanes;
+mod lanes;
 mod mesh_fold_v2;
 pub(super) mod pressure;
 pub(crate) mod scene;
 mod signs;
 mod trial;
+mod widen;
 
+pub(crate) use widen::widen_32_groups;
 pub use scene::scene_opt_enabled;
+
+/// [`crate::emit::widened_group`].
+pub(crate) fn widened_group() -> Option<[u32; 3]> {
+    widen::WIDENED.with(std::cell::Cell::get)
+}
+
+/// [`crate::emit::lane_reads_deduped`].
+pub(crate) fn lane_reads_deduped() -> u32 {
+    lanes::DEDUPED.with(std::cell::Cell::get)
+}
+
+/// Clears per-shader wave-4/W2E notes for a new shader.
+pub(crate) fn reset_wave4_notes() {
+    widen::WIDENED.with(|w| w.set(None));
+    lanes::DEDUPED.with(|n| n.set(0));
+}
+
+/// Opt-in (`LARP_PS_UNIFORM_SKIP=1`, default OFF): gate pixel-shader select cones on
+/// predicates strictly uniform including helper lanes, without `waveAnyTrue` (`20-tequila`
+/// `960efe5`, W11D-9a).
+pub(crate) fn ps_uniform_skip_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_switch_opt_in("LARP_PS_UNIFORM_SKIP"))
+}
+
+/// Opt-in (`LARP_DEDUP_DISCARDS=1`, default OFF): drop `discard(false)` and duplicate
+/// `dx.op.discard` calls with the exact same SSA predicate within one pixel-shader block
+/// (`01-vodka` `b487da3`, W11D-9b).
+fn dedup_discards_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_switch_opt_in("LARP_DEDUP_DISCARDS"))
+}
 
 /// Resolves effective pressure-budgeted loop hoisting with strict precedence:
 /// explicit `sm_120` cliff cap > per-hash `ShaderTuneVec::pressure_hoist` > global switch (unless `GuaranteedReads`).
@@ -1615,6 +1650,21 @@ impl Module {
             // Retyping and widening can expose matches after the first walk.
             p.run(self, "merge", |m| m.merge(passes & (REUSE | FIXED), cfg, &mut None));
         }
+        if passes & REUSE != 0 && !self.blocks.is_empty() {
+            if lanes::dedup_quad_lanes() {
+                p.run(self, "dedup_lane_reads", |m| m.dedup_lane_reads() > 0);
+            }
+            if lanes::dedup_wave_reads() {
+                p.run(
+                    self,
+                    "dedup_quad_and_wave_reads",
+                    Self::dedup_quad_and_wave_reads,
+                );
+            }
+        }
+        if passes & (IDIOMS | DEAD) == (IDIOMS | DEAD) && crate::emit::f16native::expand() {
+            p.run(self, "trim_packed_half_inputs", Self::trim_packed_half_inputs);
+        }
         if passes & (LOADS | DEAD) == (LOADS | DEAD) {
             p.run(self, "narrow_raw_loads", Self::narrow_raw_loads);
         }
@@ -1689,6 +1739,9 @@ impl Module {
             p.run(self, "forward", Self::forward);
         }
         if passes & DEAD != 0 {
+            if ctx.pixel_stage && dedup_discards_enabled() {
+                p.run(self, "dedup_discards", Self::dedup_discards);
+            }
             if crate::emit::shader_signs_enabled() {
                 p.run(self, "drop_zero_signs", Self::drop_zero_signs);
             }
@@ -9516,7 +9569,74 @@ impl Module {
         true
     }
 
-    fn rewrite_values(&mut self, repl: &[Option<V>]) {
+    /// Idempotent `dx.op.discard` dedup within a single pixel-shader block (`01-vodka` `b487da3`, W11D-9b).
+    fn dedup_discards(&mut self) -> bool {
+        let Some(discard) = self.funcs.iter().position(|f| f.name == "dx.op.discard") else {
+            return false;
+        };
+        let mut changed = false;
+        let mut seen = Vec::new();
+        for b in 0..self.blocks.len() {
+            seen.clear();
+            let mut body = std::mem::take(&mut self.blocks[b].body);
+            let before = body.len();
+            body.retain(|&id| {
+                let Op::Call(f, args) = &self.insts[id as usize].op else {
+                    return true;
+                };
+                if *f as usize != discard || args.len() != 2 {
+                    return true;
+                }
+                let cond = args[1];
+                if self.int_k(cond) == Some((1, 0)) || seen.contains(&cond) {
+                    return false;
+                }
+                if matches!(cond, V::Inst(_)) {
+                    seen.push(cond);
+                }
+                true
+            });
+            changed |= body.len() != before;
+            self.blocks[b].body = body;
+        }
+        changed
+    }
+
+    fn low_half_input(&self, word: V) -> V {
+        let word = self.and_mask(word, 0xffff).unwrap_or(word);
+        if let Some(&Op::Bin(Bin::Or, left, right)) = self.op_of(word) {
+            for (low, high) in [(left, right), (right, left)] {
+                if self.low_bits_zero(high, 16, 4) {
+                    return self.and_mask(low, 0xffff).unwrap_or(low);
+                }
+            }
+        }
+        word
+    }
+
+    /// Strips dead high-half packing feeding `dx.op.legacyF16ToF32` when `LARP_F16_EXPAND=1`
+    /// (`20-tequila` `960efe5`, W11D-9a).
+    fn trim_packed_half_inputs(&mut self) -> bool {
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            let len = self.blocks[b].body.len();
+            for k in 0..len {
+                let id = self.blocks[b].body[k];
+                if let Some(bits) = self.unary_arg(V::Inst(id), "dx.op.legacyF16ToF32", 131) {
+                    let low = self.low_half_input(bits);
+                    if low != bits
+                        && let Op::Call(_, args) = &mut self.insts[id as usize].op
+                    {
+                        args[1] = low;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    pub(super) fn rewrite_values(&mut self, repl: &[Option<V>]) {
         // Everything that read a replaced value reads its replacement
         // (joins read values from blocks walked after them).
         for blk in &mut self.blocks {
@@ -9681,7 +9801,7 @@ impl Module {
         }
     }
 
-    fn drop_dead(&mut self) {
+    pub(super) fn drop_dead(&mut self) {
         self.drop_dead_insts();
         self.drop_unused_functions();
         self.drop_unused_tables();
@@ -11652,7 +11772,7 @@ impl Module {
         changed
     }
 
-    fn emit_dx_op(
+    pub(super) fn emit_dx_op(
         &mut self,
         block: usize,
         suffix: &str,

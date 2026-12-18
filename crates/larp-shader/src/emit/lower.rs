@@ -10723,6 +10723,7 @@ impl<'a> Lower<'a> {
                 }
                 let Val::I32(id) = id else { unreachable!() };
                 let base = self.host_word(RootType::Other(super::shader::USER_GROUP_BASE), 0, 0);
+                self.s.group_base = true;
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Add, id, base));
             }
             Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
@@ -11069,6 +11070,24 @@ impl<'a> Lower<'a> {
                     .max()
                     .unwrap_or(0)
                     .saturating_sub(first);
+                static PACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if self.x.native.stage == HwStage::Vs
+                    && first == 0
+                    && index >= 20
+                    && *PACK.get_or_init(|| {
+                        super::bitcode::opt::env_switch_opt_in("LARP_VS_ROOT_PACK")
+                    })
+                    && let Some(hole) = (0..index).find(|slot| {
+                        !self.user_reads.contains_key(slot)
+                            && !layout.iter().any(|param| {
+                                let start = u32::from(param.user_data);
+                                matches!(param.root, RootType::Constants | RootType::Table)
+                                    && (start..start + param.sgprs).contains(slot)
+                            })
+                    })
+                {
+                    index = hole;
+                }
                 while self.user_reads.contains_key(&index) {
                     index += 1;
                 }
@@ -12482,7 +12501,9 @@ impl<'a> Lower<'a> {
         }
         let before = self.s.m.inst_count();
         let live = mode == F16Native::Live;
-        let r = if live {
+        let r = if exact && host_nvidia() && super::f16native::expand() {
+            self.f16_exact(f)
+        } else if live {
             if !rtz && !exact {
                 self.f16_bits_rne(f)
             } else {
@@ -12494,6 +12515,33 @@ impl<'a> Lower<'a> {
         let ops = (self.s.m.inst_count() - before) as u64;
         self.f16_sites.add(kind, exact, rtz, live, ops);
         r
+    }
+
+    fn f16_exact(&mut self, value: V) -> V {
+        let block = self.cur;
+        let native = self
+            .s
+            .op(block, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[value]);
+        let bits = self.as_int(value);
+        let magnitude_mask = self.s.m.i32(0x7fff_ffff);
+        let magnitude = self.s.m.bin(block, Bin::And, bits, magnitude_mask);
+        let infinity = self.s.m.i32(0x7f80_0000);
+        let finite = self.s.m.cmp(block, pred::IULT, magnitude, infinity);
+        let nan = self.s.m.cmp(block, pred::IUGT, magnitude, infinity);
+        let shift = self.s.m.i32(13);
+        let top = self.s.m.bin(block, Bin::LShr, magnitude, shift);
+        let mask = self.s.m.i32(0x3ff);
+        let payload = self.s.m.bin(block, Bin::And, top, mask);
+        let quiet = self.s.m.i32(0x7e00);
+        let payload = self.s.m.bin(block, Bin::Or, payload, quiet);
+        let inf = self.s.m.i32(0x7c00);
+        let special = self.s.m.select(block, nan, payload, inf);
+        let shift = self.s.m.i32(16);
+        let sign = self.s.m.bin(block, Bin::LShr, bits, shift);
+        let mask = self.s.m.i32(0x8000);
+        let sign = self.s.m.bin(block, Bin::And, sign, mask);
+        let special = self.s.m.bin(block, Bin::Or, special, sign);
+        self.s.m.select(block, finite, native, special)
     }
 
     /// Conversion-free 17-op bit-exact RNE f32-to-f16 narrowing (`02-larpcity #3825`).

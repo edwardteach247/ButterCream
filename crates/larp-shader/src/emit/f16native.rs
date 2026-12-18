@@ -82,6 +82,14 @@ pub fn f16_native_live() -> bool {
     f16_native() == F16Native::Live
 }
 
+/// Opt-in (`LARP_F16_EXPAND=1`, default OFF): NVIDIA `legacyF32ToF16` + Inf/NaN fixup for
+/// exact-half narrowings, plus stripping dead high-half packing feeding `legacyF16ToF32`
+/// (`20-tequila` `960efe5`, W11D-9a).
+pub(crate) fn expand() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    f16_native_live() && *ON.get_or_init(|| super::bitcode::opt::env_switch_opt_in("LARP_F16_EXPAND"))
+}
+
 /// Operations per narrowing (code count, before the clean-up passes): the
 /// emulation, and the short form (rounded; exact).
 pub const OPS_EMULATED: [u64; 2] = [43, 27];
