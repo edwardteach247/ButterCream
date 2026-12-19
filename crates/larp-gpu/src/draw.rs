@@ -4923,9 +4923,10 @@ fn find_direct_constant(
         .or_else(|| plan.direct.iter().find(|d| d.root_slot == slot))
 }
 
+#[inline(always)]
 fn direct_bytes(view: &View, end: u32) -> Option<(u64, u32)> {
-    match *view {
-        View::Constant(address, size) => Some((address, size)),
+    match view {
+        View::Constant(address, size) => Some((*address, *size)),
         _ => crate::descriptor::host::buffer_range(view)
             .map(|(address, len)| (address, len.min(u64::from(end)) as u32)),
     }
@@ -4984,7 +4985,7 @@ impl DirectSlot {
 }
 
 const DIRECT_SLOTS: usize = 1024;
-const DIRECT_HANDLE_SLOTS: usize = 512;
+const DIRECT_HANDLE_SLOTS: usize = 1024;
 
 impl DirectMemo {
     fn get(&mut self, list: (u64, u64), key: (u64, u32, u32)) -> Option<Option<u64>> {
@@ -4996,7 +4997,9 @@ impl DirectMemo {
         let want = self.generation << 1;
         let ways = self.slots.get_mut(set..set + 2)?;
         let s = ways.iter_mut().find(|s| s.tag & !1 == want && s.key == key)?;
-        s.tag |= 1;
+        if s.tag & 1 == 0 {
+            s.tag |= 1;
+        }
         Some((s.answer != DirectSlot::NONE).then_some(s.answer))
     }
 
@@ -5024,6 +5027,7 @@ impl DirectMemo {
         };
     }
 
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn get_handle(
         &mut self,
@@ -5054,7 +5058,9 @@ impl DirectMemo {
         let s = ways
             .iter_mut()
             .find(|s| (s.tag & !1) == want && s.table == table && s.entry_end == entry_end && s.rec_key == rec_key)?;
-        s.tag |= 1;
+        if s.tag & 1 == 0 {
+            s.tag |= 1;
+        }
         Some((s.answer != DirectSlot::NONE).then_some(s.answer))
     }
 
@@ -5100,14 +5106,11 @@ impl DirectMemo {
         }
     }
 
+    #[inline(always)]
     fn handle_set(table: u64, entry_end: u64) -> usize {
         let mut h = table.wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ entry_end.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
-        h ^= h >> 30;
-        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        h ^= h >> 27;
-        h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
-        h ^= h >> 31;
+        h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         ((h >> (64 - (DIRECT_HANDLE_SLOTS / 2).trailing_zeros())) as usize) * 2
     }
 
@@ -12063,17 +12066,24 @@ impl State {
         }
         let host = heap.host()?;
         let view = crate::descriptor::view_from_head(rec_i, rec_gen)?;
-        if direct_buffers_host()
-            && !matches!(view, View::Constant(..))
-            && let Some((gpu, keep)) = self.direct_buffer_view(list, d, &view, cbv)
-        {
-            if keep {
-                self.direct.put_handle(table, d.entry, end_flags, rec_i, rec_gen, gpu);
+        let (is_constant, (address, size)) = match &view {
+            &View::Constant(address, size) => (true, (address, size)),
+            view => {
+                if direct_buffers_host()
+                    && let Some((gpu, keep)) = self.direct_buffer_view(list, d, view, cbv)
+                {
+                    if keep {
+                        self.direct.put_handle(table, d.entry, end_flags, rec_i, rec_gen, gpu);
+                    }
+                    return gpu;
+                }
+                (false, direct_bytes(view, d.end)?)
             }
-            return gpu;
-        }
-        let (address, size) = direct_bytes(&view, d.end)?;
+        };
         if address == 0 || size == 0 {
+            if is_constant {
+                self.direct.put_handle(table, d.entry, end_flags, rec_i, rec_gen, None);
+            }
             return None;
         }
         let key = (address, size, end_flags);
@@ -16487,13 +16497,13 @@ impl State {
                     && b.live == live_serial
                     && b.heap == heap_key
                     && b.writes == writes
-                    && b.mirror_fresh(host, first)
                     && (!pack_t252 || !b.has_dynamic_slots || b.shift_epoch == now_shift_epoch)
                     && !b.moved_stale(now.moved)
                     && ((b.lasts_mask & LASTS_MASK_COUNTS) == 0
                         || (b.counts.buffers == now.buffers && b.counts.textures == now.textures))
                     && ((b.lasts_mask & LASTS_MASK_OPENING) == 0 || b.counts.objects == now.objects)
                     && (b.owed == 0 || !built_owes_reads(b, Reads { bits: &table_plan.named_bits, picks }))
+                    && b.mirror_fresh(host, first)
                 {
                     let owed = b.owed;
                     let len = b.word_len;

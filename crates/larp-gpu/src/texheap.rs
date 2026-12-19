@@ -200,6 +200,40 @@ fn adaptive_spare_target(env_override: Option<usize>, used_pct: Option<u32>, ava
 /// so small frame-to-frame VRAM dips never thrash spare heap create/destroy.
 const SPARE_HYSTERESIS_BYTES: u64 = 256 << 20;
 static LAST_SPARE_TARGET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LAST_MAY_GROW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Lock-free spare target safe to call while `D3D12MA::BlockVector::m_Mutex` is held
+/// (`larp_texheap_take_spare`): never invokes `cardmem::may_grow()`, `cardmem::over_target()`,
+/// or `cardmem::figures()`, which can re-enter `D3D12MA::Pool::GetEmptyBlockBytes()` and
+/// self-deadlock on the non-recursive SRWLOCK.
+fn cached_spare_target() -> usize {
+    let prev = LAST_SPARE_TARGET.load(Ordering::Relaxed);
+    if prev != 0 {
+        return prev;
+    }
+    let env = spare_target_env();
+    let figures = crate::cardmem::cached_figures();
+    let used_pct = crate::cardmem::used_target_percent();
+    let avail_ram = crate::host::available_physical_ram();
+    let is_uma = crate::host::host().and_then(|h| h.uma_classification()).unwrap_or(false);
+    let raw = adaptive_spare_target_for(env, used_pct, avail_ram, is_uma);
+    let vram_headroom_2g = figures.is_some_and(|f| f.budget.saturating_sub(f.used) >= (2u64 << 30));
+    let over_target = figures.is_some_and(|f| f.budget != 0 && f.used > f.target());
+    apply_effective_spare_guards(
+        env,
+        raw,
+        used_pct,
+        avail_ram,
+        is_uma,
+        vram_headroom_2g,
+        LAST_MAY_GROW.load(Ordering::Relaxed),
+        crate::cardmem::settling(),
+        TRIM_EXCESS.load(Ordering::Acquire) > 0,
+        over_target,
+        crate::hitch::world_frames_drawn(),
+        crate::commit_pressure::current(),
+    )
+}
 
 fn apply_spare_hysteresis(
     raw: usize,
@@ -236,6 +270,7 @@ fn effective_spare_target() -> usize {
     let raw = adaptive_spare_target_for(env, used_pct, avail_ram, is_uma);
     let vram_headroom_2g = figures.is_some_and(|f| f.budget.saturating_sub(f.used) >= (2u64 << 30));
     let may_grow = crate::cardmem::may_grow(block_size());
+    LAST_MAY_GROW.store(may_grow, Ordering::Relaxed);
     let settling = crate::cardmem::settling();
     let trim_active = TRIM_EXCESS.load(Ordering::Acquire) > 0;
     let over_target = crate::cardmem::over_target();
@@ -509,6 +544,7 @@ fn spare_pool() -> &'static Arc<SparePool> {
                 .spawn(move || {
                     let pool = worker_pool;
                     loop {
+                        let mut effective = effective_spare_target();
                         let (spec, target) = {
                             let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
@@ -555,7 +591,6 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                         continue;
                                     }
                                 }
-                                let effective = effective_spare_target();
                                 let total_heaps: usize = st.buckets.iter().map(|b| b.heaps.len()).sum();
                                 if total_heaps > effective {
                                     let has_rtds = st.buckets.iter().any(|b| is_rtds(b.spec));
@@ -624,18 +659,33 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                     None
                                 };
                                 SPARE_NEEDED.store(needed.is_some(), Ordering::Relaxed);
-                                if let Some((planned, rtds, idx, spec, target)) = needed
-                                    && crate::cardmem::may_grow(
-                                        in_flight_bytes
-                                            .saturating_add(spec.size)
-                                            .saturating_add(prewarm_headroom(planned, spec.size, rtds)),
-                                    )
-                                {
+                                if let Some((planned, rtds, idx, spec, target)) = needed {
+                                    let req_bytes = in_flight_bytes
+                                        .saturating_add(spec.size)
+                                        .saturating_add(prewarm_headroom(planned, spec.size, rtds));
+                                    // Reserve slot, drop `pool.state`, and check `cardmem::may_grow`
+                                    // strictly off-lock to prevent AB-BA deadlock with
+                                    // `D3D12MA::BlockVector::m_Mutex` (`take_spare` -> `pool.state`
+                                    // vs `may_grow` -> `look_full` -> `GetEmptyBlockBytes`).
                                     st.buckets[idx].in_flight += 1;
                                     st.warming_workers += 1;
-                                    break (spec, target);
+                                    drop(st);
+                                    if crate::cardmem::may_grow(req_bytes) {
+                                        break (spec, target);
+                                    }
+                                    st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.warming_workers = st.warming_workers.saturating_sub(1);
+                                    if let Some(b) = st.buckets.iter_mut().find(|b| b.spec == spec) {
+                                        b.in_flight = b.in_flight.saturating_sub(1);
+                                    }
+                                    if !st.garbage.is_empty() || TRIM_EXCESS.load(Ordering::Acquire) > 0 {
+                                        continue;
+                                    }
                                 }
                                 st = pool.wake.wait(st).unwrap_or_else(|e| e.into_inner());
+                                drop(st);
+                                effective = effective_spare_target();
+                                st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
                             }
                         };
                         let made_heap = if let Some(host) = crate::host::host() {
@@ -669,6 +719,7 @@ fn spare_pool() -> &'static Arc<SparePool> {
                         };
                         let mut drop_outside = None;
                         let failed = made_heap.is_none();
+                        let post_effective = if made_heap.is_some() { effective_spare_target() } else { 0 };
                         {
                             let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
                             st.warming_workers = st.warming_workers.saturating_sub(1);
@@ -676,10 +727,9 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                 b.in_flight = b.in_flight.saturating_sub(1);
                             }
                             if let Some(h) = made_heap {
-                                let effective = effective_spare_target();
                                 let total_heaps: usize = st.buckets.iter().map(|b| b.heaps.len()).sum();
                                 if TRIM_EXCESS.load(Ordering::Acquire) == 0
-                                    && total_heaps < effective
+                                    && total_heaps < post_effective
                                     && let Some(b) = st.buckets.iter_mut().find(|b| b.spec == spec)
                                     && b.heaps.len() < target
                                 {
@@ -724,8 +774,10 @@ pub extern "C" fn larp_texheap_return_heap(heap: *mut c_void, size: u64, alignme
     // SAFETY: D3D12MA transfers its single COM ownership reference to us when we return 1.
     let heap = unsafe { ID3D12Heap::from_raw(heap) };
     let spec = SpareSpec { size, alignment, flags };
-    let effective = effective_spare_target();
-    let under_target = TRIM_EXCESS.load(Ordering::Acquire) == 0 && crate::cardmem::may_grow(0);
+    // Use lock-free cached target/may_grow: `MemoryBlock::~MemoryBlock()` can execute
+    // under `D3D12MA::BlockVector::m_Mutex` write lock.
+    let effective = cached_spare_target();
+    let under_target = TRIM_EXCESS.load(Ordering::Acquire) == 0 && LAST_MAY_GROW.load(Ordering::Relaxed);
     let wake_for_garbage = {
         let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
         let total_heaps: usize = st.buckets.iter().map(|b| b.heaps.len()).sum();
@@ -783,7 +835,10 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
                 Some(cur.saturating_sub(spec.size))
             });
         }
-        let effective = effective_spare_target();
+        // Use lock-free cached target: we execute under `D3D12MA::BlockVector::m_Mutex`
+        // write lock, so calling `cardmem::may_grow()` -> `look_full()` -> `empty_bytes()`
+        // would self-deadlock on `m_Mutex`. `larp-texheap-warm` refreshes the target off-lock.
+        let effective = cached_spare_target();
         let total_planned: usize = st.buckets.iter().map(|b| b.heaps.len() + b.in_flight).sum();
         let has_rtds = st.buckets.iter().any(|b| is_rtds(b.spec));
         let cap = bucket_target(spec, effective, has_rtds);
@@ -823,7 +878,7 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
                     size_mb = size >> 20,
                     alignment,
                     flags = format_args!("{flags:#x}"),
-                    may_grow = crate::cardmem::may_grow(size),
+                    may_grow = LAST_MAY_GROW.load(Ordering::Relaxed),
                     "texheap_spare_miss: synchronous CreateHeap fallback"
                 );
             }

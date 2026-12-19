@@ -1,9 +1,9 @@
 // d9fcb8a4425fc59b, pixel: PS_DeferredTexturedStdNC variant (foliage / terrain / world deferred G-buffer).
-// Sibling of 43fc2af1f70920f1 with 80-byte UserData (`base = ud[4].y`) and camOffset CBV at `tabB + 320u`.
+// Sibling of 43fc2af1f70920f1 with 16-dword UserData (matching host binding; LARP_USER_ZERO defaults OFF) and camOffset CBV at `tabB + 320u`.
 //
 // Interface (matches translation 1:1):
-// - b1, space0: UserData (20 dwords / 80 bytes): base = ud[4].y,
-//               tabA = ud[base + 2].x, tabB = ud[base + 2].y, tabC = ud[base + 2].z, matOff = ud[base + 3].z
+// - b1, space0: UserData (16 dwords / 64 bytes):
+//               tabA = ud[2].x, tabB = ud[2].y, tabC = ud[2].z, matOff = ud[3].z
 // - t252, space1: descriptor table slot lists
 // - t253, space1: per-slot raw buffer view byte shifts
 // - SamplerDescriptorHeap[67] and SamplerDescriptorHeap[82]
@@ -21,7 +21,7 @@
 
 cbuffer UserData : register(b1, space0)
 {
-    uint4 ud[5];
+    uint4 ud[4];
 };
 
 ByteAddressBuffer t_tables : register(t252, space1);
@@ -88,11 +88,10 @@ struct PSOutput
 
 PSOutput main(PSInput input)
 {
-    const uint base   = ud[4].y;
-    const uint tabA4  = (ud[base + 2u].x >> 5u) << 2u;
-    const uint tabB4  = (ud[base + 2u].y >> 5u) << 2u;
-    const uint tabC4  = (ud[base + 2u].z >> 5u) << 2u;
-    const uint matOff = ud[base + 3u].z;
+    const uint tabA4  = (ud[2].x >> 5u) << 2u;
+    const uint tabB4  = (ud[2].y >> 5u) << 2u;
+    const uint tabC4  = (ud[2].z >> 5u) << 2u;
+    const uint matOff = ud[3].z;
 
     // 1. Temporal Interleaved Gradient Noise + LOD dither discard #1.
     uint frameBase;
