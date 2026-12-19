@@ -357,12 +357,18 @@ pub fn run(
     };
     larp_loader::report_crashes();
     larp_loader::report_fixup_misses(image.base(), &source_hash);
-    if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|v| v == "1") {
-        if larp_loader::enable_parachute_guard(&hash, image.base()) {
-            tracing::info!("parachute mission guard enabled (LARP_PARACHUTE_GUARD=1)");
+    if larp_loader::enable_parachute_guard(&hash, image.base()) {
+        if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|v| v == "1") {
+            tracing::info!(
+                "null guards: parachute mission, Script VM (+0x3de5030/+0x3de5cea/+0x3de5f4f), and entity-search (+0x4aad563) VEH guards armed"
+            );
         } else {
-            tracing::warn!("parachute mission guard unavailable for this title image");
+            tracing::info!(
+                "null guards: Script VM (+0x3de5030/+0x3de5cea/+0x3de5f4f) and entity-search (+0x4aad563) VEH guards armed"
+            );
         }
+    } else if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|v| v == "1") {
+        tracing::warn!("parachute mission guard unavailable for this title image");
     }
     let crash_log = temp.with_file_name("crashes.log");
     crate::set_oom_crash_log(&crash_log);
@@ -498,6 +504,8 @@ pub fn run(
     crate::weather::install(&hash, image.base(), image.info().size_of_image as usize);
     // 13 non-weather retail 1.0.2.1 logic fixes (default ON; LARP_TITLEFIXES=0 disables).
     crate::titlefixes::install(&hash, image.base(), image.info().size_of_image as usize);
+    // Retail 1.0.2.1 NULL-pointer crash-guard detours (`+0x542fc00`, `+0x4bebb5b`; LARP_NULL_GUARDS=0 disables).
+    crate::titlefixes::install_null_pointer_guards(&hash, image.base(), image.info().size_of_image as usize);
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
