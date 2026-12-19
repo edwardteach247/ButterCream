@@ -148,7 +148,7 @@ fn described(relation: u32) -> Option<Vec<Vec<u8>>> {
         }
         at += size;
     }
-    Some(entries)
+    (at == bytes.len()).then_some(entries)
 }
 
 /// The `n` bytes of `bytes` at `at` as a number.
@@ -239,6 +239,90 @@ pub(super) fn detect_dual_ccd_masks(caches: &[(u64, u64)], fast: u64, allowed: u
     (ccd0.count_ones() >= 8 && ccd1.count_ones() >= 8).then_some((ccd0, ccd1))
 }
 
+/// Validates whether `cores` and L3 `caches` form two equal-size, equal-width,
+/// whole-core, non-overlapping L3 domains suitable for `SplitL3` placement
+/// (`04-jaxe 156c200` guard against unequal-L3 X3D/Zen5c mobile layouts, clipped
+/// SMT siblings, zero-sized cache descriptors, and mixed core classes).
+#[allow(dead_code)]
+pub(super) fn validate_split_l3_topology(
+    allowed: u64,
+    cores: &[(u8, u64)],
+    caches: &[(u64, u64)],
+) -> Option<[u64; 2]> {
+    if allowed == 0 || cores.is_empty() {
+        return None;
+    }
+    let mut visible_cores: Vec<(u8, u64)> = Vec::new();
+    let mut covered = 0u64;
+    for &(class, mask) in cores {
+        if mask & allowed == 0 {
+            continue;
+        }
+        // Reject process masks that clip an SMT sibling or overlapping core records.
+        if mask & allowed != mask || covered & mask != 0 {
+            return None;
+        }
+        covered |= mask;
+        visible_cores.push((class, mask));
+    }
+    if covered != allowed {
+        return None;
+    }
+    let first_class = visible_cores[0].0;
+    let first_width = visible_cores[0].1.count_ones();
+    if visible_cores
+        .iter()
+        .any(|&(class, mask)| class != first_class || mask.count_ones() != first_width)
+    {
+        return None;
+    }
+    let visible_caches: Vec<(u64, u64)> = caches
+        .iter()
+        .copied()
+        .filter(|&(_, mask)| mask & allowed != 0)
+        .collect();
+    let [(bytes_a, a), (bytes_b, b)] = visible_caches.as_slice() else {
+        return None;
+    };
+    if *bytes_a == 0 || bytes_a != bytes_b {
+        return None;
+    }
+    let (a, b) = (*a & allowed, *b & allowed);
+    if a.count_ones() < 4
+        || b.count_ones() < 4
+        || a & b != 0
+        || a | b != allowed
+        || a.count_ones() != b.count_ones()
+    {
+        return None;
+    }
+    if visible_cores
+        .iter()
+        .any(|&(_, mask)| mask & a != 0 && mask & b != 0)
+    {
+        return None;
+    }
+    Some([a, b])
+}
+
+/// Validates mixed-class fast-core L3 cache coverage (`04-jaxe 156c200`):
+/// rejects zero-sized L3 entries or uneven cache coverage across `fast` cores
+/// (e.g., mobile Zen 5 + Zen 5c or incomplete BIOS cache tables).
+fn fast_l3_coverage_ok(caches: &[(u64, u64)], fast: u64) -> bool {
+    if fast == 0 {
+        return false;
+    }
+    if caches.iter().any(|&(size, mask)| size == 0 && mask & fast != 0) {
+        return false;
+    }
+    let covering: Vec<(u64, u64)> = caches
+        .iter()
+        .copied()
+        .filter(|&(size, mask)| size != 0 && mask & fast != 0)
+        .collect();
+    covering.is_empty() || largest_cache_mask(&covering, fast) == fast
+}
+
 /// Returns `(ccd0_preferred, ccd1_secondary)` on dual-CCD AMD CPUs when
 /// `LARP_CORES=fast` is active, or `None` on single-CCD / Intel hybrid hosts.
 pub(super) fn dual_ccd_masks() -> Option<(u64, u64)> {
@@ -264,7 +348,13 @@ pub(super) fn dual_ccd_masks() -> Option<(u64, u64)> {
         let caches: Vec<(u64, u64)> = described(CACHE)
             .unwrap_or_default()
             .iter()
-            .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
+            .filter(|entry| {
+                entry.len() >= ENTRY
+                    && entry[8] == 3
+                    && word(entry, 48, 2) == 0
+                    && single_group_cache(entry)
+                    && word(entry, 12, 4) != 0
+            })
             .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
             .collect();
         detect_dual_ccd_masks(&caches, fast, allowed as u64)
@@ -283,13 +373,29 @@ fn better() -> Option<u64> {
     let cores = classed_cores().ok()?;
     let fastest = cores.iter().map(|core| core.0).max()?;
     let fast = cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1);
+    let all_mask = cores.iter().fold(0u64, |all, core| all | core.1);
     // (size, the processors under it) of each third-level cache over them.
-    let caches: Vec<(u64, u64)> = described(CACHE)
+    let raw_caches: Vec<(u64, u64)> = described(CACHE)
         .unwrap_or_default()
         .iter()
-        .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
+        .filter(|entry| {
+            entry.len() >= ENTRY
+                && entry[8] == 3
+                && word(entry, 48, 2) == 0
+                && single_group_cache(entry)
+        })
         .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
         .filter(|cache| cache.1 & fast != 0)
+        .collect();
+    if fast != all_mask && !fast_l3_coverage_ok(&raw_caches, fast) {
+        tracing::info!(
+            "thread placement: uneven or unknown L3 cache coverage over fastest core class; leaving threads unbound"
+        );
+        return None;
+    }
+    let caches: Vec<(u64, u64)> = raw_caches
+        .into_iter()
+        .filter(|&(size, _)| size != 0)
         .collect();
     let under = largest_cache_mask(&caches, fast);
     Some(if under & fast != 0 { under & fast } else { fast })
@@ -1924,5 +2030,38 @@ mod tests {
         assert!(!validate_group_affinity(1, 0));
         assert!(validate_group_affinity(1, 2));
         assert!(!validate_group_affinity(2, 2));
+    }
+
+    #[test]
+    fn split_l3_guard_rejects_unequal_x3d_zen5c_clipped_and_inconsistent_layouts() {
+        use super::{fast_l3_coverage_ok, validate_split_l3_topology};
+        let smt16: Vec<(u8, u64)> = (0..16).map(|i| (0, 3u64 << (i * 2))).collect();
+        // Symmetric dual-CCD (e.g. 9950X): accepted.
+        assert_eq!(
+            validate_split_l3_topology(0xffff_ffff, &smt16, &[(32 << 20, 0xffff), (32 << 20, 0xffff_0000)]),
+            Some([0xffff, 0xffff_0000])
+        );
+        // Unequal dual-CCD X3D (e.g. 9950X3D 96 MiB + 32 MiB): rejected for equal SplitL3.
+        assert_eq!(
+            validate_split_l3_topology(0xffff_ffff, &smt16, &[(96 << 20, 0xffff), (32 << 20, 0xffff_0000)]),
+            None
+        );
+        // Unknown zero-size L3, overlapping masks, partial coverage, clipped SMT sibling: rejected.
+        assert_eq!(validate_split_l3_topology(0xffff_ffff, &smt16, &[(0, 0xffff), (0, 0xffff_0000)]), None);
+        assert_eq!(validate_split_l3_topology(0xffff_ffff, &smt16, &[(32, 0x1ffff), (32, 0xffff_0000)]), None);
+        assert_eq!(validate_split_l3_topology(0x0f0f_0f0f, &smt16, &[(32, 0xffff), (32, 0xffff_0000)]), None);
+        assert_eq!(validate_split_l3_topology(0x5555_5555, &smt16, &[(32, 0xffff), (32, 0xffff_0000)]), None);
+        // Mixed Zen 5 + Zen 5c core classes: rejected for SplitL3; uneven fast L3 rejected.
+        let mut zen5_5c: Vec<(u8, u64)> = (0..12).map(|i| (0, 3u64 << (i * 2))).collect();
+        for core in &mut zen5_5c[..4] {
+            core.0 = 1;
+        }
+        assert_eq!(
+            validate_split_l3_topology(0x00ff_ffff, &zen5_5c, &[(16 << 20, 0x00ff), (8 << 20, 0xffff00)]),
+            None
+        );
+        assert!(fast_l3_coverage_ok(&[(16 << 20, 0x00ff)], 0x00ff));
+        assert!(!fast_l3_coverage_ok(&[(0, 0x00ff)], 0x00ff));
+        assert!(!fast_l3_coverage_ok(&[(16 << 20, 0x000f), (8 << 20, 0x00f0)], 0x00ff));
     }
 }

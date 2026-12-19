@@ -366,6 +366,31 @@ const UNBUFFERED_MIN_SECTOR: usize = 4096;
 const UNBUFFERED_MAX_SECTOR: usize = 64 * 1024;
 /// Maximum retained byte capacity of the per-thread unbuffered alignment scratch buffer.
 const UNBUFFERED_SCRATCH_CAP: usize = 4 << 20;
+/// Maximum payload size eligible for a one-shot unbuffered-to-buffered fallback retry (`V6-A9`).
+const UNBUFFERED_RETRY_MAX_BYTES: usize = 4 << 20;
+/// Per-archive and process-wide idle reopened reader handle caps (`OPEN_LIMIT = 64`, `V6-C2`).
+const MAX_IDLE_READERS_PER_FILE: usize = 16;
+const READER_OPEN_LIMIT: usize = 64;
+static IDLE_READER_HANDLES: AtomicUsize = AtomicUsize::new(0);
+
+fn try_acquire_idle_slot(counter: &AtomicUsize, limit: usize) -> bool {
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            (cur < limit).then_some(cur + 1)
+        })
+        .is_ok()
+}
+
+fn is_unbuffered_unsupported(error: &std::io::Error) -> bool {
+    // Win32: 1=ERROR_INVALID_FUNCTION, 27=ERROR_SECTOR_NOT_FOUND,
+    // 50=ERROR_NOT_SUPPORTED, 87=ERROR_INVALID_PARAMETER.
+    is_invalid_parameter(error) || matches!(error.raw_os_error(), Some(1 | 27 | 50))
+}
+
+#[inline]
+fn should_retry_unbuffered_as_buffered(len: usize) -> bool {
+    len > 0 && len <= UNBUFFERED_RETRY_MAX_BYTES
+}
 /// Mirrors `ioring::read_on_ring`'s `REG_BOUNCE_SMALL_MAX`: unbuffered `IoRing`
 /// single reads strictly above this bypass `reg_bounce` (which is not sector-aligned).
 const IORING_REG_BOUNCE_MAX: usize = 64 * 1024;
@@ -997,7 +1022,7 @@ impl File {
                 self.mark_unbuffered_ok();
                 true
             }
-            Err(error) if is_invalid_parameter(&error) => {
+            Err(error) if is_unbuffered_unsupported(&error) => {
                 self.disable_unbuffered(&error);
                 false
             }
@@ -1009,6 +1034,9 @@ impl File {
         let low = !foreground && low_io_priority_enabled();
         let pool = if low { &self.readers_low } else { &self.readers };
         if let Some(reader) = pool.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            let _ = IDLE_READER_HANDLES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                Some(c.saturating_sub(1))
+            });
             return Some((reader, low));
         }
         if self.no_readers.load(Ordering::Relaxed) {
@@ -1028,7 +1056,13 @@ impl File {
 
     fn return_reader(&self, reader: std::fs::File, low: bool) {
         let pool = if low { &self.readers_low } else { &self.readers };
-        pool.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
+        let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() < MAX_IDLE_READERS_PER_FILE
+            && try_acquire_idle_slot(&IDLE_READER_HANDLES, READER_OPEN_LIMIT)
+        {
+            guard.push(reader);
+        }
+        // Otherwise drop `reader` immediately to stay within `READER_OPEN_LIMIT`.
     }
 }
 
@@ -1231,6 +1265,13 @@ impl Drop for File {
             ioring::on_file_closed_handle(ov.as_raw_handle().cast::<c_void>());
         }
         ioring::on_file_closed_handle(self.file.as_raw_handle().cast::<c_void>());
+        let dropped_readers = self.readers.get_mut().unwrap_or_else(|e| e.into_inner()).len()
+            + self.readers_low.get_mut().unwrap_or_else(|e| e.into_inner()).len();
+        if dropped_readers > 0 {
+            let _ = IDLE_READER_HANDLES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                Some(c.saturating_sub(dropped_readers))
+            });
+        }
     }
 }
 
@@ -4744,7 +4785,7 @@ fn read_unbuffered_aligned(
                 }
                 waited = 0;
             }
-            Err(error) if is_invalid_parameter(&error) => {
+            Err(error) if is_unbuffered_unsupported(&error) => {
                 entry.disable_unbuffered(&error);
                 return None;
             }
@@ -4793,7 +4834,18 @@ fn read_entry_into(entry: &File, offset: u64, out: &mut [u8], use_ioring: bool) 
     }
     let foreground = READ_FOREGROUND.get();
     if let Some(res) = read_from_unbuffered(entry, offset, out, use_ioring, foreground) {
-        return res;
+        if res.is_ok() || !should_retry_unbuffered_as_buffered(out.len()) {
+            return res;
+        }
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                path = %entry.path,
+                len = out.len(),
+                err = ?res.err(),
+                "dstorage: unbuffered read <=4 MiB failed; retrying once on buffered handle (said once)"
+            );
+        }
     }
     let ov_handle = entry.overlapped_for(foreground);
     let use_overlapped = !use_ioring && overlapped_io_enabled() && ov_handle.is_some();
@@ -5785,5 +5837,25 @@ mod queue_tests {
         assert_eq!(checked_read_offset(u64::MAX, 1), Err(E_INVALIDARG));
         assert_eq!(alloc_zeroed(usize::MAX), Err(E_OUTOFMEMORY));
         assert!(reuse::Slot::fresh().try_get(usize::MAX).is_err());
+    }
+
+    #[test]
+    fn open_limit_slot_cap_and_unbuffered_retry_guards() {
+        let counter = AtomicUsize::new(0);
+        for _ in 0..READER_OPEN_LIMIT {
+            assert!(try_acquire_idle_slot(&counter, READER_OPEN_LIMIT));
+        }
+        assert!(!try_acquire_idle_slot(&counter, READER_OPEN_LIMIT));
+        assert_eq!(counter.load(Ordering::Relaxed), READER_OPEN_LIMIT);
+
+        assert!(is_unbuffered_unsupported(&std::io::Error::from_raw_os_error(87)));
+        assert!(is_unbuffered_unsupported(&std::io::Error::from_raw_os_error(1)));
+        assert!(is_unbuffered_unsupported(&std::io::Error::from_raw_os_error(27)));
+        assert!(is_unbuffered_unsupported(&std::io::Error::from_raw_os_error(50)));
+        assert!(!is_unbuffered_unsupported(&std::io::Error::from_raw_os_error(5)));
+
+        assert!(!should_retry_unbuffered_as_buffered(0));
+        assert!(should_retry_unbuffered_as_buffered(4 << 20));
+        assert!(!should_retry_unbuffered_as_buffered((4 << 20) + 1));
     }
 }
