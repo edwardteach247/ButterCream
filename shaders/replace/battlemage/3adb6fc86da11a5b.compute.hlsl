@@ -873,8 +873,8 @@ void comp_main()
                                         if (_q1_traced)
                                         {
                                             _q1_hit = _q1.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-#ifndef LARP_COMMITTED_GUARD
                                             _q1_t = _q1.CommittedRayT();
+#ifndef LARP_COMMITTED_GUARD
                                             _q1_front = _q1.CommittedTriangleFrontFace();
                                             _q1_bary = _q1.CommittedTriangleBarycentrics();
                                             _q1_contribution = _q1_hit ? _q1.CommittedInstanceContributionToHitGroupIndex() : 0u;
@@ -884,7 +884,6 @@ void comp_main()
 #else /* LARP_COMMITTED_GUARD */
                                             [branch] if (_q1_hit)
                                             {
-                                                _q1_t = _q1.CommittedRayT();
                                                 _q1_front = _q1.CommittedTriangleFrontFace();
                                                 _q1_bary = _q1.CommittedTriangleBarycentrics();
                                                 _q1_contribution = _q1.CommittedInstanceContributionToHitGroupIndex();
@@ -1366,14 +1365,7 @@ void comp_main()
                                     if (_q2_traced)
                                     {
                                         _q2_hit = _q2.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-#ifndef LARP_COMMITTED_GUARD
                                         _q2_t = _q2.CommittedRayT();
-#else /* LARP_COMMITTED_GUARD */
-                                        [branch] if (_q2_hit)
-                                        {
-                                            _q2_t = _q2.CommittedRayT();
-                                        }
-#endif /* LARP_COMMITTED_GUARD */
                                     }
                                     _7758 = _q2_hit ? asuint(_q2_t) : 1176256512u;
                                     _7759 = _6529;
@@ -1565,14 +1557,7 @@ void comp_main()
                                         if (_q3_traced)
                                         {
                                             _q3_hit = _q3.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-#ifndef LARP_COMMITTED_GUARD
                                             _q3_t = _q3.CommittedRayT();
-#else /* LARP_COMMITTED_GUARD */
-                                            [branch] if (_q3_hit)
-                                            {
-                                                _q3_t = _q3.CommittedRayT();
-                                            }
-#endif /* LARP_COMMITTED_GUARD */
                                         }
                                         _10619 = _q3_hit ? asuint(_q3_t) : 1176256512u;
                                         _10620 = _9390;
