@@ -7793,15 +7793,44 @@ pub fn packed_t252_enabled() -> bool {
 }
 
 /// Phase 20C: dedicated single-use non-loop LDS banks for wave64-on-wave32 `exchange_halves`
-/// and `gone_site` (`LARP_PINGPONG_EXCHANGE`, default ON), eliminating 50% of `group_sync`
-/// barriers outside loops.
+/// and `gone_site` (`LARP_PINGPONG_EXCHANGE=0|1|auto`, default `auto` -> ON), eliminating 50% of
+/// `group_sync` barriers outside loops.
+///
+/// Audit notes (V6-D1):
+/// - Bank indexing in `exchange_bank_pair` (`pair0 + next * stride`, `stride = 2 * exchange_lanes * waves`)
+///   and `gone_site` (`own0 + next * stride`, `stride = group.div_ceil(32)`) is disjoint across waves,
+///   banks, guest LDS, `batch_slots`, `halves`, `scan`, and `alloc_exchange_slot`, and single-use banks
+///   are gated on `!in_loop[ir_b]` (Tarjan SCC). `flush_active_exchanges` (`batch.len() == 1`) falls back
+///   conservatively to `single_use = false` when `at` is not yet mapped to an IR block.
+/// - Note for A/B (`CS_IrradianceCache_Shade` & NVIDIA Wave32 reflection ghosting): `exchange_pp`
+///   currently reserves up to 16 extra banks (<= 256 dwords / 1 KiB) unconditionally even with 0
+///   non-loop exchange sites (unlike `gone_pp`, which counts `non_loop_ask`). Use
+///   `LARP_PINGPONG_EXCHANGE=0` vs `1` to isolate occupancy vs barrier-elimination effects.
 pub fn pingpong_exchange_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        !std::env::var("LARP_PINGPONG_EXCHANGE")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+        pingpong_exchange_from(std::env::var("LARP_PINGPONG_EXCHANGE").ok().as_deref())
     })
+}
+
+fn pingpong_exchange_from(raw: Option<&str>) -> bool {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("auto") | Some("") | None | Some(_) => true,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pingpong_exchange_override_parses_0_1_auto() {
+    for off in ["0", "off", "OFF", "false", "no", " 0 "] {
+        assert!(!pingpong_exchange_from(Some(off)), "expected off for {off:?}");
+    }
+    for on in ["1", "on", "ON", "true", "yes", "auto", "AUTO", "", " 1 "] {
+        assert!(pingpong_exchange_from(Some(on)), "expected on for {on:?}");
+    }
+    assert!(pingpong_exchange_from(None));
 }
 
 #[cfg(test)]
