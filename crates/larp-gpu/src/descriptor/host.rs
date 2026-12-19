@@ -28,7 +28,7 @@ use crate::shadow::{BufferFailure, Shadow};
 /// or `VIEW_INTEGER` (`31`).
 pub(crate) const SLOT_STRIDE_CBV: u32 = larp_shader::emit::VIEW_CONSTANT;
 
-const MADE_STRIPES: usize = 1024;
+const MADE_STRIPES: usize = 4096;
 const KEPT_STRIPES: usize = 256;
 
 /// Fibonacci multiplicative hash (`0x9e37_79b1`) to spread power-of-two strided
@@ -41,8 +41,8 @@ const fn kept_stripe(idx: usize) -> usize {
 
 #[inline]
 const fn made_stripe(index: u32) -> usize {
-    debug_assert!(MADE_STRIPES == 1024);
-    (index.wrapping_mul(0x9e37_79b1) >> 22) as usize
+    debug_assert!(MADE_STRIPES == 4096);
+    (index.wrapping_mul(0x9e37_79b1) >> 20) as usize
 }
 
 #[repr(align(64))]
