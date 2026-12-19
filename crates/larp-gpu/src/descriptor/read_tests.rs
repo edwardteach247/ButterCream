@@ -1,10 +1,11 @@
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{Sender, channel};
 use std::time::Duration;
 
 #[derive(Debug, PartialEq)]
 enum Step {
-    Slept { spins: u32, duration: Duration },
+    Parked { spins: u32 },
     Copied,
 }
 
@@ -30,12 +31,15 @@ pub(super) fn spin_loop() {
     SPINS.set(SPINS.get().saturating_add(1));
 }
 
-pub(super) fn sleep(duration: Duration) {
-    std::thread::sleep(duration);
-    pause_at(Step::Slept {
-        spins: SPINS.replace(0),
-        duration,
-    });
+pub(super) fn park(stripe: &AtomicU64, observed: u64) {
+    let instrumented = STEPS.with_borrow(|steps| steps.is_some());
+    if instrumented {
+        pause_at(Step::Parked {
+            spins: SPINS.replace(0),
+        });
+    } else {
+        super::wait_for_writer(stripe, observed);
+    }
 }
 
 pub(super) fn read_words<const N: usize>(handle: u64) -> [u32; N] {
@@ -70,14 +74,8 @@ fn contended_reader_retries_until_the_record_is_published() {
         });
 
         let (step, resume) = next();
-        assert_eq!(
-            step,
-            Step::Slept {
-                spins: 256,
-                duration: Duration::from_millis(1)
-            }
-        );
-        // SAFETY: the reader is paused after sleeping. Finish the partial record.
+        assert_eq!(step, Step::Parked { spins: 32 });
+        // SAFETY: the reader is paused at the park checkpoint. Finish the partial record.
         unsafe { record.write(first) };
         drop(writer);
         drop(resume);
