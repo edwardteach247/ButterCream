@@ -41,14 +41,13 @@ use windows::core::Interface;
 use crate::host::FastMap;
 use crate::resource::HostTexture;
 
-/// Backing span `(space, start, end)` for parallel clear batching, or `None`
-/// when unknown (conservatively treated as overlapping every other span).
-#[allow(dead_code)]
+/// Backing span `(space, start, end)` for parallel clear batching and
+/// RenderGraph alias-safe `SYNC_SPLIT` hoisting, or `None` when unknown
+/// (conservatively treated as overlapping every other span).
 pub(crate) type Span = Option<(u64, u64, u64)>;
 
 /// Namespace bit separating dedicated committed `ID3D12Resource` pointers from
 /// shared `poolheap` `ID3D12Heap` pointers (user-mode Win64 pointers leave bit 63 clear).
-#[allow(dead_code)]
 const COMMITTED_SPACE_BIT: u64 = 1u64 << 63;
 
 /// Span for a dedicated committed texture (never aliased with another resource):
@@ -56,7 +55,6 @@ const COMMITTED_SPACE_BIT: u64 = 1u64 << 63;
 /// subresource ranges on the same resource get exact `[first, end)` subresource
 /// indices, while non-contiguous multi-slice partial mip ranges conservatively
 /// span `[0, total_subresources)`.
-#[allow(dead_code)]
 pub(crate) fn committed_span(res_raw: u64, total_mips: u32, total_slices: u32, sub: [u32; 6]) -> Span {
     if res_raw == 0 {
         return None;
@@ -74,34 +72,71 @@ pub(crate) fn committed_span(res_raw: u64, total_mips: u32, total_slices: u32, s
     }
 }
 
-/// Span for a `poolheap`-placed texture. Textures on different `ID3D12Heap`s
-/// are guaranteed disjoint, whereas two placed textures sharing one
-/// `ID3D12Heap` conservatively overlap `[0, u64::MAX)` because `poolheap.rs`
-/// does not yet expose exact per-resource `(heap, offset, size)` ranges.
-/// Retained (not wired into `apply_side_effects_after`) until `poolheap`
-/// exposes exact placement spans, because slab-wide `[0, u64::MAX)` falsely
-/// collides disjoint textures in the same 128 MiB slab.
-#[allow(dead_code)]
+/// Exact byte-range span for a `poolheap`-placed texture `(heap_raw, start, end)`.
+/// Disjoint sub-allocations inside the same 128 MiB alias slab do not `meet`,
+/// while overlapping or touching-misordered ranges collide accurately.
+#[inline]
+pub(crate) fn pooled_exact_span(heap_raw: usize, start: u64, end: u64) -> Span {
+    (heap_raw != 0 && start < end).then_some(((heap_raw as u64) & !COMMITTED_SPACE_BIT, start, end))
+}
+
+/// Conservative slab-wide span for a `poolheap`-placed texture whose exact
+/// `(offset, size)` placement span is unavailable: distinct `ID3D12Heap`s remain
+/// disjoint while two resources on the same heap conservatively overlap `[0, u64::MAX)`.
 pub(crate) fn pooled_span(heap_raw: Option<usize>) -> Span {
     heap_raw.filter(|&h| h != 0).map(|h| ((h as u64) & !COMMITTED_SPACE_BIT, 0, u64::MAX))
 }
 
 /// Computes the backing `(heap/resource, start, end)` span of `host_tex` for
-/// subresource range `sub`.
-#[allow(dead_code)]
+/// subresource range `sub`, preferring exact zero-COM `poolheap::span_of`
+/// placement ranges over slab-wide `heap_of` fallback.
 pub(crate) fn resource_span(host_tex: &HostTexture, sub: [u32; 6]) -> Span {
     if !host_tex.aliased() {
         let (_, _, _, _, mips, slices) = host_tex.desc_meta();
         committed_span(host_tex.texture.as_raw() as u64, mips, slices, sub)
+    } else if let Some((heap_raw, start, end)) = crate::poolheap::span_of(&host_tex.texture) {
+        pooled_exact_span(heap_raw, start, end)
     } else {
         pooled_span(crate::poolheap::heap_of(&host_tex.texture))
     }
 }
 
+/// Zero-COM-call resource-level backing span for RenderGraph dependency checks:
+/// committed resources get their own disjoint namespace, pooled resources get
+/// their exact `poolheap::span_of` byte span, and untracked aliased resources
+/// fail closed (`None`) without issuing `GetPrivateData`.
+#[inline]
+pub(crate) fn fast_resource_backing_span(host_tex: &HostTexture) -> Span {
+    let raw = host_tex.texture.as_raw() as u64;
+    if raw == 0 {
+        return None;
+    }
+    if !host_tex.aliased() {
+        Some((raw | COMMITTED_SPACE_BIT, 0, u64::MAX))
+    } else if let Some((heap_raw, start, end)) = crate::poolheap::span_of(&host_tex.texture) {
+        pooled_exact_span(heap_raw, start, end)
+    } else {
+        None
+    }
+}
+
+/// Zero-COM-call lookup of an already-tracked `poolheap` placement span from a
+/// live raw `ID3D12Resource` pointer (`None` if untracked or null, failing closed).
+#[inline]
+pub(crate) fn pooled_span_from_raw(res_raw: *mut core::ffi::c_void) -> Span {
+    if (res_raw as usize) < 0x10000 {
+        return None;
+    }
+    // SAFETY: `poolheap::span_of` only reads `Interface::as_raw()` without
+    // dereferencing any COM vtable slot, and `from_raw_borrowed` never touches refcounts.
+    let borrowed = unsafe { windows::Win32::Graphics::Direct3D12::ID3D12Resource::from_raw_borrowed(&res_raw) }?;
+    let (heap_raw, start, end) = crate::poolheap::span_of(borrowed)?;
+    pooled_exact_span(heap_raw, start, end)
+}
+
 /// Whether two spans may share backing bytes: unknown spans (`None`) always may;
 /// known spans meet iff they share `space` and their half-open ranges overlap.
 #[inline]
-#[allow(dead_code)]
 pub(crate) fn meet(a: Span, b: Span) -> bool {
     match (a, b) {
         (Some((sa, a0, a1)), Some((sb, b0, b1))) => sa == sb && a0 < b1 && b0 < a1,
@@ -112,7 +147,6 @@ pub(crate) fn meet(a: Span, b: Span) -> bool {
 /// Splits `0..n` into order-preserving contiguous runs whose members do not
 /// `meet` each other: a member opens a new run when it meets any earlier member
 /// of the current run. Reuses `out`'s allocation.
-#[allow(dead_code)]
 pub(crate) fn runs_apart_into(n: usize, meets: impl Fn(usize, usize) -> bool, out: &mut Vec<Range<usize>>) {
     out.clear();
     let mut start = 0;
@@ -868,7 +902,6 @@ pub(crate) fn classify_and_record(
 
 /// Notes one parallel clear/copy batch split (only records when [`active`]).
 #[inline]
-#[allow(dead_code)]
 pub(crate) fn note_batch(items: usize, runs: usize) {
     if active() {
         CNT_BATCH_ITEMS.fetch_add(items as u64, Ordering::Relaxed);
