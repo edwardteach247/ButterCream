@@ -2375,7 +2375,7 @@ impl State {
     /// The arena page of `address`, if it lies in the arena.
     fn page_of(&self, address: usize) -> Option<u32> {
         let off = address.checked_sub(self.base)?;
-        let page = (off / PAGE) as u32;
+        let page = u32::try_from(off / PAGE).ok()?;
         (page < self.pages).then_some(page)
     }
 
@@ -2829,6 +2829,7 @@ impl State {
                 || (lowered && t.lend(charge))
         });
         if !fits {
+            t.starve();
             refuse(REFUSED_BUDGET, PAGE as u64);
             return Err(TakeErr::Room);
         }
@@ -2901,7 +2902,7 @@ impl State {
         self.index(page, self.small[&page], false);
         self.small.remove(&page);
         self.give_with_cap(page, 0, 1, s.had_piece, warm_cap);
-        t.set_used(t.used().wrapping_sub(PAGE as u64));
+        t.set_used(t.used().saturating_sub(PAGE as u64));
         self.counted = self.counted.saturating_sub(PAGE as u64);
         add(SMALL_EMPTIED, 1);
         let at = self.address(page);
@@ -3211,22 +3212,23 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8, warm_cap: usize) -> (Handed
         breach(format_args!("alloc_map: chunk count overflow"));
         return (Handed::Breach, PendingBatch::empty());
     };
+    if count == 0 {
+        // A header-only map has no first destination to read at offset 24 (`63-sixseven 18e75e5`).
+        return (Handed::Done, PendingBatch::empty());
+    }
     // SAFETY: as above.
     let size = |i: usize| unsafe { chunk(map, i).add(2).read_unaligned() };
-    let (mut slots, mut blocks) = (0u64, 0u64);
+    // W12A-13 (`04-jaxe 519df9f`, VODKA 7bb21547 / Larp #2411): reserve ONLY whole
+    // blocks (`bytes >= BIG`) upfront so phone/map UI small-slot allocations can fit
+    // existing already-paid small pages in `self.runs` even when the pool stands at budget.
+    let mut blocks = 0u64;
     for i in 0..count {
         let s = size(i);
-        if s < BIG {
-            let Some(rounded_slot) = s.checked_add(4095).map(|v| v & !4095) else {
-                breach(format_args!("alloc_map: small chunk {s:#x} overflow"));
+        if s >= BIG {
+            if s > (PAGE as u64) << MAX_ORDER {
+                breach(format_args!("alloc_map: block chunk {s:#x} exceeds maximum buddy order"));
                 return (Handed::Breach, PendingBatch::empty());
-            };
-            let Some(next) = slots.checked_add(rounded_slot) else {
-                breach(format_args!("alloc_map: small chunks total overflow"));
-                return (Handed::Breach, PendingBatch::empty());
-            };
-            slots = next;
-        } else {
+            }
             let Some(r) = round64k_checked(s) else {
                 breach(format_args!("alloc_map: block chunk {s:#x} overflow"));
                 return (Handed::Breach, PendingBatch::empty());
@@ -3238,25 +3240,22 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8, warm_cap: usize) -> (Handed
             blocks = next;
         }
     }
-    let Some(slots_rounded) = round64k_checked(slots) else {
-        breach(format_args!("alloc_map: slots_rounded overflow"));
-        return (Handed::Breach, PendingBatch::empty());
-    };
-    let Some(total) = blocks.checked_add(slots_rounded) else {
-        breach(format_args!("alloc_map: total overflow"));
-        return (Handed::Breach, PendingBatch::empty());
-    };
     t.settle();
     let before = t.loans();
-    let Some(next_used) = t.used().checked_add(total) else {
-        t.starve();
-        refuse(REFUSED_BUDGET, total);
-        return (Handed::RefusedBudget, PendingBatch::empty());
-    };
-    if next_used > t.budget() && !t.lend(total) {
-        t.starve();
-        refuse(REFUSED_BUDGET, total);
-        return (Handed::RefusedBudget, PendingBatch::empty());
+    let used_at_start = t.used();
+    if blocks != 0 {
+        let Some(next_used) = used_at_start.checked_add(blocks) else {
+            t.unlend(before);
+            t.starve();
+            refuse(REFUSED_BUDGET, blocks);
+            return (Handed::RefusedBudget, PendingBatch::empty());
+        };
+        if next_used > t.budget() && !t.lend(blocks) {
+            t.unlend(before);
+            t.starve();
+            refuse(REFUSED_BUDGET, blocks);
+            return (Handed::RefusedBudget, PendingBatch::empty());
+        }
     }
     let mut g = state();
     let Some(st) = g.as_mut() else {
@@ -3264,6 +3263,11 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8, warm_cap: usize) -> (Handed
         breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
         return (Handed::NoArena, PendingBatch::empty());
     };
+    // Post the whole-block reservation upfront so new small pages allocated in the loop
+    // see the true remaining budget; rolled back cleanly to `used_at_start` if any chunk fails.
+    if blocks != 0 {
+        t.set_used(used_at_start + blocks);
+    }
     let mut done = 0;
     let mut need_reclaim = false;
     let mut hit_commit_limit = false;
@@ -3271,7 +3275,7 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8, warm_cap: usize) -> (Handed
         let s = size(i);
         let gpu = i >= virtuals;
         let res = if s < BIG {
-            st.slots_with_cap(t, slots_for(s), gpu, blocks, warm_cap)
+            st.slots_with_cap(t, slots_for(s), gpu, 0, warm_cap)
         } else {
             let Some(r) = round64k_checked(s) else { break };
             st.block_with_cap(r, if gpu { Kind::Gpu } else { Kind::Cpu }, warm_cap)
@@ -3301,7 +3305,6 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8, warm_cap: usize) -> (Handed
             t.starve();
         }
         let refusal_kind = RefusalKind::for_failed_chunk(size(done), done >= virtuals);
-        let used_before = t.used();
         let mut freed_cpu_slots = false;
         let mut freed_gpu_slots = false;
         for i in (0..done).rev() {
@@ -3321,7 +3324,8 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8, warm_cap: usize) -> (Handed
                 let _ = st.unblock_with_cap(at, r, kind, "a refused map's hand-out back", warm_cap);
             }
         }
-        let freed_budget = t.used() < used_before;
+        t.set_used(used_at_start);
+        let freed_budget = false;
         t.unlend(before);
         if need_reclaim {
             let mut batch = st.drain_warm_pool_all();
@@ -3345,17 +3349,13 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8, warm_cap: usize) -> (Handed
         let s = size(i);
         let gpu = i >= virtuals;
         if s >= BIG {
-            if let Some(r) = round64k_checked(s) {
-                t.set_used(t.used().saturating_add(r));
-            }
             add(if gpu { BLOCKS_GPU } else { BLOCKS_CPU }, 1);
         } else {
             add(if gpu { SLOTS_GPU } else { SLOTS_CPU }, 1);
         }
     }
     t.peak();
-    // SAFETY: as above; the title's map takes its first chunk's address as
-    // its base (whatever +24 holds when the map is empty).
+    // SAFETY: `count > 0` checked above; the title's map takes its first chunk's address as base.
     unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
     let pending = st.dispatch_pending();
     (Handed::Done, pending)
@@ -3444,6 +3444,10 @@ pub unsafe fn free_map(map: *mut u8) {
 
 fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16, warm_cap: usize) {
     add(TRIMS, 1);
+    if kept > 16 || size > PAGE as u64 {
+        breach(format_args!("invalid one-page trim at {at:#x}, {size} bytes to {kept} slots"));
+        return;
+    }
     let keep = (u64::from(kept) << 12).wrapping_add(0xFFFF) & 0x1FFF_0000;
     let gone = (size.wrapping_add(4095) & !0xFFFF).wrapping_sub(keep);
     if size >= BIG {
@@ -4064,5 +4068,145 @@ mod tests {
         st.drain_recycled();
         // SAFETY: matching reservation from VirtualAlloc above.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn page_of_rejects_u32_wrapped_offsets_and_trim_rejects_oversized_guards() {
+        let st_check = State::new(PAGE, 2);
+        assert_eq!(st_check.page_of(PAGE * 2), Some(1));
+        assert_eq!(st_check.page_of(PAGE * 3), None);
+        #[cfg(target_pointer_width = "64")]
+        {
+            let far = PAGE << 32;
+            assert_eq!(st_check.page_of(PAGE + far), None);
+        }
+
+        // Verify `trim` rejects `kept > 16` or `size > PAGE` with a breach instead of corrupting slots.
+        extern "system" fn noop(_: usize) {}
+        static USED: AtomicU64 = AtomicU64::new(0);
+        static BUDGET: AtomicU64 = AtomicU64::new(16 * PAGE as u64);
+        static STARVED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        static PEAK: AtomicU64 = AtomicU64::new(0);
+        static CATS: [AtomicU64; CATEGORIES] = [const { AtomicU64::new(0) }; CATEGORIES];
+        static PAUSE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        static TEST_TITLE: OnceLock<Title> = OnceLock::new();
+        let t_ref = TEST_TITLE.get_or_init(|| Title {
+            lock: 0,
+            lock_fn: noop as *const () as usize,
+            unlock_fn: noop as *const () as usize,
+            used: (&raw const USED) as usize,
+            budget: (&raw const BUDGET) as usize,
+            starved: (&raw const STARVED) as usize,
+            peak: (&raw const PEAK) as usize,
+            categories: (&raw const CATS) as usize,
+            pause: (&raw const PAUSE) as usize,
+        });
+        let locked = Locked(t_ref);
+        let mut st = State::new(PAGE, 4);
+        let b0 = BREACHES.load(Relaxed);
+        trim(&mut st, &locked, PAGE, PAGE as u64, 17, 0);
+        assert_eq!(BREACHES.load(Relaxed), b0 + 1);
+        trim(&mut st, &locked, PAGE, PAGE as u64 + 1, 1, 0);
+        assert_eq!(BREACHES.load(Relaxed), b0 + 2);
+        drop(locked);
+    }
+
+    #[test]
+    fn small_slots_fit_existing_pages_at_budget_and_mixed_maps_rollback_cleanly() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+        };
+        extern "system" fn noop(_: usize) {}
+        static USED: AtomicU64 = AtomicU64::new(0);
+        static BUDGET: AtomicU64 = AtomicU64::new(0);
+        static STARVED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        static PEAK: AtomicU64 = AtomicU64::new(0);
+        static CATS: [AtomicU64; CATEGORIES] = [const { AtomicU64::new(0) }; CATEGORIES];
+        static PAUSE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        static TEST_TITLE: OnceLock<Title> = OnceLock::new();
+        let t_ref = TEST_TITLE.get_or_init(|| Title {
+            lock: 0,
+            lock_fn: noop as *const () as usize,
+            unlock_fn: noop as *const () as usize,
+            used: (&raw const USED) as usize,
+            budget: (&raw const BUDGET) as usize,
+            starved: (&raw const STARVED) as usize,
+            peak: (&raw const PEAK) as usize,
+            categories: (&raw const CATS) as usize,
+            pause: (&raw const PAUSE) as usize,
+        });
+
+        let mk_map = |virtuals: &[u64], physicals: &[u64]| -> Vec<u8> {
+            let count = virtuals.len() + physicals.len();
+            let mut buf = vec![0u8; 16 + 24 * count];
+            buf[0] = virtuals.len() as u8;
+            buf[1] = physicals.len() as u8;
+            for (i, &sz) in virtuals.iter().chain(physicals.iter()).enumerate() {
+                buf[16 + 24 * i + 16..16 + 24 * i + 24].copy_from_slice(&sz.to_le_bytes());
+            }
+            buf
+        };
+
+        const MIB: u64 = 1 << 20;
+        let budget = 2000 * MIB;
+        BUDGET.store(budget, Relaxed);
+        USED.store(budget - 2 * PAGE as u64, Relaxed);
+        STARVED.store(0, Relaxed);
+        PEAK.store(0, Relaxed);
+        PAUSE.store(0, Relaxed);
+
+        // SAFETY: private reservation and test-shaped maps released at the end of this test.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 8 * PAGE, MEM_RESERVE, PAGE_NOACCESS);
+            assert!(!base.is_null());
+            let prev = state().replace(State::new(base as usize, 8));
+            let locked = Locked(t_ref);
+
+            // Header-only map (`count == 0`) short-circuits cleanly without reading offset +24.
+            let mut empty = vec![0u8; 16];
+            let (handed, _) = alloc_map_locked(&locked, empty.as_mut_ptr(), 0);
+            assert!(matches!(handed, Handed::Done));
+
+            // First small map (1 CPU 4K + 1 GPU 4K) consumes 2 small pages, taking USED right to budget.
+            let mut first = mk_map(&[4096], &[4096]);
+            let (handed, _) = alloc_map_locked(&locked, first.as_mut_ptr(), 0);
+            assert!(matches!(handed, Handed::Done));
+            assert_eq!(USED.load(Relaxed), budget);
+
+            // Second small map STILL succeeds at exact budget because both slots fit existing small pages!
+            let mut next = mk_map(&[4096], &[4096]);
+            let (handed, _) = alloc_map_locked(&locked, next.as_mut_ptr(), 0);
+            assert!(matches!(handed, Handed::Done));
+            assert_eq!(USED.load(Relaxed), budget);
+
+            // A small map requiring a brand-new small page at budget is refused AND sets `t.starve()`.
+            let mut needs_page = mk_map(&[15 * 4096], &[]);
+            let (handed, _) = alloc_map_locked(&locked, needs_page.as_mut_ptr(), 0);
+            assert!(matches!(handed, Handed::RefusedChunks { .. }));
+            assert_eq!(STARVED.load(Relaxed), 1);
+            assert_eq!(USED.load(Relaxed), budget);
+
+            // Release `next` and `first` back; USED returns to `budget - 2 * PAGE`.
+            for m in [&next, &first] {
+                let mut g = state();
+                let st = g.as_mut().unwrap();
+                let a0 = u64::from_le_bytes(m[24..32].try_into().unwrap()) as usize;
+                let a1 = u64::from_le_bytes(m[48..56].try_into().unwrap()) as usize;
+                st.unslot_with_cap(&locked, a0, 1, "test", 0);
+                st.unslot_with_cap(&locked, a1, 1, "test", 0);
+            }
+            assert_eq!(USED.load(Relaxed), budget - 2 * PAGE as u64);
+
+            // Mixed map needing 1 whole block (PAGE) + 2 small pages (2*PAGE) exceeds remaining 2*PAGE:
+            // must fail on the second new small page and roll back `USED` cleanly to `budget - 2*PAGE`!
+            let mut mixed = mk_map(&[4096, PAGE as u64], &[4096]);
+            let (handed, _) = alloc_map_locked(&locked, mixed.as_mut_ptr(), 0);
+            assert!(matches!(handed, Handed::RefusedChunks { .. }));
+            assert_eq!(USED.load(Relaxed), budget - 2 * PAGE as u64);
+
+            drop(locked);
+            *state() = prev;
+            VirtualFree(base, 0, MEM_RELEASE);
+        }
     }
 }
