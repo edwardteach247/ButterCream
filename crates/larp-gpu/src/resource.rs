@@ -643,12 +643,15 @@ fn twin_texture(
     };
     let mut aliased = false;
     let mut texture: Option<ID3D12Resource> = None;
+    let mut twin_token: Option<crate::poolheap::PlacementToken> = None;
     if !stencil && at != 0 {
         // SAFETY: `d` matches `D3D12_RESOURCE_DESC` layout (as in `one_plane_twin_desc`).
         let plain = unsafe { std::ptr::from_ref(&d).cast::<D3D12_RESOURCE_DESC>().read() };
-        if let Some((twin_heap, offset)) = crate::poolheap::twin(at, &plain)
-            .or_else(|| crate::poolheap::shared_depth::twin(at, &plain))
-        {
+        let placed_twin = match crate::poolheap::twin_with_token(at, &plain) {
+            Some((h, o, tok)) => Some((h, o, Some(tok))),
+            None => crate::poolheap::shared_depth::twin(at, &plain).map(|(h, o)| (h, o, None)),
+        };
+        if let Some((twin_heap, offset, tok)) = placed_twin {
             let mut placed: Option<ID3D12Resource> = None;
             // SAFETY: live heap and validated offset from `poolheap::lay_out`.
             let made = unsafe {
@@ -665,6 +668,7 @@ fn twin_texture(
                 (Ok(()), Some(t)) if crate::poolheap::hold(&t, &twin_heap) => {
                     texture = Some(t);
                     aliased = true;
+                    twin_token = tok;
                 }
                 (made, _) => {
                     crate::poolheap::refused();
@@ -773,8 +777,10 @@ fn twin_texture(
     // UAV access via `Twin::plane_or_init`.
     let plane_desc = depth_plane_twin_desc(&d, desc.format, stencil);
     TWINS[0].fetch_add(1, Relaxed);
+    let mut colour = HostTexture::own(texture, UNORDERED_ACCESS);
+    colour.pool_token = twin_token;
     Some(std::sync::Arc::new(Twin {
-        colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
+        colour: std::sync::Arc::new(colour),
         through,
         through_rows,
         plane: std::sync::OnceLock::new(),
@@ -1704,6 +1710,9 @@ pub(crate) struct HostTexture {
     /// (declared AFTER `texture` so `ID3D12Resource::drop` releases its COM ref
     /// first, letting `Hosted::drop` -> `texheap::make::park` observe `refs == 1`).
     _hosted: Option<std::sync::Arc<crate::texevents::Hosted>>,
+    /// Per-host-copy alias-pool token (`47-clancy-larp a05a56c`), declared AFTER
+    /// `texture` so `ID3D12Resource::drop` runs before decrementing live tokens.
+    pool_token: Option<crate::poolheap::PlacementToken>,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -2315,7 +2324,7 @@ fn hosted_make<'a>(this: This, r: &'a Resource) -> Option<&'a Made> {
         Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
         _ => 0,
     };
-    let Some((texture, casts, aliased)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
+    let Some((texture, casts, aliased, pool_token)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
         r.host.refused.store(true, Relaxed);
         return None;
     };
@@ -2347,6 +2356,7 @@ fn hosted_make<'a>(this: This, r: &'a Resource) -> Option<&'a Made> {
     let mut host = HostTexture::new(texture, layout);
     host.filled = fills(&r.desc);
     host.aliased = aliased;
+    host.pool_token = pool_token;
     host.in_alias_pool = aliased || (at != 0 && crate::regions::pool_range_of(at).is_some());
     if (r.desc.flags & 2) == 0
         && let Some(cv) = r.host.clear
@@ -2733,6 +2743,7 @@ impl HostTexture {
             copyback_tracked: std::sync::atomic::AtomicBool::new(false),
             ever_in_bindless_heap: std::sync::atomic::AtomicBool::new(false),
             _hosted: None,
+            pool_token: None,
         }
     }
 
@@ -3342,7 +3353,12 @@ fn host_texture(
     clear: *const c_void,
     title: Option<&[u32]>,
     at: usize,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>, bool)> {
+) -> Option<(
+    windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    Box<[u32]>,
+    bool,
+    Option<crate::poolheap::PlacementToken>,
+)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
     if desc.dimension == BUFFER {
@@ -3409,7 +3425,7 @@ fn host_texture(
         let (texture, _bytes) = crate::texheap::texture(host, (&raw const d).cast(), state)?;
         name(&texture, false);
         crate::host::note_texture(what, &texture);
-        return Some((texture, Box::default(), false));
+        return Some((texture, Box::default(), false, None));
     };
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
@@ -3461,11 +3477,13 @@ fn host_texture(
     let commit_s3_upgrade = flagged && in_alias_pool;
     let commit_desc1 = if commit_s3_upgrade { pool_desc1 } else { desc1 };
     let commit_clear = if commit_s3_upgrade { pool_clear } else { clear_value };
-    let in_pool = if at != 0 {
-        crate::poolheap::texture(at, &pool_plain)
-            .or_else(|| crate::poolheap::shared_depth::texture(at, &plain))
+    let (in_pool, pool_token) = if at != 0 {
+        match crate::poolheap::texture_with_token(at, &pool_plain) {
+            Some((heap, off, tok)) => (Some((heap, off)), Some(tok)),
+            None => (crate::poolheap::shared_depth::texture(at, &plain), None),
+        }
     } else {
-        None
+        (None, None)
     };
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
@@ -3662,7 +3680,8 @@ fn host_texture(
             if half {
                 crate::ui_half::halved(&t);
             }
-            Some((t, casts.into_boxed_slice(), aliased_pool.get()))
+            let token = pool_token.filter(|_| aliased_pool.get());
+            Some((t, casts.into_boxed_slice(), aliased_pool.get(), token))
         }
         made => {
             tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");
