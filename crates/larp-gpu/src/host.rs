@@ -7693,6 +7693,10 @@ pub(crate) struct HostList {
     /// `Shadow::tracks_inflight()` (all `direct` shadows plus non-direct
     /// `uploaded`/`taken` shadows for `V4-B4b` copy-ahead reader tracking).
     has_tracked_held: std::sync::atomic::AtomicBool,
+    /// `W11A++-4` (`63-sixseven 627eb1b`, `fabionfsc` / `jgoyvaerts/larp-upstream`,
+    /// GPL-3.0-or-later): true while `deferred.held_reads` or `deferred.held_writes`
+    /// contains explicit sub-ranges on `only_held` copies for async-compute ordering.
+    has_held_ranges: std::sync::atomic::AtomicBool,
     has_held_spans: std::sync::atomic::AtomicBool,
     /// Monotonic `HeapPass` stamp required before this list may execute on the GPU
     /// (`0` if this list did not bind heap buffer tables or sync mode ran inline).
@@ -10996,6 +11000,11 @@ struct Deferred {
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     copies_held: GenIndexMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    /// `W11A++-4`: explicit title address ranges read or written (UAV/copy/RT)
+    /// on `only_held` copies while async compute is active, for exact cross-queue
+    /// RAW/WAR/WAW hazard ordering in [`Touch::of`].
+    held_reads: FastMap<usize, Vec<(usize, usize)>>,
+    held_writes: FastMap<usize, Vec<(usize, usize)>>,
     /// GPU-owned copies acquired while replaying submission-time buffer rebinds
     /// (`W9A-6` / `02-larpcity #6873`), kept distinct from recording holds so
     /// re-executed closed lists drop previous replay holds cleanly.
@@ -11239,6 +11248,7 @@ struct DeferredClearFlags {
     has_fills_writes: bool,
     has_mdei: bool,
     has_copies_held: bool,
+    has_held_ranges: bool,
     has_buffer_reads: bool,
     has_held_spans: bool,
     has_staged_dirs: bool,
@@ -11259,6 +11269,8 @@ impl Deferred {
             pipe_ids,
             kept_ids,
             copies_held,
+            held_reads,
+            held_writes,
             refresh_holds,
             buffer_reads,
             rebound_from,
@@ -11341,6 +11353,10 @@ impl Deferred {
                 }
                 refresh_holds.reuse();
             }
+        }
+        if flags.has_held_ranges {
+            held_reads.reuse();
+            held_writes.reuse();
         }
         if flags.has_buffer_reads && !buffer_reads.is_empty() {
             reap.buffer_reads.extend(buffer_reads.drain(..));
@@ -12616,6 +12632,17 @@ fn flight_has_land_work(sent: &Sent, lists: &[crate::list::Detached], order: &[u
         })
 }
 
+/// True when async compute (`LARP_COMPUTE_QUEUE=compute`) is active or has
+/// in-flight work, gating `W11A++-4` explicit `only_held` range recording so
+/// graphics-only / single-queue workloads pay one `Relaxed` atomic load (0 locks).
+static ASYNC_COMPUTE_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[inline(always)]
+pub(crate) fn async_compute_active() -> bool {
+    ASYNC_COMPUTE_ACTIVE.load(Ordering::Relaxed)
+}
+
 /// What a submission's own work beside the title's commands did, for the
 /// order between the host queues: the title textures its copies of
 /// textures read back (`crate::copyback::behind`) took to a copy layout
@@ -13073,6 +13100,7 @@ impl Touch {
             }
             if list.has_copies.load(Ordering::Relaxed)
                 || list.has_copies_held.load(Ordering::Relaxed)
+                || list.has_held_ranges.load(Ordering::Relaxed)
                 || list.has_held_spans.load(Ordering::Relaxed)
             {
                 let deferred = list.deferred();
@@ -13098,6 +13126,16 @@ impl Touch {
                     t.held.insert(key);
                     if shadow.is_slab() {
                         t.slab_buffers.insert(shadow.buffer.as_raw() as usize);
+                    }
+                }
+                if list.has_held_ranges.load(Ordering::Relaxed) {
+                    for (&key, ranges) in &deferred.held_reads {
+                        let dst = t.reads.entry(key).or_default();
+                        dst.extend(ranges.iter().map(|&(a, b)| (a, b, g)));
+                    }
+                    for (&key, ranges) in &deferred.held_writes {
+                        let dst = t.writes.entry(key).or_default();
+                        dst.extend(ranges.iter().map(|&(a, b)| (a, b, g)));
                     }
                 }
                 for spans in &deferred.held_spans {
@@ -16843,6 +16881,7 @@ impl Host {
                 fed_held_ptr: std::sync::atomic::AtomicUsize::new(0),
                 has_direct_held: std::sync::atomic::AtomicBool::new(false),
                 has_tracked_held: std::sync::atomic::AtomicBool::new(false),
+                has_held_ranges: std::sync::atomic::AtomicBool::new(false),
                 has_held_spans: std::sync::atomic::AtomicBool::new(false),
                 heap_pass_stamp: std::sync::atomic::AtomicU64::new(0),
                 pass_state: std::sync::atomic::AtomicU8::new(PASS_STATE_NONE),
@@ -26193,6 +26232,10 @@ impl Host {
                 let sig = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
                 sig > 0 && fence_completed_value(&self.fences[crate::queues::COMPUTE]) < sig
             };
+        ASYNC_COMPUTE_ACTIVE.store(
+            late && crate::queues::compute_queue() && (queue == crate::queues::COMPUTE || compute_active || compute_in_flight),
+            Ordering::Relaxed,
+        );
         let need_touch = late
             && (!skip_idle_touch_enabled()
                 || queue != crate::queues::GRAPHICS
@@ -27410,6 +27453,7 @@ impl HostList {
             *self.has_tracked_held.get_mut() = false;
             let has_fills_writes = std::mem::replace(self.has_fills_writes.get_mut(), false);
             let has_copies_held = std::mem::replace(self.has_copies_held.get_mut(), false);
+            let has_held_ranges = std::mem::replace(self.has_held_ranges.get_mut(), false);
             let has_buffer_reads = std::mem::replace(self.has_buffer_reads.get_mut(), false);
             let has_held_spans = std::mem::replace(self.has_held_spans.get_mut(), false);
             let has_staged_dirs = std::mem::replace(self.has_staged_dirs.get_mut(), false);
@@ -27421,6 +27465,7 @@ impl HostList {
                         has_fills_writes,
                         has_mdei: (cold & COLD_MDEI_RAW) != 0,
                         has_copies_held,
+                        has_held_ranges,
                         has_buffer_reads,
                         has_held_spans,
                         has_staged_dirs,
@@ -27787,6 +27832,7 @@ impl HostList {
                     has_fills_writes: self.has_fills_writes.load(Ordering::Relaxed),
                     has_mdei: (cold & COLD_MDEI_RAW) != 0,
                     has_copies_held: self.has_copies_held.load(Ordering::Relaxed),
+                    has_held_ranges: self.has_held_ranges.load(Ordering::Relaxed),
                     has_buffer_reads: self.has_buffer_reads.load(Ordering::Relaxed),
                     has_held_spans: self.has_held_spans.load(Ordering::Relaxed),
                     has_staged_dirs: self.has_staged_dirs.load(Ordering::Relaxed),
@@ -27947,6 +27993,7 @@ impl HostList {
         self.has_prior_indirect_hazard.store(false, Ordering::Relaxed);
         self.has_staged_dirs.store(false, Ordering::Relaxed);
         self.has_copies.store(false, Ordering::Relaxed);
+        self.has_held_ranges.store(false, Ordering::Relaxed);
         self.has_watched_refreshes.store(false, Ordering::Relaxed);
         self.has_copies_held.store(false, Ordering::Relaxed);
         self.fed_held_ptr.store(0, Ordering::Relaxed);
@@ -31134,6 +31181,72 @@ impl HostList {
             return false;
         }
         self.hold_copy_miss(shadow, copy, slot, cache_tag)
+    }
+
+    /// `W11A++-4` (`63-sixseven 627eb1b`): holds `shadow` via [`HostList::hold_copy`]
+    /// (preserving lock-free `fed_held_ptr` and `held_lately` fast paths) and records
+    /// the explicit `(address, len)` read/write range strictly when `len != 0` and
+    /// async compute is active.
+    #[inline(always)]
+    pub(crate) fn hold_copy_range(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: u64,
+        len: u64,
+        write: bool,
+    ) -> bool {
+        let first = self.hold_copy(shadow);
+        if len != 0 && async_compute_active() {
+            self.record_held_range_cold(shadow, address, len, write);
+        }
+        first
+    }
+
+    /// Records an explicit `(address, len)` read/write range on an already-held
+    /// `only_held` copy strictly when `len != 0` and async compute is active.
+    #[inline(always)]
+    pub(crate) fn note_held_range(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: u64,
+        len: u64,
+        write: bool,
+    ) {
+        if len != 0 && async_compute_active() {
+            self.record_held_range_cold(shadow, address, len, write);
+        }
+    }
+
+    #[inline(never)]
+    fn record_held_range_cold(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: u64,
+        len: u64,
+        write: bool,
+    ) {
+        let copy = std::sync::Arc::as_ptr(shadow) as usize;
+        let range = (address as usize, address.saturating_add(len) as usize);
+        if range.0 >= range.1 {
+            return;
+        }
+        let mut deferred = self.deferred();
+        let accesses = if write { &mut deferred.held_writes } else { &mut deferred.held_reads };
+        let ranges = accesses.entry(copy).or_default();
+        // Repeated bindings often touch the same or adjacent range. Coalesce
+        // overlapping/touching intervals without widening across gaps or mixing reads/writes.
+        if let Some(last) = ranges.last_mut()
+            && range.0 <= last.1
+            && last.0 <= range.1
+        {
+            last.0 = last.0.min(range.0);
+            last.1 = last.1.max(range.1);
+        } else {
+            ranges.push(range);
+        }
+        if !self.has_held_ranges.load(Ordering::Relaxed) {
+            self.has_held_ranges.store(true, Ordering::Relaxed);
+        }
     }
 
     #[inline(always)]
@@ -41757,5 +41870,79 @@ mod pending_write_tests {
         live_list_end(live_id);
         bury(u64::MAX);
         assert!(dropped.load(Ordering::Acquire), "must drop once live list ends and bury runs");
+    }
+
+    #[test]
+    fn held_copy_explicit_writes_order_only_overlapping_ranges() {
+        let shadow_key = 0xdead_beefusize;
+
+        // Read-only vs read-only on the same `only_held` copy stays concurrent.
+        let mut gfx_ro = Touch::default();
+        gfx_ro.held.insert(shadow_key);
+        gfx_ro.reads.insert(shadow_key, vec![(0x1000, 0x2000, 1)]);
+
+        let mut cmp_ro = Touch::default();
+        cmp_ro.held.insert(shadow_key);
+        cmp_ro.reads.insert(shadow_key, vec![(0x1000, 0x2000, 2)]);
+
+        let ro_pair = meet(&gfx_ro, &cmp_ro);
+        assert!(ro_pair.held);
+        assert!(!ro_pair.order);
+
+        // Disjoint write vs read on the same `only_held` copy stays concurrent.
+        let mut cmp_disjoint_w = Touch::default();
+        cmp_disjoint_w.held.insert(shadow_key);
+        cmp_disjoint_w.writes.insert(shadow_key, vec![(0x4000, 0x5000, 3)]);
+
+        let disjoint_pair = meet(&gfx_ro, &cmp_disjoint_w);
+        assert!(disjoint_pair.held);
+        assert!(!disjoint_pair.order);
+
+        // Overlapping RAW and WAR both order the pair with exact watermark.
+        let mut cmp_overlap_w = Touch::default();
+        cmp_overlap_w.held.insert(shadow_key);
+        cmp_overlap_w.writes.insert(shadow_key, vec![(0x1800, 0x2800, 42)]);
+
+        let (raw_fence, raw_pair) = gfx_ro.meet_above_detail(&cmp_overlap_w, 0);
+        assert_eq!(raw_fence, Some(42));
+        assert!(raw_pair.held);
+        assert!(raw_pair.order);
+        assert!(raw_pair.ranges);
+
+        let (war_fence, war_pair) = cmp_overlap_w.meet_above_detail(&gfx_ro, 0);
+        assert_eq!(war_fence, Some(1));
+        assert!(war_pair.order);
+        assert!(war_pair.ranges);
+
+        // Overlapping WAW orders the pair.
+        let mut gfx_overlap_w = Touch::default();
+        gfx_overlap_w.held.insert(shadow_key);
+        gfx_overlap_w.writes.insert(shadow_key, vec![(0x1000, 0x1900, 5)]);
+
+        let (waw_fence, waw_pair) = gfx_overlap_w.meet_above_detail(&cmp_overlap_w, 0);
+        assert_eq!(waw_fence, Some(42));
+        assert!(waw_pair.order);
+        assert!(waw_pair.ranges);
+
+        // `Deferred::clear` empties `held_reads` and `held_writes` when `has_held_ranges` is true.
+        let mut d = Deferred::default();
+        d.held_reads.entry(1).or_default().push((0x10, 0x20));
+        d.held_writes.entry(2).or_default().push((0x30, 0x40));
+        let mut reap = DeferredReap::default();
+        d.clear(
+            &mut reap,
+            DeferredClearFlags {
+                has_direct_held: false,
+                has_fills_writes: false,
+                has_mdei: false,
+                has_copies_held: false,
+                has_held_ranges: true,
+                has_buffer_reads: false,
+                has_held_spans: false,
+                has_staged_dirs: false,
+            },
+        );
+        assert!(d.held_reads.is_empty());
+        assert!(d.held_writes.is_empty());
     }
 }
