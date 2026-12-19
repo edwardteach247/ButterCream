@@ -177,6 +177,9 @@ pub(crate) fn tick(snap: super::Snapshot) {
             crate::heaps::trim_idle(crate::host::now_ms());
         }
         Band::High => {
+            if crate::texheap::keep_empty_on() {
+                crate::texheap::keep_empty(0);
+            }
             let excess = snap
                 .local
                 .used

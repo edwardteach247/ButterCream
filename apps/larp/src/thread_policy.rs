@@ -149,9 +149,7 @@ fn spin_budget_for(topo: &larp_hle::cpus::Topology, on_e_core: bool) -> SpinBudg
         0..=4 => (8, 4),
         5..=8 => (16, 8),
         9..=12 => (32, 8),
-        // V5-D5: Trim 8C/16T pre-futex spinning (64/16 -> 32/8) so oversubscribed
-        // 8C/16T hosts yield earlier to runnable recording/submit threads.
-        13..=16 => (32, 8),
+        13..=16 => (64, 16),
         17..=23 => (96, 16),
         _ => (UPDATE_SPIN_ITERS, SYSDEP_SPIN_ITERS),
     };
@@ -527,7 +525,7 @@ mod tests {
         assert_eq!(b(2, 0, true, false), SpinBudget { update: 8, fallback: 4 });
         assert_eq!(b(4, 0, true, false), SpinBudget { update: 16, fallback: 8 });
         assert_eq!(b(6, 0, true, false), SpinBudget { update: 32, fallback: 8 });
-        assert_eq!(b(8, 0, true, false), SpinBudget { update: 32, fallback: 8 });
+        assert_eq!(b(8, 0, true, false), SpinBudget { update: 64, fallback: 16 });
         assert_eq!(b(10, 0, true, false), SpinBudget { update: 96, fallback: 16 });
         assert_eq!(b(12, 0, true, false), SpinBudget { update: 128, fallback: 16 });
         assert_eq!(b(16, 0, true, false), SpinBudget { update: 128, fallback: 16 });
@@ -537,7 +535,7 @@ mod tests {
         // Hybrid CPUs (6P+8E SMT, 8P+16E SMT, 8P+16E non-SMT).
         assert_eq!(b(6, 8, true, false), SpinBudget { update: 16, fallback: 4 });
         assert_eq!(b(6, 8, true, true), SpinBudget { update: 8, fallback: 4 });
-        assert_eq!(b(8, 16, true, false), SpinBudget { update: 16, fallback: 4 });
+        assert_eq!(b(8, 16, true, false), SpinBudget { update: 32, fallback: 8 });
         assert_eq!(b(8, 16, true, true), SpinBudget { update: 8, fallback: 4 });
         assert_eq!(b(8, 16, false, false), SpinBudget { update: 8, fallback: 4 });
         assert_eq!(b(8, 16, false, true), SpinBudget { update: 4, fallback: 4 });
