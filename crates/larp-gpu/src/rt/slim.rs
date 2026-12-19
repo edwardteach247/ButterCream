@@ -92,10 +92,20 @@ fn parse_bool_opt(raw: Option<&str>) -> Option<bool> {
 }
 
 /// Resolves whether two-pool rehydrated BLAS compaction (`STAGING_SLABS` -> persistent `SLABS`)
-/// is active (`W11A+-6b`, `57-larp-more-better af6892c`): explicit `LARP_RT_REHYDRATE_COMPACT`
-/// wins, `LARP_RT_REHYDRATE_SLIM=0|off|false|no` opts out, and otherwise it is enabled only when
-/// `dedicated > 0` and the adapter is not AMD (`0x1002`).
-fn rehydrate_compact_for(compact_env: Option<&str>, slim_env: Option<&str>, dedicated: u64, is_amd: bool) -> bool {
+/// is active (`W11A+-6b`, `57-larp-more-better af6892c`; `LARP_RT_COMPACT_PREBUILT` alias from
+/// `11-larp-rtx 43a87a62`): explicit `LARP_RT_COMPACT_PREBUILT` wins, then explicit
+/// `LARP_RT_REHYDRATE_COMPACT`, then `LARP_RT_REHYDRATE_SLIM=0|off|false|no` opts out, and
+/// otherwise it is enabled only when `dedicated > 0` and the adapter is not AMD (`0x1002`).
+fn rehydrate_compact_for(
+    prebuilt_env: Option<&str>,
+    compact_env: Option<&str>,
+    slim_env: Option<&str>,
+    dedicated: u64,
+    is_amd: bool,
+) -> bool {
+    if let Some(explicit) = parse_bool_opt(prebuilt_env) {
+        return explicit;
+    }
     if let Some(explicit) = parse_bool_opt(compact_env) {
         return explicit;
     }
@@ -114,20 +124,33 @@ pub(super) fn rehydrate_compact_enabled() -> bool {
     if let Some(&on) = ON.get() {
         return on;
     }
+    let explicit_prebuilt = std::env::var("LARP_RT_COMPACT_PREBUILT").ok();
     let explicit_compact = std::env::var("LARP_RT_REHYDRATE_COMPACT").ok();
     let explicit_slim = std::env::var("LARP_RT_REHYDRATE_SLIM").ok();
     let Some(host) = crate::host::host_if_initialized() else {
-        return rehydrate_compact_for(explicit_compact.as_deref(), explicit_slim.as_deref(), 0, false);
+        return rehydrate_compact_for(
+            explicit_prebuilt.as_deref(),
+            explicit_compact.as_deref(),
+            explicit_slim.as_deref(),
+            0,
+            false,
+        );
     };
     let dedicated = host.adapter_memory();
     let is_amd = host.is_amd();
     *ON.get_or_init(|| {
-        let on = rehydrate_compact_for(explicit_compact.as_deref(), explicit_slim.as_deref(), dedicated, is_amd);
+        let on = rehydrate_compact_for(
+            explicit_prebuilt.as_deref(),
+            explicit_compact.as_deref(),
+            explicit_slim.as_deref(),
+            dedicated,
+            is_amd,
+        );
         tracing::info!(
             on,
             dedicated_mb = dedicated >> 20,
             is_amd,
-            "rt: two-pool rehydrated BLAS compaction STAGING_SLABS -> SLABS (LARP_RT_REHYDRATE_COMPACT=0 disables)"
+            "rt: two-pool rehydrated BLAS compaction STAGING_SLABS -> SLABS (LARP_RT_COMPACT_PREBUILT / LARP_RT_REHYDRATE_COMPACT=0 disables)"
         );
         on
     })
@@ -873,15 +896,17 @@ mod tests {
 
     #[test]
     fn rehydrate_compact_excludes_zero_dedicated_and_amd_unless_overridden() {
-        assert!(!rehydrate_compact_for(None, None, 0, false));
-        assert!(!rehydrate_compact_for(None, None, 0, true));
-        assert!(!rehydrate_compact_for(None, None, 16 << 30, true));
-        assert!(rehydrate_compact_for(None, None, 12 << 30, false));
-        assert!(!rehydrate_compact_for(None, Some("0"), 12 << 30, false));
-        assert!(!rehydrate_compact_for(None, Some("off"), 12 << 30, false));
-        assert!(rehydrate_compact_for(None, Some("positions"), 12 << 30, false));
-        assert!(rehydrate_compact_for(Some("1"), Some("0"), 0, true));
-        assert!(!rehydrate_compact_for(Some("0"), Some("1"), 24 << 30, false));
+        assert!(!rehydrate_compact_for(None, None, None, 0, false));
+        assert!(!rehydrate_compact_for(None, None, None, 0, true));
+        assert!(!rehydrate_compact_for(None, None, None, 16 << 30, true));
+        assert!(rehydrate_compact_for(None, None, None, 12 << 30, false));
+        assert!(!rehydrate_compact_for(None, None, Some("0"), 12 << 30, false));
+        assert!(!rehydrate_compact_for(None, None, Some("off"), 12 << 30, false));
+        assert!(rehydrate_compact_for(None, None, Some("positions"), 12 << 30, false));
+        assert!(rehydrate_compact_for(None, Some("1"), Some("0"), 0, true));
+        assert!(!rehydrate_compact_for(None, Some("0"), Some("1"), 24 << 30, false));
+        assert!(rehydrate_compact_for(Some("1"), Some("0"), Some("0"), 0, true));
+        assert!(!rehydrate_compact_for(Some("0"), Some("1"), Some("1"), 24 << 30, false));
     }
 
     #[test]
