@@ -3,7 +3,7 @@
     Automated End-of-Handoff / Port Closeout Gate for ButterCreme-FullNative.
     Runs once after all phases in a larger handoff .md / port are completed via Tier 1:
       1. Full workspace unit tests + clippy lints
-      2. Tier 2 (Fat-LTO release) OR Tier 3 (2-stage LLVM PGO + Fat-LTO release; NO diag build for releases)
+      2. Tier 2 (Fat-LTO release) OR Tier 3 (2-stage LLVM PGO + ThinLTO-750 release; NO diag build for releases)
       3. Live Tour-Explosion benchmark + visual PNG capture + Baseline -> After delta table
       4. Clean git commit (if needed) + annotated semver git tag
       5. Slim release packaging via C:\projects\GTAVI CL\Package-ButterCreme-Release.bat
@@ -11,7 +11,7 @@
       6. Push branch + tag to origin and publish GitHub Release via GitHub CLI (gh)
 
 .EXAMPLE
-    # Standard full Tier 3 closeout (PGO + Fat-LTO + dual-regime Tour-Explosion + commit + tag + package + push + GitHub Release):
+    # Standard full Tier 3 closeout (PGO + ThinLTO-750 + dual-regime Tour-Explosion + commit + tag + package + push + GitHub Release):
     .\scripts\finish-handoff.ps1 -HandoffName "GIMZZY_V404_WINS_HANDOFF" -Themes "Higher 1% lows in dense city chaos; Lower CPU prep overhead" -Highlights "Fixed explosion audio stutter" -Credits "repoA/authorA; repoB/authorB"
 
     # Faster Tier 2 closeout (Fat-LTO without PGO + Tour-Explosion/smoke + commit + patch tag + package + push + GitHub Release):
@@ -478,7 +478,7 @@ try {
         if (-not $SkipClippy) { Write-Host "  1b. cargo clippy --workspace --all-targets" }
         if (-not $SkipBuild) {
             if ($Tier -eq 3) {
-                $pgoLine = if ($IncludeDiag) { ".\scripts\build-pgo.ps1 -AlsoBuildDiag  (2-stage LLVM PGO + Fat-LTO release + opt-in diag)" } else { ".\scripts\build-pgo.ps1  (2-stage LLVM PGO + Fat-LTO release only; no diag build)" }
+                $pgoLine = if ($IncludeDiag) { ".\scripts\build-pgo.ps1 -AlsoBuildDiag  (2-stage LLVM PGO + ThinLTO-750 release + opt-in diag)" } else { ".\scripts\build-pgo.ps1  (2-stage LLVM PGO + ThinLTO-750 release only; no diag build)" }
                 Write-Host "  2.  $pgoLine"
             } else {
                 $t2Line = if ($IncludeDiag) { "cargo build --release -p larp; cargo build --profile diag -p larp --features diagnostics" } else { "cargo build --release -p larp  (Fat-LTO release only; no diag build)" }
@@ -534,14 +534,14 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed (exit $LASTEXITCODE)." }
     }
 
-    # [2/6] Release Build Gate (Tier 3 = PGO + Fat-LTO release; Tier 2 = Fat-LTO release; diag is local-only unless -IncludeDiag)
+    # [2/6] Release Build Gate (Tier 3 = PGO + ThinLTO-750 release; Tier 2 = Fat-LTO release; diag is local-only unless -IncludeDiag)
     if (-not $SkipBuild) {
         if ($Tier -eq 3) {
             if ($IncludeDiag) {
-                Write-Host "[2/6] Running Tier 3 build: 2-stage LLVM PGO + Fat-LTO release + opt-in Fat-LTO diag..." -ForegroundColor Cyan
+                Write-Host "[2/6] Running Tier 3 build: 2-stage LLVM PGO + ThinLTO-750 release + opt-in Fat-LTO diag..." -ForegroundColor Cyan
                 & $pgoScript -AlsoBuildDiag
             } else {
-                Write-Host "[2/6] Running Tier 3 build: 2-stage LLVM PGO + Fat-LTO release (no diag build for GitHub release)..." -ForegroundColor Cyan
+                Write-Host "[2/6] Running Tier 3 build: 2-stage LLVM PGO + ThinLTO-750 release (no diag build for GitHub release)..." -ForegroundColor Cyan
                 & $pgoScript
             }
             if ($LASTEXITCODE -ne 0) { throw "build-pgo.ps1 failed (exit $LASTEXITCODE)." }

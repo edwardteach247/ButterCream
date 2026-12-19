@@ -865,6 +865,112 @@ function Wait-ForWorld {
     return $false
 }
 
+function Test-NonEmptyOutputFile {
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    try { return ((Get-Item -LiteralPath $Path).Length -gt 0) } catch { return $false }
+}
+
+function Test-CsvHasDataRows {
+    param(
+        [string]$Path,
+        [switch]$UProfReport
+    )
+    if (-not (Test-NonEmptyOutputFile $Path)) { return $false }
+    $sr = $null
+    try {
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8, $true)
+        if ($UProfReport) {
+            # AMDuProfCLI report.csv includes metadata/event/metric preambles before the
+            # real sample table (e.g. FUNCTION,"CYCLES_NOT_IN_HALT",...,Module). Require
+            # at least one numeric row inside a sample table (or an IPC/CPI numeric row).
+            $inDataTable = $false
+            while (-not $sr.EndOfStream) {
+                $line = $sr.ReadLine()
+                if ([string]::IsNullOrWhiteSpace($line)) {
+                    if ($inDataTable) { $inDataTable = $false }
+                    continue
+                }
+                $trim = $line.Trim()
+                if ($trim -match '^"?(?:FUNCTION|MODULE|PROCESS|THREAD|CORE|SYMBOL|SOURCE FILE)\s*,') {
+                    $inDataTable = $true
+                    continue
+                }
+                if ($trim -match '^"?(?:MONITORED EVENTS|DERIVED METRICS|EXECUTION|PROFILE DETAILS|APPLICATION PERFORMANCE SNAPSHOT)"?$') {
+                    $inDataTable = $false
+                    continue
+                }
+                if ($inDataTable -and $trim.Contains(",") -and $trim -match '\d') {
+                    return $true
+                }
+                if ($trim -match '^"?(?:IPC|CPI)"?\s*,\s*"?\d') {
+                    return $true
+                }
+            }
+            return $false
+        } else {
+            $nonEmpty = 0
+            while (-not $sr.EndOfStream) {
+                $line = $sr.ReadLine()
+                if ([string]::IsNullOrWhiteSpace($line)) { continue }
+                $nonEmpty++
+                if ($nonEmpty -ge 2 -and $line.Contains(",")) { return $true }
+            }
+            return $false
+        }
+    } catch {
+        return $false
+    } finally {
+        if ($sr) { $sr.Dispose() }
+    }
+}
+
+function Write-DiagnosticTail {
+    param(
+        [string]$Label,
+        [string[]]$Paths,
+        [int]$TailLines = 25
+    )
+    Write-Warning ("[buttercreme-profile] Diagnostic tail for {0}:" -f $Label)
+    $foundAny = $false
+    foreach ($p in $Paths) {
+        if (-not $p -or -not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
+        try {
+            $len = (Get-Item -LiteralPath $p).Length
+            if ($len -eq 0) {
+                Write-Warning ("  --- {0} (0 bytes) ---" -f (Split-Path $p -Leaf))
+                $foundAny = $true
+                continue
+            }
+            $lines = @(Get-Content -LiteralPath $p -Tail $TailLines -ErrorAction Stop)
+            Write-Warning ("  --- {0} ({1} bytes, last {2} lines) ---" -f (Split-Path $p -Leaf), $len, $lines.Count)
+            foreach ($line in $lines) {
+                Write-Warning ("    {0}" -f $line)
+            }
+            $foundAny = $true
+        } catch {
+            Write-Warning ("  --- {0} (unreadable: {1}) ---" -f (Split-Path $p -Leaf), $_)
+        }
+    }
+    if (-not $foundAny) {
+        Write-Warning "  (no diagnostic log files found)"
+    }
+}
+
+function Backup-AttemptLogs {
+    param([string[]]$Paths, [int]$Attempt)
+    foreach ($p in $Paths) {
+        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) {
+            $dir = Split-Path -Parent $p
+            $base = [System.IO.Path]::GetFileNameWithoutExtension($p)
+            $ext = [System.IO.Path]::GetExtension($p)
+            $bak = Join-Path $dir ("{0}.attempt{1}{2}" -f $base, $Attempt, $ext)
+            try { Move-Item -LiteralPath $p -Destination $bak -Force -ErrorAction Stop } catch {}
+        }
+    }
+}
+
 $padJob = $null
 $proc = $null
 $tracyProc = $null
@@ -991,9 +1097,19 @@ try {
         Write-Host "[buttercreme-profile] Elevated injection-free nsys: CPU call-stacks (PDB resolved) + context switches + WDDM + 1kHz GPU metrics."
         Write-Host "[buttercreme-profile] NOTE: Automated capture will wait ${DelaySeconds}s for boot, record for ${DurationSeconds}s, then INTENTIONALLY close larp.exe and finalize trace.nsys-rep (not a crash!)." -ForegroundColor Cyan
 
-        $padJob = Start-PadFeederJob -PadPath $padFile -TotalSeconds ($DelaySeconds + $DurationSeconds) -MenuOnly:$tourMode
-        $visJob = Start-Job -ScriptBlock {
-            Add-Type @"
+        $repFile = "$nsysBase.nsys-rep"
+        $nsysRc = -1
+        for ($attempt = 1; $attempt -le 2; $attempt++) {
+            if ($attempt -gt 1) {
+                Write-Warning "[buttercreme-profile] Retrying nsys capture (attempt $attempt/2)..."
+                if (Test-Path -LiteralPath $repFile) { Remove-Item -LiteralPath $repFile -Force -ErrorAction SilentlyContinue }
+                Backup-AttemptLogs -Paths @($stderrLog, $stdoutLog) -Attempt ($attempt - 1)
+                "" | Set-Content -LiteralPath $padFile -Encoding ASCII
+                Start-Sleep -Seconds 2
+            }
+            $padJob = Start-PadFeederJob -PadPath $padFile -TotalSeconds ($DelaySeconds + $DurationSeconds) -MenuOnly:$tourMode
+            $visJob = Start-Job -ScriptBlock {
+                Add-Type @"
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -1029,38 +1145,48 @@ public static class LarpWinShowBg {
     }
 }
 "@
-            for ($i = 0; $i -lt 120; $i++) {
-                if ([LarpWinShowBg]::EnsureLarp()) { break }
-                Start-Sleep -Milliseconds 500
+                for ($i = 0; $i -lt 120; $i++) {
+                    if ([LarpWinShowBg]::EnsureLarp()) { break }
+                    Start-Sleep -Milliseconds 500
+                }
+            }
+            Push-Location $binDir
+            $oldEap = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = "Continue"
+                & $inv.Tools.nsys @nsysArgs 2>&1 | Tee-Object -FilePath $stderrLog
+                $nsysRc = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $oldEap
+                Pop-Location
+                if ($visJob) { Stop-Job $visJob -ErrorAction SilentlyContinue; Remove-Job $visJob -Force -ErrorAction SilentlyContinue; $visJob = $null }
+                if ($padJob) { Stop-Job $padJob -ErrorAction SilentlyContinue; Remove-Job $padJob -Force -ErrorAction SilentlyContinue; $padJob = $null }
+            }
+            Write-Host "[buttercreme-profile] nsys attempt $attempt/2 finished (exit $nsysRc)."
+
+            if (Test-NonEmptyOutputFile $repFile) {
+                break
+            }
+            $nsysReason = if (Test-Path -LiteralPath $repFile) { "0-byte $repFile" } else { "missing $repFile" }
+            Write-Warning "[buttercreme-profile] nsys validation failed on attempt $attempt/2 ($nsysReason, exit $nsysRc)."
+            Write-DiagnosticTail -Label "nsys (attempt $attempt/2)" -Paths @($stderrLog, $stdoutLog)
+            if ($attempt -ge 2) {
+                throw "nsys failed to produce non-empty $repFile after 2 attempts (last exit $nsysRc). Check $stderrLog"
             }
         }
-        Push-Location $binDir
-        try {
-            $oldEap = $ErrorActionPreference
-            $ErrorActionPreference = "Continue"
-            & $inv.Tools.nsys @nsysArgs 2>&1 | Tee-Object -FilePath $stderrLog
-            $nsysRc = $LASTEXITCODE
-            $ErrorActionPreference = $oldEap
-        } finally {
-            Pop-Location
-            if ($visJob) { Stop-Job $visJob -ErrorAction SilentlyContinue; Remove-Job $visJob -Force -ErrorAction SilentlyContinue }
-        }
-        Write-Host "[buttercreme-profile] nsys finished (exit $nsysRc)."
 
-        $repFile = "$nsysBase.nsys-rep"
-        if (Test-Path -LiteralPath $repFile) {
-            $sqliteFile = "$nsysBase.sqlite"
-            Write-Host "[buttercreme-profile] Exporting SQLite from $repFile (please wait)..." -ForegroundColor Cyan
-            $oldEap = $ErrorActionPreference
+        $sqliteFile = "$nsysBase.sqlite"
+        Write-Host "[buttercreme-profile] Exporting SQLite from $repFile (please wait)..." -ForegroundColor Cyan
+        $oldEap = $ErrorActionPreference
+        try {
             $ErrorActionPreference = "Continue"
             & $inv.Tools.nsys export --type sqlite --force-overwrite=true -o $sqliteFile $repFile *> (Join-Path $runDir "nsys_export.log")
             $statsTxt = Join-Path $runDir "nsys_stats.txt"
             & $inv.Tools.nsys stats --report wddm_queue_sum $repFile *> $statsTxt
+        } finally {
             $ErrorActionPreference = $oldEap
-            Invoke-Analyzer @("--title", "Nsight Systems Profile ($Mode / $Label)", "--nsys-sqlite", $sqliteFile, "--out", $summaryMd)
-        } else {
-            Write-Warning "Expected $repFile was not produced; check $stderrLog"
         }
+        Invoke-Analyzer @("--title", "Nsight Systems Profile ($Mode / $Label)", "--nsys-sqlite", $sqliteFile, "--out", $summaryMd)
     }
     elseif ($selectedTool -eq "etw") {
         if (-not $inv.IsAdmin) {
@@ -1068,17 +1194,6 @@ public static class LarpWinShowBg {
         }
         if (-not $inv.Tools.wpr) { throw "wpr.exe not found." }
         $etlFile = Join-Path $runDir "trace.etl"
-        $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -WindowStyle Normal -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
-        Write-Host "[buttercreme-profile] Waiting for world entry before starting ETW CPU+GPU trace..."
-        if (-not (Wait-ForWorld -Proc $proc -LogPath $stderrLog)) {
-            throw "larp.exe did not enter world before ETW trace window."
-        }
-        if ($tourMode) {
-            Write-Host "[buttercreme-profile] Tour active ($Tour): waiting 8s for initial city teleport before starting ETW..."
-            Start-Sleep -Seconds 8
-        } else {
-            Start-Sleep -Seconds 5
-        }
         $wprpPath = Join-Path $PSScriptRoot "buttercreme.wprp"
         $effectiveEtwProfile = $EtwProfile
         $cFreeGb = [Math]::Round((Get-PSDrive C).Free / 1GB, 2)
@@ -1092,44 +1207,108 @@ public static class LarpWinShowBg {
             "CPU+GPU+Disk" { @("-start", "CPU", "-start", "GPU", "-start", "DiskIO", "-start", "FileIO", "-filemode") }
             default        { @("-start", "CPU", "-start", "GPU", "-filemode") }
         }
-        & $inv.Tools.wpr @wprStartArgs
-        if ($LASTEXITCODE -ne 0) { throw "wpr -start failed ($LASTEXITCODE)" }
-        $wprActive = $true
-        Write-Host "[buttercreme-profile] Recording ETW ($effectiveEtwProfile) in-world for ${DurationSeconds}s..."
-        if (-not $tourMode) {
-            Append-Pad ("hold={0} rx=0.65" -f ($DurationSeconds + 2))
-        }
-        Start-Sleep -Seconds $DurationSeconds
-        & $inv.Tools.wpr -stop $etlFile
-        $wprActive = $false
-        try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
-
-        if (Test-Path -LiteralPath $etlFile) {
-            $analyzeArgs = @("--title", "ETW $EtwProfile Profile ($Mode / $Label)", "--out", $summaryMd)
-            if ($inv.Tools.xperf) {
-                $xperfTxt = Join-Path $runDir "etw_cpu_summary.txt"
-                $env:_NT_SYMBOL_PATH = "$binDir"
-                Write-Host "[buttercreme-profile] Symbolicating ETW CPU profile with xperf (local PDBs: $binDir)..."
-                $oldEap = $ErrorActionPreference
-                $ErrorActionPreference = "Continue"
-                & $inv.Tools.xperf -i $etlFile -symbols -o $xperfTxt -a profile -detail 2>&1 | Out-Null
-                $ErrorActionPreference = $oldEap
-                $analyzeArgs += @("--xperf-txt", $xperfTxt)
+        for ($attempt = 1; $attempt -le 2; $attempt++) {
+            if ($attempt -gt 1) {
+                Write-Warning "[buttercreme-profile] Retrying ETW capture (attempt $attempt/2)..."
+                if (Test-Path -LiteralPath $etlFile) { Remove-Item -LiteralPath $etlFile -Force -ErrorAction SilentlyContinue }
+                Backup-AttemptLogs -Paths @($stderrLog, $stdoutLog) -Attempt ($attempt - 1)
+                "" | Set-Content -LiteralPath $padFile -Encoding ASCII
+                Start-Sleep -Seconds 2
             }
-            if ($inv.Tools.presentmon) {
-                $pmCsv = Join-Path $runDir "presentmon.csv"
-                Write-Host "[buttercreme-profile] Extracting offline PresentMon v2.6 display-pacing CSV from trace.etl..."
-                $oldEap = $ErrorActionPreference
-                $ErrorActionPreference = "Continue"
-                & $inv.Tools.presentmon --etl_file $etlFile --process_name larp.exe --output_file $pmCsv --v2_metrics --no_console_stats 2>&1 | Out-Null
-                $ErrorActionPreference = $oldEap
-                if ((Test-Path -LiteralPath $pmCsv) -and (Get-Item -LiteralPath $pmCsv).Length -gt 0) {
-                    $analyzeArgs += @("--presentmon-csv", $pmCsv)
+            $etwFail = $null
+            $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -WindowStyle Normal -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
+            Write-Host "[buttercreme-profile] Waiting for world entry before starting ETW CPU+GPU trace (attempt $attempt/2)..."
+            if (-not (Wait-ForWorld -Proc $proc -LogPath $stderrLog)) {
+                $etwFail = "larp.exe did not enter world before ETW trace window"
+            } else {
+                if ($tourMode) {
+                    Write-Host "[buttercreme-profile] Tour active ($Tour): waiting 8s for initial city teleport before starting ETW..."
+                    Start-Sleep -Seconds 8
+                } else {
+                    Start-Sleep -Seconds 5
+                }
+                & $inv.Tools.wpr @wprStartArgs
+                if ($LASTEXITCODE -ne 0) {
+                    $etwFail = "wpr -start failed (exit $LASTEXITCODE)"
+                } else {
+                    $wprActive = $true
+                    Write-Host "[buttercreme-profile] Recording ETW ($effectiveEtwProfile) in-world for ${DurationSeconds}s..."
+                    if (-not $tourMode) {
+                        Append-Pad ("hold={0} rx=0.65" -f ($DurationSeconds + 2))
+                    }
+                    Start-Sleep -Seconds $DurationSeconds
+                    & $inv.Tools.wpr -stop $etlFile
+                    $wprStopRc = $LASTEXITCODE
+                    if ($wprStopRc -eq 0) {
+                        $wprActive = $false
+                    } else {
+                        $etwFail = "wpr -stop failed (exit $wprStopRc)"
+                    }
                 }
             }
-            Invoke-Analyzer $analyzeArgs
-            Write-Host "[buttercreme-profile] Deep interactive inspection: open $etlFile in WPA ($($inv.Tools.wpa)), GPUView ($($inv.Tools.gpuview)), or PerfView ($($inv.Tools.perfview))." -ForegroundColor Cyan
+            if ($wprActive) {
+                try { & $inv.Tools.wpr -cancel *> $null } catch {}
+                $wprActive = $false
+            }
+            try { if ($proc -and -not $proc.HasExited) { $proc.Kill() } } catch {}
+            $proc = $null
+
+            if (-not $etwFail -and (Test-NonEmptyOutputFile $etlFile)) {
+                break
+            }
+            if (-not $etwFail) {
+                $etwFail = if (Test-Path -LiteralPath $etlFile) { "0-byte $etlFile" } else { "missing $etlFile" }
+            }
+            Write-Warning "[buttercreme-profile] ETW validation failed on attempt $attempt/2 ($etwFail)."
+            Write-DiagnosticTail -Label "etw (attempt $attempt/2)" -Paths @($stderrLog, $stdoutLog)
+            if ($attempt -ge 2) {
+                throw "ETW failed to produce non-empty $etlFile after 2 attempts ($etwFail). Check $stderrLog"
+            }
         }
+
+        $analyzeArgs = @("--title", "ETW $EtwProfile Profile ($Mode / $Label)", "--out", $summaryMd)
+        if ($inv.Tools.xperf) {
+            $xperfTxt = Join-Path $runDir "etw_cpu_summary.txt"
+            $env:_NT_SYMBOL_PATH = "$binDir"
+            Write-Host "[buttercreme-profile] Symbolicating ETW CPU profile with xperf (local PDBs: $binDir)..."
+            $oldEap = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = "Continue"
+                & $inv.Tools.xperf -i $etlFile -symbols -o $xperfTxt -a profile -detail 2>&1 | Out-Null
+            } finally {
+                $ErrorActionPreference = $oldEap
+            }
+            $analyzeArgs += @("--xperf-txt", $xperfTxt)
+        }
+        if ($inv.Tools.presentmon) {
+            $pmCsv = Join-Path $runDir "presentmon.csv"
+            $pmExtractLog = Join-Path $runDir "presentmon_extract.log"
+            for ($pmTry = 1; $pmTry -le 2; $pmTry++) {
+                if ($pmTry -gt 1) {
+                    Write-Warning "[buttercreme-profile] Retrying offline PresentMon CSV extraction (attempt $pmTry/2)..."
+                    if (Test-Path -LiteralPath $pmCsv) { Remove-Item -LiteralPath $pmCsv -Force -ErrorAction SilentlyContinue }
+                    Backup-AttemptLogs -Paths @($pmExtractLog) -Attempt ($pmTry - 1)
+                    Start-Sleep -Seconds 1
+                }
+                Write-Host "[buttercreme-profile] Extracting offline PresentMon v2.6 display-pacing CSV from trace.etl (attempt $pmTry/2)..."
+                $oldEap = $ErrorActionPreference
+                try {
+                    $ErrorActionPreference = "Continue"
+                    & $inv.Tools.presentmon --etl_file $etlFile --process_name larp.exe --output_file $pmCsv --v2_metrics --no_console_stats *> $pmExtractLog
+                } finally {
+                    $ErrorActionPreference = $oldEap
+                }
+                if (Test-CsvHasDataRows $pmCsv) {
+                    $analyzeArgs += @("--presentmon-csv", $pmCsv)
+                    break
+                }
+                $pmReason = if (-not (Test-Path -LiteralPath $pmCsv)) { "missing $pmCsv" } elseif ((Get-Item -LiteralPath $pmCsv).Length -eq 0) { "0-byte $pmCsv" } else { "header-only $pmCsv" }
+                Write-Warning "[buttercreme-profile] Offline PresentMon validation failed on attempt $pmTry/2 ($pmReason)."
+                Write-DiagnosticTail -Label "etw offline presentmon (attempt $pmTry/2)" -Paths @($pmExtractLog)
+            }
+        }
+        Invoke-Analyzer $analyzeArgs
+        Write-Host "[buttercreme-profile] Deep interactive inspection: open $etlFile in WPA ($($inv.Tools.wpa)), GPUView ($($inv.Tools.gpuview)), or PerfView ($($inv.Tools.perfview))." -ForegroundColor Cyan
     }
     elseif ($selectedTool -eq "cardtimes") {
         $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -WindowStyle Normal -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
@@ -1241,29 +1420,56 @@ public static class LarpWinShowBg {
             Write-Warning "Live PresentMon ETW capture normally requires Administrator privileges (or membership in 'Performance Log Users'). If capture fails, re-run from an Admin shell or use -Tool etw."
         }
         $pmCsv = Join-Path $runDir "presentmon.csv"
-        $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -WindowStyle Normal -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
-        Write-Host "[buttercreme-profile] Waiting for world entry before starting PresentMon v2.6 capture..."
-        if (-not (Wait-ForWorld -Proc $proc -LogPath $stderrLog)) {
-            throw "larp.exe did not enter world before PresentMon capture window."
-        }
-        if ($tourMode) {
-            Write-Host "[buttercreme-profile] Tour active ($Tour): waiting 6s for initial scene transition..."
-            Start-Sleep -Seconds 6
-        } else {
-            Start-Sleep -Seconds 3
-            Append-Pad ("hold={0} rx=0.65" -f ($DurationSeconds + 2))
-        }
-        Write-Host "[buttercreme-profile] Capturing PresentMon v2.6 WDDM/DWM display pacing for ${DurationSeconds}s -> $pmCsv" -ForegroundColor Cyan
-        $oldEap = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        & $inv.Tools.presentmon --process_name larp.exe --output_file $pmCsv --timed $DurationSeconds --terminate_after_timed --no_console_stats --v2_metrics --stop_existing_session
-        $pmRc = $LASTEXITCODE
-        $ErrorActionPreference = $oldEap
-        try { if (-not $proc.HasExited) { $proc.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2 } } catch {}
-        try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
-        Write-Host "[buttercreme-profile] PresentMon finished (exit $pmRc)."
-        if ((Test-Path -LiteralPath $pmCsv) -and (Get-Item -LiteralPath $pmCsv).Length -gt 0) {
-            Invoke-Analyzer @("--title", "PresentMon Display-Pacing Profile ($Mode / $Label)", "--presentmon-csv", $pmCsv, "--out", $summaryMd)
+        $pmLog = Join-Path $runDir "presentmon_cli.log"
+        $pmRc = -1
+        for ($attempt = 1; $attempt -le 2; $attempt++) {
+            if ($attempt -gt 1) {
+                Write-Warning "[buttercreme-profile] Retrying PresentMon capture (attempt $attempt/2)..."
+                if (Test-Path -LiteralPath $pmCsv) { Remove-Item -LiteralPath $pmCsv -Force -ErrorAction SilentlyContinue }
+                Backup-AttemptLogs -Paths @($pmLog, $stderrLog, $stdoutLog) -Attempt ($attempt - 1)
+                "" | Set-Content -LiteralPath $padFile -Encoding ASCII
+                Start-Sleep -Seconds 2
+            }
+            $pmFail = $null
+            $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -WindowStyle Normal -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
+            Write-Host "[buttercreme-profile] Waiting for world entry before starting PresentMon v2.6 capture (attempt $attempt/2)..."
+            if (-not (Wait-ForWorld -Proc $proc -LogPath $stderrLog)) {
+                $pmFail = "larp.exe did not enter world before PresentMon capture window"
+            } else {
+                if ($tourMode) {
+                    Write-Host "[buttercreme-profile] Tour active ($Tour): waiting 6s for initial scene transition..."
+                    Start-Sleep -Seconds 6
+                } else {
+                    Start-Sleep -Seconds 3
+                    Append-Pad ("hold={0} rx=0.65" -f ($DurationSeconds + 2))
+                }
+                Write-Host "[buttercreme-profile] Capturing PresentMon v2.6 WDDM/DWM display pacing for ${DurationSeconds}s -> $pmCsv" -ForegroundColor Cyan
+                $oldEap = $ErrorActionPreference
+                try {
+                    $ErrorActionPreference = "Continue"
+                    & $inv.Tools.presentmon --process_name larp.exe --output_file $pmCsv --timed $DurationSeconds --terminate_after_timed --no_console_stats --v2_metrics --stop_existing_session 2>&1 | Tee-Object -FilePath $pmLog
+                    $pmRc = $LASTEXITCODE
+                } finally {
+                    $ErrorActionPreference = $oldEap
+                }
+                Write-Host "[buttercreme-profile] PresentMon attempt $attempt/2 finished (exit $pmRc)."
+            }
+            try { if ($proc -and -not $proc.HasExited) { $proc.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2 } } catch {}
+            try { if ($proc -and -not $proc.HasExited) { $proc.Kill() } } catch {}
+            $proc = $null
+
+            if (-not $pmFail -and (Test-CsvHasDataRows $pmCsv)) {
+                Invoke-Analyzer @("--title", "PresentMon Display-Pacing Profile ($Mode / $Label)", "--presentmon-csv", $pmCsv, "--out", $summaryMd)
+                break
+            }
+            if (-not $pmFail) {
+                $pmFail = if (-not (Test-Path -LiteralPath $pmCsv)) { "missing $pmCsv" } elseif ((Get-Item -LiteralPath $pmCsv).Length -eq 0) { "0-byte $pmCsv" } else { "header-only $pmCsv" }
+            }
+            Write-Warning "[buttercreme-profile] PresentMon validation failed on attempt $attempt/2 ($pmFail, exit $pmRc)."
+            Write-DiagnosticTail -Label "presentmon (attempt $attempt/2)" -Paths @($pmLog, $stderrLog, $stdoutLog)
+            if ($attempt -ge 2) {
+                throw "PresentMon failed to produce valid CSV with data rows ($pmCsv) after 2 attempts ($pmFail, last exit $pmRc). Check $pmLog"
+            }
         }
     }
     elseif ($selectedTool -eq "uprof") {
@@ -1274,43 +1480,93 @@ public static class LarpWinShowBg {
             throw "AMD uProf hardware PMC profiling requires an Administrator shell (for the AMDuProfSys kernel driver)."
         }
         $uprofOut = Join-Path $runDir "uprof"
-        New-Item -ItemType Directory -Path $uprofOut -Force | Out-Null
-        $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -WindowStyle Normal -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
-        Write-Host "[buttercreme-profile] Waiting for world entry before attaching AMD uProf ($UProfConfig PMCs)..."
-        if (-not (Wait-ForWorld -Proc $proc -LogPath $stderrLog)) {
-            throw "larp.exe did not enter world before AMD uProf capture window."
-        }
-        if ($tourMode) {
-            Write-Host "[buttercreme-profile] Tour active ($Tour): waiting 6s for initial scene transition..."
-            Start-Sleep -Seconds 6
-        } else {
-            Start-Sleep -Seconds 3
-            Append-Pad ("hold={0} rx=0.65" -f ($DurationSeconds + 2))
-        }
-        Write-Host "[buttercreme-profile] Attaching AMD uProf ($UProfConfig PMCs) to PID $($proc.Id) for ${DurationSeconds}s..." -ForegroundColor Cyan
-        $uprofArgs = @(
-            "collect",
-            "--config", $UProfConfig,
-            "-p", "$($proc.Id)",
-            "--duration", "$DurationSeconds",
-            "--output-dir", $uprofOut
-        )
-        $oldEap = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
         $uprofLog = Join-Path $runDir "uprof_cli.log"
-        & $inv.Tools.uprof @uprofArgs 2>&1 | Tee-Object -FilePath $uprofLog
-        try { if (-not $proc.HasExited) { $proc.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2 } } catch {}
-        try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
-        $sessionDir = Get-ChildItem -LiteralPath $uprofOut -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-        if ($sessionDir) {
-            Write-Host "[buttercreme-profile] Generating AMD uProf CSV report from $($sessionDir.FullName) (cutoff=$UProfCutoff)..."
-            & $inv.Tools.uprof report --input-dir $sessionDir.FullName --symbol-path $binDir --show-percentage --cutoff $UProfCutoff --report-output $uprofOut 2>&1 | Out-Null
-            $uprofCsv = Get-ChildItem -LiteralPath $uprofOut -Recurse -Filter "*.csv" -ErrorAction SilentlyContinue | Sort-Object Length -Descending | Select-Object -First 1
-            if ($uprofCsv) {
+        $uprofReportLog = Join-Path $runDir "uprof_report.log"
+        for ($attempt = 1; $attempt -le 2; $attempt++) {
+            if ($attempt -gt 1) {
+                Write-Warning "[buttercreme-profile] Retrying AMD uProf capture (attempt $attempt/2)..."
+                if (Test-Path -LiteralPath $uprofOut) { Remove-Item -LiteralPath $uprofOut -Recurse -Force -ErrorAction SilentlyContinue }
+                Backup-AttemptLogs -Paths @($uprofLog, $uprofReportLog, $stderrLog, $stdoutLog) -Attempt ($attempt - 1)
+                "" | Set-Content -LiteralPath $padFile -Encoding ASCII
+                Start-Sleep -Seconds 2
+            }
+            New-Item -ItemType Directory -Path $uprofOut -Force | Out-Null
+            $uprofFail = $null
+            $uprofCsv = $null
+            $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -WindowStyle Normal -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
+            Write-Host "[buttercreme-profile] Waiting for world entry before attaching AMD uProf ($UProfConfig PMCs, attempt $attempt/2)..."
+            if (-not (Wait-ForWorld -Proc $proc -LogPath $stderrLog)) {
+                $uprofFail = "larp.exe did not enter world before AMD uProf capture window"
+            } else {
+                if ($tourMode) {
+                    Write-Host "[buttercreme-profile] Tour active ($Tour): waiting 6s for initial scene transition..."
+                    Start-Sleep -Seconds 6
+                } else {
+                    Start-Sleep -Seconds 3
+                    Append-Pad ("hold={0} rx=0.65" -f ($DurationSeconds + 2))
+                }
+                Write-Host "[buttercreme-profile] Attaching AMD uProf ($UProfConfig PMCs) to PID $($proc.Id) for ${DurationSeconds}s..." -ForegroundColor Cyan
+                $uprofArgs = @(
+                    "collect",
+                    "--config", $UProfConfig,
+                    "-p", "$($proc.Id)",
+                    "--duration", "$DurationSeconds",
+                    "--output-dir", $uprofOut
+                )
+                $oldEap = $ErrorActionPreference
+                try {
+                    $ErrorActionPreference = "Continue"
+                    & $inv.Tools.uprof @uprofArgs 2>&1 | Tee-Object -FilePath $uprofLog
+                    $uprofCollectRc = $LASTEXITCODE
+                } finally {
+                    $ErrorActionPreference = $oldEap
+                }
+                try { if ($proc -and -not $proc.HasExited) { $proc.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2 } } catch {}
+                try { if ($proc -and -not $proc.HasExited) { $proc.Kill() } } catch {}
+                $proc = $null
+
+                $sessionDir = Get-ChildItem -LiteralPath $uprofOut -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                if (-not $sessionDir) {
+                    $uprofFail = "no uProf session directory produced (collect exit $uprofCollectRc)"
+                } else {
+                    Write-Host "[buttercreme-profile] Generating AMD uProf CSV report from $($sessionDir.FullName) (cutoff=$UProfCutoff)..."
+                    $oldEap = $ErrorActionPreference
+                    try {
+                        $ErrorActionPreference = "Continue"
+                        & $inv.Tools.uprof report --input-dir $sessionDir.FullName --symbol-path $binDir --show-percentage --cutoff $UProfCutoff --report-output $uprofOut *> $uprofReportLog
+                        $uprofReportRc = $LASTEXITCODE
+                    } finally {
+                        $ErrorActionPreference = $oldEap
+                    }
+                    $reportCsvPath = Join-Path $uprofOut "report.csv"
+                    $uprofCsv = if (Test-Path -LiteralPath $reportCsvPath -PathType Leaf) {
+                        Get-Item -LiteralPath $reportCsvPath
+                    } else {
+                        Get-ChildItem -LiteralPath $uprofOut -Recurse -Filter "*.csv" -ErrorAction SilentlyContinue | Sort-Object Length -Descending | Select-Object -First 1
+                    }
+                    if (-not $uprofCsv) {
+                        $uprofFail = "missing report.csv (report exit $uprofReportRc)"
+                    } elseif ($uprofCsv.Length -eq 0) {
+                        $uprofFail = "0-byte $($uprofCsv.Name) (report exit $uprofReportRc)"
+                    } elseif (-not (Test-CsvHasDataRows -Path $uprofCsv.FullName -UProfReport)) {
+                        $uprofFail = "header-only/no-data $($uprofCsv.Name) (report exit $uprofReportRc)"
+                    }
+                }
+            }
+            try { if ($proc -and -not $proc.HasExited) { $proc.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2 } } catch {}
+            try { if ($proc -and -not $proc.HasExited) { $proc.Kill() } } catch {}
+            $proc = $null
+
+            if (-not $uprofFail -and $uprofCsv) {
                 Invoke-Analyzer @("--title", "AMD uProf $UProfConfig Profile ($Mode / $Label)", "--uprof-csv", $uprofCsv.FullName, "--out", $summaryMd)
+                break
+            }
+            Write-Warning "[buttercreme-profile] AMD uProf validation failed on attempt $attempt/2 ($uprofFail)."
+            Write-DiagnosticTail -Label "uprof (attempt $attempt/2)" -Paths @($uprofLog, $uprofReportLog, $stderrLog, $stdoutLog)
+            if ($attempt -ge 2) {
+                throw "AMD uProf failed to produce valid report.csv with data rows after 2 attempts ($uprofFail). Check $uprofLog and $uprofReportLog"
             }
         }
-        $ErrorActionPreference = $oldEap
     }
     elseif ($selectedTool -eq "ngfx") {
         if (-not $inv.Tools.ngfx -and -not $inv.Tools.ngfx_ui) {
