@@ -510,7 +510,7 @@ fn recover_script_vm(base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -
         return false;
     };
     // SAFETY: queries current thread's mapped title TLS block pointer (or 0 if none).
-    let tls = unsafe { crate::tls::current_title_tls_block() }.map_or(0, |p| p as usize);
+    let tls = unsafe { crate::tls::current_title_tls_block() };
     let (resume, levels, how) = apply_script_ending(&ending, &mut Live, tls);
     ctx.Rip = resume as u64;
     let n = ENDED.fetch_add(1, Ordering::Relaxed) + 1;
