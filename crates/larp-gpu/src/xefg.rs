@@ -8,7 +8,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
@@ -213,16 +213,22 @@ enum Startup {
 }
 
 static STARTUP: AtomicU8 = AtomicU8::new(Startup::Pending as u8);
+static PAUSED: AtomicBool = AtomicBool::new(false);
+static REBUILD_SWAPCHAIN: AtomicBool = AtomicBool::new(false);
+static SWAPCHAIN_CREATE_FAILED: AtomicBool = AtomicBool::new(false);
 static CAPPED_TO: AtomicU32 = AtomicU32::new(0);
 static NEXT_ID: AtomicU32 = AtomicU32::new(0);
 static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
 static GENERATED: AtomicU64 = AtomicU64::new(0);
 
 fn phase(requested: bool, state: u8) -> Startup {
-    if !requested {
-        Startup::Disabled
-    } else if state == Startup::Active as u8 {
+    // Once Intel's proxy swap chain is active, keep it alive in bypass mode
+    // even if XeSS-FG is toggled OFF live in F10 (prevents `libxell.dll`
+    // teardown crashes; `68-hyperport a679f41`).
+    if state == Startup::Active as u8 {
         Startup::Active
+    } else if !requested {
+        Startup::Disabled
     } else if state == Startup::PlainFallback as u8 {
         Startup::PlainFallback
     } else {
@@ -240,8 +246,62 @@ pub(crate) fn reserves_latency() -> bool {
     matches!(startup(), Startup::Pending | Startup::Active)
 }
 
+/// True while Intel's proxy swap chain is presenting (including live bypass mode).
 pub(crate) fn presents() -> bool {
-    startup() == Startup::Active
+    STARTUP.load(Acquire) == Startup::Active as u8
+}
+
+/// A live XeSS swap chain with generation selected and not paused, including
+/// its first frame (`04-jaxe 60bcd99`).
+#[allow(dead_code)]
+pub(crate) fn active() -> bool {
+    presents() && on() && !PAUSED.load(Relaxed)
+}
+
+/// Pauses or resumes XeSS-FG generation without tearing down Intel's proxy swap chain.
+#[allow(dead_code)]
+pub(crate) fn set_paused(paused: bool) {
+    PAUSED.store(paused, Relaxed);
+}
+
+/// True when `Host::present` should recreate the swap chain: either because
+/// XeSS-FG requested a rebuild, because the user enabled XeSS-FG for the first
+/// time in this session, or because an explicit FSR handoff is requested.
+/// Toggling XeSS-FG OFF keeps Intel's proxy swap chain alive in bypass mode
+/// (`set_enabled(false)`) to avoid `libxell.dll` teardown crashes (`68-hyperport a679f41`).
+fn should_rebuild(
+    streamline_active: bool,
+    rebuild_flag: bool,
+    active: bool,
+    want: bool,
+    create_failed: bool,
+    has_api: bool,
+    wants_fsr_handoff: bool,
+) -> bool {
+    if streamline_active {
+        return false;
+    }
+    if rebuild_flag {
+        return true;
+    }
+    (!active && want && !create_failed && has_api) || (active && wants_fsr_handoff)
+}
+
+#[allow(dead_code)]
+pub(crate) fn needs_swapchain_rebuild() -> bool {
+    let streamline_active = crate::slfg::live();
+    let rebuild_flag = REBUILD_SWAPCHAIN.swap(false, Acquire);
+    let want = on();
+    let is_active = presents();
+    should_rebuild(
+        streamline_active,
+        rebuild_flag,
+        is_active,
+        want,
+        SWAPCHAIN_CREATE_FAILED.load(Relaxed),
+        api().is_some(),
+        false,
+    )
 }
 
 pub(crate) fn shown_each() -> u32 {
@@ -249,7 +309,7 @@ pub(crate) fn shown_each() -> u32 {
 }
 
 pub(crate) fn status() -> Option<(String, u32)> {
-    if !presents() {
+    if !active() {
         return None;
     }
     let each = SHOWN_EACH.load(Relaxed);
@@ -259,7 +319,7 @@ pub(crate) fn status() -> Option<(String, u32)> {
 /// If XeSS-FG was clamped below the requested multiplier (e.g. 2x on non-Intel GPUs),
 /// returns `(requested, active)` (`16-darlinglucia aae84bc`).
 pub(crate) fn capped() -> Option<(u32, u32)> {
-    if !presents() {
+    if !active() {
         return None;
     }
     let cap = CAPPED_TO.load(Relaxed);
@@ -465,8 +525,30 @@ unsafe extern "C" fn log(message: *const c_char, level: u32, _: *mut c_void) {
     }
 }
 
+/// Per-frame XeLL sleep lifecycle (`51-larp-battlemage 7912bde`/`bb7cb0b`/`408223d`,
+/// GPL-3.0-or-later): only the presenter can claim a sleep, in increasing id order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SleepState {
+    #[default]
+    Unclaimed,
+    InFlight,
+    Completed,
+    Failed,
+}
+
+/// Opaque simulation tick token. A delayed end cannot target a reused SDK id
+/// after a resize, wrap, or swap-chain recreation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameToken {
+    generation: u64,
+    id: u32,
+}
+
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+static SLEEP_ERRORS: AtomicU64 = AtomicU64::new(0);
+
 /// Decoupled pipelined XeLL simulation vs submit/present marker tracks
-/// (`51-larp-battlemage 1a36d71` + `c9da7fd`).
+/// (`51-larp-battlemage 7912bde`/`bb7cb0b`/`408223d`, GPL-3.0-or-later).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SubmitPhase {
     Idle,
@@ -482,12 +564,19 @@ struct SimInFlight {
     started: Instant,
 }
 
+#[derive(Default)]
+struct MarkerFrame {
+    sleep: SleepState,
+    sim_started: bool,
+    completed_sim: Option<Duration>,
+}
+
 struct MarkerCycle {
     id: u32,
-    next_sim_id: u32,
+    generation: u64,
+    current: MarkerFrame,
+    next: MarkerFrame,
     sim_in_flight: Option<SimInFlight>,
-    sim_started_ids: [Option<u32>; 4],
-    completed_sims: [Option<(u32, Duration)>; 4],
     submit: SubmitPhase,
     submit_marked: bool,
     active: Duration,
@@ -497,41 +586,86 @@ impl MarkerCycle {
     fn new(id: u32) -> Self {
         Self {
             id,
-            next_sim_id: id,
+            generation: NEXT_GENERATION.fetch_add(1, Relaxed),
+            current: MarkerFrame::default(),
+            next: MarkerFrame::default(),
             sim_in_flight: None,
-            sim_started_ids: [None; 4],
-            completed_sims: [None; 4],
             submit: SubmitPhase::Idle,
             submit_marked: false,
             active: Duration::ZERO,
         }
     }
 
-    fn simulation_start(&mut self, now: Instant) -> Option<u32> {
-        let min_id = if self.submit == SubmitPhase::Idle {
-            self.id
+    /// After `Present(N-1)`, prepare `N` and `N+1` before `submit(N)` can overlap
+    /// `simulation(N+1)`. Never look across a generation wrap.
+    fn sleep_window(&self) -> std::ops::RangeInclusive<u32> {
+        self.id..=self.id.saturating_add(1)
+    }
+
+    fn frame_mut(&mut self, id: u32) -> Option<&mut MarkerFrame> {
+        if id == self.id {
+            Some(&mut self.current)
+        } else if self.id.checked_add(1) == Some(id) {
+            Some(&mut self.next)
         } else {
-            self.id.wrapping_add(1)
-        };
-        if let Some(old) = self.sim_in_flight {
-            if (min_id.wrapping_sub(old.id) as i32) > 0 {
-                self.sim_in_flight = None;
-            } else {
-                return None;
-            }
+            None
         }
-        let cand = if (self.next_sim_id.wrapping_sub(min_id) as i32) < 0 {
-            min_id
-        } else {
-            self.next_sim_id
-        };
-        if (cand.wrapping_sub(self.id) as i32) > 2 {
+    }
+
+    fn reserve_sleep(&mut self, id: u32) -> Option<FrameToken> {
+        if id != self.id && matches!(self.current.sleep, SleepState::Unclaimed | SleepState::InFlight) {
             return None;
         }
-        self.sim_in_flight = Some(SimInFlight { id: cand, started: now });
-        self.sim_started_ids[(cand as usize) & 3] = Some(cand);
-        self.next_sim_id = cand.wrapping_add(1);
-        Some(cand)
+        let frame = self.frame_mut(id)?;
+        if frame.sleep != SleepState::Unclaimed {
+            return None;
+        }
+        frame.sleep = SleepState::InFlight;
+        Some(FrameToken { generation: self.generation, id })
+    }
+
+    fn finish_sleep(&mut self, token: FrameToken, code: i32) -> bool {
+        let generation = self.generation;
+        let Some(frame) = self.frame_mut(token.id) else { return false };
+        if token.generation != generation || frame.sleep != SleepState::InFlight {
+            return false;
+        }
+        frame.sleep = if code == SUCCESS { SleepState::Completed } else { SleepState::Failed };
+        true
+    }
+
+    fn simulation_start(&mut self, now: Instant) -> Option<u32> {
+        // A tick during submit or Present belongs to the next id. Never
+        // borrow the current sleep or replay a tick that missed its own.
+        let id = if self.submit == SubmitPhase::Idle && !self.current.sim_started {
+            self.id
+        } else {
+            self.id.checked_add(1)?
+        };
+        if self.sim_in_flight.is_some_and(|f| f.id >= self.id) {
+            return None;
+        }
+        let frame = self.frame_mut(id)?;
+        if frame.sleep != SleepState::Completed || frame.sim_started {
+            return None;
+        }
+        frame.sim_started = true;
+        self.sim_in_flight = Some(SimInFlight { id, started: now });
+        Some(id)
+    }
+
+    /// Reverts a failed `XELL_SIMULATION_START` SDK call under `RUNNING` so it
+    /// can never authorize downstream `RENDERSUBMIT` markers.
+    fn cancel_simulation_start(&mut self) {
+        if let Some(sim) = self.sim_in_flight.take()
+            && let Some(frame) = self.frame_mut(sim.id)
+        {
+            frame.sim_started = false;
+        }
+    }
+
+    fn end_tick(&mut self, frame: FrameToken, now: Instant) -> Option<u32> {
+        (frame.generation == self.generation && self.simulation_end(frame.id, now)).then_some(frame.id)
     }
 
     fn simulation_end(&mut self, id: u32, now: Instant) -> bool {
@@ -540,8 +674,11 @@ impl MarkerCycle {
             return false;
         }
         self.sim_in_flight = None;
-        let dur = now.saturating_duration_since(in_flight.started);
-        self.completed_sims[(id as usize) & 3] = Some((id, dur));
+        // A pipelined tick may finish on either side of `advance()`. An
+        // overtaken tick closes its own marker without crediting the new id.
+        if let Some(frame) = self.frame_mut(id) {
+            frame.completed_sim = Some(now.saturating_duration_since(in_flight.started));
+        }
         true
     }
 
@@ -549,35 +686,25 @@ impl MarkerCycle {
         if self.submit != SubmitPhase::Idle {
             return None;
         }
+        // Freeze the simulation contribution here: allows concurrent `RENDERSUBMIT`
+        // while current simulation is still in flight without double-counting overlap.
+        self.active = match self.sim_in_flight {
+            Some(sim) if sim.id == self.id => now.saturating_duration_since(sim.started),
+            _ => self.current.completed_sim.take().unwrap_or_default(),
+        };
         self.submit = SubmitPhase::Submitting(now);
-        let slot = &mut self.sim_started_ids[(self.id as usize) & 3];
-        self.submit_marked = *slot == Some(self.id);
-        if self.submit_marked {
-            *slot = None;
-        }
+        self.submit_marked = self.current.sleep == SleepState::Completed && self.current.sim_started;
         Some(self.id)
-    }
-
-    fn take_sim_duration(&mut self, id: u32) -> Duration {
-        let slot = &mut self.completed_sims[(id as usize) & 3];
-        match *slot {
-            Some((sid, dur)) if sid == id => {
-                *slot = None;
-                dur
-            }
-            _ => Duration::ZERO,
-        }
     }
 
     fn seal(&mut self, now: Instant) -> f32 {
         match self.submit {
             SubmitPhase::Submitting(start) => {
-                let sim = self.take_sim_duration(self.id);
-                self.active = sim + now.saturating_duration_since(start);
+                self.active += now.saturating_duration_since(start);
                 self.submit = SubmitPhase::Submitted;
             }
             SubmitPhase::Idle => {
-                self.active = self.take_sim_duration(self.id);
+                self.active = self.current.completed_sim.take().unwrap_or_default();
                 self.submit = SubmitPhase::Closed;
             }
             SubmitPhase::Submitted | SubmitPhase::Presenting | SubmitPhase::Closed => {}
@@ -595,19 +722,21 @@ impl MarkerCycle {
     }
 
     fn advance(&mut self) {
-        self.id = self.id.wrapping_add(1);
+        let next = self.id.wrapping_add(1);
+        if next == 0 {
+            *self = Self::new(next);
+            return;
+        }
+        self.id = next;
+        self.current = std::mem::take(&mut self.next);
         self.submit = SubmitPhase::Idle;
         self.submit_marked = false;
         self.active = Duration::ZERO;
     }
 
     fn next_unused_id(&self) -> u32 {
-        let next_present = self.id.wrapping_add(1);
-        if (self.next_sim_id.wrapping_sub(next_present) as i32) > 0 {
-            self.next_sim_id
-        } else {
-            next_present
-        }
+        // Resize and recreation discard both slots, including failed waits.
+        self.id.wrapping_add(if self.next.sleep == SleepState::Unclaimed { 1 } else { 2 })
     }
 
     fn reset_for_resize(&mut self) {
@@ -628,16 +757,17 @@ struct Running {
     cycle: MarkerCycle,
     flags: u32,
     ui_mode: u32,
+    interpolated: u32,
+    most: u32,
     enabled: bool,
     tagged: bool,
-    /// Frame id last passed to `xellSleep` (`48-amer b6fe0ca`): prevents double-sleep per id.
-    slept: Option<u32>,
     /// Timestamp of the last tagged present for `frame_render_time` when legacy markers drive `tag()`.
     last_present: Option<Instant>,
 }
 
 impl Running {
     fn mark_id(&mut self, api: &Api, id: u32, marker: u32, close_submit: bool) -> bool {
+        tracing::trace!(id, marker, generation = self.cycle.generation, "XeLL marker");
         // SAFETY: `RUNNING` pins XeLL and serializes each transition with its SDK call.
         if unsafe { (api.xell_marker)(self.xell, id, marker) } != SUCCESS {
             if close_submit {
@@ -650,13 +780,26 @@ impl Running {
     }
 }
 
-// SAFETY: accessed only under `RUNNING` mutex.
+// SAFETY: accessed only under `RUNNING` mutex (pinned across sleep by `PRESENTER`).
 unsafe impl Send for Running {}
 
+/// Serializes presenter lifecycle (`tag`, `before_present`, `after_present`,
+/// `before_resize`, `swap_chain`) so `xellSleep` can release `RUNNING` without
+/// risking teardown/resize/advance while the sleep is in flight.
+/// Lock order: ALWAYS `PRESENTER` before `RUNNING`.
+static PRESENTER: Mutex<u32> = Mutex::new(0);
 static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
 
-fn held() -> std::sync::MutexGuard<'static, Option<Running>> {
+fn presenter() -> MutexGuard<'static, u32> {
+    PRESENTER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn held() -> MutexGuard<'static, Option<Running>> {
     RUNNING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn marker_lock<'a, T>(lock: &'a Mutex<T>, busy: &AtomicU64) -> Option<MutexGuard<'a, T>> {
+    lock.try_lock().map_err(|_| busy.fetch_add(1, Relaxed)).ok()
 }
 
 fn try_marker_id(
@@ -665,87 +808,81 @@ fn try_marker_id(
     close_submit: bool,
     transition: impl FnOnce(&mut MarkerCycle) -> Option<u32>,
     on_mark_err: impl FnOnce(&mut MarkerCycle),
-) -> Option<u32> {
+) -> Option<FrameToken> {
     if !presents() {
         return None;
     }
     let Ok(api) = API.get()? else { return None };
-    if let Ok(mut running) = RUNNING.try_lock() {
-        if let Some(r) = running.as_mut()
-            && let Some(id) = transition(&mut r.cycle)
-        {
-            if r.mark_id(api, id, marker, close_submit) {
-                return Some(id);
-            }
-            on_mark_err(&mut r.cycle);
+    if let Some(mut running) = marker_lock(&RUNNING, &MARKER_BUSY)
+        && let Some(r) = running.as_mut()
+        && let Some(id) = transition(&mut r.cycle)
+    {
+        if r.mark_id(api, id, marker, close_submit) {
+            return Some(FrameToken { generation: r.cycle.generation, id });
         }
-    } else {
-        MARKER_BUSY.fetch_add(1, Relaxed);
+        on_mark_err(&mut r.cycle);
     }
     skips.fetch_add(1, Relaxed);
     None
 }
 
-/// Pipelined XeLL simulation-start marker (for `ingame_tick` wiring in Round 1B).
+/// Pipelined XeLL simulation-start marker returning a generation-checked [`FrameToken`].
 #[allow(dead_code)]
-pub fn simulation_start() -> Option<u32> {
+pub fn simulation_start() -> Option<FrameToken> {
     SIM_HOOK_SEEN.store(true, Relaxed);
     try_marker_id(
         XELL_SIMULATION_START,
         &SIM_START_SKIPS,
         false,
         |c| c.simulation_start(Instant::now()),
-        |c| {
-            if let Some(f) = c.sim_in_flight.take() {
-                c.sim_started_ids[(f.id as usize) & 3] = None;
-            }
-        },
+        MarkerCycle::cancel_simulation_start,
     )
 }
 
-/// Pipelined XeLL simulation-end marker (for `ingame_tick` wiring in Round 1B).
+/// Pipelined XeLL simulation-end marker matching a [`FrameToken`] from [`simulation_start`].
 #[allow(dead_code)]
-pub fn simulation_end(frame: Option<u32>) {
-    if let Some(id) = frame {
+pub fn simulation_end(frame: Option<FrameToken>) {
+    if let Some(frame) = frame {
         try_marker_id(
             XELL_SIMULATION_END,
             &SIM_END_SKIPS,
             false,
-            |c| c.simulation_end(id, Instant::now()).then_some(id),
-            |_| {},
+            |c| c.end_tick(frame, Instant::now()),
+            |c| {
+                if let Some(slot) = c.frame_mut(frame.id) {
+                    slot.completed_sim = None;
+                }
+            },
         );
     }
 }
 
-/// Pipelined XeLL render-submit-start marker (for frame-origin wiring in Round 1B).
+/// Pipelined XeLL render-submit-start marker.
 #[allow(dead_code)]
 pub(crate) fn render_submit_start() {
     if !presents() {
         return;
     }
     let Some(Ok(api)) = API.get() else { return };
-    if let Ok(mut running) = RUNNING.try_lock() {
-        if let Some(r) = running.as_mut()
-            && let Some(id) = r.cycle.render_submit_start(Instant::now())
-        {
-            if r.cycle.submit_marked && !r.mark_id(api, id, XELL_RENDERSUBMIT_START, false) {
-                r.cycle.submit_marked = false;
-            }
-            return;
+    if let Some(mut running) = marker_lock(&RUNNING, &MARKER_BUSY)
+        && let Some(r) = running.as_mut()
+        && let Some(id) = r.cycle.render_submit_start(Instant::now())
+    {
+        if r.cycle.submit_marked && !r.mark_id(api, id, XELL_RENDERSUBMIT_START, false) {
+            r.cycle.submit_marked = false;
         }
-    } else {
-        MARKER_BUSY.fetch_add(1, Relaxed);
+        return;
     }
     SUBMIT_SKIPS.fetch_add(1, Relaxed);
 }
 
 /// Advances the XeLL marker cycle past any in-flight pipelined simulation and pauses FG on resize.
 pub(crate) fn before_resize() {
+    let _presenter = presenter();
     let mut running = held();
     let (Some(r), Some(api)) = (running.as_mut(), api()) else { return };
     r.cycle.reset_for_resize();
     NEXT_ID.store(r.cycle.next_unused_id(), Relaxed);
-    r.slept = None;
     set_enabled(api, r, false);
 }
 
@@ -771,6 +908,7 @@ fn activate<C, R>(
         Err(why) => {
             shown.store(0, Relaxed);
             capped.store(0, Relaxed);
+            SWAPCHAIN_CREATE_FAILED.store(true, Relaxed);
             tracing::warn!(why, "XeSS frame generation declined the swap chain, using plain presentation");
             state.store(Startup::PlainFallback as u8, Release);
             None
@@ -792,6 +930,7 @@ pub(crate) fn swap_chain(
     if startup() != Startup::Pending {
         return None;
     }
+    let _presenter = presenter();
     let mut slot = held();
     activate(asked(), &STARTUP, &CAPPED_TO, &SHOWN_EACH, &mut slot, || {
         build(factory, device, queue, hwnd, desc)
@@ -907,9 +1046,10 @@ fn build(
         cycle: MarkerCycle::new(start_id),
         flags,
         ui_mode,
+        interpolated,
+        most,
         enabled: false,
         tagged: false,
-        slept: None,
         last_present: None,
     };
     Ok((swap_chain, running, actual_mult))
@@ -946,20 +1086,39 @@ fn sanitize_motion_scale(scale: [f32; 2]) -> [f32; 2] {
     scale.map(|v| if v == 0.0 || !v.is_finite() { 1.0 } else { v })
 }
 
-fn claim_sleep(slept: &mut Option<u32>, id: u32) -> bool {
-    slept.replace(id) != Some(id)
-}
-
-/// XeLL's wait before frame `r.cycle.id`, once per id even on failure (`01-vodka 0e53bc9`).
-fn sleep(api: &Api, r: &mut Running) {
-    let id = r.cycle.id;
-    if claim_sleep(&mut r.slept, id) {
-        // SAFETY: live XeLL context.
-        let code = unsafe { (api.xell_sleep)(r.xell, id) };
-        if code != SUCCESS {
-            tracing::warn!(code, id, "XeLL sleep failed");
-        }
+/// XeLL's wait before frame `id`, releasing `RUNNING` across the blocking
+/// SDK call while `_presenter` pins context lifecycle (`51-larp-battlemage 7912bde`).
+fn sleep(
+    api: &Api,
+    _presenter: &MutexGuard<'_, u32>,
+    mut running: MutexGuard<'static, Option<Running>>,
+    id: u32,
+) -> MutexGuard<'static, Option<Running>> {
+    let Some(r) = running.as_mut() else {
+        return running;
+    };
+    let Some(token) = r.cycle.reserve_sleep(id) else {
+        return running;
+    };
+    let xell = r.xell;
+    drop(running);
+    let code = {
+        let _zone = larp_tracy::zone!("xellSleep");
+        // SAFETY: destroy, resize, and id advance all require `PRESENTER`.
+        unsafe { (api.xell_sleep)(xell, token.id) }
+    };
+    let mut running = held();
+    let Some(r) = running.as_mut() else {
+        return running;
+    };
+    if !r.cycle.finish_sleep(token, code) {
+        return running;
     }
+    tracing::trace!(?token, code, "xellSleep returned");
+    if code != SUCCESS && SLEEP_ERRORS.fetch_add(1, Relaxed) == 0 {
+        tracing::warn!(?token, code, "xellSleep failed; skipping markers for this id");
+    }
+    running
 }
 
 #[must_use]
@@ -969,32 +1128,69 @@ pub(crate) fn tag(
     hudless_state: D3D12_RESOURCE_STATES,
     size: [u32; 2],
 ) -> Option<crate::dlssfg::CopyLease> {
+    let presenter_guard = presenter();
     let mut running = held();
-    let r = running.as_mut()?;
-    let api = api()?;
-    let id = r.cycle.id;
+    let Some(api) = api() else {
+        return None;
+    };
+    let (id, idle) = match running.as_ref() {
+        Some(r) => (r.cycle.id, r.cycle.submit == SubmitPhase::Idle),
+        None => return None,
+    };
     let now = Instant::now();
     let pipelined = SIM_HOOK_SEEN.load(Relaxed);
-    if !pipelined && r.cycle.submit == SubmitPhase::Idle {
-        sleep(api, r);
-        if let Some(sim_id) = r.cycle.simulation_start(now) {
-            r.mark_id(api, sim_id, XELL_SIMULATION_START, false);
-            if r.cycle.simulation_end(sim_id, now) {
-                r.mark_id(api, sim_id, XELL_SIMULATION_END, false);
+    if !pipelined && idle {
+        running = sleep(api, &presenter_guard, running, id);
+        if let Some(r) = running.as_mut() {
+            if let Some(sim_id) = r.cycle.simulation_start(now) {
+                if !r.mark_id(api, sim_id, XELL_SIMULATION_START, false) {
+                    r.cycle.cancel_simulation_start();
+                } else if r.cycle.simulation_end(sim_id, now) {
+                    r.mark_id(api, sim_id, XELL_SIMULATION_END, false);
+                }
+            }
+            if let Some(sub_id) = r.cycle.render_submit_start(now)
+                && r.cycle.submit_marked
+            {
+                r.mark_id(api, sub_id, XELL_RENDERSUBMIT_START, true);
             }
         }
-        if let Some(sub_id) = r.cycle.render_submit_start(now)
-            && r.cycle.submit_marked
-        {
-            r.mark_id(api, sub_id, XELL_RENDERSUBMIT_START, true);
+    }
+    let active_ms = running.as_mut().map_or(0.0, |r| r.cycle.seal(now));
+    if pipelined {
+        running = sleep(api, &presenter_guard, running, id);
+    }
+    let r = running.as_mut()?;
+    r.tagged = false;
+    // Consume this frame's inputs even when paused or in live bypass mode (`04-jaxe 60bcd99`):
+    // reusing them after resuming would pair a new picture with stale depth/MVs.
+    let input = if crate::dlssfg::generated_each() == 0 {
+        crate::dlssfg::take_for_xefg()
+    } else {
+        None
+    };
+    let want_mult = asked();
+    if want_mult == 0 || PAUSED.load(Relaxed) {
+        set_enabled(api, r, false);
+        return None;
+    }
+    let uncapped = std::env::var_os("LARP_XESS_FG_UNCAPPED")
+        .or_else(|| std::env::var_os("JAXE_XESS_FG_UNCAPPED"))
+        .is_some_and(|v| v == "1");
+    let wanted_interp = if uncapped {
+        want_mult.saturating_sub(1)
+    } else {
+        want_mult.saturating_sub(1).min(r.most)
+    };
+    if wanted_interp > 0 && wanted_interp != r.interpolated {
+        // SAFETY: live XeFG handle under presenter lock.
+        if unsafe { (api.set_interpolated)(r.fg, wanted_interp) } == SUCCESS {
+            r.interpolated = wanted_interp;
+            let actual_mult = wanted_interp.saturating_add(1);
+            CAPPED_TO.store(if actual_mult < want_mult { actual_mult } else { 0 }, Relaxed);
         }
     }
-    let active_ms = r.cycle.seal(now);
-    if pipelined {
-        sleep(api, r);
-    }
-    r.tagged = false;
-    let Some(input) = crate::dlssfg::take_for_xefg() else {
+    let Some(input) = input else {
         COUNTS[NO_INPUTS].fetch_add(1, Relaxed);
         set_enabled(api, r, false);
         return None;
@@ -1153,6 +1349,7 @@ fn set_enabled(api: &Api, r: &mut Running, on: bool) {
 }
 
 pub(crate) fn before_present() {
+    let _presenter = presenter();
     let mut running = held();
     let (Some(r), Some(api)) = (running.as_mut(), api()) else {
         return;
@@ -1170,6 +1367,7 @@ pub(crate) fn before_present() {
 }
 
 pub(crate) fn after_present() {
+    let presenter_guard = presenter();
     let mut running = held();
     let (Some(r), Some(api)) = (running.as_mut(), api()) else {
         return;
@@ -1183,8 +1381,7 @@ pub(crate) fn after_present() {
     unsafe { (api.last_status)(r.fg, &mut status) };
     r.cycle.advance();
     NEXT_ID.store(r.cycle.next_unused_id(), Relaxed);
-    // Start the next frame's latency pacing here on the presenting thread (`48-amer b6fe0ca`).
-    sleep(api, r);
+    let sleep_window = r.cycle.sleep_window();
     COUNTS[PRESENTS].fetch_add(1, Relaxed);
     if status.frames_presented > 1 {
         COUNTS[WITH_GENERATED].fetch_add(1, Relaxed);
@@ -1203,14 +1400,17 @@ pub(crate) fn after_present() {
             );
         }
         set_enabled(api, r, false);
-        return;
-    }
-    if status.frames_presented > 1 {
+    } else if status.frames_presented > 1 {
         crate::overlay::perf::presented_more(u64::from(status.frames_presented - 1));
         if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
             tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
         }
         SHOWN_EACH.store(status.frames_presented, Relaxed);
+    }
+    // Prime sleep for `N` and `N+1` on the presenting thread (`51-larp-battlemage bb7cb0b`)
+    // so pipelined simulation(N+1) can overlap submit(N) without violating sleep-first ordering.
+    for id in sleep_window {
+        running = sleep(api, &presenter_guard, running, id);
     }
 }
 
@@ -1260,17 +1460,29 @@ mod tests {
         assert_eq!(parse_ui_mode(Some("0")), UI_MODE_AUTO);
     }
 
+    fn complete_sleep(c: &mut MarkerCycle) {
+        let owner = c.reserve_sleep(c.id).unwrap();
+        assert!(c.finish_sleep(owner, SUCCESS));
+    }
+
     #[test]
-    fn startup_is_terminal_sleep_once_and_owned_drops_reverse() {
+    fn startup_is_terminal_bypass_mode_stays_active_and_owned_drops_reverse() {
+        assert_eq!(phase(false, Startup::Pending as u8), Startup::Disabled);
+        assert_eq!(phase(false, Startup::PlainFallback as u8), Startup::Disabled);
+        // Active Intel proxy swap chain stays Active in bypass mode when toggled OFF live.
+        assert_eq!(phase(false, Startup::Active as u8), Startup::Active);
         for state in [Startup::Pending, Startup::Active, Startup::PlainFallback] {
-            assert_eq!(phase(false, state as u8), Startup::Disabled);
             assert_eq!(phase(true, state as u8), state);
         }
-        let mut slept = None;
-        for id in [0, 1, u32::MAX, 0] {
-            assert!(claim_sleep(&mut slept, id));
-            assert!(!claim_sleep(&mut slept, id));
-        }
+
+        // Bypass-mode rebuild policy (`68-hyperport a679f41`):
+        assert!(!should_rebuild(true, true, false, true, false, true, false), "Streamline owns swapchain");
+        assert!(should_rebuild(false, true, true, false, false, true, false), "explicit rebuild flag wins");
+        assert!(should_rebuild(false, false, false, true, false, true, false), "first-time enable builds proxy");
+        assert!(!should_rebuild(false, false, false, true, true, true, false), "prior failure stops retry");
+        assert!(!should_rebuild(false, false, true, false, false, true, false), "toggling OFF keeps proxy in bypass mode");
+        assert!(should_rebuild(false, false, true, false, false, true, true), "explicit FSR handoff rebuilds");
+
         static ORDER: Mutex<Vec<usize>> = Mutex::new(Vec::new());
         unsafe extern "C" fn destroy(h: Handle) -> i32 {
             ORDER.lock().unwrap().push(h as usize);
@@ -1293,35 +1505,59 @@ mod tests {
     }
 
     #[test]
-    fn marker_cycle_decouples_pipelined_sim_and_expires_stale_in_flight() {
+    fn marker_cycle_enforces_sleep_state_frame_tokens_and_concurrent_rendersubmit() {
         let mut c = MarkerCycle::new(10);
         let t0 = Instant::now();
+        let ms = Duration::from_millis;
+
+        // Simulation cannot start before its own sleep completes.
+        assert_eq!(c.simulation_start(t0), None);
+        let owner = c.reserve_sleep(10).unwrap();
+        assert_eq!(c.current.sleep, SleepState::InFlight);
+        assert_eq!(c.reserve_sleep(10), None);
+        assert_eq!(c.reserve_sleep(11), None, "cannot sleep N+1 before N finishes");
+        assert_eq!(c.simulation_start(t0), None);
+        assert!(c.finish_sleep(owner, SUCCESS));
+
+        // Concurrent RENDERSUBMIT while simulation 10 is still in flight counts overlap once.
         assert_eq!(c.simulation_start(t0), Some(10));
-        assert_eq!(c.simulation_start(t0 + Duration::from_millis(1)), None);
-        assert_eq!(c.render_submit_start(t0 + Duration::from_millis(2)), Some(10));
+        let token10 = FrameToken { generation: c.generation, id: 10 };
+        let next = c.reserve_sleep(11).unwrap();
+        assert!(c.finish_sleep(next, SUCCESS));
+        assert_eq!(c.render_submit_start(t0 + ms(3)), Some(10));
         assert!(c.submit_marked);
-        assert_eq!(c.seal(t0 + Duration::from_millis(4)), 2.0);
-        assert!(c.before_present(t0 + Duration::from_millis(4)));
+        assert_eq!(c.end_tick(token10, t0 + ms(5)), Some(10));
+        assert_eq!(c.seal(t0 + ms(7)), 7.0);
+        assert!(c.before_present(t0 + ms(7)));
         c.advance();
         assert_eq!(c.id, 11);
-        assert!(!c.submit_marked);
-        // Missed simulation_end(10) expires once min_id advances past 10.
-        assert_eq!(c.simulation_start(t0 + Duration::from_millis(5)), Some(11));
-        assert!(!c.simulation_end(10, t0 + Duration::from_millis(6)));
-        assert!(c.simulation_end(11, t0 + Duration::from_millis(7)));
+        assert_eq!(c.current.sleep, SleepState::Completed, "carried N+1 sleep forward");
 
-        // Non-ticked frame keeps submit_marked == false while still tracking submit time.
-        let mut loading = MarkerCycle::new(50);
-        assert_eq!(loading.render_submit_start(t0 + Duration::from_millis(10)), Some(50));
-        assert!(!loading.submit_marked);
-        assert_eq!(loading.seal(t0 + Duration::from_millis(13)), 3.0);
+        // Sleep failure suppresses markers until advance.
+        let mut fail = MarkerCycle::new(5);
+        let f_tok = fail.reserve_sleep(5).unwrap();
+        assert!(fail.finish_sleep(f_tok, -1));
+        assert_eq!(fail.current.sleep, SleepState::Failed);
+        assert_eq!(fail.simulation_start(t0), None);
+        assert_eq!(fail.render_submit_start(t0), Some(5));
+        assert!(!fail.submit_marked);
+        fail.advance();
+        complete_sleep(&mut fail);
+        assert_eq!(fail.simulation_start(t0), Some(6));
 
-        // Resize past u32::MAX wraparound invalidates stale simulation id.
+        // Resize past u32::MAX wraparound invalidates stale FrameTokens.
         let mut wrap = MarkerCycle::new(u32::MAX - 1);
+        complete_sleep(&mut wrap);
+        let stale = wrap.reserve_sleep(u32::MAX).unwrap();
+        assert!(wrap.finish_sleep(stale, SUCCESS));
         assert_eq!(wrap.render_submit_start(t0), Some(u32::MAX - 1));
         assert_eq!(wrap.simulation_start(t0), Some(u32::MAX));
         wrap.reset_for_resize();
         assert_eq!(wrap.id, 0);
-        assert!(!wrap.simulation_end(u32::MAX, t0));
+        assert_ne!(wrap.generation, stale.generation);
+        assert_eq!(wrap.end_tick(stale, t0), None);
+        assert!(!wrap.finish_sleep(stale, SUCCESS));
+        complete_sleep(&mut wrap);
+        assert_eq!(wrap.simulation_start(t0), Some(0));
     }
 }
