@@ -85,6 +85,13 @@ fn main() {
             add_mdct_dispatch(&mut common, &mut avx2);
         }
     }
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR not set"));
+    let root_canon = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let out_canon = std::fs::canonicalize(&out_dir).unwrap_or_else(|_| out_dir.clone());
+    let strip_verbatim = |p: &Path| -> String {
+        let s = p.display().to_string();
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
+    };
     let setup = |b: &mut cc::Build| {
         b.include(root.join("include"))
             .include(&root)
@@ -98,6 +105,32 @@ fn main() {
             .define("HAVE_LRINT", None)
             .warnings(false)
             .opt_level(2);
+        // Scrub local developer workspace paths from `libopus` C assert / `__FILE__`
+        // strings (`W11E++-2`) so zero `C:\Users\...` paths leak into release binaries.
+        if msvc && !b.get_compiler().is_like_clang_cl() {
+            for prefix in [
+                strip_verbatim(&root),
+                strip_verbatim(&root_canon),
+                strip_verbatim(&out_dir),
+                strip_verbatim(&out_canon),
+            ] {
+                if !prefix.is_empty() {
+                    b.flag_if_supported(format!("/d1trimfile:{prefix}"));
+                }
+            }
+        } else {
+            for (prefix, mapped) in [
+                (strip_verbatim(&root), "opus"),
+                (strip_verbatim(&root_canon), "opus"),
+                (strip_verbatim(&out_dir), "opus-gen"),
+                (strip_verbatim(&out_canon), "opus-gen"),
+            ] {
+                if !prefix.is_empty() {
+                    b.flag_if_supported(format!("-ffile-prefix-map={prefix}={mapped}"));
+                    b.flag_if_supported(format!("-fmacro-prefix-map={prefix}={mapped}"));
+                }
+            }
+        }
         if !release {
             b.define("ENABLE_HARDENING", None);
         }

@@ -429,6 +429,9 @@ const EVERY: Duration = Duration::from_secs(30);
 static START: OnceLock<Instant> = OnceLock::new();
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
+/// Ensures the first VRAM-over-budget crossing in a run is always logged at WARN
+/// level even when neither `RUST_LOG=debug` nor `LARP_VRAM_BREAKDOWN=1` is set (`W11E++-1`).
+static WARNED_OVER_ONCE: AtomicBool = AtomicBool::new(false);
 
 /// `LARP_VRAM_BREAKDOWN=1`: log the periodic per-pool VRAM breakdown at INFO level
 /// even without `RUST_LOG=debug` (`Androtim/MiniXS`, GPL-3.0-or-later).
@@ -440,27 +443,39 @@ pub(crate) fn breakdown_info() -> bool {
     })
 }
 
-/// Once a second (the frame line's): writes the account's line every
-/// [`EVERY`], and at once when the card's use first passes its budget.
+/// Pure decision helper (`W11E++-1`): whether a VRAM-over-budget crossing should emit
+/// a `WARN` line before the `DEBUG` early-return.
+fn should_warn_first_over(over: bool, was_over: bool, already_warned: bool) -> bool {
+    over && !was_over && !already_warned
+}
+
+/// Once a second (the frame line's): always logs the first VRAM-over-budget crossing
+/// at `WARN` (`W11E++-1`), and writes the periodic breakdown line every [`EVERY`]
+/// when `DEBUG` or `LARP_VRAM_BREAKDOWN=1` is active.
 pub(crate) fn second() {
-    if !tracing::enabled!(tracing::Level::DEBUG) && !breakdown_info() { return; }
-    let start = *START.get_or_init(Instant::now);
-    let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host().and_then(|h| h.video_memory_groups());
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
+    let already = WARNED_OVER_ONCE.load(Ordering::Relaxed);
+    let first_warn = should_warn_first_over(over, was_over, already)
+        && !WARNED_OVER_ONCE.swap(true, Ordering::Relaxed);
+    if !first_warn && !tracing::enabled!(tracing::Level::DEBUG) && !breakdown_info() {
+        return;
+    }
+    let start = *START.get_or_init(Instant::now);
+    let now = start.elapsed().as_millis() as u64;
     if !passed && now < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
-    line(groups, passed);
+    line(groups, passed, first_warn);
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under
 /// the mip handles' lock (`crate::mips::kept_bytes`): once a line, not by
 /// the panel.
-fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
+fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, warn_first: bool) {
     let mb = |b: u64| b >> 20;
     let a = now();
     let kept = crate::mips::kept_bytes();
@@ -539,9 +554,24 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         },
         crate::cardmem::line(&a, kept)
     );
-    if breakdown_info() {
+    if warn_first {
+        tracing::warn!("{msg}");
+    } else if breakdown_info() {
         tracing::info!("{msg}");
     } else {
         tracing::debug!("{msg}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_warn_first_over;
+
+    #[test]
+    fn first_vram_budget_crossing_warns_once_before_debug_gate() {
+        assert!(!should_warn_first_over(false, false, false));
+        assert!(should_warn_first_over(true, false, false));
+        assert!(!should_warn_first_over(true, true, false));
+        assert!(!should_warn_first_over(true, false, true));
     }
 }

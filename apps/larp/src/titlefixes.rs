@@ -333,6 +333,185 @@ pub fn install(blake3_hex: &str, base: usize, image_size: usize) -> (usize, usiz
     (placed, total)
 }
 
+// ---------------------------------------------------------------------------
+// Retail 1.0.2.1 NULL-pointer crash-guard detours (`W11A++-14`, `65-sixmoon`)
+// ---------------------------------------------------------------------------
+
+mod null_guards {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    use super::{RETAIL_BUILD, enabled_from};
+
+    // Guard 3: Unloaded object details NULL+0x10 detour (`+0x542fc00`, `65-sixmoon missing_info.rs`).
+    const DETAILS_HELPER: usize = 0x0542_fc00;
+    const DETAILS_CODE: [u8; 18] = [
+        0x48, 0x83, 0xEC, 0x28, 0xE8, 0x47, 0x85, 0xA3, 0xFF, 0x48, 0x83, 0xC0, 0x10, 0x48, 0x83,
+        0xC4, 0x28, 0xC3,
+    ];
+    const DETAILS_LOOKUP: usize = 0x04e6_8150;
+
+    static DETAILS_LOOKUP_AT: AtomicUsize = AtomicUsize::new(0);
+    static DETAILS_MISSES: AtomicU64 = AtomicU64::new(0);
+    static DETAILS_NOTHING: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
+
+    extern "system" fn details_guard(id: u32) -> usize {
+        // SAFETY: initialized to verified retail lookup before patching `+0x542fc00`.
+        let lookup: extern "system" fn(u32) -> usize =
+            unsafe { std::mem::transmute(DETAILS_LOOKUP_AT.load(Ordering::Acquire)) };
+        match lookup(id) {
+            0 => {
+                let n = DETAILS_MISSES.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::warn!(
+                        id = format_args!("{id:#x}"),
+                        n,
+                        "title: unloaded object details lookup returned null; returning zero block (avoids +0x9679b9 crash)"
+                    );
+                }
+                DETAILS_NOTHING.as_ptr() as usize
+            }
+            found => found + 0x10,
+        }
+    }
+
+    fn details_jump() -> [u8; 18] {
+        let mut code = [0xCC; 18];
+        code[..6].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
+        code[6..14].copy_from_slice(&(details_guard as *const () as usize as u64).to_le_bytes());
+        code
+    }
+
+    // Guard 4: Vehicle occupant missing-tasks NULL+0x650 detour (`+0x4bebb5b`, `65-sixmoon missing_tasks.rs`).
+    const TASKS_SITE: usize = 0x04be_bb5b;
+    const TASKS_CODE: [u8; 12] = [
+        0xE8, 0x90, 0x55, 0x1B, 0x00, 0x48, 0x8B, 0x80, 0x50, 0x06, 0x00, 0x00,
+    ];
+    const TASKS_LOOKUP: usize = 0x04da_10f0;
+    const TASKS_OFF: usize = 0x650;
+
+    static TASKS_LOOKUP_AT: AtomicUsize = AtomicUsize::new(0);
+    static TASKS_MISSES: AtomicU64 = AtomicU64::new(0);
+    static TASKS_BUSY: [AtomicU64; 16] = {
+        let mut t = [const { AtomicU64::new(0) }; 16];
+        t[0x20 / 8] = AtomicU64::new(1);
+        t
+    };
+
+    extern "system" fn tasks_guard(entity: u32) -> usize {
+        // SAFETY: initialized to verified retail lookup before patching `+0x4bebb5b`.
+        let lookup: extern "system" fn(u32) -> usize =
+            unsafe { std::mem::transmute(TASKS_LOOKUP_AT.load(Ordering::Acquire)) };
+        match lookup(entity) {
+            0 => {
+                let n = TASKS_MISSES.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::warn!(
+                        entity = format_args!("{entity:#x}"),
+                        n,
+                        "title: vehicle occupant has no tasks block; treating as busy (avoids +0x4bebb60 crash)"
+                    );
+                }
+                TASKS_BUSY.as_ptr() as usize
+            }
+            // SAFETY: non-null occupant returned by retail lookup; matches stock `[rax + 0x650]`.
+            found => unsafe { ((found + TASKS_OFF) as *const usize).read() },
+        }
+    }
+
+    fn tasks_call() -> [u8; 12] {
+        let mut code = [0u8; 12];
+        code[..2].copy_from_slice(&[0x48, 0xB8]);
+        code[2..10].copy_from_slice(&(tasks_guard as *const () as usize as u64).to_le_bytes());
+        code[10..].copy_from_slice(&[0xFF, 0xD0]);
+        code
+    }
+
+    pub(super) fn install(blake3_hex: &str, base: usize, image_size: usize) -> (usize, usize) {
+        const TOTAL: usize = 2;
+        if !enabled_from(std::env::var("LARP_NULL_GUARDS").ok().as_deref()) {
+            tracing::info!("null_guards: disabled (LARP_NULL_GUARDS=0)");
+            return (0, TOTAL);
+        }
+        if blake3_hex != RETAIL_BUILD || base == 0 {
+            return (0, TOTAL);
+        }
+        let mut placed = 0usize;
+        if DETAILS_HELPER + DETAILS_CODE.len() <= image_size {
+            DETAILS_LOOKUP_AT.store(base + DETAILS_LOOKUP, Ordering::Release);
+            // SAFETY: verified retail image before title threads start; `patch` checks expected bytes.
+            match unsafe { larp_loader::patch(base + DETAILS_HELPER, &DETAILS_CODE, &details_jump()) } {
+                Ok(()) => {
+                    placed += 1;
+                    tracing::debug!("null_guards: unloaded object details guarded at title+0x542fc00");
+                }
+                Err(e) => tracing::warn!("null_guards: +0x542fc00 not guarded: {e}"),
+            }
+        }
+        if TASKS_SITE + TASKS_CODE.len() <= image_size {
+            TASKS_LOOKUP_AT.store(base + TASKS_LOOKUP, Ordering::Release);
+            // SAFETY: verified retail image before title threads start; `patch` checks expected bytes.
+            match unsafe { larp_loader::patch(base + TASKS_SITE, &TASKS_CODE, &tasks_call()) } {
+                Ok(()) => {
+                    placed += 1;
+                    tracing::debug!("null_guards: vehicle occupant missing-tasks guarded at title+0x4bebb5b");
+                }
+                Err(e) => tracing::warn!("null_guards: +0x4bebb5b not guarded: {e}"),
+            }
+        }
+        tracing::info!(placed, total = TOTAL, "null_guards: installed 1.0.2.1 NULL-pointer detours");
+        (placed, TOTAL)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        extern "system" fn mock_details_lookup(id: u32) -> usize {
+            if id == 7 { 0 } else { 0x1000 + id as usize }
+        }
+
+        static MOCK_OCCUPANT: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+
+        extern "system" fn mock_tasks_lookup(entity: u32) -> usize {
+            if entity == 7 { 0 } else { MOCK_OCCUPANT.as_ptr() as usize }
+        }
+
+        #[test]
+        fn unloaded_object_details_and_missing_tasks_guards_work_and_match_retail_rel32() {
+            let d_rel = i32::from_le_bytes(DETAILS_CODE[5..9].try_into().unwrap());
+            assert_eq!((DETAILS_HELPER + 9).wrapping_add_signed(d_rel as isize), DETAILS_LOOKUP);
+            let t_rel = i32::from_le_bytes(TASKS_CODE[1..5].try_into().unwrap());
+            assert_eq!((TASKS_SITE + 5).wrapping_add_signed(t_rel as isize), TASKS_LOOKUP);
+            assert_eq!(u32::from_le_bytes(TASKS_CODE[8..].try_into().unwrap()) as usize, TASKS_OFF);
+
+            DETAILS_LOOKUP_AT.store(mock_details_lookup as *const () as usize, Ordering::Release);
+            assert_eq!(details_guard(3), 0x1013);
+            let zero_ptr = details_guard(7) as *const u64;
+            for i in 0..16 {
+                // SAFETY: within `DETAILS_NOTHING`.
+                assert_eq!(unsafe { zero_ptr.add(i).read() }, 0);
+            }
+
+            TASKS_LOOKUP_AT.store(mock_tasks_lookup as *const () as usize, Ordering::Release);
+            MOCK_OCCUPANT[TASKS_OFF / 8].store(0x5678, Ordering::Release);
+            assert_eq!(tasks_guard(3), 0x5678);
+            let busy_ptr = tasks_guard(7) as *const u64;
+            // SAFETY: within `TASKS_BUSY`; `+0x10` is 0, `+0x20` is 1 ("busy").
+            unsafe {
+                assert_eq!(busy_ptr.add(0x10 / 8).read(), 0);
+                assert_eq!(busy_ptr.add(0x20 / 8).read(), 1);
+            }
+            assert_eq!(install("other-build", 0, 0), (0, 2));
+        }
+    }
+}
+
+/// Installs the retail `1.0.2.1` NULL-pointer detours (`+0x542fc00` unloaded object
+/// details, `+0x4bebb5b` vehicle occupant missing tasks; `W11A++-14`).
+pub fn install_null_pointer_guards(blake3_hex: &str, base: usize, image_size: usize) -> (usize, usize) {
+    null_guards::install(blake3_hex, base, image_size)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

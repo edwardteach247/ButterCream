@@ -215,10 +215,103 @@ pub(crate) fn hide_corner() {
     take_away(Place::Corner);
 }
 
+/// Suppresses brief mid-play shader compile-banner flashes (`W11E++-3`,
+/// `L7-slaktarnvi d9fe8b1`) and drives `perf::set_loading(bool)` (`W11E+-1-wire`)
+/// on startup/big-load compile batches without modifying `pipeline/make.rs`.
+const DEFAULT_COMPILE_BANNER_MIN: u64 = 2000;
+const COMPILE_BANNER_PLAY_FRAME: u64 = 120;
+const COMPILE_BANNER_DEBOUNCE_MS: u64 = 750;
+
+fn compile_banner_min_batch() -> u64 {
+    static MIN: OnceLock<u64> = OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("LARP_COMPILE_BANNER_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_COMPILE_BANNER_MIN)
+    })
+}
+
+/// Extracts the batch total `of` from a `pipeline/make.rs` progress panel's
+/// header span (`"{made} of {of} shaders ..."` -> second integer token).
+fn parse_compile_batch_total(panel: &Panel) -> Option<u64> {
+    let row = panel.rows.first()?;
+    let span = row.spans.get(1)?;
+    let mut nums = span
+        .text
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<u64>().ok());
+    let _made = nums.next()?;
+    nums.next()
+}
+
+struct CompileBannerGate {
+    first_seen: Option<std::time::Instant>,
+    shown: bool,
+}
+
+impl CompileBannerGate {
+    const fn new() -> Self {
+        Self { first_seen: None, shown: false }
+    }
+
+    fn reset(&mut self) {
+        self.first_seen = None;
+        self.shown = false;
+    }
+
+    /// Returns `(should_show, is_big_load)`.
+    fn evaluate(
+        &mut self,
+        now: std::time::Instant,
+        frame: u64,
+        batch_total: Option<u64>,
+        min_batch: u64,
+    ) -> (bool, bool) {
+        let is_big = frame < COMPILE_BANNER_PLAY_FRAME
+            || min_batch == 0
+            || batch_total.is_none_or(|of| of >= min_batch);
+        if is_big {
+            self.shown = true;
+            return (true, true);
+        }
+        let started = *self.first_seen.get_or_insert(now);
+        if self.shown
+            || now.saturating_duration_since(started)
+                >= std::time::Duration::from_millis(COMPILE_BANNER_DEBOUNCE_MS)
+        {
+            self.shown = true;
+            (true, false)
+        } else {
+            (false, false)
+        }
+    }
+}
+
+static COMPILE_BANNER_GATE: Mutex<CompileBannerGate> = Mutex::new(CompileBannerGate::new());
+
 /// Shows `panel` in the middle of the top from the next present on, in
-/// place of the one shown there.
+/// place of the one shown there. Suppresses brief mid-play compile flashes
+/// (`< LARP_COMPILE_BANNER_MIN`, `< 750 ms`) and flags `perf::set_loading(true)`
+/// on startup/big-load compile batches.
 pub(crate) fn show_at_top(panel: Panel) {
-    put(Place::Top, panel);
+    let batch_total = parse_compile_batch_total(&panel);
+    let (show, is_big) = COMPILE_BANNER_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .evaluate(
+            std::time::Instant::now(),
+            crate::frame::current(),
+            batch_total,
+            compile_banner_min_batch(),
+        );
+    if is_big {
+        perf::set_loading(true);
+    }
+    if show {
+        put(Place::Top, panel);
+    }
 }
 
 /// Shows `panel` at the top and returns its sequence number for [`hide_top_if`].
@@ -228,6 +321,11 @@ pub(crate) fn show_at_top_numbered(panel: Panel) -> u64 {
 
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
+    COMPILE_BANNER_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reset();
+    perf::set_loading(false);
     take_away(Place::Top);
 }
 
@@ -2981,5 +3079,40 @@ mod palette_and_slider_tests {
         }
         assert_eq!(seen_bits, 0x0F);
         assert_eq!(blend::format_bit(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB), None);
+    }
+
+    #[test]
+    fn compile_banner_gate_suppresses_brief_midplay_flashes_and_flags_big_loads() {
+        let mk_progress = |made: u64, of: u64| Panel {
+            columns: 44,
+            rows: vec![Row {
+                band: Band::Title,
+                spans: vec![
+                    Span { column: 0, text: "Compiling background pipelines".into(), tone: Tone::Heading },
+                    Span { column: 20, text: format!("{made} of {of} shaders (50%)"), tone: Tone::Value },
+                ],
+            }],
+        };
+        assert_eq!(parse_compile_batch_total(&mk_progress(12, 48)), Some(48));
+        assert_eq!(parse_compile_batch_total(&mk_progress(1234, 80500)), Some(80500));
+
+        let mut gate = CompileBannerGate::new();
+        let t0 = std::time::Instant::now();
+        // Startup frame (< 120): always shows and marks loading.
+        assert_eq!(gate.evaluate(t0, 10, Some(25), 2000), (true, true));
+        gate.reset();
+        // Mid-play small batch (< 2000): suppressed before 750 ms debounce, shown after 750 ms (not big load).
+        assert_eq!(gate.evaluate(t0, 500, Some(25), 2000), (false, false));
+        assert_eq!(
+            gate.evaluate(t0 + std::time::Duration::from_millis(500), 500, Some(25), 2000),
+            (false, false)
+        );
+        assert_eq!(
+            gate.evaluate(t0 + std::time::Duration::from_millis(750), 500, Some(25), 2000),
+            (true, false)
+        );
+        gate.reset();
+        // Mid-play big load (>= 2000): shows immediately and marks loading.
+        assert_eq!(gate.evaluate(t0, 500, Some(2500), 2000), (true, true));
     }
 }

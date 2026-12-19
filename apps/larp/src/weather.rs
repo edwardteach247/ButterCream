@@ -1378,6 +1378,11 @@ const FIRST_CYCLE_TYPE: usize = 17;
 const TYPE_STRIDE: usize = 0x38;
 const TYPE_PRESET_AT: usize = 0x28;
 const TYPE_KIND_AT: usize = 0x30;
+/// Base weather type `#12` (`SHOWER` donor) and cloud/preset field offsets
+/// verified clean-room from retail `1.0.2.1` (`+0x236f400` / `+0x236fef0`).
+const BASE_SHOWER_INDEX: usize = 12;
+const PRESET_CLOUD_AT: usize = 0x14c;
+const CLOUDLESS_PRESET_HASH: u32 = 0x6c98_f28e;
 /// A precipitation preset's rain amount (f32; 0: dry).
 const PRESET_RAIN_AT: usize = 0x18;
 const RAIN_RECHECK_EVERY: Duration = Duration::from_secs(5);
@@ -1403,9 +1408,73 @@ struct RainState {
     at: Option<Instant>,
     /// The table's layout was not the one expected: left alone until it is made again.
     refused: bool,
+    /// Clean-room `#12` (`SHOWER`) diagnostic logged once per loaded table (`W11A++-17`).
+    shower_checked: bool,
 }
 
-static RAIN: Mutex<RainState> = Mutex::new(RainState { table: 0, count: 0, at: None, refused: false });
+static RAIN: Mutex<RainState> = Mutex::new(RainState {
+    table: 0,
+    count: 0,
+    at: None,
+    refused: false,
+    shower_checked: false,
+});
+
+/// Clean-room verification of base weather type `#12` (`SHOWER`, `W11A++-17`):
+/// checks whether the retail `1.0.2.1` `0x38`-byte record or its `0x170`-byte
+/// preset references cloudless hash `0x6c98f28e` while carrying `rain > 0.0`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BaseShowerDiag {
+    name_hash: u32,
+    kind_hash: Option<u32>,
+    preset_hash: Option<u32>,
+    preset_rain: Option<f32>,
+    preset_cloud: Option<u32>,
+    fields: [u32; 8],
+}
+
+fn detect_cloudless_shower_preset(d: &BaseShowerDiag) -> bool {
+    let rains = d.preset_rain.is_some_and(|r| r > 0.0);
+    rains
+        && (d.preset_hash == Some(CLOUDLESS_PRESET_HASH)
+            || d.preset_cloud == Some(CLOUDLESS_PRESET_HASH)
+            || d.fields.contains(&CLOUDLESS_PRESET_HASH))
+}
+
+unsafe fn inspect_base_shower(table: usize, count: usize) -> Option<BaseShowerDiag> {
+    if count <= BASE_SHOWER_INDEX || !plausible(table) {
+        return None;
+    }
+    let rec = table + BASE_SHOWER_INDEX * TYPE_STRIDE;
+    // SAFETY: `BASE_SHOWER_INDEX < count`, `table` checked plausible, nested pointers checked plausible.
+    unsafe {
+        let name_hash = get::<u32>(rec);
+        let mut fields = [0u32; 8];
+        for (i, slot) in fields.iter_mut().enumerate() {
+            *slot = get::<u32>(rec + 4 + i * 4);
+        }
+        let preset = get::<usize>(rec + TYPE_PRESET_AT);
+        let kind = get::<usize>(rec + TYPE_KIND_AT);
+        let kind_hash = plausible(kind).then(|| get::<u32>(kind));
+        let (preset_hash, preset_rain, preset_cloud) = if plausible(preset) {
+            (
+                Some(get::<u32>(preset)),
+                Some(get::<f32>(preset + PRESET_RAIN_AT)),
+                Some(get::<u32>(preset + PRESET_CLOUD_AT)),
+            )
+        } else {
+            (None, None, None)
+        };
+        Some(BaseShowerDiag {
+            name_hash,
+            kind_hash,
+            preset_hash,
+            preset_rain,
+            preset_cloud,
+            fields,
+        })
+    }
+}
 
 /// One weather type as read: its kind's name hash and its preset's rain, where readable.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1497,6 +1566,31 @@ unsafe fn rain_tick(t: &At) {
         st.table = table;
         st.count = count;
         st.refused = false;
+        st.shower_checked = false;
+    }
+    if !st.shower_checked
+        && let Some(diag) = (unsafe { inspect_base_shower(table, count) })
+    {
+        st.shower_checked = true;
+        if detect_cloudless_shower_preset(&diag) {
+            tracing::warn!(
+                name = format_args!("{:#010x}", diag.name_hash),
+                kind = ?diag.kind_hash.map(|h| format!("{h:#010x}")),
+                preset = ?diag.preset_hash.map(|h| format!("{h:#010x}")),
+                rain = ?diag.preset_rain,
+                cloud = ?diag.preset_cloud.map(|h| format!("{h:#010x}")),
+                "weather: base type #12 (SHOWER) carries cloudless preset 0x6c98f28e alongside rain > 0 (diagnostic only; unmodified)"
+            );
+        } else {
+            tracing::info!(
+                name = format_args!("{:#010x}", diag.name_hash),
+                kind = ?diag.kind_hash.map(|h| format!("{h:#010x}")),
+                preset = ?diag.preset_hash.map(|h| format!("{h:#010x}")),
+                rain = ?diag.preset_rain,
+                cloud = ?diag.preset_cloud.map(|h| format!("{h:#010x}")),
+                "weather: base type #12 (SHOWER) verified clean-room (no cloudless 0x6c98f28e mismatch)"
+            );
+        }
     }
     if st.refused {
         return;
@@ -1899,5 +1993,25 @@ mod tests {
         for orig in &origs {
             assert_eq!(orig.load(Ordering::Acquire), 0);
         }
+    }
+
+    #[test]
+    fn clean_room_base_shower_cloudless_detector() {
+        let mut diag = BaseShowerDiag {
+            name_hash: joaat("shower"),
+            kind_hash: Some(joaat("shower")),
+            preset_hash: Some(0x1234_5678),
+            preset_rain: Some(0.25),
+            preset_cloud: Some(0xABCD_0001),
+            fields: [0; 8],
+        };
+        assert!(!detect_cloudless_shower_preset(&diag));
+        diag.preset_cloud = Some(CLOUDLESS_PRESET_HASH);
+        assert!(detect_cloudless_shower_preset(&diag));
+        diag.preset_cloud = Some(0);
+        diag.fields[3] = CLOUDLESS_PRESET_HASH;
+        assert!(detect_cloudless_shower_preset(&diag));
+        diag.preset_rain = Some(0.0);
+        assert!(!detect_cloudless_shower_preset(&diag), "dry preset should not trigger");
     }
 }

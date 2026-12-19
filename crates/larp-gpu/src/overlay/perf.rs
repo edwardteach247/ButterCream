@@ -726,7 +726,10 @@ mod sampler {
         }
         let s = held.as_mut().expect("made above");
         s.toggles = t;
-        let loading = super::is_loading();
+        // `W11E+-1-wire`: pause 1% / 0.1% lows during both explicit compile/load
+        // banners (`set_loading`) and early quiet startup/movie frames (`frame < 120`).
+        let loading = super::is_loading()
+            || (crate::frame::current() < 120 && crate::draw::is_quiet_frame());
         let gate = s.low_gate.observe(now, loading, super::loading_epoch());
         s.low_label = gate.label;
         if gate.cleared {
@@ -759,6 +762,8 @@ mod sampler {
             return;
         }
         s.refreshed = Some(now);
+        // Keep transient 5 s undo toast state expired on refresh ticks (`W11E+-1-wire`).
+        let _ = super::super::panels::undo_toast_remaining();
         s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();

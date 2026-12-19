@@ -324,8 +324,19 @@ pub fn run(
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
         if !larp_game::settings::title_lists(res.0, res.1) {
-            let legacy = if std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1") {
-                anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
+            let want_virtual_hud =
+                std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1");
+            if want_virtual_hud && series_s {
+                // `W11A++-16` (`L7-slaktarnvi fc59215`): warn and fall back to
+                // centered HUD instead of aborting on Series S + ultrawide.
+                tracing::warn!(
+                    width = res.0,
+                    height = res.1,
+                    "ultrawide HUD: LARP_EXPERIMENTAL_VIRTUAL_HUD requires Series X; falling back to centered HUD"
+                );
+                println!("resolution     ultrawide HUD: needs Series X profile; falling back to centered HUD");
+            }
+            let legacy = if want_virtual_hud && !series_s {
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
                     .context("HUD dimensions exceed supported texture limits")?;
                 let orig_bytes = load_verified_original(&mut original_cache, exe, source_hash)?;
@@ -357,14 +368,24 @@ pub fn run(
     };
     larp_loader::report_crashes();
     larp_loader::report_fixup_misses(image.base(), &source_hash);
-    if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|v| v == "1") {
-        if larp_loader::enable_parachute_guard(&hash, image.base()) {
-            tracing::info!("parachute mission guard enabled (LARP_PARACHUTE_GUARD=1)");
+    if larp_loader::enable_parachute_guard(&hash, image.base()) {
+        if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|v| v == "1") {
+            tracing::info!(
+                "null guards: parachute mission, Script VM (+0x3de5030/+0x3de5cea/+0x3de5f4f), and entity-search (+0x4aad563) VEH guards armed"
+            );
         } else {
-            tracing::warn!("parachute mission guard unavailable for this title image");
+            tracing::info!(
+                "null guards: Script VM (+0x3de5030/+0x3de5cea/+0x3de5f4f) and entity-search (+0x4aad563) VEH guards armed"
+            );
         }
+    } else if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|v| v == "1") {
+        tracing::warn!("parachute mission guard unavailable for this title image");
     }
-    larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    // Clear any display keep-awake request on exit or early error return (`W12E-4b`).
+    let _display_awake_guard = crate::display_awake::ExitGuard::new();
+    let crash_log = temp.with_file_name("crashes.log");
+    crate::set_oom_crash_log(&crash_log);
+    larp_loader::log_crashes_to(crash_log);
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::modules::kernel::install_console_ctrl_handler();
     larp_hle::runtime::use_console_timers();
@@ -429,7 +450,24 @@ pub fn run(
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
-    crate::tintfix::install(&hash, image.base());
+    // `view_guard` (`LARP_VIEW_PROBE_BOUND=1`, default ON) patches the full SwissTable
+    // probe loop at `+0x50EB7FB..+0x50EB9D8` (bounding even full-tombstone/zero-group tables),
+    // which overlaps `tintfix`'s 7-byte jump at `+0x50EB9D1`. Only install `tintfix` when
+    // `LARP_VIEW_PROBE_BOUND` is explicitly disabled (`0`/`off`/`false`/`no`).
+    let view_probe_bound_on = !matches!(
+        std::env::var("LARP_VIEW_PROBE_BOUND")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("0" | "off" | "false" | "no")
+    );
+    if !view_probe_bound_on {
+        crate::tintfix::install(&hash, image.base());
+    } else {
+        tracing::info!(
+            "hook: LARP_TINT_FIX deferred to LARP_VIEW_PROBE_BOUND=1 (bounded SwissTable probe at title+0x50eb7fb)"
+        );
+    }
     crate::effects::install(image.base(), image.info().size_of_image as usize);
     // Zero-shader-recompile runtime toggles for vignette/film grain/lens flares (defaults ON).
     // SAFETY: mapped title image; no title thread runs yet.
@@ -452,6 +490,7 @@ pub fn run(
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
     if std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1")
+        && crate::hud_virtual::stage_address().is_some()
         && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
         && let Some(&output) = larp_core::NATIVE_OUTPUT.get()
         && crate::hooks::frame_reset_for_hud(image.base(), &mode)
@@ -479,6 +518,8 @@ pub fn run(
     crate::weather::install(&hash, image.base(), image.info().size_of_image as usize);
     // 13 non-weather retail 1.0.2.1 logic fixes (default ON; LARP_TITLEFIXES=0 disables).
     crate::titlefixes::install(&hash, image.base(), image.info().size_of_image as usize);
+    // Retail 1.0.2.1 NULL-pointer crash-guard detours (`+0x542fc00`, `+0x4bebb5b`; LARP_NULL_GUARDS=0 disables).
+    crate::titlefixes::install_null_pointer_guards(&hash, image.base(), image.info().size_of_image as usize);
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
@@ -488,6 +529,12 @@ pub fn run(
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
+    // Opt-in `W11C-10c` live Heap 0/2 alloc/free hooks feeding `larp-gpu::host::recomp_mem`
+    // (`LARP_RECOMP_READBACK=1|2`, default OFF; verifies exact 61-byte retail 1.0.2.1 sites).
+    // SAFETY: mapped title image; single-threaded before title entry.
+    unsafe {
+        crate::ramhooks::install_recomp_mem(&hash, image.base(), image.info().size_of_image as usize);
+    }
     crate::heap_events::heap_events(&hash, image.base());
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -514,9 +561,15 @@ pub fn run(
     }
     // SAFETY: mapped title image, no title thread runs yet.
     unsafe { larp_hle::exitgame::install(&hash, &image) };
-    // YMM-safe 16-bit record-set overflow guard (`LARP_RECSET_GUARD`, default ON).
-    // SAFETY: mapped title image; no title thread runs yet; bytes checked before patching.
-    unsafe { larp_hle::recguard::install(image.base(), image.info().size_of_image as usize, build.is_some()) };
+    // Opt-in `LARP_RECGUARD=report|1` (`W12A-23c`, default OFF) vs default `LARP_RECSET_GUARD`.
+    // Both target type-0x1a pusher `+0x04e4e010`, so when `LARP_RECGUARD` is explicitly armed
+    // we install `crate::recguard` alone and skip `larp_hle::recguard` to avoid double-hooking.
+    // SAFETY: mapped title image; no title thread runs yet; bytes verified before patching.
+    if !unsafe { crate::recguard::install(&hash, image.base(), image.info().size_of_image as usize) } {
+        // YMM-safe 16-bit record-set overflow guard (`LARP_RECSET_GUARD`, default ON).
+        // SAFETY: mapped title image; no title thread runs yet; bytes checked before patching.
+        unsafe { larp_hle::recguard::install(image.base(), image.info().size_of_image as usize, build.is_some()) };
+    }
     // Task-graph join worker wake (`LARP_JOIN_WAKE`, default ON; 0/off disables).
     // SAFETY: mapped title image; no title thread runs yet; hash & all sites byte-checked.
     unsafe { larp_hle::joinwake::install(&hash, image.base()) };

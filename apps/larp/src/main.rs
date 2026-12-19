@@ -38,6 +38,7 @@ mod census;
 mod copyback;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod cpu_guard;
+mod display_awake;
 mod effects;
 mod hair;
 mod heap_events;
@@ -61,6 +62,7 @@ mod precompile;
 mod rr_reflections;
 mod rage_opt;
 mod ramhooks;
+mod recguard;
 mod run;
 mod safe_mode;
 mod shader;
@@ -88,9 +90,342 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+/// Global allocator wrapper reporting allocation refusals (e.g. Windows commit-limit
+/// exhaustion, `os error 1455`) without heap allocation before Rust's `handle_alloc_error`
+/// fast-fails past VEH (`47-clancy-larp 61f1260` + `f1c2799`).
+struct OomGuardAlloc;
+
 #[cfg(not(feature = "diagnostics"))]
+unsafe impl std::alloc::GlobalAlloc for OomGuardAlloc {
+    #[inline]
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        // SAFETY: delegated to `bigalloc::Direct` with caller's invariants.
+        let ptr = unsafe { bigalloc::Direct.alloc(layout) };
+        oom_hook::refused_if_null(ptr, layout.size())
+    }
+
+    #[inline]
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        // SAFETY: delegated to `bigalloc::Direct` with caller's invariants.
+        let ptr = unsafe { bigalloc::Direct.alloc_zeroed(layout) };
+        oom_hook::refused_if_null(ptr, layout.size())
+    }
+
+    #[inline]
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        // SAFETY: delegated to `bigalloc::Direct` with caller's invariants.
+        unsafe { bigalloc::Direct.dealloc(ptr, layout) }
+    }
+
+    #[inline]
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: delegated to `bigalloc::Direct` with caller's invariants.
+        let out = unsafe { bigalloc::Direct.realloc(ptr, layout, new_size) };
+        oom_hook::refused_if_null(out, new_size)
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+unsafe impl std::alloc::GlobalAlloc for OomGuardAlloc {
+    #[inline]
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        // SAFETY: delegated to `std::alloc::System`.
+        let ptr = unsafe { std::alloc::System.alloc(layout) };
+        oom_hook::refused_if_null(ptr, layout.size())
+    }
+
+    #[inline]
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        // SAFETY: delegated to `std::alloc::System`.
+        let ptr = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        oom_hook::refused_if_null(ptr, layout.size())
+    }
+
+    #[inline]
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        // SAFETY: delegated to `std::alloc::System`.
+        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    }
+
+    #[inline]
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: delegated to `std::alloc::System`.
+        let out = unsafe { std::alloc::System.realloc(ptr, layout, new_size) };
+        oom_hook::refused_if_null(out, new_size)
+    }
+}
+
 #[global_allocator]
-static GLOBAL: bigalloc::Direct = bigalloc::Direct;
+static GLOBAL: OomGuardAlloc = OomGuardAlloc;
+
+/// Publishes the `crashes.log` path as a pre-encoded NUL-terminated UTF-16 buffer
+/// so [`oom_hook`] can append an allocation-free Win32 1455 report if memory runs out.
+pub(crate) fn set_oom_crash_log(path: &std::path::Path) {
+    oom_hook::set_crash_log(path);
+}
+
+mod oom_hook {
+    use std::fmt::Write as _;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static LOG_WIDE: OnceLock<Vec<u16>> = OnceLock::new();
+
+    pub(crate) fn set_crash_log(path: &std::path::Path) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            let _ = LOG_WIDE.set(path.as_os_str().encode_wide().chain([0]).collect());
+        }
+        #[cfg(not(windows))]
+        let _ = path;
+    }
+
+    #[inline(always)]
+    pub(crate) fn refused_if_null(ptr: *mut u8, size: usize) -> *mut u8 {
+        if ptr.is_null() {
+            refused(size);
+        }
+        ptr
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refused(size: usize) {
+        log_out_of_memory(size);
+    }
+
+    pub(crate) fn at_commit_limit(size: usize, used: u64, limit: u64) -> bool {
+        limit.saturating_sub(used) < (size as u64).saturating_add(1 << 30)
+    }
+
+    /// Only report fatal refusals: under 1 MiB, or within `size + 1 GiB` of Windows'
+    /// commit limit (skipping survivable large reservation probes; `47-clancy-larp f1c2799`).
+    pub(crate) fn said_as_fatal(size: usize, figures: Option<(u64, u64, u64)>) -> bool {
+        size < (1 << 20) || figures.is_none_or(|(used, limit, _)| at_commit_limit(size, used, limit))
+    }
+
+    struct FixedBuf<'a> {
+        buf: &'a mut [u8],
+        len: usize,
+    }
+
+    impl std::fmt::Write for FixedBuf<'_> {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            let bytes = s.as_bytes();
+            let take = bytes.len().min(self.buf.len().saturating_sub(self.len));
+            self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+            self.len += take;
+            Ok(())
+        }
+    }
+
+    pub(crate) fn format_oom_line(
+        out: &mut impl std::fmt::Write,
+        size: usize,
+        last_err: u32,
+        figures: Option<(u64, u64, u64)>,
+    ) -> std::fmt::Result {
+        write!(
+            out,
+            "larp: out of memory: allocation of {size} bytes was refused (Win32 error {last_err})"
+        )?;
+        let Some((used, limit, private)) = figures else {
+            return Ok(());
+        };
+        let mb = |b: u64| b >> 20;
+        if at_commit_limit(size, used, limit) || last_err == 1455 {
+            write!(out, "; Windows commit limit reached (os error 1455 — enlarge page file / close apps)")?;
+        }
+        write!(
+            out,
+            " [commit {} / {} MiB, process private {} MiB]",
+            mb(used),
+            mb(limit),
+            mb(private)
+        )
+    }
+
+    #[cfg(windows)]
+    #[repr(C)]
+    struct PerformanceInformation {
+        cb: u32,
+        commit_total: usize,
+        commit_limit: usize,
+        commit_peak: usize,
+        physical_total: usize,
+        physical_available: usize,
+        system_cache: usize,
+        kernel_total: usize,
+        kernel_paged: usize,
+        kernel_nonpaged: usize,
+        page_size: usize,
+        handle_count: u32,
+        process_count: u32,
+        thread_count: u32,
+    }
+
+    #[cfg(windows)]
+    #[repr(C)]
+    struct ProcessMemoryCountersEx {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+        private_usage: usize,
+    }
+
+    #[cfg(windows)]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn K32GetPerformanceInfo(info: *mut PerformanceInformation, cb: u32) -> i32;
+        fn K32GetProcessMemoryInfo(
+            process: *mut core::ffi::c_void,
+            counters: *mut ProcessMemoryCountersEx,
+            cb: u32,
+        ) -> i32;
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *const core::ffi::c_void,
+            disposition: u32,
+            flags: u32,
+            template: *mut core::ffi::c_void,
+        ) -> *mut core::ffi::c_void;
+        fn WriteFile(
+            file: isize,
+            buf: *const u8,
+            len: u32,
+            written: *mut u32,
+            overlapped: *mut u8,
+        ) -> i32;
+    }
+
+    #[cfg(windows)]
+    fn commit_figures() -> Option<(u64, u64, u64)> {
+        let mut perf: PerformanceInformation = unsafe { std::mem::zeroed() };
+        perf.cb = size_of::<PerformanceInformation>() as u32;
+        if unsafe { K32GetPerformanceInfo(&mut perf, perf.cb) } == 0 {
+            return None;
+        }
+        let page = perf.page_size as u64;
+        let used = (perf.commit_total as u64).saturating_mul(page);
+        let limit = (perf.commit_limit as u64).saturating_mul(page);
+        let mut mem: ProcessMemoryCountersEx = unsafe { std::mem::zeroed() };
+        mem.cb = size_of::<ProcessMemoryCountersEx>() as u32;
+        let private = if unsafe {
+            K32GetProcessMemoryInfo(
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                &mut mem,
+                mem.cb,
+            )
+        } != 0
+        {
+            mem.private_usage as u64
+        } else {
+            0
+        };
+        Some((used, limit, private))
+    }
+
+    #[cfg(not(windows))]
+    fn commit_figures() -> Option<(u64, u64, u64)> {
+        None
+    }
+
+    pub(crate) fn log_out_of_memory(size: usize) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        #[cfg(windows)]
+        let last_err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        #[cfg(not(windows))]
+        let last_err = 0u32;
+        let figures = commit_figures();
+        if !said_as_fatal(size, figures) || SAID.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let mut buf = [0u8; 512];
+        let mut out = FixedBuf { buf: &mut buf, len: 0 };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let _ = writeln!(out, "unix time {now}, process {}", std::process::id());
+        let head = out.len;
+        let _ = format_oom_line(&mut out, size, last_err, figures);
+        let _ = writeln!(out);
+        let len = out.len;
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+            use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
+            const FILE_APPEND_DATA: u32 = 0x0004;
+            const FILE_SHARE_READ_WRITE_DELETE: u32 = 0x0007;
+            const OPEN_ALWAYS: u32 = 4;
+            const FILE_ATTRIBUTE_NORMAL: u32 = 0x0080;
+
+            let write_all = |handle: *mut core::ffi::c_void, bytes: &[u8]| {
+                if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                    let mut written = 0u32;
+                    WriteFile(
+                        handle as isize,
+                        bytes.as_ptr(),
+                        bytes.len() as u32,
+                        &mut written,
+                        std::ptr::null_mut(),
+                    );
+                }
+            };
+            let stderr = GetStdHandle(STD_ERROR_HANDLE);
+            write_all(stderr, &buf[head..len]);
+            if let Some(wide) = LOG_WIDE.get() {
+                let h = CreateFileW(
+                    wide.as_ptr(),
+                    FILE_APPEND_DATA,
+                    FILE_SHARE_READ_WRITE_DELETE,
+                    std::ptr::null(),
+                    OPEN_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL,
+                    std::ptr::null_mut(),
+                );
+                if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                    write_all(h, &buf[..len]);
+                    CloseHandle(h);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (head, len);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn oom_hook_reports_only_fatal_refusals_and_formats_win32_1455_without_allocating() {
+            const G: u64 = 1 << 30;
+            assert!(said_as_fatal(116_736, Some((10 * G, 40 * G, 5 * G))));
+            assert!(said_as_fatal(256 << 20, Some((39 * G + G / 2, 40 * G, 5 * G))));
+            assert!(!said_as_fatal(256 << 20, Some((10 * G, 40 * G, 5 * G))));
+            assert!(said_as_fatal(256 << 20, None));
+
+            let mut buf = [0u8; 256];
+            let mut fixed = FixedBuf { buf: &mut buf, len: 0 };
+            format_oom_line(&mut fixed, 65_536, 1455, Some((39 * G + G / 2, 40 * G, 8 * G))).unwrap();
+            let len = fixed.len;
+            let s = std::str::from_utf8(&buf[..len]).unwrap();
+            assert!(s.contains("1455"), "{s}");
+            assert!(s.contains("commit limit reached"), "{s}");
+            assert!(s.contains("65536 bytes"), "{s}");
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(

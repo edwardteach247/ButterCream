@@ -936,6 +936,10 @@ static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 struct PadActivity {
     until: [AtomicU64; PADS],
     stick_down: [std::sync::atomic::AtomicBool; PADS],
+    /// Rising-edge latch for analog triggers/pedals (`W11A++-16`): resting
+    /// racing-wheel pedals (> 0.25) fire once and then stop renewing controller
+    /// priority when `LARP_MIXED_INPUT=0`.
+    trigger_down: [std::sync::atomic::AtomicBool; PADS],
 }
 
 impl PadActivity {
@@ -943,18 +947,23 @@ impl PadActivity {
         Self {
             until: [const { AtomicU64::new(0) }; PADS],
             stick_down: [const { std::sync::atomic::AtomicBool::new(false) }; PADS],
+            trigger_down: [const { std::sync::atomic::AtomicBool::new(false) }; PADS],
         }
     }
 
     fn observe(&self, slot: usize, pad: &PadState, now: u64) {
-        // Rising-edge rule for analog sticks so a held or drifting stick does
-        // not keep renewing controller focus over keyboard/mouse.
+        // Rising-edge rule for analog sticks AND triggers/pedals so a held/drifting
+        // stick or resting racing-wheel pedal does not keep renewing controller
+        // focus over keyboard/mouse when `LARP_MIXED_INPUT=0`.
         let pushed = [pad.left_x, pad.left_y, pad.right_x, pad.right_y]
             .iter()
             .any(|v| v.abs() > 0.5);
         let was_pushed = self.stick_down[slot].swap(pushed, Ordering::Relaxed);
         let new_stick = pushed && !was_pushed;
-        if new_stick || pad.buttons != 0 || pad.left_trigger > 0.25 || pad.right_trigger > 0.25 {
+        let trigger_pushed = pad.left_trigger > 0.25 || pad.right_trigger > 0.25;
+        let was_trigger = self.trigger_down[slot].swap(trigger_pushed, Ordering::Relaxed);
+        let new_trigger = trigger_pushed && !was_trigger;
+        if new_stick || new_trigger || pad.buttons != 0 {
             self.until[slot].store(now.saturating_add(300_000), Ordering::Relaxed);
         }
     }
@@ -962,6 +971,7 @@ impl PadActivity {
     fn gone(&self, slot: usize) {
         self.until[slot].store(0, Ordering::Relaxed);
         self.stick_down[slot].store(false, Ordering::Relaxed);
+        self.trigger_down[slot].store(false, Ordering::Relaxed);
     }
 
     fn any_recent(&self, now: u64) -> bool {
@@ -1063,6 +1073,23 @@ fn a_held_stick_does_not_keep_renewing_controller_priority() {
     activity.observe(0, &pad, 290_100);
     assert!(!activity.maps_keys(mouse::ControlsMode::Auto, true, 300_099));
     assert!(activity.maps_keys(mouse::ControlsMode::Auto, true, 300_100));
+}
+
+#[cfg(test)]
+#[test]
+fn a_held_pedal_or_trigger_does_not_keep_renewing_controller_priority() {
+    let activity = PadActivity::new();
+    let pedal = PadState { left_trigger: 0.75, ..Default::default() };
+    activity.observe(0, &pedal, 100);
+    // Repeated polls of a resting off-zero racing-wheel pedal must not renew priority.
+    activity.observe(0, &pedal, 290_100);
+    assert!(!activity.maps_keys(mouse::ControlsMode::Auto, true, 300_099));
+    assert!(activity.maps_keys(mouse::ControlsMode::Auto, true, 300_100));
+    // Releasing then pressing again produces a fresh rising edge.
+    activity.observe(0, &PadState::default(), 300_200);
+    activity.observe(0, &PadState { right_trigger: 0.6, ..Default::default() }, 300_300);
+    assert!(!activity.maps_keys(mouse::ControlsMode::Auto, true, 600_299));
+    assert!(activity.maps_keys(mouse::ControlsMode::Auto, true, 600_300));
 }
 
 #[cfg(test)]

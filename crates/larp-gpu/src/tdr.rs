@@ -28,13 +28,26 @@ pub(crate) struct Tdr {
     pub(crate) ddi_delay: Option<u32>,
 }
 
+/// Whether Windows TDR registry keys should be probed (false under Wine/Proton,
+/// `W12E-2` / `02-larpcity b4c43083f`).
+fn should_probe_registry(on_wine: bool) -> bool {
+    !on_wine
+}
+
 impl Tdr {
-    pub(crate) fn read() -> Self {
-        Tdr {
-            level: dword("TdrLevel"),
-            delay: dword("TdrDelay"),
-            ddi_delay: dword("TdrDdiDelay"),
+    pub(crate) fn read() -> Option<Self> {
+        Self::read_with(crate::host::on_wine(), dword)
+    }
+
+    fn read_with(on_wine: bool, mut read_dword: impl FnMut(&str) -> Option<u32>) -> Option<Self> {
+        if !should_probe_registry(on_wine) {
+            return None;
         }
+        Some(Tdr {
+            level: read_dword("TdrLevel"),
+            delay: read_dword("TdrDelay"),
+            ddi_delay: read_dword("TdrDdiDelay"),
+        })
     }
 
     /// What a hung GPU would do to the PC with these values, when that is
@@ -93,9 +106,23 @@ pub const ROOMY_DELAY: u32 = 10;
 /// Windows' own `TdrDdiDelay` when the value is not set, seconds.
 pub const DEFAULT_DDI_DELAY: u32 = 5;
 
-/// `DXGI_ERROR_DEVICE_HUNG` and `DXGI_ERROR_DEVICE_RESET` (`02-larpcity 390b460b` `#130`).
+/// `DXGI_ERROR_DEVICE_HUNG`, `DXGI_ERROR_DEVICE_RESET`, `DXGI_ERROR_DEVICE_REMOVED`,
+/// and `DXGI_ERROR_DRIVER_INTERNAL_ERROR` (`02-larpcity 390b460b` `#130`, `47-clancy-larp b3c2885`).
+pub(crate) const DXGI_DEVICE_REMOVED: u32 = 0x887A_0005;
 pub(crate) const DXGI_DEVICE_HUNG: u32 = 0x887A_0006;
 pub(crate) const DXGI_DEVICE_RESET: u32 = 0x887A_0007;
+pub(crate) const DXGI_DRIVER_INTERNAL_ERROR: u32 = 0x887A_0020;
+
+/// Friendly explanation for common DXGI device-removal HRESULTs (`W12E-2`, `47-clancy-larp b3c2885`).
+pub(crate) fn removal_reason_label(reason: Option<u32>) -> Option<&'static str> {
+    match reason? {
+        DXGI_DEVICE_HUNG => Some("DEVICE_HUNG: the GPU stopped on a command or faulted and was reset"),
+        DXGI_DEVICE_RESET => Some("DEVICE_RESET: the driver or Windows reset the GPU after a bad command"),
+        DXGI_DRIVER_INTERNAL_ERROR => Some("DRIVER_INTERNAL_ERROR: the GPU driver encountered an internal failure"),
+        DXGI_DEVICE_REMOVED => Some("DEVICE_REMOVED: the GPU was removed (driver update, restart, or disconnect)"),
+        _ => None,
+    }
+}
 
 /// Whether a `GetDeviceRemovedReason` HRESULT may have been caused by a Windows GPU TDR
 /// timeout (`0x887A0006`, `0x887A0007`, or unknown `None`).
@@ -113,12 +140,22 @@ pub(crate) fn note_removal() {
 /// Called on device removal with the DXGI removal reason (`02-larpcity 390b460b` `#130`):
 /// suggests raising `TdrDelay` ONLY for `DXGI_ERROR_DEVICE_HUNG` (`0x887A0006`),
 /// `DXGI_ERROR_DEVICE_RESET` (`0x887A0007`), or an unknown reason (`None`).
+/// Skips Windows registry probes under Wine/Proton (`W12E-2`).
 #[allow(dead_code)]
 pub(crate) fn note_removal_reason(reason: Option<u32>) {
-    let tdr = Tdr::read();
+    let label = removal_reason_label(reason).unwrap_or("unknown removal reason");
+    let Some(tdr) = Tdr::read() else {
+        tracing::error!(
+            reason = %format_args!("{:#010X}", reason.unwrap_or_default()),
+            kind = label,
+            "device removal on Wine/Proton (skipping Windows TDR registry probe)"
+        );
+        return;
+    };
     if !may_be_timeout(reason) {
         tracing::error!(
             reason = %format_args!("{:#010X}", reason.unwrap_or_default()),
+            kind = label,
             delay = %shown(tdr.delay),
             "device removal with a reason a GPU timeout does not leave (that is \
              {DXGI_DEVICE_HUNG:#010X} or {DXGI_DEVICE_RESET:#010X}, with a display driver event 4101 in \
@@ -130,6 +167,7 @@ pub(crate) fn note_removal_reason(reason: Option<u32>) {
         return;
     }
     tracing::error!(
+        kind = label,
         delay = %shown(tdr.delay),
         "device removal with a short GPU timeout (TdrDelay): a frame slower than that is \
          reset by Windows; `larp tdr --delay {ROOMY_DELAY}` as Administrator raises it \
@@ -140,8 +178,15 @@ pub(crate) fn note_removal_reason(reason: Option<u32>) {
 /// `TdrLevel`, `TdrDelay` and `TdrDdiDelay` as the registry has them (`None`:
 /// not set, Windows' default), for `larp tdr`.
 pub fn read_values() -> [Option<u32>; 3] {
-    let tdr = Tdr::read();
-    [tdr.level, tdr.delay, tdr.ddi_delay]
+    read_values_with(dword)
+}
+
+fn read_values_with(mut read_dword: impl FnMut(&str) -> Option<u32>) -> [Option<u32>; 3] {
+    [
+        read_dword("TdrLevel"),
+        read_dword("TdrDelay"),
+        read_dword("TdrDdiDelay"),
+    ]
 }
 
 /// Writes the DWORD `name` under [`KEY`]. `Err` is the Win32 error (5: needs Administrator).
@@ -176,9 +221,9 @@ pub fn delete_value(name: &str) -> Result<(), u32> {
 }
 
 /// Logs the values, and warns when a GPU hang would freeze the PC or stop
-/// it with a blue screen.
+/// it with a blue screen. Skips registry probes on Wine/Proton (`W12E-2`).
 pub(crate) fn log() {
-    let tdr = Tdr::read();
+    let Some(tdr) = Tdr::read() else { return };
     tracing::info!(
         level = %shown(tdr.level),
         delay = %shown(tdr.delay),
@@ -242,5 +287,38 @@ mod tests {
         assert!(may_be_timeout(Some(DXGI_DEVICE_RESET)));
         assert!(!may_be_timeout(Some(0x887A_0005))); // DXGI_ERROR_DEVICE_REMOVED
         assert!(!may_be_timeout(Some(0x887A_0020))); // DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    }
+
+    #[test]
+    fn wine_skips_tdr_registry_probes_and_removal_reasons_are_friendly() {
+        assert!(should_probe_registry(false));
+        assert!(!should_probe_registry(true));
+        let mut probed = 0usize;
+        assert_eq!(
+            Tdr::read_with(true, |_| {
+                probed += 1;
+                Some(0)
+            }),
+            None
+        );
+        assert_eq!(probed, 0);
+        let native = Tdr::read_with(false, |name| match name {
+            "TdrLevel" => Some(3),
+            "TdrDelay" => Some(10),
+            "TdrDdiDelay" => Some(15),
+            _ => None,
+        });
+        assert_eq!(
+            native,
+            Some(Tdr { level: Some(3), delay: Some(10), ddi_delay: Some(15) })
+        );
+        assert!(removal_reason_label(Some(DXGI_DEVICE_HUNG)).is_some_and(|s| s.starts_with("DEVICE_HUNG:")));
+        assert!(removal_reason_label(Some(DXGI_DEVICE_RESET)).is_some_and(|s| s.starts_with("DEVICE_RESET:")));
+        assert!(
+            removal_reason_label(Some(DXGI_DRIVER_INTERNAL_ERROR))
+                .is_some_and(|s| s.starts_with("DRIVER_INTERNAL_ERROR:"))
+        );
+        assert!(removal_reason_label(Some(DXGI_DEVICE_REMOVED)).is_some_and(|s| s.starts_with("DEVICE_REMOVED:")));
+        assert_eq!(removal_reason_label(Some(0x8000_4005)), None);
     }
 }
