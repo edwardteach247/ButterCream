@@ -150,6 +150,7 @@ impl Shard {
         (entry.end >= end).then_some((entry.cpu_access, entry.heap_bits))
     }
 
+    #[cfg(test)]
     fn clear(&self) {
         let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
         guard.clear();
