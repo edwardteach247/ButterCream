@@ -1156,6 +1156,41 @@ pub(super) fn sound_legacy_muls(c: &Container) -> bool {
     SOUND_LEGACY_MULS.contains(&hash(c))
 }
 
+/// `CS_TraceShadowRays_Checkerboard` (`67-moist-larp` `b02742a0` / Sophia `larpcity/larp`
+/// `5c252054e` #313, and `67-moist-larp` `cae8bb43`, `V6-D1`).
+///
+/// Helpers are ready for atomic wiring in `v6-d1-d2`:
+/// - `lower.rs:15906`: force `lds_barrier = true` when `checkerboard_tile_sync(offset, name)`.
+/// - `rayquery.rs:96` (`Kind::Query`): when `checkerboard_needs_depth_border()`, initialize
+///   LDS words `CHECKERBOARD_DEPTH_BORDER_WORD..+4` (bytes 2036..2051) with
+///   `CHECKERBOARD_DEPTH_BORDER_INF` via `atomicrmw xchg` + `group_sync(entry)`.
+#[allow(dead_code)]
+pub(super) const CHECKERBOARD_SHADOW_HASH: u64 = 0x559d_9f01_84e1_5fe3;
+#[allow(dead_code)]
+pub(super) const CHECKERBOARD_TILE_READ_OFFSET: usize = 0x27f0;
+#[allow(dead_code)]
+pub(super) const CHECKERBOARD_DEPTH_BORDER_WORD: u32 = 2036 / 4;
+#[allow(dead_code)]
+pub(super) const CHECKERBOARD_DEPTH_BORDER_INF: u32 = 0x7c00_7c00;
+
+/// True at `CS_TraceShadowRays_Checkerboard`'s first shared tile read (`0x27f0`) after the
+/// allocating lane publishes the atlas entry at `0x26f4` (rejoined at `0x27d8`).
+#[allow(dead_code)]
+#[inline]
+pub(super) fn checkerboard_tile_sync(offset: usize, name: &str) -> bool {
+    offset == CHECKERBOARD_TILE_READ_OFFSET
+        && name == "ds_read_b32"
+        && current_hash() == CHECKERBOARD_SHADOW_HASH
+}
+
+/// True while lowering `CS_TraceShadowRays_Checkerboard`, whose removed ray-traversal loop
+/// previously populated LDS bytes 2036..2051 read as depth-rejected tile-edge neighbours.
+#[allow(dead_code)]
+#[inline]
+pub(super) fn checkerboard_needs_depth_border() -> bool {
+    current_hash() == CHECKERBOARD_SHADOW_HASH
+}
+
 /// Entity fire linked-list shaders whose uncounted list walk is capped at [`FIRE_LIST_ROUNDS`]
 /// instead of 4096 (`05-larp-dilih feee6b6`/`eec2485`, `W12D-3`) — prevents burning-car stalls
 /// in `Tour-Explosion`.
@@ -2198,5 +2233,21 @@ mod w12d3_by_hash_tests {
             rules_for_with_phone(LOOP_LIMITS[0].0, &[], Rules::default(), None, None, 0),
             NO_RULES
         );
+    }
+
+    #[test]
+    fn checkerboard_shadow_helpers_match_exact_site_and_border() {
+        assert_eq!(CHECKERBOARD_DEPTH_BORDER_WORD, 509);
+        assert_eq!(CHECKERBOARD_DEPTH_BORDER_INF, 0x7c00_7c00);
+        assert!(!checkerboard_needs_depth_border());
+        assert!(!checkerboard_tile_sync(0x27f0, "ds_read_b32"));
+        {
+            let _g = enter_hash(CHECKERBOARD_SHADOW_HASH);
+            assert!(checkerboard_needs_depth_border());
+            assert!(checkerboard_tile_sync(0x27f0, "ds_read_b32"));
+            assert!(!checkerboard_tile_sync(0x27ec, "ds_read_b32"));
+            assert!(!checkerboard_tile_sync(0x27f0, "ds_write_b32"));
+        }
+        assert!(!checkerboard_needs_depth_border());
     }
 }
