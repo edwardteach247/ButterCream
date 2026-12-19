@@ -1921,11 +1921,23 @@ impl Module {
                 && cfg.sink_remat != SinkRematMode::None
                 && !self.blocks.is_empty()
             {
+                // Run legacy cross-block `sink_and_rematerialize` FIRST so full multi-op
+                // cross-block chains move cleanly out of hot blocks and lower true peak
+                // pressure before V5-C1 `pressure_sink` / `pressure_remat` runs (running
+                // `pressure_sink` before `sink_and_rematerialize` panicked on inflated
+                // pre-sink peaks and destroyed texture/buffer load-latency hiding on
+                // 64ea0f34 +36%, 8bbcbda6 +47%, 87df9971 +34%, 776d835d +16%, -1.5 FPS).
+                if p.run(self, "sink_and_rematerialize", |m| {
+                    m.sink_and_rematerialize(cfg.sink_remat)
+                }) {
+                    used_sink_remat = true;
+                    p.run(self, "drop_dead", Self::drop_dead);
+                }
                 // V5-C1: DXIL peak-live-scalar pressure-guided sinking & rematerialization.
-                // Runs BEFORE legacy `sink_and_rematerialize` (which dumps into `prefix[dst]`
-                // at block top) so sunk/rematted defs land right at their first use (`pos_t`),
-                // gated strictly on calibrated high-pressure / spilling shaders (`cfg.sink_remat != None`)
-                // so `< 84` VGPR `WideLoads` shaders preserve full LICM and load latency hiding.
+                // Runs AFTER `sink_and_rematerialize` strictly on calibrated high-pressure
+                // / spilling shaders (`cfg.sink_remat != None`) so `< 84` VGPR `WideLoads`
+                // shaders preserve full LICM and load-latency hiding while truly spilling
+                // shaders get tight live-range placement and rematerialization.
                 const PRESSURE_SINK_THRESHOLD: usize = 72;
                 const PRESSURE_REMAT_THRESHOLD: usize = 72;
                 let mut pressure_changed = false;
@@ -1938,12 +1950,6 @@ impl Module {
                     r.remat_cross_block + r.remat_intra_block > 0
                 });
                 if pressure_changed {
-                    used_sink_remat = true;
-                    p.run(self, "drop_dead", Self::drop_dead);
-                }
-                if p.run(self, "sink_and_rematerialize", |m| {
-                    m.sink_and_rematerialize(cfg.sink_remat)
-                }) {
                     used_sink_remat = true;
                     p.run(self, "drop_dead", Self::drop_dead);
                 }
@@ -23852,9 +23858,6 @@ mod pr3145_tests {
 
         s.m.terminate(other, Term::Ret);
 
-        s.m.store(use_blk, ptr_i, base_i);
-        s.m.store(use_blk, ptr_f, base_f);
-        s.m.store(use_blk, ptr_h, ht);
         for &v in &sunk_chains {
             s.m.store(use_blk, ptr_i, v);
         }
@@ -23864,6 +23867,9 @@ mod pr3145_tests {
         for &v in &remat_f {
             s.m.store(use_blk, ptr_f, v);
         }
+        s.m.store(use_blk, ptr_i, base_i);
+        s.m.store(use_blk, ptr_f, base_f);
+        s.m.store(use_blk, ptr_h, ht);
         s.m.terminate(use_blk, Term::Ret);
 
         let before = s.m.peak_live_scalars();
