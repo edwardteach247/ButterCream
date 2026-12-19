@@ -970,7 +970,6 @@ void comp_main()
                                         if (_1214)
                                         {
                                             uint _1228 = _shared_rq.CommittedStatus();
-                                            float _1230 = 0.0f;
                                             bool _1231 = false;
                                             float2 _1232 = float2(0.0f, 0.0f);
                                             float2 _1234 = float2(0.0f, 0.0f);
@@ -978,9 +977,9 @@ void comp_main()
                                             uint _1237 = 0u;
                                             uint _1238 = 0u;
                                             uint _1240 = 0u;
+                                            float _1230 = _shared_rq.CommittedRayT();
                                             [branch] if (_1228 == 1u)
                                             {
-                                                _1230 = _shared_rq.CommittedRayT();
                                                 _1231 = _shared_rq.CommittedTriangleFrontFace();
                                                 _1232 = _shared_rq.CommittedTriangleBarycentrics();
                                                 _1234 = _shared_rq.CommittedTriangleBarycentrics();
@@ -1741,7 +1740,6 @@ void comp_main()
                                             if (_1523)
                                             {
                                                 uint _1546 = _shared_rq.CommittedStatus();
-                                                float _1548 = 0.0f;
                                                 bool _1549 = false;
                                                 float2 _1550 = float2(0.0f, 0.0f);
                                                 float2 _1552 = float2(0.0f, 0.0f);
@@ -1749,9 +1747,9 @@ void comp_main()
                                                 uint _1555 = 0u;
                                                 uint _1556 = 0u;
                                                 uint _1558 = 0u;
+                                                float _1548 = _shared_rq.CommittedRayT();
                                                 [branch] if (_1546 == 1u)
                                                 {
-                                                    _1548 = _shared_rq.CommittedRayT();
                                                     _1549 = _shared_rq.CommittedTriangleFrontFace();
                                                     _1550 = _shared_rq.CommittedTriangleBarycentrics();
                                                     _1552 = _shared_rq.CommittedTriangleBarycentrics();
@@ -2022,7 +2020,6 @@ void comp_main()
                                                         if (_1637)
                                                         {
                                                             uint _1653 = _shared_rq.CommittedStatus();
-                                                            float _1655 = 0.0f;
                                                             bool _1656 = false;
                                                             float2 _1657 = float2(0.0f, 0.0f);
                                                             float2 _1659 = float2(0.0f, 0.0f);
@@ -2030,9 +2027,9 @@ void comp_main()
                                                             uint _1662 = 0u;
                                                             uint _1663 = 0u;
                                                             uint _1665 = 0u;
+                                                            float _1655 = _shared_rq.CommittedRayT();
                                                             [branch] if (_1653 == 1u)
                                                             {
-                                                                _1655 = _shared_rq.CommittedRayT();
                                                                 _1656 = _shared_rq.CommittedTriangleFrontFace();
                                                                 _1657 = _shared_rq.CommittedTriangleBarycentrics();
                                                                 _1659 = _shared_rq.CommittedTriangleBarycentrics();
@@ -2623,11 +2620,7 @@ void comp_main()
                                     if (_2013)
                                     {
                                         uint _2046 = _shared_rq.CommittedStatus();
-                                        float _2048 = 0.0f;
-                                        [branch] if (_2046 == 1u)
-                                        {
-                                            _2048 = _shared_rq.CommittedRayT();
-                                        }
+                                        float _2048 = _shared_rq.CommittedRayT();
                                         _2049 = _2046 == 1u;
                                         _2050 = _2048;
                                     }
@@ -2796,11 +2789,7 @@ void comp_main()
                                         if (_2203)
                                         {
                                             uint _2214 = _shared_rq.CommittedStatus();
-                                            float _2216 = 0.0f;
-                                            [branch] if (_2214 == 1u)
-                                            {
-                                                _2216 = _shared_rq.CommittedRayT();
-                                            }
+                                            float _2216 = _shared_rq.CommittedRayT();
                                             _2217 = _2214 == 1u;
                                             _2218 = _2216;
                                         }

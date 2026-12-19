@@ -1062,8 +1062,8 @@ void comp_main()
                             if (_2315)
                             {
                                 uint _2343 = _shared_rq.CommittedStatus();
-#ifndef LARP_COMMITTED_GUARD
                                 float _2345 = _shared_rq.CommittedRayT();
+#ifndef LARP_COMMITTED_GUARD
                                 bool _2346 = _shared_rq.CommittedTriangleFrontFace();
                                 float2 _2347 = _shared_rq.CommittedTriangleBarycentrics();
                                 float2 _2349 = _shared_rq.CommittedTriangleBarycentrics();
@@ -1072,7 +1072,6 @@ void comp_main()
                                 uint _2353 = _shared_rq.CommittedGeometryIndex();
                                 uint _2355 = _shared_rq.CommittedPrimitiveIndex();
 #else /* LARP_COMMITTED_GUARD */
-                                float _2345 = 0.0f;
                                 bool _2346 = false;
                                 float2 _2347 = float2(0.0f, 0.0f);
                                 float2 _2349 = float2(0.0f, 0.0f);
@@ -1082,7 +1081,6 @@ void comp_main()
                                 uint _2355 = 0u;
                                 [branch] if (_2343 == 1u)
                                 {
-                                    _2345 = _shared_rq.CommittedRayT();
                                     _2346 = _shared_rq.CommittedTriangleFrontFace();
                                     _2347 = _shared_rq.CommittedTriangleBarycentrics();
                                     _2349 = _shared_rq.CommittedTriangleBarycentrics();
@@ -2105,8 +2103,8 @@ void comp_main()
                                 if (_1876)
                                 {
                                     uint _1894 = _shared_rq.CommittedStatus();
-#ifndef LARP_COMMITTED_GUARD
                                     float _1896 = _shared_rq.CommittedRayT();
+#ifndef LARP_COMMITTED_GUARD
                                     bool _1897 = _shared_rq.CommittedTriangleFrontFace();
                                     float2 _1898 = _shared_rq.CommittedTriangleBarycentrics();
                                     float2 _1900 = _shared_rq.CommittedTriangleBarycentrics();
@@ -2115,7 +2113,6 @@ void comp_main()
                                     uint _1904 = _shared_rq.CommittedGeometryIndex();
                                     uint _1906 = _shared_rq.CommittedPrimitiveIndex();
 #else /* LARP_COMMITTED_GUARD */
-                                    float _1896 = 0.0f;
                                     bool _1897 = false;
                                     float2 _1898 = float2(0.0f, 0.0f);
                                     float2 _1900 = float2(0.0f, 0.0f);
@@ -2125,7 +2122,6 @@ void comp_main()
                                     uint _1906 = 0u;
                                     [branch] if (_1894 == 1u)
                                     {
-                                        _1896 = _shared_rq.CommittedRayT();
                                         _1897 = _shared_rq.CommittedTriangleFrontFace();
                                         _1898 = _shared_rq.CommittedTriangleBarycentrics();
                                         _1900 = _shared_rq.CommittedTriangleBarycentrics();
@@ -3193,8 +3189,8 @@ void comp_main()
                                 if (_1089)
                                 {
                                     uint _1118 = _shared_rq.CommittedStatus();
-#ifndef LARP_COMMITTED_GUARD
                                     float _1120 = _shared_rq.CommittedRayT();
+#ifndef LARP_COMMITTED_GUARD
                                     bool _1121 = _shared_rq.CommittedTriangleFrontFace();
                                     float2 _1122 = _shared_rq.CommittedTriangleBarycentrics();
                                     float2 _1124 = _shared_rq.CommittedTriangleBarycentrics();
@@ -3203,7 +3199,6 @@ void comp_main()
                                     uint _1128 = _shared_rq.CommittedGeometryIndex();
                                     uint _1130 = _shared_rq.CommittedPrimitiveIndex();
 #else /* LARP_COMMITTED_GUARD */
-                                    float _1120 = 0.0f;
                                     bool _1121 = false;
                                     float2 _1122 = float2(0.0f, 0.0f);
                                     float2 _1124 = float2(0.0f, 0.0f);
@@ -3213,7 +3208,6 @@ void comp_main()
                                     uint _1130 = 0u;
                                     [branch] if (_1118 == 1u)
                                     {
-                                        _1120 = _shared_rq.CommittedRayT();
                                         _1121 = _shared_rq.CommittedTriangleFrontFace();
                                         _1122 = _shared_rq.CommittedTriangleBarycentrics();
                                         _1124 = _shared_rq.CommittedTriangleBarycentrics();
@@ -3526,8 +3520,8 @@ void comp_main()
                                             if (_1217)
                                             {
                                                 uint _1236 = _shared_rq.CommittedStatus();
-#ifndef LARP_COMMITTED_GUARD
                                                 float _1238 = _shared_rq.CommittedRayT();
+#ifndef LARP_COMMITTED_GUARD
                                                 bool _1239 = _shared_rq.CommittedTriangleFrontFace();
                                                 float2 _1240 = _shared_rq.CommittedTriangleBarycentrics();
                                                 float2 _1242 = _shared_rq.CommittedTriangleBarycentrics();
@@ -3536,7 +3530,6 @@ void comp_main()
                                                 uint _1246 = _shared_rq.CommittedGeometryIndex();
                                                 uint _1248 = _shared_rq.CommittedPrimitiveIndex();
 #else /* LARP_COMMITTED_GUARD */
-                                                float _1238 = 0.0f;
                                                 bool _1239 = false;
                                                 float2 _1240 = float2(0.0f, 0.0f);
                                                 float2 _1242 = float2(0.0f, 0.0f);
@@ -3546,7 +3539,6 @@ void comp_main()
                                                 uint _1248 = 0u;
                                                 [branch] if (_1236 == 1u)
                                                 {
-                                                    _1238 = _shared_rq.CommittedRayT();
                                                     _1239 = _shared_rq.CommittedTriangleFrontFace();
                                                     _1240 = _shared_rq.CommittedTriangleBarycentrics();
                                                     _1242 = _shared_rq.CommittedTriangleBarycentrics();
@@ -4765,8 +4757,8 @@ void comp_main()
                                     if (_2943)
                                     {
                                         uint _2959 = _shared_rq.CommittedStatus();
-#ifndef LARP_COMMITTED_GUARD
                                         float _2961 = _shared_rq.CommittedRayT();
+#ifndef LARP_COMMITTED_GUARD
                                         bool _2962 = _shared_rq.CommittedTriangleFrontFace();
                                         float2 _2963 = _shared_rq.CommittedTriangleBarycentrics();
                                         float2 _2965 = _shared_rq.CommittedTriangleBarycentrics();
@@ -4775,7 +4767,6 @@ void comp_main()
                                         uint _2969 = _shared_rq.CommittedGeometryIndex();
                                         uint _2971 = _shared_rq.CommittedPrimitiveIndex();
 #else /* LARP_COMMITTED_GUARD */
-                                        float _2961 = 0.0f;
                                         bool _2962 = false;
                                         float2 _2963 = float2(0.0f, 0.0f);
                                         float2 _2965 = float2(0.0f, 0.0f);
@@ -4785,7 +4776,6 @@ void comp_main()
                                         uint _2971 = 0u;
                                         [branch] if (_2959 == 1u)
                                         {
-                                            _2961 = _shared_rq.CommittedRayT();
                                             _2962 = _shared_rq.CommittedTriangleFrontFace();
                                             _2963 = _shared_rq.CommittedTriangleBarycentrics();
                                             _2965 = _shared_rq.CommittedTriangleBarycentrics();
@@ -5714,8 +5704,8 @@ void comp_main()
                                         if (_3462)
                                         {
                                             uint _3489 = _shared_rq.CommittedStatus();
-#ifndef LARP_COMMITTED_GUARD
                                             float _3491 = _shared_rq.CommittedRayT();
+#ifndef LARP_COMMITTED_GUARD
                                             bool _3492 = _shared_rq.CommittedTriangleFrontFace();
                                             float2 _3493 = _shared_rq.CommittedTriangleBarycentrics();
                                             float2 _3495 = _shared_rq.CommittedTriangleBarycentrics();
@@ -5724,7 +5714,6 @@ void comp_main()
                                             uint _3499 = _shared_rq.CommittedGeometryIndex();
                                             uint _3501 = _shared_rq.CommittedPrimitiveIndex();
 #else /* LARP_COMMITTED_GUARD */
-                                            float _3491 = 0.0f;
                                             bool _3492 = false;
                                             float2 _3493 = float2(0.0f, 0.0f);
                                             float2 _3495 = float2(0.0f, 0.0f);
@@ -5734,7 +5723,6 @@ void comp_main()
                                             uint _3501 = 0u;
                                             [branch] if (_3489 == 1u)
                                             {
-                                                _3491 = _shared_rq.CommittedRayT();
                                                 _3492 = _shared_rq.CommittedTriangleFrontFace();
                                                 _3493 = _shared_rq.CommittedTriangleBarycentrics();
                                                 _3495 = _shared_rq.CommittedTriangleBarycentrics();
@@ -6028,8 +6016,8 @@ void comp_main()
                                                     if (_3588)
                                                     {
                                                         uint _3605 = _shared_rq.CommittedStatus();
-#ifndef LARP_COMMITTED_GUARD
                                                         float _3607 = _shared_rq.CommittedRayT();
+#ifndef LARP_COMMITTED_GUARD
                                                         bool _3608 = _shared_rq.CommittedTriangleFrontFace();
                                                         float2 _3609 = _shared_rq.CommittedTriangleBarycentrics();
                                                         float2 _3611 = _shared_rq.CommittedTriangleBarycentrics();
@@ -6038,7 +6026,6 @@ void comp_main()
                                                         uint _3615 = _shared_rq.CommittedGeometryIndex();
                                                         uint _3617 = _shared_rq.CommittedPrimitiveIndex();
 #else /* LARP_COMMITTED_GUARD */
-                                                        float _3607 = 0.0f;
                                                         bool _3608 = false;
                                                         float2 _3609 = float2(0.0f, 0.0f);
                                                         float2 _3611 = float2(0.0f, 0.0f);
@@ -6048,7 +6035,6 @@ void comp_main()
                                                         uint _3617 = 0u;
                                                         [branch] if (_3605 == 1u)
                                                         {
-                                                            _3607 = _shared_rq.CommittedRayT();
                                                             _3608 = _shared_rq.CommittedTriangleFrontFace();
                                                             _3609 = _shared_rq.CommittedTriangleBarycentrics();
                                                             _3611 = _shared_rq.CommittedTriangleBarycentrics();
@@ -7620,15 +7606,7 @@ void comp_main()
                             if (_5736)
                             {
                                 uint _5747 = _shared_rq.CommittedStatus();
-#ifndef LARP_COMMITTED_GUARD
                                 float _5749 = _shared_rq.CommittedRayT();
-#else /* LARP_COMMITTED_GUARD */
-                                float _5749 = 0.0f;
-                                [branch] if (_5747 == 1u)
-                                {
-                                    _5749 = _shared_rq.CommittedRayT();
-                                }
-#endif /* LARP_COMMITTED_GUARD */
                                 _5750 = _5747 == 1u;
                                 _5751 = _5749;
                             }
