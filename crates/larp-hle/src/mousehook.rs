@@ -42,6 +42,8 @@ const HUD_STD_STATE_VFN: usize = 0x04df_8430;
 const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): weapon / equipment / radio wheel
 const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
+const HUD_CELLPHONE: u32 = 0xc44a_10d7; // joaat("hud_cellphone") (`51-larp-battlemage 6cd5fbf`)
+const HUD_PHONE: u32 = 0x515f_8e76; // joaat("hud_phone") (`51-larp-battlemage 6cd5fbf`)
 
 /// Opt-in camera FOV handoff hook (`LARP_FOV_ZOOM=1`, `57-larp-more-better` PR #25 `e747ec0`).
 const FOV_PUBLISH_CALL: usize = 0x00c6_cb20;
@@ -618,6 +620,58 @@ fn fov_zoom_scale(raw_sx: f32, raw_sy: f32) -> (f32, f32) {
     }
 }
 
+/// Returns `(base, entries, count)` for the active in-play HUD table when the
+/// title is not paused, a local player exists, and neither pause nor shop menu
+/// is covering the screen (`51-larp-battlemage 6cd5fbf`).
+fn active_hud_table() -> Option<(usize, u64, usize)> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let base = {
+        let p = PAUSE_BASE.load(Ordering::Acquire);
+        if p != 0 {
+            p
+        } else {
+            let b = BASE.load(Ordering::Acquire);
+            if b != 0 { b } else { crate::vehicle::image_base() }
+        }
+    };
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: `PAUSE_BASE`/`BASE`/`vehicle::image_base()` is set only for verified build 1.0.2.1.
+    unsafe {
+        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
+            || *((base + USER_PAUSE) as *const u8) != 0
+            || *((base + MENU_PAUSE) as *const u8) != 0
+            || *((base + SYS_PAUSE) as *const u8) != 0
+            || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
+        {
+            return None;
+        }
+        let (entries, count) = hud_table(base)?;
+        if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
+            || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
+        {
+            return None;
+        }
+        Some((base, entries, count))
+    }
+}
+
+/// Whether the title's in-game cellphone HUD (`hud_cellphone` or `hud_phone`)
+/// is currently open (`W12E-5d`, `51-larp-battlemage 6cd5fbf`).
+pub fn is_phone_open() -> bool {
+    let Some((base, entries, count)) = active_hud_table() else {
+        return false;
+    };
+    // SAFETY: `active_hud_table()` validated `base`, `entries`, and `count`.
+    unsafe {
+        hud_comp_visible(base, entries, count, HUD_CELLPHONE)
+            || hud_comp_visible(base, entries, count, HUD_PHONE)
+    }
+}
+
 /// Whether the title shows its weapon / equipment / radio wheel
 /// (`hud_quick_select`), and no pause or shop menu.
 pub fn is_radial_wheel_active() -> bool {
@@ -727,5 +781,22 @@ mod turn_callback_tests {
         notify_turn_with(Some(record), || Some(42), true);
         notify_turn_with(Some(record), || Some(43), false);
         assert_eq!(*RECORDED.lock().unwrap_or_else(|e| e.into_inner()), vec![(42, true), (43, false)]);
+    }
+
+    #[test]
+    fn phone_hud_hashes_match_rage_joaat() {
+        fn joaat(s: &str) -> u32 {
+            let mut h: u32 = 0;
+            for b in s.bytes() {
+                h = h.wrapping_add(u32::from(b.to_ascii_lowercase()));
+                h = h.wrapping_add(h << 10);
+                h ^= h >> 6;
+            }
+            h = h.wrapping_add(h << 3);
+            h ^= h >> 11;
+            h.wrapping_add(h << 15)
+        }
+        assert_eq!(HUD_CELLPHONE, joaat("hud_cellphone"));
+        assert_eq!(HUD_PHONE, joaat("hud_phone"));
     }
 }

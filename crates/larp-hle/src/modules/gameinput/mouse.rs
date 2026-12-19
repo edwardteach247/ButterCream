@@ -1131,6 +1131,27 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         about: "Independent analog RT ramp key (starts at 50%, ramps smoothly for precision triggers).",
         default_text: "O",
     },
+    ControlMeta {
+        key: "horn",
+        aliases: &[],
+        label: "Horn (in vehicle)",
+        about: "Vehicle horn (LS) while driving (`W11E++-3`, `62-linkoarts 65be3a3`).",
+        default_text: "G",
+    },
+    ControlMeta {
+        key: "headlights",
+        aliases: &[],
+        label: "Headlights (in vehicle)",
+        about: "Toggle vehicle headlights while driving (`W11E++-3`, `62-linkoarts 65be3a3`).",
+        default_text: "H",
+    },
+    ControlMeta {
+        key: "nitrous",
+        aliases: &[],
+        label: "Nitrous (in vehicle)",
+        about: "Vehicle nitrous boost (LS with throttle held) while driving (`W11E++-3`, `62-linkoarts 65be3a3`).",
+        default_text: "N",
+    },
 ];
 
 const MB_LEFT: u32 = 1 << 0;
@@ -1172,10 +1193,11 @@ struct Bindings {
     /// Independent analog LT/RT ramp keys (`01-vodka`, defaults `U` / `O`).
     analog_lt_vk: u8,
     analog_rt_vk: u8,
-    /// Optional vehicle-only keys (`#6495`, `#6718`, `27-cnf-kittygasm ee95dcd`).
+    /// Optional vehicle-only keys (`#6495`, `#6718`, `27-cnf-kittygasm ee95dcd`, `62-linkoarts 65be3a3`).
     horn_vks: Vec<u8>,
     radio_vks: Vec<u8>,
     headlights_vks: Vec<u8>,
+    nitrous_vks: Vec<u8>,
     /// Target in-game controller layout for layout-aware vehicle headlights (`#6495`).
     pad_layout: PadLayout,
 }
@@ -1669,19 +1691,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         },
         analog_lt_vk: single_key(&["analog_lt", "analoglt"], b'U'),
         analog_rt_vk: single_key(&["analog_rt", "analogrt"], b'O'),
-        horn_vks: {
-            let mut v = Vec::new();
-            for name in ["horn"] {
-                if let Some(raw) = custom.get(name) {
-                    let trimmed = raw.trim();
-                    if !trimmed.eq_ignore_ascii_case("none") && !trimmed.eq_ignore_ascii_case("unbound") {
-                        v = trimmed.split(',').filter_map(|p| parse_vk(p.trim())).collect();
-                    }
-                    break;
-                }
-            }
-            v
-        },
+        horn_vks: key_for(&["horn"], b'G'),
         radio_vks: {
             let mut v = Vec::new();
             for name in ["radio_wheel", "radiowheel"] {
@@ -1695,19 +1705,8 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
             }
             v
         },
-        headlights_vks: {
-            let mut v = Vec::new();
-            for name in ["headlights"] {
-                if let Some(raw) = custom.get(name) {
-                    let trimmed = raw.trim();
-                    if !trimmed.eq_ignore_ascii_case("none") && !trimmed.eq_ignore_ascii_case("unbound") {
-                        v = trimmed.split(',').filter_map(|p| parse_vk(p.trim())).collect();
-                    }
-                    break;
-                }
-            }
-            v
-        },
+        headlights_vks: key_for(&["headlights"], b'H'),
+        nitrous_vks: key_for(&["nitrous"], b'N'),
         pad_layout,
     }
 }
@@ -2402,6 +2401,7 @@ pub(super) fn discard_motion() {
     *DRAG_RS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState::default();
     *ANALOG_TRIM.lock().unwrap_or_else(|e| e.into_inner()) = AnalogTrim::default();
+    VEHICLE_MENU_FLICK.lock().unwrap_or_else(|e| e.into_inner()).reset();
     crate::mousehook::clear_motion();
     let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
     f.vx = 0.0;
@@ -3578,6 +3578,117 @@ fn eval_buttons(
     eval_buttons_latched(cfg, keys, mb, seat, driving, cinematic, false, false, direct_active)
 }
 
+/// `W12E-5a` (`46-ravana 440c559d` + `c49e1d65`): vehicle radio & vehicle menu
+/// flick-based right-stick navigation and shoulder-button station stepping
+/// (`RAVANA_VEHICLE_MENU`, default ON; `0`/`off`/`false`/`no` keeps stock wheel
+/// pointer & triggers). Strictly distinguishes `Q` / D-pad-Left vehicle/radio
+/// menu from `Tab` / `LB` 360-degree car weapon & item wheel.
+const FLICK_COUNTS: f32 = 140.0;
+const FLICK_PUSH_US: u64 = 120_000;
+const FLICK_REST_US: u64 = 150_000;
+const FLICK_FORGET_US: u64 = 250_000;
+
+fn parse_vehicle_menu_env(raw: Option<&str>) -> bool {
+    !raw.map(str::trim).is_some_and(|v| {
+        ["0", "off", "false", "no"]
+            .iter()
+            .any(|w| v.eq_ignore_ascii_case(w))
+    })
+}
+
+fn ravana_vehicle_menu_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_vehicle_menu_env(std::env::var("RAVANA_VEHICLE_MENU").ok().as_deref()))
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct VehicleMenuFlick {
+    gathered: (f32, f32),
+    gathered_at: u64,
+    pushing: Option<((f32, f32), u64)>,
+    resting_until: u64,
+}
+
+impl VehicleMenuFlick {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Takes raw `(dx, dy)` (right and down) at `now_us`; returns right-stick `(rx, ry)`.
+    fn step(&mut self, dx: f32, dy: f32, now_us: u64) -> (f32, f32) {
+        if let Some((stick, started)) = self.pushing {
+            if now_us < started.saturating_add(FLICK_PUSH_US) {
+                return stick;
+            }
+            self.pushing = None;
+            self.resting_until = started.saturating_add(FLICK_PUSH_US + FLICK_REST_US);
+            self.gathered = (0.0, 0.0);
+        }
+        if now_us < self.resting_until {
+            self.gathered = (0.0, 0.0);
+            return (0.0, 0.0);
+        }
+        if self.gathered != (0.0, 0.0) && now_us.saturating_sub(self.gathered_at) > FLICK_FORGET_US {
+            self.gathered = (0.0, 0.0);
+        }
+        if dx != 0.0 || dy != 0.0 {
+            self.gathered.0 += dx;
+            self.gathered.1 -= dy; // mouse up (-dy) -> stick up (+ry)
+            self.gathered_at = now_us;
+        }
+        let (gx, gy) = self.gathered;
+        if gx.hypot(gy) >= FLICK_COUNTS {
+            let stick = if gx.abs() >= gy.abs() {
+                (gx.signum(), 0.0)
+            } else {
+                (0.0, gy.signum())
+            };
+            self.gathered = (0.0, 0.0);
+            self.pushing = Some((stick, now_us));
+            return stick;
+        }
+        (0.0, 0.0)
+    }
+}
+
+static VEHICLE_MENU_FLICK: Mutex<VehicleMenuFlick> = Mutex::new(VehicleMenuFlick {
+    gathered: (0.0, 0.0),
+    gathered_at: 0,
+    pushing: None,
+    resting_until: 0,
+});
+
+/// True ONLY for the car/bike/boat radio & vehicle menu (`Q` or D-pad Left while
+/// `wheel_open`), leaving `Tab`/`LB` 360-degree weapon/item wheel, aircraft, and
+/// on-foot wheels untouched (`46-ravana c49e1d65`).
+fn vehicle_menu_active(
+    enabled: bool,
+    seat: Seat,
+    wheel_open: bool,
+    radio_latched: bool,
+    dpad_left_held: bool,
+    lb_held: bool,
+) -> bool {
+    enabled
+        && wheel_open
+        && matches!(
+            seat,
+            Seat::Driver | Seat::BikeDriver | Seat::BoatDriver | Seat::Passenger
+        )
+        && (radio_latched || dpad_left_held)
+        && !lb_held
+}
+
+/// Applies one scroll-wheel notch on the vehicle radio menu (`LEFT_SHOULDER` up,
+/// `RIGHT_SHOULDER` down) without releasing held triggers (`46-ravana 440c559d`).
+fn apply_vehicle_menu_scroll(wheel: i32, buttons: &mut u32) {
+    if wheel > 0 {
+        *buttons |= LEFT_SHOULDER;
+    } else if wheel < 0 {
+        *buttons |= RIGHT_SHOULDER;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_buttons_latched(
     cfg: &Bindings,
@@ -3608,13 +3719,18 @@ fn eval_buttons_latched(
         .filter(|&&(vk, _)| {
             !(lean_active && is_lean_key(vk))
                 && !(handbrake_active && vk == cfg.handbrake_vk)
-                && !(in_vehicle && (cfg.horn_vks.contains(&vk) || cfg.headlights_vks.contains(&vk)))
+                && !(in_vehicle
+                    && (cfg.horn_vks.contains(&vk)
+                        || cfg.headlights_vks.contains(&vk)
+                        || cfg.nitrous_vks.contains(&vk)))
                 && !(radio_active && cfg.radio_vks.contains(&vk))
                 && bound_vk_held(keys, mb, vk)
         })
         .fold(0u32, |all, &(_, bit)| all | bit);
     if in_vehicle {
-        if any_bound_vk_held(keys, mb, &cfg.horn_vks) {
+        if any_bound_vk_held(keys, mb, &cfg.horn_vks)
+            || any_bound_vk_held(keys, mb, &cfg.nitrous_vks)
+        {
             buttons |= LEFT_STICK;
         }
         if any_bound_vk_held(keys, mb, &cfg.headlights_vks) {
@@ -3636,7 +3752,10 @@ fn eval_buttons_latched(
         cfg.buttons.iter().any(|&(k, _)| k == vk)
             || cfg.focus_vks.contains(&vk)
             || (handbrake_active && cfg.handbrake_vk == vk)
-            || (in_vehicle && (cfg.horn_vks.contains(&vk) || cfg.headlights_vks.contains(&vk)))
+            || (in_vehicle
+                && (cfg.horn_vks.contains(&vk)
+                    || cfg.headlights_vks.contains(&vk)
+                    || cfg.nitrous_vks.contains(&vk)))
             || (radio_active && cfg.radio_vks.contains(&vk))
             || (direct_active && cfg.right_stick_mouse_vk == vk)
             || cfg.left_trigger_vk == vk
@@ -3857,6 +3976,22 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         apply_soft_trigger(true, soft_trigger_scale(), &mut left_trigger, &mut right_trigger);
     }
 
+    let dpad_left_held = cfg
+        .buttons
+        .iter()
+        .any(|&(vk, bit)| bit == LEFT && bound_vk_held(keys, mb, vk));
+    let veh_menu = vehicle_menu_active(
+        ravana_vehicle_menu_enabled(),
+        seat,
+        wheel_open,
+        radio_latched,
+        dpad_left_held,
+        lb_key_held(&cfg, keys, mb),
+    );
+    if !veh_menu {
+        VEHICLE_MENU_FLICK.lock().unwrap_or_else(|e| e.into_inner()).reset();
+    }
+
     // `#3931`: Scroll-wheel sniper scope zoom when aiming a scoped rifle on foot.
     let scope_wheel = SCOPE_WHEEL_ACCUM.swap(0, Ordering::Relaxed);
     let zooming_scope = SCOPE_WHEEL_ZOOM.load(Ordering::Relaxed)
@@ -3881,7 +4016,12 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else {
         SCOPE_ZOOM.lock().unwrap_or_else(|e| e.into_inner()).reset();
         let wheel = wheel_press();
-        if wheel > 0 && !up_bound {
+        if veh_menu {
+            // `46-ravana 440c559d`: step vehicle radio stations via LB/RB without touching accelerator.
+            if (wheel > 0 && !up_bound) || (wheel < 0 && !down_bound) {
+                apply_vehicle_menu_scroll(wheel, &mut buttons);
+            }
+        } else if wheel > 0 && !up_bound {
             buttons |= LEFT;
         } else if wheel < 0 && !down_bound {
             buttons |= RIGHT;
@@ -3903,17 +4043,20 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &mut right_trigger,
             &mut left_y,
         );
-        // `#6034`: On bikes/boats where Shift/Ctrl lean, let a lean key bound to B close the phone.
+        // `#6034` + `W12E-5d` (`51-larp-battlemage 6cd5fbf`): On bikes/boats where
+        // Shift/Ctrl lean, let a lean key bound to B close the phone whenever either
+        // the live HUD cellphone table (`HUD_CELLPHONE`/`HUD_PHONE`) or `WHEEL_PHONE` says it is open.
         let lean_active = matches!(seat, Seat::BikeDriver | Seat::BoatDriver) && !cinematic;
         if lean_active && WHEEL_PHONE_BACK.load(Ordering::Relaxed) {
             let up_held = cfg.buttons.iter().any(|&(vk, bit)| bit == UP && bound_vk_held(keys, mb, vk));
-            let phone_open = WHEEL_PHONE.lock().unwrap_or_else(|e| e.into_inner()).step(
+            let tracked_phone = WHEEL_PHONE.lock().unwrap_or_else(|e| e.into_inner()).step(
                 Instant::now(),
                 true,
                 up_held,
                 phone_input_held(&cfg, keys, mb),
                 wheel_phone_back_held(&cfg, keys),
             );
+            let phone_open = tracked_phone || crate::mousehook::is_phone_open();
             apply_wheel_phone_back(&cfg, keys, phone_open, &mut buttons, &mut left_y);
         } else {
             WHEEL_PHONE
@@ -3996,6 +4139,12 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         let next = drag_step(cur, dx, dy, DRAG_RANGE_COUNTS / sens.sqrt(), invert_y);
         *pos = Some(next);
         drag_output(next)
+    } else if veh_menu {
+        // `46-ravana 440c559d`: discrete flicks on the vehicle radio/vehicle menu.
+        VEHICLE_MENU_FLICK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .step(dx, dy, super::now())
     } else if !rs_mouse_held && crate::mousehook::camera_live() {
         (0.0, 0.0)
     } else {
@@ -4006,6 +4155,14 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // unit circle so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
     if rx == 0.0 && ry == 0.0 {
         (rx, ry) = keyboard_right_stick(&cfg, keys, mb);
+    }
+    // `46-ravana 440c559d`: Up/Down arrows push right stick vertically on every wheel
+    // so vehicle/radio menu tabs have keyboard navigation.
+    if wheel_open && rx == 0.0 && ry == 0.0 {
+        let ay = on(0x26) - on(0x28);
+        if ay != 0.0 {
+            ry = ay;
+        }
     }
     // During lock-pick/hot-wire minigames (`minigame_active`), Arrow keys also drive the
     // right stick cleanly when mouse/IJKL are idle.
@@ -4099,6 +4256,7 @@ mod tests {
             horn_vks: Vec::new(),
             radio_vks: Vec::new(),
             headlights_vks: Vec::new(),
+            nitrous_vks: Vec::new(),
             pad_layout: PadLayout::Classic,
         }
     }
@@ -4521,5 +4679,54 @@ mod tests {
         assert_eq!(scans, 1);
         assert!(!probe.active(30_000_000, || Some(0x1000), |_| { scans += 1; Some(false) }, || true));
         assert!(!probe.active(31_000_000, || Some(0x1000), |_| { scans += 1; Some(true) }, || true));
+    }
+
+    #[test]
+    fn ravana_vehicle_menu_flicks_scroll_stations_and_nitrous_defaults() {
+        // `W12E-5a`: Flick pushes along dominant axis for 120 ms, rests 150 ms dropping motion,
+        // and forgets sub-threshold drift after 250 ms.
+        let mut flick = VehicleMenuFlick::default();
+        assert_eq!(flick.step(10.0, -60.0, 1_000), (0.0, 0.0));
+        assert_eq!(flick.step(10.0, -100.0, 2_000), (0.0, 1.0));
+        assert_eq!(flick.step(0.0, 0.0, 2_000 + FLICK_PUSH_US - 1), (0.0, 1.0));
+        assert_eq!(flick.step(0.0, -400.0, 2_000 + FLICK_PUSH_US), (0.0, 0.0));
+        assert_eq!(
+            flick.step(0.0, -400.0, 2_000 + FLICK_PUSH_US + FLICK_REST_US - 1),
+            (0.0, 0.0)
+        );
+        let after = 2_000 + FLICK_PUSH_US + FLICK_REST_US;
+        assert_eq!(flick.step(141.0, 5.0, after), (1.0, 0.0));
+        let mut slow = VehicleMenuFlick::default();
+        assert_eq!(slow.step(100.0, 0.0, 1_000), (0.0, 0.0));
+        assert_eq!(slow.step(0.0, 0.0, 400_000), (0.0, 0.0));
+        assert_eq!(slow.step(100.0, 0.0, 400_001), (0.0, 0.0));
+
+        // Distinguishes Q / D-pad-Left vehicle/radio menu from Tab / LB weapon wheel and aircraft/foot.
+        assert!(vehicle_menu_active(true, Seat::Driver, true, true, false, false));
+        assert!(vehicle_menu_active(true, Seat::Passenger, true, false, true, false));
+        assert!(!vehicle_menu_active(true, Seat::Driver, true, false, false, true)); // Tab/LB weapon wheel
+        assert!(!vehicle_menu_active(true, Seat::AircraftPilot, true, true, true, false));
+        assert!(!vehicle_menu_active(true, Seat::None, true, false, true, false));
+        assert!(!vehicle_menu_active(false, Seat::Driver, true, true, true, false));
+
+        // Scroll wheel steps stations on LB/RB without touching accelerator trigger.
+        let mut btns = 0u32;
+        apply_vehicle_menu_scroll(120, &mut btns);
+        assert_eq!(btns, LEFT_SHOULDER);
+        btns = 0;
+        apply_vehicle_menu_scroll(-120, &mut btns);
+        assert_eq!(btns, RIGHT_SHOULDER);
+
+        // `W11E++-3`: Nitrous (N), Horn (G), and Headlights (H) default cleanly while driving.
+        let defaults = build_bindings(&HashMap::new());
+        assert_eq!(defaults.nitrous_vks, vec![b'N']);
+        assert_eq!(defaults.horn_vks, vec![b'G']);
+        assert_eq!(defaults.headlights_vks, vec![b'H']);
+        assert_eq!(eval_buttons(&defaults, &[ks(b'N')], 0, Seat::Driver, true, false, false), LEFT_STICK);
+        assert_eq!(eval_buttons(&defaults, &[ks(b'G')], 0, Seat::Driver, true, false, false), LEFT_STICK);
+        assert_eq!(eval_buttons(&defaults, &[ks(b'H')], 0, Seat::Driver, true, false, false), X);
+        // Explicit `none` clears defaults.
+        let cleared = build_bindings(&parse_ini_text("nitrous = none\nhorn = none\nheadlights = none\n"));
+        assert!(cleared.nitrous_vks.is_empty() && cleared.horn_vks.is_empty() && cleared.headlights_vks.is_empty());
     }
 }

@@ -5257,13 +5257,105 @@ impl State {
     fn flush_draw_counts(&mut self) {
         let d = std::mem::replace(&mut self.local_drawn, 0);
         if d != 0 {
-            DRAWN.fetch_add(u64::from(d), Ordering::Relaxed);
+            let total = DRAWN.fetch_add(u64::from(d), Ordering::Relaxed) + u64::from(d);
+            note_draw_frame(crate::frame::current(), total);
         }
         let c = std::mem::replace(&mut self.local_dispatched, 0);
         if c != 0 {
             DISPATCHED.fetch_add(u64::from(c), Ordering::Relaxed);
         }
     }
+}
+
+/// Frames with at most this many draws are fullscreen movies or loading screens
+/// (`W11A++-16`, `L7-slaktarnvi fc59215`; gameplay renders thousands of draws).
+const QUIET_FRAME_DRAWS: u64 = 300;
+static QUIET_FRAME_SEEN: AtomicU64 = AtomicU64::new(u64::MAX);
+static QUIET_DRAWS_AT_START: AtomicU64 = AtomicU64::new(0);
+static LAST_FRAME_DRAWS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn note_draw_frame(frame: u64, drawn: u64) {
+    let seen = QUIET_FRAME_SEEN.load(Ordering::Relaxed);
+    if seen != frame
+        && QUIET_FRAME_SEEN
+            .compare_exchange(seen, frame, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let start = QUIET_DRAWS_AT_START.swap(drawn, Ordering::Relaxed);
+        if seen != u64::MAX {
+            LAST_FRAME_DRAWS.store(drawn.saturating_sub(start), Ordering::Relaxed);
+        }
+    }
+}
+
+/// Whether the previous completed frame was a quiet fullscreen movie/loading
+/// frame (`<= 300` draws). Used by ultrawide Bink pillarboxing (`W11A++-16`)
+/// and F9 `LowGate` loading detection (`W11E+-1-wire`).
+pub(crate) fn is_quiet_frame() -> bool {
+    LAST_FRAME_DRAWS.load(Ordering::Relaxed) <= QUIET_FRAME_DRAWS
+}
+
+/// Opt-out for ultrawide 21:9/32:9 fullscreen Bink pillarboxing (`LARP_BINK_PILLARBOX=0`).
+fn bink_pillarbox_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_BINK_PILLARBOX")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| {
+                ["0", "off", "false", "no"]
+                    .iter()
+                    .any(|w| v.eq_ignore_ascii_case(w))
+            })
+    })
+}
+
+/// Returns `(left, width)` for a centered 16:9 viewport inside a wider ultrawide
+/// target (`21:9`, `32:9`), or `None` when the target is 16:9 or narrower.
+fn centred_16_9_viewport(target: (f32, f32)) -> Option<(f32, f32)> {
+    let (w, h) = target;
+    if h <= 0.0 || w / h <= 16.0 / 9.0 + 0.01 {
+        return None;
+    }
+    let width = (h * 16.0 / 9.0).round();
+    Some((((w - width) / 2.0).round(), width))
+}
+
+/// Detects fullscreen Bink video SRV descriptors: either a 3-plane YUV `R8_UNORM`
+/// (`61`) / `R8_TYPELESS` (`60`) trio (1 full-res 16:9 luma plane >= 640x360 plus
+/// >= 2 half-resolution chroma planes within 32 px padding) or a 16:9 `NV12`/`YUY2`
+/// (`103`/`107`) video surface.
+fn srvs_look_like_bink_movie(srvs: &[(u32, u32, i32)]) -> bool {
+    let mut luma: Option<(u32, u32)> = None;
+    for &(w, h, fmt) in srvs {
+        if w < 640 || h < 360 {
+            continue;
+        }
+        let aspect = w as f32 / h as f32;
+        if !(1.70..=1.86).contains(&aspect) {
+            continue;
+        }
+        if matches!(fmt, 103 | 107) {
+            return true;
+        }
+        if matches!(fmt, 60 | 61) && luma.is_none_or(|(lw, lh)| w * h > lw * lh) {
+            luma = Some((w, h));
+        }
+    }
+    let Some((yw, yh)) = luma else {
+        return false;
+    };
+    let (half_w, half_h) = (yw / 2, yh / 2);
+    let chroma_planes = srvs
+        .iter()
+        .filter(|&&(w, h, fmt)| {
+            matches!(fmt, 60 | 61)
+                && w.abs_diff(half_w) <= 32
+                && h.abs_diff(half_h) <= 32
+        })
+        .count();
+    chroma_planes >= 2
 }
 
 /// Draws run on the host so far.
@@ -20365,6 +20457,7 @@ impl State {
                 };
                 if self.hud_viewport().is_none()
                     && !(count == 3 && instances == 1 && self.native_frontend_viewport().is_some())
+                    && !(is_quiet_frame() && larp_core::NATIVE_OUTPUT.get().is_some())
                     && self.try_direct_mdei(list, p, 0, false, [count, instances, from, first_instance, 0])
                 {
                     return;
@@ -20431,6 +20524,11 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
+            let movie = if hud.is_none() && frontend.is_none() {
+                self.movie_in_shape(list)
+            } else {
+                None
+            };
             // SAFETY: an open list with everything set.
             if prepared.is_some_and(|p| p.any_stores) {
                 list.bump_indirect_epoch();
@@ -20445,7 +20543,7 @@ impl State {
             };
             self.pass_has_drawn = true;
             if hud.is_some() { self.emit_scissors(list, &self.scissors); }
-            if frontend.is_some() {
+            if frontend.is_some() || movie.is_some() {
                 self.emit_viewports(list, &self.viewports);
             }
             #[cfg(feature = "diagnostics")]
@@ -20556,6 +20654,80 @@ impl State {
             self.hud_radar_group = 2;
         }
         crate::hud_layout::viewport(*viewport, minimap || radar_group)
+    }
+
+    /// `W11A++-16` (`L7-slaktarnvi fc59215`): pillar-boxes fullscreen Bink movies
+    /// to a centered 16:9 viewport with black sidebars on native ultrawide outputs
+    /// (`21:9` / `32:9`) during quiet frames (`<= 300` draws), leaving in-world TV
+    /// movies untouched.
+    fn movie_in_shape(&self, list: &HostList) -> Option<D3D12_VIEWPORT> {
+        if !bink_pillarbox_enabled() {
+            return None;
+        }
+        larp_core::NATIVE_OUTPUT.get()?;
+        note_draw_frame(crate::frame::current(), DRAWN.load(Ordering::Relaxed));
+        if !is_quiet_frame() || self.depth != 0 {
+            return None;
+        }
+        let &[target] = self.targets.as_slice() else {
+            return None;
+        };
+        let resource = crate::resource::host_copy_made(target as This)?;
+        // SAFETY: shared host copy remains live for this query.
+        let desc = unsafe { resource.texture.GetDesc() };
+        let (width, height) = (desc.Width as f32, desc.Height as f32);
+        let [viewport] = self.viewports.as_slice() else {
+            return None;
+        };
+        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height)
+            != (0.0, 0.0, width, height)
+        {
+            return None;
+        }
+        let (left, inner) = centred_16_9_viewport((width, height))?;
+        let mut srvs: [(u32, u32, i32); 16] = [(0, 0, 0); 16];
+        let mut srv_n = 0usize;
+        for root in self.roots_ref(false) {
+            let Root::Table(table) = *root else { continue };
+            for k in 0..8u64 {
+                if srv_n >= srvs.len() {
+                    break;
+                }
+                let Some(View::Shader(source, _)) =
+                    table.checked_add(32 * k).and_then(crate::descriptor::view)
+                else {
+                    continue;
+                };
+                if let Some(copy) = crate::resource::host_copy_made(source as This) {
+                    // SAFETY: shared host copy remains live for this query.
+                    let d = unsafe { copy.texture.GetDesc() };
+                    srvs[srv_n] = (d.Width as u32, d.Height, d.Format.0);
+                    srv_n += 1;
+                }
+            }
+        }
+        if !srvs_look_like_bink_movie(&srvs[..srv_n]) {
+            return None;
+        }
+        let rtv = *self.scratch.rtvs.first()?;
+        let right = left + inner;
+        let sides = [
+            RECT { left: 0, top: 0, right: left as i32, bottom: height as i32 },
+            RECT { left: right as i32, top: 0, right: width as i32, bottom: height as i32 },
+        ];
+        // SAFETY: open list; target RTV handle was bound on this pass.
+        unsafe { list.list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0], Some(&sides)) };
+        let shown = D3D12_VIEWPORT { TopLeftX: left, Width: inner, ..*viewport };
+        viewports(list, &[shown]);
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| {
+            tracing::info!(
+                target = format_args!("{width}x{height}"),
+                inner = format_args!("{inner}x{height}"),
+                "ultrawide: fullscreen Bink movie pillar-boxed to centered 16:9 with black sidebars"
+            );
+        });
+        Some(shown)
     }
 
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
@@ -20733,7 +20905,10 @@ impl State {
             } else {
                 (1u32, [indices, instances, first, base as u32, first_instance])
             };
-            if self.hud_viewport().is_none() && self.try_direct_mdei(list, p, exec_kind, true, args) {
+            if self.hud_viewport().is_none()
+                && !(is_quiet_frame() && larp_core::NATIVE_OUTPUT.get().is_some())
+                && self.try_direct_mdei(list, p, exec_kind, true, args)
+            {
                 return;
             }
         }
@@ -20773,6 +20948,11 @@ impl State {
                 self.set_hud_scissors(list, viewport);
                 viewports(list, &[viewport]);
             }
+            let movie = if hud.is_none() {
+                self.movie_in_shape(list)
+            } else {
+                None
+            };
             // SAFETY: an open list with everything set.
             if p.any_stores {
                 list.bump_indirect_epoch();
@@ -20797,6 +20977,8 @@ impl State {
             self.pass_has_drawn = true;
             if hud.is_some() {
                 self.emit_scissors(list, &self.scissors);
+            }
+            if hud.is_some() || movie.is_some() {
                 self.emit_viewports(list, &self.viewports);
             }
             #[cfg(feature = "diagnostics")]
@@ -29380,5 +29562,36 @@ mod r2_integration_tests {
         assert_eq!(plan.total_jobs, 4);
         assert_eq!(plan.pre_barriers.len(), 3); // 2 src + 1 dst
         assert_eq!(plan.post_barriers.len(), 1); // 1 dst
+    }
+
+    #[test]
+    fn ultrawide_bink_pillarbox_geometry_and_yuv_signature() {
+        assert_eq!(centred_16_9_viewport((3440.0, 1440.0)), Some((440.0, 2560.0)));
+        assert_eq!(centred_16_9_viewport((5120.0, 1440.0)), Some((1280.0, 2560.0)));
+        assert_eq!(centred_16_9_viewport((2560.0, 1440.0)), None);
+        assert_eq!(centred_16_9_viewport((3840.0, 2160.0)), None);
+
+        // 3-plane 1080p YUV (padded to 1088) matches Bink movie draw.
+        assert!(srvs_look_like_bink_movie(&[
+            (1920, 1088, 61),
+            (960, 544, 61),
+            (960, 544, 61),
+        ]));
+        // NV12 16:9 video matches.
+        assert!(srvs_look_like_bink_movie(&[(1920, 1080, 103)]));
+        // Single RGBA UI quad does NOT match.
+        assert!(!srvs_look_like_bink_movie(&[(3440, 1440, 28)]));
+        assert!(!srvs_look_like_bink_movie(&[(1920, 1080, 28)]));
+
+        // Quiet frame detection tracks per-frame draw counts cleanly.
+        QUIET_FRAME_SEEN.store(u64::MAX, Ordering::Relaxed);
+        QUIET_DRAWS_AT_START.store(0, Ordering::Relaxed);
+        LAST_FRAME_DRAWS.store(u64::MAX, Ordering::Relaxed);
+        assert!(!is_quiet_frame());
+        note_draw_frame(100, 5000);
+        note_draw_frame(101, 5024);
+        assert!(is_quiet_frame());
+        note_draw_frame(102, 14_024);
+        assert!(!is_quiet_frame());
     }
 }
