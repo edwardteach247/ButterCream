@@ -69,6 +69,7 @@ pub(super) mod pressure;
 mod revert;
 pub(crate) mod scene;
 mod signs;
+mod table_addr;
 mod trial;
 mod two_wave;
 mod widen;
@@ -1913,6 +1914,16 @@ impl Module {
         if passes & (LOADS | DEAD) == (LOADS | DEAD) {
             p.run(self, "narrow_raw_loads", Self::narrow_raw_loads);
             p.run(self, "reuse_local_buffer_loads", Self::reuse_local_buffer_loads);
+        }
+        if passes & (FOLD | REUSE | LOADS) == (FOLD | REUSE | LOADS)
+            && ctx.host_wave == 32
+            && ctx.is_compute
+            && !self.lane_pairs
+            && table_addr::factor_table_addr_enabled()
+        {
+            p.run(self, "factor_table_addresses", |m| {
+                m.factor_table_addresses(ctx)
+            });
         }
         if crate::emit::e3_uniform_viewid_enabled()
             && passes & FOLD != 0
