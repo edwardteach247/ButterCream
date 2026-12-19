@@ -261,15 +261,35 @@ impl Slot<'_> {
             return None;
         };
         // The old one is freed before the new one is made: never both.
+        let prev_len = kept.len();
         **kept = Vec::new();
-        **kept = vec![0; want];
+        let mut next = Vec::new();
+        if next.try_reserve_exact(want).is_err() {
+            budget.release(want);
+            return None;
+        }
+        next.resize(want, 0);
+        let _ = prev_len;
+        **kept = next;
         Some(&mut kept[..len])
+    }
+
+    /// Fallible buffer checkout returning `Err(())` on host OOM instead of aborting.
+    pub(super) fn try_get(&mut self, len: usize) -> Result<Buf<'_>, ()> {
+        if let Some(bytes) = self.try_get_kept(len) {
+            return Ok(Buf::Kept(bytes));
+        }
+        let mut fresh = Vec::new();
+        fresh.try_reserve_exact(len).map_err(|_| ())?;
+        fresh.resize(len, 0);
+        Ok(Buf::Fresh(fresh))
     }
 
     /// A buffer of exactly `len` bytes for the request: the front of the
     /// kept one (grown first if it is short, within the cap and the
     /// budget), else a fresh one, as before. A kept one's bytes are older
     /// requests'; its writer fills all of it or the request fails.
+    #[cfg(test)]
     pub(super) fn get(&mut self, len: usize) -> Buf<'_> {
         match self.try_get_kept(len) {
             Some(bytes) => Buf::Kept(bytes),

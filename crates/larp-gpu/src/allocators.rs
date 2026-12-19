@@ -55,46 +55,50 @@ fn home_keeps(kept: usize, keep_all: bool) -> bool {
 /// Keeping each thread's allocators affine to their owning thread prevents
 /// heavy render-thread allocators (which grow to peak command size forever across
 /// `Reset()`) from cross-contaminating light worker threads (`#5573`).
-struct Home<T> {
+struct Home<'a, T> {
     by_kind: Mutex<[Vec<T>; 3]>,
+    free_count: &'a AtomicUsize,
 }
 
-impl<T> Home<T> {
-    fn new() -> Self {
-        Self { by_kind: Mutex::new([Vec::new(), Vec::new(), Vec::new()]) }
+impl<'a, T> Home<'a, T> {
+    fn new(free_count: &'a AtomicUsize) -> Self {
+        Self {
+            by_kind: Mutex::new([Vec::new(), Vec::new(), Vec::new()]),
+            free_count,
+        }
     }
 
     /// Keeps `item` for a later [`Home::pop`] if [`home_keeps`] permits, else
     /// returns it so the caller drops it outside the pool lock.
-    fn keep(&self, kind: usize, item: T, keep_all: bool, free_count: &AtomicUsize) -> Option<T> {
+    fn keep(&self, kind: usize, item: T, keep_all: bool) -> Option<T> {
         let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
         if !home_keeps(by_kind[kind].len(), keep_all) {
             return Some(item);
         }
         by_kind[kind].push(item);
-        free_count.fetch_add(1, Relaxed);
+        self.free_count.fetch_add(1, Relaxed);
         None
     }
 
-    fn pop(&self, kind: usize, free_count: &AtomicUsize) -> Option<T> {
+    fn pop(&self, kind: usize) -> Option<T> {
         let item = self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].pop()?;
-        free_count.fetch_sub(1, Relaxed);
+        self.free_count.fetch_sub(1, Relaxed);
         Some(item)
     }
 
-    fn drain_all(&self, free_count: &AtomicUsize) -> Vec<T> {
+    fn drain_all(&self) -> Vec<T> {
         let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
         let mut drained = Vec::new();
         for kind in by_kind.iter_mut() {
             drained.extend(kind.drain(..));
         }
         if !drained.is_empty() {
-            free_count.fetch_sub(drained.len(), Relaxed);
+            self.free_count.fetch_sub(drained.len(), Relaxed);
         }
         drained
     }
 
-    fn trim_to(&self, keep: usize, free_count: &AtomicUsize) -> Vec<T> {
+    fn trim_to(&self, keep: usize) -> Vec<T> {
         let Ok(mut by_kind) = self.by_kind.try_lock() else {
             return Vec::new();
         };
@@ -107,11 +111,26 @@ impl<T> Home<T> {
             }
         }
         if !dropped.is_empty() {
-            free_count.fetch_sub(dropped.len(), Relaxed);
+            self.free_count.fetch_sub(dropped.len(), Relaxed);
         }
         dropped
     }
 }
+
+impl<T> Drop for Home<'_, T> {
+    fn drop(&mut self) {
+        // A returning lease or background resetter may have upgraded its `Weak`
+        // just before thread exit; account for any remaining items when the last
+        // `Arc<Home>` drops so `FREE_COUNT` never leaks (`54-opex 276b371` `#3474`).
+        let queues = self.by_kind.get_mut().unwrap_or_else(|e| e.into_inner());
+        let remaining: usize = queues.iter().map(Vec::len).sum();
+        if remaining > 0 {
+            self.free_count.fetch_sub(remaining, Relaxed);
+        }
+    }
+}
+
+type AllocatorHome = Home<'static, Arc<Pooled>>;
 
 /// Bit 31 of `Pooled::leases_and_taken`: set while this allocator is held in a
 /// thread's [`Taken`] frame cache so new lists may still be opened on it.
@@ -123,7 +142,7 @@ const TAKEN_BIT: u32 = 1u32 << 31;
 struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
-    home: Weak<Home<Arc<Pooled>>>,
+    home: Weak<AllocatorHome>,
     /// True while a command list is actively open/recording on this allocator.
     recording: AtomicBool,
     /// Packed `(taken << 31) | active_leases` — zero mutexes on open/close/drop!
@@ -222,7 +241,7 @@ pub(crate) fn ram_counts() -> [u64; 4] {
     ]
 }
 
-fn release_idle(home: &Home<Arc<Pooled>>, now: u64, idle: u64) {
+fn release_idle(home: &AllocatorHome, now: u64, idle: u64) {
     let gone: Vec<Arc<Pooled>> = {
         let mut by_kind = home.by_kind.lock().unwrap_or_else(|e| e.into_inner());
         let mut old = Vec::new();
@@ -248,7 +267,7 @@ fn release_idle_everywhere() {
         return;
     }
     let now = crate::queue::presented();
-    let homes: Vec<Arc<Home<Arc<Pooled>>>> = {
+    let homes: Vec<Arc<AllocatorHome>> = {
         let Ok(mut h) = HOMES.try_lock() else { return };
         h.retain(|w| w.strong_count() != 0);
         h.iter().filter_map(Weak::upgrade).collect()
@@ -262,9 +281,9 @@ fn release_idle_everywhere() {
 static FREE_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// Registry of live thread homes so `ram_trim_free()` can trim idle pools and
 /// prune exited threads.
-static HOMES: Mutex<Vec<Weak<Home<Arc<Pooled>>>>> = Mutex::new(Vec::new());
+static HOMES: Mutex<Vec<Weak<AllocatorHome>>> = Mutex::new(Vec::new());
 
-fn register_home(home: &Arc<Home<Arc<Pooled>>>) {
+fn register_home(home: &Arc<AllocatorHome>) {
     let mut homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
     homes.retain(|w| w.strong_count() > 0);
     homes.push(Arc::downgrade(home));
@@ -336,7 +355,7 @@ fn resetter() -> Option<&'static Arc<Resetter>> {
                             reset_now(&next);
                             let kind = next.kind;
                             if let Some(over) =
-                                home.keep(kind, next, crate::list::keep_command_memory(), &FREE_COUNT)
+                                home.keep(kind, next, crate::list::keep_command_memory())
                             {
                                 COUNTS[DROPPED].fetch_add(1, Relaxed);
                                 drop(over);
@@ -365,7 +384,7 @@ fn reset_now(pooled: &Pooled) {
 /// Opt-in `LARP_MEM`: trims free reset command allocators down to `keep` per kind
 /// across every live thread home (and prunes dead homes).
 pub(crate) fn ram_trim_free(keep: usize) -> u64 {
-    let live: Vec<Arc<Home<Arc<Pooled>>>> = {
+    let live: Vec<Arc<AllocatorHome>> = {
         let Ok(mut homes) = HOMES.try_lock() else { return 0 };
         let mut out = Vec::with_capacity(homes.len());
         homes.retain(|w| match w.upgrade() {
@@ -379,7 +398,7 @@ pub(crate) fn ram_trim_free(keep: usize) -> u64 {
     };
     let mut dropped: Vec<Arc<Pooled>> = Vec::new();
     for home in &live {
-        dropped.extend(home.trim_to(keep, &FREE_COUNT));
+        dropped.extend(home.trim_to(keep));
     }
     let n = dropped.len() as u64;
     if !dropped.is_empty() {
@@ -428,7 +447,7 @@ fn free_batch(mut batch: Vec<Arc<Pooled>>) {
         reset_now(&pooled);
         let kind = pooled.kind;
         if let Some(over) =
-            home.keep(kind, pooled, crate::list::keep_command_memory(), &FREE_COUNT)
+            home.keep(kind, pooled, crate::list::keep_command_memory())
         {
             COUNTS[DROPPED].fetch_add(1, Relaxed);
             drop(over);
@@ -473,13 +492,13 @@ pub(crate) fn drop_leases_batch(leases: Vec<Lease>) {
 struct Taken {
     frame: u64,
     by_kind: [Vec<Arc<Pooled>>; 3],
-    home: Option<Arc<Home<Arc<Pooled>>>>,
+    home: Option<Arc<AllocatorHome>>,
 }
 
 impl Taken {
-    fn home(&mut self) -> &Arc<Home<Arc<Pooled>>> {
+    fn home(&mut self) -> &Arc<AllocatorHome> {
         self.home.get_or_insert_with(|| {
-            let h = Arc::new(Home::new());
+            let h = Arc::new(Home::new(&FREE_COUNT));
             register_home(&h);
             h
         })
@@ -512,7 +531,7 @@ impl Drop for Taken {
         let home = self.home.take();
         self.let_go();
         if let Some(home) = home {
-            let drained = home.drain_all(&FREE_COUNT);
+            let drained = home.drain_all();
             drop(drained);
         }
     }
@@ -660,10 +679,10 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 fn take(
     kind: usize,
     taken: bool,
-    home: Option<&Arc<Home<Arc<Pooled>>>>,
+    home: Option<&Arc<AllocatorHome>>,
 ) -> windows::core::Result<Arc<Pooled>> {
     let kept = home.and_then(|h| {
-        h.pop(kind, &FREE_COUNT).or_else(|| {
+        h.pop(kind).or_else(|| {
             let home_weak = Arc::downgrade(h);
             let stolen = RESETTER.get().and_then(Option::as_ref).and_then(|r| {
                 let mut q = r.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -812,29 +831,29 @@ mod tests {
     #[test]
     fn home_lifo_and_free_count_accounting() {
         let count = AtomicUsize::new(0);
-        let home: Home<u32> = Home::new();
-        assert!(home.keep(DIRECT, 1, false, &count).is_none());
-        assert!(home.keep(DIRECT, 2, false, &count).is_none());
-        assert!(home.keep(COPY, 10, false, &count).is_none());
-        assert!(home.keep(COMPUTE, 20, false, &count).is_none());
+        let home: Home<'_, u32> = Home::new(&count);
+        assert!(home.keep(DIRECT, 1, false).is_none());
+        assert!(home.keep(DIRECT, 2, false).is_none());
+        assert!(home.keep(COPY, 10, false).is_none());
+        assert!(home.keep(COMPUTE, 20, false).is_none());
         assert_eq!(count.load(Relaxed), 4);
-        assert_eq!(home.pop(DIRECT, &count), Some(2));
-        assert_eq!(home.pop(DIRECT, &count), Some(1));
-        assert_eq!(home.pop(DIRECT, &count), None);
-        assert_eq!(home.pop(COPY, &count), Some(10));
-        assert_eq!(home.pop(COMPUTE, &count), Some(20));
+        assert_eq!(home.pop(DIRECT), Some(2));
+        assert_eq!(home.pop(DIRECT), Some(1));
+        assert_eq!(home.pop(DIRECT), None);
+        assert_eq!(home.pop(COPY), Some(10));
+        assert_eq!(home.pop(COMPUTE), Some(20));
         assert_eq!(count.load(Relaxed), 0);
     }
 
     #[test]
     fn home_drop_drains_and_unblocks_dead_thread_free() {
         let count = AtomicUsize::new(0);
-        let home = Arc::new(Home::<u32>::new());
+        let home = Arc::new(Home::<u32>::new(&count));
         let weak = Arc::downgrade(&home);
-        assert!(home.keep(DIRECT, 7, false, &count).is_none());
-        assert!(home.keep(COMPUTE, 8, false, &count).is_none());
+        assert!(home.keep(DIRECT, 7, false).is_none());
+        assert!(home.keep(COMPUTE, 8, false).is_none());
         assert_eq!(count.load(Relaxed), 2);
-        let drained = home.drain_all(&count);
+        let drained = home.drain_all();
         assert_eq!(drained.len(), 2);
         assert_eq!(count.load(Relaxed), 0);
         drop(home);
@@ -842,17 +861,39 @@ mod tests {
     }
 
     #[test]
+    fn dropping_home_after_late_keep_returns_free_count_to_zero() {
+        let count = AtomicUsize::new(0);
+        let home = Arc::new(Home::<u32>::new(&count));
+        let weak = Arc::downgrade(&home);
+        assert!(home.keep(DIRECT, 10, false).is_none());
+        assert!(home.keep(COPY, 20, false).is_none());
+        assert!(home.keep(COMPUTE, 30, false).is_none());
+        assert_eq!(count.load(Relaxed), 3);
+
+        // Simulate a background resetter upgrading `Weak` right before thread exit.
+        let returning = weak.upgrade().unwrap();
+        let _ = home.drain_all();
+        assert_eq!(count.load(Relaxed), 0);
+        drop(home);
+        assert!(returning.keep(DIRECT, 40, false).is_none());
+        assert_eq!(count.load(Relaxed), 1);
+        drop(returning);
+        assert_eq!(count.load(Relaxed), 0);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
     fn home_trim_caps_each_kind() {
         let count = AtomicUsize::new(0);
-        let home: Home<u32> = Home::new();
+        let home: Home<'_, u32> = Home::new(&count);
         for i in 0..5 {
-            assert!(home.keep(DIRECT, i, false, &count).is_none());
+            assert!(home.keep(DIRECT, i, false).is_none());
         }
         for i in 0..3 {
-            assert!(home.keep(COMPUTE, i, false, &count).is_none());
+            assert!(home.keep(COMPUTE, i, false).is_none());
         }
         assert_eq!(count.load(Relaxed), 8);
-        let dropped = home.trim_to(2, &count);
+        let dropped = home.trim_to(2);
         assert_eq!(dropped.len(), 4);
         assert_eq!(count.load(Relaxed), 4);
     }
@@ -912,23 +953,25 @@ mod tests {
         assert!(home_keeps(HOME_MOST + 100, true));
 
         let count = AtomicUsize::new(0);
-        let home: Home<usize> = Home::new();
+        let home: Home<'_, usize> = Home::new(&count);
         for i in 0..HOME_MOST {
-            assert!(home.keep(DIRECT, i, false, &count).is_none());
+            assert!(home.keep(DIRECT, i, false).is_none());
         }
-        assert_eq!(home.keep(DIRECT, 1000, false, &count), Some(1000));
+        assert_eq!(home.keep(DIRECT, 1000, false), Some(1000));
         assert_eq!(count.load(Relaxed), HOME_MOST);
-        assert!(home.keep(COPY, 2000, false, &count).is_none());
-        assert!(home.keep(COMPUTE, 3000, false, &count).is_none());
+        assert!(home.keep(COPY, 2000, false).is_none());
+        assert!(home.keep(COMPUTE, 3000, false).is_none());
         assert_eq!(count.load(Relaxed), HOME_MOST + 2);
-        assert_eq!(home.pop(DIRECT, &count), Some(HOME_MOST - 1));
-        assert!(home.keep(DIRECT, 4000, false, &count).is_none());
-        assert_eq!(home.drain_all(&count).len(), HOME_MOST + 2);
+        assert_eq!(home.pop(DIRECT), Some(HOME_MOST - 1));
+        assert!(home.keep(DIRECT, 4000, false).is_none());
+        assert_eq!(home.drain_all().len(), HOME_MOST + 2);
         assert_eq!(count.load(Relaxed), 0);
 
         for i in 0..(HOME_MOST * 3) {
-            assert!(home.keep(DIRECT, i, true, &count).is_none());
+            assert!(home.keep(DIRECT, i, true).is_none());
         }
         assert_eq!(count.load(Relaxed), HOME_MOST * 3);
+        drop(home);
+        assert_eq!(count.load(Relaxed), 0);
     }
 }

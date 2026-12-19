@@ -63,13 +63,17 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU64,
+    Ordering::{AcqRel, Relaxed, Release},
+};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 use windows::core::Interface;
 
 pub(crate) mod pace;
+pub(crate) mod pclstats;
 
 /// NVAPI's functions, by their numbers for `nvapi_QueryInterface`.
 const INITIALIZE: u32 = 0x0150_E828;
@@ -198,6 +202,7 @@ enum Kind {
     SubmitEnd = 3,
     PresentStart = 4,
     PresentEnd = 5,
+    PcLatencyPing = 8,
 }
 
 struct Api {
@@ -516,7 +521,9 @@ fn give() {
 }
 
 fn load() -> Result<Api, String> {
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, LoadLibraryW,
+    };
     let host = crate::host::host().ok_or("no host device")?;
     if crate::skodar::reflex_ready() || crate::slfg::reflex_ready() {
         unsafe extern "C" fn unused_mode(_: *mut c_void, _: *mut SleepMode) -> i32 {
@@ -540,12 +547,22 @@ fn load() -> Result<Api, String> {
     }
     // NVAPI is NVIDIA's: on a non-NVIDIA presenting card (e.g. AMD/Intel beside an
     // NVIDIA secondary driver), NVAPI sleep would block on the wrong adapter (`09-darner f7a3eed5`).
-    if !host.is_nvidia() && !crate::host::on_wine() {
+    let on_wine = crate::host::on_wine();
+    if !host.is_nvidia() && !on_wine {
         return Err("Reflex needs an NVIDIA card; this one is not".into());
     }
     let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
-    // SAFETY: a terminated name.
-    let module = unsafe { LoadLibraryW(name.as_ptr()) };
+    // W11A++-15: On native Windows load `nvapi64.dll` strictly from System32 so a
+    // stray DLL in the game/working directory cannot hijack NVAPI; keep bare
+    // `LoadLibraryW` under Wine so `dxvk-nvapi` still loads cleanly.
+    // SAFETY: a terminated UTF-16 DLL name.
+    let module = unsafe {
+        if on_wine {
+            LoadLibraryW(name.as_ptr())
+        } else {
+            LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
+        }
+    };
     if module.is_null() {
         return Err("no nvapi64.dll: the card's driver is not NVIDIA's".into());
     }
@@ -581,6 +598,7 @@ fn load() -> Result<Api, String> {
     if status != 0 {
         return Err(format!("NvAPI_Initialize: status {status}"));
     }
+    pclstats::init();
     let get_latency = find(GET_LATENCY, "NvAPI_D3D_GetLatency").ok().map(|f| {
         // SAFETY: `find` returned a non-null NVAPI entry matching `NvAPI_D3D_GetLatency`.
         unsafe { std::mem::transmute::<*mut c_void, GetLatency>(f) }
@@ -747,6 +765,32 @@ static OF_THEIR_OWN: AtomicU64 = AtomicU64::new(0);
 static NOT_BEGUN: AtomicU64 = AtomicU64::new(0);
 static NOT_RUN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
+static PENDING_PING: AtomicBool = AtomicBool::new(false);
+static PINGS: AtomicU64 = AtomicU64::new(0);
+
+/// Records an incoming `PC_Latency_Stats_Ping` window message so the next
+/// frame attaches [`Kind::PcLatencyPing`] to measure end-to-end PC latency (`W12E-1a`).
+pub fn handle_window_message(message: u32) -> bool {
+    let ping = pclstats::ping_message();
+    if ping != 0 && message == ping {
+        PENDING_PING.store(true, Release);
+        true
+    } else {
+        false
+    }
+}
+
+/// If the host D3D12 device is already removed, routes `what` through
+/// [`crate::host::fail`] so crash logs and process exit codes record the true
+/// `GetDeviceRemovedReason` HRESULT instead of an opaque `abort()` (`W12A-17d`).
+pub fn fail_if_device_removed(what: &str) {
+    if let Some(host) = crate::host::host_if_initialized()
+        // SAFETY: read-only D3D12 device state query on the live static host device.
+        && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
+    {
+        crate::host::fail(format_args!("{what}"));
+    }
+}
 
 fn mark(frame: u64, kind: Kind) {
     // A caller may have obtained the number just before a mode switch.
@@ -762,11 +806,13 @@ fn mark(frame: u64, kind: Kind) {
         }
         return;
     }
-    let mut marker = Marker { version: version::<Marker>(), frame, kind: kind as u32, reserved0: 0, reserved: [0; 56] };
+    let kind_raw = kind as u32;
+    let mut marker = Marker { version: version::<Marker>(), frame, kind: kind_raw, reserved0: 0, reserved: [0; 56] };
     // SAFETY: the host device and a structure of the version it names.
     if unsafe { (api.marker)(api.device as *mut c_void, &mut marker) } != 0 {
         REFUSED.fetch_add(1, Relaxed);
     }
+    pclstats::marker(kind_raw, frame);
 }
 
 /// Executes the raw driver/Streamline Reflex sleep for `frame`; returns `true` on success.
@@ -862,6 +908,10 @@ pub fn tick_begin() {
         }
     }
     mark(frame, Kind::SimulationStart);
+    if PENDING_PING.swap(false, AcqRel) {
+        mark(frame, Kind::PcLatencyPing);
+        PINGS.fetch_add(1, Relaxed);
+    }
 }
 
 /// The game tick [`tick_begin`] opened has returned.
@@ -1111,6 +1161,10 @@ impl<'a> Presentation<'a> {
         if self.pin() == 0 {
             self.clear();
             return call();
+        }
+        if PENDING_PING.swap(false, AcqRel) {
+            (self.marker)(self.frame, Kind::PcLatencyPing);
+            PINGS.fetch_add(1, Relaxed);
         }
         (self.marker)(self.frame, Kind::PresentStart);
         let result = call();
@@ -1511,5 +1565,16 @@ mod tests {
         assert_eq!(stats.total.millis(), Some((1, 13.0, 13.0)));
         // Repeated frame id does not double-count.
         assert!(aggregate_latency(std::slice::from_mut(&mut r), &mut last).is_none());
+    }
+
+    #[test]
+    fn handle_window_message_latches_only_matching_ping() {
+        pclstats::set_ping_message(0xC123);
+        PENDING_PING.store(false, Relaxed);
+        assert!(!handle_window_message(0));
+        assert!(!handle_window_message(0xC124));
+        assert!(!PENDING_PING.load(Relaxed));
+        assert!(handle_window_message(0xC123));
+        assert!(PENDING_PING.swap(false, Relaxed));
     }
 }

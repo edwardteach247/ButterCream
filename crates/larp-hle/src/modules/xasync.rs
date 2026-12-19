@@ -292,10 +292,88 @@ impl Ord for TimerEntry {
     }
 }
 
-/// Shared timer wheel for delayed `XTaskQueue` callbacks (`08-victory-xmem` `6aa2ae2`),
-/// replacing per-delayed-item OS thread spawns.
+/// Advances `now` by `delay`, clamping at the largest `Instant` representable
+/// on the host clock instead of panicking on overflow (`02-larpcity #259`).
+fn deadline_after(now: Instant, delay: Duration) -> Instant {
+    now.checked_add(delay).unwrap_or_else(|| {
+        let mut step = delay / 2;
+        let mut clamped = now;
+        while !step.is_zero() {
+            if let Some(next) = clamped.checked_add(step) {
+                clamped = next;
+            }
+            step /= 2;
+        }
+        clamped
+    })
+}
+
+struct TimerState {
+    entries: BinaryHeap<Reverse<TimerEntry>>,
+    running: bool,
+    #[cfg(test)]
+    worker_thread_id: Option<std::thread::ThreadId>,
+    #[cfg(test)]
+    worker_spawns: usize,
+    #[cfg(test)]
+    shutdown: bool,
+    #[cfg(test)]
+    fail_once: bool,
+}
+
+impl TimerState {
+    fn new() -> Self {
+        Self {
+            entries: BinaryHeap::new(),
+            running: false,
+            #[cfg(test)]
+            worker_thread_id: None,
+            #[cfg(test)]
+            worker_spawns: 0,
+            #[cfg(test)]
+            shutdown: false,
+            #[cfg(test)]
+            fail_once: false,
+        }
+    }
+}
+
+/// Respawns the timer worker outside `state` if it unwinds or exits while
+/// deadlines remain queued (`02-larpcity 48c22fed5 #259`).
+struct WorkerExit(Arc<TimerWheel>);
+
+impl Drop for WorkerExit {
+    fn drop(&mut self) {
+        let respawn = {
+            let mut state = lock(&self.0.state);
+            #[cfg(test)]
+            let stopped = state.shutdown;
+            #[cfg(not(test))]
+            let stopped = false;
+            if !stopped && !state.entries.is_empty() {
+                state.running = true;
+                true
+            } else {
+                state.running = false;
+                false
+            }
+        };
+        if !respawn {
+            return;
+        }
+        if let Err(err) = self.0.spawn_worker() {
+            lock(&self.0.state).running = false;
+            tracing::error!("xasync: failed to respawn delay timer worker after unwind: {err}");
+        }
+    }
+}
+
+/// Shared timer wheel for delayed `XTaskQueue` callbacks (`08-victory-xmem 6aa2ae2`,
+/// hardened by `02-larpcity 48c22fed5 #259`): keeps the timer thread strictly for
+/// waiting on deadlines by offloading title-executing deliveries to [`POOL`] and
+/// respawning on unwind if entries remain.
 struct TimerWheel {
-    entries: Mutex<BinaryHeap<Reverse<TimerEntry>>>,
+    state: Mutex<TimerState>,
     wake: Condvar,
 }
 
@@ -304,45 +382,62 @@ static NEXT_TIMER_SEQ: AtomicU64 = AtomicU64::new(0);
 static NEXT_DELAYED_ID: AtomicU64 = AtomicU64::new(1);
 
 impl TimerWheel {
-    fn get() -> &'static Arc<TimerWheel> {
-        TIMERS.get_or_init(|| {
-            let wheel = Arc::new(TimerWheel {
-                entries: Mutex::new(BinaryHeap::new()),
-                wake: Condvar::new(),
-            });
-            let worker = wheel.clone();
-            let _ = std::thread::Builder::new()
-                .name("larp-xtaskqueue-timer".into())
-                .spawn(move || {
-                    larp_tracy::thread_name("xasync: timer wheel");
-                    super::placement::title_thread();
-                    worker.run();
-                });
-            wheel
+    fn new() -> Arc<TimerWheel> {
+        Arc::new(TimerWheel {
+            state: Mutex::new(TimerState::new()),
+            wake: Condvar::new(),
         })
     }
 
-    fn schedule(&self, queue: Arc<Queue>, port: u32, id: u64, delay_ms: u32) {
+    fn get() -> &'static Arc<TimerWheel> {
+        TIMERS.get_or_init(TimerWheel::new)
+    }
+
+    fn spawn_worker(self: &Arc<Self>) -> std::io::Result<()> {
+        let worker = self.clone();
+        std::thread::Builder::new()
+            .name("larp-xtaskqueue-timer".into())
+            .spawn(move || {
+                larp_tracy::thread_name("xasync: timer wheel");
+                super::placement::title_thread();
+                worker.run();
+            })
+            .map(drop)
+    }
+
+    fn schedule(self: &Arc<Self>, queue: Arc<Queue>, port: u32, id: u64, delay_ms: u32) {
         if queue.terminated.load(Ordering::Acquire) {
             return;
         }
         let entry = TimerEntry {
-            due: Instant::now() + Duration::from_millis(delay_ms.into()),
+            due: deadline_after(Instant::now(), Duration::from_millis(delay_ms.into())),
             seq: NEXT_TIMER_SEQ.fetch_add(1, Ordering::Relaxed),
             id,
             port,
             queue,
         };
-        let mut entries = lock(&self.entries);
-        if entry.queue.terminated.load(Ordering::SeqCst) {
-            drop(entries);
-            return;
-        }
-        let earlier = entries
-            .peek()
-            .is_none_or(|Reverse(top)| entry.due < top.due);
-        entries.push(Reverse(entry));
-        if earlier {
+        let (need_spawn, earlier) = {
+            let mut state = lock(&self.state);
+            if entry.queue.terminated.load(Ordering::SeqCst) {
+                return;
+            }
+            let earlier = state
+                .entries
+                .peek()
+                .is_none_or(|Reverse(top)| entry.due < top.due);
+            state.entries.push(Reverse(entry));
+            let need_spawn = if !state.running {
+                state.running = true;
+                true
+            } else {
+                false
+            };
+            (need_spawn, earlier)
+        };
+        if need_spawn && let Err(err) = self.spawn_worker() {
+            lock(&self.state).running = false;
+            tracing::error!("xasync: failed to spawn delay timer worker: {err}");
+        } else if earlier {
             self.wake.notify_one();
         }
     }
@@ -353,13 +448,13 @@ impl TimerWheel {
         };
         let mut removed = Vec::new();
         {
-            let mut entries = lock(&wheel.entries);
-            let old = std::mem::take(&mut *entries);
+            let mut state = lock(&wheel.state);
+            let old = std::mem::take(&mut state.entries);
             for item in old.into_vec() {
                 if Arc::ptr_eq(&item.0.queue, queue) {
                     removed.push(item.0);
                 } else {
-                    entries.push(item);
+                    state.entries.push(item);
                 }
             }
             if !removed.is_empty() {
@@ -369,41 +464,91 @@ impl TimerWheel {
         drop(removed);
     }
 
+    fn deliver_due(entry: TimerEntry) {
+        let Some(task) = lock(&entry.queue.delayed).remove(&entry.id) else {
+            return;
+        };
+        if entry.queue.delayed_runs_title_code(entry.port) {
+            let queue = entry.queue;
+            let port = entry.port;
+            let offload = Task {
+                context: 0,
+                callback: Some(TaskCallback::Background(Box::new(move || {
+                    if queue.terminated.load(Ordering::Acquire) {
+                        task.run(true);
+                    } else {
+                        queue.deliver(port, task);
+                    }
+                }))),
+                on_drop: 0,
+            };
+            if let Err(fallback) = POOL.submit(offload) {
+                fallback.run(false);
+            }
+            return;
+        }
+        let queue = entry.queue;
+        let port = entry.port;
+        queue.ports[port as usize].submit(task);
+        let monitors = lock(&queue.monitors).clone();
+        if !monitors.is_empty() {
+            let offload = Task {
+                context: 0,
+                callback: Some(TaskCallback::Background(Box::new(move || {
+                    queue.invoke_monitors(port, monitors);
+                }))),
+                on_drop: 0,
+            };
+            if let Err(fallback) = POOL.submit(offload) {
+                fallback.run(false);
+            }
+        }
+    }
+
     fn run(self: Arc<Self>) {
-        let mut entries = lock(&self.entries);
+        let _exit = WorkerExit(self.clone());
+        let mut state = lock(&self.state);
+        #[cfg(test)]
+        {
+            state.worker_spawns += 1;
+            state.worker_thread_id = Some(std::thread::current().id());
+        }
         loop {
-            let Some(Reverse(top)) = entries.peek() else {
-                entries = self.wake.wait(entries).unwrap_or_else(|e| e.into_inner());
+            #[cfg(test)]
+            if state.shutdown {
+                break;
+            }
+            let Some(Reverse(top)) = state.entries.peek() else {
+                state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
                 continue;
             };
             let now = Instant::now();
             if top.due > now {
                 let wait = top.due.saturating_duration_since(now);
-                entries = self
+                state = self
                     .wake
-                    .wait_timeout(entries, wait)
+                    .wait_timeout(state, wait)
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
                 continue;
             }
+            #[cfg(test)]
+            if state.fail_once {
+                state.fail_once = false;
+                drop(state);
+                panic!("synthetic timer worker unwind");
+            }
             let mut ready = Vec::new();
-            while entries.peek().is_some_and(|Reverse(e)| e.due <= now) {
-                if let Some(Reverse(entry)) = entries.pop() {
+            while state.entries.peek().is_some_and(|Reverse(e)| e.due <= now) {
+                if let Some(Reverse(entry)) = state.entries.pop() {
                     ready.push(entry);
                 }
             }
-            drop(entries);
+            drop(state);
             for entry in ready {
-                let task = lock(&entry.queue.delayed).remove(&entry.id);
-                if let Some(task) = task {
-                    if entry.queue.terminated.load(Ordering::Acquire) {
-                        task.run(true);
-                    } else {
-                        entry.queue.deliver(entry.port, task);
-                    }
-                }
+                Self::deliver_due(entry);
             }
-            entries = lock(&self.entries);
+            state = lock(&self.state);
         }
     }
 }
@@ -450,15 +595,27 @@ impl Queue {
         S_OK
     }
 
-    fn deliver(self: &Arc<Self>, port: u32, task: Task) {
-        self.ports[port as usize].submit(task);
-        // Copied out: a monitor may unregister itself.
-        let monitors = lock(&self.monitors).clone();
+    /// Whether delivering a due delayed item on `port` executes title code
+    /// directly (`Immediate` port, registered monitors, or canceled delivery).
+    fn delayed_runs_title_code(&self, port: u32) -> bool {
+        self.terminated.load(Ordering::Acquire)
+            || self.ports[port as usize].mode == Mode::Immediate
+            || !lock(&self.monitors).is_empty()
+    }
+
+    fn invoke_monitors(self: &Arc<Self>, port: u32, monitors: Vec<(u64, usize, usize)>) {
         for (_, context, callback) in monitors {
             // SAFETY: stored from a `MonitorCallback` in `register_monitor`.
             let callback: MonitorCallback = unsafe { std::mem::transmute(callback) };
             callback(context as *mut c_void, Arc::as_ptr(self), port);
         }
+    }
+
+    fn deliver(self: &Arc<Self>, port: u32, task: Task) {
+        self.ports[port as usize].submit(task);
+        // Copied out: a monitor may unregister itself.
+        let monitors = lock(&self.monitors).clone();
+        self.invoke_monitors(port, monitors);
     }
 }
 
@@ -1676,5 +1833,97 @@ mod tests {
         assert!(weak.upgrade().is_none(), "the discarded work leaked its call");
         // SAFETY: from `Box::into_raw` above; nothing refers to the block now.
         drop(unsafe { Box::from_raw(block) });
+    }
+
+    #[test]
+    fn blocking_immediate_delayed_callback_does_not_block_sibling_delayed_callback() {
+        struct Ctx {
+            a_entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            b_ran_tx: Mutex<Option<std::sync::mpsc::Sender<std::thread::ThreadId>>>,
+            b_ran_rx: Mutex<Option<std::sync::mpsc::Receiver<std::thread::ThreadId>>>,
+            a_done_tx: Mutex<Option<std::sync::mpsc::Sender<(std::thread::ThreadId, Option<std::thread::ThreadId>)>>>,
+        }
+
+        extern "system" fn first_cb(ctx: *mut c_void, _canceled: bool) {
+            // SAFETY: `ctx` outlives both callbacks via `a_done_rx`.
+            let ctx = unsafe { &*ctx.cast::<Ctx>() };
+            if let Some(tx) = lock(&ctx.a_entered_tx).take() {
+                let _ = tx.send(());
+            }
+            let b_tid = lock(&ctx.b_ran_rx)
+                .take()
+                .and_then(|rx| rx.recv_timeout(Duration::from_secs(5)).ok());
+            if let Some(tx) = lock(&ctx.a_done_tx).take() {
+                let _ = tx.send((std::thread::current().id(), b_tid));
+            }
+        }
+
+        extern "system" fn second_cb(ctx: *mut c_void, _canceled: bool) {
+            // SAFETY: `ctx` outlives both callbacks via `a_done_rx`.
+            let ctx = unsafe { &*ctx.cast::<Ctx>() };
+            if let Some(tx) = lock(&ctx.b_ran_tx).take() {
+                let _ = tx.send(std::thread::current().id());
+            }
+        }
+
+        let (a_entered_tx, a_entered_rx) = std::sync::mpsc::channel();
+        let (b_ran_tx, b_ran_rx) = std::sync::mpsc::channel();
+        let (a_done_tx, a_done_rx) = std::sync::mpsc::channel();
+        let ctx = Box::new(Ctx {
+            a_entered_tx: Mutex::new(Some(a_entered_tx)),
+            b_ran_tx: Mutex::new(Some(b_ran_tx)),
+            b_ran_rx: Mutex::new(Some(b_ran_rx)),
+            a_done_tx: Mutex::new(Some(a_done_tx)),
+        });
+
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(3, 3, &mut q), S_OK);
+        let raw = (&*ctx as *const Ctx).cast_mut().cast();
+        assert_eq!(XTaskQueueSubmitDelayedCallback(q, WORK, 1, raw, Some(first_cb)), S_OK);
+        a_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first immediate delayed callback started");
+        assert_eq!(XTaskQueueSubmitDelayedCallback(q, WORK, 1, raw, Some(second_cb)), S_OK);
+        let (a_tid, b_tid) = a_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("blocking immediate callback completed once sibling ran");
+        let b_tid = b_tid.expect("sibling delayed callback must not be blocked by first");
+        let timer_tid = lock(&TimerWheel::get().state).worker_thread_id.expect("timer worker running");
+        assert_ne!(a_tid, b_tid);
+        assert_ne!(a_tid, timer_tid);
+        assert_ne!(b_tid, timer_tid);
+        XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn timer_wheel_respawns_after_worker_unwind_and_delivers_pending_entry() {
+        let wheel = TimerWheel::new();
+        lock(&wheel.state).fail_once = true;
+        let q = Queue::new([Port::new(Mode::Manual), Port::new(Mode::Manual)]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let id = NEXT_DELAYED_ID.fetch_add(1, Ordering::Relaxed);
+        lock(&q.delayed).insert(
+            id,
+            Task {
+                context: 0,
+                callback: Some(TaskCallback::Background(Box::new(move || {
+                    let _ = tx.send(());
+                }))),
+                on_drop: 0,
+            },
+        );
+        wheel.schedule(q.clone(), WORK, id, 1);
+        assert!(
+            q.ports[WORK as usize].take(5_000, || false).is_some_and(|task| {
+                task.run(false);
+                true
+            }),
+            "respawned timer worker must deliver pending deadline after unwind"
+        );
+        rx.recv_timeout(Duration::from_secs(2)).expect("task ran");
+        let spawns = lock(&wheel.state).worker_spawns;
+        assert!(spawns >= 2, "expected respawn after unwind, got {spawns}");
+        lock(&wheel.state).shutdown = true;
+        wheel.wake.notify_all();
     }
 }

@@ -1,14 +1,15 @@
 //! `LARP_AUDIO_LOCK=report|1`: keeps the audio path's memory resident in the
 //! process working set so a trimmed working set late in a session does not
-//! page it out (off unless set).
+//! page it out (opt-in; **OFF by default**).
 //!
-//! Covered ranges, by kind:
+//! Covered ranges, by kind (`W11C++-3` `65-sixmoon 2c33721`, `W12E-5e` `05-larp-dilih 15c3e4a`):
 //! - APU heap blocks (XMA input packets, output rings, context arrays)
 //! - XMA decoder PCM queues / scratch buffers
 //! - WASAPI render buffer staging pages (`dev`)
-//! - Audio thread stacks (XMA decoder, title XMA reader, WASAPI feeder; top 256 KiB)
+//! - Audio thread stacks (XMA decoder, title XMA reader, WASAPI feeder, DSP/APU workers; top 256 KiB)
+//! - DSP reverb convolver IR spectra and ring buffers (RAII [`PinnedBuffer`], page-refcounted)
 //!
-//! Total locked memory is capped at `LARP_AUDIO_LOCK_MB` (default and max: 64 MiB).
+//! Total locked memory is capped at `LARP_AUDIO_LOCK_MB` (default and max: 1024 MiB = 1 GiB).
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -65,15 +66,17 @@ pub(super) fn mode() -> Mode {
     })
 }
 
+const MAX_CAP_MB: usize = 1024;
+
+fn parse_cap_mb(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(MAX_CAP_MB)
+        .clamp(1, MAX_CAP_MB)
+}
+
 fn cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
-    *CAP.get_or_init(|| {
-        let mb = std::env::var("LARP_AUDIO_LOCK_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(64);
-        mb.clamp(1, 64) << 20
-    })
+    *CAP.get_or_init(|| parse_cap_mb(std::env::var("LARP_AUDIO_LOCK_MB").ok().as_deref()) << 20)
 }
 
 const PAGE: usize = 4096;
@@ -82,8 +85,15 @@ pub(super) const HEAP: usize = 0;
 pub(super) const DECODE: usize = 1;
 pub(super) const STAGING: usize = 2;
 pub(super) const STACK: usize = 3;
-const KINDS: usize = 4;
-const KIND_NAMES: [&str; KINDS] = ["APU heap", "decode state", "WASAPI staging", "thread stacks"];
+pub(super) const DSP: usize = 4;
+const KINDS: usize = 5;
+const KIND_NAMES: [&str; KINDS] = [
+    "APU heap",
+    "decode state",
+    "WASAPI staging",
+    "thread stacks",
+    "DSP convolver",
+];
 
 #[derive(Default)]
 struct Locks {
@@ -93,10 +103,13 @@ struct Locks {
     over: [u64; KINDS],
     /// Heap blocks counted: start to length (page multiple).
     heap: HashMap<usize, usize>,
-    /// Pages counted of the other kinds.
+    /// Pages counted of the non-unlocking kinds (`DECODE`, `STAGING`, `STACK`).
     pages: HashSet<usize>,
-    /// Ranges of the other kinds, for the check.
+    /// Ranges of the non-unlocking kinds, for the working-set check.
     ranges: Vec<(usize, usize)>,
+    /// Refcounted pages locked by RAII [`PinnedBuffer`] holders (`DSP` convolver IR/rings)
+    /// so unlocking a buffer never prematurely unlocks a neighbour sharing a 4 KiB page.
+    dsp_pages: HashMap<usize, u32>,
     raised: bool,
     failed: u64,
     check_from: usize,
@@ -233,6 +246,161 @@ pub(super) fn heap_unblock(ptr: usize) {
     }
 }
 
+/// RAII page-refcounted working-set hold for DSP reverb convolver IR spectra
+/// and frequency-domain ring buffers (`W12E-5e`, `05-larp-dilih 15c3e4a`).
+/// Automatically unlocks pages (when their last holder drops) before the owning
+/// buffer is freed.
+pub(crate) struct PinnedBuffer {
+    first_page: usize,
+    page_count: usize,
+    mode: Mode,
+}
+
+impl Drop for PinnedBuffer {
+    fn drop(&mut self) {
+        if self.page_count == 0 {
+            return;
+        }
+        let mut guard = locks();
+        let Some(l) = guard.as_mut() else {
+            return;
+        };
+        release_dsp_pages(l, self.first_page, self.page_count, self.mode);
+    }
+}
+
+fn acquire_dsp_pages(
+    l: &mut Locks,
+    at: usize,
+    len: usize,
+    mode: Mode,
+    cap_bytes: u64,
+    mut lock_fn: impl FnMut(&mut Locks, usize, usize) -> bool,
+) -> Option<(usize, usize)> {
+    if mode == Mode::Off || len == 0 || at == 0 {
+        return None;
+    }
+    let first = at & !(PAGE - 1);
+    let end = at.checked_add(len)?.next_multiple_of(PAGE);
+    let count = (end - first) / PAGE;
+    if count == 0 {
+        return None;
+    }
+    let mut new_pages = 0usize;
+    for i in 0..count {
+        let page = first + i * PAGE;
+        if !l.dsp_pages.contains_key(&page) && !l.pages.contains(&page) {
+            new_pages += 1;
+        }
+    }
+    let new_bytes = (new_pages * PAGE) as u64;
+    if new_bytes > 0 && total(l).saturating_add(new_bytes) > cap_bytes {
+        l.over[DSP] += new_bytes;
+        return None;
+    }
+    // Lock contiguous newly-acquired page runs when `Mode::On`.
+    if mode == Mode::On && new_pages > 0 {
+        let mut i = 0usize;
+        let mut locked_runs: Vec<(usize, usize)> = Vec::new();
+        while i < count {
+            let page = first + i * PAGE;
+            if l.dsp_pages.contains_key(&page) || l.pages.contains(&page) {
+                i += 1;
+                continue;
+            }
+            let run_start = page;
+            while i < count {
+                let p = first + i * PAGE;
+                if l.dsp_pages.contains_key(&p) || l.pages.contains(&p) {
+                    break;
+                }
+                i += 1;
+            }
+            let run_bytes = (first + i * PAGE) - run_start;
+            if !lock_fn(l, run_start, run_bytes) {
+                #[cfg(windows)]
+                for (r_at, r_len) in locked_runs {
+                    // SAFETY: rollback ranges just locked in this call.
+                    unsafe {
+                        windows_sys::Win32::System::Memory::VirtualUnlock(r_at as *const c_void, r_len);
+                    }
+                }
+                return None;
+            }
+            locked_runs.push((run_start, run_bytes));
+        }
+    }
+    for i in 0..count {
+        let page = first + i * PAGE;
+        if l.pages.contains(&page) {
+            continue;
+        }
+        let refs = l.dsp_pages.entry(page).or_insert(0);
+        if *refs == 0 {
+            l.bytes[DSP] += PAGE as u64;
+        }
+        *refs = refs.saturating_add(1);
+    }
+    Some((first, count))
+}
+
+fn release_dsp_pages(l: &mut Locks, first: usize, count: usize, mode: Mode) {
+    let mut unlock_start = 0usize;
+    let mut unlock_len = 0usize;
+    let flush_unlock = |start: usize, len: usize| {
+        #[cfg(windows)]
+        if mode == Mode::On && len > 0 {
+            // SAFETY: range locked by `acquire_dsp_pages`, still allocated while `Drop` runs.
+            unsafe {
+                windows_sys::Win32::System::Memory::VirtualUnlock(start as *const c_void, len);
+            }
+        }
+        let _ = (start, len, mode);
+    };
+    for i in 0..count {
+        let page = first + i * PAGE;
+        let mut became_zero = false;
+        if let Some(refs) = l.dsp_pages.get_mut(&page) {
+            *refs = refs.saturating_sub(1);
+            if *refs == 0 {
+                became_zero = true;
+            }
+        }
+        if became_zero {
+            l.dsp_pages.remove(&page);
+            l.bytes[DSP] = l.bytes[DSP].saturating_sub(PAGE as u64);
+            if unlock_len == 0 {
+                unlock_start = page;
+                unlock_len = PAGE;
+            } else if unlock_start + unlock_len == page {
+                unlock_len += PAGE;
+            } else {
+                flush_unlock(unlock_start, unlock_len);
+                unlock_start = page;
+                unlock_len = PAGE;
+            }
+        }
+    }
+    flush_unlock(unlock_start, unlock_len);
+}
+
+/// Pins `[ptr, ptr + len)` in the process working set under `LARP_AUDIO_LOCK=1|report`,
+/// returning an RAII [`PinnedBuffer`] that unlocks pages on drop before the buffer frees.
+/// Returns `None` immediately (zero mutex / syscall) when `LARP_AUDIO_LOCK` is unset/off.
+pub(crate) fn hold_buffer(ptr: *const u8, len: usize) -> Option<PinnedBuffer> {
+    let mode = mode();
+    if mode == Mode::Off || len == 0 || ptr.is_null() {
+        return None;
+    }
+    let mut guard = locks();
+    let l = guard.get_or_insert_with(Locks::default);
+    let (first_page, page_count) =
+        acquire_dsp_pages(l, ptr as usize, len, mode, cap() as u64, |l, at, bytes| {
+            lock_range(l, at, bytes, DSP)
+        })?;
+    Some(PinnedBuffer { first_page, page_count, mode })
+}
+
 /// A range of another kind; its pages counted (and locked) once, never unlocked.
 pub(super) fn region(kind: usize, at: usize, len: usize) {
     let mode = mode();
@@ -333,6 +501,7 @@ pub(super) fn tick() {
         for &(at, len) in &l.ranges {
             all.extend((at..at + len).step_by(PAGE));
         }
+        all.extend(l.dsp_pages.keys().copied());
         let from = if all.is_empty() { 0 } else { l.check_from % all.len() };
         l.check_from = from + 1024;
         let pages: Vec<usize> = all
@@ -394,4 +563,55 @@ pub(super) fn tick() {
             String::new()
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cap_defaults_to_1_gib_and_clamps() {
+        assert_eq!(parse_cap_mb(None), 1024);
+        assert_eq!(parse_cap_mb(Some("")), 1024);
+        assert_eq!(parse_cap_mb(Some("0")), 1);
+        assert_eq!(parse_cap_mb(Some("64")), 64);
+        assert_eq!(parse_cap_mb(Some("512")), 512);
+        assert_eq!(parse_cap_mb(Some("1024")), 1024);
+        assert_eq!(parse_cap_mb(Some("4096")), 1024);
+    }
+
+    #[test]
+    fn dsp_buffer_page_refcount_preserves_shared_pages_until_last_drop() {
+        let mut l = Locks::default();
+        // Two adjacent allocations sharing page 0x1_0000: first spans 2 pages, second spans 1 shared page.
+        let (p1, c1) = acquire_dsp_pages(&mut l, 0x1_0100, 0x1200, Mode::Report, 1 << 30, |_, _, _| true).unwrap();
+        assert_eq!((p1, c1), (0x1_0000, 2));
+        assert_eq!(l.bytes[DSP], 2 * PAGE as u64);
+
+        let (p2, c2) = acquire_dsp_pages(&mut l, 0x1_0800, 0x200, Mode::Report, 1 << 30, |_, _, _| true).unwrap();
+        assert_eq!((p2, c2), (0x1_0000, 1));
+        // Shared page must NOT be double-counted.
+        assert_eq!(l.bytes[DSP], 2 * PAGE as u64);
+        assert_eq!(l.dsp_pages[&0x1_0000], 2);
+        assert_eq!(l.dsp_pages[&0x1_1000], 1);
+
+        // Releasing first buffer unlocks only the unshared second page; shared page stays pinned.
+        release_dsp_pages(&mut l, p1, c1, Mode::Report);
+        assert_eq!(l.bytes[DSP], PAGE as u64);
+        assert_eq!(l.dsp_pages[&0x1_0000], 1);
+        assert!(!l.dsp_pages.contains_key(&0x1_1000));
+
+        // Releasing second buffer brings refcount and DSP bytes cleanly back to 0.
+        release_dsp_pages(&mut l, p2, c2, Mode::Report);
+        assert_eq!(l.bytes[DSP], 0);
+        assert!(l.dsp_pages.is_empty());
+    }
+
+    #[test]
+    fn dsp_buffer_respects_cap_budget() {
+        let mut l = Locks::default();
+        assert!(acquire_dsp_pages(&mut l, 0x2_0000, PAGE * 4, Mode::Report, PAGE as u64 * 2, |_, _, _| true).is_none());
+        assert_eq!(l.bytes[DSP], 0);
+        assert_eq!(l.over[DSP], PAGE as u64 * 4);
+    }
 }

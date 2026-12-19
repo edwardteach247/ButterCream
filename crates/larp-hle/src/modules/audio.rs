@@ -20,6 +20,14 @@ mod dev;
 mod lock;
 pub(in crate::modules) mod scheduling;
 
+pub(crate) use self::lock::{PinnedBuffer, hold_buffer};
+
+/// Pins the calling audio worker thread's committed stack pages when `LARP_AUDIO_LOCK=1|report`
+/// (`W12E-5e`, `05-larp-dilih 15c3e4a`). Zero-cost no-op when `LARP_AUDIO_LOCK` is off.
+pub(crate) fn hold_audio_thread_stack(who: &'static str) {
+    self::lock::this_thread_stack(who);
+}
+
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;

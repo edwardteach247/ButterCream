@@ -1,10 +1,11 @@
 //! SSE4.1 / SSSE3 accelerated block packing and residual index unpacking for
 //! BCPack (`bc1`..`bc7`), ported from `victory-formats` (`08-victory-xmem`).
 //!
-//! Runs on all x86-64 CPUs with SSE4.1 + SSSE3 (including AVX-512 CPUs) inside
-//! [`super::fast`]'s parallel `Pool`, speeding up both the sequential resolver
-//! (`pairs`, `quads`, `index_residuals`) and the parallel block packers
-//! (`bc1_pack`..`bc7_pack`). Off with `LARP_BCPACK_SCALAR=1`.
+//! Superseded on the hot path by [`super::avx2`]'s 1-pass SWAR BC1/3/4/5/7
+//! rebuilders and mode-specialized BC6H packer (`W11C++-1`); retained as part
+//! of `FAST_IDENTITY` in `bcpack.rs`.
+
+#![allow(dead_code)]
 
 use std::arch::x86_64::*;
 

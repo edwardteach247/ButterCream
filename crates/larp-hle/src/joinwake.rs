@@ -1,4 +1,6 @@
 // Contains work from Larp-Lite (https://git.gtahub.st/oplite/Larp-Lite), GPL-3.0-or-later.
+// Task-graph join periodic watcher (`RAVANA_JOIN_WATCH`) after ravana (`46-ravana 91b961ce`,
+// Sandakelum Senevirathna), GPL-3.0-or-later.
 
 //! `LARP_JOIN_WAKE=1|all|report|0` (default `1`; `0`/`off` disables: nothing
 //! placed, behaviour unchanged): when the title's main thread enters a
@@ -19,11 +21,12 @@
 //!   before patching a single byte, and guards all pointer derefs inside `hookguard`.
 
 use std::cell::Cell;
+use std::sync::OnceLock;
 use std::sync::atomic::{
     AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use larp_loader::callhook::{self, Regs};
 use windows_sys::Win32::System::Threading::{
@@ -170,6 +173,75 @@ static SEEN_MADE: [AtomicBool; 4] = [
     AtomicBool::new(false),
 ];
 
+/// Bit 31 set by the title's join on `graph+0x48` while waiting on the graph event.
+const WAITER: u32 = 0x8000_0000;
+/// Watcher polling interval while the title's main thread is inside a join.
+const WATCH_EVERY: Duration = Duration::from_millis(1);
+/// Duration after which a waiting join is logged once with graph + pool state.
+const OVERDUE: Duration = Duration::from_secs(2);
+
+/// Active join serial being waited on by the main thread (`0` when not waiting).
+static JOINING: AtomicU64 = AtomicU64::new(0);
+/// Graph pointer for the currently watched join.
+static WATCH_GRAPH: AtomicUsize = AtomicUsize::new(0);
+/// Background 1 ms join watcher thread handle, once started.
+static WATCHER: OnceLock<std::thread::Thread> = OnceLock::new();
+
+/// Extracts unfinished task count from `graph+0x48`, masking off [`WAITER`].
+const fn unfinished_of(word: u32) -> u32 {
+    word & !WAITER
+}
+
+/// Parses `RAVANA_JOIN_WATCH` (or fallback `LARP_JOIN_WATCH`): ON unless `0`/`off`/`false`/`no`.
+fn parse_watch_enabled(ravana: Option<&str>, larp: Option<&str>) -> bool {
+    if ravana.is_some() {
+        default_on(ravana)
+    } else {
+        default_on(larp)
+    }
+}
+
+fn watch_enabled() -> bool {
+    parse_watch_enabled(
+        std::env::var("RAVANA_JOIN_WATCH").ok().as_deref(),
+        std::env::var("LARP_JOIN_WATCH").ok().as_deref(),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Watch {
+    join: u64,
+    since: Instant,
+    counted: bool,
+    told: bool,
+}
+
+impl Watch {
+    const fn new(now: Instant) -> Self {
+        Self {
+            join: 0,
+            since: now,
+            counted: false,
+            told: false,
+        }
+    }
+
+    fn of(self, join: u64, now: Instant) -> Self {
+        if join == self.join {
+            self
+        } else {
+            Self {
+                join,
+                ..Self::new(now)
+            }
+        }
+    }
+
+    fn overdue(&self, now: Instant) -> bool {
+        !self.told && now.saturating_duration_since(self.since) >= OVERDUE
+    }
+}
+
 struct Counters {
     joins: AtomicU64,
     queued0: AtomicU64,
@@ -184,6 +256,10 @@ struct Counters {
     before_main: AtomicU64,
     desc_waits: AtomicU64,
     desc_wake_calls: AtomicU64,
+    watched: AtomicU64,
+    rewoken: AtomicU64,
+    rewoken_workers: AtomicU64,
+    overdue: AtomicU64,
 }
 
 static C: Counters = Counters {
@@ -205,6 +281,10 @@ static C: Counters = Counters {
     before_main: AtomicU64::new(0),
     desc_waits: AtomicU64::new(0),
     desc_wake_calls: AtomicU64::new(0),
+    watched: AtomicU64::new(0),
+    rewoken: AtomicU64::new(0),
+    rewoken_workers: AtomicU64::new(0),
+    overdue: AtomicU64::new(0),
 };
 
 fn mode() -> Mode {
@@ -642,9 +722,158 @@ unsafe extern "C" fn on_create_pool(regs: *mut Regs) {
     );
 }
 
+/// Computes a watcher wake plan while the main thread sleeps in a join without
+/// touching initial-join counters (`W12A-9`).
+fn compute_watcher_plan(graph: usize, m: Mode) -> ([(usize, u32); 5], u32) {
+    crate::hookguard::guard("join watch (RAVANA_JOIN_WATCH) polling waiting join", || {
+        // SAFETY: `graph` was validated as a live user-space aligned pointer by `wait_reset_wrapper`
+        // and remains pinned on the main thread's stack until `JOINING` is cleared.
+        let (count, nodes) = unsafe {
+            (
+                ((graph + 0x48) as *const u32).read_volatile(),
+                ((graph + 0xb0) as *const u32).read_volatile(),
+            )
+        };
+        if unfinished_of(count) == 0 || nodes == 0 {
+            return ([(0usize, 0u32); 5], 0);
+        }
+        let s: [Option<PoolState>; 4] = [state(0), state(1), state(2), state(3)];
+        let fast_logical = crate::cpus::fast_logical();
+        let mut plan = [(0usize, 0u32); 5];
+        let mut woken = 0u32;
+        for i in 0..4 {
+            if let Some(p) = s[i] {
+                let (ask, wake) = compute_wake_ask_capped(m, p, fast_logical);
+                if wake > 0 {
+                    plan[i] = (pool_addr(i), ask);
+                    woken = woken.saturating_add(wake);
+                }
+            }
+        }
+        if m == Mode::Queued
+            && let Some(p) = s[0]
+        {
+            let excess = p.busy.saturating_add(p.queued).saturating_sub(p.n);
+            if excess > 0 {
+                // SAFETY: pool 0 object was validated by `state(0)`.
+                let link = unsafe { ((pool_addr(0) + 0x28) as *const usize).read_volatile() };
+                if link != 0
+                    && let Some(k) = (0..4).find(|&k| pool_addr(k) == link)
+                    && k != 0
+                    && let Some(q) = state(k)
+                {
+                    let q_cap = q.n.min(u32::try_from(fast_logical.max(1)).unwrap_or(u32::MAX));
+                    let ask = q.busy.saturating_add(excess).min(q_cap);
+                    let wake = ask.saturating_sub(q.busy);
+                    if wake > 0 {
+                        if plan[k].0 != 0 {
+                            let prev = plan[k].1;
+                            if ask > prev {
+                                plan[k].1 = ask;
+                                woken = woken.saturating_add(ask - prev);
+                            }
+                        } else {
+                            plan[4] = (link, ask);
+                            woken = woken.saturating_add(wake);
+                        }
+                    }
+                }
+            }
+        }
+        (plan, woken)
+    })
+}
+
+fn tell_overdue(graph: usize, waited: Duration) {
+    let (unfinished, pools) = crate::hookguard::guard("join watch (RAVANA_JOIN_WATCH) overdue dump", || {
+        // SAFETY: `graph` is pinned on the waiting main thread until `JOINING` clears.
+        let unfinished = unfinished_of(unsafe { ((graph + 0x48) as *const u32).read_volatile() });
+        let pools: Vec<String> = (0..4)
+            .map(|i| match state(i) {
+                Some(p) => format!("pool{i}: {} busy of {}, {} queued", p.busy, p.n, p.queued),
+                None => format!("pool{i}: unread"),
+            })
+            .collect();
+        (unfinished, pools.join("; "))
+    });
+    tracing::warn!(
+        waited_ms = waited.as_millis(),
+        unfinished,
+        pools = %pools,
+        "join watch (RAVANA_JOIN_WATCH): main thread waited in task-graph join past 2 s"
+    );
+}
+
+fn watch_loop() {
+    let mut watch = Watch::new(Instant::now());
+    loop {
+        let join = JOINING.load(Acquire);
+        if join == 0 {
+            std::thread::park();
+            continue;
+        }
+        watch = watch.of(join, Instant::now());
+        std::thread::sleep(WATCH_EVERY);
+        if JOINING.load(Acquire) != join {
+            continue;
+        }
+        let graph = WATCH_GRAPH.load(Acquire);
+        if graph == 0 {
+            continue;
+        }
+        let m = mode();
+        if m.wakes() {
+            let (plan, woken) = compute_watcher_plan(graph, m);
+            if woken > 0 {
+                for &(pool, ask) in plan.iter().filter(|p| p.0 != 0) {
+                    title_wake(pool, ask);
+                }
+                if !watch.counted {
+                    watch.counted = true;
+                    C.rewoken.fetch_add(1, Relaxed);
+                }
+                C.rewoken_workers.fetch_add(u64::from(woken), Relaxed);
+            }
+        }
+        let now = Instant::now();
+        if watch.overdue(now) {
+            watch.told = true;
+            C.overdue.fetch_add(1, Relaxed);
+            tell_overdue(graph, now.saturating_duration_since(watch.since));
+        }
+    }
+}
+
+fn start_watcher() {
+    match std::thread::Builder::new().name("larp-join-watch".into()).spawn(watch_loop) {
+        Ok(handle) => {
+            let _ = WATCHER.set(handle.thread().clone());
+            tracing::info!(
+                "join watch (RAVANA_JOIN_WATCH=1): 1 ms watcher active while main thread waits in a join (RAVANA_JOIN_WATCH=0 disables)"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(%error, "join watch (RAVANA_JOIN_WATCH): failed to spawn watcher thread");
+        }
+    }
+}
+
+/// Restores the outer watched join (or clears `JOINING` to 0) when `orig(graph)` returns or unwinds.
+struct JoinWatchGuard {
+    prev_graph: usize,
+    prev_joining: u64,
+}
+
+impl Drop for JoinWatchGuard {
+    fn drop(&mut self) {
+        WATCH_GRAPH.store(self.prev_graph, Release);
+        JOINING.store(self.prev_joining, Release);
+    }
+}
+
 // ---- hooks ----
 
-fn wait_pre(graph: u64, ret: u64, tid: u32, main: u32) -> (bool, bool, [(usize, u32); 5]) {
+fn wait_pre(graph: u64, ret: u64, tid: u32, main: u32) -> (bool, bool, bool, [(usize, u32); 5]) {
     if main == 0 {
         let ret_off = ret.wrapping_sub(BASE.load(Acquire) as u64);
         if ret_off == MAIN_JOIN_RET {
@@ -664,7 +893,7 @@ fn wait_pre(graph: u64, ret: u64, tid: u32, main: u32) -> (bool, bool, [(usize, 
                     C.before_main.fetch_add(1, Relaxed);
                 }
             });
-            return (false, false, [(0usize, 0u32); 5]);
+            return (false, false, false, [(0usize, 0u32); 5]);
         }
     }
 
@@ -691,7 +920,7 @@ fn wait_pre(graph: u64, ret: u64, tid: u32, main: u32) -> (bool, bool, [(usize, 
         });
 
     let entered_pending = active_join && crate::joinpending::active() && enter_pending_join();
-    (entered_pending, m.wakes(), plan)
+    (active_join, entered_pending, m.wakes(), plan)
 }
 
 /// Thin naked entry trampoline for `TaskGraph_WaitAndReset` (`0x145098940..0x1450989a1`).
@@ -726,13 +955,15 @@ unsafe extern "win64" fn wait_reset_wrapper(graph: u64, ret: u64) -> u64 {
     // Reject null, kernel/non-canonical, or unaligned graph pointers before any dereference,
     // and skip worker threads immediately once `MAIN_TID` is known.
     let mut entered_pending = false;
+    let mut active_join = false;
     if (0x1_0000..0x0000_8000_0000_0000).contains(&graph) && (graph & 7) == 0 {
         // SAFETY: a plain Win32 query.
         let tid = unsafe { GetCurrentThreadId() };
         let main = MAIN_TID.load(Relaxed);
         if main == 0 || main == tid {
-            let (pending, wakes, plan) = std::panic::catch_unwind(|| wait_pre(graph, ret, tid, main))
-                .unwrap_or((false, false, [(0usize, 0u32); 5]));
+            let (active, pending, wakes, plan) = std::panic::catch_unwind(|| wait_pre(graph, ret, tid, main))
+                .unwrap_or((false, false, false, [(0usize, 0u32); 5]));
+            active_join = active;
             entered_pending = pending;
             if wakes {
                 for &(pool, ask) in plan.iter().filter(|p| p.0 != 0) {
@@ -743,9 +974,22 @@ unsafe extern "win64" fn wait_reset_wrapper(graph: u64, ret: u64) -> u64 {
         }
     }
 
+    let _watch_guard = if active_join
+        && let Some(watcher) = WATCHER.get()
+    {
+        let prev_graph = WATCH_GRAPH.swap(graph as usize, Release);
+        let id = C.watched.fetch_add(1, Relaxed) + 1;
+        let prev_joining = JOINING.swap(id, Release);
+        watcher.unpark();
+        Some(JoinWatchGuard { prev_graph, prev_joining })
+    } else {
+        None
+    };
+
     // SAFETY: verified 1-arg `TaskGraph_WaitAndReset`; invoked outside `catch_unwind`
     // with balanced `CALL`/`RET` (preserves `rax`).
     let retval = unsafe { orig(graph) };
+    drop(_watch_guard);
     if entered_pending {
         let _ = std::panic::catch_unwind(|| {
             if leave_pending_join() {
@@ -878,13 +1122,21 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     } else {
         tracing::info!("join wake (LARP_JOINWAKE_5DF640=0): descriptor wait hook disabled");
     }
+    if m.wakes() {
+        if watch_enabled() {
+            start_watcher();
+        } else {
+            tracing::info!("join watch (RAVANA_JOIN_WATCH=0): disabled");
+        }
+    }
     tracing::info!(
-        "join wake (LARP_JOIN_WAKE={}, stats={}, pools=4, proactive_signal={}, pending_hook={}, desc_wait={}): hooked TaskGraph_WaitAndReset 0x145098940",
+        "join wake (LARP_JOIN_WAKE={}, stats={}, pools=4, proactive_signal={}, pending_hook={}, desc_wait={}, watch={}): hooked TaskGraph_WaitAndReset 0x145098940",
         m.text(),
         if track { "on" } else { "off" },
         proactive_ok,
         crate::joinpending::active(),
         descriptor_wait_installed(),
+        WATCHER.get().is_some(),
     );
 
     if track {
@@ -917,7 +1169,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     }
 }
 
-const N: usize = 14;
+const N: usize = 18;
 
 fn take() -> [u64; N] {
     [
@@ -935,6 +1187,10 @@ fn take() -> [u64; N] {
         C.bad_pool.load(Relaxed),
         C.bad_link.load(Relaxed),
         C.before_main.load(Relaxed),
+        C.watched.load(Relaxed),
+        C.rewoken.load(Relaxed),
+        C.rewoken_workers.load(Relaxed),
+        C.overdue.load(Relaxed),
     ]
 }
 
@@ -955,12 +1211,17 @@ fn log_line(d: &[u64], when: &str) {
     };
     tracing::info!(
         "join wake (LARP_JOIN_WAKE={}){when}: joins {} (q0 {}, q_any {}, could_help {}); \
-         {wakes}; MUST BE ZERO: bad_pool {}, bad_link {}; before_main {}",
+         {wakes}; watch(watched {}, rewoken {}, rewoken_workers {}, overdue {}); \
+         MUST BE ZERO: bad_pool {}, bad_link {}; before_main {}",
         m.text(),
         d[0],
         d[1],
         d[2],
         d[3],
+        d[14],
+        d[15],
+        d[16],
+        d[17],
         d[11],
         d[12],
         d[13],
@@ -977,7 +1238,7 @@ pub fn at_exit() {
         log_line(&snap, ": summary at exit");
     } else {
         tracing::info!(
-            "join wake (LARP_JOIN_WAKE={}): exit summary: joins {}, wake_calls {}, woken {} (pool0 {}, pool1 {}, pool2 {}, pool3 {}, spill {}), desc_waits {} (wakes {}); bad_pool=0 bad_link=0",
+            "join wake (LARP_JOIN_WAKE={}): exit summary: joins {}, wake_calls {}, woken {} (pool0 {}, pool1 {}, pool2 {}, pool3 {}, spill {}), desc_waits {} (wakes {}), watch(watched {}, rewoken {}, rewoken_workers {}, overdue {}); bad_pool=0 bad_link=0",
             mode().text(),
             snap[0],
             snap[4],
@@ -989,6 +1250,10 @@ pub fn at_exit() {
             snap[9],
             C.desc_waits.load(Relaxed),
             C.desc_wake_calls.load(Relaxed),
+            snap[14],
+            snap[15],
+            snap[16],
+            snap[17],
         );
     }
     if let Some(pnow) = crate::joinpending::counts() {
@@ -1132,6 +1397,40 @@ mod tests {
         assert!(!leave_pending_join());
         assert!(leave_pending_join());
         assert!(!leave_pending_join());
+    }
+
+    #[test]
+    fn a_waiting_join_counts_its_tasks_without_its_mark() {
+        assert_eq!(unfinished_of(WAITER | 3), 3);
+        assert_eq!(unfinished_of(WAITER), 0);
+        assert_eq!(unfinished_of(5), 5);
+        assert_eq!(unfinished_of(0), 0);
+    }
+
+    #[test]
+    fn a_join_waiting_long_is_told_once() {
+        let start = Instant::now();
+        let watch = Watch::new(start).of(1, start);
+        assert!(!watch.overdue(start + Duration::from_millis(1_999)));
+        assert!(watch.overdue(start + OVERDUE));
+        let told = Watch { told: true, ..watch };
+        assert!(!told.overdue(start + OVERDUE * 3));
+        assert_eq!(told.of(1, start + OVERDUE), told);
+        let next = told.of(2, start + OVERDUE);
+        assert_eq!(next.join, 2);
+        assert!(!next.told);
+        assert!(!next.counted);
+        assert!(!next.overdue(start + OVERDUE + Duration::from_millis(5)));
+    }
+
+    #[test]
+    fn join_watch_flag_defaults_on_and_zero_disables() {
+        assert!(parse_watch_enabled(None, None));
+        assert!(parse_watch_enabled(Some("1"), None));
+        assert!(parse_watch_enabled(Some("on"), Some("0")));
+        assert!(!parse_watch_enabled(Some("0"), None));
+        assert!(!parse_watch_enabled(Some("off"), Some("1")));
+        assert!(!parse_watch_enabled(None, Some("0")));
     }
 
     #[test]

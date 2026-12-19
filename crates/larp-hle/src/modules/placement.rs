@@ -1111,6 +1111,68 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, mut priority: i32)
 
 /// `CREATE_SUSPENDED`.
 const CREATE_SUSPENDED: u32 = 4;
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_OPERATION_ABORTED: u32 = 995;
+const CREATE_THREAD_MAX_RETRIES: u32 = 2;
+const CREATE_THREAD_RETRY_DELAY_MS: u32 = 1;
+static CREATE_THREAD_FAIL_LOGS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns retry backoff in ms for a failed host `CreateThread` (`PengVIn 5e286848`,
+/// via `18-larpcity-neo aaa8fe6`, GPL-3.0-or-later): retries up to twice, 1 ms apart,
+/// strictly on transient `ERROR_NOT_ENOUGH_MEMORY`.
+const fn create_thread_retry_delay_ms(error: u32, attempt: u32) -> Option<u32> {
+    if error == ERROR_NOT_ENOUGH_MEMORY && attempt < CREATE_THREAD_MAX_RETRIES {
+        Some(CREATE_THREAD_RETRY_DELAY_MS)
+    } else {
+        None
+    }
+}
+
+fn create_thread_with_retry(
+    mut create: impl FnMut() -> *mut c_void,
+    mut last_error: impl FnMut() -> u32,
+    mut sleep_ms: impl FnMut(u32),
+    mut on_failure: impl FnMut(u32, u32),
+) -> *mut c_void {
+    let mut attempt = 0u32;
+    loop {
+        let thread = create();
+        if !thread.is_null() {
+            return thread;
+        }
+        let error = last_error();
+        let Some(delay_ms) = create_thread_retry_delay_ms(error, attempt) else {
+            if attempt != 0 || error == ERROR_NOT_ENOUGH_MEMORY {
+                on_failure(error, attempt);
+            }
+            return std::ptr::null_mut();
+        };
+        attempt += 1;
+        sleep_ms(delay_ms);
+    }
+}
+
+/// Resumes a newly created suspended thread unless the caller asked for
+/// `CREATE_SUSPENDED`. On `ResumeThread == u32::MAX`, terminates and closes the
+/// suspended thread so it never leaks (`02-larpcity 2aae93b72` `#198`).
+fn resume_created_thread(
+    thread: *mut c_void,
+    flags: u32,
+    resume: impl FnOnce(*mut c_void) -> u32,
+    terminate: impl FnOnce(*mut c_void),
+    close: impl FnOnce(*mut c_void),
+) -> bool {
+    if flags & CREATE_SUSPENDED != 0 {
+        return true;
+    }
+    if resume(thread) == u32::MAX {
+        terminate(thread);
+        close(thread);
+        return false;
+    }
+    true
+}
 
 /// A title image's new thread, bound where the title's threads run (the
 /// module's text) before it runs: created suspended, bound, then let go
@@ -1124,6 +1186,8 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
+    let get_last_error = host!("kernel32.dll", "GetLastError": extern "system" fn() -> u32);
+    let set_last_error = host!("kernel32.dll", "SetLastError": extern "system" fn(u32));
     let original = (start as usize, parameter as usize);
     // The title's start routine behind ours, which sets the console's
     // floating point mode first ([`title_start`]).
@@ -1135,24 +1199,44 @@ pub extern "system" fn CreateThread(
     } else {
         (start, parameter, None)
     };
-    let free_if_not_made = |thread: *mut c_void| {
-        if thread.is_null()
-            && let Some(wrapped) = wrapped
-        {
-            // SAFETY: no thread was made to take it.
+    let free_wrapped = |wrapped: Option<*mut Start>| {
+        if let Some(wrapped) = wrapped {
+            // SAFETY: no thread started to consume `wrapped`.
             drop(unsafe { Box::from_raw(wrapped) });
         }
-        thread
+    };
+    let spawn_retried = |create_flags: u32| {
+        create_thread_with_retry(
+            || create(attributes, stack, start, parameter, create_flags, id),
+            || get_last_error(),
+            |ms| std::thread::sleep(std::time::Duration::from_millis(u64::from(ms))),
+            |error, attempts| {
+                let n = CREATE_THREAD_FAIL_LOGS.fetch_add(1, Relaxed) + 1;
+                if n <= 8 || n.is_power_of_two() {
+                    tracing::error!(
+                        error,
+                        stack,
+                        attempts,
+                        failures = n,
+                        "thread placement: CreateThread failed after resource-pressure retries"
+                    );
+                }
+                set_last_error(error);
+            },
+        )
     };
     if bound_to().is_none() && !recordside::on() {
-        let thread = free_if_not_made(create(attributes, stack, start, parameter, flags, id));
-        if !thread.is_null() {
+        let thread = spawn_retried(flags);
+        if thread.is_null() {
+            free_wrapped(wrapped);
+        } else {
             record_thread_entry(thread, original.0 as *const c_void, original.1 as *mut c_void);
         }
         return thread;
     }
-    let thread = free_if_not_made(create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id));
+    let thread = spawn_retried(flags | CREATE_SUSPENDED);
     if thread.is_null() {
+        free_wrapped(wrapped);
         return thread;
     }
     record_thread_entry(thread, original.0 as *const c_void, original.1 as *mut c_void);
@@ -1168,8 +1252,38 @@ pub extern "system" fn CreateThread(
     } else {
         bind(thread, Side::Title);
     }
-    if flags & CREATE_SUSPENDED == 0 {
-        host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+    let mut resume_error = 0u32;
+    if !resume_created_thread(
+        thread,
+        flags,
+        |h| {
+            let resumed = host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(h);
+            if resumed == u32::MAX {
+                resume_error = get_last_error();
+            }
+            resumed
+        },
+        |h| {
+            let terminate = host!("kernel32.dll", "TerminateThread": extern "system" fn(*mut c_void, u32) -> i32);
+            if terminate(h, ERROR_OPERATION_ABORTED) == 0 {
+                let error = get_last_error();
+                tracing::warn!(error, "thread placement: TerminateThread failed after ResumeThread failure");
+            }
+        },
+        |h| {
+            host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32)(h);
+        },
+    ) {
+        if let Some(map) = THREAD_ENTRY_RVA.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            map.remove(&(thread as usize));
+        }
+        free_wrapped(wrapped);
+        tracing::warn!(
+            error = resume_error,
+            "thread placement: ResumeThread failed; terminated and closed suspended title thread"
+        );
+        set_last_error(resume_error);
+        return std::ptr::null_mut();
     }
     thread
 }
@@ -1335,6 +1449,11 @@ fn maybe_raise_recording_priority(thread: *mut c_void, mask: u64) {
     }
 }
 
+/// Validates `GROUP_AFFINITY.Group` against `GetActiveProcessorGroupCount()` (`02-larpcity #198`).
+const fn validate_group_affinity(group: u16, active_groups: u16) -> bool {
+    group == 0 || (active_groups > 0 && group < active_groups)
+}
+
 pub extern "system" fn SetThreadGroupAffinity(
     thread: *mut c_void,
     affinity: *const GroupAffinity,
@@ -1346,6 +1465,13 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
     // SAFETY: the title passes a `GROUP_AFFINITY`.
     let asked = unsafe { affinity.read_unaligned() };
+    if asked.group != 0 {
+        let active_groups = host!("kernel32.dll", "GetActiveProcessorGroupCount": extern "system" fn() -> u16)();
+        if !validate_group_affinity(asked.group, active_groups) {
+            host!("kernel32.dll", "SetLastError": extern "system" fn(u32))(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+    }
     maybe_raise_recording_priority(thread, asked.mask as u64);
     let placed = if mode() == Mode::Title { placed(asked.mask as u64) } else { Placed::Dropped };
     match placed {
@@ -1686,5 +1812,117 @@ mod tests {
         assert_eq!(next_bulk_pin_action(BulkMode::On, true, true, false), None);
         assert_eq!(next_bulk_pin_action(BulkMode::Off, true, false, true), None);
         assert_eq!(next_bulk_pin_action(BulkMode::Off, true, true, true), Some(false));
+    }
+
+    #[test]
+    fn create_thread_retries_only_not_enough_memory_up_to_twice() {
+        use super::{
+            CREATE_THREAD_RETRY_DELAY_MS, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY,
+            create_thread_retry_delay_ms, create_thread_with_retry,
+        };
+        use std::ffi::c_void;
+
+        assert_eq!(create_thread_retry_delay_ms(ERROR_NOT_ENOUGH_MEMORY, 0), Some(CREATE_THREAD_RETRY_DELAY_MS));
+        assert_eq!(create_thread_retry_delay_ms(ERROR_NOT_ENOUGH_MEMORY, 1), Some(CREATE_THREAD_RETRY_DELAY_MS));
+        assert_eq!(create_thread_retry_delay_ms(ERROR_NOT_ENOUGH_MEMORY, 2), None);
+        assert_eq!(create_thread_retry_delay_ms(ERROR_INVALID_PARAMETER, 0), None);
+
+        // Recovers on 3rd attempt (after 2 retries).
+        let sentinel = 0x1234usize as *mut c_void;
+        let mut calls = 0u32;
+        let mut sleeps = Vec::new();
+        let mut failures = 0u32;
+        let got = create_thread_with_retry(
+            || {
+                calls += 1;
+                if calls < 3 { std::ptr::null_mut() } else { sentinel }
+            },
+            || ERROR_NOT_ENOUGH_MEMORY,
+            |ms| sleeps.push(ms),
+            |_, _| failures += 1,
+        );
+        assert_eq!(got, sentinel);
+        assert_eq!(calls, 3);
+        assert_eq!(sleeps, vec![1, 1]);
+        assert_eq!(failures, 0);
+
+        // Exhausts after 2 retries and notifies failure once.
+        let mut calls = 0u32;
+        let mut sleeps = Vec::new();
+        let mut logged = None;
+        let got = create_thread_with_retry(
+            || {
+                calls += 1;
+                std::ptr::null_mut()
+            },
+            || ERROR_NOT_ENOUGH_MEMORY,
+            |ms| sleeps.push(ms),
+            |err, att| logged = Some((err, att)),
+        );
+        assert!(got.is_null());
+        assert_eq!(calls, 3);
+        assert_eq!(sleeps, vec![1, 1]);
+        assert_eq!(logged, Some((ERROR_NOT_ENOUGH_MEMORY, 2)));
+
+        // Non-OOM errors fail immediately without sleeping.
+        let mut calls = 0u32;
+        let mut sleeps = 0u32;
+        let got = create_thread_with_retry(
+            || {
+                calls += 1;
+                std::ptr::null_mut()
+            },
+            || ERROR_INVALID_PARAMETER,
+            |_| sleeps += 1,
+            |_, _| panic!("non-OOM initial error must not log retry failure"),
+        );
+        assert!(got.is_null());
+        assert_eq!(calls, 1);
+        assert_eq!(sleeps, 0);
+    }
+
+    #[test]
+    fn failed_resume_terminates_and_closes_and_suspended_skips_resume() {
+        use super::{CREATE_SUSPENDED, resume_created_thread};
+        use std::ffi::c_void;
+
+        let thread = std::ptr::NonNull::<c_void>::dangling().as_ptr();
+        let events = std::cell::RefCell::new(Vec::new());
+        assert!(!resume_created_thread(
+            thread,
+            0,
+            |h| {
+                assert_eq!(h, thread);
+                u32::MAX
+            },
+            |h| {
+                assert_eq!(h, thread);
+                events.borrow_mut().push("terminate");
+            },
+            |h| {
+                assert_eq!(h, thread);
+                events.borrow_mut().push("close");
+            },
+        ));
+        assert_eq!(*events.borrow(), vec!["terminate", "close"]);
+
+        assert!(resume_created_thread(
+            thread,
+            CREATE_SUSPENDED,
+            |_| panic!("must not resume CREATE_SUSPENDED thread"),
+            |_| panic!("must not terminate"),
+            |_| panic!("must not close"),
+        ));
+    }
+
+    #[test]
+    fn invalid_non_zero_processor_group_is_rejected() {
+        use super::validate_group_affinity;
+        assert!(validate_group_affinity(0, 1));
+        assert!(validate_group_affinity(0, 0));
+        assert!(!validate_group_affinity(1, 1));
+        assert!(!validate_group_affinity(1, 0));
+        assert!(validate_group_affinity(1, 2));
+        assert!(!validate_group_affinity(2, 2));
     }
 }
