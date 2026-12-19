@@ -96,6 +96,7 @@
 //!   shaders and draws triangle lists with the title's own vertex counts.
 //!   It binds nothing.
 
+pub(crate) mod abi;
 mod alike;
 pub mod amd;
 mod bitcode;
@@ -169,21 +170,21 @@ pub fn comparison_filter(filter: u32) -> u32 {
     (filter & !0x180) | 0x80
 }
 pub use lower::{
-    direct_alone, direct_buffers, direct_buffers_srv, direct_cbv, direct_views,
+    USER_TABLE_WORD, direct_alone, direct_buffers, direct_buffers_srv, direct_cbv, direct_views,
     exchange_pair_enabled, f16_carry_free,
     flag_gates_lowered, global_gfx_rs_enabled, global_root_sig_enabled, hdr_clamp_on,
     heap_nonuniform_programs, host_amd, host_amd_windows, host_float_bits, host_max_wave,
     host_native_16bit, host_native16,
     host_native_amd, host_nvidia, host_rdna2, host_rt_tier, host_shader_model, host_supports_dxr12,
     host_supports_sm610, host_supports_work_graphs, host_ultra_gi_reflections, host_uses_wave32,
-    host_work_graphs_tier, nan_guard_on, packed_t252_enabled, pingpong_exchange_enabled,
-    ps_keep_waterfall_enabled, raw_store_i16_enabled, root_views, rv_free_begin, rv_free_end,
-    rv_note_lowered, set_host_amd, set_host_max_wave, set_host_native_16bit, set_host_native16,
-    set_host_nvidia,
-    set_host_rdna2, set_host_rt_tier, set_host_shader_model, set_host_ultra_gi_reflections,
-    set_host_work_graphs_tier, set_ps_keep_waterfall_default, shader_specialize,
-    target_shader_model,
-    with_space0_samplers,
+    host_work_graphs_tier, moves_user_data, nan_guard_on, packed_t252_enabled,
+    pingpong_exchange_enabled, ps_keep_waterfall_enabled, raw_store_i16_enabled, root_views,
+    rv_free_begin, rv_free_end, rv_note_lowered, set_host_amd, set_host_max_wave,
+    set_host_native_16bit, set_host_native16, set_host_nvidia, set_host_rdna2, set_host_rt_tier,
+    set_host_shader_model, set_host_ultra_gi_reflections, set_host_work_graphs_tier,
+    set_ps_keep_waterfall_default, shader_specialize, take_list_reads, target_shader_model,
+    user_data_dense, user_data_layout, user_data_layout_in, user_table_words, user_words_cap,
+    with_console_layout, with_space0_samplers,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -1049,7 +1050,8 @@ impl HostShader {
 /// One dword of user data and the root parameter that fills it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UserData {
-    /// Dword in the user-data buffer (the console's user-data index).
+    /// Dword in the user-data buffer: the console's user-data index, or under
+    /// `LARP_USER_DATA_DENSE` its place in the order the program first reads them.
     pub index: u32,
     /// Root parameter index in the title's root signature.
     pub slot: u8,

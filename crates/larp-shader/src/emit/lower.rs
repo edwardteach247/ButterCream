@@ -1656,20 +1656,226 @@ pub(super) fn match_unused_interpolation(inputs: &mut [SigElement]) {
     }
 }
 
+/// `RootType::Other` code of a fixed, 32-byte-aligned view-table list word placed directly in
+/// user data (`02-larpcity #324`, `LARP_USER_TABLE_WORDS`, requires `LARP_USER_DATA_DENSE`).
+/// Kept in `lower.rs` and re-exported from `emit::USER_TABLE_WORD` until Wave D merge moves it
+/// into `emit/shader.rs` below `USER_REFLECTIONS` (`0x10b`).
+pub const USER_TABLE_WORD: u32 = 0x110;
+
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let details = super::by_hash::current_lowering();
     if details.reflections.is_none() {
-        return lower_once(parts);
+        return lower_with_word_cap(parts);
     }
     // `LARP_REFLECTION_QUALITY`: if a reflection transform fails to lower, fall back to title code.
-    lower_once(parts).or_else(|_| {
+    lower_with_word_cap(parts).or_else(|_| {
         super::by_hash::refuse_reflections(super::by_hash::current_hash());
         let _as_title = super::by_hash::enter_lowering(super::by_hash::Lowering {
             reflections: None,
             ..details
         });
-        lower_once(parts)
+        lower_with_word_cap(parts)
     })
+}
+
+fn lower_with_word_cap(parts: &Parts) -> Result<Lowered, ShaderError> {
+    let lowered = lower_once(parts);
+    // Keep list words under the stage's cap (within ButterCreme's 64-DWORD `GlobalGfx` budget).
+    // A program that exceeds its cap is lowered again with only the words that leave room for
+    // its other user data plus the reclaimed table bases, then without words if that still passes.
+    if user_table_words()
+        && let Ok(l) = &lowered
+        && rounded_user_dwords(l) > user_words_cap(parts.native.stage)
+        && l.user_data.iter().any(is_table_word)
+    {
+        let words = l.user_data.iter().filter(|u| is_table_word(u)).count() as u32;
+        let tables = l
+            .user_data
+            .iter()
+            .filter(|u| is_table_word(u))
+            .map(|u| u.slot)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len() as u32;
+        let others = l.user_data.len() as u32 - words;
+        let budget = user_words_cap(parts.native.stage).saturating_sub(others + tables);
+        if budget > 0 {
+            let again = {
+                let _reset = ResetWords::with_budget(budget);
+                lower_once(parts)
+            };
+            if again
+                .as_ref()
+                .is_ok_and(|l| rounded_user_dwords(l) <= user_words_cap(parts.native.stage))
+            {
+                return again;
+            }
+        }
+        let _reset = ResetWords::without_words();
+        return lower_once(parts);
+    }
+    lowered
+}
+
+/// Drop guard restoring [`WORD_BUDGET`] / [`TABLE_WORDS_OFF`] across retry lowerings,
+/// including when lowering panics (`02-larpcity #324`).
+struct ResetWords {
+    budget: Option<u32>,
+    off: bool,
+}
+
+impl ResetWords {
+    fn with_budget(budget: u32) -> Self {
+        Self {
+            budget: WORD_BUDGET.replace(Some(budget)),
+            off: TABLE_WORDS_OFF.get(),
+        }
+    }
+
+    fn without_words() -> Self {
+        Self {
+            budget: WORD_BUDGET.get(),
+            off: TABLE_WORDS_OFF.replace(true),
+        }
+    }
+}
+
+impl Drop for ResetWords {
+    fn drop(&mut self) {
+        WORD_BUDGET.set(self.budget);
+        TABLE_WORDS_OFF.set(self.off);
+    }
+}
+
+fn is_table_word(u: &UserData) -> bool {
+    u.root == RootType::Other(USER_TABLE_WORD)
+}
+
+fn rounded_user_dwords(l: &Lowered) -> u32 {
+    l.user_data
+        .iter()
+        .map(|u| u.index + 1)
+        .max()
+        .unwrap_or(0)
+        .next_multiple_of(4)
+}
+
+fn parse_switch_on_os(raw: Option<&std::ffi::OsStr>) -> bool {
+    raw.and_then(|v| v.to_str()).is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+    })
+}
+
+pub(super) fn parse_switch_on(name: &str) -> bool {
+    parse_switch_on_os(std::env::var_os(name).as_deref())
+}
+
+pub(super) fn parse_switch_default_on_val(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+pub(super) fn parse_switch_default_on(name: &str) -> bool {
+    parse_switch_default_on_val(std::env::var(name).ok().as_deref())
+}
+
+/// Pure `(dense, list_words)` answer for `LARP_USER_DATA_DENSE` and `LARP_USER_TABLE_WORDS`
+/// (`02-larpcity #324`, default `(false, false)` until `larp-gpu` coordinates host fills,
+/// `shader_replace`, `shader_cache`, and `GlobalGfx` `VS_MAX_UD`/`PS_MAX_UD`).
+pub fn user_data_layout_in(
+    dense: Option<&std::ffi::OsStr>,
+    words: Option<&std::ffi::OsStr>,
+) -> (bool, bool) {
+    let dense = parse_switch_on_os(dense);
+    let words = parse_switch_on_os(words);
+    (dense, dense && words)
+}
+
+/// Process-wide `(dense, list_words)` layout (ignores [`with_console_layout`] so shader cache
+/// keys computed while translating a replacement still describe the process layout).
+pub fn user_data_layout() -> (bool, bool) {
+    static LAYOUT: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *LAYOUT.get_or_init(|| {
+        user_data_layout_in(
+            std::env::var_os("LARP_USER_DATA_DENSE").as_deref(),
+            std::env::var_os("LARP_USER_TABLE_WORDS").as_deref(),
+        )
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_USER_DATA_DENSE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_USER_TABLE_WORDS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    static CONSOLE_LAYOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TABLE_WORDS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static WORD_BUDGET: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    static LIST_READS: std::cell::RefCell<[u32; 3]> = const { std::cell::RefCell::new([0; 3]) };
+}
+
+#[derive(Clone, Copy)]
+enum ListRead {
+    Fixed,
+    Computed,
+    Unaligned,
+}
+
+/// View-table entry reads lowered on this thread since the last call: `[fixed, computed, unaligned]`.
+pub fn take_list_reads() -> [u32; 3] {
+    LIST_READS.with_borrow_mut(std::mem::take)
+}
+
+/// Whether root constants pack only the user-data dwords read (`LARP_USER_DATA_DENSE`, default OFF).
+pub fn user_data_dense() -> bool {
+    if CONSOLE_LAYOUT.get() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_USER_DATA_DENSE.get() {
+        return on;
+    }
+    user_data_layout().0
+}
+
+/// Whether fixed 32-byte-aligned view-table list words move into root constants
+/// (`LARP_USER_TABLE_WORDS`, requires `LARP_USER_DATA_DENSE`, default OFF).
+pub fn user_table_words() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_USER_TABLE_WORDS.get() {
+        return on && user_data_dense();
+    }
+    user_data_layout().1 && user_data_dense()
+}
+
+/// Whether any active layout switch moves user data off the console's indices.
+pub fn moves_user_data() -> bool {
+    user_data_dense() || user_table_words()
+}
+
+/// Runs `f` with the console user-data layout (for `shader_replace` entries that index console slots).
+pub fn with_console_layout<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CONSOLE_LAYOUT.set(self.0);
+        }
+    }
+    let _reset = Reset(CONSOLE_LAYOUT.replace(true));
+    f()
+}
+
+/// Stage cap on packed user-data DWORDs with `LARP_USER_TABLE_WORDS`: keeps `Vs/Ms + Ps <= 40`
+/// (reclaiming 8 DWORDs inside ButterCreme's 64-DWORD `GlobalGfx` root signature once
+/// `pipeline/host.rs` aligns `VS_MAX_UD`/`PS_MAX_UD` with these caps) and `Cs <= 24`.
+pub fn user_words_cap(stage: HwStage) -> u32 {
+    match stage {
+        HwStage::Cs => 24,
+        HwStage::Ps | HwStage::Ms => 20,
+        _ => 16,
+    }
 }
 
 fn lower_once(parts: &Parts) -> Result<Lowered, ShaderError> {
@@ -1693,18 +1899,6 @@ fn lower_once(parts: &Parts) -> Result<Lowered, ShaderError> {
         }
     }
     exact
-}
-
-fn parse_switch_on(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
-    })
-}
-
-fn parse_switch_default_on(name: &str) -> bool {
-    !std::env::var(name).is_ok_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-    })
 }
 
 /// `LARP_ROOT_VIEWS` (default ON in Wave C, `=0` disables): promote fixed-offset static
@@ -2366,6 +2560,8 @@ pub(super) struct Lower<'a> {
     params: &'a FxHashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
+    /// Under [`user_data_dense`]: pre-dense user-data index -> packed root-constant dword.
+    user_dense: BTreeMap<u32, u32>,
     /// Table places the code moves halves through
     /// ([`super::HostShader::half_views`]), as lowered so far, and the
     /// accesses lowered so.
@@ -9329,6 +9525,7 @@ impl<'a> Lower<'a> {
             params: &shared.params,
             user_data: None,
             user_reads: BTreeMap::new(),
+            user_dense: BTreeMap::new(),
             half_views: Default::default(),
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
@@ -10751,7 +10948,14 @@ impl<'a> Lower<'a> {
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
-        let user_data = self.user_reads.values().copied().collect();
+        let user_data = self
+            .user_reads
+            .values()
+            .map(|u| UserData {
+                index: self.user_dense.get(&u.index).copied().unwrap_or(u.index),
+                ..*u
+            })
+            .collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs: Vec<u8> = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs: Vec<u8> = self.s.root_srvs.iter().map(|r| r.0).collect();
@@ -11264,6 +11468,13 @@ impl<'a> Lower<'a> {
 
     /// User-data dword `index`, loaded in the entry block.
     fn user_at(&mut self, index: u32) -> V {
+        // Densely laid (`LARP_USER_DATA_DENSE`): pack read dwords in first-read order.
+        let index = if user_data_dense() {
+            let next = self.user_dense.len() as u32;
+            *self.user_dense.entry(index).or_insert(next)
+        } else {
+            index
+        };
         self.s.user_data = self.s.user_data.max(index + 1);
         let h = match self.user_data {
             Some(h) => h,
@@ -19260,6 +19471,41 @@ impl<'a> Lower<'a> {
             Some(root @ (RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => root,
             _ => return Err("a descriptor outside the heaps"),
         };
+        if root == RootType::Table && !sampler {
+            let why = if a.dynamic.is_some() {
+                ListRead::Computed
+            } else if a.offset.checked_add(4 * u32::from(first)).is_none_or(|t| t & 31 != 0) {
+                ListRead::Unaligned
+            } else {
+                ListRead::Fixed
+            };
+            LIST_READS.with_borrow_mut(|c| c[why as usize] += 1);
+        }
+        // A view table's fixed 32-byte-aligned entry: read its list word directly from root
+        // constants (`LARP_USER_TABLE_WORDS`) when within `WORD_BUDGET` (`02-larpcity #324`).
+        if root == RootType::Table
+            && !sampler
+            && a.dynamic.is_none()
+            && user_table_words()
+            && !TABLE_WORDS_OFF.get()
+            && let Some(total) = a.offset.checked_add(4 * u32::from(first))
+            && total & 31 == 0
+        {
+            let slot = self.x.native.layout[a.param].slot;
+            let entry = total / 32;
+            let known = self.user_reads.values().any(|u| {
+                u.root == RootType::Other(USER_TABLE_WORD) && u.slot == slot && u.dword == entry
+            });
+            let taken = || {
+                self.user_reads
+                    .values()
+                    .filter(|u| u.root == RootType::Other(USER_TABLE_WORD))
+                    .count() as u32
+            };
+            if known || WORD_BUDGET.get().is_none_or(|budget| taken() < budget) {
+                return Ok(self.host_word(RootType::Other(USER_TABLE_WORD), slot, entry));
+            }
+        }
         let c = self.cur;
         // `#2805` (`14-minixs` / `larpcity/larp`): for static view-table lookups at a
         // 32-byte-aligned constant offset, hoist `((user_data[param] >> 5) << 2)` once into
@@ -29873,5 +30119,70 @@ mod group_lds_bounds_tests {
         assert!(derived.contains(&v_phi));
         assert!(!derived.contains(&v_exec));
         assert!(!derived.contains(&v_after_exec));
+    }
+}
+
+#[cfg(test)]
+mod user_data_dense_tests {
+    use std::ffi::OsStr;
+
+    use super::{
+        ResetWords, TABLE_WORDS_OFF, TEST_USER_DATA_DENSE, TEST_USER_TABLE_WORDS, WORD_BUDGET,
+        moves_user_data, user_data_layout_in, user_words_cap, with_console_layout,
+    };
+    use crate::native::HwStage;
+
+    #[test]
+    fn user_data_layout_in_normalizes_switch_spellings() {
+        let on = |s: &str| Some(OsStr::new(s));
+        assert_eq!(user_data_layout_in(None, None), (false, false));
+        assert_eq!(user_data_layout_in(on("1"), None), (true, false));
+        assert_eq!(user_data_layout_in(on("on"), on("yes")), (true, true));
+        assert_eq!(user_data_layout_in(on("TRUE"), on("1")), (true, true));
+        assert_eq!(user_data_layout_in(on("0"), on("1")), (false, false));
+        assert_eq!(user_data_layout_in(on("off"), on("on")), (false, false));
+        assert_eq!(user_data_layout_in(on(""), on("1")), (false, false));
+    }
+
+    #[test]
+    fn with_console_layout_and_reset_words_restore_on_panic() {
+        let prev_d = TEST_USER_DATA_DENSE.replace(Some(true));
+        let prev_w = TEST_USER_TABLE_WORDS.replace(Some(true));
+        assert!(moves_user_data());
+        let caught = std::panic::catch_unwind(|| {
+            with_console_layout(|| {
+                assert!(!moves_user_data());
+                panic!("simulated translation panic");
+            });
+        });
+        assert!(caught.is_err());
+        assert!(moves_user_data());
+        TEST_USER_DATA_DENSE.set(prev_d);
+        TEST_USER_TABLE_WORDS.set(prev_w);
+
+        let caught = std::panic::catch_unwind(|| {
+            let _reset = ResetWords::with_budget(3);
+            assert_eq!(WORD_BUDGET.get(), Some(3));
+            panic!("lowering failed");
+        });
+        assert!(caught.is_err());
+        assert_eq!(WORD_BUDGET.get(), None);
+
+        let caught = std::panic::catch_unwind(|| {
+            let _reset = ResetWords::without_words();
+            assert!(TABLE_WORDS_OFF.get());
+            panic!("lowering failed");
+        });
+        assert!(caught.is_err());
+        assert!(!TABLE_WORDS_OFF.get());
+    }
+
+    #[test]
+    fn user_words_caps_fit_global_gfx_budget() {
+        assert_eq!(user_words_cap(HwStage::Cs), 24);
+        assert_eq!(user_words_cap(HwStage::Ps), 20);
+        assert_eq!(user_words_cap(HwStage::Ms), 20);
+        assert_eq!(user_words_cap(HwStage::Vs), 16);
+        assert!(10 + user_words_cap(HwStage::Ms) + user_words_cap(HwStage::Ps) <= 64);
     }
 }
