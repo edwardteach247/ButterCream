@@ -1510,20 +1510,6 @@ pub(crate) fn prefetch_kept(kept: *const Kept) {
     let _ = kept;
 }
 
-/// Prefetches CL0–CL1 of the [`Kept`] referenced by `hint` right before
-/// `draw::State::list_entry_finish_take` dereferences it (covers `Kept` as well
-/// as `TableEntry` / `PlacedEntry` whose `Entry` is already hot in L1D).
-#[inline(always)]
-pub(crate) fn prefetch_quick_hint(hint: &QuickHint) {
-    match *hint {
-        QuickHint::Kept(k) => prefetch_kept(k),
-        QuickHint::TableEntry { entry, .. } | QuickHint::PlacedEntry { entry, .. } => {
-            prefetch_kept(entry.view.load(Relaxed));
-        }
-        QuickHint::None => {}
-    }
-}
-
 /// The kept views of table entries, by the entry's index, in pages made at
 /// their first use.
 ///
@@ -4052,17 +4038,18 @@ fn read_staged_placed_entry_ctx<R>(
 /// `&'static Entry` + `key` without re-decoding `carried_entry`, re-walking
 /// `TABLE`/`PLACED_TABLE`, or jumping into `#[cold] finish_take_ctx_slow`.
 #[derive(Clone, Copy)]
-#[repr(align(16))]
 pub(crate) enum QuickHint {
     None,
     Kept(*const Kept),
     TableEntry {
         entry: &'static Entry,
+        kept: *const Kept,
         key: u64,
         words: u64,
     },
     PlacedEntry {
         entry: &'static Entry,
+        kept: *const Kept,
         key: u64,
         generation: u32,
         words: u64,
@@ -4070,8 +4057,8 @@ pub(crate) enum QuickHint {
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<QuickHint>() == 32);
-    assert!(std::mem::align_of::<QuickHint>() == 16);
+    assert!(std::mem::size_of::<QuickHint>() <= 48);
+    assert!(std::mem::align_of::<QuickHint>() == 8);
 };
 
 /// Result of inline [`quick_lookup_ctx`] for `draw::State::list_entry` (replaces
@@ -4109,7 +4096,9 @@ pub(crate) fn quick_lookup_ctx(r: &Record, ctx: &StageLookupCtx) -> QuickLookup 
             let guard = TableGuard::enter();
             if let Some(e) = entry_made(&guard, r.i) {
                 let key = e.key.load(Acquire);
+                let kept = e.view.load(Acquire).cast_const();
                 if answers(key, r.generation) {
+                    prefetch_kept(kept);
                     let index = key as u32;
                     let flags = (key >> 32) as u32 & KEY_FLAGS_MASK;
                     // SAFETY: callers of `quick_lookup_ctx` hold an active `Live` list;
@@ -4118,7 +4107,7 @@ pub(crate) fn quick_lookup_ctx(r: &Record, ctx: &StageLookupCtx) -> QuickLookup 
                     let entry: &'static Entry = unsafe { &*std::ptr::from_ref(e) };
                     return QuickLookup::Hit(
                         Quick::from_flags(index, flags, false, DOMAIN_TABLE),
-                        QuickHint::TableEntry { entry, key, words },
+                        QuickHint::TableEntry { entry, kept, key, words },
                     );
                 }
             }
@@ -4159,7 +4148,9 @@ fn quick_lookup_placed_entry_ctx(r: &Record, ctx: &StageLookupCtx) -> QuickLooku
         return QuickLookup::Miss;
     };
     let key = e.key.load(Acquire);
+    let kept = e.view.load(Acquire).cast_const();
     if answers(key, generation) {
+        prefetch_kept(kept);
         let index = key as u32;
         let flags = (key >> 32) as u32 & KEY_FLAGS_MASK;
         // SAFETY: callers of `quick_lookup_ctx` hold an active `Live` list;
@@ -4168,7 +4159,7 @@ fn quick_lookup_placed_entry_ctx(r: &Record, ctx: &StageLookupCtx) -> QuickLooku
         let entry: &'static Entry = unsafe { &*std::ptr::from_ref(e) };
         return QuickLookup::Hit(
             Quick::from_flags(index, flags, false, DOMAIN_PLACED),
-            QuickHint::PlacedEntry { entry, key, generation, words },
+            QuickHint::PlacedEntry { entry, kept, key, generation, words },
         );
     }
     QuickLookup::Miss
@@ -4228,14 +4219,13 @@ pub(crate) fn finish_take_ctx_ref(r: &Record, live: &Live, ctx: &StageLookupCtx,
         });
     }
     let entry_hint = match *hint {
-        QuickHint::TableEntry { entry, key, words } => Some((entry, key, r.generation, words, false)),
-        QuickHint::PlacedEntry { entry, key, generation, words } => Some((entry, key, generation, words, true)),
+        QuickHint::TableEntry { entry, kept, key, words } => Some((entry, kept, key, r.generation, words, false)),
+        QuickHint::PlacedEntry { entry, kept, key, generation, words } => Some((entry, kept, key, generation, words, true)),
         QuickHint::None | QuickHint::Kept(_) => None,
     };
-    if let Some((entry, key, expected_gen, words, is_placed)) = entry_hint {
+    if let Some((entry, kept, key, expected_gen, words, is_placed)) = entry_hint {
         // `quick_lookup_ctx` already verified `answers(key, expected_gen)` on this snapshot `key`.
         debug_assert!(answers(key, expected_gen));
-        let kept = entry.view.load(Acquire).cast_const();
         let index = key as u32;
         if !kept.is_null() {
             let k = live_ref(kept);

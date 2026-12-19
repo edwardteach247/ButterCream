@@ -2300,10 +2300,8 @@ pub(crate) fn shapes_line(frames: f64) {
 
 /// 128-entry direct-mapped (`16 KiB` = 4 pages per thread) 64-byte-aligned
 /// inline hot-shape front cache ahead of `SHAPE_NUMBERS` -> `SHAPE_PAGES`.
-/// Restored from 32-set × 2-way (64 entries, `eb6e965`): halving capacity
-/// doubled conflict misses into `cached_shape_number` (`+0.08%` cycles) while
-/// adding way-select branches (`+0.09%` cycles in `create_placed_srv`) with no
-/// L1 DTLB savings (`40.85 -> 39.77 PTI`).
+/// Restored to 128 entries after Loop 4 uProf/ETW showed 64 entries increased
+/// conflict misses (`create_placed_srv` `0.37% -> 0.49%` cycles, `0.60% -> 0.73%` ETW).
 /// Each slot is exactly 128 bytes (2 cache lines) with `words: AlignedShapeWords`
 /// at offset 32 (32-byte aligned, zero cache-line splits).
 const HOT_SHAPES_LEN: usize = 128;
@@ -3544,11 +3542,37 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 fn write_words_unstriped(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) {
     match carried {
         Some([a, b, c, d, e]) => {
+            #[cfg(target_endian = "little")]
+            if (handle & 7) == 0 {
+                let p = handle as *mut u64;
+                // SAFETY: `handle` is 8-byte aligned and points to a 32-byte view descriptor slot.
+                // `write_volatile` emits 4 aligned 8-byte stores instead of allowing LLVM to widen
+                // them into an unaligned 32-byte `vmovdqu` store.
+                unsafe {
+                    p.write_volatile(u64::from(VIEW_TAG) | (u64::from(i) << 32));
+                    p.add(1).write_volatile(u64::from(generation) | (u64::from(a) << 32));
+                    p.add(2).write_volatile(u64::from(b) | (u64::from(c) << 32));
+                    p.add(3).write_volatile(u64::from(d) | (u64::from(e) << 32));
+                }
+                return;
+            }
             // SAFETY: the handle is a view's descriptor slot, 32 bytes.
             unsafe { (handle as *mut [u32; 8]).write_unaligned([VIEW_TAG, i, generation, a, b, c, d, e]) };
         }
-        // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-        None => unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) },
+        None => {
+            #[cfg(target_endian = "little")]
+            if (handle & 7) == 0 {
+                let p = handle as *mut u64;
+                // SAFETY: `handle` is 8-byte aligned and points to a descriptor slot, at least 16 bytes.
+                unsafe {
+                    p.write_volatile(u64::from(VIEW_TAG) | (u64::from(i) << 32));
+                    p.add(1).cast::<u32>().write_volatile(generation);
+                }
+                return;
+            }
+            // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+            unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+        }
     }
 }
 
@@ -4437,34 +4461,39 @@ pub(super) unsafe fn load_placed_buffer_srv_lanes(rp: *const u32, dp: *const u32
     }
 }
 
+/// Cold payload bundled by reference so [`finish_placed_srv_shader_slot`] fits
+/// in Win64's 4 integer parameter registers (`rcx, rdx, r8, r9`) with zero stack args.
+struct PlacedSrvShaderSlot {
+    rp: *const u32,
+    dp: *const u32,
+    address: u64,
+    i: u32,
+    generation: u32,
+    carried: [u32; 5],
+    precomputed_stride: Option<u32>,
+}
+
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 unsafe fn finish_placed_srv_shader_slot(
     heap: &Heap,
     index: u32,
     handle: u64,
-    i: u32,
-    generation: u32,
-    rp: *const u32,
-    dp: *const u32,
-    address: u64,
-    carried: [u32; 5],
-    precomputed_stride: Option<u32>,
+    slot: &PlacedSrvShaderSlot,
 ) {
-    write_words(handle, i, generation, Some(carried));
+    write_words(handle, slot.i, slot.generation, Some(slot.carried));
     if let Some(Some(host)) = heap.host.get() {
-        // SAFETY: caller verified `rp` (`rp[0] == 1`) and `dp` (`dp[1] == 1`) remain live for this call.
+        // SAFETY: caller verified `slot.rp` (`rp[0] == 1`) and `slot.dp` (`dp[1] == 1`) remain live for this call.
         unsafe {
             host.mirror_written_buffer_srv_raw(
                 index,
                 handle,
-                i,
-                generation,
-                rp,
-                dp,
-                address,
-                precomputed_stride,
-                stage::is_carried_bytes(&carried),
+                slot.i,
+                slot.generation,
+                slot.rp,
+                slot.dp,
+                slot.address,
+                slot.precomputed_stride,
+                stage::is_carried_bytes(&slot.carried),
             );
         }
     } else {
@@ -4539,20 +4568,18 @@ pub(crate) extern "system" fn create_placed_srv(
             )
         };
         if let Some((heap, index)) = shader_slot(handle) {
+            let slot = PlacedSrvShaderSlot {
+                rp,
+                dp,
+                address,
+                i,
+                generation,
+                carried,
+                precomputed_stride,
+            };
             // SAFETY: `rp` and `dp` remain live and validated (`r0 == 1 && dp[1] == 1`).
             unsafe {
-                finish_placed_srv_shader_slot(
-                    heap,
-                    index,
-                    handle,
-                    i,
-                    generation,
-                    rp,
-                    dp,
-                    address,
-                    carried,
-                    precomputed_stride,
-                );
+                finish_placed_srv_shader_slot(heap, index, handle, &slot);
             }
         } else {
             write_words_unstriped(handle, i, generation, Some(carried));

@@ -514,7 +514,7 @@ fn compute_send_mask_for_runs(runs: &[&HostList], own: bool, has_card: bool) -> 
         inputs.has_named_textures |=
             r.has_named.load(Ordering::Relaxed) || r.has_entries.load(Ordering::Relaxed);
         inputs.has_gpu_commands |= r.gpu_work.load(Ordering::Relaxed) >= GPU_COMMANDS;
-        inputs.has_buffer_work |= r.has_copies_held.load(Ordering::Relaxed)
+        inputs.has_buffer_work |= (r.held_flags.load(Ordering::Relaxed) & HELD_FLAG_COPIES) != 0
             || r.has_held_spans.load(Ordering::Relaxed)
             || r.fed_held_ptr.load(Ordering::Relaxed) != 0
             || r.has_buffer_reads.load(Ordering::Relaxed)
@@ -7834,6 +7834,11 @@ const COLD_INDIRECT_ARGS: u64 = 1 << 15;
 const COLD_MDEI_RAW: u64 = 1 << 16;
 const COLD_TWIN_KEPT: u64 = 1 << 17;
 const COLD_ELIDED_GPU_WRITES: u64 = 1 << 18;
+/// Bitmask flags packed into `HostList::held_flags` (replacing three separate
+/// `AtomicBool`s so `note_shadow_held_with` pays one load + at most one `fetch_or`).
+const HELD_FLAG_COPIES: u8 = 1 << 0;
+const HELD_FLAG_DIRECT: u8 = 1 << 1;
+const HELD_FLAG_TRACKED: u8 = 1 << 2;
 /// Sentinel stored in `HostList::bound_view_heap` when a foreign/internal pass
 /// clobbers the bound descriptor heap via `set_bound_view_heap(0)`. Keeps
 /// `ever_used_view_heap()` `true` without changing `HostList`'s struct layout.
@@ -7978,17 +7983,16 @@ pub(crate) struct HostList {
     has_rt_built: std::sync::atomic::AtomicBool,
     has_copies: std::sync::atomic::AtomicBool,
     has_watched_refreshes: std::sync::atomic::AtomicBool,
-    has_copies_held: std::sync::atomic::AtomicBool,
+    /// Packed `HELD_FLAG_COPIES | HELD_FLAG_DIRECT | HELD_FLAG_TRACKED` bitmask.
+    /// `HELD_FLAG_TRACKED` is true when `copies_held` or `refresh_holds` holds
+    /// any shadow with `Shadow::tracks_inflight()` (all `direct` shadows plus
+    /// non-direct `uploaded`/`taken` shadows for `V4-B4b` copy-ahead reader tracking).
+    held_flags: std::sync::atomic::AtomicU8,
     /// Lock-free hold slot for the process-lifetime fed-heap `Shadow` pointer
     /// (`0` = not held by this list, else `Arc::as_ptr(shadow) as usize`),
     /// avoiding `held_lately` hashing and `Deferred::copies_held` traffic on
     /// `HostList::hold_copy` for the fed heap.
     fed_held_ptr: std::sync::atomic::AtomicUsize,
-    has_direct_held: std::sync::atomic::AtomicBool,
-    /// True when `copies_held` or `refresh_holds` holds any shadow with
-    /// `Shadow::tracks_inflight()` (all `direct` shadows plus non-direct
-    /// `uploaded`/`taken` shadows for `V4-B4b` copy-ahead reader tracking).
-    has_tracked_held: std::sync::atomic::AtomicBool,
     /// `W11A++-4` (`63-sixseven 627eb1b`, `fabionfsc` / `jgoyvaerts/larp-upstream`,
     /// GPL-3.0-or-later): true while `deferred.held_reads` or `deferred.held_writes`
     /// contains explicit sub-ranges on `only_held` copies for async-compute ordering.
@@ -13508,7 +13512,7 @@ impl Touch {
                 t.held.insert(fed_ptr);
             }
             if list.has_copies.load(Ordering::Relaxed)
-                || list.has_copies_held.load(Ordering::Relaxed)
+                || (list.held_flags.load(Ordering::Relaxed) & HELD_FLAG_COPIES) != 0
                 || list.has_held_ranges.load(Ordering::Relaxed)
                 || list.has_held_spans.load(Ordering::Relaxed)
             {
@@ -17358,10 +17362,8 @@ impl Host {
                 has_rt_built: std::sync::atomic::AtomicBool::new(false),
                 has_copies: std::sync::atomic::AtomicBool::new(false),
                 has_watched_refreshes: std::sync::atomic::AtomicBool::new(false),
-                has_copies_held: std::sync::atomic::AtomicBool::new(false),
+                held_flags: std::sync::atomic::AtomicU8::new(0),
                 fed_held_ptr: std::sync::atomic::AtomicUsize::new(0),
-                has_direct_held: std::sync::atomic::AtomicBool::new(false),
-                has_tracked_held: std::sync::atomic::AtomicBool::new(false),
                 has_held_ranges: std::sync::atomic::AtomicBool::new(false),
                 has_held_spans: std::sync::atomic::AtomicBool::new(false),
                 heap_pass_stamp: std::sync::atomic::AtomicU64::new(0),
@@ -26113,7 +26115,7 @@ impl Host {
         {
             let kick_pieces = is_graphics
                 || runs.iter().any(|r| {
-                    r.has_copies_held.load(Ordering::Relaxed)
+                    (r.held_flags.load(Ordering::Relaxed) & HELD_FLAG_COPIES) != 0
                         || r.has_held_spans.load(Ordering::Relaxed)
                         || r.fed_held_ptr.load(Ordering::Relaxed) != 0
                 });
@@ -26319,7 +26321,7 @@ impl Host {
         if !any_waits {
             let mut entered_steps = false;
             for list in runs {
-                if list.has_tracked_held.load(Ordering::Relaxed)
+                if (list.held_flags.load(Ordering::Relaxed) & HELD_FLAG_TRACKED) != 0
                     && list.has_gpu_work()
                     && !list.needs_heavy_submit_steps(direct_trust)
                 {
@@ -26361,7 +26363,7 @@ impl Host {
             let gpu_work = list.has_gpu_work();
             let needs_steps = any_waits
                 || list.needs_heavy_submit_steps(direct_trust)
-                || (!gpu_work && list.has_tracked_held.load(Ordering::Relaxed));
+                || (!gpu_work && (list.held_flags.load(Ordering::Relaxed) & HELD_FLAG_TRACKED) != 0);
             let was_untouched = if needs_steps {
                 crate::submitzones::to(crate::submitzones::Place::Steps);
                 in_preludes = false;
@@ -27053,7 +27055,7 @@ impl Host {
                                     return true;
                                 }
                                 runs.iter().any(|l| {
-                                    if !l.has_tracked_held.load(Ordering::Relaxed) {
+                                    if (l.held_flags.load(Ordering::Relaxed) & HELD_FLAG_TRACKED) == 0 {
                                         return false;
                                     }
                                     let d = l.deferred_ro();
@@ -27170,7 +27172,7 @@ impl Host {
                 }
             };
             for l in runs {
-                if !l.has_tracked_held.load(Ordering::Relaxed) {
+                if (l.held_flags.load(Ordering::Relaxed) & HELD_FLAG_TRACKED) == 0 {
                     continue;
                 }
                 let deferred = l.deferred_ro();
@@ -28170,10 +28172,10 @@ impl HostList {
             // Return any still-attached recording cache (normal closed lists already
             // returned theirs in `close_native`, making this a single null check).
             self.record_cache.release_owned();
-            let has_direct_held = std::mem::replace(self.has_direct_held.get_mut(), false);
-            *self.has_tracked_held.get_mut() = false;
+            let held_flags = std::mem::replace(self.held_flags.get_mut(), 0);
+            let has_direct_held = (held_flags & HELD_FLAG_DIRECT) != 0;
             let has_fills_writes = std::mem::replace(self.has_fills_writes.get_mut(), false);
-            let has_copies_held = std::mem::replace(self.has_copies_held.get_mut(), false);
+            let has_copies_held = (held_flags & HELD_FLAG_COPIES) != 0;
             let has_held_ranges = std::mem::replace(self.has_held_ranges.get_mut(), false);
             *self.has_card_reads.get_mut() = false;
             let has_buffer_reads = std::mem::replace(self.has_buffer_reads.get_mut(), false);
@@ -28551,11 +28553,12 @@ impl HostList {
         };
         {
             if self.has_deferred_any.load(Ordering::Relaxed) && self.has_deferred_any.swap(false, Ordering::Relaxed) {
+                let held_flags = self.held_flags.load(Ordering::Relaxed);
                 let flags = DeferredClearFlags {
-                    has_direct_held: self.has_direct_held.load(Ordering::Relaxed),
+                    has_direct_held: (held_flags & HELD_FLAG_DIRECT) != 0,
                     has_fills_writes: self.has_fills_writes.load(Ordering::Relaxed),
                     has_mdei: (cold & COLD_MDEI_RAW) != 0,
-                    has_copies_held: self.has_copies_held.load(Ordering::Relaxed),
+                    has_copies_held: (held_flags & HELD_FLAG_COPIES) != 0,
                     has_held_ranges: self.has_held_ranges.load(Ordering::Relaxed),
                     has_buffer_reads: self.has_buffer_reads.load(Ordering::Relaxed),
                     has_held_spans: self.has_held_spans.load(Ordering::Relaxed),
@@ -28720,10 +28723,8 @@ impl HostList {
         self.has_held_ranges.store(false, Ordering::Relaxed);
         self.has_card_reads.store(false, Ordering::Relaxed);
         self.has_watched_refreshes.store(false, Ordering::Relaxed);
-        self.has_copies_held.store(false, Ordering::Relaxed);
+        self.held_flags.store(0, Ordering::Relaxed);
         self.fed_held_ptr.store(0, Ordering::Relaxed);
-        self.has_direct_held.store(false, Ordering::Relaxed);
-        self.has_tracked_held.store(false, Ordering::Relaxed);
         self.has_held_spans.store(false, Ordering::Relaxed);
         self.heap_pass_stamp.store(0, Ordering::Relaxed);
     }
@@ -31972,19 +31973,17 @@ impl HostList {
         shadow: &std::sync::Arc<crate::shadow::Shadow>,
         is_direct: bool,
     ) -> std::sync::Arc<crate::shadow::Shadow> {
-        if !self.has_copies_held.load(Ordering::Relaxed) {
-            self.has_copies_held.store(true, Ordering::Relaxed);
-        }
-        if is_direct {
+        let cur = self.held_flags.load(Ordering::Relaxed);
+        let need = if is_direct {
             shadow.note_held_direct();
-            if !self.has_direct_held.load(Ordering::Relaxed) {
-                self.has_direct_held.store(true, Ordering::Relaxed);
-            }
-            if !self.has_tracked_held.load(Ordering::Relaxed) {
-                self.has_tracked_held.store(true, Ordering::Relaxed);
-            }
-        } else if !self.has_tracked_held.load(Ordering::Relaxed) && shadow.tracks_inflight() {
-            self.has_tracked_held.store(true, Ordering::Relaxed);
+            HELD_FLAG_COPIES | HELD_FLAG_DIRECT | HELD_FLAG_TRACKED
+        } else if (cur & HELD_FLAG_TRACKED) == 0 && shadow.tracks_inflight() {
+            HELD_FLAG_COPIES | HELD_FLAG_TRACKED
+        } else {
+            HELD_FLAG_COPIES
+        };
+        if (cur & need) != need {
+            self.held_flags.fetch_or(need, Ordering::Relaxed);
         }
         shadow.clone()
     }
@@ -32064,6 +32063,21 @@ impl HostList {
         slot: usize,
         cache_tag: Option<(&RecordCache, usize)>,
     ) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: `Shadow` is `#[repr(C, align(64))]` inside a live `Arc<Shadow>`,
+            // so `ArcInner<Shadow>`'s strong/weak refcounts sit at `copy - 64` and CL0 at `copy`.
+            // `prefetchw`/`prefetcht0` are non-faulting hints; hoisting them ahead of
+            // `self.deferred()` and the `GenIndexMap` probe overlaps fetch latency with lock/probe.
+            unsafe {
+                std::arch::asm!(
+                    "prefetchw [{0}]",
+                    in(reg) copy.wrapping_sub(std::mem::align_of::<crate::shadow::Shadow>()) as *const u8,
+                    options(nostack, preserves_flags, readonly),
+                );
+            }
+            shadow.prefetch_cl0();
+        }
         let mut deferred = self.deferred();
         // Only recording holds may populate `held_lately`. A replay hold
         // in `refresh_holds` is dropped when a closed list is re-executed.
@@ -32084,24 +32098,23 @@ impl HostList {
             return first;
         }
         let (_, first) = deferred.copies_held.get_or_insert_with(copy, || {
-            #[cfg(target_arch = "x86_64")]
-            // SAFETY: `Shadow` is `#[repr(C, align(64))]`, so `ArcInner<Shadow>`'s
-            // strong/weak refcounts live on the preceding 64-byte line (`copy - 64`).
-            // Only prefetch for ownership (`prefetchw`) on a real `copies_held` miss
-            // right before `Arc::clone`'s `LOCK XADD`, avoiding wasted RFO traffic on hits.
-            unsafe {
-                std::arch::asm!(
-                    "prefetchw [{0}]",
-                    in(reg) copy.wrapping_sub(std::mem::align_of::<crate::shadow::Shadow>()) as *const u8,
-                    options(nostack, preserves_flags, readonly),
-                );
-            }
             let is_direct = shadow.has_direct();
             if is_direct {
                 shadow.prefetch_held();
             }
             self.note_shadow_held_with(shadow, is_direct)
         });
+        if let Some((cache, _)) = cache_tag {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: `slot & !3 < COPIES_HELD_LATELY`; `prefetcht0` is a non-faulting
+            // hint overlapping the `held_lately` cache-line fetch with `drop(deferred)`.
+            unsafe {
+                std::arch::x86_64::_mm_prefetch(
+                    cache.held_lately.as_ptr().add(slot & !3).cast::<i8>(),
+                    std::arch::x86_64::_MM_HINT_T0,
+                );
+            }
+        }
         drop(deferred);
         if let Some((cache, t)) = cache_tag {
             lately_put_miss(&cache.held_lately, slot, t);
@@ -32358,7 +32371,7 @@ impl HostList {
 
     /// Fast lock-free predicate for whether `submit_prepare_and_run` has any
     /// deferred steps, lifecycle cleanups, or diagnostics hooks beyond plain
-    /// `has_tracked_held` shadow submission stamping.
+    /// `HELD_FLAG_TRACKED` shadow submission stamping.
     #[inline(always)]
     fn needs_heavy_submit_steps(&self, direct_trust: bool) -> bool {
         cfg!(feature = "diagnostics")
@@ -32397,7 +32410,7 @@ impl HostList {
     /// `heap_pass_unsubmitted`, unclosed `at_close.run(false)`) and
     /// `run_deferred_steps` into a single `self.deferred()` lock acquisition
     /// per list on `larp-submit`, and skips scanning `copies_held` when
-    /// `has_tracked_held` is false.
+    /// `HELD_FLAG_TRACKED` is clear.
     fn submit_prepare_and_run(
         &self,
         this_submission: u64,
@@ -32433,7 +32446,7 @@ impl HostList {
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
                 && deferred.at_close.is_empty();
-            if self.has_tracked_held.load(Ordering::Relaxed) {
+            if (self.held_flags.load(Ordering::Relaxed) & HELD_FLAG_TRACKED) != 0 {
                 let held_items = deferred.copies_held.as_slice();
                 for (i, (_, shadow)) in held_items.iter().enumerate() {
                     if let Some((_, next)) = held_items.get(i + 2) {

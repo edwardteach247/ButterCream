@@ -309,13 +309,14 @@ std::arch::global_asm!(
     // 64B-aligned WC store bursts using 256-bit `ymm0..ymm3` (Win64 volatile only!).
     // Uses strictly non-overlapping aligned head & tail stores so we never spill into or
     // re-open an adjacent 64B WC line or cross a 64B source line on 16B-aligned heads.
-    // For reusable copies (`r8 < 16384`), warms `[rdx .. rdx + 256)` on entry and
-    // uses `prefetcht0` so cross-reader guest heap/transient lines stay in L1/L2/L3;
-    // for large single-pass streaming copies (`r8 >= 16384`), branches out-of-line to
-    // `400:` to warm `[rdx .. rdx + 1024)` and stream 1024B-ahead `prefetchnta`
-    // (16 lines <= Zen 4's 22 L1D MABs, hiding ~430-cycle DDR5 latency without
-    // polluting L2/L3). Smaller copies (`193 <= r8 < 1280`) warm strictly in-bounds
-    // tiers out-of-line before draining through the pre-biased 256B loop.
+    // For reusable copies (`193 <= r8 < 16384`), skips zero-distance `[0..512)` lines
+    // and warms at most 8 L2 lines (`prefetcht1`) so cross-reader guest heap lines stay
+    // warm without saturating L1D MABs or evicting L1D/competing with WB RFOs. The
+    // `1280 <= r8 < 16384` loop (`100:`) streams 1024B-ahead `prefetcht1`.
+    // For large single-pass streaming copies (`r8 >= 16384`), branches out-of-line to
+    // `400:` to warm 8 bounded lines (`[rdx + 1024 .. rdx + 1536)`) and stream
+    // 1536B-ahead `prefetchnta` (4 lines per 256B iter, staying healthy within Zen 4's
+    // 22 L1D MABs while hiding DDR5 latency without polluting L2/L3).
     ".p2align 4",
     ".globl larp_read_in_place_avx2_wide",
     ".def larp_read_in_place_avx2_wide; .scl 2; .type 32; .endef",
@@ -329,42 +330,32 @@ std::arch::global_asm!(
     // Fall straight through into `10:` when `dst` (`rcx`) is already 64B-aligned
     // (guaranteed for `>= 64B` staging arena cuts); unaligned `dst` branches
     // out-of-line to `300:` (strictly inside `[avx2_wide_start, avx2_wide_end)`).
-    // After `300:`, `rcx` is 64B-aligned and `r8 >= 256 - 63 = 193`, so
-    // `[rdx + 0..192]` are all strictly in bounds at `10:`.
+    // After `300:`, `rcx` is 64B-aligned and `r8 >= 256 - 63 = 193`.
     "test cl, 63",
     "jnz 300f",
     "10:",
     // Large single-pass streaming copies (`r8 >= 16384`) use `prefetchnta`
-    // out-of-line at `400:`; reusable `< 16384` copies fall straight through
-    // with `prefetcht0` including the initial `[0..256)` lines.
+    // out-of-line at `400:`; smaller copies (`193..1279`) branch out-of-line
+    // to `311:`. For `1280 <= r8 < 16384`, fall straight through with 8 bounded
+    // `prefetcht1` lines (`[512..1024)`) into the 1024B-ahead L2 loop `100:`
+    // (skipping zero/near-zero-distance `[0..512)` lines).
     "cmp r8, 16384",
     "jae 400f",
-    "prefetcht0 [rdx]",
-    "prefetcht0 [rdx + 64]",
-    "prefetcht0 [rdx + 128]",
-    "prefetcht0 [rdx + 192]",
-    // Single-branch fall-through for `1280 <= r8 < 16384`: warm `[256..1024)` and
-    // run the 1024B-ahead `prefetcht0` loop (all addresses stay strictly within
-    // `[rdx, rdx + r8)`). Smaller copies (`193..1279`) branch out-of-line to `311:`.
     "cmp r8, 1280",
     "jb 311f",
-    "prefetcht0 [rdx + 256]",
-    "prefetcht0 [rdx + 320]",
-    "prefetcht0 [rdx + 384]",
-    "prefetcht0 [rdx + 448]",
-    "prefetcht0 [rdx + 512]",
-    "prefetcht0 [rdx + 576]",
-    "prefetcht0 [rdx + 640]",
-    "prefetcht0 [rdx + 704]",
-    "prefetcht0 [rdx + 768]",
-    "prefetcht0 [rdx + 832]",
-    "prefetcht0 [rdx + 896]",
-    "prefetcht0 [rdx + 960]",
+    "prefetcht1 [rdx + 512]",
+    "prefetcht1 [rdx + 576]",
+    "prefetcht1 [rdx + 640]",
+    "prefetcht1 [rdx + 704]",
+    "prefetcht1 [rdx + 768]",
+    "prefetcht1 [rdx + 832]",
+    "prefetcht1 [rdx + 896]",
+    "prefetcht1 [rdx + 960]",
     "sub r8, 1280",
     ".p2align 5",
     "100:",
-    "prefetcht0 [rdx + 1024]",
-    "prefetcht0 [rdx + 1088]",
+    "prefetcht1 [rdx + 1024]",
+    "prefetcht1 [rdx + 1088]",
     "vmovdqu ymm0, ymmword ptr [rdx]",
     "vmovdqu ymm1, ymmword ptr [rdx + 32]",
     "vmovdqu ymm2, ymmword ptr [rdx + 64]",
@@ -373,8 +364,8 @@ std::arch::global_asm!(
     "vmovdqa ymmword ptr [rcx + 32], ymm1",
     "vmovdqa ymmword ptr [rcx + 64], ymm2",
     "vmovdqa ymmword ptr [rcx + 96], ymm3",
-    "prefetcht0 [rdx + 1152]",
-    "prefetcht0 [rdx + 1216]",
+    "prefetcht1 [rdx + 1152]",
+    "prefetcht1 [rdx + 1216]",
     "vmovdqu ymm0, ymmword ptr [rdx + 128]",
     "vmovdqu ymm1, ymmword ptr [rdx + 160]",
     "vmovdqu ymm2, ymmword ptr [rdx + 192]",
@@ -483,58 +474,45 @@ std::arch::global_asm!(
     "movzx eax, byte ptr [rdx]",
     "mov byte ptr [rcx], al",
     "jmp 15f",
-    // Out-of-line staged in-bounds `prefetcht0` warmup for `193 <= r8 < 1280`
-    // (`[rdx + 0..192]` were already prefetched at `10:`).
+    // Out-of-line staged in-bounds `prefetcht1` warmup for `193 <= r8 < 1280`.
+    // Skips zero/near-zero-distance `[0..512)` lines and caps warmup at 8 L2 lines
+    // (`[512..1024)`) so short copies never saturate L1D MABs.
     "311:",
-    "cmp r8, 384",
-    "jb 101f",
-    "prefetcht0 [rdx + 256]",
-    "prefetcht0 [rdx + 320]",
-    "cmp r8, 512",
-    "jb 101f",
-    "prefetcht0 [rdx + 384]",
-    "prefetcht0 [rdx + 448]",
     "cmp r8, 768",
     "jb 101f",
-    "prefetcht0 [rdx + 512]",
-    "prefetcht0 [rdx + 576]",
-    "prefetcht0 [rdx + 640]",
-    "prefetcht0 [rdx + 704]",
+    "prefetcht1 [rdx + 512]",
+    "prefetcht1 [rdx + 576]",
+    "prefetcht1 [rdx + 640]",
+    "prefetcht1 [rdx + 704]",
     "cmp r8, 1024",
     "jb 101f",
-    "prefetcht0 [rdx + 768]",
-    "prefetcht0 [rdx + 832]",
-    "prefetcht0 [rdx + 896]",
-    "prefetcht0 [rdx + 960]",
+    "prefetcht1 [rdx + 768]",
+    "prefetcht1 [rdx + 832]",
+    "prefetcht1 [rdx + 896]",
+    "prefetcht1 [rdx + 960]",
     "101:",
     "sub r8, 256",
     "jae 11b",
     "add r8, 256",
     "jmp 12b",
-    // Out-of-line non-temporal streaming loop for large copies (`r8 >= 16384`).
-    // Strictly inside `[avx2_wide_start, avx2_wide_end)` with `rcx` 64B-aligned.
+    // Out-of-line 1536B-ahead non-temporal streaming loop for large copies (`r8 >= 16384`).
+    // Leading burst is bounded to 8 lines (`[1024..1536)`), contiguous with `401:`'s
+    // `[1536..1792)` prefetch window. Strictly inside `[avx2_wide_start, avx2_wide_end)`
+    // with `rcx` 64B-aligned.
     "400:",
-    "prefetchnta [rdx]",
-    "prefetchnta [rdx + 64]",
-    "prefetchnta [rdx + 128]",
-    "prefetchnta [rdx + 192]",
-    "prefetchnta [rdx + 256]",
-    "prefetchnta [rdx + 320]",
-    "prefetchnta [rdx + 384]",
-    "prefetchnta [rdx + 448]",
-    "prefetchnta [rdx + 512]",
-    "prefetchnta [rdx + 576]",
-    "prefetchnta [rdx + 640]",
-    "prefetchnta [rdx + 704]",
-    "prefetchnta [rdx + 768]",
-    "prefetchnta [rdx + 832]",
-    "prefetchnta [rdx + 896]",
-    "prefetchnta [rdx + 960]",
-    "sub r8, 1280",
-    ".p2align 5",
-    "401:",
     "prefetchnta [rdx + 1024]",
     "prefetchnta [rdx + 1088]",
+    "prefetchnta [rdx + 1152]",
+    "prefetchnta [rdx + 1216]",
+    "prefetchnta [rdx + 1280]",
+    "prefetchnta [rdx + 1344]",
+    "prefetchnta [rdx + 1408]",
+    "prefetchnta [rdx + 1472]",
+    "sub r8, 1792",
+    ".p2align 5",
+    "401:",
+    "prefetchnta [rdx + 1536]",
+    "prefetchnta [rdx + 1600]",
     "vmovdqu ymm0, ymmword ptr [rdx]",
     "vmovdqu ymm1, ymmword ptr [rdx + 32]",
     "vmovdqu ymm2, ymmword ptr [rdx + 64]",
@@ -543,8 +521,8 @@ std::arch::global_asm!(
     "vmovdqa ymmword ptr [rcx + 32], ymm1",
     "vmovdqa ymmword ptr [rcx + 64], ymm2",
     "vmovdqa ymmword ptr [rcx + 96], ymm3",
-    "prefetchnta [rdx + 1152]",
-    "prefetchnta [rdx + 1216]",
+    "prefetchnta [rdx + 1664]",
+    "prefetchnta [rdx + 1728]",
     "vmovdqu ymm0, ymmword ptr [rdx + 128]",
     "vmovdqu ymm1, ymmword ptr [rdx + 160]",
     "vmovdqu ymm2, ymmword ptr [rdx + 192]",
@@ -557,7 +535,7 @@ std::arch::global_asm!(
     "add rcx, 256",
     "sub r8, 256",
     "jae 401b",
-    "add r8, 1024",
+    "add r8, 1536",
     "jmp 11b",
     // Out-of-line non-overlapping naturally aligned head for `len >= 256 && (dst & 63) != 0`.
     "300:",

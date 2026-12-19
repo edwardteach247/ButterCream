@@ -78,7 +78,7 @@ fn main() {
         avx2.extend(listed(&root, "silk_sources.mk", "SILK_SOURCES_AVX2"));
         avx2.extend(listed(&root, "silk_sources.mk", "SILK_SOURCES_FLOAT_AVX2"));
     }
-    let release = std::env::var("PROFILE").as_deref() == Ok("release");
+    let release = matches!(std::env::var("PROFILE").as_deref(), Ok("release" | "fast-rel"));
     if x86 && msvc {
         add_cpu_probe(&mut common);
         if release {

@@ -35,8 +35,14 @@ fn main() {
         .opt_level(3);
     // MSVC leaves `_target_attribute("bmi2,bmi,lzcnt,ssse3")` empty unless
     // `/arch:AVX2` is passed, disabling BMI2 `shrx`/VEX in `deflate_decompress_bmi2`.
+    // `/Ob3` enables more aggressive inlining for `decompress_fastloop_unchecked_bmi2`;
+    // `/Gw` and `/Gy` emit per-item COMDATs for clean static-lib dead-stripping.
     if build.get_compiler().is_like_msvc() {
-        build.flag_if_supported("/arch:AVX2");
+        build
+            .flag_if_supported("/arch:AVX2")
+            .flag_if_supported("/Ob3")
+            .flag_if_supported("/Gw")
+            .flag_if_supported("/Gy");
     }
     build.compile("larp_deflate");
 }
