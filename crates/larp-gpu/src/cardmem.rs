@@ -46,7 +46,10 @@ use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
 
+pub(crate) mod admission;
+pub(crate) mod commit;
 pub(crate) mod placeline;
+pub(crate) mod trim;
 
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
@@ -307,24 +310,39 @@ pub(crate) struct Snapshot {
     pub(crate) non_local_budget: u64,
     pub(crate) non_local_used: u64,
     pub(crate) non_local_tight: bool,
+    discrete: bool,
 }
 
 impl Snapshot {
-    fn from_parts(local: Figures, non_local_budget: u64, non_local_used: u64, uma: Option<bool>) -> Self {
+    pub(crate) fn from_parts(local: Figures, non_local_budget: u64, non_local_used: u64, uma: Option<bool>) -> Self {
+        let discrete = uma == Some(false);
         Self {
             local,
             non_local_budget,
             non_local_used,
             // Only discrete adapters (`uma == Some(false)`) supply an independent shared-memory pressure signal.
-            non_local_tight: uma == Some(false)
+            non_local_tight: discrete
                 && non_local_budget != 0
                 && non_local_used >= non_local_budget.saturating_sub(non_local_budget / NON_LOCAL_MARGIN_DIVISOR),
+            discrete,
         }
     }
 
-    fn spill_cap(self, used: u64) -> Option<u64> {
+    fn non_local_tight_with(self, pending_pc: u64) -> bool {
+        self.non_local_tight
+            || (self.discrete
+                && self.non_local_budget != 0
+                && self.non_local_used.saturating_add(pending_pc)
+                    >= self.non_local_budget.saturating_sub(self.non_local_budget / NON_LOCAL_MARGIN_DIVISOR))
+    }
+
+    fn spill_cap_with(self, used: u64, pending_pc: u64) -> Option<u64> {
         let threshold = self.local.budget.saturating_sub(self.local.budget / 4);
-        (self.non_local_tight && self.local.budget != 0 && used >= threshold).then_some(threshold)
+        (self.non_local_tight_with(pending_pc) && self.local.budget != 0 && used >= threshold).then_some(threshold)
+    }
+
+    fn spill_cap(self, used: u64) -> Option<u64> {
+        self.spill_cap_with(used, 0)
     }
 
     pub(crate) fn spill_pressure(self) -> bool {
@@ -339,8 +357,20 @@ impl Snapshot {
     /// is >= 95% full and local VRAM has already crossed 75%, hold copies at 75%; otherwise
     /// allow requests up to `normal_cap` (normally 80% / tier cap) so a single copy can cross
     /// 75% without prematurely spilling to the already-full shared segment.
+    #[cfg(test)]
     fn placement_cap(self, used_before_request: u64, normal_cap: u64) -> u64 {
-        match self.spill_cap(used_before_request) {
+        self.placement_cap_with_pending(used_before_request, 0, normal_cap)
+    }
+
+    /// Copy placement cap accounting for in-flight / recently committed PC
+    /// allocations (`02-larpcity 61c32d96e`).
+    pub(crate) fn placement_cap_with_pending(
+        self,
+        used_before_request: u64,
+        pending_pc: u64,
+        normal_cap: u64,
+    ) -> u64 {
+        match self.spill_cap_with(used_before_request, pending_pc) {
             Some(spill) => spill.min(normal_cap),
             None => normal_cap,
         }
@@ -354,15 +384,79 @@ fn fits_growth(used: u64, grown: u64, bytes: u64, target: u64) -> bool {
 }
 
 /// The last look at the system: the frame and the time of it, what it
-/// gave, and the bytes of the streamed textures' heaps then.
+/// gave, the bytes of the streamed textures' heaps then, and copies admitted
+/// against this exact sample (`63-sixseven 4c003a2`).
 struct Look {
     frame: u64,
     at: Option<Instant>,
     figures: Option<Snapshot>,
     heaps: u64,
+    placed: u64,
+    sample_gen: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+impl Look {
+    /// Charges `bytes` against this exact DXGI sample (`63-sixseven 4c003a2`),
+    /// accounting for pre-driver in-flight/committed allocations from
+    /// [`admission`]. Two concurrent callers cannot double-spend the same room
+    /// or race a frame reset.
+    fn admit_copy(&mut self, bytes: u64, pending_card: u64, pending_pc: u64, normal_cap: u64) -> bool {
+        let Some(s) = self.figures else { return true };
+        if s.local.budget == 0 {
+            return true;
+        }
+        let Some(next_placed) = self.placed.checked_add(bytes) else {
+            return false;
+        };
+        let Some(used_before) = s
+            .local
+            .used
+            .checked_add(self.placed)
+            .and_then(|u| u.checked_add(pending_card))
+        else {
+            return false;
+        };
+        let cap = s.placement_cap_with_pending(used_before, pending_pc, normal_cap);
+        if !fits_growth(s.local.used, self.placed.saturating_add(pending_card), bytes, cap) {
+            return false;
+        }
+        self.placed = next_placed;
+        true
+    }
+
+    /// Charges a hot shader-write copy of `bytes` against this exact DXGI sample
+    /// (`02-larpcity 97b769c1`): strictly gated on `!over_budget()`,
+    /// `used + placed + pending_card + bytes <= budget`, and
+    /// `hot_bytes + bytes <= hot_copy_cap(budget)`.
+    #[allow(dead_code)]
+    fn admit_hot_copy(&mut self, bytes: u64, hot_bytes: u64, pending_card: u64) -> bool {
+        let Some(s) = self.figures else { return true };
+        let f = s.local;
+        if f.budget == 0 {
+            return true;
+        }
+        let Some(next_placed) = self.placed.checked_add(bytes) else {
+            return false;
+        };
+        let Some(charged) = self.placed.checked_add(pending_card) else {
+            return false;
+        };
+        if !may_place_hot_at(f, charged, bytes, hot_bytes) {
+            return false;
+        }
+        self.placed = next_placed;
+        true
+    }
+}
+
+static LOOK: Mutex<Look> = Mutex::new(Look {
+    frame: 0,
+    at: None,
+    figures: None,
+    heaps: 0,
+    placed: 0,
+    sample_gen: 0,
+});
 /// Monotonic counter incremented every time [`look`] refreshes DXGI figures (`02-larpcity #100`),
 /// closing same-frame loading-screen trim blind spots in `mips::Store::trim`.
 static LOOK_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -493,14 +587,20 @@ pub(crate) fn used_target_percent() -> Option<u32> {
     Some(((f.used.saturating_mul(100)) / target).min(u64::from(u32::MAX)) as u32)
 }
 
-/// The figures of this frame and the streamed textures' heaps' bytes at the
-/// look that gave them; the system is asked at the first call of a frame
-/// (and after [`HELD`] where none begins). `None`: the system reports none.
-fn look() -> (Option<Snapshot>, u64) {
+/// Post-refresh side effects from [`refresh_look_locked`], returned so they run
+/// strictly **after** `LOOK` is dropped.
+struct LookRefresh {
+    snap: Option<Snapshot>,
+    raw_local: Option<(u64, u64)>,
+    now_ms: u64,
+}
+
+/// Refreshes `l` in place if stale for `frame`. Returns `Some(LookRefresh)`
+/// when a fresh DXGI query ran so the caller runs post-refresh hooks outside `LOOK`.
+fn refresh_look_locked(l: &mut Look) -> Option<LookRefresh> {
     let frame = crate::frame::current();
-    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+        return None;
     }
     let asked = ASKED.load(Relaxed);
     let pascal = crate::hostcaps::pretend_pascal().then_some(crate::hostcaps::PASCAL_BUDGET_MB << 20);
@@ -510,6 +610,7 @@ fn look() -> (Option<Snapshot>, u64) {
         (a, Some(p)) => Some(a.min(p)),
     };
     let mut raw_local: Option<(u64, u64)> = None;
+    let sample_guard = admission::begin_sample();
     l.figures = crate::host::host().and_then(|h| {
         let [own_budget, own_used, shared_budget, shared_used] = h.video_memory()?;
         raw_local = Some((own_used, own_budget));
@@ -537,6 +638,7 @@ fn look() -> (Option<Snapshot>, u64) {
         };
         Some(Snapshot::from_parts(local, shared_budget, shared_used, uma_cls))
     });
+    let sample_gen = sample_guard.finish(raw_local.is_some());
     let look_now_ms = spike_now_ms();
     if let Some((raw_used, raw_budget)) = raw_local {
         LAST_RAW_USAGE.store(raw_used, Relaxed);
@@ -552,20 +654,27 @@ fn look() -> (Option<Snapshot>, u64) {
     }
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     publish_room(&ROOM_LOOK, l.figures.filter(|s| s.local.budget != 0).map(|s| s.local.target().saturating_sub(s.local.used)));
+    l.placed = 0;
+    l.sample_gen = sample_gen;
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     LOOK_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
     add(LOOKS, 1);
-    let over = l.figures.is_some_and(Snapshot::under_pressure);
-    if over {
+    if l.figures.is_some_and(Snapshot::under_pressure) {
         add(LOOKS_OVER, 1);
     }
-    let out = (l.figures, l.heaps);
-    drop(l);
-    if let Some((raw_used, raw_budget)) = raw_local {
-        maybe_log_driver_reserve(raw_used, raw_budget, look_now_ms);
+    Some(LookRefresh {
+        snap: l.figures,
+        raw_local,
+        now_ms: look_now_ms,
+    })
+}
+
+fn finish_look_refresh(refresh: LookRefresh) {
+    if let Some((raw_used, raw_budget)) = refresh.raw_local {
+        maybe_log_driver_reserve(raw_used, raw_budget, refresh.now_ms);
     }
-    if let Some(s) = out.0 {
+    if let Some(s) = refresh.snap {
         let f = s.local;
         if f.budget != 0 {
             note_spike(f);
@@ -581,9 +690,30 @@ fn look() -> (Option<Snapshot>, u64) {
                     crate::texheap::notify_headroom();
                 }
             }
+            trim::tick(s);
         }
     }
+}
+
+/// The figures of this frame, the streamed textures' heaps' bytes at the look
+/// that gave them, and copies placed since that sample; the system is asked at
+/// the first call of a frame (and after [`HELD`] where none begins). `None`:
+/// the system reports none.
+fn look_full() -> (Option<Snapshot>, u64, u64) {
+    let (out, refresh) = {
+        let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let refresh = refresh_look_locked(&mut l);
+        ((l.figures, l.heaps, l.placed), refresh)
+    };
+    if let Some(refresh) = refresh {
+        finish_look_refresh(refresh);
+    }
     out
+}
+
+fn look() -> (Option<Snapshot>, u64) {
+    let (snap, heaps, _) = look_full();
+    (snap, heaps)
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -1074,21 +1204,21 @@ fn stays_under(target: u64, parts: [u64; 4]) -> bool {
 }
 
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
-/// what those heaps grew by since the frame's look, stays at or under the
-/// target. On AMD cards, also include `PLACED_SINCE` (`47-clancy-larp 88e7a72` /
-/// `VODKA 19c68e6`). With no figures, they may.
+/// copies placed since the frame's look, pre-driver pending card commitments,
+/// and heap growth since the look, stays at or under the target across **all**
+/// vendors (`60-vodka-rdna bebf12f` + `63-sixseven 4c003a2` + `02-larpcity 61c32d96e`).
+/// With no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(s), at_look) = look() else { return true };
+    let (Some(s), at_look, placed) = look_full() else { return true };
     if s.local.budget == 0 {
         return true;
     }
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    let placed = if crate::host::host_if_initialized().is_some_and(|h| h.is_amd()) {
-        PLACED_SINCE.load(Relaxed)
-    } else {
-        0
+    let pending = admission::pending_bytes(crate::hostmem::Place::Card);
+    let Some(charged_placed) = placed.checked_add(pending) else {
+        return false;
     };
-    stays_under(s.local.target(), [s.local.used, placed, grown, bytes])
+    stays_under(s.local.target(), [s.local.used, charged_placed, grown, bytes])
 }
 
 /// Whether the card should use low-VRAM limits (`budget < LOW_VRAM_UNDER`, or
@@ -1256,33 +1386,158 @@ fn after_reset() -> Option<u64> {
     g.and_then(|(at, used)| (at.elapsed() < RESET_GRACE).then_some(used))
 }
 
+/// Minimum and maximum card-memory budget reserved for copies with recent
+/// shader-write declarations so GPU-side piece comparison stays active between
+/// [`Figures::target`] and `budget` while `used <= budget`
+/// (`02-larpcity 97b769c1`, adapted from `sher1y/Jagermeister`).
+pub(crate) const CARD_HOT_LEAST: u64 = 256 << 20;
+pub(crate) const CARD_HOT_MOST: u64 = 768 << 20;
+
+/// Scaled hot shader-write copy budget for `budget` bytes: a sixteenth of
+/// `budget` clamped to [`CARD_HOT_LEAST`]..=[`CARD_HOT_MOST`] (`256..=768 MiB`,
+/// giving 8–12 GB GPUs a selective 512–768 MiB hot-copy tier), or
+/// [`CARD_HOT_MOST`] when `budget == 0`.
+pub(crate) fn hot_copy_cap(budget: u64) -> u64 {
+    if budget == 0 {
+        CARD_HOT_MOST
+    } else {
+        (budget / 16).clamp(CARD_HOT_LEAST, CARD_HOT_MOST)
+    }
+}
+
+/// Maximum bytes of hot shader-write copies kept on the card under `f`:
+/// [`hot_copy_cap`] while `used <= budget`, `0` once over budget.
+pub(crate) fn hot_copy_limit_for(f: Option<Figures>) -> u64 {
+    match f {
+        Some(f) if f.over_budget() => 0,
+        Some(f) => hot_copy_cap(f.budget),
+        None => CARD_HOT_MOST,
+    }
+}
+
+/// Current byte limit for hot shader-write copies kept on the card.
+#[allow(dead_code)]
+pub(crate) fn hot_copy_limit() -> u64 {
+    hot_copy_limit_for(figures())
+}
+
+/// Whether placing new cold card-backed or mapped copies of title memory is
+/// blocked by card memory pressure (`used > budget` or `pressure >= MOST_PRESSURE`).
+#[allow(dead_code)]
+pub(crate) fn copies_blocked_at(f: Figures, pressure: u32) -> bool {
+    f.over_budget() || pressure >= MOST_PRESSURE
+}
+
+/// Dynamic ceiling for card-mirrored buffer copies (`max_bytes` at most,
+/// scaled to a quarter of `f.target()` on smaller budgets).
+#[allow(dead_code)]
+pub(crate) fn copies_card_cap_for(f: Figures, max_bytes: u64) -> u64 {
+    if f.budget == 0 { max_bytes } else { (f.target() / 4).min(max_bytes) }
+}
+
+/// Dynamic ceiling for mapped loose windows (`max_bytes` at most, scaled to
+/// 30% of `f.target()` on smaller budgets).
+#[allow(dead_code)]
+pub(crate) fn copies_mapped_cap_for(f: Figures, max_bytes: u64) -> u64 {
+    if f.budget == 0 { max_bytes } else { (f.target() / 10 * 3).min(max_bytes) }
+}
+
+/// Combined dynamic ceiling for placeable `Pool::Copies` allocations, 40% of
+/// `f.target()` at most.
+#[allow(dead_code)]
+pub(crate) fn copies_placeable_cap_for(f: Figures, max_bytes: u64) -> u64 {
+    if f.budget == 0 { max_bytes } else { (f.target() / 10 * 4).min(max_bytes) }
+}
+
+/// Target bytes of placeable card/mapped copies to shed back to PC memory when
+/// card memory is past `target()` or thinning pressure reached `CARD_OVER_MOST`.
+#[allow(dead_code)]
+pub(crate) fn copies_shed_target_for(f: Option<Figures>, pressure: u32) -> u64 {
+    const SHED_MIN: u64 = 64 << 20;
+    const SHED_MAX: u64 = 512 << 20;
+    if let Some(excess) = f.filter(|f| f.budget != 0 && f.used > f.target()).map(|f| f.used - f.target()) {
+        excess.clamp(SHED_MIN, SHED_MAX)
+    } else if pressure >= CARD_OVER_MOST {
+        SHED_MIN
+    } else {
+        0
+    }
+}
+
+/// Whether a hot shader-write copy of `bytes` may be placed on the card under
+/// `f`, `placed`, and `hot_bytes`: strictly requires `!over_budget()`,
+/// `used + placed + bytes <= budget` when `budget != 0`, and
+/// `hot_bytes + bytes <= hot_copy_cap(f.budget)`.
+pub(crate) fn may_place_hot_at(f: Figures, placed: u64, bytes: u64, hot_bytes: u64) -> bool {
+    if f.over_budget() {
+        return false;
+    }
+    let fits_budget = f.budget == 0 || fits_growth(f.used, placed, bytes, f.budget);
+    let fits_hot = u128::from(hot_bytes) + u128::from(bytes) <= u128::from(hot_copy_cap(f.budget));
+    fits_budget && fits_hot
+}
+
+/// Admits a hot shader-write copy of `bytes` against the current DXGI sample
+/// and [`CARD_HOT_MOST`] budget tier (`02-larpcity 97b769c1`).
+#[allow(dead_code)]
+pub(crate) fn may_place_hot(bytes: u64, hot_bytes: u64) -> bool {
+    let (admitted, refresh) = {
+        let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let refresh = refresh_look_locked(&mut l);
+        let pending_card = admission::pending_bytes(crate::hostmem::Place::Card);
+        let ok = l.admit_hot_copy(bytes, hot_bytes, pending_card);
+        if ok {
+            PLACED_SINCE.store(l.placed, Relaxed);
+        }
+        (ok, refresh)
+    };
+    if let Some(refresh) = refresh {
+        finish_look_refresh(refresh);
+    }
+    admitted
+}
+
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): under half of budget on
-/// low-VRAM cards (`< 10 GiB`), four fifths on larger cards, or the explicit
-/// `LARP_PLACE_LINE` percentage.
+/// low-VRAM cards (`< 10 GiB`), 70% on 12 GB cards, 80% on larger cards, or
+/// the explicit `LARP_PLACE_LINE` percentage. Charges against the exact `LOOK`
+/// sample that granted admission (`63-sixseven 4c003a2`) plus pre-driver
+/// pending reservations (`02-larpcity 61c32d96e`).
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(s) = look().0 else { return true };
-    if s.local.budget == 0 {
-        return true;
+    let reset_used = after_reset();
+    let (admitted, refresh) = {
+        let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let refresh = refresh_look_locked(&mut l);
+        let ok = match l.figures {
+            None => true,
+            Some(s) if s.local.budget == 0 => true,
+            Some(s) => {
+                if let Some(base_used) = reset_used {
+                    let cap = s.local.target();
+                    let pending_card = admission::pending_bytes(crate::hostmem::Place::Card);
+                    PLACED_SINCE_RESET
+                        .fetch_update(Relaxed, Relaxed, |since| {
+                            let next = since.checked_add(bytes)?;
+                            fits_growth(base_used, since.saturating_add(pending_card), bytes, cap).then_some(next)
+                        })
+                        .is_ok()
+                } else {
+                    let normal_cap = effective_placeable_cap(s.local.budget);
+                    let (pending_card, pending_pc) = admission::pending_pair();
+                    let ok = l.admit_copy(bytes, pending_card, pending_pc, normal_cap);
+                    if ok {
+                        PLACED_SINCE.store(l.placed, Relaxed);
+                    }
+                    ok
+                }
+            }
+        };
+        (ok, refresh)
+    };
+    if let Some(refresh) = refresh {
+        finish_look_refresh(refresh);
     }
-    if let Some(base_used) = after_reset() {
-        let cap = s.local.target();
-        return PLACED_SINCE_RESET
-            .fetch_update(Relaxed, Relaxed, |since| {
-                let next = since.checked_add(bytes)?;
-                fits_growth(base_used, since, bytes, cap).then_some(next)
-            })
-            .is_ok();
-    }
-    let normal_cap = effective_placeable_cap(s.local.budget);
-    PLACED_SINCE
-        .fetch_update(Relaxed, Relaxed, |since| {
-            let used_before = s.local.used.saturating_add(since);
-            let cap = s.placement_cap(used_before, normal_cap);
-            let next = since.checked_add(bytes)?;
-            fits_growth(s.local.used, since, bytes, cap).then_some(next)
-        })
-        .is_ok()
+    admitted
 }
 
 /// Alias-pool sharing mode (`LARP_ALIAS_SHARE=0|1|textures|buffers`, or auto below [`SHARE_UNDER`]).
@@ -1637,11 +1892,13 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     } else {
         String::new()
     };
+    let commit_str = commit::summary_line();
+    let trim_str = trim::summary_line();
     format!(
         "; the card's budget: target {} of a budget of {}{}{non_local_str}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}{compact_str}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB) and {} for the kept side's ceiling ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+         placed {} on 4 KiB, {} MB less than at 64 KiB{commit_str}{trim_str}",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
@@ -1956,5 +2213,68 @@ mod tests {
         // Dropping back under budget resets the streak.
         assert_eq!(g.observe(12 << 30, ok), WddmSpillAction::default());
         assert_eq!(g.observe(12 << 30, over).sustained, 1);
+    }
+
+    #[test]
+    fn look_admit_charges_exact_sample_and_respects_pending_bytes() {
+        use super::{Figures, Look, Snapshot};
+        const GB: u64 = 1 << 30;
+        const MB: u64 = 1 << 20;
+        let snap = Snapshot::from_parts(
+            Figures { budget: 16 * GB, system: 16 * GB, used: 10 * GB },
+            16 * GB,
+            15 * GB,
+            Some(false),
+        );
+        let mut l = Look { frame: 1, at: None, figures: Some(snap), heaps: 0, placed: 0, sample_gen: 1 };
+        let normal_cap = 12 * GB;
+        // 2 GiB remaining before 12 GiB cap.
+        assert!(l.admit_copy(1 * GB, 0, 0, normal_cap));
+        assert_eq!(l.placed, 1 * GB);
+        // 512 MiB pending card leaves only 512 MiB room.
+        assert!(!l.admit_copy(768 * MB, 512 * MB, 0, normal_cap));
+        assert!(l.admit_copy(512 * MB, 512 * MB, 0, normal_cap));
+        assert_eq!(l.placed, 1 * GB + 512 * MB);
+        // Overflow rejected safely without mutating `placed`.
+        assert!(!l.admit_copy(u64::MAX, 0, 0, normal_cap));
+        assert_eq!(l.placed, 1 * GB + 512 * MB);
+    }
+
+    #[test]
+    fn hot_copy_budget_tier_scales_for_8_to_12gb_and_blocks_over_budget() {
+        use super::{
+            CARD_HOT_LEAST, CARD_HOT_MOST, Figures, copies_card_cap_for, copies_mapped_cap_for,
+            copies_placeable_cap_for, copies_shed_target_for, hot_copy_cap, hot_copy_limit_for,
+            may_place_hot_at,
+        };
+        const GB: u64 = 1 << 30;
+        const MB: u64 = 1 << 20;
+
+        assert_eq!(hot_copy_cap(0), CARD_HOT_MOST);
+        assert_eq!(hot_copy_cap(4 * GB), CARD_HOT_LEAST); // 256 MiB floor
+        assert_eq!(hot_copy_cap(8 * GB), 512 * MB); // 8 GB -> 512 MiB hot tier
+        assert_eq!(hot_copy_cap(11 * GB), 704 * MB); // 11 GB DXGI budget (12 GB card) -> 704 MiB
+        assert_eq!(hot_copy_cap(16 * GB), CARD_HOT_MOST); // 768 MiB cap
+
+        let f8_mid = Figures { budget: 8 * GB, system: 8 * GB, used: 7 * GB + 768 * MB };
+        assert!(f8_mid.used > f8_mid.target());
+        assert!(!f8_mid.over_budget());
+        assert_eq!(hot_copy_limit_for(Some(f8_mid)), 512 * MB);
+        // Between target() and budget: admits up to remaining budget (256 MiB) AND <= hot_copy_cap (512 MiB).
+        assert!(may_place_hot_at(f8_mid, 0, 128 * MB, 256 * MB));
+        // Exceeding budget (7.75G + 384M > 8G) is strictly blocked.
+        assert!(!may_place_hot_at(f8_mid, 0, 384 * MB, 0));
+        // Exceeding hot_copy_cap (512 MiB) is strictly blocked even with budget room.
+        assert!(!may_place_hot_at(f8_mid, 0, 128 * MB, 448 * MB));
+
+        let f8_over = Figures { budget: 8 * GB, system: 8 * GB, used: 8 * GB + MB };
+        assert_eq!(hot_copy_limit_for(Some(f8_over)), 0);
+        assert!(!may_place_hot_at(f8_over, 0, MB, 0));
+
+        // Dynamic cold copy caps scale below target() and shed past target().
+        assert!(copies_card_cap_for(f8_mid, 4 * GB) <= f8_mid.target() / 4);
+        assert!(copies_mapped_cap_for(f8_mid, 4 * GB) <= f8_mid.target() / 10 * 3);
+        assert!(copies_placeable_cap_for(f8_mid, 4 * GB) <= f8_mid.target() / 10 * 4);
+        assert!(copies_shed_target_for(Some(f8_mid), 0) >= 64 * MB);
     }
 }

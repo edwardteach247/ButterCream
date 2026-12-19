@@ -901,14 +901,19 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     }
     let hs = heap_size(kind);
     let desc = heap_desc(kind);
-    let mut heap: Option<ID3D12Heap> = None;
+    let admission_res = crate::cardmem::admission::begin_unconditional(kind.place(), hs);
     let t0 = crate::hitch::enabled().then(Instant::now);
-    // SAFETY: plain creation.
-    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    // SAFETY: plain creation; POOLS is not held and `reclaim_emergency` uses try_lock only.
+    let made: windows::core::Result<Option<ID3D12Heap>> =
+        crate::cardmem::commit::retry_d3d12_oom("heaps::CreateHeap", hs, || {
+            let mut heap: Option<ID3D12Heap> = None;
+            unsafe { device.CreateHeap(&desc, &mut heap) }.map(|()| heap)
+        });
     if let Some(t0) = t0 {
         crate::hitch::record_extra(crate::hitch::Extra::CreateHeap, t0.elapsed().as_micros() as u64, hs);
     }
-    let Some(heap) = made.as_ref().ok().and(heap) else {
+    let Some(heap) = made.as_ref().ok().and_then(Clone::clone) else {
+        drop(admission_res);
         if let Err(e) = &made
             && creation_lost(e, "a heap of placed buffers' creation")
         {
@@ -931,6 +936,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
+    if let Some(r) = admission_res {
+        r.commit();
+    }
     crate::residency::set_heap(device, &heap, residency_priority(kind));
     crate::made::at("heap of placed buffers", hs);
     crate::hostmem::heap_of_pieces(kind.place(), hs);
@@ -1152,6 +1160,46 @@ pub(crate) fn repromote_card_heaps(device: &ID3D12Device) {
             crate::residency::set_heap(device, &heap, prio);
         }
     }
+}
+
+/// Synchronously drains ALL empty heaps (`in_use == 0`) off-lock during
+/// emergency `E_OUTOFMEMORY` / commit-refusal reclaim so the immediate single
+/// retry observes freed VRAM and OS commit right away. Uses `try_lock` on each
+/// pool so it is always deadlock-free.
+pub(crate) fn drain_empty_heaps_now(include_pc: bool) -> u64 {
+    let mut to_drop: Vec<(usize, ID3D12Heap, crate::hostmem::Place, u64)> = Vec::new();
+    let mut total_bytes = 0u64;
+    for kind in 0..KINDS {
+        if !include_pc && !is_card_idx(kind) {
+            continue;
+        }
+        let hs = heap_size_idx(kind);
+        let Ok(mut guard) = POOLS[kind].try_lock() else { continue };
+        let p = &mut *guard;
+        if p.empty_count == 0 {
+            continue;
+        }
+        for slot in &mut p.heaps {
+            if p.empty_count == 0 {
+                break;
+            }
+            if slot.as_ref().is_some_and(|h| h.empty(hs))
+                && let Some(h) = slot.take()
+            {
+                p.total_free -= hs;
+                p.empty_count -= 1;
+                total_bytes += hs;
+                to_drop.push((kind, h.heap, place_idx(kind), hs));
+            }
+        }
+    }
+    for (kind, heap, place, hs) in to_drop {
+        drop(heap);
+        crate::hostmem::heap_of_pieces_gone(place, hs);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
+    }
+    total_bytes
 }
 
 /// Immediately retires ALL empty card heaps (`in_use == 0`) off-thread via
