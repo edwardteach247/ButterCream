@@ -485,22 +485,14 @@ fn unpack_into(
     let t = tables;
     let pool = pool.filter(|_| helped(bc));
     #[cfg(target_arch = "x86_64")]
-    let use_sse = super::simd_pack::on();
+    let use_swar = super::avx2::swar_on();
     #[cfg(not(target_arch = "x86_64"))]
-    let use_sse = false;
+    let use_swar = false;
     match bc {
         1 => {
             #[cfg(target_arch = "x86_64")]
-            if use_sse {
-                return blocks(
-                    records,
-                    stride,
-                    dst,
-                    block,
-                    plain_sse_resolver(t, 1),
-                    super::simd_pack::bc1_pack,
-                    pool,
-                );
+            if use_swar {
+                return super::avx2::rebuild_bc1(t, records, dst);
             }
             blocks(
                 records,
@@ -514,16 +506,8 @@ fn unpack_into(
         }
         3 => {
             #[cfg(target_arch = "x86_64")]
-            if use_sse {
-                return blocks(
-                    records,
-                    stride,
-                    dst,
-                    block,
-                    plain_sse_resolver(t, 3),
-                    super::simd_pack::bc3_pack,
-                    pool,
-                );
+            if use_swar {
+                return super::avx2::rebuild_bc3(t, records, dst);
             }
             blocks(
                 records,
@@ -537,16 +521,8 @@ fn unpack_into(
         }
         4 => {
             #[cfg(target_arch = "x86_64")]
-            if use_sse {
-                return blocks(
-                    records,
-                    stride,
-                    dst,
-                    block,
-                    plain_sse_resolver(t, 4),
-                    super::simd_pack::bc4_pack,
-                    pool,
-                );
+            if use_swar {
+                return super::avx2::rebuild_bc4(t, records, dst);
             }
             blocks(
                 records,
@@ -560,16 +536,8 @@ fn unpack_into(
         }
         5 => {
             #[cfg(target_arch = "x86_64")]
-            if use_sse {
-                return blocks(
-                    records,
-                    stride,
-                    dst,
-                    block,
-                    plain_sse_resolver(t, 5),
-                    super::simd_pack::bc5_pack,
-                    pool,
-                );
+            if use_swar {
+                return super::avx2::rebuild_bc5(t, records, dst);
             }
             blocks(
                 records,
@@ -583,14 +551,14 @@ fn unpack_into(
         }
         6 => {
             #[cfg(target_arch = "x86_64")]
-            if use_sse {
+            if use_swar {
                 return blocks(
                     records,
                     stride,
                     dst,
                     block,
-                    bc6_resolver(&t.bc6, true),
-                    super::simd_pack::bc6_pack,
+                    super::avx2::bc6_resolver(&t.bc6),
+                    super::avx2::bc6_pack,
                     pool,
                 );
             }
@@ -621,14 +589,14 @@ fn unpack_into(
                 );
             }
             #[cfg(target_arch = "x86_64")]
-            if use_sse {
+            if use_swar {
                 return blocks(
                     records,
                     stride,
                     dst,
                     block,
-                    bc7_resolver(t, true),
-                    |v: &Bc7Value, out: &mut [u8]| super::simd_pack::bc7_pack(&v.ep, &v.ix, v.prec, out),
+                    super::avx2::bc7_swar_resolver(t),
+                    super::avx2::bc7_swar_pack,
                     pool,
                 );
             }
@@ -642,110 +610,6 @@ fn unpack_into(
                 pool,
             )
         }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn zz_add(v: u8, bits: u32, r: u8) -> u8 {
-    let mask = ((1u16 << bits) - 1) as u8;
-    super::zz(v, bits).wrapping_add(r) & mask
-}
-
-#[cfg(target_arch = "x86_64")]
-const BC1_EP_BITS: [u32; 6] = [5, 6, 5, 5, 6, 5];
-#[cfg(target_arch = "x86_64")]
-const BC3_EP_SPEC: [(usize, u32); 8] = [
-    (14, 5),
-    (16, 6),
-    (18, 5),
-    (15, 5),
-    (17, 6),
-    (19, 5),
-    (4, 8),
-    (5, 8),
-];
-
-#[cfg(target_arch = "x86_64")]
-fn plain_sse_resolver(t: &Tables, bc: u8) -> impl FnMut(usize, &[u8]) -> Result<Plain, Error> + '_ {
-    let (dictionary, paired): (&[Plain], bool) = match bc {
-        1 => (&t.bc1, BC1.paired),
-        3 => (&t.bc3, BC3.paired),
-        4 => (&t.bc4, BC4.paired),
-        _ => (&t.bc5, BC5.paired),
-    };
-    let mut history = vec![Plain::default(); HISTORY];
-    let zero = Plain::default();
-    move |i, s| {
-        let (ep_ref, ix_ref) = references(s, paired);
-        let r = pick(i, ep_ref, &history, dictionary, &zero)
-            .ok_or(Error("reference past dictionary"))?;
-        let rx = pick(i, ix_ref, &history, dictionary, &zero)
-            .ok_or(Error("reference past dictionary"))?;
-        let mut v = Plain::default();
-        // SAFETY: `simd_pack::on()` checked SSE4.1+SSSE3 before constructing this resolver,
-        // and `s` has at least the format's record stride (12/24/12/24 bytes).
-        unsafe {
-            match bc {
-                1 => {
-                    for k in 0..6 {
-                        v.ep[k] = zz_add(s[2 + k], BC1_EP_BITS[k], r.ep[k]);
-                    }
-                    super::simd_pack::quads_add(
-                        &t.rank1,
-                        s.as_ptr().add(8),
-                        rx.ix.as_ptr(),
-                        v.ix.as_mut_ptr(),
-                    );
-                }
-                3 => {
-                    for (k, &(at, bits)) in BC3_EP_SPEC.iter().enumerate() {
-                        v.ep[k] = zz_add(s[at], bits, r.ep[k]);
-                    }
-                    super::simd_pack::pairs_add(
-                        &t.rank3a,
-                        s.as_ptr().add(6),
-                        rx.ix.as_ptr(),
-                        v.ix.as_mut_ptr(),
-                    );
-                    super::simd_pack::quads_add(
-                        &t.rank3c,
-                        s.as_ptr().add(20),
-                        rx.ix.as_ptr().add(16),
-                        v.ix.as_mut_ptr().add(16),
-                    );
-                }
-                4 => {
-                    v.ep[0] = zz_add(s[2], 8, r.ep[0]);
-                    v.ep[1] = zz_add(s[3], 8, r.ep[1]);
-                    super::simd_pack::pairs_add(
-                        &t.rank4,
-                        s.as_ptr().add(4),
-                        rx.ix.as_ptr(),
-                        v.ix.as_mut_ptr(),
-                    );
-                }
-                _ => {
-                    for k in 0..4 {
-                        v.ep[k] = zz_add(s[4 + k], 8, r.ep[k]);
-                    }
-                    super::simd_pack::pairs_add(
-                        &t.rank5,
-                        s.as_ptr().add(8),
-                        rx.ix.as_ptr(),
-                        v.ix.as_mut_ptr(),
-                    );
-                    super::simd_pack::pairs_add(
-                        &t.rank5,
-                        s.as_ptr().add(16),
-                        rx.ix.as_ptr().add(16),
-                        v.ix.as_mut_ptr().add(16),
-                    );
-                }
-            }
-        }
-        history[i % HISTORY] = v;
-        Ok(v)
     }
 }
 
