@@ -1,0 +1,1241 @@
+//! `V6-E3`: GPU-Driven Write-Time Descriptor / Indirection Table Patcher &
+//! Persistent ReBAR Constant/Table Staging Ring (`RebarRing`).
+//!
+//! Pairs with [`super::MirrorDirtyRing`] and `patcher.hlsl` to turn drained
+//! write-time dirty slots into a single per-submit compute dispatch updating
+//! GPU-resident descriptor/indirection tables and optional `SLOT_META` entries
+//! without per-draw CPU `bind_inner` / `stage_lists` rebuilds or `safecopy`.
+//!
+//! Activation is gated by `LARP_GPU_DESC_PATCHER=0|1` (default OFF until the
+//! Batch 2 `host.rs` / `descriptor/host.rs` submit hook is wired and proven
+//! in A/B testing).
+
+use std::collections::{HashMap, VecDeque};
+use std::mem::{ManuallyDrop, align_of, size_of};
+use std::sync::Mutex;
+
+use windows::Win32::Graphics::Direct3D12::*;
+
+use super::{DirtyDrain, MirrorDirtyRing};
+
+/// Embedded HLSL compute shader source (`cs_6_x` and `cs_5_1` dual-compatible).
+#[allow(dead_code)]
+pub(crate) const PATCHER_HLSL: &str = include_str!("patcher.hlsl");
+
+/// Threadgroup X dimension matching `[numthreads(64, 1, 1)]` in `patcher.hlsl`.
+pub(crate) const PATCH_GROUP_SIZE: u32 = 64;
+
+/// Low 24 bits of [`PatchRecord::src_and_flags`] carry the physical descriptor
+/// index or source virtual slot (matching `MirrorDirtyRing::SLOT_BITS = 24`).
+pub(crate) const SRC_INDEX_BITS: u32 = 24;
+pub(crate) const SRC_INDEX_MASK: u32 = (1u32 << SRC_INDEX_BITS) - 1;
+pub(crate) const PATCH_FLAGS_SHIFT: u32 = SRC_INDEX_BITS;
+
+/// Write `src_or_phys` directly into `dst_table[dst_slot]`.
+pub(crate) const PATCH_FLAG_NONE: u8 = 0;
+/// Write `PatchConstants::null_phys_slot` into `dst_table[dst_slot]`.
+pub(crate) const PATCH_FLAG_SET_NULL: u8 = 1 << 0;
+/// Copy `src_table[src_or_phys]` (clamped to `null_phys_slot`) into `dst_table[dst_slot]`.
+pub(crate) const PATCH_FLAG_COPY_FROM_SRC: u8 = 1 << 1;
+/// Write `PatchRecord::meta` into `dst_meta[dst_slot]` (when `dst_slot < dst_meta_count`).
+pub(crate) const PATCH_FLAG_WRITE_META: u8 = 1 << 2;
+/// Skip writing `dst_table[dst_slot]`; apply metadata update only.
+pub(crate) const PATCH_FLAG_META_ONLY: u8 = 1 << 3;
+/// Write `0` into `dst_meta[dst_slot]` (takes precedence over [`PATCH_FLAG_WRITE_META`]).
+pub(crate) const PATCH_FLAG_CLEAR_META: u8 = 1 << 4;
+
+/// Mask of flags controlling `dst_table[dst_slot]`.
+const TABLE_FLAGS_MASK: u8 = PATCH_FLAG_SET_NULL | PATCH_FLAG_COPY_FROM_SRC | PATCH_FLAG_META_ONLY;
+/// Mask of flags controlling `dst_meta[dst_slot]`.
+const META_FLAGS_MASK: u8 = PATCH_FLAG_WRITE_META | PATCH_FLAG_CLEAR_META;
+
+/// Default persistent ReBAR staging ring size for patch batches (`1 MiB` = 65,536 records).
+#[allow(dead_code)]
+pub(crate) const DEFAULT_PATCH_RING_BYTES: u64 = 1 << 20;
+
+/// 16-byte GPU patch record matching `patcher.hlsl` (`ByteAddressBuffer::Load4` /
+/// `StructuredBuffer<PatchRecord>`).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PatchRecord {
+    /// Destination virtual descriptor slot index (`< dst_table_count`).
+    pub dst_slot: u32,
+    /// Packed `(flags << 24) | (src_or_phys & 0x00FF_FFFF)`.
+    pub src_and_flags: u32,
+    /// Optional metadata dword (`SLOT_META` / packed stride+shift) written to `u1`.
+    pub meta: u32,
+    /// Optional monotonic epoch tag (low 32 bits) for diagnostics/tracing.
+    pub epoch_lo: u32,
+}
+
+impl PatchRecord {
+    #[inline]
+    pub(crate) const fn pack_src_and_flags(src_or_phys: u32, flags: u8) -> u32 {
+        debug_assert!(src_or_phys <= SRC_INDEX_MASK);
+        ((flags as u32) << PATCH_FLAGS_SHIFT) | (src_or_phys & SRC_INDEX_MASK)
+    }
+
+    #[inline]
+    pub(crate) const fn new_direct(dst_slot: u32, phys_slot: u32, epoch_lo: u32) -> Self {
+        Self {
+            dst_slot,
+            src_and_flags: Self::pack_src_and_flags(phys_slot, PATCH_FLAG_NONE),
+            meta: 0,
+            epoch_lo,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn new_null(dst_slot: u32, epoch_lo: u32) -> Self {
+        Self {
+            dst_slot,
+            src_and_flags: Self::pack_src_and_flags(0, PATCH_FLAG_SET_NULL),
+            meta: 0,
+            epoch_lo,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn new_copy(dst_slot: u32, src_virt_slot: u32, epoch_lo: u32) -> Self {
+        Self {
+            dst_slot,
+            src_and_flags: Self::pack_src_and_flags(src_virt_slot, PATCH_FLAG_COPY_FROM_SRC),
+            meta: 0,
+            epoch_lo,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn new_meta_only(dst_slot: u32, meta: u32, epoch_lo: u32) -> Self {
+        Self {
+            dst_slot,
+            src_and_flags: Self::pack_src_and_flags(0, PATCH_FLAG_META_ONLY | PATCH_FLAG_WRITE_META),
+            meta,
+            epoch_lo,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn new_clear_meta(dst_slot: u32, epoch_lo: u32) -> Self {
+        Self {
+            dst_slot,
+            src_and_flags: Self::pack_src_and_flags(0, PATCH_FLAG_META_ONLY | PATCH_FLAG_CLEAR_META),
+            meta: 0,
+            epoch_lo,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn with_meta(mut self, meta: u32) -> Self {
+        let flags = (self.flags() & !PATCH_FLAG_CLEAR_META) | PATCH_FLAG_WRITE_META;
+        self.src_and_flags = Self::pack_src_and_flags(self.src_or_phys(), flags);
+        self.meta = meta;
+        self
+    }
+
+    #[inline]
+    pub(crate) const fn with_clear_meta(mut self) -> Self {
+        let flags = (self.flags() & !PATCH_FLAG_WRITE_META) | PATCH_FLAG_CLEAR_META;
+        self.src_and_flags = Self::pack_src_and_flags(self.src_or_phys(), flags);
+        self.meta = 0;
+        self
+    }
+
+    #[inline(always)]
+    pub(crate) const fn flags(self) -> u8 {
+        (self.src_and_flags >> PATCH_FLAGS_SHIFT) as u8
+    }
+
+    #[inline(always)]
+    pub(crate) const fn src_or_phys(self) -> u32 {
+        self.src_and_flags & SRC_INDEX_MASK
+    }
+
+    #[inline(always)]
+    pub(crate) const fn has_flag(self, flag: u8) -> bool {
+        (self.flags() & flag) != 0
+    }
+}
+
+/// 32-byte root-constant header matching `cbuffer PatchParams : register(b0)`
+/// in `patcher.hlsl`.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PatchConstants {
+    pub patch_count: u32,
+    pub dst_table_count: u32,
+    pub null_phys_slot: u32,
+    pub src_byte_offset: u32,
+    pub src_table_count: u32,
+    pub dst_meta_count: u32,
+    pub dispatch_flags: u32,
+    pub batch_epoch_lo: u32,
+}
+
+impl PatchConstants {
+    #[inline(always)]
+    pub(crate) const fn as_dwords(&self) -> [u32; 8] {
+        [
+            self.patch_count,
+            self.dst_table_count,
+            self.null_phys_slot,
+            self.src_byte_offset,
+            self.src_table_count,
+            self.dst_meta_count,
+            self.dispatch_flags,
+            self.batch_epoch_lo,
+        ]
+    }
+}
+
+// Compile-time ABI lock against `patcher.hlsl`.
+const _: () = {
+    assert!(size_of::<PatchRecord>() == 16);
+    assert!(align_of::<PatchRecord>() == 16);
+    assert!(std::mem::offset_of!(PatchRecord, dst_slot) == 0);
+    assert!(std::mem::offset_of!(PatchRecord, src_and_flags) == 4);
+    assert!(std::mem::offset_of!(PatchRecord, meta) == 8);
+    assert!(std::mem::offset_of!(PatchRecord, epoch_lo) == 12);
+
+    assert!(size_of::<PatchConstants>() == 32);
+    assert!(align_of::<PatchConstants>() == 16);
+    assert!(std::mem::offset_of!(PatchConstants, patch_count) == 0);
+    assert!(std::mem::offset_of!(PatchConstants, dst_table_count) == 4);
+    assert!(std::mem::offset_of!(PatchConstants, null_phys_slot) == 8);
+    assert!(std::mem::offset_of!(PatchConstants, src_byte_offset) == 12);
+    assert!(std::mem::offset_of!(PatchConstants, src_table_count) == 16);
+    assert!(std::mem::offset_of!(PatchConstants, dst_meta_count) == 20);
+    assert!(std::mem::offset_of!(PatchConstants, dispatch_flags) == 24);
+    assert!(std::mem::offset_of!(PatchConstants, batch_epoch_lo) == 28);
+};
+
+/// Merges `new` over `old` for the same `dst_slot` with last-write-wins
+/// semantics independently for the indirection dword and the metadata dword.
+#[inline]
+pub(crate) fn coalesce_record(old: PatchRecord, new: PatchRecord) -> PatchRecord {
+    debug_assert_eq!(old.dst_slot, new.dst_slot);
+    let new_flags = new.flags();
+    let old_flags = old.flags();
+    let new_meta_only = (new_flags & PATCH_FLAG_META_ONLY) != 0;
+    let new_has_meta = (new_flags & META_FLAGS_MASK) != 0;
+    let old_has_table = (old_flags & PATCH_FLAG_META_ONLY) == 0;
+    let old_has_meta = (old_flags & META_FLAGS_MASK) != 0;
+
+    if new_meta_only {
+        if !old_has_table {
+            return new;
+        }
+        // Keep `old`'s table action; overlay `new`'s metadata action.
+        let mut merged_flags = (old_flags & TABLE_FLAGS_MASK) & !PATCH_FLAG_META_ONLY;
+        let meta = if new_has_meta {
+            merged_flags |= new_flags & META_FLAGS_MASK;
+            if (new_flags & PATCH_FLAG_CLEAR_META) != 0 { 0 } else { new.meta }
+        } else {
+            merged_flags |= old_flags & META_FLAGS_MASK;
+            old.meta
+        };
+        PatchRecord {
+            dst_slot: new.dst_slot,
+            src_and_flags: PatchRecord::pack_src_and_flags(old.src_or_phys(), merged_flags),
+            meta,
+            epoch_lo: new.epoch_lo,
+        }
+    } else if !new_has_meta && old_has_meta {
+        // Keep `old`'s pending metadata action; replace table action with `new`.
+        let merged_flags = (new_flags & TABLE_FLAGS_MASK) | (old_flags & META_FLAGS_MASK);
+        PatchRecord {
+            dst_slot: new.dst_slot,
+            src_and_flags: PatchRecord::pack_src_and_flags(new.src_or_phys(), merged_flags),
+            meta: old.meta,
+            epoch_lo: new.epoch_lo,
+        }
+    } else {
+        new
+    }
+}
+
+/// Bounds and flags describing the destination tables for a patch batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PatchDispatchParams {
+    /// Exclusive upper bound of writable slots in `u0` (strictly `<= virtual_count`).
+    pub dst_table_count: u32,
+    /// Physical descriptor slot for `title_null` (`IndirectionTable::title_null`).
+    pub null_phys_slot: u32,
+    /// Exclusive upper bound of readable slots in `t1` (`0` if unbound).
+    pub src_table_count: u32,
+    /// Exclusive upper bound of writable slots in `u1` (`0` if unbound).
+    pub dst_meta_count: u32,
+    /// Optional global dispatch flags (reserved; `0` today).
+    pub dispatch_flags: u32,
+}
+
+/// Encoded GPU patch dispatch ready to bind on a D3D12 command list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EncodedPatchDispatch {
+    pub constants: PatchConstants,
+    pub records_gpu_va: u64,
+    pub groups_x: u32,
+    pub record_count: usize,
+    /// `true` if [`MirrorDirtyRing::drain_since`] overflowed during this batch;
+    /// caller must trigger a full range resync or rebuild.
+    pub overflow: bool,
+}
+
+/// Reusable CPU-side coalescing encoder bridging [`MirrorDirtyRing`] drains and
+/// persistent [`RebarRing`] patch-record uploads.
+pub(crate) struct PatchBatchEncoder {
+    records: Vec<PatchRecord>,
+    slot_index: HashMap<u32, usize>,
+    drained_slots: Vec<u32>,
+    last_epoch: u64,
+    overflow: bool,
+}
+
+impl Default for PatchBatchEncoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PatchBatchEncoder {
+    pub(crate) fn new() -> Self {
+        Self {
+            records: Vec::new(),
+            slot_index: HashMap::new(),
+            drained_slots: Vec::new(),
+            last_epoch: 0,
+            overflow: false,
+        }
+    }
+
+    /// Starts a fresh submission batch, reusing backing allocations.
+    #[inline]
+    pub(crate) fn begin(&mut self) {
+        self.records.clear();
+        self.slot_index.clear();
+        self.drained_slots.clear();
+        self.overflow = false;
+    }
+
+    #[inline(always)]
+    pub(crate) fn last_epoch(&self) -> u64 {
+        self.last_epoch
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_last_epoch(&mut self, epoch: u64) {
+        self.last_epoch = epoch;
+    }
+
+    #[inline(always)]
+    pub(crate) fn records(&self) -> &[PatchRecord] {
+        &self.records
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    #[inline(always)]
+    pub(crate) fn overflowed(&self) -> bool {
+        self.overflow
+    }
+
+    /// Appends `record` with O(1) last-write-wins coalescing per `dst_slot`.
+    #[inline]
+    pub(crate) fn push(&mut self, record: PatchRecord) {
+        if let Some(&idx) = self.slot_index.get(&record.dst_slot) {
+            self.records[idx] = coalesce_record(self.records[idx], record);
+        } else {
+            let idx = self.records.len();
+            self.slot_index.insert(record.dst_slot, idx);
+            self.records.push(record);
+        }
+    }
+
+    /// Drains `ring` since `self.last_epoch`, deduplicating repeated slot
+    /// mutations (last-write-wins) before calling `resolve(slot)`.
+    ///
+    /// On [`DirtyDrain::Overflow`], sets `self.overflow = true` and advances
+    /// `self.last_epoch` so the caller knows to schedule a full range resync.
+    pub(crate) fn drain_ring(
+        &mut self,
+        ring: &MirrorDirtyRing,
+        mut resolve: impl FnMut(u32, u64) -> Option<PatchRecord>,
+    ) -> DirtyDrain {
+        self.drained_slots.clear();
+        let res = ring.drain_coalesced_since(self.last_epoch, &mut self.drained_slots);
+        match res {
+            DirtyDrain::Unchanged => DirtyDrain::Unchanged,
+            DirtyDrain::Overflow { current_epoch } => {
+                self.overflow = true;
+                self.last_epoch = current_epoch;
+                DirtyDrain::Overflow { current_epoch }
+            }
+            DirtyDrain::Exact { current_epoch, count } => {
+                self.last_epoch = current_epoch;
+                for i in 0..self.drained_slots.len() {
+                    let slot = self.drained_slots[i];
+                    if let Some(rec) = resolve(slot, current_epoch) {
+                        self.push(rec);
+                    }
+                }
+                DirtyDrain::Exact { current_epoch, count }
+            }
+        }
+    }
+
+    /// Returns `true` if any `PATCH_FLAG_COPY_FROM_SRC` record reads a slot
+    /// that is also written as `dst_slot` in this same batch (unsafe when
+    /// `t1` aliases `u0` in a single parallel compute dispatch).
+    pub(crate) fn has_src_dst_overlap(&self) -> bool {
+        self.records.iter().any(|rec| {
+            rec.has_flag(PATCH_FLAG_COPY_FROM_SRC)
+                && !rec.has_flag(PATCH_FLAG_META_ONLY)
+                && self.slot_index.contains_key(&rec.src_or_phys())
+        })
+    }
+
+    /// Uploads coalesced records into `ring` (16-byte aligned, zero `safecopy`)
+    /// and returns the dispatch constants and GPU VA.
+    ///
+    /// Returns `Ok(None)` when the batch has zero records.
+    /// Returns `Err(RebarAllocError::Full { .. })` when the ReBAR ring is full
+    /// so the caller can reclaim completed fences or fall back cleanly.
+    #[allow(dead_code)]
+    pub(crate) fn encode_into_ring(
+        &self,
+        ring: &RebarRing,
+        params: &PatchDispatchParams,
+    ) -> Result<Option<EncodedPatchDispatch>, RebarAllocError> {
+        if self.records.is_empty() {
+            return Ok(None);
+        }
+        let bytes_len = self.records.len() * size_of::<PatchRecord>();
+        // SAFETY: `PatchRecord` is `#[repr(C, align(16))]` of 4 initialized `u32` fields
+        // with zero padding bytes.
+        let raw = unsafe {
+            std::slice::from_raw_parts(self.records.as_ptr().cast::<u8>(), bytes_len)
+        };
+        let slice = ring.alloc_and_write(raw, align_of::<PatchRecord>() as u64)?;
+        let count_u32 = u32::try_from(self.records.len()).map_err(|_| RebarAllocError::Oversized {
+            size: bytes_len as u64,
+            capacity: ring.capacity(),
+        })?;
+        let groups_x = count_u32.div_ceil(PATCH_GROUP_SIZE);
+        let constants = PatchConstants {
+            patch_count: count_u32,
+            dst_table_count: params.dst_table_count,
+            null_phys_slot: params.null_phys_slot,
+            // `records_gpu_va` already points directly at record 0.
+            src_byte_offset: 0,
+            src_table_count: params.src_table_count,
+            dst_meta_count: params.dst_meta_count,
+            dispatch_flags: params.dispatch_flags,
+            batch_epoch_lo: self.last_epoch as u32,
+        };
+        Ok(Some(EncodedPatchDispatch {
+            constants,
+            records_gpu_va: slice.gpu_va,
+            groups_x,
+            record_count: self.records.len(),
+            overflow: self.overflow,
+        }))
+    }
+}
+
+// ============================================================================
+// Persistent ReBAR Constant/Table Staging Ring (`RebarRing`)
+// ============================================================================
+
+/// Error returned by [`RebarRing`] when an allocation must fall back to the
+/// legacy staging path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RebarAllocError {
+    /// Ring has insufficient contiguous space ahead of the oldest unretired fence.
+    Full { needed: u64, available: u64 },
+    /// Allocation size is zero or exceeds ring capacity.
+    Oversized { size: u64, capacity: u64 },
+    /// Alignment is zero, not a power of two, or exceeds ring capacity.
+    InvalidAlign { align: u64, capacity: u64 },
+}
+
+/// Allocated slice inside a persistent-mapped [`RebarRing`].
+/// `cpu_ptr` points into write-combined memory when backed by ReBAR: write
+/// sequentially and never read back from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RebarSlice {
+    pub offset: u64,
+    pub size: u64,
+    pub gpu_va: u64,
+    pub cpu_ptr: *mut u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FenceSpan {
+    fence_value: u64,
+    end_offset: u64,
+}
+
+/// Pure fence-tracked ring allocator core (power-of-two capacity, exact wrap
+/// alignment, monotonic head/tail). Directly unit-testable without D3D12.
+pub(crate) struct RebarRingCore {
+    capacity: u64,
+    mask: u64,
+    head: u64,
+    tail: u64,
+    last_committed: u64,
+    in_flight: VecDeque<FenceSpan>,
+}
+
+impl RebarRingCore {
+    /// Creates a new ring core for a non-zero power-of-two `capacity <= 2^62`.
+    pub(crate) fn new(capacity: u64) -> Option<Self> {
+        if capacity == 0 || !capacity.is_power_of_two() || capacity > (1u64 << 62) {
+            return None;
+        }
+        Some(Self {
+            capacity,
+            mask: capacity - 1,
+            head: 0,
+            tail: 0,
+            last_committed: 0,
+            in_flight: VecDeque::new(),
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn capacity(&self) -> u64 {
+        self.capacity
+    }
+
+    #[inline(always)]
+    pub(crate) fn used_bytes(&self) -> u64 {
+        self.head.saturating_sub(self.tail)
+    }
+
+    #[inline(always)]
+    pub(crate) fn free_bytes(&self) -> u64 {
+        self.capacity.saturating_sub(self.used_bytes())
+    }
+
+    #[inline(always)]
+    pub(crate) fn pending_spans(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    /// Reclaims every span whose `fence_value <= completed_fence`.
+    /// Callers querying D3D12 fences MUST sanitize `u64::MAX` device loss to `0`
+    /// via `crate::host::fence_completed_value` before calling.
+    pub(crate) fn reclaim(&mut self, completed_fence: u64) -> u64 {
+        let old_tail = self.tail;
+        while let Some(&front) = self.in_flight.front() {
+            if front.fence_value <= completed_fence {
+                self.tail = self.tail.max(front.end_offset);
+                self.in_flight.pop_front();
+            } else {
+                break;
+            }
+        }
+        let reclaimed = self.tail.saturating_sub(old_tail);
+        if self.in_flight.is_empty() && self.tail == self.head {
+            // Reset to byte 0 when completely idle to eliminate tail-wrap waste.
+            self.head = 0;
+            self.tail = 0;
+            self.last_committed = 0;
+        }
+        reclaimed
+    }
+
+    /// Tags all uncommitted allocations made since the previous commit with
+    /// `fence_value`. Coalesces repeated commits under the same fence value.
+    pub(crate) fn commit_fence(&mut self, fence_value: u64) {
+        if self.head <= self.last_committed {
+            return;
+        }
+        if let Some(back) = self.in_flight.back_mut() {
+            if fence_value <= back.fence_value {
+                // Conservative: hold newer writes until at least `back.fence_value`.
+                back.end_offset = self.head;
+                self.last_committed = self.head;
+                return;
+            }
+        }
+        self.in_flight.push_back(FenceSpan {
+            fence_value,
+            end_offset: self.head,
+        });
+        self.last_committed = self.head;
+    }
+
+    /// Sub-allocates a contiguous `[offset .. offset + size)` slice aligned to
+    /// `align` without splitting across the physical ring wrap boundary.
+    pub(crate) fn alloc(&mut self, size: u64, align: u64) -> Result<u64, RebarAllocError> {
+        if size == 0 || size > self.capacity {
+            return Err(RebarAllocError::Oversized {
+                size,
+                capacity: self.capacity,
+            });
+        }
+        if align == 0 || !align.is_power_of_two() || align > self.capacity {
+            return Err(RebarAllocError::InvalidAlign {
+                align,
+                capacity: self.capacity,
+            });
+        }
+        let head_off = self.head & self.mask;
+        let align_mask = align - 1;
+        let aligned_off = (head_off + align_mask) & !align_mask;
+
+        let (start_monotonic, phys_off) = if aligned_off
+            .checked_add(size)
+            .is_some_and(|end| end <= self.capacity)
+        {
+            let pad = aligned_off - head_off;
+            (self.head.checked_add(pad), aligned_off)
+        } else {
+            let wrap_pad = self.capacity - head_off;
+            (self.head.checked_add(wrap_pad), 0)
+        };
+        let Some(start_monotonic) = start_monotonic else {
+            return Err(RebarAllocError::Full {
+                needed: size,
+                available: 0,
+            });
+        };
+        let Some(end_monotonic) = start_monotonic.checked_add(size) else {
+            return Err(RebarAllocError::Full {
+                needed: size,
+                available: 0,
+            });
+        };
+        let used_after = end_monotonic.saturating_sub(self.tail);
+        if used_after > self.capacity {
+            return Err(RebarAllocError::Full {
+                needed: end_monotonic.saturating_sub(self.head),
+                available: self.free_bytes(),
+            });
+        }
+        self.head = end_monotonic;
+        Ok(phys_off)
+    }
+}
+
+/// Thread-safe persistent-mapped ReBAR ring for small guest constant/table
+/// updates and descriptor patch batches (zero `safecopy` on ReBAR GPUs).
+///
+/// [`Self::new`] returns `None` on non-ReBAR GPUs (when
+/// `Host::card_mapped_buffer` is unavailable) so callers fall back cleanly.
+pub(crate) struct RebarRing {
+    buffer: Option<ID3D12Resource>,
+    gpu_base: u64,
+    cpu_base: *mut u8,
+    capacity: u64,
+    core: Mutex<RebarRingCore>,
+    #[cfg(test)]
+    _mock_store: Option<Box<[u8]>>,
+}
+
+// SAFETY: `ID3D12Resource` is free-threaded; `cpu_base` spans `capacity` bytes
+// of persistently mapped memory where `Mutex<RebarRingCore>` hands out strictly
+// disjoint fence-guarded slices until `reclaim` confirms GPU completion.
+unsafe impl Send for RebarRing {}
+unsafe impl Sync for RebarRing {}
+
+impl RebarRing {
+    /// Creates a GPU-backed persistent ReBAR ring in `GPU_UPLOAD` / NVAPI CVV.
+    /// Returns `None` on non-ReBAR GPUs or invalid capacity.
+    #[allow(dead_code)]
+    pub(crate) fn new(host: &crate::host::Host, capacity: u64) -> Option<Self> {
+        let core = RebarRingCore::new(capacity)?;
+        let (buffer, cpu_base) =
+            host.card_mapped_buffer(crate::hostmem::Pool::Bind, capacity)?;
+        // SAFETY: live resource created with `capacity` bytes.
+        let gpu_base = unsafe { buffer.GetGPUVirtualAddress() };
+        crate::host::name(&buffer, || {
+            format!("V6-E3 RebarRing ({} KiB)", capacity >> 10)
+        });
+        Some(Self {
+            buffer: Some(buffer),
+            gpu_base,
+            cpu_base,
+            capacity,
+            core: Mutex::new(core),
+            #[cfg(test)]
+            _mock_store: None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_mock(capacity: u64, gpu_base: u64) -> Option<Self> {
+        let core = RebarRingCore::new(capacity)?;
+        let mut store = vec![0u8; capacity as usize].into_boxed_slice();
+        let cpu_base = store.as_mut_ptr();
+        Some(Self {
+            buffer: None,
+            gpu_base,
+            cpu_base,
+            capacity,
+            core: Mutex::new(core),
+            _mock_store: Some(store),
+        })
+    }
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub(crate) fn buffer(&self) -> Option<&ID3D12Resource> {
+        self.buffer.as_ref()
+    }
+
+    #[inline(always)]
+    pub(crate) fn capacity(&self) -> u64 {
+        self.capacity
+    }
+
+    #[inline]
+    pub(crate) fn free_bytes(&self) -> u64 {
+        self.core.lock().unwrap_or_else(|e| e.into_inner()).free_bytes()
+    }
+
+    /// Reclaims spans completed at `completed_fence`.
+    #[inline]
+    pub(crate) fn reclaim(&self, completed_fence: u64) -> u64 {
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reclaim(completed_fence)
+    }
+
+    /// Commits all uncommitted allocations to `fence_value`.
+    #[inline]
+    pub(crate) fn commit_fence(&self, fence_value: u64) {
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .commit_fence(fence_value);
+    }
+
+    /// Allocates an aligned slice inside the persistent ring.
+    pub(crate) fn alloc(&self, size: u64, align: u64) -> Result<RebarSlice, RebarAllocError> {
+        let offset = self
+            .core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .alloc(size, align)?;
+        // SAFETY: `offset + size <= self.capacity` within the live mapped buffer.
+        let cpu_ptr = unsafe { self.cpu_base.add(offset as usize) };
+        Ok(RebarSlice {
+            offset,
+            size,
+            gpu_va: self.gpu_base.wrapping_add(offset),
+            cpu_ptr,
+        })
+    }
+
+    /// Reclaims up to `completed_fence` before attempting `alloc`.
+    #[allow(dead_code)]
+    pub(crate) fn alloc_reclaiming(
+        &self,
+        size: u64,
+        align: u64,
+        completed_fence: u64,
+    ) -> Result<RebarSlice, RebarAllocError> {
+        let offset = {
+            let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+            core.reclaim(completed_fence);
+            core.alloc(size, align)?
+        };
+        // SAFETY: `offset + size <= self.capacity` within the live mapped buffer.
+        let cpu_ptr = unsafe { self.cpu_base.add(offset as usize) };
+        Ok(RebarSlice {
+            offset,
+            size,
+            gpu_va: self.gpu_base.wrapping_add(offset),
+            cpu_ptr,
+        })
+    }
+
+    /// Allocates an aligned slice and sequentially copies `bytes` straight into
+    /// persistent ReBAR memory (write-only; zero `safecopy` overhead).
+    pub(crate) fn alloc_and_write(
+        &self,
+        bytes: &[u8],
+        align: u64,
+    ) -> Result<RebarSlice, RebarAllocError> {
+        let slice = self.alloc(bytes.len() as u64, align)?;
+        // SAFETY: `slice.cpu_ptr` is uniquely owned for `bytes.len()` bytes until
+        // committed and reclaimed past its GPU fence.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), slice.cpu_ptr, bytes.len());
+        }
+        Ok(slice)
+    }
+}
+
+// ============================================================================
+// GPU Compute Descriptor Patcher Pipeline (`GpuDescriptorPatcher`)
+// ============================================================================
+
+/// Destination tables and resource states for one GPU descriptor-patch dispatch.
+#[allow(dead_code)]
+pub(crate) struct PatchDispatchTargets<'a> {
+    /// Destination mirrored descriptor / indirection table (`u0`, UAV-capable).
+    pub dst_table: &'a ID3D12Resource,
+    pub dst_state_before: D3D12_RESOURCE_STATES,
+    pub dst_state_after: D3D12_RESOURCE_STATES,
+    /// Optional source descriptor / indirection table (`t1`).
+    /// Must not alias slots written to `dst_table` during this dispatch.
+    pub src_table: Option<&'a ID3D12Resource>,
+    /// Optional destination metadata / `SLOT_META` buffer (`u1`, UAV-capable).
+    pub dst_meta: Option<&'a ID3D12Resource>,
+    pub meta_state_before: D3D12_RESOURCE_STATES,
+    pub meta_state_after: D3D12_RESOURCE_STATES,
+}
+
+/// Complete D3D12 compute pipeline + persistent ReBAR staging ring for patching
+/// GPU-resident descriptor / indirection tables in one per-submit dispatch.
+#[allow(dead_code)]
+pub(crate) struct GpuDescriptorPatcher {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    staging: RebarRing,
+    dummy_uav: ID3D12Resource,
+}
+
+#[allow(dead_code)]
+impl GpuDescriptorPatcher {
+    /// Initializes the patcher only when `LARP_GPU_DESC_PATCHER=1` and ReBAR
+    /// (`GPU_UPLOAD` / NVAPI CVV) is available.
+    pub(crate) fn new_if_enabled(host: &crate::host::Host) -> Option<Self> {
+        if !super::gpu_desc_patcher_enabled() {
+            return None;
+        }
+        Self::new(host)
+    }
+
+    /// Compiles `patcher.hlsl` (`cs_5_1` runtime fallback) and creates the
+    /// persistent ReBAR staging ring. Returns `None` on non-ReBAR GPUs.
+    pub(crate) fn new(host: &crate::host::Host) -> Option<Self> {
+        let staging = RebarRing::new(host, DEFAULT_PATCH_RING_BYTES)?;
+        let dummy_uav = host.uav_buffer(crate::hostmem::Pool::Bind, 256)?;
+        crate::host::name(&dummy_uav, || "V6-E3 patcher dummy UAV".to_owned());
+        let bytecode = match crate::host::compile(
+            PATCHER_HLSL,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        ) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::warn!(?err, "V6-E3 desc patcher: failed to compile patcher.hlsl");
+                return None;
+            }
+        };
+        match Self::from_bytecode(&host.device, &bytecode, staging, dummy_uav) {
+            Ok(patcher) => Some(patcher),
+            Err(err) => {
+                tracing::warn!(?err, "V6-E3 desc patcher: pipeline creation failed");
+                None
+            }
+        }
+    }
+
+    /// Creates a patcher from precompiled SM 6.x DXIL (or FXC DXBC) bytecode.
+    pub(crate) fn from_bytecode(
+        device: &ID3D12Device,
+        bytecode: &[u8],
+        staging: RebarRing,
+        dummy_uav: ID3D12Resource,
+    ) -> windows::core::Result<Self> {
+        let root = crate::host::root_signature_from_params(
+            device,
+            &[
+                crate::host::root_param_constants(0, 8),
+                crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+                crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+                crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+                crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
+            ],
+        )?;
+        // SAFETY: `root` and `bytecode` remain alive through `CreateComputePipelineState`.
+        let pso = unsafe {
+            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: bytecode.as_ptr().cast(),
+                    BytecodeLength: bytecode.len(),
+                },
+                ..Default::default()
+            })?
+        };
+        Ok(Self {
+            root,
+            pso,
+            staging,
+            dummy_uav,
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn staging(&self) -> &RebarRing {
+        &self.staging
+    }
+
+    /// Encodes `batch` into the patcher's persistent ReBAR staging ring.
+    #[inline]
+    pub(crate) fn encode(
+        &self,
+        batch: &PatchBatchEncoder,
+        params: &PatchDispatchParams,
+    ) -> Result<Option<EncodedPatchDispatch>, RebarAllocError> {
+        batch.encode_into_ring(&self.staging, params)
+    }
+
+    /// Records the single per-submit compute dispatch patching `u0` (and
+    /// optional `u1`) with balanced pre/post resource barriers.
+    pub(crate) fn record_dispatch(
+        &self,
+        cmd: &ID3D12GraphicsCommandList,
+        encoded: &EncodedPatchDispatch,
+        targets: &PatchDispatchTargets<'_>,
+    ) {
+        if encoded.groups_x == 0 || encoded.constants.patch_count == 0 {
+            return;
+        }
+        // Pre-dispatch transitions into `UNORDERED_ACCESS`.
+        if targets.dst_state_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+            emit_transition(
+                cmd,
+                targets.dst_table,
+                targets.dst_state_before,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+        }
+        if let Some(meta) = targets.dst_meta
+            && targets.meta_state_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+        {
+            emit_transition(
+                cmd,
+                meta,
+                targets.meta_state_before,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+        }
+
+        // SAFETY: live resources and root signature match `patcher.hlsl`.
+        unsafe {
+            let dst_va = targets.dst_table.GetGPUVirtualAddress();
+            let src_va = match targets.src_table {
+                Some(src) => src.GetGPUVirtualAddress(),
+                // Root descriptors must never be null; `src_table_count == 0`
+                // prevents reads from `t1` when unbound.
+                None => encoded.records_gpu_va,
+            };
+            let meta_va = match targets.dst_meta {
+                Some(meta) => meta.GetGPUVirtualAddress(),
+                // Bound to a real zeroed UAV buffer; `dst_meta_count == 0`
+                // suppresses all writes when unbound.
+                None => self.dummy_uav.GetGPUVirtualAddress(),
+            };
+            let dwords = encoded.constants.as_dwords();
+            cmd.SetComputeRootSignature(&self.root);
+            cmd.SetPipelineState(&self.pso);
+            cmd.SetComputeRoot32BitConstants(0, dwords.len() as u32, dwords.as_ptr().cast(), 0);
+            cmd.SetComputeRootShaderResourceView(1, encoded.records_gpu_va);
+            cmd.SetComputeRootShaderResourceView(2, src_va);
+            cmd.SetComputeRootUnorderedAccessView(3, dst_va);
+            cmd.SetComputeRootUnorderedAccessView(4, meta_va);
+            cmd.Dispatch(encoded.groups_x, 1, 1);
+        }
+
+        // Post-dispatch barriers so subsequent draws/compute observe patched slots.
+        if targets.dst_state_after != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+            emit_transition(
+                cmd,
+                targets.dst_table,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                targets.dst_state_after,
+            );
+        } else {
+            emit_uav_barrier(cmd, targets.dst_table);
+        }
+        if let Some(meta) = targets.dst_meta {
+            if targets.meta_state_after != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+                emit_transition(
+                    cmd,
+                    meta,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    targets.meta_state_after,
+                );
+            } else {
+                emit_uav_barrier(cmd, meta);
+            }
+        }
+    }
+}
+
+fn emit_transition(
+    cmd: &ID3D12GraphicsCommandList,
+    res: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) {
+    let mut barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: ManuallyDrop::new(Some(res.clone())),
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    };
+    // SAFETY: `barrier` holds one cloned COM reference dropped immediately after.
+    unsafe {
+        cmd.ResourceBarrier(std::slice::from_ref(&barrier));
+        ManuallyDrop::drop(&mut (*barrier.Anonymous.Transition).pResource);
+    }
+}
+
+fn emit_uav_barrier(cmd: &ID3D12GraphicsCommandList, res: &ID3D12Resource) {
+    let mut barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: ManuallyDrop::new(Some(res.clone())),
+            }),
+        },
+    };
+    // SAFETY: `barrier` holds one cloned COM reference dropped immediately after.
+    unsafe {
+        cmd.ResourceBarrier(std::slice::from_ref(&barrier));
+        ManuallyDrop::drop(&mut (*barrier.Anonymous.UAV).pResource);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_abi_layout_matches_hlsl() {
+        assert_eq!(size_of::<PatchRecord>(), 16);
+        assert_eq!(align_of::<PatchRecord>(), 16);
+        assert_eq!(size_of::<PatchConstants>(), 32);
+        assert_eq!(align_of::<PatchConstants>(), 16);
+
+        let rec = PatchRecord::new_copy(42, 0x12_3456, 77).with_meta(0xDEAD_BEEF);
+        assert_eq!(rec.dst_slot, 42);
+        assert_eq!(rec.src_or_phys(), 0x12_3456);
+        assert_eq!(rec.flags(), PATCH_FLAG_COPY_FROM_SRC | PATCH_FLAG_WRITE_META);
+        assert_eq!(rec.meta, 0xDEAD_BEEF);
+        assert_eq!(rec.epoch_lo, 77);
+
+        let c = PatchConstants {
+            patch_count: 1,
+            dst_table_count: 2,
+            null_phys_slot: 3,
+            src_byte_offset: 16,
+            src_table_count: 5,
+            dst_meta_count: 6,
+            dispatch_flags: 7,
+            batch_epoch_lo: 8,
+        };
+        assert_eq!(c.as_dwords(), [1, 2, 3, 16, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn encoder_coalesces_last_write_wins_and_preserves_meta() {
+        let mut enc = PatchBatchEncoder::new();
+        enc.begin();
+
+        // Direct writes: last write wins.
+        enc.push(PatchRecord::new_direct(10, 100, 1));
+        enc.push(PatchRecord::new_direct(20, 200, 2));
+        enc.push(PatchRecord::new_direct(10, 101, 3));
+        assert_eq!(enc.records().len(), 2);
+        assert_eq!(enc.records()[0], PatchRecord::new_direct(10, 101, 3));
+        assert_eq!(enc.records()[1], PatchRecord::new_direct(20, 200, 2));
+
+        // Meta-only update overlays pending table write without dropping phys slot.
+        enc.push(PatchRecord::new_meta_only(10, 0x55, 4));
+        assert_eq!(enc.records().len(), 2);
+        let r10 = enc.records()[0];
+        assert_eq!(r10.src_or_phys(), 101);
+        assert_eq!(r10.flags(), PATCH_FLAG_WRITE_META);
+        assert_eq!(r10.meta, 0x55);
+        assert_eq!(r10.epoch_lo, 4);
+
+        // Table-only update preserves pending metadata update.
+        enc.push(PatchRecord::new_direct(10, 102, 5));
+        let r10 = enc.records()[0];
+        assert_eq!(r10.src_or_phys(), 102);
+        assert_eq!(r10.flags(), PATCH_FLAG_WRITE_META);
+        assert_eq!(r10.meta, 0x55);
+        assert_eq!(r10.epoch_lo, 5);
+
+        // Explicit null + clear_meta replaces both fields completely.
+        enc.push(PatchRecord::new_null(10, 6).with_clear_meta());
+        let r10 = enc.records()[0];
+        assert_eq!(r10.flags(), PATCH_FLAG_SET_NULL | PATCH_FLAG_CLEAR_META);
+        assert_eq!(r10.meta, 0);
+        assert_eq!(r10.epoch_lo, 6);
+
+        // Clear-meta-only after write_meta on slot 20 keeps phys=200 and switches to CLEAR_META.
+        enc.push(PatchRecord::new_meta_only(20, 99, 7));
+        enc.push(PatchRecord::new_clear_meta(20, 8));
+        let r20 = enc.records()[1];
+        assert_eq!(r20.src_or_phys(), 200);
+        assert_eq!(r20.flags(), PATCH_FLAG_CLEAR_META);
+        assert_eq!(r20.meta, 0);
+    }
+
+    #[test]
+    fn encoder_drains_dirty_ring_with_dedup_and_overflow_signal() {
+        let ring = MirrorDirtyRing::new();
+        let mut enc = PatchBatchEncoder::new();
+
+        // Repeated mutations to slot 5 coalesce before `resolve` runs.
+        ring.record_dirty(5);
+        ring.record_dirty(9);
+        ring.record_dirty(5);
+        ring.record_dirty(5);
+
+        let mut resolved = Vec::new();
+        enc.begin();
+        let res = enc.drain_ring(&ring, |slot, epoch| {
+            resolved.push(slot);
+            Some(PatchRecord::new_direct(slot, slot + 1000, epoch as u32))
+        });
+        assert_eq!(
+            res,
+            DirtyDrain::Exact {
+                current_epoch: 4,
+                count: 2,
+            }
+        );
+        assert_eq!(resolved, vec![9, 5]);
+        assert!(!enc.overflowed());
+        assert_eq!(enc.records().len(), 2);
+
+        // Detect src/dst overlap when copying from a slot also written in the batch.
+        assert!(!enc.has_src_dst_overlap());
+        enc.push(PatchRecord::new_copy(30, 5, 5));
+        assert!(enc.has_src_dst_overlap());
+
+        // Overflow sets `overflowed()` and advances `last_epoch`.
+        for i in 0..(super::super::RING_LEN as u32 + 16) {
+            ring.record_dirty(i & 0xFF);
+        }
+        enc.begin();
+        let overflow = enc.drain_ring(&ring, |s, _| Some(PatchRecord::new_direct(s, 0, 0)));
+        assert!(matches!(overflow, DirtyDrain::Overflow { .. }));
+        assert!(enc.overflowed());
+        assert_eq!(enc.last_epoch(), ring.epoch());
+    }
+
+    #[test]
+    fn rebar_ring_alignment_wrap_and_fence_reclamation() {
+        assert!(RebarRingCore::new(0).is_none());
+        assert!(RebarRingCore::new(300).is_none());
+        let mut core = RebarRingCore::new(256).unwrap();
+
+        // Reject invalid alignment and oversized requests.
+        assert!(matches!(
+            core.alloc(0, 16),
+            Err(RebarAllocError::Oversized { .. })
+        ));
+        assert!(matches!(
+            core.alloc(257, 16),
+            Err(RebarAllocError::Oversized { .. })
+        ));
+        assert!(matches!(
+            core.alloc(16, 12),
+            Err(RebarAllocError::InvalidAlign { .. })
+        ));
+
+        // Fill near the end with unaligned sizes so next 64B-aligned alloc wraps cleanly.
+        assert_eq!(core.alloc(100, 16), Ok(0));
+        core.commit_fence(1);
+        assert_eq!(core.alloc(120, 16), Ok(112)); // padded from 100 -> 112, ends at 232
+        core.commit_fence(2);
+
+        // Only 24 bytes remain at the physical end (232..256), and tail is still 0.
+        assert!(matches!(
+            core.alloc(64, 64),
+            Err(RebarAllocError::Full { .. })
+        ));
+
+        // Reclaiming fence 1 frees [0..100) (tail = 100), so wrapping to 0 fits 64B!
+        assert_eq!(core.reclaim(1), 100);
+        assert_eq!(core.alloc(64, 64), Ok(0));
+        core.commit_fence(3);
+
+        // Now [0..64) and [112..232) are live; a 48B alloc must not overwrite tail at 100!
+        assert!(matches!(
+            core.alloc(48, 16),
+            Err(RebarAllocError::Full { .. })
+        ));
+        // A 32B alloc fits in [64..96) cleanly without touching [112..232).
+        assert_eq!(core.alloc(32, 16), Ok(64));
+        core.commit_fence(4);
+
+        // Reclaiming fence 4 drains everything and resets head/tail back to 0.
+        core.reclaim(4);
+        assert_eq!(core.used_bytes(), 0);
+        assert_eq!(core.free_bytes(), 256);
+        assert_eq!(core.pending_spans(), 0);
+        assert_eq!(core.alloc(256, 16), Ok(0));
+    }
+
+    #[test]
+    fn encode_into_mock_rebar_ring_writes_exact_bytes() {
+        let ring = RebarRing::new_mock(1024, 0x10_0000).unwrap();
+        let mut enc = PatchBatchEncoder::new();
+        enc.begin();
+        enc.push(PatchRecord::new_direct(7, 42, 11));
+        enc.push(PatchRecord::new_direct(7, 99, 12)); // coalesced
+        enc.push(PatchRecord::new_null(15, 13));
+
+        let params = PatchDispatchParams {
+            dst_table_count: 1024,
+            null_phys_slot: 770_622,
+            src_table_count: 0,
+            dst_meta_count: 0,
+            dispatch_flags: 0,
+        };
+        let encoded = enc.encode_into_ring(&ring, &params).unwrap().unwrap();
+        assert_eq!(encoded.record_count, 2);
+        assert_eq!(encoded.groups_x, 1);
+        assert_eq!(encoded.records_gpu_va, 0x10_0000);
+        assert_eq!(encoded.constants.patch_count, 2);
+        assert_eq!(encoded.constants.src_byte_offset, 0);
+        assert_eq!(encoded.constants.null_phys_slot, 770_622);
+
+        // Read back from mock backing store to confirm exact ABI bytes.
+        let store = ring._mock_store.as_ref().unwrap();
+        let r0 = u32::from_le_bytes(store[0..4].try_into().unwrap());
+        let r1 = u32::from_le_bytes(store[4..8].try_into().unwrap());
+        let r2 = u32::from_le_bytes(store[8..12].try_into().unwrap());
+        let r3 = u32::from_le_bytes(store[12..16].try_into().unwrap());
+        assert_eq!((r0, r1, r2, r3), (7, 99, 0, 12));
+
+        let n0 = u32::from_le_bytes(store[16..20].try_into().unwrap());
+        let n1 = u32::from_le_bytes(store[20..24].try_into().unwrap());
+        assert_eq!((n0, n1), (15, (PATCH_FLAG_SET_NULL as u32) << PATCH_FLAGS_SHIFT));
+    }
+
+    #[test]
+    fn patcher_hlsl_compiles_under_fxc_cs_5_1() {
+        let blob = crate::host::compile(
+            PATCHER_HLSL,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )
+        .expect("patcher.hlsl must compile cleanly under cs_5_1");
+        assert!(!blob.is_empty());
+    }
+}

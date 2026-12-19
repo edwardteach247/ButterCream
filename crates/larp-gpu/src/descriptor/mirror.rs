@@ -17,7 +17,50 @@
 //!   previous epoch (`drain_since`) with conservative overflow detection if more
 //!   than `RING_LEN` mutations elapsed.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashSet;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+
+#[path = "patcher.rs"]
+pub(crate) mod patcher;
+
+/// Parses `LARP_GPU_DESC_PATCHER` (`0`/`1`, safe default OFF until Batch 2 wires
+/// the submit hook and proves wins + visual cleanliness in A/B).
+#[inline]
+fn parse_patcher_enabled(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+/// `LARP_GPU_DESC_PATCHER` (default OFF; `=1` enables the GPU compute descriptor
+/// patcher + persistent ReBAR staging path).
+#[inline(always)]
+#[allow(dead_code)]
+pub(crate) fn gpu_desc_patcher_enabled() -> bool {
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    fn init() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = parse_patcher_enabled(std::env::var("LARP_GPU_DESC_PATCHER").ok().as_deref());
+            if on {
+                tracing::info!(
+                    "descriptor: GPU compute descriptor patcher enabled (LARP_GPU_DESC_PATCHER=1)"
+                );
+            }
+            on
+        })
+    }
+    let on = init();
+    STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
 
 /// Power-of-two capacity of the lock-free dirty-slot ring (`4096 × 8 B = 32 KiB`).
 pub(crate) const RING_LEN: usize = 4096;
@@ -34,7 +77,6 @@ const SLOT_MASK: u64 = (1u64 << SLOT_BITS) - 1;
 
 /// Result of draining mutated slots from [`MirrorDirtyRing::drain_since`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Consumed by draw.rs / GPU compute descriptor patcher in Wave D Round D2 (V5-D4).
 pub(crate) enum DirtyDrain {
     /// Heap epoch did not advance since `since_epoch`.
     Unchanged,
@@ -167,7 +209,6 @@ impl MirrorDirtyRing {
     /// Appends every slot mutated in `(since_epoch, current_epoch]` to `out`.
     /// Returns [`DirtyDrain::Overflow`] if more than `RING_LEN` mutations
     /// occurred or a concurrent writer has not finished storing its ring slot.
-    #[allow(dead_code)] // Consumed by draw.rs / GPU patcher in Wave D Round D2 (V5-D4).
     pub(crate) fn drain_since(&self, since_epoch: u64, out: &mut Vec<u32>) -> DirtyDrain {
         let now = self.write_seq.0.load(Ordering::Acquire);
         if now == since_epoch {
@@ -187,13 +228,43 @@ impl MirrorDirtyRing {
         }
         // Re-verify no wrap clobbered our earliest read entry while draining.
         let after = self.write_seq.0.load(Ordering::Acquire);
-        if after.wrapping_sub(since_epoch) > RING_LEN as u64 {
+        if after < since_epoch || after.wrapping_sub(since_epoch) > RING_LEN as u64 {
             out.truncate(start_len);
             return DirtyDrain::Overflow { current_epoch: after };
         }
         DirtyDrain::Exact {
             current_epoch: now,
             count: out.len() - start_len,
+        }
+    }
+
+    /// Drains `(since_epoch, current_epoch]` via [`Self::drain_since`] and
+    /// deduplicates repeated slots in-place using last-write-wins order.
+    pub(crate) fn drain_coalesced_since(&self, since_epoch: u64, out: &mut Vec<u32>) -> DirtyDrain {
+        let start_len = out.len();
+        match self.drain_since(since_epoch, out) {
+            DirtyDrain::Exact { current_epoch, count } => {
+                if count <= 1 {
+                    return DirtyDrain::Exact { current_epoch, count };
+                }
+                let mut seen = HashSet::with_capacity(count);
+                let slice = &out[start_len..];
+                let mut unique = Vec::with_capacity(count);
+                for &slot in slice.iter().rev() {
+                    if seen.insert(slot) {
+                        unique.push(slot);
+                    }
+                }
+                unique.reverse();
+                let dedup_count = unique.len();
+                out.truncate(start_len);
+                out.extend(unique);
+                DirtyDrain::Exact {
+                    current_epoch,
+                    count: dedup_count,
+                }
+            }
+            other => other,
         }
     }
 }
@@ -302,5 +373,58 @@ mod tests {
             // Unwritten slot in a separate block remains clean.
             assert!(ring.is_slot_clean(start + 512, base_epoch));
         }
+    }
+
+    #[test]
+    fn drain_coalesced_keeps_last_write_order_and_handles_exact_ring_cap() {
+        let ring = MirrorDirtyRing::new();
+        let mut out = vec![999u32]; // sentinel prefix must remain untouched.
+        ring.record_dirty(10);
+        ring.record_dirty(20);
+        ring.record_dirty(10);
+        ring.record_dirty(30);
+        ring.record_dirty(20);
+        assert_eq!(
+            ring.drain_coalesced_since(0, &mut out),
+            DirtyDrain::Exact {
+                current_epoch: 5,
+                count: 3,
+            }
+        );
+        assert_eq!(out, vec![999, 10, 30, 20]);
+
+        // Exactly RING_LEN mutations after epoch 5 still drain cleanly; +1 overflows.
+        let mut full = Vec::new();
+        for i in 0..RING_LEN as u32 {
+            ring.record_dirty(i & 0x0F);
+        }
+        assert_eq!(
+            ring.drain_coalesced_since(5, &mut full),
+            DirtyDrain::Exact {
+                current_epoch: 5 + RING_LEN as u64,
+                count: 16,
+            }
+        );
+        assert_eq!(full.len(), 16);
+        ring.record_dirty(123);
+        full.clear();
+        assert!(matches!(
+            ring.drain_coalesced_since(5, &mut full),
+            DirtyDrain::Overflow { .. }
+        ));
+        assert!(full.is_empty());
+    }
+
+    #[test]
+    fn gpu_desc_patcher_flag_defaults_off() {
+        assert!(!parse_patcher_enabled(None));
+        assert!(!parse_patcher_enabled(Some("")));
+        assert!(!parse_patcher_enabled(Some("0")));
+        assert!(!parse_patcher_enabled(Some("off")));
+        assert!(!parse_patcher_enabled(Some("false")));
+        assert!(parse_patcher_enabled(Some("1")));
+        assert!(parse_patcher_enabled(Some("ON")));
+        assert!(parse_patcher_enabled(Some("true")));
+        assert!(parse_patcher_enabled(Some("yes")));
     }
 }
