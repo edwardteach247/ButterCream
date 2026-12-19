@@ -826,11 +826,11 @@ pub(super) fn rumble_report_with_lightbar(
         }
     }
     if pad == Sony::DualSense {
-        if triggers.right[0] != 0 {
+        if triggers.right[0] != 0 && r.len() >= common + 21 {
             r[common] |= 0x04;
             r[common + 10..common + 21].copy_from_slice(&triggers.right);
         }
-        if triggers.left[0] != 0 {
+        if triggers.left[0] != 0 && r.len() >= common + 32 {
             r[common] |= 0x08;
             r[common + 21..common + 32].copy_from_slice(&triggers.left);
         }
@@ -1386,10 +1386,6 @@ mod host {
                 && !wrote.is_null()
             {
                 let outgoing_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
-                sent = wanted;
-                sent_triggers = wanted_triggers;
-                sent_lightbar = lightbar;
-                sent_streaming = audio_haptics;
                 let report = rumble_report_with_lightbar(
                     kind,
                     bluetooth,
@@ -1400,7 +1396,12 @@ mod host {
                     lightbar,
                     audio_haptics,
                 );
-                if !write(handle, wrote, &report) && !write_failed {
+                if write(handle, wrote, &report) {
+                    sent = wanted;
+                    sent_triggers = wanted_triggers;
+                    sent_lightbar = lightbar;
+                    sent_streaming = audio_haptics;
+                } else if !write_failed {
                     write_failed = true;
                     tracing::info!(
                         pad = kind.name(),
@@ -2091,6 +2092,33 @@ mod tests {
         );
         assert_eq!(usb[2] & 0x04, 0x04);
         assert_eq!(&usb[45..48], &[0, 0, 0]);
+    }
+
+    #[test]
+    fn dualsense_usb_report_short_lengths_do_not_panic_and_encode_triggers() {
+        let triggers = Triggers {
+            left: [0x01; 11],
+            right: [0x02; 11],
+        };
+        for len in [0usize, 16, 32] {
+            let report = rumble_report_with_lightbar(
+                Sony::DualSense,
+                false,
+                len,
+                0x1234,
+                0x5678,
+                triggers,
+                Some([10, 20, 30]),
+                false,
+            );
+            assert!(report.len() >= 48);
+            assert_ne!(report[1] & 0x04, 0);
+            assert_ne!(report[1] & 0x08, 0);
+        }
+        let report = rumble_report(Sony::DualSense, false, 32, 0x1234, 0x5678, triggers);
+        assert!(report.len() >= 48);
+        assert_eq!(&report[11..22], &triggers.right);
+        assert_eq!(&report[22..33], &triggers.left);
     }
 
     #[test]

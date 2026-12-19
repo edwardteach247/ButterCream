@@ -1343,6 +1343,9 @@ pub(crate) struct HostHeap {
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them (bitmap-deduplicated across 16 shards).
     changed: ChangedSlots,
+    /// `V5-D4`: lock-free write-time dirty-slot generation ring enabling O(1)
+    /// descriptor-table freshness verification and incremental dirty drains.
+    dirty_ring: super::mirror::MirrorDirtyRing,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
@@ -1604,6 +1607,15 @@ fn view_stride_and_kind(view: &View) -> Option<u32> {
     }
     let (stride, raw, format) = view_elements(view)?;
     Some(view_stride_and_kind_from_elements(stride, raw, format))
+}
+
+/// `W12A-14` (`04-jaxe` `60bcd99`): a zero stride-table entry disables AMD
+/// Radeon heap buffer loads. Clear stride to `0` *before* replacing a buffer
+/// with a texture or acceleration structure, and publish a non-zero buffer/CBV
+/// stride only *after* writing the new buffer descriptor and its shift.
+#[inline]
+fn publish_stride_after_write(view: &View) -> bool {
+    matches!(view, View::Constant(..)) || view_stride_and_kind(view).is_some_and(|s| s != 0)
 }
 
 #[inline]
@@ -2164,6 +2176,7 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             changed: ChangedSlots::new(count),
+            dirty_ring: super::mirror::MirrorDirtyRing::new(),
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { kept_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
@@ -3525,6 +3538,13 @@ impl HostHeap {
             .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
     }
 
+    /// `V5-D4`: lock-free write-time dirty-slot generation ring for this heap.
+    #[inline(always)]
+    #[allow(dead_code)] // Consumed by draw.rs in Wave D Round D2 (V5-D4).
+    pub(crate) fn dirty_ring(&self) -> &super::mirror::MirrorDirtyRing {
+        &self.dirty_ring
+    }
+
     #[inline(always)]
     fn store_made(&self, index: u32, val: u64) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
@@ -3543,6 +3563,9 @@ impl HostHeap {
             && (w.load(Relaxed) & bit) == 0
         {
             w.fetch_or(bit, Release);
+        }
+        if val != BATCH_PENDING {
+            self.dirty_ring.record_dirty(index);
         }
     }
 
@@ -3826,16 +3849,18 @@ impl HostHeap {
         if prev_made != key {
             self.write_stride_lockfree(index, stride_val);
             self.changed.mark(index);
+            self.dirty_ring.record_dirty(index);
             return true;
         }
         false
     }
 
+    /// Updates `is_buffer`, `buffer_count`, and `changed` without touching the
+    /// GPU stride table (used by `W12A-14` when non-zero stride publication is
+    /// deferred until after the D3D12 descriptor and shift are written).
     #[inline]
-    fn note_buffer_known(&self, index: u32, stride_and_kind: Option<u32>, mark_changed: bool) {
+    fn note_buffer_membership(&self, index: u32, stride_and_kind: Option<u32>, mark_changed: bool) {
         use std::sync::atomic::Ordering::Relaxed;
-        let stride_val = stride_and_kind.unwrap_or(0);
-        self.write_stride_lockfree(index, stride_val);
         let is_buf = stride_and_kind.is_some_and(|w| w & SLOT_STRIDE_CBV == 0);
         let word = (index as usize) >> 6;
         let bit = 1u64 << (index & 63);
@@ -3855,6 +3880,13 @@ impl HostHeap {
                 self.changed.mark(index);
             }
         }
+    }
+
+    #[inline]
+    fn note_buffer_known(&self, index: u32, stride_and_kind: Option<u32>, mark_changed: bool) {
+        let stride_val = stride_and_kind.unwrap_or(0);
+        self.write_stride_lockfree(index, stride_val);
+        self.note_buffer_membership(index, stride_and_kind, mark_changed);
     }
 
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
@@ -4546,9 +4578,16 @@ impl HostHeap {
                 if !again && prev_made == key {
                     return;
                 }
-                self.note_buffer_known(index, stride_and_kind, true);
+                let publish_after = stride_and_kind.is_some_and(|s| s != 0);
+                if publish_after {
+                    self.note_buffer_membership(index, stride_and_kind, true);
+                } else {
+                    self.note_buffer_known(index, stride_and_kind, true);
+                }
                 if prev_made != 0 {
                     self.store_made(index, 0);
+                } else {
+                    self.dirty_ring.record_dirty(index);
                 }
                 if self.indirection.is_some() {
                     self.retire_phys_slot(index);
@@ -4558,11 +4597,17 @@ impl HostHeap {
                     && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Acquire) == wanted
                 {
                     self.set_shift(index, 0);
+                    if publish_after {
+                        self.write_stride_lockfree_phys(index, stride_and_kind.unwrap_or(0));
+                    }
                     #[cfg(feature = "diagnostics")]
                     self.set_null_why(index, 0);
                 } else {
                     null_for(view, self.cpu(index));
                     self.set_shift(index, 0);
+                    if publish_after {
+                        self.write_stride_lockfree_phys(index, stride_and_kind.unwrap_or(0));
+                    }
                     self.keep(index, None);
                     self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Release);
                     #[cfg(feature = "diagnostics")]
@@ -4742,9 +4787,16 @@ impl HostHeap {
                 if prev_made == key {
                     return;
                 }
-                self.note_buffer_known(index, stride_and_kind, true);
+                let publish_after = stride_and_kind.is_some_and(|s| s != 0);
+                if publish_after {
+                    self.note_buffer_membership(index, stride_and_kind, true);
+                } else {
+                    self.note_buffer_known(index, stride_and_kind, true);
+                }
                 if prev_made != 0 {
                     self.store_made(index, 0);
+                } else {
+                    self.dirty_ring.record_dirty(index);
                 }
                 if self.indirection.is_some() {
                     self.retire_phys_slot(index);
@@ -4753,11 +4805,17 @@ impl HostHeap {
                     && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Acquire) == wanted
                 {
                     self.set_shift(index, 0);
+                    if publish_after {
+                        self.write_stride_lockfree_phys(index, stride_and_kind.unwrap_or(0));
+                    }
                     #[cfg(feature = "diagnostics")]
                     self.set_null_why(index, 0);
                 } else {
                     null_for(&view, self.cpu(index));
                     self.set_shift(index, 0);
+                    if publish_after {
+                        self.write_stride_lockfree_phys(index, stride_and_kind.unwrap_or(0));
+                    }
                     self.keep(index, None);
                     self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Release);
                     #[cfg(feature = "diagnostics")]
@@ -5421,9 +5479,21 @@ impl HostHeap {
                 }
             }
             // A rebind changes neither membership nor stride (`#6873`).
-            if !backing {
-                self.note_buffer(index, Some(&view), mark_changed);
-            }
+            // `W12A-14` (`04-jaxe` `60bcd99`): clear stride to `0` before
+            // replacing a buffer with a texture or AS, and publish a non-zero
+            // buffer/CBV stride only AFTER writing the new view and its shift.
+            let deferred_stride = if !backing && publish_stride_after_write(&view) {
+                let sk = view_stride_and_kind(&view);
+                if !self.sampler {
+                    self.note_buffer_membership(index, sk, mark_changed);
+                }
+                Some(sk.unwrap_or(0))
+            } else {
+                if !backing {
+                    self.note_buffer(index, Some(&view), mark_changed);
+                }
+                None
+            };
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture gets its copy (`super::make_waiting`), or
@@ -5601,7 +5671,9 @@ impl HostHeap {
                 }
             }
             self.set_shift(phys, kept.as_ref().map_or(0, |k| k.1));
-            if fresh_phys {
+            if let Some(stride_val) = deferred_stride {
+                self.write_stride_lockfree_phys(phys, stride_val);
+            } else if fresh_phys {
                 let stride_val = view_stride_and_kind(&view).unwrap_or(0);
                 self.write_stride_lockfree_phys(phys, stride_val);
             }
@@ -7563,47 +7635,75 @@ fn fits(texture: &ID3D12Resource, format: Option<&mut DXGI_FORMAT>, unordered: b
     fits_desc(&d, format, unordered, casts)
 }
 
-/// Whether the host supports typed unordered access views in `format`
-/// (lock-free cache for all standard DXGI formats `0..192`).
-fn typed_store(format: u32) -> bool {
-    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
-    // 0 = unknown, 1 = unsupported, 2 = supported
-    static FAST: [AtomicU8; 192] = [const { AtomicU8::new(0) }; 192];
-    if let Some(cell) = FAST.get(format as usize) {
-        let v = cell.load(Relaxed);
-        if v != 0 {
-            return v == 2;
-        }
-    }
-    static KNOWN: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
-    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
-        if let Some(cell) = FAST.get(format as usize) {
-            cell.store(if ok { 2 } else { 1 }, Relaxed);
-        }
-        return ok;
-    }
+/// Probes whether the active host device supports typed UAVs for DXGI `format`.
+/// Returns `None` when no host device is active or `CheckFeatureSupport` fails
+/// so transient errors never permanently poison the cache (`W12A-14`, `02-larpcity`
+/// `caa7d2850` `#216`).
+fn query_typed_store(format: u32) -> Option<bool> {
+    let h = host()?;
     let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
         Format: DXGI_FORMAT(format as i32),
         ..Default::default()
     };
-    let ok = host().is_some_and(|h| {
-        // SAFETY: a plain query into a struct of its size.
-        unsafe {
-            h.device.CheckFeatureSupport(
-                D3D12_FEATURE_FORMAT_SUPPORT,
-                (&raw mut support).cast(),
-                size_of_val(&support) as u32,
-            )
+    // SAFETY: a plain query into a struct of its size.
+    let res = unsafe {
+        h.device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            (&raw mut support).cast(),
+            size_of_val(&support) as u32,
+        )
+    };
+    res.ok()
+        .map(|()| support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0)
+}
+
+const TYPED_STORE_FAST_LEN: usize = 192;
+
+fn typed_store_with(
+    format: u32,
+    fast: &[std::sync::atomic::AtomicU8; TYPED_STORE_FAST_LEN],
+    overflow: &Mutex<Vec<(u32, bool)>>,
+    probe: impl FnOnce(u32) -> Option<bool>,
+) -> bool {
+    // 0 = unknown, 1 = unsupported, 2 = supported
+    if let Some(cell) = fast.get(format as usize) {
+        let v = cell.load(Acquire);
+        if v != 0 {
+            return v == 2;
         }
-        .is_ok()
-            && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
-    });
-    known.push((format, ok));
-    if let Some(cell) = FAST.get(format as usize) {
-        cell.store(if ok { 2 } else { 1 }, Relaxed);
+        let Some(ok) = probe(format) else {
+            return false;
+        };
+        let encoded = if ok { 2 } else { 1 };
+        match cell.compare_exchange(0, encoded, Release, Acquire) {
+            Ok(_) => ok,
+            Err(existing) => existing == 2,
+        }
+    } else {
+        {
+            let known = overflow.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
+                return ok;
+            }
+        }
+        let Some(ok) = probe(format) else {
+            return false;
+        };
+        let mut known = overflow.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(_, existing)) = known.iter().find(|(f, _)| *f == format) {
+            return existing;
+        }
+        known.push((format, ok));
+        ok
     }
-    ok
+}
+
+/// Whether the host supports typed unordered access views in `format`.
+fn typed_store(format: u32) -> bool {
+    use std::sync::atomic::AtomicU8;
+    static FAST: [AtomicU8; TYPED_STORE_FAST_LEN] = [const { AtomicU8::new(0) }; TYPED_STORE_FAST_LEN];
+    static OVERFLOW: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+    typed_store_with(format, &FAST, &OVERFLOW, query_typed_store)
 }
 
 /// Whether an unordered view in `format` can be made (any other view can):
@@ -9704,5 +9804,54 @@ mod tests {
                 assert!(!valid(dim, 12, mip, levels, 0, 1));
             }
         }
+    }
+
+    #[test]
+    fn heap_load_publication_order_follows_descriptor_kind() {
+        let mut desc = [0u32; 10];
+        desc[1] = D3D12_SRV_DIMENSION_BUFFER.0 as u32;
+        desc[6] = 1; // NumElements
+        desc[7] = 16; // StructureByteStride
+        assert_eq!(view_stride(&View::Shader(0, Some(desc))), Some(16));
+        assert!(publish_stride_after_write(&View::Shader(0, Some(desc))));
+        assert!(publish_stride_after_write(&View::Constant(0, 256)));
+        for kind in [
+            D3D12_SRV_DIMENSION_TEXTURE2D,
+            D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+        ] {
+            desc[1] = kind.0 as u32;
+            assert!(!publish_stride_after_write(&View::Shader(0, Some(desc))));
+        }
+    }
+
+    #[test]
+    fn typed_store_caches_only_ok_and_never_poisons_on_none() {
+        use std::sync::atomic::AtomicU8;
+        let fast = [const { AtomicU8::new(0) }; TYPED_STORE_FAST_LEN];
+        let overflow = Mutex::new(Vec::new());
+
+        // Failed probe (host == None or CheckFeatureSupport Err) must NOT cache.
+        assert!(!typed_store_with(10, &fast, &overflow, |_| None));
+        assert_eq!(fast[10].load(Acquire), 0);
+        assert!(typed_store_with(10, &fast, &overflow, |_| Some(true)));
+        assert!(typed_store_with(10, &fast, &overflow, |_| {
+            panic!("cached fast true hit must not re-probe")
+        }));
+
+        // Explicit Ok(false) IS cached cleanly.
+        assert!(!typed_store_with(87, &fast, &overflow, |_| Some(false)));
+        assert!(!typed_store_with(87, &fast, &overflow, |_| {
+            panic!("cached fast false hit must not re-probe")
+        }));
+
+        // Overflow formats (>= 192) also leave None uncached and cache Ok results off-lock.
+        assert!(!typed_store_with(300, &fast, &overflow, |_| None));
+        assert!(typed_store_with(300, &fast, &overflow, |_| {
+            assert!(overflow.try_lock().is_ok(), "probe must run off-lock");
+            Some(true)
+        }));
+        assert!(typed_store_with(300, &fast, &overflow, |_| {
+            panic!("cached overflow hit must not re-probe")
+        }));
     }
 }

@@ -344,6 +344,7 @@ fn dsp_pool() -> &'static DspPool {
                     // `convolve::FtzDazGuard`) so decaying reverb tails skip both cold `ldmxcsr`
                     // writes per block and FFT/IFFT/gain-ramp stages avoid subnormal assists.
                     super::placement::console_float_mode();
+                    super::audio::hold_audio_thread_stack("DSP worker");
                     #[cfg(windows)]
                     {
                         use windows_sys::Win32::System::Threading::{
