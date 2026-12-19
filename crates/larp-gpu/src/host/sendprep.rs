@@ -14,9 +14,11 @@
 //!
 //! When disabled (or `parts == 1`), every hook is a single cached check with zero overhead.
 
-use std::cell::RefCell;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::cell::{RefCell, UnsafeCell};
+use std::mem::MaybeUninit;
+use std::sync::{Arc, OnceLock};
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
 use crate::object::This;
 
@@ -494,6 +496,329 @@ pub(crate) fn title_signal(title_queue: usize) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// `V6-E1` Lock-Free SPSC Submit Ring (replacing `lock_submitted()`, 0.67 ms/f)
+// ---------------------------------------------------------------------------
+
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+const _: () = {
+    assert!(std::mem::align_of::<CachePadded<AtomicUsize>>() >= 64);
+    assert!(std::mem::size_of::<CachePadded<AtomicUsize>>() % 64 == 0);
+    assert!(std::mem::size_of::<CachePadded<AtomicU64>>() % 64 == 0);
+};
+
+/// Default capacity of the host submission ring (256 entries = 4 KiB for [`SubmitEntry`]).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const DEFAULT_SUBMIT_RING_CAP: usize = 256;
+/// Number of host submission queues tracked by [`SubmittedFences`] (`[GFX, CMP]`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const SUBMIT_QUEUE_COUNT: usize = 2;
+
+/// Compact 16-byte submission metadata record queued through [`SpscSubmitRing`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct SubmitEntry {
+    pub(crate) queue: u8,
+    pub(crate) flags: u8,
+    pub(crate) _pad: u16,
+    pub(crate) list_count: u32,
+    pub(crate) fence: u64,
+}
+
+/// Lock-free cache-line-padded replacement for the `[u64; 2]` fence array
+/// currently guarded by `Host::lock_submitted()` (`host.rs:25899`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct SubmittedFences {
+    queues: [CachePadded<AtomicU64>; SUBMIT_QUEUE_COUNT],
+}
+
+impl Default for SubmittedFences {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl SubmittedFences {
+    pub(crate) const fn new() -> Self {
+        Self {
+            queues: [const { CachePadded(AtomicU64::new(0)) }; SUBMIT_QUEUE_COUNT],
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn load(&self, queue: usize) -> u64 {
+        assert!(queue < SUBMIT_QUEUE_COUNT, "SubmittedFences queue index out of range");
+        self.queues[queue].0.load(Acquire)
+    }
+
+    #[inline(always)]
+    pub(crate) fn publish_max(&self, queue: usize, fence: u64) -> u64 {
+        assert!(queue < SUBMIT_QUEUE_COUNT, "SubmittedFences queue index out of range");
+        self.queues[queue].0.fetch_max(fence, AcqRel)
+    }
+}
+
+/// Bounded lock-free single-producer / single-consumer ring buffer with
+/// cache-line-padded `head` and `tail` indices and `Acquire`/`Release` ordering.
+///
+/// Call [`SpscSubmitRing::split`] to obtain a compile-time-enforced exclusive
+/// `(SpscSubmitProducer<T>, SpscSubmitConsumer<T>)` pair.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct SpscSubmitRing<T> {
+    head: CachePadded<AtomicUsize>,
+    tail: CachePadded<AtomicUsize>,
+    mask: usize,
+    cap: usize,
+    buffer: Box<[UnsafeCell<MaybeUninit<T>>]>,
+}
+
+// SAFETY: Concurrent access is restricted to one producer (`&mut SpscSubmitProducer`)
+// and one consumer (`&mut SpscSubmitConsumer`) sharing disjoint ring slots ordered
+// via `Acquire`/`Release` on `head` and `tail`.
+unsafe impl<T: Send> Send for SpscSubmitRing<T> {}
+unsafe impl<T: Send> Sync for SpscSubmitRing<T> {}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl<T> SpscSubmitRing<T> {
+    /// Creates a ring with capacity rounded up to the next power of two (`>= 2`).
+    pub(crate) fn new(min_capacity: usize) -> Self {
+        let cap = min_capacity
+            .max(2)
+            .checked_next_power_of_two()
+            .expect("SpscSubmitRing capacity overflow");
+        let mut buffer = Vec::with_capacity(cap);
+        buffer.resize_with(cap, || UnsafeCell::new(MaybeUninit::uninit()));
+        Self {
+            head: CachePadded(AtomicUsize::new(0)),
+            tail: CachePadded(AtomicUsize::new(0)),
+            mask: cap - 1,
+            cap,
+            buffer: buffer.into_boxed_slice(),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    /// Approximate queue depth safe for concurrent observation (`0..=capacity()`).
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        // Load `head` before `tail` so `tail.wrapping_sub(head)` never underflows.
+        let head = self.head.0.load(Acquire);
+        let tail = self.tail.0.load(Acquire);
+        tail.wrapping_sub(head).min(self.cap)
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub(crate) fn is_full(&self) -> bool {
+        self.len() == self.cap
+    }
+
+    /// Consumes the ring and splits it into exclusive producer and consumer halves.
+    pub(crate) fn split(self) -> (SpscSubmitProducer<T>, SpscSubmitConsumer<T>) {
+        let ring = Arc::new(self);
+        let producer = SpscSubmitProducer { ring: Arc::clone(&ring), head_cache: 0 };
+        let consumer = SpscSubmitConsumer { ring, tail_cache: 0 };
+        (producer, consumer)
+    }
+
+    /// Exclusive single-owner push before splitting (zero atomics).
+    #[inline]
+    pub(crate) fn try_push_exclusive(&mut self, value: T) -> Result<(), T> {
+        let head = *self.head.0.get_mut();
+        let tail = *self.tail.0.get_mut();
+        if tail.wrapping_sub(head) == self.cap {
+            return Err(value);
+        }
+        // SAFETY: slot `tail & mask` is vacant and `&mut self` proves exclusivity.
+        unsafe {
+            (*self.buffer[tail & self.mask].get()).write(value);
+        }
+        *self.tail.0.get_mut() = tail.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Exclusive single-owner pop before splitting (zero atomics).
+    #[inline]
+    pub(crate) fn try_pop_exclusive(&mut self) -> Option<T> {
+        let head = *self.head.0.get_mut();
+        let tail = *self.tail.0.get_mut();
+        if tail == head {
+            return None;
+        }
+        // SAFETY: slot `head & mask` is initialized and `&mut self` proves exclusivity.
+        let value = unsafe { (*self.buffer[head & self.mask].get()).assume_init_read() };
+        *self.head.0.get_mut() = head.wrapping_add(1);
+        Some(value)
+    }
+}
+
+impl<T> Drop for SpscSubmitRing<T> {
+    fn drop(&mut self) {
+        let mut head = *self.head.0.get_mut();
+        let tail = *self.tail.0.get_mut();
+        while head != tail {
+            // SAFETY: `[head, tail)` holds initialized `T` values and `&mut self`
+            // guarantees no producer or consumer remains alive.
+            unsafe {
+                (*self.buffer[head & self.mask].get()).assume_init_drop();
+            }
+            head = head.wrapping_add(1);
+        }
+    }
+}
+
+/// Exclusive producer handle for [`SpscSubmitRing`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct SpscSubmitProducer<T> {
+    ring: Arc<SpscSubmitRing<T>>,
+    head_cache: usize,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl<T> SpscSubmitProducer<T> {
+    /// Attempts to enqueue `value` without blocking. Returns `Err(value)` when full.
+    #[inline]
+    pub(crate) fn try_push(&mut self, value: T) -> Result<(), T> {
+        let tail = self.ring.tail.0.load(Relaxed);
+        if tail.wrapping_sub(self.head_cache) == self.ring.cap {
+            // Synchronize with consumer's `Release` store to `head` before reusing slot.
+            self.head_cache = self.ring.head.0.load(Acquire);
+            if tail.wrapping_sub(self.head_cache) == self.ring.cap {
+                return Err(value);
+            }
+        }
+        // SAFETY: slot `tail & mask` is free because `tail - head < cap`.
+        unsafe {
+            (*self.ring.buffer[tail & self.ring.mask].get()).write(value);
+        }
+        // Publish slot write before updating `tail`.
+        self.ring.tail.0.store(tail.wrapping_add(1), Release);
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.ring.capacity()
+    }
+
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.ring.len()
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ring.is_empty()
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_full(&self) -> bool {
+        self.ring.is_full()
+    }
+}
+
+/// Exclusive consumer handle for [`SpscSubmitRing`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct SpscSubmitConsumer<T> {
+    ring: Arc<SpscSubmitRing<T>>,
+    tail_cache: usize,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl<T> SpscSubmitConsumer<T> {
+    /// Attempts to dequeue one element without blocking.
+    #[inline]
+    pub(crate) fn try_pop(&mut self) -> Option<T> {
+        let head = self.ring.head.0.load(Relaxed);
+        if self.tail_cache == head {
+            // Synchronize with producer's `Release` store to `tail` before reading slot.
+            self.tail_cache = self.ring.tail.0.load(Acquire);
+            if self.tail_cache == head {
+                return None;
+            }
+        }
+        // SAFETY: slot `head & mask` was initialized before `tail` advanced.
+        let value = unsafe { (*self.ring.buffer[head & self.ring.mask].get()).assume_init_read() };
+        // Release slot back to producer after read completes.
+        self.ring.head.0.store(head.wrapping_add(1), Release);
+        Some(value)
+    }
+
+    /// Dequeues up to `max` elements with a single `Acquire` load and a single `Release` store.
+    #[inline]
+    pub(crate) fn try_pop_batch(&mut self, out: &mut Vec<T>, max: usize) -> usize {
+        if max == 0 {
+            return 0;
+        }
+        let head = self.ring.head.0.load(Relaxed);
+        let mut avail = self.tail_cache.wrapping_sub(head);
+        if avail == 0 {
+            self.tail_cache = self.ring.tail.0.load(Acquire);
+            avail = self.tail_cache.wrapping_sub(head);
+            if avail == 0 {
+                return 0;
+            }
+        }
+        let count = avail.min(max);
+        out.reserve(count);
+        for i in 0..count {
+            let idx = head.wrapping_add(i) & self.ring.mask;
+            // SAFETY: slot `idx` lies within `[head, tail_cache)` published with `Release`.
+            let value = unsafe { (*self.ring.buffer[idx].get()).assume_init_read() };
+            out.push(value);
+        }
+        self.ring.head.0.store(head.wrapping_add(count), Release);
+        count
+    }
+
+    /// Borrows the front element without removing it.
+    #[inline]
+    pub(crate) fn peek(&mut self) -> Option<&T> {
+        let head = self.ring.head.0.load(Relaxed);
+        if self.tail_cache == head {
+            self.tail_cache = self.ring.tail.0.load(Acquire);
+            if self.tail_cache == head {
+                return None;
+            }
+        }
+        // SAFETY: `&mut self` prevents concurrent `try_pop` and producer cannot
+        // overwrite `head` until we advance `self.ring.head`.
+        Some(unsafe { (*self.ring.buffer[head & self.ring.mask].get()).assume_init_ref() })
+    }
+
+    #[inline(always)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.ring.capacity()
+    }
+
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.ring.len()
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ring.is_empty()
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_full(&self) -> bool {
+        self.ring.is_full()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,5 +851,130 @@ mod tests {
 
         // New frame 2 is allowed again even when GPU is busy.
         assert_eq!(first_only_gate(2, &last, || false), (true, true));
+    }
+
+    #[test]
+    fn spsc_ring_wraparound_full_empty_batch_pop_and_fences() {
+        let mut ring = SpscSubmitRing::<u64>::new(3);
+        assert_eq!(ring.capacity(), 4);
+        assert!(ring.is_empty());
+        assert!(!ring.is_full());
+
+        assert_eq!(ring.try_push_exclusive(10), Ok(()));
+        assert_eq!(ring.try_push_exclusive(20), Ok(()));
+        assert_eq!(ring.try_pop_exclusive(), Some(10));
+        assert_eq!(ring.try_pop_exclusive(), Some(20));
+        assert_eq!(ring.try_pop_exclusive(), None);
+
+        let (mut prod, mut cons) = ring.split();
+        assert_eq!(prod.capacity(), 4);
+        assert_eq!(cons.capacity(), 4);
+        assert!(prod.is_empty());
+        assert!(!prod.is_full());
+
+        for round in 0..10u64 {
+            for i in 0..4u64 {
+                assert_eq!(prod.try_push(round * 10 + i), Ok(()));
+            }
+            assert!(prod.is_full());
+            assert!(cons.is_full());
+            assert_eq!(prod.try_push(999), Err(999));
+            assert_eq!(cons.peek(), Some(&(round * 10)));
+            let mut batch = Vec::new();
+            assert_eq!(cons.try_pop_batch(&mut batch, 3), 3);
+            assert_eq!(batch, vec![round * 10, round * 10 + 1, round * 10 + 2]);
+            assert_eq!(cons.len(), 1);
+            assert_eq!(prod.len(), 1);
+            assert_eq!(cons.try_pop(), Some(round * 10 + 3));
+            assert!(cons.is_empty());
+            assert_eq!(cons.try_pop(), None);
+        }
+
+        let fences = SubmittedFences::default();
+        assert_eq!(fences.load(0), 0);
+        assert_eq!(fences.publish_max(0, 42), 0);
+        assert_eq!(fences.publish_max(0, 12), 42);
+        assert_eq!(fences.load(0), 42);
+        assert_eq!(fences.publish_max(1, 99), 0);
+        assert_eq!(fences.load(1), 99);
+    }
+
+    #[test]
+    fn spsc_ring_drop_cleans_unpopped_items_and_separates_cache_lines() {
+        struct DropTracker(Arc<AtomicUsize>);
+        impl Drop for DropTracker {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Relaxed);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let ring = SpscSubmitRing::<DropTracker>::new(8);
+        let head_addr = std::ptr::addr_of!(ring.head) as usize;
+        let tail_addr = std::ptr::addr_of!(ring.tail) as usize;
+        assert!(tail_addr.abs_diff(head_addr) >= 64);
+
+        let (mut prod, mut cons) = ring.split();
+        for _ in 0..5 {
+            assert!(prod.try_push(DropTracker(Arc::clone(&drops))).is_ok());
+        }
+        drop(cons.try_pop());
+        drop(cons.try_pop());
+        assert_eq!(drops.load(Relaxed), 2);
+        drop(prod);
+        drop(cons);
+        assert_eq!(drops.load(Relaxed), 5);
+
+        // Zero-sized payload sanity check.
+        let (mut zp, mut zc) = SpscSubmitRing::<()>::new(DEFAULT_SUBMIT_RING_CAP).split();
+        assert_eq!(zp.try_push(()), Ok(()));
+        assert_eq!(zc.try_pop(), Some(()));
+    }
+
+    #[test]
+    fn spsc_ring_concurrent_producer_consumer_preserves_fifo() {
+        const TOTAL: u64 = 150_000;
+        let (mut prod, mut cons) = SpscSubmitRing::<SubmitEntry>::new(64).split();
+
+        let producer = std::thread::spawn(move || {
+            for seq in 0..TOTAL {
+                let mut entry = SubmitEntry {
+                    queue: (seq & 1) as u8,
+                    flags: (seq & 0xFF) as u8,
+                    _pad: 0,
+                    list_count: ((seq % 16) + 1) as u32,
+                    fence: seq + 1,
+                };
+                loop {
+                    match prod.try_push(entry) {
+                        Ok(()) => break,
+                        Err(back) => {
+                            entry = back;
+                            std::hint::spin_loop();
+                        }
+                    }
+                }
+            }
+        });
+
+        let consumer = std::thread::spawn(move || {
+            for expected in 0..TOTAL {
+                let item = loop {
+                    if let Some(v) = cons.try_pop() {
+                        break v;
+                    }
+                    std::hint::spin_loop();
+                };
+                assert_eq!(item.fence, expected + 1);
+                assert_eq!(item.queue, (expected & 1) as u8);
+                assert_eq!(item.flags, (expected & 0xFF) as u8);
+                assert_eq!(item._pad, 0);
+                assert_eq!(item.list_count, ((expected % 16) + 1) as u32);
+            }
+            assert!(cons.is_empty());
+        });
+
+        producer.join().expect("SPSC producer completed");
+        consumer.join().expect("SPSC consumer completed");
     }
 }
