@@ -34411,6 +34411,7 @@ impl Meter {
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
             );
+            crate::list::staged_texture_copy_line();
             crate::cardzones::report();
             crate::shadow::memory_line();
             crate::barriers::loom_second(frames_5s);
