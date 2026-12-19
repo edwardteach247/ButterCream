@@ -2736,6 +2736,681 @@ pub(crate) fn record_mdei_gather_inline(
     true
 }
 
+// ============================================================================
+// V5-D3: Render-Pass-Boundary Hoisted MDEI Gather (`PassGatherBatch` / `hoist_pass_gathers`)
+// ============================================================================
+
+/// Maximum total indirect draw gather jobs coalesced into a single render-pass
+/// boundary compute pass (`1,024` 64-thread groups, well below D3D12's `65,535` X cap).
+pub(crate) const PASS_GATHER_MAX_JOBS: u32 = 65_536;
+
+/// Maximum distinct source/destination buffers tracked per render-pass gather batch.
+pub(crate) const PASS_GATHER_MAX_BUFS: usize = 64;
+
+/// Maximum single upload allocation accepted by [`GuardedRing`] (`quad_size / 2 = 4 MiB`).
+const PASS_GATHER_MAX_UPLOAD_WORDS: usize =
+    ((MDEI_RING_BYTES / (MDEI_QUADRANTS as u64 * 2)) / 4) as usize;
+
+/// Kill switch for render-pass-boundary hoisted MDEI gathers (`LARP_MDEI_PASS_HOIST`,
+/// default ON when `LARP_MDEI` is active; `0`/`off`/`false`/`no` disables).
+/// `LARP_MDEI_INLINE` remains strictly default OFF so zero mid-pass Gfx<->Compute
+/// context switches ever occur.
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn mdei_pass_hoist_enabled() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    if !mdei_enabled() {
+        return false;
+    }
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            let on = !std::env::var("LARP_MDEI_PASS_HOIST").is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+            });
+            tracing::info!(
+                on,
+                "indirect: render-pass-boundary hoisted MDEI gather (LARP_MDEI_PASS_HOIST, V5-D3)"
+            );
+            on
+        });
+        STATE.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    init()
+}
+
+/// Reason [`PassGatherBatch::push_run`] rejected a deferred gather request.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PassGatherReject {
+    /// Run contained zero draws.
+    Empty,
+    /// Source buffer was written AFTER the pass boundary (`src_write_epoch > pass_boundary_epoch`);
+    /// hoisting before the render pass would read stale arguments.
+    MidPassWrite,
+    /// Source and destination resolved to the same raw buffer pointer (self-alias hazard).
+    AliasHazard,
+    /// Invalid `args_len`, `stride_dw`, buffer pointer, alignment, or `prefix_words` length.
+    InvalidLayout,
+    /// Byte or dword offset overflowed `u32` (shader index limit) or `u64` GPU VA range.
+    OffsetOverflow,
+    /// Destination `[dst_off, dst_off + dst_bytes)` overlaps an already-queued run on the same `dst_buf`.
+    DstOverlap,
+    /// Batch exceeded [`PASS_GATHER_MAX_JOBS`], [`PASS_GATHER_MAX_BUFS`], or upload ring quadrant limit.
+    CapacityExceeded,
+}
+
+/// Optional clamp VA validation metadata for an indirect draw run queued into [`PassGatherBatch`].
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PassGatherClampCheck {
+    pub kind: u32,
+    pub stride: u32,
+    pub records: u32,
+    pub src_gpu_base: u64,
+    pub src_offset: u64,
+    pub dst_gpu_base: u64,
+    pub dst_offset: u64,
+    pub count_gpu_and_offset: Option<(u64, u64)>,
+    pub budget_gpu: u64,
+    pub how: u32,
+}
+
+impl PassGatherClampCheck {
+    /// Validates layout, alignment, `u32` shader-offset window, and non-wrapping 64-bit
+    /// GPU virtual addresses for a clamped indirect run (`W12A-12` + `V5-D3`).
+    #[allow(dead_code)]
+    pub(crate) fn validate(&self) -> Result<u64, PassGatherReject> {
+        let src_bytes = validate_layout(
+            (self.kind, self.stride, self.records),
+            self.src_offset,
+            self.count_gpu_and_offset.map(|(_, off)| off),
+        )
+        .ok_or(PassGatherReject::InvalidLayout)?;
+        let dst_bytes = clamp_dst_bytes(self.how, src_bytes, self.records)
+            .ok_or(PassGatherReject::OffsetOverflow)?;
+        if clamp_uses_budget(self.how) && (self.budget_gpu == 0 || !self.budget_gpu.is_multiple_of(4)) {
+            return Err(PassGatherReject::InvalidLayout);
+        }
+        resolve_clamp_va_window(self.src_gpu_base, self.src_offset, src_bytes)
+            .ok_or(PassGatherReject::OffsetOverflow)?;
+        resolve_clamp_dst_va(self.dst_gpu_base, self.dst_offset, dst_bytes)
+            .ok_or(PassGatherReject::OffsetOverflow)?;
+        if let Some((count_base, count_off)) = self.count_gpu_and_offset {
+            resolve_clamp_va_window(count_base, count_off, 4)
+                .ok_or(PassGatherReject::OffsetOverflow)?;
+        }
+        Ok(dst_bytes)
+    }
+}
+
+/// Borrowed descriptor for one deferred MDEI gather run collected during a render pass.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PassGatherRunDesc<'a> {
+    /// Raw live `ID3D12Resource` pointer of the title's indirect-argument source buffer.
+    pub src_buf_raw: usize,
+    /// Raw live `ID3D12Resource` pointer of the MDEI destination scratch ring slice.
+    pub dst_buf_raw: usize,
+    /// Byte offset inside `dst_buf_raw` allocated for this run's compacted command records.
+    pub dst_off: u64,
+    /// Stride of each compacted MDEI command record in dwords (`>= prefix_dw + args_len`).
+    pub stride_dw: u32,
+    /// Number of CPU-packed root/IBV/VBV prefix dwords per draw.
+    pub prefix_dw: u32,
+    /// Number of GPU-copied indirect argument dwords per draw (`3` = Dispatch/Mesh, `4` = Draw, `5` = DrawIndexed).
+    pub args_len: u32,
+    /// Last command-list write epoch touching `src_buf_raw` (`0` = written on a prior list;
+    /// `<= pass_boundary_epoch` = prior write resolved before the render pass started).
+    pub src_write_epoch: u64,
+    /// Per-draw byte offsets inside `src_buf_raw`.
+    pub src_offsets: &'a [u64],
+    /// Contiguous CPU-packed prefix words (`src_offsets.len() * prefix_dw` dwords).
+    pub prefix_words: &'a [u32],
+}
+
+/// Role of one buffer barrier in a [`PassGatherPlan`].
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PassGatherBarrierRole {
+    /// Pre-gather source read readiness: prior UAV/Copy writer -> `COMPUTE_SHADING / SHADER_RESOURCE`.
+    SrcReadReady,
+    /// Pre-gather destination WAR guard: `EXECUTE_INDIRECT / INDIRECT_ARGUMENT` -> `COMPUTE_SHADING / UNORDERED_ACCESS`.
+    DstWriteWar,
+    /// Post-gather indirect fetch readiness: `COMPUTE_SHADING / UNORDERED_ACCESS` -> `EXECUTE_INDIRECT / INDIRECT_ARGUMENT`.
+    DstIndirectReady,
+}
+
+/// Exact D3D12 Enhanced Buffer Barrier specification emitted by [`hoist_pass_gathers`].
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PassGatherBarrierSpec {
+    pub buf_raw: usize,
+    pub role: PassGatherBarrierRole,
+    pub sync_before: D3D12_BARRIER_SYNC,
+    pub sync_after: D3D12_BARRIER_SYNC,
+    pub access_before: D3D12_BARRIER_ACCESS,
+    pub access_after: D3D12_BARRIER_ACCESS,
+}
+
+/// One coalesced `gather_cs` compute dispatch covering all pass draws sharing `(src_buf_raw, dst_buf_raw)`.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PassGatherDispatchSpec {
+    pub src_buf_raw: usize,
+    pub dst_buf_raw: usize,
+    pub jobs_offset_dw: u32,
+    pub job_count: u32,
+    pub groups_x: u32,
+}
+
+/// Deterministic compiled execution plan for one render-pass-boundary hoisted MDEI gather.
+/// Ordering invariant: `pre_barriers` (1 barrier group) -> `dispatches` (1 RS+PSO bind,
+/// 1 coalesced `Dispatch` per unique `(src_buf, dst_buf)`) -> `post_barriers` (1 barrier group),
+/// emitted immediately BEFORE the render pass starts (ZERO mid-pass Gfx<->Compute switches).
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) struct PassGatherPlan {
+    pub pre_barriers: Vec<PassGatherBarrierSpec>,
+    pub dispatches: Vec<PassGatherDispatchSpec>,
+    pub post_barriers: Vec<PassGatherBarrierSpec>,
+    pub upload_words: Vec<u32>,
+    pub total_jobs: u32,
+    pub prior_write_jobs: u32,
+}
+
+#[derive(Clone, Copy)]
+struct PassGatherDstRange {
+    dst_idx: u16,
+    start: u64,
+    end: u64,
+}
+
+/// Reusable render-pass-boundary MDEI gather batcher (`V5-D3`).
+///
+/// Collects deferred `gather_cs` argument-copy requests across all eligible indirect
+/// draw runs of a render pass (including prior-write-resolved slots whose source writes
+/// occurred earlier on the same `HostList` before `pass_boundary_epoch`, eliminating
+/// `skip_prior_write` drops without mid-pass Gfx<->Compute WFI switches).
+#[allow(dead_code)]
+#[derive(Default)]
+pub(crate) struct PassGatherBatch {
+    pass_boundary_epoch: u64,
+    src_bufs: Vec<usize>,
+    dst_bufs: Vec<usize>,
+    dst_ranges: Vec<PassGatherDstRange>,
+    prefix_words: Vec<u32>,
+    jobs: Vec<MdeiRawJob>,
+    run_count: usize,
+    prior_write_jobs: u32,
+}
+
+#[allow(dead_code)]
+impl PassGatherBatch {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resets and arms the batch for a new render pass starting at `pass_boundary_epoch`.
+    pub(crate) fn begin_pass(&mut self, pass_boundary_epoch: u64) {
+        self.clear();
+        self.pass_boundary_epoch = pass_boundary_epoch;
+    }
+
+    /// Clears queued jobs while retaining allocated backing capacity for zero-alloc reuse.
+    pub(crate) fn clear(&mut self) {
+        self.src_bufs.clear();
+        self.dst_bufs.clear();
+        self.dst_ranges.clear();
+        self.prefix_words.clear();
+        self.jobs.clear();
+        self.run_count = 0;
+        self.prior_write_jobs = 0;
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn job_count(&self) -> u32 {
+        self.jobs.len() as u32
+    }
+
+    #[inline]
+    pub(crate) fn run_count(&self) -> usize {
+        self.run_count
+    }
+
+    #[inline]
+    pub(crate) fn prior_write_jobs(&self) -> u32 {
+        self.prior_write_jobs
+    }
+
+    #[inline]
+    pub(crate) fn pass_boundary_epoch(&self) -> u64 {
+        self.pass_boundary_epoch
+    }
+
+    /// Validates and appends one deferred MDEI draw run to this render pass's hoisted
+    /// gather batch. Leaves `self` completely unmodified on any `Err`.
+    pub(crate) fn push_run(&mut self, desc: PassGatherRunDesc<'_>) -> Result<u32, PassGatherReject> {
+        let count = desc.src_offsets.len();
+        if count == 0 {
+            return Err(PassGatherReject::Empty);
+        }
+        if desc.src_write_epoch > self.pass_boundary_epoch {
+            return Err(PassGatherReject::MidPassWrite);
+        }
+        if desc.src_buf_raw == 0 || desc.dst_buf_raw == 0 {
+            return Err(PassGatherReject::InvalidLayout);
+        }
+        if desc.src_buf_raw == desc.dst_buf_raw {
+            return Err(PassGatherReject::AliasHazard);
+        }
+        if !(3..=5).contains(&desc.args_len) {
+            return Err(PassGatherReject::InvalidLayout);
+        }
+        let min_stride = desc
+            .prefix_dw
+            .checked_add(desc.args_len)
+            .ok_or(PassGatherReject::OffsetOverflow)?;
+        if desc.stride_dw < min_stride {
+            return Err(PassGatherReject::InvalidLayout);
+        }
+        let expected_prefix = count
+            .checked_mul(desc.prefix_dw as usize)
+            .ok_or(PassGatherReject::OffsetOverflow)?;
+        if desc.prefix_words.len() != expected_prefix {
+            return Err(PassGatherReject::InvalidLayout);
+        }
+        let count_u32 = u32::try_from(count).map_err(|_| PassGatherReject::CapacityExceeded)?;
+        let new_jobs = self
+            .job_count()
+            .checked_add(count_u32)
+            .ok_or(PassGatherReject::CapacityExceeded)?;
+        if new_jobs > PASS_GATHER_MAX_JOBS {
+            return Err(PassGatherReject::CapacityExceeded);
+        }
+        if !desc.dst_off.is_multiple_of(4) {
+            return Err(PassGatherReject::InvalidLayout);
+        }
+        let dst_bytes = u64::from(count_u32)
+            .checked_mul(u64::from(desc.stride_dw))
+            .and_then(|dw| dw.checked_mul(4))
+            .ok_or(PassGatherReject::OffsetOverflow)?;
+        let dst_end = desc
+            .dst_off
+            .checked_add(dst_bytes)
+            .ok_or(PassGatherReject::OffsetOverflow)?;
+        if dst_end > u64::from(u32::MAX) {
+            return Err(PassGatherReject::OffsetOverflow);
+        }
+        let arg_bytes = u64::from(desc.args_len) * 4;
+        for &src_off in desc.src_offsets {
+            if !src_off.is_multiple_of(4) {
+                return Err(PassGatherReject::InvalidLayout);
+            }
+            let src_end = src_off
+                .checked_add(arg_bytes)
+                .ok_or(PassGatherReject::OffsetOverflow)?;
+            if src_end > u64::from(u32::MAX) {
+                return Err(PassGatherReject::OffsetOverflow);
+            }
+        }
+        // Check upload ring single-alloc quadrant budget (`prefixes + 5-dw headers`).
+        let new_prefix_len = self
+            .prefix_words
+            .len()
+            .checked_add(desc.prefix_words.len())
+            .ok_or(PassGatherReject::CapacityExceeded)?;
+        let header_words = (new_jobs as usize)
+            .checked_mul(5)
+            .ok_or(PassGatherReject::CapacityExceeded)?;
+        let total_upload_words = new_prefix_len
+            .checked_add(header_words)
+            .ok_or(PassGatherReject::CapacityExceeded)?;
+        if total_upload_words > PASS_GATHER_MAX_UPLOAD_WORDS
+            || total_upload_words.saturating_mul(4) > u32::MAX as usize
+        {
+            return Err(PassGatherReject::CapacityExceeded);
+        }
+
+        // Check source/dest distinct buffer caps & destination slice non-overlap BEFORE mutating.
+        let src_existing = self.src_bufs.iter().position(|&r| r == desc.src_buf_raw);
+        if src_existing.is_none() && self.src_bufs.len() >= PASS_GATHER_MAX_BUFS {
+            return Err(PassGatherReject::CapacityExceeded);
+        }
+        let dst_existing = self.dst_bufs.iter().position(|&r| r == desc.dst_buf_raw);
+        if dst_existing.is_none() && self.dst_bufs.len() >= PASS_GATHER_MAX_BUFS {
+            return Err(PassGatherReject::CapacityExceeded);
+        }
+        if let Some(di) = dst_existing {
+            let di_u16 = di as u16;
+            if self
+                .dst_ranges
+                .iter()
+                .any(|r| r.dst_idx == di_u16 && desc.dst_off < r.end && r.start < dst_end)
+            {
+                return Err(PassGatherReject::DstOverlap);
+            }
+        }
+
+        // All validation passed — commit atomically.
+        let src_idx = match src_existing {
+            Some(i) => i as u16,
+            None => {
+                let i = self.src_bufs.len() as u16;
+                self.src_bufs.push(desc.src_buf_raw);
+                i
+            }
+        };
+        let dst_idx = match dst_existing {
+            Some(i) => i as u16,
+            None => {
+                let i = self.dst_bufs.len() as u16;
+                self.dst_bufs.push(desc.dst_buf_raw);
+                i
+            }
+        };
+        self.dst_ranges.push(PassGatherDstRange {
+            dst_idx,
+            start: desc.dst_off,
+            end: dst_end,
+        });
+        let base_prefix_dw = self.prefix_words.len() as u32;
+        self.prefix_words.extend_from_slice(desc.prefix_words);
+        let dst_base_dw = (desc.dst_off / 4) as u32;
+        self.jobs.reserve(count);
+        for (draw_i, &src_off) in desc.src_offsets.iter().enumerate() {
+            let draw_u32 = draw_i as u32;
+            self.jobs.push(MdeiRawJob {
+                src_buf_idx: src_idx,
+                dst_buf_idx: dst_idx,
+                dst_dw: dst_base_dw + draw_u32 * desc.stride_dw,
+                src_dw: (src_off / 4) as u32,
+                prefix_dw: base_prefix_dw + draw_u32 * desc.prefix_dw,
+                prefix_len: desc.prefix_dw,
+                args_len: desc.args_len,
+            });
+        }
+        if desc.src_write_epoch > 0 {
+            self.prior_write_jobs = self.prior_write_jobs.saturating_add(count_u32);
+        }
+        self.run_count += 1;
+        Ok(count_u32)
+    }
+
+    /// Compiles all queued pass draws into a single coalesced [`PassGatherPlan`]:
+    /// - ONE deduplicated pre-barrier group (`src_buf`s `writer->COMPUTE SRV` +
+    ///   `dst_buf`s `EXECUTE_INDIRECT->COMPUTE UAV` WAR),
+    /// - ONE coalesced compute dispatch per unique `(src_buf, dst_buf)` pair
+    ///   (1 single `Dispatch` when all runs in the pass share `(src_buf, dst_buf)`),
+    /// - ONE deduplicated post-barrier group (`dst_buf`s `COMPUTE UAV -> EXECUTE_INDIRECT`).
+    pub(crate) fn build_plan(&self, is_compute_queue: bool) -> Option<PassGatherPlan> {
+        if self.jobs.is_empty() {
+            return None;
+        }
+        let sync_before = if is_compute_queue {
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                | D3D12_BARRIER_SYNC_COPY
+                | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW
+        } else {
+            D3D12_BARRIER_SYNC_ALL_SHADING
+                | D3D12_BARRIER_SYNC_COPY
+                | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW
+        };
+        let access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST;
+
+        let mut pre_barriers = Vec::with_capacity(self.src_bufs.len() + self.dst_bufs.len());
+        for &src_raw in &self.src_bufs {
+            pre_barriers.push(PassGatherBarrierSpec {
+                buf_raw: src_raw,
+                role: PassGatherBarrierRole::SrcReadReady,
+                sync_before,
+                sync_after: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                access_before,
+                access_after: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            });
+        }
+        let mut post_barriers = Vec::with_capacity(self.dst_bufs.len());
+        for &dst_raw in &self.dst_bufs {
+            pre_barriers.push(PassGatherBarrierSpec {
+                buf_raw: dst_raw,
+                role: PassGatherBarrierRole::DstWriteWar,
+                sync_before: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                sync_after: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                access_before: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+                access_after: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            });
+            post_barriers.push(PassGatherBarrierSpec {
+                buf_raw: dst_raw,
+                role: PassGatherBarrierRole::DstIndirectReady,
+                sync_before: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                sync_after: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                access_before: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                access_after: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+            });
+        }
+
+        // Group jobs by `(src_buf_idx, dst_buf_idx)` so all draws in the render pass
+        // sharing the same `(src_buf, dst_buf)` execute in ONE single `Dispatch`.
+        let mut sorted: Vec<MdeiRawJob> = self.jobs.clone();
+        if self.src_bufs.len() > 1 || self.dst_bufs.len() > 1 {
+            sorted.sort_unstable_by_key(|j| (j.src_buf_idx, j.dst_buf_idx));
+        }
+
+        let mut upload_words = Vec::with_capacity(self.prefix_words.len() + sorted.len() * 5);
+        upload_words.extend_from_slice(&self.prefix_words);
+        let mut dispatches = Vec::with_capacity(self.src_bufs.len().max(1));
+        let mut idx = 0usize;
+        while idx < sorted.len() {
+            let pair = (sorted[idx].src_buf_idx, sorted[idx].dst_buf_idx);
+            let jobs_offset_dw = upload_words.len() as u32;
+            let mut job_count = 0u32;
+            while idx < sorted.len() && (sorted[idx].src_buf_idx, sorted[idx].dst_buf_idx) == pair {
+                let j = sorted[idx];
+                upload_words.extend_from_slice(&[
+                    j.dst_dw,
+                    j.src_dw,
+                    j.prefix_dw,
+                    j.prefix_len,
+                    j.args_len,
+                ]);
+                job_count += 1;
+                idx += 1;
+            }
+            dispatches.push(PassGatherDispatchSpec {
+                src_buf_raw: self.src_bufs[usize::from(pair.0)],
+                dst_buf_raw: self.dst_bufs[usize::from(pair.1)],
+                jobs_offset_dw,
+                job_count,
+                groups_x: job_count.div_ceil(64),
+            });
+        }
+
+        Some(PassGatherPlan {
+            pre_barriers,
+            dispatches,
+            post_barriers,
+            upload_words,
+            total_jobs: self.jobs.len() as u32,
+            prior_write_jobs: self.prior_write_jobs,
+        })
+    }
+}
+
+/// Emits a mixed-role `D3D12_BARRIER_TYPE_BUFFER` group from `specs` using stack
+/// storage for `<= MDEI_INLINE_BARRIER_CAP` entries and borrowed `ManuallyDrop` COM
+/// pointers (zero heap allocations on steady state and zero COM `AddRef`/`Release`).
+///
+/// # Safety
+/// `list7` must be open and every `spec.buf_raw` must be a live, non-null `ID3D12Resource`.
+#[allow(dead_code)]
+unsafe fn emit_pass_gather_barriers(
+    list7: &ID3D12GraphicsCommandList7,
+    specs: &[PassGatherBarrierSpec],
+) {
+    use windows::core::Interface;
+
+    if specs.is_empty() {
+        return;
+    }
+    let make = |s: &PassGatherBarrierSpec| {
+        // SAFETY: caller guarantees `s.buf_raw` is a live `ID3D12Resource`; never dropped via `ManuallyDrop`.
+        let borrowed = unsafe { ID3D12Resource::from_raw(s.buf_raw as *mut std::ffi::c_void) };
+        D3D12_BUFFER_BARRIER {
+            SyncBefore: s.sync_before,
+            SyncAfter: s.sync_after,
+            AccessBefore: s.access_before,
+            AccessAfter: s.access_after,
+            pResource: std::mem::ManuallyDrop::new(Some(borrowed)),
+            Offset: 0,
+            Size: u64::MAX,
+        }
+    };
+    if specs.len() <= MDEI_INLINE_BARRIER_CAP {
+        let mut buf =
+            [const { std::mem::MaybeUninit::<D3D12_BUFFER_BARRIER>::uninit() }; MDEI_INLINE_BARRIER_CAP];
+        for (dst, s) in buf.iter_mut().zip(specs) {
+            dst.write(make(s));
+        }
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: specs.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: buf.as_ptr().cast::<D3D12_BUFFER_BARRIER>(),
+            },
+        };
+        // SAFETY: `buf[..specs.len()]` is initialized with live borrowed resources.
+        unsafe { list7.Barrier(&[group]) };
+    } else {
+        let buf: Vec<D3D12_BUFFER_BARRIER> = specs.iter().map(make).collect();
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: buf.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: buf.as_ptr(),
+            },
+        };
+        // SAFETY: `buf` contains live borrowed resources wrapped in `ManuallyDrop`.
+        unsafe { list7.Barrier(&[group]) };
+    }
+}
+
+/// Records a compiled [`PassGatherPlan`] immediately BEFORE a render pass begins:
+/// 1. ONE pre-barrier group (`plan.pre_barriers`),
+/// 2. ONE `gather_cs` RS+PSO bind + coalesced `Dispatch` per unique `(src_buf, dst_buf)`,
+/// 3. ONE post-barrier group (`plan.post_barriers`: `COMPUTE UAV -> EXECUTE_INDIRECT`).
+///
+/// Caller is responsible for ensuring all raw `ID3D12Resource` pointers in `plan` stay
+/// alive on the command list until fence landing and restoring title PSO/root state before
+/// the render pass's first draw.
+#[allow(dead_code)]
+pub(crate) fn record_pass_gather_plan(
+    list: &ID3D12GraphicsCommandList,
+    list7: &ID3D12GraphicsCommandList7,
+    plan: &PassGatherPlan,
+) -> bool {
+    use windows::core::Interface;
+
+    if plan.dispatches.is_empty() || plan.total_jobs == 0 {
+        return false;
+    }
+    let Some(g) = mdei_gather() else {
+        return false;
+    };
+    let Some((_upload_buf, upload_gpu)) = mdei_alloc_upload(&plan.upload_words) else {
+        return false;
+    };
+    // Resolve all GPU virtual addresses up front before emitting any barriers or dispatches
+    // so failure cannot leave an unmatched pre-barrier on the list.
+    let mut resolved: Vec<(u64, u64, u32, u32, u32)> = Vec::with_capacity(plan.dispatches.len());
+    for d in &plan.dispatches {
+        let src_ptr = d.src_buf_raw as *mut std::ffi::c_void;
+        let dst_ptr = d.dst_buf_raw as *mut std::ffi::c_void;
+        // SAFETY: caller guarantees live `ID3D12Resource` pointers held by `HostList`.
+        let (Some(src_res), Some(dst_res)) = (
+            unsafe { ID3D12Resource::from_raw_borrowed(&src_ptr) },
+            unsafe { ID3D12Resource::from_raw_borrowed(&dst_ptr) },
+        ) else {
+            return false;
+        };
+        let (src_gpu, dst_gpu) = unsafe { (src_res.GetGPUVirtualAddress(), dst_res.GetGPUVirtualAddress()) };
+        if src_gpu == 0 || dst_gpu == 0 {
+            return false;
+        }
+        resolved.push((src_gpu, dst_gpu, d.jobs_offset_dw, d.job_count, d.groups_x));
+    }
+
+    // 1. ONE deduplicated pre-barrier group (sources -> COMPUTE SRV, dsts -> COMPUTE UAV WAR).
+    // SAFETY: open command list; every buffer pointer in `plan` is live and validated above.
+    unsafe { emit_pass_gather_barriers(list7, &plan.pre_barriers) };
+
+    // 2. ONE compute RS+PSO bind + coalesced `gather_cs` dispatch(es).
+    // SAFETY: open command list; `g.root`/`g.pso` are immortal; `upload_gpu` is fence-guarded.
+    unsafe {
+        list.SetComputeRootSignature(&g.root);
+        list.SetPipelineState(&g.pso);
+        list.SetComputeRootShaderResourceView(2, upload_gpu);
+        let mut last_src_gpu = u64::MAX;
+        let mut last_dst_gpu = u64::MAX;
+        for &(src_gpu, dst_gpu, jobs_off_dw, job_count, groups_x) in &resolved {
+            let header = [job_count, jobs_off_dw, 0u32, 0u32];
+            list.SetComputeRoot32BitConstants(0, 4, header.as_ptr().cast(), 0);
+            if src_gpu != last_src_gpu {
+                list.SetComputeRootShaderResourceView(1, src_gpu);
+                last_src_gpu = src_gpu;
+            }
+            if dst_gpu != last_dst_gpu {
+                list.SetComputeRootUnorderedAccessView(3, dst_gpu);
+                last_dst_gpu = dst_gpu;
+            }
+            list.Dispatch(groups_x, 1, 1);
+        }
+    }
+
+    // 3. ONE deduplicated post-barrier group (`COMPUTE UAV -> EXECUTE_INDIRECT INDIRECT_ARGUMENT`).
+    // SAFETY: open command list; every `dst_buf` pointer in `plan` is live and validated above.
+    unsafe { emit_pass_gather_barriers(list7, &plan.post_barriers) };
+    true
+}
+
+/// Compiles and emits ONE render-pass-boundary hoisted MDEI gather compute pass
+/// (`pre-barrier -> coalesced gather_cs dispatch -> post-barrier`) immediately BEFORE
+/// the render pass starts, clearing `batch` on completion (`V5-D3`).
+///
+/// Ready for `draw.rs` / `list.rs` render-pass boundary hookup with ZERO mid-pass
+/// Graphics<->Compute context switches (keeping `LARP_MDEI_INLINE` strictly default OFF).
+#[allow(dead_code)]
+pub(crate) fn hoist_pass_gathers(
+    list: &ID3D12GraphicsCommandList,
+    list7: &ID3D12GraphicsCommandList7,
+    is_compute_queue: bool,
+    batch: &mut PassGatherBatch,
+) -> bool {
+    if !mdei_pass_hoist_enabled() || batch.is_empty() {
+        batch.clear();
+        return false;
+    }
+    let Some(plan) = batch.build_plan(is_compute_queue) else {
+        batch.clear();
+        return false;
+    };
+    let ok = record_pass_gather_plan(list, list7, &plan);
+    batch.clear();
+    ok
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3102,5 +3777,218 @@ mod tests {
         assert_eq!(off_dw, 4, "must pad to 16-byte (4-dword) boundary for Load4");
         assert_eq!(words[3], 0);
         assert_eq!(&words[off_dw as usize..off_dw as usize + 12], &clamp.to_dwords());
+    }
+
+    #[test]
+    fn pass_gather_batch_coalesces_pass_runs_into_one_dispatch_with_exact_barrier_ordering() {
+        // Guardrail: LARP_MDEI_INLINE must remain default OFF (zero mid-pass switches).
+        if std::env::var_os("LARP_MDEI_INLINE").is_none() {
+            assert_eq!(mdei_inline_mode(), 0);
+            assert!(!mdei_inline_allowed(false));
+            assert!(!mdei_inline_allowed(true));
+        }
+
+        let mut batch = PassGatherBatch::new();
+        // Render pass starts at boundary epoch 12 (after a compute culling pass wrote src at epoch 10).
+        batch.begin_pass(12);
+        assert!(batch.is_empty());
+
+        // Run 1: 4 draws from src 0x1000 written at epoch 0 (prior list), 2 prefix dwords each, stride 8 dw.
+        let p1 = [10u32, 11, 20, 21, 30, 31, 40, 41];
+        let o1 = [0u64, 16, 32, 48];
+        assert_eq!(
+            batch.push_run(PassGatherRunDesc {
+                src_buf_raw: 0x1000,
+                dst_buf_raw: 0x9000,
+                dst_off: 0,
+                stride_dw: 8,
+                prefix_dw: 2,
+                args_len: 4,
+                src_write_epoch: 0,
+                src_offsets: &o1,
+                prefix_words: &p1,
+            }),
+            Ok(4)
+        );
+        // Run 2: 65 draws from the SAME src 0x1000 written earlier on THIS list (epoch 10 <= 12:
+        // previously dropped by `skip_prior_write`, now rescued at pass boundary!), disjoint dst_off=256.
+        let p2: Vec<u32> = (0..65 * 3).map(|i| 1000 + i as u32).collect();
+        let o2: Vec<u64> = (0..65).map(|i| 1024 + (i as u64) * 20).collect();
+        assert_eq!(
+            batch.push_run(PassGatherRunDesc {
+                src_buf_raw: 0x1000,
+                dst_buf_raw: 0x9000,
+                dst_off: 256,
+                stride_dw: 8,
+                prefix_dw: 3,
+                args_len: 5,
+                src_write_epoch: 10,
+                src_offsets: &o2,
+                prefix_words: &p2,
+            }),
+            Ok(65)
+        );
+        assert_eq!(batch.run_count(), 2);
+        assert_eq!(batch.job_count(), 69);
+        assert_eq!(batch.prior_write_jobs(), 65);
+
+        // Compile plan for a Direct list: MUST coalesce both runs into ONE single dispatch!
+        let plan = batch.build_plan(false).expect("non-empty plan");
+        assert_eq!(plan.total_jobs, 69);
+        assert_eq!(plan.prior_write_jobs, 65);
+        assert_eq!(plan.dispatches.len(), 1, "all pass runs sharing (src, dst) coalesce into 1 dispatch");
+        assert_eq!(plan.dispatches[0].src_buf_raw, 0x1000);
+        assert_eq!(plan.dispatches[0].dst_buf_raw, 0x9000);
+        assert_eq!(plan.dispatches[0].job_count, 69);
+        assert_eq!(plan.dispatches[0].groups_x, 2, "ceil(69 / 64) == 2 threadgroups");
+
+        // Verify barrier ordering & exact D3D12 sync/access masks:
+        // Pre-barrier group: [src 0x1000 writer -> COMPUTE SRV, dst 0x9000 EXECUTE_INDIRECT -> COMPUTE UAV WAR].
+        assert_eq!(plan.pre_barriers.len(), 2);
+        assert_eq!(plan.pre_barriers[0].buf_raw, 0x1000);
+        assert_eq!(plan.pre_barriers[0].role, PassGatherBarrierRole::SrcReadReady);
+        assert_eq!(
+            plan.pre_barriers[0].sync_before,
+            D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW
+        );
+        assert_eq!(plan.pre_barriers[0].sync_after, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+        assert_eq!(plan.pre_barriers[0].access_after, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
+        assert_eq!(plan.pre_barriers[1].buf_raw, 0x9000);
+        assert_eq!(plan.pre_barriers[1].role, PassGatherBarrierRole::DstWriteWar);
+        assert_eq!(plan.pre_barriers[1].sync_before, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT);
+        assert_eq!(plan.pre_barriers[1].sync_after, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+        assert_eq!(plan.pre_barriers[1].access_before, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT);
+        assert_eq!(plan.pre_barriers[1].access_after, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+
+        // Post-barrier group: ONE barrier transitioning dst 0x9000 COMPUTE UAV -> EXECUTE_INDIRECT INDIRECT_ARGUMENT.
+        assert_eq!(plan.post_barriers.len(), 1);
+        assert_eq!(plan.post_barriers[0].buf_raw, 0x9000);
+        assert_eq!(plan.post_barriers[0].role, PassGatherBarrierRole::DstIndirectReady);
+        assert_eq!(plan.post_barriers[0].sync_before, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+        assert_eq!(plan.post_barriers[0].sync_after, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT);
+        assert_eq!(plan.post_barriers[0].access_before, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+        assert_eq!(plan.post_barriers[0].access_after, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT);
+
+        // Verify compute-queue plan never emits D3D12_BARRIER_SYNC_ALL_SHADING.
+        let cmp_plan = batch.build_plan(true).expect("compute plan");
+        assert_eq!(cmp_plan.pre_barriers[0].sync_before.0 & D3D12_BARRIER_SYNC_ALL_SHADING.0, 0);
+        assert_ne!(cmp_plan.pre_barriers[0].sync_before.0 & D3D12_BARRIER_SYNC_COMPUTE_SHADING.0, 0);
+
+        // Verify packed 5-dword job headers match MDEI_GATHER_SOURCE layout `[dst_dw, src_dw, pre_dw, pre_len, arg_len]`.
+        let j0 = plan.dispatches[0].jobs_offset_dw as usize;
+        assert_eq!(j0, p1.len() + p2.len());
+        assert_eq!(&plan.upload_words[j0..j0 + 5], &[0, 0, 0, 2, 4]);
+        let j4 = j0 + 4 * 5;
+        assert_eq!(&plan.upload_words[j4..j4 + 5], &[64, 256, 8, 3, 5]);
+        assert_eq!(&plan.upload_words[0..p1.len()], &p1);
+        assert_eq!(&plan.upload_words[p1.len()..p1.len() + p2.len()], &p2[..]);
+    }
+
+    #[test]
+    fn pass_gather_batch_rejects_mid_pass_writes_overlaps_overflows_and_bad_clamps() {
+        let mut batch = PassGatherBatch::new();
+        batch.begin_pass(20);
+        let pre = [1u32, 2];
+        let base_desc = PassGatherRunDesc {
+            src_buf_raw: 0x1000,
+            dst_buf_raw: 0x9000,
+            dst_off: 0,
+            stride_dw: 8,
+            prefix_dw: 2,
+            args_len: 4,
+            src_write_epoch: 20,
+            src_offsets: &[0],
+            prefix_words: &pre,
+        };
+
+        // Mid-pass write (`src_write_epoch > pass_boundary_epoch`) MUST be rejected!
+        assert_eq!(
+            batch.push_run(PassGatherRunDesc { src_write_epoch: 21, ..base_desc }),
+            Err(PassGatherReject::MidPassWrite)
+        );
+        // Empty, self-alias, bad args_len, bad stride, prefix mismatch, misaligned offset.
+        assert_eq!(
+            batch.push_run(PassGatherRunDesc { src_offsets: &[], prefix_words: &[], ..base_desc }),
+            Err(PassGatherReject::Empty)
+        );
+        assert_eq!(
+            batch.push_run(PassGatherRunDesc { dst_buf_raw: 0x1000, ..base_desc }),
+            Err(PassGatherReject::AliasHazard)
+        );
+        assert_eq!(
+            batch.push_run(PassGatherRunDesc { args_len: 6, ..base_desc }),
+            Err(PassGatherReject::InvalidLayout)
+        );
+        assert_eq!(
+            batch.push_run(PassGatherRunDesc { stride_dw: 5, ..base_desc }),
+            Err(PassGatherReject::InvalidLayout)
+        );
+        assert_eq!(
+            batch.push_run(PassGatherRunDesc { prefix_words: &[1], ..base_desc }),
+            Err(PassGatherReject::InvalidLayout)
+        );
+        assert_eq!(
+            batch.push_run(PassGatherRunDesc { dst_off: 2, ..base_desc }),
+            Err(PassGatherReject::InvalidLayout)
+        );
+        assert_eq!(
+            batch.push_run(PassGatherRunDesc { src_offsets: &[6], ..base_desc }),
+            Err(PassGatherReject::InvalidLayout)
+        );
+        // u32 shader-index overflow on src_off or dst_off MUST be rejected!
+        assert_eq!(
+            batch.push_run(PassGatherRunDesc { src_offsets: &[u64::from(u32::MAX) - 7], ..base_desc }),
+            Err(PassGatherReject::OffsetOverflow)
+        );
+        assert_eq!(
+            batch.push_run(PassGatherRunDesc { dst_off: u64::from(u32::MAX) - 15, ..base_desc }),
+            Err(PassGatherReject::OffsetOverflow)
+        );
+        assert!(batch.is_empty(), "rejected pushes must leave batch unmodified");
+
+        // Valid push occupies [0, 32) on dst 0x9000; overlapping [16, 48) MUST be rejected!
+        assert_eq!(batch.push_run(base_desc), Ok(1));
+        assert_eq!(
+            batch.push_run(PassGatherRunDesc { dst_off: 16, ..base_desc }),
+            Err(PassGatherReject::DstOverlap)
+        );
+        // Adjacent non-overlapping [32, 64) succeeds cleanly.
+        assert_eq!(
+            batch.push_run(PassGatherRunDesc { dst_off: 32, ..base_desc }),
+            Ok(1)
+        );
+        assert_eq!(batch.job_count(), 2);
+
+        // Clamp VA safety helper rejects wrapped/misaligned GPU VAs and zero budgets.
+        let good_clamp = PassGatherClampCheck {
+            kind: 1,
+            stride: 20,
+            records: 4,
+            src_gpu_base: 0x10_0000,
+            src_offset: 64,
+            dst_gpu_base: 0x20_0000,
+            dst_offset: 256,
+            count_gpu_and_offset: Some((0x30_0000, 16)),
+            budget_gpu: 0x40_0000,
+            how: 0,
+        };
+        assert_eq!(good_clamp.validate(), Ok(80));
+        assert_eq!(
+            PassGatherClampCheck { src_gpu_base: u64::MAX - 15, src_offset: 16, ..good_clamp }.validate(),
+            Err(PassGatherReject::OffsetOverflow)
+        );
+        assert_eq!(
+            PassGatherClampCheck { dst_gpu_base: u64::MAX - 31, dst_offset: 0, ..good_clamp }.validate(),
+            Err(PassGatherReject::OffsetOverflow)
+        );
+        assert_eq!(
+            PassGatherClampCheck { budget_gpu: 0, ..good_clamp }.validate(),
+            Err(PassGatherReject::InvalidLayout)
+        );
+        // Rect-expand mode does not touch budget -> budget_gpu == 0 is legal!
+        assert_eq!(
+            PassGatherClampCheck { how: RECT_EXPAND_INDEXED, budget_gpu: 0, ..good_clamp }.validate(),
+            Ok(64)
+        );
     }
 }
