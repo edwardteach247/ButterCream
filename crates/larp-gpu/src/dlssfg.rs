@@ -78,7 +78,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1293,6 +1293,12 @@ struct View {
     aspect: f32,
 }
 
+/// Validates whether `camera` matches the upscaler dispatch's `(planes, fov, depth_inverted)`
+/// and has orthonormal finite axes (`crate::dlss` history reset guard).
+pub(crate) fn camera_fits(camera: &Camera, planes: [f32; 2], fov: f32, depth_inverted: bool) -> bool {
+    View::of_parts(camera, planes, fov, depth_inverted).is_some()
+}
+
 /// The title's camera as DLSS Ray Reconstruction takes it (`crate::dlss`):
 /// world-to-view and view-to-clip (unjittered), row-major, row vectors.
 pub(crate) fn camera_matrices(planes: [f32; 2], fov: f32, depth_inverted: bool) -> Option<[[[f32; 4]; 4]; 2]> {
@@ -1704,8 +1710,222 @@ struct Presenting {
     mid: Midframe,
 }
 
-static MIDFRAME_LISTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static MIDFRAME_TARGET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Packed manual 2x midframe tracking state: `(epoch: 32b, state: 16b, lists: 16b)`
+/// (`02-larpcity 9d7774d36`, `#256`, `ExzoTikStyle` / `vanya890`, GPL-3.0-or-later).
+/// Sharing one `AtomicU64` skips `fetch_add` completely while manual 2x splitting is
+/// disabled and binds every submission's state snapshot and list-count increment to
+/// the same frame generation.
+static MIDFRAME: AtomicU64 = AtomicU64::new(0);
+
+const MIDFRAME_COUNT_BITS: u32 = 16;
+const MIDFRAME_COUNT_MASK: u64 = (1u64 << MIDFRAME_COUNT_BITS) - 1;
+const MIDFRAME_MAX_COUNT: u32 = MIDFRAME_COUNT_MASK as u32;
+const MIDFRAME_STATE_SHIFT: u32 = MIDFRAME_COUNT_BITS;
+const MIDFRAME_GEN_SHIFT: u32 = MIDFRAME_COUNT_BITS * 2;
+const MIDFRAME_GEN_MASK: u32 = u32::MAX;
+
+/// Encoded state sentinel when manual 2x midframe tracking is disabled
+/// (FG off, Streamline FG, FSR proxy, 3x/4x FG, stepped-aside frames, resize).
+const MIDFRAME_DISABLED: u32 = 0;
+
+/// Encoded state sentinel when manual 2x FG is active and counting command
+/// lists, while midframe injection is disarmed for the current frame.
+const MIDFRAME_COUNTING: u32 = MIDFRAME_MAX_COUNT;
+
+const fn next_midframe_gen(epoch: u32) -> u32 {
+    epoch.wrapping_add(1) & MIDFRAME_GEN_MASK
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MidframeState {
+    Disabled,
+    Counting,
+    Armed(u32),
+}
+
+impl MidframeState {
+    const fn decode_raw(raw: u32) -> Self {
+        let masked = raw & MIDFRAME_MAX_COUNT;
+        match masked {
+            MIDFRAME_DISABLED => Self::Disabled,
+            MIDFRAME_COUNTING => Self::Counting,
+            target => Self::Armed(target),
+        }
+    }
+
+    const fn encode_raw(self) -> u32 {
+        match self {
+            Self::Disabled => MIDFRAME_DISABLED,
+            Self::Counting => MIDFRAME_COUNTING,
+            Self::Armed(target) => {
+                if target == MIDFRAME_DISABLED {
+                    1
+                } else if target >= MIDFRAME_COUNTING {
+                    MIDFRAME_COUNTING - 1
+                } else {
+                    target
+                }
+            }
+        }
+    }
+
+    const fn for_present(target: usize) -> Self {
+        if target == 0 {
+            Self::Counting
+        } else if target >= MIDFRAME_COUNTING as usize {
+            Self::Armed(MIDFRAME_COUNTING - 1)
+        } else {
+            Self::Armed(target as u32)
+        }
+    }
+
+    const fn is_armed(self) -> bool {
+        matches!(self, Self::Armed(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MidframePacked {
+    epoch: u32,
+    state: MidframeState,
+    lists: u32,
+}
+
+impl MidframePacked {
+    const fn new(epoch: u32, state: MidframeState, lists: u32) -> Self {
+        Self {
+            epoch: epoch & MIDFRAME_GEN_MASK,
+            state,
+            lists: if lists > MIDFRAME_MAX_COUNT { MIDFRAME_MAX_COUNT } else { lists },
+        }
+    }
+
+    const fn decode(raw: u64) -> Self {
+        Self {
+            epoch: ((raw >> MIDFRAME_GEN_SHIFT) as u32) & MIDFRAME_GEN_MASK,
+            state: MidframeState::decode_raw(((raw >> MIDFRAME_STATE_SHIFT) & MIDFRAME_COUNT_MASK) as u32),
+            lists: (raw & MIDFRAME_COUNT_MASK) as u32,
+        }
+    }
+
+    const fn encode(self) -> u64 {
+        ((self.epoch & MIDFRAME_GEN_MASK) as u64) << MIDFRAME_GEN_SHIFT
+            | (self.state.encode_raw() as u64) << MIDFRAME_STATE_SHIFT
+            | (if self.lists > MIDFRAME_MAX_COUNT { MIDFRAME_MAX_COUNT } else { self.lists }) as u64
+    }
+}
+
+fn midframe_packed() -> MidframePacked {
+    MidframePacked::decode(MIDFRAME.load(Acquire))
+}
+
+fn midframe_state() -> MidframeState {
+    midframe_packed().state
+}
+
+fn disable_midframe_word(word: &AtomicU64) {
+    let _ = word.fetch_update(AcqRel, Acquire, |raw| {
+        let cur = MidframePacked::decode(raw);
+        Some(MidframePacked::new(next_midframe_gen(cur.epoch), MidframeState::Disabled, 0).encode())
+    });
+}
+
+fn disable_midframe() {
+    disable_midframe_word(&MIDFRAME);
+}
+
+fn disarm_midframe_injection_word(word: &AtomicU64, expected_epoch: Option<u32>) -> bool {
+    word.fetch_update(AcqRel, Acquire, |raw| {
+        let cur = MidframePacked::decode(raw);
+        if expected_epoch.is_some_and(|e| cur.epoch != (e & MIDFRAME_GEN_MASK)) {
+            return None;
+        }
+        match cur.state {
+            MidframeState::Armed(_) => {
+                Some(MidframePacked::new(cur.epoch, MidframeState::Counting, cur.lists).encode())
+            }
+            MidframeState::Disabled | MidframeState::Counting => None,
+        }
+    })
+    .is_ok()
+}
+
+fn disarm_midframe_injection() {
+    let _ = disarm_midframe_injection_word(&MIDFRAME, None);
+}
+
+fn midframe_record_lists_after_load(
+    word: &AtomicU64,
+    initial: MidframePacked,
+    n_lists: usize,
+) -> Option<(usize, u32)> {
+    if n_lists == 0 || initial.state == MidframeState::Disabled {
+        return None;
+    }
+    let add = u32::try_from(n_lists).unwrap_or(MIDFRAME_MAX_COUNT);
+    let prev_raw = word
+        .fetch_update(AcqRel, Acquire, |raw| {
+            let cur = MidframePacked::decode(raw);
+            if cur.epoch != initial.epoch || cur.state == MidframeState::Disabled {
+                return None;
+            }
+            Some(MidframePacked::new(cur.epoch, cur.state, cur.lists.saturating_add(add)).encode())
+        })
+        .ok()?;
+    let prev = MidframePacked::decode(prev_raw);
+    let total = prev.lists.saturating_add(add).min(MIDFRAME_MAX_COUNT);
+    match prev.state {
+        MidframeState::Armed(target) if total >= target => Some((total as usize, prev.epoch)),
+        MidframeState::Disabled | MidframeState::Counting | MidframeState::Armed(_) => None,
+    }
+}
+
+fn midframe_record_lists(word: &AtomicU64, n_lists: usize) -> Option<(usize, u32)> {
+    if n_lists == 0 {
+        return None;
+    }
+    // Single Acquire load skips atomic RMW (`fetch_add`/`fetch_update`) completely
+    // whenever manual 2x splitting is disabled.
+    let initial = MidframePacked::decode(word.load(Acquire));
+    midframe_record_lists_after_load(word, initial, n_lists)
+}
+
+fn midframe_finish_frame(
+    word: &AtomicU64,
+    mid: &mut Midframe,
+    each: u32,
+    arm: bool,
+) -> MidframeState {
+    let prev_raw = word
+        .fetch_update(AcqRel, Acquire, |raw| {
+            let cur = MidframePacked::decode(raw);
+            Some(MidframePacked::new(next_midframe_gen(cur.epoch), MidframeState::Disabled, 0).encode())
+        })
+        .expect("unconditional harvest update cannot return None");
+    let prev_word = MidframePacked::decode(prev_raw);
+    let closed_word = MidframePacked::new(next_midframe_gen(prev_word.epoch), MidframeState::Disabled, 0);
+    let prev = if prev_word.state == MidframeState::Disabled { 0 } else { prev_word.lists as usize };
+    let target = mid.arm_for_next_frame(prev, each);
+    let next = if each != 1 {
+        MidframeState::Disabled
+    } else if arm {
+        MidframeState::for_present(mid.target_for_present(target))
+    } else {
+        MidframeState::Counting
+    };
+    if next == MidframeState::Disabled {
+        return MidframeState::Disabled;
+    }
+    let published = MidframePacked::new(next_midframe_gen(closed_word.epoch), next, 0);
+    if word
+        .compare_exchange(closed_word.encode(), published.encode(), AcqRel, Acquire)
+        .is_ok()
+    {
+        next
+    } else {
+        MidframeState::Disabled
+    }
+}
 
 /// Whether single-queue GPU-work-midpoint pacing is enabled for 2x FG
 /// (`LARP_FG_MIDFRAME`: `1` enables anywhere, `0` disables anywhere;
@@ -1886,7 +2106,7 @@ fn crossing(judged: Option<(bool, Duration)>, step: Duration) -> Crossing {
 
 impl Drop for Presenting {
     fn drop(&mut self) {
-        MIDFRAME_TARGET.store(0, Release);
+        disable_midframe();
     }
 }
 
@@ -1894,18 +2114,22 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
     if !midframe_on() || n_lists == 0 {
         return;
     }
-    let total = MIDFRAME_LISTS.fetch_add(n_lists, Relaxed) + n_lists;
-    let target = MIDFRAME_TARGET.load(Acquire);
-    if target == 0 || total < target {
-        return;
-    }
-    let mut presenting = held(&PRESENTING);
-    let Some(p) = presenting.as_mut() else {
-        MIDFRAME_TARGET.store(0, Release);
+    let Some((total, trigger_gen)) = midframe_record_lists(&MIDFRAME, n_lists) else {
         return;
     };
-    let target = MIDFRAME_TARGET.load(Acquire);
-    if target == 0 || total < target {
+    let mut presenting = held(&PRESENTING);
+    let Some(p) = presenting.as_mut() else {
+        disable_midframe();
+        return;
+    };
+    let packed = midframe_packed();
+    if packed.epoch != trigger_gen {
+        return;
+    }
+    let MidframeState::Armed(target) = packed.state else {
+        return;
+    };
+    if total < target as usize {
         return;
     }
     let judged = p.anchor.map(|anchor| {
@@ -1918,7 +2142,7 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
     match crossing(judged, step) {
         Crossing::Inject => {}
         Crossing::Shallow => {
-            MIDFRAME_TARGET.store(0, Release);
+            let _ = disarm_midframe_injection_word(&MIDFRAME, Some(trigger_gen));
             if let Some((_, took)) = judged {
                 p.mid.note_queue_depth(took, step);
             }
@@ -1928,7 +2152,7 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
         }
         Crossing::Wait => return,
     }
-    MIDFRAME_TARGET.store(0, Release);
+    let _ = disarm_midframe_injection_word(&MIDFRAME, Some(trigger_gen));
     if let Some((_, shown)) = p.waiting.pop_front() {
         p.anchor = None;
         let before = p.sent;
@@ -2418,6 +2642,7 @@ impl Presenting {
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) -> bool {
+        disarm_midframe_injection();
         let mut showed_late = false;
         self.anchor = None;
         let vblank = std::mem::take(&mut self.vblank_waiting);
@@ -2851,6 +3076,9 @@ fn switch(
 ) -> Option<MutexGuard<'static, Option<Presenting>>> {
     let current = generated_each();
     if wanted == 0 || current == 0 {
+        if current != 0 {
+            disable_midframe();
+        }
         let drained = take_drained(&PRESENTING, |p| {
             if current != 0 {
                 p.catch_up(host);
@@ -2859,7 +3087,7 @@ fn switch(
         });
         if current != 0 {
             forget_inputs();
-            MIDFRAME_TARGET.store(0, Release);
+            disable_midframe();
             GENERATED_EACH.store(0, Relaxed);
             RUNNING.store(0, Relaxed);
             tracing::info!("frame generation: off; the title's frames are presented as they are");
@@ -2885,12 +3113,13 @@ fn switch(
             p.earlier = None;
             p.earlier_gen = None;
             p.failures = 0;
-            MIDFRAME_TARGET.store(0, Release);
+            disable_midframe();
             p.mid.reset_for_mode_switch();
         }
         None => {
             // Of frames before it was on, and maybe of one long before.
             forget_inputs();
+            disable_midframe();
             let Some(made) = Presenting::new(host, swap_chain, window) else {
                 give_up(generator, format_args!("no fence"));
                 return None;
@@ -2961,7 +3190,10 @@ pub(crate) fn present_with_descs(
         return false;
     };
     let (generator, each) = target;
-    let Some(p) = presenting.as_mut() else { return false };
+    let Some(p) = presenting.as_mut() else {
+        disable_midframe();
+        return false;
+    };
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
         p.blank = blank_of(swap_chain);
@@ -2978,6 +3210,7 @@ pub(crate) fn present_with_descs(
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
+        disable_midframe();
         counter.fetch_add(1, Relaxed);
         p.anew = true;
         p.earlier = None;
@@ -3535,7 +3768,7 @@ pub(crate) fn present_with_descs(
         let parts = vblank_steps(p.interval, p.blank);
         vblank_said(parts, p.interval, p.blank);
         if parts.0 > 0 {
-            MIDFRAME_TARGET.store(0, Release);
+            disable_midframe();
             p.anchor = None;
             p.vblank_waiting.push_back((Shown::Generated(0), parts.0));
             p.vblank_waiting.push_back((Shown::Kept, parts.1));
@@ -3552,14 +3785,11 @@ pub(crate) fn present_with_descs(
     }
     let sent = Instant::now();
     if midframe_on() {
-        let prev = MIDFRAME_LISTS.swap(0, Relaxed);
-        let target = p.mid.arm_for_next_frame(prev, each);
-        if !late && p.sent > before && each == 1 {
+        let arm = !late && p.sent > before && each == 1;
+        if arm {
             p.mid.push_observe(p.sent, sent, true, false);
-            MIDFRAME_TARGET.store(p.mid.target_for_present(target), Release);
-        } else {
-            MIDFRAME_TARGET.store(0, Release);
         }
+        midframe_finish_frame(&MIDFRAME, &mut p.mid, each, arm);
     }
     p.anchor = (pace_from_made() && (late || p.sent > before)).then_some(Anchor {
         value: p.sent,
@@ -3849,7 +4079,7 @@ impl StreamlineRecovery {
 }
 
 fn take_for_resize() -> Result<Option<Presenting>, ()> {
-    MIDFRAME_TARGET.store(0, Release);
+    disable_midframe();
     crate::xefg::before_resize();
     crate::skodar::resizing();
     match take_drained(&SKODAR_SIDE, Presenting::wait) {
@@ -4147,7 +4377,7 @@ fn pacer() {
             let each = (p.waiting.len() as u32).max(generated_each()).max(1);
             let last = p.waiting.back().map_or(p.interval, |(at, _)| at.saturating_duration_since(since));
             let most = anchor_wait_cap(p.interval, last);
-            let mid_armed = midframe_on() && MIDFRAME_TARGET.load(Acquire) != 0;
+            let mid_armed = midframe_on() && midframe_state().is_armed();
             let wait_limit = anchor_wait_limit(p.interval, most, mid_armed);
             if made || took >= wait_limit {
                 p.anchor = None;
@@ -4164,7 +4394,7 @@ fn pacer() {
                         );
                     }
                     if armed_deadlines(&mut p.waiting, since, took, queued, step) {
-                        MIDFRAME_TARGET.store(0, Release);
+                        disarm_midframe_injection();
                     }
                 } else {
                     anchor_deadlines(&mut p.waiting, since, took.min(most));
@@ -4203,7 +4433,7 @@ fn pacer() {
                         let before = p.sent;
                         p.show(host, shown, None);
                         if midframe_on() {
-                            MIDFRAME_TARGET.store(0, Release);
+                            disarm_midframe_injection();
                             if p.sent > before && generated_each() == 1 && matches!(shown, Shown::Kept) {
                                 p.mid.push_observe(p.sent, Instant::now(), false, false);
                             }
@@ -5188,5 +5418,47 @@ mod fg_mv_and_generation_tests {
         let blank_120 = Duration::from_secs(1) / 120;
         assert_eq!(vblank_steps(Duration::from_millis(33), blank_120), (2, 1));
         assert_eq!(vblank_steps(Duration::from_millis(12), blank_120), (0, 0));
+    }
+
+    #[test]
+    fn midframe_packed_skips_disabled_and_isolates_epochs() {
+        use super::{
+            Acquire, AtomicU64, Midframe, MidframePacked, MidframeState, disable_midframe_word,
+            disarm_midframe_injection_word, midframe_finish_frame, midframe_record_lists,
+            midframe_record_lists_after_load,
+        };
+
+        let word = AtomicU64::new(0);
+        assert_eq!(MidframePacked::decode(word.load(Acquire)).state, MidframeState::Disabled);
+        // While disabled, recording lists does nothing and leaves list count at 0.
+        assert_eq!(midframe_record_lists(&word, 25), None);
+        assert_eq!(MidframePacked::decode(word.load(Acquire)).lists, 0);
+
+        // Seed 200 lists in EMA, arm next frame -> Armed(100), lists reset to 0.
+        let mut mid = Midframe::new();
+        assert_eq!(mid.arm_for_next_frame(200, 1), 100);
+        let state = midframe_finish_frame(&word, &mut mid, 1, true);
+        assert_eq!(state, MidframeState::Armed(100));
+        let initial = MidframePacked::decode(word.load(Acquire));
+        assert_eq!(initial.lists, 0);
+
+        // Accumulate below threshold, then cross threshold -> returns (total, epoch).
+        assert_eq!(midframe_record_lists(&word, 60), None);
+        let hit = midframe_record_lists(&word, 45).expect("crossed target 100");
+        assert_eq!(hit, (105, initial.epoch));
+
+        // Disarming same epoch transitions Armed -> Counting while keeping list count.
+        assert!(disarm_midframe_injection_word(&word, Some(initial.epoch)));
+        let disarmed = MidframePacked::decode(word.load(Acquire));
+        assert_eq!(disarmed.state, MidframeState::Counting);
+        assert_eq!(disarmed.lists, 105);
+        assert!(!disarm_midframe_injection_word(&word, Some(initial.epoch)));
+
+        // Paused submitter with stale epoch snapshot cannot contaminate after disable + rollover.
+        disable_midframe_word(&word);
+        let next_state = midframe_finish_frame(&word, &mut mid, 1, false);
+        assert_eq!(next_state, MidframeState::Counting);
+        assert_eq!(midframe_record_lists_after_load(&word, initial, 50), None);
+        assert_eq!(MidframePacked::decode(word.load(Acquire)).lists, 0);
     }
 }
