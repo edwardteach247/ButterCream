@@ -429,7 +429,24 @@ pub fn run(
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
-    crate::tintfix::install(&hash, image.base());
+    // `view_guard` (`LARP_VIEW_PROBE_BOUND=1`, default ON) patches the full SwissTable
+    // probe loop at `+0x50EB7FB..+0x50EB9D8` (bounding even full-tombstone/zero-group tables),
+    // which overlaps `tintfix`'s 7-byte jump at `+0x50EB9D1`. Only install `tintfix` when
+    // `LARP_VIEW_PROBE_BOUND` is explicitly disabled (`0`/`off`/`false`/`no`).
+    let view_probe_bound_on = !matches!(
+        std::env::var("LARP_VIEW_PROBE_BOUND")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("0" | "off" | "false" | "no")
+    );
+    if !view_probe_bound_on {
+        crate::tintfix::install(&hash, image.base());
+    } else {
+        tracing::info!(
+            "hook: LARP_TINT_FIX deferred to LARP_VIEW_PROBE_BOUND=1 (bounded SwissTable probe at title+0x50eb7fb)"
+        );
+    }
     crate::effects::install(image.base(), image.info().size_of_image as usize);
     // Zero-shader-recompile runtime toggles for vignette/film grain/lens flares (defaults ON).
     // SAFETY: mapped title image; no title thread runs yet.
@@ -488,6 +505,12 @@ pub fn run(
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
+    // Opt-in `W11C-10c` live Heap 0/2 alloc/free hooks feeding `larp-gpu::host::recomp_mem`
+    // (`LARP_RECOMP_READBACK=1|2`, default OFF; verifies exact 61-byte retail 1.0.2.1 sites).
+    // SAFETY: mapped title image; single-threaded before title entry.
+    unsafe {
+        crate::ramhooks::install_recomp_mem(&hash, image.base(), image.info().size_of_image as usize);
+    }
     crate::heap_events::heap_events(&hash, image.base());
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
