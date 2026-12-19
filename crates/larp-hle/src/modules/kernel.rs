@@ -727,8 +727,18 @@ pub extern "system" fn VirtualAllocEx(
 }
 
 /// Pass-through `VirtualFree` for the memory API set, keeping `xmem`'s
-/// placeholder/private-commit bookkeeping synchronized (`#6901`).
+/// placeholder/private-commit bookkeeping synchronized (`#6901`) and refusing
+/// stale title frees that overlap non-`xmem` `mimalloc` host heap pages (`W12A-7`).
 pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, kind: u32) -> i32 {
+    const ERROR_INVALID_ADDRESS: u32 = 487;
+    if !address.is_null()
+        && !super::xmem::owns_address(address as usize)
+        && crate::hostheap::touches(address as usize, size, kind)
+    {
+        crate::hostheap::refused(address as usize, size, kind, &host::callers());
+        host::set_last_error(ERROR_INVALID_ADDRESS);
+        return 0;
+    }
     super::xmem::on_title_virtual_free(address, size, kind, || {
         // SAFETY: host export forwarded with identical arguments.
         unsafe { windows_sys::Win32::System::Memory::VirtualFree(address, size, kind) }

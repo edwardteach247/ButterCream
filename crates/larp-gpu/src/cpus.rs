@@ -15,6 +15,22 @@ use std::sync::OnceLock;
 /// so `10` recording workers + `1` render thread = `11 <= 12` (1 spare slot).
 pub const MAX_RECORDING_THREADS: usize = 10;
 
+/// Queries mimalloc's lock-free segment map (`mi_is_in_heap_region`) when the
+/// `mimalloc` feature is enabled (`W12A-7`), keeping `libmimalloc-sys` anchored
+/// in the link graph even when tests do not install `MiMalloc` as `#[global_allocator]`.
+#[cfg(feature = "mimalloc")]
+pub fn mimalloc_in_heap(p: *const std::ffi::c_void) -> bool {
+    let _anchor: unsafe fn(&mimalloc::MiMalloc, *mut u8, std::alloc::Layout) =
+        <mimalloc::MiMalloc as std::alloc::GlobalAlloc>::dealloc;
+    std::hint::black_box(_anchor);
+    unsafe extern "C" {
+        fn mi_is_in_heap_region(p: *const std::ffi::c_void) -> bool;
+    }
+    // SAFETY: `mi_is_in_heap_region` inspects mimalloc's lock-free segment map
+    // without dereferencing `p`.
+    unsafe { mi_is_in_heap_region(p) }
+}
+
 /// Minimum logical P-core threads in a single LLC/CCD before preferring that
 /// single domain (or restricting a hybrid thread's selected CPU sets to P-cores).
 const MIN_PRIMARY_CCD_THREADS: u32 = 8;
@@ -505,11 +521,34 @@ impl Budget {
 
     pub fn threads(&self, pool: Pool) -> usize {
         let logical = self.pc.logical.max(1);
+        // V5-D5: On homogeneous <=16T CPUs (e.g. 8C/16T single-CCD), trim
+        // redundant background pool oversubscription so the 8 recording + title
+        // + submit threads suffer less context-switch contention, while hybrid
+        // P+E and >16T (12C/16C) topologies keep full capacity.
+        let compact_homogeneous = self.pc.slow_cores == 0 && logical <= 16;
         match pool {
             // Compile and DirectStorage pools can safely spill onto E-cores.
-            Pool::Pipelines => (logical * 3 / 4).clamp(2, 24),
-            Pool::Wide => (self.spare + 1).clamp(2, 6),
-            Pool::Storage => (logical / 2).clamp(2, 8),
+            Pool::Pipelines => {
+                if compact_homogeneous {
+                    (logical / 2).clamp(2, 8)
+                } else {
+                    (logical * 3 / 4).clamp(2, 24)
+                }
+            }
+            Pool::Wide => {
+                if compact_homogeneous {
+                    self.spare.clamp(2, 6)
+                } else {
+                    (self.spare + 1).clamp(2, 6)
+                }
+            }
+            Pool::Storage => {
+                if compact_homogeneous {
+                    (logical / 2).clamp(2, 6)
+                } else {
+                    (logical / 2).clamp(2, 8)
+                }
+            }
             Pool::Recording => recording_threads_for(self.pc.fast_logical()),
         }
     }
@@ -766,14 +805,14 @@ mod tests {
     #[test]
     fn the_rule_on_testers_pcs() {
         let cases = [
-            (Topology::of(4, 0, true), [6, 2, 4, 5]),
-            (Topology::of(6, 0, false), [4, 3, 3, 5]),
-            (Topology::of(6, 0, true), [9, 3, 6, 6]),
-            (Topology::of(8, 0, true), [12, 4, 8, 8]),
+            (Topology::of(4, 0, true), [4, 2, 4, 5]),
+            (Topology::of(6, 0, false), [3, 2, 3, 5]),
+            (Topology::of(6, 0, true), [6, 2, 6, 6]),
+            (Topology::of(8, 0, true), [8, 3, 6, 8]),
             (Topology::of(12, 0, true), [18, 6, 8, 10]),
             (Topology::of(16, 0, true), [24, 6, 8, 10]),
             (Topology::of(6, 8, true), [15, 3, 8, 6]),
-            (Topology::of(3, 0, true), [4, 2, 3, 5]),
+            (Topology::of(3, 0, true), [3, 2, 3, 5]),
         ];
         for (pc, want) in cases {
             assert_eq!(sizes(pc), want, "{}", pc.describe());
@@ -868,7 +907,7 @@ mod tests {
         assert_eq!(topo.e_core_mask, 0);
         assert_eq!(topo.primary_ccd_mask, 0xFFFF);
         assert_eq!(topo.fast_logical, 16);
-        assert_eq!(Pool::ALL.map(|p| topo.threads(p)), [12, 4, 8, 8]);
+        assert_eq!(Pool::ALL.map(|p| topo.threads(p)), [8, 3, 6, 8]);
     }
 
     #[test]
@@ -962,7 +1001,7 @@ mod tests {
         assert_eq!(topo.e_core_mask, 0);
         assert_eq!(topo.primary_ccd_mask, 0x0FFF);
         assert_eq!(topo.fast_logical, 12);
-        assert_eq!(Pool::ALL.map(|p| topo.threads(p)), [9, 3, 6, 6]);
+        assert_eq!(Pool::ALL.map(|p| topo.threads(p)), [6, 2, 6, 6]);
 
         // Empty intersection or non-group-0-only fails closed to `None`.
         let g1 = [CpuSet { id: 1, group: 1, logical_index: 0, core_index: 0, llc_index: 0, efficiency_class: 0 }];
