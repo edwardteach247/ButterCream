@@ -675,8 +675,10 @@ fn refresh_look_locked(l: &mut Look) -> Option<LookRefresh> {
 const EMPTY_BLOCK_MOST: u64 = 1 << 30;
 
 /// Ceiling in bytes for retained empty D3D12MA placed-texture blocks:
-/// `min(room / 2, 1 GiB)` with a floor of `2 * block` (`47-clancy-larp c3da859`),
-/// trimmed to `0` under Windows `CommitPressure::Tight | Critical`.
+/// `min(room / 2, cap)` with a floor of `2 * block` while comfortably below
+/// `target()` (`47-clancy-larp c3da859`), dropping immediately to `0` once
+/// VRAM reaches `target()` / `over_budget()` or OS `CommitPressure::Tight | Critical`
+/// so 8–12 GB GPUs never hold empty heaps into a WDDM eviction storm.
 fn empty_block_ceiling(
     figures: Option<Figures>,
     kept_empty: u64,
@@ -686,9 +688,20 @@ fn empty_block_ceiling(
     if commit >= crate::commit_pressure::CommitPressure::Tight {
         return 0;
     }
+    let Some(f) = figures else {
+        return block.saturating_mul(2);
+    };
+    if f.budget != 0 && f.used > f.target() {
+        return 0;
+    }
     let least = block.saturating_mul(2);
-    let room = figures.map_or(0, |f| f.target().saturating_sub(f.used.saturating_sub(kept_empty)));
-    (room / 2).clamp(least, EMPTY_BLOCK_MOST.max(least))
+    let cap = if f.budget != 0 && f.budget <= (12u64 << 30) {
+        (256u64 << 20).max(least)
+    } else {
+        EMPTY_BLOCK_MOST.max(least)
+    };
+    let room = f.target().saturating_sub(f.used.saturating_sub(kept_empty));
+    (room / 2).clamp(least, cap)
 }
 
 fn finish_look_refresh(refresh: LookRefresh) {
@@ -2420,17 +2433,19 @@ mod tests {
         const BLK: u64 = 32 * MB;
 
         let f8 = Figures { budget: 8 * GB, system: 8 * GB, used: 6 * GB };
-        let expected = (f8.target() - 6 * GB) / 2;
+        let expected = ((f8.target() - 6 * GB) / 2).min(256 * MB);
         assert_eq!(empty_block_ceiling(Some(f8), 0, BLK, CommitPressure::Normal), expected);
-        // Kept empty blocks do not shrink their own ceiling.
+        // Kept empty blocks do not shrink their own ceiling while under target.
         let f8_with = Figures { budget: 8 * GB, system: 8 * GB, used: 6 * GB + expected };
         assert_eq!(empty_block_ceiling(Some(f8_with), expected, BLK, CommitPressure::Normal), expected);
-        // High headroom caps at 1 GiB.
+        // <= 12 GiB cards cap retained empty heaps at 256 MiB; >= 16 GiB caps at 1 GiB.
+        let f12 = Figures { budget: 12 * GB, system: 12 * GB, used: 4 * GB };
+        assert_eq!(empty_block_ceiling(Some(f12), 0, BLK, CommitPressure::Normal), 256 * MB);
         let f16 = Figures { budget: 16 * GB, system: 16 * GB, used: 4 * GB };
         assert_eq!(empty_block_ceiling(Some(f16), 0, BLK, CommitPressure::Normal), EMPTY_BLOCK_MOST);
-        // Over target falls to 2-block floor when commit is Normal.
+        // Reaching or exceeding VRAM target drops empty-block retention to 0 immediately.
         let f8_over = Figures { budget: 8 * GB, system: 8 * GB, used: 8 * GB };
-        assert_eq!(empty_block_ceiling(Some(f8_over), 0, BLK, CommitPressure::Normal), 2 * BLK);
+        assert_eq!(empty_block_ceiling(Some(f8_over), 0, BLK, CommitPressure::Normal), 0);
         // Tight or Critical OS commit trims ceiling to 0 immediately.
         assert_eq!(empty_block_ceiling(Some(f16), 0, BLK, CommitPressure::Tight), 0);
         assert_eq!(empty_block_ceiling(Some(f16), 0, BLK, CommitPressure::Critical), 0);
