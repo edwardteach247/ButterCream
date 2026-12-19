@@ -1570,7 +1570,7 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     admitted
 }
 
-/// Alias-pool sharing mode (`LARP_ALIAS_SHARE=0|1|textures|buffers`, or auto below [`SHARE_UNDER`]).
+/// Alias-pool sharing mode (`LARP_ALIAS_SHARE=0|1|textures|buffers|uav`, or auto below [`SHARE_UNDER`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum AliasMode {
     Off,
@@ -1578,34 +1578,115 @@ pub(crate) enum AliasMode {
     Textures,
     /// Shares only buffers while keeping all textures private (`03-gimzzy f1a69e6`).
     Buffers,
+    /// Shares buffers and non-RT/DS UAV textures (excluding `TEXTURE3D` on Intel,
+    /// `52-larp-on-arc 1e2b0ed7` + `bcb59421`).
+    Uav,
+}
+
+fn parse_alias_mode(value: Option<&str>) -> Option<AliasMode> {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "all" | "true" | "yes") => Some(AliasMode::All),
+        Some("textures") => Some(AliasMode::Textures),
+        Some("buffers") => Some(AliasMode::Buffers),
+        Some("uav") => Some(AliasMode::Uav),
+        Some("0" | "off" | "false" | "no" | "none") => Some(AliasMode::Off),
+        _ => None,
+    }
 }
 
 fn alias_mode_asked() -> Option<AliasMode> {
     static ASKED: std::sync::LazyLock<Option<AliasMode>> = std::sync::LazyLock::new(|| {
-        match std::env::var("LARP_ALIAS_SHARE").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-            Ok("1" | "on" | "all") => Some(AliasMode::All),
-            Ok("textures") => Some(AliasMode::Textures),
-            Ok("buffers") => Some(AliasMode::Buffers),
-            Ok("0" | "off") => Some(AliasMode::Off),
-            _ => None,
-        }
+        parse_alias_mode(std::env::var("LARP_ALIAS_SHARE").ok().as_deref())
     });
     *ASKED
 }
 
+/// Live Windows commit headroom threshold below which alias-pool sharing
+/// activates automatically even on roomy VRAM GPUs (`02-larpcity 278237d48`).
+const SHARE_COMMIT_UNDER: u64 = 3 << 30;
+/// Percentage of live commit headroom past which an alias pool's separate
+/// allocations trigger commit-pressure sharing (`> 50%`, `02-larpcity 278237d48`).
+const SHARE_COMMIT_OVER: u64 = 50;
+
+#[cfg(test)]
+static TEST_COMMIT_HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Scoped live-commit headroom override for isolated unit tests.
+#[cfg(test)]
+#[must_use = "the override stays active only while the guard is held"]
+pub(crate) struct TestCommitHeadroom(u64);
+
+#[cfg(test)]
+pub(crate) fn test_commit_headroom(headroom: u64) -> TestCommitHeadroom {
+    debug_assert_ne!(headroom, u64::MAX, "u64::MAX is reserved as the unset sentinel");
+    TestCommitHeadroom(TEST_COMMIT_HEADROOM.swap(headroom, Relaxed))
+}
+
+#[cfg(test)]
+impl Drop for TestCommitHeadroom {
+    fn drop(&mut self) {
+        TEST_COMMIT_HEADROOM.store(self.0, Relaxed);
+    }
+}
+
+fn live_commit_headroom() -> Option<u64> {
+    #[cfg(test)]
+    {
+        let sample = TEST_COMMIT_HEADROOM.load(Relaxed);
+        if sample != u64::MAX {
+            return Some(sample);
+        }
+    }
+    crate::host::system_commit().map(|(used, limit)| limit.saturating_sub(used))
+}
+
+#[inline]
+fn over_share_pct(bytes: u64, of: u64, pct: u64) -> bool {
+    u128::from(bytes) * 100 > u128::from(of) * u128::from(pct)
+}
+
+#[inline]
+fn commit_triggers_share(asked: Option<AliasMode>, on_wine: bool, headroom: Option<u64>) -> bool {
+    asked.is_none() && !on_wine && headroom.is_some_and(|h| h < SHARE_COMMIT_UNDER)
+}
+
+#[inline]
+fn commit_needs_share_for(asked: Option<AliasMode>, on_wine: bool, own: u64, headroom: Option<u64>) -> bool {
+    asked.is_none()
+        && !on_wine
+        && headroom.is_some_and(|h| h < SHARE_COMMIT_UNDER || over_share_pct(own, h, SHARE_COMMIT_OVER))
+}
+
 pub(crate) fn alias_mode() -> AliasMode {
     static BY_BUDGET: std::sync::OnceLock<AliasMode> = std::sync::OnceLock::new();
-    alias_mode_asked().unwrap_or_else(|| match BY_BUDGET.get() {
+    if let Some(asked) = alias_mode_asked() {
+        return asked;
+    }
+    let by_budget = match BY_BUDGET.get() {
         Some(&m) => m,
         None => figures().map_or(AliasMode::Off, |f| {
             *BY_BUDGET.get_or_init(|| if budget_triggers_share(f.budget) { AliasMode::All } else { AliasMode::Off })
         }),
-    })
+    };
+    if by_budget != AliasMode::Off {
+        return by_budget;
+    }
+    if commit_triggers_share(None, crate::host::on_wine(), live_commit_headroom()) {
+        return AliasMode::All;
+    }
+    AliasMode::Off
 }
 
-/// Whether the host copies of the title's alias pool share memory (textures, buffers, or all).
+/// Whether the host copies of the title's alias pool share memory (textures, buffers, UAV, or all).
 pub(crate) fn share_pool() -> bool {
     alias_mode() != AliasMode::Off
+}
+
+/// Whether live native Windows commit headroom may trigger alias-pool sharing
+/// on a placement (`< 3 GiB` or separate allocations `> 50%` of headroom,
+/// `02-larpcity 278237d48`).
+pub(crate) fn may_share_by_commit() -> bool {
+    alias_mode_asked().is_none() && !crate::host::on_wine() && !share_pool() && live_commit_headroom().is_some()
 }
 
 /// Whether the alias pool may share by need (`02-larpcity #6272`/`#6148`): on native
@@ -1620,30 +1701,43 @@ pub(crate) fn may_share_by_need() -> bool {
 
 #[inline]
 fn share_by_need_for(own: u64, budget: Option<u64>) -> bool {
-    budget.is_some_and(|b| b > 0 && b < SHARE_NEED_UNDER && u128::from(own) * 100 > u128::from(b) * u128::from(SHARE_OVER))
+    budget.is_some_and(|b| b > 0 && b < SHARE_NEED_UNDER && over_share_pct(own, b, SHARE_OVER))
 }
 
 /// Decides whether an alias pool whose own-memory sum is `own` bytes should share on
-/// a card with DXGI `budget` (`02-larpcity #6272`): true when unconditional sharing is on,
-/// or when `may_share_by_need()` and `own > budget * SHARE_OVER / 100`.
+/// a card with DXGI `budget` (`02-larpcity #6272` + `278237d48`): true when unconditional
+/// sharing is on, when `may_share_by_need()` and `own > budget * SHARE_OVER / 100`, or on
+/// native Windows when live commit headroom is `< 3 GiB` or `own > 50%` of headroom.
 pub(crate) fn share_pool_of(own: u64, budget: Option<u64>) -> bool {
     if share_pool() {
         return true;
     }
-    if !may_share_by_need() {
-        return false;
+    if may_share_by_need() && share_by_need_for(own, budget) {
+        return true;
     }
-    share_by_need_for(own, budget)
+    commit_needs_share_for(alias_mode_asked(), crate::host::on_wine(), own, live_commit_headroom())
 }
 
 /// Whether alias-pool buffers share memory (false under `LARP_ALIAS_SHARE=textures` or `0`).
 pub(crate) fn share_buffers() -> bool {
-    matches!(alias_mode(), AliasMode::All | AliasMode::Buffers) || may_share_by_need()
+    matches!(alias_mode(), AliasMode::All | AliasMode::Buffers | AliasMode::Uav)
+        || may_share_by_need()
+        || may_share_by_commit()
 }
 
-/// Whether alias-pool textures share memory (false under `LARP_ALIAS_SHARE=buffers` or `0`).
+/// Whether all alias-pool textures share memory (false under `LARP_ALIAS_SHARE=buffers`, `uav`, or `0`).
 pub(crate) fn share_textures() -> bool {
-    matches!(alias_mode(), AliasMode::All | AliasMode::Textures) || may_share_by_need()
+    matches!(alias_mode(), AliasMode::All | AliasMode::Textures)
+        || may_share_by_need()
+        || may_share_by_commit()
+}
+
+/// Whether non-RT/DS UAV alias-pool textures share memory (`LARP_ALIAS_SHARE=uav|textures|all|1`,
+/// or need/commit-triggered sharing; `52-larp-on-arc 1e2b0ed7`).
+pub(crate) fn share_uav_textures() -> bool {
+    matches!(alias_mode(), AliasMode::All | AliasMode::Textures | AliasMode::Uav)
+        || may_share_by_need()
+        || may_share_by_commit()
 }
 
 fn pack_copies_for(is_amd: bool, budget: Option<u64>, env_override: Option<&str>) -> bool {
@@ -2339,5 +2433,45 @@ mod tests {
         // Tight or Critical OS commit trims ceiling to 0 immediately.
         assert_eq!(empty_block_ceiling(Some(f16), 0, BLK, CommitPressure::Tight), 0);
         assert_eq!(empty_block_ceiling(Some(f16), 0, BLK, CommitPressure::Critical), 0);
+    }
+
+    #[test]
+    fn alias_mode_uav_and_live_commit_headroom_gate() {
+        use super::{
+            AliasMode, SHARE_COMMIT_UNDER, commit_needs_share_for, commit_triggers_share,
+            live_commit_headroom, over_share_pct, parse_alias_mode, test_commit_headroom,
+        };
+        const GB: u64 = 1 << 30;
+
+        assert_eq!(parse_alias_mode(Some("uav")), Some(AliasMode::Uav));
+        assert_eq!(parse_alias_mode(Some(" UAV ")), Some(AliasMode::Uav));
+        assert_eq!(parse_alias_mode(Some("textures")), Some(AliasMode::Textures));
+        assert_eq!(parse_alias_mode(Some("buffers")), Some(AliasMode::Buffers));
+        assert_eq!(parse_alias_mode(Some("0")), Some(AliasMode::Off));
+        assert_eq!(parse_alias_mode(Some("1")), Some(AliasMode::All));
+        assert_eq!(parse_alias_mode(Some("auto")), None);
+
+        // < 3 GiB live commit headroom triggers unconditional sharing on native Windows.
+        assert!(commit_triggers_share(None, false, Some(SHARE_COMMIT_UNDER - 1)));
+        assert!(!commit_triggers_share(None, false, Some(SHARE_COMMIT_UNDER)));
+        // Wine or explicit LARP_ALIAS_SHARE=0 never share via commit headroom.
+        assert!(!commit_triggers_share(None, true, Some(0)));
+        assert!(!commit_triggers_share(Some(AliasMode::Off), false, Some(0)));
+
+        // > 50% of live commit headroom triggers pool sharing; <= 50% does not.
+        assert!(!commit_needs_share_for(None, false, 2 * GB, Some(4 * GB)));
+        assert!(commit_needs_share_for(None, false, 2 * GB + 1, Some(4 * GB)));
+        assert!(!commit_needs_share_for(None, false, 5 * GB, Some(24 * GB)));
+        assert!(!commit_needs_share_for(None, true, 10 * GB, Some(4 * GB)));
+        assert!(!commit_needs_share_for(Some(AliasMode::Off), false, 10 * GB, Some(1 * GB)));
+
+        assert!(over_share_pct(u64::MAX, u64::MAX, 50));
+        assert!(!over_share_pct(0, 0, 50));
+
+        // Scoped test override cleanly sets and restores live_commit_headroom.
+        {
+            let _guard = test_commit_headroom(2 * GB);
+            assert_eq!(live_commit_headroom(), Some(2 * GB));
+        }
     }
 }

@@ -58,8 +58,8 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Mutex, RwLock};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -132,6 +132,25 @@ struct Place {
     desc: D3D12_RESOURCE_DESC,
 }
 
+/// Per-host-copy liveness token (`47-clancy-larp a05a56c`): held by a placed
+/// `HostTexture` AFTER its `ID3D12Resource` field so COM `Release()` runs before
+/// decrementing the layout's `live_tokens` counter. While any token is alive,
+/// replaced heaps from that layout are never `Evict()`-ed or reused as spares.
+pub(crate) struct PlacementToken(Arc<AtomicU32>);
+
+impl PlacementToken {
+    fn of(live: &Arc<AtomicU32>) -> Self {
+        live.fetch_add(1, Relaxed);
+        Self(Arc::clone(live))
+    }
+}
+
+impl Drop for PlacementToken {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// A reservation's layout.
 struct Layout {
     id: u64,
@@ -145,6 +164,8 @@ struct Layout {
     /// depth texture, only twins whose parent depth textures share physical pages).
     twin_heap: Option<ID3D12Heap>,
     twin_places: HashMap<usize, (u64, u64, D3D12_RESOURCE_DESC)>,
+    /// Live host copies holding a [`PlacementToken`] for heaps in this layout.
+    live_tokens: Arc<AtomicU32>,
 }
 
 /// A layout the title replaced: it placed the pool again, or freed the
@@ -154,6 +175,8 @@ struct Replaced {
     /// Held here so that a resource placed in one is known by it
     /// ([`heap_of`]): no other heap has its address meanwhile.
     heaps: Vec<ID3D12Heap>,
+    /// Shared per-host-copy token counter from the replaced [`Layout`].
+    live_tokens: Arc<AtomicU32>,
     /// The view slots that let go of a resource in them, the looks made
     /// for such slots, and when the next is due (`crate::host::now_ms`).
     slots: usize,
@@ -166,6 +189,8 @@ struct Ended {
     layout: Replaced,
     /// How many resources are still placed in its heaps.
     left: usize,
+    /// Live host-copy tokens still held in the layer (`0` required for safe `Evict`).
+    live_tokens: u32,
 }
 
 /// The looks made for the slots of a replaced layout, the second this long
@@ -238,7 +263,14 @@ impl State {
                 heaps.push(twin_heap);
             }
             demote.extend(heaps.iter().cloned());
-            self.replaced.push(Replaced { placement: l.placement, heaps, slots: 0, looks: 0, due: 0 });
+            self.replaced.push(Replaced {
+                placement: l.placement,
+                heaps,
+                live_tokens: l.live_tokens,
+                slots: 0,
+                looks: 0,
+                due: 0,
+            });
         }
         self.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
         demote
@@ -247,7 +279,10 @@ impl State {
     /// Takes the replaced layouts with nothing placed in their heaps
     /// (`left`: how many resources are).
     fn ended(&mut self, left: impl Fn(&Replaced) -> usize) -> Vec<Ended> {
-        self.replaced.extract_if(.., |r| left(r) == 0).map(|layout| Ended { layout, left: 0 }).collect()
+        self.replaced
+            .extract_if(.., |r| left(r) == 0 && r.live_tokens.load(Ordering::Acquire) == 0)
+            .map(|layout| Ended { layout, left: 0, live_tokens: 0 })
+            .collect()
     }
 
     /// The slots of replaced layouts were looked for at time `now`, and
@@ -268,11 +303,10 @@ impl State {
             }
         }
         let mut ended = self.ended(&left);
-        ended.extend(
-            self.replaced
-                .extract_if(.., |r| r.looks >= LOOKS)
-                .map(|layout| Ended { left: left(&layout), layout }),
-        );
+        ended.extend(self.replaced.extract_if(.., |r| r.looks >= LOOKS).map(|layout| {
+            let live_tokens = layout.live_tokens.load(Ordering::Acquire);
+            Ended { left: left(&layout), live_tokens, layout }
+        }));
         ended
     }
 
@@ -737,10 +771,61 @@ const BUSY: usize = 5;
 const NO_HEAP: usize = 6;
 const REFUSED: usize = 7;
 const PLACED_TWINS: usize = 8;
-/// Replaced alias-pool layouts whose heaps were evicted once in-flight lists landed (`03-gimzzy 63dc7d6`).
+/// Replaced alias-pool layouts whose heaps were evicted once in-flight lists landed (`03-gimzzy 63dc7d6`, `47-clancy-larp e288abe`).
 const EVICTED: usize = 9;
-const COUNTS: usize = 10;
+const EVICTED_BYTES: usize = 10;
+const NOT_EVICTED: usize = 11;
+const COUNTS: usize = 12;
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+
+fn parse_alias_evict(larp: Option<&str>, clancy: Option<&str>) -> bool {
+    let val = larp.or(clancy);
+    !matches!(
+        val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Whether replaced alias-pool heaps with zero live layer tokens are evicted
+/// post-retirement (`LARP_ALIAS_EVICT`, falling back to `CLANCY_ALIAS_EVICT`,
+/// default ON; `0|off|false|no` leaves them unevicted — `47-clancy-larp e288abe`).
+fn evict_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let larp = std::env::var("LARP_ALIAS_EVICT").ok();
+        let clancy = std::env::var("CLANCY_ALIAS_EVICT").ok();
+        let on = parse_alias_evict(larp.as_deref(), clancy.as_deref());
+        if !on {
+            tracing::info!("alias pool: heaps let go of are not evicted (LARP_ALIAS_EVICT=0)");
+        }
+        on
+    })
+}
+
+/// Non-RT/DS single-sample UAV texture check for `LARP_ALIAS_SHARE=uav`
+/// (`52-larp-on-arc 1e2b0ed7` + `bcb59421`), excluding `TEXTURE3D` on Intel.
+fn is_uav_only_texture(desc: &D3D12_RESOURCE_DESC, is_intel: bool) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+        && !(is_intel && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+        && desc.SampleDesc.Count <= 1
+        && (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)).0 == 0
+        && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).0 != 0
+}
+
+fn texture_eligible(desc: &D3D12_RESOURCE_DESC, is_intel: bool) -> bool {
+    if crate::cardmem::share_textures() {
+        return true;
+    }
+    crate::cardmem::share_uav_textures() && is_uav_only_texture(desc, is_intel)
+}
+
+#[inline]
+fn host_is_intel() -> bool {
+    crate::host::host_if_initialized().is_some_and(|h| h.is_intel())
+}
 /// Of the layout made last: members, the bytes of a host copy each, the
 /// heaps' bytes, twin own bytes, twin heap bytes.
 static LAST: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
@@ -777,17 +862,28 @@ pub(crate) fn gone(object: usize, address: usize) {
 }
 
 /// Where the host copy of the texture at `address`, of host description
-/// `desc`, is placed: the heap and the offset. `None`: it is made with
-/// memory of its own.
-pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
-    if !crate::cardmem::share_textures() {
+/// `desc`, is placed: the heap, the offset, and a [`PlacementToken`] held by
+/// the `HostTexture` after its `ID3D12Resource`. `None`: made with memory of its own.
+pub(crate) fn texture_with_token(
+    address: usize,
+    desc: &D3D12_RESOURCE_DESC,
+) -> Option<(ID3D12Heap, u64, PlacementToken)> {
+    if !texture_eligible(desc, host_is_intel()) {
         return None;
     }
-    let found = place(address, desc);
+    let found = place_with_token(address, desc);
     if found.is_some() {
         COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);
     }
     found
+}
+
+/// Where the host copy of the texture at `address`, of host description
+/// `desc`, is placed: the heap and the offset. `None`: it is made with
+/// memory of its own.
+#[allow(dead_code)]
+pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+    texture_with_token(address, desc).map(|(h, o, _)| (h, o))
 }
 
 /// As [`texture`], for the host copy of the buffer at `address` of `size`
@@ -796,7 +892,7 @@ pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
     if !crate::cardmem::share_buffers() {
         return None;
     }
-    let found = place(address, &buffer_desc(size));
+    let found = place_with_token(address, &buffer_desc(size)).map(|(h, o, _)| (h, o));
     if found.is_some() {
         COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
     }
@@ -804,11 +900,15 @@ pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
 }
 
 /// Where the colour twin of the depth+UAV texture at `address` (description
-/// `desc`) is placed in the sibling twin alias heap. `None` if not in the
-/// alias pool, pool sharing is off, or twin placement was not laid out.
-pub(crate) fn twin(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+/// `desc`) is placed in the sibling twin alias heap, with a [`PlacementToken`]
+/// held by the twin's `HostTexture`. `None` if not in the alias pool, pool
+/// sharing is off, or twin placement was not laid out.
+pub(crate) fn twin_with_token(
+    address: usize,
+    desc: &D3D12_RESOURCE_DESC,
+) -> Option<(ID3D12Heap, u64, PlacementToken)> {
     let (placement, range) = crate::regions::pool_at(address)?;
-    if !crate::cardmem::share_textures() {
+    if !texture_eligible(desc, host_is_intel()) {
         return None;
     }
     let mut demote = Vec::new();
@@ -825,28 +925,38 @@ pub(crate) fn twin(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12
         if !same(laid, desc) {
             None
         } else {
+            let token = PlacementToken::of(&layout.live_tokens);
+            let heap = heap.clone();
             let member = s.members.get_mut(&address)?;
             if member.layout.is_some_and(|id| id != layout_id) {
+                drop(token);
                 None
             } else {
                 member.layout = Some(layout_id);
-                Some((heap.clone(), offset, size))
+                Some((heap, offset, size, token))
             }
         }
     };
     drop(retired);
     demote_heaps(&demote);
     match found {
-        Some((heap, offset, size)) => {
+        Some((heap, offset, size, token)) => {
             record_last_placed(&heap, offset, size);
             COUNT[PLACED_TWINS].fetch_add(1, Relaxed);
-            Some((heap, offset))
+            Some((heap, offset, token))
         }
         None => {
             clear_last_placed();
             None
         }
     }
+}
+
+/// Preserved non-token twin placement wrapper for callers that do not retain a
+/// [`PlacementToken`].
+#[allow(dead_code)]
+pub(crate) fn twin(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+    twin_with_token(address, desc).map(|(h, o, _)| (h, o))
 }
 
 /// A placement the host refused: the caller made the copy on its own.
@@ -1011,6 +1121,15 @@ fn left(layout: &Replaced) -> usize {
 /// across upscaler / mode switches.
 struct Evicted(Vec<ID3D12Heap>);
 
+/// Whether a replaced layout's heaps may be `Evict()`-ed safely after GPU
+/// retirement (`47-clancy-larp a05a56c` + `e288abe`): requires `evict_enabled`,
+/// `left_refs > 0` (zombie COM references still pin the heap), and
+/// `live_tokens == 0` (zero live layer `HostTexture` copies can still submit it).
+#[inline]
+const fn can_evict_replaced(evict_enabled: bool, left_refs: usize, live_tokens: u32) -> bool {
+    evict_enabled && left_refs > 0 && live_tokens == 0
+}
+
 impl Drop for Evicted {
     fn drop(&mut self) {
         use windows::core::Interface;
@@ -1020,15 +1139,17 @@ impl Drop for Evicted {
         let Some(host) = crate::host::host() else { return };
         let pageables: Vec<Option<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>> =
             self.0.iter().map(|h| h.cast().ok()).collect();
-        // SAFETY: heaps are kept alive by `self.0` and retired past all in-flight submissions.
+        // SAFETY: heaps are kept alive by `self.0`, retired past all in-flight
+        // submissions, and have zero live `PlacementToken`s in the layer.
         match unsafe { host.device.Evict(&pageables) } {
             Ok(()) => {
                 // SAFETY: plain queries on live heaps.
                 let bytes: u64 = self.0.iter().map(|h| unsafe { h.GetDesc() }.SizeInBytes).sum();
                 COUNT[EVICTED].fetch_add(1, Relaxed);
+                COUNT[EVICTED_BYTES].fetch_add(bytes, Relaxed);
                 tracing::info!(
                     mb = bytes >> 20,
-                    "alias pool: evicted freed reservation heaps from VRAM (-{} MB)",
+                    "alias pool: evicted freed reservation heaps from VRAM (-{} MB; LARP_ALIAS_EVICT=0 disables)",
                     bytes >> 20
                 );
             }
@@ -1042,19 +1163,29 @@ impl Ended {
         let Replaced { placement, heaps, slots, looks, .. } = self.layout;
         // SAFETY: plain queries of live heaps.
         let bytes: u64 = heaps.iter().map(|heap| unsafe { heap.GetDesc() }.SizeInBytes).sum();
-        if self.left > 0 {
-            // Live zombie references still hold these heaps; schedule GPU-retired `Evict()`
-            // once in-flight lists finish so they stop pinning ~500 MB of VRAM.
-            crate::host::retire(Evicted(heaps));
-        } else {
+        let status = if self.left == 0 {
             drop(heaps);
-        }
+            "freed"
+        } else if can_evict_replaced(evict_on(), self.left, self.live_tokens) {
+            // Live zombie COM refs still hold these heaps, but zero layer
+            // `PlacementToken`s remain; schedule GPU-retired `Evict()`.
+            crate::host::retire(Evicted(heaps));
+            "not freed, evicted once in-flight lists land"
+        } else {
+            COUNT[NOT_EVICTED].fetch_add(1, Relaxed);
+            drop(heaps);
+            if self.live_tokens > 0 {
+                "not freed, left unevicted (live host copies remain)"
+            } else {
+                "not freed, left unevicted (LARP_ALIAS_EVICT=0)"
+            }
+        };
         tracing::info!(
             "alias pool: the title replaced its placement {placement}, {} MB shared: {slots} view slots let go of what they \
-             showed there in {looks} look(s), {} resources are still placed in it: {}",
+             showed there in {looks} look(s), {} resources are still placed in it ({} live tokens): {status}",
             bytes >> 20,
             self.left,
-            if self.left == 0 { "freed" } else { "not freed, evicted once in-flight lists land" },
+            self.live_tokens,
         );
     }
 }
@@ -1203,9 +1334,12 @@ fn ensure_layout(
     }
 }
 
-fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+fn place_with_token(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64, PlacementToken)> {
     let (placement, range) = crate::regions::pool_at(address)?;
-    if !crate::cardmem::share_pool() && !crate::cardmem::may_share_by_need() {
+    if !crate::cardmem::share_pool()
+        && !crate::cardmem::may_share_by_need()
+        && !crate::cardmem::may_share_by_commit()
+    {
         return None;
     }
     let mut demote = Vec::new();
@@ -1230,12 +1364,14 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
                 let heap = layout.heaps[place.heap].clone();
                 let offset = place.offset;
                 let size = place.size;
+                let token = PlacementToken::of(&layout.live_tokens);
                 let member = s.members.get_mut(&address)?;
                 if member.layout.is_some_and(|id| id != layout_id) {
+                    drop(token);
                     None
                 } else {
                     member.layout = Some(layout_id);
-                    Some((heap, offset, size))
+                    Some((heap, offset, size, token))
                 }
             }
         }
@@ -1243,9 +1379,9 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
     drop(retired);
     demote_heaps(&demote);
     match found {
-        Some((heap, offset, size)) => {
+        Some((heap, offset, size, token)) => {
             record_last_placed(&heap, offset, size);
-            Some((heap, offset))
+            Some((heap, offset, token))
         }
         None => {
             clear_last_placed();
@@ -1496,8 +1632,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         spans: Vec<([usize; 2], usize, usize)>,
     }
     let one_heap = crate::hostcaps::of(&host.device).heap_tier >= D3D12_RESOURCE_HEAP_TIER_2.0;
+    let is_intel = host.is_intel();
     let share_buffers = crate::cardmem::share_buffers();
-    let share_textures = crate::cardmem::share_textures();
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<(usize, usize, usize, usize)>> = HashMap::new();
     for (&address, m) in members.range(range.0..range.1) {
@@ -1507,7 +1643,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         if !share_buffers && m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
             continue;
         }
-        if !share_textures && m.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        if m.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && !texture_eligible(&m.desc, is_intel) {
             continue;
         }
         // One the title gave no pages has no memory of the pool's.
@@ -2004,7 +2140,16 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         .collect();
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let id = NEXT_ID.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).expect("layout IDs exhausted");
-    Ok(Layout { id, range, placement, heaps, places, twin_heap, twin_places })
+    Ok(Layout {
+        id,
+        range,
+        placement,
+        heaps,
+        places,
+        twin_heap,
+        twin_places,
+        live_tokens: Arc::new(AtomicU32::new(0)),
+    })
 }
 
 /// The size and alignment of a texture of `desc` made castable to `casts`,
@@ -2393,7 +2538,8 @@ pub(crate) fn report() {
          of {} members, {} MB with memory of its own each, {} MB in its heaps (depth twins: {} MB own -> {} MB in heap); \
          host copies placed in a heap since the start: {} textures, {} buffers, {} twins; made with memory of their own: \
          {} not in the layout (made after it), {} of another description than laid out, {} whose placement the host refused \
-         (each expected 0); layouts put off because the pages' table was busy {}, heaps refused {}",
+         (each expected 0); layouts put off because the pages' table was busy {}, heaps refused {}; evicted {} ({} MB), \
+         left unevicted {}",
         u8::from(crate::cardmem::share_pool()),
         c[LAID_OUT],
         LAST[0].load(Relaxed),
@@ -2409,6 +2555,9 @@ pub(crate) fn report() {
         c[REFUSED],
         c[BUSY],
         c[NO_HEAP],
+        c[EVICTED],
+        c[EVICTED_BYTES] >> 20,
+        c[NOT_EVICTED],
     );
     shared_depth::report();
 }
@@ -3025,6 +3174,7 @@ mod tests {
             places: HashMap::new(),
             twin_heap: None,
             twin_places: HashMap::new(),
+            live_tokens: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
         };
         let mut s = State { layouts: vec![mk(1), mk(2)], ..Default::default() };
         s.replace(3, &[POOL]);
@@ -3306,6 +3456,7 @@ mod tests {
             )]),
             twin_heap: None,
             twin_places: HashMap::new(),
+            live_tokens: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
         });
         assert_eq!(s.members[&POOL.0].layout, Some(7));
         // Overwriting moves the old laid-out object to `late`.
@@ -3361,5 +3512,76 @@ mod tests {
         super::LAST_PLACED.set(Some((HEAP_A, 0x10_0000, 0x4_0000)));
         super::refused();
         assert_eq!(super::take_last_placed_for(HEAP_A), None);
+    }
+
+    #[test]
+    fn placement_token_evict_guard_and_uav_texture3d_intel_exclusion() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use super::{PlacementToken, can_evict_replaced, is_uav_only_texture, parse_alias_evict};
+
+        // Token drops strictly AFTER resource field in a struct, keeping live count > 0 during resource Drop.
+        struct ProbeResource(Arc<AtomicU32>);
+        impl Drop for ProbeResource {
+            fn drop(&mut self) {
+                assert_eq!(self.0.load(Ordering::Acquire), 1);
+            }
+        }
+        struct HostCopy {
+            _res: ProbeResource,
+            _token: PlacementToken,
+        }
+        let live = Arc::new(AtomicU32::new(0));
+        let copy = Arc::new(HostCopy {
+            _res: ProbeResource(Arc::clone(&live)),
+            _token: PlacementToken::of(&live),
+        });
+        assert_eq!(live.load(Ordering::Acquire), 1);
+        assert!(!can_evict_replaced(true, 2, live.load(Ordering::Acquire)));
+        drop(copy);
+        assert_eq!(live.load(Ordering::Acquire), 0);
+        assert!(can_evict_replaced(true, 2, live.load(Ordering::Acquire)));
+        assert!(!can_evict_replaced(false, 2, 0));
+        assert!(!can_evict_replaced(true, 0, 0));
+
+        assert!(parse_alias_evict(None, None));
+        assert!(!parse_alias_evict(Some("0"), Some("1")));
+        assert!(!parse_alias_evict(None, Some("0")));
+        assert!(parse_alias_evict(Some("1"), Some("0")));
+
+        let mut d2 = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        assert!(is_uav_only_texture(&d2, false));
+        assert!(is_uav_only_texture(&d2, true));
+
+        // TEXTURE3D excluded on Intel, allowed on non-Intel.
+        let d3 = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..d2 };
+        assert!(is_uav_only_texture(&d3, false));
+        assert!(!is_uav_only_texture(&d3, true));
+
+        // RT/DS, MSAA, and buffers are excluded from UAV-only texture sharing.
+        d2.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        assert!(!is_uav_only_texture(&d2, false));
+        d2.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        assert!(!is_uav_only_texture(&d2, false));
+        let d_msaa = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        assert!(!is_uav_only_texture(&d_msaa, false));
+        let d_buf = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, ..d2 };
+        assert!(!is_uav_only_texture(&d_buf, false));
     }
 }
