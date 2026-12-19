@@ -8,7 +8,8 @@
 //! rate by `2..=4` (within 0.5% tolerance).
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::pacing::Refresh;
 
@@ -105,6 +106,453 @@ pub(super) fn say(vblanks: u32, refresh: Option<Refresh>, interval: Duration) {
             "presents: vsync holds each frame for {vblanks} refreshes"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// V6-E5: Closed-Loop JIT GPU-Tail Frame-Start Pacer (opt-in `LARP_JIT_PACER=1`)
+// ---------------------------------------------------------------------------
+
+#[cfg_attr(not(test), allow(dead_code))]
+const JIT_NS_PER_US: u64 = 1_000;
+#[cfg_attr(not(test), allow(dead_code))]
+const JIT_NS_PER_MS: u64 = 1_000_000;
+/// Default safety margin ahead of GPU frame N-1 completion (`1.5 ms`).
+const JIT_DEFAULT_MARGIN_US: u64 = 1_500;
+/// Strict hard cap on any single frame-start hold (`25 ms`): never deadlock or
+/// stall longer than one heavy frame.
+const JIT_HARD_MAX_HOLD_NS: u64 = 25 * JIT_NS_PER_MS;
+/// Upper bound on total effective margin (`base + adaptive`, `15 ms`).
+const JIT_MAX_TOTAL_MARGIN_NS: u64 = 15 * JIT_NS_PER_MS;
+/// Upper bound on adaptive GPU variance/late-arrival backoff (`10 ms`).
+#[cfg_attr(not(test), allow(dead_code))]
+const JIT_MAX_VAR_MARGIN_NS: u64 = 10 * JIT_NS_PER_MS;
+/// Upper bound on upward CPU build deviation (`10 ms`).
+#[cfg_attr(not(test), allow(dead_code))]
+const JIT_MAX_CPU_DEV_NS: u64 = 10 * JIT_NS_PER_MS;
+/// Reject samples longer than `200 ms` (paused game, loading, alt-tab, TDR).
+#[cfg_attr(not(test), allow(dead_code))]
+const JIT_MAX_SAMPLE_NS: u64 = 200 * JIT_NS_PER_MS;
+
+/// Configuration for [`JitTailPacer`], read from `LARP_JIT_PACER` (default `0`)
+/// and `LARP_JIT_PACER_MARGIN_US` (default `1500`, clamped `0..=15000`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct JitPacerConfig {
+    pub enabled: bool,
+    pub base_margin_ns: u64,
+    pub hard_cap_ns: u64,
+}
+
+impl Default for JitPacerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_margin_ns: JIT_DEFAULT_MARGIN_US * JIT_NS_PER_US,
+            hard_cap_ns: JIT_HARD_MAX_HOLD_NS,
+        }
+    }
+}
+
+/// Read-only snapshot of [`JitTailPacer`] state for telemetry and A/B logging.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct JitPacerSnapshot {
+    pub enabled: bool,
+    pub cpu_build_ns: u64,
+    pub cpu_dev_ns: u64,
+    pub gpu_frame_ns: u64,
+    pub gpu_dev_ns: u64,
+    pub variance_margin_ns: u64,
+    pub effective_margin_ns: u64,
+    pub last_hold_ns: u64,
+    pub holds_issued: u64,
+    pub total_hold_ns: u64,
+    pub late_arrivals: u64,
+}
+
+/// Closed-loop JIT GPU-tail frame-start pacer.
+///
+/// Tracks:
+/// - `T_cpu_build` asymmetric EWMA + p95-ish upward deviation (`fast attack, slow decay`)
+/// - `T_gpu_frame(N-1)` asymmetric EWMA + upward variance margin + observed progress
+///
+/// Computes:
+/// `hold_ns = max(0, T_gpu_remaining - (T_cpu_build + cpu_dev_ns + effective_margin_ns))`
+/// clamped strictly to `min(gpu_frame_ns, hard_cap_ns, 25 ms)`.
+#[derive(Clone, Debug)]
+pub(crate) struct JitTailPacer {
+    cfg: JitPacerConfig,
+    cpu_build_ns: u64,
+    cpu_dev_ns: u64,
+    gpu_frame_ns: u64,
+    gpu_dev_ns: u64,
+    variance_margin_ns: u64,
+    cpu_primed: bool,
+    gpu_primed: bool,
+    last_submit_ns: Option<u64>,
+    last_clock_ns: u64,
+    late_arrivals: u64,
+    holds_issued: u64,
+    total_hold_ns: u64,
+    last_hold_ns: u64,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl JitTailPacer {
+    pub(crate) fn new(cfg: JitPacerConfig) -> Self {
+        Self {
+            cfg: JitPacerConfig {
+                enabled: cfg.enabled,
+                base_margin_ns: cfg.base_margin_ns.min(JIT_MAX_TOTAL_MARGIN_NS),
+                hard_cap_ns: cfg.hard_cap_ns.min(JIT_HARD_MAX_HOLD_NS),
+            },
+            cpu_build_ns: 0,
+            cpu_dev_ns: 0,
+            gpu_frame_ns: 0,
+            gpu_dev_ns: 0,
+            variance_margin_ns: 0,
+            cpu_primed: false,
+            gpu_primed: false,
+            last_submit_ns: None,
+            last_clock_ns: 0,
+            late_arrivals: 0,
+            holds_issued: 0,
+            total_hold_ns: 0,
+            last_hold_ns: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn effective_margin_ns(&self) -> u64 {
+        let adaptive = self.gpu_dev_ns.max(self.variance_margin_ns);
+        self.cfg
+            .base_margin_ns
+            .saturating_add(adaptive)
+            .min(JIT_MAX_TOTAL_MARGIN_NS)
+    }
+
+    /// Records the CPU build duration (frame start -> submit) in nanoseconds.
+    /// Zero and `> 200 ms` samples (paused/loading/alt-tab) are ignored.
+    pub(crate) fn observe_cpu_build(&mut self, sample_ns: u64) {
+        if sample_ns == 0 || sample_ns > JIT_MAX_SAMPLE_NS {
+            return;
+        }
+        if !self.cpu_primed {
+            self.cpu_build_ns = sample_ns;
+            self.cpu_dev_ns = 0;
+            self.cpu_primed = true;
+            return;
+        }
+        if sample_ns > self.cpu_build_ns {
+            let diff = sample_ns - self.cpu_build_ns;
+            // Fast attack on baseline CPU build time (alpha = 1/2).
+            self.cpu_build_ns = self.cpu_build_ns.saturating_add(diff / 2);
+            let target_dev = diff.min(JIT_MAX_CPU_DEV_NS);
+            if target_dev > self.cpu_dev_ns {
+                // Fast upward attack on p95-ish deviation (alpha = 3/4).
+                let rise = target_dev - self.cpu_dev_ns;
+                self.cpu_dev_ns = self
+                    .cpu_dev_ns
+                    .saturating_add(rise.saturating_mul(3).div_ceil(4))
+                    .min(JIT_MAX_CPU_DEV_NS);
+            } else {
+                self.cpu_dev_ns = self
+                    .cpu_dev_ns
+                    .saturating_sub(self.cpu_dev_ns.saturating_sub(target_dev).div_ceil(32));
+            }
+        } else {
+            let diff = self.cpu_build_ns - sample_ns;
+            // Slow decay on both CPU baseline (1/16) and upward deviation (1/32).
+            self.cpu_build_ns = self.cpu_build_ns.saturating_sub(diff.div_ceil(16));
+            self.cpu_dev_ns = self.cpu_dev_ns.saturating_sub(self.cpu_dev_ns.div_ceil(32));
+        }
+    }
+
+    /// Records the observed GPU execution duration of frame `N-1` in nanoseconds.
+    /// Zero and `> 200 ms` samples (paused/loading/TDR) are ignored.
+    pub(crate) fn observe_gpu_frame(&mut self, sample_ns: u64) {
+        if sample_ns == 0 || sample_ns > JIT_MAX_SAMPLE_NS {
+            return;
+        }
+        if !self.gpu_primed {
+            self.gpu_frame_ns = sample_ns;
+            self.gpu_dev_ns = 0;
+            self.gpu_primed = true;
+            return;
+        }
+        if sample_ns > self.gpu_frame_ns {
+            let diff = sample_ns - self.gpu_frame_ns;
+            // Moderate attack on GPU frame baseline (alpha = 1/4) so single-frame
+            // spikes widen the safety margin without overshooting hold duration.
+            self.gpu_frame_ns = self.gpu_frame_ns.saturating_add(diff / 4);
+            let target_dev = diff.min(JIT_MAX_VAR_MARGIN_NS);
+            if target_dev > self.gpu_dev_ns {
+                // Fast upward attack on GPU variance margin (alpha = 3/4).
+                let rise = target_dev - self.gpu_dev_ns;
+                self.gpu_dev_ns = self
+                    .gpu_dev_ns
+                    .saturating_add(rise.saturating_mul(3).div_ceil(4))
+                    .min(JIT_MAX_VAR_MARGIN_NS);
+            } else {
+                self.gpu_dev_ns = self
+                    .gpu_dev_ns
+                    .saturating_sub(self.gpu_dev_ns.saturating_sub(target_dev).div_ceil(32));
+            }
+        } else {
+            let diff = self.gpu_frame_ns - sample_ns;
+            // Gentle decay on baseline (1/8) and slow decay on variance margin (1/32).
+            self.gpu_frame_ns = self.gpu_frame_ns.saturating_sub(diff.div_ceil(8));
+            self.gpu_dev_ns = self.gpu_dev_ns.saturating_sub(self.gpu_dev_ns.div_ceil(32));
+        }
+        // Slow recovery of explicit late-arrival backoff (1/64 per valid frame).
+        self.variance_margin_ns = self
+            .variance_margin_ns
+            .saturating_sub(self.variance_margin_ns.div_ceil(64));
+    }
+
+    /// Backs off the safety margin upward when frame `N` arrives after GPU `N-1`
+    /// already went idle (prevents `frame_ahead=0` starvation/hitch blowup).
+    pub(crate) fn observe_late_arrival(&mut self, lateness_ns: u64) {
+        self.late_arrivals = self.late_arrivals.saturating_add(1);
+        let bump = lateness_ns.clamp(250 * JIT_NS_PER_US, 4 * JIT_NS_PER_MS);
+        self.variance_margin_ns = self
+            .variance_margin_ns
+            .saturating_add(bump)
+            .min(JIT_MAX_VAR_MARGIN_NS);
+    }
+
+    /// Records the monotonic submit timestamp (ns) of the just-submitted frame `N-1`.
+    /// Clears `last_submit_ns` on backward clock jumps so the next hold is safely `0`.
+    pub(crate) fn note_submit(&mut self, now_ns: u64) {
+        if now_ns < self.last_clock_ns {
+            self.last_submit_ns = None;
+            return;
+        }
+        self.last_clock_ns = now_ns;
+        self.last_submit_ns = Some(now_ns);
+    }
+
+    /// Clears the in-flight submit timestamp across pauses/loading while keeping
+    /// primed EWMAs warm for smooth resumption.
+    pub(crate) fn reset_for_pause(&mut self) {
+        self.last_submit_ns = None;
+        self.last_hold_ns = 0;
+    }
+
+    /// Pure frame-start hold calculation (ns) without mutating counters.
+    ///
+    /// `prev_gpu_progress_pm`: optional observed completion fraction of frame `N-1`
+    /// in per-mille (`0..=1000`). Values `> 1000` clamp to `1000` (`0` hold).
+    pub(crate) fn compute_hold_ns(
+        &self,
+        now_ns: u64,
+        prev_gpu_completed: bool,
+        prev_gpu_progress_pm: Option<u32>,
+    ) -> u64 {
+        if !self.cfg.enabled || prev_gpu_completed || !self.cpu_primed || !self.gpu_primed {
+            return 0;
+        }
+        let Some(submit_ns) = self.last_submit_ns else {
+            return 0;
+        };
+        if now_ns < submit_ns || now_ns < self.last_clock_ns {
+            return 0;
+        }
+        let elapsed_ns = now_ns - submit_ns;
+        let frame_cap = self
+            .gpu_frame_ns
+            .min(self.cfg.hard_cap_ns)
+            .min(JIT_HARD_MAX_HOLD_NS);
+        if frame_cap == 0 || elapsed_ns >= frame_cap || elapsed_ns >= JIT_MAX_SAMPLE_NS {
+            return 0;
+        }
+        let ewma_rem = self.gpu_frame_ns.saturating_sub(elapsed_ns);
+        let remaining_ns = match prev_gpu_progress_pm {
+            Some(pm) if pm >= 1000 => 0,
+            Some(pm) if pm > 0 => {
+                let prog_rem = self.gpu_frame_ns.saturating_mul(u64::from(1000 - pm)) / 1000;
+                prog_rem.min(ewma_rem)
+            }
+            _ => ewma_rem,
+        };
+        let lead_needed_ns = self
+            .cpu_build_ns
+            .saturating_add(self.cpu_dev_ns)
+            .saturating_add(self.effective_margin_ns());
+        remaining_ns.saturating_sub(lead_needed_ns).min(frame_cap)
+    }
+
+    /// Computes frame-start hold duration (ns) and updates clock/telemetry counters.
+    pub(crate) fn record_and_compute_hold_ns(
+        &mut self,
+        now_ns: u64,
+        prev_gpu_completed: bool,
+        prev_gpu_progress_pm: Option<u32>,
+    ) -> u64 {
+        if now_ns < self.last_clock_ns {
+            self.last_hold_ns = 0;
+            return 0;
+        }
+        let hold_ns = self.compute_hold_ns(now_ns, prev_gpu_completed, prev_gpu_progress_pm);
+        self.last_clock_ns = now_ns;
+        self.last_hold_ns = hold_ns;
+        if hold_ns > 0 {
+            self.holds_issued = self.holds_issued.saturating_add(1);
+            self.total_hold_ns = self.total_hold_ns.saturating_add(hold_ns);
+        }
+        hold_ns
+    }
+
+    pub(crate) fn snapshot(&self) -> JitPacerSnapshot {
+        JitPacerSnapshot {
+            enabled: self.cfg.enabled,
+            cpu_build_ns: self.cpu_build_ns,
+            cpu_dev_ns: self.cpu_dev_ns,
+            gpu_frame_ns: self.gpu_frame_ns,
+            gpu_dev_ns: self.gpu_dev_ns,
+            variance_margin_ns: self.variance_margin_ns,
+            effective_margin_ns: self.effective_margin_ns(),
+            last_hold_ns: self.last_hold_ns,
+            holds_issued: self.holds_issued,
+            total_hold_ns: self.total_hold_ns,
+            late_arrivals: self.late_arrivals,
+        }
+    }
+}
+
+fn parse_jit_pacer_config(enabled_raw: Option<&str>, margin_us_raw: Option<&str>) -> JitPacerConfig {
+    let enabled = matches!(
+        enabled_raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true")
+    );
+    let max_margin_us = JIT_MAX_TOTAL_MARGIN_NS / JIT_NS_PER_US;
+    let margin_us = margin_us_raw
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(JIT_DEFAULT_MARGIN_US, |us| us.min(max_margin_us));
+    JitPacerConfig {
+        enabled,
+        base_margin_ns: margin_us.saturating_mul(JIT_NS_PER_US),
+        hard_cap_ns: JIT_HARD_MAX_HOLD_NS,
+    }
+}
+
+/// Cached `LARP_JIT_PACER` / `LARP_JIT_PACER_MARGIN_US` configuration (default OFF).
+pub(crate) fn jit_pacer_config() -> JitPacerConfig {
+    static CFG: OnceLock<JitPacerConfig> = OnceLock::new();
+    *CFG.get_or_init(|| {
+        let cfg = parse_jit_pacer_config(
+            std::env::var("LARP_JIT_PACER").ok().as_deref(),
+            std::env::var("LARP_JIT_PACER_MARGIN_US").ok().as_deref(),
+        );
+        if cfg.enabled {
+            tracing::info!(
+                margin_us = cfg.base_margin_ns / JIT_NS_PER_US,
+                hard_cap_us = cfg.hard_cap_ns / JIT_NS_PER_US,
+                "jit tail pacer (LARP_JIT_PACER=1): enabled"
+            );
+        }
+        cfg
+    })
+}
+
+#[inline]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn jit_pacer_enabled() -> bool {
+    jit_pacer_config().enabled
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn jit_pacer_state() -> &'static Mutex<JitTailPacer> {
+    static STATE: OnceLock<Mutex<JitTailPacer>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(JitTailPacer::new(jit_pacer_config())))
+}
+
+/// Monotonic timestamp (ns) relative to first query for [`JitTailPacer`] callers.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn jit_pacer_monotonic_ns() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let epoch = *EPOCH.get_or_init(Instant::now);
+    u64::try_from(Instant::now().saturating_duration_since(epoch).as_nanos()).unwrap_or(u64::MAX)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn jit_pacer_note_submit(now_ns: u64) {
+    if !jit_pacer_enabled() {
+        return;
+    }
+    jit_pacer_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .note_submit(now_ns);
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn jit_pacer_observe_cpu_build(duration_ns: u64) {
+    if !jit_pacer_enabled() {
+        return;
+    }
+    jit_pacer_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .observe_cpu_build(duration_ns);
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn jit_pacer_observe_gpu_frame(duration_ns: u64) {
+    if !jit_pacer_enabled() {
+        return;
+    }
+    jit_pacer_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .observe_gpu_frame(duration_ns);
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn jit_pacer_observe_late_arrival(lateness_ns: u64) {
+    if !jit_pacer_enabled() {
+        return;
+    }
+    jit_pacer_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .observe_late_arrival(lateness_ns);
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn jit_pacer_hold_ns(
+    now_ns: u64,
+    prev_gpu_completed: bool,
+    prev_gpu_progress_pm: Option<u32>,
+) -> u64 {
+    if !jit_pacer_enabled() {
+        return 0;
+    }
+    jit_pacer_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_and_compute_hold_ns(now_ns, prev_gpu_completed, prev_gpu_progress_pm)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn jit_pacer_reset_for_pause() {
+    if !jit_pacer_enabled() {
+        return;
+    }
+    jit_pacer_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reset_for_pause();
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn jit_pacer_snapshot() -> JitPacerSnapshot {
+    if !jit_pacer_enabled() {
+        return JitPacerSnapshot::default();
+    }
+    jit_pacer_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .snapshot()
 }
 
 #[cfg(test)]
@@ -215,5 +663,163 @@ mod tests {
         assert_eq!(super::super::present_vblanks(0, 0, DXGI_PRESENT(0), false), 1);
         assert_eq!(super::super::present_vblanks(0, 1, DXGI_PRESENT_ALLOW_TEARING, false), 1);
         assert_eq!(super::super::present_vblanks(0, 1, DXGI_PRESENT(0), true), 1);
+    }
+
+    fn primed_pacer(gpu_us: u64, cpu_us: u64, margin_us: u64) -> JitTailPacer {
+        let mut p = JitTailPacer::new(JitPacerConfig {
+            enabled: true,
+            base_margin_ns: margin_us * JIT_NS_PER_US,
+            hard_cap_ns: JIT_HARD_MAX_HOLD_NS,
+        });
+        for _ in 0..32 {
+            p.observe_gpu_frame(gpu_us * JIT_NS_PER_US);
+            p.observe_cpu_build(cpu_us * JIT_NS_PER_US);
+        }
+        p
+    }
+
+    #[test]
+    fn jit_pacer_45fps_gpu_bound_holds_15ms_and_collapses_gpu_latency() {
+        let gpu_ns = 21_700 * JIT_NS_PER_US;
+        let cpu_ns = 5_000 * JIT_NS_PER_US;
+        let mut p = primed_pacer(21_700, 5_000, 1_500);
+        let submit_t = 100 * JIT_NS_PER_MS;
+        p.note_submit(submit_t);
+
+        let hold = p.record_and_compute_hold_ns(submit_t, false, None);
+        assert_eq!(hold, 15_200 * JIT_NS_PER_US);
+        let predicted_gpu_latency = gpu_ns.saturating_sub(hold + cpu_ns);
+        assert!(predicted_gpu_latency <= 2_000 * JIT_NS_PER_US, "{predicted_gpu_latency}");
+
+        // Mid-frame GPU progress marker shortens remaining time immediately.
+        let mid_hold = p.compute_hold_ns(submit_t, false, Some(500));
+        assert_eq!(mid_hold, 4_350 * JIT_NS_PER_US);
+
+        // Already-completed GPU frame never holds.
+        assert_eq!(p.compute_hold_ns(submit_t, true, None), 0);
+        let snap = p.snapshot();
+        assert_eq!(snap.holds_issued, 1);
+        assert_eq!(snap.total_hold_ns, hold);
+    }
+
+    #[test]
+    fn jit_pacer_144fps_cpu_bound_holds_zero() {
+        let mut p = primed_pacer(5_000, 6_500, 1_500);
+        let submit_t = 50 * JIT_NS_PER_MS;
+        p.note_submit(submit_t);
+
+        assert_eq!(p.record_and_compute_hold_ns(submit_t, false, None), 0);
+        assert_eq!(p.compute_hold_ns(submit_t + 2 * JIT_NS_PER_MS, false, None), 0);
+        assert_eq!(p.compute_hold_ns(submit_t, false, Some(250)), 0);
+        assert_eq!(p.snapshot().holds_issued, 0);
+    }
+
+    #[test]
+    fn jit_pacer_45ms_explosion_spike_widens_margin_smoothly_without_oscillation() {
+        let mut p = primed_pacer(21_700, 5_000, 1_500);
+        let base_margin = p.effective_margin_ns();
+        let mut t = 200 * JIT_NS_PER_MS;
+        p.note_submit(t);
+        let steady_hold = p.compute_hold_ns(t, false, None);
+        assert_eq!(steady_hold, 15_200 * JIT_NS_PER_US);
+
+        // Sudden 45 ms explosion spike widens safety margin and pulls hold below
+        // 21.7 - 5.0 = 16.7 ms so an immediate drop back to 21.7 ms never starves.
+        p.observe_gpu_frame(45 * JIT_NS_PER_MS);
+        let spike_margin = p.effective_margin_ns();
+        let spike_hold = p.compute_hold_ns(t, false, None);
+        assert!(spike_margin > base_margin + 5 * JIT_NS_PER_MS, "{spike_margin}");
+        assert!(spike_hold < 16_700 * JIT_NS_PER_US, "{spike_hold}");
+        assert!(spike_hold <= JIT_HARD_MAX_HOLD_NS);
+
+        let mut prev_margin = spike_margin;
+        let mut prev_hold = spike_hold;
+        for _ in 0..64 {
+            t += 22 * JIT_NS_PER_MS;
+            p.observe_gpu_frame(21_700 * JIT_NS_PER_US);
+            p.observe_cpu_build(5_000 * JIT_NS_PER_US);
+            p.note_submit(t);
+            let margin = p.effective_margin_ns();
+            let hold = p.compute_hold_ns(t, false, None);
+            assert!(margin <= prev_margin, "margin must decay monotonically: {margin} > {prev_margin}");
+            assert!(hold <= steady_hold, "hold must never overshoot steady target: {hold} > {steady_hold}");
+            assert!(
+                hold.abs_diff(prev_hold) <= 1_500 * JIT_NS_PER_US,
+                "hold oscillated: {prev_hold} -> {hold}"
+            );
+            prev_margin = margin;
+            prev_hold = hold;
+        }
+        assert!(prev_margin < spike_margin / 2, "margin must recover: {prev_margin} vs {spike_margin}");
+
+        // Late arrival backs off margin immediately and stays capped.
+        let before_late = p.effective_margin_ns();
+        p.observe_late_arrival(2 * JIT_NS_PER_MS);
+        assert!(p.effective_margin_ns() > before_late);
+        assert_eq!(p.snapshot().late_arrivals, 1);
+    }
+
+    #[test]
+    fn jit_pacer_clamps_zero_clock_jump_paused_game_and_parses_env() {
+        assert_eq!(
+            parse_jit_pacer_config(None, None),
+            JitPacerConfig { enabled: false, base_margin_ns: 1_500_000, hard_cap_ns: JIT_HARD_MAX_HOLD_NS }
+        );
+        assert_eq!(
+            parse_jit_pacer_config(Some("1"), Some("2000")),
+            JitPacerConfig { enabled: true, base_margin_ns: 2_000_000, hard_cap_ns: JIT_HARD_MAX_HOLD_NS }
+        );
+        assert_eq!(
+            parse_jit_pacer_config(Some("true"), Some("999999")),
+            JitPacerConfig { enabled: true, base_margin_ns: JIT_MAX_TOTAL_MARGIN_NS, hard_cap_ns: JIT_HARD_MAX_HOLD_NS }
+        );
+        assert_eq!(
+            parse_jit_pacer_config(Some("1"), Some("0")),
+            JitPacerConfig { enabled: true, base_margin_ns: 0, hard_cap_ns: JIT_HARD_MAX_HOLD_NS }
+        );
+        assert_eq!(
+            parse_jit_pacer_config(Some("off"), Some("bad")),
+            JitPacerConfig { enabled: false, base_margin_ns: 1_500_000, hard_cap_ns: JIT_HARD_MAX_HOLD_NS }
+        );
+
+        // Disabled or unprimed never holds.
+        let mut off = JitTailPacer::new(JitPacerConfig::default());
+        off.observe_gpu_frame(21_700 * JIT_NS_PER_US);
+        off.observe_cpu_build(5_000 * JIT_NS_PER_US);
+        off.note_submit(1_000);
+        assert_eq!(off.record_and_compute_hold_ns(1_000, false, None), 0);
+
+        let mut p = JitTailPacer::new(JitPacerConfig { enabled: true, ..JitPacerConfig::default() });
+        p.observe_gpu_frame(0);
+        p.observe_cpu_build(0);
+        assert_eq!(p.compute_hold_ns(0, false, None), 0);
+
+        // Sustained 45 ms GPU with 1 ms CPU clamps strictly to 25 ms hard cap.
+        let mut heavy = primed_pacer(45_000, 1_000, 0);
+        let t = 500 * JIT_NS_PER_MS;
+        heavy.note_submit(t);
+        assert_eq!(heavy.record_and_compute_hold_ns(t, false, None), JIT_HARD_MAX_HOLD_NS);
+
+        // Paused-game / alt-tab 5 s spikes and zero samples leave estimators untouched.
+        let before = heavy.snapshot();
+        heavy.observe_gpu_frame(0);
+        heavy.observe_gpu_frame(5_000 * JIT_NS_PER_MS);
+        heavy.observe_cpu_build(0);
+        heavy.observe_cpu_build(5_000 * JIT_NS_PER_MS);
+        assert_eq!(heavy.snapshot().gpu_frame_ns, before.gpu_frame_ns);
+        assert_eq!(heavy.snapshot().cpu_build_ns, before.cpu_build_ns);
+
+        // Backward clock jump and out-of-range progress clamp cleanly to 0.
+        assert_eq!(heavy.record_and_compute_hold_ns(t - 1, false, None), 0);
+        assert_eq!(heavy.compute_hold_ns(t, false, Some(u32::MAX)), 0);
+        assert_eq!(heavy.compute_hold_ns(t + JIT_HARD_MAX_HOLD_NS, false, None), 0);
+        heavy.note_submit(t - 10);
+        assert_eq!(heavy.compute_hold_ns(t, false, None), 0);
+
+        // Pause reset clears pending submit while preserving warm EWMAs.
+        heavy.note_submit(t + 1);
+        heavy.reset_for_pause();
+        assert_eq!(heavy.compute_hold_ns(t + 1, false, None), 0);
+        assert_eq!(heavy.snapshot().gpu_frame_ns, before.gpu_frame_ns);
     }
 }
