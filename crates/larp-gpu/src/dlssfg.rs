@@ -3294,16 +3294,17 @@ pub(crate) fn present_with_descs(
         // Reclaim completed retiring work and drop the replaced FG context
         // before allocating its replacement so old and new contexts do not
         // overlap in VRAM.
-        // SAFETY: our fence; never reclaim retiring objects on `u64::MAX` device loss.
+        // SAFETY: our fence; never reclaim retiring objects or drop the
+        // replaced FG context on `u64::MAX` device loss.
         let finished = unsafe { p.fence.GetCompletedValue() };
         if !fence_device_removed(finished) {
             p.retiring.retain(|(value, _)| *value > finished);
-        }
-        if let Some(old) = p.feature.take() {
-            if Arc::strong_count(&old) == 1 {
-                drop(old);
-            } else {
-                p.retire(Box::new(old));
+            if let Some(old) = p.feature.take() {
+                if Arc::strong_count(&old) == 1 {
+                    drop(old);
+                } else {
+                    p.retire(Box::new(old));
+                }
             }
         }
     }
