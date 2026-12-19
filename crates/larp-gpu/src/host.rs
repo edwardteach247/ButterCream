@@ -3919,19 +3919,267 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
     }
 }
 
-/// Drops `object` once every submission running now has finished: at once
-/// if none is.
-pub(crate) fn retire<T: 'static>(object: T) {
+/// `W12A-5a` (`47-clancy-larp 58d6dbf`, `ka1qux`, GPL-3.0-or-later):
+/// What [`retire_as`] / [`retire_as_release`] lets go of, for the AMD-only
+/// kind-aware live-list retirement hold (`LARP_RETIRE_HOLD_HEAPS`).
+/// Objects of heap/texture/RT kinds wait for every recorded-but-unsubmitted
+/// command list alive when they were let go to finish, preventing long-session
+/// AMD GPU page faults inside freed heaps while keeping 0 cost on NVIDIA/Intel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum Retiring {
+    /// Upload memory, a list's own objects, readback buffers, descriptor heaps.
+    Other,
+    /// Placed title texture host copy / texture object host texture.
+    PlacedTexture,
+    /// Alias pool heap or textures/buffers placed in it.
+    PlacedHeap,
+    /// Title-memory shadow copy or owned-slab range (`crate::shadow`, `crate::ownedslab`).
+    CopyHeap,
+    /// Ray-tracing structure memory / TLAS view / superseded TLAS backing.
+    RtStructure,
+    /// Ray-tracing slab of prebuilt structures.
+    RtPrebuilt,
+}
+
+impl Retiring {
+    /// Whether `LARP_RETIRE_HOLD_HEAPS` holds this kind for live command lists.
+    #[inline]
+    pub(crate) const fn held_by_heaps_hold(self) -> bool {
+        !matches!(self, Retiring::Other)
+    }
+}
+
+#[inline]
+fn waits_for_lists(kind: Retiring, all: bool, heaps: bool) -> bool {
+    all || (heaps && kind.held_by_heaps_hold())
+}
+
+fn retire_hold_asked(value: Option<&std::ffi::OsStr>, default: bool) -> bool {
+    match value.and_then(|v| v.to_str()).map(str::trim) {
+        Some(v)
+            if v == "1"
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes") =>
+        {
+            true
+        }
+        Some(v)
+            if v == "0"
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no") =>
+        {
+            false
+        }
+        _ => default,
+    }
+}
+
+const RETIRE_MODE_UNINIT: u8 = 0;
+const RETIRE_MODE_OFF: u8 = 1;
+const RETIRE_MODE_HEAPS: u8 = 2;
+const RETIRE_MODE_ALL: u8 = 3;
+
+/// Cached retirement-hold mode (`RETIRE_MODE_*`) once the host device exists,
+/// giving NVIDIA/Intel a single `Relaxed` load (`== RETIRE_MODE_OFF`) with
+/// zero lock/tracking cost on hot paths.
+static RETIRE_HOLD_MODE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(RETIRE_MODE_UNINIT);
+
+#[inline]
+fn retire_hold_mode() -> u8 {
+    let cached = RETIRE_HOLD_MODE.load(Ordering::Relaxed);
+    if cached != RETIRE_MODE_UNINIT {
+        return cached;
+    }
+    retire_hold_mode_slow()
+}
+
+#[cold]
+#[inline(never)]
+fn retire_hold_mode_slow() -> u8 {
+    static ALL_ENV: OnceLock<bool> = OnceLock::new();
+    let all = *ALL_ENV.get_or_init(|| {
+        retire_hold_asked(std::env::var_os("LARP_RETIRE_HOLD").as_deref(), false)
+    });
+    if host_if_initialized().is_none() {
+        let heaps = retire_hold_asked(std::env::var_os("LARP_RETIRE_HOLD_HEAPS").as_deref(), false);
+        return if all {
+            RETIRE_MODE_ALL
+        } else if heaps {
+            RETIRE_MODE_HEAPS
+        } else {
+            RETIRE_MODE_OFF
+        };
+    }
+    let amd = crate::vendor::vendor() == crate::vendor::AMD;
+    let heaps = retire_hold_asked(std::env::var_os("LARP_RETIRE_HOLD_HEAPS").as_deref(), amd);
+    let mode = if all {
+        RETIRE_MODE_ALL
+    } else if heaps {
+        RETIRE_MODE_HEAPS
+    } else {
+        RETIRE_MODE_OFF
+    };
+    if RETIRE_HOLD_MODE
+        .compare_exchange(RETIRE_MODE_UNINIT, mode, Ordering::Release, Ordering::Relaxed)
+        .is_ok()
+    {
+        if mode != RETIRE_MODE_OFF {
+            tracing::info!(
+                all,
+                heaps,
+                amd,
+                "retire: kind-aware live-list retirement hold active (LARP_RETIRE_HOLD_HEAPS)"
+            );
+        }
+    }
+    RETIRE_HOLD_MODE.load(Ordering::Relaxed)
+}
+
+#[inline]
+fn retire_hold_any() -> bool {
+    retire_hold_mode() != RETIRE_MODE_OFF
+}
+
+/// Tracks open/recorded-but-not-yet-released `HostList` serials strictly when
+/// `retire_hold_any()` is active (AMD default; 0 cost on NVIDIA/Intel).
+struct LiveListSet {
+    serial: u64,
+    live: std::collections::BTreeSet<u64>,
+}
+
+static LIVE_LISTS: Mutex<LiveListSet> = Mutex::new(LiveListSet {
+    serial: 0,
+    live: std::collections::BTreeSet::new(),
+});
+
+fn live_list_begin() -> u64 {
+    let mut set = LIVE_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    set.serial = set.serial.wrapping_add(1).max(1);
+    let serial = set.serial;
+    set.live.insert(serial);
+    serial
+}
+
+fn live_list_end(serial: u64) {
+    if serial == 0 {
+        return;
+    }
+    LIVE_LISTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .live
+        .remove(&serial);
+}
+
+fn live_list_end_batch(serials: &[u64]) {
+    if serials.is_empty() {
+        return;
+    }
+    let mut set = LIVE_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    for &serial in serials {
+        if serial != 0 {
+            set.live.remove(&serial);
+        }
+    }
+}
+
+fn live_list_watermark() -> (u64, u64) {
+    let set = LIVE_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    (set.serial, set.live.first().copied().unwrap_or(u64::MAX))
+}
+
+enum RetiredListObj {
+    Plain(Retired),
+    Release(usize, Box<dyn std::any::Any + Send>),
+}
+
+/// Objects held behind recorded-but-unsubmitted command lists on AMD
+/// (`W12A-5a`, `LARP_RETIRE_HOLD_HEAPS`). Promoted into [`RETIRED`] /
+/// [`RETIRED_RELEASE`] by [`bury`] once every list live at retirement has ended.
+static RETIRED_LISTS: Mutex<std::collections::VecDeque<(u64, u64, RetiredListObj)>> =
+    Mutex::new(std::collections::VecDeque::new());
+static RETIRED_LISTS_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Telemetry for objects waiting in [`RETIRED_LISTS`]:
+/// `[count_now, bytes_now, peak_bytes, total_count, total_bytes]`.
+static HELD_FOR_LISTS: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+const HELD_N: usize = 0;
+const HELD_BYTES: usize = 1;
+const HELD_PEAK: usize = 2;
+const HELD_TOTAL_N: usize = 3;
+const HELD_TOTAL_BYTES: usize = 4;
+const HELD_WARN_BYTES: u64 = 512 << 20;
+
+/// Snapshot of [`HELD_FOR_LISTS`]: `[count, bytes, peak_bytes, total_count, total_bytes]`.
+#[allow(dead_code)]
+pub(crate) fn held_for_lists() -> [u64; 5] {
+    std::array::from_fn(|i| HELD_FOR_LISTS[i].load(Ordering::Relaxed))
+}
+
+#[inline]
+fn retire_at() -> Option<u64> {
     // Load `FINISHED` before `STARTED` (`18-larpcity-neo e59fa77+232f3cd`):
-    // `started <= finished` then proves every submission active at the later
+    // `started <= finished` proves every submission active at the later
     // `STARTED` load had already completed before `FINISHED` was observed.
     let finished = FINISHED.load(Ordering::Acquire);
     let started = STARTED.load(Ordering::Acquire);
-    if started <= finished {
+    (started > finished).then_some(started)
+}
+
+fn push_retired_for_lists(stamp: u64, bytes: u64, obj: RetiredListObj) {
+    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    HELD_FOR_LISTS[HELD_N].fetch_add(1, Ordering::Relaxed);
+    HELD_FOR_LISTS[HELD_TOTAL_N].fetch_add(1, Ordering::Relaxed);
+    if bytes != 0 {
+        HELD_FOR_LISTS[HELD_TOTAL_BYTES].fetch_add(bytes, Ordering::Relaxed);
+        let now = HELD_FOR_LISTS[HELD_BYTES].fetch_add(bytes, Ordering::Relaxed) + bytes;
+        let before = HELD_FOR_LISTS[HELD_PEAK].fetch_max(now, Ordering::Relaxed);
+        if now > HELD_WARN_BYTES && before <= HELD_WARN_BYTES {
+            tracing::warn!(
+                held_mb = now >> 20,
+                objects = HELD_FOR_LISTS[HELD_N].load(Ordering::Relaxed),
+                "retire: objects let go wait for a list live long ago: card memory held longer \
+                 (LARP_RETIRE_HOLD_HEAPS=0 frees them sooner)"
+            );
+        }
+    }
+    let mut lists = RETIRED_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    lists.push_back((stamp, bytes, obj));
+    RETIRED_LISTS_COUNT.store(lists.len(), Ordering::Release);
+}
+
+/// Drops `object` once every submission running now has finished: at once
+/// if none is (or after live lists finish when `LARP_RETIRE_HOLD=1`).
+pub(crate) fn retire<T: 'static>(object: T) {
+    retire_as(Retiring::Other, 0, object);
+}
+
+/// Kind-aware [`retire`] (`W12A-5a`, `47-clancy-larp 58d6dbf`): on AMD
+/// (`LARP_RETIRE_HOLD_HEAPS`), objects of heap/texture/RT kinds wait for every
+/// recorded-but-unsubmitted command list live now before entering normal
+/// submission-fence retirement; zero overhead on NVIDIA/Intel.
+pub(crate) fn retire_as<T: 'static>(kind: Retiring, bytes: u64, object: T) {
+    let mode = retire_hold_mode();
+    if mode != RETIRE_MODE_OFF
+        && waits_for_lists(kind, mode == RETIRE_MODE_ALL, mode == RETIRE_MODE_HEAPS)
+    {
+        let (stamp, oldest) = live_list_watermark();
+        if oldest <= stamp {
+            push_retired_for_lists(stamp, bytes, RetiredListObj::Plain(Retired(Box::new(object))));
+            return;
+        }
+    }
+    let Some(started) = retire_at() else {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
         return;
-    }
+    };
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     if retirebuckets::on() {
         let len = retirebuckets::retire(started, Retired(Box::new(object)));
@@ -3941,6 +4189,27 @@ pub(crate) fn retire<T: 'static>(object: T) {
     let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
     retired.push((started, Retired(Box::new(object))));
     RETIRED_COUNT.store(retired.len(), Ordering::Release);
+}
+
+/// Kind-aware [`retire_release`] (`W12A-5a`): holds heap/copy kinds behind live
+/// command lists on AMD (`LARP_RETIRE_HOLD_HEAPS`), falling straight through to
+/// the bounded `larp-reaper` path on NVIDIA/Intel with zero extra overhead.
+pub(crate) fn retire_as_release<T: Send + 'static>(kind: Retiring, bytes: usize, object: T) {
+    let mode = retire_hold_mode();
+    if mode != RETIRE_MODE_OFF
+        && waits_for_lists(kind, mode == RETIRE_MODE_ALL, mode == RETIRE_MODE_HEAPS)
+    {
+        let (stamp, oldest) = live_list_watermark();
+        if oldest <= stamp {
+            push_retired_for_lists(
+                stamp,
+                bytes as u64,
+                RetiredListObj::Release(bytes, Box::new(object)),
+            );
+            return;
+        }
+    }
+    retire_release(bytes, object);
 }
 
 static RETIRED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -4068,6 +4337,68 @@ fn reaper_charge_bytes(bytes: usize, obj: &(dyn std::any::Any + Send)) -> usize 
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
     let bucketed = retirebuckets::on();
+    if RETIRED_LISTS_COUNT.load(Ordering::Acquire) > 0 {
+        let mut promoted_plain: Vec<(u64, Retired)> = Vec::new();
+        let mut promoted_release: Vec<ReleaseEntry> = Vec::new();
+        {
+            let mut lists = RETIRED_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+            let (_, oldest) = live_list_watermark();
+            let at = retire_at().unwrap_or_else(|| STARTED.load(Ordering::Acquire));
+            let (mut n, mut bytes) = (0u64, 0u64);
+            while lists.front().is_some_and(|(stamp, ..)| *stamp < oldest) {
+                if let Some((_, b, obj)) = lists.pop_front() {
+                    n += 1;
+                    bytes += b;
+                    match obj {
+                        RetiredListObj::Plain(r) => promoted_plain.push((at, r)),
+                        RetiredListObj::Release(rb, any) => promoted_release.push((at, rb, any)),
+                    }
+                }
+            }
+            RETIRED_LISTS_COUNT.store(lists.len(), Ordering::Release);
+            if n != 0 {
+                HELD_FOR_LISTS[HELD_N].fetch_sub(n, Ordering::Relaxed);
+                HELD_FOR_LISTS[HELD_BYTES].fetch_sub(bytes, Ordering::Relaxed);
+            }
+            if lists.len() > 1 << 14 {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(
+                        waiting = lists.len(),
+                        "retired objects wait for a list made live long ago \
+                         (LARP_RETIRE_HOLD_HEAPS=0 frees them sooner)"
+                    );
+                });
+            }
+        }
+        // Promote outside `RETIRED_LISTS` lock so lock ordering never nests.
+        if !promoted_plain.is_empty() {
+            if bucketed {
+                let mut len = 0;
+                for (at, obj) in promoted_plain {
+                    len = retirebuckets::retire(at, obj);
+                }
+                RETIRED_COUNT.store(len, Ordering::Release);
+            } else {
+                let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+                retired.extend(promoted_plain);
+                RETIRED_COUNT.store(retired.len(), Ordering::Release);
+            }
+        }
+        if !promoted_release.is_empty() {
+            if bucketed {
+                let mut len = 0;
+                for (at, b, obj) in promoted_release {
+                    len = retirebuckets::retire_release(at, b, obj);
+                }
+                RETIRED_RELEASE_COUNT.store(len, Ordering::Release);
+            } else {
+                let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+                retired.extend(promoted_release);
+                RETIRED_RELEASE_COUNT.store(retired.len(), Ordering::Release);
+            }
+        }
+    }
     if RETIRED_COUNT.load(Ordering::Acquire) > 0 {
         if bucketed {
             let rem = retirebuckets::drain_retired(finished);
@@ -4218,11 +4549,12 @@ static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 /// For the memory line (`crate::shadow::memory_line`): the objects that
 /// wait for a submission to finish now ([`RETIRED`], [`RETIRED_RELEASE`]).
 pub(crate) fn retired_waiting() -> usize {
+    let lists = RETIRED_LISTS_COUNT.load(Ordering::Relaxed);
     if retirebuckets::on() {
-        return retirebuckets::waiting();
+        return retirebuckets::waiting() + lists;
     }
     let retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len();
-    retired + RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).len()
+    retired + RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).len() + lists
 }
 
 /// Logs `LARP_RETIRE_BUCKETS` lock hold & wait telemetry in diagnostics builds.
@@ -7454,6 +7786,9 @@ pub(crate) struct HostList {
     /// The list's number ([`fresh_id`]), taken anew at every reset: two
     /// equal ones are the same list with no reset between.
     id: std::sync::atomic::AtomicU64,
+    /// `W12A-5a`: live-list serial held in [`LIVE_LISTS`] while this list is
+    /// open/unreleased on AMD (`0` on NVIDIA/Intel -> zero cost).
+    live_stamp: std::sync::atomic::AtomicU64,
     /// Moved wherever `Deferred::refreshed` is emptied while the list
     /// records: with [`HostList::id`], [`HostList::refresh_key`].
     refresh_epoch: std::sync::atomic::AtomicU64,
@@ -7501,6 +7836,10 @@ pub(crate) struct HostList {
 
 impl Drop for HostList {
     fn drop(&mut self) {
+        let stamp = *self.live_stamp.get_mut();
+        if stamp != 0 {
+            live_list_end(stamp);
+        }
         self.record_cache.release_owned();
         if *self.has_notes.get_mut() && DRED_ON_CACHE.load(Ordering::Relaxed) == 2 {
             remove_sent_notes(self.list.as_raw() as usize);
@@ -10796,6 +11135,7 @@ pub(crate) struct DeferredReap {
     chunks: Vec<(Chunk, u64)>,
     dynamic: Vec<(usize, u32, u32)>,
     live_serials: Vec<u64>,
+    retire_live_stamps: Vec<u64>,
     buffer_reads: Vec<crate::descriptor::host::BufferRead>,
 }
 
@@ -10838,6 +11178,13 @@ impl DeferredReap {
         }
     }
 
+    #[inline]
+    fn push_retire_live(&mut self, stamp: u64) {
+        if stamp != 0 {
+            self.retire_live_stamps.push(stamp);
+        }
+    }
+
     pub(crate) fn upload_bytes(&self) -> usize {
         self.upload_bytes
     }
@@ -10853,6 +11200,10 @@ impl DeferredReap {
         if !self.live_serials.is_empty() {
             crate::descriptor::stage::end_live_batch(&self.live_serials);
             self.live_serials.clear();
+        }
+        if !self.retire_live_stamps.is_empty() {
+            live_list_end_batch(&self.retire_live_stamps);
+            self.retire_live_stamps.clear();
         }
         if !self.chunks.is_empty() {
             give_chunks(std::mem::take(&mut self.chunks));
@@ -16522,6 +16873,9 @@ impl Host {
                 card_declared: Mutex::default(),
                 card_closed: Mutex::default(),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
+                live_stamp: std::sync::atomic::AtomicU64::new(
+                    if lease.is_some() && retire_hold_any() { live_list_begin() } else { 0 },
+                ),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
                 has_mdei_pre: std::sync::atomic::AtomicBool::new(false),
@@ -24146,7 +24500,7 @@ impl Host {
         self.geometry_tiles_sent();
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
-        retire(moves.old);
+        retire_as(Retiring::PlacedHeap, 0, moves.old);
     }
 
     /// The copy queue runs nothing sent to it from here on before the
@@ -26988,6 +27342,12 @@ impl HostList {
     /// with nothing recorded since: it is opened, and holds nothing of what
     /// it held before.
     pub(crate) fn open(&self) {
+        if retire_hold_any() {
+            let old = self.live_stamp.swap(live_list_begin(), Ordering::AcqRel);
+            if old != 0 {
+                live_list_end(old);
+            }
+        }
         self.mesh_bound.store(false, Ordering::Relaxed);
         crate::barriers::loom_opened(self);
         self.bound_view_heap.store(0, Ordering::Relaxed);
@@ -27035,6 +27395,10 @@ impl HostList {
     }
 
     pub(crate) fn release_owned_with_id(&mut self, new_id: u64, reap: &mut DeferredReap) {
+        let stamp = std::mem::replace(self.live_stamp.get_mut(), 0);
+        if stamp != 0 {
+            reap.push_retire_live(stamp);
+        }
         self._alive.used_owned();
         *self.id.get_mut() = new_id;
         let cold = std::mem::replace(self.cold_dirty.get_mut(), 0);
@@ -27403,6 +27767,12 @@ impl HostList {
     }
 
     fn clear_into(&self, reap: &mut DeferredReap) {
+        if self.live_stamp.load(Ordering::Relaxed) != 0 {
+            let stamp = self.live_stamp.swap(0, Ordering::AcqRel);
+            if stamp != 0 {
+                reap.push_retire_live(stamp);
+            }
+        }
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
         let cold = if self.cold_dirty.load(Ordering::Relaxed) != 0 {
@@ -41327,5 +41697,65 @@ mod pending_write_tests {
         assert!(msg.contains("water_clears=1"));
         assert!(msg.contains("obj_bar=20(san=4)"));
         assert!(msg.contains("skipped=1"));
+    }
+
+    #[test]
+    fn retire_as_hold_policy_and_live_list_watermark() {
+        use std::ffi::OsStr;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // `W12A-5a`: kind gating and AMD-only default policy.
+        for amd in [false, true] {
+            assert_eq!(retire_hold_asked(None, amd), amd);
+            for v in ["", "2", "default"] {
+                assert_eq!(retire_hold_asked(Some(OsStr::new(v)), amd), amd, "{v:?}");
+            }
+            for v in ["1", " on ", "ON", "true", "yes"] {
+                assert!(retire_hold_asked(Some(OsStr::new(v)), amd), "{v:?}");
+            }
+            for v in ["0", " off", "OFF", "false", "no"] {
+                assert!(!retire_hold_asked(Some(OsStr::new(v)), amd), "{v:?}");
+            }
+        }
+        for kind in [
+            Retiring::PlacedTexture,
+            Retiring::PlacedHeap,
+            Retiring::CopyHeap,
+            Retiring::RtStructure,
+            Retiring::RtPrebuilt,
+        ] {
+            assert!(kind.held_by_heaps_hold(), "{kind:?}");
+            assert!(waits_for_lists(kind, false, true), "{kind:?}");
+            assert!(waits_for_lists(kind, true, false), "{kind:?}");
+            assert!(!waits_for_lists(kind, false, false), "{kind:?}");
+        }
+        assert!(!Retiring::Other.held_by_heaps_hold());
+        assert!(!waits_for_lists(Retiring::Other, false, true));
+        assert!(waits_for_lists(Retiring::Other, true, false));
+
+        // Object retired while a list is live must survive `bury` until that list ends.
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let live_id = live_list_begin();
+        let (stamp, oldest) = live_list_watermark();
+        assert!(oldest <= stamp && oldest <= live_id);
+        push_retired_for_lists(
+            stamp,
+            4096,
+            RetiredListObj::Plain(Retired(Box::new(DropFlag(Arc::clone(&dropped))))),
+        );
+        bury(u64::MAX);
+        assert!(!dropped.load(Ordering::Acquire), "must stay held while live list exists");
+        assert!(held_for_lists()[HELD_N] >= 1);
+        assert!(held_for_lists()[HELD_BYTES] >= 4096);
+        live_list_end(live_id);
+        bury(u64::MAX);
+        assert!(dropped.load(Ordering::Acquire), "must drop once live list ends and bury runs");
     }
 }

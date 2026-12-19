@@ -2448,7 +2448,7 @@ impl Drop for Shadow {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
         }
         if let Some(lease) = self.slab.take() {
-            crate::host::retire_release(0, lease);
+            crate::host::retire_as_release(crate::host::Retiring::CopyHeap, 0, lease);
         }
         if let Some(card) = &mut self.card {
             CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
@@ -7782,7 +7782,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
     };
     reap_dir_retired(drained);
     for shadow in stale {
-        crate::host::retire_release(0, shadow);
+        retire_copy(shadow);
     }
     if take.is_some() {
         let lookback = loose_range_lookback();
@@ -7823,7 +7823,7 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
     };
     reap_dir_retired(drained);
     for shadow in gone {
-        crate::host::retire_release(0, shadow);
+        retire_copy(shadow);
     }
 }
 
@@ -8110,7 +8110,7 @@ pub(crate) fn let_go_taken(start: u64, released_end: Option<usize>) {
     };
     reap_dir_retired(drained);
     for shadow in gone {
-        crate::host::retire_release(0, shadow);
+        retire_copy(shadow);
     }
 }
 
@@ -9493,6 +9493,14 @@ fn insert_entry<S>(
 }
 
 #[cfg(test)]
+/// Lets go of a host copy via kind-aware retirement (`W12A-5a`, `47-clancy-larp 58d6dbf`):
+/// waits for every live command list on AMD (`LARP_RETIRE_HOLD_HEAPS`), while
+/// going straight to `retire_release` (`larp-reaper`) at zero extra cost on NVIDIA/Intel.
+pub(crate) fn retire_copy(shadow: Arc<Shadow>) {
+    let bytes = if Arc::strong_count(&shadow) == 1 { shadow.len as usize } else { 0 };
+    crate::host::retire_as_release(crate::host::Retiring::CopyHeap, bytes, shadow);
+}
+
 fn unregister_from<'a, S: 'a>(
     lock: impl FnOnce() -> std::sync::RwLockWriteGuard<'a, BTreeMap<(u64, usize), Entry<S>>>,
     resource: usize,
@@ -9540,7 +9548,7 @@ pub(crate) fn drop_host_copy(start: u64, resource: usize) -> bool {
     };
     reap_dir_retired(drained);
     if let Some(shadow) = gone {
-        crate::host::retire_release(0, shadow);
+        retire_copy(shadow);
         true
     } else {
         false
@@ -9564,7 +9572,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     };
     reap_dir_retired(drained);
     if let Some(shadow) = gone {
-        crate::host::retire_release(0, shadow);
+        retire_copy(shadow);
     }
 }
 
@@ -11377,7 +11385,7 @@ fn lookup_impl<const NEED_BOUNDED: bool>(address: u64, len: u64, end: u64) -> Op
             };
             reap_dir_retired(drained);
             if let Some(old) = old {
-                crate::host::retire_release(0, old);
+                retire_copy(old);
             }
             note_small(&copy);
             crate::cardmem::placeline::note(&copy);
@@ -11681,7 +11689,7 @@ pub(crate) fn gather_view(start: usize, end: usize) -> Option<Found> {
             drop(views);
             drop(map);
             if let Some(old) = old {
-                crate::host::retire_release(old.len as usize, old);
+                retire_copy(old);
             }
             return Some(Found::Shared(view));
         }
