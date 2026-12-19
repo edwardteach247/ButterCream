@@ -1,8 +1,8 @@
-//! Opt-in native-Rust recompilation of retail `1.0.2.1` `build_b`
+//! Native-Rust recompilation of retail `1.0.2.1` `build_b`
 //! (`0x143260DB0..0x143261FAD`, 4,606 B — `phase 78` RT BVH staging,
 //! compaction, BLAS/TLAS batched builds, and dynamic updates).
 //!
-//! Gated behind `LARP_RECOMP_BUILD_B=1` (**default OFF**). Fail-closed unless:
+//! Default ON (`LARP_RECOMP_BUILD_B=0` or `LARP_RECOMP=0` disables). Fail-closed unless:
 //! - `blake3_hex` starts with retail 1.0.2.1 prefix `b99f876b74d4a77f`,
 //! - the mapped PE header's `SizeOfImage` covers all verified RVAs,
 //! - the 24-byte entry prologue (`+0x0326_0DB0`), 6-byte Loop 1 header
@@ -883,16 +883,23 @@ unsafe fn build_b_impl(
             scratch.blas_b.reserve(count3 + 2);
             scratch.blas_c.reserve(count3 + 2);
 
+            // Loop 3 never invokes any function that mutates `items_6350`, `table_idx`, or
+            // SwissTable A/B `groups` unless a memo-miss fallback triggers `swiss_lookup`
+            // (which could rehash); hoist invariant pointers outside the hot loop and only
+            // refresh `groups_a`/`groups_b` on the cold miss path.
+            let items3 = *((base + RVA_ITEMS_6350) as *const *const u8);
+            let tidx3 = *((base + RVA_TABLE_IDX) as *const u32);
+            let memo_ok = count3 == memo_count1
+                && items3 as usize == memo_ptr1
+                && tidx3 == memo_tidx1
+                && count3 <= scratch.memo.len();
+            let mut groups_a = *(swiss_table_ptr(base, tidx3 as usize, 1).add(8) as *const usize);
+            let mut groups_b = *(swiss_table_ptr(base, tidx3 as usize, 0).add(8) as *const usize);
+
             for i in 0..count3 {
-                let items3 = *((base + RVA_ITEMS_6350) as *const *const u8);
-                let tidx3 = *((base + RVA_TABLE_IDX) as *const u32);
-                let memo_ok = count3 == memo_count1
-                    && items3 as usize == memo_ptr1
-                    && tidx3 == memo_tidx1
-                    && i < scratch.memo.len();
                 if i + 4 < count3 {
                     prefetch_t0(items3.add((i + 4) * 16));
-                    if memo_ok && i + 4 < scratch.memo.len() {
+                    if memo_ok {
                         prefetch_t0(scratch.memo[i + 4].val);
                     }
                 }
@@ -901,8 +908,7 @@ unsafe fn build_b_impl(
                 let key = *(item as *const u64);
                 let val = if memo_ok {
                     let m = scratch.memo[i];
-                    let tbl = swiss_table_ptr(base, tidx3 as usize, flag);
-                    let cur_groups = *(tbl.add(8) as *const usize);
+                    let cur_groups = if flag == 1 { groups_a } else { groups_b };
                     if cur_groups != 0
                         && m.groups == cur_groups
                         && m.key == key
@@ -910,7 +916,13 @@ unsafe fn build_b_impl(
                     {
                         m.val
                     } else {
-                        swiss_lookup(base, tidx3 as usize, flag, item).1
+                        let (new_groups, v) = swiss_lookup(base, tidx3 as usize, flag, item);
+                        if flag == 1 {
+                            groups_a = new_groups as usize;
+                        } else {
+                            groups_b = new_groups as usize;
+                        }
+                        v
                     }
                 } else {
                     swiss_lookup(base, tidx3 as usize, flag, item).1

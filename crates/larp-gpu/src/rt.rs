@@ -107,6 +107,7 @@ mod cache;
 pub(crate) mod indirect_rays;
 mod megakernel;
 pub(crate) mod omm;
+mod scene_graph;
 mod scratch;
 mod slim;
 
@@ -2757,6 +2758,8 @@ struct LiveGpu {
 /// level retains only the bottom levels its instances actually reference (falling back to
 /// the full snapshot in `full` if instance addresses cannot be verified on the CPU).
 struct Live {
+    /// Monotonic `BOTTOMS` generation at which this snapshot was captured.
+    live_gen: u64,
     table: Vec<u64>,
     offsets: Vec<u32>,
     /// Pre-uploaded immutable slice in a 2 MiB VRAM [`LiveSlab`], reused across
@@ -3118,6 +3121,7 @@ fn live_slow() -> Arc<Live> {
     // (in the order of the title addresses: the map's)
     let gpu = upload_live_tables(&table, &offsets);
     let live = Arc::new(Live {
+        live_gen: at,
         table,
         offsets,
         gpu,
@@ -3217,6 +3221,7 @@ fn live_chunked() -> Arc<Live> {
     };
     let gpu = upload_live_tables(&table, &offsets);
     let live = Arc::new(Live {
+        live_gen: at,
         table,
         offsets,
         gpu,
@@ -5069,6 +5074,10 @@ struct Job {
     transforms: Vec<(usize, u64, [u32; 12])>,
     /// Top level: the title's instance array (host address, its bias from 16 bytes).
     instances: Option<(u64, u32)>,
+    /// Top level (`V5-D1`): pooled CPU snapshot of the raw 64-byte guest instance
+    /// descriptors consumed directly by `rt::scene_graph` (zero GPU `INSTANCES`
+    /// compute dispatch and zero raw guest shadow upload when populated).
+    scene_snapshot: Option<scene_graph::GuestInstanceSnapshot>,
     /// Top level: sorted unique non-zero bottom-level title addresses referenced
     /// by this TLAS's CPU-written instance descriptions (`None` -> conservative
     /// fallback to all live BLASes).
@@ -7673,6 +7682,37 @@ fn job_from_header_into(
             // up-to-4 MiB CPU copy + sort/dedup + ~2,000 Arc clones in `holds_for`:
             // `live.full_holds()` shares one cached `Arc<Holds>` in 2 atomic ops.
             const SUBSET_MAX: u32 = if cfg!(feature = "diagnostics") { MAX_SCAN } else { 256 };
+            let use_scene_graph = scene_graph::enabled()
+                && count <= scene_graph::MAX_INSTANCES
+                && (!writes_position_arrays() || enhanced_barriers());
+            let scene_snap = if use_scene_graph {
+                scene_graph::GuestInstanceSnapshot::capture(at, count as usize)
+            } else {
+                None
+            };
+            if let Some(snap) = scene_snap {
+                if count <= SUBSET_MAX {
+                    let mut addrs = Vec::with_capacity((count as usize).min(2048));
+                    for inst in snap.as_slice() {
+                        let bottom = u64::from(inst[14]) | (u64::from(inst[15]) << 32);
+                        if bottom != 0 {
+                            addrs.push(bottom);
+                        }
+                    }
+                    if !addrs.is_empty() {
+                        addrs.sort_unstable();
+                        addrs.dedup();
+                        job.referenced_blas = Some(addrs);
+                    }
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    let keep_n = snap.len().min(MAX_SCAN as usize);
+                    job.described = snap.as_slice()[..keep_n].to_vec();
+                }
+                job.scene_snapshot = Some(snap);
+                return Some(job);
+            }
             if count <= SUBSET_MAX {
                 let n = count as usize;
                 let extracted = TLAS_DESC_SCRATCH.with(|cell| {
@@ -11360,6 +11400,8 @@ fn record_jobs(
     let omm_enabled = omm::linkable() && omm::tier_1_2_supported(&ready.device);
     let mut held_arrays: Vec<Arc<Range>> = Vec::new();
     let mut pool_barriered = false;
+    let mut scene_pool_copied = false;
+    let mut gpu_instance_tables = 0usize;
     let mut seen_arrays: Vec<u64> = Vec::new();
     let mut cached_live: Option<Arc<Live>> = None;
     for (k, job) in jobs.iter_mut().enumerate() {
@@ -11383,6 +11425,79 @@ fn record_jobs(
         } else {
             None
         };
+        if let Some(snap) = job.scene_snapshot.take()
+            && (!write_array || enhanced_io)
+        {
+            let live = cached_live.get_or_insert_with(live);
+            let (holds, ranges) = live.holds_for(job.referenced_blas.as_deref());
+            let Some(emitted) = scene_graph::emit_tlas_instances(
+                job.dest,
+                snap.as_slice(),
+                live.live_gen,
+                &live.table,
+                &live.offsets,
+                write_array,
+            ) else {
+                continue;
+            };
+            let slab_res = emitted.slab_resource();
+            l.keep(slab_res);
+            l.hold_if_first(emitted.slab_key(), || emitted.slab_hold());
+            #[cfg(feature = "diagnostics")]
+            {
+                count_instances(&job.described, &live.table, &live.offsets);
+                scene_graph::add_diag_misses(emitted.misses);
+            }
+            if let Some(ref arr) = array
+                && let Some(copy_off) = emitted.copy_offsets_slice_offset
+            {
+                l.note_rt_write();
+                if compute
+                    && let Some(dl) = defer_list
+                {
+                    dl.note_rt_write();
+                }
+                l.mark_gpu_work();
+                if !pool_barriered || seen_arrays.contains(&arr.at) {
+                    // SAFETY: open list; `_pool` lives for `'static`.
+                    unsafe {
+                        rt_buffer_barriers(
+                            l,
+                            &[RawBufferBarrier::new(
+                                &ready.copies._pool,
+                                [
+                                    D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY,
+                                    D3D12_BARRIER_SYNC_COPY,
+                                ],
+                                [
+                                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                                        | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                                        | D3D12_BARRIER_ACCESS_COPY_DEST,
+                                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                                ],
+                            )],
+                        );
+                    }
+                    pool_barriered = true;
+                }
+                // SAFETY: open list; `_pool` and `slab_res` stay alive via `l.keep`/`l.hold`.
+                unsafe {
+                    l.list.CopyBufferRegion(
+                        &ready.copies._pool,
+                        arr.at,
+                        slab_res,
+                        copy_off,
+                        u64::from(job.count) * 4,
+                    );
+                }
+                seen_arrays.push(arr.at);
+                held_arrays.push(arr.clone());
+                scene_pool_copied = true;
+                POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
+            }
+            sc.tables.push((k, emitted.desc_gpu_va, holds, ranges));
+            continue;
+        }
         let Some((out, mut recycle, init_state)) = take_transient_rt_io(u64::from(job.count) * 64, "ray tracing instances")
         else {
             continue;
@@ -11482,14 +11597,17 @@ fn record_jobs(
             POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         }
         passes = true;
-        sc.tables.push((k, out.clone(), holds, ranges));
+        // SAFETY: `out` is a live D3D12 buffer kept on `l` below.
+        let out_gpu = unsafe { out.GetGPUVirtualAddress() };
+        gpu_instance_tables += 1;
+        sc.tables.push((k, out_gpu, holds, ranges));
         sc.written.push((out, recycle));
     }
     hold_vec(l, &mut held_arrays);
-    if !sc.written.is_empty() {
-        let had_instances = !sc.tables.is_empty();
-        let has_decoded_out = sc.written.len() > sc.tables.len();
-        let need_pool_barrier = had_instances && write_array;
+    if !sc.written.is_empty() || scene_pool_copied {
+        let had_gpu_instances = gpu_instance_tables > 0;
+        let has_decoded_out = sc.written.len() > gpu_instance_tables;
+        let need_pool_barrier = (had_gpu_instances && write_array) || scene_pool_copied;
         // `write_copies` (`TRIANGLES` CS) and optional OMM bake read the decoded IO buffer in
         // `COMPUTE_SHADING`; include it on the decoded buffer when emitting without `ready.counts`.
         let decoded_after_sync = if write_array || omm_enabled {
@@ -11499,9 +11617,9 @@ fn record_jobs(
         };
         if enhanced_io {
             let pool_after_sync = rt_shading_sync(l.alloc_kind() == crate::allocators::COMPUTE, true);
-            let total = sc.written.len() + usize::from(had_instances) + usize::from(need_pool_barrier);
+            let total = sc.written.len() + usize::from(had_gpu_instances) + usize::from(need_pool_barrier);
             let push_all = |push: &mut dyn FnMut(RawBufferBarrier)| {
-                if had_instances {
+                if had_gpu_instances {
                     push(RawBufferBarrier::new(
                         &ready.counts,
                         [D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
@@ -11509,11 +11627,23 @@ fn record_jobs(
                     ));
                 }
                 if need_pool_barrier {
+                    let pool_before_sync = match (had_gpu_instances && write_array, scene_pool_copied) {
+                        (true, true) => D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY,
+                        (true, false) => D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                        (false, true) => D3D12_BARRIER_SYNC_COPY,
+                        (false, false) => D3D12_BARRIER_SYNC_NONE,
+                    };
+                    let pool_before_access = match (had_gpu_instances && write_array, scene_pool_copied) {
+                        (true, true) => D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
+                        (true, false) => D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        (false, true) => D3D12_BARRIER_ACCESS_COPY_DEST,
+                        (false, false) => D3D12_BARRIER_ACCESS_NO_ACCESS,
+                    };
                     push(RawBufferBarrier::new(
                         &ready.copies._pool,
-                        [D3D12_BARRIER_SYNC_COMPUTE_SHADING, pool_after_sync],
+                        [pool_before_sync, pool_after_sync],
                         [
-                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            pool_before_access,
                             D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                         ],
                     ));
@@ -11552,10 +11682,10 @@ fn record_jobs(
                 // SAFETY: an open list; all transient IO buffers stay alive via `l.keep`/`l.hold`.
                 unsafe { rt_buffer_barriers(l, &buf_barriers) };
             }
-        } else {
+        } else if !sc.written.is_empty() {
             let mut barriers =
-                Vec::with_capacity(sc.written.len() + usize::from(had_instances) + usize::from(need_pool_barrier));
-            if had_instances {
+                Vec::with_capacity(sc.written.len() + usize::from(had_gpu_instances) + usize::from(need_pool_barrier));
+            if had_gpu_instances {
                 barriers.push(uav_barrier_for(&ready.counts));
             }
             if need_pool_barrier {
@@ -11574,7 +11704,7 @@ fn record_jobs(
             }
             l.keep(&w);
             l.hold(Box::new(r));
-        } else {
+        } else if !sc.written.is_empty() {
             let mut recycles = Vec::with_capacity(sc.written.len());
             for (w, mut r) in sc.written.drain(..) {
                 if !enhanced_io {
@@ -11706,8 +11836,7 @@ fn record_jobs(
                 }
                 continue;
             }
-            // SAFETY: a live buffer.
-            let instance_descs = instances.map_or(0, |t| unsafe { t.1.GetGPUVirtualAddress() });
+            let instance_descs = instances.map_or(0, |t| t.1);
             // `W8C-1` (DXR 1.2 OMM): prepare/link 4-state opacity micromap arrays outside `MAP`.
             let mut job_prepared_omm: Option<omm::PreparedBake> = None;
             let mut omm_links: Vec<Option<omm::OmmLink>> = Vec::new();
@@ -15511,7 +15640,8 @@ pub(crate) fn report(frames: f64) {
     }
     let delta: Vec<u32> = now.iter().zip(last.iter()).map(|(n, l)| n.wrapping_sub(*l)).collect();
     *last = now;
-    let misses = delta[larp_shader::emit::sites::RT_COUNTS as usize];
+    let misses = delta[larp_shader::emit::sites::RT_COUNTS as usize]
+        .wrapping_add(scene_graph::take_diag_misses());
     let leaves: Vec<u64> = LEAVES[0].iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
     let all: Vec<u64> = LEAVES[1].iter().map(|v| v.load(Ordering::Relaxed)).collect();
     let lp = |k: usize| format!("{:.1} ({})", leaves[k] as f64 / frames, all[k]);
