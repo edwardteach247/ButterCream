@@ -3018,12 +3018,18 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 
 /// Compact 128-bit signature of a pipeline's `(stage, shader_hash)` list so
 /// [`listed`] can promote shader-set siblings in a single catalog pass.
-fn shader_set_sig(shaders: &[(&'static str, String)]) -> [u8; 16] {
+fn shader_set_sig_raw(shaders: &[(&'static str, u64)]) -> [u8; 16] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut h = blake3::Hasher::new();
-    for (stage, hash) in shaders {
+    for &(stage, hash) in shaders {
+        let mut buf = [0u8; 16];
+        for (i, byte) in hash.to_be_bytes().into_iter().enumerate() {
+            buf[i * 2] = HEX[usize::from(byte >> 4)];
+            buf[i * 2 + 1] = HEX[usize::from(byte & 0x0f)];
+        }
         h.update(stage.as_bytes());
         h.update(&[0]);
-        h.update(hash.as_bytes());
+        h.update(&buf);
         h.update(&[0]);
     }
     let mut out = [0u8; 16];
@@ -3352,19 +3358,19 @@ fn listed() {
         let mut kept_resident_total = used_exact.len();
         let mut siblings_promoted = 0usize;
         let [mut total_listed, mut queued, mut variants, mut without_shader] = [0u64; 4];
-        super::created::visit_list(|listed| {
+        super::created::prepare_list(|listed| {
             total_listed += 1;
-            let shaders: Option<Vec<Arc<Shader>>> = listed
-                .shaders
+            let raw_shaders = listed.shaders_slice();
+            let shaders: Option<Vec<Arc<Shader>>> = raw_shaders
                 .iter()
-                .map(|(stage, hash)| stored.resolve(stage, hash))
+                .map(|&(stage, hash)| stored.resolve_hash(stage, hash))
                 .collect();
             let Some(shaders) = shaders else {
                 without_shader += 1;
                 return;
             };
-            let is_graphics = listed.shaders.len() > 1 || listed.shaders.first().is_some_and(|s| s.0 != "compute");
-            let sig = promote_siblings.then(|| shader_set_sig(&listed.shaders));
+            let is_graphics = raw_shaders.len() > 1 || raw_shaders.first().is_some_and(|s| s.0 != "compute");
+            let sig = promote_siblings.then(|| shader_set_sig_raw(raw_shaders));
             let p = shared(Pending::new(shaders, listed.graphics()));
             if let Some(sig) = sig
                 && is_graphics
@@ -3462,11 +3468,11 @@ pub(super) fn precompile(used_only: bool) -> Result<u64, &'static str> {
     let catalog = super::created::container_catalog();
     let mut stored = super::created::ListedShaders::new(catalog.bytes());
     let mut tasks = Vec::new();
-    super::created::visit_list(|record| {
+    super::created::prepare_list(|record| {
         let Some(shaders) = record
-            .shaders
+            .shaders_slice()
             .iter()
-            .map(|(stage, hash)| stored.resolve(stage, hash))
+            .map(|&(stage, hash)| stored.resolve_hash(stage, hash))
             .collect::<Option<Vec<_>>>()
         else {
             return;
@@ -3594,7 +3600,21 @@ fn tune_dynamic_worker_limit(total_workers: usize) -> usize {
     let offline = OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
     let next = match memory_headroom() {
         Some((commit, phys)) => {
-            let next = aimd_next_worker_limit(cur, max_w, commit, phys, offline);
+            let aimd = aimd_next_worker_limit(cur, max_w, commit, phys, offline);
+            let next = if offline {
+                aimd
+            } else {
+                warm::boost_target(
+                    aimd,
+                    max_w,
+                    HOLD.load(Ordering::Relaxed),
+                    explicit_workers_set(),
+                    !amd_host() && !crate::vendor::is_intel_native(),
+                    super::blobs::MADE.load(Ordering::Relaxed),
+                    Some((commit, phys)),
+                    crate::cardmem::room().1,
+                )
+            };
             if next != cur {
                 DYNAMIC_WORKER_LIMIT.store(next, Ordering::Release);
                 tracing::debug!(
@@ -5186,9 +5206,11 @@ fn next_urgent_requested(worker: usize) -> Arc<Pending> {
 /// parallel compiler crashes/hangs unless `LARP_PIPELINE_WORKERS` / `LARP_PRELOAD_THREADS` is set.
 const WIN_AMD_RDNA4_BUSY_CAP: usize = 4;
 
-/// Native Windows non-RDNA4 AMD compiler admission ceiling (`12-funk-larp 8dfb38d4`),
-/// reserving 1 slot for foreground demand.
-const WIN_AMD_NON_RDNA4_CAP: usize = 8;
+/// Maximum default warmup workers and driver concurrency on native Windows
+/// non-RDNA 4 AMD (RX 6000/7000). Lowered from 8 -> 4 (`12-funk-larp 91adcd8`)
+/// to prevent `amdxc64.dll` `0x2000000c` multi-thread compiler crashes; reserves
+/// foreground headroom.
+const WIN_AMD_NON_RDNA4_CAP: usize = 4;
 
 fn is_windows_amd_non_rdna4() -> bool {
     !crate::host::on_wine()
@@ -5411,6 +5433,16 @@ fn apply_cautious_workers(
 
 static IN_PLAY_WORKERS: AtomicUsize = AtomicUsize::new(2);
 
+fn explicit_workers_set() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    *SET.get_or_init(|| {
+        std::env::var_os("LARP_PIPELINE_WORKERS")
+            .or_else(|| std::env::var_os("LARP_PRELOAD_THREADS"))
+            .or_else(|| std::env::var_os("LARP_PRELOAD_CPU"))
+            .is_some()
+    })
+}
+
 /// Starts the workers ([`worker_count`]) plus the dedicated `urgent-blob`
 /// cached-blob loader lane on first use.
 fn workers() -> bool {
@@ -5419,10 +5451,7 @@ fn workers() -> bool {
         guard_start();
         let mut running = false;
         let logical = crate::cpus::usable();
-        let explicit_workers = std::env::var_os("LARP_PIPELINE_WORKERS")
-            .or_else(|| std::env::var_os("LARP_PRELOAD_THREADS"))
-            .or_else(|| std::env::var_os("LARP_PRELOAD_CPU"))
-            .is_some();
+        let explicit_workers = explicit_workers_set();
         let vendor = crate::host::host().and_then(|h| h.adapter_vendor());
         let ram_mib = crate::host::total_physical_ram().map(|b| b >> 20);
         let offline = OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
@@ -6108,11 +6137,49 @@ fn format_bad_entry(key: &str, fingerprint: &str, reason: &str) -> String {
     }
 }
 
-fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
-    let mut keys = HashSet::new();
+fn warm_bad_retry() -> bool {
+    std::env::var_os("LARP_WARM_BAD_RETRY").is_none_or(|v| v != "0")
+}
+
+/// Parsed `warm-bad.txt` entries for one fingerprint (`47-clancy-larp 05d7bbe`).
+#[derive(Debug, Default)]
+struct BadList {
+    keys: HashSet<String>,
+    /// Entries whose lines under this fingerprint are strictly device-removal
+    /// strikes (eligible for one `# retry <key> fp=<fp>` expiration).
+    by_removal: HashSet<String>,
+}
+
+fn is_removal_reason(reason: &str) -> bool {
+    let trimmed = reason.trim();
+    trimmed.starts_with("removed-while-making") || trimmed.contains("in two runs")
+}
+
+fn parse_retry_line(line: &str, fingerprint: &str) -> Option<String> {
+    let rest = line.strip_prefix("# retry ")?.trim_start();
+    let mut parts = rest.split_whitespace();
+    let key = parts.next()?;
+    let fp = parts.next()?.strip_prefix("fp=")?;
+    (is_hex(fp, 16) && fp == fingerprint && !key.is_empty()).then(|| key.to_owned())
+}
+
+fn parse_bad_list(text: &str, fingerprint: &str, retry: bool) -> BadList {
+    let mut other = HashSet::new();
+    let mut by_removal = HashSet::new();
+    let mut retried = HashSet::new();
     for line in text.lines() {
         let line = line.trim_start();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('#') {
+            if retry
+                && let Some(key) = parse_retry_line(line, fingerprint)
+                && retried.insert(key.clone())
+                && !other.contains(&key)
+            {
+                by_removal.remove(&key);
+            }
             continue;
         }
         let mut parts = line.split_whitespace();
@@ -6124,20 +6191,34 @@ fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
                 && is_hex(fp, 16)
             {
                 if fp == fingerprint {
-                    keys.insert(first.to_owned());
+                    let reason = parts.collect::<Vec<_>>().join(" ");
+                    if is_removal_reason(&reason) && !other.contains(first) {
+                        by_removal.insert(first.to_owned());
+                    } else {
+                        by_removal.remove(first);
+                        other.insert(first.to_owned());
+                    }
                 }
                 continue;
             }
             if is_hex(first, 16) && is_hex(second, 32) {
                 if first == fingerprint {
-                    keys.insert(second.to_owned());
+                    by_removal.remove(second);
+                    other.insert(second.to_owned());
                 }
                 continue;
             }
         }
-        keys.insert(first.to_owned());
+        by_removal.remove(first);
+        other.insert(first.to_owned());
     }
-    keys
+    let mut keys = other;
+    keys.extend(by_removal.iter().cloned());
+    BadList { keys, by_removal }
+}
+
+fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
+    parse_bad_list(text, fingerprint, warm_bad_retry()).keys
 }
 
 /// Lock-free in-memory crash ring recording active pipeline builds (64-bit
@@ -6315,10 +6396,17 @@ static CRASH_EVENT: AtomicUsize = AtomicUsize::new(0);
 static GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ACTIVE_JOBS: Mutex<Vec<Option<Arc<Pending>>>> = Mutex::new(Vec::new());
 
-/// Where `amdxc64.dll` is mapped, `[base, end)`: set once by [`guard_start`]
-/// before the VEH handler is registered, read lock-free in [`compiler_crashed`].
+/// Where `amdxc64.dll` and `igc-default64.dll` are mapped, `[base, end)`: set
+/// once by [`guard_start`] before the VEH handler is registered, read
+/// lock-free in [`compiler_crashed`].
 static AMDXC_BASE: AtomicU64 = AtomicU64::new(0);
 static AMDXC_END: AtomicU64 = AtomicU64::new(0);
+static IGC_BASE: AtomicU64 = AtomicU64::new(0);
+static IGC_END: AtomicU64 = AtomicU64::new(0);
+/// Intel `igc-default64.dll` access violations observed without parking the
+/// worker (the driver catches its own fault and removes the device shortly after;
+/// `47-clancy-larp 83c0cd8`).
+static IGC_FAULTED: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX_SLOTS];
 
 /// Windows `ExceptionInformation[0]` access type for a read access violation.
 const ACCESS_VIOLATION_READ: usize = 0;
@@ -6341,12 +6429,12 @@ fn fault_access_kind(access: usize) -> &'static str {
     }
 }
 
-/// The range `amdxc64.dll` is mapped at, if it is loaded.
-fn amdxc_range() -> Option<(u64, u64)> {
+/// The range `dll` is mapped at, if it is loaded.
+fn module_range(dll: &str) -> Option<(u64, u64)> {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::ProcessStatus::{K32GetModuleInformation, MODULEINFO};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let name: Vec<u16> = "amdxc64.dll".encode_utf16().chain([0]).collect();
+    let name: Vec<u16> = dll.encode_utf16().chain([0]).collect();
     // SAFETY: a NUL-terminated module name; if loaded it remains resident with
     // the D3D12 device and the query only populates `info`.
     unsafe {
@@ -6367,6 +6455,32 @@ fn amdxc_range() -> Option<(u64, u64)> {
         let base = info.lpBaseOfDll as u64;
         Some((base, base.saturating_add(u64::from(info.SizeOfImage))))
     }
+}
+
+/// The range `amdxc64.dll` is mapped at, if it is loaded.
+fn amdxc_range() -> Option<(u64, u64)> {
+    module_range("amdxc64.dll")
+}
+
+/// The range Intel's `igc-default64.dll` compiler is mapped at, if it is loaded.
+fn igc_range() -> Option<(u64, u64)> {
+    module_range("igc-default64.dll")
+}
+
+/// Intel `igc-default64.dll` fault matcher (observe-only: caller MUST return
+/// `EXCEPTION_CONTINUE_SEARCH` so Intel's own SEH runs and never strands locks).
+fn is_igc_fault(
+    record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD,
+    rip: u64,
+    igc: (u64, u64),
+    slot: usize,
+) -> bool {
+    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+    record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+        && record.NumberParameters >= 2
+        && igc.0 < igc.1
+        && (igc.0..igc.1).contains(&rip)
+        && slot < MAX_SLOTS
 }
 
 /// Parking a worker can strand driver locks (`02-larpcity 60f796cda`, `#213`,
@@ -6441,17 +6555,25 @@ fn guard_start() {
         return;
     }
     ONCE.call_once(|| {
-        // Only AMD's D3D12 compiler (`amdxc64.dll`) is guarded here; on other
-        // vendors or Wine/vkd3d nothing is intercepted so unrelated faults
-        // cannot strand driver locks (`02-larpcity 60f796cda`).
-        let Some((base, end)) = amdxc_range() else {
+        // Guard AMD's `amdxc64.dll` (park near-null faults) and observe Intel's
+        // `igc-default64.dll` (record into `warm-bad.txt`, always continue search
+        // so driver locks are never stranded; `47-clancy-larp 83c0cd8`).
+        let amdxc = amdxc_range();
+        let igc = igc_range();
+        if amdxc.is_none() && igc.is_none() {
             tracing::info!(
-                "the driver's compiler guard is not installed: amdxc64.dll is not loaded (not an AMD D3D12 driver)"
+                "the driver's compiler guard is not installed: neither amdxc64.dll nor igc-default64.dll is loaded"
             );
             return;
-        };
-        AMDXC_BASE.store(base, Ordering::Relaxed);
-        AMDXC_END.store(end, Ordering::Release);
+        }
+        if let Some((base, end)) = amdxc {
+            AMDXC_BASE.store(base, Ordering::Relaxed);
+            AMDXC_END.store(end, Ordering::Release);
+        }
+        if let Some((base, end)) = igc {
+            IGC_BASE.store(base, Ordering::Relaxed);
+            IGC_END.store(end, Ordering::Release);
+        }
         // SAFETY: an unnamed auto-reset event, no security attributes.
         let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
         if event.is_null() {
@@ -6490,22 +6612,34 @@ unsafe extern "system" fn compiler_crashed(
         let rip = 0;
         let end = AMDXC_END.load(Ordering::Acquire);
         let amdxc = (AMDXC_BASE.load(Ordering::Relaxed), end);
+        let igc_end = IGC_END.load(Ordering::Acquire);
+        let igc = (IGC_BASE.load(Ordering::Relaxed), igc_end);
         let slot = WORKER_SLOT.try_with(|s| s.get()).unwrap_or(usize::MAX);
-        if !is_guarded_fault(record, rip, amdxc, slot) {
-            return EXCEPTION_CONTINUE_SEARCH;
+        if is_guarded_fault(record, rip, amdxc, slot) {
+            let _ = COMPILING.try_with(|c| c.set(false));
+            FAULT_ACCESS[slot].store(record.ExceptionInformation[0], Ordering::Relaxed);
+            FAULT_ADDR[slot].store(record.ExceptionInformation[1] as u64, Ordering::Relaxed);
+            FAULT_RIP[slot].store(rip, Ordering::Relaxed);
+            CRASHED[slot].store(true, Ordering::Release);
+            let event = CRASH_EVENT.load(Ordering::Acquire);
+            if event != 0 {
+                SetEvent(event as windows_sys::Win32::Foundation::HANDLE);
+            }
+            loop {
+                Sleep(u32::MAX - 1);
+            }
         }
-        let _ = COMPILING.try_with(|c| c.set(false));
-        FAULT_ACCESS[slot].store(record.ExceptionInformation[0], Ordering::Relaxed);
-        FAULT_ADDR[slot].store(record.ExceptionInformation[1] as u64, Ordering::Relaxed);
-        FAULT_RIP[slot].store(rip, Ordering::Relaxed);
-        CRASHED[slot].store(true, Ordering::Release);
-        let event = CRASH_EVENT.load(Ordering::Acquire);
-        if event != 0 {
-            SetEvent(event as windows_sys::Win32::Foundation::HANDLE);
+        if is_igc_fault(record, rip, igc, slot) {
+            FAULT_ACCESS[slot].store(record.ExceptionInformation[0], Ordering::Relaxed);
+            FAULT_ADDR[slot].store(record.ExceptionInformation[1] as u64, Ordering::Relaxed);
+            FAULT_RIP[slot].store(rip, Ordering::Relaxed);
+            IGC_FAULTED[slot].store(true, Ordering::Release);
+            let event = CRASH_EVENT.load(Ordering::Acquire);
+            if event != 0 {
+                SetEvent(event as windows_sys::Win32::Foundation::HANDLE);
+            }
         }
-        loop {
-            Sleep(u32::MAX - 1);
-        }
+        EXCEPTION_CONTINUE_SEARCH
     }
 }
 
@@ -6525,6 +6659,9 @@ fn watch() {
                 lost(slot);
                 since = Some((Instant::now(), created()));
             }
+            if IGC_FAULTED[slot].swap(false, Ordering::AcqRel) {
+                record_igc_fault(slot);
+            }
         }
         if let Some((at, then)) = since {
             if created() != then || making_now() == 0 {
@@ -6538,6 +6675,40 @@ fn watch() {
                     making_now()
                 ));
             }
+        }
+    }
+}
+
+/// Records an observed `igc-default64.dll` access violation in `warm-bad.txt`
+/// without parking the worker or touching `BUSY`/`WORKERS` (the thread unwinds
+/// normally through Intel's own SEH handler).
+fn record_igc_fault(slot: usize) {
+    let job = {
+        let jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.get(slot).and_then(Option::as_ref).cloned()
+    };
+    let Some(p) = job else {
+        return;
+    };
+    let access = FAULT_ACCESS[slot].load(Ordering::Relaxed);
+    tracing::error!(
+        key = p.key(),
+        shaders = ?p.shaders,
+        access = format_args!("{} ({access})", fault_access_kind(access)),
+        rip = format_args!("{:#x}", FAULT_RIP[slot].load(Ordering::Relaxed)),
+        address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
+        "igc-default64.dll faulted making a pipeline: recorded in warm-bad.txt without parking worker (LARP_COMPILER_GUARD=0: not observed)"
+    );
+    let known = bad_keys(|keys| !keys.insert(p.key().to_owned()));
+    if !known
+        && let Some(dir) = super::blobs::dir()
+    {
+        use std::io::Write;
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(WARM_BAD_FILE));
+        if let Ok(mut f) = file {
+            let fingerprint = warm_fingerprint();
+            let reason = format!("igc-default64 faulted in a run: {:?}", p.shaders);
+            let _ = writeln!(f, "{}", format_bad_entry(&p.key, &fingerprint, &reason));
         }
     }
 }
@@ -6881,6 +7052,35 @@ mod tests {
             parse_bad_keys(&text, "0011223344556677"),
             HashSet::from([k_stale, k_legacy, k_bare, "manual-skip-key".to_owned(), k_bad_tag])
         );
+    }
+
+    #[test]
+    fn warm_bad_retry_expires_only_removal_entries_once_per_fingerprint() {
+        let fp = "8899aabbccddeeff";
+        let k_rem = "1".repeat(32);
+        let k_rem_twice = "2".repeat(32);
+        let k_crash = "3".repeat(32);
+        let k_manual = "4".repeat(32);
+        let text = format!(
+            "{k_rem} fp={fp} removed-while-making\n\
+             {k_rem_twice} fp={fp} removed-while-making\n\
+             {k_crash} fp={fp} igc-default64 faulted in a run\n\
+             {k_manual}\n\
+             # retry {k_rem} fp={fp}\n\
+             # retry {k_rem_twice} fp={fp}\n\
+             # retry {k_crash} fp={fp}\n\
+             # retry {k_manual} fp={fp}\n\
+             {k_rem_twice} fp={fp} device was removed in two runs\n\
+             # retry {k_rem_twice} fp={fp}\n"
+        );
+        let retried = parse_bad_list(&text, fp, true);
+        assert!(!retried.keys.contains(&k_rem));
+        assert!(retried.by_removal.contains(&k_rem_twice));
+        assert!(retried.keys.contains(&k_crash));
+        assert!(retried.keys.contains(&k_manual));
+        let disabled = parse_bad_list(&text, fp, false);
+        assert!(disabled.keys.contains(&k_rem));
+        assert!(disabled.by_removal.contains(&k_rem));
     }
 
     #[test]
