@@ -13,6 +13,9 @@
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -151,8 +154,301 @@ fn verified_disk_path(path: PathBuf) -> Option<PathBuf> {
 }
 
 const CERT_FILE: &str = "translations.viccert";
+const EPOCH_MANIFEST_FILE: &str = "shader-epochs.txt";
 const QUAD_MASK_ID: &str = "shader-quad-mask.dxil";
 const STORE_PROVENANCE_MAGIC: &[u8; 4] = b"STP1";
+
+// ---- Format-1 / Format-2 per-profile shader epoch manifest (`47-clancy-larp 4f6a6a0`, W12C-8) ----
+//
+// Format 1: `<16hex> [<common_epoch>]` (no per-profile epochs).
+// Format 2: `<16hex> [<common_epoch>] [<profile>=<epoch> ...]` (e.g. `nvidia=14 amd-rdna2=12`),
+// backwards-compatible with format 1 so vendor-specific shader fixes never bust other vendors'
+// shader caches. When no matching epoch manifest is armed on disk, all existing `CacheKey`
+// hashes stay 100% identical (0% rebuilds on existing caches).
+
+#[allow(dead_code)]
+pub(crate) const EPOCH_MANIFEST_FORMAT: u32 = 2;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EpochProfile {
+    pub(crate) name: String,
+    pub(crate) signature: String,
+    pub(crate) settings: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EpochManifest {
+    pub(crate) sources: String,
+    pub(crate) baseline: String,
+    pub(crate) epoch: u32,
+    pub(crate) profiles: Vec<EpochProfile>,
+    pub(crate) programs: Vec<(u64, u32)>,
+    pub(crate) by_profile: BTreeMap<u64, Vec<(String, u32)>>,
+}
+
+impl EpochManifest {
+    /// Parses a format-1 or format-2 epoch manifest. Any damaged line, unsorted
+    /// program hash, or unsupported format returns the empty default (which
+    /// verifies nothing and falls back to full source-hash keying).
+    pub(crate) fn parse(text: &str) -> Self {
+        Self::read(text).unwrap_or_default()
+    }
+
+    fn read(text: &str) -> Option<Self> {
+        let mut m = Self::default();
+        let mut format = None;
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            let mut words = line.split_whitespace();
+            match words.next()? {
+                "format" => {
+                    let f = words.next()?.parse::<u32>().ok()?;
+                    if words.next().is_some() {
+                        return None;
+                    }
+                    format = Some(f);
+                }
+                "sources" => {
+                    m.sources = words.next()?.to_owned();
+                    if words.next().is_some() {
+                        return None;
+                    }
+                }
+                "baseline" => {
+                    m.baseline = words.next()?.to_owned();
+                    if words.next().is_some() {
+                        return None;
+                    }
+                }
+                "epoch" => {
+                    m.epoch = words.next()?.parse().ok()?;
+                    if words.next().is_some() {
+                        return None;
+                    }
+                }
+                "profile" => {
+                    let name = words.next()?.to_owned();
+                    let signature = words.next()?.to_owned();
+                    let settings = words.collect::<Vec<_>>().join(" ");
+                    m.profiles.push(EpochProfile { name, signature, settings });
+                }
+                "programs" => {
+                    let n: usize = words.next()?.parse().ok()?;
+                    if words.next().is_some() {
+                        return None;
+                    }
+                    m.programs.reserve(n.min(1 << 20));
+                }
+                hash => {
+                    if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                    let program = u64::from_str_radix(hash, 16).ok()?;
+                    let mut common = 0u32;
+                    let mut overrides: Vec<(String, u32)> = Vec::new();
+                    let mut seen_override = false;
+                    for token in words {
+                        if let Some((prof, ep)) = token.split_once('=') {
+                            if prof.is_empty() {
+                                return None;
+                            }
+                            let ep = ep.parse::<u32>().ok()?;
+                            if overrides.iter().any(|(n, _)| n == prof) {
+                                return None;
+                            }
+                            overrides.push((prof.to_owned(), ep));
+                            seen_override = true;
+                        } else if !seen_override && common == 0 {
+                            common = token.parse::<u32>().ok()?;
+                            seen_override = true;
+                        } else {
+                            return None;
+                        }
+                    }
+                    if !overrides.is_empty() {
+                        if format != Some(2) {
+                            return None;
+                        }
+                        m.by_profile.insert(program, overrides);
+                    }
+                    m.programs.push((program, common));
+                }
+            }
+        }
+        if !matches!(format, Some(1 | 2)) {
+            return None;
+        }
+        if !m.programs.windows(2).all(|w| w[0].0 < w[1].0) {
+            return None;
+        }
+        Some(m)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn render(&self) -> String {
+        let mut out = String::from(
+            "# Shader cache per-profile translation epoch manifest (format 2, format-1 compatible).\n",
+        );
+        let _ = writeln!(out, "format {EPOCH_MANIFEST_FORMAT}");
+        let _ = writeln!(out, "sources {}", self.sources);
+        let _ = writeln!(out, "baseline {}", self.baseline);
+        let _ = writeln!(out, "epoch {}", self.epoch);
+        for p in &self.profiles {
+            let _ = writeln!(out, "profile {} {} {}", p.name, p.signature, p.settings);
+        }
+        let _ = writeln!(out, "programs {}", self.programs.len());
+        for &(program, epoch) in &self.programs {
+            let _ = write!(out, "{program:016x}");
+            if epoch != 0 {
+                let _ = write!(out, " {epoch}");
+            }
+            for (name, e) in self.by_profile.get(&program).into_iter().flatten() {
+                let _ = write!(out, " {name}={e}");
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Common epoch of `program`, if listed.
+    pub(crate) fn epoch_of(&self, program: u64) -> Option<u32> {
+        let i = self.programs.binary_search_by_key(&program, |&(p, _)| p).ok()?;
+        Some(self.programs[i].1)
+    }
+
+    /// Epoch of `program` for `profile`: its profile-specific epoch when listed,
+    /// else its common epoch; `None` if the manifest does not list `program`.
+    pub(crate) fn epoch_for(&self, program: u64, profile: &str) -> Option<u32> {
+        let common = self.epoch_of(program)?;
+        let own = self
+            .by_profile
+            .get(&program)
+            .and_then(|o| o.iter().find(|(n, _)| n == profile));
+        Some(own.map_or(common, |&(_, e)| e))
+    }
+
+    /// Programs changed at each epoch > 0, optionally scoped to `profile`.
+    #[allow(dead_code)]
+    pub(crate) fn changed_for(&self, profile: Option<&str>) -> Vec<(u32, usize)> {
+        let mut by_epoch = BTreeMap::new();
+        for &(program, common) in &self.programs {
+            let mut epochs: Vec<u32> = match profile {
+                Some(name) => vec![self.epoch_for(program, name).unwrap_or(common)],
+                None => std::iter::once(common)
+                    .chain(self.by_profile.get(&program).into_iter().flatten().map(|&(_, e)| e))
+                    .collect(),
+            };
+            epochs.sort_unstable();
+            epochs.dedup();
+            for epoch in epochs.into_iter().filter(|&e| e > 0) {
+                *by_epoch.entry(epoch).or_insert(0) += 1;
+            }
+        }
+        by_epoch.into_iter().collect()
+    }
+
+    pub(crate) fn holds_for(&self, sources: &str, signature: &str) -> bool {
+        !self.sources.is_empty()
+            && !self.baseline.is_empty()
+            && self.sources == sources
+            && self.profiles.iter().any(|p| p.signature == signature)
+    }
+}
+
+fn epoch_sources_digest() -> String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"larp-shader-epoch-sources\0");
+    for source in [larp_shader::SOURCES, env!("LARP_SHADER_CACHE_SOURCE")] {
+        hash.update(&(source.len() as u64).to_le_bytes());
+        hash.update(source.as_bytes());
+    }
+    hash.finalize().to_hex()[..32].to_owned()
+}
+
+fn epoch_host_signature() -> String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"larp-shader-epoch-host\0");
+    hash.update(host_profile_digest());
+    hash.finalize().to_hex()[..32].to_owned()
+}
+
+fn epoch_program_hash(container: &[u8]) -> u64 {
+    let h = blake3::hash(container);
+    u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"))
+}
+
+fn epoch_base_for(m: &EpochManifest, sources: &str, signature: &str) -> Option<[u8; 32]> {
+    if !m.holds_for(sources, signature) {
+        return None;
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"larp-shader-epoch-base\0");
+    hash.update(&FORMAT_VERSION.to_le_bytes());
+    hash.update(m.baseline.as_bytes());
+    hash.update(b"\0");
+    hash.update(signature.as_bytes());
+    Some(*hash.finalize().as_bytes())
+}
+
+fn epoch_key_for(base: &[u8; 32], epoch: u32) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(base);
+    hash.update(&epoch.to_le_bytes());
+    *hash.finalize().as_bytes()
+}
+
+struct ArmedEpochManifest {
+    manifest: EpochManifest,
+    base: [u8; 32],
+    profile: String,
+}
+
+static EPOCH_MANIFEST: OnceLock<Option<ArmedEpochManifest>> = OnceLock::new();
+
+fn arm_epoch_manifest(path: &Path, sources: &str, signature: &str) -> Option<ArmedEpochManifest> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let manifest = EpochManifest::parse(&text);
+    let base = epoch_base_for(&manifest, sources, signature)?;
+    let profile = manifest.profiles.iter().find(|p| p.signature == signature)?.name.clone();
+    tracing::info!(
+        path = %path.display(),
+        epoch = manifest.epoch,
+        profile = %profile,
+        programs = manifest.programs.len(),
+        "shader cache: per-profile epoch manifest armed"
+    );
+    Some(ArmedEpochManifest { manifest, base, profile })
+}
+
+fn armed_epoch_manifest() -> Option<&'static ArmedEpochManifest> {
+    EPOCH_MANIFEST
+        .get_or_init(|| {
+            let sources = epoch_sources_digest();
+            let signature = epoch_host_signature();
+            if let Some(explicit) = std::env::var_os("LARP_SHADER_EPOCH_MANIFEST").map(PathBuf::from)
+                && explicit.is_file()
+            {
+                return arm_epoch_manifest(&explicit, &sources, &signature);
+            }
+            let beside_exe = std::env::current_exe().ok()?.parent()?.join(EPOCH_MANIFEST_FILE);
+            let in_cache = CACHE_DIR.get().map(|d| d.join(EPOCH_MANIFEST_FILE));
+            let path = std::iter::once(beside_exe).chain(in_cache).find(|p| p.is_file())?;
+            arm_epoch_manifest(&path, &sources, &signature)
+        })
+        .as_ref()
+}
+
+/// Returns the effective build digest for `container`: when a format-1/format-2
+/// per-profile epoch manifest is armed and lists `container`, keys on that
+/// host profile's epoch; otherwise returns [`build`] verbatim (0% impact on
+/// all existing shader caches).
+fn effective_build_for(container: &[u8]) -> Cow<'static, [u8; 32]> {
+    if let Some(armed) = armed_epoch_manifest()
+        && let Some(epoch) = armed.manifest.epoch_for(epoch_program_hash(container), &armed.profile)
+    {
+        return Cow::Owned(epoch_key_for(&armed.base, epoch));
+    }
+    Cow::Borrowed(build())
+}
 
 /// Opt-in `LARP_STORE_PROVENANCE=1` (`57-larp-more-better`, W9D+-5): records
 /// static + DXIL-scanned UAV [`StoreProvenance`] alongside translated shaders.
@@ -803,7 +1099,8 @@ pub(crate) fn host_shader_with_stores_cached(
     let diagnostics = larp_shader::emit::differs_by_diagnostics(container);
     let rules = mix_program_tags(larp_shader::emit::rules_for(container), container, applied_strips);
     let flags = [u8::from(wave32), u8::from(diagnostics)];
-    let key = CacheKey::from_parts(id, CACHE_VERSION, &[&build()[..], &flags[..], &rules[..], container]);
+    let eff_build = effective_build_for(container);
+    let key = CacheKey::from_parts(id, CACHE_VERSION, &[&eff_build[..], &flags[..], &rules[..], container]);
     let path = cache.path_for(&key);
     let decode_required = |b: &[u8]| {
         let (shader, stores) = decode_with_stores(b)?;
@@ -863,10 +1160,11 @@ pub(crate) fn linked_mesh(container: &[u8], pixel: Option<&[u8]>) -> Result<Host
     let Some(cache) = CACHE.get() else {
         return translate(container);
     };
+    let eff_build = effective_build_for(container);
     cached(
         cache,
         "mesh-linked.dxil",
-        build(),
+        eff_build.as_ref(),
         larp_shader::emit::host_uses_wave32(),
         larp_shader::emit::differs_by_diagnostics(container),
         &mesh_rules(&larp_shader::emit::rules_for(container), pixel),
@@ -946,10 +1244,11 @@ fn translation(
             return Ok((shader, verified_disk_path(neutral_path)));
         }
         let state = std::sync::atomic::AtomicU8::new(0);
+        let eff_build = effective_build_for(container);
         let (shader, path) = cached(
             cache,
             id,
-            build(),
+            eff_build.as_ref(),
             wave32,
             diagnostics,
             &rules,
@@ -980,7 +1279,8 @@ fn translation(
         }
         return Ok((shader, path));
     }
-    cached(cache, id, build(), wave32, diagnostics, &rules, container, run_translate)
+    let eff_build = effective_build_for(container);
+    cached(cache, id, eff_build.as_ref(), wave32, diagnostics, &rules, container, run_translate)
 }
 
 /// `diagnostics`: whether this build's translation of the container is one a
@@ -1601,6 +1901,79 @@ fn encoded_dxil_starts_at_fixed_dxil_offset() {
     assert_eq!(dec.dxil, payload);
     assert_eq!(u32::from(dec.user_data_reg), larp_shader::emit::PS_USER_DATA_REG);
     assert!(dec.packed_t252);
+}
+
+#[cfg(test)]
+#[test]
+fn epoch_manifest_format_2_per_profile_isolates_vendors_and_reads_format_1() {
+    const P: u64 = 0x0000_0000_0000_0001;
+    const Q: u64 = 0x00ff_0000_0000_0000;
+    const R: u64 = 0xffff_ffff_ffff_ffff;
+
+    let key = |m: &EpochManifest, sources: &str, signature: &str, program: u64| -> Option<[u8; 32]> {
+        let base = epoch_base_for(m, sources, signature)?;
+        let profile = m.profiles.iter().find(|p| p.signature == signature)?;
+        Some(epoch_key_for(&base, m.epoch_for(program, &profile.name)?))
+    };
+
+    // Format-1 manifest (no per-profile epoch overrides) reads cleanly.
+    let f1_text = "\
+format 1
+sources s1
+baseline base0
+epoch 3
+profile amd sig-amd amd=1
+profile amd-rdna2 sig-rdna2 amd=1 rdna2=1
+profile nvidia sig-nv nvidia=1
+programs 3
+0000000000000001
+00ff000000000000 3
+ffffffffffffffff 1
+";
+    let f1 = EpochManifest::parse(f1_text);
+    assert_eq!(f1.epoch_for(P, "nvidia"), Some(0));
+    assert_eq!(f1.epoch_for(Q, "amd"), Some(3));
+    assert_eq!(f1.epoch_for(R, "amd-rdna2"), Some(1));
+    assert_eq!(f1.epoch_for(2, "nvidia"), None);
+    assert_eq!(f1.changed_for(Some("nvidia")), vec![(1, 1), (3, 1)]);
+
+    // Format-2 manifest with per-profile epochs (`nvidia=14`, `amd-rdna2=12`) round-trips
+    // and keeps unaffected vendors' cache keys bit-for-bit identical to format-1!
+    let mut f2 = f1.clone();
+    f2.sources = "s2".to_owned();
+    f2.epoch = 14;
+    f2.by_profile.insert(R, vec![("nvidia".to_owned(), 14), ("amd-rdna2".to_owned(), 12)]);
+    let rendered = f2.render();
+    let reparsed = EpochManifest::parse(&rendered);
+    assert_eq!(reparsed, f2);
+    assert_eq!(reparsed.epoch_for(R, "amd"), Some(1));
+    assert_eq!(reparsed.epoch_for(R, "amd-rdna2"), Some(12));
+    assert_eq!(reparsed.epoch_for(R, "nvidia"), Some(14));
+    assert_eq!(reparsed.changed_for(Some("amd")), vec![(1, 1), (3, 1)]);
+    assert_eq!(reparsed.changed_for(Some("amd-rdna2")), vec![(3, 1), (12, 1)]);
+    assert_eq!(reparsed.changed_for(Some("nvidia")), vec![(3, 1), (14, 1)]);
+
+    // AMD RDNA3/4 (`sig-amd`) keeps EVERY key identical across the NVIDIA/RDNA2-only bump!
+    assert_eq!(key(&reparsed, "s2", "sig-amd", P), key(&f1, "s1", "sig-amd", P));
+    assert_eq!(key(&reparsed, "s2", "sig-amd", Q), key(&f1, "s1", "sig-amd", Q));
+    assert_eq!(key(&reparsed, "s2", "sig-amd", R), key(&f1, "s1", "sig-amd", R));
+    // NVIDIA & RDNA2 re-key ONLY R, keeping P and Q cached!
+    assert_ne!(key(&reparsed, "s2", "sig-nv", R), key(&f1, "s1", "sig-nv", R));
+    assert_ne!(key(&reparsed, "s2", "sig-rdna2", R), key(&f1, "s1", "sig-rdna2", R));
+    assert_eq!(key(&reparsed, "s2", "sig-nv", Q), key(&f1, "s1", "sig-nv", Q));
+    assert_eq!(key(&reparsed, "s2", "sig-rdna2", Q), key(&f1, "s1", "sig-rdna2", Q));
+
+    // Damaged / invalid manifests reject cleanly (including format-2 syntax in format 1).
+    for damaged in [
+        rendered.replace("format 2", "format 3"),
+        rendered.replace("format 2", "format 1"),
+        rendered.replace("format 2\n", ""),
+        rendered.replace("nvidia=14", "nvidia=bad"),
+        rendered.replace("ffffffffffffffff 1 nvidia=14", "ffffffffffffffff nvidia=14 1"),
+        rendered.replace("00ff000000000000 3", "00ff00000000000 3"),
+    ] {
+        assert_eq!(EpochManifest::parse(&damaged), EpochManifest::default(), "must reject:\n{damaged}");
+    }
 }
 
 #[cfg(test)]

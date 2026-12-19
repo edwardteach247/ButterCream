@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+mod crashed;
 mod hydrate;
 #[path = "measured.rs"]
 mod measured;
@@ -127,6 +128,9 @@ pub(super) fn out_of_memory(error: &windows::core::Error) -> bool {
 /// keeping the refusal, and stops making graphics pipelines nothing has
 /// asked for while commit is low.
 pub(super) fn note_graphics_error(error: &windows::core::Error) {
+    if super::blobs::device_lost(error.code()) {
+        note_compile_device_lost();
+    }
     if out_of_memory(error) {
         OUT_OF_MEMORY.set(true);
         slash_dynamic_worker_limit();
@@ -677,6 +681,81 @@ fn used_at_start() -> &'static HashSet<String> {
     })
 }
 
+/// The card's use, in tenths of its budget, past which no more warm-start
+/// graphics pipelines are kept resident: the rest are released to disk and
+/// loaded on demand (`60-vodka-rdna` `f48ed06` + `3c740bc`).
+///
+/// Each kept host pipeline's code lives in card memory outside any pool tracked
+/// by `cardmem`, so an ever-growing `used-pipelines.txt` can crowd out streamed
+/// world textures on 8-12 GB cards and trigger `0x887A0006` on warm starts.
+/// Six tenths leaves streamed world copies a fifth of budget under their 8/10 cap.
+const PRELOAD_CARD_TENTHS: u64 = 6;
+const PRELOAD_CARD_SAMPLE_STRIDE: u64 = 32;
+
+/// Whether the card's `(budget, used)` leaves room to keep another warm-start
+/// preloaded pipeline resident ([`PRELOAD_CARD_TENTHS`]). With no figures (or
+/// an uninitialized zero budget), it does.
+fn card_allows_preload(card: Option<(u64, u64)>) -> bool {
+    match card {
+        Some((budget, used)) if budget > 0 => used <= budget / 10 * PRELOAD_CARD_TENTHS,
+        _ => true,
+    }
+}
+
+struct PreloadCardGuard {
+    checks: AtomicU64,
+    stopped: AtomicBool,
+    skipped: AtomicU64,
+}
+
+impl PreloadCardGuard {
+    const fn new() -> Self {
+        Self {
+            checks: AtomicU64::new(0),
+            stopped: AtomicBool::new(false),
+            skipped: AtomicU64::new(0),
+        }
+    }
+
+    fn allows(&self, sample: impl FnOnce() -> Option<(u64, u64)>) -> bool {
+        if self.stopped.load(Ordering::Relaxed) {
+            self.skipped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if self.checks.fetch_add(1, Ordering::Relaxed).is_multiple_of(PRELOAD_CARD_SAMPLE_STRIDE) {
+            let card = sample();
+            if !card_allows_preload(card) {
+                if !self.stopped.swap(true, Ordering::Relaxed) {
+                    let (budget_mb, used_mb) = card.map_or((0, 0), |(b, u)| (b >> 20, u >> 20));
+                    tracing::info!(
+                        card_used_mb = used_mb,
+                        card_budget_mb = budget_mb,
+                        ceiling_mb = (budget_mb / 10) * PRELOAD_CARD_TENTHS,
+                        "pipelines: card memory reached the preload ceiling; the remaining preloads load on demand"
+                    );
+                }
+                self.skipped.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+        }
+        true
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+
+    fn skipped(&self) -> u64 {
+        self.skipped.load(Ordering::Relaxed)
+    }
+}
+
+static PRELOAD_CARD: PreloadCardGuard = PreloadCardGuard::new();
+
+fn preload_card_allows() -> bool {
+    PRELOAD_CARD.allows(|| crate::cardmem::figures().map(|f| (f.budget, f.used)))
+}
+
 fn should_keep_resident(key: &str, computes: bool) -> bool {
     !computes && used_at_start().contains(key)
 }
@@ -854,12 +933,49 @@ impl Pending {
     /// choice is made under the queue's lock, where a first ask queues it
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
+    ///
+    /// A panic in the making (the translator's or ours) is caught here
+    /// (`47-clancy-larp` / `LumeGX 5a31cc3`, GPL-3.0-or-later): the pipeline
+    /// stands as not made, its waiters are woken via `self.completion`, and
+    /// the worker continues with the next job instead of hanging draw threads.
     fn make(&self) {
+        self.guarded(|| self.make_unguarded());
+    }
+
+    /// Runs `make`, catching any panic so waiters never hang indefinitely.
+    fn guarded(&self, make: impl FnOnce()) {
+        if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)) {
+            self.panicked(panic.as_ref());
+        }
+    }
+
+    /// After a panic out of [`Pending::make_unguarded`]: answers the pipeline
+    /// with `None` (unless already answered), clears thread-local description
+    /// state, and wakes all threads waiting on this pipeline.
+    fn panicked(&self, panic: &(dyn std::any::Any + Send)) {
+        let why = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("(no message)");
+        forget_described();
+        let answered_now = self.made.set(None).is_ok();
+        self.completion.notify();
+        tracing::error!(
+            pipeline = %self.key,
+            shaders = ?self.shaders,
+            answered_now,
+            why,
+            "pipeline: making it panicked; it stands as not made"
+        );
+    }
+
+    fn make_unguarded(&self) {
         if self.made.get().is_some() {
             return;
         }
         // The driver's compiler crashed on this pipeline before: never made.
-        if is_bad_key(&self.key) {
+        if is_bad_key(&self.key) || crashed::is_listed(&self.key) {
             SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(
                 pipeline = %self.key,
@@ -891,7 +1007,7 @@ impl Pending {
             }
             let _admit = super::drivercomp::admit(self.demand());
             let _in_flight = InFlight::begin(&self.key, &self.shaders, cached_on_disk);
-            match &self.base {
+            crashed::guard_making(&self.key, &self.shaders, || match &self.base {
                 None => {
                     let graphics = self
                         .graphics
@@ -908,14 +1024,14 @@ impl Pending {
                     }
                     made
                 }
-            }
+            })
         };
         // A graphics pipeline nothing has asked for is made only for its
         // blob (released below), so not at all when its blob is there
         // already (`super::blobs::unless_on_disk` / `super::manifest`).
         OUT_OF_MEMORY.set(false);
         let offline = OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
-        let resident = !offline && self.keep_resident.load(Ordering::Relaxed);
+        let resident = !offline && self.keep_resident.load(Ordering::Relaxed) && preload_card_allows();
         let lazy = self.lazy.load(Ordering::Relaxed);
         let retain_compute = self.computes() && !lazy && keep_compute(&self.key);
         let warming = !retain_compute && !resident && self.asked.load(Ordering::Relaxed) == u64::MAX;
@@ -1008,8 +1124,9 @@ impl Pending {
         }
         let compute = made.is_some() && self.computes() && !self.lazy.load(Ordering::Relaxed);
         let retain_compute = compute && keep_compute(&self.key);
+        let resident_keep = resident && !PRELOAD_CARD.is_stopped();
         let keep = !offline
-            && (made.is_none() || retain_compute || resident || {
+            && (made.is_none() || retain_compute || resident_keep || {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                 let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
                 if !asked {
@@ -3140,6 +3257,7 @@ fn start_post_warm_prebind() {
                         && !p.keep_resident.load(Ordering::Relaxed)
                         && (!blocking_only || !p.is_async_geometry() || p.base.is_some())
                         && !is_bad_key(p.key())
+                        && !crashed::is_listed(p.key())
                         && super::manifest::expected(p.key(), p.entry_scope())
                             .as_deref()
                             .is_some_and(super::blobs::has_blob_on_disk)
@@ -3164,6 +3282,9 @@ fn start_post_warm_prebind() {
         let wait_hi: u64 = if blocking_only { 2 } else { 128 };
         let mut promoted = 0usize;
         for p in candidates {
+            if PRELOAD_CARD.is_stopped() || !preload_card_allows() {
+                break;
+            }
             if crate::host::available_physical_ram().is_some_and(|avail| avail < min_free_ram) {
                 break;
             }
@@ -3283,7 +3404,7 @@ fn listed() {
         });
         if promote_siblings && !used_shader_sets.is_empty() {
             for (sig, p) in sibling_candidates {
-                if kept_resident_total >= cap {
+                if kept_resident_total >= cap || PRELOAD_CARD.is_stopped() {
                     break;
                 }
                 if !p.keep_resident.load(Ordering::Relaxed) && used_shader_sets.contains(&sig) {
@@ -3381,6 +3502,9 @@ pub(super) fn precompile(used_only: bool) -> Result<u64, &'static str> {
         std::thread::sleep(Duration::from_millis(20));
     }
     super::blobs::finish_offline_writes()?;
+    if !crate::host::lost() {
+        note_world_entered_for_tdr();
+    }
     report_warmup(started);
     Ok(FINISHED.load(Ordering::Relaxed))
 }
@@ -3709,6 +3833,7 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 pub fn wait_until_all_made() {
     PHASES_DONE.store(true, Ordering::Release);
     if !WORLD_ENTERED.swap(true, Ordering::AcqRel) {
+        note_world_entered_for_tdr();
         wake_workers_after_hold();
     }
     if !waits() {
@@ -4209,6 +4334,8 @@ fn progress() {
                             loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                             skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                             created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+                            preload_card_stopped = PRELOAD_CARD.is_stopped(),
+                            preload_card_skipped = PRELOAD_CARD.skipped(),
                             "pipelines: every queued one is made, the title gets its input"
                         );
                         if measured::enabled() {
@@ -4231,11 +4358,18 @@ fn progress() {
                 }
             }
             let hold_now = HOLD.load(Ordering::Relaxed);
+            if !WORLD_ENTERED.load(Ordering::Acquire)
+                && crate::host::lost()
+                && (BUSY.load(Ordering::Relaxed) > 0 || WAITING.load(Ordering::Relaxed) > 0)
+            {
+                note_compile_device_lost();
+            }
             if !hold_now
                 && !WORLD_ENTERED.load(Ordering::Relaxed)
                 && crate::hitch::world_frames_drawn() > 0
                 && !WORLD_ENTERED.swap(true, Ordering::AcqRel)
             {
+                note_world_entered_for_tdr();
                 wake_workers_after_hold();
             }
             static OPENING_RECORDED: AtomicBool = AtomicBool::new(false);
@@ -4750,7 +4884,9 @@ impl Queue {
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
-        if prev >= priority {
+        // A worker may have released the pipeline since `queue()` checked `warmed`
+        // (`60-vodka-rdna` `ed80814` / `c69fa9d`).
+        if prev >= priority || (priority == QUEUED && p.warmed.load(Ordering::Relaxed)) {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
@@ -5152,6 +5288,127 @@ fn should_offload_worker_now(holding: bool, boot_prio: bool, priority_only: bool
     !holding && !boot_prio && !priority_only
 }
 
+/// Pipeline compiler worker cap on the run after a pre-world GPU loss / TDR
+/// while compiling pipelines (`62-linkoarts` `65be3a3`, `W11E++-1`). Restores
+/// to normal worker counts once a subsequent run reaches the world.
+const CAUTIOUS_WORKERS: usize = 2;
+const COMPILE_TDR_FILE: &str = "compile-tdr.txt";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CompileTdrState {
+    lost_while_building: bool,
+    in_world: bool,
+}
+
+impl CompileTdrState {
+    fn render(self) -> String {
+        format!(
+            "compile-tdr=1\nlost_while_building={}\nin_world={}\n",
+            u8::from(self.lost_while_building),
+            u8::from(self.in_world),
+        )
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let mut lines = text.lines();
+        if lines.next()?.trim() != "compile-tdr=1" {
+            return None;
+        }
+        let mut out = Self::default();
+        let mut seen = 0u8;
+        for line in lines {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let on = v.trim() == "1";
+            match k.trim() {
+                "lost_while_building" => {
+                    out.lost_while_building = on;
+                    seen |= 1;
+                }
+                "in_world" => {
+                    out.in_world = on;
+                    seen |= 2;
+                }
+                _ => {}
+            }
+        }
+        (seen == 3).then_some(out)
+    }
+}
+
+fn write_compile_tdr_state(dir: &std::path::Path, state: CompileTdrState) {
+    let path = dir.join(COMPILE_TDR_FILE);
+    let tmp = dir.join(format!("{COMPILE_TDR_FILE}.{}.tmp", std::process::id()));
+    let text = state.render();
+    let ok = std::fs::write(&tmp, &text)
+        .and_then(|()| std::fs::rename(&tmp, &path))
+        .or_else(|_| {
+            let _ = std::fs::remove_file(&tmp);
+            std::fs::write(&path, &text)
+        });
+    if let Err(e) = ok {
+        tracing::debug!(file = %path.display(), error = %e, "pipelines: failed to write compile-tdr.txt");
+    }
+}
+
+/// Whether the previous run lost the GPU while compiling pipelines before the
+/// world (`compile-tdr.txt`), sampled once at worker startup before any writes.
+fn previous_lost_while_building() -> bool {
+    static PREVIOUS: OnceLock<bool> = OnceLock::new();
+    *PREVIOUS.get_or_init(|| {
+        super::blobs::dir()
+            .and_then(|dir| std::fs::read_to_string(dir.join(COMPILE_TDR_FILE)).ok())
+            .and_then(|text| CompileTdrState::parse(&text))
+            .is_some_and(|s| s.lost_while_building && !s.in_world)
+    })
+}
+
+/// Records a pre-world GPU device loss while pipelines are compiling so the
+/// next launch throttles compiler workers to [`CAUTIOUS_WORKERS`].
+fn note_compile_device_lost() {
+    static NOTED: AtomicBool = AtomicBool::new(false);
+    if WORLD_ENTERED.load(Ordering::Acquire) || NOTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = previous_lost_while_building();
+    if let Some(dir) = super::blobs::dir() {
+        write_compile_tdr_state(dir, CompileTdrState { lost_while_building: true, in_world: false });
+        tracing::warn!(
+            cautious_workers = CAUTIOUS_WORKERS,
+            "pipelines: GPU device lost while compiling pre-world; next run will throttle compiler workers to {CAUTIOUS_WORKERS} until the world loads"
+        );
+    }
+}
+
+/// Marks that this run reached the world cleanly, clearing any prior pre-world
+/// compile-TDR throttle so the next run restores normal worker counts.
+fn note_world_entered_for_tdr() {
+    static CLEARED: AtomicBool = AtomicBool::new(false);
+    if CLEARED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let was_cautious = previous_lost_while_building();
+    if let Some(dir) = super::blobs::dir()
+        && (was_cautious || dir.join(COMPILE_TDR_FILE).exists())
+    {
+        write_compile_tdr_state(dir, CompileTdrState { lost_while_building: false, in_world: true });
+    }
+}
+
+/// Applies the [`CAUTIOUS_WORKERS`] cap when the previous run TDR'd while
+/// compiling pipelines pre-world, unless the user explicitly configured workers.
+fn apply_cautious_workers(
+    in_play: usize,
+    startup: usize,
+    explicit_workers: bool,
+    lost_while_building: bool,
+) -> (usize, usize) {
+    if !explicit_workers && lost_while_building {
+        (in_play.min(CAUTIOUS_WORKERS), startup.min(CAUTIOUS_WORKERS))
+    } else {
+        (in_play, startup)
+    }
+}
+
 static IN_PLAY_WORKERS: AtomicUsize = AtomicUsize::new(2);
 
 /// Starts the workers ([`worker_count`]) plus the dedicated `urgent-blob`
@@ -5161,8 +5418,6 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         guard_start();
         let mut running = false;
-        let in_play = worker_count();
-        IN_PLAY_WORKERS.store(in_play, Ordering::Relaxed);
         let logical = crate::cpus::usable();
         let explicit_workers = std::env::var_os("LARP_PIPELINE_WORKERS")
             .or_else(|| std::env::var_os("LARP_PRELOAD_THREADS"))
@@ -5171,16 +5426,29 @@ fn workers() -> bool {
         let vendor = crate::host::host().and_then(|h| h.adapter_vendor());
         let ram_mib = crate::host::total_physical_ram().map(|b| b >> 20);
         let offline = OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
-        let startup = startup_worker_count(
+        let raw_in_play = worker_count();
+        let raw_startup = startup_worker_count(
             logical,
             ram_mib,
-            in_play,
+            raw_in_play,
             explicit_workers,
             is_windows_amd_rdna4(),
             vendor,
             offline,
         );
-        let initial_active = if explicit_workers {
+        let cautious = previous_lost_while_building();
+        let (in_play, startup) = apply_cautious_workers(raw_in_play, raw_startup, explicit_workers, cautious);
+        if (in_play, startup) != (raw_in_play, raw_startup) {
+            tracing::info!(
+                in_play,
+                startup,
+                raw_in_play,
+                raw_startup,
+                "host pipeline workers: held to {CAUTIOUS_WORKERS} this run after a pre-world GPU loss during compilation (compile-tdr.txt; restores once a run reaches the world)"
+            );
+        }
+        IN_PLAY_WORKERS.store(in_play, Ordering::Relaxed);
+        let initial_active = if explicit_workers || cautious {
             startup
         } else {
             initial_active_workers(startup, memory_headroom(), offline)
@@ -5716,6 +5984,41 @@ fn glass_resolve_left_out(shaders: &[Arc<Shader>]) -> bool {
     out && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(GLASS_RESOLVE))
 }
 
+/// The alpha prepass pixel program of car lamp lenses (`PS_AlphaPrepass`,
+/// `3f1c61d954b46f31`): on AMD cards its pipelines are left out by default
+/// ([`lens_prepass_left_out`]), removing the "TV static" sparkle on head and
+/// tail lamp lenses (the lens itself is drawn by other programs and stays;
+/// `47-clancy-larp 751ec93`, `ka1qux`, GPL-3.0-or-later). NVIDIA and Intel
+/// cards always draw it. `LARP_AMD_SKIP_LENS_PREPASS=0` keeps it on AMD.
+const AMD_LENS_PREPASS: &str = "3f1c61d954b46f31";
+
+fn lens_prepass_left_out(is_amd: bool, asked: Option<&str>) -> bool {
+    let kept = asked.map(str::trim).is_some_and(|v| {
+        v == "0"
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")
+    });
+    is_amd && !kept
+}
+
+fn amd_lens_left_out(shaders: &[Arc<Shader>]) -> bool {
+    static OUT: OnceLock<bool> = OnceLock::new();
+    let out = *OUT.get_or_init(|| {
+        let is_amd = crate::host::host().is_some_and(|h| h.is_amd());
+        let asked = std::env::var("LARP_AMD_SKIP_LENS_PREPASS").ok();
+        let out = lens_prepass_left_out(is_amd, asked.as_deref());
+        if is_amd {
+            tracing::info!(
+                left_out = out,
+                "pipelines: the lamp lens prepass on this AMD card (LARP_AMD_SKIP_LENS_PREPASS)"
+            );
+        }
+        out
+    });
+    out && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_LENS_PREPASS))
+}
+
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in LARP_LEAVE_OUT");
@@ -5728,6 +6031,9 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     }
     if amd_glass_left_out(shaders) {
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
+    }
+    if amd_lens_left_out(shaders) {
+        return Some("AMD lamp lens alpha prepass sparkle workaround (LARP_AMD_SKIP_LENS_PREPASS=0 keeps it)");
     }
     if !crate::amdgen::car_glass_allowed_for_host()
         && shaders
@@ -6001,12 +6307,97 @@ fn guard_on() -> bool {
 
 const MAX_SLOTS: usize = 128;
 static CRASHED: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX_SLOTS];
+static FAULT_ACCESS: [AtomicUsize; MAX_SLOTS] = [const { AtomicUsize::new(0) }; MAX_SLOTS];
 static FAULT_ADDR: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
 static FAULT_RIP: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
 static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
 static CRASH_EVENT: AtomicUsize = AtomicUsize::new(0);
 static GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ACTIVE_JOBS: Mutex<Vec<Option<Arc<Pending>>>> = Mutex::new(Vec::new());
+
+/// Where `amdxc64.dll` is mapped, `[base, end)`: set once by [`guard_start`]
+/// before the VEH handler is registered, read lock-free in [`compiler_crashed`].
+static AMDXC_BASE: AtomicU64 = AtomicU64::new(0);
+static AMDXC_END: AtomicU64 = AtomicU64::new(0);
+
+/// Windows `ExceptionInformation[0]` access type for a read access violation.
+const ACCESS_VIOLATION_READ: usize = 0;
+/// Windows `ExceptionInformation[0]` access type for a write access violation.
+const ACCESS_VIOLATION_WRITE: usize = 1;
+/// Windows `ExceptionInformation[0]` access type for an execute (DEP) access violation.
+const ACCESS_VIOLATION_EXECUTE: usize = 8;
+/// Exclusive upper bound of the near-null low pages guarded on AMD compiler
+/// read or write faults.
+const GUARD_LOW_PAGE_LIMIT: usize = 0x1_0000;
+/// Documented RDNA2 `amdxc64.dll` indexed-null-write fault address.
+const GUARD_RDNA2_INDEXED_NULL_WRITE_ADDR: usize = 0x2000_000c;
+
+fn fault_access_kind(access: usize) -> &'static str {
+    match access {
+        ACCESS_VIOLATION_READ => "read",
+        ACCESS_VIOLATION_WRITE => "write",
+        ACCESS_VIOLATION_EXECUTE => "execute",
+        _ => "unknown",
+    }
+}
+
+/// The range `amdxc64.dll` is mapped at, if it is loaded.
+fn amdxc_range() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::ProcessStatus::{K32GetModuleInformation, MODULEINFO};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let name: Vec<u16> = "amdxc64.dll".encode_utf16().chain([0]).collect();
+    // SAFETY: a NUL-terminated module name; if loaded it remains resident with
+    // the D3D12 device and the query only populates `info`.
+    unsafe {
+        let module = GetModuleHandleW(name.as_ptr());
+        if module.is_null() {
+            return None;
+        }
+        let mut info: MODULEINFO = std::mem::zeroed();
+        if K32GetModuleInformation(
+            GetCurrentProcess(),
+            module,
+            &mut info,
+            std::mem::size_of::<MODULEINFO>() as u32,
+        ) == 0
+        {
+            return None;
+        }
+        let base = info.lpBaseOfDll as u64;
+        Some((base, base.saturating_add(u64::from(info.SizeOfImage))))
+    }
+}
+
+/// Parking a worker can strand driver locks (`02-larpcity 60f796cda`, `#213`,
+/// `ExzoTikStyle`, GPL-3.0-or-later; adapted from `funkyraptorzz/funk-larp 7000d312`).
+/// Inside `amdxc64.dll` on an active guarded worker slot, handle only:
+/// - near-null low-page reads or writes (`addr < 0x10000`, access read `0` or write `1`), or
+/// - writes (`access == 1`) at the documented RDNA2 indexed-null-write address (`0x2000_000c`).
+///
+/// All other faults continue to the next exception handler.
+fn is_guarded_fault(
+    record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD,
+    rip: u64,
+    amdxc: (u64, u64),
+    slot: usize,
+) -> bool {
+    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+    if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+        || record.NumberParameters < 2
+        || !(amdxc.0..amdxc.1).contains(&rip)
+        || slot >= MAX_SLOTS
+    {
+        return false;
+    }
+    let access = record.ExceptionInformation[0];
+    let addr = record.ExceptionInformation[1];
+    let near_null_data_access =
+        addr < GUARD_LOW_PAGE_LIMIT && matches!(access, ACCESS_VIOLATION_READ | ACCESS_VIOLATION_WRITE);
+    let rdna2_indexed_null_write =
+        access == ACCESS_VIOLATION_WRITE && addr == GUARD_RDNA2_INDEXED_NULL_WRITE_ADDR;
+    near_null_data_access || rdna2_indexed_null_write
+}
 
 thread_local! {
     static WORKER_SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
@@ -6050,6 +6441,17 @@ fn guard_start() {
         return;
     }
     ONCE.call_once(|| {
+        // Only AMD's D3D12 compiler (`amdxc64.dll`) is guarded here; on other
+        // vendors or Wine/vkd3d nothing is intercepted so unrelated faults
+        // cannot strand driver locks (`02-larpcity 60f796cda`).
+        let Some((base, end)) = amdxc_range() else {
+            tracing::info!(
+                "the driver's compiler guard is not installed: amdxc64.dll is not loaded (not an AMD D3D12 driver)"
+            );
+            return;
+        };
+        AMDXC_BASE.store(base, Ordering::Relaxed);
+        AMDXC_END.store(end, Ordering::Release);
         // SAFETY: an unnamed auto-reset event, no security attributes.
         let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
         if event.is_null() {
@@ -6074,28 +6476,28 @@ fn guard_start() {
 unsafe extern "system" fn compiler_crashed(
     info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
 ) -> i32 {
-    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_SEARCH;
     use windows_sys::Win32::System::Threading::{SetEvent, Sleep};
-    // SAFETY: the system passes a live record.
+    // SAFETY: Windows passes a live exception record and context to the handler.
     unsafe {
         let record = &*(*info).ExceptionRecord;
-        // Not restricted to `< 0x10000`: RDNA2 `amdxc64.dll` also faults on indexed writes
-        // off a null pointer such as `0x2000000c` (`12-funk-larp 7000d312`).
-        if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || record.NumberParameters < 2 {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
         if !COMPILING.try_with(|c| c.get()).unwrap_or(false) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
+        #[cfg(target_arch = "x86_64")]
+        let rip = (*(*info).ContextRecord).Rip;
+        #[cfg(not(target_arch = "x86_64"))]
+        let rip = 0;
+        let end = AMDXC_END.load(Ordering::Acquire);
+        let amdxc = (AMDXC_BASE.load(Ordering::Relaxed), end);
         let slot = WORKER_SLOT.try_with(|s| s.get()).unwrap_or(usize::MAX);
-        if slot >= MAX_SLOTS {
+        if !is_guarded_fault(record, rip, amdxc, slot) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let _ = COMPILING.try_with(|c| c.set(false));
+        FAULT_ACCESS[slot].store(record.ExceptionInformation[0], Ordering::Relaxed);
         FAULT_ADDR[slot].store(record.ExceptionInformation[1] as u64, Ordering::Relaxed);
-        #[cfg(target_arch = "x86_64")]
-        FAULT_RIP[slot].store((*(*info).ContextRecord).Rip, Ordering::Relaxed);
+        FAULT_RIP[slot].store(rip, Ordering::Relaxed);
         CRASHED[slot].store(true, Ordering::Release);
         let event = CRASH_EVENT.load(Ordering::Acquire);
         if event != 0 {
@@ -6149,9 +6551,11 @@ fn lost(slot: usize) {
         return;
     };
     let parked = GUARD_CAUGHT.fetch_add(1, Ordering::Relaxed) + 1;
+    let access = FAULT_ACCESS[slot].load(Ordering::Relaxed);
     tracing::error!(
         key = p.key(),
         shaders = ?p.shaders,
+        access = format_args!("{} ({access})", fault_access_kind(access)),
         rip = format_args!("{:#x}", FAULT_RIP[slot].load(Ordering::Relaxed)),
         address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
         "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced (LARP_COMPILER_GUARD=0: not caught)"
@@ -6929,5 +7333,151 @@ mod tests {
         assert_eq!(default_prebind_mode(Some(64)), PrebindMode::All);
         set_nv_shader_heap_mb(None);
         assert_eq!(default_prebind_mode(Some(64)), PrebindMode::All);
+    }
+
+    #[test]
+    fn compiler_guard_matches_only_amdxc_near_null_rw_and_rdna2_indexed_write() {
+        use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, NTSTATUS};
+        use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
+
+        const AMDXC: (u64, u64) = (0x7ff0_0000_0000, 0x7ff0_0100_0000);
+        let av = |access: usize, addr: usize| {
+            let mut rec = EXCEPTION_RECORD {
+                ExceptionCode: EXCEPTION_ACCESS_VIOLATION as NTSTATUS,
+                NumberParameters: 2,
+                ..Default::default()
+            };
+            rec.ExceptionInformation[0] = access;
+            rec.ExceptionInformation[1] = addr;
+            rec
+        };
+        let rip = AMDXC.0 + 0xd5aab0;
+        // Near-null low-page reads/writes and RDNA2 0x2000_000c write match.
+        assert!(is_guarded_fault(&av(0, 0), rip, AMDXC, 0));
+        assert!(is_guarded_fault(&av(0, 0xffff), rip, AMDXC, 0));
+        assert!(is_guarded_fault(&av(1, 0), rip, AMDXC, 0));
+        assert!(is_guarded_fault(&av(1, 0xffff), rip, AMDXC, 0));
+        assert!(is_guarded_fault(&av(1, 0x2000_000c), rip, AMDXC, MAX_SLOTS - 1));
+        // Execute/unknown/high/neighbors/read-at-0x2000_000c pass through.
+        assert!(!is_guarded_fault(&av(8, 8), rip, AMDXC, 0));
+        assert!(!is_guarded_fault(&av(2, 8), rip, AMDXC, 0));
+        assert!(!is_guarded_fault(&av(0, 0x1_0000), rip, AMDXC, 0));
+        assert!(!is_guarded_fault(&av(1, 0x1_0000), rip, AMDXC, 0));
+        assert!(!is_guarded_fault(&av(0, 0x2000_000c), rip, AMDXC, 0));
+        assert!(!is_guarded_fault(&av(1, 0x2000_000b), rip, AMDXC, 0));
+        assert!(!is_guarded_fault(&av(1, 0x2000_000d), rip, AMDXC, 0));
+        assert!(!is_guarded_fault(&av(1, 0x1234_5678), rip, AMDXC, 0));
+        // Outside amdxc64, invalid slot, non-AV, or too few params pass through.
+        assert!(!is_guarded_fault(&av(1, 8), AMDXC.0 - 1, AMDXC, 0));
+        assert!(!is_guarded_fault(&av(1, 8), AMDXC.1, AMDXC, 0));
+        assert!(!is_guarded_fault(&av(1, 8), rip, (0, 0), 0));
+        assert!(!is_guarded_fault(&av(1, 8), rip, AMDXC, MAX_SLOTS));
+        let mut non_av = av(1, 8);
+        non_av.ExceptionCode = EXCEPTION_BREAKPOINT as NTSTATUS;
+        assert!(!is_guarded_fault(&non_av, rip, AMDXC, 0));
+        let mut short = av(1, 8);
+        short.NumberParameters = 1;
+        assert!(!is_guarded_fault(&short, rip, AMDXC, 0));
+        assert_eq!(fault_access_kind(0), "read");
+        assert_eq!(fault_access_kind(1), "write");
+        assert_eq!(fault_access_kind(8), "execute");
+        assert_eq!(fault_access_kind(99), "unknown");
+    }
+
+    #[test]
+    fn pending_make_panic_answers_none_and_wakes_waiter() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let waiter_p = Arc::clone(&p);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let started = Instant::now();
+            entered_tx.send(()).unwrap();
+            waiter_p.completion.wait(started, Duration::from_secs(5), || waiter_p.made.get().is_some());
+            waiter_p.made.get().is_some_and(Option::is_none)
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        p.guarded(|| panic!("simulated translator panic"));
+        assert!(p.made.get().is_some_and(Option::is_none));
+        assert!(waiter.join().unwrap(), "waiter must wake and observe None after make panic");
+    }
+
+    #[test]
+    fn amd_lens_prepass_left_out_on_amd_only_unless_kept() {
+        assert!(lens_prepass_left_out(true, None));
+        assert!(lens_prepass_left_out(true, Some("1")));
+        assert!(lens_prepass_left_out(true, Some("")));
+        assert!(!lens_prepass_left_out(true, Some("0")));
+        assert!(!lens_prepass_left_out(true, Some(" off ")));
+        assert!(!lens_prepass_left_out(true, Some("false")));
+        assert!(!lens_prepass_left_out(true, Some("NO")));
+        assert!(!lens_prepass_left_out(false, None));
+        assert!(!lens_prepass_left_out(false, Some("1")));
+    }
+
+    #[test]
+    fn released_pipeline_skips_late_warmup_but_accepts_a_draw() {
+        let mut queue = Queue::new();
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        assert_eq!(queue.push(&p, QUEUED), Some(true));
+        let (popped, requested) = queue.pop(0, true).unwrap();
+        assert!(!requested);
+        assert!(Arc::ptr_eq(&popped, &p));
+
+        // Simulate worker releasing an unasked pipeline after another producer passed `queue()`'s fast check.
+        assert!(!p.warmed.load(Ordering::Relaxed));
+        p.warmed.store(true, Ordering::Relaxed);
+        p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+
+        assert_eq!(queue.push(&p, QUEUED), None);
+        assert!(queue.pop(0, true).is_none());
+
+        // First real draw must still be accepted ahead of background work.
+        assert_eq!(queue.push(&p, REQUESTED), Some(true));
+        let (popped_req, is_req) = queue.pop(0, true).unwrap();
+        assert!(is_req);
+        assert!(Arc::ptr_eq(&popped_req, &p));
+    }
+
+    #[test]
+    fn preloads_stop_at_six_tenths_of_the_card_budget() {
+        const GIB: u64 = 1 << 30;
+        let budget = 71 * GIB / 10;
+        let ceiling = budget / 10 * PRELOAD_CARD_TENTHS;
+        assert!(card_allows_preload(Some((budget, 2 * GIB))));
+        assert!(card_allows_preload(Some((budget, ceiling))));
+        assert!(!card_allows_preload(Some((budget, ceiling + 1))));
+        assert!(!card_allows_preload(Some((budget, budget))));
+        assert_eq!(budget / 10 * 8 - ceiling, budget / 10 * 2);
+        assert!(card_allows_preload(None));
+        assert!(card_allows_preload(Some((0, 100))));
+
+        let guard = PreloadCardGuard::new();
+        assert!(guard.allows(|| Some((budget, ceiling))));
+        assert!(!guard.is_stopped());
+        // Next checks before sample stride pass without sampling; at stride, over-ceiling latches stop.
+        for _ in 1..PRELOAD_CARD_SAMPLE_STRIDE {
+            assert!(guard.allows(|| Some((budget, budget))));
+        }
+        assert!(!guard.allows(|| Some((budget, ceiling + 1))));
+        assert!(guard.is_stopped());
+        assert_eq!(guard.skipped(), 1);
+        // Once stopped, stays latched without calling sampler.
+        assert!(!guard.allows(|| Some((budget, 0))));
+        assert_eq!(guard.skipped(), 2);
+    }
+
+    #[test]
+    fn compile_tdr_state_and_cautious_worker_cap() {
+        let lost = CompileTdrState { lost_while_building: true, in_world: false };
+        assert_eq!(CompileTdrState::parse(&lost.render()), Some(lost));
+        let world = CompileTdrState { lost_while_building: false, in_world: true };
+        assert_eq!(CompileTdrState::parse(&world.render()), Some(world));
+        assert_eq!(CompileTdrState::parse("compile-tdr=1\nlost_while_building=1\n"), None);
+        assert_eq!(CompileTdrState::parse("bogus"), None);
+
+        assert_eq!(apply_cautious_workers(8, 16, false, true), (CAUTIOUS_WORKERS, CAUTIOUS_WORKERS));
+        assert_eq!(apply_cautious_workers(1, 2, false, true), (1, CAUTIOUS_WORKERS));
+        assert_eq!(apply_cautious_workers(8, 16, false, false), (8, 16));
+        assert_eq!(apply_cautious_workers(8, 16, true, true), (8, 16));
     }
 }

@@ -3166,8 +3166,8 @@ pub(crate) fn writing(at: usize, len: usize) -> Writing {
     Writing(at, len)
 }
 
-/// Our write into title memory that [`writing`] opened: dropped once the
-/// bytes are in.
+/// Our write into title memory that [`writing`] or [`our_write`] opened:
+/// dropped once the bytes are in.
 pub(crate) struct Writing(usize, usize);
 
 impl Drop for Writing {
@@ -3194,12 +3194,19 @@ fn write_begins(at: usize, len: usize) {
     unobserve(at, end);
 }
 
+#[cfg(test)]
+static WRITE_TOLD_HOOK: Mutex<Option<Box<dyn FnMut(usize, usize) + Send>>> = Mutex::new(None);
+
 /// A write of ours into title memory `[at, at + len)` is done (after
-/// [`write_begins`]): the consumers that take the bytes at their own pace
-/// are told. Each reads title memory when it acts, so told before the bytes
-/// are in, one that acts meanwhile takes them half written and nothing
-/// tells it again.
+/// [`write_begins`] or [`our_write`]): the consumers that take the bytes at
+/// their own pace are told. Each reads title memory when it acts, so told
+/// before the bytes are in, one that acts meanwhile takes them half written
+/// and nothing tells it again.
 fn write_told(at: usize, len: usize) {
+    #[cfg(test)]
+    if let Some(hook) = WRITE_TOLD_HOOK.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        hook(at, len);
+    }
     // Textures of the title's events (`crate::texevents`) there: counted, and
     // uploaded again.
     crate::texevents::ours(at, len);
@@ -3229,23 +3236,21 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
     // Buffer objects of `crate::bufobj`'s class there leave it.
     crate::bufobj::layer_writes(at, len);
     let end = at.saturating_add(len);
-    let _stripes = lock_block_stripes(at, end);
-    let mut g = guards_mut();
-    open(&mut g, at, end);
-    #[cfg(feature = "diagnostics")]
-    unobserve(at, end);
-    let r = write();
-    drop(g);
-    drop(_stripes);
-    // Textures of the title's events (`crate::texevents`) there: what the
-    // card wrote through a view of the memory is in title memory only now,
-    // so they are counted and uploaded again, as for [`writing`]. Notify after
-    // `write()` lands and locks are released so a concurrent upload cannot
-    // observe half-written memory (`12-funk-larp f0e5e5c` / `37-legend c6d629b`,
-    // fixafail, GPL-3.0-or-later).
-    crate::texevents::ours(at, len);
-    // In the heap fed in the card's memory: the bytes go up to it too.
-    crate::heapfeed::layer_wrote(at, len);
+    // Consumers that read title memory asynchronously (`crate::texevents`,
+    // `crate::heapfeed`): told on drop AFTER the inner block releases `GUARDS`
+    // and block stripes, on both normal return and unwind (`write()` is not
+    // transactional, so partial writes must still be reported; `02-larpcity 57493b7c5`,
+    // `#207`, `ExzoTikStyle`, GPL-3.0-or-later).
+    let _told = Writing(at, len);
+    let r = {
+        let _stripes = lock_block_stripes(at, end);
+        let mut g = guards_mut();
+        open(&mut g, at, end);
+        #[cfg(feature = "diagnostics")]
+        unobserve(at, end);
+        write()
+    };
+    drop(_told);
     r
 }
 
@@ -4685,5 +4690,52 @@ mod watch_tests {
         }
         assert!(pb.is_empty());
         assert!(pb.iter().next().is_none());
+    }
+
+    #[test]
+    fn our_write_notifies_after_guards_release_on_return_and_unwind() {
+        static TEST_LOCK: Mutex<()> = Mutex::new(());
+        struct HookReset;
+        impl Drop for HookReset {
+            fn drop(&mut self) {
+                *WRITE_TOLD_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let events = std::sync::Arc::new(Mutex::new(Vec::<(usize, usize, bool)>::new()));
+        let events_hook = std::sync::Arc::clone(&events);
+        *WRITE_TOLD_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move |at, len| {
+            // Re-acquiring `guards_mut()` inside `write_told` proves `GUARDS` and
+            // stripes were already released before notifications run.
+            let _g = guards_mut();
+            events_hook.lock().unwrap_or_else(|e| e.into_inner()).push((at, len, true));
+        }));
+        let _reset = HookReset;
+
+        let mut buf = [0x11u8; 64];
+        let at = buf.as_ptr() as usize;
+        let ret = our_write(at, buf.len(), || {
+            assert!(events.lock().unwrap().is_empty(), "must not notify mid-write");
+            buf.fill(0xAA);
+            42u32
+        });
+        assert_eq!(ret, 42);
+        assert_eq!(*events.lock().unwrap(), vec![(at, 64, true)]);
+
+        events.lock().unwrap().clear();
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            our_write(at, buf.len(), || {
+                buf[..32].fill(0xBB);
+                panic!("partial write unwind");
+            });
+        }));
+        assert!(panic_res.is_err());
+        assert_eq!(&buf[..32], &[0xBB; 32]);
+        assert_eq!(&buf[32..], &[0xAA; 32]);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![(at, 64, true)],
+            "partial write unwind must still notify consumers once with zero locks held"
+        );
     }
 }

@@ -19,6 +19,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
+use windows::Win32::Foundation::{S_FALSE, S_OK};
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::{GUID, HRESULT, Interface};
@@ -156,13 +157,75 @@ impl Drop for Api {
 static WANTED: AtomicBool = AtomicBool::new(false);
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static GIVEN: AtomicU32 = AtomicU32::new(NONE);
+static ASKED: AtomicBool = AtomicBool::new(false);
 static PACED: AtomicU64 = AtomicU64::new(0);
 static GIVING: Mutex<()> = Mutex::new(());
 static HOOKED: AtomicBool = AtomicBool::new(false);
 
+const NONE: u32 = u32::MAX;
+/// Consecutive `MODE_ON` refusals tolerated before stopping retries until
+/// Anti-Lag 2 is toggled off and back on (`02-larpcity 29b2e61cd`, `#237`).
+const MAX_ENABLE_REFUSALS: u32 = 3;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RefusalState {
+    epoch: u64,
+    count: u32,
+    last_hr: Option<HRESULT>,
+}
+
+impl RefusalState {
+    fn reset(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.count = 0;
+        self.last_hr = None;
+    }
+
+    fn clear_refusals(&mut self) {
+        self.count = 0;
+        self.last_hr = None;
+    }
+
+    fn record(&mut self, hr: HRESULT) -> bool {
+        let was_capped = self.is_capped();
+        self.count = self.count.saturating_add(1).min(MAX_ENABLE_REFUSALS);
+        self.last_hr = Some(hr);
+        !was_capped && self.is_capped()
+    }
+
+    fn is_capped(&self) -> bool {
+        self.count >= MAX_ENABLE_REFUSALS
+    }
+
+    fn capped_hr(&self) -> Option<HRESULT> {
+        self.is_capped().then_some(self.last_hr).flatten()
+    }
+}
+
+/// Tracks consecutive refused enable attempts and the last refusal `HRESULT`.
+/// Lock order: `GIVING` then `REFUSAL`. Never hold `REFUSAL` across driver calls.
+static REFUSAL: Mutex<RefusalState> = Mutex::new(RefusalState {
+    epoch: 0,
+    count: 0,
+    last_hr: None,
+});
+
+fn set_wanted(on: bool, wanted: &AtomicBool, refusal: &Mutex<RefusalState>) {
+    let mut state = refusal.lock().unwrap_or_else(PoisonError::into_inner);
+    if wanted.swap(on, Relaxed) != on {
+        state.reset();
+    }
+}
+
+fn enable_refusal_reason(hr: HRESULT) -> String {
+    format!("driver refused Anti-Lag 2 initialization ({hr:?})")
+}
+
 /// Enables or disables AMD Anti-Lag 2 (from settings / F10 menu).
+/// Toggling resets any accumulated enable refusal cap for a fresh 3-attempt window.
 pub fn set(on: bool) {
-    WANTED.store(on, Relaxed);
+    set_wanted(on, &WANTED, &REFUSAL);
 }
 
 pub fn wanted() -> bool {
@@ -208,21 +271,17 @@ fn create(device: &ID3D12Device) -> Result<Api, String> {
     let mut out = std::ptr::null_mut();
     // SAFETY: live device, IID, and local out slot.
     let hr = unsafe { create(device.as_raw(), &IID_ANTI_LAG, &mut out) };
-    if hr.is_err() || out.is_null() {
+    if hr != S_OK || out.is_null() {
         return Err(format!("the driver gave no IAmdExtAntiLagApi ({hr:?})"));
     }
-    let api = Api {
+    // Keep the initial mode update out of `API`'s `OnceLock` so transient
+    // refusals retry up to `MAX_ENABLE_REFUSALS` times in `tick_start()`
+    // (`02-larpcity 29b2e61cd`).
+    Ok(Api {
         raw: out,
         enabled: AtomicBool::new(false),
         _max_fps: AtomicU32::new(0),
-    };
-    let hr = api.update(Some(&mut ApiDataV1::mode(MODE_OFF)));
-    if hr.is_err() {
-        return Err(format!(
-            "the driver refused Anti-Lag 2's initialization ({hr:?})"
-        ));
-    }
-    Ok(api)
+    })
 }
 
 fn api(make: bool) -> Option<&'static Api> {
@@ -247,64 +306,121 @@ fn api(make: bool) -> Option<&'static Api> {
 /// Costs one relaxed atomic load when disabled.
 pub fn tick_start() {
     let wanted = WANTED.load(Relaxed);
-    if !wanted && !ENABLED.load(Relaxed) {
+    if !wanted && GIVEN.load(Relaxed) != MODE_ON {
         return;
     }
     let run = should_run(wanted, generating_fg(), with_fg());
     let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
-    let was = ENABLED.load(Relaxed);
-    if !run && !was {
-        return;
-    }
     let Some(api) = api(run) else {
         return;
     };
-    if run != was {
-        let hr = api.update(Some(&mut ApiDataV1::mode(if run {
-            MODE_ON
-        } else {
-            MODE_OFF
-        })));
-        if hr.is_err() {
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| {
-                tracing::warn!(
-                    ?hr,
-                    run,
-                    "Anti-Lag 2: the driver refused a mode change (said once)"
-                )
-            });
-            return;
-        }
-        ENABLED.store(run, Relaxed);
-        api.enabled.store(run, Relaxed);
-        if wanted {
-            tracing::info!(
-                "Anti-Lag 2 {}",
-                if run {
-                    "on"
-                } else {
-                    "paused while frames are generated"
-                }
-            );
-        } else {
-            tracing::info!("Anti-Lag 2 off");
-        }
-        if !run {
-            return;
-        }
-    }
-    let hr = api.update(None);
-    if hr.is_err() {
+    let hr = update_tick(
+        wanted,
+        run,
+        &GIVEN,
+        &ASKED,
+        &ENABLED,
+        Some(&api.enabled),
+        &PACED,
+        &REFUSAL,
+        |data| api.update(data),
+    );
+    if hr != S_OK {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
                 ?hr,
-                "Anti-Lag 2: the driver refused a frame's update (said once)"
+                run,
+                "Anti-Lag 2: the driver refused a tick's update (said once)"
             )
         });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_tick(
+    wanted: bool,
+    run: bool,
+    given: &AtomicU32,
+    asked: &AtomicBool,
+    enabled: &AtomicBool,
+    api_enabled: Option<&AtomicBool>,
+    paced: &AtomicU64,
+    refusal: &Mutex<RefusalState>,
+    mut update: impl FnMut(Option<&mut ApiDataV1>) -> HRESULT,
+) -> HRESULT {
+    if !wanted {
+        let mut state = refusal.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.count != 0 || state.last_hr.is_some() {
+            state.reset();
+        }
+    }
+    let previous = given.load(Relaxed);
+    if !run && previous != MODE_ON {
+        return S_OK;
+    }
+    let mode = if run { MODE_ON } else { MODE_OFF };
+    // Require exact `S_OK` (not `!hr.is_err()`, avoiding `S_FALSE` misread per
+    // `ffx_antilag2_dx12.h`) on mode changes, capping consecutive `MODE_ON`
+    // refusals at `MAX_ENABLE_REFUSALS` (`02-larpcity 29b2e61cd`, `#237`).
+    if previous != mode {
+        let seen_epoch = if mode == MODE_ON {
+            let state = refusal.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.is_capped() {
+                return S_OK;
+            }
+            Some(state.epoch)
+        } else {
+            None
+        };
+        let hr = update(Some(&mut ApiDataV1::mode(mode)));
+        if hr != S_OK {
+            if let Some(epoch) = seen_epoch {
+                let newly_capped = {
+                    let mut state = refusal.lock().unwrap_or_else(PoisonError::into_inner);
+                    state.epoch == epoch && state.record(hr)
+                };
+                if newly_capped {
+                    tracing::info!(
+                        "Anti-Lag 2: stopping enable retries after {MAX_ENABLE_REFUSALS} consecutive refused attempts ({hr:?}); toggle off and on to retry"
+                    );
+                }
+            }
+            return hr;
+        }
+        if let Some(epoch) = seen_epoch {
+            let mut state = refusal.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.epoch == epoch {
+                state.clear_refusals();
+            }
+        }
+        if previous == NONE {
+            tracing::info!("Anti-Lag 2 active");
+        } else if wanted != asked.load(Relaxed) {
+            tracing::info!("Anti-Lag 2 {}", if run { "on" } else { "off" });
+        } else {
+            tracing::info!(
+                "Anti-Lag 2: frame generation {}",
+                if run { "stopped, on again" } else { "started, off" }
+            );
+        }
+        asked.store(wanted, Relaxed);
+        given.store(mode, Relaxed);
+        enabled.store(run, Relaxed);
+        if let Some(flag) = api_enabled {
+            flag.store(run, Relaxed);
+        }
+        if !run {
+            return S_OK;
+        }
+    }
+    // Null pacing update accepts both `S_OK` and `S_FALSE` per AMD SDK.
+    let hr = update(None);
+    if hr == S_OK || hr == S_FALSE {
+        paced.fetch_add(1, Relaxed);
+        S_OK
     } else {
-        PACED.fetch_add(1, Relaxed);
+        hr
     }
 }
 
@@ -380,7 +496,10 @@ pub fn panel_status() -> Option<(State, u64)> {
     if !WANTED.load(Relaxed) {
         return None;
     }
-    if !HOOKED.load(Relaxed) || matches!(API.get(), Some(Err(_))) {
+    if !HOOKED.load(Relaxed)
+        || matches!(API.get(), Some(Err(_)))
+        || REFUSAL.lock().unwrap_or_else(PoisonError::into_inner).capped_hr().is_some()
+    {
         return Some((State::Unavailable, 0));
     }
     if ENABLED.load(Relaxed) {
@@ -392,33 +511,57 @@ pub fn panel_status() -> Option<(State, u64)> {
     }
 }
 
-/// Status string for the F10 settings menu.
-pub fn status() -> String {
-    if !HOOKED.load(Relaxed) {
+fn status_for(
+    hooked: bool,
+    wanted: bool,
+    amd: bool,
+    api_state: Option<Result<(), &str>>,
+    enabled: bool,
+    generating: bool,
+    allow_fg: bool,
+    paced: u64,
+    refusal: &Mutex<RefusalState>,
+) -> String {
+    if !hooked {
         return "Not available: the game tick hook is not in place for this executable.".to_owned();
     }
-    if let Some(Err(why)) = API.get() {
+    if let Some(Err(why)) = api_state {
         return format!("Unavailable: {why}.");
     }
-    if !WANTED.load(Relaxed) {
-        return if amd_card() {
+    if !wanted {
+        return if amd {
             "Off. Applies at the next game tick.".to_owned()
         } else {
             "Off (AMD Radeon GPUs only).".to_owned()
         };
     }
-    if ENABLED.load(Relaxed) {
-        let with = if generating_fg() {
-            " with frame generation"
-        } else {
-            ""
-        };
-        format!("On{with}: {} frames paced.", PACED.load(Relaxed))
-    } else if generating_fg() && !with_fg() {
+    if let Some(hr) = refusal.lock().unwrap_or_else(PoisonError::into_inner).capped_hr() {
+        return format!("Unavailable: {}.", enable_refusal_reason(hr));
+    }
+    if enabled {
+        let with = if generating { " with frame generation" } else { "" };
+        format!("On{with}: {paced} frames paced.")
+    } else if generating && !allow_fg {
         "Paused while frame generation runs (LARP_ANTILAG2_FG=0).".to_owned()
     } else {
         "On from the next game tick (not in menus or loading screens).".to_owned()
     }
+}
+
+/// Status string for the F10 settings menu.
+pub fn status() -> String {
+    let api_state = API.get().map(|res| res.as_ref().map(|_| ()).map_err(String::as_str));
+    status_for(
+        HOOKED.load(Relaxed),
+        WANTED.load(Relaxed),
+        amd_card(),
+        api_state,
+        ENABLED.load(Relaxed),
+        generating_fg(),
+        with_fg(),
+        PACED.load(Relaxed),
+        &REFUSAL,
+    )
 }
 
 #[cfg(test)]
@@ -470,5 +613,81 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ApiDataV1, control_len), 24);
         assert_eq!(std::mem::offset_of!(ApiDataV1, max_fps), 28);
         assert_eq!(MODE_OFF, 2);
+    }
+
+    #[test]
+    fn settings_require_s_ok_pacing_accepts_s_false_and_refusals_cap_at_three() {
+        use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL};
+
+        let wanted = AtomicBool::new(false);
+        let given = AtomicU32::new(NONE);
+        let asked = AtomicBool::new(false);
+        let enabled = AtomicBool::new(false);
+        let paced = AtomicU64::new(0);
+        let refusal = Mutex::new(RefusalState::default());
+
+        // `S_FALSE` on `MODE_ON` is treated as a refusal (not accepted), while `S_FALSE` on pacing succeeds.
+        set_wanted(true, &wanted, &refusal);
+        let mut calls = Vec::new();
+        let hr = update_tick(true, true, &given, &asked, &enabled, None, &paced, &refusal, |d| {
+            calls.push(d.map(|v| v.mode));
+            S_FALSE
+        });
+        assert_eq!(hr, S_FALSE);
+        assert_eq!(calls, [Some(MODE_ON)]);
+        assert_eq!(given.load(Relaxed), NONE);
+        assert!(!enabled.load(Relaxed));
+
+        // Succeeding before the 3-refusal cap clears refusal count and paces with S_FALSE.
+        calls.clear();
+        let hr = update_tick(true, true, &given, &asked, &enabled, None, &paced, &refusal, |d| {
+            calls.push(d.as_ref().map(|v| v.mode));
+            if d.is_some() { S_OK } else { S_FALSE }
+        });
+        assert_eq!(hr, S_OK);
+        assert_eq!(calls, [Some(MODE_ON), None]);
+        assert_eq!(given.load(Relaxed), MODE_ON);
+        assert!(enabled.load(Relaxed));
+        assert_eq!(paced.load(Relaxed), 1);
+
+        // Turn off, then refuse MODE_ON 3 times to hit the cap and surface HRESULT in status().
+        let hr = update_tick(false, false, &given, &asked, &enabled, None, &paced, &refusal, |d| {
+            assert_eq!(d.map(|v| v.mode), Some(MODE_OFF));
+            S_OK
+        });
+        assert_eq!(hr, S_OK);
+        assert_eq!(given.load(Relaxed), MODE_OFF);
+        assert!(!enabled.load(Relaxed));
+        set_wanted(false, &wanted, &refusal);
+        set_wanted(true, &wanted, &refusal);
+        for _ in 0..MAX_ENABLE_REFUSALS {
+            let hr = update_tick(true, true, &given, &asked, &enabled, None, &paced, &refusal, |d| {
+                assert_eq!(d.map(|v| v.mode), Some(MODE_ON));
+                E_NOTIMPL
+            });
+            assert_eq!(hr, E_NOTIMPL);
+        }
+        // Further ticks do not call the driver; redundant set(true) preserves the cap.
+        set_wanted(true, &wanted, &refusal);
+        calls.clear();
+        let hr = update_tick(true, true, &given, &asked, &enabled, None, &paced, &refusal, |d| {
+            calls.push(d.map(|v| v.mode));
+            S_OK
+        });
+        assert_eq!(hr, S_OK);
+        assert!(calls.is_empty());
+        let st = status_for(true, true, true, Some(Ok(())), false, false, true, 0, &refusal);
+        assert!(st.contains(&format!("{E_NOTIMPL:?}")), "status must surface refusal HRESULT: {st}");
+        assert!(st.contains("driver refused Anti-Lag 2 initialization"), "{st}");
+
+        // Toggling off and back on resets the cap for a fresh retry window.
+        set_wanted(false, &wanted, &refusal);
+        set_wanted(true, &wanted, &refusal);
+        let hr = update_tick(true, true, &given, &asked, &enabled, None, &paced, &refusal, |_| E_FAIL);
+        assert_eq!(hr, E_FAIL);
+        let hr = update_tick(true, true, &given, &asked, &enabled, None, &paced, &refusal, |_| S_OK);
+        assert_eq!(hr, S_OK);
+        assert!(enabled.load(Relaxed));
+        assert_eq!(refusal.lock().unwrap().count, 0);
     }
 }
