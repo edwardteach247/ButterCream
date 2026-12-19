@@ -46,11 +46,11 @@
 //! 3. **Alias-safe `SYNC_SPLIT` hoisting helpers ([`can_split_across`], [`hoist_split_pair`]):**
 //!    - Uses `discard_zero::{Span, meet}` (respecting `committed_span` and `pooled_span`
 //!      without re-introducing slab-wide `apply_side_effects_after` splits from pre-`372fa7e`).
-//! 4. **RTAS / `SYNC_RAYTRACING` evaluation & `BeginRenderPass` scaffolding:**
-//!    - [`narrow_rtas_sync`] documents exact `BUILD_RTAS` / `COPY_RTAS` / `RAYTRACING` scoping
-//!      for future `rtpar.rs` integration (note: `rtpar::post_global` currently always emits
-//!      `SYNC_ALL_SHADING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COPY` on Direct lists and
-//!      settles separately from `loom::Pending`).
+//! 4. **RTAS / `SYNC_RAYTRACING` narrowing & `BeginRenderPass` scaffolding:**
+//!    - [`narrow_rtas_sync`] is wired directly into `rtpar::post_global` and `rtpar::settled_global`,
+//!      replacing unnecessary `SYNC_ALL` RTAS handoff drains with exact `SYNC_BUILD_RTAS` /
+//!      `SYNC_COPY_RTAS` / `SYNC_RAYTRACING` scopes while preserving Wave B (`4dae749`)
+//!      compute-list `SYNC_RAYTRACING` invariants.
 //!    - [`begin_render_pass_if_supported`] / [`end_render_pass_if_active`] are strictly gated
 //!      on `render_passes_tier >= 1` (guaranteed no-op on RTX 3080 Ti `render_passes_tier == 0`).
 
@@ -2144,16 +2144,18 @@ impl RenderGraphDag {
 // ---- RTAS / SYNC_RAYTRACING evaluation helper -------------------------------
 
 /// Computes the exact post-build `SYNC_BUILD_RTAS` / `SYNC_COPY_RTAS` / `SYNC_RAYTRACING`
-/// consumer sync scope for a ray-tracing acceleration-structure build barrier.
+/// producer & consumer sync scopes for a ray-tracing acceleration-structure build barrier
+/// (wired into `rtpar::post_global` and `rtpar::settled_global`, `V5-D3`).
 ///
-/// Note (`rtpar.rs` evaluation): in the Wave D `ngfx` trace, `layer: ray-tracing structure
-/// builds` is the #1 `layer:*` WFI site (`0.237 ms` WFI, `22 go_idle`, `12 subchsw`),
-/// largely because `rtpar::post_global` unconditionally sets
-/// `SYNC_ALL_SHADING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COPY` on Direct lists and
-/// settles via `record_plain` ahead of `loom::Pending`. For a BLAS-only batch whose next
-/// consumer on the same list is a TLAS build or compaction copy, narrowing `SyncAfter` to
-/// `SYNC_BUILD_RTAS | SYNC_COPY_RTAS` (preserving `SYNC_RAYTRACING` / shading once a TLAS
-/// or `DispatchRays` / `RayQuery` follows) avoids stalling unrelated graphics shaders.
+/// - Replaces unnecessary `SYNC_ALL` pipeline drains on explicit-access RTAS handoffs
+///   with exact `SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COMPUTE_SHADING` (producer) and
+///   exact `SYNC_RAYTRACING` / shading / RTAS-build (consumer) scopes while preserving
+///   opaque `ACCESS_COMMON` `SYNC_ALL` barriers strictly normalized (never OR-ing bits onto `SYNC_ALL`).
+/// - For a BLAS-only batch whose next consumer on the same list is a TLAS build or
+///   compaction copy, narrows `SyncAfter` to `SYNC_BUILD_RTAS | SYNC_COPY_RTAS` (stripping
+///   `ACCESS_COPY_SOURCE` / `ACCESS_SHADER_RESOURCE` without collapsing to `ACCESS_COMMON`).
+/// - On Compute lists (`is_compute_list`), strips `SYNC_ALL_SHADING` and always preserves
+///   `SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS` (Wave B `4dae749`).
 pub(super) fn narrow_rtas_sync(
     mut g: Global,
     is_blas_only: bool,
@@ -2164,10 +2166,38 @@ pub(super) fn narrow_rtas_sync(
     const RTAS_BUILD_STAGE: u32 = SYNC_BUILD_RTAS | SYNC_COPY_RTAS;
     const RTAS_BUILD_ACCESS: u32 =
         ACCESS_RTAS_READ | ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS;
-    if has_split(g.sync) || (g.sync[0] & RTAS_BUILD_STAGE) == 0 {
+    const COPY_ACCESS: u32 = ACCESS_COPY_SOURCE | ACCESS_COPY_DEST;
+    if has_split(g.sync) {
         return g;
     }
-    if is_blas_only && next_is_tlas_build_only && (g.sync[1] & SYNC_ALL) == 0 {
+    if (g.sync[0] & SYNC_ALL) != 0 {
+        if g.access[0] != ACCESS_COMMON
+            && g.access[0] != ACCESS_NO_ACCESS
+            && (g.access[0] & ACCESS_RTAS_WRITE) != 0
+        {
+            let mut s0 = RTAS_BUILD_STAGE | SYNC_COMPUTE_SHADING;
+            if (g.access[0] & COPY_ACCESS) != 0 {
+                s0 |= SYNC_COPY;
+            }
+            g.sync[0] = s0;
+        } else {
+            g.sync[0] = SYNC_ALL;
+            return g;
+        }
+    }
+    if (g.sync[0] & RTAS_BUILD_STAGE) == 0 {
+        return g;
+    }
+    let sync1_is_all = (g.sync[1] & SYNC_ALL) != 0;
+    let explicit_rtas_consumer = g.access[1] != ACCESS_COMMON
+        && g.access[1] != ACCESS_NO_ACCESS
+        && (g.access[1] & ACCESS_RTAS_READ) != 0;
+    if sync1_is_all && !explicit_rtas_consumer {
+        // Opaque `ACCESS_COMMON` / non-RTAS `SYNC_ALL`: keep strictly normalized `SYNC_ALL`.
+        g.sync[1] = SYNC_ALL;
+        return g;
+    }
+    if is_blas_only && next_is_tlas_build_only {
         g.sync[1] = RTAS_BUILD_STAGE;
         // Strip consumer accesses incompatible with `SYNC_BUILD_RTAS | SYNC_COPY_RTAS`
         // (e.g. `ACCESS_COPY_SOURCE` requires `SYNC_COPY`) and never collapse to `0` (`ACCESS_COMMON`).
@@ -2184,12 +2214,29 @@ pub(super) fn narrow_rtas_sync(
         return g;
     }
     if is_compute_list {
-        if (g.sync[1] & SYNC_ALL) == 0 {
+        if sync1_is_all {
+            let mut after = SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | RTAS_BUILD_STAGE;
+            if (g.access[1] & COPY_ACCESS) != 0 {
+                after |= SYNC_COPY;
+            }
+            g.sync[1] = after;
+        } else {
             g.sync[1] &= !SYNC_ALL_SHADING;
             g.sync[1] |= SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | RTAS_BUILD_STAGE;
         }
-    } else if has_dispatch_rays && (g.sync[1] & SYNC_ALL) == 0 {
+    } else if sync1_is_all {
+        let mut after = SYNC_ALL_SHADING | SYNC_RAYTRACING | RTAS_BUILD_STAGE;
+        if (g.access[1] & COPY_ACCESS) != 0 {
+            after |= SYNC_COPY;
+        }
+        g.sync[1] = after;
+    } else if has_dispatch_rays {
         g.sync[1] |= SYNC_RAYTRACING | RTAS_BUILD_STAGE;
+    } else {
+        g.sync[1] |= RTAS_BUILD_STAGE;
+        if (g.sync[1] & SYNC_ALL_SHADING) == 0 {
+            g.sync[1] |= SYNC_RAYTRACING;
+        }
     }
     g
 }
@@ -2726,12 +2773,35 @@ mod tests {
         assert_ne!(tlas.sync[1] & SYNC_ALL_SHADING, 0);
         let blas_shader = narrow_rtas_sync(base, true, false, false, false);
         assert_ne!(blas_shader.sync[1] & SYNC_ALL_SHADING, 0);
-        // Compute list replaces ALL_SHADING with COMPUTE_SHADING, never OR-ing onto SYNC_ALL.
+        // Compute list replaces ALL_SHADING with COMPUTE_SHADING | RAYTRACING (Wave B 4dae749),
+        // and narrows explicit-RTAS SYNC_ALL drains while keeping opaque ACCESS_COMMON SYNC_ALL intact!
         let compute = narrow_rtas_sync(base, false, true, false, false);
         assert_eq!(compute.sync[1] & SYNC_ALL_SHADING, 0);
         assert_ne!(compute.sync[1] & SYNC_COMPUTE_SHADING, 0);
-        let compute_all = Global { sync: [SYNC_BUILD_RTAS, SYNC_ALL], ..base };
-        assert_eq!(narrow_rtas_sync(compute_all, false, true, false, false).sync[1], SYNC_ALL);
+        assert_ne!(compute.sync[1] & SYNC_RAYTRACING, 0);
+        let compute_all_explicit = Global { sync: [SYNC_ALL, SYNC_ALL], ..base };
+        let narrowed_cmp = narrow_rtas_sync(compute_all_explicit, false, true, false, false);
+        assert_eq!(narrowed_cmp.sync[0], SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COMPUTE_SHADING);
+        assert_eq!(
+            narrowed_cmp.sync[1],
+            SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COPY
+        );
+        assert_eq!(narrowed_cmp.sync[1] & (SYNC_ALL | SYNC_ALL_SHADING), 0);
+        let direct_all_explicit = Global { sync: [SYNC_ALL, SYNC_ALL], ..base };
+        let narrowed_dir = narrow_rtas_sync(direct_all_explicit, false, false, false, false);
+        assert_eq!(narrowed_dir.sync[0], SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COMPUTE_SHADING);
+        assert_eq!(
+            narrowed_dir.sync[1],
+            SYNC_ALL_SHADING | SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COPY
+        );
+        assert_eq!(narrowed_dir.sync[1] & SYNC_ALL, 0);
+        let blas_all_to_tlas = narrow_rtas_sync(direct_all_explicit, true, false, true, false);
+        assert_eq!(blas_all_to_tlas.sync[1], SYNC_BUILD_RTAS | SYNC_COPY_RTAS);
+        let opaque_common_all = Global {
+            sync: [SYNC_BUILD_RTAS, SYNC_ALL],
+            access: [ACCESS_RTAS_WRITE, ACCESS_COMMON],
+        };
+        assert_eq!(narrow_rtas_sync(opaque_common_all, false, true, false, false).sync[1], SYNC_ALL);
         // Direct list with DispatchRays preserves ALL_SHADING and adds SYNC_RAYTRACING.
         let ser = narrow_rtas_sync(base, false, false, false, true);
         assert_ne!(ser.sync[1] & SYNC_ALL_SHADING, 0);
