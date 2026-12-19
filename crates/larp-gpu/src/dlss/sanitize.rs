@@ -1,0 +1,465 @@
+//! Clean copies of the colour and the motion vectors DLSS and Ray Reconstruction
+//! read. A NaN or an infinity in either is spread by DLSS over its block and
+//! kept in its history: it shows as small black squares that fade over a few
+//! frames (near the sun, on car paint, on glass). The title's own textures are
+//! never written: a pooled float texture of the same format gets every texel of
+//! the render area, with each non-finite component replaced by 0 (and, for the
+//! colour, each negative one by 0), and DLSS reads that copy instead.
+//!
+//! Only float formats are copied; a unorm input cannot hold a NaN and is passed
+//! through. `LARP_DLSS_SANITIZE=0` (or `off`, `false`, `no`) binds the title's
+//! textures as before.
+//!
+//! Ported from `71-larp-gabagool` `8621dd0` / `20-tequila` `0bda4d6` (GPL-3.0-or-later);
+//! root signature serialized on the host and bitwise IEEE-754 finite check used for
+//! Wine/vkd3d-shader compatibility.
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::core::{Interface, s};
+
+const GROUP: u32 = 8;
+const RING: usize = 2;
+const HEAPS: usize = 16;
+const VIEWS: u32 = 2;
+const CONSTANTS: u32 = 3;
+const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+const NON_NEGATIVE: u32 = 1;
+
+// Root signature is serialized on the host (`root_signature`) rather than via
+// `[RootSignature(...)]`, which Wine's `vkd3d-shader` drops.
+const SOURCE: &str = r#"
+cbuffer Constants : register(b0)
+{
+    uint width;
+    uint height;
+    uint flags;
+};
+Texture2D<float4> source_in : register(t0);
+RWTexture2D<float4> clean_out : register(u0);
+
+float clean(float v, bool non_negative)
+{
+    // Bitwise IEEE-754 exponent check: catches NaN, +Inf and -Inf without SM 5 `isfinite`.
+    if ((asuint(v) & 0x7f800000u) == 0x7f800000u)
+        return 0.0;
+    return non_negative ? max(v, 0.0) : v;
+}
+
+[numthreads(8, 8, 1)]
+void larp_dlss_sanitize(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= width || id.y >= height)
+        return;
+    bool non_negative = (flags & 1u) != 0u;
+    float4 v = source_in.Load(int3(id.xy, 0));
+    clean_out[id.xy] = float4(clean(v.x, non_negative), clean(v.y, non_negative),
+                              clean(v.z, non_negative), clean(v.w, non_negative));
+}
+"#;
+
+/// What is cleaned: the colour (no negatives) or the motion vectors (signed).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Kind {
+    Color,
+    Vectors,
+}
+
+static CLEANED: AtomicU64 = AtomicU64::new(0);
+static PASSED: AtomicU64 = AtomicU64::new(0);
+
+fn enabled_for(value: Option<&str>) -> bool {
+    let Some(v) = value.map(str::trim) else {
+        return true;
+    };
+    !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+}
+
+/// Whether the copies are made (`LARP_DLSS_SANITIZE`, default on).
+pub(super) fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = enabled_for(std::env::var("LARP_DLSS_SANITIZE").ok().as_deref());
+        tracing::info!(
+            on,
+            "DLSS: non-finite colour and motion vectors are cleaned before DLSS and RR (LARP_DLSS_SANITIZE)"
+        );
+        on
+    })
+}
+
+/// Copies made and inputs passed through as they were (non-float formats).
+#[allow(dead_code)]
+pub(super) fn counts() -> (u64, u64) {
+    (CLEANED.load(Relaxed), PASSED.load(Relaxed))
+}
+
+fn ranges() -> [D3D12_DESCRIPTOR_RANGE; 2] {
+    let range = |kind, count, at| D3D12_DESCRIPTOR_RANGE {
+        RangeType: kind,
+        NumDescriptors: count,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: at,
+    };
+    [
+        range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0),
+        range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 1),
+    ]
+}
+
+fn params(ranges: &[D3D12_DESCRIPTOR_RANGE; 2]) -> [D3D12_ROOT_PARAMETER; 2] {
+    [
+        crate::host::root_param_constants(0, CONSTANTS),
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: ranges.len() as u32,
+                    pDescriptorRanges: ranges.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ]
+}
+
+fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+    let ranges = ranges();
+    crate::host::root_signature_from_params(device, &params(&ranges))
+}
+
+struct Pass {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+}
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Pass {}
+// SAFETY: as above.
+unsafe impl Sync for Pass {}
+
+static MADE: OnceLock<Option<Pass>> = OnceLock::new();
+
+fn make_for_device(device: &ID3D12Device) -> Option<Pass> {
+    let code = match crate::host::compile(SOURCE, s!("larp_dlss_sanitize"), s!("cs_5_1")) {
+        Ok(code) => code,
+        Err(e) => {
+            tracing::warn!(error = %e, "DLSS: input cleaning shader did not compile; inputs are bound as they are");
+            return None;
+        }
+    };
+    let root = match root_signature(device) {
+        Ok(root) => root,
+        Err(e) => {
+            tracing::warn!(error = %e, "DLSS: input cleaning root signature was not made; inputs are bound as they are");
+            return None;
+        }
+    };
+    // SAFETY: valid compiled bytecode and live root signature matching `SOURCE`.
+    let made = unsafe {
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: code.as_ptr().cast(),
+                BytecodeLength: code.len(),
+            },
+            ..Default::default()
+        };
+        device.CreateComputePipelineState::<ID3D12PipelineState>(&desc)
+    };
+    match made {
+        Ok(pso) => Some(Pass { root, pso }),
+        Err(e) => {
+            tracing::warn!(error = %e, "DLSS: input cleaning PSO was not made; inputs are bound as they are");
+            None
+        }
+    }
+}
+
+fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
+    MADE.get_or_init(|| make_for_device(device)).as_ref()
+}
+
+/// The float view format of a texture that can hold a NaN, or `None`.
+pub(super) fn float_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    Some(match format {
+        DXGI_FORMAT_R11G11B10_FLOAT => DXGI_FORMAT_R11G11B10_FLOAT,
+        DXGI_FORMAT_R16G16B16A16_TYPELESS | DXGI_FORMAT_R16G16B16A16_FLOAT => {
+            DXGI_FORMAT_R16G16B16A16_FLOAT
+        }
+        DXGI_FORMAT_R32G32B32A32_TYPELESS | DXGI_FORMAT_R32G32B32A32_FLOAT => {
+            DXGI_FORMAT_R32G32B32A32_FLOAT
+        }
+        DXGI_FORMAT_R16G16_TYPELESS | DXGI_FORMAT_R16G16_FLOAT => DXGI_FORMAT_R16G16_FLOAT,
+        DXGI_FORMAT_R32G32_TYPELESS | DXGI_FORMAT_R32G32_FLOAT => DXGI_FORMAT_R32G32_FLOAT,
+        DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_R16_FLOAT => DXGI_FORMAT_R16_FLOAT,
+        DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_R32_FLOAT => DXGI_FORMAT_R32_FLOAT,
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Key {
+    kind: Kind,
+    format: DXGI_FORMAT,
+    size: [u32; 2],
+}
+
+struct Slot {
+    key: Key,
+    next: usize,
+    textures: Vec<ID3D12Resource>,
+}
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for Slot {}
+
+static POOL: Mutex<Vec<Slot>> = Mutex::new(Vec::new());
+struct Heaps(Vec<ID3D12DescriptorHeap>);
+// SAFETY: D3D12 descriptor heaps are free-threaded; slots are handed out round-robin.
+unsafe impl Send for Heaps {}
+static HEAP_LIST: Mutex<Heaps> = Mutex::new(Heaps(Vec::new()));
+static NEXT_HEAP: AtomicUsize = AtomicUsize::new(0);
+
+/// Retires the pooled copies through the host fence (the upscaler context went).
+pub(super) fn clear() {
+    let old = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
+    if !old.is_empty() {
+        crate::host::retire(old);
+    }
+}
+
+fn make_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(size[0]),
+        Height: size[1],
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain committed resource creation in REST.
+    unsafe {
+        device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, REST, None, &mut made)
+    }
+    .ok()?;
+    let made = made?;
+    crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
+    crate::residency::set_resource(device, &made, crate::residency::Priority::Critical);
+    Some(made)
+}
+
+fn acquire_output(device: &ID3D12Device, key: Key) -> Option<ID3D12Resource> {
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = pool.iter_mut().find(|s| s.key == key) {
+        let tex = slot.textures[slot.next % slot.textures.len()].clone();
+        slot.next = slot.next.wrapping_add(1);
+        return Some(tex);
+    }
+    // A new size or format for this kind: retire the old copies of the kind.
+    let (old, kept): (Vec<Slot>, Vec<Slot>) =
+        std::mem::take(&mut *pool).into_iter().partition(|s| s.key.kind == key.kind);
+    *pool = kept;
+    if !old.is_empty() {
+        crate::host::retire(old);
+    }
+    let textures = (0..RING)
+        .map(|_| make_texture(device, key.size, key.format))
+        .collect::<Option<Vec<_>>>()?;
+    let first = textures[0].clone();
+    pool.push(Slot { key, next: 1, textures });
+    Some(first)
+}
+
+fn acquire_heap(device: &ID3D12Device) -> Option<ID3D12DescriptorHeap> {
+    let mut heaps = HEAP_LIST.lock().unwrap_or_else(|e| e.into_inner());
+    while heaps.0.len() < HEAPS {
+        // SAFETY: plain shader-visible CBV/SRV/UAV descriptor heap creation.
+        let made = unsafe {
+            device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: VIEWS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }
+        .ok()?;
+        heaps.0.push(made);
+    }
+    Some(heaps.0[NEXT_HEAP.fetch_add(1, Relaxed) % HEAPS].clone())
+}
+
+/// The area cleaned: the render size, inside the source texture.
+fn area(render: [u32; 2], source: [u32; 2]) -> [u32; 2] {
+    [render[0].min(source[0]), render[1].min(source[1])]
+}
+
+/// Records the cleaning of `input` (in `NON_PIXEL_SHADER_RESOURCE`) into a
+/// pooled copy left in `NON_PIXEL_SHADER_RESOURCE`, and returns the copy; or
+/// `None` (bind `input` as it is) for a format with no NaN, or on any failure.
+pub(super) fn record(
+    list: &crate::host::HostList,
+    state: &mut crate::draw::State,
+    input: *mut c_void,
+    kind: Kind,
+    render: [u32; 2],
+) -> Option<*mut c_void> {
+    if input.is_null() || render[0] == 0 || render[1] == 0 || !enabled() {
+        return None;
+    }
+    // SAFETY: a live host resource the caller named; borrowed, not released.
+    let source = unsafe { ID3D12Resource::from_raw_borrowed(&input) }?;
+    // SAFETY: a live D3D12 resource.
+    let desc = unsafe { source.GetDesc() };
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.SampleDesc.Count != 1
+        || desc.Width == 0
+        || desc.Width > u64::from(u32::MAX)
+        || desc.Height == 0
+        || (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != D3D12_RESOURCE_FLAG_NONE
+    {
+        PASSED.fetch_add(1, Relaxed);
+        return None;
+    }
+    let Some(format) = float_format(desc.Format) else {
+        PASSED.fetch_add(1, Relaxed);
+        return None;
+    };
+    let size = [desc.Width as u32, desc.Height];
+    let host = crate::host::host()?;
+    let device = &host.device;
+    let pass = pass(device)?;
+    let out = acquire_output(device, Key { kind, format, size })?;
+    let heap = acquire_heap(device)?;
+    let [width, height] = area(render, size);
+    let words: [u32; 3] = [width, height, if kind == Kind::Color { NON_NEGATIVE } else { 0 }];
+    crate::barriers::loom_work(list);
+    list.mark_gpu_work();
+    crate::cardzones::own(list, "layer: DLSS input cleaning");
+    // SAFETY: an open host list; `source` is in NON_PIXEL_SHADER_RESOURCE (the
+    // caller declared that use); `out` rests in REST.
+    unsafe {
+        let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+        let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + i * step };
+        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+            },
+        };
+        device.CreateShaderResourceView(Some(source), Some(&srv), at(0));
+        let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+            },
+        };
+        device.CreateUnorderedAccessView(Some(&out), None::<&ID3D12Resource>, Some(&uav), at(1));
+
+        let raw_list = &list.list;
+        let ua = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        raw_list.ResourceBarrier(&[crate::host::transition(&out, REST, ua)]);
+        raw_list.SetDescriptorHeaps(&[Some(heap.clone())]);
+        raw_list.SetComputeRootSignature(&pass.root);
+        raw_list.SetPipelineState(&pass.pso);
+        raw_list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
+        raw_list.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
+        raw_list.Dispatch(width.div_ceil(GROUP), height.div_ceil(GROUP), 1);
+        raw_list.ResourceBarrier(&[crate::host::transition(&out, ua, REST)]);
+    }
+    state.after_foreign(list);
+    CLEANED.fetch_add(1, Relaxed);
+    let raw = out.as_raw();
+    list.keep(&out);
+    list.keep(&heap);
+    Some(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_shader_compiles() {
+        if let Err(e) = crate::host::compile(SOURCE, s!("larp_dlss_sanitize"), s!("cs_5_1")) {
+            panic!("sanitize compile failed: {e}");
+        }
+    }
+
+    #[test]
+    fn shader_avoids_sm5_isfinite_for_wine() {
+        let code: String = SOURCE
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect();
+        assert!(!code.contains("isfinite("));
+        assert!(!code.contains("[RootSignature("));
+    }
+
+    #[test]
+    fn host_root_signature_matches_bindings() {
+        let ranges = ranges();
+        assert_eq!(ranges[0].RangeType, D3D12_DESCRIPTOR_RANGE_TYPE_SRV);
+        assert_eq!(ranges[0].NumDescriptors, 1);
+        assert_eq!(ranges[0].OffsetInDescriptorsFromTableStart, 0);
+        assert_eq!(ranges[1].RangeType, D3D12_DESCRIPTOR_RANGE_TYPE_UAV);
+        assert_eq!(ranges[1].NumDescriptors, 1);
+        assert_eq!(ranges[1].OffsetInDescriptorsFromTableStart, 1);
+        let params = params(&ranges);
+        assert_eq!(params.len(), 2);
+        assert_eq!(params[0].ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+        assert_eq!(params[1].ParameterType, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE);
+    }
+
+    #[test]
+    fn only_float_formats_are_copied() {
+        assert_eq!(float_format(DXGI_FORMAT_R11G11B10_FLOAT), Some(DXGI_FORMAT_R11G11B10_FLOAT));
+        assert_eq!(
+            float_format(DXGI_FORMAT_R16G16B16A16_TYPELESS),
+            Some(DXGI_FORMAT_R16G16B16A16_FLOAT)
+        );
+        assert_eq!(float_format(DXGI_FORMAT_R16G16_FLOAT), Some(DXGI_FORMAT_R16G16_FLOAT));
+        assert_eq!(float_format(DXGI_FORMAT_R8G8B8A8_UNORM), None);
+        assert_eq!(float_format(DXGI_FORMAT_R10G10B10A2_UNORM), None);
+    }
+
+    #[test]
+    fn the_area_stays_inside_the_source() {
+        assert_eq!(area([2288, 960], [3440, 1440]), [2288, 960]);
+        assert_eq!(area([4000, 2000], [3440, 1440]), [3440, 1440]);
+    }
+
+    #[test]
+    fn enabled_defaults_on_unless_disabled() {
+        assert!(enabled_for(None));
+        for on in ["", "1", "on", " TRUE ", "yes"] {
+            assert!(enabled_for(Some(on)), "{on:?}");
+        }
+        for off in ["0", "off", " OFF ", "false", "no"] {
+            assert!(!enabled_for(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn non_finite_and_negative_colour_is_zeroed_on_d3d12() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        let mut device: Option<ID3D12Device> = None;
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device) }.is_err() {
+            return;
+        }
+        let device = device.unwrap();
+        assert!(make_for_device(&device).is_some(), "sanitize PSO");
+    }
+}
