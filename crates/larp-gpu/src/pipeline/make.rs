@@ -854,7 +854,44 @@ impl Pending {
     /// choice is made under the queue's lock, where a first ask queues it
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
+    ///
+    /// A panic in the making (the translator's or ours) is caught here
+    /// (`47-clancy-larp` / `LumeGX 5a31cc3`, GPL-3.0-or-later): the pipeline
+    /// stands as not made, its waiters are woken via `self.completion`, and
+    /// the worker continues with the next job instead of hanging draw threads.
     fn make(&self) {
+        self.guarded(|| self.make_unguarded());
+    }
+
+    /// Runs `make`, catching any panic so waiters never hang indefinitely.
+    fn guarded(&self, make: impl FnOnce()) {
+        if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)) {
+            self.panicked(panic.as_ref());
+        }
+    }
+
+    /// After a panic out of [`Pending::make_unguarded`]: answers the pipeline
+    /// with `None` (unless already answered), clears thread-local description
+    /// state, and wakes all threads waiting on this pipeline.
+    fn panicked(&self, panic: &(dyn std::any::Any + Send)) {
+        let why = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("(no message)");
+        forget_described();
+        let answered_now = self.made.set(None).is_ok();
+        self.completion.notify();
+        tracing::error!(
+            pipeline = %self.key,
+            shaders = ?self.shaders,
+            answered_now,
+            why,
+            "pipeline: making it panicked; it stands as not made"
+        );
+    }
+
+    fn make_unguarded(&self) {
         if self.made.get().is_some() {
             return;
         }
@@ -5716,6 +5753,41 @@ fn glass_resolve_left_out(shaders: &[Arc<Shader>]) -> bool {
     out && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(GLASS_RESOLVE))
 }
 
+/// The alpha prepass pixel program of car lamp lenses (`PS_AlphaPrepass`,
+/// `3f1c61d954b46f31`): on AMD cards its pipelines are left out by default
+/// ([`lens_prepass_left_out`]), removing the "TV static" sparkle on head and
+/// tail lamp lenses (the lens itself is drawn by other programs and stays;
+/// `47-clancy-larp 751ec93`, `ka1qux`, GPL-3.0-or-later). NVIDIA and Intel
+/// cards always draw it. `LARP_AMD_SKIP_LENS_PREPASS=0` keeps it on AMD.
+const AMD_LENS_PREPASS: &str = "3f1c61d954b46f31";
+
+fn lens_prepass_left_out(is_amd: bool, asked: Option<&str>) -> bool {
+    let kept = asked.map(str::trim).is_some_and(|v| {
+        v == "0"
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")
+    });
+    is_amd && !kept
+}
+
+fn amd_lens_left_out(shaders: &[Arc<Shader>]) -> bool {
+    static OUT: OnceLock<bool> = OnceLock::new();
+    let out = *OUT.get_or_init(|| {
+        let is_amd = crate::host::host().is_some_and(|h| h.is_amd());
+        let asked = std::env::var("LARP_AMD_SKIP_LENS_PREPASS").ok();
+        let out = lens_prepass_left_out(is_amd, asked.as_deref());
+        if is_amd {
+            tracing::info!(
+                left_out = out,
+                "pipelines: the lamp lens prepass on this AMD card (LARP_AMD_SKIP_LENS_PREPASS)"
+            );
+        }
+        out
+    });
+    out && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_LENS_PREPASS))
+}
+
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in LARP_LEAVE_OUT");
@@ -5728,6 +5800,9 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     }
     if amd_glass_left_out(shaders) {
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
+    }
+    if amd_lens_left_out(shaders) {
+        return Some("AMD lamp lens alpha prepass sparkle workaround (LARP_AMD_SKIP_LENS_PREPASS=0 keeps it)");
     }
     if !crate::amdgen::car_glass_allowed_for_host()
         && shaders
@@ -6001,12 +6076,97 @@ fn guard_on() -> bool {
 
 const MAX_SLOTS: usize = 128;
 static CRASHED: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX_SLOTS];
+static FAULT_ACCESS: [AtomicUsize; MAX_SLOTS] = [const { AtomicUsize::new(0) }; MAX_SLOTS];
 static FAULT_ADDR: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
 static FAULT_RIP: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
 static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
 static CRASH_EVENT: AtomicUsize = AtomicUsize::new(0);
 static GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ACTIVE_JOBS: Mutex<Vec<Option<Arc<Pending>>>> = Mutex::new(Vec::new());
+
+/// Where `amdxc64.dll` is mapped, `[base, end)`: set once by [`guard_start`]
+/// before the VEH handler is registered, read lock-free in [`compiler_crashed`].
+static AMDXC_BASE: AtomicU64 = AtomicU64::new(0);
+static AMDXC_END: AtomicU64 = AtomicU64::new(0);
+
+/// Windows `ExceptionInformation[0]` access type for a read access violation.
+const ACCESS_VIOLATION_READ: usize = 0;
+/// Windows `ExceptionInformation[0]` access type for a write access violation.
+const ACCESS_VIOLATION_WRITE: usize = 1;
+/// Windows `ExceptionInformation[0]` access type for an execute (DEP) access violation.
+const ACCESS_VIOLATION_EXECUTE: usize = 8;
+/// Exclusive upper bound of the near-null low pages guarded on AMD compiler
+/// read or write faults.
+const GUARD_LOW_PAGE_LIMIT: usize = 0x1_0000;
+/// Documented RDNA2 `amdxc64.dll` indexed-null-write fault address.
+const GUARD_RDNA2_INDEXED_NULL_WRITE_ADDR: usize = 0x2000_000c;
+
+fn fault_access_kind(access: usize) -> &'static str {
+    match access {
+        ACCESS_VIOLATION_READ => "read",
+        ACCESS_VIOLATION_WRITE => "write",
+        ACCESS_VIOLATION_EXECUTE => "execute",
+        _ => "unknown",
+    }
+}
+
+/// The range `amdxc64.dll` is mapped at, if it is loaded.
+fn amdxc_range() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::ProcessStatus::{K32GetModuleInformation, MODULEINFO};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let name: Vec<u16> = "amdxc64.dll".encode_utf16().chain([0]).collect();
+    // SAFETY: a NUL-terminated module name; if loaded it remains resident with
+    // the D3D12 device and the query only populates `info`.
+    unsafe {
+        let module = GetModuleHandleW(name.as_ptr());
+        if module.is_null() {
+            return None;
+        }
+        let mut info: MODULEINFO = std::mem::zeroed();
+        if K32GetModuleInformation(
+            GetCurrentProcess(),
+            module,
+            &mut info,
+            std::mem::size_of::<MODULEINFO>() as u32,
+        ) == 0
+        {
+            return None;
+        }
+        let base = info.lpBaseOfDll as u64;
+        Some((base, base.saturating_add(u64::from(info.SizeOfImage))))
+    }
+}
+
+/// Parking a worker can strand driver locks (`02-larpcity 60f796cda`, `#213`,
+/// `ExzoTikStyle`, GPL-3.0-or-later; adapted from `funkyraptorzz/funk-larp 7000d312`).
+/// Inside `amdxc64.dll` on an active guarded worker slot, handle only:
+/// - near-null low-page reads or writes (`addr < 0x10000`, access read `0` or write `1`), or
+/// - writes (`access == 1`) at the documented RDNA2 indexed-null-write address (`0x2000_000c`).
+///
+/// All other faults continue to the next exception handler.
+fn is_guarded_fault(
+    record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD,
+    rip: u64,
+    amdxc: (u64, u64),
+    slot: usize,
+) -> bool {
+    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+    if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+        || record.NumberParameters < 2
+        || !(amdxc.0..amdxc.1).contains(&rip)
+        || slot >= MAX_SLOTS
+    {
+        return false;
+    }
+    let access = record.ExceptionInformation[0];
+    let addr = record.ExceptionInformation[1];
+    let near_null_data_access =
+        addr < GUARD_LOW_PAGE_LIMIT && matches!(access, ACCESS_VIOLATION_READ | ACCESS_VIOLATION_WRITE);
+    let rdna2_indexed_null_write =
+        access == ACCESS_VIOLATION_WRITE && addr == GUARD_RDNA2_INDEXED_NULL_WRITE_ADDR;
+    near_null_data_access || rdna2_indexed_null_write
+}
 
 thread_local! {
     static WORKER_SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
@@ -6050,6 +6210,17 @@ fn guard_start() {
         return;
     }
     ONCE.call_once(|| {
+        // Only AMD's D3D12 compiler (`amdxc64.dll`) is guarded here; on other
+        // vendors or Wine/vkd3d nothing is intercepted so unrelated faults
+        // cannot strand driver locks (`02-larpcity 60f796cda`).
+        let Some((base, end)) = amdxc_range() else {
+            tracing::info!(
+                "the driver's compiler guard is not installed: amdxc64.dll is not loaded (not an AMD D3D12 driver)"
+            );
+            return;
+        };
+        AMDXC_BASE.store(base, Ordering::Relaxed);
+        AMDXC_END.store(end, Ordering::Release);
         // SAFETY: an unnamed auto-reset event, no security attributes.
         let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
         if event.is_null() {
@@ -6074,28 +6245,28 @@ fn guard_start() {
 unsafe extern "system" fn compiler_crashed(
     info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
 ) -> i32 {
-    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_SEARCH;
     use windows_sys::Win32::System::Threading::{SetEvent, Sleep};
-    // SAFETY: the system passes a live record.
+    // SAFETY: Windows passes a live exception record and context to the handler.
     unsafe {
         let record = &*(*info).ExceptionRecord;
-        // Not restricted to `< 0x10000`: RDNA2 `amdxc64.dll` also faults on indexed writes
-        // off a null pointer such as `0x2000000c` (`12-funk-larp 7000d312`).
-        if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || record.NumberParameters < 2 {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
         if !COMPILING.try_with(|c| c.get()).unwrap_or(false) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
+        #[cfg(target_arch = "x86_64")]
+        let rip = (*(*info).ContextRecord).Rip;
+        #[cfg(not(target_arch = "x86_64"))]
+        let rip = 0;
+        let end = AMDXC_END.load(Ordering::Acquire);
+        let amdxc = (AMDXC_BASE.load(Ordering::Relaxed), end);
         let slot = WORKER_SLOT.try_with(|s| s.get()).unwrap_or(usize::MAX);
-        if slot >= MAX_SLOTS {
+        if !is_guarded_fault(record, rip, amdxc, slot) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let _ = COMPILING.try_with(|c| c.set(false));
+        FAULT_ACCESS[slot].store(record.ExceptionInformation[0], Ordering::Relaxed);
         FAULT_ADDR[slot].store(record.ExceptionInformation[1] as u64, Ordering::Relaxed);
-        #[cfg(target_arch = "x86_64")]
-        FAULT_RIP[slot].store((*(*info).ContextRecord).Rip, Ordering::Relaxed);
+        FAULT_RIP[slot].store(rip, Ordering::Relaxed);
         CRASHED[slot].store(true, Ordering::Release);
         let event = CRASH_EVENT.load(Ordering::Acquire);
         if event != 0 {
@@ -6149,9 +6320,11 @@ fn lost(slot: usize) {
         return;
     };
     let parked = GUARD_CAUGHT.fetch_add(1, Ordering::Relaxed) + 1;
+    let access = FAULT_ACCESS[slot].load(Ordering::Relaxed);
     tracing::error!(
         key = p.key(),
         shaders = ?p.shaders,
+        access = format_args!("{} ({access})", fault_access_kind(access)),
         rip = format_args!("{:#x}", FAULT_RIP[slot].load(Ordering::Relaxed)),
         address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
         "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced (LARP_COMPILER_GUARD=0: not caught)"
@@ -6929,5 +7102,84 @@ mod tests {
         assert_eq!(default_prebind_mode(Some(64)), PrebindMode::All);
         set_nv_shader_heap_mb(None);
         assert_eq!(default_prebind_mode(Some(64)), PrebindMode::All);
+    }
+
+    #[test]
+    fn compiler_guard_matches_only_amdxc_near_null_rw_and_rdna2_indexed_write() {
+        use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, NTSTATUS};
+        use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
+
+        const AMDXC: (u64, u64) = (0x7ff0_0000_0000, 0x7ff0_0100_0000);
+        let av = |access: usize, addr: usize| {
+            let mut rec = EXCEPTION_RECORD {
+                ExceptionCode: EXCEPTION_ACCESS_VIOLATION as NTSTATUS,
+                NumberParameters: 2,
+                ..Default::default()
+            };
+            rec.ExceptionInformation[0] = access;
+            rec.ExceptionInformation[1] = addr;
+            rec
+        };
+        let rip = AMDXC.0 + 0xd5aab0;
+        // Near-null low-page reads/writes and RDNA2 0x2000_000c write match.
+        assert!(is_guarded_fault(&av(0, 0), rip, AMDXC, 0));
+        assert!(is_guarded_fault(&av(0, 0xffff), rip, AMDXC, 0));
+        assert!(is_guarded_fault(&av(1, 0), rip, AMDXC, 0));
+        assert!(is_guarded_fault(&av(1, 0xffff), rip, AMDXC, 0));
+        assert!(is_guarded_fault(&av(1, 0x2000_000c), rip, AMDXC, MAX_SLOTS - 1));
+        // Execute/unknown/high/neighbors/read-at-0x2000_000c pass through.
+        assert!(!is_guarded_fault(&av(8, 8), rip, AMDXC, 0));
+        assert!(!is_guarded_fault(&av(2, 8), rip, AMDXC, 0));
+        assert!(!is_guarded_fault(&av(0, 0x1_0000), rip, AMDXC, 0));
+        assert!(!is_guarded_fault(&av(1, 0x1_0000), rip, AMDXC, 0));
+        assert!(!is_guarded_fault(&av(0, 0x2000_000c), rip, AMDXC, 0));
+        assert!(!is_guarded_fault(&av(1, 0x2000_000b), rip, AMDXC, 0));
+        assert!(!is_guarded_fault(&av(1, 0x2000_000d), rip, AMDXC, 0));
+        assert!(!is_guarded_fault(&av(1, 0x1234_5678), rip, AMDXC, 0));
+        // Outside amdxc64, invalid slot, non-AV, or too few params pass through.
+        assert!(!is_guarded_fault(&av(1, 8), AMDXC.0 - 1, AMDXC, 0));
+        assert!(!is_guarded_fault(&av(1, 8), AMDXC.1, AMDXC, 0));
+        assert!(!is_guarded_fault(&av(1, 8), rip, (0, 0), 0));
+        assert!(!is_guarded_fault(&av(1, 8), rip, AMDXC, MAX_SLOTS));
+        let mut non_av = av(1, 8);
+        non_av.ExceptionCode = EXCEPTION_BREAKPOINT as NTSTATUS;
+        assert!(!is_guarded_fault(&non_av, rip, AMDXC, 0));
+        let mut short = av(1, 8);
+        short.NumberParameters = 1;
+        assert!(!is_guarded_fault(&short, rip, AMDXC, 0));
+        assert_eq!(fault_access_kind(0), "read");
+        assert_eq!(fault_access_kind(1), "write");
+        assert_eq!(fault_access_kind(8), "execute");
+        assert_eq!(fault_access_kind(99), "unknown");
+    }
+
+    #[test]
+    fn pending_make_panic_answers_none_and_wakes_waiter() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let waiter_p = Arc::clone(&p);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let started = Instant::now();
+            entered_tx.send(()).unwrap();
+            waiter_p.completion.wait(started, Duration::from_secs(5), || waiter_p.made.get().is_some());
+            waiter_p.made.get().is_some_and(Option::is_none)
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        p.guarded(|| panic!("simulated translator panic"));
+        assert!(p.made.get().is_some_and(Option::is_none));
+        assert!(waiter.join().unwrap(), "waiter must wake and observe None after make panic");
+    }
+
+    #[test]
+    fn amd_lens_prepass_left_out_on_amd_only_unless_kept() {
+        assert!(lens_prepass_left_out(true, None));
+        assert!(lens_prepass_left_out(true, Some("1")));
+        assert!(lens_prepass_left_out(true, Some("")));
+        assert!(!lens_prepass_left_out(true, Some("0")));
+        assert!(!lens_prepass_left_out(true, Some(" off ")));
+        assert!(!lens_prepass_left_out(true, Some("false")));
+        assert!(!lens_prepass_left_out(true, Some("NO")));
+        assert!(!lens_prepass_left_out(false, None));
+        assert!(!lens_prepass_left_out(false, Some("1")));
     }
 }
