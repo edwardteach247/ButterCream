@@ -1420,12 +1420,19 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
 
     let mut replaced = 0usize;
     for t in &targets {
-        if super::should_skip_for_viper_compat(t.offset) {
-            tracing::info!(
-                func = t.name,
-                offset = format_args!("{:#x}", t.offset),
-                "surgical recomp [lookup]: deferred for VIper compatibility (VIPER_OFF=1 or LARP_VIPER_COMPAT=0 restores)"
-            );
+        if let Some(reason) = super::detour_skip_reason(t.offset) {
+            match reason {
+                super::DetourSkipReason::ViperCompat => tracing::info!(
+                    func = t.name,
+                    offset = format_args!("{:#x}", t.offset),
+                    "surgical recomp [lookup]: deferred for VIper compatibility (VIPER_OFF=1 or LARP_VIPER_COMPAT=0 restores)"
+                ),
+                super::DetourSkipReason::ColdCrossModule => tracing::info!(
+                    func = t.name,
+                    offset = format_args!("{:#x}", t.offset),
+                    "surgical recomp [lookup]: retired cold cross-module detour (default OFF; LARP_RECOMP_COLD_LOCKS=1 restores)"
+                ),
+            }
             continue;
         }
         let status = unsafe { super::install_detour(base, size, pool, t) };
