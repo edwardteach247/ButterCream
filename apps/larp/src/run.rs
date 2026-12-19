@@ -364,7 +364,9 @@ pub fn run(
             tracing::warn!("parachute mission guard unavailable for this title image");
         }
     }
-    larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    let crash_log = temp.with_file_name("crashes.log");
+    crate::set_oom_crash_log(&crash_log);
+    larp_loader::log_crashes_to(crash_log);
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::modules::kernel::install_console_ctrl_handler();
     larp_hle::runtime::use_console_timers();
@@ -537,9 +539,15 @@ pub fn run(
     }
     // SAFETY: mapped title image, no title thread runs yet.
     unsafe { larp_hle::exitgame::install(&hash, &image) };
-    // YMM-safe 16-bit record-set overflow guard (`LARP_RECSET_GUARD`, default ON).
-    // SAFETY: mapped title image; no title thread runs yet; bytes checked before patching.
-    unsafe { larp_hle::recguard::install(image.base(), image.info().size_of_image as usize, build.is_some()) };
+    // Opt-in `LARP_RECGUARD=report|1` (`W12A-23c`, default OFF) vs default `LARP_RECSET_GUARD`.
+    // Both target type-0x1a pusher `+0x04e4e010`, so when `LARP_RECGUARD` is explicitly armed
+    // we install `crate::recguard` alone and skip `larp_hle::recguard` to avoid double-hooking.
+    // SAFETY: mapped title image; no title thread runs yet; bytes verified before patching.
+    if !unsafe { crate::recguard::install(&hash, image.base(), image.info().size_of_image as usize) } {
+        // YMM-safe 16-bit record-set overflow guard (`LARP_RECSET_GUARD`, default ON).
+        // SAFETY: mapped title image; no title thread runs yet; bytes checked before patching.
+        unsafe { larp_hle::recguard::install(image.base(), image.info().size_of_image as usize, build.is_some()) };
+    }
     // Task-graph join worker wake (`LARP_JOIN_WAKE`, default ON; 0/off disables).
     // SAFETY: mapped title image; no title thread runs yet; hash & all sites byte-checked.
     unsafe { larp_hle::joinwake::install(&hash, image.base()) };
