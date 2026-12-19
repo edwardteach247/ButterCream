@@ -33,6 +33,7 @@ mod cardwait;
 pub(crate) mod fills_after;
 pub(crate) mod frame_arena;
 mod heap_copies;
+pub(crate) mod line_dir;
 mod neutral;
 pub(crate) mod presentq;
 pub(crate) mod recomp_mem;
@@ -13629,6 +13630,7 @@ enum SideEvent {
 /// that declare GPU->CPU shader/readback writes (`has_writes_in == true`).
 struct WriteFlightMeta {
     number: u64,
+    write_epoch: u64,
     back: Vec<Declared>,
     closed: Vec<Closed>,
     backs: Vec<(usize, usize)>,
@@ -14010,6 +14012,8 @@ struct Line {
     side_events: std::collections::VecDeque<SideEvent>,
     /// Rare flights declaring GPU->CPU shader/readback writes (`has_writes_in`).
     write_flights: Vec<WriteFlightMeta>,
+    /// Strictly ascending write-flight epoch feeding `line_dir` (`V5-D2`).
+    next_write_epoch: u64,
     /// Rare flights with `flight.effects == true` (for `ahead_strict`).
     effects_flights: Vec<u64>,
     /// The title memory the flights' shaders and read-backs may write
@@ -14187,12 +14191,11 @@ impl Line {
 
     #[inline]
     fn sync_late_met_active(&self) {
+        let side_writes = !self.in_hand.is_empty() || self.pending_write_count != 0;
         WRITTEN_NONEMPTY.store(!self.written.is_empty(), Ordering::Release);
+        LINE_SIDE_WRITES_NONEMPTY.store(side_writes, Ordering::Release);
         SIDE_EVENTS_NONEMPTY.store(!self.side_events.is_empty(), Ordering::Release);
-        LATE_ACTIVE.store(
-            !self.written.is_empty() || !self.in_hand.is_empty() || self.pending_write_count != 0,
-            Ordering::Release,
-        );
+        LATE_ACTIVE.store(!self.written.is_empty() || side_writes, Ordering::Release);
     }
 }
 
@@ -14205,6 +14208,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     line: Vec::new(),
     side_events: std::collections::VecDeque::new(),
     write_flights: Vec::new(),
+    next_write_epoch: 0,
     effects_flights: Vec::new(),
     written: Vec::new(),
     by_copy: Vec::new(),
@@ -14444,7 +14448,7 @@ fn in_air_changed(written: &[(usize, usize)], by_copy: &[(usize, usize, usize)])
 /// write (with [`late`]).
 #[inline]
 pub(crate) fn flights_write(from: usize, to: usize) -> bool {
-    if !IN_AIR_WRITTEN_NONEMPTY.load(Ordering::Acquire) {
+    if !IN_AIR_WRITTEN_NONEMPTY.load(Ordering::Acquire) || !line_dir::may_overlap(from, to) {
         return false;
     }
     with_in_air_snapshot(|written, _| touches(written, from, to))
@@ -14456,7 +14460,7 @@ pub(crate) fn flights_write(from: usize, to: usize) -> bool {
 /// lands in title memory only, so `copy`'s card side would not hold it).
 #[inline]
 pub(crate) fn flights_write_only(copy: &crate::shadow::Shadow, from: usize, to: usize) -> bool {
-    if !IN_AIR_BY_COPY_NONEMPTY.load(Ordering::Acquire) {
+    if !IN_AIR_BY_COPY_NONEMPTY.load(Ordering::Acquire) || !line_dir::may_overlap(from, to) {
         return true;
     }
     let owner = copy as *const crate::shadow::Shadow as usize;
@@ -14694,23 +14698,16 @@ fn plan_card_order(runs: &[&HostList]) {
     }
     // The card copies go in a list of the card's own work.
     let card = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-    let written = {
-        let line = line();
-        if line.written.is_empty() {
-            return;
-        }
-        line.written.clone()
-    };
-    let any_written = |from: usize, to: usize| touches(&written, from, to);
-    // Quick overlap pre-check: avoid cloning `by_copy`, `owners` (Arc<Shadow>s),
-    // and building `items` / `gpu_writes` when zero plannable steps touch any
-    // in-flight shader write range (or a `Step::Run` forces a settle anyway).
+    // `V5-D2`: lock-free 64 KiB page-epoch pre-check avoids acquiring `LINE.lock()`
+    // and cloning `line.written` when zero plannable steps touch any live write page
+    // (or a `Step::Run` forces a settle anyway).
+    let any_written = |from: usize, to: usize| line_dir::may_overlap(from, to);
     let mut has_overlap = false;
     for list in runs {
         if !list.has_copies.load(Ordering::Relaxed) {
             continue;
         }
-        let deferred = list.deferred();
+        let deferred = list.deferred_ro();
         for step in &deferred.copies {
             match step {
                 &Step::Copy(dst, src, len, _) if copy_late() && card => {
@@ -15255,6 +15252,62 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
         return None;
     }
     let _zone = larp_tracy::zone!("late_blocked");
+    // `V5-D2`: lock-free 64 KiB page-epoch pre-check avoids acquiring `LINE.lock()`
+    // and cloning `written`/`by_copy` whenever zero steps overlap active write pages
+    // and no `Step::Run` is present.
+    if line_dir::enabled() {
+        let mut maybe_blocked = false;
+        'scan: for list in runs {
+            if !list.has_copies.load(Ordering::Relaxed) {
+                continue;
+            }
+            let deferred = list.deferred_ro();
+            for step in &deferred.copies {
+                match step {
+                    &Step::Copy(dst, src, len, _) if !planned(step) => {
+                        if line_dir::may_overlap(src, src + len)
+                            || line_dir::may_overlap(dst, dst + len)
+                        {
+                            maybe_blocked = true;
+                            break 'scan;
+                        }
+                    }
+                    &Step::Fill(_, src, len, _) if !planned(step) => {
+                        if line_dir::may_overlap(src, src + len) {
+                            maybe_blocked = true;
+                            break 'scan;
+                        }
+                    }
+                    &Step::HostRead(src, len, _) => {
+                        if line_dir::may_overlap(src, src + len) {
+                            maybe_blocked = true;
+                            break 'scan;
+                        }
+                    }
+                    Step::Refresh(_, address, len, _) if !planned(step) => {
+                        if line_dir::may_overlap(*address, *address + *len) {
+                            maybe_blocked = true;
+                            break 'scan;
+                        }
+                    }
+                    Step::Exact(_, address, len, _) => {
+                        if line_dir::may_overlap(*address, *address + *len) {
+                            maybe_blocked = true;
+                            break 'scan;
+                        }
+                    }
+                    Step::Run(_) => {
+                        maybe_blocked = true;
+                        break 'scan;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !maybe_blocked {
+            return None;
+        }
+    }
     let (written, by_copy) = {
         let line = line();
         if line.written.is_empty() {
@@ -15487,6 +15540,10 @@ pub(crate) fn ahead_completed() -> [u64; 2] {
 /// Lock-free hint mirroring `!line.written.is_empty() || !line.in_hand.is_empty() || !line.pending_writes.is_empty()`
 /// so hot `late_met` value-wait polls skip acquiring `LINE` mutex whenever no tracked writes are pending.
 static LATE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Lock-free mirror of `!line.in_hand.is_empty() || line.pending_write_count != 0`
+/// so `late_met` can skip `LINE.lock()` via `line_dir::may_overlap` when only
+/// shader/readback ranges are active and `[address, end)` is disjoint.
+static LINE_SIDE_WRITES_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
     if !LATE_ACTIVE.load(Ordering::Acquire) {
@@ -15494,6 +15551,9 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
     }
     let (address, bytes) = wait.place();
     let end = address + bytes;
+    if !LINE_SIDE_WRITES_NONEMPTY.load(Ordering::Acquire) && !line_dir::may_overlap(address, end) {
+        return None;
+    }
     {
         let line = line();
         if line.written.is_empty() && line.in_hand.is_empty() && line.pending_write_count == 0 {
@@ -23305,6 +23365,7 @@ impl Host {
             let mut line = line();
             let Line {
                 write_flights,
+                next_write_epoch,
                 effects_flights,
                 written,
                 by_copy,
@@ -23339,9 +23400,16 @@ impl Host {
                 coalesce_ranges_in_place(written);
                 coalesce_copy_ranges_in_place(by_copy);
                 in_air_changed(written, by_copy);
+                let safe_write_epoch = match write_flights.first() {
+                    Some(oldest) => oldest.write_epoch.saturating_sub(1),
+                    None => *next_write_epoch,
+                };
+                line_dir::mark_landed(safe_write_epoch);
             }
+            let side_writes = !in_hand.is_empty() || *pending_write_count != 0;
             WRITTEN_NONEMPTY.store(!written.is_empty(), Ordering::Release);
-            LATE_ACTIVE.store(!written.is_empty() || *pending_write_count != 0, Ordering::Release);
+            LINE_SIDE_WRITES_NONEMPTY.store(side_writes, Ordering::Release);
+            LATE_ACTIVE.store(!written.is_empty() || side_writes, Ordering::Release);
             if wake_helper {
                 *poke = true;
             }
@@ -24779,7 +24847,17 @@ impl Host {
         if has_writes_in || !sent.writes.is_empty() || effects {
             let mut line = line();
             if has_writes_in {
-                let Line { written, by_copy, write_flights, .. } = &mut *line;
+                let Line { written, by_copy, write_flights, next_write_epoch, .. } = &mut *line;
+                *next_write_epoch += 1;
+                let write_epoch = *next_write_epoch;
+                line_dir::publish_ranges(
+                    write_epoch,
+                    sent.back
+                        .iter()
+                        .flat_map(|(_, ranges)| ranges.iter().copied())
+                        .chain(sent.backs.iter().copied())
+                        .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
+                );
                 join_ranges(
                     written,
                     sent.back
@@ -24802,6 +24880,7 @@ impl Host {
                 in_air_changed(written, by_copy);
                 write_flights.push(WriteFlightMeta {
                     number: flight_num,
+                    write_epoch,
                     back: sent.back.clone(),
                     closed: sent.closed.clone(),
                     backs: sent.backs.clone(),
@@ -25120,7 +25199,17 @@ impl Host {
         if has_writes_in || !sent.writes.is_empty() || effects {
             let mut line = line();
             if has_writes_in {
-                let Line { written, by_copy, write_flights, .. } = &mut *line;
+                let Line { written, by_copy, write_flights, next_write_epoch, .. } = &mut *line;
+                *next_write_epoch += 1;
+                let write_epoch = *next_write_epoch;
+                line_dir::publish_ranges(
+                    write_epoch,
+                    sent.back
+                        .iter()
+                        .flat_map(|(_, ranges)| ranges.iter().copied())
+                        .chain(sent.backs.iter().copied())
+                        .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
+                );
                 join_ranges(
                     written,
                     sent.back
@@ -25143,6 +25232,7 @@ impl Host {
                 in_air_changed(written, by_copy);
                 write_flights.push(WriteFlightMeta {
                     number,
+                    write_epoch,
                     back: sent.back.clone(),
                     closed: sent.closed.clone(),
                     backs: sent.backs.clone(),
@@ -39346,7 +39436,10 @@ impl Host {
                     }
                 }
             });
-            if !waits.is_empty() && WRITTEN_NONEMPTY.load(Ordering::Acquire) {
+            if !waits.is_empty()
+                && WRITTEN_NONEMPTY.load(Ordering::Acquire)
+                && waits.iter().any(|&(a, b)| line_dir::may_overlap(a, b))
+            {
                 let met = |line: &Line| waits.iter().any(|&(a, b)| touches(&line.written, a, b));
                 if met(&line()) {
                     let waiting = std::time::Instant::now();
@@ -40549,6 +40642,7 @@ mod pending_write_tests {
             line: Vec::new(),
             side_events: std::collections::VecDeque::new(),
             write_flights: Vec::new(),
+            next_write_epoch: 0,
             effects_flights: Vec::new(),
             written: Vec::new(),
             by_copy: Vec::new(),
