@@ -176,6 +176,10 @@ pub(crate) struct ListState {
     /// `false` so [`Self::discard_trailing_rt_barrier`] fails closed on non-compute or
     /// freshly constructed lists).
     is_compute: AtomicBool,
+    /// `W12C-10b` (`02-larpcity 8b7cb1b5c` `#211`, GPL-3.0-or-later): `true` only while
+    /// the immediately preceding command on this recording was a full global barrier
+    /// (`FULL`) with no intervening GPU work, `twin_in`, aliased zeros, or handoff.
+    after_full_barrier: AtomicBool,
     /// `LARP_RT_PARALLEL_BUILDS`: held post-build RT barrier on this list.
     pub(super) rt: super::rtpar::RtState,
 }
@@ -205,6 +209,18 @@ impl ListState {
     pub(crate) fn mark_rt_producers_dirty(&self) {
         if self.rt_producers_clean.load(Relaxed) {
             self.rt_producers_clean.store(false, Release);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn is_after_full(&self) -> bool {
+        self.after_full_barrier.load(Relaxed)
+    }
+
+    #[inline(always)]
+    pub(super) fn set_after_full(&self, v: bool) {
+        if self.after_full_barrier.load(Relaxed) != v {
+            self.after_full_barrier.store(v, Relaxed);
         }
     }
 
@@ -401,6 +417,16 @@ impl OwedState {
     }
 }
 
+/// Resource-level backing-span metadata for RenderGraph alias-safe `SYNC_SPLIT`
+/// hoisting (`V5-D3`), boxed lazily out of `Pending` so `Pending` stays `<= 200 B`.
+#[derive(Default)]
+struct SplitSpanMeta {
+    /// Known backing spans `(res_raw, Span)` for textures buffered in `Pending::textures`.
+    res_spans: Vec<(usize, super::discard_zero::Span)>,
+    /// Parallel backing spans matching `Pending::split_texs` 1:1.
+    split_tex_spans: Vec<super::discard_zero::Span>,
+}
+
 /// Buffered barriers on a `HostList` awaiting the next command.
 #[derive(Default)]
 struct Pending {
@@ -416,6 +442,8 @@ struct Pending {
     /// (Buffers are intentionally never split; see `split_gfx_only_textures`.)
     split_texs: Vec<Texture>,
     split_tex_bloom: u64,
+    /// Lazily allocated backing-span metadata for RenderGraph `SYNC_SPLIT` hoisting (`V5-D3`).
+    split_meta: Option<Box<SplitSpanMeta>>,
     /// Per-resource compute chain state (`V3-4.4` Loom `chain_narrowed` revival):
     /// tracks `(resource_ptr, Chain)` for scoped buffer/texture barriers since the
     /// last graphics work (`loom::work` / `opened`), reviving compute-chain narrowing
@@ -453,6 +481,51 @@ fn partition_conflicting_tex_splits(
         split_texs.truncate(keep);
         *split_tex_bloom = new_bloom;
     }
+    out_texs.len()
+}
+
+/// Alias-aware partition of open `SYNC_SPLIT` End halves using exact
+/// `(resource, subresource, poolheap_span)` dependency checking (`V5-D3`).
+#[inline]
+fn partition_conflicting_tex_splits_with_spans(
+    split_texs: &mut Vec<Texture>,
+    split_tex_spans: &mut Vec<super::discard_zero::Span>,
+    split_tex_bloom: &mut u64,
+    out_texs: &mut Vec<Texture>,
+    textures: &[Texture],
+    incoming_res_spans: &[(usize, super::discard_zero::Span)],
+) -> usize {
+    out_texs.clear();
+    if split_texs.is_empty() || textures.is_empty() {
+        return 0;
+    }
+    let mut keep = 0usize;
+    let mut new_bloom = 0u64;
+    for i in 0..split_texs.len() {
+        let st = split_texs[i];
+        let st_span = split_tex_spans.get(i).copied().unwrap_or(None);
+        let st_dep = super::graph::ResourceDep::texture(st.resource as usize, st.sub, st_span);
+        let conflicts = textures.iter().any(|t| {
+            let t_span = super::graph::lookup_tex_span(t.resource, incoming_res_spans);
+            let t_dep = super::graph::ResourceDep::texture(t.resource as usize, t.sub, t_span);
+            st_dep.conflicts_with(t_dep)
+        });
+        if conflicts {
+            out_texs.push(st);
+        } else {
+            new_bloom |= ptr_bloom_bits(st.resource);
+            split_texs[keep] = st;
+            if keep < split_tex_spans.len() {
+                split_tex_spans[keep] = st_span;
+            }
+            keep += 1;
+        }
+    }
+    split_texs.truncate(keep);
+    if split_tex_spans.len() > keep {
+        split_tex_spans.truncate(keep);
+    }
+    *split_tex_bloom = new_bloom;
     out_texs.len()
 }
 
@@ -522,11 +595,65 @@ impl Pending {
         self.tex_bloom = 0;
         self.calls = 0;
         self.copy_after = false;
+        if let Some(meta) = self.split_meta.as_deref_mut() {
+            meta.res_spans.clear();
+        }
     }
 
     fn clear_splits(&mut self) {
         self.split_texs.clear();
         self.split_tex_bloom = 0;
+        if let Some(meta) = self.split_meta.as_deref_mut() {
+            meta.split_tex_spans.clear();
+        }
+    }
+
+    fn note_res_spans(&mut self, spans: &[(usize, super::discard_zero::Span)]) {
+        const MAX_TRACKED_SPANS: usize = 128;
+        if spans.is_empty() {
+            return;
+        }
+        let meta = self.split_meta.get_or_insert_with(|| Box::new(SplitSpanMeta::default()));
+        for &(res_raw, span) in spans {
+            if res_raw == 0 {
+                continue;
+            }
+            if let Some(slot) = meta.res_spans.iter_mut().find(|(k, _)| *k == res_raw) {
+                slot.1 = span;
+            } else if meta.res_spans.len() < MAX_TRACKED_SPANS {
+                meta.res_spans.push((res_raw, span));
+            }
+        }
+    }
+
+    fn hoist_splits_for_dispatch(
+        &mut self,
+        intervening_buffers: &[Buffer],
+        intervening_textures: &[Texture],
+        intervening_res_spans: &[(usize, super::discard_zero::Span)],
+        intervening_has_discard: bool,
+    ) -> u32 {
+        if self.textures.is_empty() {
+            return 0;
+        }
+        let meta = self.split_meta.get_or_insert_with(|| Box::new(SplitSpanMeta::default()));
+        // Keep `split_tex_spans` aligned if legacy splits existed before meta allocation.
+        if meta.split_tex_spans.len() < self.split_texs.len() {
+            meta.split_tex_spans.resize(self.split_texs.len(), None);
+        }
+        super::graph::hoist_split_textures_for_dispatch(
+            &self.buffers,
+            &mut self.textures,
+            &meta.res_spans,
+            intervening_buffers,
+            intervening_textures,
+            intervening_res_spans,
+            intervening_has_discard,
+            &mut self.split_texs,
+            &mut meta.split_tex_spans,
+            &mut self.split_tex_bloom,
+            ptr_bloom_bits,
+        )
     }
 
     fn clear_owed(&mut self) {
@@ -600,9 +727,16 @@ impl Pending {
     }
 
     /// Closes only the open `SYNC_SPLIT` End halves that conflict with `textures`
-    /// (falling back to flushing all open splits on any discard/`LAYOUT_UNDEFINED` barrier for
-    /// alias-pool safety), keeping unrelated split pairs hoisted across compute dispatches.
-    fn record_conflicting_splits(&mut self, list: &HostList, _buffers: &[Buffer], textures: &[Texture]) {
+    /// (by exact `(resource, subresource, poolheap_span)` when RenderGraph splitting
+    /// is active; falling back to flushing all open splits on any discard/`LAYOUT_UNDEFINED`
+    /// barrier for alias-pool safety), keeping unrelated split pairs hoisted across compute dispatches.
+    fn record_conflicting_splits(
+        &mut self,
+        list: &HostList,
+        _buffers: &[Buffer],
+        textures: &[Texture],
+        incoming_res_spans: &[(usize, super::discard_zero::Span)],
+    ) {
         if textures.is_empty() || !self.has_splits() {
             return;
         }
@@ -618,12 +752,27 @@ impl Pending {
         }
         SPLIT_SCRATCH.with_borrow_mut(|scratch| {
             scratch.bufs.clear();
-            let moved_t = partition_conflicting_tex_splits(
-                &mut self.split_texs,
-                &mut self.split_tex_bloom,
-                &mut scratch.texs,
-                textures,
-            );
+            let moved_t = if super::graph::render_graph_split_on() {
+                let meta = self.split_meta.get_or_insert_with(|| Box::new(SplitSpanMeta::default()));
+                if meta.split_tex_spans.len() < self.split_texs.len() {
+                    meta.split_tex_spans.resize(self.split_texs.len(), None);
+                }
+                partition_conflicting_tex_splits_with_spans(
+                    &mut self.split_texs,
+                    &mut meta.split_tex_spans,
+                    &mut self.split_tex_bloom,
+                    &mut scratch.texs,
+                    textures,
+                    incoming_res_spans,
+                )
+            } else {
+                partition_conflicting_tex_splits(
+                    &mut self.split_texs,
+                    &mut self.split_tex_bloom,
+                    &mut scratch.texs,
+                    textures,
+                )
+            };
             if moved_t == 0 {
                 return;
             }
@@ -645,21 +794,38 @@ impl Pending {
     }
 
     /// Moves open `SYNC_SPLIT` End halves directly into `Pending` when they are disjoint
-    /// from all currently buffered resources (and no buffered texture discards contents),
+    /// from all currently buffered resources (respecting exact `poolheap_span` dependencies
+    /// when `LARP_RENDER_GRAPH_SPLIT` is active and never absorbing across a discard),
     /// so `flush_slow` emits ONE `Barrier()` call instead of two.
     fn try_absorb_splits_into_pending(&mut self) -> bool {
         if !self.has_splits() || self.textures.iter().any(|t| t.discards_contents() || t.flags != 0) {
             return false;
         }
-        for st in &self.split_texs {
-            let bits = ptr_bloom_bits(st.resource);
-            if (self.tex_bloom & bits) == bits
-                && self
-                    .textures
-                    .iter()
-                    .any(|t| t.resource == st.resource && super::sub_ranges_overlap(t.sub, st.sub))
-            {
-                return false;
+        let check_spans = super::graph::on()
+            && super::graph::render_graph_split_on()
+            && self.split_meta.as_deref().is_some_and(|m| !m.split_tex_spans.is_empty());
+        for (idx, st) in self.split_texs.iter().enumerate() {
+            if check_spans {
+                let meta = self.split_meta.as_deref().unwrap();
+                let st_span = meta.split_tex_spans.get(idx).copied().unwrap_or(None);
+                let st_dep = super::graph::ResourceDep::texture(st.resource as usize, st.sub, st_span);
+                if self.textures.iter().any(|t| {
+                    let t_span = super::graph::lookup_tex_span(t.resource, &meta.res_spans);
+                    let t_dep = super::graph::ResourceDep::texture(t.resource as usize, t.sub, t_span);
+                    st_dep.conflicts_with(t_dep)
+                }) {
+                    return false;
+                }
+            } else {
+                let bits = ptr_bloom_bits(st.resource);
+                if (self.tex_bloom & bits) == bits
+                    && self
+                        .textures
+                        .iter()
+                        .any(|t| t.resource == st.resource && super::sub_ranges_overlap(t.sub, st.sub))
+                {
+                    return false;
+                }
             }
         }
         for t in self.split_texs.drain(..) {
@@ -667,6 +833,9 @@ impl Pending {
             self.textures.push(t);
         }
         self.split_tex_bloom = 0;
+        if let Some(meta) = self.split_meta.as_deref_mut() {
+            meta.split_tex_spans.clear();
+        }
         super::graph::count(super::graph::C_SPLITS_MERGED_FLUSH, 1);
         true
     }
@@ -1019,8 +1188,21 @@ fn count(i: usize, n: u64) {
     C[i].fetch_add(n, Relaxed);
 }
 
+/// True iff `list` is immediately after a full global barrier (`FULL`) with no
+/// intervening GPU commands (`HostList::last_global_barrier()` cleared automatically
+/// on every draw/dispatch/copy/open/reset), `twin_in`, aliased zeros, held RT barriers,
+/// or non-FULL Loom work (`W12C-10b`).
+#[inline(always)]
+pub(super) fn is_after_full_barrier(list: &HostList) -> bool {
+    list.loom.is_after_full()
+        && !list.loom.rt.has_held()
+        && !list.loom.has_deferred_gfx.load(Acquire)
+        && list.last_global_barrier() == Some(super::FULL)
+}
+
 /// `LARP_COPY_BATCH_BARRIERS`: holds a copy-after wait in the buffer if empty.
 pub(super) fn hold_copy_after(list: &HostList, g: Global) -> bool {
+    list.loom.set_after_full(false);
     list.loom.mark_rt_producers_dirty();
     if !on() || !(barrier_coalesce() || sync_after_compute()) {
         return false;
@@ -1038,6 +1220,7 @@ pub(super) fn hold_copy_after(list: &HostList, g: Global) -> bool {
 
 /// `LARP_COPY_BATCH_BARRIERS`: consumes a held copy-after wait when immediately followed by copy-before.
 pub(super) fn copy_before(list: &HostList) -> bool {
+    list.loom.set_after_full(false);
     list.loom.mark_rt_producers_dirty();
     if !on() || !list.loom.has_pending.load(Acquire) {
         return false;
@@ -1054,6 +1237,7 @@ pub(super) fn copy_before(list: &HostList) -> bool {
 
 /// Resets Loom and `rtpar` state when `list` is opened/reset.
 pub(crate) fn opened(list: &HostList) {
+    list.loom.set_after_full(false);
     if !on() {
         return;
     }
@@ -1087,6 +1271,7 @@ pub(crate) fn opened(list: &HostList) {
 /// graphics wait. Lock-free when idle (`V4-A4`).
 #[inline]
 pub(crate) fn work(list: &HostList) {
+    list.loom.set_after_full(false);
     list.loom.mark_rt_producers_dirty();
     if !on() {
         return;
@@ -1114,6 +1299,7 @@ pub(crate) fn work(list: &HostList) {
 /// buffered (so back-to-back `rt::record_jobs` calls can overlap).
 #[inline]
 pub(crate) fn layer(list: &HostList) {
+    list.loom.set_after_full(false);
     list.loom.mark_rt_producers_dirty();
     if !on() {
         return;
@@ -1139,6 +1325,7 @@ pub(crate) fn layer(list: &HostList) {
 #[inline]
 #[allow(dead_code)]
 pub(crate) fn flush(list: &HostList) {
+    list.loom.set_after_full(false);
     list.loom.mark_rt_producers_dirty();
     if !on() {
         return;
@@ -1160,6 +1347,7 @@ pub(crate) fn flush(list: &HostList) {
 /// buffered barriers, narrowing pure compute-UAV shading `SyncAfter` to compute.
 #[inline]
 pub(crate) fn dispatch(list: &HostList) {
+    list.loom.set_after_full(false);
     if !on() {
         return;
     }
@@ -1191,6 +1379,7 @@ fn needs_raytracing_flush(has_held_rt: bool, has_pending: bool, has_deferred_gfx
 #[cold]
 #[inline(never)]
 pub(crate) fn dispatch_raytracing(list: &HostList) -> bool {
+    list.loom.set_after_full(false);
     if !on() {
         return false;
     }
@@ -1233,6 +1422,9 @@ pub(super) fn push_global(list: &HostList, g: Global) -> bool {
         p.copy_after = false;
         p.push(&gs, &[], &[]);
     }
+    s.set_after_full(
+        g == super::FULL && p.buffers.is_empty() && p.textures.is_empty() && !p.has_deferred_gfx(),
+    );
     s.has_pending.store(true, Release);
     true
 }
@@ -1242,6 +1434,7 @@ pub(super) fn push_global(list: &HostList, g: Global) -> bool {
 /// should record `g` directly (with compute chain cleared).
 #[inline]
 pub(super) fn flush_with_global(list: &HostList, g: Global) -> bool {
+    list.loom.set_after_full(false);
     list.loom.mark_rt_producers_dirty();
     if !on() || !super::graph::on() {
         return false;
@@ -1262,6 +1455,7 @@ pub(super) fn flush_with_global(list: &HostList, g: Global) -> bool {
 }
 
 fn push_buffers_inner(list: &HostList, buffers: &[Buffer], mark_rt_dirty: bool) -> bool {
+    list.loom.set_after_full(false);
     if mark_rt_dirty {
         list.loom.mark_rt_producers_dirty();
     }
@@ -1279,7 +1473,7 @@ fn push_buffers_inner(list: &HostList, buffers: &[Buffer], mark_rt_dirty: bool) 
     let held_rt = super::rtpar::take_held(list, s.has_raytracing());
     let mut p = s.pending.lock();
     s.clear_res_chains_locked(&mut p);
-    p.record_conflicting_splits(list, buffers, &[]);
+    p.record_conflicting_splits(list, buffers, &[], &[]);
     if s.has_deferred_gfx.load(Relaxed) && !p.has_deferred_gfx() {
         s.has_deferred_gfx.store(false, Release);
     }
@@ -1317,6 +1511,7 @@ pub(super) fn push_compute_buffers(list: &HostList, buffers: &[Buffer]) -> bool 
 /// with subsequent title or copy barriers. Caller must keep all referenced texture
 /// resources alive on `list` until reset.
 pub(crate) fn push_textures(list: &HostList, textures: &[Texture]) -> bool {
+    list.loom.set_after_full(false);
     list.loom.mark_rt_producers_dirty();
     if textures.is_empty()
         || !on()
@@ -1332,7 +1527,7 @@ pub(crate) fn push_textures(list: &HostList, textures: &[Texture]) -> bool {
     let held_rt = super::rtpar::take_held(list, s.has_raytracing());
     let mut p = s.pending.lock();
     s.clear_res_chains_locked(&mut p);
-    p.record_conflicting_splits(list, &[], textures);
+    p.record_conflicting_splits(list, &[], textures, &[]);
     p.record_conflicting_owed_textures(
         list,
         textures,
@@ -1360,6 +1555,7 @@ pub(crate) fn push_textures(list: &HostList, textures: &[Texture]) -> bool {
 /// Returns `false` when idle or graph is off so caller can emit directly.
 #[inline]
 pub(super) fn flush_with_buffers(list: &HostList, buffers: &[Buffer]) -> bool {
+    list.loom.set_after_full(false);
     list.loom.mark_rt_producers_dirty();
     if buffers.is_empty() || !on() || !super::graph::on() {
         return false;
@@ -1384,6 +1580,7 @@ pub(super) fn flush_with_buffers(list: &HostList, buffers: &[Buffer]) -> bool {
 /// off so caller can fall back to `loom::work` + `record_textures7`.
 #[inline]
 pub(crate) fn flush_with_textures(list: &HostList, textures: &[Texture]) -> bool {
+    list.loom.set_after_full(false);
     list.loom.mark_rt_producers_dirty();
     if textures.is_empty() || !on() || !super::graph::on() {
         return false;
@@ -1412,6 +1609,7 @@ pub(super) fn flush_with_buffers_and_textures(
     buffers: &[Buffer],
     textures: &[Texture],
 ) -> bool {
+    list.loom.set_after_full(false);
     list.loom.mark_rt_producers_dirty();
     if (buffers.is_empty() && textures.is_empty()) || !on() || !super::graph::on() {
         return false;
@@ -1435,6 +1633,7 @@ pub(super) fn flush_with_buffers_and_textures(
 /// Returns `false` when idle or graph is off so caller can emit directly.
 #[inline]
 pub(super) fn flush_dispatch_with_buffers(list: &HostList, buffers: &[Buffer]) -> bool {
+    list.loom.set_after_full(false);
     if buffers.is_empty() || !on() || !super::graph::on() {
         return false;
     }
@@ -1453,6 +1652,7 @@ pub(super) fn flush_dispatch_with_buffers(list: &HostList, buffers: &[Buffer]) -
 #[cold]
 #[inline(never)]
 pub(super) fn note_raytracing(list: &HostList) {
+    list.loom.set_after_full(false);
     if !on() {
         return;
     }
@@ -1485,7 +1685,7 @@ fn flush_slow_with(
     let include_rt = s.has_raytracing.load(Acquire) || crate::rt::active();
     let has_tail = !tail_globals.is_empty() || !tail_buffers.is_empty() || !tail_textures.is_empty();
     if (!tail_buffers.is_empty() || !tail_textures.is_empty()) && p.has_splits() {
-        p.record_conflicting_splits(list, tail_buffers, tail_textures);
+        p.record_conflicting_splits(list, tail_buffers, tail_textures, &[]);
     }
     if !tail_textures.is_empty() && p.has_owed_textures() {
         p.record_conflicting_owed_textures(list, tail_textures, include_rt);
@@ -1734,10 +1934,17 @@ fn flush_dispatch_slow_for(
                 rt_global_covered = true;
             }
         }
-        // `V3-4.4`: split graphics-only-consumer Buffer & Texture barriers into
-        // true D3D12 `SYNC_SPLIT` pairs across intervening compute dispatches.
+        // `V3-4.4` / `V5-D3`: split graphics-only-consumer texture barriers into
+        // true D3D12 `SYNC_SPLIT` pairs across intervening compute dispatches,
+        // routing through RenderGraph `can_split_across` + `hoist_split_pair` with
+        // exact `(resource, subresource, poolheap_span)` dependency checking when
+        // `LARP_RENDER_GRAPH_SPLIT` is enabled (`=0` falls back to resource-only split).
         if sync_split() && !is_compute_list && !for_raytracing {
-            let split_n = split_gfx_only_textures(&mut pb.textures, &mut pb.split_texs, &mut pb.split_tex_bloom);
+            let split_n = if graph_on && super::graph::render_graph_split_on() {
+                pb.hoist_splits_for_dispatch(&[], &[], &[], false)
+            } else {
+                split_gfx_only_textures(&mut pb.textures, &mut pb.split_texs, &mut pb.split_tex_bloom)
+            };
             if split_n > 0 {
                 count(C_SYNC_SPLIT, u64::from(split_n));
                 s.has_deferred_gfx.store(true, Release);
@@ -1746,7 +1953,7 @@ fn flush_dispatch_slow_for(
         did_opt = did_opt && narrowed == 0 && !for_raytracing;
     }
     if !tail_buffers.is_empty() {
-        p.record_conflicting_splits(list, tail_buffers, &[]);
+        p.record_conflicting_splits(list, tail_buffers, &[], &[]);
         if s.has_deferred_gfx.load(Relaxed) && !p.has_deferred_gfx() {
             s.has_deferred_gfx.store(false, Release);
         }
@@ -1770,6 +1977,22 @@ fn flush_dispatch_slow_for(
     rt_global_covered
 }
 
+/// True when an incoming barrier batch contains only non-discard compute/copy
+/// barriers (no graphics consumer stages), making it safe to hoist non-conflicting
+/// graphics-consumer texture barriers in `Pending` into `SYNC_SPLIT` pairs before
+/// flushing `Pending` on a merge conflict (`V5-D3`).
+#[inline]
+fn incoming_is_non_gfx_non_discard(
+    kept: &[Global],
+    buffers: &[Buffer],
+    textures: &[Texture],
+) -> bool {
+    const NON_GFX_AFTER: u32 = SYNC_COMPUTE_SHADING | SYNC_COPY | super::SYNC_CLEAR_UAV;
+    !textures.iter().any(|t| t.discards_contents() || t.flags != 0 || (t.sync[1] & !NON_GFX_AFTER) != 0)
+        && !buffers.iter().any(|b| (b.sync[1] & !NON_GFX_AFTER) != 0)
+        && !kept.iter().any(|g| (g.sync[1] & !NON_GFX_AFTER) != 0)
+}
+
 /// Processes a title `BarrierX` call's `(kept, buffers, textures)`.
 /// `side_effects`: true when depth twins, aliased RT clears, or zero-copies bracket this call.
 /// Returns `true` when buffered (recorded later), `false` when the caller should record now.
@@ -1778,6 +2001,19 @@ pub(crate) fn title(
     kept: &mut [Global],
     buffers: &mut [Buffer],
     textures: &mut [Texture],
+    side_effects: bool,
+) -> bool {
+    title_with_spans(list, kept, buffers, textures, &[], side_effects)
+}
+
+/// [`title`] carrying resource-level backing spans (`discard_zero::Span`) for
+/// RenderGraph alias-safe `SYNC_SPLIT` hoisting (`V5-D3`).
+pub(super) fn title_with_spans(
+    list: &HostList,
+    kept: &mut [Global],
+    buffers: &mut [Buffer],
+    textures: &mut [Texture],
+    tex_res_spans: &[(usize, super::discard_zero::Span)],
     side_effects: bool,
 ) -> bool {
     if !on() {
@@ -1872,8 +2108,8 @@ pub(crate) fn title(
     }
     let mut p = s.pending.lock();
     // Close any open `SYNC_SPLIT` end-half or scoped `owed_textures` touching an
-    // incoming resource BEFORE pushing or recording the new barrier on that resource.
-    p.record_conflicting_splits(list, buffers, textures);
+    // incoming resource (or overlapping `poolheap_span`) BEFORE pushing or recording.
+    p.record_conflicting_splits(list, buffers, textures, tex_res_spans);
     p.record_conflicting_owed_textures(
         list,
         textures,
@@ -1957,8 +2193,22 @@ pub(crate) fn title(
         p.push(&[g], &[], &[]);
     }
     if has_incoming {
-        if super::graph::on() && !p.is_empty() {
+        let graph_on = super::graph::on();
+        let rg_split = graph_on && super::graph::render_graph_split_on();
+        if graph_on && !p.is_empty() {
             if !p.try_merge_incoming(kept, buffers, textures) {
+                if rg_split
+                    && sync_split()
+                    && !has_rt
+                    && list.alloc_kind() != crate::allocators::COMPUTE
+                    && incoming_is_non_gfx_non_discard(kept, buffers, textures)
+                {
+                    let split_n = p.hoist_splits_for_dispatch(buffers, textures, tex_res_spans, false);
+                    if split_n > 0 {
+                        count(C_SYNC_SPLIT, u64::from(split_n));
+                        s.has_deferred_gfx.store(true, Release);
+                    }
+                }
                 p.record(list);
                 p.push(kept, buffers, textures);
             }
@@ -1967,6 +2217,9 @@ pub(crate) fn title(
                 p.record(list);
             }
             p.push(kept, buffers, textures);
+        }
+        if rg_split && !tex_res_spans.is_empty() {
+            p.note_res_spans(tex_res_spans);
         }
     }
     s.has_pending.store(true, Release);
@@ -3338,5 +3591,65 @@ mod tests {
         let os_over = os_over.unwrap();
         assert_eq!(os_over.buffers.len(), MAX_OWED_SCOPED);
         assert!(os_over.global.is_some());
+    }
+
+    #[test]
+    fn loom_render_graph_split_hoist_and_alias_span_partition_work_together() {
+        use super::super::discard_zero::pooled_exact_span;
+
+        let span_a = pooled_exact_span(0xB000, 0, 4096);
+        let span_a_alias = pooled_exact_span(0xB000, 2048, 6144);
+        let span_b = pooled_exact_span(0xB000, 8192, 12288);
+
+        let mut p = Pending::default();
+        p.push(
+            &[],
+            &[],
+            &[
+                tex(
+                    [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+                    [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+                    [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+                    0x1000,
+                ),
+                tex(
+                    [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+                    [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+                    [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+                    0x2000,
+                ),
+            ],
+        );
+        p.note_res_spans(&[(0x1000, span_a), (0x2000, span_b)]);
+        assert_eq!(p.hoist_splits_for_dispatch(&[], &[], &[], false), 2);
+        assert_eq!(p.split_texs.len(), 2);
+        assert_eq!(p.textures[0].sync, [SYNC_RENDER_TARGET, SYNC_SPLIT]);
+        assert_eq!(p.textures[1].sync, [SYNC_RENDER_TARGET, SYNC_SPLIT]);
+
+        // An incoming barrier on a DIFFERENT resource 0x3000 whose poolheap span overlaps
+        // 0x1000 MUST close 0x1000's open split while keeping disjoint 0x2000 hoisted!
+        let incoming = [tex(
+            [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+            0x3000,
+        )];
+        let incoming_spans = [(0x3000usize, span_a_alias)];
+        let mut closed = Vec::new();
+        let meta = p.split_meta.as_deref_mut().unwrap();
+        let moved = partition_conflicting_tex_splits_with_spans(
+            &mut p.split_texs,
+            &mut meta.split_tex_spans,
+            &mut p.split_tex_bloom,
+            &mut closed,
+            &incoming,
+            &incoming_spans,
+        );
+        assert_eq!(moved, 1);
+        assert_eq!(closed[0].resource as usize, 0x1000);
+        assert_eq!(p.split_texs.len(), 1);
+        assert_eq!(p.split_texs[0].resource as usize, 0x2000);
+        assert_eq!(meta.split_tex_spans, vec![span_b]);
+        assert!(std::mem::size_of::<Pending>() <= 200);
     }
 }
