@@ -1912,7 +1912,7 @@ fn merge_access(a: u32, b: u32) -> u32 {
     }
 }
 
-/// Write access bits on a `D3D12_BUFFER_BARRIER` (used by [`classify_buffer_barrier`]).
+/// Write access bits on a `D3D12_BUFFER_BARRIER`.
 const BUFFER_WRITE_ACCESS: u32 = ACCESS_RENDER_TARGET
     | ACCESS_UNORDERED_ACCESS
     | ACCESS_DEPTH_STENCIL_WRITE
@@ -1921,9 +1921,26 @@ const BUFFER_WRITE_ACCESS: u32 = ACCESS_RENDER_TARGET
     | ACCESS_RESOLVE_DEST
     | ACCESS_RTAS_WRITE;
 
+/// Pure buffer-read accesses in the title mapping: vertex, constant, index,
+/// shader, indirect, copy and resolve source. Texture-only read bits
+/// (`DEPTH_STENCIL_READ`, `SHADING_RATE_SOURCE`) and `RTAS_READ` are excluded,
+/// and `ACCESS_COMMON` (0) / `ACCESS_NO_ACCESS` are excluded on each side.
+/// Adapted from `02-larpcity` `8b7cb1b5c` (`#211`, `ExzoTikStyle`),
+/// `niansi12580/kestrel-next` `54d611be`, and `Blackwall-xs/blackwall-core`
+/// `16834aa6`, `55359f32` (`GPL-3.0-or-later`, `W12C-10b`).
+const PURE_READ_ACCESSES: u32 = ACCESS_VERTEX_BUFFER
+    | ACCESS_CONSTANT_BUFFER
+    | ACCESS_INDEX_BUFFER
+    | ACCESS_SHADER_RESOURCE
+    | ACCESS_INDIRECT_ARGUMENT
+    | ACCESS_COPY_SOURCE
+    | ACCESS_RESOLVE_SOURCE;
+
+const _: () = assert!((BUFFER_WRITE_ACCESS & PURE_READ_ACCESSES) == 0);
+
 #[inline(always)]
 fn is_buffer_readonly_access(a: u32) -> bool {
-    (a != ACCESS_COMMON) & (a != ACCESS_NO_ACCESS) & ((a & BUFFER_WRITE_ACCESS) == 0)
+    (a != ACCESS_COMMON) & ((a & !PURE_READ_ACCESSES) == 0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1942,7 +1959,8 @@ enum BufferBarrierKind {
 
 /// Classifies an enhanced `GROUP_BUFFER` entry for RAR elision and WAR
 /// `ACCESS_NO_ACCESS` narrowing (W10A-2, adapted from `VIBox/VIBox` `b493b51d`,
-/// GPL-3.0-or-later, and verified against Windows `d3d12SDKLayers.dll`).
+/// GPL-3.0-or-later, hardened with `W12C-10b` exact `PURE_READ_ACCESSES` and
+/// `!g.orders_indirect()` so indirect-argument reads are never wrongly dropped).
 #[inline(always)]
 fn classify_buffer_barrier(g: Global, war_no_access: bool) -> BufferBarrierKind {
     let invalid = (!g.known())
@@ -1956,7 +1974,7 @@ fn classify_buffer_barrier(g: Global, war_no_access: bool) -> BufferBarrierKind 
     let [before, after] = g.access;
     let before_ro = is_buffer_readonly_access(before);
     let after_ro = is_buffer_readonly_access(after);
-    if before_ro & after_ro {
+    if (before_ro & after_ro) && !g.orders_indirect() {
         return BufferBarrierKind::ElideRar;
     }
     if war_no_access
@@ -3088,6 +3106,20 @@ pub(crate) struct Global {
 pub(crate) const FULL: Global = Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] };
 
 impl Global {
+    /// DirectX-Specs, Enhanced Barriers, "Single-Queue Simultaneous Access":
+    /// buffers have no layout and concurrent reads need no ordering. But
+    /// "Access Transitions" and "Sequential Barriers" permit a read pair
+    /// to extend a previous write's visibility or execution dependency.
+    /// An adjacent `FULL` (`ALL/COMMON -> ALL/COMMON`) already covers both
+    /// (`W12C-10b`, `02-larpcity 8b7cb1b5c` `#211`, GPL-3.0-or-later).
+    #[inline(always)]
+    fn buffer_reads(self) -> bool {
+        self.known()
+            && !self.sync.contains(&SYNC_NONE)
+            && !self.orders_indirect()
+            && self.access.iter().all(|&a| is_buffer_readonly_access(a))
+    }
+
     /// Whether what follows it reads indirect arguments behind it: SyncAfter
     /// covers execute-indirect and AccessAfter names indirect arguments or
     /// any access (the test vkd3d-proton makes,
@@ -3297,6 +3329,11 @@ pub(crate) struct Read {
     copy_gen: u32,
     /// Entries dropped: SyncBefore NONE; SyncAfter NONE (SyncBefore not).
     pub(crate) dropped: [u32; 2],
+    /// Buffer read pairs elided because an adjacent `FULL` global barrier already
+    /// ordered every producer and made writes visible to every buffer read (`W12C-10b`).
+    covered_reads: u32,
+    #[cfg(feature = "diagnostics")]
+    split_begins: u32,
     /// Kept entries given the clamp's read ([`Read::widen`]).
     widened: u32,
     /// Kept entries given any access ([`Read::host_access`]).
@@ -3337,9 +3374,11 @@ pub(crate) struct Read {
     buf_acquires: Vec<(usize, u32, u32)>,
     /// The call's texture entries as barriers on the host textures, in the
     /// title's order ([`Read::texture`]), parallel `no_elide` flags (depth-twin,
-    /// aliased-clear, or discarding entries), and the host textures they borrow.
+    /// aliased-clear, or discarding entries), resource-level backing spans for
+    /// RenderGraph alias-safe `SYNC_SPLIT` hoisting (`V5-D3`), and the host textures they borrow.
     textures: Vec<Texture>,
     tex_no_elide: Vec<bool>,
+    tex_res_spans: Vec<(usize, discard_zero::Span)>,
     copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
     /// What each of `textures` says of its texture to the list
     /// (`crate::host::HostList::stated`): its place in `copies`, and
@@ -3423,7 +3462,7 @@ pub(crate) struct Read {
 /// outside the title's mappings, become [`FULL`] (counted).
 #[allow(dead_code)]
 pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
-    read_into(None, count, groups, read, barrier_flags());
+    read_into_with_full(None, count, groups, read, barrier_flags(), false);
 }
 
 #[cold]
@@ -3524,11 +3563,12 @@ fn read_buffer_multi_nolist(
 }
 
 #[inline(always)]
-fn read_buffer_group_fast(list: &HostList, records: &[BufferRecord], read: &mut Read) {
+fn read_buffer_group_fast(list: &HostList, records: &[BufferRecord], read: &mut Read, covered: bool) {
     const _: () = assert!(
         (SYNC_SPLIT & SYNC_IMAGE) == 0
             && (BUFFER_ACCESS_MASK & !ACCESS_IMAGE) == ACCESS_STREAM_OUTPUT
             && (ACCESS_STREAM_OUTPUT & BUFFER_WRITE_ACCESS) != 0
+            && (ACCESS_STREAM_OUTPUT & PURE_READ_ACCESSES) == 0
     );
     read.buffers.reserve(records.len());
     read.buf_title_keys.reserve(records.len());
@@ -3566,21 +3606,19 @@ fn read_buffer_group_fast(list: &HostList, records: &[BufferRecord], read: &mut 
             {
                 read.buf_acquires.push((r.resource, r.sync[1], r.access[1]));
             }
-            read.take(g);
+            read.take_buffer(g, false);
             continue;
         }
         if is_buffer_readonly_access(r.access[0]) & is_buffer_readonly_access(r.access[1]) {
-            // `is_buffer_readonly_access` excludes `ACCESS_NO_ACCESS`, and `(SYNC_SPLIT & SYNC_IMAGE) == 0`,
-            // so `g.known()` + non-split reduces to two bitmask checks.
-            if (((r.sync[0] | r.sync[1]) & !SYNC_IMAGE) == 0)
-                & (((r.access[0] | r.access[1]) & !ACCESS_IMAGE) == 0)
-            {
-                #[cfg(feature = "diagnostics")]
-                stats::add(stats::BUFFER_RAR_ELIDED, 1);
+            if g.buffer_reads() {
+                if covered {
+                    read.covered_reads += 1;
+                } else {
+                    #[cfg(feature = "diagnostics")]
+                    stats::add(stats::BUFFER_RAR_ELIDED, 1);
+                }
                 continue;
             }
-            read.take(g);
-            continue;
         }
         if (r.resource != 0) & buffer_barrier_eligible(r.sync, r.access) {
             if r.resource == last_res {
@@ -3637,9 +3675,9 @@ fn read_buffer_group_fast(list: &HostList, records: &[BufferRecord], read: &mut 
                     crate::shadow::ExistingCopies::Fallback => {}
                 }
             }
-            // `read.take` handles `ACCESS_STREAM_OUTPUT` (outside `ACCESS_IMAGE`) identically to `read_buffer_group_slow`.
+            // `read.take_buffer` handles `ACCESS_STREAM_OUTPUT` (outside `ACCESS_IMAGE`) identically to `read_buffer_group_slow`.
         }
-        read.take(g);
+        read.take_buffer(g, covered);
     }
 }
 
@@ -3653,6 +3691,7 @@ fn read_buffer_group_slow(
     scoped_buf: bool,
     scoped_multi: bool,
     war_no_access: bool,
+    covered: bool,
 ) {
     if scoped_buf {
         read.buffers.reserve(records.len());
@@ -3672,6 +3711,10 @@ fn read_buffer_group_slow(
             continue;
         }
         last_key = (r.resource, r.sync, r.access);
+        if covered && g.buffer_reads() {
+            read.covered_reads += 1;
+            continue;
+        }
         let (global_g, buf_access) = match classify_buffer_barrier(g, war_no_access) {
             BufferBarrierKind::ElideRar => {
                 #[cfg(feature = "diagnostics")]
@@ -3766,12 +3809,24 @@ fn read_buffer_group_slow(
         {
             read.buf_acquires.push((r.resource, r.sync[1], r.access[1]));
         }
-        read.take(global_g);
+        read.take_buffer(global_g, covered);
     }
 }
 
-#[inline(never)]
+#[cfg(test)]
 fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut Read, bflags: u16) {
+    read_into_with_full(list, count, groups, read, bflags, false);
+}
+
+#[inline(never)]
+fn read_into_with_full(
+    list: Option<&HostList>,
+    count: u32,
+    groups: *const u8,
+    read: &mut Read,
+    bflags: u16,
+    after_full: bool,
+) {
     // Unconditional `.clear()` on `Copy`-element scratch `Vec`s (1 store each, zero branches).
     read.kept.clear();
     read.buffers.clear();
@@ -3779,8 +3834,14 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
     read.buf_acquires.clear();
     read.textures.clear();
     read.tex_no_elide.clear();
+    read.tex_res_spans.clear();
     read.says.clear();
     read.dropped = [0; 2];
+    read.covered_reads = 0;
+    #[cfg(feature = "diagnostics")]
+    {
+        read.split_begins = 0;
+    }
     read.orders_indirect = false;
     read.has_full = false;
     read.widened = 0;
@@ -3808,6 +3869,9 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
     } else {
         // SAFETY: the title passes `count` groups.
         let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+        // A texture group can insert twin copies (`twin_out`) ahead of this batch,
+        // so full-barrier adjacency applies strictly to buffer-only calls (`W12C-10b`).
+        let covered = after_full && groups.iter().all(|group| group.kind == GROUP_BUFFER);
         #[cfg(feature = "diagnostics")]
         let mut pairs = stats::PAIRS.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
@@ -3840,12 +3904,20 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
                         }
                     }
                     if fast_buf_group && let Some(list) = list {
-                        read_buffer_group_fast(list, records, read);
+                        read_buffer_group_fast(list, records, read, covered);
                     } else {
                         let scoped_buf = (bflags & BF_SCOPED_BUFFER) != 0;
                         let scoped_multi = scoped_buf && (bflags & BF_SCOPED_MULTI) != 0;
                         let war_no_access = (bflags & BF_WAR_NO_ACCESS) != 0;
-                        read_buffer_group_slow(list, records, read, scoped_buf, scoped_multi, war_no_access);
+                        read_buffer_group_slow(
+                            list,
+                            records,
+                            read,
+                            scoped_buf,
+                            scoped_multi,
+                            war_no_access,
+                            covered,
+                        );
                     }
                 }
                 GROUP_TEXTURE => {
@@ -3894,9 +3966,6 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
         stats::add(stats::CALLS, 1);
         stats::add(stats::TEXTURES_PASSED, read.textures.len() as u64);
         stats::add(stats::TEXTURES_REFUSED, u64::from(read.refused));
-        if read.kept.is_empty() && read.buffers.is_empty() && read.textures.is_empty() {
-            stats::add(stats::EMPTY_CALLS, 1);
-        }
         if read.orders_indirect {
             stats::add(stats::CALLS_ORDERING_INDIRECT, 1);
         }
@@ -4519,6 +4588,24 @@ impl Read {
         self.kept.push(g);
     }
 
+    /// Enhanced Barriers, "Split Barriers": a begin and its end must match.
+    /// At record time we cannot rule out an end in this execution scope, and a
+    /// global cannot carry `SYNC_SPLIT`. Both split halves stay outside
+    /// `SYNC_IMAGE` and go through [`Self::take`]'s `FULL` fallback even for
+    /// read pairs (`W12C-10b`, `02-larpcity 8b7cb1b5c`).
+    #[inline]
+    fn take_buffer(&mut self, g: Global, covered: bool) {
+        if covered && g.buffer_reads() {
+            self.covered_reads += 1;
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        if g.sync[1] == SYNC_SPLIT {
+            self.split_begins += 1;
+        }
+        self.take(g);
+    }
+
     /// One entry of a group: kept, dropped, or made [`FULL`].
     #[inline]
     fn take(&mut self, g: Global) {
@@ -4611,11 +4698,12 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
         widened
     };
     text.push_str(&format!(
-        " -> {} global{widened}, {} dropped (SyncBefore NONE {}, SyncAfter NONE {}){}; {recorded}",
+        " -> {} global{widened}, {} dropped (SyncBefore NONE {}, SyncAfter NONE {}, covered reads {}){}; {recorded}",
         read.kept.len(),
-        read.dropped[0] + read.dropped[1],
+        read.dropped[0] + read.dropped[1] + read.covered_reads,
         read.dropped[0],
         read.dropped[1],
+        read.covered_reads,
         if read.orders_indirect { ", orders execute-indirect" } else { "" },
     ));
     text
@@ -5895,6 +5983,9 @@ fn record_plain(
         };
         count += 1;
     }
+    if count == 0 {
+        return;
+    }
     // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout,
     // `Buffer` `D3D12_BUFFER_BARRIER`'s, and `Texture` `D3D12_TEXTURE_BARRIER`'s;
     // the barriers outlive the call and resources they borrow are held by the caller.
@@ -6346,6 +6437,7 @@ struct ClearSpan {
 /// Namespace mask matching `discard_zero::pooled_span` (clears bit 63 reserved
 /// for `COMMITTED_SPACE_BIT` so pooled heap addresses never collide with committed
 /// resource pointers).
+#[cfg(test)]
 const POOLED_SPACE_MASK: u64 = !(1u64 << 63);
 
 /// Scoped inter-run barrier separating physically overlapping aliased RT clears.
@@ -6377,13 +6469,7 @@ fn exact_clear_span(host_tex: &crate::resource::HostTexture, sub: [u32; 6]) -> C
     let res_raw = host_tex.texture.as_raw() as u64;
     let (_, _, _, _, mips, slices) = host_tex.desc_meta();
     let sub_span = discard_zero::committed_span(res_raw, mips, slices, sub);
-    let backing_span = if !host_tex.aliased() {
-        sub_span
-    } else if let Some((heap_raw, start, end)) = crate::poolheap::span_of(&host_tex.texture) {
-        Some(((heap_raw as u64) & POOLED_SPACE_MASK, start, end))
-    } else {
-        discard_zero::pooled_span(crate::poolheap::heap_of(&host_tex.texture))
-    };
+    let backing_span = discard_zero::resource_span(host_tex, sub);
     ClearSpan { res_raw, sub_span, backing_span }
 }
 
@@ -6509,6 +6595,37 @@ fn apply_side_effects_after(
     }
 }
 
+/// Whether the host command list ends [`title_groups`] immediately after a
+/// full global barrier (`W12C-10b`, `02-larpcity 8b7cb1b5c` `#211`, GPL-3.0-or-later).
+///
+/// Only a truly command-empty batch (no barriers, no post-barrier zeros, no
+/// `twin_out` before, and no `twin_in` after) preserves a prior `after_full`.
+/// A non-empty batch leaves the list after a full barrier only when it records
+/// solely `[FULL]` with no buffer/texture barriers, no trailing aliased zeros,
+/// and no trailing `twin_in` pass (a preceding `twin_out` runs before the
+/// barrier and is covered by it).
+fn after_full_state(
+    after_full: bool,
+    kept: &[Global],
+    has_buffers_or_textures: bool,
+    has_post_zeros: bool,
+    twins: impl IntoIterator<Item = bool>,
+) -> bool {
+    let (mut has_twin_out, mut has_twin_in) = (false, false);
+    for is_in in twins {
+        if is_in {
+            has_twin_in = true;
+        } else {
+            has_twin_out = true;
+        }
+    }
+    if kept.is_empty() && !has_buffers_or_textures && !has_post_zeros {
+        after_full && !has_twin_out && !has_twin_in
+    } else {
+        !has_buffers_or_textures && !has_post_zeros && kept == [FULL] && !has_twin_in
+    }
+}
+
 /// [`Read::widen`]) and its texture entries as texture barriers (nothing
 /// when no entry is left), with the copies of depth textures' twins ahead
 /// of and behind it ([`Read::twins`]). The list is told what the entries
@@ -6521,7 +6638,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     }
     READ.with_borrow_mut(|read| {
         let bflags = barrier_flags();
-        read_into(Some(list), count, groups, read, bflags);
+        let after_full = loom::is_after_full_barrier(list);
+        read_into_with_full(Some(list), count, groups, read, bflags, after_full);
         // Fast path for pure-global barrier calls: collapses hot + cold empty checks
         // into one bitwise-OR using `read.has_cold` (keeps all 7 cold `Vec`s untouched).
         let non_global_len = read.buffers.len()
@@ -6596,6 +6714,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                     read.kept.retain(|&g| !global_subsumed_by(g, prev));
                 }
             }
+            #[cfg(feature = "diagnostics")]
+            stats::elisions(read.covered_reads, read.split_begins, read.kept.is_empty());
             if !read.kept.is_empty() {
                 #[cfg(feature = "diagnostics")]
                 crate::passes::by(stats::SITE_TITLE);
@@ -6624,6 +6744,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 #[cfg(feature = "diagnostics")]
                 recorded(list, stats::SITE_TITLE);
             }
+            let full_after = after_full_state(after_full, &read.kept, false, false, []);
+            if full_after {
+                list.set_last_global_barrier(FULL);
+                list.loom.set_after_full(true);
+            } else {
+                list.loom.set_after_full(false);
+            }
             return read.orders_indirect;
         }
         if (bflags & BF_SCOPED_INDIRECT_WIDEN) == 0 && (!read.kept.is_empty() || !read.buffers.is_empty()) {
@@ -6651,6 +6778,17 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             list.prior_in_list_states(&read.copies, &read.textures, &read.aliased_clears, &mut read.prior_in_list);
         } else if !read.prior_in_list.is_empty() {
             read.prior_in_list.clear();
+        }
+        let graph_on = graph::on();
+        if !read.textures.is_empty() && graph_on && graph::render_graph_split_on() {
+            use windows::core::Interface;
+            read.tex_res_spans.reserve(read.copies.len());
+            for c in &read.copies {
+                read.tex_res_spans.push((
+                    c.texture.as_raw() as usize,
+                    discard_zero::fast_resource_backing_span(c),
+                ));
+            }
         }
         if !read.textures.is_empty() {
             let _zst = larp_tracy::zone_fine!("barrier: stated_batch");
@@ -6687,7 +6825,6 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 list.widen_stated_entry_sync(&read.stated_entry_indices, &read.widened_sync);
             }
         }
-        let graph_on = graph::on();
         // Narrow concrete single-purpose (and explicit-access `*GENERIC_READ`) texture barriers
         // BEFORE `tracker.process_textures` and `deep::refine_textures` while `read.tex_no_elide`
         // indices strictly match `read.textures`.
@@ -6832,7 +6969,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 read.kept.retain(|&g| !global_subsumed_by(g, prev));
             }
         }
-        if (read.kept.len() | read.buffers.len() | read.textures.len()) != 0 {
+        let empty = (read.kept.len() | read.buffers.len() | read.textures.len()) == 0;
+        #[cfg(feature = "diagnostics")]
+        stats::elisions(read.covered_reads, read.split_begins, empty);
+        if !empty {
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             if !has_side_effects {
@@ -6840,7 +6980,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             } else {
                 list.mark_gpu_barrier_work();
             }
-            if !loom::title(list, &mut read.kept, &mut read.buffers, &mut read.textures, has_side_effects) {
+            if !loom::title_with_spans(
+                list,
+                &mut read.kept,
+                &mut read.buffers,
+                &mut read.textures,
+                &read.tex_res_spans,
+                has_side_effects,
+            ) {
                 if !has_side_effects && graph_on {
                     graph::optimize_batch_for_opts(
                         &mut read.kept,
@@ -6866,6 +7013,22 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         }
         if has_side_effects {
             apply_side_effects_after(list, read, is_compute, do_clears, invalidates_twin);
+        }
+        let full_after = after_full_state(
+            after_full,
+            &read.kept,
+            !(read.buffers.is_empty() && read.textures.is_empty()),
+            do_zeros,
+            read.twins.iter().map(|t| t.0),
+        );
+        if full_after {
+            list.set_last_global_barrier(FULL);
+            list.loom.set_after_full(true);
+        } else {
+            list.loom.set_after_full(false);
+            if has_side_effects {
+                list.clear_last_global_barrier();
+            }
         }
         // Release `Arc`-owning scratch vectors so TLS does not keep host COM
         // resources alive between calls (`Copy`-only vectors are cleared at
@@ -8048,11 +8211,14 @@ pub(crate) fn full(list: &HostList) {
     list.note_barriers(&[FULL], &[], &[]);
     list.set_stage_state(advance_stage_state_on_global(list.stage_state(), FULL));
     if loom::flush_with_global(list, FULL) {
+        list.set_last_global_barrier(FULL);
+        list.loom.set_after_full(true);
         return;
     }
     loom::work(list);
     record(&list.list7, &[FULL], &[], &[]);
     list.set_last_global_barrier(FULL);
+    list.loom.set_after_full(true);
 }
 
 /// W4A (`crate::cullfirst::cull_wait_chain`): inserts a full global barrier
@@ -8192,6 +8358,19 @@ fn sync_wait_barrier(list: &HostList, barrier: Global, defer: bool) {
     if !handled {
         loom::work(list);
         record(&list.list7, &[barrier], &[], &[]);
+        if barrier == FULL {
+            list.set_last_global_barrier(FULL);
+            list.loom.set_after_full(true);
+        } else {
+            list.loom.set_after_full(false);
+        }
+    } else if barrier == FULL {
+        list.set_last_global_barrier(FULL);
+        if !defer {
+            list.loom.set_after_full(true);
+        }
+    } else {
+        list.loom.set_after_full(false);
     }
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
@@ -8558,7 +8737,9 @@ pub(crate) mod stats {
     pub(crate) const BUFFER_WAR_NARROWED: usize = 37;
     pub(crate) const SITE_WINDOW_VISIBILITY: usize = 38;
     pub(crate) const SITE_BLACKWELL_DOF_AFTER: usize = 39;
-    const COUNTERS: usize = 40;
+    pub(crate) const READS_ELIDED: usize = 40;
+    pub(crate) const SPLIT_BEGINS_KEPT: usize = 41;
+    const COUNTERS: usize = 42;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -8568,6 +8749,66 @@ pub(crate) mod stats {
 
     pub(crate) fn add(c: usize, n: u64) {
         COUNT[c].fetch_add(n, Relaxed);
+    }
+
+    /// `W12C-10b` (`02-larpcity 8b7cb1b5c` `#211`, GPL-3.0-or-later): per-thread
+    /// 64-call batched elision counters so hot `title_groups` paths avoid atomic
+    /// RMW traffic on every barrier call.
+    #[derive(Default)]
+    struct ElisionBatch {
+        reads: u64,
+        split_kept: u64,
+        empty: u64,
+        calls: u8,
+    }
+
+    impl ElisionBatch {
+        fn flush(&mut self) {
+            if self.reads != 0 {
+                add(READS_ELIDED, self.reads);
+                self.reads = 0;
+            }
+            if self.split_kept != 0 {
+                add(SPLIT_BEGINS_KEPT, self.split_kept);
+                self.split_kept = 0;
+            }
+            if self.empty != 0 {
+                add(EMPTY_CALLS, self.empty);
+                self.empty = 0;
+            }
+            self.calls = 0;
+        }
+    }
+
+    impl Drop for ElisionBatch {
+        fn drop(&mut self) {
+            self.flush();
+        }
+    }
+
+    thread_local! {
+        static ELISION_BATCH: std::cell::RefCell<ElisionBatch> = Default::default();
+    }
+
+    pub(crate) fn elisions(reads: u32, split_kept: u32, empty: bool) {
+        ELISION_BATCH.with_borrow_mut(|b| {
+            b.reads += u64::from(reads);
+            b.split_kept += u64::from(split_kept);
+            b.empty += u64::from(empty);
+            b.calls = b.calls.wrapping_add(1);
+            if b.calls >= 64 {
+                b.flush();
+            }
+        });
+    }
+
+    pub(crate) fn flush_elisions() {
+        ELISION_BATCH.with_borrow_mut(ElisionBatch::flush);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_counter(c: usize) -> u64 {
+        COUNT[c].load(Relaxed)
     }
 
     /// What the title's barriers said of a texture a command of the
@@ -8601,6 +8842,7 @@ pub(crate) mod stats {
 
     /// The barrier lines of the diagnostics report, per frame.
     pub(crate) fn report(frames: f64) {
+        flush_elisions();
         let c: Vec<f64> = COUNT.iter().map(|a| a.swap(0, Relaxed) as f64 / frames).collect();
         let pairs = PAIRS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
         let objects = OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
@@ -8645,7 +8887,8 @@ pub(crate) mod stats {
              textures with a colour twin, {:.1} twins given what the depth texture holds (entering UNORDERED_ACCESS) \
              and {:.1} depth textures what the twin holds (leaving it), {:.1} not given (a range of a depth texture \
              with a stencil plane; must be 0); sync_wait 0x420 decoded: {:.1} skipped (RO_CACHE_ONLY), {:.1} narrowed; \
-             buffer barriers: {:.1} RAR elided, {:.1} WAR narrowed; copy-zero unorderable skipped (total): {}",
+             buffer barriers: {:.1} RAR elided, {:.1} covered reads elided (post-FULL), {:.1} split begins kept, {:.1} WAR narrowed; \
+             copy-zero unorderable skipped (total): {}",
             c[BRACKETS],
             c[TWINS_IN],
             c[TWINS_OUT],
@@ -8653,6 +8896,8 @@ pub(crate) mod stats {
             c[SYNC_DECODED_SKIPPED],
             c[SYNC_DECODED_NARROWED],
             c[BUFFER_RAR_ELIDED],
+            c[READS_ELIDED],
+            c[SPLIT_BEGINS_KEPT],
             c[BUFFER_WAR_NARROWED],
             super::unorderable_skipped(),
         );
@@ -10989,5 +11234,299 @@ mod device_copy_source_tests {
         assert_eq!(read.buffers[0].access[1], ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE);
         assert_eq!(read.buffers[1].sync[1], SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING);
         assert_eq!(read.buffers[1].access[1], ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE);
+    }
+
+    #[test]
+    fn w12c10b_pure_read_accesses_and_global_buffer_reads_strictness() {
+        use super::{
+            ACCESS_COMMON, ACCESS_CONSTANT_BUFFER, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE,
+            ACCESS_DEPTH_STENCIL_READ, ACCESS_DEPTH_STENCIL_WRITE, ACCESS_INDEX_BUFFER,
+            ACCESS_INDIRECT_ARGUMENT, ACCESS_NO_ACCESS, ACCESS_RENDER_TARGET, ACCESS_RESOLVE_SOURCE,
+            ACCESS_RTAS_READ, ACCESS_RTAS_WRITE, ACCESS_SHADER_RESOURCE, ACCESS_SHADING_RATE_SOURCE,
+            ACCESS_STREAM_OUTPUT, ACCESS_UNORDERED_ACCESS, ACCESS_VERTEX_BUFFER, BUFFER_WRITE_ACCESS,
+            BufferBarrierKind, Global, PURE_READ_ACCESSES, SYNC_ALL, SYNC_ALL_SHADING,
+            SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_EXECUTE_INDIRECT, SYNC_NONE, SYNC_SPLIT,
+            classify_buffer_barrier, is_buffer_readonly_access,
+        };
+
+        assert_eq!(PURE_READ_ACCESSES & BUFFER_WRITE_ACCESS, 0);
+        assert!(!is_buffer_readonly_access(ACCESS_COMMON));
+        assert!(!is_buffer_readonly_access(ACCESS_NO_ACCESS));
+        assert!(!is_buffer_readonly_access(ACCESS_DEPTH_STENCIL_READ));
+        assert!(!is_buffer_readonly_access(ACCESS_SHADING_RATE_SOURCE));
+        assert!(!is_buffer_readonly_access(ACCESS_RTAS_READ));
+        assert!(!is_buffer_readonly_access(ACCESS_UNORDERED_ACCESS));
+        assert!(!is_buffer_readonly_access(ACCESS_STREAM_OUTPUT));
+        assert!(is_buffer_readonly_access(PURE_READ_ACCESSES));
+        assert!(is_buffer_readonly_access(ACCESS_VERTEX_BUFFER | ACCESS_INDEX_BUFFER));
+
+        // Valid pure buffer-read pairs without indirect ordering.
+        let ok = [
+            Global {
+                sync: [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_SHADER_RESOURCE, ACCESS_CONSTANT_BUFFER],
+            },
+            Global {
+                sync: [SYNC_COPY, SYNC_ALL_SHADING],
+                access: [ACCESS_COPY_SOURCE, ACCESS_VERTEX_BUFFER | ACCESS_INDEX_BUFFER],
+            },
+            Global {
+                sync: [SYNC_ALL_SHADING, SYNC_COPY],
+                access: [ACCESS_RESOLVE_SOURCE, ACCESS_COPY_SOURCE],
+            },
+        ];
+        for g in ok {
+            assert!(g.buffer_reads(), "expected buffer_reads for {g:?}");
+            assert_eq!(classify_buffer_barrier(g, false), BufferBarrierKind::ElideRar);
+        }
+
+        // Rejected cases: indirect ordering, writes, texture/RTAS read bits, COMMON, NO_ACCESS,
+        // SYNC_NONE, SYNC_SPLIT (begin & end), and unknown bits.
+        let reject = [
+            // Indirect argument read ordered by SYNC_EXECUTE_INDIRECT or SYNC_ALL must NOT elide!
+            Global {
+                sync: [SYNC_COPY, SYNC_EXECUTE_INDIRECT],
+                access: [ACCESS_COPY_SOURCE, ACCESS_INDIRECT_ARGUMENT],
+            },
+            Global {
+                sync: [SYNC_ALL, SYNC_ALL],
+                access: [ACCESS_SHADER_RESOURCE, ACCESS_INDIRECT_ARGUMENT],
+            },
+            // Writes on either side.
+            Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            },
+            Global {
+                sync: [SYNC_COPY, SYNC_ALL_SHADING],
+                access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+            },
+            Global {
+                sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+                access: [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+            },
+            Global {
+                sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+                access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE],
+            },
+            Global {
+                sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+                access: [ACCESS_RTAS_WRITE, ACCESS_SHADER_RESOURCE],
+            },
+            // Texture-only & RTAS read bits.
+            Global {
+                sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+                access: [ACCESS_DEPTH_STENCIL_READ, ACCESS_SHADER_RESOURCE],
+            },
+            Global {
+                sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+                access: [ACCESS_SHADING_RATE_SOURCE, ACCESS_SHADER_RESOURCE],
+            },
+            Global {
+                sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+                access: [ACCESS_RTAS_READ, ACCESS_SHADER_RESOURCE],
+            },
+            // COMMON / NO_ACCESS.
+            Global {
+                sync: [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_COMMON, ACCESS_SHADER_RESOURCE],
+            },
+            Global {
+                sync: [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_SHADER_RESOURCE, ACCESS_NO_ACCESS],
+            },
+            // SYNC_NONE and SYNC_SPLIT halves.
+            Global {
+                sync: [SYNC_NONE, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_SHADER_RESOURCE, ACCESS_CONSTANT_BUFFER],
+            },
+            Global {
+                sync: [SYNC_ALL_SHADING, SYNC_SPLIT],
+                access: [ACCESS_SHADER_RESOURCE, ACCESS_CONSTANT_BUFFER],
+            },
+            Global {
+                sync: [SYNC_SPLIT, SYNC_ALL_SHADING],
+                access: [ACCESS_SHADER_RESOURCE, ACCESS_CONSTANT_BUFFER],
+            },
+            // Unknown sync bit.
+            Global {
+                sync: [1u32 << 29, SYNC_ALL_SHADING],
+                access: [ACCESS_SHADER_RESOURCE, ACCESS_CONSTANT_BUFFER],
+            },
+        ];
+        for g in reject {
+            assert!(!g.buffer_reads(), "expected !buffer_reads for {g:?}");
+            assert_ne!(classify_buffer_barrier(g, false), BufferBarrierKind::ElideRar);
+        }
+    }
+
+    #[test]
+    fn w12c10b_take_buffer_covered_and_read_into_with_full() {
+        use super::{
+            ACCESS_CONSTANT_BUFFER, ACCESS_COPY_SOURCE, ACCESS_INDIRECT_ARGUMENT,
+            ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, BufferRecord, FULL, GROUP_BUFFER,
+            GROUP_TEXTURE, Global, Group, Read, SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING, SYNC_COPY,
+            SYNC_EXECUTE_INDIRECT, SYNC_SPLIT, TextureRecord, WHOLE, read_into_with_full,
+        };
+
+        let mut r = Read::default();
+        let pure_read = Global {
+            sync: [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_CONSTANT_BUFFER],
+        };
+        let indirect_read = Global {
+            sync: [SYNC_COPY, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_COPY_SOURCE, ACCESS_INDIRECT_ARGUMENT],
+        };
+        let write_read = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let split_begin = Global {
+            sync: [SYNC_ALL_SHADING, SYNC_SPLIT],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_CONSTANT_BUFFER],
+        };
+        let split_end = Global {
+            sync: [SYNC_SPLIT, SYNC_ALL_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_CONSTANT_BUFFER],
+        };
+
+        // Uncovered: pure_read goes through `take` -> kept.
+        r.take_buffer(pure_read, false);
+        assert_eq!(r.kept, vec![pure_read]);
+        assert_eq!(r.covered_reads, 0);
+
+        // Covered: pure_read elided; indirect, write, split begin & end all kept (splits -> FULL).
+        r.kept.clear();
+        r.take_buffer(pure_read, true);
+        assert!(r.kept.is_empty());
+        assert_eq!(r.covered_reads, 1);
+
+        r.take_buffer(indirect_read, true);
+        r.take_buffer(write_read, true);
+        r.take_buffer(split_begin, true);
+        r.take_buffer(split_end, true);
+        assert_eq!(r.kept, vec![indirect_read, write_read, FULL, FULL]);
+        assert!(r.orders_indirect);
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(r.split_begins, 1);
+
+        // Buffer-only `read_into_with_full(..., after_full = true)` elides pure reads via
+        // `covered_reads` while preserving indirect-ordering reads.
+        let recs = [
+            BufferRecord {
+                sync: [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_SHADER_RESOURCE, ACCESS_CONSTANT_BUFFER],
+                resource: 0,
+                offset: 0,
+                size: u64::MAX,
+            },
+            BufferRecord {
+                sync: [SYNC_COPY, SYNC_EXECUTE_INDIRECT],
+                access: [ACCESS_COPY_SOURCE, ACCESS_INDIRECT_ARGUMENT],
+                resource: 0,
+                offset: 0,
+                size: u64::MAX,
+            },
+        ];
+        let buf_only_groups = [Group {
+            kind: GROUP_BUFFER,
+            count: recs.len() as u32,
+            records: recs.as_ptr().cast(),
+        }];
+        read_into_with_full(None, 1, buf_only_groups.as_ptr().cast(), &mut r, 0, true);
+        assert_eq!(r.covered_reads, 1);
+        assert_eq!(r.kept, vec![indirect_read]);
+        assert!(r.orders_indirect);
+
+        // Mixed `GROUP_BUFFER + GROUP_TEXTURE` disables full-barrier adjacency (`covered == false`)
+        // because texture groups can inject `twin_out` ahead of the barrier.
+        let tex_recs = [TextureRecord {
+            sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+            layout: [0, 0],
+            resource: 0,
+            sub: WHOLE,
+            flags: 0,
+            _pad: 0,
+        }];
+        let mixed_groups = [
+            Group {
+                kind: GROUP_BUFFER,
+                count: recs.len() as u32,
+                records: recs.as_ptr().cast(),
+            },
+            Group {
+                kind: GROUP_TEXTURE,
+                count: tex_recs.len() as u32,
+                records: tex_recs.as_ptr().cast(),
+            },
+        ];
+        read_into_with_full(None, 2, mixed_groups.as_ptr().cast(), &mut r, 0, true);
+        assert_eq!(r.covered_reads, 0, "mixed texture+buffer call must disable post-FULL covered elision");
+        assert_eq!(r.kept, vec![indirect_read]);
+    }
+
+    #[test]
+    fn w12c10b_after_full_state_invariants_and_twin_invalidation() {
+        use super::{
+            ACCESS_COMMON, BF_WAR_NO_ACCESS, FULL, Global, SYNC_ALL, SYNC_COMPUTE_SHADING,
+            after_full_state, barrier_flags,
+        };
+
+        // Safety invariant: `LARP_WAR_NO_ACCESS` remains default OFF unless explicitly enabled.
+        if std::env::var_os("LARP_WAR_NO_ACCESS").is_none() {
+            assert_eq!(barrier_flags() & BF_WAR_NO_ACCESS, 0);
+        }
+
+        // Empty batch preserves prior `after_full` ONLY with no twin copies or post zeros.
+        assert!(after_full_state(true, &[], false, false, []));
+        assert!(!after_full_state(false, &[], false, false, []));
+        assert!(!after_full_state(true, &[], false, true, []));
+        assert!(!after_full_state(true, &[], false, false, [false])); // twin_out ran
+        assert!(!after_full_state(true, &[], false, false, [true]));  // twin_in ran
+
+        // Non-empty `[FULL]` sets `true` iff no buffers/textures, no post zeros, no trailing twin_in.
+        assert!(after_full_state(false, &[FULL], false, false, []));
+        // Preceding `twin_out` (`false`) executes before `[FULL]`, so list still ends after FULL.
+        assert!(after_full_state(false, &[FULL], false, false, [false]));
+        // Trailing `twin_in` (`true`) or aliased zeros invalidate `after_full`!
+        assert!(!after_full_state(true, &[FULL], false, false, [true]));
+        assert!(!after_full_state(true, &[FULL], false, false, [false, true]));
+        assert!(!after_full_state(true, &[FULL], false, true, []));
+        assert!(!after_full_state(true, &[FULL], true, false, []));
+
+        // Non-FULL global (e.g. narrowed by Loom compute chain) clears `after_full`.
+        let narrowed = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        };
+        assert!(!after_full_state(true, &[narrowed], false, false, []));
+        assert!(!after_full_state(true, &[FULL, narrowed], false, false, []));
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn w12c10b_stats_elisions_batches_64_calls() {
+        use super::stats;
+
+        stats::flush_elisions();
+        let r0 = stats::load_counter(stats::READS_ELIDED);
+        let s0 = stats::load_counter(stats::SPLIT_BEGINS_KEPT);
+        let e0 = stats::load_counter(stats::EMPTY_CALLS);
+
+        for _ in 0..63 {
+            stats::elisions(2, 1, true);
+        }
+        // Still buffered in thread-local batch before the 64th call.
+        assert_eq!(stats::load_counter(stats::READS_ELIDED), r0);
+        assert_eq!(stats::load_counter(stats::SPLIT_BEGINS_KEPT), s0);
+        assert_eq!(stats::load_counter(stats::EMPTY_CALLS), e0);
+
+        // 64th call flushes the full batch to atomic counters.
+        stats::elisions(2, 1, true);
+        assert_eq!(stats::load_counter(stats::READS_ELIDED), r0 + 128);
+        assert_eq!(stats::load_counter(stats::SPLIT_BEGINS_KEPT), s0 + 64);
+        assert_eq!(stats::load_counter(stats::EMPTY_CALLS), e0 + 64);
     }
 }

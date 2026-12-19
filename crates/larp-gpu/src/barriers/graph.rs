@@ -46,11 +46,11 @@
 //! 3. **Alias-safe `SYNC_SPLIT` hoisting helpers ([`can_split_across`], [`hoist_split_pair`]):**
 //!    - Uses `discard_zero::{Span, meet}` (respecting `committed_span` and `pooled_span`
 //!      without re-introducing slab-wide `apply_side_effects_after` splits from pre-`372fa7e`).
-//! 4. **RTAS / `SYNC_RAYTRACING` evaluation & `BeginRenderPass` scaffolding:**
-//!    - [`narrow_rtas_sync`] documents exact `BUILD_RTAS` / `COPY_RTAS` / `RAYTRACING` scoping
-//!      for future `rtpar.rs` integration (note: `rtpar::post_global` currently always emits
-//!      `SYNC_ALL_SHADING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COPY` on Direct lists and
-//!      settles separately from `loom::Pending`).
+//! 4. **RTAS / `SYNC_RAYTRACING` narrowing & `BeginRenderPass` scaffolding:**
+//!    - [`narrow_rtas_sync`] is wired directly into `rtpar::post_global` and `rtpar::settled_global`,
+//!      replacing unnecessary `SYNC_ALL` RTAS handoff drains with exact `SYNC_BUILD_RTAS` /
+//!      `SYNC_COPY_RTAS` / `SYNC_RAYTRACING` scopes while preserving Wave B (`4dae749`)
+//!      compute-list `SYNC_RAYTRACING` invariants.
 //!    - [`begin_render_pass_if_supported`] / [`end_render_pass_if_active`] are strictly gated
 //!      on `render_passes_tier >= 1` (guaranteed no-op on RTX 3080 Ti `render_passes_tier == 0`).
 
@@ -127,6 +127,34 @@ pub(super) fn on() -> bool {
     on
 }
 
+/// Whether `LARP_RENDER_GRAPH_SPLIT` is enabled (default ON; `0`/`off`/`false`/`no` disables).
+/// Gates RenderGraph alias-aware `SYNC_SPLIT` Begin/End hoisting via [`can_split_across`]
+/// and [`hoist_split_pair`] in `loom.rs` / `barriers.rs` (`V5-D3`).
+#[inline(always)]
+pub(super) fn render_graph_split_on() -> bool {
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = parse_env_default_on(std::env::var("LARP_RENDER_GRAPH_SPLIT").ok().as_deref());
+            tracing::info!(
+                on,
+                "barriers: RenderGraph alias-safe SYNC_SPLIT hoisting (LARP_RENDER_GRAPH_SPLIT)"
+            );
+            on
+        })
+    }
+    let on = init();
+    STATE.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
 // ---- Telemetry (flushed every 30 s by `loom::second`) -----------------------
 
 pub(super) const C_GLOBALS_MERGED: usize = 0;
@@ -140,7 +168,10 @@ pub(super) const C_PENDING_MERGES: usize = 7;
 pub(super) const C_SPLITS_KEPT: usize = 8;
 pub(super) const C_SPLITS_MERGED_FLUSH: usize = 9;
 pub(super) const C_BATCHES_SAVED: usize = 10;
-const COUNTERS: usize = 11;
+pub(super) const C_RG_SPLITS_HOISTED: usize = 11;
+pub(super) const C_RG_SPLITS_BLOCKED: usize = 12;
+pub(super) const C_RG_OVERWRITE_PROVEN: usize = 13;
+const COUNTERS: usize = 14;
 
 static C: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
@@ -203,6 +234,9 @@ pub(super) fn report(frames: f64) {
         pending_merges = format_args!("{:.1}", vals[C_PENDING_MERGES]),
         splits_kept = format_args!("{:.1}", vals[C_SPLITS_KEPT]),
         splits_merged_flush = format_args!("{:.1}", vals[C_SPLITS_MERGED_FLUSH]),
+        rg_splits_hoisted = format_args!("{:.1}", vals[C_RG_SPLITS_HOISTED]),
+        rg_splits_blocked = format_args!("{:.1}", vals[C_RG_SPLITS_BLOCKED]),
+        rg_overwrite_proven = format_args!("{:.1}", vals[C_RG_OVERWRITE_PROVEN]),
         batches_saved = format_args!("{:.1}", vals[C_BATCHES_SAVED]),
         "barriers: LARP_BARRIER_GRAPH per frame over the last 30 s"
     );
@@ -541,7 +575,7 @@ fn tex_subsumes(big: Texture, small: Texture) -> bool {
     big.resource == small.resource
         && big.layout == small.layout
         && big.flags == small.flags
-        && range_covers(big.sub, small.sub)
+        && ResourceRange::TextureSub(big.sub).covers(ResourceRange::TextureSub(small.sub))
         && sync_covers(big.sync[0], small.sync[0])
         && sync_covers(big.sync[1], small.sync[1])
         && access_covers(big.access[0], small.access[0])
@@ -1497,10 +1531,61 @@ pub(super) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batc
     }
     thread_local! {
         static SCRATCH: std::cell::RefCell<BatchScratch> = Default::default();
+        static DAG: std::cell::RefCell<RenderGraphDag> = Default::default();
     }
     SCRATCH.with_borrow_mut(|s| {
         s.clear();
         let mut emitted = 0usize;
+        let use_dag = render_graph_split_on() && batches.len() >= 3;
+        if use_dag {
+            DAG.with_borrow_mut(|dag| {
+                dag.clear();
+                let mut accs = Vec::new();
+                for batch in batches {
+                    accs.clear();
+                    for b in &batch.buffers {
+                        let span = super::discard_zero::pooled_span_from_raw(b.resource);
+                        accs.push(PassAccess {
+                            dep: ResourceDep::buffer(b.resource as usize, b.offset, b.size, span),
+                            kind: PassAccessKind::Write,
+                        });
+                    }
+                    for t in &batch.textures {
+                        let span = super::discard_zero::pooled_span_from_raw(t.resource);
+                        let kind = if t.discards_contents() || t.flags != 0 {
+                            PassAccessKind::DiscardWrite
+                        } else if is_tex_readonly_access(t.access[1]) {
+                            PassAccessKind::Read
+                        } else {
+                            PassAccessKind::Write
+                        };
+                        accs.push(PassAccess {
+                            dep: ResourceDep::texture(t.resource as usize, t.sub, span),
+                            kind,
+                        });
+                    }
+                    let pass_idx = dag.add_pass(PassKind::BarrierPass, &accs);
+                    if pass_idx > 0 {
+                        for t in &batch.textures {
+                            let span = super::discard_zero::pooled_span_from_raw(t.resource);
+                            dag.add_barrier(0, pass_idx, *t, span);
+                        }
+                    }
+                }
+                let placements = dag.plan_split_hoists();
+                let hoisted = placements
+                    .iter()
+                    .filter(|p| {
+                        p.hoisted
+                            && p.barrier_idx < dag.barriers.len()
+                            && p.begin_after_pass < p.end_before_pass
+                            && p.begin.sync[1] == SYNC_SPLIT
+                            && p.end.is_some_and(|e| e.sync[0] == SYNC_SPLIT)
+                    })
+                    .count() as u64;
+                count(C_RG_SPLITS_HOISTED, hoisted);
+            });
+        }
         for batch in batches {
             if batch.globals.is_empty() && batch.buffers.is_empty() && batch.textures.is_empty() {
                 continue;
@@ -1543,16 +1628,134 @@ pub(super) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batc
     });
 }
 
-// ---- Alias-safe SYNC_SPLIT hoisting helpers ---------------------------------
+// ---- Alias-safe SYNC_SPLIT hoisting & RenderGraph pass-level DAG ------------
+
+/// Normalizes a non-`SYNC_SPLIT` D3D12 sync mask so `SYNC_ALL` is never combined
+/// with narrower sync bits (D3D12 Enhanced Barriers spec invariant).
+#[inline(always)]
+pub(super) const fn normalize_sync_all(sync: u32) -> u32 {
+    if (sync & SYNC_ALL) != 0 {
+        SYNC_ALL
+    } else {
+        sync
+    }
+}
+
+/// True for `D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_*` layouts that must stay unsplit
+/// on Direct lists so `host::sanitize_direct_bracket_pair` (`GH #14`) can remap
+/// async-compute -> direct transitions cleanly without violating D3D12 split matching.
+#[inline(always)]
+pub(super) const fn is_compute_queue_layout(layout: u32) -> bool {
+    matches!(
+        layout,
+        LAYOUT_COMPUTE_COMMON
+            | LAYOUT_COMPUTE_GENERIC_READ
+            | LAYOUT_COMPUTE_UNORDERED_ACCESS
+            | LAYOUT_COMPUTE_SHADER_RESOURCE
+            | LAYOUT_COMPUTE_COPY_SOURCE
+            | LAYOUT_COMPUTE_COPY_DEST
+    )
+}
+
+/// Exact subresource or byte-interval range for a RenderGraph dependency edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResourceRange {
+    TextureSub([u32; 6]),
+    BufferBytes { offset: u64, size: u64 },
+}
+
+impl ResourceRange {
+    /// True iff two ranges on the SAME resource overlap.
+    #[inline]
+    pub(crate) fn overlaps(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::TextureSub(a), Self::TextureSub(b)) => sub_ranges_overlap(a, b),
+            (
+                Self::BufferBytes { offset: a_off, size: a_sz },
+                Self::BufferBytes { offset: b_off, size: b_sz },
+            ) => {
+                if a_sz == 0 || b_sz == 0 {
+                    return false;
+                }
+                if a_sz == u64::MAX || b_sz == u64::MAX {
+                    return true;
+                }
+                let a_end = a_off.saturating_add(a_sz);
+                let b_end = b_off.saturating_add(b_sz);
+                a_off < b_end && b_off < a_end
+            }
+            // Mismatched kinds on the same resource pointer fail closed.
+            _ => true,
+        }
+    }
+
+    /// True iff `self` completely covers `other` on the same resource.
+    #[inline]
+    pub(crate) fn covers(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::TextureSub(a), Self::TextureSub(b)) => range_covers(a, b),
+            (
+                Self::BufferBytes { offset: a_off, size: a_sz },
+                Self::BufferBytes { offset: b_off, size: b_sz },
+            ) => {
+                if a_sz == u64::MAX {
+                    return true;
+                }
+                if b_sz == u64::MAX {
+                    return false;
+                }
+                let a_end = a_off.saturating_add(a_sz);
+                let b_end = b_off.saturating_add(b_sz);
+                a_off <= b_off && b_end <= a_end
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Exact `(resource, subresource/byte_range, poolheap_span)` dependency descriptor
+/// used by RenderGraph split hoisting and pass-liveness analysis (`V5-D3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResourceDep {
+    pub(crate) resource: usize,
+    pub(crate) range: ResourceRange,
+    pub(crate) span: Span,
+}
+
+impl ResourceDep {
+    #[inline]
+    pub(crate) const fn texture(resource: usize, sub: [u32; 6], span: Span) -> Self {
+        Self { resource, range: ResourceRange::TextureSub(sub), span }
+    }
+
+    #[inline]
+    pub(crate) const fn buffer(resource: usize, offset: u64, size: u64, span: Span) -> Self {
+        Self { resource, range: ResourceRange::BufferBytes { offset, size }, span }
+    }
+
+    /// True iff `self` and `other` may alias the same GPU memory:
+    /// - Same non-null `resource`: exact subresource / byte-range overlap check
+    ///   (disjoint mips/slices or disjoint buffer byte slices do NOT conflict!).
+    /// - Distinct resources (or null): exact backing `poolheap_span` / `committed_span`
+    ///   overlap via `discard_zero::meet` (`None` fails closed).
+    #[inline]
+    pub(crate) fn conflicts_with(self, other: Self) -> bool {
+        if self.resource != 0 && self.resource == other.resource {
+            return self.range.overlaps(other.range);
+        }
+        meet(self.span, other.span)
+    }
+}
 
 /// Returns `true` iff `tex` may be split into a `SYNC_SPLIT` Begin/End pair across
 /// intervening non-graphics dispatches/barriers whose backing alias spans are listed
 /// in `intervening_spans`.
 ///
-/// Respects `discard_zero::meet` so textures sharing a `pooled_span` (same `ID3D12Heap`
-/// slab) or unknown `None` span are never hoisted across each other, while disjoint
-/// `committed_span`s or distinct heap spans may be hoisted safely.
-#[allow(dead_code)]
+/// Respects `discard_zero::meet` so textures sharing an overlapping `poolheap` byte
+/// span (or conservative slab-wide `pooled_span` / unknown `None` span) are never
+/// hoisted across each other, while disjoint `committed_span`s or distinct heap spans
+/// may be hoisted safely. Also rejects `COMPUTE_QUEUE_*` layouts (`GH #14` direct-bracket
+/// invariant) and `DISCARD` / `LAYOUT_UNDEFINED` / `ACCESS_NO_ACCESS` transitions.
 pub(super) fn can_split_across(
     tex: &Texture,
     tex_span: Span,
@@ -1570,6 +1773,8 @@ pub(super) fn can_split_across(
         || tex.access[0] == ACCESS_NO_ACCESS
         || tex.access[1] == ACCESS_NO_ACCESS
         || (tex.sync[1] & !SPLIT_GFX_ONLY_AFTER) != 0
+        || is_compute_queue_layout(tex.layout[0])
+        || is_compute_queue_layout(tex.layout[1])
     {
         return false;
     }
@@ -1577,28 +1782,573 @@ pub(super) fn can_split_across(
 }
 
 /// Splits a validated texture barrier into matching D3D12 Enhanced Barriers `SYNC_SPLIT`
-/// `(begin, end)` halves sharing identical `access`, `layout`, `resource`, and `sub`.
-#[allow(dead_code)]
+/// `(begin, end)` halves sharing identical `access`, `layout`, `resource`, and `sub`,
+/// normalizing `SYNC_ALL` on `begin.sync[0]` so `SYNC_ALL` is never combined with other bits.
 #[inline]
 pub(super) fn hoist_split_pair(tex: Texture) -> (Texture, Texture) {
-    let begin = Texture { sync: [tex.sync[0], SYNC_SPLIT], flags: 0, ..tex };
-    let end = Texture { sync: [SYNC_SPLIT, tex.sync[1]], flags: 0, ..tex };
+    let s0 = normalize_sync_all(tex.sync[0]);
+    let s1 = normalize_sync_all(tex.sync[1]);
+    let begin = Texture { sync: [s0, SYNC_SPLIT], flags: 0, ..tex };
+    let end = Texture { sync: [SYNC_SPLIT, s1], flags: 0, ..tex };
     (begin, end)
+}
+
+/// Looks up the backing [`Span`] for `res_raw` inside `res_spans`, falling back to
+/// `discard_zero::pooled_span_from_raw` (`None` fail-closed if unknown).
+#[inline]
+pub(super) fn lookup_tex_span(res_raw: *mut core::ffi::c_void, res_spans: &[(usize, Span)]) -> Span {
+    let key = res_raw as usize;
+    if key == 0 {
+        return None;
+    }
+    if let Some(&(_, span)) = res_spans.iter().find(|&&(k, _)| k == key) {
+        return span;
+    }
+    super::discard_zero::pooled_span_from_raw(res_raw)
+}
+
+/// Live RenderGraph `SYNC_SPLIT` hoisting pass for `loom::Pending` right before a
+/// compute dispatch or non-discard non-graphics barrier flush (`V5-D3`).
+///
+/// Validates each candidate graphics-only-consumer texture barrier through
+/// [`can_split_across`] against exact `(resource, subresource/byte_range, poolheap_span)`
+/// dependencies of all sibling pending texture & buffer barriers, any extra
+/// `intervening_buffers` / `intervening_textures`, and all already-open `split_texs`,
+/// then splits validated barriers via [`hoist_split_pair`]. Zero heap allocation on
+/// steady-state batches (`<= 32` peers).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn hoist_split_textures_for_dispatch(
+    buffers: &[Buffer],
+    textures: &mut [Texture],
+    res_spans: &[(usize, Span)],
+    intervening_buffers: &[Buffer],
+    intervening_textures: &[Texture],
+    intervening_res_spans: &[(usize, Span)],
+    intervening_has_discard: bool,
+    split_texs: &mut Vec<Texture>,
+    split_tex_spans: &mut Vec<Span>,
+    split_tex_bloom: &mut u64,
+    ptr_bloom: impl Fn(*mut core::ffi::c_void) -> u64,
+) -> u32 {
+    const STACK_CAP: usize = 32;
+    let len = textures.len();
+    if len == 0 {
+        return 0;
+    }
+    let batch_has_discard = intervening_has_discard
+        || textures.iter().any(|t| t.discards_contents() || t.flags != 0)
+        || intervening_textures.iter().any(|t| t.discards_contents() || t.flags != 0);
+    let mut hoisted = 0u32;
+    let mut blocked = 0u32;
+    for i in 0..len {
+        let t = textures[i];
+        // Quick skip for non-gfx-consumer or already-split barriers before gathering peer spans.
+        if has_split(t.sync)
+            || t.sync[0] == SYNC_NONE
+            || t.sync[1] == SYNC_NONE
+            || (t.sync[1] & !SPLIT_GFX_ONLY_AFTER) != 0
+        {
+            continue;
+        }
+        let span_i = lookup_tex_span(t.resource, res_spans);
+        let dep_i = ResourceDep::texture(t.resource as usize, t.sub, span_i);
+        let mut stack = [None; STACK_CAP];
+        let mut stack_n = 0usize;
+        let mut overflow: Option<Vec<Span>> = None;
+        let mut direct_conflict = false;
+        let mut push_span = |other_span: Span| {
+            if let Some(ref mut v) = overflow {
+                v.push(other_span);
+            } else if stack_n < STACK_CAP {
+                stack[stack_n] = other_span;
+                stack_n += 1;
+            } else {
+                let mut v = Vec::with_capacity(STACK_CAP * 2);
+                v.extend_from_slice(&stack);
+                v.push(other_span);
+                overflow = Some(v);
+            }
+        };
+        // Check pooled buffers in the same batch or intervening batch: only pooled buffers
+        // (tracked in `poolheap::span_of`) can alias a pooled texture's backing heap!
+        for b in buffers.iter().chain(intervening_buffers.iter()) {
+            if let Some(b_span) = super::discard_zero::pooled_span_from_raw(b.resource) {
+                let b_dep = ResourceDep::buffer(b.resource as usize, b.offset, b.size, Some(b_span));
+                if dep_i.conflicts_with(b_dep) {
+                    direct_conflict = true;
+                    break;
+                }
+                push_span(Some(b_span));
+            }
+        }
+        let mut push_peer = |other_res: *mut core::ffi::c_void, other_sub: [u32; 6], other_span: Span| -> bool {
+            let other_dep = ResourceDep::texture(other_res as usize, other_sub, other_span);
+            if other_dep.resource != 0 && other_dep.resource == dep_i.resource {
+                // Same resource: overlapping subresources conflict immediately; disjoint
+                // subresources on the same texture do NOT block split hoisting.
+                return other_dep.range.overlaps(dep_i.range);
+            }
+            push_span(other_span);
+            false
+        };
+        if !direct_conflict {
+            for (j, other) in textures.iter().enumerate() {
+                if j == i {
+                    continue;
+                }
+                let span_j = lookup_tex_span(other.resource, res_spans);
+                if push_peer(other.resource, other.sub, span_j) {
+                    direct_conflict = true;
+                    break;
+                }
+            }
+        }
+        if !direct_conflict {
+            for other in intervening_textures {
+                let span_o = lookup_tex_span(other.resource, intervening_res_spans);
+                if push_peer(other.resource, other.sub, span_o) {
+                    direct_conflict = true;
+                    break;
+                }
+            }
+        }
+        if !direct_conflict {
+            for (k, st) in split_texs.iter().enumerate() {
+                let st_span = split_tex_spans.get(k).copied().unwrap_or(None);
+                if push_peer(st.resource, st.sub, st_span) {
+                    direct_conflict = true;
+                    break;
+                }
+            }
+        }
+        if direct_conflict {
+            blocked += 1;
+            continue;
+        }
+        let peers: &[Span] = match overflow.as_deref() {
+            Some(v) => v,
+            None => &stack[..stack_n],
+        };
+        if !can_split_across(&t, span_i, peers, batch_has_discard, false) {
+            blocked += 1;
+            continue;
+        }
+        let (begin, end) = hoist_split_pair(t);
+        textures[i] = begin;
+        *split_tex_bloom |= ptr_bloom(t.resource);
+        split_texs.push(end);
+        split_tex_spans.push(span_i);
+        hoisted += 1;
+    }
+    count(C_RG_SPLITS_HOISTED, u64::from(hoisted));
+    count(C_RG_SPLITS_BLOCKED, u64::from(blocked));
+    hoisted
+}
+
+/// Kind of pass node inside [`RenderGraphDag`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PassKind {
+    #[allow(dead_code)]
+    RenderPass,
+    #[allow(dead_code)]
+    ComputePass,
+    #[allow(dead_code)]
+    CopyPass,
+    #[allow(dead_code)]
+    RtBuildPass,
+    #[allow(dead_code)]
+    RayTracePass,
+    BarrierPass,
+}
+
+/// Read/write access classification for a RenderGraph pass edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PassAccessKind {
+    Read,
+    Write,
+    DiscardWrite,
+}
+
+/// One resource access edge attached to a [`PassNode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PassAccess {
+    pub(crate) dep: ResourceDep,
+    pub(crate) kind: PassAccessKind,
+}
+
+/// Pass-level texture transition registered between producer `producer_pass` and
+/// consumer `consumer_pass` for `SYNC_SPLIT` hoisting analysis.
+#[derive(Clone, Copy)]
+pub(crate) struct PassBarrier {
+    pub(crate) producer_pass: usize,
+    pub(crate) consumer_pass: usize,
+    pub(crate) tex: Texture,
+    pub(crate) span: Span,
+}
+
+/// Result of [`RenderGraphDag::plan_split_hoists`] for one transition.
+#[derive(Clone, Copy)]
+pub(crate) struct SplitHoistPlacement {
+    pub(crate) barrier_idx: usize,
+    pub(crate) begin_after_pass: usize,
+    pub(crate) end_before_pass: usize,
+    pub(crate) hoisted: bool,
+    pub(crate) begin: Texture,
+    pub(crate) end: Option<Texture>,
+}
+
+/// Lightweight pass node stored in [`RenderGraphDag`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PassNode {
+    pub(crate) kind: PassKind,
+    pub(crate) accesses_start: u32,
+    pub(crate) accesses_len: u32,
+    pub(crate) has_discard: bool,
+}
+
+/// Formal per-pass proof that a render-target or texture subresource range is
+/// completely overwritten without observing prior texels (`V5-D3`).
+///
+/// Every guard must hold (fail-closed) before a discard-clear can be elided
+/// under opt-in `LARP_DAG_OVERWRITE_ELIDE=1`:
+/// - `full_viewport_scissor`: viewport and scissor cover `[0..extent.0, 0..extent.1]`
+/// - `opaque_all_channels`: blending disabled and color write mask is full `0xF`
+///   (or full depth+stencil write for depth targets)
+/// - `no_depth_stencil_reject`: depth/stencil test cannot reject pixels
+/// - `no_shader_discard`: pixel shader contains no `discard`/clip/early-out kill
+/// - `fullscreen_or_title_clear`: fullscreen opaque draw or explicit title clear
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FullOverwriteProof {
+    pub(crate) resource: usize,
+    pub(crate) sub: [u32; 6],
+    pub(crate) extent: (u32, u32),
+    pub(crate) full_viewport_scissor: bool,
+    pub(crate) opaque_all_channels: bool,
+    pub(crate) no_depth_stencil_reject: bool,
+    pub(crate) no_shader_discard: bool,
+    pub(crate) fullscreen_or_title_clear: bool,
+}
+
+impl FullOverwriteProof {
+    /// Constructs a verified full-overwrite proof for an explicit title
+    /// `ClearRenderTargetView` / `ClearDepthStencilView` covering `sub`.
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) const fn title_clear(resource: usize, sub: [u32; 6], extent: (u32, u32)) -> Self {
+        Self {
+            resource,
+            sub,
+            extent,
+            full_viewport_scissor: true,
+            opaque_all_channels: true,
+            no_depth_stencil_reject: true,
+            no_shader_discard: true,
+            fullscreen_or_title_clear: true,
+        }
+    }
+
+    /// Constructs a verified full-overwrite proof for a fullscreen opaque draw
+    /// with full viewport/scissor, full channel mask, no depth/stencil rejection,
+    /// and no shader discard.
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) const fn fullscreen_opaque(resource: usize, sub: [u32; 6], extent: (u32, u32)) -> Self {
+        Self {
+            resource,
+            sub,
+            extent,
+            full_viewport_scissor: true,
+            opaque_all_channels: true,
+            no_depth_stencil_reject: true,
+            no_shader_discard: true,
+            fullscreen_or_title_clear: true,
+        }
+    }
+
+    /// True iff every conservative full-coverage overwrite guard holds.
+    #[inline]
+    pub(crate) const fn proves_full_overwrite(&self) -> bool {
+        self.resource != 0
+            && self.extent.0 > 0
+            && self.extent.1 > 0
+            && self.full_viewport_scissor
+            && self.opaque_all_channels
+            && self.no_depth_stencil_reject
+            && self.no_shader_discard
+            && self.fullscreen_or_title_clear
+    }
+}
+
+/// Associates a [`FullOverwriteProof`] with the owning pass index in [`RenderGraphDag`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PassOverwriteRecord {
+    pub(crate) pass_idx: usize,
+    pub(crate) proof: FullOverwriteProof,
+}
+
+/// One aliased/discarded RT acquisition inside [`RenderGraphDag`] whose liveness
+/// can be verified by [`RenderGraphDag::evaluate_discard_elisions`] for opt-in
+/// `LARP_DAG_OVERWRITE_ELIDE=1` (`V5-D3`).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DiscardAcquisition {
+    pub(crate) acq_pass: usize,
+    pub(crate) dep: ResourceDep,
+    pub(crate) class: super::discard_zero::Class,
+    pub(crate) samples: u32,
+    pub(crate) clear_color_is_zero: bool,
+}
+
+/// Reusable pass-level RenderGraph DAG (`V5-D3`) tracking exact
+/// `(resource, subresource/byte_range, poolheap_span)` dependencies across passes
+/// to hoist `SYNC_SPLIT` Begin/End pairs across non-conflicting intermediate work
+/// and prove full-RT overwrite liveness for opt-in `LARP_DAG_OVERWRITE_ELIDE=1`.
+#[derive(Default)]
+pub(crate) struct RenderGraphDag {
+    pub(crate) passes: Vec<PassNode>,
+    pub(crate) accesses: Vec<PassAccess>,
+    pub(crate) barriers: Vec<PassBarrier>,
+    pub(crate) overwrites: Vec<PassOverwriteRecord>,
+}
+
+// SAFETY: `Texture.resource` pointers inside `barriers` reference free-threaded
+// D3D12 resources held alive by the owning `HostList` until reset.
+unsafe impl Send for RenderGraphDag {}
+
+impl RenderGraphDag {
+    pub(crate) fn clear(&mut self) {
+        self.passes.clear();
+        self.accesses.clear();
+        self.barriers.clear();
+        self.overwrites.clear();
+    }
+
+    /// Registers a full-RT overwrite proof produced during `pass_idx` (`V5-D3`).
+    #[allow(dead_code)]
+    pub(crate) fn add_full_overwrite(&mut self, pass_idx: usize, proof: FullOverwriteProof) {
+        self.overwrites.push(PassOverwriteRecord { pass_idx, proof });
+    }
+
+    /// Proves whether an aliased/discarded RT acquisition at `acq_pass` covering `dep`
+    /// is completely overwritten before any read, partial write, alias hazard, or
+    /// list escape (`V5-D3`). Strictly fail-closed:
+    /// - Rejects MSAA (`samples != 1`), non-zero clear colors, null resources, and
+    ///   unknown backing spans (`dep.span.is_none()`).
+    /// - Walks every subsequent pass `k in (acq_pass + 1)..passes.len()`:
+    ///   - Any read on an overlapping subresource of `dep.resource` -> `false`.
+    ///   - Any overlapping `poolheap_span` alias access on a different resource -> `false`.
+    ///   - First write to `dep.resource` overlapping `dep.range`: returns `true` ONLY
+    ///     when pass `k` carries a verified [`FullOverwriteProof`] whose subresource
+    ///     range completely covers `dep.range` (and pass `k` does not read `dep`);
+    ///     otherwise returns `false`.
+    /// - Reaching the end of the DAG without a verified full overwrite -> `false`
+    ///   (escaping acquisitions always stay cleared).
+    #[allow(dead_code)]
+    pub(crate) fn is_discard_elidable(
+        &self,
+        acq_pass: usize,
+        dep: ResourceDep,
+        samples: u32,
+        clear_color_is_zero: bool,
+    ) -> bool {
+        if samples != 1
+            || !clear_color_is_zero
+            || dep.resource == 0
+            || dep.span.is_none()
+            || acq_pass >= self.passes.len()
+        {
+            return false;
+        }
+        for k in (acq_pass + 1)..self.passes.len() {
+            let mut pass_reads_dep = false;
+            let mut pass_writes_same = false;
+            let mut pass_alias_conflict = false;
+            for acc in self.pass_accesses(k) {
+                if acc.dep.resource != 0 && acc.dep.resource == dep.resource {
+                    if acc.dep.range.overlaps(dep.range) {
+                        match acc.kind {
+                            PassAccessKind::Read => pass_reads_dep = true,
+                            PassAccessKind::Write | PassAccessKind::DiscardWrite => {
+                                pass_writes_same = true;
+                            }
+                        }
+                    }
+                } else if dep.conflicts_with(acc.dep) {
+                    pass_alias_conflict = true;
+                }
+            }
+            if pass_reads_dep || pass_alias_conflict {
+                return false;
+            }
+            if pass_writes_same {
+                let proven = self.overwrites.iter().any(|rec| {
+                    rec.pass_idx == k
+                        && rec.proof.resource == dep.resource
+                        && rec.proof.proves_full_overwrite()
+                        && ResourceRange::TextureSub(rec.proof.sub).covers(dep.range)
+                });
+                return proven;
+            }
+        }
+        false
+    }
+
+    /// Evaluates every [`DiscardAcquisition`] in `acquisitions`, feeding both
+    /// positive proofs and negative fail-closed taint verdicts into
+    /// `discard_zero::note_dag_rt_overwrite` (ready for opt-in `LARP_DAG_OVERWRITE_ELIDE=1`).
+    /// Returns the number of acquisitions proven full-overwrite in this DAG.
+    #[allow(dead_code)]
+    pub(crate) fn evaluate_discard_elisions(&self, acquisitions: &[DiscardAcquisition]) -> usize {
+        let mut proven_n = 0usize;
+        for acq in acquisitions {
+            let proven = self.is_discard_elidable(
+                acq.acq_pass,
+                acq.dep,
+                acq.samples,
+                acq.clear_color_is_zero,
+            );
+            super::discard_zero::note_dag_rt_overwrite(acq.class, proven);
+            if proven {
+                proven_n += 1;
+            }
+        }
+        if proven_n > 0 {
+            count(C_RG_OVERWRITE_PROVEN, proven_n as u64);
+        }
+        proven_n
+    }
+
+    /// Appends a pass node with its read/write `ResourceDep` edges and returns its index.
+    pub(crate) fn add_pass(&mut self, kind: PassKind, accesses: &[PassAccess]) -> usize {
+        let start = self.accesses.len() as u32;
+        let has_discard = accesses.iter().any(|a| a.kind == PassAccessKind::DiscardWrite);
+        self.accesses.extend_from_slice(accesses);
+        let idx = self.passes.len();
+        self.passes.push(PassNode {
+            kind,
+            accesses_start: start,
+            accesses_len: accesses.len() as u32,
+            has_discard,
+        });
+        idx
+    }
+
+    /// Registers a producer -> consumer texture barrier edge for split hoisting analysis.
+    pub(crate) fn add_barrier(
+        &mut self,
+        producer_pass: usize,
+        consumer_pass: usize,
+        tex: Texture,
+        span: Span,
+    ) -> usize {
+        let idx = self.barriers.len();
+        self.barriers.push(PassBarrier { producer_pass, consumer_pass, tex, span });
+        idx
+    }
+
+    #[inline]
+    pub(crate) fn pass_accesses(&self, pass_idx: usize) -> &[PassAccess] {
+        let Some(p) = self.passes.get(pass_idx) else {
+            return &[];
+        };
+        let start = p.accesses_start as usize;
+        let end = start + p.accesses_len as usize;
+        &self.accesses[start..end]
+    }
+
+    /// Evaluates every registered [`PassBarrier`] in the DAG: whenever at least one
+    /// non-conflicting intermediate pass sits between `producer_pass` and `consumer_pass`
+    /// and [`can_split_across`] + exact `ResourceDep` conflict checks pass, emits a
+    /// hoisted `(Begin, End)` pair via [`hoist_split_pair`]; otherwise retains the
+    /// normalized atomic barrier right before `consumer_pass`.
+    pub(crate) fn plan_split_hoists(&self) -> Vec<SplitHoistPlacement> {
+        let mut out = Vec::with_capacity(self.barriers.len());
+        let mut intervening_spans = Vec::new();
+        for (idx, pb) in self.barriers.iter().enumerate() {
+            let mut atomic = pb.tex;
+            if !has_split(atomic.sync) {
+                atomic.sync[0] = normalize_sync_all(atomic.sync[0]);
+                atomic.sync[1] = normalize_sync_all(atomic.sync[1]);
+            }
+            let has_gap = pb.consumer_pass > pb.producer_pass + 1
+                && pb.consumer_pass < self.passes.len();
+            if !has_gap {
+                out.push(SplitHoistPlacement {
+                    barrier_idx: idx,
+                    begin_after_pass: pb.consumer_pass,
+                    end_before_pass: pb.consumer_pass,
+                    hoisted: false,
+                    begin: atomic,
+                    end: None,
+                });
+                continue;
+            }
+            let dep = ResourceDep::texture(pb.tex.resource as usize, pb.tex.sub, pb.span);
+            intervening_spans.clear();
+            let mut has_discard = false;
+            let mut has_gfx = false;
+            let mut dep_conflict = false;
+            for mid in (pb.producer_pass + 1)..pb.consumer_pass {
+                let node = self.passes[mid];
+                has_discard |= node.has_discard;
+                if matches!(node.kind, PassKind::RenderPass | PassKind::RayTracePass) {
+                    has_gfx = true;
+                }
+                for acc in self.pass_accesses(mid) {
+                    if dep.conflicts_with(acc.dep) {
+                        dep_conflict = true;
+                        break;
+                    }
+                    if acc.dep.resource != dep.resource {
+                        intervening_spans.push(acc.dep.span);
+                    }
+                }
+                if dep_conflict {
+                    break;
+                }
+            }
+            if !dep_conflict
+                && can_split_across(&pb.tex, pb.span, &intervening_spans, has_discard, has_gfx)
+            {
+                let (begin, end) = hoist_split_pair(pb.tex);
+                out.push(SplitHoistPlacement {
+                    barrier_idx: idx,
+                    begin_after_pass: pb.producer_pass,
+                    end_before_pass: pb.consumer_pass,
+                    hoisted: true,
+                    begin,
+                    end: Some(end),
+                });
+            } else {
+                out.push(SplitHoistPlacement {
+                    barrier_idx: idx,
+                    begin_after_pass: pb.consumer_pass,
+                    end_before_pass: pb.consumer_pass,
+                    hoisted: false,
+                    begin: atomic,
+                    end: None,
+                });
+            }
+        }
+        out
+    }
 }
 
 // ---- RTAS / SYNC_RAYTRACING evaluation helper -------------------------------
 
 /// Computes the exact post-build `SYNC_BUILD_RTAS` / `SYNC_COPY_RTAS` / `SYNC_RAYTRACING`
-/// consumer sync scope for a ray-tracing acceleration-structure build barrier.
+/// producer & consumer sync scopes for a ray-tracing acceleration-structure build barrier
+/// (wired into `rtpar::post_global` and `rtpar::settled_global`, `V5-D3`).
 ///
-/// Note (`rtpar.rs` evaluation): in the Wave D `ngfx` trace, `layer: ray-tracing structure
-/// builds` is the #1 `layer:*` WFI site (`0.237 ms` WFI, `22 go_idle`, `12 subchsw`),
-/// largely because `rtpar::post_global` unconditionally sets
-/// `SYNC_ALL_SHADING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COPY` on Direct lists and
-/// settles via `record_plain` ahead of `loom::Pending`. For a BLAS-only batch whose next
-/// consumer on the same list is a TLAS build or compaction copy, narrowing `SyncAfter` to
-/// `SYNC_BUILD_RTAS | SYNC_COPY_RTAS` (preserving `SYNC_RAYTRACING` / shading once a TLAS
-/// or `DispatchRays` / `RayQuery` follows) avoids stalling unrelated graphics shaders.
+/// - Replaces unnecessary `SYNC_ALL` pipeline drains on explicit-access RTAS handoffs
+///   with exact `SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COMPUTE_SHADING` (producer) and
+///   exact `SYNC_RAYTRACING` / shading / RTAS-build (consumer) scopes while preserving
+///   opaque `ACCESS_COMMON` `SYNC_ALL` barriers strictly normalized (never OR-ing bits onto `SYNC_ALL`).
+/// - For a BLAS-only batch whose next consumer on the same list is a TLAS build or
+///   compaction copy, narrows `SyncAfter` to `SYNC_BUILD_RTAS | SYNC_COPY_RTAS` (stripping
+///   `ACCESS_COPY_SOURCE` / `ACCESS_SHADER_RESOURCE` without collapsing to `ACCESS_COMMON`).
+/// - On Compute lists (`is_compute_list`), strips `SYNC_ALL_SHADING` and always preserves
+///   `SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS` (Wave B `4dae749`).
 pub(super) fn narrow_rtas_sync(
     mut g: Global,
     is_blas_only: bool,
@@ -1609,10 +2359,38 @@ pub(super) fn narrow_rtas_sync(
     const RTAS_BUILD_STAGE: u32 = SYNC_BUILD_RTAS | SYNC_COPY_RTAS;
     const RTAS_BUILD_ACCESS: u32 =
         ACCESS_RTAS_READ | ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS;
-    if has_split(g.sync) || (g.sync[0] & RTAS_BUILD_STAGE) == 0 {
+    const COPY_ACCESS: u32 = ACCESS_COPY_SOURCE | ACCESS_COPY_DEST;
+    if has_split(g.sync) {
         return g;
     }
-    if is_blas_only && next_is_tlas_build_only && (g.sync[1] & SYNC_ALL) == 0 {
+    if (g.sync[0] & SYNC_ALL) != 0 {
+        if g.access[0] != ACCESS_COMMON
+            && g.access[0] != ACCESS_NO_ACCESS
+            && (g.access[0] & ACCESS_RTAS_WRITE) != 0
+        {
+            let mut s0 = RTAS_BUILD_STAGE | SYNC_COMPUTE_SHADING;
+            if (g.access[0] & COPY_ACCESS) != 0 {
+                s0 |= SYNC_COPY;
+            }
+            g.sync[0] = s0;
+        } else {
+            g.sync[0] = SYNC_ALL;
+            return g;
+        }
+    }
+    if (g.sync[0] & RTAS_BUILD_STAGE) == 0 {
+        return g;
+    }
+    let sync1_is_all = (g.sync[1] & SYNC_ALL) != 0;
+    let explicit_rtas_consumer = g.access[1] != ACCESS_COMMON
+        && g.access[1] != ACCESS_NO_ACCESS
+        && (g.access[1] & ACCESS_RTAS_READ) != 0;
+    if sync1_is_all && !explicit_rtas_consumer {
+        // Opaque `ACCESS_COMMON` / non-RTAS `SYNC_ALL`: keep strictly normalized `SYNC_ALL`.
+        g.sync[1] = SYNC_ALL;
+        return g;
+    }
+    if is_blas_only && next_is_tlas_build_only {
         g.sync[1] = RTAS_BUILD_STAGE;
         // Strip consumer accesses incompatible with `SYNC_BUILD_RTAS | SYNC_COPY_RTAS`
         // (e.g. `ACCESS_COPY_SOURCE` requires `SYNC_COPY`) and never collapse to `0` (`ACCESS_COMMON`).
@@ -1629,12 +2407,29 @@ pub(super) fn narrow_rtas_sync(
         return g;
     }
     if is_compute_list {
-        if (g.sync[1] & SYNC_ALL) == 0 {
+        if sync1_is_all {
+            let mut after = SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | RTAS_BUILD_STAGE;
+            if (g.access[1] & COPY_ACCESS) != 0 {
+                after |= SYNC_COPY;
+            }
+            g.sync[1] = after;
+        } else {
             g.sync[1] &= !SYNC_ALL_SHADING;
             g.sync[1] |= SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | RTAS_BUILD_STAGE;
         }
-    } else if has_dispatch_rays && (g.sync[1] & SYNC_ALL) == 0 {
+    } else if sync1_is_all {
+        let mut after = SYNC_ALL_SHADING | SYNC_RAYTRACING | RTAS_BUILD_STAGE;
+        if (g.access[1] & COPY_ACCESS) != 0 {
+            after |= SYNC_COPY;
+        }
+        g.sync[1] = after;
+    } else if has_dispatch_rays {
         g.sync[1] |= SYNC_RAYTRACING | RTAS_BUILD_STAGE;
+    } else {
+        g.sync[1] |= RTAS_BUILD_STAGE;
+        if (g.sync[1] & SYNC_ALL_SHADING) == 0 {
+            g.sync[1] |= SYNC_RAYTRACING;
+        }
     }
     g
 }
@@ -2171,12 +2966,35 @@ mod tests {
         assert_ne!(tlas.sync[1] & SYNC_ALL_SHADING, 0);
         let blas_shader = narrow_rtas_sync(base, true, false, false, false);
         assert_ne!(blas_shader.sync[1] & SYNC_ALL_SHADING, 0);
-        // Compute list replaces ALL_SHADING with COMPUTE_SHADING, never OR-ing onto SYNC_ALL.
+        // Compute list replaces ALL_SHADING with COMPUTE_SHADING | RAYTRACING (Wave B 4dae749),
+        // and narrows explicit-RTAS SYNC_ALL drains while keeping opaque ACCESS_COMMON SYNC_ALL intact!
         let compute = narrow_rtas_sync(base, false, true, false, false);
         assert_eq!(compute.sync[1] & SYNC_ALL_SHADING, 0);
         assert_ne!(compute.sync[1] & SYNC_COMPUTE_SHADING, 0);
-        let compute_all = Global { sync: [SYNC_BUILD_RTAS, SYNC_ALL], ..base };
-        assert_eq!(narrow_rtas_sync(compute_all, false, true, false, false).sync[1], SYNC_ALL);
+        assert_ne!(compute.sync[1] & SYNC_RAYTRACING, 0);
+        let compute_all_explicit = Global { sync: [SYNC_ALL, SYNC_ALL], ..base };
+        let narrowed_cmp = narrow_rtas_sync(compute_all_explicit, false, true, false, false);
+        assert_eq!(narrowed_cmp.sync[0], SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COMPUTE_SHADING);
+        assert_eq!(
+            narrowed_cmp.sync[1],
+            SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COPY
+        );
+        assert_eq!(narrowed_cmp.sync[1] & (SYNC_ALL | SYNC_ALL_SHADING), 0);
+        let direct_all_explicit = Global { sync: [SYNC_ALL, SYNC_ALL], ..base };
+        let narrowed_dir = narrow_rtas_sync(direct_all_explicit, false, false, false, false);
+        assert_eq!(narrowed_dir.sync[0], SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COMPUTE_SHADING);
+        assert_eq!(
+            narrowed_dir.sync[1],
+            SYNC_ALL_SHADING | SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COPY
+        );
+        assert_eq!(narrowed_dir.sync[1] & SYNC_ALL, 0);
+        let blas_all_to_tlas = narrow_rtas_sync(direct_all_explicit, true, false, true, false);
+        assert_eq!(blas_all_to_tlas.sync[1], SYNC_BUILD_RTAS | SYNC_COPY_RTAS);
+        let opaque_common_all = Global {
+            sync: [SYNC_BUILD_RTAS, SYNC_ALL],
+            access: [ACCESS_RTAS_WRITE, ACCESS_COMMON],
+        };
+        assert_eq!(narrow_rtas_sync(opaque_common_all, false, true, false, false).sync[1], SYNC_ALL);
         // Direct list with DispatchRays preserves ALL_SHADING and adds SYNC_RAYTRACING.
         let ser = narrow_rtas_sync(base, false, false, false, true);
         assert_ne!(ser.sync[1] & SYNC_ALL_SHADING, 0);
@@ -2380,5 +3198,351 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn render_graph_dag_hoists_splits_and_blocks_resource_subresource_byte_and_poolheap_hazards() {
+        use super::super::discard_zero::pooled_exact_span;
+
+        let span_a = pooled_exact_span(0xA000, 0, 4096);
+        let span_a_overlap = pooled_exact_span(0xA000, 2048, 6144);
+        let span_a_disjoint = pooled_exact_span(0xA000, 4096, 8192);
+        let span_c1 = committed_span(0x100, 2, 1, WHOLE);
+
+        // Exact ResourceDep conflict rules: same resource compares subresources/byte ranges;
+        // distinct resources compare poolheap spans (unknown None fails closed).
+        let mip0 = ResourceDep::texture(0x100, [0, 1, 0, 1, 0, 1], span_a);
+        let mip1 = ResourceDep::texture(0x100, [1, 1, 0, 1, 0, 1], span_a);
+        let whole_100 = ResourceDep::texture(0x100, WHOLE, span_a);
+        let alias_overlap = ResourceDep::texture(0x200, WHOLE, span_a_overlap);
+        let alias_disjoint = ResourceDep::texture(0x300, WHOLE, span_a_disjoint);
+        let unknown_res = ResourceDep::texture(0x400, WHOLE, None);
+        assert!(!mip0.conflicts_with(mip1));
+        assert!(mip0.conflicts_with(whole_100));
+        assert!(whole_100.conflicts_with(alias_overlap));
+        assert!(!whole_100.conflicts_with(alias_disjoint));
+        assert!(whole_100.conflicts_with(unknown_res));
+
+        let buf_lo = ResourceDep::buffer(0x500, 0, 256, span_c1);
+        let buf_hi = ResourceDep::buffer(0x500, 256, 256, span_c1);
+        let buf_mid = ResourceDep::buffer(0x500, 128, 256, span_c1);
+        let buf_all = ResourceDep::buffer(0x500, 0, u64::MAX, span_c1);
+        assert!(!buf_lo.conflicts_with(buf_hi));
+        assert!(buf_lo.conflicts_with(buf_mid));
+        assert!(buf_lo.conflicts_with(buf_all));
+        assert!(buf_all.range.covers(buf_lo.range));
+        assert!(!buf_lo.range.covers(buf_all.range));
+
+        // DAG scenario: Pass 0 (RenderPass writes 0x100 on heap A [0..4096)) ->
+        // Pass 1 (ComputePass touches disjoint heap A [4096..8192)) ->
+        // Pass 2 (RenderPass reads 0x100 as PS SRV). Should hoist Begin after Pass 0, End before Pass 2!
+        let mut dag = RenderGraphDag::default();
+        let p0 = dag.add_pass(PassKind::RenderPass, &[PassAccess { dep: whole_100, kind: PassAccessKind::Write }]);
+        let _p1 = dag.add_pass(PassKind::ComputePass, &[PassAccess { dep: alias_disjoint, kind: PassAccessKind::Write }]);
+        let p2 = dag.add_pass(PassKind::RenderPass, &[PassAccess { dep: whole_100, kind: PassAccessKind::Read }]);
+        let rt_to_ps = tex(
+            [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+            [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+            0x100,
+        );
+        dag.add_barrier(p0, p2, rt_to_ps, span_a);
+        let plan = dag.plan_split_hoists();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].barrier_idx, 0);
+        assert!(plan[0].hoisted);
+        assert_eq!(plan[0].begin_after_pass, p0);
+        assert_eq!(plan[0].end_before_pass, p2);
+        assert_eq!(plan[0].begin.sync, [SYNC_RENDER_TARGET, SYNC_SPLIT]);
+        let end = plan[0].end.expect("end split half");
+        assert_eq!(end.sync, [SYNC_SPLIT, SYNC_PIXEL_SHADING]);
+        assert_eq!(plan[0].begin.layout, [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE]);
+        assert_eq!(plan[0].begin.layout, end.layout);
+        assert_eq!(plan[0].begin.access, end.access);
+
+        // Hazard blocking: overlapping poolheap span in intermediate pass MUST block hoisting!
+        let mut dag_alias = RenderGraphDag::default();
+        let a0 = dag_alias.add_pass(PassKind::RenderPass, &[PassAccess { dep: whole_100, kind: PassAccessKind::Write }]);
+        let _a1 = dag_alias.add_pass(PassKind::ComputePass, &[PassAccess { dep: alias_overlap, kind: PassAccessKind::Write }]);
+        let a2 = dag_alias.add_pass(PassKind::RenderPass, &[PassAccess { dep: whole_100, kind: PassAccessKind::Read }]);
+        dag_alias.add_barrier(a0, a2, rt_to_ps, span_a);
+        let plan_alias = dag_alias.plan_split_hoists();
+        assert!(!plan_alias[0].hoisted);
+        assert!(plan_alias[0].end.is_none());
+
+        // Hazard blocking: intervening RenderPass (graphics work) or DiscardWrite MUST block hoisting!
+        let mut dag_gfx = RenderGraphDag::default();
+        let g0 = dag_gfx.add_pass(PassKind::RenderPass, &[PassAccess { dep: whole_100, kind: PassAccessKind::Write }]);
+        let _g1 = dag_gfx.add_pass(PassKind::RenderPass, &[PassAccess { dep: alias_disjoint, kind: PassAccessKind::Write }]);
+        let g2 = dag_gfx.add_pass(PassKind::RenderPass, &[PassAccess { dep: whole_100, kind: PassAccessKind::Read }]);
+        dag_gfx.add_barrier(g0, g2, rt_to_ps, span_a);
+        assert!(!dag_gfx.plan_split_hoists()[0].hoisted);
+
+        let mut dag_rt = RenderGraphDag::default();
+        let r0 = dag_rt.add_pass(PassKind::RenderPass, &[PassAccess { dep: whole_100, kind: PassAccessKind::Write }]);
+        let _r1 = dag_rt.add_pass(PassKind::RayTracePass, &[PassAccess { dep: alias_disjoint, kind: PassAccessKind::Read }]);
+        let r2 = dag_rt.add_pass(PassKind::RenderPass, &[PassAccess { dep: whole_100, kind: PassAccessKind::Read }]);
+        dag_rt.add_barrier(r0, r2, rt_to_ps, span_a);
+        assert!(!dag_rt.plan_split_hoists()[0].hoisted);
+
+        let mut dag_disc = RenderGraphDag::default();
+        let d0 = dag_disc.add_pass(PassKind::RenderPass, &[PassAccess { dep: whole_100, kind: PassAccessKind::Write }]);
+        let _d1 = dag_disc.add_pass(PassKind::ComputePass, &[PassAccess { dep: alias_disjoint, kind: PassAccessKind::DiscardWrite }]);
+        let d2 = dag_disc.add_pass(PassKind::RenderPass, &[PassAccess { dep: whole_100, kind: PassAccessKind::Read }]);
+        dag_disc.add_barrier(d0, d2, rt_to_ps, span_a);
+        assert!(!dag_disc.plan_split_hoists()[0].hoisted);
+    }
+
+    #[test]
+    fn split_hoisting_normalizes_sync_all_and_preserves_gh14_direct_brackets() {
+        use super::super::discard_zero::pooled_exact_span;
+
+        let span_a = pooled_exact_span(0xA000, 0, 4096);
+        let span_b = pooled_exact_span(0xA000, 4096, 8192);
+
+        // SYNC_ALL combined with another bit on SyncBefore normalizes cleanly to pure SYNC_ALL;
+        // SYNC_ALL on SyncAfter is rejected (includes compute/copy stages).
+        let unnorm_before = tex(
+            [SYNC_ALL | SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+            [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+            0x100,
+        );
+        assert!(can_split_across(&unnorm_before, span_a, &[span_b], false, false));
+        let (begin, end) = hoist_split_pair(unnorm_before);
+        assert_eq!(begin.sync, [SYNC_ALL, SYNC_SPLIT]);
+        assert_eq!(end.sync, [SYNC_SPLIT, SYNC_PIXEL_SHADING]);
+
+        let sync_all_after = tex(
+            [SYNC_RENDER_TARGET, SYNC_ALL],
+            [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+            0x100,
+        );
+        assert!(!can_split_across(&sync_all_after, span_a, &[span_b], false, false));
+
+        // GH #14 direct-bracket invariant: async-compute -> direct transitions carrying
+        // COMPUTE_QUEUE_* layouts or LAYOUT_UNDEFINED must NEVER be split before
+        // `sanitize_direct_bracket_pair` remaps them.
+        for compute_layout in [
+            LAYOUT_COMPUTE_COMMON,
+            LAYOUT_COMPUTE_GENERIC_READ,
+            LAYOUT_COMPUTE_UNORDERED_ACCESS,
+            LAYOUT_COMPUTE_SHADER_RESOURCE,
+            LAYOUT_COMPUTE_COPY_SOURCE,
+            LAYOUT_COMPUTE_COPY_DEST,
+            LAYOUT_UNDEFINED,
+        ] {
+            let from_cmp = tex(
+                [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+                [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                [compute_layout, LAYOUT_SHADER_RESOURCE],
+                0x100,
+            );
+            let to_cmp = tex(
+                [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+                [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_RENDER_TARGET, compute_layout],
+                0x100,
+            );
+            assert!(
+                !can_split_across(&from_cmp, span_a, &[span_b], false, false),
+                "compute-queue/undef layout {compute_layout:#x} on before must stay unsplit (GH #14)"
+            );
+            assert!(
+                !can_split_across(&to_cmp, span_a, &[span_b], false, false),
+                "compute-queue/undef layout {compute_layout:#x} on after must stay unsplit (GH #14)"
+            );
+        }
+
+        // Live `hoist_split_textures_for_dispatch` respects exact poolheap spans and
+        // blocks overlapping aliases while hoisting disjoint siblings in the same slab.
+        let mut texs = [
+            tex(
+                [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+                [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+                0x100,
+            ),
+            tex(
+                [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+                [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+                0x200,
+            ),
+            tex(
+                [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+                0x300,
+            ),
+        ];
+        // 0x100 ([0..4096)) overlaps 0x300 ([2048..6144)) -> 0x100 MUST NOT split!
+        // 0x200 ([8192..12288)) is disjoint from both -> 0x200 hoists cleanly!
+        let spans = [
+            (0x100usize, pooled_exact_span(0xA000, 0, 4096)),
+            (0x200usize, pooled_exact_span(0xA000, 8192, 12288)),
+            (0x300usize, pooled_exact_span(0xA000, 2048, 6144)),
+        ];
+        let mut split_texs = Vec::new();
+        let mut split_spans = Vec::new();
+        let mut bloom = 0u64;
+        let hoisted = hoist_split_textures_for_dispatch(
+            &[],
+            &mut texs,
+            &spans,
+            &[],
+            &[],
+            &[],
+            false,
+            &mut split_texs,
+            &mut split_spans,
+            &mut bloom,
+            |p| 1u64 << ((p as usize >> 8) & 63),
+        );
+        assert_eq!(hoisted, 1);
+        assert_eq!(texs[0].sync, [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING], "aliased 0x100 stays atomic");
+        assert_eq!(texs[1].sync, [SYNC_RENDER_TARGET, SYNC_SPLIT], "disjoint 0x200 hoisted");
+        assert_eq!(split_texs.len(), 1);
+        assert_eq!(split_texs[0].resource as usize, 0x200);
+        assert_eq!(split_texs[0].sync, [SYNC_SPLIT, SYNC_PIXEL_SHADING]);
+        assert_eq!(split_spans, vec![pooled_exact_span(0xA000, 8192, 12288)]);
+    }
+
+    #[test]
+    fn dag_full_rt_overwrite_liveness_proof_accepts_and_fails_closed() {
+        use super::super::discard_zero::{Class, committed_span, pooled_exact_span};
+
+        let rt_a = 0x1000usize;
+        let rt_b = 0x2000usize;
+        let span_a = pooled_exact_span(0xA000, 0, 8 * 1024 * 1024);
+        let span_b_disjoint = pooled_exact_span(0xA000, 16 * 1024 * 1024, 24 * 1024 * 1024);
+        let span_b_overlap = pooled_exact_span(0xA000, 4 * 1024 * 1024, 12 * 1024 * 1024);
+        let dep_a = ResourceDep::texture(rt_a, WHOLE, span_a);
+        let dep_b_disjoint = ResourceDep::texture(rt_b, WHOLE, span_b_disjoint);
+        let dep_b_overlap = ResourceDep::texture(rt_b, WHOLE, span_b_overlap);
+        let mip0 = [0, 1, 0, 1, 0, 1];
+        let dep_a_mip0 = ResourceDep::texture(rt_a, mip0, span_a);
+        let cls_a = Class {
+            format: 26,
+            extent: (2560, 1440, 1),
+            mips: 1,
+            layers: 1,
+            layout_after: LAYOUT_RENDER_TARGET,
+        };
+
+        // 1. Valid fullscreen opaque overwrite after an unrelated disjoint pass -> ELIDABLE!
+        let mut dag = RenderGraphDag::default();
+        let p_acq = dag.add_pass(PassKind::BarrierPass, &[PassAccess { dep: dep_a, kind: PassAccessKind::DiscardWrite }]);
+        let _p_mid = dag.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_b_disjoint, kind: PassAccessKind::Write }]);
+        let p_ov = dag.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_a, kind: PassAccessKind::Write }]);
+        dag.add_full_overwrite(p_ov, FullOverwriteProof::fullscreen_opaque(rt_a, WHOLE, (2560, 1440)));
+        let _p_read = dag.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_a, kind: PassAccessKind::Read }]);
+        assert!(dag.is_discard_elidable(p_acq, dep_a, 1, true));
+        // MSAA (samples > 1) and non-zero clear colors fail closed even with a valid proof.
+        assert!(!dag.is_discard_elidable(p_acq, dep_a, 4, true));
+        assert!(!dag.is_discard_elidable(p_acq, dep_a, 1, false));
+        // Unknown backing span fails closed.
+        let dep_a_unknown = ResourceDep::texture(rt_a, WHOLE, None);
+        assert!(!dag.is_discard_elidable(p_acq, dep_a_unknown, 1, true));
+
+        // 2. Explicit title clear covering WHOLE also proves full overwrite (including subrange dep).
+        let mut dag_clr = RenderGraphDag::default();
+        let p0 = dag_clr.add_pass(PassKind::BarrierPass, &[PassAccess { dep: dep_a_mip0, kind: PassAccessKind::DiscardWrite }]);
+        let p1 = dag_clr.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_a, kind: PassAccessKind::Write }]);
+        dag_clr.add_full_overwrite(p1, FullOverwriteProof::title_clear(rt_a, WHOLE, (2560, 1440)));
+        assert!(dag_clr.is_discard_elidable(p0, dep_a_mip0, 1, true));
+
+        // 3. Partial proof flags (scissor, blend/mask, depth-reject, shader discard, non-fullscreen) all fail closed!
+        let bad_proofs = [
+            FullOverwriteProof { full_viewport_scissor: false, ..FullOverwriteProof::fullscreen_opaque(rt_a, WHOLE, (2560, 1440)) },
+            FullOverwriteProof { opaque_all_channels: false, ..FullOverwriteProof::fullscreen_opaque(rt_a, WHOLE, (2560, 1440)) },
+            FullOverwriteProof { no_depth_stencil_reject: false, ..FullOverwriteProof::fullscreen_opaque(rt_a, WHOLE, (2560, 1440)) },
+            FullOverwriteProof { no_shader_discard: false, ..FullOverwriteProof::fullscreen_opaque(rt_a, WHOLE, (2560, 1440)) },
+            FullOverwriteProof { fullscreen_or_title_clear: false, ..FullOverwriteProof::fullscreen_opaque(rt_a, WHOLE, (2560, 1440)) },
+            // Subresource proof covers only mip0, NOT WHOLE!
+            FullOverwriteProof::fullscreen_opaque(rt_a, mip0, (2560, 1440)),
+        ];
+        for bad in bad_proofs {
+            let mut d = RenderGraphDag::default();
+            let a = d.add_pass(PassKind::BarrierPass, &[PassAccess { dep: dep_a, kind: PassAccessKind::DiscardWrite }]);
+            let w = d.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_a, kind: PassAccessKind::Write }]);
+            d.add_full_overwrite(w, bad);
+            assert!(!d.is_discard_elidable(a, dep_a, 1, true), "bad proof {bad:?} must fail closed");
+        }
+
+        // 4. Intervening read on `rt_a` before overwrite -> fails closed!
+        let mut dag_read = RenderGraphDag::default();
+        let a = dag_read.add_pass(PassKind::BarrierPass, &[PassAccess { dep: dep_a, kind: PassAccessKind::DiscardWrite }]);
+        let _r = dag_read.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_a, kind: PassAccessKind::Read }]);
+        let w = dag_read.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_a, kind: PassAccessKind::Write }]);
+        dag_read.add_full_overwrite(w, FullOverwriteProof::fullscreen_opaque(rt_a, WHOLE, (2560, 1440)));
+        assert!(!dag_read.is_discard_elidable(a, dep_a, 1, true));
+
+        // 5. Same pass reads AND writes `rt_a` (e.g. blend/feedback) -> fails closed!
+        let mut dag_rw = RenderGraphDag::default();
+        let a = dag_rw.add_pass(PassKind::BarrierPass, &[PassAccess { dep: dep_a, kind: PassAccessKind::DiscardWrite }]);
+        let rw = dag_rw.add_pass(
+            PassKind::RenderPass,
+            &[
+                PassAccess { dep: dep_a, kind: PassAccessKind::Read },
+                PassAccess { dep: dep_a, kind: PassAccessKind::Write },
+            ],
+        );
+        dag_rw.add_full_overwrite(rw, FullOverwriteProof::fullscreen_opaque(rt_a, WHOLE, (2560, 1440)));
+        assert!(!dag_rw.is_discard_elidable(a, dep_a, 1, true));
+
+        // 6. Overlapping poolheap alias touched between acquire and overwrite -> fails closed!
+        let mut dag_alias = RenderGraphDag::default();
+        let a = dag_alias.add_pass(PassKind::BarrierPass, &[PassAccess { dep: dep_a, kind: PassAccessKind::DiscardWrite }]);
+        let _al = dag_alias.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_b_overlap, kind: PassAccessKind::Write }]);
+        let w = dag_alias.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_a, kind: PassAccessKind::Write }]);
+        dag_alias.add_full_overwrite(w, FullOverwriteProof::fullscreen_opaque(rt_a, WHOLE, (2560, 1440)));
+        assert!(!dag_alias.is_discard_elidable(a, dep_a, 1, true));
+
+        // 7. Partial write pass runs BEFORE full overwrite -> fails closed!
+        let mut dag_partial = RenderGraphDag::default();
+        let a = dag_partial.add_pass(PassKind::BarrierPass, &[PassAccess { dep: dep_a, kind: PassAccessKind::DiscardWrite }]);
+        let _partial = dag_partial.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_a, kind: PassAccessKind::Write }]);
+        let w = dag_partial.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_a, kind: PassAccessKind::Write }]);
+        dag_partial.add_full_overwrite(w, FullOverwriteProof::fullscreen_opaque(rt_a, WHOLE, (2560, 1440)));
+        assert!(!dag_partial.is_discard_elidable(a, dep_a, 1, true));
+
+        // 8. Escaping end of DAG without full overwrite -> fails closed!
+        let mut dag_esc = RenderGraphDag::default();
+        let a = dag_esc.add_pass(PassKind::BarrierPass, &[PassAccess { dep: dep_a, kind: PassAccessKind::DiscardWrite }]);
+        let _mid = dag_esc.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_b_disjoint, kind: PassAccessKind::Write }]);
+        assert!(!dag_esc.is_discard_elidable(a, dep_a, 1, true));
+
+        // 9. `evaluate_discard_elisions` updates the process-wide ledger cleanly (using a unique
+        // synthetic test class so it never interferes with other tests).
+        let unique_cls = Class {
+            format: 0xDEAD_BEEF,
+            extent: (1280, 720, 1),
+            mips: 1,
+            layers: 1,
+            layout_after: LAYOUT_RENDER_TARGET,
+        };
+        let dep_c = ResourceDep::texture(0x3000, WHOLE, committed_span(0x3000, 1, 1, WHOLE));
+        let mut dag_eval = RenderGraphDag::default();
+        let p_c0 = dag_eval.add_pass(PassKind::BarrierPass, &[PassAccess { dep: dep_c, kind: PassAccessKind::DiscardWrite }]);
+        let p_c1 = dag_eval.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_c, kind: PassAccessKind::Write }]);
+        dag_eval.add_full_overwrite(p_c1, FullOverwriteProof::fullscreen_opaque(0x3000, WHOLE, (1280, 720)));
+        let acq = DiscardAcquisition {
+            acq_pass: p_c0,
+            dep: dep_c,
+            class: unique_cls,
+            samples: 1,
+            clear_color_is_zero: true,
+        };
+        for _ in 0..super::super::discard_zero::DAG_PROOF_CONFIRM_COUNT {
+            assert_eq!(dag_eval.evaluate_discard_elisions(&[acq]), 1);
+        }
+        assert!(super::super::discard_zero::is_dag_proven_overwrite(&unique_cls));
+        // One failing evaluation (escaping DAG) permanently taints `unique_cls`!
+        let acq_esc = DiscardAcquisition { acq_pass: p_acq, dep: dep_a, class: unique_cls, samples: 1, clear_color_is_zero: true };
+        assert_eq!(dag_esc.evaluate_discard_elisions(&[acq_esc]), 0);
+        assert!(!super::super::discard_zero::is_dag_proven_overwrite(&unique_cls));
+        assert_ne!(cls_a, unique_cls);
     }
 }
