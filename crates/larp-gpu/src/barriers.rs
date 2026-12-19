@@ -3337,9 +3337,11 @@ pub(crate) struct Read {
     buf_acquires: Vec<(usize, u32, u32)>,
     /// The call's texture entries as barriers on the host textures, in the
     /// title's order ([`Read::texture`]), parallel `no_elide` flags (depth-twin,
-    /// aliased-clear, or discarding entries), and the host textures they borrow.
+    /// aliased-clear, or discarding entries), resource-level backing spans for
+    /// RenderGraph alias-safe `SYNC_SPLIT` hoisting (`V5-D3`), and the host textures they borrow.
     textures: Vec<Texture>,
     tex_no_elide: Vec<bool>,
+    tex_res_spans: Vec<(usize, discard_zero::Span)>,
     copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
     /// What each of `textures` says of its texture to the list
     /// (`crate::host::HostList::stated`): its place in `copies`, and
@@ -3779,6 +3781,7 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
     read.buf_acquires.clear();
     read.textures.clear();
     read.tex_no_elide.clear();
+    read.tex_res_spans.clear();
     read.says.clear();
     read.dropped = [0; 2];
     read.orders_indirect = false;
@@ -6346,6 +6349,7 @@ struct ClearSpan {
 /// Namespace mask matching `discard_zero::pooled_span` (clears bit 63 reserved
 /// for `COMMITTED_SPACE_BIT` so pooled heap addresses never collide with committed
 /// resource pointers).
+#[cfg(test)]
 const POOLED_SPACE_MASK: u64 = !(1u64 << 63);
 
 /// Scoped inter-run barrier separating physically overlapping aliased RT clears.
@@ -6377,13 +6381,7 @@ fn exact_clear_span(host_tex: &crate::resource::HostTexture, sub: [u32; 6]) -> C
     let res_raw = host_tex.texture.as_raw() as u64;
     let (_, _, _, _, mips, slices) = host_tex.desc_meta();
     let sub_span = discard_zero::committed_span(res_raw, mips, slices, sub);
-    let backing_span = if !host_tex.aliased() {
-        sub_span
-    } else if let Some((heap_raw, start, end)) = crate::poolheap::span_of(&host_tex.texture) {
-        Some(((heap_raw as u64) & POOLED_SPACE_MASK, start, end))
-    } else {
-        discard_zero::pooled_span(crate::poolheap::heap_of(&host_tex.texture))
-    };
+    let backing_span = discard_zero::resource_span(host_tex, sub);
     ClearSpan { res_raw, sub_span, backing_span }
 }
 
@@ -6652,6 +6650,17 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         } else if !read.prior_in_list.is_empty() {
             read.prior_in_list.clear();
         }
+        let graph_on = graph::on();
+        if !read.textures.is_empty() && graph_on && graph::render_graph_split_on() {
+            use windows::core::Interface;
+            read.tex_res_spans.reserve(read.copies.len());
+            for c in &read.copies {
+                read.tex_res_spans.push((
+                    c.texture.as_raw() as usize,
+                    discard_zero::fast_resource_backing_span(c),
+                ));
+            }
+        }
         if !read.textures.is_empty() {
             let _zst = larp_tracy::zone_fine!("barrier: stated_batch");
             if ((!read.has_cold) || (read.twins.len() | read.forget.len()) == 0)
@@ -6687,7 +6696,6 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 list.widen_stated_entry_sync(&read.stated_entry_indices, &read.widened_sync);
             }
         }
-        let graph_on = graph::on();
         // Narrow concrete single-purpose (and explicit-access `*GENERIC_READ`) texture barriers
         // BEFORE `tracker.process_textures` and `deep::refine_textures` while `read.tex_no_elide`
         // indices strictly match `read.textures`.
@@ -6840,7 +6848,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             } else {
                 list.mark_gpu_barrier_work();
             }
-            if !loom::title(list, &mut read.kept, &mut read.buffers, &mut read.textures, has_side_effects) {
+            if !loom::title_with_spans(
+                list,
+                &mut read.kept,
+                &mut read.buffers,
+                &mut read.textures,
+                &read.tex_res_spans,
+                has_side_effects,
+            ) {
                 if !has_side_effects && graph_on {
                     graph::optimize_batch_for_opts(
                         &mut read.kept,
