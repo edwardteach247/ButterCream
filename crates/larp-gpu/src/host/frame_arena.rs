@@ -1,20 +1,27 @@
-//! `V5-D2` Zero-Mutex POD Bump `FrameArena`:
+//! `V5-D2` + `V6-E1` Zero-Mutex POD Bump `FrameArena`, Opcode Stream & `FrameCompiler`:
 //!
 //! Replaces per-list heap `Vec` alloc/drop churn on hot draw/copy/barrier/MDEI
 //! POD metadata buffers inside `host.rs` and `list.rs` with contiguous
 //! 64-byte-aligned bump slabs recycled in `O(1)` (`cursor = 0`) on GPU fence land.
 //!
-//! Two complementary layers share one sharded `FrameSlab` pool:
+//! Four complementary layers share one sharded `FrameSlab` pool:
 //! 1. [`PodArena`] + [`ArenaVec<T>`]: embedded per `HostList::deferred`, lazily
 //!    allocating a single pooled 8 KiB slab for `pipe_ids`, `writes`, `card_reads`,
 //!    `mdei_words`, and `mdei_raw_jobs` — resetting all of them in `O(1)` on
 //!    `larp-land` (`release_owned_with_id` / `Deferred::clear`) without per-`Vec`
 //!    drops or scattered L3 cache-line walks.
-//! 2. Thread-local [`with_worker_scratch`] + [`FrameEpochArena`] (`seal_for_fence`
-//!    / [`on_fence_land`]): zero-mutex per-worker bump allocation for recording
-//!    and submission POD scratch (e.g., `list::barrier_on` legacy barriers and
-//!    `finalize_mdei_uploads`) plus GPU fence-gated `O(1)` slab reclamation driven
-//!    by `Host::bury(finished)`.
+//! 2. Thread-local [`with_worker_scratch`] + [`on_fence_land`]: zero-mutex
+//!    per-worker bump allocation for recording/submission POD scratch plus GPU
+//!    fence-gated slab reclamation driven by `Host::bury(finished)`.
+//! 3. [`FrameEpochArena`] (`V6-E1`): cache-line-aligned 3-ring per-frame bump
+//!    arena with overflow-safe spill fallback, **zero mutexes and zero atomics**
+//!    on the single-owner worker recording path, and `O(1)` epoch recycle after
+//!    GPU fence completion.
+//! 4. Compact `#[repr(C)]` POD Opcode Stream ([`OpcodeHeader`], [`PodStream`],
+//!    [`PodStreamWriter`]) + [`FrameCompiler`] (gated by `LARP_FRAME_COMPILER=0|1`,
+//!    default `0` until Batch 2 wires `host.rs`), coalescing contiguous submitted
+//!    worker streams across `ExecuteCommandLists` into `8-16` physical command-list
+//!    batches without breaking submit order or sync boundaries.
 
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::cell::RefCell;
@@ -23,7 +30,7 @@ use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::ptr::NonNull;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 /// Plain-old-data marker for types safely stored in [`FrameSlab`] bump memory
 /// with zero per-element `Drop` glue.
@@ -103,6 +110,39 @@ impl FrameSlab {
     pub(crate) fn reset(&mut self) {
         self.cursor = 0;
         STATS[STAT_RESETS].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `O(1)` single-owner reset with zero atomics.
+    #[inline(always)]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn reset_local(&mut self) {
+        self.cursor = 0;
+    }
+
+    #[inline(always)]
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn alloc_raw_local(&mut self, bytes: usize, align: usize) -> Option<NonNull<u8>> {
+        debug_assert!(align.is_power_of_two() && align <= SLAB_ALIGN);
+        let mask = align - 1;
+        let start = self.cursor.checked_add(mask)? & !mask;
+        let end = start.checked_add(bytes)?;
+        if end > self.cap {
+            return None;
+        }
+        self.cursor = end;
+        // SAFETY: `start <= end <= self.cap` within the allocated slab.
+        Some(unsafe { NonNull::new_unchecked(self.ptr.as_ptr().add(start)) })
+    }
+
+    #[inline(always)]
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn used_bytes(&self) -> &[u8] {
+        if self.cursor == 0 {
+            &[]
+        } else {
+            // SAFETY: `self.ptr..self.ptr + self.cursor` contains initialized stream bytes.
+            unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.cursor) }
+        }
     }
 
     #[inline(always)]
@@ -718,28 +758,297 @@ pub(crate) fn with_worker_scratch<T: Pod, R>(f: impl FnOnce(&mut WorkerScratch<T
 }
 
 /// GPU fence-gated slab retirement ring for multi-frame worker POD allocations.
-/// Slabs pushed via [`FrameEpochArena::seal`] are reclaimed in `O(1)` once
+/// Slabs pushed via [`FrameEpochArena::seal_for_fence`] are reclaimed in `O(1)` once
 /// `Host::bury(finished)` observes `finished >= slab_fence`.
 static EPOCH_RING: Mutex<VecDeque<(u64, FrameSlab)>> = Mutex::new(VecDeque::new());
 static EPOCH_RING_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// Per-worker / per-frame fence-gated POD bump arena (`V5-D2`).
-/// Allocates POD slices lock-free from a 64 KiB [`FrameSlab`], seals used slabs
-/// with a GPU submission fence value, and reclaims them in `O(1)` when
-/// [`on_fence_land`] runs from `Host::bury(finished)`.
-#[allow(dead_code)]
-pub(crate) struct FrameEpochArena {
-    active: Option<FrameSlab>,
-    full: Vec<FrameSlab>,
+/// Number of cache-line-aligned ring slots inside [`FrameEpochArena`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const EPOCH_RING_SLOTS: usize = 3;
+/// Default primary slab size per [`FrameEpochArena`] ring slot (256 KiB).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const EPOCH_SLOT_BYTES: usize = 256 << 10;
+
+#[cfg_attr(not(test), allow(dead_code))]
+struct EpochSlot {
+    slab: Option<FrameSlab>,
+    overflow: Vec<FrameSlab>,
+    fence: u64,
+    sealed: bool,
+    high_water: usize,
+    bytes_bumped: u64,
 }
 
-#[allow(dead_code)]
-impl FrameEpochArena {
-    pub(crate) const fn new() -> Self {
-        Self { active: None, full: Vec::new() }
+impl EpochSlot {
+    const fn new() -> Self {
+        Self {
+            slab: None,
+            overflow: Vec::new(),
+            fence: 0,
+            sealed: false,
+            high_water: 0,
+            bytes_bumped: 0,
+        }
     }
 
-    /// Zero-mutex bump-allocates a copy of `src` inside this worker's active slab.
+    #[inline(always)]
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn has_data(&self) -> bool {
+        self.slab.as_ref().is_some_and(|s| s.used() > 0) || !self.overflow.is_empty()
+    }
+
+    #[inline]
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn recycle_local(&mut self, slot_bytes: usize) {
+        if let Some(slab) = self.slab.as_mut() {
+            self.high_water = self.high_water.max(slab.used());
+            if slab.cap == slot_bytes {
+                slab.reset_local();
+            } else {
+                self.slab = None;
+            }
+        }
+        self.overflow.clear();
+        self.fence = 0;
+        self.sealed = false;
+    }
+}
+
+/// Snapshot of single-owner [`FrameEpochArena`] counters (no atomics required).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct EpochArenaStats {
+    pub(crate) bytes_bumped: u64,
+    pub(crate) overflow_allocs: u64,
+    pub(crate) recycles: u64,
+    pub(crate) wraps: u64,
+    pub(crate) sealed_slots: usize,
+    pub(crate) spill_slabs: usize,
+}
+
+/// Per-worker 3-ring fence-gated POD bump arena (`V6-E1`).
+///
+/// - Three cache-line-aligned ring slots avoid false sharing and let frame `N`
+///   record while frames `N-1` and `N-2` remain in flight on the GPU.
+/// - Zero mutexes and zero atomics on the single-owner recording path
+///   (`alloc_bytes_zero_lock`, `alloc_slice`, `alloc_pod`, `begin_epoch`,
+///   `seal_epoch`, `recycle_completed`).
+/// - Overflow-safe: bursts larger than `slot_bytes` allocate overflow slabs and
+///   when all 3 ring slots remain sealed behind incomplete GPU fences, new writes
+///   spill safely into `spill_active` / `spill_epochs` instead of overwriting
+///   in-flight memory.
+/// - Preserves legacy [`seal_for_fence`] feeding [`on_fence_land`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct FrameEpochArena {
+    slots: [CachePadded<EpochSlot>; EPOCH_RING_SLOTS],
+    active: usize,
+    slot_bytes: usize,
+    epoch_seq: u64,
+    spill_active: Option<FrameSlab>,
+    spill_full: Vec<FrameSlab>,
+    spill_epochs: Vec<(u64, FrameSlab)>,
+    local_bytes_bumped: u64,
+    local_overflow_allocs: u64,
+    local_recycles: u64,
+    local_wraps: u64,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl FrameEpochArena {
+    pub(crate) const fn new() -> Self {
+        Self {
+            slots: [const { CachePadded(EpochSlot::new()) }; EPOCH_RING_SLOTS],
+            active: 0,
+            slot_bytes: EPOCH_SLOT_BYTES,
+            epoch_seq: 0,
+            spill_active: None,
+            spill_full: Vec::new(),
+            spill_epochs: Vec::new(),
+            local_bytes_bumped: 0,
+            local_overflow_allocs: 0,
+            local_recycles: 0,
+            local_wraps: 0,
+        }
+    }
+
+    /// Creates a 3-ring arena with a custom per-slot slab size (rounded up to `SLAB_ALIGN`).
+    pub(crate) fn with_slot_bytes(slot_bytes: usize) -> Self {
+        let aligned = slot_bytes.max(SLAB_ALIGN).next_multiple_of(SLAB_ALIGN);
+        let mut arena = Self::new();
+        arena.slot_bytes = aligned;
+        arena
+    }
+
+    #[inline(always)]
+    pub(crate) fn active_slot(&self) -> usize {
+        self.active
+    }
+
+    #[inline(always)]
+    pub(crate) fn epoch_seq(&self) -> u64 {
+        self.epoch_seq
+    }
+
+    #[inline(always)]
+    pub(crate) fn slot_in_flight(&self, slot: usize) -> bool {
+        self.slots[slot % EPOCH_RING_SLOTS].0.sealed
+    }
+
+    #[inline(always)]
+    pub(crate) fn slot_high_water(&self, slot: usize) -> usize {
+        self.slots[slot % EPOCH_RING_SLOTS].0.high_water
+    }
+
+    #[inline]
+    pub(crate) fn sealed_slot_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.0.sealed).count()
+    }
+
+    #[inline]
+    pub(crate) fn spill_slab_count(&self) -> usize {
+        self.spill_epochs.len()
+            + usize::from(self.spill_active.is_some())
+            + self.spill_full.len()
+    }
+
+    #[inline]
+    pub(crate) fn local_stats(&self) -> EpochArenaStats {
+        EpochArenaStats {
+            bytes_bumped: self.local_bytes_bumped,
+            overflow_allocs: self.local_overflow_allocs,
+            recycles: self.local_recycles,
+            wraps: self.local_wraps,
+            sealed_slots: self.sealed_slot_count(),
+            spill_slabs: self.spill_slab_count(),
+        }
+    }
+
+    /// `O(1)` lock-free recycle of every sealed ring slot and spill slab whose
+    /// GPU fence satisfies `fence <= completed_fence`. Zero mutexes, zero atomics.
+    pub(crate) fn recycle_completed(&mut self, completed_fence: u64) -> usize {
+        let mut recycled = 0usize;
+        let slot_bytes = self.slot_bytes;
+        for slot in &mut self.slots {
+            if slot.0.sealed && slot.0.fence <= completed_fence {
+                slot.0.recycle_local(slot_bytes);
+                recycled += 1;
+            }
+        }
+        let mut i = 0usize;
+        while i < self.spill_epochs.len() {
+            if self.spill_epochs[i].0 <= completed_fence {
+                self.spill_epochs.swap_remove(i);
+                recycled += 1;
+            } else {
+                i += 1;
+            }
+        }
+        self.local_recycles += recycled as u64;
+        recycled
+    }
+
+    /// Advances to the next epoch slot modulo [`EPOCH_RING_SLOTS`], first
+    /// recycling any sealed slot completed by `completed_fence`. If all 3 slots
+    /// remain in flight, stays safely in spill mode without overwriting GPU data.
+    pub(crate) fn begin_epoch(&mut self, completed_fence: u64) -> usize {
+        self.recycle_completed(completed_fence);
+        self.epoch_seq = self.epoch_seq.wrapping_add(1);
+        for step in 1..=EPOCH_RING_SLOTS {
+            let idx = (self.active + step) % EPOCH_RING_SLOTS;
+            if !self.slots[idx].0.sealed {
+                if idx < self.active || step == EPOCH_RING_SLOTS {
+                    self.local_wraps += 1;
+                }
+                self.active = idx;
+                return idx;
+            }
+        }
+        self.local_wraps += 1;
+        self.active
+    }
+
+    #[inline]
+    fn find_unsealed_slot(&self) -> Option<usize> {
+        for step in 0..EPOCH_RING_SLOTS {
+            let idx = (self.active + step) % EPOCH_RING_SLOTS;
+            if !self.slots[idx].0.sealed {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Zero-mutex, zero-atomic bump allocation in the active 3-ring slot (with
+    /// automatic overflow slab or spill-mode fallback when all 3 slots are sealed).
+    #[inline]
+    pub(crate) fn alloc_bytes_zero_lock(&mut self, bytes: usize, align: usize) -> NonNull<u8> {
+        debug_assert!(align.is_power_of_two() && align <= SLAB_ALIGN);
+        if bytes == 0 {
+            // SAFETY: `align` is a power of two >= 1.
+            return NonNull::without_provenance(unsafe { NonZeroUsize::new_unchecked(align) });
+        }
+        if self.slots[self.active].0.sealed
+            && let Some(idx) = self.find_unsealed_slot()
+        {
+            self.active = idx;
+        }
+        if !self.slots[self.active].0.sealed {
+            let slot_bytes = self.slot_bytes;
+            let slot = &mut self.slots[self.active].0;
+            if let Some(active_slab) = slot.overflow.last_mut().or(slot.slab.as_mut())
+                && let Some(ptr) = active_slab.alloc_raw_local(bytes, align)
+            {
+                slot.bytes_bumped += bytes as u64;
+                self.local_bytes_bumped += bytes as u64;
+                return ptr;
+            }
+            let fits_primary = bytes <= slot_bytes;
+            let cap = if fits_primary {
+                slot_bytes
+            } else {
+                bytes.next_power_of_two()
+            };
+            let mut slab = FrameSlab::new(cap);
+            let ptr = slab
+                .alloc_raw_local(bytes, align)
+                .expect("fresh FrameEpochArena slab fits allocation");
+            if fits_primary && slot.slab.is_none() {
+                slot.slab = Some(slab);
+            } else {
+                self.local_overflow_allocs += 1;
+                slot.overflow.push(slab);
+            }
+            slot.bytes_bumped += bytes as u64;
+            self.local_bytes_bumped += bytes as u64;
+            return ptr;
+        }
+        // All 3 ring slots are still sealed behind incomplete GPU fences: spill safely.
+        if let Some(spill) = self.spill_active.as_mut()
+            && let Some(ptr) = spill.alloc_raw_local(bytes, align)
+        {
+            self.local_bytes_bumped += bytes as u64;
+            return ptr;
+        }
+        if let Some(prev) = self.spill_active.take() {
+            self.spill_full.push(prev);
+        }
+        let cap = if bytes <= self.slot_bytes {
+            self.slot_bytes
+        } else {
+            bytes.next_power_of_two()
+        };
+        let mut slab = FrameSlab::new(cap);
+        let ptr = slab
+            .alloc_raw_local(bytes, align)
+            .expect("fresh FrameEpochArena spill slab fits allocation");
+        self.spill_active = Some(slab);
+        self.local_overflow_allocs += 1;
+        self.local_bytes_bumped += bytes as u64;
+        ptr
+    }
+
+    /// Zero-mutex, zero-atomic bump-allocates a copy of `src` inside this arena.
     pub(crate) fn alloc_slice<T: Pod>(&mut self, src: &[T]) -> &[T] {
         const {
             assert!(!std::mem::needs_drop::<T>());
@@ -752,30 +1061,9 @@ impl FrameEpochArena {
             .len()
             .checked_mul(std::mem::size_of::<T>())
             .expect("FrameEpochArena slice overflow");
-        let align = std::mem::align_of::<T>();
-        if let Some(active) = self.active.as_mut()
-            && let Some(ptr) = active.alloc_raw(bytes, align)
-        {
-            let dst = ptr.cast::<T>();
-            // SAFETY: freshly bumped non-overlapping aligned slice of `src.len()` elements.
-            unsafe {
-                std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_ptr(), src.len());
-                return std::slice::from_raw_parts(dst.as_ptr(), src.len());
-            }
-        }
-        if let Some(prev) = self.active.take() {
-            self.full.push(prev);
-        }
-        let mut next = if bytes <= WORKER_SLAB_BYTES {
-            WORKER_SLAB_POOL.take(thread_shard())
-        } else {
-            FrameSlab::new(bytes.next_power_of_two())
-        };
-        let dst = next
-            .alloc_raw(bytes, align)
-            .expect("fresh worker slab fits slice")
+        let dst = self
+            .alloc_bytes_zero_lock(bytes, std::mem::align_of::<T>())
             .cast::<T>();
-        self.active = Some(next);
         // SAFETY: freshly bumped non-overlapping aligned slice of `src.len()` elements.
         unsafe {
             std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_ptr(), src.len());
@@ -783,26 +1071,1464 @@ impl FrameEpochArena {
         }
     }
 
-    /// Seals all slabs used by this arena behind GPU fence `fence`. Once
-    /// [`on_fence_land`] observes `completed >= fence`, every sealed slab resets
-    /// in `O(1)` (`cursor = 0`) and returns to the sharded pool.
-    pub(crate) fn seal_for_fence(&mut self, fence: u64) -> usize {
+    /// Zero-mutex, zero-atomic bump-allocates a single POD value in this arena.
+    #[inline]
+    pub(crate) fn alloc_pod<T: Pod>(&mut self, value: T) -> &mut T {
+        const {
+            assert!(!std::mem::needs_drop::<T>());
+            assert!(std::mem::align_of::<T>() <= SLAB_ALIGN);
+        }
+        let dst = self
+            .alloc_bytes_zero_lock(std::mem::size_of::<T>(), std::mem::align_of::<T>())
+            .cast::<T>();
+        // SAFETY: freshly bumped uniquely owned aligned slot initialized with `value`.
+        unsafe {
+            dst.as_ptr().write(value);
+            &mut *dst.as_ptr()
+        }
+    }
+
+    /// Seals the active ring slot (and any pending spill slabs) locally behind
+    /// GPU `fence` with **zero mutexes and zero atomics**, then advances to the
+    /// next unsealed slot if available.
+    pub(crate) fn seal_epoch(&mut self, fence: u64) -> usize {
         let mut sealed = 0usize;
-        let has_active = self.active.as_ref().is_some_and(|s| s.used() > 0);
-        if !has_active && self.full.is_empty() {
+        for slab in self.spill_full.drain(..) {
+            self.spill_epochs.push((fence, slab));
+            sealed += 1;
+        }
+        if self.spill_active.as_ref().is_some_and(|s| s.used() > 0)
+            && let Some(slab) = self.spill_active.take()
+        {
+            self.spill_epochs.push((fence, slab));
+            sealed += 1;
+        }
+        let cur = &mut self.slots[self.active].0;
+        if !cur.sealed && cur.has_data() {
+            cur.sealed = true;
+            cur.fence = fence;
+            sealed += usize::from(cur.slab.as_ref().is_some_and(|s| s.used() > 0))
+                + cur.overflow.len();
+            if let Some(next) = self.find_unsealed_slot() {
+                if next <= self.active {
+                    self.local_wraps += 1;
+                }
+                self.active = next;
+            }
+        }
+        sealed
+    }
+
+    /// Checks out a [`PodStream`] backed by a warm slab from the active unsealed
+    /// ring slot (zero mutex, zero atomic), or allocates a fresh slab when the
+    /// slot slab is already checked out or all 3 slots are in flight.
+    pub(crate) fn checkout_stream(
+        &mut self,
+        worker_id: u32,
+        queue_id: u32,
+        stream_seq: u64,
+    ) -> PodStream {
+        if self.slots[self.active].0.sealed
+            && let Some(idx) = self.find_unsealed_slot()
+        {
+            self.active = idx;
+        }
+        let slot_bytes = self.slot_bytes;
+        let reused = if !self.slots[self.active].0.sealed {
+            self.slots[self.active].0.slab.take().map(|mut s| {
+                s.reset_local();
+                s
+            })
+        } else {
+            None
+        };
+        let slab = reused.unwrap_or_else(|| FrameSlab::new(slot_bytes));
+        PodStream::with_slab(slab, slot_bytes, worker_id, queue_id, stream_seq)
+    }
+
+    /// Returns a finished [`PodStream`]'s slabs into this arena behind GPU
+    /// `fence` for `O(1)` reclamation on [`recycle_completed`]. Zero locks.
+    pub(crate) fn seal_stream(&mut self, mut stream: PodStream, fence: u64) -> usize {
+        let mut sealed = 0usize;
+        for slab in stream.overflow.drain(..) {
+            if slab.used() > 0 {
+                self.spill_epochs.push((fence, slab));
+                sealed += 1;
+            }
+        }
+        if let Some(mut slab) = stream.primary.take() {
+            if slab.used() == 0 {
+                if slab.cap == self.slot_bytes
+                    && !self.slots[self.active].0.sealed
+                    && self.slots[self.active].0.slab.is_none()
+                {
+                    slab.reset_local();
+                    self.slots[self.active].0.slab = Some(slab);
+                }
+            } else if slab.cap == self.slot_bytes
+                && !self.slots[self.active].0.sealed
+                && self.slots[self.active].0.slab.is_none()
+            {
+                let cur = &mut self.slots[self.active].0;
+                cur.slab = Some(slab);
+                cur.sealed = true;
+                cur.fence = fence;
+                sealed += 1;
+                if let Some(next) = self.find_unsealed_slot() {
+                    if next <= self.active {
+                        self.local_wraps += 1;
+                    }
+                    self.active = next;
+                }
+            } else {
+                self.spill_epochs.push((fence, slab));
+                sealed += 1;
+            }
+        }
+        sealed
+    }
+
+    /// Legacy global-ring seal: moves all used unsealed slabs behind GPU `fence`
+    /// into `EPOCH_RING`. Once [`on_fence_land`] observes `completed >= fence`,
+    /// every sealed slab resets in `O(1)` (`cursor = 0`) and returns to the pool.
+    pub(crate) fn seal_for_fence(&mut self, fence: u64) -> usize {
+        let mut pending = Vec::new();
+        let mut slot_bytes_bumped = 0u64;
+        for slot in &mut self.slots {
+            if !slot.0.sealed {
+                for slab in slot.0.overflow.drain(..) {
+                    pending.push(slab);
+                }
+                if slot.0.slab.as_ref().is_some_and(|s| s.used() > 0)
+                    && let Some(slab) = slot.0.slab.take()
+                {
+                    pending.push(slab);
+                }
+                slot.0.fence = 0;
+                slot_bytes_bumped += slot.0.bytes_bumped;
+                slot.0.bytes_bumped = 0;
+                slot.0.high_water = 0;
+            }
+        }
+        let _ = slot_bytes_bumped;
+        for slab in self.spill_full.drain(..) {
+            pending.push(slab);
+        }
+        if self.spill_active.as_ref().is_some_and(|s| s.used() > 0)
+            && let Some(slab) = self.spill_active.take()
+        {
+            pending.push(slab);
+        }
+        if pending.is_empty() {
             return 0;
         }
+        let sealed = pending.len();
         let mut ring = EPOCH_RING.lock().unwrap_or_else(|e| e.into_inner());
-        for slab in self.full.drain(..) {
+        for slab in pending {
             ring.push_back((fence, slab));
-            sealed += 1;
-        }
-        if has_active && let Some(slab) = self.active.take() {
-            ring.push_back((fence, slab));
-            sealed += 1;
         }
         EPOCH_RING_COUNT.store(ring.len(), Ordering::Release);
         sealed
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `V6-E1` Compact `#[repr(C)]` POD Opcode Stream + `PodStreamWriter`
+// ---------------------------------------------------------------------------
+
+/// Alignment of every opcode header and body inside a [`PodStream`] chunk.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const OPCODE_ALIGN: usize = 8;
+/// Byte size of [`OpcodeHeader`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const OPCODE_HEADER_BYTES: usize = std::mem::size_of::<OpcodeHeader>();
+
+/// Opcode tags stored in [`OpcodeHeader::kind`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum OpcodeKind {
+    Nop = 0,
+    Draw = 1,
+    Dispatch = 2,
+    Copy = 3,
+    Barrier = 4,
+    RootConst = 5,
+    BindTable = 6,
+    RtBuild = 7,
+    Marker = 8,
+    SyncBoundary = 9,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl OpcodeKind {
+    #[inline(always)]
+    pub(crate) const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Nop),
+            1 => Some(Self::Draw),
+            2 => Some(Self::Dispatch),
+            3 => Some(Self::Copy),
+            4 => Some(Self::Barrier),
+            5 => Some(Self::RootConst),
+            6 => Some(Self::BindTable),
+            7 => Some(Self::RtBuild),
+            8 => Some(Self::Marker),
+            9 => Some(Self::SyncBoundary),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn body_size(self) -> usize {
+        match self {
+            Self::Nop => 0,
+            Self::Draw => std::mem::size_of::<DrawOp>(),
+            Self::Dispatch => std::mem::size_of::<DispatchOp>(),
+            Self::Copy => std::mem::size_of::<CopyOp>(),
+            Self::Barrier => std::mem::size_of::<BarrierOp>(),
+            Self::RootConst => std::mem::size_of::<RootConstOp>(),
+            Self::BindTable => std::mem::size_of::<BindTableOp>(),
+            Self::RtBuild => std::mem::size_of::<RtBuildOp>(),
+            Self::Marker => std::mem::size_of::<MarkerOp>(),
+            Self::SyncBoundary => std::mem::size_of::<SyncBoundaryOp>(),
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const OPCODE_FLAG_HAS_PAYLOAD: u8 = 1 << 0;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const OPCODE_FLAG_INDIRECT: u8 = 1 << 1;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const OPCODE_FLAG_SYNC_BEFORE: u8 = 1 << 2;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const OPCODE_FLAG_SYNC_AFTER: u8 = 1 << 3;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const OPCODE_FLAG_PRESENT: u8 = 1 << 4;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const OPCODE_FLAG_FENCE_SIGNAL: u8 = 1 << 5;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const OPCODE_FLAG_FENCE_WAIT: u8 = 1 << 6;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const OPCODE_FLAG_ASYNC_ELIGIBLE: u8 = 1 << 7;
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const SYNC_FENCE_WAIT: u32 = 1;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const SYNC_FENCE_SIGNAL: u32 = 2;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const SYNC_PRESENT: u32 = 3;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const SYNC_UAV_FLUSH: u32 = 4;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const SYNC_EXEC_SPLIT: u32 = 5;
+
+/// 8-byte header prefixing every variable-length record in a [`PodStream`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct OpcodeHeader {
+    pub(crate) kind: u8,
+    pub(crate) flags: u8,
+    pub(crate) subkind: u16,
+    pub(crate) payload_len: u32,
+}
+
+/// Fixed 32-byte POD body for [`OpcodeKind::Draw`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct DrawOp {
+    pub(crate) pso_id: u32,
+    pub(crate) vertex_or_index_count: u32,
+    pub(crate) instance_count: u32,
+    pub(crate) first_vertex_or_index: u32,
+    pub(crate) base_vertex: i32,
+    pub(crate) first_instance: u32,
+    pub(crate) pass_id: u32,
+    pub(crate) flags: u32,
+}
+
+/// Fixed 24-byte POD body for [`OpcodeKind::Dispatch`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct DispatchOp {
+    pub(crate) pso_id: u32,
+    pub(crate) groups_x: u32,
+    pub(crate) groups_y: u32,
+    pub(crate) groups_z: u32,
+    pub(crate) pass_id: u32,
+    pub(crate) flags: u32,
+}
+
+/// Fixed 32-byte POD body for [`OpcodeKind::Copy`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct CopyOp {
+    pub(crate) src_addr: u64,
+    pub(crate) dst_addr: u64,
+    pub(crate) len_bytes: u64,
+    pub(crate) kind: u32,
+    pub(crate) flags: u32,
+}
+
+/// Fixed 16-byte POD body for [`OpcodeKind::Barrier`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct BarrierOp {
+    pub(crate) count: u32,
+    pub(crate) elem_size: u32,
+    pub(crate) sync_scope: u32,
+    pub(crate) flags: u32,
+}
+
+/// Fixed 16-byte POD body for [`OpcodeKind::RootConst`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct RootConstOp {
+    pub(crate) root_param: u16,
+    pub(crate) dest_offset: u16,
+    pub(crate) word_count: u32,
+    pub(crate) stage_mask: u32,
+    pub(crate) flags: u32,
+}
+
+/// Fixed 24-byte POD body for [`OpcodeKind::BindTable`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct BindTableOp {
+    pub(crate) gpu_handle: u64,
+    pub(crate) root_param: u16,
+    pub(crate) heap_kind: u16,
+    pub(crate) word_count: u32,
+    pub(crate) stage_mask: u32,
+    pub(crate) flags: u32,
+}
+
+/// Fixed 32-byte POD body for [`OpcodeKind::RtBuild`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct RtBuildOp {
+    pub(crate) dest_gpu_va: u64,
+    pub(crate) scratch_gpu_va: u64,
+    pub(crate) input_gpu_va: u64,
+    pub(crate) prim_or_inst_count: u32,
+    pub(crate) build_kind: u32,
+}
+
+/// Fixed 16-byte POD body for [`OpcodeKind::Marker`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct MarkerOp {
+    pub(crate) tag_id: u32,
+    pub(crate) color_argb: u32,
+    pub(crate) name_len: u32,
+    pub(crate) flags: u32,
+}
+
+/// Fixed 24-byte POD body for [`OpcodeKind::SyncBoundary`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct SyncBoundaryOp {
+    pub(crate) fence_value: u64,
+    pub(crate) queue_id: u32,
+    pub(crate) kind: u32,
+    pub(crate) flags: u32,
+    pub(crate) _pad: u32,
+}
+
+unsafe impl Pod for OpcodeHeader {}
+unsafe impl Pod for DrawOp {}
+unsafe impl Pod for DispatchOp {}
+unsafe impl Pod for CopyOp {}
+unsafe impl Pod for BarrierOp {}
+unsafe impl Pod for RootConstOp {}
+unsafe impl Pod for BindTableOp {}
+unsafe impl Pod for RtBuildOp {}
+unsafe impl Pod for MarkerOp {}
+unsafe impl Pod for SyncBoundaryOp {}
+
+const _: () = {
+    assert!(std::mem::align_of::<CachePadded<EpochSlot>>() >= 64);
+    assert!(std::mem::size_of::<CachePadded<EpochSlot>>() % 64 == 0);
+    assert!(std::mem::size_of::<OpcodeHeader>() == 8);
+    assert!(std::mem::size_of::<DrawOp>() == 32);
+    assert!(std::mem::size_of::<DispatchOp>() == 24);
+    assert!(std::mem::size_of::<CopyOp>() == 32);
+    assert!(std::mem::size_of::<BarrierOp>() == 16);
+    assert!(std::mem::size_of::<RootConstOp>() == 16);
+    assert!(std::mem::size_of::<BindTableOp>() == 24);
+    assert!(std::mem::size_of::<RtBuildOp>() == 32);
+    assert!(std::mem::size_of::<MarkerOp>() == 16);
+    assert!(std::mem::size_of::<SyncBoundaryOp>() == 24);
+    assert!(std::mem::size_of::<OpcodeHeader>() % OPCODE_ALIGN == 0);
+    assert!(std::mem::size_of::<DrawOp>() % OPCODE_ALIGN == 0);
+    assert!(std::mem::size_of::<DispatchOp>() % OPCODE_ALIGN == 0);
+    assert!(std::mem::size_of::<CopyOp>() % OPCODE_ALIGN == 0);
+    assert!(std::mem::size_of::<BarrierOp>() % OPCODE_ALIGN == 0);
+    assert!(std::mem::size_of::<RootConstOp>() % OPCODE_ALIGN == 0);
+    assert!(std::mem::size_of::<BindTableOp>() % OPCODE_ALIGN == 0);
+    assert!(std::mem::size_of::<RtBuildOp>() % OPCODE_ALIGN == 0);
+    assert!(std::mem::size_of::<MarkerOp>() % OPCODE_ALIGN == 0);
+    assert!(std::mem::size_of::<SyncBoundaryOp>() % OPCODE_ALIGN == 0);
+};
+
+/// Single-owner chunked POD opcode stream backed by 64-byte-aligned [`FrameSlab`]s.
+/// `Send` across threads so workers can hand sealed streams straight to
+/// [`FrameCompiler`] with zero copies.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct PodStream {
+    primary: Option<FrameSlab>,
+    overflow: Vec<FrameSlab>,
+    chunk_cap: usize,
+    pub(crate) worker_id: u32,
+    pub(crate) queue_id: u32,
+    pub(crate) stream_seq: u64,
+    pub(crate) op_count: u32,
+    pub(crate) draw_count: u32,
+    pub(crate) dispatch_count: u32,
+    pub(crate) copy_count: u32,
+    pub(crate) barrier_count: u32,
+    pub(crate) rt_build_count: u32,
+    pub(crate) sync_flags: u8,
+    pub(crate) total_bytes: u64,
+    pub(crate) overflow_chunks: u32,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl PodStream {
+    pub(crate) fn new(chunk_cap: usize, worker_id: u32, queue_id: u32, stream_seq: u64) -> Self {
+        let cap = chunk_cap.max(SLAB_ALIGN).next_multiple_of(SLAB_ALIGN);
+        Self {
+            primary: None,
+            overflow: Vec::new(),
+            chunk_cap: cap,
+            worker_id,
+            queue_id,
+            stream_seq,
+            op_count: 0,
+            draw_count: 0,
+            dispatch_count: 0,
+            copy_count: 0,
+            barrier_count: 0,
+            rt_build_count: 0,
+            sync_flags: 0,
+            total_bytes: 0,
+            overflow_chunks: 0,
+        }
+    }
+
+    fn with_slab(
+        slab: FrameSlab,
+        chunk_cap: usize,
+        worker_id: u32,
+        queue_id: u32,
+        stream_seq: u64,
+    ) -> Self {
+        let cap = chunk_cap.max(SLAB_ALIGN).next_multiple_of(SLAB_ALIGN);
+        Self {
+            primary: Some(slab),
+            overflow: Vec::new(),
+            chunk_cap: cap,
+            worker_id,
+            queue_id,
+            stream_seq,
+            op_count: 0,
+            draw_count: 0,
+            dispatch_count: 0,
+            copy_count: 0,
+            barrier_count: 0,
+            rt_build_count: 0,
+            sync_flags: 0,
+            total_bytes: 0,
+            overflow_chunks: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn chunk_count(&self) -> usize {
+        usize::from(self.primary.is_some()) + self.overflow.len()
+    }
+
+    #[inline]
+    fn chunk_slab(&self, idx: usize) -> Option<&FrameSlab> {
+        match &self.primary {
+            Some(p) if idx == 0 => Some(p),
+            Some(_) => self.overflow.get(idx - 1),
+            None => self.overflow.get(idx),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.op_count == 0
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> PodStreamIter<'_> {
+        PodStreamIter { stream: self, chunk_idx: 0, offset: 0, byte_end: None }
+    }
+
+    /// Iterates decoded opcodes within a single chunk byte range (used to replay
+    /// [`BatchSpan`] slices emitted by [`FrameCompiler`]).
+    #[inline]
+    pub(crate) fn iter_span(&self, span: BatchSpan) -> PodStreamIter<'_> {
+        PodStreamIter {
+            stream: self,
+            chunk_idx: span.chunk_idx as usize,
+            offset: span.byte_start as usize,
+            byte_end: Some(span.byte_end as usize),
+        }
+    }
+}
+
+/// Zero-lock single-owner writer appending `#[repr(C)]` opcodes and contiguous
+/// payloads into a [`PodStream`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct PodStreamWriter<'a> {
+    stream: &'a mut PodStream,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl<'a> PodStreamWriter<'a> {
+    #[inline(always)]
+    pub(crate) fn new(stream: &'a mut PodStream) -> Self {
+        Self { stream }
+    }
+
+    /// Allocates one contiguous 8-byte-aligned record slot inside a single slab
+    /// (zero mutexes, zero atomics; spills to an overflow slab if needed).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn write_record_ptrs(
+        &mut self,
+        kind: OpcodeKind,
+        flags: u8,
+        subkind: u16,
+        body_ptr: *const u8,
+        body_len: usize,
+        payload_ptr: *const u8,
+        payload_len: usize,
+    ) {
+        debug_assert_eq!(body_len, kind.body_size());
+        let payload_u32 = u32::try_from(payload_len).expect("PodStream payload exceeds u32::MAX");
+        let unpadded = OPCODE_HEADER_BYTES
+            .checked_add(body_len)
+            .and_then(|v| v.checked_add(payload_len))
+            .expect("PodStream record size overflow");
+        let record_bytes = unpadded.next_multiple_of(OPCODE_ALIGN);
+        assert!(record_bytes <= u32::MAX as usize, "PodStream record exceeds u32::MAX");
+
+        let final_flags = if payload_len > 0 {
+            flags | OPCODE_FLAG_HAS_PAYLOAD
+        } else {
+            flags & !OPCODE_FLAG_HAS_PAYLOAD
+        };
+
+        let dst = if let Some(active) = self.stream.overflow.last_mut().or(self.stream.primary.as_mut())
+            && let Some(ptr) = active.alloc_raw_local(record_bytes, OPCODE_ALIGN)
+        {
+            ptr
+        } else {
+            let cap = if record_bytes <= self.stream.chunk_cap {
+                self.stream.chunk_cap
+            } else {
+                record_bytes.next_power_of_two()
+            };
+            let mut slab = FrameSlab::new(cap);
+            let ptr = slab
+                .alloc_raw_local(record_bytes, OPCODE_ALIGN)
+                .expect("fresh PodStream slab fits record");
+            if self.stream.primary.is_none() {
+                self.stream.primary = Some(slab);
+            } else {
+                self.stream.overflow.push(slab);
+                self.stream.overflow_chunks += 1;
+            }
+            ptr
+        };
+
+        let header = OpcodeHeader {
+            kind: kind as u8,
+            flags: final_flags,
+            subkind,
+            payload_len: payload_u32,
+        };
+        // SAFETY: `dst` is 8-byte aligned and uniquely owns `record_bytes` initialized below.
+        unsafe {
+            let base = dst.as_ptr();
+            base.cast::<OpcodeHeader>().write(header);
+            if body_len > 0 {
+                std::ptr::copy_nonoverlapping(body_ptr, base.add(OPCODE_HEADER_BYTES), body_len);
+            }
+            if payload_len > 0 {
+                std::ptr::copy_nonoverlapping(
+                    payload_ptr,
+                    base.add(OPCODE_HEADER_BYTES + body_len),
+                    payload_len,
+                );
+            }
+            // Zero trailing alignment pad bytes (0..7) so every record is deterministic.
+            let pad = record_bytes - unpadded;
+            if pad > 0 {
+                std::ptr::write_bytes(base.add(unpadded), 0, pad);
+            }
+        }
+
+        self.stream.op_count += 1;
+        self.stream.total_bytes += record_bytes as u64;
+        self.stream.sync_flags |= final_flags
+            & (OPCODE_FLAG_SYNC_BEFORE
+                | OPCODE_FLAG_SYNC_AFTER
+                | OPCODE_FLAG_PRESENT
+                | OPCODE_FLAG_FENCE_SIGNAL
+                | OPCODE_FLAG_FENCE_WAIT);
+    }
+
+    #[inline]
+    pub(crate) fn write_nop(&mut self) {
+        self.write_record_ptrs(OpcodeKind::Nop, 0, 0, std::ptr::null(), 0, std::ptr::null(), 0);
+    }
+
+    #[inline]
+    pub(crate) fn write_draw(&mut self, op: DrawOp, extra_flags: u8, payload: &[u8]) {
+        self.write_record_ptrs(
+            OpcodeKind::Draw,
+            extra_flags,
+            0,
+            std::ptr::from_ref(&op).cast::<u8>(),
+            std::mem::size_of::<DrawOp>(),
+            payload.as_ptr(),
+            payload.len(),
+        );
+        self.stream.draw_count += 1;
+    }
+
+    #[inline]
+    pub(crate) fn write_draw_pod<T: Pod>(&mut self, op: DrawOp, extra_flags: u8, payload: &[T]) {
+        let bytes = std::mem::size_of_val(payload);
+        self.write_record_ptrs(
+            OpcodeKind::Draw,
+            extra_flags,
+            0,
+            std::ptr::from_ref(&op).cast::<u8>(),
+            std::mem::size_of::<DrawOp>(),
+            payload.as_ptr().cast::<u8>(),
+            bytes,
+        );
+        self.stream.draw_count += 1;
+    }
+
+    #[inline]
+    pub(crate) fn write_dispatch(&mut self, op: DispatchOp, extra_flags: u8, payload: &[u8]) {
+        self.write_record_ptrs(
+            OpcodeKind::Dispatch,
+            extra_flags,
+            0,
+            std::ptr::from_ref(&op).cast::<u8>(),
+            std::mem::size_of::<DispatchOp>(),
+            payload.as_ptr(),
+            payload.len(),
+        );
+        self.stream.dispatch_count += 1;
+    }
+
+    #[inline]
+    pub(crate) fn write_copy(&mut self, op: CopyOp, extra_flags: u8, payload: &[u8]) {
+        self.write_record_ptrs(
+            OpcodeKind::Copy,
+            extra_flags,
+            0,
+            std::ptr::from_ref(&op).cast::<u8>(),
+            std::mem::size_of::<CopyOp>(),
+            payload.as_ptr(),
+            payload.len(),
+        );
+        self.stream.copy_count += 1;
+    }
+
+    /// Writes a barrier opcode with a contiguous slice of `Pod` barrier records
+    /// (copied as raw bytes without forming `&[u8]` over any struct padding).
+    #[inline]
+    pub(crate) fn write_barrier_pod<T: Pod>(
+        &mut self,
+        sync_scope: u32,
+        flags: u32,
+        extra_flags: u8,
+        barriers: &[T],
+    ) {
+        let op = BarrierOp {
+            count: u32::try_from(barriers.len()).expect("barrier count exceeds u32::MAX"),
+            elem_size: std::mem::size_of::<T>() as u32,
+            sync_scope,
+            flags,
+        };
+        let bytes = std::mem::size_of_val(barriers);
+        self.write_record_ptrs(
+            OpcodeKind::Barrier,
+            extra_flags,
+            0,
+            std::ptr::from_ref(&op).cast::<u8>(),
+            std::mem::size_of::<BarrierOp>(),
+            barriers.as_ptr().cast::<u8>(),
+            bytes,
+        );
+        self.stream.barrier_count += 1;
+    }
+
+    #[inline]
+    pub(crate) fn write_root_const(
+        &mut self,
+        root_param: u16,
+        dest_offset: u16,
+        stage_mask: u32,
+        flags: u32,
+        extra_flags: u8,
+        words: &[u32],
+    ) {
+        let op = RootConstOp {
+            root_param,
+            dest_offset,
+            word_count: u32::try_from(words.len()).expect("root const word count exceeds u32::MAX"),
+            stage_mask,
+            flags,
+        };
+        self.write_record_ptrs(
+            OpcodeKind::RootConst,
+            extra_flags,
+            0,
+            std::ptr::from_ref(&op).cast::<u8>(),
+            std::mem::size_of::<RootConstOp>(),
+            words.as_ptr().cast::<u8>(),
+            std::mem::size_of_val(words),
+        );
+    }
+
+    #[inline]
+    pub(crate) fn write_bind_table(&mut self, op: BindTableOp, extra_flags: u8, extra_payload: &[u8]) {
+        self.write_record_ptrs(
+            OpcodeKind::BindTable,
+            extra_flags,
+            op.heap_kind,
+            std::ptr::from_ref(&op).cast::<u8>(),
+            std::mem::size_of::<BindTableOp>(),
+            extra_payload.as_ptr(),
+            extra_payload.len(),
+        );
+    }
+
+    #[inline]
+    pub(crate) fn write_rt_build(&mut self, op: RtBuildOp, extra_flags: u8, payload: &[u8]) {
+        self.write_record_ptrs(
+            OpcodeKind::RtBuild,
+            extra_flags,
+            0,
+            std::ptr::from_ref(&op).cast::<u8>(),
+            std::mem::size_of::<RtBuildOp>(),
+            payload.as_ptr(),
+            payload.len(),
+        );
+        self.stream.rt_build_count += 1;
+    }
+
+    #[inline]
+    pub(crate) fn write_marker(&mut self, tag_id: u32, color_argb: u32, flags: u32, name: &str) {
+        let bytes = name.as_bytes();
+        let op = MarkerOp {
+            tag_id,
+            color_argb,
+            name_len: u32::try_from(bytes.len()).expect("marker name exceeds u32::MAX"),
+            flags,
+        };
+        self.write_record_ptrs(
+            OpcodeKind::Marker,
+            0,
+            0,
+            std::ptr::from_ref(&op).cast::<u8>(),
+            std::mem::size_of::<MarkerOp>(),
+            bytes.as_ptr(),
+            bytes.len(),
+        );
+    }
+
+    #[inline]
+    pub(crate) fn write_sync_boundary(&mut self, op: SyncBoundaryOp) {
+        let flags = match op.kind {
+            SYNC_FENCE_WAIT => OPCODE_FLAG_FENCE_WAIT | OPCODE_FLAG_SYNC_BEFORE,
+            SYNC_FENCE_SIGNAL => OPCODE_FLAG_FENCE_SIGNAL | OPCODE_FLAG_SYNC_AFTER,
+            SYNC_PRESENT => OPCODE_FLAG_PRESENT | OPCODE_FLAG_SYNC_AFTER,
+            SYNC_UAV_FLUSH => OPCODE_FLAG_SYNC_AFTER,
+            _ => 0,
+        };
+        self.write_record_ptrs(
+            OpcodeKind::SyncBoundary,
+            flags,
+            op.kind as u16,
+            std::ptr::from_ref(&op).cast::<u8>(),
+            std::mem::size_of::<SyncBoundaryOp>(),
+            std::ptr::null(),
+            0,
+        );
+    }
+}
+
+/// Borrowed decoded record yielded by [`PodStreamIter`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct DecodedOp<'a> {
+    pub(crate) header: OpcodeHeader,
+    pub(crate) kind: OpcodeKind,
+    pub(crate) chunk_idx: u32,
+    pub(crate) byte_start: u32,
+    pub(crate) byte_end: u32,
+    body_ptr: *const u8,
+    payload_ptr: *const u8,
+    payload_len: usize,
+    _marker: PhantomData<&'a [u8]>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl<'a> DecodedOp<'a> {
+    #[inline]
+    unsafe fn read_body<T: Pod>(&self, expected: OpcodeKind) -> Option<T> {
+        if self.kind != expected {
+            return None;
+        }
+        // SAFETY: writer always writes `body_size` initialized bytes at 8-byte alignment.
+        Some(unsafe { std::ptr::read_unaligned(self.body_ptr.cast::<T>()) })
+    }
+
+    #[inline]
+    pub(crate) fn as_draw(&self) -> Option<DrawOp> {
+        unsafe { self.read_body(OpcodeKind::Draw) }
+    }
+
+    #[inline]
+    pub(crate) fn as_dispatch(&self) -> Option<DispatchOp> {
+        unsafe { self.read_body(OpcodeKind::Dispatch) }
+    }
+
+    #[inline]
+    pub(crate) fn as_copy(&self) -> Option<CopyOp> {
+        unsafe { self.read_body(OpcodeKind::Copy) }
+    }
+
+    #[inline]
+    pub(crate) fn as_barrier(&self) -> Option<BarrierOp> {
+        unsafe { self.read_body(OpcodeKind::Barrier) }
+    }
+
+    #[inline]
+    pub(crate) fn as_root_const(&self) -> Option<RootConstOp> {
+        unsafe { self.read_body(OpcodeKind::RootConst) }
+    }
+
+    #[inline]
+    pub(crate) fn as_bind_table(&self) -> Option<BindTableOp> {
+        unsafe { self.read_body(OpcodeKind::BindTable) }
+    }
+
+    #[inline]
+    pub(crate) fn as_rt_build(&self) -> Option<RtBuildOp> {
+        unsafe { self.read_body(OpcodeKind::RtBuild) }
+    }
+
+    #[inline]
+    pub(crate) fn as_marker(&self) -> Option<MarkerOp> {
+        unsafe { self.read_body(OpcodeKind::Marker) }
+    }
+
+    #[inline]
+    pub(crate) fn as_sync_boundary(&self) -> Option<SyncBoundaryOp> {
+        unsafe { self.read_body(OpcodeKind::SyncBoundary) }
+    }
+
+    /// Raw initialized byte slice view for byte/UTF-8 payloads.
+    #[inline]
+    pub(crate) fn payload_bytes(&self) -> &'a [u8] {
+        if self.payload_len == 0 {
+            &[]
+        } else {
+            // SAFETY: caller only uses this for initialized byte payloads within `chunk`.
+            unsafe { std::slice::from_raw_parts(self.payload_ptr, self.payload_len) }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn payload_str(&self) -> Option<&'a str> {
+        std::str::from_utf8(self.payload_bytes()).ok()
+    }
+
+    /// Copies a contiguous POD payload (such as `u32` root constants or
+    /// `Barrier` records) into `out` without alignment or padding hazards.
+    pub(crate) fn copy_payload_pod<T: Pod>(&self, out: &mut Vec<T>) -> bool {
+        let elem = std::mem::size_of::<T>();
+        if self.payload_len == 0 {
+            return true;
+        }
+        if elem == 0 || self.payload_len % elem != 0 {
+            return false;
+        }
+        let count = self.payload_len / elem;
+        let old_len = out.len();
+        out.reserve(count);
+        // SAFETY: `out` has spare capacity for `count` `T` values, and
+        // `payload_ptr` holds `self.payload_len` bytes copied from `T` values.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.payload_ptr,
+                out.as_mut_ptr().add(old_len).cast::<u8>(),
+                self.payload_len,
+            );
+            out.set_len(old_len + count);
+        }
+        true
+    }
+}
+
+/// Sequential zero-allocation iterator over a [`PodStream`] or [`BatchSpan`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct PodStreamIter<'a> {
+    stream: &'a PodStream,
+    chunk_idx: usize,
+    offset: usize,
+    byte_end: Option<usize>,
+}
+
+impl<'a> Iterator for PodStreamIter<'a> {
+    type Item = DecodedOp<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let slab = self.stream.chunk_slab(self.chunk_idx)?;
+            let bytes = slab.used_bytes();
+            let limit = self.byte_end.map_or(bytes.len(), |end| end.min(bytes.len()));
+            if self.offset >= limit {
+                if self.byte_end.is_some() {
+                    return None;
+                }
+                self.chunk_idx += 1;
+                self.offset = 0;
+                continue;
+            }
+            if limit - self.offset < OPCODE_HEADER_BYTES {
+                return None;
+            }
+            // SAFETY: writer aligns every record start to `OPCODE_ALIGN` (8 >= align_of(4)).
+            let header = unsafe {
+                std::ptr::read(bytes.as_ptr().add(self.offset).cast::<OpcodeHeader>())
+            };
+            let kind = OpcodeKind::from_u8(header.kind)?;
+            let body_len = kind.body_size();
+            let payload_len = header.payload_len as usize;
+            let unpadded = OPCODE_HEADER_BYTES.checked_add(body_len)?.checked_add(payload_len)?;
+            let record_bytes = unpadded.next_multiple_of(OPCODE_ALIGN);
+            let end = self.offset.checked_add(record_bytes)?;
+            if end > limit {
+                return None;
+            }
+            let start = self.offset;
+            self.offset = end;
+            // SAFETY: `start..end` lies strictly inside `bytes`.
+            let (body_ptr, payload_ptr) = unsafe {
+                let base = bytes.as_ptr().add(start);
+                (
+                    base.add(OPCODE_HEADER_BYTES),
+                    base.add(OPCODE_HEADER_BYTES + body_len),
+                )
+            };
+            return Some(DecodedOp {
+                header,
+                kind,
+                chunk_idx: self.chunk_idx as u32,
+                byte_start: start as u32,
+                byte_end: end as u32,
+                body_ptr,
+                payload_ptr,
+                payload_len,
+                _marker: PhantomData,
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `V6-E1` Frame Compiler (`LARP_FRAME_COMPILER=0|1`, default `0`)
+// ---------------------------------------------------------------------------
+
+static FRAME_COMPILER_CACHE: AtomicU8 = AtomicU8::new(0);
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn parse_frame_compiler_flag(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim),
+        Some(v)
+            if v == "1"
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("yes")
+    )
+}
+
+/// Feature gate `LARP_FRAME_COMPILER=0|1` (default `0` until Batch 2 wires
+/// `host.rs` and proves wins in A/B).
+#[inline(always)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn frame_compiler_enabled() -> bool {
+    match FRAME_COMPILER_CACHE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_frame_compiler_enabled(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(not(test), allow(dead_code))]
+fn init_frame_compiler_enabled() -> bool {
+    let raw = std::env::var("LARP_FRAME_COMPILER").ok();
+    let on = parse_frame_compiler_flag(raw.as_deref());
+    FRAME_COMPILER_CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    tracing::info!(on, "frame_arena: POD stream FrameCompiler (LARP_FRAME_COMPILER)");
+    on
+}
+
+/// Tuning knobs for [`FrameCompiler`] coalescing into `8-16` physical batches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct FrameCompilerConfig {
+    pub(crate) target_min_batches: usize,
+    pub(crate) target_max_batches: usize,
+    pub(crate) min_ops_for_split: u32,
+    pub(crate) min_weight_for_split: u64,
+    /// `0` means auto-derive budget from total frame weight / target batches.
+    pub(crate) max_weight_per_batch: u64,
+}
+
+impl Default for FrameCompilerConfig {
+    fn default() -> Self {
+        Self {
+            target_min_batches: 8,
+            target_max_batches: 16,
+            min_ops_for_split: 16,
+            min_weight_for_split: 32,
+            max_weight_per_batch: 0,
+        }
+    }
+}
+
+/// Reason a [`CompiledBatch`] was closed.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum BatchSplitReason {
+    None = 0,
+    QueueChange = 1,
+    FenceWait = 2,
+    FenceSignal = 3,
+    Present = 4,
+    UavFlush = 5,
+    Budget = 6,
+    EndOfFrame = 7,
+}
+
+/// Contiguous byte range of opcodes inside one [`PodStream`] chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct BatchSpan {
+    pub(crate) stream_idx: u32,
+    pub(crate) chunk_idx: u32,
+    pub(crate) byte_start: u32,
+    pub(crate) byte_end: u32,
+    pub(crate) op_start: u32,
+    pub(crate) op_count: u32,
+}
+
+/// One physical D3D12 command-list batch produced by [`FrameCompiler`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct CompiledBatch {
+    pub(crate) batch_index: u32,
+    pub(crate) queue_id: u32,
+    pub(crate) span_start: u32,
+    pub(crate) span_len: u32,
+    pub(crate) op_count: u32,
+    pub(crate) draw_count: u32,
+    pub(crate) dispatch_count: u32,
+    pub(crate) copy_count: u32,
+    pub(crate) barrier_count: u32,
+    pub(crate) rt_build_count: u32,
+    pub(crate) weight: u64,
+    pub(crate) wait_fence: Option<u64>,
+    pub(crate) signal_fence: Option<u64>,
+    pub(crate) ends_with_present: bool,
+    pub(crate) split_reason: BatchSplitReason,
+}
+
+/// Summary telemetry for one [`FrameCompiler`] pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct CompileStats {
+    pub(crate) input_streams: usize,
+    pub(crate) input_ops: u64,
+    pub(crate) output_batches: usize,
+    pub(crate) coalesced_stream_joins: u64,
+    pub(crate) sync_splits: u64,
+    pub(crate) budget_splits: u64,
+    pub(crate) total_weight: u64,
+}
+
+/// Reusable compiled batch plan with flat span storage (zero per-batch `Vec`).
+#[derive(Default)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct CompiledFrame {
+    batches: Vec<CompiledBatch>,
+    spans: Vec<BatchSpan>,
+    stats: CompileStats,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl CompiledFrame {
+    pub(crate) fn clear(&mut self) {
+        self.batches.clear();
+        self.spans.clear();
+        self.stats = CompileStats::default();
+    }
+
+    #[inline(always)]
+    pub(crate) fn batches(&self) -> &[CompiledBatch] {
+        &self.batches
+    }
+
+    #[inline(always)]
+    pub(crate) fn batch_spans(&self, batch: &CompiledBatch) -> &[BatchSpan] {
+        let start = batch.span_start as usize;
+        let end = start + batch.span_len as usize;
+        &self.spans[start..end]
+    }
+
+    #[inline(always)]
+    pub(crate) fn stats(&self) -> CompileStats {
+        self.stats
+    }
+}
+
+#[inline(always)]
+#[cfg_attr(not(test), allow(dead_code))]
+fn op_weight(kind: OpcodeKind) -> u64 {
+    match kind {
+        OpcodeKind::Draw => 1,
+        OpcodeKind::Dispatch => 2,
+        OpcodeKind::Copy => 1,
+        OpcodeKind::Barrier => 1,
+        OpcodeKind::RootConst => 1,
+        OpcodeKind::BindTable => 1,
+        OpcodeKind::RtBuild => 16,
+        OpcodeKind::Marker | OpcodeKind::Nop | OpcodeKind::SyncBoundary => 0,
+    }
+}
+
+/// Late-bind frame compiler coalescing contiguous submitted worker [`PodStream`]s
+/// across `ExecuteCommandLists` into `8-16` physical command-list batches while
+/// preserving exact submit order and hard queue/fence/present boundaries.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct FrameCompiler {
+    config: FrameCompilerConfig,
+    plan: CompiledFrame,
+}
+
+impl Default for FrameCompiler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl FrameCompiler {
+    pub(crate) fn new() -> Self {
+        Self::with_config(FrameCompilerConfig::default())
+    }
+
+    pub(crate) fn with_config(config: FrameCompilerConfig) -> Self {
+        Self { config, plan: CompiledFrame::default() }
+    }
+
+    /// Compiles `streams` into the compiler's internal reusable [`CompiledFrame`].
+    pub(crate) fn compile<'a>(&'a mut self, streams: &[PodStream]) -> &'a CompiledFrame {
+        let config = self.config;
+        Self::compile_with_config(config, streams, &mut self.plan);
+        &self.plan
+    }
+
+    /// Compiles `streams` into caller-owned `out` with zero allocations once warm.
+    pub(crate) fn compile_into(&self, streams: &[PodStream], out: &mut CompiledFrame) {
+        Self::compile_with_config(self.config, streams, out);
+    }
+
+    fn compile_with_config(
+        config: FrameCompilerConfig,
+        streams: &[PodStream],
+        out: &mut CompiledFrame,
+    ) {
+        out.clear();
+        out.stats.input_streams = streams.len();
+        if streams.is_empty() {
+            return;
+        }
+
+        // Pass 1: total ops and weight for balanced 8-16 batch budget sizing.
+        let mut total_ops = 0u64;
+        let mut total_weight = 0u64;
+        for stream in streams {
+            for op in stream.iter() {
+                total_ops += 1;
+                total_weight += op_weight(op.kind);
+            }
+        }
+        out.stats.input_ops = total_ops;
+        out.stats.total_weight = total_weight;
+        if total_ops == 0 {
+            return;
+        }
+
+        let min_b = config.target_min_batches.max(1);
+        let max_b = config.target_max_batches.max(min_b);
+        let target_b = ((min_b + max_b) / 2).clamp(1, total_ops as usize);
+        let explicit_budget = config.max_weight_per_batch > 0;
+        let batch_budget = if explicit_budget {
+            config.max_weight_per_batch
+        } else if total_ops < u64::from(config.min_ops_for_split)
+            || total_weight < config.min_weight_for_split
+        {
+            u64::MAX
+        } else {
+            total_weight.div_ceil(target_b as u64).max(1)
+        };
+
+        let mut cur: Option<CompiledBatch> = None;
+        let mut open_span: Option<BatchSpan> = None;
+        let mut last_stream_in_batch: Option<u32> = None;
+        let mut soft_splits_used = 0usize;
+
+        let flush_span = |cur: &mut CompiledBatch, open_span: &mut Option<BatchSpan>, spans: &mut Vec<BatchSpan>| {
+            if let Some(span) = open_span.take() {
+                spans.push(span);
+                cur.span_len += 1;
+            }
+        };
+
+        let flush_batch = |cur: &mut Option<CompiledBatch>,
+                           open_span: &mut Option<BatchSpan>,
+                           last_stream: &mut Option<u32>,
+                           out: &mut CompiledFrame,
+                           reason: BatchSplitReason| {
+            if let Some(mut batch) = cur.take() {
+                flush_span(&mut batch, open_span, &mut out.spans);
+                if batch.op_count > 0
+                    || batch.wait_fence.is_some()
+                    || batch.signal_fence.is_some()
+                    || batch.ends_with_present
+                {
+                    batch.batch_index = out.batches.len() as u32;
+                    batch.split_reason = reason;
+                    match reason {
+                        BatchSplitReason::QueueChange
+                        | BatchSplitReason::FenceWait
+                        | BatchSplitReason::FenceSignal
+                        | BatchSplitReason::Present
+                        | BatchSplitReason::UavFlush => out.stats.sync_splits += 1,
+                        BatchSplitReason::Budget => out.stats.budget_splits += 1,
+                        BatchSplitReason::None | BatchSplitReason::EndOfFrame => {}
+                    }
+                    out.batches.push(batch);
+                }
+            }
+            *last_stream = None;
+        };
+
+        let ensure_batch = |cur: &mut Option<CompiledBatch>, spans_len: usize, queue_id: u32| -> &mut CompiledBatch {
+            cur.get_or_insert(CompiledBatch {
+                batch_index: 0,
+                queue_id,
+                span_start: spans_len as u32,
+                span_len: 0,
+                op_count: 0,
+                draw_count: 0,
+                dispatch_count: 0,
+                copy_count: 0,
+                barrier_count: 0,
+                rt_build_count: 0,
+                weight: 0,
+                wait_fence: None,
+                signal_fence: None,
+                ends_with_present: false,
+                split_reason: BatchSplitReason::None,
+            })
+        };
+
+        for (stream_idx, stream) in streams.iter().enumerate() {
+            let s_idx = stream_idx as u32;
+            if let Some(batch) = cur.as_ref()
+                && batch.queue_id != stream.queue_id
+            {
+                flush_batch(
+                    &mut cur,
+                    &mut open_span,
+                    &mut last_stream_in_batch,
+                    out,
+                    BatchSplitReason::QueueChange,
+                );
+            }
+
+            let mut op_idx = 0u32;
+            for op in stream.iter() {
+                let weight = op_weight(op.kind);
+
+                // Hard pre-op sync boundaries split cleanly before this op.
+                let is_sync_wait_op = op.kind == OpcodeKind::SyncBoundary
+                    && op.as_sync_boundary().is_some_and(|s| s.kind == SYNC_FENCE_WAIT);
+                let is_pre_sync_flag =
+                    (op.header.flags & (OPCODE_FLAG_SYNC_BEFORE | OPCODE_FLAG_FENCE_WAIT)) != 0;
+
+                if is_sync_wait_op {
+                    let wait_val = op.as_sync_boundary().map(|s| s.fence_value);
+                    if cur.as_ref().is_some_and(|b| b.op_count > 0 || b.wait_fence.is_some()) {
+                        flush_batch(
+                            &mut cur,
+                            &mut open_span,
+                            &mut last_stream_in_batch,
+                            out,
+                            BatchSplitReason::FenceWait,
+                        );
+                    }
+                    let batch = ensure_batch(&mut cur, out.spans.len(), stream.queue_id);
+                    batch.wait_fence = wait_val;
+                } else if is_pre_sync_flag && cur.as_ref().is_some_and(|b| b.op_count > 0) {
+                    flush_batch(
+                        &mut cur,
+                        &mut open_span,
+                        &mut last_stream_in_batch,
+                        out,
+                        BatchSplitReason::FenceWait,
+                    );
+                } else if cur.as_ref().is_some_and(|batch| {
+                    batch.op_count > 0
+                        && batch.weight >= batch_budget
+                        && (explicit_budget || soft_splits_used + 1 < max_b)
+                        && weight > 0
+                }) {
+                    flush_batch(
+                        &mut cur,
+                        &mut open_span,
+                        &mut last_stream_in_batch,
+                        out,
+                        BatchSplitReason::Budget,
+                    );
+                    soft_splits_used += 1;
+                }
+
+                let batch = ensure_batch(&mut cur, out.spans.len(), stream.queue_id);
+                if let Some(prev_s) = last_stream_in_batch
+                    && prev_s != s_idx
+                {
+                    out.stats.coalesced_stream_joins += 1;
+                }
+                last_stream_in_batch = Some(s_idx);
+
+                let extended = match open_span.as_mut() {
+                    Some(span)
+                        if span.stream_idx == s_idx
+                            && span.chunk_idx == op.chunk_idx
+                            && span.byte_end == op.byte_start =>
+                    {
+                        span.byte_end = op.byte_end;
+                        span.op_count += 1;
+                        true
+                    }
+                    _ => false,
+                };
+                if !extended {
+                    flush_span(batch, &mut open_span, &mut out.spans);
+                    open_span = Some(BatchSpan {
+                        stream_idx: s_idx,
+                        chunk_idx: op.chunk_idx,
+                        byte_start: op.byte_start,
+                        byte_end: op.byte_end,
+                        op_start: op_idx,
+                        op_count: 1,
+                    });
+                }
+
+                batch.op_count += 1;
+                batch.weight += weight;
+                match op.kind {
+                    OpcodeKind::Draw => batch.draw_count += 1,
+                    OpcodeKind::Dispatch => batch.dispatch_count += 1,
+                    OpcodeKind::Copy => batch.copy_count += 1,
+                    OpcodeKind::Barrier => batch.barrier_count += 1,
+                    OpcodeKind::RtBuild => batch.rt_build_count += 1,
+                    OpcodeKind::RootConst
+                    | OpcodeKind::BindTable
+                    | OpcodeKind::Marker
+                    | OpcodeKind::Nop
+                    | OpcodeKind::SyncBoundary => {}
+                }
+
+                // Hard post-op sync boundaries close immediately after this op.
+                let mut post_reason = BatchSplitReason::None;
+                if op.kind == OpcodeKind::SyncBoundary
+                    && let Some(sync) = op.as_sync_boundary()
+                {
+                    match sync.kind {
+                        SYNC_FENCE_SIGNAL => {
+                            batch.signal_fence = Some(sync.fence_value);
+                            post_reason = BatchSplitReason::FenceSignal;
+                        }
+                        SYNC_PRESENT => {
+                            batch.ends_with_present = true;
+                            post_reason = BatchSplitReason::Present;
+                        }
+                        SYNC_UAV_FLUSH => {
+                            post_reason = BatchSplitReason::UavFlush;
+                        }
+                        _ => {}
+                    }
+                } else if (op.header.flags & OPCODE_FLAG_PRESENT) != 0 {
+                    batch.ends_with_present = true;
+                    post_reason = BatchSplitReason::Present;
+                } else if (op.header.flags & OPCODE_FLAG_FENCE_SIGNAL) != 0 {
+                    post_reason = BatchSplitReason::FenceSignal;
+                } else if (op.header.flags & OPCODE_FLAG_SYNC_AFTER) != 0 {
+                    post_reason = BatchSplitReason::UavFlush;
+                }
+
+                if post_reason != BatchSplitReason::None {
+                    flush_batch(&mut cur, &mut open_span, &mut last_stream_in_batch, out, post_reason);
+                }
+
+                op_idx += 1;
+            }
+        }
+
+        if cur.is_some() {
+            flush_batch(
+                &mut cur,
+                &mut open_span,
+                &mut last_stream_in_batch,
+                out,
+                BatchSplitReason::EndOfFrame,
+            );
+        }
+        out.stats.output_batches = out.batches.len();
     }
 }
 
@@ -1010,5 +2736,322 @@ mod tests {
         for t in threads {
             t.join().expect("FrameArena stress worker completed");
         }
+    }
+
+    #[test]
+    fn frame_epoch_arena_three_ring_wraparound_overflow_and_spill_safety() {
+        let mut arena = FrameEpochArena::with_slot_bytes(256);
+        assert_eq!(arena.active_slot(), 0);
+
+        // Epoch 0 on slot 0 (fence 10).
+        let a = arena.alloc_pod(0xDEAD_BEEFu32);
+        *a = 0xCAFE_BABE;
+        assert_eq!(arena.seal_epoch(10), 1);
+        assert_eq!(arena.active_slot(), 1);
+        assert!(arena.slot_in_flight(0));
+
+        // Epoch 1 on slot 1 with burst overflow > 256 B (fence 20).
+        let burst = vec![7u32; 128]; // 512 B > 256 B slot
+        let s = arena.alloc_slice(&burst);
+        assert_eq!(s.len(), 128);
+        assert_eq!(s[127], 7);
+        assert_eq!(arena.seal_epoch(20), 1);
+        assert_eq!(arena.active_slot(), 2);
+        assert!(arena.local_stats().overflow_allocs >= 1);
+
+        // Epoch 2 on slot 2 (fence 30) fills all 3 ring slots.
+        assert_eq!(arena.alloc_slice(&[1u64, 2, 3]), &[1, 2, 3]);
+        assert_eq!(arena.seal_epoch(30), 1);
+        assert_eq!(arena.sealed_slot_count(), 3);
+
+        // Wraparound while all 3 slots are still sealed MUST spill safely without overwriting slots 0..3.
+        let spill = arena.alloc_slice(&[99u32, 100, 101]);
+        assert_eq!(spill, &[99, 100, 101]);
+        assert_eq!(arena.seal_epoch(40), 1);
+        assert_eq!(arena.spill_slab_count(), 1);
+        assert_eq!(arena.sealed_slot_count(), 3);
+
+        // GPU fence 9 completes nothing.
+        assert_eq!(arena.recycle_completed(9), 0);
+        // GPU fence 10 recycles slot 0 in O(1); begin_epoch wraps cleanly back to slot 0!
+        assert_eq!(arena.recycle_completed(10), 1);
+        assert!(arena.slot_high_water(0) > 0);
+        assert!(!arena.slot_in_flight(0));
+        assert_eq!(arena.begin_epoch(10), 0);
+        assert!(arena.local_stats().wraps >= 1);
+        assert_eq!(arena.epoch_seq(), 1);
+
+        // Reusing recycled slot 0 keeps bytes zero-lock; fence 40 clears remaining slots + spill.
+        assert_eq!(arena.alloc_slice(&[5u32, 6]), &[5, 6]);
+        assert_eq!(arena.recycle_completed(40), 3); // slots 1, 2 + spill slab
+        assert_eq!(arena.spill_slab_count(), 0);
+        assert_eq!(arena.sealed_slot_count(), 0);
+    }
+
+    #[test]
+    fn pod_stream_roundtrip_all_opcodes_and_chunk_overflow() {
+        let mut arena = FrameEpochArena::with_slot_bytes(256);
+        let mut stream = arena.checkout_stream(2, 0, 77);
+        {
+            let mut w = PodStreamWriter::new(&mut stream);
+            w.write_nop();
+            w.write_marker(42, 0xFFF4_C97A, 1, "ShadowPass");
+            let rc_words = [1u32, 2, 3, 4, 5, 6];
+            w.write_root_const(0, 4, 0x3, 0, 0, &rc_words);
+            w.write_bind_table(
+                BindTableOp {
+                    gpu_handle: 0x1000_2000_3000,
+                    root_param: 2,
+                    heap_kind: 0,
+                    word_count: 0,
+                    stage_mask: 0xF,
+                    flags: 0,
+                },
+                0,
+                &[],
+            );
+            w.write_barrier_pod(1, 2, 0, &[0x1111_2222u64, 0x3333_4444u64]);
+            w.write_copy(
+                CopyOp {
+                    src_addr: 0x1000,
+                    dst_addr: 0x2000,
+                    len_bytes: 4096,
+                    kind: 1,
+                    flags: 0,
+                },
+                0,
+                &[],
+            );
+            // Force overflow chunk with large draw payload (> 256 B).
+            let payload = vec![0xABu8; 320];
+            w.write_draw(
+                DrawOp {
+                    pso_id: 9,
+                    vertex_or_index_count: 36,
+                    instance_count: 10,
+                    first_vertex_or_index: 0,
+                    base_vertex: -2,
+                    first_instance: 3,
+                    pass_id: 5,
+                    flags: 1,
+                },
+                OPCODE_FLAG_INDIRECT,
+                &payload,
+            );
+            w.write_draw_pod(
+                DrawOp {
+                    pso_id: 10,
+                    vertex_or_index_count: 3,
+                    instance_count: 1,
+                    first_vertex_or_index: 0,
+                    base_vertex: 0,
+                    first_instance: 0,
+                    pass_id: 5,
+                    flags: 0,
+                },
+                0,
+                &[7u32, 8u32],
+            );
+            w.write_dispatch(
+                DispatchOp {
+                    pso_id: 11,
+                    groups_x: 8,
+                    groups_y: 4,
+                    groups_z: 1,
+                    pass_id: 6,
+                    flags: 0,
+                },
+                OPCODE_FLAG_ASYNC_ELIGIBLE,
+                &[],
+            );
+            w.write_rt_build(
+                RtBuildOp {
+                    dest_gpu_va: 0xA000,
+                    scratch_gpu_va: 0xB000,
+                    input_gpu_va: 0xC000,
+                    prim_or_inst_count: 500,
+                    build_kind: 1,
+                },
+                0,
+                &[],
+            );
+            w.write_sync_boundary(SyncBoundaryOp {
+                fence_value: 555,
+                queue_id: 0,
+                kind: SYNC_FENCE_SIGNAL,
+                flags: 0,
+                _pad: 0,
+            });
+        }
+
+        assert_eq!(stream.worker_id, 2);
+        assert_eq!(stream.stream_seq, 77);
+        assert!(stream.total_bytes >= 320);
+        assert_eq!(stream.op_count, 11);
+        assert_eq!(stream.draw_count, 2);
+        assert_eq!(stream.dispatch_count, 1);
+        assert_eq!(stream.copy_count, 1);
+        assert_eq!(stream.barrier_count, 1);
+        assert_eq!(stream.rt_build_count, 1);
+        assert!(stream.overflow_chunks >= 1);
+        assert!(stream.chunk_count() >= 2);
+        assert!(!stream.is_empty());
+
+        let ops: Vec<_> = stream.iter().collect();
+        assert_eq!(ops.len(), 11);
+        assert_eq!(ops[0].kind, OpcodeKind::Nop);
+        assert_eq!(ops[1].as_marker().unwrap().tag_id, 42);
+        assert_eq!(ops[1].payload_str(), Some("ShadowPass"));
+
+        let mut words = Vec::new();
+        assert!(ops[2].copy_payload_pod(&mut words));
+        assert_eq!(ops[2].as_root_const().unwrap().word_count, 6);
+        assert_eq!(words, [1, 2, 3, 4, 5, 6]);
+
+        assert_eq!(ops[3].as_bind_table().unwrap().gpu_handle, 0x1000_2000_3000);
+        let mut bars = Vec::new();
+        assert!(ops[4].copy_payload_pod(&mut bars));
+        assert_eq!(ops[4].as_barrier().unwrap().count, 2);
+        assert_eq!(bars, [0x1111_2222u64, 0x3333_4444u64]);
+
+        assert_eq!(ops[5].as_copy().unwrap().len_bytes, 4096);
+        let d0 = ops[6].as_draw().unwrap();
+        assert_eq!(d0.base_vertex, -2);
+        assert_eq!(ops[6].payload_bytes().len(), 320);
+        assert!(ops[6].payload_bytes().iter().all(|&b| b == 0xAB));
+        assert_eq!(ops[7].as_draw().unwrap().pso_id, 10);
+        assert_eq!(ops[8].as_dispatch().unwrap().groups_x, 8);
+        assert_eq!(ops[9].as_rt_build().unwrap().prim_or_inst_count, 500);
+        assert_eq!(ops[10].as_sync_boundary().unwrap().fence_value, 555);
+
+        // Recycle stream slabs cleanly back into the 3-ring arena behind fence 555.
+        assert!(arena.seal_stream(stream, 555) >= 2);
+        assert_eq!(arena.recycle_completed(554), 0);
+        assert!(arena.recycle_completed(555) >= 2);
+    }
+
+    #[test]
+    fn frame_compiler_coalesces_to_8_16_batches_and_preserves_order_and_sync_bounds() {
+        assert!(!parse_frame_compiler_flag(None));
+        assert!(!parse_frame_compiler_flag(Some("0")));
+        assert!(parse_frame_compiler_flag(Some("1")));
+        assert!(parse_frame_compiler_flag(Some("true")));
+        assert_eq!(
+            frame_compiler_enabled(),
+            parse_frame_compiler_flag(std::env::var("LARP_FRAME_COMPILER").ok().as_deref())
+        );
+
+        // Simulate 192 small submitted worker streams across ExecuteCommandLists (10 draws each = 1920 draws).
+        let mut streams = Vec::with_capacity(192);
+        let mut expected_pso_order = Vec::with_capacity(1920);
+        for s in 0..192u32 {
+            let mut st = PodStream::new(1024, s % 8, 0, s as u64);
+            {
+                let mut w = PodStreamWriter::new(&mut st);
+                for d in 0..10u32 {
+                    let id = s * 10 + d;
+                    expected_pso_order.push(id);
+                    w.write_draw(
+                        DrawOp {
+                            pso_id: id,
+                            vertex_or_index_count: 3,
+                            instance_count: 1,
+                            first_vertex_or_index: 0,
+                            base_vertex: 0,
+                            first_instance: 0,
+                            pass_id: s,
+                            flags: 0,
+                        },
+                        0,
+                        &[],
+                    );
+                }
+            }
+            streams.push(st);
+        }
+
+        let mut compiler = FrameCompiler::new();
+        let frame = compiler.compile(&streams);
+        let stats = frame.stats();
+        assert_eq!(stats.input_streams, 192);
+        assert_eq!(stats.input_ops, 1920);
+        assert!(
+            (8..=16).contains(&frame.batches().len()),
+            "expected 8..=16 batches, got {}",
+            frame.batches().len()
+        );
+        assert!(stats.coalesced_stream_joins > 150);
+        assert!(stats.budget_splits >= 7);
+        assert_eq!(stats.sync_splits, 0);
+        assert_eq!(stats.total_weight, 1920);
+
+        // Verify exact submit order across every compiled batch and span!
+        let mut replayed = Vec::with_capacity(1920);
+        for (i, batch) in frame.batches().iter().enumerate() {
+            assert_eq!(batch.batch_index, i as u32);
+            for &span in frame.batch_spans(batch) {
+                assert!(span.op_start + span.op_count <= streams[span.stream_idx as usize].op_count);
+                for op in streams[span.stream_idx as usize].iter_span(span) {
+                    replayed.push(op.as_draw().unwrap().pso_id);
+                }
+            }
+        }
+        assert_eq!(replayed, expected_pso_order);
+
+        // Verify hard queue-change, fence-wait, fence-signal, UAV-flush, and present splits.
+        let mut s_gfx0 = PodStream::new(1024, 0, 0, 1);
+        {
+            let mut w = PodStreamWriter::new(&mut s_gfx0);
+            w.write_draw(
+                DrawOp { pso_id: 1, vertex_or_index_count: 3, instance_count: 1, first_vertex_or_index: 0, base_vertex: 0, first_instance: 0, pass_id: 0, flags: 0 },
+                0,
+                &[],
+            );
+            w.write_sync_boundary(SyncBoundaryOp { fence_value: 10, queue_id: 0, kind: SYNC_FENCE_SIGNAL, flags: 0, _pad: 0 });
+            w.write_sync_boundary(SyncBoundaryOp { fence_value: 10, queue_id: 0, kind: SYNC_FENCE_WAIT, flags: 0, _pad: 0 });
+            w.write_draw(
+                DrawOp { pso_id: 2, vertex_or_index_count: 3, instance_count: 1, first_vertex_or_index: 0, base_vertex: 0, first_instance: 0, pass_id: 1, flags: 0 },
+                0,
+                &[],
+            );
+            w.write_sync_boundary(SyncBoundaryOp { fence_value: 0, queue_id: 0, kind: SYNC_UAV_FLUSH, flags: 0, _pad: 0 });
+        }
+        let mut s_cmp = PodStream::new(1024, 1, 1, 2);
+        {
+            let mut w = PodStreamWriter::new(&mut s_cmp);
+            w.write_dispatch(
+                DispatchOp { pso_id: 3, groups_x: 1, groups_y: 1, groups_z: 1, pass_id: 2, flags: 0 },
+                0,
+                &[],
+            );
+        }
+        let mut s_gfx1 = PodStream::new(1024, 0, 0, 3);
+        {
+            let mut w = PodStreamWriter::new(&mut s_gfx1);
+            w.write_draw(
+                DrawOp { pso_id: 4, vertex_or_index_count: 3, instance_count: 1, first_vertex_or_index: 0, base_vertex: 0, first_instance: 0, pass_id: 3, flags: 0 },
+                OPCODE_FLAG_SYNC_BEFORE,
+                &[],
+            );
+            w.write_sync_boundary(SyncBoundaryOp { fence_value: 11, queue_id: 0, kind: SYNC_PRESENT, flags: 0, _pad: 0 });
+        }
+
+        let mut out = CompiledFrame::default();
+        compiler.compile_into(&[s_gfx0, s_cmp, s_gfx1], &mut out);
+        let b = out.batches();
+        assert_eq!(b.len(), 4);
+        assert_eq!(out.stats().sync_splits, 4);
+        assert_eq!(b[0].queue_id, 0);
+        assert_eq!(b[0].signal_fence, Some(10));
+        assert_eq!(b[0].split_reason, BatchSplitReason::FenceSignal);
+        assert_eq!(b[1].queue_id, 0);
+        assert_eq!(b[1].wait_fence, Some(10));
+        assert_eq!(b[1].split_reason, BatchSplitReason::UavFlush);
+        assert_eq!(b[2].queue_id, 1);
+        assert_eq!(b[2].dispatch_count, 1);
+        assert_eq!(b[2].split_reason, BatchSplitReason::QueueChange);
+        assert_eq!(b[3].queue_id, 0);
+        assert!(b[3].ends_with_present);
+        assert_eq!(b[3].split_reason, BatchSplitReason::Present);
     }
 }
