@@ -2382,6 +2382,9 @@ fn replaced_keep(
 ) -> Option<ReplacedKeep> {
     let (holds, span) = if old.top && new_top {
         (unless_same(&old.holds, new_holds), unless_same(&old.span, new_span))
+    } else if old.top {
+        // Keep the old TLAS's BLAS holds and backing span even if overwritten by a non-top build.
+        (old.holds.clone(), old.span.clone())
     } else {
         (None, None)
     };
@@ -3350,22 +3353,84 @@ fn end_at(at: u64) {
     ended(at, gone);
 }
 
+thread_local! {
+    /// Set while [`ended`] remakes still-active view-heap slots back to the empty TLAS so
+    /// [`show`] skips `wait_if_inflight_top_dest` when `ended()` executes synchronously on
+    /// `larp-rt-record` (where `at`'s own `FreeAt` seq has not retired yet).
+    static IN_ENDED_REMAKE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct EndedRemakeGuard(bool);
+
+impl Drop for EndedRemakeGuard {
+    fn drop(&mut self) {
+        IN_ENDED_REMAKE.with(|c| c.set(self.0));
+    }
+}
+
+fn retire_structure(old: Option<Structure>) {
+    if let Some(old) = old {
+        let bytes = old.size;
+        crate::host::retire_as(crate::host::Retiring::RtStructure, bytes, old);
+    }
+}
+
 /// The structure at `at`, taken out of the map, ends: the heap slots that show it stop, and the
-/// diagnostics' records of it. Dropped here, with no lock of this module held: its buffer, and
-/// its range of a [`Slab`], live on while a top level or a list holds them.
+/// diagnostics' records of it. Retired here, with no lock of this module held: its buffer, and
+/// its range of a [`Slab`], wait for in-flight submissions (and live lists on AMD) before dropping.
 fn ended(at: u64, gone: Option<Structure>) {
-    // The heap slots that show it keep it until the title writes them again.
-    if let Some(old) = heap_slots().as_mut().and_then(|s| s.built.remove(&at)) {
-        crate::host::retire(old);
+    // Remove `at` from `built` and collect referencing handles under `heap_slots()`, then
+    // partition/remake outside the lock so descriptor locks never nest under `HEAP_SLOTS`.
+    let (old_built, handles) = match heap_slots().as_mut() {
+        Some(s) => {
+            let old = s.built.remove(&at);
+            let handles: Vec<u64> = s
+                .by_handle
+                .iter()
+                .filter_map(|(&h, &(title, _))| (title == at).then_some(h))
+                .collect();
+            (old, handles)
+        }
+        None => (None, Vec::new()),
+    };
+    if let Some(old) = old_built {
+        crate::host::retire_as(crate::host::Retiring::RtStructure, 0, old);
+    }
+    if !handles.is_empty() {
+        let (now, stale): (Vec<u64>, Vec<u64>) = handles
+            .into_iter()
+            .partition(|&h| crate::descriptor::structure_view_at(h) == Some(at));
+        if !stale.is_empty() {
+            let mut stale_retired: Vec<Shown> = Vec::new();
+            if let Some(s) = heap_slots().as_mut() {
+                for h in stale {
+                    if s.by_handle.get(&h).is_some_and(|&(t, _)| t == at)
+                        && let Some((_, Some(old))) = s.by_handle.remove(&h)
+                    {
+                        stale_retired.push(old);
+                    }
+                }
+            }
+            for old in stale_retired {
+                crate::host::retire_as(crate::host::Retiring::RtStructure, 0, old);
+            }
+        }
+        if !now.is_empty() {
+            // Rewrite still-active view-heap slots back to the empty TLAS so no
+            // descriptor retains a dangling GPU VA after the TLAS ends (0x887A0006).
+            let prev = IN_ENDED_REMAKE.with(|c| c.replace(true));
+            let _guard = EndedRemakeGuard(prev);
+            for handle in now {
+                crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
+            }
+        }
     }
     #[cfg(feature = "diagnostics")]
     {
         with(&MADE, |m| m.remove(&at));
         with(&TOPS, |m| m.remove(&at));
     }
-    if let Some(old) = gone {
-        crate::host::reap_now(0, old);
-    }
+    retire_structure(gone);
 }
 
 /// The streaming allocator takes back `[at, at + len)` of its arena (`crate::pager`, a block or
@@ -4521,7 +4586,9 @@ static H: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// one. What the slot keeps; `None` before [`Ready`] is made (the slot is made null, and made
 /// again at the first bind of a program that reads it).
 pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
-    wait_if_inflight_top_dest(title, WAIT_SHOW);
+    if !IN_ENDED_REMAKE.with(|c| c.get()) {
+        wait_if_inflight_top_dest(title, WAIT_SHOW);
+    }
     let mut s = heap_slots();
     let s = s.get_or_insert_with(Slots::default);
     let shown = s.built.get(&title).cloned().or_else(|| {
@@ -6527,7 +6594,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let Some((compact, size, is_top)) = sized else {
         C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
         wait_async_record_top(WAIT_COPY);
-        map().as_mut().and_then(|m| gone(m, dest));
+        let old = map().as_mut().and_then(|m| gone(m, dest));
+        retire_structure(old);
         return;
     };
     // At the destination, in its block, when it fits the range the title gave it.
@@ -6619,7 +6687,7 @@ fn record_copy(
             C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
             let old = gone(m, dest);
             drop(map_guard);
-            drop(old);
+            retire_structure(old);
             return false;
         };
         // Recheck under `MAP` that the source is still compactable and its
@@ -6633,7 +6701,7 @@ fn record_copy(
             C_COMPACT_CHANGED.fetch_add(1, Ordering::Relaxed);
             let old = gone(m, dest);
             drop(map_guard);
-            drop(old);
+            retire_structure(old);
             return false;
         }
         if !disjoint_copy(from.gpu, from.size, dest, size) {
@@ -6645,7 +6713,7 @@ fn record_copy(
                 C_COPY_OVERLAP.fetch_add(1, Ordering::Relaxed);
                 let old = gone(m, dest);
                 drop(map_guard);
-                drop(old);
+                retire_structure(old);
                 return false;
             }
             if copy_disjoint() {
@@ -6675,7 +6743,7 @@ fn record_copy(
                         let mut mg = map();
                         let old = mg.as_mut().and_then(|m| gone(m, dest));
                         drop(mg);
-                        drop(old);
+                        retire_structure(old);
                         return false;
                     }
                     map_guard = map();
@@ -6964,7 +7032,7 @@ fn record_copy(
     if let Some(keep) = kept_overwritten {
         l.hold(Box::new(keep));
     }
-    drop(old);
+    retire_structure(old);
     if !top && omm::device_ok() {
         omm::move_blas_omms(source, dest);
         omm::move_blas_sources(source, dest);
