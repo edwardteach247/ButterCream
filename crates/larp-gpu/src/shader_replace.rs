@@ -4312,7 +4312,7 @@ mod tests {
         assert!(user_data_fits(12, 12)); // 6318f669e4f17d65 (uint4 ud[3]) fits 12-dword root constants
         assert!(user_data_fits(12, 16));
         assert!(user_data_fits(16, 16));
-        assert!(!user_data_fits(20, 16)); // b0e293b1 / d9fcb8a4 (uint4 ud[5]) rejected on 16-dword host
+        assert!(!user_data_fits(20, 16)); // b0e293b1 (uint4 ud[5]) rejected on 16-dword host
         assert!(user_data_fits(20, 20));
         assert_eq!(dxil_user_data_dwords(b"nope"), None);
         assert_eq!(dxil_user_data_dwords(&[0x42, 0x43, 0xC0, 0xDE]), None);
@@ -4423,7 +4423,7 @@ mod tests {
         if sr.is_dir() {
             for (name, expected) in [
                 ("b0e293b1b8fa5a77.pixel.dxil", 20),
-                ("d9fcb8a4425fc59b.pixel.dxil", 20),
+                ("d9fcb8a4425fc59b.pixel.dxil", 16),
                 ("6318f669e4f17d65.pixel.dxil", 12),
                 ("43e24028d4a1faef.pixel.dxil", 16),
                 ("48e74d16cbfa45e3.pixel.dxil", 12),

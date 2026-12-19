@@ -389,47 +389,117 @@ unsafe fn copy_aligned_descs_scalar(dst: *mut u8, src: &[AlignedDesc]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn copy_aligned_descs_avx2(dst: *mut u8, src: &[AlignedDesc]) {
+unsafe fn copy_aligned_descs_stream_no_fence_avx2(dst: *mut u8, src: &[AlignedDesc]) {
     use core::arch::x86_64::{
-        __m256i, _MM_HINT_T0, _mm_prefetch, _mm256_load_si256, _mm256_store_si256,
-        _mm256_storeu_si256,
+        __m256i, _MM_HINT_T0, _mm_prefetch, _mm256_load_si256, _mm256_stream_si256,
+    };
+    debug_assert_eq!(dst as usize & 31, 0);
+    let n = src.len();
+    let src_ptr = src.as_ptr();
+    let mut i = 0usize;
+    // SAFETY: `AlignedDesc` is 64-byte aligned, `dst` is 32-byte aligned and writable
+    // for `n * 64` bytes, and caller issues `_mm_sfence()` after all streaming stores.
+    unsafe {
+        while i + 4 <= n {
+            if i + 8 < n {
+                _mm_prefetch::<_MM_HINT_T0>(src_ptr.add(i + 8).cast::<i8>());
+                if i + 10 < n {
+                    _mm_prefetch::<_MM_HINT_T0>(src_ptr.add(i + 10).cast::<i8>());
+                }
+            }
+            let sp = src_ptr.add(i).cast::<__m256i>();
+            let dp = dst.add(i * 64).cast::<__m256i>();
+            let v0 = _mm256_load_si256(sp);
+            let v1 = _mm256_load_si256(sp.add(1));
+            let v2 = _mm256_load_si256(sp.add(2));
+            let v3 = _mm256_load_si256(sp.add(3));
+            let v4 = _mm256_load_si256(sp.add(4));
+            let v5 = _mm256_load_si256(sp.add(5));
+            let v6 = _mm256_load_si256(sp.add(6));
+            let v7 = _mm256_load_si256(sp.add(7));
+            _mm256_stream_si256(dp, v0);
+            _mm256_stream_si256(dp.add(1), v1);
+            _mm256_stream_si256(dp.add(2), v2);
+            _mm256_stream_si256(dp.add(3), v3);
+            _mm256_stream_si256(dp.add(4), v4);
+            _mm256_stream_si256(dp.add(5), v5);
+            _mm256_stream_si256(dp.add(6), v6);
+            _mm256_stream_si256(dp.add(7), v7);
+            i += 4;
+        }
+        while i < n {
+            let sp = src_ptr.add(i).cast::<__m256i>();
+            let dp = dst.add(i * 64).cast::<__m256i>();
+            let v0 = _mm256_load_si256(sp);
+            let v1 = _mm256_load_si256(sp.add(1));
+            _mm256_stream_si256(dp, v0);
+            _mm256_stream_si256(dp.add(1), v1);
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_aligned_descs_unaligned_avx2(dst: *mut u8, src: &[AlignedDesc]) {
+    use core::arch::x86_64::{
+        __m256i, _MM_HINT_T0, _mm_prefetch, _mm256_load_si256, _mm256_storeu_si256,
     };
     let n = src.len();
-    let aligned_dst = (dst as usize & 31) == 0;
     let src_ptr = src.as_ptr();
-    // SAFETY: `AlignedDesc` is 64-byte aligned, so `_mm256_load_si256` is always 32-byte aligned;
-    // `dst` is guaranteed writable for `n * 64` bytes by caller.
+    // SAFETY: `AlignedDesc` is 64-byte aligned; `dst` is writable for `n * 64` bytes.
     unsafe {
-        if aligned_dst {
-            for i in 0..n {
-                if i + 4 < n {
-                    _mm_prefetch::<_MM_HINT_T0>(src_ptr.add(i + 4).cast::<i8>());
-                }
-                let sp = src_ptr.add(i).cast::<__m256i>();
-                let dp = dst.add(i * 64).cast::<__m256i>();
-                let v0 = _mm256_load_si256(sp);
-                let v1 = _mm256_load_si256(sp.add(1));
-                _mm256_store_si256(dp, v0);
-                _mm256_store_si256(dp.add(1), v1);
+        for i in 0..n {
+            if i + 4 < n {
+                _mm_prefetch::<_MM_HINT_T0>(src_ptr.add(i + 4).cast::<i8>());
             }
-        } else {
-            for i in 0..n {
-                if i + 4 < n {
-                    _mm_prefetch::<_MM_HINT_T0>(src_ptr.add(i + 4).cast::<i8>());
-                }
-                let sp = src_ptr.add(i).cast::<__m256i>();
-                let dp = dst.add(i * 64).cast::<__m256i>();
-                let v0 = _mm256_load_si256(sp);
-                let v1 = _mm256_load_si256(sp.add(1));
-                _mm256_storeu_si256(dp, v0);
-                _mm256_storeu_si256(dp.add(1), v1);
-            }
+            let sp = src_ptr.add(i).cast::<__m256i>();
+            let dp = dst.add(i * 64).cast::<__m256i>();
+            let v0 = _mm256_load_si256(sp);
+            let v1 = _mm256_load_si256(sp.add(1));
+            _mm256_storeu_si256(dp, v0);
+            _mm256_storeu_si256(dp.add(1), v1);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_u32s_stream_no_fence_avx2(dst: *mut u8, src: &[u32]) {
+    use core::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_stream_si256};
+    debug_assert_eq!(dst as usize & 31, 0);
+    let bytes = std::mem::size_of_val(src);
+    let sp = src.as_ptr().cast::<u8>();
+    let mut off = 0usize;
+    // SAFETY: `dst` is 32-byte aligned and writable for `bytes`; `sp` is readable for `bytes`;
+    // caller issues `_mm_sfence()` after all streaming stores.
+    unsafe {
+        while off + 128 <= bytes {
+            let v0 = _mm256_loadu_si256(sp.add(off).cast::<__m256i>());
+            let v1 = _mm256_loadu_si256(sp.add(off + 32).cast::<__m256i>());
+            let v2 = _mm256_loadu_si256(sp.add(off + 64).cast::<__m256i>());
+            let v3 = _mm256_loadu_si256(sp.add(off + 96).cast::<__m256i>());
+            let dp = dst.add(off).cast::<__m256i>();
+            _mm256_stream_si256(dp, v0);
+            _mm256_stream_si256(dp.add(1), v1);
+            _mm256_stream_si256(dp.add(2), v2);
+            _mm256_stream_si256(dp.add(3), v3);
+            off += 128;
+        }
+        while off + 32 <= bytes {
+            let v0 = _mm256_loadu_si256(sp.add(off).cast::<__m256i>());
+            _mm256_stream_si256(dst.add(off).cast::<__m256i>(), v0);
+            off += 32;
+        }
+        if off < bytes {
+            std::ptr::copy_nonoverlapping(sp.add(off), dst.add(off), bytes - off);
         }
     }
 }
 
 /// Copies `src` (`src.len() * 64` bytes of 64-byte aligned `D3D12_RAYTRACING_INSTANCE_DESC`
-/// records) into `dst` using 256-bit AVX2 vector stores when available.
+/// records) into `dst` using 4x-unrolled non-temporal AVX2 streaming stores (`_mm256_stream_si256`
+/// + `_mm_sfence()`) when `dst` is 32-byte aligned, ideal for write-only WC/BAR1 staging memory.
 ///
 /// # Safety
 /// `dst` must point to at least `src.len() * 64` writable, non-overlapping bytes.
@@ -441,11 +511,80 @@ pub(crate) unsafe fn copy_aligned_descs(dst: *mut u8, src: &[AlignedDesc]) {
     #[cfg(target_arch = "x86_64")]
     if has_avx2() {
         // SAFETY: `has_avx2()` checked CPU feature support; `dst` validity guaranteed by caller.
-        unsafe { copy_aligned_descs_avx2(dst, src) };
+        unsafe {
+            if (dst as usize & 31) == 0 {
+                copy_aligned_descs_stream_no_fence_avx2(dst, src);
+                core::arch::x86_64::_mm_sfence();
+            } else {
+                copy_aligned_descs_unaligned_avx2(dst, src);
+            }
+        }
         return;
     }
     // SAFETY: guaranteed by caller.
     unsafe { copy_aligned_descs_scalar(dst, src) };
+}
+
+/// Streams both packed descriptors and optional `copy_offsets` into write-only
+/// GPU staging/WC BAR1 memory, sharing a single `_mm_sfence()` across both writes.
+///
+/// # Safety
+/// `desc_dst` must point to at least `descs.len() * 64` writable, non-overlapping bytes;
+/// when `coff_dst` is `Some(cdst)`, `cdst` must point to at least `offsets.len() * 4`
+/// writable, non-overlapping bytes.
+#[inline]
+unsafe fn copy_descs_and_offsets_wc(
+    desc_dst: *mut u8,
+    descs: &[AlignedDesc],
+    coff_dst: Option<*mut u8>,
+    offsets: &[u32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        let mut fenced = false;
+        // SAFETY: caller guarantees disjoint writable buffers and AVX2 was detected.
+        unsafe {
+            if !descs.is_empty() {
+                if (desc_dst as usize & 31) == 0 {
+                    copy_aligned_descs_stream_no_fence_avx2(desc_dst, descs);
+                    fenced = true;
+                } else {
+                    copy_aligned_descs_unaligned_avx2(desc_dst, descs);
+                }
+            }
+            if let Some(cdst) = coff_dst
+                && !offsets.is_empty()
+            {
+                if (cdst as usize & 31) == 0 {
+                    copy_u32s_stream_no_fence_avx2(cdst, offsets);
+                    fenced = true;
+                } else {
+                    std::ptr::copy_nonoverlapping(
+                        offsets.as_ptr().cast::<u8>(),
+                        cdst,
+                        std::mem::size_of_val(offsets),
+                    );
+                }
+            }
+            if fenced {
+                core::arch::x86_64::_mm_sfence();
+            }
+        }
+        return;
+    }
+    // SAFETY: guaranteed by caller.
+    unsafe {
+        copy_aligned_descs_scalar(desc_dst, descs);
+        if let Some(cdst) = coff_dst
+            && !offsets.is_empty()
+        {
+            std::ptr::copy_nonoverlapping(
+                offsets.as_ptr().cast::<u8>(),
+                cdst,
+                std::mem::size_of_val(offsets),
+            );
+        }
+    }
 }
 
 #[inline(always)]
@@ -622,6 +761,22 @@ impl BlasIndex {
         }
     }
 
+    /// Prefetches the home bucket for `guest_blas_va` so subsequent `lookup` calls hit L1.
+    #[inline(always)]
+    pub(crate) fn prefetch(&self, guest_blas_va: u64) {
+        if guest_blas_va == 0 || self.empty || self.epoch == 0 || self.buckets.is_empty() {
+            return;
+        }
+        let slot =
+            (rt_hash_mix(guest_blas_va as u32, (guest_blas_va >> 32) as u32) & self.mask) as usize;
+        if slot < self.buckets.len() {
+            // SAFETY: bounds checked above; `prefetcht0` is a non-faulting hint.
+            unsafe {
+                prefetch_ro(self.buckets.as_ptr().add(slot));
+            }
+        }
+    }
+
     /// Resolves a non-zero `guest_blas_va` to `(host_blas_va, copy_offset)`.
     /// Bit-identical probe order and empty-slot termination to `INSTANCES` HLSL.
     #[inline(always)]
@@ -632,11 +787,15 @@ impl BlasIndex {
         let cur_epoch = self.epoch;
         let mask = self.mask;
         let mask_usize = mask as usize;
+        let buckets = self.buckets.as_slice();
+        if mask_usize >= buckets.len() {
+            return None;
+        }
         let mut slot =
             (rt_hash_mix(guest_blas_va as u32, (guest_blas_va >> 32) as u32) & mask) as usize;
-        let buckets = self.buckets.as_slice();
         for _ in 0..=mask_usize {
-            let b = &buckets[slot];
+            // SAFETY: `slot <= mask_usize < buckets.len()`.
+            let b = unsafe { buckets.get_unchecked(slot) };
             if b.epoch != cur_epoch {
                 return None;
             }
@@ -650,27 +809,39 @@ impl BlasIndex {
 }
 
 // ---------------------------------------------------------------------------
-// Bounded generational cross-slot retained entity cache (split metadata + 64B-aligned descs).
+// Bounded generational cross-slot retained entity cache (epoch-tagged 8B scan tags,
+// 32B-aligned metadata, and split 64B-aligned descriptors).
 
-#[repr(C, align(64))]
+const RM_ID_MASK: u32 = 0x00FF_FFFF;
+const RM_FINITE: u32 = 1 << 24;
+const RM_MISSED: u32 = 1 << 25;
+const RM_HAS_COPY: u32 = 1 << 26;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RetainedTag {
+    /// Matches `RetainedPool::epoch` when occupied (`0` = always empty).
+    epoch: u32,
+    /// Per-TLAS build sequence number when last seen/inserted.
+    last_seen_frame: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<RetainedTag>() == 8);
+
+#[repr(C, align(32))]
 #[derive(Clone, Copy)]
 struct RetainedMeta {
-    /// Non-zero [`hash_guest_desc`] (`0` = empty slot).
+    /// Non-zero [`hash_guest_desc`] (`0` = empty/uninitialized).
     hash: u64,
     guest_blas_va: u64,
     host_blas_va: u64,
-    blas_gen: u64,
-    last_seen_frame: u64,
-    instance_id_24: u32,
     copy_offset: u32,
-    finite: u8,
-    missed: u8,
-    has_copy: u8,
-    _pad: [u8; 13],
+    /// Bits `0..24`: `instance_id_24`; bit 24: `finite`; bit 25: `missed`; bit 26: `has_copy`.
+    instance_id_flags: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<RetainedMeta>() == 64);
-const _: () = assert!(std::mem::align_of::<RetainedMeta>() == 64);
+const _: () = assert!(std::mem::size_of::<RetainedMeta>() == 32);
+const _: () = assert!(std::mem::align_of::<RetainedMeta>() == 32);
 
 impl Default for RetainedMeta {
     fn default() -> Self {
@@ -678,36 +849,77 @@ impl Default for RetainedMeta {
             hash: 0,
             guest_blas_va: 0,
             host_blas_va: 0,
-            blas_gen: 0,
-            last_seen_frame: 0,
-            instance_id_24: 0,
             copy_offset: NONE,
-            finite: 0,
-            missed: 0,
-            has_copy: 0,
-            _pad: [0u8; 13],
+            instance_id_flags: 0,
         }
     }
 }
 
+impl RetainedMeta {
+    #[inline(always)]
+    fn pack_id_flags(instance_id_24: u32, finite: bool, missed: bool, has_copy: bool) -> u32 {
+        (instance_id_24 & RM_ID_MASK)
+            | (if finite { RM_FINITE } else { 0 })
+            | (if missed { RM_MISSED } else { 0 })
+            | (if has_copy { RM_HAS_COPY } else { 0 })
+    }
+
+    #[inline(always)]
+    fn instance_id_24(self) -> u32 {
+        self.instance_id_flags & RM_ID_MASK
+    }
+
+    #[inline(always)]
+    fn is_finite(self) -> bool {
+        (self.instance_id_flags & RM_FINITE) != 0
+    }
+
+    #[inline(always)]
+    fn is_missed(self) -> bool {
+        (self.instance_id_flags & RM_MISSED) != 0
+    }
+
+    #[inline(always)]
+    fn has_copy(self) -> bool {
+        (self.instance_id_flags & RM_HAS_COPY) != 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetainedProbe {
+    Hit(usize),
+    Empty(usize),
+    ReplaceHome(usize),
+    Skip,
+}
+
 /// Bounded open-addressed retained entity pool keyed by `(instance_id_24, guest_blas_va)`
-/// + exact 64-byte raw guest verification, with split 64B-aligned descriptor arrays
-/// (zero cache-line splits) and tombstone-free backshift eviction.
+/// + exact 64-byte raw guest verification, with O(1) epoch invalidation on `live_gen` /
+/// `write_array` transitions, compact 8B sweep tags, 32B metadata, single-pass
+/// `lookup_or_slot`, and tombstone-free backshift eviction.
 struct RetainedPool {
+    tag: Vec<RetainedTag>,
     meta: Vec<RetainedMeta>,
     raw_guest: Vec<AlignedDesc>,
     packed_desc: Vec<AlignedDesc>,
+    epoch: u32,
+    live_gen: u64,
+    write_array: bool,
     count: usize,
-    last_sweep_frame: u64,
+    last_sweep_frame: u32,
     evictions: u64,
 }
 
 impl Default for RetainedPool {
     fn default() -> Self {
         Self {
+            tag: Vec::new(),
             meta: Vec::new(),
             raw_guest: Vec::new(),
             packed_desc: Vec::new(),
+            epoch: 0,
+            live_gen: 0,
+            write_array: false,
             count: 0,
             last_sweep_frame: 0,
             evictions: 0,
@@ -725,16 +937,54 @@ impl RetainedPool {
     }
 
     #[inline]
-    fn ensure_capacity(&mut self, desired_items: usize, frame: u64) {
-        let cap = self.meta.len();
+    fn bump_epoch(&mut self) {
+        if self.tag.is_empty() {
+            self.epoch = 0;
+            return;
+        }
+        let next = self.epoch.wrapping_add(1);
+        if next == 0 {
+            self.tag.fill(RetainedTag::default());
+            self.epoch = 1;
+        } else {
+            self.epoch = next;
+        }
+    }
+
+    /// O(1) generation invalidation: guarantees every live entry in the current
+    /// epoch shares `(self.live_gen, self.write_array)`, avoiding stale partial hits,
+    /// full-table clears, and wasted `sweep_stale` scans across `live_gen` changes.
+    #[inline]
+    fn clear_for_new_gen(&mut self, live_gen: u64, write_array: bool, frame_u32: u32) {
+        if self.count != 0 {
+            self.evictions += self.count as u64;
+            self.count = 0;
+            self.bump_epoch();
+        }
+        self.live_gen = live_gen;
+        self.write_array = write_array;
+        self.last_sweep_frame = frame_u32;
+    }
+
+    #[inline]
+    fn ensure_capacity(&mut self, desired_items: usize, live_gen: u64, write_array: bool, frame_u32: u32) {
+        let cap = self.tag.len();
         if cap == 0 {
             let init = desired_items
                 .saturating_mul(2)
                 .next_power_of_two()
                 .clamp(RETAINED_INIT_CAP, RETAINED_MAX_CAP);
+            self.tag.resize(init, RetainedTag::default());
             self.meta.resize(init, RetainedMeta::default());
             self.raw_guest.resize(init, AlignedDesc::default());
             self.packed_desc.resize(init, AlignedDesc::default());
+            self.epoch = 1;
+            self.live_gen = live_gen;
+            self.write_array = write_array;
+            return;
+        }
+        if self.live_gen != live_gen || self.write_array != write_array {
+            self.clear_for_new_gen(live_gen, write_array, frame_u32);
             return;
         }
         // Grow up to `RETAINED_MAX_CAP` when load > 70%; once capped, evict stale entries.
@@ -743,35 +993,39 @@ impl RetainedPool {
                 let new_cap = (cap * 2).min(RETAINED_MAX_CAP);
                 self.rehash(new_cap);
             } else {
-                self.sweep_stale(frame, ENTITY_EVICT_FRAMES / 2);
+                self.sweep_stale(frame_u32, (ENTITY_EVICT_FRAMES / 2) as u32);
                 if self.count * 10 >= cap * 8 {
-                    // Hard cap safety: clear stale cache cleanly to keep probes O(1) and RAM bounded.
+                    // Hard cap safety: O(1) epoch bump keeps probes O(1) and avoids zeroing 1 MiB.
                     self.evictions += self.count as u64;
-                    self.meta.fill(RetainedMeta::default());
                     self.count = 0;
+                    self.bump_epoch();
                 }
             }
         }
     }
 
     fn rehash(&mut self, new_cap: usize) {
+        let cur_epoch = self.epoch;
+        let old_tag = std::mem::replace(&mut self.tag, vec![RetainedTag::default(); new_cap]);
         let old_meta = std::mem::replace(&mut self.meta, vec![RetainedMeta::default(); new_cap]);
         let old_raw = std::mem::replace(&mut self.raw_guest, vec![AlignedDesc::default(); new_cap]);
         let old_packed =
             std::mem::replace(&mut self.packed_desc, vec![AlignedDesc::default(); new_cap]);
         let mask = new_cap - 1;
         let mut kept = 0usize;
-        for i in 0..old_meta.len() {
-            let entry = old_meta[i];
-            if entry.hash == 0 {
+        for i in 0..old_tag.len() {
+            let t = old_tag[i];
+            if t.epoch != cur_epoch {
                 continue;
             }
+            let entry = old_meta[i];
             let mut idx =
-                Self::stable_slot_hash(entry.instance_id_24, entry.guest_blas_va, entry.hash)
+                Self::stable_slot_hash(entry.instance_id_24(), entry.guest_blas_va, entry.hash)
                     & mask;
-            while self.meta[idx].hash != 0 {
+            while self.tag[idx].epoch == cur_epoch {
                 idx = (idx + 1) & mask;
             }
+            self.tag[idx] = t;
             self.meta[idx] = entry;
             self.raw_guest[idx] = old_raw[i];
             self.packed_desc[idx] = old_packed[i];
@@ -780,121 +1034,105 @@ impl RetainedPool {
         self.count = kept;
     }
 
+    /// Single-pass probe returning either the matching live slot or the exact insertion
+    /// / home-replacement bucket, eliminating the double hash probe on misses.
     #[inline]
-    fn lookup_idx(
+    fn lookup_or_slot(
         &self,
         instance_id_24: u32,
         guest_blas_va: u64,
         guest_hash: u64,
         raw_guest: &AlignedDesc,
         use_avx2: bool,
-    ) -> Option<usize> {
-        let cap = self.meta.len();
-        if cap == 0 || self.count == 0 {
-            return None;
+    ) -> RetainedProbe {
+        let cap = self.tag.len();
+        if cap == 0 || self.epoch == 0 {
+            return RetainedProbe::Skip;
         }
+        let cur_epoch = self.epoch;
         let mask = cap - 1;
-        let mut idx = Self::stable_slot_hash(instance_id_24, guest_blas_va, guest_hash) & mask;
+        let home = Self::stable_slot_hash(instance_id_24, guest_blas_va, guest_hash) & mask;
+        let mut idx = home;
         // Bounded probe window keeps lookup strictly O(1) even under heavy hash clustering.
         for _ in 0..8usize.min(cap) {
-            let m = &self.meta[idx];
-            if m.hash == 0 {
-                return None;
+            if self.tag[idx].epoch != cur_epoch {
+                return RetainedProbe::Empty(idx);
             }
+            let m = self.meta[idx];
             if m.hash == guest_hash
-                && m.instance_id_24 == instance_id_24
+                && m.instance_id_24() == instance_id_24
                 && m.guest_blas_va == guest_blas_va
                 && desc_eq_aligned_fast(&self.raw_guest[idx], raw_guest, use_avx2)
             {
-                return Some(idx);
+                return RetainedProbe::Hit(idx);
             }
             idx = (idx + 1) & mask;
         }
-        None
+        RetainedProbe::ReplaceHome(home)
     }
 
     #[inline]
-    fn upsert(
+    fn insert_at(
         &mut self,
+        idx: usize,
+        is_new: bool,
+        frame_u32: u32,
         entry: RetainedMeta,
         raw: &AlignedDesc,
         packed: &AlignedDesc,
-        use_avx2: bool,
     ) {
-        let cap = self.meta.len();
-        if cap == 0 {
-            return;
+        self.tag[idx] = RetainedTag {
+            epoch: self.epoch,
+            last_seen_frame: frame_u32,
+        };
+        self.meta[idx] = entry;
+        self.raw_guest[idx] = *raw;
+        self.packed_desc[idx] = *packed;
+        if is_new {
+            self.count += 1;
+        } else {
+            self.evictions += 1;
         }
-        let mask = cap - 1;
-        let mut idx =
-            Self::stable_slot_hash(entry.instance_id_24, entry.guest_blas_va, entry.hash) & mask;
-        for _ in 0..8usize.min(cap) {
-            let m = &mut self.meta[idx];
-            if m.hash == 0 {
-                *m = entry;
-                self.raw_guest[idx] = *raw;
-                self.packed_desc[idx] = *packed;
-                self.count += 1;
-                return;
-            }
-            if m.hash == entry.hash
-                && m.instance_id_24 == entry.instance_id_24
-                && m.guest_blas_va == entry.guest_blas_va
-                && desc_eq_aligned_fast(&self.raw_guest[idx], raw, use_avx2)
-            {
-                *m = entry;
-                self.raw_guest[idx] = *raw;
-                self.packed_desc[idx] = *packed;
-                return;
-            }
-            idx = (idx + 1) & mask;
-        }
-        // Bounded-probe direct replacement on the home bucket prevents long probe chains.
-        let home =
-            Self::stable_slot_hash(entry.instance_id_24, entry.guest_blas_va, entry.hash) & mask;
-        self.meta[home] = entry;
-        self.raw_guest[home] = *raw;
-        self.packed_desc[home] = *packed;
-        self.evictions += 1;
     }
 
-    /// Tombstone-free backshift sweep removing entries older than `max_age` frames.
-    fn sweep_stale(&mut self, frame: u64, max_age: u64) {
-        let cap = self.meta.len();
-        if cap == 0 || self.count == 0 {
-            self.last_sweep_frame = frame;
+    /// Tombstone-free backshift sweep scanning only compact 8-byte `RetainedTag` slots.
+    fn sweep_stale(&mut self, frame_u32: u32, max_age: u32) {
+        let cap = self.tag.len();
+        if cap == 0 || self.count == 0 || self.epoch == 0 {
+            self.last_sweep_frame = frame_u32;
             return;
         }
+        let cur_epoch = self.epoch;
         let mask = cap - 1;
         let mut i = 0usize;
         while i < cap {
-            if self.meta[i].hash != 0
-                && frame.saturating_sub(self.meta[i].last_seen_frame) > max_age
-            {
-                self.delete_at(i, mask);
+            let t = self.tag[i];
+            if t.epoch == cur_epoch && frame_u32.wrapping_sub(t.last_seen_frame) > max_age {
+                self.delete_at(i, mask, cur_epoch);
                 // Re-inspect `i` in case backshift pulled another stale item into `i`.
                 continue;
             }
             i += 1;
         }
-        self.last_sweep_frame = frame;
+        self.last_sweep_frame = frame_u32;
     }
 
-    fn delete_at(&mut self, mut hole: usize, mask: usize) {
-        self.meta[hole].hash = 0;
+    fn delete_at(&mut self, mut hole: usize, mask: usize, cur_epoch: u32) {
+        self.tag[hole].epoch = 0;
         self.count = self.count.saturating_sub(1);
         self.evictions += 1;
         let mut cur = (hole + 1) & mask;
-        while self.meta[cur].hash != 0 {
+        while self.tag[cur].epoch == cur_epoch {
             let e = self.meta[cur];
-            let home = Self::stable_slot_hash(e.instance_id_24, e.guest_blas_va, e.hash) & mask;
+            let home = Self::stable_slot_hash(e.instance_id_24(), e.guest_blas_va, e.hash) & mask;
             let dist_cur = cur.wrapping_sub(home) & mask;
             let dist_hole = hole.wrapping_sub(home) & mask;
             if dist_hole < dist_cur {
+                self.tag[hole] = self.tag[cur];
                 self.meta[hole] = e;
                 self.raw_guest[hole] = self.raw_guest[cur];
                 self.packed_desc[hole] = self.packed_desc[cur];
-                self.meta[cur].hash = 0;
+                self.tag[cur].epoch = 0;
                 hole = cur;
             }
             cur = (cur + 1) & mask;
@@ -1195,6 +1433,10 @@ pub(crate) struct TlasGraph {
     last_write_array: bool,
     last_misses: u32,
     last_tlas_frame: u64,
+    retained_frame: u32,
+    pool_probes: u32,
+    pool_hits: u32,
+    pool_cooldown: u32,
     shrink_streak: u32,
     last_gpu_slice: Option<CachedGpuSlice>,
     last_copied_array_at: Option<u64>,
@@ -1224,6 +1466,10 @@ impl Default for TlasGraph {
             last_write_array: false,
             last_misses: 0,
             last_tlas_frame: 0,
+            retained_frame: 0,
+            pool_probes: 0,
+            pool_hits: 0,
+            pool_cooldown: 0,
             shrink_streak: 0,
             last_gpu_slice: None,
             last_copied_array_at: None,
@@ -1322,128 +1568,47 @@ impl TlasGraph {
         self.retained.evictions
     }
 
-    #[inline]
+    /// Direct zero-overhead update path used whenever `RetainedPool` is bypassed
+    /// (every `live_gen` churn frame, `write_array` toggle, or moving-slot cooldown):
+    /// skips `hash_guest_desc`, `RetainedPool` lookups, `RetainedPool` upserts, and
+    /// reuses `self.meta[i]` (when `same_gen_and_mode`) or the 1-entry `last_gblas` cache.
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn update_changed_slot(
+    fn update_changed_slot_direct(
         &mut self,
         i: usize,
         g: &AlignedDesc,
+        was_active: bool,
         old_missed: u8,
+        same_gen_and_mode: bool,
         blas: &BlasIndex,
         write_array: bool,
-        frame: u64,
+        last_gblas: &mut u64,
+        last_resolved: &mut (u64, u32, u8),
+        #[cfg(test)] frame: u64,
         use_avx2: bool,
         misses: &mut u32,
         stats: &mut SyncStats,
     ) {
         let gw = &g.0;
         let raw_id_mask = gw[12];
-        let instance_id_24 = raw_id_mask & 0x00FF_FFFF;
         let gblas = u64_from_pair(gw[14], gw[15]);
-        let ghash = hash_guest_desc(gw);
-
-        // Check bounded retained entity cache for shifted unchanged entities.
-        if let Some(entry_idx) =
-            self.retained
-                .lookup_idx(instance_id_24, gblas, ghash, g, use_avx2)
-        {
-            let entry = &mut self.retained.meta[entry_idx];
-            entry.last_seen_frame = frame;
-            let entry_copy_ok = !write_array || entry.has_copy != 0;
-            if entry.blas_gen == blas.live_gen && blas.live_gen != 0 && entry_copy_ok {
-                // Full cross-slot retained hit: skip NaN/Inf check AND BLAS lookup!
-                let new_missed = entry.missed;
-                let copy_off = if write_array { entry.copy_offset } else { NONE };
-                let host_va = entry.host_blas_va;
-                let is_finite = entry.finite != 0;
-                let packed = self.retained.packed_desc[entry_idx];
-                self.meta[i] = SlotMeta {
-                    guest_blas_va: gblas,
-                    host_blas_va: host_va,
-                    copy_offset: copy_off,
-                    flags: SlotMeta::pack_flags(is_finite, new_missed != 0),
-                    _pad: [0u8; 11],
-                };
-                self.copy_offset[i] = copy_off;
-                self.raw_guest[i] = *g;
-                self.packed_desc[i] = packed;
-                #[cfg(test)]
-                {
-                    self.transform_3x4[i] = unpack_transform_3x4(gw);
-                    self.id_mask[i] = packed.0[12];
-                    self.contrib_flags[i] = packed.0[13];
-                    self.guest_src_hash[i] = ghash;
-                    self.last_seen_frame[i] = frame;
-                }
-                *misses = misses
-                    .wrapping_sub(u32::from(old_missed))
-                    .wrapping_add(u32::from(new_missed));
-                stats.retained_hits += 1;
-                return;
-            }
-            // Partial retained hit: skip NaN/Inf check (reuse `entry.finite`), refresh BLAS only.
-            let is_finite = entry.finite != 0;
-            let (host_va, copy_off, new_missed) = if gblas == 0 {
-                (0u64, NONE, 0u8)
-            } else {
-                match blas.lookup(gblas) {
-                    Some((hva, coff)) => (hva, if write_array { coff } else { NONE }, 0u8),
-                    None => (0u64, NONE, 1u8),
-                }
-            };
-            let final_id_mask = if is_finite && new_missed == 0 {
-                raw_id_mask
-            } else {
-                raw_id_mask & 0x00FF_FFFF
-            };
-            let mut packed_w = *gw;
-            packed_w[12] = final_id_mask;
-            packed_w[13] = gw[13] & 0x0FFF_FFFF;
-            packed_w[14] = host_va as u32;
-            packed_w[15] = (host_va >> 32) as u32;
-            let packed = AlignedDesc(packed_w);
-            entry.host_blas_va = host_va;
-            entry.copy_offset = copy_off;
-            entry.blas_gen = blas.live_gen;
-            entry.missed = new_missed;
-            entry.has_copy = u8::from(write_array);
-            self.retained.packed_desc[entry_idx] = packed;
-
-            self.meta[i] = SlotMeta {
-                guest_blas_va: gblas,
-                host_blas_va: host_va,
-                copy_offset: copy_off,
-                flags: SlotMeta::pack_flags(is_finite, new_missed != 0),
-                _pad: [0u8; 11],
-            };
-            self.copy_offset[i] = copy_off;
-            self.raw_guest[i] = *g;
-            self.packed_desc[i] = packed;
-            #[cfg(test)]
-            {
-                self.transform_3x4[i] = unpack_transform_3x4(gw);
-                self.id_mask[i] = final_id_mask;
-                self.contrib_flags[i] = packed_w[13];
-                self.guest_src_hash[i] = ghash;
-                self.last_seen_frame[i] = frame;
-            }
-            *misses = misses
-                .wrapping_sub(u32::from(old_missed))
-                .wrapping_add(u32::from(new_missed));
-            stats.retained_hits += 1;
-            return;
-        }
-
-        // Full validation + BLAS resolution + retained insert.
         let is_finite = transform_is_finite_aligned_fast(g, use_avx2);
         let contrib_flags = gw[13] & 0x0FFF_FFFF;
         let (host_va, copy_off, new_missed) = if gblas == 0 {
             (0u64, NONE, 0u8)
+        } else if same_gen_and_mode && was_active && gblas == self.meta[i].guest_blas_va {
+            (self.meta[i].host_blas_va, self.meta[i].copy_offset, old_missed)
+        } else if gblas == *last_gblas {
+            *last_resolved
         } else {
-            match blas.lookup(gblas) {
+            let resolved = match blas.lookup(gblas) {
                 Some((hva, coff)) => (hva, if write_array { coff } else { NONE }, 0u8),
                 None => (0u64, NONE, 1u8),
-            }
+            };
+            *last_gblas = gblas;
+            *last_resolved = resolved;
+            resolved
         };
         let final_id_mask = if is_finite && new_missed == 0 {
             raw_id_mask
@@ -1472,28 +1637,160 @@ impl TlasGraph {
             self.transform_3x4[i] = unpack_transform_3x4(gw);
             self.id_mask[i] = final_id_mask;
             self.contrib_flags[i] = contrib_flags;
+            self.guest_src_hash[i] = hash_guest_desc(gw);
+            self.last_seen_frame[i] = frame;
+        }
+        *misses = misses
+            .wrapping_sub(u32::from(old_missed))
+            .wrapping_add(u32::from(new_missed));
+        stats.full_updates += 1;
+    }
+
+    /// Cross-slot `RetainedPool` update path used only when `live_gen` and `write_array`
+    /// are stable (or on initial cold populate), performing a single-pass hash probe.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn update_changed_slot_retained(
+        &mut self,
+        i: usize,
+        g: &AlignedDesc,
+        was_active: bool,
+        old_missed: u8,
+        same_gen_and_mode: bool,
+        count_probe: bool,
+        blas: &BlasIndex,
+        write_array: bool,
+        frame_u32: u32,
+        #[cfg(test)] frame: u64,
+        last_gblas: &mut u64,
+        last_resolved: &mut (u64, u32, u8),
+        use_avx2: bool,
+        misses: &mut u32,
+        stats: &mut SyncStats,
+    ) {
+        let gw = &g.0;
+        let raw_id_mask = gw[12];
+        let instance_id_24 = raw_id_mask & RM_ID_MASK;
+        let gblas = u64_from_pair(gw[14], gw[15]);
+        let ghash = hash_guest_desc(gw);
+
+        if count_probe {
+            self.pool_probes = self.pool_probes.saturating_add(1);
+        }
+        let probe = self
+            .retained
+            .lookup_or_slot(instance_id_24, gblas, ghash, g, use_avx2);
+        if let RetainedProbe::Hit(entry_idx) = probe {
+            self.retained.tag[entry_idx].last_seen_frame = frame_u32;
+            let entry = self.retained.meta[entry_idx];
+            if self.retained.live_gen == blas.live_gen
+                && blas.live_gen != 0
+                && (!write_array || entry.has_copy())
+            {
+                let new_missed = u8::from(entry.is_missed());
+                let copy_off = if write_array { entry.copy_offset } else { NONE };
+                let host_va = entry.host_blas_va;
+                let is_finite = entry.is_finite();
+                let packed = self.retained.packed_desc[entry_idx];
+                self.meta[i] = SlotMeta {
+                    guest_blas_va: gblas,
+                    host_blas_va: host_va,
+                    copy_offset: copy_off,
+                    flags: SlotMeta::pack_flags(is_finite, new_missed != 0),
+                    _pad: [0u8; 11],
+                };
+                self.copy_offset[i] = copy_off;
+                self.raw_guest[i] = *g;
+                self.packed_desc[i] = packed;
+                #[cfg(test)]
+                {
+                    self.transform_3x4[i] = unpack_transform_3x4(gw);
+                    self.id_mask[i] = packed.0[12];
+                    self.contrib_flags[i] = packed.0[13];
+                    self.guest_src_hash[i] = ghash;
+                    self.last_seen_frame[i] = frame;
+                }
+                *misses = misses
+                    .wrapping_sub(u32::from(old_missed))
+                    .wrapping_add(u32::from(new_missed));
+                stats.retained_hits += 1;
+                if count_probe {
+                    self.pool_hits = self.pool_hits.saturating_add(1);
+                }
+                return;
+            }
+        }
+
+        // Full validation + BLAS resolution + single-pass retained insert at `probe`.
+        let is_finite = transform_is_finite_aligned_fast(g, use_avx2);
+        let contrib_flags = gw[13] & 0x0FFF_FFFF;
+        let (host_va, copy_off, new_missed) = if gblas == 0 {
+            (0u64, NONE, 0u8)
+        } else if same_gen_and_mode && was_active && gblas == self.meta[i].guest_blas_va {
+            (self.meta[i].host_blas_va, self.meta[i].copy_offset, old_missed)
+        } else if gblas == *last_gblas {
+            *last_resolved
+        } else {
+            let resolved = match blas.lookup(gblas) {
+                Some((hva, coff)) => (hva, if write_array { coff } else { NONE }, 0u8),
+                None => (0u64, NONE, 1u8),
+            };
+            *last_gblas = gblas;
+            *last_resolved = resolved;
+            resolved
+        };
+        let final_id_mask = if is_finite && new_missed == 0 {
+            raw_id_mask
+        } else {
+            raw_id_mask & RM_ID_MASK
+        };
+        let mut packed_w = *gw;
+        packed_w[12] = final_id_mask;
+        packed_w[13] = contrib_flags;
+        packed_w[14] = host_va as u32;
+        packed_w[15] = (host_va >> 32) as u32;
+        let packed = AlignedDesc(packed_w);
+
+        self.meta[i] = SlotMeta {
+            guest_blas_va: gblas,
+            host_blas_va: host_va,
+            copy_offset: copy_off,
+            flags: SlotMeta::pack_flags(is_finite, new_missed != 0),
+            _pad: [0u8; 11],
+        };
+        self.copy_offset[i] = copy_off;
+        self.raw_guest[i] = *g;
+        self.packed_desc[i] = packed;
+        #[cfg(test)]
+        {
+            self.transform_3x4[i] = unpack_transform_3x4(gw);
+            self.id_mask[i] = final_id_mask;
+            self.contrib_flags[i] = contrib_flags;
             self.guest_src_hash[i] = ghash;
             self.last_seen_frame[i] = frame;
         }
 
-        self.retained.upsert(
-            RetainedMeta {
-                hash: ghash,
-                guest_blas_va: gblas,
-                host_blas_va: host_va,
-                blas_gen: blas.live_gen,
-                last_seen_frame: frame,
+        let entry = RetainedMeta {
+            hash: ghash,
+            guest_blas_va: gblas,
+            host_blas_va: host_va,
+            copy_offset: copy_off,
+            instance_id_flags: RetainedMeta::pack_id_flags(
                 instance_id_24,
-                copy_offset: copy_off,
-                finite: u8::from(is_finite),
-                missed: new_missed,
-                has_copy: u8::from(write_array),
-                _pad: [0u8; 13],
-            },
-            g,
-            &packed,
-            use_avx2,
-        );
+                is_finite,
+                new_missed != 0,
+                write_array,
+            ),
+        };
+        match probe {
+            RetainedProbe::Empty(idx) => {
+                self.retained.insert_at(idx, true, frame_u32, entry, g, &packed);
+            }
+            RetainedProbe::ReplaceHome(home) | RetainedProbe::Hit(home) => {
+                self.retained.insert_at(home, false, frame_u32, entry, g, &packed);
+            }
+            RetainedProbe::Skip => {}
+        }
 
         *misses = misses
             .wrapping_sub(u32::from(old_missed))
@@ -1516,6 +1813,8 @@ impl TlasGraph {
         let same_live_gen = self.last_live_gen == blas.live_gen && blas.live_gen != 0;
         let copy_mode_ready = write_array == self.last_write_array;
         let use_avx2 = has_avx2();
+        let retained_frame = self.retained_frame.wrapping_add(1).max(1);
+        self.retained_frame = retained_frame;
 
         let mut stats = SyncStats {
             total: count,
@@ -1541,7 +1840,47 @@ impl TlasGraph {
 
         // Delta / structural update path.
         self.ensure_soa_len(count);
-        self.retained.ensure_capacity(count, frame);
+
+        // Decide whether `RetainedPool` can buy full cross-slot hits on this build:
+        // - Whenever `live_gen` or `write_array` changed from a prior build (every frame
+        //   in Vice City), invalidate in O(1) via epoch bump and skip `RetainedPool`
+        //   completely (0 `hash_guest_desc`, 0 probes/upserts, 0 `sweep_stale`).
+        // - When `live_gen` and `write_array` are stable, use `RetainedPool` with an
+        //   adaptive hit-rate cooldown (reset on structural `count != prev_len` shifts)
+        //   so continuous moving-object updates never thrash the pool.
+        let count_probe = same_live_gen && copy_mode_ready;
+        let mut use_retained = if blas.live_gen == 0 {
+            self.retained.clear_for_new_gen(0, write_array, retained_frame);
+            self.pool_probes = 0;
+            self.pool_hits = 0;
+            self.pool_cooldown = 0;
+            false
+        } else if self.last_live_gen == 0 {
+            true
+        } else if count_probe {
+            if count != prev_len {
+                self.pool_cooldown = 0;
+                self.pool_probes = 0;
+                self.pool_hits = 0;
+            }
+            if self.pool_cooldown > 0 {
+                self.pool_cooldown -= 1;
+                false
+            } else {
+                true
+            }
+        } else {
+            self.retained
+                .clear_for_new_gen(blas.live_gen, write_array, retained_frame);
+            self.pool_probes = 0;
+            self.pool_hits = 0;
+            self.pool_cooldown = 0;
+            false
+        };
+        if use_retained {
+            self.retained
+                .ensure_capacity(count, blas.live_gen, write_array, retained_frame);
+        }
 
         let mut misses = self.last_misses;
         if count < prev_len {
@@ -1550,17 +1889,19 @@ impl TlasGraph {
             }
         }
         let mut any_output_changed = count != prev_len || (write_array != self.last_write_array);
+        let mut last_gblas = 0u64;
+        let mut last_resolved = (0u64, NONE, 0u8);
 
-        if same_live_gen && copy_mode_ready {
+        if count_probe {
             // Specialized loop 1: BLAS gen and copy mode unchanged -> branchless `same_raw`
             // hit skips validation, BLAS probes, and ALL writes (no `last_seen_frame` dirtying).
             for i in start_idx..count {
-                if i + 4 < count {
-                    // SAFETY: `i + 4 < count == guest.len()` and `raw_guest.len() >= count`.
+                if i + 8 < count {
+                    // SAFETY: `i + 8 < count == guest.len()` and `raw_guest.len() >= count`.
                     unsafe {
-                        prefetch_ro(guest.as_ptr().add(i + 4));
-                        if i + 4 < prev_len {
-                            prefetch_ro(self.raw_guest.as_ptr().add(i + 4));
+                        prefetch_ro(guest.as_ptr().add(i + 8));
+                        if i + 8 < prev_len {
+                            prefetch_ro(self.raw_guest.as_ptr().add(i + 8));
                         }
                     }
                 }
@@ -1575,67 +1916,116 @@ impl TlasGraph {
                 } else {
                     0
                 };
-                self.update_changed_slot(
-                    i,
-                    g,
-                    old_missed,
-                    blas,
-                    write_array,
-                    frame,
-                    use_avx2,
-                    &mut misses,
-                    &mut stats,
-                );
+                if use_retained {
+                    self.update_changed_slot_retained(
+                        i,
+                        g,
+                        was_active,
+                        old_missed,
+                        true,
+                        true,
+                        blas,
+                        write_array,
+                        retained_frame,
+                        #[cfg(test)]
+                        frame,
+                        &mut last_gblas,
+                        &mut last_resolved,
+                        use_avx2,
+                        &mut misses,
+                        &mut stats,
+                    );
+                    if self.pool_probes >= 64
+                        && self.pool_hits.saturating_mul(8) < self.pool_probes
+                    {
+                        self.pool_cooldown = 64;
+                        self.pool_probes = 0;
+                        self.pool_hits = 0;
+                        self.retained
+                            .clear_for_new_gen(blas.live_gen, write_array, retained_frame);
+                        use_retained = false;
+                    }
+                } else {
+                    self.update_changed_slot_direct(
+                        i,
+                        g,
+                        was_active,
+                        old_missed,
+                        true,
+                        blas,
+                        write_array,
+                        &mut last_gblas,
+                        &mut last_resolved,
+                        #[cfg(test)]
+                        frame,
+                        use_avx2,
+                        &mut misses,
+                        &mut stats,
+                    );
+                }
                 any_output_changed = true;
             }
         } else {
-            // Specialized loop 2: BLAS gen or `write_array` changed -> unchanged raw slots
-            // skip NaN/Inf validation and re-verify BLAS lookup only (no `last_seen_frame` write).
+            // Specialized loop 2: BLAS gen or `write_array` changed -> 2-stage prefetch
+            // pipeline (sequential `guest`/`raw_guest`/`meta` at `i + 8`, random `BlasIndex`
+            // bucket prefetch at `i + 4`), 1-entry `last_gblas` register cache, and zero
+            // `RetainedPool` overhead during `live_gen` churn.
             for i in start_idx..count {
-                if i + 4 < count {
-                    // SAFETY: `i + 4 < count == guest.len()` and `raw_guest.len() >= count`.
+                if i + 8 < count {
+                    // SAFETY: `i + 8 < count == guest.len()` and SoA vecs have len `>= count`.
                     unsafe {
-                        prefetch_ro(guest.as_ptr().add(i + 4));
-                        if i + 4 < prev_len {
-                            prefetch_ro(self.raw_guest.as_ptr().add(i + 4));
+                        prefetch_ro(guest.as_ptr().add(i + 8));
+                        if i + 8 < prev_len {
+                            prefetch_ro(self.raw_guest.as_ptr().add(i + 8));
+                            prefetch_ro(self.meta.as_ptr().add(i + 8));
                         }
                     }
                 }
+                if i + 4 < count {
+                    let next_g = &guest[i + 4].0;
+                    blas.prefetch(u64_from_pair(next_g[14], next_g[15]));
+                }
                 let g = &guest[i];
                 let was_active = i < prev_len;
-                let old_missed = if was_active {
-                    u8::from(self.meta[i].is_missed())
-                } else {
-                    0
-                };
                 if was_active && desc_eq_aligned_fast(&self.raw_guest[i], g, use_avx2) {
-                    let gblas = self.meta[i].guest_blas_va;
+                    let gblas = u64_from_pair(g.0[14], g.0[15]);
                     if gblas == 0 {
                         stats.blas_unchanged_hits += 1;
                         continue;
                     }
-                    let (new_host_va, new_copy_off, new_missed) = match blas.lookup(gblas) {
-                        Some((hva, coff)) => (hva, if write_array { coff } else { NONE }, 0u8),
-                        None => (0u64, NONE, 1u8),
+                    let (new_host_va, new_copy_off, new_missed) = if gblas == last_gblas {
+                        last_resolved
+                    } else {
+                        let resolved = match blas.lookup(gblas) {
+                            Some((hva, coff)) => (hva, if write_array { coff } else { NONE }, 0u8),
+                            None => (0u64, NONE, 1u8),
+                        };
+                        last_gblas = gblas;
+                        last_resolved = resolved;
+                        resolved
                     };
-                    if new_host_va == self.meta[i].host_blas_va
-                        && new_copy_off == self.meta[i].copy_offset
+                    let sm = self.meta[i];
+                    let old_missed = u8::from(sm.is_missed());
+                    if new_host_va == sm.host_blas_va
+                        && new_copy_off == sm.copy_offset
                         && new_missed == old_missed
                     {
                         stats.blas_unchanged_hits += 1;
                         continue;
                     }
-                    let is_finite = self.meta[i].is_finite();
+                    let is_finite = sm.is_finite();
                     let raw_id_mask = g.0[12];
                     let new_id_mask = if is_finite && new_missed == 0 {
                         raw_id_mask
                     } else {
-                        raw_id_mask & 0x00FF_FFFF
+                        raw_id_mask & RM_ID_MASK
                     };
                     self.meta[i].host_blas_va = new_host_va;
                     self.meta[i].copy_offset = new_copy_off;
                     self.meta[i].flags = SlotMeta::pack_flags(is_finite, new_missed != 0);
-                    self.copy_offset[i] = new_copy_off;
+                    if new_copy_off != sm.copy_offset {
+                        self.copy_offset[i] = new_copy_off;
+                    }
                     self.packed_desc[i].0[12] = new_id_mask;
                     self.packed_desc[i].0[14] = new_host_va as u32;
                     self.packed_desc[i].0[15] = (new_host_va >> 32) as u32;
@@ -1650,19 +2040,60 @@ impl TlasGraph {
                     stats.full_updates += 1;
                     continue;
                 }
-                self.update_changed_slot(
-                    i,
-                    g,
-                    old_missed,
-                    blas,
-                    write_array,
-                    frame,
-                    use_avx2,
-                    &mut misses,
-                    &mut stats,
-                );
+                let old_missed = if was_active {
+                    u8::from(self.meta[i].is_missed())
+                } else {
+                    0
+                };
+                if use_retained {
+                    self.update_changed_slot_retained(
+                        i,
+                        g,
+                        was_active,
+                        old_missed,
+                        false,
+                        false,
+                        blas,
+                        write_array,
+                        retained_frame,
+                        #[cfg(test)]
+                        frame,
+                        &mut last_gblas,
+                        &mut last_resolved,
+                        use_avx2,
+                        &mut misses,
+                        &mut stats,
+                    );
+                } else {
+                    self.update_changed_slot_direct(
+                        i,
+                        g,
+                        was_active,
+                        old_missed,
+                        false,
+                        blas,
+                        write_array,
+                        &mut last_gblas,
+                        &mut last_resolved,
+                        #[cfg(test)]
+                        frame,
+                        use_avx2,
+                        &mut misses,
+                        &mut stats,
+                    );
+                }
                 any_output_changed = true;
             }
+        }
+
+        if count_probe && self.pool_probes >= 64 {
+            if self.pool_hits.saturating_mul(8) < self.pool_probes {
+                self.pool_cooldown = 64;
+                self.retained
+                    .clear_for_new_gen(blas.live_gen, write_array, retained_frame);
+            }
+            self.pool_probes = 0;
+            self.pool_hits = 0;
         }
 
         self.len = count;
@@ -1675,8 +2106,13 @@ impl TlasGraph {
             self.last_copied_array_at = None;
             self.last_copied_len = 0;
         }
-        if frame.saturating_sub(self.retained.last_sweep_frame) >= ENTITY_SWEEP_INTERVAL {
-            self.retained.sweep_stale(frame, ENTITY_EVICT_FRAMES);
+        if use_retained
+            && self.retained.count != 0
+            && retained_frame.wrapping_sub(self.retained.last_sweep_frame)
+                >= ENTITY_SWEEP_INTERVAL as u32
+        {
+            self.retained
+                .sweep_stale(retained_frame, ENTITY_EVICT_FRAMES as u32);
         }
         self.maybe_shrink_slack(count);
 
@@ -1824,18 +2260,12 @@ pub(super) fn emit_tlas_instances(
         let copy_offsets_id = if write_array { alloc_copy_offsets_id() } else { 0 };
 
         // SAFETY: `[slice_at .. slice_at + total)` is exclusively carved inside `slab.data`,
-        // 64-byte aligned, and remains immutable for the lifetime of `Arc<InstanceSlab>`.
+        // 64-byte aligned, write-only from the CPU, and remains immutable for the lifetime
+        // of `Arc<InstanceSlab>`. Non-temporal streaming stores share one `_mm_sfence()`.
         unsafe {
             let dst = slab.data.add(slice_at as usize);
-            copy_aligned_descs(dst, tlas.packed_descs());
-            if let Some(coff_at) = copy_slice_off {
-                let cdst = slab.data.add(coff_at as usize);
-                std::ptr::copy_nonoverlapping(
-                    tlas.copy_offsets().as_ptr().cast::<u8>(),
-                    cdst,
-                    count * 4,
-                );
-            }
+            let coff_dst = copy_slice_off.map(|coff_at| slab.data.add(coff_at as usize));
+            copy_descs_and_offsets_wc(dst, tlas.packed_descs(), coff_dst, tlas.copy_offsets());
         }
 
         let desc_gpu_va = slab.gpu + slice_at;
@@ -2350,10 +2780,14 @@ mod tests {
 
         // Generation-tagged BlasIndex: skip unchanged sync, bump gen on rebuild, clear stale keys.
         let mut idx = BlasIndex::default();
+        idx.prefetch(0x1000);
+        idx.prefetch(0);
         assert_eq!(idx.lookup(0x1000), None);
         let t1 = [0x1000u64, 0xAAA0, 0x2000, 0xBBB0];
         let o1 = [16u32, 32];
         idx.sync(1, &t1, &o1);
+        idx.prefetch(0x1000);
+        idx.prefetch(0);
         let epoch1 = idx.epoch;
         assert_eq!(idx.lookup(0x1000), Some((0xAAA0, 16)));
         assert_eq!(idx.lookup(0x2000), Some((0xBBB0, 32)));
@@ -2375,5 +2809,112 @@ mod tests {
         // Non-empty rebuild restores lookup cleanly.
         idx.sync(4, &t1, &o1);
         assert_eq!(idx.lookup(0x1000), Some((0xAAA0, 16)));
+    }
+
+    #[test]
+    fn wc_streaming_copy_and_adaptive_retained_bypass_are_bit_exact() {
+        // Exercise aligned & unaligned streaming descriptor + copy_offset writes across
+        // 4x-unrolled AVX2 blocks, 32B chunks, and scalar tails.
+        #[repr(C, align(64))]
+        struct DescBuf([u8; 9 * 64 + 16]);
+        #[repr(C, align(64))]
+        struct OffBuf([u8; 67 * 4 + 16]);
+        let descs: Vec<AlignedDesc> = (0..9usize)
+            .map(|i| {
+                AlignedDesc(make_instance(
+                    identity_3x4(i as f32, -(i as f32) * 0.5, 2.0),
+                    i as u32 + 1,
+                    0xFE,
+                    i as u32 * 3,
+                    0x05,
+                    0x1000 + (i as u64) * 0x40,
+                ))
+            })
+            .collect();
+        for &len in &[0usize, 1, 7, 8, 9, 31, 32, 33, 64, 67] {
+            let offs: Vec<u32> = (0..len).map(|k| 0x1000_0000u32.wrapping_add(k as u32 * 13)).collect();
+            let mut dbuf = DescBuf([0x5Au8; 9 * 64 + 16]);
+            let mut obuf = OffBuf([0xA5u8; 67 * 4 + 16]);
+            // Aligned destination.
+            unsafe {
+                copy_descs_and_offsets_wc(
+                    dbuf.0.as_mut_ptr(),
+                    &descs,
+                    Some(obuf.0.as_mut_ptr()),
+                    &offs,
+                );
+            }
+            for (i, d) in descs.iter().enumerate() {
+                let got: [u32; 16] =
+                    unsafe { dbuf.0.as_ptr().add(i * 64).cast::<[u32; 16]>().read_unaligned() };
+                assert_eq!(got, d.0);
+            }
+            for (k, &exp) in offs.iter().enumerate() {
+                let got: u32 =
+                    unsafe { obuf.0.as_ptr().add(k * 4).cast::<u32>().read_unaligned() };
+                assert_eq!(got, exp, "aligned offset mismatch len={len} idx={k}");
+            }
+            assert_eq!(obuf.0[len * 4], 0xA5, "must not write past exact offset byte length");
+
+            // Unaligned destination (+8 bytes).
+            dbuf.0.fill(0x5A);
+            obuf.0.fill(0xA5);
+            unsafe {
+                copy_descs_and_offsets_wc(
+                    dbuf.0.as_mut_ptr().add(8),
+                    &descs,
+                    Some(obuf.0.as_mut_ptr().add(8)),
+                    &offs,
+                );
+            }
+            for (i, d) in descs.iter().enumerate() {
+                let got: [u32; 16] =
+                    unsafe { dbuf.0.as_ptr().add(8 + i * 64).cast::<[u32; 16]>().read_unaligned() };
+                assert_eq!(got, d.0);
+            }
+            for (k, &exp) in offs.iter().enumerate() {
+                let got: u32 =
+                    unsafe { obuf.0.as_ptr().add(8 + k * 4).cast::<u32>().read_unaligned() };
+                assert_eq!(got, exp, "unaligned offset mismatch len={len} idx={k}");
+            }
+        }
+
+        // Verify adaptive RetainedPool cooldown triggers on 80 continuously moving cars
+        // under stable live_gen, and remains 100% bit-exact through cooldown and live_gen churn.
+        let mut sg = SceneGraph::default();
+        let table = [0x1000u64, 0xAAAA_1000, 0x2000, 0xBBBB_2000];
+        let offsets = [32u32, 64u32];
+        let mut cars: Vec<[u32; 16]> = (0..80u32)
+            .map(|i| {
+                let b = if (i & 1) == 0 { 0x1000 } else { 0x2000 };
+                make_instance(identity_3x4(i as f32, 0.0, 0.0), i + 1, 0xFF, 1, 0x01, b)
+            })
+            .collect();
+        // Frame 1: cold populate.
+        assert_bit_exact(&mut sg, 0xD000, &cars, 5, &table, &offsets, true);
+        // Frame 2: all 80 cars move -> 80 misses -> adaptive cooldown activates!
+        for (i, c) in cars.iter_mut().enumerate() {
+            c[3] = (i as f32 + 10.0).to_bits();
+        }
+        assert_bit_exact(&mut sg, 0xD000, &cars, 5, &table, &offsets, true);
+        let tlas = &sg.tlases[0].1;
+        assert!(tlas.pool_cooldown > 0, "continuous moving-slot misses must engage cooldown");
+        assert_eq!(tlas.retained_len(), 0, "cooldown clears stale pool in O(1)");
+        // Frame 3: moves during cooldown remain bit-exact via direct path + in-place BLAS reuse.
+        for (i, c) in cars.iter_mut().enumerate() {
+            c[3] = (i as f32 + 20.0).to_bits();
+        }
+        assert_bit_exact(&mut sg, 0xD000, &cars, 5, &table, &offsets, true);
+        // Frame 4: live_gen churn invalidates pool cleanly and updates relocated BLAS.
+        let table_v2 = [0x1000u64, 0xCCCC_1000, 0x2000, 0xDDDD_2000];
+        let offsets_v2 = [128u32, 256u32];
+        assert_bit_exact(&mut sg, 0xD000, &cars, 6, &table_v2, &offsets_v2, true);
+        assert_eq!(sg.tlases[0].1.retained_len(), 0);
+        // Frame 5: returning to stable live_gen keeps bit-exactness and unchanged fast-path.
+        let s5 = assert_bit_exact(&mut sg, 0xD000, &cars, 6, &table_v2, &offsets_v2, true);
+        assert!(s5.unchanged_frame);
+        // Structural spawn resets cooldown and still matches reference oracle.
+        cars.insert(0, make_instance(identity_3x4(-1.0, 0.0, 0.0), 999, 0xFF, 0, 0, 0x1000));
+        assert_bit_exact(&mut sg, 0xD000, &cars, 6, &table_v2, &offsets_v2, true);
     }
 }
