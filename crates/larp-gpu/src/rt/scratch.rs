@@ -26,7 +26,8 @@ pub(super) fn on() -> bool {
     })
 }
 
-pub(super) type Table = (usize, ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);
+/// `(job_index, instance_descs_gpu_va, holds, ranges)`.
+pub(super) type Table = (usize, u64, Arc<Holds>, Arc<Vec<Arc<Range>>>);
 /// `(desc, job_index, Option<(post_buf_index, slot)>)`.
 pub(super) type Desc = (D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<(u32, u32)>);
 pub(super) type BuildMem = (Result<u64, u64>, u64, u64);
