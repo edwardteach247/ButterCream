@@ -1572,6 +1572,33 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             }
         }
     }
+    // W11A++-12 (`63-sixseven 5d44cdb`, VODKA #443): isolate shoreline
+    // `R32G32B32A32_FLOAT` <-> `R11G11B10_FLOAT` pairs whose physical page
+    // backing is not byte-for-byte identical, even under tight VRAM (8 GB)
+    // where `limit_overlap` and `packed_apart` are skipped.
+    let mut isolated_shoreline = 0usize;
+    for (i, a) in ones.iter().enumerate() {
+        if a.desc.Format != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_FLOAT {
+            continue;
+        }
+        let a_end = a.address.saturating_add(a.bytes as usize);
+        for (j, b) in ones.iter().enumerate() {
+            if shares[i][j]
+                && is_shoreline_float_pair(&a.desc, &b.desc)
+                && !same_backing(&pages, (a.address, a_end), (b.address, b.address.saturating_add(b.bytes as usize)))
+            {
+                shares[i][j] = false;
+                shares[j][i] = false;
+                isolated_shoreline += 1;
+            }
+        }
+    }
+    if isolated_shoreline != 0 {
+        tracing::info!(
+            isolated = isolated_shoreline,
+            "alias pool: separated partially overlapping shoreline float texture pairs"
+        );
+    }
     let limit_overlap = alias_overlap_limit();
     let keep_packed_apart = packed_apart_on();
     let heaps_n = if one_heap { 1 } else { 3 };
@@ -2790,6 +2817,28 @@ fn is_shoreline_float_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> 
         && target.Flags == (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
 }
 
+/// Native layouts of `R32G32B32A32_FLOAT` and `R11G11B10_FLOAT` can clobber
+/// retained pixels if the guest only aliases part of their storage (`63-sixseven 5d44cdb`).
+/// Requires identical physical-page backing at every byte offset, including
+/// partial first and last pages.
+fn same_backing(pages: &[(usize, [usize; 2])], a: (usize, usize), b: (usize, usize)) -> bool {
+    let offset = a.0 % PAGE;
+    if offset != b.0 % PAGE || a.1 <= a.0 || b.1 <= b.0 || a.1 - a.0 != b.1 - b.0 {
+        return false;
+    }
+    let first = a.0 - offset;
+    let other = b.0 - offset;
+    let count = (a.1 - first).div_ceil(PAGE);
+    let left = pages.partition_point(|p| p.0 < first);
+    let right = pages.partition_point(|p| p.0 < other);
+    (0..count).all(|n| {
+        matches!(
+            (pages.get(left + n), pages.get(right + n)),
+            (Some((x, p)), Some((y, q))) if *x == first + n * PAGE && *y == other + n * PAGE && p == q
+        )
+    })
+}
+
 fn incompatible_float_alias(
     (a, bytes_a): (&D3D12_RESOURCE_DESC, u64),
     (b, bytes_b): (&D3D12_RESOURCE_DESC, u64),
@@ -2836,6 +2885,20 @@ mod tests {
         assert!(!incompatible_float_alias((&storage, full), (&target, full), full));
         let other = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8_UNORM, ..target };
         assert!(!incompatible_float_alias((&storage, full), (&other, part), part));
+    }
+
+    #[test]
+    fn float_alias_requires_full_backing_even_for_unaligned_views() {
+        let pages = [(0, [1, 0]), (PAGE, [2, 0]), (3 * PAGE, [1, 0]), (4 * PAGE, [2, 0])];
+        let a = (4, PAGE + 8);
+        let b = (3 * PAGE + 4, 4 * PAGE + 8);
+        assert!(super::same_backing(&pages, a, b));
+        assert!(!super::same_backing(&pages[..3], a, b));
+        assert!(!super::same_backing(&pages, a, (b.0, b.1 - 1)));
+        assert!(!super::same_backing(&pages, a, (b.0 + 1, b.1 + 1)));
+        let mut different = pages;
+        different[3].1 = [2, 1];
+        assert!(!super::same_backing(&different, a, b));
     }
 
     #[test]
