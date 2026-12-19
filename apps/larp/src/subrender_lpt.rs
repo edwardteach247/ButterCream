@@ -166,7 +166,11 @@ const LIGHT_BIT_PAST_46: u64 = 1 << 0;
 const LIGHT_BIT_PAST_47: u64 = 1 << 1;
 const LIGHT_BIT_PART_A: u64 = 1 << 2;
 const LIGHT_BIT_PART_B: u64 = 1 << 3;
-const LIGHT_BITS_ALL: u64 = LIGHT_BIT_PAST_46 | LIGHT_BIT_PAST_47 | LIGHT_BIT_PART_A | LIGHT_BIT_PART_B;
+/// Part A1 reached `0x015B_5120` right after its final `UnlockRT` (`0x015B_5117`),
+/// releasing Part A2 when `LARP_LIGHTING_A1_SYNC` is active (`W12A-22a`, `54-opex 56fe0a7`).
+const LIGHT_BIT_A1_READY: u64 = 1 << 4;
+const LIGHT_BITS_ALL: u64 =
+    LIGHT_BIT_PAST_46 | LIGHT_BIT_PAST_47 | LIGHT_BIT_PART_A | LIGHT_BIT_PART_B | LIGHT_BIT_A1_READY;
 
 impl LightSync {
     const fn new_ready() -> Self {
@@ -177,10 +181,11 @@ impl LightSync {
     }
 
     #[inline]
-    fn reset(&self) -> u64 {
+    fn reset(&self, wait_for_a1: bool) -> u64 {
         let cur = self.state.load(Ordering::Relaxed);
         let next_epoch = (cur >> 8).wrapping_add(1);
-        self.state.store(next_epoch << 8, Ordering::Release);
+        let initial_bits = if wait_for_a1 { 0 } else { LIGHT_BIT_A1_READY };
+        self.state.store((next_epoch << 8) | initial_bits, Ordering::Release);
         next_epoch
     }
 
@@ -552,6 +557,13 @@ fn lighting_split_4way_enabled() -> bool {
     *ON.get_or_init(|| lighting_split_3way_enabled() && env_default_on("LARP_LIGHTING_SPLIT_4WAY"))
 }
 
+/// Orders 4-way Lighting Part A1's final `UnlockRT` (`0x015B_5117`) strictly
+/// before Part A2 binds G-buffers (`54-opex 56fe0a7` `#3666`, default ON; `0` disables).
+fn lighting_a1_sync_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_default_on("LARP_LIGHTING_A1_SYNC"))
+}
+
 fn rt_phase_boost_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -790,9 +802,13 @@ unsafe fn lpt_eval_phase(phase: usize, base: usize) -> (bool, u32) {
         if !ready {
             return (false, 0);
         }
-        if (phase == (&raw const PART_B_PHASE) as usize
-            && SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire)
-            && !LIGHT_SYNC.has_bits(LIGHT_BIT_PAST_46))
+        if (phase == (&raw const PART_A2_PHASE) as usize
+            && SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire)
+            && lighting_a1_sync_enabled()
+            && !LIGHT_SYNC.has_bits(LIGHT_BIT_A1_READY))
+            || (phase == (&raw const PART_B_PHASE) as usize
+                && SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire)
+                && !LIGHT_SYNC.has_bits(LIGHT_BIT_PAST_46))
             || (phase == (&raw const PART_C_PHASE) as usize
                 && SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire)
                 && {
@@ -898,9 +914,13 @@ pub(crate) unsafe fn is_task_ready(task: u64) -> bool {
         if dep_sem != 0 && (*(dep_sem as *const std::sync::atomic::AtomicI32)).load(Ordering::Acquire) >= 0 {
             return false;
         }
-        if (phase == (&raw const PART_B_PHASE) as usize
-            && SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire)
-            && !LIGHT_SYNC.has_bits(LIGHT_BIT_PAST_46))
+        if (phase == (&raw const PART_A2_PHASE) as usize
+            && SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire)
+            && lighting_a1_sync_enabled()
+            && !LIGHT_SYNC.has_bits(LIGHT_BIT_A1_READY))
+            || (phase == (&raw const PART_B_PHASE) as usize
+                && SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire)
+                && !LIGHT_SYNC.has_bits(LIGHT_BIT_PAST_46))
             || (phase == (&raw const PART_C_PHASE) as usize
                 && SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire)
                 && {
@@ -980,8 +1000,20 @@ pub(crate) fn on_row_begin() {
     ACTIVE_DYN_HOISTED.store(0, Ordering::Release);
 }
 
-fn light_sync_reset() -> u64 {
-    LIGHT_SYNC.reset()
+fn light_sync_reset(wait_for_a1: bool) -> u64 {
+    LIGHT_SYNC.reset(wait_for_a1)
+}
+
+fn light_signal_a1() {
+    LIGHT_SYNC.signal(LIGHT_BIT_A1_READY);
+}
+
+fn light_wait_a1() {
+    if LIGHT_SYNC.has_bits(LIGHT_BIT_A1_READY) {
+        return;
+    }
+    let my_epoch = TLS_LIGHT_EPOCH.with(|c| c.get());
+    LIGHT_SYNC.wait(my_epoch, LIGHT_BIT_A1_READY);
 }
 
 fn light_signal_past_46() {
@@ -1583,7 +1615,7 @@ fn inject_lighting_split(list: usize, base: usize) -> (bool, bool, bool) {
         }
         write_ptr.write(((write_idx + add_n) % 128) as u32);
         count_ptr.write((count + add_n) as u32);
-        light_sync_reset();
+        light_sync_reset(want_4way && lighting_a1_sync_enabled());
         (true, want_3way, want_4way)
     }
 }
@@ -2030,9 +2062,15 @@ struct ByteCheck {
     expected: &'static [u8],
 }
 
-/// Retail `1.0.2.1` (`0x15b4dd8..0x15b4e09`) Part A2 `dil` predicate load and
-/// all three `test dil, dil` uses replicated in `on_light_at_3f` (`01-vodka 6fe66ca`).
-const LIGHT_4WAY_TARGET_CHECKS: [ByteCheck; 5] = [
+/// Retail `1.0.2.1` (`0x15b5117` final `UnlockRT` before `0x15b5120`, plus
+/// `0x15b4dd8..0x15b4e09` Part A2 `dil` predicate load and all three `test dil, dil`
+/// uses replicated in `on_light_at_3f`; `01-vodka 6fe66ca`, `54-opex 56fe0a7` `#3666`).
+const LIGHT_4WAY_TARGET_CHECKS: [ByteCheck; 6] = [
+    ByteCheck {
+        name: "lighting A1 final UnlockRT",
+        rva: 0x015B_5117,
+        expected: &[0x49, 0x8B, 0x4D, 0x00, 0xE8, 0x90, 0x29, 0x9F, 0x03],
+    },
     ByteCheck {
         name: "lighting dil load",
         rva: 0x015B_4DD8,
@@ -2131,6 +2169,9 @@ extern "C" fn on_light_at_3f(this_ptr: usize, out_rdi: *mut usize) -> usize {
     if role != 2 && role != 3 && role != 4 {
         return 0;
     }
+    if role == 4 && lighting_a1_sync_enabled() {
+        light_wait_a1();
+    }
     let base = LPT_BASE.load(Ordering::Relaxed);
     unsafe {
         let tls = read_tls_base();
@@ -2184,6 +2225,7 @@ extern "C" fn on_light_at_5120() -> usize {
         return 0;
     }
     if TLS_LIGHT_ROLE.with(|c| c.get()) == 1 {
+        light_signal_a1();
         return LPT_BASE.load(Ordering::Relaxed) + 0x015B_6D84;
     }
     0
@@ -2891,7 +2933,10 @@ pub(crate) fn on_exec_exit(dt_us: u64) {
 
     let is_lighting = frame.light_kind != 0;
     if is_lighting {
-        if (frame.light_kind == 1 && !frame.is_4way) || frame.light_kind == 5 {
+        if frame.light_kind == 1 && frame.is_4way {
+            // Idempotent backup release in case Part A1 took an early return before `0x015B_5120`.
+            light_signal_a1();
+        } else if (frame.light_kind == 1 && !frame.is_4way) || frame.light_kind == 5 {
             light_signal_part_a_done();
         } else if frame.light_kind == 2 {
             light_signal_part_b_done();
@@ -3251,7 +3296,8 @@ mod tests {
     #[test]
     fn light_sync_lock_free_progressive_flags() {
         let sync = std::sync::Arc::new(LightSync::new_ready());
-        let epoch = sync.reset();
+        let epoch = sync.reset(false);
+        assert!(sync.has_bits(LIGHT_BIT_A1_READY));
         let s1 = sync.clone();
         let s2 = sync.clone();
         let t1 = std::thread::spawn(move || s1.wait(epoch, LIGHT_BIT_PAST_46));
@@ -3262,6 +3308,39 @@ mod tests {
         sync.signal(LIGHT_BIT_PART_A);
         sync.signal(LIGHT_BIT_PART_B);
         t2.join().unwrap();
+    }
+
+    #[test]
+    fn lighting_a1_handoff_checks_final_unlock() {
+        let unlock = &LIGHT_4WAY_TARGET_CHECKS[0];
+        assert_eq!(unlock.rva + unlock.expected.len(), 0x015B_5120);
+        let rel = i32::from_le_bytes(unlock.expected[5..].try_into().unwrap());
+        assert_eq!(0x015B_5120usize.wrapping_add_signed(rel as isize), 0x04FA_7AB0);
+        let mut bytes = unlock.expected.to_vec();
+        bytes[5] ^= 1;
+        let check = ByteCheck { rva: 0, ..*unlock };
+        // SAFETY: `bytes` has the exact checked instruction length.
+        assert!(unsafe { verify_byte_checks(bytes.as_ptr() as usize, &[check]) }.is_err());
+    }
+
+    #[test]
+    fn lighting_a1_handoff_resets_and_does_not_release_past46() {
+        let sync = std::sync::Arc::new(LightSync::new_ready());
+        let _ = sync.reset(false);
+        assert!(sync.has_bits(LIGHT_BIT_A1_READY));
+        let epoch = sync.reset(true);
+        assert!(!sync.has_bits(LIGHT_BIT_A1_READY));
+        let waiter_sync = sync.clone();
+        let waiter = std::thread::spawn(move || {
+            waiter_sync.wait(epoch, LIGHT_BIT_A1_READY);
+            assert!(waiter_sync.has_bits(LIGHT_BIT_A1_READY));
+        });
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        sync.signal(LIGHT_BIT_A1_READY);
+        sync.signal(LIGHT_BIT_A1_READY); // idempotent exit backup
+        waiter.join().unwrap();
+        assert!(!sync.has_bits(LIGHT_BIT_PAST_46));
+        assert!(!sync.has_bits(LIGHT_BIT_PART_A));
     }
 
     #[test]
