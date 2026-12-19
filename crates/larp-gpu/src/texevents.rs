@@ -1669,8 +1669,25 @@ impl Late {
 
     fn begin_read<F: Fn(u64, u64)>(&self, by_drain: bool, wait_if_reading: bool, unreserve: F) -> Option<Reading<'_, F>> {
         let mut state = self.state();
-        while wait_if_reading && matches!(*state, Bytes::Reading) {
-            state = self.settled.wait(state).unwrap_or_else(|e| e.into_inner());
+        if wait_if_reading && matches!(*state, Bytes::Reading) {
+            let _stall = crate::stall::doing(crate::stall::Doing::TextureRead, self.address);
+            let started = std::time::Instant::now();
+            let mut warned = false;
+            while matches!(*state, Bytes::Reading) {
+                let (next, _) = self
+                    .settled
+                    .wait_timeout(state, std::time::Duration::from_secs(1))
+                    .unwrap_or_else(|e| e.into_inner());
+                state = next;
+                if !warned && matches!(*state, Bytes::Reading) && started.elapsed() >= std::time::Duration::from_secs(2) {
+                    warned = true;
+                    tracing::warn!(
+                        address = format_args!("{:#x}", self.address),
+                        waited_ms = started.elapsed().as_millis() as u64,
+                        "texture events: drain waited >2 s for a detile worker (W11A++-9)"
+                    );
+                }
+            }
         }
         if !matches!(*state, Bytes::Waiting) {
             return None;
@@ -1944,7 +1961,31 @@ fn tex_pool() -> Option<&'static (Mutex<TexQueueState>, std::sync::Condvar)> {
                     };
                     match task {
                         TexTask::Detile(late) => {
-                            let _ = read_late(&late, false);
+                            // W11A++-9 (`60-vodka-rdna 5db0808`): isolate worker panics so the
+                            // thread stays alive and draining threads do not retry infinitely.
+                            // `Reading::drop` still runs during unwind to release any reserved
+                            // upload memory cleanly before we mark the entry abandoned.
+                            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let _ = read_late(&late, false);
+                            })) {
+                                let msg = payload
+                                    .downcast_ref::<&str>()
+                                    .copied()
+                                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                                    .unwrap_or("unknown panic");
+                                {
+                                    let mut st = late.state();
+                                    if matches!(*st, Bytes::Waiting | Bytes::Reading) {
+                                        *st = Bytes::Read(None, 0);
+                                    }
+                                }
+                                late.settled.notify_all();
+                                tracing::error!(
+                                    address = format_args!("{:#x}", late.address),
+                                    panic = msg,
+                                    "texture events: detile worker panicked; abandoned copy to unblock drain (W11A++-9)"
+                                );
+                            }
                         }
                         TexTask::Precreate(hosted) => {
                             let prev = PRECREATE_INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
