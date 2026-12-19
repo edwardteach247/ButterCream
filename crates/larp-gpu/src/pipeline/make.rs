@@ -3018,12 +3018,18 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 
 /// Compact 128-bit signature of a pipeline's `(stage, shader_hash)` list so
 /// [`listed`] can promote shader-set siblings in a single catalog pass.
-fn shader_set_sig(shaders: &[(&'static str, String)]) -> [u8; 16] {
+fn shader_set_sig_raw(shaders: &[(&'static str, u64)]) -> [u8; 16] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut h = blake3::Hasher::new();
-    for (stage, hash) in shaders {
+    for &(stage, hash) in shaders {
+        let mut buf = [0u8; 16];
+        for (i, byte) in hash.to_be_bytes().into_iter().enumerate() {
+            buf[i * 2] = HEX[usize::from(byte >> 4)];
+            buf[i * 2 + 1] = HEX[usize::from(byte & 0x0f)];
+        }
         h.update(stage.as_bytes());
         h.update(&[0]);
-        h.update(hash.as_bytes());
+        h.update(&buf);
         h.update(&[0]);
     }
     let mut out = [0u8; 16];
@@ -3352,19 +3358,19 @@ fn listed() {
         let mut kept_resident_total = used_exact.len();
         let mut siblings_promoted = 0usize;
         let [mut total_listed, mut queued, mut variants, mut without_shader] = [0u64; 4];
-        super::created::visit_list(|listed| {
+        super::created::prepare_list(|listed| {
             total_listed += 1;
-            let shaders: Option<Vec<Arc<Shader>>> = listed
-                .shaders
+            let raw_shaders = listed.shaders_slice();
+            let shaders: Option<Vec<Arc<Shader>>> = raw_shaders
                 .iter()
-                .map(|(stage, hash)| stored.resolve(stage, hash))
+                .map(|&(stage, hash)| stored.resolve_hash(stage, hash))
                 .collect();
             let Some(shaders) = shaders else {
                 without_shader += 1;
                 return;
             };
-            let is_graphics = listed.shaders.len() > 1 || listed.shaders.first().is_some_and(|s| s.0 != "compute");
-            let sig = promote_siblings.then(|| shader_set_sig(&listed.shaders));
+            let is_graphics = raw_shaders.len() > 1 || raw_shaders.first().is_some_and(|s| s.0 != "compute");
+            let sig = promote_siblings.then(|| shader_set_sig_raw(raw_shaders));
             let p = shared(Pending::new(shaders, listed.graphics()));
             if let Some(sig) = sig
                 && is_graphics
@@ -3462,11 +3468,11 @@ pub(super) fn precompile(used_only: bool) -> Result<u64, &'static str> {
     let catalog = super::created::container_catalog();
     let mut stored = super::created::ListedShaders::new(catalog.bytes());
     let mut tasks = Vec::new();
-    super::created::visit_list(|record| {
+    super::created::prepare_list(|record| {
         let Some(shaders) = record
-            .shaders
+            .shaders_slice()
             .iter()
-            .map(|(stage, hash)| stored.resolve(stage, hash))
+            .map(|&(stage, hash)| stored.resolve_hash(stage, hash))
             .collect::<Option<Vec<_>>>()
         else {
             return;
