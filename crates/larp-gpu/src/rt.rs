@@ -8182,6 +8182,8 @@ fn prebuild_cache_get(key: &PrebuildCacheKey) -> Option<D3D12_RAYTRACING_ACCELER
     Some(found)
 }
 
+const PREBUILD_CACHE_CAP: usize = 4096;
+
 #[cold]
 #[inline(never)]
 fn prebuild_cache_put(key: PrebuildCacheKey, info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO) {
@@ -8191,7 +8193,7 @@ fn prebuild_cache_put(key: PrebuildCacheKey, info: D3D12_RAYTRACING_ACCELERATION
         unsafe { (&mut *cell.get())[slot] = Some((key, info)) };
     });
     let mut cache = prebuild_cache().write().unwrap_or_else(|e| e.into_inner());
-    if cache.len() >= 8192 {
+    if cache.len() >= PREBUILD_CACHE_CAP {
         cache.clear();
     }
     cache.insert(key, info);
