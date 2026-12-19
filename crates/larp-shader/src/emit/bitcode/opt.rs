@@ -70,6 +70,7 @@ mod revert;
 pub(crate) mod scene;
 mod signs;
 mod trial;
+mod two_wave;
 mod widen;
 
 pub(crate) use widen::widen_32_groups;
@@ -1704,6 +1705,13 @@ impl Module {
         };
         let cfg = self.opt_config_for(passes, profile, ctx, &pressure);
         let mut used_sink_remat = false;
+        if two_wave::exact_two_wave_enabled()
+            && !self.blocks.is_empty()
+            && p.run(self, "exact_two_wave_entry", |m| m.exact_two_wave_entry(ctx))
+            && passes & DEAD != 0
+        {
+            p.run(self, "drop_dead_insts", Self::drop_dead_insts);
+        }
         if passes & RAYQ != 0 {
             p.run(self, "coalesce_ray_queries", Self::coalesce_ray_queries);
         }
