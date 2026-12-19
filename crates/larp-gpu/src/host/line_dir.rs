@@ -1407,7 +1407,7 @@ mod tests {
         let shadow_base = 0x7FF0_0010_0000usize;
         dir.upsert_shadow(100, shadow_base, shadow_base + (3 << PAGE_SHIFT), 0xAAA1);
         // Ephemeral write flight overlapping part of the shadow range.
-        dir.publish_write_flight(200, 5, shadow_base + PAGE_SHIFT, shadow_base + (2 << PAGE_SHIFT), 0xBBB2);
+        dir.publish_write_flight(200, 5, shadow_base + (1 << PAGE_SHIFT), shadow_base + (2 << PAGE_SHIFT), 0xBBB2);
         // Generic radix mapping on a separate page.
         dir.insert_range(202, 0, PageEntryKind::RadixMapping, 0x30_0000, 0x30_1000, 0xDDD4);
         assert_eq!(dir.remove_range_by_id(202, 0x30_0000, 0x30_1000), 1);
@@ -1424,7 +1424,7 @@ mod tests {
         let g2 = dir.pin();
         assert!(dir.may_overlap_pinned(&g1, shadow_base, shadow_base + 16));
         assert_eq!(
-            dir.lookup_at_pinned(&g2, shadow_base + PAGE_SHIFT + 8, |e| e.kind == PageEntryKind::WriteFlight),
+            dir.lookup_at_pinned(&g2, shadow_base + (1 << PAGE_SHIFT) + 8, |e| e.kind == PageEntryKind::WriteFlight),
             Some(0xBBB2)
         );
         assert_eq!(
@@ -1452,11 +1452,11 @@ mod tests {
         dir.mark_landed(5);
         let g3 = dir.pin();
         assert_eq!(
-            dir.lookup_at_pinned(&g3, shadow_base + PAGE_SHIFT + 8, |e| e.kind == PageEntryKind::WriteFlight),
+            dir.lookup_at_pinned(&g3, shadow_base + (1 << PAGE_SHIFT) + 8, |e| e.kind == PageEntryKind::WriteFlight),
             None
         );
         assert_eq!(
-            dir.lookup_at_pinned(&g3, shadow_base + PAGE_SHIFT + 8, |e| e.kind == PageEntryKind::ShadowMapping),
+            dir.lookup_at_pinned(&g3, shadow_base + (1 << PAGE_SHIFT) + 8, |e| e.kind == PageEntryKind::ShadowMapping),
             Some(0xAAA1)
         );
         drop(g3);

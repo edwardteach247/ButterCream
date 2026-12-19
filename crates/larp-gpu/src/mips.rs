@@ -3264,6 +3264,7 @@ fn complete(store: &mut Store, prewarm: &mut Vec<Arc<Hosted>>, handle: u64, r: &
                 let mut lacking = 0;
                 #[cfg(feature = "diagnostics")]
                 let mut bytes = 0u64;
+                let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
                 for &level in &kept {
                     for slice in 0..slices {
                         match (subresource(old_shape, old, level, slice), subresource(&shape, &hosted, level, slice)) {

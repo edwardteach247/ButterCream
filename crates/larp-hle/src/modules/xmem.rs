@@ -984,13 +984,13 @@ fn virtual_alloc_aligned(
             kind |= MEM_WRITE_WATCH;
         }
     }
-    let alloc = |alloc_kind: u32, parameter: &mut MEM_EXTENDED_PARAMETER| unsafe {
+    let alloc = |alloc_kind: u32, alloc_protect: u32, parameter: &mut MEM_EXTENDED_PARAMETER| unsafe {
         let at = VirtualAlloc2(
             GetCurrentProcess(),
             base,
             size,
             alloc_kind,
-            protect,
+            alloc_protect,
             if constrained {
                 parameter
             } else {
@@ -1025,7 +1025,7 @@ fn virtual_alloc_aligned(
         if !low_hit.is_null() {
             Ok(low_hit)
         } else {
-            let first = alloc(kind, &mut parameter);
+            let first = alloc(kind, protect, &mut parameter);
             let first = if let Err(awe_err) = first
                 && used_awe
             {
@@ -1036,7 +1036,7 @@ fn virtual_alloc_aligned(
                 used_awe = false;
                 kind = (kind & !MEM_PHYSICAL) | MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
                 protect = PAGE_NOACCESS;
-                let fallback = alloc(kind, &mut parameter);
+                let fallback = alloc(kind, protect, &mut parameter);
                 tracing::warn!(
                     size_mb = size / MIB,
                     flags = format_args!("{flags:#x}"),
@@ -1055,7 +1055,7 @@ fn virtual_alloc_aligned(
                 // address-range constraint rejecting `MEM_LARGE_PAGES`).
                 kind = (kind & !MEM_LARGE_PAGES) | MEM_WRITE_WATCH;
                 used_large_pages = false;
-                let fallback = alloc(kind, &mut parameter);
+                let fallback = alloc(kind, protect, &mut parameter);
                 static LP_FALLBACK_COUNT: AtomicU64 = AtomicU64::new(0);
                 let n = LP_FALLBACK_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
                 if n <= 8 || n.is_power_of_two() {
@@ -1072,7 +1072,7 @@ fn virtual_alloc_aligned(
                 first
             };
             if first.is_err() && constrained && highest <= LOW_END && low_room::give_up() {
-                let retry = alloc(kind, &mut parameter);
+                let retry = alloc(kind, protect, &mut parameter);
                 low_room::hold();
                 retry
             } else {
