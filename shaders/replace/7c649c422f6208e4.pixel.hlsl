@@ -2,7 +2,7 @@
 // no depth test, no blend, writes SV_Target0).
 //
 // Interface (matches translation 1:1):
-// - b0, space0: UserData (12 dwords): ud[2].x = slot 0 table (A), ud[2].y = slot 1 table (B)
+// - b1, space0: UserData (12 dwords): ud[2].x = slot 0 table (A), ud[2].y = slot 1 table (B)
 // - t252, space1: descriptor table slot lists
 // - t253, space1: per-slot raw buffer view byte shifts
 // - s0, s1, s2, space0: immediate static samplers
@@ -21,7 +21,7 @@
 // - Collapses 160 lines of nested 1D LUT RGB control flow into a clean helper, merges duplicate uniform branches,
 //   and narrows/combines CBV loads (Load2/Load3, single Load4 at cb500+44 for sRGB params).
 
-cbuffer UserData : register(b0, space0)
+cbuffer UserData : register(b1, space0)
 {
     uint4 ud[3];
 };

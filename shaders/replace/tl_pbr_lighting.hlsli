@@ -4,7 +4,7 @@
 // (1cd9bc634417a981, PBR_MATERIAL_STANDARD): tl_pbr_sun.hlsli. The title's program and the translation keep ~40 values live through the
 // light loop; this one is laid out so the loop holds only what it reads.
 //
-// Interface (the translation's): user data b0 space0, 12 dwords (dword 8 table A, dword 9 table B);
+// Interface (the translation's): user data b1 space0, 12 dwords (dword 8 table A, dword 9 table B);
 // t252 (the tables' lists of view slots) and t253 (raw view shifts) space1; immediate samplers s0..s4.
 // In: SV_Position (xy read). Out: SV_Target0 float4, SV_Target1 uint.
 //
@@ -16,7 +16,7 @@
 
 #include "view_heap_layout.hlsli"
 
-cbuffer UserData : register(b0, space0) { uint4 ud[3]; };
+cbuffer UserData : register(b1, space0) { uint4 ud[3]; };
 
 ByteAddressBuffer t_lists  : register(t252, space1);
 ByteAddressBuffer t_shifts : register(t253, space1);
