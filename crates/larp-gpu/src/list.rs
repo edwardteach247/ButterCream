@@ -1348,16 +1348,6 @@ impl Detached {
             }
         }
     }
-
-    #[inline(always)]
-    pub(crate) fn host(&self) -> &crate::host::HostList {
-        match &self.inner {
-            DetachedHost::Ready(h) => h.as_ref(),
-            DetachedHost::Pending(_) | DetachedHost::Barriers(_) | DetachedHost::ResolvedBarriers(_) => {
-                unreachable!("resolve_detached / execute_late must run before reading Detached::host")
-            }
-        }
-    }
 }
 
 /// True iff `next` can safely coalesce into the preceding pending detached chunk
@@ -1543,6 +1533,49 @@ pub(crate) fn resolve_detached(lists: &mut Vec<Detached>, order: &mut Vec<usize>
             order.extend(range.clone());
         }
     }
+}
+
+/// Materializes any `DetachedHost::Barriers` entries referenced by `order`
+/// into closed native `HostList`s (for synchronous `Host::execute` paths when
+/// `execute_late` is not used), preserving exact command order and dropping
+/// only indices that fail to allocate or are already `ResolvedBarriers`.
+pub(crate) fn materialize_barriers_in(lists: &mut [Detached], order: &mut Vec<usize>) {
+    if !order.iter().any(|&i| {
+        lists
+            .get(i)
+            .is_some_and(|d| d.is_barriers() || d.is_resolved_barriers())
+    }) {
+        return;
+    }
+    let mut failed: Vec<usize> = Vec::new();
+    let mut kept: Vec<usize> = Vec::with_capacity(order.len());
+    for &i in order.iter() {
+        let Some(entry) = lists.get_mut(i) else {
+            continue;
+        };
+        if entry.is_barriers() {
+            if failed.contains(&i) {
+                continue;
+            }
+            if entry.materialize_barriers() {
+                kept.push(i);
+            } else {
+                failed.push(i);
+                tracing::warn!(
+                    index = i,
+                    "list: failed to materialize virtual barrier list for synchronous execute; skipping slot"
+                );
+            }
+        } else if entry.is_resolved_barriers() {
+            tracing::warn!(
+                index = i,
+                "list: pre-resolved barrier list cannot be materialized for synchronous execute; skipping slot"
+            );
+        } else {
+            kept.push(i);
+        }
+    }
+    *order = kept;
 }
 
 /// A host list that has run and waits to be used again, and the bytes of
@@ -7677,6 +7710,62 @@ mod spare_state_pool_tests {
             "Detached grew unexpectedly: {} bytes",
             std::mem::size_of::<Detached>()
         );
+    }
+}
+
+#[cfg(test)]
+mod virtual_barrier_tests {
+    use super::{Detached, materialize_barriers_in, resolve_detached};
+    use crate::barriers::PendingBarriers;
+
+    #[test]
+    fn barriers_and_resolved_barriers_never_panic_through_helpers() {
+        let mut lists = vec![
+            Detached::barriers(Box::new(PendingBarriers::default()), Vec::new(), None),
+            Detached::barriers(Box::new(PendingBarriers::default()), Vec::new(), None),
+        ];
+        let mut order = vec![0, 1, 0];
+
+        assert!(lists[0].is_barriers());
+        assert!(!lists[0].is_resolved_barriers());
+        assert!(lists[0].as_host().is_none());
+        assert!(lists[0].as_resolved_barriers().is_none());
+
+        // `resolve_detached` only expands `Pending` chunks and must preserve `Barriers`.
+        resolve_detached(&mut lists, &mut order);
+        assert_eq!(order, vec![0, 1, 0]);
+        assert!(lists[0].is_barriers());
+        assert!(lists[1].is_barriers());
+
+        // Resolve slot 1 into `ResolvedBarriers` (as `execute_late` does).
+        let batches = lists[1]
+            .try_resolve_barriers()
+            .expect("empty PendingBarriers resolves virtually");
+        assert!(batches.is_empty());
+        assert!(!lists[1].is_barriers());
+        assert!(lists[1].is_resolved_barriers());
+        assert!(lists[1].as_host().is_none());
+        assert!(lists[1].as_resolved_barriers().is_some());
+
+        // `resolve_detached` must also preserve `ResolvedBarriers` without panicking.
+        resolve_detached(&mut lists, &mut order);
+        assert_eq!(order, vec![0, 1, 0]);
+        assert!(lists[1].is_resolved_barriers());
+
+        // `materialize_barriers_in` drops pre-resolved `ResolvedBarriers` (slot 1)
+        // without panicking, and either materializes or fails closed consistently
+        // across duplicate references to `Barriers` (slot 0).
+        materialize_barriers_in(&mut lists, &mut order);
+        assert!(!order.contains(&1));
+        assert!(lists[1].is_resolved_barriers());
+        assert!(lists[1].as_host().is_none());
+        if lists[0].is_barriers() {
+            assert!(order.is_empty());
+            assert!(lists[0].as_host().is_none());
+        } else {
+            assert_eq!(order, vec![0, 0]);
+            assert!(lists[0].as_host().is_some());
+        }
     }
 }
 

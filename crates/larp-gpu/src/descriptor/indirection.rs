@@ -98,6 +98,9 @@ pub(crate) struct IndirectionTable {
     /// freelist until `host::last_landed_frame() >= retire_frame`.
     quarantine: Mutex<VecDeque<(u32, u64)>>,
     quarantine_len: AtomicU32,
+    /// `retire_frame` of the front quarantine entry (`u64::MAX` when empty) for
+    /// lock-free skip checks on `drain_quarantine*` and saturation retries.
+    quarantine_front_frame: AtomicU64,
     live_phys: AtomicU32,
     overflows: AtomicU64,
 }
@@ -154,6 +157,7 @@ impl IndirectionTable {
             next_free: (0..phys_cap as usize).map(|_| AtomicU32::new(FREE_EMPTY)).collect(),
             quarantine: Mutex::new(VecDeque::new()),
             quarantine_len: AtomicU32::new(0),
+            quarantine_front_frame: AtomicU64::new(u64::MAX),
             live_phys: AtomicU32::new(0),
             overflows: AtomicU64::new(0),
         })
@@ -178,6 +182,7 @@ impl IndirectionTable {
             next_free: (0..phys_cap as usize).map(|_| AtomicU32::new(FREE_EMPTY)).collect(),
             quarantine: Mutex::new(VecDeque::new()),
             quarantine_len: AtomicU32::new(0),
+            quarantine_front_frame: AtomicU64::new(u64::MAX),
             live_phys: AtomicU32::new(0),
             overflows: AtomicU64::new(0),
         }
@@ -229,12 +234,26 @@ impl IndirectionTable {
         (v != UNMAPPED).then_some(v)
     }
 
+    /// Lock-free check for whether at least one quarantined slot can be reclaimed at `landed_frame`.
+    #[inline(always)]
+    pub(crate) fn has_drainable_quarantine(&self, landed_frame: u64) -> bool {
+        self.quarantine_len.load(Ordering::Acquire) != 0
+            && landed_frame >= self.quarantine_front_frame.load(Ordering::Acquire)
+    }
+
     /// Returns the existing physical slot for `virt` or allocates a fresh one
     /// (cold bump first, then 16-shard ABA-safe lock-free Treiber pop).
     /// Does NOT publish `IndirectionTable[virt]` yet: callers MUST finish
     /// writing the D3D12 descriptor, shift, stride, and `kept` ref first, then
     /// call [`Self::publish`] so GPU waves never see a half-initialized slot!
+    #[cfg(test)]
     pub(crate) fn alloc_phys(&self, virt: u32) -> Option<(u32, bool)> {
+        self.try_alloc_phys(virt, true)
+    }
+
+    /// Same as [`Self::alloc_phys`], letting callers suppress the saturation
+    /// warning before attempting an on-saturation quarantine drain retry.
+    pub(crate) fn try_alloc_phys(&self, virt: u32, warn_on_empty: bool) -> Option<(u32, bool)> {
         if virt >= self.virtual_count {
             return None;
         }
@@ -267,16 +286,18 @@ impl IndirectionTable {
                 return Some((phys, true));
             }
         }
-        let n = self.overflows.fetch_add(1, Ordering::Relaxed) + 1;
-        if n == 1 || n.is_power_of_two() {
-            tracing::warn!(
-                virt,
-                phys_cap = self.phys_cap,
-                live = self.live_phys.load(Ordering::Relaxed),
-                quarantined = self.quarantine_len.load(Ordering::Relaxed),
-                overflows = n,
-                "views: IndirectionTable physical heap saturated; slot left mapped to title_null"
-            );
+        if warn_on_empty {
+            let n = self.overflows.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 1 || n.is_power_of_two() {
+                tracing::warn!(
+                    virt,
+                    phys_cap = self.phys_cap,
+                    live = self.live_phys.load(Ordering::Relaxed),
+                    quarantined = self.quarantine_len.load(Ordering::Relaxed),
+                    overflows = n,
+                    "views: IndirectionTable physical heap saturated; slot left mapped to title_null"
+                );
+            }
         }
         None
     }
@@ -306,21 +327,42 @@ impl IndirectionTable {
         let retire_frame = cur_frame.saturating_add(1);
         let mut q = self.quarantine.lock().unwrap_or_else(|e| e.into_inner());
         q.push_back((phys, retire_frame));
-        self.quarantine_len.fetch_add(1, Ordering::Relaxed);
+        if q.len() == 1 {
+            // Publish front frame BEFORE incrementing `quarantine_len` (Release)
+            // so `has_drainable_quarantine` / `drain_quarantine_capped` never see
+            // `len > 0` with a stale `u64::MAX` front frame.
+            self.quarantine_front_frame.store(retire_frame, Ordering::Release);
+        }
+        self.quarantine_len.fetch_add(1, Ordering::Release);
         Some(phys)
     }
 
     /// Drains all quarantined physical slots whose `retire_frame <= landed_frame`,
     /// invokes `on_reclaim(phys)` to retire COM refs/null descriptors/strides/shifts,
     /// and pushes each reclaimed physical slot onto the 16-shard lock-free freelist.
-    pub(crate) fn drain_quarantine(&self, landed_frame: u64, mut on_reclaim: impl FnMut(u32)) -> u32 {
-        if self.quarantine_len.load(Ordering::Relaxed) == 0 {
+    #[cfg(test)]
+    pub(crate) fn drain_quarantine(&self, landed_frame: u64, on_reclaim: impl FnMut(u32)) -> u32 {
+        self.drain_quarantine_capped(landed_frame, usize::MAX, on_reclaim)
+    }
+
+    /// Bounded variant of [`Self::drain_quarantine`] so on-saturation callers
+    /// (which may hold a `made_locks` stripe) never reclaim a massive post-pause
+    /// backlog in one burst.
+    pub(crate) fn drain_quarantine_capped(
+        &self,
+        landed_frame: u64,
+        max_reclaim: usize,
+        mut on_reclaim: impl FnMut(u32),
+    ) -> u32 {
+        if max_reclaim == 0 || !self.has_drainable_quarantine(landed_frame) {
             return 0;
         }
         let mut ready = Vec::new();
         {
             let mut q = self.quarantine.lock().unwrap_or_else(|e| e.into_inner());
-            while let Some(&(_, retire)) = q.front() {
+            while ready.len() < max_reclaim
+                && let Some(&(_, retire)) = q.front()
+            {
                 if landed_frame < retire {
                     break;
                 }
@@ -328,8 +370,10 @@ impl IndirectionTable {
                     ready.push(phys);
                 }
             }
+            self.quarantine_front_frame
+                .store(q.front().map_or(u64::MAX, |&(_, retire)| retire), Ordering::Release);
             if !ready.is_empty() {
-                self.quarantine_len.fetch_sub(ready.len() as u32, Ordering::Relaxed);
+                self.quarantine_len.fetch_sub(ready.len() as u32, Ordering::Release);
             }
         }
         let count = ready.len() as u32;
@@ -833,6 +877,52 @@ mod tests {
         assert_eq!(reused, p0);
         tbl.publish(201, reused);
         assert_eq!(tbl.read_gpu_entry(201), p0);
+    }
+
+    #[test]
+    fn indirection_quarantine_drains_and_reuses_all_without_saturation() {
+        let tbl = IndirectionTable::new_mock(256, 32, 770_622);
+        // Fill the physical heap completely and retire every slot at frame 10.
+        for v in 0..32u32 {
+            let (phys, fresh) = tbl.alloc_phys(v).unwrap();
+            assert!(fresh);
+            tbl.publish(v, phys);
+        }
+        assert_eq!(tbl.live_phys(), 32);
+        assert_eq!(tbl.try_alloc_phys(100, false), None);
+
+        for v in 0..32u32 {
+            assert!(tbl.retire(v, 10).is_some());
+        }
+        assert!(!tbl.has_drainable_quarantine(10));
+        assert_eq!(tbl.drain_quarantine_capped(10, 8, |_| {}), 0);
+        assert_eq!(tbl.try_alloc_phys(100, false), None);
+
+        // Once landed_frame reaches 11, capped drains reclaim all 32 slots cleanly.
+        assert!(tbl.has_drainable_quarantine(11));
+        let mut reclaimed = HashSet::new();
+        for _ in 0..4 {
+            let n = tbl.drain_quarantine_capped(11, 8, |p| {
+                assert!(reclaimed.insert(p), "double-reclaimed physical slot {p}");
+            });
+            assert_eq!(n, 8);
+        }
+        assert_eq!(reclaimed.len(), 32);
+        assert!(!tbl.has_drainable_quarantine(11));
+        assert_eq!(tbl.quarantine_len.load(Ordering::Acquire), 0);
+        assert_eq!(tbl.quarantine_front_frame.load(Ordering::Acquire), u64::MAX);
+        assert_eq!(tbl.live_phys(), 0);
+
+        // Every quarantined slot is reusable for new virtual slots with zero saturation.
+        let mut reused = HashSet::new();
+        for v in 100..132u32 {
+            let (phys, fresh) = tbl.try_alloc_phys(v, false).expect("no saturation after drain");
+            assert!(fresh);
+            assert!(reused.insert(phys), "duplicate reused physical slot {phys}");
+            tbl.publish(v, phys);
+            assert_eq!(tbl.read_gpu_entry(v), phys);
+        }
+        assert_eq!(reused.len(), 32);
     }
 
     #[test]

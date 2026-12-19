@@ -1467,17 +1467,18 @@ fn drain_held(forcing: DrainForce) {
                             }
                         } else {
                             let _ = after;
-                            crate::list::resolve_detached(&mut lists, &mut order);
-                            let ran = {
-                                let runs: Vec<&crate::host::HostList> =
-                                    order.iter().map(|&i| lists[i].host()).collect();
-                                match crate::host::host() {
-                                    Some(host) => {
+                            let ran = match crate::host::host() {
+                                Some(host) => {
+                                    crate::list::resolve_detached(&mut lists, &mut order);
+                                    crate::list::materialize_barriers_in(&mut lists, &mut order);
+                                    let runs: Vec<&crate::host::HostList> =
+                                        order.iter().filter_map(|&i| lists[i].as_host()).collect();
+                                    if !runs.is_empty() {
                                         host.execute(&runs);
-                                        true
                                     }
-                                    None => false,
+                                    true
                                 }
+                                None => false,
                             };
                             // They have run: their host lists are used again.
                             if ran {

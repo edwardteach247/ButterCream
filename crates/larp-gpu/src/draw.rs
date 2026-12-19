@@ -23967,6 +23967,8 @@ impl State {
                         ID3D12CommandSignature::from_raw_borrowed(&plain_sig_raw),
                         ID3D12Resource::from_raw_borrowed(&src_raw),
                     ) {
+                        #[cfg(not(feature = "diagnostics"))]
+                        list.note_program(|| format!("{} kind={kind} n=1", self.program_text("mdei_solo")));
                         list.list.ExecuteIndirect(sig, 1, src_buf, d0.src_at, None, 0);
                     }
                 }
@@ -24095,6 +24097,10 @@ impl State {
                 } else {
                     let src_raw = self.mdei_run.buf_raws[usize::from(d0.src_buf_idx)] as *mut std::ffi::c_void;
                     if let Some(src_buf) = ID3D12Resource::from_raw_borrowed(&src_raw) {
+                        #[cfg(not(feature = "diagnostics"))]
+                        list.note_program(|| {
+                            format!("{} kind={kind} idx=0/{n}", self.program_text("mdei_solo"))
+                        });
                         list.list.ExecuteIndirect(sig, 1, src_buf, d0.src_at, None, 0);
                     }
                 }
@@ -24140,6 +24146,10 @@ impl State {
                     } else {
                         let src_raw = self.mdei_run.buf_raws[usize::from(d.src_buf_idx)] as *mut std::ffi::c_void;
                         if let Some(src_buf) = ID3D12Resource::from_raw_borrowed(&src_raw) {
+                            #[cfg(not(feature = "diagnostics"))]
+                            list.note_program(|| {
+                                format!("{} kind={kind} idx={idx}/{n}", self.program_text("mdei_solo"))
+                            });
                             list.list.ExecuteIndirect(sig, 1, src_buf, d.src_at, None, 0);
                         }
                     }
@@ -24573,6 +24583,22 @@ impl State {
             } else if !direct && infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 10 {
                 list.list7.DispatchMesh(1, 1, 1);
             } else {
+                #[cfg(not(feature = "diagnostics"))]
+                list.note_program(|| {
+                    let mode = if direct {
+                        "direct"
+                    } else if inline_gather {
+                        "inline"
+                    } else if pass_hoist {
+                        "pass_hoist"
+                    } else {
+                        "prelude"
+                    };
+                    format!(
+                        "{} mode={mode} kind={kind} n={n} off={exec_off:#x}",
+                        self.program_text("mdei")
+                    )
+                });
                 list.list
                     .ExecuteIndirect(mdei_sig, n as u32, exec_buf, exec_off, None, 0);
             }

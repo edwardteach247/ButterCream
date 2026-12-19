@@ -5274,13 +5274,185 @@ static PRESENTS_FLYING: std::sync::atomic::AtomicUsize = std::sync::atomic::Atom
 /// Submission number of the oldest unlanded present (`u64::MAX` when empty),
 /// letting `presents_landed` skip ~96% of `PRESENTS_AHEAD` mutex locks.
 static PRESENTS_FRONT_SUB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
-/// Highest `crate::frame::current()` whose present submission has landed on the GPU
-/// (used by fence-guarded ring allocators such as the 32 MiB MDEI ring!).
+/// Highest `crate::frame::current()` whose submitted GPU work has landed on the GPU
+/// (used by fence-guarded ring allocators such as the 32 MiB MDEI ring, `SlotTableRing`,
+/// and `IndirectionTable` quarantine). Decoupled from `PresentsAhead` so early-return
+/// present paths (`dlssfg`, `presentq`, sync `slot.is_none()`, etc.) always advance it
+/// without distorting frame-pacing statistics.
 static LAST_LANDED_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const LANDED_FRAMES_MAX: usize = 256;
+
+#[derive(Default)]
+struct LandedFrames {
+    /// Pending `(submission_number, frame)` pairs sorted ascending by `submission_number`.
+    pending: std::collections::VecDeque<(u64, u64)>,
+}
+
+impl LandedFrames {
+    const fn new() -> Self {
+        Self { pending: std::collections::VecDeque::new() }
+    }
+
+    #[inline]
+    fn front_sub(&self) -> u64 {
+        self.pending.front().map_or(u64::MAX, |e| e.0)
+    }
+
+    fn drain(&mut self, safe_finished: u64) -> u64 {
+        let mut max_frame = 0u64;
+        while let Some(&(sub, frame)) = self.pending.front() {
+            if sub > safe_finished {
+                break;
+            }
+            self.pending.pop_front();
+            max_frame = max_frame.max(frame);
+        }
+        max_frame
+    }
+
+    fn note(&mut self, flown: u64, frame: u64, finished_now: u64) -> u64 {
+        if frame == 0 {
+            return 0;
+        }
+        let mut max_frame = self.drain(finished_now);
+        if flown <= finished_now {
+            max_frame = max_frame.max(frame);
+            return max_frame;
+        }
+        if let Some(last) = self.pending.back_mut() {
+            if last.0 == flown {
+                last.1 = last.1.max(frame);
+                return max_frame;
+            }
+            if last.0 < flown {
+                self.pending.push_back((flown, frame));
+            } else {
+                // Rare out-of-order submission number: insert sorted, coalescing duplicates.
+                let idx = self.pending.partition_point(|&(sub, _)| sub < flown);
+                if let Some(entry) = self.pending.get_mut(idx)
+                    && entry.0 == flown
+                {
+                    entry.1 = entry.1.max(frame);
+                } else {
+                    self.pending.insert(idx, (flown, frame));
+                }
+            }
+        } else {
+            self.pending.push_back((flown, frame));
+        }
+        // Strictly bound queue depth while staying conservative: merge the two highest
+        // entries into `(max_sub, max_frame)` so no frame retires before its GPU work lands.
+        while self.pending.len() > LANDED_FRAMES_MAX {
+            let Some((s2, f2)) = self.pending.pop_back() else { break };
+            if let Some(prev) = self.pending.back_mut() {
+                prev.0 = prev.0.max(s2);
+                prev.1 = prev.1.max(f2);
+            } else {
+                self.pending.push_back((s2, f2));
+                break;
+            }
+        }
+        max_frame
+    }
+}
+
+static LANDED_FRAMES: Mutex<LandedFrames> = Mutex::new(LandedFrames::new());
+/// Oldest unlanded submission tracked in [`LANDED_FRAMES`] (`u64::MAX` when empty).
+static LANDED_FRAMES_FRONT_SUB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
 #[inline(always)]
 pub(crate) fn last_landed_frame() -> u64 {
     LAST_LANDED_FRAME.load(Ordering::Acquire)
+}
+
+fn note_frame_submitted_into(
+    queue: &Mutex<LandedFrames>,
+    front_sub: &std::sync::atomic::AtomicU64,
+    finished_atomic: &std::sync::atomic::AtomicU64,
+    last_landed: &std::sync::atomic::AtomicU64,
+    flown: u64,
+    frame: u64,
+) {
+    if frame == 0 {
+        return;
+    }
+    let fin = finished_atomic.load(Ordering::Acquire);
+    if flown <= fin {
+        last_landed.fetch_max(frame, Ordering::Release);
+        return;
+    }
+    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+    let mut landed = q.note(flown, frame, fin);
+    front_sub.store(q.front_sub(), Ordering::SeqCst);
+    // Dekker re-check paired with `relay_land_batch`'s `FINISHED.fetch_max(SeqCst)`
+    // + `drain_landed_frames_from`'s `front_sub.load(SeqCst)`: prevents lost wakeups.
+    let fin_after = finished_atomic.load(Ordering::SeqCst);
+    if fin_after >= q.front_sub() {
+        landed = landed.max(q.drain(fin_after));
+        front_sub.store(q.front_sub(), Ordering::SeqCst);
+    }
+    drop(q);
+    if landed > 0 {
+        last_landed.fetch_max(landed, Ordering::Release);
+    }
+}
+
+fn drain_landed_frames_from(
+    queue: &Mutex<LandedFrames>,
+    front_sub: &std::sync::atomic::AtomicU64,
+    last_landed: &std::sync::atomic::AtomicU64,
+    safe_finished: u64,
+) {
+    if safe_finished < front_sub.load(Ordering::SeqCst) {
+        return;
+    }
+    let landed = {
+        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+        let max_frame = q.drain(safe_finished);
+        front_sub.store(q.front_sub(), Ordering::SeqCst);
+        max_frame
+    };
+    if landed > 0 {
+        last_landed.fetch_max(landed, Ordering::Release);
+    }
+}
+
+/// Records that `frame` (captured at `present_inner` entry) has submitted all of
+/// its GPU work up through submission `flown`, advancing `LAST_LANDED_FRAME` only
+/// once `safe_finished >= flown` (or immediately when already landed).
+#[inline]
+fn note_frame_submitted(flown: u64, frame: u64) {
+    note_frame_submitted_into(
+        &LANDED_FRAMES,
+        &LANDED_FRAMES_FRONT_SUB,
+        &FINISHED,
+        &LAST_LANDED_FRAME,
+        flown,
+        frame,
+    );
+}
+
+#[inline]
+fn check_last_landed_stale(frame_cur: u64, sub: u64, path: &'static str) {
+    let landed = last_landed_frame();
+    if frame_cur.saturating_sub(landed) >= 120
+        && crate::hitch::world_frames_drawn() > 0
+        && crate::draw::drawn() > 0
+    {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                frame_cur,
+                last_landed = landed,
+                sub,
+                finished = finished(),
+                started = started(),
+                pending_front = LANDED_FRAMES_FRONT_SUB.load(Ordering::Relaxed),
+                path,
+                "LAST_LANDED_FRAME lagged >= 120 frames during active gameplay (said once)"
+            );
+        }
+    }
 }
 
 fn presents_ahead() -> std::sync::MutexGuard<'static, Option<PresentsAhead>> {
@@ -5298,9 +5470,6 @@ static ADAPTIVE_LAND_US: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// finished, whose `Present` took `call`.
 fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
     let frame = crate::frame::current();
-    if flown <= finished() {
-        LAST_LANDED_FRAME.fetch_max(frame, Ordering::Release);
-    }
     ADAPTIVE_AIR_SUM.fetch_add(air, Ordering::Relaxed);
     let mut p = presents_ahead();
     let p = p.get_or_insert_with(PresentsAhead::default);
@@ -5313,27 +5482,23 @@ fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
     PRESENTS_FLYING.store(p.flying.len(), Ordering::Release);
 }
 
-/// Submissions up to `last` have landed: the presents among them.
+/// Submissions up to `last` have landed: the frames and presents among them.
 fn presents_landed(last: u64) {
+    drain_landed_frames_from(&LANDED_FRAMES, &LANDED_FRAMES_FRONT_SUB, &LAST_LANDED_FRAME, last);
     if last < PRESENTS_FRONT_SUB.load(Ordering::Acquire) {
         return;
     }
     let mut p = presents_ahead();
     let Some(p) = p.as_mut() else { return };
-    let mut max_frame = 0u64;
-    while let Some(&(flown, frame, since)) = p.flying.front() {
+    while let Some(&(flown, _frame, since)) = p.flying.front() {
         if flown > last {
             break;
         }
         p.flying.pop_front();
-        max_frame = max_frame.max(frame);
         let us = since.elapsed().as_micros() as u64;
         p.land = (p.land.0 + 1, p.land.1 + us, p.land.2.max(us));
         ADAPTIVE_LANDED.fetch_add(1, Ordering::Relaxed);
         ADAPTIVE_LAND_US.fetch_add(us, Ordering::Relaxed);
-    }
-    if max_frame > 0 {
-        LAST_LANDED_FRAME.fetch_max(max_frame, Ordering::Release);
     }
     PRESENTS_FRONT_SUB.store(p.flying.front().map_or(u64::MAX, |e| e.0), Ordering::Release);
     PRESENTS_FLYING.store(p.flying.len(), Ordering::Release);
@@ -16431,7 +16596,7 @@ fn relay_worker() {
             let flight_refs: Vec<&Flight> = flights.iter().map(|&p| unsafe { &*p }).collect();
             let runs: Vec<&HostList> = flight_refs
                 .iter()
-                .flat_map(|f| f.order.iter().filter_map(|&i| f.lists.get(i).map(crate::list::Detached::host)))
+                .flat_map(|f| f.order.iter().filter_map(|&i| f.lists.get(i).and_then(crate::list::Detached::as_host)))
                 .collect();
             fail(format_args!(
                 "host GPU device removed while {} flights ({} lists) were in flight{}{}",
@@ -23737,7 +23902,7 @@ impl Host {
         }
         let mut advanced_finished = 0u64;
         if safe_finished > 0 {
-            let prev = FINISHED.fetch_max(safe_finished, Ordering::AcqRel);
+            let prev = FINISHED.fetch_max(safe_finished, Ordering::SeqCst);
             if safe_finished > prev {
                 advanced_finished = safe_finished;
                 presents_landed(safe_finished);
@@ -25213,9 +25378,11 @@ impl Host {
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
         late_threads();
-        let has_barriers = order.iter().any(|&i| lists[i].is_barriers());
+        let has_barriers = order
+            .iter()
+            .any(|&i| lists[i].is_barriers() || lists[i].is_resolved_barriers());
         let sent = if !has_barriers {
-            let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
+            let runs: Vec<&HostList> = order.iter().filter_map(|&i| lists[i].as_host()).collect();
             self.submit(&runs, true, false, queue, after, order.len() == lists.len(), None, None)
         } else {
             let allow_virtual = !cfg!(feature = "diagnostics")
@@ -25246,6 +25413,11 @@ impl Host {
                         kept_order.push(i);
                         run_pos += 1;
                     }
+                } else if lists[i].is_resolved_barriers() {
+                    tracing::warn!(
+                        index = i,
+                        "execute_late: unexpected pre-resolved barrier list without pending batches; skipping slot"
+                    );
                 } else {
                     kept_order.push(i);
                     run_pos += 1;
@@ -27592,7 +27764,7 @@ impl Host {
                     let runs: Vec<&HostList> = gfx
                         .iter()
                         .chain(cmp.iter())
-                        .flat_map(|f| f.order.iter().filter_map(|&i| f.lists.get(i).map(crate::list::Detached::host)))
+                        .flat_map(|f| f.order.iter().filter_map(|&i| f.lists.get(i).and_then(crate::list::Detached::as_host)))
                         .collect();
                     self.removal_data(&runs)
                 })
@@ -30481,24 +30653,35 @@ impl HostList {
                 d.mdei_words.clear_keep_cap();
                 ranges
             };
-            if let Some((upload_buf, upload_gpu)) = crate::indirect::mdei_alloc_upload(words.as_slice()) {
-                let mut d = self.deferred_ro();
-                let mut batches = Vec::with_capacity(ranges.len());
-                for (src_idx, dst_idx, off_dw, count) in ranges {
-                    let src_buf = d.mdei_src_bufs[usize::from(src_idx)].clone();
-                    let dst_buf = d.mdei_dst_bufs[usize::from(dst_idx)].clone();
-                    batches.push(crate::indirect::MdeiDispatchBatch {
-                        src_buf,
-                        dst_buf,
-                        upload_buf: upload_buf.clone(),
-                        upload_gpu,
-                        jobs_offset_dw: off_dw,
-                        job_count: count,
-                    });
+            match crate::indirect::mdei_alloc_upload_or_fallback(words.as_slice()) {
+                Ok((upload_buf, upload_gpu)) => {
+                    let mut d = self.deferred_ro();
+                    let mut batches = Vec::with_capacity(ranges.len());
+                    for (src_idx, dst_idx, off_dw, count) in ranges {
+                        let src_buf = d.mdei_src_bufs[usize::from(src_idx)].clone();
+                        let dst_buf = d.mdei_dst_bufs[usize::from(dst_idx)].clone();
+                        batches.push(crate::indirect::MdeiDispatchBatch {
+                            src_buf,
+                            dst_buf,
+                            upload_buf: upload_buf.clone(),
+                            upload_gpu,
+                            jobs_offset_dw: off_dw,
+                            job_count: count,
+                        });
+                    }
+                    let has_any = !batches.is_empty();
+                    d.mdei_batches = has_any.then(|| std::sync::Arc::new(batches));
+                    self.has_mdei_pre.store(has_any, Ordering::Release);
                 }
-                let has_any = !batches.is_empty();
-                d.mdei_batches = has_any.then(|| std::sync::Arc::new(batches));
-                self.has_mdei_pre.store(has_any, Ordering::Release);
+                Err(reason) => {
+                    tracing::error!(
+                        list = self.id(),
+                        words = words.len(),
+                        batches = ranges.len(),
+                        reason = %reason,
+                        "mdei: upload ring AND fallback allocation failed; prelude gather batches dropped"
+                    );
+                }
             }
         });
     }
@@ -33265,7 +33448,7 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
         #[cfg(not(feature = "diagnostics"))]
         let _ = (i, noted);
         for (k, &n) in f.order.iter().enumerate() {
-            let Some(list) = f.lists.get(n).map(crate::list::Detached::host) else { continue };
+            let Some(list) = f.lists.get(n).and_then(crate::list::Detached::as_host) else { continue };
             let pipelines = list.pipeline_names();
             #[cfg(feature = "diagnostics")]
             let notes = list.notes.try_lock().ok();
@@ -35873,6 +36056,7 @@ impl Host {
         async_post: Option<Option<fn()>>,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
+        let frame_cur = crate::frame::current();
         let present_t0 = crate::hitch::enabled().then(std::time::Instant::now);
         trim_upload_pool_idle();
         if crate::hitch::world_frames_drawn() == 600 {
@@ -36116,6 +36300,9 @@ impl Host {
                 )
             }
         {
+            let fg_sub = started();
+            note_frame_submitted(fg_sub, frame_cur);
+            check_last_landed_stale(frame_cur, fg_sub, "dlssfg");
             if let Some(t0) = present_t0 {
                 crate::hitch::record_extra(crate::hitch::Extra::PresentTotal, t0.elapsed().as_micros() as u64, frame);
             }
@@ -36636,6 +36823,21 @@ impl Host {
             };
             presentq::back_buffer_sent(self);
             presentq::handed(D3D12_RESOURCE_STATE_PRESENT);
+            let landed_sub = if flown != 0 { flown } else { started() };
+            note_frame_submitted(landed_sub, frame_cur);
+            check_last_landed_stale(
+                frame_cur,
+                landed_sub,
+                if pq_live {
+                    "presentq"
+                } else if slot.is_none() {
+                    "sync"
+                } else if async_post.is_some() {
+                    "async_flip"
+                } else {
+                    "present"
+                },
+            );
             if !pq_live && !crate::draw::is_null_exec() {
                 record_present_gfx_fence(self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire));
             }
@@ -41329,6 +41531,76 @@ mod pending_write_tests {
         assert_eq!(compute_safe_finished(12, None, None), 12);
         // Never exceeds max_landed even if next unlanded has a gap.
         assert_eq!(compute_safe_finished(5, Some(10), None), 5);
+    }
+
+    #[test]
+    fn note_frame_submitted_advances_last_landed_without_present_ahead() {
+        let q = Mutex::new(LandedFrames::new());
+        let front = std::sync::atomic::AtomicU64::new(u64::MAX);
+        let fin = std::sync::atomic::AtomicU64::new(0);
+        let last_landed = std::sync::atomic::AtomicU64::new(0);
+
+        // frame == 0 is a no-op.
+        note_frame_submitted_into(&q, &front, &fin, &last_landed, 5, 0);
+        assert_eq!(last_landed.load(Ordering::Acquire), 0);
+        assert_eq!(front.load(Ordering::Acquire), u64::MAX);
+
+        // Frame 10 submitted at sub 100 while GPU finished == 99 must NOT advance yet.
+        fin.store(99, Ordering::SeqCst);
+        note_frame_submitted_into(&q, &front, &fin, &last_landed, 100, 10);
+        assert_eq!(last_landed.load(Ordering::Acquire), 0);
+        assert_eq!(front.load(Ordering::Acquire), 100);
+
+        // Duplicate sub keeps max frame without extra queue entries.
+        note_frame_submitted_into(&q, &front, &fin, &last_landed, 100, 11);
+        assert_eq!(q.lock().unwrap().pending.len(), 1);
+
+        // Out-of-order sub 105 (frame 12) then sub 102 (frame 11) stay strictly sorted.
+        note_frame_submitted_into(&q, &front, &fin, &last_landed, 105, 12);
+        note_frame_submitted_into(&q, &front, &fin, &last_landed, 102, 11);
+        assert_eq!(front.load(Ordering::Acquire), 100);
+        assert_eq!(last_landed.load(Ordering::Acquire), 0);
+
+        // Partial landing advances strictly up to safe_finished (never ahead).
+        fin.store(100, Ordering::SeqCst);
+        drain_landed_frames_from(&q, &front, &last_landed, 100);
+        assert_eq!(last_landed.load(Ordering::Acquire), 11);
+        assert_eq!(front.load(Ordering::Acquire), 102);
+
+        // An older landed frame cannot pull last_landed backwards.
+        note_frame_submitted_into(&q, &front, &fin, &last_landed, 90, 4);
+        assert_eq!(last_landed.load(Ordering::Acquire), 11);
+
+        // Landing 104 does not release sub 105 (frame 12).
+        drain_landed_frames_from(&q, &front, &last_landed, 104);
+        assert_eq!(last_landed.load(Ordering::Acquire), 11);
+        assert_eq!(front.load(Ordering::Acquire), 105);
+
+        // Landing 105 advances to 12 and empties the queue.
+        drain_landed_frames_from(&q, &front, &last_landed, 105);
+        assert_eq!(last_landed.load(Ordering::Acquire), 12);
+        assert_eq!(front.load(Ordering::Acquire), u64::MAX);
+
+        // Already-landed submission advances immediately without enqueueing.
+        fin.store(120, Ordering::SeqCst);
+        note_frame_submitted_into(&q, &front, &fin, &last_landed, 120, 15);
+        assert_eq!(last_landed.load(Ordering::Acquire), 15);
+        assert_eq!(front.load(Ordering::Acquire), u64::MAX);
+
+        // Bounded queue coalesces conservatively when saturated (never drops below max_sub).
+        for i in 1..=(LANDED_FRAMES_MAX as u64 + 10) {
+            note_frame_submitted_into(&q, &front, &fin, &last_landed, 200 + i, 20 + i);
+        }
+        let len = q.lock().unwrap().pending.len();
+        assert_eq!(len, LANDED_FRAMES_MAX);
+        // Landing up to 200 + LANDED_FRAMES_MAX + 9 must NOT release the last merged frame.
+        let top_sub = 200 + LANDED_FRAMES_MAX as u64 + 10;
+        let top_frame = 20 + LANDED_FRAMES_MAX as u64 + 10;
+        drain_landed_frames_from(&q, &front, &last_landed, top_sub - 1);
+        assert!(last_landed.load(Ordering::Acquire) < top_frame);
+        drain_landed_frames_from(&q, &front, &last_landed, top_sub);
+        assert_eq!(last_landed.load(Ordering::Acquire), top_frame);
+        assert_eq!(front.load(Ordering::Acquire), u64::MAX);
     }
 
     fn dummy_flight(number: u64, queue: usize, fence: u64) -> Flight {
