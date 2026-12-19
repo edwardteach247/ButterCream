@@ -5910,7 +5910,7 @@ fn create() -> windows::core::Result<Host> {
         crate::vendor::at_device(candidate_device.device());
         // Verify enhanced barriers before committing any AGS session so a rejected
         // device drops through `agsDriverExtensionsDX12_DestroyDevice` + `agsDeInitialize`.
-        let dynamic_depth_bias = enhanced_barriers(candidate_device.device())?;
+        let dynamic_depth_bias = check_enhanced_barriers_with_tokens(candidate_device.device())?;
         let device = candidate_device.commit();
         larp_shader::emit::set_host_rdna2(
             crate::vendor::vendor() == crate::vendor::AMD
@@ -6522,6 +6522,167 @@ mod adapter_tests {
         assert!(!adapter_named("rtx", 0, igpu));
         assert!(adapter_named("intel", 0, igpu));
         assert!(!adapter_named("", 0, igpu));
+    }
+}
+
+/// Queries the highest supported shader model (probing SM 6.6 down to 6.0 so
+/// older drivers that reject 6.6 with `E_INVALIDARG` still report their real SM).
+fn highest_shader_model(device: &ID3D12Device) -> Option<i32> {
+    const PROBES: [D3D_SHADER_MODEL; 7] = [
+        D3D_SHADER_MODEL_6_6,
+        D3D_SHADER_MODEL_6_5,
+        D3D_SHADER_MODEL_6_4,
+        D3D_SHADER_MODEL_6_3,
+        D3D_SHADER_MODEL_6_2,
+        D3D_SHADER_MODEL_6_1,
+        D3D_SHADER_MODEL_6_0,
+    ];
+    for probe in PROBES {
+        let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: probe,
+        };
+        // SAFETY: plain feature query for `D3D12_FEATURE_SHADER_MODEL`.
+        let ok = unsafe {
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_SHADER_MODEL,
+                    (&raw mut model).cast(),
+                    size_of_val(&model) as u32,
+                )
+                .is_ok()
+        };
+        if ok {
+            return Some(model.HighestShaderModel.0);
+        }
+    }
+    None
+}
+
+/// Queries `D3D12_OPTIONS7.MeshShaderTier`, returning `0` (unsupported) or `1` (Tier 1+).
+fn mesh_shader_tier(device: &ID3D12Device) -> Option<u32> {
+    let mut options7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+    // SAFETY: plain feature query for `D3D12_FEATURE_D3D12_OPTIONS7`.
+    let ok = unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS7,
+                (&raw mut options7).cast(),
+                size_of_val(&options7) as u32,
+            )
+            .is_ok()
+    };
+    ok.then_some(if options7.MeshShaderTier.0 >= D3D12_MESH_SHADER_TIER_1.0 { 1 } else { 0 })
+}
+
+/// Queries the adapter's D3D12 UMD driver version string (`A.B.C.D`), or `"unknown"`.
+fn adapter_driver_string(device: &ID3D12Device) -> String {
+    // SAFETY: plain DXGI factory / adapter query by LUID.
+    let umd = unsafe {
+        let luid = device.GetAdapterLuid();
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .ok()
+            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(luid).ok())
+            .and_then(|a| a.CheckInterfaceSupport(&IDXGIDevice::IID).ok())
+    };
+    match umd {
+        Some(v) => {
+            let v = v as u64;
+            format!(
+                "{}.{}.{}.{}",
+                (v >> 48) & 0xffff,
+                (v >> 32) & 0xffff,
+                (v >> 16) & 0xffff,
+                v & 0xffff
+            )
+        }
+        None => "unknown".to_owned(),
+    }
+}
+
+/// Formats structured adapter capability tokens for `ButterCreme-Launcher` (`W12E-6b`,
+/// `47-clancy-larp 977ff3c`): returns `Some("missing=... sm=... mesh_tier=... driver=...")`
+/// whenever any required hardware capability (`barycentrics`, `mesh_tier`, `shader_model`)
+/// is confirmed missing or `missing_enhanced_barriers` is true.
+fn format_unsupported_adapter_tokens(
+    barycentrics: Option<bool>,
+    mesh_tier: Option<u32>,
+    shader_model: Option<i32>,
+    missing_enhanced_barriers: bool,
+    driver: &str,
+) -> Option<String> {
+    let mut missing: Vec<&'static str> = Vec::with_capacity(4);
+    if barycentrics == Some(false) {
+        missing.push("barycentrics");
+    }
+    if mesh_tier == Some(0) {
+        missing.push("mesh_tier");
+    }
+    if shader_model.is_some_and(|sm| sm < D3D_SHADER_MODEL_6_6.0) {
+        missing.push("shader_model");
+    }
+    if missing_enhanced_barriers {
+        missing.push("enhanced_barriers");
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    let sm_str = match shader_model {
+        Some(sm) if sm >= 0 => format!("{}.{}", (sm >> 4) & 0xf, sm & 0xf),
+        _ => "unknown".to_owned(),
+    };
+    let tier_str = match mesh_tier {
+        Some(t) => t.to_string(),
+        None => "unknown".to_owned(),
+    };
+    let drv = if driver.is_empty() { "unknown" } else { driver };
+    Some(format!(
+        "missing={} sm={} mesh_tier={} driver={}",
+        missing.join("|"),
+        sm_str,
+        tier_str,
+        drv
+    ))
+}
+
+/// Logs structured unsupported-adapter tokens (`W12E-6b`) whenever the chosen host
+/// device lacks `SV_Barycentrics`, Mesh Shaders Tier 1, Shader Model 6.6, or
+/// Enhanced Barriers so `ButterCreme-Launcher` can diagnose exact hardware gaps.
+fn check_and_log_gpu_features(device: &ID3D12Device, missing_enhanced_barriers: bool) -> Option<String> {
+    let bary = barycentrics_supported(device);
+    let tier = mesh_shader_tier(device);
+    let sm = highest_shader_model(device);
+    let driver = adapter_driver_string(device);
+    let tokens = format_unsupported_adapter_tokens(bary, tier, sm, missing_enhanced_barriers, &driver)?;
+    let adapter = CHOSEN_ADAPTER
+        .get()
+        .map(|(name, _)| name.as_str())
+        .unwrap_or("unknown");
+    tracing::error!(
+        adapter,
+        "host device: unsupported adapter feature check: {tokens}"
+    );
+    Some(tokens)
+}
+
+/// Verify enhanced barriers before committing any AGS session so a rejected
+/// device drops through `agsDriverExtensionsDX12_DestroyDevice` + `agsDeInitialize`.
+fn check_enhanced_barriers_with_tokens(device: &ID3D12Device) -> windows::core::Result<bool> {
+    match enhanced_barriers(device) {
+        Ok(dynamic_depth_bias) => {
+            let _ = check_and_log_gpu_features(device, false);
+            Ok(dynamic_depth_bias)
+        }
+        Err(err) => {
+            let tokens = check_and_log_gpu_features(device, true);
+            if let Some(tokens) = tokens {
+                Err(windows::core::Error::new(
+                    err.code(),
+                    format!("{} ({tokens})", err.message()),
+                ))
+            } else {
+                Err(err)
+            }
+        }
     }
 }
 
@@ -40545,6 +40706,63 @@ mod blackwell_and_waterfall_tests {
         assert!(!ps_keep_waterfall_default_for(true, true, true));
         assert!(!ps_keep_waterfall_default_for(true, false, false));
         assert!(ps_keep_waterfall_default_for(true, false, true));
+    }
+
+    #[test]
+    fn w12e_6b_unsupported_adapter_tokens_format_exact_missing_requirements() {
+        use super::format_unsupported_adapter_tokens;
+        use windows::Win32::Graphics::Direct3D12::{D3D_SHADER_MODEL_6_5, D3D_SHADER_MODEL_6_6};
+
+        // Fully capable device -> None.
+        assert_eq!(
+            format_unsupported_adapter_tokens(
+                Some(true),
+                Some(1),
+                Some(D3D_SHADER_MODEL_6_6.0),
+                false,
+                "32.0.15.7283",
+            ),
+            None
+        );
+
+        // GTX 10-series / Pascal missing barycentrics + mesh_tier + SM 6.6.
+        assert_eq!(
+            format_unsupported_adapter_tokens(
+                Some(false),
+                Some(0),
+                Some(D3D_SHADER_MODEL_6_5.0),
+                false,
+                "32.0.15.6636",
+            )
+            .as_deref(),
+            Some("missing=barycentrics|mesh_tier|shader_model sm=6.5 mesh_tier=0 driver=32.0.15.6636")
+        );
+
+        // RDNA 1 missing barycentrics + mesh_tier on SM 6.6.
+        assert_eq!(
+            format_unsupported_adapter_tokens(
+                Some(false),
+                Some(0),
+                Some(D3D_SHADER_MODEL_6_6.0),
+                false,
+                "31.0.24033.1003",
+            )
+            .as_deref(),
+            Some("missing=barycentrics|mesh_tier sm=6.6 mesh_tier=0 driver=31.0.24033.1003")
+        );
+
+        // Missing enhanced barriers alone.
+        assert_eq!(
+            format_unsupported_adapter_tokens(
+                Some(true),
+                Some(1),
+                Some(D3D_SHADER_MODEL_6_6.0),
+                true,
+                "",
+            )
+            .as_deref(),
+            Some("missing=enhanced_barriers sm=6.6 mesh_tier=1 driver=unknown")
+        );
     }
 
     #[test]

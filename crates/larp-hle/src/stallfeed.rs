@@ -37,6 +37,20 @@ pub fn our_waits_from(f: fn() -> bool) {
     let _ = PROBE.set(f);
 }
 
+/// Cross-crate bridge (`W11C-10c`) returning `(on_alloc, on_free, active_mode)`
+/// for `apps/larp/src/ramhooks.rs` Heap 0/2 alloc/free detours.
+pub fn recomp_mem_bridge() -> (
+    extern "system" fn(u64, u64, u8, u8),
+    extern "system" fn(u64),
+    u8,
+) {
+    (
+        larp_gpu::list::recomp_mem_on_alloc,
+        larp_gpu::list::recomp_mem_on_free,
+        larp_gpu::list::recomp_mem_mode(),
+    )
+}
+
 pub fn start(heartbeat: usize) {
     let Some(mode) = parse(std::env::var("LARP_FEED_ON_STALL").ok().as_deref()) else {
         return;

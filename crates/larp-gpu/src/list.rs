@@ -5967,6 +5967,11 @@ mod state {
         }) {
             return;
         }
+        if !this.is_null() {
+            // SAFETY: title passes a live command list; flush any active MDEI batch
+            // from the previous render pass BEFORE mutating render targets (`V5-D3`).
+            super::flush_pending_mdei(unsafe { &*this.cast::<super::List>() });
+        }
         with_state_only(this, |s| s.set_targets(handles, depth));
     }
     pub(super) extern "system" fn draw(
@@ -6876,6 +6881,24 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 /// Every slot up to the limit exists and logs, for the methods newer
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
+/// Cross-crate bridge (`W11C-10c`) forwarding Heap 0/2 alloc/free detours from
+/// `apps/larp` (via `larp_hle::stallfeed`) into `crate::host::recomp_mem` without
+/// touching `crates/larp-gpu/src/lib.rs`.
+#[doc(hidden)]
+pub extern "system" fn recomp_mem_on_alloc(addr: u64, len: u64, cpu_access: u8, heap_bits: u8) {
+    crate::host::recomp_mem::on_alloc(addr, len, cpu_access, heap_bits);
+}
+
+#[doc(hidden)]
+pub extern "system" fn recomp_mem_on_free(addr: u64) {
+    crate::host::recomp_mem::on_free(addr);
+}
+
+#[doc(hidden)]
+pub fn recomp_mem_mode() -> u8 {
+    crate::host::recomp_mem::mode()
+}
+
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
 #[cfg(test)]
