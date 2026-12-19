@@ -55,6 +55,9 @@ use windows::core::Interface;
 
 use crate::object::This;
 
+#[path = "dlss/mask_combine.rs"]
+mod mask_combine;
+
 /// The title's upscaler can be answered by DLSS, FSR or DittoSR where the host
 /// has one (checked when the title loads; with none, the title keeps its own).
 /// `LARP_UPSCALER_UNHOOK=1` leaves the title's own completely unhooked
@@ -1619,6 +1622,209 @@ fn history_is_old(since: Option<std::time::Duration>) -> bool {
     since.is_some_and(|gap| gap > HISTORY_KEPT)
 }
 
+// ---- Spurious consecutive `title_reset` suppression for DLSS-SR (`46-ravana c4a593be`+`814cfbc2`, W12C-10c) ----
+
+/// `LARP_DLSS_HISTORY_KEPT` (default ON; `0`/`off`/`false`/`no` passes every reset on).
+fn dlss_history_kept_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_DLSS_HISTORY_KEPT")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+const RESET_WARM_UP: u64 = 3;
+const RESET_MOST_MOVE: f32 = 3.0;
+const RESET_MOST_TURN: f32 = 5.0;
+/// Plastic-number reciprocal steps matching the game's jitter sequence.
+const JITTER_STEPS: [f64; 2] = [0.754_877_666_246_692_7, 0.569_840_290_998_053_2];
+const JITTER_SLACK: f64 = 1e-3;
+const NATIVE_JITTER_PHASES: u64 = 8;
+const MOST_JITTER_PHASES: u32 = 1024;
+
+fn jitter_phases(render_w: u32, output_w: u32) -> Option<u32> {
+    let wide = u64::from(output_w) * u64::from(output_w);
+    let drawn = u64::from(render_w) * u64::from(render_w);
+    let count = (NATIVE_JITTER_PHASES * wide).checked_div(drawn)?;
+    u32::try_from(count)
+        .ok()
+        .filter(|c| (1..=MOST_JITTER_PHASES).contains(c))
+}
+
+fn jitter_at(phase: u32) -> [f64; 2] {
+    JITTER_STEPS.map(|step| 0.5 - (0.5 + f64::from(phase) * step).fract())
+}
+
+fn jitter_phase_of(jitter: [f32; 2], phases: u32) -> Option<u32> {
+    (0..phases).find(|&phase| {
+        jitter_at(phase)
+            .iter()
+            .zip(jitter)
+            .all(|(&sample, given)| (sample - f64::from(given)).abs() <= JITTER_SLACK)
+    })
+}
+
+fn camera_motion(now: &crate::dlssfg::Camera, before: &crate::dlssfg::Camera) -> (f32, f32) {
+    let apart = |row: usize| -> f32 {
+        now.matrix[row][..3]
+            .iter()
+            .zip(&before.matrix[row][..3])
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum()
+    };
+    (apart(3), (apart(0) + apart(1) + apart(2)) / 2.0)
+}
+
+fn most_turn_chord_sq() -> f32 {
+    let chord = 2.0 * (RESET_MOST_TURN / 2.0).to_radians().sin();
+    chord * chord
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResetSample {
+    dispatch: u64,
+    textures: [usize; 4],
+    render: [u32; 2],
+    output: [u32; 2],
+    lens: [f32; 3],
+    phase: u32,
+    phases: u32,
+    camera: crate::dlssfg::Camera,
+}
+
+impl ResetSample {
+    fn from_parts(
+        dispatch: u64,
+        textures: [usize; 4],
+        render: [u32; 2],
+        output: [u32; 2],
+        planes: [f32; 2],
+        fov: f32,
+        depth_inverted: bool,
+        raw_jitter: [f32; 2],
+        camera: Option<crate::dlssfg::Camera>,
+    ) -> Option<Self> {
+        let camera = camera?;
+        if !crate::dlssfg::camera_fits(&camera, planes, fov, depth_inverted) {
+            return None;
+        }
+        let phases = jitter_phases(render[0], output[0])?;
+        let phase = jitter_phase_of(raw_jitter, phases)?;
+        Some(Self {
+            dispatch,
+            textures,
+            render,
+            output,
+            lens: [planes[0], planes[1], fov],
+            phase,
+            phases,
+            camera,
+        })
+    }
+
+    fn follows(&self, before: &Self) -> bool {
+        let cam_lens = |c: &crate::dlssfg::Camera| [c.near, c.far, c.fov_degrees, c.aspect].map(f32::to_bits);
+        let same = before.dispatch.checked_add(1) == Some(self.dispatch)
+            && self.textures == before.textures
+            && self.render == before.render
+            && self.output == before.output
+            && self.lens.map(f32::to_bits) == before.lens.map(f32::to_bits)
+            && self.phases == before.phases
+            && self.phase == (before.phase + 1) % self.phases
+            && cam_lens(&self.camera) == cam_lens(&before.camera);
+        let (moved, turned) = camera_motion(&self.camera, &before.camera);
+        same && (moved > 0.0 || turned > 0.0)
+            && moved <= RESET_MOST_MOVE * RESET_MOST_MOVE
+            && turned <= most_turn_chord_sq()
+    }
+}
+
+#[derive(Debug, Default)]
+struct ResetGuard {
+    last: Option<(ResetSample, u64)>,
+}
+
+impl ResetGuard {
+    fn started(&mut self, reset: bool, sample: Option<ResetSample>) -> bool {
+        let Some(sample) = sample.filter(|_| reset) else {
+            self.last = None;
+            return reset;
+        };
+        let run = match &self.last {
+            Some((before, run)) if sample.follows(before) => run.saturating_add(1),
+            _ => 1,
+        };
+        self.last = Some((sample, run));
+        run <= RESET_WARM_UP
+    }
+
+    fn forget(&mut self) {
+        self.last = None;
+    }
+}
+
+static RESET_GUARD: Mutex<ResetGuard> = Mutex::new(ResetGuard { last: None });
+static RESETS_KEPT: AtomicU64 = AtomicU64::new(0);
+static RESETS_UNSEEN: AtomicU64 = AtomicU64::new(0);
+static RESET_KEPT_SAID: AtomicBool = AtomicBool::new(false);
+
+fn reset_guard_started(
+    title_reset: bool,
+    dispatch: u64,
+    textures: [usize; 4],
+    render: [u32; 2],
+    output: [u32; 2],
+    planes: [f32; 2],
+    fov: f32,
+    depth_inverted: bool,
+    raw_jitter: [f32; 2],
+) -> bool {
+    if !dlss_history_kept_enabled() {
+        return title_reset;
+    }
+    let sample = if title_reset {
+        ResetSample::from_parts(
+            dispatch,
+            textures,
+            render,
+            output,
+            planes,
+            fov,
+            depth_inverted,
+            raw_jitter,
+            crate::dlssfg::camera_now(),
+        )
+    } else {
+        None
+    };
+    if title_reset && sample.is_none() {
+        RESETS_UNSEEN.fetch_add(1, Relaxed);
+    }
+    let started = RESET_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .started(title_reset, sample);
+    if title_reset && !started {
+        RESETS_KEPT.fetch_add(1, Relaxed);
+        if !RESET_KEPT_SAID.swap(true, Relaxed) {
+            tracing::info!(
+                warm_up = RESET_WARM_UP,
+                "DLSS-SR: keeping temporal history through repeated consecutive title resets (LARP_DLSS_HISTORY_KEPT=0 disables)"
+            );
+        }
+    }
+    started
+}
+
+fn reset_guard_forget() {
+    RESET_GUARD.lock().unwrap_or_else(|e| e.into_inner()).forget();
+}
+
 pub(crate) fn sanitize_jitter(jitter: [f32; 2]) -> [f32; 2] {
     jitter.map(|v| if v.is_finite() { v } else { 0.0 })
 }
@@ -2030,6 +2236,8 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     }
     // SAFETY: made by `create_context`; the title destroys it once.
     drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
+    reset_guard_forget();
+    mask_combine::clear();
     if crate::rrfixes::on(crate::rrfixes::Fix::Reset) {
         crate::gbuffer::watch(false);
         crate::gbuffer::clear();
@@ -2554,17 +2762,20 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let title_list = read::<usize>(desc, 0x10) as This;
     // `FfxApiResource`: the resource first, 0x30 bytes each.
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
-    let (color, depth, vectors, exposure, reactive, out) = (
+    let (color, depth, vectors, exposure, reactive, transparency, out) = (
         resource(0x18),
         resource(0x48),
         resource(0x78),
         resource(0xA8),
         resource(0xD8),
+        resource(0x108),
         resource(0x138),
     );
     let reactive_state: u32 = read(desc, 0x100);
+    let transparency_state: u32 = read(desc, 0x130);
+    let raw_jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     let jitter = signed_jitter(
-        [read(desc, 0x168), read(desc, 0x16C)],
+        raw_jitter,
         dlss_negates(ctx.fsr.is_some(), ctx.xess.is_some(), NGX.get().map(|ngx| ngx.negate_jitter)),
     );
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
@@ -2943,67 +3154,115 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             Some((guides, _)) if crate::rrspec::on() => crate::rrspec::record(list, guides.size, render),
             _ => None,
         };
-        // Opt-in reactive mask (`0xD8` -> `DLSS.Input.Bias.Current.Color.Mask`).
-        // Never bind `0x108` (`transparencyAndComposition`) to legacy `TransparencyLayer`.
-        let want_reactive = reactive_mask_enabled(ngx, rr) && !reactive.is_null() && reactive != title_out;
-        let reactive_bound: Option<(ID3D12Resource, Option<u32>)> = if want_reactive {
-            let same_as_input = [title_color, title_depth, title_vectors, title_exposure].contains(&reactive);
-            let has_host_side = crate::resource::host_side(reactive).is_some();
-            let valid_state = crate::ffx::texture_legacy_state(reactive_state);
+        // Opt-in DLSS §3.15 reactive/transparency mask combiner (`LARP_DLSS_MASK_COMBINE=1`,
+        // default OFF) or legacy single-input reactive mask (`LARP_DLSS_REACTIVE_MASK`).
+        let use_mask_combine = mask_combine::enabled();
+        let prepare_mask_input = |list: &crate::host::HostList, res_this: This, res_state: u32, label: &'static str| -> Option<(ID3D12Resource, Option<u32>)> {
+            if res_this.is_null() || res_this == title_out {
+                return None;
+            }
+            let same_as_input = [title_color, title_depth, title_vectors, title_exposure].contains(&res_this);
+            let has_host_side = crate::resource::host_side(res_this).is_some();
+            let valid_state = crate::ffx::texture_legacy_state(res_state);
             if valid_state.is_none() && !same_as_input {
                 static SAID_STATE: AtomicBool = AtomicBool::new(false);
                 if !SAID_STATE.swap(true, Relaxed) {
                     tracing::warn!(
-                        state = format_args!("{reactive_state:#x}"),
-                        "DLSS: skipping title reactive mask with unsupported texture state (said once)"
+                        label,
+                        state = format_args!("{res_state:#x}"),
+                        "DLSS: skipping title mask with unsupported texture state (said once)"
                     );
                 }
             }
             let (placed, host_res) = if same_as_input {
-                (Placed::No, has_host_side.then(|| crate::resource::host_resource(reactive)).flatten())
+                (Placed::No, has_host_side.then(|| crate::resource::host_resource(res_this)).flatten())
             } else if valid_state.is_some() && has_host_side {
-                let p = place_alias(list, reactive);
-                (p, input_prepared(list, reactive, p))
+                let p = place_alias(list, res_this);
+                (p, input_prepared(list, res_this, p))
             } else {
                 (Placed::Stale, None)
             };
             host_res.and_then(|res| {
                 // SAFETY: live D3D12 resource.
                 let d = unsafe { res.GetDesc() };
-                let ok_fmt = matches!(
-                    d.Format,
-                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM
-                        | windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UNORM
-                        | windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_FLOAT
-                );
+                let ok_fmt = if use_mask_combine {
+                    mask_combine::srv_format_and_alpha(d.Format).is_some()
+                } else {
+                    matches!(
+                        d.Format,
+                        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM
+                            | windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UNORM
+                            | windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_FLOAT
+                    )
+                };
                 let ok_size = d.Width >= u64::from(render[0]) && d.Height >= render[1];
                 if ok_fmt && ok_size {
-                    let is_alias = placed == Placed::Current || crate::resource::alias_of(reactive).is_some();
+                    let is_alias = placed == Placed::Current || crate::resource::alias_of(res_this).is_some();
                     let restore = (!same_as_input && !is_alias && has_host_side)
                         .then_some(valid_state)
                         .flatten()
-                        .filter(|&before| (reactive_state & crate::ffx::STATE_COMPUTE_READ == 0) && before != 0x40);
+                        .filter(|&before| (res_state & crate::ffx::STATE_COMPUTE_READ == 0) && before != 0x40);
                     Some((res.clone(), restore))
                 } else {
                     None
                 }
             })
+        };
+        let reactive_bound = if use_mask_combine || reactive_mask_enabled(ngx, rr) {
+            prepare_mask_input(list, reactive, reactive_state, "reactive")
+        } else {
+            None
+        };
+        let transparency_bound = if use_mask_combine {
+            prepare_mask_input(list, transparency, transparency_state, "transparency")
         } else {
             None
         };
         if let Some((_, Some(before))) = &reactive_bound {
             crate::barriers::title_transition(list, reactive as usize, u32::MAX, *before, 0x40);
         }
+        if let Some((_, Some(before))) = &transparency_bound {
+            crate::barriers::title_transition(list, transparency as usize, u32::MAX, *before, 0x40);
+        }
+        let combined_mask_ptr = if use_mask_combine {
+            mask_combine::record(
+                list,
+                state,
+                reactive_bound.as_ref().map(|(r, _)| r),
+                transparency_bound.as_ref().map(|(t, _)| t),
+                render,
+                wanted_render,
+            )
+        } else {
+            None
+        };
         let hdr = ctx.flags & FFX_HDR != 0;
         let sharpen_src = crate::sharpen::prepare_dlss_target(out, hdr);
         let dlss_out = sharpen_src.as_ref().map_or(out, |(r, _, _)| {
             list.keep(r);
             r.as_raw()
         });
+        let title_reset = reset;
+        let sr_title_reset = if !rr {
+            reset_guard_started(
+                title_reset,
+                dispatch,
+                [title_color as usize, title_depth as usize, title_vectors as usize, title_out as usize],
+                render,
+                upscale,
+                planes,
+                fov,
+                depth_inverted,
+                raw_jitter,
+            )
+        } else {
+            reset_guard_forget();
+            title_reset
+        };
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         let (result, reset, safe_scale, safe_jitter) = {
             let _held = lock();
-            if feature.history.skipped(dispatch) && !reset {
+            if feature.history.skipped(dispatch) && !sr_title_reset {
                 static SAID: AtomicU64 = AtomicU64::new(0);
                 if SAID.fetch_add(1, Relaxed) < 3 {
                     tracing::info!(
@@ -3013,7 +3272,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 }
             }
             let now = std::time::Instant::now();
-            let reset = feature.history.needs_reset(dispatch, reset || reused, now);
+            let reset = feature.history.needs_reset(dispatch, sr_title_reset || reused, now);
             let safe_jitter = sanitize_jitter(jitter);
             let safe_scale = sanitize_mv_scale(scale);
             let (safe_pre, safe_delta) = sanitize_scalars(pre_exposure, frame_ms);
@@ -3039,8 +3298,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 map.set_pointer(c"WorldToViewMatrix", to_view.as_ptr().cast());
                 map.set_pointer(c"ViewToClipMatrix", to_clip.as_ptr().cast());
             }
-            if let Some((reactive_res, _)) = &reactive_bound {
-                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", reactive_res.as_raw());
+            let bias_mask_ptr = combined_mask_ptr
+                .or_else(|| (!use_mask_combine).then(|| reactive_bound.as_ref().map(|(r, _)| r.as_raw())).flatten());
+            if let Some(mask_ptr) = bias_mask_ptr {
+                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", mask_ptr);
                 map.set_u32(c"DLSS.Input.Bias.Current.Color.SubrectBase.X", 0);
                 map.set_u32(c"DLSS.Input.Bias.Current.Color.SubrectBase.Y", 0);
             } else {
@@ -3074,6 +3335,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         };
         if let Some((_, Some(before))) = &reactive_bound {
             crate::barriers::title_transition(list, reactive as usize, u32::MAX, 0x40, *before);
+        }
+        if let Some((_, Some(before))) = &transparency_bound {
+            crate::barriers::title_transition(list, transparency as usize, u32::MAX, 0x40, *before);
         }
         // NGX left the list in a state of its own.
         state.after_foreign(list);
@@ -3131,7 +3395,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     upscale,
                     vectors_scale: safe_scale,
                     jitter: safe_jitter,
-                    reset,
+                    // Always pass the title's own resets to Frame Generation even when
+                    // DLSS-SR suppressed a consecutive spurious reset (`46-ravana c4a593be`).
+                    reset: title_reset || reset,
                     planes,
                     fov,
                     depth_inverted,
@@ -3140,12 +3406,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 },
             );
         } else if rr {
+            reset_guard_forget();
             rr_broke("an evaluation failed");
         } else {
+            reset_guard_forget();
             once_failed("evaluating", result);
         }
     });
     if !ran {
+        reset_guard_forget();
         SKIPPED.fetch_add(1, Relaxed);
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -3729,5 +3998,70 @@ mod jitter_sign_tests {
         assert_eq!(resolve_upscaler(DEFAULT, |u| u == FSR || u == XESS), FSR);
         assert_eq!(resolve_upscaler(DEFAULT, |u| u == XESS), XESS);
         assert_eq!(resolve_upscaler(DEFAULT, |_| false), OWN);
+    }
+
+    #[test]
+    fn dlss_spurious_reset_guard_warms_up_three_then_suppresses_until_cut() {
+        use super::{ResetGuard, ResetSample, jitter_at, jitter_phase_of, jitter_phases};
+
+        let phases = jitter_phases(960, 1920).expect("32 phases at 2x scale");
+        assert_eq!(phases, 32);
+        for p in 0..phases {
+            let j = jitter_at(p);
+            assert_eq!(jitter_phase_of([j[0] as f32, j[1] as f32], phases), Some(p));
+        }
+        assert_eq!(jitter_phase_of([0.499, 0.499], phases), None);
+
+        let cam_at = |x: f32, yaw_deg: f32| {
+            let r = yaw_deg.to_radians();
+            let (s, c) = r.sin_cos();
+            crate::dlssfg::Camera {
+                matrix: [
+                    [c, 0.0, s, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [-s, 0.0, c, 0.0],
+                    [x, 0.0, 0.0, 1.0],
+                ],
+                near: 0.1,
+                far: 1000.0,
+                fov_degrees: 60.0,
+                aspect: 16.0 / 9.0,
+            }
+        };
+        let fov = 60.0f32.to_radians();
+        let make_sample = |dispatch: u64, phase: u32, x: f32, yaw: f32| {
+            let j = jitter_at(phase);
+            ResetSample::from_parts(
+                dispatch,
+                [1, 2, 3, 4],
+                [960, 540],
+                [1920, 1080],
+                [1000.0, 0.1],
+                fov,
+                true,
+                [j[0] as f32, j[1] as f32],
+                Some(cam_at(x, yaw)),
+            )
+            .expect("valid sample")
+        };
+
+        let mut g = ResetGuard::default();
+        // First 3 consecutive resets pass through as warm-up.
+        assert!(g.started(true, Some(make_sample(1, 0, 0.0, 0.0))));
+        assert!(g.started(true, Some(make_sample(2, 1, 0.5, 1.0))));
+        assert!(g.started(true, Some(make_sample(3, 2, 1.0, 2.0))));
+        // 4th and 5th consecutive matching resets (<= 3 units, <= 5 deg) are suppressed!
+        assert!(!g.started(true, Some(make_sample(4, 3, 2.0, 3.0))));
+        assert!(!g.started(true, Some(make_sample(5, 4, 3.0, 4.0))));
+        // Camera jump (40 units) triggers a true reset and restarts warm-up!
+        assert!(g.started(true, Some(make_sample(6, 5, 43.0, 4.0))));
+        assert!(g.started(true, Some(make_sample(7, 6, 43.5, 5.0))));
+        assert!(g.started(true, Some(make_sample(8, 7, 44.0, 6.0))));
+        assert!(!g.started(true, Some(make_sample(9, 8, 44.5, 7.0))));
+        // Sharp turn (> 5 deg) triggers a true reset!
+        assert!(g.started(true, Some(make_sample(10, 9, 44.5, 37.0))));
+        // Non-reset frame clears the run.
+        assert!(!g.started(false, None));
+        assert!(g.started(true, Some(make_sample(12, 11, 45.0, 37.0))));
     }
 }
