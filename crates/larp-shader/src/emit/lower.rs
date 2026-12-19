@@ -2844,6 +2844,10 @@ pub(super) struct Lower<'a> {
     pub(super) scan: Option<(u32, u32, Vec<bool>)>,
     /// Guest LDS dword allocation before translator wave-exchange scratch (`18-larpcity-neo #164`).
     guest_lds_words: Option<u32>,
+    /// Pre-lowering scalar-pressure predicate matching `opt.rs:2972` `OptProfile::Auto` tiers
+    /// so `half_unpack_block_local` activates on high-pressure `Auto` shaders without pinning
+    /// `OptProfile::AggressiveSinkRematWide` in `by_hash/profiles.rs` (V6-D3).
+    high_scalar_pressure: bool,
     /// Title LDS dword count paired with `GroupId`-derived IR values for OOB LDS clamping
     /// (`57-larp-more-better` `5c6340c`, W11D-4b).
     bounds: Option<(u32, HashSet<Value>)>,
@@ -9499,6 +9503,27 @@ impl<'a> Lower<'a> {
             alike = super::alike::find(p, x.st, &x.res.waterfall.reads);
         }
         let has_class_check = shared.has_class_check;
+        let vgprs = usize::from(x.native.vgprs);
+        let lds_bytes = s.lds_dwords.saturating_mul(4);
+        let max_loop_vphis = if (80..84).contains(&vgprs)
+            && super::by_hash::current_opt_profile() == super::by_hash::OptProfile::Auto
+        {
+            let loop_blocks = compute_in_loop_blocks(p);
+            (0..p.blocks.len())
+                .filter(|&b| loop_blocks[b])
+                .map(|b| {
+                    p.blocks[b]
+                        .phis
+                        .iter()
+                        .filter(|phi| matches!(phi.reg, Reg::V(_)))
+                        .count()
+                })
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let high_scalar_pressure = ir_high_scalar_pressure(vgprs, lds_bytes, max_loop_vphis);
         Lower {
             s,
             x,
@@ -9668,6 +9693,7 @@ impl<'a> Lower<'a> {
             gone_own: None,
             scan,
             guest_lds_words,
+            high_scalar_pressure,
             bounds,
             span: None,
             live_guards: HashMap::new(),
@@ -21275,15 +21301,22 @@ impl<'a> Lower<'a> {
 
     /// Whether `half_hsrc` / `packed_hsrc` should keep `packed_half` block-local without
     /// creating parallel `half` phis (`self.half_phis`) beside live `i32` phis: active on
-    /// `AllBlockLocal` pressure-relief profiles (`Aggressive*` / `AggressiveSinkRematWide`)
-    /// where pure-half joins are retyped in-place by `retype_packed_half_joins`/`retype_half_joins`.
+    /// `AllBlockLocal` pressure-relief profiles (`Aggressive*`) and on high-scalar-pressure
+    /// `OptProfile::Auto` shaders (matching `bitcode/opt.rs:2972-2995` thresholds, since DXIL
+    /// `ScalarPressure::analyze` cannot run on an unfinished `Module` mid-lowering).
     #[inline]
     fn half_unpack_block_local(&self) -> bool {
-        Self::half_unpack_block_local_for(super::by_hash::current_opt_profile())
+        Self::half_unpack_block_local_for(
+            super::by_hash::current_opt_profile(),
+            self.high_scalar_pressure,
+        )
     }
 
     #[inline]
-    fn half_unpack_block_local_for(profile: super::by_hash::OptProfile) -> bool {
+    fn half_unpack_block_local_for(
+        profile: super::by_hash::OptProfile,
+        high_scalar_pressure: bool,
+    ) -> bool {
         use super::by_hash::OptProfile;
         matches!(
             profile,
@@ -21291,7 +21324,7 @@ impl<'a> Lower<'a> {
                 | OptProfile::AggressiveRemat
                 | OptProfile::AggressiveSinkRemat
                 | OptProfile::AggressiveSinkRematWide
-        )
+        ) || (profile == OptProfile::Auto && high_scalar_pressure)
     }
 
     /// Native SM 6.2/6.6 `half` source `k` of a 16-bit VALU instruction,
@@ -29435,6 +29468,16 @@ mod w9d_phase1_tests {
     }
 }
 
+/// Pre-lowering scalar-pressure predicate mirroring `bitcode/opt.rs:2972` `OptProfile::Auto`
+/// tiers (`VERY_HIGH_PRESSURE_VGPRS = 84`, `EXTREME_LOOP_BACKEDGE_VGPRS = 80`,
+/// `HIGH_LDS_BYTES = 24 KiB` / `HIGH_LDS_VGPR_CLIFF = 72`).
+#[inline]
+fn ir_high_scalar_pressure(vgprs: usize, lds_bytes: u32, max_loop_vphis: usize) -> bool {
+    vgprs >= 84
+        || (max_loop_vphis > 0 && vgprs >= 80)
+        || (lds_bytes >= 24 * 1024 && vgprs >= 72)
+}
+
 #[cfg(test)]
 mod w9d_phase2_tests {
     use super::*;
@@ -29621,17 +29664,28 @@ mod w9d_phase2_tests {
     }
 
     #[test]
-    fn half_unpack_block_local_gates_only_all_block_local_profiles() {
+    fn half_unpack_block_local_gates_on_aggressive_or_high_pressure_auto() {
         use super::super::by_hash::OptProfile;
-        assert!(Lower::half_unpack_block_local_for(OptProfile::Aggressive));
-        assert!(Lower::half_unpack_block_local_for(OptProfile::AggressiveRemat));
-        assert!(Lower::half_unpack_block_local_for(OptProfile::AggressiveSinkRemat));
-        assert!(Lower::half_unpack_block_local_for(OptProfile::AggressiveSinkRematWide));
-        assert!(!Lower::half_unpack_block_local_for(OptProfile::Auto));
-        assert!(!Lower::half_unpack_block_local_for(OptProfile::Standard));
-        assert!(!Lower::half_unpack_block_local_for(OptProfile::BalancedSinkRematWide));
-        assert!(!Lower::half_unpack_block_local_for(OptProfile::NoHoistWide));
-        assert!(!Lower::half_unpack_block_local_for(OptProfile::WideLoads));
+        use super::ir_high_scalar_pressure;
+        for high in [false, true] {
+            assert!(Lower::half_unpack_block_local_for(OptProfile::Aggressive, high));
+            assert!(Lower::half_unpack_block_local_for(OptProfile::AggressiveRemat, high));
+            assert!(Lower::half_unpack_block_local_for(OptProfile::AggressiveSinkRemat, high));
+            assert!(Lower::half_unpack_block_local_for(OptProfile::AggressiveSinkRematWide, high));
+            assert!(!Lower::half_unpack_block_local_for(OptProfile::Standard, high));
+            assert!(!Lower::half_unpack_block_local_for(OptProfile::BalancedSinkRematWide, high));
+            assert!(!Lower::half_unpack_block_local_for(OptProfile::NoHoistWide, high));
+            assert!(!Lower::half_unpack_block_local_for(OptProfile::WideLoads, high));
+        }
+        assert!(!Lower::half_unpack_block_local_for(OptProfile::Auto, false));
+        assert!(Lower::half_unpack_block_local_for(OptProfile::Auto, true));
+
+        assert!(!ir_high_scalar_pressure(64, 0, 4));
+        assert!(!ir_high_scalar_pressure(80, 0, 0));
+        assert!(ir_high_scalar_pressure(80, 0, 1));
+        assert!(ir_high_scalar_pressure(84, 0, 0));
+        assert!(!ir_high_scalar_pressure(71, 24 * 1024, 0));
+        assert!(ir_high_scalar_pressure(72, 24 * 1024, 0));
     }
 
     #[test]
