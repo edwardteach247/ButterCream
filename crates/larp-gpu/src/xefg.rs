@@ -1378,11 +1378,28 @@ pub(crate) fn after_present() {
         r.mark_id(api, id, XELL_PRESENT_END, true);
     }
     // SAFETY: live XeFG handle and output struct.
-    unsafe { (api.last_status)(r.fg, &mut status) };
+    let status_code = unsafe { (api.last_status)(r.fg, &mut status) };
     r.cycle.advance();
     NEXT_ID.store(r.cycle.next_unused_id(), Relaxed);
     let sleep_window = r.cycle.sleep_window();
     COUNTS[PRESENTS].fetch_add(1, Relaxed);
+    if status_code != SUCCESS {
+        SHOWN_EACH.store(0, Relaxed);
+        static SAID_QUERY_FAIL: AtomicU64 = AtomicU64::new(0);
+        let n = SAID_QUERY_FAIL.fetch_add(1, Relaxed);
+        if n < 4 || n.is_multiple_of(256) {
+            tracing::warn!(
+                code = status_code,
+                count = n + 1,
+                "XeSS frame generation: last_status query failed; clearing observed state"
+            );
+        }
+        report();
+        for id in sleep_window {
+            running = sleep(api, &presenter_guard, running, id);
+        }
+        return;
+    }
     if status.frames_presented > 1 {
         COUNTS[WITH_GENERATED].fetch_add(1, Relaxed);
     }
