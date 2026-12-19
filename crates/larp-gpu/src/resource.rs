@@ -4887,15 +4887,50 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
     }
     S_OK
 }
+/// Validates a `D3D12_RANGE { Begin, End }` passed to `ID3D12Resource::Unmap`
+/// on a buffer (`W11C-10d` RT instance-ring consumer): rejects empty/zero
+/// (`ebx == 0`), inverted (`begin >= end`), or out-of-bounds (`end > width`)
+/// ranges, returning `Some((begin, end))` for valid written byte ranges.
+#[inline]
+fn parse_unmap_written_range(begin: usize, end: usize, width: u64) -> Option<(usize, usize)> {
+    let width = usize::try_from(width).ok()?;
+    if width == 0 || begin >= end || end > width {
+        return None;
+    }
+    Some((begin, end))
+}
+
 /// A texture's `ID3D12Resource::Unmap` after a CPU lock that may have written
 /// it is the title's statement that its memory holds new contents
-/// (`crate::texevents`); the written range is not used (the title passes none
-/// for textures). Note: this is a CPU write-lock unlock, not a GPU
-/// virtual-memory unmap — `PLACED_TEXTURES` eviction runs in [`placed_unmapped`]
-/// (called from `texevents::unmapped` on pager releases).
-extern "system" fn unmap(this: This, _sub: u32, _written: *const c_void) {
-    if resource(this).desc.dimension != BUFFER && !matches!(resource(this).backing, Backing::Handle(_)) {
+/// (`crate::texevents`); for non-handle buffers with a non-null `D3D12_RANGE`
+/// (e.g., `larp-recomp::rt_ring`'s exact `ebx * 64` RT instance-ring range),
+/// forwards the validated written byte subrange to `crate::wcheap::note_unmap_written`.
+/// Note: this is a CPU write-lock unlock, not a GPU virtual-memory unmap —
+/// `PLACED_TEXTURES` eviction runs in [`placed_unmapped`].
+extern "system" fn unmap(this: This, _sub: u32, written: *const c_void) {
+    let r = resource(this);
+    if matches!(r.backing, Backing::Handle(_)) {
+        return;
+    }
+    if r.desc.dimension != BUFFER {
         crate::texevents::object_unmapped(this);
+        return;
+    }
+    if written.is_null() {
+        return;
+    }
+    #[repr(C)]
+    struct D3d12WrittenRange {
+        begin: usize,
+        end: usize,
+    }
+    // SAFETY: D3D12 `ID3D12Resource::Unmap` passes either NULL or a valid
+    // `D3D12_RANGE { SIZE_T Begin; SIZE_T End; }` pointer (16 bytes on x64).
+    let range = unsafe { written.cast::<D3d12WrittenRange>().read_unaligned() };
+    if let Some((begin, end)) = parse_unmap_written_range(range.begin, range.end, r.desc.width) {
+        let addr = r.data() as usize;
+        let len = usize::try_from(r.desc.width).unwrap_or(0);
+        let _ = crate::wcheap::note_unmap_written(addr, len, begin, end);
     }
 }
 extern "system" fn resource_desc(this: This, out: *mut ResourceDesc) {
@@ -5615,5 +5650,20 @@ mod placed_unmap_evict_tests {
         rest.sort_unstable();
         assert_eq!(rest, vec![10, 20, 30]);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn parse_unmap_written_range_validates_rt_ring_subranges_and_bounds() {
+        const RING_BYTES: u64 = 128 * 1024;
+        // Zero-length (`ebx == 0` -> `Begin=0, End=0`) and inverted ranges rejected.
+        assert_eq!(parse_unmap_written_range(0, 0, RING_BYTES), None);
+        assert_eq!(parse_unmap_written_range(64, 64, RING_BYTES), None);
+        assert_eq!(parse_unmap_written_range(128, 64, RING_BYTES), None);
+        // Zero-width buffer or end past buffer width rejected.
+        assert_eq!(parse_unmap_written_range(0, 64, 0), None);
+        assert_eq!(parse_unmap_written_range(0, RING_BYTES as usize + 64, RING_BYTES), None);
+        // Exact `ebx * 64` RT instance-ring subrange accepted.
+        assert_eq!(parse_unmap_written_range(0, 320 * 64, RING_BYTES), Some((0, 20_480)));
+        assert_eq!(parse_unmap_written_range(0, RING_BYTES as usize, RING_BYTES), Some((0, RING_BYTES as usize)));
     }
 }
