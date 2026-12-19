@@ -103,6 +103,8 @@ const NAMES: [&str; 9] = [
     "BinkGoto",
 ];
 const CLOSE: usize = 0;
+/// `BinkDoFrame` in [`NAMES`].
+const DO_FRAME: usize = 3;
 
 type Export = extern "system" fn(*mut Movie, usize, usize, usize) -> usize;
 
@@ -197,12 +199,14 @@ fn skipped(movie: *mut Movie) -> bool {
             !looping || mode == Mode::All as u8
         };
         let skip = m.frames > 0 && wanted;
+        let primed = skip && prime(movie);
         tracing::info!(
             width = m.width,
             height = m.height,
             frames = m.frames,
             looping,
             skip,
+            primed,
             "Bink movie"
         );
         skip
@@ -217,6 +221,17 @@ fn skipped(movie: *mut Movie) -> bool {
         }
     }
     skip
+}
+
+/// Decodes a skipped `movie`'s first frame into its frame buffers once before
+/// putting it on its last frame so the title never renders zeroed YCbCr planes
+/// (which show up as a green flash on intro skip; `W11A++-15`, `60-vodka-rdna 62b88d0`).
+fn prime(movie: *mut Movie) -> bool {
+    if ORIGINALS[DO_FRAME].load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    forward(DO_FRAME, movie, 0, 0, 0);
+    true
 }
 
 extern "system" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
@@ -292,11 +307,16 @@ mod tests {
     }
 
     static CALLS: AtomicUsize = AtomicUsize::new(0);
+    static PRIMED: AtomicUsize = AtomicUsize::new(0);
     static CLOSED: AtomicUsize = AtomicUsize::new(0);
 
     extern "system" fn dll_wait(_: *mut Movie, _: usize, _: usize, _: usize) -> usize {
         CALLS.fetch_add(1, Ordering::Relaxed);
         7
+    }
+    extern "system" fn dll_do_frame(_: *mut Movie, _: usize, _: usize, _: usize) -> usize {
+        PRIMED.fetch_add(1, Ordering::Relaxed);
+        0
     }
     extern "system" fn dll_next(movie: *mut Movie, _: usize, _: usize, _: usize) -> usize {
         CALLS.fetch_add(1, Ordering::Relaxed);
@@ -338,6 +358,7 @@ mod tests {
         assert_eq!(wrap_with(Mode::All, dll, "BinkGetRects", 0x1000), 0x1000);
 
         let wait = bind(Mode::NotLooping, dll, "BinkWait", dll_wait);
+        let _do_frame = bind(Mode::NotLooping, dll, "BinkDoFrame", dll_do_frame);
         let next = bind(Mode::NotLooping, dll, "BinkNextFrame", dll_next);
         let close = bind(Mode::NotLooping, dll, "BinkClose", dll_close);
         let do_async = bind(Mode::NotLooping, dll, "BinkDoFrameAsyncMulti", dll_wait);
@@ -348,16 +369,19 @@ mod tests {
             0x2000
         );
 
-        // A movie that plays once is on its last frame at its first wait,
-        // and stays there; the DLL is not called until it is closed.
+        // A movie that plays once decodes frame 0 once to avoid a zeroed YCbCr
+        // green flash, is put on its last frame, and stays there; no other DLL
+        // export runs until it is closed.
         let mut intro = movie(300, 0);
         let intro_ptr: *mut Movie = &mut *intro;
         assert_eq!(wait(intro_ptr, 0, 0, 0), 0);
         assert_eq!((intro.frame_num, intro.last_frame_num), (300, 300));
+        assert_eq!(PRIMED.load(Ordering::Relaxed), 1);
         assert_eq!(do_async(intro_ptr, 0, 0, 0), 1);
         assert_eq!(next(intro_ptr, 0, 0, 0), 0);
         assert_eq!(intro.frame_num, 300);
         assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(PRIMED.load(Ordering::Relaxed), 1);
 
         // A looping one plays.
         let mut menu = movie(120, WILL_LOOP);
