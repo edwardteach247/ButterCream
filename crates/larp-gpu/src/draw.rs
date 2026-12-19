@@ -25031,7 +25031,13 @@ fn readable_buffer(
         let s = match (shadow.uploaded(), declared) {
             (_, true) => None,
             (true, false) => Some(Steady::Object),
-            (false, false) => Some(Steady::Held { writes: shadow.writes_stay() }),
+            // `W11A++-4` (`63-sixseven 627eb1b`, `fabionfsc` / `jgoyvaerts/larp-upstream`):
+            // only mark `writes: true` when this bind actually declared a storing UAV
+            // write, so an earlier SRV bind on the same slot cannot suppress later UAV
+            // write-range tracking in `Seen`.
+            (false, false) => Some(Steady::Held {
+                writes: shadow.writes_stay() && kind == ResourceType::Uav && stores,
+            }),
         };
         #[cfg(feature = "diagnostics")]
         {
@@ -25374,6 +25380,9 @@ fn readable_staged(
                     let list_id = list.id();
                     let ptr = std::sync::Arc::as_ptr(shadow) as usize;
                     if let Some(writes) = readable_cache.lookup_shadow(list_id, ptr) {
+                        if len != 0 && crate::host::async_compute_active() {
+                            list.note_held_range(shadow, address, len, false);
+                        }
                         return Some(Steady::Held { writes });
                     }
                     Some((list_id, ptr))
