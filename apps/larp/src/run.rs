@@ -324,8 +324,19 @@ pub fn run(
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
         if !larp_game::settings::title_lists(res.0, res.1) {
-            let legacy = if std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1") {
-                anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
+            let want_virtual_hud =
+                std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1");
+            if want_virtual_hud && series_s {
+                // `W11A++-16` (`L7-slaktarnvi fc59215`): warn and fall back to
+                // centered HUD instead of aborting on Series S + ultrawide.
+                tracing::warn!(
+                    width = res.0,
+                    height = res.1,
+                    "ultrawide HUD: LARP_EXPERIMENTAL_VIRTUAL_HUD requires Series X; falling back to centered HUD"
+                );
+                println!("resolution     ultrawide HUD: needs Series X profile; falling back to centered HUD");
+            }
+            let legacy = if want_virtual_hud && !series_s {
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
                     .context("HUD dimensions exceed supported texture limits")?;
                 let orig_bytes = load_verified_original(&mut original_cache, exe, source_hash)?;
@@ -479,6 +490,7 @@ pub fn run(
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
     if std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1")
+        && crate::hud_virtual::stage_address().is_some()
         && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
         && let Some(&output) = larp_core::NATIVE_OUTPUT.get()
         && crate::hooks::frame_reset_for_hud(image.base(), &mode)

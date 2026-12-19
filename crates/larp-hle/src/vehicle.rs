@@ -366,12 +366,46 @@ pub fn playing() -> bool {
     base != 0 && in_play(base)
 }
 
+/// The vehicle the local player was last seen driving (`0` = none), and the
+/// ped entity that drove it (`W11A++-16`, `62-linkoarts`). The seat manager's
+/// driver ref can flicker for a frame while the player is still at the wheel;
+/// requiring both `(veh, ped)` to match keeps driver controls rock-steady while
+/// still dropping immediately on character swap (`Jason <-> Lucia`) or exit.
+static DRIVER_OF: AtomicU64 = AtomicU64::new(0);
+static DRIVER_PED: AtomicU64 = AtomicU64::new(0);
+
+fn resolve_seat_with_persistence(
+    veh: Option<u64>,
+    ped: u64,
+    driver: bool,
+    model_type: Option<u32>,
+    driver_of: &AtomicU64,
+    driver_ped: &AtomicU64,
+) -> Seat {
+    let Some(veh) = veh else {
+        driver_of.store(0, Ordering::Relaxed);
+        driver_ped.store(0, Ordering::Relaxed);
+        return Seat::None;
+    };
+    if driver {
+        driver_of.store(veh, Ordering::Relaxed);
+        driver_ped.store(ped, Ordering::Relaxed);
+        classify_driver_seat(model_type)
+    } else if driver_of.load(Ordering::Relaxed) == veh && driver_ped.load(Ordering::Relaxed) == ped {
+        classify_driver_seat(model_type)
+    } else {
+        Seat::Passenger
+    }
+}
+
 /// Where the local player sits: none on foot, out of play, or when neither
 /// feature nor another reader ([`know_image`]) is on.
 pub fn seat() -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);
     let base = BASE.load(Ordering::Acquire);
     let seat = if base == 0 || !in_play(base) {
+        DRIVER_OF.store(0, Ordering::Relaxed);
+        DRIVER_PED.store(0, Ordering::Relaxed);
         Seat::None
     } else {
         // SAFETY: the 1.0.2.1 image's local player, then its entity state,
@@ -379,16 +413,22 @@ pub fn seat() -> Seat {
         unsafe {
             let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
             if !ptr_ok(player) {
+                DRIVER_OF.store(0, Ordering::Relaxed);
+                DRIVER_PED.store(0, Ordering::Relaxed);
                 Seat::None
             } else {
                 let handle = ((player + 0x9c) as *const u32).read_unaligned();
-                match vehicle_ped_is_in(base, player, handle) {
-                    None => Seat::None,
-                    Some(veh) if is_driver_of(base, veh, player) => {
-                        classify_driver_seat(vehicle_model_type(veh))
-                    }
-                    Some(_) => Seat::Passenger,
-                }
+                let veh = vehicle_ped_is_in(base, player, handle);
+                let driver = veh.is_some_and(|v| is_driver_of(base, v, player));
+                let model_type = veh.and_then(|v| vehicle_model_type(v));
+                resolve_seat_with_persistence(
+                    veh,
+                    player,
+                    driver,
+                    model_type,
+                    &DRIVER_OF,
+                    &DRIVER_PED,
+                )
             }
         }
     };
@@ -1000,5 +1040,49 @@ mod tests {
         arena[UI_FRONTEND_ACTIVE] = 1;
         // SAFETY: as above.
         assert!(unsafe { read_world_telemetry_in(base) }.is_none());
+    }
+
+    #[test]
+    fn driver_seat_persists_across_brief_seat_manager_gaps_for_same_vehicle_and_ped() {
+        let driver_of = AtomicU64::new(0);
+        let driver_ped = AtomicU64::new(0);
+        let car = 0x1000_0000;
+        let car2 = 0x2000_0000;
+        let jason = 0x3000_0000;
+        let lucia = 0x4000_0000;
+
+        // Confirmed driver of car -> persists across transient `driver == false` frame.
+        assert_eq!(
+            resolve_seat_with_persistence(Some(car), jason, true, Some(0), &driver_of, &driver_ped),
+            Seat::Driver
+        );
+        assert_eq!(
+            resolve_seat_with_persistence(Some(car), jason, false, Some(0), &driver_of, &driver_ped),
+            Seat::Driver
+        );
+        // Bike driver also keeps BikeDriver on transient read gap.
+        assert_eq!(
+            resolve_seat_with_persistence(Some(car), jason, false, Some(7), &driver_of, &driver_ped),
+            Seat::BikeDriver
+        );
+        // Character swap inside same car (`jason` -> `lucia`) must drop to Passenger.
+        assert_eq!(
+            resolve_seat_with_persistence(Some(car), lucia, false, Some(0), &driver_of, &driver_ped),
+            Seat::Passenger
+        );
+        // Different car must drop to Passenger.
+        assert_eq!(
+            resolve_seat_with_persistence(Some(car2), jason, false, Some(0), &driver_of, &driver_ped),
+            Seat::Passenger
+        );
+        // Exiting vehicle clears persistence so re-entering as passenger gives Passenger.
+        assert_eq!(
+            resolve_seat_with_persistence(None, jason, false, None, &driver_of, &driver_ped),
+            Seat::None
+        );
+        assert_eq!(
+            resolve_seat_with_persistence(Some(car), jason, false, Some(0), &driver_of, &driver_ped),
+            Seat::Passenger
+        );
     }
 }
