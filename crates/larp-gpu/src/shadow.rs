@@ -1253,6 +1253,22 @@ fn take_stored(held: &mut [u8], now: &[u8], from: usize, failed: &[(usize, usize
 static STORED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// `[from, to)` without the ranges of `skip`, in order.
+/// Exclude GPU-owned (`Owner::Taken`) bytes from a mirror refresh, keeping the
+/// common miss allocation-free via `regions::touches_taken` before querying
+/// `regions::taken_in` (`W12A-10`, `51-larp-battlemage 1c59951`, `Fuad`, GPL-3.0-or-later).
+#[inline]
+fn skip_taken(from: usize, to: usize, skip: &mut Vec<(usize, usize)>) {
+    if to > from && crate::regions::touches_taken(from, to - from) {
+        for (a, b) in crate::regions::taken_in(from, to) {
+            let lo = a.max(from);
+            let hi = b.min(to);
+            if lo < hi {
+                skip.push((lo, hi));
+            }
+        }
+    }
+}
+
 pub(crate) fn outside(from: usize, to: usize, skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     outside_ranges(&[(from, to)], skip)
 }
@@ -4589,7 +4605,7 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        let busy = if self.has_pending.load(Ordering::Acquire) {
+        let mut busy = if self.has_pending.load(Ordering::Acquire) {
             self.pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -4604,6 +4620,10 @@ impl Shadow {
             let left: usize = outside(from, to, busy.clone()).iter().map(|r| r.1 - r.0).sum();
             crate::askwhy::busy(to - from - left);
         }
+        // A merged refresh can span a taken buffer even when no view reads it.
+        // Split before final-range and write-watch accounting so a page with a
+        // taken hole is never marked fully copied (`W12A-10`).
+        skip_taken(from, to, &mut busy);
         // Diagnostics: the write-combined heap's bytes asked about, by
         // class (`crate::wcheap`).
         #[cfg(feature = "diagnostics")]
@@ -4618,21 +4638,10 @@ impl Shadow {
             }
         }
         if !busy.is_empty() {
-            // Around ranges shaders are writing: the gaps, each as below
-            // (in the world most submissions have such ranges; copying the
-            // gaps whole cost ~1 s per frame). `busy` is already sorted and
-            // disjoint from `Pending::overlaps_clamped`.
-            let mut gaps = Vec::new();
-            let mut at = from;
-            for (a, e) in busy {
-                if a > at {
-                    gaps.push((at, a));
-                }
-                at = at.max(e);
-            }
-            if at < to {
-                gaps.push((at, to));
-            }
+            // Around ranges shaders are writing or taken buffers own: the gaps,
+            // each as below (in the world most submissions have such ranges;
+            // copying the gaps whole cost ~1 s per frame).
+            let gaps = outside(from, to, busy);
             #[cfg(feature = "diagnostics")]
             {
                 GAPS[0].fetch_add(1, Ordering::Relaxed);
@@ -5074,7 +5083,15 @@ impl Shadow {
             return (0, 0, 0);
         };
         let busy = self.busy(from, to);
-        let free = outside_ranges(&ranges, busy);
+        let mut free = outside_ranges(&ranges, busy);
+        // Taken bytes are excluded from refreshes without being counted as
+        // pending shader writes in the exact-view tally (`W12A-10`).
+        let free_bytes: usize = free.iter().map(|r| r.1 - r.0).sum();
+        let mut taken = Vec::new();
+        skip_taken(from, to, &mut taken);
+        if !taken.is_empty() {
+            free = outside_ranges(&free, taken);
+        }
         let mut copied = 0;
         for &(lo, hi) in &free {
             // Final ranges there (`crate::finals`): taken once per
@@ -5102,7 +5119,6 @@ impl Shadow {
             }
         }
         let asked: usize = ranges.iter().map(|r| r.1 - r.0).sum();
-        let free_bytes: usize = free.iter().map(|r| r.1 - r.0).sum();
         (ranges.len(), copied, asked - free_bytes)
     }
 
@@ -11778,6 +11794,14 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         NULL_ASKS.fetch_add(1, Ordering::Relaxed);
         return None;
     }
+    // `W12A-10` (`51-larp-battlemage 1c59951`, `Fuad`, GPL-3.0-or-later):
+    // `lookup` already tried registered buffers. A loose mirror cannot serve
+    // a view whose reach enters a taken buffer, even if the window predates it.
+    // Refuse before recording use so callers can retry with the view's own size.
+    let (at, bytes) = window_reach(address, end, start + len, unsized_ask);
+    if crate::regions::touches_taken(at as usize, bytes as usize) {
+        return None;
+    }
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
         crate::host::note_used(&shadow.used);
@@ -11791,20 +11815,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     // DROP `LOOSE` BEFORE allocating D3D12 buffers/windows so other threads never
     // stall behind `CreateCommittedResource`/`CreatePlacedResource`!
     if let Some(shadow) = map.get(&(start, len)) {
-        // Every ask is checked here as when a window is made: a buffer
-        // taken since the window was made may lie in its reach (an ask
-        // without a length reads on to the window's end; a sized ask may
-        // start below the buffer and run into it).
-        let (at, bytes) = window_reach(address, end, start + len, unsized_ask);
-        if crate::regions::touches_taken(at as usize, bytes as usize) {
-            crate::regions::ask_reaches_taken(
-                address as usize,
-                bytes as usize,
-                start as usize,
-                len as usize,
-                std::panic::Location::caller(),
-            );
-        }
         note(shadow);
         return Some(shadow.clone());
     }
@@ -11832,12 +11842,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         crate::descriptor::stage::changed(start, start + len);
         return Some(fresh);
     }
-    // Partly over a taken buffer (`crate::wcheap`): reached only when the
-    // ask `[address, end)` itself meets it, so the window could not be
-    // clamped clear of it (`window_clear_of_taken`). Mirrored as any window,
-    // its bytes there title memory's (counted), and it keeps mirroring that
-    // range (`skip_taken` false). Only an ask whose reach meets the taken
-    // buffer is said as an error.
+    // The aligned padding may still overlap a taken buffer (mirror refreshes
+    // leave holes there via `skip_taken`). Keep the diagnostic and refuse if
+    // ownership raced into `[at, at + bytes)` after the early check above.
     if over_taken {
         crate::regions::window_over_taken(
             address as usize,
@@ -11846,7 +11853,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
             len as usize,
             std::panic::Location::caller(),
         );
-        let (at, bytes) = window_reach(address, end, start + len, unsized_ask);
         if crate::regions::touches_taken(at as usize, bytes as usize) {
             crate::regions::ask_reaches_taken(
                 address as usize,
@@ -11855,6 +11861,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
                 len as usize,
                 std::panic::Location::caller(),
             );
+            return None;
         }
     }
     // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
@@ -13860,5 +13867,51 @@ mod shadow_dir_tests {
         assert_eq!(super::next_watch_streak(2, 2, 4), 0);
         assert_eq!(super::next_watch_streak(1, 0, 16), 0);
         assert_eq!(pack_watch_since(500, super::next_watch_streak(2, 3, 4)), WATCH_UNAVAILABLE);
+    }
+
+    #[test]
+    fn mirror_refresh_preserves_taken_bytes_and_copies_every_gap() {
+        const BASE: usize = 0x7e00_0200_0000;
+        let gaps = |a, b| {
+            let mut skip = Vec::new();
+            super::skip_taken(BASE + a, BASE + b, &mut skip);
+            if skip.is_empty() {
+                assert_eq!(skip.capacity(), 0, "miss must stay allocation-free");
+            }
+            super::outside(BASE + a, BASE + b, skip)
+                .into_iter()
+                .map(|(lo, hi)| (lo - BASE, hi - BASE))
+                .collect::<Vec<_>>()
+        };
+        assert!(crate::regions::take(BASE + 10, 10));
+        assert!(crate::regions::take(BASE + 30, 10));
+        assert_eq!(gaps(20, 30), [(20, 30)]);
+        assert!(gaps(12, 18).is_empty());
+        assert_eq!(gaps(15, 25), [(20, 25)]);
+        assert_eq!(gaps(5, 15), [(5, 10)]);
+        assert_eq!(gaps(5, 25), [(5, 10), (20, 25)]);
+        assert_eq!(gaps(5, 45), [(5, 10), (20, 30), (40, 45)]);
+        assert!(crate::regions::untake(BASE + 10).is_some());
+        assert!(crate::regions::untake(BASE + 30).is_some());
+        assert_eq!(gaps(5, 45), [(5, 45)]);
+    }
+
+    #[test]
+    fn loose_refuses_taken_reach_before_window_allocation() {
+        let ask = 0x7e00_0300_1000u64;
+        let taken_start = ask + 128;
+        assert!(crate::regions::take(taken_start as usize, 64));
+        super::insert(
+            0xC10A_0001,
+            taken_start,
+            64,
+            super::Registered::Taken { initial_data: false, ring: false },
+        );
+        // Sized ask crossing into a live taken buffer must return None.
+        assert!(super::loose(ask, ask + 256, false).is_none());
+        // Unsized ask landing inside a live taken buffer must return None.
+        assert!(super::loose(taken_start, taken_start + 1, true).is_none());
+        super::unregister(0xC10A_0001, taken_start);
+        assert!(crate::regions::untake(taken_start as usize).is_some());
     }
 }
