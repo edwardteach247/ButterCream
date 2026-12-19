@@ -13875,6 +13875,13 @@ fn try_wg_rt_triangles(l: &HostList, specs: &[megakernel::TriangleSpec]) -> bool
     }
 }
 
+/// Dispatches one thread per triangle corner while keeping thread 0 alive to
+/// write the header of an empty geometry (`67-moist-larp ad520c41`).
+#[inline]
+fn triangle_copy_groups(triangles: u32) -> u32 {
+    triangles.saturating_mul(3).div_ceil(64).clamp(1, MOST_GROUPS)
+}
+
 /// Records [`TRIANGLES`] (or `V3-6.3` Work Graph / `V3-6.2` batched `TRIANGLES_MEGA` when active) for each
 /// bottom level of `writes` (its job in `jobs`, its range), from the geometry descriptions
 /// as the build takes them (the decoded indices and positions in place of the console's formats).
@@ -13995,7 +14002,7 @@ fn write_copies(
                 let (vb, vbias) = copy_view(any);
                 let (ib, ibias) = copy_view(if index_size != 0 && t.IndexBuffer != 0 { t.IndexBuffer } else { any });
                 let (tf, tbias) = if t.Transform3x4 != 0 { copy_view(t.Transform3x4) } else { (copies.gpu, 0) };
-                let groups = triangles.div_ceil(64).clamp(1, MOST_GROUPS);
+                let groups = triangle_copy_groups(triangles);
                 let constants = [
                     triangles,
                     first,
@@ -15007,7 +15014,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// format the build takes: the decoded format 16 is R32G32B32_FLOAT), indices at `ibias` into
 /// t1 (2 or 4 bytes; 0: none, the vertices in threes), the Transform3x4 at `tbias` into t2
 /// (when `transform`), into u0 from the range's start. Vectorized `Load2`/`Load3`, constant
-/// reciprocals, and loop-hoisted 3x4 transform (`W9C-5` / `41-allan 51dd661`).
+/// reciprocals, loop-hoisted 3x4 transform (`W9C-5` / `41-allan 51dd661`), and one corner per
+/// thread (`67-moist-larp ad520c41`).
 const TRIANGLES: &str = r"
 cbuffer C : register(b0) {
     uint triangles; uint first; uint geometry; uint geometries;
@@ -15061,16 +15069,14 @@ float3 vertex(uint v) {
     if (format == 51u) return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), 0.0);
     return float3(0.0, 0.0, 0.0);
 }
-uint3 tri_indices(uint t) {
-    uint k = 3u * t;
-    if (index_size == 0u) return uint3(k, k + 1u, k + 2u);
+uint index_of(uint k) {
+    if (index_size == 0u) return k;
     if (index_size == 2u) {
         uint a = ibias + 2u * k;
-        uint2 w = ib.Load2(a & ~3u);
-        if ((a & 2u) == 0u) return uint3(w.x & 0xFFFFu, w.x >> 16u, w.y & 0xFFFFu);
-        return uint3(w.x >> 16u, w.y & 0xFFFFu, w.y >> 16u);
+        uint w = ib.Load(a & ~3u);
+        return ((a & 2u) == 0u) ? (w & 0xFFFFu) : (w >> 16u);
     }
-    return ib.Load3(ibias + 4u * k);
+    return ib.Load(ibias + 4u * k);
 }
 float3 placed(float3 p, float4 r0, float4 r1, float4 r2) {
     if (transform == 0u) return p;
@@ -15086,21 +15092,16 @@ void main(uint3 id : SV_DispatchThreadID) {
     float4 r0 = float4(0.0, 0.0, 0.0, 0.0);
     float4 r1 = float4(0.0, 0.0, 0.0, 0.0);
     float4 r2 = float4(0.0, 0.0, 0.0, 0.0);
-    if (transform != 0u) {
+    uint corners = 3u * triangles;
+    if (transform != 0u && id.x < corners) {
         r0 = asfloat(tf.Load4(tbias));
         r1 = asfloat(tf.Load4(tbias + 16u));
         r2 = asfloat(tf.Load4(tbias + 32u));
     }
-    uint area = 4u * (geometries + 2u);
-    for (uint t = id.x; t < triangles; t += threads) {
-        uint3 idx = tri_indices(t);
-        float3 p0 = placed(vertex(idx.x), r0, r1, r2);
-        float3 p1 = placed(vertex(idx.y), r0, r1, r2);
-        float3 p2 = placed(vertex(idx.z), r0, r1, r2);
-        uint at = area + 36u * (first + t);
-        outb.Store3(at, asuint(p0));
-        outb.Store3(at + 12u, asuint(p1));
-        outb.Store3(at + 24u, asuint(p2));
+    uint area = 4u * (geometries + 2u) + 36u * first;
+    for (uint k = id.x; k < corners; k += threads) {
+        float3 p = placed(vertex(index_of(k)), r0, r1, r2);
+        outb.Store3(area + 12u * k, asuint(p));
     }
 }
 ";
@@ -16775,10 +16776,20 @@ mod live_parts_tests {
         assert_ne!(geoms[2].Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0, 0);
         assert_eq!(geoms[3].Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0, 0);
 
-        let loop_pos = TRIANGLES.find("for (uint t = id.x;").expect("triangle loop present");
+        let loop_pos = TRIANGLES.find("for (uint k = id.x;").expect("corner loop present");
         let (before_loop, in_loop) = TRIANGLES.split_at(loop_pos);
+        assert!(before_loop.contains("if (transform != 0u && id.x < corners)"));
         assert_eq!(before_loop.matches("tf.Load4(").count(), 3);
         assert_eq!(in_loop.matches("tf.Load4(").count(), 0);
+    }
+
+    #[test]
+    fn triangle_dispatch_covers_each_corner_and_keeps_the_empty_header() {
+        use super::{MOST_GROUPS, triangle_copy_groups};
+        for (triangles, groups) in [(0, 1), (21, 1), (22, 2), (42, 2), (43, 3), (64, 3), (65, 4)] {
+            assert_eq!(triangle_copy_groups(triangles), groups, "{triangles} triangles");
+        }
+        assert_eq!(triangle_copy_groups(64 * MOST_GROUPS / 3 + 1), MOST_GROUPS);
     }
 
     #[test]
