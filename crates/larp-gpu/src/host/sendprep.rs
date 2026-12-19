@@ -627,9 +627,11 @@ impl<T> SpscSubmitRing<T> {
 
     /// Consumes the ring and splits it into exclusive producer and consumer halves.
     pub(crate) fn split(self) -> (SpscSubmitProducer<T>, SpscSubmitConsumer<T>) {
+        let head = self.head.0.load(Relaxed);
+        let tail = self.tail.0.load(Relaxed);
         let ring = Arc::new(self);
-        let producer = SpscSubmitProducer { ring: Arc::clone(&ring), head_cache: 0 };
-        let consumer = SpscSubmitConsumer { ring, tail_cache: 0 };
+        let producer = SpscSubmitProducer { ring: Arc::clone(&ring), head_cache: head };
+        let consumer = SpscSubmitConsumer { ring, tail_cache: tail };
         (producer, consumer)
     }
 
@@ -692,10 +694,10 @@ impl<T> SpscSubmitProducer<T> {
     #[inline]
     pub(crate) fn try_push(&mut self, value: T) -> Result<(), T> {
         let tail = self.ring.tail.0.load(Relaxed);
-        if tail.wrapping_sub(self.head_cache) == self.ring.cap {
+        if tail.wrapping_sub(self.head_cache) >= self.ring.cap {
             // Synchronize with consumer's `Release` store to `head` before reusing slot.
             self.head_cache = self.ring.head.0.load(Acquire);
-            if tail.wrapping_sub(self.head_cache) == self.ring.cap {
+            if tail.wrapping_sub(self.head_cache) >= self.ring.cap {
                 return Err(value);
             }
         }

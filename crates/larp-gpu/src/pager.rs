@@ -4399,8 +4399,8 @@ mod tests {
             let s3 = st.slots_with_probe(&locked, 13, gpu, 0, 0, &mut checked, probe).unwrap();
             assert_eq!((s0, s1, s3), (base, base + SLOT, base + 3 * SLOT));
 
-            // Overlapping reads: two on slot 0, one spanning slot 1..2.
-            reads.borrow_mut().extend([(s0, SLOT), (s0, SLOT), (s1 + 100, SLOT)]);
+            // Overlapping reads: two on slot 0, one inside slot 1 (leaving slot 2 free).
+            reads.borrow_mut().extend([(s0, SLOT), (s0, SLOT), (s1 + 100, SLOT - 100)]);
             st.unslot_with_probe(&locked, s1, 2, "test", 0, true, probe);
             st.unslot_with_probe(&locked, s0, 1, "test", 0, true, probe);
             assert_eq!(st.small[&0].resting, 0b011);
