@@ -21,6 +21,9 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::{GUID, Interface};
 
+#[path = "xepacing.rs"]
+mod xepacing;
+
 type Handle = *mut c_void;
 type LogFn = unsafe extern "C" fn(*const c_char, u32, *mut c_void);
 
@@ -366,6 +369,7 @@ fn load() -> Result<Api, String> {
     if unlock_asked() {
         unlock(fg.cast());
     }
+    xepacing::install(fg.cast());
     let find = |m, name: &CStr| -> Result<usize, String> {
         // SAFETY: loaded module and NUL-terminated export name.
         unsafe { GetProcAddress(m, name.as_ptr().cast()) }
@@ -1240,13 +1244,17 @@ pub(crate) fn tag(
     let (view, projection) = input
         .camera
         .map_or((IDENTITY, IDENTITY), |(v, p)| (flat(v), flat(p)));
-    let frame_ms = if pipelined && active_ms > 0.0 {
+    let paced_ms = xepacing::render_time_ms();
+    let frame_ms = if paced_ms > 0.0 {
+        frame_render_time_ms(paced_ms as f32)
+    } else if pipelined && active_ms > 0.0 {
         active_ms
     } else if r.enabled {
         elapsed_frame_ms(r.last_present, now)
     } else {
         0.0
     };
+    xepacing::note_fed_frame_time(f64::from(frame_ms));
     let constants = FrameConstants {
         view,
         projection,
@@ -1378,11 +1386,28 @@ pub(crate) fn after_present() {
         r.mark_id(api, id, XELL_PRESENT_END, true);
     }
     // SAFETY: live XeFG handle and output struct.
-    unsafe { (api.last_status)(r.fg, &mut status) };
+    let status_code = unsafe { (api.last_status)(r.fg, &mut status) };
     r.cycle.advance();
     NEXT_ID.store(r.cycle.next_unused_id(), Relaxed);
     let sleep_window = r.cycle.sleep_window();
     COUNTS[PRESENTS].fetch_add(1, Relaxed);
+    if status_code != SUCCESS {
+        SHOWN_EACH.store(0, Relaxed);
+        static SAID_QUERY_FAIL: AtomicU64 = AtomicU64::new(0);
+        let n = SAID_QUERY_FAIL.fetch_add(1, Relaxed);
+        if n < 4 || n.is_multiple_of(256) {
+            tracing::warn!(
+                code = status_code,
+                count = n + 1,
+                "XeSS frame generation: last_status query failed; clearing observed state"
+            );
+        }
+        report();
+        for id in sleep_window {
+            running = sleep(api, &presenter_guard, running, id);
+        }
+        return;
+    }
     if status.frames_presented > 1 {
         COUNTS[WITH_GENERATED].fetch_add(1, Relaxed);
     }
