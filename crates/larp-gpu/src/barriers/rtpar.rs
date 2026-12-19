@@ -376,6 +376,9 @@ fn settled_global(
     has_dispatch_rays: bool,
     graph_on: bool,
 ) -> Global {
+    if graph_on && held_top && !next_is_tlas_build_only && has_dispatch_rays {
+        return post_global(syncs, is_compute);
+    }
     let raw = raw_post_global(syncs, is_compute);
     if graph_on {
         super::graph::narrow_rtas_sync(
