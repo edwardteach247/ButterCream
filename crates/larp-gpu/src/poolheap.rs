@@ -2528,6 +2528,28 @@ fn page_entries_alias(va_a: usize, s_a: usize, e_a: usize, va_b: usize, s_b: usi
     va_a != va_b || (s_a < e_b && s_b < e_a)
 }
 
+/// Concise release-safe `INFO` summary emitted every 5 s when `LARP_LITE_DIAG=1`.
+pub(crate) fn report_lite() {
+    let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].load(Relaxed));
+    tracing::info!(
+        "lite-diag poolheap (on: {}): layouts {}, last {} members ({} MB own -> {} MB heap), placed tex/buf/twin {}/{}/{}, fallback late/unlike/refused {}/{}/{}, evicted {} ({} MB), unevicted {}",
+        u8::from(crate::cardmem::share_pool()),
+        c[LAID_OUT],
+        LAST[0].load(Relaxed),
+        LAST[1].load(Relaxed) >> 20,
+        LAST[2].load(Relaxed) >> 20,
+        c[PLACED_TEXTURES],
+        c[PLACED_BUFFERS],
+        c[PLACED_TWINS],
+        c[LATE],
+        c[UNLIKE],
+        c[REFUSED],
+        c[EVICTED],
+        c[EVICTED_BYTES] >> 20,
+        c[NOT_EVICTED],
+    );
+}
+
 /// The diagnostics report's line.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {

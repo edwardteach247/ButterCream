@@ -73,6 +73,20 @@ const QUEUE_CAP: usize = 8192;
 
 static DROPPED_LINES: AtomicU64 = AtomicU64::new(0);
 static FLUSH_TX: OnceLock<SyncSender<LogMsg>> = OnceLock::new();
+static LITE_DIAG: OnceLock<bool> = OnceLock::new();
+
+/// Parses truthy `LARP_LITE_DIAG` values (strictly `false` when unset/empty/`0`).
+pub fn parse_lite_diag_flag(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON"))
+}
+
+/// Opt-in lightweight diagnostic summary mode (`LARP_LITE_DIAG=1`).
+/// Strictly disabled by default so plain release builds pay zero extra work
+/// (cached once via `OnceLock`, checked only on 5 s periodic reports / startup).
+#[inline(always)]
+pub fn lite_diag() -> bool {
+    *LITE_DIAG.get_or_init(|| parse_lite_diag_flag(std::env::var("LARP_LITE_DIAG").ok().as_deref()))
+}
 
 enum LogMsg {
     Line(Vec<u8>),
@@ -229,7 +243,7 @@ pub fn init() {
 
 #[cfg(test)]
 mod tests {
-    use super::flush_bounded;
+    use super::{flush_bounded, parse_lite_diag_flag};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -237,5 +251,16 @@ mod tests {
         let t0 = Instant::now();
         flush_bounded(Duration::from_millis(50));
         assert!(t0.elapsed() < Duration::from_millis(250));
+    }
+
+    #[test]
+    fn lite_diag_defaults_off_and_accepts_truthy_values() {
+        assert!(!parse_lite_diag_flag(None));
+        assert!(!parse_lite_diag_flag(Some("")));
+        assert!(!parse_lite_diag_flag(Some("0")));
+        assert!(!parse_lite_diag_flag(Some("false")));
+        assert!(parse_lite_diag_flag(Some("1")));
+        assert!(parse_lite_diag_flag(Some("true")));
+        assert!(parse_lite_diag_flag(Some(" ON ")));
     }
 }

@@ -5982,7 +5982,11 @@ fn create() -> windows::core::Result<Host> {
                         D3D12_GPU_BASED_VALIDATION_FLAGS_DISABLE_STATE_TRACKING,
                     );
                 }
-                tracing::debug!("D3D12 debug layer: GPU-based validation on (LARP_D3D12_GBV)");
+                if larp_core::logging::lite_diag() {
+                    tracing::info!("D3D12 debug layer: GPU-based validation on (LARP_D3D12_GBV)");
+                } else {
+                    tracing::debug!("D3D12 debug layer: GPU-based validation on (LARP_D3D12_GBV)");
+                }
             }
         }
         // Device-removed data (`W11E++-1` / `47-clancy-larp ffbf0bb`):
@@ -35775,6 +35779,11 @@ impl Meter {
             crate::shadow::memory_line();
             crate::barriers::loom_second(frames_5s);
             crate::vrs::cache_report(frames_5s);
+            if larp_core::logging::lite_diag()
+                && let Some(h) = host()
+            {
+                h.log_lite_summary();
+            }
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
@@ -38161,6 +38170,55 @@ impl Host {
             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
         };
         Some([all(&own), all(&shared)])
+    }
+
+    /// Concise 5-second `INFO` memory/VRAM/alias-pool summary emitted only when
+    /// `LARP_LITE_DIAG=1` is opted in on a plain release build (never walks the
+    /// process address map and skips all `debug!` diagnostic counters).
+    pub(crate) fn log_lite_summary(&self) {
+        use windows_sys::Win32::System::ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        };
+        use windows_sys::Win32::System::SystemInformation::{
+            GlobalMemoryStatusEx, MEMORYSTATUSEX,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mb = |v: u64| v as f64 / (1 << 20) as f64;
+        let mut pmc = PROCESS_MEMORY_COUNTERS {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: our own process handle and properly sized output struct.
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) };
+        // SAFETY: plain POD struct filled in by Win32.
+        let mut ms: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        ms.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: properly sized output struct.
+        unsafe { GlobalMemoryStatusEx(&mut ms) };
+        if let Some([own, shared]) = self.video_memory_groups() {
+            tracing::info!(
+                "lite-diag vram: local {} MB / budget {} MB (avail {} MB, resv {} MB); shared {} MB / budget {} MB (avail {} MB)",
+                own[1] >> 20,
+                own[0] >> 20,
+                own[2] >> 20,
+                own[3] >> 20,
+                shared[1] >> 20,
+                shared[0] >> 20,
+                shared[2] >> 20,
+            );
+        }
+        let tex_n = crate::resource::HOST_TEXTURES[0].load(Ordering::Relaxed);
+        let tex_b = crate::resource::HOST_TEXTURES[1].load(Ordering::Relaxed);
+        tracing::info!(
+            "lite-diag memory: private {:.0} MB (working {:.0} MB; system free {:.0} MB, commit left {:.0} MB); host textures {} ({:.0} MB)",
+            mb(pmc.PagefileUsage as u64),
+            mb(pmc.WorkingSetSize as u64),
+            mb(ms.ullAvailPhys),
+            mb(ms.ullAvailPageFile),
+            tex_n,
+            mb(tex_b),
+        );
+        crate::poolheap::report_lite();
     }
 
     /// Logs [`Self::video_memory_groups`], with `when` it is said.
