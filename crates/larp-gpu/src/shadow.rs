@@ -9502,7 +9502,6 @@ fn insert_entry<S>(
     }
 }
 
-#[cfg(test)]
 /// Lets go of a host copy via kind-aware retirement (`W12A-5a`, `47-clancy-larp 58d6dbf`):
 /// waits for every live command list on AMD (`LARP_RETIRE_HOLD_HEAPS`), while
 /// going straight to `retire_release` (`larp-reaper`) at zero extra cost on NVIDIA/Intel.
@@ -9511,6 +9510,7 @@ pub(crate) fn retire_copy(shadow: Arc<Shadow>) {
     crate::host::retire_as_release(crate::host::Retiring::CopyHeap, bytes, shadow);
 }
 
+#[cfg(test)]
 fn unregister_from<'a, S: 'a>(
     lock: impl FnOnce() -> std::sync::RwLockWriteGuard<'a, BTreeMap<(u64, usize), Entry<S>>>,
     resource: usize,
