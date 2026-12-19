@@ -3600,7 +3600,21 @@ fn tune_dynamic_worker_limit(total_workers: usize) -> usize {
     let offline = OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
     let next = match memory_headroom() {
         Some((commit, phys)) => {
-            let next = aimd_next_worker_limit(cur, max_w, commit, phys, offline);
+            let aimd = aimd_next_worker_limit(cur, max_w, commit, phys, offline);
+            let next = if offline {
+                aimd
+            } else {
+                warm::boost_target(
+                    aimd,
+                    max_w,
+                    HOLD.load(Ordering::Relaxed),
+                    explicit_workers_set(),
+                    !amd_host() && !crate::vendor::is_intel_native(),
+                    super::blobs::MADE.load(Ordering::Relaxed),
+                    Some((commit, phys)),
+                    crate::cardmem::room().1,
+                )
+            };
             if next != cur {
                 DYNAMIC_WORKER_LIMIT.store(next, Ordering::Release);
                 tracing::debug!(
@@ -5419,6 +5433,16 @@ fn apply_cautious_workers(
 
 static IN_PLAY_WORKERS: AtomicUsize = AtomicUsize::new(2);
 
+fn explicit_workers_set() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    *SET.get_or_init(|| {
+        std::env::var_os("LARP_PIPELINE_WORKERS")
+            .or_else(|| std::env::var_os("LARP_PRELOAD_THREADS"))
+            .or_else(|| std::env::var_os("LARP_PRELOAD_CPU"))
+            .is_some()
+    })
+}
+
 /// Starts the workers ([`worker_count`]) plus the dedicated `urgent-blob`
 /// cached-blob loader lane on first use.
 fn workers() -> bool {
@@ -5427,10 +5451,7 @@ fn workers() -> bool {
         guard_start();
         let mut running = false;
         let logical = crate::cpus::usable();
-        let explicit_workers = std::env::var_os("LARP_PIPELINE_WORKERS")
-            .or_else(|| std::env::var_os("LARP_PRELOAD_THREADS"))
-            .or_else(|| std::env::var_os("LARP_PRELOAD_CPU"))
-            .is_some();
+        let explicit_workers = explicit_workers_set();
         let vendor = crate::host::host().and_then(|h| h.adapter_vendor());
         let ram_mib = crate::host::total_physical_ram().map(|b| b >> 20);
         let offline = OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
