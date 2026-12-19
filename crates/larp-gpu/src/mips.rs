@@ -896,6 +896,39 @@ fn missing_pieces(shape: &Shape, new: (u32, u32), done: &[u16]) -> usize {
     missing_in_range(done, (new.0, new.1.min(layout.desc.mips)), slices)
 }
 
+/// A failed growth can leave the shown texture coarser than the target.
+/// A partial first upload can lack pieces even at the expected base.
+/// Only a complete, unshifted 2D read can supply extra levels here.
+/// A queued predecessor can still fail while we detile, so [`record_pieces`]
+/// keeps the original delta until every replacement piece is present.
+fn read_levels(r: &Record, c: &Change, shape: &Shape, offset: u64, len: usize) -> (u32, u32) {
+    let layout = shape.layout();
+    if offset == 0
+        && len as u64 >= layout.size
+        && r.range.kind == Kind::InPlace
+        && !r.range.shifted
+        && !c.found
+        && c.new.0 < c.new.1
+        && c.new.1 < layout.desc.mips
+        && layout.desc.dimension == larp_formats::texture::Dimension::Tex2d
+        && (!r.shown_whole
+            || r.shown.as_ref().is_none_or(|(base, ..)| *base > c.new.1)
+            || r.changes.front().is_some_and(|front| front.id != c.id))
+    {
+        return (c.first, layout.desc.mips);
+    }
+    c.new
+}
+
+fn record_pieces(c: &mut Change, new: (u32, u32), slices: u32, pieces: Vec<(u32, u32)>) {
+    // Only a slice belonging to this layout can grow the masks or
+    // satisfy the requested-level test at publication.
+    mark_pieces(&mut c.done, pieces.into_iter().filter(|&(_, slice)| slice < slices));
+    if new.1 > c.new.1 && missing_in_range(&c.done, new, slices) == 0 {
+        c.new = new;
+    }
+}
+
 /// A change of a handle's level set ([`hand_out`], [`set_levels`]).
 struct Change {
     /// Its number in the handle's changes.
@@ -2508,13 +2541,15 @@ pub fn landed(into: Destination, ok: bool) {
         let id = b.change?;
         let cpu = r.range.cpu_read;
         let origin = (r.range.kind, r.range.shifted);
-        let c = r.changes.iter_mut().find(|c| c.id == id)?;
-        if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
-            let image = (r.range.shifted && c.first > 0).then_some((r.key, c.first));
+        let c_ref = r.changes.iter().find(|c| c.id == id)?;
+        if let (Some(shape), Some(hosted), false) = (c_ref.shape.clone(), c_ref.hosted.clone(), b.failed) {
+            let new = read_levels(r, c_ref, &shape, b.offset, b.memory.len);
+            let image = (r.range.shifted && c_ref.first > 0).then_some((r.key, c_ref.first));
             let content = r.range.content;
-            return Some((b, Work::Change { id, shape, hosted, new: c.new, cpu, image, origin, content }));
+            return Some((b, Work::Change { id, shape, hosted, new, cpu, image, origin, content }));
         }
         // (Nothing to detile: the change goes on without it.)
+        let c = r.changes.iter_mut().find(|c| c.id == id)?;
         c.open -= 1;
         advance(&mut m.store, &mut m.prewarm_hosted, handle, r);
         None
@@ -2612,7 +2647,7 @@ pub fn landed(into: Destination, ok: bool) {
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
         let layout = shape.layout();
         let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-        mark_pieces(&mut c.done, d.done.into_iter().filter(|&(_, slice)| slice < slices));
+        record_pieces(c, new, slices, d.done);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
         advance(&mut m.store, &mut m.prewarm_hosted, handle, r);
@@ -6652,5 +6687,90 @@ mod paced_tests {
             missing_in_range(&done, (0, u32::MAX), SLICES),
             (u32::MAX as usize - 2) * SLICES as usize
         );
+    }
+
+    #[test]
+    fn full_read_repairs_an_incomplete_initial_texture_at_the_expected_base() {
+        use super::{Change, Hashes, Kind, PieceMasks, Range, Record, missing_pieces, read_levels, record_pieces};
+        use std::collections::{BTreeMap, VecDeque};
+
+        for slices in [1u32, 2] {
+            let key = [3, 0, 0, 0, 64, 0, 64, (7 << 16) | slices, 28, 1, 0, 1, 0, 0];
+            let Some(shape) = crate::texevents::handle_shape(&key, 0) else { return };
+            let layout = shape.layout();
+            let levels = layout.desc.mips;
+            let bytes = layout.size as usize;
+            let delta = (1, 3);
+            let mut r = Record {
+                range: Range {
+                    kind: Kind::InPlace,
+                    texinfo: 0,
+                    class: 0,
+                    desc: key,
+                    first: 1,
+                    size: layout.size,
+                    cpu_read: false,
+                    shifted: false,
+                    content: None,
+                    slot: None,
+                },
+                key,
+                shown: None,
+                shown_name: None,
+                shown_whole: false,
+                shown_hashes: None,
+                target: 1,
+                changes: VecDeque::from([Change {
+                    id: 1,
+                    first: 1,
+                    new: delta,
+                    shape: Some(shape.clone()),
+                    hosted: None,
+                    open: 1,
+                    issued: true,
+                    done: PieceMasks::new(),
+                    name: None,
+                    found: false,
+                    found_hashes: None,
+                    hashes: Hashes::new(),
+                }]),
+                next_change: 2,
+                cpu_slices: BTreeMap::new(),
+                cpu_image: None,
+                loaded: None,
+            };
+
+            // Partial read never widens.
+            assert_eq!(read_levels(&r, &r.changes[0], &shape, 0, bytes - 1), delta);
+            // Complete unshifted 2D read widens while `!r.shown_whole`.
+            let widened = read_levels(&r, &r.changes[0], &shape, 0, bytes);
+            assert_eq!(widened, (1, levels));
+            // Whole shown texture at matching base does not widen.
+            r.shown = Some((delta.1, shape.clone(), crate::texevents::Hosted::dummy_for_test()));
+            r.shown_whole = true;
+            assert_eq!(read_levels(&r, &r.changes[0], &shape, 0, bytes), delta);
+            // Incomplete shown texture at matching base DOES widen (#4020).
+            r.shown_whole = false;
+            assert_eq!(read_levels(&r, &r.changes[0], &shape, 0, bytes), (1, levels));
+            // Whole shown texture coarser than delta.1 still widens.
+            r.shown = Some((delta.1 + 1, shape.clone(), crate::texevents::Hosted::dummy_for_test()));
+            r.shown_whole = true;
+            assert_eq!(read_levels(&r, &r.changes[0], &shape, 0, bytes), (1, levels));
+            r.shown = None;
+            r.shown_whole = false;
+
+            // `record_pieces` keeps `c.new` at `delta` until the last piece lands.
+            let mut pieces: Vec<_> = (widened.0..widened.1)
+                .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
+                .collect();
+            let last = pieces.pop().unwrap();
+            let c = &mut r.changes[0];
+            record_pieces(c, widened, slices, pieces);
+            assert_eq!(c.new, delta);
+            assert_eq!(missing_pieces(&shape, widened, &c.done), 1);
+            record_pieces(c, widened, slices, vec![last]);
+            assert_eq!(c.new, widened);
+            assert_eq!(missing_pieces(&shape, widened, &c.done), 0);
+        }
     }
 }
