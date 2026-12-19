@@ -457,17 +457,17 @@ fn quad_variant(path: &Path, sources: &Path) -> Result<QuadVariant, String> {
     let text = strip_comments(&expand(path, 0, sources)?);
     let toks = tokens(&text);
     let t = |i: usize| toks.get(i).map_or("", |&(a, b)| &text[a..b]);
-    // The user data: `cbuffer X : register(b0[, space0]) { <float4|uint4|int4> NAME[N] [: packoffset(c0)]; }`.
+    // The user data: `cbuffer X : register(b0|b1[, space0]) { <float4|uint4|int4> NAME[N] [: packoffset(c0)]; }`.
     let cb = (0..toks.len())
         .find(|&i| {
             t(i) == "cbuffer"
                 && t(i + 2) == ":"
                 && t(i + 3) == "register"
                 && t(i + 4) == "("
-                && t(i + 5) == "b0"
+                && matches!(t(i + 5), "b0" | "b1")
                 && (t(i + 6) == ")" || (t(i + 6) == "," && t(i + 7) == "space0" && t(i + 8) == ")"))
         })
-        .ok_or("no user-data constant buffer at b0 space0")?;
+        .ok_or("no user-data constant buffer at b0 or b1 space0")?;
     let body = (cb..toks.len()).find(|&i| t(i) == "{").ok_or("a constant buffer without a body")?;
     let (ty, array, count_at) = (t(body + 1), t(body + 2), body + 4);
     if !matches!(ty, "float4" | "uint4" | "int4") || t(body + 3) != "[" || t(body + 5) != "]" {

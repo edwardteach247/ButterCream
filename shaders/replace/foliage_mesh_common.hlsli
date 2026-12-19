@@ -217,7 +217,7 @@ float3 eval_cantilever_disp(
     float s2 = s * s;
     float s4 = s2 * s2;
     float dispPoly  = mad(kBendC4[prof], s4, kBendC2[prof] * s2);
-    float slopePoly = mad(kBendD3[prof], s2, kBendD1[prof]) * s / max(1e-4f, branchLen);
+    float slopePoly = mad(kBendD3[prof], s2, kBendD1[prof]) * (s * rcp(max(1e-4f, branchLen)));
 
     float dU  = dispPoly * fU;
     float dV  = dispPoly * fV;
@@ -226,17 +226,15 @@ float3 eval_cantilever_disp(
     slU_out = slU;
     slV_out = slV;
 
-    float lenU2   = mad(slU, slU, 1.0f);
-    float invLenU = rsqrt(lenU2);
-    float shU     = (abs(slU) > 0.001f) ? ((dU / slU) * (sqrt(lenU2) - 1.0f)) : 0.0f;
-    float3 dispU  = (dU * u - shU * ax) * invLenU;
+    float invLenU = rsqrt(mad(slU, slU, 1.0f));
+    float invLenV = rsqrt(mad(slV, slV, 1.0f));
+    bool  doU     = abs(slU) > 0.001f;
+    bool  doV     = abs(slV) > 0.001f;
+    float dispOverSlope = (doU || doV) ? (dispPoly / slopePoly) : 0.0f;
+    float shU_s   = doU ? (dispOverSlope * (1.0f - invLenU)) : 0.0f;
+    float shV_s   = doV ? (dispOverSlope * (1.0f - invLenV)) : 0.0f;
 
-    float lenV2   = mad(slV, slV, 1.0f);
-    float invLenV = rsqrt(lenV2);
-    float shV     = (abs(slV) > 0.001f) ? ((dV / slV) * (sqrt(lenV2) - 1.0f)) : 0.0f;
-    float3 dispV  = (dV * v - shV * ax) * invLenV;
-
-    return dispU + dispV;
+    return (dU * invLenU) * u + (dV * invLenV) * v - (shU_s + shV_s) * ax;
 }
 
 // Sample the 5-stage world wind field at `samplePos` (relative to camWorldOffset)

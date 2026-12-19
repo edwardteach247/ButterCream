@@ -140,28 +140,21 @@ float3 eval_probe_sh(ByteAddressBuffer shBuf, uint shBase, int probeIdx, SHBasis
     uint elemOff = asuint(probeIdx) * 56u;
     uint4 u0 = shBuf.Load4(raw_off(shBase, elemOff));
     uint4 u1 = shBuf.Load4(raw_off(shBase, elemOff + 16u));
+
+    float3 acc = float3(f16tof32(u0.x),        f16tof32(u0.x >> 16u), f16tof32(u0.y)) * b.b0;
+    acc = mad(float3(f16tof32(u0.y >> 16u), f16tof32(u0.w >> 16u), f16tof32(u1.y >> 16u)), b.b1, acc);
+    acc = mad(float3(f16tof32(u0.z),        f16tof32(u0.z >> 16u), f16tof32(u0.w)),         b.b2, acc);
+    acc = mad(float3(f16tof32(u1.x),        f16tof32(u1.x >> 16u), f16tof32(u1.y)),         b.b3, acc);
+    acc = mad(float3(f16tof32(u1.z),        f16tof32(u1.z >> 16u), f16tof32(u1.w)),         b.b4, acc);
+    float r7x = f16tof32(u1.w >> 16u);
+
     uint4 u2 = shBuf.Load4(raw_off(shBase, elemOff + 32u));
+    acc = mad(float3(f16tof32(u2.x), f16tof32(u2.x >> 16u), f16tof32(u2.y)),        b.b5, acc);
+    acc = mad(float3(f16tof32(u2.z), f16tof32(u2.z >> 16u), f16tof32(u2.w)),        b.b6, acc);
+    acc = mad(float3(r7x,            f16tof32(u2.y >> 16u), f16tof32(u2.w >> 16u)), b.b7, acc);
+
     uint2 u3 = shBuf.Load2(raw_off(shBase, elemOff + 48u));
-
-    float3 r0 = float3(f16tof32(u0.x),        f16tof32(u0.x >> 16u), f16tof32(u0.y));
-    float3 r1 = float3(f16tof32(u0.y >> 16u), f16tof32(u0.w >> 16u), f16tof32(u1.y >> 16u));
-    float3 r2 = float3(f16tof32(u0.z),        f16tof32(u0.z >> 16u), f16tof32(u0.w));
-    float3 r3 = float3(f16tof32(u1.x),        f16tof32(u1.x >> 16u), f16tof32(u1.y));
-    float3 r4 = float3(f16tof32(u1.z),        f16tof32(u1.z >> 16u), f16tof32(u1.w));
-    float3 r5 = float3(f16tof32(u2.x),        f16tof32(u2.x >> 16u), f16tof32(u2.y));
-    float3 r6 = float3(f16tof32(u2.z),        f16tof32(u2.z >> 16u), f16tof32(u2.w));
-    float3 r7 = float3(f16tof32(u1.w >> 16u), f16tof32(u2.y >> 16u), f16tof32(u2.w >> 16u));
-    float3 r8 = float3(f16tof32(u3.x),        f16tof32(u3.x >> 16u), f16tof32(u3.y));
-
-    float3 acc = r0 * b.b0;
-    acc = mad(r1, b.b1, acc);
-    acc = mad(r2, b.b2, acc);
-    acc = mad(r3, b.b3, acc);
-    acc = mad(r4, b.b4, acc);
-    acc = mad(r5, b.b5, acc);
-    acc = mad(r6, b.b6, acc);
-    acc = mad(r7, b.b7, acc);
-    acc = mad(r8, b.b8, acc);
+    acc = mad(float3(f16tof32(u3.x), f16tof32(u3.x >> 16u), f16tof32(u3.y)), b.b8, acc);
     return max(0.0f, acc);
 }
 
@@ -211,23 +204,24 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     const uint frameIndex = cbMain32zw.x;
     const uint packFlag   = cbMain32zw.y;
 
-    // 2. Depth == 0 or optional 16x16 tile skip mask -> unified early clear.
-    Texture2D<float4> depthTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 2752u), NULL_VIEW_SLOT)];
-    float depth = depthTex.Load(int3(pix, 0)).x;
-
-    uint cbTileBase = 0u;
-    uint cbTileWord = 0u;
-    bool doClear = (depth == 0.0f);
-    if (!doClear)
+    // 2. Optional 16x16 tile skip mask or depth == 0 -> unified early clear.
+    uint cbTileBase;
+    ByteAddressBuffer cbTile = open_cbv_word(table_word_at(t0Base, 3936u), cbTileBase);
+    uint2 tileEnable = cbTile.Load2(min(cbTileBase + 2520u, RAW_MAX_OFFSET)); // +2512 .zw
+    bool tileSkip = false;
+    if ((tileEnable.x != 0u) & (tileEnable.y != 0u))
     {
-        cbTileWord = table_word_at(t0Base, 3936u);
-        ByteAddressBuffer cbTileCheck = open_cbv_word(cbTileWord, cbTileBase);
-        uint2 tileEnable = cbTileCheck.Load2(min(cbTileBase + 2520u, RAW_MAX_OFFSET)); // +2512 .zw
-        if ((tileEnable.x != 0u) & (tileEnable.y != 0u))
-        {
-            Texture2D<float4> tileMaskTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 1792u), NULL_VIEW_SLOT)];
-            doClear = (asuint(tileMaskTex.Load(int3(pix >> 4u, 0)).x) != 0u);
-        }
+        Texture2D<float4> tileMaskTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 1792u), NULL_VIEW_SLOT)];
+        tileSkip = (asuint(tileMaskTex.Load(int3(pix >> 4u, 0)).x) != 0u);
+    }
+
+    Texture2D<float4> depthTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 2752u), NULL_VIEW_SLOT)];
+    float depth = 0.0f;
+    bool doClear = tileSkip;
+    if (!tileSkip)
+    {
+        depth = depthTex.Load(int3(pix, 0)).x;
+        doClear = (depth == 0.0f);
     }
 
     uint4 tab1_448 = t_tables.Load4(t1Base + 56u); // +448 outDiffU, +480 outDiffP, +512 outHalf, +544 cbCam
@@ -245,8 +239,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         }
         return;
     }
-
-    ByteAddressBuffer cbTile = open_cbv_word(cbTileWord, cbTileBase);
 
     // 3. Reconstruct camera ray, full-res depth, world position, and G-buffer flags.
     uint2 tab1_128 = t_tables.Load2(t1Base + 16u); // +128 transProbeBuf, +160 gbufNormRoughTex
@@ -268,9 +260,19 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     uint3 tab0_2944 = t_tables.Load4(t0Base + 368u).xzw; // +2944 skyMapTex, +3008 altDepthTex, +3040 gbufETex
     bool useAltDepth = (cbMain.Load(min(cbMainBase + 324u, RAW_MAX_OFFSET)) & 1u) != 0u;
     Texture2D<float4> altDepthTex = ResourceDescriptorHeap[min(tab0_2944.y, NULL_VIEW_SLOT)];
-    float fullDepth = useAltDepth
-        ? abs(altDepthTex.Load(int3(fullPix, 0)).x)
-        : depthTex.Load(int3(fullPix, 0)).x;
+    float fullDepth;
+    if (useAltDepth)
+    {
+        fullDepth = abs(altDepthTex.Load(int3(fullPix, 0)).x);
+    }
+    else if (all(fullPix == pix))
+    {
+        fullDepth = depth;
+    }
+    else
+    {
+        fullDepth = depthTex.Load(int3(fullPix, 0)).x;
+    }
 
     float linearZ    = cam8.x / ((cam8.y + 1.0f) - fullDepth);
     float invLinearZ = 1.0f / linearZ;
@@ -408,9 +410,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         mad(cam68.z + cam68.z, (float)jitPix.x + 0.5f, -1.0f),
         mad(-(cam68.w + cam68.w), (float)jitPix.y + 0.5f, 1.0f));
     float3 jitRay   = reconstruct_ray(jitNdc, cam8, cam24, cam40);
-    float  jitDepth = useAltDepth
-        ? abs(altDepthTex.Load(int3(jitPix, 0)).x)
-        : depthTex.Load(int3(jitPix, 0)).x;
+    float jitDepth = fullDepth;
+    if (any(jitPix != fullPix))
+    {
+        jitDepth = useAltDepth
+            ? abs(altDepthTex.Load(int3(jitPix, 0)).x)
+            : depthTex.Load(int3(jitPix, 0)).x;
+    }
     float  jitZ     = cam8.x / ((cam8.y + 1.0f) - jitDepth);
     float3 jitPos   = jitRay * jitZ;
 
@@ -470,10 +476,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 }
 
                 uint pWord0 = pRaw.x;
-                // Prefetch the next layer's probe record so its raw-buffer load
-                // overlaps this iteration's weight math; the value is unused when
-                // this record ends the cell's probe list.
-                uint3 pRawNext = probeBuf.Load3(raw_off(probeBase, (probeIdx + gridStride) * 12u));
+                bool hasNext = ((pWord0 & 0x80000000u) != 0u) && (layer + 1 < layerCap);
+                // Prefetch the next layer's probe record only when another layer follows,
+                // so its raw-buffer load overlaps this iteration's weight math without
+                // issuing a wasted Load3 on the last record of each cell.
+                uint3 pRawNext = 0u;
+                if (hasNext)
+                {
+                    pRawNext = probeBuf.Load3(raw_off(probeBase, (probeIdx + gridStride) * 12u));
+                }
                 // W11B-6a (`04-jaxe 6a57cb3`): skip non-finite probe depths (+Inf/NaN; -Inf broke above)
                 // while preserving the single prefetch loop latch and the last-record stop bit in pWord0.
                 if ((pRaw.y & 0x7f800000u) != 0x7f800000u)
@@ -523,7 +534,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     }
                 }
 
-                if ((pWord0 & 0x80000000u) == 0u)
+                if (!hasNext)
                 {
                     break;
                 }
@@ -846,18 +857,21 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
             float mipF    = min(2.0f, log2(mad(8.0f, max(0.0f, mad(mipScale, rSq, -0.125f)), 1.0f)));
             float mip0    = min(3.0f, floor(mipF));
-            float mip1    = min(3.0f, mip0 + 1.0f);
             float mipFrac = frac(mipF);
 
             float res0 = (float)(8u >> ((uint)mip0 & 31u));
             float2 uv0 = mad(8.0f * clamp(octUV * res0, 0.5f, res0 - 0.5f), 1.0f / res0, tileXY) * invAtlasSize;
-            float3 s0rgb = probeAtlasTex.SampleLevel(s0, uv0, mip0).xyz;
+            float3 specRGB = probeAtlasTex.SampleLevel(s0, uv0, mip0).xyz;
 
-            float res1 = (float)(8u >> ((uint)mip1 & 31u));
-            float2 uv1 = mad(8.0f * clamp(octUV * res1, 0.5f, res1 - 0.5f), 1.0f / res1, tileXY) * invAtlasSize;
-            float3 s1rgb = probeAtlasTex.SampleLevel(s0, uv1, mip1).xyz;
-
-            float3 specRGB = lerp(s0rgb, s1rgb, mipFrac);
+            [branch]
+            if (mipFrac > 0.0f)
+            {
+                float mip1 = min(3.0f, mip0 + 1.0f);
+                float res1 = (float)(8u >> ((uint)mip1 & 31u));
+                float2 uv1 = mad(8.0f * clamp(octUV * res1, 0.5f, res1 - 0.5f), 1.0f / res1, tileXY) * invAtlasSize;
+                float3 s1rgb = probeAtlasTex.SampleLevel(s0, uv1, mip1).xyz;
+                specRGB = lerp(specRGB, s1rgb, mipFrac);
+            }
             if (sp == 0u)
             {
                 float x   = min(10.0f, 0.0199999996f * linearZ);

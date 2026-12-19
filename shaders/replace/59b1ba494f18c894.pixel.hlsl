@@ -1,4 +1,4 @@
-// Native SM 6.6 pixel shader replacement for 59b1ba494f18c894
+// Native SM 6.6 pixel shader replacement for 59b1ba494f18c894 (user data at b1, space0)
 // Preserves exact ISG1/OSG1 signatures, bindings, quad/helper-lane semantics,
 // eliminates Wave64 waterfalls/ballots, count_iteration 128 guards, f16 upper-16
 // VGPR packing, and duplicate t252/t253/scalar buffer loads.
@@ -6,7 +6,7 @@
 #include "view_heap_layout.hlsli"
 static const uint SHIFT_MASK       = 2097151u;
 
-cbuffer UserData : register(b0, space0) {
+cbuffer UserData : register(b1, space0) {
     uint4 ud[3];
 };
 

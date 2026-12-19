@@ -1,4 +1,4 @@
-// Shared alpha-test depth-only cutout pixel shader (49 RDNA2 instructions, 0 loops).
+// Shared alpha-test depth-only cutout pixel shader (49 RDNA2 instructions, 0 loops; user data at b1, space0).
 // Instantiated by byte-identical twin shaders:
 //   - 3084ebdc38f9b9ec
 //   - 41a3abc010f0e04d
@@ -16,7 +16,7 @@
 
 #include "view_heap_layout.hlsli"
 
-cbuffer UserData : register(b0, space0)
+cbuffer UserData : register(b1, space0)
 {
     uint4 ud[4]; // ud[2].x = table A (dw8), ud[2].y = table B (dw9), ud[3].z = index offset (dw14)
 };
