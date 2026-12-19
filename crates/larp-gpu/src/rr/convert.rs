@@ -56,8 +56,10 @@ impl Kinds {
     }
 }
 
+// The root signature is made in code ([`root_signature`]), not embedded with
+// `[RootSignature(...)]`: Wine's `vkd3d-shader` compiler drops that
+// attribute, and `CreateRootSignature` on its blob fails (`01-vodka f0f9529`).
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=5))"
 cbuffer Constants : register(b0) {
     uint width;
     uint height;
@@ -124,7 +126,6 @@ bool3 finite3(float3 v) {
     return (asuint(v) & 0x7f800000u) != 0x7f800000u;
 }
 
-[RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height) {
@@ -186,6 +187,50 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// The 32-bit root constants at `b0`.
+const CONSTANTS: u32 = 16;
+/// The table's shader resource views, `t0..t5`, from its start.
+const SRVS: u32 = 6;
+/// The table's unordered access views, `u0..u4`, after the SRVs.
+const UAVS: u32 = 5;
+
+/// The root table's ranges, in the order [`make_views`] fills a slot.
+fn ranges() -> [D3D12_DESCRIPTOR_RANGE; 2] {
+    let range = |kind, count, at| D3D12_DESCRIPTOR_RANGE {
+        RangeType: kind,
+        NumDescriptors: count,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: at,
+    };
+    [
+        range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, SRVS, 0),
+        range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, UAVS, SRVS),
+    ]
+}
+
+/// Root parameter 0: the constants; 1: the table over `ranges`.
+fn params(ranges: &[D3D12_DESCRIPTOR_RANGE; 2]) -> [D3D12_ROOT_PARAMETER; 2] {
+    [
+        crate::host::root_param_constants(0, CONSTANTS),
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: ranges.len() as u32,
+                    pDescriptorRanges: ranges.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ]
+}
+
+fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+    let ranges = ranges();
+    crate::host::root_signature_from_params(device, &params(&ranges))
+}
+
 struct Made {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
@@ -199,11 +244,9 @@ impl Made {
         let source = format!("{}{SOURCE}", kinds.defines());
         let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
             .map_err(|e| format!("HLSL compile: {e}"))?;
-        // SAFETY: valid compiled DXBC blob containing `[RootSignature(RS)]`.
+        let root = root_signature(device).map_err(|e| format!("root signature: {e}"))?;
+        // SAFETY: valid compiled DXBC blob; the root signature is live.
         unsafe {
-            let root: ID3D12RootSignature = device
-                .CreateRootSignature(0, &code)
-                .map_err(|e| format!("CreateRootSignature: {e}"))?;
             let pso: ID3D12PipelineState = device
                 .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&root),
@@ -834,5 +877,23 @@ mod tests {
     fn shader_avoids_sm5_isfinite_for_wine() {
         let code: String = super::SOURCE.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
         assert!(!code.contains("isfinite("));
+        assert!(!code.contains("[RootSignature("));
+    }
+
+    #[test]
+    fn host_root_signature_matches_constants_srvs_and_uavs() {
+        let r = ranges();
+        assert_eq!(r[0].RangeType, D3D12_DESCRIPTOR_RANGE_TYPE_SRV);
+        assert_eq!(r[0].NumDescriptors, SRVS);
+        assert_eq!(r[0].OffsetInDescriptorsFromTableStart, 0);
+        assert_eq!(r[1].RangeType, D3D12_DESCRIPTOR_RANGE_TYPE_UAV);
+        assert_eq!(r[1].NumDescriptors, UAVS);
+        assert_eq!(r[1].OffsetInDescriptorsFromTableStart, SRVS);
+        let p = params(&r);
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+        // SAFETY: parameter 0 is initialized as `Constants`.
+        assert_eq!(unsafe { p[0].Anonymous.Constants.Num32BitValues }, CONSTANTS);
+        assert_eq!(p[1].ParameterType, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE);
     }
 }
