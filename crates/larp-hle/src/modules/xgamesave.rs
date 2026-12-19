@@ -238,6 +238,8 @@ struct Version {
     display: String,
     /// Blob names; blob `i` is the file `i`.
     blobs: Vec<String>,
+    /// Validated byte lengths parallel to [`Self::blobs`] (`02-larpcity #246`).
+    blob_sizes: Vec<u64>,
 }
 
 impl Version {
@@ -245,10 +247,43 @@ impl Version {
         self.dir.join(i.to_string())
     }
 
+    fn total_size(&self) -> u64 {
+        self.blob_sizes
+            .iter()
+            .copied()
+            .fold(0u64, u64::saturating_add)
+    }
+
     fn sizes(&self) -> Vec<(String, u64)> {
-        let size = |i| retry_transient_fs(|| std::fs::metadata(self.blob(i))).map_or(0, |m| m.len());
-        let blobs = self.blobs.iter().enumerate();
-        blobs.map(|(i, n)| (n.clone(), size(i))).collect()
+        self.blobs
+            .iter()
+            .cloned()
+            .zip(self.blob_sizes.iter().copied())
+            .collect()
+    }
+}
+
+/// Metadata retained once a container version has been validated so quota and
+/// enumeration never reopen manifests or blobs under `SAVES` (`02-larpcity #246`).
+struct Summary {
+    name: String,
+    dir: PathBuf,
+    version_dir: PathBuf,
+    display: String,
+    blob_count: u32,
+    total_size: u64,
+}
+
+impl Summary {
+    fn from_version(dir: PathBuf, v: &Version) -> Self {
+        Self {
+            name: v.name.clone(),
+            dir,
+            version_dir: v.dir.clone(),
+            display: v.display.clone(),
+            blob_count: v.blobs.len() as u32,
+            total_size: v.total_size(),
+        }
     }
 }
 
@@ -283,6 +318,63 @@ fn version_number(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+/// Appends `.suffix` directly to a path without replacing any existing extension.
+fn append_suffix(base: &Path, suffix: &str) -> PathBuf {
+    let mut name = base.as_os_str().to_os_string();
+    name.push(".");
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Selects an unused staging (`.new`) or deletion (`.gone`) sibling path beside
+/// an abandoned directory another process holds (`59-vine-xmem ffacb300`):
+/// tries `<base>.<suffix>`, `<base>.1.<suffix>`, `<base>.2.<suffix>`, ...
+fn unused_save_path(base: &Path, suffix: &str) -> std::io::Result<PathBuf> {
+    for attempt in 0..=u32::MAX {
+        let path = if attempt == 0 {
+            append_suffix(base, suffix)
+        } else {
+            append_suffix(base, &format!("{attempt}.{suffix}"))
+        };
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
+/// Matches both primary (`v<N>.new`) and numbered fallback (`v<N>.<attempt>.new`) staging dirs.
+fn is_staging_dir(file: &str) -> bool {
+    let Some(stem) = file.strip_suffix(".new") else {
+        return false;
+    };
+    if version_number(stem).is_some() {
+        return true;
+    }
+    stem.rsplit_once('.').is_some_and(|(ver, attempt)| {
+        version_number(ver).is_some()
+            && !attempt.is_empty()
+            && attempt.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// Matches both primary (`<container>.gone`) and numbered fallback (`<container>.<attempt>.gone`) dirs.
+fn is_gone_dir(file: &str) -> bool {
+    let Some(stem) = file.strip_suffix(".gone") else {
+        return false;
+    };
+    if is_container_dir(stem) {
+        return true;
+    }
+    stem.rsplit_once('.').is_some_and(|(base, attempt)| {
+        is_container_dir(base)
+            && !attempt.is_empty()
+            && attempt.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
 /// VIctory's recovery rule: establish a readable version before pruning
 /// any older one. A broken newer directory keeps its number, not its priority.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
@@ -296,10 +388,13 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
             highest = highest.max(n);
             // Follow symlinks/junctions on save version folders (`c230027`),
             // retrying metadata on transient AV locks so a valid version is never skipped.
-            if retry_transient_fs(|| std::fs::metadata(entry.path())).is_ok_and(|m| m.is_dir()) {
-                committed.push(n);
+            match retry_transient_fs(|| std::fs::metadata(entry.path())) {
+                Ok(m) if m.is_dir() => committed.push(n),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
             }
-        } else if file.strip_suffix(".new").and_then(version_number).is_some() {
+        } else if is_staging_dir(&file) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
@@ -327,21 +422,32 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         if !dir.file_name().zip(expected.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) {
             continue;
         }
-        let complete = (0..blobs.len()).try_fold(true, |ok, b| -> std::io::Result<bool> {
+        // Check every blob file even if one is missing so an access error still fails closed (`#246`).
+        let mut blob_sizes = Vec::with_capacity(blobs.len());
+        let mut complete = true;
+        for b in 0..blobs.len() {
             match retry_transient_fs(|| std::fs::metadata(path.join(b.to_string()))) {
-                Ok(m) => Ok(ok && m.is_file()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(e) => Err(e),
+                Ok(m) if m.is_file() => blob_sizes.push(m.len()),
+                Ok(_) => complete = false,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => complete = false,
+                Err(e) => return Err(e),
             }
-        })?;
-        if !complete { continue; }
+        }
+        if !complete || blob_sizes.len() != blobs.len() {
+            continue;
+        }
         for old in &committed[i + 1..] {
             let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
         }
-        return Ok(Some(Version { dir: path, highest, name, display, blobs }));
+        return Ok(Some(Version { dir: path, highest, name, display, blobs, blob_sizes }));
     }
-    if highest == 0 { Ok(None) } else {
-        Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "no complete committed save version"))
+    if highest == 0 {
+        Ok(None)
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "no complete committed save version",
+        ))
     }
 }
 
@@ -369,11 +475,13 @@ fn commit(
     display: &str,
     blobs: &[(&str, Source<'_>)],
 ) -> std::io::Result<()> {
-    let staged = dir.join(format!("v{number}.new"));
-    if staged.exists() {
-        remove_dir_all_if_exists(&staged)?;
-    }
-    retry_transient_fs(|| std::fs::create_dir_all(&staged))?;
+    retry_transient_fs(|| std::fs::create_dir_all(dir))?;
+    let base = dir.join(format!("v{number}"));
+    // Best-effort non-blocking cleanup of any stale primary stage; if held by a
+    // scanner/backup, `unused_save_path` selects `v{N}.1.new` immediately.
+    let _ = std::fs::remove_dir_all(append_suffix(&base, "new"));
+    let staged = unused_save_path(&base, "new")?;
+    retry_transient_fs(|| std::fs::create_dir(&staged))?;
     let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
@@ -427,8 +535,13 @@ impl Skip {
 }
 
 struct Scan {
-    found: Vec<(String, PathBuf)>,
+    found: Vec<Summary>,
     skipped: Vec<(String, Skip)>,
+}
+
+enum OldLayoutErr {
+    NotASave(&'static str),
+    Io(std::io::Error),
 }
 
 /// `LARP_SAVE_MIGRATE=0` (on by default): leave old one-file-per-blob save folders untouched (`05-larp-dilih #350`).
@@ -462,7 +575,7 @@ fn say_opened(config: &str, scan: &Scan) {
         }
         text
     };
-    let found = list(scan.found.iter().map(|(name, _)| name.clone()).collect());
+    let found = list(scan.found.iter().map(|s| s.name.clone()).collect());
     let mut line = format!("saves: configuration {config}: {} save slot(s) found ({found})", scan.found.len());
     if !scan.skipped.is_empty() {
         let skipped = list(scan.skipped.iter().map(|(folder, why)| format!("{folder} ({})", why.why())).collect());
@@ -502,86 +615,127 @@ fn migration_stamp() -> String {
     format!("{y:04}{mo:02}{d:02}-{h:02}{m:02}{s:02}")
 }
 
-/// The containers under a provider's root, by exact name; containers in
-/// the old one-file-per-blob layout are converted safely without deleting
-/// unknown or user backup folders (`05-larp-dilih #350`).
-fn containers(root: &Path) -> Vec<(String, PathBuf)> {
-    scan(root, migrate_on()).found
-}
-
-fn scan(root: &Path, do_migrate: bool) -> Scan {
+/// Scans containers under `root`, propagating non-`NotFound` I/O errors fail-closed
+/// (`02-larpcity #246`) while distinguishing corrupt/incomplete versions (`InvalidData`)
+/// and unknown user backup folders (`05-larp-dilih #350`).
+fn scan_result(
+    root: &Path,
+    do_migrate: bool,
+    checked: Option<(&Path, Option<&Version>)>,
+) -> std::io::Result<Scan> {
     let mut scan = Scan { found: Vec::new(), skipped: Vec::new() };
-    for entry in retry_transient_fs(|| std::fs::read_dir(root)).into_iter().flatten().flatten() {
+    let entries = match retry_transient_fs(|| std::fs::read_dir(root)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(scan),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
         let path = entry.path();
         let file = entry.file_name().to_string_lossy().into_owned();
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+        let is_dir = match entry.file_type() {
+            Ok(t) => t.is_dir(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if !is_dir {
             continue;
         }
-        if file.strip_suffix(".gone").is_some_and(is_container_dir) {
+        if is_gone_dir(&file) {
             let _ = std::fs::remove_dir_all(&path);
         } else if file.contains(".migrated-") {
             // Converted old-layout folder preserved as a backup.
         } else if file.contains('~') {
+            if let Some((checked_dir, version)) = checked
+                && checked_dir == path
+            {
+                if let Some(v) = version {
+                    scan.found.push(Summary::from_version(path, v));
+                }
+                continue;
+            }
             match current(&path) {
-                Ok(Some(v)) => scan.found.push((v.name, path)),
+                Ok(Some(v)) => scan.found.push(Summary::from_version(path, &v)),
                 Ok(None) => scan.skipped.push((file, Skip::NoVersion)),
-                Err(_) => scan.skipped.push((file, Skip::NoWholeVersion)),
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    scan.skipped.push((file, Skip::NoWholeVersion));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
             }
         } else {
             let layout = match decode(&file) {
                 Some(name) => old_layout(&path, &name).map(|blobs| (blobs, name)),
-                None => Err("not a save layout"),
+                None => Err(OldLayoutErr::NotASave("not a save layout")),
             };
             match layout {
-                Err(why) => {
+                Err(OldLayoutErr::NotASave(why)) => {
                     say_once(&file, || format!("saves: left alone (not a save layout): {file} ({why})"), true);
                     scan.skipped.push((file, Skip::NotASave(why)));
                 }
+                Err(OldLayoutErr::Io(e)) => return Err(e),
                 Ok(_) if !do_migrate => {
                     say_once(&file, || format!("saves: an old-layout save folder left as it is (LARP_SAVE_MIGRATE=0): {file}"), false);
                     scan.skipped.push((file, Skip::OldLayoutKept));
                 }
-                Ok((blobs, name)) => match migrate(root, &name, &path, &blobs) {
-                    Some(dir) => scan.found.push((name, dir)),
+                Ok((blobs, name)) => match migrate(root, &name, &path, &blobs)? {
+                    Some((dir, v)) => scan.found.push(Summary::from_version(dir, &v)),
                     None => scan.skipped.push((file, Skip::NotConverted)),
                 },
             }
         }
     }
-    scan.found.sort();
-    scan.found.dedup();
+    scan.found.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.dir.cmp(&b.dir)));
+    scan.found.dedup_by(|a, b| a.name == b.name && a.dir == b.dir);
     scan.skipped.sort_by(|a, b| a.0.cmp(&b.0));
-    scan
+    Ok(scan)
+}
+
+#[cfg(test)]
+fn scan(root: &Path, do_migrate: bool) -> Scan {
+    scan_result(root, do_migrate, None).unwrap_or(Scan { found: Vec::new(), skipped: Vec::new() })
 }
 
 /// Validates that `dir` has strictly the old one-file-per-blob save layout
 /// (no subdirectories, no `manifest`, at least one encoded blob file).
-fn old_layout(dir: &Path, name: &str) -> Result<Vec<(String, PathBuf)>, &'static str> {
+fn old_layout(dir: &Path, name: &str) -> Result<Vec<(String, PathBuf)>, OldLayoutErr> {
     if !valid_container(name) {
-        return Err("not a container's name");
+        return Err(OldLayoutErr::NotASave("not a container's name"));
     }
     if version_number(name).is_some() {
-        return Err("a save version's folder");
+        return Err(OldLayoutErr::NotASave("a save version's folder"));
     }
+    let entries = match retry_transient_fs(|| std::fs::read_dir(dir)) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(OldLayoutErr::NotASave("missing"));
+        }
+        Err(e) => return Err(OldLayoutErr::Io(e)),
+    };
     let mut blobs = Vec::new();
-    for entry in std::fs::read_dir(dir).map_err(|_| "not readable")? {
-        let entry = entry.map_err(|_| "not readable")?;
-        if !entry.file_type().map_err(|_| "not readable")?.is_file() {
-            return Err("holds folders");
+    for entry in entries {
+        let entry = entry.map_err(OldLayoutErr::Io)?;
+        let kind = match entry.file_type() {
+            Ok(k) => k,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(OldLayoutErr::Io(e)),
+        };
+        if !kind.is_file() {
+            return Err(OldLayoutErr::NotASave("holds folders"));
         }
         let file = entry.file_name();
-        let file = file.to_str().ok_or("holds files of another kind")?;
+        let file = file.to_str().ok_or(OldLayoutErr::NotASave("holds files of another kind"))?;
         if file == ".display" {
             continue;
         }
         if file == MANIFEST {
-            return Err("holds a save version's manifest");
+            return Err(OldLayoutErr::NotASave("holds a save version's manifest"));
         }
-        let blob = decode(file).ok_or("holds files of another kind")?;
+        let blob = decode(file).ok_or(OldLayoutErr::NotASave("holds files of another kind"))?;
         blobs.push((blob, entry.path()));
     }
     if blobs.is_empty() {
-        return Err("holds no save files");
+        return Err(OldLayoutErr::NotASave("holds no save files"));
     }
     blobs.sort();
     Ok(blobs)
@@ -589,9 +743,18 @@ fn old_layout(dir: &Path, name: &str) -> Result<Vec<(String, PathBuf)>, &'static
 
 /// Copies an old-layout container into a committed version, verifies the
 /// committed bytes match 100%, then renames `old` to `<name>.migrated-<stamp>`
-/// (never calling `remove_dir_all` on user files).
-fn migrate(root: &Path, name: &str, old: &Path, blobs: &[(String, PathBuf)]) -> Option<PathBuf> {
-    let folder = old.file_name()?.to_string_lossy().into_owned();
+/// (best-effort after commit; never calling `remove_dir_all` on user files).
+/// Propagates I/O failures before commit so quota accounting fails closed (`#246`).
+fn migrate(
+    root: &Path,
+    name: &str,
+    old: &Path,
+    blobs: &[(String, PathBuf)],
+) -> std::io::Result<Option<(PathBuf, Version)>> {
+    let Some(folder_os) = old.file_name() else {
+        return Ok(None);
+    };
+    let folder = folder_os.to_string_lossy().into_owned();
     let failed = |why: String| {
         say_once(&folder, || format!("saves: an old-layout save folder not converted, left as it is: {folder} ({why})"), true);
         None
@@ -599,43 +762,65 @@ fn migrate(root: &Path, name: &str, old: &Path, blobs: &[(String, PathBuf)]) -> 
     let display = match retry_transient_fs(|| std::fs::read_to_string(old.join(".display"))) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return failed(format!("its .display: {e}")),
+        Err(e) => {
+            failed(format!("its .display: {e}"));
+            return Err(e);
+        }
     };
     let mut data = Vec::with_capacity(blobs.len());
     for (blob, path) in blobs {
         match retry_transient_fs(|| std::fs::read(path)) {
             Ok(bytes) => data.push((blob.as_str(), bytes)),
-            Err(e) => return failed(format!("a save file: {e}")),
+            Err(e) => {
+                failed(format!("a save file: {e}"));
+                return Err(e);
+            }
         }
     }
     let dir = container_dir(root, name);
-    let had = match current_named(&dir, name) {
-        Ok(v) => v.is_some(),
-        Err(e) => return failed(format!("its converted folder: {e}")),
+    let existing = match current_named(&dir, name) {
+        Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => None,
+        Err(e) => {
+            failed(format!("its converted folder: {e}"));
+            return Err(e);
+        }
     };
+    let had = existing.is_some();
     if !had {
         let sources: Vec<_> = data.iter().map(|(n, d)| (*n, Source::Data(d))).collect();
         if let Err(e) = commit(&dir, 1, name, &display, &sources) {
-            return failed(format!("the copy: {e}"));
+            failed(format!("the copy: {e}"));
+            return Err(e);
         }
     }
-    let Ok(Some(v)) = current_named(&dir, name) else {
-        return failed("the copy is not readable".to_owned());
+    let v = match existing {
+        Some(v) => v,
+        None => match current_named(&dir, name)? {
+            Some(v) => v,
+            None => return Ok(failed("the copy is not readable".to_owned())),
+        },
     };
-    let same = v.display == display
-        && v.blobs.len() == data.len()
-        && data.iter().all(|(n, d)| {
-            v.blobs
-                .iter()
-                .position(|b| b == n)
-                .is_some_and(|i| retry_transient_fs(|| std::fs::read(v.blob(i))).is_ok_and(|got| got == *d))
-        });
+    let mut same = v.display == display && v.blobs.len() == data.len();
+    if same {
+        for (n, d) in &data {
+            let Some(i) = v.blobs.iter().position(|b| b == n) else {
+                same = false;
+                break;
+            };
+            let got = retry_transient_fs(|| std::fs::read(v.blob(i)))?;
+            if got != *d {
+                same = false;
+                break;
+            }
+        }
+    }
     if !same {
-        return failed(if had {
+        return Ok(failed(if had {
             "a save of that name is there already and differs; both kept".to_owned()
         } else {
             "the copy differs".to_owned()
-        });
+        }));
     }
     let base = format!("{folder}.migrated-{}", migration_stamp());
     let mut kept = old.with_file_name(&base);
@@ -655,15 +840,47 @@ fn migrate(root: &Path, name: &str, old: &Path, blobs: &[(String, PathBuf)]) -> 
             true,
         ),
     }
-    Some(dir)
+    Ok(Some((dir, v)))
 }
 
-fn used_bytes(root: &Path) -> u64 {
-    containers(root)
+/// Queries a single container without scanning unrelated sibling folders, so an
+/// unreadable sibling never hides a readable slot (`02-larpcity #246`).
+fn container_summary(root: &Path, name: &str) -> std::io::Result<Option<Summary>> {
+    let dir = container_dir(root, name);
+    match current_named(&dir, name) {
+        Ok(Some(v)) => return Ok(Some(Summary::from_version(dir, &v))),
+        Ok(None) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    if !migrate_on() {
+        return Ok(None);
+    }
+    let old = root.join(file_name(name));
+    match std::fs::metadata(&old) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let blobs = match old_layout(&old, name) {
+        Ok(blobs) => blobs,
+        Err(OldLayoutErr::NotASave(_)) => return Ok(None),
+        Err(OldLayoutErr::Io(e)) => return Err(e),
+    };
+    Ok(migrate(root, name, &old, &blobs)?.map(|(dir, v)| Summary::from_version(dir, &v)))
+}
+
+fn used_bytes(
+    root: &Path,
+    checked: Option<(&Path, Option<&Version>)>,
+) -> std::io::Result<u64> {
+    let scan = scan_result(root, migrate_on(), checked)?;
+    Ok(scan
+        .found
         .iter()
-        .filter_map(|(name, dir)| current_named(dir, name).ok().flatten())
-        .map(|v| v.sizes().iter().map(|(_, size)| size).sum::<u64>())
-        .sum()
+        .map(|s| s.total_size)
+        .fold(0u64, u64::saturating_add))
 }
 
 struct Provider {
@@ -709,13 +926,31 @@ impl Provider {
             .join(file_name(config));
         retry_transient_fs(|| std::fs::create_dir_all(&root)).map_err(|_| NO_ACCESS)?;
         let _saves = saves_lock();
-        say_opened(&file_name(config), &scan(&root, migrate_on()));
+        match scan_result(&root, migrate_on(), None) {
+            Ok(scan) => say_opened(&file_name(config), &scan),
+            Err(e) => tracing::warn!(
+                root = %root.display(),
+                %e,
+                "game save: some containers could not be scanned during provider open"
+            ),
+        }
         Ok(Provider { root })
     }
 
     fn remaining(&self) -> u64 {
         let _saves = saves_lock();
-        remaining(used_bytes(&self.root), disk_free(&self.root))
+        let used = match used_bytes(&self.root, None) {
+            Ok(used) => used,
+            Err(e) => {
+                tracing::warn!(
+                    root = %self.root.display(),
+                    %e,
+                    "game save: quota scan failed; reporting zero remaining quota"
+                );
+                return 0;
+            }
+        };
+        remaining(used, disk_free(&self.root))
     }
 
     fn container(&self, name: &str) -> Container {
@@ -777,13 +1012,15 @@ fn io_error(op: &str, name: &str, dir: &Path, e: &std::io::Error) -> HRESULT {
 impl Update {
     /// Applies the update as one new version of the container under the caller's FIFO turn.
     fn submit(&self, turn: order::Turn<'_>) -> HRESULT {
-        self.submit_with_space(turn, |root| (used_bytes(root), disk_free(root)))
+        self.submit_with_space(turn, |root, checked| {
+            Ok((used_bytes(root, checked)?, disk_free(root)))
+        })
     }
 
     fn submit_with_space(
         &self,
         _turn: order::Turn<'_>,
-        space: impl FnOnce(&Path) -> (u64, Option<u64>),
+        space: impl FnOnce(&Path, Option<(&Path, Option<&Version>)>) -> std::io::Result<(u64, Option<u64>)>,
     ) -> HRESULT {
         let current = match current(&self.dir) {
             Ok(v) => v,
@@ -815,17 +1052,23 @@ impl Update {
                 Source::Data(d) => d.len(),
                 Source::Kept(_) => 0,
             })
-            .sum();
+            .fold(0usize, usize::saturating_add);
         if written > MAX_UPDATE {
             return save_status("submit", &self.name, UPDATE_TOO_BIG, "update exceeds 16 MiB");
         }
         let replaced: u64 = current.as_ref().map_or(0, |v| {
-            let sizes = v.sizes();
-            let changed = sizes.iter().filter(|(n, _)| self.changes.iter().any(|(c, _)| c == n));
-            changed.map(|(_, size)| size).sum()
+            v.blobs
+                .iter()
+                .zip(v.blob_sizes.iter().copied())
+                .filter(|(n, _)| self.changes.iter().any(|(c, _)| c == *n))
+                .map(|(_, size)| size)
+                .fold(0u64, u64::saturating_add)
         });
         let root = self.dir.parent().unwrap_or(&self.dir);
-        let (used, free) = space(root);
+        let (used, free) = match space(root, Some((&self.dir, current.as_ref()))) {
+            Ok(pair) => pair,
+            Err(e) => return io_error("submit", &self.name, root, &e),
+        };
         if let Some(hr) = no_room(written as u64, replaced, used, free) {
             let reason = if hr == QUOTA_EXCEEDED { "provider quota exceeded" } else { "insufficient disk space" };
             return save_status(
@@ -884,8 +1127,11 @@ fn delete(root: &Path, name: &str) -> HRESULT {
         Ok(None) => return S_OK,
         Err(e) => return io_error("delete", name, &dir, &e),
     }
-    let gone = dir.with_extension("gone");
-    let _ = remove_dir_all_if_exists(&gone);
+    let _ = std::fs::remove_dir_all(append_suffix(&dir, "gone"));
+    let gone = match unused_save_path(&dir, "gone") {
+        Ok(path) => path,
+        Err(e) => return io_error("delete", name, &dir, &e),
+    };
     if let Err(e) = retry_transient_fs(|| std::fs::rename(&dir, &gone)) {
         return io_error("delete", name, &dir, &e);
     }
@@ -1040,25 +1286,34 @@ pub struct BlobInfo {
     pub size: u32,
 }
 
+fn summary_entry(s: Summary) -> (CString, CString, u32, u64, i64) {
+    let modified = retry_transient_fs(|| std::fs::metadata(s.version_dir.join(MANIFEST)))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs() as i64);
+    (cstring(&s.name), cstring(&s.display), s.blob_count, s.total_size, modified)
+}
+
 /// Calls `callback` with the information of each container that passes
 /// `keep` until it returns false; never under our lock (it may call us).
-fn report(root: &Path, keep: impl Fn(&str) -> bool, context: *mut c_void, callback: ContainerCallback) {
+/// Propagates scan I/O errors via [`io_error`] with zero partial callbacks (`#246`).
+fn report(
+    root: &Path,
+    keep: impl Fn(&str) -> bool,
+    context: *mut c_void,
+    callback: ContainerCallback,
+) -> HRESULT {
     let infos: Vec<(CString, CString, u32, u64, i64)> = {
         let _saves = saves_lock();
-        containers(root)
+        let scan = match scan_result(root, migrate_on(), None) {
+            Ok(scan) => scan,
+            Err(e) => return io_error("enumerate", "<all>", root, &e),
+        };
+        scan.found
             .into_iter()
-            .filter(|(name, _)| keep(name))
-            .filter_map(|(name, dir)| current_named(&dir, &name).ok().flatten())
-            .map(|v| {
-                let modified = retry_transient_fs(|| std::fs::metadata(v.dir.join(MANIFEST)))
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_secs() as i64);
-                let size = v.sizes().iter().map(|(_, s)| s).sum();
-                let count = v.blobs.len() as u32;
-                (cstring(&v.name), cstring(&v.display), count, size, modified)
-            })
+            .filter(|s| keep(&s.name))
+            .map(summary_entry)
             .collect()
     };
     for (name, display, blob_count, total_size, last_modified) in &infos {
@@ -1074,6 +1329,7 @@ fn report(root: &Path, keep: impl Fn(&str) -> bool, context: *mut c_void, callba
             break;
         }
     }
+    S_OK
 }
 
 fn cstring(s: &str) -> CString {
@@ -1154,8 +1410,8 @@ extern "system" fn delete_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     result_status("delete result", block, hr)
 }
 
-/// Reports the container if it exists; a missing one is no error, the
-/// callback just does not run.
+/// Reports the named container if it exists (queried in isolation so an unreadable
+/// sibling folder does not hide a readable slot, `02-larpcity #246`).
 extern "system" fn container_info(
     _: This,
     provider: *const Provider,
@@ -1169,7 +1425,25 @@ extern "system" fn container_info(
     if !valid_container(&name) {
         return INVALID_CONTAINER_NAME;
     }
-    report(&p.root, |n| n == name, context, callback);
+    let entry = {
+        let _saves = saves_lock();
+        match container_summary(&p.root, &name) {
+            Ok(Some(s)) => Some(summary_entry(s)),
+            Ok(None) => None,
+            Err(e) => return io_error("container_info", &name, &container_dir(&p.root, &name), &e),
+        }
+    };
+    if let Some((cname, display, blob_count, total_size, last_modified)) = entry {
+        let info = ContainerInfo {
+            name: cname.as_ptr(),
+            display_name: display.as_ptr(),
+            blob_count,
+            total_size,
+            last_modified,
+            needs_sync: false,
+        };
+        callback(&info, context);
+    }
     S_OK
 }
 
@@ -1182,8 +1456,7 @@ extern "system" fn enumerate_containers(
     let (Some(p), Some(callback)) = (get(provider), callback) else {
         return E_INVALIDARG;
     };
-    report(&p.root, |_| true, context, callback);
-    S_OK
+    report(&p.root, |_| true, context, callback)
 }
 
 /// The container exists once an update to it is submitted.
@@ -1487,7 +1760,7 @@ mod migrate_tests {
             .flatten()
             .any(|e| e.file_name().to_string_lossy().starts_with("save0.migrated-"));
         assert!(kept, "legacy folder preserved under .migrated-* backup name");
-        let v = current_named(&s.found[0].1, name).unwrap().expect("version 1 committed");
+        let v = current_named(&s.found[0].dir, name).unwrap().expect("version 1 committed");
         assert_eq!(v.blobs, ["data"]);
         assert_eq!(std::fs::read(v.blob(0)).unwrap(), b"hello-save");
         let _ = std::fs::remove_dir_all(&root);
@@ -1687,6 +1960,132 @@ mod read_tests {
         let c = Container { dir: dir.clone(), name: "autosave".into() };
         let blobs = read(&c, None).unwrap();
         assert_eq!(blobs, vec![("a_kept".to_owned(), b"keep-me".to_vec()), ("b_state".to_owned(), b"v2".to_vec())]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn held_abandoned_stage_and_delete_bypass_via_unused_save_path() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-xgamesave-unused-{}-{unique}", std::process::id()));
+        let dir = container_dir(&root, "Slot");
+        commit(&dir, 1, "Slot", "One", &[("a", Source::Data(b"old"))]).unwrap();
+
+        // Hold v2.new open without delete sharing; next commit must stage in v2.1.new cleanly.
+        let abandoned_stage = dir.join("v2.new");
+        std::fs::create_dir(&abandoned_stage).unwrap();
+        let held_stage_file = abandoned_stage.join("held");
+        std::fs::write(&held_stage_file, b"lock").unwrap();
+        let held_stage = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&held_stage_file)
+            .unwrap();
+        let update = Update {
+            dir: dir.clone(),
+            name: "Slot".into(),
+            display: Some("Two".into()),
+            changes: vec![("a".into(), Some(b"new".to_vec()))],
+        };
+        assert_eq!(update.submit(saves_lock()), S_OK);
+        let c = Container { dir: dir.clone(), name: "Slot".into() };
+        assert_eq!(read(&c, None).unwrap(), vec![("a".to_owned(), b"new".to_vec())]);
+        assert!(abandoned_stage.is_dir());
+        drop(held_stage);
+        assert!(current(&dir).unwrap().is_some());
+        assert!(!abandoned_stage.exists(), "released v2.new cleaned up by current()");
+
+        // Hold Slot.gone open; delete must rename to Slot.1.gone without failing.
+        let abandoned_gone = append_suffix(&dir, "gone");
+        std::fs::create_dir(&abandoned_gone).unwrap();
+        let held_gone_file = abandoned_gone.join("held");
+        std::fs::write(&held_gone_file, b"lock").unwrap();
+        let held_gone = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&held_gone_file)
+            .unwrap();
+        assert_eq!(delete(&root, "Slot"), S_OK);
+        assert!(current_named(&dir, "Slot").unwrap().is_none());
+        assert!(abandoned_gone.is_dir());
+        drop(held_gone);
+        let s = scan_result(&root, true, None).unwrap();
+        assert!(s.found.is_empty());
+        assert!(!abandoned_gone.exists(), "released .gone cleaned up by scan_result()");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saturating_totals_never_overflow_u64() {
+        let v = Version {
+            dir: PathBuf::new(),
+            highest: 1,
+            name: "slot".into(),
+            display: String::new(),
+            blobs: vec!["a".into(), "b".into()],
+            blob_sizes: vec![u64::MAX - 10, 100],
+        };
+        assert_eq!(v.total_size(), u64::MAX);
+        assert!(is_staging_dir("v3.new"));
+        assert!(is_staging_dir("v3.1.new"));
+        assert!(!is_staging_dir("v3.abc.new"));
+        assert!(is_gone_dir("Slot~0123456789abcdef.gone"));
+        assert!(is_gone_dir("Slot~0123456789abcdef.2.gone"));
+        assert!(!is_gone_dir("notacontainer.gone"));
+    }
+
+    #[test]
+    fn quota_and_submit_fail_closed_while_container_info_stays_isolated() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-xgamesave-failclosed-{}-{unique}", std::process::id()));
+        let bad_dir = container_dir(&root, "LockedSlot");
+        let good_dir = container_dir(&root, "GoodSlot");
+        commit(&bad_dir, 1, "LockedSlot", "Locked", &[("a", Source::Data(b"occupied"))]).unwrap();
+        commit(&good_dir, 1, "GoodSlot", "Good", &[("a", Source::Data(b"readable"))]).unwrap();
+
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(bad_dir.join("v1").join(MANIFEST))
+            .unwrap();
+
+        // Provider quota and new submit fail closed when another container cannot be scanned.
+        let provider = Provider { root: root.clone() };
+        assert_eq!(provider.remaining(), 0);
+        let new_update = Update {
+            dir: container_dir(&root, "NewSlot"),
+            name: "NewSlot".into(),
+            display: None,
+            changes: vec![("a".into(), Some(b"new".to_vec()))],
+        };
+        assert_eq!(new_update.submit(saves_lock()), NO_ACCESS);
+        assert!(!new_update.dir.exists());
+
+        // Whole-provider enumeration propagates error with zero callbacks.
+        extern "system" fn count_cb(_info: *const ContainerInfo, ctx: *mut c_void) -> bool {
+            // SAFETY: pointer to local usize counter.
+            unsafe { *(ctx.cast::<usize>()) += 1 };
+            true
+        }
+        let mut enum_hits = 0usize;
+        assert_eq!(
+            report(&root, |_| true, (&raw mut enum_hits).cast(), count_cb),
+            NO_ACCESS
+        );
+        assert_eq!(enum_hits, 0);
+
+        // Single-container query on GoodSlot stays isolated and succeeds despite LockedSlot.
+        let good = container_summary(&root, "GoodSlot").unwrap().expect("GoodSlot readable");
+        assert_eq!(good.name, "GoodSlot");
+        assert_eq!(good.total_size, 8);
+        assert!(container_summary(&root, "LockedSlot").is_err());
+
+        drop(held);
+        assert!(provider.remaining() > 0);
+        assert_eq!(used_bytes(&root, None).unwrap(), 16);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

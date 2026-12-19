@@ -780,6 +780,18 @@ pub fn handle_window_message(message: u32) -> bool {
     }
 }
 
+/// If the host D3D12 device is already removed, routes `what` through
+/// [`crate::host::fail`] so crash logs and process exit codes record the true
+/// `GetDeviceRemovedReason` HRESULT instead of an opaque `abort()` (`W12A-17d`).
+pub fn fail_if_device_removed(what: &str) {
+    if let Some(host) = crate::host::host_if_initialized()
+        // SAFETY: read-only D3D12 device state query on the live static host device.
+        && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
+    {
+        crate::host::fail(format_args!("{what}"));
+    }
+}
+
 fn mark(frame: u64, kind: Kind) {
     // A caller may have obtained the number just before a mode switch.
     // Recheck under the mode lock so it cannot change until the marker returns.

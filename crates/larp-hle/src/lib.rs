@@ -93,6 +93,7 @@ pub use larp_gpu::console;
 pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
 pub use larp_gpu::reflex;
+pub use larp_gpu::reflex::fail_if_device_removed;
 pub use larp_gpu::fence::{opt_fence_wait, wait_on_address};
 pub use modules::xmem::alias_pool_pages;
 pub use larp_gpu::title_wc_heap;
