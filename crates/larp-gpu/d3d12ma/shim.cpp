@@ -945,3 +945,120 @@ extern "C" HRESULT larp_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, ID3
     if (SUCCEEDED(hr)) *bytes = size;
     return hr;
 }
+
+// ---------------------------------------------------------------------------
+// Empty-block retention (`47-clancy-larp c3da859`) & thin-heap draining
+// (`02-larpcity e20f8f16f`).
+
+extern "C" void larp_d3d12ma_keep_empty_heaps(BOOL keep) {
+    D3D12MA::SetKeepEmptyBlocks(keep);
+}
+
+extern "C" UINT64 larp_d3d12ma_empty_bytes(Heaps* heaps) {
+    if (!heaps) return 0;
+    UINT64 empty = 0;
+    for (D3D12MA::Pool* pool : heaps->pools) {
+        if (pool) empty += pool->GetEmptyBlockBytes();
+    }
+    return empty;
+}
+
+extern "C" UINT64 larp_d3d12ma_oldest_empty_ms(Heaps* heaps) {
+    if (!heaps) return 0;
+    UINT64 oldest = UINT64_MAX;
+    bool found = false;
+    for (D3D12MA::Pool* pool : heaps->pools) {
+        UINT64 at = 0;
+        if (pool && pool->GetOldestEmptySince(&at) && at < oldest) {
+            oldest = at;
+            found = true;
+        }
+    }
+    if (!found) return 0;
+    const UINT64 now = GetTickCount64();
+    return now >= oldest ? (now - oldest) : 0;
+}
+
+// Releases empty blocks oldest-first across all active pools until total empty
+// block bytes <= `max_bytes` (or every remaining empty block is pinned by
+// `MinBlockCount`). Returns total bytes released.
+extern "C" UINT64 larp_d3d12ma_keep_empty(Heaps* heaps, UINT64 max_bytes) {
+    if (!heaps) return 0;
+    const UINT64 before = larp_d3d12ma_empty_bytes(heaps);
+    while (larp_d3d12ma_empty_bytes(heaps) > max_bytes) {
+        std::pair<UINT64, D3D12MA::Pool*> candidates[POOL_COUNT];
+        int n = 0;
+        for (D3D12MA::Pool* pool : heaps->pools) {
+            UINT64 at = 0;
+            if (pool && pool->GetOldestEmptySince(&at)) {
+                candidates[n++] = {at, pool};
+            }
+        }
+        if (n == 0) break;
+        std::sort(candidates, candidates + n, [](const auto& a, const auto& b) {
+            return a.first < b.first;
+        });
+        bool released_any = false;
+        for (int i = 0; i < n; ++i) {
+            if (candidates[i].second->ReleaseOldestEmptyBlock()) {
+                released_any = true;
+                break;
+            }
+        }
+        if (!released_any) break;
+    }
+    const UINT64 after = larp_d3d12ma_empty_bytes(heaps);
+    return before >= after ? (before - after) : 0;
+}
+
+// Credits a placed texture's D3D12MA piece as pending return until GPU
+// retirement releases the underlying `ID3D12Resource`.
+extern "C" BOOL larp_d3d12ma_leaving_resource(ID3D12Resource* texture) {
+    if (!texture) return FALSE;
+    D3D12MA::Allocation* alloc = alloc_of(texture);
+    if (!alloc) return FALSE;
+    const BOOL ok = alloc->LarpLeaving();
+    alloc->Release();
+    return ok;
+}
+
+extern "C" UINT32 larp_d3d12ma_pool_count() {
+    return static_cast<UINT32>(POOL_COUNT);
+}
+
+// Writes 6 UINT64 values per pool into `out_state` (`pool_cap * 6` entries):
+// `[revision, pending, draining, blocks, taken, block_size]`.
+extern "C" void larp_d3d12ma_pool_state(Heaps* heaps, UINT64* out_state, UINT32 pool_cap) {
+    if (!heaps || !out_state) return;
+    const UINT32 limit = pool_cap < static_cast<UINT32>(POOL_COUNT) ? pool_cap : static_cast<UINT32>(POOL_COUNT);
+    for (UINT32 i = 0; i < limit; ++i) {
+        UINT64* s = out_state + (static_cast<size_t>(i) * 6);
+        D3D12MA::Pool* pool = heaps->pools[i];
+        if (!pool) {
+            s[0] = s[1] = s[2] = s[3] = s[4] = s[5] = 0;
+            continue;
+        }
+        pool->LarpState(s, s + 1, s + 2, s + 3, s + 4);
+        s[5] = pool_block_size(heaps, static_cast<int>(i));
+    }
+}
+
+extern "C" BOOL larp_d3d12ma_sparse_pool(Heaps* heaps, UINT32 pool, UINT64 revision, UINT64 most,
+                                         UINT64* pairs, UINT64 capacity, UINT64* count) {
+    if (!heaps || !count || pool >= static_cast<UINT32>(POOL_COUNT) ||
+        static_cast<int>(pool) == TARGET_POOL || static_cast<int>(pool) == LARGE_RT_DS_POOL ||
+        most > 1000 || !heaps->pools[pool]) {
+        if (count) *count = 0;
+        return FALSE;
+    }
+    return heaps->pools[pool]->LarpSparse(revision, most, pairs, capacity, count);
+}
+
+extern "C" BOOL larp_d3d12ma_drain_pool(Heaps* heaps, UINT32 pool, UINT64 heap, UINT64 taken) {
+    if (!heaps || pool >= static_cast<UINT32>(POOL_COUNT) ||
+        static_cast<int>(pool) == TARGET_POOL || static_cast<int>(pool) == LARGE_RT_DS_POOL ||
+        !heaps->pools[pool]) {
+        return FALSE;
+    }
+    return heaps->pools[pool]->LarpDrain(heap, taken);
+}

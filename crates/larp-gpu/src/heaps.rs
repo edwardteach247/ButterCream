@@ -502,6 +502,68 @@ const fn warm_threshold(kind: Kind) -> u64 {
     }
 }
 
+/// System-memory (`Upload`/`ReadBack`/`Shared`) spare heap limit under live OS
+/// commit & physical RAM pressure (`54-opex a3646e6`, `02-larpcity`):
+/// returns `0` under `CommitPressure::Critical` (or `< 2560 MiB` commit headroom
+/// or `< 1 GiB` available RAM) so ALL empty `ReadBack`/`Shared`/`Upload` spares
+/// retire off-lock immediately.
+const PC_CRITICAL_COMMIT_FLOOR: u64 = 2_560 << 20;
+const PC_CRITICAL_RAM_FLOOR: u64 = 1 << 30;
+
+#[inline]
+const fn pc_spare_limit_for(
+    commit: crate::commit_pressure::CommitPressure,
+    commit_headroom: Option<u64>,
+    avail_ram: Option<u64>,
+) -> usize {
+    if matches!(commit, crate::commit_pressure::CommitPressure::Critical) {
+        return 0;
+    }
+    if let Some(c) = commit_headroom
+        && c < PC_CRITICAL_COMMIT_FLOOR
+    {
+        return 0;
+    }
+    if let Some(r) = avail_ram
+        && r < PC_CRITICAL_RAM_FLOOR
+    {
+        return 0;
+    }
+    1
+}
+
+#[inline]
+fn pc_spare_limit() -> usize {
+    let commit = crate::commit_pressure::current();
+    let headroom = crate::host::system_commit().map(|(used, limit)| limit.saturating_sub(used));
+    let avail_ram = crate::host::available_physical_ram();
+    pc_spare_limit_for(commit, headroom, avail_ram)
+}
+
+/// Effective spare cap for `kind` including critical OS commit/RAM pressure
+/// (`54-opex a3646e6`) and over-target PC `ReadBack`/`Shared` trimming
+/// (`52-larp-on-arc 65eebacb`).
+#[inline]
+const fn effective_pc_spare_cap(
+    kind: usize,
+    base: usize,
+    pc_limit: usize,
+    card_over_target: bool,
+) -> usize {
+    if is_card_idx(kind) {
+        return base;
+    }
+    if pc_limit == 0 {
+        return 0;
+    }
+    // Under card VRAM target overshoot, retire empty `ReadBack`/`Shared` PC
+    // spares too (even on low-VRAM cards) while leaving `Upload` ring spares warm.
+    if card_over_target && matches!(kind, 2 | 3) {
+        return 0;
+    }
+    base
+}
+
 #[inline]
 const fn spare_cap_for(kind: usize, card_pressure: bool, tight_vram: bool) -> usize {
     match kind {
@@ -669,7 +731,12 @@ fn start_warmer() {
                                     || crate::cardmem::settling())
                         };
                         let tight = tight_card_vram(idx);
-                        let target_spares = spare_cap_for(idx, card_pressure, tight);
+                        let target_spares = effective_pc_spare_cap(
+                            idx,
+                            spare_cap_for(idx, card_pressure, tight),
+                            if kind.is_card() { 1 } else { pc_spare_limit() },
+                            crate::cardmem::over_target(),
+                        );
                         if target_spares == 0 {
                             break;
                         }
@@ -783,6 +850,9 @@ fn request_warm(kind: Kind) {
         if blocked {
             return;
         }
+    }
+    if !kind.is_card() && pc_spare_limit() == 0 {
+        return;
     }
     start_warmer();
     let bit = 1u16 << (kind as u16);
@@ -901,14 +971,19 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     }
     let hs = heap_size(kind);
     let desc = heap_desc(kind);
-    let mut heap: Option<ID3D12Heap> = None;
+    let admission_res = crate::cardmem::admission::begin_unconditional(kind.place(), hs);
     let t0 = crate::hitch::enabled().then(Instant::now);
-    // SAFETY: plain creation.
-    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    // SAFETY: plain creation; POOLS is not held and `reclaim_emergency` uses try_lock only.
+    let made: windows::core::Result<Option<ID3D12Heap>> =
+        crate::cardmem::commit::retry_d3d12_oom("heaps::CreateHeap", hs, || {
+            let mut heap: Option<ID3D12Heap> = None;
+            unsafe { device.CreateHeap(&desc, &mut heap) }.map(|()| heap)
+        });
     if let Some(t0) = t0 {
         crate::hitch::record_extra(crate::hitch::Extra::CreateHeap, t0.elapsed().as_micros() as u64, hs);
     }
-    let Some(heap) = made.as_ref().ok().and(heap) else {
+    let Some(heap) = made.as_ref().ok().and_then(Clone::clone) else {
+        drop(admission_res);
         if let Err(e) = &made
             && creation_lost(e, "a heap of placed buffers' creation")
         {
@@ -931,6 +1006,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
+    if let Some(r) = admission_res {
+        r.commit();
+    }
     crate::residency::set_heap(device, &heap, residency_priority(kind));
     crate::made::at("heap of placed buffers", hs);
     crate::hostmem::heap_of_pieces(kind.place(), hs);
@@ -1052,19 +1130,28 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         // otherwise keep up to `spare_cap + BURST_SLACK` warm for `IDLE_MS`
         // so burst release waves reuse heaps instead of triggering 45 ms
         // `CreateHeap` driver locks on the next frame.
+        let card_over_target = crate::cardmem::over_target();
         let card_pressure = is_card_idx(kind)
             && (crate::cardmem::low_vram()
-                || crate::cardmem::over_target()
+                || card_over_target
                 || crate::cardmem::settling()
                 || crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 92));
+        let pc_limit = if is_card_idx(kind) { 1 } else { pc_spare_limit() };
+        let pc_pressure = !is_card_idx(kind) && (pc_limit == 0 || (card_over_target && matches!(kind, 2 | 3)));
         let tight = tight_card_vram(kind);
         let calm = !card_pressure && !tight && calm_card_vram(kind);
-        let spare_cap = spare_cap_with_cooldown(
+        let base_cap = effective_pc_spare_cap(
             kind,
             spare_cap_for(kind, card_pressure, tight),
+            pc_limit,
+            card_over_target,
+        );
+        let spare_cap = spare_cap_with_cooldown(
+            kind,
+            base_cap,
             pool.creation.is_ready(),
         );
-        if now_empty && should_release_immediately(kind, pool.empty_count, spare_cap, card_pressure, calm) {
+        if now_empty && should_release_immediately(kind, pool.empty_count, spare_cap, card_pressure || pc_pressure, calm) {
             pool.total_free -= hs;
             pool.empty_count -= 1;
             pool.heaps[heap].take()
@@ -1085,16 +1172,24 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
 /// for card heaps under VRAM pressure), offloaded to `larp-heap-warm`.
 pub(crate) fn trim_idle(now: u64) {
     let mut to_retire: Vec<(usize, ID3D12Heap, crate::hostmem::Place, u64)> = Vec::new();
+    let card_over_target = crate::cardmem::over_target();
+    let pc_limit = pc_spare_limit();
     for kind in 0..KINDS {
         let hs = heap_size_idx(kind);
         let card_pressure = is_card_idx(kind)
             && (crate::cardmem::low_vram()
-                || crate::cardmem::over_target()
+                || card_over_target
                 || crate::cardmem::settling()
                 || crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 92));
+        let pc_pressure = !is_card_idx(kind) && (pc_limit == 0 || (card_over_target && matches!(kind, 2 | 3)));
         let tight = tight_card_vram(kind);
         let calm = !card_pressure && !tight && calm_card_vram(kind);
-        let spare_cap = trim_idle_cap_for(kind, card_pressure, tight, calm);
+        let spare_cap = effective_pc_spare_cap(
+            kind,
+            trim_idle_cap_for(kind, card_pressure, tight, calm),
+            pc_limit,
+            card_over_target,
+        );
         let Ok(mut guard) = POOLS[kind].try_lock() else { continue };
         let p = &mut *guard;
         let spare_cap = spare_cap_with_cooldown(kind, spare_cap, p.creation.is_ready());
@@ -1105,7 +1200,7 @@ pub(crate) fn trim_idle(now: u64) {
             if p.empty_count <= spare_cap {
                 break;
             }
-            if slot.as_ref().is_some_and(|h| h.empty(hs) && idle_expired(h.empty_since, now, card_pressure, calm))
+            if slot.as_ref().is_some_and(|h| h.empty(hs) && idle_expired(h.empty_since, now, card_pressure || pc_pressure, calm))
                 && let Some(h) = slot.take()
             {
                 p.total_free -= hs;
@@ -1118,6 +1213,44 @@ pub(crate) fn trim_idle(now: u64) {
         GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
         retire_heap(heap, place, hs);
     }
+}
+
+/// Under critical commit/RAM pressure (`pc_spare_limit() == 0`), immediately
+/// retires ALL empty `ReadBack` and `Shared` (plus `Upload`) PC spares off-lock
+/// (`54-opex a3646e6`). Returns `(heaps_retired, bytes_retired)`.
+pub(crate) fn trim_empty_critical_pc() -> (usize, u64) {
+    if pc_spare_limit() > 0 {
+        return (0, 0);
+    }
+    let mut to_retire: Vec<(usize, ID3D12Heap, u64)> = Vec::new();
+    let mut total_bytes = 0u64;
+    for kind in [Kind::ReadBack as usize, Kind::Shared as usize, Kind::Upload as usize] {
+        let hs = heap_size_idx(kind);
+        let Ok(mut guard) = POOLS[kind].try_lock() else { continue };
+        let p = &mut *guard;
+        if p.empty_count == 0 {
+            continue;
+        }
+        for slot in &mut p.heaps {
+            if p.empty_count == 0 {
+                break;
+            }
+            if slot.as_ref().is_some_and(|h| h.empty(hs))
+                && let Some(h) = slot.take()
+            {
+                p.total_free -= hs;
+                p.empty_count -= 1;
+                total_bytes += hs;
+                to_retire.push((kind, h.heap, hs));
+            }
+        }
+    }
+    let count = to_retire.len();
+    for (kind, heap, hs) in to_retire {
+        GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
+        retire_heap(heap, crate::hostmem::Place::Pc, hs);
+    }
+    (count, total_bytes)
 }
 
 fn residency_priority(kind: Kind) -> crate::residency::Priority {
@@ -1152,6 +1285,46 @@ pub(crate) fn repromote_card_heaps(device: &ID3D12Device) {
             crate::residency::set_heap(device, &heap, prio);
         }
     }
+}
+
+/// Synchronously drains ALL empty heaps (`in_use == 0`) off-lock during
+/// emergency `E_OUTOFMEMORY` / commit-refusal reclaim so the immediate single
+/// retry observes freed VRAM and OS commit right away. Uses `try_lock` on each
+/// pool so it is always deadlock-free.
+pub(crate) fn drain_empty_heaps_now(include_pc: bool) -> u64 {
+    let mut to_drop: Vec<(usize, ID3D12Heap, crate::hostmem::Place, u64)> = Vec::new();
+    let mut total_bytes = 0u64;
+    for kind in 0..KINDS {
+        if !include_pc && !is_card_idx(kind) {
+            continue;
+        }
+        let hs = heap_size_idx(kind);
+        let Ok(mut guard) = POOLS[kind].try_lock() else { continue };
+        let p = &mut *guard;
+        if p.empty_count == 0 {
+            continue;
+        }
+        for slot in &mut p.heaps {
+            if p.empty_count == 0 {
+                break;
+            }
+            if slot.as_ref().is_some_and(|h| h.empty(hs))
+                && let Some(h) = slot.take()
+            {
+                p.total_free -= hs;
+                p.empty_count -= 1;
+                total_bytes += hs;
+                to_drop.push((kind, h.heap, place_idx(kind), hs));
+            }
+        }
+    }
+    for (kind, heap, place, hs) in to_drop {
+        drop(heap);
+        crate::hostmem::heap_of_pieces_gone(place, hs);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
+    }
+    total_bytes
 }
 
 /// Immediately retires ALL empty card heaps (`in_use == 0`) off-thread via
@@ -1817,5 +1990,31 @@ mod tests {
         }
         // PC pools are unaffected by card cooldown clamping.
         assert_eq!(spare_cap_with_cooldown(Kind::Upload as usize, 0, false), 0);
+    }
+
+    #[test]
+    fn critical_pressure_and_over_target_retire_pc_spares() {
+        use crate::commit_pressure::CommitPressure;
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+
+        assert_eq!(pc_spare_limit_for(CommitPressure::Normal, Some(8 * GIB), Some(8 * GIB)), 1);
+        assert_eq!(pc_spare_limit_for(CommitPressure::Critical, Some(8 * GIB), Some(8 * GIB)), 0);
+        assert_eq!(pc_spare_limit_for(CommitPressure::Normal, Some(2560 * MIB - 1), Some(8 * GIB)), 0);
+        assert_eq!(pc_spare_limit_for(CommitPressure::Normal, Some(2560 * MIB), Some(GIB - 1)), 0);
+        assert_eq!(pc_spare_limit_for(CommitPressure::Normal, Some(2560 * MIB), Some(GIB)), 1);
+
+        // At pc_limit == 0 (critical), Upload, ReadBack, and Shared drop to 0 spares while card pools are untouched.
+        for k in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
+            assert_eq!(effective_pc_spare_cap(k as usize, 1, 0, false), 0);
+            assert_eq!(effective_pc_spare_cap(k as usize, 2, 0, true), 0);
+        }
+        assert_eq!(effective_pc_spare_cap(Kind::Card as usize, 1, 0, false), 1);
+
+        // When card is over target (non-critical commit), ReadBack & Shared trim to 0 while Upload keeps spares.
+        assert_eq!(effective_pc_spare_cap(Kind::ReadBack as usize, 1, 1, true), 0);
+        assert_eq!(effective_pc_spare_cap(Kind::Shared as usize, 1, 1, true), 0);
+        assert_eq!(effective_pc_spare_cap(Kind::Upload as usize, 2, 1, true), 2);
+        assert_eq!(effective_pc_spare_cap(Kind::ReadBack as usize, 1, 1, false), 1);
     }
 }
