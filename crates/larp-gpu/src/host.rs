@@ -12877,8 +12877,14 @@ struct Flight {
 impl Flight {
     fn touch_ref(&self) -> Option<&Touch> {
         Some(self.touch.as_ref()?.get_or_make(|noted, from| {
-            let runs: Vec<&HostList> = self.order.iter().map(|&i| self.lists[i].host()).collect();
+            let runs: Vec<&HostList> = self.order.iter().filter_map(|&i| self.lists[i].as_host()).collect();
             let mut t = Touch::of(&runs, &self.groups_of, self.card.as_ref(), noted, from);
+            if self.lists.iter().any(crate::list::Detached::is_resolved_barriers) {
+                extend_touch_with_barriers(
+                    &mut t,
+                    self.order.iter().filter_map(|&i| self.lists[i].as_resolved_barriers()),
+                );
+            }
             t.resolve_marks(&self.marks, self.fence);
             t
         }))
@@ -12928,7 +12934,9 @@ fn flight_effects(sent: &Sent, lists: &[crate::list::Detached], order: &[usize])
     };
     base_effects
         || order.iter().any(|&i| {
-            let h = lists[i].host();
+            let Some(h) = lists[i].as_host() else {
+                return false;
+            };
             h.has_raw_backs.load(Ordering::Relaxed)
                 || (!unblock_readbacks && h.has_readback_objs.load(Ordering::Relaxed))
         })
@@ -12944,7 +12952,9 @@ fn flight_has_land_work(sent: &Sent, lists: &[crate::list::Detached], order: &[u
         || crate::cardzones::active()
         || !sent.layers.is_empty()
         || order.iter().any(|&i| {
-            let h = lists[i].host();
+            let Some(h) = lists[i].as_host() else {
+                return false;
+            };
             h.has_any_backs() || h.zones.has_key()
         })
 }
@@ -13366,6 +13376,88 @@ fn ranges_meet_max_b(a_ranges: &[(usize, usize, u64)], b_ranges: &[(usize, usize
         }
     }
     best
+}
+
+/// Folds virtualized barrier-only lists' texture names and held shadow buffer
+/// copies into `Touch` using the exact `group_slot` watermark recorded in
+/// `Host::submit`.
+fn extend_touch_with_barriers<'a>(
+    t: &mut Touch,
+    barriers: impl Iterator<Item = &'a crate::barriers::ResolvedPendingBarriers>,
+) {
+    for resolved in barriers {
+        let g = resolved.group_slot.load(Ordering::Relaxed);
+        if !resolved.named.is_empty() {
+            t.textures.reserve(resolved.named.len());
+            for (copy, written) in &resolved.named {
+                let key = std::sync::Arc::as_ptr(copy) as usize;
+                let entry = t.textures.entry(key).or_default();
+                if *written {
+                    entry.write = entry.write.max(g);
+                } else {
+                    entry.read = entry.read.max(g);
+                }
+            }
+        }
+        if !resolved.held_copies.is_empty() {
+            t.held.reserve(resolved.held_copies.len());
+            for shadow in &resolved.held_copies {
+                t.held.insert(std::sync::Arc::as_ptr(shadow) as usize);
+                if shadow.is_slab() {
+                    t.slab_buffers.insert(shadow.buffer.as_raw() as usize);
+                }
+            }
+        }
+    }
+}
+
+/// Applies deduplicated `(HostTexture, subresource, layout)` entries in exact
+/// recorded order (shared by [`HostList::layouts_submitted`] and virtualized
+/// barrier-only `DIRECT` lists).
+fn apply_layout_entries(
+    entries: &[(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32, u32)],
+) {
+    let n = entries.len();
+    if n <= 1 {
+        if let Some((copy, sub, layout, _)) = entries.first() {
+            copy.stated(*sub, *layout);
+        }
+        return;
+    }
+    const SMALL: usize = 8;
+    if n <= SMALL {
+        let mut keys = [(0usize, [0u32; 6]); SMALL];
+        for (dst, (copy, sub, _, _)) in keys[..n].iter_mut().zip(entries.iter()) {
+            *dst = (std::sync::Arc::as_ptr(copy) as usize, *sub);
+        }
+        let mut keep = [0usize; SMALL];
+        let keep_len = dedup_layout_entry_indices_small(&keys[..n], &mut keep);
+        for &idx in keep[..keep_len].iter().rev() {
+            let (copy, sub, layout, _) = &entries[idx];
+            copy.stated(*sub, *layout);
+        }
+        return;
+    }
+    thread_local! {
+        static DEDUP: std::cell::RefCell<(GenSet<usize>, GenSet<(usize, [u32; 6])>, Vec<usize>)> =
+            std::cell::RefCell::new((GenSet::default(), GenSet::default(), Vec::new()));
+    }
+    DEDUP.with(|cell| {
+        let (seen_whole, seen_sub, keep) = &mut *cell.borrow_mut();
+        seen_whole.clear();
+        seen_sub.clear();
+        keep.clear();
+        dedup_layout_entry_indices(
+            entries.iter().map(|(copy, sub, _, _)| (std::sync::Arc::as_ptr(copy) as usize, *sub)),
+            seen_whole,
+            seen_sub,
+            keep,
+        );
+        for &idx in keep.iter().rev() {
+            let (copy, sub, layout, _) = &entries[idx];
+            copy.stated(*sub, *layout);
+        }
+    });
 }
 
 impl Touch {
@@ -16055,7 +16147,9 @@ pub(crate) fn batch_has_gpu_to_cpu_effects(lists: &[crate::list::Detached]) -> b
         if d.is_pending() {
             return true;
         }
-        let h = d.host();
+        let Some(h) = d.as_host() else {
+            return false;
+        };
         h.has_gpu_write.load(Ordering::Relaxed)
             || h.has_any_backs()
             || h.has_card_declared.load(Ordering::Relaxed)
@@ -16071,7 +16165,9 @@ pub(crate) fn batch_has_cpu_steps(lists: &[crate::list::Detached]) -> bool {
         if d.is_pending() {
             return true;
         }
-        let h = d.host();
+        let Some(h) = d.as_host() else {
+            return false;
+        };
         if h.has_open_uses.load(Ordering::Relaxed)
             || h.heap_pass_stamp.load(Ordering::Relaxed) != 0
         {
@@ -23547,7 +23643,7 @@ impl Host {
                 if check_removed && removed_reason(&self.device).is_err() {
                     let refs: Vec<&Flight> = flights.iter().map(|f| &**f).collect();
                     say_flights(&refs, "landing at the removal", 3, true);
-                    let runs: Vec<&HostList> = refs.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
+                    let runs: Vec<&HostList> = refs.iter().flat_map(|f| f.order.iter().filter_map(|&i| f.lists[i].as_host())).collect();
                     fail(format_args!(
                         "host GPU device removed after {} submissions sent ahead of {} lists{}{}",
                         refs.len(),
@@ -23609,8 +23705,10 @@ impl Host {
             if flight.has_land_work || cardzones_on || !flight.layers.is_empty() {
                 for (run, &i) in flight.order.iter().enumerate() {
                     crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at);
-                    read_backs(flight.lists[i].host());
-                    crate::cardzones::landed(flight.queue, flight.lists[i].host(), flight.sent_at);
+                    if let Some(h) = flight.lists[i].as_host() {
+                        read_backs(h);
+                        crate::cardzones::landed(flight.queue, h, flight.sent_at);
+                    }
                 }
                 crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at);
             }
@@ -23856,7 +23954,7 @@ impl Host {
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         crate::queue::drain_submit_lane();
-        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2], false, None);
+        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2], false, None, None);
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
@@ -25109,9 +25207,60 @@ impl Host {
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
         late_threads();
-        let sent = {
+        let has_barriers = order.iter().any(|&i| lists[i].is_barriers());
+        let sent = if !has_barriers {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, true, false, queue, after, order.len() == lists.len(), None)
+            self.submit(&runs, true, false, queue, after, order.len() == lists.len(), None, None)
+        } else {
+            let allow_virtual = !cfg!(feature = "diagnostics")
+                && queue == crate::queues::GRAPHICS
+                && !dred_on()
+                && !crate::cardzones::active();
+            let mut seen_once = FastSet::default();
+            let mut dup_barriers = FastSet::default();
+            for &i in &order {
+                if lists[i].is_barriers() && !seen_once.insert(i) {
+                    dup_barriers.insert(i);
+                }
+            }
+            let mut v_batches: Vec<Vec<crate::barriers::Batch>> = Vec::new();
+            let mut v_slots: Vec<(usize, usize)> = Vec::new();
+            let mut run_pos = 0usize;
+            let mut kept_order: Vec<usize> = Vec::with_capacity(order.len());
+            for &i in &order {
+                if lists[i].is_barriers() {
+                    if allow_virtual
+                        && !dup_barriers.contains(&i)
+                        && let Some(batches) = lists[i].try_resolve_barriers()
+                    {
+                        v_slots.push((run_pos, i));
+                        v_batches.push(batches);
+                        kept_order.push(i);
+                    } else if lists[i].materialize_barriers() {
+                        kept_order.push(i);
+                        run_pos += 1;
+                    }
+                } else {
+                    kept_order.push(i);
+                    run_pos += 1;
+                }
+            }
+            order = kept_order;
+            let mut runs: Vec<&HostList> = Vec::with_capacity(run_pos);
+            for &i in &order {
+                if let Some(h) = lists[i].as_host() {
+                    runs.push(h);
+                }
+            }
+            let mut vb_meta: Vec<(usize, &crate::barriers::ResolvedPendingBarriers)> =
+                Vec::with_capacity(v_slots.len());
+            for &(pos, idx) in &v_slots {
+                if let Some(r) = lists[idx].as_resolved_barriers() {
+                    vb_meta.push((pos, r));
+                }
+            }
+            let vb_arg = (!vb_meta.is_empty()).then_some((vb_meta.as_slice(), v_batches.as_mut_slice()));
+            self.submit(&runs, true, false, queue, after, order.len() == lists.len(), None, vb_arg)
         };
         let Some((submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -25469,7 +25618,7 @@ impl Host {
     fn execute_own(&self, list: &HostList, reflex: &mut crate::reflex::Presentation<'_>) -> u64 {
         crate::queue::drain_submit_lane();
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2], false, None) else {
+        let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2], false, None, None) else {
             return 0;
         };
         reflex.submitted();
@@ -25719,7 +25868,15 @@ impl Host {
         after: [u64; 2],
         unique: bool,
         reflex: Option<&mut crate::reflex::Presentation<'_>>,
+        virtual_barriers: Option<(
+            &[(usize, &crate::barriers::ResolvedPendingBarriers)],
+            &mut [Vec<crate::barriers::Batch>],
+        )>,
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+        let (vb_meta, mut vb_batches) = match virtual_barriers {
+            Some((meta, batches)) => (meta, Some(batches)),
+            None => (&[][..], None),
+        };
         struct FlightSubmitGuard(u64);
         impl Drop for FlightSubmitGuard {
             #[inline]
@@ -26176,7 +26333,31 @@ impl Host {
         }
         let mut mdei_hoisted_through: usize = 0;
         let mut in_preludes = false;
+        let mut next_vb: usize = 0;
         for (i, list) in runs.iter().enumerate() {
+            while next_vb < vb_meta.len() && vb_meta[next_vb].0 == i {
+                if !in_preludes {
+                    crate::submitzones::to(crate::submitzones::Place::Preludes);
+                    in_preludes = true;
+                }
+                let resolved = vb_meta[next_vb].1;
+                materialize_solo(&mut pending_solo, prelude);
+                apply_layout_entries(&resolved.entries);
+                for shadow in &resolved.held_copies {
+                    if shadow.tracks_inflight() {
+                        shadow.note_submitted(this_submission);
+                    }
+                }
+                if let Some(all_batches) = vb_batches.as_deref_mut() {
+                    let batches = std::mem::take(&mut all_batches[next_vb]);
+                    if !batches.is_empty() {
+                        queue_barriers(prelude, batches);
+                    }
+                }
+                resolved.group_slot.store((ends.len() as u64).saturating_add(1), Ordering::Relaxed);
+                crate::allocators::skipped();
+                next_vb += 1;
+            }
             let gpu_work = list.has_gpu_work();
             let needs_steps = any_waits
                 || list.needs_heavy_submit_steps(direct_trust)
@@ -26224,7 +26405,10 @@ impl Host {
                 // eliminating mid-render-pass Graphics<->Compute switches.
                 if i >= mdei_hoisted_through && list.has_mdei_pre() {
                     materialize_solo(&mut pending_solo, prelude);
-                    mdei_hoisted_through = collect_hoisted_mdei(runs, i, late, coalesce, prelude);
+                    let mdei_end = vb_meta
+                        .get(next_vb)
+                        .map_or(runs.len(), |&(p, _)| p.min(runs.len()));
+                    mdei_hoisted_through = collect_hoisted_mdei(&runs[..mdei_end], i, late, coalesce, prelude);
                 }
                 let job = list.take_queue_job();
                 let has_job = job.is_some();
@@ -26375,6 +26559,29 @@ impl Host {
                     &mut jobs,
                 );
             }
+        }
+        while next_vb < vb_meta.len() {
+            if !in_preludes {
+                crate::submitzones::to(crate::submitzones::Place::Preludes);
+                in_preludes = true;
+            }
+            let resolved = vb_meta[next_vb].1;
+            materialize_solo(&mut pending_solo, prelude);
+            apply_layout_entries(&resolved.entries);
+            for shadow in &resolved.held_copies {
+                if shadow.tracks_inflight() {
+                    shadow.note_submitted(this_submission);
+                }
+            }
+            if let Some(all_batches) = vb_batches.as_deref_mut() {
+                let batches = std::mem::take(&mut all_batches[next_vb]);
+                if !batches.is_empty() {
+                    queue_barriers(prelude, batches);
+                }
+            }
+            resolved.group_slot.store((ends.len() as u64).saturating_add(1), Ordering::Relaxed);
+            crate::allocators::skipped();
+            next_vb += 1;
         }
         #[cfg(feature = "diagnostics")]
         let allow_prelude_coalesce = coalesce && !cardzones_on && (late || !timing());
@@ -26762,6 +26969,9 @@ impl Host {
                         for g in &mut groups_of {
                             *g += 1;
                         }
+                        for &(_, resolved) in vb_meta {
+                            resolved.group_slot.fetch_add(1, Ordering::Relaxed);
+                        }
                         pre_marked = true;
                     }
                 }
@@ -26798,7 +27008,11 @@ impl Host {
                 made: OnceLock::new(),
             })
         } else {
-            let t = Box::new(Touch::of(runs, &groups_of, card.as_ref(), &noted, submitted[queue]));
+            let mut t = Touch::of(runs, &groups_of, card.as_ref(), &noted, submitted[queue]);
+            if !vb_meta.is_empty() {
+                extend_touch_with_barriers(&mut t, vb_meta.iter().map(|&(_, r)| r));
+            }
+            let t = Box::new(t);
             if queue == crate::queues::GRAPHICS {
                 self.graphics_lists(&t, floor);
             } else {
@@ -26844,6 +27058,8 @@ impl Host {
                                     }
                                     let d = l.deferred_ro();
                                     d.copies_held.contains_key(&ptr) || d.refresh_holds.contains_key(&ptr)
+                                }) || vb_meta.iter().any(|&(_, r)| {
+                                    r.held_copies.iter().any(|h| std::sync::Arc::as_ptr(h) as usize == ptr)
                                 })
                             })
                         },
@@ -26969,6 +27185,11 @@ impl Host {
                     for shadow in deferred.refresh_holds.values() {
                         record_shadow_read(shadow);
                     }
+                }
+            }
+            for &(_, resolved) in vb_meta {
+                for shadow in &resolved.held_copies {
+                    record_shadow_read(shadow);
                 }
             }
             for shadow in &open_shadows {
@@ -29002,47 +29223,7 @@ impl HostList {
             return;
         }
         let entries = self.entries.lock();
-        let n = entries.len();
-        if n <= 1 {
-            if let Some((copy, sub, layout, _)) = entries.first() {
-                copy.stated(*sub, *layout);
-            }
-            return;
-        }
-        const SMALL: usize = 8;
-        if n <= SMALL {
-            let mut keys = [(0usize, [0u32; 6]); SMALL];
-            for (dst, (copy, sub, _, _)) in keys[..n].iter_mut().zip(entries.iter()) {
-                *dst = (std::sync::Arc::as_ptr(copy) as usize, *sub);
-            }
-            let mut keep = [0usize; SMALL];
-            let keep_len = dedup_layout_entry_indices_small(&keys[..n], &mut keep);
-            for &idx in keep[..keep_len].iter().rev() {
-                let (copy, sub, layout, _) = &entries[idx];
-                copy.stated(*sub, *layout);
-            }
-            return;
-        }
-        thread_local! {
-            static DEDUP: std::cell::RefCell<(GenSet<usize>, GenSet<(usize, [u32; 6])>, Vec<usize>)> =
-                std::cell::RefCell::new((GenSet::default(), GenSet::default(), Vec::new()));
-        }
-        DEDUP.with(|cell| {
-            let (seen_whole, seen_sub, keep) = &mut *cell.borrow_mut();
-            seen_whole.clear();
-            seen_sub.clear();
-            keep.clear();
-            dedup_layout_entry_indices(
-                entries.iter().map(|(copy, sub, _, _)| (std::sync::Arc::as_ptr(copy) as usize, *sub)),
-                seen_whole,
-                seen_sub,
-                keep,
-            );
-            for &idx in keep.iter().rev() {
-                let (copy, sub, layout, _) = &entries[idx];
-                copy.stated(*sub, *layout);
-            }
-        });
+        apply_layout_entries(&entries);
     }
 
     /// The host layout `copy` is in at this point of the list's recording:
@@ -36426,7 +36607,7 @@ impl Host {
                         flown
                     }
                     None => {
-                        let _ = self.submit(&[copy], false, false, crate::queues::GRAPHICS, [0; 2], false, Some(&mut reflex));
+                        let _ = self.submit(&[copy], false, false, crate::queues::GRAPHICS, [0; 2], false, Some(&mut reflex), None);
                         0
                     }
                 }

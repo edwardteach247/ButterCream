@@ -980,7 +980,19 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             unsafe { device.CreateHeap(&desc, &mut heap) }.map(|()| heap)
         });
     if let Some(t0) = t0 {
-        crate::hitch::record_extra(crate::hitch::Extra::CreateHeap, t0.elapsed().as_micros() as u64, hs);
+        let us = t0.elapsed().as_micros() as u64;
+        crate::hitch::record_extra(crate::hitch::Extra::CreateHeap, us, hs);
+        if us >= 15_000 && crate::hitch::world_frames_drawn() >= 10 {
+            tracing::warn!(
+                target: "larp_gpu::hitch",
+                source = "heaps",
+                kind = ?kind,
+                ms = format_args!("{:.1}", us as f64 / 1000.0),
+                size = format_args!("{hs:#x}"),
+                frame = crate::frame::current(),
+                "create_heap_src"
+            );
+        }
     }
     let Some(heap) = made.as_ref().ok().and_then(Clone::clone) else {
         drop(admission_res);

@@ -109,14 +109,85 @@ fn adaptive_spare_target_for(
     };
     // `D3D12_HEAP_TYPE_DEFAULT` texture heaps reside in dedicated VRAM on discrete
     // GPUs (governed by `used_pct` / `may_grow`), not host RAM. Only taper aggressively
-    // on host RAM at 512/1024 MiB on UMA APUs; discrete GPUs use 256/512 MiB emergency
-    // thresholds so brief world-entry RAM dips don't cause synchronous `CreateHeap` convoys.
-    let (zero_floor, cap2_floor) = if is_uma { (512 * MIB, 1024 * MIB) } else { (256 * MIB, 512 * MIB) };
-    match avail_ram {
-        Some(avail) if avail < zero_floor => 0,
-        Some(avail) if avail < cap2_floor => base.min(2),
-        _ => base,
+    // on host RAM at 512/1024 MiB on UMA APUs; discrete GPUs keep >= 8 total spares
+    // (guaranteeing >= 4 regular non-RTDS spares alongside small/large/RTDS coverage)
+    // down to 128 MiB free host RAM and >= 4 below 128 MiB so transient host-RAM dips
+    // (e.g. startup `.nvph` mapping) never starve VRAM spares into CreateHeap convoys.
+    if is_uma {
+        match avail_ram {
+            Some(avail) if avail < 512 * MIB => 0,
+            Some(avail) if avail < 1024 * MIB => base.min(2),
+            _ => base,
+        }
+    } else {
+        match avail_ram {
+            Some(avail) if avail < 128 * MIB => base.min(4),
+            Some(avail) if avail < 512 * MIB => base.min(8),
+            _ => base,
+        }
     }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn apply_effective_spare_guards(
+    env_override: Option<usize>,
+    mut base: usize,
+    used_pct: Option<u32>,
+    avail_ram: Option<u64>,
+    is_uma: bool,
+    vram_headroom_2g: bool,
+    may_grow: bool,
+    settling: bool,
+    trim_active: bool,
+    over_target: bool,
+    world_frames: u64,
+    commit: crate::commit_pressure::CommitPressure,
+) -> usize {
+    const MIB: u64 = 1024 * 1024;
+    let runway_ram_ok = if is_uma {
+        avail_ram.is_none_or(|avail| avail >= 1024 * MIB)
+    } else {
+        (vram_headroom_2g && commit < crate::commit_pressure::CommitPressure::Critical && may_grow)
+            || avail_ram.is_none_or(|avail| avail >= 512 * MIB)
+    };
+    // Keep initial world-entry streaming runway warm (>= 10 spares) during the
+    // first 30 world frames while VRAM < 80% and physical RAM >= floor (or on
+    // discrete GPUs whenever dedicated VRAM has >= 2 GiB headroom, commit
+    // pressure < Critical, and `may_grow` permits growth) so the first
+    // world-entry texture burst never stalls on a synchronous 50 ms CreateHeap.
+    if env_override.is_none()
+        && (!settling || vram_headroom_2g)
+        && world_frames < 30
+        && used_pct.is_none_or(|pct| pct < 80)
+        && runway_ram_ok
+    {
+        base = base.max(10);
+    }
+    // Only clamp spares to 2 during the 60 s startup settling window when VRAM
+    // headroom is genuinely tight (< 2 GiB free); high-headroom GPUs (12–32 GB)
+    // keep their spare runway so world entry doesn't hit 50–120 ms CreateHeap stalls!
+    if env_override.is_none() && settling && !vram_headroom_2g {
+        base = base.min(2);
+    }
+    if env_override.is_none() && (trim_active || over_target) {
+        base = base.min(1);
+    }
+    // W9A-9 (`02-larpcity #123`): under Windows commit pressure, drop empty texture
+    // heaps to floor on UMA or at `Critical`. On discrete GPUs with >= 2 GiB dedicated
+    // VRAM headroom and `may_grow`, `Tight` keeps an anti-hitch spare floor (10 during
+    // world entry, 8 in steady state) because `DEFAULT` heaps reside in VRAM, not RAM.
+    if commit >= crate::commit_pressure::CommitPressure::Critical {
+        base = 0;
+    } else if commit >= crate::commit_pressure::CommitPressure::Tight {
+        if !is_uma && vram_headroom_2g && may_grow {
+            let cap = if world_frames < 30 && used_pct.is_none_or(|pct| pct < 80) { 10 } else { 8 };
+            base = base.min(cap);
+        } else {
+            base = 0;
+        }
+    }
+    base
 }
 
 #[cfg(test)]
@@ -162,35 +233,34 @@ fn effective_spare_target() -> usize {
     let used_pct = crate::cardmem::used_target_percent();
     let avail_ram = crate::host::available_physical_ram();
     let is_uma = crate::host::host().and_then(|h| h.uma_classification()).unwrap_or(false);
-    let mut base = adaptive_spare_target_for(env, used_pct, avail_ram, is_uma);
+    let raw = adaptive_spare_target_for(env, used_pct, avail_ram, is_uma);
     let vram_headroom_2g = figures.is_some_and(|f| f.budget.saturating_sub(f.used) >= (2u64 << 30));
-    let runway_ram_floor = if is_uma { 1024 * 1024 * 1024 } else { 512 * 1024 * 1024 };
-    // Keep initial world-entry streaming runway warm (>= 10 spares) during the
-    // first 30 world frames while VRAM < 80% and physical RAM >= floor so the
-    // first world-entry texture burst never stalls on a synchronous 50 ms CreateHeap.
-    if env.is_none()
-        && (!crate::cardmem::settling() || vram_headroom_2g)
-        && crate::hitch::world_frames_drawn() < 30
-        && used_pct.is_none_or(|pct| pct < 80)
-        && avail_ram.is_none_or(|avail| avail >= runway_ram_floor)
-    {
-        base = base.max(10);
-    }
-    // Only clamp spares to 2 during the 60 s startup settling window when VRAM
-    // headroom is genuinely tight (< 2 GiB free); high-headroom GPUs (12–32 GB)
-    // keep their spare runway so world entry doesn't hit 50–120 ms CreateHeap stalls!
-    if env.is_none() && crate::cardmem::settling() && !vram_headroom_2g {
-        base = base.min(2);
-    }
-    if env.is_none() && (TRIM_EXCESS.load(Ordering::Acquire) > 0 || crate::cardmem::over_target()) {
-        base = base.min(1);
-    }
-    // W9A-9 (`02-larpcity #123`): under Windows commit pressure, drop empty texture heaps to floor.
-    if crate::commit_pressure::current() >= crate::commit_pressure::CommitPressure::Tight {
-        base = 0;
-    }
+    let may_grow = crate::cardmem::may_grow(block_size());
+    let settling = crate::cardmem::settling();
+    let trim_active = TRIM_EXCESS.load(Ordering::Acquire) > 0;
+    let over_target = crate::cardmem::over_target();
+    let commit = crate::commit_pressure::current();
+    let base = apply_effective_spare_guards(
+        env,
+        raw,
+        used_pct,
+        avail_ram,
+        is_uma,
+        vram_headroom_2g,
+        may_grow,
+        settling,
+        trim_active,
+        over_target,
+        crate::hitch::world_frames_drawn(),
+        commit,
+    );
     let prev = LAST_SPARE_TARGET.load(Ordering::Relaxed);
-    let next = if env.is_none() && !crate::cardmem::settling() && TRIM_EXCESS.load(Ordering::Acquire) == 0 {
+    let next = if env.is_none()
+        && !settling
+        && !trim_active
+        && !over_target
+        && commit == crate::commit_pressure::CommitPressure::Normal
+    {
         apply_spare_hysteresis(base, prev, figures, env, avail_ram, is_uma)
     } else {
         base
@@ -325,11 +395,21 @@ fn is_pooled_block_size(size: u64) -> bool {
 }
 
 #[inline]
+fn warm_priority_key(planned: usize, rtds: bool, size: u64, regular_block: u64) -> (bool, usize, bool, bool) {
+    let is_regular_non_rtds = !rtds && size == regular_block;
+    // Keep 1 warm spare in every active bucket first (preventing cold misses
+    // across small/large/RTDS pools), then prioritize regular non-RTDS spares
+    // (~95% of streamed textures) ahead of 2nd spares in secondary buckets.
+    let defer = !is_regular_non_rtds && planned >= 1;
+    (defer, planned, rtds, size != regular_block)
+}
+
+#[inline]
 fn bucket_target_for(spec: SpareSpec, effective_base: usize, has_rtds: bool, regular_block: u64) -> usize {
     if spec.size > regular_block {
         // Large / MSAA pools (> block, up to max(2*block, 64 MiB)): keep at most 1
-        // pre-warmed spare per bucket while headroom allows (`effective_base >= 6`).
-        return usize::from(effective_base >= 6);
+        // pre-warmed spare per bucket while headroom allows (`effective_base >= 4`).
+        return usize::from(effective_base >= 4);
     }
     if spec.size < regular_block {
         // Sharded small (<=128 KiB) non-RT/DS pools (`small_block`, 4-16 MiB):
@@ -519,8 +599,9 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                 let in_flight_bytes: u64 =
                                     st.buckets.iter().map(|b| (b.in_flight as u64).saturating_mul(b.spec.size)).sum();
                                 let has_rtds = st.buckets.iter().any(|b| is_rtds(b.spec));
-                                // Fill the emptiest eligible bucket first, breaking ties in favor of
-                                // non-RTDS (`!is_rtds`) since streamed textures consume ~95% of blocks.
+                                let regular_block = block_size();
+                                // Fill every active bucket to 1 warm spare first, then prioritize
+                                // regular non-RTDS (~95% of streamed textures) before 2nd spares.
                                 let needed = if total_planned < effective {
                                     st.buckets
                                         .iter()
@@ -528,9 +609,17 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                         .filter_map(|(i, b)| {
                                             let t = bucket_target(b.spec, effective, has_rtds);
                                             let planned = b.heaps.len() + b.in_flight;
-                                            (planned < t).then_some((planned, is_rtds(b.spec), i, b.spec, t))
+                                            (planned < t).then_some((
+                                                warm_priority_key(planned, is_rtds(b.spec), b.spec.size, regular_block),
+                                                planned,
+                                                is_rtds(b.spec),
+                                                i,
+                                                b.spec,
+                                                t,
+                                            ))
                                         })
-                                        .min_by_key(|&(planned, rtds, ..)| (planned, rtds))
+                                        .min_by_key(|&(key, ..)| key)
+                                        .map(|(_, planned, rtds, i, spec, t)| (planned, rtds, i, spec, t))
                                 } else {
                                     None
                                 };
@@ -730,9 +819,11 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
                     misses,
                     hits = SPARE_HITS.load(Ordering::Relaxed),
                     recycled = SPARE_RECYCLED.load(Ordering::Relaxed),
+                    size = format_args!("{size:#x}"),
+                    size_mb = size >> 20,
                     alignment,
                     flags = format_args!("{flags:#x}"),
-                    may_grow = crate::cardmem::may_grow(block_size()),
+                    may_grow = crate::cardmem::may_grow(size),
                     "texheap_spare_miss: synchronous CreateHeap fallback"
                 );
             }
@@ -741,11 +832,58 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
     }
 }
 
+thread_local! {
+    static IN_CREATE_TEX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NESTED_CREATE_HEAP_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+struct CreateTexScope {
+    prev_in: bool,
+    prev_heap_us: u64,
+}
+
+impl CreateTexScope {
+    fn enter() -> Self {
+        let prev_in = IN_CREATE_TEX.with(|c| c.replace(true));
+        let prev_heap_us = NESTED_CREATE_HEAP_US.with(|c| c.replace(0));
+        Self { prev_in, prev_heap_us }
+    }
+
+    fn take_nested_heap_us(&self) -> u64 {
+        NESTED_CREATE_HEAP_US.with(|c| c.replace(0))
+    }
+}
+
+impl Drop for CreateTexScope {
+    fn drop(&mut self) {
+        IN_CREATE_TEX.with(|c| c.set(self.prev_in));
+        NESTED_CREATE_HEAP_US.with(|c| c.set(self.prev_heap_us));
+    }
+}
+
 /// Called from `D3D12MA::MemoryBlock::Init` (`d3d12ma/D3D12MemAlloc.cpp`) when
 /// the synchronous `CreateHeap`/`CreateHeap1` fallback executes after a spare miss.
 #[unsafe(no_mangle)]
 pub extern "C" fn larp_texheap_record_sync_create_heap(us: u64, bytes: u64) {
+    if !crate::hitch::enabled() {
+        return;
+    }
+    IN_CREATE_TEX.with(|in_tex| {
+        if in_tex.get() {
+            NESTED_CREATE_HEAP_US.with(|acc| acc.set(acc.get().saturating_add(us)));
+        }
+    });
     crate::hitch::record_extra(crate::hitch::Extra::CreateHeap, us, bytes);
+    if us >= 15_000 && crate::hitch::world_frames_drawn() >= 10 {
+        tracing::warn!(
+            target: "larp_gpu::hitch",
+            source = "texheap",
+            ms = format_args!("{:.1}", us as f64 / 1000.0),
+            size = format_args!("{bytes:#x}"),
+            frame = crate::frame::current(),
+            "create_heap_src"
+        );
+    }
 }
 
 unsafe extern "C" {
@@ -1226,7 +1364,7 @@ fn preseed_boot_spares(block: u64) {
         return;
     }
     // Wave B.5 (Wall V2-20): Pre-seed both regular block buckets AND
-    // `large_block_size()` buckets (when `effective_spare_target() >= 6`) so
+    // `large_block_size()` buckets (when `effective_spare_target() >= 4`) so
     // early MSAA / large render-target allocations hit pre-warmed resident heaps
     // instead of stalling synchronously on frame 5.
     let mut specs = vec![
@@ -1250,7 +1388,7 @@ fn preseed_boot_spares(block: u64) {
         });
     }
     let large = large_block_size();
-    if large > block && effective_spare_target() >= 6 {
+    if large > block && effective_spare_target() >= 4 {
         specs.push(SpareSpec {
             size: large,
             alignment: 64 << 10,
@@ -1425,6 +1563,7 @@ fn texture_inner(
     let mut texture = std::ptr::null_mut();
     let (mut heap_id, mut bytes, mut how, mut saved) = (0u64, 0u64, 0u32, 0u64);
     let t0 = crate::hitch::enabled().then(std::time::Instant::now);
+    let tex_scope = t0.map(|_| CreateTexScope::enter());
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours. `late_may_grow`
     // is invoked only when existing heaps have no free block and a new heap is needed.
@@ -1459,13 +1598,17 @@ fn texture_inner(
     )
     .err()
     .unwrap_or(windows::Win32::Foundation::S_OK);
+    let nested_heap_us = tex_scope.as_ref().map_or(0, CreateTexScope::take_nested_heap_us);
+    drop(tex_scope);
     if let Some(t0) = t0 {
-        let us = t0.elapsed().as_micros() as u64;
+        // Avoid double-counting nested synchronous `CreateHeap` time inside `create_tex`.
+        let us = (t0.elapsed().as_micros() as u64).saturating_sub(nested_heap_us);
         crate::hitch::record_extra(crate::hitch::Extra::CreateTex, us, bytes);
         if us >= 5_000 && crate::hitch::world_frames_drawn() >= 10 {
             tracing::warn!(
                 target: "larp_gpu::hitch",
                 ms = format_args!("{:.1}", us as f64 / 1000.0),
+                nested_heap_ms = format_args!("{:.1}", nested_heap_us as f64 / 1000.0),
                 bytes,
                 how,
                 frame = crate::frame::current(),
@@ -1531,6 +1674,7 @@ pub(crate) fn place_texture2(
     let mut piece = std::ptr::null_mut();
     let (mut bytes, mut alignment, mut how, mut saved) = (0u64, 0u64, 0u32, 0u64);
     let t0 = crate::hitch::enabled().then(std::time::Instant::now);
+    let tex_scope = t0.map(|_| CreateTexScope::enter());
     // SAFETY: live allocator/device and valid out pointers. `late_may_grow` is
     // queried only when existing pools cannot fit the allocation.
     let alloc_hr = crate::cardmem::commit::retry_once_with(
@@ -1568,6 +1712,8 @@ pub(crate) fn place_texture2(
     )
     .err()
     .unwrap_or(windows::Win32::Foundation::S_OK);
+    let nested_heap_us = tex_scope.as_ref().map_or(0, CreateTexScope::take_nested_heap_us);
+    drop(tex_scope);
     if alloc_hr.is_err() || heap_raw.is_null() || piece.is_null() {
         if alloc_hr.is_err() {
             let _ = crate::heaps::creation_lost(&alloc_hr.into(), "a placed texture allocation");
@@ -1616,12 +1762,14 @@ pub(crate) fn place_texture2(
         return None;
     }
     if let Some(t0) = t0 {
-        let us = t0.elapsed().as_micros() as u64;
+        // Avoid double-counting nested synchronous `CreateHeap` time inside `create_tex`.
+        let us = (t0.elapsed().as_micros() as u64).saturating_sub(nested_heap_us);
         crate::hitch::record_extra(crate::hitch::Extra::CreateTex, us, bytes);
         if us >= 5_000 && crate::hitch::world_frames_drawn() >= 10 {
             tracing::warn!(
                 target: "larp_gpu::hitch",
                 ms = format_args!("{:.1}", us as f64 / 1000.0),
+                nested_heap_ms = format_args!("{:.1}", nested_heap_us as f64 / 1000.0),
                 bytes,
                 how,
                 frame = crate::frame::current(),
@@ -2053,10 +2201,62 @@ mod tests {
         assert_eq!(super::adaptive_spare_target(None, Some(20), Some(768 << 20)), 2);
         assert_eq!(super::adaptive_spare_target(None, Some(20), Some(256 << 20)), 0);
         // Discrete GPU (`is_uma = false`): default texture heaps live in dedicated VRAM,
-        // so 768 MiB free host RAM still keeps full spares; only emergency <512/<256 MiB tapers.
+        // so transient host-RAM dips keep >= 8 spares down to 128 MiB and >= 4 below 128 MiB.
         assert_eq!(super::adaptive_spare_target_for(None, Some(20), Some(768 << 20), false), 12);
-        assert_eq!(super::adaptive_spare_target_for(None, Some(20), Some(400 << 20), false), 2);
-        assert_eq!(super::adaptive_spare_target_for(None, Some(20), Some(200 << 20), false), 0);
+        assert_eq!(super::adaptive_spare_target_for(None, Some(20), Some(400 << 20), false), 8);
+        assert_eq!(super::adaptive_spare_target_for(None, Some(20), Some(314 << 20), false), 8);
+        assert_eq!(super::adaptive_spare_target_for(None, Some(20), Some(200 << 20), false), 8);
+        assert_eq!(super::adaptive_spare_target_for(None, Some(20), Some(100 << 20), false), 4);
+
+        // Effective guards: discrete GPUs keep world-entry runway (>= 10) and Tight-commit
+        // floor when dedicated VRAM has >= 2 GiB headroom and `may_grow` holds; UMA/Critical drop to 0.
+        use crate::commit_pressure::CommitPressure;
+        assert_eq!(
+            super::apply_effective_spare_guards(
+                None, 8, Some(45), Some(314 << 20), false, true, true, true, false, false, 5, CommitPressure::Normal,
+            ),
+            10
+        );
+        assert_eq!(
+            super::apply_effective_spare_guards(
+                None, 8, Some(45), Some(314 << 20), false, true, true, false, false, false, 5, CommitPressure::Tight,
+            ),
+            10
+        );
+        assert_eq!(
+            super::apply_effective_spare_guards(
+                None, 12, Some(45), Some(314 << 20), false, true, true, false, false, false, 50, CommitPressure::Tight,
+            ),
+            8
+        );
+        assert_eq!(
+            super::apply_effective_spare_guards(
+                None, 12, Some(45), Some(314 << 20), false, true, true, false, false, false, 5, CommitPressure::Critical,
+            ),
+            0
+        );
+        assert_eq!(
+            super::apply_effective_spare_guards(
+                None, 12, Some(45), Some(314 << 20), true, true, true, false, false, false, 5, CommitPressure::Tight,
+            ),
+            0
+        );
+        assert_eq!(
+            super::apply_effective_spare_guards(
+                None, 12, Some(45), Some(314 << 20), false, false, true, false, false, false, 50, CommitPressure::Tight,
+            ),
+            0
+        );
+
+        // Warm priority gives every bucket 1 spare first, then prioritizes regular non-RTDS.
+        assert!(super::warm_priority_key(0, false, BLOCK_LOW_VRAM, BLOCK_LOW_VRAM)
+            < super::warm_priority_key(0, false, BLOCK_LOW_VRAM * 2, BLOCK_LOW_VRAM));
+        assert!(super::warm_priority_key(0, true, BLOCK_LOW_VRAM, BLOCK_LOW_VRAM)
+            < super::warm_priority_key(1, false, BLOCK_LOW_VRAM, BLOCK_LOW_VRAM));
+        assert!(super::warm_priority_key(1, false, BLOCK_LOW_VRAM, BLOCK_LOW_VRAM)
+            < super::warm_priority_key(1, false, BLOCK_LOW_VRAM * 2, BLOCK_LOW_VRAM));
+        assert!(super::warm_priority_key(3, false, BLOCK_LOW_VRAM, BLOCK_LOW_VRAM)
+            < super::warm_priority_key(1, true, BLOCK_LOW_VRAM, BLOCK_LOW_VRAM));
 
         // W9A+-5 (`26-mandy e9d164e48`): compaction floor is pinned to max(192 MiB, block * 3).
         assert!(!super::compaction_wanted(128 << 20, 0, 8 << 20, true));
@@ -2066,7 +2266,7 @@ mod tests {
         assert!(!super::compaction_wanted(256 << 20, 0, 128 << 20, true));
         assert!(super::compaction_wanted(384 << 20, 0, 128 << 20, false));
 
-        // Large/MSAA spare buckets (> regular_block) cap at 1 when effective_base >= 6, else 0.
+        // Large/MSAA spare buckets (> regular_block) cap at 1 when effective_base >= 4, else 0.
         let large_non_rtds = super::SpareSpec {
             size: BLOCK_LOW_VRAM * 2,
             alignment: 64 << 10,
@@ -2074,7 +2274,8 @@ mod tests {
         };
         assert_eq!(super::bucket_target_for(large_non_rtds, 10, true, BLOCK_LOW_VRAM), 1);
         assert_eq!(super::bucket_target_for(large_non_rtds, 6, true, BLOCK_LOW_VRAM), 1);
-        assert_eq!(super::bucket_target_for(large_non_rtds, 5, true, BLOCK_LOW_VRAM), 0);
+        assert_eq!(super::bucket_target_for(large_non_rtds, 4, true, BLOCK_LOW_VRAM), 1);
+        assert_eq!(super::bucket_target_for(large_non_rtds, 3, true, BLOCK_LOW_VRAM), 0);
 
         // Sharded small (<=128 KiB) block sizing & spare targets across 8/12/16+ GB GPUs.
         assert_eq!(super::small_block_size_for(8 << 20), 4 << 20);
