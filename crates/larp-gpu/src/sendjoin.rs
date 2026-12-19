@@ -108,6 +108,15 @@ impl<T: Clone> Joiner<T> {
         if self.shut {
             self.flush(&mut call, &mut clock);
         }
+        // `W12C-9a` (`Mangrove a10740ca`, `dot`, GPL-3.0-or-later): when sending
+        // immediately with nothing held and no clock owed, borrow `lists` directly
+        // to bypass `held.extend_from_slice` COM `AddRef`/`Release` churn.
+        if now && self.held.is_empty() && !self.owed {
+            if !lists.is_empty() {
+                call(lists);
+            }
+            return;
+        }
         self.held.extend_from_slice(lists);
         self.shut = shut && !self.held.is_empty();
         if now {
@@ -498,5 +507,54 @@ mod tests {
             fewer += usize::from(c.queued.iter().filter(|q| matches!(q, Queued::Call(_))).count() < sends);
         }
         assert!(fewer > 300, "joining saved a call in only {fewer} of 400 runs");
+    }
+
+    #[test]
+    fn immediate_send_borrows_without_cloning() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        #[derive(Debug)]
+        struct CountedClone {
+            id: u32,
+            clones: Rc<Cell<usize>>,
+        }
+        impl Clone for CountedClone {
+            fn clone(&self) -> Self {
+                self.clones.set(self.clones.get() + 1);
+                Self { id: self.id, clones: Rc::clone(&self.clones) }
+            }
+        }
+
+        let clones = Rc::new(Cell::new(0usize));
+        let items = [
+            CountedClone { id: 1, clones: Rc::clone(&clones) },
+            CountedClone { id: 2, clones: Rc::clone(&clones) },
+        ];
+        let mut j: Joiner<CountedClone> = Joiner::default();
+        let mut seen = Vec::new();
+        // Immediate send with nothing held and no clock owed must borrow directly: 0 clones.
+        j.send(&items, true, true, |s| seen.extend(s.iter().map(|x| x.id)), unasked);
+        assert_eq!(seen, [1, 2]);
+        assert_eq!(clones.get(), 0, "immediate send with empty joiner must not clone");
+        assert!(!j.shut && j.held.is_empty() && !j.owed);
+
+        // Empty slice on immediate fast path must not invoke `call`.
+        let mut called_empty = false;
+        j.send(&[], false, true, |_| called_empty = true, unasked);
+        assert!(!called_empty);
+        assert_eq!(clones.get(), 0);
+
+        // Deferred send still clones into `held`, and a subsequent `shut` flush +
+        // immediate send borrows the second slice without cloning it.
+        j.send(&items[..1], true, false, |_| panic!("should defer"), unasked);
+        assert_eq!(clones.get(), 1);
+        let mut batches: Vec<Vec<u32>> = Vec::new();
+        let mut clocks = 0usize;
+        j.sent(|| clocks += 1);
+        j.send(&items[1..], false, true, |s| batches.push(s.iter().map(|x| x.id).collect()), || clocks += 1);
+        assert_eq!(batches, vec![vec![1], vec![2]]);
+        assert_eq!(clones.get(), 1, "post-shut immediate send must borrow without extra clone");
+        assert_eq!(clocks, 1);
     }
 }
