@@ -350,9 +350,150 @@ const _: () = {
     assert!(std::mem::offset_of!(CullMeshRecord, meshlet_count) == 12);
 };
 
-/// Flag bits on [`CullMeshRecord::flags`].
+/// Flag bits on [`CullMeshRecord::flags`] / [`CullMeshProducerRecord::flags`].
 pub(crate) const CULL_FLAG_READ_GPU_COUNT: u32 = 1 << 0;
 pub(crate) const CULL_FLAG_MESH_NODE_HANDOFF: u32 = 1 << 1;
+pub(crate) const CULL_MESH_FLAG_WRITE_ARGS: u32 = 1 << 2;
+pub(crate) const CULL_MESH_FLAG_HAS_VIEWPROJ: u32 = 1 << 3;
+
+/// Export name of the Tier 1.1 broadcasting producer node feeding `CullMeshDraw`.
+pub(crate) const CULL_MESH_PRODUCER_NODE: &str = "CullMeshProducerNode";
+
+/// Input record for Tier 1.1 `CullMeshProducerNode` (48 bytes, `SV_DispatchGrid` at offset 0).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CullMeshProducerRecord {
+    pub dispatch_grid: [u32; 3],
+    pub meshlet_count: u32,
+    pub max_mesh_1d: u32,
+    pub src_offset_dw: u32,
+    pub dst_offset_dw: u32,
+    pub meshlet_table_off_dw: u32,
+    pub vertex_stride_bytes: u32,
+    pub flags: u32,
+    pub color_packed: u32,
+    pub meshlet_offset: u32,
+}
+
+/// Internal `NodeOutput` record forwarded from `CullMeshProducerNode` to the
+/// Tier 1.1 Mesh Node `CullMeshDraw` (48 bytes, `SV_DispatchGrid` at offset 0).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CullMeshDrawRecord {
+    pub dispatch_grid: [u32; 3],
+    pub meshlet_count: u32,
+    pub meshlet_table_off_dw: u32,
+    pub vertex_stride_bytes: u32,
+    pub flags: u32,
+    pub color_packed: u32,
+    pub meshlet_offset: u32,
+    pub _pad: [u32; 3],
+}
+
+const _: () = {
+    assert!(size_of::<CullMeshProducerRecord>() == 48);
+    assert!(std::mem::offset_of!(CullMeshProducerRecord, dispatch_grid) == 0);
+    assert!(std::mem::offset_of!(CullMeshProducerRecord, meshlet_count) == 12);
+    assert!(std::mem::offset_of!(CullMeshProducerRecord, max_mesh_1d) == 16);
+    assert!(std::mem::offset_of!(CullMeshProducerRecord, src_offset_dw) == 20);
+    assert!(std::mem::offset_of!(CullMeshProducerRecord, dst_offset_dw) == 24);
+    assert!(std::mem::offset_of!(CullMeshProducerRecord, meshlet_table_off_dw) == 28);
+    assert!(std::mem::offset_of!(CullMeshProducerRecord, vertex_stride_bytes) == 32);
+    assert!(std::mem::offset_of!(CullMeshProducerRecord, flags) == 36);
+    assert!(std::mem::offset_of!(CullMeshProducerRecord, color_packed) == 40);
+    assert!(std::mem::offset_of!(CullMeshProducerRecord, meshlet_offset) == 44);
+
+    assert!(size_of::<CullMeshDrawRecord>() == 48);
+    assert!(std::mem::offset_of!(CullMeshDrawRecord, dispatch_grid) == 0);
+    assert!(std::mem::offset_of!(CullMeshDrawRecord, meshlet_count) == 12);
+    assert!(std::mem::offset_of!(CullMeshDrawRecord, meshlet_table_off_dw) == 16);
+    assert!(std::mem::offset_of!(CullMeshDrawRecord, vertex_stride_bytes) == 20);
+    assert!(std::mem::offset_of!(CullMeshDrawRecord, flags) == 24);
+    assert!(std::mem::offset_of!(CullMeshDrawRecord, color_packed) == 28);
+    assert!(std::mem::offset_of!(CullMeshDrawRecord, meshlet_offset) == 32);
+};
+
+/// Parameters for dispatching the Tier 1.1 `CullMeshProducerNode -> CullMeshDraw`
+/// graphics Work Graph (`DIRECT` queue only).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CullMeshDrawDispatch {
+    pub meshlet_count: u32,
+    /// `t0`: optional surviving count (at `src_offset_dw`) + `CullMeshletHeader` array
+    /// (`uint4(vert_offset_dw, vert_count, prim_offset_dw, prim_count)`) at `meshlet_table_off_dw`.
+    pub src_count_table_gpu: u64,
+    /// `t1`: mesh vertex buffer (`float3` position at offset 0 of each vertex).
+    pub vertices_gpu: u64,
+    /// `t2`: triangle index buffer (`uint3` triples per triangle).
+    pub indices_gpu: u64,
+    /// `t3`: optional 4x4 row-major view-projection matrix (`0` = identity).
+    pub viewproj_gpu: u64,
+    /// `u0`: optional indirect mesh-args fallback destination (`0` = omit).
+    pub dst_args_gpu: u64,
+    pub src_offset_dw: u32,
+    pub dst_offset_dw: u32,
+    pub meshlet_table_off_dw: u32,
+    pub vertex_stride_bytes: u32,
+    pub color_packed: u32,
+    pub meshlet_offset: u32,
+    pub read_gpu_count: bool,
+    pub write_args_fallback: bool,
+}
+
+/// Validates and builds a [`CullMeshProducerRecord`] for [`dispatch_cull_mesh_draw`].
+pub(crate) fn build_cull_mesh_producer_record(
+    spec: &CullMeshDrawDispatch,
+    max_mesh_1d: u32,
+) -> Option<CullMeshProducerRecord> {
+    if spec.src_count_table_gpu == 0 || spec.vertices_gpu == 0 || spec.indices_gpu == 0 {
+        return None;
+    }
+    if !spec.src_count_table_gpu.is_multiple_of(4)
+        || !spec.vertices_gpu.is_multiple_of(4)
+        || !spec.indices_gpu.is_multiple_of(4)
+    {
+        return None;
+    }
+    if spec.viewproj_gpu != 0 && !spec.viewproj_gpu.is_multiple_of(4) {
+        return None;
+    }
+    if spec.write_args_fallback && (spec.dst_args_gpu == 0 || !spec.dst_args_gpu.is_multiple_of(4)) {
+        return None;
+    }
+    if spec.vertex_stride_bytes < 12 || !spec.vertex_stride_bytes.is_multiple_of(4) {
+        return None;
+    }
+    if spec.src_offset_dw > 0x3FFF_FFFF || spec.dst_offset_dw > 0x3FFF_FFFD {
+        return None;
+    }
+    if spec.meshlet_table_off_dw > 0x3FFF_FFFB {
+        return None;
+    }
+    if !spec.read_gpu_count && spec.meshlet_count > crate::indirect::PART {
+        return None;
+    }
+    let mut flags = CULL_FLAG_MESH_NODE_HANDOFF;
+    if spec.read_gpu_count {
+        flags |= CULL_FLAG_READ_GPU_COUNT;
+    }
+    if spec.write_args_fallback {
+        flags |= CULL_MESH_FLAG_WRITE_ARGS;
+    }
+    if spec.viewproj_gpu != 0 {
+        flags |= CULL_MESH_FLAG_HAS_VIEWPROJ;
+    }
+    Some(CullMeshProducerRecord {
+        dispatch_grid: [1, 1, 1],
+        meshlet_count: spec.meshlet_count,
+        max_mesh_1d: max_mesh_1d.max(crate::indirect::PART),
+        src_offset_dw: spec.src_offset_dw,
+        dst_offset_dw: spec.dst_offset_dw,
+        meshlet_table_off_dw: spec.meshlet_table_off_dw,
+        vertex_stride_bytes: spec.vertex_stride_bytes,
+        flags,
+        color_packed: spec.color_packed,
+        meshlet_offset: spec.meshlet_offset,
+    })
+}
 
 /// Flag bits on [`RtBatchRecord::flags`].
 /// When set on a single-group `RtDecodeNode` or `RtPositionsNode` dispatch,
@@ -1105,12 +1246,13 @@ fn prime_backing_slot<T>(
 }
 
 /// Companion Agility SDK 1.620+ Tier 1.1 executable state object owning the
-/// validated `GENERIC_PROGRAM` Mesh Node (`DIRECT` queue only, never breaking
-/// `COMPUTE` queue priming of the unified compute graph).
+/// validated `CullMeshProducerNode -> CullMeshDraw` (`GENERIC_PROGRAM`) Mesh Node
+/// (`DIRECT` queue only, never breaking `COMPUTE` queue priming of the unified graph).
 struct Tier11MeshRuntime {
     _state_object: ID3D12StateObject,
-    _program_id: D3D12_PROGRAM_IDENTIFIER,
-    _backing_gfx: BackingSlot,
+    program_id: D3D12_PROGRAM_IDENTIFIER,
+    backing_gfx: BackingSlot,
+    cull_mesh_producer_ep: Option<u32>,
 }
 
 pub(crate) struct WorkGraphRuntime {
@@ -1123,7 +1265,7 @@ pub(crate) struct WorkGraphRuntime {
     dummy_srv_va: u64,
     _dummy_uav: ID3D12Resource,
     dummy_uav_va: u64,
-    _tier11_mesh: Option<Tier11MeshRuntime>,
+    tier11_mesh: Option<Tier11MeshRuntime>,
     mesh_nodes_ready: bool,
 }
 
@@ -1623,13 +1765,20 @@ fn build_tier11_mesh_runtime(
     dummy_srv: &ID3D12Resource,
     dummy_uav: &ID3D12Resource,
 ) -> windows::core::Result<Tier11MeshRuntime> {
+    let producer_name_w = to_wide_nul(CULL_MESH_PRODUCER_NODE);
+    let mut tier11_ep_ids = Vec::with_capacity(ep_ids.len() + 1);
+    tier11_ep_ids.extend_from_slice(ep_ids);
+    tier11_ep_ids.push(D3D12_NODE_ID {
+        Name: PCWSTR(producer_name_w.as_ptr()),
+        ArrayIndex: 0,
+    });
     let state_object = create_work_graph_state_object(
         device5,
         root_sig,
         base_dxil,
         Some(mesh_dxil),
         program_name_w,
-        ep_ids,
+        &tier11_ep_ids,
         include_all_nodes,
         mesh_nodes,
     )?;
@@ -1641,6 +1790,27 @@ fn build_tier11_mesh_runtime(
     if wg_index == u32::MAX {
         return Err(windows::core::Error::from(E_FAIL));
     }
+    let producer_id = D3D12_NODE_ID {
+        Name: PCWSTR(producer_name_w.as_ptr()),
+        ArrayIndex: 0,
+    };
+    // SAFETY: live `wg_props`, valid `wg_index`, NUL-terminated node name.
+    let producer_ep = unsafe { wg_props.GetEntrypointIndex(wg_index, producer_id) };
+    let cull_mesh_producer_ep = (producer_ep != u32::MAX).then(|| {
+        let rec_bytes = unsafe { wg_props.GetEntrypointRecordSizeInBytes(wg_index, producer_ep) };
+        let expected = size_of::<CullMeshProducerRecord>() as u32;
+        if rec_bytes == expected {
+            Some(producer_ep)
+        } else {
+            tracing::warn!(
+                node = CULL_MESH_PRODUCER_NODE,
+                rec_bytes,
+                expected,
+                "work graphs: Tier 1.1 CullMeshProducerNode record size mismatch"
+            );
+            None
+        }
+    }).flatten();
     let mut mem_reqs = D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS::default();
     // SAFETY: valid work graph index and output pointer.
     unsafe { wg_props.GetWorkGraphMemoryRequirements(wg_index, &mut mem_reqs) };
@@ -1699,8 +1869,9 @@ fn build_tier11_mesh_runtime(
     }
     Ok(Tier11MeshRuntime {
         _state_object: state_object,
-        _program_id: program_id,
-        _backing_gfx: backing_gfx,
+        program_id,
+        backing_gfx,
+        cull_mesh_producer_ep,
     })
 }
 
@@ -1883,7 +2054,7 @@ fn build_runtime_with_blueprint(
         dummy_srv_va,
         _dummy_uav: dummy_uav,
         dummy_uav_va,
-        _tier11_mesh: tier11_mesh,
+        tier11_mesh,
         mesh_nodes_ready,
     })
 }
@@ -2203,6 +2374,69 @@ pub(crate) fn dispatch_cull_mesh_bridge(
         list.list.SetComputeRootUnorderedAccessView(5, dst_args_gpu);
         let desc = build_single_node_dispatch(ep_idx, std::slice::from_ref(&rec));
         rt.dispatch_graph(list10, lane, &desc);
+    }
+    WG_DISPATCHES[NodeKind::CullMeshBridge as usize].fetch_add(1, Ordering::Relaxed);
+    WG_RECORDS[NodeKind::CullMeshBridge as usize].fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Dispatches the Tier 1.1 `CullMeshProducerNode -> CullMeshDraw` (`GENERIC_PROGRAM`)
+/// graphics Work Graph directly on a `DIRECT` command list (`WorkGraphsTier >= 11`).
+///
+/// Caller must have an `R8G8B8A8_UNORM` render target bound on `list` and keep all
+/// GPU buffers referenced in `spec` live for the submission. Fails closed (`false`)
+/// on Tier 1.0, compute queues, missing `list10`, or invalid inputs.
+#[allow(dead_code)]
+pub(crate) fn dispatch_cull_mesh_draw(list: &HostList, spec: &CullMeshDrawDispatch) -> bool {
+    if list.is_compute_list() || !mesh_nodes_ready() {
+        note_fallback(NodeKind::CullMeshBridge);
+        return false;
+    }
+    let Some(rt) = WorkGraphRuntime::get() else {
+        return false;
+    };
+    let (Some(list10), Some(tier11)) = (list.list10.as_ref(), rt.tier11_mesh.as_ref()) else {
+        note_fallback(NodeKind::CullMeshBridge);
+        return false;
+    };
+    let Some(producer_ep) = tier11.cull_mesh_producer_ep else {
+        note_fallback(NodeKind::CullMeshBridge);
+        return false;
+    };
+    let max_mesh_1d = crate::hostcaps::max_1d_dispatch_mesh_size().max(crate::indirect::PART);
+    let Some(rec) = build_cull_mesh_producer_record(spec, max_mesh_1d) else {
+        note_fallback(NodeKind::CullMeshBridge);
+        return false;
+    };
+    let needs_init = tier11.backing_gfx.needs_initialize();
+    let set_desc = build_set_program_desc(
+        tier11.program_id,
+        tier11.backing_gfx.gpu_va,
+        tier11.backing_gfx.size_bytes,
+        needs_init,
+    );
+    let vp_va = if spec.viewproj_gpu != 0 { spec.viewproj_gpu } else { rt.dummy_srv_va };
+    let dst_va = if spec.dst_args_gpu != 0 { spec.dst_args_gpu } else { rt.dummy_uav_va };
+    // SAFETY: open `DIRECT` list, immortal `rt`/`tier11`, caller holds live SRV/UAV buffers.
+    unsafe {
+        if needs_init {
+            tier11
+                .backing_gfx
+                .emit_enhanced_uav_barrier(list10, D3D12_BARRIER_SYNC_ALL_SHADING);
+        }
+        list.list.SetComputeRootSignature(&rt.root_sig);
+        list.list.SetComputeRootShaderResourceView(1, spec.src_count_table_gpu);
+        list.list.SetComputeRootShaderResourceView(2, spec.vertices_gpu);
+        list.list.SetComputeRootShaderResourceView(3, spec.indices_gpu);
+        list.list.SetComputeRootShaderResourceView(4, vp_va);
+        list.list.SetComputeRootUnorderedAccessView(5, dst_va);
+        list.list.SetComputeRootUnorderedAccessView(6, rt.dummy_uav_va);
+        list10.SetProgram(&set_desc);
+        let desc = build_single_node_dispatch(producer_ep, std::slice::from_ref(&rec));
+        list10.DispatchGraph(&desc);
+        tier11
+            .backing_gfx
+            .emit_enhanced_uav_barrier(list10, D3D12_BARRIER_SYNC_ALL_SHADING);
     }
     WG_DISPATCHES[NodeKind::CullMeshBridge as usize].fetch_add(1, Ordering::Relaxed);
     WG_RECORDS[NodeKind::CullMeshBridge as usize].fetch_add(1, Ordering::Relaxed);
@@ -2605,18 +2839,107 @@ pub(crate) fn dispatch_rt_triangles(list: &HostList, batches: &[RtTrianglesDispa
 /// when `LARP_WORK_GRAPHS` activates on a Tier 1.0+ GPU; never invoked on older GPUs.
 pub(crate) const WORK_GRAPH_HLSL: &str = include_str!("workgraphs.hlsl");
 
-/// Agility SDK 1.620+ SM 6.9 Work Graphs Tier 1.1 Mesh Node library paired with
-/// [`MeshNodeSpec::cull_mesh_node`]. Compiled strictly on Tier 1.1+ devices
+/// Agility SDK 1.620+ SM 6.9 Work Graphs Tier 1.1 `Cull -> MeshNode` library paired
+/// with [`MeshNodeSpec::cull_mesh_node`]. Compiled strictly on Tier 1.1+ devices
 /// (`WorkGraphsTier >= 11`); fails closed to Tier 1.0 on any compiler/driver error.
+///
+/// Shares the unified global root signature (`b0` 8 dwords, `t0..t3`, `u0..u1`):
+/// - `t0`: optional surviving count (`src_offset_dw`) + `CullMeshletHeader` table
+///   (`uint4(vert_offset_dw, vert_count, prim_offset_dw, prim_count)`) at `meshlet_table_off_dw`.
+/// - `t1`: vertex positions (`float3` at offset 0 of each `vertex_stride_bytes`-strided vertex).
+/// - `t2`: triangle index triples (`uint3` per primitive).
+/// - `t3`: optional 4x4 row-major view-projection matrix (`CULL_MESH_FLAG_HAS_VIEWPROJ`).
+/// - `u0`: optional indirect mesh-args fallback (`CULL_MESH_FLAG_WRITE_ARGS`).
 pub(crate) const TIER_1_1_MESH_NODE_HLSL: &str = r#"
+static const uint CM_WG_PART = 65535u;
+static const uint CM_FLAG_READ_GPU_COUNT = 1u;
+static const uint CM_FLAG_WRITE_ARGS = 4u;
+static const uint CM_FLAG_HAS_VIEWPROJ = 8u;
+static const uint CM_MAX_VERTS = 64u;
+static const uint CM_MAX_PRIMS = 64u;
+
+ByteAddressBuffer g_cm_src0 : register(t0);
+ByteAddressBuffer g_cm_src1 : register(t1);
+ByteAddressBuffer g_cm_src2 : register(t2);
+ByteAddressBuffer g_cm_src3 : register(t3);
+RWByteAddressBuffer g_cm_dst0 : register(u0);
+
+struct CullMeshProducerRecord {
+    uint3 dispatch_grid : SV_DispatchGrid;
+    uint meshlet_count;
+    uint max_mesh_1d;
+    uint src_offset_dw;
+    uint dst_offset_dw;
+    uint meshlet_table_off_dw;
+    uint vertex_stride_bytes;
+    uint flags;
+    uint color_packed;
+    uint meshlet_offset;
+};
+
 struct CullMeshDrawRecord {
     uint3 dispatch_grid : SV_DispatchGrid;
     uint meshlet_count;
+    uint meshlet_table_off_dw;
+    uint vertex_stride_bytes;
+    uint flags;
+    uint color_packed;
+    uint meshlet_offset;
+    uint3 _pad;
 };
 
 struct CullMeshVertex {
     float4 pos : SV_Position;
+    float4 color : COLOR0;
 };
+
+float4 cm_unpack_rgba8(uint packed) {
+    return float4(
+        float(packed & 0xFFu),
+        float((packed >> 8u) & 0xFFu),
+        float((packed >> 16u) & 0xFFu),
+        float((packed >> 24u) & 0xFFu)
+    ) * (1.0f / 255.0f);
+}
+
+[Shader("node")]
+[NodeIsProgramEntry]
+[NodeLaunch("broadcasting")]
+[NodeMaxDispatchGrid(65535, 1, 1)]
+[NumThreads(1, 1, 1)]
+void CullMeshProducerNode(
+    DispatchNodeInputRecord<CullMeshProducerRecord> input,
+    [MaxRecords(1)] [NodeId("CullMeshDraw")] NodeOutput<CullMeshDrawRecord> draw_out)
+{
+    CullMeshProducerRecord rec = input.Get();
+    uint max_mesh_1d = max(rec.max_mesh_1d, CM_WG_PART);
+    uint count = rec.meshlet_count;
+    if ((rec.flags & CM_FLAG_READ_GPU_COUNT) != 0u) {
+        count = (rec.src_offset_dw <= 0x3FFFFFFFu) ? g_cm_src0.Load(rec.src_offset_dw * 4u) : 0u;
+    }
+    if (count > max_mesh_1d || count > CM_WG_PART) {
+        count = 0u;
+    }
+    if ((rec.flags & CM_FLAG_WRITE_ARGS) != 0u && rec.dst_offset_dw <= 0x3FFFFFFDu) {
+        g_cm_dst0.Store3(rec.dst_offset_dw * 4u, uint3(count, 1u, 1u));
+    }
+    bool emit = count > 0u && rec.vertex_stride_bytes >= 12u;
+    GroupNodeOutputRecords<CullMeshDrawRecord> out_rec =
+        draw_out.GetGroupNodeOutputRecords(emit ? 1u : 0u);
+    if (emit) {
+        CullMeshDrawRecord dst;
+        dst.dispatch_grid = uint3(count, 1u, 1u);
+        dst.meshlet_count = count;
+        dst.meshlet_table_off_dw = rec.meshlet_table_off_dw;
+        dst.vertex_stride_bytes = rec.vertex_stride_bytes;
+        dst.flags = rec.flags;
+        dst.color_packed = rec.color_packed;
+        dst.meshlet_offset = rec.meshlet_offset;
+        dst._pad = uint3(0u, 0u, 0u);
+        out_rec.Get() = dst;
+    }
+    out_rec.OutputComplete();
+}
 
 [Shader("node")]
 [NodeLaunch("mesh")]
@@ -2626,16 +2949,69 @@ struct CullMeshVertex {
 [OutputTopology("triangle")]
 void CullMeshDrawMesh(
     DispatchNodeInputRecord<CullMeshDrawRecord> input,
-    out vertices CullMeshVertex verts[3],
-    out indices uint3 tris[1])
+    out vertices CullMeshVertex verts[CM_MAX_VERTS],
+    out indices uint3 tris[CM_MAX_PRIMS],
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
 {
-    SetMeshOutputCounts(0, 0);
+    CullMeshDrawRecord rec = input.Get();
+    if (gid.x >= rec.meshlet_count || rec.vertex_stride_bytes < 12u) {
+        SetMeshOutputCounts(0u, 0u);
+        return;
+    }
+    uint table_idx = rec.meshlet_offset + gid.x;
+    if (table_idx < rec.meshlet_offset || table_idx > 0x0FFFFFFFu) {
+        SetMeshOutputCounts(0u, 0u);
+        return;
+    }
+    uint hdr_off_dw = rec.meshlet_table_off_dw + table_idx * 4u;
+    if (hdr_off_dw < rec.meshlet_table_off_dw || hdr_off_dw > 0x3FFFFFFBu) {
+        SetMeshOutputCounts(0u, 0u);
+        return;
+    }
+    // Meshlet header (16 bytes): (vert_offset_dw, vert_count, prim_offset_dw, prim_count).
+    uint4 hdr = g_cm_src0.Load4(hdr_off_dw * 4u);
+    uint vcount = min(hdr.y, CM_MAX_VERTS);
+    uint pcount = min(hdr.w, CM_MAX_PRIMS);
+    if (vcount == 0u || pcount == 0u || hdr.x > 0x3FFFFFFFu || hdr.z > 0x3FFFFFFFu) {
+        SetMeshOutputCounts(0u, 0u);
+        return;
+    }
+    SetMeshOutputCounts(vcount, pcount);
+
+    float4 r0 = float4(1.0f, 0.0f, 0.0f, 0.0f);
+    float4 r1 = float4(0.0f, 1.0f, 0.0f, 0.0f);
+    float4 r2 = float4(0.0f, 0.0f, 1.0f, 0.0f);
+    float4 r3 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    if ((rec.flags & CM_FLAG_HAS_VIEWPROJ) != 0u) {
+        r0 = asfloat(g_cm_src3.Load4(0u));
+        r1 = asfloat(g_cm_src3.Load4(16u));
+        r2 = asfloat(g_cm_src3.Load4(32u));
+        r3 = asfloat(g_cm_src3.Load4(48u));
+    }
+    float4 color = cm_unpack_rgba8(rec.color_packed);
+    uint vbase_bytes = hdr.x * 4u;
+    [loop]
+    for (uint v = gtid.x; v < vcount; v += 32u) {
+        float3 p = asfloat(g_cm_src1.Load3(vbase_bytes + v * rec.vertex_stride_bytes));
+        float4 p4 = float4(p, 1.0f);
+        CullMeshVertex out_v;
+        out_v.pos = float4(dot(r0, p4), dot(r1, p4), dot(r2, p4), dot(r3, p4));
+        out_v.color = color;
+        verts[v] = out_v;
+    }
+    uint max_idx = vcount - 1u;
+    [loop]
+    for (uint t = gtid.x; t < pcount; t += 32u) {
+        uint3 idx = g_cm_src2.Load3((hdr.z + t * 3u) * 4u);
+        tris[t] = min(idx, uint3(max_idx, max_idx, max_idx));
+    }
 }
 
 [Shader("pixel")]
 float4 CullMeshDrawPixel(CullMeshVertex input) : SV_Target0
 {
-    return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    return input.color;
 }
 "#;
 
@@ -3138,14 +3514,47 @@ mod tests {
         for needle in [
             r#"[NodeLaunch("mesh")]"#,
             r#"[NodeId("CullMeshDraw")]"#,
+            "CullMeshProducerNode",
             "CullMeshDrawMesh",
             "CullMeshDrawPixel",
+            "SetMeshOutputCounts(vcount, pcount)",
         ] {
             assert!(
                 TIER_1_1_MESH_NODE_HLSL.contains(needle),
                 "TIER_1_1_MESH_NODE_HLSL missing {needle}"
             );
         }
+        assert!(!TIER_1_1_MESH_NODE_HLSL.contains("SetMeshOutputCounts(0, 0);"));
+
+        let valid_draw = CullMeshDrawDispatch {
+            meshlet_count: 8,
+            src_count_table_gpu: 0x1000,
+            vertices_gpu: 0x2000,
+            indices_gpu: 0x3000,
+            viewproj_gpu: 0x4000,
+            dst_args_gpu: 0x5000,
+            src_offset_dw: 0,
+            dst_offset_dw: 0,
+            meshlet_table_off_dw: 4,
+            vertex_stride_bytes: 16,
+            color_packed: 0xFF9C_6EF0,
+            meshlet_offset: 0,
+            read_gpu_count: true,
+            write_args_fallback: true,
+        };
+        let rec = build_cull_mesh_producer_record(&valid_draw, 65_535).expect("valid producer record");
+        assert_eq!(rec.dispatch_grid, [1, 1, 1]);
+        assert_eq!(
+            rec.flags,
+            CULL_FLAG_MESH_NODE_HANDOFF
+                | CULL_FLAG_READ_GPU_COUNT
+                | CULL_MESH_FLAG_WRITE_ARGS
+                | CULL_MESH_FLAG_HAS_VIEWPROJ
+        );
+        assert!(build_cull_mesh_producer_record(&CullMeshDrawDispatch { vertex_stride_bytes: 8, ..valid_draw }, 65_535).is_none());
+        assert!(build_cull_mesh_producer_record(&CullMeshDrawDispatch { dst_args_gpu: 0, ..valid_draw }, 65_535).is_none());
+        assert!(build_cull_mesh_producer_record(&CullMeshDrawDispatch { read_gpu_count: false, meshlet_count: 70_000, ..valid_draw }, 65_535).is_none());
+        assert!(build_cull_mesh_producer_record(&CullMeshDrawDispatch { meshlet_table_off_dw: u32::MAX, ..valid_draw }, 65_535).is_none());
 
         // Tier 1.0 never invokes Tier 1.1 builder and keeps mesh_nodes_ready = false.
         let mut called = false;

@@ -312,9 +312,14 @@ void CullMeshBridgeNode(DispatchNodeInputRecord<CullMeshRecord> input)
 {
     CullMeshRecord rec = input.Get();
     uint max_mesh_1d = max(rec.max_mesh_1d, WG_PART);
-    uint count = ((rec.flags & 1u) != 0u) ? g_src0.Load(rec.src_offset_dw * 4u) : rec.meshlet_count;
+    uint count = rec.meshlet_count;
+    if ((rec.flags & 1u) != 0u) {
+        count = (rec.src_offset_dw <= 0x3FFFFFFFu) ? g_src0.Load(rec.src_offset_dw * 4u) : 0u;
+    }
     if (count > max_mesh_1d) count = 0u;
-    g_dst0.Store3(rec.dst_offset_dw * 4u, uint3(count, 1u, 1u));
+    if (rec.dst_offset_dw <= 0x3FFFFFFDu) {
+        g_dst0.Store3(rec.dst_offset_dw * 4u, uint3(count, 1u, 1u));
+    }
 }
 
 struct RtBatchRecord {
