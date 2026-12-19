@@ -2,7 +2,9 @@
 //!
 //! GNU GPL v3 §7(b) attribution notices (GPL-3.0-or-later):
 //! - Includes Atlas Package (Atlas, Mid-Layer, Loom) — GPL-3.0-or-later
-//! - Contains work from Larp-Lite (https://git.gtahub.st/oplite/Larp-Lite), GPL-3.0-or-later.
+//! - Contains work from Larp-Lite / L3-vibox (https://git.gtahub.st/oplite/Larp-Lite),
+//!   GPL-3.0-or-later (incl. Enhanced Barrier legality rules from `f1ec81e7`,
+//!   `77c68b84`, `5ce74b67`).
 //! - Incorporates barrier decoding/narrowing and ordering exclusions adapted from
 //!   `VIBox/VIBox` (`c5f0031a`, `8f73d29e`, `bcb2acbd`, `7748fa50`, `b493b51d`, `38e7a8a8`,
 //!   GPL-3.0-or-later) and `Delusion Native Trial` (9.6).
@@ -2184,6 +2186,41 @@ fn exact_srv_layout() -> bool {
     on
 }
 
+/// Whether D3D12 accepts a texture entry's `(sync, access)` pair on one side
+/// in layout `layout_side`. `NONE` pairs with `NO_ACCESS` (and any sync with
+/// `ACCESS_COMMON`); `NO_ACCESS` on a waiting side requires `LAYOUT_UNDEFINED`
+/// (D3D12's "LayoutBefore must be LAYOUT_UNDEFINED or SyncBefore must be
+/// SYNC_NONE when AccessBefore is ACCESS_NO_ACCESS"); `ALL` stands alone; and
+/// depth-stencil, target, copy, resolve, and indirect accesses require a sync
+/// scope that produces them (Microsoft's "Access Bits Barrier Sync
+/// Compatibility"). `SPLIT` defers to the barrier's other half.
+#[inline(always)]
+fn pair_legal(sync: u32, access: u32, layout_side: u32) -> bool {
+    if sync == SYNC_NONE {
+        return true;
+    }
+    if access == ACCESS_NO_ACCESS {
+        return layout_side == LAYOUT_UNDEFINED;
+    }
+    if layout_side == LAYOUT_UNDEFINED {
+        return false;
+    }
+    if sync & SYNC_SPLIT != 0 {
+        return true;
+    }
+    if sync & SYNC_ALL != 0 {
+        return sync == SYNC_ALL;
+    }
+    let unscoped = (access & (ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ) != 0
+        && sync & (SYNC_DEPTH_STENCIL | SYNC_DRAW) == 0)
+        || (access & ACCESS_RENDER_TARGET != 0 && sync & SYNC_RENDER_TARGET == 0)
+        || (access & (ACCESS_COPY_DEST | ACCESS_COPY_SOURCE) != 0 && sync & SYNC_COPY == 0)
+        || (access & (ACCESS_RESOLVE_DEST | ACCESS_RESOLVE_SOURCE) != 0
+            && sync & SYNC_RESOLVE == 0)
+        || (access & ACCESS_INDIRECT_ARGUMENT != 0 && sync & SYNC_EXECUTE_INDIRECT == 0);
+    !unscoped
+}
+
 #[cold]
 #[inline(never)]
 fn side_special(layout: u32, access: u32, sync: u32, depth_unordered: bool, exact_srv: bool) -> (u32, u32, u32) {
@@ -2196,7 +2233,7 @@ fn side_special(layout: u32, access: u32, sync: u32, depth_unordered: bool, exac
     let sync = if force_all { SYNC_ALL } else { sync };
     let no_copy = ((sync & SYNC_ALL) != 0) | (sync == SYNC_NONE);
     let sync_with_copy = if no_copy { sync } else { sync | SYNC_COPY };
-    match layout {
+    let (layout, access, sync) = match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
         LAYOUT_UNORDERED_ACCESS if depth_unordered => {
             let no_acc = access == ACCESS_NO_ACCESS;
@@ -2205,6 +2242,11 @@ fn side_special(layout: u32, access: u32, sync: u32, depth_unordered: bool, exac
                 if no_acc { access } else { ACCESS_COMMON },
                 if no_acc { sync } else { sync_with_copy },
             )
+        }
+        LAYOUT_COMMON if depth_unordered && (access & ACCESS_UNORDERED_ACCESS) != 0 => {
+            // D3D12 Enhanced Barriers layout compatibility: depth textures have no UAV,
+            // and LAYOUT_COMMON rejects ACCESS_UNORDERED_ACCESS on non-simultaneous textures.
+            (LAYOUT_COMMON, access & !ACCESS_UNORDERED_ACCESS, sync)
         }
         LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ if !exact_srv => {
             let out_layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
@@ -2216,7 +2258,15 @@ fn side_special(layout: u32, access: u32, sync: u32, depth_unordered: bool, exac
             )
         }
         _ => (layout, access, sync),
-    }
+    };
+    let out_sync = if access == ACCESS_NO_ACCESS {
+        SYNC_NONE
+    } else if sync == SYNC_NONE || !pair_legal(sync, access, layout) {
+        SYNC_ALL
+    } else {
+        sync
+    };
+    (layout, access, out_sync)
 }
 
 #[inline(always)]
@@ -2224,20 +2274,23 @@ fn side_with(layout: u32, access: u32, sync: u32, depth_unordered: bool, exact_s
     let is_undef = layout == LAYOUT_UNDEFINED;
     let special = (!exact_srv & !is_undef)
         | (layout == LAYOUT_DISPLAYED)
-        | (depth_unordered & (layout == LAYOUT_UNORDERED_ACCESS));
+        | (depth_unordered
+            & ((layout == LAYOUT_UNORDERED_ACCESS)
+                | ((layout == LAYOUT_COMMON) & ((access & ACCESS_UNORDERED_ACCESS) != 0))));
     if special {
         return side_special(layout, access, sync, depth_unordered, exact_srv);
     }
-    let force_all = ((sync & SYNC_ALL) != 0) | ((sync == SYNC_NONE) & (access != ACCESS_NO_ACCESS));
-    let out_access = if is_undef { ACCESS_NO_ACCESS } else { access };
-    let out_sync = if is_undef {
-        UNDEFINED_SYNC
-    } else if force_all {
+    if is_undef {
+        return (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, UNDEFINED_SYNC);
+    }
+    let out_sync = if access == ACCESS_NO_ACCESS {
+        SYNC_NONE
+    } else if sync == SYNC_NONE || !pair_legal(sync, access, layout) {
         SYNC_ALL
     } else {
         sync
     };
-    (layout, out_access, out_sync)
+    (layout, access, out_sync)
 }
 
 #[inline(always)]
@@ -3061,35 +3114,112 @@ pub(crate) fn note_raytracing_work(list: &HostList) {
     loom::note_raytracing(list);
 }
 
+/// The depth-plane subresource range `HostList::twin_out` writes for a
+/// title texture barrier on `sub`: whole stays whole, a flat subresource index
+/// stays itself (the plane pass only runs for the depth plane), and a ranged
+/// barrier is scoped to plane 0 (`FirstPlane = 0, NumPlanes = 1`), matching
+/// `host::depth_plane_sub`.
+#[allow(dead_code)]
+fn twin_depth_sub(sub: [u32; 6]) -> [u32; 6] {
+    if sub == WHOLE || sub[1] == 0 {
+        sub
+    } else {
+        [sub[0], sub[1], sub[2], sub[3], 0, 1]
+    }
+}
+
+/// Whether `HostList::twin_out`'s depth-plane blit pass may omit its trailing
+/// `DEPTH_STENCIL_WRITE -> COMMON` barrier on `textures[tex_idx]` and fold
+/// that transition directly into the title's subsequent texture barrier. The
+/// title barrier must enter from `COMMON` on exactly the depth-plane
+/// subresource range the pass wrote, and be its only entry for the resource.
+fn can_fuse_plane_pass(textures: &[Texture], tex_idx: usize, depth_sub: [u32; 6]) -> bool {
+    let Some(target) = textures.get(tex_idx) else {
+        return false;
+    };
+    if target.layout[0] != LAYOUT_COMMON || target.sub != depth_sub {
+        return false;
+    }
+    !textures
+        .iter()
+        .enumerate()
+        .any(|(i, t)| i != tex_idx && t.resource == target.resource)
+}
+
+/// Whether entering the depth-write layout for subresource range `sub` of a
+/// depth texture with `planes` planes may discard previous contents (the
+/// fullscreen depth-write pass overwrites every depth texel): only a
+/// single-plane depth texture, or a range strictly on plane 0 (depth, never
+/// stencil). Never discard `WHOLE` of a depth+stencil texture.
+#[allow(dead_code)]
+pub(crate) fn depth_written_discard_enter(planes: u32, sub: [u32; 6]) -> bool {
+    planes == 1 || (sub[5] == 1 && sub[4] == 0)
+}
+
+fn depth_written_textures(
+    resource: *mut core::ffi::c_void,
+    sub: [u32; 6],
+    discard_enter: bool,
+) -> [Texture; 2] {
+    let write = LAYOUT_DEPTH_STENCIL_WRITE;
+    let before_sync = SYNC_ALL_SHADING | SYNC_DEPTH_STENCIL | SYNC_COPY;
+    // D3D12 Enhanced Barriers layout compatibility: LAYOUT_COMMON permits
+    // SRV/copy accesses (not UNORDERED_ACCESS; depth textures have no UAV).
+    let before_access = ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE | ACCESS_COPY_DEST;
+    let enter = if discard_enter {
+        Texture {
+            sync: [before_sync, SYNC_DEPTH_STENCIL],
+            access: [ACCESS_NO_ACCESS, ACCESS_DEPTH_STENCIL_WRITE],
+            layout: [LAYOUT_UNDEFINED, write],
+            resource,
+            sub,
+            flags: 0,
+        }
+    } else {
+        Texture {
+            sync: [before_sync, SYNC_DEPTH_STENCIL],
+            access: [before_access, ACCESS_DEPTH_STENCIL_WRITE],
+            layout: [LAYOUT_COMMON, write],
+            resource,
+            sub,
+            flags: 0,
+        }
+    };
+    let back = Texture {
+        sync: [SYNC_DEPTH_STENCIL, before_sync],
+        access: [ACCESS_DEPTH_STENCIL_WRITE, before_access],
+        layout: [write, LAYOUT_COMMON],
+        resource,
+        sub,
+        flags: 0,
+    };
+    [enter, back]
+}
+
+/// The barriers that take subresources `sub` of a depth texture from the
+/// common layout to `DEPTH_STENCIL_WRITE` and back: around the pass that draws
+/// a depth plane's twin into the plane (`crate::host::HostList::twin_out`),
+/// where an entry takes those subresources out of `UNORDERED_ACCESS`.
+#[allow(dead_code)]
+pub(crate) fn depth_written_sub(
+    texture: &crate::resource::HostTexture,
+    sub: [u32; 6],
+    discard_enter: bool,
+) -> [Texture; 2] {
+    use windows::core::Interface;
+    depth_written_textures(texture.texture.as_raw(), sub, discard_enter)
+}
+
 /// The barriers that take the whole of a depth texture from the common
 /// layout to DEPTH_STENCIL_WRITE and back: around the pass that draws a
 /// depth plane's twin into the plane (`crate::host::HostList::twin_out`),
 /// where an entry takes the whole texture out of UNORDERED_ACCESS.
 /// Narrowed from `SYNC_ALL` -> `SYNC_ALL_SHADING | SYNC_DEPTH_STENCIL | SYNC_COPY`
-/// (`W8C-2`, `41-allan 5b3fdee`).
+/// (`W8C-2`, `41-allan 5b3fdee`) and drops illegal `ACCESS_UNORDERED_ACCESS`
+/// on depth `LAYOUT_COMMON` (`L3-vibox` `5ce74b67`).
 pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture; 2] {
     use windows::core::Interface;
-    const DEPTH_USERS: u32 = SYNC_ALL_SHADING | SYNC_DEPTH_STENCIL | SYNC_COPY;
-    let resource = texture.texture.as_raw();
-    let (common, write) = (LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE);
-    [
-        Texture {
-            sync: [DEPTH_USERS, SYNC_DEPTH_STENCIL],
-            access: [ACCESS_COMMON, ACCESS_DEPTH_STENCIL_WRITE],
-            layout: [common, write],
-            resource,
-            sub: WHOLE,
-            flags: 0,
-        },
-        Texture {
-            sync: [SYNC_DEPTH_STENCIL, DEPTH_USERS],
-            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON],
-            layout: [write, common],
-            resource,
-            sub: WHOLE,
-            flags: 0,
-        },
-    ]
+    depth_written_textures(texture.texture.as_raw(), WHOLE, false)
 }
 
 /// A global barrier: sync before and after, access before and after
@@ -6401,11 +6531,12 @@ fn apply_side_effects_before(list: &HostList, read: &mut Read, is_compute: bool)
         let depth_raw = depth.texture.as_raw();
         // Fuse `twin_out`'s trailing `DEPTH_STENCIL_WRITE -> COMMON` barrier directly into
         // the matching `COMMON -> target` barrier in `read.textures` when safe, avoiding a
-        // double depth-pipeline flush.
+        // double depth-pipeline flush. `host.rs::twin_out` currently transitions `WHOLE`
+        // via `depth_written`, so fusion requires `WHOLE` and exclusivity on `depth_raw`
+        // (once `twin_out` adopts `depth_written_sub`, replace `WHOLE` with `twin_depth_sub(*sub)`).
         let fuse_idx = (!read.textures.is_empty() && !is_compute).then(|| {
             let first = read.textures.iter().position(|t| t.resource == depth_raw)?;
-            let t = &read.textures[first];
-            (t.layout[0] == LAYOUT_COMMON && t.sub == WHOLE).then_some(first)
+            can_fuse_plane_pass(&read.textures, first, WHOLE).then_some(first)
         }).flatten();
         if list.twin_out(depth, twin, *sub, fuse_idx.is_some())
             && let Some(idx) = fuse_idx
@@ -12075,5 +12206,155 @@ mod device_copy_source_tests {
         assert_eq!(stats::load_counter(stats::READS_ELIDED), r0 + 128);
         assert_eq!(stats::load_counter(stats::SPLIT_BEGINS_KEPT), s0 + 64);
         assert_eq!(stats::load_counter(stats::EMPTY_CALLS), e0 + 64);
+    }
+
+    #[test]
+    fn v6_a6_pair_legal_validates_sync_access_and_layout_and_side_with_fixes_illegal_pairs() {
+        use super::{
+            ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_DEPTH_STENCIL_READ,
+            ACCESS_DEPTH_STENCIL_WRITE, ACCESS_INDIRECT_ARGUMENT, ACCESS_NO_ACCESS,
+            ACCESS_RENDER_TARGET, ACCESS_RESOLVE_DEST, ACCESS_RESOLVE_SOURCE,
+            ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, LAYOUT_COMMON, LAYOUT_COPY_DEST,
+            LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_GENERIC_READ, LAYOUT_RENDER_TARGET,
+            LAYOUT_RESOLVE_DEST, LAYOUT_UNDEFINED, SYNC_ALL, SYNC_ALL_SHADING,
+            SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_DEPTH_STENCIL, SYNC_DRAW,
+            SYNC_EXECUTE_INDIRECT, SYNC_NONE, SYNC_PIXEL_SHADING, SYNC_RENDER_TARGET,
+            SYNC_RESOLVE, SYNC_SPLIT, pair_legal, side_with,
+        };
+
+        // NO_ACCESS requires LAYOUT_UNDEFINED when waiting, or SYNC_NONE.
+        assert!(pair_legal(SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_COMMON));
+        assert!(pair_legal(SYNC_ALL, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED));
+        assert!(!pair_legal(SYNC_PIXEL_SHADING, ACCESS_NO_ACCESS, LAYOUT_COMMON));
+        // LAYOUT_UNDEFINED rejects non-NO_ACCESS accesses when sync != SYNC_NONE.
+        assert!(!pair_legal(SYNC_ALL, ACCESS_COMMON, LAYOUT_UNDEFINED));
+        assert!(!pair_legal(SYNC_COPY, ACCESS_COPY_DEST, LAYOUT_UNDEFINED));
+        // SYNC_SPLIT defers; SYNC_ALL must stand alone.
+        assert!(pair_legal(SYNC_SPLIT, ACCESS_RENDER_TARGET, LAYOUT_RENDER_TARGET));
+        assert!(pair_legal(SYNC_ALL, ACCESS_RENDER_TARGET, LAYOUT_RENDER_TARGET));
+        assert!(!pair_legal(SYNC_ALL | SYNC_COPY, ACCESS_RENDER_TARGET, LAYOUT_RENDER_TARGET));
+        // Access/sync compatibility checks.
+        assert!(!pair_legal(SYNC_ALL_SHADING | SYNC_COPY, ACCESS_DEPTH_STENCIL_WRITE, LAYOUT_DEPTH_STENCIL_WRITE));
+        assert!(pair_legal(SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE, LAYOUT_DEPTH_STENCIL_WRITE));
+        assert!(pair_legal(SYNC_DRAW, ACCESS_DEPTH_STENCIL_READ, LAYOUT_DEPTH_STENCIL_WRITE));
+        assert!(!pair_legal(SYNC_PIXEL_SHADING, ACCESS_RENDER_TARGET, LAYOUT_RENDER_TARGET));
+        assert!(pair_legal(SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET, LAYOUT_RENDER_TARGET));
+        assert!(!pair_legal(SYNC_COMPUTE_SHADING, ACCESS_COPY_DEST, LAYOUT_COPY_DEST));
+        assert!(pair_legal(SYNC_COPY, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, LAYOUT_COPY_DEST));
+        assert!(!pair_legal(SYNC_RENDER_TARGET, ACCESS_RESOLVE_DEST, LAYOUT_RESOLVE_DEST));
+        assert!(pair_legal(SYNC_RESOLVE, ACCESS_RESOLVE_SOURCE | ACCESS_RESOLVE_DEST, LAYOUT_RESOLVE_DEST));
+        assert!(!pair_legal(SYNC_COMPUTE_SHADING, ACCESS_INDIRECT_ARGUMENT, LAYOUT_GENERIC_READ));
+        assert!(pair_legal(SYNC_EXECUTE_INDIRECT, ACCESS_INDIRECT_ARGUMENT, LAYOUT_GENERIC_READ));
+
+        // `side_with` normalizes illegal pairs to D3D12-legal pairs.
+        assert_eq!(
+            side_with(LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_PIXEL_SHADING, false, true),
+            (LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE)
+        );
+        assert_eq!(
+            side_with(LAYOUT_UNORDERED_ACCESS, ACCESS_NO_ACCESS, SYNC_COMPUTE_SHADING, true, true),
+            (LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE)
+        );
+        assert_eq!(
+            side_with(LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE, SYNC_ALL_SHADING | SYNC_COPY, false, true),
+            (LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE, SYNC_ALL)
+        );
+        assert_eq!(
+            side_with(LAYOUT_RENDER_TARGET, ACCESS_RENDER_TARGET, SYNC_ALL | SYNC_COPY, false, true),
+            (LAYOUT_RENDER_TARGET, ACCESS_RENDER_TARGET, SYNC_ALL)
+        );
+        assert_eq!(
+            side_with(LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE, SYNC_ALL_SHADING, true, true),
+            (LAYOUT_COMMON, ACCESS_SHADER_RESOURCE, SYNC_ALL_SHADING)
+        );
+        assert_eq!(
+            side_with(LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, true, true),
+            (LAYOUT_COMMON, ACCESS_COMMON, SYNC_COMPUTE_SHADING)
+        );
+        assert_eq!(
+            side_with(LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, false, true),
+            (LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING)
+        );
+    }
+
+    #[test]
+    fn v6_a6_twin_depth_sub_scopes_plane_zero_and_can_fuse_checks_exclusivity() {
+        use super::{
+            LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_READ, LAYOUT_SHADER_RESOURCE,
+            LAYOUT_UNORDERED_ACCESS, Texture, WHOLE, can_fuse_plane_pass, twin_depth_sub,
+        };
+
+        assert_eq!(twin_depth_sub(WHOLE), WHOLE);
+        assert_eq!(twin_depth_sub([3, 0, 0, 0, 0, 0]), [3, 0, 0, 0, 0, 0]);
+        assert_eq!(twin_depth_sub([0, 1, 0, 1, 0, 2]), [0, 1, 0, 1, 0, 1]);
+
+        let mk = |res: usize, sub: [u32; 6], layout: [u32; 2]| Texture {
+            sync: [0, 0],
+            access: [0, 0],
+            layout,
+            resource: res as *mut core::ffi::c_void,
+            sub,
+            flags: 0,
+        };
+        let depth_sub = [2, 1, 0, 1, 0, 1];
+        let target = mk(0x1000, depth_sub, [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_READ]);
+        assert!(can_fuse_plane_pass(&[target], 0, depth_sub));
+        assert!(!can_fuse_plane_pass(&[target], 0, WHOLE));
+        assert!(!can_fuse_plane_pass(&[target], 0, [2, 1, 0, 1, 0, 2]));
+        let non_common = mk(0x1000, depth_sub, [LAYOUT_UNORDERED_ACCESS, LAYOUT_DEPTH_STENCIL_READ]);
+        assert!(!can_fuse_plane_pass(&[non_common], 0, depth_sub));
+        let same_res_other = mk(0x1000, [1, 1, 0, 1, 0, 1], [LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE]);
+        assert!(!can_fuse_plane_pass(&[target, same_res_other], 0, depth_sub));
+        let unrelated = mk(0x2000, [0, 1, 0, 1, 0, 1], [LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE]);
+        assert!(can_fuse_plane_pass(&[target, unrelated], 0, depth_sub));
+    }
+
+    #[test]
+    fn v6_a6_depth_written_drops_uav_on_common_and_avoids_whole_ds_discard() {
+        use super::{
+            ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_DEPTH_STENCIL_WRITE,
+            ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, LAYOUT_COMMON,
+            LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_UNDEFINED, SYNC_ALL, SYNC_ALL_SHADING, SYNC_COPY,
+            SYNC_DEPTH_STENCIL, WHOLE, depth_written_discard_enter, depth_written_textures,
+            pair_legal,
+        };
+
+        assert!(!depth_written_discard_enter(2, WHOLE));
+        assert!(depth_written_discard_enter(2, [0, 1, 0, 1, 0, 1]));
+        assert!(depth_written_discard_enter(1, WHOLE));
+
+        let common_acc = ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE | ACCESS_COPY_DEST;
+        let common_sync = SYNC_ALL_SHADING | SYNC_DEPTH_STENCIL | SYNC_COPY;
+        let [write, back] = depth_written_textures(std::ptr::null_mut(), WHOLE, false);
+        assert_eq!(write.layout, [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE]);
+        assert_eq!(back.layout, [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_COMMON]);
+        assert_eq!(write.sync, [common_sync, SYNC_DEPTH_STENCIL]);
+        assert_eq!(back.sync, [SYNC_DEPTH_STENCIL, common_sync]);
+        assert_eq!(write.access, [common_acc, ACCESS_DEPTH_STENCIL_WRITE]);
+        assert_eq!(back.access, [ACCESS_DEPTH_STENCIL_WRITE, common_acc]);
+        for b in [write, back] {
+            assert!(!b.sync.contains(&SYNC_ALL));
+            assert!(!b.access.contains(&ACCESS_COMMON));
+            for i in 0..2 {
+                if b.layout[i] == LAYOUT_COMMON {
+                    assert_eq!(
+                        b.access[i] & ACCESS_UNORDERED_ACCESS,
+                        0,
+                        "D3D12 forbids ACCESS_UNORDERED_ACCESS on depth LAYOUT_COMMON"
+                    );
+                }
+                assert!(pair_legal(b.sync[i], b.access[i], b.layout[i]));
+            }
+        }
+
+        let [discard, back_d] = depth_written_textures(std::ptr::null_mut(), [0, 1, 0, 1, 0, 1], true);
+        assert_eq!(discard.layout, [LAYOUT_UNDEFINED, LAYOUT_DEPTH_STENCIL_WRITE]);
+        assert_eq!(discard.access, [ACCESS_NO_ACCESS, ACCESS_DEPTH_STENCIL_WRITE]);
+        assert_eq!(discard.sync, [common_sync, SYNC_DEPTH_STENCIL]);
+        for b in [discard, back_d] {
+            for i in 0..2 {
+                assert!(pair_legal(b.sync[i], b.access[i], b.layout[i]));
+            }
+        }
     }
 }
