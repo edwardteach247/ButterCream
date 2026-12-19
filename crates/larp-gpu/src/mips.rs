@@ -3081,6 +3081,95 @@ struct Stored {
     slot: Option<TitleSlot>,
 }
 
+/// Once-per-second over-budget thin-texture-heap occupancy drainer (`02-larpcity e20f8f16f`).
+const THIN_SWEEP_MS: u64 = 1_000;
+const THIN_WHOLE_HEAP_MILLI: u64 = 1_000;
+
+#[derive(Default)]
+struct ThinHeapSweep {
+    last_sparse: crate::texheap::SparseCache,
+    next_ms: u64,
+    checked_tick: Option<u64>,
+}
+
+impl ThinHeapSweep {
+    fn due(&mut self, card: crate::cardmem::Figures, now: impl FnOnce() -> u64) -> Option<u64> {
+        if card.budget == 0 || card.used <= card.budget {
+            return None;
+        }
+        let now = now();
+        if now < self.next_ms {
+            return None;
+        }
+        self.next_ms = now.saturating_add(THIN_SWEEP_MS);
+        Some(card.used - card.budget)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct KeptHeapPiece {
+    since: u64,
+    protected_seg: bool,
+    heap: u64,
+    bytes: u64,
+}
+
+#[derive(Default)]
+struct KeptHeapGroup {
+    bytes: u64,
+    entries: Vec<(u64, bool)>,
+}
+
+/// Selects the least-occupied non-target heaps whose entire live occupancy is
+/// covered by kept (`users == 0`) mip entries, marks each selected heap draining,
+/// and invokes `evict` for its kept entries until `need` bytes of whole blocks
+/// are slated to free (`02-larpcity e20f8f16f`). Returns count of rejected drains.
+fn select_thin_heaps(
+    blocks: impl IntoIterator<Item = crate::texheap::DrainBlock>,
+    kept: impl IntoIterator<Item = KeptHeapPiece>,
+    need: u64,
+    mut drain: impl FnMut(crate::texheap::DrainBlock) -> bool,
+    mut evict: impl FnMut(u64, bool),
+) -> u64 {
+    if need == 0 {
+        return 0;
+    }
+    let mut rejected = 0u64;
+    let mut groups = std::collections::HashMap::<u64, KeptHeapGroup>::new();
+    for KeptHeapPiece { since, protected_seg, heap, bytes } in kept {
+        let g = groups.entry(heap).or_default();
+        g.bytes = g.bytes.saturating_add(bytes);
+        g.entries.push((since, protected_seg));
+    }
+    let mut candidates: Vec<_> = blocks
+        .into_iter()
+        .filter(|b| b.taken > 0 && groups.get(&b.heap).is_some_and(|g| g.bytes == b.taken))
+        .collect();
+    candidates.sort_unstable_by_key(|b| (b.taken, b.pool, b.heap));
+    let mut left = need;
+    for block in candidates {
+        if !drain(block) {
+            rejected += 1;
+            continue;
+        }
+        for &(since, protected_seg) in &groups[&block.heap].entries {
+            evict(since, protected_seg);
+        }
+        left = left.saturating_sub(block.block_size.max(block.taken));
+        if left == 0 {
+            break;
+        }
+    }
+    rejected
+}
+
+#[inline]
+fn mark_hosted_leaving(hosted: &Hosted) {
+    if let Some(tex) = hosted.made() {
+        let _ = crate::texheap::mark_leaving(tex);
+    }
+}
+
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.
 #[derive(Default)]
@@ -3120,6 +3209,8 @@ struct Store {
     evicted_resources: Vec<ID3D12Resource>,
     /// SLRU/2Q protection for recently dropped textures that were asked for again quickly.
     again: keptagain::Guard,
+    /// Once-per-second over-budget thin-texture-heap occupancy drainer (`02-larpcity e20f8f16f`).
+    thin_sweep: ThinHeapSweep,
 }
 
 impl Store {
@@ -3217,6 +3308,7 @@ impl Store {
             name,
             Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, protected_seg: false, hashes, slot },
         ) {
+            mark_hosted_leaving(&old.hosted);
             notify_pooled_release(&old.hosted);
             self.evicted.push(old);
         }
@@ -3234,6 +3326,7 @@ impl Store {
         }
         let Some(bytes) = s.hosted.bytes() else {
             if let Some(old) = self.by_name.remove(&name) {
+                mark_hosted_leaving(&old.hosted);
                 notify_pooled_release(&old.hosted);
                 self.evicted.push(old);
             }
@@ -3306,6 +3399,12 @@ impl Store {
         if asked == 0 {
             return;
         }
+        // Over hard DXGI budget (`02-larpcity e20f8f16f`): first try to empty
+        // whole kept-only thin texture heaps before generic LRU drops so freed
+        // bytes consolidate into whole releasable blocks.
+        if f.over_budget() {
+            let _ = self.drain_thin_heaps(frame, f);
+        }
         // `LARP_KEPT_OVER_DROP` (`03-gimzzy 70206f3`): when VRAM exceeds target,
         // proactively drop up to 64 MiB/frame of kept mips so fragmented texheap
         // holes can drain and free.
@@ -3314,7 +3413,9 @@ impl Store {
         if over > 0 && kept_over_drop_on() {
             self.drop_for(over.min(OVER_STEP), frame, crate::cardmem::KeptDrop::Target);
         }
-        let Some([heaps, taken]) = crate::texheap::bytes() else { return };
+        // Prefer `texheap::sweep_bytes()` (credits D3D12MA pending returns under
+        // the pool lock so pieces awaiting GPU retirement are not double-charged).
+        let Some([heaps, taken]) = crate::texheap::sweep_bytes().or_else(crate::texheap::bytes) else { return };
         let mut free = heaps.saturating_sub(taken) + going;
         // `LARP_TEX_MAKE=recycle`: evict parked recyclable textures in one batch
         // before dropping kept textures; COM retirement happens after `MIPS.lock()` drops.
@@ -3329,6 +3430,61 @@ impl Store {
         if free < asked {
             self.drop_for(asked - free, frame, crate::cardmem::KeptDrop::Target);
         }
+    }
+
+    /// Drops kept-only thin texture heaps once per second while over budget
+    /// (`02-larpcity e20f8f16f`). Evicted entries are pushed into `self.evicted`
+    /// so COM release and retirement run strictly after unlocking `MIPS`.
+    fn drain_thin_heaps(&mut self, frame: u64, card: crate::cardmem::Figures) -> u64 {
+        if self.kept_is_empty() {
+            return 0;
+        }
+        let Some(over) = self.thin_sweep.due(card, crate::host::now_ms) else {
+            return 0;
+        };
+        let Some((draining, changed)) = self.thin_sweep.last_sparse.refresh(THIN_WHOLE_HEAP_MILLI) else {
+            return 0;
+        };
+        let need = over.saturating_sub(draining);
+        if need == 0 {
+            self.thin_sweep.checked_tick = None;
+            return 0;
+        }
+        if !changed && self.thin_sweep.checked_tick == Some(self.tick) {
+            return 0;
+        }
+        self.thin_sweep.checked_tick = Some(self.tick);
+        let kept = self
+            .kept_probation
+            .iter()
+            .map(|(&since, name)| (since, false, name))
+            .chain(self.kept_protected.iter().map(|(&since, name)| (since, true, name)))
+            .filter_map(|(since, protected_seg, name)| {
+                let entry = self.by_name.get(name)?;
+                let heap = entry.hosted.heap();
+                (heap != 0 && entry.users == 0).then_some(KeptHeapPiece {
+                    since,
+                    protected_seg,
+                    heap,
+                    bytes: entry.bytes,
+                })
+            });
+        let mut selected = Vec::new();
+        let _rejected = select_thin_heaps(
+            self.thin_sweep.last_sparse.blocks(),
+            kept,
+            need,
+            crate::texheap::drain_block,
+            |since, protected_seg| selected.push((since, protected_seg)),
+        );
+        let protect = keptagain::on();
+        let now = if protect { keptagain::now_ms() } else { 0 };
+        selected
+            .into_iter()
+            .filter_map(|(since, protected_seg)| {
+                self.drop_at_seg(since, protected_seg, frame, protect, now, crate::cardmem::KeptDrop::Target)
+            })
+            .sum()
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
@@ -3466,6 +3622,7 @@ impl Store {
     ) -> Option<u64> {
         KEPT_COUNT.store(self.kept_len() as u64, Relaxed);
         let s = self.by_name.remove(&name)?;
+        mark_hosted_leaving(&s.hosted);
         notify_pooled_release(&s.hosted);
         let bytes = s.bytes;
         self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
@@ -6074,5 +6231,53 @@ mod paced_tests {
             assert!(s.iter().all(|&b| b == 0), "recycled buffer must be zeroed across full requested len");
             read_slabs::release(p2, l2, c2);
         }
+    }
+
+    #[test]
+    fn thin_heap_sweep_throttles_1s_and_selects_thinnest_kept_only_heaps() {
+        use super::{KeptHeapPiece, ThinHeapSweep, select_thin_heaps};
+        use crate::cardmem::Figures;
+        use crate::texheap::DrainBlock;
+        const MIB: u64 = 1 << 20;
+
+        let mut sweep = ThinHeapSweep::default();
+        let ok = Figures { budget: 8 << 30, system: 8 << 30, used: 8 << 30 };
+        assert_eq!(sweep.due(ok, || panic!("at budget must not sweep")), None);
+        let over = Figures { budget: 8 << 30, system: 8 << 30, used: (8 << 30) + MIB };
+        assert_eq!(sweep.due(over, || 500), Some(MIB));
+        assert_eq!(sweep.due(over, || 1_499), None);
+        assert_eq!(sweep.due(over, || 1_500), Some(MIB));
+
+        let blk = 32 * MIB;
+        let blocks = [
+            DrainBlock { pool: 0, heap: 1, taken: 20 * MIB, block_size: blk },
+            DrainBlock { pool: 3, heap: 2, taken: 4 * MIB, block_size: blk },
+            DrainBlock { pool: 0, heap: 3, taken: MIB, block_size: blk }, // partially live -> excluded
+            DrainBlock { pool: 1, heap: 4, taken: 6 * MIB, block_size: blk },
+        ];
+        let kept = [
+            KeptHeapPiece { since: 10, protected_seg: false, heap: 1, bytes: 20 * MIB },
+            KeptHeapPiece { since: 11, protected_seg: false, heap: 2, bytes: MIB },
+            KeptHeapPiece { since: 12, protected_seg: false, heap: 3, bytes: MIB / 2 },
+            KeptHeapPiece { since: 13, protected_seg: true, heap: 4, bytes: 6 * MIB },
+            KeptHeapPiece { since: 14, protected_seg: false, heap: 2, bytes: 3 * MIB },
+        ];
+        // Need 1 block -> picks thinnest kept-only heap (heap 2: 4 MiB = entries 11 & 14).
+        let mut selected = Vec::new();
+        let rejected = select_thin_heaps(blocks, kept, blk, |_| true, |s, p| selected.push((s, p)));
+        assert_eq!(rejected, 0);
+        assert_eq!(selected, vec![(11, false), (14, false)]);
+
+        // Need >1 block -> picks heap 2 then heap 4 (6 MiB = protected entry 13).
+        selected.clear();
+        let rejected = select_thin_heaps(blocks, kept, blk + 1, |_| true, |s, p| selected.push((s, p)));
+        assert_eq!(rejected, 0);
+        assert_eq!(selected, vec![(11, false), (14, false), (13, true)]);
+
+        // Rejected drain on heap 2 falls through to heap 4 and counts 1 refusal.
+        selected.clear();
+        let rejected = select_thin_heaps(blocks, kept, blk, |b| b.heap != 2, |s, p| selected.push((s, p)));
+        assert_eq!(rejected, 1);
+        assert_eq!(selected, vec![(13, true)]);
     }
 }
