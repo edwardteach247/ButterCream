@@ -4371,7 +4371,7 @@ mod tests {
         let Some(host) = crate::host::host() else { return };
         let device = &host.device;
         let Some(srv_heap) = heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) else { return };
-        let mk = |gen: u64, cutoff: f32, uv_offset: u32, kind: SourceKind| AlphaSource {
+        let mk = |generation: u64, cutoff: f32, uv_offset: u32, kind: SourceKind| AlphaSource {
             uv_gpu_va: 0x5000_0000,
             uv_buf_bytes: 4096,
             uv_stride: 32,
@@ -4384,7 +4384,7 @@ mod tests {
             flags: 0,
             level: DEFAULT_OMM_LEVEL,
             format: Format::FourState,
-            generation: gen,
+            generation,
             source_kind: kind,
             sampler_clamp: false,
             uv_refresh: None,
