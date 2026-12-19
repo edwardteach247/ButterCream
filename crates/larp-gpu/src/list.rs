@@ -3684,6 +3684,595 @@ fn same_subresource_copy_conflicts(
         && overlaps_1d(front, back, z)
 }
 
+/// `W12A-8` (`02-larpcity abffd3829` `#262`, `ExzoTikStyle`, GPL-3.0-or-later):
+/// Storage block byte size and square texel extent for a texture format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BlockLayout {
+    bytes: u64,
+    dim: u64,
+}
+
+/// How a texture-to-texture `CopyTextureRegion` between two formats executes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextureCopyRoute {
+    Direct,
+    Staged(BlockLayout),
+    Incompatible,
+}
+
+/// Validated footprints, normalized source box, and buffer size for a staged
+/// cross-format texture copy.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StagedCopyPlan {
+    src_footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    dst_footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    src_box: Option<windows::Win32::Graphics::Direct3D12::D3D12_BOX>,
+    buffer_bytes: u64,
+}
+
+/// D3D12 casting family key for `CopyTextureRegion` compatibility: `A8_UNORM`
+/// (`65`) is its own family rather than `R8_TYPELESS` (`60`).
+fn copy_format_family(format: u32) -> u32 {
+    if format == 65 {
+        65
+    } else {
+        crate::resource::family(format)
+    }
+}
+
+/// Storage block byte size and square texel extent for single-plane PC DXGI
+/// formats (`1..=115`, excluding multi-planar depth-stencil and 2x1 packed RGB).
+fn copy_format_block(format: u32) -> Option<BlockLayout> {
+    if format > 115 || matches!(format, 19..=22 | 44..=47 | 68 | 69) {
+        return None;
+    }
+    let (bytes, dim) = crate::resource::element(format)?;
+    Some(BlockLayout { bytes, dim })
+}
+
+/// Resolves a single-plane `_TYPELESS` DXGI format to a concrete typed format
+/// in the same casting family for `D3D12_SUBRESOURCE_FOOTPRINT::Format`.
+fn concrete_copy_format(format: u32) -> u32 {
+    match format {
+        1 => 3,   // R32G32B32A32_TYPELESS -> R32G32B32A32_UINT
+        5 => 7,   // R32G32B32_TYPELESS -> R32G32B32_UINT
+        9 => 11,  // R16G16B16A16_TYPELESS -> R16G16B16A16_UNORM
+        15 => 17, // R32G32_TYPELESS -> R32G32_UINT
+        23 => 24, // R10G10B10A2_TYPELESS -> R10G10B10A2_UNORM
+        27 => 28, // R8G8B8A8_TYPELESS -> R8G8B8A8_UNORM
+        33 => 35, // R16G16_TYPELESS -> R16G16_UNORM
+        39 => 41, // R32_TYPELESS -> R32_FLOAT
+        48 => 49, // R8G8_TYPELESS -> R8G8_UNORM
+        53 => 56, // R16_TYPELESS -> R16_UNORM
+        60 => 61, // R8_TYPELESS -> R8_UNORM
+        70 => 71, // BC1_TYPELESS -> BC1_UNORM
+        73 => 74, // BC2_TYPELESS -> BC2_UNORM
+        76 => 77, // BC3_TYPELESS -> BC3_UNORM
+        79 => 80, // BC4_TYPELESS -> BC4_UNORM
+        82 => 83, // BC5_TYPELESS -> BC5_UNORM
+        90 => 87, // B8G8R8A8_TYPELESS -> B8G8R8A8_UNORM
+        92 => 88, // B8G8R8X8_TYPELESS -> B8G8R8X8_UNORM
+        94 => 95, // BC6H_TYPELESS -> BC6H_UF16
+        97 => 98, // BC7_TYPELESS -> BC7_UNORM
+        other => other,
+    }
+}
+
+/// Classifies a texture-to-texture `CopyTextureRegion` between `src_format` and
+/// `dst_format`: same-family and native uncompressed <-> BC copies stay direct,
+/// incompatible families with matching block layout (`BC3 <-> BC7`, `BC1 <-> BC4`,
+/// `D32_FLOAT -> RGBA8`, etc.) stage via a transient `DEFAULT` buffer, and
+/// mismatched block sizes count as incompatible and fall through to direct.
+fn texture_copy_route(src_format: u32, dst_format: u32) -> TextureCopyRoute {
+    if src_format == 0 || dst_format == 0 {
+        return TextureCopyRoute::Incompatible;
+    }
+    if src_format == dst_format || copy_format_family(src_format) == copy_format_family(dst_format) {
+        return TextureCopyRoute::Direct;
+    }
+    match (copy_format_block(src_format), copy_format_block(dst_format)) {
+        (Some(src), Some(dst)) if src == dst => TextureCopyRoute::Staged(src),
+        // D3D12 natively supports reinterpreting between uncompressed and BC
+        // formats of matching block byte width (e.g. R32G32B32A32 <-> BC7).
+        (Some(src), Some(dst)) if src.bytes == dst.bytes => TextureCopyRoute::Direct,
+        (Some(_), Some(_)) => TextureCopyRoute::Incompatible,
+        // Multi-planar depth-stencil / video formats keep direct host handling.
+        _ => TextureCopyRoute::Direct,
+    }
+}
+
+/// Texel `[width, height, depth]` of subresource `sub` of `desc`, or `None` if
+/// `desc` is not a 1D/2D/3D texture or `sub` is out of range.
+fn texture_subresource_extent(
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    sub: u32,
+) -> Option<[u32; 3]> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    };
+    if desc.Width == 0 || desc.Height == 0 || desc.MipLevels == 0 || desc.DepthOrArraySize == 0 {
+        return None;
+    }
+    let is_1d = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+    let is_2d = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    let is_3d = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    if !is_1d && !is_2d && !is_3d {
+        return None;
+    }
+    let mips = u32::from(desc.MipLevels);
+    let slices = if is_3d { 1 } else { u32::from(desc.DepthOrArraySize) };
+    let total = mips.checked_mul(slices)?;
+    if sub >= total {
+        return None;
+    }
+    let mip = sub % mips;
+    let w = u32::try_from(desc.Width.checked_shr(mip)?.max(1)).ok()?;
+    let h = if is_1d {
+        1
+    } else {
+        desc.Height.checked_shr(mip)?.max(1)
+    };
+    let d = if is_3d {
+        u32::from(desc.DepthOrArraySize).checked_shr(mip)?.max(1)
+    } else {
+        1
+    };
+    Some([w, h, d])
+}
+
+/// Validates dimensions, block alignment, and subresource bounds for staging a
+/// cross-format texture copy through an intermediate `DEFAULT` buffer.
+fn plan_staged_texture_copy(
+    dst_desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    dst_sub: u32,
+    dst_origin: [u32; 3],
+    src_desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    src_sub: u32,
+    source_box: Option<[u32; 6]>,
+    block: BlockLayout,
+) -> Option<StagedCopyPlan> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BOX, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_DESC,
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+
+    if block.bytes == 0 || block.dim == 0 {
+        return None;
+    }
+    if src_desc.SampleDesc.Count > 1 || dst_desc.SampleDesc.Count > 1 {
+        return None;
+    }
+    if block.dim > 1
+        && (src_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D
+            || dst_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
+    {
+        return None;
+    }
+    let [src_w, src_h, src_d] = texture_subresource_extent(src_desc, src_sub)?;
+    let [dst_w, dst_h, dst_d] = texture_subresource_extent(dst_desc, dst_sub)?;
+    let block_u32 = u32::try_from(block.dim).ok()?;
+    let src_aligned_w = src_w.checked_next_multiple_of(block_u32)?;
+    let src_aligned_h = src_h.checked_next_multiple_of(block_u32)?;
+    let dst_aligned_w = dst_w.checked_next_multiple_of(block_u32)?;
+    let dst_aligned_h = dst_h.checked_next_multiple_of(block_u32)?;
+
+    if !dst_origin[0].is_multiple_of(block_u32) || !dst_origin[1].is_multiple_of(block_u32) {
+        return None;
+    }
+
+    let align_edge = |edge: u32, mip_extent: u32, aligned_extent: u32| -> Option<u32> {
+        if edge > aligned_extent {
+            return None;
+        }
+        if edge.is_multiple_of(block_u32) {
+            Some(edge)
+        } else if edge == mip_extent {
+            Some(aligned_extent)
+        } else {
+            None
+        }
+    };
+
+    let (copy_w, copy_h, copy_d, src_box) = match source_box {
+        None => (src_aligned_w, src_aligned_h, src_d, None),
+        Some([left, top, front, right, bottom, back]) => {
+            if left >= right || top >= bottom || front >= back {
+                return None;
+            }
+            if !left.is_multiple_of(block_u32) || !top.is_multiple_of(block_u32) || back > src_d {
+                return None;
+            }
+            let aligned_right = align_edge(right, src_w, src_aligned_w)?;
+            let aligned_bottom = align_edge(bottom, src_h, src_aligned_h)?;
+            let copy_w = aligned_right.checked_sub(left)?;
+            let copy_h = aligned_bottom.checked_sub(top)?;
+            let copy_d = back.checked_sub(front)?;
+            let normalized = if left == 0
+                && top == 0
+                && front == 0
+                && aligned_right == src_aligned_w
+                && aligned_bottom == src_aligned_h
+                && back == src_d
+            {
+                None
+            } else {
+                Some(D3D12_BOX {
+                    left,
+                    top,
+                    front,
+                    right: aligned_right,
+                    bottom: aligned_bottom,
+                    back,
+                })
+            };
+            (copy_w, copy_h, copy_d, normalized)
+        }
+    };
+
+    if dst_origin[0].checked_add(copy_w)? > dst_aligned_w
+        || dst_origin[1].checked_add(copy_h)? > dst_aligned_h
+        || dst_origin[2].checked_add(copy_d)? > dst_d
+    {
+        return None;
+    }
+
+    let src_fmt = u32::try_from(src_desc.Format.0).ok()?;
+    let dst_fmt = u32::try_from(dst_desc.Format.0).ok()?;
+    let is_depth = |desc: &D3D12_RESOURCE_DESC, fmt: u32| {
+        desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || matches!(fmt, 40 | 55)
+    };
+    if (is_depth(src_desc, src_fmt) || is_depth(dst_desc, dst_fmt))
+        && (src_box.is_some()
+            || dst_origin != [0, 0, 0]
+            || copy_w != dst_aligned_w
+            || copy_h != dst_aligned_h
+            || copy_d != dst_d)
+    {
+        return None;
+    }
+
+    let blocks_x = u64::from(copy_w) / block.dim;
+    let blocks_y = u64::from(copy_h) / block.dim;
+    let row_bytes = blocks_x.checked_mul(block.bytes)?;
+    let row_pitch_u64 =
+        row_bytes.checked_next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT))?;
+    let row_pitch = u32::try_from(row_pitch_u64).ok()?;
+    let total_rows = blocks_y.checked_mul(u64::from(copy_d))?;
+    let buffer_bytes = row_pitch_u64.checked_mul(total_rows)?;
+    if buffer_bytes == 0 || buffer_bytes > isize::MAX as u64 {
+        return None;
+    }
+
+    let make_footprint = |fmt: u32| D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+        Offset: 0,
+        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+            Format: DXGI_FORMAT(concrete_copy_format(fmt) as i32),
+            Width: copy_w,
+            Height: copy_h,
+            Depth: copy_d,
+            RowPitch: row_pitch,
+        },
+    };
+    Some(StagedCopyPlan {
+        src_footprint: make_footprint(src_fmt),
+        dst_footprint: make_footprint(dst_fmt),
+        src_box,
+        buffer_bytes,
+    })
+}
+
+struct TextureCopySide<'a> {
+    title: This,
+    host: &'a windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    desc: &'a windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    subresource: u32,
+}
+
+/// Counts of cross-format texture copy routing outcomes since the previous
+/// periodic report line.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StagedTextureCopyStats {
+    pub(crate) staged: u64,
+    pub(crate) refused: u64,
+    pub(crate) no_buffer: u64,
+    pub(crate) incompatible: u64,
+}
+
+const STAGED_COPY_STAGED: usize = 0;
+const STAGED_COPY_REFUSED: usize = 1;
+const STAGED_COPY_NO_BUFFER: usize = 2;
+const STAGED_COPY_INCOMPATIBLE: usize = 3;
+
+static STAGED_COPY_COUNTS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn record_staged_copy(counter: usize) {
+    STAGED_COPY_COUNTS[counter].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Takes and zeroes the accumulated cross-format texture copy counters.
+pub(crate) fn take_staged_texture_copy_stats() -> StagedTextureCopyStats {
+    use std::sync::atomic::Ordering::Relaxed;
+    StagedTextureCopyStats {
+        staged: STAGED_COPY_COUNTS[STAGED_COPY_STAGED].swap(0, Relaxed),
+        refused: STAGED_COPY_COUNTS[STAGED_COPY_REFUSED].swap(0, Relaxed),
+        no_buffer: STAGED_COPY_COUNTS[STAGED_COPY_NO_BUFFER].swap(0, Relaxed),
+        incompatible: STAGED_COPY_COUNTS[STAGED_COPY_INCOMPATIBLE].swap(0, Relaxed),
+    }
+}
+
+fn format_staged_texture_copy_line(stats: StagedTextureCopyStats) -> Option<String> {
+    (stats != StagedTextureCopyStats::default()).then(|| {
+        format!(
+            "  cross-format texture copies since the last line: {} staged, {} refused, {} no-buffer, {} incompatible (kept direct)",
+            stats.staged, stats.refused, stats.no_buffer, stats.incompatible,
+        )
+    })
+}
+
+/// Logs periodic cross-format texture copy counters when any occurred since the
+/// last report line.
+pub(crate) fn staged_texture_copy_line() {
+    if let Some(line) = format_staged_texture_copy_line(take_staged_texture_copy_stats()) {
+        tracing::info!("{line}");
+    }
+}
+
+fn note_refused_staged_texture_copy(
+    src_format: i32,
+    dst_format: i32,
+    src_sub: u32,
+    dst_sub: u32,
+    dst_origin: [u32; 3],
+    source_box: Option<[u32; 6]>,
+) {
+    record_staged_copy(STAGED_COPY_REFUSED);
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::warn!(
+            src_format,
+            dst_format,
+            src_sub,
+            dst_sub,
+            ?dst_origin,
+            ?source_box,
+            "copies: invalid cross-format staged texture copy kept on direct path (said once)"
+        );
+    });
+}
+
+fn note_no_buffer_staged_texture_copy(bytes: u64, src_format: i32, dst_format: i32) {
+    record_staged_copy(STAGED_COPY_NO_BUFFER);
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::warn!(
+            bytes,
+            src_format,
+            dst_format,
+            "copies: cross-format staged texture copy buffer allocation failed; kept on direct path (said once)"
+        );
+    });
+}
+
+fn note_incompatible_texture_copy(src_format: u32, dst_format: u32) {
+    record_staged_copy(STAGED_COPY_INCOMPATIBLE);
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::warn!(
+            src_format,
+            dst_format,
+            "copies: incompatible cross-format texture copy kept on direct path (said once)"
+        );
+    });
+}
+
+/// Plans a staged cross-format texture copy, allocates its intermediate buffer
+/// with `allocate`, and invokes `record` if both succeed. Returns `true` when
+/// staged, or `false` after counting `refused` or `no_buffer` so the caller can
+/// fall back to direct `CopyTextureRegion`.
+#[allow(clippy::too_many_arguments)]
+fn try_stage_cross_format_texture_copy<B>(
+    dst_desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    dst_sub: u32,
+    dst_origin: [u32; 3],
+    src_desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    src_sub: u32,
+    source_box: Option<[u32; 6]>,
+    block: BlockLayout,
+    allocate: impl FnOnce(u64) -> Option<B>,
+    record: impl FnOnce(&StagedCopyPlan, B),
+) -> bool {
+    let Some(plan) = plan_staged_texture_copy(
+        dst_desc,
+        dst_sub,
+        dst_origin,
+        src_desc,
+        src_sub,
+        source_box,
+        block,
+    ) else {
+        note_refused_staged_texture_copy(
+            src_desc.Format.0,
+            dst_desc.Format.0,
+            src_sub,
+            dst_sub,
+            dst_origin,
+            source_box,
+        );
+        return false;
+    };
+    let Some(through) = allocate(plan.buffer_bytes) else {
+        note_no_buffer_staged_texture_copy(
+            plan.buffer_bytes,
+            src_desc.Format.0,
+            dst_desc.Format.0,
+        );
+        return false;
+    };
+    record_staged_copy(STAGED_COPY_STAGED);
+    record(&plan, through);
+    true
+}
+
+/// Copies a subresource region between two incompatible-family textures of the
+/// same block layout (`BC3 <-> BC7`, `BC1 <-> BC4`, `D32_FLOAT -> RGBA8`, etc.)
+/// via a transient `DEFAULT` buffer (`COMMON -> COPY_DEST -> COPY_SOURCE`),
+/// retired via `HostList::keep`. Preserves BC's `bracket_title_copy` and Loom
+/// barrier flushing; returns `false` on staging failure to fall back to direct.
+#[allow(clippy::too_many_arguments)]
+fn stage_cross_format_texture_copy(
+    list: &crate::host::HostList,
+    dst: TextureCopySide<'_>,
+    dst_origin: [u32; 3],
+    src: TextureCopySide<'_>,
+    src_copy: &std::sync::Arc<crate::resource::HostTexture>,
+    source_box: Option<[u32; 6]>,
+    block: BlockLayout,
+) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BOX, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_TEXTURE_COPY_LOCATION,
+        D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    };
+
+    try_stage_cross_format_texture_copy(
+        dst.desc,
+        dst.subresource,
+        dst_origin,
+        src.desc,
+        src.subresource,
+        source_box,
+        block,
+        |bytes| crate::host::host().and_then(|host| host.uav_buffer(crate::hostmem::Pool::Bind, bytes)),
+        |plan, through| {
+            crate::host::name(&through, || {
+                format!(
+                    "staged copy {}x{}x{} f{} to f{}",
+                    plan.src_footprint.Footprint.Width,
+                    plan.src_footprint.Footprint.Height,
+                    plan.src_footprint.Footprint.Depth,
+                    src.desc.Format.0,
+                    dst.desc.Format.0
+                )
+            });
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::debug!(
+                    src_format = src.desc.Format.0,
+                    dst_format = dst.desc.Format.0,
+                    width = plan.src_footprint.Footprint.Width,
+                    height = plan.src_footprint.Footprint.Height,
+                    depth = plan.src_footprint.Footprint.Depth,
+                    bytes = plan.buffer_bytes,
+                    "copies: staged incompatible texture copy through intermediate buffer (said once)"
+                );
+            });
+
+            #[cfg(feature = "diagnostics")]
+            if crate::texture::title_written(src.host) {
+                crate::texture::used(src.title);
+            }
+            uses(list, src.title, COPY_SOURCE);
+            let copy_bracket = crate::barriers::bracket_title_copy(list, src_copy, Some(src.subresource));
+            uses(list, dst.title, COPY_DEST);
+            crate::texture::host_written(dst.title);
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| {
+                format!(
+                    "staged copy to {:?} {}x{} f{} sub {} at {},{},{} from {:?} f{} sub {} box {:?} ({} bytes)",
+                    dst.title,
+                    dst.desc.Width,
+                    dst.desc.Height,
+                    dst.desc.Format.0,
+                    dst.subresource,
+                    dst_origin[0],
+                    dst_origin[1],
+                    dst_origin[2],
+                    src.title,
+                    src.desc.Format.0,
+                    src.subresource,
+                    plan.src_box,
+                    plan.buffer_bytes
+                )
+            });
+
+            list.mark_gpu_work();
+            if !crate::barriers::loom_flush_with_textures(list, &copy_bracket.0) {
+                crate::barriers::loom_work(list);
+                crate::barriers::record_textures7(&list.list7, &copy_bracket.0);
+            }
+            // SAFETY: `list` is an open host command list; `src.host` and `dst.host`
+            // are live textures; `through` is a newly allocated `DEFAULT` buffer in
+            // `COMMON` state sized to `plan.buffer_bytes`, kept alive on `list` via
+            // `list.keep(&through)` until list reset after GPU completion;
+            // `transmute_copy` borrows the live COM pointers without changing refcounts;
+            // `plan.src_box` and `dst_origin` were validated against both subresources.
+            unsafe {
+                let stage_dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&through),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: plan.src_footprint,
+                    },
+                };
+                let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(src.host),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        SubresourceIndex: src.subresource,
+                    },
+                };
+                let stage_src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&through),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: plan.dst_footprint,
+                    },
+                };
+                let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(dst.host),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        SubresourceIndex: dst.subresource,
+                    },
+                };
+                let src_box_ptr = plan.src_box.as_ref().map(|b| b as *const D3D12_BOX);
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &through,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+                list.list
+                    .CopyTextureRegion(&stage_dst, 0, 0, 0, &src_loc, src_box_ptr);
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &through,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.list.CopyTextureRegion(
+                    &dst_loc,
+                    dst_origin[0],
+                    dst_origin[1],
+                    dst_origin[2],
+                    &stage_src,
+                    None,
+                );
+            }
+            if !copy_bracket.1.is_empty() {
+                list.keep(src.host);
+                if !crate::barriers::loom_push_textures(list, &copy_bracket.1) {
+                    crate::barriers::record_textures7(&list.list7, &copy_bracket.1);
+                }
+            }
+            list.keep(&through);
+        },
+    )
+}
+
 /// Texture to texture on the GPU; buffer to texture through an upload
 /// buffer filled at submission. Texture to buffer (read back) is not done
 /// yet.
@@ -3775,6 +4364,7 @@ pub(crate) fn copy_texture_region_on(
     }
     let mut from = src;
     let _upload; // keeps the source alive while this call records it
+    let _src_copy; // keeps the source `HostTexture` alive for texture-to-texture copies
     let mut copy_bracket = (Vec::new(), Vec::new());
     #[cfg(feature = "diagnostics")]
     let mut read = None;
@@ -3809,25 +4399,64 @@ pub(crate) fn copy_texture_region_on(
         }
         _upload = buffer;
     } else {
-        let Some(texture) = crate::resource::host_resource(src.resource) else {
+        let Some(src_copy) = crate::resource::host_copy(src.resource) else {
             return;
         };
-        if to.as_raw() == texture.as_raw()
-            && let (Some(dst_sub), Some(src_sub)) =
+        let texture = &src_copy.texture;
+        if to.as_raw() == texture.as_raw() {
+            if let (Some(dst_sub), Some(src_sub)) =
                 (copy_location_subresource(&dst), copy_location_subresource(&src))
-            && same_subresource_copy_conflicts(dst_sub, src_sub, x, y, z, source_box)
+                && same_subresource_copy_conflicts(dst_sub, src_sub, x, y, z, source_box)
+            {
+                return;
+            }
+        } else if let (Some(dst_sub), Some(src_sub)) =
+            (copy_location_subresource(&dst), copy_location_subresource(&src))
         {
-            return;
+            let src_fmt = u32::try_from(src_copy.desc_meta().1).unwrap_or(0);
+            let dst_fmt = crate::resource::host_copy(dst.resource)
+                .and_then(|c| u32::try_from(c.desc_meta().1).ok())
+                .unwrap_or(0);
+            match texture_copy_route(src_fmt, dst_fmt) {
+                TextureCopyRoute::Direct => {}
+                TextureCopyRoute::Staged(block) => {
+                    // SAFETY: `to` and `texture` are live D3D12 texture resources.
+                    let (dst_desc, src_desc) = unsafe { (to.GetDesc(), texture.GetDesc()) };
+                    if stage_cross_format_texture_copy(
+                        list,
+                        TextureCopySide {
+                            title: dst.resource,
+                            host: to,
+                            desc: &dst_desc,
+                            subresource: dst_sub,
+                        },
+                        [x, y, z],
+                        TextureCopySide {
+                            title: src.resource,
+                            host: texture,
+                            desc: &src_desc,
+                            subresource: src_sub,
+                        },
+                        &src_copy,
+                        source_box,
+                        block,
+                    ) {
+                        return;
+                    }
+                }
+                TextureCopyRoute::Incompatible => {
+                    note_incompatible_texture_copy(src_fmt, dst_fmt);
+                }
+            }
         }
         #[cfg(feature = "diagnostics")]
         if crate::texture::title_written(texture) {
             crate::texture::used(src.resource);
         }
         uses(list, src.resource, COPY_SOURCE);
-        if let Some(src_copy) = crate::resource::host_copy(src.resource) {
-            copy_bracket = crate::barriers::bracket_title_copy(list, &src_copy, Some(src.footprint.offset as u32));
-        }
+        copy_bracket = crate::barriers::bracket_title_copy(list, &src_copy, Some(src.footprint.offset as u32));
         from.resource = texture.as_raw().cast_const().cast();
+        _src_copy = src_copy;
     }
     uses(list, dst.resource, COPY_DEST);
     crate::texture::host_written(dst.resource);
@@ -6833,5 +7462,158 @@ mod spec_guard_tests {
         assert!(!cell.is_dirty());
         assert!(old.retained_bytes() > base_bytes + crate::host::KEEP_BYTES);
         assert_eq!(cell.borrow_ref().retained_bytes(), base_bytes);
+    }
+
+    #[test]
+    fn cross_family_texture_copy_routing_planning_and_fallback_counters() {
+        use super::{
+            BlockLayout, StagedTextureCopyStats, TextureCopyRoute, concrete_copy_format,
+            format_staged_texture_copy_line, note_incompatible_texture_copy,
+            plan_staged_texture_copy, take_staged_texture_copy_stats, texture_copy_route,
+            try_stage_cross_format_texture_copy,
+        };
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BOX, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_NONE,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+
+        const BC16: BlockLayout = BlockLayout { bytes: 16, dim: 4 };
+        const BC8: BlockLayout = BlockLayout { bytes: 8, dim: 4 };
+        const TEXEL4: BlockLayout = BlockLayout { bytes: 4, dim: 1 };
+        const TEXEL1: BlockLayout = BlockLayout { bytes: 1, dim: 1 };
+
+        // Identical & same-family stay direct.
+        assert_eq!(texture_copy_route(98, 98), TextureCopyRoute::Direct);
+        assert_eq!(texture_copy_route(97, 98), TextureCopyRoute::Direct); // BC7 typeless -> BC7 UNORM
+        assert_eq!(texture_copy_route(76, 77), TextureCopyRoute::Direct); // BC3 typeless -> BC3 UNORM
+        assert_eq!(texture_copy_route(27, 28), TextureCopyRoute::Direct); // RGBA8 typeless -> UNORM
+        // Native uncompressed <-> BC same block byte width stay direct.
+        assert_eq!(texture_copy_route(3, 98), TextureCopyRoute::Direct);
+        assert_eq!(texture_copy_route(17, 71), TextureCopyRoute::Direct);
+        // Cross-family same block layout stages (`BC3 <-> BC7`, `BC1 <-> BC4`, `D32 -> RGBA8`, `A8 <-> R8`).
+        assert_eq!(texture_copy_route(77, 98), TextureCopyRoute::Staged(BC16));
+        assert_eq!(texture_copy_route(98, 77), TextureCopyRoute::Staged(BC16));
+        assert_eq!(texture_copy_route(71, 80), TextureCopyRoute::Staged(BC8));
+        assert_eq!(texture_copy_route(80, 71), TextureCopyRoute::Staged(BC8));
+        assert_eq!(texture_copy_route(40, 28), TextureCopyRoute::Staged(TEXEL4)); // D32_FLOAT -> RGBA8_UNORM
+        assert_eq!(texture_copy_route(65, 61), TextureCopyRoute::Staged(TEXEL1)); // A8_UNORM -> R8_UNORM
+        // Mismatched block sizes or 0 format -> Incompatible.
+        assert_eq!(texture_copy_route(71, 98), TextureCopyRoute::Incompatible);
+        assert_eq!(texture_copy_route(0, 28), TextureCopyRoute::Incompatible);
+
+        // Typeless concrete format resolution.
+        assert_eq!(concrete_copy_format(76), 77);
+        assert_eq!(concrete_copy_format(97), 98);
+        assert_eq!(concrete_copy_format(27), 28);
+
+        let tex2d = |fmt: u32, w: u64, h: u32, mips: u16, array: u16, flags| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: w,
+            Height: h,
+            DepthOrArraySize: array,
+            MipLevels: mips,
+            Format: DXGI_FORMAT(fmt as i32),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: flags,
+            ..Default::default()
+        };
+
+        // 10x10 BC mip partial box [4, 4, 0, 10, 10, 1] -> aligned right/bottom to 12x12 (copy 8x8).
+        let src_bc = tex2d(76, 10, 10, 1, 1, D3D12_RESOURCE_FLAG_NONE);
+        let dst_bc = tex2d(97, 16, 16, 1, 1, D3D12_RESOURCE_FLAG_NONE);
+        let plan = plan_staged_texture_copy(
+            &dst_bc,
+            0,
+            [4, 4, 0],
+            &src_bc,
+            0,
+            Some([4, 4, 0, 10, 10, 1]),
+            BC16,
+        )
+        .expect("aligned BC partial box");
+        assert_eq!(plan.src_footprint.Footprint.Format, DXGI_FORMAT(77));
+        assert_eq!(plan.dst_footprint.Footprint.Format, DXGI_FORMAT(98));
+        assert_eq!(plan.src_footprint.Footprint.Width, 8);
+        assert_eq!(plan.src_footprint.Footprint.Height, 8);
+        assert_eq!(plan.src_footprint.Footprint.RowPitch, 256);
+        assert_eq!(plan.buffer_bytes, 512);
+        assert_eq!(
+            plan.src_box,
+            Some(D3D12_BOX { left: 4, top: 4, front: 0, right: 12, bottom: 12, back: 1 })
+        );
+
+        // Full D32_FLOAT -> RGBA8_UNORM succeeds; partial D32_FLOAT is refused.
+        let src_d32 = tex2d(40, 64, 32, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+        let dst_rgba = tex2d(28, 64, 32, 1, 1, D3D12_RESOURCE_FLAG_NONE);
+        let d32_plan = plan_staged_texture_copy(&dst_rgba, 0, [0, 0, 0], &src_d32, 0, None, TEXEL4)
+            .expect("full D32 -> RGBA8");
+        assert_eq!(d32_plan.buffer_bytes, 256 * 32);
+        assert!(
+            plan_staged_texture_copy(&dst_rgba, 0, [0, 0, 0], &src_d32, 0, Some([0, 0, 0, 32, 32, 1]), TEXEL4)
+                .is_none()
+        );
+
+        // 1D BC texture refused; 3D texture depth preserved.
+        let mut src_1d = src_bc;
+        src_1d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+        assert!(plan_staged_texture_copy(&dst_bc, 0, [0, 0, 0], &src_1d, 0, None, BC16).is_none());
+        let mut src_3d = dst_rgba;
+        src_3d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        src_3d.DepthOrArraySize = 4;
+        let mut dst_3d = src_3d;
+        dst_3d.Format = DXGI_FORMAT(87); // BGRA8
+        let p3d = plan_staged_texture_copy(&dst_3d, 0, [0, 0, 0], &src_3d, 0, None, TEXEL4).expect("3D staged");
+        assert_eq!(p3d.src_footprint.Footprint.Depth, 4);
+
+        // Fallback & counter paths: drain any prior counts first.
+        let _ = take_staged_texture_copy_stats();
+        let mut recorded = false;
+        assert!(try_stage_cross_format_texture_copy(
+            &dst_bc,
+            0,
+            [0, 0, 0],
+            &src_bc,
+            0,
+            None,
+            BC16,
+            |bytes| Some(bytes),
+            |p, b| {
+                assert_eq!(p.buffer_bytes, b);
+                recorded = true;
+            },
+        ));
+        assert!(recorded);
+        assert!(!try_stage_cross_format_texture_copy(
+            &dst_bc,
+            0,
+            [1, 0, 0], // unaligned destination X -> refused
+            &src_bc,
+            0,
+            None,
+            BC16,
+            |_| Some(()),
+            |_, _| panic!("must not record refused plan"),
+        ));
+        assert!(!try_stage_cross_format_texture_copy::<()>(
+            &dst_bc,
+            0,
+            [0, 0, 0],
+            &src_bc,
+            0,
+            None,
+            BC16,
+            |_| None, // allocation failure -> no_buffer fallback
+            |_, _| panic!("must not record on alloc failure"),
+        ));
+        note_incompatible_texture_copy(71, 98);
+        let stats = take_staged_texture_copy_stats();
+        assert_eq!(
+            stats,
+            StagedTextureCopyStats { staged: 1, refused: 1, no_buffer: 1, incompatible: 1 }
+        );
+        assert!(format_staged_texture_copy_line(stats).is_some());
+        assert!(format_staged_texture_copy_line(StagedTextureCopyStats::default()).is_none());
     }
 }
