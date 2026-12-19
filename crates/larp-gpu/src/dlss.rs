@@ -143,15 +143,49 @@ fn upscaler_of(taken: u64) -> u32 {
     ((taken >> UPSCALER_SHIFT) & 0xFFFF) as u32
 }
 
-/// The upscaler asked for, as it can answer: the default is DLSS where it
-/// is ready, else FSR where it is, else the title's own; one asked that is
-/// not ready leaves the title's own ([`status`] says why).
-fn asked_upscaler() -> u32 {
-    match ASKED_UPSCALER.load(Relaxed) {
-        DEFAULT => [DLSS, FSR, XESS].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
-        u if ready(u) => u,
+/// Resolves the active upscaler from `asked` and backend readiness:
+/// - `DEFAULT`: `DLSS -> FSR -> XESS -> OWN`
+/// - `XESS` when unavailable (e.g. upfront probe failed): cleanly falls back
+///   `XESS -> FSR -> OWN` (`W11E++-2`, clean Rust implementation).
+/// - Any other requested backend falls back to `OWN` when unavailable.
+fn resolve_upscaler(asked: u32, is_ready: impl Fn(u32) -> bool) -> u32 {
+    match asked {
+        DEFAULT => [DLSS, FSR, XESS].into_iter().find(|&u| is_ready(u)).unwrap_or(OWN),
+        XESS if !is_ready(XESS) => {
+            if is_ready(FSR) {
+                FSR
+            } else {
+                OWN
+            }
+        }
+        u if is_ready(u) => u,
         _ => OWN,
     }
+}
+
+/// The upscaler asked for, as it can answer: the default is DLSS where it
+/// is ready, else FSR where it is, else XeSS, else the title's own; when XeSS
+/// was asked for and failed its probe, falls back cleanly `XESS -> FSR -> OWN`
+/// ([`status`] says why).
+fn asked_upscaler() -> u32 {
+    let asked = ASKED_UPSCALER.load(Relaxed);
+    let resolved = resolve_upscaler(asked, ready);
+    if asked == XESS && resolved != XESS {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            let why = MISSING[XESS as usize - 1]
+                .get()
+                .map(String::as_str)
+                .or_else(crate::xess::unavailable_reason)
+                .unwrap_or("not ready");
+            tracing::warn!(
+                reason = why,
+                fallback = name(resolved),
+                "upscaler: Intel XeSS unavailable; falling back cleanly (XESS -> FSR -> OWN)"
+            );
+        }
+    }
+    resolved
 }
 
 /// Settled output once the host has confirmed render-pool/UI budgets for this size
@@ -343,6 +377,7 @@ pub fn status() -> String {
         let why = MISSING[asked as usize - 1]
             .get()
             .map(String::as_str)
+            .or_else(|| (asked == XESS).then(crate::xess::unavailable_reason).flatten())
             .unwrap_or_else(|| larp_core::i18n::text("status.not_readied"));
         said.push(larp_core::i18n::format("status.upscaler_missing", &[&name(asked), &why]));
     }
@@ -3622,13 +3657,19 @@ fn choice_status_with_vendor(
                     badge: "Ready",
                     reason: "Intel XeSS is installed and ready (Any DX12 GPU; XMX hardware mode on Intel Arc).".to_owned(),
                 }
-            } else if let Some(why) = MISSING[XESS as usize - 1].get() {
+            } else if let Some(why) = MISSING[XESS as usize - 1]
+                .get()
+                .map(String::as_str)
+                .or_else(crate::xess::unavailable_reason)
+            {
                 BackendStatus {
                     usable: false,
-                    installed: false,
+                    installed: crate::xess::xess_dir().is_some(),
                     vendor_locked: false,
-                    badge: "Not installed",
-                    reason: format!("Intel XeSS not there: {why}. Download Intel XeSS DLLs in Launcher -> Runtime DLLs Manager."),
+                    badge: if crate::xess::xess_dir().is_some() { "Unavailable" } else { "Not installed" },
+                    reason: format!(
+                        "Intel XeSS unavailable: {why}. Falling back to FSR or title's own upscaler."
+                    ),
                 }
             } else if crate::xess::xess_dir().is_some() {
                 BackendStatus {
@@ -3670,5 +3711,23 @@ mod jitter_sign_tests {
         assert_eq!(signed_jitter(j, dlss_negates(false, true, Some(true))), j);
         assert_eq!(signed_jitter(j, dlss_negates(false, false, Some(false))), j);
         assert_eq!(signed_jitter(j, dlss_negates(false, false, None)), j);
+    }
+
+    #[test]
+    fn xess_probe_failure_falls_back_xess_to_fsr_to_own() {
+        use super::{DEFAULT, DLSS, FSR, OWN, XESS, resolve_upscaler};
+        // XeSS ready -> XeSS answers.
+        assert_eq!(resolve_upscaler(XESS, |u| u == XESS || u == FSR), XESS);
+        // XeSS probe failed, FSR ready -> falls back cleanly to FSR.
+        assert_eq!(resolve_upscaler(XESS, |u| u == FSR), FSR);
+        assert_eq!(resolve_upscaler(XESS, |u| u == DLSS || u == FSR), FSR);
+        // XeSS probe failed, FSR unavailable -> falls back to OWN.
+        assert_eq!(resolve_upscaler(XESS, |u| u == DLSS), OWN);
+        assert_eq!(resolve_upscaler(XESS, |_| false), OWN);
+        // Default keeps DLSS -> FSR -> XESS -> OWN priority.
+        assert_eq!(resolve_upscaler(DEFAULT, |u| u == DLSS || u == FSR || u == XESS), DLSS);
+        assert_eq!(resolve_upscaler(DEFAULT, |u| u == FSR || u == XESS), FSR);
+        assert_eq!(resolve_upscaler(DEFAULT, |u| u == XESS), XESS);
+        assert_eq!(resolve_upscaler(DEFAULT, |_| false), OWN);
     }
 }
