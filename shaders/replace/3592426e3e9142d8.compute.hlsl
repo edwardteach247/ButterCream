@@ -83,7 +83,9 @@
 //   8 (0x462c, 0x5234). The count (v32 of sites 4 and 6, site46_count; v27 of 5 and 8, site58_count) is read after
 //   the pair: past 0xfffe, as a hit with the nearest back face's result (0x5c58-0x5ccc, 0x9728-0x97a0).
 // - Site 7: the count reaching 0xffffffff, a constant of the code, ends the walk (0x79a4-0x79ac) with the cap flag
-//   v46 (site7_cap) all ones, which the code after X takes as a hit (0x7f70-0x7f94).
+//   v46 (site7_cap) all ones, which the code after X takes as a hit (0x7f70-0x7f94). Here the loop stops at 4096
+//   candidates instead, with the same cap flag: the console's own stop is never reached, and a ray left to it can
+//   keep a lane in the loop until the card is reset.
 //
 // The reading of the sites (the comments of the program's entry in emit/sites/table.rs):
 //
@@ -8440,9 +8442,10 @@ void comp_main()
                                 break;
                             }
                             // The title's stop (console 0x79a4-0x79ac): the count reaching 0xffffffff ends the walk
-                            // with the cap flag all ones.
+                            // with the cap flag all ones. The host stops at 4096 candidates, with the same flag: the
+                            // console's count is never reached, and a lane left to it can run until the card is reset.
                             site7_count = site7_count + 1u;
-                            if (site7_count == 4294967295u)
+                            if (site7_count >= 4096u)
                             {
                                 _shared_rq.Abort();
                                 site7_cap = 4294967295u;
@@ -8500,7 +8503,7 @@ void comp_main()
                                 bool _6561 = _6557 < _6560;
                                 bool _6563 = _6559 ? (!_6561) : true;
                                 float _6564 = (-0.100000001490116119384765625f) + _6557;
-                                bool _6571 = (_6560 < _6558) && (_6560 >= asfloat(_6563 ? asuint(_6564) : _6548));
+                                bool _6571 = (_6560 < _6558) && (_6560 >= asfloat(_6563 ? asuint(_6564) : 4294967295u));
                                 _6576 = _6563 ? ((_6559 ? (_6561 ? false : _6571) : _6571) ? 4294967295u : 0u) : 4294967295u;
                             }
                             bool _6577 = 4294967295u == _6576;
