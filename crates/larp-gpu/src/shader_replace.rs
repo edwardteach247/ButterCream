@@ -285,9 +285,24 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
-/// W11B-6a (`04-jaxe 6a57cb3`, GPL-3.0-or-later): RTGI gather replacements whose
-/// `CommittedRayT()` reads require `LARP_COMMITTED_GUARD` (`intel/` variant) on AMD as well.
-const AMD_COMMITTED_GUARD_HASHES: &[u64] = &[0x3592_426e_3e91_42d8, 0xb58e_b3ca_6ee4_6427];
+/// W11B-6a (`04-jaxe 6a57cb3`, GPL-3.0-or-later) / V6-B1c (`01-vodka d6710c4`, after
+/// `Vados2343` PR #3699 & `LiquidChrist`): RT gather replacements whose triangle-only committed
+/// getters require `LARP_COMMITTED_GUARD` (`intel/` variant) on AMD as well.
+const AMD_COMMITTED_GUARD_HASHES: &[u64] = &[
+    0x0273_7aba_304c_298a,
+    0x306e_8053_bb5c_7b83,
+    0x3592_426e_3e91_42d8,
+    0x36f0_4a4e_d0ad_1d9b,
+    0x3adb_6fc8_6da1_1a5b,
+    0x3d12_1c93_c7f9_a057,
+    0x9ac4_b1d1_24bf_5473,
+    0xa1b2_0bc4_7e3c_9597,
+    0xa74a_0746_279f_960d,
+    0xaeb9_3e08_8825_0bd3,
+    0xb58e_b3ca_6ee4_6427,
+    0xbe59_cd59_3738_e557,
+    0xf22a_76fc_b967_ee59,
+];
 
 /// W8B-6: pure predicate for `LARP_COMMITTED_GUARD` (defaults to Intel Arc on native Windows).
 fn committed_guard_for(override_val: Option<&str>, is_intel_win: bool) -> bool {
@@ -498,13 +513,25 @@ fn skip_audited_w10b1(hash: &str, stage: &str) -> bool {
     false
 }
 
-/// W11B-6b (`47-clancy-larp a2ca94b` + `18f7b72`, after `fablinoo/kelvaroq` 0.3.1-test.46,
-/// GPL-3.0-or-later): compute replacements an AMD card leaves to the translation when
-/// `LARP_AMD_REPLACE_EXCLUDE` is unset. `a1bf269d5b19f025` (`CS_SortRayTiles`, the scattering
-/// chain's wave32 radix sort) costs more on AMD than the translation, which runs in native
-/// wave64. Set `LARP_AMD_REPLACE_EXCLUDE` to a list of hashes (separated by spaces, commas,
-/// semicolons, or tabs) to override, or to `""` to keep every replacement.
-const AMD_EXCLUDED: &[&str] = &["a1bf269d5b19f025"];
+/// W11B-6b (`47-clancy-larp a2ca94b` + `18f7b72`, after `fablinoo/kelvaroq` 0.3.1-test.46) /
+/// V6-B1c (`47-clancy-larp 30603f8`, GPL-3.0-or-later): compute replacements an AMD card leaves
+/// to the translation when `LARP_AMD_REPLACE_EXCLUDE` is unset. `a1bf269d5b19f025`
+/// (`CS_SortRayTiles`, the scattering chain's wave32 radix sort) costs more on AMD than the
+/// translation, which runs in native wave64. The remaining seven are the ray-walk replacements
+/// whose walks are all listed in `larp-shader::emit::sites::table` and whose console-cap loops
+/// triggered AMD RX 6000/7000/9000 DRED removals. Set `LARP_AMD_REPLACE_EXCLUDE` to a list of
+/// hashes (separated by spaces, commas, semicolons, or tabs) to override, or to `""` to keep
+/// every replacement.
+const AMD_EXCLUDED: &[&str] = &[
+    "a1bf269d5b19f025",
+    "0873f80dd84a3c5c",
+    "32ed072b9f845048",
+    "3592426e3e9142d8",
+    "36f04a4ed0ad1d9b",
+    "b58eb3ca6ee46427",
+    "f22a76fcb967ee59",
+    "f607780aa8e502d0",
+];
 
 fn amd_excluded_for(hash: &str, stage: &str, amd: bool, asked: Option<&str>) -> bool {
     if !amd || stage != "compute" {
@@ -4216,13 +4243,16 @@ mod tests {
         let g1 = ReplacementHash::parse("b58eb3ca6ee46427").unwrap();
         let other = ReplacementHash::parse("002e93a6cc2aa355").unwrap();
 
-        // Default: Intel Windows gets all; AMD gets only the 2 RTGI gathers; NVIDIA gets none.
-        for h in [g0, g1, other] {
-            assert!(committed_guard_for_hash(h, None, true, false));
-            assert!(!committed_guard_for_hash(h, None, false, false));
+        assert_eq!(AMD_COMMITTED_GUARD_HASHES.len(), 13);
+        // Default: Intel Windows gets all; AMD gets only the 13 guarded RT hashes; NVIDIA gets none.
+        for &raw in AMD_COMMITTED_GUARD_HASHES {
+            let h = ReplacementHash(raw);
+            assert!(committed_guard_for_hash(h, None, true, false), "{raw:016x}");
+            assert!(committed_guard_for_hash(h, None, false, true), "{raw:016x}");
+            assert!(!committed_guard_for_hash(h, None, false, false), "{raw:016x}");
         }
-        assert!(committed_guard_for_hash(g0, None, false, true));
-        assert!(committed_guard_for_hash(g1, None, false, true));
+        assert!(committed_guard_for_hash(other, None, true, false));
+        assert!(!committed_guard_for_hash(other, None, false, false));
         assert!(!committed_guard_for_hash(other, None, false, true));
 
         // Explicit LARP_COMMITTED_GUARD=0/1 overrides every vendor and hash.
@@ -4237,15 +4267,23 @@ mod tests {
         const SORT: &str = "a1bf269d5b19f025";
         const OTHER: &str = "191ecaed66eea3b1";
 
-        // Default unset: excludes CS_SortRayTiles on AMD compute only.
-        assert!(amd_excluded_for(SORT, "compute", true, None));
-        assert!(amd_excluded_for("A1BF269D5B19F025", "compute", true, None));
-        assert!(!amd_excluded_for(SORT, "compute", false, None));
-        assert!(!amd_excluded_for(SORT, "pixel", true, None));
+        assert_eq!(AMD_EXCLUDED.len(), 8);
+        // Default unset: excludes CS_SortRayTiles + 7 ray-walk hashes on AMD compute only.
+        for &hash in AMD_EXCLUDED {
+            assert!(amd_excluded_for(hash, "compute", true, None), "{hash}");
+            assert!(
+                amd_excluded_for(&hash.to_ascii_uppercase(), "compute", true, None),
+                "{hash} upper"
+            );
+            assert!(!amd_excluded_for(hash, "compute", false, None), "{hash} non-AMD");
+            assert!(!amd_excluded_for(hash, "pixel", true, None), "{hash} pixel");
+        }
         assert!(!amd_excluded_for(OTHER, "compute", true, None));
 
         // Set but empty or delimiter-only: keeps every replacement.
-        assert!(!amd_excluded_for(SORT, "compute", true, Some("")));
+        for &hash in AMD_EXCLUDED {
+            assert!(!amd_excluded_for(hash, "compute", true, Some("")), "{hash}");
+        }
         assert!(!amd_excluded_for(SORT, "compute", true, Some(" , ;\t ")));
         assert!(!amd_excluded_for("", "compute", true, Some(" , ")));
 
@@ -4254,6 +4292,7 @@ mod tests {
         assert!(amd_excluded_for(OTHER, "compute", true, list));
         assert!(amd_excluded_for("3592426e3e9142d8", "compute", true, list));
         assert!(!amd_excluded_for(SORT, "compute", true, list));
+        assert!(!amd_excluded_for("f607780aa8e502d0", "compute", true, list));
         assert!(!amd_excluded_for(OTHER, "compute", false, list));
         assert!(!amd_excluded_for(OTHER, "pixel", true, list));
     }

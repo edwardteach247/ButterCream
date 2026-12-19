@@ -355,13 +355,12 @@ void comp_main()
                 {
                 }
                 site1_hit = site1_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-#ifndef LARP_COMMITTED_GUARD
                 site1_t = site1_q.CommittedRayT();
+#ifndef LARP_COMMITTED_GUARD
                 site1_front = site1_q.CommittedTriangleFrontFace();
 #else /* LARP_COMMITTED_GUARD */
                 [branch] if (site1_hit)
                 {
-                    site1_t = site1_q.CommittedRayT();
                     site1_front = site1_q.CommittedTriangleFrontFace();
                 }
 #endif /* LARP_COMMITTED_GUARD */
