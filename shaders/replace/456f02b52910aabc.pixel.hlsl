@@ -3,7 +3,7 @@
 // into R16G16B16A16_FLOAT with SRC_ALPHA / INV_SRC_ALPHA RGB blend (write mask 0x7), no depth.
 //
 // Interface (matches translation 1:1):
-// - b0, space0: UserData (12 dwords): ud[2].x = slot 0 table (A), ud[2].y = slot 1 table (B)
+// - b1, space0: UserData (12 dwords): ud[2].x = slot 0 table (A), ud[2].y = slot 1 table (B)
 // - t252, space1: descriptor table slot lists (packed t252: 28-bit slot + 2-bit dword shift in bits 28..29; bit 31 = CONSTANTS_IN_HEAP)
 // - s0 (linear clamp), s1 (point clamp), s2 (trilinear clamp), space0
 // - ISG1: SV_Position0 (reg 0, xyzw, noperspective), TEXCOORD0 (reg 1, xy, linear)
@@ -21,7 +21,7 @@
 //   Uniform Datapath (UR/ULDC/UALU), and eliminates both per-pixel rcp() SFU stalls in the common
 //   far-field physical DoF path via exact algebraic simplification.
 
-cbuffer UserData : register(b0, space0)
+cbuffer UserData : register(b1, space0)
 {
     uint4 ud[3];
 };

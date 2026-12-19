@@ -2,7 +2,7 @@
 // Runs in 20/33 Prologue windows (0.124 ms avg / 0.394 ms max).
 //
 // Interface (matches translation 1:1):
-// - b0, space0: UserData (16 dwords): ud[2].x = tab0, ud[2].z = flagBits, ud[3].y = hairInstIdx
+// - b1, space0: UserData (16 dwords): ud[2].x = tab0, ud[2].z = flagBits, ud[3].y = hairInstIdx
 // - t252, space1: descriptor table slot lists
 // - t253, space1: per-slot raw buffer view byte shifts
 // - Inputs: SV_Position (xyz), nointerpolation uint TEXCOORD0, float TEXCOORD6, SV_Barycentrics
@@ -13,7 +13,7 @@
 // - Eliminates all 64-bit integer (i64) bit-packing shifts and dead SV_Barycentrics.z packing
 //   (pure 32-bit bit-packing; removes 64-bit integer shader requirement completely).
 
-cbuffer UserData : register(b0, space0)
+cbuffer UserData : register(b1, space0)
 {
     uint4 ud[4];
 };
