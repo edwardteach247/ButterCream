@@ -1194,14 +1194,8 @@ unsafe fn lookup_entity_fade_params_write_from(
         let base2 = *base2_slot;
         let entry = tbl.add((idx as usize) * 24);
         // 24-byte `entry` records straddle a 64B cache-line boundary 37.5% of the time
-        // between `+0x00` (`r14`/`edi`/`sub_idx`) and `+0x14` (`flags`): prefetch `+0x00`
-        // and load `entry` fields cleanly before checking `flags` (never dereferences
-        // `base2` unless `(flags & 1) != 0`).
-        #[cfg(target_arch = "x86_64")]
-        std::arch::x86_64::_mm_prefetch(entry.cast(), std::arch::x86_64::_MM_HINT_T0);
-        let r14 = (entry as *const u32).read() as usize;
-        let edi = (entry.add(4) as *const u32).read() as usize;
-        let sub_idx = (entry.add(0x0c) as *const u32).read() as usize;
+        // between `+0x00` (`r14`/`edi`/`sub_idx`) and `+0x14` (`flags`): check `flags`
+        // first so disabled records skip line-0 loads (and never dereference `base2`).
         let flags = entry.add(0x14).read();
         if (flags & 1) == 0 {
             out_a.write(0);
@@ -1212,6 +1206,9 @@ unsafe fn lookup_entity_fade_params_write_from(
             out_f.write(0);
             return;
         }
+        let r14 = (entry as *const u32).read() as usize;
+        let edi = (entry.add(4) as *const u32).read() as usize;
+        let sub_idx = (entry.add(0x0c) as *const u32).read() as usize;
         let node = (base2.add((r14 << 5) + 8) as *const *const u8).read().add(edi << 6);
         if (flags & 6) == 2 {
             let arr = (node.add(8) as *const *const u8).read().add(sub_idx << 4);

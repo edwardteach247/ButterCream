@@ -503,6 +503,7 @@ unsafe fn copy_u32s_stream_no_fence_avx2(dst: *mut u8, src: &[u32]) {
 ///
 /// # Safety
 /// `dst` must point to at least `src.len() * 64` writable, non-overlapping bytes.
+#[cfg(test)]
 #[inline]
 pub(crate) unsafe fn copy_aligned_descs(dst: *mut u8, src: &[AlignedDesc]) {
     if src.is_empty() {
