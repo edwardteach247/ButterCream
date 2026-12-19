@@ -418,7 +418,8 @@ mod oom_hook {
             let mut buf = [0u8; 256];
             let mut fixed = FixedBuf { buf: &mut buf, len: 0 };
             format_oom_line(&mut fixed, 65_536, 1455, Some((39 * G + G / 2, 40 * G, 8 * G))).unwrap();
-            let s = std::str::from_utf8(&buf[..fixed.len]).unwrap();
+            let len = fixed.len;
+            let s = std::str::from_utf8(&buf[..len]).unwrap();
             assert!(s.contains("1455"), "{s}");
             assert!(s.contains("commit limit reached"), "{s}");
             assert!(s.contains("65536 bytes"), "{s}");

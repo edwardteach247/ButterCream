@@ -42,8 +42,8 @@ const HUD_STD_STATE_VFN: usize = 0x04df_8430;
 const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): weapon / equipment / radio wheel
 const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
-const HUD_CELLPHONE: u32 = 0xc44a_10d7; // joaat("hud_cellphone") (`51-larp-battlemage 6cd5fbf`)
-const HUD_PHONE: u32 = 0x515f_8e76; // joaat("hud_phone") (`51-larp-battlemage 6cd5fbf`)
+const HUD_CELLPHONE: u32 = 0xc44a_10d7; // joaat("cellphone") (`51-larp-battlemage 6cd5fbf`)
+const HUD_PHONE: u32 = 0x515f_8e76; // joaat("phone") (`51-larp-battlemage 6cd5fbf`)
 
 /// Opt-in camera FOV handoff hook (`LARP_FOV_ZOOM=1`, `57-larp-more-better` PR #25 `e747ec0`).
 const FOV_PUBLISH_CALL: usize = 0x00c6_cb20;
@@ -796,7 +796,7 @@ mod turn_callback_tests {
             h ^= h >> 11;
             h.wrapping_add(h << 15)
         }
-        assert_eq!(HUD_CELLPHONE, joaat("hud_cellphone"));
-        assert_eq!(HUD_PHONE, joaat("hud_phone"));
+        assert_eq!(HUD_CELLPHONE, joaat("cellphone"));
+        assert_eq!(HUD_PHONE, joaat("phone"));
     }
 }
