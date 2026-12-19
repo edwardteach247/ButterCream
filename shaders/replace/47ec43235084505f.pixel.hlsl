@@ -1,4 +1,4 @@
-// 47ec43235084505f, pixel (paired with mesh shader 903776ba469c8bac).
+// 47ec43235084505f, pixel (paired with mesh shader 903776ba469c8bac; user data at b1, space0).
 // Exact native SM 6.6 HLSL replacement:
 // - Eliminates redundant t252/t253/CBV/RawView lookups (hoisted once at earliest dominating scope),
 //   WaveReadLaneFirst/IsHelperLane quad-liveness check on uniform c_60/c_90 blend,
@@ -10,7 +10,7 @@
 //   NULL_SLOT=NULL_SLOT, SHIFT_MASK=2097151u, MAX_BYTE=2147483584u.
 
 #include "view_heap_layout.hlsli"
-cbuffer UserData : register(b0, space0) { uint4 ud[4]; };
+cbuffer UserData : register(b1, space0) { uint4 ud[4]; };
 
 SamplerComparisonState s0 : register(s0, space0);
 SamplerState           s1 : register(s1, space0);

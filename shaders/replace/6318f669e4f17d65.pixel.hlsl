@@ -38,7 +38,7 @@ static const uint SHIFT_MAX_SLOT = 2097151u;
 
 uint table_word_at(uint tab_base_dword4, uint word_off4)
 {
-    return WaveReadLaneFirst(t_tables.Load(tab_base_dword4 + word_off4));
+    return t_tables.Load(tab_base_dword4 + word_off4);
 }
 
 uint view_slot_at(uint tab_base_dword4, uint word_off4)
@@ -60,16 +60,16 @@ ByteAddressBuffer open_raw_at(uint tab_base_dword4, uint word_off4, out uint bas
 {
     uint w = table_word_at(tab_base_dword4, word_off4);
     bool hi = (w >> 31u) != 0u;
-    base_off = hi ? ((w << 4u) | ((w >> 26u) & 12u)) : WaveReadLaneFirst(t_shifts.Load(min(w, SHIFT_MAX_SLOT) << 2u));
+    base_off = hi ? ((w << 4u) | ((w >> 26u) & 12u)) : t_shifts.Load(min(w, SHIFT_MAX_SLOT) << 2u);
     uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_VIEW_SLOT);
     ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
     return buf;
 }
 
-#define CB4(off) WaveReadLaneFirst(asfloat(cb.Load4(cbBase + (off##u))))
-#define CB3(off) WaveReadLaneFirst(asfloat(cb.Load3(cbBase + (off##u))))
-#define CB2(off) WaveReadLaneFirst(asfloat(cb.Load2(cbBase + (off##u))))
-#define CB1(off) WaveReadLaneFirst(asfloat(cb.Load(cbBase + (off##u))))
+#define CB4(off) asfloat(cb.Load4(cbBase + (off##u)))
+#define CB3(off) asfloat(cb.Load3(cbBase + (off##u)))
+#define CB2(off) asfloat(cb.Load2(cbBase + (off##u)))
+#define CB1(off) asfloat(cb.Load(cbBase + (off##u)))
 
 float med3(float x, float a, float b)
 {
@@ -98,7 +98,7 @@ struct PSInput
 
 float4 main(PSInput inp) : SV_Target0
 {
-    const uint2 tabAB = WaveReadLaneFirst(ud[2].xy);
+    const uint2 tabAB = ud[2].xy;
     const uint tabA = tabAB.x;
     const uint tabB = tabAB.y;
     const uint tabA4 = (tabA >> 5u) << 2u;
@@ -119,12 +119,12 @@ float4 main(PSInput inp) : SV_Target0
 
     float3 sceneRGB   = sceneTex.Sample(s1, uv).rgb;
     float4 preOverlay = preOverlayTex.SampleLevel(s2, uv, 0.0f);
-    float3 t20        = WaveReadLaneFirst(lutParamTex.Load(int3(2, 0, 0)).rgb);
-    float3 t30        = WaveReadLaneFirst(lutParamTex.Load(int3(3, 0, 0)).rgb);
+    float3 t20        = lutParamTex.Load(int3(2, 0, 0)).rgb;
+    float3 t30        = lutParamTex.Load(int3(3, 0, 0)).rgb;
 
     uint expBase;
     ByteAddressBuffer expBuf = open_raw_at(tabA4, 16u, expBase); // 128 / 8
-    const float expScale = WaveReadLaneFirst(asfloat(expBuf.Load(expBase)));
+    const float expScale = asfloat(expBuf.Load(expBase));
 
     // Spatial vertical & horizontal 3-stop grading gradients (rows 0x290..0x320).
     const float4 r310  = CB4(784);
@@ -205,7 +205,7 @@ float4 main(PSInput inp) : SV_Target0
     // Blue-noise 2D array (table A + 0x2a0 -> 84) & temporal slice (table A + 0xc0 -> 24, +0x5f0).
     uint frmBase;
     ByteAddressBuffer frmBuf = open_raw_at(tabA4, 24u, frmBase);
-    const uint noiseLayer = WaveReadLaneFirst(frmBuf.Load(1520u + frmBase)) & 31u;
+    const uint noiseLayer = frmBuf.Load(1520u + frmBase) & 31u;
     Texture2DArray<float4> noiseTex = ResourceDescriptorHeap[view_slot_at(tabA4, 84u)];
     const uint ix = uint(inp.svPos.x) & 63u;
     const uint iy = uint(inp.svPos.y) & 63u;
@@ -220,7 +220,7 @@ float4 main(PSInput inp) : SV_Target0
 
         uint cb520Base;
         ByteAddressBuffer cb520 = open_cbv_at(tabB4, 164u, cb520Base); // 1312 / 8
-        float2 jitterScale = WaveReadLaneFirst(asfloat(cb520.Load2(cb520Base + 64u)));
+        float2 jitterScale = asfloat(cb520.Load2(cb520Base + 64u));
         float noiseB = mad(noiseTex.Load(int4(iy, ix, noiseLayer, 0)).x, 2.0f, -1.0f);
         float2 bloomUV = mad(jitterScale * r040.y, float2(noiseA, noiseB), uv);
 
@@ -230,7 +230,7 @@ float4 main(PSInput inp) : SV_Target0
         // Check depth-graded LUT flag early and issue full-res depth + mask BEFORE lut3d1!
         uint toneBase;
         ByteAddressBuffer toneBuf = open_raw_at(tabB4, 12u, toneBase); // 96 / 8
-        const bool hasDepthLut = (int(WaveReadLaneFirst(toneBuf.Load(toneBase))) >= 1);
+        const bool hasDepthLut = (int(toneBuf.Load(toneBase)) >= 1);
         float rawDepth = 0.0f;
         float3 maskRGB = float3(0.0f, 0.0f, 0.0f);
         if (hasDepthLut)
@@ -246,13 +246,13 @@ float4 main(PSInput inp) : SV_Target0
         float4 r3c0 = CB4(960);
         if (asuint(r3c0.x) != 0u)
         {
-            float4 t40 = WaveReadLaneFirst(lutParamTex.Load(int3(4, 0, 0)));
+            float4 t40 = lutParamTex.Load(int3(4, 0, 0));
             const float EPS8 = 9.9999999392252902907785028219223e-09f;
             float logExp  = log2(inp.tc0.z);
             float logLuma = log2(EPS8 + luma);
-            const float logMin    = WaveReadLaneFirst(log2(EPS8 + t40.y));
-            const float logMax    = WaveReadLaneFirst(log2(EPS8 + t40.z));
-            const float invLogRng = WaveReadLaneFirst(rcp(max(EPS8, logMax - logMin)));
+            const float logMin    = log2(EPS8 + t40.y);
+            const float logMax    = log2(EPS8 + t40.z);
+            const float invLogRng = rcp(max(EPS8, logMax - logMin));
             float logSum  = logExp + logLuma;
             float gridZ   = mad(0.96875f * (logLuma - logMin), invLogRng, 0.015625f);
 
@@ -306,9 +306,9 @@ float4 main(PSInput inp) : SV_Target0
             Texture3D<float4> lut3d2 = ResourceDescriptorHeap[view_slot_at(tabB4, 96u)]; // 768 / 8
             float3 lut2 = lut3d2.SampleLevel(s1, mad(0.96969699859619140625f, color, 0.01515151560306549072265625f), 0.0f).rgb;
 
-            float4 toneFirst  = WaveReadLaneFirst(asfloat(toneBuf.Load4(16u + toneBase)));
-            float4 toneSecond = WaveReadLaneFirst(asfloat(toneBuf.Load4(32u + toneBase)));
-            float2 toneTail   = WaveReadLaneFirst(asfloat(toneBuf.Load2(48u + toneBase)));
+            float4 toneFirst  = asfloat(toneBuf.Load4(16u + toneBase));
+            float4 toneSecond = asfloat(toneBuf.Load4(32u + toneBase));
+            float2 toneTail   = asfloat(toneBuf.Load2(48u + toneBase));
 
             float w1 = saturate(((linDepth < toneFirst.z)
                                  ? saturate((linDepth - toneFirst.x) * toneFirst.y)
@@ -330,9 +330,9 @@ float4 main(PSInput inp) : SV_Target0
         }
 
         // Final display 3D LUT (table B + 0x3e0 -> 124).
-        float invDim   = WaveReadLaneFirst(rcp(r520.z));
-        float lutScale = WaveReadLaneFirst((r520.z - 1.0f) * invDim);
-        float lutBias  = WaveReadLaneFirst(0.5f * invDim);
+        float invDim   = rcp(r520.z);
+        float lutScale = (r520.z - 1.0f) * invDim;
+        float lutBias  = 0.5f * invDim;
         float3 lutCoordF = mad(lutScale,
                                mad(0.071428574621677398681640625f,
                                    log2(mad(0.180000007152557373046875f,
@@ -346,12 +346,12 @@ float4 main(PSInput inp) : SV_Target0
     else
     {
         // Legacy auto-exposure computation (sunk here since autoExp is only used in !useTonemap3D).
-        bool useAutoExpLut = (WaveReadLaneFirst(cb.Load(cbBase + 1040u)) != 0u);
+        bool useAutoExpLut = (cb.Load(cbBase + 1040u) != 0u);
         float2 expWeights;
         if (useAutoExpLut)
         {
             Buffer<float4> b0 = ResourceDescriptorHeap[view_slot_at(tabB4, 0u)];
-            expWeights = WaveReadLaneFirst(b0.Load(0u).xy);
+            expWeights = b0.Load(0u).xy;
         }
         else
         {
@@ -414,8 +414,8 @@ float4 main(PSInput inp) : SV_Target0
 
         // Legacy rational filmic curve (table B + 0x20 -> 4).
         Buffer<float4> filmBuf = ResourceDescriptorHeap[view_slot_at(tabB4, 4u)];
-        float3 b0 = WaveReadLaneFirst(filmBuf.Load(0u).xyz);
-        float4 b1 = WaveReadLaneFirst(filmBuf.Load(1u));
+        float3 b0 = filmBuf.Load(0u).xyz;
+        float4 b1 = filmBuf.Load(1u);
         float3 c = max(color * autoExp, 0.0f);
         float3 num = mad(mad(c, b0.x, b1.x), c, b1.y);
         float3 den = mad(mad(c, b0.x, b0.y), c, b1.z);
@@ -454,7 +454,7 @@ float4 main(PSInput inp) : SV_Target0
     ByteAddressBuffer cb500 = open_cbv_at(tabB4, 160u, cb500Base);
     if (!useTonemap3D)
     {
-        float4 srgb = WaveReadLaneFirst(asfloat(cb500.Load4(cb500Base + 44u)));
+        float4 srgb = asfloat(cb500.Load4(cb500Base + 44u));
         float3 linPart = srgb.x * color;
         float3 powPart = mad(exp2(srgb.y * log2(color)), srgb.z, -srgb.w);
         color = select(color < 0.003130800090730190277099609375f, linPart, powPart);
@@ -497,7 +497,7 @@ float4 main(PSInput inp) : SV_Target0
     const float outLuma = mad(0.07209999859333038330078125f, color.b,
                               mad(0.2125000059604644775390625f, color.r,
                                   0.7153999805450439453125f * color.g));
-    const bool isSDR = (WaveReadLaneFirst(cb500.Load(cb500Base + 12u)) == 0u);
+    const bool isSDR = (cb500.Load(cb500Base + 12u) == 0u);
 
     if (isSDR)
     {

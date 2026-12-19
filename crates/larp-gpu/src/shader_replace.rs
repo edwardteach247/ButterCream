@@ -49,7 +49,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
-    HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, SLOT_TABLES_PS,
+    HostShader, PS_USER_DATA_REG, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, SLOT_TABLES_PS,
     StaticSampler, USER_DATA_SPACE, USER_GROUP_BASE, USER_QUAD_MASK, UserData,
 };
 use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
@@ -169,8 +169,8 @@ struct File {
     /// validation) and was set.
     digest_set: bool,
     bindings: Vec<Binding>,
-    /// Declared size of the `b0, space0` user-data cbuffer in 32-bit dwords, read from
-    /// the DXIL `!dx.resources` metadata (0 when the shader does not bind `b0, space0`).
+    /// Declared size of the `b0/b1, space0` user-data cbuffer in 32-bit dwords, read from
+    /// the DXIL `!dx.resources` metadata (0 when the shader does not bind `b0/b1, space0`).
     /// Checked against `HostShader::user_data_dwords()` so replacements cannot read past
     /// the bound root-constant range (GH #7/#10).
     user_data_dwords: u32,
@@ -216,7 +216,7 @@ struct File {
     indirection: Option<Box<File>>,
     /// W9B-6 (Larp-Lite `bf51c70f`): pixel replacement quad-mask variant (`.quad.dxil`),
     /// its PSV0 bindings, the `USER_QUAD_MASK` user-data dword index, and its declared
-    /// `b0, space0` cbuffer dword count.
+    /// `b0/b1, space0` cbuffer dword count.
     quad: Option<Box<(Vec<u8>, Vec<Binding>, u32, u32)>>,
     /// W8B-4 (Mangrove `origin/vir`): opt-in distant shadow history (`LARP_SHADOW_HISTORY`).
     shadow_history: Option<Box<File>>,
@@ -424,11 +424,12 @@ fn skip_shadow_classifier(hash: &str, stage: &str) -> bool {
 ///   algorithmically identical to VODKA `1891845` (retired by VODKA 0.6.1 #663/#675, LarpCity
 ///   `08a14ff`, and VIBox `e6cd302f` for bright blocks in nightclub fog). Skipped by default;
 ///   set `LARP_SKIP_FROXEL_16=0` to re-enable for visual A/B.
-/// - [`NVIDIA_B0_MESH_PS`] (12 pixel replacements): bind `b0, space0` (`user_data_reg = 0`)
+/// - [`NVIDIA_B0_MESH_PS`] (3 remaining unported pixel replacements; the other 9 were ported
+///   to `b1, space0` to match `GlobalGfx`'s pixel split): bind `b0, space0` (`user_data_reg = 0`)
 ///   with static or pre-Phase-20A user-data reads and bypass `GlobalGfx`'s `b1` pixel split,
 ///   exposing the NVIDIA #2811 stale root-constant bug (drivers 566–621, RTX 20–50) on
 ///   mesh/geometry pipelines (plus retired `01-vodka` DoF/hair passes). Skipped by default on
-///   NVIDIA; kept ON on AMD/Intel (`b0e293b1` and `d9fcb8a4` are also rejected on all vendors
+///   NVIDIA; kept ON on AMD/Intel (`b0e293b1` is also rejected on all vendors
 ///   by [`user_data_fits`] when `host.user_data_dwords() < 20`). Set
 ///   `LARP_SKIP_DEFERRED_TEXTURED=0` (force-enable) or `=1` (force-skip) to A/B.
 ///   Fullscreen deferred PBR (`48e74d16`, `1cd9bc63`, `21e71a82`, `78a7a69c`), post-process
@@ -437,18 +438,9 @@ fn skip_shadow_classifier(hash: &str, stage: &str) -> bool {
 /// Both env vars use the `LARP_SKIP_` zero-cache prefix (`manifest::RUNTIME_ONLY_PREFIXES`).
 const FROXEL_MARCH_16: &str = "6697dff15287e544";
 const NVIDIA_B0_MESH_PS: &[&str] = &[
-    "43e24028d4a1faef", // PS_DeferredTextured (W10B-1; 01-vodka retired_shaders)
-    "64ea0f3428db6a24", // PS_PropFoliageDeferred (mesh adc5c689; 01-vodka retired_shaders)
-    "6539386abadf88c7", // PS_PropFoliageDeferred (mesh 89a62261; 01-vodka retired_shaders)
-    "43fc2af1f70920f1", // PS_DeferredTexturedStdNC (foliage/world; 01-vodka retired_shaders)
-    "d9fcb8a4425fc59b", // PS_DeferredTexturedStdNC sibling (also uint4 ud[5] = 20 dwords)
     "b0e293b1b8fa5a77", // PS_DeferredTextured + voxel cutout (also uint4 ud[5] = 20 dwords)
-    "41a3abc010f0e04d", // alpha_cutout_depth_ps (alpha-test depth cutout prepass)
-    "3084ebdc38f9b9ec", // alpha_cutout_depth_ps twin
     "2d0cace65bc05bb2", // PS_HairStrandVBuffer (01-vodka retired_shaders)
     "456f02b52910aabc", // PS_CompositeIndirectDrawBlend (01-vodka retired_shaders)
-    "47ec43235084505f", // mesh-paired PS (mesh 903776ba469c8bac)
-    "59b1ba494f18c894", // mesh-paired PS (meshes c89489afd89ee7f0 / 45f081396c2c59ba)
 ];
 
 fn skip_froxel_16_for(val: Option<&str>) -> bool {
@@ -1649,13 +1641,13 @@ fn load(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), String> {
     Ok(((hash, stage), file))
 }
 
-/// Whether a replacement's declared `b0, space0` cbuffer dword count fits inside the
+/// Whether a replacement's declared `b0/b1, space0` cbuffer dword count fits inside the
 /// host's bound root-constant count (`HostShader::user_data_dwords()`).
 const fn user_data_fits(required_dwords: u32, bound_dwords: u32) -> bool {
     required_dwords <= bound_dwords
 }
 
-/// Reads the declared `b0, space0` cbuffer size (rounded up to 32-bit dwords) from a DXIL
+/// Reads the declared `b0/b1, space0` cbuffer size (rounded up to 32-bit dwords) from a DXIL
 /// module's LLVM 3.7 `!dx.resources` metadata. Works on stripped (`-Qstrip_reflect`) DXIL
 /// containers where `RDEF` is absent and `PSV0` carries only register bounds. Skips function
 /// bodies (`FUNCTION_BLOCK`) and other unrelated subblocks in O(1) via their length word.
@@ -2032,7 +2024,7 @@ fn dxil_user_data_dwords(bitcode: &[u8]) -> Option<u32> {
             let Some(size_bytes) = fields.get(6).copied().and_then(md_u64) else {
                 continue;
             };
-            if space == u64::from(USER_DATA_SPACE) && lower == 0 {
+            if space == u64::from(USER_DATA_SPACE) && (lower == 0 || lower == u64::from(PS_USER_DATA_REG)) {
                 let dwords = u32::try_from(size_bytes.div_ceil(4)).unwrap_or(u32::MAX);
                 found = Some(found.map_or(dwords, |prev| prev.max(dwords)));
             }
@@ -2200,8 +2192,9 @@ fn interface(host: &HostShader) -> String {
         .join(" ");
     let (structures, raw): (Vec<u8>, Vec<u8>) = host.root_srvs.iter().partition(|&&s| is_rtas_slot(s));
     format!(
-        "user data b0 space0 {} dwords [dword:root parameter/type/dword {user}]; root CBVs b space1 [{}]; raw SRVs t \
+        "user data b{} space0 {} dwords [dword:root parameter/type/dword {user}]; root CBVs b space1 [{}]; raw SRVs t \
          space1 [{}]; structures t space1 [{}]; raw UAVs u space1 [{}]; immediate samplers s0..s{} space0",
+        host.user_data_reg,
         host.user_data_dwords(),
         slots(&host.root_cbvs),
         slots(&raw),
@@ -2524,11 +2517,18 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
-    // Phase 20A/20B compatibility: precompiled HLSL replacements bind `b0, space0`,
+    // Phase 20A/20B compatibility: precompiled HLSL replacements bind `b0, space0`
+    // (or `b1, space0` for pixel replacements matching `GlobalGfx`'s `PS_USER_DATA_REG` split),
     // `t252, space1` (unpacked heap slots), and `t253, space1` (`view_shifts`), EXCEPT
     // W8B-5 `keep-translation-views` replacements which unpack packed `t252` shifts
     // directly and keep `with.packed_t252 = true` + translation `slot_views` (no `t253`).
-    with.user_data_reg = 0;
+    let binds_b1 = stage == "pixel"
+        && file.bindings.iter().any(|b| {
+            b.kind == 2
+                && b.space == USER_DATA_SPACE
+                && b.lower == PS_USER_DATA_REG
+        });
+    with.user_data_reg = if binds_b1 { PS_USER_DATA_REG as u8 } else { 0 };
     if file.keep_translation_views {
         if !with.packed_t252 {
             REFUSED.fetch_add(1, Relaxed);
@@ -2581,8 +2581,9 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             file = %file.path.display(),
             declared_dwords = file.user_data_dwords,
             bound_dwords = bound_user_data,
-            "shader replacement refused: its b0 space0 cbuffer declares {} dwords, exceeding the host's {} ({}); \
+            "shader replacement refused: its b{} space0 cbuffer declares {} dwords, exceeding the host's {} ({}); \
              the translation is used",
+            with.user_data_reg,
             file.user_data_dwords,
             bound_user_data,
             interface(&with)
@@ -3115,7 +3116,8 @@ pub fn quad_variant(hash: &str, stage: &str, host: &HostShader) -> Result<HostSh
     }
     if !user_data_fits(*quad_ud_dwords, with.user_data_dwords()) {
         return Err(format!(
-            "its b0 space0 cbuffer declares {} dwords, exceeding the host's {} ({})",
+            "its b{} space0 cbuffer declares {} dwords, exceeding the host's {} ({})",
+            with.user_data_reg,
             quad_ud_dwords,
             with.user_data_dwords(),
             interface(&with)
@@ -4267,7 +4269,7 @@ mod tests {
 
     #[test]
     fn nvidia_b0_mesh_ps_skip_list_and_override() {
-        assert_eq!(NVIDIA_B0_MESH_PS.len(), 12);
+        assert_eq!(NVIDIA_B0_MESH_PS.len(), 3);
         for &h in NVIDIA_B0_MESH_PS {
             assert!(skip_nvidia_b0_mesh_ps_for(h, "pixel", None, true), "{h} skipped on NVIDIA");
             assert!(
@@ -4279,7 +4281,8 @@ mod tests {
             assert!(skip_nvidia_b0_mesh_ps_for(h, "pixel", Some("1"), false), "{h} force-skipped");
             assert!(!skip_nvidia_b0_mesh_ps_for(h, "compute", None, true), "{h} pixel-only");
         }
-        // Fullscreen PBR, post-process, VS light-cluster, and 2D tile/grid overlay stay enabled.
+        // Fullscreen PBR, post-process, VS light-cluster, 2D tile/grid overlay, and the 9
+        // mesh-pipeline pixel replacements ported to `b1, space0` stay enabled.
         for keep in [
             "48e74d16cbfa45e3",
             "1cd9bc634417a981",
@@ -4289,6 +4292,15 @@ mod tests {
             "7c649c422f6208e4",
             "c3f65a5eb6b8cbb3",
             "1d4d2029c33ad76f",
+            "64ea0f3428db6a24",
+            "6539386abadf88c7",
+            "43fc2af1f70920f1",
+            "43e24028d4a1faef",
+            "59b1ba494f18c894",
+            "3084ebdc38f9b9ec",
+            "41a3abc010f0e04d",
+            "47ec43235084505f",
+            "d9fcb8a4425fc59b",
         ] {
             assert!(!skip_nvidia_b0_mesh_ps_for(keep, "pixel", None, true), "{keep} must stay enabled");
         }
@@ -4427,7 +4439,7 @@ mod tests {
                     assert_eq!(dxil_user_data_dwords(prog.bitcode), Some(expected), "{name}");
                 }
             }
-            // Every top-level compiled DXIL that binds `b0, space0` must decode a positive size.
+            // Every top-level compiled DXIL that binds `b0/b1, space0` must decode a positive size.
             for entry in std::fs::read_dir(&sr).unwrap().flatten() {
                 let p = entry.path();
                 if p.extension().and_then(|e| e.to_str()) != Some("dxil") {
@@ -4436,15 +4448,15 @@ mod tests {
                 let bytes = std::fs::read(&p).unwrap();
                 let c = Container::parse(&bytes).unwrap();
                 let bs = bindings(&c).unwrap();
-                let binds_b0 = bs
+                let binds_ud = bs
                     .iter()
-                    .any(|b| b.kind == 2 && b.space == USER_DATA_SPACE && b.lower == 0);
+                    .any(|b| b.kind == 2 && b.space == USER_DATA_SPACE && matches!(b.lower, 0 | 1));
                 let prog = DxilProgram::parse(c.part(FourCC::DXIL).unwrap().data).unwrap();
                 let dw = dxil_user_data_dwords(prog.bitcode);
-                if binds_b0 {
-                    assert!(dw.is_some_and(|n| n > 0), "{} binds b0 space0 but decoded {dw:?}", p.display());
+                if binds_ud {
+                    assert!(dw.is_some_and(|n| n > 0), "{} binds b0/b1 space0 but decoded {dw:?}", p.display());
                 } else {
-                    assert_eq!(dw, None, "{} does not bind b0 space0 but decoded {dw:?}", p.display());
+                    assert_eq!(dw, None, "{} does not bind b0/b1 space0 but decoded {dw:?}", p.display());
                 }
             }
         }

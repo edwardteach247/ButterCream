@@ -2,7 +2,7 @@
 // Sibling of 43fc2af1f70920f1 with 80-byte UserData (`base = ud[4].y`) and camOffset CBV at `tabB + 320u`.
 //
 // Interface (matches translation 1:1):
-// - b0, space0: UserData (20 dwords / 80 bytes): base = ud[4].y,
+// - b1, space0: UserData (20 dwords / 80 bytes): base = ud[4].y,
 //               tabA = ud[base + 2].x, tabB = ud[base + 2].y, tabC = ud[base + 2].z, matOff = ud[base + 3].z
 // - t252, space1: descriptor table slot lists
 // - t253, space1: per-slot raw buffer view byte shifts
@@ -19,7 +19,7 @@
 // - Issues albedo, normal, and spec texture fetches in parallel before alpha-test discard #3 to hide latency
 //   on surviving quads (verified faster on RTX 4080 via static-porch CardTimes).
 
-cbuffer UserData : register(b0, space0)
+cbuffer UserData : register(b1, space0)
 {
     uint4 ud[5];
 };

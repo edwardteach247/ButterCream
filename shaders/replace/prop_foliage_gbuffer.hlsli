@@ -3,7 +3,7 @@
 //   - 64ea0f3428db6a24.pixel.hlsl (FOLIAGE_JITTER_TABLE_B_OFF = 192u, FOLIAGE_CAM_CBV_TABLE_B_OFF = 320u)
 //
 // Interface (matches translation 1:1):
-// - b0, space0: UserData (16 dwords):
+// - b1, space0: UserData (16 dwords):
 //     ud[2].x = slot 0 table (A), ud[2].y = slot 1 table (B), ud[2].z = slot 2 table (C),
 //     ud[3].z = slot 4 Constants dword 1 (matByteOff).
 // - t252, space1: descriptor table slot lists
@@ -25,7 +25,7 @@
 //   sharing (`cachedWordOff`/`cachedWord`), slice Z/YZ radius pruning, and hoisted falloff mode.
 // - Eliminates all 67 v_mul_legacy_f32 5-inst sequences and 3 bogus WaveReadLaneFirst calls.
 
-cbuffer UserData : register(b0, space0)
+cbuffer UserData : register(b1, space0)
 {
     uint4 ud[4];
 };
