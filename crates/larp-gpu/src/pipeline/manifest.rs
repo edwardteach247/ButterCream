@@ -781,6 +781,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "RAVANA_JOIN_WATCH",
     "LARP_JOIN_WATCH",
     "LARP_LIGHTING_A1_SYNC",
+    // Wave D Round 2 VD2-2 zero-cache runtime-only env vars (`LARP_AMD_SKIP_LENS_PREPASS`
+    // and `LARP_SHADER_EPOCH_MANIFEST` are registered above).
+    "LARP_DLSS_HISTORY_KEPT",
+    "LARP_DLSS_MASK_COMBINE",
 ];
 
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[
