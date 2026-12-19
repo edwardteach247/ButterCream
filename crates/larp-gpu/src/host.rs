@@ -39159,7 +39159,9 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     }
     if message == WM_APP_BORDERLESS {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-            switch_borderless(HWND(hwnd));
+            // Automatic startup/settings borderless switch must not steal focus
+            // if the player tabbed to another window during loading (`W11E++-3`).
+            switch_borderless(HWND(hwnd), false);
         } else {
             reassert_borderless(HWND(hwnd));
         }
@@ -39167,7 +39169,7 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     }
     if message == WM_APP_WINDOWED {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-            switch_borderless(HWND(hwnd));
+            switch_borderless(HWND(hwnd), false);
         }
         return true;
     }
@@ -39191,7 +39193,7 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         return false;
     }
     if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
-        switch_borderless(HWND(hwnd));
+        switch_borderless(HWND(hwnd), true);
     }
     true
 }
@@ -39316,21 +39318,44 @@ fn reassert_borderless(hwnd: HWND) {
         if want_style != style {
             SetWindowLongPtrW(hwnd, GWL_STYLE, want_style);
         }
+        let had_focus = GetForegroundWindow() == hwnd;
+        let (z_after, flags) = if had_focus {
+            (Some(HWND_TOP), SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+        } else {
+            (
+                None,
+                SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+        };
         let _ = SetWindowPos(
             hwnd,
-            Some(HWND_TOP),
+            z_after,
             m.left,
             m.top,
             m.right - m.left,
             (m.bottom - m.top).saturating_sub(short_px),
-            SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            flags,
         );
+    }
+}
+
+/// Computes `(take_foreground, SetWindowPos flags)` for borderless transitions
+/// (`W11E++-3`): automatic background transitions (`!steal_focus && !had_focus`)
+/// keep Z-order and activation untouched so loading never steals desktop focus.
+fn borderless_pos_flags(steal_focus: bool, had_focus: bool) -> (bool, SET_WINDOW_POS_FLAGS) {
+    if steal_focus || had_focus {
+        (true, SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW)
+    } else {
+        (
+            false,
+            SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
     }
 }
 
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
 /// is one, puts back its frame, place and size. On the window's thread.
-fn switch_borderless(hwnd: HWND) {
+fn switch_borderless(hwnd: HWND, steal_focus: bool) {
     if SWITCHING.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -39340,21 +39365,21 @@ fn switch_borderless(hwnd: HWND) {
     let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
     // SAFETY: our caller's window, on its own thread; plain calls on it.
     unsafe {
+        let had_focus = GetForegroundWindow() == hwnd;
+        let (take_fg, borderless_flags) = borderless_pos_flags(steal_focus, had_focus);
         if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
             let current = GetWindowLongPtrW(hwnd, GWL_STYLE);
             SetWindowLongPtrW(hwnd, GWL_STYLE, restored_style(was.style, current));
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
             let _ = SetWindowPlacement(hwnd, &was.placement);
-            // The frame put back is drawn.
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-            );
+            // The frame put back is drawn without stealing focus when backgrounded.
+            let restore_flags = SWP_NOMOVE
+                | SWP_NOSIZE
+                | SWP_NOZORDER
+                | SWP_NOOWNERZORDER
+                | SWP_FRAMECHANGED
+                | if take_fg { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOACTIVATE };
+            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, restore_flags);
             BORDERLESS_NOW.store(false, Ordering::Release);
             tracing::debug!("Alt+Enter: the window is back as it was");
             return;
@@ -39370,7 +39395,7 @@ fn switch_borderless(hwnd: HWND) {
             tracing::warn!("Alt+Enter: the window's place is not known; the window stays as it is");
             return;
         }
-        if IsIconic(hwnd).as_bool() {
+        if take_fg && IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
@@ -39391,15 +39416,19 @@ fn switch_borderless(hwnd: HWND) {
         let target_h = (m.bottom - m.top).saturating_sub(short_px);
         let _ = SetWindowPos(
             hwnd,
-            Some(HWND_TOP),
+            if take_fg { Some(HWND_TOP) } else { None },
             m.left,
             m.top,
             target_w,
             target_h,
-            SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            borderless_flags,
         );
-        let _ = BringWindowToTop(hwnd);
-        let fg_ok = SetForegroundWindow(hwnd).as_bool();
+        let fg_ok = if take_fg {
+            let _ = BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd).as_bool()
+        } else {
+            false
+        };
         let foreground = GetForegroundWindow() == hwnd;
         let (client_w, client_h) = window_client_dims(hwnd).unwrap_or((0, 0));
         let applied_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
@@ -42790,5 +42819,24 @@ mod pending_write_tests {
         );
         assert!(d.held_reads.is_empty());
         assert!(d.held_writes.is_empty());
+    }
+
+    #[test]
+    fn automatic_borderless_switch_does_not_steal_focus_when_backgrounded() {
+        let (fg_bg, flags_bg) = borderless_pos_flags(false, false);
+        assert!(!fg_bg);
+        assert_ne!(flags_bg.0 & SWP_NOACTIVATE.0, 0);
+        assert_ne!(flags_bg.0 & SWP_NOZORDER.0, 0);
+        assert_eq!(flags_bg.0 & SWP_SHOWWINDOW.0, 0);
+
+        let (fg_active, flags_active) = borderless_pos_flags(false, true);
+        assert!(fg_active);
+        assert_eq!(flags_active.0 & SWP_NOACTIVATE.0, 0);
+        assert_ne!(flags_active.0 & SWP_SHOWWINDOW.0, 0);
+
+        let (fg_manual, flags_manual) = borderless_pos_flags(true, false);
+        assert!(fg_manual);
+        assert_eq!(flags_manual.0 & SWP_NOACTIVATE.0, 0);
+        assert_ne!(flags_manual.0 & SWP_SHOWWINDOW.0, 0);
     }
 }
