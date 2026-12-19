@@ -1517,6 +1517,261 @@ pub(super) fn coalesce_arena(
     })
 }
 
+/// Reusable owned barrier batch for zero-allocation coalescing and split hoisting
+/// inside [`record_batches`].
+#[derive(Default)]
+struct OwnedBatch {
+    globals: Vec<Global>,
+    buffers: Vec<Buffer>,
+    textures: Vec<Texture>,
+}
+
+impl OwnedBatch {
+    #[inline]
+    fn clear(&mut self) {
+        self.globals.clear();
+        self.buffers.clear();
+        self.textures.clear();
+    }
+}
+
+/// Reusable scratch storage for [`record_batches`] (zero per-frame heap allocs on
+/// steady-state frames).
+#[derive(Default)]
+struct RecordBatchesScratch {
+    pending: BatchScratch,
+    merged: Vec<OwnedBatch>,
+    merged_len: usize,
+    dag: RenderGraphDag,
+    accs: Vec<PassAccess>,
+    has_global: Vec<bool>,
+    /// Parallel to `dag.barriers`: `(begin_batch_idx, consumer_batch_idx, tex_slot)`.
+    targets: Vec<(usize, usize, usize)>,
+    /// Already-applied hoisted split intervals `(begin_batch, end_batch, dep)`.
+    active: Vec<(usize, usize, ResourceDep)>,
+}
+
+impl RecordBatchesScratch {
+    fn clear_merged(&mut self) {
+        self.pending.clear();
+        self.merged_len = 0;
+        if self.merged.len() > 64 {
+            self.merged.truncate(64);
+        }
+    }
+
+    fn flush_pending(&mut self) {
+        let s = &mut self.pending;
+        optimize_batch_for(&mut s.globals, &mut s.buffers, &mut s.textures, false, false);
+        if !s.is_empty() {
+            let slot = if self.merged_len < self.merged.len() {
+                let b = &mut self.merged[self.merged_len];
+                b.clear();
+                b
+            } else {
+                self.merged.push(OwnedBatch::default());
+                self.merged.last_mut().unwrap()
+            };
+            slot.globals.extend_from_slice(&s.globals);
+            slot.buffers.extend_from_slice(&s.buffers);
+            slot.textures.extend_from_slice(&s.textures);
+            self.merged_len += 1;
+        }
+        s.clear();
+    }
+}
+
+fn tex_conflicts_with_batch(
+    dep: ResourceDep,
+    tex_res: *mut core::ffi::c_void,
+    tex_span: Span,
+    batch: &OwnedBatch,
+    skip_tex_slot: Option<usize>,
+    span_of: &impl Fn(*mut core::ffi::c_void) -> Span,
+) -> bool {
+    if !batch.globals.is_empty() {
+        return true;
+    }
+    for b in &batch.buffers {
+        if let Some(b_span) = span_of(b.resource) {
+            let b_dep = ResourceDep::buffer(b.resource as usize, b.offset, b.size, Some(b_span));
+            if dep.conflicts_with(b_dep) {
+                return true;
+            }
+        }
+    }
+    for (slot, other) in batch.textures.iter().enumerate() {
+        if skip_tex_slot == Some(slot) {
+            continue;
+        }
+        let other_span = span_of(other.resource);
+        let other_is_discard = other.discards_contents() || other.flags != 0;
+        if other_is_discard
+            && (other.resource.is_null()
+                || other.resource == tex_res
+                || other_span.is_none()
+                || meet(tex_span, other_span))
+        {
+            return true;
+        }
+        let other_dep = ResourceDep::texture(other.resource as usize, other.sub, other_span);
+        if dep.conflicts_with(other_dep) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Plans AND applies alias-safe `SYNC_SPLIT` Begin/End placements directly into
+/// coalesced `batches` (fixing the V6-E2 phantom DAG bug where `plan_split_hoists`
+/// results were discarded while incrementing `C_RG_SPLITS_HOISTED`). Returns
+/// `(applied_hoists, blocked)` for accurate telemetry matching emitted batches.
+fn apply_split_hoists_with(
+    scratch: &mut RecordBatchesScratch,
+    span_of: impl Fn(*mut core::ffi::c_void) -> Span,
+) -> (u64, u64) {
+    let n = scratch.merged_len;
+    if n < 3 {
+        return (0, 0);
+    }
+    let batches = &mut scratch.merged[..n];
+    let dag = &mut scratch.dag;
+    let accs = &mut scratch.accs;
+    let has_global = &mut scratch.has_global;
+    let targets = &mut scratch.targets;
+    let active = &mut scratch.active;
+    dag.clear();
+    has_global.clear();
+    targets.clear();
+    active.clear();
+
+    for batch in batches.iter() {
+        accs.clear();
+        has_global.push(!batch.globals.is_empty());
+        for b in &batch.buffers {
+            if let Some(span) = span_of(b.resource) {
+                accs.push(PassAccess {
+                    dep: ResourceDep::buffer(b.resource as usize, b.offset, b.size, Some(span)),
+                    kind: PassAccessKind::Write,
+                });
+            }
+        }
+        for t in &batch.textures {
+            let span = span_of(t.resource);
+            let kind = if t.discards_contents() || t.flags != 0 {
+                PassAccessKind::DiscardWrite
+            } else if is_tex_readonly_access(t.access[1]) {
+                PassAccessKind::Read
+            } else {
+                PassAccessKind::Write
+            };
+            accs.push(PassAccess {
+                dep: ResourceDep::texture(t.resource as usize, t.sub, span),
+                kind,
+            });
+        }
+        dag.add_pass(PassKind::BarrierPass, accs);
+    }
+
+    let mut blocked = 0u64;
+    for c in 2..n {
+        if has_global[c] {
+            continue;
+        }
+        for (slot, t) in batches[c].textures.iter().enumerate() {
+            if has_split(t.sync)
+                || t.sync[0] == SYNC_NONE
+                || t.sync[1] == SYNC_NONE
+                || (t.sync[1] & !SPLIT_GFX_ONLY_AFTER) != 0
+                || t.flags != 0
+                || t.discards_contents()
+                || t.access[0] == ACCESS_NO_ACCESS
+                || t.access[1] == ACCESS_NO_ACCESS
+                || is_compute_queue_layout(t.layout[0])
+                || is_compute_queue_layout(t.layout[1])
+                || t.resource.is_null()
+            {
+                continue;
+            }
+            let span = span_of(t.resource);
+            let dep = ResourceDep::texture(t.resource as usize, t.sub, span);
+            if tex_conflicts_with_batch(dep, t.resource, span, &batches[c], Some(slot), &span_of) {
+                blocked += 1;
+                continue;
+            }
+            let last_conflict = (0..c).rev().find(|&j| {
+                tex_conflicts_with_batch(dep, t.resource, span, &batches[j], None, &span_of)
+            });
+            let begin_batch = last_conflict.map_or(0, |p| p + 1);
+            if begin_batch + 1 >= c {
+                blocked += 1;
+                continue;
+            }
+            targets.push((begin_batch, c, slot));
+            dag.add_barrier(begin_batch, c, *t, span);
+        }
+    }
+
+    if targets.is_empty() {
+        return (0, blocked);
+    }
+
+    let placements = dag.plan_split_hoists();
+    let mut hoisted = 0u64;
+    for p in placements {
+        let Some(end) = p.end else {
+            blocked += 1;
+            continue;
+        };
+        if !(p.hoisted
+            && p.barrier_idx < targets.len()
+            && p.begin.sync[1] == SYNC_SPLIT
+            && end.sync[0] == SYNC_SPLIT)
+        {
+            blocked += 1;
+            continue;
+        }
+        let (begin_batch, consumer_batch, tex_slot) = targets[p.barrier_idx];
+        if begin_batch != p.begin_after_pass
+            || consumer_batch != p.end_before_pass
+            || begin_batch + 1 >= consumer_batch
+            || consumer_batch >= n
+            || tex_slot >= batches[consumer_batch].textures.len()
+            || has_global[begin_batch..=consumer_batch].iter().any(|&g| g)
+        {
+            blocked += 1;
+            continue;
+        }
+        let pb = dag.barriers[p.barrier_idx];
+        let dep = ResourceDep::texture(pb.tex.resource as usize, pb.tex.sub, pb.span);
+        if active
+            .iter()
+            .any(|&(b0, e0, d0)| begin_batch <= e0 && b0 <= consumer_batch && dep.conflicts_with(d0))
+        {
+            blocked += 1;
+            continue;
+        }
+        if (begin_batch..consumer_batch).any(|idx| {
+            tex_conflicts_with_batch(dep, pb.tex.resource, pb.span, &batches[idx], None, &span_of)
+        }) || tex_conflicts_with_batch(
+            dep,
+            pb.tex.resource,
+            pb.span,
+            &batches[consumer_batch],
+            Some(tex_slot),
+            &span_of,
+        ) {
+            blocked += 1;
+            continue;
+        }
+        batches[begin_batch].textures.push(p.begin);
+        batches[consumer_batch].textures[tex_slot] = end;
+        active.push((begin_batch, consumer_batch, dep));
+        hoisted += 1;
+    }
+    (hoisted, blocked)
+}
+
 /// Coalesces and records a slice of consecutive folded `Batch`es (e.g. `host.rs`
 /// `PreludeWork::TitleBarriers`) with zero per-frame heap allocations via TLS scratch.
 pub(super) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batch]) {
@@ -1530,101 +1785,53 @@ pub(super) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batc
         return;
     }
     thread_local! {
-        static SCRATCH: std::cell::RefCell<BatchScratch> = Default::default();
-        static DAG: std::cell::RefCell<RenderGraphDag> = Default::default();
+        static SCRATCH: std::cell::RefCell<RecordBatchesScratch> = Default::default();
     }
-    SCRATCH.with_borrow_mut(|s| {
-        s.clear();
-        let mut emitted = 0usize;
-        let use_dag = render_graph_split_on() && batches.len() >= 3;
-        if use_dag {
-            DAG.with_borrow_mut(|dag| {
-                dag.clear();
-                let mut accs = Vec::new();
-                for batch in batches {
-                    accs.clear();
-                    for b in &batch.buffers {
-                        let span = super::discard_zero::pooled_span_from_raw(b.resource);
-                        accs.push(PassAccess {
-                            dep: ResourceDep::buffer(b.resource as usize, b.offset, b.size, span),
-                            kind: PassAccessKind::Write,
-                        });
-                    }
-                    for t in &batch.textures {
-                        let span = super::discard_zero::pooled_span_from_raw(t.resource);
-                        let kind = if t.discards_contents() || t.flags != 0 {
-                            PassAccessKind::DiscardWrite
-                        } else if is_tex_readonly_access(t.access[1]) {
-                            PassAccessKind::Read
-                        } else {
-                            PassAccessKind::Write
-                        };
-                        accs.push(PassAccess {
-                            dep: ResourceDep::texture(t.resource as usize, t.sub, span),
-                            kind,
-                        });
-                    }
-                    let pass_idx = dag.add_pass(PassKind::BarrierPass, &accs);
-                    if pass_idx > 0 {
-                        for t in &batch.textures {
-                            let span = super::discard_zero::pooled_span_from_raw(t.resource);
-                            dag.add_barrier(0, pass_idx, *t, span);
-                        }
-                    }
-                }
-                let placements = dag.plan_split_hoists();
-                let hoisted = placements
-                    .iter()
-                    .filter(|p| {
-                        p.hoisted
-                            && p.barrier_idx < dag.barriers.len()
-                            && p.begin_after_pass < p.end_before_pass
-                            && p.begin.sync[1] == SYNC_SPLIT
-                            && p.end.is_some_and(|e| e.sync[0] == SYNC_SPLIT)
-                    })
-                    .count() as u64;
-                count(C_RG_SPLITS_HOISTED, hoisted);
-            });
-        }
+    SCRATCH.with_borrow_mut(|rs| {
+        rs.clear_merged();
         for batch in batches {
             if batch.globals.is_empty() && batch.buffers.is_empty() && batch.textures.is_empty() {
                 continue;
             }
-            if s.is_empty() {
-                s.globals.extend_from_slice(&batch.globals);
-                s.buffers.extend_from_slice(&batch.buffers);
-                s.textures.extend_from_slice(&batch.textures);
+            if rs.pending.is_empty() {
+                rs.pending.globals.extend_from_slice(&batch.globals);
+                rs.pending.buffers.extend_from_slice(&batch.buffers);
+                rs.pending.textures.extend_from_slice(&batch.textures);
                 continue;
             }
             if !try_merge_slices(
-                &mut s.globals,
-                &mut s.buffers,
-                &mut s.textures,
-                &mut s.plan,
+                &mut rs.pending.globals,
+                &mut rs.pending.buffers,
+                &mut rs.pending.textures,
+                &mut rs.pending.plan,
                 &batch.globals,
                 &batch.buffers,
                 &batch.textures,
             ) {
-                optimize_batch_for(&mut s.globals, &mut s.buffers, &mut s.textures, false, false);
-                if !s.is_empty() {
-                    super::record(list7, &s.globals, &s.buffers, &s.textures);
-                    emitted += 1;
-                }
-                s.clear();
-                s.globals.extend_from_slice(&batch.globals);
-                s.buffers.extend_from_slice(&batch.buffers);
-                s.textures.extend_from_slice(&batch.textures);
+                rs.flush_pending();
+                rs.pending.globals.extend_from_slice(&batch.globals);
+                rs.pending.buffers.extend_from_slice(&batch.buffers);
+                rs.pending.textures.extend_from_slice(&batch.textures);
             }
         }
-        if !s.is_empty() {
-            optimize_batch_for(&mut s.globals, &mut s.buffers, &mut s.textures, false, false);
-            if !s.is_empty() {
-                super::record(list7, &s.globals, &s.buffers, &s.textures);
-                emitted += 1;
-            }
-            s.clear();
+        if !rs.pending.is_empty() {
+            rs.flush_pending();
         }
-        count(C_BATCHES_SAVED, batches.len().saturating_sub(emitted) as u64);
+        let is_compute = crate::queues::compute_queue()
+            && unsafe { list7.GetType() }
+                == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        let (hoisted, blocked) = if render_graph_split_on() && rs.merged_len >= 3 && !is_compute {
+            apply_split_hoists_with(rs, super::discard_zero::pooled_span_from_raw)
+        } else {
+            (0, 0)
+        };
+        for m in &rs.merged[..rs.merged_len] {
+            super::record(list7, &m.globals, &m.buffers, &m.textures);
+        }
+        count(C_RG_SPLITS_HOISTED, hoisted);
+        count(C_SPLITS_KEPT, hoisted);
+        count(C_RG_SPLITS_BLOCKED, blocked);
+        count(C_BATCHES_SAVED, batches.len().saturating_sub(rs.merged_len) as u64);
     });
 }
 
@@ -2080,6 +2287,63 @@ impl FullOverwriteProof {
         }
     }
 
+    /// Fail-closed constructor for a `ClearRenderTargetView` / `ClearDepthStencilView`
+    /// call (`list.rs:5668`, `list.rs:5772`): rejects null resources, zero extents,
+    /// partial clear rectangles, and partial channel/plane clears.
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) const fn from_clear_rects(
+        resource: usize,
+        sub: [u32; 6],
+        extent: (u32, u32),
+        num_rects: usize,
+        rects_cover_full: bool,
+        full_channels_or_planes: bool,
+    ) -> Option<Self> {
+        if resource == 0
+            || extent.0 == 0
+            || extent.1 == 0
+            || !full_channels_or_planes
+            || (num_rects > 0 && !rects_cover_full)
+        {
+            return None;
+        }
+        Some(Self::title_clear(resource, sub, extent))
+    }
+
+    /// Fail-closed constructor for a draw pass (`draw.rs`): rejects partial
+    /// viewport/scissor, blending, masked `color_write_mask != 0xF`, depth/stencil
+    /// rejection, pixel-shader discard, non-fullscreen draws, zero extents, or null
+    /// resources.
+    #[allow(dead_code)]
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) const fn from_draw_state(
+        resource: usize,
+        sub: [u32; 6],
+        extent: (u32, u32),
+        full_viewport_scissor: bool,
+        blend_enabled: bool,
+        color_write_mask: u8,
+        no_depth_stencil_reject: bool,
+        no_shader_discard: bool,
+        is_fullscreen: bool,
+    ) -> Option<Self> {
+        if resource == 0
+            || extent.0 == 0
+            || extent.1 == 0
+            || !full_viewport_scissor
+            || blend_enabled
+            || color_write_mask != 0xF
+            || !no_depth_stencil_reject
+            || !no_shader_discard
+            || !is_fullscreen
+        {
+            return None;
+        }
+        Some(Self::fullscreen_opaque(resource, sub, extent))
+    }
+
     /// True iff every conservative full-coverage overwrite guard holds.
     #[inline]
     pub(crate) const fn proves_full_overwrite(&self) -> bool {
@@ -2231,6 +2495,20 @@ impl RenderGraphDag {
             count(C_RG_OVERWRITE_PROVEN, proven_n as u64);
         }
         proven_n
+    }
+
+    /// Opt-in entry point gated on `LARP_DAG_OVERWRITE_ELIDE=1` (strictly default OFF
+    /// to preserve Ampere DCC/HiZ fast-clear semantics; returns `0` in one relaxed load
+    /// when disabled). When enabled, evaluates `acquisitions` via
+    /// [`Self::evaluate_discard_elisions`] and updates `C_RG_OVERWRITE_PROVEN` plus the
+    /// monotonic fail-closed `discard_zero` ledger.
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn try_evaluate_discard_elisions(&self, acquisitions: &[DiscardAcquisition]) -> usize {
+        if !super::discard_zero::dag_overwrite_elide_enabled() || acquisitions.is_empty() {
+            return 0;
+        }
+        self.evaluate_discard_elisions(acquisitions)
     }
 
     /// Appends a pass node with its read/write `ResourceDep` edges and returns its index.
@@ -3724,5 +4002,145 @@ mod tests {
         assert_eq!(dag_esc.evaluate_discard_elisions(&[acq_esc]), 0);
         assert!(!super::super::discard_zero::is_dag_proven_overwrite(&unique_cls));
         assert_ne!(cls_a, unique_cls);
+    }
+
+    #[test]
+    fn record_batches_apply_split_hoists_emits_pairs_and_blocks_hazards() {
+        use super::super::discard_zero::pooled_exact_span;
+
+        let span_of = |res: *mut core::ffi::c_void| -> Span {
+            match res as usize {
+                0x100 => pooled_exact_span(0xB000, 0, 4096),
+                0x200 => pooled_exact_span(0xB000, 8192, 12288),
+                0x300 => pooled_exact_span(0xB000, 16384, 20480),
+                0x400 => pooled_exact_span(0xB000, 18432, 22528), // overlaps 0x300!
+                0x500 => pooled_exact_span(0xB000, 32768, 36864),
+                _ => None,
+            }
+        };
+        let rt_to_ps = |res: usize| {
+            tex(
+                [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+                [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+                res,
+            )
+        };
+        let make_scratch = |items: Vec<OwnedBatch>| {
+            let len = items.len();
+            RecordBatchesScratch { merged: items, merged_len: len, ..Default::default() }
+        };
+
+        // 1. Disjoint 3-batch sequence: Begin(0x300) moves into batch 0; End(0x300) stays in batch 2.
+        let mut s = make_scratch(vec![
+            OwnedBatch { textures: vec![rt_to_ps(0x100)], ..Default::default() },
+            OwnedBatch { textures: vec![rt_to_ps(0x200)], ..Default::default() },
+            OwnedBatch { textures: vec![rt_to_ps(0x300)], ..Default::default() },
+        ]);
+        let (hoisted, blocked) = apply_split_hoists_with(&mut s, span_of);
+        assert_eq!(hoisted, 1);
+        assert_eq!(blocked, 0);
+        assert_eq!(s.merged[0].textures.len(), 2);
+        assert_eq!(s.merged[0].textures[1].resource as usize, 0x300);
+        assert_eq!(s.merged[0].textures[1].sync, [SYNC_RENDER_TARGET, SYNC_SPLIT]);
+        assert_eq!(s.merged[1].textures.len(), 1);
+        assert_eq!(s.merged[1].textures[0].resource as usize, 0x200);
+        assert_eq!(s.merged[2].textures.len(), 1);
+        assert_eq!(s.merged[2].textures[0].resource as usize, 0x300);
+        assert_eq!(s.merged[2].textures[0].sync, [SYNC_SPLIT, SYNC_PIXEL_SHADING]);
+        assert_eq!(s.merged[0].textures[1].layout, s.merged[2].textures[0].layout);
+        assert_eq!(s.merged[0].textures[1].access, s.merged[2].textures[0].access);
+        assert_eq!(s.merged[0].textures[1].flags, 0);
+        assert_eq!(s.merged[2].textures[0].flags, 0);
+
+        // 2. Global barrier in intermediate batch blocks hoisting completely.
+        let mut s_global = make_scratch(vec![
+            OwnedBatch { textures: vec![rt_to_ps(0x100)], ..Default::default() },
+            OwnedBatch { globals: vec![FULL], ..Default::default() },
+            OwnedBatch { textures: vec![rt_to_ps(0x300)], ..Default::default() },
+        ]);
+        let (h_g, b_g) = apply_split_hoists_with(&mut s_global, span_of);
+        assert_eq!(h_g, 0);
+        assert!(b_g > 0);
+        assert_eq!(s_global.merged[0].textures.len(), 1);
+        assert_eq!(s_global.merged[2].textures[0].sync, [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING]);
+
+        // 3. Overlapping alias span (0x400 overlaps 0x300) in middle batch blocks hoisting.
+        let mut s_alias = make_scratch(vec![
+            OwnedBatch { textures: vec![rt_to_ps(0x100)], ..Default::default() },
+            OwnedBatch { textures: vec![rt_to_ps(0x400)], ..Default::default() },
+            OwnedBatch { textures: vec![rt_to_ps(0x300)], ..Default::default() },
+        ]);
+        let (h_a, b_a) = apply_split_hoists_with(&mut s_alias, span_of);
+        assert_eq!(h_a, 0);
+        assert!(b_a > 0);
+        assert_eq!(s_alias.merged[2].textures[0].sync, [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING]);
+
+        // 4. Duplicate overlapping entry for 0x300 in consumer batch blocks hoisting.
+        let mut s_dup = make_scratch(vec![
+            OwnedBatch { textures: vec![rt_to_ps(0x100)], ..Default::default() },
+            OwnedBatch { textures: vec![rt_to_ps(0x200)], ..Default::default() },
+            OwnedBatch { textures: vec![rt_to_ps(0x300), rt_to_ps(0x300)], ..Default::default() },
+        ]);
+        let (h_d, b_d) = apply_split_hoists_with(&mut s_dup, span_of);
+        assert_eq!(h_d, 0);
+        assert!(b_d >= 2);
+        assert_eq!(s_dup.merged[0].textures.len(), 1);
+
+        // 5. Four-batch sequence where 0x400 aliases 0x300: 0x300 hoists cleanly while 0x400 is
+        //    blocked (zero illegal overlapping split transitions).
+        let mut s_four = make_scratch(vec![
+            OwnedBatch { textures: vec![rt_to_ps(0x100)], ..Default::default() },
+            OwnedBatch { textures: vec![rt_to_ps(0x200)], ..Default::default() },
+            OwnedBatch { textures: vec![rt_to_ps(0x300)], ..Default::default() },
+            OwnedBatch { textures: vec![rt_to_ps(0x400)], ..Default::default() },
+        ]);
+        let (h_f, b_f) = apply_split_hoists_with(&mut s_four, span_of);
+        assert_eq!(h_f, 1);
+        assert!(b_f >= 1);
+        assert_eq!(s_four.merged[0].textures[1].resource as usize, 0x300);
+        assert_eq!(s_four.merged[2].textures[0].sync, [SYNC_SPLIT, SYNC_PIXEL_SHADING]);
+        assert_eq!(s_four.merged[3].textures[0].sync, [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING]);
+
+        // 6. Discard with unknown span in intermediate batch blocks hoisting fail-closed.
+        let mut disc = rt_to_ps(0x999);
+        disc.flags = 1;
+        let mut s_disc = make_scratch(vec![
+            OwnedBatch { textures: vec![rt_to_ps(0x100)], ..Default::default() },
+            OwnedBatch { textures: vec![disc], ..Default::default() },
+            OwnedBatch { textures: vec![rt_to_ps(0x500)], ..Default::default() },
+        ]);
+        let (h_dc, _) = apply_split_hoists_with(&mut s_disc, span_of);
+        assert_eq!(h_dc, 0);
+        assert_eq!(s_disc.merged[0].textures.len(), 1);
+    }
+
+    #[test]
+    fn full_overwrite_proof_validators_reject_partial_masked_and_blended_writes() {
+        let rt = 0x4000usize;
+        let extent = (1920, 1080);
+        assert!(FullOverwriteProof::from_draw_state(rt, WHOLE, extent, true, false, 0xF, true, true, true).is_some());
+        // Partial viewport/scissor, blend enabled, masked write mask, DS reject, discard, non-fullscreen, null, zero extent.
+        assert!(FullOverwriteProof::from_draw_state(rt, WHOLE, extent, false, false, 0xF, true, true, true).is_none());
+        assert!(FullOverwriteProof::from_draw_state(rt, WHOLE, extent, true, true, 0xF, true, true, true).is_none());
+        assert!(FullOverwriteProof::from_draw_state(rt, WHOLE, extent, true, false, 0x7, true, true, true).is_none());
+        assert!(FullOverwriteProof::from_draw_state(rt, WHOLE, extent, true, false, 0x0, true, true, true).is_none());
+        assert!(FullOverwriteProof::from_draw_state(rt, WHOLE, extent, true, false, 0xF, false, true, true).is_none());
+        assert!(FullOverwriteProof::from_draw_state(rt, WHOLE, extent, true, false, 0xF, true, false, true).is_none());
+        assert!(FullOverwriteProof::from_draw_state(rt, WHOLE, extent, true, false, 0xF, true, true, false).is_none());
+        assert!(FullOverwriteProof::from_draw_state(0, WHOLE, extent, true, false, 0xF, true, true, true).is_none());
+        assert!(FullOverwriteProof::from_draw_state(rt, WHOLE, (0, 1080), true, false, 0xF, true, true, true).is_none());
+
+        assert!(FullOverwriteProof::from_clear_rects(rt, WHOLE, extent, 0, false, true).is_some());
+        assert!(FullOverwriteProof::from_clear_rects(rt, WHOLE, extent, 1, true, true).is_some());
+        assert!(FullOverwriteProof::from_clear_rects(rt, WHOLE, extent, 1, false, true).is_none());
+        assert!(FullOverwriteProof::from_clear_rects(rt, WHOLE, extent, 0, false, false).is_none());
+        assert!(FullOverwriteProof::from_clear_rects(0, WHOLE, extent, 0, false, true).is_none());
+
+        // Opt-in gate stays default OFF when `LARP_DAG_OVERWRITE_ELIDE` is unset.
+        if std::env::var_os("LARP_DAG_OVERWRITE_ELIDE").is_none() {
+            let dag = RenderGraphDag::default();
+            assert_eq!(dag.try_evaluate_discard_elisions(&[]), 0);
+        }
     }
 }
