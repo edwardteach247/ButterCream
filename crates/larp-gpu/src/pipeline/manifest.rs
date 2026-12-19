@@ -597,6 +597,27 @@ const RUNTIME_ONLY: &[&str] = &[
     // Raw `LARP_HOST_NATIVE16` is mirrored via resolved `native_f16()` in
     // `translation_settings_for` (matching `shader_cache::host_profile_hash`).
     "LARP_HOST_NATIVE16",
+    // Wave D Round 1 zero-cache runtime-only env vars (V5-D1..D5 & BuildWatch W11C++/W12A/W12C).
+    "LARP_RECOMP_COLD_LOCKS",
+    "LARP_RT_SCENE_GRAPH",
+    "LARP_RT_RING_EXACT_UPLOAD",
+    "LARP_RENDER_GRAPH_SPLIT",
+    "LARP_MDEI_INLINE",
+    "LARP_MDEI_PASS_HOIST",
+    "LARP_DAG_OVERWRITE_ELIDE",
+    "LARP_LINE_DIR",
+    "LARP_RETIRE_HOLD_HEAPS",
+    "LARP_RETIRE_HOLD",
+    "LARP_RECOMP_READBACK",
+    "LARP_BCPACK_SCALAR",
+    "LARP_DESCRIPTOR_PARK",
+    "LARP_XMEM_AWE",
+    "LARP_SUBRENDER_WIDE_SLOTS",
+    "LARP_DSTORAGE_PRIORITY",
+    "LARP_VIEW_PROBE_BOUND",
+    "RAVANA_JOIN_WATCH",
+    "LARP_JOIN_WATCH",
+    "LARP_LIGHTING_A1_SYNC",
 ];
 
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[
