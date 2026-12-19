@@ -35,6 +35,7 @@
 //! axes after them are not read.
 
 use std::ffi::c_void;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
@@ -289,6 +290,9 @@ impl Context {
         flags: u32,
     ) -> Result<Context, String> {
         let api = ffx::api(library).ok_or("no FidelityFX runtime")?;
+        if ffx::device_removed() {
+            return Err("the host device is removed".to_owned());
+        }
         let mut backend = ffx::backend().ok_or("no host device")?;
         let mut version =
             CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
@@ -347,6 +351,9 @@ impl Context {
     /// Err: the call that failed and its code.
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
         let api = ffx::api(self.library).ok_or("no FidelityFX runtime")?;
+        if ffx::device_removed() {
+            return Err("the host device is removed".to_owned());
+        }
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
@@ -442,5 +449,77 @@ impl Context {
             return Err(format!("the generation returned FidelityFX {result}"));
         }
         Ok(())
+    }
+}
+
+/// `LARP_FRAME_GENERATION` (`var`) fixes frame generation off for the run (safe
+/// start sets `off`): the F10 menu cannot turn it on, so AMD's replacement swap
+/// chain would only stand between the title and the screen with nothing to
+/// generate (`60-vodka-rdna 001fa6e`).
+fn generation_fixed_off(var: Option<&str>) -> bool {
+    var.map(str::trim)
+        .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+}
+
+/// Whether AMD's FSR FG replacement swap chain should be requested
+/// (`LARP_FSR_FG_PROXY`: `1`/`on` on, `0`/`off` off; unset: on for AMD hosts
+/// unless `LARP_FRAME_GENERATION` fixes frame generation off).
+#[allow(dead_code)]
+pub(crate) fn proxy_asked() -> bool {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        match std::env::var("LARP_FSR_FG_PROXY").ok().as_deref().map(str::trim) {
+            Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => {
+                Some(true)
+            }
+            Some(v)
+                if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") =>
+            {
+                Some(false)
+            }
+            _ => None,
+        }
+    });
+    asked.unwrap_or_else(|| {
+        !generation_fixed_off(std::env::var("LARP_FRAME_GENERATION").ok().as_deref())
+            && crate::vendor::vendor() == crate::vendor::AMD
+    })
+}
+
+/// Positive DXGI Present statuses (`DXGI_STATUS_OCCLUDED`, `DXGI_STATUS_MODE_CHANGED`)
+/// are not failures and must not trigger a second Present or device-removed check
+/// (`60-vodka-rdna ab6c29c`).
+#[allow(dead_code)]
+pub(crate) fn adaptive_flip_failed(has_flip_queue: bool, result: windows::core::HRESULT) -> bool {
+    has_flip_queue && result.is_err()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{adaptive_flip_failed, generation_fixed_off};
+
+    #[test]
+    fn only_a_run_wide_off_keeps_amds_swap_chain_out() {
+        assert!(generation_fixed_off(Some("off")));
+        assert!(generation_fixed_off(Some(" OFF ")));
+        assert!(generation_fixed_off(Some("0")));
+        assert!(!generation_fixed_off(None));
+        for on in ["2x", "1", "2", "3", "4", ""] {
+            assert!(!generation_fixed_off(Some(on)), "{on}");
+        }
+    }
+
+    #[test]
+    fn adaptive_flip_only_fails_on_error_status() {
+        use windows::Win32::Foundation::{DXGI_STATUS_MODE_CHANGED, DXGI_STATUS_OCCLUDED, S_OK};
+        use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
+
+        for status in [S_OK, DXGI_STATUS_MODE_CHANGED, DXGI_STATUS_OCCLUDED] {
+            assert!(!adaptive_flip_failed(true, status));
+        }
+        for error in [DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET] {
+            assert!(adaptive_flip_failed(true, error));
+            assert!(!adaptive_flip_failed(false, error));
+        }
     }
 }
