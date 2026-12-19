@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -1190,6 +1190,359 @@ static BAKE_COUNTS: BakeCounts = BakeCounts {
     deferred_rebuilds: AtomicU64::new(0),
 };
 
+/// Default fallback alpha-test cutoff when no CBV hint or env override applies.
+pub(crate) const DEFAULT_ALPHA_CUTOFF: f32 = 0.5;
+
+/// Parses `LARP_RT_OMM_CUTOFF` (strictly finite float in `(0.0, 1.0)`).
+pub(crate) fn parse_alpha_cutoff(raw: Option<&str>) -> f32 {
+    raw.and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|&v| v.is_finite() && v > 0.0 && v < 1.0)
+        .unwrap_or(DEFAULT_ALPHA_CUTOFF)
+}
+
+/// Global fallback alpha cutoff (`LARP_RT_OMM_CUTOFF`, default `0.5`).
+pub(crate) fn configured_cutoff() -> f32 {
+    static CUTOFF: OnceLock<f32> = OnceLock::new();
+    *CUTOFF.get_or_init(|| {
+        parse_alpha_cutoff(env_var("LARP_RT_OMM_CUTOFF", "CLANCY_RT_OMM_CUTOFF").as_deref())
+    })
+}
+
+/// Optional per-pixel-shader CBV layout describing where alpha-test parameters live.
+/// Never guesses arbitrary offsets inside unannotated constant buffers: `FourState`
+/// (`OC1_4_STATE`) preserves exact shader alpha tests on uncertain micro-triangles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CbvAlphaHints {
+    /// Byte offset of a scalar `float` alpha-cutoff value inside the bound CBV.
+    pub(crate) cutoff_byte_offset: Option<usize>,
+    /// Byte offset of a scalar `uint` per-vertex UV byte offset inside the bound CBV.
+    pub(crate) uv_offset_byte_offset: Option<usize>,
+    /// Texture channel (`0=r, 1=g, 2=b, 3=a`; defaults to `3` when out of range).
+    pub(crate) alpha_channel: u32,
+    /// Bit 0: invert comparison (`alpha < cutoff` is opaque).
+    pub(crate) flags: u32,
+}
+
+/// Validated alpha-material parameters extracted from CBV bytes / draw descriptors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct AlphaMaterialParams {
+    pub(crate) cutoff: f32,
+    pub(crate) uv_offset: u32,
+    pub(crate) alpha_channel: u32,
+    pub(crate) flags: u32,
+    pub(crate) cutoff_from_cbv: bool,
+    pub(crate) uv_offset_from_cbv: bool,
+}
+
+impl Default for AlphaMaterialParams {
+    fn default() -> Self {
+        Self {
+            cutoff: DEFAULT_ALPHA_CUTOFF,
+            uv_offset: 0,
+            alpha_channel: 3,
+            flags: 0,
+            cutoff_from_cbv: false,
+            uv_offset_from_cbv: false,
+        }
+    }
+}
+
+static CBV_ALPHA_HINTS: Mutex<Option<HashMap<u64, CbvAlphaHints>>> = Mutex::new(None);
+
+/// Registers verified CBV field offsets for pixel shader `ps_hash_lo`.
+pub(crate) fn register_cbv_alpha_hint(ps_hash_lo: u64, hints: CbvAlphaHints) {
+    let mut guard = CBV_ALPHA_HINTS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert_with(HashMap::new).insert(ps_hash_lo, hints);
+}
+
+/// Looks up registered CBV field offsets for pixel shader `ps_hash_lo`.
+pub(crate) fn cbv_alpha_hint(ps_hash_lo: u64) -> Option<CbvAlphaHints> {
+    let guard = CBV_ALPHA_HINTS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref()?.get(&ps_hash_lo).copied()
+}
+
+/// Validates a candidate per-vertex UV byte offset against element size,
+/// natural alignment (`4` for `F32x2`, `2` for packed 16-bit formats), and stride.
+pub(crate) fn extract_uv_offset_checked(
+    candidate_offset: u32,
+    uv_elem_bytes: u32,
+    uv_stride: u32,
+) -> Option<u32> {
+    if uv_stride == 0 || (uv_elem_bytes != 4 && uv_elem_bytes != 8) {
+        return None;
+    }
+    let align = if uv_elem_bytes == 8 { 4 } else { 2 };
+    if !candidate_offset.is_multiple_of(align) {
+        return None;
+    }
+    let end = candidate_offset.checked_add(uv_elem_bytes)?;
+    (end <= uv_stride).then_some(candidate_offset)
+}
+
+/// Extracts validated alpha cutoff, channel, comparison flags, and optional UV
+/// byte offset from raw CBV bytes using explicit `hints` (falling back safely to
+/// `fallback_cutoff` and `fallback_uv_offset` without guessing arbitrary matrix/color floats).
+pub(crate) fn extract_cbv_alpha_params_with(
+    cbv_bytes: &[u8],
+    hints: Option<CbvAlphaHints>,
+    fallback_cutoff: f32,
+    fallback_uv_offset: u32,
+    uv_elem_bytes: u32,
+    uv_stride: u32,
+) -> AlphaMaterialParams {
+    let mut out = AlphaMaterialParams {
+        cutoff: if fallback_cutoff.is_finite() && fallback_cutoff > 0.0 && fallback_cutoff < 1.0 {
+            fallback_cutoff
+        } else {
+            DEFAULT_ALPHA_CUTOFF
+        },
+        uv_offset: extract_uv_offset_checked(fallback_uv_offset, uv_elem_bytes, uv_stride).unwrap_or(0),
+        alpha_channel: 3,
+        flags: 0,
+        cutoff_from_cbv: false,
+        uv_offset_from_cbv: false,
+    };
+    let Some(h) = hints else {
+        return out;
+    };
+    if h.alpha_channel <= 3 {
+        out.alpha_channel = h.alpha_channel;
+    }
+    out.flags = h.flags & 1;
+    if let Some(off) = h.cutoff_byte_offset
+        && let Some(end) = off.checked_add(4)
+        && let Some(slice) = cbv_bytes.get(off..end)
+    {
+        let cand = f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+        if cand.is_finite() && cand > 0.0 && cand < 1.0 {
+            out.cutoff = cand;
+            out.cutoff_from_cbv = true;
+        }
+    }
+    if let Some(off) = h.uv_offset_byte_offset
+        && let Some(end) = off.checked_add(4)
+        && let Some(slice) = cbv_bytes.get(off..end)
+    {
+        let cand = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+        if let Some(valid) = extract_uv_offset_checked(cand, uv_elem_bytes, uv_stride) {
+            out.uv_offset = valid;
+            out.uv_offset_from_cbv = true;
+        }
+    }
+    out
+}
+
+/// Convenience wrapper over [`extract_cbv_alpha_params_with`] using registered
+/// shader hints for `ps_hash_lo` and [`configured_cutoff`].
+pub(crate) fn extract_cbv_alpha_params(
+    ps_hash_lo: u64,
+    cbv_bytes: &[u8],
+    fallback_uv_offset: u32,
+    uv_elem_bytes: u32,
+    uv_stride: u32,
+) -> AlphaMaterialParams {
+    extract_cbv_alpha_params_with(
+        cbv_bytes,
+        cbv_alpha_hint(ps_hash_lo),
+        configured_cutoff(),
+        fallback_uv_offset,
+        uv_elem_bytes,
+        uv_stride,
+    )
+}
+
+/// Mixes `AlphaMaterialParams` (`cutoff`, `alpha_channel`, `flags`, `uv_offset`)
+/// into a draw's OMM source `generation` hash so material cutoff/UV changes
+/// invalidate stale baked micromaps cleanly.
+#[inline]
+pub(crate) fn mix_material_params_into_generation(mut generation: u64, params: &AlphaMaterialParams) -> u64 {
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    if generation == 0 {
+        generation = 0xcbf2_9ce4_8422_2325;
+    }
+    mix(&mut generation, u64::from(params.cutoff.to_bits()));
+    mix(
+        &mut generation,
+        u64::from(params.uv_offset)
+            | (u64::from(params.alpha_channel & 3) << 32)
+            | (u64::from(params.flags & 1) << 34),
+    );
+    if generation == 0 { 1 } else { generation }
+}
+
+/// Decoupled descriptor for a table view promoted to a `SLOT_DIRECT_BASE + k`
+/// root SRV (`t<128..144>`) or root CBV (`b<128..144>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DirectRootBinding {
+    pub(crate) slot: u8,
+    pub(crate) table_param: u8,
+    pub(crate) entry: u32,
+    pub(crate) is_cbv: bool,
+}
+
+impl DirectRootBinding {
+    /// Builds a binding descriptor from `larp_shader::emit::DirectConstant`.
+    #[inline]
+    pub(crate) const fn from_direct_constant(d: larp_shader::emit::DirectConstant, is_cbv: bool) -> Self {
+        Self {
+            slot: d.root_slot,
+            table_param: d.table_param,
+            entry: d.entry,
+            is_cbv,
+        }
+    }
+}
+
+/// Deduplicated scan lists extracted from promoted `SLOT_DIRECT_BASE` bindings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DirectBaseScanPlan {
+    /// Promoted buffer SRVs (`t<128..144>`) that may carry vertex/index geometry.
+    pub(crate) geometry_srvs: Vec<DirectRootBinding>,
+    /// Promoted constant views (`b<128..144>` or constant-view SRVs) for alpha-param reads.
+    pub(crate) alpha_cbvs: Vec<DirectRootBinding>,
+}
+
+/// Returns `true` strictly for promoted table-view root slots
+/// (`SLOT_DIRECT_BASE .. SLOT_DIRECT_BASE + MAX_DIRECT_SLOTS`), never matching
+/// system slots such as `SLOT_RTAS` (`248+`), `SLOT_TABLES` (`252`), or `SLOT_MEMORY` (`254`).
+#[inline]
+pub(crate) const fn is_direct_base_slot(slot: u8) -> bool {
+    larp_shader::emit::is_direct_constant_slot(slot)
+}
+
+/// Partitions a stage's `root_srvs` into `(regular_root_srvs, direct_base_srvs)`,
+/// excluding system slots (`>= SLOT_DIRECT_BASE + MAX_DIRECT_SLOTS`).
+pub(crate) fn partition_direct_root_slots(root_srvs: &[(u8, u32)]) -> (Vec<(u8, u32)>, Vec<(u8, u32)>) {
+    let mut regular = Vec::new();
+    let mut direct = Vec::new();
+    for &(slot, param) in root_srvs {
+        if slot < larp_shader::emit::SLOT_DIRECT_BASE {
+            regular.push((slot, param));
+        } else if is_direct_base_slot(slot) {
+            direct.push((slot, param));
+        }
+    }
+    (regular, direct)
+}
+
+/// Filters and deduplicates promoted `SLOT_DIRECT_BASE` bindings into geometry
+/// SRV scan candidates vs CBV alpha-parameter candidates.
+pub(crate) fn collect_direct_base_scan_targets(bindings: &[DirectRootBinding]) -> DirectBaseScanPlan {
+    let mut plan = DirectBaseScanPlan::default();
+    for &b in bindings {
+        if !is_direct_base_slot(b.slot) {
+            continue;
+        }
+        let target = if b.is_cbv { &mut plan.alpha_cbvs } else { &mut plan.geometry_srvs };
+        if !target
+            .iter()
+            .any(|cur| cur.table_param == b.table_param && cur.entry == b.entry)
+        {
+            target.push(b);
+        }
+    }
+    plan
+}
+
+/// Enriched pending BLAS rebuild request returned by [`drain_pending_vertex_rebuilds`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PendingVertexRebuild {
+    pub(crate) vertex_va: u64,
+    pub(crate) span_end: u64,
+    pub(crate) generation: u64,
+    pub(crate) cutoff: f32,
+    pub(crate) uv_offset: u32,
+    pub(crate) source_kind: SourceKind,
+}
+
+static PENDING_REBUILD_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Fast 1-load check letting `rt.rs` skip locking `VERTEX_SOURCES` on frames
+/// with no queued OMM vertex rebuilds.
+#[inline(always)]
+pub(crate) fn pending_vertex_rebuild_count() -> usize {
+    PENDING_REBUILD_COUNT.load(Ordering::Relaxed)
+}
+
+fn drain_pending_from_registry(reg: &mut VertexRegistry, max: usize) -> (Vec<PendingVertexRebuild>, usize) {
+    if max == 0 {
+        return (Vec::new(), 0);
+    }
+    let mut out = Vec::with_capacity(max.min(reg.pending_rebuilds.len()));
+    let mut popped = 0usize;
+    while out.len() < max {
+        let Some(va) = reg.pending_rebuilds.pop_front() else {
+            break;
+        };
+        popped += 1;
+        reg.pending_set.remove(&va);
+        let Some(src) = reg.map.get(&va) else {
+            continue;
+        };
+        let span_end = reg.spans.get(&va).map_or(va, |s| s.0);
+        out.push(PendingVertexRebuild {
+            vertex_va: va,
+            span_end,
+            generation: src.generation,
+            cutoff: src.cutoff,
+            uv_offset: src.uv_offset,
+            source_kind: src.source_kind,
+        });
+    }
+    (out, popped)
+}
+
+fn requeue_pending_into_registry(reg: &mut VertexRegistry, vertex_va: u64) -> bool {
+    if vertex_va == 0 || !reg.map.contains_key(&vertex_va) {
+        return false;
+    }
+    if reg.pending_set.insert(vertex_va) {
+        reg.pending_rebuilds.push_back(vertex_va);
+        true
+    } else {
+        false
+    }
+}
+
+/// Drains up to `max` enriched pending vertex-buffer rebuild entries for `rt.rs`.
+/// Returns an empty `Vec` without taking any lock when [`pending_vertex_rebuild_count`] is `0`.
+pub(crate) fn drain_pending_vertex_rebuilds(max: usize) -> Vec<PendingVertexRebuild> {
+    if max == 0 || pending_vertex_rebuild_count() == 0 {
+        return Vec::new();
+    }
+    let mut guard = VERTEX_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(reg) = guard.as_mut() else {
+        return Vec::new();
+    };
+    let (out, popped) = drain_pending_from_registry(reg, max);
+    if popped > 0 {
+        PENDING_REBUILD_COUNT.store(reg.pending_rebuilds.len(), Ordering::Relaxed);
+    }
+    out
+}
+
+/// Re-queues `vertex_va` when `rt.rs` defers a rebuild due to per-frame throttling.
+/// Increments `deferred_rebuilds` only when newly re-queued and still live in `VERTEX_SOURCES`.
+pub(crate) fn requeue_pending_vertex_rebuild(vertex_va: u64) -> bool {
+    if vertex_va == 0 {
+        return false;
+    }
+    let mut guard = VERTEX_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(reg) = guard.as_mut() else {
+        return false;
+    };
+    if requeue_pending_into_registry(reg, vertex_va) {
+        PENDING_REBUILD_COUNT.store(reg.pending_rebuilds.len(), Ordering::Relaxed);
+        note_deferred_rebuild();
+        true
+    } else {
+        false
+    }
+}
+
 /// Maximum deferred BLAS rebuilds to drain per frame (`LARP_RT_OMM_REBUILD_BUDGET`).
 pub(crate) fn rebuild_budget() -> usize {
     static BUDGET: OnceLock<usize> = OnceLock::new();
@@ -1308,6 +1661,7 @@ fn insert_vertex_span_locked(
     }
     if reg.pending_set.insert(vertex_va) {
         reg.pending_rebuilds.push_back(vertex_va);
+        PENDING_REBUILD_COUNT.store(reg.pending_rebuilds.len(), Ordering::Relaxed);
     }
     true
 }
@@ -1517,6 +1871,7 @@ pub(crate) fn take_pending_vertex_rebuilds(max: usize) -> Vec<u64> {
         reg.pending_set.remove(&va);
         out.push(va);
     }
+    PENDING_REBUILD_COUNT.store(reg.pending_rebuilds.len(), Ordering::Relaxed);
     out
 }
 
@@ -3917,5 +4272,160 @@ mod tests {
         assert_eq!(called, 1);
 
         CAPTURE_ACTIVE.store(prev_cap, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn cbv_alpha_cutoff_uv_offset_and_generation_mixing() {
+        assert_eq!(parse_alpha_cutoff(None), 0.5);
+        assert_eq!(parse_alpha_cutoff(Some("0.33")), 0.33);
+        for bad in ["0", "0.0", "1.0", "-0.5", "NaN", "inf", "abc", ""] {
+            assert_eq!(parse_alpha_cutoff(Some(bad)), 0.5, "bad cutoff {bad:?}");
+        }
+
+        // Alignment & stride validation for UV offsets.
+        assert_eq!(extract_uv_offset_checked(12, 8, 32), Some(12));
+        assert_eq!(extract_uv_offset_checked(10, 8, 32), None, "F32x2 requires 4B align");
+        assert_eq!(extract_uv_offset_checked(10, 4, 32), Some(10));
+        assert_eq!(extract_uv_offset_checked(9, 4, 32), None, "16-bit UV requires 2B align");
+        assert_eq!(extract_uv_offset_checked(28, 8, 32), None, "overflows stride");
+        assert_eq!(extract_uv_offset_checked(0, 8, 0), None, "zero stride");
+
+        let mut cbv = [0u8; 32];
+        cbv[4..8].copy_from_slice(&0.42f32.to_le_bytes());
+        cbv[12..16].copy_from_slice(&16u32.to_le_bytes());
+
+        // Unhinted CBV preserves conservative fallback cutoff & validated IA UV offset.
+        let unhinted = extract_cbv_alpha_params_with(&cbv, None, 0.5, 12, 8, 32);
+        assert_eq!(unhinted.cutoff, 0.5);
+        assert_eq!(unhinted.uv_offset, 12);
+        assert!(!unhinted.cutoff_from_cbv);
+        assert!(!unhinted.uv_offset_from_cbv);
+
+        // Registered/explicit CBV hint extracts exact cutoff, UV offset, channel, and invert bit.
+        let hint = CbvAlphaHints {
+            cutoff_byte_offset: Some(4),
+            uv_offset_byte_offset: Some(12),
+            alpha_channel: 0,
+            flags: 3, // masked to bit 0
+        };
+        let extracted = extract_cbv_alpha_params_with(&cbv, Some(hint), 0.5, 0, 8, 32);
+        assert_eq!(extracted.cutoff, 0.42);
+        assert_eq!(extracted.uv_offset, 16);
+        assert_eq!(extracted.alpha_channel, 0);
+        assert_eq!(extracted.flags, 1);
+        assert!(extracted.cutoff_from_cbv);
+        assert!(extracted.uv_offset_from_cbv);
+
+        // NaN cutoff in CBV falls back safely while valid UV offset still applies.
+        cbv[4..8].copy_from_slice(&f32::NAN.to_le_bytes());
+        let bad_cbv = extract_cbv_alpha_params_with(&cbv, Some(hint), 0.35, 0, 8, 32);
+        assert_eq!(bad_cbv.cutoff, 0.35);
+        assert!(!bad_cbv.cutoff_from_cbv);
+        assert!(bad_cbv.uv_offset_from_cbv);
+
+        // Material changes must perturb source generation hash.
+        let g0 = mix_material_params_into_generation(0x1234, &unhinted);
+        let g1 = mix_material_params_into_generation(0x1234, &extracted);
+        assert_ne!(g0, 0);
+        assert_ne!(g0, g1);
+    }
+
+    #[test]
+    fn slot_direct_base_partition_and_dedup() {
+        let base = larp_shader::emit::SLOT_DIRECT_BASE;
+        let top = base + larp_shader::emit::MAX_DIRECT_SLOTS;
+        assert!(!is_direct_base_slot(base - 1));
+        assert!(is_direct_base_slot(base));
+        assert!(is_direct_base_slot(top - 1));
+        assert!(!is_direct_base_slot(top));
+        assert!(!is_direct_base_slot(248)); // SLOT_RTAS
+        assert!(!is_direct_base_slot(252)); // SLOT_TABLES
+        assert!(!is_direct_base_slot(254)); // SLOT_MEMORY
+
+        let (regular, direct) = partition_direct_root_slots(&[
+            (3, 1),
+            (base, 2),
+            (base + 5, 4),
+            (252, 6),
+            (254, 7),
+        ]);
+        assert_eq!(regular, vec![(3, 1)]);
+        assert_eq!(direct, vec![(base, 2), (base + 5, 4)]);
+
+        let plan = collect_direct_base_scan_targets(&[
+            DirectRootBinding { slot: base, table_param: 1, entry: 4, is_cbv: false },
+            DirectRootBinding { slot: base + 1, table_param: 1, entry: 4, is_cbv: false }, // dup
+            DirectRootBinding { slot: base + 2, table_param: 1, entry: 8, is_cbv: true },
+            DirectRootBinding { slot: base + 3, table_param: 1, entry: 8, is_cbv: true }, // dup
+            DirectRootBinding { slot: 252, table_param: 0, entry: 0, is_cbv: false }, // system slot
+            DirectRootBinding { slot: 4, table_param: 0, entry: 1, is_cbv: true }, // non-direct
+        ]);
+        assert_eq!(plan.geometry_srvs.len(), 1);
+        assert_eq!(plan.geometry_srvs[0].entry, 4);
+        assert_eq!(plan.alpha_cbvs.len(), 1);
+        assert_eq!(plan.alpha_cbvs[0].entry, 8);
+    }
+
+    #[test]
+    fn pending_vertex_rebuild_drain_and_requeue_on_isolated_registry() {
+        let Some(host) = crate::host::host() else { return };
+        let device = &host.device;
+        let Some(srv_heap) = heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) else { return };
+        let mk = |generation: u64, cutoff: f32, uv_offset: u32, kind: SourceKind| AlphaSource {
+            uv_gpu_va: 0x5000_0000,
+            uv_buf_bytes: 4096,
+            uv_stride: 32,
+            uv_offset,
+            uv_format: UvFormat::F32x2 as u32,
+            srv_heap: srv_heap.clone(),
+            alpha_srv: D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0 },
+            cutoff,
+            alpha_channel: 3,
+            flags: 0,
+            level: DEFAULT_OMM_LEVEL,
+            format: Format::FourState,
+            generation,
+            source_kind: kind,
+            sampler_clamp: false,
+            uv_refresh: None,
+            alpha_host_tex: None,
+            keep: Vec::new(),
+        };
+
+        let mut reg = VertexRegistry::new();
+        reg.map.insert(0x1000, mk(11, 0.4, 8, SourceKind::Ia));
+        reg.spans.insert(0x1000, (0x2000, 0x1000, 12));
+        reg.pending_set.insert(0x1000);
+        reg.pending_rebuilds.push_back(0x1000);
+
+        // Stale evicted VA in queue is skipped cleanly while counting as popped.
+        reg.pending_set.insert(0xDEAD);
+        reg.pending_rebuilds.push_back(0xDEAD);
+
+        reg.map.insert(0x3000, mk(22, 0.65, 16, SourceKind::Mesh));
+        reg.spans.insert(0x3000, (0x4000, 0x3000, 16));
+        reg.pending_set.insert(0x3000);
+        reg.pending_rebuilds.push_back(0x3000);
+
+        let (batch1, popped1) = drain_pending_from_registry(&mut reg, 1);
+        assert_eq!(popped1, 1);
+        assert_eq!(batch1.len(), 1);
+        assert_eq!(batch1[0].vertex_va, 0x1000);
+        assert_eq!(batch1[0].span_end, 0x2000);
+        assert_eq!(batch1[0].cutoff, 0.4);
+        assert_eq!(batch1[0].uv_offset, 8);
+        assert_eq!(batch1[0].source_kind, SourceKind::Ia);
+
+        // Next drain pops the evicted 0xDEAD and the live 0x3000.
+        let (batch2, popped2) = drain_pending_from_registry(&mut reg, 4);
+        assert_eq!(popped2, 2);
+        assert_eq!(batch2.len(), 1);
+        assert_eq!(batch2[0].vertex_va, 0x3000);
+        assert_eq!(batch2[0].cutoff, 0.65);
+
+        // Requeue deduplicates and rejects unknown/evicted VAs.
+        assert!(!requeue_pending_into_registry(&mut reg, 0xDEAD));
+        assert!(requeue_pending_into_registry(&mut reg, 0x1000));
+        assert!(!requeue_pending_into_registry(&mut reg, 0x1000));
     }
 }
