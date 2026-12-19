@@ -1017,6 +1017,7 @@ pub(crate) fn trim_spill_caches() {
     crate::mips::trim_if_needed();
     crate::heaps::trim_idle(crate::host::now_ms());
     let _ = crate::heaps::trim_empty_over_budget();
+    let _ = crate::heaps::trim_empty_critical_pc();
     crate::ownedslab::sweep();
 }
 
