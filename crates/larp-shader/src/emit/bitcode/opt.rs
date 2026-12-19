@@ -64,6 +64,7 @@ mod half_lanes;
 mod lanes;
 mod mesh_fold_v2;
 pub(super) mod pressure;
+mod revert;
 pub(crate) mod scene;
 mod signs;
 mod trial;
@@ -993,6 +994,17 @@ pub(crate) fn env_switch_opt_in(name: &str) -> bool {
     })
 }
 
+/// Parses a default-ON environment switch: ON unless explicitly set to
+/// `0`, `off`, `false`, or `no` (case-insensitive, trimmed).
+pub(crate) fn env_switch_default_on(name: &str) -> bool {
+    !std::env::var(name).ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
 /// What a call does besides returning its result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Effect {
@@ -1641,6 +1653,11 @@ impl Module {
                     changed |= p.run(self, "factor_select_i1", Self::factor_select_i1);
                 }
                 changed |= p.run(self, "merge", |m| m.merge(passes, cfg, &mut tree));
+                if passes & FOLD != 0 && revert::revert_enabled() {
+                    // After merge: shared subexpressions are deduplicated so exact
+                    // lowered sequences (`UDiv`/`URem`/`med3`/masks/bounds) match cleanly.
+                    changed |= p.run(self, "revert", Self::revert);
+                }
                 if passes & INT_RANGE != 0 {
                     changed |= p.run(self, "wrap_guards_to_max", Self::wrap_guards_to_max);
                 }
