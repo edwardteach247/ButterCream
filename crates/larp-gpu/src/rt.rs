@@ -784,6 +784,17 @@ const TRANSIENT_UAV_MAX_BYTES: u64 = 64 << 20;
 const TRANSIENT_UAV_MAX_BYTES_HIGH: u64 = 128 << 20;
 const TRANSIENT_UAV_MAX_BYTES_ULTRA: u64 = 256 << 20;
 
+/// Whether RT transient scratch & IO buffer pooling is active (`LARP_RT_TRANSIENT_POOL`,
+/// default ON; `0`/`off`/`false`/`no` disables for A/B testing or minimal idle footprint).
+#[inline]
+fn transient_pool_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_RT_TRANSIENT_POOL")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
 fn transient_uav_max_bytes_for(low_vram: bool, adapter_vram: u64) -> u64 {
     if low_vram {
         TRANSIENT_UAV_MAX_BYTES_LOW
@@ -804,6 +815,9 @@ static TRANSIENT_UAV_POOL: Mutex<TransientUavPool> = Mutex::new(TransientUavPool
 impl Drop for RecycledUav {
     fn drop(&mut self) {
         let Some(res) = self.resource.take() else { return };
+        if !transient_pool_enabled() {
+            return;
+        }
         let vram = host().map_or(0, |h| h.adapter_memory());
         let limit = transient_uav_max_bytes_for(crate::cardmem::low_vram(), vram);
         let mut pool = TRANSIENT_UAV_POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -818,7 +832,8 @@ impl Drop for RecycledUav {
 
 fn take_transient_uav(size: u64, what: &'static str) -> Option<(ID3D12Resource, RecycledUav)> {
     let need = size.max(256).next_multiple_of(256);
-    {
+    let pooled = transient_pool_enabled();
+    if pooled {
         let mut pool = TRANSIENT_UAV_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let best = pool
             .items
@@ -833,7 +848,11 @@ fn take_transient_uav(size: u64, what: &'static str) -> Option<(ID3D12Resource, 
             return Some((res.clone(), RecycledUav { resource: Some(res), cap }));
         }
     }
-    let cap = need.next_power_of_two().max(64 << 10);
+    let cap = if pooled {
+        need.next_power_of_two().max(64 << 10)
+    } else {
+        need.next_multiple_of(64 << 10)
+    };
     let res = buffer(cap, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, what)?;
     Some((res.clone(), RecycledUav { resource: Some(res), cap }))
 }
@@ -867,6 +886,9 @@ static TRANSIENT_RT_IO_POOL: Mutex<TransientRtIoPool> = Mutex::new(TransientRtIo
 impl Drop for RecycledRtIo {
     fn drop(&mut self) {
         let Some(res) = self.resource.take() else { return };
+        if !transient_pool_enabled() {
+            return;
+        }
         let mut pool = TRANSIENT_RT_IO_POOL.lock().unwrap_or_else(|e| e.into_inner());
         if pool.items.len() < TRANSIENT_RT_IO_MAX_ITEMS
             && pool.total_bytes.saturating_add(self.cap) <= TRANSIENT_RT_IO_MAX_BYTES
@@ -886,7 +908,8 @@ fn take_transient_rt_io(
     what: &'static str,
 ) -> Option<(ID3D12Resource, RecycledRtIo, D3D12_RESOURCE_STATES)> {
     let need = size.max(256).next_multiple_of(256);
-    {
+    let pooled = transient_pool_enabled();
+    if pooled {
         let mut pool = TRANSIENT_RT_IO_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let best = pool
             .items
@@ -901,7 +924,11 @@ fn take_transient_rt_io(
             return Some((res.clone(), RecycledRtIo { resource: Some(res), cap, state }, state));
         }
     }
-    let cap = need.next_power_of_two().max(64 << 10);
+    let cap = if pooled {
+        need.next_power_of_two().max(64 << 10)
+    } else {
+        need.next_multiple_of(64 << 10)
+    };
     // Under Enhanced Barriers, create transient RT IO buffers in `COMMON` and
     // transition exclusively via `D3D12_BARRIER_TYPE_BUFFER` (zero legacy transitions).
     let init_state = if enhanced_barriers() {
@@ -3648,8 +3675,10 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
 /// of the prebuilt structures alive (the report gives their bytes against the slabs').
 const SLAB: u64 = 4 << 20;
 
-/// Smaller prebuilt-BLAS slab size on `< 9 GiB` GPUs (`35-shadder e138276`) to reduce fragmentation.
+/// Smaller prebuilt-BLAS slab size on `< 10 GiB` GPUs (`35-shadder e138276`, `01-vodka 82200c5`)
+/// to reduce fragmentation on 8–10 GiB cards without altering `small_vram_gpu()` (`< 9 GiB`).
 const SLAB_SMALL: u64 = 2 << 20;
+const SLAB_TIGHT_VRAM_UNDER: u64 = 10 << 30;
 
 #[inline]
 fn small_vram_gpu() -> bool {
@@ -3658,8 +3687,18 @@ fn small_vram_gpu() -> bool {
 }
 
 #[inline]
+fn slab_size_for(dedicated: u64) -> u64 {
+    if dedicated > 0 && dedicated < SLAB_TIGHT_VRAM_UNDER {
+        SLAB_SMALL
+    } else {
+        SLAB
+    }
+}
+
+#[inline]
 fn slab_size() -> u64 {
-    if small_vram_gpu() { SLAB_SMALL } else { SLAB }
+    let mem = crate::host::host().map_or(0, |h| h.adapter_memory());
+    slab_size_for(mem)
 }
 
 /// A buffer of the layer's in the structures' state that prebuilt structures lie in, several to
@@ -16580,7 +16619,7 @@ mod live_parts_tests {
 
     #[test]
     fn wave_scratch_and_transient_uav_scale_by_vram_tier() {
-        use super::{max_wave_scratch_for, transient_uav_max_bytes_for};
+        use super::{SLAB, SLAB_SMALL, max_wave_scratch_for, slab_size_for, transient_uav_max_bytes_for};
         assert_eq!(max_wave_scratch_for(0), 32 << 20);
         assert_eq!(max_wave_scratch_for(12 << 30), 32 << 20);
         assert_eq!(max_wave_scratch_for(16 << 30), 64 << 20);
@@ -16590,6 +16629,11 @@ mod live_parts_tests {
         assert_eq!(transient_uav_max_bytes_for(false, 12 << 30), 64 << 20);
         assert_eq!(transient_uav_max_bytes_for(false, 16 << 30), 128 << 20);
         assert_eq!(transient_uav_max_bytes_for(false, 32 << 30), 256 << 20);
+        assert_eq!(slab_size_for(0), SLAB);
+        assert_eq!(slab_size_for(8 << 30), SLAB_SMALL);
+        assert_eq!(slab_size_for(9 << 30), SLAB_SMALL);
+        assert_eq!(slab_size_for(10 << 30), SLAB);
+        assert_eq!(slab_size_for(16 << 30), SLAB);
     }
 
     #[test]
