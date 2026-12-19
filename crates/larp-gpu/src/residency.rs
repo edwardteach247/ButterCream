@@ -375,6 +375,11 @@ fn can_recycle_fence(completed: u64, target: u64) -> bool {
 }
 
 #[inline]
+fn pending_completed(completed: u64, target: u64) -> bool {
+    target != 0 && can_recycle_fence(completed, target)
+}
+
+#[inline]
 fn should_enable_async_resident(
     env_on: bool,
     on_wine: bool,
@@ -537,14 +542,14 @@ pub(crate) fn enqueue_texture(device: &ID3D12Device, resource: &ID3D12Resource) 
 fn prune_async(p: &mut AsyncPaging, retired: &mut Vec<ID3D12Resource>) {
     let mut i = 0;
     while i < p.pending.len() {
-        // SAFETY: plain query (`u64::MAX` once the device is removed).
-        let completed = unsafe { p.pending[i].fence.GetCompletedValue() };
-        if completed >= p.pending[i].value {
+        // `fence_completed_value` maps `u64::MAX` (device removed) to `0`, and
+        // `pending_completed` also rejects `target == 0` so lost devices never
+        // retire in-flight resources, recycle fences, or clear `ASYNC_STATE`.
+        let completed = crate::host::fence_completed_value(&p.pending[i].fence);
+        if pending_completed(completed, p.pending[i].value) {
             let done = p.pending.swap_remove(i);
             retired.push(done.resource);
-            if can_recycle_fence(completed, done.value) {
-                p.free.push(PagingFence { device: done.device, fence: done.fence, value: done.value });
-            }
+            p.free.push(PagingFence { device: done.device, fence: done.fence, value: done.value });
         } else {
             i += 1;
         }
@@ -981,6 +986,12 @@ mod tests {
         assert!(super::can_recycle_fence(2, 1));
         assert!(!super::can_recycle_fence(0, 1));
         assert!(!super::can_recycle_fence(u64::MAX, 1));
+        assert!(super::pending_completed(1, 1));
+        assert!(super::pending_completed(2, 1));
+        assert!(!super::pending_completed(0, 1));
+        assert!(!super::pending_completed(0, 0));
+        assert!(!super::pending_completed(u64::MAX, 0));
+        assert!(!super::pending_completed(u64::MAX, 1));
     }
 
     #[test]
