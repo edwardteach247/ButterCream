@@ -34,6 +34,7 @@ pub(crate) mod fills_after;
 mod heap_copies;
 mod neutral;
 pub(crate) mod presentq;
+pub(crate) mod recomp_mem;
 mod retirebuckets;
 pub(crate) mod sendprep;
 pub(crate) mod shader_ab;
@@ -7539,6 +7540,7 @@ const COLD_SCRATCH: u64 = 1 << 14;
 const COLD_INDIRECT_ARGS: u64 = 1 << 15;
 const COLD_MDEI_RAW: u64 = 1 << 16;
 const COLD_TWIN_KEPT: u64 = 1 << 17;
+const COLD_ELIDED_GPU_WRITES: u64 = 1 << 18;
 /// Sentinel stored in `HostList::bound_view_heap` when a foreign/internal pass
 /// clobbers the bound descriptor heap via `set_bound_view_heap(0)`. Keeps
 /// `ever_used_view_heap()` `true` without changing `HostList`'s struct layout.
@@ -7651,6 +7653,7 @@ pub(crate) struct HostList {
     /// `Touch::of`, `flight_effects`, `declared_writes`, `closed_ranges`, and `read_backs`.
     has_card_declared: std::sync::atomic::AtomicBool,
     has_card_closed: std::sync::atomic::AtomicBool,
+    has_elided_gpu_writes: std::sync::atomic::AtomicBool,
     has_card_fills: std::sync::atomic::AtomicBool,
     has_open_uses: std::sync::atomic::AtomicBool,
     has_writes: std::sync::atomic::AtomicBool,
@@ -7787,6 +7790,10 @@ pub(crate) struct HostList {
     /// other copy), kept closed until the flight lands ([`Closed`]). Set
     /// anew at each submission of the list.
     card_closed: Mutex<Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, std::sync::Arc<crate::shadow::Shadow>)>>,
+    /// `W11C-10c` (`58-lmb-biscuit 633649a + 3991518`): `(shadow_ptr, start, end)`
+    /// tuples from `Step::GpuWrite` routed to `Shadow::closing` + `card_closed` so
+    /// `declared_writes` excludes them from CPU readback while preserving GPU hazard tracking.
+    elided_gpu_writes: Mutex<Vec<(usize, usize, usize)>>,
     /// The list's number ([`fresh_id`]), taken anew at every reset: two
     /// equal ones are the same list with no reset between.
     id: std::sync::atomic::AtomicU64,
@@ -16492,8 +16499,17 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     };
     for list in runs {
         if list.has_gpu_write.load(Ordering::Relaxed) {
+            let elided = list
+                .has_elided_gpu_writes
+                .load(Ordering::Relaxed)
+                .then(|| list.elided_gpu_writes.lock().unwrap_or_else(|e| e.into_inner()));
             for step in &list.deferred().copies {
                 if let Step::GpuWrite(shadow, address, len) = step {
+                    let key = std::sync::Arc::as_ptr(shadow) as usize;
+                    let end = *address + *len;
+                    if elided.as_ref().is_some_and(|e| e.contains(&(key, *address, end))) {
+                        continue;
+                    }
                     add(shadow, *address, *len);
                 }
             }
@@ -16804,6 +16820,7 @@ impl Host {
         };
         {
             let prelude = OnceLock::new();
+            let lease_is_some = lease.is_some();
             #[cfg(feature = "diagnostics")]
             crate::passes::watch(&list);
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
@@ -16856,6 +16873,7 @@ impl Host {
                 has_notes: std::sync::atomic::AtomicBool::new(false),
                 has_card_declared: std::sync::atomic::AtomicBool::new(false),
                 has_card_closed: std::sync::atomic::AtomicBool::new(false),
+                has_elided_gpu_writes: std::sync::atomic::AtomicBool::new(false),
                 has_card_fills: std::sync::atomic::AtomicBool::new(false),
                 has_open_uses: std::sync::atomic::AtomicBool::new(false),
                 has_writes: std::sync::atomic::AtomicBool::new(false),
@@ -16911,9 +16929,10 @@ impl Host {
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
                 card_closed: Mutex::default(),
+                elided_gpu_writes: Mutex::default(),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 live_stamp: std::sync::atomic::AtomicU64::new(
-                    if lease.is_some() && retire_hold_any() { live_list_begin() } else { 0 },
+                    if lease_is_some && retire_hold_any() { live_list_begin() } else { 0 },
                 ),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
@@ -26519,7 +26538,24 @@ impl Host {
                 self.scoped_sends.publish_gfx_fence(publish_mask, pre_fence);
             }
             let back = declared_writes(runs);
-            let closed = closed_ranges(runs);
+            let mut closed = closed_ranges(runs);
+            // `W11C-10c`: if a concurrent `on_free` caused the exact same
+            // `(shadow, range)` to appear in both `back` (writing) and `closed`
+            // (elided) across two lists in the same submission, keep `back` and
+            // drop the duplicate from `closed` so `copy_back_done` runs once.
+            if !back.is_empty()
+                && !closed.is_empty()
+                && runs.iter().any(|l| l.has_elided_gpu_writes.load(Ordering::Relaxed))
+            {
+                for (shadow, ranges, _) in &mut closed {
+                    if let Some((_, back_ranges)) =
+                        back.iter().find(|(b, _)| std::sync::Arc::ptr_eq(b, shadow))
+                    {
+                        ranges.retain(|r| !back_ranges.contains(r));
+                    }
+                }
+                closed.retain(|(_, ranges, _)| !ranges.is_empty());
+            }
             // Each write counts from the signal behind its list's group.
             let mut backs: Vec<(usize, usize)> = Vec::new();
             let mut writes: Vec<(usize, crate::queue::Written, usize, u64)> = Vec::new();
@@ -26816,6 +26852,11 @@ impl Host {
         }
         let back = declared_writes(runs);
         hand_back(&back);
+        if runs.iter().any(|l| l.has_card_closed.load(Ordering::Relaxed)) {
+            for (shadow, ranges, _) in closed_ranges(runs) {
+                shadow.copy_back_done(&ranges);
+            }
+        }
         if let Some(card) = card {
             self.card_done(card);
         }
@@ -27600,6 +27641,11 @@ impl HostList {
                     }
                 }
             }
+            if (cold & COLD_ELIDED_GPU_WRITES) != 0
+                && std::mem::replace(self.has_elided_gpu_writes.get_mut(), false)
+            {
+                self.elided_gpu_writes.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+            }
             if (cold & COLD_CARD_FILLS) != 0 && std::mem::replace(self.has_card_fills.get_mut(), false) {
                 for (res, _, shadow, _, _) in
                     self.card_fills.get_mut().unwrap_or_else(|e| e.into_inner()).drain(..)
@@ -27955,6 +28001,10 @@ impl HostList {
             if (cold & COLD_CARD_CLOSED) != 0 && self.has_card_closed.load(Ordering::Relaxed) {
                 self.has_card_closed.store(false, Ordering::Relaxed);
                 self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            }
+            if (cold & COLD_ELIDED_GPU_WRITES) != 0 && self.has_elided_gpu_writes.load(Ordering::Relaxed) {
+                self.has_elided_gpu_writes.store(false, Ordering::Relaxed);
+                self.elided_gpu_writes.lock().unwrap_or_else(|e| e.into_inner()).clear();
             }
             if (cold & COLD_CARD_FILLS) != 0 && self.has_card_fills.load(Ordering::Relaxed) {
                 self.has_card_fills.store(false, Ordering::Relaxed);
@@ -31789,7 +31839,45 @@ impl HostList {
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
                     let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
-                    shadow.writing_many(ranges);
+                    if recomp_mem::is_active() {
+                        // `W11C-10c` (`58-lmb-biscuit 633649a + 3991518`): route GPU-only
+                        // (`cpu_access == 0`) Heap 0/2 ranges to `shadow.closing` + `card_closed`
+                        // to elide CPU snapshots & readback relay while preserving full GPU
+                        // hazard / refresh-blocking tracking.
+                        let mut kept: Vec<(usize, usize)> = Vec::new();
+                        let mut elided: Vec<(usize, usize)> = Vec::new();
+                        for &(addr, len) in ranges {
+                            if kept.contains(&(addr, len)) || elided.contains(&(addr, len)) {
+                                continue;
+                            }
+                            if recomp_mem::skip_readback(addr as u64, len as u64) {
+                                elided.push((addr, len));
+                            } else {
+                                kept.push((addr, len));
+                            }
+                        }
+                        if !kept.is_empty() {
+                            shadow.writing_many(&kept);
+                        }
+                        if !elided.is_empty() {
+                            let key = std::sync::Arc::as_ptr(shadow) as usize;
+                            let mut closed_guard = self.card_closed.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut elided_guard = self.elided_gpu_writes.lock().unwrap_or_else(|e| e.into_inner());
+                            for (addr, len) in elided {
+                                shadow.closing(addr, len);
+                                closed_guard.push((shadow.clone(), addr, len, shadow.clone()));
+                                elided_guard.push((key, addr, addr + len));
+                            }
+                            drop(elided_guard);
+                            drop(closed_guard);
+                            self.has_card_closed.store(true, Ordering::Relaxed);
+                            self.mark_cold(COLD_CARD_CLOSED);
+                            self.has_elided_gpu_writes.store(true, Ordering::Relaxed);
+                            self.mark_cold(COLD_ELIDED_GPU_WRITES);
+                        }
+                    } else {
+                        shadow.writing_many(ranges);
+                    }
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::GpuWrites, ranges.len() as u64);
@@ -41511,6 +41599,7 @@ mod pending_write_tests {
                 has_fills_writes: false,
                 has_mdei: true,
                 has_copies_held: false,
+                has_held_ranges: false,
                 has_buffer_reads: false,
                 has_held_spans: false,
                 has_staged_dirs: false,
@@ -41531,6 +41620,7 @@ mod pending_write_tests {
                 has_fills_writes: false,
                 has_mdei: false,
                 has_copies_held: false,
+                has_held_ranges: false,
                 has_buffer_reads: false,
                 has_held_spans: false,
                 has_staged_dirs: false,
