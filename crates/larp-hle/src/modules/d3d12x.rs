@@ -87,10 +87,13 @@ fn failure_exit_code(what: &str) -> u32 {
 }
 
 /// A host GPU failure ends the run like a crash: reported to the crash log,
-/// then the process ends as the console ends a title.
+/// drains controller haptics and accepted saves (`W11A++-6`), then the process
+/// ends as the console ends a title.
 fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     larp_loader::log_crash(&format!("larp: host GPU failure: {what}"));
+    super::gameinput::shutdown();
+    super::xgamesave::shutdown();
     let code = failure_exit_code(what);
     // SAFETY: ends our own process.
     unsafe { TerminateProcess(GetCurrentProcess(), code) };

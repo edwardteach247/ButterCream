@@ -88,9 +88,13 @@ unsafe fn put<T>(at: usize, value: T) {
 }
 
 /// The layer could not give a texture or an item what the title reads:
-/// said, then the process stops.
+/// checks whether the host GPU device was already removed (`host::fail`),
+/// logs the failure to the crash log, then stops the process (`W12A-17d`).
 fn stop(what: &str, why: &str) -> ! {
-    tracing::error!("copies back: {what}: {why}; stopping");
+    let text = format!("copies back: {what}: {why}");
+    tracing::error!("{text}; stopping");
+    larp_hle::fail_if_device_removed(&text);
+    larp_loader::log_crash(&text);
     std::process::abort()
 }
 

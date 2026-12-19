@@ -257,9 +257,10 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 }
 
 /// The CRT's `exit`, through which the title's entry point returns: logs
-/// the code and the caller, drains accepted saves, then exits on the host.
+/// the code and the caller, drains controllers and accepted saves, then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
+    super::gameinput::shutdown();
     super::xgamesave::shutdown();
     host::exit(code)
 }
@@ -357,10 +358,28 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
     }
 }
 
-/// See [`exit`]; only the current process is logged.
-pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
+/// True when `process` refers to the current process — either via the `-1`
+/// pseudo-handle (`GetCurrentProcess()`) or via a real duplicated/opened handle
+/// whose PID matches `GetCurrentProcessId()` (`W11A++-6`).
+fn is_current_process(process: *mut c_void) -> bool {
     if process as isize == -1 {
+        return true;
+    }
+    if process.is_null() {
+        return false;
+    }
+    // SAFETY: `GetProcessId` safely validates handles and returns 0 on invalid handles.
+    let pid = unsafe { windows_sys::Win32::System::Threading::GetProcessId(process) };
+    pid != 0 && pid == std::process::id()
+}
+
+/// See [`exit`]; logs and drains controllers + accepted saves whenever the
+/// handle targets the current process (pseudo-handle `-1` or real handle, `W11A++-6`).
+pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
+    if is_current_process(process) {
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
+        super::gameinput::shutdown();
+        super::xgamesave::shutdown();
     }
     host::terminate_process(process, code)
 }
@@ -977,5 +996,26 @@ mod tests {
         ));
         assert!(!is_allowed_host_path(r"\\evil\share\kernel32.dll"));
         assert!(!is_allowed_host_path(""));
+    }
+
+    #[test]
+    fn is_current_process_recognizes_pseudo_and_real_self_handles() {
+        use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        assert!(is_current_process((-1isize) as *mut c_void));
+        assert!(!is_current_process(std::ptr::null_mut()));
+        assert!(!is_current_process(0xDEAD_BEEFusize as *mut c_void));
+
+        let mut dup: *mut c_void = std::ptr::null_mut();
+        // SAFETY: duplicating our own process handle into `dup` and closing it immediately after.
+        let ok = unsafe {
+            let cur = GetCurrentProcess();
+            DuplicateHandle(cur, cur, cur, &mut dup, 0, 0, DUPLICATE_SAME_ACCESS)
+        };
+        assert_ne!(ok, 0);
+        assert!(is_current_process(dup));
+        // SAFETY: valid duplicated handle from `DuplicateHandle` above.
+        unsafe { CloseHandle(dup) };
     }
 }
