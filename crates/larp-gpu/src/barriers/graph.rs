@@ -170,7 +170,8 @@ pub(super) const C_SPLITS_MERGED_FLUSH: usize = 9;
 pub(super) const C_BATCHES_SAVED: usize = 10;
 pub(super) const C_RG_SPLITS_HOISTED: usize = 11;
 pub(super) const C_RG_SPLITS_BLOCKED: usize = 12;
-const COUNTERS: usize = 13;
+pub(super) const C_RG_OVERWRITE_PROVEN: usize = 13;
+const COUNTERS: usize = 14;
 
 static C: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
@@ -235,6 +236,7 @@ pub(super) fn report(frames: f64) {
         splits_merged_flush = format_args!("{:.1}", vals[C_SPLITS_MERGED_FLUSH]),
         rg_splits_hoisted = format_args!("{:.1}", vals[C_RG_SPLITS_HOISTED]),
         rg_splits_blocked = format_args!("{:.1}", vals[C_RG_SPLITS_BLOCKED]),
+        rg_overwrite_proven = format_args!("{:.1}", vals[C_RG_OVERWRITE_PROVEN]),
         batches_saved = format_args!("{:.1}", vals[C_BATCHES_SAVED]),
         "barriers: LARP_BARRIER_GRAPH per frame over the last 30 s"
     );
@@ -2004,14 +2006,109 @@ pub(crate) struct PassNode {
     pub(crate) has_discard: bool,
 }
 
+/// Formal per-pass proof that a render-target or texture subresource range is
+/// completely overwritten without observing prior texels (`V5-D3`).
+///
+/// Every guard must hold (fail-closed) before a discard-clear can be elided
+/// under opt-in `LARP_DAG_OVERWRITE_ELIDE=1`:
+/// - `full_viewport_scissor`: viewport and scissor cover `[0..extent.0, 0..extent.1]`
+/// - `opaque_all_channels`: blending disabled and color write mask is full `0xF`
+///   (or full depth+stencil write for depth targets)
+/// - `no_depth_stencil_reject`: depth/stencil test cannot reject pixels
+/// - `no_shader_discard`: pixel shader contains no `discard`/clip/early-out kill
+/// - `fullscreen_or_title_clear`: fullscreen opaque draw or explicit title clear
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FullOverwriteProof {
+    pub(crate) resource: usize,
+    pub(crate) sub: [u32; 6],
+    pub(crate) extent: (u32, u32),
+    pub(crate) full_viewport_scissor: bool,
+    pub(crate) opaque_all_channels: bool,
+    pub(crate) no_depth_stencil_reject: bool,
+    pub(crate) no_shader_discard: bool,
+    pub(crate) fullscreen_or_title_clear: bool,
+}
+
+impl FullOverwriteProof {
+    /// Constructs a verified full-overwrite proof for an explicit title
+    /// `ClearRenderTargetView` / `ClearDepthStencilView` covering `sub`.
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) const fn title_clear(resource: usize, sub: [u32; 6], extent: (u32, u32)) -> Self {
+        Self {
+            resource,
+            sub,
+            extent,
+            full_viewport_scissor: true,
+            opaque_all_channels: true,
+            no_depth_stencil_reject: true,
+            no_shader_discard: true,
+            fullscreen_or_title_clear: true,
+        }
+    }
+
+    /// Constructs a verified full-overwrite proof for a fullscreen opaque draw
+    /// with full viewport/scissor, full channel mask, no depth/stencil rejection,
+    /// and no shader discard.
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) const fn fullscreen_opaque(resource: usize, sub: [u32; 6], extent: (u32, u32)) -> Self {
+        Self {
+            resource,
+            sub,
+            extent,
+            full_viewport_scissor: true,
+            opaque_all_channels: true,
+            no_depth_stencil_reject: true,
+            no_shader_discard: true,
+            fullscreen_or_title_clear: true,
+        }
+    }
+
+    /// True iff every conservative full-coverage overwrite guard holds.
+    #[inline]
+    pub(crate) const fn proves_full_overwrite(&self) -> bool {
+        self.resource != 0
+            && self.extent.0 > 0
+            && self.extent.1 > 0
+            && self.full_viewport_scissor
+            && self.opaque_all_channels
+            && self.no_depth_stencil_reject
+            && self.no_shader_discard
+            && self.fullscreen_or_title_clear
+    }
+}
+
+/// Associates a [`FullOverwriteProof`] with the owning pass index in [`RenderGraphDag`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PassOverwriteRecord {
+    pub(crate) pass_idx: usize,
+    pub(crate) proof: FullOverwriteProof,
+}
+
+/// One aliased/discarded RT acquisition inside [`RenderGraphDag`] whose liveness
+/// can be verified by [`RenderGraphDag::evaluate_discard_elisions`] for opt-in
+/// `LARP_DAG_OVERWRITE_ELIDE=1` (`V5-D3`).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DiscardAcquisition {
+    pub(crate) acq_pass: usize,
+    pub(crate) dep: ResourceDep,
+    pub(crate) class: super::discard_zero::Class,
+    pub(crate) samples: u32,
+    pub(crate) clear_color_is_zero: bool,
+}
+
 /// Reusable pass-level RenderGraph DAG (`V5-D3`) tracking exact
 /// `(resource, subresource/byte_range, poolheap_span)` dependencies across passes
-/// to hoist `SYNC_SPLIT` Begin/End pairs across non-conflicting intermediate work.
+/// to hoist `SYNC_SPLIT` Begin/End pairs across non-conflicting intermediate work
+/// and prove full-RT overwrite liveness for opt-in `LARP_DAG_OVERWRITE_ELIDE=1`.
 #[derive(Default)]
 pub(crate) struct RenderGraphDag {
     pub(crate) passes: Vec<PassNode>,
     pub(crate) accesses: Vec<PassAccess>,
     pub(crate) barriers: Vec<PassBarrier>,
+    pub(crate) overwrites: Vec<PassOverwriteRecord>,
 }
 
 // SAFETY: `Texture.resource` pointers inside `barriers` reference free-threaded
@@ -2023,6 +2120,102 @@ impl RenderGraphDag {
         self.passes.clear();
         self.accesses.clear();
         self.barriers.clear();
+        self.overwrites.clear();
+    }
+
+    /// Registers a full-RT overwrite proof produced during `pass_idx` (`V5-D3`).
+    #[allow(dead_code)]
+    pub(crate) fn add_full_overwrite(&mut self, pass_idx: usize, proof: FullOverwriteProof) {
+        self.overwrites.push(PassOverwriteRecord { pass_idx, proof });
+    }
+
+    /// Proves whether an aliased/discarded RT acquisition at `acq_pass` covering `dep`
+    /// is completely overwritten before any read, partial write, alias hazard, or
+    /// list escape (`V5-D3`). Strictly fail-closed:
+    /// - Rejects MSAA (`samples != 1`), non-zero clear colors, null resources, and
+    ///   unknown backing spans (`dep.span.is_none()`).
+    /// - Walks every subsequent pass `k in (acq_pass + 1)..passes.len()`:
+    ///   - Any read on an overlapping subresource of `dep.resource` -> `false`.
+    ///   - Any overlapping `poolheap_span` alias access on a different resource -> `false`.
+    ///   - First write to `dep.resource` overlapping `dep.range`: returns `true` ONLY
+    ///     when pass `k` carries a verified [`FullOverwriteProof`] whose subresource
+    ///     range completely covers `dep.range` (and pass `k` does not read `dep`);
+    ///     otherwise returns `false`.
+    /// - Reaching the end of the DAG without a verified full overwrite -> `false`
+    ///   (escaping acquisitions always stay cleared).
+    #[allow(dead_code)]
+    pub(crate) fn is_discard_elidable(
+        &self,
+        acq_pass: usize,
+        dep: ResourceDep,
+        samples: u32,
+        clear_color_is_zero: bool,
+    ) -> bool {
+        if samples != 1
+            || !clear_color_is_zero
+            || dep.resource == 0
+            || dep.span.is_none()
+            || acq_pass >= self.passes.len()
+        {
+            return false;
+        }
+        for k in (acq_pass + 1)..self.passes.len() {
+            let mut pass_reads_dep = false;
+            let mut pass_writes_same = false;
+            let mut pass_alias_conflict = false;
+            for acc in self.pass_accesses(k) {
+                if acc.dep.resource != 0 && acc.dep.resource == dep.resource {
+                    if acc.dep.range.overlaps(dep.range) {
+                        match acc.kind {
+                            PassAccessKind::Read => pass_reads_dep = true,
+                            PassAccessKind::Write | PassAccessKind::DiscardWrite => {
+                                pass_writes_same = true;
+                            }
+                        }
+                    }
+                } else if dep.conflicts_with(acc.dep) {
+                    pass_alias_conflict = true;
+                }
+            }
+            if pass_reads_dep || pass_alias_conflict {
+                return false;
+            }
+            if pass_writes_same {
+                let proven = self.overwrites.iter().any(|rec| {
+                    rec.pass_idx == k
+                        && rec.proof.resource == dep.resource
+                        && rec.proof.proves_full_overwrite()
+                        && ResourceRange::TextureSub(rec.proof.sub).covers(dep.range)
+                });
+                return proven;
+            }
+        }
+        false
+    }
+
+    /// Evaluates every [`DiscardAcquisition`] in `acquisitions`, feeding both
+    /// positive proofs and negative fail-closed taint verdicts into
+    /// `discard_zero::note_dag_rt_overwrite` (ready for opt-in `LARP_DAG_OVERWRITE_ELIDE=1`).
+    /// Returns the number of acquisitions proven full-overwrite in this DAG.
+    #[allow(dead_code)]
+    pub(crate) fn evaluate_discard_elisions(&self, acquisitions: &[DiscardAcquisition]) -> usize {
+        let mut proven_n = 0usize;
+        for acq in acquisitions {
+            let proven = self.is_discard_elidable(
+                acq.acq_pass,
+                acq.dep,
+                acq.samples,
+                acq.clear_color_is_zero,
+            );
+            super::discard_zero::note_dag_rt_overwrite(acq.class, proven);
+            if proven {
+                proven_n += 1;
+            }
+        }
+        if proven_n > 0 {
+            count(C_RG_OVERWRITE_PROVEN, proven_n as u64);
+        }
+        proven_n
     }
 
     /// Appends a pass node with its read/write `ResourceDep` edges and returns its index.
@@ -3214,5 +3407,142 @@ mod tests {
         assert_eq!(split_texs[0].resource as usize, 0x200);
         assert_eq!(split_texs[0].sync, [SYNC_SPLIT, SYNC_PIXEL_SHADING]);
         assert_eq!(split_spans, vec![pooled_exact_span(0xA000, 8192, 12288)]);
+    }
+
+    #[test]
+    fn dag_full_rt_overwrite_liveness_proof_accepts_and_fails_closed() {
+        use super::super::discard_zero::{Class, committed_span, pooled_exact_span};
+
+        let rt_a = 0x1000usize;
+        let rt_b = 0x2000usize;
+        let span_a = pooled_exact_span(0xA000, 0, 8 * 1024 * 1024);
+        let span_b_disjoint = pooled_exact_span(0xA000, 16 * 1024 * 1024, 24 * 1024 * 1024);
+        let span_b_overlap = pooled_exact_span(0xA000, 4 * 1024 * 1024, 12 * 1024 * 1024);
+        let dep_a = ResourceDep::texture(rt_a, WHOLE, span_a);
+        let dep_b_disjoint = ResourceDep::texture(rt_b, WHOLE, span_b_disjoint);
+        let dep_b_overlap = ResourceDep::texture(rt_b, WHOLE, span_b_overlap);
+        let mip0 = [0, 1, 0, 1, 0, 1];
+        let dep_a_mip0 = ResourceDep::texture(rt_a, mip0, span_a);
+        let cls_a = Class {
+            format: 26,
+            extent: (2560, 1440, 1),
+            mips: 1,
+            layers: 1,
+            layout_after: LAYOUT_RENDER_TARGET,
+        };
+
+        // 1. Valid fullscreen opaque overwrite after an unrelated disjoint pass -> ELIDABLE!
+        let mut dag = RenderGraphDag::default();
+        let p_acq = dag.add_pass(PassKind::BarrierPass, &[PassAccess { dep: dep_a, kind: PassAccessKind::DiscardWrite }]);
+        let _p_mid = dag.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_b_disjoint, kind: PassAccessKind::Write }]);
+        let p_ov = dag.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_a, kind: PassAccessKind::Write }]);
+        dag.add_full_overwrite(p_ov, FullOverwriteProof::fullscreen_opaque(rt_a, WHOLE, (2560, 1440)));
+        let _p_read = dag.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_a, kind: PassAccessKind::Read }]);
+        assert!(dag.is_discard_elidable(p_acq, dep_a, 1, true));
+        // MSAA (samples > 1) and non-zero clear colors fail closed even with a valid proof.
+        assert!(!dag.is_discard_elidable(p_acq, dep_a, 4, true));
+        assert!(!dag.is_discard_elidable(p_acq, dep_a, 1, false));
+        // Unknown backing span fails closed.
+        let dep_a_unknown = ResourceDep::texture(rt_a, WHOLE, None);
+        assert!(!dag.is_discard_elidable(p_acq, dep_a_unknown, 1, true));
+
+        // 2. Explicit title clear covering WHOLE also proves full overwrite (including subrange dep).
+        let mut dag_clr = RenderGraphDag::default();
+        let p0 = dag_clr.add_pass(PassKind::BarrierPass, &[PassAccess { dep: dep_a_mip0, kind: PassAccessKind::DiscardWrite }]);
+        let p1 = dag_clr.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_a, kind: PassAccessKind::Write }]);
+        dag_clr.add_full_overwrite(p1, FullOverwriteProof::title_clear(rt_a, WHOLE, (2560, 1440)));
+        assert!(dag_clr.is_discard_elidable(p0, dep_a_mip0, 1, true));
+
+        // 3. Partial proof flags (scissor, blend/mask, depth-reject, shader discard, non-fullscreen) all fail closed!
+        let bad_proofs = [
+            FullOverwriteProof { full_viewport_scissor: false, ..FullOverwriteProof::fullscreen_opaque(rt_a, WHOLE, (2560, 1440)) },
+            FullOverwriteProof { opaque_all_channels: false, ..FullOverwriteProof::fullscreen_opaque(rt_a, WHOLE, (2560, 1440)) },
+            FullOverwriteProof { no_depth_stencil_reject: false, ..FullOverwriteProof::fullscreen_opaque(rt_a, WHOLE, (2560, 1440)) },
+            FullOverwriteProof { no_shader_discard: false, ..FullOverwriteProof::fullscreen_opaque(rt_a, WHOLE, (2560, 1440)) },
+            FullOverwriteProof { fullscreen_or_title_clear: false, ..FullOverwriteProof::fullscreen_opaque(rt_a, WHOLE, (2560, 1440)) },
+            // Subresource proof covers only mip0, NOT WHOLE!
+            FullOverwriteProof::fullscreen_opaque(rt_a, mip0, (2560, 1440)),
+        ];
+        for bad in bad_proofs {
+            let mut d = RenderGraphDag::default();
+            let a = d.add_pass(PassKind::BarrierPass, &[PassAccess { dep: dep_a, kind: PassAccessKind::DiscardWrite }]);
+            let w = d.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_a, kind: PassAccessKind::Write }]);
+            d.add_full_overwrite(w, bad);
+            assert!(!d.is_discard_elidable(a, dep_a, 1, true), "bad proof {bad:?} must fail closed");
+        }
+
+        // 4. Intervening read on `rt_a` before overwrite -> fails closed!
+        let mut dag_read = RenderGraphDag::default();
+        let a = dag_read.add_pass(PassKind::BarrierPass, &[PassAccess { dep: dep_a, kind: PassAccessKind::DiscardWrite }]);
+        let _r = dag_read.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_a, kind: PassAccessKind::Read }]);
+        let w = dag_read.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_a, kind: PassAccessKind::Write }]);
+        dag_read.add_full_overwrite(w, FullOverwriteProof::fullscreen_opaque(rt_a, WHOLE, (2560, 1440)));
+        assert!(!dag_read.is_discard_elidable(a, dep_a, 1, true));
+
+        // 5. Same pass reads AND writes `rt_a` (e.g. blend/feedback) -> fails closed!
+        let mut dag_rw = RenderGraphDag::default();
+        let a = dag_rw.add_pass(PassKind::BarrierPass, &[PassAccess { dep: dep_a, kind: PassAccessKind::DiscardWrite }]);
+        let rw = dag_rw.add_pass(
+            PassKind::RenderPass,
+            &[
+                PassAccess { dep: dep_a, kind: PassAccessKind::Read },
+                PassAccess { dep: dep_a, kind: PassAccessKind::Write },
+            ],
+        );
+        dag_rw.add_full_overwrite(rw, FullOverwriteProof::fullscreen_opaque(rt_a, WHOLE, (2560, 1440)));
+        assert!(!dag_rw.is_discard_elidable(a, dep_a, 1, true));
+
+        // 6. Overlapping poolheap alias touched between acquire and overwrite -> fails closed!
+        let mut dag_alias = RenderGraphDag::default();
+        let a = dag_alias.add_pass(PassKind::BarrierPass, &[PassAccess { dep: dep_a, kind: PassAccessKind::DiscardWrite }]);
+        let _al = dag_alias.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_b_overlap, kind: PassAccessKind::Write }]);
+        let w = dag_alias.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_a, kind: PassAccessKind::Write }]);
+        dag_alias.add_full_overwrite(w, FullOverwriteProof::fullscreen_opaque(rt_a, WHOLE, (2560, 1440)));
+        assert!(!dag_alias.is_discard_elidable(a, dep_a, 1, true));
+
+        // 7. Partial write pass runs BEFORE full overwrite -> fails closed!
+        let mut dag_partial = RenderGraphDag::default();
+        let a = dag_partial.add_pass(PassKind::BarrierPass, &[PassAccess { dep: dep_a, kind: PassAccessKind::DiscardWrite }]);
+        let _partial = dag_partial.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_a, kind: PassAccessKind::Write }]);
+        let w = dag_partial.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_a, kind: PassAccessKind::Write }]);
+        dag_partial.add_full_overwrite(w, FullOverwriteProof::fullscreen_opaque(rt_a, WHOLE, (2560, 1440)));
+        assert!(!dag_partial.is_discard_elidable(a, dep_a, 1, true));
+
+        // 8. Escaping end of DAG without full overwrite -> fails closed!
+        let mut dag_esc = RenderGraphDag::default();
+        let a = dag_esc.add_pass(PassKind::BarrierPass, &[PassAccess { dep: dep_a, kind: PassAccessKind::DiscardWrite }]);
+        let _mid = dag_esc.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_b_disjoint, kind: PassAccessKind::Write }]);
+        assert!(!dag_esc.is_discard_elidable(a, dep_a, 1, true));
+
+        // 9. `evaluate_discard_elisions` updates the process-wide ledger cleanly (using a unique
+        // synthetic test class so it never interferes with other tests).
+        let unique_cls = Class {
+            format: 0xDEAD_BEEF,
+            extent: (1280, 720, 1),
+            mips: 1,
+            layers: 1,
+            layout_after: LAYOUT_RENDER_TARGET,
+        };
+        let dep_c = ResourceDep::texture(0x3000, WHOLE, committed_span(0x3000, 1, 1, WHOLE));
+        let mut dag_eval = RenderGraphDag::default();
+        let p_c0 = dag_eval.add_pass(PassKind::BarrierPass, &[PassAccess { dep: dep_c, kind: PassAccessKind::DiscardWrite }]);
+        let p_c1 = dag_eval.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_c, kind: PassAccessKind::Write }]);
+        dag_eval.add_full_overwrite(p_c1, FullOverwriteProof::fullscreen_opaque(0x3000, WHOLE, (1280, 720)));
+        let acq = DiscardAcquisition {
+            acq_pass: p_c0,
+            dep: dep_c,
+            class: unique_cls,
+            samples: 1,
+            clear_color_is_zero: true,
+        };
+        for _ in 0..super::super::discard_zero::DAG_PROOF_CONFIRM_COUNT {
+            assert_eq!(dag_eval.evaluate_discard_elisions(&[acq]), 1);
+        }
+        assert!(super::super::discard_zero::is_dag_proven_overwrite(&unique_cls));
+        // One failing evaluation (escaping DAG) permanently taints `unique_cls`!
+        let acq_esc = DiscardAcquisition { acq_pass: p_acq, dep: dep_a, class: unique_cls, samples: 1, clear_color_is_zero: true };
+        assert_eq!(dag_esc.evaluate_discard_elisions(&[acq_esc]), 0);
+        assert!(!super::super::discard_zero::is_dag_proven_overwrite(&unique_cls));
+        assert_ne!(cls_a, unique_cls);
     }
 }
