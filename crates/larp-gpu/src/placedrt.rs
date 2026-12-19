@@ -23,26 +23,71 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_UNORM,
 };
 
-/// Whether `LARP_COMMITTED_RT_PLACED_TEST` is on (Wave B.5 / D-OFF #3:
-/// auto-enabled on `low_vram()` NVIDIA GPUs `<= 10 GiB` where committed RTs
-/// can cost 3x VRAM, auto-disabled on `>= 12 GiB` where `texheap` headroom
-/// avoids extra init-queue clears; explicit `=1`/`=0` overrides).
+fn parse_env(val: Option<&str>) -> Option<bool> {
+    match val.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        Some("0" | "off" | "false" | "no") => Some(false),
+        _ => None,
+    }
+}
+
+/// Pure enable policy (`W12A-20a`, `47-clancy-larp 970adcc`, GPL-3.0-or-later):
+/// - Explicit `LARP_COMMITTED_RT_PLACED_TEST=0|1` always wins.
+/// - Auto-enabled on native Windows `NvidiaArch::Blackwell` even `>= 12 GiB`
+///   (NVIDIA 3x committed RT VRAM bug causing `E_OUTOFMEMORY` on 16 GB RTX 5070 Ti).
+/// - Auto-enabled on `low_vram()` NVIDIA GPUs (`<= 10 GiB`).
+/// - Disabled otherwise.
+#[inline]
+fn decide_enabled(
+    env: Option<&str>,
+    low_vram: bool,
+    is_nvidia: bool,
+    is_blackwell: bool,
+    on_wine: bool,
+) -> (bool, &'static str) {
+    match parse_env(env) {
+        Some(on) => (on, "LARP_COMMITTED_RT_PLACED_TEST set"),
+        None if !on_wine && is_nvidia && is_blackwell => {
+            (true, "native Windows NVIDIA Blackwell (RTX 50): on unless LARP_COMMITTED_RT_PLACED_TEST=0")
+        }
+        None if low_vram && is_nvidia => {
+            (true, "low-VRAM NVIDIA: on unless LARP_COMMITTED_RT_PLACED_TEST=0")
+        }
+        None => (false, "default off unless low-VRAM NVIDIA or native Windows Blackwell"),
+    }
+}
+
+/// Whether `LARP_COMMITTED_RT_PLACED_TEST` is on (`02-larpcity #3285`,
+/// `47-clancy-larp 970adcc`):
+/// - Auto-enabled on native Windows `NvidiaArch::Blackwell` even `>= 12 GiB`
+///   (mitigates NVIDIA's 3x committed RT VRAM bug),
+/// - Auto-enabled on `low_vram()` NVIDIA GPUs (`<= 10 GiB`),
+/// - Explicit `=0`/`=1` kill switch always wins.
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let env = std::env::var("LARP_COMMITTED_RT_PLACED_TEST").ok();
+    let Some(host) = crate::host::host_if_initialized() else {
+        return parse_env(env.as_deref()).unwrap_or(false);
+    };
     *ON.get_or_init(|| {
-        let on = match std::env::var("LARP_COMMITTED_RT_PLACED_TEST")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
-            Some("1" | "on" | "true" | "yes") => true,
-            Some("0" | "off" | "false" | "no") => false,
-            _ => crate::cardmem::low_vram() && crate::vendor::vendor() == crate::vendor::NVIDIA,
-        };
+        let is_nvidia = crate::vendor::vendor() == crate::vendor::NVIDIA;
+        let is_blackwell = is_nvidia
+            && (crate::vendor::classify_nvidia_device(crate::vendor::device())
+                == crate::vendor::NvidiaArch::Blackwell
+                || host.is_nvidia_blackwell());
+        let (on, why) = decide_enabled(
+            env.as_deref(),
+            crate::cardmem::low_vram(),
+            is_nvidia,
+            is_blackwell,
+            crate::host::on_wine(),
+        );
         if on {
             tracing::info!(
+                why,
                 "committed render targets (2D, one sample, R8G8B8A8_UNORM, _SRGB, B8G8R8A8_UNORM, \
                  R10G10B10A2_UNORM) placed in a heap of their own instead \
                  (LARP_COMMITTED_RT_PLACED_TEST, #3285)"
@@ -546,5 +591,22 @@ mod tests {
         assert_eq!(mips(&d), 12);
         (d.Width, d.Height) = (1, 1);
         assert_eq!(mips(&d), 1);
+    }
+
+    #[test]
+    fn blackwell_auto_enables_on_native_windows_with_kill_switch() {
+        // Native Windows Blackwell auto-enables even on >= 12 GiB (low_vram == false).
+        assert!(decide_enabled(None, false, true, true, false).0);
+        // Explicit kill switch =0 always wins even on Blackwell / low-VRAM.
+        assert!(!decide_enabled(Some("0"), false, true, true, false).0);
+        assert!(!decide_enabled(Some("off"), true, true, true, false).0);
+        // Wine does not auto-enable Blackwell placed RTs on >= 12 GiB.
+        assert!(!decide_enabled(None, false, true, true, true).0);
+        // Non-Blackwell >= 12 GiB stays off by default; low-VRAM NVIDIA stays on.
+        assert!(!decide_enabled(None, false, true, false, false).0);
+        assert!(decide_enabled(None, true, true, false, false).0);
+        // Non-NVIDIA stays off by default, unless explicitly set =1.
+        assert!(!decide_enabled(None, true, false, false, false).0);
+        assert!(decide_enabled(Some("1"), false, false, false, false).0);
     }
 }
