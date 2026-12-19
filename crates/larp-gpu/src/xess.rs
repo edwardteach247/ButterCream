@@ -148,11 +148,32 @@ pub fn prepare() -> Result<String, String> {
     PREPARED.get_or_init(load).clone()
 }
 
+fn result_name(result: i32) -> String {
+    let name = match result {
+        2 => "warning: old driver",
+        1 => "warning: nonexisting folder",
+        0 => "success",
+        -1 => "unsupported device",
+        -2 => "unsupported driver",
+        -3 => "uninitialized",
+        -4 => "invalid argument",
+        -5 => "device out of memory",
+        -6 => "device error",
+        -7 => "not implemented",
+        -8 => "invalid context",
+        -9 => "operation in progress",
+        -10 => "unsupported",
+        -11 => "cannot load library",
+        _ => "unknown error",
+    };
+    format!("{name} ({result})")
+}
+
 fn load() -> Result<String, String> {
     use windows_sys::Win32::System::LibraryLoader::{
         GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
     };
-    crate::host::host().ok_or("no host D3D12 device")?;
+    let host = crate::host::host().ok_or("no host D3D12 device")?;
     let folder = xess_dir().ok_or("LARP_XESS_PATH unset and no xess\\libxess.dll beside larp.exe")?;
     let path = format!(r"{}\libxess.dll", folder.trim_end_matches(['\\', '/']));
     let w = wide(&path);
@@ -188,6 +209,21 @@ fn load() -> Result<String, String> {
     } else {
         "?".to_owned()
     };
+    // Upfront probe (`68-hyperport` / `51-larp-battlemage` / `W12A-19b`):
+    // verify the host GPU/driver actually accepts a XeSS context during
+    // `prepare()` so unsupported devices fail fast and fall back cleanly
+    // (`XESS -> FSR -> OWN`) instead of failing every dispatch.
+    let mut probe: Handle = std::ptr::null_mut();
+    // SAFETY: live host D3D12 device and output context pointer.
+    let probed = unsafe { (api.create)(host.device.as_raw(), &mut probe) };
+    if probed < SUCCESS || probe.is_null() {
+        return Err(format!(
+            "XeSS {version} at {path} takes no context on this card ({})",
+            result_name(probed)
+        ));
+    }
+    // SAFETY: context just created by `xessD3D12CreateContext` above.
+    unsafe { (api.destroy)(probe) };
     let _ = VERSION.set(version.clone());
     let _ = API.set(api);
     Ok(format!("XeSS {version} at {path}"))
@@ -195,6 +231,11 @@ fn load() -> Result<String, String> {
 
 pub fn ready() -> bool {
     PREPARED.get().is_some_and(Result::is_ok)
+}
+
+/// Human-readable reason XeSS failed to initialize or probe, if any.
+pub(crate) fn unavailable_reason() -> Option<&'static str> {
+    PREPARED.get().and_then(|r| r.as_ref().err().map(String::as_str))
 }
 
 pub fn version() -> Option<String> {
@@ -216,7 +257,38 @@ struct RuntimeState {
 struct Runtime {
     state: Mutex<RuntimeState>,
     output: Size,
+    input_range: (Size, Size),
     built_flags: u32,
+}
+
+impl Runtime {
+    fn fits(&self, output: Size, render: Size) -> bool {
+        input_range_fits(self.output, self.input_range, output, render)
+    }
+}
+
+fn input_range_fits(built_output: Size, range: (Size, Size), output: Size, render: Size) -> bool {
+    built_output.x == output.x
+        && built_output.y == output.y
+        && (range.0.x..=range.1.x).contains(&render.x)
+        && (range.0.y..=range.1.y).contains(&render.y)
+}
+
+/// Picks the candidate XeSS quality preset whose `[min..=max]` input range
+/// contains `render` and whose `optimal` resolution is closest (L1 distance)
+/// to `render` (`51-larp-battlemage`, GPL-3.0-or-later).
+fn pick_closest_quality(
+    render: Size,
+    candidates: &[(i32, &'static str, Size, Size, Size)],
+) -> Option<(i32, &'static str, (Size, Size), Size)> {
+    candidates
+        .iter()
+        .copied()
+        .filter(|(_, _, _, min, max)| {
+            (min.x..=max.x).contains(&render.x) && (min.y..=max.y).contains(&render.y)
+        })
+        .min_by_key(|(_, _, opt, _, _)| opt.x.abs_diff(render.x) + opt.y.abs_diff(render.y))
+        .map(|(q, name, opt, min, max)| (q, name, (min, max), opt))
 }
 
 // SAFETY: XeSS context handle and scratch texture used under mutex.
@@ -332,16 +404,19 @@ fn init_flags(ctx_flags: u32, has_exposure: bool) -> u32 {
     if ctx_flags & FFX_MV_JITTERED != 0 {
         flags |= JITTERED_MV;
     }
-    if ctx_flags & FFX_HDR == 0 {
+    // XeSS auto-exposure is valid only for HDR inputs (`51-larp-battlemage 8372756`);
+    // setting `ENABLE_AUTOEXPOSURE` with `LDR_INPUT_COLOR` violates the XeSS spec.
+    let is_hdr = ctx_flags & FFX_HDR != 0;
+    if !is_hdr {
         flags |= LDR_INPUT_COLOR;
     }
-    if ctx_flags & FFX_AUTO_EXPOSURE != 0 || !has_exposure {
+    if is_hdr && (ctx_flags & FFX_AUTO_EXPOSURE != 0 || !has_exposure) {
         flags |= ENABLE_AUTOEXPOSURE;
     }
     flags
 }
 
-fn make(ctx: &Context, output: Size, flags: u32) -> Option<Arc<Runtime>> {
+fn make(ctx: &Context, output: Size, render_hint: Size, flags: u32) -> Option<Arc<Runtime>> {
     let api = API.get()?;
     let host = crate::host::host()?;
     let mut handle: Handle = std::ptr::null_mut();
@@ -352,29 +427,34 @@ fn make(ctx: &Context, output: Size, flags: u32) -> Option<Arc<Runtime>> {
         return None;
     }
     let render = Size {
-        x: ctx.max_render[0].max(1),
-        y: ctx.max_render[1].max(1),
+        x: render_hint.x.max(1),
+        y: render_hint.y.max(1),
     };
-    let fits = |q: i32| {
+    let mut candidates = Vec::with_capacity(QUALITIES.len());
+    for (q, name) in QUALITIES {
         let (mut best, mut least, mut most) = (Size::default(), Size::default(), Size::default());
         // SAFETY: live XeSS handle and output structs.
         let r = unsafe { (api.optimal)(handle, &output, q, &mut best, &mut least, &mut most) };
-        r == SUCCESS
-            && (least.x..=most.x).contains(&render.x)
-            && (least.y..=most.y).contains(&render.y)
-    };
-    let ratio = f64::from(output.x) / f64::from(render.x);
-    let (quality, name) = QUALITIES
-        .into_iter()
-        .find(|&(q, _)| fits(q))
+        if r == SUCCESS {
+            candidates.push((q, name, best, least, most));
+        }
+    }
+    let (quality, name, input_range) = pick_closest_quality(render, &candidates)
+        .map(|(q, name, range, _)| (q, name, range))
         .unwrap_or_else(|| {
+            let ratio = f64::from(output.x) / f64::from(render.x.max(ctx.max_render[0].max(1)));
             let by_ratio = [1.0, 1.2, 1.3, 1.5, 1.7, 2.0, 3.0];
             let i = by_ratio
                 .iter()
                 .enumerate()
                 .min_by(|a, b| (a.1 - ratio).abs().total_cmp(&(b.1 - ratio).abs()))
                 .map_or(5, |(i, _)| i);
-            QUALITIES[i]
+            let (q, name) = QUALITIES[i];
+            let range = candidates
+                .iter()
+                .find(|(cq, ..)| *cq == q)
+                .map_or((render, render), |&(_, _, _, min, max)| (min, max));
+            (q, name, range)
         });
     let init = InitParams {
         output,
@@ -401,7 +481,9 @@ fn make(ctx: &Context, output: Size, flags: u32) -> Option<Arc<Runtime>> {
         version = VERSION.get().map_or("?", String::as_str),
         quality = name,
         output = format_args!("{}x{}", output.x, output.y),
-        max_render = format_args!("{}x{}", render.x, render.y),
+        render = format_args!("{}x{}", render.x, render.y),
+        min_input = format_args!("{}x{}", input_range.0.x, input_range.0.y),
+        max_input = format_args!("{}x{}", input_range.1.x, input_range.1.y),
         flags = format_args!("{flags:#x}"),
         "XeSS: the upscaler context made"
     );
@@ -414,6 +496,7 @@ fn make(ctx: &Context, output: Size, flags: u32) -> Option<Arc<Runtime>> {
             sanitizer: None,
         }),
         output,
+        input_range,
         built_flags: flags,
     }))
 }
@@ -911,17 +994,20 @@ pub(crate) fn dispatch(ctx: &Context, desc: *const u8, title_list: This) -> u32 
         let host_exposure = crate::dlss::input_resource(list, named[EXPOSURE]);
         let host_output = crate::dlss::output_resource(list, named[OUTPUT]);
         let desired_flags = init_flags(ctx.flags, host_exposure.is_some());
+        let render_size = Size {
+            x: render[0].max(1),
+            y: render[1].max(1),
+        };
         let selected: Option<(Arc<Runtime>, bool)> = {
             let mut held = ctx.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            if held
-                .as_ref()
-                .is_none_or(|m| m.current.output.x != output.x || m.current.output.y != output.y)
-            {
-                *held = make(ctx, output, desired_flags).map(ExposureModes::new);
+            if held.as_ref().is_none_or(|m| !m.current.fits(output, render_size)) {
+                // Output size changed OR DRS moved `render` outside the active preset's
+                // `[min..=max]` input range: rebuild context and force `reset = true`.
+                *held = make(ctx, output, render_size, desired_flags).map(ExposureModes::new);
                 held.as_ref().map(|m| (Arc::clone(&m.current), true))
             } else if let Some(modes) = held.as_mut() {
                 modes
-                    .select(desired_flags, |r| r.built_flags, |f| make(ctx, output, f))
+                    .select(desired_flags, |r| r.built_flags, |f| make(ctx, output, render_size, f))
                     .map(|switched| (Arc::clone(&modes.current), switched))
             } else {
                 None
@@ -1147,5 +1233,45 @@ mod tests {
         for on in [0.05, 0.3, 1.0] {
             assert!(should_record_xess_sharpen(on));
         }
+    }
+
+    #[test]
+    fn ldr_never_enables_autoexposure_and_drs_input_range_triggers_rebuild() {
+        let ldr_auto = init_flags(FFX_DISPLAY_RESOLUTION_MV | FFX_AUTO_EXPOSURE, true);
+        assert_eq!(ldr_auto, HIGH_RES_MV | LDR_INPUT_COLOR);
+        assert_eq!(ldr_auto & ENABLE_AUTOEXPOSURE, 0);
+
+        let ldr_no_exp = init_flags(0, false);
+        assert_eq!(ldr_no_exp, LDR_INPUT_COLOR);
+        assert_eq!(ldr_no_exp & ENABLE_AUTOEXPOSURE, 0);
+
+        let hdr_with_exp = init_flags(FFX_HDR, true);
+        assert_eq!(hdr_with_exp & ENABLE_AUTOEXPOSURE, 0);
+        assert_eq!(hdr_with_exp & LDR_INPUT_COLOR, 0);
+
+        let hdr_no_exp = init_flags(FFX_HDR, false);
+        assert_eq!(hdr_no_exp, ENABLE_AUTOEXPOSURE);
+
+        let out = Size { x: 2560, y: 1440 };
+        let range = (Size { x: 1280, y: 720 }, Size { x: 1706, y: 960 });
+        assert!(input_range_fits(out, range, out, Size { x: 1280, y: 720 }));
+        assert!(input_range_fits(out, range, out, Size { x: 1706, y: 960 }));
+        assert!(!input_range_fits(out, range, out, Size { x: 1264, y: 711 }));
+        assert!(!input_range_fits(out, range, out, Size { x: 1920, y: 1080 }));
+        assert!(!input_range_fits(out, range, Size { x: 1920, y: 1080 }, Size { x: 1440, y: 810 }));
+
+        let candidates = [
+            (103, "quality", Size { x: 1706, y: 960 }, Size { x: 1280, y: 720 }, Size { x: 1920, y: 1080 }),
+            (102, "balanced", Size { x: 1506, y: 847 }, Size { x: 1280, y: 720 }, Size { x: 1706, y: 960 }),
+            (101, "performance", Size { x: 1280, y: 720 }, Size { x: 854, y: 480 }, Size { x: 1506, y: 847 }),
+        ];
+        let picked = pick_closest_quality(Size { x: 1488, y: 837 }, &candidates).expect("matches balanced");
+        assert_eq!(picked.0, 102);
+        assert_eq!(picked.1, "balanced");
+        assert!(pick_closest_quality(Size { x: 640, y: 360 }, &candidates).is_none());
+
+        assert!(result_name(-1).contains("unsupported device"));
+        assert!(result_name(-2).contains("unsupported driver"));
+        assert!(result_name(0).contains("success"));
     }
 }
