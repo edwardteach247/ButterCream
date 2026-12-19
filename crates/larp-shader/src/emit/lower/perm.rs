@@ -210,32 +210,79 @@ impl Lower<'_> {
     }
 
     /// `regs[m0]`, or 0 when `M0` names no register of `regs` (`v_movrels_b32`): a tree of selects
-    /// on `M0`'s bits, `log2(regs.len())` deep, rather than a linear compare-and-select chain.
+    /// on `M0`'s bits, `log2(active.len())` deep, rather than a linear compare-and-select chain.
+    ///
+    /// Adapted from `02-larpcity b55d47b43` (`#309`), using ButterCreme's `Module::umax` in place
+    /// of `known_u32_max`.
     pub(super) fn indexed_read(&mut self, c: usize, m0: V, regs: Vec<V>) -> V {
-        let zero = self.s.m.i32(0);
-        if regs.is_empty() {
-            return zero;
-        }
-        let levels = regs.len().next_power_of_two().trailing_zeros();
-        let (mut level, one) = (regs, self.s.m.i32(1));
-        for bit in 0..levels {
-            let at = self.s.m.i32(bit);
-            let shifted = self.s.m.bin(c, Bin::LShr, m0, at);
-            let low = self.s.m.bin(c, Bin::And, shifted, one);
-            let set = self.s.m.cmp(c, pred::NE, low, zero);
-            level = level
-                .chunks(2)
-                .map(|pair| {
-                    let hi = pair.get(1).copied().unwrap_or(zero);
-                    self.s.m.select(c, set, hi, pair[0])
-                })
-                .collect();
-        }
-        // Past the last power of two the tree covers: no register.
-        let span = self.s.m.i32(1 << levels);
-        let within = self.s.m.cmp(c, pred::IULT, m0, span);
-        self.s.m.select(c, within, level[0], zero)
+        emit_indexed_read(&mut self.s.m, c, m0, regs)
     }
+}
+
+/// Pure `indexed_read` IR builder (`02-larpcity #309`):
+/// - Constant `M0` selects `regs[k]` (or `0` when out of range) directly.
+/// - Dynamic `M0` truncates `regs` to `min(regs.len(), umax(m0) + 1)` reachable elements, tests
+///   `(m0 & (1 << bit)) != 0` without shifts, and skips selects whose two arms match.
+/// - Because the tree pads missing high leaves with `0` up to `span = 1 << levels`, when
+///   `levels < 32` and `umax(m0) < span` every reachable `M0` lands inside `0..span` (either a
+///   kept register or zero padding), so omitting the trailing `m0 < span` guard is exact; when
+///   `levels == 32`, `0..2^32` covers every `u32`.
+pub(super) fn emit_indexed_read(
+    m: &mut super::super::bitcode::Module,
+    c: usize,
+    m0: V,
+    regs: Vec<V>,
+) -> V {
+    let zero = m.i32(0);
+    if regs.is_empty() {
+        return zero;
+    }
+    if let Some((_, k)) = m.int_k(m0) {
+        return usize::try_from(k)
+            .ok()
+            .and_then(|idx| regs.get(idx))
+            .copied()
+            .unwrap_or(zero);
+    }
+    let mut memo = std::collections::HashMap::new();
+    let max_m0 = m.umax(m0, &mut memo, 0).min(u64::from(u32::MAX)) as u32;
+    let max_m0_usize = usize::try_from(max_m0).unwrap_or(usize::MAX);
+    let active = regs.len().min(max_m0_usize.saturating_add(1));
+    let mut level = regs;
+    level.truncate(active);
+    let levels = level.len().next_power_of_two().trailing_zeros();
+    for bit in 0..levels {
+        let mut set = None;
+        level = level
+            .chunks(2)
+            .map(|pair| {
+                let hi = pair.get(1).copied().unwrap_or(zero);
+                if pair[0] == hi {
+                    pair[0]
+                } else {
+                    let cond = *set.get_or_insert_with(|| {
+                        let mask = m.i32(1u32 << bit);
+                        let masked = m.bin(c, Bin::And, m0, mask);
+                        m.cmp(c, pred::NE, masked, zero)
+                    });
+                    m.select(c, cond, hi, pair[0])
+                }
+            })
+            .collect();
+    }
+    // Past the last power of two the tree covers: no register.
+    let Some(span) = 1u32.checked_shl(levels) else {
+        return level[0];
+    };
+    if max_m0 < span {
+        return level[0];
+    }
+    if level[0] == zero {
+        return zero;
+    }
+    let span = m.i32(span);
+    let within = m.cmp(c, pred::IULT, m0, span);
+    m.select(c, within, level[0], zero)
 }
 
 #[cfg(test)]
@@ -256,5 +303,56 @@ mod tests {
         for p in 13..=255u32 {
             assert_eq!(byte(p), Byte::Ones);
         }
+    }
+
+    #[test]
+    fn indexed_read_folds_constants_bounds_and_identical_arms() {
+        use super::super::super::bitcode::{Bin, Module};
+        use super::emit_indexed_read;
+
+        let mut m = Module::default();
+        let c = m.new_block();
+        let i32t = m.int(32);
+        let ptr = m.global("src", i32t, 3);
+        let r0 = m.load(c, ptr);
+        let r1 = m.load(c, ptr);
+        let r2 = m.load(c, ptr);
+        let r3 = m.load(c, ptr);
+        let raw_m0 = m.load(c, ptr);
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k2 = m.i32(2);
+        let k3 = m.i32(3);
+        let k9 = m.i32(9);
+
+        // Empty list and constant M0 (in-range and OOB) emit zero instructions.
+        let before = m.inst_count();
+        assert_eq!(emit_indexed_read(&mut m, c, raw_m0, Vec::new()), k0);
+        assert_eq!(emit_indexed_read(&mut m, c, k2, vec![r0, r1, r2, r3]), r2);
+        assert_eq!(emit_indexed_read(&mut m, c, k9, vec![r0, r1, r2, r3]), k0);
+        assert_eq!(m.inst_count(), before);
+
+        // Bounded M0 (0..=3) over identical registers folds away every select and bounds check.
+        let bounded3 = m.bin(c, Bin::And, raw_m0, k3);
+        let before = m.inst_count();
+        assert_eq!(emit_indexed_read(&mut m, c, bounded3, vec![r0, r0, r0, r0]), r0);
+        assert_eq!(m.inst_count(), before);
+
+        // Bounded M0 (0..=1) truncates unreachable high regs and omits the trailing span guard,
+        // emitting strictly fewer instructions than an unbounded M0 over the same list.
+        let bounded1 = m.bin(c, Bin::And, raw_m0, k1);
+        let before_b = m.inst_count();
+        let _ = emit_indexed_read(&mut m, c, bounded1, vec![r0, r1, r2, r3]);
+        let delta_b = m.inst_count() - before_b;
+
+        let before_u = m.inst_count();
+        let _ = emit_indexed_read(&mut m, c, raw_m0, vec![r0, r1, r2, r3]);
+        let delta_u = m.inst_count() - before_u;
+        assert!(delta_b > 0 && delta_b < delta_u, "bounded={delta_b} unbounded={delta_u}");
+
+        // Unbounded M0 over identical registers keeps only the trailing span compare + select.
+        let before_dup = m.inst_count();
+        let _ = emit_indexed_read(&mut m, c, raw_m0, vec![r0, r0]);
+        assert_eq!(m.inst_count() - before_dup, 2);
     }
 }
