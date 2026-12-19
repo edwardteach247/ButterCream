@@ -98,8 +98,9 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
         let text = o.wanted.map_or("default", |i| o.def.choices[i].text);
         out.push(entry(SETTINGS_SECTION, o.def.key, text));
     }
-    if let Some(style) = menu::value(s, "style") {
-        out.push(entry(MENU_SECTION, "style", style));
+    // ButterCreme uses only the fullscreen F10 menu; never export Classic F10.
+    if menu::value(s, "style").is_some() {
+        out.push(entry(MENU_SECTION, "style", "new"));
     }
     out.push(entry(MENU_SECTION, "see", menu::see(s).to_string()));
     if menu::value(s, "console").is_some() {
@@ -310,7 +311,10 @@ pub fn plan(lines: &[Line]) -> Plan {
             },
             MENU_SECTION => match l.key.as_str() {
                 "style" => match l.value.to_ascii_lowercase().as_str() {
-                    "classic" => plan.menu.push(MenuSet::Style { classic: true }),
+                    "classic" => plan.skipped.push((
+                        name,
+                        "Classic F10 menu is removed; keeping fullscreen ButterCreme F10".to_owned(),
+                    )),
                     "new" => plan.menu.push(MenuSet::Style { classic: false }),
                     _ => not_a_value(&mut plan, &name, &l.value),
                 },
@@ -383,6 +387,7 @@ pub struct Outcome {
     pub skipped: Vec<(String, String)>,
     pub ignored: usize,
     pub restart: bool,
+    pub conflicts: Vec<larp_gpu::overlay::panels::ConflictKind>,
 }
 
 impl Outcome {
@@ -393,13 +398,58 @@ impl Outcome {
         } else {
             ""
         };
+        let conflict_note = if self.conflicts.is_empty() {
+            String::new()
+        } else {
+            format!(" {} conflict(s) detected.", self.conflicts.len())
+        };
         format!(
-            "Imported {} setting(s) ({} skipped, {} ignored).{suffix}",
+            "Imported {} setting(s) ({} skipped, {} ignored).{suffix}{conflict_note}",
             self.applied,
             self.skipped.len(),
             self.ignored
         )
     }
+}
+
+fn eval_conflict_inputs(
+    upscaler: Option<&str>,
+    ray_reconstruction: Option<&str>,
+    frame_rate: Option<&str>,
+    frame_generation: Option<&str>,
+) -> (bool, bool, Option<u32>, u32) {
+    let upscaler_is_dlss = matches!(upscaler, Some("dlss" | "dlss-rr"));
+    let upscaler_is_fsr = matches!(upscaler, Some("fsr"));
+    // AMD FSR Ray Regeneration (`ray_reconstruction = fsr` with `upscaler = fsr`) is valid;
+    // flag a mismatch when RR is active without a matching denoiser upscaler.
+    let rr_mismatch_candidate = match ray_reconstruction {
+        Some("off") | None => false,
+        Some("fsr") => !upscaler_is_fsr,
+        Some(_) => true,
+    };
+    let fps_cap = frame_rate.and_then(|s| s.trim().parse::<u32>().ok());
+    let fg_factor = match frame_generation {
+        Some("2x") => 2,
+        Some("3x") => 3,
+        Some("4x") => 4,
+        Some("5x") => 5,
+        Some("6x") => 6,
+        _ => 1,
+    };
+    (rr_mismatch_candidate, upscaler_is_dlss, fps_cap, fg_factor)
+}
+
+fn state_conflict_inputs(s: &State) -> (bool, bool, Option<u32>, u32) {
+    let pick_text = |key: &str| -> Option<&str> {
+        let opt = s.opts.iter().find(|o| o.def.key == key)?;
+        opt.wanted.map(|idx| opt.def.choices[idx].text)
+    };
+    eval_conflict_inputs(
+        pick_text("upscaler"),
+        pick_text("ray_reconstruction"),
+        pick_text("frame_rate"),
+        pick_text("frame_generation"),
+    )
 }
 
 fn start_needs_restart(key: &str) -> bool {
@@ -411,11 +461,14 @@ fn defer_bulk_import(def: &larp_game::settings::Setting, when: When) -> bool {
         || (def.target.in_block() && (def.page == Page::Untested || matches!(when, When::Reset)))
 }
 
-/// Applies a validated [`Plan`] to `State`, writing `settings.ini` once atomically.
+/// Applies a validated [`Plan`] to `State`, writing `settings.ini` once atomically,
+/// recording changed settings for 5 s Undo (`panels::push_undo_toast`), and surfacing
+/// any settings conflicts (`panels::detect_conflicts` / `show_first_conflict_banner`).
 pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
     let mut applied = 0;
     let mut restart = false;
     let mut dirty_file = false;
+    let mut previous: Vec<(String, String)> = Vec::new();
     for (i, pick) in std::mem::take(&mut plan.settings) {
         let Some(opt) = s.opts.get(i) else {
             plan.skipped
@@ -442,6 +495,8 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
         let changed = opt.wanted != pick;
         let when = opt.when(s.live);
         if changed {
+            let prev_text = opt.wanted.map_or("default", |idx| def.choices[idx].text);
+            previous.push((def.key.to_owned(), prev_text.to_owned()));
             let text = pick.map_or("default", |idx| def.choices[idx].text);
             s.file.set(def.key, text, def.page);
             if s.sync.active() {
@@ -459,8 +514,8 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
                 opt.queued = Some(pick);
                 super::QUEUED.store(true, std::sync::atomic::Ordering::Release);
             }
+            applied += 1;
         }
-        applied += 1;
     }
     if dirty_file
         && s.writable
@@ -471,10 +526,17 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
     }
     for set in std::mem::take(&mut plan.menu) {
         match set {
-            MenuSet::Style { classic } => {
-                menu::set_value(s, "style", Some(if classic { "classic" } else { "new" }));
+            MenuSet::Style { .. } => {
+                // Always keep fullscreen ButterCreme F10; never switch to Classic F10.
+                menu::set_value(s, "style", Some("new"));
+                applied += 1;
             }
-            MenuSet::See(v) => menu::set_see(s, v),
+            MenuSet::See(v) => {
+                if menu::see(s) != v {
+                    menu::set_see(s, v);
+                    applied += 1;
+                }
+            }
             MenuSet::Console { series_s } => {
                 if menu::console_fixed() {
                     plan.skipped.push((
@@ -486,10 +548,10 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
                 if menu::series_s(s) != series_s {
                     menu::switch_console(s);
                     restart = true;
+                    applied += 1;
                 }
             }
         }
-        applied += 1;
     }
     for (i, v) in std::mem::take(&mut plan.starts) {
         let key = STARTS[i].key;
@@ -503,8 +565,8 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
         if extra::current(s, i) != v {
             extra::set(s, i, v);
             restart |= start_needs_restart(key);
+            applied += 1;
         }
-        applied += 1;
     }
     let c = std::mem::take(&mut plan.controls);
     if let Some(enabled) = c.enabled {
@@ -553,12 +615,84 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
                 .push((format!("{CONTROLS_SECTION}.keyboard_layout"), e)),
         }
     }
+    let (rr_on, upscaler_is_dlss, fps_cap, fg_factor) = state_conflict_inputs(s);
+    let conflicts = larp_gpu::overlay::panels::detect_conflicts(
+        rr_on,
+        upscaler_is_dlss,
+        fps_cap,
+        fg_factor,
+    );
+    if !conflicts.is_empty() {
+        for &c in &conflicts {
+            tracing::warn!(conflict = c.title(), why = c.why(), "settings import conflict detected");
+        }
+        let _ = larp_gpu::overlay::panels::show_first_conflict_banner(
+            rr_on,
+            upscaler_is_dlss,
+            fps_cap,
+            fg_factor,
+        );
+    } else if !previous.is_empty() {
+        larp_gpu::overlay::panels::push_undo_toast(
+            format!("Imported {} setting(s)", previous.len()),
+            previous,
+        );
+    }
     Outcome {
         applied,
         skipped: plan.skipped,
         ignored: plan.ignored.len(),
         restart,
+        conflicts,
     }
+}
+
+/// Reverts the most recent imported settings batch if its 5 s Undo toast is still active
+/// (`W11E+-1-wire`), returning the number of restored settings.
+pub fn revert_last_import() -> Result<usize, String> {
+    let Some(entry) = larp_gpu::overlay::panels::take_undo_toast() else {
+        return Ok(0);
+    };
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return Err("settings are not initialized".to_owned());
+    };
+    let mut restored = 0usize;
+    let mut dirty = false;
+    for (key, prev_value) in entry.previous {
+        let Some(i) = SETTINGS.iter().position(|d| d.key == key) else {
+            continue;
+        };
+        let Some(pick) = parse_choice(&SETTINGS[i], &prev_value) else {
+            continue;
+        };
+        let def = s.opts[i].def;
+        let when = s.opts[i].when(s.live);
+        if s.opts[i].wanted != pick {
+            let text = pick.map_or("default", |idx| def.choices[idx].text);
+            s.file.set(def.key, text, def.page);
+            if s.sync.active() {
+                s.sync.record(def.key, text);
+            }
+            dirty = true;
+            let opt = &mut s.opts[i];
+            opt.wanted = pick;
+            if !defer_bulk_import(def, when) {
+                if !def.target.in_block() {
+                    opt.running = pick;
+                    ours(def.target, pick.map(|idx| def.choices[idx].value));
+                } else {
+                    opt.queued = Some(pick);
+                    super::QUEUED.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+            restored += 1;
+        }
+    }
+    if dirty && s.writable {
+        save(&s.path, &s.file.text()).map_err(|e| e.to_string())?;
+    }
+    Ok(restored)
 }
 
 /// Returns `path` normalized to an absolute path without a Windows `\\?\` prefix.
@@ -660,5 +794,28 @@ mod tests {
         assert!(parse("[larp-settings]\nformat = larp-settings\nversion = 0\n").is_err());
         assert!(parse("[larp-settings]\nformat = larp-settings\nversion = 99\n").is_err());
         assert!(parse("[larp-settings]\nformat = other\nversion = 1\n").is_err());
+    }
+
+    #[test]
+    fn classic_f10_is_never_imported_and_conflicts_are_detected() {
+        use larp_gpu::overlay::panels::{ConflictKind, detect_conflicts};
+
+        let text = "[larp-settings]\nformat = larp-settings\nversion = 1\n[menu]\nstyle = classic\n";
+        let lines = parse(text).expect("valid export");
+        let p = plan(&lines);
+        assert!(p.menu.is_empty(), "style = classic must never queue Classic F10");
+        assert_eq!(p.skipped.len(), 1);
+        assert_eq!(p.skipped[0].0, "menu.style");
+
+        // Conflict evaluation flags 60 FPS + 3x FG and wronggpu/auto RR without DLSS,
+        // while allowing AMD FSR + FSR Ray Regeneration.
+        let (rr, dlss, cap, fg) = eval_conflict_inputs(Some("off"), Some("wronggpu"), Some("60"), Some("4x"));
+        assert_eq!(
+            detect_conflicts(rr, dlss, cap, fg),
+            vec![ConflictKind::RayReconstructionRequiresDlss, ConflictKind::Fixed60HighFg]
+        );
+        let (rr_fsr, dlss_fsr, cap_fsr, fg_fsr) =
+            eval_conflict_inputs(Some("fsr"), Some("fsr"), Some("120"), Some("2x"));
+        assert!(detect_conflicts(rr_fsr, dlss_fsr, cap_fsr, fg_fsr).is_empty());
     }
 }
