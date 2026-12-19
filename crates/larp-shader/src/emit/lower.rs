@@ -1634,6 +1634,28 @@ impl UniformJoins {
     }
 }
 
+// DXIL gives a packed pixel input register one interpolation mode.
+// After all reads are known, an unused float field can follow the live
+// channels without changing how any channel is evaluated (`02-larpcity #312`, `#276`).
+pub(super) fn match_unused_interpolation(inputs: &mut [SigElement]) {
+    for i in 0..inputs.len() {
+        let e = &inputs[i];
+        if e.usage != 0 || e.kind != 0 || e.comp != 9 || e.row.is_none() || e.interp == 0 {
+            continue;
+        }
+        let mut live = inputs.iter().filter(|v| v.row == e.row && v.usage != 0);
+        let Some(first) = live.next() else { continue };
+        let mode = first.interp;
+        if first.kind == 0
+            && first.comp == 9
+            && mode != 0
+            && live.all(|v| v.kind == 0 && v.comp == 9 && v.interp == mode)
+        {
+            inputs[i].interp = mode;
+        }
+    }
+}
+
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let details = super::by_hash::current_lowering();
     if details.reflections.is_none() {
@@ -2624,6 +2646,8 @@ pub(super) struct Lower<'a> {
     /// Post-divergent-loop LDS-backed reduction/scan scratch `(base_dword, width, per_block)`
     /// (`57-larp-more-better` `5c6340c`, W11D-4a).
     pub(super) scan: Option<(u32, u32, Vec<bool>)>,
+    /// Guest LDS dword allocation before translator wave-exchange scratch (`18-larpcity-neo #164`).
+    guest_lds_words: Option<u32>,
     /// Title LDS dword count paired with `GroupId`-derived IR values for OOB LDS clamping
     /// (`57-larp-more-better` `5c6340c`, W11D-4b).
     bounds: Option<(u32, HashSet<Value>)>,
@@ -3432,35 +3456,48 @@ pub(super) fn after_own_loops(st: &Structured) -> Option<Vec<bool>> {
     Some(after)
 }
 
-/// Fixed-point taint of IR values derived from `Input::GroupId(_)` through scalar/vector ALU
-/// and phis, used to clamp out-of-bounds group-indexed LDS accesses (`57-larp-more-better` `5c6340c`).
-pub(super) fn group_derived(p: &Program, io: &crate::io::Io) -> HashSet<Value> {
-    let mut found: HashSet<Value> = io
-        .inputs
-        .iter()
-        .filter(|(_, i)| matches!(i, crate::io::Input::GroupId(_)))
-        .map(|&(v, _)| v)
-        .collect();
+/// Def-use worklist taint of IR values derived from `Input::GroupId(_)` through scalar/vector
+/// ALU and phis, used to clamp out-of-bounds group-indexed LDS accesses (`57-larp-more-better`
+/// `5c6340c`, `18-larpcity-neo #164`). `EXEC` is control, not data.
+pub(super) fn group_derived(
+    p: &Program,
+    io: &crate::io::Io,
+    phi_at: &FxHashMap<Value, (usize, usize)>,
+    readers: &Readers,
+) -> HashSet<Value> {
+    let mut found = HashSet::new();
+    let mut work = Vec::new();
+    for &(v, ref input) in &io.inputs {
+        if matches!(input, crate::io::Input::GroupId(_)) && found.insert(v) {
+            work.push(v);
+        }
+    }
     let mask = |r: Reg| matches!(r, Reg::S(EXEC) | Reg::S(127));
-    let mut before = 0;
-    while !found.is_empty() && found.len() != before {
-        before = found.len();
-        for blk in &p.blocks {
-            for phi in &blk.phis {
-                if phi.args.iter().any(|a| found.contains(a)) {
-                    found.insert(phi.value);
+    while let Some(v) = work.pop() {
+        if let Some(phis) = readers.phis.get(&v) {
+            for &dst in phis {
+                if let Some(&(b, i)) = phi_at.get(&dst)
+                    && !mask(p.blocks[b].phis[i].reg)
+                    && found.insert(dst)
+                {
+                    work.push(dst);
                 }
             }
-            for inst in &blk.insts {
-                if matches!(inst.fields, Fields::Sop { .. } | Fields::Valu(_))
-                    && inst.reads.iter().any(|&(r, v)| !mask(r) && found.contains(&v))
-                {
-                    found.extend(
-                        inst.writes
-                            .iter()
-                            .filter(|&&(r, _)| !mask(r))
-                            .map(|&(_, v)| v),
-                    );
+        }
+        let Some(sites) = readers.insts.get(&v) else {
+            continue;
+        };
+        for &(b, i) in sites {
+            let inst = &p.blocks[b].insts[i];
+            if !matches!(inst.fields, Fields::Sop { .. } | Fields::Valu(_)) {
+                continue;
+            }
+            if !inst.reads.iter().any(|&(r, rv)| rv == v && !mask(r)) {
+                continue;
+            }
+            for &(reg, dst) in &inst.writes {
+                if !mask(reg) && found.insert(dst) {
+                    work.push(dst);
                 }
             }
         }
@@ -8832,6 +8869,7 @@ impl<'a> Lower<'a> {
         let mut gone_slot: Option<u32> = None;
         let mut gone_pp: (u32, u32, u32) = (1, 1, 0);
         let mut scan: Option<(u32, u32, Vec<bool>)> = None;
+        let mut guest_lds_words: Option<u32> = None;
         let mut bounds: Option<(u32, HashSet<Value>)> = None;
         let in_loop = &shared.in_loop[..];
         if let StageIo::Cs(cs) = x.native.io {
@@ -8841,7 +8879,8 @@ impl<'a> Lower<'a> {
             if let Some(own) = super::by_hash::current_lowering().own_barriers {
                 s.lds_dwords = s.lds_dwords.min(own);
             }
-            let derived = group_derived(p, x.io);
+            guest_lds_words = Some(s.lds_dwords);
+            let derived = group_derived(p, x.io, &shared.phi_at, &shared.readers);
             if !derived.is_empty() && s.lds_dwords > 0 {
                 bounds = Some((s.lds_dwords, derived));
             }
@@ -9431,6 +9470,7 @@ impl<'a> Lower<'a> {
             gone_slot,
             gone_own: None,
             scan,
+            guest_lds_words,
             bounds,
             span: None,
             live_guards: HashMap::new(),
@@ -10732,6 +10772,9 @@ impl<'a> Lower<'a> {
         let mut store_provenance = super::StoreProvenance::no_stores();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
+            if self.x.native.stage == HwStage::Ps {
+                match_unused_interpolation(&mut self.s.inputs);
+            }
             self.s
                 .finish_stage_with_stores(&mut store_provenance)
                 .map_err(|why| unsupported(0, why))?
@@ -15500,7 +15543,7 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
         }
-        if self.s.lds_dwords == 0 {
+        if self.guest_lds_words.unwrap_or(self.s.lds_dwords) == 0 {
             return Err("LDS the program does not allocate");
         }
         let a = self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0];
@@ -15534,7 +15577,11 @@ impl<'a> Lower<'a> {
             }
             let inside = title.map(|t| {
                 let (k, z) = (l.s.m.i32(t), l.s.m.i32(0));
-                let inside = l.s.m.cmp(c, pred::IULT, index, k);
+                let mut inside = l.s.m.cmp(c, pred::IULT, index, k);
+                if bytes != 0 {
+                    let ok = l.s.m.cmp(c, pred::IUGE, at, a);
+                    inside = l.s.m.bin(c, Bin::And, inside, ok);
+                }
                 index = l.s.m.select(c, inside, index, z);
                 inside
             });
@@ -29642,5 +29689,189 @@ mod w9d_phase2_tests {
                 "with USER_ZERO promoted CBV must add USER_ZERO to row 2:\n{ir_yes}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod match_unused_interp_tests {
+    use super::super::container::{self, Psv, SigElement};
+    use super::match_unused_interpolation;
+
+    fn input(col: u8, usage: u8, interp: u8) -> SigElement {
+        SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp,
+            row: Some(5),
+            col,
+            cols: 1,
+            usage,
+            half: false,
+        }
+    }
+
+    #[test]
+    fn unused_float_sibling_follows_only_a_consistent_live_mode() {
+        let mut fields = [input(0, 0, 2), input(3, 1, 1), input(2, 0, 2)];
+        match_unused_interpolation(&mut fields);
+        assert_eq!(fields.each_ref().map(|e| e.interp), [1, 1, 1]);
+
+        let mut conflict = [input(0, 1, 1), input(1, 1, 2), input(2, 0, 4)];
+        match_unused_interpolation(&mut conflict);
+        assert_eq!(conflict.each_ref().map(|e| e.interp), [1, 2, 4]);
+
+        let mut undefined_candidate = [input(0, 0, 0), input(3, 1, 1)];
+        match_unused_interpolation(&mut undefined_candidate);
+        assert_eq!(undefined_candidate.each_ref().map(|e| e.interp), [0, 1]);
+
+        let mut undefined_live = [input(0, 0, 2), input(3, 1, 0)];
+        match_unused_interpolation(&mut undefined_live);
+        assert_eq!(undefined_live.each_ref().map(|e| e.interp), [2, 0]);
+
+        let mut isolated = [
+            input(0, 0, 2),
+            SigElement { row: Some(6), ..input(1, 1, 1) },
+            SigElement { row: None, ..input(2, 0, 4) },
+        ];
+        match_unused_interpolation(&mut isolated);
+        assert_eq!(isolated.each_ref().map(|e| e.interp), [2, 1, 4]);
+    }
+
+    #[test]
+    fn integer_and_system_value_inputs_do_not_supply_float_interpolation() {
+        for (kind, comp) in [(0, 4), (0, 5), (1, 9), (3, 9)] {
+            let mut fields = [
+                input(0, 0, 2),
+                SigElement { kind, comp, ..input(1, 1, 1) },
+            ];
+            match_unused_interpolation(&mut fields);
+            assert_eq!(fields[0].interp, 2, "kind={kind}, comp={comp}");
+            assert_eq!(fields[1].interp, 1, "kind={kind}, comp={comp}");
+        }
+
+        for (kind, comp) in [(1, 9), (0, 4), (0, 5)] {
+            let mut unread = [
+                SigElement { kind, comp, ..input(0, 0, 2) },
+                input(1, 1, 1),
+            ];
+            match_unused_interpolation(&mut unread);
+            assert_eq!(unread[0].interp, 2, "kind={kind}, comp={comp}");
+            assert_eq!(unread[1].interp, 1, "kind={kind}, comp={comp}");
+        }
+    }
+
+    #[test]
+    fn packed_interpolation_survives_signature_and_psv0_serialization() {
+        let mut fields = [input(0, 0, 2), input(3, 1, 1), input(2, 0, 2)];
+        let isg1_before = container::signature(&fields, true);
+        match_unused_interpolation(&mut fields);
+        assert_eq!(fields.each_ref().map(|e| e.interp), [1, 1, 1]);
+
+        let isg1 = container::signature(&fields, true);
+        assert_eq!(isg1, isg1_before);
+        let parsed = super::super::signature(&isg1).expect("ISG1 round-trip");
+        assert_eq!(
+            parsed
+                .iter()
+                .map(|e| (e.row, e.col, e.cols, e.kind, e.comp, ((1u8 << e.cols) - 1) << e.col))
+                .collect::<Vec<_>>(),
+            [
+                (Some(5), 0, 1, 0, 9, 1),
+                (Some(5), 3, 1, 0, 9, 8),
+                (Some(5), 2, 1, 0, 9, 4),
+            ],
+        );
+
+        let psv0 = container::psv(&Psv {
+            stage: 0,
+            flag: false,
+            inputs: &fields,
+            outputs: &[],
+            prims: &[],
+            mesh: None,
+            geometry: None,
+            bindings: &[],
+            threads: [0; 3],
+            wave_size: None,
+            view_id: None,
+            sm_minor: 6,
+        });
+        let interps = super::super::psv_interps(&psv0, true).expect("PSV0 round-trip");
+        assert_eq!(interps.get(&(true, 5, 0, 0)), Some(&1));
+        assert_eq!(interps.get(&(true, 5, 3, 0)), Some(&1));
+        assert_eq!(interps.get(&(true, 5, 2, 0)), Some(&1));
+    }
+}
+
+#[cfg(test)]
+mod group_lds_bounds_tests {
+    use std::collections::{HashMap, HashSet};
+
+    use super::{FxHashMap, Readers, group_derived};
+    use crate::io::{Input, Io};
+    use crate::ir::{Block, EXEC, Exit, Inst, Phi, Program, Reg, Value};
+
+    fn mk_vmov(reads: Vec<(Reg, Value)>, writes: Vec<(Reg, Value)>) -> Inst {
+        let bytes: Vec<u8> = [0x7E02_0200u32, 0xBF81_0000u32]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let machine = crate::gfx10::decode(&bytes)
+            .expect("decode v_mov")
+            .into_iter()
+            .next()
+            .expect("v_mov");
+        let fields = machine.fields(false);
+        Inst { machine, fields, reads, writes }
+    }
+
+    #[test]
+    fn group_derived_worklist_follows_data_and_phis_but_skips_exec() {
+        let (v_gid, v_alu, v_phi, v_exec, v_after_exec) =
+            (Value(0), Value(1), Value(2), Value(3), Value(4));
+        let p = Program {
+            wave64: false,
+            vgprs: 4,
+            inputs: vec![(Reg::S(0), v_gid)],
+            blocks: vec![Block {
+                offset: 0,
+                preds: Vec::new(),
+                phis: vec![Phi { reg: Reg::V(2), value: v_phi, args: vec![v_alu] }],
+                insts: vec![
+                    mk_vmov(vec![(Reg::S(0), v_gid)], vec![(Reg::V(1), v_alu)]),
+                    mk_vmov(vec![(Reg::S(0), v_gid)], vec![(Reg::S(EXEC), v_exec)]),
+                    mk_vmov(vec![(Reg::S(EXEC), v_exec)], vec![(Reg::V(3), v_after_exec)]),
+                ],
+                exit: Exit::End,
+            }],
+        };
+        let io = Io {
+            inputs: vec![(v_gid, Input::GroupId(0))],
+            interps: Vec::new(),
+            exports: Vec::new(),
+            initialized_sgprs: None,
+        };
+        let mut phi_at = FxHashMap::default();
+        phi_at.insert(v_phi, (0, 0));
+        let mut phis = FxHashMap::default();
+        phis.insert(v_alu, vec![v_phi]);
+        let mut insts = FxHashMap::default();
+        insts.insert(v_gid, vec![(0, 0), (0, 1)]);
+        insts.insert(v_exec, vec![(0, 2)]);
+        let readers = Readers {
+            phis,
+            insts,
+            taken: HashMap::new(),
+            loaded_uses: FxHashMap::default(),
+            sampler_loads: HashSet::new(),
+        };
+        let derived = group_derived(&p, &io, &phi_at, &readers);
+        assert!(derived.contains(&v_gid));
+        assert!(derived.contains(&v_alu));
+        assert!(derived.contains(&v_phi));
+        assert!(!derived.contains(&v_exec));
+        assert!(!derived.contains(&v_after_exec));
     }
 }
