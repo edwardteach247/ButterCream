@@ -20,8 +20,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{AcqRel, Acquire, Relax
 
 use super::{
     ACCESS_COPY_SOURCE, ACCESS_RTAS_READ, ACCESS_RTAS_WRITE, ACCESS_SHADER_RESOURCE,
-    ACCESS_UNORDERED_ACCESS, Global, SYNC_ALL_SHADING, SYNC_BUILD_RTAS, SYNC_COMPUTE_SHADING,
-    SYNC_COPY, SYNC_COPY_RTAS, SYNC_RAYTRACING,
+    ACCESS_UNORDERED_ACCESS, Global, SYNC_ALL, SYNC_ALL_SHADING, SYNC_BUILD_RTAS,
+    SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_COPY_RTAS, SYNC_RAYTRACING,
 };
 use crate::host::HostList;
 
@@ -95,32 +95,55 @@ const C_RANGES: usize = 4;
 const C_SETTLED: usize = 5;
 static C: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
-/// Scoped enhanced global barrier emitted when a held RT build batch settles
-/// (LarpCeption `a521335` `rt_post_global(is_compute_list)` + Atlas Loom C50A/C67A).
-///
-/// On a Direct list (`!is_compute_list`), `SYNC_ALL_SHADING` is always included so
-/// pixel/vertex shaders performing inline `RayQuery` or reading the positions pool
-/// observe TLAS/BLAS updates. On a Compute list (`is_compute_list`), only compute
-/// shading is included (D3D12 rejects graphics sync bits on compute lists).
-pub(crate) fn post_global(syncs: [u32; 2], is_compute_list: bool) -> Global {
-    let shading = if is_compute_list {
-        SYNC_COMPUTE_SHADING | SYNC_RAYTRACING
+/// Builds the raw pre-narrowing post-build RTAS global barrier while keeping
+/// `SYNC_ALL` strictly normalized (never OR-ing `SYNC_ALL` with narrower bits).
+#[inline]
+fn raw_post_global(syncs: [u32; 2], is_compute_list: bool) -> Global {
+    let before = if (syncs[0] & SYNC_ALL) != 0 {
+        SYNC_ALL
     } else {
-        SYNC_ALL_SHADING
+        syncs[0] | SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COMPUTE_SHADING
     };
-    let mut after = syncs[1] | shading | SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COPY;
-    if is_compute_list {
-        after &= !SYNC_ALL_SHADING;
-    }
+    let after = if (syncs[1] & SYNC_ALL) != 0 {
+        SYNC_ALL
+    } else {
+        let shading = if is_compute_list {
+            SYNC_COMPUTE_SHADING | SYNC_RAYTRACING
+        } else {
+            SYNC_ALL_SHADING | SYNC_RAYTRACING
+        };
+        let mut a = syncs[1] | shading | SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COPY;
+        if is_compute_list {
+            a &= !SYNC_ALL_SHADING;
+        }
+        a
+    };
     Global {
-        sync: [
-            syncs[0] | SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COMPUTE_SHADING,
-            after,
-        ],
+        sync: [before, after],
         access: [
             ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS,
             ACCESS_RTAS_READ | ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS | ACCESS_COPY_SOURCE,
         ],
+    }
+}
+
+/// Scoped enhanced global barrier emitted when a held RT build batch settles
+/// (LarpCeption `a521335` `rt_post_global(is_compute_list)` + Atlas Loom C50A/C67A),
+/// routed through [`super::graph::narrow_rtas_sync`] (`V5-D3`) so compute->graphics
+/// and compute->compute RTAS handoffs use exact `SYNC_RAYTRACING` / `SYNC_BUILD_RTAS`
+/// scopes instead of unnecessary `SYNC_ALL` pipeline drains.
+///
+/// On a Direct list (`!is_compute_list`), `SYNC_ALL_SHADING | SYNC_RAYTRACING` is
+/// included so both inline `RayQuery` (VS/PS/CS) and `DispatchRays` observe TLAS/BLAS
+/// updates. On a Compute list (`is_compute_list`), `SYNC_ALL_SHADING` is stripped and
+/// `SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS` is
+/// always preserved (Wave B `4dae749`).
+pub(crate) fn post_global(syncs: [u32; 2], is_compute_list: bool) -> Global {
+    let raw = raw_post_global(syncs, is_compute_list);
+    if super::graph::on() {
+        super::graph::narrow_rtas_sync(raw, false, is_compute_list, false, true)
+    } else {
+        raw
     }
 }
 
@@ -353,17 +376,17 @@ fn settled_global(
     has_dispatch_rays: bool,
     graph_on: bool,
 ) -> Global {
-    let g = post_global(syncs, is_compute);
+    let raw = raw_post_global(syncs, is_compute);
     if graph_on {
         super::graph::narrow_rtas_sync(
-            g,
+            raw,
             !held_top,
             is_compute,
             next_is_tlas_build_only,
             has_dispatch_rays,
         )
     } else {
-        g
+        raw
     }
 }
 
@@ -574,6 +597,43 @@ mod tests {
         let compute = post_global([SYNC_BUILD_RTAS, SYNC_ALL_SHADING], true);
         assert_eq!(compute.sync[1] & SYNC_ALL_SHADING, 0);
         assert_ne!(compute.sync[1] & SYNC_COMPUTE_SHADING, 0);
+        assert_ne!(compute.sync[1] & SYNC_RAYTRACING, 0);
+        assert_ne!(compute.sync[1] & SYNC_BUILD_RTAS, 0);
+        assert_ne!(compute.sync[1] & SYNC_COPY_RTAS, 0);
+    }
+
+    #[test]
+    fn post_global_routes_through_narrow_rtas_sync_and_eliminates_sync_all_drains() {
+        // Compute -> graphics handoff passed with SYNC_ALL narrows cleanly via graph::narrow_rtas_sync
+        // instead of stalling the whole pipeline or illegally OR-ing onto SYNC_ALL.
+        let direct_from_all = post_global([SYNC_ALL, SYNC_ALL], false);
+        assert_eq!(direct_from_all.sync[0], SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COMPUTE_SHADING);
+        assert_eq!(direct_from_all.sync[0] & SYNC_ALL, 0);
+        assert_eq!(
+            direct_from_all.sync[1],
+            SYNC_ALL_SHADING | SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COPY
+        );
+        assert_eq!(direct_from_all.sync[1] & SYNC_ALL, 0);
+
+        // Compute-list handoff with SYNC_ALL strips SYNC_ALL and SYNC_ALL_SHADING while
+        // preserving Wave B (4dae749) SYNC_RAYTRACING + SYNC_COMPUTE_SHADING + BUILD/COPY_RTAS.
+        let compute_from_all = post_global([SYNC_ALL, SYNC_ALL], true);
+        assert_eq!(compute_from_all.sync[0], SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COMPUTE_SHADING);
+        assert_eq!(
+            compute_from_all.sync[1],
+            SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COPY
+        );
+        assert_eq!(compute_from_all.sync[1] & (SYNC_ALL | SYNC_ALL_SHADING), 0);
+
+        // BLAS -> TLAS settled_global with SYNC_ALL still narrows cleanly to BUILD_RTAS | COPY_RTAS.
+        let blas_all = settled_global([SYNC_ALL, SYNC_ALL], false, false, true, false, true);
+        assert_eq!(blas_all.sync[0], SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COMPUTE_SHADING);
+        assert_eq!(blas_all.sync[1], SYNC_BUILD_RTAS | SYNC_COPY_RTAS);
+        assert_eq!(blas_all.access[1] & ACCESS_COPY_SOURCE, 0);
+
+        // When graph_on == false, raw_post_global still never ORs onto SYNC_ALL.
+        let raw_all = settled_global([SYNC_ALL, SYNC_ALL], false, false, false, false, false);
+        assert_eq!(raw_all.sync, [SYNC_ALL, SYNC_ALL]);
     }
 
     #[test]
