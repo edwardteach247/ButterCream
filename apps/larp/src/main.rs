@@ -93,6 +93,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// Global allocator wrapper reporting allocation refusals (e.g. Windows commit-limit
 /// exhaustion, `os error 1455`) without heap allocation before Rust's `handle_alloc_error`
 /// fast-fails past VEH (`47-clancy-larp 61f1260` + `f1c2799`).
+///
+/// Under `--features diagnostics`, `larp_gpu::copystat::HEAP` installs the process
+/// `#[global_allocator]` instead.
+#[cfg(not(feature = "diagnostics"))]
 struct OomGuardAlloc;
 
 #[cfg(not(feature = "diagnostics"))]
@@ -125,36 +129,7 @@ unsafe impl std::alloc::GlobalAlloc for OomGuardAlloc {
     }
 }
 
-#[cfg(feature = "diagnostics")]
-unsafe impl std::alloc::GlobalAlloc for OomGuardAlloc {
-    #[inline]
-    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-        // SAFETY: delegated to `std::alloc::System`.
-        let ptr = unsafe { std::alloc::System.alloc(layout) };
-        oom_hook::refused_if_null(ptr, layout.size())
-    }
-
-    #[inline]
-    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
-        // SAFETY: delegated to `std::alloc::System`.
-        let ptr = unsafe { std::alloc::System.alloc_zeroed(layout) };
-        oom_hook::refused_if_null(ptr, layout.size())
-    }
-
-    #[inline]
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
-        // SAFETY: delegated to `std::alloc::System`.
-        unsafe { std::alloc::System.dealloc(ptr, layout) }
-    }
-
-    #[inline]
-    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: delegated to `std::alloc::System`.
-        let out = unsafe { std::alloc::System.realloc(ptr, layout, new_size) };
-        oom_hook::refused_if_null(out, new_size)
-    }
-}
-
+#[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
 static GLOBAL: OomGuardAlloc = OomGuardAlloc;
 
@@ -164,6 +139,7 @@ pub(crate) fn set_oom_crash_log(path: &std::path::Path) {
     oom_hook::set_crash_log(path);
 }
 
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
 mod oom_hook {
     use std::fmt::Write as _;
     use std::sync::OnceLock;
