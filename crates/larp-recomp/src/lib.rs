@@ -30,6 +30,8 @@ pub mod ring;
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod rt_build;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod rt_ring;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod spatial;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]

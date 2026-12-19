@@ -3298,6 +3298,9 @@ fn build_b_emit_all_stubs(
 fn install_build_b_recomp_and_prof(blake3_hex: &str, base: usize) {
     // SAFETY: pre-launch single-threaded init before `spawn_main`.
     let recomp_active = unsafe { larp_recomp::rt_build::install(blake3_hex, base) };
+    // W11C-10d (`58-lmb-biscuit 6b63303`, Utkarsh Mahajan): stamp exact `ebx * 64`
+    // written byte range into the RT instance-ring unlock struct at `+0x758DB`.
+    let _ = unsafe { larp_recomp::rt_ring::install(blake3_hex, base) };
     let want_prof = cfg!(feature = "tracy") || crate::subrender_lpt::p78_profile_enabled();
     if !want_prof {
         return;
