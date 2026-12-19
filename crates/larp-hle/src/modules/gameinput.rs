@@ -2022,8 +2022,17 @@ impl Hub {
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
             let interval = poll_interval();
+            let mut unfocused_since: Option<Instant> = None;
             loop {
-                std::thread::sleep(interval);
+                let is_focused = host::focused();
+                let unfocused_for = if is_focused {
+                    unfocused_since = None;
+                    Duration::ZERO
+                } else {
+                    let start = *unfocused_since.get_or_insert_with(Instant::now);
+                    start.elapsed()
+                };
+                std::thread::sleep(idle_poll_interval(interval, is_focused, unfocused_for));
                 hub.poll();
             }
         });
@@ -3402,7 +3411,7 @@ mod host {
                 std::thread::spawn(|| {
                     larp_tracy::thread_name("gameinput: empty slots");
                     loop {
-                        std::thread::sleep(EMPTY_SLOT_RECHECK);
+                        std::thread::sleep(empty_slot_recheck(EMPTY_SLOT_RECHECK, focused()));
                         empty_slots();
                     }
                 });
@@ -3771,5 +3780,52 @@ mod w11_switch_tests {
         assert!(mixed_maps_keys(Mnk, false, true, true));
         assert!(!mixed_maps_keys(Pad, true, false, true));
         assert!(mixed_maps_keys(Pad, true, false, false));
+    }
+
+    #[test]
+    fn idle_pad_and_empty_slot_threads_back_off_only_when_unfocused() {
+        use super::{empty_slot_recheck, idle_poll_interval};
+        use std::time::Duration;
+        let base = Duration::from_millis(2);
+        // Focused never backs off regardless of duration.
+        assert_eq!(idle_poll_interval(base, true, Duration::from_secs(60)), base);
+        // Unfocused stays snappy briefly, then backs off cleanly.
+        assert_eq!(idle_poll_interval(base, false, Duration::from_millis(500)), base);
+        assert_eq!(
+            idle_poll_interval(base, false, Duration::from_secs(3)),
+            Duration::from_millis(16)
+        );
+        assert_eq!(
+            idle_poll_interval(base, false, Duration::from_secs(15)),
+            Duration::from_millis(50)
+        );
+        let slot_base = Duration::from_secs(1);
+        assert_eq!(empty_slot_recheck(slot_base, true), slot_base);
+        assert_eq!(empty_slot_recheck(slot_base, false), Duration::from_secs(5));
+    }
+}
+
+/// Computes `gameinput: poll` sleep cadence (`CR-9`): keeps full `base` cadence
+/// (500 Hz default) while focused or freshly unfocused, and backs off gently
+/// only after sustained unfocused idle so background CPU drops without adding
+/// foreground KB+M or controller latency.
+fn idle_poll_interval(base: Duration, focused: bool, unfocused_for: Duration) -> Duration {
+    if focused || unfocused_for < Duration::from_secs(2) {
+        base
+    } else if unfocused_for < Duration::from_secs(10) {
+        base.max(Duration::from_millis(16))
+    } else {
+        base.max(Duration::from_millis(50))
+    }
+}
+
+/// Computes `gameinput: empty slots` recheck cadence (`CR-9`): keeps `base`
+/// (`1 s`) while focused and backs off to `5 s` while unfocused so slow
+/// `XInputGetState` probes on empty slots stop burning CPU when alt-tabbed.
+fn empty_slot_recheck(base: Duration, focused: bool) -> Duration {
+    if focused {
+        base
+    } else {
+        base.max(Duration::from_secs(5))
     }
 }

@@ -156,6 +156,33 @@ fn rules() -> String {
     )
 }
 
+/// Threshold above which `TdrDelay` (seconds) triggers a diagnostic warning (`W13E-2`).
+pub(crate) const TDR_DELAY_WARN_S: u32 = 20;
+
+/// Returns a warning message when Windows `TdrDelay` is raised above [`TDR_DELAY_WARN_S`].
+pub(crate) fn tdr_delay_warning(delay_s: Option<u32>) -> Option<String> {
+    let delay = delay_s?;
+    (delay > TDR_DELAY_WARN_S).then(|| {
+        format!(
+            "Windows TdrDelay is set to {delay} s (>{TDR_DELAY_WARN_S} s): real GPU hangs will \
+             stall longer before driver recovery; prefer 10-20 s and diagnose the hang root cause"
+        )
+    })
+}
+
+/// Inserts a `TdrDelay > 20 s` warning callout into a rendered Markdown report when present.
+pub(crate) fn with_tdr_warning(mut markdown: String, warning: Option<&str>) -> String {
+    if let Some(msg) = warning {
+        let note = format!("\n> **Warning:** {msg}\n");
+        if let Some(pos) = markdown.find("\n## Verdict") {
+            markdown.insert_str(pos, &note);
+        } else {
+            markdown.push_str(&note);
+        }
+    }
+    markdown
+}
+
 /// The report for people.
 pub(crate) fn markdown(p: &Profile, v: &Verdict) -> String {
     let w = &p.window;
@@ -642,5 +669,18 @@ mod tests {
         assert_eq!(field("a, b"), "\"a, b\"");
         assert_eq!(field("say \"hi\""), "\"say \"\"hi\"\"\"");
         assert_eq!(cell("a|b\nc"), "a\\|b c");
+    }
+
+    #[test]
+    fn tdr_delay_warning_only_triggers_above_20s() {
+        assert_eq!(tdr_delay_warning(None), None);
+        assert_eq!(tdr_delay_warning(Some(2)), None);
+        assert_eq!(tdr_delay_warning(Some(20)), None);
+        let warn = tdr_delay_warning(Some(60)).expect("expected warning for 60s");
+        assert!(warn.contains("60 s") && warn.contains("20 s"), "{warn}");
+        let md = with_tdr_warning("# report\n\n## Verdict\n\nbody\n".into(), Some(&warn));
+        assert!(md.contains("> **Warning:**") && md.contains("60 s"), "{md}");
+        let unchanged = with_tdr_warning("# report\n".into(), None);
+        assert_eq!(unchanged, "# report\n");
     }
 }
