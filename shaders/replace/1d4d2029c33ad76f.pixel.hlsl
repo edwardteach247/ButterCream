@@ -1,6 +1,6 @@
 // 1d4d2029c33ad76f, pixel: tile/grid bitmask OR overlay shader.
 // Interface (matches translation 1:1):
-// - b0, space0: UserData (12 dwords / 48 bytes): ud[2].x = tabA, ud[2].y = flags
+// - b1, space0: UserData (12 dwords / 48 bytes): ud[2].x = tabA, ud[2].y = flags
 // - t252, space1: descriptor table slot lists
 // - ISG1: SV_Position (reg 0, noperspective), TEXCOORD0 (reg 1, linear float2), TEXCOORD1 (reg 2, nointerpolation uint)
 // - OSG1: SV_Target0 (uint)
@@ -10,7 +10,7 @@
 
 #include "view_heap_layout.hlsli"
 
-cbuffer UserData : register(b0, space0)
+cbuffer UserData : register(b1, space0)
 {
     uint4 ud[3];
 };

@@ -2,8 +2,8 @@
 // Sibling of 43e24028d4a1faef (0.278 ms/frame in-world on 1440p tour-city).
 //
 // Interface (matches translation 1:1):
-// - b0, space0: UserData (20 dwords / 80 bytes): base = ud[4].y,
-//               tabA = ud[base + 2].x, tabB = ud[base + 2].y, tabC = ud[base + 2].z, matOff = ud[base + 3].z
+// - b1, space0: UserData (16 dwords / 64 bytes):
+//               tabA = ud[2].x, tabB = ud[2].y, tabC = ud[2].z, matOff = ud[3].z
 // - s0, space0: SamplerComparisonState (rain PCF shadow)
 // - s1, space0: SamplerState (rain height map)
 // - t252, space1: descriptor table slot lists
@@ -23,9 +23,9 @@
 //   15 QuadReadLaneAt calls, WQM ballot discard emulation, and 5 duplicate dx.op.discard calls.
 // - Adds early LOD-dither discard when voxel cutouts are disabled.
 
-cbuffer UserData : register(b0, space0)
+cbuffer UserData : register(b1, space0)
 {
-    uint4 ud[5];
+    uint4 ud[4];
 };
 
 ByteAddressBuffer t_tables : register(t252, space1);
@@ -103,11 +103,10 @@ struct PSOutput
 
 PSOutput main(PSInput input)
 {
-    const uint base   = ud[4].y;
-    const uint tabA4  = (ud[base + 2u].x >> 5u) << 2u;
-    const uint tabB4  = (ud[base + 2u].y >> 5u) << 2u;
-    const uint tabC4  = (ud[base + 2u].z >> 5u) << 2u;
-    const uint matOff = ud[base + 3u].z;
+    const uint tabA4  = (ud[2].x >> 5u) << 2u;
+    const uint tabB4  = (ud[2].y >> 5u) << 2u;
+    const uint tabC4  = (ud[2].z >> 5u) << 2u;
+    const uint matOff = ud[3].z;
 
     // 1. Vectorized load of all 5 material texture slots (matOff + 0, +4, +12, +16, +20) and issue
     //    the 4 primary material fetches FIRST so their latency overlaps with frame/voxel/dither loads.
