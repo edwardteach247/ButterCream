@@ -658,10 +658,17 @@ impl Module {
         let any_barrier = blk_has_barrier.iter().any(|&x| x);
 
         let mut home = p.def_block.clone();
+        // O(1) body position table eliminating `O(N^3)` `body.iter().position()` scans.
+        let mut inst_pos: Vec<usize> = vec![usize::MAX; ni];
         let mut users: Vec<Vec<u32>> = vec![Vec::new(); ni];
         let mut term_users: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
         for &b in &p.tree.order {
             let blk = &self.blocks[b];
+            for (pos, &id) in blk.body.iter().enumerate() {
+                if (id as usize) < ni {
+                    inst_pos[id as usize] = pos;
+                }
+            }
             for &id in blk.phis.iter().chain(&blk.body) {
                 for_each_operand(&self.insts[id as usize].op, |v| {
                     if let V::Inst(x) = v
@@ -715,11 +722,12 @@ impl Module {
                         }
                     }
                 } else {
-                    let pos = self.blocks[ub]
-                        .body
-                        .iter()
-                        .position(|&x| x == u)
-                        .unwrap_or(self.blocks[ub].body.len());
+                    let p_u = inst_pos[u as usize];
+                    let pos = if p_u == usize::MAX {
+                        self.blocks[ub].body.len()
+                    } else {
+                        p_u
+                    };
                     at.push((ub, pos));
                 }
             }
@@ -754,9 +762,10 @@ impl Module {
                 walked = true;
             }
 
-            let Some(pos_i) = self.blocks[h].body.iter().position(|&x| x == id) else {
+            let pos_i = inst_pos[id as usize];
+            if pos_i == usize::MAX {
                 continue;
-            };
+            }
             let pos_t = if walked {
                 self.blocks[dst].body.len()
             } else {
@@ -870,11 +879,8 @@ impl Module {
                         || users[o as usize].iter().any(|&u| {
                             u != id
                                 && home[u as usize] == h
-                                && self.blocks[h]
-                                    .body
-                                    .iter()
-                                    .position(|&x| x == u)
-                                    .is_some_and(|up| up >= pos_t)
+                                && inst_pos[u as usize] != usize::MAX
+                                && inst_pos[u as usize] >= pos_t
                         })
                 } else {
                     home[o as usize] == dst
@@ -895,7 +901,7 @@ impl Module {
                 continue;
             }
 
-            // Perform move.
+            // Perform move and keep `inst_pos` synchronized in O(shifted span).
             self.blocks[h].body.remove(pos_i);
             let ins_pos = if dst == h && pos_t > pos_i {
                 pos_t - 1
@@ -903,6 +909,27 @@ impl Module {
                 pos_t
             };
             self.blocks[dst].body.insert(ins_pos, id);
+            if dst == h {
+                let lo = pos_i.min(ins_pos);
+                let hi = pos_i.max(ins_pos);
+                for pos in lo..=hi {
+                    let x = self.blocks[h].body[pos] as usize;
+                    if x < ni {
+                        inst_pos[x] = pos;
+                    }
+                }
+            } else {
+                for (pos, &x) in self.blocks[h].body.iter().enumerate().skip(pos_i) {
+                    if (x as usize) < ni {
+                        inst_pos[x as usize] = pos;
+                    }
+                }
+                for (pos, &x) in self.blocks[dst].body.iter().enumerate().skip(ins_pos) {
+                    if (x as usize) < ni {
+                        inst_pos[x as usize] = pos;
+                    }
+                }
+            }
             home[id as usize] = dst;
             placed.insert(id);
 

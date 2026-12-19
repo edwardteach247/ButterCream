@@ -281,6 +281,8 @@ pub(crate) fn evict_disk_backed() {
             "shaders: evicted disk-backed warmup payloads from RAM (LARP_KEEP_SHADER_RAM=1 to retain)"
         );
     }
+    // Release warmup-linked mesh+pixel DXIL bytecodes held in `MESH_LINK_CACHE`.
+    host::clear_mesh_link_cache();
     // V3-4.5: Unmap sealed `ID3D12PipelineLibrary1` shards post-warmup (`-532 MB` RAM/WS;
     // transparently re-opens on rare post-warmup miss).
     blobs::evict_sealed_shards(0);

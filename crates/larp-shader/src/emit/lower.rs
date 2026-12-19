@@ -1679,11 +1679,18 @@ fn parse_switch_on(name: &str) -> bool {
     })
 }
 
-/// `LARP_ROOT_VIEWS=1` (off by default): promote fixed-offset static table constant views
-/// directly to root SRVs (`t<SLOT_DIRECT_BASE + k>`, `Mangrove` / `larpcity/larp #3458`).
+fn parse_switch_default_on(name: &str) -> bool {
+    !std::env::var(name).is_ok_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+/// `LARP_ROOT_VIEWS` (default ON in Wave C, `=0` disables): promote fixed-offset static
+/// table constant views directly to root SRVs (`t<SLOT_DIRECT_BASE + k>`, `Mangrove` /
+/// `larpcity/larp #3458`; verified `+1.0..+2.5 FPS`, `0` errors on `1440p` `Tour-Explosion`).
 pub fn root_views() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_switch_on("LARP_ROOT_VIEWS"))
+    *ON.get_or_init(|| parse_switch_default_on("LARP_ROOT_VIEWS"))
 }
 
 /// `LARP_DIRECT_ALONE=1` (off by default): let `LARP_DIRECT_CBV` / `LARP_DIRECT_BUFFERS`
@@ -1706,11 +1713,13 @@ pub fn direct_buffers() -> bool {
     *ON.get_or_init(|| parse_switch_on("LARP_DIRECT_BUFFERS"))
 }
 
-/// `LARP_DIRECT_CBV=1` (off by default, NVIDIA only): read direct constant views as root CBVs
-/// (`b<SLOT_DIRECT_BASE + k>`) via `cbufferLoadLegacy`.
+/// `LARP_DIRECT_CBV` (default ON on NVIDIA in Wave C, `=0` disables): read direct constant
+/// views as root CBVs (`b<SLOT_DIRECT_BASE + k>`) via `cbufferLoadLegacy` (backed by
+/// `DATA_STATIC_WHILE_SET_AT_EXECUTE` in `pipeline/host.rs` and `ACCESS_CONSTANT_BUFFER`
+/// transitions in `barriers.rs`).
 pub fn direct_cbv() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    host_nvidia() && *ON.get_or_init(|| parse_switch_on("LARP_DIRECT_CBV"))
+    host_nvidia() && *ON.get_or_init(|| parse_switch_default_on("LARP_DIRECT_CBV"))
 }
 
 /// Whether direct root-view promotion is active for any table view kind.
