@@ -3161,11 +3161,28 @@ impl HostHeap {
 
     /// Ensures virtual title slot `virt` has a backing physical D3D12 slot
     /// (returns `(phys, fresh_phys)`). Does not publish `IndirectionTable[virt]` yet.
+    /// If saturated while drainable quarantine entries exist, reclaims bounded
+    /// batches (lock-order safe: `ind.quarantine` -> dropped -> `kept.locks` ->
+    /// batched `retire_release`, never touching `made_locks`).
     #[inline(always)]
     fn ensure_phys_slot(&self, virt: u32) -> Option<(u32, bool)> {
         match &self.indirection {
             None => Some((virt, false)),
-            Some(ind) => ind.alloc_phys(virt),
+            Some(ind) => {
+                if let Some(got) = ind.try_alloc_phys(virt, false) {
+                    return Some(got);
+                }
+                let landed = crate::host::last_landed_frame();
+                for _ in 0..4 {
+                    if self.drain_indirection_quarantine_capped(landed, 256) == 0 {
+                        break;
+                    }
+                    if let Some(got) = ind.try_alloc_phys(virt, false) {
+                        return Some(got);
+                    }
+                }
+                ind.try_alloc_phys(virt, true)
+            }
         }
     }
 
@@ -3189,10 +3206,22 @@ impl HostHeap {
     /// Reclaims quarantined physical slots whose retirement frame has landed on the GPU.
     #[inline]
     pub(crate) fn drain_indirection_quarantine(&self, landed_frame: u64) -> u32 {
+        self.drain_indirection_quarantine_capped(landed_frame, usize::MAX)
+    }
+
+    /// Reclaims up to `max_reclaim` quarantined physical slots whose retirement frame
+    /// has landed on the GPU, batching COM reference drops via [`batch_retire_guard`]
+    /// so post-pause backlogs never hammer `RETIRED_RELEASE` once per slot.
+    #[inline]
+    fn drain_indirection_quarantine_capped(&self, landed_frame: u64, max_reclaim: usize) -> u32 {
         let Some(ind) = &self.indirection else {
             return 0;
         };
-        ind.drain_quarantine(landed_frame, |phys| {
+        if !ind.has_drainable_quarantine(landed_frame) {
+            return 0;
+        }
+        let _retire_batch = batch_retire_guard();
+        ind.drain_quarantine_capped(landed_frame, max_reclaim, |phys| {
             self.keep(phys, None);
             if self.sampler {
                 self.null_sampler(phys);
@@ -3461,10 +3490,15 @@ impl HostHeap {
     }
 
     /// Lock-free check for whether any buffer view slot has changed since the
-    /// last [`HostHeap::buffer_changes`] drain (`LARP_VIEW_PASS_CATCHUP`).
+    /// last [`HostHeap::buffer_changes`] drain (`LARP_VIEW_PASS_CATCHUP`), or
+    /// whether the `IndirectionTable` quarantine has landed slots ready to reclaim.
     #[inline]
     pub(crate) fn has_buffer_changes(&self) -> bool {
         self.changed.has_any()
+            || self
+                .indirection
+                .as_ref()
+                .is_some_and(|ind| ind.has_drainable_quarantine(crate::host::last_landed_frame()))
     }
 
     /// The title slots whose buffer view was written, or went, since the

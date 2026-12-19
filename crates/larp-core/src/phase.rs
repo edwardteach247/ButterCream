@@ -115,6 +115,21 @@ struct State {
     sum_tick_us: u64,
 }
 
+const CSV_HEADER: &str = "frame,draws,frame_ms,reflex_ms,tick_ms,flip_ms,post_ms,rp_start_ms,rp_end_ms,rp_dur_ms,sub_first_ms,sub_last_ms,sub_imbal_ms,sub_busy_avg_ms,sub_max_task_ms,sub_max_phase,sub_workers,hsub_n,hsub_first_ms,hsub_last_ms,hsub_tot_ms,hsub_max_ms,copy_ms,pres_start_ms,pres_dur_ms";
+
+fn write_header(writer: &mut BufWriter<File>) {
+    let _ = writeln!(writer, "{CSV_HEADER}");
+    let _ = writer.flush();
+}
+
+/// Flushes buffered `phases.log` output on clean shutdown (safe if uninitialized).
+pub fn finish() {
+    if let Some(m) = STATE.get() {
+        let mut s = m.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = s.writer.flush();
+    }
+}
+
 /// Call once at process startup (before hooks are installed).
 pub fn init() {
     let Ok(path) = std::env::var("LARP_PHASE_LOG") else {
@@ -128,10 +143,7 @@ pub fn init() {
         return;
     };
     let mut writer = BufWriter::new(file);
-    let _ = writeln!(
-        writer,
-        "frame,draws,frame_ms,reflex_ms,tick_ms,flip_ms,post_ms,rp_start_ms,rp_end_ms,rp_dur_ms,sub_first_ms,sub_last_ms,sub_imbal_ms,sub_busy_avg_ms,sub_max_task_ms,sub_max_phase,sub_workers,hsub_n,hsub_first_ms,hsub_last_ms,hsub_tot_ms,hsub_max_ms,copy_ms,pres_start_ms,pres_dur_ms"
-    );
+    write_header(&mut writer);
     let now = Instant::now();
     let _ = T0.set(now);
     let _ = STATE.set(Mutex::new(State {
@@ -489,7 +501,7 @@ pub fn present_end(draws: u64) {
         s.sum_post_us += f.frame_posted_us.saturating_sub(base);
         s.sum_tick_us += tick_dur;
 
-        if s.ow_frames % 120 == 0 {
+        if s.ow_frames == 1 || s.ow_frames % 120 == 0 {
             let n = s.ow_frames as f64;
             let _ = writeln!(
                 s.writer,
@@ -669,5 +681,27 @@ pub fn parity_finish_frame() {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_header_flushes_immediately() {
+        let dir = std::env::temp_dir().join(format!("larp_phase_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("phases.log");
+        let file = File::create(&path).expect("create temp phases.log");
+        let mut writer = BufWriter::new(file);
+        write_header(&mut writer);
+        // Must be visible on disk BEFORE `writer` is dropped!
+        let contents = std::fs::read_to_string(&path).expect("read temp phases.log");
+        assert!(contents.starts_with("frame,draws,frame_ms,"));
+        assert!(contents.ends_with('\n'));
+        drop(writer);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

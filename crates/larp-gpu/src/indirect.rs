@@ -1521,6 +1521,52 @@ const MDEI_RING_BYTES: u64 = 32 << 20;
 const MDEI_QUADRANTS: usize = 4;
 const MDEI_RING_ALIGN: u64 = 256;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MdeiRingReject {
+    Empty,
+    Oversize {
+        size: u64,
+        max_alloc: u64,
+    },
+    QuadrantBusy {
+        quad: usize,
+        cur_frame: u64,
+        landed_frame: u64,
+        retire_frame: u64,
+    },
+}
+
+impl MdeiRingReject {
+    #[inline]
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::Oversize { .. } => "oversize",
+            Self::QuadrantBusy { .. } => "quadrant_busy",
+        }
+    }
+}
+
+impl std::fmt::Display for MdeiRingReject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Empty => f.write_str("empty allocation (0 bytes)"),
+            Self::Oversize { size, max_alloc } => {
+                write!(f, "oversize ({size} bytes > quadrant half-cap {max_alloc} bytes)")
+            }
+            Self::QuadrantBusy {
+                quad,
+                cur_frame,
+                landed_frame,
+                retire_frame,
+            } => write!(
+                f,
+                "quadrant {quad} busy (cur_frame={cur_frame}, landed_frame={landed_frame} < retire_frame={retire_frame})"
+            ),
+        }
+    }
+}
+
 #[repr(align(64))]
 struct GuardedRing {
     /// Monotonically advancing byte position across `MDEI_QUADRANTS` quadrants.
@@ -1539,12 +1585,29 @@ impl GuardedRing {
     }
 
     #[inline]
-    fn alloc_with(&self, cap: u64, size: u64, align: u64, cur_frame: u64, landed_frame: u64) -> Option<u64> {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+    fn retire_frames(&self) -> [u64; MDEI_QUADRANTS] {
+        use std::sync::atomic::Ordering::Acquire;
+        std::array::from_fn(|i| self.quad_retire_frame[i].load(Acquire))
+    }
+
+    #[inline]
+    fn try_alloc_with(
+        &self,
+        cap: u64,
+        size: u64,
+        align: u64,
+        cur_frame: u64,
+        landed_frame: u64,
+    ) -> Result<u64, MdeiRingReject> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
         debug_assert!(align.is_power_of_two());
         let quad_size = cap / MDEI_QUADRANTS as u64;
-        if size == 0 || size > quad_size / 2 {
-            return None;
+        let max_alloc = quad_size / 2;
+        if size == 0 {
+            return Err(MdeiRingReject::Empty);
+        }
+        if size > max_alloc {
+            return Err(MdeiRingReject::Oversize { size, max_alloc });
         }
         let mask = align - 1;
         let mut pos = self.cursor.load(Relaxed);
@@ -1568,31 +1631,79 @@ impl GuardedRing {
             if start == target_quad as u64 * quad_size {
                 let retire = self.quad_retire_frame[target_quad].load(Acquire);
                 if retire != 0 && landed_frame < retire {
-                    return None;
+                    return Err(MdeiRingReject::QuadrantBusy {
+                        quad: target_quad,
+                        cur_frame,
+                        landed_frame,
+                        retire_frame: retire,
+                    });
                 }
             }
             let exited_cur_quad = (next_pos / quad_size) > cur_quad_abs;
             match self.cursor.compare_exchange_weak(pos, next_pos, AcqRel, Relaxed) {
                 Ok(_) => {
                     if exited_cur_quad {
-                        self.quad_retire_frame[cur_quad].store(cur_frame.saturating_add(1), Release);
+                        // Use `fetch_max` so a stalled thread exiting an older frame can
+                        // never regress a newer quadrant retire fence.
+                        self.quad_retire_frame[cur_quad]
+                            .fetch_max(cur_frame.saturating_add(1), AcqRel);
                     }
-                    return Some(start);
+                    return Ok(start);
                 }
                 Err(actual) => pos = actual,
             }
         }
     }
 
+    #[cfg(test)]
+    #[inline]
+    fn alloc_with(&self, cap: u64, size: u64, align: u64, cur_frame: u64, landed_frame: u64) -> Option<u64> {
+        self.try_alloc_with(cap, size, align, cur_frame, landed_frame).ok()
+    }
+
     #[inline]
     fn alloc(&self, cap: u64, size: u64, align: u64) -> Option<u64> {
-        self.alloc_with(
+        self.try_alloc_with(
             cap,
             size,
             align,
             crate::frame::current(),
             crate::host::last_landed_frame(),
         )
+        .ok()
+    }
+}
+
+#[inline(always)]
+fn flush_wc_writes() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_mm_sfence()` is safe on all x86_64 CPUs and drains write-combining
+    // store buffers before GPU-visible flags or commands are published.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+}
+
+#[inline]
+fn should_log_mdei_fallback(count: u64) -> bool {
+    count <= 4 || count.is_multiple_of(256)
+}
+
+#[inline]
+fn alloc_upload_with_fallback<T>(
+    ring: &GuardedRing,
+    cap: u64,
+    bytes: u64,
+    align: u64,
+    cur_frame: u64,
+    landed_frame: u64,
+    on_ring: impl FnOnce(u64) -> T,
+    on_fallback: impl FnOnce(MdeiRingReject, [u64; MDEI_QUADRANTS]) -> Result<T, String>,
+) -> Result<T, String> {
+    match ring.try_alloc_with(cap, bytes, align, cur_frame, landed_frame) {
+        Ok(off) => Ok(on_ring(off)),
+        Err(MdeiRingReject::Empty) => Err("empty MDEI upload slice".to_owned()),
+        Err(reject) => on_fallback(reject, ring.retire_frames()),
     }
 }
 
@@ -1682,6 +1793,65 @@ pub(crate) fn mdei_alloc_dst(size: u64, align: u64) -> Option<(&'static ID3D12Re
     Some((&rings.dst_buf, off))
 }
 
+static MDEI_UPLOAD_FALLBACK_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn mdei_alloc_upload_fallback(
+    words: &[u32],
+    bytes: u64,
+    reason: &'static str,
+    reject_detail: &str,
+    retire_frames: [u64; MDEI_QUADRANTS],
+) -> Result<(ID3D12Resource, u64), String> {
+    let cur_frame = crate::frame::current();
+    let landed_frame = crate::host::last_landed_frame();
+    let count = MDEI_UPLOAD_FALLBACK_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let res = (|| -> Result<(ID3D12Resource, u64), String> {
+        let byte_len =
+            usize::try_from(bytes).map_err(|_| format!("byte length overflow: {bytes}"))?;
+        let host = host().ok_or_else(|| "host device unavailable".to_owned())?;
+        let (buf, ptr) = host
+            .upload_buffer(crate::hostmem::Pool::Bind, bytes)
+            .ok_or_else(|| format!("host.upload_buffer({bytes}) failed"))?;
+        if ptr.is_null() {
+            return Err("host.upload_buffer returned null mapping".to_owned());
+        }
+        // SAFETY: `upload_buffer` mapped at least `bytes` writable bytes; `words` spans `byte_len` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), ptr, byte_len);
+        }
+        flush_wc_writes();
+        let written = D3D12_RANGE {
+            Begin: 0,
+            End: byte_len,
+        };
+        // SAFETY: `buf` was mapped for CPU writes across `[0, byte_len)`; unmap after WC fence.
+        unsafe { buf.Unmap(0, Some(&written)) };
+        // SAFETY: live D3D12 buffer.
+        let gpu_va = unsafe { buf.GetGPUVirtualAddress() };
+        if gpu_va == 0 {
+            return Err("fallback upload buffer returned GPU VA 0".to_owned());
+        }
+        crate::host::name(&buf, || format!("mdei upload fallback {bytes:#x}"));
+        Ok((buf, gpu_va))
+    })();
+    if should_log_mdei_fallback(count) {
+        tracing::warn!(
+            count,
+            reason,
+            detail = reject_detail,
+            words = words.len(),
+            bytes,
+            cur_frame,
+            landed_frame,
+            quad_retire_frame = ?retire_frames,
+            fallback_ok = res.is_ok(),
+            "mdei: upload ring fallback engaged"
+        );
+    }
+    res
+}
+
 /// Copies CPU-packed MDEI prefix words and gather job headers into a disjoint
 /// 256-byte-aligned slice of the shared persistently-mapped 32 MiB upload ring
 /// and returns `(upload_buf, slice_gpu_va)`.
@@ -1698,7 +1868,65 @@ pub(crate) fn mdei_alloc_upload(words: &[u32]) -> Option<(&'static ID3D12Resourc
             words.len(),
         );
     }
+    flush_wc_writes();
     Some((&rings.upload_buf, rings.upload_gpu + off))
+}
+
+/// Copies CPU-packed MDEI prefix words and gather job headers into the shared
+/// 32 MiB upload ring, falling back to a one-shot `D3D12_HEAP_TYPE_UPLOAD`
+/// buffer if the ring overflows (`> 4 MiB`), all quadrants remain in flight, or
+/// the ring is unavailable.
+///
+/// The caller owns the returned `ID3D12Resource` handle and must keep it alive
+/// until the GPU fence for the referencing command list lands.
+pub(crate) fn mdei_alloc_upload_or_fallback(words: &[u32]) -> Result<(ID3D12Resource, u64), String> {
+    let bytes = (words.len() as u64)
+        .checked_mul(4)
+        .ok_or_else(|| format!("MDEI upload word count overflow: {}", words.len()))?;
+    if let Some(rings) = mdei_rings() {
+        let cur_frame = crate::frame::current();
+        let landed_frame = crate::host::last_landed_frame();
+        alloc_upload_with_fallback(
+            &rings.upload_ring,
+            rings.upload_cap,
+            bytes,
+            MDEI_RING_ALIGN,
+            cur_frame,
+            landed_frame,
+            |off| {
+                // SAFETY: `GuardedRing` hands out a disjoint 256-byte-aligned range within
+                // `rings.upload_cap`; `rings.upload_ptr` is permanently mapped for CPU writes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        words.as_ptr(),
+                        rings.upload_ptr.add((off / 4) as usize),
+                        words.len(),
+                    );
+                }
+                flush_wc_writes();
+                (rings.upload_buf.clone(), rings.upload_gpu + off)
+            },
+            |reject, retire_frames| {
+                mdei_alloc_upload_fallback(
+                    words,
+                    bytes,
+                    reject.reason(),
+                    &reject.to_string(),
+                    retire_frames,
+                )
+            },
+        )
+    } else if bytes == 0 {
+        Err("empty MDEI upload slice".to_owned())
+    } else {
+        mdei_alloc_upload_fallback(
+            words,
+            bytes,
+            "ring_unavailable",
+            "mdei_rings() returned None",
+            [0; MDEI_QUADRANTS],
+        )
+    }
 }
 
 /// Copies CPU-packed direct-draw MDEI command records `[prefix, draw_args]`
@@ -1718,6 +1946,7 @@ pub(crate) fn mdei_alloc_upload_offset(words: &[u32], align: u64) -> Option<(&'s
             words.len(),
         );
     }
+    flush_wc_writes();
     Some((&rings.upload_buf, off))
 }
 
@@ -3518,12 +3747,129 @@ mod tests {
         let ring = GuardedRing::new();
         let cap = 4096u64; // 4 x 1024-byte quadrants; max single alloc = 512 (quad_size / 2)
         assert_eq!(ring.alloc_with(cap, 0, 256, 1, 1), None);
+        assert_eq!(
+            ring.try_alloc_with(cap, 0, 256, 1, 1),
+            Err(MdeiRingReject::Empty)
+        );
         assert_eq!(ring.alloc_with(cap, 513, 256, 1, 1), None); // > quad_size/2
+        assert_eq!(
+            ring.try_alloc_with(cap, 513, 256, 1, 1),
+            Err(MdeiRingReject::Oversize {
+                size: 513,
+                max_alloc: 512,
+            })
+        );
+        assert_eq!(MdeiRingReject::Oversize { size: 513, max_alloc: 512 }.reason(), "oversize");
         assert_eq!(ring.alloc_with(cap, 40, 256, 1, 1), Some(0));
         assert_eq!(ring.alloc_with(cap, 40, 256, 1, 1), Some(256));
         assert_eq!(ring.alloc_with(cap, 512, 256, 1, 1), Some(512));
         // Crossing into Q1 starts cleanly at 1024.
         assert_eq!(ring.alloc_with(cap, 64, 256, 1, 1), Some(1024));
+    }
+
+    #[test]
+    fn mdei_ring_rejects_busy_quadrant_and_routes_to_fallback() {
+        let ring = GuardedRing::new();
+        let cap = 4096u64; // 4 x 1024-byte quadrants; max single alloc = 512
+        // Oversize (> quad_size / 2) routes to fallback with exact classification.
+        let mut seen_oversize = None;
+        let res = alloc_upload_with_fallback(
+            &ring,
+            cap,
+            513,
+            256,
+            10,
+            10,
+            |off| ("ring", off),
+            |reject, retire| {
+                seen_oversize = Some((reject, retire));
+                Ok(("fallback", 99))
+            },
+        );
+        assert_eq!(res, Ok(("fallback", 99)));
+        assert_eq!(
+            seen_oversize,
+            Some((
+                MdeiRingReject::Oversize {
+                    size: 513,
+                    max_alloc: 512,
+                },
+                [0, 0, 0, 0],
+            ))
+        );
+
+        // Empty slice fails cleanly without invoking fallback.
+        let mut called_fallback = false;
+        let empty_res = alloc_upload_with_fallback(
+            &ring,
+            cap,
+            0,
+            256,
+            10,
+            10,
+            |off| off,
+            |_, _| {
+                called_fallback = true;
+                Ok(0)
+            },
+        );
+        assert!(empty_res.is_err());
+        assert!(!called_fallback);
+
+        // Fill Q0, Q1, Q2, and Q3 completely at frame 10 (`retire_frame = 11` for each exited quad).
+        assert_eq!(ring.alloc_with(cap, 512, 256, 10, 10), Some(0));
+        assert_eq!(ring.alloc_with(cap, 512, 256, 10, 10), Some(512)); // exits Q0 -> retire[0]=11
+        assert_eq!(ring.alloc_with(cap, 512, 256, 10, 10), Some(1024));
+        assert_eq!(ring.alloc_with(cap, 512, 256, 10, 10), Some(1536)); // exits Q1 -> retire[1]=11
+        assert_eq!(ring.alloc_with(cap, 512, 256, 10, 10), Some(2048));
+        assert_eq!(ring.alloc_with(cap, 512, 256, 10, 10), Some(2560)); // exits Q2 -> retire[2]=11
+        assert_eq!(ring.alloc_with(cap, 512, 256, 10, 10), Some(3072));
+        assert_eq!(ring.alloc_with(cap, 512, 256, 10, 10), Some(3584)); // exits Q3 -> retire[3]=11
+
+        // Wrapping back into Q0 while `landed_frame == 10 < retire_frame == 11` fails with QuadrantBusy.
+        let expected_reject = MdeiRingReject::QuadrantBusy {
+            quad: 0,
+            cur_frame: 10,
+            landed_frame: 10,
+            retire_frame: 11,
+        };
+        assert_eq!(expected_reject.reason(), "quadrant_busy");
+        assert_eq!(ring.alloc_with(cap, 256, 256, 10, 10), None);
+        assert_eq!(ring.try_alloc_with(cap, 256, 256, 10, 10), Err(expected_reject));
+
+        let mut seen_busy = None;
+        let busy_res = alloc_upload_with_fallback(
+            &ring,
+            cap,
+            256,
+            256,
+            10,
+            10,
+            |off| ("ring", off),
+            |reject, retire| {
+                seen_busy = Some((reject, retire));
+                Ok(("fallback", 123))
+            },
+        );
+        assert_eq!(busy_res, Ok(("fallback", 123)));
+        assert_eq!(seen_busy, Some((expected_reject, [11, 11, 11, 11])));
+
+        // Once frame 11 lands, Q0 reopens on the ring without hitting fallback.
+        let ok_res = alloc_upload_with_fallback(
+            &ring,
+            cap,
+            512,
+            256,
+            11,
+            11,
+            |off| ("ring", off),
+            |_, _| Err("fallback must not run".to_owned()),
+        );
+        assert_eq!(ok_res, Ok(("ring", 0)));
+
+        // Stalled older frame exiting Q0 must not regress `quad_retire_frame[0]` below 11.
+        assert_eq!(ring.alloc_with(cap, 512, 256, 5, 11), Some(512));
+        assert_eq!(ring.retire_frames()[0], 11);
     }
 
     #[test]
