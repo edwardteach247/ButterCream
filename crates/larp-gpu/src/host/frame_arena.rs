@@ -2355,7 +2355,7 @@ impl FrameCompiler {
             *last_stream = None;
         };
 
-        let ensure_batch = |cur: &mut Option<CompiledBatch>, spans_len: usize, queue_id: u32| -> &mut CompiledBatch {
+        fn ensure_batch(cur: &mut Option<CompiledBatch>, spans_len: usize, queue_id: u32) -> &mut CompiledBatch {
             cur.get_or_insert(CompiledBatch {
                 batch_index: 0,
                 queue_id,
@@ -2373,7 +2373,7 @@ impl FrameCompiler {
                 ends_with_present: false,
                 split_reason: BatchSplitReason::None,
             })
-        };
+        }
 
         for (stream_idx, stream) in streams.iter().enumerate() {
             let s_idx = stream_idx as u32;
@@ -2903,13 +2903,13 @@ mod tests {
         assert_eq!(ops[1].as_marker().unwrap().tag_id, 42);
         assert_eq!(ops[1].payload_str(), Some("ShadowPass"));
 
-        let mut words = Vec::new();
+        let mut words: Vec<u32> = Vec::new();
         assert!(ops[2].copy_payload_pod(&mut words));
         assert_eq!(ops[2].as_root_const().unwrap().word_count, 6);
         assert_eq!(words, [1, 2, 3, 4, 5, 6]);
 
         assert_eq!(ops[3].as_bind_table().unwrap().gpu_handle, 0x1000_2000_3000);
-        let mut bars = Vec::new();
+        let mut bars: Vec<u64> = Vec::new();
         assert!(ops[4].copy_payload_pod(&mut bars));
         assert_eq!(ops[4].as_barrier().unwrap().count, 2);
         assert_eq!(bars, [0x1111_2222u64, 0x3333_4444u64]);

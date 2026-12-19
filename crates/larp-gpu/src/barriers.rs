@@ -12252,7 +12252,7 @@ mod device_copy_source_tests {
             (LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE)
         );
         assert_eq!(
-            side_with(LAYOUT_UNORDERED_ACCESS, ACCESS_NO_ACCESS, SYNC_COMPUTE_SHADING, true, true),
+            side_with(crate::barriers::LAYOUT_UNORDERED_ACCESS, ACCESS_NO_ACCESS, SYNC_COMPUTE_SHADING, true, true),
             (LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE)
         );
         assert_eq!(
