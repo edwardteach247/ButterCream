@@ -13,8 +13,9 @@
 //! - Delusion Native Trial (9.6)
 //!
 //! # Default Behavior (Conservative)
-//! All three switches are **off** by default so Windows D3D12 discard zeroing
-//! behavior is unchanged until empirically verified with `LARP_DISCARD_POISON`:
+//! All four switches are **off** by default so Windows D3D12 discard zeroing
+//! and Ampere DCC/HiZ fast-clear behavior are unchanged until empirically
+//! verified with `LARP_DISCARD_POISON` or opted in for profiled A/B:
 //! - `LARP_DISCARD_POISON` (default `none`): `1`/`on`/`true`/`yes`/`all`,
 //!   `skipped` (PengVIn `need=0` rows), `need` (PengVIn `need=1` rows), or
 //!   comma-separated row IDs/ranges (e.g. `13`, `3,7,20-40`). Auto-enables
@@ -27,11 +28,15 @@
 //!   output sizes are known; row 13 (`DXGI_FORMAT_R11G11B10_FLOAT` half-res
 //!   reflection radiance), unknown classes, unknown sizes, and non-zero clear
 //!   colors remain zeroed.
+//! - `LARP_DAG_OVERWRITE_ELIDE` (default `0`, `V5-D3` opt-in): `1`/`on`/`true`/`yes`
+//!   enables DAG pass-liveness full-RT overwrite clear elision for classes proven
+//!   to be completely overwritten before any read with zero partial/alias failures
+//!   (single-sample, zero clear color only; never overrides `LARP_DISCARD_POISON`).
 
 use std::cell::RefCell;
 use std::fmt;
 use std::ops::{Range, RangeInclusive};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -364,7 +369,8 @@ pub(crate) enum Act {
     Zero,
     /// Cleared with [`POISON`] so any texel read before the title writes it shows visibly.
     Poison,
-    /// Skipped (only possible when `LARP_DISCARD_WHITELIST=1` and row has `need = 0`).
+    /// Skipped (only possible when `LARP_DISCARD_WHITELIST=1` and row has `need = 0`,
+    /// or when opt-in `LARP_DAG_OVERWRITE_ELIDE=1` has a monotonic DAG full-RT overwrite proof).
     Skip,
 }
 
@@ -442,10 +448,143 @@ pub(crate) fn decide(whitelist: bool, at: Option<(u32, bool)>, poison: &DiscardP
     }
 }
 
+/// Decides the discard action for a texture matching table row `at` (`None` = unlisted),
+/// combining `LARP_DISCARD_POISON`, `LARP_DISCARD_WHITELIST`, and opt-in
+/// `LARP_DAG_OVERWRITE_ELIDE` (`V5-D3`).
+///
+/// Precedence (fail-closed):
+/// 1. `Poison` always wins when matched.
+/// 2. `Whitelist` skips PengVIn `need = 0` rows with zero clear color (`LARP_DISCARD_WHITELIST=1`).
+/// 3. Opt-in DAG full-RT overwrite elision (`dag_elide && dag_proven`) skips ONLY
+///    single-sample (`samples <= 1`), zero-clear-color (`!non_zero_clear`) acquisitions.
+/// 4. Otherwise returns [`Act::Zero`], keeping Ampere DCC/HiZ fast-clear intact by default.
+#[inline(always)]
+pub(crate) fn decide_with_dag(
+    whitelist: bool,
+    dag_elide: bool,
+    dag_proven: bool,
+    at: Option<(u32, bool)>,
+    poison: &DiscardPoison,
+    non_zero_clear: bool,
+    samples: u32,
+) -> Act {
+    let base = decide(whitelist, at, poison, non_zero_clear);
+    if base == Act::Zero && dag_elide && dag_proven && !non_zero_clear && samples <= 1 {
+        Act::Skip
+    } else {
+        base
+    }
+}
+
+/// Number of consecutive verified full-RT overwrite DAG proofs with zero failures
+/// required before a [`Class`] becomes eligible for opt-in `LARP_DAG_OVERWRITE_ELIDE=1`.
+pub(crate) const DAG_PROOF_CONFIRM_COUNT: u32 = 3;
+
+const MAX_DAG_CLASSES: usize = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DagClassState {
+    Unproven(u32),
+    Proven,
+    Tainted,
+}
+
+/// Monotonic fail-closed per-[`Class`] full-RT overwrite liveness proof cache (`V5-D3`).
+///
+/// A class transitions `Unproven(1..N) -> Proven` only after
+/// [`DAG_PROOF_CONFIRM_COUNT`] verified full-overwrite DAG proofs with zero failures.
+/// Any single partial write, intervening read, overlapping alias conflict, MSAA/non-zero
+/// clear, or escaping acquisition permanently transitions the class to `Tainted` so
+/// it is never elided for the remainder of the session.
+#[derive(Default)]
+pub(crate) struct DagOverwriteLedger {
+    classes: FastMap<Class, DagClassState>,
+    proven_count: usize,
+}
+
+impl DagOverwriteLedger {
+    /// Records one DAG pass-liveness verdict for `class`. Returns `true` iff
+    /// `class` is currently `Proven`.
+    pub(crate) fn note(&mut self, class: Class, proven_full_overwrite: bool) -> bool {
+        if !proven_full_overwrite {
+            if let Some(prev) = self.classes.get_mut(&class) {
+                if *prev == DagClassState::Proven {
+                    self.proven_count = self.proven_count.saturating_sub(1);
+                }
+                *prev = DagClassState::Tainted;
+            } else if self.classes.len() < MAX_DAG_CLASSES {
+                self.classes.insert(class, DagClassState::Tainted);
+            }
+            return false;
+        }
+        match self.classes.get_mut(&class) {
+            Some(DagClassState::Tainted) => false,
+            Some(DagClassState::Proven) => true,
+            Some(DagClassState::Unproven(n)) => {
+                *n = n.saturating_add(1);
+                if *n >= DAG_PROOF_CONFIRM_COUNT {
+                    *self.classes.get_mut(&class).unwrap() = DagClassState::Proven;
+                    self.proven_count += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => {
+                if self.classes.len() >= MAX_DAG_CLASSES {
+                    return false;
+                }
+                if DAG_PROOF_CONFIRM_COUNT <= 1 {
+                    self.classes.insert(class, DagClassState::Proven);
+                    self.proven_count += 1;
+                    true
+                } else {
+                    self.classes.insert(class, DagClassState::Unproven(1));
+                    false
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_proven(&self, class: &Class) -> bool {
+        matches!(self.classes.get(class), Some(DagClassState::Proven))
+    }
+
+    #[inline]
+    pub(crate) fn has_proven(&self) -> bool {
+        self.proven_count > 0
+    }
+}
+
+static DAG_HAS_PROVEN: AtomicBool = AtomicBool::new(false);
+static DAG_LEDGER: Mutex<Option<DagOverwriteLedger>> = Mutex::new(None);
+
+/// Feeds a DAG pass-liveness full-RT overwrite proof verdict into the process-wide
+/// monotonic fail-closed ledger (`V5-D3`). Any `false` verdict permanently taints `class`.
+#[allow(dead_code)]
+pub(crate) fn note_dag_rt_overwrite(class: Class, proven_full_overwrite: bool) {
+    let mut guard = DAG_LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+    let ledger = guard.get_or_insert_with(DagOverwriteLedger::default);
+    ledger.note(class, proven_full_overwrite);
+    DAG_HAS_PROVEN.store(ledger.has_proven(), Ordering::Release);
+}
+
+/// Fast-path query: `false` in 1 relaxed load when no class has been DAG-proven.
+#[inline(always)]
+pub(crate) fn is_dag_proven_overwrite(class: &Class) -> bool {
+    if !DAG_HAS_PROVEN.load(Ordering::Acquire) {
+        return false;
+    }
+    let guard = DAG_LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().is_some_and(|l| l.is_proven(class))
+}
+
 struct Config {
     poison: DiscardPoison,
     classify: bool,
     whitelist: bool,
+    dag_elide: bool,
 }
 
 static STATE: AtomicU8 = AtomicU8::new(0); // 0 = uninit, 1 = inactive, 2 = active
@@ -475,22 +614,26 @@ fn init_config() -> &'static Config {
         };
         let classify = env_on("LARP_DISCARD_CLASSIFY") || poison != DiscardPoison::None;
         let whitelist = env_on("LARP_DISCARD_WHITELIST");
-        let is_active = classify || whitelist;
+        // V5-D3: opt-in ONLY (`LARP_DAG_OVERWRITE_ELIDE=1`), strictly default OFF so
+        // Ampere DCC/HiZ fast-clear stays intact by default.
+        let dag_elide = env_on("LARP_DAG_OVERWRITE_ELIDE");
+        let is_active = classify || whitelist || dag_elide;
         if is_active {
             tracing::info!(
                 poison = ?poison,
                 classify,
                 whitelist,
+                dag_elide,
                 rows = built_in().len(),
-                "discard_zero: active (LARP_DISCARD_POISON / LARP_DISCARD_CLASSIFY / LARP_DISCARD_WHITELIST)"
+                "discard_zero: active (LARP_DISCARD_POISON / LARP_DISCARD_CLASSIFY / LARP_DISCARD_WHITELIST / LARP_DAG_OVERWRITE_ELIDE)"
             );
         }
         STATE.store(if is_active { 2 } else { 1 }, Ordering::Release);
-        Config { poison, classify, whitelist }
+        Config { poison, classify, whitelist, dag_elide }
     })
 }
 
-/// Fast-path gate: `false` (1 relaxed load) when all three discard switches are off.
+/// Fast-path gate: `false` (1 relaxed load) when all four discard switches are off.
 #[inline(always)]
 pub(crate) fn active() -> bool {
     match STATE.load(Ordering::Relaxed) {
@@ -498,9 +641,15 @@ pub(crate) fn active() -> bool {
         2 => true,
         _ => {
             let cfg = init_config();
-            cfg.classify || cfg.whitelist
+            cfg.classify || cfg.whitelist || cfg.dag_elide
         }
     }
+}
+
+/// Opt-in gate for `LARP_DAG_OVERWRITE_ELIDE=1` (`V5-D3`, strictly default OFF).
+#[inline(always)]
+pub(crate) fn dag_overwrite_elide_enabled() -> bool {
+    active() && config().dag_elide
 }
 
 #[inline(always)]
@@ -634,12 +783,12 @@ struct TlsCache {
     frame: u64,
     key: u64,
     resolved: Option<Arc<Resolved>>,
-    counts: [u64; 4],
+    counts: [u64; 5],
 }
 
 impl TlsCache {
     const fn new() -> Self {
-        Self { frame: u64::MAX, key: 0, resolved: None, counts: [0; 4] }
+        Self { frame: u64::MAX, key: 0, resolved: None, counts: [0; 5] }
     }
 
     #[cold]
@@ -655,7 +804,7 @@ impl TlsCache {
     }
 
     #[inline(always)]
-    fn record_local(&mut self, act: Act, unlisted: bool) {
+    fn record_local(&mut self, act: Act, unlisted: bool, dag_elided: bool) {
         let idx = match act {
             Act::Zero => 0,
             Act::Poison => 1,
@@ -665,8 +814,31 @@ impl TlsCache {
         if unlisted {
             self.counts[3] += 1;
         }
+        if dag_elided {
+            self.counts[4] += 1;
+        }
     }
 
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn classify_cached_with_dag(
+        &mut self,
+        class: &Class,
+        whitelist: bool,
+        dag_elide: bool,
+        dag_proven: bool,
+        poison: &DiscardPoison,
+        non_zero_clear: bool,
+        samples: u32,
+    ) -> (u64, Option<(u32, bool)>, Act) {
+        let row = self.resolved.as_ref().and_then(|map| map.get(class).copied());
+        let base = decide(whitelist, row, poison, non_zero_clear);
+        let act = decide_with_dag(whitelist, dag_elide, dag_proven, row, poison, non_zero_clear, samples);
+        self.record_local(act, row.is_none(), base == Act::Zero && act == Act::Skip);
+        (self.key, row, act)
+    }
+
+    #[cfg(test)]
     #[inline(always)]
     fn classify_cached(
         &mut self,
@@ -675,10 +847,7 @@ impl TlsCache {
         poison: &DiscardPoison,
         non_zero_clear: bool,
     ) -> (u64, Option<(u32, bool)>, Act) {
-        let row = self.resolved.as_ref().and_then(|map| map.get(class).copied());
-        let act = decide(whitelist, row, poison, non_zero_clear);
-        self.record_local(act, row.is_none());
-        (self.key, row, act)
+        self.classify_cached_with_dag(class, whitelist, false, false, poison, non_zero_clear, 1)
     }
 
     #[cfg(test)]
@@ -700,14 +869,15 @@ impl TlsCache {
 
     #[cfg(test)]
     fn take_counts(&mut self) -> [u64; 4] {
-        std::mem::take(&mut self.counts)
+        let [z, p, s, u, _] = std::mem::take(&mut self.counts);
+        [z, p, s, u]
     }
 }
 
 #[cold]
 #[inline(never)]
-fn flush_global_counts(counts: &mut [u64; 4]) {
-    let [z, p, s, u] = std::mem::take(counts);
+fn flush_global_counts(counts: &mut [u64; 5]) {
+    let [z, p, s, u, d] = std::mem::take(counts);
     if z != 0 {
         CNT_ZERO.fetch_add(z, Ordering::Relaxed);
     }
@@ -719,6 +889,9 @@ fn flush_global_counts(counts: &mut [u64; 4]) {
     }
     if u != 0 {
         CNT_UNLISTED.fetch_add(u, Ordering::Relaxed);
+    }
+    if d != 0 {
+        CNT_DAG_ELIDED.fetch_add(d, Ordering::Relaxed);
     }
 }
 
@@ -799,6 +972,7 @@ static CNT_ZERO: AtomicU64 = AtomicU64::new(0);
 static CNT_POISON: AtomicU64 = AtomicU64::new(0);
 static CNT_SKIP: AtomicU64 = AtomicU64::new(0);
 static CNT_UNLISTED: AtomicU64 = AtomicU64::new(0);
+static CNT_DAG_ELIDED: AtomicU64 = AtomicU64::new(0);
 static CNT_BATCH_ITEMS: AtomicU64 = AtomicU64::new(0);
 static CNT_BATCH_RUNS: AtomicU64 = AtomicU64::new(0);
 
@@ -886,16 +1060,27 @@ pub(crate) fn classify_and_record(
     thread_local! {
         static CACHE: RefCell<GlobalTlsCache> = const { RefCell::new(GlobalTlsCache(TlsCache::new())) };
     }
+    let dag_elide = dag_overwrite_elide_enabled();
+    let dag_proven = dag_elide && is_dag_proven_overwrite(&class);
+    let eff_samples = samples.max(1);
     let (key, row, act) = CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         if frame == 0 || cache.0.frame != frame {
             flush_global_counts(&mut cache.0.counts);
             cache.0.refresh(frame, &TITLE, current_sizes);
         }
-        cache.0.classify_cached(&class, cfg.whitelist, &cfg.poison, non_zero_clear)
+        cache.0.classify_cached_with_dag(
+            &class,
+            cfg.whitelist,
+            dag_elide,
+            dag_proven,
+            &cfg.poison,
+            non_zero_clear,
+            eff_samples,
+        )
     });
     if cfg.classify {
-        record_classify(class, samples.max(1), sub, key, row, act, by_copy);
+        record_classify(class, eff_samples, sub, key, row, act, by_copy);
     }
     act
 }
@@ -957,12 +1142,13 @@ pub(crate) fn poll(frames: f64) {
     let z = CNT_ZERO.swap(0, Ordering::Relaxed) as f64 / f;
     let s = CNT_SKIP.swap(0, Ordering::Relaxed) as f64 / f;
     let u = CNT_UNLISTED.swap(0, Ordering::Relaxed) as f64 / f;
+    let d = CNT_DAG_ELIDED.swap(0, Ordering::Relaxed) as f64 / f;
     let bi = CNT_BATCH_ITEMS.swap(0, Ordering::Relaxed) as f64 / f;
     let br = CNT_BATCH_RUNS.swap(0, Ordering::Relaxed) as f64 / f;
     if z + s > 0.0 {
         let (render, output) = TITLE.sizes();
         tracing::info!(
-            "discard_zero whitelist (30 s, render {}x{} output {}x{}): skipped {s:.1}/f, zeroed {z:.1}/f (unlisted {u:.1}/f); batched {bi:.1} items into {br:.1} parallel runs/f",
+            "discard_zero whitelist/dag (30 s, render {}x{} output {}x{}): skipped {s:.1}/f (dag_elided {d:.1}/f), zeroed {z:.1}/f (unlisted {u:.1}/f); batched {bi:.1} items into {br:.1} parallel runs/f",
             render.0,
             render.1,
             output.0,
@@ -1273,5 +1459,66 @@ mod tests {
         // Local counts: 4 Zero (r2, r3, r5, r6), 0 Poison, 2 Skip (r1, r4), 3 unlisted (r3, r5, r6).
         assert_eq!(cache.take_counts(), [4, 0, 2, 3]);
         assert_eq!(cache.take_counts(), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn dag_overwrite_elide_defaults_off_and_ledger_is_monotonic_fail_closed() {
+        // Safety invariant: opt-in `LARP_DAG_OVERWRITE_ELIDE` is strictly OFF by default so
+        // Ampere DCC/HiZ fast-clear and `LARP_DISCARD_WHITELIST` behavior remain untouched.
+        if std::env::var_os("LARP_DAG_OVERWRITE_ELIDE").is_none() {
+            assert!(!dag_overwrite_elide_enabled());
+        }
+
+        let skip_row = Some((2, false));
+        let need_row = Some((13, true));
+
+        // With `dag_elide = false` (default), `decide_with_dag` matches `decide` identically
+        // even when `dag_proven = true`!
+        assert_eq!(decide_with_dag(false, false, true, None, &DiscardPoison::None, false, 1), Act::Zero);
+        assert_eq!(decide_with_dag(false, false, true, need_row, &DiscardPoison::None, false, 1), Act::Zero);
+        assert_eq!(decide_with_dag(true, false, false, skip_row, &DiscardPoison::None, false, 1), Act::Skip);
+
+        // With `dag_elide = true` AND `dag_proven = true`, single-sample zero-clear elides to Skip.
+        assert_eq!(decide_with_dag(false, true, true, None, &DiscardPoison::None, false, 1), Act::Skip);
+        assert_eq!(decide_with_dag(false, true, true, need_row, &DiscardPoison::None, false, 1), Act::Skip);
+
+        // Fail-closed guards: unproven, MSAA (samples > 1), non-zero clear, and Poison override.
+        assert_eq!(decide_with_dag(false, true, false, None, &DiscardPoison::None, false, 1), Act::Zero);
+        assert_eq!(decide_with_dag(false, true, true, None, &DiscardPoison::None, false, 4), Act::Zero);
+        assert_eq!(decide_with_dag(false, true, true, None, &DiscardPoison::None, true, 1), Act::Zero);
+        assert_eq!(decide_with_dag(false, true, true, None, &DiscardPoison::All, false, 1), Act::Poison);
+        assert_eq!(decide_with_dag(false, true, true, need_row, &DiscardPoison::Need, false, 1), Act::Poison);
+
+        // Monotonic fail-closed `DagOverwriteLedger`: requires DAG_PROOF_CONFIRM_COUNT proofs
+        // with zero failures; any single failure permanently taints the class.
+        let cls_a = class(26, QUALITY.0, 1, 0x3);
+        let cls_b = class(87, QUALITY.0, 1, 0x3);
+        let mut ledger = DagOverwriteLedger::default();
+        assert!(!ledger.has_proven());
+        assert!(!ledger.is_proven(&cls_a));
+
+        for step in 1..DAG_PROOF_CONFIRM_COUNT {
+            assert!(!ledger.note(cls_a, true), "step {step} below confirmation threshold");
+            assert!(!ledger.is_proven(&cls_a));
+        }
+        assert!(ledger.note(cls_a, true), "reaches Proven at threshold");
+        assert!(ledger.is_proven(&cls_a));
+        assert!(ledger.has_proven());
+
+        // Single negative verdict revokes Proven and permanently taints cls_a.
+        assert!(!ledger.note(cls_a, false));
+        assert!(!ledger.is_proven(&cls_a));
+        assert!(!ledger.has_proven());
+        for _ in 0..10 {
+            assert!(!ledger.note(cls_a, true), "tainted class must stay tainted forever");
+            assert!(!ledger.is_proven(&cls_a));
+        }
+
+        // Independent class `cls_b` can still reach Proven cleanly.
+        for _ in 0..DAG_PROOF_CONFIRM_COUNT {
+            ledger.note(cls_b, true);
+        }
+        assert!(ledger.is_proven(&cls_b));
+        assert!(ledger.has_proven());
     }
 }
