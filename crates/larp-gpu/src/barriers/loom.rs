@@ -176,6 +176,10 @@ pub(crate) struct ListState {
     /// `false` so [`Self::discard_trailing_rt_barrier`] fails closed on non-compute or
     /// freshly constructed lists).
     is_compute: AtomicBool,
+    /// `W12C-10b` (`02-larpcity 8b7cb1b5c` `#211`, GPL-3.0-or-later): `true` only while
+    /// the immediately preceding command on this recording was a full global barrier
+    /// (`FULL`) with no intervening GPU work, `twin_in`, aliased zeros, or handoff.
+    after_full_barrier: AtomicBool,
     /// `LARP_RT_PARALLEL_BUILDS`: held post-build RT barrier on this list.
     pub(super) rt: super::rtpar::RtState,
 }
@@ -205,6 +209,18 @@ impl ListState {
     pub(crate) fn mark_rt_producers_dirty(&self) {
         if self.rt_producers_clean.load(Relaxed) {
             self.rt_producers_clean.store(false, Release);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn is_after_full(&self) -> bool {
+        self.after_full_barrier.load(Relaxed)
+    }
+
+    #[inline(always)]
+    pub(super) fn set_after_full(&self, v: bool) {
+        if self.after_full_barrier.load(Relaxed) != v {
+            self.after_full_barrier.store(v, Relaxed);
         }
     }
 
@@ -1172,8 +1188,21 @@ fn count(i: usize, n: u64) {
     C[i].fetch_add(n, Relaxed);
 }
 
+/// True iff `list` is immediately after a full global barrier (`FULL`) with no
+/// intervening GPU commands (`HostList::last_global_barrier()` cleared automatically
+/// on every draw/dispatch/copy/open/reset), `twin_in`, aliased zeros, held RT barriers,
+/// or non-FULL Loom work (`W12C-10b`).
+#[inline(always)]
+pub(super) fn is_after_full_barrier(list: &HostList) -> bool {
+    list.loom.is_after_full()
+        && !list.loom.rt.has_held()
+        && !list.loom.has_deferred_gfx.load(Acquire)
+        && list.last_global_barrier() == Some(super::FULL)
+}
+
 /// `LARP_COPY_BATCH_BARRIERS`: holds a copy-after wait in the buffer if empty.
 pub(super) fn hold_copy_after(list: &HostList, g: Global) -> bool {
+    list.loom.set_after_full(false);
     list.loom.mark_rt_producers_dirty();
     if !on() || !(barrier_coalesce() || sync_after_compute()) {
         return false;
@@ -1191,6 +1220,7 @@ pub(super) fn hold_copy_after(list: &HostList, g: Global) -> bool {
 
 /// `LARP_COPY_BATCH_BARRIERS`: consumes a held copy-after wait when immediately followed by copy-before.
 pub(super) fn copy_before(list: &HostList) -> bool {
+    list.loom.set_after_full(false);
     list.loom.mark_rt_producers_dirty();
     if !on() || !list.loom.has_pending.load(Acquire) {
         return false;
@@ -1207,6 +1237,7 @@ pub(super) fn copy_before(list: &HostList) -> bool {
 
 /// Resets Loom and `rtpar` state when `list` is opened/reset.
 pub(crate) fn opened(list: &HostList) {
+    list.loom.set_after_full(false);
     if !on() {
         return;
     }
@@ -1240,6 +1271,7 @@ pub(crate) fn opened(list: &HostList) {
 /// graphics wait. Lock-free when idle (`V4-A4`).
 #[inline]
 pub(crate) fn work(list: &HostList) {
+    list.loom.set_after_full(false);
     list.loom.mark_rt_producers_dirty();
     if !on() {
         return;
@@ -1267,6 +1299,7 @@ pub(crate) fn work(list: &HostList) {
 /// buffered (so back-to-back `rt::record_jobs` calls can overlap).
 #[inline]
 pub(crate) fn layer(list: &HostList) {
+    list.loom.set_after_full(false);
     list.loom.mark_rt_producers_dirty();
     if !on() {
         return;
@@ -1292,6 +1325,7 @@ pub(crate) fn layer(list: &HostList) {
 #[inline]
 #[allow(dead_code)]
 pub(crate) fn flush(list: &HostList) {
+    list.loom.set_after_full(false);
     list.loom.mark_rt_producers_dirty();
     if !on() {
         return;
@@ -1313,6 +1347,7 @@ pub(crate) fn flush(list: &HostList) {
 /// buffered barriers, narrowing pure compute-UAV shading `SyncAfter` to compute.
 #[inline]
 pub(crate) fn dispatch(list: &HostList) {
+    list.loom.set_after_full(false);
     if !on() {
         return;
     }
@@ -1344,6 +1379,7 @@ fn needs_raytracing_flush(has_held_rt: bool, has_pending: bool, has_deferred_gfx
 #[cold]
 #[inline(never)]
 pub(crate) fn dispatch_raytracing(list: &HostList) -> bool {
+    list.loom.set_after_full(false);
     if !on() {
         return false;
     }
@@ -1386,6 +1422,9 @@ pub(super) fn push_global(list: &HostList, g: Global) -> bool {
         p.copy_after = false;
         p.push(&gs, &[], &[]);
     }
+    s.set_after_full(
+        g == super::FULL && p.buffers.is_empty() && p.textures.is_empty() && !p.has_deferred_gfx(),
+    );
     s.has_pending.store(true, Release);
     true
 }
@@ -1395,6 +1434,7 @@ pub(super) fn push_global(list: &HostList, g: Global) -> bool {
 /// should record `g` directly (with compute chain cleared).
 #[inline]
 pub(super) fn flush_with_global(list: &HostList, g: Global) -> bool {
+    list.loom.set_after_full(false);
     list.loom.mark_rt_producers_dirty();
     if !on() || !super::graph::on() {
         return false;
@@ -1415,6 +1455,7 @@ pub(super) fn flush_with_global(list: &HostList, g: Global) -> bool {
 }
 
 fn push_buffers_inner(list: &HostList, buffers: &[Buffer], mark_rt_dirty: bool) -> bool {
+    list.loom.set_after_full(false);
     if mark_rt_dirty {
         list.loom.mark_rt_producers_dirty();
     }
@@ -1470,6 +1511,7 @@ pub(super) fn push_compute_buffers(list: &HostList, buffers: &[Buffer]) -> bool 
 /// with subsequent title or copy barriers. Caller must keep all referenced texture
 /// resources alive on `list` until reset.
 pub(crate) fn push_textures(list: &HostList, textures: &[Texture]) -> bool {
+    list.loom.set_after_full(false);
     list.loom.mark_rt_producers_dirty();
     if textures.is_empty()
         || !on()
@@ -1513,6 +1555,7 @@ pub(crate) fn push_textures(list: &HostList, textures: &[Texture]) -> bool {
 /// Returns `false` when idle or graph is off so caller can emit directly.
 #[inline]
 pub(super) fn flush_with_buffers(list: &HostList, buffers: &[Buffer]) -> bool {
+    list.loom.set_after_full(false);
     list.loom.mark_rt_producers_dirty();
     if buffers.is_empty() || !on() || !super::graph::on() {
         return false;
@@ -1537,6 +1580,7 @@ pub(super) fn flush_with_buffers(list: &HostList, buffers: &[Buffer]) -> bool {
 /// off so caller can fall back to `loom::work` + `record_textures7`.
 #[inline]
 pub(crate) fn flush_with_textures(list: &HostList, textures: &[Texture]) -> bool {
+    list.loom.set_after_full(false);
     list.loom.mark_rt_producers_dirty();
     if textures.is_empty() || !on() || !super::graph::on() {
         return false;
@@ -1565,6 +1609,7 @@ pub(super) fn flush_with_buffers_and_textures(
     buffers: &[Buffer],
     textures: &[Texture],
 ) -> bool {
+    list.loom.set_after_full(false);
     list.loom.mark_rt_producers_dirty();
     if (buffers.is_empty() && textures.is_empty()) || !on() || !super::graph::on() {
         return false;
@@ -1588,6 +1633,7 @@ pub(super) fn flush_with_buffers_and_textures(
 /// Returns `false` when idle or graph is off so caller can emit directly.
 #[inline]
 pub(super) fn flush_dispatch_with_buffers(list: &HostList, buffers: &[Buffer]) -> bool {
+    list.loom.set_after_full(false);
     if buffers.is_empty() || !on() || !super::graph::on() {
         return false;
     }
@@ -1606,6 +1652,7 @@ pub(super) fn flush_dispatch_with_buffers(list: &HostList, buffers: &[Buffer]) -
 #[cold]
 #[inline(never)]
 pub(super) fn note_raytracing(list: &HostList) {
+    list.loom.set_after_full(false);
     if !on() {
         return;
     }
