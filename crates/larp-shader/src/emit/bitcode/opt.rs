@@ -60,6 +60,7 @@ mod float_fast;
 pub(crate) mod foliage_mesh;
 mod fpclass;
 mod gfx_flow;
+mod guarded;
 mod guarded_facts;
 mod half_lanes;
 mod lanes;
@@ -1974,6 +1975,9 @@ impl Module {
         }
         if passes & JUMPS != 0 && !self.blocks.is_empty() {
             p.run(self, "forward", Self::forward);
+        }
+        if passes & FOLD != 0 && guarded::lighting_gates_enabled() && !self.blocks.is_empty() {
+            p.run(self, "guard_material_work", |m| m.guard_material_work(ctx));
         }
         if passes & DEAD != 0 {
             if ctx.pixel_stage && dedup_discards_enabled() {
