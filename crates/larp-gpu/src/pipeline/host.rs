@@ -64,6 +64,16 @@ struct MeshLinkKey {
 static MESH_LINK_CACHE: OnceLock<std::sync::Mutex<crate::host::FastMap<MeshLinkKey, Result<Arc<MeshCode>, String>>>> =
     OnceLock::new();
 
+/// Releases cached linked mesh+pixel DXIL payloads after startup warmup so
+/// `evict_warm_payloads` does not leave linked bytecodes pinned in RAM.
+pub(super) fn clear_mesh_link_cache() {
+    if let Some(cache) = MESH_LINK_CACHE.get() {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+}
+
 /// Whether a mesh pipeline should run `mesh_link` (`W12D-2`): runs on regular,
 /// warm-manifest, and `cached_only` hydration paths alike (skipping only replaced
 /// mesh shaders, unpacked half-pair stages, or unpromoted lean translations whose

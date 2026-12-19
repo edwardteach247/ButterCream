@@ -398,16 +398,19 @@ pub(in crate::emit::bitcode) fn type_half_weight(m: &Module, ty: Ty) -> usize {
 }
 
 /// Half-register scalar weight of instruction `id`, giving `0` to invocation-constant
-/// bound handles (`createHandleFromBinding` / `annotateHandle`) that occupy uniform
-/// descriptors rather than VGPRs.
+/// bound handles (`createHandleFromBinding` / `annotateHandle`) and to aggregate DXIL
+/// return structs (`ResRet`/`CBufRet`, whose live lanes are already counted via their
+/// extracted scalar uses so we never double-count loads against `opt_config_for`'s
+/// calibrated `64`/`80`/`84` VGPR thresholds).
 pub(in crate::emit::bitcode) fn scalar_half_weight(m: &Module, id: u32) -> usize {
     let ty = m.insts[id as usize].ty;
-    if matches!(&m.types[ty.0 as usize], TypeDef::Struct(Some(name), _) if name == "dx.types.Handle")
-        && m.is_bound_handle(id)
-    {
-        return 0;
+    match &m.types[ty.0 as usize] {
+        TypeDef::Struct(Some(name), _) if name == "dx.types.Handle" => {
+            if m.is_bound_handle(id) { 0 } else { HALF_REG }
+        }
+        TypeDef::Struct(..) => 0,
+        _ => type_half_weight(m, ty),
     }
-    type_half_weight(m, ty)
 }
 
 /// True iff `handle` traces through `dx.op.annotateHandle` to an invocation-immutable
@@ -855,8 +858,19 @@ impl ScalarPressure {
                 b_peak_pred = b_peak_pred.max(cur_pred);
             }
 
-            if is_loop_header[b] {
-                max_loop_backedge_half = max_loop_backedge_half.max(cur_half);
+            if is_loop_header[b] && words > 0 {
+                let mut hdr_half = 0usize;
+                let bb = b * words;
+                for w in 0..words {
+                    let mut bits = live_in[bb + w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let id = cross_to_inst[w * 64 + tz] as usize;
+                        hdr_half += usize::from(half_weights[id]);
+                    }
+                }
+                max_loop_backedge_half = max_loop_backedge_half.max(hdr_half);
             }
             block_peak_half[b] = b_peak_half;
             block_peak_scalars[b] = b_peak_half.div_ceil(HALF_REG);
@@ -1005,7 +1019,9 @@ fn scalar_pressure_counts_half_f32_i64_struct_predicates_and_hot_regions() {
     let exit = m.new_block();
 
     // Entry defines: 4 halfs (2 scalars), 2 f32s (2 scalars), 2 i64s (4 scalars),
-    // 1 struct{f32; 4} (4 scalars), and 3 i1 predicates (0 scalars, 3 preds) => 12 scalars live-out!
+    // 1 aggregate struct{f32; 4} (0 scalars — aggregate return carriers like ResRet/CBufRet
+    // are counted via their extracted lanes so loads are never double-counted), and
+    // 3 i1 predicates (0 scalars, 3 preds) => 8 scalars live-out!
     let hs: Vec<V> = (0..4).map(|_| m.load(entry, p_h)).collect();
     let fs: Vec<V> = (0..2).map(|_| m.load(entry, p_f)).collect();
     let ds: Vec<V> = (0..2).map(|_| m.load(entry, p_i64)).collect();
@@ -1013,7 +1029,7 @@ fn scalar_pressure_counts_half_f32_i64_struct_predicates_and_hot_regions() {
     let v4 = m.load(entry, p_v4);
     m.terminate(entry, Term::Br(hot));
 
-    // Hot block adds 6 local f32 temporaries live simultaneously => 12 + 6 = 18 scalars!
+    // Hot block adds 6 local f32 temporaries live simultaneously => 8 + 6 = 14 scalars!
     let temps: Vec<V> = (0..6).map(|_| m.load(hot, p_f)).collect();
     for &t in &temps {
         m.store(hot, p_f, t);
@@ -1038,15 +1054,17 @@ fn scalar_pressure_counts_half_f32_i64_struct_predicates_and_hot_regions() {
     let _ = i32t;
 
     let sp = ScalarPressure::analyze(&m).expect("pressure");
-    assert_eq!(sp.block_peak_scalars[entry], 12);
-    assert_eq!(sp.block_peak_scalars[hot], 18);
-    assert_eq!(sp.block_peak_scalars[exit], 12);
-    assert_eq!(sp.peak_scalars, 18);
+    assert_eq!(sp.block_peak_scalars[entry], 8);
+    assert_eq!(sp.block_peak_scalars[hot], 14);
+    assert_eq!(sp.block_peak_scalars[exit], 8);
+    assert_eq!(sp.peak_scalars, 14);
     assert_eq!(sp.peak_predicates, 3);
-    assert_eq!(sp.high_pressure_region_blocks(15), vec![hot]);
-    let hot_mask = sp.hot_blocks(15);
+    assert_eq!(sp.high_pressure_region_blocks(12), vec![hot]);
+    let hot_mask = sp.hot_blocks(12);
     let V::Inst(v4_id) = v4 else { panic!() };
+    let V::Inst(f0_id) = fs[0] else { panic!() };
     let V::Inst(t0_id) = temps[0] else { panic!() };
-    assert!(sp.spans_hot_region(v4_id, &hot_mask));
+    assert_eq!(sp.half_weights[v4_id as usize], 0);
+    assert!(sp.spans_hot_region(f0_id, &hot_mask));
     assert!(!sp.spans_hot_region(t0_id, &hot_mask));
 }

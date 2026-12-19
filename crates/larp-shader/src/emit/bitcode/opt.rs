@@ -1921,17 +1921,13 @@ impl Module {
                 && cfg.sink_remat != SinkRematMode::None
                 && !self.blocks.is_empty()
             {
-                used_sink_remat = p.run(self, "sink_and_rematerialize", |m| m.sink_and_rematerialize(cfg.sink_remat));
-                if used_sink_remat {
-                    p.run(self, "drop_dead", Self::drop_dead);
-                }
-            }
-            // V5-C1: DXIL peak-live-scalar pressure-guided sinking & rematerialization.
-            // Triggers strictly in high-pressure regions (`peak_scalars >= 48`, matching
-            // `dxc_opt.rs`'s high-pressure boundary) with zero extra work on low-pressure shaders.
-            if passes & REUSE != 0 && !self.blocks.is_empty() {
-                const PRESSURE_SINK_THRESHOLD: usize = 48;
-                const PRESSURE_REMAT_THRESHOLD: usize = 48;
+                // V5-C1: DXIL peak-live-scalar pressure-guided sinking & rematerialization.
+                // Runs BEFORE legacy `sink_and_rematerialize` (which dumps into `prefix[dst]`
+                // at block top) so sunk/rematted defs land right at their first use (`pos_t`),
+                // gated strictly on calibrated high-pressure / spilling shaders (`cfg.sink_remat != None`)
+                // so `< 84` VGPR `WideLoads` shaders preserve full LICM and load latency hiding.
+                const PRESSURE_SINK_THRESHOLD: usize = 72;
+                const PRESSURE_REMAT_THRESHOLD: usize = 72;
                 let mut pressure_changed = false;
                 pressure_changed |= p.run(self, "pressure_sink", |m| {
                     let s = m.pressure_sink(PRESSURE_SINK_THRESHOLD);
@@ -1942,6 +1938,12 @@ impl Module {
                     r.remat_cross_block + r.remat_intra_block > 0
                 });
                 if pressure_changed {
+                    used_sink_remat = true;
+                    p.run(self, "drop_dead", Self::drop_dead);
+                }
+                if p.run(self, "sink_and_rematerialize", |m| {
+                    m.sink_and_rematerialize(cfg.sink_remat)
+                }) {
                     used_sink_remat = true;
                     p.run(self, "drop_dead", Self::drop_dead);
                 }
@@ -23840,8 +23842,9 @@ mod pr3145_tests {
         s.m.store(entry, ptr_h, ht);
         s.m.terminate(entry, Term::CondBr(cond, hot, other));
 
-        // 40 simultaneously live values in `hot` push peak > 70 scalars.
-        let pads: Vec<V> = (0..40).map(|_| s.m.load(hot, ptr_i)).collect();
+        // 60 simultaneously live values in `hot` push peak >= 84 scalars (crossing
+        // `VERY_HIGH_PRESSURE_VGPRS` so `opt_config_for` enables `cfg.sink_remat`).
+        let pads: Vec<V> = (0..60).map(|_| s.m.load(hot, ptr_i)).collect();
         for &p in &pads {
             s.m.store(hot, ptr_i, p);
         }
@@ -23868,7 +23871,7 @@ mod pr3145_tests {
         let after = s.m.peak_live_scalars();
         s.m.verify().expect("valid SSA after V5-C1 pipeline");
         assert!(summary.used_sink_remat, "high-pressure shader must trigger V5-C1 sink/remat");
-        assert!(before >= 68, "expected initial peak >= 68, got {before}");
+        assert!(before >= 84, "expected initial peak >= 84, got {before}");
         assert!(
             after <= before - 24,
             "expected >= 24-scalar peak reduction: before={before} after={after}"
