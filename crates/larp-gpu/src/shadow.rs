@@ -1419,6 +1419,65 @@ fn cold_skip_log(frames: f64) {
     );
 }
 
+thread_local! {
+    /// Reusable lists ([`Scratch`]) for refresh scratch work so hot-path
+    /// `update_free` / `update_pieces` / `copy_stale` / `copy_stale_pieces`
+    /// calls avoid per-call heap allocations (adapted from `01-vodka b867175`,
+    /// GPL-3.0-or-later).
+    static MARKS_SCRATCH: std::cell::Cell<Vec<(usize, u64)>> = const { std::cell::Cell::new(Vec::new()) };
+    static RUNS_SCRATCH: std::cell::Cell<Vec<(usize, usize)>> = const { std::cell::Cell::new(Vec::new()) };
+    static GROUP_SCRATCH: std::cell::Cell<Vec<(usize, usize)>> = const { std::cell::Cell::new(Vec::new()) };
+    static STALE_PIECE_SCRATCH: std::cell::Cell<Vec<(PiecePage, bool)>> = const { std::cell::Cell::new(Vec::new()) };
+    #[cfg(feature = "diagnostics")]
+    static WHY_SCRATCH: std::cell::Cell<Vec<(usize, usize, bool)>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// Panic-safe, re-entrancy-safe reusable TLS `Vec<T>`, empty when taken.
+/// Taken out of its `Cell` rather than borrowed in place, so nested refreshes
+/// or fault paths simply allocate a temporary `Vec` instead of panicking.
+/// Returns cleared to TLS on drop (including unwind), releasing capacity above
+/// `crate::host::KEEP_BYTES` (256 KiB).
+struct Scratch<T: 'static> {
+    list: Vec<T>,
+    home: &'static std::thread::LocalKey<std::cell::Cell<Vec<T>>>,
+}
+
+impl<T: 'static> Scratch<T> {
+    #[inline]
+    fn take(home: &'static std::thread::LocalKey<std::cell::Cell<Vec<T>>>) -> Self {
+        let mut list = home.try_with(std::cell::Cell::take).unwrap_or_default();
+        list.clear();
+        Self { list, home }
+    }
+}
+
+impl<T: 'static> std::ops::Deref for Scratch<T> {
+    type Target = Vec<T>;
+
+    #[inline]
+    fn deref(&self) -> &Vec<T> {
+        &self.list
+    }
+}
+
+impl<T: 'static> std::ops::DerefMut for Scratch<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Vec<T> {
+        &mut self.list
+    }
+}
+
+impl<T: 'static> Drop for Scratch<T> {
+    #[inline]
+    fn drop(&mut self) {
+        use crate::host::Reuse;
+        let mut list = std::mem::take(&mut self.list);
+        list.reuse();
+        let _ = self.home.try_with(|home| home.set(list));
+    }
+}
+
+#[cfg(test)]
 struct StalePlan {
     runs: Vec<(usize, usize)>,
     #[cfg(feature = "diagnostics")]
@@ -1448,7 +1507,7 @@ fn push_contiguous_run(runs: &mut Vec<(usize, usize)>, a: usize, b: usize) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn plan_stale_spans(
+fn plan_stale_spans_into(
     start: usize,
     len: usize,
     copied: &mut [u64],
@@ -1459,9 +1518,14 @@ fn plan_stale_spans(
     written: &[(usize, u64)],
     subs: &[(usize, u64, u64, u16)],
     marks: Option<&[(usize, u64)]>,
-) -> StalePlan {
+    runs: &mut Vec<(usize, usize)>,
+    #[cfg(feature = "diagnostics")] why: &mut Vec<(usize, usize, bool)>,
+) -> (usize, usize) {
     const KERNEL_PAGE: usize = 4096;
     const SUB_PAGES: usize = PAGE / KERNEL_PAGE;
+    runs.clear();
+    #[cfg(feature = "diagnostics")]
+    why.clear();
     let base = start / PAGE;
     let end = start + len;
     let pages = base..base + copied.len();
@@ -1470,15 +1534,13 @@ fn plan_stale_spans(
         .map(|(marks, v)| cold_skip::Chunks::new(v, pages, marks));
     let mut writes = written.iter().peekable();
     let mut sub_iter = subs.iter().peekable();
-    let (mut runs, mut run): (Vec<(usize, usize)>, Option<usize>) = (Vec::new(), None);
-    #[cfg(feature = "diagnostics")]
-    let mut why = Vec::new();
+    let mut run: Option<usize> = None;
     let (mut walked, mut passed) = (0usize, 0usize);
     let last = (to - 1) / PAGE;
     for span in cold_skip::spans(from / PAGE, last) {
         if chunks.as_ref().is_some_and(|c| c.unchanged(&span)) {
             if let Some(first) = run.take() {
-                push_contiguous_run(&mut runs, (first * PAGE).max(from), (span.start * PAGE).min(to));
+                push_contiguous_run(runs, (first * PAGE).max(from), (span.start * PAGE).min(to));
             }
             passed += span.len();
             continue;
@@ -1522,7 +1584,7 @@ fn plan_stale_spans(
                     && bits != u16::MAX
                 {
                     if let Some(first) = run.take() {
-                        push_contiguous_run(&mut runs, (first * PAGE).max(from), (page * PAGE).min(to));
+                        push_contiguous_run(runs, (first * PAGE).max(from), (page * PAGE).min(to));
                     }
                     let mut k = 0usize;
                     while k < SUB_PAGES {
@@ -1536,7 +1598,7 @@ fn plan_stale_spans(
                         }
                         let sub_from = (page * PAGE + k_start * KERNEL_PAGE).max(from);
                         let sub_to = (page * PAGE + k * KERNEL_PAGE).min(to);
-                        push_contiguous_run(&mut runs, sub_from, sub_to);
+                        push_contiguous_run(runs, sub_from, sub_to);
                     }
                 } else {
                     run.get_or_insert(page);
@@ -1544,7 +1606,7 @@ fn plan_stale_spans(
             } else {
                 all_fresh &= cold_skip::fresh(*at, write);
                 if let Some(first) = run.take() {
-                    push_contiguous_run(&mut runs, (first * PAGE).max(from), (page * PAGE).min(to));
+                    push_contiguous_run(runs, (first * PAGE).max(from), (page * PAGE).min(to));
                 }
             }
         }
@@ -1553,8 +1615,43 @@ fn plan_stale_spans(
         }
     }
     if let Some(first) = run {
-        push_contiguous_run(&mut runs, (first * PAGE).max(from), ((last + 1) * PAGE).min(to));
+        push_contiguous_run(runs, (first * PAGE).max(from), ((last + 1) * PAGE).min(to));
     }
+    (walked, passed)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn plan_stale_spans(
+    start: usize,
+    len: usize,
+    copied: &mut [u64],
+    verified: Option<&mut Vec<u64>>,
+    from: usize,
+    to: usize,
+    now: u64,
+    written: &[(usize, u64)],
+    subs: &[(usize, u64, u64, u16)],
+    marks: Option<&[(usize, u64)]>,
+) -> StalePlan {
+    let mut runs = Vec::new();
+    #[cfg(feature = "diagnostics")]
+    let mut why = Vec::new();
+    let (walked, passed) = plan_stale_spans_into(
+        start,
+        len,
+        copied,
+        verified,
+        from,
+        to,
+        now,
+        written,
+        subs,
+        marks,
+        &mut runs,
+        #[cfg(feature = "diagnostics")]
+        &mut why,
+    );
     StalePlan {
         runs,
         #[cfg(feature = "diagnostics")]
@@ -1565,7 +1662,7 @@ fn plan_stale_spans(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn plan_stale_piece_spans(
+fn plan_stale_piece_spans_into(
     start: usize,
     len: usize,
     copied: &mut [u64],
@@ -1574,16 +1671,26 @@ fn plan_stale_piece_spans(
     now: u64,
     written: &[(usize, u64)],
     subs: &[(usize, u64, u64, u16)],
-) -> (Vec<(usize, usize)>, Vec<(usize, usize, bool)>) {
+    stale: &mut Vec<(PiecePage, bool)>,
+    runs: &mut Vec<(usize, usize)>,
+    #[cfg(feature = "diagnostics")] why: &mut Vec<(usize, usize, bool)>,
+) {
     const KERNEL_PAGE: usize = 4096;
     const SUB_PAGES: usize = PAGE / KERNEL_PAGE;
+    stale.clear();
+    runs.clear();
+    #[cfg(feature = "diagnostics")]
+    why.clear();
     let base = start / PAGE;
     let end = start + len;
     let first = pieces[0].0 / PAGE;
     let last = (pieces[pieces.len() - 1].1 - 1) / PAGE;
     let mut writes = written.iter().skip_while(|&&(p, _)| p < first).peekable();
     let mut sub_iter = subs.iter().skip_while(|s| s.0 < first).peekable();
-    let mut stale: Vec<(PiecePage, bool)> = Vec::with_capacity(last + 1 - first);
+    let needed = last + 1 - first;
+    if stale.capacity() < needed {
+        stale.reserve(needed - stale.len());
+    }
     for page in first..=last {
         let write = match writes.peek() {
             Some(&&(p, w)) if p == page => {
@@ -1620,8 +1727,6 @@ fn plan_stale_piece_spans(
             stale.push((PiecePage::Clean, false));
         }
     }
-    let mut runs = Vec::new();
-    let mut why = Vec::new();
     for &(a, b) in pieces {
         let mut run: Option<usize> = None;
         let (lo, hi) = (a / PAGE, (b - 1) / PAGE);
@@ -1630,23 +1735,33 @@ fn plan_stale_piece_spans(
             match kind {
                 PiecePage::Clean => {
                     if let Some(r) = run.take() {
-                        push_contiguous_run(&mut runs, (r * PAGE).max(a), (page * PAGE).min(b));
+                        push_contiguous_run(runs, (r * PAGE).max(a), (page * PAGE).min(b));
                     }
                 }
                 PiecePage::Whole => {
-                    let (x, y) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(b));
-                    if cfg!(feature = "diagnostics") && x < y {
-                        why.push((x, y, first_copy));
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        let (x, y) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(b));
+                        if x < y {
+                            why.push((x, y, first_copy));
+                        }
                     }
+                    #[cfg(not(feature = "diagnostics"))]
+                    let _ = first_copy;
                     run.get_or_insert(page);
                 }
                 PiecePage::Sub(bits) => {
-                    let (x, y) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(b));
-                    if cfg!(feature = "diagnostics") && x < y {
-                        why.push((x, y, first_copy));
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        let (x, y) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(b));
+                        if x < y {
+                            why.push((x, y, first_copy));
+                        }
                     }
+                    #[cfg(not(feature = "diagnostics"))]
+                    let _ = first_copy;
                     if let Some(r) = run.take() {
-                        push_contiguous_run(&mut runs, (r * PAGE).max(a), (page * PAGE).min(b));
+                        push_contiguous_run(runs, (r * PAGE).max(a), (page * PAGE).min(b));
                     }
                     let mut k = 0usize;
                     while k < SUB_PAGES {
@@ -1660,16 +1775,55 @@ fn plan_stale_piece_spans(
                         }
                         let sub_from = (page * PAGE + k_start * KERNEL_PAGE).max(a);
                         let sub_to = (page * PAGE + k * KERNEL_PAGE).min(b);
-                        push_contiguous_run(&mut runs, sub_from, sub_to);
+                        push_contiguous_run(runs, sub_from, sub_to);
                     }
                 }
             }
         }
         if let Some(r) = run {
-            push_contiguous_run(&mut runs, (r * PAGE).max(a), ((hi + 1) * PAGE).min(b));
+            push_contiguous_run(runs, (r * PAGE).max(a), ((hi + 1) * PAGE).min(b));
         }
     }
-    (runs, why)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn plan_stale_piece_spans(
+    start: usize,
+    len: usize,
+    copied: &mut [u64],
+    pieces: &[(usize, usize)],
+    span: (usize, usize),
+    now: u64,
+    written: &[(usize, u64)],
+    subs: &[(usize, u64, u64, u16)],
+) -> (Vec<(usize, usize)>, Vec<(usize, usize, bool)>) {
+    let mut stale = Vec::new();
+    let mut runs = Vec::new();
+    #[cfg(feature = "diagnostics")]
+    let mut why = Vec::new();
+    plan_stale_piece_spans_into(
+        start,
+        len,
+        copied,
+        pieces,
+        span,
+        now,
+        written,
+        subs,
+        &mut stale,
+        &mut runs,
+        #[cfg(feature = "diagnostics")]
+        &mut why,
+    );
+    #[cfg(feature = "diagnostics")]
+    {
+        (runs, why)
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        (runs, Vec::new())
+    }
 }
 
 // Fixed-size equality compiles to two SIMD comparisons on Windows x64.
@@ -4710,6 +4864,7 @@ impl Shadow {
     /// page is noted copied if its gap holds all of it that is in the copy:
     /// the bytes of it outside the pieces are final and in the copy.
     fn update_pieces(&self, pieces: &[(usize, usize, (usize, usize))]) -> usize {
+        let mut group = Scratch::take(&GROUP_SCRATCH);
         let mut bytes = 0;
         let mut i = 0;
         while i < pieces.len() {
@@ -4718,7 +4873,8 @@ impl Shadow {
             while k < pieces.len() && pieces[k].2 == span && pieces[k].0 / PAGE <= (pieces[k - 1].1 - 1) / PAGE + 1 {
                 k += 1;
             }
-            let group: Vec<(usize, usize)> = pieces[i..k].iter().map(|&(a, b, _)| (a, b)).collect();
+            group.clear();
+            group.extend(pieces[i..k].iter().map(|&(a, b, _)| (a, b)));
             i = k;
             let (first, last) = (group[0].0, group[group.len() - 1].1);
             if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
@@ -4778,9 +4934,13 @@ impl Shadow {
         written: &[(usize, u64)],
         subs: &[(usize, u64, u64, u16)],
     ) -> usize {
-        let (runs, why) = {
+        let mut stale = Scratch::take(&STALE_PIECE_SCRATCH);
+        let mut runs = Scratch::take(&RUNS_SCRATCH);
+        #[cfg(feature = "diagnostics")]
+        let mut why = Scratch::take(&WHY_SCRATCH);
+        {
             let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-            plan_stale_piece_spans(
+            plan_stale_piece_spans_into(
                 self.start as usize,
                 self.len as usize,
                 &mut copied,
@@ -4789,10 +4949,15 @@ impl Shadow {
                 now,
                 written,
                 subs,
-            )
-        };
+                &mut stale,
+                &mut runs,
+                #[cfg(feature = "diagnostics")]
+                &mut why,
+            );
+        }
+        drop(stale);
         #[cfg(feature = "diagnostics")]
-        for (x, y, never) in why {
+        for (x, y, never) in why.iter().copied() {
             crate::regions::why(
                 x,
                 y,
@@ -4800,8 +4965,6 @@ impl Shadow {
             );
             crate::askwhy::said(y - x);
         }
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = why;
         let mut bytes = 0;
         for (i, &(a, b)) in runs.iter().enumerate() {
             if let Some(&(na, nb)) = runs.get(i + 1) {
@@ -4849,14 +5012,14 @@ impl Shadow {
             }
 
             let skip = cold_skip();
-            let mut marks = Vec::new();
+            let mut marks = Scratch::take(&MARKS_SCRATCH);
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
 
             // Known guarded view spans go straight to guards without touching GetWriteWatch.
             if mode == WATCHED_GUARDED {
                 if let Some((now, written)) =
-                    crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut marks))
+                    crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut *marks))
                 {
                     #[cfg(feature = "diagnostics")]
                     {
@@ -4885,7 +5048,7 @@ impl Shadow {
             }
 
             if let Some((now, written)) =
-                crate::watch::writes_marked(from, to, false, skip.then_some(&mut marks))
+                crate::watch::writes_marked(from, to, false, skip.then_some(&mut *marks))
             {
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
@@ -4926,7 +5089,7 @@ impl Shadow {
 
             marks.clear();
             if let Some((now, written)) =
-                crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut marks))
+                crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut *marks))
             {
                 self.watched.store(WATCHED_GUARDED, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
@@ -4982,12 +5145,15 @@ impl Shadow {
         subs: &[(usize, u64, u64, u16)],
         marks: Option<&[(usize, u64)]>,
     ) -> usize {
-        let plan = {
+        let mut runs = Scratch::take(&RUNS_SCRATCH);
+        #[cfg(feature = "diagnostics")]
+        let mut why = Scratch::take(&WHY_SCRATCH);
+        let (walked, passed) = {
             let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
             let mut verified = marks
                 .is_some()
                 .then(|| self.verified.lock().unwrap_or_else(|e| e.into_inner()));
-            plan_stale_spans(
+            plan_stale_spans_into(
                 self.start as usize,
                 self.len as usize,
                 &mut copied,
@@ -4998,10 +5164,13 @@ impl Shadow {
                 written,
                 subs,
                 marks,
+                &mut runs,
+                #[cfg(feature = "diagnostics")]
+                &mut why,
             )
         };
         #[cfg(feature = "diagnostics")]
-        for (x, y, first_copy) in plan.why {
+        for (x, y, first_copy) in why.iter().copied() {
             crate::regions::why(
                 x,
                 y,
@@ -5010,18 +5179,18 @@ impl Shadow {
             crate::askwhy::said(y - x);
         }
         let mut bytes = 0;
-        for (i, &(a, b)) in plan.runs.iter().enumerate() {
-            if let Some(&(na, nb)) = plan.runs.get(i + 1) {
+        for (i, &(a, b)) in runs.iter().enumerate() {
+            if let Some(&(na, nb)) = runs.get(i + 1) {
                 crate::safecopy::prefetch_read_nta(na as *const u8, nb.saturating_sub(na));
             }
-            if let Some(&(na, nb)) = plan.runs.get(i + 2) {
+            if let Some(&(na, nb)) = runs.get(i + 2) {
                 crate::safecopy::prefetch_read_nta(na as *const u8, nb.saturating_sub(na));
             }
             bytes += self.copy(a, b);
         }
         if marks.is_some() {
-            COLD_SKIP[0].fetch_add(plan.walked as u64, Ordering::Relaxed);
-            COLD_SKIP[1].fetch_add(plan.passed as u64, Ordering::Relaxed);
+            COLD_SKIP[0].fetch_add(walked as u64, Ordering::Relaxed);
+            COLD_SKIP[1].fetch_add(passed as u64, Ordering::Relaxed);
         }
         bytes
     }
@@ -12686,6 +12855,61 @@ mod cold_skip_and_dirty4k_tests {
         assert_eq!(p3.passed, 32);
         assert_eq!(p3.walked, 32);
         assert_eq!(p3.runs, vec![(dirty_page * PAGE, (dirty_page + 1) * PAGE)]);
+    }
+
+    #[test]
+    fn tls_scratch_reuses_capacity_handles_reentrancy_unwind_and_cap() {
+        use super::Scratch;
+        thread_local! {
+            static A: std::cell::Cell<Vec<(usize, u64)>> = const { std::cell::Cell::new(Vec::new()) };
+            static B: std::cell::Cell<Vec<(usize, u64)>> = const { std::cell::Cell::new(Vec::new()) };
+        }
+        let mut list = Scratch::take(&A);
+        list.extend((0..100).map(|i| (i, 1)));
+        let (ptr, cap) = (list.as_ptr(), list.capacity());
+        drop(list);
+        for _ in 0..3 {
+            let mut again = Scratch::take(&A);
+            assert!(again.is_empty());
+            assert_eq!((again.as_ptr(), again.capacity()), (ptr, cap));
+            again.push((7, 7));
+        }
+        assert_eq!(Scratch::take(&B).capacity(), 0);
+
+        // Nested take gets an independent Vec without panicking.
+        let mut outer = Scratch::take(&A);
+        outer.push((1, 10));
+        {
+            let mut inner = Scratch::take(&A);
+            assert!(inner.is_empty());
+            inner.push((2, 20));
+            assert_eq!(outer.as_slice(), &[(1, 10)][..]);
+        }
+        outer.push((3, 30));
+        assert_eq!(outer.as_slice(), &[(1, 10), (3, 30)][..]);
+        drop(outer);
+        assert!(Scratch::take(&A).is_empty());
+
+        // Unwind still restores an empty Vec.
+        let unwound = std::panic::catch_unwind(|| {
+            let mut s = Scratch::take(&A);
+            s.push((1, 1));
+            panic!("unwind inside scratch scope");
+        });
+        assert!(unwound.is_err());
+        assert!(Scratch::take(&A).is_empty());
+
+        // Oversized capacity above KEEP_BYTES releases its heap buffer on drop.
+        let most = crate::host::KEEP_BYTES / std::mem::size_of::<(usize, u64)>();
+        let mut s = Scratch::take(&A);
+        s.reserve_exact(most);
+        assert_eq!(s.capacity(), most);
+        drop(s);
+        let mut s = Scratch::take(&A);
+        assert_eq!(s.capacity(), most);
+        s.reserve_exact(most + 1);
+        drop(s);
+        assert_eq!(Scratch::take(&A).capacity(), 0);
     }
 
     #[test]
