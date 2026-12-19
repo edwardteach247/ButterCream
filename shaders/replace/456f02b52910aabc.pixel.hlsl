@@ -17,9 +17,8 @@
 // - Discards alpha == 0 pixels instead of returning (0,0,0,0), avoiding 16 B/px RGBA16F ROP RMW.
 // - Checks uniform jitterScale == 0 before computing maxCoc / loading jitterUVScale / blue-noise.
 // - Vectorizes dofParams (Load3) and cb1 pairs (Load4 at +168 and +220), and cancels 1/6 in B-spline offsets.
-// - Promotes wave-uniform descriptor indices and CBV/buffer constants via WaveReadLaneFirst onto the
-//   Uniform Datapath (UR/ULDC/UALU), and eliminates both per-pixel rcp() SFU stalls in the common
-//   far-field physical DoF path via exact algebraic simplification.
+// - Eliminates both per-pixel rcp() SFU stalls in the common far-field physical DoF path via exact
+//   algebraic simplification (wave-uniform CBV/buffer loads leave WRLF off for NVIDIA/Wave32).
 
 cbuffer UserData : register(b1, space0)
 {
@@ -39,7 +38,7 @@ static const uint RAW_MAX_OFFSET = 2147483584u;
 
 uint table_word(uint table_base, uint byte_off)
 {
-    return WaveReadLaneFirst(t_tables.Load(((table_base + byte_off) >> 5u) << 2u));
+    return t_tables.Load(((table_base + byte_off) >> 5u) << 2u);
 }
 
 uint view_slot(uint table_base, uint byte_off)
@@ -81,8 +80,8 @@ struct PSInput
 
 float4 main(PSInput input) : SV_Target0
 {
-    const uint tabA = WaveReadLaneFirst(ud[2].x);
-    const uint tabB = WaveReadLaneFirst(ud[2].y);
+    const uint tabA = ud[2].x;
+    const uint tabB = ud[2].y;
     const float2 uv = input.uv;
 
     // Sample pre-pass CoC texture (table B + 0x60, s0 linear clamp).
@@ -122,7 +121,7 @@ float4 main(PSInput input) : SV_Target0
         // Far-field (cocBias > 0.5): load wave-uniform camera/lens params from table B + 0x00 (+4, +8, +12).
         uint dofBase;
         ByteAddressBuffer dofBuf = open_raw(tabB, 0u, dofBase);
-        dofParams = WaveReadLaneFirst(asfloat(dofBuf.Load3(raw_off(dofBase, 4u))));
+        dofParams = asfloat(dofBuf.Load3(raw_off(dofBase, 4u)));
         haveDofParams = true;
         const float focalLen  = dofParams.x;
         const float aperInv   = dofParams.y;
@@ -139,30 +138,30 @@ float4 main(PSInput input) : SV_Target0
         Texture2D<float4> depthTex = ResourceDescriptorHeap[view_slot(tabB, 160u)];
         float rawDepth = depthTex.SampleLevel(s1, uv, 0.0f).x;
 
-        const float2 depthProj = WaveReadLaneFirst(asfloat(cb1.Load2(min(cb1Base + 8u, RAW_MAX_OFFSET))));
+        const float2 depthProj = asfloat(cb1.Load2(min(cb1Base + 8u, RAW_MAX_OFFSET)));
 
         // Load cb_dc (0xdc) and dofMode (0xe8) in a single uniform Load4 at +220.
-        cachedCbDcMode = WaveReadLaneFirst(cb1.Load4(min(cb1Base + 220u, RAW_MAX_OFFSET)));
+        cachedCbDcMode = cb1.Load4(min(cb1Base + 220u, RAW_MAX_OFFSET));
         haveCbDcMode = true;
         const uint dofMode = cachedCbDcMode.w;
-        const float2 artisticScale = WaveReadLaneFirst(asfloat(cb1.Load2(min(cb1Base + 144u, RAW_MAX_OFFSET)))); // 0x90 (.xy)
+        const float2 artisticScale = asfloat(cb1.Load2(min(cb1Base + 144u, RAW_MAX_OFFSET))); // 0x90 (.xy)
 
         float coc = 0.0f;
         [branch]
         if (dofMode != 0u)
         {
             float linDepth = depthProj.x * rcp(depthProj.y + (1.0f - rawDepth));
-            const float4 ranges = WaveReadLaneFirst(asfloat(cb1.Load4(min(cb1Base + 80u, RAW_MAX_OFFSET)))); // 0x50
+            const float4 ranges = asfloat(cb1.Load4(min(cb1Base + 80u, RAW_MAX_OFFSET))); // 0x50
             if (linDepth < ranges.y)
             {
-                const float invNearSpan = WaveReadLaneFirst(rcp(ranges.y - ranges.x));
+                const float invNearSpan = rcp(ranges.y - ranges.x);
                 float t = saturate((linDepth - ranges.x) * invNearSpan);
                 float s = mad(t * t, mad(-2.0f, t, 3.0f), -1.0f);
                 coc = artisticScale.x * s;
             }
             else if (linDepth > ranges.z)
             {
-                const float invFarSpan = WaveReadLaneFirst(rcp(ranges.w - ranges.z));
+                const float invFarSpan = rcp(ranges.w - ranges.z);
                 float t = saturate((linDepth - ranges.z) * invFarSpan);
                 coc = (artisticScale.y * (t * t)) * mad(-2.0f, t, 3.0f);
             }
@@ -170,19 +169,19 @@ float4 main(PSInput input) : SV_Target0
         else
         {
             // Load sensorScale (0xa8) and cb_b4 (0xb4) in a single uniform Load4 at +168.
-            cachedCbLens = WaveReadLaneFirst(asfloat(cb1.Load4(min(cb1Base + 168u, RAW_MAX_OFFSET))));
+            cachedCbLens = asfloat(cb1.Load4(min(cb1Base + 168u, RAW_MAX_OFFSET)));
             haveCbLens = true;
             const float sensorScale = cachedCbLens.x;
             const float cb_b4       = cachedCbLens.w;
             const float cb_dc       = asfloat(cachedCbDcMode.x);
-            const float invLensDiff = WaveReadLaneFirst(rcp(focusDist - focalLen));
+            const float invLensDiff = rcp(focusDist - focalLen);
 
             const float aperScale = aperInv * sensorScale;
             const float lensScale = focalLen * invLensDiff;
-            const float lensGain  = WaveReadLaneFirst(aperScale * lensScale);
-            const float cocScale  = WaveReadLaneFirst(cb_b4 * (0.5f * cb_dc));
-            const float invDepthProjX = WaveReadLaneFirst(rcp(depthProj.x));
-            const float focusDistM    = WaveReadLaneFirst(focusDist * 0.001f);
+            const float lensGain  = aperScale * lensScale;
+            const float cocScale  = cb_b4 * (0.5f * cb_dc);
+            const float invDepthProjX = rcp(depthProj.x);
+            const float focusDistM    = focusDist * 0.001f;
 
             // Exact algebraic simplification:
             //   linDepth = depthProj.x / (depthProj.y + 1 - rawDepth)
@@ -200,17 +199,17 @@ float4 main(PSInput input) : SV_Target0
             if (!(artisticScale.x <= 0.0f && artisticScale.y <= 0.0f))
             {
                 float linDepth = rcp(invLinDepth);
-                const float4 ranges = WaveReadLaneFirst(asfloat(cb1.Load4(min(cb1Base + 80u, RAW_MAX_OFFSET)))); // 0x50
+                const float4 ranges = asfloat(cb1.Load4(min(cb1Base + 80u, RAW_MAX_OFFSET))); // 0x50
                 if (linDepth < ranges.y)
                 {
-                    const float invNearSpan = WaveReadLaneFirst(rcp(ranges.y - ranges.x));
+                    const float invNearSpan = rcp(ranges.y - ranges.x);
                     float t = saturate((linDepth - ranges.x) * invNearSpan);
                     float nearCoc = artisticScale.x * mad(t * t, mad(-2.0f, t, 3.0f), -1.0f);
                     coc = min(coc, nearCoc);
                 }
                 else if (linDepth > ranges.z)
                 {
-                    const float invFarSpan = WaveReadLaneFirst(rcp(ranges.w - ranges.z));
+                    const float invFarSpan = rcp(ranges.w - ranges.z);
                     float t = saturate((linDepth - ranges.z) * invFarSpan);
                     float farCoc = (artisticScale.y * (t * t)) * mad(-2.0f, t, 3.0f);
                     coc = max(coc, farCoc);
@@ -234,10 +233,10 @@ float4 main(PSInput input) : SV_Target0
     // Open CBV2 (table B + 0xe0): wave-uniform bokeh dimensions (and jitter params when active).
     uint cb2Base;
     ByteAddressBuffer cb2 = open_cbv(tabB, 224u, cb2Base);
-    const float4 bokehSizeInfo = WaveReadLaneFirst(asfloat(cb2.Load4(min(cb2Base, RAW_MAX_OFFSET)))); // .xy = invSize, .zw = size
+    const float4 bokehSizeInfo = asfloat(cb2.Load4(min(cb2Base, RAW_MAX_OFFSET))); // .xy = invSize, .zw = size
 
     // Win 1D: Check uniform jitterScale == 0 before computing maxCoc or touching dofBuf/blue-noise.
-    const float jitterScale = WaveReadLaneFirst(asfloat(cb1.Load(min(cb1Base + 252u, RAW_MAX_OFFSET)))); // 0xfc
+    const float jitterScale = asfloat(cb1.Load(min(cb1Base + 252u, RAW_MAX_OFFSET))); // 0xfc
     float2 sampleUV = uv;
     [branch]
     if (jitterScale != 0.0f)
@@ -246,7 +245,7 @@ float4 main(PSInput input) : SV_Target0
         {
             uint dofBase;
             ByteAddressBuffer dofBuf = open_raw(tabB, 0u, dofBase);
-            dofParams = WaveReadLaneFirst(asfloat(dofBuf.Load3(raw_off(dofBase, 4u))));
+            dofParams = asfloat(dofBuf.Load3(raw_off(dofBase, 4u)));
         }
         const float focalLen  = dofParams.x;
         const float aperInv   = dofParams.y;
@@ -258,17 +257,17 @@ float4 main(PSInput input) : SV_Target0
         {
             const uint4 cb_dc_mode = haveCbDcMode
                 ? cachedCbDcMode
-                : WaveReadLaneFirst(cb1.Load4(min(cb1Base + 220u, RAW_MAX_OFFSET)));
+                : cb1.Load4(min(cb1Base + 220u, RAW_MAX_OFFSET));
             float rawMax;
             if (cb_dc_mode.w != 0u)
             {
-                rawMax = WaveReadLaneFirst(asfloat(cb1.Load(min(cb1Base + 148u, RAW_MAX_OFFSET))));
+                rawMax = asfloat(cb1.Load(min(cb1Base + 148u, RAW_MAX_OFFSET)));
             }
             else
             {
                 const float4 cb_lens = haveCbLens
                     ? cachedCbLens
-                    : WaveReadLaneFirst(asfloat(cb1.Load4(min(cb1Base + 168u, RAW_MAX_OFFSET))));
+                    : asfloat(cb1.Load4(min(cb1Base + 168u, RAW_MAX_OFFSET)));
                 float infCocNorm = clamp(cb_lens.x * ((focalLen * aperInv) * rcp(focusDist - focalLen)), -1.0f, 1.0f);
                 rawMax = cb_lens.w * (0.5f * (asfloat(cb_dc_mode.x) * infCocNorm));
             }
@@ -276,17 +275,17 @@ float4 main(PSInput input) : SV_Target0
         }
 
         const float ONE_FIFTEENTH = asfloat(0x3d888889u);
-        const float jitterWeight = WaveReadLaneFirst(saturate((abs(maxCoc) - 8.0f) * ONE_FIFTEENTH));
-        const float jitterAmp    = WaveReadLaneFirst(jitterScale * jitterWeight);
+        const float jitterWeight = saturate((abs(maxCoc) - 8.0f) * ONE_FIFTEENTH);
+        const float jitterAmp    = jitterScale * jitterWeight;
         [branch]
         if (jitterAmp != 0.0f)
         {
-            const float2 jitterUVScale = WaveReadLaneFirst(asfloat(cb2.Load2(min(cb2Base + 24u, RAW_MAX_OFFSET)))); // 0x18
-            const uint2 screenDim      = WaveReadLaneFirst(cb2.Load2(min(cb2Base + 40u, RAW_MAX_OFFSET)));          // 0x28
+            const float2 jitterUVScale = asfloat(cb2.Load2(min(cb2Base + 24u, RAW_MAX_OFFSET))); // 0x18
+            const uint2 screenDim      = cb2.Load2(min(cb2Base + 40u, RAW_MAX_OFFSET));          // 0x28
 
             uint frmBase;
             ByteAddressBuffer frmBuf = open_raw(tabA, 192u, frmBase);
-            const uint frameIdx = WaveReadLaneFirst(frmBuf.Load(raw_off(frmBase, 1520u))); // 0x5f0
+            const uint frameIdx = frmBuf.Load(raw_off(frmBase, 1520u)); // 0x5f0
 
             int ix = int(float(screenDim.x) * uv.x);
             int iy = int(float(screenDim.y) * uv.y);
