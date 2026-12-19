@@ -370,6 +370,8 @@ pub fn run(
     } else if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|v| v == "1") {
         tracing::warn!("parachute mission guard unavailable for this title image");
     }
+    // Clear any display keep-awake request on exit or early error return (`W12E-4b`).
+    let _display_awake_guard = crate::display_awake::ExitGuard::new();
     let crash_log = temp.with_file_name("crashes.log");
     crate::set_oom_crash_log(&crash_log);
     larp_loader::log_crashes_to(crash_log);
