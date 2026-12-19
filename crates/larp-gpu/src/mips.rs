@@ -1368,6 +1368,127 @@ pub(crate) fn frame_reset() {
 
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
+/// Outcome of handing one texture to speculative mip-ahead / prewarm workers
+/// (`02-larpcity ef27e67d3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AheadEnqueue {
+    Queued,
+    Settled,
+    CriticalPressure,
+}
+
+/// Reason a queued speculative mip-ahead / prewarm job was skipped instead of
+/// making its texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AheadSkip {
+    CriticalPressure,
+    Dropped,
+    Settled,
+}
+
+struct AheadSkipCounters {
+    critical_enqueue: AtomicU64,
+    critical_worker: AtomicU64,
+    dropped: AtomicU64,
+    settled: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AheadSkips {
+    critical_enqueue: u64,
+    critical_worker: u64,
+    dropped: u64,
+    settled: u64,
+}
+
+impl AheadSkips {
+    fn critical_total(self) -> u64 {
+        self.critical_enqueue.saturating_add(self.critical_worker)
+    }
+
+    fn any(self) -> bool {
+        self.critical_enqueue > 0
+            || self.critical_worker > 0
+            || self.dropped > 0
+            || self.settled > 0
+    }
+}
+
+impl AheadSkipCounters {
+    const fn new() -> Self {
+        Self {
+            critical_enqueue: AtomicU64::new(0),
+            critical_worker: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            settled: AtomicU64::new(0),
+        }
+    }
+
+    fn record_enqueue_critical(&self) {
+        self.critical_enqueue.fetch_add(1, Relaxed);
+    }
+
+    fn record_worker_skip(&self, skip: AheadSkip) {
+        match skip {
+            AheadSkip::CriticalPressure => self.critical_worker.fetch_add(1, Relaxed),
+            AheadSkip::Dropped => self.dropped.fetch_add(1, Relaxed),
+            AheadSkip::Settled => self.settled.fetch_add(1, Relaxed),
+        };
+    }
+
+    fn take(&self) -> AheadSkips {
+        AheadSkips {
+            critical_enqueue: self.critical_enqueue.swap(0, Relaxed),
+            critical_worker: self.critical_worker.swap(0, Relaxed),
+            dropped: self.dropped.swap(0, Relaxed),
+            settled: self.settled.swap(0, Relaxed),
+        }
+    }
+}
+
+static AHEAD_SKIPS: AheadSkipCounters = AheadSkipCounters::new();
+
+#[inline]
+fn ahead_allowed_under(pressure: crate::commit_pressure::CommitPressure) -> bool {
+    pressure != crate::commit_pressure::CommitPressure::Critical
+}
+
+fn decide_ahead_enqueue(settled: bool, pressure: crate::commit_pressure::CommitPressure) -> AheadEnqueue {
+    if settled {
+        AheadEnqueue::Settled
+    } else if !ahead_allowed_under(pressure) {
+        AheadEnqueue::CriticalPressure
+    } else {
+        AheadEnqueue::Queued
+    }
+}
+
+fn filter_prewarm_batch<T>(
+    items: Vec<T>,
+    pressure: crate::commit_pressure::CommitPressure,
+    is_settled: impl Fn(&T) -> bool,
+    is_stale: impl Fn(&T) -> bool,
+    skips: &AheadSkipCounters,
+) -> Vec<T> {
+    if !ahead_allowed_under(pressure) {
+        for _ in &items {
+            skips.record_worker_skip(AheadSkip::CriticalPressure);
+        }
+        return Vec::new();
+    }
+    let mut keep = Vec::with_capacity(items.len());
+    for item in items {
+        if is_stale(&item) {
+            skips.record_worker_skip(AheadSkip::Dropped);
+        } else if is_settled(&item) {
+            skips.record_worker_skip(AheadSkip::Settled);
+        } else {
+            keep.push(item);
+        }
+    }
+    keep
+}
+
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
     register_override_hooks();
     let (res, evicted, evicted_hosted, evicted_records, evicted_resources, released_handles, prewarm_hosted) = {
@@ -1403,7 +1524,16 @@ fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
         (res, evicted, evicted_hosted, evicted_records, evicted_resources, released_handles, prewarm_hosted)
     };
     if !prewarm_hosted.is_empty() {
-        crate::texevents::prewarm_textures(prewarm_hosted);
+        let filtered = filter_prewarm_batch(
+            prewarm_hosted,
+            crate::commit_pressure::current(),
+            |h| h.settled() || h.made().is_some(),
+            |h| Arc::strong_count(h) <= 1,
+            &AHEAD_SKIPS,
+        );
+        if !filtered.is_empty() {
+            crate::texevents::prewarm_textures(filtered);
+        }
     }
     for handle in released_handles {
         crate::texevents::handle_released(handle);
@@ -1789,8 +1919,16 @@ fn open_change(
         None => {
             let h = shape.as_deref().and_then(Hosted::for_handle);
             if let Some(hosted) = &h {
-                prewarm.push(hosted.clone());
-                crate::texheap::make::ahead(hosted);
+                match decide_ahead_enqueue(hosted.settled(), crate::commit_pressure::current()) {
+                    AheadEnqueue::Queued => {
+                        prewarm.push(hosted.clone());
+                        crate::texheap::make::ahead(hosted);
+                    }
+                    AheadEnqueue::CriticalPressure => {
+                        AHEAD_SKIPS.record_enqueue_critical();
+                    }
+                    AheadEnqueue::Settled => {}
+                }
             }
             (h, false, None)
         }
@@ -3198,6 +3336,11 @@ struct Store {
     high_ram_expanded: bool,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// Whether the card was over its soft budget target at the last look (`52-larp-on-arc 65eebacb`).
+    over_target: bool,
+    /// Whether the card actually exceeded the hard DXGI budget (`used > budget`);
+    /// when false, a [`KEPT_SOFT_FLOOR`] LRU shock absorber stays warm.
+    over_budget: bool,
     /// Evicted entries drained outside `MIPS` lock into the off-thread COM reaper
     /// so `ID3D12Resource::Release()` / D3D12MA pool locks never stall `Host::submit`.
     evicted: Vec<Stored>,
@@ -3332,6 +3475,18 @@ impl Store {
             }
             return;
         };
+        let frame = crate::frame::current();
+        if self.looked == Some(frame) && (self.limit == 0 || self.over_budget) {
+            if let Some(old) = self.by_name.remove(&name) {
+                mark_hosted_leaving(&old.hosted);
+                notify_pooled_release(&old.hosted);
+                self.going.push_back((crate::host::started(), frame, bytes));
+                self.evicted.push(old);
+                add(DROPPED, 1);
+                add(DROPPED_BYTES, bytes);
+            }
+            return;
+        }
         self.tick += 1;
         let tick = self.tick;
         let prot = keptagain::on()
@@ -3372,6 +3527,8 @@ impl Store {
         let Some(f) = crate::cardmem::cached_figures().filter(|f| f.budget != 0) else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
+            self.over_target = false;
+            self.over_budget = false;
             self.trim_to_limit(frame);
             return;
         };
@@ -3388,6 +3545,7 @@ impl Store {
         );
         let raw_limit = kept_limit_with_ram(f.target(), f.used, settling, kept_cap(), self.high_ram_expanded);
         self.limit = apply_commit_pressure_limit(raw_limit, crate::commit_pressure::current());
+        self.over_budget = f.over_budget();
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let room_asked = crate::cardmem::take_room_asked();
@@ -3396,6 +3554,7 @@ impl Store {
             .saturating_add(f.reserve())
             .saturating_sub(f.target())
             .saturating_add(room_asked);
+        self.over_target = asked > 0;
         if asked == 0 {
             return;
         }
@@ -3405,13 +3564,17 @@ impl Store {
         if f.over_budget() {
             let _ = self.drain_thin_heaps(frame, f);
         }
+        // Retain a small 24 MiB LRU shock absorber while between soft `target()`
+        // and hard `budget` (`52-larp-on-arc 65eebacb`) to prevent 8 GB eviction
+        // storms; drops to `0` once `over_budget` or `self.limit == 0`.
+        let floor = kept_soft_floor(self.limit, self.over_budget);
         // `LARP_KEPT_OVER_DROP` (`03-gimzzy 70206f3`): when VRAM exceeds target,
-        // proactively drop up to 64 MiB/frame of kept mips so fragmented texheap
-        // holes can drain and free.
+        // proactively drop up to 64 MiB/frame of kept mips above `floor`.
         const OVER_STEP: u64 = 64 << 20;
         let over = f.used.saturating_sub(f.target());
-        if over > 0 && kept_over_drop_on() {
-            self.drop_for(over.min(OVER_STEP), frame, crate::cardmem::KeptDrop::Target);
+        if over > 0 && kept_over_drop_on() && self.kept_bytes > floor {
+            let step = over.min(OVER_STEP).min(self.kept_bytes - floor);
+            self.drop_for(step, frame, crate::cardmem::KeptDrop::Target);
         }
         // Prefer `texheap::sweep_bytes()` (credits D3D12MA pending returns under
         // the pool lock so pieces awaiting GPU retirement are not double-charged).
@@ -3427,8 +3590,9 @@ impl Store {
                 self.evicted_resources.extend(resources);
             }
         }
-        if free < asked {
-            self.drop_for(asked - free, frame, crate::cardmem::KeptDrop::Target);
+        if free < asked && self.kept_bytes > floor {
+            let need = (asked - free).min(self.kept_bytes - floor);
+            self.drop_for(need, frame, crate::cardmem::KeptDrop::Target);
         }
     }
 
@@ -3672,6 +3836,16 @@ impl Store {
         let now = if protect { keptagain::now_ms() } else { 0 };
         self.drop_removed(name, frame, protect, now, why)
     }
+}
+
+/// Small LRU shock absorber retained while VRAM is between soft `target()` and
+/// hard `budget` (`52-larp-on-arc 65eebacb`) so panning/mip cycling on 8 GB GPUs
+/// does not trigger destroy+reupload eviction storms. Drops to `0` past `budget`.
+const KEPT_SOFT_FLOOR: u64 = 24 << 20;
+
+#[inline]
+fn kept_soft_floor(limit: u64, over_budget: bool) -> u64 {
+    if over_budget { 0 } else { limit.min(KEPT_SOFT_FLOOR) }
 }
 
 /// Headroom-adaptive kept-mip ceiling (`LARP_KEPT_MIPS_MB` / `LARP_KEPT_MAX_MB` /
@@ -4843,10 +5017,14 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 inline_loaded_detile(std::env::var("LARP_LOADED_DETILE").ok().as_deref())
             });
             if !inline {
-                // Pre-create the placed host texture asynchronously on `larp-textures`
-                // in parallel with CPU detiling so `Host::mips_send` finds it ready.
-                // (ButterCreme already detiles loaded handles synchronously inline here.)
-                crate::texevents::prewarm_texture(hosted.clone());
+                if ahead_allowed_under(crate::commit_pressure::current()) {
+                    // Pre-create the placed host texture asynchronously on `larp-textures`
+                    // in parallel with CPU detiling so `Host::mips_send` finds it ready.
+                    // (ButterCreme already detiles loaded handles synchronously inline here.)
+                    crate::texevents::prewarm_texture(hosted.clone());
+                } else {
+                    AHEAD_SKIPS.record_enqueue_critical();
+                }
             }
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false, false, None);
@@ -5875,6 +6053,17 @@ pub(crate) fn line(frames: f64) {
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = frames;
+    let ahead_skips = AHEAD_SKIPS.take();
+    if ahead_skips.any() {
+        tracing::info!(
+            critical = ahead_skips.critical_total(),
+            critical_enqueue = ahead_skips.critical_enqueue,
+            critical_worker = ahead_skips.critical_worker,
+            dropped = ahead_skips.dropped,
+            settled = ahead_skips.settled,
+            "mip handles: skipped speculative mip-ahead jobs under pressure or staleness"
+        );
+    }
     // Said when a count moved since the line last said them: the counts
     // only rise, so their sum tells.
     static SAID: AtomicU64 = AtomicU64::new(0);
@@ -6279,5 +6468,47 @@ mod paced_tests {
         let rejected = select_thin_heaps(blocks, kept, blk, |b| b.heap != 2, |s, p| selected.push((s, p)));
         assert_eq!(rejected, 1);
         assert_eq!(selected, vec![(13, true)]);
+    }
+
+    #[test]
+    fn kept_soft_floor_and_critical_commit_ahead_skip_guards() {
+        use super::{
+            AheadEnqueue, AheadSkipCounters, KEPT_SOFT_FLOOR, ahead_allowed_under,
+            decide_ahead_enqueue, filter_prewarm_batch, kept_soft_floor,
+        };
+        use crate::commit_pressure::CommitPressure;
+
+        assert_eq!(kept_soft_floor(64 << 20, false), KEPT_SOFT_FLOOR);
+        assert_eq!(kept_soft_floor(8 << 20, false), 8 << 20);
+        assert_eq!(kept_soft_floor(0, false), 0);
+        assert_eq!(kept_soft_floor(64 << 20, true), 0);
+
+        assert!(ahead_allowed_under(CommitPressure::Normal));
+        assert!(ahead_allowed_under(CommitPressure::Tight));
+        assert!(!ahead_allowed_under(CommitPressure::Critical));
+
+        assert_eq!(decide_ahead_enqueue(false, CommitPressure::Normal), AheadEnqueue::Queued);
+        assert_eq!(decide_ahead_enqueue(false, CommitPressure::Tight), AheadEnqueue::Queued);
+        assert_eq!(decide_ahead_enqueue(false, CommitPressure::Critical), AheadEnqueue::CriticalPressure);
+        assert_eq!(decide_ahead_enqueue(true, CommitPressure::Critical), AheadEnqueue::Settled);
+
+        // Batch filter cancels all under Critical and filters stale/settled under Normal.
+        let counters = AheadSkipCounters::new();
+        let crit = filter_prewarm_batch(vec![1u32, 2, 3], CommitPressure::Critical, |_| false, |_| false, &counters);
+        assert!(crit.is_empty());
+        let norm = filter_prewarm_batch(
+            vec![10u32, 20, 30],
+            CommitPressure::Normal,
+            |&x| x == 20,
+            |&x| x == 10,
+            &counters,
+        );
+        assert_eq!(norm, vec![30]);
+        let snap = counters.take();
+        assert_eq!(snap.critical_worker, 3);
+        assert_eq!(snap.dropped, 1);
+        assert_eq!(snap.settled, 1);
+        assert!(snap.any());
+        assert!(!counters.take().any());
     }
 }
