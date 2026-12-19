@@ -51,6 +51,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::{HostList, host};
 pub(crate) mod cold_skip;
+pub(crate) mod radix;
 pub(crate) mod wide_small;
 
 use crate::watch::PAGE;
@@ -5573,7 +5574,26 @@ struct Entry<S = Arc<Shadow>> {
     /// the class its copy is [`Shadow::uploaded_copy`], made at its first
     /// use; once it has left the class, a mirrored copy.
     object: Option<Arc<crate::bufobj::Object>>,
+    /// Position of this entry in [`SHADOW_RADIX`] (`Unindexed` for non-global
+    /// test tables, zero-length entries, or `>= 1 TiB` addresses).
+    radix: radix::RadixHandle,
 }
+
+trait ShadowLike: Clone + 'static {
+    fn as_shadow(&self) -> Option<&Arc<Shadow>> {
+        None
+    }
+}
+
+impl ShadowLike for Arc<Shadow> {
+    #[inline(always)]
+    fn as_shadow(&self) -> Option<&Arc<Shadow>> {
+        Some(self)
+    }
+}
+
+#[cfg(test)]
+impl ShadowLike for u32 {}
 
 /// Title buffers spanning more than `WIDE_THRESHOLD` bytes are mirrored in a
 /// compact sorted side-index with running `prefix_max_end` and inline entry
@@ -6489,6 +6509,48 @@ impl<S: Clone> ShadowDir<S> {
 }
 
 static SHADOW_DIR: ShadowDir = ShadowDir::new();
+static SHADOW_RADIX: radix::BufferRadix<Shadow> = radix::BufferRadix::new();
+
+thread_local! {
+    static RADIX_TLS: std::cell::RefCell<radix::TlsCache<Shadow>> =
+        const { std::cell::RefCell::new(radix::TlsCache::new()) };
+}
+
+#[inline]
+fn radix_lookup(address: u64, end: u64) -> Option<radix::FastLookup<Shadow>> {
+    if !shadow_radix_enabled() || address >= radix::APERTURE_END {
+        return None;
+    }
+    let epoch = SHADOW_RADIX.epoch();
+    if epoch & 1 != 0 {
+        return None;
+    }
+    RADIX_TLS
+        .try_with(|cell| {
+            let mut tls = cell.try_borrow_mut().ok()?;
+            Some(SHADOW_RADIX.lookup_with_tls(&mut tls, epoch, address, end))
+        })
+        .ok()
+        .flatten()
+}
+
+#[inline]
+fn radix_check_held(base: u64, end: u64) -> Option<radix::FastViewExtent> {
+    if !shadow_radix_enabled() || base >= radix::APERTURE_END {
+        return None;
+    }
+    let epoch = SHADOW_RADIX.epoch();
+    if epoch & 1 != 0 {
+        return None;
+    }
+    RADIX_TLS
+        .try_with(|cell| {
+            let mut tls = cell.try_borrow_mut().ok()?;
+            Some(SHADOW_RADIX.check_held_with_tls(&mut tls, epoch, base, end))
+        })
+        .ok()
+        .flatten()
+}
 
 enum DirOwner<S: 'static = Arc<Shadow>> {
     Static(&'static ShadowDir<S>),
@@ -6520,6 +6582,8 @@ struct BuffersTable<S: 'static = Arc<Shadow>> {
     unaligned_counts: [u16; UNALIGNED_BLOOM_BITS],
     /// Synchronized lock-free 48-bit radix page directory.
     dir: DirOwner<S>,
+    /// Writer-side slot/split allocator for [`SHADOW_RADIX`] (global table only).
+    radix_writer: radix::RadixWriter,
     /// Replaced [`DirBucket`] / [`WideSnapshot`] objects waiting for CPU EBR reclamation.
     dir_retired: VecDeque<(u64, RetiredDirObj<S>)>,
     /// True for the process-global [`BUFFERS`] table (updates global bloom / `OPENED`).
@@ -6534,6 +6598,7 @@ impl BuffersTable<Arc<Shadow>> {
             wide_max_end: Vec::new(),
             unaligned_counts: [0; UNALIGNED_BLOOM_BITS],
             dir: DirOwner::Static(&SHADOW_DIR),
+            radix_writer: radix::RadixWriter::new(),
             dir_retired: VecDeque::new(),
             global: true,
         }
@@ -6549,6 +6614,7 @@ impl<S: 'static> BuffersTable<S> {
             wide_max_end: Vec::new(),
             unaligned_counts: [0; UNALIGNED_BLOOM_BITS],
             dir: DirOwner::Owned(ShadowDir::new_boxed()),
+            radix_writer: radix::RadixWriter::new(),
             dir_retired: VecDeque::new(),
             global: false,
         }
@@ -6766,7 +6832,7 @@ impl<S: 'static> BuffersTable<S> {
     }
 }
 
-impl<S: Clone + 'static> BuffersTable<S> {
+impl<S: ShadowLike> BuffersTable<S> {
     fn wide_set_shadow(&mut self, key: (u64, usize), end: u64, shadow: Option<S>) {
         if end.saturating_sub(key.0) <= WIDE_THRESHOLD {
             return;
@@ -6779,10 +6845,30 @@ impl<S: Clone + 'static> BuffersTable<S> {
 
     fn set_entry_shadow(&mut self, key: (u64, usize), end: u64, shadow: Option<S>, removed: bool) {
         let dir_active = self.dir_active();
+        let global_radix = self.global && dir_active;
         if dir_active {
             self.dir_ref().begin_write();
         }
+        if global_radix {
+            SHADOW_RADIX.begin_write();
+        }
         if let Some(entry) = self.map.get_mut(&key) {
+            if global_radix {
+                match shadow.as_ref().and_then(ShadowLike::as_shadow) {
+                    Some(s) => {
+                        let fed_kept = entry.object.is_none() && s.is_fed();
+                        let _ = self.radix_writer.set_shadow(
+                            &SHADOW_RADIX,
+                            &mut entry.radix,
+                            Arc::clone(s),
+                            fed_kept,
+                        );
+                    }
+                    None => {
+                        let _ = self.radix_writer.clear_shadow(&SHADOW_RADIX, &mut entry.radix);
+                    }
+                }
+            }
             entry.shadow = shadow.clone();
         }
         self.wide_set_shadow(key, end, shadow.clone());
@@ -6802,6 +6888,9 @@ impl<S: Clone + 'static> BuffersTable<S> {
         if self.global {
             self.mark_opened_range(key.0, end, removed);
         }
+        if global_radix {
+            SHADOW_RADIX.end_write();
+        }
         if dir_active {
             self.dir_ref().end_write();
         }
@@ -6809,8 +6898,12 @@ impl<S: Clone + 'static> BuffersTable<S> {
 
     fn insert(&mut self, key: (u64, usize), entry: Entry<S>) -> Option<Entry<S>> {
         let dir_active = self.dir_active();
+        let global_radix = self.global && dir_active;
         if dir_active {
             self.dir_ref().begin_write();
+        }
+        if global_radix {
+            SHADOW_RADIX.begin_write();
         }
         let new_end = entry.end;
         let new_unaligned = new_end.saturating_sub(key.0) & 15 != 0;
@@ -6829,6 +6922,24 @@ impl<S: Clone + 'static> BuffersTable<S> {
             None
         };
         let old = self.map.insert(key, entry);
+        if global_radix {
+            if let Some(ref prev) = old {
+                let _ = self.radix_writer.remove(&SHADOW_RADIX, prev.radix);
+            }
+            if let Some(new_entry) = self.map.get_mut(&key) {
+                let shadow_arc = new_entry.shadow.as_ref().and_then(ShadowLike::as_shadow).map(Arc::clone);
+                let fed_kept = new_entry.object.is_none() && shadow_arc.as_ref().is_some_and(|s| s.is_fed());
+                new_entry.radix = self.radix_writer.insert(
+                    &SHADOW_RADIX,
+                    key.0,
+                    new_entry.end,
+                    key.1,
+                    new_entry.object.is_some(),
+                    shadow_arc,
+                    fed_kept,
+                );
+            }
+        }
         if let Some(ref prev) = old
             && let Some(obj) = &prev.object
         {
@@ -6911,6 +7022,9 @@ impl<S: Clone + 'static> BuffersTable<S> {
             let span_end = old.as_ref().map_or(new_end, |p| new_end.max(p.end));
             self.mark_opened_range(key.0, span_end, old.is_some());
         }
+        if global_radix {
+            SHADOW_RADIX.end_write();
+        }
         if dir_active {
             self.dir_ref().end_write();
         }
@@ -6920,8 +7034,13 @@ impl<S: Clone + 'static> BuffersTable<S> {
     fn remove(&mut self, key: &(u64, usize)) -> Option<Entry<S>> {
         let old = self.map.remove(key)?;
         let dir_active = self.dir_active();
+        let global_radix = self.global && dir_active;
         if dir_active {
             self.dir_ref().begin_write();
+        }
+        if global_radix {
+            SHADOW_RADIX.begin_write();
+            let _ = self.radix_writer.remove(&SHADOW_RADIX, old.radix);
         }
         if let Some(obj) = &old.object {
             obj.invalidate_cached_shadow();
@@ -6947,6 +7066,9 @@ impl<S: Clone + 'static> BuffersTable<S> {
         }
         if self.global {
             self.mark_opened_range(key.0, old.end, true);
+        }
+        if global_radix {
+            SHADOW_RADIX.end_write();
         }
         if dir_active {
             self.dir_ref().end_write();
@@ -7055,6 +7177,9 @@ fn dir_holding_span<'a, S>(
 #[inline]
 fn lookup_fast<const NEED_BOUNDED: bool>(dir: &ShadowDir, address: u64, end: u64) -> Option<Bounded> {
     if end > DIR_MAX_ADDR {
+        return None;
+    }
+    if let Some(radix::FastLookup::Miss { empty_granule: true }) = radix_lookup(address, end) {
         return None;
     }
     let seq = dir.seq.load(Ordering::Acquire);
@@ -7940,7 +8065,15 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         };
         if let Some(old) = map.insert(
             (start, resource),
-            Entry { end, shadow: None, taken, taken_ring, upload, object },
+            Entry {
+                end,
+                shadow: None,
+                taken,
+                taken_ring,
+                upload,
+                object,
+                radix: radix::RadixHandle::Unindexed,
+            },
         ) {
             told = told.max(old.end);
             if let Some(rb) = old.shadow.as_ref().and_then(|s| s.readback()) {
@@ -10475,6 +10608,17 @@ pub(crate) fn existing_single_copy(address: u64, len: u64) -> Option<Arc<Shadow>
     if let Some(copy) = kept_single_copy(address, end) {
         return Some(copy);
     }
+    if let Some(res) = radix_lookup(address, end) {
+        match res {
+            radix::FastLookup::Hit { copy, has_object: false, is_direct: true }
+                if (address >> radix::GRANULE_LOG2) == ((end - 1) >> radix::GRANULE_LOG2) =>
+            {
+                return Some(copy);
+            }
+            radix::FastLookup::Miss { .. } => return None,
+            _ => {}
+        }
+    }
     let map = buffers();
     let (_key, entry, from, until) = holding_span(&map, address, end)?;
     if from > address || end > until {
@@ -10554,6 +10698,13 @@ pub(crate) fn keep_mirror(address: u64, len: u64) -> bool {
     };
     if crate::pieces::meets_reservation(address, end) {
         return true;
+    }
+    if let Some(res) = radix_check_held(address, end) {
+        match res {
+            radix::FastViewExtent::Held => return true,
+            radix::FastViewExtent::EmptyGranule => return false,
+            radix::FastViewExtent::SlowPath => {}
+        }
     }
     let map = buffers();
     holding_span(&map, address, end).is_some()
@@ -10878,6 +11029,12 @@ fn view_extent_slow(base: u64, width: u64, read_end: u64) -> u64 {
     // (A kept answer: a registered buffer holds it.)
     if kept(base, end, |_| ()).is_some() {
         return width;
+    }
+    if let Some(res) = radix_check_held(base, end) {
+        match res {
+            radix::FastViewExtent::Held | radix::FastViewExtent::EmptyGranule => return width,
+            radix::FastViewExtent::SlowPath => {}
+        }
     }
     let map = buffers();
     // Check for an entry starting at `base` first: 99.996% of `kept()` misses have
@@ -13219,7 +13376,15 @@ mod retire_and_carded_tests {
     }
 
     fn test_entry<S>(end: u64, shadow: Option<S>) -> Entry<S> {
-        Entry { end, shadow, taken: false, taken_ring: false, upload: false, object: None }
+        Entry {
+            end,
+            shadow,
+            taken: false,
+            taken_ring: false,
+            upload: false,
+            object: None,
+            radix: super::radix::RadixHandle::Unindexed,
+        }
     }
 
     #[test]
@@ -13416,6 +13581,7 @@ mod shadow_dir_tests {
             taken_ring: false,
             upload: false,
             object: None,
+            radix: super::radix::RadixHandle::Unindexed,
         }
     }
 
@@ -13655,6 +13821,7 @@ mod shadow_dir_tests {
     #[test]
     fn shadow_dir_lifecycle_and_ebr_blocks_reclamation_until_unpinned() {
         struct TrackDrop(Arc<AtomicBool>);
+        impl super::ShadowLike for Arc<TrackDrop> {}
         impl Drop for TrackDrop {
             fn drop(&mut self) {
                 self.0.store(true, Ordering::Release);
