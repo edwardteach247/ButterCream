@@ -1368,6 +1368,127 @@ pub(crate) fn frame_reset() {
 
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
+/// Outcome of handing one texture to speculative mip-ahead / prewarm workers
+/// (`02-larpcity ef27e67d3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AheadEnqueue {
+    Queued,
+    Settled,
+    CriticalPressure,
+}
+
+/// Reason a queued speculative mip-ahead / prewarm job was skipped instead of
+/// making its texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AheadSkip {
+    CriticalPressure,
+    Dropped,
+    Settled,
+}
+
+struct AheadSkipCounters {
+    critical_enqueue: AtomicU64,
+    critical_worker: AtomicU64,
+    dropped: AtomicU64,
+    settled: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AheadSkips {
+    critical_enqueue: u64,
+    critical_worker: u64,
+    dropped: u64,
+    settled: u64,
+}
+
+impl AheadSkips {
+    fn critical_total(self) -> u64 {
+        self.critical_enqueue.saturating_add(self.critical_worker)
+    }
+
+    fn any(self) -> bool {
+        self.critical_enqueue > 0
+            || self.critical_worker > 0
+            || self.dropped > 0
+            || self.settled > 0
+    }
+}
+
+impl AheadSkipCounters {
+    const fn new() -> Self {
+        Self {
+            critical_enqueue: AtomicU64::new(0),
+            critical_worker: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            settled: AtomicU64::new(0),
+        }
+    }
+
+    fn record_enqueue_critical(&self) {
+        self.critical_enqueue.fetch_add(1, Relaxed);
+    }
+
+    fn record_worker_skip(&self, skip: AheadSkip) {
+        match skip {
+            AheadSkip::CriticalPressure => self.critical_worker.fetch_add(1, Relaxed),
+            AheadSkip::Dropped => self.dropped.fetch_add(1, Relaxed),
+            AheadSkip::Settled => self.settled.fetch_add(1, Relaxed),
+        };
+    }
+
+    fn take(&self) -> AheadSkips {
+        AheadSkips {
+            critical_enqueue: self.critical_enqueue.swap(0, Relaxed),
+            critical_worker: self.critical_worker.swap(0, Relaxed),
+            dropped: self.dropped.swap(0, Relaxed),
+            settled: self.settled.swap(0, Relaxed),
+        }
+    }
+}
+
+static AHEAD_SKIPS: AheadSkipCounters = AheadSkipCounters::new();
+
+#[inline]
+fn ahead_allowed_under(pressure: crate::commit_pressure::CommitPressure) -> bool {
+    pressure != crate::commit_pressure::CommitPressure::Critical
+}
+
+fn decide_ahead_enqueue(settled: bool, pressure: crate::commit_pressure::CommitPressure) -> AheadEnqueue {
+    if settled {
+        AheadEnqueue::Settled
+    } else if !ahead_allowed_under(pressure) {
+        AheadEnqueue::CriticalPressure
+    } else {
+        AheadEnqueue::Queued
+    }
+}
+
+fn filter_prewarm_batch<T>(
+    items: Vec<T>,
+    pressure: crate::commit_pressure::CommitPressure,
+    is_settled: impl Fn(&T) -> bool,
+    is_stale: impl Fn(&T) -> bool,
+    skips: &AheadSkipCounters,
+) -> Vec<T> {
+    if !ahead_allowed_under(pressure) {
+        for _ in &items {
+            skips.record_worker_skip(AheadSkip::CriticalPressure);
+        }
+        return Vec::new();
+    }
+    let mut keep = Vec::with_capacity(items.len());
+    for item in items {
+        if is_stale(&item) {
+            skips.record_worker_skip(AheadSkip::Dropped);
+        } else if is_settled(&item) {
+            skips.record_worker_skip(AheadSkip::Settled);
+        } else {
+            keep.push(item);
+        }
+    }
+    keep
+}
+
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
     register_override_hooks();
     let (res, evicted, evicted_hosted, evicted_records, evicted_resources, released_handles, prewarm_hosted) = {
@@ -1403,7 +1524,16 @@ fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
         (res, evicted, evicted_hosted, evicted_records, evicted_resources, released_handles, prewarm_hosted)
     };
     if !prewarm_hosted.is_empty() {
-        crate::texevents::prewarm_textures(prewarm_hosted);
+        let filtered = filter_prewarm_batch(
+            prewarm_hosted,
+            crate::commit_pressure::current(),
+            |h| h.settled() || h.made().is_some(),
+            |h| Arc::strong_count(h) <= 1,
+            &AHEAD_SKIPS,
+        );
+        if !filtered.is_empty() {
+            crate::texevents::prewarm_textures(filtered);
+        }
     }
     for handle in released_handles {
         crate::texevents::handle_released(handle);
@@ -1789,8 +1919,16 @@ fn open_change(
         None => {
             let h = shape.as_deref().and_then(Hosted::for_handle);
             if let Some(hosted) = &h {
-                prewarm.push(hosted.clone());
-                crate::texheap::make::ahead(hosted);
+                match decide_ahead_enqueue(hosted.settled(), crate::commit_pressure::current()) {
+                    AheadEnqueue::Queued => {
+                        prewarm.push(hosted.clone());
+                        crate::texheap::make::ahead(hosted);
+                    }
+                    AheadEnqueue::CriticalPressure => {
+                        AHEAD_SKIPS.record_enqueue_critical();
+                    }
+                    AheadEnqueue::Settled => {}
+                }
             }
             (h, false, None)
         }
@@ -3081,6 +3219,95 @@ struct Stored {
     slot: Option<TitleSlot>,
 }
 
+/// Once-per-second over-budget thin-texture-heap occupancy drainer (`02-larpcity e20f8f16f`).
+const THIN_SWEEP_MS: u64 = 1_000;
+const THIN_WHOLE_HEAP_MILLI: u64 = 1_000;
+
+#[derive(Default)]
+struct ThinHeapSweep {
+    last_sparse: crate::texheap::SparseCache,
+    next_ms: u64,
+    checked_tick: Option<u64>,
+}
+
+impl ThinHeapSweep {
+    fn due(&mut self, card: crate::cardmem::Figures, now: impl FnOnce() -> u64) -> Option<u64> {
+        if card.budget == 0 || card.used <= card.budget {
+            return None;
+        }
+        let now = now();
+        if now < self.next_ms {
+            return None;
+        }
+        self.next_ms = now.saturating_add(THIN_SWEEP_MS);
+        Some(card.used - card.budget)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct KeptHeapPiece {
+    since: u64,
+    protected_seg: bool,
+    heap: u64,
+    bytes: u64,
+}
+
+#[derive(Default)]
+struct KeptHeapGroup {
+    bytes: u64,
+    entries: Vec<(u64, bool)>,
+}
+
+/// Selects the least-occupied non-target heaps whose entire live occupancy is
+/// covered by kept (`users == 0`) mip entries, marks each selected heap draining,
+/// and invokes `evict` for its kept entries until `need` bytes of whole blocks
+/// are slated to free (`02-larpcity e20f8f16f`). Returns count of rejected drains.
+fn select_thin_heaps(
+    blocks: impl IntoIterator<Item = crate::texheap::DrainBlock>,
+    kept: impl IntoIterator<Item = KeptHeapPiece>,
+    need: u64,
+    mut drain: impl FnMut(crate::texheap::DrainBlock) -> bool,
+    mut evict: impl FnMut(u64, bool),
+) -> u64 {
+    if need == 0 {
+        return 0;
+    }
+    let mut rejected = 0u64;
+    let mut groups = std::collections::HashMap::<u64, KeptHeapGroup>::new();
+    for KeptHeapPiece { since, protected_seg, heap, bytes } in kept {
+        let g = groups.entry(heap).or_default();
+        g.bytes = g.bytes.saturating_add(bytes);
+        g.entries.push((since, protected_seg));
+    }
+    let mut candidates: Vec<_> = blocks
+        .into_iter()
+        .filter(|b| b.taken > 0 && groups.get(&b.heap).is_some_and(|g| g.bytes == b.taken))
+        .collect();
+    candidates.sort_unstable_by_key(|b| (b.taken, b.pool, b.heap));
+    let mut left = need;
+    for block in candidates {
+        if !drain(block) {
+            rejected += 1;
+            continue;
+        }
+        for &(since, protected_seg) in &groups[&block.heap].entries {
+            evict(since, protected_seg);
+        }
+        left = left.saturating_sub(block.block_size.max(block.taken));
+        if left == 0 {
+            break;
+        }
+    }
+    rejected
+}
+
+#[inline]
+fn mark_hosted_leaving(hosted: &Hosted) {
+    if let Some(tex) = hosted.made() {
+        let _ = crate::texheap::mark_leaving(tex);
+    }
+}
+
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.
 #[derive(Default)]
@@ -3109,6 +3336,11 @@ struct Store {
     high_ram_expanded: bool,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// Whether the card was over its soft budget target at the last look (`52-larp-on-arc 65eebacb`).
+    over_target: bool,
+    /// Whether the card actually exceeded the hard DXGI budget (`used > budget`);
+    /// when false, a [`KEPT_SOFT_FLOOR`] LRU shock absorber stays warm.
+    over_budget: bool,
     /// Evicted entries drained outside `MIPS` lock into the off-thread COM reaper
     /// so `ID3D12Resource::Release()` / D3D12MA pool locks never stall `Host::submit`.
     evicted: Vec<Stored>,
@@ -3120,6 +3352,8 @@ struct Store {
     evicted_resources: Vec<ID3D12Resource>,
     /// SLRU/2Q protection for recently dropped textures that were asked for again quickly.
     again: keptagain::Guard,
+    /// Once-per-second over-budget thin-texture-heap occupancy drainer (`02-larpcity e20f8f16f`).
+    thin_sweep: ThinHeapSweep,
 }
 
 impl Store {
@@ -3217,6 +3451,7 @@ impl Store {
             name,
             Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, protected_seg: false, hashes, slot },
         ) {
+            mark_hosted_leaving(&old.hosted);
             notify_pooled_release(&old.hosted);
             self.evicted.push(old);
         }
@@ -3234,11 +3469,24 @@ impl Store {
         }
         let Some(bytes) = s.hosted.bytes() else {
             if let Some(old) = self.by_name.remove(&name) {
+                mark_hosted_leaving(&old.hosted);
                 notify_pooled_release(&old.hosted);
                 self.evicted.push(old);
             }
             return;
         };
+        let frame = crate::frame::current();
+        if self.looked == Some(frame) && (self.limit == 0 || self.over_budget) {
+            if let Some(old) = self.by_name.remove(&name) {
+                mark_hosted_leaving(&old.hosted);
+                notify_pooled_release(&old.hosted);
+                self.going.push_back((crate::host::started(), frame, bytes));
+                self.evicted.push(old);
+                add(DROPPED, 1);
+                add(DROPPED_BYTES, bytes);
+            }
+            return;
+        }
         self.tick += 1;
         let tick = self.tick;
         let prot = keptagain::on()
@@ -3279,6 +3527,8 @@ impl Store {
         let Some(f) = crate::cardmem::cached_figures().filter(|f| f.budget != 0) else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
+            self.over_target = false;
+            self.over_budget = false;
             self.trim_to_limit(frame);
             return;
         };
@@ -3295,6 +3545,7 @@ impl Store {
         );
         let raw_limit = kept_limit_with_ram(f.target(), f.used, settling, kept_cap(), self.high_ram_expanded);
         self.limit = apply_commit_pressure_limit(raw_limit, crate::commit_pressure::current());
+        self.over_budget = f.over_budget();
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let room_asked = crate::cardmem::take_room_asked();
@@ -3303,18 +3554,31 @@ impl Store {
             .saturating_add(f.reserve())
             .saturating_sub(f.target())
             .saturating_add(room_asked);
+        self.over_target = asked > 0;
         if asked == 0 {
             return;
         }
+        // Over hard DXGI budget (`02-larpcity e20f8f16f`): first try to empty
+        // whole kept-only thin texture heaps before generic LRU drops so freed
+        // bytes consolidate into whole releasable blocks.
+        if f.over_budget() {
+            let _ = self.drain_thin_heaps(frame, f);
+        }
+        // Retain a small 24 MiB LRU shock absorber while between soft `target()`
+        // and hard `budget` (`52-larp-on-arc 65eebacb`) to prevent 8 GB eviction
+        // storms; drops to `0` once `over_budget` or `self.limit == 0`.
+        let floor = kept_soft_floor(self.limit, self.over_budget);
         // `LARP_KEPT_OVER_DROP` (`03-gimzzy 70206f3`): when VRAM exceeds target,
-        // proactively drop up to 64 MiB/frame of kept mips so fragmented texheap
-        // holes can drain and free.
+        // proactively drop up to 64 MiB/frame of kept mips above `floor`.
         const OVER_STEP: u64 = 64 << 20;
         let over = f.used.saturating_sub(f.target());
-        if over > 0 && kept_over_drop_on() {
-            self.drop_for(over.min(OVER_STEP), frame, crate::cardmem::KeptDrop::Target);
+        if over > 0 && kept_over_drop_on() && self.kept_bytes > floor {
+            let step = over.min(OVER_STEP).min(self.kept_bytes - floor);
+            self.drop_for(step, frame, crate::cardmem::KeptDrop::Target);
         }
-        let Some([heaps, taken]) = crate::texheap::bytes() else { return };
+        // Prefer `texheap::sweep_bytes()` (credits D3D12MA pending returns under
+        // the pool lock so pieces awaiting GPU retirement are not double-charged).
+        let Some([heaps, taken]) = crate::texheap::sweep_bytes().or_else(crate::texheap::bytes) else { return };
         let mut free = heaps.saturating_sub(taken) + going;
         // `LARP_TEX_MAKE=recycle`: evict parked recyclable textures in one batch
         // before dropping kept textures; COM retirement happens after `MIPS.lock()` drops.
@@ -3326,9 +3590,65 @@ impl Store {
                 self.evicted_resources.extend(resources);
             }
         }
-        if free < asked {
-            self.drop_for(asked - free, frame, crate::cardmem::KeptDrop::Target);
+        if free < asked && self.kept_bytes > floor {
+            let need = (asked - free).min(self.kept_bytes - floor);
+            self.drop_for(need, frame, crate::cardmem::KeptDrop::Target);
         }
+    }
+
+    /// Drops kept-only thin texture heaps once per second while over budget
+    /// (`02-larpcity e20f8f16f`). Evicted entries are pushed into `self.evicted`
+    /// so COM release and retirement run strictly after unlocking `MIPS`.
+    fn drain_thin_heaps(&mut self, frame: u64, card: crate::cardmem::Figures) -> u64 {
+        if self.kept_is_empty() {
+            return 0;
+        }
+        let Some(over) = self.thin_sweep.due(card, crate::host::now_ms) else {
+            return 0;
+        };
+        let Some((draining, changed)) = self.thin_sweep.last_sparse.refresh(THIN_WHOLE_HEAP_MILLI) else {
+            return 0;
+        };
+        let need = over.saturating_sub(draining);
+        if need == 0 {
+            self.thin_sweep.checked_tick = None;
+            return 0;
+        }
+        if !changed && self.thin_sweep.checked_tick == Some(self.tick) {
+            return 0;
+        }
+        self.thin_sweep.checked_tick = Some(self.tick);
+        let kept = self
+            .kept_probation
+            .iter()
+            .map(|(&since, name)| (since, false, name))
+            .chain(self.kept_protected.iter().map(|(&since, name)| (since, true, name)))
+            .filter_map(|(since, protected_seg, name)| {
+                let entry = self.by_name.get(name)?;
+                let heap = entry.hosted.heap();
+                (heap != 0 && entry.users == 0).then_some(KeptHeapPiece {
+                    since,
+                    protected_seg,
+                    heap,
+                    bytes: entry.bytes,
+                })
+            });
+        let mut selected = Vec::new();
+        let _rejected = select_thin_heaps(
+            self.thin_sweep.last_sparse.blocks(),
+            kept,
+            need,
+            crate::texheap::drain_block,
+            |since, protected_seg| selected.push((since, protected_seg)),
+        );
+        let protect = keptagain::on();
+        let now = if protect { keptagain::now_ms() } else { 0 };
+        selected
+            .into_iter()
+            .filter_map(|(since, protected_seg)| {
+                self.drop_at_seg(since, protected_seg, frame, protect, now, crate::cardmem::KeptDrop::Target)
+            })
+            .sum()
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
@@ -3466,6 +3786,7 @@ impl Store {
     ) -> Option<u64> {
         KEPT_COUNT.store(self.kept_len() as u64, Relaxed);
         let s = self.by_name.remove(&name)?;
+        mark_hosted_leaving(&s.hosted);
         notify_pooled_release(&s.hosted);
         let bytes = s.bytes;
         self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
@@ -3515,6 +3836,16 @@ impl Store {
         let now = if protect { keptagain::now_ms() } else { 0 };
         self.drop_removed(name, frame, protect, now, why)
     }
+}
+
+/// Small LRU shock absorber retained while VRAM is between soft `target()` and
+/// hard `budget` (`52-larp-on-arc 65eebacb`) so panning/mip cycling on 8 GB GPUs
+/// does not trigger destroy+reupload eviction storms. Drops to `0` past `budget`.
+const KEPT_SOFT_FLOOR: u64 = 24 << 20;
+
+#[inline]
+fn kept_soft_floor(limit: u64, over_budget: bool) -> u64 {
+    if over_budget { 0 } else { limit.min(KEPT_SOFT_FLOOR) }
 }
 
 /// Headroom-adaptive kept-mip ceiling (`LARP_KEPT_MIPS_MB` / `LARP_KEPT_MAX_MB` /
@@ -3577,6 +3908,29 @@ pub(crate) fn trim_kept(level: crate::commit_pressure::CommitPressure) {
     }
     let (evicted, evicted_resources) = {
         let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = g.as_mut() else { return };
+        let frame = crate::frame::current();
+        m.store.limit = apply_commit_pressure_limit(m.store.limit, level);
+        m.store.trim_to_limit(frame);
+        (std::mem::take(&mut m.store.evicted), std::mem::take(&mut m.store.evicted_resources))
+    };
+    if !evicted_resources.is_empty() {
+        crate::host::retire_release(0, evicted_resources);
+    }
+    if !evicted.is_empty() {
+        crate::host::reap_now(0, evicted);
+    }
+}
+
+/// Non-blocking / deadlock-safe variant of [`trim_kept`] used by proactive
+/// `cardmem::trim` and synchronous `E_OUTOFMEMORY` emergency reclaim so callers
+/// that may already hold `MIPS` or contend on it never block or deadlock.
+pub(crate) fn trim_kept_try(level: crate::commit_pressure::CommitPressure) {
+    if KEPT_COUNT.load(Relaxed) == 0 {
+        return;
+    }
+    let (evicted, evicted_resources) = {
+        let Ok(mut g) = MIPS.try_lock() else { return };
         let Some(m) = g.as_mut() else { return };
         let frame = crate::frame::current();
         m.store.limit = apply_commit_pressure_limit(m.store.limit, level);
@@ -4663,10 +5017,14 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 inline_loaded_detile(std::env::var("LARP_LOADED_DETILE").ok().as_deref())
             });
             if !inline {
-                // Pre-create the placed host texture asynchronously on `larp-textures`
-                // in parallel with CPU detiling so `Host::mips_send` finds it ready.
-                // (ButterCreme already detiles loaded handles synchronously inline here.)
-                crate::texevents::prewarm_texture(hosted.clone());
+                if ahead_allowed_under(crate::commit_pressure::current()) {
+                    // Pre-create the placed host texture asynchronously on `larp-textures`
+                    // in parallel with CPU detiling so `Host::mips_send` finds it ready.
+                    // (ButterCreme already detiles loaded handles synchronously inline here.)
+                    crate::texevents::prewarm_texture(hosted.clone());
+                } else {
+                    AHEAD_SKIPS.record_enqueue_critical();
+                }
             }
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false, false, None);
@@ -5695,6 +6053,17 @@ pub(crate) fn line(frames: f64) {
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = frames;
+    let ahead_skips = AHEAD_SKIPS.take();
+    if ahead_skips.any() {
+        tracing::info!(
+            critical = ahead_skips.critical_total(),
+            critical_enqueue = ahead_skips.critical_enqueue,
+            critical_worker = ahead_skips.critical_worker,
+            dropped = ahead_skips.dropped,
+            settled = ahead_skips.settled,
+            "mip handles: skipped speculative mip-ahead jobs under pressure or staleness"
+        );
+    }
     // Said when a count moved since the line last said them: the counts
     // only rise, so their sum tells.
     static SAID: AtomicU64 = AtomicU64::new(0);
@@ -6051,5 +6420,95 @@ mod paced_tests {
             assert!(s.iter().all(|&b| b == 0), "recycled buffer must be zeroed across full requested len");
             read_slabs::release(p2, l2, c2);
         }
+    }
+
+    #[test]
+    fn thin_heap_sweep_throttles_1s_and_selects_thinnest_kept_only_heaps() {
+        use super::{KeptHeapPiece, ThinHeapSweep, select_thin_heaps};
+        use crate::cardmem::Figures;
+        use crate::texheap::DrainBlock;
+        const MIB: u64 = 1 << 20;
+
+        let mut sweep = ThinHeapSweep::default();
+        let ok = Figures { budget: 8 << 30, system: 8 << 30, used: 8 << 30 };
+        assert_eq!(sweep.due(ok, || panic!("at budget must not sweep")), None);
+        let over = Figures { budget: 8 << 30, system: 8 << 30, used: (8 << 30) + MIB };
+        assert_eq!(sweep.due(over, || 500), Some(MIB));
+        assert_eq!(sweep.due(over, || 1_499), None);
+        assert_eq!(sweep.due(over, || 1_500), Some(MIB));
+
+        let blk = 32 * MIB;
+        let blocks = [
+            DrainBlock { pool: 0, heap: 1, taken: 20 * MIB, block_size: blk },
+            DrainBlock { pool: 3, heap: 2, taken: 4 * MIB, block_size: blk },
+            DrainBlock { pool: 0, heap: 3, taken: MIB, block_size: blk }, // partially live -> excluded
+            DrainBlock { pool: 1, heap: 4, taken: 6 * MIB, block_size: blk },
+        ];
+        let kept = [
+            KeptHeapPiece { since: 10, protected_seg: false, heap: 1, bytes: 20 * MIB },
+            KeptHeapPiece { since: 11, protected_seg: false, heap: 2, bytes: MIB },
+            KeptHeapPiece { since: 12, protected_seg: false, heap: 3, bytes: MIB / 2 },
+            KeptHeapPiece { since: 13, protected_seg: true, heap: 4, bytes: 6 * MIB },
+            KeptHeapPiece { since: 14, protected_seg: false, heap: 2, bytes: 3 * MIB },
+        ];
+        // Need 1 block -> picks thinnest kept-only heap (heap 2: 4 MiB = entries 11 & 14).
+        let mut selected = Vec::new();
+        let rejected = select_thin_heaps(blocks, kept, blk, |_| true, |s, p| selected.push((s, p)));
+        assert_eq!(rejected, 0);
+        assert_eq!(selected, vec![(11, false), (14, false)]);
+
+        // Need >1 block -> picks heap 2 then heap 4 (6 MiB = protected entry 13).
+        selected.clear();
+        let rejected = select_thin_heaps(blocks, kept, blk + 1, |_| true, |s, p| selected.push((s, p)));
+        assert_eq!(rejected, 0);
+        assert_eq!(selected, vec![(11, false), (14, false), (13, true)]);
+
+        // Rejected drain on heap 2 falls through to heap 4 and counts 1 refusal.
+        selected.clear();
+        let rejected = select_thin_heaps(blocks, kept, blk, |b| b.heap != 2, |s, p| selected.push((s, p)));
+        assert_eq!(rejected, 1);
+        assert_eq!(selected, vec![(13, true)]);
+    }
+
+    #[test]
+    fn kept_soft_floor_and_critical_commit_ahead_skip_guards() {
+        use super::{
+            AheadEnqueue, AheadSkipCounters, KEPT_SOFT_FLOOR, ahead_allowed_under,
+            decide_ahead_enqueue, filter_prewarm_batch, kept_soft_floor,
+        };
+        use crate::commit_pressure::CommitPressure;
+
+        assert_eq!(kept_soft_floor(64 << 20, false), KEPT_SOFT_FLOOR);
+        assert_eq!(kept_soft_floor(8 << 20, false), 8 << 20);
+        assert_eq!(kept_soft_floor(0, false), 0);
+        assert_eq!(kept_soft_floor(64 << 20, true), 0);
+
+        assert!(ahead_allowed_under(CommitPressure::Normal));
+        assert!(ahead_allowed_under(CommitPressure::Tight));
+        assert!(!ahead_allowed_under(CommitPressure::Critical));
+
+        assert_eq!(decide_ahead_enqueue(false, CommitPressure::Normal), AheadEnqueue::Queued);
+        assert_eq!(decide_ahead_enqueue(false, CommitPressure::Tight), AheadEnqueue::Queued);
+        assert_eq!(decide_ahead_enqueue(false, CommitPressure::Critical), AheadEnqueue::CriticalPressure);
+        assert_eq!(decide_ahead_enqueue(true, CommitPressure::Critical), AheadEnqueue::Settled);
+
+        // Batch filter cancels all under Critical and filters stale/settled under Normal.
+        let counters = AheadSkipCounters::new();
+        let crit = filter_prewarm_batch(vec![1u32, 2, 3], CommitPressure::Critical, |_| false, |_| false, &counters);
+        assert!(crit.is_empty());
+        let norm = filter_prewarm_batch(
+            vec![10u32, 20, 30],
+            CommitPressure::Normal,
+            |&x| x == 20,
+            |&x| x == 10,
+            &counters,
+        );
+        assert_eq!(norm, vec![30]);
+        let snap = counters.take();
+        assert_eq!(snap.critical_worker, 3);
+        assert_eq!(snap.dropped, 1);
+        assert_eq!(snap.settled, 1);
+        assert!(snap.any());
+        assert!(!counters.take().any());
     }
 }

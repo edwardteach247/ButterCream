@@ -31,17 +31,29 @@ int larp_compiler_filter(const EXCEPTION_RECORD *record, HMODULE compiler, LarpC
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
+// Resolve vendor shader compiler DLLs only on a fault (drivers may load them
+// lazily inside the first PSO creation; never LoadLibrary or alter refcounts).
+// Expanded to all vendor compiler modules (`68-hyperport a679f41`, GPL-3.0).
 static int filter_compiler(EXCEPTION_POINTERS *ep, LarpCompilerFault *fault) {
+    static const wchar_t *const COMPILER_MODULES[] = {
+        L"amdxc64.dll",
+        L"amdxcxx64.dll",
+        L"nvwgf2umx.dll",
+        L"nvgpucomp64.dll",
+        L"igd12umd64.dll",
+        L"igd12dxva64.dll",
+        L"igd10um64xe.dll",
+        L"igc-default64.dll",
+        L"igc64.dll",
+    };
     if (!ep || !ep->ExceptionRecord || ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    HMODULE amd = GetModuleHandleW(L"amdxc64.dll");
-    if (amd && larp_compiler_filter(ep->ExceptionRecord, amd, fault) == EXCEPTION_EXECUTE_HANDLER) {
-        return EXCEPTION_EXECUTE_HANDLER;
-    }
-    HMODULE intel = GetModuleHandleW(L"igc-default64.dll");
-    if (intel && larp_compiler_filter(ep->ExceptionRecord, intel, fault) == EXCEPTION_EXECUTE_HANDLER) {
-        return EXCEPTION_EXECUTE_HANDLER;
+    for (size_t i = 0; i < sizeof(COMPILER_MODULES) / sizeof(COMPILER_MODULES[0]); ++i) {
+        HMODULE mod = GetModuleHandleW(COMPILER_MODULES[i]);
+        if (mod && larp_compiler_filter(ep->ExceptionRecord, mod, fault) == EXCEPTION_EXECUTE_HANDLER) {
+            return EXCEPTION_EXECUTE_HANDLER;
+        }
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }

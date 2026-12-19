@@ -762,6 +762,95 @@ enum NotFinal {
 #[cfg(feature = "diagnostics")]
 const NOT_FINALS: usize = 5;
 
+/// Bounded side-table of exact written byte subranges reported by
+/// `ID3D12Resource::Unmap` (`W11C-10d` RT instance-ring `ebx * 64` hook in
+/// `larp-recomp::rt_ring`) or [`unlocking_with_written`], keyed by buffer base
+/// address. Entries are consumed by [`take_unmap_written`] or evicted on
+/// [`released`] and capped at 256 so untracked buffers can never leak.
+const UNMAP_WRITTEN_CAP: usize = 256;
+static UNMAP_WRITTEN: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
+static UNMAP_WRITTEN_SEEN: AtomicU64 = AtomicU64::new(0);
+static UNMAP_WRITTEN_BYTES: AtomicU64 = AtomicU64::new(0);
+static UNMAP_WRITTEN_SAVED: AtomicU64 = AtomicU64::new(0);
+
+/// Validates an exact written byte subrange `(begin, end)` relative to
+/// `lock_ptr` against a buffer `[resource_start, resource_start + resource_len)`
+/// without overflow (`W11C-10d`).
+pub(crate) fn validate_written_subrange(
+    lock_ptr: usize,
+    resource_start: usize,
+    resource_len: usize,
+    begin: usize,
+    end: usize,
+) -> Option<(usize, usize)> {
+    if resource_start == 0 || resource_len == 0 || lock_ptr < resource_start || begin >= end {
+        return None;
+    }
+    let off = lock_ptr - resource_start;
+    let sub_begin = off.checked_add(begin)?;
+    let sub_end = off.checked_add(end)?;
+    if sub_end > resource_len {
+        return None;
+    }
+    Some((sub_begin, sub_end))
+}
+
+/// Records a validated `ID3D12Resource::Unmap` written byte subrange `(begin, end)`
+/// for buffer base `addr` of `len` bytes (`W11C-10d`). Returns the recorded range.
+pub(crate) fn note_unmap_written(
+    addr: usize,
+    len: usize,
+    begin: usize,
+    end: usize,
+) -> Option<(usize, usize)> {
+    let range = validate_written_subrange(addr, addr, len, begin, end)?;
+    let written = (range.1 - range.0) as u64;
+    let saved = (len as u64).saturating_sub(written);
+    UNMAP_WRITTEN_SEEN.fetch_add(1, Relaxed);
+    UNMAP_WRITTEN_BYTES.fetch_add(written, Relaxed);
+    UNMAP_WRITTEN_SAVED.fetch_add(saved, Relaxed);
+    let mut map = UNMAP_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= UNMAP_WRITTEN_CAP && !map.contains_key(&addr) {
+        map.clear();
+    }
+    map.insert(addr, range);
+    Some(range)
+}
+
+/// Consumes the exact written byte subrange `(begin, end)` recorded for buffer
+/// base `addr` (if any), for `shadow` upload paths to transfer only written bytes.
+#[allow(dead_code)]
+pub(crate) fn take_unmap_written(addr: usize) -> Option<(usize, usize)> {
+    if addr == 0 {
+        return None;
+    }
+    UNMAP_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).remove(&addr)
+}
+
+/// Telemetry `[seen, written_bytes, saved_bytes]` for exact written subranges.
+#[allow(dead_code)]
+pub(crate) fn unmap_written_stats() -> [u64; 3] {
+    [
+        UNMAP_WRITTEN_SEEN.load(Relaxed),
+        UNMAP_WRITTEN_BYTES.load(Relaxed),
+        UNMAP_WRITTEN_SAVED.load(Relaxed),
+    ]
+}
+
+/// Extended unlock entry point accepting an explicit written `(begin, end)`
+/// byte range from `rage_tex_lock+0x20/+0x28` (`W11C-10d`), preserving
+/// [`unlocking`] for existing front-end callers.
+#[allow(dead_code)]
+pub fn unlocking_with_written(lock: Lock, written: Option<(usize, usize)>) {
+    if let (Some((begin, end)), Some(resource)) = (written, lock.resource)
+        && let Some((sub_begin, sub_end)) =
+            validate_written_subrange(lock.ptr, resource.memory, resource.len, begin, end)
+    {
+        let _ = note_unmap_written(resource.memory, resource.len, sub_begin, sub_end);
+    }
+    unlocking(lock);
+}
+
 /// `tex_unlock(lock)` is about to run: the end of a write window. The
 /// locked part of the buffer becomes final with a new generation if
 /// nothing says otherwise ([`NotFinal`]).
@@ -938,6 +1027,7 @@ pub fn released(memory: usize, cpu_kind: u8) {
     if memory == 0 {
         return;
     }
+    let _ = UNMAP_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).remove(&memory);
     // A buffer object of `crate::bufobj` (either heap, in the class or
     // not): its entry goes, however it was registered.
     if let Some(object) = crate::bufobj::released(memory) {
@@ -1639,5 +1729,45 @@ mod tests {
         assert!(!open().contains_key(&BASE));
 
         crate::finals::end(BASE, BASE + LEN, Ended::BufferReleased);
+    }
+
+    #[test]
+    fn unmap_written_subrange_validates_records_consumes_and_cleans_on_release() {
+        const BUF: usize = 0x7000_2000_0000;
+        const RING_LEN: usize = 128 * 1024;
+        const EMITTED_BYTES: usize = 320 * 64; // 320 RT instances * 64 bytes
+
+        // Validation guards: zero, inverted, out-of-bounds, lock_ptr < start, overflow.
+        assert_eq!(validate_written_subrange(BUF, 0, RING_LEN, 0, 64), None);
+        assert_eq!(validate_written_subrange(BUF, BUF, 0, 0, 64), None);
+        assert_eq!(validate_written_subrange(BUF - 64, BUF, RING_LEN, 0, 64), None);
+        assert_eq!(validate_written_subrange(BUF, BUF, RING_LEN, 0, 0), None);
+        assert_eq!(validate_written_subrange(BUF, BUF, RING_LEN, 128, 64), None);
+        assert_eq!(validate_written_subrange(BUF, BUF, RING_LEN, 0, RING_LEN + 64), None);
+        assert_eq!(validate_written_subrange(BUF + 64, BUF, RING_LEN, usize::MAX, usize::MAX), None);
+
+        // Offset lock_ptr inside buffer adjusts range cleanly.
+        assert_eq!(
+            validate_written_subrange(BUF + 128, BUF, RING_LEN, 0, EMITTED_BYTES),
+            Some((128, 128 + EMITTED_BYTES))
+        );
+
+        let before = unmap_written_stats();
+        assert_eq!(note_unmap_written(BUF, RING_LEN, 0, EMITTED_BYTES), Some((0, EMITTED_BYTES)));
+        let after = unmap_written_stats();
+        assert_eq!(after[0], before[0] + 1);
+        assert_eq!(after[1], before[1] + EMITTED_BYTES as u64);
+        assert_eq!(after[2], before[2] + (RING_LEN - EMITTED_BYTES) as u64);
+        assert_eq!(take_unmap_written(BUF), Some((0, EMITTED_BYTES)));
+        assert_eq!(take_unmap_written(BUF), None);
+
+        // `unlocking_with_written` records subrange and `released` removes unconsumed entries.
+        let res = Resource { mem_flags: 4, bind: 0x80, memory: BUF, len: RING_LEN };
+        let lock = Lock { ptr: BUF, size: RING_LEN, mode: 2, resource: Some(res) };
+        unlocking_with_written(lock, Some((0, 64 * 10)));
+        assert_eq!(take_unmap_written(BUF), Some((0, 640)));
+        let _ = note_unmap_written(BUF, RING_LEN, 0, 128);
+        released(BUF, 0);
+        assert_eq!(take_unmap_written(BUF), None);
     }
 }

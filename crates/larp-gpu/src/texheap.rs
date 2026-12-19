@@ -804,6 +804,247 @@ unsafe extern "C" {
         out_heap: *mut u64,
         bytes: *mut u64,
     ) -> HRESULT;
+    fn larp_d3d12ma_keep_empty_heaps(keep: i32);
+    fn larp_d3d12ma_empty_bytes(heaps: *mut c_void) -> u64;
+    fn larp_d3d12ma_oldest_empty_ms(heaps: *mut c_void) -> u64;
+    fn larp_d3d12ma_keep_empty(heaps: *mut c_void, max_bytes: u64) -> u64;
+    fn larp_d3d12ma_leaving_resource(texture: *mut c_void) -> i32;
+    fn larp_d3d12ma_pool_count() -> u32;
+    fn larp_d3d12ma_pool_state(heaps: *mut c_void, out_state: *mut u64, pool_cap: u32);
+    fn larp_d3d12ma_sparse_pool(
+        heaps: *mut c_void,
+        pool: u32,
+        revision: u64,
+        most: u64,
+        pairs: *mut u64,
+        capacity: u64,
+        count: *mut u64,
+    ) -> i32;
+    fn larp_d3d12ma_drain_pool(heaps: *mut c_void, pool: u32, heap: u64, taken: u64) -> i32;
+}
+
+/// Number of fixed D3D12MA pools in `shim.cpp` (`POOL_COUNT`).
+const D3D12MA_POOL_COUNT: usize = 12;
+
+fn parse_keep_empty(larp: Option<&str>, clancy: Option<&str>) -> bool {
+    let val = larp.or(clancy);
+    !matches!(
+        val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Whether D3D12MA pools retain emptied texture blocks under a headroom ceiling
+/// (`LARP_TEXHEAP_KEEP_EMPTY`, falling back to `CLANCY_TEXHEAP_KEEP_EMPTY`,
+/// default ON; `0|off|false|no` disables — `47-clancy-larp c3da859` + `c56565b`).
+pub(crate) fn keep_empty_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let larp = std::env::var("LARP_TEXHEAP_KEEP_EMPTY").ok();
+        let clancy = std::env::var("CLANCY_TEXHEAP_KEEP_EMPTY").ok();
+        let on = parse_keep_empty(larp.as_deref(), clancy.as_deref());
+        tracing::info!(
+            on,
+            "placed textures: empty D3D12MA heaps kept under room ceiling (LARP_TEXHEAP_KEEP_EMPTY)"
+        );
+        on
+    })
+}
+
+static EMPTY_MOST: AtomicU64 = AtomicU64::new(0);
+static EMPTY_CEILING: AtomicU64 = AtomicU64::new(0);
+
+/// Total bytes of completely empty blocks currently held inside D3D12MA pools.
+pub(crate) fn empty_bytes() -> u64 {
+    let Some(allocator) = ALLOCATOR.get() else { return 0 };
+    // SAFETY: live allocator for the run.
+    unsafe { larp_d3d12ma_empty_bytes(allocator.0) }
+}
+
+/// Trims empty D3D12MA blocks oldest-first down to `ceiling` bytes and updates
+/// diagnostic high-water metrics for [`empty_since_line`].
+pub(crate) fn keep_empty(ceiling: u64) {
+    let Some(allocator) = ALLOCATOR.get() else { return };
+    EMPTY_CEILING.store(ceiling, Ordering::Relaxed);
+    // SAFETY: live allocator for the run.
+    let before = unsafe { larp_d3d12ma_empty_bytes(allocator.0) };
+    EMPTY_MOST.fetch_max(before, Ordering::Relaxed);
+    if before > ceiling {
+        // SAFETY: live allocator for the run.
+        let _ = unsafe { larp_d3d12ma_keep_empty(allocator.0, ceiling) };
+    }
+}
+
+/// Synchronously trims empty D3D12MA blocks down to `max_bytes` during
+/// `E_OUTOFMEMORY` / over-budget emergency reclaim; returns bytes released.
+pub(crate) fn drain_empty_blocks_now(max_bytes: u64) -> u64 {
+    let Some(allocator) = ALLOCATOR.get() else { return 0 };
+    // SAFETY: live allocator for the run.
+    unsafe { larp_d3d12ma_keep_empty(allocator.0, max_bytes) }
+}
+
+/// `[most_kept_since_last_line, current_ceiling, oldest_empty_ms]` when
+/// [`keep_empty_on`] is active and the allocator exists.
+pub(crate) fn empty_since_line() -> Option<[u64; 3]> {
+    if !keep_empty_on() {
+        return None;
+    }
+    let allocator = ALLOCATOR.get()?;
+    let most = EMPTY_MOST.swap(0, Ordering::Relaxed);
+    let ceiling = EMPTY_CEILING.load(Ordering::Relaxed);
+    // SAFETY: live allocator for the run.
+    let oldest = unsafe { larp_d3d12ma_oldest_empty_ms(allocator.0) };
+    Some([most, ceiling, oldest])
+}
+
+/// Credits `texture`'s D3D12MA placed allocation as pending return until its
+/// `ID3D12Resource` is destroyed after GPU retirement (`02-larpcity e20f8f16f`).
+pub(crate) fn mark_leaving(texture: &ID3D12Resource) -> bool {
+    // SAFETY: live D3D12 resource; `shim.cpp` queries PIECE private data safely.
+    unsafe { larp_d3d12ma_leaving_resource(texture.as_raw()) != 0 }
+}
+
+/// A nonempty non-target texture heap eligible for thin-heap draining.
+/// Its `heap` identity is compared numerically only, never dereferenced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DrainBlock {
+    pub(crate) pool: usize,
+    pub(crate) heap: u64,
+    pub(crate) taken: u64,
+    pub(crate) block_size: u64,
+}
+
+#[derive(Default)]
+struct SparsePool {
+    blocks: Vec<[u64; 2]>,
+    block_size: u64,
+    revision: Option<u64>,
+    last_sparse_most: u64,
+}
+
+impl SparsePool {
+    fn refresh(&mut self, revision: u64, most: u64, block_size: u64, scan: impl FnOnce(&mut Vec<[u64; 2]>) -> bool) -> bool {
+        if self.revision == Some(revision) && self.last_sparse_most == most {
+            return false;
+        }
+        self.last_sparse_most = most;
+        self.block_size = block_size;
+        self.revision = scan(&mut self.blocks).then_some(revision);
+        if self.revision.is_none() {
+            self.blocks.clear();
+        }
+        true
+    }
+}
+
+/// Revision-cached sparse block snapshot across all D3D12MA pools (`02-larpcity e20f8f16f`).
+pub(crate) struct SparseCache {
+    pools: [SparsePool; D3D12MA_POOL_COUNT],
+}
+
+impl Default for SparseCache {
+    fn default() -> Self {
+        Self {
+            pools: std::array::from_fn(|_| SparsePool::default()),
+        }
+    }
+}
+
+type PoolState = [[u64; 6]; D3D12MA_POOL_COUNT];
+
+fn pool_state(allocator: &Allocator) -> PoolState {
+    let mut state = [[0u64; 6]; D3D12MA_POOL_COUNT];
+    // SAFETY: live allocator and `state` has `D3D12MA_POOL_COUNT * 6` u64 slots.
+    unsafe {
+        let cap = (larp_d3d12ma_pool_count() as usize).min(D3D12MA_POOL_COUNT) as u32;
+        larp_d3d12ma_pool_state(allocator.0, state.as_mut_ptr().cast(), cap);
+    }
+    state
+}
+
+/// Use still owed by a pool after pieces marked leaving return (`02-larpcity e20f8f16f`).
+#[inline]
+pub(crate) fn sweep_taken(taken: u64, pending: u64) -> u64 {
+    taken.saturating_sub(pending)
+}
+
+/// Pool bytes and effective occupied bytes after crediting pending returns
+/// across all active D3D12MA pools.
+pub(crate) fn sweep_bytes() -> Option<[u64; 2]> {
+    let allocator = ALLOCATOR.get()?;
+    let mut totals = [0u64; 2];
+    for [_, pending, _, blocks, taken, bsize] in pool_state(allocator) {
+        totals[0] = totals[0].saturating_add(blocks.saturating_mul(bsize));
+        totals[1] = totals[1].saturating_add(sweep_taken(taken, pending));
+    }
+    Some(totals)
+}
+
+impl SparseCache {
+    /// Refreshes only pools whose D3D12MA revision or occupancy threshold changed.
+    /// Returns `(draining_bytes, changed)` where `draining_bytes` credits whole
+    /// blocks already marked draining against the over-budget deficit.
+    pub(crate) fn refresh(&mut self, most: u64) -> Option<(u64, bool)> {
+        let allocator = ALLOCATOR.get()?;
+        let state = pool_state(allocator);
+        let mut draining_bytes = 0u64;
+        let mut changed = false;
+        for (i, &[revision, _, marked, capacity, _, bsize]) in state.iter().enumerate() {
+            // Skip RT/DS target pools (indices 2 and 11) and inactive pools.
+            if i == 2 || i == 11 || bsize == 0 {
+                continue;
+            }
+            draining_bytes = draining_bytes.saturating_add(marked.saturating_mul(bsize));
+            changed |= self.pools[i].refresh(revision, most, bsize, |blocks| {
+                let Ok(cap) = usize::try_from(capacity) else { return false };
+                blocks.clear();
+                if cap == 0 {
+                    return true;
+                }
+                if blocks.try_reserve(cap).is_err() {
+                    return false;
+                }
+                blocks.resize(cap, [0; 2]);
+                let mut count = 0u64;
+                // SAFETY: `blocks` holds `capacity` pairs of u64, checked under pool lock.
+                let ok = unsafe {
+                    larp_d3d12ma_sparse_pool(
+                        allocator.0,
+                        i as u32,
+                        revision,
+                        most,
+                        blocks.as_mut_ptr().cast(),
+                        capacity,
+                        &mut count,
+                    )
+                };
+                blocks.truncate(usize::try_from(count).unwrap_or(cap).min(cap));
+                ok != 0
+            });
+        }
+        Some((draining_bytes, changed))
+    }
+
+    /// Nonempty non-target heaps currently eligible for draining.
+    pub(crate) fn blocks(&self) -> impl Iterator<Item = DrainBlock> + '_ {
+        self.pools.iter().enumerate().flat_map(|(pool, snapshot)| {
+            let block_size = snapshot.block_size;
+            snapshot.blocks.iter().map(move |&[heap, taken]| DrainBlock {
+                pool,
+                heap,
+                taken,
+                block_size,
+            })
+        })
+    }
+}
+
+/// Marks `b` as draining in its D3D12MA pool only if it still holds exactly
+/// `b.taken` bytes (never allocates or dereferences `b.heap`).
+pub(crate) fn drain_block(b: DrainBlock) -> bool {
+    let Some(allocator) = ALLOCATOR.get() else { return false };
+    // SAFETY: live allocator; `shim.cpp` compares numeric heap ID under lock.
+    unsafe { larp_d3d12ma_drain_pool(allocator.0, b.pool as u32, b.heap, b.taken) != 0 }
 }
 
 extern "C" fn late_may_grow(block: u64) -> i32 {
@@ -1064,6 +1305,7 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
                 .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
             let mut allocator = std::ptr::null_mut();
             larp_d3d12ma_set_low_vram(i32::from(crate::cardmem::low_vram()));
+            larp_d3d12ma_keep_empty_heaps(i32::from(keep_empty_on()));
             larp_d3d12ma_create(
                 host.device.as_raw(),
                 adapter.as_raw(),
@@ -1186,20 +1428,37 @@ fn texture_inner(
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours. `late_may_grow`
     // is invoked only when existing heaps have no free block and a new heap is needed.
-    let made = unsafe {
-        larp_d3d12ma_texture_late(
-            allocator.0,
-            host.device.as_raw(),
-            desc,
-            state.0,
-            late_may_grow,
-            &mut texture,
-            &mut heap_id,
-            &mut bytes,
-            &mut how,
-            &mut saved,
-        )
-    };
+    let made = crate::cardmem::commit::retry_once_with(
+        crate::cardmem::commit::give_back_on(),
+        "texheap::texture",
+        block_size(),
+        |hr: &HRESULT| crate::cardmem::commit::is_oom_hresult(*hr),
+        crate::cardmem::commit::reclaim_emergency,
+        || {
+            texture = std::ptr::null_mut();
+            heap_id = 0;
+            bytes = 0;
+            how = 0;
+            saved = 0;
+            let hr = unsafe {
+                larp_d3d12ma_texture_late(
+                    allocator.0,
+                    host.device.as_raw(),
+                    desc,
+                    state.0,
+                    late_may_grow,
+                    &mut texture,
+                    &mut heap_id,
+                    &mut bytes,
+                    &mut how,
+                    &mut saved,
+                )
+            };
+            if hr.is_ok() { Ok(()) } else { Err(hr) }
+        },
+    )
+    .err()
+    .unwrap_or(windows::Win32::Foundation::S_OK);
     if let Some(t0) = t0 {
         let us = t0.elapsed().as_micros() as u64;
         crate::hitch::record_extra(crate::hitch::Extra::CreateTex, us, bytes);
@@ -1274,22 +1533,41 @@ pub(crate) fn place_texture2(
     let t0 = crate::hitch::enabled().then(std::time::Instant::now);
     // SAFETY: live allocator/device and valid out pointers. `late_may_grow` is
     // queried only when existing pools cannot fit the allocation.
-    let alloc_hr = unsafe {
-        larp_d3d12ma_alloc_late(
-            allocator.0,
-            host.device.as_raw(),
-            plain,
-            late_may_grow,
-            allow_4k.into(),
-            &mut heap_raw,
-            &mut offset,
-            &mut piece,
-            &mut bytes,
-            &mut alignment,
-            &mut how,
-            &mut saved,
-        )
-    };
+    let alloc_hr = crate::cardmem::commit::retry_once_with(
+        crate::cardmem::commit::give_back_on(),
+        "texheap::place_texture2",
+        block_size(),
+        |hr: &HRESULT| crate::cardmem::commit::is_oom_hresult(*hr),
+        crate::cardmem::commit::reclaim_emergency,
+        || {
+            heap_raw = std::ptr::null_mut();
+            offset = 0;
+            piece = std::ptr::null_mut();
+            bytes = 0;
+            alignment = 0;
+            how = 0;
+            saved = 0;
+            let hr = unsafe {
+                larp_d3d12ma_alloc_late(
+                    allocator.0,
+                    host.device.as_raw(),
+                    plain,
+                    late_may_grow,
+                    allow_4k.into(),
+                    &mut heap_raw,
+                    &mut offset,
+                    &mut piece,
+                    &mut bytes,
+                    &mut alignment,
+                    &mut how,
+                    &mut saved,
+                )
+            };
+            if hr.is_ok() { Ok(()) } else { Err(hr) }
+        },
+    )
+    .err()
+    .unwrap_or(windows::Win32::Foundation::S_OK);
     if alloc_hr.is_err() || heap_raw.is_null() || piece.is_null() {
         if alloc_hr.is_err() {
             let _ = crate::heaps::creation_lost(&alloc_hr.into(), "a placed texture allocation");
@@ -1402,6 +1680,48 @@ pub(crate) fn block_usage() -> Option<[u64; 4]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all, taken])
+}
+
+/// Synchronously drains idle pre-warmed spare texture heaps (down to `keep`
+/// heaps) and pending garbage off-lock for emergency `E_OUTOFMEMORY` reclaim.
+/// Uses `try_lock` so it is always deadlock-free; returns bytes released.
+pub(crate) fn drain_spares_now(keep: usize) -> u64 {
+    let Some(pool) = SPARE_POOL.get() else {
+        return 0;
+    };
+    let (to_drop, garbage, dropped_bytes) = {
+        let Ok(mut st) = pool.state.try_lock() else {
+            return 0;
+        };
+        let garbage = std::mem::take(&mut st.garbage);
+        let mut total: usize = st.buckets.iter().map(|b| b.heaps.len()).sum();
+        let mut to_drop = Vec::new();
+        let mut dropped_bytes = 0u64;
+        while total > keep {
+            if let Some(b) = st
+                .buckets
+                .iter_mut()
+                .filter(|b| !b.heaps.is_empty())
+                .max_by_key(|b| (b.heaps.len(), is_rtds(b.spec)))
+                && let Some(h) = b.heaps.pop()
+            {
+                dropped_bytes = dropped_bytes.saturating_add(b.spec.size);
+                to_drop.push(h);
+                total -= 1;
+            } else {
+                break;
+            }
+        }
+        if dropped_bytes > 0 {
+            let _ = SPARE_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(dropped_bytes))
+            });
+        }
+        (to_drop, garbage, dropped_bytes)
+    };
+    drop(garbage);
+    drop(to_drop);
+    dropped_bytes
 }
 
 /// Wakes the spare-pool trimmer immediately when Windows commit pressure rises (`02-larpcity #123`).
@@ -1845,5 +2165,41 @@ mod tests {
         assert!(!r.sample(t + Duration::from_secs(6), 4 * b, 0, b));
         assert!(!r.sample(t + Duration::from_secs(10), 4 * b, 0, b));
         assert!(r.sample(t + Duration::from_secs(11), 4 * b, 0, b));
+    }
+
+    #[test]
+    fn keep_empty_env_and_sparse_pool_revision_cache_and_sweep_taken() {
+        use std::cell::Cell;
+        use super::{SparsePool, parse_keep_empty, sweep_taken};
+
+        assert!(parse_keep_empty(None, None));
+        assert!(parse_keep_empty(Some("1"), Some("0")));
+        assert!(!parse_keep_empty(Some("0"), Some("1")));
+        assert!(!parse_keep_empty(None, Some("0")));
+        assert!(!parse_keep_empty(Some("off"), None));
+        assert!(parse_keep_empty(None, Some("1")));
+
+        assert_eq!(sweep_taken(100, 40), 60);
+        assert_eq!(sweep_taken(40, 100), 0);
+
+        let mut pool = SparsePool::default();
+        let scans = Cell::new(0);
+        for (revision, most, expected) in [(7, 500, 1), (7, 500, 1), (8, 500, 2), (8, 750, 3)] {
+            pool.refresh(revision, most, 32 << 20, |blocks| {
+                scans.set(scans.get() + 1);
+                blocks.clear();
+                blocks.push([revision, 64]);
+                true
+            });
+            assert_eq!(scans.get(), expected);
+            assert_eq!(pool.blocks, [[revision, 64]]);
+        }
+        pool.refresh(9, 750, 32 << 20, |_| false);
+        assert!(pool.blocks.is_empty(), "a failed scan must not publish stale ids");
+        pool.refresh(9, 750, 32 << 20, |blocks| {
+            blocks.push([19, 32]);
+            true
+        });
+        assert_eq!(pool.blocks, [[19, 32]]);
     }
 }
