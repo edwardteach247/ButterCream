@@ -105,6 +105,26 @@ const NAMES: [&str; 9] = [
 const CLOSE: usize = 0;
 /// `BinkDoFrame` in [`NAMES`].
 const DO_FRAME: usize = 3;
+/// `BinkDoFrameAsync` / `BinkDoFrameAsyncMulti` / `BinkDoFrameAsyncWait` in [`NAMES`].
+const DO_FRAME_ASYNC: usize = 4;
+const DO_FRAME_ASYNC_MULTI: usize = 5;
+const DO_FRAME_ASYNC_WAIT: usize = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SkipState {
+    /// Movie is not skipped; forward all exports normally.
+    Play,
+    /// Skipped movie awaiting its first title-issued decode call (after the
+    /// title registers its YCbCr frame buffers) so frame 0 is decoded cleanly
+    /// without a zeroed-buffer green flash or null-buffer AV.
+    PendingPrime,
+    /// Skipped movie whose async frame-0 decode was forwarded; forward the
+    /// matching `BinkDoFrameAsyncWait` once, then mark `Primed`.
+    PrimingAsync,
+    /// Frame 0 has been decoded (or skipped on a non-decode call) and the
+    /// movie is held on its final frame until closed.
+    Primed,
+}
 
 type Export = extern "system" fn(*mut Movie, usize, usize, usize) -> usize;
 
@@ -124,8 +144,8 @@ const WRAPPERS: [Export; 9] = [
 static ORIGINALS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 /// The [`Mode`] the wrappers were bound with.
 static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
-/// Open movies seen so far, and whether each is skipped.
-static MOVIES: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+/// Open movies seen so far, and their skip/prime state.
+static MOVIES: Mutex<Option<HashMap<usize, SkipState>>> = Mutex::new(None);
 
 /// The address an import of `dll!name` found at `address` is bound to:
 /// a wrapper when movies are skipped and it is a wrapped Bink export.
@@ -174,19 +194,32 @@ fn forward(i: usize, movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
     original(movie, a, b, c)
 }
 
-fn movies() -> std::sync::MutexGuard<'static, Option<HashMap<usize, bool>>> {
+fn movies() -> std::sync::MutexGuard<'static, Option<HashMap<usize, SkipState>>> {
     MOVIES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether `movie` is skipped, deciding it the first time; a skipped movie
-/// is (kept) on its last frame.
-fn skipped(movie: *mut Movie) -> bool {
+fn finish_movie(movie: *mut Movie) {
+    // SAFETY: the title passes the handle the DLL opened; it points at
+    // the movie structure, which starts with `Movie`.
+    unsafe {
+        let frames = (*movie).frames;
+        (*movie).frame_num = frames;
+        (*movie).last_frame_num = frames;
+    }
+}
+
+/// Returns the movie's current [`SkipState`], classifying it on first sight.
+/// Never invokes Bink DLL exports while holding `MOVIES` and never calls
+/// `BinkDoFrame` before the title itself issues a decode call (the title may
+/// call `BinkWait` / `BinkGoto` before `BinkRegisterFrameBuffers`, where
+/// `BinkDoFrame` dereferences a null frame-buffer pointer inside Bink).
+fn classify(movie: *mut Movie) -> SkipState {
     if movie.is_null() {
-        return false;
+        return SkipState::Play;
     }
     let mut movies = movies();
     let movies = movies.get_or_insert_with(HashMap::new);
-    let skip = *movies.entry(movie as usize).or_insert_with(|| {
+    *movies.entry(movie as usize).or_insert_with(|| {
         // SAFETY: the title passes the handle the DLL opened; it points at
         // the movie structure, which starts with `Movie`.
         let m = unsafe { &*movie };
@@ -199,39 +232,41 @@ fn skipped(movie: *mut Movie) -> bool {
             !looping || mode == Mode::All as u8
         };
         let skip = m.frames > 0 && wanted;
-        let primed = skip && prime(movie);
         tracing::info!(
             width = m.width,
             height = m.height,
             frames = m.frames,
             looping,
             skip,
-            primed,
             "Bink movie"
         );
-        skip
-    });
-    if skip {
-        // SAFETY: as above; the title reads these fields, the DLL does not
-        // run for this movie any more (except to close it).
-        unsafe {
-            let frames = (*movie).frames;
-            (*movie).frame_num = frames;
-            (*movie).last_frame_num = frames;
-        }
-    }
-    skip
+        if skip { SkipState::PendingPrime } else { SkipState::Play }
+    })
 }
 
-/// Decodes a skipped `movie`'s first frame into its frame buffers once before
-/// putting it on its last frame so the title never renders zeroed YCbCr planes
-/// (which show up as a green flash on intro skip; `W11A++-15`, `60-vodka-rdna 62b88d0`).
-fn prime(movie: *mut Movie) -> bool {
-    if ORIGINALS[DO_FRAME].load(Ordering::Acquire) == 0 {
-        return false;
+/// Whether `movie` is skipped for a non-decode export (`wait`, `should_skip`,
+/// `next_frame`, `goto`). While `PendingPrime`/`PrimingAsync`, `wait` and
+/// `should_skip` return 0 without jumping to the last frame yet so the title's
+/// next decode call primes frame 0 with registered frame buffers; `next_frame`
+/// advances to `Primed` and pins the movie on its final frame.
+fn skipped(movie: *mut Movie, advance_to_end: bool) -> bool {
+    let state = classify(movie);
+    match state {
+        SkipState::Play => false,
+        SkipState::PendingPrime | SkipState::PrimingAsync => {
+            if advance_to_end {
+                if let Some(movies) = movies().as_mut() {
+                    movies.insert(movie as usize, SkipState::Primed);
+                }
+                finish_movie(movie);
+            }
+            true
+        }
+        SkipState::Primed => {
+            finish_movie(movie);
+            true
+        }
     }
-    forward(DO_FRAME, movie, 0, 0, 0);
-    true
 }
 
 extern "system" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
@@ -241,30 +276,96 @@ extern "system" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usi
     forward(CLOSE, movie, a, b, c)
 }
 
-/// Generates the wrapper of export `$i` (in [`NAMES`]): it answers
-/// `$skipped` for a skipped movie and calls the DLL for any other.
-macro_rules! wrapper {
-    ($name:ident, $i:literal, $skipped:expr) => {
-        extern "system" fn $name(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
-            if skipped(movie) {
-                return $skipped;
-            }
-            forward($i, movie, a, b, c)
-        }
-    };
+extern "system" fn wait(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+    if skipped(movie, false) {
+        return 0;
+    }
+    forward(1, movie, a, b, c)
 }
 
-// No waiting for the frame's time; nothing to skip; decoding done at once
-// (a started asynchronous decode is reported started and finished); no
-// advancing or seeking off the last frame.
-wrapper!(wait, 1, 0);
-wrapper!(should_skip, 2, 0);
-wrapper!(do_frame, 3, 0);
-wrapper!(do_frame_async, 4, 1);
-wrapper!(do_frame_async_multi, 5, 1);
-wrapper!(do_frame_async_wait, 6, 1);
-wrapper!(next_frame, 7, 0);
-wrapper!(goto, 8, 0);
+extern "system" fn should_skip(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+    if skipped(movie, false) {
+        return 0;
+    }
+    forward(2, movie, a, b, c)
+}
+
+extern "system" fn do_frame(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+    match classify(movie) {
+        SkipState::Play => forward(DO_FRAME, movie, a, b, c),
+        SkipState::PendingPrime => {
+            if let Some(movies) = movies().as_mut() {
+                movies.insert(movie as usize, SkipState::Primed);
+            }
+            let r = forward(DO_FRAME, movie, a, b, c);
+            finish_movie(movie);
+            r
+        }
+        SkipState::PrimingAsync | SkipState::Primed => {
+            finish_movie(movie);
+            0
+        }
+    }
+}
+
+fn do_frame_async_impl(i: usize, movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+    match classify(movie) {
+        SkipState::Play => forward(i, movie, a, b, c),
+        SkipState::PendingPrime => {
+            if let Some(movies) = movies().as_mut() {
+                movies.insert(movie as usize, SkipState::PrimingAsync);
+            }
+            forward(i, movie, a, b, c)
+        }
+        SkipState::PrimingAsync | SkipState::Primed => {
+            finish_movie(movie);
+            1
+        }
+    }
+}
+
+extern "system" fn do_frame_async(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+    do_frame_async_impl(DO_FRAME_ASYNC, movie, a, b, c)
+}
+
+extern "system" fn do_frame_async_multi(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+    do_frame_async_impl(DO_FRAME_ASYNC_MULTI, movie, a, b, c)
+}
+
+extern "system" fn do_frame_async_wait(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+    match classify(movie) {
+        SkipState::Play => forward(DO_FRAME_ASYNC_WAIT, movie, a, b, c),
+        SkipState::PrimingAsync => {
+            let r = forward(DO_FRAME_ASYNC_WAIT, movie, a, b, c);
+            if r != 0 {
+                if let Some(movies) = movies().as_mut() {
+                    movies.insert(movie as usize, SkipState::Primed);
+                }
+                finish_movie(movie);
+            }
+            r
+        }
+        SkipState::PendingPrime => 1,
+        SkipState::Primed => {
+            finish_movie(movie);
+            1
+        }
+    }
+}
+
+extern "system" fn next_frame(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+    if skipped(movie, true) {
+        return 0;
+    }
+    forward(7, movie, a, b, c)
+}
+
+extern "system" fn goto(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+    if skipped(movie, false) {
+        return 0;
+    }
+    forward(8, movie, a, b, c)
+}
 
 /// Resolves through `inner`, binding the title's Bink exports to the
 /// wrappers above when `LARP_SKIP_BINK` asks for it.
@@ -358,10 +459,11 @@ mod tests {
         assert_eq!(wrap_with(Mode::All, dll, "BinkGetRects", 0x1000), 0x1000);
 
         let wait = bind(Mode::NotLooping, dll, "BinkWait", dll_wait);
-        let _do_frame = bind(Mode::NotLooping, dll, "BinkDoFrame", dll_do_frame);
+        let do_frame_fn = bind(Mode::NotLooping, dll, "BinkDoFrame", dll_do_frame);
         let next = bind(Mode::NotLooping, dll, "BinkNextFrame", dll_next);
         let close = bind(Mode::NotLooping, dll, "BinkClose", dll_close);
         let do_async = bind(Mode::NotLooping, dll, "BinkDoFrameAsyncMulti", dll_wait);
+        let do_async_wait = bind(Mode::NotLooping, dll, "BinkDoFrameAsyncWait", dll_wait);
         assert_ne!(wait as usize, dll_wait as *const () as usize);
         // A second Bink DLL keeps its own exports.
         assert_eq!(
@@ -369,19 +471,36 @@ mod tests {
             0x2000
         );
 
-        // A movie that plays once decodes frame 0 once to avoid a zeroed YCbCr
-        // green flash, is put on its last frame, and stays there; no other DLL
-        // export runs until it is closed.
+        // A movie that plays once does NOT call BinkDoFrame during BinkWait
+        // (frame buffers may not be registered yet!). Once the title issues
+        // its own BinkDoFrame, frame 0 is primed once and the movie is pinned
+        // on its last frame; subsequent decode/advance exports are skipped.
         let mut intro = movie(300, 0);
         let intro_ptr: *mut Movie = &mut *intro;
         assert_eq!(wait(intro_ptr, 0, 0, 0), 0);
+        assert_eq!(PRIMED.load(Ordering::Relaxed), 0);
+        assert_eq!(intro.frame_num, 1);
+        assert_eq!(do_frame_fn(intro_ptr, 0, 0, 0), 0);
         assert_eq!((intro.frame_num, intro.last_frame_num), (300, 300));
         assert_eq!(PRIMED.load(Ordering::Relaxed), 1);
         assert_eq!(do_async(intro_ptr, 0, 0, 0), 1);
+        assert_eq!(do_async_wait(intro_ptr, 0, 0, 0), 1);
         assert_eq!(next(intro_ptr, 0, 0, 0), 0);
         assert_eq!(intro.frame_num, 300);
         assert_eq!(CALLS.load(Ordering::Relaxed), 0);
         assert_eq!(PRIMED.load(Ordering::Relaxed), 1);
+
+        // Async-decoded skipped movie: forwards BinkDoFrameAsyncMulti + Wait
+        // once to prime frame 0, then pins to last frame and skips further calls.
+        let mut async_intro = movie(200, 0);
+        let async_ptr: *mut Movie = &mut *async_intro;
+        assert_eq!(wait(async_ptr, 0, 0, 0), 0);
+        assert_eq!(do_async(async_ptr, 0, 0, 0), 7);
+        assert_eq!(do_async_wait(async_ptr, 0, 0, 0), 7);
+        assert_eq!((async_intro.frame_num, async_intro.last_frame_num), (200, 200));
+        assert_eq!(do_async(async_ptr, 0, 0, 0), 1);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+        close(async_ptr, 0, 0, 0);
 
         // A looping one plays.
         let mut menu = movie(120, WILL_LOOP);
@@ -389,11 +508,11 @@ mod tests {
         assert_eq!(wait(menu_ptr, 0, 0, 0), 7);
         next(menu_ptr, 0, 0, 0);
         assert_eq!(menu.frame_num, 2);
-        assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 4);
 
         close(intro_ptr, 0, 0, 0);
         close(menu_ptr, 0, 0, 0);
-        assert_eq!(CLOSED.load(Ordering::Relaxed), 2);
+        assert_eq!(CLOSED.load(Ordering::Relaxed), 3);
         assert!(movies().as_ref().unwrap().is_empty());
 
         // With `all`, looping movies are skipped too (decided per movie,
@@ -402,6 +521,7 @@ mod tests {
         let mut menu = movie(120, WILL_LOOP);
         let menu_ptr: *mut Movie = &mut *menu;
         assert_eq!(wait(menu_ptr, 0, 0, 0), 0);
+        assert_eq!(next(menu_ptr, 0, 0, 0), 0);
         assert_eq!(menu.frame_num, 120);
         close(menu_ptr, 0, 0, 0);
         // A null handle (a failed open) goes to the DLL.
@@ -422,6 +542,7 @@ mod tests {
         let mut logo = movie(450, 0);
         let logo_ptr: *mut Movie = &mut *logo;
         assert_eq!(wait(first_ptr, 0, 0, 0), 0);
+        assert_eq!(next(first_ptr, 0, 0, 0), 0);
         assert_eq!(first.frame_num, 450);
         assert_eq!(wait(again_ptr, 0, 0, 0), 7);
         assert_eq!(wait(logo_ptr, 0, 0, 0), 7);
