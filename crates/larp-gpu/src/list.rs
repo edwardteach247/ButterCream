@@ -1184,6 +1184,42 @@ impl Detached {
     }
 }
 
+/// True iff `next` can safely coalesce into the preceding pending detached chunk
+/// run without crossing distinct split-recording lifetimes or readback-hold groups.
+///
+/// - If `prev_hold` already carries `last = true`, the readback hold closes on
+///   that chunk, so `next` starts a fresh run.
+/// - `next_hold` is compatible when `None`, or when both share the exact same
+///   `Arc<Held>` group (preserving `prev.hold_readbacks(held, part_is_last)`).
+/// - `next_split` is compatible when `None`, or when both share the exact same
+///   `Arc<SplitRecording>` (or `first_split` is `None`, since the absorption
+///   path transfers `next.split` onto `prev.split`).
+#[inline]
+fn can_coalesce_detached_next<H, S>(
+    first_split: &Option<std::sync::Arc<S>>,
+    prev_hold: &Option<(std::sync::Arc<H>, bool)>,
+    next_split: &Option<std::sync::Arc<S>>,
+    next_hold: &Option<(std::sync::Arc<H>, bool)>,
+) -> bool {
+    if matches!(prev_hold, Some((_, true))) {
+        return false;
+    }
+    let hold_ok = match (prev_hold, next_hold) {
+        (_, None) => true,
+        (Some((h0, false)), Some((h1, _))) => std::sync::Arc::ptr_eq(h0, h1),
+        (None, Some(_)) => false,
+        (Some((_, true)), Some(_)) => false,
+    };
+    if !hold_ok {
+        return false;
+    }
+    match (first_split, next_split) {
+        (_, None) => true,
+        (Some(s0), Some(s1)) => std::sync::Arc::ptr_eq(s0, s1),
+        (None, Some(_)) => false,
+    }
+}
+
 /// Expands any `DetachedHost::Pending(ChunkHandle)` entries inside `lists`
 /// (on `larp-submit` / `recycle`) and remaps `order` indices accordingly.
 /// O(N) branch-only no-op when no pending chunks are present.
@@ -1192,10 +1228,12 @@ pub(crate) fn resolve_detached(lists: &mut Vec<Detached>, order: &mut Vec<usize>
         return;
     }
     let old = std::mem::take(lists);
+    let allow_coalesce = crate::encode::coalesce_lists();
     // Steal and encode any still-queued chunks belonging to THIS submission
     // inline while background encode workers finish earlier in-flight chunks,
     // coalescing maximal contiguous runs of compatible queued chunks into ONE
-    // `HostList` + `State` (`V3-3.3`) without re-replaying `initial_state`.
+    // `HostList` + `State` (`V3-3.3` / `V5-D2`) without re-replaying `initial_state`
+    // when `LARP_COALESCE_LISTS=1` (default ON; `=0` steals single chunks only).
     loop {
         let mut stole = false;
         let mut i = 0usize;
@@ -1203,22 +1241,33 @@ pub(crate) fn resolve_detached(lists: &mut Vec<Detached>, order: &mut Vec<usize>
             if let DetachedHost::Pending(ref first_p) = old[i].inner
                 && !first_p.handle.is_ready()
             {
-                let mut run: Vec<&crate::encode::ChunkHandle> = vec![&first_p.handle];
-                let mut j = i + 1;
-                while j < old.len() {
-                    if let DetachedHost::Pending(ref next_p) = old[j].inner
-                        && !next_p.handle.is_ready()
-                        && next_p.readback_hold.is_none()
-                        && old[j]._uploads.is_empty()
-                        && old[j].split.is_none()
-                    {
-                        run.push(&next_p.handle);
-                        j += 1;
-                    } else {
-                        break;
+                let n = if allow_coalesce {
+                    let mut run: Vec<&crate::encode::ChunkHandle> = vec![&first_p.handle];
+                    let mut prev_hold = &first_p.readback_hold;
+                    let mut j = i + 1;
+                    while j < old.len() {
+                        if let DetachedHost::Pending(ref next_p) = old[j].inner
+                            && !next_p.handle.is_ready()
+                            && can_coalesce_detached_next(
+                                &old[i].split,
+                                prev_hold,
+                                &old[j].split,
+                                &next_p.readback_hold,
+                            )
+                        {
+                            run.push(&next_p.handle);
+                            if next_p.readback_hold.is_some() {
+                                prev_hold = &next_p.readback_hold;
+                            }
+                            j += 1;
+                        } else {
+                            break;
+                        }
                     }
-                }
-                let n = crate::encode::ChunkHandle::try_steal_run(&run);
+                    crate::encode::ChunkHandle::try_steal_run(&run)
+                } else {
+                    usize::from(first_p.handle.try_steal_self())
+                };
                 if n > 0 {
                     stole = true;
                     i += n;
@@ -3247,56 +3296,78 @@ pub(crate) fn barrier_on(list: &crate::host::HostList, barriers: &[Barrier]) {
         static TRANSITIONS: std::cell::RefCell<Vec<crate::barriers::Transition>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }
-    let mut host: Vec<Barrier> = TRANSITIONS.with_borrow_mut(|transitions| {
-        transitions.clear();
-        let host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b, transitions))
-            .collect();
-        if !transitions.is_empty() {
-            crate::barriers::title_transitions(list, transitions);
-        }
-        host
-    });
-    // Buffers have host shadow copies, not title resources the barrier can
-    // name directly: when scoped buffer barriers are enabled and every named
-    // buffer resolves to a single shadow copy, emit resource-scoped UAV
-    // barriers instead of a full-pipeline NULL UAV barrier.
-    thread_local! {
-        static BARRIER_SCRATCH: std::cell::RefCell<(Vec<usize>, Vec<std::sync::Arc<crate::shadow::Shadow>>)> =
-            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
-    }
-    let mut saw_buffer = false;
-    let mut need_null_uav = false;
-    let scoped_on = crate::barriers::scoped_buffer_barriers();
-    let scoped_multi = scoped_on && crate::barriers::scoped_multi_barriers();
-    let sync_decode = crate::barriers::sync_decode_enabled();
-    BARRIER_SCRATCH.with_borrow_mut(|(scoped_bufs, copy_scratch)| {
-        scoped_bufs.clear();
-        copy_scratch.clear();
-        let mut dir_pin: Option<crate::shadow::DirPin> = None;
-        for (idx, b) in barriers.iter().enumerate() {
-            if b.kind != 1
-                && !b.first.is_null()
-                && let Some((addr, len)) = crate::resource::buffer_bytes(b.first)
-            {
-                if sync_decode
-                    && !legacy_buffer_needs_uav(b.kind, (b.second >> 32) as u32, b.last as u32)
-                {
-                    continue;
+    crate::host::frame_arena::with_worker_scratch::<Barrier, ()>(|host| {
+        TRANSITIONS.with_borrow_mut(|transitions| {
+            transitions.clear();
+            for b in barriers {
+                if let Some(hb) = host_barrier(list, b, transitions) {
+                    host.push(hb);
                 }
-                saw_buffer = true;
-                if scoped_on && !need_null_uav && len > 0 {
-                    if dir_pin.is_none() && barriers.len() - idx > 1 {
-                        dir_pin = crate::shadow::dir_pin();
+            }
+            if !transitions.is_empty() {
+                crate::barriers::title_transitions(list, transitions);
+            }
+        });
+        // Buffers have host shadow copies, not title resources the barrier can
+        // name directly: when scoped buffer barriers are enabled and every named
+        // buffer resolves to a single shadow copy, emit resource-scoped UAV
+        // barriers instead of a full-pipeline NULL UAV barrier.
+        thread_local! {
+            static BARRIER_SCRATCH: std::cell::RefCell<(Vec<usize>, Vec<std::sync::Arc<crate::shadow::Shadow>>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+        }
+        let mut saw_buffer = false;
+        let mut need_null_uav = false;
+        let scoped_on = crate::barriers::scoped_buffer_barriers();
+        let scoped_multi = scoped_on && crate::barriers::scoped_multi_barriers();
+        let sync_decode = crate::barriers::sync_decode_enabled();
+        BARRIER_SCRATCH.with_borrow_mut(|(scoped_bufs, copy_scratch)| {
+            scoped_bufs.clear();
+            copy_scratch.clear();
+            let mut dir_pin: Option<crate::shadow::DirPin> = None;
+            for (idx, b) in barriers.iter().enumerate() {
+                if b.kind != 1
+                    && !b.first.is_null()
+                    && let Some((addr, len)) = crate::resource::buffer_bytes(b.first)
+                {
+                    if sync_decode
+                        && !legacy_buffer_needs_uav(b.kind, (b.second >> 32) as u32, b.last as u32)
+                    {
+                        continue;
                     }
-                    if scoped_multi {
-                        match crate::shadow::existing_copies_with(addr as u64, len, copy_scratch, |shadow| {
+                    saw_buffer = true;
+                    if scoped_on && !need_null_uav && len > 0 {
+                        if dir_pin.is_none() && barriers.len() - idx > 1 {
+                            dir_pin = crate::shadow::dir_pin();
+                        }
+                        if scoped_multi {
+                            match crate::shadow::existing_copies_with(addr as u64, len, copy_scratch, |shadow| {
+                                use windows::core::Interface;
+                                let raw = shadow.buffer.as_raw() as usize;
+                                if !scoped_bufs.contains(&raw) {
+                                    scoped_bufs.push(raw);
+                                    list.hold_copy(shadow);
+                                    host.push(Barrier {
+                                        kind: 2,
+                                        flags: 0,
+                                        first: raw as This,
+                                        second: 0,
+                                        last: 0,
+                                    });
+                                }
+                            }) {
+                                crate::shadow::ExistingCopies::Scoped(_)
+                                | crate::shadow::ExistingCopies::NoneBacked => {}
+                                crate::shadow::ExistingCopies::Fallback => {
+                                    need_null_uav = true;
+                                }
+                            }
+                        } else if let Some(shadow) = crate::shadow::existing_single_copy(addr as u64, len) {
                             use windows::core::Interface;
                             let raw = shadow.buffer.as_raw() as usize;
                             if !scoped_bufs.contains(&raw) {
                                 scoped_bufs.push(raw);
-                                list.hold_copy(shadow);
+                                list.hold_copy(&shadow);
                                 host.push(Barrier {
                                     kind: 2,
                                     flags: 0,
@@ -3305,74 +3376,55 @@ pub(crate) fn barrier_on(list: &crate::host::HostList, barriers: &[Barrier]) {
                                     last: 0,
                                 });
                             }
-                        }) {
-                            crate::shadow::ExistingCopies::Scoped(_)
-                            | crate::shadow::ExistingCopies::NoneBacked => {}
-                            crate::shadow::ExistingCopies::Fallback => {
-                                need_null_uav = true;
-                            }
-                        }
-                    } else if let Some(shadow) = crate::shadow::existing_single_copy(addr as u64, len) {
-                        use windows::core::Interface;
-                        let raw = shadow.buffer.as_raw() as usize;
-                        if !scoped_bufs.contains(&raw) {
-                            scoped_bufs.push(raw);
-                            list.hold_copy(&shadow);
-                            host.push(Barrier {
-                                kind: 2,
-                                flags: 0,
-                                first: raw as This,
-                                second: 0,
-                                last: 0,
-                            });
+                        } else {
+                            need_null_uav = true;
                         }
                     } else {
                         need_null_uav = true;
                     }
-                } else {
-                    need_null_uav = true;
                 }
             }
-        }
-        drop(dir_pin);
-        if saw_buffer {
-            if need_null_uav {
-                // Drop any partial scoped UAV barriers and fall back to NULL UAV.
-                if !scoped_bufs.is_empty() {
-                    host.retain(|b| !(b.kind == 2 && scoped_bufs.contains(&(b.first as usize))));
+            drop(dir_pin);
+            if saw_buffer {
+                if need_null_uav {
+                    // Drop any partial scoped UAV barriers and fall back to NULL UAV.
+                    if !scoped_bufs.is_empty() {
+                        host.retain(|b| !(b.kind == 2 && scoped_bufs.contains(&(b.first as usize))));
+                    }
+                    host.push(UAV_BARRIER);
                 }
-                host.push(UAV_BARRIER);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
             }
+            scoped_bufs.clear();
+            copy_scratch.clear();
+            if scoped_bufs.capacity() > 1024 {
+                scoped_bufs.shrink_to(256);
+            }
+            if copy_scratch.capacity() > 1024 {
+                copy_scratch.shrink_to(256);
+            }
+        });
+        if !host.is_empty() {
+            crate::barriers::loom_work(list);
             #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
-        }
-        scoped_bufs.clear();
-        copy_scratch.clear();
-        if scoped_bufs.capacity() > 1024 {
-            scoped_bufs.shrink_to(256);
-        }
-        if copy_scratch.capacity() > 1024 {
-            copy_scratch.shrink_to(256);
+            crate::barriers::other_barrier(list);
+            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+            const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
+            let slice = host.as_slice();
+            // SAFETY: the same layout; borrowed resource pointers, never
+            // released through this slice.
+            let host_barriers = unsafe {
+                std::slice::from_raw_parts(
+                    slice.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
+                    slice.len(),
+                )
+            };
+            // SAFETY: an open list and live resources.
+            list.mark_gpu_work();
+            unsafe { list.list.ResourceBarrier(host_barriers) };
         }
     });
-    if !host.is_empty() {
-        crate::barriers::loom_work(list);
-        #[cfg(feature = "diagnostics")]
-        crate::barriers::other_barrier(list);
-        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-        const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
-        // SAFETY: the same layout; borrowed resource pointers, never
-        // released through this slice.
-        let host = unsafe {
-            std::slice::from_raw_parts(
-                host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
-                host.len(),
-            )
-        };
-        // SAFETY: an open list and live resources.
-        list.mark_gpu_work();
-        unsafe { list.list.ResourceBarrier(host) };
-    }
 }
 
 /// A command of the title's about to be recorded into the list uses
@@ -7615,5 +7667,76 @@ mod spec_guard_tests {
         );
         assert!(format_staged_texture_copy_line(stats).is_some());
         assert!(format_staged_texture_copy_line(StagedTextureCopyStats::default()).is_none());
+    }
+
+    #[test]
+    fn detached_coalesce_respects_readback_holds_and_split_lifetimes() {
+        use super::can_coalesce_detached_next;
+        let h1 = std::sync::Arc::new(1u8);
+        let h2 = std::sync::Arc::new(2u8);
+        let s1 = std::sync::Arc::new(10u8);
+        let s2 = std::sync::Arc::new(20u8);
+
+        // Plain chunks with no holds or splits coalesce freely.
+        assert!(can_coalesce_detached_next::<u8, u8>(&None, &None, &None, &None));
+        // Same readback hold: non-last -> non-last and non-last -> last coalesce.
+        assert!(can_coalesce_detached_next::<u8, u8>(
+            &None,
+            &Some((std::sync::Arc::clone(&h1), false)),
+            &None,
+            &Some((std::sync::Arc::clone(&h1), false)),
+        ));
+        assert!(can_coalesce_detached_next::<u8, u8>(
+            &None,
+            &Some((std::sync::Arc::clone(&h1), false)),
+            &None,
+            &Some((std::sync::Arc::clone(&h1), true)),
+        ));
+        // Once `last = true` was seen, stop extending the run.
+        assert!(!can_coalesce_detached_next::<u8, u8>(
+            &None,
+            &Some((std::sync::Arc::clone(&h1), true)),
+            &None,
+            &None,
+        ));
+        // Distinct readback holds never coalesce.
+        assert!(!can_coalesce_detached_next::<u8, u8>(
+            &None,
+            &Some((std::sync::Arc::clone(&h1), false)),
+            &None,
+            &Some((std::sync::Arc::clone(&h2), false)),
+        ));
+        // Introducing a readback hold onto an unheld run does not coalesce.
+        assert!(!can_coalesce_detached_next::<u8, u8>(
+            &None,
+            &None,
+            &None,
+            &Some((std::sync::Arc::clone(&h1), false)),
+        ));
+        // Shared SplitRecording coalesces; distinct or newly introduced split does not.
+        assert!(can_coalesce_detached_next::<u8, u8>(
+            &Some(std::sync::Arc::clone(&s1)),
+            &None,
+            &Some(std::sync::Arc::clone(&s1)),
+            &None,
+        ));
+        assert!(can_coalesce_detached_next::<u8, u8>(
+            &Some(std::sync::Arc::clone(&s1)),
+            &None,
+            &None,
+            &None,
+        ));
+        assert!(!can_coalesce_detached_next::<u8, u8>(
+            &Some(std::sync::Arc::clone(&s1)),
+            &None,
+            &Some(std::sync::Arc::clone(&s2)),
+            &None,
+        ));
+        assert!(!can_coalesce_detached_next::<u8, u8>(
+            &None,
+            &None,
+            &Some(std::sync::Arc::clone(&s1)),
+            &None,
+        ));
     }
 }

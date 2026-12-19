@@ -31,6 +31,7 @@ mod bubbles;
 #[cfg(not(feature = "diagnostics"))]
 mod cardwait;
 pub(crate) mod fills_after;
+pub(crate) mod frame_arena;
 mod heap_copies;
 mod neutral;
 pub(crate) mod presentq;
@@ -4337,6 +4338,7 @@ fn reaper_charge_bytes(bytes: usize, obj: &(dyn std::any::Any + Send)) -> usize 
 /// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
+    frame_arena::on_fence_land(finished);
     let bucketed = retirebuckets::on();
     if RETIRED_LISTS_COUNT.load(Ordering::Acquire) > 0 {
         let mut promoted_plain: Vec<(u64, Retired)> = Vec::new();
@@ -7528,7 +7530,6 @@ const COLD_SYNCED_TWIN: u64 = 1 << 2;
 const COLD_BARRIERS: u64 = 1 << 3;
 const COLD_TWINS: u64 = 1 << 4;
 const COLD_PLANE_SLOTS: u64 = 1 << 5;
-const COLD_CARD_READS: u64 = 1 << 6;
 const COLD_RT_BOUNDARY: u64 = 1 << 7;
 const COLD_QUEUE_JOB: u64 = 1 << 8;
 const COLD_CARD_CONSTANTS: u64 = 1 << 9;
@@ -7762,10 +7763,6 @@ pub(crate) struct HostList {
     card_constants: Mutex<Option<(ID3D12Resource, u64, bool, u64, u64)>>,
     /// Older `card_constants` buffers grown mid-list, kept alive until list reset.
     card_constants_old: Mutex<Vec<ID3D12Resource>>,
-    /// What those copies read: the host copy (its pointer) and the title
-    /// addresses (from, to), for the order between the host queues
-    /// ([`Touch`]).
-    card_reads: Mutex<Vec<(usize, usize, usize)>>,
     /// Whether this list recorded ray-tracing traversal reads (`rt::structure`
     /// or `rt::heap_structures`) or acceleration-structure/positions writes
     /// (`rt::record_jobs` or `rt::copied`), for cross-queue ordering in [`Touch`].
@@ -10988,6 +10985,10 @@ enum Step {
 /// the upload buffers its GPU commands read, kept until the list is reset.
 #[derive(Default)]
 struct Deferred {
+    /// Per-list contiguous 64B-aligned POD bump arena (`V5-D2`): backs
+    /// `pipe_ids`, `card_reads`, `writes`, `mdei_words`, and `mdei_raw_jobs`,
+    /// resetting all five in `O(1)` on `larp-land` without per-`Vec` heap churn.
+    pod_arena: frame_arena::PodArena,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<PooledUpload>,
@@ -10999,8 +11000,12 @@ struct Deferred {
     kept: SendKept,
     /// Snapshot of interned `u32` pipeline name IDs flushed from [`RecordCache`]
     /// on close so post-close slow-submission / DRED reports remain intact after
-    /// the recording cache returns to the pool (reused across resets).
-    pipe_ids: Vec<u32>,
+    /// the recording cache returns to the pool (backed by `pod_arena`).
+    pipe_ids: frame_arena::ArenaVec<u32>,
+    /// What card-constants copies read: `(shadow_ptr, from, to)` for cross-queue
+    /// ordering ([`Touch`]), backed by `pod_arena` (removes a dedicated `Mutex`
+    /// from `HostList`).
+    card_reads: frame_arena::ArenaVec<(usize, usize, usize)>,
     /// The objects of `kept`, by interface pointer: each is kept once
     /// however often the list's commands name it.
     kept_ids: GenSet<usize>,
@@ -11045,8 +11050,8 @@ struct Deferred {
     /// Textures the list has used ([`HostList::first_use`]).
     textures: GenSet<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
-    /// bytes.
-    writes: Vec<(usize, crate::queue::Written, usize)>,
+    /// bytes (backed by `pod_arena`).
+    writes: frame_arena::ArenaVec<(usize, crate::queue::Written, usize)>,
     /// Textures read back (texture to buffer copies), done once the list
     /// has run: the host buffer the list copies the texels into, the title
     /// memory they go to, the bytes of a row, the rows, the title's row
@@ -11074,11 +11079,13 @@ struct Deferred {
     /// The bytes of the indirect scratch buffer the clamps of this
     /// recording wrote, from its start ([`HostList::indirect_slot`]).
     indirect_used: u64,
-    /// Phase 18B MDEI CPU-written prefix words + packed 5-dword gather job headers.
-    mdei_words: Vec<u32>,
+    /// Phase 18B MDEI CPU-written prefix words + packed 5-dword gather job headers
+    /// (backed by `pod_arena`).
+    mdei_words: frame_arena::ArenaVec<u32>,
     /// Unsorted raw gather jobs accumulated during recording; grouped by
-    /// `(src_buf_idx, dst_buf_idx)` inside `HostList::finalize_mdei_uploads`.
-    mdei_raw_jobs: Vec<crate::indirect::MdeiRawJob>,
+    /// `(src_buf_idx, dst_buf_idx)` inside `HostList::finalize_mdei_uploads`
+    /// (backed by `pod_arena`).
+    mdei_raw_jobs: frame_arena::ArenaVec<crate::indirect::MdeiRawJob>,
     /// Deduplicated indirect source buffers referenced by `mdei_raw_jobs`.
     mdei_src_bufs: Vec<ID3D12Resource>,
     /// Deduplicated indirect destination scratch buffers referenced by `mdei_raw_jobs`.
@@ -11153,6 +11160,7 @@ pub(crate) struct DeferredReap {
     live_serials: Vec<u64>,
     retire_live_stamps: Vec<u64>,
     buffer_reads: Vec<crate::descriptor::host::BufferRead>,
+    arena_slabs: Vec<frame_arena::FrameSlab>,
 }
 
 impl DeferredReap {
@@ -11230,6 +11238,9 @@ impl DeferredReap {
         if !self.leases.is_empty() {
             crate::allocators::drop_leases_batch(std::mem::take(&mut self.leases));
         }
+        if !self.arena_slabs.is_empty() {
+            frame_arena::return_list_slabs_batch(&mut self.arena_slabs);
+        }
     }
 
     pub(crate) fn flush(mut self) {
@@ -11269,11 +11280,13 @@ impl Deferred {
     /// the caller can offload them outside `self.deferred()` via `reap_now`.
     fn clear(&mut self, reap: &mut DeferredReap, flags: DeferredClearFlags) {
         let Deferred {
+            pod_arena,
             copies,
             uploads,
             upload_bytes,
             kept,
             pipe_ids,
+            card_reads,
             kept_ids,
             copies_held,
             held_reads,
@@ -11327,7 +11340,8 @@ impl Deferred {
             reap.kept.0.extend(kept.0.drain(..));
             kept.0.reuse();
         }
-        pipe_ids.reuse();
+        pipe_ids.clear_o1();
+        card_reads.clear_o1();
         kept_ids.reuse();
         if flags.has_copies_held {
             if !copies_held.is_empty() {
@@ -11398,7 +11412,7 @@ impl Deferred {
         }
         refreshed.reuse();
         textures.reuse();
-        writes.reuse();
+        writes.clear_o1();
         if !backs.is_empty() {
             for (res, _, _) in backs.drain(..) {
                 reap.uploads.push(res);
@@ -11419,9 +11433,10 @@ impl Deferred {
         readback_backs.reuse();
         *budget_zeroed = false;
         *indirect_used = 0;
+        mdei_words.clear_o1();
+        mdei_raw_jobs.clear_o1();
+        pod_arena.reset_into(&mut reap.arena_slabs);
         if flags.has_mdei {
-            mdei_words.reuse();
-            mdei_raw_jobs.reuse();
             if !mdei_src_bufs.is_empty() {
                 reap.uploads.extend(mdei_src_bufs.drain(..));
                 mdei_src_bufs.reuse();
@@ -13152,6 +13167,11 @@ impl Touch {
                         t.held_spans.push(Arc::clone(spans));
                     }
                 }
+                if list.has_card_reads.load(Ordering::Relaxed) {
+                    for &(shadow, from, end) in deferred.card_reads.iter() {
+                        add(&mut t.steps, shadow, from, end, g);
+                    }
+                }
             }
             if list.has_card_declared.load(Ordering::Relaxed) {
                 for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
@@ -13171,11 +13191,6 @@ impl Touch {
                     }
                     add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len, g);
                     add(&mut t.steps, Arc::as_ptr(from) as usize, *address, *address + *len, g);
-                }
-            }
-            if list.has_card_reads.load(Ordering::Relaxed) {
-                for &(shadow, from, end) in list.card_reads.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                    add(&mut t.steps, shadow, from, end, g);
                 }
             }
         }
@@ -16921,7 +16936,6 @@ impl Host {
                 indirect_args: Mutex::default(),
                 card_constants: Mutex::default(),
                 card_constants_old: Mutex::default(),
-                card_reads: Mutex::default(),
                 rt_read: std::sync::atomic::AtomicBool::new(false),
                 rt_write: std::sync::atomic::AtomicBool::new(false),
                 repeat: std::sync::atomic::AtomicU8::new(0),
@@ -23812,11 +23826,17 @@ impl Host {
         if !lists.is_empty() {
             self.prepare_execute_flush();
         }
+        let active_ends = coalesce_trailing_ends(
+            crate::encode::coalesce_lists(),
+            lists.len(),
+            ends,
+            &jobs,
+        );
         let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
         let mut needs_signal = false;
         let mut jobs = jobs.into_iter().peekable();
-        for &end in ends {
+        for &end in &ends[..active_ends] {
             let prior_fence = marks
                 .last()
                 .copied()
@@ -23858,6 +23878,11 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         crate::queues::sent(queue, false);
         let last = self.signal_with(submitted, queue, record_for_copy)?;
+        if active_ends < ends.len() {
+            marks.resize(ends.len(), last);
+            COALESCE_STATS[CS_TRAILING_SIGNALS]
+                .fetch_add((ends.len() - active_ends) as u64, Ordering::Relaxed);
+        }
         for (_, job) in jobs {
             job(&self.queues[queue]);
         }
@@ -25978,6 +26003,28 @@ impl Host {
                 );
             }
         }
+        #[cfg(feature = "diagnostics")]
+        let allow_prelude_coalesce = coalesce && !cardzones_on && (late || !timing());
+        #[cfg(not(feature = "diagnostics"))]
+        let allow_prelude_coalesce = coalesce && !cardzones_on;
+        if allow_prelude_coalesce && pending_preludes.len() > 1 {
+            #[cfg(feature = "diagnostics")]
+            let firsts_opt = Some(firsts.as_mut_slice());
+            #[cfg(not(feature = "diagnostics"))]
+            let firsts_opt: Option<&mut [usize]> = None;
+            let merged = coalesce_adjacent_preludes(
+                pending_preludes,
+                |work| recycle_prelude_vec(work, free_prelude_vecs),
+                lists,
+                ends,
+                &mut rt_at,
+                &mut jobs,
+                firsts_opt,
+            );
+            if merged > 0 {
+                COALESCE_STATS[CS_ADJACENT_PRELUDES].fetch_add(merged as u64, Ordering::Relaxed);
+            }
+        }
         let defer_preludes_for_prebatch = late
             && is_graphics
             && pre_lists.is_some()
@@ -26222,6 +26269,27 @@ impl Host {
                     }
                     recycle_prelude_vec(work, free_prelude_vecs);
                     crate::allocators::skipped();
+                    tail = None;
+                }
+                if merged_slot0_into_pre
+                    && lists.len() == 1
+                    && !ends.contains(&1)
+                    && rt_at.iter().all(|&(p, _)| p != 1)
+                    && jobs.iter().all(|&(p, _)| p != 1)
+                    && let Some(SubmissionTail::SoloBarrier { solo, unique: solo_unique, .. }) = tail.as_ref()
+                    && let Some(batches) = solo.fold_barriers(true, *solo_unique)
+                {
+                    let mut work = free_prelude_vecs.pop().unwrap_or_default();
+                    queue_barriers(&mut work, batches);
+                    if !work.is_empty() {
+                        let work_n = work.len() as u32;
+                        Self::record_prelude(pre.open_cmd(), &mut work);
+                        pre.trace.last_step = "prelude_merge_tail";
+                        pre.trace.prelude_work_items = pre.trace.prelude_work_items.saturating_add(work_n);
+                    }
+                    recycle_prelude_vec(work, free_prelude_vecs);
+                    crate::allocators::skipped();
+                    COALESCE_STATS[CS_TAIL_PREBATCH].fetch_add(1, Ordering::Relaxed);
                     tail = None;
                 }
             }
@@ -27393,10 +27461,12 @@ impl HostList {
         let pipe_count = (*cache.pipe_count.get_mut() as usize).min(PIPE_RING);
         if pipe_count > 0 {
             let mut deferred = self.deferred();
-            deferred.pipe_ids.clear();
-            deferred
-                .pipe_ids
-                .extend(cache.pipe_ids[..pipe_count].iter_mut().map(|a| *a.get_mut()));
+            let Deferred { pod_arena, pipe_ids, .. } = &mut *deferred;
+            pipe_ids.clear_keep_cap();
+            pipe_ids.reserve(pod_arena, pipe_count);
+            for a in &mut cache.pipe_ids[..pipe_count] {
+                pipe_ids.push(pod_arena, *a.get_mut());
+            }
             drop(deferred);
             self.has_deferred_any.store(true, Ordering::Release);
         }
@@ -27495,6 +27565,7 @@ impl HostList {
             let has_fills_writes = std::mem::replace(self.has_fills_writes.get_mut(), false);
             let has_copies_held = std::mem::replace(self.has_copies_held.get_mut(), false);
             let has_held_ranges = std::mem::replace(self.has_held_ranges.get_mut(), false);
+            *self.has_card_reads.get_mut() = false;
             let has_buffer_reads = std::mem::replace(self.has_buffer_reads.get_mut(), false);
             let has_held_spans = std::mem::replace(self.has_held_spans.get_mut(), false);
             let has_staged_dirs = std::mem::replace(self.has_staged_dirs.get_mut(), false);
@@ -27582,9 +27653,6 @@ impl HostList {
             }
             if (cold & COLD_PLANE_SLOTS) != 0 && std::mem::replace(self.has_plane_slots.get_mut(), false) {
                 self.plane_slots.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
-            }
-            if (cold & COLD_CARD_READS) != 0 && std::mem::replace(self.has_card_reads.get_mut(), false) {
-                self.card_reads.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
             }
             if (cold & COLD_RT_BOUNDARY) != 0 && std::mem::replace(self.has_rt_boundary.get_mut(), false) {
                 self.rt_boundary.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
@@ -27963,10 +28031,6 @@ impl HostList {
                 self.has_plane_slots.store(false, Ordering::Relaxed);
                 self.plane_slots.lock().unwrap_or_else(|e| e.into_inner()).clear();
             }
-            if (cold & COLD_CARD_READS) != 0 && self.has_card_reads.load(Ordering::Relaxed) {
-                self.has_card_reads.store(false, Ordering::Relaxed);
-                self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            }
             if (cold & COLD_RT_BOUNDARY) != 0 && self.has_rt_boundary.load(Ordering::Relaxed) {
                 self.has_rt_boundary.store(false, Ordering::Relaxed);
                 self.rt_boundary.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -28044,6 +28108,7 @@ impl HostList {
         self.has_staged_dirs.store(false, Ordering::Relaxed);
         self.has_copies.store(false, Ordering::Relaxed);
         self.has_held_ranges.store(false, Ordering::Relaxed);
+        self.has_card_reads.store(false, Ordering::Relaxed);
         self.has_watched_refreshes.store(false, Ordering::Relaxed);
         self.has_copies_held.store(false, Ordering::Relaxed);
         self.fed_held_ptr.store(0, Ordering::Relaxed);
@@ -29776,25 +29841,29 @@ impl HostList {
                 v.push(mapped);
             }
         }
-        let base_prefix_dw = d.mdei_words.len() as u32;
-        d.mdei_words.extend_from_slice(prefixes);
+        let Deferred { pod_arena, mdei_words, mdei_raw_jobs, .. } = &mut *d;
+        let base_prefix_dw = mdei_words.len() as u32;
+        mdei_words.extend_from_slice(pod_arena, prefixes);
         let base_dst_dw = (dst_off_bytes / 4) as u32;
-        d.mdei_raw_jobs.reserve(count);
+        mdei_raw_jobs.reserve(pod_arena, count);
         for (idx, &(local_src_idx, src_at)) in entries.iter().enumerate() {
             let src_idx = if let Some(v) = src_map_vec.as_ref() {
                 v[usize::from(local_src_idx)]
             } else {
                 src_map[usize::from(local_src_idx)]
             };
-            d.mdei_raw_jobs.push(crate::indirect::MdeiRawJob {
-                src_buf_idx: src_idx,
-                dst_buf_idx: dst_idx,
-                dst_dw: base_dst_dw + (idx as u32) * stride_dw,
-                src_dw: (src_at / 4) as u32,
-                prefix_dw: base_prefix_dw + (idx as u32) * prefix_dw,
-                prefix_len: prefix_dw,
-                args_len: args_dw,
-            });
+            mdei_raw_jobs.push(
+                pod_arena,
+                crate::indirect::MdeiRawJob {
+                    src_buf_idx: src_idx,
+                    dst_buf_idx: dst_idx,
+                    dst_dw: base_dst_dw + (idx as u32) * stride_dw,
+                    src_dw: (src_at / 4) as u32,
+                    prefix_dw: base_prefix_dw + (idx as u32) * prefix_dw,
+                    prefix_len: prefix_dw,
+                    args_len: args_dw,
+                },
+            );
         }
         true
     }
@@ -29806,58 +29875,57 @@ impl HostList {
         if (self.cold_dirty.load(Ordering::Relaxed) & COLD_MDEI_RAW) == 0 {
             return;
         }
-        let (mut words, ranges) = {
-            let mut d = self.deferred_ro();
-            if d.mdei_raw_jobs.is_empty() {
-                return;
-            }
-            if d.mdei_src_bufs.len() > 1 || d.mdei_dst_bufs.len() > 1 {
-                d.mdei_raw_jobs
-                    .sort_unstable_by_key(|j| (j.src_buf_idx, j.dst_buf_idx));
-            }
-            let jobs = std::mem::take(&mut d.mdei_raw_jobs);
-            d.mdei_words.reserve(jobs.len() * 5);
-            let mut ranges: Vec<(u16, u16, u32, u32)> = Vec::new();
-            let mut i = 0usize;
-            while i < jobs.len() {
-                let key = (jobs[i].src_buf_idx, jobs[i].dst_buf_idx);
-                let group_off_dw = d.mdei_words.len() as u32;
-                let mut n = 0u32;
-                while i < jobs.len() && (jobs[i].src_buf_idx, jobs[i].dst_buf_idx) == key {
-                    let j = jobs[i];
-                    d.mdei_words.extend_from_slice(&[j.dst_dw, j.src_dw, j.prefix_dw, j.prefix_len, j.args_len]);
-                    n += 1;
-                    i += 1;
+        frame_arena::with_worker_scratch::<u32, ()>(|words| {
+            let ranges = {
+                let mut d = self.deferred_ro();
+                if d.mdei_raw_jobs.is_empty() {
+                    return;
                 }
-                ranges.push((key.0, key.1, group_off_dw, n));
+                if d.mdei_src_bufs.len() > 1 || d.mdei_dst_bufs.len() > 1 {
+                    d.mdei_raw_jobs
+                        .as_mut_slice()
+                        .sort_unstable_by_key(|j| (j.src_buf_idx, j.dst_buf_idx));
+                }
+                words.extend_from_slice(d.mdei_words.as_slice());
+                let jobs = d.mdei_raw_jobs.as_slice();
+                let mut ranges: Vec<(u16, u16, u32, u32)> = Vec::new();
+                let mut i = 0usize;
+                while i < jobs.len() {
+                    let key = (jobs[i].src_buf_idx, jobs[i].dst_buf_idx);
+                    let group_off_dw = words.len() as u32;
+                    let mut n = 0u32;
+                    while i < jobs.len() && (jobs[i].src_buf_idx, jobs[i].dst_buf_idx) == key {
+                        let j = jobs[i];
+                        words.extend_from_slice(&[j.dst_dw, j.src_dw, j.prefix_dw, j.prefix_len, j.args_len]);
+                        n += 1;
+                        i += 1;
+                    }
+                    ranges.push((key.0, key.1, group_off_dw, n));
+                }
+                d.mdei_raw_jobs.clear_keep_cap();
+                d.mdei_words.clear_keep_cap();
+                ranges
+            };
+            if let Some((upload_buf, upload_gpu)) = crate::indirect::mdei_alloc_upload(words.as_slice()) {
+                let mut d = self.deferred_ro();
+                let mut batches = Vec::with_capacity(ranges.len());
+                for (src_idx, dst_idx, off_dw, count) in ranges {
+                    let src_buf = d.mdei_src_bufs[usize::from(src_idx)].clone();
+                    let dst_buf = d.mdei_dst_bufs[usize::from(dst_idx)].clone();
+                    batches.push(crate::indirect::MdeiDispatchBatch {
+                        src_buf,
+                        dst_buf,
+                        upload_buf: upload_buf.clone(),
+                        upload_gpu,
+                        jobs_offset_dw: off_dw,
+                        job_count: count,
+                    });
+                }
+                let has_any = !batches.is_empty();
+                d.mdei_batches = has_any.then(|| std::sync::Arc::new(batches));
+                self.has_mdei_pre.store(has_any, Ordering::Release);
             }
-            (std::mem::take(&mut d.mdei_words), ranges)
-        };
-        if let Some((upload_buf, upload_gpu)) = crate::indirect::mdei_alloc_upload(&words) {
-            let mut d = self.deferred_ro();
-            let mut batches = Vec::with_capacity(ranges.len());
-            for (src_idx, dst_idx, off_dw, count) in ranges {
-                let src_buf = d.mdei_src_bufs[usize::from(src_idx)].clone();
-                let dst_buf = d.mdei_dst_bufs[usize::from(dst_idx)].clone();
-                batches.push(crate::indirect::MdeiDispatchBatch {
-                    src_buf,
-                    dst_buf,
-                    upload_buf: upload_buf.clone(),
-                    upload_gpu,
-                    jobs_offset_dw: off_dw,
-                    job_count: count,
-                });
-            }
-            let has_any = !batches.is_empty();
-            d.mdei_batches = has_any.then(|| std::sync::Arc::new(batches));
-            words.clear();
-            d.mdei_words = words;
-            self.has_mdei_pre.store(has_any, Ordering::Release);
-        } else {
-            let mut d = self.deferred_ro();
-            words.clear();
-            d.mdei_words = words;
-        }
+        });
     }
 
     fn mdei_batches(&self) -> Option<std::sync::Arc<Vec<crate::indirect::MdeiDispatchBatch>>> {
@@ -29932,8 +30000,9 @@ impl HostList {
             cache.pipe_ids[idx & (PIPE_RING - 1)].store(name_id, Ordering::Relaxed);
         } else {
             let mut deferred = self.deferred();
-            if deferred.pipe_ids.len() < PIPE_RING {
-                deferred.pipe_ids.push(name_id);
+            let Deferred { pod_arena, pipe_ids, .. } = &mut *deferred;
+            if pipe_ids.len() < PIPE_RING {
+                pipe_ids.push(pod_arena, name_id);
             }
             drop(deferred);
             self.has_deferred_any.store(true, Ordering::Release);
@@ -30086,13 +30155,20 @@ impl HostList {
             }
             crate::barriers::card_copy_after(self, Some(&shadow.buffer), &buffer);
             self.has_card_constants.store(true, Ordering::Relaxed);
-            self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
-                std::ptr::from_ref(shadow) as usize,
-                address as usize,
-                (address + len) as usize,
-            ));
+            {
+                let mut d = self.deferred();
+                let Deferred { pod_arena, card_reads, .. } = &mut *d;
+                card_reads.push(
+                    pod_arena,
+                    (
+                        std::ptr::from_ref(shadow) as usize,
+                        address as usize,
+                        (address + len) as usize,
+                    ),
+                );
+            }
             self.has_card_reads.store(true, Ordering::Relaxed);
-            self.mark_cold(COLD_CARD_CONSTANTS | COLD_CARD_READS);
+            self.mark_cold(COLD_CARD_CONSTANTS);
             Some(gpu_base + at)
         }
     }
@@ -30148,13 +30224,20 @@ impl HostList {
             self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
             crate::barriers::card_copy_after(self, Some(&shadow.buffer), &buffer);
             self.has_card_constants.store(true, Ordering::Relaxed);
-            self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
-                std::ptr::from_ref(shadow) as usize,
-                address as usize,
-                (address + len) as usize,
-            ));
+            {
+                let mut d = self.deferred();
+                let Deferred { pod_arena, card_reads, .. } = &mut *d;
+                card_reads.push(
+                    pod_arena,
+                    (
+                        std::ptr::from_ref(shadow) as usize,
+                        address as usize,
+                        (address + len) as usize,
+                    ),
+                );
+            }
             self.has_card_reads.store(true, Ordering::Relaxed);
-            self.mark_cold(COLD_CARD_CONSTANTS | COLD_CARD_READS);
+            self.mark_cold(COLD_CARD_CONSTANTS);
             Some((buffer, at, gpu_base, cap))
         }
     }
@@ -30615,7 +30698,10 @@ impl HostList {
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
     pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
-        self.deferred().writes.push((dst as usize, what, bytes));
+        let mut d = self.deferred();
+        let Deferred { pod_arena, writes, .. } = &mut *d;
+        writes.push(pod_arena, (dst as usize, what, bytes));
+        drop(d);
         self.has_writes.store(true, Ordering::Release);
     }
 
@@ -30625,11 +30711,17 @@ impl HostList {
         if !self.has_writes.load(Ordering::Acquire) {
             return;
         }
-        let writes = std::mem::take(&mut self.deferred().writes);
-        self.has_writes.store(false, Ordering::Relaxed);
-        for (at, what, bytes) in writes {
-            what.write(at as *mut u8, bytes);
-        }
+        frame_arena::with_worker_scratch::<(usize, crate::queue::Written, usize), ()>(|scratch| {
+            {
+                let mut d = self.deferred();
+                scratch.extend_from_slice(d.writes.as_slice());
+                d.writes.clear_keep_cap();
+            }
+            self.has_writes.store(false, Ordering::Relaxed);
+            for &(at, what, bytes) in scratch.as_slice() {
+                what.write(at as *mut u8, bytes);
+            }
+        });
     }
 
     /// The list ends at a bottom-of-pipe value write a queue may wait for
@@ -39477,6 +39569,157 @@ fn send_group_rt_step(
     (do_exec, do_signal)
 }
 
+const CS_ADJACENT_PRELUDES: usize = 0;
+const CS_TAIL_PREBATCH: usize = 1;
+const CS_TRAILING_SIGNALS: usize = 2;
+static COALESCE_STATS: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// Appends `src` prelude work items onto `dst`, fusing adjacent `TitleBarriers`,
+/// `Fills`, and `MdeiGather` items and eliding redundant `Sync` after a full wait.
+fn merge_prelude_work<T>(dst: &mut Vec<PreludeWork<T>>, mut src: Vec<PreludeWork<T>>) -> Vec<PreludeWork<T>> {
+    for item in src.drain(..) {
+        match item {
+            PreludeWork::Sync => {
+                if !ends_in_full_wait(dst) {
+                    dst.push(PreludeWork::Sync);
+                }
+            }
+            PreludeWork::Fills(mut fills) => {
+                if !fills.is_empty() {
+                    if let Some(PreludeWork::Fills(queued)) = dst.last_mut() {
+                        queued.append(&mut fills);
+                    } else {
+                        dst.push(PreludeWork::Fills(fills));
+                    }
+                }
+            }
+            PreludeWork::TitleBarriers(batches) => queue_barriers(dst, batches),
+            PreludeWork::MdeiGather(mut batches) => {
+                if !batches.is_empty() {
+                    if let Some(PreludeWork::MdeiGather(queued)) = dst.last_mut() {
+                        queued.append(&mut batches);
+                    } else {
+                        dst.push(PreludeWork::MdeiGather(batches));
+                    }
+                }
+            }
+        }
+    }
+    src
+}
+
+/// `V5-D2` same-queue contiguous prelude coalescing (`LARP_COALESCE_LISTS=1`,
+/// default ON; `=0` disables): merges strictly back-to-back prelude placeholder
+/// slots (`next_slot == prev_last_slot + 1`, both `lists[slot].is_none()`, zero
+/// intervening fence mark `ends`, RT boundary `rt_at`, or `QueueJob` cut at
+/// `next_slot`) into a single prelude command list and remaps slot indices in
+/// one `O(N)` pass. Returns the number of eliminated native prelude lists.
+fn coalesce_adjacent_preludes<T, L, R, J>(
+    pending: &mut Vec<(usize, Vec<PreludeWork<T>>)>,
+    mut on_recycle: impl FnMut(Vec<PreludeWork<T>>),
+    lists: &mut Vec<Option<L>>,
+    ends: &mut [usize],
+    rt_at: &mut [(usize, R)],
+    jobs: &mut [(usize, J)],
+    firsts: Option<&mut [usize]>,
+) -> usize {
+    if pending.len() < 2 {
+        return 0;
+    }
+    let mut removed: Vec<usize> = Vec::new();
+    let mut write_p = 0usize;
+    let mut prev_last_slot = pending[0].0;
+    for read_p in 1..pending.len() {
+        let next_slot = pending[read_p].0;
+        let can_merge = next_slot == prev_last_slot + 1
+            && lists.get(prev_last_slot).is_some_and(Option::is_none)
+            && lists.get(next_slot).is_some_and(Option::is_none)
+            && !ends.contains(&next_slot)
+            && !rt_at.iter().any(|&(p, _)| p == next_slot)
+            && !jobs.iter().any(|&(p, _)| p == next_slot);
+        if can_merge {
+            let next_work = std::mem::take(&mut pending[read_p].1);
+            let recycled = merge_prelude_work(&mut pending[write_p].1, next_work);
+            on_recycle(recycled);
+            removed.push(next_slot);
+            prev_last_slot = next_slot;
+        } else {
+            write_p += 1;
+            if write_p != read_p {
+                pending.swap(write_p, read_p);
+            }
+            prev_last_slot = pending[write_p].0;
+        }
+    }
+    if removed.is_empty() {
+        return 0;
+    }
+    pending.truncate(write_p + 1);
+    // Compact `lists` in-place in one O(N) pass, skipping sorted `removed` slots.
+    let mut rem_i = 0usize;
+    let mut out_i = 0usize;
+    let old_len = lists.len();
+    for in_i in 0..old_len {
+        if rem_i < removed.len() && removed[rem_i] == in_i {
+            rem_i += 1;
+        } else {
+            if out_i != in_i {
+                lists.swap(out_i, in_i);
+            }
+            out_i += 1;
+        }
+    }
+    lists.truncate(out_i);
+
+    let shift_boundary = |pos: usize| -> usize { pos - removed.partition_point(|&r| r < pos) };
+    for (slot, _) in pending.iter_mut() {
+        *slot = shift_boundary(*slot);
+    }
+    for e in ends.iter_mut() {
+        *e = shift_boundary(*e);
+    }
+    for (pos, _) in rt_at.iter_mut() {
+        *pos = shift_boundary(*pos);
+    }
+    for (pos, _) in jobs.iter_mut() {
+        *pos = shift_boundary(*pos);
+    }
+    if let Some(firsts) = firsts {
+        for f in firsts.iter_mut() {
+            *f -= removed.partition_point(|&r| r <= *f);
+        }
+    }
+    removed.len()
+}
+
+/// Returns the prefix length of `ends` that must execute inside `send_groups_with`'s
+/// mid-submission cut loop. When `coalesce` is ON and trailing `ends` entries sit
+/// at `>= lists_len` with no `QueueJob` at `>= lists_len`, folding them onto the
+/// submission's final `signal_with` eliminates duplicate back-to-back GPU signals.
+#[inline]
+fn coalesce_trailing_ends<J>(
+    coalesce: bool,
+    lists_len: usize,
+    ends: &[usize],
+    jobs: &[(usize, J)],
+) -> usize {
+    if !coalesce || ends.is_empty() {
+        return ends.len();
+    }
+    if jobs.iter().any(|&(at, _)| at >= lists_len) {
+        return ends.len();
+    }
+    let mut keep = ends.len();
+    while keep > 0 && ends[keep - 1] >= lists_len {
+        keep -= 1;
+    }
+    keep
+}
+
 /// True iff the submission's leading prelude (`lists[0]` or a solo trailing
 /// barrier when `lists` is empty) can be appended directly onto `PreBatch`'s
 /// already-open `SmallCmd` without crossing a fence mark (`ends`), RT boundary,
@@ -41577,20 +41820,25 @@ mod pending_write_tests {
             assert_eq!(&got[..got_len], expected.as_slice(), "mismatch for n={n}");
         }
 
-        // `Deferred::clear` MDEI gating: `has_mdei = true` clears & offloads `mdei_batches`,
-        // `has_mdei = false` skips empty MDEI containers cleanly.
+        // `Deferred::clear` MDEI + PodArena gating: `has_mdei = true` clears & offloads
+        // `mdei_batches` and resets `PodArena` in O(1); `has_mdei = false` skips empty MDEI.
         let mut def = Deferred::default();
         let mut reap = DeferredReap::default();
-        def.mdei_words.extend_from_slice(&[1, 2, 3]);
-        def.mdei_raw_jobs.push(crate::indirect::MdeiRawJob {
-            src_buf_idx: 0,
-            dst_buf_idx: 0,
-            dst_dw: 0,
-            src_dw: 0,
-            prefix_dw: 0,
-            prefix_len: 0,
-            args_len: 4,
-        });
+        def.mdei_words.extend_from_slice(&mut def.pod_arena, &[1, 2, 3]);
+        def.mdei_raw_jobs.push(
+            &mut def.pod_arena,
+            crate::indirect::MdeiRawJob {
+                src_buf_idx: 0,
+                dst_buf_idx: 0,
+                dst_dw: 0,
+                src_dw: 0,
+                prefix_dw: 0,
+                prefix_len: 0,
+                args_len: 4,
+            },
+        );
+        def.card_reads.push(&mut def.pod_arena, (0x1234, 0x100, 0x200));
+        def.pipe_ids.push(&mut def.pod_arena, 77);
         def.mdei_batches = Some(std::sync::Arc::new(Vec::new()));
         def.clear(
             &mut reap,
@@ -41607,6 +41855,8 @@ mod pending_write_tests {
         );
         assert!(def.mdei_words.is_empty());
         assert!(def.mdei_raw_jobs.is_empty());
+        assert!(def.card_reads.is_empty());
+        assert!(def.pipe_ids.is_empty());
         assert!(def.mdei_batches.is_none());
         assert_eq!(reap.mdei_batches.len(), 1);
         reap.flush();
@@ -41629,6 +41879,93 @@ mod pending_write_tests {
         assert!(def.mdei_words.is_empty());
         assert!(def.mdei_raw_jobs.is_empty());
         assert!(def.mdei_batches.is_none());
+    }
+
+    #[test]
+    fn coalesce_adjacent_preludes_merges_contiguous_and_preserves_all_cuts() {
+        // Layout:
+        // slot 0: None (prelude A: Sync + Fills([1]))
+        // slot 1: None (prelude B: Sync + Fills([2])) -> merges into slot 0 (no cut at 1)
+        // slot 2: Some(100) (title list)
+        // slot 3: None (prelude C: Fills([3]))
+        // slot 4: None (prelude D: Fills([4])) -> BLOCKED by end cut at 4!
+        // slot 5: None (prelude E: Fills([5])) -> merges into slot 4 (no cut at 5)
+        // slot 6: None (prelude F: Fills([6])) -> BLOCKED by rt_at cut at 6!
+        // slot 7: None (prelude G: Fills([7])) -> BLOCKED by job cut at 7!
+        let mut lists: Vec<Option<u32>> = vec![None, None, Some(100), None, None, None, None, None];
+        let mut pending: Vec<(usize, Vec<PreludeWork<u32>>)> = vec![
+            (0, vec![PreludeWork::Sync, PreludeWork::Fills(vec![1])]),
+            (1, vec![PreludeWork::Sync, PreludeWork::Fills(vec![2])]),
+            (3, vec![PreludeWork::Fills(vec![3])]),
+            (4, vec![PreludeWork::Fills(vec![4])]),
+            (5, vec![PreludeWork::Fills(vec![5])]),
+            (6, vec![PreludeWork::Fills(vec![6])]),
+            (7, vec![PreludeWork::Fills(vec![7])]),
+        ];
+        let mut ends = vec![4usize, 8usize];
+        let mut rt_at = vec![(6usize, "rt")];
+        let mut jobs = vec![(7usize, "job")];
+        let mut firsts = vec![0usize, 1, 2, 3, 4, 5, 6, 7];
+        let mut recycled = 0usize;
+
+        let merged = coalesce_adjacent_preludes(
+            &mut pending,
+            |_| recycled += 1,
+            &mut lists,
+            &mut ends,
+            &mut rt_at,
+            &mut jobs,
+            Some(&mut firsts),
+        );
+        assert_eq!(merged, 2, "slots 1 and 5 must merge into slots 0 and 4");
+        assert_eq!(recycled, 2);
+        // Remaining 6 slots: [None(A+B), Some(100), None(C), None(D+E), None(F), None(G)]
+        assert_eq!(lists, vec![None, Some(100), None, None, None, None]);
+        let slots: Vec<usize> = pending.iter().map(|&(s, _)| s).collect();
+        assert_eq!(slots, vec![0, 2, 3, 4, 5]);
+        // Slot 0 fused Sync + Fills([1]) + Sync + Fills([2]) -> [Sync, Fills([1]), Sync, Fills([2])]
+        // (second Sync follows Fills, not a full wait, so ordering is preserved).
+        assert_eq!(pending[0].1.len(), 4);
+        // Slot 3 (old 4+5) fused Fills([4]) + Fills([5]) -> single Fills([4, 5])!
+        match &pending[2].1[..] {
+            [PreludeWork::Fills(v)] => assert_eq!(v, &[4, 5]),
+            _ => panic!("expected fused Fills([4, 5])"),
+        }
+        // Cut boundaries remapped cleanly:
+        // old end 4 (before old D) -> new 3 (before new D+E); old end 8 -> new 6.
+        assert_eq!(ends, vec![3, 6]);
+        // old rt_at 6 (before old F) -> new 4 (before new F).
+        assert_eq!(rt_at, vec![(4, "rt")]);
+        // old job 7 (before old G) -> new 5 (before new G).
+        assert_eq!(jobs, vec![(5, "job")]);
+        // `firsts` remains monotone and <= lists.len().
+        assert!(firsts.windows(2).all(|w| w[0] <= w[1]));
+        assert!(*firsts.last().unwrap() <= lists.len());
+    }
+
+    #[test]
+    fn coalesce_adjacent_preludes_dedups_back_to_back_sync_and_trailing_ends() {
+        let mut lists: Vec<Option<u32>> = vec![None, None];
+        let mut pending: Vec<(usize, Vec<PreludeWork<u32>>)> = vec![
+            (0, vec![PreludeWork::Sync]),
+            (1, vec![PreludeWork::Sync]),
+        ];
+        let mut ends: Vec<usize> = Vec::new();
+        let mut rt_at: Vec<(usize, ())> = Vec::new();
+        let mut jobs: Vec<(usize, ())> = Vec::new();
+        assert_eq!(
+            coalesce_adjacent_preludes(&mut pending, |_| {}, &mut lists, &mut ends, &mut rt_at, &mut jobs, None),
+            1
+        );
+        assert_eq!(lists.len(), 1);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].1.len(), 1, "back-to-back Sync collapses to one Sync");
+
+        // Trailing ends folding:
+        assert_eq!(coalesce_trailing_ends::<()>(true, 3, &[1, 3, 3], &[]), 1);
+        assert_eq!(coalesce_trailing_ends::<()>(false, 3, &[1, 3, 3], &[]), 3);
+        assert_eq!(coalesce_trailing_ends(true, 3, &[1, 3], &[(3, ())]), 2);
+        assert_eq!(coalesce_trailing_ends(true, 3, &[1, 3], &[(1, ())]), 1);
     }
 
     #[test]
