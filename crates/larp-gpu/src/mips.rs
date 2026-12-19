@@ -2869,6 +2869,51 @@ fn relocated(
 /// level 0 is, where that is not the texture's own ([`Range::shifted`]).
 /// The bytes detiled are counted in `count`. With `hashes`, each piece
 /// detiled is hashed ([`Detiled::hashes`]).
+/// A CPU reader needs tight element rows (block rows for BC). Detile once
+/// into cached memory, then stream the same rows into the upload footprint.
+/// The existing CPU image represents one plane only; volumes and incompatible
+/// footprints fall back to the regular detile path.
+fn cpu_mip0(
+    layout: &larp_formats::texture::Layout,
+    tiled: &[u8],
+    part: &crate::texture::Part,
+    row_bytes: u64,
+    upload: &mut [std::mem::MaybeUninit<u8>],
+) -> Option<Vec<u8>> {
+    let m = layout.mips.first()?;
+    let f = part.footprint.Footprint;
+    let pitch = f.RowPitch as usize;
+    let row = (m.width as usize).checked_mul(layout.desc.element_bytes as usize)?;
+    let rows = m.height as usize;
+    if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d
+        || layout.desc.samples != 1
+        || f.Depth != 1
+        || part.rows != m.height
+        || rows == 0
+        || row == 0
+        || row_bytes != row as u64
+        || pitch < row
+    {
+        return None;
+    }
+    // GetCopyableFootprints need not include padding after the last row.
+    let span = (rows - 1).checked_mul(pitch)?.checked_add(row)?;
+    let dst = upload.get_mut(..span)?;
+    let len = row.checked_mul(rows)?;
+    let mut image = vec![0u8; len];
+    layout.detile(tiled, 0, part.slice, &mut image, row, len).ok()?;
+    if pitch == row {
+        // SAFETY: `image` is disjoint from `upload` and `dst.len() == len == image.len()`.
+        unsafe { std::ptr::copy_nonoverlapping(image.as_ptr(), dst.as_mut_ptr().cast::<u8>(), len) };
+    } else {
+        for (out, src) in dst.chunks_mut(pitch).zip(image.chunks_exact(row)) {
+            // SAFETY: `image` is disjoint from `upload` and each `out` chunk has length `>= row`.
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), out.as_mut_ptr().cast::<u8>(), row) };
+        }
+    }
+    Some(image)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn detile(
     shape: &Shape,
@@ -2939,7 +2984,7 @@ fn detile(
         total = total.next_multiple_of(PLACEMENT);
         f.Offset = total;
         total += n;
-        parts.push((level, slice, sub, f, rows, row_bytes));
+        parts.push((level, slice, sub, f, rows, row_bytes, n));
     }
     if parts.is_empty() {
         return d;
@@ -2967,7 +3012,7 @@ fn detile(
                 relocated_layout = relocated(layout, slice, offset, len, &pieces, shift);
                 (&relocated_layout, 0)
             };
-            for &(level, s, sub, f, rows, _) in parts.iter().filter(|p| p.1 == slice) {
+            for &(level, s, sub, f, rows, _, _) in parts.iter().filter(|p| p.1 == slice) {
                 let Some(job) = crate::gpu_detile::build_job(
                     r,
                     level - shift,
@@ -3023,7 +3068,7 @@ fn detile(
     };
     let mut copies = Vec::with_capacity(parts.len());
     if let Some(paint) = paint_2d {
-        for &(level, slice, sub, mut f, rows, row_bytes) in &parts {
+        for &(level, slice, sub, mut f, rows, row_bytes, _) in &parts {
             // SAFETY: `upload_memory(total)` covers every planned footprint.
             unsafe {
                 crate::texture_override::fill(
@@ -3063,17 +3108,29 @@ fn detile(
             relocated_layout = relocated(layout, slice, offset, len, &pieces, shift);
             (&relocated_layout, 0)
         };
-        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64)> =
+        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> =
             parts.iter().filter(|p| p.1 == slice).collect();
-        let detile_parts: Vec<crate::texture::Part> = these
-            .iter()
-            .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
-            .collect();
-        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
+        let mut cpu_image = None;
+        let mut detile_parts = Vec::with_capacity(these.len());
+        for &&(level, _, _, footprint, rows, row_bytes, n) in &these {
+            let part = crate::texture::Part { mip: level - shift, slice: in_layout, footprint, rows };
+            if cpu && level == 0 && shift == 0 {
+                // SAFETY: `upload_memory(total)` reserves `n` disjoint bytes at `footprint.Offset`.
+                let upload = unsafe {
+                    std::slice::from_raw_parts_mut(data.add(footprint.Offset as usize).cast(), n as usize)
+                };
+                cpu_image = cpu_mip0(r, bytes, &part, row_bytes, upload);
+                if cpu_image.is_some() {
+                    continue;
+                }
+            }
+            detile_parts.push(part);
+        }
+        if !detile_parts.is_empty() && !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
-        for &&(level, slice, sub, f, rows, row_bytes) in &these {
+        for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
             d.done.push((level, slice));
             if hashes {
                 // SAFETY: the upload memory holds the footprint, written by
@@ -3085,8 +3142,10 @@ fn detile(
             f.Offset += at;
             copies.push((sub, f));
         }
-        // The title's CPU reads level 0: a plain image of it, tight rows.
-        if cpu && these.iter().any(|p| p.0 == 0) {
+        // Publish the single-pass CPU image only after all other levels of the slice succeed.
+        if let Some(image) = cpu_image {
+            d.cpu.push((slice, image));
+        } else if cpu && these.iter().any(|p| p.0 == 0) {
             let m = &layout.mips[0];
             let row_bytes = m.width as usize * layout.desc.element_bytes as usize;
             let mut image = vec![0u8; row_bytes * m.height as usize];
@@ -6772,5 +6831,81 @@ mod paced_tests {
             assert_eq!(c.new, widened);
             assert_eq!(missing_pieces(&shape, widened, &c.done), 0);
         }
+    }
+
+    #[test]
+    fn cpu_mip0_detiles_once_for_tight_and_padded_rows_and_rejects_incompatible() {
+        use super::{cpu_mip0, place, relocated};
+        use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        use std::mem::MaybeUninit;
+        use windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT;
+
+        let mk_layout = |block, element_bytes, dimension| {
+            Layout::new(&Desc {
+                dimension,
+                width: 67,
+                height: 19,
+                depth: 3,
+                mips: 2,
+                element_bytes,
+                block,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_S,
+            })
+            .unwrap()
+        };
+        let mk_part = |slice, rows, pitch| {
+            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            footprint.Footprint.RowPitch = pitch;
+            footprint.Footprint.Depth = 1;
+            crate::texture::Part { mip: 0, slice, footprint, rows }
+        };
+
+        for (block, element_bytes) in [(1, 4), (4, 8), (4, 16)] {
+            let layout = mk_layout(block, element_bytes, Dimension::Tex2d);
+            let m = layout.mips[0];
+            let row = (m.width * element_bytes) as usize;
+            let len = row * m.height as usize;
+            let image: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut tiled = vec![0; layout.size as usize];
+            layout.tile(&mut tiled, 0, 2, &image, row, len).unwrap();
+            let (start, end) = place(&layout, 0, 2);
+            let moved = relocated(&layout, 2, start, end - start, &[(0, 2)], 0);
+            let bytes = &tiled[start as usize..end as usize];
+            for (r, src, slice) in [(&layout, tiled.as_slice(), 2), (&moved, bytes, 0)] {
+                for pitch in [row, row.next_multiple_of(256)] {
+                    let span = pitch * (m.height as usize - 1) + row;
+                    let mut upload = vec![MaybeUninit::new(0xcd); span + 1];
+                    let p = mk_part(slice, m.height, pitch as u32);
+                    let cpu = cpu_mip0(r, src, &p, row as u64, &mut upload[..span]).unwrap();
+                    assert_eq!(cpu, image);
+                    for (i, byte) in upload.into_iter().enumerate() {
+                        let expected = if i < span && i % pitch < row {
+                            image[i / pitch * row + i % pitch]
+                        } else {
+                            0xcd
+                        };
+                        // SAFETY: every byte started initialized, including padding.
+                        assert_eq!(unsafe { byte.assume_init() }, expected);
+                    }
+                }
+            }
+        }
+
+        let r = mk_layout(1, 4, Dimension::Tex2d);
+        let volume = mk_layout(1, 4, Dimension::Tex3d);
+        let tiled = vec![0; r.size.max(volume.size) as usize];
+        let mut upload = vec![MaybeUninit::new(0xcd); 512 * 19];
+        let mut p = mk_part(0, 19, 512);
+        assert!(cpu_mip0(&r, &[], &p, 268, &mut upload).is_none());
+        assert!(cpu_mip0(&r, &tiled, &p, 267, &mut upload).is_none());
+        assert!(cpu_mip0(&r, &tiled, &p, 268, &mut upload[..512 * 18 + 267]).is_none());
+        assert!(cpu_mip0(&volume, &tiled, &p, 268, &mut upload).is_none());
+        assert!(cpu_mip0(&r, &tiled, &mk_part(0, 19, 267), 268, &mut upload).is_none());
+        assert!(cpu_mip0(&r, &tiled, &mk_part(0, 18, 512), 268, &mut upload).is_none());
+        p.footprint.Footprint.Depth = 2;
+        assert!(cpu_mip0(&r, &tiled, &p, 268, &mut upload).is_none());
+        // SAFETY: the entire upload was initialized above.
+        assert!(upload.iter().all(|b| unsafe { b.assume_init() } == 0xcd));
     }
 }
