@@ -51,11 +51,13 @@ pub(crate) enum Doing {
     PipelineMake,
     /// Submitting command lists to the GPU driver (`ExecuteCommandLists`).
     CardSubmit,
+    /// Waiting for a background texture detile worker (`W11A++-9`).
+    TextureRead,
 }
 
 impl Doing {
     fn from(n: u32) -> Doing {
-        const ALL: [Doing; 13] = [
+        const ALL: [Doing; 14] = [
             Doing::Nothing,
             Doing::Idle,
             Doing::GuardsLock,
@@ -69,6 +71,7 @@ impl Doing {
             Doing::PipelineWait,
             Doing::PipelineMake,
             Doing::CardSubmit,
+            Doing::TextureRead,
         ];
         ALL.get(n as usize).copied().unwrap_or(Doing::Nothing)
     }
@@ -179,6 +182,7 @@ fn zone(what: Doing) -> larp_tracy::Zone {
         Doing::PipelineWait => at!("pipeline: wait for another thread's"),
         Doing::PipelineMake => at!("pipeline: make here"),
         Doing::CardSubmit => at!("submit: lists to the card's driver"),
+        Doing::TextureRead => at!("wait: texture detile worker"),
     })
 }
 
