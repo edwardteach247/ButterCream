@@ -357,6 +357,7 @@ fn apu_pool() -> &'static ApuPool {
                 .spawn(move || {
                     register_pro_audio_mmcss();
                     enable_audio_ftz_daz();
+                    super::audio::hold_audio_thread_stack("APU worker");
                     loop {
                         let (conn, stream_idx) = {
                             let mut q = p.ready.lock().unwrap_or_else(|e| e.into_inner());
@@ -890,10 +891,18 @@ impl Stream {
         let chunk = connection.chunk;
         let deinterleaved = connection.options & DEINTERLEAVED_OUTPUT != 0 && channels == 2;
         let ready = converter.output.len() / channels;
-        let mut give = if ready >= chunk { chunk } else if flush { ready } else { 0 };
         // Room: a deinterleaved output has its second channel at `chunk`.
+        // On `FLUSH`, drain all ready frames that fit in `cap` rather than capping at
+        // one `chunk` (`51-larp-battlemage 6cd5fbf`, W12A-22d).
         let room = output_length as usize / 4;
-        give = give.min(if deinterleaved { room.saturating_sub(chunk).min(chunk) } else { room / channels });
+        let cap = if deinterleaved { room.saturating_sub(chunk).min(chunk) } else { room / channels };
+        let give = if flush {
+            ready.min(cap)
+        } else if ready >= chunk {
+            chunk.min(cap)
+        } else {
+            0
+        };
         if give > 0 {
             if deinterleaved {
                 // SAFETY: `give <= chunk` and `chunk + give <= room = output_length / 4`.
@@ -2283,6 +2292,49 @@ mod tests {
             );
             assert_eq!(XApuDisconnect(handle), S_OK);
         }
+    }
+
+    #[test]
+    fn flush_drains_all_ready_frames_that_fit_beyond_one_chunk() {
+        let chunk = 256usize;
+        let (handle, base) = connect(CONVERT_PCM, chunk as u32, 0);
+        let act = activate(0, 1, 1.0);
+        assert_eq!(XApuEnqueueCommand(handle, (&raw const act).cast(), std::ptr::null_mut()), S_OK);
+        let r = dequeue_wait(handle);
+        assert_eq!({ r.error }, S_OK);
+
+        let frames = 400usize;
+        let input_bytes = frames * 4;
+        let out_offset = 4096usize;
+        // SAFETY: connection memory holds both input and output slices.
+        unsafe {
+            for i in 0..frames {
+                base.add(i * 4)
+                    .cast::<[u8; 4]>()
+                    .write_unaligned((i as f32 * 0.01).to_le_bytes());
+            }
+        }
+        let cmd = Process {
+            id: CommandId { options: FLUSH, ..id(CONVERT_PCM, 0) },
+            pitch_ramp: 0.0,
+            target_pitch: 1.0,
+            first_frame: 0,
+            frame_count: 0,
+            input_length: input_bytes as u32,
+            input: base,
+            output_length: (512 * 4) as u32,
+            output: unsafe { base.add(out_offset) },
+        };
+        assert_eq!(XApuEnqueueCommand(handle, (&raw const cmd).cast(), std::ptr::null_mut()), S_OK);
+        let r = dequeue_wait(handle);
+        assert_eq!({ r.error }, S_OK);
+        assert!(
+            r.frames as usize > chunk,
+            "flush should drain more than one chunk (got {})",
+            { r.frames }
+        );
+        assert_eq!(r.state & MORE_OUTPUT_AVAILABLE, 0);
+        assert_eq!(XApuDisconnect(handle), S_OK);
     }
 }
 

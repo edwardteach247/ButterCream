@@ -1945,6 +1945,9 @@ pub(super) struct IrSpectrum {
     pub(super) parts: usize,
     #[cfg(test)]
     pub(super) valid_blocks: usize,
+    /// RAII working-set pins (`LARP_AUDIO_LOCK=1|report`, `W12E-5e`); declared BEFORE
+    /// the backing buffers so Rust drops pins (unlocking pages) before freeing memory.
+    _pins: Vec<crate::modules::audio::PinnedBuffer>,
     h_re: Vec<f32>,
     h_im: Vec<f32>,
     /// Tile-major `[tile_32][part][re_32, im_32]` 64B-aligned layout for single-pass AVX2+FMA MAC.
@@ -2009,6 +2012,16 @@ impl IrSpectrum {
             }
             nonzero[k] = any;
         }
+        let mut pins = Vec::new();
+        for (ptr, bytes) in [
+            (h_re.as_ptr().cast::<u8>(), std::mem::size_of_val(h_re.as_slice())),
+            (h_im.as_ptr().cast::<u8>(), std::mem::size_of_val(h_im.as_slice())),
+            (h_tiled.as_ptr().cast::<u8>(), std::mem::size_of_val(&*h_tiled)),
+        ] {
+            if let Some(pin) = crate::modules::audio::hold_buffer(ptr, bytes) {
+                pins.push(pin);
+            }
+        }
         Some(Arc::new(Self {
             block,
             stride,
@@ -2016,6 +2029,7 @@ impl IrSpectrum {
             parts,
             #[cfg(test)]
             valid_blocks,
+            _pins: pins,
             h_re,
             h_im,
             h_tiled,
@@ -2027,6 +2041,9 @@ impl IrSpectrum {
 /// One channel's partitioned frequency-domain convolution state.
 pub(super) struct Convolver {
     ir: Arc<IrSpectrum>,
+    /// RAII working-set pins (`LARP_AUDIO_LOCK=1|report`, `W12E-5e`); declared BEFORE
+    /// `x_re`/`x_im`/`x_tiled` so Drop unlocks pages before the backing buffers free.
+    _pins: Vec<crate::modules::audio::PinnedBuffer>,
     /// Lazily-allocated 64B-aligned dense ring (strided by `ir.stride`), populated
     /// only when a non-tiled kernel (`mac_tiled_avx`, `mac_tiled_avx_fma`, or
     /// `mac_scalar`) runs; stays empty on the AVX2+FMA tiled path.
@@ -2053,12 +2070,26 @@ impl Convolver {
             0
         };
         let dense_len = if tiled_len == 0 { parts * ir.stride } else { 0 };
+        let x_re = AlignedF32Buf::zeroed(dense_len);
+        let x_im = AlignedF32Buf::zeroed(dense_len);
+        let x_tiled = AlignedF32Buf::zeroed(tiled_len);
+        let mut pins = Vec::new();
+        for (ptr, bytes) in [
+            (x_re.as_ptr().cast::<u8>(), std::mem::size_of_val(&*x_re)),
+            (x_im.as_ptr().cast::<u8>(), std::mem::size_of_val(&*x_im)),
+            (x_tiled.as_ptr().cast::<u8>(), std::mem::size_of_val(&*x_tiled)),
+        ] {
+            if let Some(pin) = crate::modules::audio::hold_buffer(ptr, bytes) {
+                pins.push(pin);
+            }
+        }
         Self {
             ir,
-            x_re: AlignedF32Buf::zeroed(dense_len),
-            x_im: AlignedF32Buf::zeroed(dense_len),
+            _pins: pins,
+            x_re,
+            x_im,
             dense_synced: tiled_len == 0,
-            x_tiled: AlignedF32Buf::zeroed(tiled_len),
+            x_tiled,
             inputs_nonzero: vec![false; parts],
             active_inputs: 0,
             active_pairs: Vec::with_capacity(if tiled_len == 0 { parts } else { 0 }),
@@ -2077,6 +2108,14 @@ impl Convolver {
         if self.x_re.is_empty() {
             self.x_re = AlignedF32Buf::zeroed(parts * stride);
             self.x_im = AlignedF32Buf::zeroed(parts * stride);
+            for (ptr, bytes) in [
+                (self.x_re.as_ptr().cast::<u8>(), std::mem::size_of_val(&*self.x_re)),
+                (self.x_im.as_ptr().cast::<u8>(), std::mem::size_of_val(&*self.x_im)),
+            ] {
+                if let Some(pin) = crate::modules::audio::hold_buffer(ptr, bytes) {
+                    self._pins.push(pin);
+                }
+            }
         }
         if !self.x_tiled.is_empty() && self.active_inputs != 0 {
             let tile_stride = self.ir.tile_stride;

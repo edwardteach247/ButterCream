@@ -3873,7 +3873,9 @@ fn execute_with_preread(
         let need_bounce = (options & MEMORY_SOURCE == 0) && !matches!(into, Some(Destination::Buffer(_)));
         let bytes = if need_bounce {
             check_file_range(request).map_err(|hr| fail(hr, "reading the plain source"))?;
-            let mut data = bounce_slot.get(size);
+            let mut data = bounce_slot
+                .try_get(size)
+                .map_err(|()| fail(E_OUTOFMEMORY, "allocating the plain bounce buffer"))?;
             read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
             Some(data)
         } else { None };
@@ -3957,8 +3959,9 @@ fn execute_with_preread(
             }
         } else if let Some(stored) = stats::timed(Phase::Store, || found_in.fetch(loc)) {
             let bytes = stored.bytes();
-            if store::check() {
-                let mut decoded = vec![0; size];
+            if store::check()
+                && let Ok(mut decoded) = alloc_zeroed(size)
+            {
                 let n = unpacked_source(request, bc, &mut reuse::Slot::fresh(), &mut reuse::Slot::fresh())
                     .and_then(|source| unpack(request, bc, tables, &source, &mut decoded, None))
                     .ok();
@@ -4367,22 +4370,48 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     stats::timed(Phase::Inflate, || inflate_into(source, out))
 }
 
+fn alloc_zeroed(size: usize) -> Result<Vec<u8>, HRESULT> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(size).map_err(|_| E_OUTOFMEMORY)?;
+    buf.resize(size, 0);
+    Ok(buf)
+}
+
+fn checked_read_offset(base: u64, done: usize) -> Result<u64, HRESULT> {
+    u64::try_from(done)
+        .ok()
+        .and_then(|n| base.checked_add(n))
+        .ok_or(E_INVALIDARG)
+}
+
 fn inflate_run(state: &mut zlib_rs::Inflate, zlib_header: bool, source: &[u8], out: &mut [u8]) -> Result<usize, zlib_rs::Status> {
     state.reset(zlib_header);
+    // `Inflate::decompress` cannot distinguish a valid empty stream or an
+    // exact-fill trailer-only step (Adler-32 / empty sync-flush block) from an
+    // insufficient buffer when `avail_out == 0`, so pass a 1-byte scratch
+    // slice whenever `out_pos >= out_len` and reject any byte past `out_len`
+    // (`51-larp-battlemage 32b5481`, W12A-22c).
     let out_len = out.len();
     let mut scratch = [0u8; 1];
-    let dest = if out_len == 0 { &mut scratch[..] } else { out };
     let (mut in_pos, mut out_pos) = (0usize, 0usize);
     let status = loop {
+        let dest = if out_pos < out_len {
+            &mut out[out_pos..]
+        } else {
+            &mut scratch[..]
+        };
         match state.decompress(
             &source[in_pos..],
-            &mut dest[out_pos..],
+            dest,
             zlib_rs::InflateFlush::NoFlush,
         ) {
             Ok(zlib_rs::Status::StreamEnd) => break Ok(zlib_rs::Status::StreamEnd),
             Ok(zlib_rs::Status::Ok) => {
                 let next_in = state.total_in() as usize;
                 let next_out = state.total_out() as usize;
+                if next_out > out_len {
+                    break Ok(zlib_rs::Status::BufError);
+                }
                 if next_in == in_pos && next_out == out_pos {
                     break Ok(zlib_rs::Status::BufError);
                 }
@@ -4578,7 +4607,7 @@ fn read_source<'a>(request: &Request, slot: &'a mut reuse::Slot<'_>) -> Result<r
         return Ok(reuse::Source::Title(bytes));
     }
     check_file_range(request)?;
-    let mut bytes = slot.get(size);
+    let mut bytes = slot.try_get(size).map_err(|()| E_OUTOFMEMORY)?;
     read_into(request, &mut bytes)?;
     Ok(reuse::Source::Read(bytes))
 }
@@ -4651,8 +4680,9 @@ fn read_unbuffered_aligned(
     let mut waited = 0usize;
     let mut chunk_cap = buf.len();
     while done < required {
-        let Some(at) = u64::try_from(done).ok().and_then(|n| offset.checked_add(n)) else {
-            return Some(Err(END_OF_FILE));
+        let at = match checked_read_offset(offset, done) {
+            Ok(at) => at,
+            Err(hr) => return Some(Err(hr)),
         };
         let want = (buf.len() - done).min(chunk_cap);
         let can_ioring = use_ioring && entry.is_unbuffered_probed() && want > IORING_REG_BOUNCE_MAX;
@@ -4744,8 +4774,9 @@ fn read_entry_into(entry: &File, offset: u64, out: &mut [u8], use_ioring: bool) 
         if done == out.len() {
             break Ok(());
         }
-        let Some(at) = u64::try_from(done).ok().and_then(|n| offset.checked_add(n)) else {
-            break Err(END_OF_FILE);
+        let at = match checked_read_offset(offset, done) {
+            Ok(at) => at,
+            Err(hr) => break Err(hr),
         };
         let want = (out.len() - done).min(chunk_cap);
         let read_res = if use_ioring {
@@ -5665,5 +5696,42 @@ mod queue_tests {
         assert!(!worker_priority_keep_normal(Some("-1"), true));
         assert!(worker_priority_keep_normal(Some("unknown"), true));
         assert!(!worker_priority_keep_normal(Some("unknown"), false));
+    }
+
+    #[test]
+    fn inflate_run_accepts_exact_fill_sync_flush_and_trailer() {
+        // Build a valid zlib stream whose payload fills `out` to the exact byte,
+        // followed by a sync-flush stored block and final empty block + Adler-32 trailer.
+        let payload = b"exact-fill-zlib-trailer-payload!";
+        let mut def = zlib_rs::Deflate::new(6, true, 15);
+        let mut compressed = vec![0u8; 256];
+        let mut pos = 0usize;
+        let _ = def
+            .compress(payload, &mut compressed[pos..], zlib_rs::DeflateFlush::SyncFlush)
+            .unwrap();
+        pos = def.total_out() as usize;
+        let status = def
+            .compress(&[], &mut compressed[pos..], zlib_rs::DeflateFlush::Finish)
+            .unwrap();
+        assert_eq!(status, zlib_rs::Status::StreamEnd);
+        compressed.truncate(def.total_out() as usize);
+
+        let mut inf = zlib_rs::Inflate::new(true, 15);
+        let mut out = vec![0u8; payload.len()];
+        assert_eq!(inflate_run(&mut inf, true, &compressed, &mut out), Ok(payload.len()));
+        assert_eq!(&out, payload);
+
+        // Overflow by 1 byte must fail cleanly instead of panicking or succeeding.
+        let mut too_small = vec![0u8; payload.len() - 1];
+        assert!(inflate_run(&mut inf, true, &compressed, &mut too_small).is_err());
+    }
+
+    #[test]
+    fn read_offset_overflow_and_oom_allocation_fail_cleanly() {
+        assert_eq!(checked_read_offset(u64::MAX - 4, 4), Ok(u64::MAX));
+        assert_eq!(checked_read_offset(u64::MAX - 4, 5), Err(E_INVALIDARG));
+        assert_eq!(checked_read_offset(u64::MAX, 1), Err(E_INVALIDARG));
+        assert_eq!(alloc_zeroed(usize::MAX), Err(E_OUTOFMEMORY));
+        assert!(reuse::Slot::fresh().try_get(usize::MAX).is_err());
     }
 }

@@ -77,6 +77,8 @@ pub enum MoveError {
 
 /// What the image's headers say that the search needs.
 struct Layout {
+    /// `SizeOfImage` from the PE optional header (`W12A-22f`, `18-larpcity-neo c699c45`).
+    len: u32,
     /// Executable sections, as offsets in the image.
     code: Vec<Range<u32>>,
     /// The function table: (begin, end), sorted.
@@ -168,6 +170,9 @@ unsafe fn layout(base: usize) -> Option<Layout> {
         let end = at + size as usize;
         while at + 8 <= end {
             let (page, block) = (u32_at(at)?, u32_at(at + 4)? as usize);
+            if (block & 1) != 0 {
+                return None;
+            }
             if block < 8 || at + block > end {
                 break;
             }
@@ -184,7 +189,7 @@ unsafe fn layout(base: usize) -> Option<Layout> {
             }
             at += block;
         }
-        Some(Layout { code, functions, pointers })
+        Some(Layout { len: len as u32, code, functions, pointers })
     }
 }
 
@@ -453,11 +458,19 @@ pub unsafe fn function_ends(base: usize, starts: &[u32]) -> Vec<Option<u32>> {
             let i = layout.functions.partition_point(|&(begin, _)| begin < start);
             layout.functions.get(i).filter(|&&(begin, _)| begin == start).map(|&(_, end)| end).or_else(|| {
                 // A leaf function has no entry: it ends with its first
-                // `ret`, if no function of the table lies in between.
-                let limit = layout.functions.get(i).map_or(u32::MAX, |&(begin, _)| begin).min(start.saturating_add(256));
+                // `ret`, if no function of the table lies in between and
+                // without ever reading past `SizeOfImage` (`18-larpcity-neo c699c45`).
+                let limit = layout
+                    .functions
+                    .get(i)
+                    .map_or(u32::MAX, |&(begin, _)| begin)
+                    .min(start.saturating_add(256))
+                    .min(layout.len);
+                if start >= limit {
+                    return None;
+                }
                 layout.functions.get(i.wrapping_sub(1)).is_none_or(|&(_, end)| end <= start).then_some(())?;
-                // SAFETY: mapped code of the image, by the caller's word
-                // that a function starts here.
+                // SAFETY: `start < limit <= layout.len` inside the mapped image.
                 let bytes = unsafe { std::slice::from_raw_parts((base + start as usize) as *const u8, (limit - start) as usize) };
                 let mut decoder = Decoder::with_ip(64, bytes, start as u64, DecoderOptions::NONE);
                 while decoder.can_decode() {
@@ -473,4 +486,53 @@ pub unsafe fn function_ends(base: usize, starts: &[u32]) -> Vec<Option<u32>> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_minimal_pe(bytes: &mut [u8], size_of_image: u32) -> usize {
+        let pe = 0x80usize;
+        let optional = pe + 24;
+        bytes[0..2].copy_from_slice(&0x5A4Du16.to_le_bytes());
+        bytes[0x3C..0x40].copy_from_slice(&(pe as u32).to_le_bytes());
+        bytes[pe..pe + 4].copy_from_slice(&0x4550u32.to_le_bytes());
+        bytes[pe + 6..pe + 8].copy_from_slice(&0u16.to_le_bytes()); // sections
+        bytes[pe + 20..pe + 22].copy_from_slice(&240u16.to_le_bytes()); // optional_size
+        bytes[optional..optional + 2].copy_from_slice(&0x020Bu16.to_le_bytes()); // PE32+
+        bytes[optional + 56..optional + 60].copy_from_slice(&size_of_image.to_le_bytes());
+        bytes[optional + 108..optional + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+        optional
+    }
+
+    #[test]
+    fn odd_sized_relocation_block_refuses_layout() {
+        let mut bytes = vec![0u8; 0x2000];
+        let optional = write_minimal_pe(&mut bytes, 0x2000);
+        let dir5 = optional + 112 + 8 * 5;
+        bytes[dir5..dir5 + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[dir5 + 4..dir5 + 8].copy_from_slice(&16u32.to_le_bytes());
+        bytes[0x1000..0x1004].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[0x1004..0x1008].copy_from_slice(&9u32.to_le_bytes()); // odd block size
+        bytes[0x1008..0x100A].copy_from_slice(&0xAFFCu16.to_le_bytes());
+        // SAFETY: synthetic PE image buffer of `0x2000` bytes.
+        assert!(unsafe { layout(bytes.as_ptr() as usize) }.is_none());
+    }
+
+    #[test]
+    fn leaf_function_within_256_bytes_of_image_end_stops_at_image_end() {
+        let mut bytes = vec![0u8; 0x2100];
+        let _ = write_minimal_pe(&mut bytes, 0x2000);
+        bytes[0x1F80..0x2000].fill(0x90); // NOPs up to SizeOfImage
+        bytes[0x2000] = 0xC3; // `ret` just past SizeOfImage must NOT be read
+        // SAFETY: buffer covers both the declared `0x2000` image and the sentinel byte at `0x2000`.
+        let ends = unsafe { function_ends(bytes.as_ptr() as usize, &[0x1F80, 0x2000]) };
+        assert_eq!(ends, vec![None, None]);
+
+        // Placing `ret` inside `SizeOfImage` finds it cleanly.
+        bytes[0x1FFF] = 0xC3;
+        let ends = unsafe { function_ends(bytes.as_ptr() as usize, &[0x1F80]) };
+        assert_eq!(ends, vec![Some(0x2000)]);
+    }
 }
