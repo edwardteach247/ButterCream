@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    2-Stage Fat-LTO + LLVM Profile-Guided Optimization (PGO) build pipeline for ButterCreme-FullNative.
+    2-Stage LLVM Profile-Guided Optimization (PGO) + ThinLTO-750 build pipeline for ButterCreme-FullNative.
 .DESCRIPTION
     Stage 1 compiles an instrumented release binary (`lto="thin"`, `codegen-units=16`, `--cfg larp_pgo_gen`)
     so cross-crate inlining and CFG hashes stay closely aligned with Stage 2 while keeping Stage 1
