@@ -1615,6 +1615,19 @@ fn detile_worker_count(cpus: usize) -> usize {
 
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
+/// `W12A-23b`: On `<= 12` logical-CPU machines, default bulk DirectStorage
+/// workers to `NORMAL` priority so background streaming is not starved by
+/// recording/title threads; on `> 12` CPUs default to `BELOW_NORMAL`.
+/// Explicit `LARP_DSTORAGE_PRIORITY=normal|0|keep` or `below|below_normal|-1|low`
+/// always overrides the topology default.
+fn worker_priority_keep_normal(value: Option<&str>, small_cpu: bool) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("normal" | "0" | "keep") => true,
+        Some("below" | "below_normal" | "-1" | "low") => false,
+        _ => small_cpu,
+    }
+}
+
 fn scheduler() -> Option<&'static Scheduler> {
     static SCHEDULER: OnceLock<Option<Scheduler>> = OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -1669,9 +1682,11 @@ fn scheduler() -> Option<&'static Scheduler> {
         } else {
             BACKLOG_UNPIN_PENDING
         };
-        let keep_normal = std::env::var("LARP_DSTORAGE_PRIORITY")
-            .ok()
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("normal"));
+        let small_cpu = std::thread::available_parallelism().is_ok_and(|n| n.get() <= 12);
+        let keep_normal = worker_priority_keep_normal(
+            std::env::var("LARP_DSTORAGE_PRIORITY").ok().as_deref(),
+            small_cpu,
+        );
         let started = (0..workers)
             .filter(|&i| {
                 let fast_only = i < fast_workers;
@@ -5638,5 +5653,17 @@ mod queue_tests {
         for job in batch {
             lanes.finish(&job, Ok(()));
         }
+    }
+
+    #[test]
+    fn worker_priority_defaults_normal_on_small_cpus_and_honors_overrides() {
+        assert!(worker_priority_keep_normal(None, true));
+        assert!(!worker_priority_keep_normal(None, false));
+        assert!(worker_priority_keep_normal(Some("normal"), false));
+        assert!(worker_priority_keep_normal(Some("0"), false));
+        assert!(!worker_priority_keep_normal(Some("below"), true));
+        assert!(!worker_priority_keep_normal(Some("-1"), true));
+        assert!(worker_priority_keep_normal(Some("unknown"), true));
+        assert!(!worker_priority_keep_normal(Some("unknown"), false));
     }
 }

@@ -451,6 +451,98 @@ fn query_region(at: usize) -> Option<MEMORY_BASIC_INFORMATION> {
     known.then_some(info)
 }
 
+/// Policy for opt-in `LARP_XMEM_AWE=1` 2 MiB AWE (`AllocateUserPhysicalPages`)
+/// arena probe (`V5-D5`; default OFF until `SeLockMemoryPrivilege` is granted).
+fn parse_awe_mode(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn awe_mode_requested() -> bool {
+    static REQ: OnceLock<bool> = OnceLock::new();
+    *REQ.get_or_init(|| parse_awe_mode(std::env::var("LARP_XMEM_AWE").ok().as_deref()))
+}
+
+/// Probes `AllocateUserPhysicalPages` / `FreeUserPhysicalPages` for a 2 MiB
+/// (`512 × 4 KiB` PFN) coalesced AWE arena when `LARP_XMEM_AWE=1`.
+/// Strictly fail-closed with graceful fallback when `SeLockMemoryPrivilege` is
+/// absent or the OS declines AWE allocation; zero cost when default OFF.
+pub(crate) fn awe_available() -> bool {
+    if !awe_mode_requested() {
+        return false;
+    }
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| match probe_awe_2mb() {
+        Ok(()) => {
+            tracing::info!(
+                "xmem: LARP_XMEM_AWE=1 probe succeeded (AllocateUserPhysicalPages 2 MiB arena available)"
+            );
+            true
+        }
+        Err(reason) => {
+            tracing::warn!(
+                reason,
+                "xmem: LARP_XMEM_AWE=1 unavailable; falling back cleanly to 64 KiB section views"
+            );
+            false
+        }
+    })
+}
+
+fn probe_awe_2mb() -> Result<(), String> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+
+    const AWE_2MB_PAGES: usize = (2 * MIB) / 4096; // 512 × 4 KiB PFN entries
+    enable_lock_memory_privilege()?;
+
+    type AllocUserPhysFn = unsafe extern "system" fn(HANDLE, *mut usize, *mut usize) -> BOOL;
+    type FreeUserPhysFn = unsafe extern "system" fn(HANDLE, *mut usize, *mut usize) -> BOOL;
+
+    // SAFETY: `kernel32.dll` is always loaded in every Win32 process.
+    let (alloc_fn, free_fn): (AllocUserPhysFn, FreeUserPhysFn) = unsafe {
+        let k32 = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
+        if k32.is_null() {
+            return Err("GetModuleHandleA(kernel32.dll) failed".to_owned());
+        }
+        let alloc_sym = GetProcAddress(k32, c"AllocateUserPhysicalPages".as_ptr().cast())
+            .ok_or_else(|| "AllocateUserPhysicalPages export unavailable".to_owned())?;
+        let free_sym = GetProcAddress(k32, c"FreeUserPhysicalPages".as_ptr().cast())
+            .ok_or_else(|| "FreeUserPhysicalPages export unavailable".to_owned())?;
+        (
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, AllocUserPhysFn>(alloc_sym),
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, FreeUserPhysFn>(free_sym),
+        )
+    };
+
+    let mut pfns = vec![0usize; AWE_2MB_PAGES];
+    let mut count = AWE_2MB_PAGES;
+    // SAFETY: `GetCurrentProcess()` pseudo-handle and live `pfns` slice of length `count`.
+    let proc = unsafe { GetCurrentProcess() };
+    let ok = unsafe { alloc_fn(proc, &mut count, pfns.as_mut_ptr()) };
+    if ok == 0 {
+        return Err(format!(
+            "AllocateUserPhysicalPages(2 MiB) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let got = count;
+    // SAFETY: immediately release the probed PFN array back to the OS.
+    if got > 0 {
+        let mut free_count = got;
+        let _ = unsafe { free_fn(proc, &mut free_count, pfns.as_mut_ptr()) };
+    }
+    if got < AWE_2MB_PAGES {
+        return Err(format!(
+            "AllocateUserPhysicalPages returned {got} of {AWE_2MB_PAGES} pages (< 2 MiB)"
+        ));
+    }
+    Ok(())
+}
+
+/// Returns `true` iff `addr` falls inside a tracked `XMemVirtualAlloc` placeholder reservation.
+pub(crate) fn owns_address(addr: usize) -> bool {
+    pages_table().reservation_entry(addr).is_some()
+}
+
 /// Synchronizes placeholder/private-commit bookkeeping when title code calls `VirtualFree`.
 pub(crate) fn on_title_virtual_free(
     address: *mut c_void,
@@ -1194,6 +1286,10 @@ fn leaf_placeholders_enabled() -> bool {
 struct ReservationVa {
     /// Mapped views by address: their length and what they show.
     views: BTreeMap<usize, (usize, Slice)>,
+    /// Uncommitted views whose cleanup `UnmapViewOfFile2` failed (`W12A-7`,
+    /// `18-larpcity-neo` `2b69763`). Kept out of `views` so readers/GPU never
+    /// observe uncommitted pages; drained on the next `unmap` over their range.
+    pending_views: BTreeMap<usize, usize>,
     /// The placeholders known to cover exactly a range (`map` needs no
     /// split there).
     placeholders: Placeholders,
@@ -1208,6 +1304,7 @@ impl ReservationVa {
     fn seeded(base: usize, size: usize) -> Self {
         let mut va = Self {
             views: BTreeMap::new(),
+            pending_views: BTreeMap::new(),
             placeholders: Placeholders::default(),
             private_commits: BTreeMap::new(),
             leaf_only: leaf_placeholders_enabled(),
@@ -1537,6 +1634,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(total_size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
+    let _ = awe_available();
     let make = |chunk_bytes: usize, kind: u32| {
         // SAFETY: plain section creation.
         unsafe {
@@ -1677,7 +1775,13 @@ const FRAMES: usize = PAGE >> 12;
 
 /// Pages still mapped stay readable through their views until unmapped.
 pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> BOOL {
-    if pages.is_null() {
+    if n == 0 {
+        return 1;
+    }
+    if pages.is_null()
+        || n.checked_mul(size_of::<usize>()).is_none()
+        || n.checked_mul(PAGE).is_none()
+    {
         return 0;
     }
     let mut freed_pages: Vec<Page> = Vec::with_capacity(n);
@@ -1715,6 +1819,12 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    let Some(total_len) = n
+        .checked_mul(PAGE)
+        .filter(|&len| base.checked_add(len).is_some())
+    else {
+        return std::ptr::null_mut();
+    };
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
     // Acquire leaf lock `PAGES` briefly (< 1 us) to look up the reservation's
@@ -1725,7 +1835,7 @@ pub extern "system" fn XMemMapPhysicalPages(
         let mut tbl = pages_table();
         let (res_va, wanted) = tbl.reservation_and_wanted(base);
         let slices = if !pages.is_null() && n > 0 {
-            // SAFETY: the title passes `n` page numbers.
+            // SAFETY: the title passes `n` page numbers (`n * PAGE` did not overflow).
             let page_nums = unsafe { std::slice::from_raw_parts(pages, n) };
             page_nums
                 .iter()
@@ -1737,22 +1847,30 @@ pub extern "system" fn XMemMapPhysicalPages(
         };
         (res_va, slices)
     };
+    // W12A-7: Validate every requested page BEFORE unmapping existing live views.
+    if let Some((bad, _)) = slices.iter().find(|(_, slice)| slice.is_none()) {
+        tracing::warn!(page = *bad, "XMemMapPhysicalPages: unknown page");
+        return std::ptr::null_mut();
+    }
     let compute_range = |va: &ReservationVa| -> (usize, usize) {
-        let (from, to) = reach(va, base, n * PAGE);
+        let (from, to) = reach(va, base, total_len);
         if pages.is_null() { (from, to) } else { joins(va, from, to) }
     };
     let execute_locked = |va: &mut ReservationVa| -> *mut c_void {
-        if !unmap(va, base, n * PAGE) {
+        // W12A-7: Snapshot views displaced inside `[base, base + total_len)` so
+        // if unmap or any new map/commit fails we can restore prior mappings.
+        let displaced = if !pages.is_null() && total_len > 0 {
+            snapshot_displaced_views(va, base, total_len)
+        } else {
+            Vec::new()
+        };
+        if !unmap(va, base, total_len) {
+            restore_displaced_views(va, &displaced);
             return std::ptr::null_mut();
         }
         if pages.is_null() {
-            coalesce_unmapped_placeholders(va, base, n * PAGE);
+            coalesce_unmapped_placeholders(va, base, total_len);
             return address;
-        }
-        // Validate every page is placed before mapping any run.
-        if let Some((bad, _)) = slices.iter().find(|(_, slice)| slice.is_none()) {
-            tracing::warn!(page = *bad, "XMemMapPhysicalPages: unknown page");
-            return std::ptr::null_mut();
         }
         if va.leaf_only {
             // V3-1.1.4: Map each 64 KiB page as an independent leaf view (zero
@@ -1763,6 +1881,7 @@ pub extern "system" fn XMemMapPhysicalPages(
                     if i > 0 {
                         let _ = unmap(va, base, i * PAGE);
                     }
+                    restore_displaced_views(va, &displaced);
                     return std::ptr::null_mut();
                 };
                 let at = base + i * PAGE;
@@ -1770,6 +1889,7 @@ pub extern "system" fn XMemMapPhysicalPages(
                     if i > 0 {
                         let _ = unmap(va, base, i * PAGE);
                     }
+                    restore_displaced_views(va, &displaced);
                     return std::ptr::null_mut();
                 }
             }
@@ -1782,6 +1902,7 @@ pub extern "system" fn XMemMapPhysicalPages(
                 if i > 0 {
                     let _ = unmap(va, base, i * PAGE);
                 }
+                restore_displaced_views(va, &displaced);
                 return std::ptr::null_mut();
             };
             let first = first.clone();
@@ -1805,10 +1926,12 @@ pub extern "system" fn XMemMapPhysicalPages(
             }
             if !map_joined(va, base + i * PAGE, run * PAGE, first) {
                 // Unwind every earlier run mapped in this request (cutting back
-                // any left-hand neighbour that run 0 coalesced with).
+                // any left-hand neighbour that run 0 coalesced with) and restore
+                // any displaced prior views.
                 if i > 0 {
                     let _ = unmap(va, base, i * PAGE);
                 }
+                restore_displaced_views(va, &displaced);
                 return std::ptr::null_mut();
             }
             i += run;
@@ -1990,12 +2113,16 @@ fn unmapped_already(va: &ReservationVa, base: usize, n: usize) -> bool {
     if base == 0 || !base.is_multiple_of(PAGE) {
         return false;
     }
-    va.views.range(..end).next_back().is_none_or(|(&at, &(size, _))| {
-        size != 0
-            && at.is_multiple_of(PAGE)
-            && size.is_multiple_of(PAGE)
-            && at.checked_add(size).is_some_and(|to| to <= base)
-    })
+    let no_pending = va.pending_views.range(..end).next_back().is_none_or(|(&at, &size)| {
+        size != 0 && at.checked_add(size).is_some_and(|to| to <= base)
+    });
+    no_pending
+        && va.views.range(..end).next_back().is_none_or(|(&at, &(size, _))| {
+            size != 0
+                && at.is_multiple_of(PAGE)
+                && size.is_multiple_of(PAGE)
+                && at.checked_add(size).is_some_and(|to| to <= base)
+        })
 }
 
 /// Whether `want` is already shown at `at` by a view in `va`.
@@ -2201,6 +2328,96 @@ fn map_joined(va: &mut ReservationVa, mut base: usize, mut len: usize, mut slice
         restore_lifted(va, at, size, s);
     }
     false
+}
+
+/// Captures the portion of every live view in `va.views` overlapping
+/// `[base, base + len)` so a failed remap can restore displaced views (`W12A-7`).
+fn snapshot_displaced_views(va: &ReservationVa, base: usize, len: usize) -> Vec<(usize, usize, Slice)> {
+    let mut out = Vec::new();
+    let Some(end) = base.checked_add(len) else {
+        return out;
+    };
+    if len == 0 {
+        return out;
+    }
+    let first = va
+        .views
+        .range(..=base)
+        .next_back()
+        .filter(|&(&at, &(size, _))| at + size > base)
+        .map(|(&at, _)| at);
+    for (&at, (size, slice)) in first
+        .into_iter()
+        .filter_map(|at| va.views.get_key_value(&at))
+        .chain(va.views.range(base.saturating_add(1)..end))
+    {
+        let gone = at.max(base);
+        let gone_end = (at + *size).min(end);
+        if gone < gone_end {
+            out.push((
+                gone,
+                gone_end - gone,
+                Slice {
+                    section: slice.section.clone(),
+                    index: slice.index + (gone - at) / PAGE,
+                },
+            ));
+        }
+    }
+    out
+}
+
+/// Restores any displaced prior views whose address ranges are not occupied by
+/// an existing view or failed-cleanup pending view (`W12A-7`).
+fn restore_displaced_views(va: &mut ReservationVa, displaced: &[(usize, usize, Slice)]) {
+    for (at, len, slice) in displaced {
+        let at = *at;
+        let len = *len;
+        let end = at + len;
+        let mut occupied: Vec<(usize, usize)> = va
+            .views
+            .range(..end)
+            .filter_map(|(&start, &(vlen, _))| (start + vlen > at).then_some((start.max(at), (start + vlen).min(end))))
+            .chain(
+                va.pending_views
+                    .range(..end)
+                    .filter_map(|(&start, &vlen)| (start + vlen > at).then_some((start.max(at), (start + vlen).min(end)))),
+            )
+            .collect();
+        occupied.sort_unstable_by_key(|&(s, _)| s);
+        let mut cursor = at;
+        for (occ_start, occ_end) in occupied {
+            if cursor < occ_start {
+                let gap = occ_start - cursor;
+                let gap_slice = Slice {
+                    section: slice.section.clone(),
+                    index: slice.index + (cursor - at) / PAGE,
+                };
+                if !map(va, cursor, gap, gap_slice, (cursor, cursor)) {
+                    tracing::error!(
+                        address = format_args!("{cursor:#x}"),
+                        size = gap,
+                        "physical pages: restoring displaced view failed"
+                    );
+                }
+            }
+            cursor = cursor.max(occ_end);
+        }
+        if cursor < end {
+            let gap = end - cursor;
+            let gap_slice = Slice {
+                section: slice.section.clone(),
+                index: slice.index + (cursor - at) / PAGE,
+            };
+            if !map(va, cursor, gap, gap_slice, (cursor, cursor)) {
+                tracing::error!(
+                    address = format_args!("{cursor:#x}"),
+                    size = gap,
+                    "physical pages: restoring displaced view failed"
+                );
+            }
+        }
+    }
 }
 
 fn restore_lifted(va: &mut ReservationVa, at: usize, size: usize, slice: Slice) {
@@ -2784,16 +3001,16 @@ fn map(va: &mut ReservationVa, base: usize, len: usize, slice: Slice, fresh: (us
         if unmapped != 0 {
             va.placeholders.one(base, len);
         } else {
+            // W12A-7 (`18-larpcity-neo` `2b69763`): track failed cleanup views in
+            // `pending_views` rather than publishing uncommitted pages to `va.views`
+            // / GPU; the next `unmap` over this range retries cleanup.
             tracing::warn!(
                 address = format_args!("{base:#x}"),
                 len,
                 error = %std::io::Error::last_os_error(),
-                "physical pages: unmapping uncommitted view failed; keeping ownership"
+                "physical pages: unmapping uncommitted view failed; tracking as pending cleanup"
             );
-            notify_view(base, len, slice.section.0 as usize, (slice.index * PAGE) as u64);
-            if va.views.insert(base, (len, slice)).is_none() {
-                TOTAL_VIEWS.fetch_add(1, Ordering::Relaxed);
-            }
+            va.pending_views.insert(base, len);
         }
         return false;
     }
@@ -2919,6 +3136,42 @@ fn unmap(va: &mut ReservationVa, base: usize, len: usize) -> bool {
         return true;
     }
     let end = base + len;
+    let mut all_unmapped = true;
+    // W12A-7 (`18-larpcity-neo` `2b69763`): drain any uncommitted pending views
+    // whose earlier cleanup `UnmapViewOfFile2` failed before unmapping live views.
+    let pending_first = va
+        .pending_views
+        .range(..=base)
+        .next_back()
+        .filter(|&(&at, &size)| at + size > base)
+        .map(|(&at, _)| at);
+    let pending_hit: Vec<usize> = pending_first
+        .into_iter()
+        .chain(va.pending_views.range(base + 1..end).map(|(&at, _)| at))
+        .collect();
+    for at in pending_hit {
+        let Some(&size) = va.pending_views.get(&at) else {
+            continue;
+        };
+        // SAFETY: an uncommitted view we mapped whose previous cleanup failed.
+        let unmapped = unmap_view_call(at, size, || {
+            larp_gpu::mapping_call(true, || unsafe {
+                UnmapViewOfFile2(
+                    GetCurrentProcess(),
+                    MEMORY_MAPPED_VIEW_ADDRESS {
+                        Value: at as *mut c_void,
+                    },
+                    MEM_PRESERVE_PLACEHOLDER,
+                )
+            })
+        });
+        if unmapped == 0 {
+            all_unmapped = false;
+            continue;
+        }
+        va.pending_views.remove(&at);
+        va.placeholders.one(at, size);
+    }
     let first = va
         .views
         .range(..=base)
@@ -2929,7 +3182,6 @@ fn unmap(va: &mut ReservationVa, base: usize, len: usize) -> bool {
         .into_iter()
         .chain(va.views.range(base + 1..end).map(|(at, _)| *at))
         .collect();
-    let mut all_unmapped = true;
     for at in hit {
         let Some((size, slice)) = va.views.get(&at).map(|(size, slice)| (*size, slice.clone())) else {
             continue;
@@ -3986,5 +4238,104 @@ mod working_set_tests {
             let _ = VirtualFree(slot, 0, MEM_RELEASE);
             let _ = VirtualFree((base + 6 * PAGE) as *mut c_void, 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn free_physical_pages_handles_zero_null_and_overflowing_counts() {
+        assert_eq!(XMemFreePhysicalPages(0, std::ptr::null()), 1);
+        assert_eq!(XMemFreePhysicalPages(1, std::ptr::null()), 0);
+        let dangling = PAGE as *const usize;
+        assert_eq!(XMemFreePhysicalPages(usize::MAX, dangling), 0);
+        assert_eq!(XMemFreePhysicalPages(usize::MAX / PAGE + 1, dangling), 0);
+    }
+
+    #[test]
+    fn map_validates_slices_before_unmap_restores_displaced_and_tracks_pending_cleanup() {
+        let _guard = XMEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let size = 4 * PAGE;
+        let base_ptr = XMemVirtualAlloc(std::ptr::null_mut(), size, PAGES_64K, GRAPHICS, PAGE_NOACCESS);
+        assert!(!base_ptr.is_null());
+        let base = base_ptr as usize;
+        assert!(owns_address(base));
+        assert!(owns_address(base + PAGE));
+
+        let mut count = 3usize;
+        let mut pages = [0usize; 3];
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 1);
+
+        // Map page 0 and write a recognizable marker.
+        assert_eq!(XMemMapPhysicalPages(base_ptr, 1, &pages[0]), base_ptr);
+        unsafe {
+            *(base as *mut u64) = 0x55AA_1234_ABCD_9876;
+        }
+
+        // Attempt to map `[pages[1], 0xDEAD_BEEF (unknown)]` over `base`: must fail
+        // BEFORE unmapping `pages[0]`, leaving existing view and data completely untouched.
+        let bad = [pages[1], 0xDEAD_BEEF];
+        assert!(XMemMapPhysicalPages(base_ptr, 2, bad.as_ptr()).is_null());
+        assert_eq!(unsafe { *(base as *const u64) }, 0x55AA_1234_ABCD_9876);
+
+        // Overwrite `base` with `pages[1]` while injecting a one-shot commit failure on
+        // `pages[1]`: `pages[0]` must be restored cleanly with its original data intact!
+        {
+            let mut once = true;
+            let _faults = test_faults::install(
+                None,
+                Some(Box::new(move |at, _| {
+                    if once && at == base {
+                        once = false;
+                        true
+                    } else {
+                        false
+                    }
+                })),
+                None,
+            );
+            assert!(XMemMapPhysicalPages(base_ptr, 1, &pages[1]).is_null());
+        }
+        assert_eq!(unsafe { *(base as *const u64) }, 0x55AA_1234_ABCD_9876);
+
+        // Unmap `base`, then fail both `commit` AND cleanup `UnmapViewOfFile2` on `pages[2]`:
+        // the uncommitted view must be tracked in `pending_views` (NOT `va.views`), and a
+        // subsequent unmap must retry cleanup and drain `pending_views`.
+        assert_eq!(XMemMapPhysicalPages(base_ptr, 1, std::ptr::null()), base_ptr);
+        {
+            let _faults = test_faults::install(
+                None,
+                Some(Box::new(move |at, _| at == base)),
+                Some(Box::new(move |at, _| at == base)),
+            );
+            assert!(XMemMapPhysicalPages(base_ptr, 1, &pages[2]).is_null());
+        }
+        let va = pages_table().reservation_for(base);
+        {
+            let g = lock_va(&va);
+            assert!(!g.views.contains_key(&base), "uncommitted view must NOT enter va.views");
+            assert_eq!(g.pending_views.get(&base), Some(&PAGE));
+            assert!(!unmapped_already(&g, base, 1));
+        }
+        // Retry unmap cleanly now -> drains `pending_views`.
+        assert_eq!(XMemMapPhysicalPages(base_ptr, 1, std::ptr::null()), base_ptr);
+        assert!(lock_va(&va).pending_views.is_empty());
+
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+        forget_range_across_reservations(base, size);
+        unsafe {
+            let _ = VirtualFree(base_ptr, 0, MEM_RELEASE);
+            let _ = VirtualFree((base + PAGE) as *mut c_void, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn awe_mode_parsing_defaults_off_and_probe_is_safe() {
+        assert!(!parse_awe_mode(None));
+        assert!(!parse_awe_mode(Some("")));
+        assert!(!parse_awe_mode(Some("0")));
+        assert!(!parse_awe_mode(Some("off")));
+        assert!(parse_awe_mode(Some("1")));
+        assert!(parse_awe_mode(Some("on")));
+        assert!(parse_awe_mode(Some("true")));
+        // Direct probe must never panic regardless of whether SeLockMemoryPrivilege is held.
+        let _ = probe_awe_2mb();
     }
 }

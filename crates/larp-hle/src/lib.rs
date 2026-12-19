@@ -48,6 +48,7 @@ pub mod firstperson;
 pub mod fov;
 pub mod hookguard;
 mod host;
+pub mod hostheap;
 pub mod joinwake;
 mod joinpending;
 pub mod mousehook;
