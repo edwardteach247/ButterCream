@@ -670,9 +670,39 @@ fn refresh_look_locked(l: &mut Look) -> Option<LookRefresh> {
     })
 }
 
+/// Maximum bytes of empty D3D12MA texture heaps kept together (`1 GiB`,
+/// `47-clancy-larp c3da859`).
+const EMPTY_BLOCK_MOST: u64 = 1 << 30;
+
+/// Ceiling in bytes for retained empty D3D12MA placed-texture blocks:
+/// `min(room / 2, 1 GiB)` with a floor of `2 * block` (`47-clancy-larp c3da859`),
+/// trimmed to `0` under Windows `CommitPressure::Tight | Critical`.
+fn empty_block_ceiling(
+    figures: Option<Figures>,
+    kept_empty: u64,
+    block: u64,
+    commit: crate::commit_pressure::CommitPressure,
+) -> u64 {
+    if commit >= crate::commit_pressure::CommitPressure::Tight {
+        return 0;
+    }
+    let least = block.saturating_mul(2);
+    let room = figures.map_or(0, |f| f.target().saturating_sub(f.used.saturating_sub(kept_empty)));
+    (room / 2).clamp(least, EMPTY_BLOCK_MOST.max(least))
+}
+
 fn finish_look_refresh(refresh: LookRefresh) {
     if let Some((raw_used, raw_budget)) = refresh.raw_local {
         maybe_log_driver_reserve(raw_used, raw_budget, refresh.now_ms);
+    }
+    if crate::texheap::keep_empty_on() {
+        let ceiling = empty_block_ceiling(
+            refresh.snap.map(|s| s.local),
+            crate::texheap::empty_bytes(),
+            crate::texheap::block_size(),
+            crate::commit_pressure::current(),
+        );
+        crate::texheap::keep_empty(ceiling);
     }
     if let Some(s) = refresh.snap {
         let f = s.local;
@@ -1874,8 +1904,16 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     by[Class::Required as usize] += f.used.saturating_sub(named);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
+        let empty = crate::texheap::empty_since_line().map_or(String::new(), |[most, ceiling, oldest]| {
+            format!(
+                "; empty heaps kept: at most {} MB since last line, ceiling {} MB, oldest {} s",
+                mb(most),
+                mb(ceiling),
+                oldest / 1000
+            )
+        });
         format!(
-            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
+            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture{empty}",
             mb(crate::texheap::block_size()),
             mb(all.saturating_sub(pooled))
         )
@@ -2276,5 +2314,30 @@ mod tests {
         assert!(copies_mapped_cap_for(f8_mid, 4 * GB) <= f8_mid.target() / 10 * 3);
         assert!(copies_placeable_cap_for(f8_mid, 4 * GB) <= f8_mid.target() / 10 * 4);
         assert!(copies_shed_target_for(Some(f8_mid), 0) >= 64 * MB);
+    }
+
+    #[test]
+    fn empty_block_ceiling_respects_half_room_floor_cap_and_commit_pressure() {
+        use super::{EMPTY_BLOCK_MOST, Figures, empty_block_ceiling};
+        use crate::commit_pressure::CommitPressure;
+        const GB: u64 = 1 << 30;
+        const MB: u64 = 1 << 20;
+        const BLK: u64 = 32 * MB;
+
+        let f8 = Figures { budget: 8 * GB, system: 8 * GB, used: 6 * GB };
+        let expected = (f8.target() - 6 * GB) / 2;
+        assert_eq!(empty_block_ceiling(Some(f8), 0, BLK, CommitPressure::Normal), expected);
+        // Kept empty blocks do not shrink their own ceiling.
+        let f8_with = Figures { budget: 8 * GB, system: 8 * GB, used: 6 * GB + expected };
+        assert_eq!(empty_block_ceiling(Some(f8_with), expected, BLK, CommitPressure::Normal), expected);
+        // High headroom caps at 1 GiB.
+        let f16 = Figures { budget: 16 * GB, system: 16 * GB, used: 4 * GB };
+        assert_eq!(empty_block_ceiling(Some(f16), 0, BLK, CommitPressure::Normal), EMPTY_BLOCK_MOST);
+        // Over target falls to 2-block floor when commit is Normal.
+        let f8_over = Figures { budget: 8 * GB, system: 8 * GB, used: 8 * GB };
+        assert_eq!(empty_block_ceiling(Some(f8_over), 0, BLK, CommitPressure::Normal), 2 * BLK);
+        // Tight or Critical OS commit trims ceiling to 0 immediately.
+        assert_eq!(empty_block_ceiling(Some(f16), 0, BLK, CommitPressure::Tight), 0);
+        assert_eq!(empty_block_ceiling(Some(f16), 0, BLK, CommitPressure::Critical), 0);
     }
 }

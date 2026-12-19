@@ -570,6 +570,9 @@ public:
     UINT64 GetBlockTakenBytes() const;
     UINT64 GetBlockSize() const;
 
+    /// larp: credits this placed piece until its actual return to the block vector.
+    BOOL LarpLeaving();
+
     /// Changes custom pointer for an allocation to a new value.
     void SetPrivateData(void* pPrivateData) { m_pPrivateData = pPrivateData; }
 
@@ -636,6 +639,7 @@ private:
         {
             AllocHandle allocHandle;
             NormalBlock* block;
+            bool leaving; // larp: protected by the block vector lock.
         } m_Placed;
 
         struct
@@ -1046,6 +1050,23 @@ public:
     If no name was associated with the allocation, returns NULL.
     */
     LPCWSTR GetName() const;
+
+    /** \brief larp: with empty blocks kept (SetKeepEmptyBlocks), the bytes of the completely
+    empty blocks the pool holds now. */
+    UINT64 GetEmptyBlockBytes();
+
+    /** \brief larp: when (`GetTickCount64()`, ms) the block that has been completely empty the
+    longest became empty. FALSE if the pool holds no empty block. */
+    BOOL GetOldestEmptySince(UINT64* pSinceMs);
+
+    /** \brief larp: releases the block that has been completely empty the longest, never below
+    the pool's minimum block count. FALSE if it released none. */
+    BOOL ReleaseOldestEmptyBlock();
+
+    /// larp: texture pressure maintenance snapshots & drain marking (numeric IDs only).
+    void LarpState(UINT64* revision, UINT64* pending, UINT64* draining, UINT64* blocks, UINT64* taken);
+    BOOL LarpSparse(UINT64 revision, UINT64 most, UINT64* pairs, UINT64 capacity, UINT64* count);
+    BOOL LarpDrain(UINT64 heap, UINT64 taken);
 
     /** \brief Begins defragmentation process of the current pool.
 
@@ -1747,6 +1768,10 @@ private:
 You normally only need to call it once and keep a single Allocator object for your `ID3D12Device`.
 */
 D3D12MA_API HRESULT CreateAllocator(const ALLOCATOR_DESC* pDesc, Allocator** ppAllocator);
+
+/** \brief larp: whether a block that empties is kept until `Pool::ReleaseOldestEmptyBlock`
+deletes it, instead of `Free` deleting it immediately. Set before any allocator is made. */
+D3D12MA_API void SetKeepEmptyBlocks(BOOL keep);
 
 /** \brief Creates new D3D12MA::VirtualBlock object and returns it through `ppVirtualBlock`.
 

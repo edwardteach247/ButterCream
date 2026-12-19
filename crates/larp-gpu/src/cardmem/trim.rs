@@ -196,6 +196,7 @@ pub(crate) fn tick(snap: super::Snapshot) {
 fn run_urgent_pass() -> u64 {
     let mut reclaimed = 0u64;
     reclaimed = reclaimed.saturating_add(crate::texheap::drain_spares_now(0));
+    reclaimed = reclaimed.saturating_add(crate::texheap::drain_empty_blocks_now(0));
     reclaimed = reclaimed.saturating_add(crate::heaps::drain_empty_heaps_now(true));
     reclaimed = reclaimed.saturating_add(crate::rt::trim_pools());
     crate::mips::trim_kept_try(CommitPressure::Critical);
