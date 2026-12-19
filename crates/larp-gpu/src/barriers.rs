@@ -7098,17 +7098,14 @@ pub(crate) fn snapshot_groups_into(
 }
 
 /// Phase 19B: reconstructs `D3D12_BARRIER_GROUP` headers pointing into `words`
-/// and runs [`title_groups`] on `list`.
-pub(crate) fn title_groups_from_snapshot(
-    list: &HostList,
+/// on stack (<= 16 groups) or heap and invokes `f(count, groups_ptr)`.
+fn with_snapshot_groups<R>(
     groups: &[(u32, u32, u32)],
     words: &[u64],
-) -> bool {
-    if groups.is_empty() {
-        return false;
-    }
+    f: impl FnOnce(u32, *const u8) -> R,
+) -> R {
     if groups.len() == 1 && groups[0].0 == u32::MAX {
-        return title_groups(list, groups[0].1.max(1), std::ptr::null());
+        return f(groups[0].1.max(1), std::ptr::null());
     }
     let build_group = |&(kind, count, word_off): &(u32, u32, u32)| -> Group {
         let records = if word_off == u32::MAX {
@@ -7124,11 +7121,476 @@ pub(crate) fn title_groups_from_snapshot(
         for (i, g) in groups.iter().enumerate() {
             stack[i] = build_group(g);
         }
-        title_groups(list, groups.len() as u32, stack.as_ptr().cast::<u8>())
+        f(groups.len() as u32, stack.as_ptr().cast::<u8>())
     } else {
         let heap: Vec<Group> = groups.iter().map(build_group).collect();
-        title_groups(list, heap.len() as u32, heap.as_ptr().cast::<u8>())
+        f(heap.len() as u32, heap.as_ptr().cast::<u8>())
     }
+}
+
+/// Phase 19B: reconstructs `D3D12_BARRIER_GROUP` headers pointing into `words`
+/// and runs [`title_groups`] on `list`.
+pub(crate) fn title_groups_from_snapshot(
+    list: &HostList,
+    groups: &[(u32, u32, u32)],
+    words: &[u64],
+) -> bool {
+    if groups.is_empty() {
+        return false;
+    }
+    with_snapshot_groups(groups, words, |count, ptr| title_groups(list, count, ptr))
+}
+
+/// One recorded barrier call inside a deferred barrier-only `DIRECT` list.
+#[derive(Clone, Copy)]
+enum PendingOp {
+    Groups { start: u32, len: u32 },
+    Transitions { start: u32, len: u32 },
+}
+
+/// Reusable snapshot arena backing barrier-only title `DIRECT` command lists
+/// (`list.rs` `pending_barriers`), preserving exact FIFO order across interleaved
+/// `barrier_groups` and transition-only `barrier` calls without opening or closing
+/// a native D3D12 command list.
+#[derive(Default)]
+pub(crate) struct PendingBarriers {
+    ops: Vec<PendingOp>,
+    groups: Vec<(u32, u32, u32)>,
+    words: Vec<u64>,
+    transitions: Vec<Transition>,
+}
+
+impl PendingBarriers {
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.ops.clear();
+        self.groups.clear();
+        self.words.clear();
+        self.transitions.clear();
+    }
+
+    pub(crate) fn push_groups(&mut self, count: u32, groups: *const u8) {
+        let (start, len) = snapshot_groups_into(count, groups, &mut self.groups, &mut self.words);
+        if len > 0 {
+            self.ops.push(PendingOp::Groups { start, len });
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn transitions_len(&self) -> u32 {
+        self.transitions.len() as u32
+    }
+
+    #[inline(always)]
+    pub(crate) fn push_transition(&mut self, item: Transition) {
+        self.transitions.push(item);
+    }
+
+    #[inline(always)]
+    pub(crate) fn finish_transitions(&mut self, start: u32) {
+        let len = (self.transitions.len() as u32).saturating_sub(start);
+        if len > 0 {
+            self.ops.push(PendingOp::Transitions { start, len });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_transitions(&mut self, items: &[Transition]) {
+        let start = self.transitions_len();
+        self.transitions.extend_from_slice(items);
+        self.finish_transitions(start);
+    }
+
+    /// Replays every snapshotted call onto a materialized `HostList` in exact FIFO order.
+    pub(crate) fn replay_onto(&self, list: &HostList) {
+        for &op in &self.ops {
+            list.note_barrier_after_write();
+            match op {
+                PendingOp::Groups { start, len } => {
+                    let s = start as usize;
+                    let e = s + len as usize;
+                    let _ = title_groups_from_snapshot(list, &self.groups[s..e], &self.words);
+                }
+                PendingOp::Transitions { start, len } => {
+                    let s = start as usize;
+                    let e = s + len as usize;
+                    title_transitions(list, &self.transitions[s..e]);
+                }
+            }
+        }
+    }
+}
+
+/// Metadata of a virtualized barrier-only `DIRECT` list retained on `Flight::lists`
+/// until the GPU fence completes (`batches` are handed straight to `Host::submit`).
+/// All fields are auto-`Send + Sync`.
+pub(crate) struct ResolvedPendingBarriers {
+    pub(crate) entries: Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32, u32)>,
+    pub(crate) named: Vec<(std::sync::Arc<crate::resource::HostTexture>, bool)>,
+    pub(crate) held_copies: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    /// Exact fence-group watermark (`ends.len() + 1`) assigned during `Host::submit`.
+    pub(crate) group_slot: std::sync::atomic::AtomicU64,
+}
+
+struct VirtualBarrierState {
+    stage_state: u8,
+    last_global: Option<Global>,
+    after_full: bool,
+    tracker: Option<ListBarrierTracker>,
+    arena: BarrierArena,
+    entries: Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32, u32)>,
+    named: Vec<(std::sync::Arc<crate::resource::HostTexture>, bool)>,
+    held_copies: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+}
+
+impl VirtualBarrierState {
+    fn new() -> Self {
+        Self {
+            stage_state: STAGE_ALL,
+            last_global: None,
+            after_full: false,
+            tracker: None,
+            arena: BarrierArena::default(),
+            entries: Vec::new(),
+            named: Vec::new(),
+            held_copies: Vec::new(),
+        }
+    }
+
+    fn record_named_and_entries(
+        &mut self,
+        copies: &mut Vec<std::sync::Arc<crate::resource::HostTexture>>,
+        textures: &[Texture],
+        says: &[(usize, bool)],
+    ) {
+        if textures.is_empty() {
+            return;
+        }
+        for &(at, written) in says {
+            let copy = &copies[at];
+            if let Some((_, existing_written)) = self
+                .named
+                .iter_mut()
+                .find(|(c, _)| std::sync::Arc::ptr_eq(c, copy))
+            {
+                *existing_written |= written;
+            } else {
+                self.named.push((std::sync::Arc::clone(copy), written));
+            }
+        }
+        if textures.len() == copies.len() {
+            for (copy, texture) in copies.drain(..).zip(textures.iter()) {
+                if texture.layout[0] == texture.layout[1]
+                    && texture.layout[0] != LAYOUT_COMMON
+                    && texture.layout[0] != LAYOUT_UNDEFINED
+                {
+                    continue;
+                }
+                self.entries.push((copy, texture.sub, texture.layout[1], texture.sync[1]));
+            }
+        } else {
+            for (texture, &(at, _)) in textures.iter().zip(says) {
+                if texture.layout[0] == texture.layout[1]
+                    && texture.layout[0] != LAYOUT_COMMON
+                    && texture.layout[0] != LAYOUT_UNDEFINED
+                {
+                    continue;
+                }
+                self.entries.push((
+                    std::sync::Arc::clone(&copies[at]),
+                    texture.sub,
+                    texture.layout[1],
+                    texture.sync[1],
+                ));
+            }
+        }
+    }
+}
+
+/// Mirrors [`title_groups`] on a fresh empty `DIRECT` list without any native
+/// `ID3D12GraphicsCommandList`. Returns `false` (leaving callers to materialize a
+/// real `HostList` and call [`PendingBarriers::replay_onto`]) whenever the call
+/// needs side effects (aliased clears/copies, depth twins, twin aliases/UAVs, or
+/// twin forgets).
+fn resolve_title_groups_virtual(
+    state: &mut VirtualBarrierState,
+    count: u32,
+    groups: *const u8,
+) -> bool {
+    thread_local! {
+        static READ: std::cell::RefCell<Read> = Default::default();
+    }
+    READ.with_borrow_mut(|read| {
+        let bflags = barrier_flags();
+        let after_full = state.after_full;
+        read_into_with_full(None, count, groups, read, bflags, after_full);
+        let non_global_len = read.buffers.len()
+            | read.textures.len()
+            | read.copies.len()
+            | usize::from(read.has_cold | read.invalidates_twin);
+        if non_global_len == 0 {
+            if !read.buf_acquires.is_empty() && (bflags & BF_EXACT_BARRIER_SYNC) != 0 {
+                let tracker = state.tracker.get_or_insert_with(ListBarrierTracker::default);
+                tracker.note_buffer_acquires(&read.buf_acquires, 1, 0, 0, 0);
+            }
+            if !read.kept.is_empty() {
+                if (bflags & BF_SCOPED_INDIRECT_WIDEN) == 0 {
+                    read.widen();
+                }
+                read.host_access();
+                if read.kept.len() > 1 {
+                    if graph::on() {
+                        graph::optimize_globals(&mut read.kept);
+                    } else {
+                        read.coalesce_globals();
+                    }
+                }
+                if (bflags & BF_NARROW) != 0 {
+                    let prev_st = state.stage_state;
+                    let mut st = prev_st;
+                    if (st & STAGE_ALL) != STAGE_ALL {
+                        for g in &mut read.kept {
+                            narrow_sync_before_in_place(g, st);
+                        }
+                    }
+                    if (st & STAGE_RAYTRACING) != 0 {
+                        widen_batch_for_raytracing(&mut read.kept, &mut [], &mut [], st);
+                    }
+                    for g in &read.kept {
+                        st = advance_stage_state_on_global(st, *g);
+                    }
+                    if st != prev_st {
+                        state.stage_state = st;
+                    }
+                } else {
+                    let prev_st = state.stage_state;
+                    if (prev_st & STAGE_RAYTRACING) != 0 {
+                        widen_batch_for_raytracing(&mut read.kept, &mut [], &mut [], prev_st);
+                        if read.kept.iter().any(|g| global_drains_raytracing_to_all(*g)) {
+                            state.stage_state = prev_st & !STAGE_RAYTRACING;
+                        }
+                    }
+                }
+            }
+            if (bflags & BF_DEDUP_GLOBAL) != 0 && !read.kept.is_empty() {
+                if let Some(prev) = state.last_global {
+                    read.kept.retain(|&g| !global_subsumed_by(g, prev));
+                }
+            }
+            if !read.kept.is_empty() {
+                state.arena.push(&read.kept, &read.buffers, &read.textures);
+                if read.kept.len() == 1 {
+                    state.last_global = Some(read.kept[0]);
+                }
+            }
+            let full_after = after_full_state(after_full, &read.kept, false, false, []);
+            state.after_full = full_after;
+            if full_after {
+                state.last_global = Some(FULL);
+            }
+            return true;
+        }
+        let needs_host = read.has_cold
+            && !(read.aliased_clears.is_empty()
+                && read.aliased_copies.is_empty()
+                && read.twins.is_empty()
+                && read.twin_aliases.is_empty()
+                && read.twin_uavs.is_empty()
+                && read.forget.is_empty());
+        if needs_host {
+            if !read.copies.is_empty() {
+                read.copies.clear();
+            }
+            read.clear_cold();
+            return false;
+        }
+        if (bflags & BF_SCOPED_INDIRECT_WIDEN) == 0 && (!read.kept.is_empty() || !read.buffers.is_empty()) {
+            read.widen();
+        }
+        if !read.kept.is_empty() {
+            read.host_access();
+            if read.kept.len() > 1 {
+                if graph::on() {
+                    graph::optimize_globals(&mut read.kept);
+                } else {
+                    read.coalesce_globals();
+                }
+            }
+        }
+        let graph_on = graph::on();
+        if !read.textures.is_empty() {
+            state.record_named_and_entries(&mut read.copies, &read.textures, &read.says);
+        }
+        if !read.textures.is_empty() && graph_on {
+            graph::narrow_textures_masked(
+                &mut read.textures,
+                &read.tex_no_elide,
+                true,
+                0,
+                false,
+                0,
+                false,
+                false,
+            );
+        }
+        if (bflags & BF_EXACT_BARRIER_SYNC) != 0
+            && ((!read.buffers.is_empty() && !read.has_full)
+                || !read.buf_acquires.is_empty()
+                || !read.textures.is_empty())
+        {
+            if !read.textures.is_empty() {
+                coalesce_textures_inner(&mut read.textures, Some(&mut read.tex_no_elide));
+            }
+            let tracker = state.tracker.get_or_insert_with(ListBarrierTracker::default);
+            if !read.buffers.is_empty() && !read.has_full {
+                tracker.process_buffers(&mut read.buffers, &mut read.buf_title_keys, 1, 0, 0, 0);
+            }
+            if !read.buf_acquires.is_empty() {
+                tracker.note_buffer_acquires(&read.buf_acquires, 1, 0, 0, 0);
+            }
+            if !read.textures.is_empty() {
+                tracker.process_textures(&mut read.textures, &read.tex_no_elide, &[], 1, 0, 0, 0);
+            }
+        }
+        if !read.buffers.is_empty() && (read.has_full || read.buffers.len() > 1) {
+            read.coalesce_buffers();
+        }
+        if !read.textures.is_empty() {
+            if graph_on {
+                if read.has_tex_ro_noop && deep::on() {
+                    deep::drop_readonly_noops(&mut read.textures, &read.tex_no_elide);
+                }
+            } else if deep::on() {
+                deep::refine_textures(&mut read.textures, &read.tex_no_elide);
+            }
+        }
+        let any_entries = (read.kept.len() | read.buffers.len() | read.textures.len()) != 0;
+        if ((bflags & BF_NARROW) != 0) & any_entries {
+            let prev_st = state.stage_state;
+            let mut st = prev_st;
+            if (st & STAGE_ALL) != STAGE_ALL {
+                for g in &mut read.kept {
+                    narrow_sync_before_in_place(g, st);
+                }
+                for b in &mut read.buffers {
+                    narrow_buffer_sync_before_in_place(b, st);
+                }
+                for t in &mut read.textures {
+                    narrow_texture_sync_before_in_place(t, st);
+                }
+            }
+            if (st & STAGE_RAYTRACING) != 0 {
+                widen_batch_for_raytracing(&mut read.kept, &mut read.buffers, &mut read.textures, st);
+            }
+            for g in &read.kept {
+                st = advance_stage_state_on_global(st, *g);
+            }
+            if st != prev_st {
+                state.stage_state = st;
+            }
+        } else if any_entries {
+            let prev_st = state.stage_state;
+            if (prev_st & STAGE_RAYTRACING) != 0 {
+                widen_batch_for_raytracing(&mut read.kept, &mut read.buffers, &mut read.textures, prev_st);
+                if read.kept.iter().any(|g| global_drains_raytracing_to_all(*g)) {
+                    state.stage_state = prev_st & !STAGE_RAYTRACING;
+                }
+            }
+        }
+        if read.has_cold && !read.buffer_copies.is_empty() {
+            for shadow in read.buffer_copies.drain(..) {
+                if !state
+                    .held_copies
+                    .iter()
+                    .any(|s| std::sync::Arc::ptr_eq(s, &shadow))
+                {
+                    state.held_copies.push(shadow);
+                }
+            }
+        }
+        let pure_global = (read.buffers.len() | read.textures.len()) == 0;
+        if pure_global && (bflags & BF_DEDUP_GLOBAL) != 0 && !read.kept.is_empty() {
+            if let Some(prev) = state.last_global {
+                read.kept.retain(|&g| !global_subsumed_by(g, prev));
+            }
+        }
+        let empty = (read.kept.len() | read.buffers.len() | read.textures.len()) == 0;
+        if !empty {
+            state.arena.push(&read.kept, &read.buffers, &read.textures);
+            if pure_global && read.kept.len() == 1 {
+                state.last_global = Some(read.kept[0]);
+            }
+        }
+        let full_after = after_full_state(
+            after_full,
+            &read.kept,
+            !(read.buffers.is_empty() && read.textures.is_empty()),
+            false,
+            [],
+        );
+        state.after_full = full_after;
+        if full_after {
+            state.last_global = Some(FULL);
+        }
+        if !read.copies.is_empty() {
+            read.copies.clear();
+        }
+        if read.has_cold {
+            read.clear_cold();
+        }
+        true
+    })
+}
+
+/// Resolves a closed [`PendingBarriers`] snapshot on a `DIRECT` submission path
+/// without allocating, resetting, or closing a native D3D12 command list.
+/// Returns `None` if any op requires a real `HostList` (aliased zeroing, depth
+/// twin sync/alias/UAV, or twin forget).
+pub(crate) fn resolve_pending_barriers(
+    pending: &PendingBarriers,
+) -> Option<(ResolvedPendingBarriers, Vec<Batch>)> {
+    let mut state = VirtualBarrierState::new();
+    for &op in &pending.ops {
+        let ok = match op {
+            PendingOp::Groups { start, len } => {
+                let s = start as usize;
+                let e = s + len as usize;
+                let slice = &pending.groups[s..e];
+                slice.is_empty()
+                    || with_snapshot_groups(slice, &pending.words, |count, ptr| {
+                        resolve_title_groups_virtual(&mut state, count, ptr)
+                    })
+            }
+            PendingOp::Transitions { start, len } => {
+                let s = start as usize;
+                let e = s + len as usize;
+                let mut all_ok = true;
+                with_transition_group(&pending.transitions[s..e], |count, ptr| {
+                    if all_ok {
+                        all_ok = resolve_title_groups_virtual(&mut state, count, ptr);
+                    }
+                });
+                all_ok
+            }
+        };
+        if !ok {
+            return None;
+        }
+    }
+    let batches = state.arena.to_batches(true);
+    Some((
+        ResolvedPendingBarriers {
+            entries: state.entries,
+            named: state.named,
+            held_copies: state.held_copies,
+            group_slot: std::sync::atomic::AtomicU64::new(0),
+        },
+        batches,
+    ))
 }
 
 /// What becomes of a texture in the alias pool's heap when taken out of
@@ -8045,7 +8507,7 @@ fn clear_aliased_rt(list: &HostList, host_tex: &crate::resource::HostTexture, su
 /// title entry is ([`title_groups`]). A title texture is driven by
 /// enhanced barriers alone.
 /// A queued legacy texture transition for batching (`#2112` / `P12B`).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Transition {
     pub(crate) resource: usize,
     pub(crate) sub: u32,
@@ -8083,15 +8545,25 @@ fn transition_runs(items: &[Transition]) -> Vec<std::ops::Range<usize>> {
     runs
 }
 
-/// Batched legacy texture transitions (`ResourceBarrier` -> one enhanced
-/// `GROUP_TEXTURE` call per non-overlapping run via [`title_groups`]).
-pub(crate) fn title_transitions(list: &HostList, items: &[Transition]) {
+/// Emits legacy texture transitions as `D3D12_BARRIER_GROUP` calls matching
+/// [`title_transitions`] ordering and batching rules.
+fn with_transition_group(items: &[Transition], mut emit: impl FnMut(u32, *const u8)) {
     if items.is_empty() {
         return;
     }
     if items.len() == 1 || !batch_transitions_enabled() {
         for t in items {
-            title_transition(list, t.resource, t.sub, t.before, t.after);
+            let record = TextureRecord {
+                sync: [SYNC_ALL, SYNC_ALL],
+                access: [ACCESS_COMMON, ACCESS_COMMON],
+                layout: [state_layout(t.before), state_layout(t.after)],
+                resource: t.resource,
+                sub: [t.sub, 0, 0, 0, 0, 0],
+                flags: 0,
+                _pad: 0,
+            };
+            let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
+            emit(1, std::ptr::from_ref(&group).cast());
         }
         return;
     }
@@ -8118,9 +8590,17 @@ pub(crate) fn title_transitions(list: &HostList, items: &[Transition]) {
                 count: recs.len() as u32,
                 records: recs.as_ptr().cast(),
             };
-            title_groups(list, 1, std::ptr::from_ref(&group).cast());
+            emit(1, std::ptr::from_ref(&group).cast());
         });
     }
+}
+
+/// Batched legacy texture transitions (`ResourceBarrier` -> one enhanced
+/// `GROUP_TEXTURE` call per non-overlapping run via [`title_groups`]).
+pub(crate) fn title_transitions(list: &HostList, items: &[Transition]) {
+    with_transition_group(items, |count, ptr| {
+        title_groups(list, count, ptr);
+    });
 }
 
 pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
@@ -10094,6 +10574,73 @@ mod scoped_copy_tests {
         assert_eq!(orig.kept, snap.kept);
         assert_eq!(orig.orders_indirect, snap.orders_indirect);
         assert_eq!(orig.dropped, snap.dropped);
+    }
+
+    #[test]
+    fn pending_barriers_roundtrip_order_capacity_and_virtual_resolve() {
+        let mut pending = PendingBarriers::default();
+        assert!(pending.is_empty());
+
+        // Empty group call records nothing.
+        pending.push_groups(0, std::ptr::null());
+        assert!(pending.is_empty());
+
+        // Interleaved global buffer barrier (null resource -> FULL/global fallback)
+        // followed by a transition slice, then another null-group sentinel.
+        let buf_rec = [BufferRecord {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+            resource: 0,
+            offset: 0,
+            size: u64::MAX,
+        }];
+        let grp = [Group { kind: GROUP_BUFFER, count: 1, records: buf_rec.as_ptr().cast() }];
+        pending.push_groups(1, grp.as_ptr().cast());
+        let tr = [Transition { resource: 0, sub: ALL_SUBRESOURCES, before: 0x8, after: 0x80 }];
+        pending.push_transitions(&tr);
+        pending.push_groups(1, std::ptr::null());
+        assert!(!pending.is_empty());
+        assert_eq!(pending.ops.len(), 3);
+        assert!(matches!(pending.ops[0], PendingOp::Groups { start: 0, len: 1 }));
+        assert!(matches!(pending.ops[1], PendingOp::Transitions { start: 0, len: 1 }));
+        assert!(matches!(pending.ops[2], PendingOp::Groups { start: 1, len: 1 }));
+
+        // Verify `resolve_pending_barriers` resolves pure-global + unbacked-transition
+        // snapshots with no D3D12 device and preserves the global barrier batch.
+        let (resolved, batches) =
+            resolve_pending_barriers(&pending).expect("pure-global resolves virtually");
+        assert!(!batches.is_empty());
+        assert!(resolved.entries.is_empty());
+        assert!(resolved.named.is_empty());
+        assert!(resolved.held_copies.is_empty());
+        assert!(batches.iter().any(Batch::full));
+
+        // Verify `clear()` resets logical state while retaining allocation capacity across Reset().
+        let ops_cap = pending.ops.capacity();
+        let grp_cap = pending.groups.capacity();
+        let word_cap = pending.words.capacity();
+        let tr_cap = pending.transitions.capacity();
+        pending.clear();
+        assert!(pending.is_empty());
+        assert_eq!(pending.ops.capacity(), ops_cap);
+        assert_eq!(pending.groups.capacity(), grp_cap);
+        assert_eq!(pending.words.capacity(), word_cap);
+        assert_eq!(pending.transitions.capacity(), tr_cap);
+    }
+
+    #[test]
+    fn pending_barriers_virtual_resolve_dedups_redundant_full_global() {
+        let mut pending = PendingBarriers::default();
+        pending.push_groups(1, std::ptr::null());
+        pending.push_groups(1, std::ptr::null());
+        let (_resolved, batches) =
+            resolve_pending_barriers(&pending).expect("double FULL resolves virtually");
+        if (barrier_flags() & BF_DEDUP_GLOBAL) != 0 {
+            assert_eq!(batches.len(), 1);
+            assert!(batches[0].full());
+        } else {
+            assert_eq!(batches.len(), 2);
+        }
     }
 
     #[test]

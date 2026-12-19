@@ -20977,13 +20977,27 @@ impl State {
                     // Hold `pieces` read lock across the bounds/identity check and snapshot copy
                     // so a released or reissued piece cleanly zeroes vertices instead of reading
                     // a new owner's memory (`#6285`).
-                    let mut src = vec![0u8; n * 3 * stride];
-                    let ok = piece.with_source(from, src.len(), || {
-                        crate::safecopy::copy_known(from as *const u8, src.as_mut_ptr(), src.len()).then_some(())
+                    thread_local! {
+                        static RECT_SRC: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+                    }
+                    let len = n * 3 * stride;
+                    let ok = RECT_SRC.with_borrow_mut(|src| {
+                        src.clear();
+                        src.reserve(len);
+                        let copied = piece.with_source(from, len, || {
+                            crate::safecopy::copy_known(from as *const u8, src.as_mut_ptr(), len).then_some(())
+                        });
+                        if copied.is_some() {
+                            // SAFETY: `copy_known` returned `true` after writing all `len` bytes
+                            // into capacity reserved by `src.clear(); src.reserve(len)`.
+                            unsafe { src.set_len(len) };
+                            crate::primitive::expand_rects(src.as_slice(), dst, stride, &elements);
+                            true
+                        } else {
+                            false
+                        }
                     });
-                    if ok.is_some() {
-                        crate::primitive::expand_rects(&src, dst, stride, &elements);
-                    } else {
+                    if !ok {
                         dst.fill(0);
                         crate::pieces::rects_gone();
                     }

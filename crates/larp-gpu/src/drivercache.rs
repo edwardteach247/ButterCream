@@ -53,6 +53,14 @@ const IDLE_POLL_SECS: u64 = 300;
 /// multi-GiB `VirtualUnlock` loops release `WorkingSetMutex` between chunks
 /// instead of running back-to-back (`Duration::ZERO`) during world entry.
 const EARLY_TRIM_PAUSE: Duration = Duration::from_millis(1);
+/// Chunk stride between `EARLY_TRIM_PAUSE` sleeps (4 MiB per chunk):
+/// sleeping every 4 MiB on a 16 GiB `.nvph` view (4,096 sleeps) took ~12.5 s and
+/// overlapped world entry while dipping host `free_mb` to ~314 MiB (`LARP_MEM: Red`).
+/// Sleeping every 16 chunks (64 MiB) before world entry drains clean `.nvph` pages
+/// to Standby ~16x faster while still releasing `WorkingSetMutex` every 4 MiB and
+/// yielding between chunks; if it overlaps world entry, pause every 4 chunks (16 MiB).
+const EARLY_TRIM_PAUSE_EVERY_BOOT: usize = 16;
+const EARLY_TRIM_PAUSE_EVERY_WORLD: usize = 4;
 /// Inter-chunk pause during periodic / low-RAM background trims.
 const TRIM_PAUSE: Duration = Duration::from_millis(2);
 /// Reuse a recent VAS scan result across `drivercache::run()` and `LARP_MEM`
@@ -87,6 +95,16 @@ fn should_keep_warm(available: u64) -> bool {
 
 fn trim_pause(is_early: bool) -> Duration {
     if is_early { EARLY_TRIM_PAUSE } else { TRIM_PAUSE }
+}
+
+fn trim_pause_every(is_early: bool, in_world: bool) -> usize {
+    if !is_early {
+        1
+    } else if in_world {
+        EARLY_TRIM_PAUSE_EVERY_WORLD
+    } else {
+        EARLY_TRIM_PAUSE_EVERY_BOOT
+    }
 }
 
 /// Whether `run()` should skip a VAS scan on this tick (`V4-A12`):
@@ -417,8 +435,16 @@ pub(crate) fn warm_at_startup() {
             );
         }
         let started = Instant::now();
+        let total_mb = crate::host::total_physical_ram().unwrap_or(0) >> 20;
+        let avail_before_mb = crate::host::available_physical_ram().unwrap_or(0) >> 20;
         let mut views = find_full();
         let forced = force_on || needs_probe(&views);
+        // NOTE: Do not skip `run_probe_bounded()` on <= 32 GiB hosts or unmap NVIDIA's
+        // `.nvph` view (owned by `nvwgf2umx.dll`), as leaving `WARM_MAPPED == false`
+        // risks re-introducing `4.1.0`'s 4.5 s `.nvph` cold-PSO stall (compute/lasting
+        // waits still block up to 10 s in `pipeline/make.rs`). Instead, the follow-up
+        // `is_early` trim paces `VirtualUnlock` at `EARLY_TRIM_PAUSE_EVERY_BOOT` so
+        // clean `.nvph` pages return to Standby ~16x faster before world entry.
         let status = if forced {
             let s = run_probe_bounded();
             views = find_full();
@@ -426,6 +452,7 @@ pub(crate) fn warm_at_startup() {
         } else {
             "already mapped"
         };
+        let avail_after_mb = crate::host::available_physical_ram().unwrap_or(0) >> 20;
         let mapped = !needs_probe(&views);
         WARM_MAPPED.store(mapped, Ordering::Relaxed);
         if active() && views.iter().any(|&(_, len)| len >= MIN_VIEW_BYTES) {
@@ -436,6 +463,9 @@ pub(crate) fn warm_at_startup() {
             status,
             views = views.len(),
             mapped_mb = last_mapped_mb(),
+            total_mb,
+            avail_before_mb,
+            avail_after_mb,
             warm_mapped = mapped,
             elapsed_ms = started.elapsed().as_millis(),
             "driver shader cache: startup warm-map"
@@ -578,11 +608,13 @@ fn run(every: u64) {
         let before = working_set();
         let t_unlock = Instant::now();
         let pause = trim_pause(is_early);
+        let pause_every = trim_pause_every(is_early, crate::hitch::world_frames_drawn() > 0);
         for &(base, len) in &views {
-            take_out(base, len, pause);
+            take_out_paced(base, len, pause, pause_every);
         }
         let unlock_ms = t_unlock.elapsed().as_millis();
         let after = working_set();
+        let avail_after = crate::host::available_physical_ram().unwrap_or(0);
         let freed = before.saturating_sub(after);
         let mb = |b: u64| b >> 20;
         if again {
@@ -610,6 +642,8 @@ fn run(every: u64) {
                 tracing::info!(
                     find_ms,
                     unlock_ms,
+                    pause_every,
+                    avail_after_mb = mb(avail_after),
                     "driver shader cache: the PC has {} MB available (under LARP_DRIVER_CACHE_PRESSURE_MB {low_mb}): {} views of {} MB taken out of the working set again; the working set {} -> {} MB",
                     mb(available),
                     views.len(),
@@ -629,6 +663,9 @@ fn run(every: u64) {
                 early = is_early,
                 find_ms,
                 unlock_ms,
+                pause_every,
+                avail_before_mb = mb(available),
+                avail_after_mb = mb(avail_after),
                 "driver shader cache: {} views of {} MB taken out of the working set once{}; the working set {} -> {} MB",
                 views.len(),
                 mb(views.iter().map(|v| v.1 as u64).sum()),
@@ -737,7 +774,7 @@ pub(crate) fn trim_now(budget: Duration, include_done: bool) -> u64 {
     let before = working_set();
     while cursor.idx < cursor.views.len() && Instant::now() < deadline {
         let (base, len) = cursor.views[cursor.idx];
-        let next_off = take_out_budgeted(base, cursor.offset, len, Duration::from_millis(2), Some(deadline));
+        let next_off = take_out_budgeted(base, cursor.offset, len, Duration::from_millis(2), 1, Some(deadline));
         if next_off >= len {
             let mut trimmed = TRIMMED_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
             if !trimmed.contains(&base) {
@@ -1138,16 +1175,20 @@ fn still_view_range(base: usize, at: usize, len: usize) -> bool {
 }
 
 /// Takes `[base + offset, base + len)` out of the working set, [`PIECE`] bytes
-/// at a time with `pause` between, stopping early if the view was unmapped or
-/// `deadline` is reached. Returns the updated offset (`>= len` when complete).
+/// at a time, sleeping `pause` every `pause_every` chunks (yielding in between),
+/// stopping early if the view was unmapped or `deadline` is reached. Returns the
+/// updated offset (`>= len` when complete).
 fn take_out_budgeted(
     base: usize,
     mut offset: usize,
     len: usize,
     pause: Duration,
+    pause_every: usize,
     deadline: Option<Instant>,
 ) -> usize {
     use windows_sys::Win32::System::Memory::VirtualUnlock;
+    let stride = pause_every.max(1);
+    let mut chunks = 0usize;
     while offset < len {
         let n = PIECE.min(len - offset);
         let at = base.saturating_add(offset);
@@ -1159,12 +1200,13 @@ fn take_out_budgeted(
         // the pages out of the working set.
         unsafe { VirtualUnlock(at as *const _, n) };
         offset += n;
+        chunks += 1;
         if let Some(dl) = deadline
             && Instant::now() >= dl
         {
             break;
         }
-        if pause.is_zero() {
+        if pause.is_zero() || !chunks.is_multiple_of(stride) {
             std::thread::yield_now();
         } else {
             std::thread::sleep(pause);
@@ -1174,10 +1216,17 @@ fn take_out_budgeted(
 }
 
 /// Takes `[base, base + len)` out of the working set, [`PIECE`] bytes at a
+/// time, sleeping `pause` every `pause_every` chunks (yielding in between).
+fn take_out_paced(base: usize, len: usize, pause: Duration, pause_every: usize) {
+    let _ = take_out_budgeted(base, 0, len, pause, pause_every, None);
+}
+
+/// Takes `[base, base + len)` out of the working set, [`PIECE`] bytes at a
 /// time with `pause` between, stopping early if the view was unmapped or
 /// replaced meanwhile.
+#[cfg(test)]
 fn take_out(base: usize, len: usize, pause: Duration) {
-    let _ = take_out_budgeted(base, 0, len, pause, None);
+    take_out_paced(base, len, pause, 1);
 }
 
 /// The process's working set in bytes.
@@ -1263,6 +1312,10 @@ mod tests {
         // Early post-warmup trim never spins with `Duration::ZERO`.
         assert!(!trim_pause(true).is_zero());
         assert!(trim_pause(true) <= trim_pause(false));
+        assert_eq!(trim_pause_every(true, false), EARLY_TRIM_PAUSE_EVERY_BOOT);
+        assert_eq!(trim_pause_every(true, true), EARLY_TRIM_PAUSE_EVERY_WORLD);
+        assert_eq!(trim_pause_every(false, false), 1);
+        assert_eq!(trim_pause_every(false, true), 1);
         // Periodic tick with `blobs::MADE == 0` and no mapped views is skipped.
         assert!(should_skip_scan(false, false, false, false, false, 0, None));
         // One-time early post-warmup scan still runs once even when `MADE == 0` (catches DLSS/internal PSOs),
