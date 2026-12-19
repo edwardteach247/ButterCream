@@ -3591,6 +3591,29 @@ pub(crate) fn trim_kept(level: crate::commit_pressure::CommitPressure) {
     }
 }
 
+/// Non-blocking / deadlock-safe variant of [`trim_kept`] used by proactive
+/// `cardmem::trim` and synchronous `E_OUTOFMEMORY` emergency reclaim so callers
+/// that may already hold `MIPS` or contend on it never block or deadlock.
+pub(crate) fn trim_kept_try(level: crate::commit_pressure::CommitPressure) {
+    if KEPT_COUNT.load(Relaxed) == 0 {
+        return;
+    }
+    let (evicted, evicted_resources) = {
+        let Ok(mut g) = MIPS.try_lock() else { return };
+        let Some(m) = g.as_mut() else { return };
+        let frame = crate::frame::current();
+        m.store.limit = apply_commit_pressure_limit(m.store.limit, level);
+        m.store.trim_to_limit(frame);
+        (std::mem::take(&mut m.store.evicted), std::mem::take(&mut m.store.evicted_resources))
+    };
+    if !evicted_resources.is_empty() {
+        crate::host::retire_release(0, evicted_resources);
+    }
+    if !evicted.is_empty() {
+        crate::host::reap_now(0, evicted);
+    }
+}
+
 #[cfg(test)]
 fn kept_limit(target: u64, used: u64, settling: bool, cap: Option<u64>) -> u64 {
     kept_limit_with_ram(target, used, settling, cap, false)

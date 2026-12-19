@@ -1796,10 +1796,21 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                     Alignment: alignment,
                     Flags: flags[n],
                 };
-                let mut heap: Option<ID3D12Heap> = None;
+                let admission_res = crate::cardmem::admission::begin_unconditional(
+                    crate::hostmem::Place::Card,
+                    desc.SizeInBytes,
+                );
                 let t0 = crate::hitch::enabled().then(std::time::Instant::now);
-                // SAFETY: plain creation.
-                let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+                // SAFETY: plain creation; `reclaim_emergency` never acquires `poolheap::STATE`.
+                let made: windows::core::Result<Option<ID3D12Heap>> =
+                    crate::cardmem::commit::retry_d3d12_oom(
+                        "poolheap::CreateHeap",
+                        desc.SizeInBytes,
+                        || {
+                            let mut heap: Option<ID3D12Heap> = None;
+                            unsafe { host.device.CreateHeap(&desc, &mut heap) }.map(|()| heap)
+                        },
+                    );
                 if let Some(t0) = t0 {
                     crate::hitch::record_extra(
                         crate::hitch::Extra::CreateHeap,
@@ -1807,7 +1818,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                         desc.SizeInBytes,
                     );
                 }
-                let Some(heap) = made.as_ref().ok().and(heap) else {
+                let Some(heap) = made.as_ref().ok().and_then(Clone::clone) else {
+                    drop(admission_res);
                     tracing::warn!(
                         error = ?made.err(),
                         bytes = desc.SizeInBytes,
@@ -1815,6 +1827,9 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                     );
                     return Err(Why::NoHeap);
                 };
+                if let Some(r) = admission_res {
+                    r.commit();
+                }
                 crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Critical);
                 (heap, desc.SizeInBytes)
             };
@@ -1920,14 +1935,28 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             Flags: (if one_heap { D3D12_HEAP_FLAG_NONE } else { D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES })
                 | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
         };
-        let mut theap: Option<ID3D12Heap> = None;
+        let admission_res = crate::cardmem::admission::begin_unconditional(
+            crate::hostmem::Place::Card,
+            tdesc.SizeInBytes,
+        );
         let t0 = crate::hitch::enabled().then(std::time::Instant::now);
-        // SAFETY: plain creation.
-        let tmade = unsafe { host.device.CreateHeap(&tdesc, &mut theap) };
+        // SAFETY: plain creation; `reclaim_emergency` never acquires `poolheap::STATE`.
+        let tmade: windows::core::Result<Option<ID3D12Heap>> =
+            crate::cardmem::commit::retry_d3d12_oom(
+                "poolheap::CreateHeap(twin)",
+                tdesc.SizeInBytes,
+                || {
+                    let mut theap: Option<ID3D12Heap> = None;
+                    unsafe { host.device.CreateHeap(&tdesc, &mut theap) }.map(|()| theap)
+                },
+            );
         if let Some(t0) = t0 {
             crate::hitch::record_extra(crate::hitch::Extra::CreateHeap, t0.elapsed().as_micros() as u64, tdesc.SizeInBytes);
         }
-        if let Some(h) = tmade.as_ref().ok().and(theap) {
+        if let Some(h) = tmade.as_ref().ok().and_then(Clone::clone) {
+            if let Some(r) = admission_res {
+                r.commit();
+            }
             crate::residency::set_heap(&host.device, &h, crate::residency::Priority::Critical);
             crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &h);
             crate::host::name(&h, || format!("the alias pool {:#x}+{:#x}, depth twins", range.0, range.1 - range.0));
@@ -2583,14 +2612,26 @@ pub(crate) mod shared_depth {
             Flags: (if one_heap { D3D12_HEAP_FLAG_NONE } else { D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES })
                 | poolheap_not_zeroed_flag(),
         };
-        let mut depth_heap: Option<ID3D12Heap> = None;
+        let depth_res = crate::cardmem::admission::begin_unconditional(
+            crate::hostmem::Place::Card,
+            depth_total,
+        );
         let t0 = crate::hitch::enabled().then(std::time::Instant::now);
-        // SAFETY: plain heap creation on our live device.
-        let made_d = unsafe { host.device.CreateHeap(&depth_desc, &mut depth_heap) };
+        // SAFETY: plain heap creation on our live device; `reclaim_emergency` never acquires `shared_depth::STATE`.
+        let made_d: windows::core::Result<Option<ID3D12Heap>> =
+            crate::cardmem::commit::retry_d3d12_oom(
+                "poolheap::shared_depth(depth)",
+                depth_total,
+                || {
+                    let mut depth_heap: Option<ID3D12Heap> = None;
+                    unsafe { host.device.CreateHeap(&depth_desc, &mut depth_heap) }.map(|()| depth_heap)
+                },
+            );
         if let Some(t0) = t0 {
             crate::hitch::record_extra(crate::hitch::Extra::CreateHeap, t0.elapsed().as_micros() as u64, depth_total);
         }
-        let Some(depth_heap) = made_d.as_ref().ok().and(depth_heap) else {
+        let Some(depth_heap) = made_d.as_ref().ok().and_then(Clone::clone) else {
+            drop(depth_res);
             tracing::warn!(error = ?made_d.err(), bytes = depth_total, "shared-address depth alias: depth heap refused");
             for &(addr, _, _) in &depth_placed {
                 st.refused.insert(addr);
@@ -2598,6 +2639,9 @@ pub(crate) mod shared_depth {
             STATS[8].fetch_add(1, Relaxed);
             return false;
         };
+        if let Some(r) = depth_res {
+            r.commit();
+        }
         crate::residency::set_heap(&host.device, &depth_heap, crate::residency::Priority::Critical);
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &depth_heap);
         crate::host::name(&depth_heap, || {
@@ -2612,15 +2656,29 @@ pub(crate) mod shared_depth {
             Flags: (if one_heap { D3D12_HEAP_FLAG_NONE } else { D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES })
                 | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
         };
-        let mut twin_heap_opt: Option<ID3D12Heap> = None;
+        let twin_res = crate::cardmem::admission::begin_unconditional(
+            crate::hostmem::Place::Card,
+            twin_total,
+        );
         let t0 = crate::hitch::enabled().then(std::time::Instant::now);
-        // SAFETY: plain heap creation on our live device.
-        let made_t = unsafe { host.device.CreateHeap(&twin_desc, &mut twin_heap_opt) };
+        // SAFETY: plain heap creation on our live device; `reclaim_emergency` never acquires `shared_depth::STATE`.
+        let made_t: windows::core::Result<Option<ID3D12Heap>> =
+            crate::cardmem::commit::retry_d3d12_oom(
+                "poolheap::shared_depth(twin)",
+                twin_total,
+                || {
+                    let mut twin_heap_opt: Option<ID3D12Heap> = None;
+                    unsafe { host.device.CreateHeap(&twin_desc, &mut twin_heap_opt) }.map(|()| twin_heap_opt)
+                },
+            );
         if let Some(t0) = t0 {
             crate::hitch::record_extra(crate::hitch::Extra::CreateHeap, t0.elapsed().as_micros() as u64, twin_total);
         }
-        let twin_heap = match made_t.as_ref().ok().and(twin_heap_opt) {
+        let twin_heap = match made_t.as_ref().ok().and_then(Clone::clone) {
             Some(h) => {
+                if let Some(r) = twin_res {
+                    r.commit();
+                }
                 crate::residency::set_heap(&host.device, &h, crate::residency::Priority::Critical);
                 crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &h);
                 crate::host::name(&h, || {

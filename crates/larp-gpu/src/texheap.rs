@@ -1186,20 +1186,37 @@ fn texture_inner(
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours. `late_may_grow`
     // is invoked only when existing heaps have no free block and a new heap is needed.
-    let made = unsafe {
-        larp_d3d12ma_texture_late(
-            allocator.0,
-            host.device.as_raw(),
-            desc,
-            state.0,
-            late_may_grow,
-            &mut texture,
-            &mut heap_id,
-            &mut bytes,
-            &mut how,
-            &mut saved,
-        )
-    };
+    let made = crate::cardmem::commit::retry_once_with(
+        crate::cardmem::commit::give_back_on(),
+        "texheap::texture",
+        block_size(),
+        |hr: &HRESULT| crate::cardmem::commit::is_oom_hresult(*hr),
+        crate::cardmem::commit::reclaim_emergency,
+        || {
+            texture = std::ptr::null_mut();
+            heap_id = 0;
+            bytes = 0;
+            how = 0;
+            saved = 0;
+            let hr = unsafe {
+                larp_d3d12ma_texture_late(
+                    allocator.0,
+                    host.device.as_raw(),
+                    desc,
+                    state.0,
+                    late_may_grow,
+                    &mut texture,
+                    &mut heap_id,
+                    &mut bytes,
+                    &mut how,
+                    &mut saved,
+                )
+            };
+            if hr.is_ok() { Ok(()) } else { Err(hr) }
+        },
+    )
+    .err()
+    .unwrap_or(windows::Win32::Foundation::S_OK);
     if let Some(t0) = t0 {
         let us = t0.elapsed().as_micros() as u64;
         crate::hitch::record_extra(crate::hitch::Extra::CreateTex, us, bytes);
@@ -1274,22 +1291,41 @@ pub(crate) fn place_texture2(
     let t0 = crate::hitch::enabled().then(std::time::Instant::now);
     // SAFETY: live allocator/device and valid out pointers. `late_may_grow` is
     // queried only when existing pools cannot fit the allocation.
-    let alloc_hr = unsafe {
-        larp_d3d12ma_alloc_late(
-            allocator.0,
-            host.device.as_raw(),
-            plain,
-            late_may_grow,
-            allow_4k.into(),
-            &mut heap_raw,
-            &mut offset,
-            &mut piece,
-            &mut bytes,
-            &mut alignment,
-            &mut how,
-            &mut saved,
-        )
-    };
+    let alloc_hr = crate::cardmem::commit::retry_once_with(
+        crate::cardmem::commit::give_back_on(),
+        "texheap::place_texture2",
+        block_size(),
+        |hr: &HRESULT| crate::cardmem::commit::is_oom_hresult(*hr),
+        crate::cardmem::commit::reclaim_emergency,
+        || {
+            heap_raw = std::ptr::null_mut();
+            offset = 0;
+            piece = std::ptr::null_mut();
+            bytes = 0;
+            alignment = 0;
+            how = 0;
+            saved = 0;
+            let hr = unsafe {
+                larp_d3d12ma_alloc_late(
+                    allocator.0,
+                    host.device.as_raw(),
+                    plain,
+                    late_may_grow,
+                    allow_4k.into(),
+                    &mut heap_raw,
+                    &mut offset,
+                    &mut piece,
+                    &mut bytes,
+                    &mut alignment,
+                    &mut how,
+                    &mut saved,
+                )
+            };
+            if hr.is_ok() { Ok(()) } else { Err(hr) }
+        },
+    )
+    .err()
+    .unwrap_or(windows::Win32::Foundation::S_OK);
     if alloc_hr.is_err() || heap_raw.is_null() || piece.is_null() {
         if alloc_hr.is_err() {
             let _ = crate::heaps::creation_lost(&alloc_hr.into(), "a placed texture allocation");
@@ -1402,6 +1438,48 @@ pub(crate) fn block_usage() -> Option<[u64; 4]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all, taken])
+}
+
+/// Synchronously drains idle pre-warmed spare texture heaps (down to `keep`
+/// heaps) and pending garbage off-lock for emergency `E_OUTOFMEMORY` reclaim.
+/// Uses `try_lock` so it is always deadlock-free; returns bytes released.
+pub(crate) fn drain_spares_now(keep: usize) -> u64 {
+    let Some(pool) = SPARE_POOL.get() else {
+        return 0;
+    };
+    let (to_drop, garbage, dropped_bytes) = {
+        let Ok(mut st) = pool.state.try_lock() else {
+            return 0;
+        };
+        let garbage = std::mem::take(&mut st.garbage);
+        let mut total: usize = st.buckets.iter().map(|b| b.heaps.len()).sum();
+        let mut to_drop = Vec::new();
+        let mut dropped_bytes = 0u64;
+        while total > keep {
+            if let Some(b) = st
+                .buckets
+                .iter_mut()
+                .filter(|b| !b.heaps.is_empty())
+                .max_by_key(|b| (b.heaps.len(), is_rtds(b.spec)))
+                && let Some(h) = b.heaps.pop()
+            {
+                dropped_bytes = dropped_bytes.saturating_add(b.spec.size);
+                to_drop.push(h);
+                total -= 1;
+            } else {
+                break;
+            }
+        }
+        if dropped_bytes > 0 {
+            let _ = SPARE_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(dropped_bytes))
+            });
+        }
+        (to_drop, garbage, dropped_bytes)
+    };
+    drop(garbage);
+    drop(to_drop);
+    dropped_bytes
 }
 
 /// Wakes the spare-pool trimmer immediately when Windows commit pressure rises (`02-larpcity #123`).

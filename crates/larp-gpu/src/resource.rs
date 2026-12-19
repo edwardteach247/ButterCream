@@ -687,20 +687,41 @@ fn twin_texture(
     // `poolheap`'s sibling depth-twin heaps and avoiding synchronous zero-clears.
     const TWIN_COMMIT_HEAP_FLAGS: D3D12_HEAP_FLAGS = D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
     if texture.is_none() {
+        // SAFETY: `d` matches `D3D12_RESOURCE_DESC` layout (as in `one_plane_twin_desc`).
+        let plain_d = unsafe { std::ptr::from_ref(&d).cast::<D3D12_RESOURCE_DESC>().read() };
+        let est_bytes = crate::texheap::cached_alloc_bytes(host, &plain_d).unwrap_or(0);
+        let admission_res = crate::cardmem::admission::begin_unconditional(crate::hostmem::Place::Card, est_bytes);
         // SAFETY: the description has the host layout, as in `host_texture`;
         // the out pointer is ours.
-        let made = unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                TWIN_COMMIT_HEAP_FLAGS,
-                (&raw const d).cast(),
-                D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
-                None,
-                &mut texture,
-            )
-        };
-        if let Err(e) = made {
-            tracing::warn!(error = %e, desc = ?d, "no colour twin for a depth texture");
+        let made = crate::cardmem::commit::retry_d3d12_oom(
+            "resource::CreateCommittedResource(twin)",
+            est_bytes,
+            || {
+                let mut out: Option<ID3D12Resource> = None;
+                unsafe {
+                    host.device.CreateCommittedResource(
+                        &heap,
+                        TWIN_COMMIT_HEAP_FLAGS,
+                        (&raw const d).cast(),
+                        D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
+                        None,
+                        &mut out,
+                    )
+                }
+                .map(|()| out)
+            },
+        );
+        match made {
+            Ok(Some(t)) => {
+                if let Some(r) = admission_res {
+                    r.commit();
+                }
+                texture = Some(t);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, desc = ?d, "no colour twin for a depth texture");
+            }
         }
     }
     let Some(texture) = texture else {
@@ -784,21 +805,41 @@ fn alloc_depth_plane_twin(host: &crate::host::Host, d: ResourceDesc) -> Option<s
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
     };
-    let mut texture: Option<ID3D12Resource> = None;
     // SAFETY: `d` matches `D3D12_RESOURCE_DESC` layout (`flags == UNORDERED`, no RT/DS).
-    let made = unsafe {
-        host.device.CreateCommittedResource(
-            &heap,
-            TWIN_COMMIT_HEAP_FLAGS,
-            (&raw const d).cast(),
-            D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
-            None,
-            &mut texture,
-        )
+    let plain_d = unsafe { std::ptr::from_ref(&d).cast::<D3D12_RESOURCE_DESC>().read() };
+    let est_bytes = crate::texheap::cached_alloc_bytes(host, &plain_d).unwrap_or(0);
+    let admission_res = crate::cardmem::admission::begin_unconditional(crate::hostmem::Place::Card, est_bytes);
+    let made = crate::cardmem::commit::retry_d3d12_oom(
+        "resource::CreateCommittedResource(depth_plane_twin)",
+        est_bytes,
+        || {
+            let mut out: Option<ID3D12Resource> = None;
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &heap,
+                    TWIN_COMMIT_HEAP_FLAGS,
+                    (&raw const d).cast(),
+                    D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
+                    None,
+                    &mut out,
+                )
+            }
+            .map(|()| out)
+        },
+    );
+    let texture = match made {
+        Ok(Some(t)) => {
+            if let Some(r) = admission_res {
+                r.commit();
+            }
+            Some(t)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
+            None
+        }
     };
-    if let Err(e) = made {
-        tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
-    }
     texture.map(|texture| {
         crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
         crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
@@ -3512,42 +3553,66 @@ fn host_texture(
         } else {
             D3D12_HEAP_FLAG_NONE
         };
+        let est_bytes = crate::texheap::cached_alloc_bytes(host, &plain).unwrap_or(0);
+        let admission_res = crate::cardmem::admission::begin_unconditional(crate::hostmem::Place::Card, est_bytes);
         // SAFETY: a description of the host's layout, a clear value of the
         // same (format, then color or depth and stencil), the formats as
         // many as given; the out pointer is ours.
-        let mut made = unsafe {
-            device.CreateCommittedResource3(
-                &heap,
-                async_flag,
-                &commit_desc1,
-                D3D12_BARRIER_LAYOUT(state as i32),
-                commit_clear.as_ref().map(|v| std::ptr::from_ref(v).cast()),
-                None::<&ID3D12ProtectedResourceSession>,
-                (!formats.is_empty()).then_some(formats.as_slice()),
-                &mut texture,
-            )
-        };
+        let mut made: windows::core::Result<Option<ID3D12Resource>> =
+            crate::cardmem::commit::retry_d3d12_oom(
+                "resource::CreateCommittedResource3",
+                est_bytes,
+                || {
+                    let mut out: Option<ID3D12Resource> = None;
+                    unsafe {
+                        device.CreateCommittedResource3(
+                            &heap,
+                            async_flag,
+                            &commit_desc1,
+                            D3D12_BARRIER_LAYOUT(state as i32),
+                            commit_clear.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                            None::<&ID3D12ProtectedResourceSession>,
+                            (!formats.is_empty()).then_some(formats.as_slice()),
+                            &mut out,
+                        )
+                    }
+                    .map(|()| out)
+                },
+            );
         if async_flag != D3D12_HEAP_FLAG_NONE {
-            let queued = made.is_ok()
-                && texture
-                    .as_ref()
-                    .is_some_and(|t| crate::residency::enqueue_texture(&host.device, t));
+            let queued = made
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .is_some_and(|t| crate::residency::enqueue_texture(&host.device, t));
             if !queued {
-                texture = None;
                 // SAFETY: synchronous resident fallback when async residency is refused.
-                made = unsafe {
-                    device.CreateCommittedResource3(
-                        &heap,
-                        D3D12_HEAP_FLAG_NONE,
-                        &commit_desc1,
-                        D3D12_BARRIER_LAYOUT(state as i32),
-                        commit_clear.as_ref().map(|v| std::ptr::from_ref(v).cast()),
-                        None::<&ID3D12ProtectedResourceSession>,
-                        (!formats.is_empty()).then_some(formats.as_slice()),
-                        &mut texture,
-                    )
-                };
+                made = crate::cardmem::commit::retry_d3d12_oom(
+                    "resource::CreateCommittedResource3(sync)",
+                    est_bytes,
+                    || {
+                        let mut out: Option<ID3D12Resource> = None;
+                        unsafe {
+                            device.CreateCommittedResource3(
+                                &heap,
+                                D3D12_HEAP_FLAG_NONE,
+                                &commit_desc1,
+                                D3D12_BARRIER_LAYOUT(state as i32),
+                                commit_clear.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                                None::<&ID3D12ProtectedResourceSession>,
+                                (!formats.is_empty()).then_some(formats.as_slice()),
+                                &mut out,
+                            )
+                        }
+                        .map(|()| out)
+                    },
+                );
             }
+        }
+        if matches!(made, Ok(Some(_)))
+            && let Some(r) = admission_res
+        {
+            r.commit();
         }
         if let Some(t0) = t0 {
             let us = t0.elapsed().as_micros() as u64;
@@ -3565,7 +3630,7 @@ fn host_texture(
                 );
             }
         }
-        made.map(|()| texture)
+        made
     };
     let mut made = make(&casts);
     if !casts.is_empty() && !matches!(made, Ok(Some(_))) {
