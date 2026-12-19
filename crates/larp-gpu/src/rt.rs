@@ -12715,7 +12715,10 @@ fn record_jobs(
             unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
         }
     }
-    crate::cardzones::own(l, "layer: ray-tracing structure builds");
+    // Gate per-build zone splitting behind `cardzones::on()` (single relaxed byte load when off)
+    // so Release runs without `LARP_CARD_TIMES` / Tracy / PIX markers pay zero extra cost.
+    let card_zones_on = crate::cardzones::on();
+    let mut last_zone: Option<&'static str> = None;
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
     unsafe {
@@ -12911,6 +12914,17 @@ fn record_jobs(
                 pending_dest_entries.push((d_addr, d_end, is_top, cur_res_idx));
                 built_any = true;
             }
+            if card_zones_on {
+                let is_top = desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+                let is_update = (desc.Inputs.Flags.0
+                    & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0)
+                    != 0;
+                let zone = rt_build_zone_name(is_top, is_update);
+                if last_zone != Some(zone) {
+                    crate::cardzones::own(l, zone);
+                    last_zone = Some(zone);
+                }
+            }
             desc.ScratchAccelerationStructureData = s_addr;
             let info = slot.map(|(pb_idx, s)| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: sc.post_bufs[pb_idx as usize].1 + 8 * u64::from(s),
@@ -13011,6 +13025,17 @@ fn record_jobs(
     }
     drop(omm_pins);
     passes
+}
+
+#[inline]
+fn rt_build_zone_name(is_top: bool, is_update: bool) -> &'static str {
+    if is_update {
+        "layer: ray-tracing structure updates"
+    } else if is_top {
+        "layer: ray-tracing top-level builds"
+    } else {
+        "layer: ray-tracing bottom-level builds"
+    }
 }
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
@@ -16266,6 +16291,15 @@ mod live_parts_tests {
         }
         assert!(update_compatible((true, true, 0x01, geom_signature(true, 10, &[])), true, 0x21, geom_signature(true, 10, &[])));
         assert!(!update_compatible((true, true, 0x01, geom_signature(true, 10, &[])), true, 0x21, geom_signature(true, 11, &[])));
+    }
+
+    #[test]
+    fn rt_build_zone_name_splits_top_bottom_update() {
+        use super::rt_build_zone_name;
+        assert_eq!(rt_build_zone_name(true, false), "layer: ray-tracing top-level builds");
+        assert_eq!(rt_build_zone_name(false, false), "layer: ray-tracing bottom-level builds");
+        assert_eq!(rt_build_zone_name(false, true), "layer: ray-tracing structure updates");
+        assert_eq!(rt_build_zone_name(true, true), "layer: ray-tracing structure updates");
     }
 
     #[test]
