@@ -3300,7 +3300,6 @@ const BYTES_IN_HEAP_SAFE_REPLACEMENTS: &[u64] = &[
     0xadc5_c689_b055_2cc2, // foliage mesh (foliage_mesh_common.hlsli)
     0xb0e2_93b1_b8fa_5a77, // pixel
     0xb7a8_1f5b_96f4_ca93, // PBR meshlet
-    0xc3f6_5a5e_b6b8_cbb3, // pixel
     0xd9fc_b8a4_425f_c59b, // pixel
     0xe732_a8b4_bea4_c0dd, // DoF vertex
     0xf841_ad74_ec6e_7367, // ped mesh (ped_mesh_common.hlsli)
@@ -3636,7 +3635,7 @@ mod tests {
         let after = REFUSED.load(Relaxed);
         assert_eq!(after - before, 0, "compiled target/shader-replace had refused files");
         let quad_count = loaded.values().filter(|f| f.quad.is_some()).count();
-        assert_eq!(quad_count, 20, "expected all 20 pixel replacements to attach .quad.dxil");
+        assert_eq!(quad_count, 19, "expected all 19 pixel replacements to attach .quad.dxil");
         let ind_count = loaded.values().filter(|f| f.indirection.is_some()).count();
         assert!(ind_count >= 70, "expected >= 70 indirection variants, got {ind_count}");
         let intel_only_count = loaded.values().filter(|f| f.intel_only).count();
