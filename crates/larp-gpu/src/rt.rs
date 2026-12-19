@@ -470,6 +470,9 @@ pub(crate) struct Range {
     /// Number of live [`Structure`] owners referencing this range (separates COW
     /// multi-structure sharing from read-only keep-alive clones in `Live`/TLASes/lists).
     owners: std::sync::atomic::AtomicUsize,
+    /// Monotonic `scene_graph` `copy_offsets_id` last written into this instance-array
+    /// range (`0` = never written or invalidated by GPU `INSTANCES` fallback).
+    array_content_id: AtomicU64,
 }
 
 /// Exclusive/shared ownership handle of a [`Range`] stored in [`Structure::range`].
@@ -628,6 +631,7 @@ impl Pool {
             array,
             span: None,
             owners: std::sync::atomic::AtomicUsize::new(0),
+            array_content_id: AtomicU64::new(0),
         })
     }
 
@@ -7656,21 +7660,6 @@ fn job_from_header_into(
         if top {
             // 64-byte instance descriptions in title memory.
             let len = u64::from(count) * 64;
-            let copies_mark = copies_out.mark();
-            let hit = if let Some(cache) = shadow_cache.as_deref_mut() {
-                cache.find(at, len, copies_out, dir_pin, pin_on_miss)
-            } else {
-                find_shadow_uncached(at, len, copies_out)
-            };
-            let Some(hit) = hit else {
-                return refuse(Refusal::NoCopy);
-            };
-            let gpu = hit.gpu;
-            if gpu % 4 != 0 {
-                copies_out.truncate(copies_mark, shadow_cache.as_deref_mut());
-                return refuse(Refusal::Alignment);
-            }
-            job.instances = Some((gpu, (gpu & 15) as u32));
             // Title memory holds the descriptions as the CPU wrote them, which is
             // what the build reads, also when the ring member is a buffer the GPU
             // owns (its shader writes come after the build): not a stale read.
@@ -7686,15 +7675,22 @@ fn job_from_header_into(
                 && count <= scene_graph::MAX_INSTANCES
                 && (!writes_position_arrays() || enhanced_barriers());
             let scene_snap = if use_scene_graph {
+                let _zone = larp_tracy::zone!("rt::scene_capture");
                 scene_graph::GuestInstanceSnapshot::capture(at, count as usize)
             } else {
                 None
             };
             if let Some(snap) = scene_snap {
+                if at % 4 != 0 {
+                    return refuse(Refusal::Alignment);
+                }
+                // `record_jobs` consumes `job.scene_snapshot` directly without reading
+                // `job.instances`, avoiding `shadow_cache.find(...)` on the hot path.
+                job.instances = Some((0, 0));
                 if count <= SUBSET_MAX {
                     let mut addrs = Vec::with_capacity((count as usize).min(2048));
                     for inst in snap.as_slice() {
-                        let bottom = u64::from(inst[14]) | (u64::from(inst[15]) << 32);
+                        let bottom = u64::from(inst.0[14]) | (u64::from(inst.0[15]) << 32);
                         if bottom != 0 {
                             addrs.push(bottom);
                         }
@@ -7708,11 +7704,26 @@ fn job_from_header_into(
                 #[cfg(feature = "diagnostics")]
                 {
                     let keep_n = snap.len().min(MAX_SCAN as usize);
-                    job.described = snap.as_slice()[..keep_n].to_vec();
+                    job.described = snap.as_slice()[..keep_n].iter().map(|d| d.0).collect();
                 }
                 job.scene_snapshot = Some(snap);
                 return Some(job);
             }
+            let copies_mark = copies_out.mark();
+            let hit = if let Some(cache) = shadow_cache.as_deref_mut() {
+                cache.find(at, len, copies_out, dir_pin, pin_on_miss)
+            } else {
+                find_shadow_uncached(at, len, copies_out)
+            };
+            let Some(hit) = hit else {
+                return refuse(Refusal::NoCopy);
+            };
+            let gpu = hit.gpu;
+            if gpu % 4 != 0 {
+                copies_out.truncate(copies_mark, shadow_cache.as_deref_mut());
+                return refuse(Refusal::Alignment);
+            }
+            job.instances = Some((gpu, (gpu & 15) as u32));
             if count <= SUBSET_MAX {
                 let n = count as usize;
                 let extracted = TLAS_DESC_SCRATCH.with(|cell| {
@@ -9799,7 +9810,7 @@ fn can_coalesce_blas_builds(
     cur_jobs: usize,
     next_jobs: usize,
     pre_posts_len: usize,
-    next_seq: u64,
+    _next_seq: u64,
     min_waiter_target: Option<u64>,
 ) -> bool {
     same_pending
@@ -9807,7 +9818,7 @@ fn can_coalesce_blas_builds(
         && !next_has_top
         && cur_jobs + next_jobs <= MAX_COALESCED_BLAS_JOBS
         && pre_posts_len < u16::MAX as usize
-        && min_waiter_target.is_none_or(|t| next_seq <= t)
+        && min_waiter_target.is_none()
 }
 
 #[inline]
@@ -9833,8 +9844,9 @@ fn free_range_overlaps_jobs(from: u64, to: u64, jobs: &[Job]) -> bool {
 /// same `buildq::Pending` list (including across mixed `rehydrate` flags and
 /// strictly disjoint interleaved `Free*` entries, which hoist into `pre_frees`
 /// to execute strictly before `record_jobs`) into one `record_jobs` call.
-/// Stops immediately before any job beyond `st.min_waiter_target()`, any TLAS /
-/// `Copy` / overlapping `Free*`, or a different `Pending` list.
+/// Stops immediately whenever any waiter is sleeping (`!st.waiter_targets.is_empty()`),
+/// or before any TLAS / `Copy` / overlapping `Free*` / different `Pending` list so
+/// `wait_async_record` never stalls behind a 256-job mega-batch.
 fn pop_coalesced_record_job(st: &mut AsyncRecordState) -> Option<PoppedRecordJob> {
     let mut first = st.queue.pop_front()?;
     let mut pre_posts: Vec<Arc<PostBuild>> = Vec::new();
@@ -9852,15 +9864,15 @@ fn pop_coalesced_record_job(st: &mut AsyncRecordState) -> Option<PoppedRecordJob
             pre_posts.push(pb);
         }
         let first_has_top = jobs.iter().any(|j| j.top);
-        if !first_has_top {
-            let min_waiter = st.min_waiter_target();
+        let min_waiter = st.min_waiter_target();
+        if !first_has_top && min_waiter.is_none() {
             while jobs.len() < MAX_COALESCED_BLAS_JOBS {
                 let mut skip_frees = 0usize;
                 while let Some(item) = st.queue.get(skip_frees) {
                     let Some((f_from, f_to)) = free_payload_range(&item.payload) else {
                         break;
                     };
-                    if min_waiter.is_some_and(|t| item.seq > t) || free_range_overlaps_jobs(f_from, f_to, jobs) {
+                    if free_range_overlaps_jobs(f_from, f_to, jobs) {
                         skip_frees = usize::MAX;
                         break;
                     }
@@ -11430,14 +11442,18 @@ fn record_jobs(
         {
             let live = cached_live.get_or_insert_with(live);
             let (holds, ranges) = live.holds_for(job.referenced_blas.as_deref());
-            let Some(emitted) = scene_graph::emit_tlas_instances(
-                job.dest,
-                snap.as_slice(),
-                live.live_gen,
-                &live.table,
-                &live.offsets,
-                write_array,
-            ) else {
+            let Some(emitted) = ({
+                let _zone = larp_tracy::zone!("rt::scene_emit");
+                scene_graph::emit_tlas_instances(
+                    job.dest,
+                    snap.as_slice(),
+                    live.live_gen,
+                    &live.table,
+                    &live.offsets,
+                    write_array,
+                    array.as_ref().map(|a| a.at),
+                )
+            }) else {
                 continue;
             };
             let slab_res = emitted.slab_resource();
@@ -11451,49 +11467,57 @@ fn record_jobs(
             if let Some(ref arr) = array
                 && let Some(copy_off) = emitted.copy_offsets_slice_offset
             {
-                l.note_rt_write();
-                if compute
-                    && let Some(dl) = defer_list
-                {
-                    dl.note_rt_write();
-                }
-                l.mark_gpu_work();
-                if !pool_barriered || seen_arrays.contains(&arr.at) {
-                    // SAFETY: open list; `_pool` lives for `'static`.
+                let copy_needed = !emitted.copy_already_in_pool
+                    || seen_arrays.contains(&arr.at)
+                    || emitted.copy_offsets_id == 0
+                    || arr.array_content_id.load(Ordering::Acquire) != emitted.copy_offsets_id;
+                if copy_needed {
+                    l.note_rt_write();
+                    if compute
+                        && let Some(dl) = defer_list
+                    {
+                        dl.note_rt_write();
+                    }
+                    l.mark_gpu_work();
+                    if !pool_barriered || seen_arrays.contains(&arr.at) {
+                        // SAFETY: open list; `_pool` lives for `'static`.
+                        unsafe {
+                            rt_buffer_barriers(
+                                l,
+                                &[RawBufferBarrier::new(
+                                    &ready.copies._pool,
+                                    [
+                                        D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY,
+                                        D3D12_BARRIER_SYNC_COPY,
+                                    ],
+                                    [
+                                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                                            | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                                            | D3D12_BARRIER_ACCESS_COPY_DEST,
+                                        D3D12_BARRIER_ACCESS_COPY_DEST,
+                                    ],
+                                )],
+                            );
+                        }
+                        pool_barriered = true;
+                    }
+                    // SAFETY: open list; `_pool` and `slab_res` stay alive via `l.keep`/`l.hold`.
                     unsafe {
-                        rt_buffer_barriers(
-                            l,
-                            &[RawBufferBarrier::new(
-                                &ready.copies._pool,
-                                [
-                                    D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY,
-                                    D3D12_BARRIER_SYNC_COPY,
-                                ],
-                                [
-                                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                                        | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
-                                        | D3D12_BARRIER_ACCESS_COPY_DEST,
-                                    D3D12_BARRIER_ACCESS_COPY_DEST,
-                                ],
-                            )],
+                        l.list.CopyBufferRegion(
+                            &ready.copies._pool,
+                            arr.at,
+                            slab_res,
+                            copy_off,
+                            u64::from(job.count) * 4,
                         );
                     }
-                    pool_barriered = true;
+                    arr.array_content_id
+                        .store(emitted.copy_offsets_id, Ordering::Release);
+                    seen_arrays.push(arr.at);
+                    scene_pool_copied = true;
+                    POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
                 }
-                // SAFETY: open list; `_pool` and `slab_res` stay alive via `l.keep`/`l.hold`.
-                unsafe {
-                    l.list.CopyBufferRegion(
-                        &ready.copies._pool,
-                        arr.at,
-                        slab_res,
-                        copy_off,
-                        u64::from(job.count) * 4,
-                    );
-                }
-                seen_arrays.push(arr.at);
                 held_arrays.push(arr.clone());
-                scene_pool_copied = true;
-                POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
             }
             sc.tables.push((k, emitted.desc_gpu_va, holds, ranges));
             continue;
@@ -11544,6 +11568,9 @@ fn record_jobs(
             dl.note_rt_write();
         }
         if let Some(ref arr) = array {
+            if write_array {
+                arr.array_content_id.store(0, Ordering::Release);
+            }
             held_arrays.push(arr.clone());
         }
         #[cfg(feature = "diagnostics")]
@@ -11794,6 +11821,11 @@ fn record_jobs(
     let jobs_ptr = jobs.as_ptr();
     let jobs_len = jobs.len();
     let mut kept_overwritten: Vec<ReplacedKeep> = Vec::new();
+    let mut desc_res_idx: Vec<u32> = if jobs.len() > 1 {
+        Vec::with_capacity(jobs.len())
+    } else {
+        Vec::new()
+    };
     {
         // Keep `MAP` locked across contiguous title-allocated jobs in steady state,
         // releasing cleanly whenever sparse-span growth, lazy `post_build`, rehydrate
@@ -11801,6 +11833,7 @@ fn record_jobs(
         let mut batch_map: Option<std::sync::RwLockWriteGuard<'static, Option<StructureMap>>> = None;
         let mut polled_done: Option<u64> = None;
         let mut last_built_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut last_built_idx: u32 = 0;
         let mut last_span_ptr: usize = 0;
         'jobs: for (k, job) in jobs.iter_mut().enumerate() {
             if k + 4 < jobs_len {
@@ -12288,7 +12321,10 @@ fn record_jobs(
             let raw_ptr = resource.as_raw();
             if raw_ptr != last_built_ptr {
                 last_built_ptr = raw_ptr;
-                if !sc.built_ptrs.contains(&raw_ptr) {
+                if let Some(pos) = sc.built_ptrs.iter().position(|&p| p == raw_ptr) {
+                    last_built_idx = pos as u32;
+                } else {
+                    last_built_idx = sc.built_resources.len() as u32;
                     l.keep(&resource);
                     sc.built_ptrs.push(raw_ptr);
                     sc.built_resources.push(resource.clone());
@@ -12388,6 +12424,9 @@ fn record_jobs(
                 k,
                 at,
             ));
+            if jobs_len > 1 {
+                desc_res_idx.push(last_built_idx);
+            }
             let kind_idx = match (job.rehydrate, job.top, updating) {
                 (true, ..) => 0,
                 (_, true, _) => 1,
@@ -12628,13 +12667,23 @@ fn record_jobs(
         });
         let mut built_any = false;
         let built_resources = &sc.built_resources;
-        for ((desc, _, slot), &(at, need, dest_size)) in sc.descs.iter_mut().zip(&sc.scratch_at) {
+        let mut pending_dest_entries: Vec<(u64, u64, bool, u32)> = if multi_desc {
+            Vec::with_capacity(sc.descs.len())
+        } else {
+            Vec::new()
+        };
+        let mut target_res: Vec<u32> = Vec::new();
+        for (desc_i, ((desc, _, slot), &(at, need, dest_size))) in
+            sc.descs.iter_mut().zip(&sc.scratch_at).enumerate()
+        {
             let s_addr = match at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
             };
             if multi_desc {
                 let d_addr = desc.DestAccelerationStructureData;
+                let d_end = d_addr.saturating_add(dest_size);
+                let cur_res_idx = desc_res_idx[desc_i];
                 let is_top = desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
                 let force_all_now = force_all && built_any;
                 let hazard = batch_overlap_kind_bt(
@@ -12652,7 +12701,21 @@ fn record_jobs(
                 }
                 let need_dest = hazard.dest || hazard.top || hazard.bottom || force_all_now;
                 let need_scratch = hazard.scratch || force_all_now;
+                let mut did_scoped_dest_barrier = false;
+                let mut did_global_dest_barrier = false;
                 if need_dest || need_scratch {
+                    if need_dest && scoped && !built_resources.is_empty() {
+                        target_res.clear();
+                        for &(pe_s, pe_e, pe_top, pe_res) in &pending_dest_entries {
+                            let hit = force_all_now
+                                || (hazard.top && !pe_top)
+                                || (hazard.bottom && pe_top)
+                                || (hazard.dest && pe_s < d_end && d_addr < pe_e);
+                            if hit && !target_res.contains(&pe_res) {
+                                target_res.push(pe_res);
+                            }
+                        }
+                    }
                     if enhanced {
                         const RT_BUILD: D3D12_BARRIER_SYNC =
                             D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
@@ -12665,15 +12728,19 @@ fn record_jobs(
                         const UAV: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
                         if need_dest {
                             if scoped
-                                && !built_resources.is_empty()
+                                && !target_res.is_empty()
                                 && (!need_scratch || (scratch.is_some() && !has_title_scratch))
                             {
-                                let total = built_resources.len() + usize::from(need_scratch);
+                                let total = target_res.len() + usize::from(need_scratch);
                                 if total <= 8 {
                                     let mut stack = [std::mem::MaybeUninit::<RawBufferBarrier>::uninit(); 8];
                                     let mut n = 0usize;
-                                    for res in built_resources {
-                                        stack[n].write(RawBufferBarrier::new(res, [RT_BUILD, RT_BUILD], [RT_W, RT_RW]));
+                                    for &res_idx in &target_res {
+                                        stack[n].write(RawBufferBarrier::new(
+                                            &built_resources[res_idx as usize],
+                                            [RT_BUILD, RT_BUILD],
+                                            [RT_W, RT_RW],
+                                        ));
                                         n += 1;
                                     }
                                     if need_scratch
@@ -12691,9 +12758,12 @@ fn record_jobs(
                                     rt_buffer_barriers(l, slice);
                                 } else {
                                     let mut buf_barriers: Vec<RawBufferBarrier> = Vec::with_capacity(total);
-                                    for res in built_resources {
-                                        buf_barriers
-                                            .push(RawBufferBarrier::new(res, [RT_BUILD, RT_BUILD], [RT_W, RT_RW]));
+                                    for &res_idx in &target_res {
+                                        buf_barriers.push(RawBufferBarrier::new(
+                                            &built_resources[res_idx as usize],
+                                            [RT_BUILD, RT_BUILD],
+                                            [RT_W, RT_RW],
+                                        ));
                                     }
                                     if need_scratch
                                         && let Some((scratch_res, _)) = &scratch
@@ -12703,10 +12773,12 @@ fn record_jobs(
                                     }
                                     rt_buffer_barriers(l, &buf_barriers);
                                 }
+                                did_scoped_dest_barrier = true;
                             } else {
                                 let acc_before = if need_scratch { RT_W | UAV } else { RT_W };
                                 let acc_after = if need_scratch { RT_RW | UAV } else { RT_RW };
                                 rt_global_barrier(l, [RT_BUILD, RT_BUILD], [acc_before, acc_after]);
+                                did_global_dest_barrier = true;
                             }
                         } else if let Some((scratch_res, _)) = &scratch
                             && !has_title_scratch
@@ -12719,24 +12791,29 @@ fn record_jobs(
                             rt_global_barrier(l, [RT_BUILD, RT_BUILD], [UAV, UAV]);
                         }
                     } else if need_dest {
-                        if scoped && !built_resources.is_empty() {
+                        if scoped && !target_res.is_empty() {
                             let mut barriers: Vec<D3D12_RESOURCE_BARRIER> =
-                                Vec::with_capacity(built_resources.len() + 1);
-                            for res in built_resources {
-                                barriers.push(uav_barrier_for(res));
+                                Vec::with_capacity(target_res.len() + 1);
+                            for &res_idx in &target_res {
+                                barriers.push(uav_barrier_for(&built_resources[res_idx as usize]));
                             }
                             if need_scratch {
                                 if let Some((scratch_res, _)) = &scratch
                                     && !has_title_scratch
                                 {
                                     barriers.push(uav_barrier_for(scratch_res));
+                                    did_scoped_dest_barrier = true;
                                 } else {
                                     barriers.push(uav_barrier());
+                                    did_global_dest_barrier = true;
                                 }
+                            } else {
+                                did_scoped_dest_barrier = true;
                             }
                             l4.ResourceBarrier(&barriers);
                         } else {
                             l4.ResourceBarrier(&[uav_barrier()]);
+                            did_global_dest_barrier = true;
                         }
                     } else if let Some((scratch_res, _)) = &scratch
                         && !has_title_scratch
@@ -12746,6 +12823,24 @@ fn record_jobs(
                         l4.ResourceBarrier(&[uav_barrier()]);
                     }
                 }
+                if did_global_dest_barrier {
+                    pending_dest_entries.clear();
+                } else if did_scoped_dest_barrier {
+                    pending_dest_entries.retain(|e| !target_res.contains(&e.3));
+                    if !pending_dest_entries.is_empty() {
+                        // Re-seed `sc.active_dest` and top/bottom flags for surviving un-barriered
+                        // resources so subsequent builds overlapping them still emit a barrier.
+                        for &(pe_s, pe_e, pe_top, _) in &pending_dest_entries {
+                            sc.active_dest.insert(pe_s, pe_e.saturating_sub(pe_s));
+                            if pe_top {
+                                active_has_top = true;
+                            } else {
+                                active_has_bottom = true;
+                            }
+                        }
+                    }
+                }
+                pending_dest_entries.push((d_addr, d_end, is_top, cur_res_idx));
                 built_any = true;
             }
             desc.ScratchAccelerationStructureData = s_addr;
@@ -17440,10 +17535,10 @@ mod live_parts_tests {
         // TLAS in either batch stops coalescing so TOP_CACHE / TopKeepAlive publishes immediately.
         assert!(!can_coalesce_blas_builds(true, true, false, 1, 1, 0, 10, None));
         assert!(!can_coalesce_blas_builds(true, false, true, 1, 1, 0, 10, None));
-        // Active waiter allows coalescing builds up to its target seq (waking faster in 1 wave),
-        // and stops strictly before any job past the earliest waiter's target.
-        assert!(can_coalesce_blas_builds(true, false, false, 1, 1, 0, 10, Some(15)));
-        assert!(can_coalesce_blas_builds(true, false, false, 1, 1, 0, 15, Some(15)));
+        // Any active waiter stops coalescing immediately so `wait_async_record` never
+        // waits behind a 256-job mega-batch.
+        assert!(!can_coalesce_blas_builds(true, false, false, 1, 1, 0, 10, Some(15)));
+        assert!(!can_coalesce_blas_builds(true, false, false, 1, 1, 0, 15, Some(15)));
         assert!(!can_coalesce_blas_builds(true, false, false, 1, 1, 0, 16, Some(15)));
 
         // Disjoint Free* detection against accumulated BLAS jobs.
@@ -17520,27 +17615,48 @@ mod live_parts_tests {
         // seq 5: dynamic BLAS at 0x40000 (> waiter target 4) -> MUST stay queued!
         st.queue.push_back(mk_build(5, &p1, 0x40000, false));
 
+        // Active waiter stops coalescing immediately so seq 1 flushes on its own without
+        // hoisting or absorbing seq 2..=5.
+        let popped_wait = pop_coalesced_record_job(&mut st).expect("waiter wave");
+        assert_eq!(popped_wait.job.seq, 1);
+        assert!(popped_wait.pre_frees.is_empty());
+        assert_eq!(st.queue.len(), 4);
+        assert_eq!(st.queue.front().unwrap().seq, 2);
+
+        // Once waiters clear, disjoint FreeAt entries hoist into pre_frees and mixed-rehydrate
+        // pure-BLAS jobs coalesce on the same pending list.
+        st.waiter_targets.clear();
+        let popped_free = pop_coalesced_record_job(&mut st).expect("standalone free");
+        assert_eq!(popped_free.job.seq, 2);
+        st.queue.insert(
+            1,
+            AsyncRecordJob {
+                seq: 100,
+                ready: None,
+                payload: AsyncRecordPayload::FreeAt { at: 0x90000 },
+                post_dests: Vec::new(),
+            },
+        );
         let popped = pop_coalesced_record_job(&mut st).expect("wave 1");
-        assert_eq!(popped.job.seq, 4);
+        assert_eq!(popped.job.seq, 5);
         assert_eq!(popped.pre_frees.len(), 1);
-        assert_eq!(popped.pre_frees[0].seq, 2);
+        assert_eq!(popped.pre_frees[0].seq, 100);
         match popped.job.payload {
             AsyncRecordPayload::Builds { jobs, .. } => {
                 assert_eq!(jobs.len(), 3);
-                assert_eq!(jobs[0].dest, 0x10000);
-                assert!(!jobs[0].rehydrate);
-                assert_eq!(jobs[1].dest, 0x20000);
-                assert!(jobs[1].rehydrate);
-                assert_eq!(jobs[2].dest, 0x30000);
+                assert_eq!(jobs[0].dest, 0x20000);
+                assert!(jobs[0].rehydrate);
+                assert_eq!(jobs[1].dest, 0x30000);
+                assert!(!jobs[1].rehydrate);
+                assert_eq!(jobs[2].dest, 0x40000);
                 assert!(!jobs[2].rehydrate);
             }
             _ => panic!("expected Builds"),
         }
-        assert_eq!(st.queue.len(), 1);
-        assert_eq!(st.queue.front().unwrap().seq, 5);
+        assert!(st.queue.is_empty());
 
         // Next: overlapping FreeAt MUST stop coalescing and remain behind seq 5.
-        st.waiter_targets.clear();
+        st.queue.push_back(mk_build(5, &p1, 0x40000, false));
         st.queue.push_back(AsyncRecordJob {
             seq: 6,
             ready: None,

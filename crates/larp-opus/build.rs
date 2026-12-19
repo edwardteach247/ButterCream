@@ -104,7 +104,7 @@ fn main() {
             .define("HAVE_LRINTF", None)
             .define("HAVE_LRINT", None)
             .warnings(false)
-            .opt_level(2);
+            .opt_level(3);
         // Scrub local developer workspace paths from `libopus` C assert / `__FILE__`
         // strings (`W11E++-2`) so zero `C:\Users\...` paths leak into release binaries.
         if msvc && !b.get_compiler().is_like_clang_cl() {

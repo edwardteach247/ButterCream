@@ -254,6 +254,29 @@ impl ListState {
         true
     }
 
+    /// Like [`Self::discard_trailing_rt_barrier`], deriving `is_compute` directly from
+    /// `list.alloc_kind() == crate::allocators::COMPUTE` so freshly created
+    /// `buildq::COMPUTE` lists (before their first recycled `HostList::open`) are also
+    /// covered without modifying `Host::make_list`.
+    ///
+    /// # Caller contract
+    /// Same as [`Self::discard_trailing_rt_barrier`]: call ONLY on a dedicated
+    /// `buildq::COMPUTE` list (`!q.shared_host_compute`) immediately before `list.close()`
+    /// followed by a standalone `ExecuteCommandLists` + `ID3D12CommandQueue::Signal`.
+    #[allow(dead_code)]
+    pub(crate) fn discard_trailing_rt_barrier_on(list: &mut HostList) -> bool {
+        if !can_discard_trailing_rt(
+            list.alloc_kind() == crate::allocators::COMPUTE,
+            *list.loom.has_pending.get_mut(),
+            *list.loom.has_deferred_gfx.get_mut(),
+            list.loom.rt.has_held(),
+        ) {
+            return false;
+        }
+        list.loom.rt = super::rtpar::RtState::default();
+        true
+    }
+
     #[inline]
     fn sync_res_chains_flag(&self, p: &Pending) {
         let non_empty = !p.res_chains.is_empty();

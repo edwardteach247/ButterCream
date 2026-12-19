@@ -12115,7 +12115,18 @@ impl<K, V> Default for GenIndexMap<K, V> {
     }
 }
 
-impl<K: std::hash::Hash + Eq + Copy, V> GenIndexMap<K, V> {
+pub(crate) trait GenKey: Eq + Copy {
+    fn gen_hash_u64(self) -> u64;
+}
+
+impl GenKey for usize {
+    #[inline(always)]
+    fn gen_hash_u64(self) -> u64 {
+        ((self >> 6) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    }
+}
+
+impl<K: GenKey, V> GenIndexMap<K, V> {
     const EPOCH_MASK: u32 = 0xFFFF_0000;
 
     #[inline(always)]
@@ -12159,7 +12170,7 @@ impl<K: std::hash::Hash + Eq + Copy, V> GenIndexMap<K, V> {
         let mut next = vec![(0u32, 0u32); new_cap];
         const EPOCH_ONE_HI: u32 = 1u32 << 16;
         for (item_idx, (k, _)) in self.items.iter().enumerate() {
-            let h = gen_hash_u64(k);
+            let h = (*k).gen_hash_u64();
             let meta = EPOCH_ONE_HI | Self::tag_of(h);
             let mut i = (h as usize) & mask;
             while next[i].0 != 0 {
@@ -12184,7 +12195,7 @@ impl<K: std::hash::Hash + Eq + Copy, V> GenIndexMap<K, V> {
         debug_assert!(self.index.len().is_power_of_two());
         let mask = self.index.len() - 1;
         let epoch_hi = u32::from(self.epoch) << 16;
-        let h = gen_hash_u64(key);
+        let h = (*key).gen_hash_u64();
         let wanted = epoch_hi | Self::tag_of(h);
         let mut i = (h as usize) & mask;
         loop {
@@ -12215,7 +12226,7 @@ impl<K: std::hash::Hash + Eq + Copy, V> GenIndexMap<K, V> {
         debug_assert!(self.index.len().is_power_of_two());
         let mask = self.index.len() - 1;
         let epoch_hi = u32::from(self.epoch) << 16;
-        let h = gen_hash_u64(&key);
+        let h = key.gen_hash_u64();
         let wanted = epoch_hi | Self::tag_of(h);
         let mut i = (h as usize) & mask;
         loop {
@@ -12260,7 +12271,7 @@ impl<K: std::hash::Hash + Eq + Copy, V> GenIndexMap<K, V> {
     }
 }
 
-impl<K: std::hash::Hash + Eq + Copy, V> Reuse for GenIndexMap<K, V> {
+impl<K: GenKey, V> Reuse for GenIndexMap<K, V> {
     #[inline]
     fn reuse(&mut self) {
         let cap_bytes = self
@@ -25937,6 +25948,7 @@ impl Host {
         // Skip for `present_copy` (`own`) and empty no-GPU-work submissions so
         // they never fire redundant `ExecuteCommandLists` into a congested WDDM queue.
         let mut copy_tracker = CopyFenceTracker::new(self.copy_queued.load(Ordering::Acquire));
+        let mut slab_zeros_fence: u64 = 0;
         let mut dropped_submitted_after_kick = false;
         let early_readbacks = if crate::perf_flags::opt_copy_batch()
             && !own
@@ -26460,8 +26472,11 @@ impl Host {
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission (merged into `small_and_heap_send` when copy batching is ON).
         if !crate::perf_flags::opt_copy_batch() {
-            if crate::ownedslab::zeros_waiting() {
-                let _ = self.flush_slab_zeros(this_submission);
+            if crate::ownedslab::zeros_waiting()
+                && let Some(fence) = self.flush_slab_zeros(this_submission)
+            {
+                copy_tracker.note_required(fence);
+                slab_zeros_fence = slab_zeros_fence.max(fence);
             }
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
             self.pieces_send(this_submission);
@@ -26548,8 +26563,12 @@ impl Host {
         // do not re-flush future-frame background allocations here (which would
         // push `SLAB_ZEROS_FENCE` past `copy_tracker.trailing` and defeat C10-3
         // trailing copy-batch skipping).
-        if !crate::perf_flags::opt_copy_batch() && crate::ownedslab::zeros_waiting() {
-            let _ = self.flush_slab_zeros(this_submission);
+        if !crate::perf_flags::opt_copy_batch()
+            && crate::ownedslab::zeros_waiting()
+            && let Some(fence) = self.flush_slab_zeros(this_submission)
+        {
+            copy_tracker.note_required(fence);
+            slab_zeros_fence = slab_zeros_fence.max(fence);
         }
         let submit_zeros_after_send = crate::ownedslab::zeros_queued_on_thread();
         self.signal_copies();
@@ -26854,19 +26873,21 @@ impl Host {
                 // Behind every copy the copy queue was sent so far (or the
                 // highest prefix referenced by this submission when trailing
                 // waited `Reader`/`Ahead` batches touch only unreferenced
-                // tracked shadows). Always cover any `ownedslab` zero-fill
-                // flushed for this submission (`SLAB_ZEROS_FENCE`), and only
-                // flush late here if non-batched or if the submit thread itself
-                // allocated a reused slab slot after `small_and_heap_send` (never
-                // letting background future-frame allocations clobber C10-3
-                // trailing copy-batch skipping or add a 0-us GPU copy-queue stall).
+                // tracked shadows). Prior submissions' slab zeros are always
+                // `<= copy_tracker.floor` (acquired under `self.submitted`);
+                // any slab zero flushed by this submission in `early_copy_kick`
+                // / `small_and_heap_send` called `tracker.note_required`, and
+                // any late submit-thread slab zero flushed here updates
+                // `slab_zeros_fence` directly instead of reading global
+                // `SLAB_ZEROS_FENCE` (so foreign updates never defeat C10-3).
                 if (!crate::perf_flags::opt_copy_batch()
                     || crate::ownedslab::zeros_queued_on_thread() != submit_zeros_after_send)
                     && crate::ownedslab::zeros_waiting()
+                    && let Some(fence) = self.flush_slab_zeros(this_submission)
                 {
-                    let _ = self.flush_slab_zeros(this_submission);
+                    slab_zeros_fence = slab_zeros_fence.max(fence);
                 }
-                let copy_wait_limit = copy_wait_limit.max(SLAB_ZEROS_FENCE.load(Ordering::Acquire));
+                let copy_wait_limit = copy_wait_limit.max(slab_zeros_fence);
                 self.behind_copies_up_to(queue, copy_wait_limit);
                 self.behind_upload(queue);
                 let rt_tiles_wait = if has_rt_work {
@@ -27769,18 +27790,26 @@ impl HostList {
     }
 
     fn prepare_close(&self) {
-        self.leave_mesh_pipeline();
+        if self.mesh_bound.load(Ordering::Relaxed) {
+            self.leave_mesh_pipeline();
+        }
         crate::barriers::loom_work(self);
-        self.finalize_mdei_uploads();
+        if (self.cold_dirty.load(Ordering::Relaxed) & COLD_MDEI_RAW) != 0 {
+            self.finalize_mdei_uploads();
+        }
         crate::query::close(self);
-        self.card_budget_out();
+        if self.has_budget.load(Ordering::Relaxed) {
+            self.card_budget_out();
+        }
         // The fills held for the close (`crate::fillclose`), on the thread
         // that closes the list.
         if self.has_at_close.load(Ordering::Relaxed) && self.has_at_close.swap(false, Ordering::Relaxed) {
             self.deferred().at_close.run(true);
         }
         // After everything else the list records.
-        self.own_back();
+        if self.has_away.load(Ordering::Relaxed) || !crate::perf_flags::opt_list_reuse() {
+            self.own_back();
+        }
     }
 
     fn close_native(&self) {
@@ -27818,7 +27847,8 @@ impl HostList {
             return;
         };
         let pipe_count = (*cache.pipe_count.get_mut() as usize).min(PIPE_RING);
-        if pipe_count > 0 {
+        let keep_pipes = cfg!(feature = "diagnostics") || dred_on() || crate::hitch::enabled();
+        if pipe_count > 0 && keep_pipes {
             let mut deferred = self.deferred();
             let Deferred { pod_arena, pipe_ids, .. } = &mut *deferred;
             pipe_ids.clear_keep_cap();
@@ -31853,28 +31883,14 @@ impl HostList {
         slot: usize,
         cache_tag: Option<(&RecordCache, usize)>,
     ) -> bool {
-        let is_direct = shadow.has_direct();
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: `Shadow` is `#[repr(C, align(64))]`, so `ArcInner<Shadow>`'s
-        // strong/weak refcounts live on the preceding 64-byte line (`copy - 64`).
-        // `prefetchw` requests Exclusive/Modified ownership ahead of `Arc::clone`'s
-        // `LOCK XADD`, overlapping the RFO fill with `FastMutex::lock` and
-        // tagged `GenIndexMap` probing on first-time holds.
-        unsafe {
-            std::arch::asm!(
-                "prefetchw [{0}]",
-                in(reg) copy.wrapping_sub(std::mem::align_of::<crate::shadow::Shadow>()) as *const u8,
-                options(nostack, preserves_flags, readonly),
-            );
-        }
-        if is_direct {
-            shadow.prefetch_held();
-        }
         let mut deferred = self.deferred();
         // Only recording holds may populate `held_lately`. A replay hold
         // in `refresh_holds` is dropped when a closed list is re-executed.
-        // While holding `deferred`, `has_rebound` matches `deferred.rebound_from.is_some()`.
-        if self.has_rebound.load(Ordering::Relaxed) {
+        // While holding `deferred`, `has_rebound` matches `deferred.rebound_from.is_some()`,
+        // and `self.has_rebound == true` implies `REBOUND_LISTS_ACTIVE >= 1`.
+        if REBOUND_LISTS_ACTIVE.load(Ordering::Relaxed) != 0
+            && self.has_rebound.load(Ordering::Relaxed)
+        {
             let Some(first) = self.hold_copy_miss_replay(&mut deferred, shadow, copy) else {
                 return false;
             };
@@ -31886,9 +31902,25 @@ impl HostList {
             }
             return first;
         }
-        let (_, first) = deferred
-            .copies_held
-            .get_or_insert_with(copy, || self.note_shadow_held_with(shadow, is_direct));
+        let (_, first) = deferred.copies_held.get_or_insert_with(copy, || {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: `Shadow` is `#[repr(C, align(64))]`, so `ArcInner<Shadow>`'s
+            // strong/weak refcounts live on the preceding 64-byte line (`copy - 64`).
+            // Only prefetch for ownership (`prefetchw`) on a real `copies_held` miss
+            // right before `Arc::clone`'s `LOCK XADD`, avoiding wasted RFO traffic on hits.
+            unsafe {
+                std::arch::asm!(
+                    "prefetchw [{0}]",
+                    in(reg) copy.wrapping_sub(std::mem::align_of::<crate::shadow::Shadow>()) as *const u8,
+                    options(nostack, preserves_flags, readonly),
+                );
+            }
+            let is_direct = shadow.has_direct();
+            if is_direct {
+                shadow.prefetch_held();
+            }
+            self.note_shadow_held_with(shadow, is_direct)
+        });
         drop(deferred);
         if let Some((cache, t)) = cache_tag {
             lately_put_miss(&cache.held_lately, slot, t);

@@ -2893,19 +2893,24 @@ impl StageLookupCtx {
     }
 
     /// Read-only `STAGE_TLS` peek for lookahead prefetching of a raw transient
-    /// descriptor record's `(numbered_slot, kept_ptr)` without mutating `lru`.
-    /// Returns `None` for non-staged/constant/bytes/fast-skip entries so repeat
-    /// or zero-work entries never pull cold `Kept` lines into L1D.
+    /// descriptor record's `(numbered_slot, quick, kept_ptr)` without mutating
+    /// `lru`. Returns `None` for non-staged/constant/bytes/fast-skip entries so
+    /// repeat or zero-work entries never pull cold `Kept` lines into L1D, and
+    /// validates the exact kind rules used by [`quick_lookup_ctx`] so callers
+    /// can reuse the hit directly without re-probing `StageTlsCache`.
     #[cfg_attr(feature = "diagnostics", allow(dead_code))]
     #[inline(always)]
-    pub(crate) fn tls_peek_kept_for_raw(&self, w0: u64, w1: u64, w3_lo: u32) -> Option<(usize, *const Kept)> {
+    pub(crate) fn tls_peek_kept_for_raw(&self, w0: u64, w1: u64, w3_lo: u32) -> Option<(usize, Quick, *const Kept)> {
         if self.tls.is_null() || (w0 as u32) != super::VIEW_TAG {
             return None;
         }
         let i = (w0 >> 32) as u32;
         let generation = w1 as u32;
         let kind = generation >> KIND_SHIFT;
-        if kind == super::CONSTANT || (kind == PLACED && w3_lo == BYTES) || (kind == 0 && self.placed_active) {
+        let is_valid_tls_kind =
+            (kind == 0 && !self.placed_active && (w3_lo & KEPT_SLOT_MASK) != KEPT_SLOT)
+                || ((kind == PLACED || kind == MIP) && w3_lo == ENTRY);
+        if !is_valid_tls_kind {
             return None;
         }
         let words = u64::from(generation) << 32 | u64::from(i);
@@ -2915,7 +2920,9 @@ impl StageLookupCtx {
         if kept.is_null() || (flags & (OF_NOTHING | LIST_STEADY_TEX | FED_HELD_READ)) != 0 {
             return None;
         }
-        Some((self.numbered(index)?, kept))
+        let domain = if kind == 0 { DOMAIN_TABLE } else { DOMAIN_PLACED };
+        let quick = Quick::from_flags(index, flags, false, domain);
+        Some((self.numbered(index)?, quick, kept))
     }
 
     #[inline(always)]
@@ -3177,7 +3184,7 @@ impl StageTlsCache {
         self.put_quick_synced(words, index, flags);
     }
 
-    #[inline]
+    #[inline(never)]
     fn put_kept_synced(&mut self, words: u64, index: u32, flags: u32, kept: *const Kept) {
         if words == 0 {
             return;

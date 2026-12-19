@@ -1038,16 +1038,16 @@ unsafe fn table_written(t: &HeapEvents, of: &Instances) {
 ///   never overflows into high 32 bits)
 /// - high 32 bits: monotonic `epoch` incremented by every `Setting::new`
 ///   (`fetch_add(EPOCH_ONE | 1, SeqCst)`), wrapping cleanly at bit 64.
-// 128 cache-line-padded stripes = 8 KiB: stays L1D-resident while giving 4x
-// lower cross-core `LOCK XADD` invalidation / false-collision probability than
-// 32 stripes (2 KiB regressed `material_binding` refills 114.1 -> 119.3 PTI).
-const SETTER_STRIPES: usize = 128;
+// 64 cache-line-padded stripes = 4 KiB (1 page-aligned TLB page): halves
+// `SETTERS.stripes` dTLB footprint vs 128 stripes (8 KiB = 2 pages) while
+// keeping L1D residency and low cross-core `LOCK XADD` contention.
+const SETTER_STRIPES: usize = 64;
 const EPOCH_ONE: u64 = 1u64 << 32;
 
 #[repr(align(64))]
 struct SetterStripe(AtomicU64);
 
-#[repr(C)]
+#[repr(C, align(4096))]
 struct Setters {
     stripes: [SetterStripe; SETTER_STRIPES],
     waiters: AtomicUsize,
@@ -1064,7 +1064,7 @@ static SETTERS: Setters = Setters {
 
 #[inline(always)]
 fn setter_stripe(material: usize) -> usize {
-    ((material >> 4) ^ (material >> 11)) & (SETTER_STRIPES - 1)
+    ((material >> 6) ^ (material >> 13)) & (SETTER_STRIPES - 1)
 }
 
 /// A setter of the material's instances in flight on this thread, from
@@ -1373,9 +1373,12 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
     }
     #[cfg(not(feature = "diagnostics"))]
     {
+        if material == 0 || descriptor == 0 || !heapfeed::on() || !larp_recomp::render::material_bind_enabled() {
+            return material_binding_fallback_cold(material, ctx, descriptor);
+        }
         let stripe = &SETTERS.stripes[setter_stripe(material)].0;
-        // Start fetching `material`, `descriptor`, and `stripe` immediately so
-        // their L2/L3 latency overlaps with the enable checks below.
+        // Start fetching `material`, `descriptor`, and `stripe` only after
+        // the fast-out checks pass so disabled/null binds skip wasted TLB walks.
         #[cfg(target_arch = "x86_64")]
         // SAFETY: x86-64 guarantees SSE (`_mm_prefetch` is a non-faulting hint).
         unsafe {
@@ -1383,9 +1386,6 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
             _mm_prefetch(material as *const i8, _MM_HINT_T0);
             _mm_prefetch(descriptor as *const i8, _MM_HINT_T0);
             _mm_prefetch((stripe as *const AtomicU64).cast::<i8>(), _MM_HINT_T0);
-        }
-        if material == 0 || descriptor == 0 || !heapfeed::on() || !larp_recomp::render::material_bind_enabled() {
-            return material_binding_fallback_cold(material, ctx, descriptor);
         }
         // `Acquire` emits a plain `mov` on x86-64 while preventing LLVM from hoisting
         // `*(mat)` / `*(mat + 0x30)` ahead of the `before` epoch snapshot.
@@ -1403,7 +1403,6 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
             let buf_tbl = *(mat.add(0x30) as *const *const i8);
             _mm_prefetch(m0, _MM_HINT_T0);
             _mm_prefetch(buf_tbl, _MM_HINT_T0);
-            _mm_prefetch(buf_tbl.wrapping_add(64), _MM_HINT_T0);
         }
         // Fused single-pass bind + unstamped material announcement (eliminates double
         // walk of `mat -> shader -> handles` and `descriptor` bytecode stream).

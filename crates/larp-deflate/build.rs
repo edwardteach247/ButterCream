@@ -32,7 +32,7 @@ fn main() {
             lib.join("adler32.c"),
         ])
         .warnings(false)
-        .opt_level(2);
+        .opt_level(3);
     // MSVC leaves `_target_attribute("bmi2,bmi,lzcnt,ssse3")` empty unless
     // `/arch:AVX2` is passed, disabling BMI2 `shrx`/VEX in `deflate_decompress_bmi2`.
     if build.get_compiler().is_like_msvc() {

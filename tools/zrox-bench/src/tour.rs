@@ -20,6 +20,11 @@ pub enum CamMode {
     /// Smoothly moves camera + streaming focus from `pos` to `pos + delta`
     /// during `pan_s`, continuously triggering heavy city streaming loads.
     Glide(Vec3),
+    /// Ground-hugging street-level glide: smoothly moves camera + streaming
+    /// focus from `pos` to `pos + delta` while periodically raycasting the
+    /// street below (ignoring elevated tracks/rooftops) and looking near the
+    /// horizon down the boulevard.
+    StreetGlide(Vec3),
     /// Orbits 360 degrees around the scene/chaos center at radius `r` meters
     /// while keeping the camera aimed at the action.
     Orbit(f32),
@@ -80,6 +85,16 @@ fn parse_hm(s: &str) -> Option<(u32, u32)> {
 
 fn parse_cam_mode(s: &str) -> CamMode {
     let t = s.trim();
+    if let Some(rest) = t.strip_prefix("streetglide:").or_else(|| t.strip_prefix("STREETGLIDE:")) {
+        let mut it = rest.split(',');
+        if let (Some(x), Some(y), Some(z)) = (
+            it.next().and_then(parse_f32),
+            it.next().and_then(parse_f32),
+            it.next().and_then(parse_f32),
+        ) {
+            return CamMode::StreetGlide(Vec3::new(x, y, z));
+        }
+    }
     if let Some(rest) = t.strip_prefix("glide:").or_else(|| t.strip_prefix("GLIDE:")) {
         let mut it = rest.split(',');
         if let (Some(x), Some(y), Some(z)) = (
