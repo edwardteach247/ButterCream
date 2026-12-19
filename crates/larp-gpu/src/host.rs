@@ -2687,6 +2687,64 @@ struct GenSpans {
     spans: Spans,
 }
 
+/// `W12C-10a` (`67-moist-larp f5e5e89`, `moistman7`, GPL-3.0-or-later):
+/// Large mixed fed-heap copy batches (`512..=32768`, `<= 25%` non-dominant)
+/// pack dominant-destination writes as `(at << 16) | idx` (`u64`, 8 B/key vs
+/// 32 B tuple) in `scratch`, sort compactly, and restore full `(dst, at, end, idx)`
+/// tuples before overlap/coverage decisions. Returns `false` (leaving `items`
+/// unmodified) outside the bounds so the caller falls back to full tuple sort.
+fn sort_dominant_copy_items(
+    items: &mut [(usize, u64, u64, u32)],
+    scratch: &mut Vec<u64>,
+    get: &impl Fn(usize) -> (usize, u64, u64),
+) -> bool {
+    let n = items.len();
+    const LIMIT: usize = KEEP_BYTES / std::mem::size_of::<u64>();
+    if !(512..=LIMIT.min(u16::MAX as usize)).contains(&n) {
+        return false;
+    }
+    // Quick 3-point sample rejects heterogeneous batches before scanning all items.
+    let dst = items[n / 2].0;
+    if items[n / 4].0 != dst || items[n * 3 / 4].0 != dst {
+        return false;
+    }
+    let mut other = 0usize;
+    for &(to, at, _, _) in items.iter() {
+        other += usize::from(to != dst);
+        if (at >> 48) != 0 || other > n / 4 {
+            return false;
+        }
+    }
+    scratch.clear();
+    let dom = n - other;
+    let target_cap = dom.next_power_of_two().min(LIMIT);
+    if scratch.capacity() < target_cap {
+        scratch.reserve_exact(target_cap);
+    }
+    let mut head = 0usize;
+    for i in 0..n {
+        let (to, at, _, index) = items[i];
+        if to == dst {
+            scratch.push((at << 16) | u64::from(index));
+        } else {
+            items[head] = items[i];
+            head += 1;
+        }
+    }
+    scratch.sort_unstable();
+    items[..head].sort_unstable_by_key(|x| (x.0, x.1));
+    let first = items[..head].partition_point(|x| x.0 < dst);
+    let end = first + scratch.len();
+    items.copy_within(first..head, end);
+    for (item, &key) in items[first..end].iter_mut().zip(scratch.iter()) {
+        let idx = (key & u64::from(u16::MAX)) as u32;
+        let at = key >> 16;
+        let len = get(idx as usize).2;
+        *item = (dst, at, at.saturating_add(len), idx);
+    }
+    true
+}
+
 fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec<usize>> {
     if n == 0 {
         return Vec::new();
@@ -2749,7 +2807,9 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
         }
         // Sort by (buffer, start offset) so overlapping intervals on the same
         // buffer are contiguous connected components.
-        items.sort_unstable_by_key(|&(to, at, _, _)| (to, at));
+        if !sort_dominant_copy_items(items, scratch, &get) {
+            items.sort_unstable_by_key(|&(to, at, _, _)| (to, at));
+        }
 
         // 0 = dropped (covered by later copies), 1 = kept & disjoint, 2 = kept & clustered.
         state.clear();
@@ -2990,6 +3050,60 @@ mod copy_runs_tests {
             let case: Vec<(usize, u64, u64)> = (0..n).map(|i| (1, (i as u64) * 8, 8)).collect();
             assert_eq!(copy_runs_core(case.len(), |i| case[i]), copy_runs_ref(&case));
         }
+    }
+
+    #[test]
+    fn sort_dominant_copy_items_matches_full_sort_and_respects_bounds() {
+        let mut input: Vec<(usize, u64, u64)> = (0..1024u64)
+            .map(|i| {
+                let dst = match i % 32 {
+                    1 => 0,
+                    3 => usize::MAX,
+                    _ => 42,
+                };
+                (dst, (i * 317 % 1024) * 256, 128)
+            })
+            .collect();
+        // Add duplicate offsets, overlaps, and a 48-bit boundary offset.
+        input.extend_from_within(..61);
+        input.extend([
+            (42, 32, 129),
+            (42, 32, 100),
+            (42, (1u64 << 48) - 1, 131073),
+        ]);
+        let mut scratch = Vec::new();
+        for (at, expect_compact) in [((1u64 << 48) - 1, true), (1u64 << 48, false), (u64::MAX - 1, false)] {
+            input.last_mut().unwrap().1 = at;
+            let get = |i: usize| input[i];
+            let before: Vec<_> = input
+                .iter()
+                .enumerate()
+                .map(|(i, &(d, a, len))| (d, a, a.saturating_add(len), i as u32))
+                .collect();
+            let mut items = before.clone();
+            assert_eq!(sort_dominant_copy_items(&mut items, &mut scratch, &get), expect_compact);
+            if expect_compact {
+                assert!(items.is_sorted_by_key(|x| (x.0, x.1)));
+                items.sort_unstable_by_key(|x| x.3);
+            }
+            assert_eq!(items, before);
+            // Full copy_runs_core output must match reference even across dominant sort.
+            if at < (1u64 << 48) {
+                assert_eq!(copy_runs_core(input.len(), get), copy_runs_ref(&input));
+            }
+        }
+        // >25% non-dominant falls back cleanly without mutating items.
+        let non_dom: Vec<(usize, u64, u64)> = (0..600usize)
+            .map(|i| (if i % 3 == 0 { 99 } else { 42 }, (i as u64) * 64, 32))
+            .collect();
+        let before: Vec<_> = non_dom
+            .iter()
+            .enumerate()
+            .map(|(i, &(d, a, len))| (d, a, a.saturating_add(len), i as u32))
+            .collect();
+        let mut items = before.clone();
+        assert!(!sort_dominant_copy_items(&mut items, &mut scratch, &|i| non_dom[i]));
+        assert_eq!(items, before);
     }
 }
 
