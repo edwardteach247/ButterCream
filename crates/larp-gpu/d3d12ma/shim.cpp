@@ -28,7 +28,6 @@
 #include <mutex>
 #include <new>
 #include <tuple>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -98,10 +97,14 @@ static D3D12MA::ALLOCATION_FLAGS texheap_fit_strategy() {
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
 
-struct AllocInfoKey {
+// Exact field-wise key for per-device GetResourceAllocationInfo(0, 1, &desc) caching
+// (adapted from L3-vibox c7b4606d, GPL-3.0-or-later). Alignment is part of the key so
+// default (0) and 4 KiB (4096) probes stay strictly distinct.
+struct AllocKey {
+    UINT32 dimension;
+    UINT64 alignment;
     UINT64 width;
     UINT32 height;
-    UINT32 dimension;
     UINT16 depth_or_array;
     UINT16 mip_levels;
     UINT32 format;
@@ -109,30 +112,47 @@ struct AllocInfoKey {
     UINT32 sample_quality;
     UINT32 layout;
     UINT32 flags;
-
-    bool operator==(const AllocInfoKey& o) const {
-        return width == o.width && height == o.height && dimension == o.dimension &&
-               depth_or_array == o.depth_or_array && mip_levels == o.mip_levels &&
-               format == o.format && sample_count == o.sample_count &&
-               sample_quality == o.sample_quality && layout == o.layout && flags == o.flags;
-    }
 };
 
-struct AllocInfoKeyHash {
-    size_t operator()(const AllocInfoKey& k) const {
-        UINT64 h = 14695981039346656037ULL;
-        auto mix = [&](UINT64 v) {
-            h ^= v;
-            h *= 1099511628211ULL;
-        };
-        mix(k.width);
-        mix((static_cast<UINT64>(k.height) << 32) | k.dimension);
-        mix((static_cast<UINT64>(k.depth_or_array) << 48) | (static_cast<UINT64>(k.mip_levels) << 32) | k.format);
-        mix((static_cast<UINT64>(k.sample_count) << 32) | k.sample_quality);
-        mix((static_cast<UINT64>(k.layout) << 32) | k.flags);
-        return static_cast<size_t>(h ^ (h >> 33));
-    }
-};
+static inline AllocKey make_alloc_key(const D3D12_RESOURCE_DESC* d) noexcept {
+    AllocKey k = {};
+    k.dimension = static_cast<UINT32>(d->Dimension);
+    k.alignment = d->Alignment;
+    k.width = d->Width;
+    k.height = d->Height;
+    k.depth_or_array = d->DepthOrArraySize;
+    k.mip_levels = d->MipLevels;
+    k.format = static_cast<UINT32>(d->Format);
+    k.sample_count = d->SampleDesc.Count;
+    k.sample_quality = d->SampleDesc.Quality;
+    k.layout = static_cast<UINT32>(d->Layout);
+    k.flags = static_cast<UINT32>(d->Flags);
+    return k;
+}
+
+static inline bool alloc_key_eq(const AllocKey& a, const AllocKey& b) noexcept {
+    return a.dimension == b.dimension && a.alignment == b.alignment && a.width == b.width &&
+           a.height == b.height && a.depth_or_array == b.depth_or_array &&
+           a.mip_levels == b.mip_levels && a.format == b.format &&
+           a.sample_count == b.sample_count && a.sample_quality == b.sample_quality &&
+           a.layout == b.layout && a.flags == b.flags;
+}
+
+static inline UINT64 alloc_key_hash(const AllocKey& k) noexcept {
+    UINT64 h = 14695981039346656037ULL;
+    auto mix = [&](UINT64 v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    mix(k.width);
+    mix((static_cast<UINT64>(k.height) << 32) | k.format);
+    mix(k.alignment);
+    mix((static_cast<UINT64>(k.dimension) << 48) | (static_cast<UINT64>(k.depth_or_array) << 32) |
+        (static_cast<UINT64>(k.mip_levels) << 16) | k.layout);
+    mix((static_cast<UINT64>(k.flags) << 32) | (static_cast<UINT64>(k.sample_count) << 16) |
+        k.sample_quality);
+    return h ^ (h >> 33);
+}
 
 struct AllocInfoCached {
     D3D12_RESOURCE_ALLOCATION_INFO whole;
@@ -142,8 +162,15 @@ struct AllocInfoCached {
     bool has_tight;
 };
 
-static const size_t ALLOC_INFO_CACHE_CAP = 16384;
+static constexpr UINT32 ALLOC_CACHE_CAP = 4096;
+static constexpr UINT32 ALLOC_CACHE_MAX_LOAD = ALLOC_CACHE_CAP / 2;
 static const size_t TLS_INFO_SLOTS = 512;
+
+struct AllocSlot {
+    AllocKey key;
+    AllocInfoCached value;
+    bool occupied;
+};
 
 typedef int (*LarpMayGrowFn)(UINT64 block_bytes);
 
@@ -199,7 +226,10 @@ struct Heaps {
     bool sharded;
     bool tight_alignment;
     SRWLOCK info_lock;
-    std::unordered_map<AllocInfoKey, AllocInfoCached, AllocInfoKeyHash> info_cache;
+    UINT32 info_cache_used;
+    std::atomic<UINT64> alloc_cache_hits;
+    std::atomic<UINT64> alloc_cache_misses;
+    AllocSlot info_cache[ALLOC_CACHE_CAP];
 };
 
 // Direct `D3D12MA::Allocation` private-data ownership (Cycle 20):
@@ -370,7 +400,7 @@ static HRESULT allocate_in_pool_group(Heaps* heaps, PoolGroup group, const D3D12
 
 struct AllocInfoTlsEntry {
     const Heaps* heaps;
-    AllocInfoKey key;
+    AllocKey key;
     AllocInfoCached value;
 };
 
@@ -453,10 +483,9 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
     out->sharded = sharded;
     out->tight_alignment = probe_tight_alignment(device);
     InitializeSRWLock(&out->info_lock);
-    try {
-        out->info_cache.reserve(2048);
-    } catch (...) {
-    }
+    out->info_cache_used = 0;
+    out->alloc_cache_hits.store(0, std::memory_order_relaxed);
+    out->alloc_cache_misses.store(0, std::memory_order_relaxed);
     *heaps = out;
     return S_OK;
 }
@@ -465,6 +494,18 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
 // The host allows 4 KiB for a texture whose most detailed level is 64 KiB at most, and such a
 // texture with all its levels takes under 128 KiB; the device says whether one asked is allowed.
 static const UINT64 SMALL_MOST = 128 << 10;
+
+// DirectX-Headers exposes the COM return buffer explicitly on Windows GNU.
+static inline D3D12_RESOURCE_ALLOCATION_INFO raw_allocation_info(ID3D12Device* device,
+                                                                 const D3D12_RESOURCE_DESC* desc) {
+#if defined(_MSC_VER) || !defined(_WIN32)
+    return device->GetResourceAllocationInfo(0, 1, desc);
+#else
+    D3D12_RESOURCE_ALLOCATION_INFO out = {};
+    device->GetResourceAllocationInfo(&out, 0, 1, desc);
+    return out;
+#endif
+}
 
 // What `desc` takes placed on 4 KiB, where that is allowed and is less than `whole` (what it takes
 // at the default alignment): `desc` then names that alignment, as the placed texture's description
@@ -478,7 +519,7 @@ static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURC
         (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
         return false;
     desc->Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
-    const D3D12_RESOURCE_ALLOCATION_INFO on = device->GetResourceAllocationInfo(0, 1, desc);
+    const D3D12_RESOURCE_ALLOCATION_INFO on = raw_allocation_info(device, desc);
     if (on.SizeInBytes != UINT64_MAX && on.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT &&
         on.SizeInBytes < whole->SizeInBytes) {
         *whole = on;
@@ -504,7 +545,7 @@ static bool on_tight(ID3D12Device* device, const D3D12_RESOURCE_DESC* asked, UIN
     D3D12_RESOURCE_DESC cand = *asked;
     cand.Alignment = 0;
     cand.Flags = static_cast<D3D12_RESOURCE_FLAGS>(cand.Flags | LARP_TIGHT_ALIGNMENT_FLAG);
-    const D3D12_RESOURCE_ALLOCATION_INFO tight = device->GetResourceAllocationInfo(0, 1, &cand);
+    const D3D12_RESOURCE_ALLOCATION_INFO tight = raw_allocation_info(device, &cand);
     if (tight.SizeInBytes != UINT64_MAX && tight.SizeInBytes > 0 && tight.SizeInBytes <= block &&
         (tight.SizeInBytes % 4) == 0 && tight.Alignment > 0 &&
         (tight.Alignment & (tight.Alignment - 1)) == 0 && tight.SizeInBytes < best->SizeInBytes) {
@@ -514,70 +555,76 @@ static bool on_tight(ID3D12Device* device, const D3D12_RESOURCE_DESC* asked, UIN
     return false;
 }
 
-// Resolves `GetResourceAllocationInfo` for default alignment (and 4 KiB small
-// alignment when eligible), caching immutable device answers by exact shape
-// under a shared SRWLOCK to eliminate redundant D3D12 runtime/UMD crossings
-// across thousands of repeated streamed mip shapes.
+// Resolves `GetResourceAllocationInfo` using a lock-free TLS L1 cache backed by a
+// per-device flat 4096-slot open-addressing hash table (`ALLOC_CACHE_MAX_LOAD = 2048`):
+// zero heap-node allocations, shared-lock reads on L2 hits, unlocked driver queries
+// on misses, and bounded append-only exclusive insert of valid answers only (never
+// caches `UINT64_MAX` or `0`). Alignment is part of `AllocKey`, so default (`0`) and
+// explicit-alignment queries never alias.
 static bool cached_alloc_info(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
                               AllocInfoCached* out) {
-    if (asked->Alignment != 0) {
-        D3D12_RESOURCE_DESC desc = *asked;
-        out->whole = device->GetResourceAllocationInfo(0, 1, &desc);
-        if (out->whole.SizeInBytes == UINT64_MAX) return false;
-        out->small_4k = out->whole;
-        out->tight = out->whole;
-        out->has_small = false;
-        out->has_tight = false;
-        return true;
-    }
-    const AllocInfoKey key = {
-        asked->Width,
-        asked->Height,
-        static_cast<UINT32>(asked->Dimension),
-        asked->DepthOrArraySize,
-        asked->MipLevels,
-        static_cast<UINT32>(asked->Format),
-        asked->SampleDesc.Count,
-        asked->SampleDesc.Quality,
-        static_cast<UINT32>(asked->Layout),
-        static_cast<UINT32>(asked->Flags),
-    };
+    const AllocKey key = make_alloc_key(asked);
+    const UINT64 hash = alloc_key_hash(key);
     // Lock-free per-thread L1 direct-mapped cache in front of `info_lock`
     // (`LARP_TEXHEAP_FAST=cache` / LarpCeption f23fa82, NoxVI / REA): eliminates
     // cross-thread SRWLOCK atomic traffic across streaming/detile workers.
-    const size_t tls_idx = AllocInfoKeyHash{}(key) & (TLS_INFO_SLOTS - 1);
+    const size_t tls_idx = static_cast<size_t>(hash) & (TLS_INFO_SLOTS - 1);
     AllocInfoTlsEntry& tls_slot = tls_info_cache[tls_idx];
-    if (tls_slot.heaps == heaps && tls_slot.key == key) {
+    if (tls_slot.heaps == heaps && alloc_key_eq(tls_slot.key, key)) {
         *out = tls_slot.value;
-        return out->whole.SizeInBytes != UINT64_MAX;
+        heaps->alloc_cache_hits.fetch_add(1, std::memory_order_relaxed);
+        return out->whole.SizeInBytes != UINT64_MAX && out->whole.SizeInBytes > 0;
     }
+
+    const UINT32 mask = ALLOC_CACHE_CAP - 1;
+    const UINT32 start = static_cast<UINT32>(hash) & mask;
     AcquireSRWLockShared(&heaps->info_lock);
-    auto it = heaps->info_cache.find(key);
-    if (it != heaps->info_cache.end()) {
-        *out = it->second;
-        ReleaseSRWLockShared(&heaps->info_lock);
-        tls_slot.heaps = heaps;
-        tls_slot.key = key;
-        tls_slot.value = *out;
-        return out->whole.SizeInBytes != UINT64_MAX;
+    for (UINT32 step = 0; step < ALLOC_CACHE_CAP; ++step) {
+        const AllocSlot& slot = heaps->info_cache[(start + step) & mask];
+        if (!slot.occupied) break;
+        if (alloc_key_eq(slot.key, key)) {
+            const AllocInfoCached hit = slot.value;
+            ReleaseSRWLockShared(&heaps->info_lock);
+            tls_slot.heaps = heaps;
+            tls_slot.key = key;
+            tls_slot.value = hit;
+            *out = hit;
+            heaps->alloc_cache_hits.fetch_add(1, std::memory_order_relaxed);
+            return hit.whole.SizeInBytes != UINT64_MAX && hit.whole.SizeInBytes > 0;
+        }
     }
     ReleaseSRWLockShared(&heaps->info_lock);
 
+    heaps->alloc_cache_misses.fetch_add(1, std::memory_order_relaxed);
     D3D12_RESOURCE_DESC desc = *asked;
     AllocInfoCached computed = {};
-    computed.whole = device->GetResourceAllocationInfo(0, 1, &desc);
-    if (computed.whole.SizeInBytes == UINT64_MAX) return false;
+    computed.whole = raw_allocation_info(device, &desc);
+    if (computed.whole.SizeInBytes == UINT64_MAX || computed.whole.SizeInBytes == 0) return false;
     computed.small_4k = computed.whole;
     computed.tight = computed.whole;
-    // When Agility SDK tight alignment is supported, probe it first against `whole`:
-    // tight alignment is always <= 4 KiB alignment, so skipping `on_4k` when `on_tight`
-    // succeeds cuts cold-shape `GetResourceAllocationInfo` calls from 3 -> 2.
-    computed.has_tight = heaps->tight_alignment && on_tight(device, asked, heaps->block, &computed.whole, &computed.tight);
-    computed.has_small = !computed.has_tight && on_4k(device, &desc, &computed.small_4k);
+    if (asked->Alignment == 0) {
+        // When Agility SDK tight alignment is supported, probe it first against `whole`:
+        // tight alignment is always <= 4 KiB alignment, so skipping `on_4k` when `on_tight`
+        // succeeds cuts cold-shape `GetResourceAllocationInfo` calls from 3 -> 2.
+        computed.has_tight = heaps->tight_alignment && on_tight(device, asked, heaps->block, &computed.whole, &computed.tight);
+        computed.has_small = !computed.has_tight && on_4k(device, &desc, &computed.small_4k);
+    }
 
     AcquireSRWLockExclusive(&heaps->info_lock);
-    if (heaps->info_cache.size() < ALLOC_INFO_CACHE_CAP) {
-        heaps->info_cache.emplace(key, computed);
+    if (heaps->info_cache_used < ALLOC_CACHE_MAX_LOAD) {
+        for (UINT32 step = 0; step < ALLOC_CACHE_CAP; ++step) {
+            AllocSlot& slot = heaps->info_cache[(start + step) & mask];
+            if (!slot.occupied) {
+                slot.key = key;
+                slot.value = computed;
+                slot.occupied = true;
+                heaps->info_cache_used += 1;
+                break;
+            }
+            if (alloc_key_eq(slot.key, key)) {
+                break;
+            }
+        }
     }
     ReleaseSRWLockExclusive(&heaps->info_lock);
     tls_slot.heaps = heaps;
@@ -611,7 +658,7 @@ extern "C" UINT64 larp_d3d12ma_alloc_bytes(Heaps* heaps, ID3D12Device* device, c
             }
         }
     }
-    const D3D12_RESOURCE_ALLOCATION_INFO info = device->GetResourceAllocationInfo(0, 1, desc);
+    const D3D12_RESOURCE_ALLOCATION_INFO info = raw_allocation_info(device, desc);
     return info.SizeInBytes == UINT64_MAX ? 0 : info.SizeInBytes;
 }
 
@@ -1061,4 +1108,20 @@ extern "C" BOOL larp_d3d12ma_drain_pool(Heaps* heaps, UINT32 pool, UINT64 heap, 
         return FALSE;
     }
     return heaps->pools[pool]->LarpDrain(heap, taken);
+}
+
+extern "C" void larp_d3d12ma_alloc_cache_stats(Heaps* heaps, UINT64* hits, UINT64* misses, UINT32* entries) {
+    if (!heaps) {
+        if (hits) *hits = 0;
+        if (misses) *misses = 0;
+        if (entries) *entries = 0;
+        return;
+    }
+    if (hits) *hits = heaps->alloc_cache_hits.load(std::memory_order_relaxed);
+    if (misses) *misses = heaps->alloc_cache_misses.load(std::memory_order_relaxed);
+    if (entries) {
+        AcquireSRWLockShared(&heaps->info_lock);
+        *entries = heaps->info_cache_used;
+        ReleaseSRWLockShared(&heaps->info_lock);
+    }
 }
