@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+mod crashed;
 mod hydrate;
 #[path = "measured.rs"]
 mod measured;
@@ -127,6 +128,9 @@ pub(super) fn out_of_memory(error: &windows::core::Error) -> bool {
 /// keeping the refusal, and stops making graphics pipelines nothing has
 /// asked for while commit is low.
 pub(super) fn note_graphics_error(error: &windows::core::Error) {
+    if super::blobs::device_lost(error.code()) {
+        note_compile_device_lost();
+    }
     if out_of_memory(error) {
         OUT_OF_MEMORY.set(true);
         slash_dynamic_worker_limit();
@@ -677,6 +681,81 @@ fn used_at_start() -> &'static HashSet<String> {
     })
 }
 
+/// The card's use, in tenths of its budget, past which no more warm-start
+/// graphics pipelines are kept resident: the rest are released to disk and
+/// loaded on demand (`60-vodka-rdna` `f48ed06` + `3c740bc`).
+///
+/// Each kept host pipeline's code lives in card memory outside any pool tracked
+/// by `cardmem`, so an ever-growing `used-pipelines.txt` can crowd out streamed
+/// world textures on 8-12 GB cards and trigger `0x887A0006` on warm starts.
+/// Six tenths leaves streamed world copies a fifth of budget under their 8/10 cap.
+const PRELOAD_CARD_TENTHS: u64 = 6;
+const PRELOAD_CARD_SAMPLE_STRIDE: u64 = 32;
+
+/// Whether the card's `(budget, used)` leaves room to keep another warm-start
+/// preloaded pipeline resident ([`PRELOAD_CARD_TENTHS`]). With no figures (or
+/// an uninitialized zero budget), it does.
+fn card_allows_preload(card: Option<(u64, u64)>) -> bool {
+    match card {
+        Some((budget, used)) if budget > 0 => used <= budget / 10 * PRELOAD_CARD_TENTHS,
+        _ => true,
+    }
+}
+
+struct PreloadCardGuard {
+    checks: AtomicU64,
+    stopped: AtomicBool,
+    skipped: AtomicU64,
+}
+
+impl PreloadCardGuard {
+    const fn new() -> Self {
+        Self {
+            checks: AtomicU64::new(0),
+            stopped: AtomicBool::new(false),
+            skipped: AtomicU64::new(0),
+        }
+    }
+
+    fn allows(&self, sample: impl FnOnce() -> Option<(u64, u64)>) -> bool {
+        if self.stopped.load(Ordering::Relaxed) {
+            self.skipped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if self.checks.fetch_add(1, Ordering::Relaxed).is_multiple_of(PRELOAD_CARD_SAMPLE_STRIDE) {
+            let card = sample();
+            if !card_allows_preload(card) {
+                if !self.stopped.swap(true, Ordering::Relaxed) {
+                    let (budget_mb, used_mb) = card.map_or((0, 0), |(b, u)| (b >> 20, u >> 20));
+                    tracing::info!(
+                        card_used_mb = used_mb,
+                        card_budget_mb = budget_mb,
+                        ceiling_mb = (budget_mb / 10) * PRELOAD_CARD_TENTHS,
+                        "pipelines: card memory reached the preload ceiling; the remaining preloads load on demand"
+                    );
+                }
+                self.skipped.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+        }
+        true
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+
+    fn skipped(&self) -> u64 {
+        self.skipped.load(Ordering::Relaxed)
+    }
+}
+
+static PRELOAD_CARD: PreloadCardGuard = PreloadCardGuard::new();
+
+fn preload_card_allows() -> bool {
+    PRELOAD_CARD.allows(|| crate::cardmem::figures().map(|f| (f.budget, f.used)))
+}
+
 fn should_keep_resident(key: &str, computes: bool) -> bool {
     !computes && used_at_start().contains(key)
 }
@@ -896,7 +975,7 @@ impl Pending {
             return;
         }
         // The driver's compiler crashed on this pipeline before: never made.
-        if is_bad_key(&self.key) {
+        if is_bad_key(&self.key) || crashed::is_listed(&self.key) {
             SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(
                 pipeline = %self.key,
@@ -928,7 +1007,7 @@ impl Pending {
             }
             let _admit = super::drivercomp::admit(self.demand());
             let _in_flight = InFlight::begin(&self.key, &self.shaders, cached_on_disk);
-            match &self.base {
+            crashed::guard_making(&self.key, &self.shaders, || match &self.base {
                 None => {
                     let graphics = self
                         .graphics
@@ -945,14 +1024,14 @@ impl Pending {
                     }
                     made
                 }
-            }
+            })
         };
         // A graphics pipeline nothing has asked for is made only for its
         // blob (released below), so not at all when its blob is there
         // already (`super::blobs::unless_on_disk` / `super::manifest`).
         OUT_OF_MEMORY.set(false);
         let offline = OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
-        let resident = !offline && self.keep_resident.load(Ordering::Relaxed);
+        let resident = !offline && self.keep_resident.load(Ordering::Relaxed) && preload_card_allows();
         let lazy = self.lazy.load(Ordering::Relaxed);
         let retain_compute = self.computes() && !lazy && keep_compute(&self.key);
         let warming = !retain_compute && !resident && self.asked.load(Ordering::Relaxed) == u64::MAX;
@@ -1045,8 +1124,9 @@ impl Pending {
         }
         let compute = made.is_some() && self.computes() && !self.lazy.load(Ordering::Relaxed);
         let retain_compute = compute && keep_compute(&self.key);
+        let resident_keep = resident && !PRELOAD_CARD.is_stopped();
         let keep = !offline
-            && (made.is_none() || retain_compute || resident || {
+            && (made.is_none() || retain_compute || resident_keep || {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                 let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
                 if !asked {
@@ -3177,6 +3257,7 @@ fn start_post_warm_prebind() {
                         && !p.keep_resident.load(Ordering::Relaxed)
                         && (!blocking_only || !p.is_async_geometry() || p.base.is_some())
                         && !is_bad_key(p.key())
+                        && !crashed::is_listed(p.key())
                         && super::manifest::expected(p.key(), p.entry_scope())
                             .as_deref()
                             .is_some_and(super::blobs::has_blob_on_disk)
@@ -3201,6 +3282,9 @@ fn start_post_warm_prebind() {
         let wait_hi: u64 = if blocking_only { 2 } else { 128 };
         let mut promoted = 0usize;
         for p in candidates {
+            if PRELOAD_CARD.is_stopped() || !preload_card_allows() {
+                break;
+            }
             if crate::host::available_physical_ram().is_some_and(|avail| avail < min_free_ram) {
                 break;
             }
@@ -3320,7 +3404,7 @@ fn listed() {
         });
         if promote_siblings && !used_shader_sets.is_empty() {
             for (sig, p) in sibling_candidates {
-                if kept_resident_total >= cap {
+                if kept_resident_total >= cap || PRELOAD_CARD.is_stopped() {
                     break;
                 }
                 if !p.keep_resident.load(Ordering::Relaxed) && used_shader_sets.contains(&sig) {
@@ -3418,6 +3502,9 @@ pub(super) fn precompile(used_only: bool) -> Result<u64, &'static str> {
         std::thread::sleep(Duration::from_millis(20));
     }
     super::blobs::finish_offline_writes()?;
+    if !crate::host::lost() {
+        note_world_entered_for_tdr();
+    }
     report_warmup(started);
     Ok(FINISHED.load(Ordering::Relaxed))
 }
@@ -3746,6 +3833,7 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 pub fn wait_until_all_made() {
     PHASES_DONE.store(true, Ordering::Release);
     if !WORLD_ENTERED.swap(true, Ordering::AcqRel) {
+        note_world_entered_for_tdr();
         wake_workers_after_hold();
     }
     if !waits() {
@@ -4246,6 +4334,8 @@ fn progress() {
                             loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                             skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                             created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+                            preload_card_stopped = PRELOAD_CARD.is_stopped(),
+                            preload_card_skipped = PRELOAD_CARD.skipped(),
                             "pipelines: every queued one is made, the title gets its input"
                         );
                         if measured::enabled() {
@@ -4268,11 +4358,18 @@ fn progress() {
                 }
             }
             let hold_now = HOLD.load(Ordering::Relaxed);
+            if !WORLD_ENTERED.load(Ordering::Acquire)
+                && crate::host::lost()
+                && (BUSY.load(Ordering::Relaxed) > 0 || WAITING.load(Ordering::Relaxed) > 0)
+            {
+                note_compile_device_lost();
+            }
             if !hold_now
                 && !WORLD_ENTERED.load(Ordering::Relaxed)
                 && crate::hitch::world_frames_drawn() > 0
                 && !WORLD_ENTERED.swap(true, Ordering::AcqRel)
             {
+                note_world_entered_for_tdr();
                 wake_workers_after_hold();
             }
             static OPENING_RECORDED: AtomicBool = AtomicBool::new(false);
@@ -4787,7 +4884,9 @@ impl Queue {
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
-        if prev >= priority {
+        // A worker may have released the pipeline since `queue()` checked `warmed`
+        // (`60-vodka-rdna` `ed80814` / `c69fa9d`).
+        if prev >= priority || (priority == QUEUED && p.warmed.load(Ordering::Relaxed)) {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
@@ -5189,6 +5288,127 @@ fn should_offload_worker_now(holding: bool, boot_prio: bool, priority_only: bool
     !holding && !boot_prio && !priority_only
 }
 
+/// Pipeline compiler worker cap on the run after a pre-world GPU loss / TDR
+/// while compiling pipelines (`62-linkoarts` `65be3a3`, `W11E++-1`). Restores
+/// to normal worker counts once a subsequent run reaches the world.
+const CAUTIOUS_WORKERS: usize = 2;
+const COMPILE_TDR_FILE: &str = "compile-tdr.txt";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CompileTdrState {
+    lost_while_building: bool,
+    in_world: bool,
+}
+
+impl CompileTdrState {
+    fn render(self) -> String {
+        format!(
+            "compile-tdr=1\nlost_while_building={}\nin_world={}\n",
+            u8::from(self.lost_while_building),
+            u8::from(self.in_world),
+        )
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let mut lines = text.lines();
+        if lines.next()?.trim() != "compile-tdr=1" {
+            return None;
+        }
+        let mut out = Self::default();
+        let mut seen = 0u8;
+        for line in lines {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let on = v.trim() == "1";
+            match k.trim() {
+                "lost_while_building" => {
+                    out.lost_while_building = on;
+                    seen |= 1;
+                }
+                "in_world" => {
+                    out.in_world = on;
+                    seen |= 2;
+                }
+                _ => {}
+            }
+        }
+        (seen == 3).then_some(out)
+    }
+}
+
+fn write_compile_tdr_state(dir: &std::path::Path, state: CompileTdrState) {
+    let path = dir.join(COMPILE_TDR_FILE);
+    let tmp = dir.join(format!("{COMPILE_TDR_FILE}.{}.tmp", std::process::id()));
+    let text = state.render();
+    let ok = std::fs::write(&tmp, &text)
+        .and_then(|()| std::fs::rename(&tmp, &path))
+        .or_else(|_| {
+            let _ = std::fs::remove_file(&tmp);
+            std::fs::write(&path, &text)
+        });
+    if let Err(e) = ok {
+        tracing::debug!(file = %path.display(), error = %e, "pipelines: failed to write compile-tdr.txt");
+    }
+}
+
+/// Whether the previous run lost the GPU while compiling pipelines before the
+/// world (`compile-tdr.txt`), sampled once at worker startup before any writes.
+fn previous_lost_while_building() -> bool {
+    static PREVIOUS: OnceLock<bool> = OnceLock::new();
+    *PREVIOUS.get_or_init(|| {
+        super::blobs::dir()
+            .and_then(|dir| std::fs::read_to_string(dir.join(COMPILE_TDR_FILE)).ok())
+            .and_then(|text| CompileTdrState::parse(&text))
+            .is_some_and(|s| s.lost_while_building && !s.in_world)
+    })
+}
+
+/// Records a pre-world GPU device loss while pipelines are compiling so the
+/// next launch throttles compiler workers to [`CAUTIOUS_WORKERS`].
+fn note_compile_device_lost() {
+    static NOTED: AtomicBool = AtomicBool::new(false);
+    if WORLD_ENTERED.load(Ordering::Acquire) || NOTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = previous_lost_while_building();
+    if let Some(dir) = super::blobs::dir() {
+        write_compile_tdr_state(dir, CompileTdrState { lost_while_building: true, in_world: false });
+        tracing::warn!(
+            cautious_workers = CAUTIOUS_WORKERS,
+            "pipelines: GPU device lost while compiling pre-world; next run will throttle compiler workers to {CAUTIOUS_WORKERS} until the world loads"
+        );
+    }
+}
+
+/// Marks that this run reached the world cleanly, clearing any prior pre-world
+/// compile-TDR throttle so the next run restores normal worker counts.
+fn note_world_entered_for_tdr() {
+    static CLEARED: AtomicBool = AtomicBool::new(false);
+    if CLEARED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let was_cautious = previous_lost_while_building();
+    if let Some(dir) = super::blobs::dir()
+        && (was_cautious || dir.join(COMPILE_TDR_FILE).exists())
+    {
+        write_compile_tdr_state(dir, CompileTdrState { lost_while_building: false, in_world: true });
+    }
+}
+
+/// Applies the [`CAUTIOUS_WORKERS`] cap when the previous run TDR'd while
+/// compiling pipelines pre-world, unless the user explicitly configured workers.
+fn apply_cautious_workers(
+    in_play: usize,
+    startup: usize,
+    explicit_workers: bool,
+    lost_while_building: bool,
+) -> (usize, usize) {
+    if !explicit_workers && lost_while_building {
+        (in_play.min(CAUTIOUS_WORKERS), startup.min(CAUTIOUS_WORKERS))
+    } else {
+        (in_play, startup)
+    }
+}
+
 static IN_PLAY_WORKERS: AtomicUsize = AtomicUsize::new(2);
 
 /// Starts the workers ([`worker_count`]) plus the dedicated `urgent-blob`
@@ -5198,8 +5418,6 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         guard_start();
         let mut running = false;
-        let in_play = worker_count();
-        IN_PLAY_WORKERS.store(in_play, Ordering::Relaxed);
         let logical = crate::cpus::usable();
         let explicit_workers = std::env::var_os("LARP_PIPELINE_WORKERS")
             .or_else(|| std::env::var_os("LARP_PRELOAD_THREADS"))
@@ -5208,16 +5426,29 @@ fn workers() -> bool {
         let vendor = crate::host::host().and_then(|h| h.adapter_vendor());
         let ram_mib = crate::host::total_physical_ram().map(|b| b >> 20);
         let offline = OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
-        let startup = startup_worker_count(
+        let raw_in_play = worker_count();
+        let raw_startup = startup_worker_count(
             logical,
             ram_mib,
-            in_play,
+            raw_in_play,
             explicit_workers,
             is_windows_amd_rdna4(),
             vendor,
             offline,
         );
-        let initial_active = if explicit_workers {
+        let cautious = previous_lost_while_building();
+        let (in_play, startup) = apply_cautious_workers(raw_in_play, raw_startup, explicit_workers, cautious);
+        if (in_play, startup) != (raw_in_play, raw_startup) {
+            tracing::info!(
+                in_play,
+                startup,
+                raw_in_play,
+                raw_startup,
+                "host pipeline workers: held to {CAUTIOUS_WORKERS} this run after a pre-world GPU loss during compilation (compile-tdr.txt; restores once a run reaches the world)"
+            );
+        }
+        IN_PLAY_WORKERS.store(in_play, Ordering::Relaxed);
+        let initial_active = if explicit_workers || cautious {
             startup
         } else {
             initial_active_workers(startup, memory_headroom(), offline)
@@ -7181,5 +7412,72 @@ mod tests {
         assert!(!lens_prepass_left_out(true, Some("NO")));
         assert!(!lens_prepass_left_out(false, None));
         assert!(!lens_prepass_left_out(false, Some("1")));
+    }
+
+    #[test]
+    fn released_pipeline_skips_late_warmup_but_accepts_a_draw() {
+        let mut queue = Queue::new();
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        assert_eq!(queue.push(&p, QUEUED), Some(true));
+        let (popped, requested) = queue.pop(0, true).unwrap();
+        assert!(!requested);
+        assert!(Arc::ptr_eq(&popped, &p));
+
+        // Simulate worker releasing an unasked pipeline after another producer passed `queue()`'s fast check.
+        assert!(!p.warmed.load(Ordering::Relaxed));
+        p.warmed.store(true, Ordering::Relaxed);
+        p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+
+        assert_eq!(queue.push(&p, QUEUED), None);
+        assert!(queue.pop(0, true).is_none());
+
+        // First real draw must still be accepted ahead of background work.
+        assert_eq!(queue.push(&p, REQUESTED), Some(true));
+        let (popped_req, is_req) = queue.pop(0, true).unwrap();
+        assert!(is_req);
+        assert!(Arc::ptr_eq(&popped_req, &p));
+    }
+
+    #[test]
+    fn preloads_stop_at_six_tenths_of_the_card_budget() {
+        const GIB: u64 = 1 << 30;
+        let budget = 71 * GIB / 10;
+        let ceiling = budget / 10 * PRELOAD_CARD_TENTHS;
+        assert!(card_allows_preload(Some((budget, 2 * GIB))));
+        assert!(card_allows_preload(Some((budget, ceiling))));
+        assert!(!card_allows_preload(Some((budget, ceiling + 1))));
+        assert!(!card_allows_preload(Some((budget, budget))));
+        assert_eq!(budget / 10 * 8 - ceiling, budget / 10 * 2);
+        assert!(card_allows_preload(None));
+        assert!(card_allows_preload(Some((0, 100))));
+
+        let guard = PreloadCardGuard::new();
+        assert!(guard.allows(|| Some((budget, ceiling))));
+        assert!(!guard.is_stopped());
+        // Next checks before sample stride pass without sampling; at stride, over-ceiling latches stop.
+        for _ in 1..PRELOAD_CARD_SAMPLE_STRIDE {
+            assert!(guard.allows(|| Some((budget, budget))));
+        }
+        assert!(!guard.allows(|| Some((budget, ceiling + 1))));
+        assert!(guard.is_stopped());
+        assert_eq!(guard.skipped(), 1);
+        // Once stopped, stays latched without calling sampler.
+        assert!(!guard.allows(|| Some((budget, 0))));
+        assert_eq!(guard.skipped(), 2);
+    }
+
+    #[test]
+    fn compile_tdr_state_and_cautious_worker_cap() {
+        let lost = CompileTdrState { lost_while_building: true, in_world: false };
+        assert_eq!(CompileTdrState::parse(&lost.render()), Some(lost));
+        let world = CompileTdrState { lost_while_building: false, in_world: true };
+        assert_eq!(CompileTdrState::parse(&world.render()), Some(world));
+        assert_eq!(CompileTdrState::parse("compile-tdr=1\nlost_while_building=1\n"), None);
+        assert_eq!(CompileTdrState::parse("bogus"), None);
+
+        assert_eq!(apply_cautious_workers(8, 16, false, true), (CAUTIOUS_WORKERS, CAUTIOUS_WORKERS));
+        assert_eq!(apply_cautious_workers(1, 2, false, true), (1, CAUTIOUS_WORKERS));
+        assert_eq!(apply_cautious_workers(8, 16, false, false), (8, 16));
+        assert_eq!(apply_cautious_workers(8, 16, true, true), (8, 16));
     }
 }
