@@ -5,7 +5,9 @@
 //! `LARP_RECOMP_RING=0`, `LARP_RECOMP_SYNC=0`, `LARP_RECOMP_ALLOC=0`,
 //! `LARP_RECOMP_RENDER=0`, `LARP_RECOMP_LOOKUP=0`, `LARP_RECOMP_SPATIAL=0`,
 //! `LARP_RECOMP_CORE=0`, `LARP_RECOMP_JOBS=0`, `LARP_RECOMP_STREAM=0`,
-//! `LARP_RECOMP_LOD=0` allow instant zero-rebuild A/B bisecting).
+//! `LARP_RECOMP_LOD=0` allow instant zero-rebuild A/B bisecting; the 6 net-negative
+//! cold cross-module lock/list detours default OFF with opt-in
+//! `LARP_RECOMP_COLD_LOCKS=1`).
 //!
 //! Every target verifies its exact 1.0.2.1 prologue bytes (accepting both
 //! `LARP_TLS_DIRECT=1` in-place `gs:[0x1480 + s*8]` rewrites and legacy
@@ -410,19 +412,79 @@ pub(crate) unsafe fn verify_target(base: usize, size: usize, target: &FunctionTa
     }
 }
 
-/// The 6 exact retail `1.0.2.1` `larp-recomp` detour RVAs whose entry prologues are
-/// verified verbatim by upstream VIper Framework (`v0.3.12`). Skipped ONLY when
-/// `larp_loader::viper_compat_active()` is `true` (leaving all 67+ other `larp-recomp`
-/// functions active, and imposing zero cost when VIper is absent or disabled).
-pub(crate) const VIPER_CONFLICTING_RECOMP_RVAS: &[usize] = &[
-    sync::CRIT_SECTION_LOCK_RVA,          // 0x0000_4B40 (LOCK_ENTER)
-    lookup::FIND_KEY_IN_CHAINED_TABLES_RVA, // 0x0007_46E0 (SKEL_CONVERT_BONE_ID_TO_IDX)
-    sync::RWLOCK_REL_READ_RVA,            // 0x002C_59F0 (READ_LOCK_LEAVE)
-    sync::CRIT_SECTION_UNLOCK_RVA,        // 0x04D9_DAB0 (LOCK_LEAVE)
+/// The 6 exact retail `1.0.2.1` cold cross-module lock/list `larp-recomp` detour RVAs.
+///
+/// Wave A (`83a3d19`) proved that deferring these 6 tiny cross-module detours improved
+/// `infgpu` `62.1 -> 63.3 FPS (+1.2 FPS)` because 16+ GiB cross-module jumps
+/// (`larp-image -> stub_slab -> larp.exe`) blew L1i/L2i/iTLB (`recomp_critical_section_lock`
+/// `CPI 4.31`, `L2_IC_MISS 40 PTI`, `L1_ITLB 13.1 PTI`). They are also the exact 6 RVAs
+/// whose entry prologues are verified verbatim by upstream VIper Framework (`v0.3.12`).
+///
+/// Retired OFF by default (`LARP_RECOMP_COLD_LOCKS=1` opts back in unless
+/// `LARP_VIPER_COMPAT` is active), while keeping all 67+ proven hot/high-ROI detours
+/// (`fill_gfx_table_native`, `ring`, `build_b`, `RT_SwissTableFindOrInsertA/B`,
+/// `entity_fade`, etc.) default ON.
+pub const COLD_CROSS_MODULE_RECOMP_RVAS: &[usize] = &[
+    sync::CRIT_SECTION_LOCK_RVA,               // 0x0000_4B40 (LOCK_ENTER)
+    lookup::FIND_KEY_IN_CHAINED_TABLES_RVA,    // 0x0007_46E0 (SKEL_CONVERT_BONE_ID_TO_IDX)
+    sync::RWLOCK_REL_READ_RVA,                 // 0x002C_59F0 (READ_LOCK_LEAVE)
+    sync::CRIT_SECTION_UNLOCK_RVA,             // 0x04D9_DAB0 (LOCK_LEAVE)
     core_rt::PED_FIND_ACTIVE_TASK_IN_TREE_RVA, // 0x04F3_EA40 (TASK_FIND_ACTIVE_OF_TYPE)
-    core_rt::UNLINK_POOL_LIST_NODE_RVA,   // 0x050C_B0E0 (STREAMING_REF_RELEASE)
+    core_rt::UNLINK_POOL_LIST_NODE_RVA,        // 0x050C_B0E0 (STREAMING_REF_RELEASE)
 ];
 
+/// Alias of [`COLD_CROSS_MODULE_RECOMP_RVAS`] naming the 6 RVAs verified verbatim by
+/// upstream VIper Framework (`v0.3.12`).
+pub(crate) const VIPER_CONFLICTING_RECOMP_RVAS: &[usize] = COLD_CROSS_MODULE_RECOMP_RVAS;
+
+/// Why a candidate `larp-recomp` detour site was skipped before prologue patching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetourSkipReason {
+    /// Deferred because VIper mod compatibility is active (takes precedence even when
+    /// `LARP_RECOMP_COLD_LOCKS=1` is set).
+    ViperCompat,
+    /// Retired by default to eliminate net-negative 16+ GiB cross-module L1i/L2i/iTLB
+    /// thrash (`+1.2 FPS` in Wave A); opt in via `LARP_RECOMP_COLD_LOCKS=1`.
+    ColdCrossModule,
+}
+
+/// Parses `LARP_RECOMP_COLD_LOCKS` (`false` by default; `1|on|true|yes` enables).
+#[inline]
+pub fn cold_locks_enabled_from(raw: Option<&str>) -> bool {
+    raw.and_then(parse_bool).unwrap_or(false)
+}
+
+/// Whether the 6 retired cold cross-module lock/list detours are opted in via
+/// `LARP_RECOMP_COLD_LOCKS=1` (default OFF).
+#[inline]
+pub fn cold_locks_enabled() -> bool {
+    cold_locks_enabled_from(std::env::var("LARP_RECOMP_COLD_LOCKS").ok().as_deref())
+}
+
+/// Pure skip decision for a `larp-recomp` detour RVA given `(cold_locks, viper_compat)`.
+#[inline]
+pub fn detour_skip_reason_for(
+    offset: usize,
+    cold_locks: bool,
+    viper_compat: bool,
+) -> Option<DetourSkipReason> {
+    if viper_compat && VIPER_CONFLICTING_RECOMP_RVAS.contains(&offset) {
+        return Some(DetourSkipReason::ViperCompat);
+    }
+    if !cold_locks && COLD_CROSS_MODULE_RECOMP_RVAS.contains(&offset) {
+        return Some(DetourSkipReason::ColdCrossModule);
+    }
+    None
+}
+
+/// Runtime skip decision for `offset`, respecting both `LARP_VIPER_COMPAT` and
+/// default-OFF `LARP_RECOMP_COLD_LOCKS`.
+#[inline]
+pub fn detour_skip_reason(offset: usize) -> Option<DetourSkipReason> {
+    detour_skip_reason_for(offset, cold_locks_enabled(), larp_loader::viper_compat_active())
+}
+
+#[allow(dead_code)]
 #[inline]
 pub(crate) fn should_skip_for_viper_compat(offset: usize) -> bool {
     larp_loader::viper_compat_active() && VIPER_CONFLICTING_RECOMP_RVAS.contains(&offset)
@@ -435,7 +497,7 @@ pub(crate) unsafe fn install_detour(
     pool: &mut DetourPool,
     target: &FunctionTarget,
 ) -> RecompStatus {
-    if should_skip_for_viper_compat(target.offset) {
+    if detour_skip_reason(target.offset).is_some() {
         return RecompStatus::Differs;
     }
     let verified = unsafe { verify_target(base, size, target) };
@@ -574,5 +636,110 @@ mod tests {
         assert!(!off.any());
         let partial = Config::parse(None, Some("0"), None, None, None, None, None, None, None, None, None);
         assert!(!partial.ring && partial.sync);
+    }
+
+    #[test]
+    fn cold_cross_module_locks_default_off_opt_in_and_respect_viper_compat() {
+        // Default OFF for None / 0 / off / false / no / unknown; ON only for explicit opt-in.
+        assert!(!cold_locks_enabled_from(None));
+        assert!(!cold_locks_enabled_from(Some("0")));
+        assert!(!cold_locks_enabled_from(Some("off")));
+        assert!(!cold_locks_enabled_from(Some("false")));
+        assert!(!cold_locks_enabled_from(Some("no")));
+        assert!(!cold_locks_enabled_from(Some("")));
+        assert!(cold_locks_enabled_from(Some("1")));
+        assert!(cold_locks_enabled_from(Some("on")));
+        assert!(cold_locks_enabled_from(Some("true")));
+        assert!(cold_locks_enabled_from(Some("YES")));
+
+        // Exactly the 6 verified net-negative Wave A RVAs are retired by default.
+        let retired = [
+            sync::CRIT_SECTION_LOCK_RVA,
+            sync::CRIT_SECTION_UNLOCK_RVA,
+            sync::RWLOCK_REL_READ_RVA,
+            lookup::FIND_KEY_IN_CHAINED_TABLES_RVA,
+            core_rt::PED_FIND_ACTIVE_TASK_IN_TREE_RVA,
+            core_rt::UNLINK_POOL_LIST_NODE_RVA,
+        ];
+        assert_eq!(COLD_CROSS_MODULE_RECOMP_RVAS.len(), 6);
+        for rva in retired {
+            assert_eq!(
+                detour_skip_reason_for(rva, false, false),
+                Some(DetourSkipReason::ColdCrossModule),
+                "RVA {rva:#x} must default OFF when LARP_RECOMP_COLD_LOCKS is unset"
+            );
+            assert_eq!(
+                detour_skip_reason_for(rva, true, false),
+                None,
+                "RVA {rva:#x} must opt back in when LARP_RECOMP_COLD_LOCKS=1 and VIper is inactive"
+            );
+            assert_eq!(
+                detour_skip_reason_for(rva, true, true),
+                Some(DetourSkipReason::ViperCompat),
+                "RVA {rva:#x} must stay deferred under LARP_VIPER_COMPAT even with LARP_RECOMP_COLD_LOCKS=1"
+            );
+            assert_eq!(
+                detour_skip_reason_for(rva, false, true),
+                Some(DetourSkipReason::ViperCompat),
+            );
+        }
+
+        // Proven hot / high-ROI detours remain default ON regardless of LARP_RECOMP_COLD_LOCKS or VIper.
+        let hot_rvas = [
+            sync::MPMC_PRIORITY_POP_RVA,
+            sync::MPMC_PRIORITY_PUSH_RVA,
+            sync::RWLOCK_ACQ_READ_RVA,
+            sync::RWLOCK_ACQ_WRITE_RVA,
+            sync::WAIT_GFX_FLUSH_RVA,
+            lookup::RT_SWISSTABLE_A_RVA,
+            lookup::RT_SWISSTABLE_B_RVA,
+            lookup::LOOKUP_ENTITY_FADE_PARAMS_RVA,
+            lookup::MURMUR3_LOOKUP_U16_RVA,
+            lookup::MURMUR3_LOCKED_LOOKUP_PTR_RVA,
+            core_rt::SET_TLS_BITSET_PLANE_FLAGS_RVA,
+            core_rt::AI_SEARCH_TASK_TREE_DFS_RVA,
+            core_rt::ADD_WEAK_REF_NODE_TO_OBJECT_RVA,
+        ];
+        for rva in hot_rvas {
+            assert_eq!(detour_skip_reason_for(rva, false, false), None);
+            assert_eq!(detour_skip_reason_for(rva, false, true), None);
+            assert_eq!(detour_skip_reason_for(rva, true, false), None);
+        }
+    }
+
+    #[test]
+    fn cold_locks_env_var_default_off_and_opt_in_roundtrip() {
+        struct EnvGuard(Option<String>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.0.as_deref() {
+                    // SAFETY: single-threaded unit test restoring previous env state.
+                    Some(v) => unsafe { std::env::set_var("LARP_RECOMP_COLD_LOCKS", v) },
+                    None => unsafe { std::env::remove_var("LARP_RECOMP_COLD_LOCKS") },
+                }
+            }
+        }
+        let _guard = EnvGuard(std::env::var("LARP_RECOMP_COLD_LOCKS").ok());
+
+        // SAFETY: test runs with `--test-threads=1` and restores env in `EnvGuard::drop`.
+        unsafe { std::env::remove_var("LARP_RECOMP_COLD_LOCKS") };
+        assert!(!cold_locks_enabled());
+        assert_eq!(
+            detour_skip_reason(sync::CRIT_SECTION_LOCK_RVA),
+            Some(if larp_loader::viper_compat_active() {
+                DetourSkipReason::ViperCompat
+            } else {
+                DetourSkipReason::ColdCrossModule
+            })
+        );
+
+        unsafe { std::env::set_var("LARP_RECOMP_COLD_LOCKS", "1") };
+        assert!(cold_locks_enabled());
+        assert_eq!(
+            detour_skip_reason(sync::CRIT_SECTION_LOCK_RVA),
+            larp_loader::viper_compat_active().then_some(DetourSkipReason::ViperCompat)
+        );
+        // Non-cold hot detour is unaffected either way.
+        assert_eq!(detour_skip_reason(lookup::RT_SWISSTABLE_A_RVA), None);
     }
 }
