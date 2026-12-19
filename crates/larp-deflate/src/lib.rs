@@ -45,8 +45,22 @@ impl Decompressor {
     /// Decompresses a raw DEFLATE stream (no zlib header or Adler-32 trailer) at the start of `input` into `out`,
     /// returning the bytes written.
     pub fn deflate_raw(&mut self, input: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+        // SAFETY: `MaybeUninit<u8>` has the same layout as `u8`, and `deflate_raw_uninit`
+        // only writes initialized bytes, never de-initializing `out`.
+        let out = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), out.len()) };
+        self.deflate_raw_uninit(input, out)
+    }
+
+    /// Like [`Self::deflate_raw`], accepting uninitialized storage.
+    /// Only `Ok(n)` guarantees that the first `n` bytes are initialized.
+    pub fn deflate_raw_uninit(
+        &mut self,
+        input: &[u8],
+        out: &mut [MaybeUninit<u8>],
+    ) -> Result<usize, Error> {
         let (mut used, mut written) = (0usize, 0usize);
-        // SAFETY: a live decompressor; the input and output hold what is passed.
+        // SAFETY: a live decompressor, readable input, and exclusive writable output.
+        // libdeflate reads no prior contents from the output buffer.
         let r = unsafe {
             libdeflate_deflate_decompress_ex(
                 self.0,
@@ -148,6 +162,35 @@ mod tests {
             if let Ok(n) = result {
                 assert!(n <= size);
                 // SAFETY: `zlib_uninit` initialized `..n` on success.
+                unsafe { data.set_len(n) };
+                assert_eq!(data, initialized[..n]);
+            } else {
+                assert!(data.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn deflate_raw_uninit_matches_deflate_raw_and_leaves_len_zero_on_error() {
+        let raw: &[u8] = &[
+            0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0x28, 0xcf, 0x2f, 0xca, 0x49, 0x01, 0x00,
+        ];
+        let len = b"hello world".len();
+        let mut d = Decompressor::new().expect("decompressor");
+        for (input, size, expected) in [
+            (raw, len, Ok(len)),
+            (raw, 32, Ok(len)),
+            (&raw[..raw.len() - 2], 32, Err(Error(1))),
+            (raw, len - 1, Err(Error(3))),
+        ] {
+            let mut initialized = vec![0u8; size];
+            assert_eq!(d.deflate_raw(input, &mut initialized), expected);
+            let mut data = Vec::<u8>::with_capacity(size);
+            let result = d.deflate_raw_uninit(input, &mut data.spare_capacity_mut()[..size]);
+            assert_eq!(result, expected);
+            if let Ok(n) = result {
+                assert!(n <= size);
+                // SAFETY: `deflate_raw_uninit` initialized `..n` on success.
                 unsafe { data.set_len(n) };
                 assert_eq!(data, initialized[..n]);
             } else {

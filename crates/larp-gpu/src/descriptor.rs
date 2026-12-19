@@ -4010,16 +4010,27 @@ pub(crate) fn named(handle: u64) -> Named {
     view_at(i, generation).map_or(Named::Ended, Named::View)
 }
 
-/// The view recorded at `handle`, if one is (and its resource is alive).
-pub(crate) fn view(handle: u64) -> Option<View> {
+/// Reads the descriptor record header `(i, generation)` at `handle` without
+/// touching `VIEWS` or decoding a 128-byte [`View`].
+#[inline(always)]
+pub(crate) fn view_head(handle: u64) -> Option<(u32, u32)> {
     if handle == 0 {
         return None;
     }
     let [tag, i, generation] = read_record::<3>(handle);
-    if tag != VIEW_TAG {
-        return None;
-    }
+    (tag == VIEW_TAG).then_some((i, generation))
+}
+
+/// Resolves a [`View`] from a header `(i, generation)` returned by [`view_head`].
+#[inline(always)]
+pub(crate) fn view_from_head(i: u32, generation: u32) -> Option<View> {
     view_at(i, generation)
+}
+
+/// The view recorded at `handle`, if one is (and its resource is alive).
+pub(crate) fn view(handle: u64) -> Option<View> {
+    let (i, generation) = view_head(handle)?;
+    view_from_head(i, generation)
 }
 
 /// Fast check equivalent to
@@ -4368,6 +4379,24 @@ pub(super) unsafe fn load_placed_buffer_srv_lanes(rp: *const u32, dp: *const u32
     unsafe {
         #[cfg(target_endian = "little")]
         {
+            if ((rp as usize | dp as usize) & 7) == 0 {
+                let lanes = [
+                    1u64,
+                    rp.add(2).cast::<u64>().read(),
+                    rp.add(4).cast::<u64>().read(),
+                    rp.add(6).cast::<u64>().read(),
+                    rp.add(8).cast::<u64>().read(),
+                    rp.add(10).cast::<u64>().read(),
+                    u64::from(rp.add(12).read()),
+                    u64::from(dp.read()) | (1u64 << 32),
+                    u64::from(dp.add(2).read()),
+                    dp.add(4).cast::<u64>().read(),
+                    dp.add(6).cast::<u64>().read(),
+                    u64::from(dp.add(8).read()),
+                ];
+                let address = dp.add(10).cast::<u64>().read();
+                return (lanes, address);
+            }
             let lanes = [
                 1u64,
                 rp.add(2).cast::<u64>().read_unaligned(),

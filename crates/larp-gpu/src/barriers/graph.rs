@@ -1835,9 +1835,6 @@ pub(super) fn hoist_split_textures_for_dispatch(
     if len == 0 {
         return 0;
     }
-    let batch_has_discard = intervening_has_discard
-        || textures.iter().any(|t| t.discards_contents() || t.flags != 0)
-        || intervening_textures.iter().any(|t| t.discards_contents() || t.flags != 0);
     let mut hoisted = 0u32;
     let mut blocked = 0u32;
     for i in 0..len {
@@ -1881,7 +1878,22 @@ pub(super) fn hoist_split_textures_for_dispatch(
                 push_span(Some(b_span));
             }
         }
-        let mut push_peer = |other_res: *mut core::ffi::c_void, other_sub: [u32; 6], other_span: Span| -> bool {
+        let mut push_peer = |other_res: *mut core::ffi::c_void,
+                             other_sub: [u32; 6],
+                             other_span: Span,
+                             other_is_discard: bool|
+         -> bool {
+            // A discard or flagged texture barrier blocks candidate `i` only when it is
+            // null, targets the same resource (even a disjoint subresource), has an
+            // unknown span, or overlaps `span_i` — never unrelated non-aliasing siblings.
+            if other_is_discard
+                && (other_res.is_null()
+                    || other_res == t.resource
+                    || other_span.is_none()
+                    || meet(span_i, other_span))
+            {
+                return true;
+            }
             let other_dep = ResourceDep::texture(other_res as usize, other_sub, other_span);
             if other_dep.resource != 0 && other_dep.resource == dep_i.resource {
                 // Same resource: overlapping subresources conflict immediately; disjoint
@@ -1897,7 +1909,8 @@ pub(super) fn hoist_split_textures_for_dispatch(
                     continue;
                 }
                 let span_j = lookup_tex_span(other.resource, res_spans);
-                if push_peer(other.resource, other.sub, span_j) {
+                let is_discard = other.discards_contents() || other.flags != 0;
+                if push_peer(other.resource, other.sub, span_j, is_discard) {
                     direct_conflict = true;
                     break;
                 }
@@ -1906,7 +1919,8 @@ pub(super) fn hoist_split_textures_for_dispatch(
         if !direct_conflict {
             for other in intervening_textures {
                 let span_o = lookup_tex_span(other.resource, intervening_res_spans);
-                if push_peer(other.resource, other.sub, span_o) {
+                let is_discard = other.discards_contents() || other.flags != 0;
+                if push_peer(other.resource, other.sub, span_o, is_discard) {
                     direct_conflict = true;
                     break;
                 }
@@ -1915,7 +1929,8 @@ pub(super) fn hoist_split_textures_for_dispatch(
         if !direct_conflict {
             for (k, st) in split_texs.iter().enumerate() {
                 let st_span = split_tex_spans.get(k).copied().unwrap_or(None);
-                if push_peer(st.resource, st.sub, st_span) {
+                let is_discard = st.discards_contents() || st.flags != 0;
+                if push_peer(st.resource, st.sub, st_span, is_discard) {
                     direct_conflict = true;
                     break;
                 }
@@ -1929,7 +1944,7 @@ pub(super) fn hoist_split_textures_for_dispatch(
             Some(v) => v,
             None => &stack[..stack_n],
         };
-        if !can_split_across(&t, span_i, peers, batch_has_discard, false) {
+        if !can_split_across(&t, span_i, peers, intervening_has_discard, false) {
             blocked += 1;
             continue;
         }
@@ -3407,6 +3422,171 @@ mod tests {
         assert_eq!(split_texs[0].resource as usize, 0x200);
         assert_eq!(split_texs[0].sync, [SYNC_SPLIT, SYNC_PIXEL_SHADING]);
         assert_eq!(split_spans, vec![pooled_exact_span(0xA000, 8192, 12288)]);
+    }
+
+    #[test]
+    fn hoist_split_discard_blocks_only_aliasing_or_unknown_siblings() {
+        use super::super::discard_zero::pooled_exact_span;
+
+        let span_a = pooled_exact_span(0xA000, 0, 4096);
+        let span_b_disjoint = pooled_exact_span(0xA000, 8192, 12288);
+        let span_c_disjoint = pooled_exact_span(0xA000, 16384, 20480);
+        let span_overlap = pooled_exact_span(0xA000, 2048, 6144);
+        let bloom_fn = |p: *mut core::ffi::c_void| 1u64 << ((p as usize >> 8) & 63);
+
+        let rt_to_ps = |res: usize| {
+            tex(
+                [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+                [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+                res,
+            )
+        };
+        let mut discard_disjoint = tex(
+            [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+            0x300,
+        );
+        discard_disjoint.flags = 1;
+
+        // 1. Disjoint discard/flag sibling in the same batch AND disjoint LAYOUT_UNDEFINED
+        //    in `intervening_textures` do NOT block hoisting of non-aliasing `0x100`.
+        let mut batch = [rt_to_ps(0x100), discard_disjoint];
+        let batch_spans = [(0x100usize, span_a), (0x300usize, span_b_disjoint)];
+        let intervening_undef = [tex(
+            [SYNC_NONE, SYNC_COMPUTE_SHADING],
+            [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS],
+            [LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS],
+            0x400,
+        )];
+        let intervening_spans = [(0x400usize, span_c_disjoint)];
+        let mut split_texs = Vec::new();
+        let mut split_spans = Vec::new();
+        let mut bloom = 0u64;
+        let hoisted = hoist_split_textures_for_dispatch(
+            &[],
+            &mut batch,
+            &batch_spans,
+            &[],
+            &intervening_undef,
+            &intervening_spans,
+            false,
+            &mut split_texs,
+            &mut split_spans,
+            &mut bloom,
+            bloom_fn,
+        );
+        assert_eq!(hoisted, 1);
+        assert_eq!(batch[0].sync, [SYNC_RENDER_TARGET, SYNC_SPLIT]);
+        assert_eq!(batch[1].flags, 1);
+        assert_eq!(split_texs.len(), 1);
+        assert_eq!(split_texs[0].resource as usize, 0x100);
+
+        // 2. Discard sibling with `None` span fails closed and blocks `0x100`.
+        let mut batch_none = [rt_to_ps(0x100), discard_disjoint];
+        let spans_none = [(0x100usize, span_a), (0x300usize, None)];
+        split_texs.clear();
+        split_spans.clear();
+        assert_eq!(
+            hoist_split_textures_for_dispatch(
+                &[],
+                &mut batch_none,
+                &spans_none,
+                &[],
+                &[],
+                &[],
+                false,
+                &mut split_texs,
+                &mut split_spans,
+                &mut bloom,
+                bloom_fn,
+            ),
+            0
+        );
+        assert_eq!(batch_none[0].sync, [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING]);
+
+        // 3. Discard sibling with overlapping span blocks `0x100`, while disjoint `0x200` hoists.
+        let mut batch_ov = [rt_to_ps(0x100), rt_to_ps(0x200), discard_disjoint];
+        let spans_ov = [
+            (0x100usize, span_a),
+            (0x200usize, span_c_disjoint),
+            (0x300usize, span_overlap),
+        ];
+        split_texs.clear();
+        split_spans.clear();
+        assert_eq!(
+            hoist_split_textures_for_dispatch(
+                &[],
+                &mut batch_ov,
+                &spans_ov,
+                &[],
+                &[],
+                &[],
+                false,
+                &mut split_texs,
+                &mut split_spans,
+                &mut bloom,
+                bloom_fn,
+            ),
+            1
+        );
+        assert_eq!(batch_ov[0].sync, [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING]);
+        assert_eq!(batch_ov[1].sync, [SYNC_RENDER_TARGET, SYNC_SPLIT]);
+
+        // 4. Discard on the SAME resource blocks even with disjoint subresources.
+        let mut cand_mip0 = rt_to_ps(0x100);
+        cand_mip0.sub = [0, 1, 0, 1, 0, 1];
+        let mut same_res_discard_mip1 = tex(
+            [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+            0x100,
+        );
+        same_res_discard_mip1.sub = [1, 1, 0, 1, 0, 1];
+        same_res_discard_mip1.flags = 1;
+        let mut batch_same = [cand_mip0, same_res_discard_mip1];
+        let spans_same = [(0x100usize, span_a)];
+        split_texs.clear();
+        split_spans.clear();
+        assert_eq!(
+            hoist_split_textures_for_dispatch(
+                &[],
+                &mut batch_same,
+                &spans_same,
+                &[],
+                &[],
+                &[],
+                false,
+                &mut split_texs,
+                &mut split_spans,
+                &mut bloom,
+                bloom_fn,
+            ),
+            0
+        );
+
+        // 5. Caller-supplied `intervening_has_discard = true` still blocks all candidates.
+        let mut batch_global_disc = [rt_to_ps(0x100)];
+        let spans_global_disc = [(0x100usize, span_a)];
+        split_texs.clear();
+        split_spans.clear();
+        assert_eq!(
+            hoist_split_textures_for_dispatch(
+                &[],
+                &mut batch_global_disc,
+                &spans_global_disc,
+                &[],
+                &[],
+                &[],
+                true,
+                &mut split_texs,
+                &mut split_spans,
+                &mut bloom,
+                bloom_fn,
+            ),
+            0
+        );
     }
 
     #[test]

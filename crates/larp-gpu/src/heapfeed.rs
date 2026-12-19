@@ -2399,11 +2399,15 @@ pub fn written(address: usize, len: usize, event: Event) {
         written_fallback(address, end, len, start, stop, direct, event);
         return;
     }
-    // Only issue NTA prefetches for `>= 256 B` streaming transfers; tiny
-    // announcements like 92 B `drawpacket_build` are freshly written in L1D.
+    // Reserve `prefetchnta` for `>= 4096 B` single-pass streaming transfers;
+    // use `prefetcht0` for `256..4096 B` shared frame-heap lines so reusable
+    // structures stay warm in L2/L3. Tiny announcements (`< 256 B`, e.g. 92 B
+    // `drawpacket_build`) are freshly written in L1D.
     let copy_len = to - from;
-    if copy_len >= 256 {
+    if copy_len >= 4096 {
         crate::safecopy::prefetch_read_nta(from as *const u8, copy_len);
+    } else if copy_len >= 256 {
+        crate::safecopy::prefetch_read_t0(from as *const u8, copy_len);
     }
     let lockless = lockless_direct_enabled();
     if lockless

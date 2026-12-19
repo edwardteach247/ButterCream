@@ -1,0 +1,12 @@
+# ButterCreme Extended Street-Level Vice City Streaming & Profiling Tour (`Tour-StreetCity`)
+# Built on KLVS and Z-ROX (GPL-3.0-or-later; see NOTICE-ZROX.md).
+# 5 long, low-altitude (`cam_dz = 4.2-5.0 m`), ground-hugging (`streetglide:dx,dy,dz`) traverses
+# spanning ~6.56 km (~160 s of continuous streaming glide, ~3.6 min in-world — 3.6x longer & 3.6x
+# farther than `city.txt`, and ~3x closer to the street!).
+# Format:
+# id | x,y,z | heading_deg | HH:MM | weather_hex | rain | clear | traffic | parked | burst_s | settle_s | steady_s | pan_s | cam_fov | cam_dz | cam_mode
+vc_downtown_avenue_street     | -400.0,-300.0,2.01   |  41.0 | 12:00 | 0x36A83D84 | 0.0 | 0 | 1.0 | 1.0 | 4 | 1 | 6 | 30 | 60.0 | 4.5 | streetglide:700,800,0
+vc_beach_neon_rain_street     | 1920.0,650.0,2.91    | 345.0 | 23:30 | 0x7C1C4A13 | 1.0 | 0 | 1.0 | 1.0 | 4 | 1 | 6 | 35 | 60.0 | 4.2 | streetglide:-320,1200,0
+vc_brickell_golden_street     | -900.0,-1500.0,2.79  |  79.0 | 17:30 | 0x614A1F91 | 0.0 | 0 | 1.0 | 1.0 | 4 | 1 | 6 | 32 | 60.0 | 4.8 | streetglide:1350,260,0
+vc_crosstown_dusk_street      | -350.0,200.0,2.50    |  76.0 | 19:15 | 0x30FDAF5C | 0.0 | 0 | 1.0 | 1.0 | 4 | 1 | 6 | 35 | 60.0 | 5.0 | streetglide:1850,450,0
+vc_northbeach_coastal_street  | 1600.0,1900.0,3.00   | 347.0 | 15:30 | 0x36A83D84 | 0.0 | 0 | 1.0 | 1.0 | 4 | 1 | 6 | 28 | 60.0 | 4.5 | streetglide:-220,950,0

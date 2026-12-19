@@ -178,17 +178,12 @@ std::arch::global_asm!(
     "jz 20b",
     "vmovdqu ymm0, ymmword ptr [rdx]",
     "vmovdqu ymm1, ymmword ptr [rdx + 32]",
-    "je 31f",
     "vmovdqu ymm2, ymmword ptr [rdx + r8 - 64]",
     "vmovdqu ymm3, ymmword ptr [rdx + r8 - 32]",
     "vmovdqu ymmword ptr [rcx], ymm0",
     "vmovdqu ymmword ptr [rcx + 32], ymm1",
     "vmovdqu ymmword ptr [rcx + r8 - 64], ymm2",
     "vmovdqu ymmword ptr [rcx + r8 - 32], ymm3",
-    "jmp 9f",
-    "31:",
-    "vmovdqu ymmword ptr [rcx], ymm0",
-    "vmovdqu ymmword ptr [rcx + 32], ymm1",
     "jmp 9f",
     // 32 <= len < 64
     "4:",
@@ -314,10 +309,13 @@ std::arch::global_asm!(
     // 64B-aligned WC store bursts using 256-bit `ymm0..ymm3` (Win64 volatile only!).
     // Uses strictly non-overlapping aligned head & tail stores so we never spill into or
     // re-open an adjacent 64B WC line or cross a 64B source line on 16B-aligned heads.
-    // For `r8 >= 1280`, warms `[rdx + 256 .. rdx + 1024)` (12 lines) and streams bounded
-    // 1024B-ahead `prefetchnta` (16 lines <= Zen 4's 22 L1D MABs, hiding ~430-cycle DDR5
-    // latency without polluting L2/L3); for `384 <= r8 < 1280`, warms strictly in-bounds
-    // 256B tiers out-of-line before draining through the pre-biased 256B loop.
+    // For reusable copies (`r8 < 16384`), warms `[rdx .. rdx + 256)` on entry and
+    // uses `prefetcht0` so cross-reader guest heap/transient lines stay in L1/L2/L3;
+    // for large single-pass streaming copies (`r8 >= 16384`), branches out-of-line to
+    // `400:` to warm `[rdx .. rdx + 1024)` and stream 1024B-ahead `prefetchnta`
+    // (16 lines <= Zen 4's 22 L1D MABs, hiding ~430-cycle DDR5 latency without
+    // polluting L2/L3). Smaller copies (`193 <= r8 < 1280`) warm strictly in-bounds
+    // tiers out-of-line before draining through the pre-biased 256B loop.
     ".p2align 4",
     ".globl larp_read_in_place_avx2_wide",
     ".def larp_read_in_place_avx2_wide; .scl 2; .type 32; .endef",
@@ -331,31 +329,42 @@ std::arch::global_asm!(
     // Fall straight through into `10:` when `dst` (`rcx`) is already 64B-aligned
     // (guaranteed for `>= 64B` staging arena cuts); unaligned `dst` branches
     // out-of-line to `300:` (strictly inside `[avx2_wide_start, avx2_wide_end)`).
+    // After `300:`, `rcx` is 64B-aligned and `r8 >= 256 - 63 = 193`, so
+    // `[rdx + 0..192]` are all strictly in bounds at `10:`.
     "test cl, 63",
     "jnz 300f",
     "10:",
-    // Single-branch fall-through for `r8 >= 1280` (`1024 + 256`): warm `[256..1024)` and
-    // run the 1024B-ahead prefetch loop (all addresses stay strictly within `[rdx, rdx + r8)`).
-    // Smaller copies (`193..1279`) branch out-of-line to `311:` for staged warmup.
+    // Large single-pass streaming copies (`r8 >= 16384`) use `prefetchnta`
+    // out-of-line at `400:`; reusable `< 16384` copies fall straight through
+    // with `prefetcht0` including the initial `[0..256)` lines.
+    "cmp r8, 16384",
+    "jae 400f",
+    "prefetcht0 [rdx]",
+    "prefetcht0 [rdx + 64]",
+    "prefetcht0 [rdx + 128]",
+    "prefetcht0 [rdx + 192]",
+    // Single-branch fall-through for `1280 <= r8 < 16384`: warm `[256..1024)` and
+    // run the 1024B-ahead `prefetcht0` loop (all addresses stay strictly within
+    // `[rdx, rdx + r8)`). Smaller copies (`193..1279`) branch out-of-line to `311:`.
     "cmp r8, 1280",
     "jb 311f",
-    "prefetchnta [rdx + 256]",
-    "prefetchnta [rdx + 320]",
-    "prefetchnta [rdx + 384]",
-    "prefetchnta [rdx + 448]",
-    "prefetchnta [rdx + 512]",
-    "prefetchnta [rdx + 576]",
-    "prefetchnta [rdx + 640]",
-    "prefetchnta [rdx + 704]",
-    "prefetchnta [rdx + 768]",
-    "prefetchnta [rdx + 832]",
-    "prefetchnta [rdx + 896]",
-    "prefetchnta [rdx + 960]",
+    "prefetcht0 [rdx + 256]",
+    "prefetcht0 [rdx + 320]",
+    "prefetcht0 [rdx + 384]",
+    "prefetcht0 [rdx + 448]",
+    "prefetcht0 [rdx + 512]",
+    "prefetcht0 [rdx + 576]",
+    "prefetcht0 [rdx + 640]",
+    "prefetcht0 [rdx + 704]",
+    "prefetcht0 [rdx + 768]",
+    "prefetcht0 [rdx + 832]",
+    "prefetcht0 [rdx + 896]",
+    "prefetcht0 [rdx + 960]",
     "sub r8, 1280",
     ".p2align 5",
     "100:",
-    "prefetchnta [rdx + 1024]",
-    "prefetchnta [rdx + 1088]",
+    "prefetcht0 [rdx + 1024]",
+    "prefetcht0 [rdx + 1088]",
     "vmovdqu ymm0, ymmword ptr [rdx]",
     "vmovdqu ymm1, ymmword ptr [rdx + 32]",
     "vmovdqu ymm2, ymmword ptr [rdx + 64]",
@@ -364,8 +373,8 @@ std::arch::global_asm!(
     "vmovdqa ymmword ptr [rcx + 32], ymm1",
     "vmovdqa ymmword ptr [rcx + 64], ymm2",
     "vmovdqa ymmword ptr [rcx + 96], ymm3",
-    "prefetchnta [rdx + 1152]",
-    "prefetchnta [rdx + 1216]",
+    "prefetcht0 [rdx + 1152]",
+    "prefetcht0 [rdx + 1216]",
     "vmovdqu ymm0, ymmword ptr [rdx + 128]",
     "vmovdqu ymm1, ymmword ptr [rdx + 160]",
     "vmovdqu ymm2, ymmword ptr [rdx + 192]",
@@ -474,34 +483,82 @@ std::arch::global_asm!(
     "movzx eax, byte ptr [rdx]",
     "mov byte ptr [rcx], al",
     "jmp 15f",
-    // Out-of-line staged in-bounds warmup for `193 <= r8 < 1280` (keeps the
-    // `r8 >= 1280` fast path straight-line with zero taken jumps).
+    // Out-of-line staged in-bounds `prefetcht0` warmup for `193 <= r8 < 1280`
+    // (`[rdx + 0..192]` were already prefetched at `10:`).
     "311:",
     "cmp r8, 384",
     "jb 101f",
-    "prefetchnta [rdx + 256]",
-    "prefetchnta [rdx + 320]",
+    "prefetcht0 [rdx + 256]",
+    "prefetcht0 [rdx + 320]",
     "cmp r8, 512",
     "jb 101f",
-    "prefetchnta [rdx + 384]",
-    "prefetchnta [rdx + 448]",
+    "prefetcht0 [rdx + 384]",
+    "prefetcht0 [rdx + 448]",
     "cmp r8, 768",
     "jb 101f",
-    "prefetchnta [rdx + 512]",
-    "prefetchnta [rdx + 576]",
-    "prefetchnta [rdx + 640]",
-    "prefetchnta [rdx + 704]",
+    "prefetcht0 [rdx + 512]",
+    "prefetcht0 [rdx + 576]",
+    "prefetcht0 [rdx + 640]",
+    "prefetcht0 [rdx + 704]",
     "cmp r8, 1024",
     "jb 101f",
-    "prefetchnta [rdx + 768]",
-    "prefetchnta [rdx + 832]",
-    "prefetchnta [rdx + 896]",
-    "prefetchnta [rdx + 960]",
+    "prefetcht0 [rdx + 768]",
+    "prefetcht0 [rdx + 832]",
+    "prefetcht0 [rdx + 896]",
+    "prefetcht0 [rdx + 960]",
     "101:",
     "sub r8, 256",
     "jae 11b",
     "add r8, 256",
     "jmp 12b",
+    // Out-of-line non-temporal streaming loop for large copies (`r8 >= 16384`).
+    // Strictly inside `[avx2_wide_start, avx2_wide_end)` with `rcx` 64B-aligned.
+    "400:",
+    "prefetchnta [rdx]",
+    "prefetchnta [rdx + 64]",
+    "prefetchnta [rdx + 128]",
+    "prefetchnta [rdx + 192]",
+    "prefetchnta [rdx + 256]",
+    "prefetchnta [rdx + 320]",
+    "prefetchnta [rdx + 384]",
+    "prefetchnta [rdx + 448]",
+    "prefetchnta [rdx + 512]",
+    "prefetchnta [rdx + 576]",
+    "prefetchnta [rdx + 640]",
+    "prefetchnta [rdx + 704]",
+    "prefetchnta [rdx + 768]",
+    "prefetchnta [rdx + 832]",
+    "prefetchnta [rdx + 896]",
+    "prefetchnta [rdx + 960]",
+    "sub r8, 1280",
+    ".p2align 5",
+    "401:",
+    "prefetchnta [rdx + 1024]",
+    "prefetchnta [rdx + 1088]",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovdqa ymmword ptr [rcx], ymm0",
+    "vmovdqa ymmword ptr [rcx + 32], ymm1",
+    "vmovdqa ymmword ptr [rcx + 64], ymm2",
+    "vmovdqa ymmword ptr [rcx + 96], ymm3",
+    "prefetchnta [rdx + 1152]",
+    "prefetchnta [rdx + 1216]",
+    "vmovdqu ymm0, ymmword ptr [rdx + 128]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 160]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 192]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 224]",
+    "vmovdqa ymmword ptr [rcx + 128], ymm0",
+    "vmovdqa ymmword ptr [rcx + 160], ymm1",
+    "vmovdqa ymmword ptr [rcx + 192], ymm2",
+    "vmovdqa ymmword ptr [rcx + 224], ymm3",
+    "add rdx, 256",
+    "add rcx, 256",
+    "sub r8, 256",
+    "jae 401b",
+    "add r8, 1024",
+    "jmp 11b",
     // Out-of-line non-overlapping naturally aligned head for `len >= 256 && (dst & 63) != 0`.
     "300:",
     "test cl, 15",
@@ -869,6 +926,31 @@ pub(crate) fn prefetch_read_nta(src: *const u8, len: usize) {
     let _ = (src, len);
 }
 
+/// Issues strictly-in-bounds temporal (`prefetcht0`) read prefetches for up to
+/// the first 256 bytes of `[src, src + len)` so small reusable shared structures
+/// stay warm in L1/L2/L3 instead of evicting straight to DRAM.
+#[inline(always)]
+pub(crate) fn prefetch_read_t0(src: *const u8, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if len != 0 {
+        let p = src.cast::<i8>();
+        // SAFETY: `prefetcht0` is a non-faulting architectural hint, `wrapping_add`
+        // avoids `inbounds` provenance requirements on speculative/unmapped guest
+        // pointers, and every offset stays strictly in `[0, len)`.
+        unsafe {
+            std::arch::x86_64::_mm_prefetch(p, std::arch::x86_64::_MM_HINT_T0);
+            if len > 64 {
+                let last = len - 1;
+                std::arch::x86_64::_mm_prefetch(p.wrapping_add(64), std::arch::x86_64::_MM_HINT_T0);
+                std::arch::x86_64::_mm_prefetch(p.wrapping_add(last.min(128)), std::arch::x86_64::_MM_HINT_T0);
+                std::arch::x86_64::_mm_prefetch(p.wrapping_add(last.min(192)), std::arch::x86_64::_MM_HINT_T0);
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (src, len);
+}
+
 /// Copies `len` bytes of title memory at `src` to `dst` with the routine's
 /// one instruction and nothing asked first: for a source the caller knows
 /// committed (the fed heap's memory, `crate::heapfeed`, shown whole by the
@@ -1036,7 +1118,7 @@ mod tests {
         let mut sizes: Vec<usize> = (0..=300).collect();
         sizes.extend([
             319, 320, 321, 383, 384, 511, 512, 513, 1023, 1024, 2047, 2048, 2049, 2303, 2304, 2305, 2367, 2368, 2369,
-            2559, 2560, 2561, 4095, 4096, 4097, 16384, 65536,
+            2559, 2560, 2561, 4095, 4096, 4097, 16383, 16384, 16385, 16640, 32768, 65536,
         ]);
         let mut fns: Vec<(&str, unsafe extern "C" fn(*mut u8, *const u8, usize) -> u32)> =
             vec![("rep_movsb", larp_read_in_place)];
@@ -1228,8 +1310,11 @@ mod tests {
             ];
             prefetch_read_nta(std::ptr::null(), 0);
             prefetch_read_nta(guard, 4096);
+            prefetch_read_t0(std::ptr::null(), 0);
+            prefetch_read_t0(guard, 4096);
             for &len in &[0usize, 1, 64, 65, 128, 192, 193, 256, 1280, 4096] {
                 prefetch_read_nta(page0.add(4096 - len), len);
+                prefetch_read_t0(page0.add(4096 - len), len);
             }
             for &(name, copy_fn) in &fns {
                 for &len in &fault_sizes {

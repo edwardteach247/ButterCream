@@ -4454,22 +4454,46 @@ thread_local! {
         std::cell::RefCell::new(larp_deflate::Decompressor::new());
 }
 
+/// Validates a 2-byte RFC 1950 zlib header (CM=8, CINFO<=7, FDICT=0, FCHECK).
+#[inline]
+fn has_valid_zlib_header(source: &[u8]) -> bool {
+    source.len() >= 2 && {
+        let cmf = source[0];
+        let flg = source[1];
+        (cmf & 0x0f) == 8
+            && (cmf >> 4) <= 7
+            && (flg & 0x20) == 0
+            && (((u16::from(cmf) << 8) | u16::from(flg)) % 31) == 0
+    }
+}
+
 /// Inflates into a freshly allocated `Vec<u8>` without pre-zeroing via
-/// `Decompressor::zlib_uninit` when `libdeflate` is active (`skuza-oss/vodka`
-/// `2475487`, `LadrilloEnBici/Allan` `6dc4780`), falling back to zero-filled
-/// [`inflate_into`] for raw-deflate or missing-Adler-32 streams.
+/// `libdeflate` (`skuza-oss/vodka` `2475487`, `LadrilloEnBici/Allan` `6dc4780`).
+/// Valid RFC 1950 zlib streams (`len >= 6`) use `deflate_raw_uninit` over
+/// `&source[2..len - 4]` to skip Adler-32 checksums on BCPack+ZLIB textures,
+/// falling back to `zlib_uninit` on non-`Error(3)` failures (and then zero-filled
+/// [`inflate_into`] for raw-deflate or missing-Adler-32 streams).
 fn inflate_owned(source: &[u8], size: usize) -> Result<Vec<u8>, HRESULT> {
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(size).map_err(|_| E_OUTOFMEMORY)?;
     if size != 0 && use_libdeflate() {
+        let valid_hdr = has_valid_zlib_header(source);
         let decoded = LIBDEFLATE.with_borrow_mut(|slot| {
-            slot.as_mut()
-                .and_then(|d| d.zlib_uninit(source, &mut bytes.spare_capacity_mut()[..size]).ok())
+            let d = slot.as_mut()?;
+            let out = &mut bytes.spare_capacity_mut()[..size];
+            if valid_hdr && source.len() >= 6 {
+                match d.deflate_raw_uninit(&source[2..source.len() - 4], out) {
+                    Ok(written) => return Some(written),
+                    Err(larp_deflate::Error(3)) => return None,
+                    Err(_) => {}
+                }
+            }
+            d.zlib_uninit(source, out).ok()
         });
         if let Some(written) = decoded
             && written <= size
         {
-            // SAFETY: `zlib_uninit` returned `Ok(written)` and initialized `..written`.
+            // SAFETY: `deflate_raw_uninit`/`zlib_uninit` returned `Ok(written)` and initialized `..written`.
             unsafe { bytes.set_len(written) };
             return Ok(bytes);
         }
@@ -4507,25 +4531,36 @@ fn inflate_into_mode(source: &[u8], out: &mut [u8], libdeflate: bool) -> Result<
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
     }
-    let valid_hdr = source.len() >= 2 && {
-        let cmf = source[0];
-        let flg = source[1];
-        (cmf & 0x0f) == 8
-            && (cmf >> 4) <= 7
-            && (flg & 0x20) == 0
-            && (((u16::from(cmf) << 8) | u16::from(flg)) % 31) == 0
-    };
+    let valid_hdr = has_valid_zlib_header(source);
     let raw_src = if valid_hdr { &source[2..] } else { source };
     if libdeflate && !out.is_empty() {
         let fast = LIBDEFLATE.with_borrow_mut(|slot| {
             let d = slot.as_mut()?;
-            if let Ok(written) = d.deflate_raw(raw_src, out) {
-                return Some(written);
+            if valid_hdr && source.len() >= 6 {
+                match d.deflate_raw(&source[2..source.len() - 4], out) {
+                    Ok(written) => return Some(written),
+                    Err(larp_deflate::Error(3)) => return None,
+                    Err(_) => {}
+                }
+            } else {
+                match d.deflate_raw(raw_src, out) {
+                    Ok(written) => return Some(written),
+                    Err(larp_deflate::Error(3)) => return None,
+                    Err(_) => {}
+                }
             }
-            if let Ok(written) = d.zlib(source, out) {
-                return Some(written);
+            match d.zlib(source, out) {
+                Ok(written) => return Some(written),
+                Err(larp_deflate::Error(3)) => return None,
+                Err(_) => {}
             }
-            valid_hdr.then(|| d.deflate_raw(source, out).ok()).flatten()
+            if valid_hdr {
+                if let Ok(written) = d.deflate_raw(raw_src, out) {
+                    return Some(written);
+                }
+                return d.deflate_raw(source, out).ok();
+            }
+            None
         });
         if let Some(written) = fast {
             return Ok(written);
@@ -5114,6 +5149,23 @@ mod queue_tests {
     #[test]
     fn inflate_into_handles_raw_rfc1951_deflate_stream() {
         assert_inflate_hello(&ZLIB_HELLO[2..ZLIB_HELLO.len() - 4]);
+    }
+
+    #[test]
+    fn inflate_owned_handles_zlib_padded_missing_trailer_raw_and_short_buf() {
+        let mut padded = Vec::with_capacity(ZLIB_HELLO.len() + 64);
+        padded.extend_from_slice(ZLIB_HELLO);
+        padded.extend_from_slice(&[0u8; 64]);
+        for source in [
+            ZLIB_HELLO,
+            padded.as_slice(),
+            &ZLIB_HELLO[..ZLIB_HELLO.len() - 4],
+            &ZLIB_HELLO[2..ZLIB_HELLO.len() - 4],
+        ] {
+            let out = inflate_owned(source, 32).expect("inflate_owned");
+            assert_eq!(out, b"hello world");
+        }
+        assert_eq!(inflate_owned(ZLIB_HELLO, b"hello world".len() - 1), Err(INVALID_DATA));
     }
 
     fn test_lanes(staging: u64) -> Lanes {

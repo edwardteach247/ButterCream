@@ -3273,6 +3273,28 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// Zero-side-effect check for legacy `kind == 0` barriers that `barrier_on`
+/// provably drops without emitting any host barrier, layout entry, or twin/copy
+/// op (so `barrier()` avoids materializing/Reset/Close on an empty `HostList`).
+#[inline]
+fn is_noop_legacy_barrier(b: &Barrier, sync_decode: bool) -> bool {
+    if b.kind != 0 {
+        return false;
+    }
+    if b.first.is_null() {
+        return true;
+    }
+    if crate::resource::buffer_bytes(b.first).is_some() {
+        return sync_decode
+            && !legacy_buffer_needs_uav(b.kind, (b.second >> 32) as u32, b.last as u32);
+    }
+    const BEGIN_ONLY: u32 = 1;
+    if (b.flags & BEGIN_ONLY) != 0 {
+        return true;
+    }
+    sync_decode && is_metadata_only_transition(b.flags, (b.second >> 32) as u32, b.last as u32)
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
@@ -3283,6 +3305,18 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     let slice = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
     if try_split_state_boundary(this, |enc| enc.push_legacy_barriers(slice)) {
         return 0;
+    }
+    // Skip native `Reset` + `Close` when no host list is open yet and every
+    // legacy barrier in a small batch is provably a zero-side-effect no-op.
+    // SAFETY: `this` is one of our lists when non-null.
+    if !this.is_null()
+        && unsafe { (*this.cast::<List>()).host.is_none() }
+        && slice.len() <= 8
+    {
+        let sync_decode = crate::barriers::sync_decode_enabled();
+        if slice.iter().all(|b| is_noop_legacy_barrier(b, sync_decode)) {
+            return 0;
+        }
     }
     if let Some(list) = ensure_host(this) {
         barrier_on(list, slice);

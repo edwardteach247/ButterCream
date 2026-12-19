@@ -132,7 +132,9 @@ pub struct Director {
     phase_start_ms: u64,
     last_pin_ms: u64,
     last_glide_sync_ms: u64,
+    last_ground_sample_ms: u64,
     glide_ground_z: f32,
+    glide_target_z: f32,
     tp_tries: u32,
     tp_scripted: bool,
     cam: Option<Camera>,
@@ -154,7 +156,9 @@ impl Director {
             phase_start_ms: 0,
             last_pin_ms: 0,
             last_glide_sync_ms: 0,
+            last_ground_sample_ms: 0,
             glide_ground_z: 0.0,
+            glide_target_z: 0.0,
             tp_tries: 0,
             tp_scripted: false,
             cam: None,
@@ -290,14 +294,14 @@ impl Director {
 
     fn compute_chaos_center(&self, g: &Game<'_>, scene: &SceneSpec) -> Vec3 {
         let dir = match scene.cam_mode {
-            CamMode::Glide(delta) if delta.length() > 1.0 => {
+            CamMode::Glide(delta) | CamMode::StreetGlide(delta) if delta.length() > 1.0 => {
                 let len = delta.length();
                 Vec3::new(delta.x / len, delta.y / len, 0.0)
             }
             _ => horiz_forward(scene.heading_deg),
         };
         let ahead_m = match scene.cam_mode {
-            CamMode::Glide(_) => 26.0,
+            CamMode::Glide(_) | CamMode::StreetGlide(_) => 26.0,
             CamMode::Orbit(_) => 20.0,
             _ => 22.0,
         };
@@ -481,8 +485,19 @@ impl Director {
             CamMode::Glide(delta) if delta.length() > 1.0 => {
                 let cp = self.target_pos + Vec3::new(0.0, 0.0, scene.cam_dz);
                 let len = delta.length();
-                let look_drop = (scene.cam_dz * 0.55).max(5.5);
+                let look_drop = if scene.cam_dz >= 10.0 {
+                    (scene.cam_dz * 0.55).max(5.5)
+                } else {
+                    (scene.cam_dz * 0.30).clamp(0.5, 3.0)
+                };
                 let ahead = cp + delta * (60.0 / len) + Vec3::new(0.0, 0.0, -look_drop);
+                (cp, zrox::camera::look_at(cp, ahead))
+            }
+            CamMode::StreetGlide(delta) if delta.length() > 1.0 => {
+                let cp = self.target_pos + Vec3::new(0.0, 0.0, scene.cam_dz);
+                let len = delta.length();
+                let look_drop = (scene.cam_dz * 0.25).clamp(0.4, 2.2);
+                let ahead = cp + delta * (75.0 / len) + Vec3::new(0.0, 0.0, -look_drop);
                 (cp, zrox::camera::look_at(cp, ahead))
             }
             CamMode::Orbit(radius) => {
@@ -507,6 +522,7 @@ impl Director {
             }
         };
         self.glide_ground_z = self.target_pos.z;
+        self.glide_target_z = self.target_pos.z;
         match g.create_camera(cam_pos, rot, scene.cam_fov) {
             Ok(cam) => {
                 let _ = g.render_cameras(&cam, 0);
@@ -772,7 +788,7 @@ impl Director {
                 self.ensure_camera_rendering(g, &scene);
                 // Stage initial chaos vehicle pileup smoothly during StreamingBurst (1 car/tick).
                 if let Some(cs) = scene.chaos {
-                    let initial_cap = if matches!(scene.cam_mode, CamMode::Glide(_)) {
+                    let initial_cap = if matches!(scene.cam_mode, CamMode::Glide(_) | CamMode::StreetGlide(_)) {
                         ChaosSpec { car_count: (cs.car_count * 2 / 3).max(6), ..cs }
                     } else {
                         cs
@@ -794,7 +810,7 @@ impl Director {
                 self.pin_clock_if_due(g, &scene, now);
                 self.ensure_camera_rendering(g, &scene);
                 if let Some(cs) = scene.chaos {
-                    let initial_cap = if matches!(scene.cam_mode, CamMode::Glide(_)) {
+                    let initial_cap = if matches!(scene.cam_mode, CamMode::Glide(_) | CamMode::StreetGlide(_)) {
                         ChaosSpec { car_count: (cs.car_count * 2 / 3).max(6), ..cs }
                     } else {
                         cs
@@ -817,7 +833,7 @@ impl Director {
                 self.pin_clock_if_due(g, &scene, now);
                 self.ensure_camera_rendering(g, &scene);
                 if let Some(cs) = scene.chaos {
-                    let cap = if matches!(scene.cam_mode, CamMode::Glide(_)) {
+                    let cap = if matches!(scene.cam_mode, CamMode::Glide(_) | CamMode::StreetGlide(_)) {
                         ChaosSpec { car_count: (cs.car_count * 2 / 3).max(6), ..cs }
                     } else {
                         cs
@@ -833,7 +849,9 @@ impl Director {
                     } else {
                         self.phase_start_ms = now;
                         self.last_glide_sync_ms = 0;
+                        self.last_ground_sample_ms = 0;
                         self.glide_ground_z = self.target_pos.z;
+                        self.glide_target_z = self.target_pos.z;
                         let flags = 1 | 2 | (u32::from(self.cam.is_some()) << 2);
                         ipc::publish_phase(share, idx, sc, &scene.id, BenchPhase::CameraPan, flags);
                         self.state = State::CameraPan;
@@ -862,7 +880,11 @@ impl Director {
                         let dir = Vec3::new(delta.x / len, delta.y / len, 0.0);
                         if let Some(cam) = self.cam {
                             let fwd = delta * (60.0 / len);
-                            let look_drop = (scene.cam_dz * 0.55).max(7.5);
+                            let look_drop = if scene.cam_dz >= 10.0 {
+                                (scene.cam_dz * 0.55).max(7.5)
+                            } else {
+                                (scene.cam_dz * 0.30).clamp(0.5, 3.0)
+                            };
                             let sway = libm::sinf(frac * core::f32::consts::TAU) * 0.25;
                             let mut rot = zrox::camera::look_at(cam_pos, cam_pos + fwd + Vec3::new(0.0, 0.0, -look_drop));
                             rot.yaw = deg_to_rad_wrapped(rot.yaw * (180.0 / core::f32::consts::PI)) + sway;
@@ -874,6 +896,72 @@ impl Director {
                             g,
                             Vec3::new(base.x + dir.x * 32.0, base.y + dir.y * 32.0, self.target_pos.z),
                             self.target_pos.z,
+                        );
+                        if let Some(cs) = scene.chaos {
+                            if frac >= 0.30 && !self.chaos.glide_ambush_done {
+                                self.chaos.glide_ambush_done = true;
+                                self.chaos.center = active_chaos_center;
+                            }
+                            if self.chaos.glide_ambush_done {
+                                self.spawn_chaos_cars_step(g, cs, self.chaos.center, now, 1);
+                            }
+                        }
+                    }
+                    CamMode::StreetGlide(delta) => {
+                        let base = self.target_pos + delta * frac;
+                        // Sample street height deterministically (~2.8 Hz), ignoring elevated tracks/roofs.
+                        if self.last_ground_sample_ms == 0 || now.saturating_sub(self.last_ground_sample_ms) >= 350 {
+                            let prev_ms = self.last_ground_sample_ms;
+                            self.last_ground_sample_ms = now;
+                            let ref_z = self.glide_target_z;
+                            if let Some(hit) = g
+                                .raycast(
+                                    Vec3::new(base.x, base.y, ref_z + 14.0),
+                                    Vec3::new(base.x, base.y, ref_z - 14.0),
+                                    Hits::MAP,
+                                    None,
+                                )
+                                .ok()
+                                .flatten()
+                            {
+                                // Ignore sudden roof/overpass spikes above +6.5 m and sinkholes below sea level.
+                                if hit.position.z <= ref_z + 6.5 && hit.position.z >= -1.0 {
+                                    self.glide_target_z = hit.position.z.max(0.5);
+                                }
+                            }
+                            // Time-weighted exponential smoothing (framerate-independent).
+                            let dt_s = if prev_ms == 0 {
+                                0.0
+                            } else {
+                                (now.saturating_sub(prev_ms) as f32 * 0.001).clamp(0.0, 1.0)
+                            };
+                            let alpha = if dt_s == 0.0 {
+                                1.0
+                            } else {
+                                1.0 - libm::expf(-dt_s / 0.40)
+                            };
+                            self.glide_ground_z += (self.glide_target_z - self.glide_ground_z) * alpha;
+                        }
+                        let cam_pos = Vec3::new(base.x, base.y, self.glide_ground_z + scene.cam_dz);
+                        if self.last_glide_sync_ms == 0 || now.saturating_sub(self.last_glide_sync_ms) >= 1000 {
+                            self.last_glide_sync_ms = now;
+                            let _ = g.set_streaming_focus(Some(cam_pos), 2500);
+                        }
+                        let len = delta.length().max(1.0);
+                        let dir = Vec3::new(delta.x / len, delta.y / len, 0.0);
+                        if let Some(cam) = self.cam {
+                            let fwd = Vec3::new(dir.x * 75.0, dir.y * 75.0, 0.0);
+                            let look_drop = (scene.cam_dz * 0.25).clamp(0.4, 2.2);
+                            let sway = libm::sinf(frac * core::f32::consts::TAU * 2.0) * 0.14;
+                            let mut rot = zrox::camera::look_at(cam_pos, cam_pos + fwd + Vec3::new(0.0, 0.0, -look_drop));
+                            rot.yaw = deg_to_rad_wrapped(rot.yaw * (180.0 / core::f32::consts::PI)) + sway;
+                            let _ = cam.set_position(cam_pos);
+                            let _ = cam.set_rotation(rot);
+                        }
+                        active_chaos_center = snap_to_street(
+                            g,
+                            Vec3::new(base.x + dir.x * 32.0, base.y + dir.y * 32.0, self.glide_ground_z),
+                            self.glide_ground_z,
                         );
                         if let Some(cs) = scene.chaos {
                             if frac >= 0.30 && !self.chaos.glide_ambush_done {
