@@ -28,7 +28,7 @@ use crate::shadow::{BufferFailure, Shadow};
 /// or `VIEW_INTEGER` (`31`).
 pub(crate) const SLOT_STRIDE_CBV: u32 = larp_shader::emit::VIEW_CONSTANT;
 
-const MADE_STRIPES: usize = 1024;
+const MADE_STRIPES: usize = 4096;
 const KEPT_STRIPES: usize = 256;
 
 /// Fibonacci multiplicative hash (`0x9e37_79b1`) to spread power-of-two strided
@@ -41,8 +41,8 @@ const fn kept_stripe(idx: usize) -> usize {
 
 #[inline]
 const fn made_stripe(index: u32) -> usize {
-    debug_assert!(MADE_STRIPES == 1024);
-    (index.wrapping_mul(0x9e37_79b1) >> 22) as usize
+    debug_assert!(MADE_STRIPES == 4096);
+    (index.wrapping_mul(0x9e37_79b1) >> 20) as usize
 }
 
 #[repr(align(64))]
@@ -3337,7 +3337,11 @@ impl HostHeap {
     #[inline(never)]
     fn wait_batch_pending(&self, index: u32) {
         let mut spins = 0u32;
-        while self.made[index as usize].load(std::sync::atomic::Ordering::Acquire) == BATCH_PENDING {
+        while self
+            .made
+            .get(index as usize)
+            .is_some_and(|m| m.load(std::sync::atomic::Ordering::Acquire) == BATCH_PENDING)
+        {
             if spins < 64 {
                 spins += 1;
                 std::hint::spin_loop();
@@ -6051,10 +6055,11 @@ impl HostHeap {
     /// a slot never made or left null.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
-        let _stripe = self.made_locks[made_stripe(index)]
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _stripe = match self.made_locks[made_stripe(index)].0.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Some("busy".into()),
+        };
         let key = self.made.get(index as usize)?.load(std::sync::atomic::Ordering::Relaxed);
         if key == 0 {
             return Some("null".into());
