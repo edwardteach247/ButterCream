@@ -36,6 +36,8 @@ cbuffer Params : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
+    float bar_u_scale;
+    float bar_v_scale;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -156,17 +158,69 @@ float4 encode_output(float4 col, float2 pos_xy) {
     }
     return col;
 }
+// Samples both opposing edges of a 16:9 interface plane; returns the minimum
+// alpha when both edges are opaque black (cutscene letterbox bars or full-screen
+// fades), or -1.0 to discard non-black HUD content outside the 16:9 area
+// (`W12E-4a`, `02-larpcity 43cfd44b3` / `47-clancy-larp 7454a4a`).
+float bar_edge_alpha(float2 first_uv, float2 second_uv) {
+    float4 e0 = plane.SampleLevel(stretch, first_uv, 0);
+    float4 e1 = plane.SampleLevel(stretch, second_uv, 0);
+    float a = min(e0.a, e1.a);
+    float m = max(max(e0.r, max(e0.g, e0.b)), max(e1.r, max(e1.g, e1.b)));
+    return (a >= 0.90 && m <= 0.03) ? a : -1.0;
+}
+float2 map_bar_uv(float2 uv) {
+    if (bar_u_scale != 0.0) {
+        uv.x = (uv.x - 0.5) * bar_u_scale + 0.5;
+    }
+    if (bar_v_scale != 0.0) {
+        uv.y = (uv.y - 0.5) * bar_v_scale + 0.5;
+    }
+    return uv;
+}
 float4 texel(Corner c) : SV_Target {
-    return encode_output(plane.Sample(stretch, c.uv), c.at.xy);
+    float2 uv = map_bar_uv(c.uv);
+    float4 col;
+    if (uv.x < 0.0 || uv.x > 1.0) {
+        float a = bar_edge_alpha(float2(0.0, saturate(uv.y)), float2(1.0, saturate(uv.y)));
+        if (a < 0.0) {
+            discard;
+        }
+        col = float4(0.0, 0.0, 0.0, a);
+    } else if (uv.y < 0.0 || uv.y > 1.0) {
+        float a = bar_edge_alpha(float2(saturate(uv.x), 0.0), float2(saturate(uv.x), 1.0));
+        if (a < 0.0) {
+            discard;
+        }
+        col = float4(0.0, 0.0, 0.0, a);
+    } else {
+        col = plane.Sample(stretch, uv);
+    }
+    return encode_output(col, c.at.xy);
 }
 // Area box-filter downscaler for planes larger than the output target (e.g. 4K
 // UI plane downscaled onto 1080p/720p), routed through the shared HDR/SDR encoder.
 float4 area(Corner c) : SV_Target {
+    float2 uv = map_bar_uv(c.uv);
+    if (uv.x < 0.0 || uv.x > 1.0) {
+        float a = bar_edge_alpha(float2(0.0, saturate(uv.y)), float2(1.0, saturate(uv.y)));
+        if (a < 0.0) {
+            discard;
+        }
+        return encode_output(float4(0.0, 0.0, 0.0, a), c.at.xy);
+    }
+    if (uv.y < 0.0 || uv.y > 1.0) {
+        float a = bar_edge_alpha(float2(saturate(uv.x), 0.0), float2(saturate(uv.x), 1.0));
+        if (a < 0.0) {
+            discard;
+        }
+        return encode_output(float4(0.0, 0.0, 0.0, a), c.at.xy);
+    }
     uint w, h;
     plane.GetDimensions(w, h);
     float2 size = float2(w, h);
-    float2 step = float2(abs(ddx(c.uv.x)), abs(ddy(c.uv.y))) * size;
-    float2 lo = c.uv * size - 0.5 * step;
+    float2 step = float2(abs(ddx(uv.x)), abs(ddy(uv.y))) * size;
+    float2 lo = uv * size - 0.5 * step;
     float2 hi = lo + step;
     int2 first = int2(floor(lo));
     int2 last = min(int2(ceil(hi)) - 1, first + 7);
@@ -540,7 +594,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 3,
+                        Num32BitValues: 5,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -959,6 +1013,37 @@ pub(crate) fn record_with_overlay(
     true
 }
 
+fn wide_bars_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_WIDE_BARS").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
+
+/// Computes `(bar_u_scale, bar_v_scale)` for extending opaque-black 16:9 cutscene
+/// bars & fades across non-16:9 native outputs (`W12E-4a`):
+/// - Wider than 16:9 (21:9, 32:9): `(size[0] / (size[1]*16/9), 0.0)`
+/// - Taller than 16:9 (16:10, 4:3): `(0.0, size[1] / (size[0]*9/16))`
+/// - 16:9 or non-16:9 plane: `(0.0, 0.0)`
+fn interface_bar_scales(size: [u32; 2], plane: [u64; 2]) -> (f32, f32) {
+    if size[0] == 0 || size[1] == 0 || plane[1] == 0 || plane[0] * 9 != plane[1] * 16 {
+        return (0.0, 0.0);
+    }
+    let lhs = u64::from(size[0]) * 9;
+    let rhs = u64::from(size[1]) * 16;
+    if lhs > rhs {
+        let inner_w = size[1] as f32 * 16.0 / 9.0;
+        (size[0] as f32 / inner_w, 0.0)
+    } else if lhs < rhs {
+        let inner_h = size[0] as f32 * 9.0 / 16.0;
+        (0.0, size[1] as f32 / inner_h)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
 fn fit_ui_aspect(size: [u32; 2], ui: &ID3D12Resource) -> bool {
     if crate::hud_layout::active() || larp_core::NATIVE_OUTPUT.get() != Some(&(size[0], size[1])) {
         return false;
@@ -1044,8 +1129,6 @@ fn record_draw(
             | (u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM) << 4)
             | (u32::from(blend) << 5)
             | (u32::from(under.is_some()) << 6);
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
-        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);
         let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
@@ -1055,9 +1138,24 @@ fn record_draw(
             MinDepth: 0.0,
             MaxDepth: 1.0,
         });
+        let (mut bar_u_scale, mut bar_v_scale) = (0.0f32, 0.0f32);
         if blend && fit_ui_aspect(size, video.0) {
-            vp = fit_16_9_hud_viewport(vp, size);
+            if wide_bars_enabled() {
+                let src_desc = video.0.GetDesc();
+                (bar_u_scale, bar_v_scale) =
+                    interface_bar_scales(size, [src_desc.Width, u64::from(src_desc.Height)]);
+            } else {
+                vp = fit_16_9_hud_viewport(vp, size);
+            }
         }
+        let constants = [
+            exposure_mul.to_bits(),
+            paper_white.to_bits(),
+            flags,
+            bar_u_scale.to_bits(),
+            bar_v_scale.to_bits(),
+        ];
+        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         if !blend && window_viewport.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
         }
@@ -1129,5 +1227,23 @@ mod tests {
         assert_eq!(seen, 0x0F);
         assert_eq!(overlay_format_bit(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB), None);
         assert_eq!(overlay_format_bit(DXGI_FORMAT_UNKNOWN), None);
+    }
+
+    #[test]
+    fn w12e_4a_interface_bar_scales_cover_21_9_32_9_and_16_10_symmetrically() {
+        // 32:9 and 21:9 extend left/right bars (`bar_u_scale > 1`, `bar_v_scale == 0`).
+        let (u32, v32) = interface_bar_scales([5120, 1440], [3840, 2160]);
+        assert!((u32 - 2.0).abs() < 1e-6 && v32 == 0.0);
+        let (u21, v21) = interface_bar_scales([3440, 1440], [3840, 2160]);
+        assert!((u21 - (3440.0 / 2560.0)).abs() < 1e-6 && v21 == 0.0);
+
+        // 16:10 extends top/bottom bars (`bar_u_scale == 0`, `bar_v_scale > 1`).
+        let (u1610, v1610) = interface_bar_scales([2560, 1600], [3840, 2160]);
+        assert!(u1610 == 0.0 && (v1610 - (1600.0 / 1440.0)).abs() < 1e-6);
+
+        // 16:9, non-16:9 planes, or zero sizes keep (0, 0).
+        assert_eq!(interface_bar_scales([2560, 1440], [3840, 2160]), (0.0, 0.0));
+        assert_eq!(interface_bar_scales([5120, 1440], [5120, 1440]), (0.0, 0.0));
+        assert_eq!(interface_bar_scales([0, 0], [3840, 2160]), (0.0, 0.0));
     }
 }

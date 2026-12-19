@@ -5656,6 +5656,7 @@ fn flush_failure_telemetry_try_lock() {
 /// the command, on a D3D12 that has the layer).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     crate::hdrauto::restore();
+    crate::display_awake::clear_for_thread();
     let mut text = what.to_string();
     let mut removed = false;
     if let Some(host) = host_if_initialized() {
