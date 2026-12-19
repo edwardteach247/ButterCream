@@ -15,6 +15,7 @@
 #![allow(dead_code)]
 
 use std::mem::{align_of, offset_of, size_of};
+use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_SIGNATURE_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_DISPATCH_RAYS_DESC,
@@ -29,6 +30,11 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12SerializeRootSignature, ID3D12CommandSignature, ID3D12Device, ID3D12GraphicsCommandList,
     ID3D12PipelineState, ID3D12RootSignature,
 };
+
+/// Architectural guardrail (`V5-B2`): ButterCreme preserves **hint-only** DXR 1.2
+/// SER (`dx::MaybeReorderThread` in RayGen, zero `HitObject`) to prevent the
+/// `0x887A0006` Blackwell TDR observed with `HitObject` pipelines.
+pub(crate) const SER_HINT_ONLY: bool = true;
 
 /// Required GPU virtual-address alignment for every non-null DXR Shader Binding Table
 /// (`D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT` = 64 bytes).
@@ -669,6 +675,63 @@ pub(crate) const INDIRECT_DISPATCH_RAYS_ARG_CS_DXIL: &[u8] = &[
     0x60, 0x0F, 0xBE, 0xC0, 0x0F, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
+/// Validates SBT tables, workgroup dimensions, buffer VA/offset alignments, and
+/// byte-range overflow before recording [`IndirectRaysConverter::record_convert`].
+///
+/// Prevents `0x887A0006` device removals from misaligned `D3D12_DISPATCH_RAYS_DESC`
+/// destinations (must be 8-byte aligned to match `align_of::<D3D12_DISPATCH_RAYS_DESC>()`)
+/// or zero/overflowing workgroup sizes.
+pub(crate) fn validate_convert_args(
+    template: &IndirectDispatchRaysTemplate,
+    src_gpu_va: u64,
+    src_byte_offset: u32,
+    dst_gpu_va: u64,
+    dst_byte_offset: u32,
+) -> Result<(), &'static str> {
+    template.validate_sbt()?;
+    let [tx, ty, tz] = template.threads_per_group;
+    if tx == 0 || ty == 0 || tz == 0 {
+        return Err("threads_per_group components must be non-zero");
+    }
+    let limit = if template.max_total_rays != 0 && template.max_total_rays <= MAX_DISPATCH_RAYS_THREADS {
+        template.max_total_rays
+    } else {
+        MAX_DISPATCH_RAYS_THREADS
+    };
+    let group_threads = u64::from(tx)
+        .checked_mul(u64::from(ty))
+        .and_then(|xy| xy.checked_mul(u64::from(tz)))
+        .ok_or("threads_per_group product overflows u64")?;
+    if group_threads > u64::from(limit) {
+        return Err("threads_per_group exceeds max_total_rays");
+    }
+    if src_gpu_va == 0 || !src_gpu_va.is_multiple_of(4) {
+        return Err("src_gpu_va must be non-zero and 4-byte aligned");
+    }
+    if !src_byte_offset.is_multiple_of(4) {
+        return Err("src_byte_offset must be 4-byte aligned");
+    }
+    let src_end = src_byte_offset
+        .checked_add(12)
+        .ok_or("src_byte_offset + 12 overflows u32")?;
+    src_gpu_va
+        .checked_add(u64::from(src_end))
+        .ok_or("src_gpu_va + src_byte_offset + 12 overflows u64")?;
+    if dst_gpu_va == 0 || !dst_gpu_va.is_multiple_of(8) {
+        return Err("dst_gpu_va must be non-zero and 8-byte aligned");
+    }
+    if !dst_byte_offset.is_multiple_of(8) {
+        return Err("dst_byte_offset must be 8-byte aligned");
+    }
+    let dst_end = dst_byte_offset
+        .checked_add(DISPATCH_RAYS_DESC_BYTES as u32)
+        .ok_or("dst_byte_offset + 104 overflows u32")?;
+    dst_gpu_va
+        .checked_add(u64::from(dst_end))
+        .ok_or("dst_gpu_va + dst_byte_offset + 104 overflows u64")?;
+    Ok(())
+}
+
 /// GPU pipeline & `ExecuteIndirect` command signature for indirect `DispatchRays`
 /// argument conversion (`[gx, gy, gz] -> 104-byte D3D12_DISPATCH_RAYS_DESC`).
 pub(crate) struct IndirectRaysConverter {
@@ -677,7 +740,44 @@ pub(crate) struct IndirectRaysConverter {
     command_signature: ID3D12CommandSignature,
 }
 
+// SAFETY: D3D12 root signatures, compute PSOs, and command signatures are immutable
+// free-threaded COM objects once created.
+unsafe impl Send for IndirectRaysConverter {}
+unsafe impl Sync for IndirectRaysConverter {}
+
+static CONVERTER: OnceLock<Option<IndirectRaysConverter>> = OnceLock::new();
+
 impl IndirectRaysConverter {
+    /// Lazily creates (once per process) and returns the shared indirect `DispatchRays`
+    /// argument converter, failing closed to `None` on driver refusal so indirect SER
+    /// falls back cleanly to the paired compute PSO.
+    pub(crate) fn get_or_init(device: &ID3D12Device) -> Option<&'static Self> {
+        CONVERTER
+            .get_or_init(|| match Self::create(device) {
+                Ok(conv) => {
+                    tracing::info!(
+                        hint_only = SER_HINT_ONLY,
+                        desc_bytes = DISPATCH_RAYS_DESC_BYTES,
+                        "DXR 1.2 indirect DispatchRays arg converter ready (hint-only SER)"
+                    );
+                    Some(conv)
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "DXR 1.2 indirect DispatchRays arg converter unavailable; indirect SER stays on compute fallback"
+                    );
+                    None
+                }
+            })
+            .as_ref()
+    }
+
+    /// Fast non-blocking check returning `true` once [`Self::get_or_init`] succeeded.
+    #[inline]
+    pub(crate) fn is_ready() -> bool {
+        CONVERTER.get().is_some_and(Option::is_some)
+    }
     /// Creates the minimal 32-DWORD root signature (`b0` + `t0` + `u0`), compute PSO
     /// from [`INDIRECT_DISPATCH_RAYS_ARG_CS_DXIL`], and 104-byte
     /// `D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS` command signature.
@@ -783,9 +883,18 @@ impl IndirectRaysConverter {
 
     /// Records the 1-thread GPU conversion pass `[gx, gy, gz] -> 104 B D3D12_DISPATCH_RAYS_DESC`.
     ///
+    /// **CRITICAL ORDERING:** This replaces the active compute root signature and PSO
+    /// with the converter's 32-DWORD root signature. Callers MUST invoke it inside the
+    /// indirect argument preparation step *before* binding the RayGen shader's compute
+    /// root signature and root arguments (invalidating `host_pipeline` / `host_roots[1]`
+    /// and bumping draw state), then transition `dst` from `UNORDERED_ACCESS` to
+    /// `INDIRECT_ARGUMENT`, bind the title shader's compute root arguments, bind
+    /// `SetPipelineState1(ser.state_object())`, and finally call
+    /// `ExecuteIndirect(self.command_signature(), 1, dst, dst_at, None, 0)`.
+    ///
     /// Callers must ensure:
     /// - `src_gpu_va` is in a readable state (`SHADER_RESOURCE` / `GENERIC_READ`),
-    /// - `dst_gpu_va` is in `UNORDERED_ACCESS`,
+    /// - `dst_gpu_va` is in `UNORDERED_ACCESS` and 8-byte aligned,
     /// - a `COMPUTE_SHADING/UAV -> EXECUTE_INDIRECT/INDIRECT_ARGUMENT` barrier follows
     ///   before `ExecuteIndirect(self.command_signature(), ...)`, and
     /// - compute root signature / PSO cache is re-bound or invalidated afterwards.
@@ -798,6 +907,10 @@ impl IndirectRaysConverter {
         dst_gpu_va: u64,
         dst_byte_offset: u32,
     ) {
+        debug_assert!(
+            validate_convert_args(template, src_gpu_va, src_byte_offset, dst_gpu_va, dst_byte_offset).is_ok(),
+            "IndirectRaysConverter::record_convert called with invalid args"
+        );
         let constants = template.root_constants(src_byte_offset, dst_byte_offset).as_dwords();
         // SAFETY: caller guarantees `list` is open and `src_gpu_va`/`dst_gpu_va` are live GPU VAs.
         unsafe {
@@ -813,6 +926,33 @@ impl IndirectRaysConverter {
             list.SetComputeRootUnorderedAccessView(2, dst_gpu_va);
             list.Dispatch(1, 1, 1);
         }
+    }
+
+    /// Validated wrapper around [`Self::record_convert`] returning the
+    /// `D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS` command signature on success,
+    /// or an error string without touching `list` if any invariant fails.
+    pub(crate) unsafe fn record_convert_checked(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        template: &IndirectDispatchRaysTemplate,
+        src_gpu_va: u64,
+        src_byte_offset: u32,
+        dst_gpu_va: u64,
+        dst_byte_offset: u32,
+    ) -> Result<&ID3D12CommandSignature, &'static str> {
+        validate_convert_args(template, src_gpu_va, src_byte_offset, dst_gpu_va, dst_byte_offset)?;
+        // SAFETY: arguments were validated above; caller upholds open list, live VAs, and barriers.
+        unsafe {
+            self.record_convert(
+                list,
+                template,
+                src_gpu_va,
+                src_byte_offset,
+                dst_gpu_va,
+                dst_byte_offset,
+            );
+        }
+        Ok(&self.command_signature)
     }
 }
 
@@ -974,5 +1114,35 @@ mod tests {
         // Must contain a DXIL chunk (`b"DXIL"`) and a PSV0 validation chunk (`b"PSV0"`).
         assert!(bytes.windows(4).any(|w| w == b"DXIL"));
         assert!(bytes.windows(4).any(|w| w == b"PSV0"));
+    }
+
+    #[test]
+    fn validate_convert_args_enforces_alignment_bounds_and_hint_only_ser() {
+        assert!(SER_HINT_ONLY);
+        let tmpl = IndirectDispatchRaysTemplate::raygen_only(0x8000, 64, [32, 1, 1]);
+        assert!(validate_convert_args(&tmpl, 0x1000, 0, 0x2000, 0).is_ok());
+        assert!(validate_convert_args(&tmpl, 0x1004, 12, 0x2008, 104).is_ok());
+
+        // Zero / misaligned VAs and offsets fail closed.
+        assert!(validate_convert_args(&tmpl, 0, 0, 0x2000, 0).is_err());
+        assert!(validate_convert_args(&tmpl, 0x1002, 0, 0x2000, 0).is_err());
+        assert!(validate_convert_args(&tmpl, 0x1000, 2, 0x2000, 0).is_err());
+        assert!(validate_convert_args(&tmpl, 0x1000, 0, 0, 0).is_err());
+        assert!(validate_convert_args(&tmpl, 0x1000, 0, 0x2004, 0).is_err());
+        assert!(validate_convert_args(&tmpl, 0x1000, 0, 0x2000, 4).is_err());
+
+        // Overflowing byte offsets / VAs fail closed.
+        assert!(validate_convert_args(&tmpl, 0x1000, u32::MAX - 3, 0x2000, 0).is_err());
+        assert!(validate_convert_args(&tmpl, 0x1000, 0, 0x2000, u32::MAX - 7).is_err());
+        assert!(validate_convert_args(&tmpl, u64::MAX - 7, 0, 0x2000, 0).is_err());
+        assert!(validate_convert_args(&tmpl, 0x1000, 0, u64::MAX - 7, 0).is_err());
+
+        // Zero or absurd threads_per_group fail closed.
+        let mut zero_tpg = tmpl;
+        zero_tpg.threads_per_group = [32, 0, 1];
+        assert!(validate_convert_args(&zero_tpg, 0x1000, 0, 0x2000, 0).is_err());
+        let mut huge_tpg = tmpl;
+        huge_tpg.threads_per_group = [2048, 2048, 512];
+        assert!(validate_convert_args(&huge_tpg, 0x1000, 0, 0x2000, 0).is_err());
     }
 }
