@@ -1334,6 +1334,16 @@ pub(crate) struct State {
     /// Phase 18B: active run of consecutive mergeable `ExecuteIndirect(max=1)` calls
     /// compacted into a single root-argument `ExecuteIndirect(N)` on flush.
     mdei_run: MdeiRun,
+    /// `V5-D3`: false at the start of a new graphics render pass (until any graphics
+    /// draw/mesh/indirect call executes on the host list), permitting render-pass-boundary
+    /// hoisted MDEI gathers (`LARP_MDEI_PASS_HOIST`) right before the pass's draws with
+    /// zero mid-pass Gfx<->Compute WFI switches while keeping `LARP_MDEI_INLINE` OFF.
+    pass_has_drawn: bool,
+    /// `V5-D3`: command-list indirect write epoch recorded at the start of the active
+    /// graphics render pass.
+    pass_boundary_epoch: u64,
+    /// `V5-D3`: reusable lazily-allocated render-pass-boundary MDEI gather batcher.
+    pass_gather_batch: Option<Box<crate::indirect::PassGatherBatch>>,
     /// Wave D.2: cached `retained_bytes()` refreshed every 16 resets instead of
     /// walking 45+ container fields on all ~200k list resets/capture.
     cached_retained_bytes: usize,
@@ -1557,6 +1567,11 @@ struct MdeiRun {
     /// + barriers + pipeline restoration right before `ExecuteIndirect(N)` instead
     /// of prelude hoisting (unlocking `skip_prior_write` draws!).
     inline_gather: bool,
+    /// `V5-D3`: True when a prior-written indirect run starts strictly at a graphics
+    /// render-pass boundary (`!pass_has_drawn` + `LARP_MDEI_PASS_HOIST`) and hoists
+    /// its `gather_cs` batch right before the render pass's first draw via
+    /// [`crate::indirect::hoist_pass_gathers`] without any mid-pass Gfx<->Compute switch.
+    pass_hoist: bool,
     list_id: u64,
     part: u64,
     indirect_epoch: u64,
@@ -1628,6 +1643,8 @@ struct MdeiRun {
     /// Reusable scratch buffers for in-line mid-list `gather_cs` upload & per-source job spans.
     inline_words: Vec<u32>,
     inline_src_groups: Vec<(usize, u32, u32)>,
+    /// Reusable scratch buffer of per-draw source offsets for `PassGatherBatch::push_run` (`V5-D3`).
+    pass_hoist_offsets: Vec<u64>,
     /// Captured host `ID3D12Resource` pointers for scoped `WindowVisibility` buffer barriers
     /// (`V5-A2`, cold tail of `MdeiRun` — untouched unless `a1f6cdf8874960a9` runs).
     window_vis_bufs: [usize; WINDOW_VIS_MAX_BUFS],
@@ -1645,6 +1662,7 @@ impl Default for MdeiRun {
             window_visibility_barrier: false,
             direct: false,
             inline_gather: false,
+            pass_hoist: false,
             list_id: 0,
             part: 0,
             indirect_epoch: 0,
@@ -1688,6 +1706,7 @@ impl Default for MdeiRun {
             entry_scratch: Vec::new(),
             inline_words: Vec::new(),
             inline_src_groups: Vec::new(),
+            pass_hoist_offsets: Vec::new(),
             window_vis_bufs: [0; WINDOW_VIS_MAX_BUFS],
             mdei_window_vis_bufs: [0; WINDOW_VIS_MAX_BUFS],
             mdei_window_vis_len: 0,
@@ -1705,6 +1724,7 @@ impl MdeiRun {
         self.mdei_window_vis_fallback = false;
         self.direct = false;
         self.inline_gather = false;
+        self.pass_hoist = false;
         self.fast_append_ok = false;
         self.all_srvs_cached = false;
         self.persistent_len = 0;
@@ -3082,6 +3102,13 @@ struct Built {
     slot_chunk: usize,
     slot_offset: u64,
     slot_mask: u64,
+    /// `V5-D4`: `HostHeap::dirty_ring().epoch()` snapshotted before building/revalidating
+    /// this table, plus the contiguous virtual title-slot span `[mirror_first .. +mirror_count)`
+    /// (`mirror_count == 0` when table extends past heap end or is empty). Kept in the cold
+    /// tail past `words` so CL0..CL4 layout assertions remain exact.
+    mirror_epoch: u64,
+    mirror_first: u32,
+    mirror_count: u32,
 }
 
 const _: () = {
@@ -3724,6 +3751,9 @@ impl Built {
         self.has_packed_shift = false;
         self.has_dynamic_slots = false;
         self.shift_epoch = 0;
+        self.mirror_epoch = 0;
+        self.mirror_first = 0;
+        self.mirror_count = 0;
     }
 
     /// Releases only oversized outlier capacities without clearing active
@@ -5227,13 +5257,105 @@ impl State {
     fn flush_draw_counts(&mut self) {
         let d = std::mem::replace(&mut self.local_drawn, 0);
         if d != 0 {
-            DRAWN.fetch_add(u64::from(d), Ordering::Relaxed);
+            let total = DRAWN.fetch_add(u64::from(d), Ordering::Relaxed) + u64::from(d);
+            note_draw_frame(crate::frame::current(), total);
         }
         let c = std::mem::replace(&mut self.local_dispatched, 0);
         if c != 0 {
             DISPATCHED.fetch_add(u64::from(c), Ordering::Relaxed);
         }
     }
+}
+
+/// Frames with at most this many draws are fullscreen movies or loading screens
+/// (`W11A++-16`, `L7-slaktarnvi fc59215`; gameplay renders thousands of draws).
+const QUIET_FRAME_DRAWS: u64 = 300;
+static QUIET_FRAME_SEEN: AtomicU64 = AtomicU64::new(u64::MAX);
+static QUIET_DRAWS_AT_START: AtomicU64 = AtomicU64::new(0);
+static LAST_FRAME_DRAWS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn note_draw_frame(frame: u64, drawn: u64) {
+    let seen = QUIET_FRAME_SEEN.load(Ordering::Relaxed);
+    if seen != frame
+        && QUIET_FRAME_SEEN
+            .compare_exchange(seen, frame, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let start = QUIET_DRAWS_AT_START.swap(drawn, Ordering::Relaxed);
+        if seen != u64::MAX {
+            LAST_FRAME_DRAWS.store(drawn.saturating_sub(start), Ordering::Relaxed);
+        }
+    }
+}
+
+/// Whether the previous completed frame was a quiet fullscreen movie/loading
+/// frame (`<= 300` draws). Used by ultrawide Bink pillarboxing (`W11A++-16`)
+/// and F9 `LowGate` loading detection (`W11E+-1-wire`).
+pub(crate) fn is_quiet_frame() -> bool {
+    LAST_FRAME_DRAWS.load(Ordering::Relaxed) <= QUIET_FRAME_DRAWS
+}
+
+/// Opt-out for ultrawide 21:9/32:9 fullscreen Bink pillarboxing (`LARP_BINK_PILLARBOX=0`).
+fn bink_pillarbox_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_BINK_PILLARBOX")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| {
+                ["0", "off", "false", "no"]
+                    .iter()
+                    .any(|w| v.eq_ignore_ascii_case(w))
+            })
+    })
+}
+
+/// Returns `(left, width)` for a centered 16:9 viewport inside a wider ultrawide
+/// target (`21:9`, `32:9`), or `None` when the target is 16:9 or narrower.
+fn centred_16_9_viewport(target: (f32, f32)) -> Option<(f32, f32)> {
+    let (w, h) = target;
+    if h <= 0.0 || w / h <= 16.0 / 9.0 + 0.01 {
+        return None;
+    }
+    let width = (h * 16.0 / 9.0).round();
+    Some((((w - width) / 2.0).round(), width))
+}
+
+/// Detects fullscreen Bink video SRV descriptors: either a 3-plane YUV `R8_UNORM`
+/// (`61`) / `R8_TYPELESS` (`60`) trio (1 full-res 16:9 luma plane >= 640x360 plus
+/// >= 2 half-resolution chroma planes within 32 px padding) or a 16:9 `NV12`/`YUY2`
+/// (`103`/`107`) video surface.
+fn srvs_look_like_bink_movie(srvs: &[(u32, u32, i32)]) -> bool {
+    let mut luma: Option<(u32, u32)> = None;
+    for &(w, h, fmt) in srvs {
+        if w < 640 || h < 360 {
+            continue;
+        }
+        let aspect = w as f32 / h as f32;
+        if !(1.70..=1.86).contains(&aspect) {
+            continue;
+        }
+        if matches!(fmt, 103 | 107) {
+            return true;
+        }
+        if matches!(fmt, 60 | 61) && luma.is_none_or(|(lw, lh)| w * h > lw * lh) {
+            luma = Some((w, h));
+        }
+    }
+    let Some((yw, yh)) = luma else {
+        return false;
+    };
+    let (half_w, half_h) = (yw / 2, yh / 2);
+    let chroma_planes = srvs
+        .iter()
+        .filter(|&&(w, h, fmt)| {
+            matches!(fmt, 60 | 61)
+                && w.abs_diff(half_w) <= 32
+                && h.abs_diff(half_h) <= 32
+        })
+        .count();
+    chroma_planes >= 2
 }
 
 /// Draws run on the host so far.
@@ -9564,9 +9686,17 @@ impl State {
             local_drawn: _,
             local_dispatched: _,
             mdei_run,
+            pass_has_drawn,
+            pass_boundary_epoch,
+            pass_gather_batch,
             cached_retained_bytes: _,
             retained_age: _,
         } = self;
+        *pass_has_drawn = false;
+        *pass_boundary_epoch = 0;
+        if let Some(batch) = pass_gather_batch.as_deref_mut() {
+            batch.clear();
+        }
         if mdei_run.active || !mdei_run.draws.is_empty() || !mdei_run.buf_raws.is_empty() {
             mdei_run.clear_for_reuse();
         }
@@ -10810,6 +10940,7 @@ impl State {
             self.sync_targets_metadata();
         }
         self.ff_dirty |= FF_TARGETS;
+        self.pass_has_drawn = false;
         self.bump_draw_state();
     }
 
@@ -11224,6 +11355,11 @@ impl State {
     pub(crate) fn replay(&mut self, list: &HostList) {
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
+        self.pass_has_drawn = false;
+        self.pass_boundary_epoch = list.indirect_epoch();
+        if let Some(batch) = self.pass_gather_batch.as_deref_mut() {
+            batch.clear();
+        }
         self.mdei_run.window_vis_latch.clear();
         self.table_slab.clear();
         // `stage_bind_cache` validates `c.part == self.part` (just incremented above),
@@ -15244,6 +15380,7 @@ impl State {
             crate::query::before_draw(list);
             let mx = if infinite_gpu_sim() == InfiniteGpuSim::Tiny { 1 } else { x };
             unsafe { list.list7.DispatchMesh(mx, 1, 1) };
+            self.pass_has_drawn = true;
             self.cull_chain_dispatched = false;
             if crate::mesh_rest::rest_direct() {
                 list.leave_mesh_pipeline();
@@ -16240,6 +16377,7 @@ impl State {
                     && b.live == live_serial
                     && b.heap == heap_key
                     && b.writes == writes
+                    && b.mirror_fresh(host, first)
                     && (!pack_t252 || !b.has_dynamic_slots || b.shift_epoch == now_shift_epoch)
                     && !b.moved_stale(now.moved)
                     && ((b.lasts_mask & LASTS_MASK_COUNTS) == 0
@@ -16864,6 +17002,7 @@ impl State {
         let mut owing_lo = usize::MAX;
         let mut owing_hi = 0usize;
         let all_in_heap = count <= req.in_heap;
+        let mirror_epoch = ctx.host.dirty_ring().epoch();
         let hv_range = ctx.host.heap_view_range();
         let unbuilt = (bind_flags() & BIND_FLAG_UNBUILT) != 0;
         let is_transient = req.is_transient;
@@ -17172,6 +17311,7 @@ impl State {
             (self.part, req.list_id, self.live.serial(), ctx.heap_key, req.writes);
         (built.counts, built.count, built.layout, built.layout_hdr, built.made) =
             (*req.now, count, req.layout, tablefill::layout_header(req.layout), true);
+        built.set_mirror_fresh(mirror_epoch, req.first, if all_in_heap { count } else { 0 });
         tablefill_add(
             if matches!(req.described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient },
             1,
@@ -17215,6 +17355,7 @@ impl State {
         let mut has_packed_shift = false;
         let mut has_dynamic_slots = false;
         let title_null = ctx.host.title_null();
+        let mirror_epoch = ctx.host.dirty_ring().epoch();
         for (i, e) in built.entries.iter_mut().enumerate() {
             let k = *e & tablefill::INDEX;
             // (Bytes named by their place lie there for the run.)
@@ -17321,6 +17462,7 @@ impl State {
         }
         built.counts = *req.now;
         built.found.clear();
+        built.set_mirror_fresh(mirror_epoch, req.first, if built.count <= req.in_heap { built.count } else { 0 });
         Some(true)
     }
 
@@ -17521,6 +17663,7 @@ impl State {
         built.found.clear();
         Self::stand_reowe_all(built, now);
         (built.part, built.list, built.live) = (self.part, list_id, self.live.serial());
+        built.mirror_epoch = host.dirty_ring().epoch();
         tablefill_add(N::Found, 1);
         true
     }
@@ -17744,12 +17887,14 @@ impl State {
             };
         }
         let ctx = ListEntryCtx { list, host, heap_key, staged_here, stores };
-        let stands = built.made
+        let stands_base = built.made
             && built.part == self.part
             && built.list == list_id
             && built.live == self.live.serial()
             && built.heap == heap_key
             && built.writes == writes;
+        let mirror_clean = stands_base && built.mirror_fresh(host, first);
+        let stands = stands_base && mirror_clean;
         // Sync `seen` against `list` once per `stand()` so per-entry `ready_fast` /
         // `made_ready_fast` avoid ~40k/f redundant `refresh_key` / `texture_writes` loads.
         self.seen.refreshes_now(list);
@@ -17759,7 +17904,37 @@ impl State {
         let in_heap = entries_in(heap, table);
         let title = |k: u32| (k < in_heap).then_some(first + k);
         let handle = |k: u32| table + u64::from(k) * 32;
-        if !stands {
+        if stands_base && !mirror_clean {
+            // `V5-D4` safe fallback: either a slot inside `[first .. first + count)` was
+            // mutated in `HostHeap` or `MirrorDirtyRing` overflowed/wrapped. Re-owe all
+            // entries so every read slot re-verifies against live host views and advance
+            // `mirror_epoch` so subsequent binds return to the O(1) fast path.
+            let mirror_epoch = host.dirty_ring().epoch();
+            let owing_words = built.word_len.div_ceil(64);
+            if built.owing.len() != owing_words {
+                built.owing.clear();
+                built.owing.resize(owing_words, 0);
+            }
+            built.owed = 0;
+            built.owing_lo = usize::MAX;
+            built.owing_hi = 0;
+            built.lasts_mask = 0;
+            for e in &mut built.entries {
+                *e |= OWED;
+                let k = (*e & tablefill::INDEX) as usize;
+                let w = k / 64;
+                built.owing[w] |= 1 << (k % 64);
+                built.owed += 1;
+                built.owing_lo = built.owing_lo.min(w);
+                built.owing_hi = built.owing_hi.max(w + 1);
+            }
+            if built.owed == 0 {
+                built.owing_lo = 0;
+                built.owing_hi = 0;
+            }
+            built.counts = *now;
+            built.set_mirror_fresh(mirror_epoch, first, if built.count <= in_heap { built.count } else { 0 });
+        } else if !stands {
             #[cfg(not(feature = "diagnostics"))]
             let reused_persistent = matches!(described, Described::Persistent(_))
                 && built.made
@@ -17819,6 +17994,7 @@ impl State {
             built.found.clear();
             if from_before {
                 let count = built.count;
+                let mirror_epoch = host.dirty_ring().epoch();
                 // What lasted until a count that moved is owed again by a
                 // carried entry, as by a standing list's below.
                 let emptied = (built.counts.buffers, built.counts.textures) != (now.buffers, now.textures);
@@ -18052,6 +18228,7 @@ impl State {
                     (self.part, list_id, self.live.serial(), heap_key, writes);
                 // `from_before` already verified `built.layout_hdr` matched `layout`.
                 (built.counts, built.count, built.layout, built.made) = (*now, count, layout, true);
+                built.set_mirror_fresh(mirror_epoch, first, if all_in_heap { count } else { 0 });
                 tablefill_add(N::BuiltTransient, 1);
                 tablefill_add(N::Entries, built.entries.len() as u64);
                 tablefill_add(N::Bytes, built.bytes.len() as u64);
@@ -20280,6 +20457,7 @@ impl State {
                 };
                 if self.hud_viewport().is_none()
                     && !(count == 3 && instances == 1 && self.native_frontend_viewport().is_some())
+                    && !(is_quiet_frame() && larp_core::NATIVE_OUTPUT.get().is_some())
                     && self.try_direct_mdei(list, p, 0, false, [count, instances, from, first_instance, 0])
                 {
                     return;
@@ -20346,6 +20524,11 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
+            let movie = if hud.is_none() && frontend.is_none() {
+                self.movie_in_shape(list)
+            } else {
+                None
+            };
             // SAFETY: an open list with everything set.
             if prepared.is_some_and(|p| p.any_stores) {
                 list.bump_indirect_epoch();
@@ -20358,8 +20541,9 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            self.pass_has_drawn = true;
             if hud.is_some() { self.emit_scissors(list, &self.scissors); }
-            if frontend.is_some() {
+            if frontend.is_some() || movie.is_some() {
                 self.emit_viewports(list, &self.viewports);
             }
             #[cfg(feature = "diagnostics")]
@@ -20470,6 +20654,80 @@ impl State {
             self.hud_radar_group = 2;
         }
         crate::hud_layout::viewport(*viewport, minimap || radar_group)
+    }
+
+    /// `W11A++-16` (`L7-slaktarnvi fc59215`): pillar-boxes fullscreen Bink movies
+    /// to a centered 16:9 viewport with black sidebars on native ultrawide outputs
+    /// (`21:9` / `32:9`) during quiet frames (`<= 300` draws), leaving in-world TV
+    /// movies untouched.
+    fn movie_in_shape(&self, list: &HostList) -> Option<D3D12_VIEWPORT> {
+        if !bink_pillarbox_enabled() {
+            return None;
+        }
+        larp_core::NATIVE_OUTPUT.get()?;
+        note_draw_frame(crate::frame::current(), DRAWN.load(Ordering::Relaxed));
+        if !is_quiet_frame() || self.depth != 0 {
+            return None;
+        }
+        let &[target] = self.targets.as_slice() else {
+            return None;
+        };
+        let resource = crate::resource::host_copy_made(target as This)?;
+        // SAFETY: shared host copy remains live for this query.
+        let desc = unsafe { resource.texture.GetDesc() };
+        let (width, height) = (desc.Width as f32, desc.Height as f32);
+        let [viewport] = self.viewports.as_slice() else {
+            return None;
+        };
+        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height)
+            != (0.0, 0.0, width, height)
+        {
+            return None;
+        }
+        let (left, inner) = centred_16_9_viewport((width, height))?;
+        let mut srvs: [(u32, u32, i32); 16] = [(0, 0, 0); 16];
+        let mut srv_n = 0usize;
+        for root in self.roots_ref(false) {
+            let Root::Table(table) = *root else { continue };
+            for k in 0..8u64 {
+                if srv_n >= srvs.len() {
+                    break;
+                }
+                let Some(View::Shader(source, _)) =
+                    table.checked_add(32 * k).and_then(crate::descriptor::view)
+                else {
+                    continue;
+                };
+                if let Some(copy) = crate::resource::host_copy_made(source as This) {
+                    // SAFETY: shared host copy remains live for this query.
+                    let d = unsafe { copy.texture.GetDesc() };
+                    srvs[srv_n] = (d.Width as u32, d.Height, d.Format.0);
+                    srv_n += 1;
+                }
+            }
+        }
+        if !srvs_look_like_bink_movie(&srvs[..srv_n]) {
+            return None;
+        }
+        let rtv = *self.scratch.rtvs.first()?;
+        let right = left + inner;
+        let sides = [
+            RECT { left: 0, top: 0, right: left as i32, bottom: height as i32 },
+            RECT { left: right as i32, top: 0, right: width as i32, bottom: height as i32 },
+        ];
+        // SAFETY: open list; target RTV handle was bound on this pass.
+        unsafe { list.list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0], Some(&sides)) };
+        let shown = D3D12_VIEWPORT { TopLeftX: left, Width: inner, ..*viewport };
+        viewports(list, &[shown]);
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| {
+            tracing::info!(
+                target = format_args!("{width}x{height}"),
+                inner = format_args!("{inner}x{height}"),
+                "ultrawide: fullscreen Bink movie pillar-boxed to centered 16:9 with black sidebars"
+            );
+        });
+        Some(shown)
     }
 
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
@@ -20647,7 +20905,10 @@ impl State {
             } else {
                 (1u32, [indices, instances, first, base as u32, first_instance])
             };
-            if self.hud_viewport().is_none() && self.try_direct_mdei(list, p, exec_kind, true, args) {
+            if self.hud_viewport().is_none()
+                && !(is_quiet_frame() && larp_core::NATIVE_OUTPUT.get().is_some())
+                && self.try_direct_mdei(list, p, exec_kind, true, args)
+            {
                 return;
             }
         }
@@ -20687,6 +20948,11 @@ impl State {
                 self.set_hud_scissors(list, viewport);
                 viewports(list, &[viewport]);
             }
+            let movie = if hud.is_none() {
+                self.movie_in_shape(list)
+            } else {
+                None
+            };
             // SAFETY: an open list with everything set.
             if p.any_stores {
                 list.bump_indirect_epoch();
@@ -20708,8 +20974,11 @@ impl State {
                         .DrawIndexedInstanced(indices, instances, first, base, first_instance)
                 }
             };
+            self.pass_has_drawn = true;
             if hud.is_some() {
                 self.emit_scissors(list, &self.scissors);
+            }
+            if hud.is_some() || movie.is_some() {
                 self.emit_viewports(list, &self.viewports);
             }
             #[cfg(feature = "diagnostics")]
@@ -21349,28 +21618,35 @@ impl State {
                     && !p.post_temporal_barrier
                     && !p.rt_gather_primary_far
                     && !p.rt_gather_irradiance_far
+                    && !(crate::barriers::exposure_wait_active()
+                        && p.stages.iter().any(|s| s.shader.hash.eq_ignore_ascii_case("214cae4f6e1ef745")))
                     && rr_guard.0.is_none()));
         let allow_inline = if mdei_base_eligible {
             crate::indirect::mdei_inline_allowed(is_compute)
         } else {
             false
         };
-        let prior_indirect_hazard = if mdei_base_eligible && (!allow_inline || cfg!(feature = "diagnostics")) {
-            list.has_indirect_hazard_for(bounded_raw as usize, at, u64::from(exec_stride))
-        } else {
-            #[cfg(feature = "diagnostics")]
-            {
-                max == 1
-                    && count.is_none()
-                    && crate::indirect::mdei_enabled()
-                    && list.has_indirect_hazard_for(bounded_raw as usize, at, u64::from(exec_stride))
-            }
-            #[cfg(not(feature = "diagnostics"))]
-            {
-                false
-            }
-        };
-        let mdei_eligible = mdei_base_eligible && (!prior_indirect_hazard || allow_inline);
+        let allow_pass_hoist = mdei_base_eligible
+            && !is_compute
+            && !self.pass_has_drawn
+            && crate::indirect::mdei_pass_hoist_enabled();
+        let prior_indirect_hazard =
+            if mdei_base_eligible && (!(allow_inline || allow_pass_hoist) || cfg!(feature = "diagnostics")) {
+                list.has_indirect_hazard_for(bounded_raw as usize, at, u64::from(exec_stride))
+            } else {
+                #[cfg(feature = "diagnostics")]
+                {
+                    max == 1
+                        && count.is_none()
+                        && crate::indirect::mdei_enabled()
+                        && list.has_indirect_hazard_for(bounded_raw as usize, at, u64::from(exec_stride))
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                {
+                    false
+                }
+            };
+        let mdei_eligible = mdei_base_eligible && (!prior_indirect_hazard || allow_inline || allow_pass_hoist);
         #[cfg(feature = "diagnostics")]
         if !mdei_eligible && max == 1 && count.is_none() && crate::indirect::mdei_enabled() {
             if prior_indirect_hazard {
@@ -21388,6 +21664,7 @@ impl State {
                 p,
                 mdei_eligible,
                 allow_inline,
+                allow_pass_hoist,
                 is_compute,
                 bind_idx,
                 cur_list_id,
@@ -21464,6 +21741,7 @@ impl State {
                 root_raw_cur,
                 is_compute,
                 allow_inline,
+                allow_pass_hoist,
             )
         {
             return IndirectOutcome::Ran;
@@ -21506,6 +21784,11 @@ impl State {
             && is_cull_chain_pipeline(p);
         if kind == DISPATCH {
             crate::barriers::loom_dispatch(list);
+            if crate::barriers::exposure_wait_active() {
+                for stage in &p.stages {
+                    crate::barriers::exposure_wait(list, &stage.shader.hash);
+                }
+            }
             list.note_compute_work();
             list.note_prior_indirect_hazard();
             if cull_chain {
@@ -21518,6 +21801,7 @@ impl State {
             crate::barriers::loom_work(list);
             self.before_fsr_reactive_target(list, p);
             list.note_draw_work(if precise_gfx_uav_stage() { p.any_uav_writes } else { true });
+            self.pass_has_drawn = true;
             if p.any_stores || p.any_uav_writes {
                 list.note_prior_gpu_write();
             }
@@ -21788,11 +22072,12 @@ impl State {
         root_raw_cur: usize,
         is_compute: bool,
         allow_inline: bool,
+        allow_pass_hoist: bool,
     ) -> bool {
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         let hazard_after_prep = list.has_indirect_hazard_for(bounded_addr, at, u64::from(exec_stride));
-        if hazard_after_prep && !allow_inline {
+        if hazard_after_prep && !allow_inline && !allow_pass_hoist {
             return false;
         }
         self.mdei_run.clear_for_reuse();
@@ -21806,7 +22091,19 @@ impl State {
             self.record_mdei_window_visibility_cold(list, p);
         }
         self.mdei_run.direct = false;
-        self.mdei_run.inline_gather = hazard_after_prep;
+        if hazard_after_prep {
+            if allow_pass_hoist && !allow_inline {
+                self.mdei_run.pass_hoist = true;
+                self.mdei_run.inline_gather = false;
+                self.pass_boundary_epoch = list.indirect_epoch();
+            } else {
+                self.mdei_run.inline_gather = true;
+                self.mdei_run.pass_hoist = false;
+            }
+        } else {
+            self.mdei_run.inline_gather = false;
+            self.mdei_run.pass_hoist = false;
+        }
         self.mdei_run.list_id = cur_list_id;
         self.mdei_run.part = self.part;
         self.mdei_run.indirect_epoch = list.indirect_epoch();
@@ -21962,6 +22259,7 @@ impl State {
         p: &HostPipeline,
         mdei_eligible: bool,
         allow_inline: bool,
+        allow_pass_hoist: bool,
         is_compute: bool,
         bind_idx: usize,
         cur_list_id: u64,
@@ -22016,7 +22314,7 @@ impl State {
                     (!cap.incompatible
                         && !cap.table_changed
                         && list.peek_pass_state() == crate::host::PASS_STATE_NONE
-                        && (!hazard_now || allow_inline))
+                        && (!hazard_now || allow_inline || allow_pass_hoist))
                         .then_some(hazard_now)
                 };
                 if let Some(hazard_now) = root_ok {
@@ -22030,7 +22328,15 @@ impl State {
                         if self.mdei_run.can_accept_capture(cap, &in_cap)
                             && let Some(src_buf_idx) = self.mdei_run.intern_buf_raw(bounded_raw as usize)
                         {
-                            self.mdei_run.inline_gather |= hazard_now;
+                            if hazard_now && !self.mdei_run.inline_gather {
+                                if allow_pass_hoist && !allow_inline {
+                                    self.mdei_run.pass_hoist = true;
+                                    self.pass_boundary_epoch = list.indirect_epoch();
+                                } else {
+                                    self.mdei_run.inline_gather = true;
+                                    self.mdei_run.pass_hoist = false;
+                                }
+                            }
                             self.mdei_run.push_captured_draw(src_buf_idx, at, [0; 5], cap, &in_cap);
                             if is_compute && self.mdei_run.window_visibility_barrier {
                                 self.record_mdei_window_visibility_cold(list, p);
@@ -23010,8 +23316,11 @@ impl State {
         let mdei_wv = window_visibility_barrier.then(|| self.mdei_run.take_mdei_window_vis_bufs());
         if compute {
             list.note_prior_indirect_hazard();
-        } else if writes_uav {
-            list.note_prior_gpu_write();
+        } else {
+            self.pass_has_drawn = true;
+            if writes_uav {
+                list.note_prior_gpu_write();
+            }
         }
         if self.has_rect_indirect_cache && (matches!(kind, DISPATCH | MESH) || writes_uav) {
             list.bump_indirect_epoch();
@@ -23294,14 +23603,15 @@ impl State {
     fn try_emit_mdei_batch(&mut self, list: &HostList, kind: u32, compute: bool, direct: bool) -> bool {
         let n = self.mdei_run.draws.len();
         let inline_gather = !direct && self.mdei_run.inline_gather;
+        let pass_hoist = !direct && !inline_gather && self.mdei_run.pass_hoist;
         let root_raw_ptr = self.mdei_run.root_raw as *mut std::ffi::c_void;
         // SAFETY: `p.root` stays alive for all in-flight lists via `host::retire`.
         let Some(root_sig) = (unsafe { ID3D12RootSignature::from_raw_borrowed(&root_raw_ptr) }) else {
             return false;
         };
         let pso_raw_ptr = self.mdei_run.pso_raw as *mut std::ffi::c_void;
-        // Resolve `orig_pso` up front for `inline_gather` so failure never leaves half-recorded state.
-        let orig_pso = if inline_gather {
+        // Resolve `orig_pso` up front for `inline_gather` / `pass_hoist` so failure never leaves half-recorded state.
+        let orig_pso = if inline_gather || pass_hoist {
             let Some(p) = (unsafe { ID3D12PipelineState::from_raw_borrowed(&pso_raw_ptr) }) else {
                 return false;
             };
@@ -23610,6 +23920,48 @@ impl State {
                     self.host_roots[1] = 0;
                     self.sent.begin(true);
                 }
+            }
+            list.note_compute_stage();
+            list.mark_gpu_clamp_work();
+            (dst_buf, dst_off)
+        } else if pass_hoist {
+            let Some((dst_buf, dst_off)) = crate::indirect::mdei_alloc_dst(total_bytes, align) else {
+                return false;
+            };
+            if !dst_off.is_multiple_of(4) || dst_off.saturating_add(total_bytes) > u64::from(u32::MAX) {
+                return false;
+            }
+            let batch = self
+                .pass_gather_batch
+                .get_or_insert_with(|| Box::new(crate::indirect::PassGatherBatch::new()));
+            if !stage_mdei_run_into_pass_batch(
+                batch,
+                self.pass_boundary_epoch,
+                dst_buf.as_raw() as usize,
+                dst_off,
+                stride_dw,
+                prefix_dw,
+                args_dw,
+                &self.mdei_run.buf_raws,
+                &self.mdei_run.entry_scratch,
+                &self.mdei_run.prefix_scratch,
+                &mut self.mdei_run.pass_hoist_offsets,
+            ) {
+                batch.clear();
+                return false;
+            }
+            if !crate::indirect::hoist_pass_gathers(&list.list, &list.list7, false, batch) {
+                return false;
+            }
+            // Restore title graphics PSO after the pass-boundary compute gather; invalidate
+            // compute root signature/args so any later compute work rebinds cleanly.
+            let pso = orig_pso.expect("resolved orig_pso for pass_hoist");
+            // SAFETY: open list; `pso` is immortal; graphics root signature & args remain bound.
+            unsafe {
+                list.list.SetPipelineState(pso);
+                self.host_pipeline = self.mdei_run.pso_raw;
+                self.host_roots[1] = 0;
+                self.sent.begin(true);
             }
             list.note_compute_stage();
             list.mark_gpu_clamp_work();
@@ -24307,6 +24659,107 @@ impl Built {
     fn owes(&self, k: u32) -> bool {
         self.owing.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0)
     }
+
+    /// Records the `HostHeap::dirty_ring()` epoch and contiguous title-slot range
+    /// `[first .. first + count)` verified for this table (`V5-D4`).
+    #[inline]
+    fn set_mirror_fresh(&mut self, epoch: u64, first: u32, count: u32) {
+        self.mirror_epoch = epoch;
+        self.mirror_first = first;
+        self.mirror_count = count;
+    }
+
+    /// `V5-D4` fast path: returns `true` iff no title descriptor slot in
+    /// `[first .. first + self.mirror_count)` mutated since `self.mirror_epoch`.
+    /// Safely returns `false` on any in-range mutation or dirty-ring wrap/overflow.
+    #[inline]
+    fn mirror_fresh(&self, host: &crate::descriptor::host::HostHeap, first: u32) -> bool {
+        mirror_range_fresh(
+            host.dirty_ring(),
+            first,
+            self.mirror_first,
+            self.mirror_count,
+            self.mirror_epoch,
+        )
+    }
+}
+
+/// Pure `V5-D4` freshness predicate backed by [`crate::descriptor::mirror::MirrorDirtyRing`].
+#[inline]
+fn mirror_range_fresh(
+    ring: &crate::descriptor::mirror::MirrorDirtyRing,
+    first: u32,
+    saved_first: u32,
+    saved_count: u32,
+    saved_epoch: u64,
+) -> bool {
+    if saved_count == 0 {
+        return true;
+    }
+    if saved_first != first {
+        return false;
+    }
+    ring.is_heap_unchanged(saved_epoch) || ring.is_range_clean(first, saved_count, saved_epoch)
+}
+
+/// Stages an indirect MDEI run's contiguous per-source slices into a render-pass
+/// [`crate::indirect::PassGatherBatch`] for `V5-D3` hoisted execution.
+#[allow(clippy::too_many_arguments)]
+fn stage_mdei_run_into_pass_batch(
+    batch: &mut crate::indirect::PassGatherBatch,
+    pass_boundary_epoch: u64,
+    dst_buf_raw: usize,
+    dst_off: u64,
+    stride_dw: u32,
+    prefix_dw: u32,
+    args_dw: u32,
+    buf_raws: &[usize],
+    entries: &[(u16, u64)],
+    prefix_words: &[u32],
+    offsets_scratch: &mut Vec<u64>,
+) -> bool {
+    if entries.is_empty() {
+        return false;
+    }
+    let prefix_stride = prefix_dw as usize;
+    if prefix_words.len() != entries.len().saturating_mul(prefix_stride) {
+        return false;
+    }
+    let stride_bytes = u64::from(stride_dw).saturating_mul(4);
+    batch.begin_pass(pass_boundary_epoch);
+    let mut run_start = 0usize;
+    while run_start < entries.len() {
+        let src_idx = entries[run_start].0;
+        let mut run_end = run_start + 1;
+        while run_end < entries.len() && entries[run_end].0 == src_idx {
+            run_end += 1;
+        }
+        let Some(&src_buf_raw) = buf_raws.get(usize::from(src_idx)) else {
+            return false;
+        };
+        let Some(sub_dst_off) = dst_off.checked_add((run_start as u64).saturating_mul(stride_bytes)) else {
+            return false;
+        };
+        offsets_scratch.clear();
+        offsets_scratch.extend(entries[run_start..run_end].iter().map(|&(_, at)| at));
+        let sub_prefixes = &prefix_words[run_start * prefix_stride..run_end * prefix_stride];
+        let desc = crate::indirect::PassGatherRunDesc {
+            src_buf_raw,
+            dst_buf_raw,
+            dst_off: sub_dst_off,
+            stride_dw,
+            prefix_dw,
+            args_len: args_dw,
+            src_write_epoch: pass_boundary_epoch,
+            src_offsets: offsets_scratch,
+            prefix_words: sub_prefixes,
+        };
+        if batch.push_run(desc).is_err() {
+            return false;
+        }
+        run_start = run_end;
+    }
+    !batch.is_empty()
 }
 
 /// How long the work of `readable`'s answer stands; with none, it is owed
@@ -29043,5 +29496,102 @@ mod r2_integration_tests {
         rt_drop_clear_note_ran_in(&mut ran, prog, 43);
         assert_eq!(ran.len(), 1, "updating existing program reuses slot");
         assert!(!rt_drop_clear_is_due_in(&ran, prog, 43));
+    }
+
+    #[test]
+    fn v5_d4_mirror_range_fresh_fast_path_and_overflow_fallback() {
+        let ring = crate::descriptor::mirror::MirrorDirtyRing::new();
+        let e0 = ring.epoch();
+        // Unchanged heap -> O(1) 1-load clean.
+        assert!(mirror_range_fresh(&ring, 128, 128, 32, e0));
+        // Empty/out-of-heap span (saved_count == 0) defers to existing checks.
+        assert!(mirror_range_fresh(&ring, 128, 0, 0, e0));
+        // Mismatched base slot -> dirty.
+        assert!(!mirror_range_fresh(&ring, 192, 128, 32, e0));
+
+        // Disjoint 64-slot block mutation -> clean via block_gen.
+        ring.record_dirty(512);
+        assert!(mirror_range_fresh(&ring, 128, 128, 32, e0));
+
+        // Same 64-slot block sibling outside [128..160) -> clean via exact ring scan.
+        ring.record_dirty(165);
+        assert!(mirror_range_fresh(&ring, 128, 128, 32, e0));
+
+        // In-range slot mutation -> dirty (forces safe fallback).
+        ring.record_dirty(140);
+        assert!(!mirror_range_fresh(&ring, 128, 128, 32, e0));
+
+        // After advancing epoch, clean again.
+        let e1 = ring.epoch();
+        assert!(mirror_range_fresh(&ring, 128, 128, 32, e1));
+
+        // Ring wrap/overflow (> RING_LEN mutations) touching our block -> safe fallback!
+        for i in 0..(crate::descriptor::mirror::RING_LEN as u32 + 8) {
+            ring.record_dirty(160 + (i & 15));
+        }
+        assert!(!mirror_range_fresh(&ring, 128, 128, 32, e1));
+        // Untouched distant block still verifies clean via block_gen.
+        assert!(mirror_range_fresh(&ring, 8192, 8192, 32, e1));
+    }
+
+    #[test]
+    fn v5_d3_stage_mdei_run_splits_multi_source_and_coalesces_plan() {
+        let mut batch = crate::indirect::PassGatherBatch::new();
+        let buf_raws = [0x1000usize, 0x2000usize];
+        let entries = [(0u16, 0u64), (0, 20), (1, 64), (0, 40)];
+        let prefixes = [1u32, 2, 3, 4, 5, 6, 7, 8];
+        let mut scratch = Vec::new();
+        assert!(stage_mdei_run_into_pass_batch(
+            &mut batch,
+            7,
+            0x9000,
+            256,
+            8,
+            2,
+            5,
+            &buf_raws,
+            &entries,
+            &prefixes,
+            &mut scratch,
+        ));
+        assert_eq!(batch.run_count(), 3);
+        assert_eq!(batch.job_count(), 4);
+        let plan = batch.build_plan(false).expect("plan");
+        // Both runs from src 0x1000 coalesce into 1 dispatch; src 0x2000 gets 1 dispatch.
+        assert_eq!(plan.dispatches.len(), 2);
+        assert_eq!(plan.total_jobs, 4);
+        assert_eq!(plan.pre_barriers.len(), 3); // 2 src + 1 dst
+        assert_eq!(plan.post_barriers.len(), 1); // 1 dst
+    }
+
+    #[test]
+    fn ultrawide_bink_pillarbox_geometry_and_yuv_signature() {
+        assert_eq!(centred_16_9_viewport((3440.0, 1440.0)), Some((440.0, 2560.0)));
+        assert_eq!(centred_16_9_viewport((5120.0, 1440.0)), Some((1280.0, 2560.0)));
+        assert_eq!(centred_16_9_viewport((2560.0, 1440.0)), None);
+        assert_eq!(centred_16_9_viewport((3840.0, 2160.0)), None);
+
+        // 3-plane 1080p YUV (padded to 1088) matches Bink movie draw.
+        assert!(srvs_look_like_bink_movie(&[
+            (1920, 1088, 61),
+            (960, 544, 61),
+            (960, 544, 61),
+        ]));
+        // NV12 16:9 video matches.
+        assert!(srvs_look_like_bink_movie(&[(1920, 1080, 103)]));
+        // Single RGBA UI quad does NOT match.
+        assert!(!srvs_look_like_bink_movie(&[(3440, 1440, 28)]));
+        assert!(!srvs_look_like_bink_movie(&[(1920, 1080, 28)]));
+
+        // Quiet frame detection tracks per-frame draw counts cleanly.
+        QUIET_FRAME_SEEN.store(u64::MAX, Ordering::Relaxed);
+        QUIET_DRAWS_AT_START.store(0, Ordering::Relaxed);
+        LAST_FRAME_DRAWS.store(u64::MAX, Ordering::Relaxed);
+        assert!(!is_quiet_frame());
+        note_draw_frame(100, 5000);
+        note_draw_frame(101, 5024);
+        assert!(is_quiet_frame());
+        note_draw_frame(102, 14_024);
+        assert!(!is_quiet_frame());
     }
 }

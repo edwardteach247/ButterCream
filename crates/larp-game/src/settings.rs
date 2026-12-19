@@ -449,6 +449,17 @@ const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
 }
 
+/// Why `upscaler` and `upscaler_mode` wait for the next start (`62-linkoarts 03a5b27`):
+/// triggering a live frame reset to change the upscaler or render size crashed retail 1.0.2.1 at `+0x577d480`.
+const UPSCALER_AT_START: &str = "a frame reset for another upscaler or render size crashed the title";
+
+/// Why `shadow_alpha_tinted_shadows` waits for the next start (`62-linkoarts aaa1a95`):
+/// the title builds the tinted-shadow texture only at startup or frame reset (switching live crashed at `+0x7b5799`).
+const TINTED_SHADOW_AT_START: &str = "the title makes its texture only at the start or a frame reset";
+
+/// Why untested switches of a dedicated pass or target size wait for the next start (`62-linkoarts aaa1a95`/`3aac215`).
+const PASS_AT_START: &str = "a pass or a buffer the title may make only at the start";
+
 const fn untested(
     key: &'static str,
     label: &'static str,
@@ -557,7 +568,7 @@ pub const SETTINGS: &[Setting] = &[
         about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), DittoSR (dittosr\\ beside larp.exe, or LARP_DITTOSR_PATH), NVIDIA DLSS Ray Reconstruction (dlss-rr), or Intel XeSS (xess\\ beside larp.exe, or LARP_XESS_PATH), in place of the title's own TAAU (off).",
         target: Target::Upscaler,
         choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0), c("dlss-rr", 4.0), c("xess", 5.0)],
-        when: When::Reset,
+        when: When::Start(UPSCALER_AT_START),
         env: Some("LARP_UPSCALER"),
     },
     Setting {
@@ -589,7 +600,7 @@ pub const SETTINGS: &[Setting] = &[
             c("performance", 0.5),
             c("ultra performance", 1.0 / 3.0),
         ],
-        when: When::Reset,
+        when: When::Start(UPSCALER_AT_START),
         env: Some("LARP_UPSCALER_SCALE"),
     },
     Setting {
@@ -1343,7 +1354,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("texture_quality", "Texture quality", "Texture quality; no reader of it was found.", 0x4d4, Kind::I32, QUALITY, When::Now),
     untested("volumetrics_quality", "Volumetrics quality", "Quality of volumetric effects (fog, light shafts).", 0x4d8, Kind::I32, QUALITY, When::Now),
     untested("water_quality", "Water quality", "Quality of water.", 0x4dc, Kind::I32, QUALITY, When::Now),
-    untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
+    untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Start(PASS_AT_START)),
     untested("alpha_transmission", "Light through thin surfaces", "Quality of light through thin surfaces (leaves, cloth).", 0x4f4, Kind::I32, QUALITY, When::Now),
     untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, BVH_QUALITY, When::Now),
     untested("damage_models_enabled", "Damage models", "Damage models of vehicles and objects.", 0x4fc, Kind::Bool, SWITCH, When::Now),
@@ -1381,17 +1392,17 @@ pub const SETTINGS: &[Setting] = &[
     untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun: Medium at least when RT is full (Low left blocky shadows).", 0x588, Kind::I32, QUALITY_MEDIUM_UP, When::Now),
     // Boot-time local RT shadow pool is 1 slot at Low vs 33 at Medium+ (`12-funk-larp f4785db`, W11A-21).
     untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Start("the title sizes the local RT shadow pool once at boot (1 slot at Low, 33 at Medium+)")),
-    untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
-    untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
+    untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Start(PASS_AT_START)),
+    untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Start(PASS_AT_START)),
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
-    untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Now),
+    untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Start(TINTED_SHADOW_AT_START)),
     untested("shadow_grass_shadows", "Grass shadows", "Quality of grass shadows.", 0x5a4, Kind::I32, QUALITY, When::Now),
-    untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Now),
-    untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Now),
+    untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Start(PASS_AT_START)),
+    untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Start(PASS_AT_START)),
     untested("shadow_soft_shadows", "Soft shadows", "Soft shadows.", 0x5ac, Kind::I32, QUALITY, When::Reset),
     untested("sharpen_intensity", "Sharpening strength (adv.)", "A second sharpening strength, of the advanced part; no reader of it was found.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
     untested("ssro_sample_count", "Screen-space samples", "Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now),
-    untested("transfer_queues_enabled", "Transfer queues", "Lets the title use its transfer queues.", 0x5c4, Kind::Bool, SWITCH, When::Now),
+    untested("transfer_queues_enabled", "Transfer queues", "Lets the title use its transfer queues.", 0x5c4, Kind::Bool, SWITCH, When::Start(PASS_AT_START)),
     untested("tree_quality", "Tree quality", "Quality of trees.", 0x5c8, Kind::I32, QUALITY, When::Now),
     // Changing tree tessellation mid-run causes geometry corruption (`57-larp-more-better af6892c`, W11A+-6a).
     untested("tree_tessellation_enabled", "Tree tessellation", "Tessellation of trees.", 0x5cc, Kind::Bool, SWITCH, When::Start("tessellation changes require a restart to avoid geometry corruption")),
@@ -1402,18 +1413,20 @@ pub const SETTINGS: &[Setting] = &[
     untested("volumetrics_lighting_quality", "Volumetric lighting quality", "Quality of the lighting of volumetric effects.", 0x5e0, Kind::I32, QUALITY, When::Reset),
     // advancedGraphics.volumetricsRaymarchQuality (+0x5E4, default medium): distinct ray-march table per level (`13-larp-rt f42667c1`, W8E-1).
     untested("volumetrics_raymarch_quality", "Volumetric ray-march quality", "Quality of the ray marching of volumetric effects.", 0x5e4, Kind::I32, QUALITY, When::Reset),
-    untested("volumetrics_raymarch_resolution_unclamped", "Volumetric full resolution", "Ray marching of volumetric effects at an unclamped resolution.", 0x5e8, Kind::Bool, SWITCH, When::Reset),
+    // A live switch was followed by DXGI_ERROR_INVALID_CALL and device loss (`67-moist-larp b98bff3`).
+    // Keep the saved value, but let startup size the volumetric targets before rendering.
+    untested("volumetrics_raymarch_resolution_unclamped", "Volumetric full resolution", "Ray marching of volumetric effects at an unclamped resolution.", 0x5e8, Kind::Bool, SWITCH, When::Start("changing the volumetric target size during play can interrupt rendering")),
     untested("water_lighting_quality", "Water lighting quality", "Quality of the lighting of water.", 0x5ec, Kind::I32, QUALITY, When::Reset),
-    untested("water_reflection_res_x", "Water reflection width", "Width of the water reflection.", 0x5f0, Kind::I32, &[c("256", 256.0), c("512", 512.0), c("1024", 1024.0), c("2048", 2048.0)], When::Now),
-    untested("water_reflection_res_y", "Water reflection height", "Height of the water reflection.", 0x5f4, Kind::I32, &[c("128", 128.0), c("256", 256.0), c("512", 512.0), c("1024", 1024.0)], When::Now),
-    untested("water_reflection_ssr", "Water screen-space reflection", "Screen-space reflections on water.", 0x5f8, Kind::Bool, SWITCH, When::Now),
+    untested("water_reflection_res_x", "Water reflection width", "Width of the water reflection.", 0x5f0, Kind::I32, &[c("256", 256.0), c("512", 512.0), c("1024", 1024.0), c("2048", 2048.0)], When::Start(PASS_AT_START)),
+    untested("water_reflection_res_y", "Water reflection height", "Height of the water reflection.", 0x5f4, Kind::I32, &[c("128", 128.0), c("256", 256.0), c("512", 512.0), c("1024", 1024.0)], When::Start(PASS_AT_START)),
+    untested("water_reflection_ssr", "Water screen-space reflection", "Screen-space reflections on water.", 0x5f8, Kind::Bool, SWITCH, When::Start(PASS_AT_START)),
     untested("water_simulation_quality", "Water simulation quality", "Quality of the water simulation.", 0x604, Kind::I32, QUALITY, When::Reset),
     untested("water_surface_wave_sim_quality", "Water wave simulation", "Quality of the water surface wave simulation.", 0x608, Kind::I32, QUALITY, When::Now),
     untested("water_tessellation_quality", "Water tessellation", "Tessellation of water.", 0x60c, Kind::I32, QUALITY, When::Now),
     untested("weapon_max_texture_quality", "Weapon texture limit", "Highest texture quality of weapons.", 0x610, Kind::I32, QUALITY, When::Now),
     untested("world_height_shadow_quality", "Height-map shadow quality", "Quality of the world height-map shadows.", 0x614, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
-    untested("map_msaa", "Map multisampling", "Multisampling of the map.", 0x618, Kind::Bool, SWITCH, When::Now),
-    untested("vrs_enabled", "Variable-rate shading", "Variable-rate shading.", 0x619, Kind::Bool, SWITCH, When::Now),
+    untested("map_msaa", "Map multisampling", "Multisampling of the map.", 0x618, Kind::Bool, SWITCH, When::Start(PASS_AT_START)),
+    untested("vrs_enabled", "Variable-rate shading", "Variable-rate shading.", 0x619, Kind::Bool, SWITCH, When::Start(PASS_AT_START)),
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
     // system.ai (+0x678, fields +0x10..+0x1c -> +0x688..+0x694) and system.physics (+0x6d8, +0x10 -> +0x6e8)
@@ -1550,5 +1563,33 @@ mod level_tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), res.choices.len(), "duplicate resolution preset");
+    }
+
+    #[test]
+    fn w12a_21a_and_w11a_pp_13_crash_prone_toggles_apply_only_at_startup() {
+        let start_only = [
+            "volumetrics_raymarch_resolution_unclamped",
+            "upscaler",
+            "upscaler_mode",
+            "async_compute_enabled",
+            "rt_lod_light_shadows",
+            "rt_dynamic_shadows",
+            "shadow_alpha_tinted_shadows",
+            "shadow_long_shadows",
+            "shadow_particle_shadows",
+            "transfer_queues_enabled",
+            "tree_tessellation_enabled",
+            "water_reflection_res_x",
+            "water_reflection_res_y",
+            "water_reflection_ssr",
+            "map_msaa",
+            "vrs_enabled",
+        ];
+        for key in start_only {
+            let s = SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("missing {key}"));
+            assert!(matches!(s.when, super::When::Start(_)), "{key}: expected When::Start, got {:?}", s.when);
+        }
+        let lighting = SETTINGS.iter().find(|s| s.key == "volumetrics_lighting_quality").unwrap();
+        assert_eq!(lighting.when, super::When::Reset);
     }
 }

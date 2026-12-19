@@ -89,10 +89,14 @@ pub fn log_crash(text: &str) {
 /// the newest 256 KiB tail whenever an append would exceed the cap.
 const MAX_CRASH_LOG_BYTES: u64 = 512 * 1024;
 const KEEP_CRASH_LOG_TAIL: usize = 256 * 1024;
+/// Serializes `append_to_log` rotation and single-buffer writes across concurrent
+/// crashing/panicking threads (`W12A-22f`, `02-larpcity` / `47-clancy-larp 98dbb10`).
+static LOG_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn append_to_log(text: &str) {
     use std::io::Write;
     let Some(file) = LOG.get() else { return };
+    let _guard = LOG_WRITE.lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(meta) = std::fs::metadata(file)
         && meta.len() >= MAX_CRASH_LOG_BYTES
         && let Ok(bytes) = std::fs::read(file)
@@ -107,14 +111,66 @@ fn append_to_log(text: &str) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+    let report = format!(
+        "unix time {now}, process {}, zrox_mode={}\n{text}\n",
+        std::process::id(),
+        zrox_mode()
+    );
     let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
     if let Ok(mut f) = opened {
-        let _ = write!(
-            f,
-            "unix time {now}, process {}, zrox_mode={}\n{text}\n",
-            std::process::id(),
-            zrox_mode()
-        );
+        let _ = f.write_all(report.as_bytes());
+    }
+}
+
+/// Default hard-exit watchdog timeout (seconds) after an unhandled exception begins
+/// (`LARP_CRASH_EXIT_S`, default 15 s; `0` disables). Guarantees a hung minidump or
+/// title crash filter cannot wedge the process indefinitely (`W12E-2`, `W11E++-2`).
+const DEFAULT_CRASH_EXIT_S: u64 = 15;
+/// Maximum seconds spent gathering crash context before giving up (`W12E-2`, `W11E++-2`).
+const CRASH_CONTEXT_TIMEOUT_S: u64 = 3;
+
+fn parse_crash_exit_s(raw: Option<&str>) -> u64 {
+    match raw.map(str::trim) {
+        Some("") | None => DEFAULT_CRASH_EXIT_S,
+        Some(v) => v.parse::<u64>().unwrap_or(DEFAULT_CRASH_EXIT_S),
+    }
+}
+
+fn arm_crash_exit_timer(exit_code: u32) {
+    static ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ARMED.swap(true, Relaxed) {
+        return;
+    }
+    let secs = parse_crash_exit_s(std::env::var("LARP_CRASH_EXIT_S").ok().as_deref());
+    if secs == 0 {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("larp-crash-exit".into())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            // SAFETY: hard-exit fallback after crash reporting timed out.
+            unsafe {
+                windows_sys::Win32::System::Threading::TerminateProcess(
+                    windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                    exit_code,
+                );
+            }
+        });
+}
+
+/// Collects crash context with a hard 3 s bound (`CRASH_CONTEXT_TIMEOUT_S`) so a
+/// stalled title-output mutex or slow symbol probe cannot block minidump generation.
+fn bounded_title_output() -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(CRASH_CONTEXT_TIMEOUT_S);
+    loop {
+        if let Ok(said) = SAID.try_lock() {
+            return said.iter().map(|l| format!("  title said: {l}\n")).collect();
+        }
+        if std::time::Instant::now() >= deadline {
+            return "  title said: <unavailable: crash context timed out after 3s>\n".to_owned();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 
@@ -135,13 +191,10 @@ pub fn note_title_output(line: &str) {
     said.push_back(line.to_owned());
 }
 
-/// The kept lines, one per report line; nothing if another thread holds
-/// them (it may be the one that faulted).
+/// The kept lines, one per report line; bounded to `CRASH_CONTEXT_TIMEOUT_S` (3 s)
+/// if another thread holds them (it may be the one that faulted).
 fn title_output() -> String {
-    let Ok(said) = SAID.try_lock() else {
-        return String::new();
-    };
-    said.iter().map(|l| format!("  title said: {l}\n")).collect()
+    bounded_title_output()
 }
 
 /// Installs the handlers; call once before running title code.
@@ -761,6 +814,7 @@ pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     if heap_report::started() {
         return;
     }
+    arm_crash_exit_timer(code as u32);
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
     // SAFETY: as above.
@@ -2190,5 +2244,14 @@ mod w11_crash_tests {
             assert_eq!(lower.matches("larp: unhandled exception 0xc0000374 at ").count(), 1, "{report}");
             assert!(!lower.contains("0xc0000005"), "{report}");
         }
+    }
+
+    #[test]
+    fn crash_exit_timer_env_parsing_and_defaults() {
+        assert_eq!(parse_crash_exit_s(None), DEFAULT_CRASH_EXIT_S);
+        assert_eq!(parse_crash_exit_s(Some("")), DEFAULT_CRASH_EXIT_S);
+        assert_eq!(parse_crash_exit_s(Some("0")), 0);
+        assert_eq!(parse_crash_exit_s(Some(" 25 ")), 25);
+        assert_eq!(parse_crash_exit_s(Some("bad")), DEFAULT_CRASH_EXIT_S);
     }
 }

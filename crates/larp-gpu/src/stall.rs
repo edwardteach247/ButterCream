@@ -292,6 +292,9 @@ pub(crate) fn start() {
         COARSE.store(now_ms(), Relaxed);
         let _ = std::thread::Builder::new().name("larp-stall-lease".into()).spawn(keep_lease);
         let _ = std::thread::Builder::new().name("larp-card-sample".into()).spawn(sample_card);
+        if card_watch_enabled() {
+            let _ = std::thread::Builder::new().name("larp-card-watch".into()).spawn(watch_card);
+        }
         let _ = std::thread::Builder::new().name("larp-stall".into()).spawn(|| {
             let mut frame = crate::frame::current();
             let mut since = std::time::Instant::now();
@@ -515,9 +518,169 @@ const QUERY_STUCK_MS: u64 = 2_000;
 
 static FEED_UNTIL: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the 1 s submission-stall watchdog lease is currently active.
+/// Whether either the 1 s submission-stall lease or the 1.5 s `larp-card-watch`
+/// deadline is currently active (`W12A-23a`, `47-clancy-larp 04ad985`).
 pub(crate) fn feeds_title_watchdog() -> bool {
-    leased(FEED_UNTIL.load(Relaxed), now_ms())
+    let now = now_ms();
+    leased(FEED_UNTIL.load(Relaxed), now) || leased(CARD_STALL_UNTIL.load(Relaxed), now)
+}
+
+// ----- Dedicated 250 ms `larp-card-watch` watchdog feeder (`W12A-23a`, `47-clancy-larp 04ad985`) -----
+
+const CARD_WATCH_EVERY_MS: u64 = 250;
+const CARD_STALL_AFTER_MS: u64 = 5_000;
+const CARD_STALL_MOST_MS: u64 = 60_000;
+const CARD_STALL_DEADLINE_MS: u64 = 1_500;
+const REMOVAL_PENDING_AFTER_MS: u64 = 1_000;
+
+static CARD_STALL_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+fn parse_card_watch_enabled(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn card_watch_enabled() -> bool {
+    parse_card_watch_enabled(std::env::var("LARP_STALL_FEEDS").ok().as_deref())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CardLook {
+    done: u64,
+    sent: u64,
+    removed: bool,
+    removal_pending: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StallEnd {
+    Recovered,
+    Removed,
+    ReadsReached,
+    TimeLimit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CardWatchSeen {
+    Quiet,
+    Feed,
+    Ended { stood_ms: u64, end: StallEnd },
+}
+
+fn card_stall_feeds(look: CardLook, stood_ms: u64) -> bool {
+    if look.removed || stood_ms >= CARD_STALL_MOST_MS {
+        return false;
+    }
+    if look.removal_pending {
+        return true;
+    }
+    look.done != u64::MAX && look.done < look.sent && stood_ms >= CARD_STALL_AFTER_MS
+}
+
+fn card_stall_end(look: CardLook, stood_ms: u64) -> StallEnd {
+    if look.removed {
+        StallEnd::Removed
+    } else if stood_ms >= CARD_STALL_MOST_MS {
+        StallEnd::TimeLimit
+    } else if look.done == u64::MAX {
+        StallEnd::ReadsReached
+    } else {
+        StallEnd::Recovered
+    }
+}
+
+struct CardWatch {
+    last_done: u64,
+    moved_at: u64,
+    feeding: bool,
+    last_ended_queries: u64,
+    query_stuck_since: Option<u64>,
+}
+
+impl CardWatch {
+    fn new(now_ms: u64) -> Self {
+        Self {
+            last_done: 0,
+            moved_at: now_ms,
+            feeding: false,
+            last_ended_queries: 0,
+            query_stuck_since: None,
+        }
+    }
+
+    fn see(
+        &mut self,
+        now_ms: u64,
+        done: u64,
+        sent: u64,
+        removed: bool,
+        queries: (u64, u64),
+    ) -> CardWatchSeen {
+        let (begun, ended) = queries;
+        if ended != self.last_ended_queries || begun <= ended {
+            self.last_ended_queries = ended;
+            self.query_stuck_since = (begun > ended).then_some(now_ms);
+        } else if self.query_stuck_since.is_none() {
+            self.query_stuck_since = Some(now_ms);
+        }
+        let removal_pending = self
+            .query_stuck_since
+            .is_some_and(|since| now_ms.saturating_sub(since) >= REMOVAL_PENDING_AFTER_MS);
+
+        let stood_ms = now_ms.saturating_sub(self.moved_at);
+        if done != u64::MAX && done != self.last_done {
+            self.last_done = done;
+            self.moved_at = now_ms;
+        }
+        let look = CardLook { done, sent, removed, removal_pending };
+        let effective_stood = if done != u64::MAX && done == self.last_done {
+            now_ms.saturating_sub(self.moved_at)
+        } else {
+            stood_ms
+        };
+        if card_stall_feeds(look, effective_stood) {
+            self.feeding = true;
+            return CardWatchSeen::Feed;
+        }
+        if self.feeding {
+            self.feeding = false;
+            return CardWatchSeen::Ended { stood_ms, end: card_stall_end(look, stood_ms) };
+        }
+        CardWatchSeen::Quiet
+    }
+}
+
+fn watch_card() {
+    let mut watch = CardWatch::new(now_ms());
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(CARD_WATCH_EVERY_MS));
+        let Some((done, sent)) = crate::host::graphics_fence_look() else {
+            continue;
+        };
+        let now = now_ms();
+        let removed = crate::host::removal_seen();
+        let queries = crate::host::removal_queries();
+        match watch.see(now, done, sent, removed, queries) {
+            CardWatchSeen::Feed => {
+                CARD_STALL_UNTIL.store(now.saturating_add(CARD_STALL_DEADLINE_MS), Relaxed);
+                crate::host::feed_title_watchdog();
+            }
+            CardWatchSeen::Ended { stood_ms, end } => {
+                CARD_STALL_UNTIL.store(0, Relaxed);
+                let why = match end {
+                    StallEnd::Recovered => "graphics fence moved again",
+                    StallEnd::Removed => "device removal reported",
+                    StallEnd::ReadsReached => "graphics fence jumped to u64::MAX",
+                    StallEnd::TimeLimit => "reached 60 s watchdog-feed cap",
+                };
+                tracing::warn!(
+                    stood_ms,
+                    end = ?end,
+                    "card-watch: GPU stood still for {stood_ms} ms ({why}; LARP_STALL_FEEDS=0 disables)"
+                );
+            }
+            CardWatchSeen::Quiet => {}
+        }
+    }
 }
 
 fn leased(until: u64, now: u64) -> bool {
@@ -912,5 +1075,47 @@ mod submission_stall_tests {
         assert!(moved.ended);
         assert_eq!(told.take().expect("ended").0.frameless_ms, 3_300);
         assert_eq!(told.take(), None);
+    }
+
+    #[test]
+    fn card_watch_feeds_on_5s_fence_stall_or_1s_removal_query_and_caps_at_60s() {
+        assert!(parse_card_watch_enabled(None));
+        assert!(parse_card_watch_enabled(Some("1")));
+        assert!(!parse_card_watch_enabled(Some("0")));
+        assert!(!parse_card_watch_enabled(Some("off")));
+
+        let mut w = CardWatch::new(0);
+        assert_eq!(w.see(100, 10, 12, false, (0, 0)), CardWatchSeen::Quiet);
+        assert_eq!(w.see(4_999, 10, 26, false, (0, 0)), CardWatchSeen::Quiet);
+        assert_eq!(w.see(5_100, 10, 26, false, (0, 0)), CardWatchSeen::Feed);
+        assert_eq!(w.see(13_000, 10, 26, false, (5, 5)), CardWatchSeen::Feed);
+        assert_eq!(
+            w.see(13_500, 26, 26, false, (5, 5)),
+            CardWatchSeen::Ended { stood_ms: 13_400, end: StallEnd::Recovered }
+        );
+
+        let mut capped = CardWatch::new(0);
+        capped.see(1_000, 10, 26, false, (0, 0));
+        assert_eq!(capped.see(30_000, 10, 26, false, (0, 0)), CardWatchSeen::Feed);
+        assert_eq!(capped.see(60_999, 10, 26, false, (0, 0)), CardWatchSeen::Feed);
+        assert_eq!(
+            capped.see(61_000, 10, 26, false, (0, 0)),
+            CardWatchSeen::Ended { stood_ms: 60_000, end: StallEnd::TimeLimit }
+        );
+        assert_eq!(capped.see(90_000, 10, 26, false, (0, 0)), CardWatchSeen::Quiet);
+
+        let mut removing = CardWatch::new(0);
+        removing.see(1_000, 10, 26, false, (3, 3));
+        assert_eq!(removing.see(8_000, 10, 26, false, (3, 3)), CardWatchSeen::Feed);
+        assert_eq!(
+            removing.see(14_000, u64::MAX, 26, false, (4, 3)),
+            CardWatchSeen::Ended { stood_ms: 13_000, end: StallEnd::ReadsReached }
+        );
+        assert_eq!(removing.see(14_900, u64::MAX, 26, false, (4, 3)), CardWatchSeen::Quiet);
+        assert_eq!(removing.see(15_000, u64::MAX, 26, false, (5, 3)), CardWatchSeen::Feed);
+        assert_eq!(
+            removing.see(32_000, u64::MAX, 26, true, (6, 5)),
+            CardWatchSeen::Ended { stood_ms: 31_000, end: StallEnd::Removed }
+        );
     }
 }

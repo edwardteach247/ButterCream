@@ -4886,6 +4886,22 @@ pub(crate) fn removal_context() -> String {
     } else {
         text.push_str("; object trail unavailable");
     }
+    // Non-blocking (`try_lock`) oldest in-flight snapshot across both `QUEUE_RINGS` (`W12E-2`).
+    let mut ring_summary = Vec::new();
+    for (q, label) in [(crate::queues::GRAPHICS, "gfx"), (crate::queues::COMPUTE, "cmp")] {
+        match QUEUE_RINGS[q].with_flights_diag(|flights| {
+            flights.first().map(|oldest| (flights.len(), oldest.number, oldest.fence, oldest.order.len()))
+        }) {
+            Some(Some((count, number, fence, lists))) => {
+                ring_summary.push(format!("{label}: {count} in flight, oldest #{number} (fence {fence}, {lists} lists)"));
+            }
+            Some(None) => ring_summary.push(format!("{label}: idle")),
+            None => ring_summary.push(format!("{label}: ring busy")),
+        }
+    }
+    if !ring_summary.is_empty() {
+        let _ = write!(text, "; queue rings: {}", ring_summary.join(", "));
+    }
     text
 }
 
@@ -4988,10 +5004,7 @@ pub(crate) fn log_removal_context() {
     // 1. Report NVIDIA Windows shader-heap suspicion when unset or < 1024 MiB.
     // 2. Offer `TdrDelay` advice ONLY for timeout reasons (`0x887A0006`/`0x887A0007`/unknown).
     let reason = host_if_initialized()
-        .and_then(|h| {
-            // SAFETY: read-only device state query on live static host device.
-            unsafe { h.device.GetDeviceRemovedReason() }.err()
-        })
+        .and_then(|h| removed_reason(&h.device).err())
         .map(|e| e.code().0 as u32);
     if let Some(h) = host_if_initialized()
         && h.is_discrete_nvidia()
@@ -5547,19 +5560,113 @@ pub(crate) fn lost() -> bool {
     crate::heaps::device_lost()
 }
 
+/// Calls of [`removed_reason`] begun (0) and ended (1): a call that stays
+/// begun is a thread held inside `GetDeviceRemovedReason` (`crate::stall`'s
+/// `larp-card-watch` thread feeds the title watchdog when held > 1 s; `W12A-23a`,
+/// `47-clancy-larp 04ad985`).
+static REMOVAL_QUERIES: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Set once [`removed_reason`] has reported that the device is removed.
+static REMOVAL_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Queries `GetDeviceRemovedReason` while counting in-flight calls and recording
+/// confirmed removal (`W12A-23a`, `47-clancy-larp 04ad985`).
+pub(crate) fn removed_reason(device: &ID3D12Device) -> windows::core::Result<()> {
+    REMOVAL_QUERIES[0].fetch_add(1, Ordering::Relaxed);
+    // SAFETY: plain read-only device state query.
+    let reason = unsafe { device.GetDeviceRemovedReason() };
+    REMOVAL_QUERIES[1].fetch_add(1, Ordering::Relaxed);
+    if reason.is_err() {
+        REMOVAL_SEEN.store(true, Ordering::Relaxed);
+    }
+    reason
+}
+
+/// Calls of [`removed_reason`] begun and ended so far (`ended` loaded first so
+/// a concurrent call never appears ended without having begun).
+pub(crate) fn removal_queries() -> (u64, u64) {
+    let ended = REMOVAL_QUERIES[1].load(Ordering::Relaxed);
+    (REMOVAL_QUERIES[0].load(Ordering::Relaxed), ended)
+}
+
+/// Whether [`removed_reason`] has confirmed the device is removed.
+pub(crate) fn removal_seen() -> bool {
+    REMOVAL_SEEN.load(Ordering::Relaxed)
+}
+
+/// Non-blocking read of the graphics queue fence: `(completed, signalled)`.
+/// `completed == u64::MAX` once the device is removed; reads the fence value only
+/// without calling `GetDeviceRemovedReason` (`W12A-23a`, `47-clancy-larp 04ad985`).
+pub(crate) fn graphics_fence_look() -> Option<(u64, u64)> {
+    let host = host_if_initialized()?;
+    let g = crate::queues::GRAPHICS;
+    let sent = host.signalled[g].load(Ordering::Acquire);
+    // SAFETY: plain non-blocking fence query.
+    let done = unsafe { host.fences[g].GetCompletedValue() };
+    Some((done, sent))
+}
+
+/// Friendly DXGI device-removal explanation (`W12E-2`, `47-clancy-larp b3c2885`).
+pub(crate) fn removal_kind(code: windows::core::HRESULT) -> Option<&'static str> {
+    crate::tdr::removal_reason_label(Some(code.0 as u32))
+}
+
+/// Logs once per run on the first `E_OUTOFMEMORY` GPU resource/buffer creation refusal,
+/// reporting the card's own and shared memory usage against OS budgets (`W12E-2`,
+/// `47-clancy-larp b3c2885`).
+pub(crate) fn note_out_of_memory(e: &windows::core::Error, what: &str) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if e.code() != windows::Win32::Foundation::E_OUTOFMEMORY || SAID.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    match host_if_initialized().and_then(Host::video_memory_groups) {
+        Some([own, shared]) => tracing::error!(
+            "first GPU creation refused for want of memory: {what}; VRAM in use {} / {} MiB budget; \
+             shared memory in use {} / {} MiB budget",
+            own[1] >> 20,
+            own[0] >> 20,
+            shared[1] >> 20,
+            shared[0] >> 20
+        ),
+        None => tracing::error!(
+            "first GPU creation refused for want of memory: {what}; video memory budget unavailable"
+        ),
+    }
+}
+
+/// Non-blocking (`try_lock`) telemetry flush emitted on host GPU failure (`W11E++-1`).
+fn flush_failure_telemetry_try_lock() {
+    let acc = crate::hostmem::now();
+    let vram_mb = acc.total(crate::hostmem::Place::Card) >> 20;
+    let pc_mb = acc.total(crate::hostmem::Place::Pc) >> 20;
+    let sent_notes = SENT_NOTES.try_lock().map_or(usize::MAX, |m| m.len());
+    tracing::error!(
+        frame = crate::frame::current(),
+        layer_vram_mb = vram_mb,
+        layer_pc_mb = pc_mb,
+        tracked_dred_lists = if sent_notes == usize::MAX { -1i64 } else { sent_notes as i64 },
+        "host failure telemetry snapshot (try_lock)"
+    );
+    larp_core::logging::flush_bounded(std::time::Duration::from_millis(250));
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`LARP_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     crate::hdrauto::restore();
+    crate::display_awake::clear_for_thread();
     let mut text = what.to_string();
     let mut removed = false;
     if let Some(host) = host_if_initialized() {
-        // SAFETY: a plain query.
-        if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
+        if let Err(e) = removed_reason(&host.device) {
             removed = true;
             crate::heaps::mark_device_lost();
             text.push_str(&format!("; device removed: {e}"));
+            if let Some(kind) = removal_kind(e.code()) {
+                text.push_str(&format!(" [{kind}]"));
+            }
             log_removal_context();
         }
         match host.log_messages() {
@@ -5573,6 +5680,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         }
     }
     tracing::error!("{text}");
+    flush_failure_telemetry_try_lock();
     // Bounded <=250 ms flush of async stderr logs on DEVICE_REMOVED (`W8A-19` clean-room)
     // so DRED / page-fault diagnostics are persisted before abort or process termination.
     if removed {
@@ -5877,18 +5985,40 @@ fn create() -> windows::core::Result<Host> {
                 tracing::debug!("D3D12 debug layer: GPU-based validation on (LARP_D3D12_GBV)");
             }
         }
-        // Device-removed data (the command that faulted, the faulting
-        // address), read when the device is removed.
-        if dred_on() {
-            let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
-            if D3D12GetDebugInterface(&mut dred).is_ok()
-                && let Some(dred) = dred
-            {
-                dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-                dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-                tracing::info!("device-removed data on (LARP_D3D12_DRED): breadcrumbs and page faults");
-            } else {
-                tracing::warn!("device-removed data asked (LARP_D3D12_DRED) but this D3D12 gave no settings for it");
+        // Device-removed data (`W11E++-1` / `47-clancy-larp ffbf0bb`):
+        // - Unset / `0` / `off`: OFF (never auto-enable full DRED after a crash!).
+        // - `auto` / `hw` / `pagefault`: hardware page-fault reporting ONLY (zero breadcrumb overhead).
+        // - `1` / `full` / `breadcrumbs`: full auto-breadcrumbs + page faults.
+        match dred_mode() {
+            DredMode::Off => {}
+            DredMode::PageFaultOnly => {
+                let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
+                if D3D12GetDebugInterface(&mut dred).is_ok()
+                    && let Some(dred) = dred
+                {
+                    dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                    tracing::info!(
+                        "device-removed data on (LARP_D3D12_DRED=auto/hw): hardware page faults only (no breadcrumbs)"
+                    );
+                } else {
+                    tracing::warn!(
+                        "device-removed data asked (LARP_D3D12_DRED=auto/hw) but this D3D12 gave no settings for it"
+                    );
+                }
+            }
+            DredMode::Full => {
+                let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
+                if D3D12GetDebugInterface(&mut dred).is_ok()
+                    && let Some(dred) = dred
+                {
+                    dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                    dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                    tracing::info!("device-removed data on (LARP_D3D12_DRED=1): breadcrumbs and page faults");
+                } else {
+                    tracing::warn!(
+                        "device-removed data asked (LARP_D3D12_DRED) but this D3D12 gave no settings for it"
+                    );
+                }
             }
         }
         // Skodar (`LARP_FRAME_GENERATOR=skodar`): Streamline loaded before the
@@ -5910,7 +6040,7 @@ fn create() -> windows::core::Result<Host> {
         crate::vendor::at_device(candidate_device.device());
         // Verify enhanced barriers before committing any AGS session so a rejected
         // device drops through `agsDriverExtensionsDX12_DestroyDevice` + `agsDeInitialize`.
-        let dynamic_depth_bias = enhanced_barriers(candidate_device.device())?;
+        let dynamic_depth_bias = check_enhanced_barriers_with_tokens(candidate_device.device())?;
         let device = candidate_device.commit();
         larp_shader::emit::set_host_rdna2(
             crate::vendor::vendor() == crate::vendor::AMD
@@ -6522,6 +6652,167 @@ mod adapter_tests {
         assert!(!adapter_named("rtx", 0, igpu));
         assert!(adapter_named("intel", 0, igpu));
         assert!(!adapter_named("", 0, igpu));
+    }
+}
+
+/// Queries the highest supported shader model (probing SM 6.6 down to 6.0 so
+/// older drivers that reject 6.6 with `E_INVALIDARG` still report their real SM).
+fn highest_shader_model(device: &ID3D12Device) -> Option<i32> {
+    const PROBES: [D3D_SHADER_MODEL; 7] = [
+        D3D_SHADER_MODEL_6_6,
+        D3D_SHADER_MODEL_6_5,
+        D3D_SHADER_MODEL_6_4,
+        D3D_SHADER_MODEL_6_3,
+        D3D_SHADER_MODEL_6_2,
+        D3D_SHADER_MODEL_6_1,
+        D3D_SHADER_MODEL_6_0,
+    ];
+    for probe in PROBES {
+        let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: probe,
+        };
+        // SAFETY: plain feature query for `D3D12_FEATURE_SHADER_MODEL`.
+        let ok = unsafe {
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_SHADER_MODEL,
+                    (&raw mut model).cast(),
+                    size_of_val(&model) as u32,
+                )
+                .is_ok()
+        };
+        if ok {
+            return Some(model.HighestShaderModel.0);
+        }
+    }
+    None
+}
+
+/// Queries `D3D12_OPTIONS7.MeshShaderTier`, returning `0` (unsupported) or `1` (Tier 1+).
+fn mesh_shader_tier(device: &ID3D12Device) -> Option<u32> {
+    let mut options7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+    // SAFETY: plain feature query for `D3D12_FEATURE_D3D12_OPTIONS7`.
+    let ok = unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS7,
+                (&raw mut options7).cast(),
+                size_of_val(&options7) as u32,
+            )
+            .is_ok()
+    };
+    ok.then_some(if options7.MeshShaderTier.0 >= D3D12_MESH_SHADER_TIER_1.0 { 1 } else { 0 })
+}
+
+/// Queries the adapter's D3D12 UMD driver version string (`A.B.C.D`), or `"unknown"`.
+fn adapter_driver_string(device: &ID3D12Device) -> String {
+    // SAFETY: plain DXGI factory / adapter query by LUID.
+    let umd = unsafe {
+        let luid = device.GetAdapterLuid();
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .ok()
+            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(luid).ok())
+            .and_then(|a| a.CheckInterfaceSupport(&IDXGIDevice::IID).ok())
+    };
+    match umd {
+        Some(v) => {
+            let v = v as u64;
+            format!(
+                "{}.{}.{}.{}",
+                (v >> 48) & 0xffff,
+                (v >> 32) & 0xffff,
+                (v >> 16) & 0xffff,
+                v & 0xffff
+            )
+        }
+        None => "unknown".to_owned(),
+    }
+}
+
+/// Formats structured adapter capability tokens for `ButterCreme-Launcher` (`W12E-6b`,
+/// `47-clancy-larp 977ff3c`): returns `Some("missing=... sm=... mesh_tier=... driver=...")`
+/// whenever any required hardware capability (`barycentrics`, `mesh_tier`, `shader_model`)
+/// is confirmed missing or `missing_enhanced_barriers` is true.
+fn format_unsupported_adapter_tokens(
+    barycentrics: Option<bool>,
+    mesh_tier: Option<u32>,
+    shader_model: Option<i32>,
+    missing_enhanced_barriers: bool,
+    driver: &str,
+) -> Option<String> {
+    let mut missing: Vec<&'static str> = Vec::with_capacity(4);
+    if barycentrics == Some(false) {
+        missing.push("barycentrics");
+    }
+    if mesh_tier == Some(0) {
+        missing.push("mesh_tier");
+    }
+    if shader_model.is_some_and(|sm| sm < D3D_SHADER_MODEL_6_6.0) {
+        missing.push("shader_model");
+    }
+    if missing_enhanced_barriers {
+        missing.push("enhanced_barriers");
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    let sm_str = match shader_model {
+        Some(sm) if sm >= 0 => format!("{}.{}", (sm >> 4) & 0xf, sm & 0xf),
+        _ => "unknown".to_owned(),
+    };
+    let tier_str = match mesh_tier {
+        Some(t) => t.to_string(),
+        None => "unknown".to_owned(),
+    };
+    let drv = if driver.is_empty() { "unknown" } else { driver };
+    Some(format!(
+        "missing={} sm={} mesh_tier={} driver={}",
+        missing.join("|"),
+        sm_str,
+        tier_str,
+        drv
+    ))
+}
+
+/// Logs structured unsupported-adapter tokens (`W12E-6b`) whenever the chosen host
+/// device lacks `SV_Barycentrics`, Mesh Shaders Tier 1, Shader Model 6.6, or
+/// Enhanced Barriers so `ButterCreme-Launcher` can diagnose exact hardware gaps.
+fn check_and_log_gpu_features(device: &ID3D12Device, missing_enhanced_barriers: bool) -> Option<String> {
+    let bary = barycentrics_supported(device);
+    let tier = mesh_shader_tier(device);
+    let sm = highest_shader_model(device);
+    let driver = adapter_driver_string(device);
+    let tokens = format_unsupported_adapter_tokens(bary, tier, sm, missing_enhanced_barriers, &driver)?;
+    let adapter = CHOSEN_ADAPTER
+        .get()
+        .map(|(name, _)| name.as_str())
+        .unwrap_or("unknown");
+    tracing::error!(
+        adapter,
+        "host device: unsupported adapter feature check: {tokens}"
+    );
+    Some(tokens)
+}
+
+/// Verify enhanced barriers before committing any AGS session so a rejected
+/// device drops through `agsDriverExtensionsDX12_DestroyDevice` + `agsDeInitialize`.
+fn check_enhanced_barriers_with_tokens(device: &ID3D12Device) -> windows::core::Result<bool> {
+    match enhanced_barriers(device) {
+        Ok(dynamic_depth_bias) => {
+            let _ = check_and_log_gpu_features(device, false);
+            Ok(dynamic_depth_bias)
+        }
+        Err(err) => {
+            let tokens = check_and_log_gpu_features(device, true);
+            if let Some(tokens) = tokens {
+                Err(windows::core::Error::new(
+                    err.code(),
+                    format!("{} ({tokens})", err.message()),
+                ))
+            } else {
+                Err(err)
+            }
+        }
     }
 }
 
@@ -7850,7 +8141,7 @@ impl Drop for HostList {
             live_list_end(stamp);
         }
         self.record_cache.release_owned();
-        if *self.has_notes.get_mut() && DRED_ON_CACHE.load(Ordering::Relaxed) == 2 {
+        if *self.has_notes.get_mut() && DRED_MODE_CACHE.load(Ordering::Relaxed) == DredMode::Full as u8 {
             remove_sent_notes(self.list.as_raw() as usize);
         }
     }
@@ -9574,114 +9865,106 @@ fn remove_sent_notes(list_key: usize) {
     SENT_NOTES.lock().unwrap_or_else(|e| e.into_inner()).remove(&list_key);
 }
 
-static DRED_ON_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Device-removed extended data mode (`W11E++-1`, `47-clancy-larp ffbf0bb`):
+/// - `Off` (default when unset or `0`/`off`/`false`/`no`): zero DRED overhead;
+///   NEVER auto-enables full DRED after a previous crash (full DRED slashed RX 6650 XT `-40%`).
+/// - `PageFaultOnly` (`LARP_D3D12_DRED=auto|hw|pagefault|pf`): hardware page-fault
+///   reporting ONLY (`SetPageFaultEnablement`), no auto-breadcrumbs and no CPU marker logging.
+/// - `Full` (`LARP_D3D12_DRED=1|on|true|yes|full|breadcrumbs`): full auto-breadcrumbs + page faults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DredMode {
+    Off = 1,
+    PageFaultOnly = 2,
+    Full = 3,
+}
+
+static DRED_MODE_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn parse_dred_mode(env: Option<&str>) -> DredMode {
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "0" | "off" | "false" | "no") => DredMode::Off,
+        Some("auto" | "hw" | "pagefault" | "page_fault" | "pf") => DredMode::PageFaultOnly,
+        Some(_) => DredMode::Full,
+    }
+}
 
 #[cold]
 #[inline(never)]
-fn dred_on_init() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    let on = *ON.get_or_init(|| {
+fn dred_mode_init() -> DredMode {
+    static MODE: OnceLock<DredMode> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
         let env = std::env::var("LARP_D3D12_DRED").ok();
-        let folder = DRED_FOLDER.get().map(std::path::PathBuf::as_path);
-        let (on, start) = dred_start(env.as_deref(), folder);
-        if let Some(n) = start {
-            tracing::warn!(
-                start = n,
-                of = DRED_MARK_STARTS,
-                "device-removed data: on for this start ({n}/{DRED_MARK_STARTS}), as an earlier run's device was \
-                 removed without it (LARP_D3D12_DRED=0 keeps it off)"
-            );
-        }
-        on
+        parse_dred_mode(env.as_deref())
     });
-    DRED_ON_CACHE.store(if on { 2 } else { 1 }, Ordering::Release);
-    on
+    DRED_MODE_CACHE.store(mode as u8, Ordering::Release);
+    mode
 }
 
 #[inline(always)]
+fn dred_mode() -> DredMode {
+    match DRED_MODE_CACHE.load(Ordering::Relaxed) {
+        1 => DredMode::Off,
+        2 => DredMode::PageFaultOnly,
+        3 => DredMode::Full,
+        _ => dred_mode_init(),
+    }
+}
+
+/// True ONLY when full DRED auto-breadcrumbs are enabled (`LARP_D3D12_DRED=1`/`full`).
+/// Kept false under `Off` and `PageFaultOnly` (`auto`/`hw`) so CPU command-marker recording
+/// and `SetAutoBreadcrumbsEnablement` incur zero overhead (`W11E++-1`).
+#[inline(always)]
 pub(crate) fn dred_on() -> bool {
-    match DRED_ON_CACHE.load(Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => dred_on_init(),
-    }
+    dred_mode() == DredMode::Full
 }
 
-/// The file whose presence turns device-removed data on for the next starts ([`dred_on`]).
-/// Holds how many starts it has already turned data on for (0..=[`DRED_MARK_STARTS`]).
-const DRED_MARK: &str = "dred-next-start";
-const DRED_MARK_STARTS: u32 = 5;
-
-/// Folder holding [`DRED_MARK`], set only by gameplay runs (`apps/larp/src/run.rs`) so
-/// `larp precompile` never consumes or writes the mark (`05-larp-dilih`).
-static DRED_FOLDER: OnceLock<std::path::PathBuf> = OnceLock::new();
-
-pub fn dred_mark_folder(dir: std::path::PathBuf) {
-    let _ = DRED_FOLDER.set(dir);
+#[inline(always)]
+fn dred_any_enabled() -> bool {
+    dred_mode() != DredMode::Off
 }
 
-fn dred_start(env: Option<&str>, folder: Option<&std::path::Path>) -> (bool, Option<u32>) {
-    let mark = folder.map(|d| d.join(DRED_MARK));
-    let marked = mark.as_ref().is_some_and(|m| m.exists());
-    let on = dred_wanted(env, marked);
-    if !(on && marked && env.is_none()) {
-        return (on, None);
-    }
-    let Some(m) = &mark else { return (on, None) };
-    let before = std::fs::read_to_string(m)
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(0);
-    let n = before.saturating_add(1).min(DRED_MARK_STARTS);
-    if n >= DRED_MARK_STARTS {
-        let _ = std::fs::remove_file(m);
-    } else {
-        let _ = std::fs::write(m, n.to_string());
-    }
-    (on, Some(n))
-}
+/// Preserved public signature (`larp-hle` / `apps/larp` call site); DRED is no longer
+/// auto-enabled across subsequent runs via a crash mark (`W11E++-1`, `47-clancy-larp ffbf0bb`).
+pub fn dred_mark_folder(_dir: std::path::PathBuf) {}
 
-fn dred_captured(folder: Option<&std::path::Path>) {
-    if let Some(folder) = folder {
-        let _ = std::fs::remove_file(folder.join(DRED_MARK));
-    }
-}
-
-/// [`dred_on`] from `LARP_D3D12_DRED` (`env`) and the mark of a removal without it.
-fn dred_wanted(env: Option<&str>, marked: bool) -> bool {
-    match env {
-        Some("0") => false,
-        Some(_) => true,
-        None => marked,
-    }
-}
-
-/// The device was removed with device-removed data off: on for the next starts ([`dred_on`]),
-/// unless `LARP_D3D12_DRED=0` keeps it off. What the report says of it.
-fn dred_next_start() -> &'static str {
+fn dred_disabled_note() -> &'static str {
     if std::env::var("LARP_D3D12_DRED").as_deref() == Ok("0") {
         return "; no breadcrumbs (device-removed data off by LARP_D3D12_DRED=0)";
     }
-    match DRED_FOLDER.get().map(|d| {
-        let _ = std::fs::create_dir_all(d);
-        std::fs::write(d.join(DRED_MARK), b"0")
-    }) {
-        Some(Ok(())) => {
-            "; no breadcrumbs (device-removed data was off: the next 5 starts turn it on; LARP_D3D12_DRED=1 always)"
-        }
-        _ => "; no breadcrumbs (device-removed data was off: LARP_D3D12_DRED=1 turns it on)",
-    }
+    "; no breadcrumbs (device-removed data off by default; set LARP_D3D12_DRED=hw for page faults or LARP_D3D12_DRED=1 for full breadcrumbs)"
 }
 
 #[cfg(test)]
 mod dred_tests {
+    use super::{DredMode, parse_dred_mode};
+
     #[test]
-    fn device_removed_data_follows_the_switch_then_the_mark() {
-        use super::dred_wanted;
-        assert!(dred_wanted(Some("1"), false));
-        assert!(!dred_wanted(Some("0"), true));
-        assert!(dred_wanted(None, true));
-        assert!(!dred_wanted(None, false));
+    fn dred_never_auto_enables_full_and_keeps_auto_hw_pagefault_only() {
+        assert_eq!(parse_dred_mode(None), DredMode::Off);
+        assert_eq!(parse_dred_mode(Some("")), DredMode::Off);
+        assert_eq!(parse_dred_mode(Some("0")), DredMode::Off);
+        assert_eq!(parse_dred_mode(Some("off")), DredMode::Off);
+        assert_eq!(parse_dred_mode(Some("auto")), DredMode::PageFaultOnly);
+        assert_eq!(parse_dred_mode(Some("hw")), DredMode::PageFaultOnly);
+        assert_eq!(parse_dred_mode(Some("pagefault")), DredMode::PageFaultOnly);
+        assert_eq!(parse_dred_mode(Some("1")), DredMode::Full);
+        assert_eq!(parse_dred_mode(Some("full")), DredMode::Full);
+    }
+
+    #[test]
+    fn removal_kind_names_common_dxgi_reasons() {
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+        };
+        assert!(super::removal_kind(DXGI_ERROR_DEVICE_HUNG).is_some_and(|s| s.starts_with("DEVICE_HUNG:")));
+        assert!(super::removal_kind(DXGI_ERROR_DEVICE_RESET).is_some_and(|s| s.starts_with("DEVICE_RESET:")));
+        assert!(
+            super::removal_kind(DXGI_ERROR_DRIVER_INTERNAL_ERROR)
+                .is_some_and(|s| s.starts_with("DRIVER_INTERNAL_ERROR:"))
+        );
+        assert!(super::removal_kind(DXGI_ERROR_DEVICE_REMOVED).is_some_and(|s| s.starts_with("DEVICE_REMOVED:")));
+        assert_eq!(super::removal_kind(windows::Win32::Foundation::E_FAIL), None);
     }
 }
 
@@ -16024,9 +16307,7 @@ fn relay_worker() {
     loop {
         // SAFETY: plain queries.
         let raw_completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-        if raw_completed.contains(&u64::MAX)
-            && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
-        {
+        if raw_completed.contains(&u64::MAX) && removed_reason(&host.device).is_err() {
             let mut flights: Vec<*const Flight> = Vec::new();
             for ring in &QUEUE_RINGS {
                 ring.for_each_consumer(|f| flights.push(f as *const Flight));
@@ -18872,8 +19153,7 @@ impl Host {
                 .unwrap_or_else(|e| e.into_inner());
             g = next_g;
             if timeout.timed_out() {
-                // SAFETY: plain device status query.
-                if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                if removed_reason(&self.device).is_err() {
                     fail(format_args!(
                         "host GPU device removed while waiting on larp-copy-submit (copy {}/{}, stream {}/{}, rt_tiles {}/{}, upload {}/{})",
                         self.copy_submitted.load(Ordering::Acquire),
@@ -22809,9 +23089,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 let cur = fence.GetCompletedValue();
                 if cur == u64::MAX {
-                    return Err(self
-                        .device
-                        .GetDeviceRemovedReason()
+                    return Err(removed_reason(&self.device)
                         .err()
                         .unwrap_or_else(windows::core::Error::empty));
                 }
@@ -22821,9 +23099,7 @@ impl Host {
                     wait_card(event, "a level read back");
                     let done = fence.GetCompletedValue();
                     if done == u64::MAX || done < sent {
-                        return Err(self
-                            .device
-                            .GetDeviceRemovedReason()
+                        return Err(removed_reason(&self.device)
                             .err()
                             .unwrap_or_else(windows::core::Error::empty));
                     }
@@ -22999,9 +23275,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 let cur = fence.GetCompletedValue();
                 if cur == u64::MAX {
-                    return Err(self
-                        .device
-                        .GetDeviceRemovedReason()
+                    return Err(removed_reason(&self.device)
                         .err()
                         .unwrap_or_else(windows::core::Error::empty));
                 }
@@ -23012,9 +23286,7 @@ impl Host {
                     drop(waiting);
                     let done = fence.GetCompletedValue();
                     if done == u64::MAX || done < sent {
-                        return Err(self
-                            .device
-                            .GetDeviceRemovedReason()
+                        return Err(removed_reason(&self.device)
                             .err()
                             .unwrap_or_else(windows::core::Error::empty));
                     }
@@ -23261,8 +23533,7 @@ impl Host {
                 } else {
                     (REMOVED_CHECK_STREAK.fetch_add(1, Ordering::Relaxed) & 15) == 15
                 };
-                // SAFETY: a plain query.
-                if check_removed && unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                if check_removed && removed_reason(&self.device).is_err() {
                     let refs: Vec<&Flight> = flights.iter().map(|f| &**f).collect();
                     say_flights(&refs, "landing at the removal", 3, true);
                     let runs: Vec<&HostList> = refs.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
@@ -26981,8 +27252,7 @@ impl Host {
                 .collect();
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "host submission: slow, over 250 ms");
         }
-        // SAFETY: a plain query.
-        if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+        if removed_reason(&self.device).is_err() {
             // Flights sent ahead were settled before this submission was
             // sent: the card stood in one of these lists.
             for (n, run) in runs.iter().enumerate() {
@@ -27101,8 +27371,8 @@ impl Host {
     }
 
     fn collect_removal_data(&self, runs: &[&HostList], lookup_ranges: bool) -> String {
-        if !dred_on() {
-            return dred_next_start().to_owned();
+        if !dred_any_enabled() {
+            return dred_disabled_note().to_owned();
         }
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
@@ -27271,7 +27541,6 @@ impl Host {
                 plain = p.pNext;
             }
         }
-        dred_captured(DRED_FOLDER.get().map(std::path::PathBuf::as_path));
         text
     }
 
@@ -33015,10 +33284,7 @@ fn wait_long(event: HANDLE, what: &str) {
         if card_event_ready(unsafe { WaitForSingleObject(event, 1000) }, what) {
             return;
         }
-        // SAFETY: a plain query.
-        if let Some(host) = host_if_initialized()
-            && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
-        {
+        if let Some(host) = host_if_initialized() && removed_reason(&host.device).is_err() {
             fail(format_args!(
                 "host GPU device removed while {what} waited for the card{}",
                 host.removal_data_in_line()
@@ -38028,6 +38294,7 @@ impl Host {
                 data.cast(),
             )),
             Err(e) => {
+                note_out_of_memory(&e, "a shared buffer");
                 crate::heaps::creation_lost(&e, "shared buffer");
                 tracing::warn!(error = %e, size, "host buffers: no shared buffer");
                 None
@@ -38200,6 +38467,7 @@ impl Host {
                 data.cast(),
             )),
             Err(e) => {
+                note_out_of_memory(&e, "a buffer in the card's memory that the CPU maps");
                 crate::heaps::creation_lost(&e, "card-mapped buffer");
                 tracing::warn!(error = %e, size, "host buffers: no buffer in the card's memory that the CPU maps");
                 None
@@ -38891,7 +39159,9 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     }
     if message == WM_APP_BORDERLESS {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-            switch_borderless(HWND(hwnd));
+            // Automatic startup/settings borderless switch must not steal focus
+            // if the player tabbed to another window during loading (`W11E++-3`).
+            switch_borderless(HWND(hwnd), false);
         } else {
             reassert_borderless(HWND(hwnd));
         }
@@ -38899,7 +39169,7 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     }
     if message == WM_APP_WINDOWED {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-            switch_borderless(HWND(hwnd));
+            switch_borderless(HWND(hwnd), false);
         }
         return true;
     }
@@ -38923,7 +39193,7 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         return false;
     }
     if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
-        switch_borderless(HWND(hwnd));
+        switch_borderless(HWND(hwnd), true);
     }
     true
 }
@@ -39048,21 +39318,44 @@ fn reassert_borderless(hwnd: HWND) {
         if want_style != style {
             SetWindowLongPtrW(hwnd, GWL_STYLE, want_style);
         }
+        let had_focus = GetForegroundWindow() == hwnd;
+        let (z_after, flags) = if had_focus {
+            (Some(HWND_TOP), SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+        } else {
+            (
+                None,
+                SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+        };
         let _ = SetWindowPos(
             hwnd,
-            Some(HWND_TOP),
+            z_after,
             m.left,
             m.top,
             m.right - m.left,
             (m.bottom - m.top).saturating_sub(short_px),
-            SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            flags,
         );
+    }
+}
+
+/// Computes `(take_foreground, SetWindowPos flags)` for borderless transitions
+/// (`W11E++-3`): automatic background transitions (`!steal_focus && !had_focus`)
+/// keep Z-order and activation untouched so loading never steals desktop focus.
+fn borderless_pos_flags(steal_focus: bool, had_focus: bool) -> (bool, SET_WINDOW_POS_FLAGS) {
+    if steal_focus || had_focus {
+        (true, SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW)
+    } else {
+        (
+            false,
+            SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
     }
 }
 
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
 /// is one, puts back its frame, place and size. On the window's thread.
-fn switch_borderless(hwnd: HWND) {
+fn switch_borderless(hwnd: HWND, steal_focus: bool) {
     if SWITCHING.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -39072,21 +39365,21 @@ fn switch_borderless(hwnd: HWND) {
     let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
     // SAFETY: our caller's window, on its own thread; plain calls on it.
     unsafe {
+        let had_focus = GetForegroundWindow() == hwnd;
+        let (take_fg, borderless_flags) = borderless_pos_flags(steal_focus, had_focus);
         if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
             let current = GetWindowLongPtrW(hwnd, GWL_STYLE);
             SetWindowLongPtrW(hwnd, GWL_STYLE, restored_style(was.style, current));
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
             let _ = SetWindowPlacement(hwnd, &was.placement);
-            // The frame put back is drawn.
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-            );
+            // The frame put back is drawn without stealing focus when backgrounded.
+            let restore_flags = SWP_NOMOVE
+                | SWP_NOSIZE
+                | SWP_NOZORDER
+                | SWP_NOOWNERZORDER
+                | SWP_FRAMECHANGED
+                | if take_fg { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOACTIVATE };
+            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, restore_flags);
             BORDERLESS_NOW.store(false, Ordering::Release);
             tracing::debug!("Alt+Enter: the window is back as it was");
             return;
@@ -39102,7 +39395,7 @@ fn switch_borderless(hwnd: HWND) {
             tracing::warn!("Alt+Enter: the window's place is not known; the window stays as it is");
             return;
         }
-        if IsIconic(hwnd).as_bool() {
+        if take_fg && IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
@@ -39123,15 +39416,19 @@ fn switch_borderless(hwnd: HWND) {
         let target_h = (m.bottom - m.top).saturating_sub(short_px);
         let _ = SetWindowPos(
             hwnd,
-            Some(HWND_TOP),
+            if take_fg { Some(HWND_TOP) } else { None },
             m.left,
             m.top,
             target_w,
             target_h,
-            SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            borderless_flags,
         );
-        let _ = BringWindowToTop(hwnd);
-        let fg_ok = SetForegroundWindow(hwnd).as_bool();
+        let fg_ok = if take_fg {
+            let _ = BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd).as_bool()
+        } else {
+            false
+        };
         let foreground = GetForegroundWindow() == hwnd;
         let (client_w, client_h) = window_client_dims(hwnd).unwrap_or((0, 0));
         let applied_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
@@ -40545,6 +40842,63 @@ mod blackwell_and_waterfall_tests {
         assert!(!ps_keep_waterfall_default_for(true, true, true));
         assert!(!ps_keep_waterfall_default_for(true, false, false));
         assert!(ps_keep_waterfall_default_for(true, false, true));
+    }
+
+    #[test]
+    fn w12e_6b_unsupported_adapter_tokens_format_exact_missing_requirements() {
+        use super::format_unsupported_adapter_tokens;
+        use windows::Win32::Graphics::Direct3D12::{D3D_SHADER_MODEL_6_5, D3D_SHADER_MODEL_6_6};
+
+        // Fully capable device -> None.
+        assert_eq!(
+            format_unsupported_adapter_tokens(
+                Some(true),
+                Some(1),
+                Some(D3D_SHADER_MODEL_6_6.0),
+                false,
+                "32.0.15.7283",
+            ),
+            None
+        );
+
+        // GTX 10-series / Pascal missing barycentrics + mesh_tier + SM 6.6.
+        assert_eq!(
+            format_unsupported_adapter_tokens(
+                Some(false),
+                Some(0),
+                Some(D3D_SHADER_MODEL_6_5.0),
+                false,
+                "32.0.15.6636",
+            )
+            .as_deref(),
+            Some("missing=barycentrics|mesh_tier|shader_model sm=6.5 mesh_tier=0 driver=32.0.15.6636")
+        );
+
+        // RDNA 1 missing barycentrics + mesh_tier on SM 6.6.
+        assert_eq!(
+            format_unsupported_adapter_tokens(
+                Some(false),
+                Some(0),
+                Some(D3D_SHADER_MODEL_6_6.0),
+                false,
+                "31.0.24033.1003",
+            )
+            .as_deref(),
+            Some("missing=barycentrics|mesh_tier sm=6.6 mesh_tier=0 driver=31.0.24033.1003")
+        );
+
+        // Missing enhanced barriers alone.
+        assert_eq!(
+            format_unsupported_adapter_tokens(
+                Some(true),
+                Some(1),
+                Some(D3D_SHADER_MODEL_6_6.0),
+                true,
+                "",
+            )
+            .as_deref(),
+            Some("missing=enhanced_barriers sm=6.6 mesh_tier=1 driver=unknown")
+        );
     }
 
     #[test]
@@ -42465,5 +42819,24 @@ mod pending_write_tests {
         );
         assert!(d.held_reads.is_empty());
         assert!(d.held_writes.is_empty());
+    }
+
+    #[test]
+    fn automatic_borderless_switch_does_not_steal_focus_when_backgrounded() {
+        let (fg_bg, flags_bg) = borderless_pos_flags(false, false);
+        assert!(!fg_bg);
+        assert_ne!(flags_bg.0 & SWP_NOACTIVATE.0, 0);
+        assert_ne!(flags_bg.0 & SWP_NOZORDER.0, 0);
+        assert_eq!(flags_bg.0 & SWP_SHOWWINDOW.0, 0);
+
+        let (fg_active, flags_active) = borderless_pos_flags(false, true);
+        assert!(fg_active);
+        assert_eq!(flags_active.0 & SWP_NOACTIVATE.0, 0);
+        assert_ne!(flags_active.0 & SWP_SHOWWINDOW.0, 0);
+
+        let (fg_manual, flags_manual) = borderless_pos_flags(true, false);
+        assert!(fg_manual);
+        assert_eq!(flags_manual.0 & SWP_NOACTIVATE.0, 0);
+        assert_ne!(flags_manual.0 & SWP_SHOWWINDOW.0, 0);
     }
 }

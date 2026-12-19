@@ -7,9 +7,11 @@
 //! transition blinks queued by camera sub-states while already in first-person
 //! view.
 
+use std::cell::RefCell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
+use crate::vehicle::{self, Seat};
 use larp_game::hooks::{FirstPerson as FirstPersonHooks, ViewStateLayout};
 use larp_loader::callhook::{self, Regs};
 
@@ -32,6 +34,17 @@ const SYNC_NONE: u8 = 0;
 const SYNC_OFF: u8 = 1;
 const SYNC_ON: u8 = 2;
 
+// Retail build 1.0.2.1 first-person camera finalize routine (`larpcity/larp #1871`,
+// `05-larp-dilih`): `push rsi; push rbx; sub rsp, 0x98`, writing vertical FOV at `+0x70`.
+const FP_VIEW_STATE_1_0_2_1_CALL: usize = 0x422_42BA;
+const FP_FINALIZE_RVA: usize = 0x420_C260;
+const FP_FINALIZE_PROLOGUE: [u8; 9] = [0x56, 0x53, 0x48, 0x81, 0xEC, 0x98, 0x00, 0x00, 0x00];
+const FP_VFOV_AT: usize = 0x70;
+const FP_FOV_MULT_AT: usize = 0x4464;
+const FP_ZOOM_X_AT: usize = 0x1B20;
+const MIN_HFOV_DEG: f32 = 70.0;
+const MAX_HFOV_DEG: f32 = 120.0;
+
 struct ViewStateRuntime {
     layout: ViewStateLayout,
     pre_toggle_target: usize,
@@ -48,13 +61,196 @@ struct ViewStateRuntime {
 
 static ON: AtomicBool = AtomicBool::new(false);
 static APPLIED: AtomicBool = AtomicBool::new(false);
+/// User's preferred 1P toggle across temporary disallowed-context fallbacks (`02-larpcity 071176c42`).
+static PREFERRED_ON: AtomicBool = AtomicBool::new(false);
+/// Independent context permissions (`W12E-5b`, `02-larpcity 071176c42`):
+/// `LARP_FIRST_PERSON_ON_FOOT` / `LARP_FIRST_PERSON_VEHICLE` (both default ON).
+static ON_FOOT_ALLOWED: AtomicBool = AtomicBool::new(true);
+static VEHICLE_ALLOWED: AtomicBool = AtomicBool::new(true);
 /// Pending native-prompt toggle for `settings::menu` (`SYNC_NONE`, `SYNC_OFF`, `SYNC_ON`).
 static NATIVE_SYNC: AtomicU8 = AtomicU8::new(SYNC_NONE);
 static VS_RT: OnceLock<ViewStateRuntime> = OnceLock::new();
 
+/// Optional live first-person horizontal FOV at 16:9 (`70..=120` deg, `0` = title's own;
+/// `LARP_FIRST_PERSON_FOV`, `05-larp-dilih` / `larpcity #1871`).
+static TARGET_HFOV_BITS: AtomicU32 = AtomicU32::new(0);
+static HIPFIRE_VFOV_BITS: AtomicU32 = AtomicU32::new(0);
+static FP_AFTER: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static FP_CALLS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn parse_env_bool(raw: Option<&str>, default: bool) -> bool {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => default,
+    }
+}
+
+fn parse_env_hfov(raw: Option<&str>) -> Option<f32> {
+    let s = raw?.trim();
+    if s.is_empty() || matches!(s.to_ascii_lowercase().as_str(), "0" | "off" | "default" | "none") {
+        return None;
+    }
+    s.parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && (MIN_HFOV_DEG..=MAX_HFOV_DEG).contains(v))
+}
+
+/// Allows or disallows first-person view while controlling the character on foot.
+pub fn set_on_foot(allowed: bool) {
+    ON_FOOT_ALLOWED.store(allowed, Ordering::Release);
+}
+
+/// Allows or disallows first-person view while seated in a vehicle.
+pub fn set_vehicle(allowed: bool) {
+    VEHICLE_ALLOWED.store(allowed, Ordering::Release);
+}
+
+pub fn on_foot_allowed() -> bool {
+    ON_FOOT_ALLOWED.load(Ordering::Acquire)
+}
+
+pub fn vehicle_allowed() -> bool {
+    VEHICLE_ALLOWED.load(Ordering::Acquire)
+}
+
+fn allowed_for_context(on_foot: bool, vehicle: bool, seat: Seat) -> bool {
+    match seat {
+        Seat::None => on_foot,
+        _ => vehicle,
+    }
+}
+
+fn allowed_for_seat(seat: Seat) -> bool {
+    allowed_for_context(on_foot_allowed(), vehicle_allowed(), seat)
+}
+
+fn current_context_allowed() -> bool {
+    allowed_for_seat(vehicle::seat())
+}
+
+fn title_first_person_allowed() -> bool {
+    !vehicle::playing() || current_context_allowed()
+}
+
+/// Sets the optional live first-person horizontal field of view in 16:9 degrees
+/// (`70..=120`); `None` or out-of-range restores the title's own FOV.
+pub fn set_fov(hfov_deg: Option<f32>) {
+    let v = hfov_deg
+        .filter(|v| v.is_finite() && (MIN_HFOV_DEG..=MAX_HFOV_DEG).contains(v))
+        .unwrap_or(0.0);
+    TARGET_HFOV_BITS.store(v.to_bits(), Ordering::Release);
+}
+
+/// Current first-person horizontal field of view target, or `None` for the title's own.
+pub fn fov() -> Option<f32> {
+    let v = f32::from_bits(TARGET_HFOV_BITS.load(Ordering::Acquire));
+    (MIN_HFOV_DEG..=MAX_HFOV_DEG).contains(&v).then_some(v)
+}
+
+fn hfov_16_9_to_vfov(hfov_deg: f32) -> f32 {
+    let tan_v = (hfov_deg * 0.5).to_radians().tan() * (9.0 / 16.0);
+    (2.0 * tan_v.atan()).to_degrees()
+}
+
+fn scale_vfov(vfov_deg: f32, scale: f32) -> f32 {
+    let scaled = ((vfov_deg * 0.5).to_radians().tan() * scale).atan() * 2.0;
+    scaled.to_degrees().clamp(1.0, 145.0)
+}
+
+/// Computes the vertical FOV to write in place of `orig_vfov`, preserving ADS
+/// zoom (down to `1/16`) and sprint widening (up to `+35%`) relative to
+/// `hipfire_vfov` (`larpcity/larp #1871`, `05-larp-dilih`).
+fn compute_fp_vfov(orig_vfov: f32, hipfire_vfov: f32, target_hfov: Option<f32>) -> f32 {
+    let Some(hfov) = target_hfov else {
+        return orig_vfov;
+    };
+    let hip = if hipfire_vfov > 10.0 {
+        hipfire_vfov
+    } else {
+        orig_vfov
+    };
+    let orig_tan = (orig_vfov.clamp(1.0, 130.0) * 0.5).to_radians().tan();
+    let hip_tan = (hip.clamp(20.0, 110.0) * 0.5).to_radians().tan();
+    let tan_scale = (orig_tan / hip_tan.max(1e-4)).clamp(1.0 / 16.0, 1.35);
+    scale_vfov(hfov_16_9_to_vfov(hfov), tan_scale)
+}
+
+unsafe extern "C" fn fp_finalize_entered(regs: *mut Regs) {
+    // SAFETY: `callhook` saved volatile registers and return slot.
+    let regs = unsafe { &mut *regs };
+    if fov().is_none() || !ptr_ok(regs.rcx) {
+        return;
+    }
+    FP_CALLS.with(|c| c.borrow_mut().push((regs.ret, regs.rcx)));
+    regs.ret = FP_AFTER.load(Ordering::Acquire) as u64;
+}
+
+unsafe extern "C" fn fp_finalize_returned(_rax: u64, slot: *mut u64) {
+    let Some((ret, cam)) = FP_CALLS.with(|c| c.borrow_mut().pop()) else {
+        std::process::abort();
+    };
+    // SAFETY: `callhook::after_stub` return-address slot.
+    unsafe { *slot = ret };
+    let Some(target) = fov() else { return };
+    // SAFETY: `cam` is the live first-person camera whose finalize just wrote `cam + FP_VFOV_AT`.
+    unsafe {
+        let p = cam as *mut u8;
+        let field = p.add(FP_VFOV_AT).cast::<f32>();
+        let orig = field.read_unaligned();
+        if !orig.is_finite() || !(1.0..=130.0).contains(&orig) {
+            return;
+        }
+        let mult = p.add(FP_FOV_MULT_AT).cast::<f32>().read_unaligned();
+        let zoom_x = p.add(FP_ZOOM_X_AT).cast::<f32>().read_unaligned();
+        if mult.is_finite()
+            && (mult - 1.0).abs() < 0.03
+            && (!zoom_x.is_finite() || zoom_x >= 0.96)
+            && orig >= 35.0
+        {
+            HIPFIRE_VFOV_BITS.store(orig.clamp(35.0, 95.0).to_bits(), Ordering::Relaxed);
+        }
+        let hip = f32::from_bits(HIPFIRE_VFOV_BITS.load(Ordering::Relaxed));
+        field.write_unaligned(compute_fp_vfov(orig, hip, Some(target)));
+    }
+}
+
+/// Hooks the retail 1.0.2.1 first-person camera finalize routine (`title+0x420C260`)
+/// for live horizontal FOV (`set_fov` / `LARP_FIRST_PERSON_FOV`). Fails closed if
+/// prologue bytes do not match.
+///
+/// # Safety
+/// `base` is the mapped title image and no title thread runs yet.
+pub unsafe fn install_fov(base: usize) {
+    let Ok(stub) = callhook::after_stub(fp_finalize_returned) else {
+        tracing::warn!("first-person FOV: could not build return stub; LARP_FIRST_PERSON_FOV disabled");
+        return;
+    };
+    FP_AFTER.store(stub, Ordering::Release);
+    // SAFETY: mapped image before title threads start; `hook_entry` verifies exact 9-byte prologue.
+    match unsafe {
+        callhook::hook_entry(base + FP_FINALIZE_RVA, &FP_FINALIZE_PROLOGUE, fp_finalize_entered)
+    } {
+        Ok(()) => tracing::debug!(
+            rva = format_args!("{:#x}", FP_FINALIZE_RVA),
+            fov = ?fov(),
+            "hook: first-person camera finalize installed (LARP_FIRST_PERSON_FOV)"
+        ),
+        Err(e) => tracing::warn!(
+            error = %e,
+            rva = format_args!("{:#x}", FP_FINALIZE_RVA),
+            "first-person FOV: finalize hook skipped"
+        ),
+    }
+}
+
 /// Sets the first-person view switch (`crate::settings`).
 pub fn set(on: bool) {
     NATIVE_SYNC.store(SYNC_NONE, Ordering::Release);
+    PREFERRED_ON.store(on, Ordering::Release);
     ON.store(on, Ordering::Release);
 }
 
@@ -83,6 +279,7 @@ struct ViewStateOps {
     apply_dist_mode: unsafe fn(*mut u8, u32, u32),
     update_presets: unsafe fn(*mut u8),
     is_gameplay_dominant: fn() -> bool,
+    first_person_allowed: fn() -> bool,
     native_fp_pressed: fn() -> bool,
 }
 
@@ -235,6 +432,7 @@ unsafe fn step_view_state(vs: *mut u8, layout: &ViewStateLayout, ops: &ViewState
         let mode = mode_ptr.read_unaligned();
         let suspended_fp = suspended_fp_ptr.read();
         let gameplay_dominant = (ops.is_gameplay_dominant)();
+        let first_person_allowed = !gameplay_dominant || (ops.first_person_allowed)();
 
         let blocked_for_entry = suppress_frame != 0
             || ped_forbids_fp != 0
@@ -246,18 +444,39 @@ unsafe fn step_view_state(vs: *mut u8, layout: &ViewStateLayout, ops: &ViewState
         if (ops.native_fp_pressed)() {
             if director_override == 0 {
                 if mode == THIRD_PERSON {
-                    if !blocked_for_entry {
+                    if !blocked_for_entry && first_person_allowed {
                         ON.store(true, Ordering::Release);
+                        PREFERRED_ON.store(true, Ordering::Release);
                         APPLIED.store(true, Ordering::Relaxed);
                         NATIVE_SYNC.store(SYNC_ON, Ordering::Release);
+                    } else if !first_person_allowed && !blocked_for_entry {
+                        ON.store(false, Ordering::Release);
+                        APPLIED.store(true, Ordering::Relaxed);
+                        // Present inverse mode so the title's immediate toggle lands on 3P.
+                        mode_ptr.write_unaligned(FIRST_PERSON);
                     }
                 } else {
                     ON.store(false, Ordering::Release);
+                    PREFERRED_ON.store(false, Ordering::Release);
                     APPLIED.store(false, Ordering::Relaxed);
                     NATIVE_SYNC.store(SYNC_OFF, Ordering::Release);
                 }
             }
             return;
+        }
+
+        // Context change (`on_foot` vs `vehicle`): exit temporarily when disallowed
+        // and restore saved 1P preference when returning to an allowed context.
+        if !first_person_allowed {
+            ON.store(false, Ordering::Release);
+            if mode == FIRST_PERSON {
+                APPLIED.store(true, Ordering::Relaxed);
+            }
+        } else if gameplay_dominant
+            && PREFERRED_ON.load(Ordering::Acquire)
+            && !ON.swap(true, Ordering::AcqRel)
+        {
+            APPLIED.store(false, Ordering::Relaxed);
         }
 
         if on() {
@@ -315,6 +534,7 @@ unsafe extern "win64" fn view_state_pre_toggle_wrapper(vs: u64, arg2: u64) -> u6
             apply_dist_mode: title_apply_dist_mode,
             update_presets: title_update_presets,
             is_gameplay_dominant: title_is_gameplay_dominant,
+            first_person_allowed: title_first_person_allowed,
             native_fp_pressed: title_native_fp_pressed,
         };
         // SAFETY: `vs` is the live view-state object on the update thread.
@@ -323,8 +543,13 @@ unsafe extern "win64" fn view_state_pre_toggle_wrapper(vs: u64, arg2: u64) -> u6
     ret
 }
 
-fn should_inject_native_fp_prompt(mgr: u64, existing_hash: u32, ctx: u64) -> bool {
-    ptr_ok(mgr) && ptr_ok(ctx) && existing_hash != NATIVE_FP_PROMPT_HASH
+fn should_inject_native_fp_prompt(
+    mgr: u64,
+    existing_hash: u32,
+    ctx: u64,
+    allowed: bool,
+) -> bool {
+    allowed && ptr_ok(mgr) && ptr_ok(ctx) && existing_hash != NATIVE_FP_PROMPT_HASH
 }
 
 /// Injects `NATIVE_FP_PROMPT_HASH` (`0x5596a781`) before `redirect_call` lets the
@@ -335,7 +560,12 @@ unsafe extern "C" fn register_prompt_entered(regs: *mut Regs) {
     };
     // SAFETY: `callhook` saved volatile registers; `rcx` is prompt manager, `rdx` is hash, `r8` is context.
     let r = unsafe { &*regs };
-    if !should_inject_native_fp_prompt(r.rcx, r.rdx as u32, r.r8) {
+    if !should_inject_native_fp_prompt(
+        r.rcx,
+        r.rdx as u32,
+        r.r8,
+        title_first_person_allowed(),
+    ) {
         return;
     }
     // SAFETY: same `RegisterPrompt(mgr, hash, ctx)` signature as the hooked call site (`title+0x417E80`).
@@ -354,6 +584,21 @@ unsafe extern "C" fn register_prompt_entered(regs: *mut Regs) {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install_view_state(base: usize, p: &FirstPersonHooks) {
+    set_on_foot(parse_env_bool(
+        std::env::var("LARP_FIRST_PERSON_ON_FOOT").ok().as_deref(),
+        true,
+    ));
+    set_vehicle(parse_env_bool(
+        std::env::var("LARP_FIRST_PERSON_VEHICLE").ok().as_deref(),
+        true,
+    ));
+    if let Some(hfov) = parse_env_hfov(std::env::var("LARP_FIRST_PERSON_FOV").ok().as_deref()) {
+        set_fov(Some(hfov));
+    }
+    if p.view_state_pre_toggle_call == FP_VIEW_STATE_1_0_2_1_CALL {
+        // SAFETY: retail build 1.0.2.1 verified by `FirstPersonHooks` + 9-byte prologue check.
+        unsafe { install_fov(base) };
+    }
     let site = base + p.view_state_pre_toggle_call;
     let target = base + p.view_state_pre_toggle_target;
     let Ok(rel) = i32::try_from(target as i64 - (site + 5) as i64) else {
@@ -495,6 +740,7 @@ mod tests {
 
     static MOCK_GAMEPLAY_DOM: AtomicBool = AtomicBool::new(true);
     static MOCK_NATIVE_FP_PRESSED: AtomicBool = AtomicBool::new(false);
+    static MOCK_FP_ALLOWED: AtomicBool = AtomicBool::new(true);
 
     unsafe fn mock_update_presets(_vs: *mut u8) {}
 
@@ -506,12 +752,17 @@ mod tests {
         MOCK_NATIVE_FP_PRESSED.load(Ordering::Relaxed)
     }
 
+    fn mock_first_person_allowed() -> bool {
+        MOCK_FP_ALLOWED.load(Ordering::Relaxed)
+    }
+
     const MOCK_OPS: ViewStateOps = ViewStateOps {
         set_view_mode: mock_set_view_mode,
         get_pref_dist: mock_get_pref_dist,
         apply_dist_mode: mock_apply_dist_mode,
         update_presets: mock_update_presets,
         is_gameplay_dominant: mock_is_gameplay_dominant,
+        first_person_allowed: mock_first_person_allowed,
         native_fp_pressed: mock_native_fp_pressed,
     };
 
@@ -544,6 +795,7 @@ mod tests {
         APPLIED.store(false, Ordering::Relaxed);
         MOCK_NATIVE_FP_PRESSED.store(false, Ordering::Relaxed);
         MOCK_GAMEPLAY_DOM.store(true, Ordering::Relaxed);
+        MOCK_FP_ALLOWED.store(true, Ordering::Relaxed);
 
         // Off at boot: view_state untouched.
         unsafe { step_view_state(vs.as_mut_ptr(), &TEST_LAYOUT, &MOCK_OPS) };
@@ -645,6 +897,44 @@ mod tests {
         unsafe { step_view_state(vs.as_mut_ptr(), &TEST_LAYOUT, &MOCK_OPS) };
         assert_eq!(rd32(&vs, 0x98), THIRD_PERSON);
         assert_eq!(rd32(&vs, 0xAC), 99);
+
+        // Context transition (`on_foot` vs `vehicle`): disallowed context exits 1P
+        // temporarily and returning to an allowed context restores saved 1P preference.
+        set(true);
+        unsafe { step_view_state(vs.as_mut_ptr(), &TEST_LAYOUT, &MOCK_OPS) };
+        assert_eq!(rd32(&vs, 0x98), FIRST_PERSON);
+        MOCK_FP_ALLOWED.store(false, Ordering::Relaxed);
+        unsafe { step_view_state(vs.as_mut_ptr(), &TEST_LAYOUT, &MOCK_OPS) };
+        assert!(!on());
+        assert_eq!(rd32(&vs, 0x98), THIRD_PERSON);
+        MOCK_FP_ALLOWED.store(true, Ordering::Relaxed);
+        unsafe { step_view_state(vs.as_mut_ptr(), &TEST_LAYOUT, &MOCK_OPS) };
+        assert!(on());
+        assert_eq!(rd32(&vs, 0x98), FIRST_PERSON);
+    }
+
+    #[test]
+    fn first_person_context_split_and_fov_preserve_ads_and_sprint() {
+        assert!(allowed_for_context(true, false, Seat::None));
+        assert!(!allowed_for_context(true, false, Seat::Driver));
+        assert!(!allowed_for_context(true, false, Seat::Passenger));
+        assert!(!allowed_for_context(false, true, Seat::None));
+        assert!(allowed_for_context(false, true, Seat::Driver));
+        assert!(allowed_for_context(false, true, Seat::Passenger));
+
+        // 16:9 horizontal 90 deg -> ~58.72 deg vertical; ADS (half hipfire tan) halves tan;
+        // sprint widens up to +35% cap.
+        let v_hip = compute_fp_vfov(50.0, 50.0, Some(90.0));
+        assert!((v_hip - 58.7155).abs() < 0.05, "got {v_hip}");
+        let v_ads = compute_fp_vfov(25.0, 50.0, Some(90.0));
+        assert!(v_ads < v_hip * 0.6, "ADS should stay zoomed in: {v_ads} vs {v_hip}");
+        let v_sprint = compute_fp_vfov(60.0, 50.0, Some(90.0));
+        assert!(v_sprint > v_hip, "sprint should widen: {v_sprint} vs {v_hip}");
+        assert_eq!(compute_fp_vfov(50.0, 50.0, None), 50.0);
+        assert_eq!(parse_env_hfov(Some("95")), Some(95.0));
+        assert_eq!(parse_env_hfov(Some("0")), None);
+        assert_eq!(parse_env_hfov(Some("off")), None);
+        assert_eq!(parse_env_hfov(Some("150")), None);
     }
 
     #[test]
@@ -671,11 +961,13 @@ mod tests {
         const CAM_CYCLE_HASH: u32 = 0xB363_75C2;
 
         // Hooked 3P camera-cycle call injects the native 1P prompt once before proceeding with 0xb36375c2.
-        assert!(should_inject_native_fp_prompt(VALID_PTR, CAM_CYCLE_HASH, VALID_PTR));
+        assert!(should_inject_native_fp_prompt(VALID_PTR, CAM_CYCLE_HASH, VALID_PTR, true));
         // Already registering the native 1P prompt hash skips injection to prevent duplication.
-        assert!(!should_inject_native_fp_prompt(VALID_PTR, NATIVE_FP_PROMPT_HASH, VALID_PTR));
+        assert!(!should_inject_native_fp_prompt(VALID_PTR, NATIVE_FP_PROMPT_HASH, VALID_PTR, true));
         // Invalid manager or context pointers skip injection.
-        assert!(!should_inject_native_fp_prompt(0, CAM_CYCLE_HASH, VALID_PTR));
-        assert!(!should_inject_native_fp_prompt(VALID_PTR, CAM_CYCLE_HASH, 0));
+        assert!(!should_inject_native_fp_prompt(0, CAM_CYCLE_HASH, VALID_PTR, true));
+        assert!(!should_inject_native_fp_prompt(VALID_PTR, CAM_CYCLE_HASH, 0, true));
+        // Disallowed context never injects the native 1P prompt.
+        assert!(!should_inject_native_fp_prompt(VALID_PTR, CAM_CYCLE_HASH, VALID_PTR, false));
     }
 }

@@ -376,6 +376,13 @@ fn probe_bound_enabled(raw: Option<&str>) -> bool {
     )
 }
 
+/// Returns whether the default-ON in-place bounded SwissTable view-finish probe
+/// (`LARP_VIEW_PROBE_BOUND`, superseding `tintfix.rs`'s partial empty-slot cave at
+/// `+0x50EB9D1`) is enabled for this run.
+pub(crate) fn probe_bound_wanted() -> bool {
+    probe_bound_enabled(std::env::var(PROBE_BOUND_ENV).ok().as_deref())
+}
+
 /// Atomically installs the in-place bounded SwissTable probe patch at `at`
 /// (`base + PROBE_AT`) after verifying both probe blocks and the no-item epilogue.
 ///
@@ -385,11 +392,14 @@ fn probe_bound_enabled(raw: Option<&str>) -> bool {
 unsafe fn install_probe_bound(at: usize) -> Result<(), larp_loader::DetourError> {
     // SAFETY: caller guarantees mapped image extent of at least `PROBE_LEN` bytes.
     let old = unsafe { (at as *const [u8; PROBE_LEN]).read() };
-    if old[..PROBE_ORIG.len()] != PROBE_ORIG
-        || old[PROBE_STEP..] != PROBE_ORIG_STEP
-        || old[PROBE_EXIT..PROBE_EXIT + PROBE_EPILOGUE.len()] != PROBE_EPILOGUE
-    {
+    if old[..PROBE_ORIG.len()] != PROBE_ORIG {
         return Err(larp_loader::DetourError::OtherCode(at));
+    }
+    if old[PROBE_STEP..] != PROBE_ORIG_STEP {
+        return Err(larp_loader::DetourError::OtherCode(at + PROBE_STEP));
+    }
+    if old[PROBE_EXIT..PROBE_EXIT + PROBE_EPILOGUE.len()] != PROBE_EPILOGUE {
+        return Err(larp_loader::DetourError::OtherCode(at + PROBE_EXIT));
     }
     let mut new = old;
     new[..PROBE_PATCH.len()].copy_from_slice(&PROBE_PATCH);
@@ -407,7 +417,7 @@ unsafe fn install_probe_bound(at: usize) -> Result<(), larp_loader::DetourError>
 pub(super) unsafe fn install(blake3_hex: &str, base: usize) {
     let known = blake3_hex.eq_ignore_ascii_case(KNOWN_BLAKE3);
     if known {
-        if probe_bound_enabled(std::env::var(PROBE_BOUND_ENV).ok().as_deref()) {
+        if probe_bound_wanted() {
             // SAFETY: verified retail 1.0.2.1 image at `base`, single-threaded before title entry.
             match unsafe { install_probe_bound(base + PROBE_AT) } {
                 Ok(()) => tracing::info!(

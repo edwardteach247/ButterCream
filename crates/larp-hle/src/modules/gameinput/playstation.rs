@@ -271,7 +271,9 @@ pub(super) fn clear_triggers() {
 
 /// The effects to send: the title's own effects (from the hook) when it
 /// built any this frame, otherwise the trigger levels GameInput's
-/// `SetRumble` carries.
+/// `SetRumble` carries. When `LARP_DS_TRIGGER_VIBRATION=0` (`W12E-5c`,
+/// `03-gimzzy 64931d6`), vibration (`0x26`) and `SetRumble` trigger buzz are
+/// stripped while keeping adaptive trigger resistance (`0x21`/`0x25`).
 pub(super) fn triggers() -> Triggers {
     if !enabled() || !super::Feedback::current().enabled() {
         return Triggers::default();
@@ -282,10 +284,42 @@ pub(super) fn triggers() -> Triggers {
         _ => {}
     }
     let built = lock_triggers(&HOOKED);
-    if built != Triggers::default() {
-        return built;
+    if buzz_on() {
+        if built != Triggers::default() {
+            return built;
+        }
+        lock_triggers(&LEVELS)
+    } else {
+        without_buzz(built)
     }
-    lock_triggers(&LEVELS)
+}
+
+/// DualSense trigger vibration buzz toggle (`LARP_DS_TRIGGER_VIBRATION`, default
+/// ON; `0`/`off`/`false`/`no` drops `0x26` vibration and `SetRumble` trigger buzz
+/// while keeping `0x21`/`0x25` adaptive resistance; `W12E-5c`, `03-gimzzy 64931d6`).
+fn buzz_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        parse_buzz(std::env::var("LARP_DS_TRIGGER_VIBRATION").ok().as_deref())
+    });
+    *ON
+}
+
+fn parse_buzz(raw: Option<&str>) -> bool {
+    !raw.map(str::trim).is_some_and(|v| {
+        ["0", "off", "false", "no"]
+            .iter()
+            .any(|w| v.eq_ignore_ascii_case(w))
+    })
+}
+
+/// Returns `effects` with `0x26` vibration buzz stripped while keeping
+/// `0x21`/`0x25` resistance effects intact.
+fn without_buzz(effects: Triggers) -> Triggers {
+    let keep = |e: Trigger| if e[0] == 0x26 { [0u8; 11] } else { e };
+    Triggers {
+        left: keep(effects.left),
+        right: keep(effects.right),
+    }
 }
 
 /// Resolves the hardware report triggers from the previous sent state and the
@@ -321,21 +355,28 @@ pub(super) fn set_levels(feedback: super::Feedback, left: f32, right: f32) {
     };
 }
 
-/// Maps a scalar trigger rumble level (`0.0..=1.0`) to DualSense adaptive-trigger
-/// vibration (`0x26`) with dynamic frequency (`28..=80` Hz), or `0x21` rigid wall
-/// when `LARP_DS_TRIGGER_RUMBLE=wall`.
-fn vibration(level: f32) -> Trigger {
+fn vibration_for_mode(level: f32, wall: bool) -> Trigger {
     if level <= 0.0 {
         return [0u8; 11];
     }
     let clamped = level.clamp(0.0, 1.0);
     let force = (clamped * 7.0).round() as u8;
-    if std::env::var("LARP_DS_TRIGGER_RUMBLE").as_deref() == Ok("wall") {
+    if wall {
         zone_effect(0x21, force, 0)
     } else {
         let freq = (28.0 + clamped * 52.0).round() as u8;
         zone_effect(0x26, force, freq)
     }
+}
+
+/// Maps a scalar trigger rumble level (`0.0..=1.0`) to DualSense adaptive-trigger
+/// vibration (`0x26`) with dynamic frequency (`28..=80` Hz), or `0x21` rigid wall
+/// when `LARP_DS_TRIGGER_RUMBLE=wall`.
+fn vibration(level: f32) -> Trigger {
+    vibration_for_mode(
+        level,
+        std::env::var("LARP_DS_TRIGGER_RUMBLE").as_deref() == Ok("wall"),
+    )
 }
 
 /// Where the title's `pad` class apply lives in the 1.0.2.1 image, and the
@@ -2196,5 +2237,21 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(8));
         }
+    }
+
+    #[test]
+    fn trigger_buzz_off_keeps_resistance_only() {
+        assert!(parse_buzz(None) && parse_buzz(Some("1")) && parse_buzz(Some("on")));
+        assert!(!parse_buzz(Some(" 0 ")) && !parse_buzz(Some("OFF")) && !parse_buzz(Some("false")) && !parse_buzz(Some("no")));
+        let feedback = vibration_for_mode(1.0, true);
+        let buzz = vibration_for_mode(1.0, false);
+        let weapon = encode_multi_position(0x25, [0, 0, 5, 5, 5, 0, 0, 0, 0, 0], 0);
+        assert_eq!((feedback[0], buzz[0], weapon[0]), (0x21, 0x26, 0x25));
+        let kept = without_buzz(Triggers { left: feedback, right: buzz });
+        assert_eq!(kept.left, feedback);
+        assert_eq!(kept.right, [0u8; 11]);
+        let kept_weapon = without_buzz(Triggers { left: buzz, right: weapon });
+        assert_eq!(kept_weapon.left, [0u8; 11]);
+        assert_eq!(kept_weapon.right, weapon);
     }
 }

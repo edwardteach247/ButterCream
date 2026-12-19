@@ -415,6 +415,27 @@ impl ConflictBanner {
     }
 }
 
+/// Checks for active settings conflicts and, if any exist, displays the first
+/// conflict banner at the top of the overlay for 6 s using ButterCreme tokens
+/// (`W11E+-1-wire`). Returns the displayed conflict kind, if any.
+pub fn show_first_conflict_banner(
+    ray_reconstruction: bool,
+    upscaler_is_dlss: bool,
+    fps_cap: Option<u32>,
+    fg_factor: u32,
+) -> Option<ConflictKind> {
+    let first = *detect_conflicts(ray_reconstruction, upscaler_is_dlss, fps_cap, fg_factor).first()?;
+    let panel = ConflictBanner::from_kind(first).to_panel();
+    let seq = super::show_at_top_numbered(panel);
+    let _ = std::thread::Builder::new()
+        .name("larp-conflict-hide".into())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_secs(6));
+            super::hide_top_if(seq);
+        });
+    Some(first)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
