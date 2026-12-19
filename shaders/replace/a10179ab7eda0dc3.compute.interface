@@ -1,0 +1,10 @@
+# a10179ab7eda0dc3.compute.hlsl: the interface is the console layout's (user data 4 the table at slot 0, 5 the table at
+# slot 1, t252, t253) and these lines. Sampler words from the replacement's header (s0..s5, s4 a comparison
+# sampler). Without this file the replacement is passed over where the program does not translate (64-lane
+# AMD hosts), which showed as NaN bloom under water.
+sampler 0 00000092 00c00000 14000000 00000000          # s0: samp_a
+sampler 1 00000092 00c00000 14500000 00000000          # s1: samp_b
+sampler 2 00000000 00c00000 18500000 00000000          # s2: samp_e
+sampler 3 000001b6 00c00000 18500000 00000000          # s3: samp_d
+sampler 4 00003092 00c00000 18500000 00000000 compare  # s4: samp_f (SamplerComparisonState)
+sampler 5 00000092 00c00000 18500000 00000000          # s5: samp_c
