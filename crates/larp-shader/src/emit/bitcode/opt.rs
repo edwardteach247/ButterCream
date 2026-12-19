@@ -56,6 +56,7 @@ use std::hash::{Hash, Hasher};
 
 mod bounded_loops;
 mod cbv_remat;
+mod float_fast;
 pub(crate) mod foliage_mesh;
 mod fpclass;
 mod gfx_flow;
@@ -1657,6 +1658,12 @@ impl Module {
                     // After merge: shared subexpressions are deduplicated so exact
                     // lowered sequences (`UDiv`/`URem`/`med3`/masks/bounds) match cleanly.
                     changed |= p.run(self, "revert", Self::revert);
+                }
+                if passes & FOLD != 0 && float_fast::fast_med3_enabled() {
+                    changed |= p.run(self, "rewrite_fast_med3", Self::rewrite_fast_med3);
+                }
+                if passes & FOLD != 0 && float_fast::host_f32tof16_enabled() {
+                    changed |= p.run(self, "rewrite_host_rtz_half", Self::rewrite_host_rtz_half);
                 }
                 if passes & INT_RANGE != 0 {
                     changed |= p.run(self, "wrap_guards_to_max", Self::wrap_guards_to_max);
@@ -6584,6 +6591,52 @@ impl Module {
         }
     }
 
+    /// The code-table load clamps `((masked + field - base) >> 2)` to
+    /// its last dword. The two i32 offsets combine modulo 2^32. Widen
+    /// the final bound in `u64` so a sum crossing 2^32 cannot look small
+    /// (`67-moist-larp` `c3b0d4fc`).
+    fn dword_index_fits(&self, index: V, last: V) -> bool {
+        let Some((32, last)) = self.int_k(last) else {
+            return false;
+        };
+        let integer = |v| self.int_k(v).map(|(_, n)| n);
+        let binary = |v, op| match v {
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Bin(code, x, y) if code == op => Some((x, y)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((relative, shift)) = binary(index, Bin::LShr) else {
+            return false;
+        };
+        if integer(shift) != Some(2) {
+            return false;
+        }
+        let Some((address, base)) = binary(relative, Bin::Sub) else {
+            return false;
+        };
+        let Some((add_a, add_b)) = binary(address, Bin::Add) else {
+            return false;
+        };
+        let (offset, field) = match (integer(add_a), integer(add_b)) {
+            (None, Some(f)) => (add_a, f),
+            (Some(f), None) => (add_b, f),
+            _ => return false,
+        };
+        let Some(base) = integer(base) else {
+            return false;
+        };
+        let Some((a, b)) = binary(offset, Bin::And) else {
+            return false;
+        };
+        let Some(mask) = integer(a).or_else(|| integer(b)) else {
+            return false;
+        };
+        let delta = field.wrapping_sub(base) & u64::from(u32::MAX);
+        (delta + mask) >> 2 <= last
+    }
+
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
@@ -7355,6 +7408,11 @@ impl Module {
                 }
                 if a == b {
                     return Some(self.bool(holds(0, 0, 32)));
+                }
+                if (p == pred::IUGT && self.dword_index_fits(a, b))
+                    || (p == pred::IULT && self.dword_index_fits(b, a))
+                {
+                    return Some(self.bool(false));
                 }
                 if self.int_bits(self.type_of(a)) == Some(32)
                     && matches!(p, pred::IULT | pred::IULE | pred::IUGT | pred::IUGE)
@@ -19071,6 +19129,47 @@ mod pr3145_tests {
 
     fn body(m: &Module, b: usize) -> usize {
         m.blocks[b].body.len()
+    }
+
+    #[test]
+    fn only_proven_relative_dword_indices_lose_the_clamp() {
+        for (base, field, mask, last, keep) in [
+            (32260u32, 32356u32, 28u32, 31u32, false), // (96 + 28) / 4 == 31
+            (32260, 32356, 28, 30, true),
+            (32260, 32260, 31, 7, false),
+            (32260, 32259, 28, 78, true), // zero input wraps below base
+            (32260, 32356, u32::MAX, 78, true),
+            (32260, 32356, 0xffff_fffc, 78, true), // widened u64 sum must not wrap
+            (u32::MAX - 3, 4, 28, 9, false),       // relative displacement is 8
+            (u32::MAX - 3, 4, 28, 8, true),
+        ] {
+            let mut k = kit();
+            let b = k.b;
+            let m = &mut k.m;
+            let zero = m.i32(0);
+            let x = m.call(b, k.reads, vec![zero, zero]);
+            let (mask_v, field_v, base_v, two, last_v) = (
+                m.i32(mask),
+                m.i32(field),
+                m.i32(base),
+                m.i32(2),
+                m.i32(last),
+            );
+            let bytes = m.bin(b, Bin::And, x, mask_v);
+            let absolute = m.bin(b, Bin::Add, bytes, field_v);
+            let relative = m.bin(b, Bin::Sub, absolute, base_v);
+            let index = m.bin(b, Bin::LShr, relative, two);
+            let over = m.cmp(b, pred::IUGT, index, last_v);
+            let clamped = m.select(b, over, last_v, index);
+            m.call(b, k.writes, vec![zero, clamped]);
+            m.terminate(b, Term::Ret);
+            m.optimise(FOLD | DEAD);
+            let has_clamp = m.blocks[b]
+                .body
+                .iter()
+                .any(|&i| matches!(m.insts[i as usize].op, Op::Select(..)));
+            assert_eq!(has_clamp, keep, "base={base} field={field} mask={mask} last={last}");
+        }
     }
 
     #[test]
