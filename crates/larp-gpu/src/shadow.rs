@@ -3463,7 +3463,8 @@ impl Shadow {
     /// while that lock was open (`crate::bufobj::opened`).
     #[inline]
     pub(crate) fn owned_use(self: &Arc<Self>, list: &HostList, address: u64, asked: u64, ask: crate::askwhy::Ask) -> bool {
-        let first = list.hold_copy(self);
+        let len = asked.min(self.left(address));
+        let first = list.hold_copy_range(self, address, len, false);
         // A buffer object's copy: its truth is title memory, which is not
         // the GPU's. Gate the cold `Arc<bufobj::Object>` dereference behind
         // `bufobj::any_open_lock()` (co-located with `bufobj::OPENED` in L1D)
@@ -3472,7 +3473,6 @@ impl Shadow {
             if crate::bufobj::any_open_lock() && object.lock_open() && list.note_open_use(object) {
                 #[cfg(feature = "diagnostics")]
                 {
-                    let len = asked.min(self.start + self.len - address);
                     crate::bufobj::rings::used(object, address, asked, len, ask.who_words());
                 }
             }
@@ -3482,7 +3482,6 @@ impl Shadow {
         }
         #[cfg(feature = "diagnostics")]
         {
-            let len = asked.min(self.start + self.len - address);
             // The fed heap: its truth is title memory, not the GPU's. With the
             // feed's check the list notes the read, for its submission.
             if self.is_fed() {
@@ -4026,20 +4025,28 @@ impl Shadow {
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
         self.place.wrote();
+        let len = len.min(self.left(address));
+        // Conservative whole-copy directory scans from `crate::memory` pass
+        // `explicit_len = 0` so whole-heap directory binds do not serialize
+        // unrelated cross-queue reads of the fed graphics heap (`W11A++-4`).
+        let explicit_len = if std::panic::Location::caller().file().ends_with("memory.rs") {
+            0
+        } else {
+            len
+        };
         // The fed heap: what shaders write stays in its card buffer, and
         // nothing comes back (the title's CPU reads none of it). The list
-        // holds it, as any copy it uses.
+        // holds it and notes explicit write ranges when async compute is active.
         if self.is_fed() {
-            list.hold_copy(self);
+            list.hold_copy_range(self, address, explicit_len, true);
             return;
         }
-        let len = len.min(self.left(address));
         // A buffer object's copy: shaders writing it is a fault of the
         // class's rule. The object leaves the class (mirrored from its next
         // lookup); what these shaders write stays in this copy.
         if let Some(object) = &self.uploaded {
             object.leave(crate::bufobj::Leave::ShaderWrites);
-            list.hold_copy(self);
+            list.hold_copy_range(self, address, explicit_len, true);
             return;
         }
         // Memory the GPU owns: what shaders write stays in the copy; of a
@@ -4048,7 +4055,7 @@ impl Shadow {
             if self.is_pieces_flag() {
                 crate::pieces::gpu_written(address, len);
             }
-            list.hold_copy(self);
+            list.hold_copy_range(self, address, explicit_len, true);
             if self.readback.is_some() {
                 list.note_readback(self, address as usize, len as usize);
             }
@@ -4067,18 +4074,21 @@ impl Shadow {
     pub(crate) fn gpu_writes_held(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
         self.place.wrote();
+        let len = len.min(self.left(address));
         if self.is_fed() {
+            list.note_held_range(self, address, len, true);
             return;
         }
-        let len = len.min(self.left(address));
         if let Some(object) = &self.uploaded {
             object.leave(crate::bufobj::Leave::ShaderWrites);
+            list.note_held_range(self, address, len, true);
             return;
         }
         if self.is_owned_flag() {
             if self.is_pieces_flag() {
                 crate::pieces::gpu_written(address, len);
             }
+            list.note_held_range(self, address, len, true);
             if self.readback.is_some() {
                 list.note_readback(self, address as usize, len as usize);
             }
