@@ -57,6 +57,8 @@ use crate::object::This;
 
 #[path = "dlss/mask_combine.rs"]
 mod mask_combine;
+#[path = "dlss/sanitize.rs"]
+mod sanitize;
 
 /// The title's upscaler can be answered by DLSS, FSR or DittoSR where the host
 /// has one (checked when the title loads; with none, the title keeps its own).
@@ -1645,15 +1647,31 @@ const RESET_MOST_TURN: f32 = 5.0;
 const JITTER_STEPS: [f64; 2] = [0.754_877_666_246_692_7, 0.569_840_290_998_053_2];
 const JITTER_SLACK: f64 = 1e-3;
 const NATIVE_JITTER_PHASES: u64 = 8;
+const MIN_JITTER_PHASES: u32 = 16;
 const MOST_JITTER_PHASES: u32 = 1024;
 
 fn jitter_phases(render_w: u32, output_w: u32) -> Option<u32> {
     let wide = u64::from(output_w) * u64::from(output_w);
     let drawn = u64::from(render_w) * u64::from(render_w);
-    let count = (NATIVE_JITTER_PHASES * wide).checked_div(drawn)?;
+    if drawn == 0 {
+        return None;
+    }
+    let count = NATIVE_JITTER_PHASES
+        .checked_mul(wide)?
+        .div_ceil(drawn)
+        .max(u64::from(MIN_JITTER_PHASES));
     u32::try_from(count)
         .ok()
         .filter(|c| (1..=MOST_JITTER_PHASES).contains(c))
+}
+
+/// The jitter phases Super Resolution asks for a render width of `render`
+/// and an output width of `display`: NVIDIA's count, 8 times the ratio of
+/// pixel areas, rounded up, and never fewer than 16, so that DLAA and Ultra
+/// Quality keep a full cycle of sub-pixel positions (`70-fidelity d03c0b3`).
+fn jitter_phase_count(render: u32, display: u32) -> i32 {
+    let ratio = display as f32 / render.max(1) as f32;
+    ((NATIVE_JITTER_PHASES as f32 * ratio * ratio).ceil() as i32).max(MIN_JITTER_PHASES as i32)
 }
 
 fn jitter_at(phase: u32) -> [f64; 2] {
@@ -2048,6 +2066,26 @@ struct Context {
     /// Dispatches so far, those the title's list or inputs were missing for
     /// included.
     dispatches: AtomicU64,
+    /// When this context's last DLSS dispatch arrived (`crate::host::now_us`; 0 none yet).
+    last_dispatch_us: AtomicU64,
+}
+
+/// A dispatch this long after its context's last one starts the history anew
+/// (`70-fidelity 8b7e6c5`): consecutive dispatches can straddle a pause (menu,
+/// load, background window) even when the title reports a normal frame time and
+/// requests no reset.
+const PAUSE_US: u64 = 1_000_000;
+
+/// Dispatches whose history was started anew for a pause, since the start.
+static PAUSES: AtomicU64 = AtomicU64::new(0);
+
+/// How long the dispatch at `now_us` came after the one before it (`last`,
+/// which then holds `now_us`), if that exceeds [`PAUSE_US`]; never on the first.
+fn pause(last: &AtomicU64, now_us: u64) -> Option<u64> {
+    let now_us = now_us.max(1);
+    let before = last.swap(now_us, Relaxed);
+    let gap = now_us.saturating_sub(before);
+    (before != 0 && gap > PAUSE_US).then_some(gap)
 }
 
 /// Since the start: features made and released, the detour's answers that
@@ -2186,6 +2224,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         hold: Mutex::default(),
         kept: Mutex::new(Vec::new()),
         dispatches: AtomicU64::new(0),
+        last_dispatch_us: AtomicU64::new(0),
     };
     // Retire stale FG inputs & RR decode bindings on replacement context creation
     // so same-size resets cannot carry stale motion/camera history (`50-larp-nerr 0e8c2d3`).
@@ -2238,6 +2277,7 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
     reset_guard_forget();
     mask_combine::clear();
+    sanitize::clear();
     if crate::rrfixes::on(crate::rrfixes::Fix::Reset) {
         crate::gbuffer::watch(false);
         crate::gbuffer::clear();
@@ -2296,8 +2336,8 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            // Super Resolution's count ([`jitter_phase_count`], floor 16).
+            let count = jitter_phase_count(render, display);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -2860,6 +2900,18 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             );
         }
     }
+    // After a pause the history is of another moment ([`PAUSE_US`]).
+    let paused = pause(&ctx.last_dispatch_us, crate::host::now_us());
+    if let Some(gap_us) = paused
+        && PAUSES.fetch_add(1, Relaxed) < 8
+    {
+        tracing::info!(
+            dispatch,
+            gap_ms = gap_us / 1000,
+            "DLSS: history restarted, the dispatch before this one came over a second ago (a pause; said 8 times at most)"
+        );
+    }
+    let reset = reset || paused.is_some();
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_color, title_depth, title_vectors, title_exposure, title_out) = (color, depth, vectors, exposure, out);
@@ -3236,6 +3288,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         } else {
             None
         };
+        // Clean non-finite colour and motion vectors (and negative colour) before NGX evaluates
+        // so NaN/Inf texels cannot spread into black squares in temporal history (`LARP_DLSS_SANITIZE=0` opts out).
+        let color = sanitize::record(list, state, color, sanitize::Kind::Color, render).unwrap_or(color);
+        let vector_area = if ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0 { upscale } else { render };
+        let vectors = sanitize::record(list, state, vectors, sanitize::Kind::Vectors, vector_area).unwrap_or(vectors);
         let hdr = ctx.flags & FFX_HDR != 0;
         let sharpen_src = crate::sharpen::prepare_dlss_target(out, hdr);
         let dlss_out = sharpen_src.as_ref().map_or(out, |(r, _, _)| {
@@ -4063,5 +4120,43 @@ mod jitter_sign_tests {
         // Non-reset frame clears the run.
         assert!(!g.started(false, None));
         assert!(g.started(true, Some(make_sample(12, 11, 45.0, 37.0))));
+    }
+
+    #[test]
+    fn super_resolution_jitter_phases_round_up_and_never_drop_below_16() {
+        use super::{jitter_phase_count, jitter_phases};
+        assert_eq!(jitter_phase_count(2560, 2560), 16);
+        assert_eq!(jitter_phase_count(1968, 2560), 16);
+        assert_eq!(jitter_phase_count(2656, 3440), 16);
+        assert_eq!(jitter_phase_count(1712, 2560), 18);
+        assert_eq!(jitter_phase_count(1488, 2560), 24);
+        assert_eq!(jitter_phase_count(1280, 2560), 32);
+        assert_eq!(jitter_phase_count(848, 2560), 73);
+        assert_eq!(jitter_phases(2560, 2560), Some(16));
+        assert_eq!(jitter_phases(2656, 3440), Some(16));
+        assert_eq!(jitter_phases(1712, 2560), Some(18));
+        assert_eq!(jitter_phases(960, 1920), Some(32));
+        assert_eq!(jitter_phases(0, 1920), None);
+    }
+
+    #[test]
+    fn a_dispatch_over_a_second_after_the_last_starts_history_anew() {
+        use std::sync::atomic::AtomicU64;
+        use super::pause;
+        let last = AtomicU64::new(0);
+        // First dispatch has none to follow; a frame later is no pause.
+        assert_eq!(pause(&last, 0), None);
+        assert_eq!(pause(&last, 16_000), None);
+        // Exactly a second is no pause; a microsecond more is.
+        assert_eq!(pause(&last, 1_016_000), None);
+        assert_eq!(pause(&last, 2_016_001), Some(1_000_001));
+        // Only the dispatch after it starts anew.
+        assert_eq!(pause(&last, 2_032_001), None);
+        // Each context measures its own: a new one has none to follow.
+        let other = AtomicU64::new(0);
+        assert_eq!(pause(&other, 9_000_000), None);
+        assert_eq!(pause(&other, 9_016_000), None);
+        // A clock that does not move forward is no pause.
+        assert_eq!(pause(&last, 2_000_000), None);
     }
 }
