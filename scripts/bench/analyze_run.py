@@ -637,20 +637,7 @@ def analyze_tour_v1(
     ledger = [e for e in ledger if e.get("run_name") != entry["run_name"]]
     ledger.append(entry)
     ledger_json.write_text(json.dumps(ledger, indent=2), encoding="utf-8")
-    md = [
-        "# ButterCreme Benchmark Cycle Ledger",
-        "",
-        "| Cycle | Label | Commit | Preset | Stand Avg | Stand 1% | Stand Worst | Stand >=50/>=100 | Boat Avg | Boat 1% | Boat Worst | Boat >=50/>=100 | Comb Avg | Comb 1% | Comb >=250ms | Prep ms | Top Culprit |",
-        "| ---: | --- | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- |",
-    ]
-    for e in ledger:
-        md.append(
-            f"| {e['cycle']} | `{e['label']}` | `{e['git_head']}` | `{e['preset']}` | "
-            f"{e['stand_avg_fps']:.1f} | **{e['stand_1pct_fps']:.1f}** | {e['stand_worst_ms']:.0f}ms | {e['stand_h50']}/{e['stand_h100']} | "
-            f"{e['motion_avg_fps']:.1f} | **{e['motion_1pct_fps']:.1f}** | {e['motion_worst_ms']:.0f}ms | {e['motion_h50']}/{e['motion_h100']} | "
-            f"{e['comb_avg_fps']:.1f} | **{e['comb_1pct_fps']:.1f}** | {e['comb_h250']} | {e['prep_ms']:.1f} | `{e['top_culprit']}` |"
-        )
-    (out_root / "cycle_ledger.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+    _write_cycle_ledgers(out_root, ledger)
 
     print("")
     print(f"=== BUTTERCREME TOUR SUMMARY (tour-v1): {run_dir.name} ===")
@@ -1084,20 +1071,7 @@ def main() -> int:
     ledger.append(entry)
     ledger_json.write_text(json.dumps(ledger, indent=2), encoding="utf-8")
 
-    md = [
-        "# ButterCreme Benchmark Cycle Ledger",
-        "",
-        "| Cycle | Label | Commit | Preset | Stand Avg | Stand 1% | Stand Worst | Stand >=50/>=100 | Boat Avg | Boat 1% | Boat Worst | Boat >=50/>=100 | Comb Avg | Comb 1% | Comb >=250ms | Prep ms | Top Culprit |",
-        "| ---: | --- | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- |",
-    ]
-    for e in ledger:
-        md.append(
-            f"| {e['cycle']} | `{e['label']}` | `{e['git_head']}` | `{e['preset']}` | "
-            f"{e['stand_avg_fps']:.1f} | **{e['stand_1pct_fps']:.1f}** | {e['stand_worst_ms']:.0f}ms | {e['stand_h50']}/{e['stand_h100']} | "
-            f"{e['motion_avg_fps']:.1f} | **{e['motion_1pct_fps']:.1f}** | {e['motion_worst_ms']:.0f}ms | {e['motion_h50']}/{e['motion_h100']} | "
-            f"{e['comb_avg_fps']:.1f} | **{e['comb_1pct_fps']:.1f}** | {e['comb_h250']} | {e['prep_ms']:.1f} | `{e['top_culprit']}` |"
-        )
-    (out_root / "cycle_ledger.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+    _write_cycle_ledgers(out_root, ledger)
 
     # Print crisp terminal summary
     print("")
@@ -1127,6 +1101,34 @@ def main() -> int:
     print(f"  Report   : {run_dir / 'report.md'}")
     print(f"  Ledger   : {out_root / 'cycle_ledger.md'}")
     return 0
+
+
+def _write_cycle_ledgers(out_root: Path, ledger: list[dict], recent_limit: int = 20) -> None:
+    """Write full Markdown ledger + compact recent-head cycle_ledger.md from cycle_ledger.json."""
+    header = [
+        "| Cycle | Label | Commit | Preset | Stand Avg | Stand 1% | Stand Worst | Stand >=50/>=100 | Boat Avg | Boat 1% | Boat Worst | Boat >=50/>=100 | Comb Avg | Comb 1% | Comb >=250ms | Prep ms | Top Culprit |",
+        "| ---: | --- | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- |",
+    ]
+
+    def _fmt_row(e: dict) -> str:
+        return (
+            f"| {e['cycle']} | `{e['label']}` | `{e['git_head']}` | `{e['preset']}` | "
+            f"{e['stand_avg_fps']:.1f} | **{e['stand_1pct_fps']:.1f}** | {e['stand_worst_ms']:.0f}ms | {e['stand_h50']}/{e['stand_h100']} | "
+            f"{e['motion_avg_fps']:.1f} | **{e['motion_1pct_fps']:.1f}** | {e['motion_worst_ms']:.0f}ms | {e['motion_h50']}/{e['motion_h100']} | "
+            f"{e['comb_avg_fps']:.1f} | **{e['comb_1pct_fps']:.1f}** | {e['comb_h250']} | {e['prep_ms']:.1f} | `{e['top_culprit']}` |"
+        )
+
+    full_md = ["# ButterCreme Benchmark Cycle Ledger (Full History)", "", *header, *(_fmt_row(e) for e in ledger)]
+    (out_root / "cycle_ledger_full.md").write_text("\n".join(full_md) + "\n", encoding="utf-8")
+
+    recent = ledger[-recent_limit:] if recent_limit > 0 else ledger
+    omitted = max(0, len(ledger) - len(recent))
+    note = (
+        f"> Showing latest **{len(recent)}** of **{len(ledger)}** runs ({omitted} older archived in "
+        f"`cycle_ledger_full.md` and `cycle_ledger.json`). Never truncate `cycle_ledger.json`."
+    )
+    short_md = ["# ButterCreme Benchmark Cycle Ledger (Recent)", "", note, "", *header, *(_fmt_row(e) for e in recent)]
+    (out_root / "cycle_ledger.md").write_text("\n".join(short_md) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

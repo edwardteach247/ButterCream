@@ -658,6 +658,31 @@ try {
             [System.IO.File]::WriteAllText($deltaLedgerPath, $hdr, [System.Text.UTF8Encoding]::new($false))
         }
         [System.IO.File]::AppendAllText($deltaLedgerPath, $deltaMarkdown, [System.Text.UTF8Encoding]::new($false))
+        # Auto-rotate handoff_deltas.md: keep latest 3 closeout sections active, archive older ones.
+        try {
+            $rawLedger = [System.IO.File]::ReadAllText($deltaLedgerPath, [System.Text.UTF8Encoding]::new($false))
+            $parts = [System.Text.RegularExpressions.Regex]::Split($rawLedger, '(?m)(?=^## )')
+            $sections = @($parts | Where-Object { $_ -match '^## ' })
+            $keepCount = 3
+            if ($sections.Count -gt $keepCount) {
+                $archDir = Join-Path $BenchOutRoot "archive"
+                if (-not (Test-Path -LiteralPath $archDir -PathType Container)) {
+                    New-Item -ItemType Directory -Path $archDir -Force | Out-Null
+                }
+                $archPath = Join-Path $archDir "handoff_deltas_archive.md"
+                $oldSections = ($sections[0..($sections.Count - $keepCount - 1)] -join "").TrimEnd() + "`r`n`r`n"
+                if (-not (Test-Path -LiteralPath $archPath -PathType Leaf)) {
+                    $archHdr = "# ButterCreme Handoff Deltas (Auto-Archived)`r`n`r`n"
+                    [System.IO.File]::WriteAllText($archPath, $archHdr, [System.Text.UTF8Encoding]::new($false))
+                }
+                [System.IO.File]::AppendAllText($archPath, $oldSections, [System.Text.UTF8Encoding]::new($false))
+                $keptSections = ($sections[($sections.Count - $keepCount)..($sections.Count - 1)] -join "").TrimStart()
+                $activeHdr = "# ButterCreme Handoff Deltas (Recent)`r`n`r`n> Older handoff closeouts are archived in ``archive/`` (``handoff_deltas_1.4.0-to-4.2.0.md`` & ``handoff_deltas_archive.md``).`r`n> ``finish-handoff.ps1`` keeps the latest $keepCount sections here automatically.`r`n`r`n"
+                [System.IO.File]::WriteAllText($deltaLedgerPath, $activeHdr + $keptSections, [System.Text.UTF8Encoding]::new($false))
+            }
+        } catch {
+            Write-Warning "handoff_deltas.md auto-rotation skipped: $_"
+        }
         Write-Host ""
         Write-Host "================ BASELINE -> AFTER HANDOFF DELTAS ================" -ForegroundColor Magenta
         Write-Host $deltaMarkdown
