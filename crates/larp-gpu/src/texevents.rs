@@ -2154,7 +2154,7 @@ fn tex_pool() -> Option<&'static (Mutex<TexQueueState>, std::sync::Condvar)> {
     type TexQueue = (Mutex<TexQueueState>, std::sync::Condvar);
     static POOL: OnceLock<Option<&'static TexQueue>> = OnceLock::new();
     *POOL.get_or_init(|| {
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let logical = crate::cpus::usable();
         let count = std::env::var("LARP_TEXTURE_THREADS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())

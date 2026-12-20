@@ -1002,9 +1002,9 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// Returns true on Intel Core Ultra processors (Arrow Lake / Lunar Lake / Meteor Lake),
-/// where 8-worker subrender expansion can starve P-core scheduling unless the user overrides
-/// `LARP_SUBRENDER_WORKERS` explicitly.
+/// Returns true on Intel Core Ultra processors (Arrow Lake / Lunar Lake / Meteor Lake).
+/// Used only for logging the detected CPU in [`asked`]; does not cap or alter the
+/// worker count (override explicitly via `LARP_SUBRENDER_WORKERS`).
 fn is_intel_core_ultra() -> bool {
     #[cfg(target_arch = "x86_64")]
     {

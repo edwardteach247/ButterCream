@@ -269,11 +269,12 @@ fn classify_frame_thread_name(name: Option<&str>) -> Class {
         // `host.rs` names the dedicated async copy-queue workers `larp-copy-frame` (frame-critical)
         // and `larp-copy-stream` (streaming); accept `larp-copy-submit` as an alias as well.
         Some("larp-copy-submit" | "larp-copy-frame" | "larp-rt-record") => Class::Submit,
-        Some("larp-land") => Class::Lander,
+        Some(name) if name.starts_with("larp-land-") => Class::Lander,
         Some(
-            "larp-late-wait" | "larp-value-wait" | "larp-textures" | "larp-frame-pacer"
+            "larp-late-wait" | "larp-value-wait" | "larp-frame-pacer"
             | "larp-copy-stream",
         ) => Class::Helper,
+        Some(name) if name.starts_with("larp-textures-") => Class::Helper,
         Some(name) if name.starts_with("larp-p78-") => Class::Recorder,
         Some(name) if name.starts_with("larp-wide-") => Class::Helper,
         Some(name) if name.starts_with("larp-pipelines-urgent-") => Class::Helper,
@@ -361,7 +362,10 @@ mod tests {
         assert_eq!(classify_frame_thread_name(Some("larp-copy-frame")), Class::Submit);
         assert_eq!(classify_frame_thread_name(Some("larp-copy-stream")), Class::Helper);
         assert_eq!(classify_frame_thread_name(Some("larp-relay")), Class::Relay);
-        assert_eq!(classify_frame_thread_name(Some("larp-land")), Class::Lander);
+        assert_eq!(classify_frame_thread_name(Some("larp-land-0")), Class::Lander);
+        assert_eq!(classify_frame_thread_name(Some("larp-land")), Class::Other);
+        assert_eq!(classify_frame_thread_name(Some("larp-textures-0")), Class::Helper);
+        assert_eq!(classify_frame_thread_name(Some("larp-textures")), Class::Other);
         assert_eq!(classify_frame_thread_name(Some("larp-wide-0")), Class::Helper);
         assert_eq!(classify_frame_thread_name(Some("unrelated")), Class::Other);
         assert_eq!(classify_frame_thread_name(None), Class::Other);
