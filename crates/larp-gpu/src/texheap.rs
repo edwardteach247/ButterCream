@@ -477,6 +477,72 @@ fn bucket_target_for(spec: SpareSpec, effective_base: usize, has_rtds: bool, reg
 }
 
 #[inline]
+fn is_small_bucket(spec: SpareSpec, regular_block: u64) -> bool {
+    !is_rtds(spec) && spec.size < regular_block
+}
+
+/// Whether `spec` may warm another spare heap given the non-small
+/// (`regular` + `large`) planned count vs `effective`.
+/// Small non-RT/DS buckets (`4–16 MiB`, capped at `<= 2` spares) use their own
+/// bounded allowance instead of competing with `regular_non_rtds + rtds == effective`,
+/// which otherwise permanently starves small-bucket refills once regular pools
+/// fill `effective`. Still gated by `bucket_target_for(...) > 0`, `TRIM_EXCESS == 0`,
+/// and off-lock `cardmem::may_grow(req_bytes)`.
+#[inline]
+fn bucket_needs_warm(
+    spec: SpareSpec,
+    planned_here: usize,
+    cap: usize,
+    non_small_planned: usize,
+    effective: usize,
+    regular_block: u64,
+) -> bool {
+    if planned_here >= cap {
+        return false;
+    }
+    if is_small_bucket(spec, regular_block) {
+        true
+    } else {
+        non_small_planned < effective
+    }
+}
+
+/// Whether a newly minted or recycled heap matching `spec` may be retained in
+/// its spare bucket under `effective` (matching [`bucket_needs_warm`] accounting).
+#[inline]
+fn bucket_can_store(
+    spec: SpareSpec,
+    heaps_here: usize,
+    cap: usize,
+    non_small_heaps: usize,
+    effective: usize,
+    regular_block: u64,
+) -> bool {
+    if heaps_here >= cap {
+        return false;
+    }
+    if is_small_bucket(spec, regular_block) {
+        true
+    } else {
+        non_small_heaps < effective
+    }
+}
+
+#[inline]
+fn adaptive_cap_bytes(effective: usize, regular_block: u64) -> u64 {
+    let small_cap = if effective >= 6 {
+        2u64
+    } else if effective >= 3 {
+        1u64
+    } else {
+        0u64
+    };
+    (effective as u64)
+        .saturating_mul(regular_block)
+        .saturating_add(small_cap.saturating_mul(small_block_size_for(regular_block)))
+}
+
+#[inline]
 fn bucket_target(spec: SpareSpec, effective_base: usize, has_rtds: bool) -> usize {
     bucket_target_for(spec, effective_base, has_rtds, block_size())
 }
@@ -504,7 +570,7 @@ pub(crate) fn maybe_trim_to_adaptive() {
     if bytes == 0 {
         return;
     }
-    let cap_bytes = (effective_spare_target() as u64).saturating_mul(block_size());
+    let cap_bytes = adaptive_cap_bytes(effective_spare_target(), block_size());
     if bytes > cap_bytes
         && let Some(pool) = SPARE_POOL.get()
     {
@@ -591,17 +657,37 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                         continue;
                                     }
                                 }
-                                let total_heaps: usize = st.buckets.iter().map(|b| b.heaps.len()).sum();
-                                if total_heaps > effective {
-                                    let has_rtds = st.buckets.iter().any(|b| is_rtds(b.spec));
-                                    let drop_n = total_heaps - effective;
-                                    let mut to_drop = Vec::with_capacity(drop_n);
-                                    let mut dropped_bytes = 0u64;
+                                let has_rtds = st.buckets.iter().any(|b| is_rtds(b.spec));
+                                let regular_block = block_size();
+                                let mut to_drop = Vec::new();
+                                let mut dropped_bytes = 0u64;
+                                // First trim any bucket strictly above its own target (e.g.
+                                // small bucket tapering 2 -> 1 -> 0, or RT/DS share shrinking).
+                                for b in &mut st.buckets {
+                                    let cap = bucket_target(b.spec, effective, has_rtds);
+                                    while b.heaps.len() > cap {
+                                        if let Some(h) = b.heaps.pop() {
+                                            dropped_bytes += b.spec.size;
+                                            to_drop.push(h);
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                }
+                                // Then enforce the non-small (`regular` + `large`) cap <= `effective`.
+                                let non_small_heaps: usize = st
+                                    .buckets
+                                    .iter()
+                                    .filter(|b| !is_small_bucket(b.spec, regular_block))
+                                    .map(|b| b.heaps.len())
+                                    .sum();
+                                if non_small_heaps > effective {
+                                    let drop_n = non_small_heaps - effective;
                                     for _ in 0..drop_n {
                                         if let Some(b) = st
                                             .buckets
                                             .iter_mut()
-                                            .filter(|b| !b.heaps.is_empty())
+                                            .filter(|b| !is_small_bucket(b.spec, regular_block) && !b.heaps.is_empty())
                                             .max_by_key(|b| {
                                                 let excess_here = b
                                                     .heaps
@@ -617,47 +703,57 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                             break;
                                         }
                                     }
-                                    if dropped_bytes > 0 {
-                                        let _ = SPARE_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                                            Some(cur.saturating_sub(dropped_bytes))
-                                        });
-                                    }
-                                    if !to_drop.is_empty() {
-                                        drop(st);
-                                        drop(to_drop);
-                                        st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
-                                        continue;
-                                    }
                                 }
-                                let total_planned: usize =
-                                    st.buckets.iter().map(|b| b.heaps.len() + b.in_flight).sum();
+                                if dropped_bytes > 0 {
+                                    let _ = SPARE_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                                        Some(cur.saturating_sub(dropped_bytes))
+                                    });
+                                }
+                                if !to_drop.is_empty() {
+                                    drop(st);
+                                    drop(to_drop);
+                                    st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                                    continue;
+                                }
+                                let non_small_planned: usize = st
+                                    .buckets
+                                    .iter()
+                                    .filter(|b| !is_small_bucket(b.spec, regular_block))
+                                    .map(|b| b.heaps.len() + b.in_flight)
+                                    .sum();
                                 let in_flight_bytes: u64 =
                                     st.buckets.iter().map(|b| (b.in_flight as u64).saturating_mul(b.spec.size)).sum();
-                                let has_rtds = st.buckets.iter().any(|b| is_rtds(b.spec));
-                                let regular_block = block_size();
                                 // Fill every active bucket to 1 warm spare first, then prioritize
                                 // regular non-RTDS (~95% of streamed textures) before 2nd spares.
-                                let needed = if total_planned < effective {
-                                    st.buckets
-                                        .iter()
-                                        .enumerate()
-                                        .filter_map(|(i, b)| {
-                                            let t = bucket_target(b.spec, effective, has_rtds);
-                                            let planned = b.heaps.len() + b.in_flight;
-                                            (planned < t).then_some((
-                                                warm_priority_key(planned, is_rtds(b.spec), b.spec.size, regular_block),
-                                                planned,
-                                                is_rtds(b.spec),
-                                                i,
-                                                b.spec,
-                                                t,
-                                            ))
-                                        })
-                                        .min_by_key(|&(key, ..)| key)
-                                        .map(|(_, planned, rtds, i, spec, t)| (planned, rtds, i, spec, t))
-                                } else {
-                                    None
-                                };
+                                // Small non-RT/DS buckets (4-16 MiB, <= 2 spares) use their own
+                                // bounded allowance so `regular_non_rtds + rtds == effective`
+                                // never permanently starves them.
+                                let needed = st
+                                    .buckets
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(i, b)| {
+                                        let t = bucket_target(b.spec, effective, has_rtds);
+                                        let planned = b.heaps.len() + b.in_flight;
+                                        bucket_needs_warm(
+                                            b.spec,
+                                            planned,
+                                            t,
+                                            non_small_planned,
+                                            effective,
+                                            regular_block,
+                                        )
+                                        .then_some((
+                                            warm_priority_key(planned, is_rtds(b.spec), b.spec.size, regular_block),
+                                            planned,
+                                            is_rtds(b.spec),
+                                            i,
+                                            b.spec,
+                                            t,
+                                        ))
+                                    })
+                                    .min_by_key(|&(key, ..)| key)
+                                    .map(|(_, planned, rtds, i, spec, t)| (planned, rtds, i, spec, t));
                                 SPARE_NEEDED.store(needed.is_some(), Ordering::Relaxed);
                                 if let Some((planned, rtds, idx, spec, target)) = needed {
                                     let req_bytes = in_flight_bytes
@@ -727,11 +823,25 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                 b.in_flight = b.in_flight.saturating_sub(1);
                             }
                             if let Some(h) = made_heap {
-                                let total_heaps: usize = st.buckets.iter().map(|b| b.heaps.len()).sum();
+                                let regular_block = block_size();
+                                let has_rtds = st.buckets.iter().any(|b| is_rtds(b.spec));
+                                let post_cap = bucket_target(spec, post_effective, has_rtds).min(target);
+                                let non_small_heaps: usize = st
+                                    .buckets
+                                    .iter()
+                                    .filter(|b| !is_small_bucket(b.spec, regular_block))
+                                    .map(|b| b.heaps.len())
+                                    .sum();
                                 if TRIM_EXCESS.load(Ordering::Acquire) == 0
-                                    && total_heaps < post_effective
                                     && let Some(b) = st.buckets.iter_mut().find(|b| b.spec == spec)
-                                    && b.heaps.len() < target
+                                    && bucket_can_store(
+                                        spec,
+                                        b.heaps.len(),
+                                        post_cap,
+                                        non_small_heaps,
+                                        post_effective,
+                                        regular_block,
+                                    )
                                 {
                                     b.heaps.push(h);
                                     SPARE_BYTES.fetch_add(spec.size, Ordering::Relaxed);
@@ -780,13 +890,18 @@ pub extern "C" fn larp_texheap_return_heap(heap: *mut c_void, size: u64, alignme
     let under_target = TRIM_EXCESS.load(Ordering::Acquire) == 0 && LAST_MAY_GROW.load(Ordering::Relaxed);
     let wake_for_garbage = {
         let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
-        let total_heaps: usize = st.buckets.iter().map(|b| b.heaps.len()).sum();
+        let regular_block = block_size();
+        let non_small_heaps: usize = st
+            .buckets
+            .iter()
+            .filter(|b| !is_small_bucket(b.spec, regular_block))
+            .map(|b| b.heaps.len())
+            .sum();
         let has_rtds = st.buckets.iter().any(|b| is_rtds(b.spec));
         let cap = bucket_target(spec, effective, has_rtds);
         if under_target
-            && total_heaps < effective
             && let Some(b) = st.buckets.iter_mut().find(|b| b.spec == spec)
-            && b.heaps.len() < cap
+            && bucket_can_store(spec, b.heaps.len(), cap, non_small_heaps, effective, regular_block)
         {
             b.heaps.push(heap);
             SPARE_BYTES.fetch_add(spec.size, Ordering::Relaxed);
@@ -839,11 +954,17 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
         // write lock, so calling `cardmem::may_grow()` -> `look_full()` -> `empty_bytes()`
         // would self-deadlock on `m_Mutex`. `larp-texheap-warm` refreshes the target off-lock.
         let effective = cached_spare_target();
-        let total_planned: usize = st.buckets.iter().map(|b| b.heaps.len() + b.in_flight).sum();
+        let regular_block = block_size();
+        let non_small_planned: usize = st
+            .buckets
+            .iter()
+            .filter(|b| !is_small_bucket(b.spec, regular_block))
+            .map(|b| b.heaps.len() + b.in_flight)
+            .sum();
         let has_rtds = st.buckets.iter().any(|b| is_rtds(b.spec));
         let cap = bucket_target(spec, effective, has_rtds);
         let planned_here = st.buckets[idx].heaps.len() + st.buckets[idx].in_flight;
-        let need_more = total_planned < effective && planned_here < cap;
+        let need_more = bucket_needs_warm(spec, planned_here, cap, non_small_planned, effective, regular_block);
         if need_more {
             SPARE_NEEDED.store(true, Ordering::Relaxed);
         }
@@ -1978,12 +2099,20 @@ pub(crate) fn take_pooled_freed() -> bool {
     POOLED_FREED.swap(false, Ordering::Relaxed)
 }
 
-/// Flight-gated compaction scheduler with 1..=64-frame exponential backoff on
-/// empty scans (`51-larp-battlemage e6533d5`). Exposed for `mips.rs` to wire.
+/// Minimum frame cooldown between compaction scans even when `moved > 0`,
+/// preventing consecutive-frame `place_moves` storms on `< 10 GiB` GPUs.
+pub(crate) const MIN_SCAN_GAP_OVER: u64 = 16;
+pub(crate) const MIN_SCAN_GAP_NORMAL: u64 = 32;
+
+/// Flight-gated compaction scheduler with minimum frame cooldown and
+/// 1..=64-frame exponential backoff on empty scans (`51-larp-battlemage e6533d5`).
+/// Exposed for `mips.rs` to wire.
 #[allow(dead_code)]
 #[derive(Default)]
 pub(crate) struct CompactionGate {
     last_compact_flight: u64,
+    last_scan_frame: u64,
+    has_scanned: bool,
     was_over: bool,
     skip_frames: u64,
     retry_at: u64,
@@ -1991,26 +2120,40 @@ pub(crate) struct CompactionGate {
 
 #[allow(dead_code)]
 impl CompactionGate {
+    #[inline]
+    const fn min_gap(card_over: bool) -> u64 {
+        if card_over { MIN_SCAN_GAP_OVER } else { MIN_SCAN_GAP_NORMAL }
+    }
+
     pub(crate) fn notify_freed(&mut self) {
         self.skip_frames = 0;
-        self.retry_at = 0;
+        if self.has_scanned && self.retry_at != 0 {
+            let floor = self.last_scan_frame.saturating_add(Self::min_gap(self.was_over));
+            self.retry_at = floor;
+        }
     }
 
     pub(crate) fn ready(&mut self, frame: u64, finished: u64, card_over: bool) -> bool {
-        if card_over && !self.was_over {
-            self.notify_freed();
-        }
+        let rising_over = card_over && !self.was_over;
         self.was_over = card_over;
+        if rising_over {
+            self.skip_frames = 0;
+            self.retry_at = 0;
+        }
         finished >= self.last_compact_flight && frame >= self.retry_at
     }
 
     pub(crate) fn scanned(&mut self, frame: u64, flight: u64, moved: usize) {
+        self.last_scan_frame = frame;
+        self.has_scanned = true;
+        let min_gap = Self::min_gap(self.was_over);
         if moved > 0 {
             self.last_compact_flight = flight;
-            self.notify_freed();
+            self.skip_frames = 0;
+            self.retry_at = frame.saturating_add(min_gap);
         } else {
             self.skip_frames = (self.skip_frames * 2).clamp(1, 64);
-            self.retry_at = frame.saturating_add(1 + self.skip_frames);
+            self.retry_at = frame.saturating_add((1 + self.skip_frames).max(min_gap));
         }
     }
 }
@@ -2398,17 +2541,31 @@ mod tests {
         assert!(gate.ready(10, 40, false));
         gate.scanned(10, 44, 1);
         gate.notify_freed();
+        // Normal cooldown blocks consecutive-frame rescans even after notify_freed.
+        assert!(!gate.ready(11, 44, false));
+        // Rising edge (false -> true) triggers promptly once flight completes, then cools down.
         assert!(!gate.ready(11, 43, true));
         assert!(gate.ready(11, 44, true));
-        let mut frame = 20;
+        gate.scanned(11, 45, 1);
+        assert!(!gate.ready(26, 45, true));
+        assert!(gate.ready(27, 45, true));
+
+        // Empty-scan backoff enforces at least MIN_SCAN_GAP_NORMAL (32) and ramps to 65.
+        let mut frame = 200;
+        gate = CompactionGate::default();
         for skip in [1u64, 2, 4, 8, 16, 32, 64, 64] {
             assert!(gate.ready(frame, 44, false));
             gate.scanned(frame, 44, 0);
-            assert!(!gate.ready(frame + skip, 44, false));
-            frame += skip + 1;
+            let wait = (1 + skip).max(super::MIN_SCAN_GAP_NORMAL);
+            assert!(!gate.ready(frame + wait - 1, 44, false));
+            frame += wait;
         }
-        gate.notify_freed();
+        // notify_freed caps a 64-frame empty-scan backoff down to MIN_SCAN_GAP_NORMAL.
         assert!(gate.ready(frame, 44, false));
+        gate.scanned(frame, 44, 0);
+        gate.notify_freed();
+        assert!(!gate.ready(frame + super::MIN_SCAN_GAP_NORMAL - 1, 44, false));
+        assert!(gate.ready(frame + super::MIN_SCAN_GAP_NORMAL, 44, false));
 
         let t = Instant::now();
         let mut r = Reserve::default();
@@ -2421,6 +2578,94 @@ mod tests {
         assert!(!r.sample(t + Duration::from_secs(6), 4 * b, 0, b));
         assert!(!r.sample(t + Duration::from_secs(10), 4 * b, 0, b));
         assert!(r.sample(t + Duration::from_secs(11), 4 * b, 0, b));
+    }
+
+    #[test]
+    fn compaction_gate_enforces_min_cooldown_across_moves_and_frees() {
+        use super::{CompactionGate, MIN_SCAN_GAP_NORMAL, MIN_SCAN_GAP_OVER};
+
+        // Repeated moved > 0 scans still wait >= 16 frames when card_over.
+        let mut gate = CompactionGate::default();
+        assert!(gate.ready(0, 10, true));
+        gate.scanned(0, 11, 3);
+        for f in 1..MIN_SCAN_GAP_OVER {
+            gate.notify_freed();
+            assert!(!gate.ready(f, 99, true), "card_over scan fired early at frame {f}");
+        }
+        assert!(gate.ready(MIN_SCAN_GAP_OVER, 99, true));
+
+        // Repeated moved > 0 scans wait >= 32 frames when !card_over, even with frees every frame.
+        let mut gate = CompactionGate::default();
+        assert!(gate.ready(100, 10, false));
+        gate.scanned(100, 11, 2);
+        for f in 101..(100 + MIN_SCAN_GAP_NORMAL) {
+            gate.notify_freed();
+            assert!(!gate.ready(f, 99, false), "normal scan fired early at frame {f}");
+        }
+        assert!(gate.ready(100 + MIN_SCAN_GAP_NORMAL, 99, false));
+
+        // Long 64-frame empty-scan backoff wakes at last_scan_frame + MIN_SCAN_GAP_OVER when card_over.
+        let mut gate = CompactionGate::default();
+        let mut f = 0u64;
+        assert!(gate.ready(f, 0, true));
+        for skip in [1u64, 2, 4, 8, 16, 32, 64] {
+            gate.scanned(f, 0, 0);
+            f += (1 + skip).max(MIN_SCAN_GAP_OVER);
+            assert!(gate.ready(f, 0, true));
+        }
+        // Now skip_frames == 64 -> next empty scan backs off 65 frames.
+        gate.scanned(f, 0, 0);
+        assert!(!gate.ready(f + 64, 0, true));
+        gate.notify_freed();
+        assert!(!gate.ready(f + MIN_SCAN_GAP_OVER - 1, 0, true));
+        assert!(gate.ready(f + MIN_SCAN_GAP_OVER, 0, true));
+    }
+
+    #[test]
+    fn small_bucket_refills_independently_of_full_regular_target() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+
+        let non_rtds_flags = 0x1000 | (D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES.0 as u32);
+        let regular_non_rtds = super::SpareSpec {
+            size: BLOCK_LOW_VRAM,
+            alignment: 64 << 10,
+            flags: non_rtds_flags,
+        };
+        let small_non_rtds = super::SpareSpec {
+            size: super::small_block_size_for(BLOCK_LOW_VRAM),
+            alignment: 64 << 10,
+            flags: non_rtds_flags,
+        };
+        assert!(super::is_small_bucket(small_non_rtds, BLOCK_LOW_VRAM));
+        assert!(!super::is_small_bucket(regular_non_rtds, BLOCK_LOW_VRAM));
+
+        // Even when regular non-RTDS + RTDS consume the entire effective budget (e.g. 6/6 or 12/12),
+        // the 8 MiB small bucket still refills up to its bounded cap (2 spares = 16 MiB).
+        for (effective, expected_small_cap) in [(12, 2), (6, 2), (4, 1), (3, 1)] {
+            let cap = super::bucket_target_for(small_non_rtds, effective, true, BLOCK_LOW_VRAM);
+            assert_eq!(cap, expected_small_cap);
+            assert!(super::bucket_needs_warm(small_non_rtds, 0, cap, effective, effective, BLOCK_LOW_VRAM));
+            assert!(super::bucket_can_store(small_non_rtds, 0, cap, effective, effective, BLOCK_LOW_VRAM));
+            assert!(!super::bucket_needs_warm(small_non_rtds, cap, cap, effective, effective, BLOCK_LOW_VRAM));
+            assert!(!super::bucket_can_store(small_non_rtds, cap, cap, effective, effective, BLOCK_LOW_VRAM));
+            // Regular pools remain strictly capped by `effective`.
+            assert!(!super::bucket_needs_warm(regular_non_rtds, 0, effective, effective, effective, BLOCK_LOW_VRAM));
+            assert!(!super::bucket_can_store(regular_non_rtds, 0, effective, effective, effective, BLOCK_LOW_VRAM));
+        }
+
+        // Under heavy pressure (effective <= 2), small bucket target drops to 0 and refuses refills.
+        for effective in [0, 1, 2] {
+            let cap = super::bucket_target_for(small_non_rtds, effective, true, BLOCK_LOW_VRAM);
+            assert_eq!(cap, 0);
+            assert!(!super::bucket_needs_warm(small_non_rtds, 0, cap, 0, effective, BLOCK_LOW_VRAM));
+            assert!(!super::bucket_can_store(small_non_rtds, 0, cap, 0, effective, BLOCK_LOW_VRAM));
+        }
+
+        // Adaptive byte ceiling accounts for the bounded small-bucket reserve (<= 16 MiB on 32 MiB blocks).
+        assert_eq!(super::adaptive_cap_bytes(12, BLOCK_LOW_VRAM), 12 * BLOCK_LOW_VRAM + (16 << 20));
+        assert_eq!(super::adaptive_cap_bytes(6, BLOCK_LOW_VRAM), 6 * BLOCK_LOW_VRAM + (16 << 20));
+        assert_eq!(super::adaptive_cap_bytes(4, BLOCK_LOW_VRAM), 4 * BLOCK_LOW_VRAM + (8 << 20));
+        assert_eq!(super::adaptive_cap_bytes(2, BLOCK_LOW_VRAM), 2 * BLOCK_LOW_VRAM);
     }
 
     #[test]

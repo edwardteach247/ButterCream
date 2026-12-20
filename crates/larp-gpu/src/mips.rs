@@ -4467,33 +4467,61 @@ pub(crate) fn kept_bytes() -> u64 {
 static KEPT_COUNT: AtomicU64 = AtomicU64::new(0);
 static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 
+/// Per-phase microsecond breakdown for `submission()`, populated only when
+/// `crate::hitch::enabled()` is true (zero timing calls otherwise).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SubmissionTimings {
+    pub(crate) fig_us: u64,
+    pub(crate) park_us: u64,
+    pub(crate) compact_us: u64,
+    pub(crate) store_us: u64,
+}
+
 /// The store's look at the card's memory once a submission
 /// (`Host::mips_send`). Skips locking `MIPS` when this frame's DXGI budget
 /// check has already run, and uses non-blocking `try_lock` so the critical
 /// submit thread never stalls behind background `dstorage` workers.
-pub(crate) fn submission() {
+pub(crate) fn submission() -> Option<SubmissionTimings> {
     let frame = crate::frame::current();
     static LAST_VRAM_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     let trim_park = LAST_VRAM_TRIM_FRAME.load(Relaxed) != frame;
     let trim_kept = KEPT_COUNT.load(Relaxed) != 0 && LAST_TRIM_FRAME.load(Relaxed) != frame;
     if !trim_park && !trim_kept {
-        return;
+        return None;
     }
+    let hitch_on = crate::hitch::enabled();
+    let mut timings = SubmissionTimings::default();
+    let t0 = hitch_on.then(std::time::Instant::now);
     // Refresh DXGI budget snapshot outside `MIPS.lock()` so `Store::trim()` never
     // acquires `cardmem::LOOK` or calls `QueryVideoMemoryInfo` while holding `MIPS`.
     let _ = crate::cardmem::figures();
+    let t_fig = hitch_on.then(std::time::Instant::now);
+    if let (Some(a), Some(b)) = (t0, t_fig) {
+        timings.fig_us = b.duration_since(a).as_micros() as u64;
+    }
+    let mut t_mark = t_fig;
     if trim_park {
         LAST_VRAM_TRIM_FRAME.store(frame, Relaxed);
         crate::texheap::make::trim_for_vram();
+        let t_park = hitch_on.then(std::time::Instant::now);
+        if let (Some(a), Some(b)) = (t_mark, t_park) {
+            timings.park_us = b.duration_since(a).as_micros() as u64;
+        }
+        t_mark = t_park;
         if compact_enabled() {
             check_compaction();
         }
+        let t_compact = hitch_on.then(std::time::Instant::now);
+        if let (Some(a), Some(b)) = (t_mark, t_compact) {
+            timings.compact_us = b.duration_since(a).as_micros() as u64;
+        }
+        t_mark = t_compact;
     }
     if !trim_kept {
-        return;
+        return hitch_on.then_some(timings);
     }
     let Ok(mut g) = MIPS.try_lock() else {
-        return;
+        return hitch_on.then_some(timings);
     };
     let (evicted, evicted_resources) = {
         let m = g.get_or_insert_with(Mips::default);
@@ -4507,6 +4535,10 @@ pub(crate) fn submission() {
     if !evicted.is_empty() {
         crate::host::reap_now(0, evicted);
     }
+    if let Some(a) = t_mark {
+        timings.store_us = a.elapsed().as_micros() as u64;
+    }
+    hitch_on.then_some(timings)
 }
 
 static SPILL_TRIM_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -4652,9 +4684,10 @@ fn compaction_pressure(figures: Option<(u64, u64)>, always: bool) -> Option<bool
 
 /// CPU time cap spent placing relocated textures unlocked in one compaction pass (`26-mandy 2a6434426`).
 const COMPACT_TIME: std::time::Duration = std::time::Duration::from_millis(1);
-/// `RAVANA_LEAVE_SLICES` (`46-ravana`): 2 ms normal / 4 ms past-budget leave-room slice caps.
-const LEAVE_SLICE_NORMAL: std::time::Duration = std::time::Duration::from_millis(2);
-const LEAVE_SLICE_OVER: std::time::Duration = std::time::Duration::from_millis(4);
+/// `RAVANA_LEAVE_SLICES` (`46-ravana`): tightened to 1 ms normal / 2 ms past-budget
+/// leave-room slice caps so `larp-submit` stays crisp on fragmented 8 GB heaps.
+const LEAVE_SLICE_NORMAL: std::time::Duration = std::time::Duration::from_millis(1);
+const LEAVE_SLICE_OVER: std::time::Duration = std::time::Duration::from_millis(2);
 static LEAVE_LONGEST_US: AtomicU64 = AtomicU64::new(0);
 
 /// Whether bounded leave-room compaction slices (`RAVANA_LEAVE_SLICES`, default ON) are active.
@@ -4672,7 +4705,7 @@ pub(crate) fn leave_slices_enabled() -> bool {
 }
 
 /// CPU time budget for one compaction / leave-room slice (`RAVANA_LEAVE_SLICES`:
-/// `2 ms` when approaching VRAM target, `4 ms` when past target; falls back to
+/// `1 ms` when approaching VRAM target, `2 ms` when past target; falls back to
 /// `1 ms` `COMPACT_TIME` if `RAVANA_LEAVE_SLICES=0`).
 pub(crate) fn leave_slice_budget(past_budget: bool, enabled: bool) -> std::time::Duration {
     if !enabled {
@@ -4791,7 +4824,7 @@ fn check_compaction() {
         return;
     }
 
-    // Step 2 (`place_moves`, UNLOCKED, bounded by `RAVANA_LEAVE_SLICES` 2ms/4ms or 1ms cap):
+    // Step 2 (`place_moves`, UNLOCKED, bounded by `RAVANA_LEAVE_SLICES` 1ms/2ms or 1ms cap):
     // relocate via D3D12MA without holding `MIPS`.
     let slice_started = std::time::Instant::now();
     let time_cap = leave_slice_budget(card_over, leave_slices_enabled());
@@ -6438,8 +6471,8 @@ mod paced_tests {
     fn ravana_level_pace_and_leave_slices_step_cleanly() {
         assert_eq!(leave_slice_budget(false, false), Duration::from_millis(1));
         assert_eq!(leave_slice_budget(true, false), Duration::from_millis(1));
-        assert_eq!(leave_slice_budget(false, true), Duration::from_millis(2));
-        assert_eq!(leave_slice_budget(true, true), Duration::from_millis(4));
+        assert_eq!(leave_slice_budget(false, true), Duration::from_millis(1));
+        assert_eq!(leave_slice_budget(true, true), Duration::from_millis(2));
 
         // Level pace steps down on slow frames after 250ms cooldown, recovers after 1500ms of fast frames.
         let (q, step, fast) = level_pace::step(4, 300, 0, 0, Duration::from_millis(25));

@@ -13813,25 +13813,25 @@ impl State {
             }
         }
         if outputs.is_empty() {
-            rt_drop_cleared_log(hash, 0, 0, 0);
+            rt_drop_cleared_log(hash, 0, 0, RtDropUnmade::default());
             return;
         }
         // `bind_heaps_root_pso_cold` already bound `self.heaps[0]`; defensively require it.
         if self.heaps[0] == 0 || self.host_heaps[0] != self.heaps[0] {
-            rt_drop_cleared_log(hash, 0, 0, outputs.len() as u32);
+            rt_drop_cleared_log(hash, 0, 0, RtDropUnmade::view_only(outputs.len() as u32));
             return;
         }
         let heap = crate::descriptor::heap(self.heaps[0] as This);
         let Some(host_heap) = heap.host() else {
-            rt_drop_cleared_log(hash, 0, 0, outputs.len() as u32);
+            rt_drop_cleared_log(hash, 0, 0, RtDropUnmade::view_only(outputs.len() as u32));
             return;
         };
         let Some(device_host) = crate::host::host() else {
-            rt_drop_cleared_log(hash, 0, 0, outputs.len() as u32);
+            rt_drop_cleared_log(hash, 0, 0, RtDropUnmade::view_only(outputs.len() as u32));
             return;
         };
         let heap_key = heap.key();
-        let (mut views, mut buffers, mut unmade) = (0u32, 0u32, 0u32);
+        let (mut views, mut buffers, mut unmade) = (0u32, 0u32, RtDropUnmade::default());
         let mut fenced = false;
         for (table, k) in outputs {
             // An entry the title left without a view: the dispatch would write nothing there.
@@ -13844,8 +13844,24 @@ impl State {
                     buffers += 1;
                     continue;
                 }
-                RtDropOutput::Unmade => {
-                    unmade += 1;
+                RtDropOutput::UnmadeView => {
+                    unmade.view += 1;
+                    continue;
+                }
+                RtDropOutput::Twin => {
+                    unmade.twin += 1;
+                    continue;
+                }
+                RtDropOutput::BadLayout => {
+                    unmade.bad_layout += 1;
+                    continue;
+                }
+                RtDropOutput::BadDesc => {
+                    unmade.bad_desc += 1;
+                    continue;
+                }
+                RtDropOutput::OutOfTexture => {
+                    unmade.out_of_texture += 1;
                     continue;
                 }
             };
@@ -13854,11 +13870,11 @@ impl State {
                 continue;
             }
             let Some(cpu) = rt_drop_clear_cpu_slot() else {
-                unmade += 1;
+                unmade.view += 1;
                 continue;
             };
             let Some(index) = self.single(heap_key, host_heap) else {
-                unmade += 1;
+                unmade.view += 1;
                 continue;
             };
             // SAFETY: validated texture & UAV desc written to both our bound shader-visible
@@ -26983,13 +26999,44 @@ static RT_DROP_CLEAR_RAN: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::
 
 /// Counters for `W12A-18a` dropped RT output clears:
 /// `[0]` dispatches cleared, `[1]` views cleared, `[2]` buffers skipped,
-/// `[3]` unmade texture views skipped, `[4]` dispatches skipped (ran earlier this frame).
+/// `[3]` dispatches skipped (ran earlier this frame),
+/// `[4]` unmade view/heap/resource, `[5]` depth twin, `[6]` bad barrier layout,
+/// `[7]` incompatible UAV desc, `[8]` out-of-texture view range.
 const RT_DC_DISPATCHES: usize = 0;
 const RT_DC_VIEWS: usize = 1;
 const RT_DC_BUFFERS: usize = 2;
-const RT_DC_UNMADE: usize = 3;
-const RT_DC_RAN_NOW: usize = 4;
-static RT_DROP_CLEAR_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const RT_DC_RAN_NOW: usize = 3;
+const RT_DC_UNMADE_VIEW: usize = 4;
+const RT_DC_UNMADE_TWIN: usize = 5;
+const RT_DC_UNMADE_BAD_LAYOUT: usize = 6;
+const RT_DC_UNMADE_BAD_DESC: usize = 7;
+const RT_DC_UNMADE_OUT_OF_TEXTURE: usize = 8;
+static RT_DROP_CLEAR_STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct RtDropUnmade {
+    view: u32,
+    twin: u32,
+    bad_layout: u32,
+    bad_desc: u32,
+    out_of_texture: u32,
+}
+
+impl RtDropUnmade {
+    const fn total(self) -> u32 {
+        self.view + self.twin + self.bad_layout + self.bad_desc + self.out_of_texture
+    }
+
+    const fn view_only(n: u32) -> Self {
+        Self {
+            view: n,
+            twin: 0,
+            bad_layout: 0,
+            bad_desc: 0,
+            out_of_texture: 0,
+        }
+    }
+}
 
 fn rt_drop_clear_note_ran_in(ran: &mut Vec<(u64, u64)>, key: u64, now: u64) {
     match ran.iter_mut().find(|(k, _)| *k == key) {
@@ -27051,30 +27098,51 @@ fn rt_drop_clear_due(hash: &str) -> bool {
     due
 }
 
-fn rt_drop_cleared_log(hash: &str, views: u32, buffers: u32, unmade: u32) {
-    let add = |i: usize, n: u32| RT_DROP_CLEAR_STATS[i].fetch_add(u64::from(n), Ordering::Relaxed);
+fn rt_drop_cleared_log(hash: &str, views: u32, buffers: u32, unmade: RtDropUnmade) {
+    let add = |i: usize, n: u32| -> u64 {
+        if n == 0 {
+            0
+        } else {
+            RT_DROP_CLEAR_STATS[i].fetch_add(u64::from(n), Ordering::Relaxed)
+        }
+    };
     add(RT_DC_VIEWS, views);
     add(RT_DC_BUFFERS, buffers);
-    add(RT_DC_UNMADE, unmade);
+    add(RT_DC_UNMADE_VIEW, unmade.view);
+    add(RT_DC_UNMADE_TWIN, unmade.twin);
+    add(RT_DC_UNMADE_BAD_LAYOUT, unmade.bad_layout);
+    add(RT_DC_UNMADE_BAD_DESC, unmade.bad_desc);
+    add(RT_DC_UNMADE_OUT_OF_TEXTURE, unmade.out_of_texture);
     let dispatches = if views > 0 { add(RT_DC_DISPATCHES, 1) + 1 } else { 0 };
     {
         static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if !said.iter().any(|h| h == hash) {
             said.push(hash.to_owned());
+            let total = unmade.total();
             if views > 0 {
                 tracing::info!(
                     hash,
                     views,
                     buffers,
-                    unmade,
+                    unmade = total,
+                    unmade_view = unmade.view,
+                    unmade_twin = unmade.twin,
+                    unmade_bad_layout = unmade.bad_layout,
+                    unmade_bad_desc = unmade.bad_desc,
+                    unmade_out_of_texture = unmade.out_of_texture,
                     "host ray tracing: cleared dropped dispatch's declared UAV texture outputs; buffer views left as-is"
                 );
             } else {
                 tracing::warn!(
                     hash,
                     buffers,
-                    unmade,
+                    unmade = total,
+                    unmade_view = unmade.view,
+                    unmade_twin = unmade.twin,
+                    unmade_bad_layout = unmade.bad_layout,
+                    unmade_bad_desc = unmade.bad_desc,
+                    unmade_out_of_texture = unmade.out_of_texture,
                     "host ray tracing: dropped dispatch had no clearable UAV texture output, left dropped as-is"
                 );
             }
@@ -27082,11 +27150,26 @@ fn rt_drop_cleared_log(hash: &str, views: u32, buffers: u32, unmade: u32) {
     }
     if dispatches.is_power_of_two() {
         let c = |i: usize| RT_DROP_CLEAR_STATS[i].load(Ordering::Relaxed);
+        let unmade_view = c(RT_DC_UNMADE_VIEW);
+        let unmade_twin = c(RT_DC_UNMADE_TWIN);
+        let unmade_bad_layout = c(RT_DC_UNMADE_BAD_LAYOUT);
+        let unmade_bad_desc = c(RT_DC_UNMADE_BAD_DESC);
+        let unmade_out_of_texture = c(RT_DC_UNMADE_OUT_OF_TEXTURE);
+        let textures_unmade = unmade_view
+            + unmade_twin
+            + unmade_bad_layout
+            + unmade_bad_desc
+            + unmade_out_of_texture;
         tracing::info!(
             dispatches,
             views = c(RT_DC_VIEWS),
             buffers_left = c(RT_DC_BUFFERS),
-            textures_unmade = c(RT_DC_UNMADE),
+            textures_unmade,
+            unmade_view,
+            unmade_twin,
+            unmade_bad_layout,
+            unmade_bad_desc,
+            unmade_out_of_texture,
             left_ran_this_frame = c(RT_DC_RAN_NOW),
             "host ray tracing: dropped dispatches whose UAV texture outputs were cleared, so far"
         );
@@ -27156,7 +27239,11 @@ fn rt_drop_clear_layout_ok(layout: u32) -> bool {
 enum RtDropOutput {
     Texture(ID3D12Resource, Option<D3D12_UNORDERED_ACCESS_VIEW_DESC>, DXGI_FORMAT),
     Buffer,
-    Unmade,
+    UnmadeView,
+    Twin,
+    BadLayout,
+    BadDesc,
+    OutOfTexture,
 }
 
 fn rt_drop_uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -27282,38 +27369,38 @@ fn rt_drop_output(view: &View, list: &HostList) -> RtDropOutput {
             resolved = crate::descriptor::host::placed_texture(view);
             match resolved.as_ref() {
                 Some(View::Unordered(resource, _, desc)) => (*resource as This, desc.as_ref()),
-                _ => return RtDropOutput::Unmade,
+                _ => return RtDropOutput::UnmadeView,
             }
         }
         View::Constant(..) => return RtDropOutput::Buffer,
-        _ => return RtDropOutput::Unmade,
+        _ => return RtDropOutput::UnmadeView,
     };
     if crate::resource::buffer_bytes(resource).is_some() {
         return RtDropOutput::Buffer;
     }
     let Some(texture) = crate::resource::host_resource(resource) else {
-        return RtDropOutput::Unmade;
+        return RtDropOutput::UnmadeView;
     };
     // Depth texture UAVs live on a colour twin not named by title barriers: leave untouched.
     if crate::resource::twin_resource(resource).is_some() || crate::resource::twin_plane_resource(resource).is_some() {
-        return RtDropOutput::Unmade;
+        return RtDropOutput::Twin;
     }
     if let Some((copy, _)) = crate::resource::host_side(resource)
         && let Some(layout) = list.layout_now(&copy)
         && !rt_drop_clear_layout_ok(layout)
     {
-        return RtDropOutput::Unmade;
+        return RtDropOutput::BadLayout;
     }
     // SAFETY: live host `ID3D12Resource`.
     let tex_desc = unsafe { texture.GetDesc() };
     let mut desc = desc_words.map(rt_drop_uav_desc);
     if !rt_drop_uav_fits_desc(&tex_desc, desc.as_mut(), rt_drop_typed_uav_supported) {
-        return RtDropOutput::Unmade;
+        return RtDropOutput::BadDesc;
     }
     if let Some(d) = &desc
         && !crate::descriptor::host::in_texture(texture, &crate::descriptor::host::view_words(d), 2, true)
     {
-        return RtDropOutput::Unmade;
+        return RtDropOutput::OutOfTexture;
     }
     let format = match desc.as_ref().map(|d| d.Format) {
         Some(f) if f != DXGI_FORMAT_UNKNOWN => f,
@@ -31618,6 +31705,18 @@ mod r2_integration_tests {
         assert!(!rt_drop_clear_eligible(false, false));
         assert!(rt_drop_clear_eligible(true, false));
         assert!(rt_drop_clear_eligible(true, true));
+
+        // 6. Unmade reason totals aggregate all 5 split counters cleanly.
+        let unmade = RtDropUnmade {
+            view: 2,
+            twin: 3,
+            bad_layout: 5,
+            bad_desc: 7,
+            out_of_texture: 11,
+        };
+        assert_eq!(unmade.total(), 28);
+        assert_eq!(RtDropUnmade::view_only(4).total(), 4);
+        assert_eq!(RtDropUnmade::default().total(), 0);
     }
 
     #[test]

@@ -24,6 +24,38 @@ pub const STREAM_BUDGET_MB: u64 = 2000;
 /// The card budget Safe Mode assumes when the command line gave none.
 pub const CARD_BUDGET_MB: u64 = 4096;
 
+/// Minimum dedicated VRAM (MiB) before Safe Mode scales above the 8 GiB floor.
+pub const LARGE_VRAM_THRESHOLD_MB: u64 = 10_240;
+
+/// Safe Mode stream budget (MiB) on `>= 10 GiB` discrete GPUs so streaming
+/// avoids the 2000 MB pause cliff observed on 12 GB cards.
+pub const LARGE_STREAM_BUDGET_MB: u64 = 3072;
+
+/// Maximum Safe Mode card budget (MiB) when scaling with dedicated VRAM.
+pub const LARGE_CARD_BUDGET_CAP_MB: u64 = 8192;
+
+/// Chooses Safe Mode `(stream_budget_mb, card_budget_mb)` from detected
+/// dedicated VRAM in MiB. Cards below 10 GiB (or unknown VRAM) keep the
+/// conservative `(2000, 4096)` 8 GiB floor; `>= 10 GiB` discrete GPUs scale
+/// `card_budget_mb = (vram_mb * 70 / 100).clamp(4096, 8192)` and raise
+/// `stream_budget_mb` to `3072`.
+pub fn safe_budgets_for_vram(dedicated_vram_mb: Option<u64>) -> (u64, u64) {
+    match dedicated_vram_mb {
+        Some(mb) if mb >= LARGE_VRAM_THRESHOLD_MB => {
+            let card = (mb.saturating_mul(70) / 100).clamp(CARD_BUDGET_MB, LARGE_CARD_BUDGET_CAP_MB);
+            (LARGE_STREAM_BUDGET_MB, card)
+        }
+        _ => (STREAM_BUDGET_MB, CARD_BUDGET_MB),
+    }
+}
+
+/// Lightweight, read-only DXGI adapter VRAM probe returning the maximum
+/// non-software adapter's dedicated video memory in MiB, without creating a
+/// D3D12 device.
+pub fn probe_primary_vram_mb() -> Option<u64> {
+    larp_hle::modules::d3d12x::probe_max_vram_bytes().map(|bytes| bytes >> 20)
+}
+
 /// One environment variable Safe Mode sets, its value and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Override {
@@ -60,6 +92,9 @@ pub struct Plan {
     /// Safe Mode is on because the previous run of this executable did not
     /// exit cleanly (the crash marker in the cache).
     pub from_previous_crash: bool,
+    /// Detected primary discrete VRAM (MiB) used to scale Safe Mode budgets,
+    /// when probed.
+    pub detected_vram_mb: Option<u64>,
 }
 
 impl Plan {
@@ -371,11 +406,22 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 
 /// The overrides a Safe Mode start makes. `strict` implies `safe`.
 ///
-/// Budgets and the console come from `given` where the command line set
-/// them; where it did not, Safe Mode takes the conservative values. Safe
-/// Mode is applied before the settings menu's choices, so it wins over
-/// those (and over the environment) as intended.
+/// Backward-compatible entry point that keeps the 8 GiB `(2000, 4096)` budget
+/// floor. Call [`plan_with_vram`] when detected adapter VRAM is available.
 pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
+    plan_with_vram(safe, strict, cache_dir, given, None)
+}
+
+/// Like [`plan`], scaling default Safe Mode budgets upward for `>= 10 GiB`
+/// discrete GPUs via [`safe_budgets_for_vram`] while preserving explicit CLI
+/// `--stream-budget` / `--card-budget` overrides.
+pub fn plan_with_vram(
+    safe: bool,
+    strict: bool,
+    cache_dir: &Path,
+    given: Given,
+    dedicated_vram_mb: Option<u64>,
+) -> Plan {
     let safe = safe || strict;
     if !safe {
         return Plan {
@@ -388,6 +434,7 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             left_alone: Vec::new(),
             given,
             from_previous_crash: false,
+            detected_vram_mb: dedicated_vram_mb,
         };
     }
 
@@ -468,16 +515,18 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
         ));
     }
 
+    let (default_stream_mb, default_card_mb) = safe_budgets_for_vram(dedicated_vram_mb);
     Plan {
         safe: true,
         strict,
         console: given.console.or(Some(Console::SeriesS)),
-        stream_budget: given.stream_budget.or(Some(STREAM_BUDGET_MB)),
-        card_budget: given.card_budget.or(Some(CARD_BUDGET_MB)),
+        stream_budget: given.stream_budget.or(Some(default_stream_mb)),
+        card_budget: given.card_budget.or(Some(default_card_mb)),
         overrides,
         left_alone,
         given,
         from_previous_crash: false,
+        detected_vram_mb: dedicated_vram_mb,
     }
 }
 
@@ -531,12 +580,24 @@ pub fn banner(plan: &Plan) -> String {
             "the command line gave none"
         }
     };
+    let budget_from = |given: bool| {
+        if given {
+            "the command line's".to_owned()
+        } else if let Some(vram_mb) = plan
+            .detected_vram_mb
+            .filter(|&mb| mb >= LARGE_VRAM_THRESHOLD_MB)
+        {
+            format!("the command line gave none; scaled for {vram_mb} MB VRAM")
+        } else {
+            "the command line gave none".to_owned()
+        }
+    };
     if let Some(mb) = plan.stream_budget {
         text.push_str(&format!(
             "  {:<32}  {} MB ({})\n",
             "stream budget",
             mb,
-            from(plan.given.stream_budget.is_some())
+            budget_from(plan.given.stream_budget.is_some())
         ));
     }
     if let Some(mb) = plan.card_budget {
@@ -544,7 +605,7 @@ pub fn banner(plan: &Plan) -> String {
             "  {:<32}  {} MB ({})\n",
             "card budget",
             mb,
-            from(plan.given.card_budget.is_some())
+            budget_from(plan.given.card_budget.is_some())
         ));
     }
     if let Some(console) = plan.console {
@@ -663,6 +724,67 @@ mod tests {
         assert_eq!(plan.console, Some(Console::SeriesS));
         assert_eq!(STREAM_BUDGET_MB, 2000);
         assert_eq!(CARD_BUDGET_MB, 4096);
+    }
+
+    #[test]
+    fn safe_budgets_scale_for_large_vram_and_keep_8gb_floor() {
+        assert_eq!(safe_budgets_for_vram(None), (2000, 4096));
+        assert_eq!(safe_budgets_for_vram(Some(0)), (2000, 4096));
+        assert_eq!(safe_budgets_for_vram(Some(8192)), (2000, 4096));
+        assert_eq!(safe_budgets_for_vram(Some(10_239)), (2000, 4096));
+        assert_eq!(safe_budgets_for_vram(Some(10_240)), (3072, 7168));
+        assert_eq!(safe_budgets_for_vram(Some(12_242)), (3072, 8192));
+        assert_eq!(safe_budgets_for_vram(Some(16_384)), (3072, 8192));
+        assert_eq!(safe_budgets_for_vram(Some(24_576)), (3072, 8192));
+        assert_eq!(safe_budgets_for_vram(Some(u64::MAX)), (3072, 8192));
+    }
+
+    #[test]
+    fn plan_with_vram_scales_defaults_and_preserves_cli_overrides() {
+        let scaled = plan_with_vram(true, false, &cache(), Given::default(), Some(12_242));
+        assert_eq!(scaled.stream_budget, Some(3072));
+        assert_eq!(scaled.card_budget, Some(8192));
+        assert_eq!(scaled.detected_vram_mb, Some(12_242));
+        assert_eq!(value(&scaled, "LARP_NO_MODS"), Some("1"));
+        assert_eq!(
+            value(&scaled, "LARP_PIPELINE_CACHE_DIR"),
+            Some(cache().join("safe-pipelines").to_string_lossy().as_ref())
+        );
+        let text = banner(&scaled);
+        assert!(text.contains("3072 MB"), "{text}");
+        assert!(text.contains("8192 MB"), "{text}");
+        assert!(text.contains("12242 MB VRAM"), "{text}");
+
+        // Explicit CLI overrides win individually and together.
+        let partial = plan_with_vram(
+            true,
+            false,
+            &cache(),
+            Given {
+                console: Some(Console::SeriesX),
+                stream_budget: Some(2500),
+                card_budget: None,
+            },
+            Some(16_384),
+        );
+        assert_eq!(partial.stream_budget, Some(2500));
+        assert_eq!(partial.card_budget, Some(8192));
+        assert_eq!(partial.console, Some(Console::SeriesX));
+
+        let both = plan_with_vram(
+            true,
+            false,
+            &cache(),
+            Given {
+                console: None,
+                stream_budget: Some(2500),
+                card_budget: Some(6000),
+            },
+            Some(24_576),
+        );
+        assert_eq!(both.stream_budget, Some(2500));
+        assert_eq!(both.card_budget, Some(6000));
+        assert_eq!(value(&both, "LARP_FRAME_GENERATION"), Some("off"));
     }
 
     #[test]

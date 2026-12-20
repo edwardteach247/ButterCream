@@ -1012,11 +1012,15 @@ fn prepare_safe_mode(
     let safe_requested = safe || safe_strict || env_safe || env_strict || previous_crash;
     let strict_requested = safe_strict || env_strict || breaker_tripped;
     if safe_requested {
-        let mut plan = safe_mode::plan(
+        let dedicated_vram_mb = (stream_budget.is_none() || card_budget.is_none())
+            .then(safe_mode::probe_primary_vram_mb)
+            .flatten();
+        let mut plan = safe_mode::plan_with_vram(
             true,
             strict_requested,
             &cache_dir,
             safe_mode::Given { console, stream_budget, card_budget },
+            dedicated_vram_mb,
         );
         if previous_crash {
             plan = plan.from_previous_crash();
