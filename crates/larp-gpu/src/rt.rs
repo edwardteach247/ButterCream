@@ -7815,7 +7815,9 @@ fn job_from_header_into(
             // up-to-4 MiB CPU copy + sort/dedup + ~2,000 Arc clones in `holds_for`:
             // `live.full_holds()` shares one cached `Arc<Holds>` in 2 atomic ops.
             const SUBSET_MAX: u32 = if cfg!(feature = "diagnostics") { MAX_SCAN } else { 256 };
-            let use_scene_graph = (scene_graph::enabled() || scene_graph::retained_soa_enabled())
+            let use_scene_graph = (scene_graph::enabled()
+                || scene_graph::retained_soa_enabled()
+                || scene_graph::gpu_cull_enabled())
                 && count <= scene_graph::MAX_INSTANCES
                 && (!writes_position_arrays() || enhanced_barriers());
             let scene_snap = if use_scene_graph {
@@ -11589,6 +11591,263 @@ fn record_jobs(
         {
             let live = cached_live.get_or_insert_with(live);
             let (holds, ranges) = live.holds_for(job.referenced_blas.as_deref());
+            // V6-E4 Phase 2 opt-in (`LARP_RT_GPU_CULL=1` or `LARP_RT_UPSTREAM_SOA=1`, default OFF):
+            // dirty-range VRAM SoA arena upload + `culler.hlsl` compute dispatch.
+            if scene_graph::gpu_cull_enabled()
+                && let Some(culler) = host().and_then(|h| culler_pass(&h.device))
+                && let Some((out, mut recycle, init_state)) =
+                    take_transient_rt_io(u64::from(job.count) * 64, "ray tracing soa culler out")
+            {
+                let mut scratch_info: Option<(ID3D12Resource, u64)> = None;
+                let prep = {
+                    let _zone = larp_tracy::zone!("rt::soa_gpu_cull_prep");
+                    scene_graph::prepare_gpu_cull(
+                        job.dest,
+                        snap.as_slice(),
+                        live.live_gen,
+                        &live.table,
+                        &live.offsets,
+                        write_array,
+                        0,
+                        false,
+                        |need_bytes| {
+                            let (buf, off, _gpu, ptr) = l.scratch_view(need_bytes)?;
+                            scratch_info = Some((buf.to_owned(), off));
+                            Some(ptr)
+                        },
+                    )
+                };
+                if let (Some(prep), Some((scratch_buf, scratch_off))) = (prep, scratch_info) {
+                    l.keep(&prep.arena);
+                    l.keep(&prep.counters);
+                    l.note_rt_write();
+                    if compute
+                        && let Some(dl) = defer_list
+                    {
+                        dl.note_rt_write();
+                    }
+                    l.mark_gpu_work();
+                    let arena_first = prep.arena_legacy_state == D3D12_RESOURCE_STATE_COMMON;
+                    let counters_first = prep.counters_legacy_state == D3D12_RESOURCE_STATE_COMMON;
+                    // SAFETY: open list; `prep.arena`, `prep.counters`, `scratch_buf`, and `out`
+                    // remain alive for the command list lifetime.
+                    unsafe {
+                        if enhanced_io {
+                            let mut pre = [RawBufferBarrier::ZERO; 2];
+                            let mut n = 0usize;
+                            if prep.arena_uploaded {
+                                pre[n] = RawBufferBarrier::new(
+                                    &prep.arena,
+                                    [
+                                        if arena_first {
+                                            D3D12_BARRIER_SYNC_NONE
+                                        } else {
+                                            D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                                        },
+                                        D3D12_BARRIER_SYNC_COPY,
+                                    ],
+                                    [
+                                        if arena_first {
+                                            D3D12_BARRIER_ACCESS_NO_ACCESS
+                                        } else {
+                                            D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                                        },
+                                        D3D12_BARRIER_ACCESS_COPY_DEST,
+                                    ],
+                                );
+                                n += 1;
+                            }
+                            pre[n] = RawBufferBarrier::new(
+                                &prep.counters,
+                                [
+                                    if counters_first {
+                                        D3D12_BARRIER_SYNC_NONE
+                                    } else {
+                                        D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                                    },
+                                    D3D12_BARRIER_SYNC_COPY,
+                                ],
+                                [
+                                    if counters_first {
+                                        D3D12_BARRIER_ACCESS_NO_ACCESS
+                                    } else {
+                                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                                    },
+                                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                                ],
+                            );
+                            n += 1;
+                            rt_buffer_barriers(l, &pre[..n]);
+                        } else {
+                            let mut pre = Vec::with_capacity(3);
+                            if prep.arena_uploaded && prep.arena_legacy_state != D3D12_RESOURCE_STATE_COPY_DEST {
+                                pre.push(transition(
+                                    &prep.arena,
+                                    prep.arena_legacy_state,
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                ));
+                            }
+                            if prep.counters_legacy_state != D3D12_RESOURCE_STATE_COPY_DEST {
+                                pre.push(transition(
+                                    &prep.counters,
+                                    prep.counters_legacy_state,
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                ));
+                            }
+                            if init_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+                                pre.push(transition(
+                                    &out,
+                                    init_state,
+                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                ));
+                                recycle.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                            }
+                            if !pre.is_empty() {
+                                l.list.ResourceBarrier(&pre);
+                            }
+                        }
+
+                        if prep.arena_uploaded {
+                            for cmd in &prep.copy_cmds {
+                                l.list.CopyBufferRegion(
+                                    &prep.arena,
+                                    cmd.dst_offset,
+                                    &scratch_buf,
+                                    scratch_off + cmd.src_offset,
+                                    cmd.bytes,
+                                );
+                            }
+                        }
+                        // Zero `[emitted, missed, culled, overflow]` from scratch bytes 0..16.
+                        l.list.CopyBufferRegion(&prep.counters, 0, &scratch_buf, scratch_off, 16);
+
+                        if enhanced_io {
+                            let mut post = [RawBufferBarrier::ZERO; 2];
+                            let mut n = 0usize;
+                            if prep.arena_uploaded {
+                                post[n] = RawBufferBarrier::new(
+                                    &prep.arena,
+                                    [D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
+                                    [
+                                        D3D12_BARRIER_ACCESS_COPY_DEST,
+                                        D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                                    ],
+                                );
+                                n += 1;
+                            } else if arena_first {
+                                post[n] = RawBufferBarrier::new(
+                                    &prep.arena,
+                                    [D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
+                                    [
+                                        D3D12_BARRIER_ACCESS_NO_ACCESS,
+                                        D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                                    ],
+                                );
+                                n += 1;
+                            }
+                            post[n] = RawBufferBarrier::new(
+                                &prep.counters,
+                                [D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
+                                [
+                                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                ],
+                            );
+                            n += 1;
+                            rt_buffer_barriers(l, &post[..n]);
+                        } else {
+                            let mut post = Vec::with_capacity(2);
+                            if prep.arena_uploaded || arena_first {
+                                post.push(transition(
+                                    &prep.arena,
+                                    if prep.arena_uploaded {
+                                        D3D12_RESOURCE_STATE_COPY_DEST
+                                    } else {
+                                        prep.arena_legacy_state
+                                    },
+                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                ));
+                            }
+                            post.push(transition(
+                                &prep.counters,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            ));
+                            l.list.ResourceBarrier(&post);
+                        }
+
+                        culler.bind(l);
+                        let cb = prep.constants.as_dwords();
+                        l.list.SetComputeRoot32BitConstants(
+                            0,
+                            scene_graph::CULLER_ROOT_CONSTANTS,
+                            cb.as_ptr().cast(),
+                            0,
+                        );
+                        l.list.SetComputeRootShaderResourceView(1, prep.arena_gpu);
+                        l.list.SetComputeRootShaderResourceView(2, ready.empty_gpu);
+                        l.list.SetComputeRootShaderResourceView(3, ready.empty_gpu);
+                        let out_gpu = out.GetGPUVirtualAddress();
+                        l.list.SetComputeRootUnorderedAccessView(4, out_gpu);
+                        l.list.SetComputeRootUnorderedAccessView(5, prep.counters_gpu);
+                        let array_gpu = match &array {
+                            Some(arr) => ready.copies.gpu + arr.at,
+                            None => ready.copies.gpu,
+                        };
+                        l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
+
+                        if let Some(ref arr) = array {
+                            if !pool_barriered || seen_arrays.contains(&arr.at) {
+                                if enhanced_io {
+                                    rt_buffer_barriers(
+                                        l,
+                                        &[RawBufferBarrier::new(
+                                            &ready.copies._pool,
+                                            [
+                                                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                                                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                                            ],
+                                            [
+                                                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                                D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                                                    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                            ],
+                                        )],
+                                    );
+                                } else {
+                                    l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
+                                }
+                                pool_barriered = true;
+                            }
+                            seen_arrays.push(arr.at);
+                        }
+                        l.list.Dispatch(prep.dispatch_groups, 1, 1);
+
+                        scene_graph::note_gpu_cull_states(
+                            job.dest,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        );
+                        if let Some(ref arr) = array {
+                            if write_array {
+                                arr.array_content_id.store(0, Ordering::Release);
+                                POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
+                            }
+                            held_arrays.push(arr.clone());
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            count_instances(&job.described, &live.table, &live.offsets);
+                            scene_graph::add_diag_misses(prep.misses);
+                        }
+                        passes = true;
+                        gpu_instance_tables += 1;
+                        sc.tables.push((k, out_gpu, holds, ranges));
+                        sc.written.push((out, recycle));
+                        continue;
+                    }
+                }
+            }
             let Some(emitted) = ({
                 let _zone = larp_tracy::zone!("rt::scene_emit");
                 if scene_graph::retained_soa_enabled() {
@@ -14818,8 +15077,35 @@ struct RootShape {
 const DECODE_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
 /// [`INSTANCES`]: the copies' offsets beside the table (t2), the instance array (u2).
 const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
+/// `culler.hlsl`: 48 root constants (`b0`), 3 SRVs (`t0..t2`), 3 UAVs (`u0..u2`).
+const CULLER_ROOT: RootShape = RootShape {
+    constants: scene_graph::CULLER_ROOT_CONSTANTS,
+    srvs: scene_graph::CULLER_ROOT_SRVS,
+    uavs: scene_graph::CULLER_ROOT_UAVS,
+};
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
+
+/// Lazily compiles `culler.hlsl` only when `LARP_RT_GPU_CULL=1` or `LARP_RT_UPSTREAM_SOA=1`.
+fn culler_pass(device: &ID3D12Device) -> Option<&'static Pass> {
+    static CULLER_PASS: OnceLock<Option<Pass>> = OnceLock::new();
+    CULLER_PASS
+        .get_or_init(|| {
+            let p = pass(
+                device,
+                "retained soa culler",
+                scene_graph::CULLER_HLSL,
+                &CULLER_ROOT,
+            );
+            if p.is_some() {
+                tracing::info!(
+                    "rt: compiled V6-E4 GPU compute culler (culler.hlsl, cs_5_1)"
+                );
+            }
+            p
+        })
+        .as_ref()
+}
 
 /// One of our passes, `source` compiled for a root signature of `shape`.
 fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
