@@ -803,6 +803,7 @@ pub(crate) fn compile_and_replay_streams<S: ReplaySink>(
     config: FrameCompilerConfig,
     sink: &mut S,
 ) -> (CompiledFrame, u64, u64) {
+    let _zone = larp_tracy::zone!("frame_compiler: compile_and_replay");
     let compiler = FrameCompiler::with_config(config);
     let mut out = CompiledFrame::default();
     compiler.compile_into(streams, &mut out);
@@ -991,6 +992,7 @@ pub(crate) struct CompiledSubmitPlan {
 /// `ends_at_write` boundaries (`SYNC_EXEC_SPLIT`).
 #[allow(dead_code)]
 pub(crate) fn plan_submit_groups(metas: &[LogicalListMeta]) -> CompiledSubmitPlan {
+    let _zone = larp_tracy::zone_fine!("frame_compiler: plan_submit_groups");
     let mut plan = CompiledSubmitPlan::default();
     if metas.is_empty() {
         return plan;
@@ -1055,6 +1057,7 @@ pub(crate) fn compile_submission_pod_stream(
     execute_calls: u64,
     sync_exec_splits: u64,
 ) {
+    let _zone = larp_tracy::zone_fine!("frame_compiler: compile_pod_stream");
     let mut compiled = CompiledFrame::default();
     let compiler = FrameCompiler::new();
     compiler.compile_into(std::slice::from_ref(stream), &mut compiled);

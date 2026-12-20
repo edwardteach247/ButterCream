@@ -52,6 +52,7 @@ param(
     [switch]$TracyFine,
     [switch]$WddmMemTrace,
     [switch]$ResolveSymbols,
+    [switch]$NoResolveSymbols,
     [switch]$SkipZip,
     [switch]$Build,
     [string]$GameDir = "",
@@ -1074,6 +1075,7 @@ try {
             throw "nsys requires an Administrator shell for ButterCreme: user-mode DLL injection (--trace=dx12) crashes larp.exe at startup (0xC0000005), so nsys must run injection-free via kernel ETW (--trace=wddm --sample=process-tree --cpuctxsw=process-tree --gpu-metrics-devices=all). Run from an elevated shell, or use -Tool cardtimes / -Tool tracy when non-elevated."
         }
         $nsysBase = Join-Path $runDir "trace"
+        $resolveSyms = -not $NoResolveSymbols
         $nsysArgs = @(
             "profile",
             "--force-overwrite=true",
@@ -1082,19 +1084,18 @@ try {
             "--duration=$DurationSeconds",
             "--kill=true",
             "--trace=wddm",
+            "--wddm-additional-events=true",
             "--wddm-backtraces=false",
+            "--wddm-memory-trace=true",
             "--sample=process-tree",
-            "--cpuctxsw=$(if ($ResolveSymbols) { 'process-tree' } else { 'none' })",
-            "--resolve-symbols=$(if ($ResolveSymbols) { 'true' } else { 'false' })",
+            "--cpuctxsw=$(if ($resolveSyms) { 'process-tree' } else { 'none' })",
+            "--resolve-symbols=$(if ($resolveSyms) { 'true' } else { 'false' })",
             "--gpu-metrics-devices=all",
             "--gpu-metrics-frequency=1000"
         )
-        if ($WddmMemTrace) {
-            $nsysArgs += "--wddm-memory-trace=true"
-        }
         $env:_NT_SYMBOL_PATH = "$binDir"
         $nsysArgs += @($exePath, "run", $gameExe, "--execute") + $consoleArgs
-        Write-Host "[buttercreme-profile] Elevated injection-free nsys: CPU call-stacks (PDB resolved) + context switches + WDDM + 1kHz GPU metrics."
+        Write-Host "[buttercreme-profile] Elevated injection-free nsys: CPU call-stacks (resolve=$resolveSyms, PDBs=$binDir) + context switches + WDDM contexts/memory + 1kHz GPU metrics."
         Write-Host "[buttercreme-profile] NOTE: Automated capture will wait ${DelaySeconds}s for boot, record for ${DurationSeconds}s, then INTENTIONALLY close larp.exe and finalize trace.nsys-rep (not a crash!)." -ForegroundColor Cyan
 
         $repFile = "$nsysBase.nsys-rep"
@@ -1182,7 +1183,7 @@ public static class LarpWinShowBg {
             $ErrorActionPreference = "Continue"
             & $inv.Tools.nsys export --type sqlite --force-overwrite=true -o $sqliteFile $repFile *> (Join-Path $runDir "nsys_export.log")
             $statsTxt = Join-Path $runDir "nsys_stats.txt"
-            & $inv.Tools.nsys stats --report wddm_queue_sum $repFile *> $statsTxt
+            & $inv.Tools.nsys stats --report wddm_queue_sum $sqliteFile *> $statsTxt
         } finally {
             $ErrorActionPreference = $oldEap
         }
@@ -1205,7 +1206,13 @@ public static class LarpWinShowBg {
             "Light"        { @("-start", "${wprpPath}!ButterCremeLight.light") }
             "CPU"          { @("-start", "CPU", "-filemode") }
             "CPU+GPU+Disk" { @("-start", "CPU", "-start", "GPU", "-start", "DiskIO", "-start", "FileIO", "-filemode") }
-            default        { @("-start", "CPU", "-start", "GPU", "-filemode") }
+            default        {
+                if (Test-Path -LiteralPath $wprpPath) {
+                    @("-start", "${wprpPath}!ButterCreme.verbose")
+                } else {
+                    @("-start", "CPU", "-start", "GPU", "-filemode")
+                }
+            }
         }
         for ($attempt = 1; $attempt -le 2; $attempt++) {
             if ($attempt -gt 1) {
@@ -1291,10 +1298,12 @@ public static class LarpWinShowBg {
                     Start-Sleep -Seconds 1
                 }
                 Write-Host "[buttercreme-profile] Extracting offline PresentMon v2.6 display-pacing CSV from trace.etl (attempt $pmTry/2)..."
+                $pmRc = -1
                 $oldEap = $ErrorActionPreference
                 try {
                     $ErrorActionPreference = "Continue"
                     & $inv.Tools.presentmon --etl_file $etlFile --process_name larp.exe --output_file $pmCsv --v2_metrics --no_console_stats *> $pmExtractLog
+                    $pmRc = $LASTEXITCODE
                 } finally {
                     $ErrorActionPreference = $oldEap
                 }
@@ -1303,9 +1312,17 @@ public static class LarpWinShowBg {
                     break
                 }
                 $pmReason = if (-not (Test-Path -LiteralPath $pmCsv)) { "missing $pmCsv" } elseif ((Get-Item -LiteralPath $pmCsv).Length -eq 0) { "0-byte $pmCsv" } else { "header-only $pmCsv" }
-                Write-Warning "[buttercreme-profile] Offline PresentMon validation failed on attempt $pmTry/2 ($pmReason)."
+                $pmLogText = if (Test-Path -LiteralPath $pmExtractLog) { (Get-Content -LiteralPath $pmExtractLog -Raw -ErrorAction SilentlyContinue) } else { "" }
+                if ($pmRc -eq 0 -and -not (Test-Path -LiteralPath $pmCsv) -and $pmLogText -match "Started recording\.") {
+                    Write-Warning "[buttercreme-profile] Offline PresentMon exited 0 with no CSV ($pmReason): trace.etl contains 0 larp.exe DXGI Present events (expected in infgpu NullExec or when Microsoft-Windows-DXGI was not recorded). Skipping redundant retry; using frame_times.csv fallback."
+                    break
+                }
+                Write-Warning "[buttercreme-profile] Offline PresentMon validation failed on attempt $pmTry/2 ($pmReason, exit $pmRc)."
                 Write-DiagnosticTail -Label "etw offline presentmon (attempt $pmTry/2)" -Paths @($pmExtractLog)
             }
+        }
+        if (Test-CsvHasDataRows $frameCsv) {
+            $analyzeArgs += @("--frame-times-csv", $frameCsv)
         }
         Invoke-Analyzer $analyzeArgs
         Write-Host "[buttercreme-profile] Deep interactive inspection: open $etlFile in WPA ($($inv.Tools.wpa)), GPUView ($($inv.Tools.gpuview)), or PerfView ($($inv.Tools.perfview))." -ForegroundColor Cyan

@@ -317,6 +317,7 @@ fn shader_hashed_backed(
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             let hash = full.to_hex()[..16].to_owned();
+            crate::cardzones::note_name(&hash, bytes);
             let composite = crate::postfx::is_composite(stage, &hash);
             let gloss = crate::ambient::gloss::layout(&hash, bytes);
             Arc::new(Shader {

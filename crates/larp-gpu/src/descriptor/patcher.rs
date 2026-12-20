@@ -1692,6 +1692,7 @@ pub(crate) fn flush_active_heaps(
     {
         return 0;
     }
+    let _zone = larp_tracy::zone!("desc_patcher: flush_active_heaps");
     let Some(patcher) = global_patcher(host) else {
         super::super::host::for_each_view_heap(|heap| {
             if let Some(ind) = heap.indirection()
