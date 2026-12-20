@@ -454,17 +454,19 @@ fn query_region(at: usize) -> Option<MEMORY_BASIC_INFORMATION> {
 }
 
 /// Policy for `LARP_XMEM_AWE=auto|1|0` 2 MiB AWE (`AllocateUserPhysicalPages` /
-/// `MapUserPhysicalPagesScatter`) arena.
+/// `MapUserPhysicalPagesScatter` / `FreeUserPhysicalPages`) arena.
 ///
 /// - `Off` (`0`/`off`/`false`/`no`): zero syscalls; standard 64 KiB section views.
 /// - `Auto` (default / `auto`): probes `SeLockMemoryPrivilege` + 2 MiB AWE availability
-///   once and logs readiness, then falls back cleanly to 2 MiB `MEM_LARGE_PAGES` /
-///   64 KiB `SEC_RESERVE` section views because Windows `MEM_PHYSICAL` forbids
-///   `VirtualProtect` (used by `larp-gpu::watch`), sub-range `MEM_COMMIT` (`#6901`),
-///   and multi-VA PFN aliasing.
+///   once. If unavailable (default Windows user without Huge Pages), falls back with
+///   zero overhead and zero errors to standard `VirtualAlloc` / `SEC_RESERVE` backing.
+///   When a user grants `SeLockMemoryPrivilege` (e.g. enables Huge Pages in
+///   ButterCreme-Launcher), automatically backs eligible `>= 2 MiB` physical sections
+///   and `MEM_PHYSICAL` reservations via 2 MiB AWE chunks, collapsing `~98k` 64 KiB
+///   `MMVAD`s to `< 1k` (falling back cleanly if any OS call refuses `MEM_PHYSICAL`).
 /// - `On` (`1`/`on`/`true`/`yes`): activates the real `MEM_RESERVE | MEM_PHYSICAL`
-///   2 MiB AWE arena when `SeLockMemoryPrivilege` is granted (falling back cleanly
-///   to 2 MiB `MEM_LARGE_PAGES` / 64 KiB section views if unavailable or refused).
+///   2 MiB AWE arena for all non-alias-pool allocations when `SeLockMemoryPrivilege`
+///   is granted (falling back cleanly if unavailable or refused).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AweMode {
     Auto,
@@ -551,9 +553,80 @@ struct AweApi {
 /// `XMemAllocatePhysicalPages` calls do not allocate mismatched AWE chunks.
 static AWE_RESERVATION_FAILED: AtomicBool = AtomicBool::new(false);
 static AWE_LIVE_CHUNKS: AtomicUsize = AtomicUsize::new(0);
+static AWE_PEAK_CHUNKS: AtomicUsize = AtomicUsize::new(0);
 static AWE_LIVE_PFNS: AtomicUsize = AtomicUsize::new(0);
 static AWE_TOTAL_ALLOCS: AtomicU64 = AtomicU64::new(0);
+static AWE_TOTAL_FREES: AtomicU64 = AtomicU64::new(0);
 static AWE_TOTAL_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static AWE_MMVADS_COLLAPSED: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of 2 MiB AWE arena page-frame accounting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AweStats {
+    pub live_chunks_2mb: usize,
+    pub peak_chunks_2mb: usize,
+    pub live_pfns_4k: usize,
+    pub live_bytes: usize,
+    pub total_allocs: u64,
+    pub total_frees: u64,
+    pub total_fallbacks: u64,
+    pub estimated_mmvads_collapsed: u64,
+}
+
+#[allow(dead_code)]
+pub(crate) fn awe_stats_snapshot() -> AweStats {
+    let live_pfns_4k = AWE_LIVE_PFNS.load(Ordering::Acquire);
+    AweStats {
+        live_chunks_2mb: AWE_LIVE_CHUNKS.load(Ordering::Acquire),
+        peak_chunks_2mb: AWE_PEAK_CHUNKS.load(Ordering::Acquire),
+        live_pfns_4k,
+        live_bytes: live_pfns_4k.saturating_mul(AWE_4K_PAGE),
+        total_allocs: AWE_TOTAL_ALLOCS.load(Ordering::Acquire),
+        total_frees: AWE_TOTAL_FREES.load(Ordering::Acquire),
+        total_fallbacks: AWE_TOTAL_FALLBACKS.load(Ordering::Acquire),
+        estimated_mmvads_collapsed: AWE_MMVADS_COLLAPSED.load(Ordering::Acquire),
+    }
+}
+
+/// Pure eligibility gate for 2 MiB AWE physical section allocations.
+/// - `Off`: never eligible.
+/// - `On`: all non-alias-pool allocations when probe succeeded and no fallback latched.
+/// - `Auto`: eligible `>= 2 MiB` (`>= 32 * 64 KiB`) non-alias-pool allocations once
+///   `SeLockMemoryPrivilege` and the 2 MiB AWE probe succeed.
+fn awe_should_back_pages(
+    mode: AweMode,
+    available: bool,
+    failed: bool,
+    is_alias_pool: bool,
+    pages_64k: usize,
+) -> bool {
+    if !available || failed || is_alias_pool || pages_64k == 0 || pages_64k > MAX_AWE_PAGES_64K {
+        return false;
+    }
+    match mode {
+        AweMode::Off => false,
+        AweMode::On => true,
+        AweMode::Auto => pages_64k >= AWE_64K_PER_2MB,
+    }
+}
+
+/// Pure eligibility gate for `MEM_RESERVE | MEM_PHYSICAL` AWE reservations.
+fn awe_should_back_reservation(mode: AweMode, available: bool, failed: bool, size: usize) -> bool {
+    if !available || failed || size < PAGE || !size.is_multiple_of(PAGE) {
+        return false;
+    }
+    match mode {
+        AweMode::Off => false,
+        AweMode::On => true,
+        AweMode::Auto => size >= AWE_2MB_BYTES && size.is_multiple_of(AWE_2MB_BYTES),
+    }
+}
+
+/// Computes how many 64 KiB `MMVAD`s are collapsed into 2 MiB AWE chunks for `pages_64k` pages.
+fn awe_mmvads_saved(pages_64k: usize) -> usize {
+    let chunks_2mb = pages_64k.div_ceil(AWE_64K_PER_2MB);
+    pages_64k.saturating_sub(chunks_2mb)
+}
 
 fn load_awe_api() -> Result<AweApi, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
@@ -595,7 +668,7 @@ fn awe_api() -> Option<AweApi> {
                 );
             } else {
                 tracing::info!(
-                    "xmem: AWE 2 MiB probe succeeded; auto keeps MEM_LARGE_PAGES / 64 KiB section views for watch/alias safety (set LARP_XMEM_AWE=1 to opt in)"
+                    "xmem: LARP_XMEM_AWE=auto active (SeLockMemoryPrivilege present; >=2 MiB physical sections backed by 2 MiB AWE arena, watch/MEM_COMMIT caveat applies)"
                 );
             }
             Some(api)
@@ -623,10 +696,31 @@ pub(crate) fn awe_available() -> bool {
     awe_api().is_some()
 }
 
-/// Returns `true` iff the real `MEM_PHYSICAL` AWE arena should back new
-/// `PAGES_64K` reservations and non-alias-pool `XMemAllocatePhysicalPages` calls.
+/// Returns `true` iff a non-alias-pool `XMemAllocatePhysicalPages` call of `n`
+/// 64 KiB pages should allocate from the 2 MiB AWE arena.
+fn awe_arena_active_for_pages(n: usize) -> bool {
+    let mode = awe_mode();
+    if mode == AweMode::Off || AWE_RESERVATION_FAILED.load(Ordering::Acquire) {
+        return false;
+    }
+    awe_should_back_pages(mode, awe_available(), false, false, n)
+}
+
+/// Returns `true` iff a placeholder reservation of `size` bytes should use
+/// `MEM_RESERVE | MEM_PHYSICAL` so `MapUserPhysicalPagesScatter` can map AWE pages.
+fn awe_arena_active_for_reservation(size: usize) -> bool {
+    let mode = awe_mode();
+    if mode == AweMode::Off || AWE_RESERVATION_FAILED.load(Ordering::Acquire) {
+        return false;
+    }
+    awe_should_back_reservation(mode, awe_available(), false, size)
+}
+
+/// Returns `true` iff any AWE scatter-map reservation could be live in this process.
 fn awe_arena_active() -> bool {
-    awe_mode() == AweMode::On && !AWE_RESERVATION_FAILED.load(Ordering::Acquire) && awe_available()
+    awe_mode() != AweMode::Off
+        && !AWE_RESERVATION_FAILED.load(Ordering::Acquire)
+        && awe_available()
 }
 
 fn probe_awe_2mb() -> Result<AweApi, String> {
@@ -738,7 +832,8 @@ impl AweChunk {
             ));
         }
         let mapped_va = (0..pages_64k).map(|_| AtomicUsize::new(0)).collect();
-        AWE_LIVE_CHUNKS.fetch_add(1, Ordering::Relaxed);
+        let live = AWE_LIVE_CHUNKS.fetch_add(1, Ordering::Relaxed) + 1;
+        AWE_PEAK_CHUNKS.fetch_max(live, Ordering::Relaxed);
         AWE_LIVE_PFNS.fetch_add(pfn_count, Ordering::Relaxed);
         Ok(Self {
             pfns: pfns.into_boxed_slice(),
@@ -749,17 +844,29 @@ impl AweChunk {
     }
 
     #[cfg(test)]
+    fn from_fake_pfns_with_free(
+        pfns: Vec<usize>,
+        pages_64k: usize,
+        free_fn: FreeUserPhysFn,
+    ) -> Self {
+        let mapped_va = (0..pages_64k).map(|_| AtomicUsize::new(0)).collect();
+        let live = AWE_LIVE_CHUNKS.fetch_add(1, Ordering::Relaxed) + 1;
+        AWE_PEAK_CHUNKS.fetch_max(live, Ordering::Relaxed);
+        AWE_LIVE_PFNS.fetch_add(pfns.len(), Ordering::Relaxed);
+        Self {
+            pfns: pfns.into_boxed_slice(),
+            mapped_va,
+            free_fn,
+            pages_64k,
+        }
+    }
+
+    #[cfg(test)]
     fn from_fake_pfns(pfns: Vec<usize>, pages_64k: usize) -> Self {
         unsafe extern "system" fn noop_free(_: HANDLE, _: *mut usize, _: *mut usize) -> BOOL {
             1
         }
-        let mapped_va = (0..pages_64k).map(|_| AtomicUsize::new(0)).collect();
-        Self {
-            pfns: pfns.into_boxed_slice(),
-            mapped_va,
-            free_fn: noop_free,
-            pages_64k,
-        }
+        Self::from_fake_pfns_with_free(pfns, pages_64k, noop_free)
     }
 
     fn pfns_for_page(&self, page_index: usize) -> Option<&[usize]> {
@@ -811,6 +918,7 @@ impl Drop for AweChunk {
         }
         atomic_sub_sat(&AWE_LIVE_CHUNKS, 1);
         atomic_sub_sat(&AWE_LIVE_PFNS, expected);
+        AWE_TOTAL_FREES.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -952,15 +1060,14 @@ fn virtual_alloc_aligned(
     } else {
         kind & !(PAGES_2M | PAGES_64K_BIT)
     };
-    // Opt-in 2 MiB AWE (`LARP_XMEM_AWE=1`): reserve `MEM_RESERVE | MEM_PHYSICAL`
+    // 2 MiB AWE (`LARP_XMEM_AWE=1`, or `auto` on `>= 2 MiB` aligned reservations
+    // when `SeLockMemoryPrivilege` is granted): reserve `MEM_RESERVE | MEM_PHYSICAL`
     // (`PAGE_READWRITE`) instead of placeholders so `MapUserPhysicalPagesScatter`
-    // collapses ~98k 64 KiB `MMVAD`s into 1 `MMVAD` per reservation.
+    // collapses ~98k 64 KiB `MMVAD`s into `< 1k` `MMVAD`s.
     let use_awe = placeholder
         && base.is_null()
         && kind & MEM_REPLACE_PLACEHOLDER == 0
-        && size >= PAGE
-        && size.is_multiple_of(PAGE)
-        && awe_arena_active();
+        && awe_arena_active_for_reservation(size);
     let mut used_awe = use_awe;
     if on_demand {
         kind &= !MEM_COMMIT;
@@ -1403,10 +1510,10 @@ const PAGE: usize = 64 << 10;
 /// A section, and which of its pages are committed (a bit each, in order;
 /// `commit`; all of them from the start in a section committed whole): once
 /// committed through any view, a page is committed for all.
-/// Then its bytes, which of its places hold a page, whether it is the
-/// alias pool's ([`alias_pool_pages`]), and whether it was requested with
-/// GPU-optimal bandwidth (`flags & 0x200 != 0`).
-struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, bool, bool);
+/// Then its bytes, which of its places hold a page, and whether it is the
+/// alias pool's ([`alias_pool_pages`]). (Per-page GPU-optimal bandwidth is
+/// tracked on [`Page::gpu_optimal`].)
+struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, bool);
 
 /// Tries of a page's commit the host refused in a fault handler, again,
 /// after a yield each: a free on another thread meanwhile gives commit back.
@@ -2084,12 +2191,14 @@ fn try_allocate_awe_pages(flags: u64, n: usize, pages: *mut usize) -> Option<()>
         PHYS_PAGES_GPU_OPT.fetch_add(n, Ordering::Relaxed);
     }
     let allocs = AWE_TOTAL_ALLOCS.fetch_add(1, Ordering::Relaxed) + 1;
+    AWE_MMVADS_COLLAPSED.fetch_add(awe_mmvads_saved(n) as u64, Ordering::Relaxed);
     if allocs == 1 {
         tracing::info!(
             pages_64k = n,
             chunks_2mb = num_chunks,
             pfns_4k = total_pfns,
-            "xmem: allocated first 2 MiB AWE physical-page arena (LARP_XMEM_AWE=1)"
+            mmvads_saved = awe_mmvads_saved(n),
+            "xmem: allocated first 2 MiB AWE physical-page arena (LARP_XMEM_AWE)"
         );
     }
     Some(())
@@ -2436,15 +2545,12 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         return 0;
     };
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    if !pool && awe_arena_active() {
+    if !pool && awe_arena_active_for_pages(n) {
         if let Some(()) = try_allocate_awe_pages(flags, n, pages) {
             return 1;
         }
         // Latch fallback so future reservations and allocations stay homogeneous on `Section`.
         AWE_RESERVATION_FAILED.store(true, Ordering::Release);
-    } else if !pool {
-        // Probe once when `LARP_XMEM_AWE=auto` (no-op when `0`).
-        let _ = awe_available();
     }
     let make = |chunk_bytes: usize, kind: u32| {
         // SAFETY: plain section creation.
@@ -2547,7 +2653,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         let committed = (0..c_pages.div_ceil(64))
             .map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 }))
             .collect();
-        let section = Arc::new(Section(handle, committed, c_bytes, Mutex::default(), pool, gpu_optimal));
+        let section = Arc::new(Section(handle, committed, c_bytes, Mutex::default(), pool));
         chunks.push((section, c_pages));
         rem -= c_pages;
     }
@@ -5318,5 +5424,80 @@ mod working_set_tests {
 
         // Direct probe must never panic regardless of whether SeLockMemoryPrivilege is held.
         let _ = probe_awe_2mb();
+    }
+
+    #[test]
+    fn awe_auto_eligibility_fallback_accounting_and_free_teardown() {
+        // `Off` never activates; `On` activates non-pool sizes; `Auto` activates >= 2 MiB only.
+        assert!(!awe_should_back_pages(AweMode::Off, true, false, false, 64));
+        assert!(!awe_should_back_pages(AweMode::Auto, false, false, false, 64));
+        assert!(!awe_should_back_pages(AweMode::Auto, true, true, false, 64));
+        assert!(!awe_should_back_pages(AweMode::Auto, true, false, true, 64));
+        assert!(!awe_should_back_pages(AweMode::Auto, true, false, false, 31));
+        assert!(awe_should_back_pages(AweMode::Auto, true, false, false, 32));
+        assert!(awe_should_back_pages(AweMode::Auto, true, false, false, 1024));
+        assert!(awe_should_back_pages(AweMode::On, true, false, false, 1));
+        assert!(!awe_should_back_pages(AweMode::On, true, false, false, MAX_AWE_PAGES_64K + 1));
+
+        // Reservation alignment gate: 2 MiB aligned in `Auto`, 64 KiB aligned in `On`.
+        assert!(!awe_should_back_reservation(AweMode::Auto, true, false, PAGE));
+        assert!(!awe_should_back_reservation(AweMode::Auto, true, false, AWE_2MB_BYTES + PAGE));
+        assert!(awe_should_back_reservation(AweMode::Auto, true, false, AWE_2MB_BYTES));
+        assert!(awe_should_back_reservation(AweMode::Auto, true, false, 4 * AWE_2MB_BYTES));
+        assert!(awe_should_back_reservation(AweMode::On, true, false, PAGE));
+        assert!(!awe_should_back_reservation(AweMode::On, true, false, PAGE + 1));
+
+        // 98,304 x 64 KiB (6 GiB) collapses to 3,072 x 2 MiB chunks (saving 95,232 MMVADs).
+        assert_eq!(awe_mmvads_saved(32), 31);
+        assert_eq!(awe_mmvads_saved(33), 31);
+        assert_eq!(awe_mmvads_saved(98_304), 95_232);
+
+        // Clean `FreeUserPhysicalPages` teardown & 2 MiB PFN accounting verification.
+        static TEST_FREE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static TEST_FREED_PFNS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn count_free(
+            _: HANDLE,
+            count: *mut usize,
+            pfns: *mut usize,
+        ) -> BOOL {
+            assert!(!count.is_null() && !pfns.is_null());
+            let n = unsafe { *count };
+            TEST_FREE_CALLS.fetch_add(1, Ordering::Relaxed);
+            TEST_FREED_PFNS.fetch_add(n, Ordering::Relaxed);
+            1
+        }
+        let _guard = XMEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = awe_stats_snapshot();
+        let before_calls = TEST_FREE_CALLS.load(Ordering::Relaxed);
+        let before_pfns = TEST_FREED_PFNS.load(Ordering::Relaxed);
+
+        {
+            let chunk_2mb = Arc::new(AweChunk::from_fake_pfns_with_free(
+                (1..=AWE_PFNS_PER_2MB).collect(),
+                AWE_64K_PER_2MB,
+                count_free,
+            ));
+            let mid = awe_stats_snapshot();
+            assert_eq!(mid.live_chunks_2mb, before.live_chunks_2mb + 1);
+            assert_eq!(mid.live_pfns_4k, before.live_pfns_4k + AWE_PFNS_PER_2MB);
+            assert_eq!(mid.live_bytes, (before.live_pfns_4k + AWE_PFNS_PER_2MB) * AWE_4K_PAGE);
+            assert!(mid.peak_chunks_2mb >= mid.live_chunks_2mb);
+            drop(chunk_2mb);
+        }
+
+        let after = awe_stats_snapshot();
+        assert_eq!(after.live_chunks_2mb, before.live_chunks_2mb);
+        assert_eq!(after.live_pfns_4k, before.live_pfns_4k);
+        assert_eq!(after.total_frees, before.total_frees + 1);
+        assert_eq!(TEST_FREE_CALLS.load(Ordering::Relaxed), before_calls + 1);
+        assert_eq!(TEST_FREED_PFNS.load(Ordering::Relaxed), before_pfns + AWE_PFNS_PER_2MB);
+
+        // Fallback path: when SeLockMemoryPrivilege is absent on this host, `XMemAllocatePhysicalPages`
+        // falls back cleanly to standard section backing with zero errors.
+        let mut count = AWE_64K_PER_2MB;
+        let mut pages = vec![0usize; count];
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 1);
+        assert_eq!(count, AWE_64K_PER_2MB);
+        assert_eq!(XMemFreePhysicalPages(count, pages.as_ptr()), 1);
     }
 }
