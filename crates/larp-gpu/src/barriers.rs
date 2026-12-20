@@ -2186,14 +2186,97 @@ fn exact_srv_layout() -> bool {
     on
 }
 
+/// Bitmask of concrete + umbrella `D3D12_BARRIER_SYNC` bits compatible with at
+/// least one concrete bit set in `access` (Microsoft DirectX Enhanced Barriers
+/// spec "Access Bits Barrier Sync Compatibility", reverse direction required by
+/// D3D12 debug layer `id=1331`). Callers only invoke this for concrete `access`
+/// (neither `ACCESS_COMMON` nor `ACCESS_NO_ACCESS`).
+#[inline(always)]
+const fn compatible_sync_for_access(access: u32) -> u32 {
+    const VS_ACC: u32 = ACCESS_VERTEX_BUFFER
+        | ACCESS_CONSTANT_BUFFER
+        | ACCESS_SHADER_RESOURCE
+        | ACCESS_UNORDERED_ACCESS
+        | ACCESS_STREAM_OUTPUT
+        | ACCESS_RTAS_READ;
+    const PS_ACC: u32 = ACCESS_CONSTANT_BUFFER
+        | ACCESS_SHADER_RESOURCE
+        | ACCESS_UNORDERED_ACCESS
+        | ACCESS_SHADING_RATE_SOURCE
+        | ACCESS_RTAS_READ;
+    const CS_RT_ACC: u32 =
+        ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS | ACCESS_RTAS_READ;
+    const DS_ACC: u32 = ACCESS_DEPTH_STENCIL_READ | ACCESS_DEPTH_STENCIL_WRITE;
+    const COPY_ACC: u32 = ACCESS_COPY_SOURCE | ACCESS_COPY_DEST;
+    const RESOLVE_ACC: u32 = ACCESS_RESOLVE_SOURCE | ACCESS_RESOLVE_DEST;
+    const BUILD_RTAS_ACC: u32 = ACCESS_RTAS_READ
+        | ACCESS_RTAS_WRITE
+        | ACCESS_SHADER_RESOURCE
+        | ACCESS_UNORDERED_ACCESS
+        | ACCESS_CONSTANT_BUFFER;
+    const COPY_RTAS_ACC: u32 = ACCESS_RTAS_READ | ACCESS_RTAS_WRITE;
+    const DRAW_ACC: u32 = ACCESS_INDEX_BUFFER | VS_ACC | PS_ACC | DS_ACC | ACCESS_RENDER_TARGET;
+    const ALL_SHADING_ACC: u32 = VS_ACC | PS_ACC | CS_RT_ACC;
+    const NON_PIXEL_ACC: u32 = VS_ACC | CS_RT_ACC;
+
+    let mut mask = 0u32;
+    if access & ACCESS_INDEX_BUFFER != 0 {
+        mask |= SYNC_INDEX_INPUT;
+    }
+    if access & VS_ACC != 0 {
+        mask |= SYNC_VERTEX_SHADING;
+    }
+    if access & PS_ACC != 0 {
+        mask |= SYNC_PIXEL_SHADING;
+    }
+    if access & DS_ACC != 0 {
+        mask |= SYNC_DEPTH_STENCIL;
+    }
+    if access & ACCESS_RENDER_TARGET != 0 {
+        mask |= SYNC_RENDER_TARGET;
+    }
+    if access & CS_RT_ACC != 0 {
+        mask |= SYNC_COMPUTE_SHADING | SYNC_RAYTRACING;
+    }
+    if access & COPY_ACC != 0 {
+        mask |= SYNC_COPY;
+    }
+    if access & RESOLVE_ACC != 0 {
+        mask |= SYNC_RESOLVE;
+    }
+    if access & ACCESS_INDIRECT_ARGUMENT != 0 {
+        mask |= SYNC_EXECUTE_INDIRECT;
+    }
+    if access & ACCESS_UNORDERED_ACCESS != 0 {
+        mask |= SYNC_CLEAR_UAV;
+    }
+    if access & BUILD_RTAS_ACC != 0 {
+        mask |= SYNC_BUILD_RTAS;
+    }
+    if access & COPY_RTAS_ACC != 0 {
+        mask |= SYNC_COPY_RTAS;
+    }
+    if access & DRAW_ACC != 0 {
+        mask |= SYNC_DRAW;
+    }
+    if access & ALL_SHADING_ACC != 0 {
+        mask |= SYNC_ALL_SHADING;
+    }
+    if access & NON_PIXEL_ACC != 0 {
+        mask |= SYNC_NON_PIXEL_SHADING;
+    }
+    mask
+}
+
 /// Whether D3D12 accepts a texture entry's `(sync, access)` pair on one side
 /// in layout `layout_side`. `SYNC_NONE` requires `ACCESS_NO_ACCESS` (`id=1417`);
 /// `SYNC_ALL` and `SYNC_SPLIT` must stand alone; `ACCESS_NO_ACCESS` on a
 /// waiting side requires `LAYOUT_UNDEFINED` (`id=1331`); `LAYOUT_UNDEFINED`
-/// rejects non-`NO_ACCESS` waiting sides; and every concrete access bit
-/// requires a sync scope that produces it (Microsoft's "Access Bits Barrier
-/// Sync Compatibility"). Adapted from `Larp-Lite` / `L3-vibox` `f1ec81e7`
-/// (GPL-3.0-or-later).
+/// rejects non-`NO_ACCESS` waiting sides; and compatibility is enforced
+/// **bidirectionally** (every concrete access bit requires a matching sync scope
+/// AND every concrete sync bit must be compatible with at least one access bit —
+/// Microsoft's "Access Bits Barrier Sync Compatibility", `id=1331`).
+/// Adapted from `Larp-Lite` / `L3-vibox` `f1ec81e7` (GPL-3.0-or-later).
 #[inline(always)]
 fn pair_legal(sync: u32, access: u32, layout_side: u32) -> bool {
     if sync == SYNC_NONE {
@@ -2218,6 +2301,12 @@ fn pair_legal(sync: u32, access: u32, layout_side: u32) -> bool {
     }
     if access == ACCESS_COMMON {
         return true;
+    }
+    // Reverse check (D3D12 id=1331): every sync bit must match at least one
+    // access bit (e.g. SYNC_COPY is illegal when AccessAfter is only
+    // DEPTH_STENCIL_READ | SHADER_RESOURCE).
+    if sync & !compatible_sync_for_access(access) != 0 {
+        return false;
     }
     const SHADER_SYNC: u32 =
         SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING | SYNC_RAYTRACING;
@@ -3215,13 +3304,18 @@ fn depth_written_textures(
     discard_enter: bool,
 ) -> [Texture; 2] {
     let write = LAYOUT_DEPTH_STENCIL_WRITE;
-    let before_sync = SYNC_ALL_SHADING | SYNC_DEPTH_STENCIL | SYNC_COPY;
-    // D3D12 Enhanced Barriers layout compatibility: LAYOUT_COMMON permits
-    // SRV/copy accesses (not UNORDERED_ACCESS; depth textures have no UAV).
+    // D3D12 Enhanced Barriers layout & sync/access compatibility: LAYOUT_COMMON
+    // on a depth texture permits SRV/copy accesses (not UAV or depth-stencil),
+    // so its concrete sync mask must be `SYNC_ALL_SHADING | SYNC_COPY` (never
+    // `SYNC_DEPTH_STENCIL`, which fails `id=1331` without `DEPTH_STENCIL_*`
+    // access). On `LAYOUT_UNDEFINED` discard entry (`ACCESS_NO_ACCESS`), all
+    // prior depth/shading/copy work may be awaited legally.
+    let common_sync = SYNC_ALL_SHADING | SYNC_COPY;
+    let discard_sync = SYNC_ALL_SHADING | SYNC_DEPTH_STENCIL | SYNC_COPY;
     let before_access = ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE | ACCESS_COPY_DEST;
     let enter = if discard_enter {
         Texture {
-            sync: [before_sync, SYNC_DEPTH_STENCIL],
+            sync: [discard_sync, SYNC_DEPTH_STENCIL],
             access: [ACCESS_NO_ACCESS, ACCESS_DEPTH_STENCIL_WRITE],
             layout: [LAYOUT_UNDEFINED, write],
             resource,
@@ -3230,7 +3324,7 @@ fn depth_written_textures(
         }
     } else {
         Texture {
-            sync: [before_sync, SYNC_DEPTH_STENCIL],
+            sync: [common_sync, SYNC_DEPTH_STENCIL],
             access: [before_access, ACCESS_DEPTH_STENCIL_WRITE],
             layout: [LAYOUT_COMMON, write],
             resource,
@@ -3239,7 +3333,7 @@ fn depth_written_textures(
         }
     };
     let back = Texture {
-        sync: [SYNC_DEPTH_STENCIL, before_sync],
+        sync: [SYNC_DEPTH_STENCIL, common_sync],
         access: [ACCESS_DEPTH_STENCIL_WRITE, before_access],
         layout: [write, LAYOUT_COMMON],
         resource,
@@ -12351,7 +12445,18 @@ mod device_copy_source_tests {
         assert!(pair_legal(SYNC_EXECUTE_INDIRECT, ACCESS_INDIRECT_ARGUMENT, LAYOUT_GENERIC_READ));
         assert!(!pair_legal(SYNC_COPY, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE));
         assert!(pair_legal(SYNC_DRAW, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE));
-        assert!(pair_legal(SYNC_ALL_SHADING | SYNC_COPY, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE));
+        // Reverse sync->access check (D3D12 id=1331): stray SYNC_COPY without COPY_* access is illegal!
+        assert!(!pair_legal(SYNC_ALL_SHADING | SYNC_COPY, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE));
+        assert!(!pair_legal(
+            SYNC_DEPTH_STENCIL | SYNC_PIXEL_SHADING | SYNC_COPY,
+            ACCESS_DEPTH_STENCIL_READ | ACCESS_SHADER_RESOURCE,
+            LAYOUT_DIRECT_GENERIC_READ
+        ));
+        assert!(pair_legal(
+            SYNC_ALL_SHADING | SYNC_COPY,
+            ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
+            LAYOUT_GENERIC_READ
+        ));
         assert!(!pair_legal(SYNC_COPY, ACCESS_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS));
         assert!(pair_legal(SYNC_CLEAR_UAV, ACCESS_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS));
         assert!(!pair_legal(SYNC_COPY, ACCESS_CONSTANT_BUFFER, LAYOUT_COMMON));
@@ -12541,7 +12646,8 @@ mod device_copy_source_tests {
         assert!(depth_written_discard_enter(1, WHOLE));
 
         let common_acc = ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE | ACCESS_COPY_DEST;
-        let common_sync = SYNC_ALL_SHADING | SYNC_DEPTH_STENCIL | SYNC_COPY;
+        let common_sync = SYNC_ALL_SHADING | SYNC_COPY;
+        let discard_sync = SYNC_ALL_SHADING | SYNC_DEPTH_STENCIL | SYNC_COPY;
         let [write, back] = depth_written_textures(std::ptr::null_mut(), WHOLE, false);
         assert_eq!(write.layout, [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE]);
         assert_eq!(back.layout, [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_COMMON]);
@@ -12567,7 +12673,7 @@ mod device_copy_source_tests {
         let [discard, back_d] = depth_written_textures(std::ptr::null_mut(), [0, 1, 0, 1, 0, 1], true);
         assert_eq!(discard.layout, [LAYOUT_UNDEFINED, LAYOUT_DEPTH_STENCIL_WRITE]);
         assert_eq!(discard.access, [ACCESS_NO_ACCESS, ACCESS_DEPTH_STENCIL_WRITE]);
-        assert_eq!(discard.sync, [common_sync, SYNC_DEPTH_STENCIL]);
+        assert_eq!(discard.sync, [discard_sync, SYNC_DEPTH_STENCIL]);
         for b in [discard, back_d] {
             for i in 0..2 {
                 assert!(pair_legal(b.sync[i], b.access[i], b.layout[i]));
