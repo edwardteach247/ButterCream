@@ -104,6 +104,11 @@ pub fn pipelines_dir(cache_dir: &Path) -> PathBuf {
 
 /// The crash marker's file name in the cache.
 const MARKER_FILE: &str = "safe-mode.marker";
+/// Clean-room 3-launch hang/crash circuit-breaker streak file (`CR-8`).
+const STREAK_FILE: &str = "safe-mode.streak";
+/// Consecutive uncleaned launches of the exact same executable before escalating
+/// automatically to strict Safe Mode (`CR-8`).
+pub const CIRCUIT_BREAKER_LIMIT: u32 = 3;
 
 /// The identity of the executable a crash marker belongs to: its path, size
 /// and modification time. An update that changes any of them makes an older
@@ -190,6 +195,48 @@ pub fn marker_path(cache_dir: &Path) -> PathBuf {
     cache_dir.join(MARKER_FILE)
 }
 
+/// The streak counter's path in the cache (`CR-8`).
+pub fn streak_path(cache_dir: &Path) -> PathBuf {
+    cache_dir.join(STREAK_FILE)
+}
+
+fn streak_text(exe: &Executable, count: u32) -> Option<String> {
+    let base = marker_text(exe)?;
+    Some(format!("{base}streak={count}\n"))
+}
+
+fn parse_streak(text: &str) -> Option<(Executable, u32)> {
+    let mut lines = text.lines();
+    if lines.next()? != "larp-safe-mode-marker=1" {
+        return None;
+    }
+    let (mut path, mut size, mut modified, mut count) = (None, None, None, None);
+    for line in lines.filter(|l| !l.is_empty()) {
+        let (key, value) = line.split_once('=')?;
+        match key {
+            "path" if path.is_none() => path = Some(PathBuf::from(value)),
+            "size" if size.is_none() => size = Some(value.parse::<u64>().ok()?),
+            "modified" if modified.is_none() => {
+                modified = Some(if value == "none" {
+                    None
+                } else {
+                    Some(value.parse::<u128>().ok()?)
+                });
+            }
+            "streak" if count.is_none() => count = Some(value.parse::<u32>().ok()?),
+            _ => return None,
+        }
+    }
+    Some((
+        Executable {
+            path: path?,
+            size: size?,
+            modified: modified?,
+        },
+        count?,
+    ))
+}
+
 /// A crash marker for one executable in a cache. Written before the title
 /// starts and removed when `run` returns; a process that is killed leaves
 /// it, and the next start of the same executable asks for one Safe Mode
@@ -197,6 +244,7 @@ pub fn marker_path(cache_dir: &Path) -> PathBuf {
 #[derive(Clone)]
 pub struct CrashMarker {
     path: PathBuf,
+    streak_file: PathBuf,
     exe: Executable,
 }
 
@@ -206,8 +254,35 @@ impl CrashMarker {
     pub fn new(cache_dir: &Path, exe: &Path) -> Option<Self> {
         Executable::of(exe).ok().map(|exe| Self {
             path: marker_path(cache_dir),
+            streak_file: streak_path(cache_dir),
             exe,
         })
+    }
+
+    /// Reads and advances the uncleaned-launch streak when `previous_crash` is
+    /// true (`CR-8`). Returns `(streak_count, tripped_strict)` where
+    /// `tripped_strict` is true at [`CIRCUIT_BREAKER_LIMIT`] consecutive
+    /// uncleaned launches of this exact executable. Any executable change or
+    /// corrupt file resets the streak cleanly.
+    pub fn note_launch_outcome(&self, previous_crash: bool) -> (u32, bool) {
+        if !previous_crash {
+            self.clear_streak();
+            return (0, false);
+        }
+        let prior = std::fs::read_to_string(&self.streak_file)
+            .ok()
+            .and_then(|text| parse_streak(&text))
+            .filter(|(prev_exe, _)| *prev_exe == self.exe)
+            .map_or(0, |(_, count)| count);
+        let next = prior.saturating_add(1);
+        if let Some(text) = streak_text(&self.exe, next) {
+            let _ = write_atomic(&self.streak_file, &text);
+        }
+        (next, next >= CIRCUIT_BREAKER_LIMIT)
+    }
+
+    fn clear_streak(&self) {
+        let _ = std::fs::remove_file(&self.streak_file);
     }
 
     /// Takes the marker a previous run may have left. `true` only when it
@@ -220,7 +295,7 @@ impl CrashMarker {
             return false;
         };
         let current = parse_marker(&text).is_some_and(|previous| previous == self.exe);
-        self.clear();
+        self.remove_marker_file();
         current
     }
 
@@ -258,6 +333,11 @@ impl CrashMarker {
     /// cleanup after `run` returns. Removing a marker that is already gone
     /// is not an error.
     pub fn clear(&self) {
+        self.clear_streak();
+        self.remove_marker_file();
+    }
+
+    fn remove_marker_file(&self) {
         match std::fs::remove_file(&self.path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -880,6 +960,7 @@ mod tests {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("safe-mode-marker-never-made");
         let marker = CrashMarker {
             path: marker_path(&dir),
+            streak_file: streak_path(&dir),
             exe: Executable {
                 path: PathBuf::from("game.exe"),
                 size: 1,
@@ -897,5 +978,43 @@ mod tests {
         let text = banner(&plan);
         assert!(text.contains("previous run"), "{text}");
         assert!(text.contains("crash marker"), "{text}");
+    }
+
+    #[test]
+    fn circuit_breaker_trips_at_three_consecutive_uncleaned_launches() {
+        let dir = Scratch::new("breaker");
+        let exe_path = dir.path().join("game.exe");
+        std::fs::write(&exe_path, b"exe-v1").unwrap();
+        let marker = CrashMarker::new(dir.path(), &exe_path).unwrap();
+
+        // Launch 1 crashes
+        marker.arm();
+        assert!(marker.take_previous());
+        assert_eq!(marker.note_launch_outcome(true), (1, false));
+        // Launch 2 crashes
+        marker.arm();
+        assert!(marker.take_previous());
+        assert_eq!(marker.note_launch_outcome(true), (2, false));
+        // Launch 3 crashes -> trips strict Safe Mode circuit breaker
+        marker.arm();
+        assert!(marker.take_previous());
+        assert_eq!(marker.note_launch_outcome(true), (3, true));
+        // Clean exit resets streak
+        marker.clear();
+        assert_eq!(marker.note_launch_outcome(false), (0, false));
+        assert!(!streak_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn circuit_breaker_resets_when_executable_changes() {
+        let dir = Scratch::new("breaker-exe");
+        let exe_path = dir.path().join("game.exe");
+        std::fs::write(&exe_path, b"exe-v1").unwrap();
+        let m1 = CrashMarker::new(dir.path(), &exe_path).unwrap();
+        assert_eq!(m1.note_launch_outcome(true), (1, false));
+        assert_eq!(m1.note_launch_outcome(true), (2, false));
+        std::fs::write(&exe_path, b"exe-v2-updated").unwrap();
+        let m2 = CrashMarker::new(dir.path(), &exe_path).unwrap();
+        assert_eq!(m2.note_launch_outcome(true), (1, false));
     }
 }
