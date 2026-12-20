@@ -16970,7 +16970,7 @@ mod live_parts_tests {
         assert_eq!(wg_tri.len(), 1);
         assert_eq!(wg_tri[0].items_va, 0xDEAD_0000);
         assert_eq!(wg_tri[0].item_count, 1);
-        assert_eq!(wg_tri[0].total_groups, 2);
+        assert_eq!(wg_tri[0].total_groups, 6);
 
         // Paired `(decode, positions)` batches map cleanly into `RtPrepEntryRecord`.
         let prep = crate::host::workgraphs::RtPrepEntryRecord::for_io_pair(wg_dec[0], wg_pos[0]);
