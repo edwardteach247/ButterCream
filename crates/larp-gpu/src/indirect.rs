@@ -2980,10 +2980,11 @@ pub(crate) const PASS_GATHER_MAX_BUFS: usize = 64;
 const PASS_GATHER_MAX_UPLOAD_WORDS: usize =
     ((MDEI_RING_BYTES / (MDEI_QUADRANTS as u64 * 2)) / 4) as usize;
 
-/// Kill switch for render-pass-boundary hoisted MDEI gathers (`LARP_MDEI_PASS_HOIST`,
-/// default ON when `LARP_MDEI` is active; `0`/`off`/`false`/`no` disables).
+/// Kill switch for render-pass-boundary hoisted MDEI gathers (`LARP_MDEI_PASS_HOIST`:
+/// `legacy` (default) / `prepass` (multi-PSO coalesced strictly before Draw #0) /
+/// `multirun` (deprecated A/B bisection; emits mid-pass gathers) / `0` (off)).
 /// `LARP_MDEI_INLINE` remains strictly default OFF so zero mid-pass Gfx<->Compute
-/// context switches ever occur.
+/// context switches ever occur in `legacy` or `prepass` modes.
 #[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn mdei_pass_hoist_enabled() -> bool {
@@ -3638,6 +3639,13 @@ pub(crate) fn hoist_pass_gathers(
     let ok = record_pass_gather_plan(list, list7, &plan);
     batch.clear();
     ok
+}
+
+/// Fast readiness probe so `draw.rs` `LARP_MDEI_PASS_HOIST=prepass` never defers
+/// indirect draws when the `gather_cs` compute pipeline is unavailable.
+#[inline(always)]
+pub(crate) fn mdei_gather_ready() -> bool {
+    mdei_gather().is_some()
 }
 
 #[cfg(test)]
