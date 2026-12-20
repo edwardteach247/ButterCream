@@ -221,7 +221,71 @@ unsafe impl Send for Ready {}
 // SAFETY: as above.
 unsafe impl Sync for Ready {}
 
+/// Lightweight fallback resources when hardware ray tracing is off (`LARP_HW_RT=0`
+/// or RDNA 2 default-off) and `LARP_EMPTY_TLAS_FALLBACK` allows it (`14-minixs ccf6498`):
+/// a 0-instance empty top-level acceleration structure, a tiny zeroed default-heap
+/// positions-pool UAV buffer, and the zeroed counters UAV buffer (`COUNTS_DWORDS * 4` bytes).
+struct EmptyFallback {
+    empty: ID3D12Resource,
+    empty_gpu: u64,
+    #[allow(dead_code)]
+    pool: ID3D12Resource,
+    pool_gpu: u64,
+    #[allow(dead_code)]
+    counts: ID3D12Resource,
+    counts_gpu: u64,
+}
+
+// SAFETY: D3D12 resources are free-threaded and live for the process lifetime.
+unsafe impl Send for EmptyFallback {}
+// SAFETY: as above.
+unsafe impl Sync for EmptyFallback {}
+
+/// Byte size of the fallback dummy positions-pool UAV buffer (4 KiB; never indexed
+/// because the empty TLAS has 0 instances and commits no hits).
+const FALLBACK_POOL_BYTES: u64 = 4096;
+
+static EMPTY_FALLBACK: OnceLock<Option<EmptyFallback>> = OnceLock::new();
+/// Set once `make_ready` knows hardware ray tracing is disabled (`LARP_HW_RT=0`,
+/// RDNA 2 default-off, or GPU below DXR 1.1), distinct from pre-init `READY.get().is_none()`.
+static DISABLED: AtomicBool = AtomicBool::new(false);
+
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
+
+#[inline]
+fn host_if_ready() -> Option<&'static crate::host::Host> {
+    crate::host::initialized(crate::host::host_cell())
+}
+
+/// Returns `true` once host RT init determined hardware ray tracing is disabled
+/// (`LARP_HW_RT=0`, RDNA 2 default-off, or below DXR 1.1), distinct from pre-init.
+#[inline]
+pub(crate) fn is_disabled() -> bool {
+    DISABLED.load(Ordering::Acquire)
+}
+
+/// Whether hardware ray tracing is disabled or expected to be disabled based on
+/// `LARP_HW_RT` and (if the host device already exists) RDNA 2 default-off.
+/// Never triggers lazy D3D12 device creation.
+pub(crate) fn hw_rt_expected_off() -> bool {
+    if DISABLED.load(Ordering::Acquire) {
+        return true;
+    }
+    let rdna2 = host_if_ready().is_some_and(|h| h.is_amd_rdna2());
+    !hw_rt_enabled_for(parse_hw_rt_env(), rdna2)
+}
+
+#[inline]
+fn empty_fallback() -> Option<&'static EmptyFallback> {
+    EMPTY_FALLBACK.get().and_then(Option::as_ref)
+}
+
+fn empty_backing() -> Option<(&'static ID3D12Resource, u64)> {
+    if let Some(r) = made() {
+        return Some((&r.empty, r.empty_gpu));
+    }
+    empty_fallback().map(|fb| (&fb.empty, fb.empty_gpu))
+}
 
 /// [`Ready`], made at the first ask (from a builder hook, the prebuild's or the structure
 /// memory's detour: no lock of the layer is held there, and making it runs a list of ours);
@@ -263,23 +327,24 @@ fn hw_rt_enabled_for(asked: Option<bool>, rdna2: bool) -> bool {
 }
 
 fn parse_hw_rt_env() -> Option<bool> {
-    std::env::var("LARP_HW_RT").ok().and_then(|v| {
-        match v.trim().to_ascii_lowercase().as_str() {
-            "1" | "on" | "true" | "yes" | "hardware" => Some(true),
-            "0" | "off" | "false" | "no" => Some(false),
-            _ => None,
-        }
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("LARP_HW_RT").ok().and_then(|v| {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "on" | "true" | "yes" | "hardware" => Some(true),
+                "0" | "off" | "false" | "no" => Some(false),
+                _ => None,
+            }
+        })
     })
 }
 
 /// Whether empty-TLAS fallback is enabled when RT is off (`14-minixs ccf6498`:
 /// default OFF on native Windows AMD to avoid 0x887A0006 hangs, ON elsewhere).
-#[allow(dead_code)]
 pub(crate) fn empty_tlas_fallback_enabled_for(asked: Option<bool>, is_amd: bool, on_wine: bool) -> bool {
     asked.unwrap_or(!(is_amd && !on_wine))
 }
 
-#[allow(dead_code)]
 pub(crate) fn parse_empty_tlas_fallback_env() -> Option<bool> {
     std::env::var("LARP_EMPTY_TLAS_FALLBACK").ok().and_then(|v| {
         match v.trim().to_ascii_lowercase().as_str() {
@@ -287,6 +352,93 @@ pub(crate) fn parse_empty_tlas_fallback_env() -> Option<bool> {
             "0" | "off" | "false" | "no" => Some(false),
             _ => None,
         }
+    })
+}
+
+fn query_dxr_tier(device: &ID3D12Device) -> i32 {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+    // SAFETY: a plain query into a struct of its size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS5,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    };
+    if asked.is_ok() { options.RaytracingTier.0 } else { 0 }
+}
+
+fn is_software_host(host: &crate::host::Host) -> bool {
+    use windows::Win32::Graphics::Dxgi::{DXGI_ADAPTER_FLAG_REMOTE, DXGI_ADAPTER_FLAG_SOFTWARE};
+    let skip_flags = (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32;
+    host.adapter()
+        // SAFETY: plain read-only DXGI adapter descriptor query.
+        .and_then(|a| unsafe { a.GetDesc1() }.ok())
+        .is_some_and(|d| (d.Flags & skip_flags) != 0)
+}
+
+fn make_empty_fallback(host: &'static crate::host::Host) -> Option<EmptyFallback> {
+    if is_software_host(host) {
+        tracing::info!("host ray tracing: empty-TLAS fallback skipped (software adapter)");
+        return None;
+    }
+    let is_amd = host.is_amd();
+    let on_wine = crate::host::on_wine();
+    if !empty_tlas_fallback_enabled_for(parse_empty_tlas_fallback_env(), is_amd, on_wine) {
+        tracing::info!(
+            is_amd,
+            on_wine,
+            "host ray tracing: empty-TLAS fallback skipped (Windows AMD RT-off guard; LARP_EMPTY_TLAS_FALLBACK=1 overrides)"
+        );
+        return None;
+    }
+    let tier = query_dxr_tier(&host.device);
+    TIER.store(tier as u64, Ordering::Relaxed);
+    if tier < D3D12_RAYTRACING_TIER_1_1.0 {
+        tracing::info!(
+            tier = format_args!("{}.{}", tier / 10, tier % 10),
+            "host ray tracing: empty-TLAS fallback skipped (GPU below DXR 1.1)"
+        );
+        return None;
+    }
+    let device5 = host.device.cast::<ID3D12Device5>().ok()?;
+    let empty = make_empty_with(host, &device5, false)?;
+    let pool = committed_buffer(
+        host,
+        FALLBACK_POOL_BYTES,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        "ray tracing fallback positions pool",
+    )?;
+    crate::host::name(&pool, || "host ray tracing: fallback positions pool".into());
+    let counts_bytes = u64::from(COUNTS_DWORDS) * 4;
+    let counts = committed_buffer(
+        host,
+        counts_bytes,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        "ray tracing fallback counts",
+    )?;
+    crate::host::name(&counts, || "host ray tracing: fallback counts".into());
+    // SAFETY: live buffers owned by `EmptyFallback` for the process lifetime.
+    let (empty_gpu, pool_gpu, counts_gpu) = unsafe {
+        (
+            empty.GetGPUVirtualAddress(),
+            pool.GetGPUVirtualAddress(),
+            counts.GetGPUVirtualAddress(),
+        )
+    };
+    tracing::info!(
+        tier = format_args!("{}.{}", tier / 10, tier % 10),
+        pool_bytes = FALLBACK_POOL_BYTES,
+        counts_bytes,
+        "host ray tracing: empty-TLAS fallback active (ray-query shaders bound to empty structure)"
+    );
+    Some(EmptyFallback {
+        empty,
+        empty_gpu,
+        pool,
+        pool_gpu,
+        counts,
+        counts_gpu,
     })
 }
 
@@ -316,23 +468,17 @@ fn make_ready() -> Option<Ready> {
         } else {
             tracing::info!("host ray tracing: off (LARP_HW_RT=0)");
         }
+        DISABLED.store(true, Ordering::Release);
+        let _ = EMPTY_FALLBACK.get_or_init(|| make_empty_fallback(host));
         return None;
     }
-    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
-    // SAFETY: a plain query into a struct of its size.
-    let asked = unsafe {
-        host.device.CheckFeatureSupport(
-            D3D12_FEATURE_D3D12_OPTIONS5,
-            (&raw mut options).cast(),
-            size_of_val(&options) as u32,
-        )
-    };
-    let tier = if asked.is_ok() { options.RaytracingTier.0 } else { 0 };
+    let tier = query_dxr_tier(&host.device);
     TIER.store(tier as u64, Ordering::Relaxed);
     tracing::info!(tier = format_args!("{}.{}", tier / 10, tier % 10), "host ray tracing: the device's ray-tracing tier");
     ptlas::note_device(crate::hostcaps::of(&host.device).rt_tier, false);
     if tier < D3D12_RAYTRACING_TIER_1_1.0 {
         tracing::warn!("host ray tracing: needs tier 1.1 (inline ray queries, the tier-1.1 vertex formats)");
+        DISABLED.store(true, Ordering::Release);
         return None;
     }
     let device = host.device.cast::<ID3D12Device5>().ok()?;
@@ -728,6 +874,18 @@ static POS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 /// The empty top level, built on a list of ours and run now.
 fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<ID3D12Resource> {
+    make_empty_with(host, device, true)
+}
+
+/// Builds a 0-instance empty top-level acceleration structure. When `placed` is false
+/// (lightweight RT-off fallback, `14-minixs ccf6498`), allocates committed buffers directly
+/// and executes on a self-contained one-shot queue to avoid creating a 128 MiB `heaps` pool
+/// or re-entering `Host::new_list()` / `Host::execute()`.
+fn make_empty_with(
+    host: &'static crate::host::Host,
+    device: &ID3D12Device5,
+    placed: bool,
+) -> Option<ID3D12Resource> {
     let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
@@ -736,32 +894,110 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
     // SAFETY: plain inputs, no descriptions.
     unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-    let structure = buffer_in(
-        crate::heaps::Kind::CardPinned,
-        info.ResultDataMaxSizeInBytes,
-        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-        "ray tracing structure",
-    )?;
-    let scratch =
-        buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
+    let structure = if placed {
+        buffer_in(
+            crate::heaps::Kind::CardPinned,
+            info.ResultDataMaxSizeInBytes,
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+            "ray tracing structure",
+        )?
+    } else {
+        committed_buffer(
+            host,
+            info.ResultDataMaxSizeInBytes,
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+            "ray tracing structure",
+        )?
+    };
+    let scratch = if placed {
+        buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?
+    } else {
+        committed_buffer(
+            host,
+            info.ScratchDataSizeInBytes.max(256),
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            "ray tracing scratch",
+        )?
+    };
     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
-    let list = host.new_list().ok()?;
-    let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
-    list.mark_gpu_work();
-    // SAFETY: an open list of ours and live buffers.
+    if placed {
+        let list = host.new_list().ok()?;
+        let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
+        list.mark_gpu_work();
+        // SAFETY: an open list of ours and live buffers.
+        unsafe {
+            let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                DestAccelerationStructureData: structure.GetGPUVirtualAddress(),
+                Inputs: inputs,
+                SourceAccelerationStructureData: 0,
+                ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+            };
+            l4.BuildRaytracingAccelerationStructure(&desc, None);
+        }
+        list.keep(&scratch);
+        list.close();
+        host.execute(&[&list]);
+    } else {
+        build_empty_tlas_sync(&host.device, &structure, &scratch, &inputs)?;
+    }
+    Some(structure)
+}
+
+/// Builds an empty top-level acceleration structure on a self-contained one-shot direct queue
+/// and waits for GPU completion before returning (`scratch` stays alive across the wait).
+fn build_empty_tlas_sync(
+    device: &ID3D12Device,
+    structure: &ID3D12Resource,
+    scratch: &ID3D12Resource,
+    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+) -> Option<()> {
+    struct EventHandle(windows::Win32::Foundation::HANDLE);
+    impl Drop for EventHandle {
+        fn drop(&mut self) {
+            // SAFETY: valid event handle returned by `CreateEventW`.
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+
+    // SAFETY: self-contained one-shot queue/allocator/list/fence on a live device; `scratch`
+    // outlives `WaitForSingleObject`.
     unsafe {
+        let queue: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+            .ok()?;
+        let allocator: ID3D12CommandAllocator = device
+            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+            .ok()?;
+        let list: ID3D12GraphicsCommandList4 = device
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+            .ok()?;
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
             DestAccelerationStructureData: structure.GetGPUVirtualAddress(),
-            Inputs: inputs,
+            Inputs: *inputs,
             SourceAccelerationStructureData: 0,
             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
         };
-        l4.BuildRaytracingAccelerationStructure(&desc, None);
+        list.BuildRaytracingAccelerationStructure(&desc, None);
+        list.Close().ok()?;
+        let raw_list: ID3D12CommandList = list.cast().ok()?;
+        queue.ExecuteCommandLists(&[Some(raw_list)]);
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+        let event = EventHandle(
+            windows::Win32::System::Threading::CreateEventW(None, false, false, None).ok()?,
+        );
+        fence.SetEventOnCompletion(1, event.0).ok()?;
+        queue.Signal(&fence, 1).ok()?;
+        let wait = windows::Win32::System::Threading::WaitForSingleObject(
+            event.0,
+            windows::Win32::System::Threading::INFINITE,
+        );
+        (wait == windows::Win32::Foundation::WAIT_OBJECT_0).then_some(())
     }
-    list.keep(&scratch);
-    list.close();
-    host.execute(&[&list]);
-    Some(structure)
 }
 
 /// Bounded free-list of recycled `D3D12_RESOURCE_STATE_UNORDERED_ACCESS`
@@ -1126,6 +1362,87 @@ fn buffer_in(
     };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain creation of a buffer.
+    let r = unsafe {
+        host.device
+            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made)
+    };
+    match r {
+        Ok(()) => made.inspect(|b| {
+            crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, b);
+            crate::host::note_buffer(what, b, size);
+        }),
+        Err(e) => {
+            C[C_NO_MEMORY].fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(error = %e, size, "host ray tracing: no buffer");
+            None
+        }
+    }
+}
+
+/// A committed zero-initialized default-heap UAV buffer in `state`, honoring
+/// enhanced-barrier RTAS flags (`V4-A14`) when creating an acceleration structure.
+#[track_caller]
+fn committed_buffer(
+    host: &crate::host::Host,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    what: &'static str,
+) -> Option<ID3D12Resource> {
+    let width = size.max(256).next_multiple_of(256);
+    let (use_enhanced_rtas, rtas_flags) = rtas_buffer_flags(state, enhanced_barriers());
+    if use_enhanced_rtas
+        && let Ok(device10) = host.device.cast::<ID3D12Device10>()
+    {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc1 = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: width,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: rtas_flags,
+            ..Default::default()
+        };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain enhanced-barrier RTAS buffer creation; falls back to legacy below.
+        let r = unsafe {
+            device10.CreateCommittedResource3(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc1,
+                D3D12_BARRIER_LAYOUT_UNDEFINED,
+                None,
+                None,
+                None,
+                &mut made,
+            )
+        };
+        if r.is_ok()
+            && let Some(b) = made
+        {
+            crate::made::at(what, size);
+            crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, &b);
+            crate::host::note_buffer(what, &b, size);
+            return Some(b);
+        }
+    }
+    crate::made::at(what, size);
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: width,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation of a committed default-heap buffer (zeroed by D3D12).
     let r = unsafe {
         host.device
             .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made)
@@ -3654,6 +3971,12 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         return None;
     }
     let Some(ready) = ready else {
+        if let Some(fb) = empty_fallback() {
+            list.note_rt_read();
+            list.keep(&fb.empty);
+            count(hash, P_BOUND_EMPTY);
+            return Some((fb.empty_gpu, fb.pool_gpu));
+        }
         count(hash, P_DROPPED);
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -4666,9 +4989,9 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     let mut s = heap_slots();
     let s = s.get_or_insert_with(Slots::default);
     let shown = s.built.get(&title).cloned().or_else(|| {
-        made().map(|r| Shown {
-            resource: r.empty.clone(),
-            gpu: r.empty_gpu,
+        empty_backing().map(|(resource, gpu)| Shown {
+            resource: resource.clone(),
+            gpu,
             span: None,
             holds: None,
             build_seq: 0,
@@ -4854,13 +5177,27 @@ thread_local! {
 /// `W8C-4` (`16-darlinglucia 17d4d8f`): single `heap_slots()` acquisition on the steady path
 /// + TLS scratch vectors eliminating 4 per-dispatch heap allocations (without `ready_cached`).
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
-    if made().is_none() || rt_held_back() {
-        count(hash, P_DROPPED);
-        return false;
+    let fallback = if made().is_some() {
+        if rt_held_back() {
+            count(hash, P_DROPPED);
+            return false;
+        }
+        None
+    } else {
+        let Some(fb) = empty_fallback() else {
+            count(hash, P_DROPPED);
+            return false;
+        };
+        Some(fb)
+    };
+    if fallback.is_none() {
+        wait_async_record_top_touch(WAIT_SHOW);
     }
-    wait_async_record_top_touch(WAIT_SHOW);
     list.note_rt_read();
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
+    if let Some(fb) = fallback {
+        list.keep(&fb.empty);
+    }
     let shown = HEAP_STRUCT_SCRATCH.with_borrow_mut(|sc| {
         sc.entries.clear();
         sc.stale.clear();
@@ -4964,7 +5301,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
 #[cfg(feature = "diagnostics")]
 fn heap_counts() -> [u64; 7] {
     let (mut host, mut empty) = (0u64, 0u64);
-    let empty_gpu = made().map(|r| r.empty_gpu);
+    let empty_gpu = empty_backing().map(|(_, gpu)| gpu);
     if let Some(s) = heap_slots().as_ref() {
         for (_, now) in s.by_handle.values() {
             match now {
@@ -4978,14 +5315,18 @@ fn heap_counts() -> [u64; 7] {
     [host, empty, h(H_RETIRED), h(H_RUN), h(H_UNREADY), h(H_DISPATCHES), h(H_NONE_SHOWN)]
 }
 
-/// The pool's address ([`SLOT_POOL`]); `None` before [`Ready`] is made.
+/// The pool's address ([`SLOT_POOL`]); `None` before [`Ready`] or [`EmptyFallback`] is made.
 pub(crate) fn pool() -> Option<u64> {
-    Some(made()?.copies.gpu)
+    made()
+        .map(|r| r.copies.gpu)
+        .or_else(|| empty_fallback().map(|fb| fb.pool_gpu))
 }
 
 /// The host address of the sites' counters (`larp_shader::emit::sites::SLOT_RT_COUNTS`).
 pub(crate) fn counters() -> Option<u64> {
-    made().map(|r| r.counts_gpu)
+    made()
+        .map(|r| r.counts_gpu)
+        .or_else(|| empty_fallback().map(|fb| fb.counts_gpu))
 }
 
 /// A listed program bound with its walks (its translation without queries).
@@ -18326,5 +18667,29 @@ mod live_parts_tests {
         assert!(popped3.pre_frees.is_empty());
         assert_eq!(st.queue.len(), 2);
         assert_eq!(st.queue.front().unwrap().seq, 9);
+    }
+
+    #[test]
+    fn empty_tlas_fallback_policy_matrix() {
+        use crate::rt::empty_tlas_fallback_enabled_for;
+        // Default OFF on native Windows AMD; default ON on NVIDIA/Intel/Wine-RADV.
+        assert!(!empty_tlas_fallback_enabled_for(None, true, false));
+        assert!(empty_tlas_fallback_enabled_for(None, true, true));
+        assert!(empty_tlas_fallback_enabled_for(None, false, false));
+        assert!(empty_tlas_fallback_enabled_for(None, false, true));
+        // Explicit env overrides always win.
+        assert!(empty_tlas_fallback_enabled_for(Some(true), true, false));
+        assert!(!empty_tlas_fallback_enabled_for(Some(false), false, false));
+        assert!(!empty_tlas_fallback_enabled_for(Some(false), true, true));
+    }
+
+    #[test]
+    fn hw_rt_enabled_policy_matrix() {
+        use crate::rt::hw_rt_enabled_for;
+        // Default ON except AMD RDNA 2; explicit env overrides always win.
+        assert!(hw_rt_enabled_for(None, false));
+        assert!(!hw_rt_enabled_for(None, true));
+        assert!(hw_rt_enabled_for(Some(true), true));
+        assert!(!hw_rt_enabled_for(Some(false), false));
     }
 }

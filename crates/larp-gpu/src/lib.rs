@@ -334,6 +334,21 @@ pub use cpus::storage_threads_for_vram;
 pub fn is_uma_if_ready() -> bool {
     host::is_uma_if_ready() || host::uma_opt()
 }
+
+/// Whether host ray tracing init determined hardware ray tracing is disabled
+/// (`LARP_HW_RT=0`, RDNA 2 default-off, or below DXR 1.1), distinct from pre-init.
+#[inline]
+pub fn hw_rt_disabled() -> bool {
+    rt::is_disabled()
+}
+
+/// Whether hardware ray tracing is disabled or expected to be disabled based on
+/// `LARP_HW_RT` and (if the host device already exists) RDNA 2 default-off.
+/// Never triggers lazy D3D12 device creation.
+#[inline]
+pub fn hw_rt_expected_off() -> bool {
+    rt::hw_rt_expected_off()
+}
 /// Records asymmetric dual-CCD L3 physical-core masks for NVIDIA preload workers (`02-larpcity #6307`).
 pub use affinity::set_preload_cores;
 /// Resumable, bounded-duration `LARP_WARM_DRIVER_BLOBS` helpers (`pipeline::blobs`).

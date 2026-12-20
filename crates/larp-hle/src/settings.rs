@@ -1675,6 +1675,7 @@ fn render_scale(def: &Setting, value: Option<f64>) -> Option<(u32, u32)> {
 }
 
 pub unsafe fn applying(block: *mut u8) {
+    LAST_HW_RT_OFF.store(larp_gpu::hw_rt_expected_off(), Ordering::Release);
     // In-game "Vibration & Haptics Strength" slider (`0..=10` at `block+0x230`, #17).
     // SAFETY: the title's 0x6F8-byte settings block.
     let feedback_strength = unsafe { block.add(0x230).cast::<u32>().read_unaligned() };
@@ -1856,13 +1857,14 @@ pub unsafe fn asking(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
     let queued = QUEUED.load(Ordering::Acquire);
+    let hw_rt_off_sync = larp_gpu::hw_rt_expected_off() && !LAST_HW_RT_OFF.load(Ordering::Relaxed);
     let hdr_state = HDR_REFRESH.load(Ordering::Acquire);
     let hdr_due = if hdr_state == HDR_REFRESH_DONE {
         false
     } else {
         hdr_refresh_due(hdr_state, larp_gpu::hdr::active(), larp_gpu::hdr::world_drawn_for())
     };
-    if !queued && !hdr_due {
+    if !queued && !hdr_due && !hw_rt_off_sync {
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -1870,6 +1872,10 @@ pub unsafe fn asking(manager: usize) {
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     let Some(m) = s.manager else { return };
+    let apply_hw_rt_off = s.applied && hw_rt_off_sync;
+    if !queued && !hdr_due && !apply_hw_rt_off {
+        return;
+    }
     // SAFETY: the manager's flag bytes (the caller; offsets of the table).
     let busy = unsafe {
         ((manager + m.pending_flag_at) as *const u8).read() != 0
@@ -1880,6 +1886,9 @@ pub unsafe fn asking(manager: usize) {
         count::held();
         return;
     }
+    if apply_hw_rt_off {
+        LAST_HW_RT_OFF.store(true, Ordering::Release);
+    }
     // Aligned as the title's own blocks; a copy the title only reads.
     let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
     let block = copy.as_mut_ptr().cast::<u8>();
@@ -1889,8 +1898,9 @@ pub unsafe fn asking(manager: usize) {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
     let mut given = Vec::new();
-    let rt_changed = RT_DIRTY.swap(false, Ordering::AcqRel);
-    let gfx_changed = GFX_DIRTY.swap(false, Ordering::AcqRel);
+    let rt_changed = RT_DIRTY.swap(false, Ordering::AcqRel) || apply_hw_rt_off;
+    let gfx_changed = GFX_DIRTY.swap(false, Ordering::AcqRel)
+        || (apply_hw_rt_off && GFX_ULTRA.load(Ordering::Relaxed));
     let external_upscaler = larp_gpu::dlss::external_active();
     let keep_taa = keep_game_taa();
     let mut recalc_draw_scale = false;
@@ -2184,8 +2194,22 @@ fn parse_frame_rate_value(raw: &str) -> Option<f64> {
 /// `0` off (all `rt_*` forced to 0), `1` reduced (`rt_*_shadows` forced to 0), `2` full (default).
 static RT_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 static RT_DIRTY: AtomicBool = AtomicBool::new(false);
+static LAST_HW_RT_OFF: AtomicBool = AtomicBool::new(false);
 static GFX_ULTRA: AtomicBool = AtomicBool::new(false);
 static GFX_DIRTY: AtomicBool = AtomicBool::new(false);
+
+/// Forces effective RT mode to `0` (`off`) whenever hardware ray tracing is off
+/// (`LARP_HW_RT=0` or RDNA 2 default-off) so the title switches off RT passes and
+/// keeps raster shadow backups intact; preserves `user_mode` identically when HW RT is on.
+#[inline]
+const fn effective_rt_mode(user_mode: u8, hw_rt_off: bool) -> u8 {
+    if hw_rt_off { 0 } else { user_mode }
+}
+
+#[inline]
+fn rt_mode_now() -> u8 {
+    effective_rt_mode(RT_MODE.load(Ordering::Relaxed), larp_gpu::hw_rt_expected_off())
+}
 
 /// `graphics = ultra` (`LARP_GRAPHICS=ultra`): holds every quality setting of the
 /// title that has an `ultra` level at `ultra`, and its `rt_*` switches `on`.
@@ -2202,27 +2226,33 @@ fn ultra_for(def: &Setting, gfx_ultra: bool, rt_mode: u8) -> Option<f64> {
     }
     let top = def.choices.last()?;
     (top.text == "ultra"
-        || (def.key.starts_with("rt_") && top.text == "on")
+        || (rt_mode != 0 && def.key.starts_with("rt_") && top.text == "on")
         || def.key == "shadow_alpha_shadow_quality")
         .then_some(top.value)
 }
 
 fn ultra(def: &Setting) -> Option<f64> {
-    ultra_for(def, GFX_ULTRA.load(Ordering::Relaxed), RT_MODE.load(Ordering::Relaxed))
+    ultra_for(def, GFX_ULTRA.load(Ordering::Relaxed), rt_mode_now())
 }
 
-/// Applies the ray-tracing mode override and sun-shadow minimum floor.
-fn floor(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
+/// Applies the ray-tracing mode override and sun-shadow minimum floor for an
+/// explicit effective `rt_mode` (`0` off, `1` reduced, `2` full).
+fn floor_for(key: &str, written: Option<f64>, title: f64, rt_mode: u8) -> Option<f64> {
     const RT_SUN_SHADOWS_MIN: f64 = 1.0;
-    match RT_MODE.load(Ordering::Relaxed) {
+    match rt_mode {
         0 if key.starts_with("rt_") => return Some(0.0),
         1 if key.starts_with("rt_") && key.ends_with("_shadows") => return Some(0.0),
         _ => {}
     }
-    if key == "rt_directional_shadows" && written.unwrap_or(title) < RT_SUN_SHADOWS_MIN {
+    if rt_mode != 0 && key == "rt_directional_shadows" && written.unwrap_or(title) < RT_SUN_SHADOWS_MIN {
         return Some(RT_SUN_SHADOWS_MIN);
     }
     written
+}
+
+/// Applies the ray-tracing mode override and sun-shadow minimum floor.
+fn floor(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
+    floor_for(key, written, title, rt_mode_now())
 }
 
 #[cfg(test)]
@@ -2231,22 +2261,53 @@ mod floor_tests {
 
     #[test]
     fn rt_sun_shadows_never_below_medium_when_full() {
-        RT_MODE.store(2, Ordering::Relaxed);
-        assert_eq!(floor("rt_directional_shadows", None, 0.0), Some(1.0));
-        assert_eq!(floor("rt_directional_shadows", None, 1.0), None);
-        assert_eq!(floor("rt_directional_shadows", None, 2.0), None);
-        assert_eq!(floor("rt_directional_shadows", Some(0.0), 3.0), Some(1.0));
-        assert_eq!(floor("rt_directional_shadows", Some(3.0), 0.0), Some(3.0));
-        assert_eq!(floor("rt_local_shadows", None, 0.0), None);
-        assert_eq!(floor("rt_dynamic_shadows", None, 1.0), None);
-        assert_eq!(floor("rt_dynamic_shadows", Some(1.0), 0.0), Some(1.0));
-        assert_eq!(floor("rt_dynamic_shadows", Some(0.0), 1.0), Some(0.0));
-        RT_MODE.store(1, Ordering::Relaxed);
-        assert_eq!(floor("rt_directional_shadows", None, 2.0), Some(0.0));
-        assert_eq!(floor("rt_local_shadows", None, 2.0), Some(0.0));
-        RT_MODE.store(0, Ordering::Relaxed);
-        assert_eq!(floor("rt_directional_shadows", Some(3.0), 2.0), Some(0.0));
-        RT_MODE.store(2, Ordering::Relaxed);
+        assert_eq!(floor_for("rt_directional_shadows", None, 0.0, 2), Some(1.0));
+        assert_eq!(floor_for("rt_directional_shadows", None, 1.0, 2), None);
+        assert_eq!(floor_for("rt_directional_shadows", None, 2.0, 2), None);
+        assert_eq!(floor_for("rt_directional_shadows", Some(0.0), 3.0, 2), Some(1.0));
+        assert_eq!(floor_for("rt_directional_shadows", Some(3.0), 0.0, 2), Some(3.0));
+        assert_eq!(floor_for("rt_local_shadows", None, 0.0, 2), None);
+        assert_eq!(floor_for("rt_dynamic_shadows", None, 1.0, 2), None);
+        assert_eq!(floor_for("rt_dynamic_shadows", Some(1.0), 0.0, 2), Some(1.0));
+        assert_eq!(floor_for("rt_dynamic_shadows", Some(0.0), 1.0, 2), Some(0.0));
+        assert_eq!(floor_for("rt_directional_shadows", None, 2.0, 1), Some(0.0));
+        assert_eq!(floor_for("rt_local_shadows", None, 2.0, 1), Some(0.0));
+        assert_eq!(floor_for("rt_directional_shadows", Some(3.0), 2.0, 0), Some(0.0));
+    }
+
+    #[test]
+    fn hw_rt_off_forces_rt_mode_zero_skips_floor_and_keeps_raster_backups() {
+        assert_eq!(effective_rt_mode(2, true), 0);
+        assert_eq!(effective_rt_mode(1, true), 0);
+        assert_eq!(effective_rt_mode(0, true), 0);
+        assert_eq!(effective_rt_mode(2, false), 2);
+        assert_eq!(effective_rt_mode(1, false), 1);
+        assert_eq!(effective_rt_mode(0, false), 0);
+
+        let off_mode = effective_rt_mode(2, true);
+        assert_eq!(floor_for("rt_directional_shadows", None, 0.0, off_mode), Some(0.0));
+        assert_eq!(floor_for("rt_directional_shadows", Some(3.0), 2.0, off_mode), Some(0.0));
+        assert_eq!(floor_for("rt_local_shadows", Some(2.0), 2.0, off_mode), Some(0.0));
+        assert_eq!(floor_for("rt_lod_light_shadows", None, 1.0, off_mode), Some(0.0));
+        assert_eq!(floor_for("rt_dynamic_shadows", Some(1.0), 1.0, off_mode), Some(0.0));
+
+        // HW RT ON preserves 5.0.0 behavior identically.
+        let on_mode = effective_rt_mode(2, false);
+        assert_eq!(floor_for("rt_directional_shadows", None, 0.0, on_mode), Some(1.0));
+
+        // Raster backups are demoted only when full RT shadows are active (`rt_mode == 2`).
+        let find = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect(key);
+        let dir = find("directional_shadow_quality");
+        let loc = find("local_shadow_quality");
+        let dyn_rt = find("rt_dynamic_shadows");
+        assert_eq!(ultra_for(dir, true, on_mode), Some(1.0));
+        assert_eq!(ultra_for(loc, true, on_mode), Some(0.0));
+        assert_eq!(ultra_for(dyn_rt, true, on_mode), Some(1.0));
+        assert_eq!(ultra_for(dir, true, off_mode), dir.choices.last().map(|c| c.value));
+        assert_eq!(ultra_for(loc, true, off_mode), loc.choices.last().map(|c| c.value));
+        assert_eq!(ultra_for(dyn_rt, true, off_mode), None);
+        assert_eq!(ultra_for(dir, false, off_mode), None);
+        assert_eq!(ultra_for(loc, false, off_mode), None);
     }
 
     #[test]

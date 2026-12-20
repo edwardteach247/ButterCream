@@ -13763,9 +13763,13 @@ impl State {
             let title = plan.structure_user[k as usize]
                 .and_then(|(s, dword)| self.structure_view_address(compute, s, dword));
             let Some((gpu, array)) = crate::rt::structure(list, title, &stage.shader.hash, k) else {
-                // `pool().is_some()` == host RT ready (`made().is_some()`), so this drop is
-                // the RT hold / unbuilt TLAS (not pre-init `Unready`): clear declared UAV textures.
-                if compute && check_pass_state && crate::rt::pool().is_some() {
+                // Clear declared UAV textures when dropped by either the RT hold (host RT ready)
+                // or explicit/RDNA2 HW-RT-off without EmptyFallback (so distant shadow traces
+                // clear to lit 255 instead of staying 0 = pitch black). Pre-init stays `Drop`.
+                if compute
+                    && check_pass_state
+                    && rt_drop_clear_eligible(crate::rt::pool().is_some(), crate::rt::is_disabled())
+                {
                     self.rt_drop_clear_cold(list, stage);
                 }
                 return false;
@@ -13826,7 +13830,7 @@ impl State {
             rt_drop_cleared_log(hash, 0, 0, outputs.len() as u32);
             return;
         };
-        let heap_key = std::ptr::from_ref(heap) as usize;
+        let heap_key = heap.key();
         let (mut views, mut buffers, mut unmade) = (0u32, 0u32, 0u32);
         let mut fenced = false;
         for (table, k) in outputs {
@@ -26912,6 +26916,11 @@ enum RtGuardOutcome {
     DropAndClear,
 }
 
+#[inline]
+const fn rt_drop_clear_eligible(pool_ready: bool, rt_disabled: bool) -> bool {
+    pool_ready || rt_disabled
+}
+
 #[cold]
 #[inline(never)]
 fn check_stage_rt_guards_cold(
@@ -26923,9 +26932,9 @@ fn check_stage_rt_guards_cold(
         crate::rt::walks_bound(&stage.shader.hash);
     }
     if stage.heap_structures && !crate::rt::heap_structures(list, &stage.shader.hash) {
-        // `pool().is_some()` == host RT ready (`made().is_some()`): `true` means dropped by
-        // the RT hold (clear UAV outputs), `false` means pre-init `Unready` (leave dropped).
-        return if crate::rt::pool().is_some() {
+        // Clear UAV outputs when dropped by either the RT hold (`pool_ready`) or
+        // explicit/RDNA2 HW-RT-off without EmptyFallback (`rt_disabled`); pre-init stays `Drop`.
+        return if rt_drop_clear_eligible(crate::rt::pool().is_some(), crate::rt::is_disabled()) {
             RtGuardOutcome::DropAndClear
         } else {
             RtGuardOutcome::Drop
@@ -31602,6 +31611,13 @@ mod r2_integration_tests {
         rt_drop_clear_note_ran_in(&mut ran, prog, 43);
         assert_eq!(ran.len(), 1, "updating existing program reuses slot");
         assert!(!rt_drop_clear_is_due_in(&ran, prog, 43));
+
+        // 5. Eligibility: explicit/RDNA2 HW-RT-off without EmptyFallback (`false, true`) clears
+        //    UAV outputs to lit neutral values; pre-init (`false, false`) remains `Drop`.
+        assert!(rt_drop_clear_eligible(false, true));
+        assert!(!rt_drop_clear_eligible(false, false));
+        assert!(rt_drop_clear_eligible(true, false));
+        assert!(rt_drop_clear_eligible(true, true));
     }
 
     #[test]

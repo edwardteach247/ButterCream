@@ -4026,6 +4026,11 @@ fn retire_hold_mode() -> u8 {
     retire_hold_mode_slow()
 }
 
+#[inline]
+const fn retire_hold_heaps_default(_is_amd: bool) -> bool {
+    false
+}
+
 #[cold]
 #[inline(never)]
 fn retire_hold_mode_slow() -> u8 {
@@ -4044,7 +4049,10 @@ fn retire_hold_mode_slow() -> u8 {
         };
     }
     let amd = crate::vendor::vendor() == crate::vendor::AMD;
-    let heaps = retire_hold_asked(std::env::var_os("LARP_RETIRE_HOLD_HEAPS").as_deref(), amd);
+    let heaps = retire_hold_asked(
+        std::env::var_os("LARP_RETIRE_HOLD_HEAPS").as_deref(),
+        retire_hold_heaps_default(amd),
+    );
     let mode = if all {
         RETIRE_MODE_ALL
     } else if heaps {
@@ -4061,7 +4069,7 @@ fn retire_hold_mode_slow() -> u8 {
                 all,
                 heaps,
                 amd,
-                "retire: kind-aware live-list retirement hold active (LARP_RETIRE_HOLD_HEAPS)"
+                "retire: opt-in kind-aware live-list retirement hold active (LARP_RETIRE_HOLD / LARP_RETIRE_HOLD_HEAPS)"
             );
         }
     }
@@ -4074,7 +4082,7 @@ fn retire_hold_any() -> bool {
 }
 
 /// Tracks open/recorded-but-not-yet-released `HostList` serials strictly when
-/// `retire_hold_any()` is active (AMD default; 0 cost on NVIDIA/Intel).
+/// `retire_hold_any()` is active (opt-in only; default OFF on all vendors).
 struct LiveListSet {
     serial: u64,
     live: std::collections::BTreeSet<u64>,
@@ -4121,14 +4129,24 @@ fn live_list_watermark() -> (u64, u64) {
     (set.serial, set.live.first().copied().unwrap_or(u64::MAX))
 }
 
+#[inline]
+fn end_live_stamp_slot(slot: &std::sync::atomic::AtomicU64) {
+    if slot.load(Ordering::Relaxed) != 0 {
+        let stamp = slot.swap(0, Ordering::AcqRel);
+        if stamp != 0 {
+            live_list_end(stamp);
+        }
+    }
+}
+
 enum RetiredListObj {
     Plain(Retired),
     Release(usize, Box<dyn std::any::Any + Send>),
 }
 
-/// Objects held behind recorded-but-unsubmitted command lists on AMD
-/// (`W12A-5a`, `LARP_RETIRE_HOLD_HEAPS`). Promoted into [`RETIRED`] /
-/// [`RETIRED_RELEASE`] by [`bury`] once every list live at retirement has ended.
+/// Objects held behind recorded-but-unsubmitted command lists when opted in
+/// (`W12A-5a`, `LARP_RETIRE_HOLD_HEAPS=1` / `LARP_RETIRE_HOLD=1`). Promoted into
+/// [`RETIRED`] / [`RETIRED_RELEASE`] by [`bury`] once every list live at retirement has ended.
 static RETIRED_LISTS: Mutex<std::collections::VecDeque<(u64, u64, RetiredListObj)>> =
     Mutex::new(std::collections::VecDeque::new());
 static RETIRED_LISTS_COUNT: std::sync::atomic::AtomicUsize =
@@ -4208,10 +4226,10 @@ pub(crate) fn retire<T: 'static>(object: T) {
     retire_as(Retiring::Other, 0, object);
 }
 
-/// Kind-aware [`retire`] (`W12A-5a`, `47-clancy-larp 58d6dbf`): on AMD
-/// (`LARP_RETIRE_HOLD_HEAPS`), objects of heap/texture/RT kinds wait for every
-/// recorded-but-unsubmitted command list live now before entering normal
-/// submission-fence retirement; zero overhead on NVIDIA/Intel.
+/// Kind-aware [`retire`] (`W12A-5a`, `47-clancy-larp 58d6dbf`): when opted in
+/// (`LARP_RETIRE_HOLD_HEAPS=1` / `LARP_RETIRE_HOLD=1`), objects of heap/texture/RT
+/// kinds wait for every recorded-but-unsubmitted command list live now before
+/// entering normal submission-fence retirement; default OFF on all vendors.
 pub(crate) fn retire_as<T: 'static>(kind: Retiring, bytes: u64, object: T) {
     let mode = retire_hold_mode();
     if mode != RETIRE_MODE_OFF
@@ -4239,9 +4257,10 @@ pub(crate) fn retire_as<T: 'static>(kind: Retiring, bytes: u64, object: T) {
     RETIRED_COUNT.store(retired.len(), Ordering::Release);
 }
 
-/// Kind-aware [`retire_release`] (`W12A-5a`): holds heap/copy kinds behind live
-/// command lists on AMD (`LARP_RETIRE_HOLD_HEAPS`), falling straight through to
-/// the bounded `larp-reaper` path on NVIDIA/Intel with zero extra overhead.
+/// Kind-aware [`retire_release`] (`W12A-5a`): when opted in
+/// (`LARP_RETIRE_HOLD_HEAPS=1` / `LARP_RETIRE_HOLD=1`), holds heap/copy kinds
+/// behind live command lists; otherwise falls straight through to the bounded
+/// `larp-reaper` path with zero extra overhead.
 pub(crate) fn retire_as_release<T: Send + 'static>(kind: Retiring, bytes: usize, object: T) {
     let mode = retire_hold_mode();
     if mode != RETIRE_MODE_OFF
@@ -5844,6 +5863,59 @@ pub(crate) fn note_out_of_memory(e: &windows::core::Error, what: &str) {
         None => tracing::error!(
             "first GPU creation refused for want of memory: {what}; video memory budget unavailable"
         ),
+    }
+}
+
+/// Formats a command-list `Close()` failure, distinguishing out-of-memory /
+/// commit-pressure refusals from invalid recorded commands.
+fn format_list_close_failure(
+    what: &str,
+    hr: windows::core::HRESULT,
+    err_text: &str,
+    non_oom_detail: &str,
+) -> String {
+    if crate::cardmem::commit::is_oom_hresult(hr) {
+        format!(
+            "{what} ({err_text}): out of memory / commit pressure (command list backing allocation failed, not an invalid recorded command)"
+        )
+    } else if non_oom_detail.is_empty() {
+        format!("{what} ({err_text})")
+    } else {
+        format!("{what} ({err_text}): {non_oom_detail}")
+    }
+}
+
+/// Rate-limiter for repeated `shared_buffer` creation failures: logs the first
+/// 5 occurrences, then every 256th occurrence or at most once per second.
+struct SharedBufferWarnGate {
+    count: std::sync::atomic::AtomicU64,
+    last_ms: std::sync::atomic::AtomicU64,
+}
+
+impl SharedBufferWarnGate {
+    const fn new() -> Self {
+        Self {
+            count: std::sync::atomic::AtomicU64::new(0),
+            last_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn record(&self, now_ms: u64) -> Option<u64> {
+        let n = self.count.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 5 || n % 256 == 0 {
+            self.last_ms.store(now_ms, Ordering::Relaxed);
+            return Some(n);
+        }
+        let prev = self.last_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(prev) >= 1_000
+            && self
+                .last_ms
+                .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            return Some(n);
+        }
+        None
     }
 }
 
@@ -28998,8 +29070,15 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            note_out_of_memory(&e, "a host command list close");
             fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
+                "{}",
+                format_list_close_failure(
+                    "a host command list did not close",
+                    e.code(),
+                    &e.to_string(),
+                    "a command recorded into it was invalid",
+                )
             ));
         }
         self.closed_side(LEASE_LIST);
@@ -29652,6 +29731,12 @@ impl HostList {
         let mut reap = DeferredReap::default();
         self.clear_into(&mut reap);
         reap.flush();
+    }
+
+    /// Ends this list's live-list retirement stamp once closed and known idle
+    /// (never submitted, or its last GPU submission has finished).
+    pub(crate) fn end_live_stamp(&self) {
+        end_live_stamp_slot(&self.live_stamp);
     }
 
     fn clear_into(&self, reap: &mut DeferredReap) {
@@ -32384,7 +32469,16 @@ impl HostList {
     fn close_behind(&self, list: &ID3D12GraphicsCommandList) {
         // SAFETY: this submission opened the list and owns the recording.
         if let Err(e) = unsafe { list.Close() } {
-            fail(format_args!("the submission's trailing maintenance list did not close ({e})"));
+            note_out_of_memory(&e, "the submission's trailing maintenance list close");
+            fail(format_args!(
+                "{}",
+                format_list_close_failure(
+                    "the submission's trailing maintenance list did not close",
+                    e.code(),
+                    &e.to_string(),
+                    "",
+                )
+            ));
         }
         self.closed_side(LEASE_BEHIND);
     }
@@ -37443,10 +37537,16 @@ impl Host {
                 } else {
                     FINISHED.load(Ordering::Acquire)
                 };
+                // Release live-list retirement stamps on idle finished `ahead` slots
+                // so slots not chosen during quieter frames never pin `LIVE_LISTS`.
+                for (list, flown) in &p.ahead {
+                    if *flown <= finished {
+                        list.end_live_stamp();
+                    }
+                }
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
-                    let list = self.new_list().ok()?;
-                    list.close();
+                    let list = self.new_closed_list_of(crate::allocators::DIRECT).ok()?;
                     p.ahead.push((list, 0));
                     Some(p.ahead.len() - 1)
                 })
@@ -38063,6 +38163,8 @@ impl Host {
                         reflex.submitted();
                         if let Some(i) = slot {
                             p.ahead[i].1 = copy_val;
+                        } else {
+                            copy.end_live_stamp();
                         }
                         0
                     }
@@ -38081,11 +38183,15 @@ impl Host {
                         } else {
                             self.execute_own(copy, &mut reflex)
                         };
+                        if flown == 0 {
+                            copy.end_live_stamp();
+                        }
                         p.ahead[i].1 = flown;
                         flown
                     }
                     None => {
                         let _ = self.submit(&[copy], false, false, crate::queues::GRAPHICS, [0; 2], false, Some(&mut reflex), None);
+                        copy.end_live_stamp();
                         0
                     }
                 }
@@ -38568,8 +38674,7 @@ impl Host {
                 }
                 _ => {}
             }
-            let copy = self.new_list()?;
-            copy.close();
+            let copy = self.new_closed_list_of(crate::allocators::DIRECT)?;
             tracing::info!(
                 width,
                 height,
@@ -40263,21 +40368,29 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
-        let made = unsafe {
-            self.device
-                .CreateCommittedResource(
-                    &heap,
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    None,
-                    &mut buffer,
-                )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    b.Map(0, None, Some(&mut data))
-                })
-        };
+        let made = crate::cardmem::commit::retry_d3d12_oom(
+            "host::shared_buffer",
+            size.max(1),
+            || {
+                buffer = None;
+                data = std::ptr::null_mut();
+                unsafe {
+                    self.device
+                        .CreateCommittedResource(
+                            &heap,
+                            D3D12_HEAP_FLAG_NONE,
+                            &desc,
+                            D3D12_RESOURCE_STATE_COMMON,
+                            None,
+                            &mut buffer,
+                        )
+                        .and_then(|()| {
+                            let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                            b.Map(0, None, Some(&mut data))
+                        })
+                }
+            },
+        );
         match made {
             Ok(()) => Some((
                 buffer.inspect(|b| {
@@ -40288,9 +40401,12 @@ impl Host {
                 data.cast(),
             )),
             Err(e) => {
+                static WARN_GATE: SharedBufferWarnGate = SharedBufferWarnGate::new();
                 note_out_of_memory(&e, "a shared buffer");
                 crate::heaps::creation_lost(&e, "shared buffer");
-                tracing::warn!(error = %e, size, "host buffers: no shared buffer");
+                if let Some(failures) = WARN_GATE.record(now_ms()) {
+                    tracing::warn!(error = %e, size, failures, "host buffers: no shared buffer");
+                }
                 None
             }
         }
@@ -44765,7 +44881,11 @@ mod pending_write_tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        // `W12A-5a`: kind gating and AMD-only default policy.
+        // `W12A-5a` (hotfix 5.0.1): default OFF on AMD too; explicit opt-in still enables.
+        assert!(!retire_hold_heaps_default(false));
+        assert!(!retire_hold_heaps_default(true));
+        assert!(!retire_hold_asked(None, retire_hold_heaps_default(true)));
+        assert!(retire_hold_asked(Some(OsStr::new("1")), retire_hold_heaps_default(true)));
         for amd in [false, true] {
             assert_eq!(retire_hold_asked(None, amd), amd);
             for v in ["", "2", "default"] {
@@ -44817,6 +44937,45 @@ mod pending_write_tests {
         live_list_end(live_id);
         bury(u64::MAX);
         assert!(dropped.load(Ordering::Acquire), "must drop once live list ends and bury runs");
+
+        // Idle closed list lifecycle (`Presenter::copy` / idle `Presenter::ahead`):
+        // a newly-created closed list (`live_stamp == 0`) or a closed list whose
+        // stamp was ended via `end_live_stamp_slot` must not pin `LIVE_LISTS` or
+        // block `bury()` from promoting `RETIRED_LISTS`.
+        let idle_closed_stamp = std::sync::atomic::AtomicU64::new(0);
+        end_live_stamp_slot(&idle_closed_stamp);
+        let dropped_idle = Arc::new(AtomicBool::new(false));
+        let (stamp, oldest) = live_list_watermark();
+        assert!(oldest > stamp, "idle closed list must not pin LIVE_LISTS");
+        push_retired_for_lists(
+            stamp,
+            4096,
+            RetiredListObj::Plain(Retired(Box::new(DropFlag(Arc::clone(&dropped_idle))))),
+        );
+        bury(u64::MAX);
+        assert!(
+            dropped_idle.load(Ordering::Acquire),
+            "idle closed list with live_stamp=0 must not block bury()"
+        );
+
+        let slot_stamp = std::sync::atomic::AtomicU64::new(live_list_begin());
+        let dropped_after_end = Arc::new(AtomicBool::new(false));
+        let (stamp, oldest) = live_list_watermark();
+        assert!(oldest <= stamp);
+        push_retired_for_lists(
+            stamp,
+            4096,
+            RetiredListObj::Plain(Retired(Box::new(DropFlag(Arc::clone(&dropped_after_end))))),
+        );
+        bury(u64::MAX);
+        assert!(!dropped_after_end.load(Ordering::Acquire));
+        end_live_stamp_slot(&slot_stamp);
+        assert_eq!(slot_stamp.load(Ordering::Acquire), 0);
+        bury(u64::MAX);
+        assert!(
+            dropped_after_end.load(Ordering::Acquire),
+            "ending an idle closed list's live_stamp must unblock bury()"
+        );
     }
 
     #[test]
@@ -44944,5 +45103,57 @@ mod depth_plane_sub_tests {
         assert_eq!(scoped, [1, 2, 0, 1, 0, 1]);
         assert!(depth_written_discard_enter(2, scoped));
         assert!(!depth_written_discard_enter(2, depth_plane_sub(ranged, false)));
+    }
+}
+
+#[cfg(test)]
+mod list_close_and_shared_warn_tests {
+    use super::{SharedBufferWarnGate, format_list_close_failure};
+    use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+    use windows::core::HRESULT;
+
+    #[test]
+    fn list_close_failure_distinguishes_oom_from_invalid_command() {
+        for (hr, text) in [
+            (E_OUTOFMEMORY, "E_OUTOFMEMORY (0x8007000E)"),
+            (HRESULT(0x8007_0008_u32 as i32), "ERROR_NOT_ENOUGH_MEMORY"),
+            (HRESULT(0x8007_05AF_u32 as i32), "ERROR_COMMITMENT_LIMIT"),
+        ] {
+            let msg = format_list_close_failure(
+                "a host command list did not close",
+                hr,
+                text,
+                "a command recorded into it was invalid",
+            );
+            assert!(msg.contains("out of memory / commit pressure"), "{msg}");
+            assert!(!msg.contains("a command recorded into it was invalid"), "{msg}");
+        }
+        let invalid = format_list_close_failure(
+            "a host command list did not close",
+            E_INVALIDARG,
+            "E_INVALIDARG (0x80070057)",
+            "a command recorded into it was invalid",
+        );
+        assert!(invalid.contains("a command recorded into it was invalid"), "{invalid}");
+        assert!(!invalid.contains("out of memory / commit pressure"), "{invalid}");
+    }
+
+    #[test]
+    fn shared_buffer_warn_gate_caps_burst_spam() {
+        let gate = SharedBufferWarnGate::new();
+        // First 5 always log.
+        for expected in 1..=5 {
+            assert_eq!(gate.record(1_000), Some(expected));
+        }
+        // Failures 6..=255 within < 1s are suppressed.
+        for _ in 6..256 {
+            assert_eq!(gate.record(1_500), None);
+        }
+        // 256th logs even within < 1s.
+        assert_eq!(gate.record(1_500), Some(256));
+        // Next failure < 1s after 256th is suppressed, >= 1s logs once.
+        assert_eq!(gate.record(2_499), None);
+        assert_eq!(gate.record(2_500), Some(258));
+        assert_eq!(gate.record(2_600), None);
     }
 }
