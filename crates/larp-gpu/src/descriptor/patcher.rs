@@ -44,11 +44,16 @@ pub(crate) const PATCH_FLAG_WRITE_META: u8 = 1 << 2;
 pub(crate) const PATCH_FLAG_META_ONLY: u8 = 1 << 3;
 /// Write `0` into `dst_meta[dst_slot]` (takes precedence over [`PATCH_FLAG_WRITE_META`]).
 pub(crate) const PATCH_FLAG_CLEAR_META: u8 = 1 << 4;
+/// Index `dst_meta` (`SLOT_META` / `strides`) by the resolved physical slot
+/// (`value` for table writes, `src_or_phys` for `PATCH_FLAG_META_ONLY`) instead
+/// of `dst_slot`, and never overwrite `dst_meta[null_phys_slot]`.
+pub(crate) const PATCH_FLAG_META_AT_PHYS: u8 = 1 << 5;
 
 /// Mask of flags controlling `dst_table[dst_slot]`.
 const TABLE_FLAGS_MASK: u8 = PATCH_FLAG_SET_NULL | PATCH_FLAG_COPY_FROM_SRC | PATCH_FLAG_META_ONLY;
-/// Mask of flags controlling `dst_meta[dst_slot]`.
-const META_FLAGS_MASK: u8 = PATCH_FLAG_WRITE_META | PATCH_FLAG_CLEAR_META;
+/// Mask of flags controlling `dst_meta[...]`.
+const META_FLAGS_MASK: u8 =
+    PATCH_FLAG_WRITE_META | PATCH_FLAG_CLEAR_META | PATCH_FLAG_META_AT_PHYS;
 
 /// Default persistent ReBAR staging ring size for patch batches (`1 MiB` = 65,536 records).
 #[allow(dead_code)]
@@ -118,6 +123,22 @@ impl PatchRecord {
         }
     }
 
+    /// Creates a metadata-only record addressing `dst_meta[phys_slot]` directly
+    /// (works for dynamic/physical slots even when `phys_slot >= dst_table_count`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) const fn new_meta_only_at_phys(phys_slot: u32, meta: u32, epoch_lo: u32) -> Self {
+        Self {
+            dst_slot: phys_slot,
+            src_and_flags: Self::pack_src_and_flags(
+                phys_slot,
+                PATCH_FLAG_META_ONLY | PATCH_FLAG_WRITE_META | PATCH_FLAG_META_AT_PHYS,
+            ),
+            meta,
+            epoch_lo,
+        }
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) const fn new_clear_meta(dst_slot: u32, epoch_lo: u32) -> Self {
@@ -132,7 +153,20 @@ impl PatchRecord {
     #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) const fn with_meta(mut self, meta: u32) -> Self {
-        let flags = (self.flags() & !PATCH_FLAG_CLEAR_META) | PATCH_FLAG_WRITE_META;
+        let flags = (self.flags() & !(PATCH_FLAG_CLEAR_META | PATCH_FLAG_META_AT_PHYS))
+            | PATCH_FLAG_WRITE_META;
+        self.src_and_flags = Self::pack_src_and_flags(self.src_or_phys(), flags);
+        self.meta = meta;
+        self
+    }
+
+    /// Attaches a `SLOT_META` (`strides`) update indexed by the resolved physical
+    /// slot value written into `dst_table[dst_slot]` in the same compute thread.
+    #[inline]
+    pub(crate) const fn with_meta_at_phys(mut self, meta: u32) -> Self {
+        let flags = (self.flags() & !PATCH_FLAG_CLEAR_META)
+            | PATCH_FLAG_WRITE_META
+            | PATCH_FLAG_META_AT_PHYS;
         self.src_and_flags = Self::pack_src_and_flags(self.src_or_phys(), flags);
         self.meta = meta;
         self
@@ -223,10 +257,11 @@ pub(crate) fn coalesce_record(old: PatchRecord, new: PatchRecord) -> PatchRecord
     debug_assert_eq!(old.dst_slot, new.dst_slot);
     let new_flags = new.flags();
     let old_flags = old.flags();
+    let meta_action_mask = PATCH_FLAG_WRITE_META | PATCH_FLAG_CLEAR_META;
     let new_meta_only = (new_flags & PATCH_FLAG_META_ONLY) != 0;
-    let new_has_meta = (new_flags & META_FLAGS_MASK) != 0;
+    let new_has_meta = (new_flags & meta_action_mask) != 0;
     let old_has_table = (old_flags & PATCH_FLAG_META_ONLY) == 0;
-    let old_has_meta = (old_flags & META_FLAGS_MASK) != 0;
+    let old_has_meta = (old_flags & meta_action_mask) != 0;
 
     if new_meta_only {
         if !old_has_table {
@@ -247,8 +282,14 @@ pub(crate) fn coalesce_record(old: PatchRecord, new: PatchRecord) -> PatchRecord
             meta,
             epoch_lo: new.epoch_lo,
         }
-    } else if !new_has_meta && old_has_meta {
+    } else if !new_has_meta
+        && old_has_meta
+        && !((new_flags & PATCH_FLAG_SET_NULL) != 0
+            && (old_flags & PATCH_FLAG_META_AT_PHYS) != 0)
+    {
         // Keep `old`'s pending metadata action; replace table action with `new`.
+        // When `new` sets the virtual slot to null under `PATCH_FLAG_META_AT_PHYS`,
+        // drop `old`'s physical metadata action so `title_null` is never overwritten.
         let merged_flags = (new_flags & TABLE_FLAGS_MASK) | (old_flags & META_FLAGS_MASK);
         PatchRecord {
             dst_slot: new.dst_slot,
@@ -393,6 +434,31 @@ impl PatchBatchEncoder {
                 DirtyDrain::Exact { current_epoch, count }
             }
         }
+    }
+
+    /// Returns `true` if any two records in this batch would write the same
+    /// destination `dst_meta` slot (used to verify conflict-free UAV updates).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn has_meta_slot_conflict(&self) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        for rec in &self.records {
+            let flags = rec.flags();
+            if (flags & (PATCH_FLAG_WRITE_META | PATCH_FLAG_CLEAR_META)) == 0 {
+                continue;
+            }
+            let meta_slot = if (flags & PATCH_FLAG_META_AT_PHYS) != 0 {
+                if (flags & PATCH_FLAG_SET_NULL) != 0 && (flags & PATCH_FLAG_META_ONLY) == 0 {
+                    continue;
+                }
+                rec.src_or_phys()
+            } else {
+                rec.dst_slot
+            };
+            if !seen.insert(meta_slot) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Returns `true` if any `PATCH_FLAG_COPY_FROM_SRC` record reads a slot
@@ -1139,6 +1205,7 @@ fn emit_buffer_barriers7(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 fn resolve_indirection_record(
     slot: u32,
@@ -1146,12 +1213,31 @@ fn resolve_indirection_record(
     mapped_phys: Option<u32>,
     epoch: u64,
 ) -> Option<PatchRecord> {
+    resolve_indirection_record_with_meta(slot, virtual_count, mapped_phys, None, 0, epoch)
+}
+
+/// Resolves a dirty virtual indirection slot into a coalesced `PatchRecord`,
+/// optionally attaching the packed `SLOT_META` (`strides`) dword written to
+/// `dst_meta[phys]` in the same compute thread when `mapped_phys` is live.
+#[inline]
+fn resolve_indirection_record_with_meta(
+    slot: u32,
+    virtual_count: u32,
+    mapped_phys: Option<u32>,
+    meta_val: Option<u32>,
+    dst_meta_count: u32,
+    epoch: u64,
+) -> Option<PatchRecord> {
     if slot >= virtual_count {
         return None;
     }
     match mapped_phys {
         Some(phys) if phys <= SRC_INDEX_MASK => {
-            Some(PatchRecord::new_direct(slot, phys, epoch as u32))
+            let rec = PatchRecord::new_direct(slot, phys, epoch as u32);
+            match meta_val {
+                Some(meta) if phys < dst_meta_count => Some(rec.with_meta_at_phys(meta)),
+                _ => Some(rec),
+            }
         }
         _ => Some(PatchRecord::new_null(slot, epoch as u32)),
     }
@@ -1572,5 +1658,77 @@ mod tests {
         assert_ne!(post_sa.0 & D3D12_BARRIER_SYNC_ALL_SHADING.0, 0);
         assert_ne!(post_sa.0 & D3D12_BARRIER_SYNC_COPY.0, 0);
         assert_ne!(post_aa.0 & D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0, 0);
+    }
+
+    #[test]
+    fn slot_meta_uav_entry_packing_and_coalescing() {
+        // Pack realistic SLOT_META bits: stride=16 | shift=1 (4 B) | integer bit.
+        let meta = 16u32 | (1u32 << 27) | (1u32 << 31);
+        let rec = resolve_indirection_record_with_meta(
+            1200,
+            2048,
+            Some(42),
+            Some(meta),
+            512,
+            7,
+        )
+        .unwrap();
+        assert_eq!(rec.dst_slot, 1200);
+        assert_eq!(rec.src_or_phys(), 42);
+        assert_eq!(rec.flags(), PATCH_FLAG_WRITE_META | PATCH_FLAG_META_AT_PHYS);
+        assert_eq!(rec.meta, meta);
+        assert_eq!(rec.epoch_lo, 7);
+
+        // Out-of-bounds phys meta_count omits the meta flag but still writes indirection.
+        let oob_meta = resolve_indirection_record_with_meta(
+            1201,
+            2048,
+            Some(600),
+            Some(meta),
+            512,
+            8,
+        )
+        .unwrap();
+        assert_eq!(oob_meta.flags(), PATCH_FLAG_NONE);
+        assert_eq!(oob_meta.src_or_phys(), 600);
+
+        // Unmapped virtual slot emits SET_NULL without META flags so title_null meta stays 0.
+        let nulled = resolve_indirection_record_with_meta(
+            1202,
+            2048,
+            None,
+            Some(meta),
+            512,
+            9,
+        )
+        .unwrap();
+        assert_eq!(nulled.flags(), PATCH_FLAG_SET_NULL);
+
+        // Coalescing SET_NULL over a pending META_AT_PHYS write must drop the meta write.
+        let mut enc = PatchBatchEncoder::new();
+        enc.begin();
+        enc.push(rec);
+        enc.push(PatchRecord::new_null(1200, 10));
+        assert_eq!(enc.records().len(), 1);
+        assert_eq!(enc.records()[0].flags(), PATCH_FLAG_SET_NULL);
+        assert!(!enc.has_meta_slot_conflict());
+
+        // Direct meta-only update at physical slot >= dst_table_count encodes cleanly.
+        let dyn_meta = PatchRecord::new_meta_only_at_phys(770_700, meta, 11);
+        assert_eq!(dyn_meta.dst_slot, 770_700);
+        assert_eq!(dyn_meta.src_or_phys(), 770_700);
+        assert_eq!(
+            dyn_meta.flags(),
+            PATCH_FLAG_META_ONLY | PATCH_FLAG_WRITE_META | PATCH_FLAG_META_AT_PHYS
+        );
+        assert_eq!(dyn_meta.meta, meta);
+
+        // Conflict detector flags duplicate writes to the same physical meta slot.
+        enc.begin();
+        enc.push(PatchRecord::new_direct(10, 42, 12).with_meta_at_phys(1));
+        enc.push(PatchRecord::new_direct(11, 43, 12).with_meta_at_phys(2));
+        assert!(!enc.has_meta_slot_conflict());
+        enc.push(PatchRecord::new_direct(12, 42, 13).with_meta_at_phys(3));
+        assert!(enc.has_meta_slot_conflict());
     }
 }
