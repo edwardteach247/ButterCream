@@ -706,6 +706,28 @@ static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Entered at `Host::submit`, `execute_present_copy`, and `send_frame` pre-start
+/// and released immediately after `STARTED` advances, so retirements during
+/// pre-start sweeps or concurrent threads stamp `started + 1` (`V6-A5`,
+/// `72-kittygasm-mogasmic 6d89d8e`).
+static SUBMIT_PRE_START: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct PreStartGuard;
+
+impl PreStartGuard {
+    #[inline]
+    fn enter() -> Self {
+        SUBMIT_PRE_START.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for PreStartGuard {
+    #[inline]
+    fn drop(&mut self) {
+        SUBMIT_PRE_START.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// Host submissions started so far, and the number up to which they have
 /// finished: what is noted at the first is read by no list the card may
@@ -4125,14 +4147,33 @@ pub(crate) fn held_for_lists() -> [u64; 5] {
     std::array::from_fn(|i| HELD_FOR_LISTS[i].load(Ordering::Relaxed))
 }
 
+/// Computes the retirement fence stamp for an object retired now (`V6-A5`,
+/// `72-kittygasm-mogasmic 6d89d8e`):
+/// - `None` when idle (`!pre_start && started <= finished`): safe to drop now.
+/// - `Some(started + 1)` whenever a submission is in its pre-start window,
+///   even if earlier submissions are already in flight (`started > finished`).
+/// - `Some(started)` when submissions are in flight outside pre-start.
+#[inline]
+const fn retirement_stamp(pre_start: bool, started: u64, finished: u64) -> Option<u64> {
+    if !pre_start && started <= finished {
+        None
+    } else if pre_start {
+        Some(started + 1)
+    } else {
+        Some(started)
+    }
+}
+
 #[inline]
 fn retire_at() -> Option<u64> {
-    // Load `FINISHED` before `STARTED` (`18-larpcity-neo e59fa77+232f3cd`):
-    // `started <= finished` proves every submission active at the later
-    // `STARTED` load had already completed before `FINISHED` was observed.
+    // Load `SUBMIT_PRE_START` and `FINISHED` before `STARTED`
+    // (`18-larpcity-neo e59fa77+232f3cd`, `72-kittygasm-mogasmic 6d89d8e`):
+    // if `pre_start` is observed false after a submission dropped its guard,
+    // the later `SeqCst` load of `STARTED` observes that submission's increment.
+    let pre_start = SUBMIT_PRE_START.load(Ordering::SeqCst) != 0;
     let finished = FINISHED.load(Ordering::Acquire);
-    let started = STARTED.load(Ordering::Acquire);
-    (started > finished).then_some(started)
+    let started = STARTED.load(Ordering::SeqCst);
+    retirement_stamp(pre_start, started, finished)
 }
 
 fn push_retired_for_lists(stamp: u64, bytes: u64, obj: RetiredListObj) {
@@ -4229,13 +4270,11 @@ static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 const REAPER_BYTE_BUDGET: usize = 256 * 1024 * 1024;
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
-    let finished = FINISHED.load(Ordering::Acquire);
-    let started = STARTED.load(Ordering::Acquire);
-    if started <= finished {
+    let Some(started) = retire_at() else {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         reap_now(bytes, object);
         return;
-    }
+    };
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     if retirebuckets::on() {
         let len = retirebuckets::retire_release(started, bytes, Box::new(object));
@@ -4253,13 +4292,11 @@ pub(crate) fn retire_release_many<T: Send + 'static>(entries: usize, bytes: usiz
     if object.is_empty() {
         return;
     }
-    let finished = FINISHED.load(Ordering::Acquire);
-    let started = STARTED.load(Ordering::Acquire);
-    if started <= finished {
+    let Some(started) = retire_at() else {
         RETIREMENTS[0].fetch_add(entries as u64, Ordering::Relaxed);
         reap_now(bytes, object);
         return;
-    }
+    };
     RETIREMENTS[1].fetch_add(entries as u64, Ordering::Relaxed);
     if retirebuckets::on() {
         let len = retirebuckets::retire_release(started, bytes, Box::new(object));
@@ -25819,8 +25856,10 @@ impl Host {
         // Order: submitted, graphics turn, line. Publish a real flight and
         // `signalled[graphics]` before dropping `submitted` so concurrent
         // `COMPUTE` checks never miss the FG list (`#6189`).
+        let pre_start = PreStartGuard::enter();
         let mut submitted = self.lock_submitted();
-        let number = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        let number = STARTED.fetch_add(1, Ordering::SeqCst) + 1;
+        drop(pre_start);
         submitted[graphics] += 1;
         let mark = submitted[graphics];
         self.queue_op(graphics);
@@ -26005,8 +26044,10 @@ impl Host {
     ) -> u64 {
         crate::queue::drain_submit_lane();
         late_threads();
+        let pre_start = PreStartGuard::enter();
         let mut submitted = self.lock_submitted();
-        let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        let this_submission = STARTED.fetch_add(1, Ordering::SeqCst) + 1;
+        drop(pre_start);
         let compute_wait = self
             .flights_lazy(crate::queues::COMPUTE, 0, |flights, waited| {
                 let mut need = 0u64;
@@ -26160,6 +26201,7 @@ impl Host {
             }
         }
         let _flight_submit = FlightSubmitGuard(larp_core::flight::note_submit_begin());
+        let pre_start = PreStartGuard::enter();
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -26344,7 +26386,8 @@ impl Host {
         // The title's freed view slots whose lists have finished go back to its pool.
         crate::slotfree::send();
         let t_begin2 = begin_hitch.then(std::time::Instant::now);
-        let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        let this_submission = STARTED.fetch_add(1, Ordering::SeqCst) + 1;
+        drop(pre_start);
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
         // value waits before it wait for. Otherwise it waits for compute
@@ -43504,5 +43547,18 @@ mod pending_write_tests {
         assert!(fg_manual);
         assert_eq!(flags_manual.0 & SWP_NOACTIVATE.0, 0);
         assert_ne!(flags_manual.0 & SWP_SHOWWINDOW.0, 0);
+    }
+}
+
+#[cfg(test)]
+mod retirement_stamp_tests {
+    use super::retirement_stamp;
+
+    #[test]
+    fn retirement_stamp_covers_pre_start_submission_while_in_flight() {
+        assert_eq!(retirement_stamp(false, 10, 10), None);
+        assert_eq!(retirement_stamp(false, 12, 10), Some(12));
+        assert_eq!(retirement_stamp(true, 10, 10), Some(11));
+        assert_eq!(retirement_stamp(true, 12, 10), Some(13));
     }
 }
