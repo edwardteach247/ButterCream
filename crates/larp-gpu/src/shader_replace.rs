@@ -3638,8 +3638,11 @@ mod tests {
         }
     }
 
+    static REFUSED_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn compiled_shader_replace_folder_loads_with_zero_refusals() {
+        let _guard = REFUSED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
@@ -4504,6 +4507,7 @@ mod tests {
         std::fs::write(tmp.0.join("shipped-shaders.txt"), "02737aba304c298a.compute.dxil\n").unwrap();
         std::fs::write(tmp.0.join("README.md"), "shader replacement metadata\n").unwrap();
 
+        let _guard = REFUSED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let before = REFUSED.load(Relaxed);
         let loaded = read(&tmp.0, true).expect("read metadata-only folder");
         assert!(loaded.is_empty());

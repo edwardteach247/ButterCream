@@ -6649,8 +6649,14 @@ mod ranged_tests {
         assert!(table.try_detach_page(p, 10, 8));
         let mut retired = Vec::new();
         let mut stale = Vec::new();
-        let min = flush_and_min_active_table_epoch();
-        table.collect_ready(min, &mut retired, &mut stale);
+        for _ in 0..1024 {
+            let min = flush_and_min_active_table_epoch();
+            table.collect_ready(min, &mut retired, &mut stale);
+            if !table.has_pending() {
+                break;
+            }
+            std::thread::yield_now();
+        }
         assert_eq!(retired.len(), 1);
         drop(retired);
         // Re-allocating after trim preserves monotonic generation (no ABA reset).
