@@ -1,9 +1,10 @@
-//! Opt-in `LARP_MEM=1|verify|report` (default OFF): background host RAM
-//! manager for tight 16 GB RAM PCs.
+//! `LARP_MEM=1|verify|report|0` (default ON, `Mode::Live`): background host
+//! RAM manager for tight RAM PCs.
 //!
-//! When unset, nothing runs and `Spillable` holds a plain `Vec<u8>` with zero
-//! overhead. When enabled, a below-normal background thread watches free
-//! physical RAM (`LARP_MEM_LINES=enter:leave:red`, default `3000:4500:1500` MiB)
+//! Set `LARP_MEM=0|off|false|no` to disable (`Spillable` then holds a plain
+//! `Vec<u8>` with zero overhead). When enabled, a below-normal background
+//! thread watches free physical RAM (`LARP_MEM_LINES=enter:leave:red`, default
+//! `1536:3072:768` MiB on `>=24 GiB` hosts or `3000:4500:1500` MiB otherwise)
 //! and releases reclaimable host RAM in priority order:
 //! 1. Driver shader-cache working-set views (`drivercache::trim_now`)
 //! 2. `HeapOptimizeResources` on process heaps (auto-disabled if slow > 30 ms)
@@ -369,7 +370,7 @@ fn lines() -> [u64; 3] {
     }
 }
 
-/// Starts the RAM manager worker once if `LARP_MEM` is set.
+/// Starts the RAM manager worker once unless `LARP_MEM` disables it.
 pub(crate) fn start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     let m = mode();
