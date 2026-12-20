@@ -55,7 +55,10 @@ cbuffer Record : register(b0) {
     // written as SPLIT records of at most 65,535 groups in x each. Bit 3:
     // the check below. Bit 4: zero-GS TOPO(19) DRAW expansion (3 -> 6
     // vertices/rect). Bit 5: zero-GS TOPO(19) DRAW_INDEXED -> packed
-    // 16-byte DRAW expansion.
+    // 16-byte DRAW expansion. Bit 6: console DispatchMeshX records written
+    // as (x, 1, 1) (`67-moist-larp` `8f421d76`). Bit 7: normalize 1D indirect
+    // DispatchMesh (x > 0, 0, 0) -> (x, 1, 1) (`WL-A7`, `66-native-runtime-amd`
+    // `e84e67cc`).
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
@@ -207,7 +210,18 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             g = uint3(0, 0, 0);
         }
         asked = g.x;
-        g = uint3(g.x, min(g.y, 1u), min(g.z, 1u));
+        if ((has_count & 64u) != 0 && g.x != 0u) {
+            // Console DispatchMeshX: only x counts, ignore y/z (67-moist-larp 8f421d76).
+            g = uint3(g.x, 1u, 1u);
+        } else if ((has_count & 128u) != 0 && g.x != 0u && g.y == 0u && g.z == 0u) {
+            // 1D indirect DispatchMesh (x > 0, 0, 0) -> (x, 1, 1) (WL-A7, 66-native-runtime-amd e84e67cc).
+            g = uint3(g.x, 1u, 1u);
+        } else {
+            g = uint3(g.x, min(g.y, 1u), min(g.z, 1u));
+            if (g.y == 0u || g.z == 0u) {
+                g = uint3(0, 0, 0);
+            }
+        }
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
@@ -764,6 +778,54 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
 }
 
+/// Records, in `list`, the clamp of one console mesh record at `src`
+/// (an indirect `DispatchMeshX`, `crate::draw::MESH_X`) into the list's scratch
+/// buffer as `(x, 1, 1)` (`W14A-15`, `67-moist-larp` `8f421d76`).
+pub(crate) fn bound_mesh_x(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
+    let spec = (10, MESH_RECORD_BYTES, 1);
+    let bytes = validate_layout(spec, src.1, None)?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, ONE_DIM_MESH).then_some((dst, at))
+}
+
+/// Normalizes a 1D indirect `DispatchMesh` record `(x > 0, 0, 0) -> (x, 1, 1)`
+/// while preserving `(0, 0, 0)`, sentinels (`x > MAX_MESH_1D`), and `(x, 0, 1)` /
+/// `(x, 1, 0)` as zero (`WL-A7`, `66-native-runtime-amd` `e84e67cc`).
+/// Controlled by `LARP_MESH_1D_INDIRECT` (default ON; `0|off|false|no` disables).
+#[cfg_attr(not(test), allow(dead_code))] // Awaits adaptive PipelineClampCell auto-probe before unconditional `kind == MESH` routing.
+pub(crate) fn parse_mesh_1d_indirect(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+#[allow(dead_code)] // Awaits adaptive PipelineClampCell auto-probe before unconditional `kind == MESH` routing.
+pub(crate) fn mesh_1d_indirect_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_mesh_1d_indirect(std::env::var("LARP_MESH_1D_INDIRECT").ok().as_deref());
+        tracing::info!(
+            on,
+            "indirect: normalize 1D DispatchMesh (x>0,0,0)->(x,1,1) (LARP_MESH_1D_INDIRECT)"
+        );
+        on
+    })
+}
+
+/// Records, in `list`, the clamp/normalization pass for a single indirect
+/// `DispatchMesh` record using [`MESH_1D_ZERO_YZ`] when `LARP_MESH_1D_INDIRECT` is on.
+#[allow(dead_code)] // Awaits adaptive PipelineClampCell auto-probe before unconditional `kind == MESH` routing.
+pub(crate) fn bound_mesh_1d(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
+    let spec = (10, MESH_RECORD_BYTES, 1);
+    let bytes = validate_layout(spec, src.1, None)?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    let how = if mesh_1d_indirect_enabled() { MESH_1D_ZERO_YZ } else { 0 };
+    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, how).then_some((dst, at))
+}
+
+/// Byte stride of a 3-word mesh dispatch record `(x, y, z)`.
+pub(crate) const MESH_RECORD_BYTES: u32 = 12;
+
 /// Bits of the clamp's `has_count`.
 const IN_PARTS: u32 = 4;
 /// The check of a record executed as made ([`record_check`]).
@@ -773,6 +835,11 @@ const CHECK: u32 = 8;
 const RECT_EXPAND_DRAW: u32 = 16;
 /// Zero-GS `TOPO(19)` indirect `DRAW_INDEXED` -> packed 16-byte `DRAW` expansion.
 const RECT_EXPAND_INDEXED: u32 = 32;
+/// Console `DispatchMeshX` records: written as `(x, 1, 1)` when `x > 0` (`67-moist-larp` `8f421d76`).
+const ONE_DIM_MESH: u32 = 64;
+/// 1D indirect `DispatchMesh` `(x > 0, 0, 0) -> (x, 1, 1)` normalization (`66-native-runtime-amd` `e84e67cc`).
+#[cfg_attr(not(test), allow(dead_code))]
+const MESH_1D_ZERO_YZ: u32 = 128;
 
 /// Whether clamp mode `how` reads or writes the per-`HostList` `budget` UAV (`u1`).
 /// Zero-GS `TOPO(19)` rect expansion (`RECT_EXPAND_DRAW | RECT_EXPAND_INDEXED`)
@@ -857,11 +924,13 @@ pub(crate) enum Bound {
 const OVER: &[(&str, OverKind)] = &[
     ("0ea6fac38d096770", OverKind::ByContent),          // DenoiseShadowMaskLDSPacked: by content
     ("0f303afc7d91c03a", OverKind::ByContent),          // TrailMapBlitBlurCombineFade: 65,536 groups during world entry
+    ("1a90e86251be0059", OverKind::ByContent),          // IndirectApplyDiffusionInScattering: 130,680 at 2160p (W14A-3, 02-larpcity #426)
     ("1f1fbd86759b3da2", OverKind::Tile8x8),            // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
     ("2dc364df5d3278b8", OverKind::FinalGather16x16x8), // FinalGather_0_1_1_0: 115,200 at 1440p
     ("34992f2b65a789a5", OverKind::Tile8x8),            // TemporalResolve1_Alpha: 129,600 at 2160p
     ("559d9f0184e15fe3", OverKind::ByContent),          // TraceShadowRays_Checkerboard: by content
     ("71883e40620a567a", OverKind::Tile8x8),            // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
+    ("731a39171b568298", OverKind::ByContent),          // IndirectApplyDiffusionInScattering_HeatHaze: 130,680 at 2160p (W14A-3, 02-larpcity #426)
     ("940c2635dc1312f4", OverKind::FinalGather16x16x8), // FinalGather_1_1_1_0: 115,200 at 1440p
     ("b96880482a17f632", OverKind::Tile8x8),            // ProjDecalReduceClassification_Vectorized
     ("c4183d3cbee28e8e", OverKind::Tile8x8),            // ProjDecalResolve_Vectorized
@@ -964,12 +1033,16 @@ const BOUNDED: &[(&str, Bound)] = &[
 /// or global barriers (`DropItLikeItsHot` PR #282 / sov87). By hash, in order.
 const OVER_Q3: &[&str] = &[
     "03e3e26783a5799b", // CS_RayBudgeting_Cull_RayBinning (Q3 full-res SR)
+    "0873f80dd84a3c5c", // CS_RaytraceShadows_Mixed: 116,177 at 2160p GI Ultra (W14A-3, 37-legend 1fcedc3)
+    "09a73f5bcb3ee2e8", // CS_RayBudgeting_Fill: 80,172 at 2160p GI Ultra (W14A-3, 37-legend 1fcedc3)
+    "4031c6c05fa7ec48", // CS_TemporalResolveOpaque_FrameStatistics: 80,172 at 2160p GI Ultra (W14A-3, 37-legend 1fcedc3)
     "63381c3250b287fa", // SpatialFilter_Std (4x larger at Q3 full-res SR)
     "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar (Q3 full-res SR)
     "7168dd781ca7efb9", // CS_RayPrePass_Opaque_SSR (Q3 full-res SR)
     "d2b169b82f67ec5b", // CS_RayPrePass_Alpha (Q3 full-res SR)
     "dd411d22d78b3625", // CS_GenerateRayBins (Q3 full-res SR)
     "f22a76fcb967ee59", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar (8px/Q3)
+    "f41afb810c1e29c6", // CS_GenerateShaderBins_Tiled: 160,344 at 2160p, 66,360 at 1440p GI Ultra (W14A-3, 37-legend 1fcedc3)
     "ff6fdf23ce0b9048", // SpatialFilter (4x larger at Q3 full-res SR)
 ];
 
@@ -3931,7 +4004,42 @@ mod tests {
     fn trail_map_runs_the_last_group_in_a_second_dispatch() {
         assert!(OVER.windows(2).all(|w| w[0].0 < w[1].0));
         assert_eq!(bounded_at("0f303afc7d91c03a", false, false, false), None);
+        assert_eq!(bounded_at("1a90e86251be0059", false, false, false), None);
+        assert_eq!(bounded_at("731a39171b568298", false, false, false), None);
         assert_eq!(bounded_at("0f303afc7d91c03b", false, false, false), Some(Bound::Unread));
+    }
+
+    #[test]
+    fn mesh_1d_and_console_mesh_x_bits_do_not_collide_and_parse_env() {
+        assert_eq!(IN_PARTS, 4);
+        assert_eq!(RECT_EXPAND_DRAW, 16);
+        assert_eq!(RECT_EXPAND_INDEXED, 32);
+        assert_eq!(ONE_DIM_MESH, 64);
+        assert_eq!(MESH_1D_ZERO_YZ, 128);
+        assert!(SOURCE.contains("if ((has_count & 64u) != 0 && g.x != 0u)"));
+        assert!(SOURCE.contains("else if ((has_count & 128u) != 0 && g.x != 0u && g.y == 0u && g.z == 0u)"));
+        assert!(SOURCE.contains("if (g.y == 0u || g.z == 0u)"));
+        assert!(parse_mesh_1d_indirect(None));
+        assert!(parse_mesh_1d_indirect(Some("1")));
+        assert!(!parse_mesh_1d_indirect(Some("0")));
+        assert!(!parse_mesh_1d_indirect(Some("off")));
+        assert!(clamp_uses_budget(ONE_DIM_MESH));
+        assert!(clamp_uses_budget(MESH_1D_ZERO_YZ));
+    }
+
+    #[test]
+    fn over_q3_includes_gi_ultra_splits_in_order() {
+        assert_eq!(OVER_Q3.len(), 12);
+        for h in [
+            "0873f80dd84a3c5c",
+            "09a73f5bcb3ee2e8",
+            "4031c6c05fa7ec48",
+            "f41afb810c1e29c6",
+        ] {
+            assert!(OVER_Q3.binary_search(&h).is_ok(), "{h} missing from OVER_Q3");
+            assert_eq!(bounded_at(h, false, false, false), Some(Bound::Unread), "{h} below Ultra");
+            assert_eq!(bounded_at(h, true, false, false), None, "{h} split at Ultra");
+        }
     }
 
     #[test]

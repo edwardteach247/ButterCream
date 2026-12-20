@@ -4,7 +4,7 @@
 //! - Includes Atlas Package (Atlas, Mid-Layer, Loom) — GPL-3.0-or-later
 //! - Contains work from Larp-Lite / L3-vibox (oplite/Larp-Lite),
 //!   GPL-3.0-or-later (incl. Enhanced Barrier legality rules from `f1ec81e7`,
-//!   `77c68b84`, `5ce74b67`).
+//!   `77c68b84`, `5ce74b67`, and compute queue write/discard split `a98daeff`+`2858bbb3`).
 //! - Incorporates barrier decoding/narrowing and ordering exclusions adapted from
 //!   `VIBox/VIBox` (`c5f0031a`, `8f73d29e`, `bcb2acbd`, `7748fa50`, `b493b51d`, `38e7a8a8`,
 //!   GPL-3.0-or-later) and `Delusion Native Trial` (9.6).
@@ -1783,6 +1783,13 @@ const LAYOUT_COMPUTE_COPY_SOURCE: u32 = 28;
 const LAYOUT_COMPUTE_COPY_DEST: u32 = 29;
 const LAYOUT_DISPLAYED: u32 = 31;
 
+const _: () = {
+    assert!(LAYOUT_DIRECT_UNORDERED_ACCESS == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS.0 as u32);
+    assert!(LAYOUT_DIRECT_COPY_DEST == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST.0 as u32);
+    assert!(LAYOUT_COMPUTE_UNORDERED_ACCESS == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS.0 as u32);
+    assert!(LAYOUT_COMPUTE_COPY_DEST == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST.0 as u32);
+};
+
 /// The sync bits the title's sync mapping gives (`gctx_state_code_to_barrier_sync`
 /// 0x144E3A780; the title's global barrier ORs pending ones): ALL,
 /// INDEX_INPUT, VERTEX_SHADING, PIXEL_SHADING, DEPTH_STENCIL, RENDER_TARGET,
@@ -2135,14 +2142,134 @@ pub(crate) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batc
 
 /// The title layouts in which the title writes a texture (target,
 /// unordered access, depth write, copy and resolve destination, the direct
-/// queue's of these): a list whose entry takes a texture to one names it
+/// queue's of these, and the compute queue's unordered access 26 and copy
+/// destination 29): a list whose entry takes a texture to one names it
 /// as written for the order between the host queues
-/// (`crate::host::HostList::stated`).
+/// (`crate::host::HostList::stated`). Kept distinct from
+/// [`discard_written_layout`] (`W14A-1`, `L3-vibox` `a98daeff`+`2858bbb3`,
+/// GPL-3.0-or-later).
 #[inline(always)]
 fn written_layout(layout: u32) -> bool {
     const WRITTEN_LAYOUT_MASK: u32 =
-        (1 << 2) | (1 << 3) | (1 << 4) | (1 << 8) | (1 << 10) | (1 << 20) | (1 << 23);
+        (1 << 2) | (1 << 3) | (1 << 4) | (1 << 8) | (1 << 10) | (1 << 20) | (1 << 23) | (1 << 26) | (1 << 29);
     (layout < 32) & (((WRITTEN_LAYOUT_MASK >> (layout & 31)) & 1) != 0)
+}
+
+/// The layouts a pooled texture's discard-initialization ([`taken`]) counts
+/// as written into by what follows. Excludes compute layouts 26 and 29 so a
+/// partial compute UAV first use still receives zeros (`L3-vibox` `a98daeff`).
+#[inline(always)]
+fn discard_written_layout(layout: u32) -> bool {
+    const DISCARD_WRITTEN_LAYOUT_MASK: u32 =
+        (1 << 2) | (1 << 3) | (1 << 4) | (1 << 8) | (1 << 10) | (1 << 20) | (1 << 23);
+    (layout < 32) & (((DISCARD_WRITTEN_LAYOUT_MASK >> (layout & 31)) & 1) != 0)
+}
+
+/// Whether a texture entry names its texture as written for queue ordering.
+#[inline(always)]
+fn says_written(zeros: bool, layout_after: u32) -> bool {
+    zeros || written_layout(layout_after)
+}
+
+/// Read-only texture layouts that cannot mutate contents (`W14A-18`, `81-bandaid` `c42c70b`).
+#[inline(always)]
+fn pure_read_layout(layout: u32) -> bool {
+    matches!(
+        layout,
+        LAYOUT_GENERIC_READ
+            | LAYOUT_DEPTH_STENCIL_READ
+            | LAYOUT_SHADER_RESOURCE
+            | LAYOUT_COPY_SOURCE
+            | LAYOUT_RESOLVE_SOURCE
+            | LAYOUT_SHADING_RATE_SOURCE
+            | LAYOUT_DIRECT_GENERIC_READ
+            | LAYOUT_DIRECT_SHADER_RESOURCE
+            | LAYOUT_DIRECT_COPY_SOURCE
+            | LAYOUT_COMPUTE_GENERIC_READ
+            | LAYOUT_COMPUTE_SHADER_RESOURCE
+            | LAYOUT_COMPUTE_COPY_SOURCE
+    )
+}
+
+/// `LARP_DISCARD_READ_KEEP`: default ON (`0|off|false|no` disables).
+/// Skips discard-zeroing a shader-written UAV-only texture when transitioned
+/// from `LAYOUT_UNDEFINED` into a pure-read layout (`81-bandaid` `c42c70b`).
+fn parse_discard_read_keep(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn discard_read_keep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_discard_read_keep(std::env::var("LARP_DISCARD_READ_KEEP").ok().as_deref());
+        tracing::info!(
+            on,
+            "barriers: shader-written UAV-only textures keep content on UNDEFINED -> read discard (LARP_DISCARD_READ_KEEP)"
+        );
+        on
+    })
+}
+
+/// Bounded sharded set keyed by `Arc::as_ptr(&host_tex)` holding `Weak<T>` so
+/// live `HostTexture` addresses are 100% ABA-free with zero false positives and
+/// automatic reclamation of dropped textures (zero changes to `resource.rs`).
+const SHADER_WRITTEN_SHARDS: usize = 64;
+const SHADER_WRITTEN_PRUNE_AT: usize = 1024;
+const SHADER_WRITTEN_SHARD_CAP: usize = 8192;
+
+struct ShaderWrittenTracker<T> {
+    shards: [std::sync::Mutex<crate::host::FastMap<usize, std::sync::Weak<T>>>; SHADER_WRITTEN_SHARDS],
+}
+
+impl<T> ShaderWrittenTracker<T> {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| std::sync::Mutex::new(crate::host::FastMap::default())),
+        }
+    }
+
+    #[inline]
+    fn shard(&self, key: usize) -> &std::sync::Mutex<crate::host::FastMap<usize, std::sync::Weak<T>>> {
+        &self.shards[(key >> 4).wrapping_mul(0x9E37_79B9) & (SHADER_WRITTEN_SHARDS - 1)]
+    }
+
+    #[inline]
+    fn note(&self, item: &std::sync::Arc<T>) {
+        let key = std::sync::Arc::as_ptr(item) as usize;
+        let mut map = self.shard(key).lock().unwrap_or_else(|e| e.into_inner());
+        if map.contains_key(&key) {
+            return;
+        }
+        if map.len() >= SHADER_WRITTEN_PRUNE_AT {
+            map.retain(|_, w| w.strong_count() > 0);
+        }
+        if map.len() < SHADER_WRITTEN_SHARD_CAP {
+            map.insert(key, std::sync::Arc::downgrade(item));
+        }
+    }
+
+    #[inline]
+    fn contains(&self, item: &std::sync::Arc<T>) -> bool {
+        let key = std::sync::Arc::as_ptr(item) as usize;
+        let map = self.shard(key).lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&key).is_some_and(|w| w.strong_count() > 0)
+    }
+}
+
+fn shader_written_textures() -> &'static ShaderWrittenTracker<crate::resource::HostTexture> {
+    static TRACKER: std::sync::OnceLock<ShaderWrittenTracker<crate::resource::HostTexture>> =
+        std::sync::OnceLock::new();
+    TRACKER.get_or_init(ShaderWrittenTracker::new)
+}
+
+#[inline]
+fn note_shader_written(host_tex: &std::sync::Arc<crate::resource::HostTexture>) {
+    shader_written_textures().note(host_tex);
+}
+
+#[inline]
+fn is_shader_written(host_tex: &std::sync::Arc<crate::resource::HostTexture>) -> bool {
+    shader_written_textures().contains(host_tex)
 }
 
 /// One side of a title texture entry on the host: the layout, access and
@@ -2520,6 +2647,111 @@ pub(crate) fn holds(layout: u32, access: u32) -> bool {
         ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22 | 24 | 25 | 28),
         ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 18 | 23 | 24 | 29),
         _ => false,
+    }
+}
+
+/// Both layouts allow shader reads, but only the direct one allows depth reads.
+/// They are distinct even when the title mentions only the shared access
+/// (`W14A-4`, `02-larpcity #526` `ffce03454`, GPL-3.0-or-later).
+#[allow(dead_code)] // Cross-file hook awaiting unowned `host.rs` submission reconciliation (`W14A-4`).
+pub(crate) fn generic_read(layout: u32) -> bool {
+    matches!(layout, LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ)
+}
+
+/// Move one plane/mip/slice to the incoming layout named by a title barrier.
+/// `(sync, access)` is the consumer barrier's before-side so sequential
+/// barriers stay compatible (`SYNC_NONE` is widened to `SYNC_ALL`/`ACCESS_COMMON`).
+#[allow(dead_code)] // Cross-file hook awaiting unowned `host.rs` submission reconciliation (`W14A-4`).
+pub(crate) fn read_bridge(
+    texture: &ID3D12Resource,
+    index: u32,
+    actual: u32,
+    expected: u32,
+    before: (u32, u32),
+) -> Option<Texture> {
+    use windows::core::Interface;
+    read_bridge_raw(texture.as_raw(), index, actual, expected, before)
+}
+
+fn read_bridge_raw(
+    resource: *mut core::ffi::c_void,
+    index: u32,
+    actual: u32,
+    expected: u32,
+    (sync, access): (u32, u32),
+) -> Option<Texture> {
+    let (sync, access) = if sync == SYNC_NONE { (SYNC_ALL, ACCESS_COMMON) } else { (sync, access) };
+    (actual != expected && generic_read(actual) && generic_read(expected)).then(|| Texture {
+        sync: [SYNC_ALL, sync],
+        access: [ACCESS_COMMON, access],
+        layout: [actual, expected],
+        resource,
+        sub: [index, 0, 0, 0, 0, 0],
+        flags: 0,
+    })
+}
+
+/// Widens a narrow `SyncBefore` when upgrading a pre-use depth-read barrier
+/// (`W14A-4`, `02-larpcity #526` `ffce03454`).
+#[allow(dead_code)] // Cross-file hook awaiting unowned `host.rs` submission reconciliation (`W14A-4`).
+#[inline]
+pub(crate) fn widen_depth_read_sync_before(barrier: &mut Texture) {
+    if barrier.sync[0] == SYNC_NONE {
+        barrier.sync[0] = SYNC_ALL;
+        barrier.access[0] = ACCESS_COMMON;
+    } else if matches!(barrier.layout[0], LAYOUT_DIRECT_GENERIC_READ | LAYOUT_DEPTH_STENCIL_READ)
+        && (barrier.access[0] & ACCESS_DEPTH_STENCIL_READ) != 0
+        && (barrier.sync[0] & (SYNC_ALL | SYNC_DEPTH_STENCIL)) == 0
+    {
+        barrier.sync[0] |= SYNC_DEPTH_STENCIL;
+    }
+}
+
+/// Visits flattened subresource indices covered by `sub` in plane-major order
+/// (`W14A-4`, `02-larpcity #526` `ffce03454`).
+#[allow(dead_code)] // Cross-file hook awaiting unowned `host.rs` submission reconciliation (`W14A-4`).
+pub(crate) fn for_subresources(shape: [u32; 3], sub: [u32; 6], mut visit: impl FnMut(u32)) {
+    let [mips, slices, planes] = shape;
+    let Some(total) = mips.checked_mul(slices).and_then(|n| n.checked_mul(planes)) else {
+        return;
+    };
+    if sub[1] == 0 {
+        if sub[0] == u32::MAX {
+            (0..total).for_each(visit);
+        } else if sub[0] < total {
+            visit(sub[0]);
+        }
+        return;
+    }
+    let range = |at: usize, limit: u32| sub[at]..sub[at].saturating_add(sub[at + 1]).min(limit);
+    for plane in range(4, planes) {
+        for slice in range(2, slices) {
+            for mip in range(0, mips) {
+                visit((plane * slices + slice) * mips + mip);
+            }
+        }
+    }
+}
+
+/// Inserts cross-list depth-read reconciliation bridges in reverse index order
+/// while shifting parallel index lists (`zeroed`, `copied`, etc.) to stay aligned
+/// (`W14A-4`, `02-larpcity #526` `ffce03454`).
+#[allow(dead_code)] // Cross-file hook awaiting unowned `host.rs` submission reconciliation (`W14A-4`).
+pub(crate) fn insert_depth_read_repairs(
+    textures: &mut Vec<Texture>,
+    repairs: &mut Vec<(usize, Texture)>,
+    shift_indices: &mut [&mut Vec<usize>],
+) {
+    repairs.sort_by_key(|&(at, _)| at);
+    for (at, bridge) in repairs.drain(..).rev() {
+        textures.insert(at, bridge);
+        for list in shift_indices.iter_mut() {
+            for index in list.iter_mut() {
+                if *index >= at {
+                    *index += 1;
+                }
+            }
+        }
     }
 }
 
@@ -3261,7 +3493,6 @@ pub(crate) fn note_raytracing_work(list: &HostList) {
 /// stays itself (the plane pass only runs for the depth plane), and a ranged
 /// barrier is scoped to plane 0 (`FirstPlane = 0, NumPlanes = 1`), matching
 /// `host::depth_plane_sub`.
-#[allow(dead_code)]
 fn twin_depth_sub(sub: [u32; 6]) -> [u32; 6] {
     if sub == WHOLE || sub[1] == 0 {
         sub
@@ -4612,10 +4843,21 @@ impl Read {
             // `Taken::Written` skip redundant clears while promoted UAVs & RTVs take
             // hardware `ClearRenderTargetView` instead of DMA zero-copies.
             let (made_flags, fmt, _, samples, _, _) = host_tex.desc_meta();
+            let flags_d3d = D3D12_RESOURCE_FLAGS(made_flags as i32);
+            let is_uav_only = (!flags_d3d.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+                || host_tex.promoted_rt())
+                && flags_d3d.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            if is_uav_only
+                && pure_read_layout(r.layout[1])
+                && is_shader_written(host_tex)
+                && discard_read_keep()
+            {
+                return (false, false);
+            }
             if let Some(t) = taken(
                 r.layout,
                 r.flags,
-                D3D12_RESOURCE_FLAGS(made_flags as i32),
+                flags_d3d,
                 fmt as u32,
                 samples,
             ) {
@@ -4794,6 +5036,28 @@ impl Read {
         };
         let before = side_with(r.layout[0], r.access[0], r.sync[0], depth_unordered, exact_srv);
         let mut after = side_with(r.layout[1], r.access[1], r.sync[1], depth_unordered, exact_srv);
+        // `WL-A2` (`26-mandy` `e238ef3a3`, GPL-3.0-or-later): keep non-aliased DLSS-RR
+        // G-buffer guide targets in their current layout when the title drops them to
+        // `LAYOUT_UNDEFINED` without discard before the upscaler reads them.
+        if r.layout[1] == LAYOUT_UNDEFINED
+            && r.layout[0] != LAYOUT_UNDEFINED
+            && let Some(slot) = crate::gbuffer::guide_slot(r.resource)
+            && crate::gbuffer::keeps_guide_layout(
+                r.layout,
+                r.flags,
+                self.copies[at].pooled(),
+                crate::resource::alias_of(r.resource as crate::object::This).is_some(),
+            )
+        {
+            after = (before.0, ACCESS_NO_ACCESS, SYNC_NONE);
+            crate::gbuffer::guide_layout_kept(slot);
+        }
+        if matches!(
+            r.layout[1],
+            LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS
+        ) {
+            note_shader_written(&self.copies[at]);
+        }
         let has_twin = twin_opt.is_some();
         if readonly_undef_release(r.layout, r.sync, r.access, has_twin) {
             after.2 = SYNC_NONE;
@@ -4860,7 +5124,7 @@ impl Read {
         self.tex_aliased_zero_hi |= is_hi & aliased_zero;
         self.textures.push(tex);
         self.tex_no_elide.push(no_elide);
-        self.says.push((at, aliased_zero | written_layout(r.layout[1])));
+        self.says.push((at, says_written(aliased_zero, r.layout[1])));
     }
 
     #[inline(always)]
@@ -5038,6 +5302,9 @@ pub(crate) enum Wait {
     /// After `CS_DistanceWindowEmissivesCulling` (`a1f6cdf8874960a9`, `02-larpcity e06dad52`,
     /// W11A-5): orders its window visibility list and draw arguments before later queue work.
     WindowVisibility,
+    /// Acquire both indirect draw arguments and shader-visible visibility mask at the
+    /// deferred window draw (`W14A-15`, `67-moist-larp` `2e047d0f`).
+    WindowMask,
     /// After the DOF temporal resolve compute dispatch (`c89f7bd38af4f529`) on native Windows
     /// NVIDIA Blackwell (`47-clancy-larp dc046a0`, W11A-6), before typed history SRV reads.
     BlackwellDofAfter,
@@ -5178,6 +5445,10 @@ impl Wait {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
             },
+            Wait::WindowMask => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+            },
             Wait::BlackwellDofAfter => Global {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
@@ -5206,6 +5477,7 @@ impl Wait {
             Wait::TextureCopyBefore => "before a texture copy on the card",
             Wait::TextureCopyAfter => "after a texture copy on the card",
             Wait::WindowVisibility => "after the window visibility dispatch",
+            Wait::WindowMask => "before the deferred window mask draw",
             Wait::BlackwellDofAfter => "after Blackwell DOF temporal resolve",
             Wait::Dump => "before the dump's copies of the draw above",
         }
@@ -5217,7 +5489,7 @@ impl Wait {
             Wait::BufferCopyBefore | Wait::TextureCopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::BufferCopyAfter | Wait::TextureCopyAfter => stats::SITE_COPY_AFTER,
-            Wait::WindowVisibility => stats::SITE_WINDOW_VISIBILITY,
+            Wait::WindowVisibility | Wait::WindowMask => stats::SITE_WINDOW_VISIBILITY,
             Wait::BlackwellDofAfter => stats::SITE_BLACKWELL_DOF_AFTER,
             Wait::Dump => stats::SITE_DUMP,
         }
@@ -5630,7 +5902,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     let g = wait.global();
     if !is_copy_after
         && !wait.is_dump()
-        && !matches!(wait, Wait::WindowVisibility | Wait::BlackwellDofAfter)
+        && !matches!(wait, Wait::WindowVisibility | Wait::WindowMask | Wait::BlackwellDofAfter)
         && (barrier_flags() & BF_DEDUP_GLOBAL) != 0
         && !list.loom.has_pending_or_owed_or_rt()
         && list.last_global_barrier().is_some_and(|prev| graph::global_dominates(prev, g))
@@ -5664,7 +5936,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     // immediately following raw host copy: buffer them in Loom so they coalesce
     // with any subsequent title barrier and avoid prematurely draining unrelated
     // deferred `owed` / `SYNC_SPLIT` graphics waits between compute dispatches.
-    if matches!(wait, Wait::WindowVisibility | Wait::BlackwellDofAfter) && loom::push_global(list, g) {
+    if matches!(wait, Wait::WindowVisibility | Wait::WindowMask | Wait::BlackwellDofAfter) && loom::push_global(list, g) {
         return;
     }
     if !is_copy_after && loom::flush_with_global(list, g) {
@@ -6704,11 +6976,11 @@ fn apply_side_effects_before(list: &HostList, read: &mut Read, is_compute: bool)
         let depth_raw = depth.texture.as_raw();
         // Fuse `twin_out`'s trailing `DEPTH_STENCIL_WRITE -> COMMON` barrier directly into
         // the matching `COMMON -> target` barrier in `read.textures` when safe, avoiding a
-        // double depth-pipeline flush. Fusion requires `WHOLE` and exclusivity on `depth_raw`
-        // (once fusion tracks `twin_depth_sub(*sub)`, replace `WHOLE` accordingly).
+        // double depth-pipeline flush (`V6-A6` rem: supports ranged `twin_depth_sub(*sub)`).
+        let depth_sub = twin_depth_sub(*sub);
         let fuse_idx = (!read.textures.is_empty() && !is_compute).then(|| {
             let first = read.textures.iter().position(|t| t.resource == depth_raw)?;
-            can_fuse_plane_pass(&read.textures, first, WHOLE).then_some(first)
+            can_fuse_plane_pass(&read.textures, first, depth_sub).then_some(first)
         }).flatten();
         if list.twin_out(depth, twin, *sub, fuse_idx.is_some())
             && let Some(idx) = fuse_idx
@@ -8000,11 +8272,14 @@ fn taken(
     if layout[0] != LAYOUT_UNDEFINED || layout[1] == LAYOUT_UNDEFINED {
         return None;
     }
-    let unordered = matches!(layout[1], LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS);
+    let unordered = matches!(
+        layout[1],
+        LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS
+    );
     let target = made.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
     Some(if flags & 1 == 0 {
         Taken::Kept
-    } else if written_layout(layout[1]) && !unordered {
+    } else if discard_written_layout(layout[1]) && !unordered {
         Taken::Written
     } else if samples > 1 {
         Taken::Samples
@@ -12694,5 +12969,158 @@ mod device_copy_source_tests {
                 assert!(pair_legal(b.sync[i], b.access[i], b.layout[i]));
             }
         }
+    }
+
+    #[test]
+    fn wp005_compute_write_layouts_split_from_discard_zeroing() {
+        use super::{
+            LAYOUT_COMPUTE_COPY_DEST, LAYOUT_COMPUTE_UNORDERED_ACCESS, LAYOUT_COPY_DEST,
+            LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED, Taken, discard_written_layout, says_written,
+            taken, written_layout,
+        };
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET as TARGET,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS as UNORDERED,
+        };
+        assert!(written_layout(LAYOUT_COMPUTE_UNORDERED_ACCESS));
+        assert!(written_layout(LAYOUT_COMPUTE_COPY_DEST));
+        assert!(!discard_written_layout(LAYOUT_COMPUTE_UNORDERED_ACCESS));
+        assert!(!discard_written_layout(LAYOUT_COMPUTE_COPY_DEST));
+        assert!(says_written(false, LAYOUT_COMPUTE_UNORDERED_ACCESS));
+        assert!(says_written(false, LAYOUT_COMPUTE_COPY_DEST));
+        assert!(says_written(true, LAYOUT_SHADER_RESOURCE));
+        assert!(!says_written(false, LAYOUT_SHADER_RESOURCE));
+
+        // Partial compute UAV first use still zeroes instead of classifying as Written.
+        assert_eq!(
+            taken([LAYOUT_UNDEFINED, LAYOUT_COMPUTE_UNORDERED_ACCESS], 1, TARGET | UNORDERED, 26, 1),
+            Some(Taken::Cleared)
+        );
+        assert_eq!(
+            taken([LAYOUT_UNDEFINED, LAYOUT_COMPUTE_UNORDERED_ACCESS], 1, UNORDERED, 26, 1),
+            Some(Taken::Copied)
+        );
+        assert_eq!(
+            taken([LAYOUT_UNDEFINED, LAYOUT_COMPUTE_COPY_DEST], 1, UNORDERED, 26, 1),
+            Some(Taken::Copied)
+        );
+        assert_eq!(
+            taken([LAYOUT_UNDEFINED, LAYOUT_COPY_DEST], 1, TARGET | UNORDERED, 26, 1),
+            Some(Taken::Written)
+        );
+    }
+
+    #[test]
+    fn w14a4_depth_ranges_and_read_bridges_and_repairs() {
+        use super::{
+            ACCESS_COMMON, ACCESS_DEPTH_STENCIL_READ, ACCESS_SHADER_RESOURCE, LAYOUT_COMMON,
+            LAYOUT_DIRECT_GENERIC_READ, LAYOUT_GENERIC_READ, LAYOUT_SHADER_RESOURCE,
+            LAYOUT_UNDEFINED, SYNC_ALL, SYNC_ALL_SHADING, SYNC_DEPTH_STENCIL, SYNC_NONE,
+            SYNC_PIXEL_SHADING, Texture, WHOLE, for_subresources, generic_read,
+            insert_depth_read_repairs, read_bridge_raw, widen_depth_read_sync_before,
+        };
+        let mut out = Vec::new();
+        for_subresources([3, 2, 2], WHOLE, |i| out.push(i));
+        assert_eq!(out, (0..12).collect::<Vec<_>>());
+        out.clear();
+        for_subresources([3, 2, 2], [1, u32::MAX, 1, 1, 0, 2], |i| out.push(i));
+        assert_eq!(out, [4, 5, 10, 11]);
+        out.clear();
+        for_subresources([3, 2, 2], [0, 1, 0, 2, 1, 1], |i| out.push(i));
+        assert_eq!(out, [6, 9]);
+
+        assert!(generic_read(LAYOUT_GENERIC_READ));
+        assert!(generic_read(LAYOUT_DIRECT_GENERIC_READ));
+        assert!(!generic_read(LAYOUT_SHADER_RESOURCE));
+        let bridge = read_bridge_raw(
+            0x300 as *mut core::ffi::c_void,
+            1,
+            LAYOUT_DIRECT_GENERIC_READ,
+            LAYOUT_GENERIC_READ,
+            (SYNC_NONE, 0),
+        )
+        .expect("distinct generic read layouts bridge");
+        assert_eq!((bridge.sync, bridge.access), ([SYNC_ALL; 2], [ACCESS_COMMON; 2]));
+        assert_eq!(bridge.sub, [1, 0, 0, 0, 0, 0]);
+        assert!(
+            read_bridge_raw(
+                std::ptr::null_mut(),
+                0,
+                LAYOUT_UNDEFINED,
+                LAYOUT_GENERIC_READ,
+                (SYNC_NONE, 0)
+            )
+            .is_none()
+        );
+
+        let mut b = Texture {
+            sync: [SYNC_PIXEL_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_DEPTH_STENCIL_READ, ACCESS_SHADER_RESOURCE],
+            layout: [LAYOUT_DIRECT_GENERIC_READ, LAYOUT_SHADER_RESOURCE],
+            resource: std::ptr::null_mut(),
+            sub: WHOLE,
+            flags: 0,
+        };
+        widen_depth_read_sync_before(&mut b);
+        assert_ne!(b.sync[0] & SYNC_DEPTH_STENCIL, 0);
+        b.sync[0] = SYNC_NONE;
+        widen_depth_read_sync_before(&mut b);
+        assert_eq!((b.sync[0], b.access[0]), (SYNC_ALL, ACCESS_COMMON));
+
+        let base = Texture {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+            layout: [LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE],
+            resource: 0x100 as *mut core::ffi::c_void,
+            sub: WHOLE,
+            flags: 0,
+        };
+        let mut textures = vec![base, base];
+        let mut repairs = vec![(1, Texture { resource: 0x200 as *mut core::ffi::c_void, ..base })];
+        let mut idx = vec![0usize, 1usize];
+        insert_depth_read_repairs(&mut textures, &mut repairs, &mut [&mut idx]);
+        assert_eq!(textures.len(), 3);
+        assert_eq!(textures[1].resource as usize, 0x200);
+        assert_eq!(idx, vec![0, 2]);
+    }
+
+    #[test]
+    fn window_mask_orders_indirect_and_shader_reads() {
+        use super::{ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, Wait};
+        let barrier = Wait::WindowMask.global();
+        assert!(barrier.orders_indirect() && barrier.global_takes());
+        assert_ne!(barrier.access[1] & ACCESS_SHADER_RESOURCE, 0);
+        assert_eq!(barrier.access[0], ACCESS_UNORDERED_ACCESS);
+    }
+
+    #[test]
+    fn discard_read_keep_tracks_uav_textures_and_pure_reads() {
+        use super::{
+            LAYOUT_COMMON, LAYOUT_COMPUTE_SHADER_RESOURCE, LAYOUT_DIRECT_GENERIC_READ,
+            LAYOUT_GENERIC_READ, LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED,
+            LAYOUT_UNORDERED_ACCESS, ShaderWrittenTracker, parse_discard_read_keep,
+            pure_read_layout,
+        };
+        assert!(pure_read_layout(LAYOUT_SHADER_RESOURCE));
+        assert!(pure_read_layout(LAYOUT_GENERIC_READ));
+        assert!(pure_read_layout(LAYOUT_DIRECT_GENERIC_READ));
+        assert!(pure_read_layout(LAYOUT_COMPUTE_SHADER_RESOURCE));
+        assert!(!pure_read_layout(LAYOUT_UNORDERED_ACCESS));
+        assert!(!pure_read_layout(LAYOUT_COMMON));
+        assert!(!pure_read_layout(LAYOUT_UNDEFINED));
+        assert!(parse_discard_read_keep(None));
+        assert!(parse_discard_read_keep(Some("1")));
+        assert!(!parse_discard_read_keep(Some("0")));
+        assert!(!parse_discard_read_keep(Some("off")));
+        let tracker: ShaderWrittenTracker<u32> = ShaderWrittenTracker::new();
+        let a = std::sync::Arc::new(1u32);
+        let b = std::sync::Arc::new(2u32);
+        assert!(!tracker.contains(&a));
+        tracker.note(&a);
+        assert!(tracker.contains(&a));
+        assert!(!tracker.contains(&b));
+        let key = std::sync::Arc::as_ptr(&a) as usize;
+        drop(a);
+        assert!(!tracker.shard(key).lock().unwrap().get(&key).is_some_and(|w| w.strong_count() > 0));
     }
 }
