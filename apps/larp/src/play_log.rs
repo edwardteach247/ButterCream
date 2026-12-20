@@ -9,6 +9,30 @@ use std::path::{Path, PathBuf};
 
 const PREFIX: &str = "larp-play-";
 const KEEP: usize = 10;
+/// Clean-room per-session rotating log cap (30 MiB, `CR-9`).
+const MAX_LOG_BYTES: u64 = 30 << 20;
+
+/// Rotates `active_path` to `<stem>.1.log` once written bytes reach `max_bytes`,
+/// returning a fresh handle at `active_path` so runaway sessions stay bounded.
+fn maybe_rotate_log(
+    file: &mut std::fs::File,
+    active_path: &Path,
+    written: &mut u64,
+    max_bytes: u64,
+) {
+    if max_bytes == 0 || *written < max_bytes {
+        return;
+    }
+    let _ = file.flush();
+    let rotated = active_path.with_extension("1.log");
+    let _ = std::fs::remove_file(&rotated);
+    if std::fs::rename(active_path, &rotated).is_ok()
+        && let Ok(fresh) = std::fs::File::create(active_path)
+    {
+        *file = fresh;
+        *written = 0;
+    }
+}
 
 /// Starts the standalone play log when attached to a live console.
 /// Skips automatically when `LARP_PLAY_LOG=0` or when stdout is already
@@ -28,7 +52,7 @@ pub(crate) unsafe fn start() -> Option<PathBuf> {
         let logs = default_logs_dir()?;
         let (path, file) = open_first(&[logs]).ok()?;
         // SAFETY: caller guarantees single-threaded startup before spawning threads.
-        if unsafe { tee(file) } { Some(path) } else { None }
+        if unsafe { tee(file, path.clone()) } { Some(path) } else { None }
     }
     #[cfg(not(windows))]
     {
@@ -132,7 +156,7 @@ fn plain(text: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(windows)]
-unsafe fn tee(mut file: std::fs::File) -> bool {
+unsafe fn tee(mut file: std::fs::File, active_path: PathBuf) -> bool {
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::Console::{
@@ -155,13 +179,18 @@ unsafe fn tee(mut file: std::fs::File) -> bool {
                 let console = console_at as HANDLE;
                 let mut buf = vec![0u8; 1 << 16];
                 let mut held: Vec<u8> = Vec::new();
+                let mut written = 0u64;
                 loop {
                     let n = match pipe.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => n,
                     };
                     let chunk = &buf[..n];
-                    let _ = file.write_all(&plain(chunk));
+                    let stripped = plain(chunk);
+                    if file.write_all(&stripped).is_ok() {
+                        written = written.saturating_add(stripped.len() as u64);
+                        maybe_rotate_log(&mut file, &active_path, &mut written, MAX_LOG_BYTES);
+                    }
                     let _ = file.flush();
                     held.extend_from_slice(chunk);
                     let upto = match std::str::from_utf8(&held) {
@@ -227,6 +256,25 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(PREFIX))
             .collect();
         assert_eq!(left.len(), KEEP - 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotates_play_log_at_size_cap() {
+        let dir = std::env::temp_dir().join(format!("larp-play-log-rot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let active = dir.join("larp-play-test.log");
+        let mut f = std::fs::File::create(&active).unwrap();
+        let mut written = 0u64;
+        f.write_all(b"abcdef").unwrap();
+        written += 6;
+        maybe_rotate_log(&mut f, &active, &mut written, 5);
+        assert_eq!(written, 0);
+        assert_eq!(std::fs::read_to_string(active.with_extension("1.log")).unwrap(), "abcdef");
+        f.write_all(b"123").unwrap();
+        drop(f);
+        assert_eq!(std::fs::read_to_string(&active).unwrap(), "123");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
