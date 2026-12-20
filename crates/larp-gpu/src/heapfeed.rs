@@ -290,6 +290,9 @@ struct Heap {
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
+    /// Monotonic sequence numbers matching `queued` for merging TLS feed lanes
+    /// (`LARP_TLS_FEED_LANES`, `46-ravana 8166e520`) in exact last-writer-wins order.
+    queued_seqs: Vec<u64>,
     /// Bitmask of copy-fence domains (`COPY_MASK_FH`, `COPY_MASK_OTHER`)
     /// touched by entries currently sitting in `self.queued`.
     queued_mask: u8,
@@ -319,6 +322,7 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
+    queued_seqs: Vec::new(),
     queued_mask: 0,
     in_send_mask: 0,
     last_signaled: [0, 0],
@@ -1096,7 +1100,7 @@ enum DirectFlight {
 #[cold]
 #[inline(never)]
 fn enter_direct_flight_stripe(from: usize, fh_pre_ok: bool) -> (DirectFlight, u64, u64) {
-    let in_flight_idx = (from >> DIRECT_STRIPE_SHIFT) & (DIRECT_IN_FLIGHT_STRIPES - 1);
+    let in_flight_idx = (from >> direct_stripe_shift()) & (DIRECT_IN_FLIGHT_STRIPES - 1);
     if fh_pre_ok {
         DIRECT_FH_IN_FLIGHT[in_flight_idx].0.fetch_add(1, Ordering::SeqCst);
         (
@@ -1258,14 +1262,42 @@ pub(crate) fn copy_signaled(copy_gen: u64, fence_val: u64) {
         fence_val,
     );
 }
-/// 2048-way cache-line-padded address-striped futex locks (16 KiB granularity ->
-/// 32 MiB wrap, cutting multi-stripe atomic `cmpxchg`/`xchg` WCB drains and 16 MiB
-/// wrap-aliasing collisions in half across the 182 MiB fed heap while small
-/// `<= 16 KiB` `WriteBack`s and `Transient*` are already lockless).
+/// 8192-way cache-line-padded address-striped futex locks covering a 32 MiB wrap
+/// window at 4 KiB granularity (`LARP_HEAPFEED_4K_STRIPE`, default ON; `shift=12`,
+/// or `shift=14` = 16 KiB when set to `0|off|false|no`).
+///
+/// `[CLEAN-ROOM]` W14C-10 note: 4 KiB stripe sizing reduces false contention on
+/// overlapping ReBAR direct writes (independent clean-room derivation alongside
+/// `83-vividia bbd024e` idea).
+///
 /// Uncontended lock/unlock is a single `cmpxchg`/`xchg`; contention spins briefly
 /// (64 pauses + `SwitchToThread`) then sleeps via `WaitOnAddress`.
-const DIRECT_STRIPE_SHIFT: usize = 14;
-const DIRECT_STRIPES: usize = 2048;
+const DIRECT_STRIPE_SHIFT_4K: usize = 12;
+const DIRECT_STRIPE_SHIFT_16K: usize = 14;
+const DIRECT_STRIPES: usize = 8192;
+
+fn parse_heapfeed_4k_stripe(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+#[inline(always)]
+fn direct_stripe_shift() -> usize {
+    static SHIFT: OnceLock<usize> = OnceLock::new();
+    *SHIFT.get_or_init(|| {
+        let on_4k = parse_heapfeed_4k_stripe(std::env::var("LARP_HEAPFEED_4K_STRIPE").ok().as_deref());
+        let shift = if on_4k {
+            DIRECT_STRIPE_SHIFT_4K
+        } else {
+            DIRECT_STRIPE_SHIFT_16K
+        };
+        tracing::info!(
+            stripe_bytes = 1usize << shift,
+            on_4k,
+            "fed graphics heap: direct write stripe granularity (LARP_HEAPFEED_4K_STRIPE, default ON)"
+        );
+        shift
+    })
+}
 
 /// Bounded spin -> yield -> 1 ms sleep backoff (`P1-Z13`) for waiting on
 /// short-lived cross-thread writers (`DIRECT_SLOTS` / `STAGING_IN_FLIGHT`) so
@@ -1444,30 +1476,35 @@ impl Drop for SingleStripeGuard {
 #[cfg(test)]
 #[inline(always)]
 fn lock_single_stripe(addr: usize) -> SingleStripeGuard {
-    let idx = (addr >> DIRECT_STRIPE_SHIFT) & (DIRECT_STRIPES - 1);
+    lock_single_stripe_with_shift(addr, direct_stripe_shift())
+}
+
+#[cfg(test)]
+#[inline(always)]
+fn lock_single_stripe_with_shift(addr: usize, shift: usize) -> SingleStripeGuard {
+    let idx = (addr >> shift) & (DIRECT_STRIPES - 1);
     DIRECT_LOCKS[idx].lock();
     SingleStripeGuard(idx)
 }
 
-/// Maximum consecutive non-wrapping 8 KiB stripes acquired opportunistically via
-/// `try_lock` in one batched [`copy_chunked`] transfer (up to 256 KiB per `take()`,
-/// cutting `avx2_wide` warmup/drain restarts by 4x on bulk `gpupool` writes).
+/// Maximum consecutive non-wrapping stripes acquired opportunistically via
+/// `try_lock` in one batched [`copy_chunked`] transfer.
 const MAX_STRIPE_BATCH: usize = 32;
 
 /// Acquires the stripe covering `cur` with a blocking `lock()`, then extends up
 /// to [`MAX_STRIPE_BATCH`] strictly consecutive ascending non-wrapping stripes
 /// (`next_idx < DIRECT_STRIPES`) via non-blocking `try_lock()`. Because extra
 /// stripes are strictly `try_lock` and never wrap, this cannot deadlock or
-/// double-lock a stripe even for copies `> 16 MiB`.
+/// double-lock a stripe even for copies `> 32 MiB`.
 ///
 /// Returns `(start_idx, count, locked_end)` where `DIRECT_LOCKS[start_idx..start_idx + count]`
 /// are locked and `[cur, locked_end)` is covered (`cur < locked_end <= b`).
 #[inline]
-fn lock_stripe_run(cur: usize, b: usize) -> (usize, usize, usize) {
-    let mut stripe = cur >> DIRECT_STRIPE_SHIFT;
+fn lock_stripe_run_with_shift(cur: usize, b: usize, shift: usize) -> (usize, usize, usize) {
+    let mut stripe = cur >> shift;
     let start_idx = stripe & (DIRECT_STRIPES - 1);
     DIRECT_LOCKS[start_idx].lock();
-    let mut locked_end = ((stripe + 1) << DIRECT_STRIPE_SHIFT).min(b);
+    let mut locked_end = ((stripe + 1) << shift).min(b);
     let mut count = 1usize;
     while locked_end < b && count < MAX_STRIPE_BATCH {
         let next_idx = start_idx + count;
@@ -1478,7 +1515,7 @@ fn lock_stripe_run(cur: usize, b: usize) -> (usize, usize, usize) {
             break;
         }
         stripe += 1;
-        locked_end = ((stripe + 1) << DIRECT_STRIPE_SHIFT).min(b);
+        locked_end = ((stripe + 1) << shift).min(b);
         count += 1;
     }
     (start_idx, count, locked_end)
@@ -1494,11 +1531,16 @@ fn unlock_stripe_run(start_idx: usize, count: usize) {
 /// Copies `[a, b)` into `direct` under [`DIRECT_LOCKS`], batching up to
 /// [`MAX_STRIPE_BATCH`] contiguous uncontended stripes into a single `take()`
 /// call so large `WriteBack > 16 KiB` / `Material` / `RecordPool` runs keep
-/// `avx2_wide`'s prefetch stream warm and avoid staggered 8 KiB `xchg` WCB drains.
+/// `avx2_wide`'s prefetch stream warm and avoid staggered `xchg` WCB drains.
 #[inline]
 fn copy_chunked(start: usize, direct: usize, a: usize, b: usize) {
-    if ((a ^ (b - 1)) >> DIRECT_STRIPE_SHIFT) == 0 {
-        let lock = &DIRECT_LOCKS[(a >> DIRECT_STRIPE_SHIFT) & (DIRECT_STRIPES - 1)];
+    copy_chunked_with_shift(start, direct, a, b, direct_stripe_shift());
+}
+
+#[inline]
+fn copy_chunked_with_shift(start: usize, direct: usize, a: usize, b: usize, shift: usize) {
+    if ((a ^ (b - 1)) >> shift) == 0 {
+        let lock = &DIRECT_LOCKS[(a >> shift) & (DIRECT_STRIPES - 1)];
         lock.lock();
         let dst = (direct + (a - start)) as *mut u8;
         // `take()` calls VEH-protected `safecopy` + `ReadProcessMemory` fallback and
@@ -1509,13 +1551,13 @@ fn copy_chunked(start: usize, direct: usize, a: usize, b: usize) {
     }
     let mut cur = a;
     while cur < b {
-        let (start_idx, count, locked_end) = lock_stripe_run(cur, b);
+        let (start_idx, count, locked_end) = lock_stripe_run_with_shift(cur, b, shift);
         let dst = (direct + (cur - start)) as *mut u8;
         take(cur, dst, locked_end - cur);
         if locked_end < b {
             #[cfg(target_arch = "x86_64")]
             {
-                let next_lock_idx = (locked_end >> DIRECT_STRIPE_SHIFT) & (DIRECT_STRIPES - 1);
+                let next_lock_idx = (locked_end >> shift) & (DIRECT_STRIPES - 1);
                 // SAFETY: non-faulting read prefetch of the next static stripe lock
                 // right before unlocking the current run.
                 unsafe {
@@ -1769,7 +1811,9 @@ impl Feed {
         }
         let at = (from - start) as u64;
         let len = (to - from) as u64;
+        let my_seq = FEED_SEQ.fetch_add(1, Ordering::AcqRel);
         if let Some(last) = self.queued.last_mut()
+            && self.queued_seqs.last() == Some(&my_seq.wrapping_sub(1))
             && let Some(arena) = last.arena
         {
             let old_end = last.at + last.len;
@@ -1779,6 +1823,9 @@ impl Feed {
                     && let Some(data) = self.staging.arena_data(arena, last.offset + last.len)
                 {
                     last.len += len;
+                    if let Some(seq_slot) = self.queued_seqs.last_mut() {
+                        *seq_slot = my_seq;
+                    }
                     STAGING_IN_FLIGHT[epoch].fetch_add(1, Ordering::AcqRel);
                     return Ok(Some((from, data, to - from)));
                 }
@@ -1789,11 +1836,15 @@ impl Feed {
             {
                 // Idle in-place sub-range overwrite: copy synchronously under lock.
                 take(from, data, to - from);
+                if let Some(seq_slot) = self.queued_seqs.last_mut() {
+                    *seq_slot = my_seq;
+                }
                 return Ok(None);
             }
         }
         let (own_buffer, offset, data, arena) = self.cut_upload(len, made)?;
         self.queued.push(Queued { own_buffer, offset, arena, at, len });
+        self.queued_seqs.push(my_seq);
         if !QUEUED.0.load(Ordering::Relaxed) {
             QUEUED.0.store(true, Ordering::Release);
         }
@@ -1809,11 +1860,11 @@ impl Feed {
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<PendingUpload>) -> Result<(), UploadWant> {
         let at = (from - start) as u64;
         let len = (to - from) as u64;
-        // Coalesce with the tail queued arena entry when this write overwrites a
-        // sub-range of it, touches its end, or overlaps its tail: zero new
-        // `Queued` entry, zero staging `waiting` bump, and fewer `CopyBufferRegion`
-        // commands on the copy queue.
+        let my_seq = FEED_SEQ.fetch_add(1, Ordering::AcqRel);
+        // Coalesce with the tail queued arena entry when no TLS lane write intervened
+        // and this write overwrites a sub-range, touches its end, or overlaps its tail.
         if let Some(last) = self.queued.last_mut()
+            && self.queued_seqs.last() == Some(&my_seq.wrapping_sub(1))
             && let Some(arena) = last.arena
             && at >= last.at
             && at <= last.at + last.len
@@ -1828,9 +1879,15 @@ impl Feed {
                         take(from, beside.as_mut_ptr(), to - from);
                         // SAFETY: `data` is mapped upload memory of `to - from` bytes, apart from `model`.
                         unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
+                        if let Some(seq_slot) = self.queued_seqs.last_mut() {
+                            *seq_slot = my_seq;
+                        }
                         return Ok(());
                     }
                     take(from, data, to - from);
+                    if let Some(seq_slot) = self.queued_seqs.last_mut() {
+                        *seq_slot = my_seq;
+                    }
                     return Ok(());
                 }
             } else {
@@ -1845,10 +1902,16 @@ impl Feed {
                         // SAFETY: `data` is mapped upload memory of `to - from` bytes, apart from `model`.
                         unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
                         last.len += extra;
+                        if let Some(seq_slot) = self.queued_seqs.last_mut() {
+                            *seq_slot = my_seq;
+                        }
                         return Ok(());
                     }
                     take(from, data, to - from);
                     last.len += extra;
+                    if let Some(seq_slot) = self.queued_seqs.last_mut() {
+                        *seq_slot = my_seq;
+                    }
                     return Ok(());
                 }
             }
@@ -1864,6 +1927,7 @@ impl Feed {
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
             self.queued.push(Queued { own_buffer, offset, arena, at, len });
+            self.queued_seqs.push(my_seq);
             if !QUEUED.0.load(Ordering::Relaxed) {
                 QUEUED.0.store(true, Ordering::Release);
             }
@@ -1871,11 +1935,366 @@ impl Feed {
         }
         take(from, data, to - from);
         self.queued.push(Queued { own_buffer, offset, arena, at, len });
+        self.queued_seqs.push(my_seq);
         if !QUEUED.0.load(Ordering::Relaxed) {
             QUEUED.0.store(true, Ordering::Release);
         }
         Ok(())
     }
+}
+
+/// Per-thread 64 KiB cached staging lanes for `<= 4 KiB` fallback announcements
+/// (`LARP_TLS_FEED_LANES`, default ON; `0|off|false|no` disables; ported from
+/// `46-ravana 8166e520`, GPL-3.0-or-later).
+const LANE_BLOCK_BYTES: u64 = 64 << 10;
+const LANE_WRITE_MAX: usize = 4 << 10;
+const LANE_ALIGN: usize = 16;
+const LANE_PENDING: u64 = u64::MAX;
+
+static FEED_SEQ: AtomicU64 = AtomicU64::new(1);
+static FEED_LANES_COUNT: AtomicUsize = AtomicUsize::new(0);
+static FEED_LANES: Mutex<Vec<Arc<FeedLane>>> = Mutex::new(Vec::new());
+
+fn parse_tls_feed_lanes(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn tls_feed_lanes_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_tls_feed_lanes(std::env::var("LARP_TLS_FEED_LANES").ok().as_deref());
+        tracing::info!(
+            on,
+            "fed graphics heap: per-thread 64 KiB staging lanes for <=4 KiB fallback writes (LARP_TLS_FEED_LANES, default ON)"
+        );
+        on
+    })
+}
+
+#[repr(align(128))]
+struct FeedLane {
+    /// `0` idle, `LANE_PENDING` while reserving `FEED_SEQ`, else `seq + 1`.
+    busy: AtomicU64,
+    sleepers: AtomicU32,
+    gone: AtomicBool,
+    state: Mutex<FeedLaneState>,
+}
+
+struct LaneBlock {
+    arena: usize,
+    base_offset: u64,
+    base_ptr: *mut u8,
+    used: usize,
+    cap: usize,
+}
+// SAFETY: `base_ptr` lies inside an arena owned by `FEED.staging` whose
+// `usage.waiting` remains `>= 1` until `arena` is released in `take_for_send`.
+unsafe impl Send for LaneBlock {}
+
+struct LaneWrite {
+    seq: u64,
+    arena: usize,
+    offset: u64,
+    at: u64,
+    len: u64,
+    mask: u8,
+}
+
+#[derive(Default)]
+struct FeedLaneState {
+    writes: Vec<LaneWrite>,
+    block: Option<LaneBlock>,
+    carved: bool,
+    retired_arenas: Vec<usize>,
+}
+
+impl FeedLane {
+    fn new() -> Self {
+        Self {
+            busy: AtomicU64::new(0),
+            sleepers: AtomicU32::new(0),
+            gone: AtomicBool::new(false),
+            state: Mutex::new(FeedLaneState::default()),
+        }
+    }
+
+    #[inline]
+    fn state(&self) -> std::sync::MutexGuard<'_, FeedLaneState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[inline]
+    fn idle(&self) {
+        self.busy.store(0, Ordering::SeqCst);
+        if self.sleepers.load(Ordering::SeqCst) != 0 {
+            crate::fence::wake_address((&self.busy as *const AtomicU64).cast());
+        }
+    }
+
+    fn wait_below(&self, cut_seq: u64) {
+        for _ in 0..256 {
+            let b = self.busy.load(Ordering::Acquire);
+            if b == 0 || (b != LANE_PENDING && b - 1 >= cut_seq) {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        let mut yields = 0u32;
+        loop {
+            let b = self.busy.load(Ordering::Acquire);
+            if b == 0 || (b != LANE_PENDING && b - 1 >= cut_seq) {
+                return;
+            }
+            if yields < 64 {
+                yields += 1;
+                std::thread::yield_now();
+                continue;
+            }
+            self.sleepers.fetch_add(1, Ordering::SeqCst);
+            let b2 = self.busy.load(Ordering::SeqCst);
+            if b2 != 0 && (b2 == LANE_PENDING || b2 - 1 < cut_seq) {
+                // SAFETY: `self.busy` and `b2` are aligned live 8-byte values.
+                unsafe {
+                    let _ = crate::fence::wait_on_address(
+                        (&self.busy as *const AtomicU64).cast(),
+                        (&b2 as *const u64).cast(),
+                        8,
+                        1,
+                    );
+                }
+            }
+            self.sleepers.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+struct ThreadLaneHandle(Arc<FeedLane>);
+
+impl Drop for ThreadLaneHandle {
+    fn drop(&mut self) {
+        self.0.gone.store(true, Ordering::Release);
+    }
+}
+
+thread_local! {
+    static THREAD_FEED_LANE: std::cell::RefCell<Option<ThreadLaneHandle>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn current_feed_lane() -> Arc<FeedLane> {
+    THREAD_FEED_LANE.with_borrow_mut(|slot| {
+        if let Some(handle) = slot {
+            return Arc::clone(&handle.0);
+        }
+        let lane = Arc::new(FeedLane::new());
+        {
+            let mut lanes = FEED_LANES.lock().unwrap_or_else(|e| e.into_inner());
+            lanes.push(Arc::clone(&lane));
+            FEED_LANES_COUNT.store(lanes.len(), Ordering::Release);
+        }
+        *slot = Some(ThreadLaneHandle(Arc::clone(&lane)));
+        lane
+    })
+}
+
+/// Attempts to place a `<= 4 KiB` fallback write onto this thread's 64 KiB
+/// cached staging lane without holding `FEED.lock()` per announcement.
+/// Returns `false` if any precondition fails (caller falls back to `FEED.lock()`).
+fn try_tls_feed_lane(
+    start: usize,
+    from: usize,
+    to: usize,
+    event: Event,
+    fallback_mask: u8,
+) -> bool {
+    let copy_len = to - from;
+    if copy_len == 0
+        || copy_len > LANE_WRITE_MAX
+        || !tls_feed_lanes_enabled()
+        || check_on()
+        || !outside_cards_own_envelope(from, to)
+    {
+        return false;
+    }
+    let aligned_len = copy_len.next_multiple_of(LANE_ALIGN);
+    let lane = current_feed_lane();
+
+    // Ensure the lane has a 64 KiB block while `lane.busy == 0` so there is
+    // never a cycle between `lane.state -> FEED.lock()` and `take_for_send`'s
+    // wait on `lane.busy`.
+    {
+        let mut state = lane.state();
+        let need_block = state
+            .block
+            .as_ref()
+            .is_none_or(|b| b.used.saturating_add(aligned_len) > b.cap);
+        if need_block {
+            if let Some(old) = state.block.take() {
+                state.retired_arenas.push(old.arena);
+            }
+            drop(state);
+            let mut made: Option<PendingUpload> = None;
+            let mut carved_ok = false;
+            for _ in 0..2 {
+                let mut state = lane.state();
+                if state
+                    .block
+                    .as_ref()
+                    .is_some_and(|b| b.used.saturating_add(aligned_len) <= b.cap)
+                {
+                    carved_ok = true;
+                    break;
+                }
+                let want = {
+                    let mut feed = feed();
+                    #[cfg(feature = "diagnostics")]
+                    if feed.model.is_some() {
+                        drop(feed);
+                        drop(state);
+                        drop(made);
+                        return false;
+                    }
+                    if feed.heap.as_ref().is_none_or(|h| h.start != start || to > h.end) {
+                        drop(feed);
+                        drop(state);
+                        drop(made);
+                        return false;
+                    }
+                    match feed.cut_upload(LANE_BLOCK_BYTES, &mut made) {
+                        Ok((None, base_offset, base_ptr, Some(arena))) => {
+                            state.block = Some(LaneBlock {
+                                arena,
+                                base_offset,
+                                base_ptr,
+                                used: 0,
+                                cap: LANE_BLOCK_BYTES as usize,
+                            });
+                            state.carved = true;
+                            carved_ok = true;
+                            None
+                        }
+                        Ok((own, _, _, arena)) => {
+                            if let Some(a) = arena {
+                                feed.staging.taken(Some(a), 0);
+                            }
+                            drop(own);
+                            drop(feed);
+                            drop(state);
+                            drop(made);
+                            return false;
+                        }
+                        Err(want) => Some(want),
+                    }
+                };
+                if carved_ok {
+                    break;
+                }
+                drop(state);
+                let Some(want) = want else {
+                    drop(made);
+                    return false;
+                };
+                match want.make() {
+                    Some(m) => made = Some(m),
+                    None => return false,
+                }
+            }
+            drop(made);
+            if !carved_ok {
+                return false;
+            }
+        }
+    }
+
+    let own_seq = CARDS_OWN_META.seq.load(Ordering::Acquire);
+    if (own_seq & 1 != 0) || !outside_cards_own_envelope(from, to) {
+        return false;
+    }
+    lane.busy.store(LANE_PENDING, Ordering::SeqCst);
+    let my_seq = FEED_SEQ.fetch_add(1, Ordering::AcqRel);
+    lane.busy.store(my_seq.saturating_add(1), Ordering::SeqCst);
+
+    let committed = {
+        let mut state = lane.state();
+        if CARDS_OWN_META.seq.load(Ordering::Acquire) != own_seq
+            || !outside_cards_own_envelope(from, to)
+        {
+            false
+        } else if let Some((local_off, arena, base_offset, base_ptr)) = state.block.as_mut().and_then(|block| {
+            if block.used.saturating_add(aligned_len) <= block.cap {
+                let local_off = block.used;
+                block.used += aligned_len;
+                Some((local_off, block.arena, block.base_offset, block.base_ptr))
+            } else {
+                None
+            }
+        }) {
+            state.carved = true;
+            // SAFETY: `local_off + copy_len <= block.cap` inside the arena mapping.
+            let dst = unsafe { base_ptr.add(local_off) };
+            take(from, dst, copy_len);
+            state.writes.push(LaneWrite {
+                seq: my_seq,
+                arena,
+                offset: base_offset + local_off as u64,
+                at: (from - start) as u64,
+                len: copy_len as u64,
+                mask: fallback_mask,
+            });
+            if !QUEUED.0.load(Ordering::Relaxed) {
+                QUEUED.0.store(true, Ordering::Release);
+            }
+            true
+        } else {
+            false
+        }
+    };
+    lane.idle();
+    if committed {
+        count(2 * event as usize, 1);
+        count(2 * event as usize + 1, copy_len as u64);
+    }
+    committed
+}
+
+#[cfg(test)]
+fn drain_feed_lanes_for_test() -> (Vec<(u64, Queued)>, Vec<usize>, u8) {
+    let cut_seq = FEED_SEQ.load(Ordering::SeqCst);
+    let lanes = FEED_LANES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut writes = Vec::new();
+    let mut released_arenas = Vec::new();
+    let mut mask = 0u8;
+    for lane in &lanes {
+        lane.wait_below(cut_seq);
+        let mut state = lane.state();
+        let mut keep = Vec::new();
+        for w in state.writes.drain(..) {
+            if w.seq < cut_seq {
+                mask |= w.mask;
+                writes.push((
+                    w.seq,
+                    Queued {
+                        own_buffer: None,
+                        offset: w.offset,
+                        arena: Some(w.arena),
+                        at: w.at,
+                        len: w.len,
+                    },
+                ));
+            } else {
+                keep.push(w);
+            }
+        }
+        state.writes = keep;
+        released_arenas.append(&mut state.retired_arenas);
+        if (!state.carved || lane.gone.load(Ordering::Acquire))
+            && let Some(block) = state.block.take()
+        {
+            released_arenas.push(block.arena);
+        }
+        state.carved = false;
+    }
+    (writes, released_arenas, mask)
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
@@ -2514,6 +2933,19 @@ fn written_fallback(address: usize, end: usize, len: usize, start: usize, stop: 
                 || (wait_fh && (any_direct_fh_in_flight() || any_thread_fh_slot_in_flight()))
             {
                 wait_backoff(&mut spins);
+            }
+        }
+        // Fast TLS 64 KiB staging lane for `<= 4 KiB` fallback writes
+        // (`LARP_TLS_FEED_LANES`, `46-ravana 8166e520`).
+        if stop != 0 && at < stop && end > start {
+            let lfrom = at.max(start);
+            let lto = end.min(stop);
+            if lfrom < lto
+                && lto - lfrom <= LANE_WRITE_MAX
+                && try_tls_feed_lane(start, lfrom, lto, event, fallback_mask)
+            {
+                drop(made.take());
+                return;
             }
         }
         let mut feed = feed();
@@ -3838,14 +4270,16 @@ fn resolve_uploads_enabled() -> bool {
 pub(crate) fn take_for_send(
     number: u64,
 ) -> Option<(Vec<Queued>, Vec<Option<ID3D12Resource>>, ID3D12Resource, u64)> {
-    let (mut queued, arenas, buffer, copy_gen, drain_epoch) = {
+    let has_lanes = FEED_LANES_COUNT.load(Ordering::Acquire) != 0;
+    let (mut queued, queued_seqs, mut arenas, buffer, mut copy_gen, mut batch_mask, drain_epoch) = {
         let mut feed = feed();
         QUEUED.0.store(false, Ordering::Release);
-        if feed.queued.is_empty() {
+        if feed.queued.is_empty() && !has_lanes {
             return None;
         }
         let drain_epoch = STAGING_EPOCH.fetch_xor(1, Ordering::AcqRel) & 1;
         let queued = std::mem::take(&mut feed.queued);
+        let queued_seqs = std::mem::take(&mut feed.queued_seqs);
         let batch_mask = std::mem::replace(&mut feed.queued_mask, 0);
         let mut arenas: Vec<Option<ID3D12Resource>> = Vec::new();
         for q in &queued {
@@ -3859,7 +4293,7 @@ pub(crate) fn take_for_send(
                 }
             }
         }
-        let copy_gen = if META.direct_ptr.load(Ordering::Relaxed) != 0 {
+        let copy_gen = if !has_lanes && META.direct_ptr.load(Ordering::Relaxed) != 0 {
             let mask = if batch_mask != 0 {
                 batch_mask
             } else {
@@ -3881,11 +4315,120 @@ pub(crate) fn take_for_send(
             0
         };
         let heap = feed.heap.as_ref()?;
-        (queued, arenas, heap.shadow.buffer.clone(), copy_gen, drain_epoch)
+        (queued, queued_seqs, arenas, heap.shadow.buffer.clone(), copy_gen, batch_mask, drain_epoch)
     };
     // Wait ONLY for unlocked staging writers in `drain_epoch` (new writers land
     // in `drain_epoch ^ 1` and cannot starve `larp-submit`, with zero 1 ms sleep).
     wait_staging_epoch(drain_epoch);
+    if has_lanes {
+        let cut_seq = FEED_SEQ.load(Ordering::SeqCst);
+        let lanes = {
+            let guard = FEED_LANES.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        let mut lane_writes: Vec<LaneWrite> = Vec::new();
+        let mut released_arenas: Vec<usize> = Vec::new();
+        let mut dead_lanes: Vec<usize> = Vec::new();
+        for (idx, lane) in lanes.iter().enumerate() {
+            lane.wait_below(cut_seq);
+            let mut state = lane.state();
+            if !state.writes.is_empty() {
+                let mut keep = Vec::new();
+                for w in state.writes.drain(..) {
+                    if w.seq < cut_seq {
+                        batch_mask |= w.mask;
+                        lane_writes.push(w);
+                    } else {
+                        keep.push(w);
+                    }
+                }
+                state.writes = keep;
+            }
+            released_arenas.append(&mut state.retired_arenas);
+            let gone = lane.gone.load(Ordering::Acquire);
+            if (!state.carved || gone)
+                && let Some(block) = state.block.take()
+            {
+                released_arenas.push(block.arena);
+            }
+            state.carved = false;
+            if gone && state.writes.is_empty() && state.block.is_none() && state.retired_arenas.is_empty() {
+                dead_lanes.push(idx);
+            }
+        }
+        if !dead_lanes.is_empty() {
+            let mut guard = FEED_LANES.lock().unwrap_or_else(|e| e.into_inner());
+            for idx in dead_lanes.into_iter().rev() {
+                let target = &lanes[idx];
+                guard.retain(|l| !Arc::ptr_eq(l, target));
+            }
+            FEED_LANES_COUNT.store(guard.len(), Ordering::Release);
+        }
+        if !lane_writes.is_empty() || !released_arenas.is_empty() || !queued.is_empty() {
+            let mut feed = feed();
+            for w in &lane_writes {
+                feed.staging.shared(Some(w.arena));
+                feed.staging.taken(Some(w.arena), number);
+                if arenas.len() <= w.arena {
+                    arenas.resize(w.arena + 1, None);
+                }
+                if arenas[w.arena].is_none() {
+                    arenas[w.arena] = feed.staging.arena_buffer(w.arena).cloned();
+                }
+            }
+            for arena in released_arenas {
+                feed.staging.taken(Some(arena), number);
+            }
+            if (!queued.is_empty() || !lane_writes.is_empty())
+                && META.direct_ptr.load(Ordering::Relaxed) != 0
+            {
+                let mask = if batch_mask != 0 {
+                    batch_mask
+                } else {
+                    COPY_MASK_FH | COPY_MASK_OTHER
+                };
+                if mask & COPY_MASK_FH != 0 {
+                    COPY_FENCES.frame_heap_fence.store(u64::MAX, Ordering::Release);
+                }
+                if mask & COPY_MASK_OTHER != 0 {
+                    COPY_FENCES.other_fence.store(u64::MAX, Ordering::Release);
+                }
+                feed.in_send_mask |= mask;
+                copy_gen = pack_copy_gen(
+                    mask,
+                    COPY_FENCES.frame_heap_gen.load(Ordering::Relaxed),
+                    COPY_FENCES.other_gen.load(Ordering::Relaxed),
+                );
+            }
+        }
+        if queued.is_empty() && lane_writes.is_empty() {
+            return None;
+        }
+        if !lane_writes.is_empty() {
+            let mut combined: Vec<(u64, Queued)> =
+                Vec::with_capacity(queued.len() + lane_writes.len());
+            for (seq, q) in queued_seqs.into_iter().zip(queued.into_iter()) {
+                combined.push((seq, q));
+            }
+            for w in lane_writes {
+                combined.push((
+                    w.seq,
+                    Queued {
+                        own_buffer: None,
+                        offset: w.offset,
+                        arena: Some(w.arena),
+                        at: w.at,
+                        len: w.len,
+                    },
+                ));
+            }
+            combined.sort_unstable_by_key(|(seq, _)| *seq);
+            queued = combined.into_iter().map(|(_, q)| q).collect();
+        }
+    }
+    if queued.is_empty() {
+        return None;
+    }
     if crate::cardzones::times() {
         lie(&queued);
     }
@@ -4489,52 +5032,54 @@ mod tests {
         assert_ne!(queued_line, fences_line);
         assert_ne!(own_line, queued_line);
 
-        let stripe_bytes = 1usize << DIRECT_STRIPE_SHIFT;
-        // High stripe block disjoint from other unit tests (indices 1500..1516).
-        let base = 1500 * stripe_bytes + 123;
+        for shift in [DIRECT_STRIPE_SHIFT_4K, DIRECT_STRIPE_SHIFT_16K] {
+            let stripe_bytes = 1usize << shift;
+            // High stripe block disjoint from other unit tests (indices 1500..1532).
+            let base = 1500 * stripe_bytes + 123;
 
-        // Multi-stripe uncontended run caps at `MAX_STRIPE_BATCH`.
-        let end = base + (MAX_STRIPE_BATCH + 3) * stripe_bytes;
-        let (s0, c0, e0) = lock_stripe_run(base, end);
-        assert_eq!(s0, 1500);
-        assert_eq!(c0, MAX_STRIPE_BATCH);
-        assert_eq!(e0, (1500 + MAX_STRIPE_BATCH) * stripe_bytes);
-        unlock_stripe_run(s0, c0);
+            // Multi-stripe uncontended run caps at `MAX_STRIPE_BATCH`.
+            let end = base + (MAX_STRIPE_BATCH + 3) * stripe_bytes;
+            let (s0, c0, e0) = lock_stripe_run_with_shift(base, end, shift);
+            assert_eq!(s0, 1500);
+            assert_eq!(c0, MAX_STRIPE_BATCH);
+            assert_eq!(e0, (1500 + MAX_STRIPE_BATCH) * stripe_bytes);
+            unlock_stripe_run(s0, c0);
 
-        // Contended middle stripe stops cleanly without deadlock or double-locking.
-        let held = lock_single_stripe((1500 + 2) * stripe_bytes);
-        let (s1, c1, e1) = lock_stripe_run(base, base + 6 * stripe_bytes);
-        assert_eq!(s1, 1500);
-        assert_eq!(c1, 2);
-        assert_eq!(e1, (1500 + 2) * stripe_bytes);
-        unlock_stripe_run(s1, c1);
-        drop(held);
+            // Contended middle stripe stops cleanly without deadlock or double-locking.
+            let held = lock_single_stripe_with_shift((1500 + 2) * stripe_bytes, shift);
+            let (s1, c1, e1) = lock_stripe_run_with_shift(base, base + 6 * stripe_bytes, shift);
+            assert_eq!(s1, 1500);
+            assert_eq!(c1, 2);
+            assert_eq!(e1, (1500 + 2) * stripe_bytes);
+            unlock_stripe_run(s1, c1);
+            drop(held);
 
-        // Wrap-around across `DIRECT_STRIPES - 1 -> 0` stops before wrapping.
-        let wrap_base = (DIRECT_STRIPES - 2) * stripe_bytes + 17;
-        let wrap_end = (DIRECT_STRIPES + 3) * stripe_bytes + 99;
-        let (sw, cw, ew) = lock_stripe_run(wrap_base, wrap_end);
-        assert_eq!(sw, DIRECT_STRIPES - 2);
-        assert_eq!(cw, 2);
-        assert_eq!(ew, DIRECT_STRIPES * stripe_bytes);
-        unlock_stripe_run(sw, cw);
-        let (sw2, cw2, ew2) = lock_stripe_run(ew, wrap_end);
-        assert_eq!(sw2, 0);
-        assert_eq!(cw2, 4);
-        assert_eq!(ew2, wrap_end);
-        unlock_stripe_run(sw2, cw2);
+            // Wrap-around across `DIRECT_STRIPES - 1 -> 0` stops before wrapping.
+            let wrap_base = (DIRECT_STRIPES - 2) * stripe_bytes + 17;
+            let wrap_end = (DIRECT_STRIPES + 3) * stripe_bytes + 99;
+            let (sw, cw, ew) = lock_stripe_run_with_shift(wrap_base, wrap_end, shift);
+            assert_eq!(sw, DIRECT_STRIPES - 2);
+            assert_eq!(cw, 2);
+            assert_eq!(ew, DIRECT_STRIPES * stripe_bytes);
+            unlock_stripe_run(sw, cw);
+            let (sw2, cw2, ew2) = lock_stripe_run_with_shift(ew, wrap_end, shift);
+            assert_eq!(sw2, 0);
+            assert_eq!(cw2, 4);
+            assert_eq!(ew2, wrap_end);
+            unlock_stripe_run(sw2, cw2);
 
-        // `copy_chunked` byte fidelity across single-stripe and multi-stripe (> 64 KiB) unaligned buffers.
-        let len = MAX_STRIPE_BATCH * stripe_bytes + 13_579;
-        let src: Vec<u8> = (0..len).map(|i| ((i * 97 + 19) & 0xFF) as u8).collect();
-        let mut dst = vec![0xCCu8; len];
-        let a = src.as_ptr() as usize;
-        copy_chunked(a, dst.as_mut_ptr() as usize, a, a + 100);
-        assert_eq!(&dst[..100], &src[..100]);
-        assert_eq!(dst[100], 0xCC);
-        copy_chunked(a, dst.as_mut_ptr() as usize, a + 17, a + len - 11);
-        assert_eq!(&dst[17..len - 11], &src[17..len - 11]);
-        assert_eq!(dst[len - 11], 0xCC);
+            // `copy_chunked_with_shift` byte fidelity across single-stripe and multi-stripe unaligned buffers.
+            let len = MAX_STRIPE_BATCH * stripe_bytes + 13_579;
+            let src: Vec<u8> = (0..len).map(|i| ((i * 97 + 19) & 0xFF) as u8).collect();
+            let mut dst = vec![0xCCu8; len];
+            let a = src.as_ptr() as usize;
+            copy_chunked_with_shift(a, dst.as_mut_ptr() as usize, a, a + 100, shift);
+            assert_eq!(&dst[..100], &src[..100]);
+            assert_eq!(dst[100], 0xCC);
+            copy_chunked_with_shift(a, dst.as_mut_ptr() as usize, a + 17, a + len - 11, shift);
+            assert_eq!(&dst[17..len - 11], &src[17..len - 11]);
+            assert_eq!(dst[len - 11], 0xCC);
+        }
     }
 
     #[test]
@@ -4708,5 +5253,60 @@ mod tests {
             transient,
             &win2,
         ));
+    }
+
+    #[test]
+    fn heapfeed_4k_stripe_and_tls_feed_lanes_flag_parsers() {
+        assert!(parse_heapfeed_4k_stripe(None));
+        assert!(parse_heapfeed_4k_stripe(Some("1")));
+        assert!(!parse_heapfeed_4k_stripe(Some("0")));
+        assert!(!parse_heapfeed_4k_stripe(Some("off")));
+        assert!(!parse_heapfeed_4k_stripe(Some("false")));
+        assert!(!parse_heapfeed_4k_stripe(Some("no")));
+        assert!(parse_tls_feed_lanes(None));
+        assert!(parse_tls_feed_lanes(Some("1")));
+        assert!(!parse_tls_feed_lanes(Some("0")));
+        assert!(!parse_tls_feed_lanes(Some("off")));
+    }
+
+    #[test]
+    fn tls_feed_lane_drain_orders_by_seq_and_releases_idle_or_gone_blocks() {
+        let mut buf = vec![0u8; LANE_BLOCK_BYTES as usize];
+        let lane = Arc::new(FeedLane::new());
+        {
+            let mut st = lane.state();
+            st.block = Some(LaneBlock {
+                arena: 7,
+                base_offset: 0,
+                base_ptr: buf.as_mut_ptr(),
+                used: 32,
+                cap: buf.len(),
+            });
+            st.carved = true;
+            st.writes.push(LaneWrite { seq: 50, arena: 7, offset: 0, at: 0, len: 16, mask: 1 });
+            st.writes.push(LaneWrite { seq: 10, arena: 7, offset: 16, at: 0, len: 16, mask: 2 });
+        }
+        {
+            let mut lanes = FEED_LANES.lock().unwrap_or_else(|e| e.into_inner());
+            lanes.push(Arc::clone(&lane));
+        }
+        let prev_seq = FEED_SEQ.fetch_max(100, Ordering::SeqCst);
+        assert!(prev_seq < 100);
+        // First drain takes writes (sorted later by caller) and clears `carved`, keeping active block.
+        let (mut writes, released, mask) = drain_feed_lanes_for_test();
+        writes.sort_unstable_by_key(|(seq, _)| *seq);
+        let my_writes: Vec<_> = writes.into_iter().filter(|(_, q)| q.arena == Some(7)).collect();
+        assert_eq!(my_writes.len(), 2);
+        assert_eq!(my_writes[0].0, 10);
+        assert_eq!(my_writes[1].0, 50);
+        assert_eq!(mask & 3, 3);
+        assert!(!released.contains(&7));
+
+        // Second drain with `carved == false` releases the idle block arena.
+        let (_, released2, _) = drain_feed_lanes_for_test();
+        assert!(released2.contains(&7));
+
+        let mut lanes = FEED_LANES.lock().unwrap_or_else(|e| e.into_inner());
+        lanes.retain(|l| !Arc::ptr_eq(l, &lane));
     }
 }
