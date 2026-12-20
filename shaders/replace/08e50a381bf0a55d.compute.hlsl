@@ -6074,101 +6074,48 @@ void comp_main()
         _18490 = 65535u;
     }
     uint _18494 = min((((_169 + 352u) >> 5u) << 2u), 2147483584u);
-    uint _18498;
-    uint _18495 = 0u;
-    uint _18497 = 1u;
-    bool _18499;
-    for (;;)
+    // Wave32. Elect the lowest active lane for each valid bin. The old count returned by each atomic is unused.
     {
-        _18499 = 0u != _18497;
-        if (_18499)
+        uint _18500 = _18490;
+        [branch] if (_18500 != 65535u)
         {
-            uint _18500 = WaveReadLaneFirst(_18490);
-            bool _18501 = 65535u != _18490;
-            bool _18502 = _18500 == _18490;
-            if (!(_18501 ? (!_18502) : true))
+            uint peers = WaveMatch(_18500).x;
+            if (firstbitlow(peers) == WaveGetLaneIndex())
             {
-                bool _18505 = _18501 && _18502;
-                uint _18507 = WaveActiveSum(uint(_18505));
-                if (firstbitlow(WaveActiveBallot(_18505).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
-                {
-                    uint _18519 = _18500 * 4u;
-                    uint _18524 = asuint(asfloat(table_lists.Load<uint>((_18494 >> 2u) * 4 + 0)));
-                    uint _18532 = asuint(asfloat(view_shifts.Load<uint>((min((min(_18524, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                    uint _18533 = _18519 + _18532;
-                    uint _18541;
+                uint _18507 = countbits(peers);
+                uint _18519 = _18500 * 4u;
+                uint _18524 = asuint(asfloat(table_lists.Load<uint>((_18494 >> 2u) * 4 + 0)));
+                uint _18532 = asuint(asfloat(view_shifts.Load<uint>((min((min(_18524, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+                uint _18533 = _18519 + _18532;
+                uint _18541;
 #ifdef LARP_COMMITTED_GUARD
-                    intel_table_atomic_add(min(_18524, NULL_SLOT), (min(((_18533 < _18532) ? _18519 : _18533), 2147483584u) >> 2u) * 4 + 0, _18507, _18541);
+                intel_table_atomic_add(min(_18524, NULL_SLOT), (min(((_18533 < _18532) ? _18519 : _18533), 2147483584u) >> 2u) * 4 + 0, _18507, _18541);
 #else
-                    heap_RWByteAddressBuffer(min(_18524, NULL_SLOT)).InterlockedAdd((min(((_18533 < _18532) ? _18519 : _18533), 2147483584u) >> 2u) * 4 + 0, _18507, _18541);
+                heap_RWByteAddressBuffer(min(_18524, NULL_SLOT)).InterlockedAdd((min(((_18533 < _18532) ? _18519 : _18533), 2147483584u) >> 2u) * 4 + 0, _18507, _18541);
 #endif
-                }
             }
-            _18498 = 1u ^ uint(_18502);
-        }
-        else
-        {
-            _18498 = 0u;
-        }
-        uint _18496 = _18495 + 1u;
-        if ((countbits(WaveActiveBallot(0u != _18498).x) != 0u) && (_18496 < 4096u))
-        {
-            _18495 = _18496;
-            _18497 = _18498;
-            continue;
-        }
-        else
-        {
-            break;
         }
     }
     uint _18555 = min((((_169 + 480u) >> 5u) << 2u), 2147483584u);
-    uint _18559;
-    uint _18556 = 0u;
-    uint _18558 = 1u;
-    bool _18560;
-    for (;;)
     {
-        _18560 = 0u != _18558;
-        if (_18560)
+        uint _18561 = _18489;
+        [branch] if (_18561 != 65535u)
         {
-            uint _18561 = WaveReadLaneFirst(_18489);
-            bool _18562 = 65535u != _18489;
-            bool _18563 = _18561 == _18489;
-            if (!(_18562 ? (!_18563) : true))
+            uint peers = WaveMatch(_18561).x;
+            if (firstbitlow(peers) == WaveGetLaneIndex())
             {
-                bool _18566 = _18562 && _18563;
-                uint _18568 = WaveActiveSum(uint(_18566));
-                if (firstbitlow(WaveActiveBallot(_18566).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
-                {
-                    uint _18580 = _18561 * 4u;
-                    uint _18585 = asuint(asfloat(table_lists.Load<uint>((_18555 >> 2u) * 4 + 0)));
-                    uint _18593 = asuint(asfloat(view_shifts.Load<uint>((min((min(_18585, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                    uint _18594 = _18580 + _18593;
-                    uint _18602;
+                uint _18568 = countbits(peers);
+                uint _18580 = _18561 * 4u;
+                uint _18585 = asuint(asfloat(table_lists.Load<uint>((_18555 >> 2u) * 4 + 0)));
+                uint _18593 = asuint(asfloat(view_shifts.Load<uint>((min((min(_18585, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+                uint _18594 = _18580 + _18593;
+                uint _18602;
 #ifdef LARP_COMMITTED_GUARD
-                    intel_table_atomic_add(min(_18585, NULL_SLOT), (min(((_18594 < _18593) ? _18580 : _18594), 2147483584u) >> 2u) * 4 + 0, _18568, _18602);
+                intel_table_atomic_add(min(_18585, NULL_SLOT), (min(((_18594 < _18593) ? _18580 : _18594), 2147483584u) >> 2u) * 4 + 0, _18568, _18602);
 #else
-                    heap_RWByteAddressBuffer(min(_18585, NULL_SLOT)).InterlockedAdd((min(((_18594 < _18593) ? _18580 : _18594), 2147483584u) >> 2u) * 4 + 0, _18568, _18602);
+                heap_RWByteAddressBuffer(min(_18585, NULL_SLOT)).InterlockedAdd((min(((_18594 < _18593) ? _18580 : _18594), 2147483584u) >> 2u) * 4 + 0, _18568, _18602);
 #endif
-                }
             }
-            _18559 = 1u ^ uint(_18563);
-        }
-        else
-        {
-            _18559 = 0u;
-        }
-        uint _18557 = _18556 + 1u;
-        if ((countbits(WaveActiveBallot(0u != _18559).x) != 0u) && (_18557 < 4096u))
-        {
-            _18556 = _18557;
-            _18558 = _18559;
-            continue;
-        }
-        else
-        {
-            break;
         }
     }
 }

@@ -514,7 +514,10 @@ void comp_main()
                             {
                             }
                             rq1_hit = rq1.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-                            rq1_t = rq1.CommittedRayT();
+                            [branch] if (rq1_hit)
+                            {
+                                rq1_t = rq1.CommittedRayT();
+                            }
                         }
                         _3898 = rq1_hit ? 1u : 0u;
                         _3899 = 0u;
@@ -1002,7 +1005,10 @@ void comp_main()
                                             }
                                         }
                                         rq3_hit = rq3.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-                                        rq3_t = rq3.CommittedRayT();
+                                        [branch] if (rq3_hit)
+                                        {
+                                            rq3_t = rq3.CommittedRayT();
+                                        }
                                     }
                                     _10666 = rq3_hit ? asuint(rq3_t) : _7493;
                                     _10667 = rq3_hit ? 1u : 0u;

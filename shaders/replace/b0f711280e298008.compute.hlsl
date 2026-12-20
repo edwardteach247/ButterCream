@@ -640,7 +640,7 @@ void comp_main()
             bool _734 = (_732 >> 31u) != 0u;
             uint _738 = min((_734 ? HEAP_VIEW_SLOT : _732), NULL_SLOT);
             uint _750 = asuint(asfloat(uint4(_743, _743, _743, heap_ByteAddressBuffer(_738).Load<uint>(((min(((_734 ? (_732 << 4u) : 0u) + 48u), 2147483584u) >> 2u) + 3u) * 4 + 0))).w);
-            uint _757 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+            uint _757 = WaveGetLaneIndex();
             uint _848;
             bool _16418;
             bool _17010;

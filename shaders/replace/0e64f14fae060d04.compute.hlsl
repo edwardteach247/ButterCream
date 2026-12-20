@@ -1836,7 +1836,7 @@ void comp_main()
                     {
                         uint _2096 = min(asuint(asfloat(_54.Load<uint>((_1965 >> 2u) * 4 + 0))), NULL_SLOT);
                         uint _2112 = min(asuint(asfloat(_54.Load<uint>((_2015 >> 2u) * 4 + 0))), NULL_SLOT);
-                        precise float _2123 = 0.0039215688593685626983642578125f * float((asuint(asfloat(heap_srv_raw(_2112).Load<uint>(shifted(_2112, (min((((asuint(asfloat(heap_srv_raw(_2096).Load<uint>((min(((_762 * 48u) + 12u), 2147483584u) >> 2u) * 4 + 0))) >> 16u) * 32u) + 24u), 2147483584u) >> 2u) * 4 + 0)))) >> 24u) & 255u);
+                        precise float _2123 = 0.0039215688593685626983642578125f * float((asuint(asfloat(heap_srv_raw(_2112).Load<uint>(shifted(_2112, (min((((asuint(asfloat(heap_srv_raw(_2096).Load<uint>(shifted(_2096, (min(((_762 * 48u) + 12u), 2147483584u) >> 2u) * 4 + 0)))) >> 16u) * 32u) + 24u), 2147483584u) >> 2u) * 4 + 0)))) >> 24u) & 255u);
                         _2126 = asuint(_2123);
                     }
                     else
@@ -2398,7 +2398,7 @@ void comp_main()
                             {
                                 uint _2799 = min(asuint(asfloat(_54.Load<uint>((_1965 >> 2u) * 4 + 0))), NULL_SLOT);
                                 uint _2815 = min(asuint(asfloat(_54.Load<uint>((_2015 >> 2u) * 4 + 0))), NULL_SLOT);
-                                _2827 = (1u == (1u & (asuint(asfloat(heap_srv_raw(_2815).Load<uint>(shifted(_2815, (min((((asuint(asfloat(heap_srv_raw(_2799).Load<uint>((min(((_762 * 48u) + 12u), 2147483584u) >> 2u) * 4 + 0))) >> 16u) * 32u) + 24u), 2147483584u) >> 2u) * 4 + 0)))) >> 20u))) ? 4294967295u : 0u;
+                                _2827 = (1u == (1u & (asuint(asfloat(heap_srv_raw(_2815).Load<uint>(shifted(_2815, (min((((asuint(asfloat(heap_srv_raw(_2799).Load<uint>(shifted(_2799, (min(((_762 * 48u) + 12u), 2147483584u) >> 2u) * 4 + 0)))) >> 16u) * 32u) + 24u), 2147483584u) >> 2u) * 4 + 0)))) >> 20u))) ? 4294967295u : 0u;
                             }
                             else
                             {
@@ -2530,7 +2530,7 @@ void comp_main()
                     bool _21858;
                     if ((asuint(asfloat(heap_srv_raw(_1982).Load<uint>(shifted(_1982, (min((_215 + 96u), 2147483584u) >> 2u) * 4 + 0)))) & 16777215u) == 0u)
                     {
-                        uint _9167 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)); // set before the walk, read after X
+                        uint _9167 = WaveGetLaneIndex(); // set before the walk, read after X
                         // The walk of the fixed copy, replaced by a host ray query (trace_shadow_rays.hlsli); its result in
                         // the registers the code after X reads ("Live at X"). The site: console view 0x4838, root load 0x4898, root skip 0x48BC, E 0x4900, W [0x4900, 0x72D8), X 0x7698.
                         ShadowRaysPass _rpF;
@@ -3184,7 +3184,7 @@ void comp_main()
                     }
                     else
                     {
-                        uint _2963 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)); // set before the walk, read after X
+                        uint _2963 = WaveGetLaneIndex(); // set before the walk, read after X
                         // The walk of the heap copy, replaced by a host ray query (trace_shadow_rays.hlsli); its result in
                         // the registers the code after X reads ("Live at X"). The site: console view 0x1D90, root load 0x1DF4, root skip 0x1E18, E 0x1E58, W [0x1E58, 0x4838), X 0x72E8.
                         ShadowRaysPass _rpH;
@@ -5683,7 +5683,7 @@ void comp_main()
                 bool _19378 = _19262 ? (_19264 ? false : _19366) : _19366;
                 uint4 _19379 = WaveActiveBallot(_19378);
                 uint _19380 = _19379.x;
-                bool _19383 = !(firstbitlow(_19380) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)));
+                bool _19383 = !(firstbitlow(_19380) == WaveGetLaneIndex());
                 uint _19399;
                 if (_19262 ? (_19264 || _19383) : _19383)
                 {
@@ -5743,7 +5743,7 @@ void comp_main()
                         bool _19446 = _346 && (_15558 && (_19262 ? (_19264 ? false : _19442) : _19442));
                         uint4 _19447 = WaveActiveBallot(_19446);
                         uint _19448 = _19447.x;
-                        bool _19451 = !(firstbitlow(_19448) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)));
+                        bool _19451 = !(firstbitlow(_19448) == WaveGetLaneIndex());
                         uint _19465;
                         if (_19262 ? (_19264 || _19451) : _19451)
                         {
