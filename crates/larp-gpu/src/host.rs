@@ -5828,6 +5828,12 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         if let Err(e) = removed_reason(&host.device) {
             removed = true;
             crate::heaps::mark_device_lost();
+            // Collect DRED once if the caller did not already include it, keeping
+            // `; device removed: {reason}` last before debug-layer text (`V6-A8`,
+            // `01-vodka 166e067/03bb7da/2839869`). Never hold locks across `fail()`.
+            if dred_any_enabled() {
+                text.push_str(&host.early_removal_data());
+            }
             text.push_str(&format!("; device removed: {e}"));
             if let Some(kind) = removal_kind(e.code()) {
                 text.push_str(&format!(" [{kind}]"));
@@ -10096,6 +10102,66 @@ fn dred_any_enabled() -> bool {
     dred_mode() != DredMode::Off
 }
 
+/// Hardware DRED enabled (`LARP_D3D12_DRED=hw|auto|pf|1|full`): page-fault
+/// allocation output is enabled so empty initial reads retry once (`V6-A8`,
+/// `01-vodka 2839869`).
+#[inline(always)]
+fn dred_hw_on() -> bool {
+    dred_any_enabled()
+}
+
+/// Lock-free once-gate serializing DRED collection without holding any mutex
+/// across driver queries or `host::fail()` (`V6-A8`, `01-vodka 03bb7da`).
+struct DredGate {
+    owner: std::sync::atomic::AtomicU32,
+    finished: std::sync::atomic::AtomicBool,
+}
+
+const DRED_WAIT: std::time::Duration = std::time::Duration::from_millis(2500);
+
+impl DredGate {
+    const fn new() -> Self {
+        Self {
+            owner: std::sync::atomic::AtomicU32::new(0),
+            finished: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn collect(&self, timeout: std::time::Duration, collect: impl FnOnce() -> String) -> String {
+        let tid = thread_id();
+        if let Err(owner) =
+            self.owner
+                .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire)
+        {
+            if owner == tid {
+                return if self.finished.load(Ordering::Acquire) {
+                    String::new()
+                } else {
+                    "; DRED already in progress on this thread".to_owned()
+                };
+            }
+            let start = std::time::Instant::now();
+            while !self.finished.load(Ordering::Acquire) {
+                if start.elapsed() >= timeout {
+                    return "; timed out waiting for DRED on another thread".to_owned();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            return "; another thread handled DRED".to_owned();
+        }
+        struct FinishGuard<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for FinishGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _finish = FinishGuard(&self.finished);
+        let data = collect();
+        tracing::error!("device removal: DRED{data}");
+        data
+    }
+}
+
 /// Preserved public signature (`larp-hle` / `apps/larp` call site); DRED is no longer
 /// auto-enabled across subsequent runs via a crash mark (`W11E++-1`, `47-clancy-larp ffbf0bb`).
 pub fn dred_mark_folder(_dir: std::path::PathBuf) {}
@@ -10138,6 +10204,37 @@ mod dred_tests {
         );
         assert!(super::removal_kind(DXGI_ERROR_DEVICE_REMOVED).is_some_and(|s| s.starts_with("DEVICE_REMOVED:")));
         assert_eq!(super::removal_kind(windows::Win32::Foundation::E_FAIL), None);
+    }
+
+    #[test]
+    fn dred_gate_collects_once_and_skips_self_repeat_or_deadlock() {
+        let gate = super::DredGate::new();
+        let first = gate.collect(std::time::Duration::from_millis(200), || {
+            assert_eq!(
+                gate.collect(std::time::Duration::from_millis(200), || panic!("reentered")),
+                "; DRED already in progress on this thread"
+            );
+            "; fault".to_owned()
+        });
+        assert_eq!(first, "; fault");
+        assert!(gate.collect(std::time::Duration::from_millis(200), || panic!("collected twice")).is_empty());
+        let loser = std::thread::scope(|scope| {
+            scope
+                .spawn(|| gate.collect(std::time::Duration::from_millis(200), || panic!("loser collected")))
+                .join()
+                .unwrap()
+        });
+        assert_eq!(loser, "; another thread handled DRED");
+    }
+
+    #[test]
+    fn dred_gate_times_out_for_stuck_owner() {
+        let gate = super::DredGate::new();
+        gate.owner.store(u32::MAX, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            gate.collect(std::time::Duration::from_millis(10), || panic!("timed-out loser collected")),
+            "; timed out waiting for DRED on another thread"
+        );
     }
 }
 
@@ -27785,7 +27882,6 @@ impl Host {
 
     /// W8A-10 (`18-larpcity-neo 4c6c7248`): Lock-free early GPU removal DRED path for copy,
     /// upload, or view failures that may already hold shadow or descriptor locks.
-    #[allow(dead_code)]
     pub(crate) fn early_removal_data(&self) -> String {
         self.collect_removal_data(&[], false)
     }
@@ -27794,6 +27890,11 @@ impl Host {
         if !dred_any_enabled() {
             return dred_disabled_note().to_owned();
         }
+        static DRED_GATE: DredGate = DredGate::new();
+        DRED_GATE.collect(DRED_WAIT, || self.collect_removal_data_inner(runs, lookup_ranges))
+    }
+
+    fn collect_removal_data_inner(&self, runs: &[&HostList], lookup_ranges: bool) -> String {
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
             return "; no device-removed data from this D3D12".to_owned();
@@ -27803,7 +27904,18 @@ impl Host {
         // SAFETY: the outputs are the runtime's, valid while the device
         // lives; nodes are walked as linked, histories have their counts.
         unsafe {
-            if let Ok(fault) = dred.GetPageFaultAllocationOutput1()
+            let mut fault_res = dred.GetPageFaultAllocationOutput1();
+            // The plain output: the extended one (with marker texts) came
+            // back without stopped lists on this host.
+            let mut crumbs_res = dred.GetAutoBreadcrumbsOutput();
+            let has_fault = fault_res.as_ref().is_ok_and(|f| f.PageFaultVA != 0);
+            let has_crumbs = crumbs_res.as_ref().is_ok_and(|c| !c.pHeadAutoBreadcrumbNode.is_null());
+            if dred_hw_on() && !has_fault && !has_crumbs {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                fault_res = dred.GetPageFaultAllocationOutput1();
+                crumbs_res = dred.GetAutoBreadcrumbsOutput();
+            }
+            if let Ok(fault) = fault_res
                 && fault.PageFaultVA != 0
             {
                 let va = fault.PageFaultVA;
@@ -27835,9 +27947,7 @@ impl Host {
                     text.push_str(&crate::descriptor::host::near_heaps(va));
                 }
             }
-            // The plain output: the extended one (with marker texts) came
-            // back without stopped lists on this host.
-            let crumbs = match dred.GetAutoBreadcrumbsOutput() {
+            let crumbs = match crumbs_res {
                 Ok(crumbs) => crumbs,
                 // Without the settings the runtime answers DXGI_ERROR_UNSUPPORTED
                 // (0x887A0004), which reads like the removal's reason: it is not.
