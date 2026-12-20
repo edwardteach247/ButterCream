@@ -2602,8 +2602,12 @@ impl Drop for Shadow {
         } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < CARD_LEAST {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
         }
-        if let Some(lease) = self.slab.take() {
-            crate::host::retire_as_release(crate::host::Retiring::CopyHeap, 0, lease);
+        if let Some(mut lease) = self.slab.take() {
+            if let Some(direct) = lease.take_direct() {
+                drop(direct);
+            } else {
+                crate::host::retire_as_release(crate::host::Retiring::CopyHeap, 0, lease);
+            }
         }
         if let Some(card) = &mut self.card {
             CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
@@ -3412,6 +3416,12 @@ impl Shadow {
         self.slot_len != 0
     }
 
+    /// Lease keeping this shadow's `directslab` slice alive across descriptor slots.
+    #[inline(always)]
+    pub(crate) fn direct_lease(&self) -> Option<&Arc<crate::directslab::DirectLease>> {
+        self.slab.as_ref().and_then(slab::Lease::direct_ref)
+    }
+
     /// The offset of a title address in the host `buffer`, if it lies in the copy.
     #[inline(always)]
     pub(crate) fn offset_in(&self, address: u64) -> Option<u64> {
@@ -3817,7 +3827,19 @@ impl Shadow {
             }
             buffer
         });
-        let direct_taken = if taken
+        let direct_slab_taken = if taken
+            && taken_ring
+            && pooled.is_none()
+            && !window
+            && len > 0
+            && Self::taken_direct_enabled()
+        {
+            crate::directslab::alloc(crate::directslab::PoolKind::Taken, len, readback.is_some())
+        } else {
+            None
+        };
+        let direct_taken = if direct_slab_taken.is_none()
+            && taken
             && taken_ring
             && pooled.is_none()
             && !window
@@ -3828,7 +3850,8 @@ impl Shadow {
         } else {
             None
         };
-        let sub = if direct_taken.is_none()
+        let sub = if direct_slab_taken.is_none()
+            && direct_taken.is_none()
             && pooled.is_none()
             && !window
             && readback.is_none()
@@ -3847,7 +3870,18 @@ impl Shadow {
         } else {
             None
         };
-        let (mut shadow, tracked_size) = if let Some((buffer, direct, zeroed)) = direct_taken {
+        let (mut shadow, tracked_size) = if let Some(alloc) = direct_slab_taken {
+            let base = alloc.base_offset;
+            let slot_len = alloc.alloc_len;
+            debug_assert!(base <= u32::MAX as u64 && slot_len <= u32::MAX as u64);
+            let mut shadow = Shadow::new(alloc.buffer, std::ptr::null_mut(), alloc.gpu + base, start, len);
+            shadow.base = base as u32;
+            shadow.slot_len = slot_len as u32;
+            shadow.direct = alloc.data;
+            shadow.slab = Some(slab::Lease::from_direct(alloc.lease, base, slot_len));
+            *shadow.direct_ready.get_mut() = false;
+            (shadow, slot_len)
+        } else if let Some((buffer, direct, zeroed)) = direct_taken {
             crate::host::name(&buffer, || {
                 format!("title memory {start:#x}+{len:#x}, taken ring (GPU_UPLOAD direct)")
             });
@@ -3859,8 +3893,8 @@ impl Shadow {
             *shadow.direct_ready.get_mut() = false;
             (shadow, size)
         } else if let Some((buffer, gpu, lease, virgin)) = sub {
-            let slot_len = lease.len;
-            let base = lease.base;
+            let slot_len = u64::from(lease.len);
+            let base = u64::from(lease.base);
             debug_assert!(base <= u32::MAX as u64 && slot_len <= u32::MAX as u64);
             let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
             shadow.base = base as u32;
@@ -4078,7 +4112,18 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>, zeroed: bool) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let wb_l0_target = !zeroed && len > 0 && len <= 512 << 10 && crate::host::wb_uploads();
-        let direct_sub = if !zeroed && !wb_l0_target && len > 0 && len <= slab::MAX_LEN && slab::enabled() {
+        let direct_slab = if !zeroed && !wb_l0_target && len > 0 {
+            crate::directslab::alloc(crate::directslab::PoolKind::Uploaded, len, false)
+        } else {
+            None
+        };
+        let direct_sub = if direct_slab.is_none()
+            && !zeroed
+            && !wb_l0_target
+            && len > 0
+            && len <= slab::MAX_LEN
+            && slab::enabled()
+        {
             slab::alloc_direct(len)
         } else {
             None
@@ -4096,9 +4141,20 @@ impl Shadow {
             shadow.wb_l0 = true;
             *shadow.direct_ready.get_mut() = false;
             (shadow, size, true)
+        } else if let Some(alloc) = direct_slab {
+            let base = alloc.base_offset;
+            let slot_len = alloc.alloc_len;
+            debug_assert!(base <= u32::MAX as u64 && slot_len <= u32::MAX as u64);
+            let mut shadow = Shadow::new(alloc.buffer, std::ptr::null_mut(), alloc.gpu + base, start, len);
+            shadow.base = base as u32;
+            shadow.slot_len = slot_len as u32;
+            shadow.direct = alloc.data;
+            shadow.slab = Some(slab::Lease::from_direct(alloc.lease, base, slot_len));
+            *shadow.direct_ready.get_mut() = false;
+            (shadow, slot_len, true)
         } else if let Some((buffer, direct, gpu, lease, virgin)) = direct_sub {
-            let slot_len = lease.len;
-            let base = lease.base;
+            let slot_len = u64::from(lease.len);
+            let base = u64::from(lease.base);
             debug_assert!(base <= u32::MAX as u64 && slot_len <= u32::MAX as u64);
             let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
             shadow.base = base as u32;
@@ -4113,8 +4169,8 @@ impl Shadow {
             && slab::enabled()
             && let Some((buffer, gpu, lease, virgin)) = slab::alloc(len, false)
         {
-            let slot_len = lease.len;
-            let base = lease.base;
+            let slot_len = u64::from(lease.len);
+            let base = u64::from(lease.base);
             debug_assert!(base <= u32::MAX as u64 && slot_len <= u32::MAX as u64);
             let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
             shadow.base = base as u32;
@@ -8524,6 +8580,7 @@ fn wait_owned_epoch(epoch: usize) {
 }
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
+    crate::directslab::reclaim();
     let released = match OWNED_SENDS.try_lock() {
         Ok(mut sends) => sends.staging.trim(finished, now),
         Err(_) => return,
@@ -12533,7 +12590,7 @@ fn select_element_grid(origin: u64, heap_bytes: u64, offset: u64, element: u64) 
 /// (~300-350 MiB VRAM + WC commit across ~5,500 small buffers).
 mod slab {
     use std::collections::BTreeMap;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -12571,14 +12628,39 @@ mod slab {
 
     pub(super) struct Lease {
         slab: usize,
+        direct_lease: Option<Arc<crate::directslab::DirectLease>>,
+        pub(super) base: u32,
+        pub(super) len: u32,
         direct: bool,
-        pub(super) base: u64,
-        pub(super) len: u64,
+    }
+
+    impl Lease {
+        pub(super) fn from_direct(lease: Arc<crate::directslab::DirectLease>, base: u64, len: u64) -> Self {
+            debug_assert!(base <= u32::MAX as u64 && len <= u32::MAX as u64);
+            Self {
+                slab: usize::MAX,
+                direct_lease: Some(lease),
+                base: base as u32,
+                len: len as u32,
+                direct: true,
+            }
+        }
+
+        pub(super) fn direct_ref(&self) -> Option<&Arc<crate::directslab::DirectLease>> {
+            self.direct_lease.as_ref()
+        }
+
+        pub(super) fn take_direct(&mut self) -> Option<Arc<crate::directslab::DirectLease>> {
+            let lease = self.direct_lease.take()?;
+            self.len = 0;
+            Some(lease)
+        }
     }
 
     impl Drop for Lease {
         fn drop(&mut self) {
-            if self.len == 0 {
+            if self.direct_lease.is_some() || self.len == 0 {
+                // `DirectLease::drop` retires directslab slices behind `started() + 1`.
                 return;
             }
             let drop_buf = {
@@ -12590,7 +12672,7 @@ mod slab {
                 let Some(Some(s)) = pool.get_mut(self.slab) else {
                     return;
                 };
-                s.free_range(self.base, self.len);
+                s.free_range(u64::from(self.base), u64::from(self.len));
                 let empty = s.is_empty();
                 let keep_one = pool.iter().flatten().count() <= 1;
                 if empty && !keep_one {
@@ -12685,7 +12767,7 @@ mod slab {
                         // SAFETY: `base + slot <= SLAB_BYTES` within the mapped slab.
                         unsafe { s.data.add(base as usize) }
                     };
-                    return Some((s.buffer.clone(), ptr, s.gpu + base, Lease { slab: i, direct, base, len: slot }, true));
+                    return Some((s.buffer.clone(), ptr, s.gpu + base, Lease { slab: i, direct_lease: None, base: base as u32, len: slot as u32, direct }, true));
                 }
             }
             for (i, entry) in pool.iter_mut().enumerate() {
@@ -12698,7 +12780,7 @@ mod slab {
                         // SAFETY: `base + slot <= SLAB_BYTES` within the mapped slab.
                         unsafe { s.data.add(base as usize) }
                     };
-                    return Some((s.buffer.clone(), ptr, s.gpu + base, Lease { slab: i, direct, base, len: slot }, false));
+                    return Some((s.buffer.clone(), ptr, s.gpu + base, Lease { slab: i, direct_lease: None, base: base as u32, len: slot as u32, direct }, false));
                 }
             }
         } else {
@@ -12712,7 +12794,7 @@ mod slab {
                         // SAFETY: `base + slot <= SLAB_BYTES` within the mapped slab.
                         unsafe { s.data.add(base as usize) }
                     };
-                    return Some((s.buffer.clone(), ptr, s.gpu + base, Lease { slab: i, direct, base, len: slot }, false));
+                    return Some((s.buffer.clone(), ptr, s.gpu + base, Lease { slab: i, direct_lease: None, base: base as u32, len: slot as u32, direct }, false));
                 }
             }
             for (i, entry) in pool.iter_mut().enumerate() {
@@ -12725,7 +12807,7 @@ mod slab {
                         // SAFETY: `base + slot <= SLAB_BYTES` within the mapped slab.
                         unsafe { s.data.add(base as usize) }
                     };
-                    return Some((s.buffer.clone(), ptr, s.gpu + base, Lease { slab: i, direct, base, len: slot }, true));
+                    return Some((s.buffer.clone(), ptr, s.gpu + base, Lease { slab: i, direct_lease: None, base: base as u32, len: slot as u32, direct }, true));
                 }
             }
         }
@@ -12782,7 +12864,7 @@ mod slab {
                 i
             }
         };
-        Some((buffer, gpu, Lease { slab: idx, direct: false, base: 0, len: slot }, true))
+        Some((buffer, gpu, Lease { slab: idx, direct_lease: None, base: 0, len: slot as u32, direct: false }, true))
     }
 
     /// Allocates a slice inside a 4 MiB ReBAR `GPU_UPLOAD` small-buffer slab
@@ -12837,7 +12919,7 @@ mod slab {
                 i
             }
         };
-        Some((buffer, data, gpu, Lease { slab: idx, direct: true, base: 0, len: slot }, true))
+        Some((buffer, data, gpu, Lease { slab: idx, direct_lease: None, base: 0, len: slot as u32, direct: true }, true))
     }
 
     #[cfg(test)]
