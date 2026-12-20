@@ -302,7 +302,7 @@ pub fn run(
         Host::new().map_err(anyhow::Error::msg)?;
     }
     drop(probe_host);
-    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let logical = larp_hle::cpus::usable();
     let threads = worker_count(logical, total_ram_bytes(), jobs);
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());

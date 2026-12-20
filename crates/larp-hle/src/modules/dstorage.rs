@@ -1723,7 +1723,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         } else {
             BACKLOG_UNPIN_PENDING
         };
-        let small_cpu = std::thread::available_parallelism().is_ok_and(|n| n.get() <= 12);
+        let small_cpu = larp_gpu::cpus::usable() <= 12;
         let keep_normal = worker_priority_keep_normal(
             std::env::var("LARP_DSTORAGE_PRIORITY").ok().as_deref(),
             small_cpu,
@@ -1816,7 +1816,7 @@ fn detile_pool(scheduler: &'static Scheduler) -> &'static DetilePool {
     static STARTED: std::sync::Once = std::sync::Once::new();
     let pool = POOL.get().expect("initialized");
     STARTED.call_once(|| {
-        let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let cpus = larp_gpu::cpus::usable();
         let detile_workers = detile_worker_count(cpus);
         for i in 0..detile_workers {
             let _ = std::thread::Builder::new()
@@ -4201,7 +4201,7 @@ fn unpack_bcpack(
 fn bcpack_helpers() -> Option<&'static bcpack::Pool> {
     static POOL: OnceLock<bcpack::Pool> = OnceLock::new();
     let pool = POOL.get_or_init(|| {
-        let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let cpus = larp_gpu::cpus::usable();
         let threads = (cpus / 4).clamp(2, 6);
         let pool = bcpack::Pool::new(threads, "larp bcpack", below_normal);
         tracing::info!(helpers = pool.threads(), "dstorage: BCPack helpers");
@@ -4218,7 +4218,7 @@ fn below_normal() {
 
 /// Bounded 16-shard second-chance CLOCK + 2-hit-admitted in-memory cache for
 /// repeated zlib-only file and memory chunks (`LARP_INFLATE_CACHE_MB` /
-/// `LARP_DSTORAGE_ZLIB_CACHE_MB`; RAM-scaled default `0 / 192 / 512 / 768 MiB`
+/// `LARP_DSTORAGE_ZLIB_CACHE_MB`; RAM-scaled default `0 / 192 / 512 / 1024 MiB`
 /// for `<15 / 15..23 / 24..47 / >=48 GiB`, `0` disables).
 /// Combines BC's 2-hit set-associative admission ring (preventing one-shot
 /// streaming scans from churning heap allocations) with `01-vodka`'s CLOCK

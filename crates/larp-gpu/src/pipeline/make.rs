@@ -5224,11 +5224,33 @@ fn is_windows_amd_rdna4() -> bool {
     })
 }
 
-/// How many workers make pipelines: three quarters of the logical
-/// processors, 2 to 24 (capped at 2..=6 on AMD, or 4 on native Windows RDNA 4),
-/// overridable via `LARP_PIPELINE_WORKERS` / `LARP_PRELOAD_THREADS`.
+/// Default in-play pipeline workers from `cpus::threads(Pool::Pipelines)` (which
+/// honors `LARP_THREADS_AUTO=0` and trims compact homogeneous `<=16T` CPUs to
+/// `(logical / 2).clamp(2, 8)`), capped by RAM and native AMD stability limits
+/// (`WIN_AMD_RDNA4_BUSY_CAP` on native Windows RDNA 4, `6` on other AMD).
+fn default_worker_count(
+    pool_threads: usize,
+    logical: usize,
+    ram_cap: usize,
+    windows_amd_rdna4: bool,
+    vendor: Option<u32>,
+) -> usize {
+    if windows_amd_rdna4 {
+        (logical / 2).clamp(2, WIN_AMD_RDNA4_BUSY_CAP).min(ram_cap)
+    } else if vendor == Some(0x1002) {
+        (logical / 2).clamp(2, 6).min(ram_cap)
+    } else {
+        pool_threads.min(ram_cap)
+    }
+}
+
+/// How many workers make pipelines: from `cpus::threads(Pool::Pipelines)`
+/// (honoring `LARP_THREADS_AUTO=0`), capped by RAM and AMD stability limits
+/// (2..=6 on AMD, or 4 on native Windows RDNA 4), overridable via
+/// `LARP_PIPELINE_WORKERS` / `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`.
 fn worker_count() -> usize {
     let logical = crate::cpus::usable();
+    let pool_threads = crate::cpus::threads(crate::cpus::Pool::Pipelines);
     let vendor = crate::host::host().and_then(|h| h.adapter_vendor());
     let windows_amd_rdna4 = is_windows_amd_rdna4();
     let env_val = std::env::var("LARP_PIPELINE_WORKERS")
@@ -5237,13 +5259,8 @@ fn worker_count() -> usize {
         .ok();
     let ram_mib = crate::host::total_physical_ram().map(|b| b >> 20);
     let ram_cap = memory_cap_mib(ram_mib);
-    let default_workers = if windows_amd_rdna4 {
-        (logical / 2).clamp(2, WIN_AMD_RDNA4_BUSY_CAP).min(ram_cap)
-    } else if vendor == Some(0x1002) {
-        (logical / 2).clamp(2, 6).min(ram_cap)
-    } else {
-        (logical * 3 / 4).clamp(2, 24).min(ram_cap)
-    };
+    let default_workers =
+        default_worker_count(pool_threads, logical, ram_cap, windows_amd_rdna4, vendor);
     let workers = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("low") => (logical / 4).max(1),
         Some("medium" | "med") => (logical / 2).max(2),
@@ -5254,6 +5271,8 @@ fn worker_count() -> usize {
     };
     tracing::info!(
         workers,
+        pool_threads,
+        threads_auto = crate::cpus::auto(),
         ram_gib = ram_mib.map(|m| m >> 10),
         ram_cap,
         vendor,
@@ -7216,6 +7235,18 @@ mod tests {
         assert_ne!(IN_FLIGHT_RING[slot].load(Ordering::Acquire), 0);
         drop(guard);
         assert_eq!(IN_FLIGHT_RING[slot].load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn default_worker_count_honors_pool_threads_and_caps() {
+        // Non-AMD uses `cpus::threads(Pool::Pipelines)` capped by RAM (e.g. 8C/16T compact=8 vs LARP_THREADS_AUTO=0 -> 12.min(9)=9).
+        assert_eq!(default_worker_count(8, 16, 9, false, Some(0x10DE)), 8);
+        assert_eq!(default_worker_count(12, 16, 9, false, Some(0x10DE)), 9);
+        assert_eq!(default_worker_count(8, 16, 3, false, Some(0x10DE)), 3);
+        // AMD caps stay enforced regardless of `pool_threads`.
+        assert_eq!(default_worker_count(18, 24, 9, true, Some(0x1002)), WIN_AMD_RDNA4_BUSY_CAP);
+        assert_eq!(default_worker_count(18, 24, 9, false, Some(0x1002)), 6);
+        assert_eq!(default_worker_count(18, 24, 3, true, Some(0x1002)), 3);
     }
 
     #[test]

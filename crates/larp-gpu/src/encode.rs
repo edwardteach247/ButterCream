@@ -125,7 +125,7 @@ fn config() -> &'static Config {
     static CFG: OnceLock<Config> = OnceLock::new();
     CFG.get_or_init(|| {
         let on_flag = parse_bool_default_on("LARP_PARALLEL_ENCODE");
-        let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let cpus = crate::cpus::usable();
         let workers = std::env::var("LARP_PARALLEL_ENCODE_WORKERS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
