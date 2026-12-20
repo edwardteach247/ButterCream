@@ -12,6 +12,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::mem::{ManuallyDrop, align_of, size_of};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -879,6 +880,8 @@ pub(crate) struct GpuDescriptorPatcher {
     pso: ID3D12PipelineState,
     staging: RebarRing,
     dummy_uav: ID3D12Resource,
+    /// Fence-tracked transient upload buffers (overflow full-sync recovery).
+    in_flight_uploads: Mutex<VecDeque<(u64, ID3D12Resource)>>,
 }
 
 impl GpuDescriptorPatcher {
@@ -951,7 +954,31 @@ impl GpuDescriptorPatcher {
             pso,
             staging,
             dummy_uav,
+            in_flight_uploads: Mutex::new(VecDeque::new()),
         })
+    }
+
+    /// Reclaims transient upload buffers whose GPU frame fence has landed.
+    fn reclaim_uploads(&self, landed_frame: u64) {
+        let mut q = self
+            .in_flight_uploads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while let Some((fence, _)) = q.front() {
+            if *fence <= landed_frame {
+                let _ = q.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Retains a transient upload buffer until `fence_value` lands on the GPU.
+    fn retain_upload(&self, fence_value: u64, buf: ID3D12Resource) {
+        self.in_flight_uploads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back((fence_value, buf));
     }
 
     #[inline(always)]
@@ -1243,26 +1270,190 @@ fn resolve_indirection_record_with_meta(
     }
 }
 
+static PATCHER_HEALTHY: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` when `LARP_GPU_DESC_PATCHER` is enabled, the GPU patcher
+/// pipeline initialized cleanly, and the D3D12 device has not been lost.
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline(always)]
+pub(crate) fn patcher_active_and_healthy() -> bool {
+    super::gpu_desc_patcher_enabled()
+        && PATCHER_HEALTHY.load(Ordering::Acquire)
+        && !crate::host::lost()
+}
+
+/// Ensures the global GPU descriptor patcher is initialized on `host` and
+/// returns whether it is active and healthy.
+pub(crate) fn ensure_patcher_healthy(host: &crate::host::Host) -> bool {
+    if !super::gpu_desc_patcher_enabled() || crate::host::lost() {
+        PATCHER_HEALTHY.store(false, Ordering::Release);
+        return false;
+    }
+    global_patcher(host).is_some()
+}
+
 fn global_patcher(host: &crate::host::Host) -> Option<&'static GpuDescriptorPatcher> {
     static PATCHER: OnceLock<Option<(usize, GpuDescriptorPatcher)>> = OnceLock::new();
     let dev_raw = host.device.as_raw() as usize;
-    let (stored_dev, patcher) = PATCHER
+    let stored = PATCHER
         .get_or_init(|| GpuDescriptorPatcher::new(host).map(|p| (dev_raw, p)))
-        .as_ref()?;
+        .as_ref();
+    let healthy = stored.is_some_and(|(stored_dev, _)| *stored_dev == dev_raw)
+        && !crate::host::lost();
+    PATCHER_HEALTHY.store(healthy, Ordering::Release);
+    let (stored_dev, patcher) = stored?;
     (*stored_dev == dev_raw).then_some(patcher)
 }
 
-/// Drains coalesced dirty `IndirectionTable` slot updates across all active
-/// view heaps, uploads them through the persistent `RebarRing`, and dispatches
-/// `patcher.hlsl` on the command list passed to `open_list7`.
+/// Pending `CopyBufferRegion` full-sync recovery job for one heap whose
+/// `MirrorDirtyRing` overflowed (or whose encoder requested a full resync).
+struct FullSyncJob {
+    dst_ind: ID3D12Resource,
+    ind_bytes: u64,
+    dst_meta: Option<(ID3D12Resource, u64, u64)>, // (buf, src_offset, bytes)
+    src_upload: ID3D12Resource,
+}
+
+fn record_copy_sync7(cmd: &ID3D12GraphicsCommandList7, job: &FullSyncJob) {
+    let pre_sync_before =
+        D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0);
+    let pre_access_before = D3D12_BARRIER_ACCESS(
+        D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+            | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+            | D3D12_BARRIER_ACCESS_COPY_SOURCE.0,
+    );
+    let meta_ref = job.dst_meta.as_ref().map(|(b, _, _)| b);
+    emit_buffer_barriers7(
+        cmd,
+        &job.dst_ind,
+        meta_ref,
+        pre_sync_before,
+        D3D12_BARRIER_SYNC_COPY,
+        pre_access_before,
+        D3D12_BARRIER_ACCESS_COPY_DEST,
+    );
+    // SAFETY: `src_upload` stays retained in `in_flight_uploads` until GPU completion;
+    // offsets and byte lengths are strictly within both source and destination buffers.
+    unsafe {
+        if job.ind_bytes > 0 {
+            cmd.CopyBufferRegion(&job.dst_ind, 0, &job.src_upload, 0, job.ind_bytes);
+        }
+        if let Some((meta_buf, src_off, meta_bytes)) = job.dst_meta.as_ref()
+            && *meta_bytes > 0
+        {
+            cmd.CopyBufferRegion(meta_buf, 0, &job.src_upload, *src_off, *meta_bytes);
+        }
+    }
+    let post_sync_after =
+        D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0);
+    let post_access_after = D3D12_BARRIER_ACCESS(
+        D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_COPY_SOURCE.0,
+    );
+    emit_buffer_barriers7(
+        cmd,
+        &job.dst_ind,
+        meta_ref,
+        D3D12_BARRIER_SYNC_COPY,
+        post_sync_after,
+        D3D12_BARRIER_ACCESS_COPY_DEST,
+        post_access_after,
+    );
+}
+
+fn build_full_sync_job(
+    host: &crate::host::Host,
+    heap: &super::super::host::HostHeap,
+    ind: &super::super::indirection::IndirectionTable,
+    dst_ind: &ID3D12Resource,
+    include_sentinel: bool,
+    sync_meta: bool,
+) -> Option<FullSyncJob> {
+    let ind_slots = if include_sentinel {
+        ind.virtual_count() + 1
+    } else {
+        ind.active_sync_count()
+    };
+    let ind_bytes = u64::from(ind_slots) * 4;
+    let meta_info = if sync_meta {
+        heap.strides_buffer().map(|b| {
+            let count = heap.phys_cap().min(heap.strides_meta_count());
+            (b, count, u64::from(count) * 4)
+        })
+    } else {
+        None
+    };
+    let meta_src_off = (ind_bytes + 255) & !255;
+    let total_bytes = match meta_info.as_ref() {
+        Some((_, _, mb)) if *mb > 0 => meta_src_off + mb,
+        _ => ind_bytes,
+    };
+    if total_bytes == 0 {
+        return None;
+    }
+    let (src_upload, raw_ptr) = host.upload_buffer(crate::hostmem::Pool::Bind, total_bytes)?;
+    if ind_slots > 0 {
+        // SAFETY: `raw_ptr` spans at least `ind_slots` `u32` entries inside freshly allocated upload memory.
+        let dst = unsafe { std::slice::from_raw_parts_mut(raw_ptr.cast::<u32>(), ind_slots as usize) };
+        ind.fill_full_sync_slice(dst, ind_slots.min(ind.virtual_count()));
+    }
+    let dst_meta = if let Some((meta_buf, meta_count, meta_bytes)) = meta_info
+        && meta_bytes > 0
+    {
+        // SAFETY: `raw_ptr + meta_src_off` spans `meta_count` `u32` entries inside `src_upload`.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(
+                raw_ptr.add(meta_src_off as usize).cast::<u32>(),
+                meta_count as usize,
+            )
+        };
+        heap.fill_strides_sync_slice(dst, meta_count);
+        Some((meta_buf.clone(), meta_src_off, meta_bytes))
+    } else {
+        None
+    };
+    Some(FullSyncJob {
+        dst_ind: dst_ind.clone(),
+        ind_bytes,
+        dst_meta,
+        src_upload,
+    })
+}
+
+fn recover_full_sync(
+    host: &crate::host::Host,
+    heap: &super::super::host::HostHeap,
+    ind: &super::super::indirection::IndirectionTable,
+    dst_ind: &ID3D12Resource,
+    include_sentinel: bool,
+    sync_meta: bool,
+    full_syncs: &mut Vec<FullSyncJob>,
+) {
+    if let Some(job) = build_full_sync_job(host, heap, ind, dst_ind, include_sentinel, sync_meta) {
+        full_syncs.push(job);
+    } else {
+        let synced_ind = ind.full_sync_to_mapped();
+        let synced_meta = if sync_meta {
+            heap.full_sync_strides_to_mapped()
+        } else {
+            0
+        };
+        tracing::warn!(
+            synced_ind,
+            synced_meta,
+            "V6-E3 desc patcher: upload_buffer unavailable for overflow full-sync; synced mapped buffers directly"
+        );
+    }
+}
+
+/// Drains coalesced dirty `IndirectionTable` (and, when
+/// `LARP_DESC_PATCHER_SKIP_CPU_MIRROR=1` with UAV-capable `strides`, paired
+/// `SLOT_META`) slot updates across all active view heaps, uploads them through
+/// the persistent `RebarRing`, and dispatches `patcher.hlsl` on the command list
+/// passed to `open_list7`.
 ///
 /// Strictly gated behind `LARP_GPU_DESC_PATCHER=1`: 1 relaxed atomic load when
-/// off, and `open_list7` is never called when zero dirty dispatches are queued.
-/// Note: `IndirectionTable` keeps its CPU `write_volatile` mirror active while
-/// `LARP_GPU_DESC_PATCHER=1` is under A/B evaluation, so `DirtyDrain::Overflow`
-/// safely skips GPU dispatch without risking stale virtual slots.
-/// `strides` (`SLOT_META`) is physical-indexed and non-UAV today, so `dst_meta`
-/// remains unbound (`dst_meta_count == 0`).
+/// off, and `open_list7` is never called when zero dirty dispatches or full-sync
+/// recovery copies are queued.
 pub(crate) fn flush_active_heaps(
     host: &crate::host::Host,
     open_list7: impl FnOnce(&mut dyn FnMut(&ID3D12GraphicsCommandList7)),
@@ -1271,14 +1462,34 @@ pub(crate) fn flush_active_heaps(
         return 0;
     }
     let Some(patcher) = global_patcher(host) else {
+        super::super::host::for_each_view_heap(|heap| {
+            if let Some(ind) = heap.indirection()
+                && ind.skip_cpu_mirror()
+            {
+                ind.set_skip_cpu_mirror(false);
+                let _ = ind.full_sync_to_mapped();
+            }
+            if heap.skip_cpu_strides_mirror() {
+                heap.disable_skip_cpu_strides_mirror();
+                let _ = heap.full_sync_strides_to_mapped();
+            }
+        });
         return 0;
     };
-    patcher.staging().reclaim(crate::host::last_landed_frame());
+    let landed = crate::host::last_landed_frame();
+    patcher.staging().reclaim(landed);
+    patcher.reclaim_uploads(landed);
 
     // Zero-alloc inline slot for the common 0- or 1-view-heap case; drop
     // `SHADER_HEAPS.read()` and `patch_encoder` before opening `PreBatch`.
-    let mut pending_one: Option<(EncodedPatchDispatch, ID3D12Resource)> = None;
-    let mut pending_more: Vec<(EncodedPatchDispatch, ID3D12Resource)> = Vec::new();
+    struct PendingDispatch {
+        encoded: EncodedPatchDispatch,
+        dst_buf: ID3D12Resource,
+        dst_meta: Option<ID3D12Resource>,
+    }
+    let mut pending_one: Option<PendingDispatch> = None;
+    let mut pending_more: Vec<PendingDispatch> = Vec::new();
+    let mut full_syncs: Vec<FullSyncJob> = Vec::new();
     super::super::host::for_each_view_heap(|heap| {
         let Some(ind) = heap.indirection() else {
             return;
@@ -1289,8 +1500,28 @@ pub(crate) fn flush_active_heaps(
         let Some(dst_buf) = ind.buffer() else {
             return;
         };
+        let sync_meta = heap.strides_uav_capable()
+            && heap.strides_buffer().is_some()
+            && heap.skip_cpu_strides_mirror();
+        let meta_count = if sync_meta {
+            heap.phys_cap().min(heap.strides_meta_count())
+        } else {
+            0
+        };
+        let skip_cpu = ind.skip_cpu_mirror();
+        let force_full_sync = ind.take_full_sync();
         let dirty = heap.dirty_ring();
         let mut enc = heap.patch_encoder();
+        if force_full_sync {
+            enc.set_last_epoch(dirty.epoch());
+            tracing::debug!(
+                epoch = enc.last_epoch(),
+                sync_meta,
+                "V6-E3 desc patcher: executing requested full-sync recovery"
+            );
+            recover_full_sync(host, heap, ind, dst_buf, true, sync_meta, &mut full_syncs);
+            return;
+        }
         let prev_epoch = enc.last_epoch();
         if dirty.is_heap_unchanged(prev_epoch) {
             return;
@@ -1298,15 +1529,37 @@ pub(crate) fn flush_active_heaps(
         enc.begin();
         let virtual_count = ind.virtual_count();
         let drain = enc.drain_ring(dirty, |slot, epoch| {
-            resolve_indirection_record(slot, virtual_count, ind.lookup(slot), epoch)
+            let mapped = ind.lookup(slot);
+            let meta = if sync_meta {
+                mapped.and_then(|phys| heap.strides_held_value(phys))
+            } else {
+                None
+            };
+            resolve_indirection_record_with_meta(
+                slot,
+                virtual_count,
+                mapped,
+                meta,
+                meta_count,
+                epoch,
+            )
         });
         match drain {
             DirtyDrain::Unchanged => return,
             DirtyDrain::Overflow { current_epoch } => {
-                tracing::debug!(
-                    current_epoch,
-                    "V6-E3 desc patcher: dirty ring overflow; relying on CPU IndirectionTable mirror"
-                );
+                if skip_cpu || sync_meta {
+                    tracing::debug!(
+                        current_epoch,
+                        sync_meta,
+                        "V6-E3 desc patcher: dirty ring overflow with CPU mirror skipped; scheduling atomic full-sync upload"
+                    );
+                    recover_full_sync(host, heap, ind, dst_buf, false, sync_meta, &mut full_syncs);
+                } else {
+                    tracing::debug!(
+                        current_epoch,
+                        "V6-E3 desc patcher: dirty ring overflow; relying on CPU IndirectionTable mirror"
+                    );
+                }
                 return;
             }
             DirtyDrain::Exact { .. } => {}
@@ -1314,16 +1567,31 @@ pub(crate) fn flush_active_heaps(
         if enc.is_empty() {
             return;
         }
+        if sync_meta && enc.has_meta_slot_conflict() {
+            tracing::debug!(
+                "V6-E3 desc patcher: concurrent physical SLOT_META conflict detected; escalating to full-sync"
+            );
+            recover_full_sync(host, heap, ind, dst_buf, false, sync_meta, &mut full_syncs);
+            return;
+        }
         let params = PatchDispatchParams {
             dst_table_count: virtual_count,
             null_phys_slot: ind.title_null(),
             src_table_count: 0,
-            dst_meta_count: 0,
+            dst_meta_count: meta_count,
             dispatch_flags: 0,
         };
         match patcher.encode(&enc, &params) {
             Ok(Some(encoded)) => {
-                let item = (encoded, dst_buf.clone());
+                let item = PendingDispatch {
+                    encoded,
+                    dst_buf: dst_buf.clone(),
+                    dst_meta: if sync_meta {
+                        heap.strides_buffer().cloned()
+                    } else {
+                        None
+                    },
+                };
                 if pending_one.is_none() {
                     pending_one = Some(item);
                 } else {
@@ -1332,35 +1600,61 @@ pub(crate) fn flush_active_heaps(
             }
             Ok(None) => {}
             Err(err) => {
-                enc.set_last_epoch(prev_epoch);
-                tracing::debug!(
-                    ?err,
-                    "V6-E3 desc patcher: ReBAR staging unavailable; deferring batch"
-                );
+                if skip_cpu || sync_meta {
+                    tracing::debug!(
+                        ?err,
+                        "V6-E3 desc patcher: ReBAR staging full with CPU mirror skipped; escalating to full-sync"
+                    );
+                    recover_full_sync(host, heap, ind, dst_buf, false, sync_meta, &mut full_syncs);
+                } else {
+                    enc.set_last_epoch(prev_epoch);
+                    tracing::debug!(
+                        ?err,
+                        "V6-E3 desc patcher: ReBAR staging unavailable; deferring batch"
+                    );
+                }
             }
         }
     });
 
-    if pending_one.is_none() {
+    if pending_one.is_none() && full_syncs.is_empty() {
         return 0;
     }
     let mut dispatched = 0u32;
     if !crate::host::lost() {
         open_list7(&mut |list7| {
-            if let Some((encoded, dst_buf)) = pending_one.as_ref() {
-                patcher.record_dispatch7(list7, encoded, dst_buf, None, None);
+            for job in &full_syncs {
+                record_copy_sync7(list7, job);
                 dispatched += 1;
             }
-            for (encoded, dst_buf) in &pending_more {
-                patcher.record_dispatch7(list7, encoded, dst_buf, None, None);
+            if let Some(item) = pending_one.as_ref() {
+                patcher.record_dispatch7(
+                    list7,
+                    &item.encoded,
+                    &item.dst_buf,
+                    None,
+                    item.dst_meta.as_ref(),
+                );
+                dispatched += 1;
+            }
+            for item in &pending_more {
+                patcher.record_dispatch7(
+                    list7,
+                    &item.encoded,
+                    &item.dst_buf,
+                    None,
+                    item.dst_meta.as_ref(),
+                );
                 dispatched += 1;
             }
         });
     }
     // Commit even if device loss raced mid-flush so ring accounting stays exact.
-    patcher
-        .staging()
-        .commit_fence(crate::frame::current().saturating_add(1));
+    let commit_fence = crate::frame::current().saturating_add(1);
+    patcher.staging().commit_fence(commit_fence);
+    for job in full_syncs {
+        patcher.retain_upload(commit_fence, job.src_upload);
+    }
     dispatched
 }
 
