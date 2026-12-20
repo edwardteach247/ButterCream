@@ -1242,6 +1242,8 @@ pub struct Hooks {
     pub pieces: Option<Pieces>,
     /// Dynamic weather progression and seasonal schedule fixes (`apps/larp` `weather.rs`).
     pub weather: Option<Weather>,
+    /// Read-only constant-heap bitmap globals (`apps/larp/src/constant_heap.rs`).
+    pub constant_heap: Option<ConstantHeap>,
     pub streamed: Option<StreamedChunks>,
     pub stream_pager: Option<StreamPager>,
     pub render_phases: Option<RenderPhases>,
@@ -1360,6 +1362,16 @@ pub struct Hooks {
     /// earlier is followed by a new one. With 100h the constants lie on
     /// 256 bytes, which a constant buffer view on the PC must.
     pub constant_alignments: &'static [usize],
+}
+
+/// The title's per-instance shader constant heap globals, read-only watched
+/// by `apps/larp/src/constant_heap.rs` (`W14E-3`, `47-clancy-larp` `8e5eda6`).
+#[derive(Debug, Clone, Copy)]
+pub struct ConstantHeap {
+    pub allocator: Function,
+    pub heap: usize,
+    pub bitmap: usize,
+    pub made: usize,
 }
 
 /// Dynamic weather progression and seasonal schedule fixes (`apps/larp` `weather.rs`).
@@ -2484,6 +2496,18 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
         record32_pool_index: 9,
     }),
+    // Retail 1.0.2.1 constant heap (`W14E-3`, `47-clancy-larp` `8e5eda6`):
+    // allocator at +0xF_9F00 loads `units` at `[rip+0x0751426b]` (`0x760_E17C`).
+    constant_heap: Some(ConstantHeap {
+        allocator: Function {
+            rva: 0xF_9F00,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x44, 0x8B, 0x0D, 0x6B, 0x42, 0x51, 0x07],
+            rip_relative: &[13],
+        },
+        heap: 0x760_E158,
+        bitmap: 0x760_E170,
+        made: 0x760_E1E0,
+    }),
     pool_full: Some(PoolFull {
         take: Function {
             rva: 0xC3_2580,
@@ -2787,5 +2811,11 @@ mod tests {
         assert_eq!(at(6, 6), w.globals.script_trans_next);
         assert!(w.globals.weather_type_count < w.globals.weather_types_ptr);
         assert!(w.globals.weather_types_ptr < w.globals.over_type_idx);
+        let c = h.constant_heap.expect("1.0.2.1 constant_heap entry");
+        let f = c.allocator;
+        assert_eq!(f.rip_relative, &[13]);
+        let disp = i32::from_le_bytes(f.entry[13..17].try_into().unwrap()) as isize;
+        assert_eq!((f.rva + f.entry.len()).checked_add_signed(disp), Some(c.bitmap + 0xC));
+        assert_eq!((c.heap, c.bitmap, c.made), (0x760_E158, 0x760_E170, 0x760_E1E0));
     }
 }
