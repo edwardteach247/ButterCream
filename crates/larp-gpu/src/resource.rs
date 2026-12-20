@@ -5793,8 +5793,8 @@ mod layout_cache_tests {
             ResourceDesc { format: 29, ..d },
             ResourceDesc { sample_count: 2, ..d },
             ResourceDesc { layout: 0x109, ..d },
-            ResourceDesc { flags: 1, ..d },
-            ResourceDesc { flags: 2, ..d },
+            ResourceDesc { layout: 0, flags: 1, ..d },
+            ResourceDesc { layout: 0, flags: 2, ..d },
         ] {
             let other = layout_key(&other).unwrap();
             assert_ne!(key, other);
@@ -5826,10 +5826,10 @@ mod layout_cache_tests {
             layout_key(&ResourceDesc { mip_levels: 0, ..d }),
             layout_key(&ResourceDesc { mip_levels: 8, ..d })
         );
-        assert_eq!(layout_key(&ResourceDesc { flags: 3, ..d }).unwrap().swizzle, Swizzle::SW_64KB_Z_X);
-        assert_eq!(layout_key(&ResourceDesc { flags: 1, ..d }).unwrap().swizzle, Swizzle::SW_64KB_R_X);
+        assert_eq!(layout_key(&ResourceDesc { layout: 0, flags: 3, ..d }).unwrap().swizzle, Swizzle::SW_64KB_Z_X);
+        assert_eq!(layout_key(&ResourceDesc { layout: 0, flags: 1, ..d }).unwrap().swizzle, Swizzle::SW_64KB_R_X);
         assert_eq!(
-            layout_key(&ResourceDesc { dimension: 2, height: 1, flags: 3, ..d }).unwrap().swizzle,
+            layout_key(&ResourceDesc { dimension: 2, height: 1, layout: 0, flags: 3, ..d }).unwrap().swizzle,
             Swizzle::LINEAR
         );
         for bad in [

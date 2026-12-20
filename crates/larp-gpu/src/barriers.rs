@@ -6531,12 +6531,11 @@ fn apply_side_effects_before(list: &HostList, read: &mut Read, is_compute: bool)
         let depth_raw = depth.texture.as_raw();
         // Fuse `twin_out`'s trailing `DEPTH_STENCIL_WRITE -> COMMON` barrier directly into
         // the matching `COMMON -> target` barrier in `read.textures` when safe, avoiding a
-        // double depth-pipeline flush. `host.rs::twin_out` currently transitions `WHOLE`
-        // via `depth_written`, so fusion requires `WHOLE` and exclusivity on `depth_raw`
-        // (once `twin_out` adopts `depth_written_sub`, replace `WHOLE` with `twin_depth_sub(*sub)`).
+        // double depth-pipeline flush. `host.rs::twin_out` transitions `twin_depth_sub(*sub)`
+        // via `depth_written_sub` when local, so match that exact plane-0 scope here.
         let fuse_idx = (!read.textures.is_empty() && !is_compute).then(|| {
             let first = read.textures.iter().position(|t| t.resource == depth_raw)?;
-            can_fuse_plane_pass(&read.textures, first, WHOLE).then_some(first)
+            can_fuse_plane_pass(&read.textures, first, twin_depth_sub(*sub)).then_some(first)
         }).flatten();
         if list.twin_out(depth, twin, *sub, fuse_idx.is_some())
             && let Some(idx) = fuse_idx
