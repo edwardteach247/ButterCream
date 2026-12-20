@@ -1106,6 +1106,7 @@ pub(crate) struct State {
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
+    corona: crate::corona::Override,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
     /// Variable-rate shading base rate and combiners (`RSSetShadingRate`).
@@ -9817,6 +9818,7 @@ impl State {
             viewports,
             scissors,
             blend,
+            corona,
             stencil,
             depth_bounds,
             shading_rate,
@@ -9957,6 +9959,7 @@ impl State {
         viewports.reuse();
         scissors.reuse();
         *blend = None;
+        *corona = crate::corona::Override::default();
         *stencil = None;
         *depth_bounds = None;
         *shading_rate = None;
@@ -12797,6 +12800,11 @@ impl State {
                 } else {
                     list.leave_mesh_pipeline_before_pso();
                 }
+            }
+            if !compute
+                && let Some(factor) = self.corona.factor(p.corona, self.blend)
+            {
+                blend_factor(list, Some(&factor));
             }
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(active_pso) };
