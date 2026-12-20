@@ -84,6 +84,7 @@ pub(crate) struct IndirectionTable {
     virtual_count: u32,
     phys_cap: u32,
     title_null: u32,
+    uav_capable: bool,
     /// Authoritative CPU shadow `virt -> phys` (`UNMAPPED` when unmapped).
     virt_to_phys: Box<[AtomicU32]>,
     /// Reverse CPU shadow `phys -> virt` (`UNMAPPED` when free/quarantined).
@@ -128,10 +129,16 @@ impl IndirectionTable {
         // is a permanent `title_null` sentinel so OOB shader `UMin(index, VIRTUAL_VIEWS_MAX)`
         // always resolves to `title_null` and NEVER falls back to physical slot 0.
         let bytes = u64::from(virtual_count + 1) * 4;
-        let (buffer, raw_ptr) = match host.card_mapped_buffer(crate::hostmem::Pool::Bind, bytes) {
-            Some(made) => made,
-            None => host.upload_buffer(crate::hostmem::Pool::Bind, bytes)?,
-        };
+        let want_uav = super::mirror::gpu_desc_patcher_enabled();
+        let ((buffer, raw_ptr), uav_capable) =
+            match host.card_mapped_buffer_as(crate::hostmem::Pool::Bind, bytes, want_uav) {
+                Some(made) => (made, want_uav),
+                None if want_uav => match host.card_mapped_buffer(crate::hostmem::Pool::Bind, bytes) {
+                    Some(made) => (made, false),
+                    None => (host.upload_buffer(crate::hostmem::Pool::Bind, bytes)?, false),
+                },
+                None => (host.upload_buffer(crate::hostmem::Pool::Bind, bytes)?, false),
+            };
         // SAFETY: `raw_ptr` spans `virtual_count + 1` `u32` elements; `buffer` is live.
         let gpu = unsafe {
             let dst = raw_ptr.cast::<u32>();
@@ -150,6 +157,7 @@ impl IndirectionTable {
             virtual_count,
             phys_cap,
             title_null,
+            uav_capable,
             virt_to_phys: (0..virtual_count as usize).map(|_| AtomicU32::new(UNMAPPED)).collect(),
             phys_to_virt: (0..phys_cap as usize).map(|_| AtomicU32::new(UNMAPPED)).collect(),
             phys_next: AtomicU32::new(0),
@@ -175,6 +183,7 @@ impl IndirectionTable {
             virtual_count,
             phys_cap,
             title_null,
+            uav_capable: false,
             virt_to_phys: (0..virtual_count as usize).map(|_| AtomicU32::new(UNMAPPED)).collect(),
             phys_to_virt: (0..phys_cap as usize).map(|_| AtomicU32::new(UNMAPPED)).collect(),
             phys_next: AtomicU32::new(0),
@@ -197,6 +206,16 @@ impl IndirectionTable {
     #[inline(always)]
     pub(crate) fn gpu(&self) -> u64 {
         self.gpu
+    }
+
+    #[inline(always)]
+    pub(crate) fn title_null(&self) -> u32 {
+        self.title_null
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_uav_capable(&self) -> bool {
+        self.uav_capable
     }
 
     #[inline(always)]
@@ -971,6 +990,10 @@ mod tests {
         // Sentinel lives at virtual index `virtual_count` (`4096`), so GPU shader clamp
         // `UMin(virt, VIRTUAL_VIEWS_MAX)` reads `title_null` instead of physical slot 0.
         assert_eq!(tbl.byte_width(), (4096 + 1) * 4);
+        assert!(tbl.buffer().is_none());
+        assert_eq!(tbl.gpu(), 0);
+        assert_eq!(tbl.title_null(), 770_622);
+        assert!(!tbl.is_uav_capable());
         let sentinel = unsafe { *tbl.data.add(4096) };
         assert_eq!(sentinel, 770_622);
         let slot0 = unsafe { *tbl.data.add(0) };

@@ -65,6 +65,8 @@ mod sparse;
 pub mod cardmem;
 pub mod commit_pressure;
 mod copyheaps;
+mod corona;
+pub use corona::set_flare_percent;
 mod hostmem;
 mod ownedslab;
 mod placedrt;

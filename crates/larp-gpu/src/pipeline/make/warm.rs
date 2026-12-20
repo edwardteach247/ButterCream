@@ -244,6 +244,102 @@ enum Phase {
 const WORLD_DRAWS: u64 = 500;
 const OUT_OF_WORLD_S: u32 = 3;
 
+/// Auto warm-startup worker boost (`V6-C2`): allows up to 24 active compile
+/// workers while blobs are warm during startup hold, retiring permanently if
+/// more than 8 uncached blobs compile, hold ends, or RAM/VRAM headroom drops.
+/// `LARP_WARM_BOOST=0` disables it.
+pub(super) const BOOST_MAX_WORKERS: usize = 24;
+pub(super) const BOOST_MAX_UNCACHED: u64 = 8;
+const BOOST_MIN_AVAIL_COMMIT: u64 = 6 << 30;
+const BOOST_MIN_AVAIL_PHYS: u64 = 4 << 30;
+const BOOST_MIN_AVAIL_VRAM: u64 = 1536 << 20;
+
+static BOOST_STARTED: AtomicBool = AtomicBool::new(false);
+static BOOST_RETIRED: AtomicBool = AtomicBool::new(false);
+
+fn boost_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_WARM_BOOST").is_none_or(|v| v != "0"))
+}
+
+fn boost_should_retire(
+    started: bool,
+    holding: bool,
+    uncached_made: u64,
+    headroom: Option<(u64, u64)>,
+    avail_vram: Option<u64>,
+) -> (bool, Option<&'static str>) {
+    if uncached_made > BOOST_MAX_UNCACHED {
+        return (true, Some("more than 8 uncached blobs created"));
+    }
+    if !holding {
+        return (started, started.then_some("startup hold ended"));
+    }
+    let Some((avail_commit, avail_phys)) = headroom else {
+        return (started, Some("memory headroom unavailable"));
+    };
+    if avail_commit < BOOST_MIN_AVAIL_COMMIT || avail_phys < BOOST_MIN_AVAIL_PHYS {
+        return (started, Some("RAM or commit headroom below safe floor"));
+    }
+    if let Some(vram) = avail_vram
+        && vram < BOOST_MIN_AVAIL_VRAM
+    {
+        return (started, Some("VRAM headroom below safe floor"));
+    }
+    (false, None)
+}
+
+fn boost_target_for(base: usize, max_workers: usize, active: bool) -> usize {
+    if !active {
+        return base;
+    }
+    base.max(BOOST_MAX_WORKERS.min(max_workers)).min(max_workers)
+}
+
+/// Returns the boosted active worker target during warm startup hold when
+/// enabled, on a non-AMD/non-Intel GPU, unretired, with `<= 8` uncached blobs
+/// and safe RAM/commit/VRAM headroom; otherwise returns `base`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn boost_target(
+    base: usize,
+    max_workers: usize,
+    holding: bool,
+    explicit_workers: bool,
+    vendor_safe: bool,
+    uncached_made: u64,
+    headroom: Option<(u64, u64)>,
+    avail_vram: Option<u64>,
+) -> usize {
+    if !boost_enabled() || explicit_workers || !vendor_safe || BOOST_RETIRED.load(Relaxed) {
+        return base;
+    }
+    let started = BOOST_STARTED.load(Relaxed);
+    let (retire, reason) = boost_should_retire(started, holding, uncached_made, headroom, avail_vram);
+    if let Some(reason) = reason {
+        if retire && !BOOST_RETIRED.swap(true, Relaxed) {
+            tracing::info!(
+                reason,
+                uncached_made,
+                base,
+                "warm boost: retired startup worker boost"
+            );
+        }
+        return base;
+    }
+    if !holding {
+        return base;
+    }
+    if !BOOST_STARTED.swap(true, Relaxed) {
+        tracing::info!(
+            target = boost_target_for(base, max_workers, true),
+            base,
+            max_workers,
+            "warm boost: enabled startup worker boost (retires if >8 uncached blobs or low RAM/VRAM)"
+        );
+    }
+    boost_target_for(base, max_workers, true)
+}
+
 static IN_WORLD: AtomicBool = AtomicBool::new(false);
 
 fn phase() -> Phase {
@@ -515,5 +611,21 @@ mod tests {
         assert_eq!(parse_mode(Some("off")), WarmMode::Off);
         assert_eq!(parse_mode(Some("used")), WarmMode::Used);
         assert_eq!(parse_mode(Some("used_only")), WarmMode::UsedOnly);
+    }
+
+    #[test]
+    fn warm_boost_scales_to_24_and_retires_on_uncached_or_low_headroom() {
+        let ok_ram = Some((10 << 30, 8 << 30));
+        let ok_vram = Some(4 << 30);
+        assert_eq!(boost_should_retire(false, false, 0, ok_ram, ok_vram), (false, None));
+        assert!(boost_should_retire(true, false, 0, ok_ram, ok_vram).0);
+        assert_eq!(boost_should_retire(false, true, 8, ok_ram, ok_vram), (false, None));
+        assert!(boost_should_retire(false, true, 9, ok_ram, ok_vram).0);
+        assert!(boost_should_retire(false, true, 0, Some((5 << 30, 8 << 30)), ok_vram).1.is_some());
+        assert!(boost_should_retire(false, true, 0, Some((10 << 30, 3 << 30)), ok_vram).1.is_some());
+        assert!(boost_should_retire(false, true, 0, ok_ram, Some(1024 << 20)).1.is_some());
+        assert_eq!(boost_target_for(8, 32, true), 24);
+        assert_eq!(boost_target_for(8, 16, true), 16);
+        assert_eq!(boost_target_for(8, 32, false), 8);
     }
 }

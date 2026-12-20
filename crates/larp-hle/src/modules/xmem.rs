@@ -194,8 +194,10 @@ fn sweep_valloc_regions_with(force: bool, mut is_committed: impl FnMut(usize) ->
 /// privilege.
 const PAGES_2M: u32 = 0x2000_0000;
 const _: () = assert!(PAGES_2M == MEM_LARGE_PAGES);
-/// With `PAGES_2M`: 64 KiB pages; the host reads it as AWE memory.
+/// With `PAGES_2M`: 64 KiB pages; the host reads it as AWE memory (`MEM_PHYSICAL`).
 const PAGES_64K_BIT: u32 = 0x40_0000;
+const MEM_PHYSICAL: u32 = 0x0040_0000;
+const _: () = assert!(PAGES_64K_BIT == MEM_PHYSICAL);
 const PAGES_64K: u32 = PAGES_2M | PAGES_64K_BIT;
 /// The host's protection constants and `PAGE_GUARD`. Above them the console
 /// adds GPU access bits (0x800-0x40000). Write-combining and uncached are
@@ -451,54 +453,113 @@ fn query_region(at: usize) -> Option<MEMORY_BASIC_INFORMATION> {
     known.then_some(info)
 }
 
-/// Policy for opt-in `LARP_XMEM_AWE=1` 2 MiB AWE (`AllocateUserPhysicalPages`)
-/// arena probe (`V5-D5`; default OFF until `SeLockMemoryPrivilege` is granted).
-fn parse_awe_mode(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+/// Policy for `LARP_XMEM_AWE=auto|1|0` 2 MiB AWE (`AllocateUserPhysicalPages` /
+/// `MapUserPhysicalPagesScatter`) arena.
+///
+/// - `Off` (`0`/`off`/`false`/`no`): zero syscalls; standard 64 KiB section views.
+/// - `Auto` (default / `auto`): probes `SeLockMemoryPrivilege` + 2 MiB AWE availability
+///   once and logs readiness, then falls back cleanly to 2 MiB `MEM_LARGE_PAGES` /
+///   64 KiB `SEC_RESERVE` section views because Windows `MEM_PHYSICAL` forbids
+///   `VirtualProtect` (used by `larp-gpu::watch`), sub-range `MEM_COMMIT` (`#6901`),
+///   and multi-VA PFN aliasing.
+/// - `On` (`1`/`on`/`true`/`yes`): activates the real `MEM_RESERVE | MEM_PHYSICAL`
+///   2 MiB AWE arena when `SeLockMemoryPrivilege` is granted (falling back cleanly
+///   to 2 MiB `MEM_LARGE_PAGES` / 64 KiB section views if unavailable or refused).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AweMode {
+    Auto,
+    On,
+    Off,
 }
 
-fn awe_mode_requested() -> bool {
-    static REQ: OnceLock<bool> = OnceLock::new();
-    *REQ.get_or_init(|| parse_awe_mode(std::env::var("LARP_XMEM_AWE").ok().as_deref()))
-}
-
-/// Probes `AllocateUserPhysicalPages` / `FreeUserPhysicalPages` for a 2 MiB
-/// (`512 × 4 KiB` PFN) coalesced AWE arena when `LARP_XMEM_AWE=1`.
-/// Strictly fail-closed with graceful fallback when `SeLockMemoryPrivilege` is
-/// absent or the OS declines AWE allocation; zero cost when default OFF.
-pub(crate) fn awe_available() -> bool {
-    if !awe_mode_requested() {
-        return false;
+fn parse_awe_mode(raw: Option<&str>) -> Option<AweMode> {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "auto") => Some(AweMode::Auto),
+        Some("1" | "on" | "true" | "yes") => Some(AweMode::On),
+        Some("0" | "off" | "false" | "no") => Some(AweMode::Off),
+        Some(_) => None,
     }
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| match probe_awe_2mb() {
-        Ok(()) => {
-            tracing::info!(
-                "xmem: LARP_XMEM_AWE=1 probe succeeded (AllocateUserPhysicalPages 2 MiB arena available)"
-            );
-            true
-        }
-        Err(reason) => {
-            tracing::warn!(
-                reason,
-                "xmem: LARP_XMEM_AWE=1 unavailable; falling back cleanly to 64 KiB section views"
-            );
-            false
+}
+
+fn awe_mode() -> AweMode {
+    static MODE: OnceLock<AweMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var("LARP_XMEM_AWE").ok();
+        match parse_awe_mode(raw.as_deref()) {
+            Some(mode) => mode,
+            None => {
+                tracing::warn!(
+                    value = raw.as_deref().unwrap_or(""),
+                    "xmem: unknown LARP_XMEM_AWE value (expected auto|1|0); defaulting to off"
+                );
+                AweMode::Off
+            }
         }
     })
 }
 
-fn probe_awe_2mb() -> Result<(), String> {
+/// 4 KiB OS PFN page size backing Windows AWE calls.
+const AWE_4K_PAGE: usize = 4096;
+/// 2 MiB AWE allocation chunk size (`32 × 64 KiB` guest pages = `512 × 4 KiB` PFNs).
+const AWE_2MB_BYTES: usize = 2 * MIB;
+const AWE_PFNS_PER_64K: usize = PAGE / AWE_4K_PAGE;
+const AWE_PFNS_PER_2MB: usize = AWE_2MB_BYTES / AWE_4K_PAGE;
+const AWE_64K_PER_2MB: usize = AWE_2MB_BYTES / PAGE;
+/// Bounded per-syscall batch size (`256 × 64 KiB = 16 MiB = 4096` PFNs) for
+/// `MapUserPhysicalPagesScatter` so scratch arrays stay small.
+const AWE_SCATTER_BATCH_64K: usize = 256;
+/// Sanity cap on a single AWE physical allocation (`1,048,576 × 64 KiB = 64 GiB`).
+const MAX_AWE_PAGES_64K: usize = 1 << 20;
+
+const _: () = assert!(AWE_PFNS_PER_64K == 16);
+const _: () = assert!(AWE_PFNS_PER_2MB == 512);
+const _: () = assert!(AWE_64K_PER_2MB == 32);
+
+/// Validates and computes `(num_2mb_chunks, total_4k_pfns)` for an AWE request
+/// of `page_count_64k` 64 KiB pages with checked arithmetic.
+fn awe_page_span(page_count_64k: usize) -> Option<(usize, usize)> {
+    if page_count_64k == 0 || page_count_64k > MAX_AWE_PAGES_64K {
+        return None;
+    }
+    let total_4k_pfns = page_count_64k.checked_mul(AWE_PFNS_PER_64K)?;
+    let num_2mb_chunks = page_count_64k.div_ceil(AWE_64K_PER_2MB);
+    Some((num_2mb_chunks, total_4k_pfns))
+}
+
+/// Computes `(pfn_start, pfn_end)` slice indices for 64 KiB `page_index` inside
+/// an `AweChunk` holding `total_pfns` 4 KiB PFNs.
+fn awe_pfn_range(page_index: usize, total_pfns: usize) -> Option<(usize, usize)> {
+    let start = page_index.checked_mul(AWE_PFNS_PER_64K)?;
+    let end = start.checked_add(AWE_PFNS_PER_64K)?;
+    (end <= total_pfns).then_some((start, end))
+}
+
+type AllocUserPhysFn = unsafe extern "system" fn(HANDLE, *mut usize, *mut usize) -> BOOL;
+type FreeUserPhysFn = unsafe extern "system" fn(HANDLE, *mut usize, *mut usize) -> BOOL;
+type MapUserPhysFn = unsafe extern "system" fn(*mut c_void, usize, *const usize) -> BOOL;
+type MapUserPhysScatterFn = unsafe extern "system" fn(*mut *mut c_void, usize, *const usize) -> BOOL;
+
+#[derive(Clone, Copy)]
+struct AweApi {
+    alloc: AllocUserPhysFn,
+    free: FreeUserPhysFn,
+    map: MapUserPhysFn,
+    map_scatter: MapUserPhysScatterFn,
+}
+
+/// Latched if any `MEM_RESERVE | MEM_PHYSICAL` reservation falls back so later
+/// `XMemAllocatePhysicalPages` calls do not allocate mismatched AWE chunks.
+static AWE_RESERVATION_FAILED: AtomicBool = AtomicBool::new(false);
+static AWE_LIVE_CHUNKS: AtomicUsize = AtomicUsize::new(0);
+static AWE_LIVE_PFNS: AtomicUsize = AtomicUsize::new(0);
+static AWE_TOTAL_ALLOCS: AtomicU64 = AtomicU64::new(0);
+static AWE_TOTAL_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+fn load_awe_api() -> Result<AweApi, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 
-    const AWE_2MB_PAGES: usize = (2 * MIB) / 4096; // 512 × 4 KiB PFN entries
-    enable_lock_memory_privilege()?;
-
-    type AllocUserPhysFn = unsafe extern "system" fn(HANDLE, *mut usize, *mut usize) -> BOOL;
-    type FreeUserPhysFn = unsafe extern "system" fn(HANDLE, *mut usize, *mut usize) -> BOOL;
-
-    // SAFETY: `kernel32.dll` is always loaded in every Win32 process.
-    let (alloc_fn, free_fn): (AllocUserPhysFn, FreeUserPhysFn) = unsafe {
+    // SAFETY: `kernel32.dll` is loaded in every Win32 process and exports standard AWE symbols.
+    unsafe {
         let k32 = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
         if k32.is_null() {
             return Err("GetModuleHandleA(kernel32.dll) failed".to_owned());
@@ -507,17 +568,76 @@ fn probe_awe_2mb() -> Result<(), String> {
             .ok_or_else(|| "AllocateUserPhysicalPages export unavailable".to_owned())?;
         let free_sym = GetProcAddress(k32, c"FreeUserPhysicalPages".as_ptr().cast())
             .ok_or_else(|| "FreeUserPhysicalPages export unavailable".to_owned())?;
-        (
-            std::mem::transmute::<unsafe extern "system" fn() -> isize, AllocUserPhysFn>(alloc_sym),
-            std::mem::transmute::<unsafe extern "system" fn() -> isize, FreeUserPhysFn>(free_sym),
-        )
-    };
+        let map_sym = GetProcAddress(k32, c"MapUserPhysicalPages".as_ptr().cast())
+            .ok_or_else(|| "MapUserPhysicalPages export unavailable".to_owned())?;
+        let map_scatter_sym = GetProcAddress(k32, c"MapUserPhysicalPagesScatter".as_ptr().cast())
+            .ok_or_else(|| "MapUserPhysicalPagesScatter export unavailable".to_owned())?;
+        Ok(AweApi {
+            alloc: std::mem::transmute::<unsafe extern "system" fn() -> isize, AllocUserPhysFn>(alloc_sym),
+            free: std::mem::transmute::<unsafe extern "system" fn() -> isize, FreeUserPhysFn>(free_sym),
+            map: std::mem::transmute::<unsafe extern "system" fn() -> isize, MapUserPhysFn>(map_sym),
+            map_scatter: std::mem::transmute::<unsafe extern "system" fn() -> isize, MapUserPhysScatterFn>(map_scatter_sym),
+        })
+    }
+}
 
-    let mut pfns = vec![0usize; AWE_2MB_PAGES];
-    let mut count = AWE_2MB_PAGES;
+fn awe_api() -> Option<AweApi> {
+    let mode = awe_mode();
+    if mode == AweMode::Off {
+        return None;
+    }
+    static API: OnceLock<Option<AweApi>> = OnceLock::new();
+    *API.get_or_init(|| match probe_awe_2mb() {
+        Ok(api) => {
+            if mode == AweMode::On {
+                tracing::info!(
+                    "xmem: LARP_XMEM_AWE=1 active (2 MiB AllocateUserPhysicalPages / MapUserPhysicalPagesScatter arena)"
+                );
+            } else {
+                tracing::info!(
+                    "xmem: AWE 2 MiB probe succeeded; auto keeps MEM_LARGE_PAGES / 64 KiB section views for watch/alias safety (set LARP_XMEM_AWE=1 to opt in)"
+                );
+            }
+            Some(api)
+        }
+        Err(reason) => {
+            if mode == AweMode::On {
+                tracing::warn!(
+                    reason,
+                    "xmem: LARP_XMEM_AWE=1 unavailable; falling back cleanly to 2 MiB MEM_LARGE_PAGES / 64 KiB section views"
+                );
+            } else {
+                tracing::info!(
+                    reason,
+                    "xmem: AWE 2 MiB unavailable; falling back cleanly to 2 MiB MEM_LARGE_PAGES / 64 KiB section views"
+                );
+            }
+            None
+        }
+    })
+}
+
+/// Returns `true` when `SeLockMemoryPrivilege` and a 2 MiB AWE probe succeed
+/// (`LARP_XMEM_AWE != 0`). Zero cost when `LARP_XMEM_AWE=0`.
+pub(crate) fn awe_available() -> bool {
+    awe_api().is_some()
+}
+
+/// Returns `true` iff the real `MEM_PHYSICAL` AWE arena should back new
+/// `PAGES_64K` reservations and non-alias-pool `XMemAllocatePhysicalPages` calls.
+fn awe_arena_active() -> bool {
+    awe_mode() == AweMode::On && !AWE_RESERVATION_FAILED.load(Ordering::Acquire) && awe_available()
+}
+
+fn probe_awe_2mb() -> Result<AweApi, String> {
+    enable_lock_memory_privilege()?;
+    let api = load_awe_api()?;
+
+    let mut pfns = vec![0usize; AWE_PFNS_PER_2MB];
+    let mut count = AWE_PFNS_PER_2MB;
     // SAFETY: `GetCurrentProcess()` pseudo-handle and live `pfns` slice of length `count`.
     let proc = unsafe { GetCurrentProcess() };
-    let ok = unsafe { alloc_fn(proc, &mut count, pfns.as_mut_ptr()) };
+    let ok = unsafe { (api.alloc)(proc, &mut count, pfns.as_mut_ptr()) };
     if ok == 0 {
         return Err(format!(
             "AllocateUserPhysicalPages(2 MiB) failed: {}",
@@ -525,17 +645,185 @@ fn probe_awe_2mb() -> Result<(), String> {
         ));
     }
     let got = count;
+    // Verify a 2 MiB `MEM_RESERVE | MEM_PHYSICAL` window can map and unmap before accepting AWE.
+    let window_ok = if got == AWE_PFNS_PER_2MB {
+        // SAFETY: one-time 2 MiB AWE probe window released immediately below.
+        let win = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                AWE_2MB_BYTES,
+                MEM_RESERVE | MEM_PHYSICAL,
+                PAGE_READWRITE,
+            )
+        };
+        if win.is_null() {
+            let err = std::io::Error::last_os_error();
+            let mut free_count = got;
+            // SAFETY: releases the probed PFN array back to the OS on failure.
+            let _ = unsafe { (api.free)(proc, &mut free_count, pfns.as_mut_ptr()) };
+            return Err(format!("VirtualAlloc(MEM_PHYSICAL, 2 MiB) failed: {err}"));
+        }
+        // SAFETY: `win` is a fresh 2 MiB `MEM_PHYSICAL` reservation and `pfns` holds 512 valid PFNs.
+        let mapped = unsafe { (api.map)(win, AWE_PFNS_PER_2MB, pfns.as_ptr()) } != 0;
+        let map_err = (!mapped).then(std::io::Error::last_os_error);
+        if mapped {
+            let _ = unsafe { (api.map)(win, AWE_PFNS_PER_2MB, std::ptr::null()) };
+        }
+        unsafe { VirtualFree(win, 0, MEM_RELEASE) };
+        if let Some(err) = map_err {
+            let mut free_count = got;
+            let _ = unsafe { (api.free)(proc, &mut free_count, pfns.as_mut_ptr()) };
+            return Err(format!("MapUserPhysicalPages(2 MiB) failed: {err}"));
+        }
+        true
+    } else {
+        false
+    };
     // SAFETY: immediately release the probed PFN array back to the OS.
     if got > 0 {
         let mut free_count = got;
-        let _ = unsafe { free_fn(proc, &mut free_count, pfns.as_mut_ptr()) };
+        let _ = unsafe { (api.free)(proc, &mut free_count, pfns.as_mut_ptr()) };
     }
-    if got < AWE_2MB_PAGES {
+    if !window_ok {
         return Err(format!(
-            "AllocateUserPhysicalPages returned {got} of {AWE_2MB_PAGES} pages (< 2 MiB)"
+            "AllocateUserPhysicalPages returned {got} of {AWE_PFNS_PER_2MB} pages (< 2 MiB)"
         ));
     }
-    Ok(())
+    Ok(api)
+}
+
+/// Owned 2 MiB-capped chunk of locked 4 KiB PFNs from `AllocateUserPhysicalPages`.
+/// Windows forbids mapping the same PFN at two VAs simultaneously, so `mapped_va`
+/// tracks per-64-KiB-page ownership atomically. PFNs are returned via
+/// `FreeUserPhysicalPages` automatically on `Drop` (outside `PAGES.lock()`).
+struct AweChunk {
+    pfns: Box<[usize]>,
+    mapped_va: Box<[AtomicUsize]>,
+    free_fn: FreeUserPhysFn,
+    pages_64k: usize,
+}
+
+// SAFETY: PFN arrays are process-wide physical frame numbers safe to share across threads;
+// mapping ownership is synchronized via per-page atomics and `ReservationVa`.
+unsafe impl Send for AweChunk {}
+unsafe impl Sync for AweChunk {}
+
+impl AweChunk {
+    fn allocate(api: AweApi, pages_64k: usize) -> Result<Self, String> {
+        let (_, pfn_count) = awe_page_span(pages_64k)
+            .ok_or_else(|| format!("invalid AWE chunk size: {pages_64k} 64 KiB pages"))?;
+        if pages_64k > AWE_64K_PER_2MB {
+            return Err(format!("AWE chunk {pages_64k} exceeds 2 MiB ({AWE_64K_PER_2MB} pages)"));
+        }
+        let mut pfns = vec![0usize; pfn_count];
+        let mut got = pfn_count;
+        // SAFETY: `GetCurrentProcess()` pseudo-handle and live `pfns` slice of length `got`.
+        let proc = unsafe { GetCurrentProcess() };
+        let ok = unsafe { (api.alloc)(proc, &mut got, pfns.as_mut_ptr()) };
+        if ok == 0 {
+            return Err(format!(
+                "AllocateUserPhysicalPages({} KiB) failed: {}",
+                pages_64k * (PAGE / 1024),
+                std::io::Error::last_os_error()
+            ));
+        }
+        if got < pfn_count {
+            if got > 0 {
+                let mut free_count = got;
+                // SAFETY: release partial allocation immediately so no locked RAM leaks.
+                let _ = unsafe { (api.free)(proc, &mut free_count, pfns.as_mut_ptr()) };
+            }
+            return Err(format!(
+                "AllocateUserPhysicalPages returned {got} of {pfn_count} 4 KiB PFNs"
+            ));
+        }
+        let mapped_va = (0..pages_64k).map(|_| AtomicUsize::new(0)).collect();
+        AWE_LIVE_CHUNKS.fetch_add(1, Ordering::Relaxed);
+        AWE_LIVE_PFNS.fetch_add(pfn_count, Ordering::Relaxed);
+        Ok(Self {
+            pfns: pfns.into_boxed_slice(),
+            mapped_va,
+            free_fn: api.free,
+            pages_64k,
+        })
+    }
+
+    #[cfg(test)]
+    fn from_fake_pfns(pfns: Vec<usize>, pages_64k: usize) -> Self {
+        unsafe extern "system" fn noop_free(_: HANDLE, _: *mut usize, _: *mut usize) -> BOOL {
+            1
+        }
+        let mapped_va = (0..pages_64k).map(|_| AtomicUsize::new(0)).collect();
+        Self {
+            pfns: pfns.into_boxed_slice(),
+            mapped_va,
+            free_fn: noop_free,
+            pages_64k,
+        }
+    }
+
+    fn pfns_for_page(&self, page_index: usize) -> Option<&[usize]> {
+        let (start, end) = awe_pfn_range(page_index, self.pfns.len())?;
+        Some(&self.pfns[start..end])
+    }
+
+    fn mapped_owner(&self, page_index: usize) -> Option<usize> {
+        self.mapped_va.get(page_index).map(|slot| slot.load(Ordering::Acquire))
+    }
+
+    /// Atomically claims `page_index` for `target_va`. Allows re-claiming the
+    /// same VA (`Ok(())`) and rejects double-mapping at a different VA (`Err(owner)`).
+    fn try_claim_page(&self, page_index: usize, target_va: usize) -> Result<(), usize> {
+        let Some(slot) = self.mapped_va.get(page_index) else {
+            return Err(usize::MAX);
+        };
+        match slot.compare_exchange(0, target_va, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => Ok(()),
+            Err(existing) if existing == target_va => Ok(()),
+            Err(existing) => Err(existing),
+        }
+    }
+
+    fn release_page(&self, page_index: usize, owner_va: usize) {
+        if let Some(slot) = self.mapped_va.get(page_index) {
+            let _ = slot.compare_exchange(owner_va, 0, Ordering::AcqRel, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for AweChunk {
+    fn drop(&mut self) {
+        let mut count = self.pfns.len();
+        if count == 0 {
+            return;
+        }
+        let expected = count;
+        // SAFETY: `Arc<AweChunk>` dropped only after `PAGES` and all `va.awe_views`
+        // have dropped their references; returns PFNs to the OS cleanly.
+        let ok = unsafe { (self.free_fn)(GetCurrentProcess(), &mut count, self.pfns.as_mut_ptr()) };
+        if ok == 0 || count != expected {
+            tracing::warn!(
+                expected,
+                freed = count,
+                error = %std::io::Error::last_os_error(),
+                "xmem: FreeUserPhysicalPages did not release all PFNs"
+            );
+        }
+        atomic_sub_sat(&AWE_LIVE_CHUNKS, 1);
+        atomic_sub_sat(&AWE_LIVE_PFNS, expected);
+    }
+}
+
+#[derive(Clone)]
+struct AweSlice {
+    chunk: Arc<AweChunk>,
+    page_index: usize,
+}
+
+impl AweSlice {
+    fn synthetic_section_id(&self) -> usize {
+        Arc::as_ptr(&self.chunk) as usize
+    }
 }
 
 /// Returns `true` iff `addr` falls inside a tracked `XMemVirtualAlloc` placeholder reservation.
@@ -567,7 +855,16 @@ pub(crate) fn on_title_virtual_free(
     if freed != 0
         && let Some(region) = region
     {
-        if kind & MEM_PRESERVE_PLACEHOLDER != 0 {
+        if va.awe_window {
+            if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
+                let rlen = region.RegionSize;
+                let dropped = release_awe_views_in_range(&mut va, base, base.saturating_add(rlen));
+                drop(va);
+                drop(dropped);
+                pages_table().forget_reservation_only(base, rlen);
+                larp_gpu::regions::unreserved(base, rlen);
+            }
+        } else if kind & MEM_PRESERVE_PLACEHOLDER != 0 {
             va.private_commits.remove(&base);
             va.placeholders.split(base, size);
         } else if kind & MEM_COALESCE_PLACEHOLDERS != 0 {
@@ -655,10 +952,23 @@ fn virtual_alloc_aligned(
     } else {
         kind & !(PAGES_2M | PAGES_64K_BIT)
     };
+    // Opt-in 2 MiB AWE (`LARP_XMEM_AWE=1`): reserve `MEM_RESERVE | MEM_PHYSICAL`
+    // (`PAGE_READWRITE`) instead of placeholders so `MapUserPhysicalPagesScatter`
+    // collapses ~98k 64 KiB `MMVAD`s into 1 `MMVAD` per reservation.
+    let use_awe = placeholder
+        && base.is_null()
+        && kind & MEM_REPLACE_PLACEHOLDER == 0
+        && size >= PAGE
+        && size.is_multiple_of(PAGE)
+        && awe_arena_active();
+    let mut used_awe = use_awe;
     if on_demand {
         kind &= !MEM_COMMIT;
     }
-    if placeholder {
+    if used_awe {
+        kind = (kind & !(MEM_RESERVE_PLACEHOLDER | MEM_WRITE_WATCH)) | MEM_RESERVE | MEM_PHYSICAL;
+        protect = PAGE_READWRITE;
+    } else if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
     }
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
@@ -668,20 +978,19 @@ fn virtual_alloc_aligned(
     let constrained = base.is_null();
     if constrained {
         kind |= MEM_RESERVE;
-        // Windows rejects `MEM_WRITE_WATCH` when combined with `MEM_LARGE_PAGES`
-        // (and on placeholders). Omit it on large-page allocations; if the
-        // allocation fails, the retry below drops `MEM_LARGE_PAGES` and restores it.
-        if kind & (MEM_RESERVE_PLACEHOLDER | MEM_LARGE_PAGES) == 0 {
+        // Windows rejects `MEM_WRITE_WATCH` when combined with `MEM_LARGE_PAGES`,
+        // placeholders, or `MEM_PHYSICAL`.
+        if kind & (MEM_RESERVE_PLACEHOLDER | MEM_LARGE_PAGES | MEM_PHYSICAL) == 0 {
             kind |= MEM_WRITE_WATCH;
         }
     }
-    let alloc = |alloc_kind: u32, parameter: &mut MEM_EXTENDED_PARAMETER| unsafe {
+    let alloc = |alloc_kind: u32, alloc_protect: u32, parameter: &mut MEM_EXTENDED_PARAMETER| unsafe {
         let at = VirtualAlloc2(
             GetCurrentProcess(),
             base,
             size,
             alloc_kind,
-            protect,
+            alloc_protect,
             if constrained {
                 parameter
             } else {
@@ -704,6 +1013,7 @@ fn virtual_alloc_aligned(
         done.map(|()| base)
     } else {
         let low_hit = if constrained
+            && !used_awe
             && flags & ADDRESS_32BIT != 0
             && kind & MEM_RESERVE_PLACEHOLDER != 0
             && kind & MEM_COMMIT == 0
@@ -715,7 +1025,29 @@ fn virtual_alloc_aligned(
         if !low_hit.is_null() {
             Ok(low_hit)
         } else {
-            let first = alloc(kind, &mut parameter);
+            let first = alloc(kind, protect, &mut parameter);
+            let first = if let Err(awe_err) = first
+                && used_awe
+            {
+                // Latch fallback so subsequent `XMemAllocatePhysicalPages` calls do
+                // not mix AWE PFNs into placeholder reservations.
+                AWE_RESERVATION_FAILED.store(true, Ordering::Release);
+                AWE_TOTAL_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                used_awe = false;
+                kind = (kind & !MEM_PHYSICAL) | MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
+                protect = PAGE_NOACCESS;
+                let fallback = alloc(kind, protect, &mut parameter);
+                tracing::warn!(
+                    size_mb = size / MIB,
+                    flags = format_args!("{flags:#x}"),
+                    error = %std::io::Error::from_raw_os_error(awe_err as i32),
+                    fallback_ok = fallback.is_ok(),
+                    "xmem: MEM_PHYSICAL AWE reservation failed; latched fallback to 64 KiB placeholder reservation"
+                );
+                fallback
+            } else {
+                first
+            };
             let first = if let Err(lp_err) = first
                 && used_large_pages
             {
@@ -723,7 +1055,7 @@ fn virtual_alloc_aligned(
                 // address-range constraint rejecting `MEM_LARGE_PAGES`).
                 kind = (kind & !MEM_LARGE_PAGES) | MEM_WRITE_WATCH;
                 used_large_pages = false;
-                let fallback = alloc(kind, &mut parameter);
+                let fallback = alloc(kind, protect, &mut parameter);
                 static LP_FALLBACK_COUNT: AtomicU64 = AtomicU64::new(0);
                 let n = LP_FALLBACK_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
                 if n <= 8 || n.is_power_of_two() {
@@ -740,7 +1072,7 @@ fn virtual_alloc_aligned(
                 first
             };
             if first.is_err() && constrained && highest <= LOW_END && low_room::give_up() {
-                let retry = alloc(kind, &mut parameter);
+                let retry = alloc(kind, protect, &mut parameter);
                 low_room::hold();
                 retry
             } else {
@@ -842,7 +1174,10 @@ fn virtual_alloc_aligned(
     if kind & MEM_RESERVE != 0 {
         let start = at as usize;
         forget_range_across_reservations(start, size);
-        if kind & MEM_RESERVE_PLACEHOLDER != 0 {
+        if used_awe {
+            let res_va = Arc::new(Mutex::new(ReservationVa::seeded_awe(start, size)));
+            pages_table().register_reservation(start, size, res_va);
+        } else if kind & MEM_RESERVE_PLACEHOLDER != 0 {
             if !REPORTS_PLACEHOLDERS.load(Ordering::Relaxed)
                 && allocation_region(start).as_ref().is_some_and(is_placeholder)
             {
@@ -1226,11 +1561,25 @@ struct Slice {
     index: usize,
 }
 
-/// A page the title holds: its section, and its place in it once it has
-/// one ([`PageTable::slice`]).
+/// Backing storage for one 64 KiB physical page returned by `XMemAllocatePhysicalPages`.
+enum PageBacking {
+    Section {
+        section: Arc<Section>,
+        place: Option<usize>,
+    },
+    Awe(AweSlice),
+}
+
+#[derive(Clone)]
+enum ResolvedPage {
+    Section(Slice),
+    Awe(AweSlice),
+}
+
+/// A page the title holds and whether it was requested with GPU-optimal bandwidth.
 struct Page {
-    section: Arc<Section>,
-    place: Option<usize>,
+    backing: PageBacking,
+    gpu_optimal: bool,
 }
 
 /// Env toggle for the `PAGES` / per-reservation `ReservationVa` lock split and
@@ -1298,6 +1647,11 @@ struct ReservationVa {
     /// True on native Windows (`V3-1.1.4`): map fixed 64 KiB leaf views only,
     /// never coalescing multi-page views or cutting neighbor views.
     leaf_only: bool,
+    /// True when this reservation was created with `MEM_RESERVE | MEM_PHYSICAL`
+    /// for `LARP_XMEM_AWE=1` (`MapUserPhysicalPages` / `MapUserPhysicalPagesScatter`).
+    awe_window: bool,
+    /// Live 64 KiB AWE pages mapped inside this `MEM_PHYSICAL` reservation.
+    awe_views: BTreeMap<usize, AweSlice>,
 }
 
 impl ReservationVa {
@@ -1308,10 +1662,43 @@ impl ReservationVa {
             placeholders: Placeholders::default(),
             private_commits: BTreeMap::new(),
             leaf_only: leaf_placeholders_enabled(),
+            awe_window: false,
+            awe_views: BTreeMap::new(),
         };
         va.placeholders.one(base, size);
         va
     }
+
+    fn seeded_awe(_base: usize, _size: usize) -> Self {
+        Self {
+            views: BTreeMap::new(),
+            pending_views: BTreeMap::new(),
+            placeholders: Placeholders::default(),
+            private_commits: BTreeMap::new(),
+            leaf_only: true,
+            awe_window: true,
+            awe_views: BTreeMap::new(),
+        }
+    }
+}
+
+fn release_awe_views_in_range(
+    va: &mut ReservationVa,
+    base: usize,
+    end: usize,
+) -> Vec<(usize, AweSlice)> {
+    if va.awe_views.is_empty() || base >= end {
+        return Vec::new();
+    }
+    let keys: Vec<usize> = va.awe_views.range(base..end).map(|(&at, _)| at).collect();
+    let mut dropped = Vec::with_capacity(keys.len());
+    for at in keys {
+        if let Some(slice) = va.awe_views.remove(&at) {
+            slice.chunk.release_page(slice.page_index, at);
+            dropped.push((at, slice));
+        }
+    }
+    dropped
 }
 
 /// Leaf lock holding physical-page allocations and reservation descriptors.
@@ -1486,24 +1873,34 @@ impl PageTable {
     /// place taken from the address ([`PageTable::reservation_and_wanted`]) the section
     /// follows the addresses, and memory that is consecutive for the
     /// title is consecutive in the section.
-    fn slice(&mut self, page: usize, wanted: Option<usize>) -> Option<Slice> {
+    fn resolve_page(&mut self, page: usize, wanted: Option<usize>) -> Option<ResolvedPage> {
         let p = self.pages.get_mut(&page)?;
-        let index = match p.place {
-            Some(index) => index,
-            None => {
-                let cap = (p.section.2 / PAGE).max(1);
-                let index = p.section.take(wanted.map(|w| w % cap));
-                p.place = Some(index);
-                index
+        match &mut p.backing {
+            PageBacking::Section { section, place } => {
+                let index = match *place {
+                    Some(index) => index,
+                    None => {
+                        let cap = (section.2 / PAGE).max(1);
+                        let index = section.take(wanted.map(|w| w % cap));
+                        *place = Some(index);
+                        index
+                    }
+                };
+                Some(ResolvedPage::Section(Slice { section: section.clone(), index }))
             }
-        };
-        Some(Slice { section: p.section.clone(), index })
+            PageBacking::Awe(awe) => Some(ResolvedPage::Awe(awe.clone())),
+        }
     }
 
-    /// Where `page` lives, if it has a place yet.
-    fn placed(&self, page: usize) -> Option<Slice> {
+    /// Where `page` lives, if it has a place yet (or is AWE-backed).
+    fn placed_resolved(&self, page: usize) -> Option<ResolvedPage> {
         let p = self.pages.get(&page)?;
-        Some(Slice { section: p.section.clone(), index: p.place? })
+        match &p.backing {
+            PageBacking::Section { section, place } => {
+                Some(ResolvedPage::Section(Slice { section: section.clone(), index: (*place)? }))
+            }
+            PageBacking::Awe(awe) => Some(ResolvedPage::Awe(awe.clone())),
+        }
     }
 
     fn register_reservation(&mut self, base: usize, size: usize, va: Arc<Mutex<ReservationVa>>) {
@@ -1603,9 +2000,13 @@ fn forget_range_across_reservations(base: usize, len: usize) {
     let touched = pages_table().forget_reservation_only(base, len);
     let end = base.saturating_add(len);
     for va in touched {
-        let mut guard = lock_va(&va);
-        guard.placeholders.forget(base, len);
-        forget_allocations(&mut guard.private_commits, base, end);
+        let dropped = {
+            let mut guard = lock_va(&va);
+            guard.placeholders.forget(base, len);
+            forget_allocations(&mut guard.private_commits, base, end);
+            release_awe_views_in_range(&mut guard, base, end)
+        };
+        drop(dropped);
     }
     if !split_lock_enabled() {
         let mut guard = lock_va(&FALLBACK_VA);
@@ -1619,6 +2020,406 @@ fn forget_range_across_reservations(base: usize, len: usize) {
 /// as soon as its 256 pages are freed & unmapped, immediately reclaiming 2–3 GB of
 /// Windows System Pagefile Commit instead of pinning a single 6.1 GiB section forever.
 const SECTION_CHUNK_PAGES: usize = 256;
+
+/// Allocates `n` 64 KiB physical pages as 2 MiB-capped `AweChunk`s via
+/// `AllocateUserPhysicalPages`. Returns `None` on failure after releasing all
+/// partial PFNs so the caller falls back cleanly to `SEC_RESERVE` sections.
+fn try_allocate_awe_pages(flags: u64, n: usize, pages: *mut usize) -> Option<()> {
+    let Some((num_chunks, total_pfns)) = awe_page_span(n) else {
+        return None;
+    };
+    let api = awe_api()?;
+    let gpu_optimal = flags & GPU_OPTIMAL_BIT != 0;
+    let mut chunks: Vec<Arc<AweChunk>> = Vec::with_capacity(num_chunks);
+    let mut rem = n;
+    while rem > 0 {
+        let c_pages = rem.min(AWE_64K_PER_2MB);
+        match AweChunk::allocate(api, c_pages) {
+            Ok(chunk) => {
+                chunks.push(Arc::new(chunk));
+                rem -= c_pages;
+            }
+            Err(reason) => {
+                let fallbacks = AWE_TOTAL_FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1;
+                if fallbacks <= 4 || fallbacks.is_power_of_two() {
+                    tracing::warn!(
+                        n,
+                        chunk_pages = c_pages,
+                        fallbacks,
+                        reason,
+                        "xmem: 2 MiB AWE chunk allocation failed; releasing partial PFNs and falling back to SEC_RESERVE sections"
+                    );
+                }
+                // Drop all chunks allocated so far (calls `FreeUserPhysicalPages`).
+                drop(chunks);
+                return None;
+            }
+        }
+    }
+    let mut tbl = pages_table();
+    let first = tbl.next_page;
+    tbl.next_page += n * FRAMES;
+    let mut index = 0usize;
+    for chunk in chunks {
+        for page_index in 0..chunk.pages_64k {
+            let number = first + index * FRAMES;
+            tbl.pages.insert(
+                number,
+                Page {
+                    backing: PageBacking::Awe(AweSlice {
+                        chunk: Arc::clone(&chunk),
+                        page_index,
+                    }),
+                    gpu_optimal,
+                },
+            );
+            // SAFETY: caller verified `pages` is non-null and holds `n` entries.
+            unsafe { pages.add(index).write(number) };
+            index += 1;
+        }
+    }
+    drop(tbl);
+    PHYS_PAGES_TOTAL.fetch_add(n, Ordering::Relaxed);
+    if gpu_optimal {
+        PHYS_PAGES_GPU_OPT.fetch_add(n, Ordering::Relaxed);
+    }
+    let allocs = AWE_TOTAL_ALLOCS.fetch_add(1, Ordering::Relaxed) + 1;
+    if allocs == 1 {
+        tracing::info!(
+            pages_64k = n,
+            chunks_2mb = num_chunks,
+            pfns_4k = total_pfns,
+            "xmem: allocated first 2 MiB AWE physical-page arena (LARP_XMEM_AWE=1)"
+        );
+    }
+    Some(())
+}
+
+fn awe_already_mapped_at(va: &ReservationVa, at: usize, want: &AweSlice) -> bool {
+    va.awe_views
+        .get(&at)
+        .is_some_and(|old| Arc::ptr_eq(&old.chunk, &want.chunk) && old.page_index == want.page_index)
+}
+
+fn awe_unmapped_already(va: &ReservationVa, base: usize, n: usize) -> bool {
+    if n == 0 {
+        return true;
+    }
+    let Some(end) = n.checked_mul(PAGE).and_then(|len| base.checked_add(len)) else {
+        return false;
+    };
+    base != 0 && base.is_multiple_of(PAGE) && va.awe_views.range(base..end).next().is_none()
+}
+
+fn validate_awe_targets(
+    targets: &[(usize, AweSlice)],
+    replacing_range: Option<(usize, usize)>,
+) -> Result<(), &'static str> {
+    let mut keys: Vec<(usize, usize)> = Vec::with_capacity(targets.len());
+    for (at, slice) in targets {
+        if *at == 0 || !at.is_multiple_of(PAGE) {
+            return Err("unaligned target VA");
+        }
+        if slice.chunk.pfns_for_page(slice.page_index).is_none() {
+            return Err("AWE page index out of bounds");
+        }
+        if let Some(owner) = slice.chunk.mapped_owner(slice.page_index)
+            && owner != 0
+            && owner != *at
+            && !replacing_range.is_some_and(|(from, to)| owner >= from && owner < to)
+            && !targets.iter().any(|(va, _)| *va == owner)
+        {
+            return Err("Windows AWE forbids aliasing one physical page across multiple VAs");
+        }
+        keys.push((slice.synthetic_section_id(), slice.page_index));
+    }
+    keys.sort_unstable();
+    if keys.windows(2).any(|w| w[0] == w[1]) {
+        return Err("Windows AWE forbids aliasing one physical page twice in one map call");
+    }
+    Ok(())
+}
+
+fn notify_awe_runs(slices: &[(usize, AweSlice)]) {
+    let mut i = 0;
+    while i < slices.len() {
+        let (base, ref first) = slices[i];
+        let mut run = 1usize;
+        while i + run < slices.len() {
+            let (next_at, ref next) = slices[i + run];
+            if next_at == base + run * PAGE
+                && Arc::ptr_eq(&next.chunk, &first.chunk)
+                && next.page_index == first.page_index + run
+            {
+                run += 1;
+            } else {
+                break;
+            }
+        }
+        notify_view(
+            base,
+            run * PAGE,
+            first.synthetic_section_id(),
+            (first.page_index * PAGE) as u64,
+        );
+        i += run;
+    }
+}
+
+fn unmap_awe_range(va: &mut ReservationVa, base: usize, n: usize) -> bool {
+    if n == 0 {
+        return true;
+    }
+    let Some(api) = awe_api() else {
+        return false;
+    };
+    let Some(num_4k) = n.checked_mul(AWE_PFNS_PER_64K) else {
+        return false;
+    };
+    let Some(end) = n.checked_mul(PAGE).and_then(|len| base.checked_add(len)) else {
+        return false;
+    };
+    if base == 0 || !base.is_multiple_of(PAGE) {
+        return false;
+    }
+    notify_remapped(base, n * PAGE);
+    // SAFETY: `va.awe_window` guarantees `base..end` lies in a `MEM_PHYSICAL` reservation.
+    let ok = unsafe { (api.map)(base as *mut c_void, num_4k, std::ptr::null()) } != 0;
+    if !ok {
+        tracing::warn!(
+            address = format_args!("{base:#x}"),
+            pages_64k = n,
+            error = %std::io::Error::last_os_error(),
+            "xmem: MapUserPhysicalPages unmap failed; keeping ownership"
+        );
+        return false;
+    }
+    let dropped = release_awe_views_in_range(va, base, end);
+    drop(dropped);
+    true
+}
+
+fn map_awe_contiguous(va: &mut ReservationVa, base: usize, slices: &[AweSlice]) -> bool {
+    let n = slices.len();
+    if n == 0 {
+        return true;
+    }
+    let Some(api) = awe_api() else {
+        return false;
+    };
+    let Some(num_4k) = n.checked_mul(AWE_PFNS_PER_64K) else {
+        return false;
+    };
+    let Some(end) = n.checked_mul(PAGE).and_then(|len| base.checked_add(len)) else {
+        return false;
+    };
+    let targets: Vec<(usize, AweSlice)> = slices
+        .iter()
+        .enumerate()
+        .map(|(k, s)| (base + k * PAGE, s.clone()))
+        .collect();
+    if let Err(reason) = validate_awe_targets(&targets, Some((base, end))) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                address = format_args!("{base:#x}"),
+                pages_64k = n,
+                reason,
+                "xmem: AWE map refused (said once)"
+            );
+        }
+        return false;
+    }
+    let displaced = release_awe_views_in_range(va, base, end);
+    let mut claimed = 0usize;
+    for (at, slice) in &targets {
+        if slice.chunk.try_claim_page(slice.page_index, *at).is_err() {
+            for (prev_at, prev) in &targets[..claimed] {
+                prev.chunk.release_page(prev.page_index, *prev_at);
+            }
+            restore_awe_displaced(va, api, &displaced);
+            return false;
+        }
+        claimed += 1;
+    }
+    let mut pfns = Vec::with_capacity(num_4k);
+    for (_, slice) in &targets {
+        let Some(page_pfns) = slice.chunk.pfns_for_page(slice.page_index) else {
+            for (prev_at, prev) in &targets {
+                prev.chunk.release_page(prev.page_index, *prev_at);
+            }
+            restore_awe_displaced(va, api, &displaced);
+            return false;
+        };
+        pfns.extend_from_slice(page_pfns);
+    }
+    notify_remapped(base, n * PAGE);
+    // SAFETY: `va.awe_window` is `MEM_PHYSICAL`, `num_4k == pfns.len()`, and `base` is 64 KiB aligned.
+    let ok = unsafe { (api.map)(base as *mut c_void, num_4k, pfns.as_ptr()) } != 0;
+    if !ok {
+        tracing::warn!(
+            address = format_args!("{base:#x}"),
+            pages_64k = n,
+            error = %std::io::Error::last_os_error(),
+            "xmem: MapUserPhysicalPages failed; rolling back claims"
+        );
+        for (at, slice) in &targets {
+            slice.chunk.release_page(slice.page_index, *at);
+        }
+        restore_awe_displaced(va, api, &displaced);
+        return false;
+    }
+    for (at, slice) in &targets {
+        va.awe_views.insert(*at, slice.clone());
+    }
+    notify_awe_runs(&targets);
+    drop(displaced);
+    true
+}
+
+fn restore_awe_displaced(va: &mut ReservationVa, api: AweApi, displaced: &[(usize, AweSlice)]) {
+    if displaced.is_empty() {
+        return;
+    }
+    let mut restored: Vec<(usize, AweSlice)> = Vec::with_capacity(displaced.len());
+    for chunk in displaced.chunks(AWE_SCATTER_BATCH_64K) {
+        let mut claimed = Vec::with_capacity(chunk.len());
+        let mut vas_4k = Vec::with_capacity(chunk.len() * AWE_PFNS_PER_64K);
+        let mut pfns_4k = Vec::with_capacity(chunk.len() * AWE_PFNS_PER_64K);
+        for (at, slice) in chunk {
+            if slice.chunk.try_claim_page(slice.page_index, *at).is_err() {
+                continue;
+            }
+            let Some(page_pfns) = slice.chunk.pfns_for_page(slice.page_index) else {
+                slice.chunk.release_page(slice.page_index, *at);
+                continue;
+            };
+            claimed.push((*at, slice.clone()));
+            for k in 0..AWE_PFNS_PER_64K {
+                vas_4k.push((*at + k * AWE_4K_PAGE) as *mut c_void);
+            }
+            pfns_4k.extend_from_slice(page_pfns);
+        }
+        if claimed.is_empty() {
+            continue;
+        }
+        // SAFETY: `vas_4k` lies inside `va.awe_window` (`MEM_PHYSICAL`), and every PFN is owned and claimed.
+        let ok = unsafe { (api.map_scatter)(vas_4k.as_mut_ptr(), vas_4k.len(), pfns_4k.as_ptr()) } != 0;
+        if !ok {
+            tracing::error!(
+                count_64k = claimed.len(),
+                error = %std::io::Error::last_os_error(),
+                "xmem: restoring displaced AWE views failed"
+            );
+            for (at, slice) in claimed {
+                slice.chunk.release_page(slice.page_index, at);
+            }
+            continue;
+        }
+        for (at, slice) in claimed {
+            va.awe_views.insert(at, slice.clone());
+            restored.push((at, slice));
+        }
+    }
+    notify_awe_runs(&restored);
+}
+
+fn map_awe_scatter_batch(va: &mut ReservationVa, ops: &[(usize, Option<AweSlice>)]) -> bool {
+    let Some(api) = awe_api() else {
+        return false;
+    };
+    let mut clears: Vec<usize> = Vec::new();
+    let mut maps: Vec<(usize, AweSlice)> = Vec::new();
+    for (at, target) in ops {
+        match target {
+            None => clears.push(*at),
+            Some(slice) => maps.push((*at, slice.clone())),
+        }
+    }
+    if let Err(reason) = validate_awe_targets(&maps, None) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(reason, "xmem: AWE scatter map refused (said once)");
+        }
+        return false;
+    }
+    for chunk in clears.chunks(AWE_SCATTER_BATCH_64K) {
+        let mut vas_4k = Vec::with_capacity(chunk.len() * AWE_PFNS_PER_64K);
+        for &at in chunk {
+            notify_remapped(at, PAGE);
+            for k in 0..AWE_PFNS_PER_64K {
+                vas_4k.push((at + k * AWE_4K_PAGE) as *mut c_void);
+            }
+        }
+        // SAFETY: `vas_4k` holds `len` 4 KiB-aligned addresses inside `va.awe_window` (`MEM_PHYSICAL`).
+        let ok = unsafe { (api.map_scatter)(vas_4k.as_mut_ptr(), vas_4k.len(), std::ptr::null()) } != 0;
+        if !ok {
+            tracing::warn!(
+                count_64k = chunk.len(),
+                error = %std::io::Error::last_os_error(),
+                "xmem: MapUserPhysicalPagesScatter unmap failed"
+            );
+            return false;
+        }
+        for &at in chunk {
+            let dropped = release_awe_views_in_range(va, at, at + PAGE);
+            drop(dropped);
+        }
+    }
+    for chunk in maps.chunks(AWE_SCATTER_BATCH_64K) {
+        let mut displaced: Vec<(usize, AweSlice)> = Vec::with_capacity(chunk.len());
+        for (at, _) in chunk {
+            displaced.extend(release_awe_views_in_range(va, *at, *at + PAGE));
+        }
+        let mut claimed = 0usize;
+        for (at, slice) in chunk {
+            if slice.chunk.try_claim_page(slice.page_index, *at).is_err() {
+                for (prev_at, prev) in &chunk[..claimed] {
+                    prev.chunk.release_page(prev.page_index, *prev_at);
+                }
+                restore_awe_displaced(va, api, &displaced);
+                return false;
+            }
+            claimed += 1;
+        }
+        let mut vas_4k = Vec::with_capacity(chunk.len() * AWE_PFNS_PER_64K);
+        let mut pfns_4k = Vec::with_capacity(chunk.len() * AWE_PFNS_PER_64K);
+        for (at, slice) in chunk {
+            let Some(page_pfns) = slice.chunk.pfns_for_page(slice.page_index) else {
+                for (prev_at, prev) in chunk {
+                    prev.chunk.release_page(prev.page_index, *prev_at);
+                }
+                restore_awe_displaced(va, api, &displaced);
+                return false;
+            };
+            notify_remapped(*at, PAGE);
+            for k in 0..AWE_PFNS_PER_64K {
+                vas_4k.push((*at + k * AWE_4K_PAGE) as *mut c_void);
+            }
+            pfns_4k.extend_from_slice(page_pfns);
+        }
+        // SAFETY: `vas_4k.len() == pfns_4k.len()`, every VA lies inside `MEM_PHYSICAL`, and every PFN is owned & claimed.
+        let ok = unsafe { (api.map_scatter)(vas_4k.as_mut_ptr(), vas_4k.len(), pfns_4k.as_ptr()) } != 0;
+        if !ok {
+            tracing::warn!(
+                count_64k = chunk.len(),
+                error = %std::io::Error::last_os_error(),
+                "xmem: MapUserPhysicalPagesScatter map failed"
+            );
+            for (at, slice) in chunk {
+                slice.chunk.release_page(slice.page_index, *at);
+            }
+            restore_awe_displaced(va, api, &displaced);
+            return false;
+        }
+        for (at, slice) in chunk {
+            va.awe_views.insert(*at, slice.clone());
+        }
+        notify_awe_runs(chunk);
+        drop(displaced);
+    }
+    true
+}
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
@@ -1634,7 +2435,17 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(total_size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    let _ = awe_available();
+    let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
+    if !pool && awe_arena_active() {
+        if let Some(()) = try_allocate_awe_pages(flags, n, pages) {
+            return 1;
+        }
+        // Latch fallback so future reservations and allocations stay homogeneous on `Section`.
+        AWE_RESERVATION_FAILED.store(true, Ordering::Release);
+    } else if !pool {
+        // Probe once when `LARP_XMEM_AWE=auto` (no-op when `0`).
+        let _ = awe_available();
+    }
     let make = |chunk_bytes: usize, kind: u32| {
         // SAFETY: plain section creation.
         unsafe {
@@ -1648,7 +2459,6 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             )
         }
     };
-    let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
     // Wave B.5 (Wall V2-22): Default `SEC_RESERVE` demand commit for ALL
     // `XMemAllocatePhysicalPages` sections (`LARP_XMEM_COMMIT_WHOLE=1` opts back in).
     static COMMIT_WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1754,7 +2564,16 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     for (section, c_pages) in chunks {
         for _ in 0..c_pages {
             let number = first + index * FRAMES;
-            tbl.pages.insert(number, Page { section: section.clone(), place: None });
+            tbl.pages.insert(
+                number,
+                Page {
+                    backing: PageBacking::Section {
+                        section: section.clone(),
+                        place: None,
+                    },
+                    gpu_optimal,
+                },
+            );
             // SAFETY: the title passes room for `n` page numbers.
             unsafe { pages.add(index).write(number) };
             index += 1;
@@ -1791,7 +2610,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
         for i in 0..n {
             // SAFETY: the title passes `n` page numbers.
             if let Some(page) = tbl.pages.remove(&unsafe { *pages.add(i) }) {
-                if page.section.5 {
+                if page.gpu_optimal {
                     freed_gpu_opt += 1;
                 }
                 freed_pages.push(page);
@@ -1831,26 +2650,77 @@ pub extern "system" fn XMemMapPhysicalPages(
     // `ReservationVa` and resolve `Slice`s (assigning section places for pages
     // mapped for the first time), then drop `PAGES` BEFORE taking `ReservationVa`,
     // waiting on `larp_gpu::title_memory_remapping`, or issuing any VM syscall.
-    let (res_va, slices): (Arc<Mutex<ReservationVa>>, Vec<(usize, Option<Slice>)>) = {
+    let (res_va, resolved): (Arc<Mutex<ReservationVa>>, Vec<(usize, Option<ResolvedPage>)>) = {
         let mut tbl = pages_table();
         let (res_va, wanted) = tbl.reservation_and_wanted(base);
-        let slices = if !pages.is_null() && n > 0 {
+        let resolved = if !pages.is_null() && n > 0 {
             // SAFETY: the title passes `n` page numbers (`n * PAGE` did not overflow).
             let page_nums = unsafe { std::slice::from_raw_parts(pages, n) };
             page_nums
                 .iter()
                 .enumerate()
-                .map(|(k, &page)| (page, tbl.slice(page, wanted.map(|w| w + k))))
+                .map(|(k, &page)| (page, tbl.resolve_page(page, wanted.map(|w| w + k))))
                 .collect()
         } else {
             Vec::new()
         };
-        (res_va, slices)
+        (res_va, resolved)
     };
     // W12A-7: Validate every requested page BEFORE unmapping existing live views.
-    if let Some((bad, _)) = slices.iter().find(|(_, slice)| slice.is_none()) {
+    if let Some((bad, _)) = resolved.iter().find(|(_, page)| page.is_none()) {
         tracing::warn!(page = *bad, "XMemMapPhysicalPages: unknown page");
         return std::ptr::null_mut();
+    }
+    let is_awe_res = lock_va(&res_va).awe_window;
+    if is_awe_res {
+        let awe_slices: Vec<AweSlice> = if pages.is_null() {
+            Vec::new()
+        } else {
+            let mut out = Vec::with_capacity(resolved.len());
+            for (num, entry) in &resolved {
+                match entry {
+                    Some(ResolvedPage::Awe(awe)) => out.push(awe.clone()),
+                    _ => {
+                        tracing::warn!(
+                            page = *num,
+                            "xmem: refused mapping non-AWE section page into MEM_PHYSICAL AWE reservation"
+                        );
+                        return std::ptr::null_mut();
+                    }
+                }
+            }
+            out
+        };
+        let _changing = larp_gpu::title_memory_remapping(base, total_len);
+        let mut va = lock_va(&res_va);
+        if pages.is_null() {
+            if awe_unmapped_already(&va, base, n) {
+                return address;
+            }
+            return if unmap_awe_range(&mut va, base, n) { address } else { std::ptr::null_mut() };
+        }
+        if awe_slices.iter().enumerate().all(|(k, s)| awe_already_mapped_at(&va, base + k * PAGE, s)) {
+            return address;
+        }
+        return if map_awe_contiguous(&mut va, base, &awe_slices) {
+            address
+        } else {
+            std::ptr::null_mut()
+        };
+    }
+    let mut slices: Vec<(usize, Option<Slice>)> = Vec::with_capacity(resolved.len());
+    for (num, entry) in resolved {
+        match entry {
+            Some(ResolvedPage::Section(slice)) => slices.push((num, Some(slice))),
+            Some(ResolvedPage::Awe(_)) => {
+                tracing::warn!(
+                    page = num,
+                    "xmem: refused mapping AWE page into placeholder reservation"
+                );
+                return std::ptr::null_mut();
+            }
+            None => slices.push((num, None)),
+        }
     }
     let compute_range = |va: &ReservationVa| -> (usize, usize) {
         let (from, to) = reach(va, base, total_len);
@@ -2035,6 +2905,14 @@ fn collect_views_in_range(va: &ReservationVa, from: usize, to: usize, out: &mut 
             at += PAGE;
         }
     }
+    if !va.awe_views.is_empty() {
+        let start = from.saturating_sub(PAGE - 1);
+        for (&at, awe) in va.awe_views.range(start..to) {
+            if at + PAGE > from {
+                out.push((at, [awe.synthetic_section_id(), awe.page_index]));
+            }
+        }
+    }
 }
 
 /// For the alias pool's layout on the host and its diagnostics line
@@ -2206,7 +3084,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     let shown: Vec<bool> = if n == 0 {
         Vec::new()
     } else {
-        let probes: Vec<Option<(usize, Arc<Mutex<ReservationVa>>, Option<Slice>)>> = {
+        let probes: Vec<Option<(usize, Arc<Mutex<ReservationVa>>, Option<ResolvedPage>)>> = {
             let tbl = pages_table();
             (0..n)
                 .map(|i| {
@@ -2216,9 +3094,9 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
                     }
                     // SAFETY: inside the title's `n` pages.
                     let page = unsafe { *pages.add(i) };
-                    let slice = tbl.placed(page)?;
+                    let resolved = tbl.placed_resolved(page)?;
                     let va = tbl.reservation_for(at);
-                    Some((at, va, Some(slice)))
+                    Some((at, va, Some(resolved)))
                 })
                 .collect()
         };
@@ -2238,7 +3116,9 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
                     break;
                 }
                 out[i] = match want.as_ref() {
-                    Some(slice) => shown_already_one(&guard, at, slice),
+                    Some(ResolvedPage::Section(slice)) => shown_already_one(&guard, at, slice),
+                    Some(ResolvedPage::Awe(awe)) => awe_already_mapped_at(&guard, at, awe),
+                    None if guard.awe_window => awe_unmapped_already(&guard, at, 1),
                     None => unmapped_already(&guard, at, 1),
                 };
                 i += 1;
@@ -2246,6 +3126,59 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         }
         out
     };
+    if n > 0 && awe_arena_active() {
+        // Resolve reservations + pages strictly under leaf lock `PAGES` first, then
+        // drop `PAGES` before acquiring any `ReservationVa`.
+        let mut awe_groups: Vec<(Arc<Mutex<ReservationVa>>, Vec<(usize, Option<AweSlice>)>)> = Vec::new();
+        let mut all_awe = true;
+        {
+            let mut tbl = pages_table();
+            for i in 0..n {
+                if shown[i] {
+                    continue;
+                }
+                let at = address(i) as usize;
+                let va = tbl.reservation_for(at);
+                let target = if clear(i) {
+                    None
+                } else {
+                    // SAFETY: inside the title's `n` pages.
+                    let page = unsafe { *pages.add(i) };
+                    match tbl.resolve_page(page, None) {
+                        Some(ResolvedPage::Awe(awe)) => Some(awe),
+                        _ => {
+                            all_awe = false;
+                            break;
+                        }
+                    }
+                };
+                if let Some((_, ops)) = awe_groups.iter_mut().find(|(g, _)| Arc::ptr_eq(g, &va)) {
+                    ops.push((at, target));
+                } else {
+                    awe_groups.push((va, vec![(at, target)]));
+                }
+            }
+        }
+        if all_awe && awe_groups.iter().all(|(res_va, _)| lock_va(res_va).awe_window) {
+            for (res_va, ops) in awe_groups {
+                if ops.is_empty() {
+                    continue;
+                }
+                let min_at = ops.iter().map(|(at, _)| *at).min().unwrap_or(0);
+                let max_end = ops
+                    .iter()
+                    .map(|(at, _)| at.saturating_add(PAGE))
+                    .max()
+                    .unwrap_or(min_at);
+                let _changing = larp_gpu::title_memory_remapping(min_at, max_end - min_at);
+                let mut va = lock_va(&res_va);
+                if !map_awe_scatter_batch(&mut va, &ops) {
+                    return 0;
+                }
+            }
+            return 1;
+        }
+    }
     let mut i = 0;
     while i < n {
         if shown[i] {
@@ -2679,6 +3612,17 @@ fn commit_placeholders_with(
     let aligned = base.is_multiple_of(PAGE) && len.is_multiple_of(PAGE) && end - start <= size;
     let reports_placeholders = REPORTS_PLACEHOLDERS.load(Ordering::Acquire);
     let mut va = lock_va(&res_va);
+    if va.awe_window {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                base = format_args!("{base:#x}"),
+                len,
+                "xmem: MEM_COMMIT inside a MEM_PHYSICAL AWE reservation is unsupported by Windows; use LARP_XMEM_AWE=auto or 0 (said once)"
+            );
+        }
+        return invalid();
+    }
     let mut gaps: Vec<Range<usize>> = Vec::new();
     let mut private: Vec<PrivateSpan> = Vec::new();
     let mut views: Vec<(Range<usize>, Slice)> = Vec::new();
@@ -4327,14 +5271,51 @@ mod working_set_tests {
     }
 
     #[test]
-    fn awe_mode_parsing_defaults_off_and_probe_is_safe() {
-        assert!(!parse_awe_mode(None));
-        assert!(!parse_awe_mode(Some("")));
-        assert!(!parse_awe_mode(Some("0")));
-        assert!(!parse_awe_mode(Some("off")));
-        assert!(parse_awe_mode(Some("1")));
-        assert!(parse_awe_mode(Some("on")));
-        assert!(parse_awe_mode(Some("true")));
+    fn awe_mode_parsing_page_arithmetic_and_alias_guard() {
+        assert_eq!(parse_awe_mode(None), Some(AweMode::Auto));
+        assert_eq!(parse_awe_mode(Some("")), Some(AweMode::Auto));
+        assert_eq!(parse_awe_mode(Some("auto")), Some(AweMode::Auto));
+        assert_eq!(parse_awe_mode(Some("0")), Some(AweMode::Off));
+        assert_eq!(parse_awe_mode(Some("off")), Some(AweMode::Off));
+        assert_eq!(parse_awe_mode(Some("1")), Some(AweMode::On));
+        assert_eq!(parse_awe_mode(Some("on")), Some(AweMode::On));
+        assert_eq!(parse_awe_mode(Some("true")), Some(AweMode::On));
+        assert_eq!(parse_awe_mode(Some("bogus")), None);
+
+        // Strict checked page arithmetic for 2 MiB chunks (32 x 64 KiB = 512 x 4 KiB PFNs).
+        assert_eq!(awe_page_span(0), None);
+        assert_eq!(awe_page_span(MAX_AWE_PAGES_64K + 1), None);
+        assert_eq!(awe_page_span(usize::MAX), None);
+        assert_eq!(awe_page_span(1), Some((1, 16)));
+        assert_eq!(awe_page_span(32), Some((1, 512)));
+        assert_eq!(awe_page_span(33), Some((2, 528)));
+
+        // PFN slicing bounds checks and double-map alias guard.
+        let fake = Arc::new(AweChunk::from_fake_pfns((100..132).collect(), 2));
+        assert_eq!(fake.pfns_for_page(0).unwrap().len(), 16);
+        assert_eq!(fake.pfns_for_page(1).unwrap()[0], 116);
+        assert!(fake.pfns_for_page(2).is_none());
+        assert_eq!(awe_pfn_range(usize::MAX, 32), None);
+
+        assert_eq!(fake.try_claim_page(0, 0x10_0000), Ok(()));
+        assert_eq!(fake.try_claim_page(0, 0x10_0000), Ok(()));
+        assert_eq!(fake.try_claim_page(0, 0x20_0000), Err(0x10_0000));
+        fake.release_page(0, 0x20_0000); // wrong owner cannot release
+        assert_eq!(fake.mapped_owner(0), Some(0x10_0000));
+        fake.release_page(0, 0x10_0000);
+        assert_eq!(fake.mapped_owner(0), Some(0));
+
+        // Swap inside replacing range passes validation; aliasing outside fails.
+        let s0 = AweSlice { chunk: Arc::clone(&fake), page_index: 0 };
+        let s1 = AweSlice { chunk: Arc::clone(&fake), page_index: 1 };
+        fake.try_claim_page(0, 0x10_0000).unwrap();
+        fake.try_claim_page(1, 0x11_0000).unwrap();
+        assert!(validate_awe_targets(&[(0x10_0000, s1.clone()), (0x11_0000, s0.clone())], Some((0x10_0000, 0x12_0000))).is_ok());
+        assert!(validate_awe_targets(&[(0x30_0000, s0.clone()), (0x31_0000, s0.clone())], None).is_err());
+        assert!(validate_awe_targets(&[(0x30_0000, s0)], None).is_err());
+        fake.release_page(0, 0x10_0000);
+        fake.release_page(1, 0x11_0000);
+
         // Direct probe must never panic regardless of whether SeLockMemoryPrivilege is held.
         let _ = probe_awe_2mb();
     }

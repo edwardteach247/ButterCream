@@ -259,6 +259,7 @@ const NONE: u8 = u8::MAX;
 #[inline]
 pub(crate) fn is_sleep_pacing() -> bool {
     TICKED.load(Relaxed)
+        && !markers_only()
         && sleep_enabled()
         && ACTIVE_ATOMIC.load(Relaxed)
         && GIVEN.load(Relaxed) != Mode::Off as u8
@@ -417,10 +418,112 @@ fn wanted_now() -> u8 {
         return Mode::Off as u8;
     }
     let wanted = promoted(resolved_wanted_raw(WANTED.load(Relaxed)), dlss_fg);
-    if wanted != Mode::Off as u8 && !fg_needs && !sleep_enabled() {
+    if wanted != Mode::Off as u8 && !fg_needs && !markers_only() && !sleep_enabled() {
         return Mode::Off as u8;
     }
     wanted
+}
+
+/// Whether `slReflexSleep` runs through Streamline (`LARP_SL_REFLEX_SLEEP`, `01-vodka 2f8e90c`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SlSleep {
+    /// Run on native RTX 40/50 DLSS-G; skip only when a non-native unlocker runs without a frame limit.
+    Auto,
+    /// Force `slReflexSleep` even while an unlocked DLSS-G stack is active.
+    Always,
+    /// Skip `slReflexSleep` while keeping Streamline PCL markers.
+    Off,
+}
+
+fn parse_sl_sleep(raw: Option<&str>) -> SlSleep {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => SlSleep::Always,
+        Some("0" | "off" | "false" | "no") => SlSleep::Off,
+        _ => SlSleep::Auto,
+    }
+}
+
+fn sl_sleep_policy() -> SlSleep {
+    static POLICY: OnceLock<SlSleep> = OnceLock::new();
+    *POLICY.get_or_init(|| {
+        let policy = parse_sl_sleep(std::env::var("LARP_SL_REFLEX_SLEEP").ok().as_deref());
+        match policy {
+            SlSleep::Auto => {}
+            SlSleep::Always => {
+                tracing::info!("LARP_SL_REFLEX_SLEEP=1 forces slReflexSleep even while an unlocked DLSS Frame Generation stack is active");
+            }
+            SlSleep::Off => {
+                tracing::info!("LARP_SL_REFLEX_SLEEP=0 disables slReflexSleep through Streamline, keeping frame markers");
+            }
+        }
+        policy
+    })
+}
+
+/// Whether a non-native DLSS-G unlocker (external MFGUnlocker, built-in Ada MFG
+/// unlocker, or `LARP_FG_UNLOCKER=1` shim) is active. Native RTX 40/50 DLSS-G
+/// returns `false` so `slReflexSleep` always runs (`01-vodka 2f8e90c`).
+fn dlss_fg_unlocker_active() -> bool {
+    static FG_UNLOCKER_ENV: OnceLock<bool> = OnceLock::new();
+    let fg_unlocker_env = *FG_UNLOCKER_ENV
+        .get_or_init(|| std::env::var_os("LARP_FG_UNLOCKER").is_some_and(|v| v == "1"));
+    crate::mfg_unlocker::loaded() || crate::mfg_unlock::unlocked_now() || fg_unlocker_env
+}
+
+fn should_sl_sleep(
+    policy: SlSleep,
+    dlss_fg_running: bool,
+    dlss_fg_unlocker: bool,
+    limit_active: bool,
+) -> bool {
+    match policy {
+        SlSleep::Auto => !(dlss_fg_running && dlss_fg_unlocker) || limit_active,
+        SlSleep::Always => true,
+        SlSleep::Off => false,
+    }
+}
+
+fn sl_sleep_now() -> bool {
+    if markers_only() {
+        return false;
+    }
+    should_sl_sleep(
+        sl_sleep_policy(),
+        matches!(crate::dlssfg::running(), Some(crate::dlssfg::Generator::Dlss)),
+        dlss_fg_unlocker_active(),
+        LIMIT_GIVEN.load(Relaxed) != 0,
+    )
+}
+
+/// Distinct switch (`LARP_REFLEX_MARKERS_ONLY=1`, separate from
+/// `LARP_REFLEX_SLEEP=margin:<ms>|adapt[:<max ms>]`) that keeps Reflex/PCL
+/// latency markers active while skipping sleep pacing and native `low_latency`.
+fn parse_markers_only(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn markers_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_markers_only(std::env::var("LARP_REFLEX_MARKERS_ONLY").ok().as_deref());
+        if on {
+            tracing::info!(
+                "Reflex: markers-only mode active (LARP_REFLEX_MARKERS_ONLY=1); sleep skipped and native low_latency cleared to avoid 30 FPS Present throttle"
+            );
+        }
+        on
+    })
+}
+
+/// Resolves NVAPI `(low_latency, boost, use_markers)`. In markers-only mode,
+/// `low_latency` stays `0` so NVIDIA's driver never throttles `Present()` to
+/// 30 FPS when `NvAPI_D3D_Sleep()` is skipped.
+fn effective_sleep_mode(on: bool, boost: bool, markers_only: bool) -> (u8, u8, u8) {
+    if markers_only {
+        (0, 0, 1)
+    } else {
+        (u8::from(on), u8::from(boost), 1)
+    }
 }
 
 fn streamline_set(mode: u32, limit: u32) -> i32 {
@@ -482,12 +585,15 @@ fn give() {
         }
         Some(Ok(api)) => {
             let boost = wanted == Mode::Boost as u8;
+            let markers = markers_only();
+            let (low_latency, boost_byte, use_markers) = effective_sleep_mode(on, boost, markers);
+            let sent_limit = if markers { 0 } else { limit };
             let mut mode = SleepMode {
                 version: version::<SleepMode>(),
-                low_latency: u8::from(on),
-                boost: u8::from(boost),
-                minimum_interval_us: limit,
-                use_markers: 1,
+                low_latency,
+                boost: boost_byte,
+                minimum_interval_us: sent_limit,
+                use_markers,
                 use_min_queue_time: 0,
                 reserved: [0; 30],
             };
@@ -495,16 +601,34 @@ fn give() {
             // names. The mode is the device's: a swap chain made later
             // takes it.
             let status = if api.streamline {
-                streamline_set(u32::from(on) + u32::from(boost), limit)
+                let sl_mode = if markers && !dlss_generating() {
+                    0
+                } else {
+                    u32::from(on) + u32::from(boost)
+                };
+                streamline_set(sl_mode, sent_limit)
             } else {
                 unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
             };
             if status != 0 {
                 tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode refused the low latency mode (status -3: the driver has none)");
                 false
+            } else if on && api.streamline {
+                let unlocker = dlss_fg_unlocker_active();
+                let sleep = sl_sleep_policy();
+                tracing::info!(
+                    boost,
+                    ?sleep,
+                    unlocker,
+                    markers_only = markers,
+                    sleep_with_dlss_fg = !markers && should_sl_sleep(sleep, true, unlocker, sent_limit != 0),
+                    "Reflex: through Streamline"
+                );
+                true
             } else if on {
                 tracing::info!(
                     boost,
+                    markers_only = markers,
                     "Reflex: low latency mode on; the update thread sleeps before each game tick for as long as the driver says"
                 );
                 true
@@ -819,8 +943,14 @@ fn mark(frame: u64, kind: Kind) {
 fn driver_sleep(frame: u64) -> bool {
     let Some(Ok(api)) = API.get() else { return false };
     if api.streamline {
+        if !sl_sleep_now() {
+            return true;
+        }
         streamline_sleep(frame) == 0
     } else {
+        if markers_only() {
+            return true;
+        }
         // SAFETY: the host device.
         unsafe { (api.sleep)(api.device as *mut c_void) == 0 }
     }
@@ -887,7 +1017,7 @@ pub fn tick_begin() {
         return;
     };
     let frame = token.frame;
-    if sleep_enabled() && API.get().is_some_and(Result::is_ok) {
+    if !markers_only() && sleep_enabled() && API.get().is_some_and(Result::is_ok) {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let mode = sleep_pace();
@@ -1576,5 +1706,51 @@ mod tests {
         assert!(!PENDING_PING.load(Relaxed));
         assert!(handle_window_message(0xC123));
         assert!(PENDING_PING.swap(false, Relaxed));
+    }
+
+    #[test]
+    fn should_sl_sleep_skips_only_while_unlocked_dlss_fg_runs_in_auto_mode() {
+        // Native RTX 40/50 DLSS-G (unlocker = false): sleep always runs in Auto mode.
+        assert!(should_sl_sleep(SlSleep::Auto, false, false, false));
+        assert!(should_sl_sleep(SlSleep::Auto, true, false, false));
+        // Unlocker active + DLSS-G running: sleep skipped unless a frame limit is active.
+        assert!(should_sl_sleep(SlSleep::Auto, false, true, false));
+        assert!(!should_sl_sleep(SlSleep::Auto, true, true, false));
+        assert!(should_sl_sleep(SlSleep::Auto, true, true, true));
+        // Explicit overrides.
+        assert!(should_sl_sleep(SlSleep::Always, false, false, false));
+        assert!(should_sl_sleep(SlSleep::Always, true, true, false));
+        assert!(!should_sl_sleep(SlSleep::Off, false, false, false));
+        assert!(!should_sl_sleep(SlSleep::Off, true, false, true));
+    }
+
+    #[test]
+    fn parse_sl_sleep_honors_overrides_and_defaults_to_auto() {
+        assert_eq!(parse_sl_sleep(None), SlSleep::Auto);
+        assert_eq!(parse_sl_sleep(Some("")), SlSleep::Auto);
+        assert_eq!(parse_sl_sleep(Some("auto")), SlSleep::Auto);
+        assert_eq!(parse_sl_sleep(Some("1")), SlSleep::Always);
+        assert_eq!(parse_sl_sleep(Some(" ON ")), SlSleep::Always);
+        assert_eq!(parse_sl_sleep(Some("0")), SlSleep::Off);
+        assert_eq!(parse_sl_sleep(Some("false")), SlSleep::Off);
+    }
+
+    #[test]
+    fn markers_only_is_distinct_from_sleep_pace_and_clears_native_low_latency() {
+        assert!(!parse_markers_only(None));
+        assert!(!parse_markers_only(Some("0")));
+        assert!(!parse_markers_only(Some("margin:1")));
+        assert!(!parse_markers_only(Some("adapt:4")));
+        assert!(parse_markers_only(Some("1")));
+        assert!(parse_markers_only(Some(" ON ")));
+        assert!(parse_markers_only(Some("true")));
+        assert!(parse_markers_only(Some("yes")));
+        // Normal modes pass low_latency / boost with use_markers=1.
+        assert_eq!(effective_sleep_mode(false, false, false), (0, 0, 1));
+        assert_eq!(effective_sleep_mode(true, false, false), (1, 0, 1));
+        assert_eq!(effective_sleep_mode(true, true, false), (1, 1, 1));
+        // Markers-only clears low_latency and boost while preserving use_markers=1.
+        assert_eq!(effective_sleep_mode(true, false, true), (0, 0, 1));
+        assert_eq!(effective_sleep_mode(true, true, true), (0, 0, 1));
     }
 }

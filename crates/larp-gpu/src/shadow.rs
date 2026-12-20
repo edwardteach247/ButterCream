@@ -51,6 +51,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::{HostList, host};
 pub(crate) mod cold_skip;
+pub(crate) mod radix;
 pub(crate) mod wide_small;
 
 use crate::watch::PAGE;
@@ -1419,6 +1420,65 @@ fn cold_skip_log(frames: f64) {
     );
 }
 
+thread_local! {
+    /// Reusable lists ([`Scratch`]) for refresh scratch work so hot-path
+    /// `update_free` / `update_pieces` / `copy_stale` / `copy_stale_pieces`
+    /// calls avoid per-call heap allocations (adapted from `01-vodka b867175`,
+    /// GPL-3.0-or-later).
+    static MARKS_SCRATCH: std::cell::Cell<Vec<(usize, u64)>> = const { std::cell::Cell::new(Vec::new()) };
+    static RUNS_SCRATCH: std::cell::Cell<Vec<(usize, usize)>> = const { std::cell::Cell::new(Vec::new()) };
+    static GROUP_SCRATCH: std::cell::Cell<Vec<(usize, usize)>> = const { std::cell::Cell::new(Vec::new()) };
+    static STALE_PIECE_SCRATCH: std::cell::Cell<Vec<(PiecePage, bool)>> = const { std::cell::Cell::new(Vec::new()) };
+    #[cfg(feature = "diagnostics")]
+    static WHY_SCRATCH: std::cell::Cell<Vec<(usize, usize, bool)>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// Panic-safe, re-entrancy-safe reusable TLS `Vec<T>`, empty when taken.
+/// Taken out of its `Cell` rather than borrowed in place, so nested refreshes
+/// or fault paths simply allocate a temporary `Vec` instead of panicking.
+/// Returns cleared to TLS on drop (including unwind), releasing capacity above
+/// `crate::host::KEEP_BYTES` (256 KiB).
+struct Scratch<T: 'static> {
+    list: Vec<T>,
+    home: &'static std::thread::LocalKey<std::cell::Cell<Vec<T>>>,
+}
+
+impl<T: 'static> Scratch<T> {
+    #[inline]
+    fn take(home: &'static std::thread::LocalKey<std::cell::Cell<Vec<T>>>) -> Self {
+        let mut list = home.try_with(std::cell::Cell::take).unwrap_or_default();
+        list.clear();
+        Self { list, home }
+    }
+}
+
+impl<T: 'static> std::ops::Deref for Scratch<T> {
+    type Target = Vec<T>;
+
+    #[inline]
+    fn deref(&self) -> &Vec<T> {
+        &self.list
+    }
+}
+
+impl<T: 'static> std::ops::DerefMut for Scratch<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Vec<T> {
+        &mut self.list
+    }
+}
+
+impl<T: 'static> Drop for Scratch<T> {
+    #[inline]
+    fn drop(&mut self) {
+        use crate::host::Reuse;
+        let mut list = std::mem::take(&mut self.list);
+        list.reuse();
+        let _ = self.home.try_with(|home| home.set(list));
+    }
+}
+
+#[cfg(test)]
 struct StalePlan {
     runs: Vec<(usize, usize)>,
     #[cfg(feature = "diagnostics")]
@@ -1448,7 +1508,7 @@ fn push_contiguous_run(runs: &mut Vec<(usize, usize)>, a: usize, b: usize) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn plan_stale_spans(
+fn plan_stale_spans_into(
     start: usize,
     len: usize,
     copied: &mut [u64],
@@ -1459,9 +1519,14 @@ fn plan_stale_spans(
     written: &[(usize, u64)],
     subs: &[(usize, u64, u64, u16)],
     marks: Option<&[(usize, u64)]>,
-) -> StalePlan {
+    runs: &mut Vec<(usize, usize)>,
+    #[cfg(feature = "diagnostics")] why: &mut Vec<(usize, usize, bool)>,
+) -> (usize, usize) {
     const KERNEL_PAGE: usize = 4096;
     const SUB_PAGES: usize = PAGE / KERNEL_PAGE;
+    runs.clear();
+    #[cfg(feature = "diagnostics")]
+    why.clear();
     let base = start / PAGE;
     let end = start + len;
     let pages = base..base + copied.len();
@@ -1470,15 +1535,13 @@ fn plan_stale_spans(
         .map(|(marks, v)| cold_skip::Chunks::new(v, pages, marks));
     let mut writes = written.iter().peekable();
     let mut sub_iter = subs.iter().peekable();
-    let (mut runs, mut run): (Vec<(usize, usize)>, Option<usize>) = (Vec::new(), None);
-    #[cfg(feature = "diagnostics")]
-    let mut why = Vec::new();
+    let mut run: Option<usize> = None;
     let (mut walked, mut passed) = (0usize, 0usize);
     let last = (to - 1) / PAGE;
     for span in cold_skip::spans(from / PAGE, last) {
         if chunks.as_ref().is_some_and(|c| c.unchanged(&span)) {
             if let Some(first) = run.take() {
-                push_contiguous_run(&mut runs, (first * PAGE).max(from), (span.start * PAGE).min(to));
+                push_contiguous_run(runs, (first * PAGE).max(from), (span.start * PAGE).min(to));
             }
             passed += span.len();
             continue;
@@ -1522,7 +1585,7 @@ fn plan_stale_spans(
                     && bits != u16::MAX
                 {
                     if let Some(first) = run.take() {
-                        push_contiguous_run(&mut runs, (first * PAGE).max(from), (page * PAGE).min(to));
+                        push_contiguous_run(runs, (first * PAGE).max(from), (page * PAGE).min(to));
                     }
                     let mut k = 0usize;
                     while k < SUB_PAGES {
@@ -1536,7 +1599,7 @@ fn plan_stale_spans(
                         }
                         let sub_from = (page * PAGE + k_start * KERNEL_PAGE).max(from);
                         let sub_to = (page * PAGE + k * KERNEL_PAGE).min(to);
-                        push_contiguous_run(&mut runs, sub_from, sub_to);
+                        push_contiguous_run(runs, sub_from, sub_to);
                     }
                 } else {
                     run.get_or_insert(page);
@@ -1544,7 +1607,7 @@ fn plan_stale_spans(
             } else {
                 all_fresh &= cold_skip::fresh(*at, write);
                 if let Some(first) = run.take() {
-                    push_contiguous_run(&mut runs, (first * PAGE).max(from), (page * PAGE).min(to));
+                    push_contiguous_run(runs, (first * PAGE).max(from), (page * PAGE).min(to));
                 }
             }
         }
@@ -1553,8 +1616,43 @@ fn plan_stale_spans(
         }
     }
     if let Some(first) = run {
-        push_contiguous_run(&mut runs, (first * PAGE).max(from), ((last + 1) * PAGE).min(to));
+        push_contiguous_run(runs, (first * PAGE).max(from), ((last + 1) * PAGE).min(to));
     }
+    (walked, passed)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn plan_stale_spans(
+    start: usize,
+    len: usize,
+    copied: &mut [u64],
+    verified: Option<&mut Vec<u64>>,
+    from: usize,
+    to: usize,
+    now: u64,
+    written: &[(usize, u64)],
+    subs: &[(usize, u64, u64, u16)],
+    marks: Option<&[(usize, u64)]>,
+) -> StalePlan {
+    let mut runs = Vec::new();
+    #[cfg(feature = "diagnostics")]
+    let mut why = Vec::new();
+    let (walked, passed) = plan_stale_spans_into(
+        start,
+        len,
+        copied,
+        verified,
+        from,
+        to,
+        now,
+        written,
+        subs,
+        marks,
+        &mut runs,
+        #[cfg(feature = "diagnostics")]
+        &mut why,
+    );
     StalePlan {
         runs,
         #[cfg(feature = "diagnostics")]
@@ -1565,7 +1663,7 @@ fn plan_stale_spans(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn plan_stale_piece_spans(
+fn plan_stale_piece_spans_into(
     start: usize,
     len: usize,
     copied: &mut [u64],
@@ -1574,16 +1672,26 @@ fn plan_stale_piece_spans(
     now: u64,
     written: &[(usize, u64)],
     subs: &[(usize, u64, u64, u16)],
-) -> (Vec<(usize, usize)>, Vec<(usize, usize, bool)>) {
+    stale: &mut Vec<(PiecePage, bool)>,
+    runs: &mut Vec<(usize, usize)>,
+    #[cfg(feature = "diagnostics")] why: &mut Vec<(usize, usize, bool)>,
+) {
     const KERNEL_PAGE: usize = 4096;
     const SUB_PAGES: usize = PAGE / KERNEL_PAGE;
+    stale.clear();
+    runs.clear();
+    #[cfg(feature = "diagnostics")]
+    why.clear();
     let base = start / PAGE;
     let end = start + len;
     let first = pieces[0].0 / PAGE;
     let last = (pieces[pieces.len() - 1].1 - 1) / PAGE;
     let mut writes = written.iter().skip_while(|&&(p, _)| p < first).peekable();
     let mut sub_iter = subs.iter().skip_while(|s| s.0 < first).peekable();
-    let mut stale: Vec<(PiecePage, bool)> = Vec::with_capacity(last + 1 - first);
+    let needed = last + 1 - first;
+    if stale.capacity() < needed {
+        stale.reserve(needed - stale.len());
+    }
     for page in first..=last {
         let write = match writes.peek() {
             Some(&&(p, w)) if p == page => {
@@ -1620,8 +1728,6 @@ fn plan_stale_piece_spans(
             stale.push((PiecePage::Clean, false));
         }
     }
-    let mut runs = Vec::new();
-    let mut why = Vec::new();
     for &(a, b) in pieces {
         let mut run: Option<usize> = None;
         let (lo, hi) = (a / PAGE, (b - 1) / PAGE);
@@ -1630,23 +1736,33 @@ fn plan_stale_piece_spans(
             match kind {
                 PiecePage::Clean => {
                     if let Some(r) = run.take() {
-                        push_contiguous_run(&mut runs, (r * PAGE).max(a), (page * PAGE).min(b));
+                        push_contiguous_run(runs, (r * PAGE).max(a), (page * PAGE).min(b));
                     }
                 }
                 PiecePage::Whole => {
-                    let (x, y) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(b));
-                    if cfg!(feature = "diagnostics") && x < y {
-                        why.push((x, y, first_copy));
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        let (x, y) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(b));
+                        if x < y {
+                            why.push((x, y, first_copy));
+                        }
                     }
+                    #[cfg(not(feature = "diagnostics"))]
+                    let _ = first_copy;
                     run.get_or_insert(page);
                 }
                 PiecePage::Sub(bits) => {
-                    let (x, y) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(b));
-                    if cfg!(feature = "diagnostics") && x < y {
-                        why.push((x, y, first_copy));
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        let (x, y) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(b));
+                        if x < y {
+                            why.push((x, y, first_copy));
+                        }
                     }
+                    #[cfg(not(feature = "diagnostics"))]
+                    let _ = first_copy;
                     if let Some(r) = run.take() {
-                        push_contiguous_run(&mut runs, (r * PAGE).max(a), (page * PAGE).min(b));
+                        push_contiguous_run(runs, (r * PAGE).max(a), (page * PAGE).min(b));
                     }
                     let mut k = 0usize;
                     while k < SUB_PAGES {
@@ -1660,16 +1776,55 @@ fn plan_stale_piece_spans(
                         }
                         let sub_from = (page * PAGE + k_start * KERNEL_PAGE).max(a);
                         let sub_to = (page * PAGE + k * KERNEL_PAGE).min(b);
-                        push_contiguous_run(&mut runs, sub_from, sub_to);
+                        push_contiguous_run(runs, sub_from, sub_to);
                     }
                 }
             }
         }
         if let Some(r) = run {
-            push_contiguous_run(&mut runs, (r * PAGE).max(a), ((hi + 1) * PAGE).min(b));
+            push_contiguous_run(runs, (r * PAGE).max(a), ((hi + 1) * PAGE).min(b));
         }
     }
-    (runs, why)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn plan_stale_piece_spans(
+    start: usize,
+    len: usize,
+    copied: &mut [u64],
+    pieces: &[(usize, usize)],
+    span: (usize, usize),
+    now: u64,
+    written: &[(usize, u64)],
+    subs: &[(usize, u64, u64, u16)],
+) -> (Vec<(usize, usize)>, Vec<(usize, usize, bool)>) {
+    let mut stale = Vec::new();
+    let mut runs = Vec::new();
+    #[cfg(feature = "diagnostics")]
+    let mut why = Vec::new();
+    plan_stale_piece_spans_into(
+        start,
+        len,
+        copied,
+        pieces,
+        span,
+        now,
+        written,
+        subs,
+        &mut stale,
+        &mut runs,
+        #[cfg(feature = "diagnostics")]
+        &mut why,
+    );
+    #[cfg(feature = "diagnostics")]
+    {
+        (runs, why)
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        (runs, Vec::new())
+    }
 }
 
 // Fixed-size equality compiles to two SIMD comparisons on Windows x64.
@@ -4710,6 +4865,7 @@ impl Shadow {
     /// page is noted copied if its gap holds all of it that is in the copy:
     /// the bytes of it outside the pieces are final and in the copy.
     fn update_pieces(&self, pieces: &[(usize, usize, (usize, usize))]) -> usize {
+        let mut group = Scratch::take(&GROUP_SCRATCH);
         let mut bytes = 0;
         let mut i = 0;
         while i < pieces.len() {
@@ -4718,7 +4874,8 @@ impl Shadow {
             while k < pieces.len() && pieces[k].2 == span && pieces[k].0 / PAGE <= (pieces[k - 1].1 - 1) / PAGE + 1 {
                 k += 1;
             }
-            let group: Vec<(usize, usize)> = pieces[i..k].iter().map(|&(a, b, _)| (a, b)).collect();
+            group.clear();
+            group.extend(pieces[i..k].iter().map(|&(a, b, _)| (a, b)));
             i = k;
             let (first, last) = (group[0].0, group[group.len() - 1].1);
             if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
@@ -4778,9 +4935,13 @@ impl Shadow {
         written: &[(usize, u64)],
         subs: &[(usize, u64, u64, u16)],
     ) -> usize {
-        let (runs, why) = {
+        let mut stale = Scratch::take(&STALE_PIECE_SCRATCH);
+        let mut runs = Scratch::take(&RUNS_SCRATCH);
+        #[cfg(feature = "diagnostics")]
+        let mut why = Scratch::take(&WHY_SCRATCH);
+        {
             let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-            plan_stale_piece_spans(
+            plan_stale_piece_spans_into(
                 self.start as usize,
                 self.len as usize,
                 &mut copied,
@@ -4789,10 +4950,15 @@ impl Shadow {
                 now,
                 written,
                 subs,
-            )
-        };
+                &mut stale,
+                &mut runs,
+                #[cfg(feature = "diagnostics")]
+                &mut why,
+            );
+        }
+        drop(stale);
         #[cfg(feature = "diagnostics")]
-        for (x, y, never) in why {
+        for (x, y, never) in why.iter().copied() {
             crate::regions::why(
                 x,
                 y,
@@ -4800,8 +4966,6 @@ impl Shadow {
             );
             crate::askwhy::said(y - x);
         }
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = why;
         let mut bytes = 0;
         for (i, &(a, b)) in runs.iter().enumerate() {
             if let Some(&(na, nb)) = runs.get(i + 1) {
@@ -4849,14 +5013,14 @@ impl Shadow {
             }
 
             let skip = cold_skip();
-            let mut marks = Vec::new();
+            let mut marks = Scratch::take(&MARKS_SCRATCH);
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
 
             // Known guarded view spans go straight to guards without touching GetWriteWatch.
             if mode == WATCHED_GUARDED {
                 if let Some((now, written)) =
-                    crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut marks))
+                    crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut *marks))
                 {
                     #[cfg(feature = "diagnostics")]
                     {
@@ -4885,7 +5049,7 @@ impl Shadow {
             }
 
             if let Some((now, written)) =
-                crate::watch::writes_marked(from, to, false, skip.then_some(&mut marks))
+                crate::watch::writes_marked(from, to, false, skip.then_some(&mut *marks))
             {
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
@@ -4926,7 +5090,7 @@ impl Shadow {
 
             marks.clear();
             if let Some((now, written)) =
-                crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut marks))
+                crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut *marks))
             {
                 self.watched.store(WATCHED_GUARDED, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
@@ -4982,12 +5146,15 @@ impl Shadow {
         subs: &[(usize, u64, u64, u16)],
         marks: Option<&[(usize, u64)]>,
     ) -> usize {
-        let plan = {
+        let mut runs = Scratch::take(&RUNS_SCRATCH);
+        #[cfg(feature = "diagnostics")]
+        let mut why = Scratch::take(&WHY_SCRATCH);
+        let (walked, passed) = {
             let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
             let mut verified = marks
                 .is_some()
                 .then(|| self.verified.lock().unwrap_or_else(|e| e.into_inner()));
-            plan_stale_spans(
+            plan_stale_spans_into(
                 self.start as usize,
                 self.len as usize,
                 &mut copied,
@@ -4998,10 +5165,13 @@ impl Shadow {
                 written,
                 subs,
                 marks,
+                &mut runs,
+                #[cfg(feature = "diagnostics")]
+                &mut why,
             )
         };
         #[cfg(feature = "diagnostics")]
-        for (x, y, first_copy) in plan.why {
+        for (x, y, first_copy) in why.iter().copied() {
             crate::regions::why(
                 x,
                 y,
@@ -5010,18 +5180,18 @@ impl Shadow {
             crate::askwhy::said(y - x);
         }
         let mut bytes = 0;
-        for (i, &(a, b)) in plan.runs.iter().enumerate() {
-            if let Some(&(na, nb)) = plan.runs.get(i + 1) {
+        for (i, &(a, b)) in runs.iter().enumerate() {
+            if let Some(&(na, nb)) = runs.get(i + 1) {
                 crate::safecopy::prefetch_read_nta(na as *const u8, nb.saturating_sub(na));
             }
-            if let Some(&(na, nb)) = plan.runs.get(i + 2) {
+            if let Some(&(na, nb)) = runs.get(i + 2) {
                 crate::safecopy::prefetch_read_nta(na as *const u8, nb.saturating_sub(na));
             }
             bytes += self.copy(a, b);
         }
         if marks.is_some() {
-            COLD_SKIP[0].fetch_add(plan.walked as u64, Ordering::Relaxed);
-            COLD_SKIP[1].fetch_add(plan.passed as u64, Ordering::Relaxed);
+            COLD_SKIP[0].fetch_add(walked as u64, Ordering::Relaxed);
+            COLD_SKIP[1].fetch_add(passed as u64, Ordering::Relaxed);
         }
         bytes
     }
@@ -5404,7 +5574,26 @@ struct Entry<S = Arc<Shadow>> {
     /// the class its copy is [`Shadow::uploaded_copy`], made at its first
     /// use; once it has left the class, a mirrored copy.
     object: Option<Arc<crate::bufobj::Object>>,
+    /// Position of this entry in [`SHADOW_RADIX`] (`Unindexed` for non-global
+    /// test tables, zero-length entries, or `>= 1 TiB` addresses).
+    radix: radix::RadixHandle,
 }
+
+trait ShadowLike: Clone + 'static {
+    fn as_shadow(&self) -> Option<&Arc<Shadow>> {
+        None
+    }
+}
+
+impl ShadowLike for Arc<Shadow> {
+    #[inline(always)]
+    fn as_shadow(&self) -> Option<&Arc<Shadow>> {
+        Some(self)
+    }
+}
+
+#[cfg(test)]
+impl ShadowLike for u32 {}
 
 /// Title buffers spanning more than `WIDE_THRESHOLD` bytes are mirrored in a
 /// compact sorted side-index with running `prefix_max_end` and inline entry
@@ -6320,6 +6509,48 @@ impl<S: Clone> ShadowDir<S> {
 }
 
 static SHADOW_DIR: ShadowDir = ShadowDir::new();
+static SHADOW_RADIX: radix::BufferRadix<Shadow> = radix::BufferRadix::new();
+
+thread_local! {
+    static RADIX_TLS: std::cell::RefCell<radix::TlsCache<Shadow>> =
+        const { std::cell::RefCell::new(radix::TlsCache::new()) };
+}
+
+#[inline]
+fn radix_lookup(address: u64, end: u64) -> Option<radix::FastLookup<Shadow>> {
+    if !shadow_radix_enabled() || address >= radix::APERTURE_END {
+        return None;
+    }
+    let epoch = SHADOW_RADIX.epoch();
+    if epoch & 1 != 0 {
+        return None;
+    }
+    RADIX_TLS
+        .try_with(|cell| {
+            let mut tls = cell.try_borrow_mut().ok()?;
+            Some(SHADOW_RADIX.lookup_with_tls(&mut tls, epoch, address, end))
+        })
+        .ok()
+        .flatten()
+}
+
+#[inline]
+fn radix_check_held(base: u64, end: u64) -> Option<radix::FastViewExtent> {
+    if !shadow_radix_enabled() || base >= radix::APERTURE_END {
+        return None;
+    }
+    let epoch = SHADOW_RADIX.epoch();
+    if epoch & 1 != 0 {
+        return None;
+    }
+    RADIX_TLS
+        .try_with(|cell| {
+            let mut tls = cell.try_borrow_mut().ok()?;
+            Some(SHADOW_RADIX.check_held_with_tls(&mut tls, epoch, base, end))
+        })
+        .ok()
+        .flatten()
+}
 
 enum DirOwner<S: 'static = Arc<Shadow>> {
     Static(&'static ShadowDir<S>),
@@ -6351,6 +6582,8 @@ struct BuffersTable<S: 'static = Arc<Shadow>> {
     unaligned_counts: [u16; UNALIGNED_BLOOM_BITS],
     /// Synchronized lock-free 48-bit radix page directory.
     dir: DirOwner<S>,
+    /// Writer-side slot/split allocator for [`SHADOW_RADIX`] (global table only).
+    radix_writer: radix::RadixWriter,
     /// Replaced [`DirBucket`] / [`WideSnapshot`] objects waiting for CPU EBR reclamation.
     dir_retired: VecDeque<(u64, RetiredDirObj<S>)>,
     /// True for the process-global [`BUFFERS`] table (updates global bloom / `OPENED`).
@@ -6365,6 +6598,7 @@ impl BuffersTable<Arc<Shadow>> {
             wide_max_end: Vec::new(),
             unaligned_counts: [0; UNALIGNED_BLOOM_BITS],
             dir: DirOwner::Static(&SHADOW_DIR),
+            radix_writer: radix::RadixWriter::new(),
             dir_retired: VecDeque::new(),
             global: true,
         }
@@ -6380,6 +6614,7 @@ impl<S: 'static> BuffersTable<S> {
             wide_max_end: Vec::new(),
             unaligned_counts: [0; UNALIGNED_BLOOM_BITS],
             dir: DirOwner::Owned(ShadowDir::new_boxed()),
+            radix_writer: radix::RadixWriter::new(),
             dir_retired: VecDeque::new(),
             global: false,
         }
@@ -6597,7 +6832,7 @@ impl<S: 'static> BuffersTable<S> {
     }
 }
 
-impl<S: Clone + 'static> BuffersTable<S> {
+impl<S: ShadowLike> BuffersTable<S> {
     fn wide_set_shadow(&mut self, key: (u64, usize), end: u64, shadow: Option<S>) {
         if end.saturating_sub(key.0) <= WIDE_THRESHOLD {
             return;
@@ -6610,10 +6845,30 @@ impl<S: Clone + 'static> BuffersTable<S> {
 
     fn set_entry_shadow(&mut self, key: (u64, usize), end: u64, shadow: Option<S>, removed: bool) {
         let dir_active = self.dir_active();
+        let global_radix = self.global && dir_active;
         if dir_active {
             self.dir_ref().begin_write();
         }
+        if global_radix {
+            SHADOW_RADIX.begin_write();
+        }
         if let Some(entry) = self.map.get_mut(&key) {
+            if global_radix {
+                match shadow.as_ref().and_then(ShadowLike::as_shadow) {
+                    Some(s) => {
+                        let fed_kept = entry.object.is_none() && s.is_fed();
+                        let _ = self.radix_writer.set_shadow(
+                            &SHADOW_RADIX,
+                            &mut entry.radix,
+                            Arc::clone(s),
+                            fed_kept,
+                        );
+                    }
+                    None => {
+                        let _ = self.radix_writer.clear_shadow(&SHADOW_RADIX, &mut entry.radix);
+                    }
+                }
+            }
             entry.shadow = shadow.clone();
         }
         self.wide_set_shadow(key, end, shadow.clone());
@@ -6633,6 +6888,9 @@ impl<S: Clone + 'static> BuffersTable<S> {
         if self.global {
             self.mark_opened_range(key.0, end, removed);
         }
+        if global_radix {
+            SHADOW_RADIX.end_write();
+        }
         if dir_active {
             self.dir_ref().end_write();
         }
@@ -6640,8 +6898,12 @@ impl<S: Clone + 'static> BuffersTable<S> {
 
     fn insert(&mut self, key: (u64, usize), entry: Entry<S>) -> Option<Entry<S>> {
         let dir_active = self.dir_active();
+        let global_radix = self.global && dir_active;
         if dir_active {
             self.dir_ref().begin_write();
+        }
+        if global_radix {
+            SHADOW_RADIX.begin_write();
         }
         let new_end = entry.end;
         let new_unaligned = new_end.saturating_sub(key.0) & 15 != 0;
@@ -6660,6 +6922,24 @@ impl<S: Clone + 'static> BuffersTable<S> {
             None
         };
         let old = self.map.insert(key, entry);
+        if global_radix {
+            if let Some(ref prev) = old {
+                let _ = self.radix_writer.remove(&SHADOW_RADIX, prev.radix);
+            }
+            if let Some(new_entry) = self.map.get_mut(&key) {
+                let shadow_arc = new_entry.shadow.as_ref().and_then(ShadowLike::as_shadow).map(Arc::clone);
+                let fed_kept = new_entry.object.is_none() && shadow_arc.as_ref().is_some_and(|s| s.is_fed());
+                new_entry.radix = self.radix_writer.insert(
+                    &SHADOW_RADIX,
+                    key.0,
+                    new_entry.end,
+                    key.1,
+                    new_entry.object.is_some(),
+                    shadow_arc,
+                    fed_kept,
+                );
+            }
+        }
         if let Some(ref prev) = old
             && let Some(obj) = &prev.object
         {
@@ -6742,6 +7022,9 @@ impl<S: Clone + 'static> BuffersTable<S> {
             let span_end = old.as_ref().map_or(new_end, |p| new_end.max(p.end));
             self.mark_opened_range(key.0, span_end, old.is_some());
         }
+        if global_radix {
+            SHADOW_RADIX.end_write();
+        }
         if dir_active {
             self.dir_ref().end_write();
         }
@@ -6751,8 +7034,13 @@ impl<S: Clone + 'static> BuffersTable<S> {
     fn remove(&mut self, key: &(u64, usize)) -> Option<Entry<S>> {
         let old = self.map.remove(key)?;
         let dir_active = self.dir_active();
+        let global_radix = self.global && dir_active;
         if dir_active {
             self.dir_ref().begin_write();
+        }
+        if global_radix {
+            SHADOW_RADIX.begin_write();
+            let _ = self.radix_writer.remove(&SHADOW_RADIX, old.radix);
         }
         if let Some(obj) = &old.object {
             obj.invalidate_cached_shadow();
@@ -6778,6 +7066,9 @@ impl<S: Clone + 'static> BuffersTable<S> {
         }
         if self.global {
             self.mark_opened_range(key.0, old.end, true);
+        }
+        if global_radix {
+            SHADOW_RADIX.end_write();
         }
         if dir_active {
             self.dir_ref().end_write();
@@ -6886,6 +7177,9 @@ fn dir_holding_span<'a, S>(
 #[inline]
 fn lookup_fast<const NEED_BOUNDED: bool>(dir: &ShadowDir, address: u64, end: u64) -> Option<Bounded> {
     if end > DIR_MAX_ADDR {
+        return None;
+    }
+    if let Some(radix::FastLookup::Miss { empty_granule: true }) = radix_lookup(address, end) {
         return None;
     }
     let seq = dir.seq.load(Ordering::Acquire);
@@ -7771,7 +8065,15 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         };
         if let Some(old) = map.insert(
             (start, resource),
-            Entry { end, shadow: None, taken, taken_ring, upload, object },
+            Entry {
+                end,
+                shadow: None,
+                taken,
+                taken_ring,
+                upload,
+                object,
+                radix: radix::RadixHandle::Unindexed,
+            },
         ) {
             told = told.max(old.end);
             if let Some(rb) = old.shadow.as_ref().and_then(|s| s.readback()) {
@@ -10306,6 +10608,17 @@ pub(crate) fn existing_single_copy(address: u64, len: u64) -> Option<Arc<Shadow>
     if let Some(copy) = kept_single_copy(address, end) {
         return Some(copy);
     }
+    if let Some(res) = radix_lookup(address, end) {
+        match res {
+            radix::FastLookup::Hit { copy, has_object: false, is_direct: true }
+                if (address >> radix::GRANULE_LOG2) == ((end - 1) >> radix::GRANULE_LOG2) =>
+            {
+                return Some(copy);
+            }
+            radix::FastLookup::Miss { .. } => return None,
+            _ => {}
+        }
+    }
     let map = buffers();
     let (_key, entry, from, until) = holding_span(&map, address, end)?;
     if from > address || end > until {
@@ -10385,6 +10698,13 @@ pub(crate) fn keep_mirror(address: u64, len: u64) -> bool {
     };
     if crate::pieces::meets_reservation(address, end) {
         return true;
+    }
+    if let Some(res) = radix_check_held(address, end) {
+        match res {
+            radix::FastViewExtent::Held => return true,
+            radix::FastViewExtent::EmptyGranule => return false,
+            radix::FastViewExtent::SlowPath => {}
+        }
     }
     let map = buffers();
     holding_span(&map, address, end).is_some()
@@ -10709,6 +11029,12 @@ fn view_extent_slow(base: u64, width: u64, read_end: u64) -> u64 {
     // (A kept answer: a registered buffer holds it.)
     if kept(base, end, |_| ()).is_some() {
         return width;
+    }
+    if let Some(res) = radix_check_held(base, end) {
+        match res {
+            radix::FastViewExtent::Held | radix::FastViewExtent::EmptyGranule => return width,
+            radix::FastViewExtent::SlowPath => {}
+        }
     }
     let map = buffers();
     // Check for an entry starting at `base` first: 99.996% of `kept()` misses have
@@ -12689,6 +13015,61 @@ mod cold_skip_and_dirty4k_tests {
     }
 
     #[test]
+    fn tls_scratch_reuses_capacity_handles_reentrancy_unwind_and_cap() {
+        use super::Scratch;
+        thread_local! {
+            static A: std::cell::Cell<Vec<(usize, u64)>> = const { std::cell::Cell::new(Vec::new()) };
+            static B: std::cell::Cell<Vec<(usize, u64)>> = const { std::cell::Cell::new(Vec::new()) };
+        }
+        let mut list = Scratch::take(&A);
+        list.extend((0..100).map(|i| (i, 1)));
+        let (ptr, cap) = (list.as_ptr(), list.capacity());
+        drop(list);
+        for _ in 0..3 {
+            let mut again = Scratch::take(&A);
+            assert!(again.is_empty());
+            assert_eq!((again.as_ptr(), again.capacity()), (ptr, cap));
+            again.push((7, 7));
+        }
+        assert_eq!(Scratch::take(&B).capacity(), 0);
+
+        // Nested take gets an independent Vec without panicking.
+        let mut outer = Scratch::take(&A);
+        outer.push((1, 10));
+        {
+            let mut inner = Scratch::take(&A);
+            assert!(inner.is_empty());
+            inner.push((2, 20));
+            assert_eq!(outer.as_slice(), &[(1, 10)][..]);
+        }
+        outer.push((3, 30));
+        assert_eq!(outer.as_slice(), &[(1, 10), (3, 30)][..]);
+        drop(outer);
+        assert!(Scratch::take(&A).is_empty());
+
+        // Unwind still restores an empty Vec.
+        let unwound = std::panic::catch_unwind(|| {
+            let mut s = Scratch::take(&A);
+            s.push((1, 1));
+            panic!("unwind inside scratch scope");
+        });
+        assert!(unwound.is_err());
+        assert!(Scratch::take(&A).is_empty());
+
+        // Oversized capacity above KEEP_BYTES releases its heap buffer on drop.
+        let most = crate::host::KEEP_BYTES / std::mem::size_of::<(usize, u64)>();
+        let mut s = Scratch::take(&A);
+        s.reserve_exact(most);
+        assert_eq!(s.capacity(), most);
+        drop(s);
+        let mut s = Scratch::take(&A);
+        assert_eq!(s.capacity(), most);
+        s.reserve_exact(most + 1);
+        drop(s);
+        assert_eq!(Scratch::take(&A).capacity(), 0);
+    }
+
+    #[test]
     fn direct_bufobj_write_blocks_on_any_in_flight_or_recorded_hazard() {
         use super::can_direct_bufobj_write;
         // Completely idle shadow: safe for direct CPU ReBAR write.
@@ -12995,7 +13376,15 @@ mod retire_and_carded_tests {
     }
 
     fn test_entry<S>(end: u64, shadow: Option<S>) -> Entry<S> {
-        Entry { end, shadow, taken: false, taken_ring: false, upload: false, object: None }
+        Entry {
+            end,
+            shadow,
+            taken: false,
+            taken_ring: false,
+            upload: false,
+            object: None,
+            radix: super::radix::RadixHandle::Unindexed,
+        }
     }
 
     #[test]
@@ -13192,6 +13581,7 @@ mod shadow_dir_tests {
             taken_ring: false,
             upload: false,
             object: None,
+            radix: super::radix::RadixHandle::Unindexed,
         }
     }
 
@@ -13431,6 +13821,7 @@ mod shadow_dir_tests {
     #[test]
     fn shadow_dir_lifecycle_and_ebr_blocks_reclamation_until_unpinned() {
         struct TrackDrop(Arc<AtomicBool>);
+        impl super::ShadowLike for Arc<TrackDrop> {}
         impl Drop for TrackDrop {
             fn drop(&mut self) {
                 self.0.store(true, Ordering::Release);

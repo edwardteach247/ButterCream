@@ -28,7 +28,7 @@ use crate::shadow::{BufferFailure, Shadow};
 /// or `VIEW_INTEGER` (`31`).
 pub(crate) const SLOT_STRIDE_CBV: u32 = larp_shader::emit::VIEW_CONSTANT;
 
-const MADE_STRIPES: usize = 1024;
+const MADE_STRIPES: usize = 4096;
 const KEPT_STRIPES: usize = 256;
 
 /// Fibonacci multiplicative hash (`0x9e37_79b1`) to spread power-of-two strided
@@ -41,8 +41,8 @@ const fn kept_stripe(idx: usize) -> usize {
 
 #[inline]
 const fn made_stripe(index: u32) -> usize {
-    debug_assert!(MADE_STRIPES == 1024);
-    (index.wrapping_mul(0x9e37_79b1) >> 22) as usize
+    debug_assert!(MADE_STRIPES == 4096);
+    (index.wrapping_mul(0x9e37_79b1) >> 20) as usize
 }
 
 #[repr(align(64))]
@@ -1346,6 +1346,9 @@ pub(crate) struct HostHeap {
     /// `V5-D4`: lock-free write-time dirty-slot generation ring enabling O(1)
     /// descriptor-table freshness verification and incremental dirty drains.
     dirty_ring: super::mirror::MirrorDirtyRing,
+    /// `V6-E3`: reusable per-heap coalescing encoder drained by `Host::submit`
+    /// `PreBatch` when `LARP_GPU_DESC_PATCHER=1`.
+    patch_encoder: Mutex<super::mirror::patcher::PatchBatchEncoder>,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
@@ -1919,6 +1922,22 @@ pub(crate) static DEVICE_WRITES: [std::sync::atomic::AtomicU64; 2] =
 /// computed sampler index to.
 const SAMPLERS: u32 = 2048;
 
+/// Iterates every live shader-visible view `HostHeap` while holding
+/// `SHADER_HEAPS.read()` so callers can drain `dirty_ring()` safely without
+/// racing `Heap::drop`.
+pub(crate) fn for_each_view_heap(mut f: impl FnMut(&HostHeap)) {
+    let heaps = super::SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at, _) in heaps.iter() {
+        // SAFETY: a heap listed in `SHADER_HEAPS` stays alive while the read lock is held.
+        let heap = unsafe { &*(at as *const super::Heap) };
+        if !heap.samplers()
+            && let Some(Some(host_heap)) = heap.host.get()
+        {
+            f(host_heap);
+        }
+    }
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -2177,6 +2196,7 @@ impl HostHeap {
                 .collect(),
             changed: ChangedSlots::new(count),
             dirty_ring: super::mirror::MirrorDirtyRing::new(),
+            patch_encoder: Mutex::new(super::mirror::patcher::PatchBatchEncoder::new()),
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { kept_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
@@ -3119,6 +3139,13 @@ impl HostHeap {
         self.dynamic_base + 3
     }
 
+    /// `V6-E3`: returns this heap's `IndirectionTable` when virtualized bindless
+    /// descriptors are active (`LARP_INDIRECTION_TABLE != 0`).
+    #[inline(always)]
+    pub(crate) fn indirection(&self) -> Option<&super::indirection::IndirectionTable> {
+        self.indirection.as_ref()
+    }
+
     /// Ensures the permanent raw SRV of the unified `32 MiB` ReBAR `SLOT_TABLES`
     /// ring is bound at `slot_table_ring_slot()` and returns `(chunk_raw, slot, gpu_base, width)`.
     #[inline]
@@ -3286,6 +3313,13 @@ impl HostHeap {
         self.strides.as_ref().map(|s| &s.0)
     }
 
+    /// Raw `(buffer, gpu_va, mapped_ptr)` tuple for the element-stride table (`SLOT_META`).
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub(crate) fn strides(&self) -> Option<&(ID3D12Resource, u64, usize)> {
+        self.strides.as_ref()
+    }
+
     /// Makes host slot `index` (title slot `handle`) null again if it shows
     /// `texture` (a texture of `crate::texevents` whose memory the title
     /// released), at the end of its linger. True if it did.
@@ -3337,7 +3371,11 @@ impl HostHeap {
     #[inline(never)]
     fn wait_batch_pending(&self, index: u32) {
         let mut spins = 0u32;
-        while self.made[index as usize].load(std::sync::atomic::Ordering::Acquire) == BATCH_PENDING {
+        while self
+            .made
+            .get(index as usize)
+            .is_some_and(|m| m.load(std::sync::atomic::Ordering::Acquire) == BATCH_PENDING)
+        {
             if spins < 64 {
                 spins += 1;
                 std::hint::spin_loop();
@@ -3574,9 +3612,17 @@ impl HostHeap {
 
     /// `V5-D4`: lock-free write-time dirty-slot generation ring for this heap.
     #[inline(always)]
-    #[allow(dead_code)] // Consumed by draw.rs in Wave D Round D2 (V5-D4).
     pub(crate) fn dirty_ring(&self) -> &super::mirror::MirrorDirtyRing {
         &self.dirty_ring
+    }
+
+    /// `V6-E3`: locks this heap's reusable [`super::mirror::patcher::PatchBatchEncoder`]
+    /// for draining `self.dirty_ring()` and encoding `GpuDescriptorPatcher` dispatches.
+    #[inline(always)]
+    pub(crate) fn patch_encoder(
+        &self,
+    ) -> std::sync::MutexGuard<'_, super::mirror::patcher::PatchBatchEncoder> {
+        self.patch_encoder.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     #[inline(always)]
@@ -6051,10 +6097,11 @@ impl HostHeap {
     /// a slot never made or left null.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
-        let _stripe = self.made_locks[made_stripe(index)]
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _stripe = match self.made_locks[made_stripe(index)].0.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Some("busy".into()),
+        };
         let key = self.made.get(index as usize)?.load(std::sync::atomic::Ordering::Relaxed);
         if key == 0 {
             return Some("null".into());

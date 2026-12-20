@@ -152,10 +152,36 @@ fn low_mb() -> u64 {
         .unwrap_or(DEFAULT_LOW_MB)
 }
 
+/// Hysteresis headroom (MiB) above `low_mb` required before clearing the
+/// rising-edge physical-pressure latch (`V6-C2`).
+const PRESSURE_HYSTERESIS_MB: u64 = 256;
+
 /// Whether the views are taken out again: the PC has under `low_mb`
 /// available (and `low_mb` is not 0).
 fn short_of_memory(available: u64, low_mb: u64) -> bool {
     low_mb != 0 && available < low_mb << 20
+}
+
+/// Edge-triggered physical-RAM pressure latch with `PRESSURE_HYSTERESIS_MB`
+/// recovery hysteresis (`V6-C2`). Returns `true` only on the rising edge when
+/// `available` drops below `low_mb`; clears once `available` recovers to
+/// `>= low_mb + PRESSURE_HYSTERESIS_MB` (or when `low_mb == 0`).
+fn pressure_rose_transition(latched: &AtomicBool, available: u64, low_mb: u64) -> bool {
+    if low_mb == 0 {
+        latched.store(false, Ordering::Release);
+        return false;
+    }
+    let low = low_mb.saturating_mul(1 << 20);
+    if available < low {
+        return !latched.swap(true, Ordering::AcqRel);
+    }
+    let recover = low_mb
+        .saturating_add(PRESSURE_HYSTERESIS_MB)
+        .saturating_mul(1 << 20);
+    if available >= recover {
+        latched.store(false, Ordering::Release);
+    }
+    false
 }
 
 /// Seconds between looks, 0 for none.
@@ -262,10 +288,42 @@ pub(crate) fn second() {
 static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 static EARLY_PENDING: AtomicBool = AtomicBool::new(false);
 static RETRIM_PENDING: AtomicBool = AtomicBool::new(false);
+static PRESSURE_LATCH: AtomicBool = AtomicBool::new(false);
+static PRESSURE_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 static WARM_MAPPED: AtomicBool = AtomicBool::new(false);
 static COLD_COMPILED: AtomicBool = AtomicBool::new(false);
 static LAST_MAPPED_MB: AtomicU64 = AtomicU64::new(0);
 static TRIMMED_VIEWS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Checks for a rising edge into low physical RAM (`available < low_mb`) with
+/// `PRESSURE_HYSTERESIS_MB` recovery hysteresis (`V6-C2`) and immediately wakes
+/// the DXCache trim thread on transition instead of waiting for the 60–300 s
+/// idle poll timer. Returns `true` iff a rising edge occurred.
+pub(crate) fn physical_pressure_rose() -> bool {
+    if !active() {
+        return false;
+    }
+    let low = low_mb();
+    if low == 0 {
+        PRESSURE_LATCH.store(false, Ordering::Release);
+        return false;
+    }
+    let Some(available) = crate::host::available_physical_ram() else {
+        return false;
+    };
+    let rose = pressure_rose_transition(&PRESSURE_LATCH, available, low);
+    if rose {
+        PRESSURE_WAKE_PENDING.store(true, Ordering::Release);
+        if crate::host::host_if_initialized().is_some() {
+            second();
+            let (lock, cv) = &WAKE;
+            let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *pending = true;
+            cv.notify_one();
+        }
+    }
+    rose
+}
 
 /// Whether the startup NVIDIA DXCache warm-map found or triggered a large
 /// (`>= 1 GiB`) mapped cache file (`01-vodka a40d8cf`).
@@ -517,12 +575,14 @@ fn run(every: u64) {
         looks = looks.saturating_add(1);
         let is_early = EARLY_PENDING.swap(false, Ordering::AcqRel);
         let is_retrim = RETRIM_PENDING.swap(false, Ordering::AcqRel);
+        let is_pressure_wake = PRESSURE_WAKE_PENDING.swap(false, Ordering::AcqRel);
         // Win #007: check available RAM / keep-warm BEFORE walking the entire
         // process VAS with `VirtualQuery` + `K32GetMappedFileNameW` (saves ~641 ms
         // of NT kernel CPU per 10s on >= 32 GB hosts!). Allow the one-time early
         // post-warmup trim to move boot-scanned `.nvph` pages to Standby BEFORE
         // world entry so gameplay does not later hit a mid-tour working-set cliff.
         let available = crate::host::available_physical_ram().unwrap_or(u64::MAX);
+        let _ = pressure_rose_transition(&PRESSURE_LATCH, available, low_mb);
         // Keep the one-time pre-world `is_early` post-warmup trim to move ~4.15 GB of
         // boot-scanned NVIDIA `.nvph` pages to Standby BEFORE world entry (verified in
         // Wave E.2: skipping `is_early` inflated Peak WS 11.28 -> 15.44 GB), while
@@ -546,6 +606,13 @@ fn run(every: u64) {
         // `long_wait()` requested a retrim (`V4-A12`).
         let blobs_made = crate::pipeline::blobs::MADE.load(Ordering::Relaxed);
         let short_mem = short_of_memory(available, low_mb);
+        if is_pressure_wake && !short_mem {
+            tracing::debug!(
+                avail_mb = available >> 20,
+                low_mb,
+                "driver shader cache: pressure wake cleared before trim"
+            );
+        }
         if should_skip_scan(
             is_early,
             is_retrim,
@@ -643,6 +710,7 @@ fn run(every: u64) {
                     find_ms,
                     unlock_ms,
                     pause_every,
+                    pressure_wake = is_pressure_wake,
                     avail_after_mb = mb(avail_after),
                     "driver shader cache: the PC has {} MB available (under LARP_DRIVER_CACHE_PRESSURE_MB {low_mb}): {} views of {} MB taken out of the working set again; the working set {} -> {} MB",
                     mb(available),
@@ -1253,6 +1321,51 @@ mod tests {
         assert!(short_of_memory(2 << 30, 3072));
         assert!(!short_of_memory(4 << 30, 3072));
         assert!(!short_of_memory(0, 0));
+    }
+
+    #[test]
+    fn physical_pressure_rose_edge_triggers_with_hysteresis() {
+        let latched = AtomicBool::new(false);
+        const LOW_MB: u64 = 2048;
+        const MB: u64 = 1 << 20;
+
+        // Above threshold never fires.
+        assert!(!pressure_rose_transition(&latched, LOW_MB * MB, LOW_MB));
+        assert!(!latched.load(Ordering::Acquire));
+
+        // First drop below threshold fires once (rising edge).
+        assert!(pressure_rose_transition(&latched, (LOW_MB - 1) * MB, LOW_MB));
+        assert!(latched.load(Ordering::Acquire));
+
+        // Remaining below threshold does not re-fire.
+        assert!(!pressure_rose_transition(&latched, 512 * MB, LOW_MB));
+
+        // Hovering inside `[LOW_MB, LOW_MB + PRESSURE_HYSTERESIS_MB)` keeps latch armed.
+        assert!(!pressure_rose_transition(&latched, LOW_MB * MB, LOW_MB));
+        assert!(!pressure_rose_transition(
+            &latched,
+            (LOW_MB + PRESSURE_HYSTERESIS_MB - 1) * MB,
+            LOW_MB,
+        ));
+        assert!(latched.load(Ordering::Acquire));
+        assert!(!pressure_rose_transition(&latched, (LOW_MB - 64) * MB, LOW_MB));
+
+        // Recovery to `>= LOW_MB + PRESSURE_HYSTERESIS_MB` resets latch so next drop fires.
+        assert!(!pressure_rose_transition(
+            &latched,
+            (LOW_MB + PRESSURE_HYSTERESIS_MB) * MB,
+            LOW_MB,
+        ));
+        assert!(!latched.load(Ordering::Acquire));
+        assert!(pressure_rose_transition(&latched, (LOW_MB - 10) * MB, LOW_MB));
+
+        // `low_mb == 0` disables detection and clears latch.
+        assert!(!pressure_rose_transition(&latched, 0, 0));
+        assert!(!latched.load(Ordering::Acquire));
+
+        // Huge `low_mb` saturates cleanly without wrapping.
+        assert!(pressure_rose_transition(&latched, u64::MAX - 1, u64::MAX));
+        assert!(latched.load(Ordering::Acquire));
     }
 
     #[test]

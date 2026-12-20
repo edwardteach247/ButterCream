@@ -308,10 +308,9 @@ fn resetter() -> Option<&'static Arc<Resetter>> {
                 pending: Mutex::new([Vec::new(), Vec::new(), Vec::new()]),
                 wake: Condvar::new(),
             });
-            // Spawn 2 BELOW_NORMAL background workers so allocator resets from
+            // Spawn 2 NORMAL-priority background workers so allocator resets from
             // frame flips and `larp-land` batches finish before recording threads
-            // ever need to steal or create a new allocator, without preempting
-            // title recording or submit threads.
+            // ever need to steal or create a new allocator.
             let mut spawned = 0usize;
             for idx in 0..2 {
                 let bg = Arc::clone(&state);

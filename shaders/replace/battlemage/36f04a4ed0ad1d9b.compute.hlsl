@@ -772,8 +772,8 @@ void comp_main()
                                     if (_801)
                                     {
                                         uint _821 = _770.CommittedStatus();
-#ifndef LARP_COMMITTED_GUARD
                                         float _823 = _770.CommittedRayT();
+#ifndef LARP_COMMITTED_GUARD
                                         bool _824 = _770.CommittedTriangleFrontFace();
                                         float2 _826 = _770.CommittedTriangleBarycentrics();
                                         float2 _828 = _770.CommittedTriangleBarycentrics();
@@ -782,7 +782,6 @@ void comp_main()
                                         uint _832 = _770.CommittedGeometryIndex();
                                         uint _834 = _770.CommittedPrimitiveIndex();
 #else /* LARP_COMMITTED_GUARD */
-                                        float _823 = 0.0f;
                                         bool _824 = false;
                                         float2 _826 = float2(0.0f, 0.0f);
                                         float2 _828 = float2(0.0f, 0.0f);
@@ -792,7 +791,6 @@ void comp_main()
                                         uint _834 = 0u;
                                         [branch] if (_821 == 1u)
                                         {
-                                            _823 = _770.CommittedRayT();
                                             _824 = _770.CommittedTriangleFrontFace();
                                             _826 = _770.CommittedTriangleBarycentrics();
                                             _828 = _770.CommittedTriangleBarycentrics();
@@ -1708,8 +1706,8 @@ void comp_main()
                                         if (_1268)
                                         {
                                             uint _1295 = _1237.CommittedStatus();
-#ifndef LARP_COMMITTED_GUARD
                                             float _1297 = _1237.CommittedRayT();
+#ifndef LARP_COMMITTED_GUARD
                                             bool _1298 = _1237.CommittedTriangleFrontFace();
                                             float2 _1299 = _1237.CommittedTriangleBarycentrics();
                                             float2 _1301 = _1237.CommittedTriangleBarycentrics();
@@ -1718,7 +1716,6 @@ void comp_main()
                                             uint _1305 = _1237.CommittedGeometryIndex();
                                             uint _1307 = _1237.CommittedPrimitiveIndex();
 #else /* LARP_COMMITTED_GUARD */
-                                            float _1297 = 0.0f;
                                             bool _1298 = false;
                                             float2 _1299 = float2(0.0f, 0.0f);
                                             float2 _1301 = float2(0.0f, 0.0f);
@@ -1728,7 +1725,6 @@ void comp_main()
                                             uint _1307 = 0u;
                                             [branch] if (_1295 == 1u)
                                             {
-                                                _1297 = _1237.CommittedRayT();
                                                 _1298 = _1237.CommittedTriangleFrontFace();
                                                 _1299 = _1237.CommittedTriangleBarycentrics();
                                                 _1301 = _1237.CommittedTriangleBarycentrics();
@@ -2018,8 +2014,8 @@ void comp_main()
                                                     if (_1391)
                                                     {
                                                         uint _1408 = _1372.CommittedStatus();
-#ifndef LARP_COMMITTED_GUARD
                                                         float _1410 = _1372.CommittedRayT();
+#ifndef LARP_COMMITTED_GUARD
                                                         bool _1411 = _1372.CommittedTriangleFrontFace();
                                                         float2 _1412 = _1372.CommittedTriangleBarycentrics();
                                                         float2 _1414 = _1372.CommittedTriangleBarycentrics();
@@ -2028,7 +2024,6 @@ void comp_main()
                                                         uint _1418 = _1372.CommittedGeometryIndex();
                                                         uint _1420 = _1372.CommittedPrimitiveIndex();
 #else /* LARP_COMMITTED_GUARD */
-                                                        float _1410 = 0.0f;
                                                         bool _1411 = false;
                                                         float2 _1412 = float2(0.0f, 0.0f);
                                                         float2 _1414 = float2(0.0f, 0.0f);
@@ -2038,7 +2033,6 @@ void comp_main()
                                                         uint _1420 = 0u;
                                                         [branch] if (_1408 == 1u)
                                                         {
-                                                            _1410 = _1372.CommittedRayT();
                                                             _1411 = _1372.CommittedTriangleFrontFace();
                                                             _1412 = _1372.CommittedTriangleBarycentrics();
                                                             _1414 = _1372.CommittedTriangleBarycentrics();
@@ -3128,15 +3122,7 @@ void comp_main()
                                 if (_3050)
                                 {
                                     uint _3064 = _3034.CommittedStatus();
-#ifndef LARP_COMMITTED_GUARD
                                     float _3066 = _3034.CommittedRayT();
-#else /* LARP_COMMITTED_GUARD */
-                                    float _3066 = 0.0f;
-                                    [branch] if (_3064 == 1u)
-                                    {
-                                        _3066 = _3034.CommittedRayT();
-                                    }
-#endif /* LARP_COMMITTED_GUARD */
                                     _3067 = _3064 == 1u;
                                     _3068 = _3066;
                                 }
