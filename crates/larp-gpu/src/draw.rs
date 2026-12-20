@@ -25656,8 +25656,8 @@ fn parse_pass_hoist_mode(indirect_enabled: bool, raw: Option<&str>) -> PassHoist
     }
     match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("0" | "off" | "false" | "no") => PassHoistMode::Off,
-        Some("legacy") => PassHoistMode::Legacy,
-        _ => PassHoistMode::MultiRun,
+        Some("multirun" | "multi") => PassHoistMode::MultiRun,
+        _ => PassHoistMode::Legacy,
     }
 }
 
@@ -30664,8 +30664,10 @@ mod r2_integration_tests {
         assert_eq!(parse_pass_hoist_mode(true, Some("no")), PassHoistMode::Off);
         assert_eq!(parse_pass_hoist_mode(true, Some("legacy")), PassHoistMode::Legacy);
         assert_eq!(parse_pass_hoist_mode(true, Some("LEGACY")), PassHoistMode::Legacy);
-        assert_eq!(parse_pass_hoist_mode(true, None), PassHoistMode::MultiRun);
-        assert_eq!(parse_pass_hoist_mode(true, Some("1")), PassHoistMode::MultiRun);
+        assert_eq!(parse_pass_hoist_mode(true, Some("multirun")), PassHoistMode::MultiRun);
+        assert_eq!(parse_pass_hoist_mode(true, Some("MULTI")), PassHoistMode::MultiRun);
+        assert_eq!(parse_pass_hoist_mode(true, None), PassHoistMode::Legacy);
+        assert_eq!(parse_pass_hoist_mode(true, Some("1")), PassHoistMode::Legacy);
 
         // `MultiRun` keeps `pass_has_drawn` open across non-UAV draws; latches only on UAV/store writes.
         assert!(!pass_hoist_should_latch_drawn(PassHoistMode::MultiRun, false));

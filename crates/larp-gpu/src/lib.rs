@@ -69,7 +69,6 @@ mod corona;
 pub use corona::set_flare_percent;
 mod hostmem;
 mod ownedslab;
-mod directslab;
 mod placedrt;
 mod poolheap;
 mod residency;
