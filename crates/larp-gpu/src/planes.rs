@@ -38,6 +38,7 @@ cbuffer Params : register(b0) {
     uint flags;
     float bar_u_scale;
     float bar_v_scale;
+    float exposure_soft;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -157,7 +158,12 @@ float4 encode_output(float4 col, float2 pos_xy) {
         } else if (output_scrgb) {
             col.rgb = col.rgb * exposure_mul;
         } else {
-            float3 lin = pow(max(col.rgb, 0.0), 2.2) * exposure_mul;
+            // Rational highlight shoulder (`LARP_EXPOSURE_SOFT`, 0..=1, default 1):
+            // preserves full shadow gain under raised EV while compressing highlights
+            // toward white instead of hard clipping. Exact identity at 0 EV (`mul == 1`).
+            float3 lin = pow(max(col.rgb, 0.0), 2.2);
+            float k = (exposure_mul > 1.0) ? saturate(exposure_soft) * (exposure_mul - 1.0) : 0.0;
+            lin = lin * exposure_mul / (1.0 + k * lin);
             col.rgb = pow(saturate(lin), 1.0 / 2.2);
         }
     }
@@ -279,7 +285,9 @@ float4 composite(Corner c) : SV_Target {
         return float4(ui_scrgb + video_scrgb * (1.0 - ui.a), 1.0);
     }
     if (exposure_mul != 1.0) {
-        float3 lin = pow(max(vid.rgb, 0.0), 2.2) * exposure_mul;
+        float3 lin = pow(max(vid.rgb, 0.0), 2.2);
+        float k = (exposure_mul > 1.0) ? saturate(exposure_soft) * (exposure_mul - 1.0) : 0.0;
+        lin = lin * exposure_mul / (1.0 + k * lin);
         vid.rgb = pow(saturate(lin), 1.0 / 2.2);
     }
     // Match the render-target conversion that used to happen before blending.
@@ -357,6 +365,38 @@ pub fn ask_exposure(ev: f64) {
 /// Current exposure offset in EV.
 pub fn exposure_ev() -> f32 {
     f32::from_bits(EXPOSURE_EV.load(Ordering::Relaxed))
+}
+
+/// Parses `LARP_EXPOSURE_SOFT` (`0.0` = plain gain, `1.0` = white-preserving
+/// rational shoulder; default `1.0`). Only raised EV (`exposure_mul > 1.0`)
+/// reads it, so `0 EV` stays bit-for-bit identical.
+fn parse_exposure_soft(raw: Option<&str>) -> f32 {
+    raw.and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map_or(1.0, |v| v.clamp(0.0, 1.0))
+}
+
+/// Active SDR highlight shoulder strength (`LARP_EXPOSURE_SOFT`).
+pub(crate) fn exposure_soft() -> f32 {
+    static SOFT: OnceLock<f32> = OnceLock::new();
+    *SOFT.get_or_init(|| {
+        let raw = std::env::var("LARP_EXPOSURE_SOFT").ok();
+        parse_exposure_soft(raw.as_deref())
+    })
+}
+
+/// CPU mirror of the SDR rational highlight shoulder in `SOURCE`, for unit tests.
+#[cfg(test)]
+fn sdr_exposure_shoulder(lin: f32, exposure_mul: f32, soft: f32) -> f32 {
+    if exposure_mul == 1.0 {
+        return lin;
+    }
+    let k = if exposure_mul > 1.0 {
+        soft.clamp(0.0, 1.0) * (exposure_mul - 1.0)
+    } else {
+        0.0
+    };
+    lin * exposure_mul / (1.0 + k * lin)
 }
 
 /// Whether a non-zero exposure offset is currently active.
@@ -600,7 +640,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 5,
+                        Num32BitValues: 6,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -1154,12 +1194,14 @@ fn record_draw(
                 vp = fit_16_9_hud_viewport(vp, size);
             }
         }
+        let exposure_soft = if blend { 1.0f32 } else { exposure_soft() };
         let constants = [
             exposure_mul.to_bits(),
             paper_white.to_bits(),
             flags,
             bar_u_scale.to_bits(),
             bar_v_scale.to_bits(),
+            exposure_soft.to_bits(),
         ];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         if !blend && window_viewport.is_some() {
@@ -1295,5 +1337,33 @@ mod tests {
 
         let (zero_lin, zero_cov, zero_a) = eval([0.0, 0.0, 0.0], 0.0);
         assert_eq!((zero_lin, zero_cov, zero_a), ([0.0; 3], 0.0, 0.0));
+    }
+
+    #[test]
+    fn wl_e5_exposure_shoulder_is_exact_identity_at_zero_ev_and_clamps() {
+        assert_eq!(parse_exposure_soft(None), 1.0);
+        assert_eq!(parse_exposure_soft(Some("0")), 0.0);
+        assert_eq!(parse_exposure_soft(Some("0.35")), 0.35);
+        assert_eq!(parse_exposure_soft(Some("2.5")), 1.0);
+        assert_eq!(parse_exposure_soft(Some("-0.2")), 0.0);
+        assert_eq!(parse_exposure_soft(Some("nan")), 1.0);
+        assert_eq!(parse_exposure_soft(Some("inf")), 1.0);
+        assert_eq!(parse_exposure_soft(Some("bad")), 1.0);
+
+        // Exact bit-for-bit identity at 0 EV (exposure_mul == 1.0).
+        for lin in [0.0f32, 0.01, 0.18, 0.5, 1.0, 4.0] {
+            for soft in [0.0f32, 0.5, 1.0] {
+                assert_eq!(sdr_exposure_shoulder(lin, 1.0, soft).to_bits(), lin.to_bits());
+            }
+        }
+        // Raised EV with soft=1.0 pins white at 1.0 while lifting shadows.
+        let mul = 2.0f32;
+        assert!((sdr_exposure_shoulder(1.0, mul, 1.0) - 1.0).abs() < 1e-6);
+        assert!(sdr_exposure_shoulder(0.05, mul, 1.0) > 0.05 * 1.8);
+        // soft=0.0 matches plain linear gain.
+        assert_eq!(sdr_exposure_shoulder(0.6, mul, 0.0), 1.2);
+        // Lowered EV ignores the shoulder.
+        assert_eq!(sdr_exposure_shoulder(0.8, 0.5, 1.0), 0.4);
+        assert_eq!(SOURCE.matches("lin = lin * exposure_mul / (1.0 + k * lin);").count(), 2);
     }
 }

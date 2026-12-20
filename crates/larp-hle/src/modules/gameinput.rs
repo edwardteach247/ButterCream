@@ -26,6 +26,7 @@ use crate::{HleExport, HleModule};
 
 pub mod mouse;
 mod drop_pause;
+mod english_input;
 mod feedback;
 mod grace;
 mod takeover;
@@ -56,6 +57,8 @@ mod script;
 mod sdl;
 mod stats;
 mod switch;
+#[cfg(test)]
+mod drift_tests;
 mod touchpad;
 
 /// Live connected physical controller classification for automatic button prompt switching.
@@ -915,17 +918,41 @@ fn connected_pad_maps_to_expected_prompt_styles() {
 }
 
 impl PadState {
+    /// Whether the player actively interacted with the pad since `before`: a
+    /// newly pressed button, or a stick/trigger crossing `0.5` or moving by
+    /// `> 0.2` while past `0.25`. A worn stick or pedal resting off centre
+    /// never steals prompts from KB+M (`WL-E4`, `61-aura` `3737df5`).
+    fn moved_from(&self, before: &Self) -> bool {
+        if self.buttons & !before.buttons != 0 {
+            return true;
+        }
+        let now = [
+            self.left_trigger,
+            self.right_trigger,
+            self.left_x,
+            self.left_y,
+            self.right_x,
+            self.right_y,
+        ];
+        let was = [
+            before.left_trigger,
+            before.right_trigger,
+            before.left_x,
+            before.left_y,
+            before.right_x,
+            before.right_y,
+        ];
+        now.iter()
+            .zip(was)
+            .any(|(&v, w)| (v.abs() > 0.5 && w.abs() <= 0.5) || (v.abs() > 0.25 && (v - w).abs() > 0.2))
+    }
+
     /// Whether anything on the pad is pressed or held off its rest.
     fn pressed(&self) -> bool {
         self.buttons != 0
             || [self.left_trigger, self.right_trigger, self.left_x, self.left_y, self.right_x, self.right_y]
                 .iter()
                 .any(|v| v.abs() > 0.25)
-    }
-
-    /// Digital buttons and triggers only, ignoring analog stick axes that may drift.
-    fn buttons_pressed(&self) -> bool {
-        self.buttons != 0 || self.left_trigger > 0.5 || self.right_trigger > 0.5
     }
 }
 
@@ -1647,7 +1674,7 @@ fn menu_input(
         }
     }
     let pad_pressed = pads.iter().flatten().any(PadState::pressed);
-    let pad_buttons = pads.iter().flatten().any(PadState::buttons_pressed);
+    let pad_buttons = pads.iter().flatten().any(|p| p.buttons != 0);
     if pad_pressed || !keys.is_empty() {
         menu::from_pad(pad_pressed && keys.is_empty());
     }
@@ -2141,16 +2168,28 @@ impl Hub {
             stats::poll_host(wait, typed.elapsed());
             (pads, keys, pad_kind)
         };
-        // Track live input device transitions for `LARP_PROMPTS=auto`.
-        let pad_active = pads.iter().flatten().any(|p| {
-            p.buttons != 0
-                || p.left_trigger > 0.25
-                || p.right_trigger > 0.25
-                || p.left_x.abs() > 0.25
-                || p.left_y.abs() > 0.25
-                || p.right_x.abs() > 0.25
-                || p.right_y.abs() > 0.25
-        });
+        // Track live input device transitions for `LARP_PROMPTS=auto` using
+        // edge-triggered `PadState::moved_from` (`WL-E4`, `61-aura` `3737df5`) so
+        // a worn stick or resting pedal never steals prompts from KB+M.
+        let merged_now = one_pad(&pads);
+        let pad_has_any = pads.iter().any(Option::is_some);
+        let (pad_active, pad_resting) = {
+            static PREV_PAD: Mutex<PadState> = Mutex::new(PadState {
+                buttons: 0,
+                left_trigger: 0.0,
+                right_trigger: 0.0,
+                left_x: 0.0,
+                left_y: 0.0,
+                right_x: 0.0,
+                right_y: 0.0,
+            });
+            let mut prev = lock(&PREV_PAD);
+            let moved = pad_has_any && merged_now.moved_from(&prev);
+            let resting = pad_has_any && merged_now.pressed();
+            *prev = if pad_has_any { merged_now } else { PadState::default() };
+            (moved, resting)
+        };
+        note_resting_pad(&merged_now, pad_active, pad_resting);
         if pad_active {
             note_pad_input(pad_kind);
             keep_screen_awake();
@@ -3625,7 +3664,7 @@ mod host {
                     let bit = bits.trailing_zeros() as usize;
                     bits &= bits - 1;
                     let vk = (wi * 64 + bit) as u8;
-                    if vk < 0x08 || vk == 0xFF || (0x10..=0x12).contains(&vk) {
+                    if vk < 0x08 || vk == 0xFF || ignored_vk(vk) {
                         continue;
                     }
                     SHARED_KEYS.push_vk(vk, scan_codes[usize::from(vk)], &mut out);
@@ -3635,7 +3674,7 @@ mod host {
         }
         // Pre-window fallback before `RIM_TYPEKEYBOARD` is registered.
         for vk in 0x08..=0xFE_u8 {
-            if (0x10..=0x12).contains(&vk) {
+            if ignored_vk(vk) {
                 continue;
             }
             // SAFETY: plain query.
@@ -3644,6 +3683,13 @@ mod host {
             }
         }
         out
+    }
+
+    /// Excludes generic modifier VKs (`0x10..=0x12`) and synthetic Windows
+    /// gamepad VKs (`0xC3..=0xDA`, `VK_GAMEPAD_*`) so controller presses never
+    /// masquerade as keyboard events (`WL-E4`, `61-aura` `3737df5`).
+    pub(super) fn ignored_vk(vk: u8) -> bool {
+        (0x10..=0x12).contains(&vk) || (0xC3..=0xDA).contains(&vk)
     }
 
     #[cfg(test)]
@@ -3828,6 +3874,26 @@ fn idle_poll_interval(base: Duration, focused: bool, unfocused_for: Duration) ->
     }
 }
 
+/// Logs once when a pad rests off centre or with a stuck button untouched for 10 s.
+fn note_resting_pad(pad: &PadState, moved: bool, resting: bool) {
+    static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let mut since = lock(&SINCE);
+    if moved || !resting {
+        *since = None;
+        return;
+    }
+    let at = *since.get_or_insert_with(Instant::now);
+    if at.elapsed() >= Duration::from_secs(10) {
+        SAID.call_once(|| {
+            tracing::warn!(
+                pad = ?pad,
+                "host pads: a pad rests off centre or with a button down, untouched for 10 s (worn stick or stuck button); ignored for prompt switching"
+            );
+        });
+    }
+}
+
 /// Computes `gameinput: empty slots` recheck cadence (`CR-9`): keeps `base`
 /// (`1 s`) while focused and backs off to `5 s` while unfocused so slow
 /// `XInputGetState` probes on empty slots stop burning CPU when alt-tabbed.
@@ -3836,5 +3902,53 @@ fn empty_slot_recheck(base: Duration, focused: bool) -> Duration {
         base
     } else {
         base.max(Duration::from_secs(5))
+    }
+}
+
+#[cfg(test)]
+mod wl_e4_tests {
+    use super::PadState;
+
+    #[test]
+    fn worn_stick_resting_off_centre_does_not_steal_prompts() {
+        let worn = PadState {
+            left_x: 0.31,
+            right_trigger: 0.27,
+            ..Default::default()
+        };
+        let jitter = PadState {
+            left_x: 0.33,
+            right_trigger: 0.26,
+            ..Default::default()
+        };
+        assert!(worn.pressed());
+        assert!(!jitter.moved_from(&worn));
+    }
+
+    #[test]
+    fn new_button_press_or_stick_push_counts_as_active_pad() {
+        let rest = PadState {
+            left_x: 0.31,
+            ..Default::default()
+        };
+        assert!(PadState { buttons: 1, ..rest }.moved_from(&rest));
+        assert!(PadState { left_x: 0.9, ..rest }.moved_from(&rest));
+        assert!(PadState { right_y: -0.8, ..rest }.moved_from(&rest));
+        let held = PadState { buttons: 1, ..rest };
+        assert!(!held.moved_from(&held));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ignored_vk_excludes_modifiers_and_gamepad_range() {
+        for vk in 0x10..=0x12u8 {
+            assert!(super::host::ignored_vk(vk), "mod vk {vk:#x}");
+        }
+        for vk in 0xC3..=0xDAu8 {
+            assert!(super::host::ignored_vk(vk), "gamepad vk {vk:#x}");
+        }
+        assert!(!super::host::ignored_vk(0xC2));
+        assert!(!super::host::ignored_vk(0xDB));
+        assert!(!super::host::ignored_vk(b'W'));
     }
 }
