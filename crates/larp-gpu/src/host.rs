@@ -3456,6 +3456,144 @@ pub(crate) fn host_ram_ok() -> bool {
     host_ram_ok_for(available_physical_ram(), host_ram_floor_mb())
 }
 
+/// `E_OUTOFMEMORY`, the only refusal [`again_on_oom`] retries.
+const OOM_HRESULT: windows::core::HRESULT = windows::core::HRESULT(crate::object::E_OUTOFMEMORY);
+
+/// Backoff delays (ms) before each retry of [`again_on_oom`]: 5 retries over
+/// 1,760 ms (`~1.76 s`) so in-flight GPU work can retire and free memory.
+const OOM_WAITS_MS: [u64; 5] = [10, 50, 200, 500, 1_000];
+
+/// Releases idle pooled command allocators (`allocators::ram_trim_free(0)`)
+/// after an `E_OUTOFMEMORY` refusal (`W14A-11`, adapted from `62-linkoarts`
+/// `f485b8e5a`, GPL-3.0-or-later). Uses `try_lock()` internally so it is safe
+/// to call with other locks held.
+pub(crate) fn relieve() {
+    let allocators = crate::allocators::ram_trim_free(0);
+    static TOLD: AtomicU32 = AtomicU32::new(0);
+    if TOLD.fetch_add(1, Ordering::Relaxed) < 32 {
+        tracing::warn!(
+            free_allocators = allocators,
+            "out of host memory: kept command allocators released; trying again"
+        );
+    }
+}
+
+/// Retries `make` up to five times (`~1.76 s` backoff) after [`relieve`] while
+/// it returns `E_OUTOFMEMORY` only. Success or any other HRESULT returns at once.
+pub(crate) fn again_on_oom<T>(
+    make: impl FnMut() -> windows::core::Result<T>,
+) -> windows::core::Result<T> {
+    again_on_oom_with(make, relieve, |ms| {
+        std::thread::sleep(std::time::Duration::from_millis(ms))
+    })
+}
+
+fn again_on_oom_with<T>(
+    mut make: impl FnMut() -> windows::core::Result<T>,
+    mut relieve: impl FnMut(),
+    mut wait: impl FnMut(u64),
+) -> windows::core::Result<T> {
+    let mut result = make();
+    for ms in OOM_WAITS_MS {
+        match &result {
+            Err(e) if e.code() == OOM_HRESULT => {
+                relieve();
+                wait(ms);
+                result = make();
+            }
+            _ => break,
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod oom_tests {
+    use super::*;
+
+    fn refused(code: u32) -> windows::core::Error {
+        windows::core::Error::from(windows::core::HRESULT(code as i32))
+    }
+
+    #[test]
+    fn only_out_of_memory_is_tried_again() {
+        for code in [0x8007_0057_u32, 0x887A_0005, 0x887A_0006] {
+            let (mut tries, mut relieved) = (0, 0);
+            let r: windows::core::Result<()> = again_on_oom_with(
+                || {
+                    tries += 1;
+                    Err(refused(code))
+                },
+                || relieved += 1,
+                |_| {},
+            );
+            assert_eq!(r.unwrap_err().code().0 as u32, code);
+            assert_eq!((tries, relieved), (1, 0), "{code:#x}");
+        }
+    }
+
+    #[test]
+    fn a_make_that_succeeds_is_called_once_with_no_relief_and_no_wait() {
+        let (mut tries, mut relieved, mut waited) = (0, 0, 0);
+        let r = again_on_oom_with(
+            || {
+                tries += 1;
+                Ok(7)
+            },
+            || relieved += 1,
+            |ms| waited += ms,
+        );
+        assert_eq!(r.unwrap(), 7);
+        assert_eq!((tries, relieved, waited), (1, 0, 0));
+    }
+
+    #[test]
+    fn out_of_memory_is_relieved_and_tried_again_until_made() {
+        let (mut tries, mut relieved, mut waited) = (0, 0, Vec::new());
+        let r = again_on_oom_with(
+            || {
+                tries += 1;
+                if tries < 3 { Err(refused(0x8007_000E)) } else { Ok(7) }
+            },
+            || relieved += 1,
+            |ms| waited.push(ms),
+        );
+        assert_eq!(r.unwrap(), 7);
+        assert_eq!((tries, relieved), (3, 2));
+        assert_eq!(waited, [10, 50]);
+    }
+
+    #[test]
+    fn out_of_memory_is_tried_again_five_times_at_most() {
+        let (mut tries, mut relieved, mut waited) = (0, 0, 0);
+        let r: windows::core::Result<()> = again_on_oom_with(
+            || {
+                tries += 1;
+                Err(refused(0x8007_000E))
+            },
+            || relieved += 1,
+            |ms| waited += ms,
+        );
+        assert_eq!(r.unwrap_err().code(), OOM_HRESULT);
+        assert_eq!((tries, relieved, waited), (6, 5, 1_760));
+    }
+
+    #[test]
+    fn a_later_other_refusal_ends_the_tries() {
+        let mut tries = 0;
+        let r: windows::core::Result<()> = again_on_oom_with(
+            || {
+                tries += 1;
+                Err(refused(if tries == 1 { 0x8007_000E } else { 0x887A_0005 }))
+            },
+            || {},
+            |_| {},
+        );
+        assert_eq!(r.unwrap_err().code().0 as u32, 0x887A_0005);
+        assert_eq!(tries, 2);
+    }
+}
+
 #[cfg(test)]
 mod host_ram_floor_tests {
     use super::*;
@@ -6247,6 +6385,58 @@ fn windows_pipeline_identity_uses_device_instance_across_luid_changes() {
     assert!(adapter_identity(&desc, &[65, 0], 0, false).is_none());
 }
 
+/// Maximum wait for transient startup `E_OUTOFMEMORY` on device/queue/fence creation
+/// (`WL-A10`, `61-aura` `9e62925`, GPL-3.0-or-later).
+const MEMORY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Retries `make` for up to `most` (250 ms backoff) while it returns `E_OUTOFMEMORY`
+/// only. Any other HRESULT returns immediately (`WL-A10`, `61-aura` `9e62925`).
+fn asked_again<T>(
+    what: &str,
+    most: std::time::Duration,
+    mut make: impl FnMut() -> windows::core::Result<T>,
+) -> windows::core::Result<T> {
+    let start = std::time::Instant::now();
+    let mut refused = 0u32;
+    loop {
+        match make() {
+            Err(e) if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY && start.elapsed() < most => {
+                if refused == 0 {
+                    tracing::warn!(what, error = %e, "host device: refused for lack of memory, asked again");
+                }
+                refused += 1;
+                std::thread::sleep(std::time::Duration::from_millis(250).min(most));
+            }
+            made => {
+                if refused != 0 {
+                    tracing::info!(what, refused, made = made.is_ok(), "host device: asked again");
+                }
+                return made;
+            }
+        }
+    }
+}
+
+/// Acquires `ID3D12DeviceRemovedExtendedDataSettings` via `D3D12GetInterface`
+/// first (works on retail Windows 10/11 without Graphics Tools), falling back
+/// to `D3D12GetDebugInterface` (`WL-E2`, `66-native-runtime-amd` `13852f57` delta
+/// only; NO post-TDR full-DRED auto-arm).
+unsafe fn acquire_dred_settings() -> Option<(ID3D12DeviceRemovedExtendedDataSettings, &'static str)> {
+    let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
+    if unsafe { D3D12GetInterface(&CLSID_D3D12DeviceRemovedExtendedData, &mut dred) }.is_ok()
+        && let Some(settings) = dred
+    {
+        return Some((settings, "D3D12GetInterface"));
+    }
+    let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
+    if unsafe { D3D12GetDebugInterface(&mut dred) }.is_ok()
+        && let Some(settings) = dred
+    {
+        return Some((settings, "D3D12GetDebugInterface"));
+    }
+    None
+}
+
 fn create() -> windows::core::Result<Host> {
     // Before any D3D12 call: preview runtime for SM 6.10 position fetch (`LARP_RT_POSITION_FETCH=1`).
     crate::posfetch::before_device();
@@ -6299,31 +6489,29 @@ fn create() -> windows::core::Result<Host> {
         match dred_mode() {
             DredMode::Off => {}
             DredMode::PageFaultOnly => {
-                let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
-                if D3D12GetDebugInterface(&mut dred).is_ok()
-                    && let Some(dred) = dred
-                {
+                if let Some((dred, via)) = acquire_dred_settings() {
                     dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                     tracing::info!(
+                        via,
                         "device-removed data on (LARP_D3D12_DRED=auto/hw): hardware page faults only (no breadcrumbs)"
                     );
                 } else {
                     tracing::warn!(
-                        "device-removed data asked (LARP_D3D12_DRED=auto/hw) but this D3D12 gave no settings for it"
+                        "device-removed data asked (LARP_D3D12_DRED=auto/hw) but neither D3D12GetInterface nor D3D12GetDebugInterface returned settings"
                     );
                 }
             }
             DredMode::Full => {
-                let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
-                if D3D12GetDebugInterface(&mut dred).is_ok()
-                    && let Some(dred) = dred
-                {
+                if let Some((dred, via)) = acquire_dred_settings() {
                     dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                     dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-                    tracing::info!("device-removed data on (LARP_D3D12_DRED=1): breadcrumbs and page faults");
+                    tracing::info!(
+                        via,
+                        "device-removed data on (LARP_D3D12_DRED=1): breadcrumbs and page faults"
+                    );
                 } else {
                     tracing::warn!(
-                        "device-removed data asked (LARP_D3D12_DRED) but this D3D12 gave no settings for it"
+                        "device-removed data asked (LARP_D3D12_DRED) but neither D3D12GetInterface nor D3D12GetDebugInterface returned settings"
                     );
                 }
             }
@@ -6381,19 +6569,24 @@ fn create() -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
+        let queue_of = |what, kind| {
+            let desc = D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() };
+            asked_again(what, MEMORY_WAIT, || {
+                device.CreateCommandQueue::<ID3D12CommandQueue>(&desc)
+            })
+        };
+        let a_fence = |what| {
+            asked_again(what, MEMORY_WAIT, || {
+                device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)
+            })
+        };
         // With Streamline's frame generation (Skodar or `slfg`) the direct queue
         // is made through its device proxy (the native queue behind it is ours to submit on).
         let queue: ID3D12CommandQueue = match crate::skodar::device_made(&device).or_else(|| crate::slfg::device_made(&device)) {
             Some(queue) => queue,
-            None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                ..Default::default()
-            })?,
+            None => queue_of("graphics queue", D3D12_COMMAND_LIST_TYPE_DIRECT)?,
         };
-        let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: crate::queues::compute_type(),
-            ..Default::default()
-        })?;
+        let compute: ID3D12CommandQueue = queue_of("compute queue", crate::queues::compute_type())?;
         // W11D-7f: probe native 16-bit FP arithmetic once on the host device before any
         // shader translation or warm-manifest load (honoring `LARP_HOST_NATIVE16`).
         {
@@ -6426,8 +6619,8 @@ fn create() -> windows::core::Result<Host> {
                 "host native f16 probe"
             );
         }
-        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let compute_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let fence: ID3D12Fence = a_fence("graphics fence")?;
+        let compute_fence: ID3D12Fence = a_fence("compute fence")?;
         let uma: Option<bool> = {
             let mut arch1 = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
             let detected = if device
@@ -6461,28 +6654,22 @@ fn create() -> windows::core::Result<Host> {
             }
         };
         HOST_UMA.store(uma.unwrap_or(false), Ordering::Release);
-        let copy_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_COPY,
-            ..Default::default()
-        })?;
-        let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let copy_queue: ID3D12CommandQueue = queue_of("copy queue", D3D12_COMMAND_LIST_TYPE_COPY)?;
+        let copy_fence: ID3D12Fence = a_fence("copy fence")?;
         let stream_copy_queue: ID3D12CommandQueue = if stream_copy_queue_on() {
-            let q: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                Type: D3D12_COMMAND_LIST_TYPE_COPY,
-                ..Default::default()
-            })?;
+            let q: ID3D12CommandQueue = queue_of("stream copy queue", D3D12_COMMAND_LIST_TYPE_COPY)?;
             name(&q, || "host stream copy queue".into());
             q
         } else {
             copy_queue.clone()
         };
-        let stream_copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let stream_copy_fence: ID3D12Fence = a_fence("stream copy fence")?;
         name(&queue, || "host graphics queue (direct)".into());
         name(&compute, || "host compute queue".into());
         name(&copy_queue, || "host copy queue".into());
-        let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let rt_tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let upload_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let tiles_fence: ID3D12Fence = a_fence("tiles fence")?;
+        let rt_tiles_fence: ID3D12Fence = a_fence("rt tiles fence")?;
+        let upload_fence: ID3D12Fence = a_fence("upload fence")?;
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
@@ -6813,14 +7000,15 @@ fn host_device() -> windows::core::Result<CandidateDevice> {
                 return Ok(CandidateDevice::Ags(pending));
             }
         }
-        let mut device: Option<ID3D12Device> = None;
-        // SAFETY: plain device creation.
-        unsafe {
+        // SAFETY: plain device creation; retried only on `E_OUTOFMEMORY` (`WL-A10`).
+        let device: Option<ID3D12Device> = asked_again("device", MEMORY_WAIT, || unsafe {
+            let mut dev: Option<ID3D12Device> = None;
             match adapter {
-                Some(adapter) => D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?,
-                None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?,
+                Some(adapter) => D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut dev)?,
+                None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev)?,
             }
-        }
+            Ok(dev)
+        })?;
         device
             .map(CandidateDevice::Plain)
             .ok_or_else(windows::core::Error::empty)
@@ -9907,44 +10095,70 @@ fn warm_plane_pipelines() {
     }
 }
 
-/// Records into `list` the pass that draws `plane`, the twin of the depth
-/// plane of `depth`, into that plane: `depth` in the depth-write state,
-/// `plane` readable by pixel shaders. The pass sets the list's descriptor
-/// heap, graphics root signature, pipeline, depth target, viewport,
-/// scissor and topology and puts none of them back: the list records
-/// nothing of the title's after it, or has the title's state set again
-/// (`HostList::pass_state_left`).
-/// Returns `Some(kept_heaps)` if the pass recorded at least one draw (`kept_heaps == true`
-/// means it reused the list's already-bound title descriptor heap with ZERO `SetDescriptorHeaps`
-/// pipeline flush; `false` means it bound `pass.views`). Returns `None` if nothing was recorded.
-fn record_plane_pass(
+/// Prepared plane pass with every fallible step completed before any entry
+/// barrier is emitted (`W14A-2`: adapted from `L3-vibox`/`Larp-Lite` `WP-0-08`,
+/// commits `465a16ee` & `6855757a`, GPL-3.0-or-later §7(b)).
+struct PlanePrepared {
+    host: &'static Host,
+    pass: &'static PlanePass,
+    of: D3D12_RESOURCE_DESC,
+    slice_range: std::ops::Range<u32>,
+    mip_range: std::ops::Range<u32>,
+    steps: bool,
+    format: DXGI_FORMAT,
+    root: ID3D12RootSignature,
+    pipeline: ID3D12PipelineState,
+    depth_slot: D3D12_CPU_DESCRIPTOR_HANDLE,
+    slots: PreparedPlaneSlots,
+}
+
+enum PreparedPlaneSlots {
+    BoundHeap {
+        heap_this: crate::object::This,
+        first: u32,
+    },
+    Pool {
+        lease: PlaneSlotsLease<PlaneOverflowHeap>,
+        overflow_count: u32,
+    },
+}
+
+/// Executes a plane pass strictly in order: nothing (`enter`, `draw`, `exit`)
+/// runs unless `prepared` succeeded (`W14A-2`, `L3-vibox`/`Larp-Lite` `WP-0-08`,
+/// GPL-3.0-or-later §7(b)).
+fn plane_pass_in_order<P, V>(
+    prepared: Option<P>,
+    enter: impl FnOnce(),
+    draw: impl FnOnce(P) -> V,
+    exit: impl FnOnce(),
+) -> Option<V> {
+    let prepared = prepared?;
+    enter();
+    let drawn = draw(prepared);
+    exit();
+    Some(drawn)
+}
+
+/// Prepares everything [`record_plane_pass`] needs that can fail (host, thread
+/// target-view heaps, pipeline, and same-heap or pool/overflow descriptor slots).
+/// Returning `None` ensures callers emit zero barriers or depth discards.
+fn prepare_plane_pass(
     host_list: &HostList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
     sub: [u32; 6],
-) -> Option<bool> {
-    let list = &host_list.list;
+) -> Option<PlanePrepared> {
     let (Some(host), Some(pass)) = (host(), plane_pass()) else {
         return None;
     };
     // SAFETY: live resources.
     let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
-    // An R16 typeless twin (53) holds steps, read as R16_UINT (57); an R32
-    // typeless one floats, read as R32_FLOAT (41). The depth view names
-    // the depth-stencil format of the texture's family (44: 45, 19: 20).
     let steps = twin.Format.0 == 53;
     let format = DXGI_FORMAT(match of.Format.0 {
         44 => 45,
         19 => 20,
         typed => typed,
     });
-    let owned_pipe;
-    let (root, pipeline) = if let Some(pair) = pass.pipeline_ref(steps, format) {
-        pair
-    } else {
-        owned_pipe = pass.pipeline(steps, format)?;
-        (&owned_pipe.0, &owned_pipe.1)
-    };
     let slices = u32::from(of.DepthOrArraySize);
     let mips = u32::from(of.MipLevels);
     if slices == 0 || mips == 0 {
@@ -9954,7 +10168,6 @@ fn record_plane_pass(
     let (slice_range, mip_range) = if whole {
         (0..slices, 0..mips)
     } else if sub[1] == 0 {
-        // Single subresource index; skip if it targets only the stencil plane (>= mips * slices).
         let idx = sub[0];
         if idx >= mips * slices {
             return None;
@@ -9963,7 +10176,6 @@ fn record_plane_pass(
         let m = idx % mips;
         (s..(s + 1), m..(m + 1))
     } else {
-        // Range barrier: skip if its plane range excludes plane 0 (depth).
         if sub[5] > 0 && sub[4] > 0 {
             return None;
         }
@@ -9975,15 +10187,28 @@ fn record_plane_pass(
     if slice_range.is_empty() || mip_range.is_empty() {
         return None;
     }
+    let depth_slot = match host.made_target_views() {
+        Ok((_, slot)) => slot,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "depth planes: no heap for this thread's target views; the plane stays as it is"
+            );
+            return None;
+        }
+    };
+    let (root, pipeline) = if let Some((r, p)) = pass.pipeline_ref(steps, format) {
+        (r.clone(), p.clone())
+    } else {
+        pass.pipeline(steps, format)?
+    };
     let needed = (slice_range.len() * mip_range.len()) as u32;
-    let bound_heap = if twin_same_heap_enabled() {
+    let bound_slots = if twin_same_heap_enabled() {
         let h = host_list.current_bound_view_heap();
         if h != 0 {
-            let title_heap = crate::descriptor::heap(h as crate::object::This);
-            if let Some(hh) = title_heap.host()
-                && let Some(first) = hh.dynamic(needed)
-            {
-                // Store monotonic `Heap::key()` (not raw `This`), matching `descriptor::release_dynamic` (`W8A-14`).
+            let heap_this = h as crate::object::This;
+            let title_heap = crate::descriptor::heap(heap_this);
+            title_heap.host().and_then(|hh| hh.dynamic(needed)).map(|first| {
                 host_list
                     .plane_slots
                     .lock()
@@ -9992,16 +10217,109 @@ fn record_plane_pass(
                     .push((title_heap.key(), first, needed));
                 host_list.has_plane_slots.store(true, Ordering::Relaxed);
                 host_list.mark_cold(COLD_PLANE_SLOTS);
-                Some((hh, first))
-            } else {
-                None
-            }
+                PreparedPlaneSlots::BoundHeap { heap_this, first }
+            })
         } else {
             None
         }
     } else {
         None
     };
+    let slots = if let Some(bound) = bound_slots {
+        bound
+    } else {
+        let (lease, overflow_count, overflow_err) = pass.slots.acquire_plan(needed, |count| {
+            if lost() {
+                return Err(windows::core::Error::empty());
+            }
+            let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            // SAFETY: plain shader-visible descriptor heap creation; no pool mutex is held.
+            unsafe {
+                let heap: ID3D12DescriptorHeap =
+                    host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: kind,
+                        NumDescriptors: count,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })?;
+                Ok::<_, windows::core::Error>(PlaneOverflowHeap {
+                    cpu: heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                    gpu: heap.GetGPUDescriptorHandleForHeapStart().ptr,
+                    #[cfg(feature = "diagnostics")]
+                    step: pass.step,
+                    #[cfg(feature = "diagnostics")]
+                    count,
+                    heap,
+                })
+            }
+        });
+        if let Some(e) = overflow_err {
+            crate::heaps::creation_lost(&e, "depth plane overflow descriptor heap");
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    error = %e,
+                    slots = PLANE_VIEWS,
+                    "depth planes: primary view slots are all in flight and overflow descriptor heap creation failed; remaining subresources skipped (said once)"
+                );
+            });
+        }
+        if lease.slots.is_empty() && overflow_count == 0 {
+            return None;
+        }
+        if overflow_count > 0 {
+            PLANE_OVERFLOW[0].fetch_add(1, Ordering::Relaxed);
+            PLANE_OVERFLOW[1].fetch_add(u64::from(overflow_count), Ordering::Relaxed);
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    slots = PLANE_VIEWS,
+                    overflow_views = overflow_count,
+                    "depth planes: all primary view slots in flight; spilling remaining subresources to an on-demand overflow descriptor heap (said once)"
+                );
+            });
+        }
+        PreparedPlaneSlots::Pool { lease, overflow_count }
+    };
+    Some(PlanePrepared {
+        host,
+        pass,
+        of,
+        slice_range,
+        mip_range,
+        steps,
+        format,
+        root,
+        pipeline,
+        depth_slot,
+        slots,
+    })
+}
+
+/// Records into `list` a previously prepared plane pass. Nothing here can fail:
+/// [`prepare_plane_pass`] already acquired the target-view heaps, pipeline, and
+/// descriptor slots before the caller recorded any entry barrier.
+/// Returns `true` if the pass reused the list's bound title heap (`PASS_STATE_KEEP_HEAPS`).
+fn record_plane_pass(
+    host_list: &HostList,
+    depth: &ID3D12Resource,
+    plane: &ID3D12Resource,
+    prepared: PlanePrepared,
+) -> bool {
+    let PlanePrepared {
+        host,
+        pass,
+        of,
+        slice_range,
+        mip_range,
+        steps,
+        format,
+        root,
+        pipeline,
+        depth_slot,
+        slots,
+    } = prepared;
+    let list = &host_list.list;
     let emit_draw = |slice: u32, mip: u32, cpu: D3D12_CPU_DESCRIPTOR_HANDLE, gpu: D3D12_GPU_DESCRIPTOR_HANDLE| {
         let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
@@ -10029,7 +10347,8 @@ fn record_plane_pass(
             },
             ..Default::default()
         };
-        let target = host.dsv(depth, Some(&target));
+        // Pre-allocated by `prepare_plane_pass`: zero heap creation past entry barriers.
+        let target = host.dsv_at(depth_slot, depth, Some(&target));
         let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
         // SAFETY: an open list; a uniquely reserved descriptor slot; live resources
         // and objects kept alive past GPU completion.
@@ -10051,128 +10370,91 @@ fn record_plane_pass(
         }
         crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
     };
-    if let Some((hh, first)) = bound_heap {
-        // Default same-heap fast path: skip `SetDescriptorHeaps` completely!
-        // SAFETY: an open list; root signature and pipeline live for the process.
-        unsafe {
-            list.SetGraphicsRootSignature(root);
-            list.SetPipelineState(pipeline);
-            list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
-        }
-        let mut slot_offset = 0u32;
-        for slice in slice_range {
-            for mip in mip_range.clone() {
-                let idx = first + slot_offset;
-                slot_offset += 1;
-                emit_draw(slice, mip, hh.cpu(idx), hh.gpu_handle(idx));
-            }
-        }
-        return Some(true);
-    }
-    let (lease, overflow_count, overflow_err) = pass.slots.acquire_plan(needed, |count| {
-        if lost() {
-            return Err(windows::core::Error::empty());
-        }
-        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        // SAFETY: plain shader-visible descriptor heap creation; no pool mutex is held.
-        unsafe {
-            let heap: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: kind,
-                NumDescriptors: count,
-                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                NodeMask: 0,
-            })?;
-            Ok::<_, windows::core::Error>(PlaneOverflowHeap {
-                cpu: heap.GetCPUDescriptorHandleForHeapStart().ptr,
-                gpu: heap.GetGPUDescriptorHandleForHeapStart().ptr,
-                #[cfg(feature = "diagnostics")]
-                step: pass.step,
-                #[cfg(feature = "diagnostics")]
-                count,
-                heap,
-            })
-        }
-    });
-    if let Some(e) = overflow_err {
-        crate::heaps::creation_lost(&e, "depth plane overflow descriptor heap");
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(
-                error = %e,
-                slots = PLANE_VIEWS,
-                "depth planes: primary view slots are all in flight and overflow descriptor heap creation failed; remaining subresources skipped (said once)"
-            );
-        });
-    }
-    if lease.slots.is_empty() && overflow_count == 0 {
-        return None;
-    }
-    if overflow_count > 0 {
-        PLANE_OVERFLOW[0].fetch_add(1, Ordering::Relaxed);
-        PLANE_OVERFLOW[1].fetch_add(u64::from(overflow_count), Ordering::Relaxed);
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::info!(
-                slots = PLANE_VIEWS,
-                overflow_views = overflow_count,
-                "depth planes: all primary view slots in flight; spilling remaining subresources to an on-demand overflow descriptor heap (said once)"
-            );
-        });
-    }
-    plan_plane_pass_draws(
-        slice_range,
-        mip_range,
-        &lease.slots,
-        overflow_count,
-        |initial| {
-            let initial_heap = match initial {
-                PlaneInitialHeap::Primary => pass.views.clone(),
-                PlaneInitialHeap::Overflow => {
-                    lease.overflow.as_ref().expect("overflow initial heap requires overflow_count > 0").heap.clone()
-                }
+    match slots {
+        PreparedPlaneSlots::BoundHeap { heap_this, first } => {
+            let Some(hh) = crate::descriptor::heap(heap_this).host() else {
+                return false;
             };
-            // SAFETY: an open list; primary heap lives for the process, overflow heap
-            // is held on `host_list` via `lease` until retired past GPU completion.
+            // Default same-heap fast path: skip `SetDescriptorHeaps` completely!
+            // SAFETY: an open list; root signature and pipeline live for the process.
             unsafe {
-                list.SetDescriptorHeaps(&[Some(initial_heap)]);
-                host_list.set_bound_view_heap(0);
-                list.SetGraphicsRootSignature(root);
-                list.SetPipelineState(pipeline);
+                list.SetGraphicsRootSignature(&root);
+                list.SetPipelineState(&pipeline);
                 list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
             }
-        },
-        |slice, mip, placement| {
-            let (cpu, gpu) = match placement {
-                PlaneDrawSlot::Primary(slot) => {
-                    let offset = u64::from(slot) * u64::from(pass.step);
-                    (
-                        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + offset as usize },
-                        D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + offset },
-                    )
+            let mut slot_offset = 0u32;
+            for slice in slice_range {
+                for mip in mip_range.clone() {
+                    let idx = first + slot_offset;
+                    slot_offset += 1;
+                    emit_draw(slice, mip, hh.cpu(idx), hh.gpu_handle(idx));
                 }
-                PlaneDrawSlot::Overflow { slot, rebind } => {
-                    let overflow = lease.overflow.as_ref().expect("overflow draw requires allocated overflow heap");
-                    if rebind {
-                        // SAFETY: an open list; `overflow.heap` is retained via `lease`.
-                        unsafe {
-                            list.SetDescriptorHeaps(&[Some(overflow.heap.clone())]);
-                        }
+            }
+            true
+        }
+        PreparedPlaneSlots::Pool { lease, overflow_count } => {
+            plan_plane_pass_draws(
+                slice_range,
+                mip_range,
+                &lease.slots,
+                overflow_count,
+                |initial| {
+                    let initial_heap = match initial {
+                        PlaneInitialHeap::Primary => pass.views.clone(),
+                        PlaneInitialHeap::Overflow => lease
+                            .overflow
+                            .as_ref()
+                            .expect("overflow initial heap requires overflow_count > 0")
+                            .heap
+                            .clone(),
+                    };
+                    // SAFETY: an open list; primary heap lives for the process, overflow heap
+                    // is held on `host_list` via `lease` until retired past GPU completion.
+                    unsafe {
+                        list.SetDescriptorHeaps(&[Some(initial_heap)]);
                         host_list.set_bound_view_heap(0);
+                        list.SetGraphicsRootSignature(&root);
+                        list.SetPipelineState(&pipeline);
+                        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
                     }
-                    let offset = u64::from(slot) * u64::from(pass.step);
-                    (
-                        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: overflow.cpu + offset as usize },
-                        D3D12_GPU_DESCRIPTOR_HANDLE { ptr: overflow.gpu + offset },
-                    )
-                }
-            };
-            emit_draw(slice, mip, cpu, gpu);
-        },
-    );
-    if !lease.slots.is_empty() || lease.overflow.is_some() {
-        host_list.hold(Box::new(lease));
+                },
+                |slice, mip, placement| {
+                    let (cpu, gpu) = match placement {
+                        PlaneDrawSlot::Primary(slot) => {
+                            let offset = u64::from(slot) * u64::from(pass.step);
+                            (
+                                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + offset as usize },
+                                D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + offset },
+                            )
+                        }
+                        PlaneDrawSlot::Overflow { slot, rebind } => {
+                            let overflow = lease
+                                .overflow
+                                .as_ref()
+                                .expect("overflow draw requires allocated overflow heap");
+                            if rebind {
+                                // SAFETY: an open list; `overflow.heap` is retained via `lease`.
+                                unsafe {
+                                    list.SetDescriptorHeaps(&[Some(overflow.heap.clone())]);
+                                }
+                                host_list.set_bound_view_heap(0);
+                            }
+                            let offset = u64::from(slot) * u64::from(pass.step);
+                            (
+                                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: overflow.cpu + offset as usize },
+                                D3D12_GPU_DESCRIPTOR_HANDLE { ptr: overflow.gpu + offset },
+                            )
+                        }
+                    };
+                    emit_draw(slice, mip, cpu, gpu);
+                },
+            );
+            if !lease.slots.is_empty() || lease.overflow.is_some() {
+                host_list.hold(Box::new(lease));
+            }
+            false
+        }
     }
-    Some(false)
 }
 
 /// Records into `list` the copy of the subresources `sub` (a barrier's
@@ -17926,8 +18208,8 @@ impl Host {
     #[track_caller]
     fn own_pair_of(&self, list_type: D3D12_COMMAND_LIST_TYPE) -> Option<Prelude> {
         crate::made::at("allocator and list", 0);
-        // SAFETY: plain object creation.
-        let made: windows::core::Result<Prelude> = unsafe {
+        // SAFETY: plain object creation; retried on `E_OUTOFMEMORY` after `relieve()` (`W14A-11`).
+        let made: windows::core::Result<Prelude> = again_on_oom(|| unsafe {
             (|| {
                 let allocator: ID3D12CommandAllocator =
                     self.device.CreateCommandAllocator(list_type)?;
@@ -17941,7 +18223,7 @@ impl Host {
                 list.Close()?;
                 Ok((allocator, list))
             })()
-        };
+        });
         match made {
             Ok(pair) => Some(pair),
             Err(e) => {
@@ -28639,27 +28921,55 @@ impl Host {
     }
 
     fn collect_removal_data_inner(&self, runs: &[&HostList], lookup_ranges: bool) -> String {
-        let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
+        let dred1 = self.device.cast::<ID3D12DeviceRemovedExtendedData1>().ok();
+        let dred0 = if dred1.is_none() {
+            self.device.cast::<ID3D12DeviceRemovedExtendedData>().ok()
+        } else {
+            None
+        };
+        if dred1.is_none() && dred0.is_none() {
             // vkd3d-proton has only the settings, as stubs: no data.
             return "; no device-removed data from this D3D12".to_owned();
-        };
+        }
         let mut text = String::new();
         let mut fault_va = None;
         // SAFETY: the outputs are the runtime's, valid while the device
         // lives; nodes are walked as linked, histories have their counts.
         unsafe {
-            let mut fault_res = dred.GetPageFaultAllocationOutput1();
+            let mut fault1_res = dred1.as_ref().map(|d| d.GetPageFaultAllocationOutput1());
             // The plain output: the extended one (with marker texts) came
             // back without stopped lists on this host.
-            let mut crumbs_res = dred.GetAutoBreadcrumbsOutput();
-            let has_fault = fault_res.as_ref().is_ok_and(|f| f.PageFaultVA != 0);
+            let mut crumbs_res = if let Some(d) = &dred1 {
+                d.GetAutoBreadcrumbsOutput()
+            } else {
+                dred0.as_ref().expect("checked above").GetAutoBreadcrumbsOutput()
+            };
+            let mut fault0_res = if fault1_res.as_ref().is_none_or(Result::is_err) {
+                match &dred0 {
+                    Some(d) => Some(d.GetPageFaultAllocationOutput()),
+                    None => self
+                        .device
+                        .cast::<ID3D12DeviceRemovedExtendedData>()
+                        .ok()
+                        .map(|d| d.GetPageFaultAllocationOutput()),
+                }
+            } else {
+                None
+            };
+            let has_fault = fault1_res.as_ref().is_some_and(|r| r.as_ref().is_ok_and(|f| f.PageFaultVA != 0))
+                || fault0_res.as_ref().is_some_and(|r| r.as_ref().is_ok_and(|f| f.PageFaultVA != 0));
             let has_crumbs = crumbs_res.as_ref().is_ok_and(|c| !c.pHeadAutoBreadcrumbNode.is_null());
             if dred_hw_on() && !has_fault && !has_crumbs {
                 std::thread::sleep(std::time::Duration::from_millis(25));
-                fault_res = dred.GetPageFaultAllocationOutput1();
-                crumbs_res = dred.GetAutoBreadcrumbsOutput();
+                if let Some(d) = &dred1 {
+                    fault1_res = Some(d.GetPageFaultAllocationOutput1());
+                    crumbs_res = d.GetAutoBreadcrumbsOutput();
+                } else if let Some(d) = &dred0 {
+                    fault0_res = Some(d.GetPageFaultAllocationOutput());
+                    crumbs_res = d.GetAutoBreadcrumbsOutput();
+                }
             }
-            if let Ok(fault) = fault_res
+            if let Some(Ok(fault)) = fault1_res
                 && fault.PageFaultVA != 0
             {
                 let va = fault.PageFaultVA;
@@ -28684,6 +28994,41 @@ impl Host {
                     }
                     if !names.is_empty() {
                         text.push_str(&format!("; {what} {names:?}"));
+                    }
+                }
+                if lookup_ranges {
+                    text.push_str(&crate::shadow::near(va));
+                    text.push_str(&crate::descriptor::host::near_heaps(va));
+                }
+            } else if let Some(Ok(fault)) = fault0_res
+                && fault.PageFaultVA != 0
+            {
+                let va = fault.PageFaultVA;
+                fault_va = Some(va);
+                text.push_str(&format!("; page fault (DRED0) at {va:#x}"));
+                for (what, head) in [
+                    ("inside", fault.pHeadExistingAllocationNode),
+                    ("inside freed", fault.pHeadRecentFreedAllocationNode),
+                ] {
+                    let mut names = Vec::new();
+                    let mut node = head;
+                    while let Some(n) = node.as_ref()
+                        && names.len() < 8
+                    {
+                        let name = if !n.ObjectNameA.is_null() {
+                            std::ffi::CStr::from_ptr(n.ObjectNameA.cast::<i8>())
+                                .to_string_lossy()
+                                .into_owned()
+                        } else if !n.ObjectNameW.is_null() {
+                            n.ObjectNameW.to_string().unwrap_or_default()
+                        } else {
+                            "unnamed".to_owned()
+                        };
+                        names.push(format!("{name} (type {})", n.AllocationType.0));
+                        node = n.pNext;
+                    }
+                    if !names.is_empty() {
+                        text.push_str(&format!("; {what} (DRED0) {names:?}"));
                     }
                 }
                 if lookup_ranges {
@@ -28852,28 +29197,49 @@ impl Host {
     }
 
     /// This thread's own view heaps ([`TargetViews`]): the start of each,
-    /// render target and depth.
+    /// render target and depth. Ends the run if they cannot be made; callers
+    /// that must not fail past an entry barrier use [`Host::made_target_views`]
+    /// first (`W14A-2`, `L3-vibox`/`Larp-Lite` `WP-0-08`, GPL-3.0-or-later §7(b)).
     fn target_views(&self) -> (D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE) {
+        self.made_target_views()
+            .unwrap_or_else(|e| fail(format_args!("no heap for a thread's target views ({e})")))
+    }
+
+    /// Fallible lazy creation of this thread's target-view heaps. Once made,
+    /// never fails on this thread.
+    fn made_target_views(
+        &self,
+    ) -> windows::core::Result<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE)> {
         TARGET_VIEWS.with(|views| {
-            let views = views.get_or_init(|| {
+            if views.get().is_none() {
                 let heap = |kind, count| {
                     // SAFETY: a plain creation on our device.
                     unsafe {
-                        self.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
-                            Type: kind,
-                            NumDescriptors: count,
-                            ..Default::default()
-                        })
+                        self.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(
+                            &D3D12_DESCRIPTOR_HEAP_DESC {
+                                Type: kind,
+                                NumDescriptors: count,
+                                ..Default::default()
+                            },
+                        )
                     }
-                    .unwrap_or_else(|e| fail(format_args!("no heap for a thread's target views ({e})")))
                 };
-                TargetViews {
-                    rtvs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, TARGET_SLOTS),
-                    dsvs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1),
-                }
-            });
+                let made = TargetViews {
+                    rtvs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, TARGET_SLOTS)?,
+                    dsvs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1)?,
+                };
+                let _ = views.set(made);
+            }
+            let Some(views) = views.get() else {
+                return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+            };
             // SAFETY: plain queries of live heaps.
-            unsafe { (views.rtvs.GetCPUDescriptorHandleForHeapStart(), views.dsvs.GetCPUDescriptorHandleForHeapStart()) }
+            Ok(unsafe {
+                (
+                    views.rtvs.GetCPUDescriptorHandleForHeapStart(),
+                    views.dsvs.GetCPUDescriptorHandleForHeapStart(),
+                )
+            })
         })
     }
 
@@ -28927,13 +29293,23 @@ impl Host {
         resource: &ID3D12Resource,
         desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
     ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        // SAFETY: this thread's depth slot and a live resource.
+        self.dsv_at(self.target_views().1, resource, desc)
+    }
+
+    /// Writes a depth-stencil view into a pre-allocated slot returned by
+    /// [`Host::made_target_views`] (creates no heap, cannot fail).
+    fn dsv_at(
+        &self,
+        slot: D3D12_CPU_DESCRIPTOR_HANDLE,
+        resource: &ID3D12Resource,
+        desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
+    ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        // SAFETY: pre-allocated depth slot on this thread's heap and a live resource.
         unsafe {
-            let handle = self.target_views().1;
             self.device
-                .CreateDepthStencilView(resource, desc.map(|d| d as *const _), handle);
-            handle
+                .CreateDepthStencilView(resource, desc.map(|d| d as *const _), slot);
         }
+        slot
     }
 }
 
@@ -30911,23 +31287,38 @@ impl HostList {
         if sub[1] != 0 && sub[5] > 0 && sub[4] > 0 {
             return false;
         }
-        self.holds_twin(twin);
-        self.mark_gpu_work();
+        // `W14A-2` (`L3-vibox`/`Larp-Lite` `WP-0-08`, commits `465a16ee` & `6855757a`,
+        // GPL-3.0-or-later §7(b)): prepare target-view heaps, pipeline, and descriptor
+        // slots/overflow heap BEFORE emitting `depth_written_sub` so a failed lazy
+        // acquire never orphans a discarded depth plane.
+        let prepared = prepare_plane_pass(self, &depth.texture, &plane.texture, sub);
+        if prepared.is_none() {
+            return false;
+        }
         let mut recorded_pass: Option<bool> = None;
         let mut skipped_exit = false;
         crate::query::outside(self, || {
             let depth_sub = depth_plane_sub(sub, !skip_exit_barrier);
             let discard = crate::barriers::depth_written_discard_enter(depth.shape()[2], depth_sub);
             let [write, back] = crate::barriers::depth_written_sub(depth, depth_sub, discard);
-            crate::barriers::record_textures(&self.list, &[write]);
-            self.own_use(plane, PIXEL_SHADER_RESOURCE);
-            recorded_pass = record_plane_pass(self, &depth.texture, &plane.texture, sub);
-            self.own_use(plane, UNORDERED_ACCESS);
-            if skip_exit_barrier {
-                skipped_exit = true;
-            } else {
-                crate::barriers::record_textures(&self.list, &[back]);
-            }
+            recorded_pass = plane_pass_in_order(
+                prepared,
+                || {
+                    self.holds_twin(twin);
+                    self.mark_gpu_work();
+                    crate::barriers::record_textures(&self.list, &[write]);
+                    self.own_use(plane, PIXEL_SHADER_RESOURCE);
+                },
+                |prepared| record_plane_pass(self, &depth.texture, &plane.texture, prepared),
+                || {
+                    self.own_use(plane, UNORDERED_ACCESS);
+                    if skip_exit_barrier {
+                        skipped_exit = true;
+                    } else {
+                        crate::barriers::record_textures(&self.list, &[back]);
+                    }
+                },
+            );
         });
         if let Some(kept_heaps) = recorded_pass {
             // Plane pass is a pure pixel-shader + DSV write (zero UAV writes,
@@ -36764,6 +37155,7 @@ impl Meter {
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
+        bgthreads::second();
         // W4A: 1 Hz Streamline / FG notice watcher & Independent Flip telemetry.
         {
             let banner = crate::slfg::notice::tick(slfg_notice_why());
@@ -41287,18 +41679,18 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         return true;
     }
     if message == WM_APP_BORDERLESS {
-        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        if !borderless_now(hwnd as usize) {
             // Automatic startup/settings borderless switch must not steal focus
             // if the player tabbed to another window during loading (`W11E++-3`).
-            switch_borderless(HWND(hwnd), false);
+            switch_borderless(HWND(hwnd), false, "display mode request (borderless)");
         } else {
             reassert_borderless(HWND(hwnd));
         }
         return true;
     }
     if message == WM_APP_WINDOWED {
-        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-            switch_borderless(HWND(hwnd), false);
+        if borderless_now(hwnd as usize) {
+            switch_borderless(HWND(hwnd), false, "display mode request (windowed)");
         }
         return true;
     }
@@ -41322,9 +41714,33 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         return false;
     }
     if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
-        switch_borderless(HWND(hwnd), true);
+        switch_borderless(HWND(hwnd), true, "Alt+Enter");
     }
     true
+}
+
+/// Whether `hwnd` is borderless over its monitor according to [`WINDOWED`]
+/// (single source of truth keyed to the exact `HWND`, `W14E-3` / `47-clancy`
+/// `606aecc`).
+fn borderless_now(hwnd: usize) -> bool {
+    WINDOWED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|w| w.hwnd == hwnd)
+}
+
+fn log_borderless_switch(reason: &str, to_borderless: bool) {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    if n < 24 {
+        tracing::info!(switch = n + 1, to_borderless, reason, "display mode: window switched");
+    } else if n == 24 {
+        tracing::warn!(
+            reason,
+            "display mode: more than 24 borderless/windowed switches this run; further switches muted"
+        );
+    }
 }
 
 /// How a window was before [`switch_borderless`] made it cover its monitor.
@@ -41484,7 +41900,7 @@ fn borderless_pos_flags(steal_focus: bool, had_focus: bool) -> (bool, SET_WINDOW
 
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
 /// is one, puts back its frame, place and size. On the window's thread.
-fn switch_borderless(hwnd: HWND, steal_focus: bool) {
+fn switch_borderless(hwnd: HWND, steal_focus: bool, reason: &str) {
     if SWITCHING.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -41510,7 +41926,7 @@ fn switch_borderless(hwnd: HWND, steal_focus: bool) {
                 | if take_fg { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOACTIVATE };
             let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, restore_flags);
             BORDERLESS_NOW.store(false, Ordering::Release);
-            tracing::debug!("Alt+Enter: the window is back as it was");
+            log_borderless_switch(reason, false);
             return;
         }
         let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
@@ -41565,6 +41981,7 @@ fn switch_borderless(hwnd: HWND, steal_focus: bool) {
         *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(Windowed { hwnd: hwnd.0 as usize, style, ex_style, placement });
         BORDERLESS_NOW.store(true, Ordering::Release);
+        log_borderless_switch(reason, true);
         if foreground {
             WINDOW_FOCUSED.store(true, Ordering::Release);
             FOCUS_LOST_AT_MS.store(0, Ordering::Release);
@@ -45099,9 +45516,156 @@ mod retirement_stamp_tests {
     }
 }
 
+/// Logs how many cores D3D12's `"D3D Background Thread*"` threads consumed
+/// over the last 30 s when `>= 0.10` cores, and once when quiet again
+/// (`W14E-3`, adapted from `62-linkoarts` `377a731f6` + `8e9293d15`, GPL-3.0-or-later).
+mod bgthreads {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    const NAME_PREFIX: &str = "D3D Background Thread";
+    const EVERY: Duration = Duration::from_secs(30);
+    const QUIET_CORES: f64 = 0.10;
+
+    struct State {
+        at: Instant,
+        seen: Vec<(u32, u64)>,
+        said_any: bool,
+    }
+
+    static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+    pub(super) fn second() {
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let Some(last) = state.as_mut() else {
+            *state = Some(State { at: now, seen: read(), said_any: false });
+            return;
+        };
+        let span = now.duration_since(last.at);
+        if span < EVERY {
+            return;
+        }
+        let seen = read();
+        let (threads, busy) = busy_since(&last.seen, &seen);
+        let cores = busy as f64 / (span.as_nanos() as f64 / 100.0);
+        if cores >= QUIET_CORES {
+            let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
+            tracing::info!(
+                threads,
+                cores = format_args!("{cores:.2}"),
+                of_pc = format_args!("{:.0}%", 100.0 * cores / logical as f64),
+                seconds = span.as_secs(),
+                "D3D Background Thread: background shader recompilation took {cores:.2} cores ({:.0}% of the PC) over the last {} s",
+                100.0 * cores / logical as f64,
+                span.as_secs()
+            );
+            last.said_any = true;
+        } else if last.said_any {
+            tracing::info!(
+                seconds = span.as_secs(),
+                "D3D Background Thread: quiet again (under 0.10 core over the last {} s)",
+                span.as_secs()
+            );
+            last.said_any = false;
+        }
+        last.at = now;
+        last.seen = seen;
+    }
+
+    fn is_d3d_bg_thread_name(name: &str) -> bool {
+        name.trim_start().starts_with(NAME_PREFIX)
+    }
+
+    fn busy_since(before: &[(u32, u64)], after: &[(u32, u64)]) -> (usize, u64) {
+        let busy = after
+            .iter()
+            .map(|&(id, total)| {
+                let was = before.iter().find(|&&(b, _)| b == id).map_or(0, |&(_, t)| t);
+                total.saturating_sub(was)
+            })
+            .sum();
+        (after.len(), busy)
+    }
+
+    fn read() -> Vec<(u32, u64)> {
+        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE, LocalFree};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcessId, GetThreadDescription, GetThreadTimes, OpenThread,
+            THREAD_QUERY_LIMITED_INFORMATION,
+        };
+        let ft = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+        let mut found = Vec::new();
+        // SAFETY: plain read-only queries of this process's own threads; every handle is closed.
+        unsafe {
+            let pid = GetCurrentProcessId();
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+                return found;
+            }
+            let mut entry = THREADENTRY32 {
+                dwSize: size_of::<THREADENTRY32>() as u32,
+                ..std::mem::zeroed()
+            };
+            if Thread32First(snap, &mut entry) != 0 {
+                loop {
+                    if entry.th32OwnerProcessID == pid {
+                        let h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, entry.th32ThreadID);
+                        if !h.is_null() {
+                            let mut desc: *mut u16 = std::ptr::null_mut();
+                            if GetThreadDescription(h, &mut desc) >= 0 && !desc.is_null() {
+                                let mut len = 0usize;
+                                while len < 128 && *desc.add(len) != 0 {
+                                    len += 1;
+                                }
+                                let name = String::from_utf16_lossy(std::slice::from_raw_parts(desc, len));
+                                LocalFree(desc.cast());
+                                if is_d3d_bg_thread_name(&name) {
+                                    let (mut c, mut e, mut k, mut u) = (
+                                        FILETIME::default(),
+                                        FILETIME::default(),
+                                        FILETIME::default(),
+                                        FILETIME::default(),
+                                    );
+                                    if GetThreadTimes(h, &mut c, &mut e, &mut k, &mut u) != 0 {
+                                        found.push((entry.th32ThreadID, ft(k).saturating_add(ft(u))));
+                                    }
+                                }
+                            }
+                            CloseHandle(h);
+                        }
+                    }
+                    if Thread32Next(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+        }
+        found
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn counts_numbered_d3d_bg_threads_and_deltas_cleanly() {
+            assert!(is_d3d_bg_thread_name("D3D Background Thread"));
+            assert!(is_d3d_bg_thread_name("D3D Background Thread 4"));
+            assert!(!is_d3d_bg_thread_name("larp-d3d-bg-idle"));
+            assert_eq!(busy_since(&[(1, 100), (2, 50)], &[(1, 250), (3, 40)]), (2, 190));
+            let _ = read();
+        }
+    }
+}
+
 #[cfg(test)]
 mod depth_plane_sub_tests {
-    use super::depth_plane_sub;
+    use super::{depth_plane_sub, plane_pass_in_order};
     use crate::barriers::{WHOLE, depth_written_discard_enter};
 
     #[test]
@@ -45116,6 +45680,61 @@ mod depth_plane_sub_tests {
         assert_eq!(scoped, [1, 2, 0, 1, 0, 1]);
         assert!(depth_written_discard_enter(2, scoped));
         assert!(!depth_written_discard_enter(2, depth_plane_sub(ranged, false)));
+    }
+
+    #[test]
+    fn w14a2_failed_prepare_records_zero_barriers_and_prepared_runs_in_order() {
+        let steps = std::cell::RefCell::new(Vec::new());
+        let none = plane_pass_in_order(
+            None::<()>,
+            || steps.borrow_mut().push("enter"),
+            |()| steps.borrow_mut().push("draw"),
+            || steps.borrow_mut().push("exit"),
+        );
+        assert!(none.is_none());
+        assert!(steps.borrow().is_empty());
+
+        let some = plane_pass_in_order(
+            Some(7u32),
+            || steps.borrow_mut().push("enter"),
+            |v| {
+                assert_eq!(v, 7);
+                steps.borrow_mut().push("draw");
+                v
+            },
+            || steps.borrow_mut().push("exit"),
+        );
+        assert_eq!(some, Some(7));
+        assert_eq!(*steps.borrow(), ["enter", "draw", "exit"]);
+    }
+}
+
+#[cfg(test)]
+mod asked_again_tests {
+    use super::asked_again;
+    use std::time::Duration;
+    use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY};
+
+    #[test]
+    fn a_refusal_for_lack_of_memory_is_asked_again() {
+        let mut asks = 0;
+        let made = asked_again("test", Duration::from_secs(10), || {
+            asks += 1;
+            if asks < 3 { Err(E_OUTOFMEMORY.into()) } else { Ok(asks) }
+        });
+        assert_eq!(made.unwrap(), 3);
+    }
+
+    #[test]
+    fn it_gives_up_in_time_and_at_once_on_any_other_error() {
+        let refused = asked_again("test", Duration::from_millis(5), || Err::<(), _>(E_OUTOFMEMORY.into()));
+        assert_eq!(refused.unwrap_err().code(), E_OUTOFMEMORY);
+        let mut asks = 0;
+        let failed = asked_again("test", Duration::from_secs(10), || {
+            asks += 1;
+            Err::<(), _>(E_FAIL.into())
+        });
+        assert_eq!((failed.unwrap_err().code(), asks), (E_FAIL, 1));
     }
 }
 
