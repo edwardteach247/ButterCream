@@ -497,8 +497,45 @@ pub(crate) fn title_signal(title_queue: usize) {
 }
 
 // ---------------------------------------------------------------------------
-// `V6-E1` Lock-Free SPSC Submit Ring (replacing `lock_submitted()`, 0.67 ms/f)
+// `V6-E1` Lock-Free `SubmittedFences` + SPSC Submit Ring (`LARP_SPSC_SUBMIT=0|1`)
 // ---------------------------------------------------------------------------
+
+static SPSC_SUBMIT_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn parse_spsc_submit_flag(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim),
+        Some(v)
+            if v == "1"
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("yes")
+    )
+}
+
+/// Feature gate `LARP_SPSC_SUBMIT=0|1` (default `0` until live A/B proves wins).
+/// Enables lock-free [`SubmittedFences`] publication/reads on `Host`.
+/// Note: `Host::lock_submitted()` intentionally retains `Mutex` mutual exclusion
+/// while `Host::submit`, `execute_present_copy`, and `send_frame` remain
+/// multi-producer callers over `QUEUE_RINGS` (which is already SPSC).
+#[inline(always)]
+pub(crate) fn spsc_submit_enabled() -> bool {
+    match SPSC_SUBMIT_CACHE.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_spsc_submit_enabled(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn init_spsc_submit_enabled() -> bool {
+    let raw = std::env::var("LARP_SPSC_SUBMIT").ok();
+    let on = parse_spsc_submit_flag(raw.as_deref());
+    SPSC_SUBMIT_CACHE.store(if on { 2 } else { 1 }, Relaxed);
+    tracing::info!(on, "sendprep: lock-free SubmittedFences (LARP_SPSC_SUBMIT)");
+    on
+}
 
 #[repr(align(64))]
 struct CachePadded<T>(T);
@@ -513,7 +550,6 @@ const _: () = {
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const DEFAULT_SUBMIT_RING_CAP: usize = 256;
 /// Number of host submission queues tracked by [`SubmittedFences`] (`[GFX, CMP]`).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const SUBMIT_QUEUE_COUNT: usize = 2;
 
 /// Compact 16-byte submission metadata record queued through [`SpscSubmitRing`].
@@ -528,9 +564,8 @@ pub(crate) struct SubmitEntry {
     pub(crate) fence: u64,
 }
 
-/// Lock-free cache-line-padded replacement for the `[u64; 2]` fence array
-/// currently guarded by `Host::lock_submitted()` (`host.rs:25899`).
-#[cfg_attr(not(test), allow(dead_code))]
+/// Lock-free cache-line-padded mirror of the `[u64; 2]` submitted fence array
+/// on `Host` (enabled via `LARP_SPSC_SUBMIT=1`, default OFF).
 pub(crate) struct SubmittedFences {
     queues: [CachePadded<AtomicU64>; SUBMIT_QUEUE_COUNT],
 }
@@ -541,7 +576,6 @@ impl Default for SubmittedFences {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl SubmittedFences {
     pub(crate) const fn new() -> Self {
         Self {
@@ -931,6 +965,19 @@ mod tests {
         let (mut zp, mut zc) = SpscSubmitRing::<()>::new(DEFAULT_SUBMIT_RING_CAP).split();
         assert_eq!(zp.try_push(()), Ok(()));
         assert_eq!(zc.try_pop(), Some(()));
+    }
+
+    #[test]
+    fn parse_spsc_submit_flag_defaults_off() {
+        assert!(!parse_spsc_submit_flag(None));
+        assert!(!parse_spsc_submit_flag(Some("")));
+        assert!(!parse_spsc_submit_flag(Some("0")));
+        assert!(!parse_spsc_submit_flag(Some("off")));
+        assert!(!parse_spsc_submit_flag(Some("false")));
+        assert!(parse_spsc_submit_flag(Some("1")));
+        assert!(parse_spsc_submit_flag(Some(" true ")));
+        assert!(parse_spsc_submit_flag(Some("ON")));
+        assert!(parse_spsc_submit_flag(Some("yes")));
     }
 
     #[test]

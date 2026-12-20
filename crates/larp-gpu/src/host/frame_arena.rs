@@ -2532,11 +2532,65 @@ impl FrameCompiler {
     }
 }
 
+/// Monotonic GPU fence completion watermark feeding per-worker [`FrameEpochArena`]
+/// slot recycling when `LARP_FRAME_COMPILER=1`.
+static COMPLETED_FENCE: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static WORKER_EPOCH_ARENA: RefCell<FrameEpochArena> = const { RefCell::new(FrameEpochArena::new()) };
+}
+
+/// Latest GPU fence completion watermark observed by [`on_fence_land`].
+#[inline(always)]
+#[allow(dead_code)]
+pub(crate) fn completed_fence() -> u64 {
+    COMPLETED_FENCE.load(Ordering::Acquire)
+}
+
+/// Runs `f` with the calling thread's lock-free 3-ring [`FrameEpochArena`],
+/// recycling completed slots against [`completed_fence`] only when requested.
+#[allow(dead_code)]
+pub(crate) fn with_worker_epoch_arena<R>(f: impl FnOnce(&mut FrameEpochArena) -> R) -> R {
+    WORKER_EPOCH_ARENA.with(|cell| {
+        let mut arena = cell.borrow_mut();
+        f(&mut arena)
+    })
+}
+
+/// Checks out a [`PodStream`] from the calling thread's [`FrameEpochArena`]
+/// after recycling any slots completed by [`completed_fence`].
+#[allow(dead_code)]
+pub(crate) fn checkout_worker_stream(worker_id: u32, queue_id: u32, stream_seq: u64) -> PodStream {
+    let done = completed_fence();
+    WORKER_EPOCH_ARENA.with(|cell| {
+        let mut arena = cell.borrow_mut();
+        arena.recycle_completed(done);
+        arena.checkout_stream(worker_id, queue_id, stream_seq)
+    })
+}
+
+/// Seals a finished [`PodStream`] behind GPU `fence` inside the calling thread's
+/// [`FrameEpochArena`] for `O(1)` epoch recycling.
+#[allow(dead_code)]
+pub(crate) fn seal_worker_stream(stream: PodStream, fence: u64) -> usize {
+    WORKER_EPOCH_ARENA.with(|cell| cell.borrow_mut().seal_stream(stream, fence))
+}
+
+/// Compiles submitted worker [`PodStream`]s into `out` using [`FrameCompiler`].
+#[allow(dead_code)]
+pub(crate) fn compile_worker_streams(streams: &[PodStream], out: &mut CompiledFrame) {
+    let compiler = FrameCompiler::new();
+    compiler.compile_into(streams, out);
+}
+
 /// Reclaims all sealed worker [`FrameSlab`]s with `fence <= completed_fence` in
 /// `O(1)` (`cursor = 0`) back into the sharded worker slab pool. Lock-free fast
 /// exit when no slabs are pending.
 #[inline]
 pub(crate) fn on_fence_land(completed_fence: u64) -> usize {
+    if FRAME_COMPILER_CACHE.load(Ordering::Relaxed) == 2 {
+        COMPLETED_FENCE.fetch_max(completed_fence, Ordering::Release);
+    }
     if EPOCH_RING_COUNT.load(Ordering::Acquire) == 0 {
         return 0;
     }
@@ -3053,5 +3107,67 @@ mod tests {
         assert_eq!(b[3].queue_id, 0);
         assert!(b[3].ends_with_present);
         assert_eq!(b[3].split_reason, BatchSplitReason::Present);
+    }
+
+    #[test]
+    fn worker_epoch_arena_recycles_on_completed_fence_and_compiles_streams() {
+        let mut s0 = checkout_worker_stream(0, 0, 1);
+        {
+            let mut w = PodStreamWriter::new(&mut s0);
+            w.write_draw(
+                DrawOp {
+                    pso_id: 11,
+                    vertex_or_index_count: 6,
+                    instance_count: 1,
+                    first_vertex_or_index: 0,
+                    base_vertex: 0,
+                    first_instance: 0,
+                    pass_id: 1,
+                    flags: 0,
+                },
+                0,
+                &[],
+            );
+        }
+        let mut s1 = checkout_worker_stream(1, 0, 2);
+        {
+            let mut w = PodStreamWriter::new(&mut s1);
+            w.write_copy(
+                CopyOp {
+                    src_addr: 0x1000,
+                    dst_addr: 0x2000,
+                    len_bytes: 256,
+                    kind: 1,
+                    flags: 0,
+                },
+                0,
+                &[],
+            );
+            w.write_sync_boundary(SyncBoundaryOp {
+                fence_value: 77,
+                queue_id: 0,
+                kind: SYNC_FENCE_SIGNAL,
+                flags: 0,
+                _pad: 0,
+            });
+        }
+        let mut compiled = CompiledFrame::default();
+        compile_worker_streams(&[s0, s1], &mut compiled);
+        assert_eq!(compiled.batches().len(), 1);
+        assert_eq!(compiled.batches()[0].draw_count, 1);
+        assert_eq!(compiled.batches()[0].copy_count, 1);
+        assert_eq!(compiled.batches()[0].signal_fence, Some(77));
+        assert_eq!(compiled.stats().coalesced_stream_joins, 1);
+
+        // Seal a stream on the worker arena and verify completed_fence drives O(1) recycle.
+        let mut s_seal = checkout_worker_stream(0, 0, 3);
+        PodStreamWriter::new(&mut s_seal).write_nop();
+        assert_eq!(seal_worker_stream(s_seal, 500), 1);
+        let before = with_worker_epoch_arena(|a| a.local_stats());
+        assert!(before.sealed_slots >= 1 || before.spill_slabs >= 1);
+        COMPLETED_FENCE.fetch_max(500, Ordering::Release);
+        let _ = checkout_worker_stream(0, 0, 4);
+        let after = with_worker_epoch_arena(|a| a.local_stats());
+        assert!(after.recycles > before.recycles);
     }
 }
