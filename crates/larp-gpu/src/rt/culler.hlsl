@@ -20,6 +20,8 @@
 //   bit 3 (8):  resolve `blas` via `blas_table` (`t1`) / `blas_copies` (`t2`)
 //   bit 4 (16): skip instances with zero BLAS VA
 //   bit 5 (32): skip instances with zero `InstanceMask` (`(id_mask >> 24) == 0`)
+//   bit 6 (64): preserve exact slot order (`out_idx = i`); inactive/culled/non-finite slots
+//               emit zeroed transforms with `InstanceMask = 0` and zero BLAS VA for fixed-NumDescs TLAS builds.
 
 cbuffer C : register(b0) {
     uint count;         // dword  0: slot high-water mark (`RetainedSoaScene::slot_len()`)
@@ -71,12 +73,15 @@ groupshared uint gs_group_base;
 [numthreads(64, 1, 1)]
 void main(uint3 dtid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
     uint i = dtid.x;
+    bool preserve_order = (cull_flags & 64u) != 0u;
     bool keep = false;
     bool missed = false;
     uint4 d0 = uint4(0u, 0u, 0u, 0u);
     uint4 d1 = uint4(0u, 0u, 0u, 0u);
     uint4 d2 = uint4(0u, 0u, 0u, 0u);
     uint4 d3 = uint4(0u, 0u, 0u, 0u);
+    uint inactive_id = 0u;
+    uint inactive_flags_sbt = 0u;
     uint copy_off = 0xFFFFFFFFu;
 
     if (i < count) {
@@ -85,6 +90,10 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
 
         uint2 blas = uint2(0u, 0u);
         uint id_mask = 0u;
+        if (preserve_order) {
+            inactive_id = soa_arena.Load(off_id_mask + 4u * i) & 0x00FFFFFFu;
+            inactive_flags_sbt = soa_arena.Load(off_flags_sbt + 4u * i) & 0x0FFFFFFFu;
+        }
         if (valid) {
             blas = soa_arena.Load2(off_blas + 8u * i);
             if ((cull_flags & 16u) != 0u && blas.x == 0u && blas.y == 0u) {
@@ -223,7 +232,7 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
     GroupMemoryBarrierWithGroupSync();
 
     if (keep) {
-        uint out_idx = gs_group_base + gs_scan[gtid] - 1u;
+        uint out_idx = preserve_order ? i : (gs_group_base + gs_scan[gtid] - 1u);
         if (out_idx < max_out) {
             uint at = 64u * out_idx;
             out_descs.Store4(at, d0);
@@ -232,6 +241,20 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
             out_descs.Store4(at + 48u, d3);
             if ((cull_flags & 4u) != 0u) {
                 out_copies.Store(4u * out_idx, copy_off);
+            }
+        } else {
+            uint dummy_o = 0u;
+            InterlockedAdd(out_counters[3], 1u, dummy_o);
+        }
+    } else if (preserve_order && i < count) {
+        if (i < max_out) {
+            uint at = 64u * i;
+            out_descs.Store4(at, uint4(0u, 0u, 0u, 0u));
+            out_descs.Store4(at + 16u, uint4(0u, 0u, 0u, 0u));
+            out_descs.Store4(at + 32u, uint4(0u, 0u, 0u, 0u));
+            out_descs.Store4(at + 48u, uint4(inactive_id, inactive_flags_sbt, 0u, 0u));
+            if ((cull_flags & 4u) != 0u) {
+                out_copies.Store(4u * i, 0xFFFFFFFFu);
             }
         } else {
             uint dummy_o = 0u;
