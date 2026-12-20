@@ -3802,6 +3802,21 @@ impl Shadow {
         })
     }
 
+    /// Opt-in gate (`LARP_SMALL_UPLOAD_SLAB=1`, default `0` for safe A/B) routing
+    /// small (`<= 48 KiB`) `Taken` ring `GPU_UPLOAD` allocations through the
+    /// zeroed 8 MiB `shadow::slab::alloc_direct()` pool (`V6-C2`).
+    fn small_upload_slab_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            Self::small_upload_slab_for(std::env::var("LARP_SMALL_UPLOAD_SLAB").ok().as_deref())
+        })
+    }
+
+    #[inline]
+    fn small_upload_slab_for(raw: Option<&str>) -> bool {
+        matches!(raw.map(str::trim), Some("1" | "true" | "TRUE" | "on" | "ON"))
+    }
+
     fn owned_copy(start: u64, len: u64, window: bool, taken_ring: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let taken = !window && crate::regions::in_taken(start as usize, len as usize);
@@ -3817,7 +3832,23 @@ impl Shadow {
             }
             buffer
         });
-        let direct_taken = if taken
+        let direct_taken_slab = if taken
+            && taken_ring
+            && pooled.is_none()
+            && !window
+            && readback.is_none()
+            && Self::taken_direct_enabled()
+            && Self::small_upload_slab_enabled()
+            && len > 0
+            && len <= slab::SMALL_UPLOAD_MAX_LEN
+            && slab::enabled()
+        {
+            slab::alloc_direct_zeroed(len)
+        } else {
+            None
+        };
+        let direct_taken = if direct_taken_slab.is_none()
+            && taken
             && taken_ring
             && pooled.is_none()
             && !window
@@ -3828,7 +3859,8 @@ impl Shadow {
         } else {
             None
         };
-        let sub = if direct_taken.is_none()
+        let sub = if direct_taken_slab.is_none()
+            && direct_taken.is_none()
             && pooled.is_none()
             && !window
             && readback.is_none()
@@ -3847,7 +3879,19 @@ impl Shadow {
         } else {
             None
         };
-        let (mut shadow, tracked_size) = if let Some((buffer, direct, zeroed)) = direct_taken {
+        let (mut shadow, tracked_size) = if let Some((buffer, direct, gpu, lease)) = direct_taken_slab {
+            let slot_len = lease.len;
+            let base = lease.base;
+            debug_assert!(base <= u32::MAX as u64 && slot_len <= u32::MAX as u64);
+            let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+            shadow.base = base as u32;
+            shadow.slot_len = slot_len as u32;
+            shadow.slab = Some(lease);
+            shadow.direct = direct;
+            shadow.unzeroed = false;
+            *shadow.direct_ready.get_mut() = false;
+            (shadow, slot_len)
+        } else if let Some((buffer, direct, zeroed)) = direct_taken {
             crate::host::name(&buffer, || {
                 format!("title memory {start:#x}+{len:#x}, taken ring (GPU_UPLOAD direct)")
             });
@@ -12544,6 +12588,9 @@ mod slab {
     /// Stage 3.5: Exact multiple of `ALIGN` (`64 * 1536 = 98,304 = 96 KiB`), doubling
     /// ReBAR direct-write slab coverage for title buffer objects with zero 64 KiB rounding waste.
     pub(super) const MAX_LEN: u64 = 96 << 10;
+    /// Cap for opt-in `LARP_SMALL_UPLOAD_SLAB=1` zeroed `Taken` ring `GPU_UPLOAD`
+    /// sub-allocations (`32 * 1536 = 49,152 = 48 KiB`, `V6-C2`).
+    pub(super) const SMALL_UPLOAD_MAX_LEN: u64 = 48 << 10;
 
     pub(super) fn enabled() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
@@ -12840,6 +12887,40 @@ mod slab {
         Some((buffer, data, gpu, Lease { slab: idx, direct: true, base: 0, len: slot }, true))
     }
 
+    /// Guarantees a `DIRECT_SLABS` slice is zero-initialized before handing it
+    /// to a caller expecting zeroed memory: virgin slices come from a zeroed
+    /// committed `GPU_UPLOAD` heap (`D3D12_HEAP_FLAG_NONE`), while recycled
+    /// slices from `free` are explicitly zeroed via the persistent mapping.
+    ///
+    /// # Safety
+    /// When `!virgin && !ptr.is_null()`, `ptr` must be valid for `len` writable bytes.
+    pub(super) unsafe fn ensure_direct_slice_zeroed(ptr: *mut u8, len: u64, virgin: bool) -> bool {
+        if virgin {
+            return true;
+        }
+        if ptr.is_null() {
+            return false;
+        }
+        // SAFETY: caller guarantees `ptr` points to `len` writable mapped bytes.
+        unsafe { std::ptr::write_bytes(ptr, 0, len as usize) };
+        true
+    }
+
+    /// Allocates a guaranteed-zeroed `<= 48 KiB` slice from the 8 MiB
+    /// `DIRECT_SLABS` `GPU_UPLOAD` pool (`LARP_SMALL_UPLOAD_SLAB=1`, `V6-C2`).
+    pub(super) fn alloc_direct_zeroed(len: u64) -> Option<(ID3D12Resource, *mut u8, u64, Lease)> {
+        if len == 0 || len > SMALL_UPLOAD_MAX_LEN {
+            return None;
+        }
+        let (buffer, ptr, gpu, lease, virgin) = alloc_direct(len)?;
+        // SAFETY: `alloc_direct` returns a slice valid for `lease.len` bytes.
+        if unsafe { !ensure_direct_slice_zeroed(ptr, lease.len, virgin) } {
+            drop(lease);
+            return None;
+        }
+        Some((buffer, ptr, gpu, lease))
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -12850,7 +12931,27 @@ mod slab {
                 assert_eq!(ALIGN % div, 0, "ALIGN={ALIGN} must divide by {div}");
             }
             assert_eq!(MAX_LEN % ALIGN, 0);
+            assert_eq!(SMALL_UPLOAD_MAX_LEN % ALIGN, 0);
             assert_eq!(SLAB_BYTES % 65536, 0);
+        }
+
+        #[test]
+        fn small_upload_slab_defaults_off_and_zeroes_recycled_slices() {
+            assert!(!super::super::Shadow::small_upload_slab_for(None));
+            assert!(!super::super::Shadow::small_upload_slab_for(Some("0")));
+            assert!(!super::super::Shadow::small_upload_slab_for(Some("off")));
+            assert!(super::super::Shadow::small_upload_slab_for(Some("1")));
+            assert!(super::super::Shadow::small_upload_slab_for(Some("true")));
+
+            // Virgin slice leaves bytes untouched (already zeroed by D3D12_HEAP_FLAG_NONE).
+            let mut buf = [0xA5u8; 64];
+            assert!(unsafe { ensure_direct_slice_zeroed(buf.as_mut_ptr(), 64, true) });
+            assert!(buf.iter().all(|&b| b == 0xA5));
+            // Recycled non-virgin slice MUST be zeroed before handing out.
+            assert!(unsafe { ensure_direct_slice_zeroed(buf.as_mut_ptr(), 64, false) });
+            assert!(buf.iter().all(|&b| b == 0));
+            // Null mapping on recycled slice fails closed instead of returning unzeroed memory.
+            assert!(!unsafe { ensure_direct_slice_zeroed(std::ptr::null_mut(), 64, false) });
         }
 
         #[test]
