@@ -155,6 +155,37 @@ pub(super) fn render_graph_split_on() -> bool {
     on
 }
 
+/// Whether `LARP_RG_ASYNC_OVERLAP` is enabled (strictly default OFF; `1`/`on`/`true`/`yes`
+/// enables dependency-driven async-compute overlap window classification in `RenderGraphDag`,
+/// solving the legacy per-dispatch fence ping-pong with single-fence contiguous windows).
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn rg_async_overlap_on() -> bool {
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("LARP_RG_ASYNC_OVERLAP").is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+            });
+            tracing::info!(
+                on,
+                "barriers: RenderGraph async-compute overlap classifier (LARP_RG_ASYNC_OVERLAP, V6-E2)"
+            );
+            on
+        })
+    }
+    let on = init();
+    STATE.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
 // ---- Telemetry (flushed every 30 s by `loom::second`) -----------------------
 
 pub(super) const C_GLOBALS_MERGED: usize = 0;
@@ -171,7 +202,10 @@ pub(super) const C_BATCHES_SAVED: usize = 10;
 pub(super) const C_RG_SPLITS_HOISTED: usize = 11;
 pub(super) const C_RG_SPLITS_BLOCKED: usize = 12;
 pub(super) const C_RG_OVERWRITE_PROVEN: usize = 13;
-const COUNTERS: usize = 14;
+pub(super) const C_RG_CROSS_LIST_NARROWED: usize = 14;
+pub(super) const C_RG_ASYNC_WINDOWS: usize = 15;
+pub(super) const C_RG_ASYNC_PASSES: usize = 16;
+const COUNTERS: usize = 17;
 
 static C: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
@@ -237,6 +271,9 @@ pub(super) fn report(frames: f64) {
         rg_splits_hoisted = format_args!("{:.1}", vals[C_RG_SPLITS_HOISTED]),
         rg_splits_blocked = format_args!("{:.1}", vals[C_RG_SPLITS_BLOCKED]),
         rg_overwrite_proven = format_args!("{:.1}", vals[C_RG_OVERWRITE_PROVEN]),
+        rg_cross_list_narrowed = format_args!("{:.1}", vals[C_RG_CROSS_LIST_NARROWED]),
+        rg_async_windows = format_args!("{:.1}", vals[C_RG_ASYNC_WINDOWS]),
+        rg_async_passes = format_args!("{:.1}", vals[C_RG_ASYNC_PASSES]),
         batches_saved = format_args!("{:.1}", vals[C_BATCHES_SAVED]),
         "barriers: LARP_BARRIER_GRAPH per frame over the last 30 s"
     );
@@ -1622,10 +1659,206 @@ fn tex_conflicts_with_batch(
     false
 }
 
+/// Validates that both sides of a `SYNC_SPLIT` Begin/End half satisfy D3D12's
+/// bidirectional [`super::pair_legal`] invariant (never weakening `pair_legal`).
+#[inline(always)]
+fn split_pair_legal(begin: Texture, end: Texture) -> bool {
+    begin.sync[1] == SYNC_SPLIT
+        && end.sync[0] == SYNC_SPLIT
+        && begin.layout[0] != LAYOUT_UNDEFINED
+        && begin.layout[1] != LAYOUT_UNDEFINED
+        && super::pair_legal(begin.sync[0], begin.access[0], begin.layout[0])
+        && super::pair_legal(begin.sync[1], begin.access[1], begin.layout[1])
+        && super::pair_legal(end.sync[0], end.access[0], end.layout[0])
+        && super::pair_legal(end.sync[1], end.access[1], end.layout[1])
+}
+
+/// Last known cross-list texture state carried across consecutive lists/batches (`V6-E2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CrossListEntry {
+    pub(crate) layout: u32,
+    pub(crate) sync_after: u32,
+    pub(crate) access_after: u32,
+    pub(crate) is_compute: bool,
+    pub(crate) span: Span,
+    pub(crate) frame: u64,
+}
+
+const MAX_CROSS_LIST_ENTRIES: usize = 4096;
+
+/// Tracks exact `(layout, sync_after, access_after, queue, span, frame)` state across
+/// consecutive barrier batches/lists (`V6-E2`).
+///
+/// Two concrete jobs:
+/// 1. Supplies exact zero-COM same-frame `fast_resource_backing_span` entries (including
+///    dedicated `COMMITTED_SPACE_BIT` textures) to [`apply_split_hoists_with`] so
+///    non-pooled committed textures are no longer falsely blocked as `None`-aliased.
+///    Live `discard_zero::pooled_span_from_raw` is always consulted first so pooled
+///    address reuse can never suffer ABA.
+/// 2. Carries exact prior `(layout, sync_after, access_after, queue)` across back-to-back
+///    barrier-only batches inside [`record_batches`], narrowing cold `SYNC_ALL` `sync[0]`
+///    ONLY when zero GPU draws/dispatches intervened and bidirectional `pair_legal()` holds.
+#[derive(Default)]
+pub(crate) struct CrossListResourceState {
+    entries: crate::host::FastMap<(usize, [u32; 6]), CrossListEntry>,
+    spans: crate::host::FastMap<usize, (u64, Span)>,
+    last_frame: u64,
+}
+
+impl CrossListResourceState {
+    fn maybe_rotate_frame(&mut self, frame: u64) {
+        if frame != 0 && self.last_frame != frame {
+            let cutoff = frame.saturating_sub(1);
+            self.spans.retain(|_, (f, _)| *f >= cutoff);
+            self.entries.retain(|_, e| e.frame >= cutoff);
+            self.last_frame = frame;
+        }
+        if self.spans.len() > MAX_CROSS_LIST_ENTRIES {
+            self.spans.clear();
+        }
+        if self.entries.len() > MAX_CROSS_LIST_ENTRIES {
+            self.entries.clear();
+        }
+    }
+
+    /// Records zero-COM backing spans already computed in `barriers.rs` for this frame.
+    pub(crate) fn note_spans(&mut self, frame: u64, res_spans: &[(usize, Span)]) {
+        if res_spans.is_empty() {
+            return;
+        }
+        self.maybe_rotate_frame(frame);
+        for &(res, span) in res_spans {
+            if res != 0 && span.is_some() {
+                self.spans.insert(res, (frame, span));
+            }
+        }
+    }
+
+    #[inline]
+    fn span_of_parts(spans: &crate::host::FastMap<usize, (u64, Span)>, frame: u64, res_raw: *mut core::ffi::c_void) -> Span {
+        if let Some(live) = super::discard_zero::pooled_span_from_raw(res_raw) {
+            return Some(live);
+        }
+        let key = res_raw as usize;
+        let &(rec_frame, span) = spans.get(&key)?;
+        if frame == 0 || rec_frame + 1 >= frame {
+            span
+        } else {
+            None
+        }
+    }
+
+    /// Looks up the backing span for `res_raw`, preferring live `poolheap` lookup first
+    /// (preventing ABA for pooled textures) and accepting cached committed spans only from
+    /// the current/previous frame (immune to fenced retirement reuse).
+    #[inline]
+    pub(crate) fn span_of(&self, frame: u64, res_raw: *mut core::ffi::c_void) -> Span {
+        Self::span_of_parts(&self.spans, frame, res_raw)
+    }
+
+    /// Pure lookup helper used in tests without touching live `poolheap` globals.
+    #[cfg(test)]
+    pub(crate) fn cached_span_of(&self, frame: u64, res_raw: usize) -> Span {
+        let &(rec_frame, span) = self.spans.get(&res_raw)?;
+        (frame == 0 || rec_frame + 1 >= frame).then_some(span).flatten()
+    }
+
+    /// Clears tracked handoff state (e.g. after a global `FULL` barrier or queue switch).
+    pub(crate) fn clear_entries(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Narrows cold `SYNC_ALL` `sync[0]` on textures inside a back-to-back barrier-only batch
+    /// (`no_intervening_work == true`) when prior state on the same queue matches exact
+    /// `(layout, access)` and passes bidirectional [`super::pair_legal`], then updates state.
+    pub(crate) fn handoff_batch(
+        &mut self,
+        frame: u64,
+        is_compute: bool,
+        no_intervening_work: bool,
+        globals: &[Global],
+        textures: &mut [Texture],
+    ) -> u64 {
+        self.maybe_rotate_frame(frame);
+        if !globals.is_empty() {
+            // A global barrier resets per-resource exact producer knowledge.
+            self.entries.clear();
+            return 0;
+        }
+        let mut narrowed = 0u64;
+        for t in textures.iter_mut() {
+            let res = t.resource as usize;
+            if res == 0 {
+                continue;
+            }
+            let key = (res, t.sub);
+            if no_intervening_work
+                && !has_split(t.sync)
+                && t.flags == 0
+                && !t.discards_contents()
+                && t.sync[0] == SYNC_ALL
+                && t.layout[0] != LAYOUT_UNDEFINED
+                && t.access[0] != ACCESS_COMMON
+                && t.access[0] != ACCESS_NO_ACCESS
+                && !is_compute_queue_layout(t.layout[0])
+                && let Some(prev) = self.entries.get(&key).copied()
+                && prev.is_compute == is_compute
+                && prev.layout == t.layout[0]
+                && prev.access_after == t.access[0]
+                && prev.sync_after != SYNC_NONE
+                && prev.sync_after != SYNC_SPLIT
+                && prev.sync_after != SYNC_ALL
+                && super::pair_legal(prev.sync_after, t.access[0], t.layout[0])
+            {
+                t.sync[0] = prev.sync_after;
+                narrowed += 1;
+            }
+            if t.sync[1] == SYNC_SPLIT || t.layout[1] == LAYOUT_UNDEFINED {
+                self.entries.remove(&key);
+            } else {
+                let span = Self::span_of_parts(&self.spans, frame, t.resource);
+                if span.is_some() {
+                    self.spans.entry(res).or_insert((frame, span));
+                }
+                self.entries.insert(
+                    key,
+                    CrossListEntry {
+                        layout: t.layout[1],
+                        sync_after: t.sync[1],
+                        access_after: t.access[1],
+                        is_compute,
+                        span,
+                        frame,
+                    },
+                );
+            }
+        }
+        narrowed
+    }
+}
+
+static CROSS_LIST_STATE: std::sync::Mutex<Option<CrossListResourceState>> =
+    std::sync::Mutex::new(None);
+
+/// Records same-frame zero-COM backing spans computed in `barriers.rs` so
+/// [`record_batches`] can split-hoist dedicated committed textures accurately
+/// without falsely treating them as `None`-aliased.
+pub(super) fn note_resource_spans(res_spans: &[(usize, Span)]) {
+    if res_spans.is_empty() {
+        return;
+    }
+    let frame = crate::frame::current();
+    let mut guard = CROSS_LIST_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_or_insert_with(CrossListResourceState::default)
+        .note_spans(frame, res_spans);
+}
+
 /// Plans AND applies alias-safe `SYNC_SPLIT` Begin/End placements directly into
 /// coalesced `batches` (fixing the V6-E2 phantom DAG bug where `plan_split_hoists`
-/// results were discarded while incrementing `C_RG_SPLITS_HOISTED`). Returns
-/// `(applied_hoists, blocked)` for accurate telemetry matching emitted batches.
+/// results were discarded while incrementing `C_RG_SPLITS_HOISTED`). Every emitted
+/// Begin and End half is validated through bidirectional [`super::pair_legal`].
+/// Returns `(applied_hoists, blocked)` for accurate telemetry matching emitted batches.
 fn apply_split_hoists_with(
     scratch: &mut RecordBatchesScratch,
     span_of: impl Fn(*mut core::ffi::c_void) -> Span,
@@ -1687,6 +1920,8 @@ fn apply_split_hoists_with(
                 || t.discards_contents()
                 || t.access[0] == ACCESS_NO_ACCESS
                 || t.access[1] == ACCESS_NO_ACCESS
+                || t.layout[0] == LAYOUT_UNDEFINED
+                || t.layout[1] == LAYOUT_UNDEFINED
                 || is_compute_queue_layout(t.layout[0])
                 || is_compute_queue_layout(t.layout[1])
                 || t.resource.is_null()
@@ -1725,8 +1960,7 @@ fn apply_split_hoists_with(
         };
         if !(p.hoisted
             && p.barrier_idx < targets.len()
-            && p.begin.sync[1] == SYNC_SPLIT
-            && end.sync[0] == SYNC_SPLIT)
+            && split_pair_legal(p.begin, end))
         {
             blocked += 1;
             continue;
@@ -1820,10 +2054,29 @@ pub(super) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batc
         let is_compute = crate::queues::compute_queue()
             && unsafe { list7.GetType() }
                 == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
-        let (hoisted, blocked) = if render_graph_split_on() && rs.merged_len >= 3 && !is_compute {
-            apply_split_hoists_with(rs, super::discard_zero::pooled_span_from_raw)
-        } else {
-            (0, 0)
+        let frame = crate::frame::current();
+        let (hoisted, blocked, cross_narrowed) = {
+            let mut guard = CROSS_LIST_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let xstate = guard.get_or_insert_with(CrossListResourceState::default);
+            // Cross-list state handoff runs strictly across back-to-back barrier-only
+            // batches inside this single `record_batches` call (zero draws/dispatches between).
+            let mut narrow_sum = 0u64;
+            xstate.clear_entries();
+            for m in &mut rs.merged[..rs.merged_len] {
+                narrow_sum += xstate.handoff_batch(
+                    frame,
+                    is_compute,
+                    true,
+                    &m.globals,
+                    &mut m.textures,
+                );
+            }
+            let (h, b) = if render_graph_split_on() && rs.merged_len >= 3 && !is_compute {
+                apply_split_hoists_with(rs, |raw| xstate.span_of(frame, raw))
+            } else {
+                (0, 0)
+            };
+            (h, b, narrow_sum)
         };
         for m in &rs.merged[..rs.merged_len] {
             super::record(list7, &m.globals, &m.buffers, &m.textures);
@@ -1831,6 +2084,7 @@ pub(super) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batc
         count(C_RG_SPLITS_HOISTED, hoisted);
         count(C_SPLITS_KEPT, hoisted);
         count(C_RG_SPLITS_BLOCKED, blocked);
+        count(C_RG_CROSS_LIST_NARROWED, cross_narrowed);
         count(C_BATCHES_SAVED, batches.len().saturating_sub(rs.merged_len) as u64);
     });
 }
@@ -1979,6 +2233,8 @@ pub(super) fn can_split_across(
         || tex.sync[1] == SYNC_NONE
         || tex.access[0] == ACCESS_NO_ACCESS
         || tex.access[1] == ACCESS_NO_ACCESS
+        || tex.layout[0] == LAYOUT_UNDEFINED
+        || tex.layout[1] == LAYOUT_UNDEFINED
         || (tex.sync[1] & !SPLIT_GFX_ONLY_AFTER) != 0
         || is_compute_queue_layout(tex.layout[0])
         || is_compute_queue_layout(tex.layout[1])
@@ -2156,6 +2412,10 @@ pub(super) fn hoist_split_textures_for_dispatch(
             continue;
         }
         let (begin, end) = hoist_split_pair(t);
+        if !split_pair_legal(begin, end) {
+            blocked += 1;
+            continue;
+        }
         textures[i] = begin;
         *split_tex_bloom |= ptr_bloom(t.resource);
         split_texs.push(end);
@@ -2239,6 +2499,9 @@ pub(crate) struct PassNode {
 /// - `no_depth_stencil_reject`: depth/stencil test cannot reject pixels
 /// - `no_shader_discard`: pixel shader contains no `discard`/clip/early-out kill
 /// - `fullscreen_or_title_clear`: fullscreen opaque draw or explicit title clear
+/// - `single_sample`: MSAA sample count is `1` (Ampere DCC/MSAA safety)
+/// - `full_plane_coverage`: covers all planes of dual-plane depth+stencil formats
+/// - `no_partial_load`: does not observe/load prior texels (no RMW/partial load)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FullOverwriteProof {
     pub(crate) resource: usize,
@@ -2249,6 +2512,9 @@ pub(crate) struct FullOverwriteProof {
     pub(crate) no_depth_stencil_reject: bool,
     pub(crate) no_shader_discard: bool,
     pub(crate) fullscreen_or_title_clear: bool,
+    pub(crate) single_sample: bool,
+    pub(crate) full_plane_coverage: bool,
+    pub(crate) no_partial_load: bool,
 }
 
 impl FullOverwriteProof {
@@ -2266,12 +2532,15 @@ impl FullOverwriteProof {
             no_depth_stencil_reject: true,
             no_shader_discard: true,
             fullscreen_or_title_clear: true,
+            single_sample: true,
+            full_plane_coverage: true,
+            no_partial_load: true,
         }
     }
 
     /// Constructs a verified full-overwrite proof for a fullscreen opaque draw
     /// with full viewport/scissor, full channel mask, no depth/stencil rejection,
-    /// and no shader discard.
+    /// no shader discard, single-sample, full plane coverage, and no partial load.
     #[allow(dead_code)]
     #[inline]
     pub(crate) const fn fullscreen_opaque(resource: usize, sub: [u32; 6], extent: (u32, u32)) -> Self {
@@ -2284,12 +2553,47 @@ impl FullOverwriteProof {
             no_depth_stencil_reject: true,
             no_shader_discard: true,
             fullscreen_or_title_clear: true,
+            single_sample: true,
+            full_plane_coverage: true,
+            no_partial_load: true,
         }
     }
 
     /// Fail-closed constructor for a `ClearRenderTargetView` / `ClearDepthStencilView`
     /// call (`list.rs:5668`, `list.rs:5772`): rejects null resources, zero extents,
-    /// partial clear rectangles, and partial channel/plane clears.
+    /// partial clear rectangles, partial channel/plane clears, MSAA, dual-plane
+    /// depth+stencil partial-plane selectors, and partial loads.
+    #[allow(dead_code)]
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) const fn from_clear_rects_checked(
+        resource: usize,
+        dxgi_fmt: u32,
+        sub: [u32; 6],
+        extent: (u32, u32),
+        samples: u32,
+        num_rects: usize,
+        rects_cover_full: bool,
+        full_channels_or_planes: bool,
+        no_partial_load: bool,
+    ) -> Option<Self> {
+        let full_plane_coverage = super::discard_zero::sub_covers_all_planes(dxgi_fmt, sub);
+        if resource == 0
+            || extent.0 == 0
+            || extent.1 == 0
+            || samples != 1
+            || !full_channels_or_planes
+            || !full_plane_coverage
+            || !no_partial_load
+            || (num_rects > 0 && !rects_cover_full)
+        {
+            return None;
+        }
+        Some(Self::title_clear(resource, sub, extent))
+    }
+
+    /// Fail-closed constructor for a `ClearRenderTargetView` / `ClearDepthStencilView`
+    /// call when sample count is already verified single-sample and format is color.
     #[allow(dead_code)]
     #[inline]
     pub(crate) const fn from_clear_rects(
@@ -2300,15 +2604,58 @@ impl FullOverwriteProof {
         rects_cover_full: bool,
         full_channels_or_planes: bool,
     ) -> Option<Self> {
+        Self::from_clear_rects_checked(
+            resource,
+            0,
+            sub,
+            extent,
+            1,
+            num_rects,
+            rects_cover_full,
+            full_channels_or_planes,
+            true,
+        )
+    }
+
+    /// Full Ampere DCC/HiZ fail-closed constructor for a draw pass (`draw.rs`):
+    /// rejects partial viewport/scissor, blending, masked `color_write_mask != 0xF`,
+    /// depth/stencil rejection, pixel-shader discard, non-fullscreen draws, MSAA
+    /// (`samples != 1`), dual-plane depth+stencil partial-plane coverage, partial
+    /// loads, zero extents, or null resources.
+    #[allow(dead_code)]
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) const fn from_rt_overwrite_candidate(
+        resource: usize,
+        dxgi_fmt: u32,
+        sub: [u32; 6],
+        extent: (u32, u32),
+        samples: u32,
+        full_viewport_scissor: bool,
+        blend_enabled: bool,
+        color_write_mask: u8,
+        no_depth_stencil_reject: bool,
+        no_shader_discard: bool,
+        is_fullscreen: bool,
+        no_partial_load: bool,
+    ) -> Option<Self> {
+        let full_plane_coverage = super::discard_zero::sub_covers_all_planes(dxgi_fmt, sub);
         if resource == 0
             || extent.0 == 0
             || extent.1 == 0
-            || !full_channels_or_planes
-            || (num_rects > 0 && !rects_cover_full)
+            || samples != 1
+            || !full_viewport_scissor
+            || blend_enabled
+            || color_write_mask != 0xF
+            || !no_depth_stencil_reject
+            || !no_shader_discard
+            || !is_fullscreen
+            || !full_plane_coverage
+            || !no_partial_load
         {
             return None;
         }
-        Some(Self::title_clear(resource, sub, extent))
+        Some(Self::fullscreen_opaque(resource, sub, extent))
     }
 
     /// Fail-closed constructor for a draw pass (`draw.rs`): rejects partial
@@ -2329,19 +2676,20 @@ impl FullOverwriteProof {
         no_shader_discard: bool,
         is_fullscreen: bool,
     ) -> Option<Self> {
-        if resource == 0
-            || extent.0 == 0
-            || extent.1 == 0
-            || !full_viewport_scissor
-            || blend_enabled
-            || color_write_mask != 0xF
-            || !no_depth_stencil_reject
-            || !no_shader_discard
-            || !is_fullscreen
-        {
-            return None;
-        }
-        Some(Self::fullscreen_opaque(resource, sub, extent))
+        Self::from_rt_overwrite_candidate(
+            resource,
+            0,
+            sub,
+            extent,
+            1,
+            full_viewport_scissor,
+            blend_enabled,
+            color_write_mask,
+            no_depth_stencil_reject,
+            no_shader_discard,
+            is_fullscreen,
+            true,
+        )
     }
 
     /// True iff every conservative full-coverage overwrite guard holds.
@@ -2355,6 +2703,9 @@ impl FullOverwriteProof {
             && self.no_depth_stencil_reject
             && self.no_shader_discard
             && self.fullscreen_or_title_clear
+            && self.single_sample
+            && self.full_plane_coverage
+            && self.no_partial_load
     }
 }
 
@@ -2376,6 +2727,284 @@ pub(crate) struct DiscardAcquisition {
     pub(crate) class: super::discard_zero::Class,
     pub(crate) samples: u32,
     pub(crate) clear_color_is_zero: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingDiscard {
+    dep: ResourceDep,
+    class: super::discard_zero::Class,
+    samples: u32,
+    clear_color_is_zero: bool,
+    full_plane_coverage: bool,
+}
+
+const MAX_PENDING_DISCARDS: usize = 256;
+
+/// Live per-process fail-closed tracker connecting `barriers.rs::texture_aliased`
+/// discard acquisitions with verified [`FullOverwriteProof`]s via
+/// [`RenderGraphDag::try_evaluate_discard_elisions`] (`V6-E2`, gated strictly on
+/// `LARP_DAG_OVERWRITE_ELIDE=1`).
+#[derive(Default)]
+pub(crate) struct DiscardOverwriteTracker {
+    pending: Vec<PendingDiscard>,
+}
+
+impl DiscardOverwriteTracker {
+    pub(crate) fn note_acquisition(
+        &mut self,
+        dep: ResourceDep,
+        class: super::discard_zero::Class,
+        samples: u32,
+        clear_color_is_zero: bool,
+        full_plane_coverage: bool,
+    ) {
+        if self.pending.len() >= MAX_PENDING_DISCARDS {
+            // Overflow: flush oldest fail-closed (escaping acquisition taints class).
+            let evicted = self.pending.remove(0);
+            super::discard_zero::note_dag_rt_overwrite(evicted.class, false);
+        }
+        // Replacing an unresolved discard on the same overlapping dep taints the prior one.
+        let mut i = 0;
+        while i < self.pending.len() {
+            if self.pending[i].dep.conflicts_with(dep) {
+                let old = self.pending.swap_remove(i);
+                super::discard_zero::note_dag_rt_overwrite(old.class, false);
+            } else {
+                i += 1;
+            }
+        }
+        self.pending.push(PendingDiscard {
+            dep,
+            class,
+            samples,
+            clear_color_is_zero,
+            full_plane_coverage,
+        });
+    }
+
+    pub(crate) fn apply_proof(&mut self, proof: FullOverwriteProof) -> usize {
+        let mut proven_n = 0usize;
+        let mut i = 0;
+        while i < self.pending.len() {
+            let p = self.pending[i];
+            if p.dep.resource == proof.resource
+                && ResourceRange::TextureSub(proof.sub).overlaps(p.dep.range)
+            {
+                let item = self.pending.swap_remove(i);
+                let mut dag = RenderGraphDag::default();
+                let a = dag.add_pass(
+                    PassKind::BarrierPass,
+                    &[PassAccess { dep: item.dep, kind: PassAccessKind::DiscardWrite }],
+                );
+                let w = dag.add_pass(
+                    PassKind::RenderPass,
+                    &[PassAccess { dep: item.dep, kind: PassAccessKind::Write }],
+                );
+                if item.full_plane_coverage {
+                    dag.add_full_overwrite(w, proof);
+                }
+                let acq = DiscardAcquisition {
+                    acq_pass: a,
+                    dep: item.dep,
+                    class: item.class,
+                    samples: item.samples,
+                    clear_color_is_zero: item.clear_color_is_zero,
+                };
+                proven_n += dag.evaluate_discard_elisions(&[acq]);
+            } else {
+                i += 1;
+            }
+        }
+        proven_n
+    }
+
+    /// Evaluates any pending acquisitions touched by `textures` without a prior
+    /// [`FullOverwriteProof`] (read transition, partial write, or overlapping alias),
+    /// permanently tainting unproven classes fail-closed.
+    pub(crate) fn observe_barriers(
+        &mut self,
+        textures: &[Texture],
+        res_spans: &[(usize, Span)],
+    ) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        while i < self.pending.len() {
+            let item = self.pending[i];
+            let invalidated = textures.iter().any(|t| {
+                if t.resource.is_null() {
+                    return false;
+                }
+                let t_span = lookup_tex_span(t.resource, res_spans);
+                let t_dep = ResourceDep::texture(t.resource as usize, t.sub, t_span);
+                let is_fresh_discard = t.discards_contents() || t.flags != 0;
+                if is_fresh_discard && t.resource as usize == item.dep.resource && t.sub == match item.dep.range { ResourceRange::TextureSub(s) => s, _ => [0; 6] } {
+                    // Wait: skip self-match from the very same barrier call that registered `item`.
+                    return false;
+                }
+                if !item.dep.conflicts_with(t_dep) {
+                    return false;
+                }
+                // Any read layout, alias overlap, or subsequent transition before proof taints fail-closed.
+                let is_read_or_copy = matches!(
+                    t.layout[1],
+                    LAYOUT_SHADER_RESOURCE
+                        | LAYOUT_GENERIC_READ
+                        | LAYOUT_COPY_SOURCE
+                        | LAYOUT_DEPTH_STENCIL_READ
+                        | LAYOUT_DIRECT_SHADER_RESOURCE
+                        | LAYOUT_DIRECT_GENERIC_READ
+                        | LAYOUT_DIRECT_COPY_SOURCE
+                        | LAYOUT_COMPUTE_SHADER_RESOURCE
+                        | LAYOUT_COMPUTE_GENERIC_READ
+                        | LAYOUT_COMPUTE_COPY_SOURCE
+                );
+                is_read_or_copy || t.resource as usize != item.dep.resource
+            });
+            if invalidated {
+                let old = self.pending.swap_remove(i);
+                let mut dag = RenderGraphDag::default();
+                let a = dag.add_pass(
+                    PassKind::BarrierPass,
+                    &[PassAccess { dep: old.dep, kind: PassAccessKind::DiscardWrite }],
+                );
+                let acq = DiscardAcquisition {
+                    acq_pass: a,
+                    dep: old.dep,
+                    class: old.class,
+                    samples: old.samples,
+                    clear_color_is_zero: old.clear_color_is_zero,
+                };
+                // Escaping/read-before-proof evaluation returns 0 and taints `old.class`.
+                dag.evaluate_discard_elisions(&[acq]);
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+static DISCARD_TRACKER: std::sync::Mutex<Option<DiscardOverwriteTracker>> =
+    std::sync::Mutex::new(None);
+
+/// Registers a discarded RT acquisition from `barriers.rs::texture_aliased` when
+/// opt-in `LARP_DAG_OVERWRITE_ELIDE=1` is enabled (1 relaxed atomic load when OFF).
+#[inline]
+pub(super) fn note_discard_acquisition(
+    host_tex: &crate::resource::HostTexture,
+    sub: [u32; 6],
+    layout_after: u32,
+    non_zero_clear: bool,
+) {
+    if !super::discard_zero::dag_overwrite_elide_enabled() {
+        return;
+    }
+    let (_, format, _, samples, _, _) = host_tex.desc_meta();
+    let res = host_tex.texture.as_raw() as usize;
+    let span = super::discard_zero::resource_span(host_tex, sub);
+    let dep = ResourceDep::texture(res, sub, span);
+    let class = super::discard_zero::class_of(host_tex, layout_after);
+    let full_plane_coverage = super::discard_zero::sub_covers_all_planes(format as u32, sub);
+    let mut guard = DISCARD_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_or_insert_with(DiscardOverwriteTracker::default)
+        .note_acquisition(dep, class, samples.max(1), !non_zero_clear, full_plane_coverage);
+}
+
+/// Evaluates pending discard acquisitions against incoming texture barriers when
+/// opt-in `LARP_DAG_OVERWRITE_ELIDE=1` is active (1 relaxed atomic load when OFF).
+#[inline]
+pub(super) fn observe_discard_barriers(textures: &[Texture], res_spans: &[(usize, Span)]) {
+    if !super::discard_zero::dag_overwrite_elide_enabled() || textures.is_empty() {
+        return;
+    }
+    let mut guard = DISCARD_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(tracker) = guard.as_mut() {
+        tracker.observe_barriers(textures, res_spans);
+    }
+}
+
+/// Feeds a verified title clear [`FullOverwriteProof`] into the live discard tracker
+/// (ready for `list.rs::clear_rtv_on` / `clear_dsv_on` hookup; no-op when `LARP_DAG_OVERWRITE_ELIDE=0`).
+#[allow(dead_code)]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_full_overwrite_clear(
+    resource: usize,
+    dxgi_fmt: u32,
+    sub: [u32; 6],
+    extent: (u32, u32),
+    samples: u32,
+    num_rects: usize,
+    rects_cover_full: bool,
+    full_channels_or_planes: bool,
+    no_partial_load: bool,
+) -> usize {
+    if !super::discard_zero::dag_overwrite_elide_enabled() {
+        return 0;
+    }
+    let Some(proof) = FullOverwriteProof::from_clear_rects_checked(
+        resource,
+        dxgi_fmt,
+        sub,
+        extent,
+        samples,
+        num_rects,
+        rects_cover_full,
+        full_channels_or_planes,
+        no_partial_load,
+    ) else {
+        return 0;
+    };
+    let mut guard = DISCARD_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_or_insert_with(DiscardOverwriteTracker::default)
+        .apply_proof(proof)
+}
+
+/// Feeds a verified fullscreen opaque draw [`FullOverwriteProof`] into the live discard tracker
+/// (ready for `pipeline.rs`/`draw.rs` full draw-state bits; no-op when `LARP_DAG_OVERWRITE_ELIDE=0`).
+#[allow(dead_code)]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_full_overwrite_draw(
+    resource: usize,
+    dxgi_fmt: u32,
+    sub: [u32; 6],
+    extent: (u32, u32),
+    samples: u32,
+    full_viewport_scissor: bool,
+    blend_enabled: bool,
+    color_write_mask: u8,
+    no_depth_stencil_reject: bool,
+    no_shader_discard: bool,
+    is_fullscreen: bool,
+    no_partial_load: bool,
+) -> usize {
+    if !super::discard_zero::dag_overwrite_elide_enabled() {
+        return 0;
+    }
+    let Some(proof) = FullOverwriteProof::from_rt_overwrite_candidate(
+        resource,
+        dxgi_fmt,
+        sub,
+        extent,
+        samples,
+        full_viewport_scissor,
+        blend_enabled,
+        color_write_mask,
+        no_depth_stencil_reject,
+        no_shader_discard,
+        is_fullscreen,
+        no_partial_load,
+    ) else {
+        return 0;
+    };
+    let mut guard = DISCARD_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_or_insert_with(DiscardOverwriteTracker::default)
+        .apply_proof(proof)
 }
 
 /// Reusable pass-level RenderGraph DAG (`V5-D3`) tracking exact
@@ -2625,6 +3254,157 @@ impl RenderGraphDag {
         }
         out
     }
+}
+
+// ---- Dependency-Driven Async Compute Overlap Classifier (V6-E2) -------------
+
+/// Per-pass eligibility classification produced by [`classify_async_compute_batches`].
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AsyncPassVerdict {
+    /// Non-compute pass (graphics/copy/raytrace/barrier) — stays on Direct queue.
+    Direct,
+    /// Compute or RT-build pass that conflicts with graphics work (RAW/WAW/WAR,
+    /// overlapping poolheap alias, unknown backing span, or discard write).
+    BlockedConflict,
+    /// Compute or RT-build pass independent of graphics work, but isolated below
+    /// `min_independent_passes` so fork/join fence cost would outweigh overlap.
+    BlockedFenceAmortization,
+    /// Genuinely graphics-independent compute/RT-build pass grouped into a maximal
+    /// single-fence [`AsyncWindow`].
+    AsyncEligible { window_idx: usize },
+}
+
+/// One maximal contiguous window of graphics-independent compute/RT-build passes
+/// batched under a **single** fork fence + **single** join fence (eliminating the
+/// per-dispatch fence ping-pong behind legacy `LARP_ASYNC_COMPUTE=1`'s `-0.8 FPS`).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AsyncWindow {
+    pub(crate) first_pass: usize,
+    pub(crate) last_pass: usize,
+    pub(crate) pass_count: usize,
+    /// Single Direct -> Async fork fence placed immediately before `first_pass`.
+    pub(crate) wait_before_fence: bool,
+    /// Single Async -> Direct join fence placed immediately after `last_pass`.
+    pub(crate) signal_after_fence: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AsyncOverlapPlan {
+    pub(crate) verdicts: Vec<AsyncPassVerdict>,
+    pub(crate) windows: Vec<AsyncWindow>,
+    pub(crate) async_pass_count: usize,
+}
+
+/// True iff compute access `c_acc` can safely run asynchronously alongside `g_acc`:
+/// - Any unknown backing span (`None`) fails closed.
+/// - Overlapping `(resource, subresource/byte_range, poolheap_span)` where either
+///   side writes or discards (RAW / WAW / WAR) conflicts.
+/// - Disjoint resources or pure Read-Read pairs do NOT conflict.
+#[inline]
+fn async_access_conflicts(c_acc: PassAccess, g_acc: PassAccess) -> bool {
+    if c_acc.dep.span.is_none() || g_acc.dep.span.is_none() {
+        return true;
+    }
+    if !c_acc.dep.conflicts_with(g_acc.dep) {
+        return false;
+    }
+    !(c_acc.kind == PassAccessKind::Read && g_acc.kind == PassAccessKind::Read)
+}
+
+/// Classifies compute/RT-build passes in `dag` against all graphics/copy/raytrace
+/// passes in the frame window (`V6-E2`, gated by `LARP_RG_ASYNC_OVERLAP=1`).
+///
+/// Groups contiguous independent compute/RT-build batches into single-fence
+/// [`AsyncWindow`]s containing at least `min_independent_passes` passes so fence
+/// ping-pong never turns overlap net-negative.
+#[allow(dead_code)]
+pub(crate) fn classify_async_compute_batches(
+    dag: &RenderGraphDag,
+    min_independent_passes: usize,
+) -> AsyncOverlapPlan {
+    let n = dag.passes.len();
+    let min_run = min_independent_passes.max(1);
+    let mut verdicts = vec![AsyncPassVerdict::Direct; n];
+    let mut raw_eligible = vec![false; n];
+
+    // Collect every non-async (Direct-queue) pass index once.
+    let direct_passes: Vec<usize> = (0..n)
+        .filter(|&i| {
+            !matches!(
+                dag.passes[i].kind,
+                PassKind::ComputePass | PassKind::RtBuildPass
+            )
+        })
+        .collect();
+
+    for (i, node) in dag.passes.iter().enumerate() {
+        if !matches!(node.kind, PassKind::ComputePass | PassKind::RtBuildPass) {
+            continue;
+        }
+        let accs = dag.pass_accesses(i);
+        if node.has_discard || accs.is_empty() {
+            verdicts[i] = AsyncPassVerdict::BlockedConflict;
+            continue;
+        }
+        // Fail closed on any access with unknown backing span or conflict with ANY
+        // graphics/copy/raytrace/barrier pass in this DAG window.
+        let conflicts = accs.iter().any(|&ca| ca.dep.span.is_none())
+            || direct_passes.iter().any(|&di| {
+                dag.pass_accesses(di)
+                    .iter()
+                    .any(|&da| accs.iter().any(|&ca| async_access_conflicts(ca, da)))
+            });
+        if conflicts {
+            verdicts[i] = AsyncPassVerdict::BlockedConflict;
+        } else {
+            raw_eligible[i] = true;
+        }
+    }
+
+    // Batch contiguous `raw_eligible` runs into single-fence windows (ignoring
+    // runs shorter than `min_run` to eliminate fence ping-pong!).
+    let mut windows = Vec::new();
+    let mut async_pass_count = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        if !raw_eligible[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < n && raw_eligible[i] {
+            i += 1;
+        }
+        let end = i - 1;
+        let len = end - start + 1;
+        if len < min_run {
+            for v in &mut verdicts[start..=end] {
+                *v = AsyncPassVerdict::BlockedFenceAmortization;
+            }
+            continue;
+        }
+        let window_idx = windows.len();
+        windows.push(AsyncWindow {
+            first_pass: start,
+            last_pass: end,
+            pass_count: len,
+            wait_before_fence: true,
+            signal_after_fence: true,
+        });
+        for v in &mut verdicts[start..=end] {
+            *v = AsyncPassVerdict::AsyncEligible { window_idx };
+        }
+        async_pass_count += len;
+    }
+
+    if !windows.is_empty() {
+        count(C_RG_ASYNC_WINDOWS, windows.len() as u64);
+        count(C_RG_ASYNC_PASSES, async_pass_count as u64);
+    }
+    AsyncOverlapPlan { verdicts, windows, async_pass_count }
 }
 
 // ---- RTAS / SYNC_RAYTRACING evaluation helper -------------------------------
@@ -3911,13 +4691,17 @@ mod tests {
         dag_clr.add_full_overwrite(p1, FullOverwriteProof::title_clear(rt_a, WHOLE, (2560, 1440)));
         assert!(dag_clr.is_discard_elidable(p0, dep_a_mip0, 1, true));
 
-        // 3. Partial proof flags (scissor, blend/mask, depth-reject, shader discard, non-fullscreen) all fail closed!
+        // 3. Partial proof flags (scissor, blend/mask, depth-reject, shader discard, non-fullscreen,
+        // MSAA, dual-plane partial coverage, partial load) all fail closed!
         let bad_proofs = [
             FullOverwriteProof { full_viewport_scissor: false, ..FullOverwriteProof::fullscreen_opaque(rt_a, WHOLE, (2560, 1440)) },
             FullOverwriteProof { opaque_all_channels: false, ..FullOverwriteProof::fullscreen_opaque(rt_a, WHOLE, (2560, 1440)) },
             FullOverwriteProof { no_depth_stencil_reject: false, ..FullOverwriteProof::fullscreen_opaque(rt_a, WHOLE, (2560, 1440)) },
             FullOverwriteProof { no_shader_discard: false, ..FullOverwriteProof::fullscreen_opaque(rt_a, WHOLE, (2560, 1440)) },
             FullOverwriteProof { fullscreen_or_title_clear: false, ..FullOverwriteProof::fullscreen_opaque(rt_a, WHOLE, (2560, 1440)) },
+            FullOverwriteProof { single_sample: false, ..FullOverwriteProof::fullscreen_opaque(rt_a, WHOLE, (2560, 1440)) },
+            FullOverwriteProof { full_plane_coverage: false, ..FullOverwriteProof::fullscreen_opaque(rt_a, WHOLE, (2560, 1440)) },
+            FullOverwriteProof { no_partial_load: false, ..FullOverwriteProof::fullscreen_opaque(rt_a, WHOLE, (2560, 1440)) },
             // Subresource proof covers only mip0, NOT WHOLE!
             FullOverwriteProof::fullscreen_opaque(rt_a, mip0, (2560, 1440)),
         ];
@@ -4142,5 +4926,202 @@ mod tests {
             let dag = RenderGraphDag::default();
             assert_eq!(dag.try_evaluate_discard_elisions(&[]), 0);
         }
+
+        // Ampere DCC/HiZ fail-closed checks: MSAA, depth+stencil partial plane, partial load.
+        assert!(FullOverwriteProof::from_rt_overwrite_candidate(rt, 28, WHOLE, extent, 1, true, false, 0xF, true, true, true, true).is_some());
+        assert!(FullOverwriteProof::from_rt_overwrite_candidate(rt, 28, WHOLE, extent, 4, true, false, 0xF, true, true, true, true).is_none()); // MSAA
+        assert!(FullOverwriteProof::from_rt_overwrite_candidate(rt, 45, [0, 1, 0, 1, 0, 1], extent, 1, true, false, 0xF, true, true, true, true).is_none()); // D24S8 depth-only plane
+        assert!(FullOverwriteProof::from_rt_overwrite_candidate(rt, 45, [0, 1, 0, 1, 0, 2], extent, 1, true, false, 0xF, true, true, true, true).is_some()); // D24S8 both planes
+        assert!(FullOverwriteProof::from_rt_overwrite_candidate(rt, 28, WHOLE, extent, 1, true, false, 0xF, true, true, true, false).is_none()); // partial load
+        assert!(FullOverwriteProof::from_clear_rects_checked(rt, 45, [0, 1, 0, 1, 1, 1], extent, 1, 0, false, true, true).is_none()); // stencil-only clear
+        assert!(FullOverwriteProof::from_clear_rects_checked(rt, 28, WHOLE, extent, 4, 0, false, true, true).is_none()); // MSAA clear
+    }
+
+    #[test]
+    fn discard_overwrite_tracker_proves_full_overwrite_and_taints_on_read_or_partial_plane() {
+        use super::super::discard_zero::{Class, DAG_PROOF_CONFIRM_COUNT, committed_span, is_dag_proven_overwrite};
+
+        let cls_ok = Class {
+            format: 0xCAFE_0001,
+            extent: (1920, 1080, 1),
+            mips: 1,
+            layers: 1,
+            layout_after: LAYOUT_RENDER_TARGET,
+        };
+        let cls_rd = Class { format: 0xCAFE_0002, ..cls_ok };
+        let dep_ok = ResourceDep::texture(0x6100, WHOLE, committed_span(0x6100, 1, 1, WHOLE));
+        let dep_rd = ResourceDep::texture(0x6200, WHOLE, committed_span(0x6200, 1, 1, WHOLE));
+
+        let mut tracker = DiscardOverwriteTracker::default();
+        let proof = FullOverwriteProof::from_clear_rects_checked(
+            0x6100, 28, WHOLE, (1920, 1080), 1, 0, false, true, true,
+        )
+        .unwrap();
+        for _ in 0..DAG_PROOF_CONFIRM_COUNT {
+            tracker.note_acquisition(dep_ok, cls_ok, 1, true, true);
+            assert_eq!(tracker.apply_proof(proof), 1);
+        }
+        assert!(is_dag_proven_overwrite(&cls_ok));
+
+        // Partial depth+stencil plane acquisition fails closed even with a proof!
+        let cls_ds = Class { format: 0xCAFE_0003, ..cls_ok };
+        let dep_ds = ResourceDep::texture(0x6300, [0, 1, 0, 1, 0, 1], committed_span(0x6300, 1, 1, [0, 1, 0, 1, 0, 1]));
+        let proof_ds = FullOverwriteProof::title_clear(0x6300, [0, 1, 0, 1, 0, 1], (1920, 1080));
+        tracker.note_acquisition(dep_ds, cls_ds, 1, true, false);
+        assert_eq!(tracker.apply_proof(proof_ds), 0);
+        assert!(!is_dag_proven_overwrite(&cls_ds));
+
+        // Intervening read transition before proof permanently taints `cls_rd`.
+        tracker.note_acquisition(dep_rd, cls_rd, 1, true, true);
+        let read_tex = tex(
+            [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+            [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+            0x6200,
+        );
+        tracker.observe_barriers(&[read_tex], &[(0x6200, committed_span(0x6200, 1, 1, WHOLE))]);
+        assert!(tracker.pending.is_empty());
+        assert!(!is_dag_proven_overwrite(&cls_rd));
+    }
+
+    #[test]
+    fn cross_list_state_enables_committed_splits_narrows_sync_all_and_enforces_pair_legal() {
+        use super::super::discard_zero::committed_span;
+
+        let mut xstate = CrossListResourceState::default();
+        let s_a = committed_span(0xA100, 1, 1, WHOLE);
+        let s_b = committed_span(0xB200, 1, 1, WHOLE);
+        let s_c = committed_span(0xC300, 1, 1, WHOLE);
+        xstate.note_spans(10, &[(0xA100, s_a), (0xB200, s_b), (0xC300, s_c)]);
+
+        // Frame-bounded cached span prevents cross-frame ABA reuse.
+        assert_eq!(xstate.cached_span_of(10, 0xA100), s_a);
+        assert_eq!(xstate.cached_span_of(11, 0xA100), s_a);
+        assert_eq!(xstate.cached_span_of(12, 0xA100), None);
+
+        // Back-to-back barrier handoff narrows cold `SYNC_ALL` `sync[0]` strictly when
+        // `(layout, access)` match prior `sync_after` and `pair_legal()` accepts.
+        let mut t1 = [tex(
+            [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+            [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+            0xA100,
+        )];
+        let mut t2 = [tex(
+            [SYNC_ALL, SYNC_RENDER_TARGET],
+            [ACCESS_SHADER_RESOURCE, ACCESS_RENDER_TARGET],
+            [LAYOUT_SHADER_RESOURCE, LAYOUT_RENDER_TARGET],
+            0xA100,
+        )];
+        assert_eq!(xstate.handoff_batch(10, false, true, &[], &mut t1), 0);
+        assert_eq!(xstate.handoff_batch(10, false, true, &[], &mut t2), 1);
+        assert_eq!(t2[0].sync[0], SYNC_PIXEL_SHADING);
+        assert!(super::super::pair_legal(t2[0].sync[0], t2[0].access[0], t2[0].layout[0]));
+
+        // Committed textures now split-hoist cleanly instead of blocking on `None`!
+        let rt_to_ps = |res: usize| {
+            tex(
+                [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+                [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+                res,
+            )
+        };
+        let mut scratch = RecordBatchesScratch {
+            merged: vec![
+                OwnedBatch { textures: vec![rt_to_ps(0xA100)], ..Default::default() },
+                OwnedBatch { textures: vec![rt_to_ps(0xB200)], ..Default::default() },
+                OwnedBatch { textures: vec![rt_to_ps(0xC300)], ..Default::default() },
+            ],
+            merged_len: 3,
+            ..Default::default()
+        };
+        let (hoisted, blocked) = apply_split_hoists_with(&mut scratch, |r| xstate.cached_span_of(10, r as usize));
+        assert_eq!(hoisted, 1);
+        assert_eq!(blocked, 0);
+        let begin = scratch.merged[0].textures[1];
+        let end = scratch.merged[2].textures[0];
+        assert!(split_pair_legal(begin, end));
+
+        // Illegal `(sync, access, layout)` pair is rejected by `split_pair_legal`.
+        let bad = tex(
+            [SYNC_COPY, SYNC_PIXEL_SHADING],
+            [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+            0xC300,
+        );
+        let (b_bad, e_bad) = hoist_split_pair(bad);
+        assert!(!split_pair_legal(b_bad, e_bad));
+    }
+
+    #[test]
+    fn async_overlap_classifier_batches_independent_windows_and_blocks_conflicts() {
+        use super::super::discard_zero::{committed_span, pooled_exact_span};
+
+        if std::env::var_os("LARP_RG_ASYNC_OVERLAP").is_none() {
+            assert!(!rg_async_overlap_on());
+        }
+
+        let dep_gfx = ResourceDep::texture(0x100, WHOLE, committed_span(0x100, 1, 1, WHOLE));
+        let dep_shared_ro = ResourceDep::texture(0x200, WHOLE, committed_span(0x200, 1, 1, WHOLE));
+        let dep_cs_a = ResourceDep::texture(0x300, WHOLE, pooled_exact_span(0xF000, 0, 4096));
+        let dep_cs_b = ResourceDep::texture(0x400, WHOLE, pooled_exact_span(0xF000, 8192, 12288));
+        let dep_cs_alias = ResourceDep::texture(0x500, WHOLE, pooled_exact_span(0xF000, 2048, 6144));
+        let dep_unknown = ResourceDep::texture(0x600, WHOLE, None);
+
+        let mut dag = RenderGraphDag::default();
+        // 0: Direct render pass writing gfx and reading shared_ro.
+        dag.add_pass(
+            PassKind::RenderPass,
+            &[
+                PassAccess { dep: dep_gfx, kind: PassAccessKind::Write },
+                PassAccess { dep: dep_shared_ro, kind: PassAccessKind::Read },
+            ],
+        );
+        // 1 & 2: Two contiguous independent compute passes (one pure read-only sharing dep_shared_ro!)
+        //        -> ONE single-fence AsyncWindow covering passes 1..=2!
+        dag.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_cs_a, kind: PassAccessKind::Write }]);
+        dag.add_pass(
+            PassKind::RtBuildPass,
+            &[
+                PassAccess { dep: dep_cs_b, kind: PassAccessKind::Write },
+                PassAccess { dep: dep_shared_ro, kind: PassAccessKind::Read },
+            ],
+        );
+        // 3: Compute pass conflicting with pass 0 (RAW on dep_gfx) -> BlockedConflict!
+        dag.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_gfx, kind: PassAccessKind::Read }]);
+        // 4: Isolated single independent compute pass -> BlockedFenceAmortization (min_run = 2)!
+        dag.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_cs_b, kind: PassAccessKind::Write }]);
+        // 5: Unknown-span compute pass -> BlockedConflict!
+        dag.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_unknown, kind: PassAccessKind::Write }]);
+        // 6: Direct render pass aliasing dep_cs_alias? Separate check below.
+
+        let plan = classify_async_compute_batches(&dag, 2);
+        assert_eq!(plan.windows.len(), 1);
+        assert_eq!(
+            plan.windows[0],
+            AsyncWindow {
+                first_pass: 1,
+                last_pass: 2,
+                pass_count: 2,
+                wait_before_fence: true,
+                signal_after_fence: true,
+            }
+        );
+        assert_eq!(plan.async_pass_count, 2);
+        assert_eq!(plan.verdicts[0], AsyncPassVerdict::Direct);
+        assert_eq!(plan.verdicts[1], AsyncPassVerdict::AsyncEligible { window_idx: 0 });
+        assert_eq!(plan.verdicts[2], AsyncPassVerdict::AsyncEligible { window_idx: 0 });
+        assert_eq!(plan.verdicts[3], AsyncPassVerdict::BlockedConflict);
+        assert_eq!(plan.verdicts[4], AsyncPassVerdict::BlockedFenceAmortization);
+        assert_eq!(plan.verdicts[5], AsyncPassVerdict::BlockedConflict);
+
+        // Poolheap alias overlap with a Direct pass also blocks async eligibility fail-closed.
+        let mut dag_alias = RenderGraphDag::default();
+        dag_alias.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_cs_alias, kind: PassAccessKind::Write }]);
+        dag_alias.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_cs_a, kind: PassAccessKind::Write }]);
+        let pa = classify_async_compute_batches(&dag_alias, 1);
+        assert!(pa.windows.is_empty());
+        assert_eq!(pa.verdicts[1], AsyncPassVerdict::BlockedConflict);
     }
 }
