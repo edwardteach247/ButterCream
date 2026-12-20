@@ -1732,6 +1732,32 @@ impl LeanStages {
     }
 }
 
+/// Action taken when a pipeline stage's active DXIL declares `SFI0` features the
+/// host adapter lacks: fall back to the original translation when the offending
+/// stage is a shader replacement, otherwise refuse the pipeline outright.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MissingCapAction {
+    Proceed,
+    Fallback(&'static str),
+    Refuse(&'static str),
+}
+
+#[inline]
+fn missing_cap_action(
+    caps: &crate::hostcaps::Caps,
+    dxil: &[u8],
+    stage_can_fallback: bool,
+) -> MissingCapAction {
+    let Some(why) = caps.lacks(crate::hostcaps::features(dxil)) else {
+        return MissingCapAction::Proceed;
+    };
+    if stage_can_fallback {
+        MissingCapAction::Fallback(why)
+    } else {
+        MissingCapAction::Refuse(why)
+    }
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
@@ -1921,13 +1947,26 @@ impl HostPipeline {
         };
         let mut shared_sys_srvs: Vec<(u8, u32)> = Vec::new();
         // What the card lacks (`crate::hostcaps`): said here once a reason, not left to the
-        // driver's refusal of each pipeline.
+        // driver's refusal of each pipeline. Inspect `.dxil()` (the active translated or
+        // replacement DXIL; `seal_dxil()` moves bytes out of `.host.dxil`).
         let caps = crate::hostcaps::of(&host.device);
         for (i, &(s, _, quad, unpacked)) in stages.iter().enumerate() {
-            if let Some(why) =
-                caps.lacks(crate::hostcaps::features(&translation(s, quad, fallback, lean.of(i), unpacked)?.host.dxil))
-            {
-                return refuse(why, shaders);
+            let selected = translation(s, quad, fallback, lean.of(i), unpacked)?;
+            let dxil = selected.dxil();
+            let stage_fallback =
+                !unpacked && lean.can_fallback(fallback, i, quad, selected.replaced);
+            match missing_cap_action(caps, &dxil, stage_fallback) {
+                MissingCapAction::Proceed => {}
+                MissingCapAction::Fallback(why) => {
+                    tracing::warn!(
+                        ?shaders,
+                        stage = i,
+                        reason = why,
+                        "host pipeline: shader replacement uses a feature the host GPU lacks, retrying with the translation"
+                    );
+                    return Self::build(shaders, g, quad, dynamic, true, LeanStages::None, allow_fixed);
+                }
+                MissingCapAction::Refuse(why) => return refuse(why, shaders),
             }
         }
 
@@ -4656,5 +4695,65 @@ mod graphics_state_tests {
         assert!(hash_matches_water_shader("049459e0c78e0d50", WATER_RT_HASH));
         assert!(hash_matches_water_shader("049459e0", WATER_RT_HASH));
         assert!(!hash_matches_water_shader("049459e0ffffffff", WATER_RT_HASH));
+    }
+
+    #[test]
+    fn hostcaps_check_inspects_active_dxil_and_falls_back_on_replacements() {
+        fn dxbc_with_sfi0(bits: u64) -> Vec<u8> {
+            let part_offset = 0x20u32 + 4;
+            let total = part_offset + 8 + 8;
+            let mut out = Vec::with_capacity(total as usize);
+            out.extend_from_slice(b"DXBC");
+            out.extend_from_slice(&[0u8; 16]);
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&total.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&part_offset.to_le_bytes());
+            out.extend_from_slice(b"SFI0");
+            out.extend_from_slice(&8u32.to_le_bytes());
+            out.extend_from_slice(&bits.to_le_bytes());
+            out
+        }
+
+        const SFI0_NATIVE_16BIT: u64 = 0x4_0000;
+        let pascal = crate::hostcaps::Caps {
+            shader_model: D3D_SHADER_MODEL_6_8.0,
+            mesh: false,
+            rt_tier: D3D12_RAYTRACING_TIER_1_0.0,
+            barycentrics: false,
+            stencil_ref: false,
+            upload_heaps: false,
+            heap_tier: 1,
+            waves: (32, 32),
+            int64: true,
+            binding_tier3: true,
+            wave_ops: true,
+            typed_uav_loads: true,
+            native_16bit: false,
+            render_passes_tier: 0,
+            work_graphs_tier: 0,
+            max_1d_dispatch_size: 65_535,
+            max_1d_dispatch_mesh_size: 65_535,
+            ser_actually_reorders: false,
+        };
+        let full = crate::hostcaps::Caps { native_16bit: true, ..pascal.clone() };
+        let half_dxil = dxbc_with_sfi0(SFI0_NATIVE_16BIT);
+        let plain_dxil = dxbc_with_sfi0(0);
+
+        // Empty slice (like cleared `.host.dxil` after `seal_dxil()`) reports no features.
+        assert_eq!(missing_cap_action(&pascal, &[], true), MissingCapAction::Proceed);
+        // Active replacement DXIL requiring SM 6.2 native 16-bit falls back when replaceable,
+        // refuses when not replaceable, and proceeds on capable adapters or clean DXIL.
+        assert!(matches!(
+            missing_cap_action(&pascal, &half_dxil, true),
+            MissingCapAction::Fallback(_)
+        ));
+        assert!(matches!(
+            missing_cap_action(&pascal, &half_dxil, false),
+            MissingCapAction::Refuse(_)
+        ));
+        assert_eq!(missing_cap_action(&full, &half_dxil, true), MissingCapAction::Proceed);
+        assert_eq!(missing_cap_action(&pascal, &plain_dxil, true), MissingCapAction::Proceed);
     }
 }

@@ -13813,34 +13813,155 @@ impl State {
             }
         }
         if outputs.is_empty() {
-            rt_drop_cleared_log(hash, 0, 0, RtDropUnmade::default());
+            rt_drop_cleared_log(hash, 0, 0, 0, RtDropUnmade::default());
             return;
         }
         // `bind_heaps_root_pso_cold` already bound `self.heaps[0]`; defensively require it.
         if self.heaps[0] == 0 || self.host_heaps[0] != self.heaps[0] {
-            rt_drop_cleared_log(hash, 0, 0, RtDropUnmade::view_only(outputs.len() as u32));
+            rt_drop_cleared_log(hash, 0, 0, 0, RtDropUnmade::view_only(outputs.len() as u32));
             return;
         }
         let heap = crate::descriptor::heap(self.heaps[0] as This);
         let Some(host_heap) = heap.host() else {
-            rt_drop_cleared_log(hash, 0, 0, RtDropUnmade::view_only(outputs.len() as u32));
+            rt_drop_cleared_log(hash, 0, 0, 0, RtDropUnmade::view_only(outputs.len() as u32));
             return;
         };
         let Some(device_host) = crate::host::host() else {
-            rt_drop_cleared_log(hash, 0, 0, RtDropUnmade::view_only(outputs.len() as u32));
+            rt_drop_cleared_log(hash, 0, 0, 0, RtDropUnmade::view_only(outputs.len() as u32));
             return;
         };
         let heap_key = heap.key();
-        let (mut views, mut buffers, mut unmade) = (0u32, 0u32, RtDropUnmade::default());
+        // SAFETY: plain query on the open host command list (`#[cold]` path).
+        let is_compute = unsafe { list.list7.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        let (mut views, mut cleared_buffers, mut buffers, mut unmade) =
+            (0u32, 0u32, 0u32, RtDropUnmade::default());
         let mut fenced = false;
         for (table, k) in outputs {
             // An entry the title left without a view: the dispatch would write nothing there.
             let Some(view) = crate::descriptor::view(table + u64::from(k) * 32) else {
                 continue;
             };
-            let (texture, desc, format) = match rt_drop_output(&view, list) {
-                RtDropOutput::Texture(texture, desc, format) => (texture, desc, format),
+            let (texture, desc, format, restore) = match rt_drop_output(&view, list, is_compute) {
+                RtDropOutput::Texture(texture, desc, format, restore) => {
+                    (texture, desc, format, restore)
+                }
                 RtDropOutput::Buffer => {
+                    if let Some(bits) = rt_drop_buffer_clear_bits(hash, k)
+                        && let Some((shadow, address, len)) =
+                            crate::descriptor::host::buffer_copy(&view)
+                    {
+                        let shadow = shadow.shared();
+                        // SAFETY: live host `ID3D12Resource`.
+                        let buf_desc = unsafe { shadow.buffer.GetDesc() };
+                        let uav_ok = (buf_desc.Flags.0
+                            & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0)
+                            != 0;
+                        if uav_ok
+                            && let Some(host_offset) = shadow.offset_in(address)
+                            && let Some((first_elem, num_elems)) =
+                                rt_drop_buffer_uav_elements(host_offset, len, buf_desc.Width)
+                            && let Some(cpu) = rt_drop_clear_cpu_slot()
+                            && let Some(index) = self.single(heap_key, host_heap)
+                        {
+                            let buf_uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                    Buffer: D3D12_BUFFER_UAV {
+                                        FirstElement: first_elem,
+                                        NumElements: num_elems,
+                                        StructureByteStride: 0,
+                                        CounterOffsetInBytes: 0,
+                                        Flags: D3D12_BUFFER_UAV_FLAG_NONE,
+                                    },
+                                },
+                            };
+                            // SAFETY: validated buffer & `R32_UINT` UAV desc written to both our
+                            // bound shader-visible dynamic slot and our per-thread CPU slot.
+                            unsafe {
+                                device_host.device.CreateUnorderedAccessView(
+                                    &shadow.buffer,
+                                    None::<&ID3D12Resource>,
+                                    Some(&buf_uav_desc),
+                                    host_heap.cpu(index),
+                                );
+                                device_host.device.CreateUnorderedAccessView(
+                                    &shadow.buffer,
+                                    None::<&ID3D12Resource>,
+                                    Some(&buf_uav_desc),
+                                    cpu,
+                                );
+                            }
+                            if !fenced {
+                                crate::barriers::full(list);
+                                fenced = true;
+                            }
+                            shadow.gpu_writes_held(list, address, len);
+                            if shadow.writes_stay() || shadow.owned() {
+                                list.note_gpu_write(&shadow, address, len);
+                            }
+                            list.keep(&shadow.buffer);
+                            let (sync_common, access_common) = if is_compute {
+                                (
+                                    D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                                        | D3D12_BARRIER_SYNC_COPY
+                                        | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+                                    D3D12_BARRIER_ACCESS_COMMON,
+                                )
+                            } else {
+                                (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON)
+                            };
+                            // SAFETY: `shadow.buffer` is kept alive by `list`; barrier brackets
+                            // `ClearUnorderedAccessViewUint` cleanly inside `UNORDERED_ACCESS`.
+                            let to_uav = D3D12_BUFFER_BARRIER {
+                                SyncBefore: sync_common,
+                                SyncAfter: D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+                                AccessBefore: access_common,
+                                AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                pResource: unsafe { std::mem::transmute_copy(&shadow.buffer) },
+                                Offset: 0,
+                                Size: u64::MAX,
+                            };
+                            let to_group = D3D12_BARRIER_GROUP {
+                                Type: D3D12_BARRIER_TYPE_BUFFER,
+                                NumBarriers: 1,
+                                Anonymous: D3D12_BARRIER_GROUP_0 {
+                                    pBufferBarriers: &to_uav,
+                                },
+                            };
+                            let from_uav = D3D12_BUFFER_BARRIER {
+                                SyncBefore: D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+                                SyncAfter: sync_common,
+                                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                AccessAfter: access_common,
+                                pResource: unsafe { std::mem::transmute_copy(&shadow.buffer) },
+                                Offset: 0,
+                                Size: u64::MAX,
+                            };
+                            let from_group = D3D12_BARRIER_GROUP {
+                                Type: D3D12_BARRIER_TYPE_BUFFER,
+                                NumBarriers: 1,
+                                Anonymous: D3D12_BARRIER_GROUP_0 {
+                                    pBufferBarriers: &from_uav,
+                                },
+                            };
+                            // SAFETY: open list; `host_heap` is bound, `index` and `cpu` hold
+                            // matching UAV descriptors, and `shadow.buffer` is kept alive.
+                            unsafe {
+                                list.list7.Barrier(&[to_group]);
+                                list.list.ClearUnorderedAccessViewUint(
+                                    host_heap.gpu_handle(index),
+                                    cpu,
+                                    &shadow.buffer,
+                                    &[bits; 4],
+                                    &[],
+                                );
+                                list.list7.Barrier(&[from_group]);
+                            }
+                            cleared_buffers += 1;
+                            continue;
+                        }
+                    }
                     buffers += 1;
                     continue;
                 }
@@ -13867,6 +13988,10 @@ impl State {
             };
             // A program that stores to no texture leaves its texture views as they are.
             if !t.stores_images {
+                continue;
+            }
+            // Skip texture UAVs proved read-only or partial-channel-preserving in `shaders/replace/`.
+            if rt_drop_skip_texture(hash, k, format) {
                 continue;
             }
             let Some(cpu) = rt_drop_clear_cpu_slot() else {
@@ -13911,17 +14036,80 @@ impl State {
             self.seen.textures_now(list);
             list.keep(&texture);
             let bits = rt_drop_clear_bits(hash, k, format);
-            // SAFETY: open list; `host_heap` is currently bound on `list`, `index` is reserved
-            // for this list's lifetime, `cpu` holds the identical non-shader-visible view, and
-            // `texture` is kept alive by `list`.
-            unsafe {
-                list.list.ClearUnorderedAccessViewUint(
-                    host_heap.gpu_handle(index),
-                    cpu,
-                    &texture,
-                    &[bits; 4],
-                    &[],
-                );
+            if let Some(trans) = restore {
+                let sub = D3D12_BARRIER_SUBRESOURCE_RANGE {
+                    IndexOrFirstMipLevel: u32::MAX,
+                    NumMipLevels: 0,
+                    FirstArraySlice: 0,
+                    NumArraySlices: 0,
+                    FirstPlane: 0,
+                    NumPlanes: 0,
+                };
+                // SAFETY: `texture` is kept alive by `list`; round-trip restores `original_layout`
+                // so `list.entries` layout tracking stays exact.
+                let to_uav = D3D12_TEXTURE_BARRIER {
+                    SyncBefore: trans.layout_sync,
+                    SyncAfter: D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+                    AccessBefore: trans.layout_access,
+                    AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    LayoutBefore: trans.original_layout,
+                    LayoutAfter: trans.uav_layout,
+                    pResource: unsafe { std::mem::transmute_copy(&texture) },
+                    Subresources: sub,
+                    Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+                };
+                let to_group = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_TEXTURE,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 {
+                        pTextureBarriers: &to_uav,
+                    },
+                };
+                let from_uav = D3D12_TEXTURE_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+                    SyncAfter: trans.layout_sync,
+                    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    AccessAfter: trans.layout_access,
+                    LayoutBefore: trans.uav_layout,
+                    LayoutAfter: trans.original_layout,
+                    pResource: unsafe { std::mem::transmute_copy(&texture) },
+                    Subresources: sub,
+                    Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+                };
+                let from_group = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_TEXTURE,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 {
+                        pTextureBarriers: &from_uav,
+                    },
+                };
+                // SAFETY: open list; `host_heap` is currently bound on `list`, `index` is reserved
+                // for this list's lifetime, `cpu` holds the identical non-shader-visible view, and
+                // `texture` is kept alive by `list`.
+                unsafe {
+                    list.list7.Barrier(&[to_group]);
+                    list.list.ClearUnorderedAccessViewUint(
+                        host_heap.gpu_handle(index),
+                        cpu,
+                        &texture,
+                        &[bits; 4],
+                        &[],
+                    );
+                    list.list7.Barrier(&[from_group]);
+                }
+            } else {
+                // SAFETY: open list; `host_heap` is currently bound on `list`, `index` is reserved
+                // for this list's lifetime, `cpu` holds the identical non-shader-visible view, and
+                // `texture` is kept alive by `list`.
+                unsafe {
+                    list.list.ClearUnorderedAccessViewUint(
+                        host_heap.gpu_handle(index),
+                        cpu,
+                        &texture,
+                        &[bits; 4],
+                        &[],
+                    );
+                }
             }
             views += 1;
         }
@@ -13933,7 +14121,7 @@ impl State {
             list.note_prior_gpu_write();
             crate::barriers::full(list);
         }
-        rt_drop_cleared_log(hash, views, buffers, unmade);
+        rt_drop_cleared_log(hash, views, cleared_buffers, buffers, unmade);
     }
 
     /// Outlined special system root-UAV binder (RT positions, RT counts, page faults).
@@ -27011,7 +27199,8 @@ const RT_DC_UNMADE_TWIN: usize = 5;
 const RT_DC_UNMADE_BAD_LAYOUT: usize = 6;
 const RT_DC_UNMADE_BAD_DESC: usize = 7;
 const RT_DC_UNMADE_OUT_OF_TEXTURE: usize = 8;
-static RT_DROP_CLEAR_STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+const RT_DC_BUFFERS_CLEARED: usize = 9;
+static RT_DROP_CLEAR_STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 struct RtDropUnmade {
@@ -27098,7 +27287,13 @@ fn rt_drop_clear_due(hash: &str) -> bool {
     due
 }
 
-fn rt_drop_cleared_log(hash: &str, views: u32, buffers: u32, unmade: RtDropUnmade) {
+fn rt_drop_cleared_log(
+    hash: &str,
+    views: u32,
+    cleared_buffers: u32,
+    buffers: u32,
+    unmade: RtDropUnmade,
+) {
     let add = |i: usize, n: u32| -> u64 {
         if n == 0 {
             0
@@ -27107,23 +27302,26 @@ fn rt_drop_cleared_log(hash: &str, views: u32, buffers: u32, unmade: RtDropUnmad
         }
     };
     add(RT_DC_VIEWS, views);
+    add(RT_DC_BUFFERS_CLEARED, cleared_buffers);
     add(RT_DC_BUFFERS, buffers);
     add(RT_DC_UNMADE_VIEW, unmade.view);
     add(RT_DC_UNMADE_TWIN, unmade.twin);
     add(RT_DC_UNMADE_BAD_LAYOUT, unmade.bad_layout);
     add(RT_DC_UNMADE_BAD_DESC, unmade.bad_desc);
     add(RT_DC_UNMADE_OUT_OF_TEXTURE, unmade.out_of_texture);
-    let dispatches = if views > 0 { add(RT_DC_DISPATCHES, 1) + 1 } else { 0 };
+    let cleared_any = views > 0 || cleared_buffers > 0;
+    let dispatches = if cleared_any { add(RT_DC_DISPATCHES, 1) + 1 } else { 0 };
     {
         static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if !said.iter().any(|h| h == hash) {
             said.push(hash.to_owned());
             let total = unmade.total();
-            if views > 0 {
+            if cleared_any {
                 tracing::info!(
                     hash,
                     views,
+                    cleared_buffers,
                     buffers,
                     unmade = total,
                     unmade_view = unmade.view,
@@ -27131,7 +27329,7 @@ fn rt_drop_cleared_log(hash: &str, views: u32, buffers: u32, unmade: RtDropUnmad
                     unmade_bad_layout = unmade.bad_layout,
                     unmade_bad_desc = unmade.bad_desc,
                     unmade_out_of_texture = unmade.out_of_texture,
-                    "host ray tracing: cleared dropped dispatch's declared UAV texture outputs; buffer views left as-is"
+                    "host ray tracing: cleared dropped dispatch's declared UAV outputs"
                 );
             } else {
                 tracing::warn!(
@@ -27143,7 +27341,7 @@ fn rt_drop_cleared_log(hash: &str, views: u32, buffers: u32, unmade: RtDropUnmad
                     unmade_bad_layout = unmade.bad_layout,
                     unmade_bad_desc = unmade.bad_desc,
                     unmade_out_of_texture = unmade.out_of_texture,
-                    "host ray tracing: dropped dispatch had no clearable UAV texture output, left dropped as-is"
+                    "host ray tracing: dropped dispatch had no clearable UAV output, left dropped as-is"
                 );
             }
         }
@@ -27163,6 +27361,7 @@ fn rt_drop_cleared_log(hash: &str, views: u32, buffers: u32, unmade: RtDropUnmad
         tracing::info!(
             dispatches,
             views = c(RT_DC_VIEWS),
+            buffers_cleared = c(RT_DC_BUFFERS_CLEARED),
             buffers_left = c(RT_DC_BUFFERS),
             textures_unmade,
             unmade_view,
@@ -27171,25 +27370,76 @@ fn rt_drop_cleared_log(hash: &str, views: u32, buffers: u32, unmade: RtDropUnmad
             unmade_bad_desc,
             unmade_out_of_texture,
             left_ran_this_frame = c(RT_DC_RAN_NOW),
-            "host ray tracing: dropped dispatches whose UAV texture outputs were cleared, so far"
+            "host ray tracing: dropped dispatches whose UAV outputs were cleared, so far"
         );
     }
 }
 
-/// The 4 directional-light distant shadow trace programs whose output at table entry `10`
+/// The directional-light distant shadow trace programs whose output at table entry `10`
 /// stores `255` (`1.0` lit, 0 accumulated frames) where rays miss (`47-clancy-larp 4c187ff`,
-/// `W12A-18a`, GPL-3.0-or-later):
+/// `W12A-18a`, GPL-3.0-or-later), plus `CS_TraceShadowRays_Checkerboard`
+/// (`559d9f0184e15fe3`, entries `10` and `11` on `R8`/`R16`/`R32`):
 /// `CS_RTDistantShadowTraceLeakPlug32_Tiled`,
 /// `CS_RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled`,
 /// `CS_RTDistantShadowTrace32_Tiled`,
-/// `CS_RTDistantShadowTraceTemporalUpsample4X32_Tiled`.
-const RT_DROP_LIT_WHERE_MISSED: [&str; 4] = [
+/// `CS_RTDistantShadowTraceTemporalUpsample4X32_Tiled`,
+/// `CS_TraceShadowRays_Checkerboard`.
+const RT_DROP_LIT_WHERE_MISSED: [&str; 5] = [
     "e8c962358d862e3f",
     "afeea48bbb9913ad",
     "a1b20bc47e3c9597",
     "17829ac71aab4e8d",
+    "559d9f0184e15fe3",
 ];
 const RT_DROP_LIT_ENTRY: u32 = 10;
+
+/// Verified ray-miss scalar clear values for dropped RT buffer UAV outputs (`5.0.3`, `#28`).
+/// Atomic bin counters, read-modify-write bitfields, and stride-3 packed hit records are
+/// intentionally excluded so shared/structured buffers are never corrupted.
+fn rt_drop_buffer_clear_bits(hash: &str, entry: u32) -> Option<u32> {
+    match (hash, entry) {
+        // `IrradianceCache_ShadowTrace_WithFar` (`shaders/replace/f607780aa8e502d0.compute.hlsl:283`):
+        // `RWBuffer` at table +0xC0 (`k = 6`) writes `1056964608u` (`0x3F000000` = `0.5f`) on miss,
+        // `0u` on hit.
+        ("f607780aa8e502d0", 6) => Some(0x3F00_0000),
+        // `LaserLightShadowRaytracing` (`shaders/replace/32ed072b9f845048.compute.hlsl:138-149`):
+        // `RWByteAddressBuffer` at table +0x40 (`k = 2`) writes `2139095039u` (`0x7F7FFFFF` =
+        // `FLT_MAX`) on miss, `t + 0.04f` on hit.
+        ("32ed072b9f845048", 2) => Some(0x7F7F_FFFF),
+        _ => None,
+    }
+}
+
+/// Computes a 4-byte-aligned `(FirstElement, NumElements)` range for a `DXGI_FORMAT_R32_UINT`
+/// buffer UAV clear, strictly clamped inside the backing host buffer's byte length `host_len`.
+fn rt_drop_buffer_uav_elements(host_offset: u64, view_len: u64, host_len: u64) -> Option<(u64, u32)> {
+    if (host_offset & 3) != 0 || host_offset >= host_len {
+        return None;
+    }
+    let avail = host_len - host_offset;
+    let clamped = view_len.min(avail);
+    let elems = clamped / 4;
+    if elems == 0 {
+        return None;
+    }
+    Some((host_offset / 4, elems.min(u64::from(u32::MAX)) as u32))
+}
+
+/// Skips dropped-RT texture UAV clears that would corrupt read-only inputs, partial-channel
+/// textures, or unexpected shader-bin formats verified in `shaders/replace/`.
+fn rt_drop_skip_texture(hash: &str, entry: u32, format: DXGI_FORMAT) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    match (hash, entry) {
+        // `RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar`:
+        // - `k = 18` (+576u, L11738) writes only `.x` while preserving `.yzw`.
+        // - `k = 20` (+640u, L337) is read-only input.
+        ("6d7fe7745ab9c6d8", 18 | 20) => true,
+        // - `k = 19` (+608u, L11932-11958) holds shader bin ID (`0xFFFF` = no hit); only clear on
+        //   R16/R32 integer formats.
+        ("6d7fe7745ab9c6d8", 19) => !matches!(format, DXGI_FORMAT_R16_UINT | DXGI_FORMAT_R32_UINT),
+        _ => false,
+    }
+}
 
 fn rt_drop_one_wide_channel(format: DXGI_FORMAT) -> bool {
     use windows::Win32::Graphics::Dxgi::Common::*;
@@ -27200,11 +27450,24 @@ fn rt_drop_one_wide_channel(format: DXGI_FORMAT) -> bool {
             | DXGI_FORMAT_R32_SINT
             | DXGI_FORMAT_R16_UINT
             | DXGI_FORMAT_R16_SINT
+            | DXGI_FORMAT_R8_UINT
+            | DXGI_FORMAT_R8_SINT
+            | DXGI_FORMAT_R8_UNORM
     )
 }
 
 fn rt_drop_clear_bits(hash: &str, entry: u32, format: DXGI_FORMAT) -> u32 {
-    if entry != RT_DROP_LIT_ENTRY || !RT_DROP_LIT_WHERE_MISSED.contains(&hash) {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    if hash == "6d7fe7745ab9c6d8" && entry == 19 {
+        return if matches!(format, DXGI_FORMAT_R16_UINT | DXGI_FORMAT_R32_UINT) {
+            0xFFFF
+        } else {
+            0
+        };
+    }
+    let lit_entry = entry == RT_DROP_LIT_ENTRY
+        || (hash == "559d9f0184e15fe3" && entry == 11);
+    if !lit_entry || !RT_DROP_LIT_WHERE_MISSED.contains(&hash) {
         return 0;
     }
     if rt_drop_one_wide_channel(format) {
@@ -27223,6 +27486,104 @@ fn rt_drop_clear_bits(hash: &str, entry: u32, format: DXGI_FORMAT) -> u32 {
     0
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RtDropLayoutTransition {
+    original_layout: D3D12_BARRIER_LAYOUT,
+    uav_layout: D3D12_BARRIER_LAYOUT,
+    layout_sync: D3D12_BARRIER_SYNC,
+    layout_access: D3D12_BARRIER_ACCESS,
+}
+
+fn rt_drop_layout_is_depth(layout: u32) -> bool {
+    layout == D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 as u32
+        || layout == D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ.0 as u32
+}
+
+fn rt_drop_clear_layout_transition(layout: u32, is_compute: bool) -> Option<RtDropLayoutTransition> {
+    if rt_drop_layout_is_depth(layout) {
+        return None;
+    }
+    let uav_layout = if is_compute {
+        D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS
+    } else {
+        D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS
+    };
+    let (layout_sync, layout_access) = match layout {
+        x if x == D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32 => (
+            if is_compute {
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_RAYTRACING
+            } else {
+                D3D12_BARRIER_SYNC_ALL_SHADING
+            },
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        ),
+        x if x == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE.0 as u32 && !is_compute => (
+            D3D12_BARRIER_SYNC_ALL_SHADING,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        ),
+        x if x == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE.0 as u32 => (
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_RAYTRACING,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        ),
+        x if x == D3D12_BARRIER_LAYOUT_COPY_SOURCE.0 as u32
+            || x == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE.0 as u32 =>
+        {
+            (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE)
+        }
+        x if x == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE.0 as u32 && !is_compute => {
+            (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE)
+        }
+        x if x == D3D12_BARRIER_LAYOUT_COPY_DEST.0 as u32
+            || x == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST.0 as u32 =>
+        {
+            (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST)
+        }
+        x if x == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST.0 as u32 && !is_compute => {
+            (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST)
+        }
+        x if x == D3D12_BARRIER_LAYOUT_GENERIC_READ.0 as u32
+            || x == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ.0 as u32 =>
+        {
+            (
+                if is_compute {
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                        | D3D12_BARRIER_SYNC_RAYTRACING
+                        | D3D12_BARRIER_SYNC_COPY
+                } else {
+                    D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY
+                },
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            )
+        }
+        x if x == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ.0 as u32 && !is_compute => {
+            (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON)
+        }
+        x if x == D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32 && !is_compute => (
+            D3D12_BARRIER_SYNC_RENDER_TARGET,
+            D3D12_BARRIER_ACCESS_RENDER_TARGET,
+        ),
+        x if x == D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE.0 as u32 && !is_compute => (
+            D3D12_BARRIER_SYNC_RESOLVE,
+            D3D12_BARRIER_ACCESS_RESOLVE_SOURCE,
+        ),
+        x if x == D3D12_BARRIER_LAYOUT_RESOLVE_DEST.0 as u32 && !is_compute => (
+            D3D12_BARRIER_SYNC_RESOLVE,
+            D3D12_BARRIER_ACCESS_RESOLVE_DEST,
+        ),
+        x if x == D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE.0 as u32 && !is_compute => (
+            D3D12_BARRIER_SYNC_PIXEL_SHADING,
+            D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE,
+        ),
+        _ => return None,
+    };
+    Some(RtDropLayoutTransition {
+        original_layout: D3D12_BARRIER_LAYOUT(layout as i32),
+        uav_layout,
+        layout_sync,
+        layout_access,
+    })
+}
+
 fn rt_drop_clear_layout_ok(layout: u32) -> bool {
     matches!(
         layout,
@@ -27237,7 +27598,12 @@ fn rt_drop_clear_layout_ok(layout: u32) -> bool {
 }
 
 enum RtDropOutput {
-    Texture(ID3D12Resource, Option<D3D12_UNORDERED_ACCESS_VIEW_DESC>, DXGI_FORMAT),
+    Texture(
+        ID3D12Resource,
+        Option<D3D12_UNORDERED_ACCESS_VIEW_DESC>,
+        DXGI_FORMAT,
+        Option<RtDropLayoutTransition>,
+    ),
     Buffer,
     UnmadeView,
     Twin,
@@ -27359,7 +27725,7 @@ fn rt_drop_uav_fits_desc(
     typed_uav_ok(view)
 }
 
-fn rt_drop_output(view: &View, list: &HostList) -> RtDropOutput {
+fn rt_drop_output(view: &View, list: &HostList, is_compute: bool) -> RtDropOutput {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
     let resolved;
     let (resource, desc_words) = match view {
@@ -27385,12 +27751,17 @@ fn rt_drop_output(view: &View, list: &HostList) -> RtDropOutput {
     if crate::resource::twin_resource(resource).is_some() || crate::resource::twin_plane_resource(resource).is_some() {
         return RtDropOutput::Twin;
     }
-    if let Some((copy, _)) = crate::resource::host_side(resource)
+    let restore = if let Some((copy, _)) = crate::resource::host_side(resource)
         && let Some(layout) = list.layout_now(&copy)
         && !rt_drop_clear_layout_ok(layout)
     {
-        return RtDropOutput::BadLayout;
-    }
+        let Some(trans) = rt_drop_clear_layout_transition(layout, is_compute) else {
+            return RtDropOutput::BadLayout;
+        };
+        Some(trans)
+    } else {
+        None
+    };
     // SAFETY: live host `ID3D12Resource`.
     let tex_desc = unsafe { texture.GetDesc() };
     let mut desc = desc_words.map(rt_drop_uav_desc);
@@ -27406,7 +27777,7 @@ fn rt_drop_output(view: &View, list: &HostList) -> RtDropOutput {
         Some(f) if f != DXGI_FORMAT_UNKNOWN => f,
         _ => tex_desc.Format,
     };
-    RtDropOutput::Texture(texture.clone(), desc, format)
+    RtDropOutput::Texture(texture.clone(), desc, format, restore)
 }
 
 /// Per-thread 16-slot non-shader-visible CBV/SRV/UAV descriptor heap ring for
@@ -31717,6 +32088,81 @@ mod r2_integration_tests {
         assert_eq!(unmade.total(), 28);
         assert_eq!(RtDropUnmade::view_only(4).total(), 4);
         assert_eq!(RtDropUnmade::default().total(), 0);
+
+        // 7. Checkerboard shadow trace (`559d9f0184e15fe3`) clears entries 10 & 11 to 255 on
+        //    R8/R16/R32 single-channel formats; entry 12 stays 0.
+        assert_eq!(rt_drop_clear_bits("559d9f0184e15fe3", 10, DXGI_FORMAT_R8_UINT), 255);
+        assert_eq!(rt_drop_clear_bits("559d9f0184e15fe3", 11, DXGI_FORMAT_R8_UNORM), 255);
+        assert_eq!(rt_drop_clear_bits("559d9f0184e15fe3", 10, DXGI_FORMAT_R16_UINT), 255);
+        assert_eq!(rt_drop_clear_bits("559d9f0184e15fe3", 11, DXGI_FORMAT_R32_UINT), 255);
+        assert_eq!(rt_drop_clear_bits("559d9f0184e15fe3", 12, DXGI_FORMAT_R8_UINT), 0);
+        // `6d7fe7745ab9c6d8`: k=18 (preserves .yzw) & k=20 (read-only) skipped; k=19 clears 0xFFFF.
+        assert!(rt_drop_skip_texture("6d7fe7745ab9c6d8", 18, DXGI_FORMAT_R16_UINT));
+        assert!(rt_drop_skip_texture("6d7fe7745ab9c6d8", 20, DXGI_FORMAT_R32_UINT));
+        assert!(!rt_drop_skip_texture("6d7fe7745ab9c6d8", 17, DXGI_FORMAT_R32_UINT));
+        assert!(!rt_drop_skip_texture("6d7fe7745ab9c6d8", 19, DXGI_FORMAT_R16_UINT));
+        assert!(rt_drop_skip_texture("6d7fe7745ab9c6d8", 19, DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert_eq!(rt_drop_clear_bits("6d7fe7745ab9c6d8", 19, DXGI_FORMAT_R16_UINT), 0xFFFF);
+        assert_eq!(rt_drop_clear_bits("6d7fe7745ab9c6d8", 19, DXGI_FORMAT_R32_UINT), 0xFFFF);
+
+        // 8. Non-UAV layout transitions: SRV / COPY_SOURCE / GENERIC_READ transition cleanly and
+        //    restore; depth/stencil layouts and direct-only layouts on compute queues stay rejected.
+        let srv_t = rt_drop_clear_layout_transition(
+            D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32,
+            false,
+        )
+        .expect("SHADER_RESOURCE transitions on direct queue");
+        assert_eq!(srv_t.original_layout, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE);
+        assert_eq!(srv_t.uav_layout, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS);
+        assert_eq!(srv_t.layout_access, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
+        let copy_t = rt_drop_clear_layout_transition(
+            D3D12_BARRIER_LAYOUT_COPY_SOURCE.0 as u32,
+            true,
+        )
+        .expect("COPY_SOURCE transitions on compute queue");
+        assert_eq!(copy_t.original_layout, D3D12_BARRIER_LAYOUT_COPY_SOURCE);
+        assert_eq!(copy_t.uav_layout, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS);
+        assert_eq!(copy_t.layout_access, D3D12_BARRIER_ACCESS_COPY_SOURCE);
+        assert!(rt_drop_clear_layout_transition(
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE.0 as u32,
+            false,
+        )
+        .is_some());
+        assert!(rt_drop_clear_layout_transition(
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE.0 as u32,
+            true,
+        )
+        .is_none());
+        assert!(rt_drop_clear_layout_transition(
+            D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32,
+            true,
+        )
+        .is_none());
+        assert!(rt_drop_clear_layout_transition(
+            D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 as u32,
+            false,
+        )
+        .is_none());
+        assert!(rt_drop_clear_layout_transition(
+            D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ.0 as u32,
+            false,
+        )
+        .is_none());
+
+        // 9. Buffer-UAV miss-value lookup & safe element clamping (`5.0.3`, `#28`).
+        assert_eq!(rt_drop_buffer_clear_bits("f607780aa8e502d0", 6), Some(0x3F00_0000));
+        assert_eq!(rt_drop_buffer_clear_bits("f607780aa8e502d0", 5), None);
+        assert_eq!(rt_drop_buffer_clear_bits("32ed072b9f845048", 2), Some(0x7F7F_FFFF));
+        assert_eq!(rt_drop_buffer_clear_bits("32ed072b9f845048", 0), None);
+        assert_eq!(rt_drop_buffer_clear_bits("f22a76fcb967ee59", 8), None);
+        assert_eq!(rt_drop_buffer_clear_bits("6d7fe7745ab9c6d8", 11), None);
+        assert_eq!(rt_drop_buffer_clear_bits("0873f80dd84a3c5c", 8), None);
+        assert_eq!(rt_drop_buffer_uav_elements(0, 64, 64), Some((0, 16)));
+        assert_eq!(rt_drop_buffer_uav_elements(16, 100, 48), Some((4, 8)));
+        assert_eq!(rt_drop_buffer_uav_elements(0, 11, 64), Some((0, 2)));
+        assert_eq!(rt_drop_buffer_uav_elements(2, 16, 64), None);
+        assert_eq!(rt_drop_buffer_uav_elements(64, 16, 64), None);
+        assert_eq!(rt_drop_buffer_uav_elements(0, 3, 64), None);
     }
 
     #[test]

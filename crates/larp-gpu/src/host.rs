@@ -22009,6 +22009,11 @@ impl Host {
                         fig_ms = format_args!("{:.1}", st.fig_us as f64 / 1000.0),
                         park_ms = format_args!("{:.1}", st.park_us as f64 / 1000.0),
                         compact_ms = format_args!("{:.1}", st.compact_us as f64 / 1000.0),
+                        c_usage_ms = format_args!("{:.1}", st.compact_usage_us as f64 / 1000.0),
+                        c_sparse_ms = format_args!("{:.1}", st.compact_sparse_us as f64 / 1000.0),
+                        c_choose_ms = format_args!("{:.1}", st.compact_choose_us as f64 / 1000.0),
+                        c_place_ms = format_args!("{:.1}", st.compact_place_us as f64 / 1000.0),
+                        c_pub_ms = format_args!("{:.1}", st.compact_publish_us as f64 / 1000.0),
                         store_ms = format_args!("{:.1}", st.store_us as f64 / 1000.0),
                         spill_ms = format_args!("{:.1}", spill_ms),
                         "mips_send_detail (empty ops, slow submission trim)"
