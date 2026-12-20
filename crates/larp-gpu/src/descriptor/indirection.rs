@@ -208,13 +208,11 @@ impl IndirectionTable {
         self.gpu
     }
 
-    #[allow(dead_code)] // V6-E3 `GpuDescriptorPatcher` null-slot constant accessor
     #[inline(always)]
     pub(crate) fn title_null(&self) -> u32 {
         self.title_null
     }
 
-    #[allow(dead_code)] // V6-E3 `GpuDescriptorPatcher` UAV-capability guard
     #[inline(always)]
     pub(crate) fn is_uav_capable(&self) -> bool {
         self.uav_capable

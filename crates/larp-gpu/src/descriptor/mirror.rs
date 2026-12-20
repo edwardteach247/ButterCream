@@ -37,7 +37,6 @@ fn parse_patcher_enabled(raw: Option<&str>) -> bool {
 /// `LARP_GPU_DESC_PATCHER` (default OFF; `=1` enables the GPU compute descriptor
 /// patcher + persistent ReBAR staging path).
 #[inline(always)]
-#[allow(dead_code)]
 pub(crate) fn gpu_desc_patcher_enabled() -> bool {
     static STATE: AtomicU8 = AtomicU8::new(0);
     let s = STATE.load(Ordering::Relaxed);
