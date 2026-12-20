@@ -2,14 +2,23 @@
 // grouped by profile to eliminate per-row enum repetition (97 verified hashes across 15 profiles).
 // Not part of `crate::sources()`: each program's cache key takes what applies (`rules_for`).
 //
-// `V5-C3` audit vs `OptProfile::Auto` (`bitcode/opt.rs:3079`):
-// - 10 `WideLoads` + 3 `BalancedRematWide` entries overlap `Auto`'s low/high-pressure `OptConfig`
-//   tiers (marked below); kept pinned against VGPR/handle threshold drift until live `CardTimes`
-//   A/B confirms retirement (`AGENTS.md` Rule #2).
-// - 23 `AggressiveSinkRematWide` entries are NOT superseded by `Auto` because `lower.rs:20814`
-//   (`half_unpack_block_local_for`) explicitly gates on `OptProfile::Aggressive*` (false for `Auto`).
-// - 7 `Standard` pins guard hot-loop shaders against `Auto` promotion; 54 remaining entries use
+// `V6-D3` audit vs `OptProfile::Auto` (`bitcode/opt.rs:2960-3005`):
+// - 0 hashes retired blindly (no `CardTimes`/pressure run possible in isolation).
+// - 23 `AggressiveSinkRematWide` match `Auto`'s `loop_backedge_vgprs > 80` `OptConfig` (plus
+//   4 `AggressiveSinkRemat` + 1 `AggressiveRemat` + 1 `Aggressive` = 29 `Aggressive*` total),
+//   all BLOCKED on `v6-d1-d2` gating `lower.rs:20964` (`half_unpack_block_local_for`, formerly
+//   `20814`) on `ScalarPressure` instead of `OptProfile::Aggressive*` (false for `Auto`).
+// - 10 `WideLoads` + 3 `BalancedRematWide` (= 13) overlap `Auto`'s default / `high_pressure`
+//   `OptConfig` tiers; kept pinned against VGPR/handle/LDS threshold drift (`est_vgprs=64/84`,
+//   `inv=10`, `lds>=24 KiB && vgprs>=72`, `backedge>80`) until live `CardTimes` A/B confirms.
+// - 7 `Standard` pins guard hot-loop shaders against `Auto` `WideLoads`/`Balanced` promotion.
+// - 48 remaining entries (`18 BalancedSinkRematWide`, `8 LoopOnlyDescWide`, `8 NoHoistWide`,
+//   `4 BalancedSinkRemat`, `3 NoFixed`, `3 NoHoist`, `2 RematOnly`, `2 BalancedRemat`) use
 //   distinct `OptConfig` combinations `Auto` never emits.
+// - Cross-audit: 6 hashes overlap orthogonal `tune_table.rs` entries (no `OptProfile` override);
+//   12 hashes also have files in `shaders/replace/` (`1cd9bc63`, `21e71a82`, `2561af95`,
+//   `2dc364df`, `3084ebdc`, `488b12f5`, `48e74d16`, `6318f669`, `78a7a69c`, `940c2635`,
+//   `d9fcb8a4`, `df11dcd0`) — keep pinned until Wave D3 finishes replacement retirement.
 &[
     (OptProfile::AggressiveSinkRematWide, &[
         0x9c15_f00b_c280_65f6, 0xd6db_a265_fd10_bc2b, 0x776d_835d_a5ff_a646, 0xc7fe_ccae_4e01_e454,
