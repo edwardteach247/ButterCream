@@ -2187,17 +2187,28 @@ fn exact_srv_layout() -> bool {
 }
 
 /// Whether D3D12 accepts a texture entry's `(sync, access)` pair on one side
-/// in layout `layout_side`. `NONE` pairs with `NO_ACCESS` (and any sync with
-/// `ACCESS_COMMON`); `NO_ACCESS` on a waiting side requires `LAYOUT_UNDEFINED`
-/// (D3D12's "LayoutBefore must be LAYOUT_UNDEFINED or SyncBefore must be
-/// SYNC_NONE when AccessBefore is ACCESS_NO_ACCESS"); `ALL` stands alone; and
-/// depth-stencil, target, copy, resolve, and indirect accesses require a sync
-/// scope that produces them (Microsoft's "Access Bits Barrier Sync
-/// Compatibility"). `SPLIT` defers to the barrier's other half.
+/// in layout `layout_side`. `SYNC_NONE` requires `ACCESS_NO_ACCESS` (`id=1417`);
+/// `SYNC_ALL` and `SYNC_SPLIT` must stand alone; `ACCESS_NO_ACCESS` on a
+/// waiting side requires `LAYOUT_UNDEFINED` (`id=1331`); `LAYOUT_UNDEFINED`
+/// rejects non-`NO_ACCESS` waiting sides; and every concrete access bit
+/// requires a sync scope that produces it (Microsoft's "Access Bits Barrier
+/// Sync Compatibility"). Adapted from `Larp-Lite` / `L3-vibox` `f1ec81e7`
+/// (GPL-3.0-or-later).
 #[inline(always)]
 fn pair_legal(sync: u32, access: u32, layout_side: u32) -> bool {
     if sync == SYNC_NONE {
-        return true;
+        return access == ACCESS_NO_ACCESS;
+    }
+    if sync & SYNC_SPLIT != 0 {
+        return sync == SYNC_SPLIT && access != ACCESS_NO_ACCESS && layout_side != LAYOUT_UNDEFINED;
+    }
+    if sync & SYNC_ALL != 0 {
+        return sync == SYNC_ALL
+            && if access == ACCESS_NO_ACCESS {
+                layout_side == LAYOUT_UNDEFINED
+            } else {
+                layout_side != LAYOUT_UNDEFINED
+            };
     }
     if access == ACCESS_NO_ACCESS {
         return layout_side == LAYOUT_UNDEFINED;
@@ -2205,20 +2216,70 @@ fn pair_legal(sync: u32, access: u32, layout_side: u32) -> bool {
     if layout_side == LAYOUT_UNDEFINED {
         return false;
     }
-    if sync & SYNC_SPLIT != 0 {
+    if access == ACCESS_COMMON {
         return true;
     }
-    if sync & SYNC_ALL != 0 {
-        return sync == SYNC_ALL;
-    }
-    let unscoped = (access & (ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ) != 0
-        && sync & (SYNC_DEPTH_STENCIL | SYNC_DRAW) == 0)
-        || (access & ACCESS_RENDER_TARGET != 0 && sync & SYNC_RENDER_TARGET == 0)
-        || (access & (ACCESS_COPY_DEST | ACCESS_COPY_SOURCE) != 0 && sync & SYNC_COPY == 0)
-        || (access & (ACCESS_RESOLVE_DEST | ACCESS_RESOLVE_SOURCE) != 0
-            && sync & SYNC_RESOLVE == 0)
-        || (access & ACCESS_INDIRECT_ARGUMENT != 0 && sync & SYNC_EXECUTE_INDIRECT == 0);
+    const SHADER_SYNC: u32 =
+        SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING | SYNC_RAYTRACING;
+    let exp = expand_sync(sync);
+    let unscoped = (access & ACCESS_VERTEX_BUFFER != 0 && exp & SYNC_VERTEX_SHADING == 0)
+        || (access & ACCESS_INDEX_BUFFER != 0 && exp & SYNC_INDEX_INPUT == 0)
+        || (access & ACCESS_CONSTANT_BUFFER != 0 && exp & SHADER_SYNC == 0)
+        || (access & ACCESS_RENDER_TARGET != 0 && exp & SYNC_RENDER_TARGET == 0)
+        || (access & ACCESS_UNORDERED_ACCESS != 0 && exp & (SHADER_SYNC | SYNC_CLEAR_UAV) == 0)
+        || (access & (ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ) != 0
+            && exp & SYNC_DEPTH_STENCIL == 0)
+        || (access & ACCESS_SHADER_RESOURCE != 0 && exp & SHADER_SYNC == 0)
+        || (access & ACCESS_STREAM_OUTPUT != 0 && exp & SYNC_VERTEX_SHADING == 0)
+        || (access & ACCESS_INDIRECT_ARGUMENT != 0 && exp & SYNC_EXECUTE_INDIRECT == 0)
+        || (access & (ACCESS_COPY_DEST | ACCESS_COPY_SOURCE) != 0 && exp & SYNC_COPY == 0)
+        || (access & (ACCESS_RESOLVE_DEST | ACCESS_RESOLVE_SOURCE) != 0 && exp & SYNC_RESOLVE == 0)
+        || (access & ACCESS_RTAS_READ != 0
+            && exp & (SHADER_SYNC | SYNC_BUILD_RTAS | SYNC_COPY_RTAS) == 0)
+        || (access & ACCESS_RTAS_WRITE != 0 && exp & (SYNC_BUILD_RTAS | SYNC_COPY_RTAS) == 0)
+        || (access & ACCESS_SHADING_RATE_SOURCE != 0 && exp & SYNC_PIXEL_SHADING == 0);
     !unscoped
+}
+
+/// Normalizes a non-`LAYOUT_UNDEFINED` side's sync scope so `(sync, access, layout)`
+/// satisfies [`pair_legal`]: `ACCESS_NO_ACCESS` pairs with `SYNC_NONE`, and any
+/// `SYNC_NONE` (with access) or incompatible `(sync, access)` pair widens to `SYNC_ALL`.
+#[inline(always)]
+fn normalize_side_sync(layout: u32, access: u32, sync: u32) -> u32 {
+    if access == ACCESS_NO_ACCESS {
+        if layout == LAYOUT_UNDEFINED && sync != SYNC_NONE {
+            UNDEFINED_SYNC
+        } else {
+            SYNC_NONE
+        }
+    } else if sync == SYNC_NONE || !pair_legal(sync, access, layout) {
+        SYNC_ALL
+    } else {
+        sync
+    }
+}
+
+/// Widens the sides of `textures` whose `(sync, access, layout)` pair D3D12
+/// refuses ([`pair_legal`]) so no illegal enhanced barrier reaches `Barrier()`
+/// (safety net from `Larp-Lite` / `L3-vibox` `f1ec81e7`, GPL-3.0-or-later).
+/// Returns how many sides changed.
+fn repair_pairs(textures: &mut [Texture]) -> u32 {
+    let mut repaired = 0;
+    for t in textures.iter_mut() {
+        for i in 0..2 {
+            if pair_legal(t.sync[i], t.access[i], t.layout[i]) {
+                continue;
+            }
+            if t.layout[i] == LAYOUT_UNDEFINED {
+                t.access[i] = ACCESS_NO_ACCESS;
+                t.sync[i] = UNDEFINED_SYNC;
+            } else {
+                t.sync[i] = normalize_side_sync(t.layout[i], t.access[i], t.sync[i]);
+            }
+            repaired += 1;
+        }
+    }
+    repaired
 }
 
 #[cold]
@@ -2243,6 +2304,13 @@ fn side_special(layout: u32, access: u32, sync: u32, depth_unordered: bool, exac
                 if no_acc { sync } else { sync_with_copy },
             )
         }
+        LAYOUT_COMMON | LAYOUT_DIRECT_COMMON | LAYOUT_COMPUTE_COMMON
+            if depth_unordered && (access & ACCESS_UNORDERED_ACCESS) != 0 =>
+        {
+            // D3D12 Enhanced Barriers layout compatibility: depth textures have no UAV,
+            // and COMMON layouts reject ACCESS_UNORDERED_ACCESS on non-simultaneous textures.
+            (layout, access & !ACCESS_UNORDERED_ACCESS, sync)
+        }
         LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ if !exact_srv => {
             let out_layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
             let add_copy = (access != ACCESS_NO_ACCESS) & ((access & ACCESS_SHADER_RESOURCE) != 0);
@@ -2254,28 +2322,28 @@ fn side_special(layout: u32, access: u32, sync: u32, depth_unordered: bool, exac
         }
         _ => (layout, access, sync),
     };
-    (layout, access, sync)
+    let out_sync = normalize_side_sync(layout, access, sync);
+    (layout, access, out_sync)
 }
 
 #[inline(always)]
 fn side_with(layout: u32, access: u32, sync: u32, depth_unordered: bool, exact_srv: bool) -> (u32, u32, u32) {
     let is_undef = layout == LAYOUT_UNDEFINED;
+    let is_common =
+        (layout == LAYOUT_COMMON) | (layout == LAYOUT_DIRECT_COMMON) | (layout == LAYOUT_COMPUTE_COMMON);
     let special = (!exact_srv & !is_undef)
         | (layout == LAYOUT_DISPLAYED)
-        | (depth_unordered & (layout == LAYOUT_UNORDERED_ACCESS));
+        | (depth_unordered
+            & ((layout == LAYOUT_UNORDERED_ACCESS)
+                | (is_common & ((access & ACCESS_UNORDERED_ACCESS) != 0))));
     if special {
         return side_special(layout, access, sync, depth_unordered, exact_srv);
     }
-    let force_all = ((sync & SYNC_ALL) != 0) | ((sync == SYNC_NONE) & (access != ACCESS_NO_ACCESS));
-    let out_access = if is_undef { ACCESS_NO_ACCESS } else { access };
-    let out_sync = if is_undef {
-        UNDEFINED_SYNC
-    } else if force_all {
-        SYNC_ALL
-    } else {
-        sync
-    };
-    (layout, out_access, out_sync)
+    if is_undef {
+        return (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, UNDEFINED_SYNC);
+    }
+    let out_sync = normalize_side_sync(layout, access, sync);
+    (layout, access, out_sync)
 }
 
 #[inline(always)]
@@ -3150,7 +3218,7 @@ fn depth_written_textures(
     let before_sync = SYNC_ALL_SHADING | SYNC_DEPTH_STENCIL | SYNC_COPY;
     // D3D12 Enhanced Barriers layout compatibility: LAYOUT_COMMON permits
     // SRV/copy accesses (not UNORDERED_ACCESS; depth textures have no UAV).
-    let before_access = ACCESS_COMMON;
+    let before_access = ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE | ACCESS_COPY_DEST;
     let enter = if discard_enter {
         Texture {
             sync: [before_sync, SYNC_DEPTH_STENCIL],
@@ -5865,7 +5933,10 @@ fn record_in_place(
             return;
         }
     }
-    record_plain(list7, globals, buffers, textures);
+    if !textures.is_empty() {
+        repair_pairs(textures);
+    }
+    record_plain_checked(list7, globals, buffers, textures);
 }
 
 const COMPUTE_VALID_SYNC: u32 = D3D12_BARRIER_SYNC_ALL.0 as u32
@@ -6063,6 +6134,24 @@ fn compute_texture_side_with(
 }
 
 fn record_plain(
+    list7: &ID3D12GraphicsCommandList7,
+    globals: &[Global],
+    buffers: &[Buffer],
+    textures: &[Texture],
+) {
+    if textures.iter().any(|t| {
+        !pair_legal(t.sync[0], t.access[0], t.layout[0])
+            || !pair_legal(t.sync[1], t.access[1], t.layout[1])
+    }) {
+        let mut fixed = textures.to_vec();
+        repair_pairs(&mut fixed);
+        record_plain_checked(list7, globals, buffers, &fixed);
+        return;
+    }
+    record_plain_checked(list7, globals, buffers, textures);
+}
+
+fn record_plain_checked(
     list7: &ID3D12GraphicsCommandList7,
     globals: &[Global],
     buffers: &[Buffer],
@@ -12196,44 +12285,213 @@ mod device_copy_source_tests {
     #[test]
     fn v6_a6_pair_legal_validates_sync_access_and_layout_and_side_with_fixes_illegal_pairs() {
         use super::{
-            ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_DEPTH_STENCIL_READ,
-            ACCESS_DEPTH_STENCIL_WRITE, ACCESS_INDIRECT_ARGUMENT, ACCESS_NO_ACCESS,
-            ACCESS_RENDER_TARGET, ACCESS_RESOLVE_DEST, ACCESS_RESOLVE_SOURCE,
-            ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, LAYOUT_COMMON, LAYOUT_COPY_DEST,
-            LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_GENERIC_READ, LAYOUT_RENDER_TARGET,
-            LAYOUT_RESOLVE_DEST, LAYOUT_UNDEFINED, SYNC_ALL, SYNC_ALL_SHADING,
-            SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_DEPTH_STENCIL, SYNC_DRAW,
-            SYNC_EXECUTE_INDIRECT, SYNC_NONE, SYNC_PIXEL_SHADING, SYNC_RENDER_TARGET,
-            SYNC_RESOLVE, SYNC_SPLIT, pair_legal, side_with,
+            ACCESS_COMMON, ACCESS_CONSTANT_BUFFER, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE,
+            ACCESS_DEPTH_STENCIL_READ, ACCESS_DEPTH_STENCIL_WRITE, ACCESS_INDEX_BUFFER,
+            ACCESS_INDIRECT_ARGUMENT, ACCESS_NO_ACCESS, ACCESS_RENDER_TARGET, ACCESS_RESOLVE_DEST,
+            ACCESS_RESOLVE_SOURCE, ACCESS_RTAS_READ, ACCESS_RTAS_WRITE, ACCESS_SHADER_RESOURCE,
+            ACCESS_SHADING_RATE_SOURCE, ACCESS_STREAM_OUTPUT, ACCESS_UNORDERED_ACCESS,
+            ACCESS_VERTEX_BUFFER, LAYOUT_COMMON, LAYOUT_COMPUTE_COMMON, LAYOUT_COPY_DEST,
+            LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_DIRECT_COMMON, LAYOUT_DIRECT_GENERIC_READ,
+            LAYOUT_GENERIC_READ, LAYOUT_RENDER_TARGET, LAYOUT_RESOLVE_DEST, LAYOUT_SHADER_RESOURCE,
+            LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, SYNC_ALL, SYNC_ALL_SHADING, SYNC_BUILD_RTAS,
+            SYNC_CLEAR_UAV, SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_DEPTH_STENCIL, SYNC_DRAW,
+            SYNC_EXECUTE_INDIRECT, SYNC_INDEX_INPUT, SYNC_NONE, SYNC_PIXEL_SHADING,
+            SYNC_RENDER_TARGET, SYNC_RESOLVE, SYNC_SPLIT, SYNC_VERTEX_SHADING, Texture, WHOLE,
+            pair_legal, repair_pairs, side_with,
         };
 
         // NO_ACCESS requires LAYOUT_UNDEFINED when waiting, or SYNC_NONE.
         assert!(pair_legal(SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_COMMON));
+        assert!(pair_legal(SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED));
         assert!(pair_legal(SYNC_ALL, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED));
+        assert!(!pair_legal(SYNC_ALL | SYNC_COPY, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED));
+        assert!(!pair_legal(SYNC_SPLIT | SYNC_COPY, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED));
         assert!(!pair_legal(SYNC_PIXEL_SHADING, ACCESS_NO_ACCESS, LAYOUT_COMMON));
+        // SYNC_NONE rejects every access other than ACCESS_NO_ACCESS (D3D12 id=1417).
+        assert!(!pair_legal(SYNC_NONE, ACCESS_COMMON, LAYOUT_COMMON));
+        assert!(!pair_legal(SYNC_NONE, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE));
         // LAYOUT_UNDEFINED rejects non-NO_ACCESS accesses when sync != SYNC_NONE.
         assert!(!pair_legal(SYNC_ALL, ACCESS_COMMON, LAYOUT_UNDEFINED));
         assert!(!pair_legal(SYNC_COPY, ACCESS_COPY_DEST, LAYOUT_UNDEFINED));
-        // SYNC_SPLIT defers; SYNC_ALL must stand alone.
+        // SYNC_SPLIT and SYNC_ALL must each stand alone.
         assert!(pair_legal(SYNC_SPLIT, ACCESS_RENDER_TARGET, LAYOUT_RENDER_TARGET));
+        assert!(!pair_legal(SYNC_SPLIT | SYNC_COPY, ACCESS_RENDER_TARGET, LAYOUT_RENDER_TARGET));
+        assert!(!pair_legal(SYNC_SPLIT, ACCESS_NO_ACCESS, LAYOUT_COMMON));
+        assert!(!pair_legal(SYNC_SPLIT, ACCESS_RENDER_TARGET, LAYOUT_UNDEFINED));
         assert!(pair_legal(SYNC_ALL, ACCESS_RENDER_TARGET, LAYOUT_RENDER_TARGET));
         assert!(!pair_legal(SYNC_ALL | SYNC_COPY, ACCESS_RENDER_TARGET, LAYOUT_RENDER_TARGET));
-        // Access/sync compatibility checks.
+        // Exact D3D12 id=1331 repro: SYNC_COPY + DEPTH_STENCIL_READ | SHADER_RESOURCE.
+        assert!(!pair_legal(
+            SYNC_COPY,
+            ACCESS_DEPTH_STENCIL_READ | ACCESS_SHADER_RESOURCE,
+            LAYOUT_DIRECT_GENERIC_READ
+        ));
+        assert!(!pair_legal(
+            SYNC_COPY,
+            ACCESS_DEPTH_STENCIL_READ | ACCESS_SHADER_RESOURCE,
+            LAYOUT_GENERIC_READ
+        ));
+        assert!(pair_legal(
+            SYNC_DEPTH_STENCIL | SYNC_PIXEL_SHADING,
+            ACCESS_DEPTH_STENCIL_READ | ACCESS_SHADER_RESOURCE,
+            LAYOUT_DIRECT_GENERIC_READ
+        ));
+        // Access/sync compatibility checks (full D3D12 table).
         assert!(!pair_legal(SYNC_ALL_SHADING | SYNC_COPY, ACCESS_DEPTH_STENCIL_WRITE, LAYOUT_DEPTH_STENCIL_WRITE));
         assert!(pair_legal(SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE, LAYOUT_DEPTH_STENCIL_WRITE));
         assert!(pair_legal(SYNC_DRAW, ACCESS_DEPTH_STENCIL_READ, LAYOUT_DEPTH_STENCIL_WRITE));
         assert!(!pair_legal(SYNC_PIXEL_SHADING, ACCESS_RENDER_TARGET, LAYOUT_RENDER_TARGET));
         assert!(pair_legal(SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET, LAYOUT_RENDER_TARGET));
+        assert!(pair_legal(SYNC_DRAW, ACCESS_RENDER_TARGET, LAYOUT_RENDER_TARGET));
         assert!(!pair_legal(SYNC_COMPUTE_SHADING, ACCESS_COPY_DEST, LAYOUT_COPY_DEST));
         assert!(pair_legal(SYNC_COPY, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, LAYOUT_COPY_DEST));
         assert!(!pair_legal(SYNC_RENDER_TARGET, ACCESS_RESOLVE_DEST, LAYOUT_RESOLVE_DEST));
         assert!(pair_legal(SYNC_RESOLVE, ACCESS_RESOLVE_SOURCE | ACCESS_RESOLVE_DEST, LAYOUT_RESOLVE_DEST));
         assert!(!pair_legal(SYNC_COMPUTE_SHADING, ACCESS_INDIRECT_ARGUMENT, LAYOUT_GENERIC_READ));
         assert!(pair_legal(SYNC_EXECUTE_INDIRECT, ACCESS_INDIRECT_ARGUMENT, LAYOUT_GENERIC_READ));
+        assert!(!pair_legal(SYNC_COPY, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE));
+        assert!(pair_legal(SYNC_DRAW, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE));
+        assert!(pair_legal(SYNC_ALL_SHADING | SYNC_COPY, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE));
+        assert!(!pair_legal(SYNC_COPY, ACCESS_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS));
+        assert!(pair_legal(SYNC_CLEAR_UAV, ACCESS_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS));
+        assert!(!pair_legal(SYNC_COPY, ACCESS_CONSTANT_BUFFER, LAYOUT_COMMON));
+        assert!(pair_legal(SYNC_COMPUTE_SHADING, ACCESS_CONSTANT_BUFFER, LAYOUT_COMMON));
+        assert!(!pair_legal(SYNC_PIXEL_SHADING, ACCESS_VERTEX_BUFFER, LAYOUT_COMMON));
+        assert!(pair_legal(SYNC_VERTEX_SHADING, ACCESS_VERTEX_BUFFER, LAYOUT_COMMON));
+        assert!(!pair_legal(SYNC_VERTEX_SHADING, ACCESS_INDEX_BUFFER, LAYOUT_COMMON));
+        assert!(pair_legal(SYNC_INDEX_INPUT, ACCESS_INDEX_BUFFER, LAYOUT_COMMON));
+        assert!(!pair_legal(SYNC_PIXEL_SHADING, ACCESS_STREAM_OUTPUT, LAYOUT_COMMON));
+        assert!(pair_legal(SYNC_DRAW, ACCESS_STREAM_OUTPUT, LAYOUT_COMMON));
+        assert!(!pair_legal(SYNC_COMPUTE_SHADING, ACCESS_SHADING_RATE_SOURCE, LAYOUT_GENERIC_READ));
+        assert!(pair_legal(SYNC_PIXEL_SHADING, ACCESS_SHADING_RATE_SOURCE, LAYOUT_GENERIC_READ));
+        assert!(!pair_legal(SYNC_COPY, ACCESS_RTAS_READ, LAYOUT_COMMON));
+        assert!(pair_legal(SYNC_BUILD_RTAS, ACCESS_RTAS_READ | ACCESS_RTAS_WRITE, LAYOUT_COMMON));
+        assert!(!pair_legal(SYNC_COMPUTE_SHADING, ACCESS_RTAS_WRITE, LAYOUT_COMMON));
 
-        // `side_with` normalization assertions disabled while `9e8bbd0` reverts
-        // `a26770f`'s `side_with`/`side_special` changes (D3D12 id=1331 / 0x80070057).
-        let _ = crate::barriers::LAYOUT_UNORDERED_ACCESS;
+        // Re-enabled `side_with` normalization assertions (previously disabled by d1f9a6b).
+        assert_eq!(
+            side_with(LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_PIXEL_SHADING, false, true),
+            (LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE)
+        );
+        assert_eq!(
+            side_with(LAYOUT_UNORDERED_ACCESS, ACCESS_NO_ACCESS, SYNC_COMPUTE_SHADING, true, true),
+            (LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE)
+        );
+        assert_eq!(
+            side_with(LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE, SYNC_ALL_SHADING | SYNC_COPY, false, true),
+            (LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE, SYNC_ALL)
+        );
+        assert_eq!(
+            side_with(LAYOUT_RENDER_TARGET, ACCESS_RENDER_TARGET, SYNC_ALL | SYNC_COPY, false, true),
+            (LAYOUT_RENDER_TARGET, ACCESS_RENDER_TARGET, SYNC_ALL)
+        );
+        assert_eq!(
+            side_with(LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE, SYNC_ALL_SHADING, true, true),
+            (LAYOUT_COMMON, ACCESS_SHADER_RESOURCE, SYNC_ALL_SHADING)
+        );
+        assert_eq!(
+            side_with(LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, true, true),
+            (LAYOUT_COMMON, ACCESS_COMMON, SYNC_COMPUTE_SHADING)
+        );
+        assert_eq!(
+            side_with(LAYOUT_DIRECT_COMMON, ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE, SYNC_ALL_SHADING, true, true),
+            (LAYOUT_DIRECT_COMMON, ACCESS_SHADER_RESOURCE, SYNC_ALL_SHADING)
+        );
+        assert_eq!(
+            side_with(LAYOUT_COMPUTE_COMMON, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, true, true),
+            (LAYOUT_COMPUTE_COMMON, ACCESS_COMMON, SYNC_COMPUTE_SHADING)
+        );
+        assert_eq!(
+            side_with(LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, false, true),
+            (LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING)
+        );
+        // Exact id=1331 normalization in `side_with` (both exact_srv=true and false).
+        assert_eq!(
+            side_with(
+                LAYOUT_DIRECT_GENERIC_READ,
+                ACCESS_DEPTH_STENCIL_READ | ACCESS_SHADER_RESOURCE,
+                SYNC_COPY,
+                false,
+                true
+            ),
+            (LAYOUT_DIRECT_GENERIC_READ, ACCESS_DEPTH_STENCIL_READ | ACCESS_SHADER_RESOURCE, SYNC_ALL)
+        );
+        assert_eq!(
+            side_with(
+                LAYOUT_DIRECT_GENERIC_READ,
+                ACCESS_DEPTH_STENCIL_READ | ACCESS_SHADER_RESOURCE,
+                SYNC_COPY,
+                false,
+                false
+            ),
+            (
+                LAYOUT_DIRECT_GENERIC_READ,
+                ACCESS_DEPTH_STENCIL_READ | ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
+                SYNC_ALL
+            )
+        );
+        assert_eq!(
+            side_with(LAYOUT_RENDER_TARGET, ACCESS_RENDER_TARGET, SYNC_SPLIT | SYNC_COPY, false, true),
+            (LAYOUT_RENDER_TARGET, ACCESS_RENDER_TARGET, SYNC_ALL)
+        );
+        assert_eq!(
+            side_with(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_NONE, false, true),
+            (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_ALL)
+        );
+
+        // `repair_pairs` safety net leaves valid barriers untouched and repairs illegal pairs.
+        let mut legal = [Texture {
+            sync: [SYNC_RENDER_TARGET, SYNC_DEPTH_STENCIL | SYNC_PIXEL_SHADING],
+            access: [ACCESS_RENDER_TARGET, ACCESS_DEPTH_STENCIL_READ | ACCESS_SHADER_RESOURCE],
+            layout: [LAYOUT_RENDER_TARGET, LAYOUT_DIRECT_GENERIC_READ],
+            resource: std::ptr::null_mut(),
+            sub: WHOLE,
+            flags: 0,
+        }];
+        assert_eq!(repair_pairs(&mut legal), 0);
+
+        let mut broken = [
+            Texture {
+                sync: [SYNC_PIXEL_SHADING, SYNC_COPY],
+                access: [ACCESS_NO_ACCESS, ACCESS_DEPTH_STENCIL_READ | ACCESS_SHADER_RESOURCE],
+                layout: [LAYOUT_COMMON, LAYOUT_DIRECT_GENERIC_READ],
+                resource: std::ptr::null_mut(),
+                sub: WHOLE,
+                flags: 0,
+            },
+            Texture {
+                sync: [SYNC_COPY, SYNC_NONE],
+                access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+                layout: [LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE],
+                resource: std::ptr::null_mut(),
+                sub: WHOLE,
+                flags: 0,
+            },
+            Texture {
+                sync: [SYNC_ALL | SYNC_COPY, SYNC_SPLIT | SYNC_COPY],
+                access: [ACCESS_NO_ACCESS, ACCESS_RENDER_TARGET],
+                layout: [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET],
+                resource: std::ptr::null_mut(),
+                sub: WHOLE,
+                flags: 0,
+            },
+        ];
+        assert_eq!(repair_pairs(&mut broken), 6);
+        assert_eq!(broken[0].sync, [SYNC_NONE, SYNC_ALL]);
+        assert_eq!(broken[1].sync, [SYNC_ALL, SYNC_ALL]);
+        assert_eq!(broken[1].access[0], ACCESS_NO_ACCESS);
+        assert_eq!(broken[2].sync, [SYNC_ALL, SYNC_ALL]);
+        for t in &broken {
+            for i in 0..2 {
+                assert!(
+                    pair_legal(t.sync[i], t.access[i], t.layout[i]),
+                    "repaired pair still illegal side {i}: sync={:#x} access={:#x} layout={}",
+                    t.sync[i],
+                    t.access[i],
+                    t.layout[i]
+                );
+            }
+        }
     }
 
     #[test]
