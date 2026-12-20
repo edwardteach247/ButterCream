@@ -16264,7 +16264,12 @@ impl State {
             crate::barriers::loom_work(list);
             crate::query::before_draw(list);
             let (mx, my, mz) = if infinite_gpu_sim() == InfiniteGpuSim::Tiny { (1, 1, 1) } else { (x, y, z) };
-            unsafe { list.list7.DispatchMesh(mx, my, mz) };
+            if matches!(p.mesh_exec, crate::legacy::MeshExec::Native) {
+                unsafe { list.list7.DispatchMesh(mx, my, mz) };
+            } else {
+                crate::legacy::dispatch_mesh_legacy(list, &p.mesh_exec, mx);
+                self.v2_bind.invalidate_topology();
+            }
             if pass_hoist_should_latch_drawn(mdei_pass_hoist_mode(), p.any_stores || p.any_uav_writes) {
                 self.pass_has_drawn = true;
             }
@@ -22870,12 +22875,45 @@ impl State {
                 || crate::host::host().is_some_and(|h| {
                     crate::rt::indirect_rays::IndirectRaysConverter::get_or_init(&h.device).is_some()
                 }));
+        let legacy_mesh_corner = matches!(kind, MESH | MESH_X)
+            && matches!(p.mesh_exec, crate::legacy::MeshExec::CornerVs { .. });
         let needs_rewrite = expand_rects
             || parts.is_some()
             || ser_indirect_ready
             || kind == MESH_X
             || (kind == MESH && self.cull_chain_dispatched);
-        let (owned_bounded, bounded_raw, at, exec_kind, exec_stride, ran_compute, ser_converted) = if needs_rewrite {
+        let (owned_bounded, bounded_raw, at, exec_kind, exec_stride, ran_compute, ser_converted) = if let crate::legacy::MeshExec::CornerVs { vertices_per_group } = p.mesh_exec
+            && matches!(kind, MESH | MESH_X)
+        {
+            self.flush_mdei(list);
+            let Some(args_res) = (unsafe { ID3D12Resource::from_raw_borrowed(&args_buf_raw) }) else {
+                why("legacy corner mesh indirect: missing args resource");
+                return IndirectOutcome::Dropped;
+            };
+            let cnt_res = counter_raw
+                .as_ref()
+                .and_then(|(raw, _)| unsafe { ID3D12Resource::from_raw_borrowed(raw) });
+            let cnt_arg = cnt_res
+                .as_ref()
+                .zip(counter_raw)
+                .map(|(r, (_, off))| (*r, off));
+            let Some((dst, dst_at)) = crate::indirect::expand_corner_mesh_draw(
+                list,
+                (args_res, offset),
+                cnt_arg,
+                stride,
+                max,
+                vertices_per_group,
+            ) else {
+                why("legacy corner mesh indirect: expand_corner_mesh_draw failed");
+                return IndirectOutcome::Dropped;
+            };
+            let dst_raw = dst.as_raw();
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+            self.bump_draw_state();
+            (Some(dst), dst_raw, dst_at, DRAW, 16, true, false)
+        } else if needs_rewrite {
             let Some(rewritten) = self.execute_indirect_rewrite_cold(
                 list,
                 p,
@@ -22919,7 +22957,13 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let _ = ran_compute;
         let _keep_owned = owned_bounded;
-        let signature_raw = if ser_converted {
+        let signature_raw = if legacy_mesh_corner {
+            let Some(sig) = crate::indirect::corner_mesh_draw_signature() else {
+                why("no legacy corner mesh draw signature");
+                return IndirectOutcome::Dropped;
+            };
+            sig.as_raw()
+        } else if ser_converted {
             let Some(conv) = crate::host::host()
                 .and_then(|h| crate::rt::indirect_rays::IndirectRaysConverter::get_or_init(&h.device))
             else {
@@ -22960,6 +23004,7 @@ impl State {
             && count.is_none()
             && parts.is_none()
             && !ran_compute
+            && !legacy_mesh_corner
             && !ser_converted
             && self.quad_mask.is_none()
             && self.upload_blocks.is_empty()
@@ -23460,6 +23505,13 @@ impl State {
                 self.host_pipeline = 0;
                 self.bump_draw_state();
             } else {
+                if kind != DISPATCH && matches!(p.mesh_exec, crate::legacy::MeshExec::CornerVs { .. }) {
+                    unsafe {
+                        list.list
+                            .IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    }
+                    self.v2_bind.invalidate_topology();
+                }
                 // SAFETY: open list with held/immortal `bounded_raw`, `signature_raw`, `counter_raw`.
                 let ok = unsafe {
                     match (

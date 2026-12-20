@@ -226,6 +226,13 @@ pub(crate) fn install(c: LegacyCompat) {
     let m = installed.mask();
     MASK.store(m, Ordering::Relaxed);
     ACTIVE.store(m != 0, Ordering::Relaxed);
+    larp_shader::emit::legacy::configure(larp_shader::emit::legacy::LegacyShaderConfig {
+        mesh_emul: installed.mesh_emul,
+        bary_compat: installed.bary_compat,
+        no_rt_miss: installed.no_rt_miss,
+        no_native_16bit: installed.no_native_16bit,
+        bary_exact: matches!(installed.bary_mode, LegacyBaryMode::Exact),
+    });
     if let Some(configure) = SHADER_CONFIG.get() {
         configure(installed);
     }
@@ -333,16 +340,50 @@ pub(crate) fn execute_indirect_mesh_legacy(
     }
 }
 
+/// Default lowering adapter backed directly by `larp_shader::emit::legacy`.
+pub(crate) fn lower_mesh_with_shader_crate(req: &MeshLowerRequest<'_>) -> Result<LoweredMesh, String> {
+    if larp_shader::emit::legacy::is_corner_eligible_container(req.ms_container) {
+        let corner = larp_shader::emit::legacy::translate_corner_mesh(req.ms_container)
+            .map_err(|e| format!("translate_corner_mesh failed: {e}"))?;
+        let bindings = BindingParity {
+            user_data_dwords: corner.vertex.user_data_dwords(),
+            static_sampler_count: corner.vertex.static_samplers.len(),
+            root_cbvs: corner.vertex.root_cbvs.clone(),
+            root_srvs: corner.vertex.root_srvs.clone(),
+            root_uavs: corner.vertex.root_uavs.clone(),
+        };
+        return Ok(LoweredMesh::Corner(CornerMeshArtifact {
+            vs_dxil: corner.vertex.dxil,
+            ps_dxil: req.ps_dxil.map(|b| b.to_vec()),
+            vertices_per_group: corner.vertices_per_group,
+            bindings,
+        }));
+    }
+    let expanded = larp_shader::emit::legacy::translate_expanded_mesh(req.ms_container, req.ps_dxil)
+        .map_err(|e| format!("translate_expanded_mesh failed: {e}"))?;
+    Ok(LoweredMesh::Expanded(mesh_expand::ExpandedMeshArtifact {
+        cs_dxil: expanded.compute.dxil,
+        vs_dxil: expanded.vertex.dxil,
+        ps_dxil: req.ps_dxil.map(|b| b.to_vec()),
+        max_vertices: expanded.layout.max_vertices,
+        max_primitives: expanded.layout.max_primitives,
+        threads_per_group: 128,
+        record_bytes_per_group: expanded.layout.record_bytes(),
+    }))
+}
+
 /// Builds a lowered Tier-A (`CornerVs`) or Tier-B (`ExpandedCs`) mesh pipeline through
-/// the registered [`MeshLowerFn`] adapter.
+/// the registered [`MeshLowerFn`] adapter (falling back directly to `larp_shader::emit::legacy`).
 pub(crate) fn build_mesh_pipeline<T>(
     req: &MeshLowerRequest<'_>,
     build_corner: impl FnOnce(CornerMeshArtifact) -> Result<T, String>,
     build_expanded: impl FnOnce(mesh_expand::ExpandedMeshArtifact) -> Result<T, String>,
 ) -> Result<T, String> {
-    let lower = mesh_lowering()
-        .ok_or_else(|| "legacy mesh lowering backend not registered yet".to_owned())?;
-    match lower(req)? {
+    let lowered = match mesh_lowering() {
+        Some(lower) => lower(req)?,
+        None => lower_mesh_with_shader_crate(req)?,
+    };
+    match lowered {
         LoweredMesh::Corner(artifact) => build_corner(artifact),
         LoweredMesh::Expanded(artifact) => build_expanded(artifact),
     }
@@ -408,7 +449,7 @@ mod tests {
     }
 
     #[test]
-    fn build_mesh_pipeline_returns_clean_error_without_backend() {
+    fn build_mesh_pipeline_returns_clean_error_on_empty_container() {
         let req = MeshLowerRequest {
             ms_hash: "0000000000000001",
             ms_container: &[],
@@ -417,6 +458,6 @@ mod tests {
             bary_mode: LegacyBaryMode::Fast,
         };
         let err = build_mesh_pipeline(&req, |_| Ok(()), |_| Ok(())).unwrap_err();
-        assert!(err.contains("not registered"), "unexpected error: {err}");
+        assert!(err.contains("not a DXBC container") || err.contains("not registered"), "unexpected error: {err}");
     }
 }

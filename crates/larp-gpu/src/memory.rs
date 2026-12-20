@@ -435,6 +435,7 @@ impl Memory {
                     return Err("no number left for another copy");
                 };
                 self.handed += 1;
+                shadow.reached_by_address();
                 self.by_shadow.insert(
                     key,
                     CopyNumber::try_from(n).expect("copy index is bounded by COPIES"),

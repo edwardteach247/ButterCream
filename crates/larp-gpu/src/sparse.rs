@@ -606,7 +606,7 @@ impl Sparse {
         let host = crate::host::host()?;
         let heap_kind = match self.class {
             Class::Geometry => crate::heaps::Kind::CardGeometry,
-            Class::Positions | Class::Structures => crate::heaps::Kind::Card,
+            Class::Positions | Class::Structures => crate::heaps::rt_tile_kind(),
         };
         let mut stash: Vec<(u32, crate::heaps::Tiles)> = Vec::new();
         loop {
