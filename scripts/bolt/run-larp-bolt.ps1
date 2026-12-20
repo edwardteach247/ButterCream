@@ -107,7 +107,7 @@ if ($UProfSessionDir) {
         $uprofOut = Join-Path $WorkDir 'uprof-report'
         New-Item -ItemType Directory -Path $uprofOut -Force | Out-Null
         Write-Host "[larp-bolt] Exporting AMD uProf session -> $uprofOut"
-        & $uprofCli.Source report --input-dir $UProfSessionDir --show-percentage --cutoff 0 --report-output $uprofOut
+        & $uprofCli.Source report --input-dir $UProfSessionDir --cutoff 0 --report-output $uprofOut
         if ($LASTEXITCODE -ne 0) {
             throw "AMDuProfCLI report failed with exit code $LASTEXITCODE."
         }

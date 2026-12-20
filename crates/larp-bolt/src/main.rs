@@ -91,6 +91,8 @@ fn main() -> Result<()> {
 
     let original = std::fs::read(&cli.input)
         .with_context(|| format!("reading {}", cli.input.display()))?;
+    let source_hash = blake3::hash(&original);
+    let source_hash_hex = source_hash.to_hex();
     let info = ImageInfo::parse(&original)?;
     let text = info
         .sections
@@ -107,6 +109,7 @@ fn main() -> Result<()> {
     };
 
     let mut prof = larp_bolt::profile::ProfileData::default();
+    prof.set_expected_module_hash(Some(&source_hash_hex[..16]));
     for path in &cli.profile {
         let prev_edges = prof.edges_matched;
         let matched = prof.load_file_with_base(
