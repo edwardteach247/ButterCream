@@ -65,18 +65,53 @@ macro_rules! once {
     }};
 }
 
-/// Whether DLSS frame generation goes through Streamline: only with
-/// `LARP_FG_BACKEND=streamline` (or `sl`). Unset or anything else: larp's
-/// own NGX path, on Windows and under Wine alike.
+/// `W14C-12` (`80-vcrr`): resolves whether DLSS-FG uses Streamline.
+/// When `LARP_FG_BACKEND` is unset/empty, defaults to `true` when BOTH
+/// `System32\nvapi64.dll` and a Streamline runtime (`sl.interposer.dll`) are
+/// present; explicit `LARP_FG_BACKEND=ngx|dlss|0|off|...` forces native NGX.
+pub(crate) fn default_backend_streamline(
+    nvapi_present: bool,
+    sl_runtime_present: bool,
+    explicit: Option<&str>,
+) -> bool {
+    match explicit.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("streamline" | "sl") => true,
+        Some("") | None => nvapi_present && sl_runtime_present,
+        Some(_) => false,
+    }
+}
+
+fn system_nvapi_present() -> bool {
+    #[cfg(windows)]
+    {
+        let sys_dir = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        sys_dir.join("System32").join("nvapi64.dll").is_file()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Whether DLSS frame generation goes through Streamline (`W14C-12`, `80-vcrr`):
+/// explicit `LARP_FG_BACKEND=streamline|sl` forces on; explicit other values
+/// force off; when unset, defaults on only when `System32\nvapi64.dll` and a
+/// Streamline runtime (`sl.interposer.dll`) are both present.
 pub fn backend_streamline() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_FG_BACKEND")
-            .ok()
-            .map(|v| v.trim().to_ascii_lowercase())
-            .is_some_and(|v| v == "streamline" || v == "sl");
+        let explicit = std::env::var("LARP_FG_BACKEND").ok();
+        let on = default_backend_streamline(system_nvapi_present(), dir().is_some(), explicit.as_deref());
         if on {
-            tracing::info!("frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)");
+            if explicit.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+                tracing::info!("frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)");
+            } else {
+                tracing::info!(
+                    "frame generation: defaulting to Streamline backend (System32\\nvapi64.dll + sl.interposer.dll present)"
+                );
+            }
         }
         on
     })
@@ -1352,7 +1387,13 @@ pub(crate) fn tag_on_list(
     };
     LAST_NO_TOKEN.store(false, Relaxed);
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    let inputs = crate::dlssfg::for_streamline(wanted != 0);
+    // `W14A-12`: pause Streamline FG strictly when F10 menu (`Place::Middle`) is open,
+    // never for F9 corner HUD (`Place::Corner`) or status toasts (`Place::Top`).
+    let inputs = if crate::overlay::menu_shown() {
+        None
+    } else {
+        crate::dlssfg::for_streamline(wanted != 0)
+    };
     let (previous_sizes, now) = {
         let now = Instant::now();
         let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2217,5 +2258,13 @@ mod slfg_stability_tests {
         assert_eq!(unsupported_hint(abi::RESULT_DRIVER_OUT_OF_DATE, None), " (update the NVIDIA driver)");
         assert!(!unsupported_hint(abi::RESULT_OS_DISABLED_HWS, None).is_empty());
         assert_eq!(unsupported_hint(abi::RESULT_OK, None), "");
+
+        // `W14C-12` (`80-vcrr`): default to Streamline only when nvapi64 + runtime exist.
+        assert!(default_backend_streamline(true, true, None));
+        assert!(!default_backend_streamline(true, false, None));
+        assert!(!default_backend_streamline(false, true, None));
+        assert!(!default_backend_streamline(true, true, Some("ngx")));
+        assert!(default_backend_streamline(false, false, Some("streamline")));
+        assert!(default_backend_streamline(false, false, Some("SL")));
     }
 }

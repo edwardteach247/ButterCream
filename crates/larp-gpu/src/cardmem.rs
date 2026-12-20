@@ -201,14 +201,67 @@ impl Figures {
     /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`] (or fixed
     /// `128 MiB` on AMD APU UMA per `17-revive 53ba261`).
     pub(crate) fn reserve(&self) -> u64 {
-        reserve_for(self.budget, crate::host::uma_opt())
+        reserve_for_with_slim(self.budget, crate::host::uma_opt(), slim_vram_reserve())
+    }
+}
+
+/// `LARP_SLIM_VRAM_RESERVE` (default ON unless `0|off|false|no`, `85-vodka-slim`):
+/// tighter VRAM reserve (`budget/32`, floor `128 MiB`) on `<10 GiB` cards and
+/// `budget/4` auto stream cap on `<5.6 GiB` cards.
+pub(crate) fn slim_vram_reserve() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_SLIM_VRAM_RESERVE")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+/// `LARP_ALIAS_PACK_BEST` (default ON unless `0|off|false|no`, `47-clancy f669d65`):
+/// leaves `3 GiB` headroom before keeping alias-pool members apart on `<10 GiB` cards.
+pub(crate) fn alias_pack_best() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_ALIAS_PACK_BEST")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+/// Room left for the world before keeping alias-pool members apart (`47-clancy f669d65`).
+pub(crate) fn apart_slack(f: Figures) -> u64 {
+    apart_slack_for(f, alias_pack_best())
+}
+
+#[inline]
+const fn apart_slack_for(f: Figures, pack_best: bool) -> u64 {
+    if pack_best && f.budget != 0 && f.budget < LOW_VRAM_UNDER {
+        APART_SLACK_SMALL
+    } else {
+        APART_SLACK
     }
 }
 
 #[inline]
+#[cfg_attr(not(test), allow(dead_code))]
 fn reserve_for(budget: u64, uma: bool) -> u64 {
+    reserve_for_with_slim(budget, uma, true)
+}
+
+#[inline]
+fn reserve_for_with_slim(budget: u64, uma: bool, slim: bool) -> u64 {
     if uma {
         128 << 20
+    } else if slim && budget != 0 && budget < LOW_VRAM_UNDER {
+        (budget / 32).clamp(RESERVE_LEAST_TIGHT, RESERVE_MOST)
     } else {
         (budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
     }
@@ -294,7 +347,11 @@ fn uma_figures(
 const MARGIN_LEAST: u64 = 256 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
+const RESERVE_LEAST_TIGHT: u64 = 128 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
+/// Alias-pool isolation headroom (`47-clancy f669d65`: `3 GiB` on `<10 GiB` cards).
+const APART_SLACK: u64 = 1536 << 20;
+const APART_SLACK_SMALL: u64 = 3 << 30;
 
 /// How long figures are held when no frame begins (a load).
 const HELD: Duration = Duration::from_millis(50);
@@ -863,8 +920,10 @@ const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
 const LOWER_EMERGENCY_FRAMES: u32 = 120;
 const LOWER_FRAMES: u32 = 450;
-const BOUNCE_FRAMES: u32 = 300;
-const MOST_BOUNCES: u32 = 3;
+/// `85-vodka-slim`: on 8 GB cards near target, refills take 10–60 s; 300 frames
+/// missed two thirds of bounce-backs. `1950` frames + `MOST_BOUNCES = 4` + decay.
+const BOUNCE_FRAMES: u32 = 1950;
+const MOST_BOUNCES: u32 = 4;
 
 static PRESSURE_LEVEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -882,6 +941,7 @@ struct Pressure {
     calm: u32,
     last_frame: u64,
     last_lower_frame: u64,
+    since_lower: u32,
     bounces: u32,
 }
 
@@ -893,6 +953,7 @@ impl Pressure {
             calm: 0,
             last_frame: 0,
             last_lower_frame: 0,
+            since_lower: u32::MAX,
             bounces: 0,
         }
     }
@@ -904,6 +965,13 @@ impl Pressure {
             frame.saturating_sub(self.last_frame).clamp(1, 16) as u32
         };
         self.last_frame = frame;
+        if self.since_lower != u32::MAX {
+            let prev = self.since_lower;
+            self.since_lower = prev.saturating_add(elapsed);
+            if prev / BOUNCE_FRAMES < self.since_lower / BOUNCE_FRAMES {
+                self.bounces = self.bounces.saturating_sub(1);
+            }
+        }
         let card_cap = if s.card_over_budget { MOST_PRESSURE } else { CARD_OVER_MOST };
         let card_pressed = (s.card_over || s.card_over_budget) && self.level < card_cap;
         let can_thin = self.level < CARD_OVER_MOST || !s.protect_near;
@@ -912,8 +980,9 @@ impl Pressure {
             self.calm = 0;
             self.hot = self.hot.saturating_add(elapsed);
             if self.hot >= RAISE_FRAMES {
-                if self.last_lower_frame != 0 && frame.saturating_sub(self.last_lower_frame) < u64::from(BOUNCE_FRAMES) {
+                if self.since_lower < BOUNCE_FRAMES {
                     self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
+                    self.since_lower = u32::MAX;
                 }
                 let max_target = if s.refused > 0 && can_thin { MOST_PRESSURE } else { card_cap };
                 self.level = (self.level + 1).min(max_target);
@@ -936,6 +1005,7 @@ impl Pressure {
                     self.level -= 1;
                     self.calm = 0;
                     self.last_lower_frame = frame;
+                    self.since_lower = 0;
                     return Some((self.level, false));
                 }
             } else {
@@ -955,6 +1025,7 @@ impl Pressure {
             self.level -= 1;
             self.calm = 0;
             self.last_lower_frame = frame;
+            self.since_lower = 0;
             return Some((self.level, false));
         }
         None
@@ -2173,9 +2244,11 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let trim_str = trim::summary_line();
     let kept_mips_mb = mb(kept);
     let auto_drop = PRESSURE_LEVEL.load(Relaxed);
+    // `85-vodka-slim`: driver/DLSS/swap-chain VRAM not tracked by any named pool.
+    let unnamed_card_mb = mb(f.used) as i64 - mb(a.total(crate::hostmem::Place::Card)) as i64;
     format!(
         "; the card's budget: target {} of a budget of {}{}{non_local_str}, the use {} it by {}; by class: {classes} (what no pool names \
-         is with the required){heaps}{compact_str}; kept_mips_mb={kept_mips_mb}, auto_drop={auto_drop}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
+         is with the required){heaps}{compact_str}; unnamed_card_mb={unnamed_card_mb}, kept_mips_mb={kept_mips_mb}, auto_drop={auto_drop}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB) and {} for the kept side's ceiling ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
          placed {} on 4 KiB, {} MB less than at 64 KiB{commit_str}{trim_str}",
         mb(f.target()),
@@ -2460,6 +2533,51 @@ mod tests {
         );
         // Discrete GPU ignores shared budget completely.
         assert_eq!(uma_figures(false, 12 << 30, 5 << 30, 16 << 30, 1 << 30, cap), (12 << 30, 5 << 30));
+    }
+
+    #[test]
+    fn slim_vram_reserve_apart_slack_and_bounce_decay() {
+        use super::{
+            APART_SLACK, APART_SLACK_SMALL, BOUNCE_FRAMES, Figures, MOST_BOUNCES, Pressure,
+            PressureSampleInput, apart_slack_for, reserve_for_with_slim,
+        };
+        assert_eq!(reserve_for_with_slim(7064 << 20, false, true), (7064 << 20) / 32);
+        assert_eq!(reserve_for_with_slim(3000 << 20, false, true), 128 << 20);
+        assert_eq!(reserve_for_with_slim(16 << 30, false, true), 1 << 30);
+        assert_eq!(reserve_for_with_slim(7064 << 20, false, false), (7064 << 20) / 16);
+
+        let small = Figures { budget: 8 << 30, system: 8 << 30, used: 0 };
+        let large = Figures { budget: 12 << 30, system: 12 << 30, used: 0 };
+        assert_eq!(apart_slack_for(small, true), APART_SLACK_SMALL);
+        assert_eq!(apart_slack_for(small, false), APART_SLACK);
+        assert_eq!(apart_slack_for(large, true), APART_SLACK);
+
+        let mut p = Pressure::new();
+        let hot = PressureSampleInput { refused: 0, card_over: true, card_over_budget: false, protect_near: false };
+        let calm = PressureSampleInput { refused: 0, card_over: false, card_over_budget: false, protect_near: false };
+        let mut frame = 1u64;
+        for _ in 0..8 {
+            p.step(hot, frame);
+            frame += 1;
+        }
+        assert_eq!(p.level, 1);
+        for _ in 0..450 {
+            p.step(calm, frame);
+            frame += 1;
+        }
+        assert_eq!(p.level, 0);
+        assert_eq!(p.since_lower, 0);
+        for _ in 0..8 {
+            p.step(hot, frame);
+            frame += 1;
+        }
+        assert_eq!(p.bounces, 1);
+        assert_eq!(BOUNCE_FRAMES, 1950);
+        assert_eq!(MOST_BOUNCES, 4);
+        // Holding calm for a full BOUNCE_FRAMES window decays `bounces` by 1.
+        p.since_lower = BOUNCE_FRAMES - 1;
+        p.step(calm, frame);
+        assert_eq!(p.bounces, 0);
     }
 
     #[test]

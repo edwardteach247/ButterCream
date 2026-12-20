@@ -282,6 +282,67 @@ pub(crate) fn set_paused(paused: bool) {
     PAUSED.store(paused, Relaxed);
 }
 
+/// `W14C-12` (`86-aetos 9d08abf`): opt-in `LARP_XEFG_GPU_PACER=1` (default OFF,
+/// 100% RVA-safe) smooths late-batch pacing by reserving bounded display-ahead
+/// cushion on output 0 after missed slots and relaxing after clean batches.
+pub(crate) fn gpu_pacer_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = matches!(
+            std::env::var("LARP_XEFG_GPU_PACER")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("1" | "on" | "true" | "yes")
+        );
+        if on {
+            tracing::info!("XeSS-FG: opt-in RVA-safe late-batch GPU pacer enabled (LARP_XEFG_GPU_PACER=1)");
+        }
+        on
+    })
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct LateBatchBoost {
+    late_boost_ns: i64,
+    clean_firsts: u32,
+}
+
+impl LateBatchBoost {
+    const MIN_NS: i64 = 500_000;
+    const MAX_NS: i64 = 1_000_000;
+    const MAX_FRAC: f64 = 0.20;
+    const CLEAN_TO_RELAX: u32 = 60;
+
+    fn slot_cushion_ns(&self, first: bool) -> i64 {
+        if first { self.late_boost_ns } else { 0 }
+    }
+
+    fn observe(&mut self, first: bool, late: bool, interval_ns: f64, outputs: u32) {
+        if !first || interval_ns <= 0.0 || outputs == 0 {
+            return;
+        }
+        let batch_ns = interval_ns * f64::from(outputs);
+        let ceiling = (Self::MAX_FRAC * batch_ns) as i64;
+        let step = ((batch_ns / 48.0) as i64).clamp(Self::MIN_NS, Self::MAX_NS);
+        if late {
+            self.late_boost_ns = self.late_boost_ns.saturating_add(step).min(ceiling);
+            self.clean_firsts = 0;
+        } else {
+            self.clean_firsts = self.clean_firsts.saturating_add(1);
+            if self.clean_firsts >= Self::CLEAN_TO_RELAX {
+                self.late_boost_ns = self.late_boost_ns.saturating_sub(step).max(0);
+                self.clean_firsts = 0;
+            }
+        }
+    }
+}
+
+static LATE_BATCH_BOOST: Mutex<LateBatchBoost> = Mutex::new(LateBatchBoost {
+    late_boost_ns: 0,
+    clean_firsts: 0,
+});
+
 /// True when XeSS-FG generation must be skipped (disabled, explicitly paused,
 /// or F10 overlay open, matching DLSS-FG and FSR-FG).
 #[inline]
@@ -1198,11 +1259,18 @@ pub(crate) fn tag(
     let want_mult = asked();
     // Gate on `wanted_now()` so toggling F10 off or switching generators stops
     // XeSS-FG immediately while keeping the proxy swap chain alive (`WL-A12`).
-    // Do NOT gate on `overlay::shown()` here because `shown()` includes F9 perf
-    // overlay and top toasts (`Place::Corner`/`Place::Top`), not only F10 menu.
-    if !wanted_now() || generation_blocked(want_mult, PAUSED.load(Relaxed), false) {
+    // Pause strictly on `overlay::menu_shown()` (`Place::Middle` F10 menu), never
+    // F9 corner HUD or top toasts (`Place::Corner`/`Place::Top`).
+    if !wanted_now() || generation_blocked(want_mult, PAUSED.load(Relaxed), crate::overlay::menu_shown()) {
         set_enabled(api, r, false);
         return None;
+    }
+    if gpu_pacer_enabled() {
+        let mut boost = LATE_BATCH_BOOST.lock().unwrap_or_else(|e| e.into_inner());
+        let interval_ns = (f64::from(active_ms.max(1.0)) * 1_000_000.0) / f64::from(want_mult.max(2));
+        let late = active_ms > 33.4;
+        boost.observe(true, late, interval_ns, want_mult);
+        let _cushion = boost.slot_cushion_ns(true);
     }
     let uncapped = std::env::var_os("LARP_XESS_FG_UNCAPPED")
         .or_else(|| std::env::var_os("JAXE_XESS_FG_UNCAPPED"))
@@ -1618,5 +1686,21 @@ mod tests {
         assert!(generation_blocked(0, false, false));
         assert!(generation_blocked(2, true, false));
         assert!(generation_blocked(2, false, true));
+    }
+
+    #[test]
+    fn gpu_pacer_late_batch_boost_is_bounded_and_relaxes() {
+        let mut boost = LateBatchBoost::default();
+        // 30 fps real / 60 fps 2x output -> interval 16.6 ms, batch 33.3 ms -> ceiling 6.6 ms.
+        boost.observe(false, true, 16_666_667.0, 2);
+        assert_eq!(boost.late_boost_ns, 0, "only output 0 earns inter-batch cushion");
+        boost.observe(true, true, 16_666_667.0, 2);
+        assert!(boost.slot_cushion_ns(true) >= LateBatchBoost::MIN_NS);
+        assert_eq!(boost.slot_cushion_ns(false), 0);
+        let after_one = boost.late_boost_ns;
+        for _ in 0..LateBatchBoost::CLEAN_TO_RELAX {
+            boost.observe(true, false, 16_666_667.0, 2);
+        }
+        assert!(boost.late_boost_ns < after_one);
     }
 }

@@ -618,6 +618,81 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
 pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Opt-in A/B env flag (`LARP_LAZY_DEPTH_UAV_TWIN`, default ON unless `0|off|false|no`,
+/// `W14A-17`, `82-cal b1bbfdc`): defer depth-UAV colour twin allocation until a UAV view
+/// creation or UAV enhanced barrier actually needs it.
+pub(crate) fn lazy_depth_uav_twin() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_lazy_depth_uav_twin(std::env::var("LARP_LAZY_DEPTH_UAV_TWIN").ok().as_deref()))
+}
+
+#[inline]
+fn parse_lazy_depth_uav_twin(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Sentinel pointer stored in `Hosted::lazy_twin` once creation was attempted and returned `None`.
+static NO_TWIN: Option<std::sync::Arc<Twin>> = None;
+
+#[inline]
+fn no_twin_ptr() -> *mut Option<std::sync::Arc<Twin>> {
+    std::ptr::addr_of!(NO_TWIN) as *mut Option<std::sync::Arc<Twin>>
+}
+
+/// Ensures the colour twin for depth-UAV texture `this` exists (when allowed), returning a
+/// borrowed reference valid as long as `this`'s `Hosted` allocation stays live.
+fn ensure_twin_ref<'a>(this: This) -> Option<&'a std::sync::Arc<Twin>> {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    let (host, existing) = hosted_ref(this, true)?;
+    if let Some(t) = existing {
+        return Some(t);
+    }
+    let r = resource(this);
+    let p = r.host.lazy_twin.load(Acquire);
+    if !p.is_null() {
+        if p == no_twin_ptr() {
+            return None;
+        }
+        // SAFETY: non-null non-sentinel `p` points to a leaked `Box<Option<Arc<Twin>>>`
+        // freed only in `drop_host_copy` / `Resource::drop` via deferred `host::retire`.
+        return unsafe { (*p).as_ref() };
+    }
+    if r.desc.flags & 6 != 6 {
+        return None;
+    }
+    let _guard = r.host.made_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let p = r.host.lazy_twin.load(Acquire);
+    if !p.is_null() {
+        if p == no_twin_ptr() {
+            return None;
+        }
+        return unsafe { (*p).as_ref() };
+    }
+    let made_twin = twin_texture(&r.desc, &host.texture, r.host.twin_at.load(Relaxed));
+    tracing::debug!(
+        resource = ?this,
+        desc = ?r.desc,
+        twin = made_twin.is_some(),
+        backing = %r.backing.label(),
+        "depth textures: lazy colour twin resolved (LARP_LAZY_DEPTH_UAV_TWIN)"
+    );
+    match made_twin {
+        Some(t) => {
+            let raw = Box::into_raw(Box::new(Some(t)));
+            r.host.lazy_twin.store(raw, Release);
+            // SAFETY: `raw` was just stored and remains live until `drop_host_copy` / `Resource::drop`.
+            unsafe { (*raw).as_ref() }
+        }
+        None => {
+            r.host.lazy_twin.store(no_twin_ptr(), Release);
+            None
+        }
+    }
+}
+
 /// Peeks the twin of `this` without marking either plane as UAV-asked; callers
 /// creating a UAV call `mark_colour_asked()` / `mark_plane_asked()` only once a
 /// matching UAV view actually succeeds.
@@ -625,11 +700,10 @@ pub(crate) fn twin_peek<'a>(this: This) -> Option<&'a Twin> {
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
-    let twin = twin?;
+    let twin = ensure_twin_ref(this)?;
     // SAFETY: as in `host_resource`: the twin lives as long as the host
-    // copy, which a depth texture keeps until the title releases it.
-    Some(unsafe { &*std::sync::Arc::as_ptr(&twin) })
+    // copy (or deferred retirement after in-flight frames).
+    Some(unsafe { &*std::sync::Arc::as_ptr(twin) })
 }
 
 /// The twin's texture, for the unordered access views of `this`.
@@ -1922,10 +1996,15 @@ pub(crate) type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>
 /// with 12 GB. A title texture is memory the title has either way; its host
 /// copy is the card's.
 struct Hosted {
-    /// The host copy (and twin) once made (`Box<Made>` owned via `AtomicPtr` for
+    /// The host copy (and eager twin when `LARP_LAZY_DEPTH_UAV_TWIN=0`) once made (`Box<Made>` owned via `AtomicPtr` for
     /// 100% lock-free zero-clone reads; `drop_host_copy` swaps to null and defers
     /// freeing via `host::retire` so live borrows remain valid through in-flight frames).
     made: std::sync::atomic::AtomicPtr<Made>,
+    /// Lazily initialized depth-UAV colour twin (`W14A-17`, `82-cal b1bbfdc`).
+    /// Null = uninitialized; `&NO_TWIN` = attempted and `None`; otherwise owned `Box<Option<Arc<Twin>>>`.
+    lazy_twin: std::sync::atomic::AtomicPtr<Option<std::sync::Arc<Twin>>>,
+    /// Alias-pool address passed to `twin_texture` if created lazily after `hosted_make`.
+    twin_at: std::sync::atomic::AtomicUsize,
     /// Serializes first-time creation + `texevents::object_made` publication.
     made_lock: std::sync::Mutex<()>,
     /// The layout (a `D3D12_BARRIER_LAYOUT`; for a creation with a legacy
@@ -2428,7 +2507,13 @@ fn hosted_make<'a>(this: This, r: &'a Resource) -> Option<&'a Made> {
             crate::object::title_name(this).map(|n| format!(" \"{n}\"")).unwrap_or_default()
         )
     });
-    let twin = twin_texture(&r.desc, &texture, at);
+    r.host.twin_at.store(at, Relaxed);
+    let lazy = lazy_depth_uav_twin();
+    let twin = if lazy {
+        None
+    } else {
+        twin_texture(&r.desc, &texture, at)
+    };
     // One line per depth texture with unordered access: its address is
     // the one target dumps and the captured frame's list of commands
     // name.
@@ -2437,6 +2522,7 @@ fn hosted_make<'a>(this: This, r: &'a Resource) -> Option<&'a Made> {
             resource = ?this,
             desc = ?r.desc,
             twin = twin.is_some(),
+            lazy,
             backing = %r.backing.label(),
             "depth textures: one with unordered access made"
         );
@@ -3259,10 +3345,17 @@ pub(crate) fn drop_host_copy(object: usize) -> bool {
         return false;
     };
     let r = resource(held.get());
-    let ptr = {
+    let (ptr, twin_ptr) = {
         let _guard = r.host.made_lock.lock().unwrap_or_else(|e| e.into_inner());
-        r.host.made.swap(std::ptr::null_mut(), std::sync::atomic::Ordering::AcqRel)
+        (
+            r.host.made.swap(std::ptr::null_mut(), std::sync::atomic::Ordering::AcqRel),
+            r.host.lazy_twin.swap(std::ptr::null_mut(), std::sync::atomic::Ordering::AcqRel),
+        )
     };
+    if !twin_ptr.is_null() && twin_ptr != no_twin_ptr() {
+        // SAFETY: exclusively owned non-sentinel `Box<Option<Arc<Twin>>>`.
+        crate::host::retire(unsafe { Box::from_raw(twin_ptr) });
+    }
     if ptr.is_null() {
         return false;
     }
@@ -3304,12 +3397,35 @@ pub(crate) fn held_texture(address: usize) -> Option<Held> {
 
 /// A title texture's host copy and twin, borrowed without cloning `Arc`s.
 /// Made now if this is its first use; asking counts as a use.
+/// Under `LARP_LAZY_DEPTH_UAV_TWIN` (default ON), returns any already-materialized
+/// twin without forcing allocation.
 #[inline]
 pub(crate) fn host_side_ref<'a>(this: This) -> Option<&'a Made> {
     if this.is_null() {
         return None;
     }
     hosted_ref(this, true)
+}
+
+/// Like [`host_side_ref`], but lazily materializes a depth-UAV colour twin when
+/// `LARP_LAZY_DEPTH_UAV_TWIN` is active (`W14A-17`, `82-cal b1bbfdc`).
+#[inline]
+pub(crate) fn host_side_with_twin_ref<'a>(
+    this: This,
+) -> Option<(&'a std::sync::Arc<HostTexture>, Option<&'a std::sync::Arc<Twin>>)> {
+    if this.is_null() {
+        return None;
+    }
+    let (host, eager_twin) = hosted_ref(this, true)?;
+    let twin = eager_twin.as_ref().or_else(|| ensure_twin_ref(this));
+    Some((host, twin))
+}
+
+/// Owned counterpart of [`host_side_with_twin_ref`].
+#[allow(dead_code)]
+pub(crate) fn host_side_with_twin(this: This) -> Option<Made> {
+    let (host, twin) = host_side_with_twin_ref(this)?;
+    Some((host.clone(), twin.cloned()))
 }
 
 /// A title texture's host copy and twin, made now if this is its first use,
@@ -3900,6 +4016,8 @@ fn new_resource(
         backing,
         host: Hosted {
             made: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            lazy_twin: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            twin_at: std::sync::atomic::AtomicUsize::new(0),
             made_lock: std::sync::Mutex::new(()),
             layout,
             // SAFETY: the title passes a whole clear value (the format,
@@ -3966,8 +4084,12 @@ impl Drop for Resource {
         // A later submission must not start another copy as the host retires.
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         let ptr = *self.host.made.get_mut();
+        let twin_ptr = *self.host.lazy_twin.get_mut();
         // SAFETY: `Drop` has exclusive access to `self`, so owning and freeing `Box<Made>` is sound.
         let made = (!ptr.is_null()).then(|| unsafe { *Box::from_raw(ptr) });
+        let lazy_twin = (!twin_ptr.is_null() && twin_ptr != no_twin_ptr())
+            .then(|| unsafe { *Box::from_raw(twin_ptr) })
+            .flatten();
         #[cfg(feature = "diagnostics")]
         if made
             .as_ref()
@@ -3995,6 +4117,9 @@ impl Drop for Resource {
             if let Some(twin) = twin {
                 crate::host::retire_release(0, twin);
             }
+        }
+        if let Some(twin) = lazy_twin {
+            crate::host::retire_release(0, twin);
         }
         if let Backing::Address(at) = self.backing {
             let obj = std::ptr::from_ref::<Resource>(self) as usize;
@@ -5636,6 +5761,10 @@ mod clearable_desc_tests {
 
     #[test]
     fn lazy_twin_plane_desc_and_view_planes_detect_stencil_without_allocation() {
+        assert!(parse_lazy_depth_uav_twin(None));
+        assert!(parse_lazy_depth_uav_twin(Some("1")));
+        assert!(!parse_lazy_depth_uav_twin(Some("0")));
+        assert!(!parse_lazy_depth_uav_twin(Some("off")));
         let base = ResourceDesc {
             dimension: 3,
             alignment: 0,

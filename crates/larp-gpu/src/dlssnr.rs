@@ -262,13 +262,89 @@ pub const fn align16(v: u32) -> u32 {
     }
 }
 
-/// Plans the 16 px-aligned `67%` `RGBA16F` working resolution for `target`.
-pub const fn working_size(width: u32, height: u32) -> Option<WorkingPlan> {
+/// `W14C-11` (`87-lnx-xsp 9f82bd2`): selectable working-resolution quarters via
+/// `LARP_DLSS_NR_SCALE` (`2` = 50%, `3` = 75%, `4` = 100%; unset keeps default 67%).
+/// Runs ONLY with official Authenticode-signed `nvngx_dlssnr.dll` (never openNR).
+pub fn parse_nr_scale_quarters(raw: Option<&str>) -> Option<u32> {
+    match raw.map(str::trim) {
+        Some("2" | "50" | "50%") => Some(2),
+        Some("3" | "75" | "75%") => Some(3),
+        Some("4" | "100" | "100%") => Some(4),
+        _ => None,
+    }
+}
+
+/// Active `LARP_DLSS_NR_SCALE` override (`None` = default `67%`).
+pub fn nr_scale_quarters() -> Option<u32> {
+    static Q: OnceLock<Option<u32>> = OnceLock::new();
+    *Q.get_or_init(|| parse_nr_scale_quarters(std::env::var("LARP_DLSS_NR_SCALE").ok().as_deref()))
+}
+
+/// Working-res downsample + lighting-ratio resolve shader (`87-lnx-xsp 9f82bd2`,
+/// zero SM6 `isfinite()`): applies `after / max(before, 1.0 / 255.0)` clamped `[0.25, 4.0]`
+/// onto full-res `original` to preserve crisp display detail at reduced NR working resolution.
+pub const NR_PROXY_RATIO_HLSL: &str = r#"
+Texture2D<float4> original : register(t0);
+Texture2D<float4> proxy : register(t1);
+Texture2D<float4> enhanced : register(t2);
+RWTexture2D<float4> target : register(u0);
+SamplerState linearClamp : register(s0);
+
+#define NR_ROOT "DescriptorTable(SRV(t0,numDescriptors=3),UAV(u0)),StaticSampler(s0,filter=FILTER_MIN_MAG_LINEAR_MIP_POINT,addressU=TEXTURE_ADDRESS_CLAMP,addressV=TEXTURE_ADDRESS_CLAMP,addressW=TEXTURE_ADDRESS_CLAMP)"
+
+[RootSignature(NR_ROOT)]
+[numthreads(8,8,1)]
+void downsample(uint3 id : SV_DispatchThreadID) {
+    uint w, h;
+    target.GetDimensions(w, h);
+    if (id.x >= w || id.y >= h) return;
+    target[id.xy] = original.SampleLevel(linearClamp, (id.xy + 0.5) / float2(w, h), 0);
+}
+
+[RootSignature(NR_ROOT)]
+[numthreads(8,8,1)]
+void resolve(uint3 id : SV_DispatchThreadID) {
+    uint w, h;
+    target.GetDimensions(w, h);
+    if (id.x >= w || id.y >= h) return;
+    float2 uv = (id.xy + 0.5) / float2(w, h);
+    float3 before = proxy.SampleLevel(linearClamp, uv, 0).rgb;
+    float3 after = enhanced.SampleLevel(linearClamp, uv, 0).rgb;
+    float4 p = original.Load(int3(id.xy, 0));
+    float3 ratio = after / max(before, 1.0 / 255.0);
+    target[id.xy] = float4(p.rgb * clamp(ratio, 0.25, 4.0), p.a);
+}
+"#;
+
+/// CPU reference for [`NR_PROXY_RATIO_HLSL`] lighting-ratio resolve (`87-lnx-xsp 9f82bd2`).
+#[inline]
+pub fn lighting_ratio_apply(original: [f32; 3], proxy: [f32; 3], enhanced: [f32; 3]) -> [f32; 3] {
+    let floor = 1.0 / 255.0;
+    let mut out = [0.0f32; 3];
+    for i in 0..3 {
+        let ratio = (enhanced[i] / proxy[i].max(floor)).clamp(0.25, 4.0);
+        out[i] = original[i] * ratio;
+    }
+    out
+}
+
+/// Plans the 16 px-aligned working resolution for `target`, honoring `LARP_DLSS_NR_SCALE`
+/// (`2` = 50%, `3` = 75%, `4` = 100%) or defaulting to `67%`.
+pub const fn working_size_for_scale(width: u32, height: u32, quarters: Option<u32>) -> Option<WorkingPlan> {
     if width == 0 || height == 0 {
         return None;
     }
-    let work_w = align16((width.saturating_mul(WORKING_RES_PERCENT).saturating_add(50)) / 100);
-    let work_h = align16((height.saturating_mul(WORKING_RES_PERCENT).saturating_add(50)) / 100);
+    let (work_w, work_h) = match quarters {
+        Some(q) if q >= 4 => (width, height),
+        Some(q) if q == 2 || q == 3 => (
+            align16(width.saturating_mul(q) / 4),
+            align16(height.saturating_mul(q) / 4),
+        ),
+        _ => (
+            align16((width.saturating_mul(WORKING_RES_PERCENT).saturating_add(50)) / 100),
+            align16((height.saturating_mul(WORKING_RES_PERCENT).saturating_add(50)) / 100),
+        ),
+    };
     Some(WorkingPlan {
         target_w: width,
         target_h: height,
@@ -276,6 +352,11 @@ pub const fn working_size(width: u32, height: u32) -> Option<WorkingPlan> {
         work_h,
         format: WORKING_FORMAT,
     })
+}
+
+/// Plans the 16 px-aligned `67%` `RGBA16F` working resolution for `target` (honoring `LARP_DLSS_NR_SCALE`).
+pub const fn working_size(width: u32, height: u32) -> Option<WorkingPlan> {
+    working_size_for_scale(width, height, None)
 }
 
 /// Five-gate activation inputs evaluated without side effects.
@@ -336,7 +417,7 @@ pub struct EvalConfig {
 
 impl EvalConfig {
     pub fn new(target_w: u32, target_h: u32, hdr: HdrTransfer, paper_white_nits: f32) -> Option<Self> {
-        let plan = working_size(target_w, target_h)?;
+        let plan = working_size_for_scale(target_w, target_h, nr_scale_quarters())?;
         let sanitized = sanitize_paper_white(paper_white_nits);
         Some(Self {
             target_w: plan.target_w,
@@ -1383,6 +1464,19 @@ mod tests {
 
     #[test]
     fn five_gate_filter_blocks_off_and_invalid_states() {
+        assert_eq!(parse_nr_scale_quarters(Some("2")), Some(2));
+        assert_eq!(parse_nr_scale_quarters(Some("75%")), Some(3));
+        assert_eq!(parse_nr_scale_quarters(Some("4")), Some(4));
+        assert_eq!(parse_nr_scale_quarters(None), None);
+        assert!(!NR_PROXY_RATIO_HLSL.contains("isfinite("));
+        let full = working_size_for_scale(1920, 1080, Some(4)).unwrap();
+        assert_eq!((full.work_w, full.work_h), (1920, 1080));
+        let half = working_size_for_scale(1920, 1080, Some(2)).unwrap();
+        assert_eq!((half.work_w, half.work_h), (960, 544));
+        let applied = lighting_ratio_apply([0.5, 0.5, 0.5], [0.25, 0.0, 1.0], [0.5, 1.0, 0.1]);
+        assert!((applied[0] - 1.0).abs() < 1e-5);
+        assert!((applied[1] - 2.0).abs() < 1e-5);
+        assert!((applied[2] - 0.125).abs() < 1e-5);
         let ready = GateInputs {
             env_enabled: true,
             signed_dll_verified: true,
