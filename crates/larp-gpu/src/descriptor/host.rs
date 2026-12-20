@@ -8066,11 +8066,6 @@ fn ahead_range(view: &View) -> Option<(u64, u64)> {
 /// the title's view (`raw_window`; 0 for any other view), which the slot's
 /// entry in its heap's table of shifts must say ([`HostHeap::set_shift`]);
 /// or `None` if it cannot.
-
-pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
-    make_for_heap(view, at, matches!(view, View::Sampler(_) | View::ConsoleSampler(_)))
-}
-
 fn make_for_heap(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, sampler: bool) -> Option<(Kept, u32)> {
     make_with_shadow(view, at, None, false, sampler)
 }

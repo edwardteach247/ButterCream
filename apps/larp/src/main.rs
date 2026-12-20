@@ -690,6 +690,7 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         let dpi_aware = dpi_aware();
         larp_core::logging::init();
+        agility::log_choice();
         #[cfg(windows)]
         tracing::info!(
             per_monitor_v2 = dpi_aware,

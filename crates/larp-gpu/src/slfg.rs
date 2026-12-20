@@ -467,6 +467,9 @@ fn load_and_init() -> Result<(), String> {
             tracing::info!(requirements = needs, "Streamline: {name} is supported on this GPU");
             true
         } else {
+            if feature == abi::FEATURE_DLSS_G {
+                LAST_REFUSAL_CODE.store(code, Relaxed);
+            }
             let hint = unsupported_hint(code, Some(luid));
             if !hint.is_empty() {
                 last_hint = hint;
@@ -1727,6 +1730,13 @@ fn swap_chain_in_foreground(swap_chain: &IDXGISwapChain3) -> bool {
     }
 }
 
+static LAST_REFUSAL_CODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Last Streamline DLSS-G feature-support refusal code (`0` = none/OK).
+pub(crate) fn last_refusal() -> i32 {
+    LAST_REFUSAL_CODE.load(Relaxed)
+}
+
 /// Frame generation is on through Streamline, the game window lacks focus,
 /// and no generated frame is currently shown (`26-mandy 8c0474df7`).
 #[allow(dead_code)]
@@ -1788,7 +1798,6 @@ pub mod notice {
     const SHOWN_FOR: u32 = 15;
 
     /// Maps a Streamline refusal code to its dedicated user-facing notice, if any.
-    #[allow(dead_code)]
     pub fn for_refusal(code: i32) -> Option<Why> {
         (code == super::abi::RESULT_OS_DISABLED_HWS).then_some(Why::HagsDisabled)
     }
