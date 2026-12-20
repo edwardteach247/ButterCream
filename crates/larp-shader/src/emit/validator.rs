@@ -8,7 +8,7 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 
-use windows_sys::Win32::Foundation::FreeLibrary;
+use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 type Hresult = i32;
@@ -46,6 +46,38 @@ unsafe fn release(obj: Object) {
     if !obj.is_null() {
         // SAFETY: slot 2 of every COM interface is Release.
         unsafe { method::<unsafe extern "system" fn(Object) -> u32>(obj, 2)(obj) };
+    }
+}
+
+/// Owns one COM interface reference and releases it on drop or unwind.
+struct ComPtr(Object);
+
+impl ComPtr {
+    fn as_raw(&self) -> Object {
+        self.0
+    }
+
+    fn is_null(&self) -> bool {
+        self.0.is_null()
+    }
+}
+
+impl Drop for ComPtr {
+    fn drop(&mut self) {
+        // SAFETY: `ComPtr` owns one reference (or holds null, which `release` ignores).
+        unsafe { release(self.0) };
+    }
+}
+
+/// Owns one `LoadLibraryW` reference until disarmed or dropped.
+struct Library(HMODULE);
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `Library` owns one `LoadLibraryW` reference.
+            unsafe { FreeLibrary(self.0) };
+        }
     }
 }
 
@@ -110,7 +142,7 @@ static BLOB_VTABLE: BlobVtable = BlobVtable {
 };
 
 pub struct Validator {
-    object: Object,
+    object: ComPtr,
 }
 
 // SAFETY: the validator object is free-threaded (DXC's validator has no
@@ -144,24 +176,25 @@ impl Validator {
             .collect();
         // SAFETY: plain Win32 calls with a NUL-terminated name.
         unsafe {
-            let module = LoadLibraryW(name.as_ptr());
-            if module.is_null() {
+            let module = Library(LoadLibraryW(name.as_ptr()));
+            if module.0.is_null() {
                 return Err(format!("cannot load {}", String::from_utf16_lossy(&name)));
             }
-            let Some(create) = GetProcAddress(module, c"DxcCreateInstance".as_ptr().cast()) else {
-                FreeLibrary(module);
+            let Some(create) = GetProcAddress(module.0, c"DxcCreateInstance".as_ptr().cast())
+            else {
                 return Err("dxil.dll lacks DxcCreateInstance".into());
             };
             let create: CreateInstance = std::mem::transmute(create);
-            let mut object = std::ptr::null_mut();
-            let hr = create(&CLSID_DXC_VALIDATOR, &IID_IDXC_VALIDATOR, &mut object);
+            let mut raw_object = std::ptr::null_mut();
+            let hr = create(&CLSID_DXC_VALIDATOR, &IID_IDXC_VALIDATOR, &mut raw_object);
+            let object = ComPtr(raw_object.cast());
             if hr < 0 || object.is_null() {
-                FreeLibrary(module);
                 return Err(format!("DxcCreateInstance(validator) failed: {hr:#x}"));
             }
-            Ok(Validator {
-                object: object.cast(),
-            })
+            // Keep `dxil.dll` pinned once an `IDxcValidator` exists; any error
+            // or unwind path above drops `object` first and then `module`.
+            std::mem::forget(module);
+            Ok(Validator { object })
         }
     }
 
@@ -183,43 +216,95 @@ impl Validator {
                 *mut Blob,
                 u32,
                 *mut Object,
-            ) -> Hresult = method(self.object, 3);
-            let hr = validate(self.object, &mut blob, IN_PLACE_EDIT, &mut result);
+            ) -> Hresult = method(self.object.as_raw(), 3);
+            let hr = validate(self.object.as_raw(), &mut blob, IN_PLACE_EDIT, &mut result);
+            let result = ComPtr(result);
             if hr < 0 || result.is_null() {
                 return Err(format!("Validate failed: {hr:#x}"));
             }
             let mut status = 0;
             let get_status: unsafe extern "system" fn(Object, *mut Hresult) -> Hresult =
-                method(result, 3);
-            get_status(result, &mut status);
+                method(result.as_raw(), 3);
+            get_status(result.as_raw(), &mut status);
             let mut text = String::new();
             if status < 0 {
                 let mut errors: Object = std::ptr::null_mut();
                 let get_errors: unsafe extern "system" fn(Object, *mut Object) -> Hresult =
-                    method(result, 5);
-                if get_errors(result, &mut errors) >= 0 && !errors.is_null() {
-                    let ptr: unsafe extern "system" fn(Object) -> *const u8 = method(errors, 3);
-                    let len: unsafe extern "system" fn(Object) -> usize = method(errors, 4);
-                    let bytes = std::slice::from_raw_parts(ptr(errors), len(errors));
+                    method(result.as_raw(), 5);
+                let err_hr = get_errors(result.as_raw(), &mut errors);
+                let errors = ComPtr(errors);
+                if err_hr >= 0 && !errors.is_null() {
+                    let ptr: unsafe extern "system" fn(Object) -> *const u8 =
+                        method(errors.as_raw(), 3);
+                    let len: unsafe extern "system" fn(Object) -> usize =
+                        method(errors.as_raw(), 4);
+                    let bytes =
+                        std::slice::from_raw_parts(ptr(errors.as_raw()), len(errors.as_raw()));
                     text = String::from_utf8_lossy(bytes)
                         .trim_end_matches('\0')
                         .trim()
                         .into();
-                    release(errors);
                 }
                 if text.is_empty() {
                     text = format!("rejected ({status:#x})");
                 }
             }
-            release(result);
             if status < 0 { Err(text) } else { Ok(()) }
         }
     }
 }
 
-impl Drop for Validator {
-    fn drop(&mut self) {
-        // SAFETY: we own one reference.
-        unsafe { release(self.object) };
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{ComPtr, Object};
+
+    #[repr(C)]
+    struct FakeVtable {
+        qi: usize,
+        add_ref: usize,
+        release: unsafe extern "system" fn(Object) -> u32,
+    }
+
+    #[repr(C)]
+    struct FakeObj {
+        vtable: *const FakeVtable,
+        releases: *const AtomicUsize,
+    }
+
+    unsafe extern "system" fn fake_release(this: Object) -> u32 {
+        // SAFETY: `this` points to a live `FakeObj` created by the tests below.
+        unsafe { (*(*this.cast::<FakeObj>()).releases).fetch_add(1, Ordering::Relaxed) as u32 + 1 }
+    }
+
+    static FAKE_VTABLE: FakeVtable = FakeVtable {
+        qi: 0,
+        add_ref: 0,
+        release: fake_release,
+    };
+
+    #[test]
+    fn com_ptr_releases_on_drop_and_unwind() {
+        drop(ComPtr(std::ptr::null_mut()));
+
+        let releases = AtomicUsize::new(0);
+        let mut obj = FakeObj {
+            vtable: &FAKE_VTABLE,
+            releases: &releases,
+        };
+        {
+            let _guard = ComPtr(std::ptr::from_mut(&mut obj).cast());
+            assert_eq!(releases.load(Ordering::Relaxed), 0);
+        }
+        assert_eq!(releases.load(Ordering::Relaxed), 1);
+
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = ComPtr(std::ptr::from_mut(&mut obj).cast());
+            panic!("simulated unwind");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(releases.load(Ordering::Relaxed), 2);
     }
 }

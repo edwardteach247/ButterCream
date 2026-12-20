@@ -56,17 +56,22 @@ use std::hash::{Hash, Hasher};
 
 mod bounded_loops;
 mod cbv_remat;
+mod float_fast;
 pub(crate) mod foliage_mesh;
 mod fpclass;
 mod gfx_flow;
+mod guarded;
 mod guarded_facts;
 mod half_lanes;
 mod lanes;
 mod mesh_fold_v2;
 pub(super) mod pressure;
+mod revert;
 pub(crate) mod scene;
 mod signs;
+mod table_addr;
 mod trial;
+mod two_wave;
 mod widen;
 
 pub(crate) use widen::widen_32_groups;
@@ -118,6 +123,72 @@ pub(super) fn resolve_pressure_hoist(
             Some(v) => v,
             None => global_ph && !tune_force_licm,
         }
+}
+
+/// Sorted 32 `Gather_Classified_*` light-gather shaders mirrored from `emit/mod.rs:540-573`
+/// (`04-jaxe` `8fd5113`, `FOLDED_PROGRAMS` — kept here so `emit/mod.rs` stays untouched).
+const FOLDED_PROGRAMS_LICM_SKIP: &[u64] = &[
+    0x0184869d6e47e5fa,
+    0x037ba4fa5aecbf89,
+    0x0a4eca09cad151c0,
+    0x26cf79a814c4a7c8,
+    0x2862e80ae0bfbd1f,
+    0x481d8caa494c661c,
+    0x5d31643ffcd84085,
+    0x756fa3f4e4b4e935,
+    0x776d835da5ffa646,
+    0x7c1419b5888b6d38,
+    0x84eafa50504bc9ef,
+    0x85f8e9aba7fde2a6,
+    0x87df99711607dd60,
+    0x8a7b68076089f7a8,
+    0x8bbcbda6008eaa37,
+    0x90f66a7ce8cd6085,
+    0x915ed81ea580a276,
+    0x919bafe017d59512,
+    0x9c6637ef8c1f1d96,
+    0xa76402b7158613cf,
+    0xb3077d23eaff71b8,
+    0xb4939788e50c1ed7,
+    0xbba90b2f0ff2eada,
+    0xbc6ca78d5425c179,
+    0xc33149466b5352ed,
+    0xc7feccae4e01e454,
+    0xce30cb330ef34306,
+    0xdb18772fff8e2c62,
+    0xdd1a1a8167ae636e,
+    0xdf3aef23e6df0b24,
+    0xe5008781a83e9e6d,
+    0xede59e0c382bd4d9,
+];
+
+fn hoist_loops_word(word: Option<&str>) -> Option<bool> {
+    match word.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("all") => Some(true),
+        Some("0" | "off" | "false") => Some(false),
+        _ => None,
+    }
+}
+
+fn hoist_loops_for(asked: Option<bool>, hash: u64) -> bool {
+    asked.unwrap_or_else(|| FOLDED_PROGRAMS_LICM_SKIP.binary_search(&hash).is_err())
+}
+
+/// Controls LICM (`hoist_loop_invariant`) on the 32 `FOLDED_PROGRAMS` light gathers
+/// (`04-jaxe` `8fd5113`). Reads `LARP_HOIST_LOOPS`, falling back to `JAXE_HOIST_LOOPS`:
+/// `all` hoists every program (pre-Wave-D BC baseline), `0`/`off`/`false` disables LICM
+/// globally, unset/other skips LICM on the 32 light gathers to cut VGPRs.
+/// NOTE: A/B unset vs `LARP_HOIST_LOOPS=all` against `ScalarPressure` + `ngfx` (see
+/// NVIDIA `opt_config_for` note on 49..80 VGPR gathers below).
+pub(crate) fn hoist_loops_enabled() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let raw = std::env::var("LARP_HOIST_LOOPS")
+            .ok()
+            .or_else(|| std::env::var("JAXE_HOIST_LOOPS").ok());
+        hoist_loops_word(raw.as_deref())
+    });
+    hoist_loops_for(asked, crate::emit::by_hash::current_hash())
 }
 
 pub(super) const MEGA_LOOP_INSTS: usize = 1500;
@@ -993,6 +1064,17 @@ pub(crate) fn env_switch_opt_in(name: &str) -> bool {
     })
 }
 
+/// Parses a default-ON environment switch: ON unless explicitly set to
+/// `0`, `off`, `false`, or `no` (case-insensitive, trimmed).
+pub(crate) fn env_switch_default_on(name: &str) -> bool {
+    !std::env::var(name).ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
 /// What a call does besides returning its result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Effect {
@@ -1624,6 +1706,13 @@ impl Module {
         };
         let cfg = self.opt_config_for(passes, profile, ctx, &pressure);
         let mut used_sink_remat = false;
+        if two_wave::exact_two_wave_enabled()
+            && !self.blocks.is_empty()
+            && p.run(self, "exact_two_wave_entry", |m| m.exact_two_wave_entry(ctx))
+            && passes & DEAD != 0
+        {
+            p.run(self, "drop_dead_insts", Self::drop_dead_insts);
+        }
         if passes & RAYQ != 0 {
             p.run(self, "coalesce_ray_queries", Self::coalesce_ray_queries);
         }
@@ -1641,6 +1730,17 @@ impl Module {
                     changed |= p.run(self, "factor_select_i1", Self::factor_select_i1);
                 }
                 changed |= p.run(self, "merge", |m| m.merge(passes, cfg, &mut tree));
+                if passes & FOLD != 0 && revert::revert_enabled() {
+                    // After merge: shared subexpressions are deduplicated so exact
+                    // lowered sequences (`UDiv`/`URem`/`med3`/masks/bounds) match cleanly.
+                    changed |= p.run(self, "revert", Self::revert);
+                }
+                if passes & FOLD != 0 && float_fast::fast_med3_enabled() {
+                    changed |= p.run(self, "rewrite_fast_med3", Self::rewrite_fast_med3);
+                }
+                if passes & FOLD != 0 && float_fast::host_f32tof16_enabled() {
+                    changed |= p.run(self, "rewrite_host_rtz_half", Self::rewrite_host_rtz_half);
+                }
                 if passes & INT_RANGE != 0 {
                     changed |= p.run(self, "wrap_guards_to_max", Self::wrap_guards_to_max);
                 }
@@ -1815,6 +1915,16 @@ impl Module {
             p.run(self, "narrow_raw_loads", Self::narrow_raw_loads);
             p.run(self, "reuse_local_buffer_loads", Self::reuse_local_buffer_loads);
         }
+        if passes & (FOLD | REUSE | LOADS) == (FOLD | REUSE | LOADS)
+            && ctx.host_wave == 32
+            && ctx.is_compute
+            && !self.lane_pairs
+            && table_addr::factor_table_addr_enabled()
+        {
+            p.run(self, "factor_table_addresses", |m| {
+                m.factor_table_addresses(ctx)
+            });
+        }
         if crate::emit::e3_uniform_viewid_enabled()
             && passes & FOLD != 0
             && !self.blocks.is_empty()
@@ -1884,6 +1994,9 @@ impl Module {
         }
         if passes & JUMPS != 0 && !self.blocks.is_empty() {
             p.run(self, "forward", Self::forward);
+        }
+        if passes & FOLD != 0 && guarded::lighting_gates_enabled() && !self.blocks.is_empty() {
+            p.run(self, "guard_material_work", |m| m.guard_material_work(ctx));
         }
         if passes & DEAD != 0 {
             if ctx.pixel_stage && dedup_discards_enabled() {
@@ -6567,6 +6680,52 @@ impl Module {
         }
     }
 
+    /// The code-table load clamps `((masked + field - base) >> 2)` to
+    /// its last dword. The two i32 offsets combine modulo 2^32. Widen
+    /// the final bound in `u64` so a sum crossing 2^32 cannot look small
+    /// (`67-moist-larp` `c3b0d4fc`).
+    fn dword_index_fits(&self, index: V, last: V) -> bool {
+        let Some((32, last)) = self.int_k(last) else {
+            return false;
+        };
+        let integer = |v| self.int_k(v).map(|(_, n)| n);
+        let binary = |v, op| match v {
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Bin(code, x, y) if code == op => Some((x, y)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((relative, shift)) = binary(index, Bin::LShr) else {
+            return false;
+        };
+        if integer(shift) != Some(2) {
+            return false;
+        }
+        let Some((address, base)) = binary(relative, Bin::Sub) else {
+            return false;
+        };
+        let Some((add_a, add_b)) = binary(address, Bin::Add) else {
+            return false;
+        };
+        let (offset, field) = match (integer(add_a), integer(add_b)) {
+            (None, Some(f)) => (add_a, f),
+            (Some(f), None) => (add_b, f),
+            _ => return false,
+        };
+        let Some(base) = integer(base) else {
+            return false;
+        };
+        let Some((a, b)) = binary(offset, Bin::And) else {
+            return false;
+        };
+        let Some(mask) = integer(a).or_else(|| integer(b)) else {
+            return false;
+        };
+        let delta = field.wrapping_sub(base) & u64::from(u32::MAX);
+        (delta + mask) >> 2 <= last
+    }
+
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
@@ -7338,6 +7497,11 @@ impl Module {
                 }
                 if a == b {
                     return Some(self.bool(holds(0, 0, 32)));
+                }
+                if (p == pred::IUGT && self.dword_index_fits(a, b))
+                    || (p == pred::IULT && self.dword_index_fits(b, a))
+                {
+                    return Some(self.bool(false));
                 }
                 if self.int_bits(self.type_of(a)) == Some(32)
                     && matches!(p, pred::IULT | pred::IULE | pred::IUGT | pred::IUGE)
@@ -11351,6 +11515,7 @@ impl Module {
         const MAX_HIGH_PRESSURE_HOIST: usize = 12;
         if mode == LicmMode::None
             || self.blocks.len() < 2
+            || !hoist_loops_enabled()
             || matches!(
                 crate::emit::by_hash::tune_table::current_tune().and_then(|tv| tv.licm_mode),
                 Some(crate::emit::by_hash::tune_table::LicmMode::Off)
@@ -19054,6 +19219,76 @@ mod pr3145_tests {
 
     fn body(m: &Module, b: usize) -> usize {
         m.blocks[b].body.len()
+    }
+
+    #[test]
+    fn hoist_loops_skips_the_32_folded_light_gathers_by_default() {
+        assert_eq!(FOLDED_PROGRAMS_LICM_SKIP.len(), 32);
+        for w in FOLDED_PROGRAMS_LICM_SKIP.windows(2) {
+            assert!(w[0] < w[1], "FOLDED_PROGRAMS_LICM_SKIP must stay sorted");
+        }
+        let samples = [
+            FOLDED_PROGRAMS_LICM_SKIP[0],
+            FOLDED_PROGRAMS_LICM_SKIP[31],
+            0x1,
+        ];
+        assert_eq!(
+            samples.map(|h| hoist_loops_for(hoist_loops_word(None), h)),
+            [false, false, true]
+        );
+        assert_eq!(
+            samples.map(|h| hoist_loops_for(hoist_loops_word(Some(" all ")), h)),
+            [true, true, true]
+        );
+        assert_eq!(
+            samples.map(|h| hoist_loops_for(hoist_loops_word(Some("0")), h)),
+            [false, false, false]
+        );
+        assert_eq!(
+            samples.map(|h| hoist_loops_for(hoist_loops_word(Some("junk")), h)),
+            [false, false, true]
+        );
+    }
+
+    #[test]
+    fn only_proven_relative_dword_indices_lose_the_clamp() {
+        for (base, field, mask, last, keep) in [
+            (32260u32, 32356u32, 28u32, 31u32, false), // (96 + 28) / 4 == 31
+            (32260, 32356, 28, 30, true),
+            (32260, 32260, 31, 7, false),
+            (32260, 32259, 28, 78, true), // zero input wraps below base
+            (32260, 32356, u32::MAX, 78, true),
+            (32260, 32356, 0xffff_fffc, 78, true), // widened u64 sum must not wrap
+            (u32::MAX - 3, 4, 28, 9, false),       // relative displacement is 8
+            (u32::MAX - 3, 4, 28, 8, true),
+        ] {
+            let mut k = kit();
+            let b = k.b;
+            let m = &mut k.m;
+            let zero = m.i32(0);
+            let x = m.call(b, k.reads, vec![zero, zero]);
+            let (mask_v, field_v, base_v, two, last_v) = (
+                m.i32(mask),
+                m.i32(field),
+                m.i32(base),
+                m.i32(2),
+                m.i32(last),
+            );
+            let bytes = m.bin(b, Bin::And, x, mask_v);
+            let absolute = m.bin(b, Bin::Add, bytes, field_v);
+            let relative = m.bin(b, Bin::Sub, absolute, base_v);
+            let index = m.bin(b, Bin::LShr, relative, two);
+            let over = m.cmp(b, pred::IUGT, index, last_v);
+            let clamped = m.select(b, over, last_v, index);
+            m.call(b, k.writes, vec![zero, clamped]);
+            m.terminate(b, Term::Ret);
+            m.optimise(FOLD | DEAD);
+            let has_clamp = m.blocks[b]
+                .body
+                .iter()
+                .any(|&i| matches!(m.insts[i as usize].op, Op::Select(..)));
+            assert_eq!(has_clamp, keep, "base={base} field={field} mask={mask} last={last}");
+        }
     }
 
     #[test]

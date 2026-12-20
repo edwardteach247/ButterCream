@@ -29,7 +29,7 @@
 //! ```
 
 use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, SAMPLE_DWORDS, SAMPLE_SITES, SAMPLES_AT, SAMPLES_KEPT, SITE_SAMPLES, SPARES, Synthetic, Tmin, USER_RTAS};
-use super::{Attr, Bin, Cast, Inst, Lower, Reg, Term, V, Why, pred};
+use super::{Attr, Bin, Cast, Inst, Lower, Reg, Rmw, Term, V, Why, pred};
 use crate::native::RootType;
 
 /// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`0x200`): all BLASes built by
@@ -93,6 +93,9 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
             Kind::Query => {
+                if super::super::by_hash::checkerboard_needs_depth_border() {
+                    self.init_checkerboard_depth_border();
+                }
                 let guard = self.guard(b, i)?;
                 let q = self.ray_query(inst, s, site, guard)?;
                 for &(reg, meaning) in site.outputs {
@@ -107,6 +110,28 @@ impl<'a> Lower<'a> {
             Kind::Commit => self.ray_commit(inst, b, i, s, site),
             Kind::Committed => self.ray_committed(inst, b, i, s, site),
         }
+    }
+
+    /// Initializes `CS_TraceShadowRays_Checkerboard`'s depth-rejected tile-edge border words
+    /// (LDS bytes 2036..2051 = dwords 509..512) to f16 +inf (`0x7c00_7c00`) once in the entry
+    /// block when the console ray-traversal loop is replaced by an inline ray query.
+    fn init_checkerboard_depth_border(&mut self) {
+        use super::super::by_hash::{CHECKERBOARD_DEPTH_BORDER_INF, CHECKERBOARD_DEPTH_BORDER_WORD};
+        if self.checkerboard_border_done
+            || self.s.lds_dwords < CHECKERBOARD_DEPTH_BORDER_WORD + 4
+        {
+            return;
+        }
+        self.checkerboard_border_done = true;
+        let e = self.s.entry;
+        let lds = self.s.lds();
+        let inf = self.s.m.i32(CHECKERBOARD_DEPTH_BORDER_INF);
+        for k in 0..4u32 {
+            let idx = self.s.m.i32(CHECKERBOARD_DEPTH_BORDER_WORD + k);
+            let ptr = self.s.m.element(e, lds, idx);
+            let _ = self.s.m.atomic(e, Rmw::Xchg, ptr, inf);
+        }
+        self.group_sync(e);
     }
 
     /// The value of output `reg` with this meaning after the query: `hit` and the committed
