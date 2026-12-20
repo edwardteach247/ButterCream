@@ -46,6 +46,32 @@ use super::{
 /// a snapshot is at most this much older than SDL's state when a poll
 /// reads it.
 const TICK: Duration = Duration::from_millis(1);
+/// Slow hot-plug scan interval when zero SDL pads are connected (`W14E-3`,
+/// `02-larpcity #397` adaptive SDL throttle; `LARP_SDL_THROTTLE=0` disables).
+const NO_PAD_TICK: Duration = Duration::from_millis(50);
+/// Reduced tick interval when a pad is connected while unfocused and silent.
+const UNFOCUSED_TICK: Duration = Duration::from_millis(4);
+
+fn throttle_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_SDL_THROTTLE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn poll_interval(throttle: bool, any_pad: bool, focused: bool, rumble_active: bool) -> Duration {
+    if !throttle {
+        return TICK;
+    }
+    if !any_pad {
+        NO_PAD_TICK
+    } else if focused || rumble_active {
+        TICK
+    } else {
+        UNFOCUSED_TICK
+    }
+}
 /// How long the hub's start waits for SDL to start before it gives up on it.
 const START_WAIT: Duration = Duration::from_secs(10);
 /// SDL runs a rumble for a duration; the title, as XInput, sets a speed
@@ -643,13 +669,27 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         thread.stop();
         return;
     }
+    let throttle = throttle_enabled();
     loop {
-        std::thread::sleep(TICK);
+        let sleep_for = poll_interval(
+            throttle,
+            thread.pads.iter().any(Option::is_some),
+            host::focused(),
+            thread.has_active_rumble(),
+        );
+        std::thread::sleep(sleep_for);
         thread.tick();
     }
 }
 
 impl Thread<'_> {
+    fn has_active_rumble(&self) -> bool {
+        self.pads
+            .iter()
+            .flatten()
+            .any(|p| p.rumble.is_some() || p.trigger_rumble_held.is_some())
+    }
+
     fn tick(&mut self) {
         pump();
         // SAFETY: SDL's call, on its thread.
@@ -1157,5 +1197,20 @@ pub(super) fn pads(test: bool, say: &mut dyn FnMut(&str)) {
             None if super::switch::in_path(&lower) => say(&format!("pad nintendo {link} Switch Pro")),
             None => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod throttle_tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_sdl_poll_interval_throttles_only_when_no_pad_or_unfocused_silent() {
+        assert_eq!(poll_interval(false, false, false, false), TICK);
+        assert_eq!(poll_interval(true, false, true, false), NO_PAD_TICK);
+        assert_eq!(poll_interval(true, false, false, false), NO_PAD_TICK);
+        assert_eq!(poll_interval(true, true, true, false), TICK);
+        assert_eq!(poll_interval(true, true, false, true), TICK);
+        assert_eq!(poll_interval(true, true, false, false), UNFOCUSED_TICK);
     }
 }

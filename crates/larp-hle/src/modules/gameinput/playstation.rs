@@ -667,6 +667,15 @@ fn apply_split_click(state: &mut PadState, create_held: bool) {
     state.buttons |= MENU;
 }
 
+/// Maps a stick byte (`0..=255`, hardware centre `128`) onto `-1.0..=1.0` with
+/// the centre reading **exactly** `0.0`: 128 steps below, 127 above. Dividing
+/// by `127.5` instead left a centred stick reading `+1/255` on every axis.
+/// Adapted from `60-vodka-rdna` `3f0ab43` / `recompdev/tequila` v0.3.0 (`49973e7`, GPL-3.0).
+fn stick_axis(v: u8) -> f32 {
+    let from_centre = f32::from(v) - 128.0;
+    (from_centre / if v < 128 { 128.0 } else { 127.0 }).clamp(-1.0, 1.0)
+}
+
 /// The pad in one input report, `None` for a report of another kind.
 /// `bluetooth`: the pad is connected over Bluetooth, where the DualSense's
 /// full report is 0x31 (one byte further in) and 0x01 is the short report
@@ -691,7 +700,7 @@ pub(super) fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<PadStat
     }
     let bytes = &report[buttons..buttons + 3];
     // 0 to 255 with 128 centred; down is positive on the pad, up here.
-    let axis = |v: u8| ((f32::from(v) - 127.5) / 127.5).clamp(-1.0, 1.0);
+    let axis = stick_axis;
     Some(PadState {
         buttons: BUTTONS
             .iter()
@@ -2253,5 +2262,62 @@ mod tests {
         let kept_weapon = without_buzz(Triggers { left: buzz, right: weapon });
         assert_eq!(kept_weapon.left, [0u8; 11]);
         assert_eq!(kept_weapon.right, weapon);
+    }
+
+    #[test]
+    fn a_centred_stick_reads_exactly_zero_and_the_ends_reach_one() {
+        assert_eq!(stick_axis(128), 0.0);
+        assert_eq!((stick_axis(0), stick_axis(255)), (-1.0, 1.0));
+        assert_eq!((stick_axis(64), stick_axis(192)), (-0.5, 64.0 / 127.0));
+        assert_eq!(
+            (stick_axis(127), stick_axis(129)),
+            (-1.0 / 128.0, 1.0 / 127.0)
+        );
+        for v in 0..=255u8 {
+            let a = stick_axis(v);
+            assert!((-1.0..=1.0).contains(&a), "{v}");
+            let expected = (f32::from(v) - 128.0) / if v < 128 { 128.0 } else { 127.0 };
+            assert_eq!(a, expected, "{v}");
+            assert_eq!(a < 0.0, v < 128, "{v}");
+            assert_eq!(a > 0.0, v > 128, "{v}");
+            if v < 255 {
+                assert!(a < stick_axis(v + 1), "{v}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_stick_byte_reads_the_same_on_both_sticks_and_transports() {
+        for v in 0..=255u8 {
+            let a = stick_axis(v);
+            let mut usb = vec![0u8; 64];
+            usb[0] = 0x01;
+            usb[1..5].copy_from_slice(&[v, v, v, v]);
+            let mut bt_full = vec![0u8; 78];
+            bt_full[0] = 0x31;
+            bt_full[2..6].copy_from_slice(&[v, v, v, v]);
+            let mut bt_short = vec![0u8; 10];
+            bt_short[0] = 0x01;
+            bt_short[1..5].copy_from_slice(&[v, v, v, v]);
+            let mut ds4_bt = vec![0u8; 547];
+            ds4_bt[0] = 0x11;
+            ds4_bt[3..7].copy_from_slice(&[v, v, v, v]);
+            let pads = [
+                parse(Sony::DualSense, &usb, false),
+                parse(Sony::DualSense, &bt_full, true),
+                parse(Sony::DualSense, &bt_short, true),
+                parse(Sony::DualShock4, &usb, false),
+                parse(Sony::DualShock4, &bt_short, true),
+                parse(Sony::DualShock4, &ds4_bt, true),
+            ];
+            for pad in pads {
+                let pad = pad.expect("valid report");
+                assert_eq!(
+                    (pad.left_x, pad.left_y, pad.right_x, pad.right_y),
+                    (a, -a, a, -a),
+                    "byte={v}"
+                );
+            }
+        }
     }
 }
