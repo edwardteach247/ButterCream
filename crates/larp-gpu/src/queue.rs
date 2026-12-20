@@ -45,6 +45,10 @@ struct Queue {
     /// the `held` lock to dispatch it without blocking concurrent `submit_cut`/
     /// `signal`/`wait` callers on this queue.
     running: AtomicBool,
+    /// Monotonic count of entries popped from `held` (`67-moist-larp 2f23d6f7`,
+    /// `W14A-15`): scopes a Present timeout escape strictly to waits that were
+    /// already queued when Present began. Written/read only with `held` locked.
+    taken: AtomicU64,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
@@ -1364,43 +1368,77 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 enum DrainForce {
     /// Only drain queues whose waits are met.
     None,
-    /// Allow only this presenting queue address past unmet waits (`#6286`).
-    Queue(usize),
+    /// Allow only this presenting queue address past unmet waits that were
+    /// already queued before `end` (`queue.taken < end`, `67-moist-larp 2f23d6f7`).
+    QueueUpTo(usize, u64),
     /// Allow every waiting queue past unmet waits (used only on `SuspendX`).
     All,
 }
 
 impl DrainForce {
     #[inline]
-    fn forces(self, q: usize) -> bool {
+    fn forces(self, q: usize, taken: u64) -> bool {
         match self {
             Self::None => false,
-            Self::Queue(presenting) => presenting == q,
+            Self::QueueUpTo(presenting, end) => presenting == q && taken < end,
             Self::All => true,
         }
     }
 }
 
+/// G3-equivalent counters for presenting-queue wait escapes (BC has no `gates.rs`).
+static UNMET_WAITS_AT_PRESENT: AtomicU64 = AtomicU64::new(0);
+static PRESENTS_PAST_FENCE: AtomicU64 = AtomicU64::new(0);
+static PRESENT_WAITS_TIMED_OUT: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn parse_present_dep_wait(val: Option<&str>) -> bool {
+    val.map(str::trim).is_none_or(|v| {
+        !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+/// Default ON (`LARP_PRESENT_DEP_WAIT=0` disables scoped `QueueUpTo` and
+/// `Held::Wait` grace waiting at Present for A/B testing).
+#[inline]
+fn present_dep_wait_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_present_dep_wait(std::env::var("LARP_PRESENT_DEP_WAIT").ok().as_deref());
+        tracing::info!(
+            on,
+            "queues: presenting-queue dep wait before scoped escape (LARP_PRESENT_DEP_WAIT)"
+        );
+        on
+    })
+}
+
 fn drain_held(forcing: DrainForce) {
+    let _drain_timer = crate::framewaits::call(crate::framewaits::Call::ListDrain);
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
+    let mut passed_unmet = false;
     loop {
         at_value = false;
         let queues = lock(&WAITING).clone();
         let mut moved = false;
         for q in queues {
-            let force = forcing.forces(q);
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).
             let queue_ref = unsafe { &*(q as *const Queue) };
             let mut held = lock(&queue_ref.held);
             loop {
+                let force = forcing.forces(q, queue_ref.taken.load(Ordering::Relaxed));
                 let met = match held.front() {
                     None => break,
                     Some(Held::Wait(wait, _)) if !force && !wait.met() => {
                         break;
+                    }
+                    Some(Held::Wait(wait, _)) if !wait.met() => {
+                        passed_unmet = true;
+                        None
                     }
                     Some(Held::Value(wait, _)) => match value_met(wait) {
                         None if !force => {
@@ -1411,7 +1449,9 @@ fn drain_held(forcing: DrainForce) {
                     },
                     Some(_) => None,
                 };
-                match held.pop_front().unwrap() {
+                let front = held.pop_front().unwrap();
+                queue_ref.taken.fetch_add(1, Ordering::Relaxed);
+                match front {
                     Held::Wait(..) => {}
                     Held::Value(wait, _guard) => {
                         // The part behind the wait goes behind the write
@@ -1426,6 +1466,8 @@ fn drain_held(forcing: DrainForce) {
                         // Passed at a present without being met: what the
                         // queue stood at.
                         if force && met.is_none() {
+                            passed_unmet = true;
+                            UNMET_WAITS_AT_PRESENT.fetch_add(1, Ordering::Relaxed);
                             static SEEN: AtomicU64 = AtomicU64::new(0);
                             if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
                                 tracing::warn!(
@@ -1524,6 +1566,9 @@ fn drain_held(forcing: DrainForce) {
             break;
         }
     }
+    if passed_unmet {
+        PRESENTS_PAST_FENCE.fetch_add(1, Ordering::Relaxed);
+    }
     stands_at_value(at_value);
 }
 
@@ -1598,17 +1643,48 @@ fn has_held_value_waits() -> bool {
     false
 }
 
+fn has_held_dep_waits(presenting: This, include_fence_waits: bool) -> bool {
+    if !include_fence_waits {
+        return has_held_value_waits();
+    }
+    if has_held_value_waits() {
+        return true;
+    }
+    if presenting.is_null() {
+        return false;
+    }
+    let q = queue(presenting);
+    if let Ok(h) = q.held.try_lock() {
+        return matches!(h.front(), Some(Held::Wait(..) | Held::Value(..)));
+    }
+    false
+}
+
+/// Snapshots the exclusive `taken` upper bound of `presenting`'s currently
+/// queued items so the Present escape never bypasses waits queued later.
+fn present_escape_end(presenting: This) -> Option<u64> {
+    if presenting.is_null() {
+        return None;
+    }
+    let q = queue(presenting);
+    let held = lock(&q.held);
+    (!held.is_empty()).then(|| q.taken.load(Ordering::Relaxed) + held.len() as u64)
+}
+
 /// At a present: drains queued async submissions first, drains ready held work,
 /// briefly waits via spin/yield + condvar (zero Windows `sleep()` timer overshoot!)
-/// for any CPU-gate `Held::Value` wait (`LARP_PRESENT_WAIT_MS`, default 1 ms),
-/// and only forces remaining waits after the grace window expires.
+/// for any CPU-gate `Held::Value` wait (and presenting-queue `Held::Wait` fence
+/// wait when `LARP_PRESENT_DEP_WAIT` is enabled) up to `LARP_PRESENT_WAIT_MS`
+/// (default 1 ms), and only forces waits queued before Present began.
 fn release_held_at_present(presenting: This, late: bool) {
     drain_submit_lane();
     if !waiting_any() {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
+    let dep_wait = present_dep_wait_enabled();
     let grace = present_wait_grace();
+    let mut timed_out = false;
     if !grace.is_zero() {
         {
             let _guard = releasing(Releaser::Present);
@@ -1616,7 +1692,7 @@ fn release_held_at_present(presenting: This, late: bool) {
             drain_held(DrainForce::None);
         }
         drain_submit_lane();
-        if waiting_any() && has_held_value_waits() {
+        if waiting_any() && has_held_dep_waits(presenting, dep_wait) {
             let started = std::time::Instant::now();
             while started.elapsed() < grace {
                 let elapsed = started.elapsed();
@@ -1633,7 +1709,7 @@ fn release_held_at_present(presenting: This, late: bool) {
                         break;
                     }
                     let g = lock(&VALUE_WAKE.0);
-                    if has_value_waiters() {
+                    if has_value_waiters() || dep_wait {
                         let _ = VALUE_WAKE.1.wait_timeout(g, rem);
                     }
                 }
@@ -1643,10 +1719,11 @@ fn release_held_at_present(presenting: This, late: bool) {
                     drain_held(DrainForce::None);
                 }
                 drain_submit_lane();
-                if !waiting_any() || !has_held_value_waits() {
+                if !waiting_any() || !has_held_dep_waits(presenting, dep_wait) {
                     break;
                 }
             }
+            timed_out = waiting_any() && has_held_dep_waits(presenting, dep_wait);
         }
         if !waiting_any() {
             return;
@@ -1658,8 +1735,22 @@ fn release_held_at_present(presenting: This, late: bool) {
         drain_held(DrainForce::None);
     }
     // Scope the PresentX wait override strictly to the presenting queue (#6286)
-    // so unrelated queues never signal consumers before their producers publish.
-    drain_held(DrainForce::Queue(presenting as usize));
+    // and, when `LARP_PRESENT_DEP_WAIT` is on, only to entries already queued
+    // before the escape pass (`67-moist-larp 2f23d6f7`).
+    let forcing = if dep_wait {
+        match present_escape_end(presenting) {
+            Some(end) => {
+                if timed_out {
+                    PRESENT_WAITS_TIMED_OUT.fetch_add(1, Ordering::Relaxed);
+                }
+                DrainForce::QueueUpTo(presenting as usize, end)
+            }
+            None => DrainForce::None,
+        }
+    } else {
+        DrainForce::QueueUpTo(presenting as usize, u64::MAX)
+    };
+    drain_held(forcing);
     drop(guard);
     drain_submit_lane();
     if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
@@ -1771,6 +1862,7 @@ pub(crate) extern "system" fn create(
         desc,
         held: Default::default(),
         running: AtomicBool::new(false),
+        taken: AtomicU64::new(0),
     });
     object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out)
 }
@@ -3026,5 +3118,19 @@ mod coalesce_tests {
             assert_eq!(ACTIVE_VALUE_WAITS.load(Ordering::Acquire), base + 1);
         }
         assert_eq!(ACTIVE_VALUE_WAITS.load(Ordering::Acquire), base);
+    }
+
+    #[test]
+    fn drain_force_queue_up_to_scopes_escape_and_flag_parses() {
+        let q = 0x1000usize;
+        assert!(DrainForce::QueueUpTo(q, 3).forces(q, 2));
+        assert!(!DrainForce::QueueUpTo(q, 3).forces(q, 3));
+        assert!(!DrainForce::QueueUpTo(q, 3).forces(0x2000, 0));
+        assert!(DrainForce::All.forces(0x2000, 99));
+        assert!(!DrainForce::None.forces(q, 0));
+        assert!(parse_present_dep_wait(None));
+        assert!(parse_present_dep_wait(Some("1")));
+        assert!(!parse_present_dep_wait(Some("0")));
+        assert!(!parse_present_dep_wait(Some("false")));
     }
 }
