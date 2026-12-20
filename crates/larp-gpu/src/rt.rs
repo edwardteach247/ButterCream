@@ -7780,7 +7780,7 @@ fn job_from_header_into(
             // up-to-4 MiB CPU copy + sort/dedup + ~2,000 Arc clones in `holds_for`:
             // `live.full_holds()` shares one cached `Arc<Holds>` in 2 atomic ops.
             const SUBSET_MAX: u32 = if cfg!(feature = "diagnostics") { MAX_SCAN } else { 256 };
-            let use_scene_graph = scene_graph::enabled()
+            let use_scene_graph = (scene_graph::enabled() || scene_graph::retained_soa_enabled())
                 && count <= scene_graph::MAX_INSTANCES
                 && (!writes_position_arrays() || enhanced_barriers());
             let scene_snap = if use_scene_graph {
@@ -11555,15 +11555,27 @@ fn record_jobs(
             let (holds, ranges) = live.holds_for(job.referenced_blas.as_deref());
             let Some(emitted) = ({
                 let _zone = larp_tracy::zone!("rt::scene_emit");
-                scene_graph::emit_tlas_instances(
-                    job.dest,
-                    snap.as_slice(),
-                    live.live_gen,
-                    &live.table,
-                    &live.offsets,
-                    write_array,
-                    array.as_ref().map(|a| a.at),
-                )
+                if scene_graph::retained_soa_enabled() {
+                    scene_graph::emit_tlas_instances_retained_soa(
+                        job.dest,
+                        snap.as_slice(),
+                        live.live_gen,
+                        &live.table,
+                        &live.offsets,
+                        write_array,
+                        array.as_ref().map(|a| a.at),
+                    )
+                } else {
+                    scene_graph::emit_tlas_instances(
+                        job.dest,
+                        snap.as_slice(),
+                        live.live_gen,
+                        &live.table,
+                        &live.offsets,
+                        write_array,
+                        array.as_ref().map(|a| a.at),
+                    )
+                }
             }) else {
                 continue;
             };

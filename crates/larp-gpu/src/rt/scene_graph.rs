@@ -24,7 +24,7 @@
 //!   `INSTANCES` HLSL compute shader.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -2293,14 +2293,16 @@ pub(super) fn emit_tlas_instances(
 // ---------------------------------------------------------------------------
 // V6-E4: Upstream Retained SoA Scene Database + Dual Scalar/AVX2/GPU Culler
 // (`LARP_RT_RETAINED_SOA=0|1`, default OFF while Batch 2 wires guest `phase 78`
-// mutation detours and `rt.rs` compute dispatch).
+// mutation detours and world-space AABB/frustum producers).
 //
 // Keeps the existing downstream `SceneGraph` / `emit_tlas_instances` path above
-// 100% intact when `LARP_RT_RETAINED_SOA` is off.
+// 100% intact when `LARP_RT_RETAINED_SOA` is off (single relaxed atomic load).
+
+/// Cached tri-state flag for `LARP_RT_RETAINED_SOA`: `0` = uninit, `1` = off, `2` = on.
+static RETAINED_SOA_MODE: AtomicU8 = AtomicU8::new(0);
 
 /// Parses `LARP_RT_RETAINED_SOA` (default OFF; `1|on|true|yes` enables).
 #[inline]
-#[allow(dead_code)]
 pub(crate) fn parse_retained_soa_enabled(raw: Option<&str>) -> bool {
     raw.is_some_and(|v| {
         matches!(
@@ -2310,15 +2312,22 @@ pub(crate) fn parse_retained_soa_enabled(raw: Option<&str>) -> bool {
     })
 }
 
+#[cold]
+fn init_retained_soa_enabled() -> bool {
+    let on = parse_retained_soa_enabled(std::env::var("LARP_RT_RETAINED_SOA").ok().as_deref());
+    RETAINED_SOA_MODE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
 /// Whether `V6-E4` upstream retained SoA scene + culler is enabled (default OFF;
-/// `LARP_RT_RETAINED_SOA=1` enables for A/B).
+/// `LARP_RT_RETAINED_SOA=1` enables for A/B). Single relaxed atomic load after init.
 #[inline]
-#[allow(dead_code)]
 pub(crate) fn retained_soa_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        parse_retained_soa_enabled(std::env::var("LARP_RT_RETAINED_SOA").ok().as_deref())
-    })
+    match RETAINED_SOA_MODE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_retained_soa_enabled(),
+    }
 }
 
 /// SM 5.1+ compute shader matching [`RetainedSoaScene`] SoA VRAM layout and
@@ -3957,6 +3966,484 @@ impl RetainedSoaScene {
     }
 }
 
+#[inline(always)]
+fn unpack_desc_rows(g: &AlignedDesc) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    let w = g.0;
+    (
+        [
+            f32::from_bits(w[0]),
+            f32::from_bits(w[1]),
+            f32::from_bits(w[2]),
+            f32::from_bits(w[3]),
+        ],
+        [
+            f32::from_bits(w[4]),
+            f32::from_bits(w[5]),
+            f32::from_bits(w[6]),
+            f32::from_bits(w[7]),
+        ],
+        [
+            f32::from_bits(w[8]),
+            f32::from_bits(w[9]),
+            f32::from_bits(w[10]),
+            f32::from_bits(w[11]),
+        ],
+    )
+}
+
+#[inline(always)]
+fn resolve_guest_blas(blas: &BlasIndex, guest_blas_va: u64) -> (u64, u32, u8) {
+    if guest_blas_va == 0 {
+        (0, NONE, 0)
+    } else if let Some((host_va, copy_off)) = blas.lookup(guest_blas_va) {
+        (host_va, copy_off, 0)
+    } else {
+        (0, NONE, 1)
+    }
+}
+
+/// Per-TLAS adapter bridging `rt.rs` guest instance snapshots onto [`RetainedSoaScene`]
+/// while preserving exact `0..count` slot ordering until guest `phase 78` hooks supply
+/// real world-space AABBs and camera frustum planes.
+#[derive(Default)]
+struct RetainedSoaTlas {
+    soa: RetainedSoaScene,
+    /// Invariant: `slot_handles[i].slot == i as u32` for all `i < slot_handles.len()`.
+    slot_handles: Vec<SceneHandle>,
+    raw_guest: Vec<AlignedDesc>,
+    slot_missed: Vec<u8>,
+    slot_sanitized_non_finite: Vec<u8>,
+    cached_misses: u32,
+    last_live_gen: u64,
+    last_table_ptr: usize,
+    last_table_len: usize,
+    last_offsets_len: usize,
+    last_write_array: bool,
+    last_tlas_frame: u64,
+    last_gpu_slice: Option<CachedGpuSlice>,
+    last_copied_array_at: Option<u64>,
+    last_copied_len: usize,
+    packed_descs: Vec<AlignedDesc>,
+    copy_offsets: Vec<u32>,
+    dirty_spans: Vec<DirtySpan>,
+    last_dirty_spans: usize,
+    last_dirty_slots: usize,
+}
+
+impl RetainedSoaTlas {
+    #[allow(clippy::too_many_arguments)]
+    fn sync_and_cull(
+        &mut self,
+        guest: &[AlignedDesc],
+        blas: &BlasIndex,
+        live_gen: u64,
+        table_ptr: usize,
+        table_len: usize,
+        offsets_len: usize,
+        write_array: bool,
+        frame: u64,
+    ) -> SyncStats {
+        self.last_tlas_frame = frame;
+        let count = guest.len();
+        let old_len = self.slot_handles.len();
+        let use_avx2 = has_avx2();
+        let blas_changed = self.last_live_gen != live_gen
+            || self.last_table_ptr != table_ptr
+            || self.last_table_len != table_len
+            || self.last_offsets_len != offsets_len;
+        let need_copy_refresh = write_array && !self.last_write_array;
+        let size_changed = count != old_len;
+
+        let first_diff = if !size_changed {
+            first_diff_aligned(&self.raw_guest, guest, use_avx2)
+        } else {
+            0
+        };
+
+        if !size_changed
+            && first_diff == count
+            && !blas_changed
+            && !need_copy_refresh
+            && self.last_gpu_slice.is_some()
+        {
+            self.last_dirty_spans = 0;
+            self.last_dirty_slots = 0;
+            return SyncStats {
+                total: count,
+                unchanged_frame: true,
+                slot_hits: count,
+                blas_unchanged_hits: count,
+                retained_hits: 0,
+                full_updates: 0,
+                misses: self.cached_misses,
+            };
+        }
+
+        // Destroy trailing slots in descending order so LIFO `free_list` pops back
+        // in ascending index order on future grows, maintaining `slot_handles[i].slot == i`.
+        if count < old_len {
+            for idx in (count..old_len).rev() {
+                let h = self.slot_handles.pop().expect("len checked");
+                let _ = self.soa.destroy(h);
+                self.cached_misses = self
+                    .cached_misses
+                    .saturating_sub(u32::from(self.slot_missed[idx]));
+            }
+            self.raw_guest.truncate(count);
+            self.slot_missed.truncate(count);
+            self.slot_sanitized_non_finite.truncate(count);
+        }
+
+        let start = if !size_changed && !blas_changed && !need_copy_refresh {
+            first_diff
+        } else {
+            0
+        };
+        let mut slot_hits = start;
+        let mut blas_unchanged_hits = if blas_changed || need_copy_refresh {
+            0
+        } else {
+            start
+        };
+        let mut full_updates = 0usize;
+        let existing_len = self.slot_handles.len();
+
+        for i in start..count {
+            let g = &guest[i];
+            if i + 4 < count {
+                let nb = u64_from_pair(guest[i + 4].0[14], guest[i + 4].0[15]);
+                if nb != 0 {
+                    blas.prefetch(nb);
+                }
+            }
+            if i >= existing_len {
+                let finite = transform_is_finite_aligned_fast(g, use_avx2);
+                // Non-finite transforms are zeroed with InstanceMask=0 so `cull_into`
+                // keeps every slot index aligned with `job.count` and emits zero NaN/Inf.
+                let (row0, row1, row2) = if finite {
+                    unpack_desc_rows(g)
+                } else {
+                    ([0.0; 4], [0.0; 4], [0.0; 4])
+                };
+                let guest_blas_va = u64_from_pair(g.0[14], g.0[15]);
+                let (host_va, copy_off, missed) = resolve_guest_blas(blas, guest_blas_va);
+                let id_mask = if finite && missed == 0 {
+                    g.0[12]
+                } else {
+                    g.0[12] & RM_ID_MASK
+                };
+                let h = self.soa.spawn(SpawnDesc {
+                    entity_key: 0,
+                    aabb_min: [0.0; 3],
+                    aabb_max: [0.0; 3],
+                    row0,
+                    row1,
+                    row2,
+                    blas_gpu_va: host_va,
+                    instance_id_mask: id_mask,
+                    flags_sbt: g.0[13] & 0x0FFF_FFFF,
+                    copy_offset: copy_off,
+                });
+                debug_assert_eq!(h.slot as usize, i);
+                self.slot_handles.push(h);
+                self.raw_guest.push(*g);
+                self.slot_missed.push(missed);
+                self.slot_sanitized_non_finite.push(u8::from(!finite));
+                self.cached_misses += u32::from(missed);
+                full_updates += 1;
+            } else if desc_eq_aligned_fast(&self.raw_guest[i], g, use_avx2) {
+                if !blas_changed && !need_copy_refresh {
+                    slot_hits += 1;
+                    continue;
+                }
+                let guest_blas_va = u64_from_pair(g.0[14], g.0[15]);
+                if guest_blas_va == 0 {
+                    blas_unchanged_hits += 1;
+                    continue;
+                }
+                let (host_va, copy_off, missed) = resolve_guest_blas(blas, guest_blas_va);
+                let finite = self.slot_sanitized_non_finite[i] == 0;
+                let new_id_mask = if finite && missed == 0 {
+                    g.0[12]
+                } else {
+                    g.0[12] & RM_ID_MASK
+                };
+                if self.soa.blas_gpu_va[i] == host_va
+                    && self.soa.copy_offset[i] == copy_off
+                    && self.soa.instance_id_mask[i] == new_id_mask
+                    && self.slot_missed[i] == missed
+                {
+                    blas_unchanged_hits += 1;
+                } else {
+                    self.cached_misses = self
+                        .cached_misses
+                        .saturating_sub(u32::from(self.slot_missed[i]))
+                        + u32::from(missed);
+                    self.slot_missed[i] = missed;
+                    let _ = self.soa.update_lod_blas(
+                        self.slot_handles[i],
+                        host_va,
+                        Some(new_id_mask),
+                        None,
+                        Some(copy_off),
+                    );
+                    full_updates += 1;
+                }
+            } else {
+                let old_blas_va = u64_from_pair(self.raw_guest[i].0[14], self.raw_guest[i].0[15]);
+                let guest_blas_va = u64_from_pair(g.0[14], g.0[15]);
+                let finite = transform_is_finite_aligned_fast(g, use_avx2);
+                let (row0, row1, row2) = if finite {
+                    unpack_desc_rows(g)
+                } else {
+                    ([0.0; 4], [0.0; 4], [0.0; 4])
+                };
+                let (host_va, copy_off, missed) = if !blas_changed && old_blas_va == guest_blas_va {
+                    blas_unchanged_hits += 1;
+                    (
+                        self.soa.blas_gpu_va[i],
+                        self.soa.copy_offset[i],
+                        self.slot_missed[i],
+                    )
+                } else {
+                    let resolved = resolve_guest_blas(blas, guest_blas_va);
+                    self.cached_misses = self
+                        .cached_misses
+                        .saturating_sub(u32::from(self.slot_missed[i]))
+                        + u32::from(resolved.2);
+                    self.slot_missed[i] = resolved.2;
+                    resolved
+                };
+                let id_mask = if finite && missed == 0 {
+                    g.0[12]
+                } else {
+                    g.0[12] & RM_ID_MASK
+                };
+                self.raw_guest[i] = *g;
+                self.slot_sanitized_non_finite[i] = u8::from(!finite);
+                let h = self.slot_handles[i];
+                let _ = self
+                    .soa
+                    .update_transform(h, row0, row1, row2, [0.0; 3], [0.0; 3]);
+                let _ = self.soa.update_lod_blas(
+                    h,
+                    host_va,
+                    Some(id_mask),
+                    Some(g.0[13] & 0x0FFF_FFFF),
+                    Some(copy_off),
+                );
+                full_updates += 1;
+            }
+        }
+
+        self.last_live_gen = live_gen;
+        self.last_table_ptr = table_ptr;
+        self.last_table_len = table_len;
+        self.last_offsets_len = offsets_len;
+        self.last_write_array = self.last_write_array || write_array;
+
+        if full_updates == 0 && !size_changed && !need_copy_refresh && self.last_gpu_slice.is_some()
+        {
+            self.last_dirty_spans = 0;
+            self.last_dirty_slots = 0;
+            return SyncStats {
+                total: count,
+                unchanged_frame: true,
+                slot_hits,
+                blas_unchanged_hits,
+                retained_hits: 0,
+                full_updates: 0,
+                misses: self.cached_misses,
+            };
+        }
+
+        self.soa.drain_dirty_spans(4, &mut self.dirty_spans);
+        self.last_dirty_spans = self.dirty_spans.len();
+        self.last_dirty_slots = self
+            .dirty_spans
+            .iter()
+            .map(|s| (s.end - s.start) as usize)
+            .sum();
+
+        let mut params = CullParams::cull_none(count as u32);
+        if write_array {
+            params.flags |= CULL_FLAG_WRITE_COPY_OFFSETS;
+        }
+        let cull_stats = self.soa.cull_into(
+            &params,
+            &mut self.packed_descs,
+            write_array.then_some(&mut self.copy_offsets),
+        );
+        debug_assert_eq!(cull_stats.emitted, count);
+        debug_assert_eq!(self.packed_descs.len(), count);
+        if write_array {
+            debug_assert_eq!(self.copy_offsets.len(), count);
+        }
+
+        SyncStats {
+            total: count,
+            unchanged_frame: false,
+            slot_hits,
+            blas_unchanged_hits,
+            retained_hits: 0,
+            full_updates,
+            misses: self.cached_misses,
+        }
+    }
+}
+
+/// Multi-TLAS owner for `V6-E4` [`RetainedSoaScene`] instances (zero global locks;
+/// bounded by [`MAX_RETAINED_TLASES`] and [`TLAS_EVICT_FRAMES`]).
+#[derive(Default)]
+struct RetainedSoaSceneManager {
+    frame: u64,
+    blas: BlasIndex,
+    tlases: Vec<(u64, RetainedSoaTlas)>,
+}
+
+impl RetainedSoaSceneManager {
+    fn get_or_create_tlas(&mut self, tlas_dest: u64, frame: u64) -> &mut RetainedSoaTlas {
+        if let Some(pos) = self.tlases.iter().position(|(d, _)| *d == tlas_dest) {
+            return &mut self.tlases[pos].1;
+        }
+        self.tlases
+            .retain(|(_, g)| frame.saturating_sub(g.last_tlas_frame) <= TLAS_EVICT_FRAMES);
+        if self.tlases.len() >= MAX_RETAINED_TLASES
+            && let Some((oldest_idx, _)) = self
+                .tlases
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, g))| g.last_tlas_frame)
+        {
+            self.tlases.swap_remove(oldest_idx);
+        }
+        self.tlases.push((tlas_dest, RetainedSoaTlas::default()));
+        &mut self.tlases.last_mut().expect("just pushed").1
+    }
+
+    fn sync_tlas(
+        &mut self,
+        tlas_dest: u64,
+        guest: &[AlignedDesc],
+        live_gen: u64,
+        table: &[u64],
+        offsets: &[u32],
+        write_array: bool,
+    ) -> (&mut RetainedSoaTlas, SyncStats) {
+        self.frame = self.frame.wrapping_add(1).max(1);
+        let frame = self.frame;
+        self.blas.sync(live_gen, table, offsets);
+        let blas = &self.blas as *const BlasIndex;
+        let tlas = self.get_or_create_tlas(tlas_dest, frame);
+        // SAFETY: `self.blas` and `self.tlases` are disjoint fields of `RetainedSoaSceneManager`.
+        let stats = tlas.sync_and_cull(
+            guest,
+            unsafe { &*blas },
+            live_gen,
+            table.as_ptr() as usize,
+            table.len(),
+            offsets.len(),
+            write_array,
+            frame,
+        );
+        (tlas, stats)
+    }
+}
+
+thread_local! {
+    static WORKER_RETAINED_SOA: RefCell<RetainedSoaSceneManager> =
+        RefCell::new(RetainedSoaSceneManager::default());
+}
+
+/// Opt-in `V6-E4` path (`LARP_RT_RETAINED_SOA=1`) called by `rt::record_jobs`:
+/// maintains per-TLAS [`RetainedSoaScene`] deltas across frames and emits
+/// compacted-order `D3D12_RAYTRACING_INSTANCE_DESC` records via the AVX2 8-wide
+/// CPU culler into an immutable `Arc<InstanceSlab>` (zero extra GPU barriers).
+pub(super) fn emit_tlas_instances_retained_soa(
+    tlas_dest: u64,
+    guest: &[AlignedDesc],
+    live_gen: u64,
+    table: &[u64],
+    offsets: &[u32],
+    write_array: bool,
+    dest_array_at: Option<u64>,
+) -> Option<EmittedInstances> {
+    let count = guest.len();
+    if count == 0 {
+        return None;
+    }
+    WORKER_RETAINED_SOA.with_borrow_mut(|mgr| {
+        let (tlas, stats) = mgr.sync_tlas(tlas_dest, guest, live_gen, table, offsets, write_array);
+
+        if stats.unchanged_frame
+            && let Some(cached) = &tlas.last_gpu_slice
+            && (!write_array || cached.copy_offsets_slice_offset.is_some())
+        {
+            let copy_already_in_pool = write_array
+                && dest_array_at.is_some()
+                && tlas.last_copied_array_at == dest_array_at
+                && tlas.last_copied_len == count
+                && cached.copy_offsets_id != 0;
+            if write_array && !copy_already_in_pool {
+                tlas.last_copied_array_at = dest_array_at;
+                tlas.last_copied_len = count;
+            }
+            return Some(EmittedInstances {
+                slab: Arc::clone(&cached.slab),
+                desc_gpu_va: cached.desc_gpu_va,
+                copy_offsets_slice_offset: cached.copy_offsets_slice_offset,
+                copy_offsets_id: cached.copy_offsets_id,
+                copy_already_in_pool,
+                #[cfg(feature = "diagnostics")]
+                misses: stats.misses,
+            });
+        }
+
+        let desc_bytes = (count as u64).checked_mul(64)?;
+        let copy_bytes = if write_array {
+            (count as u64).checked_mul(4)?.next_multiple_of(16)
+        } else {
+            0
+        };
+        let total = desc_bytes.checked_add(copy_bytes)?;
+        let (slab, slice_at) = alloc_instance_slice(total)?;
+        let copy_slice_off = if write_array {
+            Some(slice_at + desc_bytes)
+        } else {
+            None
+        };
+        let copy_offsets_id = if write_array { alloc_copy_offsets_id() } else { 0 };
+
+        // SAFETY: `[slice_at .. slice_at + total)` is exclusively carved inside `slab.data`,
+        // 64-byte aligned, write-only from the CPU, and remains immutable for the lifetime
+        // of `Arc<InstanceSlab>`. Non-temporal streaming stores share one `_mm_sfence()`.
+        unsafe {
+            let dst = slab.data.add(slice_at as usize);
+            let coff_dst = copy_slice_off.map(|coff_at| slab.data.add(coff_at as usize));
+            copy_descs_and_offsets_wc(dst, &tlas.packed_descs, coff_dst, &tlas.copy_offsets);
+        }
+
+        let desc_gpu_va = slab.gpu + slice_at;
+        tlas.last_gpu_slice = Some(CachedGpuSlice {
+            slab: Arc::clone(&slab),
+            desc_gpu_va,
+            copy_offsets_slice_offset: copy_slice_off,
+            copy_offsets_id,
+        });
+        tlas.last_copied_array_at = if write_array { dest_array_at } else { None };
+        tlas.last_copied_len = if write_array { count } else { 0 };
+        Some(EmittedInstances {
+            slab,
+            desc_gpu_va,
+            copy_offsets_slice_offset: copy_slice_off,
+            copy_offsets_id,
+            copy_already_in_pool: false,
+            #[cfg(feature = "diagnostics")]
+            misses: stats.misses,
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5100,5 +5587,119 @@ mod tests {
             .map(|d| RtInstanceDesc::from_aligned_desc(*d).instance_id())
             .collect();
         assert_eq!(got_ids, expected_ids);
+    }
+
+    #[test]
+    fn retained_soa_env_defaults_off_and_manager_preserves_order_and_deltas() {
+        assert!(!parse_retained_soa_enabled(None));
+        assert!(!parse_retained_soa_enabled(Some("0")));
+        assert!(!parse_retained_soa_enabled(Some("off")));
+        assert!(!parse_retained_soa_enabled(Some("false")));
+        assert!(parse_retained_soa_enabled(Some("1")));
+        assert!(parse_retained_soa_enabled(Some("on")));
+        assert!(parse_retained_soa_enabled(Some("true")));
+        assert!(parse_retained_soa_enabled(Some("YES")));
+
+        let table = [
+            0x1000_0000u64, 0xAAAA_0000, // BLAS 1
+            0x2000_0000u64, 0xBBBB_0000, // BLAS 2
+        ];
+        let offsets = [128u32, 256u32];
+
+        let mut g = vec![
+            make_instance(identity_3x4(1.0, 2.0, 3.0), 10, 0xFF, 1, 0xC5, 0x1000_0000),
+            make_instance(identity_3x4(4.0, 5.0, 6.0), 20, 0x7F, 2, 0x02, 0x9999_0000), // miss
+            make_instance(identity_3x4(7.0, 8.0, 9.0), 30, 0xFE, 3, 0x01, 0x2000_0000),
+            make_instance(identity_3x4(f32::NAN, 0.0, 0.0), 40, 0xFF, 4, 0x00, 0x1000_0000),
+            make_instance(identity_3x4(0.0, 0.0, 0.0), 50, 0xAA, 5, 0x03, 0), // zero BLAS
+        ];
+        let aligned = to_aligned(&g);
+        let (exp_descs, exp_copies, exp_misses) =
+            reference_pack_uncached(&g, &table, &offsets, true);
+
+        let mut mgr = RetainedSoaSceneManager::default();
+        let (tlas, st0) = mgr.sync_tlas(0x5000, &aligned, 1, &table, &offsets, true);
+        assert!(!st0.unchanged_frame);
+        assert_eq!(st0.misses, exp_misses);
+        assert_eq!(tlas.packed_descs.len(), 5);
+        assert_eq!(tlas.copy_offsets, exp_copies);
+        for (i, (got, exp)) in tlas.packed_descs.iter().zip(&exp_descs).enumerate() {
+            if i == 3 {
+                // Non-finite slot stays in place with zeroed finite transform and mask == 0.
+                assert_eq!(got.0[..12], [0u32; 12]);
+                assert_eq!(got.0[12] >> 24, 0);
+                assert_eq!(got.0[12] & RM_ID_MASK, 40);
+                assert_eq!(got.0[14..16], exp[14..16]);
+            } else {
+                assert_eq!(got.0, *exp, "slot {i} mismatch");
+            }
+        }
+        assert_eq!(tlas.last_dirty_slots, 5);
+        // Simulate published GPU slice so unchanged-frame shortcut activates.
+        tlas.last_gpu_slice = Some(CachedGpuSlice {
+            slab: Arc::new(InstanceSlab {
+                resource: None,
+                data: std::ptr::null_mut(),
+                gpu: 0,
+                cap: 0,
+            }),
+            desc_gpu_va: 0,
+            copy_offsets_slice_offset: Some(0),
+            copy_offsets_id: 1,
+        });
+
+        // Frame 2: identical guest + live_gen => 100% unchanged fast path.
+        let (_, st1) = mgr.sync_tlas(0x5000, &aligned, 1, &table, &offsets, true);
+        assert!(st1.unchanged_frame);
+        assert_eq!(st1.slot_hits, 5);
+        assert_eq!(st1.full_updates, 0);
+        assert_eq!(st1.misses, exp_misses);
+
+        // Frame 3: single-slot transform update => exactly 1 dirty slot.
+        g[2] = make_instance(identity_3x4(17.0, 18.0, 19.0), 30, 0xFE, 3, 0x01, 0x2000_0000);
+        let aligned2 = to_aligned(&g);
+        let (tlas, st2) = mgr.sync_tlas(0x5000, &aligned2, 1, &table, &offsets, true);
+        assert!(!st2.unchanged_frame);
+        assert_eq!(st2.full_updates, 1);
+        assert_eq!(tlas.last_dirty_spans, 1);
+        assert_eq!(tlas.last_dirty_slots, 1);
+        assert_eq!(f32::from_bits(tlas.packed_descs[2].0[3]), 17.0);
+
+        // Frame 4: shrink to 2 then regrow to 4 => slot_handles[i].slot == i preserved!
+        let (tlas, _) = mgr.sync_tlas(0x5000, &aligned2[..2], 1, &table, &offsets, true);
+        assert_eq!(tlas.packed_descs.len(), 2);
+        let (tlas, _) = mgr.sync_tlas(0x5000, &aligned2[..4], 1, &table, &offsets, true);
+        assert_eq!(tlas.packed_descs.len(), 4);
+        for (i, h) in tlas.slot_handles.iter().enumerate() {
+            assert_eq!(h.slot as usize, i);
+        }
+        assert_eq!(tlas.packed_descs[2].0[12] & RM_ID_MASK, 30);
+
+        // Frame 5: live_gen bump resolves previously missed BLAS at slot 1!
+        let table2 = [
+            0x1000_0000u64, 0xAAAA_0000,
+            0x2000_0000u64, 0xBBBB_0000,
+            0x9999_0000u64, 0xCCCC_0000,
+        ];
+        let offsets2 = [128u32, 256u32, 512u32];
+        let (tlas, st5) = mgr.sync_tlas(0x5000, &aligned2[..4], 2, &table2, &offsets2, true);
+        assert!(!st5.unchanged_frame);
+        assert_eq!(st5.misses, 0);
+        assert_eq!(tlas.copy_offsets[1], 512);
+        assert_eq!(tlas.packed_descs[1].0[12] >> 24, 0x7F);
+        assert_eq!(
+            u64_from_pair(tlas.packed_descs[1].0[14], tlas.packed_descs[1].0[15]),
+            0xCCCC_0000
+        );
+    }
+
+    #[test]
+    fn culler_hlsl_compiles_cs_5_1() {
+        let compiled = crate::host::compile(
+            CULLER_HLSL,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        );
+        assert!(compiled.is_ok(), "culler.hlsl failed cs_5_1 compile: {compiled:?}");
     }
 }
