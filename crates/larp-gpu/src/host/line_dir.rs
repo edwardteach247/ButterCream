@@ -206,6 +206,10 @@ const DIR_MODE_EBR: u8 = 3;
 static ENABLED_CACHE: AtomicU8 = AtomicU8::new(0);
 
 fn parse_dir_mode(line_dir_raw: Option<&str>, line_ebr_raw: Option<&str>) -> u8 {
+    let ebr_off = matches!(
+        line_ebr_raw.map(str::trim),
+        Some("0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO")
+    );
     let ebr_on = matches!(
         line_ebr_raw.map(str::trim),
         Some(v)
@@ -221,7 +225,13 @@ fn parse_dir_mode(line_dir_raw: Option<&str>, line_ebr_raw: Option<&str>) -> u8 
         line_dir_raw.map(str::trim),
         Some("0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO")
     );
-    if line_off { DIR_MODE_OFF } else { DIR_MODE_LINE }
+    if line_off {
+        DIR_MODE_OFF
+    } else if ebr_off {
+        DIR_MODE_LINE
+    } else {
+        DIR_MODE_EBR
+    }
 }
 
 #[inline(always)]
@@ -1783,10 +1793,11 @@ mod tests {
 
     #[test]
     fn parse_dir_mode_defaults_line_dir_and_gates_ebr() {
-        assert_eq!(parse_dir_mode(None, None), DIR_MODE_LINE);
+        assert_eq!(parse_dir_mode(None, None), DIR_MODE_EBR);
         assert_eq!(parse_dir_mode(Some("0"), None), DIR_MODE_OFF);
         assert_eq!(parse_dir_mode(Some("0"), Some("0")), DIR_MODE_OFF);
         assert_eq!(parse_dir_mode(Some("1"), Some("0")), DIR_MODE_LINE);
+        assert_eq!(parse_dir_mode(None, Some("0")), DIR_MODE_LINE);
         assert_eq!(parse_dir_mode(None, Some("1")), DIR_MODE_EBR);
         assert_eq!(parse_dir_mode(Some("0"), Some("1")), DIR_MODE_EBR);
         assert_eq!(parse_dir_mode(Some("1"), Some("true")), DIR_MODE_EBR);

@@ -24,17 +24,16 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 #[path = "patcher.rs"]
 pub(crate) mod patcher;
 
-/// Parses `LARP_GPU_DESC_PATCHER` (`0`/`1`, safe default OFF until Batch 2 wires
-/// the submit hook and proves wins + visual cleanliness in A/B).
+/// Parses `LARP_GPU_DESC_PATCHER` (`0`/`1`, default ON after V6 `infgpu`/`1440p` A/B).
 #[inline]
 fn parse_patcher_enabled(raw: Option<&str>) -> bool {
-    matches!(
+    !matches!(
         raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-        Some("1" | "on" | "true" | "yes")
+        Some("0" | "off" | "false" | "no")
     )
 }
 
-/// `LARP_GPU_DESC_PATCHER` (default OFF; `=1` enables the GPU compute descriptor
+/// `LARP_GPU_DESC_PATCHER` (default ON; `=0` disables the GPU compute descriptor
 /// patcher + persistent ReBAR staging path).
 #[inline(always)]
 pub(crate) fn gpu_desc_patcher_enabled() -> bool {
@@ -416,8 +415,8 @@ mod tests {
 
     #[test]
     fn gpu_desc_patcher_flag_defaults_off() {
-        assert!(!parse_patcher_enabled(None));
-        assert!(!parse_patcher_enabled(Some("")));
+        assert!(parse_patcher_enabled(None));
+        assert!(parse_patcher_enabled(Some("")));
         assert!(!parse_patcher_enabled(Some("0")));
         assert!(!parse_patcher_enabled(Some("off")));
         assert!(!parse_patcher_enabled(Some("false")));
