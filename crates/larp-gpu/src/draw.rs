@@ -1337,13 +1337,12 @@ pub(crate) struct State {
     /// Phase 18B: active run of consecutive mergeable `ExecuteIndirect(max=1)` calls
     /// compacted into a single root-argument `ExecuteIndirect(N)` on flush.
     mdei_run: MdeiRun,
-    /// `V5-D3`: false at the start of a new graphics render pass (until any graphics
-    /// draw/mesh/indirect call executes on the host list), permitting render-pass-boundary
-    /// hoisted MDEI gathers (`LARP_MDEI_PASS_HOIST`) right before the pass's draws with
-    /// zero mid-pass Gfx<->Compute WFI switches while keeping `LARP_MDEI_INLINE` OFF.
+    /// `V5-D3` / `V6-E2`: `false` while the active graphics render pass has had no
+    /// read-after-write / UAV-store / mid-pass epoch boundary since `set_targets`
+    /// (in `LARP_MDEI_PASS_HOIST=legacy`, latches `true` on the very first draw).
     pass_has_drawn: bool,
-    /// `V5-D3`: command-list indirect write epoch recorded at the start of the active
-    /// graphics render pass.
+    /// `V5-D3` / `V6-E2`: command-list indirect write epoch recorded at the start
+    /// of the active graphics render pass (`u64::MAX` = arm on first draw of pass).
     pass_boundary_epoch: u64,
     /// `V5-D3`: reusable lazily-allocated render-pass-boundary MDEI gather batcher.
     pass_gather_batch: Option<Box<crate::indirect::PassGatherBatch>>,
@@ -9913,7 +9912,7 @@ impl State {
             retained_age: _,
         } = self;
         *pass_has_drawn = false;
-        *pass_boundary_epoch = 0;
+        *pass_boundary_epoch = u64::MAX;
         if let Some(batch) = pass_gather_batch.as_deref_mut() {
             batch.clear();
         }
@@ -11190,6 +11189,10 @@ impl State {
         }
         self.ff_dirty |= FF_TARGETS;
         self.pass_has_drawn = false;
+        self.pass_boundary_epoch = u64::MAX;
+        if let Some(batch) = self.pass_gather_batch.as_deref_mut() {
+            batch.clear();
+        }
         self.bump_draw_state();
     }
 
@@ -15647,7 +15650,9 @@ impl State {
             crate::query::before_draw(list);
             let mx = if infinite_gpu_sim() == InfiniteGpuSim::Tiny { 1 } else { x };
             unsafe { list.list7.DispatchMesh(mx, 1, 1) };
-            self.pass_has_drawn = true;
+            if pass_hoist_should_latch_drawn(mdei_pass_hoist_mode(), p.any_stores || p.any_uav_writes) {
+                self.pass_has_drawn = true;
+            }
             self.cull_chain_dispatched = false;
             if crate::mesh_rest::rest_direct() {
                 list.leave_mesh_pipeline();
@@ -20999,7 +21004,12 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
-            self.pass_has_drawn = true;
+            if pass_hoist_should_latch_drawn(
+                mdei_pass_hoist_mode(),
+                prepared.is_some_and(|p| p.any_stores || p.any_uav_writes),
+            ) {
+                self.pass_has_drawn = true;
+            }
             if hud.is_some() { self.emit_scissors(list, &self.scissors); }
             if frontend.is_some() || movie.is_some() {
                 self.emit_viewports(list, &self.viewports);
@@ -21446,7 +21456,9 @@ impl State {
                         .DrawIndexedInstanced(indices, instances, first, base, first_instance)
                 }
             };
-            self.pass_has_drawn = true;
+            if pass_hoist_should_latch_drawn(mdei_pass_hoist_mode(), p.any_stores || p.any_uav_writes) {
+                self.pass_has_drawn = true;
+            }
             if hud.is_some() {
                 self.emit_scissors(list, &self.scissors);
             }
@@ -22078,10 +22090,23 @@ impl State {
         } else {
             false
         };
+        let pass_hoist_mode = mdei_pass_hoist_mode();
+        let cur_ind_epoch = list.indirect_epoch();
+        if !is_compute
+            && pass_hoist_mode == PassHoistMode::MultiRun
+            && self.pass_boundary_epoch != u64::MAX
+            && cur_ind_epoch != self.pass_boundary_epoch
+        {
+            // Mid-pass indirect epoch bump (copy/compute/clear/store): flush boundary.
+            self.pass_has_drawn = true;
+            if let Some(batch) = self.pass_gather_batch.as_deref_mut() {
+                batch.clear();
+            }
+        }
         let allow_pass_hoist = mdei_base_eligible
             && !is_compute
-            && !self.pass_has_drawn
-            && crate::indirect::mdei_pass_hoist_enabled();
+            && pass_hoist_mode != PassHoistMode::Off
+            && pass_hoist_epoch_allows(self.pass_boundary_epoch, cur_ind_epoch, self.pass_has_drawn);
         let prior_indirect_hazard =
             if mdei_base_eligible && (!(allow_inline || allow_pass_hoist) || cfg!(feature = "diagnostics")) {
                 list.has_indirect_hazard_for(bounded_raw as usize, at, u64::from(exec_stride))
@@ -22110,7 +22135,6 @@ impl State {
         }
 
         if self.mdei_run.active {
-            let cur_ind_epoch = list.indirect_epoch();
             if let Some(outcome) = self.try_mdei_append_indirect(
                 list,
                 p,
@@ -22373,7 +22397,9 @@ impl State {
             crate::barriers::loom_work(list);
             self.before_fsr_reactive_target(list, p);
             list.note_draw_work(if precise_gfx_uav_stage() { p.any_uav_writes } else { true });
-            self.pass_has_drawn = true;
+            if pass_hoist_should_latch_drawn(mdei_pass_hoist_mode(), p.any_stores || p.any_uav_writes) {
+                self.pass_has_drawn = true;
+            }
             if p.any_stores || p.any_uav_writes {
                 list.note_prior_gpu_write();
             }
@@ -22667,7 +22693,9 @@ impl State {
             if allow_pass_hoist && !allow_inline {
                 self.mdei_run.pass_hoist = true;
                 self.mdei_run.inline_gather = false;
-                self.pass_boundary_epoch = list.indirect_epoch();
+                if self.pass_boundary_epoch == u64::MAX {
+                    self.pass_boundary_epoch = list.indirect_epoch();
+                }
             } else {
                 self.mdei_run.inline_gather = true;
                 self.mdei_run.pass_hoist = false;
@@ -22903,7 +22931,9 @@ impl State {
                             if hazard_now && !self.mdei_run.inline_gather {
                                 if allow_pass_hoist && !allow_inline {
                                     self.mdei_run.pass_hoist = true;
-                                    self.pass_boundary_epoch = list.indirect_epoch();
+                                    if self.pass_boundary_epoch == u64::MAX {
+                                        self.pass_boundary_epoch = list.indirect_epoch();
+                                    }
                                 } else {
                                     self.mdei_run.inline_gather = true;
                                     self.mdei_run.pass_hoist = false;
@@ -23889,7 +23919,9 @@ impl State {
         if compute {
             list.note_prior_indirect_hazard();
         } else {
-            self.pass_has_drawn = true;
+            if pass_hoist_should_latch_drawn(mdei_pass_hoist_mode(), writes_uav) {
+                self.pass_has_drawn = true;
+            }
             if writes_uav {
                 list.note_prior_gpu_write();
             }
@@ -24513,12 +24545,19 @@ impl State {
             if !dst_off.is_multiple_of(4) || dst_off.saturating_add(total_bytes) > u64::from(u32::MAX) {
                 return false;
             }
+            let reset_per_run = mdei_pass_hoist_mode() == PassHoistMode::Legacy;
+            let boundary_epoch = if self.pass_boundary_epoch == u64::MAX {
+                list.indirect_epoch()
+            } else {
+                self.pass_boundary_epoch
+            };
             let batch = self
                 .pass_gather_batch
                 .get_or_insert_with(|| Box::new(crate::indirect::PassGatherBatch::new()));
-            if !stage_mdei_run_into_pass_batch(
+            if !stage_mdei_run_into_pass_batch_with_epoch(
                 batch,
-                self.pass_boundary_epoch,
+                boundary_epoch,
+                boundary_epoch,
                 dst_buf.as_raw() as usize,
                 dst_off,
                 stride_dw,
@@ -24528,10 +24567,18 @@ impl State {
                 &self.mdei_run.entry_scratch,
                 &self.mdei_run.prefix_scratch,
                 &mut self.mdei_run.pass_hoist_offsets,
+                reset_per_run,
             ) {
-                batch.clear();
+                if reset_per_run || batch.pass_boundary_epoch() != boundary_epoch {
+                    batch.clear();
+                }
                 return false;
             }
+            // NOTE(v6-e2): `draw.rs` alone cannot insert `gather_cs` earlier in `list.list`
+            // than Draw #0 or defer `ExecuteIndirect` past `list.rs`'s direct clears/barriers/
+            // queries; emit the staged batch strictly before this run's `ExecuteIndirect` so
+            // `dst_buf` is never read uninitialized. Cross-PSO single-dispatch pre-pass hoisting
+            // requires a `HostList` mid-list insertion point or `list.rs` render-pass flush hook.
             if !crate::indirect::hoist_pass_gathers(&list.list, &list.list7, false, batch) {
                 return false;
             }
@@ -25300,8 +25347,84 @@ fn mirror_range_fresh(
     ring.is_heap_unchanged(saved_epoch) || ring.is_range_clean(first, saved_count, saved_epoch)
 }
 
+/// A/B mode for `LARP_MDEI_PASS_HOIST` (`V6-E2`).
+///
+/// - `Off` (`0`/`off`/`false`/`no` or `!LARP_MDEI`): disabled.
+/// - `Legacy` (`legacy`): previous behavior — latches `pass_has_drawn = true` on
+///   Draw #0 and wipes `PassGatherBatch` on every run (kept for A/B bisection).
+/// - `MultiRun` (`1`/default): keeps `pass_has_drawn = false` across non-UAV-writing
+///   draws/PSOs in the same render pass (latching only on UAV/store writes or mid-pass
+///   `indirect_epoch` bumps) and accumulates runs sharing `pass_boundary_epoch` into
+///   `PassGatherBatch` without wiping between runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PassHoistMode {
+    Off = 1,
+    Legacy = 2,
+    MultiRun = 3,
+}
+
+#[inline]
+fn parse_pass_hoist_mode(indirect_enabled: bool, raw: Option<&str>) -> PassHoistMode {
+    if !indirect_enabled {
+        return PassHoistMode::Off;
+    }
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => PassHoistMode::Off,
+        Some("legacy") => PassHoistMode::Legacy,
+        _ => PassHoistMode::MultiRun,
+    }
+}
+
+#[inline(always)]
+fn mdei_pass_hoist_mode() -> PassHoistMode {
+    use std::sync::atomic::AtomicU8;
+    if !crate::indirect::mdei_pass_hoist_enabled() {
+        return PassHoistMode::Off;
+    }
+    static MODE: AtomicU8 = AtomicU8::new(0);
+    let m = MODE.load(Ordering::Relaxed);
+    if m != 0 {
+        return match m {
+            2 => PassHoistMode::Legacy,
+            3 => PassHoistMode::MultiRun,
+            _ => PassHoistMode::Off,
+        };
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> PassHoistMode {
+        let raw = std::env::var("LARP_MDEI_PASS_HOIST").ok();
+        let mode = parse_pass_hoist_mode(true, raw.as_deref());
+        MODE.store(mode as u8, Ordering::Relaxed);
+        tracing::info!(?mode, "draw: MDEI pass hoist mode (LARP_MDEI_PASS_HOIST, V6-E2)");
+        mode
+    }
+    init()
+}
+
+#[inline(always)]
+const fn pass_hoist_should_latch_drawn(mode: PassHoistMode, writes_uav_or_stores: bool) -> bool {
+    match mode {
+        PassHoistMode::Off => true,
+        PassHoistMode::Legacy => true,
+        PassHoistMode::MultiRun => writes_uav_or_stores,
+    }
+}
+
+#[inline(always)]
+const fn pass_hoist_epoch_allows(
+    pass_boundary_epoch: u64,
+    cur_indirect_epoch: u64,
+    pass_has_drawn: bool,
+) -> bool {
+    !pass_has_drawn && (pass_boundary_epoch == u64::MAX || cur_indirect_epoch == pass_boundary_epoch)
+}
+
 /// Stages an indirect MDEI run's contiguous per-source slices into a render-pass
-/// [`crate::indirect::PassGatherBatch`] for `V5-D3` hoisted execution.
+/// [`crate::indirect::PassGatherBatch`] for `V5-D3` / `V6-E2` hoisted execution.
+/// Accumulates into `batch` whenever `batch` already holds runs for
+/// `pass_boundary_epoch` (never wiping earlier runs unless `reset_per_run` or the
+/// epoch changed).
 #[allow(clippy::too_many_arguments)]
 fn stage_mdei_run_into_pass_batch(
     batch: &mut crate::indirect::PassGatherBatch,
@@ -25316,6 +25439,39 @@ fn stage_mdei_run_into_pass_batch(
     prefix_words: &[u32],
     offsets_scratch: &mut Vec<u64>,
 ) -> bool {
+    stage_mdei_run_into_pass_batch_with_epoch(
+        batch,
+        pass_boundary_epoch,
+        pass_boundary_epoch,
+        dst_buf_raw,
+        dst_off,
+        stride_dw,
+        prefix_dw,
+        args_dw,
+        buf_raws,
+        entries,
+        prefix_words,
+        offsets_scratch,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_mdei_run_into_pass_batch_with_epoch(
+    batch: &mut crate::indirect::PassGatherBatch,
+    pass_boundary_epoch: u64,
+    src_write_epoch: u64,
+    dst_buf_raw: usize,
+    dst_off: u64,
+    stride_dw: u32,
+    prefix_dw: u32,
+    args_dw: u32,
+    buf_raws: &[usize],
+    entries: &[(u16, u64)],
+    prefix_words: &[u32],
+    offsets_scratch: &mut Vec<u64>,
+    reset_per_run: bool,
+) -> bool {
     if entries.is_empty() {
         return false;
     }
@@ -25323,8 +25479,13 @@ fn stage_mdei_run_into_pass_batch(
     if prefix_words.len() != entries.len().saturating_mul(prefix_stride) {
         return false;
     }
+    if src_write_epoch > pass_boundary_epoch {
+        return false;
+    }
     let stride_bytes = u64::from(stride_dw).saturating_mul(4);
-    batch.begin_pass(pass_boundary_epoch);
+    if reset_per_run || batch.is_empty() || batch.pass_boundary_epoch() != pass_boundary_epoch {
+        batch.begin_pass(pass_boundary_epoch);
+    }
     let mut run_start = 0usize;
     while run_start < entries.len() {
         let src_idx = entries[run_start].0;
@@ -25348,7 +25509,7 @@ fn stage_mdei_run_into_pass_batch(
             stride_dw,
             prefix_dw,
             args_len: args_dw,
-            src_write_epoch: pass_boundary_epoch,
+            src_write_epoch,
             src_offsets: offsets_scratch,
             prefix_words: sub_prefixes,
         };
@@ -30176,6 +30337,169 @@ mod r2_integration_tests {
         assert_eq!(plan.total_jobs, 4);
         assert_eq!(plan.pre_barriers.len(), 3); // 2 src + 1 dst
         assert_eq!(plan.post_barriers.len(), 1); // 1 dst
+    }
+
+    #[test]
+    fn v6_e2_pass_hoist_mode_parsing_and_hazard_latch_semantics() {
+        assert_eq!(parse_pass_hoist_mode(false, None), PassHoistMode::Off);
+        assert_eq!(parse_pass_hoist_mode(false, Some("1")), PassHoistMode::Off);
+        assert_eq!(parse_pass_hoist_mode(true, Some("0")), PassHoistMode::Off);
+        assert_eq!(parse_pass_hoist_mode(true, Some("off")), PassHoistMode::Off);
+        assert_eq!(parse_pass_hoist_mode(true, Some("FALSE")), PassHoistMode::Off);
+        assert_eq!(parse_pass_hoist_mode(true, Some("no")), PassHoistMode::Off);
+        assert_eq!(parse_pass_hoist_mode(true, Some("legacy")), PassHoistMode::Legacy);
+        assert_eq!(parse_pass_hoist_mode(true, Some("LEGACY")), PassHoistMode::Legacy);
+        assert_eq!(parse_pass_hoist_mode(true, None), PassHoistMode::MultiRun);
+        assert_eq!(parse_pass_hoist_mode(true, Some("1")), PassHoistMode::MultiRun);
+
+        // `MultiRun` keeps `pass_has_drawn` open across non-UAV draws; latches only on UAV/store writes.
+        assert!(!pass_hoist_should_latch_drawn(PassHoistMode::MultiRun, false));
+        assert!(pass_hoist_should_latch_drawn(PassHoistMode::MultiRun, true));
+        // `Legacy` and `Off` latch on the first draw regardless of UAV writes.
+        assert!(pass_hoist_should_latch_drawn(PassHoistMode::Legacy, false));
+        assert!(pass_hoist_should_latch_drawn(PassHoistMode::Legacy, true));
+        assert!(pass_hoist_should_latch_drawn(PassHoistMode::Off, false));
+
+        // Epoch boundary gate: `u64::MAX` arms on first draw; same epoch stays open; bumped epoch blocks.
+        assert!(pass_hoist_epoch_allows(u64::MAX, 42, false));
+        assert!(pass_hoist_epoch_allows(42, 42, false));
+        assert!(!pass_hoist_epoch_allows(42, 43, false));
+        assert!(!pass_hoist_epoch_allows(42, 42, true));
+        assert!(!pass_hoist_epoch_allows(u64::MAX, 42, true));
+    }
+
+    #[test]
+    fn v6_e2_pass_gather_batch_accumulates_multi_pso_runs_without_wipe_or_midpass_hazard() {
+        let mut batch = crate::indirect::PassGatherBatch::new();
+        let mut scratch = Vec::new();
+        let buf_raws_a = [0x1000usize];
+        let entries_a = [(0u16, 0u64), (0, 20)];
+        let prefixes_a = [1u32, 2, 3, 4];
+
+        // PSO A run at epoch 7 -> dst offset 0 (2 draws * 8 dw * 4 B = 64 B).
+        assert!(stage_mdei_run_into_pass_batch(
+            &mut batch,
+            7,
+            0x9000,
+            0,
+            8,
+            2,
+            5,
+            &buf_raws_a,
+            &entries_a,
+            &prefixes_a,
+            &mut scratch,
+        ));
+        assert_eq!(batch.run_count(), 1);
+        assert_eq!(batch.job_count(), 2);
+
+        // PSO B run at same epoch 7 -> dst offset 256 (disjoint), same src 0x1000.
+        // MUST accumulate (NOT wipe PSO A's run!).
+        let entries_b = [(0u16, 64u64), (0, 84), (0, 104)];
+        let prefixes_b = [11u32, 12, 13, 14, 15, 16];
+        assert!(stage_mdei_run_into_pass_batch(
+            &mut batch,
+            7,
+            0x9000,
+            256,
+            8,
+            2,
+            5,
+            &buf_raws_a,
+            &entries_b,
+            &prefixes_b,
+            &mut scratch,
+        ));
+        assert_eq!(batch.run_count(), 2);
+        assert_eq!(batch.job_count(), 5);
+
+        // PSO C run at same epoch 7 reading a second src 0x2000 -> dst offset 512.
+        let buf_raws_c = [0x2000usize];
+        let entries_c = [(0u16, 32u64)];
+        let prefixes_c = [21u32, 22];
+        assert!(stage_mdei_run_into_pass_batch(
+            &mut batch,
+            7,
+            0x9000,
+            512,
+            8,
+            2,
+            5,
+            &buf_raws_c,
+            &entries_c,
+            &prefixes_c,
+            &mut scratch,
+        ));
+        assert_eq!(batch.run_count(), 3);
+        assert_eq!(batch.job_count(), 6);
+
+        // Mid-pass write (src_write_epoch 8 > pass_boundary_epoch 7) MUST be rejected
+        // WITHOUT wiping the 3 already-accumulated valid runs!
+        assert!(!stage_mdei_run_into_pass_batch_with_epoch(
+            &mut batch,
+            7,
+            8,
+            0x9000,
+            768,
+            8,
+            2,
+            5,
+            &buf_raws_c,
+            &entries_c,
+            &prefixes_c,
+            &mut scratch,
+            false,
+        ));
+        assert_eq!(batch.run_count(), 3);
+        assert_eq!(batch.job_count(), 6);
+
+        // Overlapping destination range MUST be rejected without wiping prior runs.
+        assert!(!stage_mdei_run_into_pass_batch_with_epoch(
+            &mut batch,
+            7,
+            7,
+            0x9000,
+            260,
+            8,
+            2,
+            5,
+            &buf_raws_c,
+            &entries_c,
+            &prefixes_c,
+            &mut scratch,
+            false,
+        ));
+        assert_eq!(batch.run_count(), 3);
+        assert_eq!(batch.job_count(), 6);
+
+        // Coalesced plan emits ONE dispatch for src 0x1000 (PSO A + PSO B = 5 jobs)
+        // and ONE dispatch for src 0x2000 (PSO C = 1 job), with deduplicated barriers.
+        let plan = batch.build_plan(false).expect("plan");
+        assert_eq!(plan.total_jobs, 6);
+        assert_eq!(plan.dispatches.len(), 2);
+        assert_eq!(plan.pre_barriers.len(), 3); // 2 src + 1 dst
+        assert_eq!(plan.post_barriers.len(), 1); // 1 dst
+        assert_eq!(plan.dispatches[0].job_count, 5);
+        assert_eq!(plan.dispatches[1].job_count, 1);
+
+        // Legacy mode (`reset_per_run = true`) reproduces old wipe-per-run behavior for A/B.
+        assert!(stage_mdei_run_into_pass_batch_with_epoch(
+            &mut batch,
+            7,
+            7,
+            0x9000,
+            1024,
+            8,
+            2,
+            5,
+            &buf_raws_c,
+            &entries_c,
+            &prefixes_c,
+            &mut scratch,
+            true,
+        ));
+        assert_eq!(batch.run_count(), 1);
+        assert_eq!(batch.job_count(), 1);
     }
 
     #[test]
