@@ -5868,7 +5868,7 @@ impl HeapMirrorPool {
     fn get() -> &'static HeapMirrorPool {
         static POOL: std::sync::OnceLock<HeapMirrorPool> = std::sync::OnceLock::new();
         POOL.get_or_init(|| {
-            let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+            let logical = crate::cpus::usable();
             // Allow up to 7 helpers (8 total threads with caller) at above-normal priority
             // (matching `larp-heap-pass`) so massive sweeps scale without priority-inversion
             // stalls when `larp-heap-pass` waits on helpers while recording workers are busy.

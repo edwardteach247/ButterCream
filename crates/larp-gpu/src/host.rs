@@ -1226,14 +1226,14 @@ fn async_upload_queue_on() -> bool {
     })
 }
 
-/// `LARP_LAND_WORKERS` (default `(logical / 4).clamp(2, 4)`, `=1` single-threaded):
+/// `LARP_LAND_WORKERS` (default `2` when `>= 8` usable logical CPUs, else `1`; `=1` single-threaded):
 /// worker count for parallel `larp-land-0..N` detached-list recycling.
 fn land_workers() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
         // Default 2 workers (worker 0 ABOVE_NORMAL, worker 1 NORMAL): parallelizes
         // big >16-list landings without oversubscribing 8C/16T recording threads.
-        let default = if std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8) >= 8 {
+        let default = if crate::cpus::usable() >= 8 {
             2
         } else {
             1
@@ -34138,7 +34138,7 @@ fn run_parallel_raw(
 
     static POOL: OnceLock<Pool> = OnceLock::new();
     let pool = POOL.get_or_init(|| {
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let logical = crate::cpus::usable();
         // Cap helpers at 4 (`logical / 4`) and run at `THREAD_PRIORITY_HIGHEST` so
         // MMCSS `larp-submit` never suffers priority-inversion stalls on `done_cv`
         // behind `HIGHEST` RAGE recorders when Downtown saturates all hardware threads.
