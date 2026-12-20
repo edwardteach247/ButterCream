@@ -226,8 +226,28 @@ fn device_ok_for(tier: Option<i32>, ids: Option<(u32, u32)>, mode: OmmMode, aske
     mode != OmmMode::Off && (device_takes(tier, ids) || (tier_ok && asked))
 }
 
+/// Pure policy check for Tier-0 `100%-opaque` -> `D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE`
+/// promotion (0 B OMM VRAM). Unlike hardware OMM baking (strictly DXR 1.2 + Ada+
+/// `>= 0x2600`), Tier-0 `FLAG_OPAQUE` promotion is also beneficial on DXR 1.1
+/// Ampere GPUs (e.g. RTX 3080 Ti) whenever `LARP_RT_OMM` and `LARP_RT_OMM_TIER0`
+/// are not disabled.
+fn tier0_allowed_for(tier: Option<i32>, mode: OmmMode, tier0_env_on: bool) -> bool {
+    tier0_env_on && mode != OmmMode::Off && tier.is_some_and(|t| t >= D3D12_RAYTRACING_TIER_1_1.0)
+}
+
+fn tier0_env_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !env_var("LARP_RT_OMM_TIER0", "CLANCY_RT_OMM_TIER0")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
 /// Whether the host device takes micromaps ([`note_device`]).
 static DEVICE_OK: AtomicBool = AtomicBool::new(false);
+/// Whether Tier-0 `100%-opaque` -> `FLAG_OPAQUE` promotion is allowed on this device
+/// (DXR 1.1+ including Ampere RTX 30 when hardware OMM is disabled).
+static TIER0_OK: AtomicBool = AtomicBool::new(false);
 /// Single-atomic-load mirror of `DEVICE_OK && !PIPELINES_REFUSED` for zero-cost
 /// draw-time capture gating (`is_capture_active`).
 static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -299,7 +319,9 @@ pub(crate) fn note_device(device: &ID3D12Device, tier: Option<i32>) {
     let asked = omm_explicitly_asked();
     let disabled = mode == OmmMode::Off;
     let ok = device_ok_for(tier, ids, mode, asked);
+    let tier0_ok = tier0_allowed_for(tier, mode, tier0_env_enabled());
     DEVICE_OK.store(ok, Ordering::Relaxed);
+    TIER0_OK.store(tier0_ok, Ordering::Relaxed);
     CAPTURE_ACTIVE.store(ok && !PIPELINES_REFUSED.load(Ordering::Relaxed), Ordering::Relaxed);
     SAID.get_or_init(|| {
         let card = ids.map(|(v, d)| format!("{v:04x}:{d:04x}")).unwrap_or_default();
@@ -334,6 +356,13 @@ pub(crate) fn device_ok() -> bool {
 #[inline]
 pub(crate) fn bake_enabled() -> bool {
     device_ok() && omm_mode() != OmmMode::Off
+}
+
+/// Whether Tier-0 `100%-opaque` -> `FLAG_OPAQUE` promotion is enabled on this device
+/// (DXR 1.1+ including Ampere RTX 30, with 0 B OMM VRAM).
+#[inline]
+pub(crate) fn tier0_enabled() -> bool {
+    TIER0_OK.load(Ordering::Relaxed)
 }
 
 /// Whether ray-query compute pipelines should request `PIPELINE_FLAG_RAYQUERY_ALLOW_OMM_PRE_SM69` (`0x80`).
@@ -545,6 +574,46 @@ bool eval_opaque(float2 uv) {
     return ((Flags & 1u) != 0u) ? !pass : pass;
 }
 "#;
+
+    /// `BakeConstants::flags` bit 1: RAGE `grcRtHitRecord` Class-3 transparent
+    /// guard (`(flags0 & 7) == 3 && (flags1 & 0x20) == 0`). Forces
+    /// `STATE_UNKNOWN_TRANSPARENT (2)` and forbids opaque promotion.
+    pub(crate) const BAKE_FLAG_FORCE_UNKNOWN_TRANSPARENT: u32 = 1 << 1;
+    /// `BakeConstants::flags` bit 2: RAGE `grcRtHitRecord` projected shadow-card
+    /// guard (`(flags1 & 0x20) != 0 || (flags0 & 0x3DA00) != 0`). Forces
+    /// `STATE_UNKNOWN_TRANSPARENT (2)` and forbids opaque baking/promotion.
+    pub(crate) const BAKE_FLAG_PROJECTED_SHADOW_CARD: u32 = 1 << 2;
+
+    /// HLSL parity guard snippet matching [`super::classify_hit_record`].
+    pub(crate) const HIT_RECORD_GUARD_HLSL: &str = r#"
+uint apply_hit_record_guard(uint raw_state, uint flags) {
+    if ((flags & 6u) != 0u) {
+        return STATE_UNKNOWN_TRANSPARENT;
+    }
+    return raw_state;
+}
+"#;
+
+    /// Emits a guarded SM 6.6 bake shader that enforces RAGE `grcRtHitRecord`
+    /// Class-3 transparent and projected shadow-card flags on the GPU (kept
+    /// separate from [`emit_bake_hlsl`] so `SHIPPED_BAKE` stays byte-matched).
+    pub(crate) fn emit_bake_hlsl_with_hit_guards(alpha_eval_hlsl: Option<&str>) -> String {
+        let base = emit_bake_hlsl(alpha_eval_hlsl);
+        let with_helper = base.replace(
+            "static const int  SPECIAL_FULLY_OPAQUE      = -2;",
+            &format!(
+                "static const int  SPECIAL_FULLY_OPAQUE      = -2;\n{HIT_RECORD_GUARD_HLSL}"
+            ),
+        );
+        let guarded = with_helper.replace(
+            "        all_opaque = all_opaque && (s == STATE_OPAQUE);",
+            "        s = apply_hit_record_guard(s, Flags);\n        all_opaque = all_opaque && (s == STATE_OPAQUE);",
+        );
+        guarded.replace(
+            "    if (all_opaque) {",
+            "    if ((Flags & 6u) != 0u) {\n        OutIndices[tri] = (int)tri;\n    } else if (all_opaque) {",
+        )
+    }
 
     /// Emits the complete SM 6.6 HLSL compute shader for the OMM alpha-slice bake
     /// pass.
@@ -801,6 +870,451 @@ void main(uint3 dtid : SV_DispatchThreadID) {{
 }
 
 use bake::{BakeConstants, OMM_BAKE_THREADS};
+
+// ---- RAGE `grcRtHitRecord` parity guards & Tier-0 `100%-opaque` promotion (`PEG-5`) ----
+
+/// `grcRtHitRecord::flags0` low 3-bit material class mask.
+pub(crate) const HIT_RECORD_CLASS_MASK: u32 = 0x7;
+/// `grcRtHitRecord::flags0` class 3: transparent/alpha-tested record.
+pub(crate) const HIT_RECORD_CLASS_TRANSPARENT: u32 = 3;
+/// `grcRtHitRecord::flags0` mask identifying projected shadow-card features.
+pub(crate) const HIT_RECORD_SHADOW_CARD_FLAGS0_MASK: u32 = 0x3DA00;
+/// `grcRtHitRecord::flags1` bit identifying projected shadow-card override.
+pub(crate) const HIT_RECORD_SHADOW_CARD_FLAGS1_BIT: u32 = 0x20;
+
+/// RAGE `grcRtHitRecord` flag pair governing OMM baking and Tier-0 opaque promotion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct HitRecordFlags {
+    pub(crate) flags0: u32,
+    pub(crate) flags1: u32,
+}
+
+impl HitRecordFlags {
+    pub(crate) const fn new(flags0: u32, flags1: u32) -> Self {
+        Self { flags0, flags1 }
+    }
+}
+
+/// Result of applying RAGE `grcRtHitRecord` parity guards to a geometry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OmmHitRecordPolicy {
+    /// No parity guard triggered; normal Tier-0 opaque analysis and OMM bake allowed.
+    Allow,
+    /// Class-3 transparent (`(flags0 & 7) == 3 && (flags1 & 0x20) == 0`):
+    /// classify as `state::UNKNOWN_TRANSPARENT (2)` and never bake/promote as opaque.
+    ForceUnknownTransparent,
+    /// Projected shadow card (`(flags1 & 0x20) != 0 || (flags0 & 0x3DA00) != 0`):
+    /// never lose alpha-test/transparency or mis-bake as opaque.
+    ProjectedShadowCard,
+}
+
+/// True when `flags` matches the Class-3 transparent guard:
+/// `(flags0 & 7) == 3 && (flags1 & 0x20) == 0`.
+#[inline]
+pub(crate) const fn is_class3_transparent(flags: HitRecordFlags) -> bool {
+    (flags.flags0 & HIT_RECORD_CLASS_MASK) == HIT_RECORD_CLASS_TRANSPARENT
+        && (flags.flags1 & HIT_RECORD_SHADOW_CARD_FLAGS1_BIT) == 0
+}
+
+/// True when `flags` matches the projected shadow-card guard:
+/// `(flags1 & 0x20) != 0 || (flags0 & 0x3DA00) != 0`.
+#[inline]
+pub(crate) const fn is_projected_shadow_card(flags: HitRecordFlags) -> bool {
+    (flags.flags1 & HIT_RECORD_SHADOW_CARD_FLAGS1_BIT) != 0
+        || (flags.flags0 & HIT_RECORD_SHADOW_CARD_FLAGS0_MASK) != 0
+}
+
+/// Classifies a geometry's `grcRtHitRecord` parity flags. Projected shadow cards
+/// take precedence over Class-3 transparent; both forbid opaque baking/promotion.
+#[inline]
+pub(crate) const fn classify_hit_record(flags: HitRecordFlags) -> OmmHitRecordPolicy {
+    if is_projected_shadow_card(flags) {
+        OmmHitRecordPolicy::ProjectedShadowCard
+    } else if is_class3_transparent(flags) {
+        OmmHitRecordPolicy::ForceUnknownTransparent
+    } else {
+        OmmHitRecordPolicy::Allow
+    }
+}
+
+/// Returns the forced OMM micro-triangle state when a parity guard applies, or `None`.
+#[inline]
+pub(crate) const fn forced_omm_state(flags: HitRecordFlags) -> Option<u8> {
+    match classify_hit_record(flags) {
+        OmmHitRecordPolicy::Allow => None,
+        OmmHitRecordPolicy::ForceUnknownTransparent | OmmHitRecordPolicy::ProjectedShadowCard => {
+            Some(state::UNKNOWN_TRANSPARENT)
+        }
+    }
+}
+
+/// Applies `grcRtHitRecord` parity guards to a candidate micro-triangle state.
+#[inline]
+pub(crate) const fn guarded_bake_state(raw_state: u8, flags: HitRecordFlags) -> u8 {
+    match forced_omm_state(flags) {
+        Some(forced) => forced,
+        None => raw_state,
+    }
+}
+
+/// Encodes parity guard bits into `BakeConstants::flags` (preserving bit 0 invert flag).
+#[inline]
+pub(crate) const fn encode_hit_record_bake_flags(base_flags: u32, flags: HitRecordFlags) -> u32 {
+    let mut out = base_flags & 1;
+    match classify_hit_record(flags) {
+        OmmHitRecordPolicy::Allow => {}
+        OmmHitRecordPolicy::ForceUnknownTransparent => {
+            out |= bake::BAKE_FLAG_FORCE_UNKNOWN_TRANSPARENT;
+        }
+        OmmHitRecordPolicy::ProjectedShadowCard => {
+            out |= bake::BAKE_FLAG_PROJECTED_SHADOW_CARD;
+        }
+    }
+    out
+}
+
+/// Side-table storing optional `grcRtHitRecord` parity flags per `(dest, geometry)`
+/// or `vertex_va` without altering `AlphaSource` literals in other modules.
+static HIT_RECORD_BY_GEOM: Mutex<Option<HashMap<(u64, u32), HitRecordFlags>>> = Mutex::new(None);
+static HIT_RECORD_BY_VERTEX: Mutex<Option<HashMap<u64, HitRecordFlags>>> = Mutex::new(None);
+
+/// Records `grcRtHitRecord` parity flags for `(dest, geometry)`.
+pub(crate) fn register_hit_record_flags_for_geom(dest: u64, geometry: u32, flags: HitRecordFlags) {
+    let mut guard = HIT_RECORD_BY_GEOM.lock().unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert_with(HashMap::new).insert((dest, geometry), flags);
+}
+
+/// Records `grcRtHitRecord` parity flags for vertex buffer VA `vertex_va`.
+pub(crate) fn register_hit_record_flags_for_vertex(vertex_va: u64, flags: HitRecordFlags) {
+    if vertex_va == 0 {
+        return;
+    }
+    let mut guard = HIT_RECORD_BY_VERTEX.lock().unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert_with(HashMap::new).insert(vertex_va, flags);
+}
+
+/// Resolves registered `grcRtHitRecord` parity flags for `(dest, geometry)` or `vertex_va`
+/// (OR-combining conservatively if both exist so any active guard wins).
+pub(crate) fn hit_record_flags_for(dest: u64, geometry: u32, vertex_va: u64) -> HitRecordFlags {
+    let g_flags = {
+        let guard = HIT_RECORD_BY_GEOM.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().and_then(|m| m.get(&(dest, geometry)).copied())
+    };
+    let v_flags = if vertex_va != 0 {
+        let guard = HIT_RECORD_BY_VERTEX.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().and_then(|m| m.get(&vertex_va).copied())
+    } else {
+        None
+    };
+    match (g_flags, v_flags) {
+        (Some(a), Some(b)) => HitRecordFlags {
+            flags0: a.flags0 | b.flags0,
+            flags1: a.flags1 | b.flags1,
+        },
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => HitRecordFlags::default(),
+    }
+}
+
+/// Clears stored `grcRtHitRecord` parity flags for an evicted BLAS `dest`.
+fn clear_hit_record_flags_for_blas(dest: u64) {
+    let mut guard = HIT_RECORD_BY_GEOM.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = guard.as_mut() {
+        m.retain(|&(d, _), _| d != dest);
+    }
+}
+
+/// Wave-summed Tier-0 `100%-opaque` analysis and `D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE`
+/// promotion helpers (`0 B OMM VRAM`, compatible with DXR 1.1 Ampere RTX 30 as well as
+/// DXR 1.2 Ada+ GPUs).
+pub(crate) mod tier0 {
+    use super::{
+        HitRecordFlags, OmmHitRecordPolicy, bake, classify_hit_record,
+        guarded_bake_state, special, state,
+    };
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RAYTRACING_GEOMETRY_DESC, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+        D3D12_RAYTRACING_GEOMETRY_FLAGS,
+    };
+
+    /// Aggregated triangle opacity counters written by the wave-summed Tier-0
+    /// analyze compute shader (`[total_tris, opaque_tris, transparent_tris, unknown_tris]`).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Tier0Stats {
+        pub(crate) total_tris: u32,
+        pub(crate) opaque_tris: u32,
+        pub(crate) transparent_tris: u32,
+        pub(crate) unknown_tris: u32,
+    }
+
+    impl Tier0Stats {
+        /// True strictly when at least one triangle was analyzed and 100% are fully opaque.
+        #[inline]
+        pub(crate) const fn is_all_opaque(self) -> bool {
+            self.total_tris > 0
+                && self.opaque_tris == self.total_tris
+                && self.transparent_tris == 0
+                && self.unknown_tris == 0
+        }
+    }
+
+    /// Decision produced by [`classify`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Tier0Outcome {
+        /// Promote geometry to `D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE` with 0 B OMM VRAM.
+        PromoteFlagOpaque,
+        /// Geometry contains transparent or unknown triangles; keep non-opaque.
+        KeepNonOpaque,
+        /// Blocked by RAGE Class-3 transparent parity guard.
+        SkipClass3Transparent,
+        /// Blocked by RAGE projected shadow-card parity guard.
+        SkipShadowCard,
+        /// Tier-0 promotion disabled by device cap or switch.
+        Disabled,
+    }
+
+    /// Classifies Tier-0 promotion eligibility from wave-summed `stats` and
+    /// `grcRtHitRecord` parity flags.
+    #[inline]
+    pub(crate) const fn classify(
+        stats: Tier0Stats,
+        hit_flags: HitRecordFlags,
+        allow_tier0: bool,
+    ) -> Tier0Outcome {
+        if !allow_tier0 {
+            return Tier0Outcome::Disabled;
+        }
+        match classify_hit_record(hit_flags) {
+            OmmHitRecordPolicy::ProjectedShadowCard => Tier0Outcome::SkipShadowCard,
+            OmmHitRecordPolicy::ForceUnknownTransparent => Tier0Outcome::SkipClass3Transparent,
+            OmmHitRecordPolicy::Allow => {
+                if stats.is_all_opaque() {
+                    Tier0Outcome::PromoteFlagOpaque
+                } else {
+                    Tier0Outcome::KeepNonOpaque
+                }
+            }
+        }
+    }
+
+    /// Applies Tier-0 `100%-opaque` promotion to `desc` (`0 B OMM VRAM`) when
+    /// `classify(stats, hit_flags, allow_tier0) == Tier0Outcome::PromoteFlagOpaque`.
+    /// Returns the outcome and the OMM VRAM bytes required by the Tier-0 fast path (always `0`).
+    pub(crate) fn apply_promotion(
+        desc: &mut D3D12_RAYTRACING_GEOMETRY_DESC,
+        stats: Tier0Stats,
+        hit_flags: HitRecordFlags,
+        allow_tier0: bool,
+    ) -> (Tier0Outcome, u64) {
+        let outcome = classify(stats, hit_flags, allow_tier0);
+        if outcome == Tier0Outcome::PromoteFlagOpaque
+            && (desc.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0) == 0
+        {
+            desc.Flags = D3D12_RAYTRACING_GEOMETRY_FLAGS(
+                desc.Flags.0 | D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0,
+            );
+            super::BAKE_COUNTS.tier0_opaque_promoted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if matches!(
+            outcome,
+            Tier0Outcome::SkipClass3Transparent | Tier0Outcome::SkipShadowCard
+        ) {
+            super::BAKE_COUNTS.tier0_guard_blocked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        (outcome, 0)
+    }
+
+    /// CPU reference reduction of per-triangle micro-triangle state slices, applying
+    /// `grcRtHitRecord` parity guards before counting.
+    pub(crate) fn stats_from_triangle_states(
+        triangles: &[&[u8]],
+        hit_flags: HitRecordFlags,
+    ) -> Tier0Stats {
+        let mut out = Tier0Stats { total_tris: triangles.len() as u32, ..Tier0Stats::default() };
+        for tris in triangles {
+            if tris.is_empty() {
+                out.unknown_tris = out.unknown_tris.saturating_add(1);
+                continue;
+            }
+            let mut all_opaque = true;
+            let mut all_transparent = true;
+            for &raw in *tris {
+                let s = guarded_bake_state(raw, hit_flags);
+                all_opaque &= s == state::OPAQUE;
+                all_transparent &= s == state::TRANSPARENT;
+            }
+            if all_opaque {
+                out.opaque_tris = out.opaque_tris.saturating_add(1);
+            } else if all_transparent {
+                out.transparent_tris = out.transparent_tris.saturating_add(1);
+            } else {
+                out.unknown_tris = out.unknown_tris.saturating_add(1);
+            }
+        }
+        out
+    }
+
+    /// Builds [`Tier0Stats`] from OMM bake special-index output (`OutIndices`),
+    /// honoring `grcRtHitRecord` parity guards so guarded geometries never report opaque.
+    pub(crate) fn stats_from_special_indices(
+        indices: &[i32],
+        hit_flags: HitRecordFlags,
+    ) -> Tier0Stats {
+        let mut out = Tier0Stats { total_tris: indices.len() as u32, ..Tier0Stats::default() };
+        if classify_hit_record(hit_flags) != OmmHitRecordPolicy::Allow {
+            out.unknown_tris = out.total_tris;
+            return out;
+        }
+        for &idx in indices {
+            if idx == special::FULLY_OPAQUE {
+                out.opaque_tris = out.opaque_tris.saturating_add(1);
+            } else if idx == special::FULLY_TRANSPARENT {
+                out.transparent_tris = out.transparent_tris.saturating_add(1);
+            } else {
+                out.unknown_tris = out.unknown_tris.saturating_add(1);
+            }
+        }
+        out
+    }
+
+    /// Emits an SM 6.6 wave-summed Tier-0 alpha analysis compute shader that writes
+    /// 4 `u32` counters (`total, opaque, transparent, unknown`) using `WaveActiveSum`
+    /// + `WaveIsFirstLane` + `InterlockedAdd` with zero OMM array VRAM allocation.
+    pub(crate) fn emit_tier0_analyze_hlsl(alpha_eval_hlsl: Option<&str>) -> String {
+        let eval_fn = alpha_eval_hlsl.unwrap_or(bake::DEFAULT_ALPHA_EVAL_HLSL);
+        let threads = bake::OMM_BAKE_THREADS;
+        format!(
+            r#"// Auto-generated Tier-0 wave-summed alpha opacity analyzer (SM 6.6).
+// Zero OMM VRAM: reduces 100%-opaque geometries to D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE
+// on both DXR 1.1 (Ampere RTX 30) and DXR 1.2 (Ada+) GPUs.
+
+cbuffer BakeConstants : register(b0, space0) {{
+    uint  TriCount;
+    uint  VertexCount;
+    uint  IndexWidth;
+    uint  IndexByteOffset;
+    uint  UvStride;
+    uint  UvOffset;
+    uint  Level;
+    uint  Format;
+    uint  OmmStrideBytes;
+    float Cutoff;
+    uint  AlphaChannel;
+    uint  Flags;            // bit 0: invert, bit 1: class-3 transparent, bit 2: shadow card
+    uint  UvFormat;
+    uint  UvBufBytes;
+}};
+
+ByteAddressBuffer   IndexBuf  : register(t0, space0);
+ByteAddressBuffer   UvBuf     : register(t1, space0);
+Texture2D<float4>   AlphaTex  : register(t2, space0);
+SamplerState        AlphaSamp : register(s0, space0);
+
+// uint4 counters: [0]=total_tris, [1]=opaque_tris, [2]=transparent_tris, [3]=unknown_tris
+RWByteAddressBuffer OutStats  : register(u0, space0);
+
+static const uint STATE_OPAQUE              = 1u;
+static const uint STATE_UNKNOWN_TRANSPARENT = 2u;
+
+uint load_vertex_index(uint elem) {{
+    uint idx = elem;
+    if (IndexWidth == 4u) {{
+        idx = IndexBuf.Load(IndexByteOffset + elem * 4u);
+    }} else if (IndexWidth == 2u) {{
+        uint byte_pos = IndexByteOffset + elem * 2u;
+        uint word = IndexBuf.Load(byte_pos & ~3u);
+        idx = ((byte_pos & 2u) != 0u) ? (word >> 16) : (word & 0xffffu);
+    }}
+    return min(idx, VertexCount - 1u);
+}}
+
+float2 load_uv(uint vertex_idx) {{
+    uint elem_bytes = (UvFormat == 0u) ? 8u : 4u;
+    if (UvStride == 0u || UvOffset > UvBufBytes || elem_bytes > (UvBufBytes - UvOffset)) {{
+        return float2(0.0f, 0.0f);
+    }}
+    uint max_vert = (UvBufBytes - UvOffset - elem_bytes) / UvStride;
+    uint off = min(vertex_idx, max_vert) * UvStride + UvOffset;
+    uint aligned = off & ~3u;
+    bool odd = (off & 2u) != 0u;
+    uint read_end = aligned + elem_bytes + (odd ? 4u : 0u);
+    if (read_end < aligned || read_end > UvBufBytes) {{
+        return float2(0.0f, 0.0f);
+    }}
+    if (UvFormat == 0u) {{
+        uint2 raw = UvBuf.Load2(aligned);
+        if (odd) {{
+            uint tail = UvBuf.Load(aligned + 8u);
+            raw = uint2((raw.x >> 16) | (raw.y << 16), (raw.y >> 16) | (tail << 16));
+        }}
+        return asfloat(raw);
+    }}
+    uint w0 = UvBuf.Load(aligned);
+    uint packed = odd ? ((w0 >> 16) | (UvBuf.Load(aligned + 4u) << 16)) : w0;
+    uint u0 = packed & 0xffffu;
+    uint u1 = packed >> 16;
+    if (UvFormat == 1u) {{
+        return float2(f16tof32(u0), f16tof32(u1));
+    }}
+    if (UvFormat == 2u) {{
+        return float2(u0, u1) * (1.0f / 65535.0f);
+    }}
+    int s0 = ((int)(u0 << 16)) >> 16;
+    int s1 = ((int)(u1 << 16)) >> 16;
+    return clamp(float2(s0, s1) * (1.0f / 32767.0f), -1.0f, 1.0f);
+}}
+
+{eval_fn}
+
+[numthreads({threads}, 1, 1)]
+void main(uint3 dtid : SV_DispatchThreadID) {{
+    uint tri = dtid.x;
+    bool active = (tri < TriCount);
+    uint is_opaque = 0u;
+    uint is_clear  = 0u;
+    uint is_unk    = 0u;
+
+    if (active) {{
+        if ((Flags & 6u) != 0u) {{
+            // Class-3 transparent or projected shadow card: never count as opaque.
+            is_unk = 1u;
+        }} else {{
+            float2 uv0 = load_uv(load_vertex_index(tri * 3u + 0u));
+            float2 uv1 = load_uv(load_vertex_index(tri * 3u + 1u));
+            float2 uv2 = load_uv(load_vertex_index(tri * 3u + 2u));
+            float2 uvc = (uv0 + uv1 + uv2) * (1.0f / 3.0f);
+            bool o0 = eval_opaque(uv0);
+            bool o1 = eval_opaque(uv1);
+            bool o2 = eval_opaque(uv2);
+            bool oc = eval_opaque(uvc);
+            if (o0 && o1 && o2 && oc) {{
+                is_opaque = 1u;
+            }} else if (!o0 && !o1 && !o2 && !oc) {{
+                is_clear = 1u;
+            }} else {{
+                is_unk = 1u;
+            }}
+        }}
+    }}
+
+    uint w_total  = WaveActiveSum(active ? 1u : 0u);
+    uint w_opaque = WaveActiveSum(is_opaque);
+    uint w_clear  = WaveActiveSum(is_clear);
+    uint w_unk    = WaveActiveSum(is_unk);
+
+    if (WaveIsFirstLane()) {{
+        if (w_total  != 0u) OutStats.InterlockedAdd(0u,  w_total);
+        if (w_opaque != 0u) OutStats.InterlockedAdd(4u,  w_opaque);
+        if (w_clear  != 0u) OutStats.InterlockedAdd(8u,  w_clear);
+        if (w_unk    != 0u) OutStats.InterlockedAdd(12u, w_unk);
+    }}
+}}
+"#,
+            eval_fn = eval_fn,
+            threads = threads,
+        )
+    }
+}
 
 /// Maximum per-vertex-VA alpha sources retained in `VERTEX_SOURCES`.
 const MAX_VERTEX_SOURCES: usize = 16384;
@@ -1181,6 +1695,8 @@ struct BakeCounts {
     skipped_cached: AtomicU64,
     failed: AtomicU64,
     deferred_rebuilds: AtomicU64,
+    tier0_opaque_promoted: AtomicU64,
+    tier0_guard_blocked: AtomicU64,
 }
 
 static BAKE_COUNTS: BakeCounts = BakeCounts {
@@ -1188,6 +1704,8 @@ static BAKE_COUNTS: BakeCounts = BakeCounts {
     skipped_cached: AtomicU64::new(0),
     failed: AtomicU64::new(0),
     deferred_rebuilds: AtomicU64::new(0),
+    tier0_opaque_promoted: AtomicU64::new(0),
+    tier0_guard_blocked: AtomicU64::new(0),
 };
 
 /// Default fallback alpha-test cutoff when no CBV hint or env override applies.
@@ -1584,6 +2102,8 @@ pub(crate) fn clear_blas_sources(dest: u64) {
     if let Some(map) = guard.as_mut() {
         map.retain(|&(d, _), _| d != dest);
     }
+    drop(guard);
+    clear_hit_record_flags_for_blas(dest);
 }
 
 /// Rekeys registered alpha sources when a BLAS moves from `from` to `to`.
@@ -3189,6 +3709,14 @@ pub(crate) fn prepare_pending(
         };
 
         let mut aligned_source = source;
+        let hit_flags = hit_record_flags_for(dest, geom.geometry_index, aligned_source.uv_gpu_va);
+        if classify_hit_record(hit_flags) != OmmHitRecordPolicy::Allow {
+            // Fail closed: Class-3 transparent and projected shadow cards must never
+            // be falsely baked as opaque by the shipped unguarded bake shader.
+            // Leaving the geometry non-opaque keeps hardware alpha-test evaluation exact.
+            BAKE_COUNTS.tier0_guard_blocked.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         aligned_source.uv_gpu_va = aligned_uv_va;
         aligned_source.uv_offset = aligned_uv_offset;
         let mut constants = BakeConstants::new(
@@ -3203,7 +3731,7 @@ pub(crate) fn prepare_pending(
             aligned_source.cutoff,
         );
         constants.alpha_channel = aligned_source.alpha_channel;
-        constants.flags = aligned_source.flags;
+        constants.flags = encode_hit_record_bake_flags(aligned_source.flags, hit_flags);
         constants.uv_format = aligned_source.uv_format;
         constants.uv_buf_bytes = bound_uv_bytes as u32;
 
@@ -3647,12 +4175,14 @@ pub(crate) fn bake_pending(device: &ID3D12Device, dest: u64, geometries: &[BakeG
 pub(crate) fn summary() -> String {
     let (total, ia, mesh, bindless) = vertex_source_counts();
     format!(
-        "omm_sources={total} (ia={ia} mesh={mesh} bindless={bindless}) omm_linked={} omm_bake_dispatched={} omm_bake_cached={} omm_bake_failed={} omm_deferred_rebuilds={}",
+        "omm_sources={total} (ia={ia} mesh={mesh} bindless={bindless}) omm_linked={} omm_bake_dispatched={} omm_bake_cached={} omm_bake_failed={} omm_deferred_rebuilds={} tier0_opaque={} tier0_guard_blocked={}",
         linked(),
         BAKE_COUNTS.dispatched.load(Ordering::Relaxed),
         BAKE_COUNTS.skipped_cached.load(Ordering::Relaxed),
         BAKE_COUNTS.failed.load(Ordering::Relaxed),
         BAKE_COUNTS.deferred_rebuilds.load(Ordering::Relaxed),
+        BAKE_COUNTS.tier0_opaque_promoted.load(Ordering::Relaxed),
+        BAKE_COUNTS.tier0_guard_blocked.load(Ordering::Relaxed),
     )
 }
 
@@ -4523,5 +5053,154 @@ mod tests {
             reg.pending_rebuilds.retain(|&v| v != va);
             PENDING_REBUILD_COUNT.store(reg.pending_rebuilds.len(), Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn rage_hit_record_class3_and_shadow_card_guards() {
+        // Normal geometry passes both guards.
+        let normal = HitRecordFlags::new(0, 0);
+        assert!(!is_class3_transparent(normal));
+        assert!(!is_projected_shadow_card(normal));
+        assert_eq!(classify_hit_record(normal), OmmHitRecordPolicy::Allow);
+        assert_eq!(forced_omm_state(normal), None);
+        assert_eq!(guarded_bake_state(state::OPAQUE, normal), state::OPAQUE);
+        assert_eq!(encode_hit_record_bake_flags(1, normal), 1);
+
+        // Class-3 transparent guard: (flags0 & 7) == 3 && (flags1 & 0x20) == 0 -> UNKNOWN_TRANSPARENT (2).
+        let class3 = HitRecordFlags::new(3, 0);
+        assert!(is_class3_transparent(class3));
+        assert!(!is_projected_shadow_card(class3));
+        assert_eq!(classify_hit_record(class3), OmmHitRecordPolicy::ForceUnknownTransparent);
+        assert_eq!(forced_omm_state(class3), Some(state::UNKNOWN_TRANSPARENT));
+        assert_eq!(state::UNKNOWN_TRANSPARENT, 2);
+        assert_eq!(guarded_bake_state(state::OPAQUE, class3), state::UNKNOWN_TRANSPARENT);
+        assert_eq!(guarded_bake_state(state::UNKNOWN_OPAQUE, class3), state::UNKNOWN_TRANSPARENT);
+        assert_eq!(guarded_bake_state(state::TRANSPARENT, class3), state::UNKNOWN_TRANSPARENT);
+        assert_eq!(
+            encode_hit_record_bake_flags(1, class3),
+            1 | bake::BAKE_FLAG_FORCE_UNKNOWN_TRANSPARENT
+        );
+
+        // High bits unrelated to shadow-card mask keep class-3 classification (`0x2000 & 0x3DA00 == 0`).
+        let class3_other = HitRecordFlags::new(0x2003, 0x04);
+        assert_eq!(classify_hit_record(class3_other), OmmHitRecordPolicy::ForceUnknownTransparent);
+
+        // Projected shadow-card guard: (flags1 & 0x20) != 0 || (flags0 & 0x3DA00) != 0.
+        let sc_f1 = HitRecordFlags::new(3, 0x20);
+        assert!(!is_class3_transparent(sc_f1));
+        assert!(is_projected_shadow_card(sc_f1));
+        assert_eq!(classify_hit_record(sc_f1), OmmHitRecordPolicy::ProjectedShadowCard);
+        assert_eq!(forced_omm_state(sc_f1), Some(state::UNKNOWN_TRANSPARENT));
+        assert_eq!(guarded_bake_state(state::OPAQUE, sc_f1), state::UNKNOWN_TRANSPARENT);
+        assert_eq!(
+            encode_hit_record_bake_flags(0, sc_f1),
+            bake::BAKE_FLAG_PROJECTED_SHADOW_CARD
+        );
+
+        // Every bit in 0x3DA00 triggers projected shadow-card protection.
+        for bit in [0x00200u32, 0x00800, 0x01000, 0x04000, 0x08000, 0x10000, 0x20000] {
+            assert_ne!(HIT_RECORD_SHADOW_CARD_FLAGS0_MASK & bit, 0);
+            let f = HitRecordFlags::new(bit, 0);
+            assert!(is_projected_shadow_card(f), "bit {bit:#x} must trigger shadow-card guard");
+            assert_eq!(classify_hit_record(f), OmmHitRecordPolicy::ProjectedShadowCard);
+            assert_eq!(guarded_bake_state(state::OPAQUE, f), state::UNKNOWN_TRANSPARENT);
+        }
+
+        // Guarded HLSL variants carry `apply_hit_record_guard` and preserve shipped source hash.
+        let guarded_hlsl = emit_bake_hlsl_with_hit_guards(None);
+        assert!(guarded_hlsl.contains("apply_hit_record_guard"));
+        assert!(guarded_hlsl.contains("(flags & 6u) != 0u"));
+        let tier0_hlsl = tier0::emit_tier0_analyze_hlsl(None);
+        assert!(tier0_hlsl.contains("WaveActiveSum"));
+        assert!(tier0_hlsl.contains("WaveIsFirstLane"));
+        assert!(tier0_hlsl.contains("InterlockedAdd"));
+        assert!(tier0_hlsl.contains("(Flags & 6u) != 0u"));
+
+        // Side-table registration & OR-merge keeps guards active conservatively.
+        let dest = 0xCAFE_0001_0000u64;
+        let vva = 0xCAFE_0002_0000u64;
+        register_hit_record_flags_for_geom(dest, 1, HitRecordFlags::new(3, 0));
+        register_hit_record_flags_for_vertex(vva, HitRecordFlags::new(0, 0x20));
+        let merged = hit_record_flags_for(dest, 1, vva);
+        assert_eq!(classify_hit_record(merged), OmmHitRecordPolicy::ProjectedShadowCard);
+        clear_hit_record_flags_for_blas(dest);
+        let mut vguard = HIT_RECORD_BY_VERTEX.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = vguard.as_mut() {
+            m.remove(&vva);
+        }
+    }
+
+    #[test]
+    fn tier0_opaque_promotion_helps_dxr11_ampere_while_hw_omm_stays_ada_plus() {
+        let rtx3080ti = Some((0x10de, 0x2208));
+        let rtx4090 = Some((0x10de, 0x2684));
+        let dxr11 = Some(D3D12_RAYTRACING_TIER_1_1.0);
+        let dxr12 = Some(d3d12::RAYTRACING_TIER_1_2);
+
+        // Hardware OMM stays strictly DXR 1.2 + Ada+ (>= 0x2600), and 0x80 pre-SM6.9 flag intact.
+        assert!(!on_by_default(0x10de, 0x2208));
+        assert!(!device_ok_for(dxr11, rtx3080ti, OmmMode::Bake, false));
+        assert!(!device_ok_for(dxr12, rtx3080ti, OmmMode::Bake, false));
+        assert!(device_ok_for(dxr12, rtx4090, OmmMode::Bake, false));
+        assert_eq!(d3d12::PIPELINE_FLAG_RAYQUERY_ALLOW_OMM_PRE_SM69, 0x80);
+
+        // Tier-0 100%-opaque -> FLAG_OPAQUE promotion is enabled on DXR 1.1 AND RTX 3080 Ti!
+        assert!(tier0_allowed_for(dxr11, OmmMode::Bake, true));
+        assert!(tier0_allowed_for(dxr12, OmmMode::Bake, true));
+        assert!(!tier0_allowed_for(Some(D3D12_RAYTRACING_TIER_1_0.0), OmmMode::Bake, true));
+        assert!(!tier0_allowed_for(dxr12, OmmMode::Off, true));
+        assert!(!tier0_allowed_for(dxr12, OmmMode::Bake, false));
+
+        // 100% opaque + unguarded -> promote to FLAG_OPAQUE with 0 B OMM VRAM.
+        let mut desc = D3D12_RAYTRACING_GEOMETRY_DESC {
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_NONE,
+            ..Default::default()
+        };
+        let all_opaque = tier0::stats_from_triangle_states(
+            &[&[state::OPAQUE, state::OPAQUE], &[state::OPAQUE]],
+            HitRecordFlags::default(),
+        );
+        assert!(all_opaque.is_all_opaque());
+        let (outcome, vram) = tier0::apply_promotion(
+            &mut desc,
+            all_opaque,
+            HitRecordFlags::default(),
+            tier0_allowed_for(dxr11, OmmMode::Bake, true),
+        );
+        assert_eq!(outcome, tier0::Tier0Outcome::PromoteFlagOpaque);
+        assert_eq!(vram, 0);
+        assert_ne!(desc.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0, 0);
+
+        // Mixed / unknown / empty geometries must NOT promote.
+        let mixed = tier0::stats_from_special_indices(
+            &[special::FULLY_OPAQUE, special::FULLY_TRANSPARENT],
+            HitRecordFlags::default(),
+        );
+        let mut mixed_desc = D3D12_RAYTRACING_GEOMETRY_DESC::default();
+        assert_eq!(
+            tier0::apply_promotion(&mut mixed_desc, mixed, HitRecordFlags::default(), true),
+            (tier0::Tier0Outcome::KeepNonOpaque, 0)
+        );
+        assert_eq!(mixed_desc.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0, 0);
+
+        // Class-3 transparent guard blocks promotion even when samples look opaque.
+        let class3 = HitRecordFlags::new(3, 0);
+        let class3_stats = tier0::stats_from_triangle_states(&[&[state::OPAQUE]], class3);
+        assert!(!class3_stats.is_all_opaque());
+        let mut c3_desc = D3D12_RAYTRACING_GEOMETRY_DESC::default();
+        assert_eq!(
+            tier0::apply_promotion(&mut c3_desc, all_opaque, class3, true),
+            (tier0::Tier0Outcome::SkipClass3Transparent, 0)
+        );
+        assert_eq!(c3_desc.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0, 0);
+
+        // Projected shadow-card guard blocks promotion even when samples look opaque.
+        let shadow_card = HitRecordFlags::new(0x00200, 0);
+        let mut sc_desc = D3D12_RAYTRACING_GEOMETRY_DESC::default();
+        assert_eq!(
+            tier0::apply_promotion(&mut sc_desc, all_opaque, shadow_card, true),
+            (tier0::Tier0Outcome::SkipShadowCard, 0)
+        );
+        assert_eq!(sc_desc.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0, 0);
     }
 }

@@ -23,6 +23,7 @@
     0x0a5ecfee6b79e13b, // CS_GenerateShadowMasks_HairOnly
     0xbc76c37f9fa3672b, // CS_GenerateShadowMasks
     0x12b0005a30bc18a9, // CS_GenerateShadowMasks_Raytraced
+    0x888af37a584acf98, // CS_GenerateShadowMasks (Wave32 8x8 tile variant)
     0x2cc4c197ee29e291, // CS_Tiling_Generate_Opaque
     // - CS_DensityShadowMapMips: three reductions through LDS, each under an EXEC that a
     //   `v_cmpx_eq_u32` on the lane's coordinate bits narrows in front of an `s_cbranch_execz`

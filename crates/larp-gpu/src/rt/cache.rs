@@ -388,6 +388,45 @@ fn key_of_header(
 
 // ---- the cache ----
 
+/// Linked opacity-micromap bundle retained alongside a cached (including
+/// compacted) BLAS entry (`PEG-10`). Holds `Arc<super::Omms>` keep-alive
+/// ownership alongside the per-geometry OMM array GPU VAs, originating source
+/// key, monotonic generation, and whether the BLAS entry is compacted.
+#[derive(Clone)]
+pub(super) struct OmmBundleLink {
+    pub(super) omm_arrays: Vec<u64>,
+    pub(super) omms: Option<Arc<super::Omms>>,
+    pub(super) source_key: u64,
+    pub(super) generation: u64,
+    pub(super) compacted: bool,
+}
+
+impl std::fmt::Debug for OmmBundleLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OmmBundleLink")
+            .field("omm_arrays_len", &self.omm_arrays.len())
+            .field("has_omms", &self.omms.is_some())
+            .field("source_key", &format_args!("{:#x}", self.source_key))
+            .field("generation", &self.generation)
+            .field("compacted", &self.compacted)
+            .finish()
+    }
+}
+
+impl OmmBundleLink {
+    /// Returns a cloned bundle only when all non-zero OMM array GPU VAs are
+    /// backed by a live `Arc<Omms>` keep-alive handle (never returns dangling VAs).
+    #[inline]
+    fn sanitized_for_hit(&self) -> Option<Self> {
+        if self.omm_arrays.iter().any(|&va| va != 0) && self.omms.is_none() {
+            return None;
+        }
+        Some(self.clone())
+    }
+}
+
+static OMM_BUNDLE_GEN: AtomicU64 = AtomicU64::new(1);
+
 struct Entry {
     bytes: u64,
     used: std::time::Instant,
@@ -396,6 +435,8 @@ struct Entry {
     places: u64,
     full: Option<Key>,
     kept: Option<Kept>,
+    /// Optional compacted BLAS + OMM bundle link retained across cache hits (`PEG-10`).
+    omm_bundle: Option<OmmBundleLink>,
 }
 
 /// Layer-owned slab backing for a cached immutable BLAS.
@@ -419,6 +460,8 @@ struct Cache {
     by_key: FastMap<Key, Entry>,
     /// Monotonically ordered LRU index (`seq -> Key`) replacing O(N) full-map scans.
     lru: BTreeMap<u64, Key>,
+    /// Reverse index (`source_key -> Vec<Key>`) for O(1) OMM bundle invalidation.
+    omm_by_source: FastMap<u64, Vec<Key>>,
     next_seq: u64,
     bytes: u64,
     last_sweep: std::time::Instant,
@@ -429,6 +472,7 @@ impl Cache {
         Self {
             by_key: FastMap::default(),
             lru: BTreeMap::new(),
+            omm_by_source: FastMap::default(),
             next_seq: 0,
             bytes: 0,
             last_sweep: now,
@@ -442,15 +486,43 @@ impl Cache {
         seq
     }
 
+    fn link_omm_index(&mut self, key: Key, source_key: u64) {
+        let bucket = self.omm_by_source.entry(source_key).or_default();
+        if !bucket.contains(&key) {
+            bucket.push(key);
+        }
+    }
+
+    fn unlink_omm_index(&mut self, key: Key, source_key: u64) {
+        let empty = if let Some(bucket) = self.omm_by_source.get_mut(&source_key) {
+            if let Some(pos) = bucket.iter().position(|&k| k == key) {
+                bucket.swap_remove(pos);
+            }
+            bucket.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            self.omm_by_source.remove(&source_key);
+        }
+    }
+
     fn insert_entry(&mut self, key: Key, mut entry: Entry, max_bytes: u64) -> Vec<Entry> {
         let mut gone = Vec::new();
         let seq = self.alloc_seq();
         entry.seq = seq;
         let bytes = entry.bytes;
+        let new_omm_src = entry.omm_bundle.as_ref().map(|b| b.source_key);
         if let Some(old) = self.by_key.insert(key, entry) {
             self.lru.remove(&old.seq);
             self.bytes = self.bytes.saturating_sub(old.bytes);
+            if let Some(ref b) = old.omm_bundle {
+                self.unlink_omm_index(key, b.source_key);
+            }
             gone.push(old);
+        }
+        if let Some(src) = new_omm_src {
+            self.link_omm_index(key, src);
         }
         self.lru.insert(seq, key);
         self.bytes = self.bytes.saturating_add(bytes);
@@ -458,11 +530,75 @@ impl Cache {
             let Some((_, oldest)) = self.lru.pop_first() else { break };
             if let Some(e) = self.by_key.remove(&oldest) {
                 self.bytes = self.bytes.saturating_sub(e.bytes);
+                if let Some(ref b) = e.omm_bundle {
+                    self.unlink_omm_index(oldest, b.source_key);
+                    add(K_OMM_EVICTED, 1);
+                }
                 add(K_EVICTED, 1);
                 gone.push(e);
             }
         }
         gone
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn update_omm_bundle(&mut self, key: Key, bundle: Option<OmmBundleLink>) -> Option<OmmBundleLink> {
+        let old = self.by_key.get_mut(&key)?.omm_bundle.take();
+        if let Some(ref prev) = old {
+            self.unlink_omm_index(key, prev.source_key);
+        }
+        if let Some(ref next) = bundle {
+            self.link_omm_index(key, next.source_key);
+        }
+        if let Some(entry) = self.by_key.get_mut(&key) {
+            entry.omm_bundle = bundle;
+        }
+        old
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn invalidate_key(&mut self, key: Key) -> Option<Entry> {
+        let e = self.by_key.remove(&key)?;
+        self.lru.remove(&e.seq);
+        self.bytes = self.bytes.saturating_sub(e.bytes);
+        if let Some(ref b) = e.omm_bundle {
+            self.unlink_omm_index(key, b.source_key);
+            add(K_OMM_INVALIDATED, 1);
+        }
+        Some(e)
+    }
+
+    /// Detaches stale OMM bundle links indexed under `source_key` (all when
+    /// `max_stale_gen` is `None`, or those with `generation <= g`), returning
+    /// detached bundles so `Arc<Omms>` drops outside the cache mutex.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn invalidate_omm_source(
+        &mut self,
+        source_key: u64,
+        max_stale_gen: Option<u64>,
+    ) -> Vec<OmmBundleLink> {
+        let Some(keys) = self.omm_by_source.get(&source_key).cloned() else {
+            return Vec::new();
+        };
+        let mut dropped = Vec::new();
+        for key in keys {
+            let stale = self
+                .by_key
+                .get(&key)
+                .and_then(|e| e.omm_bundle.as_ref())
+                .is_some_and(|b| b.source_key == source_key && max_stale_gen.is_none_or(|g| b.generation <= g));
+            if !stale {
+                continue;
+            }
+            if let Some(entry) = self.by_key.get_mut(&key)
+                && let Some(prev) = entry.omm_bundle.take()
+            {
+                self.unlink_omm_index(key, prev.source_key);
+                add(K_OMM_INVALIDATED, 1);
+                dropped.push(prev);
+            }
+        }
+        dropped
     }
 
     fn touch_entry(&mut self, key: Key, now: std::time::Instant) -> Option<&Entry> {
@@ -493,6 +629,10 @@ impl Cache {
             self.lru.remove(&seq);
             if let Some(e) = self.by_key.remove(&key) {
                 self.bytes = self.bytes.saturating_sub(e.bytes);
+                if let Some(ref b) = e.omm_bundle {
+                    self.unlink_omm_index(key, b.source_key);
+                    add(K_OMM_EVICTED, 1);
+                }
                 add(K_AGED, 1);
                 gone.push(e);
             }
@@ -513,6 +653,7 @@ pub(super) struct Hit {
     pub(super) range: Option<Arc<Range>>,
     pub(super) compacted: Option<(Arc<PostBuild>, u32)>,
     pub(super) compactable: bool,
+    pub(super) omm_bundle: Option<OmmBundleLink>,
 }
 
 pub(super) fn look(keyed: &Keyed) -> Option<Hit> {
@@ -540,12 +681,19 @@ pub(super) fn look(keyed: &Keyed) -> Option<Hit> {
             }
         }
         let hit = match &e.kept {
-            Some(k) if k.sent.load(Ordering::Acquire) => Some(Hit {
-                lease: k.lease.clone(),
-                range: k.range.clone(),
-                compacted: k.compacted.clone(),
-                compactable: k.compactable,
-            }),
+            Some(k) if k.sent.load(Ordering::Acquire) => {
+                let omm_bundle = e.omm_bundle.as_ref().and_then(OmmBundleLink::sanitized_for_hit);
+                if omm_bundle.is_some() {
+                    add(K_OMM_HITS, 1);
+                }
+                Some(Hit {
+                    lease: k.lease.clone(),
+                    range: k.range.clone(),
+                    compacted: k.compacted.clone(),
+                    compactable: k.compactable,
+                    omm_bundle,
+                })
+            }
             Some(_) => {
                 add(K_UNSENT, 1);
                 None
@@ -581,7 +729,7 @@ pub(super) fn built_with_sent(
     result_bytes: u64,
 ) -> bool {
     let now = std::time::Instant::now();
-    let kept = if mode() == LIVE {
+    let (kept, omm_bundle) = if mode() == LIVE {
         let m = super::map_read();
         let Some(s) = m.as_ref().and_then(|m| m.get(&dest)).filter(|s| !s.top && !s.updatable) else {
             return false;
@@ -590,15 +738,29 @@ pub(super) fn built_with_sent(
             return false;
         };
         lease.cached.store(true, Ordering::Relaxed);
-        Some(Kept {
-            lease,
-            range: s.range.as_ref().map(super::RangeOwner::arc),
-            compacted: s.compacted.clone(),
-            compactable: s.compactable,
-            sent,
-        })
+        let omm_bundle = if s.omms.is_some() && !s.omm_arrays.is_empty() {
+            Some(OmmBundleLink {
+                omm_arrays: s.omm_arrays.clone(),
+                omms: s.omms.clone(),
+                source_key: dest,
+                generation: OMM_BUNDLE_GEN.fetch_add(1, Ordering::Relaxed),
+                compacted: !s.compactable && s.compacted.is_some(),
+            })
+        } else {
+            None
+        };
+        (
+            Some(Kept {
+                lease,
+                range: s.range.as_ref().map(super::RangeOwner::arc),
+                compacted: s.compacted.clone(),
+                compactable: s.compactable,
+                sent,
+            }),
+            omm_bundle,
+        )
     } else {
-        None
+        (None, None)
     };
     let has_kept = kept.is_some();
     let bytes = kept.as_ref().map_or(result_bytes, |k| k.lease.len + k.range.as_ref().map_or(0, |r| r.len));
@@ -606,7 +768,7 @@ pub(super) fn built_with_sent(
         add(K_KEPT, 1);
         c.insert_entry(
             keyed.key,
-            Entry { bytes, used: now, seq: 0, places: keyed.places, full: keyed.full, kept },
+            Entry { bytes, used: now, seq: 0, places: keyed.places, full: keyed.full, kept, omm_bundle },
             bound(),
         )
     });
@@ -628,6 +790,7 @@ pub(super) fn relieve() -> bool {
         let Some(c) = c.as_mut() else { return false };
         c.bytes = 0;
         c.lru.clear();
+        c.omm_by_source.clear();
         c.by_key.drain().map(|(_, e)| e).collect()
     };
     let any = gone.iter().any(|e| e.kept.is_some());
@@ -652,7 +815,10 @@ const K_AGED: usize = 13;
 const K_RELIEVED: usize = 14;
 const K_COMPARED: usize = 15;
 const K_MISMATCH: usize = 16;
-static K: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+const K_OMM_HITS: usize = 17;
+const K_OMM_EVICTED: usize = 18;
+const K_OMM_INVALIDATED: usize = 19;
+static K: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
 
 fn add(at: usize, n: u64) {
     K[at].fetch_add(n, Ordering::Relaxed);
@@ -671,8 +837,8 @@ pub(crate) fn log(frames: f64) {
     };
     let f = |i: usize| k[i] as f64 / frames.max(1.0);
     tracing::debug!(
-        "LARP_RT_STRUCT_CACHE={} per frame: keyed {:.2}, hits {:.2} ({:.2} MB, moved {:.2}, reused {:.2}, unsent {:.2}), \
-         misses {:.2}, evicted {:.2}, aged {:.2}, relieved {:.2}; kept {} ({:.1} MB / {} MB); mismatch {}",
+        "LARP_RT_STRUCT_CACHE={} per frame: keyed {:.2}, hits {:.2} ({:.2} MB, moved {:.2}, reused {:.2}, unsent {:.2}, omm_hits {:.2}), \
+         misses {:.2}, evicted {:.2} (omm {:.2}), aged {:.2}, omm_invalidated {:.2}, relieved {:.2}; kept {} ({:.1} MB / {} MB); mismatch {}",
         match m {
             REPORT => "report",
             VERIFY => "verify",
@@ -684,9 +850,12 @@ pub(crate) fn log(frames: f64) {
         f(K_HITS_MOVED),
         f(K_REUSED),
         f(K_UNSENT),
+        f(K_OMM_HITS),
         f(K_MISSES),
         f(K_EVICTED),
+        f(K_OMM_EVICTED),
         f(K_AGED),
+        f(K_OMM_INVALIDATED),
         f(K_RELIEVED),
         entries,
         bytes as f64 / 1_048_576.0,
@@ -699,10 +868,28 @@ pub(crate) fn log(frames: f64) {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{Cache, Entry, Key, default_cache_mb, default_cache_secs};
+    use super::{Cache, Entry, Key, OmmBundleLink, default_cache_mb, default_cache_secs};
 
     fn dummy_entry(bytes: u64, used: Instant) -> Entry {
-        Entry { bytes, used, seq: 0, places: 0, full: None, kept: None }
+        Entry { bytes, used, seq: 0, places: 0, full: None, kept: None, omm_bundle: None }
+    }
+
+    fn dummy_entry_with_omm(bytes: u64, used: Instant, source_key: u64, generation: u64, compacted: bool) -> Entry {
+        Entry {
+            bytes,
+            used,
+            seq: 0,
+            places: 0,
+            full: None,
+            kept: None,
+            omm_bundle: Some(OmmBundleLink {
+                omm_arrays: Vec::new(),
+                omms: None,
+                source_key,
+                generation,
+                compacted,
+            }),
+        }
     }
 
     #[test]
@@ -876,5 +1063,83 @@ mod tests {
         // Zero packed-IB length yields `W_UNREADABLE`.
         let p_hdr0 = super::super::header_words([1, 0, 1, 0, 0x1000, 0]).unwrap();
         assert_eq!(key_of_header(p_hdr0, &mut last, Some(&[gp]), &[], None, true, |_| 0).err(), Some(W_UNREADABLE));
+    }
+
+    #[test]
+    fn compacted_blas_omm_bundle_link_store_lookup_update_invalidate_and_evict() {
+        let t0 = Instant::now();
+        let mut c = Cache::new(t0);
+        let k1 = Key([10, 100]);
+        let k2 = Key([20, 200]);
+        let k3 = Key([30, 300]);
+        let src_a = 0xAA00_1000u64;
+        let src_b = 0xBB00_2000u64;
+
+        // Dangling-handle guard: non-zero GPU VA without live `Arc<Omms>` must never expose on hit.
+        let dangling = OmmBundleLink {
+            omm_arrays: vec![0x9999_0000],
+            omms: None,
+            source_key: src_a,
+            generation: 1,
+            compacted: true,
+        };
+        assert!(dangling.sanitized_for_hit().is_none());
+
+        // Store two compacted BLAS entries sharing `src_a` (generations 1 and 3) and one on `src_b`.
+        assert!(c.insert_entry(k1, dummy_entry_with_omm(100, t0, src_a, 1, true), 350).is_empty());
+        assert!(c.insert_entry(k2, dummy_entry_with_omm(100, t0 + Duration::from_secs(1), src_a, 3, true), 350).is_empty());
+        assert!(c.insert_entry(k3, dummy_entry_with_omm(100, t0 + Duration::from_secs(2), src_b, 2, false), 350).is_empty());
+        assert_eq!(c.omm_by_source.get(&src_a).map(Vec::len), Some(2));
+        assert_eq!(c.omm_by_source.get(&src_b).map(Vec::len), Some(1));
+
+        // Lookup preserves compacted OMM link metadata.
+        let b1 = c.touch_entry(k1, t0 + Duration::from_secs(3)).unwrap().omm_bundle.as_ref().unwrap();
+        assert_eq!((b1.source_key, b1.generation, b1.compacted), (src_a, 1, true));
+
+        // Stale-generation invalidation drops only gen <= 2 on `src_a`, preserving k2 (gen 3) and k3.
+        let dropped = c.invalidate_omm_source(src_a, Some(2));
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].generation, 1);
+        assert!(c.by_key.get(&k1).unwrap().omm_bundle.is_none());
+        assert_eq!(c.by_key.get(&k2).unwrap().omm_bundle.as_ref().unwrap().generation, 3);
+        assert_eq!(c.omm_by_source.get(&src_a).map(Vec::len), Some(1));
+
+        // Updating k2's bundle to a new source re-indexes cleanly and removes the empty `src_a` bucket.
+        let prev = c.update_omm_bundle(
+            k2,
+            Some(OmmBundleLink {
+                omm_arrays: Vec::new(),
+                omms: None,
+                source_key: src_b,
+                generation: 4,
+                compacted: true,
+            }),
+        );
+        assert_eq!(prev.unwrap().source_key, src_a);
+        assert!(!c.omm_by_source.contains_key(&src_a));
+        assert_eq!(c.omm_by_source.get(&src_b).map(Vec::len), Some(2));
+
+        // Invalidating k3 drops both cache entry and reverse index link.
+        let removed = c.invalidate_key(k3).expect("k3 removed");
+        assert_eq!(removed.omm_bundle.unwrap().source_key, src_b);
+        assert_eq!(c.omm_by_source.get(&src_b).map(Vec::len), Some(1));
+
+        // Replacing k2 with an unlinked entry drops its `src_b` bucket completely.
+        let replaced = c.insert_entry(k2, dummy_entry(100, t0 + Duration::from_secs(4)), 350);
+        assert_eq!(replaced.len(), 1);
+        assert!(c.omm_by_source.is_empty());
+
+        // LRU eviction cleans reverse index for evicted entries.
+        let k4 = Key([40, 400]);
+        let k5 = Key([50, 500]);
+        assert!(c.insert_entry(k4, dummy_entry_with_omm(150, t0 + Duration::from_secs(5), src_a, 5, true), 350).is_empty());
+        let evicted = c.insert_entry(k5, dummy_entry(200, t0 + Duration::from_secs(6)), 350);
+        // k1 (100) + k2 (100) + k4 (150) = 350; inserting k5 (200) evicts k1 and k2 (LRU), keeping k4.
+        assert_eq!(evicted.len(), 2);
+        assert_eq!(c.omm_by_source.get(&src_a).map(Vec::len), Some(1));
+        let aged = c.age_out_with(t0 + Duration::from_secs(20), Duration::from_secs(10));
+        assert_eq!(aged.len(), 2);
+        assert!(c.by_key.is_empty());
+        assert!(c.omm_by_source.is_empty());
     }
 }

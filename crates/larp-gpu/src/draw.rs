@@ -64,6 +64,45 @@ const FF_DEPTH_BOUNDS: u16 = 1 << 5;
 const FF_TARGETS: u16 = 1 << 6;
 const FF_SHADING_RATE: u16 = 1 << 7;
 const FF_SHADING_RATE_IMG: u16 = 1 << 8;
+const FF_DEFERRABLE_MASK: u16 = FF_BLEND | FF_STENCIL | FF_DEPTH_BOUNDS;
+
+/// Fixed-function OM registers (`FF_BLEND | FF_STENCIL | FF_DEPTH_BOUNDS`) that a
+/// bound PSO may observe. Unknown metadata always fails closed to [`Self::ALL`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PsoFfReads(u16);
+
+impl PsoFfReads {
+    const NONE: Self = Self(0);
+    const ALL: Self = Self(FF_DEFERRABLE_MASK);
+}
+
+/// Derives observable OM fixed-function registers from existing `HostPipeline`
+/// metadata. Fails closed (`PsoFfReads::ALL`) whenever metadata is absent (e.g.
+/// release builds where `HostPipeline::state` is empty) or incomplete (e.g. MRT
+/// blend enable beyond RT0).
+#[inline]
+fn pso_ff_reads_from_state(compute: bool, state: &str) -> PsoFfReads {
+    if compute {
+        return PsoFfReads::NONE;
+    }
+    if !state.starts_with("depth ") || !state.contains("; stencil ") {
+        return PsoFfReads::ALL;
+    }
+    // Fail closed on blend factor because `HostPipeline::state` only formats RT0.
+    let mut reads = FF_BLEND;
+    if !state.contains("; stencil false ") {
+        reads |= FF_STENCIL;
+    }
+    if state.contains(" bounds true;") {
+        reads |= FF_DEPTH_BOUNDS;
+    }
+    PsoFfReads(reads)
+}
+
+#[inline]
+fn pso_ff_reads(hp: &HostPipeline) -> PsoFfReads {
+    pso_ff_reads_from_state(hp.compute, &hp.state)
+}
 
 #[inline]
 fn viewports_eq(a: &[D3D12_VIEWPORT], b: &[D3D12_VIEWPORT]) -> bool {
@@ -1117,6 +1156,9 @@ pub(crate) struct State {
     vrs_bound: Option<ID3D12Resource>,
     /// Dirty fixed-function state bits pending lazy flush before the next graphics draw.
     ff_dirty: u16,
+    /// Subset of `ff_dirty` (`FF_BLEND | FF_STENCIL | FF_DEPTH_BOUNDS`) deferred while an
+    /// active `MdeiRun` uses a PSO proven not to read those registers.
+    mdei_ff_deferred: u16,
     /// Fixed-function state bits currently synchronized onto the active host command list.
     ff_host_set: u16,
     /// Host-mapped primitive topology currently bound on the active host command list.
@@ -4967,6 +5009,20 @@ fn direct_srv_align() -> u64 {
 
 const DIRECT_CBV_KEY: u32 = 1 << 30;
 const DIRECT_BUFFER_KEY: u32 = 1 << 31;
+
+/// Normalizes `DirectMemo` `end_key = 0` for 4-byte `DirectConstant` Root SRVs when
+/// the source is a constant buffer and `size >= d_end`, so consecutive PSOs reading
+/// different in-bounds static spans of the same frame/camera CBV share one memo slot.
+/// Out-of-range spans (`size < d_end`), root CBVs, and non-constant buffers keep their
+/// full key so they never alias.
+#[inline(always)]
+fn direct_memo_end_key(is_constant: bool, cbv: bool, size: u32, d_end: u32) -> u32 {
+    if is_constant && !cbv && size >= d_end {
+        0
+    } else {
+        d_end | if cbv { DIRECT_CBV_KEY } else { 0 }
+    }
+}
 
 fn aligned_direct_plan(
     plan: larp_shader::emit::DirectPlan,
@@ -9832,6 +9888,7 @@ impl State {
             shading_rate_image,
             vrs_bound,
             ff_dirty,
+            mdei_ff_deferred,
             ff_host_set,
             host_topology,
             table_gen,
@@ -9980,6 +10037,7 @@ impl State {
             reap.push_resource(res);
         }
         *ff_dirty = 0;
+        *mdei_ff_deferred = 0;
         *ff_host_set = 0;
         *host_topology = 0;
         *table_gen = [0; 2];
@@ -10622,6 +10680,11 @@ impl State {
             self.pipeline_traces = (0, false);
         }
         self.pipeline_epoch = cur_epoch;
+        if next != prev {
+            // Un-defer any pending FF updates across a PSO switch so the next draw
+            // flushes the MDEI run and emits exact OM state before the new PSO runs.
+            self.mdei_ff_deferred = 0;
+        }
         self.bump_draw_state();
         // A pipeline set puts its own sample mask back on the four pixels of
         // the quad.
@@ -11395,43 +11458,116 @@ impl State {
         self.bump_draw_state();
     }
 
+    #[inline]
+    fn active_mdei_ff_reads(&mut self) -> PsoFfReads {
+        if !self.mdei_run.active {
+            return PsoFfReads::ALL;
+        }
+        if self.mdei_run.compute {
+            return PsoFfReads::NONE;
+        }
+        let pso_raw = self.mdei_run.pso_raw;
+        match self.resolve_pipeline() {
+            Some(hp) if (hp.pso.as_raw() as usize) == pso_raw => pso_ff_reads(hp),
+            _ => PsoFfReads::ALL,
+        }
+    }
+
+    #[inline]
+    fn record_deferrable_ff(&mut self, ff_bit: u16, active_reads: PsoFfReads) {
+        self.ff_dirty |= ff_bit;
+        if self.mdei_run.active && (active_reads.0 & ff_bit) == 0 {
+            self.mdei_ff_deferred |= ff_bit;
+        } else {
+            self.mdei_ff_deferred &= !ff_bit;
+            self.bump_draw_state();
+        }
+    }
+
+    #[inline]
+    fn clear_mdei_ff_deferred(&mut self) {
+        if self.mdei_ff_deferred != 0 {
+            self.mdei_ff_deferred = 0;
+            self.bump_draw_state();
+        }
+    }
+
+    #[inline]
+    fn handle_same_deferrable_ff(&mut self, ff_bit: u16, active_reads: PsoFfReads) {
+        if (self.mdei_ff_deferred & ff_bit) != 0
+            && (!self.mdei_run.active || (active_reads.0 & ff_bit) != 0)
+        {
+            self.mdei_ff_deferred &= !ff_bit;
+            self.bump_draw_state();
+        }
+    }
+
     pub(crate) fn set_blend_factor(&mut self, factor: Option<&[f32; 4]>) {
+        let reads = if self.mdei_run.active {
+            self.active_mdei_ff_reads()
+        } else {
+            PsoFfReads::ALL
+        };
+        self.set_blend_factor_with_reads(factor, reads);
+    }
+
+    #[inline]
+    fn set_blend_factor_with_reads(&mut self, factor: Option<&[f32; 4]>, active_reads: PsoFfReads) {
         let next = factor.copied();
         let same = match (self.blend, next) {
             (Some(a), Some(b)) => f32_array_eq(&a, &b),
             (None, None) => true,
             _ => false,
         };
-        if (self.ff_host_set & FF_BLEND) != 0 && same {
-            self.ff_dirty &= !FF_BLEND;
+        if same && ((self.ff_host_set & FF_BLEND) != 0 || (self.ff_dirty & FF_BLEND) != 0) {
+            self.handle_same_deferrable_ff(FF_BLEND, active_reads);
             return;
         }
         self.blend = next;
-        self.ff_dirty |= FF_BLEND;
-        self.bump_draw_state();
+        self.record_deferrable_ff(FF_BLEND, active_reads);
     }
 
     pub(crate) fn set_stencil_ref(&mut self, reference: u32) {
-        if (self.ff_host_set & FF_STENCIL) != 0 && self.stencil == Some(reference) {
-            self.ff_dirty &= !FF_STENCIL;
+        let reads = if self.mdei_run.active {
+            self.active_mdei_ff_reads()
+        } else {
+            PsoFfReads::ALL
+        };
+        self.set_stencil_ref_with_reads(reference, reads);
+    }
+
+    #[inline]
+    fn set_stencil_ref_with_reads(&mut self, reference: u32, active_reads: PsoFfReads) {
+        if self.stencil == Some(reference)
+            && ((self.ff_host_set & FF_STENCIL) != 0 || (self.ff_dirty & FF_STENCIL) != 0)
+        {
+            self.handle_same_deferrable_ff(FF_STENCIL, active_reads);
             return;
         }
         self.stencil = Some(reference);
-        self.ff_dirty |= FF_STENCIL;
-        self.bump_draw_state();
+        self.record_deferrable_ff(FF_STENCIL, active_reads);
     }
 
     pub(crate) fn set_depth_bounds(&mut self, min: f32, max: f32) {
+        let reads = if self.mdei_run.active {
+            self.active_mdei_ff_reads()
+        } else {
+            PsoFfReads::ALL
+        };
+        self.set_depth_bounds_with_reads(min, max, reads);
+    }
+
+    #[inline]
+    fn set_depth_bounds_with_reads(&mut self, min: f32, max: f32, active_reads: PsoFfReads) {
         let next = [min, max];
-        if (self.ff_host_set & FF_DEPTH_BOUNDS) != 0
-            && self.depth_bounds.is_some_and(|prev| f32_array_eq(&prev, &next))
+        if self.depth_bounds.is_some_and(|prev| f32_array_eq(&prev, &next))
+            && ((self.ff_host_set & FF_DEPTH_BOUNDS) != 0 || (self.ff_dirty & FF_DEPTH_BOUNDS) != 0)
         {
-            self.ff_dirty &= !FF_DEPTH_BOUNDS;
+            self.handle_same_deferrable_ff(FF_DEPTH_BOUNDS, active_reads);
             return;
         }
         self.depth_bounds = Some(next);
-        self.ff_dirty |= FF_DEPTH_BOUNDS;
-        self.bump_draw_state();
+        self.record_deferrable_ff(FF_DEPTH_BOUNDS, active_reads);
     }
 
     pub(crate) fn set_shading_rate(&mut self, base: u32, combiners: Option<[u32; 2]>) {
@@ -11538,6 +11674,7 @@ impl State {
             return;
         }
         self.ff_dirty &= FF_SHADING_RATE_IMG;
+        self.mdei_ff_deferred &= !dirty;
         if (dirty & FF_TOPOLOGY) != 0 {
             let host = match self.topology {
                 RECTANGLES | TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => 4,
@@ -11596,6 +11733,39 @@ impl State {
         }
     }
 
+    /// Flushes any `FF_BLEND | FF_STENCIL | FF_DEPTH_BOUNDS` updates that were
+    /// deferred during an active `MdeiRun` onto `list` immediately after the run ends.
+    #[inline]
+    fn flush_deferred_ff(&mut self, list: &HostList) {
+        let mask = self.mdei_ff_deferred;
+        if mask == 0 {
+            return;
+        }
+        self.mdei_ff_deferred = 0;
+        let dirty = self.ff_dirty & mask;
+        if dirty == 0 {
+            return;
+        }
+        self.ff_dirty &= !dirty;
+        if (dirty & FF_BLEND) != 0 {
+            crate::draw::blend_factor(list, self.blend.as_ref());
+            self.ff_host_set |= FF_BLEND;
+        }
+        if (dirty & FF_STENCIL) != 0 {
+            if let Some(reference) = self.stencil {
+                crate::draw::stencil_ref(list, reference);
+            }
+            self.ff_host_set |= FF_STENCIL;
+        }
+        if (dirty & FF_DEPTH_BOUNDS) != 0 {
+            if let Some([min, max]) = self.depth_bounds {
+                crate::draw::depth_bounds(list, min, max);
+            }
+            self.ff_host_set |= FF_DEPTH_BOUNDS;
+        }
+        self.bump_draw_state();
+    }
+
     /// Work of the layer's recorded on the host list set its own compute root signature and
     /// pipeline (`crate::rt`): the next dispatch sets the title's again.
     pub(crate) fn host_compute_lost(&mut self) {
@@ -11635,6 +11805,7 @@ impl State {
             queue.clear();
         }
         self.mdei_run.prepass_pending = false;
+        self.mdei_ff_deferred = 0;
         self.mdei_run.window_vis_latch.clear();
         self.table_slab.clear();
         // `stage_bind_cache` validates `c.part == self.part` (just incremented above),
@@ -11725,6 +11896,7 @@ impl State {
             m.forget();
         }
         self.ff_host_set = 0;
+        self.mdei_ff_deferred = 0;
         self.host_topology = 0;
         let mut dirty = FF_TARGETS; // Always restore targets (or clear to 0 targets after twin_out/foreign).
         if self.topology_set {
@@ -12267,7 +12439,8 @@ impl State {
             }
             return None;
         }
-        let key = (address, size, end_flags);
+        let end_key = direct_memo_end_key(is_constant, cbv, size, d.end);
+        let key = (address, size, end_key);
         if let Some(gpu) = self.direct.get(refresh_key, key) {
             self.direct.put_handle(slot_va, end_flags, rec_i, rec_gen, gpu);
             return gpu;
@@ -12281,7 +12454,8 @@ impl State {
                 gpu
             });
         if keep {
-            self.direct.put(key, gpu);
+            let store_key = if gpu.is_some() { key } else { (address, size, end_flags) };
+            self.direct.put(store_key, gpu);
             self.direct.put_handle(slot_va, end_flags, rec_i, rec_gen, gpu);
         }
         gpu
@@ -23261,7 +23435,7 @@ impl State {
             && self.host_pipeline == pso_raw_cur
             && self.host_roots[bind_idx] == root_raw_cur
             && list.peek_pass_state() == crate::host::PASS_STATE_NONE
-            && (is_compute || self.ff_dirty == 0);
+            && (is_compute || (self.ff_dirty & !self.mdei_ff_deferred) == 0);
         if base_ok {
             let inputs_standing = is_compute || self.inputs_still_standing(list, p.slots, exec_kind == INDEXED);
             // Bucket 1 fix: when VBV/IBV changed (`!inputs_standing`), NEVER run speculative
@@ -23629,7 +23803,7 @@ impl State {
                             return;
                         };
                         let cbv = stage.root_cbvs.iter().any(|&(s, _)| s == d.root_slot);
-                        let key = (address, size, d.end | if cbv { DIRECT_CBV_KEY } else { 0 });
+                        let key = (address, size, direct_memo_end_key(true, cbv, size, d.end));
                         if !matches!(self.direct.get(refresh_key, key), Some(Some(_))) {
                             return;
                         }
@@ -23900,7 +24074,7 @@ impl State {
                 && self.host_pipeline == pso_raw_cur
                 && self.host_roots[0] == root_raw_cur
                 && list.peek_pass_state() == crate::host::PASS_STATE_NONE
-                && self.ff_dirty == 0;
+                && (self.ff_dirty & !self.mdei_ff_deferred) == 0;
             if base_ok {
                 let inputs_standing = self.inputs_still_standing(list, p.slots, need_ibv);
                 // Bucket 1 fix: never speculatively resolve changed VBV/IBVs when a
@@ -24317,6 +24491,7 @@ impl State {
             self.clear_rect_indirect_cache();
         }
         self.mdei_run.clear_for_reuse();
+        self.flush_deferred_ff(list);
         if let Some(captured) = mdei_wv {
             self.mdei_run
                 .arm_window_visibility(list.id(), captured.as_ref().map(|(bufs, len)| &bufs[..*len]));
@@ -24330,11 +24505,13 @@ impl State {
         let n = self.mdei_run.draws.len();
         if n == 0 {
             self.mdei_run.clear_for_reuse();
+            self.clear_mdei_ff_deferred();
             return;
         }
         if list.id() != self.mdei_run.list_id {
             once!("mdei: flush called on mismatched HostList; dropping stale run");
             self.mdei_run.clear_for_reuse();
+            self.clear_mdei_ff_deferred();
             return;
         }
         let direct = self.mdei_run.direct;
@@ -24371,6 +24548,7 @@ impl State {
             match self.try_emit_mdei_batch(list, kind, compute, direct, true) {
                 MdeiEmitOutcome::StagedPrepass => {
                     self.mdei_run.clear_for_reuse();
+                    self.clear_mdei_ff_deferred();
                     return;
                 }
                 MdeiEmitOutcome::Emitted => {
@@ -29168,6 +29346,7 @@ impl State {
             m.forget();
         }
         self.ff_host_set = 0;
+        self.mdei_ff_deferred = 0;
         self.host_topology = 0;
         let mut dirty = FF_TARGETS;
         if self.topology_set {
@@ -31843,5 +32022,119 @@ mod r2_integration_tests {
             total += u64::from(count);
         }
         assert_eq!(total, u64::from(u32::MAX));
+    }
+
+    #[test]
+    fn peg7_ff_deferral_during_active_mdei_run() {
+        // Metadata parsing: compute reads nothing; formatted diagnostics state proves
+        // stencil/depth-bounds (failing closed on blend because only RT0 is formatted);
+        // empty/unknown release metadata fails closed to ALL.
+        assert_eq!(pso_ff_reads_from_state(true, ""), PsoFfReads::NONE);
+        assert_eq!(pso_ff_reads_from_state(false, ""), PsoFfReads::ALL);
+        let non_reading_stencil_bounds =
+            "depth true write 1 func 4; stencil false read 0xff write 0xff front [] back []; cull 3 front-ccw false; blend false src 1 dst 0 op 1 mask 0xf";
+        assert_eq!(
+            pso_ff_reads_from_state(false, non_reading_stencil_bounds),
+            PsoFfReads(FF_BLEND),
+        );
+        let reading_both =
+            "depth true write 1 func 4 bounds true; stencil true read 0xff write 0xff front [] back []; cull 3 front-ccw false; blend false src 1 dst 0 op 1 mask 0xf";
+        assert_eq!(pso_ff_reads_from_state(false, reading_both), PsoFfReads::ALL);
+
+        // (a) Non-reading PSO keeps active MdeiRun unbroken across changing and duplicate FF setters.
+        let mut s = State::default();
+        s.pipeline = 1;
+        s.mdei_run.active = true;
+        s.mdei_run.pso_raw = 0x100;
+        s.ff_host_set = FF_BLEND | FF_STENCIL | FF_DEPTH_BOUNDS;
+        s.blend = Some([1.0, 1.0, 1.0, 1.0]);
+        s.stencil = Some(1);
+        s.depth_bounds = Some([0.0, 1.0]);
+        #[cfg(not(feature = "diagnostics"))]
+        let gen0 = s.draw_state_gen;
+
+        s.set_stencil_ref_with_reads(7, PsoFfReads::NONE);
+        s.set_stencil_ref_with_reads(7, PsoFfReads::NONE); // duplicate must NOT clear dirty bit
+        s.set_blend_factor_with_reads(Some(&[0.25, 0.5, 0.75, 1.0]), PsoFfReads::NONE);
+        s.set_depth_bounds_with_reads(0.2, 0.8, PsoFfReads::NONE);
+        #[cfg(not(feature = "diagnostics"))]
+        assert_eq!(s.draw_state_gen, gen0, "non-reading PSO must not bump draw_state_gen");
+        assert_eq!(s.mdei_ff_deferred, FF_BLEND | FF_STENCIL | FF_DEPTH_BOUNDS);
+        assert_eq!(s.ff_dirty & !s.mdei_ff_deferred, 0);
+        assert_eq!(s.stencil, Some(7));
+        assert_eq!(s.blend, Some([0.25, 0.5, 0.75, 1.0]));
+        assert_eq!(s.depth_bounds, Some([0.2, 0.8]));
+
+        // (b) Reading PSO (or fail-closed unknown PSO) does NOT defer and bumps draw_state_gen.
+        s.set_stencil_ref_with_reads(9, PsoFfReads::ALL);
+        #[cfg(not(feature = "diagnostics"))]
+        assert!(s.draw_state_gen > gen0);
+        assert_eq!(s.mdei_ff_deferred & FF_STENCIL, 0);
+        assert_ne!(s.ff_dirty & FF_STENCIL, 0);
+        assert_ne!(s.ff_dirty & !s.mdei_ff_deferred, 0);
+        assert_eq!(s.stencil, Some(9));
+
+        // Duplicate setter when active PSO now reads a previously deferred register un-defers it.
+        s.set_blend_factor_with_reads(Some(&[0.25, 0.5, 0.75, 1.0]), PsoFfReads(FF_BLEND));
+        assert_eq!(s.mdei_ff_deferred & FF_BLEND, 0);
+        assert_ne!(s.ff_dirty & FF_BLEND, 0);
+
+        // (c) PSO switch clears `mdei_ff_deferred` while preserving dirty exact values for flush.
+        // Use null target handle (0 != 1) so unit test never dereferences a fake pipeline object.
+        assert_ne!(s.mdei_ff_deferred & FF_DEPTH_BOUNDS, 0);
+        assert!(s.set_pipeline(std::ptr::null_mut()));
+        assert_eq!(s.mdei_ff_deferred, 0);
+        assert_eq!(s.ff_dirty & FF_DEFERRABLE_MASK, FF_DEFERRABLE_MASK);
+        assert_eq!(s.stencil, Some(9));
+        assert_eq!(s.blend, Some([0.25, 0.5, 0.75, 1.0]));
+        assert_eq!(s.depth_bounds, Some([0.2, 0.8]));
+
+        // Run-end cleanup un-defers cleanly and bumps draw_state_gen while preserving exact values.
+        s.mdei_run.active = true;
+        s.set_stencil_ref_with_reads(42, PsoFfReads::NONE);
+        assert_ne!(s.mdei_ff_deferred & FF_STENCIL, 0);
+        #[cfg(not(feature = "diagnostics"))]
+        let gen_before_end = s.draw_state_gen;
+        s.clear_mdei_ff_deferred();
+        #[cfg(not(feature = "diagnostics"))]
+        assert!(s.draw_state_gen > gen_before_end);
+        assert_eq!(s.mdei_ff_deferred, 0);
+        assert_ne!(s.ff_dirty & FF_STENCIL, 0);
+        assert_eq!(s.stencil, Some(42));
+    }
+
+    #[test]
+    fn peg8_direct_memo_end_key_normalization_and_bounds_safety() {
+        let mut memo = DirectMemo::default();
+        let list = (1, 1);
+        let addr = 0x1_0000_0000u64;
+        let size = 4096u32;
+        let gpu_va = 0x2_0000_0000u64;
+
+        // First PSO reading static span `0..256` from constant buffer SRV (`size = 4096 >= 256`).
+        let k1 = (addr, size, direct_memo_end_key(true, false, size, 256));
+        assert_eq!(k1.2, 0);
+        assert_eq!(memo.get(list, k1), None);
+        memo.put(k1, Some(gpu_va));
+
+        // Second PSO reading different in-bounds span `0..1024` shares the normalized slot.
+        let k2 = (addr, size, direct_memo_end_key(true, false, size, 1024));
+        assert_eq!(k2.2, 0);
+        assert_eq!(memo.get(list, k2), Some(Some(gpu_va)));
+
+        // Out-of-range span (`8192 > 4096`) MUST NOT normalize or alias the in-bounds slot.
+        let k_oob = (addr, size, direct_memo_end_key(true, false, size, 8192));
+        assert_eq!(k_oob.2, 8192);
+        assert_eq!(memo.get(list, k_oob), None);
+
+        // Root CBV keeps `d_end | DIRECT_CBV_KEY` and never aliases the SRV slot.
+        let k_cbv = (addr, size, direct_memo_end_key(true, true, size, 256));
+        assert_eq!(k_cbv.2, 256 | DIRECT_CBV_KEY);
+        assert_eq!(memo.get(list, k_cbv), None);
+
+        // Non-constant buffer keeps `d_end` and never aliases the constant slot.
+        let k_buf = (addr, size, direct_memo_end_key(false, false, size, 256));
+        assert_eq!(k_buf.2, 256);
+        assert_eq!(memo.get(list, k_buf), None);
     }
 }

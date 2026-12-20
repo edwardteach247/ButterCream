@@ -459,6 +459,12 @@ enum Command {
         #[arg(long)]
         disasm: bool,
     },
+    /// Print this binary's deterministic shader-cache ABI digest without touching the GPU or title.
+    ShaderAbi {
+        /// Output a single-line JSON object instead of `key=value` lines.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
     Translate {
@@ -665,25 +671,36 @@ fn dpi_aware() -> bool {
     unsafe { SetProcessDpiAwarenessContext(PER_MONITOR_V2) != 0 }
 }
 
+fn is_shader_abi_argv(args: &[String]) -> bool {
+    match args.get(1).map(String::as_str) {
+        Some("shader-abi") => true,
+        Some("--lang") => args.get(3).map(String::as_str) == Some("shader-abi"),
+        _ => false,
+    }
+}
+
 fn main() -> Result<()> {
     // SAFETY: no other thread runs yet. First: every switch read after it sees trimmed values.
     unsafe { larp_core::sense::trim_env() };
-    agility::choose();
-    #[cfg(windows)]
-    let dpi_aware = dpi_aware();
-    larp_core::logging::init();
-    #[cfg(windows)]
-    tracing::info!(
-        per_monitor_v2 = dpi_aware,
-        "start: DPI awareness (false: already set or refused)"
-    );
-    // SAFETY: startup single-threaded environment check (`LARP_DEV=1` overrides).
-    unsafe { larp_core::sense::scrub_env() };
-    larp_tracy::thread_name("larp-main");
-    larp_tracy::wait_for_profiler();
-    tracing::info!(build_id = env!("BC_BUILD_ID"), "ButterCreme-FullNative starting");
     // Support `--play` / `-p` convenience flag before clap subcommand parsing.
     let raw_args: Vec<String> = std::env::args().collect();
+    let fast_cli = is_shader_abi_argv(&raw_args);
+    if !fast_cli {
+        agility::choose();
+        #[cfg(windows)]
+        let dpi_aware = dpi_aware();
+        larp_core::logging::init();
+        #[cfg(windows)]
+        tracing::info!(
+            per_monitor_v2 = dpi_aware,
+            "start: DPI awareness (false: already set or refused)"
+        );
+        // SAFETY: startup single-threaded environment check (`LARP_DEV=1` overrides).
+        unsafe { larp_core::sense::scrub_env() };
+        larp_tracy::thread_name("larp-main");
+        larp_tracy::wait_for_profiler();
+        tracing::info!(build_id = env!("BC_BUILD_ID"), "ButterCreme-FullNative starting");
+    }
     let cli = if raw_args.get(1).is_some_and(|a| a == "--play" || a == "-p") {
         let mut rewritten = vec![raw_args[0].clone(), "play".to_owned()];
         rewritten.extend(raw_args.iter().skip(2).cloned());
@@ -691,7 +708,9 @@ fn main() -> Result<()> {
     } else {
         Cli::parse()
     };
-    larp_core::i18n::initialize(cli.lang.as_deref());
+    if !fast_cli {
+        larp_core::i18n::initialize(cli.lang.as_deref());
+    }
     match cli.command {
         Command::Inspect {
             file,
@@ -709,6 +728,7 @@ fn main() -> Result<()> {
             verbose,
             disasm,
         } => shader::run(paths, verbose || disasm, disasm),
+        Command::ShaderAbi { json } => shader::print_abi(json),
         Command::Translate {
             paths,
             validate,
@@ -1072,5 +1092,16 @@ mod precompile_cli_tests {
             "p",
             "--no-keep-disk-cache",
         ]));
+    }
+
+    #[test]
+    fn shader_abi_cli_parses_default_and_json() {
+        let plain = Cli::try_parse_from(["larp", "shader-abi"]).unwrap();
+        assert!(matches!(plain.command, Command::ShaderAbi { json: false }));
+        let json = Cli::try_parse_from(["larp", "shader-abi", "--json"]).unwrap();
+        assert!(matches!(json.command, Command::ShaderAbi { json: true }));
+        assert!(super::is_shader_abi_argv(&["larp".into(), "shader-abi".into()]));
+        assert!(super::is_shader_abi_argv(&["larp".into(), "--lang".into(), "en".into(), "shader-abi".into()]));
+        assert!(!super::is_shader_abi_argv(&["larp".into(), "inspect".into(), "shader-abi".into()]));
     }
 }

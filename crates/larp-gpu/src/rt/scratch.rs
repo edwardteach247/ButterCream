@@ -142,6 +142,116 @@ pub(super) fn take() -> Guard {
     Guard(Some(lists))
 }
 
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT` for scratch sub-slices.
+pub(super) const SCRATCH_ALIGN: u64 = 256;
+
+/// Default transient-pool scratch slab size for cross-call RT BLAS super-batches (`8 MiB`).
+pub(super) const DEFAULT_SUPER_BATCH_SLAB_BYTES: u64 = 8 << 20;
+
+/// Proven-disjoint 256-byte-aligned scratch slice allocated from a single
+/// `LARP_RT_TRANSIENT_POOL` buffer for cross-call BLAS super-batching (`PEG-9`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ScratchSlice {
+    pub(super) base_gpu: u64,
+    pub(super) offset: u64,
+    pub(super) len: u64,
+    /// Monotonic slab/wrap epoch; any mismatch forces a fail-closed UAV flush barrier.
+    pub(super) epoch: u64,
+    /// True when the cursor wrapped or switched slabs to satisfy this slice, requiring
+    /// a trailing UAV flush barrier before the GPU executes the build.
+    pub(super) wrapped: bool,
+}
+
+impl ScratchSlice {
+    #[inline]
+    pub(super) const fn gpu_va(self) -> u64 {
+        self.base_gpu.saturating_add(self.offset)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) const fn range(self) -> (u64, u64) {
+        let start = self.gpu_va();
+        (start, start.saturating_add(self.len))
+    }
+}
+
+/// Bump allocator handing out pairwise-disjoint, 256-byte-aligned scratch slices
+/// within one transient-pool UAV buffer (`LARP_RT_TRANSIENT_POOL`). Any wrap/overflow
+/// bumps `epoch`, resets offset to `0`, and sets `wrapped = true` so callers ALWAYS
+/// emit a fail-closed UAV barrier before reusing offset `0`.
+#[derive(Clone, Debug)]
+pub(super) struct DisjointScratchCursor {
+    base_gpu: u64,
+    capacity: u64,
+    cursor: u64,
+    epoch: u64,
+}
+
+impl DisjointScratchCursor {
+    pub(super) fn new(base_gpu: u64, capacity: u64, epoch: u64) -> Self {
+        let aligned_cap = if base_gpu == 0
+            || !base_gpu.is_multiple_of(SCRATCH_ALIGN)
+            || base_gpu.checked_add(capacity).is_none()
+        {
+            0
+        } else {
+            capacity & !(SCRATCH_ALIGN - 1)
+        };
+        Self { base_gpu, capacity: aligned_cap, cursor: 0, epoch }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) const fn remaining(&self) -> u64 {
+        self.capacity.saturating_sub(self.cursor)
+    }
+
+    /// Allocates a 256-byte-aligned slice of at least `need` bytes.
+    /// Returns `None` (fail closed) when `need` exceeds the slab's total usable capacity
+    /// or the slab descriptor is invalid/overflowing.
+    pub(super) fn alloc(&mut self, need: u64) -> Option<ScratchSlice> {
+        let aligned = need.max(1).checked_next_multiple_of(SCRATCH_ALIGN)?;
+        if self.base_gpu == 0 || aligned > self.capacity {
+            return None;
+        }
+        if let Some(end) = self.cursor.checked_add(aligned)
+            && end <= self.capacity
+        {
+            let slice = ScratchSlice {
+                base_gpu: self.base_gpu,
+                offset: self.cursor,
+                len: aligned,
+                epoch: self.epoch,
+                wrapped: false,
+            };
+            self.cursor = end;
+            return Some(slice);
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        self.cursor = aligned;
+        Some(ScratchSlice {
+            base_gpu: self.base_gpu,
+            offset: 0,
+            len: aligned,
+            epoch: self.epoch,
+            wrapped: true,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn reset_after_flush(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.cursor = 0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,5 +272,44 @@ mod tests {
                 assert!(g.descs.capacity() >= 32);
             }
         }
+    }
+
+    #[test]
+    fn disjoint_scratch_cursor_aligns_allocates_disjoint_slices_and_flags_wrap() {
+        let base = 0x1000_0000u64;
+        let cap = 20 * 4096u64;
+        let mut cur = DisjointScratchCursor::new(base, cap, 1);
+        let mut prev_end = base;
+        for i in 0..20u64 {
+            let need = 3900 + (i & 1) * 196;
+            let s = cur.alloc(need).expect("fits in slab");
+            assert_eq!(s.gpu_va() % SCRATCH_ALIGN, 0);
+            assert_eq!(s.len, 4096);
+            assert_eq!(s.epoch, 1);
+            assert!(!s.wrapped);
+            assert_eq!(s.gpu_va(), prev_end);
+            prev_end = s.range().1;
+        }
+        assert_eq!(cur.remaining(), 0);
+
+        // Next allocation wraps offset -> 0, bumps epoch, and sets `wrapped = true`.
+        let wrapped = cur.alloc(256).expect("wraps cleanly");
+        assert!(wrapped.wrapped);
+        assert_eq!(wrapped.offset, 0);
+        assert_eq!(wrapped.epoch, 2);
+        assert_eq!(wrapped.gpu_va(), base);
+
+        // Requests larger than total slab capacity fail closed with `None`.
+        assert!(cur.alloc(cap + 256).is_none());
+
+        // Misaligned / zero / overflowing base yields zero usable capacity (fail closed).
+        assert!(DisjointScratchCursor::new(0, 4096, 1).alloc(256).is_none());
+        assert!(DisjointScratchCursor::new(0x1001, 4096, 1).alloc(256).is_none());
+        assert!(DisjointScratchCursor::new(u64::MAX - 255, 512, 1).alloc(256).is_none());
+
+        // Explicit post-flush reset bumps epoch and restores full remaining capacity.
+        cur.reset_after_flush();
+        assert_eq!(cur.epoch(), 3);
+        assert_eq!(cur.remaining(), cap);
     }
 }

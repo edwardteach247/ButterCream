@@ -234,3 +234,265 @@ fn format_instruction(i: &Instruction, wave64: bool) -> String {
     };
     format!("    {:06x}: {:<44} {text}", i.offset, words.join(" "))
 }
+
+/// Schema version for `larp shader-abi` output (`PEG-25`).
+pub const SHADER_ABI_SCHEMA: u32 = 1;
+
+/// Deterministic shader-cache ABI digest snapshot (zero GPU / zero title I/O).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShaderAbi {
+    pub schema: u32,
+    pub build_id: String,
+    pub translator_sources: String,
+    pub scoped_digest: String,
+    pub switches_digest: String,
+    pub switch_count: usize,
+    pub switch_overrides: usize,
+    pub shader_opt: u32,
+    pub replace_mode: String,
+    pub replace_digest: String,
+    pub abi_digest: String,
+}
+
+fn feed_part(h: &mut blake3::Hasher, bytes: &[u8]) {
+    h.update(&(bytes.len() as u64).to_le_bytes());
+    h.update(bytes);
+}
+
+/// Computes the deterministic shader-cache ABI digest from explicit inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_abi(
+    build_id: &str,
+    translator_sources: &str,
+    scoped_digests: &[(&str, [u8; 32])],
+    switches: &[&str],
+    shader_opt: u32,
+    env_vars: &[(String, Vec<u8>)],
+    replace_mode: &str,
+    replace_entries: &[(String, u64)],
+) -> ShaderAbi {
+    let mut scoped_hasher = blake3::Hasher::new();
+    feed_part(&mut scoped_hasher, b"larp-shader-abi-scoped\0");
+    let mut sorted_scoped: Vec<(&str, [u8; 32])> = scoped_digests.to_vec();
+    sorted_scoped.sort_by_key(|(name, _)| *name);
+    for (name, digest) in &sorted_scoped {
+        feed_part(&mut scoped_hasher, name.as_bytes());
+        feed_part(&mut scoped_hasher, digest);
+    }
+    let scoped_digest = scoped_hasher.finalize().to_hex().to_string();
+
+    let mut switches_hasher = blake3::Hasher::new();
+    feed_part(&mut switches_hasher, b"larp-shader-abi-switches\0");
+    switches_hasher.update(&(switches.len() as u64).to_le_bytes());
+    let mut switch_overrides = 0usize;
+    for &name in switches {
+        feed_part(&mut switches_hasher, name.as_bytes());
+        if let Some((_, val)) = env_vars.iter().rev().find(|(k, _)| k == name) {
+            switch_overrides += 1;
+            switches_hasher.update(&[1]);
+            feed_part(&mut switches_hasher, val);
+        } else {
+            switches_hasher.update(&[0]);
+        }
+    }
+    let switches_digest = switches_hasher.finalize().to_hex().to_string();
+
+    let mut replace_hasher = blake3::Hasher::new();
+    feed_part(&mut replace_hasher, b"larp-shader-abi-replace\0");
+    feed_part(&mut replace_hasher, replace_mode.as_bytes());
+    replace_hasher.update(&(replace_entries.len() as u64).to_le_bytes());
+    for (name, len) in replace_entries {
+        feed_part(&mut replace_hasher, name.as_bytes());
+        replace_hasher.update(&len.to_le_bytes());
+    }
+    let replace_digest = replace_hasher.finalize().to_hex().to_string();
+
+    let mut abi_hasher = blake3::Hasher::new();
+    feed_part(&mut abi_hasher, b"larp-shader-abi-v1\0");
+    abi_hasher.update(&SHADER_ABI_SCHEMA.to_le_bytes());
+    feed_part(&mut abi_hasher, build_id.as_bytes());
+    feed_part(&mut abi_hasher, translator_sources.as_bytes());
+    feed_part(&mut abi_hasher, scoped_digest.as_bytes());
+    feed_part(&mut abi_hasher, switches_digest.as_bytes());
+    abi_hasher.update(&shader_opt.to_le_bytes());
+    feed_part(&mut abi_hasher, replace_digest.as_bytes());
+    let abi_digest = abi_hasher.finalize().to_hex().to_string();
+
+    ShaderAbi {
+        schema: SHADER_ABI_SCHEMA,
+        build_id: build_id.to_owned(),
+        translator_sources: translator_sources.to_owned(),
+        scoped_digest,
+        switches_digest,
+        switch_count: switches.len(),
+        switch_overrides,
+        shader_opt,
+        replace_mode: replace_mode.to_owned(),
+        replace_digest,
+        abi_digest,
+    }
+}
+
+fn collect_replace_metadata() -> (&'static str, Vec<(String, u64)>) {
+    if let Some(raw) = std::env::var_os("LARP_SHADER_REPLACE") {
+        let trimmed = raw.to_string_lossy();
+        let trimmed = trimmed.trim();
+        if matches!(trimmed, "0" | "off" | "none") {
+            return ("off", Vec::new());
+        }
+        return scan_replace_dir(std::path::Path::new(trimmed));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        for candidate in [parent.join("shader-replace"), parent.join("..\\..\\shader-replace")] {
+            if candidate.is_dir() {
+                return scan_replace_dir(&candidate);
+            }
+        }
+    }
+    ("none", Vec::new())
+}
+
+fn scan_replace_dir(dir: &std::path::Path) -> (&'static str, Vec<(String, u64)>) {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return ("none", Vec::new());
+    };
+    let mut entries = Vec::new();
+    for entry in read.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.eq_ignore_ascii_case("README.md") {
+            continue;
+        }
+        let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        entries.push((name, len));
+    }
+    entries.sort();
+    ("folder", entries)
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+impl ShaderAbi {
+    pub fn format_kv(&self) -> String {
+        format!(
+            "schema={}\nbuild_id={}\ntranslator_sources={}\nscoped_digest={}\nswitches_digest={}\nswitch_count={}\nswitch_overrides={}\nshader_opt={:#010x}\nreplace_mode={}\nreplace_digest={}\nabi_digest={}",
+            self.schema,
+            self.build_id,
+            self.translator_sources,
+            self.scoped_digest,
+            self.switches_digest,
+            self.switch_count,
+            self.switch_overrides,
+            self.shader_opt,
+            self.replace_mode,
+            self.replace_digest,
+            self.abi_digest,
+        )
+    }
+
+    pub fn format_json(&self) -> String {
+        format!(
+            "{{\"schema\":{},\"build_id\":\"{}\",\"translator_sources\":\"{}\",\"scoped_digest\":\"{}\",\"switches_digest\":\"{}\",\"switch_count\":{},\"switch_overrides\":{},\"shader_opt\":\"{:#010x}\",\"replace_mode\":\"{}\",\"replace_digest\":\"{}\",\"abi_digest\":\"{}\"}}",
+            self.schema,
+            json_escape(&self.build_id),
+            json_escape(&self.translator_sources),
+            json_escape(&self.scoped_digest),
+            json_escape(&self.switches_digest),
+            self.switch_count,
+            self.switch_overrides,
+            self.shader_opt,
+            json_escape(&self.replace_mode),
+            json_escape(&self.replace_digest),
+            json_escape(&self.abi_digest),
+        )
+    }
+}
+
+/// Prints the current binary's deterministic shader-cache ABI digest and exits
+/// cleanly without touching D3D12, the title executable, or game caches.
+pub fn print_abi(json: bool) -> Result<()> {
+    let mut env_vars: Vec<(String, Vec<u8>)> = std::env::vars_os()
+        .map(|(k, v)| (k.to_string_lossy().to_ascii_uppercase(), v.as_encoded_bytes().to_vec()))
+        .collect();
+    env_vars.sort();
+    let (replace_mode, replace_entries) = collect_replace_metadata();
+    let abi = compute_abi(
+        env!("BC_BUILD_ID"),
+        larp_shader::SOURCES,
+        larp_shader::SCOPED_DIGESTS,
+        larp_shader::SWITCHES,
+        larp_shader::emit::shader_opt(),
+        &env_vars,
+        replace_mode,
+        &replace_entries,
+    );
+    if json {
+        println!("{}", abi.format_json());
+    } else {
+        println!("{}", abi.format_kv());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod abi_tests {
+    use super::*;
+
+    fn is_hex64(s: &str) -> bool {
+        s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    #[test]
+    fn shader_abi_digest_is_deterministic_non_empty_hex_and_sensitive() {
+        let scoped = [("emit/sites.rs", [0x11u8; 32]), ("emit/join.rs", [0x22u8; 32])];
+        let scoped_rev = [("emit/join.rs", [0x22u8; 32]), ("emit/sites.rs", [0x11u8; 32])];
+        let a = compute_abi("build-1", "abcd", &scoped, larp_shader::SWITCHES, 0x1fff, &[], "none", &[]);
+        let b = compute_abi("build-1", "abcd", &scoped_rev, larp_shader::SWITCHES, 0x1fff, &[], "none", &[]);
+        assert_eq!(a, b, "digest must be deterministic regardless of scoped slice ordering");
+        assert!(is_hex64(&a.abi_digest));
+        assert!(is_hex64(&a.scoped_digest));
+        assert!(is_hex64(&a.switches_digest));
+        assert!(is_hex64(&a.replace_digest));
+        assert_eq!(a.switch_overrides, 0);
+
+        let override_var = [(String::from("LARP_SHADER_OPT"), b"1".to_vec())];
+        let c = compute_abi("build-1", "abcd", &scoped, larp_shader::SWITCHES, 0x1fff, &override_var, "none", &[]);
+        assert_ne!(a.abi_digest, c.abi_digest);
+        assert_eq!(c.switch_overrides, 1);
+
+        let rep = [(String::from("deadbeef00112233.compute.dxil"), 4096u64)];
+        let d = compute_abi("build-1", "abcd", &scoped, larp_shader::SWITCHES, 0x1fff, &[], "folder", &rep);
+        assert_ne!(a.abi_digest, d.abi_digest);
+        assert_ne!(a.replace_digest, d.replace_digest);
+
+        let kv = a.format_kv();
+        assert!(kv.contains(&format!("abi_digest={}", a.abi_digest)));
+        let js = a.format_json();
+        assert!(js.starts_with('{') && js.ends_with('}'));
+        assert!(js.contains(&format!("\"abi_digest\":\"{}\"", a.abi_digest)));
+    }
+}

@@ -404,7 +404,7 @@ void comp_main()
     uint _1050 = ((uint(asuint16(float16_t(asfloat(_924)))) & 65535u) & 65535u) << 16u;
     uint _1052 = _925 ? (((_925 ? ((_938 & 4294901760u) | ((uint(asuint16(float16_t(asfloat(_938)))) & 65535u) & 65535u)) : _938) & 65535u) | _1050) : _938;
     uint _1055 = _925 ? uint(asfloat(_925 ? asuint(_943) : _177)) : _177;
-    uint _1068 = ((_925 ? uint(asfloat(_925 ? asuint(mad(63.0f, asfloat(_925 ? _938 : _928), 0.5f)) : _928)) : _928) << 2u) | (_925 ? ((3u < _1055) ? 3u : _1055) : _177);
+    uint _1068 = (min(63u, _925 ? uint(mad(63.0f, saturate(asfloat(_938)), 0.5f)) : _928) << 2u) | (_925 ? ((3u < _1055) ? 3u : _1055) : _177);
     uint _1069 = _925 ? _1068 : _73;
     uint _1072 = _925 ? ((_78 + (_925 ? (_73 << 3u) : _482)) << 2u) : _928;
     uint _1074 = _925 ? (_327 + _78) : _482;
@@ -1441,7 +1441,7 @@ void comp_main()
     float _4843 = asfloat(_4734 ? asuint(mad(_4806, _4794, asfloat(_4365))) : _4365);
     precise float _4844 = _4834 * _4843;
     bool _4850 = _925 ? false : (0.0f == _4825);
-    uint _4852 = _1102 ? (_4850 ? _1052 : (_1102 ? asuint((_4837 || (_4835 == 0.0f)) ? 0.0f : _4836) : _4782)) : _1052;
+    uint _4852 = _1102 ? (_4850 ? asuint(saturate(asfloat(_938))) : (_1102 ? asuint((_4837 || (_4835 == 0.0f)) ? 0.0f : _4836) : _4782)) : asuint(saturate(asfloat(_938)));
     uint _4906 = _1102 ? ((_1079 + (_1102 ? (_1069 << 3u) : _4782)) << 2u) : _4782;
     uint _4909 = _1102 ? (((_1102 ? ((_4792 & 4294901760u) | ((uint(asuint16(float16_t(asfloat(_4852)))) & 65535u) & 65535u)) : _4792) & 65535u) | _1050) : _4792;
     bool _4913 = _664 && (_925 ? false : (10.0f < _544));
@@ -1459,7 +1459,7 @@ void comp_main()
     // (v_readlane at 8 clamp(v1 + dy, 0, 7) + clamp(v0 + dx, 0, 7)). v5 is not written in any lane
     // from before the first read to after the last, so each lane writes it once into its dword, one
     // barrier, and the lanes of the loops' EXEC read it.
-    xch[_335] = _4852;
+    xch[min(63u, _335)] = asuint(saturate(asfloat(_4852)));
     GroupMemoryBarrierWithGroupSync();
     uint _4941 = _545;
     if (_4913)
@@ -1544,7 +1544,7 @@ void comp_main()
     uint _5349 = _4913 ? asuint(_5348) : _4852;
     precise float _5355 = 0.5f + asfloat(_1102 ? (_4850 ? _1074 : (_1102 ? asuint((_4837 || (_4843 == 0.0f)) ? 0.0f : _4844) : _4805)) : _4805);
     uint _5369 = _1102 ? ((_925 ? false : (0.0f == asfloat(_4824))) ? 0u : (_1102 ? uint(asfloat(_1102 ? asuint(_5355) : _5349)) : _5349)) : _5349;
-    uint _5377 = ((_1102 ? uint(asfloat(_1102 ? asuint(mad(63.0f, asfloat(_1102 ? _5349 : _5303), 0.5f)) : _5303)) : _5303) << 2u) | (_1102 ? ((3u < _5369) ? 3u : _5369) : _5349);
+    uint _5377 = (min(63u, _1102 ? uint(asfloat(_1102 ? asuint(mad(63.0f, saturate(asfloat(_1102 ? _5349 : _5303)), 0.5f)) : _5303)) : _5303) << 2u) | (_1102 ? ((3u < _5369) ? 3u : _5369) : _5349);
     if (_1102)
     {
         heap_RWTexture2D_float4(min(tl_1_288, NULL_SLOT))[uint2(_1102 ? (_328 + _1078) : _328, _1102 ? (_1077 + _1079) : _5349)] = float4(asfloat(_1102 ? _5377 : _5303), asfloat(_1102 ? _5377 : _1079), asfloat(_1102 ? _5377 : _1078), asfloat(_1102 ? _5377 : _1077));

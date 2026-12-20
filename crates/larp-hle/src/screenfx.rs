@@ -1,5 +1,5 @@
 //! Zero-shader-recompile screen effects toggle (ported from jaxe, GPL-3.0-or-later):
-//! build 1.0.2.1 only (`vignette`, `film_grain`, `lens_flares`).
+//! build 1.0.2.1 only (`vignette`, `film_grain`, `lens_flares`, `chromatic_aberration`).
 //!
 //! Once a frame the title builds its post-processing settings from the frame's
 //! time-of-day values (`VALUES`) and requested vignettes (`VIGNETTE_TABLES`).
@@ -7,9 +7,13 @@
 //! runs and restores the original values on return, so toggling takes effect
 //! immediately with zero shader or PSO recompilation.
 //!
-//! All effects default ON (`OFF = [false; 3]`, matching stock visuals). Set
-//! `LARP_SCREENFX_VIGNETTE=0|off`, `LARP_SCREENFX_GRAIN=0|off`, or
-//! `LARP_SCREENFX_FLARES=0|off` (or call [`set`] live) to disable individually.
+//! Entries exceeding [`FADE_SKIP_ABOVE`] (`5.0`) are left untouched so cutscene
+//! fade-to-black and screen transition pulses are never stripped or broken.
+//!
+//! All effects default ON (`OFF = [false; 4]`, matching stock visuals). Set
+//! `LARP_SCREENFX_VIGNETTE=0|off`, `LARP_SCREENFX_GRAIN=0|off`,
+//! `LARP_SCREENFX_FLARES=0|off`, or `LARP_SCREENFX_CA=0|off` (or call [`set`]
+//! live) to disable individually.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -30,24 +34,47 @@ const VALUES: usize = 0x0ab4_8d40;
 /// The vignettes asked for: two tables, each four entries of 0x40 bytes from +0x10.
 const VIGNETTE_TABLES: [usize; 2] = [0x0765_9a80, 0x0765_9b90];
 
-/// Variables as `(first index, count, neutral value)`.
-type Neutral = (usize, usize, f32);
+/// Fade-to-black / transition protection threshold: values strictly above `5.0`
+/// are never neutralized so cutscene transitions remain intact.
+pub const FADE_SKIP_ABOVE: f32 = 5.0;
+
+/// Variables as `(first index, count, neutral value, optional skip_above guard)`.
+#[derive(Debug, Clone, Copy)]
+struct Neutral {
+    first: usize,
+    count: usize,
+    to: f32,
+    skip_above: Option<f32>,
+}
+
+const fn rule(first: usize, count: usize, to: f32) -> Neutral {
+    Neutral {
+        first,
+        count,
+        to,
+        skip_above: Some(FADE_SKIP_ABOVE),
+    }
+}
 
 const VIGNETTE: &[Neutral] = &[
     // postfx_vignette_intensity
-    (0x2e5, 1, 0.0),
+    rule(0x2e5, 1, 0.0),
+    // Vignette bloom intensity (index 649 / 0x289)
+    rule(649, 1, 0.0),
     // Top-to-bottom screen gradient colours and factors
-    (0x2af, 9, 1.0),
-    (0x2bb, 6, 1.0),
+    rule(0x2af, 9, 1.0),
+    rule(0x2bb, 6, 1.0),
     // Side-to-side screen gradient colours and factors
-    (0x2c5, 9, 1.0),
-    (0x2d1, 6, 1.0),
+    rule(0x2c5, 9, 1.0),
+    rule(0x2d1, 6, 1.0),
 ];
 
 /// `postfx_noise`.
-const FILM_GRAIN: &[Neutral] = &[(0x28f, 1, 0.0)];
+const FILM_GRAIN: &[Neutral] = &[rule(0x28f, 1, 0.0)];
 /// `postfx_lens_flares_intensity`.
-const LENS_FLARES: &[Neutral] = &[(0x33c, 1, 0.0)];
+const LENS_FLARES: &[Neutral] = &[rule(0x33c, 1, 0.0)];
+/// Chromatic aberration (indices `822..=823` / `0x336..=0x337`).
+const CHROMATIC_ABERRATION: &[Neutral] = &[rule(822, 2, 0.0)];
 
 /// A screen effect of the title's with a live toggle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,25 +82,37 @@ pub enum Effect {
     Vignette,
     FilmGrain,
     LensFlares,
+    ChromaticAberration,
 }
 
 impl Effect {
-    pub const ALL: [Effect; 3] = [Effect::Vignette, Effect::FilmGrain, Effect::LensFlares];
+    pub const ALL: [Effect; 4] = [
+        Effect::Vignette,
+        Effect::FilmGrain,
+        Effect::LensFlares,
+        Effect::ChromaticAberration,
+    ];
 
     const fn neutral(self) -> &'static [Neutral] {
         match self {
             Effect::Vignette => VIGNETTE,
             Effect::FilmGrain => FILM_GRAIN,
             Effect::LensFlares => LENS_FLARES,
+            Effect::ChromaticAberration => CHROMATIC_ABERRATION,
         }
     }
 }
 
-/// Total distinct `f32` entries across all [`Effect::ALL`] tables (31 + 1 + 1).
-const MAX_SAVED_VALUES: usize = 33;
+/// Total distinct `f32` entries across all [`Effect::ALL`] tables (32 + 1 + 1 + 2).
+const MAX_SAVED_VALUES: usize = 36;
 
 /// Whether each effect is disabled, indexed by [`Effect`]. Default: all drawn (`false`).
-static OFF: [AtomicBool; 3] = [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)];
+static OFF: [AtomicBool; 4] = [
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+];
 static BASE: AtomicUsize = AtomicUsize::new(0);
 
 type Dropped = (u64, f32);
@@ -100,17 +139,23 @@ pub fn is_off(effect: Effect) -> bool {
     OFF[effect as usize].load(Ordering::Acquire)
 }
 
-fn left_out(off: [bool; 3]) -> impl Iterator<Item = Effect> {
+fn left_out(off: [bool; 4]) -> impl Iterator<Item = Effect> {
     Effect::ALL.into_iter().filter(move |&e| off[e as usize])
 }
 
 unsafe fn neutralise(values: *mut f32, neutral: &[Neutral], saved: &mut Vec<(usize, f32)>) {
-    for &(first, count, to) in neutral {
-        for index in first..first + count {
+    for item in neutral {
+        for index in item.first..item.first + item.count {
             // SAFETY: caller ensures `values` holds every named index.
             unsafe {
-                saved.push((index, values.add(index).read()));
-                values.add(index).write(to);
+                let was = values.add(index).read();
+                if let Some(limit) = item.skip_above
+                    && was > limit
+                {
+                    continue;
+                }
+                saved.push((index, was));
+                values.add(index).write(item.to);
             }
         }
     }
@@ -151,7 +196,7 @@ unsafe fn restore_vignettes(table: *mut u8, were: &[Dropped; 4]) {
     }
 }
 
-unsafe fn enter_build(values: *mut f32, vignette_tables: [*mut u8; 2], off: [bool; 3]) -> SavedState {
+unsafe fn enter_build(values: *mut f32, vignette_tables: [*mut u8; 2], off: [bool; 4]) -> SavedState {
     let mut saved = UNDER_WAY.try_with(Cell::take).unwrap_or_default();
     saved.clear();
     // Reserve before touching title memory so OOM cannot leave half-neutralised state.
@@ -194,7 +239,7 @@ unsafe extern "win64" fn builder_wrapper(rcx: u64, rdx: u64, r8: u64, r9: u64) -
     let orig: unsafe extern "win64" fn(u64, u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(base + BUILDER) };
     let off = Effect::ALL.map(is_off);
-    if off == [false; 3] || base == 0 {
+    if off == [false; 4] || base == 0 {
         // SAFETY: verified 0-arg `void` builder at `0x14162DDB0`.
         return unsafe { orig(rcx, rdx, r8, r9) };
     }
@@ -223,7 +268,7 @@ fn env_is_off(var: &str) -> bool {
     )
 }
 
-/// Applies optional `LARP_SCREENFX_{VIGNETTE,GRAIN,FLARES}=0|off` overrides (all ON by default).
+/// Applies optional `LARP_SCREENFX_{VIGNETTE,GRAIN,FLARES,CA}=0|off` overrides (all ON by default).
 pub fn apply_env() {
     if env_is_off("LARP_SCREENFX_VIGNETTE") {
         set(Effect::Vignette, true);
@@ -233,6 +278,9 @@ pub fn apply_env() {
     }
     if env_is_off("LARP_SCREENFX_FLARES") {
         set(Effect::LensFlares, true);
+    }
+    if env_is_off("LARP_SCREENFX_CA") {
+        set(Effect::ChromaticAberration, true);
     }
 }
 
@@ -257,9 +305,13 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
             builder_wrapper as *const () as usize,
         )
     } {
-        Ok(()) => tracing::info!("screen effects: zero-recompile hook installed (vignette, film grain, lens flares)"),
+        Ok(()) => tracing::info!(
+            "screen effects: zero-recompile hook installed (vignette+bloom, film grain, lens flares, CA)"
+        ),
         Err(e) => tracing::warn!(error = %e, "screen effects: not hooked"),
     }
+    // SAFETY: same mapped image before title threads start; opt-in default OFF and fail-closed.
+    unsafe { crate::timecycle::install(blake3_hex, base) };
 }
 
 #[cfg(test)]
@@ -267,7 +319,8 @@ mod tests {
     use super::*;
 
     fn values() -> Vec<f32> {
-        (0..0x580).map(|i| i as f32 * 0.25 + 3.0).collect()
+        // Strictly in `[1.25, 2.75]`: distinct from 0.0/1.0 and below `FADE_SKIP_ABOVE` (5.0).
+        (0..0x580).map(|i| (i % 16) as f32 * 0.1 + 1.25).collect()
     }
 
     #[test]
@@ -276,10 +329,46 @@ mod tests {
         let mut now = before.clone();
         let mut saved = Vec::new();
         unsafe { neutralise(now.as_mut_ptr(), VIGNETTE, &mut saved) };
-        assert_eq!(before.iter().zip(&now).filter(|(a, b)| a != b).count(), 31);
+        assert_eq!(before.iter().zip(&now).filter(|(a, b)| a != b).count(), 32);
+        assert_eq!(now[649], 0.0, "vignette bloom index 649 must be neutralized");
         unsafe { put_back(now.as_mut_ptr(), &mut saved) };
         assert_eq!(now, before);
         assert!(saved.is_empty());
+    }
+
+    #[test]
+    fn chromatic_aberration_and_vignette_bloom_indices_work() {
+        let before = values();
+        let mut now = before.clone();
+        let mut saved = Vec::new();
+        unsafe { neutralise(now.as_mut_ptr(), CHROMATIC_ABERRATION, &mut saved) };
+        let changed: Vec<usize> = (0..now.len()).filter(|&i| now[i] != before[i]).collect();
+        assert_eq!(changed, vec![822, 823]);
+        assert_eq!(now[822], 0.0);
+        assert_eq!(now[823], 0.0);
+        unsafe { put_back(now.as_mut_ptr(), &mut saved) };
+        assert_eq!(now, before);
+    }
+
+    #[test]
+    fn fade_to_black_values_above_five_are_preserved() {
+        let mut now = values();
+        now[0x2e5] = 5.0; // exact threshold is neutralized
+        now[649] = 5.01; // above threshold is preserved
+        now[822] = 10.0; // fade-to-black transition preserved
+        now[823] = 2.0; // normal CA value neutralized
+        let before = now.clone();
+        let mut saved = Vec::new();
+        unsafe {
+            neutralise(now.as_mut_ptr(), VIGNETTE, &mut saved);
+            neutralise(now.as_mut_ptr(), CHROMATIC_ABERRATION, &mut saved);
+        }
+        assert_eq!(now[0x2e5], 0.0);
+        assert_eq!(now[649], 5.01);
+        assert_eq!(now[822], 10.0);
+        assert_eq!(now[823], 0.0);
+        unsafe { put_back(now.as_mut_ptr(), &mut saved) };
+        assert_eq!(now, before);
     }
 
     #[test]
@@ -309,7 +398,7 @@ mod tests {
         assert_ne!(table, before);
         unsafe { restore_vignettes(table.as_mut_ptr(), &were) };
         assert_eq!(table, before);
-        assert_eq!(left_out([false; 3]).count(), 0);
+        assert_eq!(left_out([false; 4]).count(), 0);
     }
 
     #[test]
@@ -319,7 +408,7 @@ mod tests {
         assert_eq!((BUILD_CALL_SITE as i64 + 5 + i64::from(rel)) as usize, BUILDER);
         let total: usize = Effect::ALL
             .iter()
-            .flat_map(|e| e.neutral().iter().map(|&(_, c, _)| c))
+            .flat_map(|e| e.neutral().iter().map(|n| n.count))
             .sum();
         assert_eq!(total, MAX_SAVED_VALUES);
     }
@@ -335,15 +424,19 @@ mod tests {
         let tables = [t0.as_mut_ptr(), t1.as_mut_ptr()];
 
         // Outer call disables vignette + grain.
-        let outer = unsafe { enter_build(vals.as_mut_ptr(), tables, [true, true, false]) };
+        let outer = unsafe { enter_build(vals.as_mut_ptr(), tables, [true, true, false, false]) };
         let mid_vals = vals.clone();
         assert_eq!(vals[0x2e5], 0.0);
+        assert_eq!(vals[649], 0.0);
         assert_eq!(vals[0x28f], 0.0);
         assert_eq!(vals[0x33c], before_vals[0x33c]);
+        assert_eq!(vals[822], before_vals[822]);
 
-        // Nested re-entrant call disables vignette + lens flares while outer is live.
-        let inner = unsafe { enter_build(vals.as_mut_ptr(), tables, [true, false, true]) };
+        // Nested re-entrant call disables vignette + lens flares + CA while outer is live.
+        let inner = unsafe { enter_build(vals.as_mut_ptr(), tables, [true, false, true, true]) };
         assert_eq!(vals[0x33c], 0.0);
+        assert_eq!(vals[822], 0.0);
+        assert_eq!(vals[823], 0.0);
         unsafe { exit_build(vals.as_mut_ptr(), tables, inner) };
         assert_eq!(vals, mid_vals, "inner exit must restore outer's neutralised view");
 

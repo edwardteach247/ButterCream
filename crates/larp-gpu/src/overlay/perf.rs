@@ -411,9 +411,46 @@ pub(crate) fn generation() -> (u32, bool, bool, bool) {
     (times, false, amd, sl)
 }
 
-/// Computes `[1% low ms, 0.1% low ms, longest ms]` from a frame-time iterator (needs >= 100 samples).
+/// Frame-time threshold (ms) at or above which a sample is treated as an
+/// OS / Alt-Tab / modal pause and excluded from 1% / 0.1% low calculations.
+pub(super) const PAUSE_THRESHOLD_MS: f32 = 417.0;
+/// Number of post-pause settle frames excluded alongside each pause sample
+/// so resume spikes do not poison the rolling 1% / 0.1% low window.
+pub(super) const PAUSE_SETTLE_FRAMES: u8 = 3;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PauseFilter {
+    settle_remaining: u8,
+}
+
+impl PauseFilter {
+    #[inline]
+    fn accept(&mut self, ms: f32) -> bool {
+        if !ms.is_finite() || ms <= 0.0 {
+            return false;
+        }
+        if ms >= PAUSE_THRESHOLD_MS {
+            self.settle_remaining = PAUSE_SETTLE_FRAMES;
+            return false;
+        }
+        if self.settle_remaining > 0 {
+            self.settle_remaining -= 1;
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.settle_remaining = 0;
+    }
+}
+
+/// Computes `[1% low ms, 0.1% low ms, longest ms]` from a frame-time iterator (needs >= 100 valid samples).
+/// Excludes `>= 417 ms` OS / Alt-Tab / modal pauses plus a 3-frame post-pause settle window.
 pub(crate) fn frame_lows(iter: impl Iterator<Item = f32>) -> Option<[f32; 3]> {
-    let mut times: Vec<f32> = iter.collect();
+    let mut filter = PauseFilter::default();
+    let mut times: Vec<f32> = iter.filter(|&ms| filter.accept(ms)).collect();
     if times.len() < 100 {
         return None;
     }
@@ -681,6 +718,8 @@ mod sampler {
         /// Loading pause/clear + 2 s post-load warmup gate for 1% / 0.1% lows.
         low_gate: super::LowGate,
         low_label: Option<&'static str>,
+        /// Excludes `>= 417 ms` OS/Alt-Tab/modal pauses + 3 settle frames from `minute`.
+        pause_filter: super::PauseFilter,
         /// Smoothed CPU frame time (ms, excluding present wait) from `larp_core::flight`.
         cpu_ms: Option<f32>,
     }
@@ -721,6 +760,7 @@ mod sampler {
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
                 low_gate: super::LowGate::new(super::loading_epoch()),
                 low_label: None,
+                pause_filter: super::PauseFilter::default(),
                 cpu_ms: None,
             });
         }
@@ -735,6 +775,7 @@ mod sampler {
         if gate.cleared {
             s.minute.clear();
             s.minute_ms = 0.0;
+            s.pause_filter.reset();
             if loading {
                 s.times.clear();
                 s.cpu_ms = None;
@@ -746,7 +787,7 @@ mod sampler {
             if s.times.len() > GRAPH {
                 s.times.pop_front();
             }
-            if gate.record {
+            if gate.record && s.pause_filter.accept(ms) {
                 s.minute.push_back(ms);
                 s.minute_ms += ms;
                 while s.minute.len() > 1 && s.minute_ms - s.minute[0] >= LOWS_OVER_MS {
@@ -1096,24 +1137,17 @@ mod sampler {
             }
             let mut rows = vec![Row { band: Band::Head, spans: head }];
 
-            let mut slowest: Vec<f32> = self.minute.iter().copied().collect();
-            let (low_1pct, low_01pct) = if slowest.len() >= LOWS_LEAST {
-                let k1 = ((slowest.len() as f32 * 0.01).ceil() as usize).max(1).min(slowest.len());
-                let k01 = ((slowest.len() as f32 * 0.001).ceil() as usize).max(1).min(k1);
-                // O(N) quickselect instead of O(N log N) full sort on every 250ms HUD tick.
-                slowest.select_nth_unstable_by(k1 - 1, |a, b| b.total_cmp(a));
-                let l1 = slowest[..k1].iter().sum::<f32>() / k1 as f32;
-                slowest[..k1].select_nth_unstable_by(k01 - 1, |a, b| b.total_cmp(a));
-                let l01 = slowest[..k01].iter().sum::<f32>() / k01 as f32;
-                (l1, l01)
-            } else {
-                (0.0, 0.0)
+            let lows = (self.minute.len() >= LOWS_LEAST)
+                .then(|| super::frame_lows(self.minute.iter().copied()))
+                .flatten();
+            let low = |share: f32| match lows {
+                Some([l1, l01, _]) => if share <= 0.002 { l01 } else { l1 },
+                None => 0.0,
             };
-            let low = |share: f32| if share <= 0.002 { low_01pct } else { low_1pct };
 
             // Simple mode (F9 press 1): compact FPS + lows + GPU + VRAM + RAM.
             if panel_mode == 1 {
-                if slowest.len() >= LOWS_LEAST {
+                if lows.is_some() {
                     rows.push(line(larp_core::i18n::text("perf.1pct_low"), rate_and_time(low(0.01)), Tone::Value));
                     rows.push(line(larp_core::i18n::text("perf.01pct_low"), rate_and_time(low(0.001)), Tone::Value));
                 }
@@ -1152,10 +1186,10 @@ mod sampler {
                 band: Band::Bars(bars),
                 spans: Vec::new(),
             });
-            if slowest.len() >= LOWS_LEAST {
+            if let Some([_, _, longest_min]) = lows {
                 rows.push(line(larp_core::i18n::text("perf.1pct_low"), rate_and_time(low(0.01)), Tone::Value));
                 rows.push(line(larp_core::i18n::text("perf.01pct_low"), rate_and_time(low(0.001)), Tone::Value));
-                rows.push(line(larp_core::i18n::text("perf.longest"), rate_and_time(slowest[0]), Tone::Dim));
+                rows.push(line(larp_core::i18n::text("perf.longest"), rate_and_time(longest_min), Tone::Dim));
             } else {
                 let placeholder = self.low_label.unwrap_or("-");
                 for key in ["perf.1pct_low", "perf.01pct_low", "perf.longest"] {
@@ -1432,6 +1466,33 @@ mod sampler {
             let p_row = pacing_row(1.4);
             assert_eq!(p_row.spans[1].text, "1.4 ms jtr");
             assert_eq!(p_row.spans[1].column + p_row.spans[1].text.len() as u16, COLUMNS);
+        }
+
+        #[test]
+        fn frame_lows_keeps_normal_hitches_and_excludes_pauses_plus_settle_frames() {
+            // Normal hitch just below 417 ms is preserved accurately.
+            let mut with_hitch = vec![16.0f32; 100];
+            with_hitch.push(416.9);
+            let [l1, l01, longest] = super::super::frame_lows(with_hitch.into_iter()).unwrap();
+            assert!((l1 - (416.9 + 16.0) * 0.5).abs() < 1e-3, "l1={l1}");
+            assert!((l01 - 416.9).abs() < 1e-3, "l01={l01}");
+            assert!((longest - 416.9).abs() < 1e-3, "longest={longest}");
+
+            // Pause >= 417 ms plus 3 settle frames are excluded; 4th frame after pause counts.
+            let mut with_pause = vec![16.0f32; 100];
+            with_pause.extend([417.0, 220.0, 180.0, 120.0, 32.0]);
+            let [l1, l01, longest] = super::super::frame_lows(with_pause.into_iter()).unwrap();
+            assert!((l1 - (32.0 + 16.0) * 0.5).abs() < 1e-3, "l1={l1}");
+            assert!((l01 - 32.0).abs() < 1e-3, "l01={l01}");
+            assert!((longest - 32.0).abs() < 1e-3, "longest={longest}");
+
+            // Back-to-back pause inside the settle window re-arms the 3-frame settle window.
+            let mut overlapping = vec![16.0f32; 100];
+            overlapping.extend([500.0, 150.0, 600.0, 140.0, 110.0, 90.0, 24.0]);
+            let [l1, l01, longest] = super::super::frame_lows(overlapping.into_iter()).unwrap();
+            assert!((l1 - (24.0 + 16.0) * 0.5).abs() < 1e-3, "l1={l1}");
+            assert!((l01 - 24.0).abs() < 1e-3, "l01={l01}");
+            assert!((longest - 24.0).abs() < 1e-3, "longest={longest}");
         }
     }
 }
