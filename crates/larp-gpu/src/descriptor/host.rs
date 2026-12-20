@@ -776,11 +776,6 @@ struct KeptSlots {
     /// on same-resource overwrites.
     raw_ptrs: Box<[std::sync::atomic::AtomicUsize]>,
     present: Box<[std::sync::atomic::AtomicU64]>,
-    /// Sparse `directslab` slice leases keyed by physical slot index so a live
-    /// descriptor pins its exact `4 MiB` slab slice even if `raw_ptrs` matches
-    /// the same shared slab buffer or the owning `Shadow` drops early.
-    direct_leases: Mutex<crate::host::FastMap<usize, Arc<crate::directslab::DirectLease>>>,
-    has_direct_leases: AtomicBool,
 }
 
 // SAFETY: `ID3D12Resource` is free-threaded and every access to `slots[idx]`
@@ -798,48 +793,7 @@ impl KeptSlots {
             present: (0..len.div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
-            direct_leases: Mutex::default(),
-            has_direct_leases: AtomicBool::new(false),
         }
-    }
-
-    #[inline]
-    fn set_direct_lease(&self, idx: usize, lease: Option<Arc<crate::directslab::DirectLease>>) {
-        if idx >= self.slots.len() || (lease.is_none() && !self.has_direct_leases.load(Acquire)) {
-            return;
-        }
-        let old = {
-            let mut map = self.direct_leases.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = match lease {
-                Some(l) => map.insert(idx, l),
-                None => map.remove(&idx),
-            };
-            self.has_direct_leases.store(!map.is_empty(), Release);
-            prev
-        };
-        drop(old);
-    }
-
-    fn clear_direct_leases_range(&self, from: usize, to: usize) {
-        if from >= to || !self.has_direct_leases.load(Acquire) {
-            return;
-        }
-        let mut dropped = Vec::new();
-        {
-            let mut map = self.direct_leases.lock().unwrap_or_else(|e| e.into_inner());
-            let keys: Vec<usize> = map
-                .keys()
-                .copied()
-                .filter(|&idx| idx >= from && idx < to)
-                .collect();
-            for key in keys {
-                if let Some(lease) = map.remove(&key) {
-                    dropped.push(lease);
-                }
-            }
-            self.has_direct_leases.store(!map.is_empty(), Release);
-        }
-        drop(dropped);
     }
 
     #[cfg(feature = "diagnostics")]
@@ -956,7 +910,6 @@ impl KeptSlots {
                 }
             }
         }
-        self.clear_direct_leases_range(from, to);
     }
 
     #[inline]
@@ -3488,10 +3441,7 @@ impl HostHeap {
             }
         };
         match stand_in {
-            Some(tex) => {
-                self.keep_shown(index, tex);
-                self.kept.set_direct_lease(index as usize, None);
-            }
+            Some(tex) => self.keep_shown(index, tex),
             None => self.keep(index, None),
         }
     }
@@ -4199,13 +4149,10 @@ impl HostHeap {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let (kept, view_lease) =
-            crate::directslab::capture_view_lease(|| make(view, self.cpu(index)));
+        let kept = make(view, self.cpu(index));
         if kept.is_none() {
             let _ = neutral_for(view, self.cpu(index));
         }
-        self.kept
-            .set_direct_lease(index as usize, if kept.is_some() { view_lease } else { None });
         self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
         let kept = kept.map(|k| k.0);
         #[cfg(feature = "diagnostics")]
@@ -4226,9 +4173,6 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        if resource.is_none() {
-            self.kept.set_direct_lease(index as usize, None);
-        }
         #[cfg(feature = "diagnostics")]
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
@@ -4266,7 +4210,6 @@ impl HostHeap {
             return None;
         }
         self.keep_shown(index, buffer);
-        self.kept.set_direct_lease(index as usize, None);
         Some(())
     }
 
@@ -4339,7 +4282,6 @@ impl HostHeap {
         };
         self.set_shift(index, 0);
         self.keep_shown(index, buffer);
-        self.kept.set_direct_lease(index as usize, None);
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
@@ -4349,7 +4291,6 @@ impl HostHeap {
     pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         self.raw_uav_at_held(index, buffer, offset, len);
         self.keep_shown(index, buffer);
-        self.kept.set_direct_lease(index as usize, None);
     }
 
     /// As [`Self::raw_uav_at`], for a list's dynamic slot whose `buffer` is
@@ -5691,7 +5632,6 @@ impl HostHeap {
             }
             // With the bytes a raw buffer view begins early by.
             let mut shown: Option<Arc<Shadow>> = None;
-            let mut view_lease: Option<Arc<crate::directslab::DirectLease>> = None;
             let mut failure: Option<BufferFailure> = None;
             let mut paging = PagingAttempt { nonblocking: retry.is_some(), ..Default::default() };
             let kept = if later {
@@ -5741,19 +5681,16 @@ impl HostHeap {
                     .or_else(|| pick.as_ref().and_then(|p| p.watch))
                     .and_then(|w| w.extent);
                 let mut local_shadow = None;
-                let (res, lease) = crate::directslab::capture_view_lease(|| {
-                    make_with_shadow_ext(
-                        resolved_retry.as_deref().unwrap_or(&view),
-                        self.cpu(phys),
-                        extent,
-                        selected.take(),
-                        Some(&mut local_shadow),
-                        &mut failure,
-                        !self.sampler,
-                        &mut paging,
-                    )
-                });
-                view_lease = lease;
+                let res = make_with_shadow_ext(
+                    resolved_retry.as_deref().unwrap_or(&view),
+                    self.cpu(phys),
+                    extent,
+                    selected.take(),
+                    Some(&mut local_shadow),
+                    &mut failure,
+                    !self.sampler,
+                    &mut paging,
+                );
                 if let Some(slot) = out_shadow.as_deref_mut() {
                     if let Some((ref found, _)) = local_shadow {
                         shown = Some(Arc::clone(found));
@@ -5838,8 +5775,6 @@ impl HostHeap {
                         }
                     }
                 }
-                self.kept
-                    .set_direct_lease(phys as usize, if pinned_resource { view_lease } else { None });
                 if let Some(k) = self.sweep_kind.get(index as usize) {
                     k.store(
                         if pinned_resource { null_kind_for(&view) } else { NULL_KIND_OTHER },
@@ -6102,14 +6037,8 @@ impl HostHeap {
         );
         if !skip_keep_none {
             match (event.map(|(t, _)| t), stand_in) {
-                (Some(t), _) => {
-                    self.keep_shown(phys, t);
-                    self.kept.set_direct_lease(phys as usize, None);
-                }
-                (None, Some(t)) => {
-                    self.keep_shown(phys, t);
-                    self.kept.set_direct_lease(phys as usize, None);
-                }
+                (Some(t), _) => self.keep_shown(phys, t),
+                (None, Some(t)) => self.keep_shown(phys, t),
                 (None, None) => self.keep(phys, None),
             }
         }
@@ -6897,7 +6826,7 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
 /// Bytes a typed buffer view reaches past the last element the title gave it,
 /// within its host copy (`elements_inside` still bounds it there; fixes fog
 /// ray-tile list sky squares on camera turns, larpcity #5522).
-use crate::directslab::VIEW_SLACK;
+const VIEW_SLACK: u64 = 4096;
 
 /// `count` elements of `element` bytes, plus [`VIEW_SLACK`] bytes more.
 fn with_slack(count: u32, element: u64) -> u32 {
@@ -7330,9 +7259,6 @@ fn buffer_srv_on(
                     D3D12_BUFFER_SRV_FLAG_NONE,
                     at,
                 ) {
-                    if let Some(lease) = shadow.direct_lease() {
-                        crate::directslab::note_view_lease(lease);
-                    }
                     #[cfg(feature = "diagnostics")]
                     made_how(
                         false,
@@ -7429,11 +7355,6 @@ fn buffer_srv_on(
         left_null(why, false, address, len, element, first);
         null_buffer(why);
         return Err(BufferFailure::Refused);
-    }
-    if on_grid.is_none()
-        && let Some(lease) = shadow.direct_lease()
-    {
-        crate::directslab::note_view_lease(lease);
     }
     #[cfg(feature = "diagnostics")]
     made_how(
@@ -7597,9 +7518,6 @@ fn buffer_uav(
         host.device
             .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
     };
-    if let Some(lease) = shadow.direct_lease() {
-        crate::directslab::note_view_lease(lease);
-    }
     crate::shows::wrote(at, Some(&shadow.buffer), "as an unordered buffer view");
     #[cfg(feature = "diagnostics")]
     made_how(
@@ -8054,9 +7972,6 @@ fn make_with_shadow_ext(
             };
             // SAFETY: a slot of our heap; the range lies in the host copy.
             unsafe { device.CreateConstantBufferView(Some(&desc), at) };
-            if let Some(lease) = shadow.direct_lease() {
-                crate::directslab::note_view_lease(lease);
-            }
             crate::shows::wrote(at, Some(&shadow.buffer), "as a constant view");
             let kept = if out_shadow.is_some() {
                 None
