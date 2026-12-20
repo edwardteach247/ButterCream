@@ -123,6 +123,7 @@ pub mod host;
 pub mod hpairs;
 mod interphigh;
 mod join;
+pub mod legacy;
 mod levers;
 mod lower;
 mod made;
@@ -3416,6 +3417,9 @@ fn emit_program(
     };
     let pixel = native.stage == HwStage::Ps;
     let mut inputs = sig(FourCC::ISG1)?;
+    if pixel && legacy::bary::drops_barycentrics() {
+        inputs.retain(|e| e.kind != 28);
+    }
     let mut outputs = sig(FourCC::OSG1)?;
     // Interpolation as the console container's PSV0 declares it, falling back
     // to DXC's defaults when no PSV0 is present; pixel inputs that are read

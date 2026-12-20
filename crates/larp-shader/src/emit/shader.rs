@@ -542,6 +542,10 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
+    /// Extra raw SRVs/UAVs in dedicated non-`ROOT_CBV_SPACE` spaces (e.g. `space2` for
+    /// `legacy::mesh_expand` scratch buffers; empty on 100% of native shaders).
+    extra_srvs: Vec<(u32, u8, V)>,
+    extra_uavs: Vec<(u32, u8, V)>,
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
@@ -661,6 +665,8 @@ impl Shader {
             layer_cbv: None,
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            extra_srvs: Vec::new(),
+            extra_uavs: Vec::new(),
             flags: 0,
             ordered_views: false,
             force_nonuniform: super::lower::heap_nonuniform_here(),
@@ -1057,6 +1063,42 @@ impl Shader {
                 ..super::StoreProvenance::no_stores()
             },
         );
+        h
+    }
+
+    /// Raw SRV handle `t<slot>` in an explicit register `space` (used by `legacy::mesh_expand`
+    /// for `t0, space2`). Empty on native shaders.
+    pub(crate) fn raw_srv_handle_in_space(&mut self, space: u32, slot: u8) -> V {
+        if let Some(&(_, _, h)) = self.extra_srvs.iter().find(|r| r.0 == space && r.1 == slot) {
+            return h;
+        }
+        let r = self.m.i32(u32::from(slot));
+        let bind = [r, r, self.m.i32(space), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
+        let h = self.annotate(block, h, 11, 0);
+        self.flags |= flags::RAW_BUFFERS;
+        self.extra_srvs.push((space, slot, h));
+        h
+    }
+
+    /// Raw UAV handle `u<slot>` in an explicit register `space` (used by `legacy::mesh_expand`
+    /// for `u0`/`u1, space2`). Empty on native shaders.
+    pub(crate) fn raw_uav_handle_in_space(&mut self, space: u32, slot: u8) -> V {
+        if let Some(&(_, _, h)) = self.extra_uavs.iter().find(|r| r.0 == space && r.1 == slot) {
+            return h;
+        }
+        let r = self.m.i32(u32::from(slot));
+        let bind = [r, r, self.m.i32(space), self.m.i8(1)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
+        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        self.flags |= flags::RAW_BUFFERS;
+        self.extra_uavs.push((space, slot, h));
         h
     }
 
@@ -1740,14 +1782,15 @@ impl Shader {
                 cbvs = Some(self.m.md_node(cbv_list));
             }
             let mut srvs = None;
-            if !self.root_srvs.is_empty() {
+            if !self.root_srvs.is_empty() || !self.extra_srvs.is_empty() {
                 let ty = self
                     .m
                     .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
                 let p = self.m.ptr(ty);
                 let u = self.m.undef(p);
                 let mut list = Vec::new();
-                for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
+                let mut srv_id = 0u32;
+                for (slot, _) in self.root_srvs.clone() {
                     // A host ray-tracing structure (`crate::emit::sites`): shape 16, its element
                     // type (tag 0) i32 (4), as the HLSL compiler declares one.
                     let rtas = super::sites::is_rtas_slot(slot);
@@ -1760,7 +1803,7 @@ impl Shader {
                         (u, 11, None)
                     };
                     let ops = vec![
-                        Some(i32c(&mut self, n as u32)),
+                        Some(i32c(&mut self, srv_id)),
                         Some(self.m.md_value(u)),
                         Some(empty),
                         Some(i32c(&mut self, ROOT_CBV_SPACE)),
@@ -1770,6 +1813,7 @@ impl Shader {
                         Some(i32c(&mut self, 0)),
                         extra,
                     ];
+                    srv_id += 1;
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 4,
@@ -1778,10 +1822,31 @@ impl Shader {
                         dxil_kind: shape,
                     });
                 }
+                for (space, slot, _) in self.extra_srvs.clone() {
+                    let ops = vec![
+                        Some(i32c(&mut self, srv_id)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, space)),
+                        Some(i32c(&mut self, u32::from(slot))),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, 11)),
+                        Some(i32c(&mut self, 0)),
+                        None,
+                    ];
+                    srv_id += 1;
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        kind: 4,
+                        space,
+                        register: u32::from(slot),
+                        dxil_kind: 11,
+                    });
+                }
                 srvs = Some(self.m.md_node(list));
             }
             let mut uavs = None;
-            if !self.root_uavs.is_empty() {
+            if !self.root_uavs.is_empty() || !self.extra_uavs.is_empty() {
                 let ty = self
                     .m
                     .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
@@ -1790,12 +1855,13 @@ impl Shader {
                 let no = self.m.bool(false);
                 let no = self.m.md_value(no);
                 let mut list = Vec::new();
-                for (n, (slot, _)) in self.root_uavs.clone().into_iter().enumerate() {
+                let mut uav_id = 0u32;
+                for (slot, _) in self.root_uavs.clone() {
                     // Id, variable, name, space, lower bound, range size,
                     // shape (11: raw buffer), globally coherent, counter,
                     // rasterizer ordered, no extra properties.
                     let ops = vec![
-                        Some(i32c(&mut self, n as u32)),
+                        Some(i32c(&mut self, uav_id)),
                         Some(self.m.md_value(u)),
                         Some(empty),
                         Some(i32c(&mut self, ROOT_CBV_SPACE)),
@@ -1807,10 +1873,34 @@ impl Shader {
                         Some(no),
                         None,
                     ];
+                    uav_id += 1;
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 7,
                         space: ROOT_CBV_SPACE,
+                        register: u32::from(slot),
+                        dxil_kind: 11,
+                    });
+                }
+                for (space, slot, _) in self.extra_uavs.clone() {
+                    let ops = vec![
+                        Some(i32c(&mut self, uav_id)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, space)),
+                        Some(i32c(&mut self, u32::from(slot))),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, 11)),
+                        Some(no),
+                        Some(no),
+                        Some(no),
+                        None,
+                    ];
+                    uav_id += 1;
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        kind: 7,
+                        space,
                         register: u32::from(slot),
                         dxil_kind: 11,
                     });
