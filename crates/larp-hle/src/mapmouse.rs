@@ -1257,8 +1257,11 @@ mod tests {
         assert!(d[0].abs() < 1e-3 && (d[1] - 10.0).abs() < 1e-3);
     }
 
+    static MAPMOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn handler_switch_clears_cursor_and_rejects_stale_generation_and_getter() {
+        let _guard = lock(&MAPMOUSE_TEST_LOCK);
         #[repr(align(16))]
         struct Cam([u8; 0x480]);
         let mut cam = Cam([0; 0x480]);
@@ -1328,6 +1331,7 @@ mod tests {
 
     #[test]
     fn map_toggle_and_kb_return_guards_respect_phone_menu_and_text_input() {
+        let _guard = lock(&MAPMOUSE_TEST_LOCK);
         assert!(can_toggle_world_map(false, false, false, false));
         assert!(can_toggle_world_map(true, false, false, false));
         assert!(can_toggle_world_map(true, true, false, false));
