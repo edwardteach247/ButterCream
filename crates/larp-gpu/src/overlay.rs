@@ -182,6 +182,14 @@ fn take_away(place: Place) {
     SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
 }
 
+/// Whether the middle F10 settings menu (`Place::Middle`) is currently visible.
+/// Strictly excludes the F9 corner performance overlay (`Place::Corner`) and
+/// top status toasts (`Place::Top`) so FG stays active during corner HUD display.
+#[inline]
+pub(crate) fn menu_shown() -> bool {
+    SLOTS[Place::Middle as usize].shown.load(Ordering::Acquire)
+}
+
 /// Shows `panel` in the middle from the next present on, in place of the
 /// one shown there.
 pub fn show(panel: Panel) {
