@@ -119,6 +119,10 @@ pub unsafe fn install(base: usize, info: &larp_pe::ImageInfo) {
             "zeroing: installed Intel !has_clzero() 5-loop detour at 0x4E8_AA10 (W8C-4)"
         );
     }
+    // W14A-8 (`02-larpcity #428` `75e9118a3`): patch all remaining `clzero` loops
+    // to plain stores with chained `RtlAddFunctionTable` unwind data on Intel CPUs.
+    // SAFETY: mapped image before title execution; `0x4E8_AA10` already detoured above.
+    unsafe { larp_loader::zeroloops::install(base, info) };
 }
 
 #[cfg(test)]

@@ -421,14 +421,75 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     (room.saturating_sub(DISCRETE_REST) & !0xFFFF).max(AUTO_FLOOR)
 }
 
+/// Floor margin kept above live title pool use when shrinking the elastic
+/// streaming budget (`W14A-10`, clean-room from `#417`/`#461` & `42-yotikz`
+/// issue #11: the title's tile heap asserts when `used > budget`).
+const POOL_MARGIN: u64 = 192 << 20;
+
+/// Computes all ten stream category budgets together (`02-larpcity #417` + `#461`):
+/// - Categories `<= SMALL_CATEGORY` (64 MiB) stay intact whenever `kept <= asked`
+///   (exact equality preserved per `#461`).
+/// - Larger categories scale proportionally to `asked / own` (and further down
+///   to `asked - kept` if needed so total never exceeds `asked`).
+/// - Preserves ButterCreme's non-texture (`index != 0`) 62% floor whenever room
+///   allows without pushing the sum past `asked`.
+/// - When `kept > asked`, scales all categories proportionally as before.
+fn category_budgets(title: [u64; CATEGORIES], asked: u64, own: u64) -> [u64; CATEGORIES] {
+    if own == 0 {
+        return title;
+    }
+    let ratio = |c: u64, to: u64, from: u64| {
+        (u128::from(c) * u128::from(to) / u128::from(from)) as u64
+    };
+    let kept = title
+        .iter()
+        .filter(|&&c| c <= SMALL_CATEGORY)
+        .fold(0u64, |s, &c| s.saturating_add(c));
+    let large = title
+        .iter()
+        .filter(|&&c| c > SMALL_CATEGORY)
+        .fold(0u64, |s, &c| s.saturating_add(c));
+    // Exact fit (`kept == asked`) keeps small categories intact and zeroes large ones (`#461`).
+    if kept > asked {
+        return title.map(|c| ratio(c, asked, own) & !0xFFFF);
+    }
+    let avail = asked - kept;
+    if large == 0 {
+        return title;
+    }
+    let (to, from) = if ratio(large, asked, own) <= avail {
+        (asked, own)
+    } else {
+        (avail, large)
+    };
+    let mut out = title.map(|c| {
+        if c <= SMALL_CATEGORY {
+            c
+        } else {
+            ratio(c, to, from) & !0xFFFF
+        }
+    });
+    // Preserve non-texture 62% floor only while the total remains <= `asked`.
+    let mut sum = out.iter().fold(0u64, |s, &c| s.saturating_add(c));
+    for i in 1..CATEGORIES {
+        if title[i] > SMALL_CATEGORY {
+            let floor_62 = ((u128::from(title[i]) * 62 / 100) as u64) & !0xFFFF;
+            let want = floor_62.min(title[i]);
+            if want > out[i] && sum.saturating_add(want - out[i]) <= asked {
+                sum += want - out[i];
+                out[i] = want;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
 fn category_budget(index: usize, cat: u64, asked: u64, own: u64) -> u64 {
     if cat <= SMALL_CATEGORY {
         cat.min(asked)
     } else {
         let mut scaled = ((u128::from(cat) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
-        // Protect non-texture categories (geometry/vehicles/buildings/map) at >= 62%
-        // native budget on small-VRAM cards (`35-shadder e138276`) so world geometry
-        // and the pause map don't pop out while category 0 (textures) thins first.
         if index != 0 {
             let floor_62 = ((u128::from(cat) * 62 / 100) as u64) & !0xFFFF;
             scaled = scaled.max(floor_62).min(cat);
@@ -526,18 +587,18 @@ fn lower_budget(arena_len: u64) {
         }
         return;
     }
+    let at = |i: usize| (t.categories + i * 8) as *mut u64;
+    // SAFETY: the title's ten budgets, eight bytes each, in its mapped
+    // image; its init thread is in the pager's init and nothing reads
+    // them before a hand-out.
+    let titles: [u64; CATEGORIES] = std::array::from_fn(|i| unsafe { at(i).read_volatile() });
+    let lowered = category_budgets(titles, asked, own);
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
-        let at = (t.categories + i * 8) as *mut u64;
-        // SAFETY: the title's ten budgets, eight bytes each, in its mapped
-        // image; its init thread is in the pager's init and nothing reads
-        // them before a hand-out.
-        unsafe {
-            c[0] = at.read_volatile();
-            c[1] = category_budget(i, c[0], asked, own);
-            if c[1] != c[0] {
-                at.write_volatile(c[1]);
-            }
+        *c = [titles[i], lowered[i]];
+        if c[1] != c[0] {
+            // SAFETY: as above.
+            unsafe { at(i).write_volatile(c[1]) };
         }
     }
     BUDGET_FROM.store(from, Relaxed);
@@ -667,10 +728,188 @@ pub(crate) fn decommit_geometry_enabled() -> bool {
     })
 }
 
+/// A recommit of a soft-decommitted placed page refused by Windows (`#407`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CommitRefused {
+    at: usize,
+    os_error: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitPause {
+    Spin,
+    Yield,
+    Sleep,
+}
+
+const WAIT_SPINS: u32 = 64;
+const WAIT_YIELDS: u32 = 64;
+const PLACED_COMMIT_RETRIES: usize = 3;
+
+const fn pause_for(look: u32) -> WaitPause {
+    if look < WAIT_SPINS {
+        WaitPause::Spin
+    } else if look < WAIT_SPINS + WAIT_YIELDS {
+        WaitPause::Yield
+    } else {
+        WaitPause::Sleep
+    }
+}
+
+struct PageWait {
+    looks: u32,
+}
+
+impl PageWait {
+    const fn new() -> Self {
+        Self { looks: 0 }
+    }
+
+    fn next(&mut self) -> WaitPause {
+        let pause = pause_for(self.looks);
+        self.looks = self.looks.saturating_add(1);
+        pause
+    }
+}
+
+/// Safe in the vectored handler: zero locks, zero allocations (`#407`).
+fn os_pause(pause: WaitPause) {
+    match pause {
+        WaitPause::Spin => std::hint::spin_loop(),
+        WaitPause::Yield => std::thread::yield_now(),
+        // SAFETY: plain Sleep(1) touches no runtime memory.
+        WaitPause::Sleep => unsafe { windows_sys::Win32::System::Threading::Sleep(1) },
+    }
+}
+
+fn retry_at_commit_limit<T, E>(
+    mut attempt: impl FnMut() -> Result<T, E>,
+    code: impl Fn(&E) -> Option<i32>,
+    mut wait: impl FnMut(),
+) -> Result<T, E> {
+    let mut result = attempt();
+    for _ in 0..PLACED_COMMIT_RETRIES {
+        match &result {
+            Err(error) if larp_core::commit::is_commitment_limit_code(code(error)) => {}
+            _ => break,
+        }
+        wait();
+        result = attempt();
+    }
+    result
+}
+
+struct PlacedRefusals {
+    count: AtomicU64,
+    first: Mutex<Option<CommitRefused>>,
+}
+
+impl PlacedRefusals {
+    const fn new() -> Self {
+        Self { count: AtomicU64::new(0), first: Mutex::new(None) }
+    }
+
+    /// Never blocks: a VEH caller hitting contention only increments `count`.
+    fn note(&self, refused: CommitRefused) -> u64 {
+        match self.first.try_lock() {
+            Ok(mut first) => {
+                first.get_or_insert(refused);
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                e.into_inner().get_or_insert(refused);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        self.count.fetch_add(1, Relaxed).saturating_add(1)
+    }
+
+    fn count(&self) -> u64 {
+        self.count.load(Relaxed)
+    }
+
+    fn first(&self) -> Option<CommitRefused> {
+        *self.first.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+static PLACED_REFUSALS: PlacedRefusals = PlacedRefusals::new();
+static PLACED_REFUSAL_SAID: AtomicBool = AtomicBool::new(false);
+
+fn placed_commit_refused(refused: CommitRefused, len: usize) {
+    PLACED_REFUSALS.note(refused);
+    larp_core::commit::record_failure(larp_core::commit::Subsystem::Pager, refused.at, len, refused.os_error);
+}
+
+fn say_placed_refusal() {
+    if PLACED_REFUSALS.count() == 0 || PLACED_REFUSAL_SAID.load(Relaxed) {
+        return;
+    }
+    let Some(first) = PLACED_REFUSALS.first() else {
+        return;
+    };
+    if PLACED_REFUSAL_SAID.swap(true, Relaxed) {
+        return;
+    }
+    let at_limit = larp_core::commit::is_commitment_limit_code(Some(first.os_error));
+    let figures = larp_core::commit::system_commit_mib();
+    tracing::error!(
+        at = format_args!("{:#x}", first.at),
+        error = std::io::Error::from_raw_os_error(first.os_error).to_string(),
+        committed_mib = figures.map(|f| f.committed_mib),
+        limit_mib = figures.map(|f| f.limit_mib),
+        "streamed memory: Windows refused to recommit a soft-decommitted placed page{} (said once; count on placed-page line)",
+        if at_limit {
+            ". Close other applications, free disk space on the page file drive, or increase the Windows paging file size"
+        } else {
+            ""
+        }
+    );
+}
+
+#[inline]
+fn is_commit_oom_win32(code: i32) -> bool {
+    matches!(code, 8 | 14 | 1455)
+}
+
+fn commit_oom_retry_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_COMMIT_OOM_RETRY").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        )
+    })
+}
+
+/// Strictly lock-free CPU-side commit reclaim for `WL-A9` (`66-native-runtime-amd` `c3433d88`).
+/// Never acquires `pager`, `cardmem`, or `STATE` locks.
+fn reclaim_cpu_commit_lockfree() {
+    #[cfg(feature = "mimalloc")]
+    {
+        unsafe extern "C" {
+            fn mi_collect(force: bool);
+        }
+        // SAFETY: mimalloc's `mi_collect` is thread-safe and touches no runtime lock.
+        unsafe { mi_collect(true) };
+    }
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
+    // SAFETY: compacting the process heap takes no runtime lock.
+    unsafe {
+        let h = GetProcessHeap();
+        if !h.is_null() {
+            let _ = HeapCompact(h, 0);
+        }
+    }
+}
+
+static ARENA_COMMIT_OOM_RETRIES: AtomicU64 = AtomicU64::new(0);
+static ARENA_COMMIT_OOM_RECOVERED: AtomicU64 = AtomicU64::new(0);
+static ARENA_COMMIT_OOM_FAILED: AtomicU64 = AtomicU64::new(0);
+
 fn install_soft_decommit_veh() {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+        use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, GetLastError, NTSTATUS};
         use windows_sys::Win32::System::Diagnostics::Debug::{
             AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
         };
@@ -709,9 +948,21 @@ fn install_soft_decommit_veh() {
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             let page_addr = at & !4095usize;
-            // SAFETY: inside our live arena reservation.
-            let done = unsafe { VirtualAlloc(page_addr as *const _, 4096, MEM_COMMIT, PAGE_READWRITE) };
-            if done.is_null() {
+            let mut wait = PageWait::new();
+            let committed = retry_at_commit_limit(
+                || {
+                    // SAFETY: inside our live arena reservation.
+                    if unsafe { VirtualAlloc(page_addr as *const _, 4096, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+                        Err(unsafe { GetLastError() as i32 })
+                    } else {
+                        Ok(())
+                    }
+                },
+                |&code| Some(code),
+                || os_pause(wait.next()),
+            );
+            if let Err(os_error) = committed {
+                placed_commit_refused(CommitRefused { at: page_addr, os_error }, 4096);
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             sm.meta[p64].fetch_and(!bit, Ordering::Release);
@@ -917,12 +1168,26 @@ fn ensure_small_slots_committed(page: u32, slot: u32, n: u32) {
             rem &= !run_mask;
             let addr = sm.base + p64 * PAGE + (s as usize) * 4096;
             let bytes = (run as usize) * 4096;
-            // SAFETY: inside live arena reservation; serialized under `PAGE_LOCKS`.
-            let done = unsafe { VirtualAlloc(addr as *const _, bytes, MEM_COMMIT, PAGE_READWRITE) };
-            if !done.is_null() {
-                COMMITTED.fetch_add(bytes as u64, Relaxed);
-                SOFT_DECOMMIT_BYTES.fetch_sub(bytes as u64, Relaxed);
+            let mut wait = PageWait::new();
+            let committed = retry_at_commit_limit(
+                || {
+                    // SAFETY: inside live arena reservation; serialized under `PAGE_LOCKS`.
+                    if unsafe { VirtualAlloc(addr as *const _, bytes, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+                        Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |&code| Some(code),
+                || os_pause(wait.next()),
+            );
+            if let Err(os_error) = committed {
+                placed_commit_refused(CommitRefused { at: addr, os_error }, bytes);
+                say_placed_refusal();
+                continue;
             }
+            COMMITTED.fetch_add(bytes as u64, Relaxed);
+            SOFT_DECOMMIT_BYTES.fetch_sub(bytes as u64, Relaxed);
         }
     }
     let remaining_soft = (prev & SOFT_SUB_MASK) & !mask;
@@ -1157,7 +1422,9 @@ fn elastic_next(
     }
     if card > target {
         *calm = *calm + 1;
-        let floor = base.max(used.div_ceil(ELASTIC_STEP).saturating_mul(ELASTIC_STEP));
+        let floor = base
+            .max(used.saturating_add(POOL_MARGIN).div_ceil(ELASTIC_STEP).saturating_mul(ELASTIC_STEP))
+            .min(most);
         if current > floor {
             return Some(current.saturating_sub(ELASTIC_STEP).max(floor));
         }
@@ -1172,7 +1439,9 @@ fn elastic_next(
         return None;
     }
     *cool = 0;
-    let floor = base.max(used.div_ceil(ELASTIC_STEP).saturating_mul(ELASTIC_STEP));
+    let floor = base
+        .max(used.saturating_add(POOL_MARGIN).div_ceil(ELASTIC_STEP).saturating_mul(ELASTIC_STEP))
+        .min(most);
     (current > floor).then(|| current.saturating_sub(ELASTIC_STEP).max(floor))
 }
 
@@ -1187,9 +1456,10 @@ fn rescale_large_categories(
     if own_pool == 0 {
         return;
     }
+    let next = category_budgets(*orig, target_pool, own_pool);
     for i in 0..CATEGORIES {
         if orig[i] >= ELASTIC_CATEGORY_MIN {
-            dst[i] = category_budget(i, orig[i], target_pool, own_pool);
+            dst[i] = next[i];
         }
     }
 }
@@ -2549,10 +2819,30 @@ impl State {
         let Some(len) = (pages as usize).checked_mul(PAGE) else { return Err(false) };
         let started = std::time::Instant::now();
         // SAFETY: inside the arena's reservation, which is ours.
-        let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
+        let mut done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
+        let mut err = if done.is_null() {
+            Some(std::io::Error::last_os_error())
+        } else {
+            None
+        };
+        if let Some(ref first_err) = err
+            && commit_oom_retry_on()
+            && is_commit_oom_win32(first_err.raw_os_error().unwrap_or(0))
+        {
+            ARENA_COMMIT_OOM_RETRIES.fetch_add(1, Relaxed);
+            reclaim_cpu_commit_lockfree();
+            // SAFETY: same arena reservation; retry once after lock-free CPU reclaim.
+            done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
+            if done.is_null() {
+                ARENA_COMMIT_OOM_FAILED.fetch_add(1, Relaxed);
+                err = Some(std::io::Error::last_os_error());
+            } else {
+                ARENA_COMMIT_OOM_RECOVERED.fetch_add(1, Relaxed);
+                err = None;
+            }
+        }
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
-        if done.is_null() {
-            let err = std::io::Error::last_os_error();
+        if let Some(err) = err {
             let raw = err.raw_os_error().unwrap_or(0);
             let commit_limit = larp_core::commit::is_commitment_limit(&err);
             if commit_limit {
@@ -3206,26 +3496,55 @@ fn rebase_refusal_spin(kind: RefusalKind, gen_before_wake: u64) {
     });
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefusalAction {
+    None,
+    Yield,
+    MicroSleep,
+}
+
+/// Progressive refusal backoff (`89-larp-antigravity bc71dfb` + `#6659`).
+/// Yields every 16th refusal while climbing, and sleeps 250 us every 64th refusal
+/// once at budget (BC raises Windows timer resolution to 0.5 ms via `NtSetTimerResolution`).
+fn refusal_action(consecutive: u32, enabled: bool, at_budget: bool) -> RefusalAction {
+    if !enabled || consecutive == 0 {
+        return RefusalAction::None;
+    }
+    if consecutive >= 64 && consecutive % 64 == 0 && at_budget {
+        RefusalAction::MicroSleep
+    } else if consecutive >= REFUSAL_SPIN_THRESHOLD && consecutive % 16 == 0 {
+        RefusalAction::Yield
+    } else {
+        RefusalAction::None
+    }
+}
+
+fn pager_yield_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_PAGER_YIELD").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        )
+    })
+}
+
 fn backoff_refusal(kind: RefusalKind) {
     let epoch = kind.epoch();
     let idx = kind.spin_index();
-    let should_wait = REFUSAL_SPIN.with(|cell| {
+    let streak = REFUSAL_SPIN.with(|cell| {
         let mut spins = cell.borrow_mut();
         let spin = &mut spins[idx];
         if spin.streak == 0 || spin.epoch != epoch {
             spin.epoch = epoch;
             spin.streak = 1;
-            false
         } else {
             spin.streak = spin.streak.saturating_add(1);
-            spin.streak > REFUSAL_SPIN_THRESHOLD
         }
+        spin.streak
     });
     REFUSAL_SPIN_ACTIVE.set(true);
-    if should_wait {
-        // W8A-5 (#6659 + Mangrove VIr): Yield immediately on refusal streak instead of
-        // parking in a 1 ms condvar sleep (cuts 4.0 s streaming refusal stalls to ~0.07 s);
-        // `LARP_REFUSAL_PARK=1` opts back into condvar parking.
+    if streak > REFUSAL_SPIN_THRESHOLD {
         static REFUSAL_PARK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let park = *REFUSAL_PARK.get_or_init(|| {
             std::env::var("LARP_REFUSAL_PARK")
@@ -3234,9 +3553,14 @@ fn backoff_refusal(kind: RefusalKind) {
         });
         if park {
             kind.wait_timeout(epoch, REFUSAL_BACKOFF);
-        } else {
-            std::thread::yield_now();
+            return;
         }
+    }
+    let at_budget = matches!(kind, RefusalKind::Budget);
+    match refusal_action(streak, pager_yield_enabled(), at_budget) {
+        RefusalAction::Yield => std::thread::yield_now(),
+        RefusalAction::MicroSleep => std::thread::sleep(Duration::from_micros(250)),
+        RefusalAction::None => {}
     }
 }
 
@@ -3724,6 +4048,7 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
+    say_placed_refusal();
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
     let (counted, resting, resting_small, warm_mb) = state().as_ref().map_or((0, 0, 0, 0.0), |s| {
         (s.counted, s.resting.len(), s.resting_small.len(), s.warm.bytes as f64 / (1 << 20) as f64)
@@ -3848,6 +4173,49 @@ mod tests {
         assert_eq!(category_budget(0, 64 * MIB, 2500 * MIB, 5000 * MIB), 64 * MIB);
         assert_eq!(category_budget(0, 100 * MIB, 2500 * MIB, 5000 * MIB), 50 * MIB);
         assert_eq!(category_budget(1, 100 * MIB, 2500 * MIB, 5000 * MIB), 62 * MIB);
+
+        // `W14A-10` (`02-larpcity #417` + `#461`): `category_budgets` keeps small categories
+        // intact even at exact equality (`kept == asked`) and bounds total <= `asked`.
+        let sx = [1029, 96, 100, 80, 100, 64, 8, 64, 1, 0].map(|c| c * MIB);
+        let small_total: u64 = sx[5..].iter().sum();
+        let exact = category_budgets(sx, small_total, 3977 * MIB);
+        assert_eq!(exact[5..], sx[5..]);
+        assert!(exact[..5].iter().all(|&c| c == 0));
+        assert_eq!(exact.iter().sum::<u64>(), small_total);
+        let tiny = category_budgets(sx, 100 * MIB, 3977 * MIB);
+        assert!(tiny.iter().sum::<u64>() <= 100 * MIB);
+        assert_eq!(tiny[5], ((64 * MIB as u128 * 100 / 3977) as u64) & !0xFFFF);
+        let mid = category_budgets(sx, 2000 * MIB, 3977 * MIB);
+        assert_eq!(mid[5..], sx[5..]);
+        assert!(mid.iter().sum::<u64>() <= 2000 * MIB);
+
+        // `W14A-11` (`02-larpcity #407` + `89-larp-antigravity bc71dfb`).
+        let mut wait = PageWait::new();
+        let seq: Vec<WaitPause> = (0..140).map(|_| wait.next()).collect();
+        assert!(seq[..64].iter().all(|&p| p == WaitPause::Spin));
+        assert!(seq[64..128].iter().all(|&p| p == WaitPause::Yield));
+        assert!(seq[128..].iter().all(|&p| p == WaitPause::Sleep));
+        assert_eq!(refusal_action(15, true, true), RefusalAction::None);
+        assert_eq!(refusal_action(16, true, true), RefusalAction::Yield);
+        assert_eq!(refusal_action(64, true, true), RefusalAction::MicroSleep);
+        assert_eq!(refusal_action(64, true, false), RefusalAction::Yield);
+        assert_eq!(refusal_action(64, false, true), RefusalAction::None);
+        let mut tries = 0;
+        let ok = retry_at_commit_limit(
+            || {
+                tries += 1;
+                if tries < 3 { Err(1455i32) } else { Ok(tries) }
+            },
+            |&c| Some(c),
+            || {},
+        );
+        assert_eq!((ok, tries), (Ok(3), 3));
+        assert_eq!(POOL_MARGIN, 192 << 20);
+        // `elastic_next` never shrinks below `used + POOL_MARGIN` (rounded up, capped at `most`).
+        let mut calm = ELASTIC_CALM as u64;
+        let mut cool = ELASTIC_SHRINK_EVERY as u64;
+        let shrunk = elastic_next(3200 * MIB, 2400 * MIB, 4000 * MIB, 2800 * MIB, false, 100, 1000, &mut calm, &mut cool);
+        assert!(shrunk.is_none_or(|n| n >= 2800 * MIB + POOL_MARGIN));
     }
 
     #[test]

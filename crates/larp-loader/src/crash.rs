@@ -1478,9 +1478,16 @@ pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mu
     }
 }
 
-/// `module+rva`, or the bare address.
+/// `module+rva`, the title loop a stub of `crate::zeroloops` stands for, or
+/// the bare address.
 pub fn locate(address: usize) -> String {
-    module_of(address).unwrap_or_else(|| format!("{address:#x}"))
+    module_of(address)
+        .or_else(|| {
+            let site = crate::zeroloops::stub_site(address)?;
+            let loop_at = module_of(site).unwrap_or_else(|| format!("{site:#x}"));
+            Some(format!("{address:#x} (zero-loop stub for {loop_at})"))
+        })
+        .unwrap_or_else(|| format!("{address:#x}"))
 }
 
 static MANUAL_MODULES: std::sync::Mutex<Vec<(usize, usize, String)>> = std::sync::Mutex::new(Vec::new());
