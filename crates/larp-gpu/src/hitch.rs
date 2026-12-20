@@ -366,9 +366,157 @@ pub(crate) fn record_extra(kind: Extra, us: u64, arg: u64) {
     }
 }
 
+// DStorage sub-phase hitch breakdown (`WL-E7`, strictly gated on `enabled()`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DstoragePhase {
+    Read,
+    Decode,
+    Write,
+    MipsLanded,
+}
+
+static DSTORAGE_PHASE_US: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static DSTORAGE_MAX_WAIT_US: AtomicU64 = AtomicU64::new(0);
+static DSTORAGE_REFUSALS: AtomicU64 = AtomicU64::new(0);
+static DSTORAGE_DEPTH: AtomicU64 = AtomicU64::new(0);
+static DSTORAGE_PEAK_DEPTH: AtomicU64 = AtomicU64::new(0);
+
+// Lock-free per-frame work counters (`W14E-4`, `81-bandaid` `c42c70b` schema):
+// `rt_built`, `rt_decoded`, `tex_made`, `rt_cpu_us`.
+static WORK_RT_BUILT: AtomicU64 = AtomicU64::new(0);
+static WORK_RT_DECODED: AtomicU64 = AtomicU64::new(0);
+static WORK_TEX_MADE: AtomicU64 = AtomicU64::new(0);
+static WORK_RT_CPU_US: AtomicU64 = AtomicU64::new(0);
+static LAST_FRAME_WORK: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Records elapsed microseconds for a DirectStorage sub-phase (`WL-E7`).
+#[inline]
+pub fn record_dstorage_phase(phase: DstoragePhase, us: u64) {
+    if !enabled() || us == 0 {
+        return;
+    }
+    DSTORAGE_PHASE_US[phase as usize].fetch_add(us, Relaxed);
+}
+
+/// Records current DirectStorage queue depth and updates per-frame peak depth (`WL-E7`).
+#[inline]
+pub fn record_dstorage_depth(depth: u64) {
+    if !enabled() {
+        return;
+    }
+    DSTORAGE_DEPTH.store(depth, Relaxed);
+    DSTORAGE_PEAK_DEPTH.fetch_max(depth, Relaxed);
+}
+
+/// Increments the DirectStorage refusal counter for the current frame (`WL-E7`).
+#[inline]
+pub fn record_dstorage_refusal() {
+    if !enabled() {
+        return;
+    }
+    DSTORAGE_REFUSALS.fetch_add(1, Relaxed);
+}
+
+/// Records a DirectStorage wait duration and updates per-frame max wait (`WL-E7`).
+#[inline]
+pub fn record_dstorage_wait_max(us: u64) {
+    if !enabled() || us == 0 {
+        return;
+    }
+    DSTORAGE_MAX_WAIT_US.fetch_max(us, Relaxed);
+}
+
 /// Public helper for external crates (e.g. `larp-hle` DirectStorage / xmem).
 pub fn record_dstorage_wait(us: u64, arg: u64) {
     record_extra(Extra::DstorageWait, us, arg);
+    record_dstorage_wait_max(us);
+}
+
+/// Increments per-frame ray-tracing structure build/rehydrate count (`W14E-4`).
+#[inline]
+pub fn add_rt_built(n: u64) {
+    if n != 0 {
+        WORK_RT_BUILT.fetch_add(n, Relaxed);
+    }
+}
+
+/// Increments per-frame ray-tracing index buffer decode count (`W14E-4`).
+#[inline]
+pub fn add_rt_decoded(n: u64) {
+    if n != 0 {
+        WORK_RT_DECODED.fetch_add(n, Relaxed);
+    }
+}
+
+/// Increments per-frame texture creation count (`W14E-4`).
+#[inline]
+pub fn add_tex_made(n: u64) {
+    if n != 0 {
+        WORK_TEX_MADE.fetch_add(n, Relaxed);
+    }
+}
+
+/// Adds ray-tracing builder CPU microseconds for the current frame (`W14E-4`).
+#[inline]
+pub fn add_rt_cpu_us(us: u64) {
+    if us != 0 {
+        WORK_RT_CPU_US.fetch_add(us, Relaxed);
+    }
+}
+
+/// Atomically drains `(rt_built, rt_decoded, tex_made, rt_cpu_us)` for the active frame
+/// (intended for forwarding to `larp_core::flight::set_frame_work` / flight-recorder dumps).
+#[inline]
+pub fn take_frame_work() -> (u64, u64, u64, u64) {
+    (
+        WORK_RT_BUILT.swap(0, Relaxed),
+        WORK_RT_DECODED.swap(0, Relaxed),
+        WORK_TEX_MADE.swap(0, Relaxed),
+        WORK_RT_CPU_US.swap(0, Relaxed),
+    )
+}
+
+/// Returns the most recently drained `(rt_built, rt_decoded, tex_made, rt_cpu_us)` tuple.
+#[inline]
+pub fn last_frame_work() -> (u64, u64, u64, u64) {
+    (
+        LAST_FRAME_WORK[0].load(Relaxed),
+        LAST_FRAME_WORK[1].load(Relaxed),
+        LAST_FRAME_WORK[2].load(Relaxed),
+        LAST_FRAME_WORK[3].load(Relaxed),
+    )
+}
+
+fn format_dstorage_breakdown(
+    phases: [u64; 4],
+    max_wait_us: u64,
+    peak_depth: u64,
+    refusals: u64,
+) -> Option<String> {
+    if phases == [0; 4] && max_wait_us == 0 && peak_depth == 0 && refusals == 0 {
+        return None;
+    }
+    Some(format!(
+        " ds=[read={:.1}ms,decode={:.1}ms,write={:.1}ms,mips={:.1}ms,max_w={:.1}ms,depth={peak_depth},refuse={refusals}]",
+        phases[DstoragePhase::Read as usize] as f64 / 1000.0,
+        phases[DstoragePhase::Decode as usize] as f64 / 1000.0,
+        phases[DstoragePhase::Write as usize] as f64 / 1000.0,
+        phases[DstoragePhase::MipsLanded as usize] as f64 / 1000.0,
+        max_wait_us as f64 / 1000.0,
+    ))
+}
+
+fn format_frame_work(work: (u64, u64, u64, u64)) -> Option<String> {
+    if work == (0, 0, 0, 0) {
+        return None;
+    }
+    Some(format!(
+        " work=[rt_built={},rt_decoded={},tex_made={},rt_cpu={:.2}ms]",
+        work.0,
+        work.1,
+        work.2,
+        work.3 as f64 / 1000.0,
+    ))
 }
 
 fn settle_why_name(why: usize) -> &'static str {
@@ -504,6 +652,12 @@ pub(crate) fn frame_end(dt_us: u32) -> (u64, u64) {
     crate::pipeline::on_frame_presented(dt_us);
     crate::bench_ipc::on_frame_end(now_unix_ms, world_frames);
 
+    let work = take_frame_work();
+    LAST_FRAME_WORK[0].store(work.0, Relaxed);
+    LAST_FRAME_WORK[1].store(work.1, Relaxed);
+    LAST_FRAME_WORK[2].store(work.2, Relaxed);
+    LAST_FRAME_WORK[3].store(work.3, Relaxed);
+
     if !enabled() {
         return (now_unix_ms, draws_delta);
     }
@@ -525,6 +679,15 @@ pub(crate) fn frame_end(dt_us: u32) -> (u64, u64) {
     for (i, a) in DOING_US.iter().enumerate() {
         doings[i] = a.swap(0, Relaxed);
     }
+    let ds_phases = [
+        DSTORAGE_PHASE_US[0].swap(0, Relaxed),
+        DSTORAGE_PHASE_US[1].swap(0, Relaxed),
+        DSTORAGE_PHASE_US[2].swap(0, Relaxed),
+        DSTORAGE_PHASE_US[3].swap(0, Relaxed),
+    ];
+    let ds_max_wait = DSTORAGE_MAX_WAIT_US.swap(0, Relaxed);
+    let ds_refusals = DSTORAGE_REFUSALS.swap(0, Relaxed);
+    let ds_peak_depth = DSTORAGE_PEAK_DEPTH.swap(DSTORAGE_DEPTH.load(Relaxed), Relaxed);
 
     let hitch_us = config().hitch_us;
     if hitch_us == 0 || u64::from(dt_us) < hitch_us {
@@ -594,6 +757,9 @@ pub(crate) fn frame_end(dt_us: u32) -> (u64, u64) {
             .join(",")
     };
 
+    let ds_note = format_dstorage_breakdown(ds_phases, ds_max_wait, ds_peak_depth, ds_refusals)
+        .unwrap_or_default();
+    let work_note = format_frame_work(work).unwrap_or_default();
     let [_, _, making, waiting] = crate::pipeline::host_counts();
     let frame = crate::frame::current();
     tracing::warn!(
@@ -601,7 +767,7 @@ pub(crate) fn frame_end(dt_us: u32) -> (u64, u64) {
         "hitch frame={frame} t_ms={now_unix_ms} dt_ms={dt_ms:.1} draws={draws_delta} submits={submits} \
          submit_ms={:.1} present_ms={:.1} (copy={:.1} call={:.1}) gap_ms={:.1} \
          settle={settles}/{:.1}ms({}) pso={making}/{waiting} \
-         stages=[{stages_str}] waits=[{waits_str}] other=[{other_str}]",
+         stages=[{stages_str}] waits=[{waits_str}] other=[{other_str}]{ds_note}{work_note}",
         submit_us as f64 / 1000.0,
         present_us as f64 / 1000.0,
         present_copy_us as f64 / 1000.0,
@@ -659,5 +825,41 @@ pub(crate) fn report_intervals(samples: &[(u64, u32, u64)]) {
 pub(crate) fn flush_csv_now() {
     if let Some(tx) = CSV_TX.get().and_then(Option::as_ref) {
         let _ = tx.send(Vec::new());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dstorage_breakdown_formats_non_zero_metrics_only() {
+        assert_eq!(format_dstorage_breakdown([0; 4], 0, 0, 0), None);
+        let s = format_dstorage_breakdown([1500, 2500, 500, 3000], 4000, 7, 2)
+            .expect("non-empty breakdown");
+        assert!(s.contains("read=1.5ms"));
+        assert!(s.contains("decode=2.5ms"));
+        assert!(s.contains("write=0.5ms"));
+        assert!(s.contains("mips=3.0ms"));
+        assert!(s.contains("max_w=4.0ms"));
+        assert!(s.contains("depth=7"));
+        assert!(s.contains("refuse=2"));
+    }
+
+    #[test]
+    fn frame_work_counters_accumulate_drain_and_format() {
+        let _ = take_frame_work();
+        add_rt_built(3);
+        add_rt_decoded(11);
+        add_tex_made(5);
+        add_rt_cpu_us(1250);
+        let snap = take_frame_work();
+        assert_eq!(snap, (3, 11, 5, 1250));
+        assert_eq!(take_frame_work(), (0, 0, 0, 0));
+        assert_eq!(format_frame_work((0, 0, 0, 0)), None);
+        assert_eq!(
+            format_frame_work(snap).as_deref(),
+            Some(" work=[rt_built=3,rt_decoded=11,tex_made=5,rt_cpu=1.25ms]")
+        );
     }
 }

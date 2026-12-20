@@ -13,7 +13,23 @@
 //! `build/native/bin/x64`; both redistributable) go into `D3D12\` beside
 //! `larp.exe`. vkd3d-proton reads neither export.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+
+/// Runtime selection recorded during [`choose`] before logging is initialized,
+/// emitted once via [`log_choice`] after `larp_core::logging::init()`.
+static CHOSEN: OnceLock<String> = OnceLock::new();
+
+fn describe_choice(version: u32, why: &str) -> String {
+    format!("SDK version {version} ({why})")
+}
+
+/// Logs the D3D12 runtime selected earlier by [`choose`] into `play.log`.
+pub fn log_choice() {
+    if let Some(choice) = CHOSEN.get() {
+        tracing::info!(runtime = %choice, "D3D12 runtime selected");
+    }
+}
 
 /// The version of the runtime in `D3D12\` (`D3D12_SDK_VERSION` of package
 /// 1.620.2), or what [`choose`] puts in its place before Direct3D 12 is
@@ -44,9 +60,13 @@ pub fn choose() {
         (true, _) => (os_runtime(), "LARP_AGILITY=0"),
         (false, None) => (os_runtime(), "no D3D12\\D3D12Core.dll beside larp.exe"),
         (false, Some(None)) => (os_runtime(), "D3D12\\D3D12Core.dll is no Agility SDK runtime"),
-        (false, Some(Some(620))) => return,
+        (false, Some(Some(620))) => {
+            let _ = CHOSEN.set(describe_choice(620, "bundled D3D12\\D3D12Core.dll"));
+            return;
+        }
         (false, Some(Some(v))) => (v, "the version of D3D12\\D3D12Core.dll"),
     };
+    let _ = CHOSEN.set(describe_choice(version, why));
     D3D12SDKVersion.store(version, Ordering::Relaxed);
     eprintln!("D3D12 runtime: asking Windows for SDK version {version} ({why})");
 }
@@ -155,5 +175,13 @@ mod tests {
     fn a_file_that_is_no_pe_exports_no_version() {
         assert_eq!(exported_sdk_version(&[0u8; 256]), None);
         assert_eq!(exported_sdk_version(b"MZ"), None);
+    }
+
+    #[test]
+    fn describe_choice_formats_version_and_reason() {
+        assert_eq!(
+            describe_choice(620, "bundled D3D12\\D3D12Core.dll"),
+            "SDK version 620 (bundled D3D12\\D3D12Core.dll)"
+        );
     }
 }

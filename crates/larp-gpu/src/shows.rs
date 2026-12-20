@@ -189,11 +189,18 @@ mod on {
         }
     }
 
+    /// Returns `true` when stale-descriptor events occur during active gameplay
+    /// (error level) rather than process teardown (`WM_CLOSE` / `save_pipeline_cache`).
+    fn is_gameplay_error(exiting: bool) -> bool {
+        !exiting
+    }
+
     /// The host destroyed `object` (`shape`: what it was). Called from the
     /// host's destruction of the object, on whatever thread let go of its
     /// last reference: nothing of the layer's is locked here but the record.
     pub(crate) fn gone(object: usize, shape: &str) {
         let frame = crate::frame::current();
+        let shutting_down = crate::pipeline::exiting();
         let mut said = Vec::new();
         {
             let mut guard = record();
@@ -205,8 +212,10 @@ mod on {
             if at.is_empty() {
                 return;
             }
-            N[N_OBJECTS].fetch_add(1, Relaxed);
-            N[N_SLOTS].fetch_add(at.len() as u64, Relaxed);
+            if !shutting_down {
+                N[N_OBJECTS].fetch_add(1, Relaxed);
+                N[N_SLOTS].fetch_add(at.len() as u64, Relaxed);
+            }
             let shape: std::sync::Arc<str> = shape.into();
             for (at, s) in at {
                 r.shown.remove(&at);
@@ -219,11 +228,19 @@ mod on {
         if SAID.fetch_add(1, Relaxed) < SAID_MOST {
             let n = said.len();
             said.truncate(12);
-            tracing::error!(
-                "descriptors of destroyed objects: the host destroyed {shape} in frame {frame} while {n} descriptor(s) showed \
-                 it: {}",
-                said.join("; ")
-            );
+            if is_gameplay_error(shutting_down) {
+                tracing::error!(
+                    "descriptors of destroyed objects: the host destroyed {shape} in frame {frame} while {n} descriptor(s) showed \
+                     it: {}",
+                    said.join("; ")
+                );
+            } else {
+                tracing::debug!(
+                    "descriptors of destroyed objects (during shutdown): the host destroyed {shape} in frame {frame} while {n} descriptor(s) showed \
+                     it: {}",
+                    said.join("; ")
+                );
+            }
         }
     }
 
@@ -268,15 +285,27 @@ mod on {
         if named == 0 {
             return;
         }
-        N[N_LISTED].fetch_add(1, Relaxed);
+        let shutting_down = crate::pipeline::exiting();
+        if !shutting_down {
+            N[N_LISTED].fetch_add(1, Relaxed);
+        }
         static SAID: AtomicU64 = AtomicU64::new(0);
         if !said.is_empty() && SAID.fetch_add(1, Relaxed) < SAID_MOST {
-            tracing::error!(
-                "descriptors of destroyed objects: in frame {frame} a bind of program {} reads a list of slots that names \
-                 {named} of them (each said at its first bind): {}",
-                program(),
-                said.join("; ")
-            );
+            if is_gameplay_error(shutting_down) {
+                tracing::error!(
+                    "descriptors of destroyed objects: in frame {frame} a bind of program {} reads a list of slots that names \
+                     {named} of them (each said at its first bind): {}",
+                    program(),
+                    said.join("; ")
+                );
+            } else {
+                tracing::debug!(
+                    "descriptors of destroyed objects (during shutdown): in frame {frame} a bind of program {} reads a list of slots that names \
+                     {named} of them (each said at its first bind): {}",
+                    program(),
+                    said.join("; ")
+                );
+            }
         }
     }
 
@@ -308,5 +337,16 @@ mod on {
             n[N_LISTED],
             if kinds.is_empty() { "none".to_owned() } else { kinds.join(", ") }
         );
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::is_gameplay_error;
+
+        #[test]
+        fn shutdown_downgrades_stale_descriptor_logs() {
+            assert!(is_gameplay_error(false));
+            assert!(!is_gameplay_error(true));
+        }
     }
 }

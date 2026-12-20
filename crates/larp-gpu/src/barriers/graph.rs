@@ -1232,6 +1232,7 @@ pub(super) fn optimize_batch_for_opts(
     narrow_tex: bool,
     is_compute: bool,
 ) -> OptStats {
+    let _zone = larp_tracy::zone_fine!("barrier_graph: optimize_batch");
     let mut stats = OptStats::default();
 
     // 1. Globals: drop no-ops, collapse on `FULL`, subsume + zero-false-dep merge in place.
@@ -1873,6 +1874,7 @@ fn apply_split_hoists_with(
     scratch: &mut RecordBatchesScratch,
     span_of: impl Fn(*mut core::ffi::c_void) -> Span,
 ) -> (u64, u64) {
+    let _zone = larp_tracy::zone_fine!("barrier_graph: apply_split_hoists");
     let n = scratch.merged_len;
     if n < 3 {
         return (0, 0);
@@ -2028,6 +2030,7 @@ pub(super) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batc
         }
         return;
     }
+    let _zone = larp_tracy::zone_fine!("barrier_graph: record_batches");
     thread_local! {
         static SCRATCH: std::cell::RefCell<RecordBatchesScratch> = Default::default();
     }
@@ -3427,6 +3430,7 @@ pub(crate) fn classify_async_compute_batches(
     dag: &RenderGraphDag,
     min_independent_passes: usize,
 ) -> AsyncOverlapPlan {
+    let _zone = larp_tracy::zone_fine!("barrier_graph: classify_async_compute");
     let n = dag.passes.len();
     let min_run = min_independent_passes.max(1);
     let mut verdicts = vec![AsyncPassVerdict::Direct; n];
