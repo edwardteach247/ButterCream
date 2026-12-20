@@ -4,7 +4,7 @@
 //! eliminating per-list `Scratch` chunk churn & MDEI `FALLBACK_TABLE` breaks).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -85,6 +85,17 @@ pub(crate) struct IndirectionTable {
     phys_cap: u32,
     title_null: u32,
     uav_capable: bool,
+    /// When `true` (only while `LARP_DESC_PATCHER_SKIP_CPU_MIRROR=1`,
+    /// `uav_capable == true`, and the GPU patcher is active and healthy),
+    /// `publish`/`retire` skip per-slot CPU `write_volatile` writes into `data`
+    /// and let `patcher.hlsl` perform coalesced GPU scatter writes.
+    skip_cpu_mirror: AtomicBool,
+    /// Set on `MirrorDirtyRing` overflow, heap reset/recreation, or patcher
+    /// staging failure; cleared only after an atomic full-sync upload completes.
+    needs_full_sync: AtomicBool,
+    /// Exclusive upper bound of virtual slots ever published/retired (`<= virtual_count`),
+    /// bounding overflow full-sync recovery to the active slot prefix.
+    dirty_high_water: AtomicU32,
     /// Authoritative CPU shadow `virt -> phys` (`UNMAPPED` when unmapped).
     virt_to_phys: Box<[AtomicU32]>,
     /// Reverse CPU shadow `phys -> virt` (`UNMAPPED` when free/quarantined).
@@ -158,6 +169,9 @@ impl IndirectionTable {
             phys_cap,
             title_null,
             uav_capable,
+            skip_cpu_mirror: AtomicBool::new(false),
+            needs_full_sync: AtomicBool::new(false),
+            dirty_high_water: AtomicU32::new(0),
             virt_to_phys: (0..virtual_count as usize).map(|_| AtomicU32::new(UNMAPPED)).collect(),
             phys_to_virt: (0..phys_cap as usize).map(|_| AtomicU32::new(UNMAPPED)).collect(),
             phys_next: AtomicU32::new(0),
@@ -184,6 +198,9 @@ impl IndirectionTable {
             phys_cap,
             title_null,
             uav_capable: false,
+            skip_cpu_mirror: AtomicBool::new(false),
+            needs_full_sync: AtomicBool::new(false),
+            dirty_high_water: AtomicU32::new(0),
             virt_to_phys: (0..virtual_count as usize).map(|_| AtomicU32::new(UNMAPPED)).collect(),
             phys_to_virt: (0..phys_cap as usize).map(|_| AtomicU32::new(UNMAPPED)).collect(),
             phys_next: AtomicU32::new(0),
@@ -216,6 +233,98 @@ impl IndirectionTable {
     #[inline(always)]
     pub(crate) fn is_uav_capable(&self) -> bool {
         self.uav_capable
+    }
+
+    /// Enables skipping redundant CPU `write_volatile` writes into `data` when
+    /// backed by a UAV-capable GPU buffer. Returns `true` iff enabled.
+    #[inline]
+    pub(crate) fn enable_skip_cpu_mirror(&self) -> bool {
+        if !self.uav_capable {
+            return false;
+        }
+        self.skip_cpu_mirror.store(true, Ordering::Release);
+        true
+    }
+
+    /// Enables or disables skipping CPU `write_volatile` mirror writes.
+    /// Turning on is ignored unless `is_uav_capable()` is true.
+    #[inline]
+    pub(crate) fn set_skip_cpu_mirror(&self, skip: bool) {
+        if skip && !self.uav_capable {
+            return;
+        }
+        self.skip_cpu_mirror.store(skip, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn set_skip_cpu_mirror_for_test(&self, skip: bool) {
+        self.skip_cpu_mirror.store(skip, Ordering::Release);
+    }
+
+    #[inline(always)]
+    pub(crate) fn skip_cpu_mirror(&self) -> bool {
+        self.skip_cpu_mirror.load(Ordering::Acquire)
+    }
+
+    /// Marks this table as requiring an atomic full-sync upload before the next draw
+    /// (e.g. after `MirrorDirtyRing` overflow, heap reset/recreation, or encode failure).
+    #[inline(always)]
+    pub(crate) fn request_full_sync(&self) {
+        self.needs_full_sync.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn needs_full_sync(&self) -> bool {
+        self.needs_full_sync.load(Ordering::Acquire)
+    }
+
+    #[inline(always)]
+    pub(crate) fn take_full_sync(&self) -> bool {
+        self.needs_full_sync.swap(false, Ordering::AcqRel)
+    }
+
+    /// Exclusive upper bound of virtual slots ever published or retired (`<= virtual_count`).
+    #[inline(always)]
+    pub(crate) fn active_sync_count(&self) -> u32 {
+        self.dirty_high_water
+            .load(Ordering::Acquire)
+            .min(self.virtual_count)
+    }
+
+    /// Copies the authoritative CPU shadow `virt_to_phys[0..count]` into `dst`,
+    /// mapping `UNMAPPED` to `title_null` and re-asserting the permanent sentinel
+    /// at index `virtual_count` when `dst` covers it.
+    pub(crate) fn fill_full_sync_slice(&self, dst: &mut [u32], count: u32) {
+        let n = (count.min(self.virtual_count) as usize).min(dst.len());
+        for (i, out) in dst.iter_mut().take(n).enumerate() {
+            let p = self.virt_to_phys[i].load(Ordering::Acquire);
+            *out = if p == UNMAPPED { self.title_null } else { p };
+        }
+        if dst.len() > self.virtual_count as usize {
+            dst[self.virtual_count as usize] = self.title_null;
+        }
+    }
+
+    /// Synchronous fallback full-sync directly into `self.data` (also used in
+    /// headless unit tests when GPU `CopyBufferRegion` staging is unavailable).
+    /// Returns the number of active virtual slots synchronized.
+    pub(crate) fn full_sync_to_mapped(&self) -> u32 {
+        let n = self.active_sync_count();
+        for i in 0..n as usize {
+            let p = self.virt_to_phys[i].load(Ordering::Acquire);
+            let val = if p == UNMAPPED { self.title_null } else { p };
+            // SAFETY: `i < n <= virtual_count`, single aligned dword write.
+            unsafe { self.data.add(i).write_volatile(val) };
+        }
+        // SAFETY: `data` holds `virtual_count + 1` dwords; keep sentinel pinned to `title_null`.
+        unsafe {
+            self.data
+                .add(self.virtual_count as usize)
+                .write_volatile(self.title_null)
+        };
+        n
     }
 
     #[inline(always)]
@@ -328,8 +437,12 @@ impl IndirectionTable {
         debug_assert!(virt < self.virtual_count && phys < self.phys_cap);
         self.phys_to_virt[phys as usize].store(virt, Ordering::Release);
         self.virt_to_phys[virt as usize].store(phys, Ordering::Release);
-        // SAFETY: `virt < virtual_count`, write-combined/mapped single dword write.
-        unsafe { self.data.add(virt as usize).write_volatile(phys) };
+        self.dirty_high_water
+            .fetch_max(virt.saturating_add(1).min(self.virtual_count), Ordering::Release);
+        if !self.skip_cpu_mirror.load(Ordering::Acquire) {
+            // SAFETY: `virt < virtual_count`, write-combined/mapped single dword write.
+            unsafe { self.data.add(virt as usize).write_volatile(phys) };
+        }
     }
 
     /// Unmaps `virt` back to `title_null` immediately and places its physical
@@ -340,8 +453,12 @@ impl IndirectionTable {
         if phys == UNMAPPED {
             return None;
         }
-        // SAFETY: `virt < virtual_count`; point GPU waves at `title_null` immediately.
-        unsafe { self.data.add(virt as usize).write_volatile(self.title_null) };
+        self.dirty_high_water
+            .fetch_max(virt.saturating_add(1).min(self.virtual_count), Ordering::Release);
+        if !self.skip_cpu_mirror.load(Ordering::Acquire) {
+            // SAFETY: `virt < virtual_count`; point GPU waves at `title_null` immediately.
+            unsafe { self.data.add(virt as usize).write_volatile(self.title_null) };
+        }
         self.phys_to_virt[phys as usize].store(UNMAPPED, Ordering::Release);
         let retire_frame = cur_frame.saturating_add(1);
         let mut q = self.quarantine.lock().unwrap_or_else(|e| e.into_inner());
@@ -998,6 +1115,56 @@ mod tests {
         assert_eq!(sentinel, 770_622);
         let slot0 = unsafe { *tbl.data.add(0) };
         assert_eq!(slot0, 770_622);
+    }
+
+    #[test]
+    fn indirection_skip_cpu_mirror_and_full_sync_recovery() {
+        let tbl = IndirectionTable::new_mock(256, 32, 770_622);
+        // Non-UAV mock ignores `enable_skip_cpu_mirror` in production path.
+        assert!(!tbl.enable_skip_cpu_mirror());
+        assert!(!tbl.skip_cpu_mirror());
+
+        // Enable skip-CPU-mirror via test hook: `publish`/`retire` update CPU shadows
+        // and `dirty_high_water` while leaving the mapped GPU buffer untouched.
+        tbl.set_skip_cpu_mirror_for_test(true);
+        let (p0, _) = tbl.alloc_phys(5).unwrap();
+        let (p1, _) = tbl.alloc_phys(19).unwrap();
+        tbl.publish(5, p0);
+        tbl.publish(19, p1);
+        assert_eq!(tbl.lookup(5), Some(p0));
+        assert_eq!(tbl.lookup(19), Some(p1));
+        assert_eq!(tbl.read_gpu_entry(5), 770_622);
+        assert_eq!(tbl.read_gpu_entry(19), 770_622);
+        assert_eq!(tbl.active_sync_count(), 20);
+
+        // Corrupt the mapped buffer at slot 5 & sentinel to prove full sync repairs everything.
+        unsafe {
+            tbl.data.add(5).write_volatile(999);
+            tbl.data.add(256).write_volatile(123);
+        }
+        tbl.retire(19, 1);
+        assert_eq!(tbl.lookup(19), None);
+        // `retire` also skipped CPU mirror write while `skip_cpu_mirror` is active.
+        assert_eq!(tbl.read_gpu_entry(19), 770_622);
+
+        // Simulate dirty-ring overflow requiring full-sync recovery.
+        tbl.request_full_sync();
+        assert!(tbl.needs_full_sync());
+        assert!(tbl.take_full_sync());
+        assert!(!tbl.needs_full_sync());
+
+        let mut staging = vec![0u32; 257];
+        tbl.fill_full_sync_slice(&mut staging, tbl.active_sync_count());
+        assert_eq!(staging[5], p0);
+        assert_eq!(staging[19], 770_622);
+        assert_eq!(staging[256], 770_622);
+
+        // Mapped fallback full sync restores slot 5, slot 19, and permanent sentinel.
+        let synced = tbl.full_sync_to_mapped();
+        assert_eq!(synced, 20);
+        assert_eq!(tbl.read_gpu_entry(5), p0);
+        assert_eq!(tbl.read_gpu_entry(19), 770_622);
+        assert_eq!(unsafe { tbl.data.add(256).read_volatile() }, 770_622);
     }
 
     #[test]
