@@ -937,10 +937,22 @@ fn d16_bias() -> bool {
 
 /// Signals `larp_shader::emit::hpairs` that `HostPipeline::build` safely unpacks
 /// paired 16-bit stage outputs for replaced partners and non-triangle topologies
-/// (`26-mandy 3b20bede0`, `W9D+-3`).
+/// (`26-mandy 3b20bede0`, `W9D+-3`), strictly gated on hardware `SV_Barycentrics`
+/// support (`NM-0b`, `ButterCream#29`).
+pub(crate) fn arm_half_pairs_pairing_for(barycentrics: bool) {
+    larp_shader::emit::hpairs::set_wine(crate::host::on_wine());
+    larp_shader::emit::hpairs::set_host_pairing_ready(barycentrics);
+}
+
+/// Called from `pipeline::prepare_host()` before D3D12 device init: sets Wine mode
+/// and defers `set_host_pairing_ready` until `hostcaps::of(device)` queries hardware
+/// `SV_Barycentrics` (preventing 1,257 self-sabotaged VS+PS `0x80070057` refusals
+/// on GTX 1080 / RDNA 1 / Polaris while keeping RTX 20–50 / RDNA 2–4 / Arc identical).
 pub(super) fn arm_half_pairs_pairing() {
     larp_shader::emit::hpairs::set_wine(crate::host::on_wine());
-    larp_shader::emit::hpairs::set_host_pairing_ready(true);
+    if let Some(bary) = crate::hostcaps::barycentrics_if_known() {
+        larp_shader::emit::hpairs::set_host_pairing_ready(bary);
+    }
 }
 
 fn hpairs_primitive(g: Option<&GraphicsState>) -> larp_shader::emit::hpairs::Primitive {
@@ -1614,6 +1626,9 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    /// Native hardware mesh execution on 100% of RTX 20–50 / RDNA 2–4 / Arc PSOs;
+    /// Tier-A `CornerVs` or Tier-B `ExpandedCs` on `LegacyCompat` GPUs (`NM-2b`).
+    pub(crate) mesh_exec: crate::legacy::MeshExec,
     /// R2-3: non-additive alpha-blended graphics pipeline with `DepthWriteMask == ZERO`
     /// (available in release builds too so FSR reactive-mask tagging does not rely on
     /// diagnostics-only `state` text).
@@ -1794,6 +1809,169 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 }
 
 impl HostPipeline {
+    /// Builds a `LegacyCompat` Tier-A (`MeshCorner` `vs_6_6`) or Tier-B (`ExpandedCs`)
+    /// pipeline when `!host.mesh_shaders() && legacy::compat().mesh_emul` (`NM-2b`).
+    fn build_legacy_mesh(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        quad: bool,
+        dynamic: bool,
+    ) -> Option<HostPipeline> {
+        let host = host()?;
+        let Some(g) = g else {
+            return refuse("legacy mesh pipeline missing graphics state", shaders);
+        };
+        let ms_shader = shaders.iter().find(|s| s.stage == "mesh")?;
+        let ps_shader = shaders.iter().find(|s| s.stage == "pixel");
+        let ms_container = ms_shader.container.get(crate::memman::Kind::Container);
+        let ps_dxil = ps_shader.and_then(|ps| ps.translated().map(|t| t.dxil()));
+        let req = crate::legacy::MeshLowerRequest {
+            ms_hash: &ms_shader.hash,
+            ms_container: &ms_container,
+            ps_hash: ps_shader.map(|ps| ps.hash.as_str()),
+            ps_dxil: ps_dxil.as_deref(),
+            bary_mode: crate::legacy::compat().bary_mode,
+        };
+        let (raster, depth_bias) = g.host_raster(dynamic);
+        let sample_mask = if quad { u32::MAX } else { g.sample_mask };
+        let depth_bounds = g.depth_bounds && host.depth_bounds();
+        let flags = if depth_bias.is_some() {
+            D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS
+        } else {
+            D3D12_PIPELINE_STATE_FLAG_NONE
+        };
+        let orig_tr = ms_shader.translated();
+        let orig_bindings = orig_tr.map_or_else(crate::legacy::BindingParity::default, |t| {
+            crate::legacy::BindingParity {
+                user_data_dwords: t.host.user_data_dwords(),
+                static_sampler_count: t.host.static_samplers.len(),
+                root_cbvs: t.host.root_cbvs.clone(),
+                root_srvs: t.host.root_srvs.clone(),
+                root_uavs: t.host.root_uavs.clone(),
+            }
+        });
+        let has_pixel = ps_shader.is_some();
+        let rs_flags = root_flags(false, false, has_pixel, false, false);
+        let empty_key = RootSigKey {
+            flags: rs_flags.0,
+            params: Vec::new(),
+            samplers: Vec::new(),
+        };
+        let (root, root_blob) = match root_signature(&host.device, &empty_key, &[], &[], rs_flags) {
+            Ok(pair) => pair,
+            Err(e) => {
+                tracing::warn!(error = %e, ?shaders, "legacy mesh root signature refused");
+                return refuse("legacy mesh root signature refused", shaders);
+            }
+        };
+        let res = crate::legacy::build_mesh_pipeline(
+            &req,
+            |artifact| {
+                let pso_name = g.with_described_raster(raster, quad, depth_bias.is_some(), |state| {
+                    super::blobs::name_root_places(
+                        "mesh corner",
+                        &root_blob,
+                        &[],
+                        &[&artifact.vs_dxil, artifact.ps_dxil.as_deref().unwrap_or(&[])],
+                        state,
+                    )
+                });
+                let (pso, vertices_per_group) =
+                    crate::legacy::mesh_corner::build_corner_mesh_pso(&orig_bindings, &artifact, |vs, ps| {
+                        let desc = crate::legacy::mesh_corner::corner_graphics_desc(
+                            &crate::legacy::mesh_corner::CornerPsoDesc {
+                                root: &root,
+                                vs,
+                                ps,
+                                blend: host_blend(&g.blend, &g.targets),
+                                sample_mask,
+                                raster,
+                                depth: g.depth,
+                                depth1: g.depth1(),
+                                depth_bounds,
+                                targets: g.targets,
+                                depth_format: g.depth_format,
+                                samples: g.samples,
+                                flags,
+                                name: &pso_name,
+                                cache: true,
+                            },
+                        );
+                        if depth_bounds {
+                            graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &pso_name, true)
+                        } else {
+                            super::blobs::pipeline_with_lib(
+                                &host.device,
+                                &pso_name,
+                                "graphics",
+                                true,
+                                |lib, wname| unsafe { lib.LoadGraphicsPipeline(wname, &desc) },
+                                |cached| unsafe {
+                                    let mode = if cached.is_some() { "load" } else { "make" };
+                                    super::blobs::create_graphics_pso(
+                                        &host.device,
+                                        &*with_cached(&desc, cached, |d, c| d.CachedPSO = c),
+                                        mode,
+                                    )
+                                },
+                            )
+                        }
+                    })?;
+                Ok((pso, crate::legacy::MeshExec::CornerVs { vertices_per_group }))
+            },
+            |_expanded| Err("legacy Tier-B ExpandedCs PSO wiring awaits larp-shader root ABI".to_owned()),
+        );
+        let (pso, mesh_exec) = match res {
+            Ok(pair) => pair,
+            Err(why) => {
+                tracing::warn!(reason = %why, ?shaders, "legacy mesh pipeline refused");
+                return refuse("legacy mesh pipeline refused", shaders);
+            }
+        };
+        let name: Arc<str> = Arc::from(format!("{shaders:?} (legacy)"));
+        let name_id = crate::host::intern_pipe_name(&name);
+        let alpha_blend = is_alpha_blend_pipeline(g);
+        let ff_reads = compute_ff_reads(&host_blend(&g.blend, &g.targets), &g.depth, depth_bounds);
+        Some(HostPipeline {
+            depth_bias,
+            _shared_shadow: None,
+            compute: false,
+            mesh: true,
+            mesh_exec,
+            alpha_blend,
+            corona: false,
+            pso,
+            ser: None,
+            root,
+            stages: Vec::new(),
+            shared_table_reads: Vec::new(),
+            traces_structures: false,
+            any_stores: false,
+            any_uav_writes: false,
+            simple_draw_eligible: false,
+            group_base: None,
+            indirect_bound: crate::indirect::BoundClass::Unread,
+            sr_shift: SrShift::None,
+            ff_reads,
+            pure_rt_water: PureRtWaterRole::None,
+            post_temporal_barrier: false,
+            window_visibility_barrier: false,
+            rt_gather_primary_far: false,
+            rt_gather_irradiance_far: false,
+            slots: 0,
+            inputs: Vec::new(),
+            rects: RectMode::None,
+            name,
+            name_id,
+            state: String::new(),
+            samples: g.samples.Count.max(1),
+            sample_mask,
+            quad_stage: false,
+            card_name: std::sync::OnceLock::new(),
+            spec: Arc::default(),
+        })
+    }
+
     /// Looks up the precomputed union of `named_bits` across stages sharing
     /// root table `slot`, if at least two stages of this pipeline read `slot`.
     #[inline]
@@ -1899,6 +2077,9 @@ impl HostPipeline {
             stages
         };
         if mesh.is_some() && !host()?.mesh_shaders() {
+            if crate::legacy::compat().mesh_emul {
+                return Self::build_legacy_mesh(shaders, g, quad, dynamic);
+            }
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
         fn translation(s: &Shader, quad: bool, fallback: bool, lean: bool, unpacked: bool) -> Option<&Translated> {
@@ -2279,6 +2460,13 @@ impl HostPipeline {
             let has_inputs =
                 compute.is_none() && mesh.is_none() && !zero_gs_rect && g.is_some_and(|g| !g.inputs.is_empty());
             let rs_flags = root_flags(compute.is_some(), mesh.is_some(), has_pixel, has_inputs, host.mesh_shaders());
+            if crate::legacy::is_active() {
+                for idx in super::samplers::dedup_static_sampler_max_lod(&mut samplers) {
+                    if let Some(k) = sampler_keys.get_mut(idx) {
+                        k.max_lod_bits = samplers[idx].MaxLOD.to_bits();
+                    }
+                }
+            }
             note_root_cost(&params);
             let desc_key = RootSigKey { flags: rs_flags.0, params: param_keys, samplers: sampler_keys };
             let root_dwords = root_cost(&params).0;
@@ -2613,6 +2801,7 @@ impl HostPipeline {
                 _shared_shadow: None,
                 compute: true,
                 mesh: false,
+                mesh_exec: crate::legacy::MeshExec::Native,
                 alpha_blend: false,
                 corona: false,
                 pso,
@@ -2809,6 +2998,7 @@ impl HostPipeline {
                 _shared_shadow: shared,
                 compute: false,
                 mesh: true,
+                mesh_exec: crate::legacy::MeshExec::Native,
                 alpha_blend,
                 corona: false,
                 pso,
@@ -3027,6 +3217,7 @@ impl HostPipeline {
             _shared_shadow: shared,
             compute: false,
             mesh: false,
+            mesh_exec: crate::legacy::MeshExec::Native,
             alpha_blend,
             corona,
             pso,
@@ -3929,6 +4120,13 @@ fn try_global_root_signature<'a>(
         for (idx, &w) in larp_shader::emit::CANONICAL_SAMPLERS.iter().enumerate() {
             let s = larp_shader::emit::StaticSampler::from_canonical_words(w);
             push_static_sampler(&mut samplers, &mut sampler_keys, &s, idx as u32, GLOBAL_SAMPLER_SPACE, all);
+        }
+        if crate::legacy::is_active() {
+            for idx in super::samplers::dedup_static_sampler_max_lod(&mut samplers) {
+                if let Some(k) = sampler_keys.get_mut(idx) {
+                    k.max_lod_bits = samplers[idx].MaxLOD.to_bits();
+                }
+            }
         }
         let (total_dw, stage_dw) = root_cost(&params);
         let desc_key = RootSigKey { flags: rs_flags.0, params: param_keys, samplers: sampler_keys };

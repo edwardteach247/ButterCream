@@ -194,6 +194,24 @@ pub(super) const STARTS: &[Start] = &[
         values: ON_OFF,
         first: Some("LARP_HEAT_HAZE"),
     },
+    Start {
+        key: "legacy_bary_mode",
+        store: Store::Menu,
+        values: &[("fast", "Fast (Zero-GS)"), ("exact", "Accurate (Exact)")],
+        first: Some("LARP_LEGACY_BARY"),
+    },
+    Start {
+        key: "legacy_skip_shadow_mesh",
+        store: Store::Menu,
+        values: &[("off", "Off (Stock)"), ("far", "Far Cascades")],
+        first: Some("LARP_SKIP_SHADOW_MESH"),
+    },
+    Start {
+        key: "legacy_nan_scrub",
+        store: Store::Menu,
+        values: OFF_ON,
+        first: Some("LARP_NAN_SCRUB"),
+    },
 ];
 
 pub(super) fn start(key: &str) -> Option<usize> {
