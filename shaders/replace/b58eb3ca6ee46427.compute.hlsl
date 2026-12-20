@@ -7579,9 +7579,10 @@ void comp_main()
                                 break;
                             }
                             // The title's stop (console 0x720c-0x7214): the count reaching 0xffffffff ends the walk
-                            // with the cap flag all ones.
+                            // with the cap flag all ones. The host stops at 4096 candidates, with the same flag: the
+                            // console's count is never reached, and a lane left to it can run until the card is reset.
                             site7_count = site7_count + 1u;
-                            if (site7_count == 4294967295u)
+                            if (site7_count >= 4096u)
                             {
                                 _shared_rq.Abort();
                                 site7_cap = 4294967295u;
