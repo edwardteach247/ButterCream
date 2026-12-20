@@ -12,9 +12,10 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::mem::{ManuallyDrop, align_of, size_of};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 use super::{DirtyDrain, MirrorDirtyRing};
 
@@ -95,6 +96,7 @@ impl PatchRecord {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) const fn new_copy(dst_slot: u32, src_virt_slot: u32, epoch_lo: u32) -> Self {
         Self {
@@ -105,6 +107,7 @@ impl PatchRecord {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) const fn new_meta_only(dst_slot: u32, meta: u32, epoch_lo: u32) -> Self {
         Self {
@@ -115,6 +118,7 @@ impl PatchRecord {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) const fn new_clear_meta(dst_slot: u32, epoch_lo: u32) -> Self {
         Self {
@@ -125,6 +129,7 @@ impl PatchRecord {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) const fn with_meta(mut self, meta: u32) -> Self {
         let flags = (self.flags() & !PATCH_FLAG_CLEAR_META) | PATCH_FLAG_WRITE_META;
@@ -133,6 +138,7 @@ impl PatchRecord {
         self
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) const fn with_clear_meta(mut self) -> Self {
         let flags = (self.flags() & !PATCH_FLAG_WRITE_META) | PATCH_FLAG_CLEAR_META;
@@ -151,6 +157,7 @@ impl PatchRecord {
         self.src_and_flags & SRC_INDEX_MASK
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline(always)]
     pub(crate) const fn has_flag(self, flag: u8) -> bool {
         (self.flags() & flag) != 0
@@ -327,6 +334,7 @@ impl PatchBatchEncoder {
         self.last_epoch = epoch;
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn records(&self) -> &[PatchRecord] {
         &self.records
@@ -337,6 +345,7 @@ impl PatchBatchEncoder {
         self.records.is_empty()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn overflowed(&self) -> bool {
         self.overflow
@@ -389,6 +398,7 @@ impl PatchBatchEncoder {
     /// Returns `true` if any `PATCH_FLAG_COPY_FROM_SRC` record reads a slot
     /// that is also written as `dst_slot` in this same batch (unsafe when
     /// `t1` aliases `u0` in a single parallel compute dispatch).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn has_src_dst_overlap(&self) -> bool {
         self.records.iter().any(|rec| {
             rec.has_flag(PATCH_FLAG_COPY_FROM_SRC)
@@ -505,6 +515,7 @@ impl RebarRingCore {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn capacity(&self) -> u64 {
         self.capacity
@@ -520,6 +531,7 @@ impl RebarRingCore {
         self.capacity.saturating_sub(self.used_bytes())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn pending_spans(&self) -> usize {
         self.in_flight.len()
@@ -693,6 +705,7 @@ impl RebarRing {
         self.capacity
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) fn free_bytes(&self) -> u64 {
         self.core.lock().unwrap_or_else(|e| e.into_inner()).free_bytes()
@@ -795,7 +808,6 @@ pub(crate) struct PatchDispatchTargets<'a> {
 
 /// Complete D3D12 compute pipeline + persistent ReBAR staging ring for patching
 /// GPU-resident descriptor / indirection tables in one per-submit dispatch.
-#[allow(dead_code)]
 pub(crate) struct GpuDescriptorPatcher {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
@@ -803,10 +815,10 @@ pub(crate) struct GpuDescriptorPatcher {
     dummy_uav: ID3D12Resource,
 }
 
-#[allow(dead_code)]
 impl GpuDescriptorPatcher {
     /// Initializes the patcher only when `LARP_GPU_DESC_PATCHER=1` and ReBAR
     /// (`GPU_UPLOAD` / NVAPI CVV) is available.
+    #[allow(dead_code)]
     pub(crate) fn new_if_enabled(host: &crate::host::Host) -> Option<Self> {
         if !super::gpu_desc_patcher_enabled() {
             return None;
@@ -893,6 +905,7 @@ impl GpuDescriptorPatcher {
 
     /// Records the single per-submit compute dispatch patching `u0` (and
     /// optional `u1`) with balanced pre/post resource barriers.
+    #[allow(dead_code)]
     pub(crate) fn record_dispatch(
         &self,
         cmd: &ID3D12GraphicsCommandList,
@@ -972,6 +985,297 @@ impl GpuDescriptorPatcher {
             }
         }
     }
+
+    /// Records one per-submit compute dispatch on `ID3D12GraphicsCommandList7`
+    /// using D3D12 Enhanced Barriers (`SYNC_COPY | SYNC_ALL_SHADING` <->
+    /// `SYNC_COMPUTE_SHADING` / `ACCESS_UNORDERED_ACCESS`).
+    pub(crate) fn record_dispatch7(
+        &self,
+        cmd: &ID3D12GraphicsCommandList7,
+        encoded: &EncodedPatchDispatch,
+        dst_table: &ID3D12Resource,
+        src_table: Option<&ID3D12Resource>,
+        dst_meta: Option<&ID3D12Resource>,
+    ) {
+        if encoded.groups_x == 0 || encoded.constants.patch_count == 0 {
+            return;
+        }
+        let (pre_sync_before, pre_access_before, pre_sync_after, pre_access_after) =
+            patch_pre_barrier_flags();
+        emit_buffer_barriers7(
+            cmd,
+            dst_table,
+            dst_meta,
+            pre_sync_before,
+            pre_sync_after,
+            pre_access_before,
+            pre_access_after,
+        );
+
+        // SAFETY: live resources and root signature match `patcher.hlsl`.
+        // `patch_records` (`t0`) lives in persistent `GPU_UPLOAD` memory written
+        // by CPU before `ExecuteCommandLists` (implicit CPU->GPU visibility).
+        unsafe {
+            let dst_va = dst_table.GetGPUVirtualAddress();
+            let src_va = match src_table {
+                Some(src) => src.GetGPUVirtualAddress(),
+                None => encoded.records_gpu_va,
+            };
+            let meta_va = match dst_meta {
+                Some(meta) => meta.GetGPUVirtualAddress(),
+                None => self.dummy_uav.GetGPUVirtualAddress(),
+            };
+            let dwords = encoded.constants.as_dwords();
+            cmd.SetComputeRootSignature(&self.root);
+            cmd.SetPipelineState(&self.pso);
+            cmd.SetComputeRoot32BitConstants(0, dwords.len() as u32, dwords.as_ptr().cast(), 0);
+            cmd.SetComputeRootShaderResourceView(1, encoded.records_gpu_va);
+            cmd.SetComputeRootShaderResourceView(2, src_va);
+            cmd.SetComputeRootUnorderedAccessView(3, dst_va);
+            cmd.SetComputeRootUnorderedAccessView(4, meta_va);
+            cmd.Dispatch(encoded.groups_x, 1, 1);
+        }
+
+        let (post_sync_before, post_access_before, post_sync_after, post_access_after) =
+            patch_post_barrier_flags();
+        emit_buffer_barriers7(
+            cmd,
+            dst_table,
+            dst_meta,
+            post_sync_before,
+            post_sync_after,
+            post_access_before,
+            post_access_after,
+        );
+    }
+}
+
+#[inline(always)]
+const fn patch_pre_barrier_flags() -> (
+    D3D12_BARRIER_SYNC,
+    D3D12_BARRIER_ACCESS,
+    D3D12_BARRIER_SYNC,
+    D3D12_BARRIER_ACCESS,
+) {
+    (
+        D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COPY.0 | D3D12_BARRIER_SYNC_ALL_SHADING.0),
+        D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_COPY_DEST.0
+                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0,
+        ),
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+    )
+}
+
+#[inline(always)]
+const fn patch_post_barrier_flags() -> (
+    D3D12_BARRIER_SYNC,
+    D3D12_BARRIER_ACCESS,
+    D3D12_BARRIER_SYNC,
+    D3D12_BARRIER_ACCESS,
+) {
+    (
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0),
+        D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_COPY_SOURCE.0,
+        ),
+    )
+}
+
+fn make_buffer_barrier(
+    res: &ID3D12Resource,
+    sync_before: D3D12_BARRIER_SYNC,
+    sync_after: D3D12_BARRIER_SYNC,
+    access_before: D3D12_BARRIER_ACCESS,
+    access_after: D3D12_BARRIER_ACCESS,
+) -> D3D12_BUFFER_BARRIER {
+    D3D12_BUFFER_BARRIER {
+        SyncBefore: sync_before,
+        SyncAfter: sync_after,
+        AccessBefore: access_before,
+        AccessAfter: access_after,
+        pResource: ManuallyDrop::new(Some(res.clone())),
+        Offset: 0,
+        Size: u64::MAX,
+    }
+}
+
+fn emit_buffer_barriers7(
+    cmd: &ID3D12GraphicsCommandList7,
+    dst_table: &ID3D12Resource,
+    dst_meta: Option<&ID3D12Resource>,
+    sync_before: D3D12_BARRIER_SYNC,
+    sync_after: D3D12_BARRIER_SYNC,
+    access_before: D3D12_BARRIER_ACCESS,
+    access_after: D3D12_BARRIER_ACCESS,
+) {
+    let mut barriers = [
+        make_buffer_barrier(dst_table, sync_before, sync_after, access_before, access_after),
+        D3D12_BUFFER_BARRIER::default(),
+    ];
+    let count = if let Some(meta) = dst_meta {
+        barriers[1] = make_buffer_barrier(meta, sync_before, sync_after, access_before, access_after);
+        2u32
+    } else {
+        1u32
+    };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: count,
+        Anonymous: D3D12_BARRIER_GROUP_0 {
+            pBufferBarriers: barriers.as_ptr(),
+        },
+    };
+    // SAFETY: each populated barrier owns one cloned COM reference dropped right after.
+    unsafe {
+        cmd.Barrier(&[group]);
+        for b in &mut barriers[..count as usize] {
+            ManuallyDrop::drop(&mut b.pResource);
+        }
+    }
+}
+
+#[inline]
+fn resolve_indirection_record(
+    slot: u32,
+    virtual_count: u32,
+    mapped_phys: Option<u32>,
+    epoch: u64,
+) -> Option<PatchRecord> {
+    if slot >= virtual_count {
+        return None;
+    }
+    match mapped_phys {
+        Some(phys) if phys <= SRC_INDEX_MASK => {
+            Some(PatchRecord::new_direct(slot, phys, epoch as u32))
+        }
+        _ => Some(PatchRecord::new_null(slot, epoch as u32)),
+    }
+}
+
+fn global_patcher(host: &crate::host::Host) -> Option<&'static GpuDescriptorPatcher> {
+    static PATCHER: OnceLock<Option<(usize, GpuDescriptorPatcher)>> = OnceLock::new();
+    let dev_raw = host.device.as_raw() as usize;
+    let (stored_dev, patcher) = PATCHER
+        .get_or_init(|| GpuDescriptorPatcher::new(host).map(|p| (dev_raw, p)))
+        .as_ref()?;
+    (*stored_dev == dev_raw).then_some(patcher)
+}
+
+/// Drains coalesced dirty `IndirectionTable` slot updates across all active
+/// view heaps, uploads them through the persistent `RebarRing`, and dispatches
+/// `patcher.hlsl` on the command list passed to `open_list7`.
+///
+/// Strictly gated behind `LARP_GPU_DESC_PATCHER=1`: 1 relaxed atomic load when
+/// off, and `open_list7` is never called when zero dirty dispatches are queued.
+/// Note: `IndirectionTable` keeps its CPU `write_volatile` mirror active while
+/// `LARP_GPU_DESC_PATCHER=1` is under A/B evaluation, so `DirtyDrain::Overflow`
+/// safely skips GPU dispatch without risking stale virtual slots.
+/// `strides` (`SLOT_META`) is physical-indexed and non-UAV today, so `dst_meta`
+/// remains unbound (`dst_meta_count == 0`).
+pub(crate) fn flush_active_heaps(
+    host: &crate::host::Host,
+    open_list7: impl FnOnce(&mut dyn FnMut(&ID3D12GraphicsCommandList7)),
+) -> u32 {
+    if !super::gpu_desc_patcher_enabled() || crate::host::lost() {
+        return 0;
+    }
+    let Some(patcher) = global_patcher(host) else {
+        return 0;
+    };
+    patcher.staging().reclaim(crate::host::last_landed_frame());
+
+    // Zero-alloc inline slot for the common 0- or 1-view-heap case; drop
+    // `SHADER_HEAPS.read()` and `patch_encoder` before opening `PreBatch`.
+    let mut pending_one: Option<(EncodedPatchDispatch, ID3D12Resource)> = None;
+    let mut pending_more: Vec<(EncodedPatchDispatch, ID3D12Resource)> = Vec::new();
+    super::super::host::for_each_view_heap(|heap| {
+        let Some(ind) = heap.indirection() else {
+            return;
+        };
+        if !ind.is_uav_capable() {
+            return;
+        }
+        let Some(dst_buf) = ind.buffer() else {
+            return;
+        };
+        let dirty = heap.dirty_ring();
+        let mut enc = heap.patch_encoder();
+        let prev_epoch = enc.last_epoch();
+        if dirty.is_heap_unchanged(prev_epoch) {
+            return;
+        }
+        enc.begin();
+        let virtual_count = ind.virtual_count();
+        let drain = enc.drain_ring(dirty, |slot, epoch| {
+            resolve_indirection_record(slot, virtual_count, ind.lookup(slot), epoch)
+        });
+        match drain {
+            DirtyDrain::Unchanged => return,
+            DirtyDrain::Overflow { current_epoch } => {
+                tracing::debug!(
+                    current_epoch,
+                    "V6-E3 desc patcher: dirty ring overflow; relying on CPU IndirectionTable mirror"
+                );
+                return;
+            }
+            DirtyDrain::Exact { .. } => {}
+        }
+        if enc.is_empty() {
+            return;
+        }
+        let params = PatchDispatchParams {
+            dst_table_count: virtual_count,
+            null_phys_slot: ind.title_null(),
+            src_table_count: 0,
+            dst_meta_count: 0,
+            dispatch_flags: 0,
+        };
+        match patcher.encode(&enc, &params) {
+            Ok(Some(encoded)) => {
+                let item = (encoded, dst_buf.clone());
+                if pending_one.is_none() {
+                    pending_one = Some(item);
+                } else {
+                    pending_more.push(item);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                enc.set_last_epoch(prev_epoch);
+                tracing::debug!(
+                    ?err,
+                    "V6-E3 desc patcher: ReBAR staging unavailable; deferring batch"
+                );
+            }
+        }
+    });
+
+    if pending_one.is_none() {
+        return 0;
+    }
+    let mut dispatched = 0u32;
+    if !crate::host::lost() {
+        open_list7(&mut |list7| {
+            if let Some((encoded, dst_buf)) = pending_one.as_ref() {
+                patcher.record_dispatch7(list7, encoded, dst_buf, None, None);
+                dispatched += 1;
+            }
+            for (encoded, dst_buf) in &pending_more {
+                patcher.record_dispatch7(list7, encoded, dst_buf, None, None);
+                dispatched += 1;
+            }
+        });
+    }
+    // Commit even if device loss raced mid-flush so ring accounting stays exact.
+    patcher
+        .staging()
+        .commit_fence(crate::frame::current().saturating_add(1));
+    dispatched
 }
 
 fn emit_transition(
@@ -1237,5 +1541,36 @@ mod tests {
         )
         .expect("patcher.hlsl must compile cleanly under cs_5_1");
         assert!(!blob.is_empty());
+    }
+
+    #[test]
+    fn resolve_and_enhanced_barrier_flags_guard_indirection_bounds() {
+        assert_eq!(resolve_indirection_record(100, 100, Some(5), 9), None);
+        assert_eq!(
+            resolve_indirection_record(7, 100, Some(42), 9),
+            Some(PatchRecord::new_direct(7, 42, 9))
+        );
+        assert_eq!(
+            resolve_indirection_record(7, 100, None, 9),
+            Some(PatchRecord::new_null(7, 9))
+        );
+        assert_eq!(
+            resolve_indirection_record(7, 100, Some(SRC_INDEX_MASK + 1), 9),
+            Some(PatchRecord::new_null(7, 9))
+        );
+
+        let (pre_sb, pre_ab, pre_sa, pre_aa) = patch_pre_barrier_flags();
+        assert_ne!(pre_sb.0 & D3D12_BARRIER_SYNC_COPY.0, 0);
+        assert_ne!(pre_sb.0 & D3D12_BARRIER_SYNC_ALL_SHADING.0, 0);
+        assert_ne!(pre_ab.0 & D3D12_BARRIER_ACCESS_COPY_DEST.0, 0);
+        assert_eq!(pre_sa, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+        assert_eq!(pre_aa, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+
+        let (post_sb, post_ab, post_sa, post_aa) = patch_post_barrier_flags();
+        assert_eq!(post_sb, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+        assert_eq!(post_ab, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+        assert_ne!(post_sa.0 & D3D12_BARRIER_SYNC_ALL_SHADING.0, 0);
+        assert_ne!(post_sa.0 & D3D12_BARRIER_SYNC_COPY.0, 0);
+        assert_ne!(post_aa.0 & D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0, 0);
     }
 }
