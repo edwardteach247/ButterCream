@@ -977,9 +977,10 @@ void comp_main()
                                             uint _1237 = 0u;
                                             uint _1238 = 0u;
                                             uint _1240 = 0u;
-                                            float _1230 = _shared_rq.CommittedRayT();
+                                            float _1230 = 0.0f;
                                             [branch] if (_1228 == 1u)
                                             {
+                                                _1230 = _shared_rq.CommittedRayT();
                                                 _1231 = _shared_rq.CommittedTriangleFrontFace();
                                                 _1232 = _shared_rq.CommittedTriangleBarycentrics();
                                                 _1234 = _shared_rq.CommittedTriangleBarycentrics();
@@ -1747,9 +1748,10 @@ void comp_main()
                                                 uint _1555 = 0u;
                                                 uint _1556 = 0u;
                                                 uint _1558 = 0u;
-                                                float _1548 = _shared_rq.CommittedRayT();
+                                                float _1548 = 0.0f;
                                                 [branch] if (_1546 == 1u)
                                                 {
+                                                    _1548 = _shared_rq.CommittedRayT();
                                                     _1549 = _shared_rq.CommittedTriangleFrontFace();
                                                     _1550 = _shared_rq.CommittedTriangleBarycentrics();
                                                     _1552 = _shared_rq.CommittedTriangleBarycentrics();
@@ -2027,9 +2029,10 @@ void comp_main()
                                                             uint _1662 = 0u;
                                                             uint _1663 = 0u;
                                                             uint _1665 = 0u;
-                                                            float _1655 = _shared_rq.CommittedRayT();
+                                                            float _1655 = 0.0f;
                                                             [branch] if (_1653 == 1u)
                                                             {
+                                                                _1655 = _shared_rq.CommittedRayT();
                                                                 _1656 = _shared_rq.CommittedTriangleFrontFace();
                                                                 _1657 = _shared_rq.CommittedTriangleBarycentrics();
                                                                 _1659 = _shared_rq.CommittedTriangleBarycentrics();
@@ -2620,7 +2623,11 @@ void comp_main()
                                     if (_2013)
                                     {
                                         uint _2046 = _shared_rq.CommittedStatus();
-                                        float _2048 = _shared_rq.CommittedRayT();
+                                        float _2048 = 0.0f;
+                                        [branch] if (_2046 == 1u)
+                                        {
+                                            _2048 = _shared_rq.CommittedRayT();
+                                        }
                                         _2049 = _2046 == 1u;
                                         _2050 = _2048;
                                     }
@@ -2789,7 +2796,11 @@ void comp_main()
                                         if (_2203)
                                         {
                                             uint _2214 = _shared_rq.CommittedStatus();
-                                            float _2216 = _shared_rq.CommittedRayT();
+                                            float _2216 = 0.0f;
+                                            [branch] if (_2214 == 1u)
+                                            {
+                                                _2216 = _shared_rq.CommittedRayT();
+                                            }
                                             _2217 = _2214 == 1u;
                                             _2218 = _2216;
                                         }
@@ -4037,49 +4048,21 @@ void comp_main()
     uint slot_T5_100 = table_lists.Load<uint>(((_79 + 256u) >> 5u) << 2u);
     uint view_T5_100 = min(slot_T5_100, NULL_SLOT);
     uint shift_T5_100 = view_shifts.Load<uint>((min((min(slot_T5_100, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0);
-    uint _3680;
-    uint _3677 = 0u;
-    uint _3679 = 1u;
-    bool _3681;
-    for (;;)
+    // Each physical wave contributes one partial count per valid bin.
+    // Only the final sum is consumed. The previous atomic value is unused.
+    [branch] if (_3653)
     {
-        _3681 = 0u != _3679;
-        if (_3681)
+        uint peers = WaveMatch(_3652).x;
+        if (firstbitlow(peers) == WaveGetLaneIndex())
         {
-            uint _3682 = WaveReadLaneFirst(_3652);
-            bool _3683 = _3682 == _3652;
-            if (!(_3653 ? (!_3683) : true))
-            {
-                bool _3686 = _3653 && _3683;
-                uint _3688 = WaveActiveSum(uint(_3686));
-                if (firstbitlow(WaveActiveBallot(_3686).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
-                {
-                    uint _3700 = _3682 * 4u;
-                    uint _3714 = _3700 + shift_T5_100;
-                    uint _3723;
+            uint _3700 = _3652 * 4u;
+            uint _3714 = _3700 + shift_T5_100;
+            uint _3723;
 #ifdef LARP_COMMITTED_GUARD
-                    intel_table_atomic_add(view_T5_100, (min(((_3714 < shift_T5_100) ? _3700 : _3714), 2147483584u) >> 2u) * 4 + 0, _3688, _3723);
+            intel_table_atomic_add(view_T5_100, (min(((_3714 < shift_T5_100) ? _3700 : _3714), 2147483584u) >> 2u) * 4 + 0, countbits(peers), _3723);
 #else
-                    heap_RWByteAddressBuffer(view_T5_100).InterlockedAdd((min(((_3714 < shift_T5_100) ? _3700 : _3714), 2147483584u) >> 2u) * 4 + 0, _3688, _3723);
+            heap_RWByteAddressBuffer(view_T5_100).InterlockedAdd((min(((_3714 < shift_T5_100) ? _3700 : _3714), 2147483584u) >> 2u) * 4 + 0, countbits(peers), _3723);
 #endif
-                }
-            }
-            _3680 = 1u ^ uint(_3683);
-        }
-        else
-        {
-            _3680 = 0u;
-        }
-        uint _3678 = _3677 + 1u;
-        if ((countbits(WaveActiveBallot(0u != _3680).x) != 0u) && (_3678 < 4096u))
-        {
-            _3677 = _3678;
-            _3679 = _3680;
-            continue;
-        }
-        else
-        {
-            break;
         }
     }
 }

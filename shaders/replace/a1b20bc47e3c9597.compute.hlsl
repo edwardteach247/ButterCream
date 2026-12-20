@@ -558,7 +558,7 @@ void comp_main()
                 bool _1087 = int(_1050) > int(0u);
                 float _1088 = 4096.0f * _933;
                 float _1090 = _1088 + _1077;
-                uint _1096 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                uint _1096 = WaveGetLaneIndex();
                 float _1097 = 4096.0f * _940;
                 float _1098 = _1097 + _1075;
                 float _1099 = 4096.0f * _928;
@@ -629,17 +629,12 @@ void comp_main()
                             }
                         }
                         rq_hit = _shared_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-                        rq_t = _shared_rq.CommittedRayT();
-#ifndef LARP_COMMITTED_GUARD
-                        rq_contribution = _shared_rq.CommittedInstanceContributionToHitGroupIndex();
-                        rq_geometry = _shared_rq.CommittedGeometryIndex();
-#else /* LARP_COMMITTED_GUARD */
                         [branch] if (rq_hit)
                         {
+                            rq_t = _shared_rq.CommittedRayT();
                             rq_contribution = _shared_rq.CommittedInstanceContributionToHitGroupIndex();
                             rq_geometry = _shared_rq.CommittedGeometryIndex();
                         }
-#endif /* LARP_COMMITTED_GUARD */
                     }
                     _4297 = rq_hit ? 1u : 0u;
                     _4298 = rq_hit ? 1u : 0u;
@@ -796,17 +791,12 @@ void comp_main()
                                     }
                                 }
                                 rq_hit = _shared_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-                                rq_t = _shared_rq.CommittedRayT();
-#ifndef LARP_COMMITTED_GUARD
-                                rq_contribution = _shared_rq.CommittedInstanceContributionToHitGroupIndex();
-                                rq_geometry = _shared_rq.CommittedGeometryIndex();
-#else /* LARP_COMMITTED_GUARD */
                                 [branch] if (rq_hit)
                                 {
+                                    rq_t = _shared_rq.CommittedRayT();
                                     rq_contribution = _shared_rq.CommittedInstanceContributionToHitGroupIndex();
                                     rq_geometry = _shared_rq.CommittedGeometryIndex();
                                 }
-#endif /* LARP_COMMITTED_GUARD */
                             }
                             _7720 = rq_hit ? asuint(rq_t) : _4549;
                             _7721 = rq_hit ? 1u : 0u;
@@ -1163,7 +1153,7 @@ void comp_main()
                                 float _8278 = _8277 + 8.5f;
                                 float _8279 = 0.20000000298023223876953125f * _8267;
                                 float _8280 = _8279 + _8262;
-                                uint _8286 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                                uint _8286 = WaveGetLaneIndex();
                                 bool _8287 = int(_8252) > int(0u);
                                 float _8288 = 4096.0f * _940;
                                 float _8289 = _8288 + _8272;
@@ -1228,17 +1218,12 @@ void comp_main()
                                             }
                                         }
                                         rq_hit = _shared_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-                                        rq_t = _shared_rq.CommittedRayT();
-#ifndef LARP_COMMITTED_GUARD
-                                        rq_contribution = _shared_rq.CommittedInstanceContributionToHitGroupIndex();
-                                        rq_geometry = _shared_rq.CommittedGeometryIndex();
-#else /* LARP_COMMITTED_GUARD */
                                         [branch] if (rq_hit)
                                         {
+                                            rq_t = _shared_rq.CommittedRayT();
                                             rq_contribution = _shared_rq.CommittedInstanceContributionToHitGroupIndex();
                                             rq_geometry = _shared_rq.CommittedGeometryIndex();
                                         }
-#endif /* LARP_COMMITTED_GUARD */
                                     }
                                     _11444 = rq_hit ? 1u : 0u;
                                     _11445 = rq_hit ? 1u : 0u;
@@ -1392,17 +1377,12 @@ void comp_main()
                                                     }
                                                 }
                                                 rq_hit = _shared_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-                                                rq_t = _shared_rq.CommittedRayT();
-#ifndef LARP_COMMITTED_GUARD
-                                                rq_contribution = _shared_rq.CommittedInstanceContributionToHitGroupIndex();
-                                                rq_geometry = _shared_rq.CommittedGeometryIndex();
-#else /* LARP_COMMITTED_GUARD */
                                                 [branch] if (rq_hit)
                                                 {
+                                                    rq_t = _shared_rq.CommittedRayT();
                                                     rq_contribution = _shared_rq.CommittedInstanceContributionToHitGroupIndex();
                                                     rq_geometry = _shared_rq.CommittedGeometryIndex();
                                                 }
-#endif /* LARP_COMMITTED_GUARD */
                                             }
                                             _14863 = rq_hit ? asuint(rq_t) : _11690;
                                             _14864 = rq_hit ? 1u : 0u;

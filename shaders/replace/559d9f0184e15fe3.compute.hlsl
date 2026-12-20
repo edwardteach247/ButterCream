@@ -1832,7 +1832,10 @@ void comp_main()
                     {
                     }
                     rq_hit = rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-                    rq_t = rq.CommittedRayT();
+                    [branch] if (rq_hit)
+                    {
+                        rq_t = rq.CommittedRayT();
+                    }
                 }
                 uint _5017 = rq_hit ? asuint(rq_t) : _2224;
                 uint _5018 = rq_hit ? 1u : 0u;
@@ -1956,7 +1959,7 @@ void comp_main()
                 uint4 _5640 = WaveActiveBallot(true);
                 uint _5641 = _5640.x;
                 uint _5656;
-                if (firstbitlow(_5641) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
+                if (firstbitlow(_5641) == WaveGetLaneIndex())
                 {
                     uint _5655;
 #ifdef LARP_COMMITTED_GUARD
@@ -1999,7 +2002,7 @@ void comp_main()
                 uint4 _5407 = WaveActiveBallot(true);
                 uint _5408 = _5407.x;
                 uint _5423;
-                if (firstbitlow(_5408) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
+                if (firstbitlow(_5408) == WaveGetLaneIndex())
                 {
                     uint _5422;
 #ifdef LARP_COMMITTED_GUARD
@@ -2033,7 +2036,7 @@ void comp_main()
                         uint4 _5467 = WaveActiveBallot(true);
                         uint _5468 = _5467.x;
                         uint _5482;
-                        if (firstbitlow(_5468) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
+                        if (firstbitlow(_5468) == WaveGetLaneIndex())
                         {
                             uint _5481;
 #ifdef LARP_COMMITTED_GUARD

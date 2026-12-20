@@ -916,16 +916,7 @@ void comp_main()
                         if (_1041)
                         {
                             uint _1071 = _shared_rq.CommittedStatus();
-                            float _1073 = _shared_rq.CommittedRayT();
-#ifndef LARP_COMMITTED_GUARD
-                            bool _1074 = _shared_rq.CommittedTriangleFrontFace();
-                            float2 _1075 = _shared_rq.CommittedTriangleBarycentrics();
-                            float2 _1077 = _shared_rq.CommittedTriangleBarycentrics();
-                            uint _1079 = _shared_rq.CommittedInstanceContributionToHitGroupIndex();
-                            uint _1080 = _shared_rq.CommittedInstanceIndex();
-                            uint _1081 = _shared_rq.CommittedGeometryIndex();
-                            uint _1083 = _shared_rq.CommittedPrimitiveIndex();
-#else /* LARP_COMMITTED_GUARD */
+                            float _1073 = 0.0f;
                             bool _1074 = false;
                             float2 _1075 = float2(0.0f, 0.0f);
                             float2 _1077 = float2(0.0f, 0.0f);
@@ -935,6 +926,7 @@ void comp_main()
                             uint _1083 = 0u;
                             [branch] if (_1071 == 1u)
                             {
+                                _1073 = _shared_rq.CommittedRayT();
                                 _1074 = _shared_rq.CommittedTriangleFrontFace();
                                 _1075 = _shared_rq.CommittedTriangleBarycentrics();
                                 _1077 = _shared_rq.CommittedTriangleBarycentrics();
@@ -943,7 +935,6 @@ void comp_main()
                                 _1081 = _shared_rq.CommittedGeometryIndex();
                                 _1083 = _shared_rq.CommittedPrimitiveIndex();
                             }
-#endif /* LARP_COMMITTED_GUARD */
                             _1084 = _1071 == 1u;
                             _1085 = _1073;
                             _1086 = _1074;
@@ -1856,16 +1847,7 @@ void comp_main()
                                 if (_1642)
                                 {
                                     uint _1670 = _shared_rq.CommittedStatus();
-                                    float _1672 = _shared_rq.CommittedRayT();
-#ifndef LARP_COMMITTED_GUARD
-                                    bool _1673 = _shared_rq.CommittedTriangleFrontFace();
-                                    float2 _1674 = _shared_rq.CommittedTriangleBarycentrics();
-                                    float2 _1676 = _shared_rq.CommittedTriangleBarycentrics();
-                                    uint _1678 = _shared_rq.CommittedInstanceContributionToHitGroupIndex();
-                                    uint _1679 = _shared_rq.CommittedInstanceIndex();
-                                    uint _1680 = _shared_rq.CommittedGeometryIndex();
-                                    uint _1682 = _shared_rq.CommittedPrimitiveIndex();
-#else /* LARP_COMMITTED_GUARD */
+                                    float _1672 = 0.0f;
                                     bool _1673 = false;
                                     float2 _1674 = float2(0.0f, 0.0f);
                                     float2 _1676 = float2(0.0f, 0.0f);
@@ -1875,6 +1857,7 @@ void comp_main()
                                     uint _1682 = 0u;
                                     [branch] if (_1670 == 1u)
                                     {
+                                        _1672 = _shared_rq.CommittedRayT();
                                         _1673 = _shared_rq.CommittedTriangleFrontFace();
                                         _1674 = _shared_rq.CommittedTriangleBarycentrics();
                                         _1676 = _shared_rq.CommittedTriangleBarycentrics();
@@ -1883,7 +1866,6 @@ void comp_main()
                                         _1680 = _shared_rq.CommittedGeometryIndex();
                                         _1682 = _shared_rq.CommittedPrimitiveIndex();
                                     }
-#endif /* LARP_COMMITTED_GUARD */
                                     _1683 = _1670 == 1u;
                                     _1684 = _1672;
                                     _1685 = _1673;
@@ -3143,7 +3125,7 @@ void comp_main()
                         heap_RWByteAddressBuffer(min(_3575, NULL_SLOT)).InterlockedAdd((min(((_3588 < _3586) ? _3587 : _3588), 2147483584u) >> 2u) * 4 + 0, 1u, _3594);
 #endif
                     }
-                    uint _3602 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u;
+                    uint _3602 = WaveGetLaneIndex() << 2u;
                     float _3605 = asfloat(_3533);
                     float _3606 = asfloat(_3532);
                     float _3607 = asfloat(_3531);
@@ -3208,7 +3190,11 @@ void comp_main()
                         if (_3640)
                         {
                             uint _3651 = _shared_rq.CommittedStatus();
-                            float _3653 = _shared_rq.CommittedRayT();
+                            float _3653 = 0.0f;
+                            [branch] if (_3651 == 1u)
+                            {
+                                _3653 = _shared_rq.CommittedRayT();
+                            }
                             _3654 = _3651 == 1u;
                             _3655 = _3653;
                         }
@@ -3813,7 +3799,7 @@ void comp_main()
                 if (_5445)
                 {
                     uint _4786 = WaveActiveSum(_4783);
-                    if (!((_4786 != 0u) ? (!(firstbitlow(WaveActiveBallot(true).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))) : true))
+                    if (!((_4786 != 0u) ? (!(firstbitlow(WaveActiveBallot(true).x) == WaveGetLaneIndex())) : true))
                     {
                         uint _4810 = asuint(asfloat(table_lists.Load<uint>((min((((_96 + 288u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                         uint _4820 = asuint(asfloat(view_shifts.Load<uint>((min((min(_4810, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
