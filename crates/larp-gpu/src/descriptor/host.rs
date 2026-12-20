@@ -1922,6 +1922,22 @@ pub(crate) static DEVICE_WRITES: [std::sync::atomic::AtomicU64; 2] =
 /// computed sampler index to.
 const SAMPLERS: u32 = 2048;
 
+/// Iterates every live shader-visible view `HostHeap` while holding
+/// `SHADER_HEAPS.read()` so callers can drain `dirty_ring()` safely without
+/// racing `Heap::drop`.
+pub(crate) fn for_each_view_heap(mut f: impl FnMut(&HostHeap)) {
+    let heaps = super::SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at, _) in heaps.iter() {
+        // SAFETY: a heap listed in `SHADER_HEAPS` stays alive while the read lock is held.
+        let heap = unsafe { &*(at as *const super::Heap) };
+        if !heap.samplers()
+            && let Some(Some(host_heap)) = heap.host.get()
+        {
+            f(host_heap);
+        }
+    }
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -3126,7 +3142,6 @@ impl HostHeap {
     /// `V6-E3`: returns this heap's `IndirectionTable` when virtualized bindless
     /// descriptors are active (`LARP_INDIRECTION_TABLE != 0`).
     #[inline(always)]
-    #[allow(dead_code)] // Consumed by host.rs submit PreBatch (V6-E3).
     pub(crate) fn indirection(&self) -> Option<&super::indirection::IndirectionTable> {
         self.indirection.as_ref()
     }
@@ -3296,6 +3311,13 @@ impl HostHeap {
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
         self.strides.as_ref().map(|s| &s.0)
+    }
+
+    /// Raw `(buffer, gpu_va, mapped_ptr)` tuple for the element-stride table (`SLOT_META`).
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub(crate) fn strides(&self) -> Option<&(ID3D12Resource, u64, usize)> {
+        self.strides.as_ref()
     }
 
     /// Makes host slot `index` (title slot `handle`) null again if it shows
@@ -3590,7 +3612,6 @@ impl HostHeap {
 
     /// `V5-D4`: lock-free write-time dirty-slot generation ring for this heap.
     #[inline(always)]
-    #[allow(dead_code)] // Consumed by draw.rs in Wave D Round D2 (V5-D4).
     pub(crate) fn dirty_ring(&self) -> &super::mirror::MirrorDirtyRing {
         &self.dirty_ring
     }
@@ -3598,7 +3619,6 @@ impl HostHeap {
     /// `V6-E3`: locks this heap's reusable [`super::mirror::patcher::PatchBatchEncoder`]
     /// for draining `self.dirty_ring()` and encoding `GpuDescriptorPatcher` dispatches.
     #[inline(always)]
-    #[allow(dead_code)] // Consumed by host.rs submit PreBatch (V6-E3).
     pub(crate) fn patch_encoder(
         &self,
     ) -> std::sync::MutexGuard<'_, super::mirror::patcher::PatchBatchEncoder> {
