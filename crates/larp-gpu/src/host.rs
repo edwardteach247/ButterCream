@@ -6124,8 +6124,18 @@ pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> O
     adapter_identity(&desc, &name.adapterDevicePath, driver, pix)
 }
 
+const MICROSOFT_VENDOR_ID: u32 = 0x1414;
+const BASIC_RENDER_DRIVER_DEVICE_ID: u32 = 0x008c;
+
+#[inline]
+fn is_software_adapter(d: &DXGI_ADAPTER_DESC1) -> bool {
+    d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+        || (d.VendorId == MICROSOFT_VENDOR_ID && d.DeviceId == BASIC_RENDER_DRIVER_DEVICE_ID)
+}
+
 fn adapter_identity(desc: &DXGI_ADAPTER_DESC1, name: &[u16], driver: u64, pix: bool) -> Option<WindowsIdentity> {
-    if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32 != 0
+    if is_software_adapter(desc)
+        || desc.Flags & DXGI_ADAPTER_FLAG_REMOTE.0 as u32 != 0
         || desc.VendorId == 0
         || desc.DeviceId == 0
         || driver == 0
@@ -6616,7 +6626,7 @@ pub(crate) fn chosen_adapter() -> Option<(String, windows::Win32::Foundation::LU
     if let Some(c) = CHOSEN_ADAPTER.get() {
         return Some(c.clone());
     }
-    let software = |d: &DXGI_ADAPTER_DESC1| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
+    let software = is_software_adapter;
     let name_of = |d: &DXGI_ADAPTER_DESC1| {
         String::from_utf16_lossy(&d.Description)
             .trim_end_matches('\0')
@@ -6697,7 +6707,7 @@ impl CandidateDevice {
 fn host_device() -> windows::core::Result<CandidateDevice> {
     // SAFETY: plain factory creation.
     let factory = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok();
-    let software = |d: &DXGI_ADAPTER_DESC1| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
+    let software = is_software_adapter;
     let make = |adapter: Option<&IDXGIAdapter1>, allow_ags: bool| -> windows::core::Result<CandidateDevice> {
         let probed_default = if adapter.is_none() {
             factory.as_ref().and_then(|f| unsafe { f.EnumAdapters1(0) }.ok())
@@ -6777,6 +6787,11 @@ fn host_device() -> windows::core::Result<CandidateDevice> {
     let default = make(None, true)?;
     // SAFETY: a plain query of a live device.
     let taken = unsafe { default.device().GetAdapterLuid() };
+    let default_desc = factory.as_ref().and_then(|f| {
+        // SAFETY: plain adapter queries.
+        unsafe { f.EnumAdapterByLuid::<IDXGIAdapter1>(taken).and_then(|a| a.GetDesc1()) }.ok()
+    });
+    let default_is_software = default_desc.as_ref().is_some_and(software);
     let named = |luid: windows::Win32::Foundation::LUID| -> String {
         let Some(factory) = &factory else {
             return String::new();
@@ -6791,10 +6806,51 @@ fn host_device() -> windows::core::Result<CandidateDevice> {
         .unwrap_or_default()
     };
     let Some((capable, integrated)) = device_traits(default.device()) else {
-        record_chosen_adapter(named(taken), taken);
-        return Ok(default);
+        if !default_is_software {
+            record_chosen_adapter(named(taken), taken);
+            return Ok(default);
+        }
+        tracing::warn!(
+            adapter = %named(taken),
+            "host card: default adapter is software (Basic Render Driver); searching hardware adapters"
+        );
+        return if let Some(factory) = &factory {
+            let mut best: Option<(usize, String, windows::Win32::Foundation::LUID, IDXGIAdapter1)> = None;
+            for index in 0.. {
+                let Ok(adapter) = (unsafe {
+                    factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                        index,
+                        DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                    )
+                }) else {
+                    break;
+                };
+                let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                    continue;
+                };
+                if software(&desc) {
+                    continue;
+                }
+                let vram = desc.DedicatedVideoMemory;
+                if best.as_ref().is_none_or(|(b, _, _, _)| vram > *b) {
+                    best = Some((vram, name_of(&desc), desc.AdapterLuid, adapter));
+                }
+            }
+            if let Some((_, name, luid, best_adapter)) = best {
+                drop(default);
+                let device = make(Some(&best_adapter), true)?;
+                record_chosen_adapter(name, luid);
+                Ok(device)
+            } else {
+                record_chosen_adapter(named(taken), taken);
+                Ok(default)
+            }
+        } else {
+            record_chosen_adapter(named(taken), taken);
+            Ok(default)
+        };
     };
-    if capable && !integrated {
+    if capable && !integrated && !default_is_software {
         let name = named(taken);
         tracing::info!(adapter = %name, "host card: the default one");
         record_chosen_adapter(name, taken);
@@ -6873,6 +6929,23 @@ mod adapter_tests {
         assert!(!adapter_named("rtx", 0, igpu));
         assert!(adapter_named("intel", 0, igpu));
         assert!(!adapter_named("", 0, igpu));
+    }
+
+    #[test]
+    fn basic_render_driver_and_software_flags_are_rejected() {
+        use super::is_software_adapter;
+        use windows::Win32::Graphics::Dxgi::{DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE};
+        let mut desc = DXGI_ADAPTER_DESC1::default();
+        desc.VendorId = 0x10de;
+        desc.DeviceId = 0x2684;
+        assert!(!is_software_adapter(&desc));
+        desc.VendorId = 0x1414;
+        desc.DeviceId = 0x008c;
+        assert!(is_software_adapter(&desc));
+        desc.VendorId = 0x10de;
+        desc.DeviceId = 0x2684;
+        desc.Flags = DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32;
+        assert!(is_software_adapter(&desc));
     }
 }
 
@@ -7865,6 +7938,70 @@ impl Drop for ReservedGraphics<'_> {
 fn with_graphics_turn<R>(turn: &GraphicsTurn, queue: usize, f: impl FnOnce() -> R) -> R {
     let _turn = (queue == crate::queues::GRAPHICS).then(|| turn.reserve());
     f()
+}
+
+/// Leaves `graphics_turn` free when a separate Streamline proxy queue owns the
+/// swap chain (its reserved return fence already orders tagged-input writes);
+/// keeps serialization for shared-queue, pacer, and native paths (ref
+/// `67-moist-larp 6c49a072`).
+#[inline]
+fn with_present_turn<Q: Eq, R>(
+    turn: &GraphicsTurn,
+    graphics: Q,
+    streamline_owner: Option<Q>,
+    call: impl FnOnce() -> R,
+) -> R {
+    if streamline_owner.is_some_and(|owner| owner != graphics) {
+        call()
+    } else {
+        with_graphics_turn(turn, crate::queues::GRAPHICS, call)
+    }
+}
+
+/// Default cap of `LARP_INLINE_PIECE_COPIES=1` (8 MiB, ref `L3-vibox e51aaece`).
+const INLINE_PIECE_DEFAULT_BYTES: u64 = 8 << 20;
+static PIECES_INLINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PIECE_BATCHES: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// Parses `LARP_INLINE_PIECE_COPIES` (default OFF for clean Tier 1 A/B).
+fn inline_piece_copies_for(raw: Option<&str>) -> Option<u64> {
+    let v = raw?.trim();
+    if matches!(v, "" | "0" | "false" | "FALSE" | "off" | "OFF") {
+        None
+    } else if matches!(v, "1" | "true" | "TRUE" | "on" | "ON") {
+        Some(INLINE_PIECE_DEFAULT_BYTES)
+    } else {
+        v.parse::<u64>().ok().filter(|&n| n > 0)
+    }
+}
+
+fn inline_piece_copies() -> Option<u64> {
+    static CAP: OnceLock<Option<u64>> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        inline_piece_copies_for(std::env::var("LARP_INLINE_PIECE_COPIES").ok().as_deref())
+    })
+}
+
+#[inline]
+fn inline_copy_decision(
+    queue: usize,
+    copy_queue_idle: bool,
+    total_bytes: u64,
+    has_pieces: bool,
+    piece_cap: Option<u64>,
+) -> bool {
+    queue == crate::queues::GRAPHICS
+        && copy_queue_idle
+        && has_pieces
+        && piece_cap.is_some_and(|cap| total_bytes <= cap)
+}
+
+#[inline]
+fn copies_wait_for_tiles(pieces: bool, inline: bool) -> bool {
+    pieces && !inline
 }
 
 fn discard_deferred_frame<T>(released: bool, take_frame: impl FnOnce(bool) -> Option<T>) -> bool {
@@ -13966,6 +14103,13 @@ impl Touch {
     /// Per-group watermark conflict check against resolved flight `other` above `floor`,
     /// returning `(max_conflicting_fence_above_floor, Shared)`.
     fn meet_above_detail(&self, other: &Touch, floor: u64) -> (Option<u64>, Shared) {
+        self.meet_above_detail_with::<{ cfg!(any(test, feature = "diagnostics")) }>(other, floor)
+    }
+
+    /// Const-generic specialization of [`Touch::meet_above_detail`] (ref
+    /// `67-moist-larp 683976db`): skips the `s.held` double scan when `!DETAILS`
+    /// (release builds only consume `need` and `s.order`).
+    fn meet_above_detail_with<const DETAILS: bool>(&self, other: &Touch, floor: u64) -> (Option<u64>, Shared) {
         let mut s = Shared::default();
         let mut need = 0u64;
         let other_end = if other.end_fence != 0 { other.end_fence } else { u64::MAX };
@@ -14091,12 +14235,14 @@ impl Touch {
             s.order = true;
         }
 
-        s.held = self
-            .held_spans
-            .iter()
-            .any(|sa| other.held_spans.iter().any(|sb| std::sync::Arc::ptr_eq(sa, sb)))
-            || self.iter_held().any(|k| other.names(k))
-            || other.iter_held().any(|k| self.names(k));
+        if DETAILS {
+            s.held = self
+                .held_spans
+                .iter()
+                .any(|sa| other.held_spans.iter().any(|sb| std::sync::Arc::ptr_eq(sa, sb)))
+                || self.iter_held().any(|k| other.names(k))
+                || other.iter_held().any(|k| self.names(k));
+        }
 
         ((need > 0).then_some(need), s)
     }
@@ -18176,6 +18322,7 @@ impl Host {
     fn early_copy_kick(
         &self,
         number: u64,
+        is_graphics: bool,
         kick_pieces: bool,
         tracker: &mut CopyFenceTracker,
     ) -> Vec<crate::shadow::OwnedSend> {
@@ -18367,7 +18514,9 @@ impl Host {
                         if let Some((ref queued, ref arenas, ref buffer, _)) = heap {
                             copies.extend(queued.iter().map(|q| q.copy_to(buffer, arenas)));
                         }
-                        self.copy_send_refs(number, &copies);
+                        if !copies.is_empty() {
+                            self.copy_send_refs(number, &copies);
+                        }
                         drop(copies);
                         crate::sparse::send(self);
                         self.copies_behind_tiles();
@@ -18385,21 +18534,99 @@ impl Host {
                         self.copy_send_refs(number, &piece_copies);
                         drop(piece_copies);
                     } else {
+                        let piece_cap = inline_piece_copies();
+                        let copy_queue_idle = piece_cap.is_some()
+                            && !COPIES_UNSIGNALLED.load(Ordering::Relaxed)
+                            && self.copy_sent.load(Ordering::Acquire)
+                                <= self.copy_waited[crate::queues::GRAPHICS].load(Ordering::Acquire);
+                        let piece_bytes: u64 = pieces_fresh
+                            .iter()
+                            .chain(pieces_overwrite.iter())
+                            .fold(0u64, |acc, c| acc.saturating_add(c.len));
+                        let inline_pieces = inline_copy_decision(
+                            if is_graphics { crate::queues::GRAPHICS } else { crate::queues::COMPUTE },
+                            copy_queue_idle,
+                            piece_bytes,
+                            n_pieces > 0,
+                            piece_cap,
+                        );
                         if n_pieces > 0 {
                             crate::sparse::send(self);
-                            self.copies_behind_tiles();
+                            if copies_wait_for_tiles(true, inline_pieces) {
+                                self.copies_behind_tiles();
+                            }
+                        }
+                        let mut inlined_ok = false;
+                        if inline_pieces {
+                            if let Some((lease, cmd)) = self.small_list() {
+                                unsafe {
+                                    let all_pieces: Vec<_> =
+                                        pieces_fresh.iter().chain(pieces_overwrite.iter()).collect();
+                                    let mut widths: FastMap<usize, u64> = FastMap::default();
+                                    let mut seen_dsts = FastSet::default();
+                                    let mut back_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+                                    for c in &all_pieces {
+                                        let dst_raw = c.to.as_raw() as usize;
+                                        let src_raw = c.from.as_raw() as usize;
+                                        let dst_w = *widths.entry(dst_raw).or_insert_with(|| c.to.GetDesc().Width);
+                                        let src_w = *widths.entry(src_raw).or_insert_with(|| c.from.GetDesc().Width);
+                                        if validate_buffer_copy(dst_raw, dst_w, c.at, src_raw, src_w, c.offset, c.len).is_ok() {
+                                            cmd.list.CopyBufferRegion(&c.to, c.at, &c.from, c.offset, c.len);
+                                            if seen_dsts.insert(dst_raw) {
+                                                back_barriers.push(transition(
+                                                    &c.to,
+                                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                                    D3D12_RESOURCE_STATE_COMMON,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    if !back_barriers.is_empty() {
+                                        cmd.list.ResourceBarrier(&back_barriers);
+                                    }
+                                }
+                                let sent = unsafe { cmd.list.Close() };
+                                if sent.is_ok() {
+                                    self.exec_leaving(
+                                        crate::queues::GRAPHICS,
+                                        &[Some(cmd.list.clone().into())],
+                                        crate::sendjoin::Leaves::States,
+                                    );
+                                    PIECES_INLINED.store(true, Ordering::Release);
+                                    PIECE_BATCHES[0].fetch_add(1, Ordering::Relaxed);
+                                    let mut piece_res: Vec<ID3D12Resource> = Vec::with_capacity(n_pieces * 2);
+                                    for c in pieces_fresh.iter().chain(pieces_overwrite.iter()) {
+                                        piece_res.push(c.to.clone());
+                                        piece_res.push(c.from.clone());
+                                    }
+                                    keep_small_with_resources(number, (lease, cmd), Vec::new(), piece_res);
+                                    inlined_ok = true;
+                                } else {
+                                    keep_small(number, (lease, cmd), Vec::new());
+                                }
+                            }
+                            if !inlined_ok {
+                                self.copies_behind_tiles();
+                                self.copies_behind_inlined_pieces();
+                                PIECE_BATCHES[1].fetch_add(1, Ordering::Relaxed);
+                            }
+                        } else if piece_cap.is_some() && n_pieces > 0 {
+                            self.copies_behind_inlined_pieces();
+                            PIECE_BATCHES[1].fetch_add(1, Ordering::Relaxed);
                         }
                         let zeros = up.iter().any(|s| s.tail > 0).then(|| self.zeros()).flatten();
                         let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
-                        for c in pieces_fresh.iter().chain(pieces_overwrite.iter()) {
-                            copies.push(CopyRef {
-                                class: c.class,
-                                to: &c.to,
-                                from: &c.from,
-                                offset: c.offset,
-                                at: c.at,
-                                len: c.len,
-                            });
+                        if !inlined_ok {
+                            for c in pieces_fresh.iter().chain(pieces_overwrite.iter()) {
+                                copies.push(CopyRef {
+                                    class: c.class,
+                                    to: &c.to,
+                                    from: &c.from,
+                                    offset: c.offset,
+                                    at: c.at,
+                                    len: c.len,
+                                });
+                            }
                         }
                         for send in &up {
                             let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
@@ -18429,7 +18656,9 @@ impl Host {
                         if let Some((ref queued, ref arenas, ref buffer, _)) = heap {
                             copies.extend(queued.iter().map(|q| q.copy_to(buffer, arenas)));
                         }
-                        self.copy_send_refs(number, &copies);
+                        if !copies.is_empty() {
+                            self.copy_send_refs(number, &copies);
+                        }
                         drop(copies);
                     }
                     let copy_fence_val = self.signal_copies();
@@ -18739,7 +18968,9 @@ impl Host {
                         if let Some((ref queued, ref arenas, ref buffer, _)) = heap {
                             copies.extend(queued.iter().map(|q| q.copy_to(buffer, arenas)));
                         }
-                        self.copy_send_refs(number, &copies);
+                        if !copies.is_empty() {
+                            self.copy_send_refs(number, &copies);
+                        }
                         drop(copies);
                         crate::sparse::send(self);
                         self.copies_behind_tiles();
@@ -18801,7 +19032,9 @@ impl Host {
                         if let Some((ref queued, ref arenas, ref buffer, _)) = heap {
                             copies.extend(queued.iter().map(|q| q.copy_to(buffer, arenas)));
                         }
-                        self.copy_send_refs(number, &copies);
+                        if !copies.is_empty() {
+                            self.copy_send_refs(number, &copies);
+                        }
                         drop(copies);
                     }
                     if heap.is_some() || up.iter().any(|s| s.copy.has_direct()) {
@@ -25701,7 +25934,7 @@ impl Host {
         // The flight is published on `QUEUE_RINGS[flight_q]` and `LINE`; drop
         // `self.submitted` before `relay_wait(WHY_MOST)` so `execute_present_copy`
         // and the other queue never block behind the 256-list soft cap (`V4-A6`).
-        drop(submitted);
+        release_submission_lock(submitted);
         crate::submitzones::to(crate::submitzones::Place::Most);
         let cap = late_most();
         if total_in_flight_lists() >= cap {
@@ -25809,6 +26042,23 @@ impl Host {
         with_graphics_turn(&self.graphics_turn, queue, || f(&self.queues[queue]))
     }
 
+    /// `LARP_INLINE_PIECE_COPIES` only: orders copy-queue writes behind an
+    /// earlier graphics-queue inlined piece batch via the graphics queue's
+    /// last signal (called under the submission lock; no cycle with `behind_copies`).
+    fn copies_behind_inlined_pieces(&self) {
+        if !PIECES_INLINED.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let g = crate::queues::GRAPHICS;
+        let value = self.signalled[g].load(Ordering::Acquire);
+        if value > 0 && fence_completed_value(&self.fences[g]) < value {
+            // SAFETY: copy queue and graphics fence remain live for the Host lifetime.
+            if let Err(e) = unsafe { queue_wait(&self.copy_queue, &self.fences[g], value) } {
+                fail(format_args!("copy queue could not wait for inlined pieces ({e})"));
+            }
+        }
+    }
+
     /// Presents `swap_chain` during a graphics turn while bracketing the DXGI
     /// call with Reflex PresentStart/PresentEnd when `reflex` is `Some` (`#6189`, `#6864`).
     pub(crate) fn present_swap_chain_args(
@@ -25818,11 +26068,26 @@ impl Host {
         flags: DXGI_PRESENT,
         reflex: Option<&mut crate::reflex::Presentation<'_>>,
     ) -> windows::core::HRESULT {
+        self.present_swap_chain_args_on(swap_chain, interval, flags, reflex, None)
+    }
+
+    /// Like [`Host::present_swap_chain_args`], leaving `graphics_turn` free when
+    /// `streamline_owner` names a distinct proxy direct queue (`67-moist-larp 6c49a072`).
+    fn present_swap_chain_args_on(
+        &self,
+        swap_chain: &IDXGISwapChain3,
+        interval: u32,
+        flags: DXGI_PRESENT,
+        reflex: Option<&mut crate::reflex::Presentation<'_>>,
+        streamline_owner: Option<&ID3D12CommandQueue>,
+    ) -> windows::core::HRESULT {
         self.queue_op(crate::queues::GRAPHICS);
-        with_graphics_turn(&self.graphics_turn, crate::queues::GRAPHICS, || {
+        let graphics = self.queues[crate::queues::GRAPHICS].as_raw();
+        let owner = streamline_owner.map(windows::core::Interface::as_raw);
+        with_present_turn(&self.graphics_turn, graphics, owner, || {
             let _qlock = lock_graphics_queue();
             larp_core::flight::note_present_call();
-            // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
+            // SAFETY: valid swap chain created on its owning queue.
             crate::reflex::present(reflex, || unsafe { swap_chain.Present(interval, flags) })
         })
     }
@@ -26485,7 +26750,7 @@ impl Host {
                         || r.has_held_spans.load(Ordering::Relaxed)
                         || r.fed_held_ptr.load(Ordering::Relaxed) != 0
                 });
-            self.early_copy_kick(this_submission, kick_pieces, &mut copy_tracker)
+            self.early_copy_kick(this_submission, is_graphics, kick_pieces, &mut copy_tracker)
         } else {
             Vec::new()
         };
@@ -28627,10 +28892,21 @@ impl HostList {
     /// submission finished (a host list is submitted again only after
     /// that), and with the list closed.
     pub(crate) fn reset(&self) {
+        self.reset_for_recording(false);
+    }
+
+    /// Opens a list for recording; `spare` may skip the second clear only when
+    /// the list just came from the idle pool after release already cleared it
+    /// (ref `01-vodka d96453a`).
+    #[allow(dead_code)]
+    pub(crate) fn reset_for_recording(&self, spare: bool) {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self._alive.used();
-        if !crate::perf_flags::opt_list_reuse() || self.dirty.load(Ordering::Relaxed) {
+        if spare {
+            debug_assert!(self.released());
+            debug_assert!(!self.dirty.load(Ordering::Relaxed));
+        } else if !crate::perf_flags::opt_list_reuse() || self.dirty.load(Ordering::Relaxed) {
             self.clear();
         }
         self.open();
@@ -37923,12 +38199,36 @@ fn window_class_name(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..len as usize])
 }
 
+/// Minimum client size for a foreign (non-hooked) window to be considered as a
+/// swap-chain target (rejects tiny mod menus and 1x1 overlay windows; ref `01-vodka 9d732b4`).
+const MIN_FOREIGN_WINDOW: (i32, i32) = (320, 200);
+
+#[inline]
+fn foreign_window_allowed(ex_style: u32, width: i32, height: i32) -> bool {
+    ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) == 0
+        && width >= MIN_FOREIGN_WINDOW.0
+        && height >= MIN_FOREIGN_WINDOW.1
+}
+
+/// Prevents a large foreign/mod window from hijacking the swap chain while the
+/// title's own hooked window already exists but is still hidden.
+#[inline]
+fn pick_window_with_hidden(found: &[Candidate], title_hidden: bool) -> Option<usize> {
+    let picked = pick_title_window(found)?;
+    if title_hidden && !found.iter().any(|c| c.hwnd == picked && c.hooked) {
+        None
+    } else {
+        Some(picked)
+    }
+}
+
 fn select_title_window(exclude: Option<HWND>, skip_unadoptable: bool) -> (Option<Candidate>, usize) {
     struct VisitState {
         exclude: usize,
         noted: Vec<(usize, bool)>,
         fallbacks: Vec<usize>,
         skip_unadoptable: bool,
+        title_hidden: bool,
         found: Vec<Candidate>,
     }
     extern "system" fn visit(hwnd: HWND, state: LPARAM) -> windows::core::BOOL {
@@ -37942,22 +38242,34 @@ fn select_title_window(exclude: Option<HWND>, skip_unadoptable: bool) -> (Option
         // SAFETY: a window handle from the enumeration; `process` is local.
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut process));
-            if process == windows::Win32::System::Threading::GetCurrentProcessId()
-                && IsWindowVisible(hwnd).as_bool()
-            {
+            if process == windows::Win32::System::Threading::GetCurrentProcessId() {
                 let entry = state.noted.iter().find(|&&(h, _)| h == raw).copied();
                 if state.skip_unadoptable && entry.is_some_and(|(_, unadoptable)| unadoptable) {
                     return true.into();
                 }
                 let hooked = entry.is_some();
+                if !IsWindowVisible(hwnd).as_bool() {
+                    if hooked {
+                        state.title_hidden = true;
+                    }
+                    return true.into();
+                }
+                let sized = if hooked {
+                    hooked_window_usable(hwnd)
+                } else {
+                    let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                    let Some((w, h)) = window_client_dims(hwnd) else {
+                        return true.into();
+                    };
+                    if !foreign_window_allowed(ex_style, w, h) {
+                        return true.into();
+                    }
+                    true
+                };
                 state.found.push(Candidate {
                     hwnd: raw,
                     hooked,
-                    sized: if hooked {
-                        hooked_window_usable(hwnd)
-                    } else {
-                        window_sized(hwnd)
-                    },
+                    sized,
                 });
             }
         }
@@ -37976,11 +38288,12 @@ fn select_title_window(exclude: Option<HWND>, skip_unadoptable: bool) -> (Option
         noted,
         fallbacks,
         skip_unadoptable,
+        title_hidden: false,
         found: Vec::new(),
     };
     // SAFETY: the callback only appends to `state.found`, which outlives `EnumWindows`.
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut state as isize)) };
-    let picked = pick_title_window(&state.found)
+    let picked = pick_window_with_hidden(&state.found, state.title_hidden)
         .and_then(|hwnd| state.found.iter().copied().find(|c| c.hwnd == hwnd));
     (picked, state.found.len())
 }
@@ -38119,6 +38432,28 @@ mod title_window_tests {
     }
 
     #[test]
+    fn foreign_window_filter_and_hidden_title_guard() {
+        use super::{
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, foreign_window_allowed,
+            pick_window_with_hidden,
+        };
+        assert!(foreign_window_allowed(0, 1280, 720));
+        assert!(foreign_window_allowed(0, 320, 200));
+        assert!(!foreign_window_allowed(0, 319, 200));
+        assert!(!foreign_window_allowed(0, 1, 1));
+        assert!(!foreign_window_allowed(WS_EX_TOOLWINDOW.0, 1280, 720));
+        assert!(!foreign_window_allowed(WS_EX_NOACTIVATE.0, 1280, 720));
+        assert!(!foreign_window_allowed(WS_EX_TRANSPARENT.0, 1280, 720));
+
+        assert_eq!(pick_window_with_hidden(&[window(10, false, true)], false), Some(10));
+        assert_eq!(pick_window_with_hidden(&[window(10, false, true)], true), None);
+        assert_eq!(
+            pick_window_with_hidden(&[window(10, false, true), window(20, true, true)], true),
+            Some(20)
+        );
+    }
+
+    #[test]
     fn title_window_registry_and_adoption_check() {
         let _lock = TITLE_WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let fake = 0x1_0001usize as *mut std::ffi::c_void;
@@ -38238,6 +38573,95 @@ mod title_window_tests {
             assert_eq!(exclusive_after_event(&pending, || state), state == Some(true));
             assert!(!pending.load(Ordering::Relaxed));
         }
+    }
+}
+
+/// Releases the submission lock before a flow-control wait on the flight line
+/// (`relay_wait`): once a flight is published in submission order, holding the
+/// lock across the wait can stall `execute_present_copy` and landing observers.
+/// Kept as a named helper so the lock-release ordering is unit-testable.
+#[inline]
+fn release_submission_lock(submitted: std::sync::MutexGuard<'_, [u64; 2]>) {
+    drop(submitted);
+}
+
+#[cfg(test)]
+mod line_wait_lock_tests {
+    use super::release_submission_lock;
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
+    use std::time::Duration;
+
+    #[test]
+    fn line_wait_does_not_hold_the_submission_lock_before_relay_lands() {
+        let submission = Arc::new(Mutex::new([0u64; 2]));
+        let line_full = Arc::new((Mutex::new(true), Condvar::new()));
+        let (parked, wait) = mpsc::channel();
+        let waiter = {
+            let submission = Arc::clone(&submission);
+            let line_full = Arc::clone(&line_full);
+            std::thread::spawn(move || {
+                let guard = submission.lock().unwrap_or_else(|e| e.into_inner());
+                release_submission_lock(guard);
+                parked.send(()).unwrap();
+                let (full, cv) = &*line_full;
+                let mut full = full.lock().unwrap_or_else(|e| e.into_inner());
+                while *full {
+                    full = cv.wait(full).unwrap_or_else(|e| e.into_inner());
+                }
+            })
+        };
+        wait.recv_timeout(Duration::from_secs(5))
+            .expect("waiter reached LineWait");
+        let guard = submission
+            .try_lock()
+            .expect("LineWait must not hold the submission lock");
+        drop(guard);
+        let (full, cv) = &*line_full;
+        *full.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        cv.notify_all();
+        waiter.join().unwrap();
+    }
+
+    #[test]
+    fn only_a_separate_streamline_present_leaves_the_graphics_turn_free() {
+        let turn = super::GraphicsTurn::default();
+        for (owner, held) in [(None, true), (Some(1usize), true), (Some(2usize), false)] {
+            let result = super::with_present_turn(&turn, 1usize, owner, || {
+                assert_eq!(*turn.busy.lock().unwrap(), held, "owner={owner:?}");
+                42
+            });
+            assert_eq!(result, 42);
+            assert!(!*turn.busy.lock().unwrap());
+        }
+        let (done, rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            super::with_present_turn(&turn, 1usize, Some(2usize), || {
+                scope.spawn(|| {
+                    super::with_graphics_turn(&turn, crate::queues::GRAPHICS, || {
+                        done.send(()).unwrap()
+                    });
+                });
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("graphics submit must not stall behind separate proxy present");
+            });
+        });
+    }
+
+    #[test]
+    fn inline_piece_copies_gate_defaults_off_and_orders_tiles() {
+        use super::{copies_wait_for_tiles, inline_copy_decision, inline_piece_copies_for};
+        assert_eq!(inline_piece_copies_for(None), None);
+        assert_eq!(inline_piece_copies_for(Some("0")), None);
+        assert_eq!(inline_piece_copies_for(Some("off")), None);
+        assert_eq!(inline_piece_copies_for(Some("1")), Some(8 << 20));
+        assert_eq!(inline_piece_copies_for(Some("4194304")), Some(4 << 20));
+        assert!(!inline_copy_decision(crate::queues::GRAPHICS, true, 1024, true, None));
+        assert!(inline_copy_decision(crate::queues::GRAPHICS, true, 1024, true, Some(4096)));
+        assert!(!inline_copy_decision(crate::queues::GRAPHICS, false, 1024, true, Some(4096)));
+        assert!(!inline_copy_decision(crate::queues::COMPUTE, true, 1024, true, Some(4096)));
+        assert!(!copies_wait_for_tiles(true, true));
+        assert!(copies_wait_for_tiles(true, false));
+        assert!(!copies_wait_for_tiles(false, false));
     }
 }
 

@@ -3336,6 +3336,9 @@ impl HostHeap {
     /// then: the decision and the null are one step to every making.
     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
         use windows::core::Interface;
+        if index >= self.count {
+            return false;
+        }
         let _stripe = self.made_locks[made_stripe(index)]
             .0
             .lock()
@@ -3405,6 +3408,10 @@ impl HostHeap {
     /// holds over its read of the record and its judgement
     /// (`super::event_record`).
     pub(crate) fn apart<R>(&self, index: u32, f: impl FnOnce() -> R) -> R {
+        if index >= self.count {
+            // No host slot can be made here, but the title write still runs (`#336`).
+            return f();
+        }
         let lock = &self.made_locks[made_stripe(index)].0;
         let _made = loop {
             let made = match lock.try_lock() {
@@ -6097,6 +6104,9 @@ impl HostHeap {
     /// a slot never made or left null.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
+        if index >= self.count {
+            return None;
+        }
         let _stripe = match self.made_locks[made_stripe(index)].0.try_lock() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -9934,5 +9944,35 @@ mod tests {
         assert!(typed_store_with(300, &fast, &overflow, |_| {
             panic!("cached overflow hit must not re-probe")
         }));
+    }
+
+    #[test]
+    fn out_of_range_descriptor_slots_skip_locked_stripes() {
+        if host().is_none() {
+            eprintln!("no host GPU; skipped");
+            return;
+        }
+        let heap = Arc::new(HostHeap::new(false, 64).expect("host heap"));
+        let texture = host().unwrap().uav_buffer(crate::hostmem::Pool::Copies, 4096).expect("buf");
+        let locks: Vec<_> = heap
+            .made_locks
+            .iter()
+            .map(|l| l.0.lock().unwrap_or_else(|e| e.into_inner()))
+            .collect();
+        let other = Arc::clone(&heap);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            for index in [64u32, 65, u32::MAX] {
+                #[cfg(feature = "diagnostics")]
+                assert!(other.describe_slot(index).is_none());
+                assert!(!other.unmake_shown(index, 0, &texture));
+                assert_eq!(other.apart(index, || index), index);
+            }
+            tx.send(()).unwrap();
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(locks);
+        result.expect("invalid indices must bypass all stripes");
+        worker.join().unwrap();
     }
 }

@@ -213,6 +213,82 @@ pub(crate) fn mapped(
 
 // ----- The copies -----
 
+/// Emits a single fused `ID3D12GraphicsCommandList7::Barrier` call for
+/// [`behind`]: an enhanced global `ALL_SHADING|COPY -> COPY` barrier when
+/// `has_buffer_copies` is true (covering both shader UAV writes and prior copy
+/// writes to readback objects) combined with the `to` texture barriers.
+/// Requires `ID3D12GraphicsCommandList7` explicitly when `!to.is_empty()`, and
+/// falls back to legacy `UAV(NULL)` only on the buffer-only path (`to.is_empty()`).
+/// Ported from `L3-vibox f2b639ac`/`3d3c53aa` (GPL-3.0-or-later).
+fn record_copy_barriers(
+    list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+    has_buffer_copies: bool,
+    to: &[crate::barriers::Texture],
+) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BARRIER_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_SYNC,
+        D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE, D3D12_GLOBAL_BARRIER,
+        D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_TEXTURE_BARRIER,
+        ID3D12GraphicsCommandList7,
+    };
+    use windows::core::Interface;
+
+    const _: () = assert!(std::mem::size_of::<crate::barriers::Texture>() == std::mem::size_of::<D3D12_TEXTURE_BARRIER>());
+    const _: () = assert!(std::mem::align_of::<crate::barriers::Texture>() == std::mem::align_of::<D3D12_TEXTURE_BARRIER>());
+
+    if !has_buffer_copies && to.is_empty() {
+        return;
+    }
+    let list7 = match list.cast::<ID3D12GraphicsCommandList7>() {
+        Ok(list7) => list7,
+        Err(_) if to.is_empty() => {
+            // Buffer-only path: no texture barriers require list7, keep legacy UAV(NULL).
+            // SAFETY: an open list; the legacy fallback drains all shaders.
+            unsafe {
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                }]);
+            }
+            return;
+        }
+        Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
+    };
+    let global = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(
+            (crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_COPY) as i32,
+        ),
+        SyncAfter: D3D12_BARRIER_SYNC(crate::barriers::SYNC_COPY as i32),
+        AccessBefore: D3D12_BARRIER_ACCESS(
+            (crate::barriers::ACCESS_UNORDERED_ACCESS | crate::barriers::ACCESS_COPY_DEST) as i32,
+        ),
+        AccessAfter: D3D12_BARRIER_ACCESS(crate::barriers::ACCESS_COPY_SOURCE as i32),
+    };
+    // SAFETY: `barriers::Texture` is `#[repr(C)]` with size/align asserted against
+    // `D3D12_TEXTURE_BARRIER` above.
+    let textures: Vec<D3D12_TEXTURE_BARRIER> = to
+        .iter()
+        .map(|t| unsafe { std::mem::transmute_copy(t) })
+        .collect();
+    let mut groups = Vec::with_capacity(2);
+    if has_buffer_copies {
+        groups.push(D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
+        });
+    }
+    if !textures.is_empty() {
+        groups.push(D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: textures.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: textures.as_ptr() },
+        });
+    }
+    // SAFETY: `list7` is open and local barrier structs/textures outlive the call.
+    unsafe { list7.Barrier(&groups) };
+}
+
 /// The list behind submission `number` of `runs` that copies each texture
 /// read through a readback buffer that their lists wrote (and each asked
 /// for since the last submission) into its buffer (`buffers`), and the
@@ -270,10 +346,10 @@ pub(crate) fn behind<'a>(
     tail.mark("layer: copies back behind the lists");
     let list = tail.list();
     // The textures are live (the runs and the work hold them).
-    crate::barriers::record_textures(list, &to);
+    record_copy_barriers(list, !buffer_copies.is_empty(), &to);
     buffers::record(list, &mut kept, number);
+    readbacks::record_raw(list, &buffer_copies);
     crate::barriers::record_textures(list, &from);
-    readbacks::record(list, &buffer_copies);
     tail.finish_mark();
     readbacks::recorded(last, buffer_copies, frame);
     textures_recorded(last, kept, frame);
