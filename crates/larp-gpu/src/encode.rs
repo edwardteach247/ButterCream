@@ -1174,6 +1174,9 @@ impl OpenChunkEncoder {
                 depth,
                 depth_view_idx,
             } => {
+                if state.has_pending_mdei() {
+                    state.flush_mdei(host);
+                }
                 let handles = &chunk.u64s[handles_off as usize..(handles_off + handles_len) as usize];
                 let views = &chunk.rtv_records[views_off as usize..(views_off + views_len) as usize];
                 let depth_view = (depth_view_idx != u32::MAX)

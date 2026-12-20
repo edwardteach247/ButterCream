@@ -5615,7 +5615,7 @@ pub(crate) fn clear_rtv_on(
     let desc = record.desc();
     let rtv = host.rtv(0, Some(texture), desc.as_ref());
     list.leave_mesh_pipeline();
-    list.mark_gpu_work();
+    list.mark_gpu_clear_work();
     let mut halved_stack = [windows::Win32::Foundation::RECT::default(); 16];
     let mut halved_vec = Vec::new();
     let clear_rects = match rects {
@@ -5666,21 +5666,47 @@ pub(crate) fn clear_rtv_on(
             }
         }
         list.list.ClearRenderTargetView(rtv, &canonical, clear_rects);
-        if clear_rects.is_none() && crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+        if list.has_pending_discards() {
+            use windows::Win32::Graphics::Direct3D12::{
+                D3D12_RTV_DIMENSION_TEXTURE2D, D3D12_RTV_DIMENSION_TEXTURE2DMS,
+            };
             use windows::core::Interface;
-            let tex_desc = texture.GetDesc();
-            if tex_desc.MipLevels == 1 && tex_desc.DepthOrArraySize == 1 {
-                crate::barriers::graph::record_full_overwrite_clear(
-                    texture.as_raw() as usize,
-                    tex_desc.Format.0 as u32,
-                    crate::barriers::WHOLE,
-                    (tex_desc.Width as u32, tex_desc.Height),
-                    tex_desc.SampleDesc.Count,
-                    0,
-                    true,
-                    true,
-                    true,
-                );
+            let res = texture.as_raw() as usize;
+            let clear_is_zero = canonical.iter().all(|&c| c == 0.0);
+            let full_rtv_desc = match desc.as_ref() {
+                None => true,
+                Some(d) => match d.ViewDimension {
+                    D3D12_RTV_DIMENSION_TEXTURE2D => {
+                        let t2 = d.Anonymous.Texture2D;
+                        t2.MipSlice == 0 && t2.PlaneSlice == 0
+                    }
+                    D3D12_RTV_DIMENSION_TEXTURE2DMS => true,
+                    _ => false,
+                },
+            };
+            let mut proven = 0usize;
+            if clear_rects.is_none() && clear_is_zero && full_rtv_desc {
+                let tex_desc = texture.GetDesc();
+                if tex_desc.MipLevels == 1
+                    && tex_desc.DepthOrArraySize == 1
+                    && tex_desc.SampleDesc.Count == 1
+                {
+                    proven = crate::barriers::graph::record_full_overwrite_clear_on(
+                        list,
+                        res,
+                        tex_desc.Format.0 as u32,
+                        crate::barriers::WHOLE,
+                        (tex_desc.Width as u32, tex_desc.Height),
+                        tex_desc.SampleDesc.Count,
+                        0,
+                        true,
+                        true,
+                        true,
+                    );
+                }
+            }
+            if proven == 0 {
+                crate::barriers::graph::taint_pending_discards_for_resource_on(list, res);
             }
         }
     }
@@ -5764,9 +5790,10 @@ pub(crate) fn clear_dsv_on(
         return;
     };
     let depth = if clear_fast_on() { canonicalize_clear_f32(depth) } else { depth };
-    let dsv = host.dsv(texture, record.depth_desc().as_ref());
+    let depth_desc = record.depth_desc();
+    let dsv = host.dsv(texture, depth_desc.as_ref());
     list.leave_mesh_pipeline();
-    list.mark_gpu_work();
+    list.mark_gpu_clear_work();
     let mut halved_stack = [windows::Win32::Foundation::RECT::default(); 16];
     let mut halved_vec = Vec::new();
     let clear_rects = match rects {
@@ -5787,24 +5814,49 @@ pub(crate) fn clear_dsv_on(
     unsafe {
         list.list
             .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags), depth, stencil, clear_rects);
-        if clear_rects.is_none() && crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+        if list.has_pending_discards() {
+            use windows::Win32::Graphics::Direct3D12::{
+                D3D12_DSV_DIMENSION_TEXTURE2D, D3D12_DSV_DIMENSION_TEXTURE2DMS,
+                D3D12_DSV_FLAG_NONE,
+            };
             use windows::core::Interface;
-            let tex_desc = texture.GetDesc();
-            let fmt = tex_desc.Format.0 as u32;
-            let full_planes = !crate::barriers::discard_zero::is_depth_stencil_with_stencil(fmt)
-                || (clear_flags & 3) == 3;
-            if tex_desc.MipLevels == 1 && tex_desc.DepthOrArraySize == 1 && full_planes {
-                crate::barriers::graph::record_full_overwrite_clear(
-                    texture.as_raw() as usize,
-                    fmt,
-                    crate::barriers::WHOLE,
-                    (tex_desc.Width as u32, tex_desc.Height),
-                    tex_desc.SampleDesc.Count,
-                    0,
-                    true,
-                    true,
-                    true,
-                );
+            let res = texture.as_raw() as usize;
+            let full_dsv_desc = match depth_desc.as_ref() {
+                None => true,
+                Some(d) if d.Flags == D3D12_DSV_FLAG_NONE => match d.ViewDimension {
+                    D3D12_DSV_DIMENSION_TEXTURE2D => d.Anonymous.Texture2D.MipSlice == 0,
+                    D3D12_DSV_DIMENSION_TEXTURE2DMS => true,
+                    _ => false,
+                },
+                Some(_) => false,
+            };
+            let mut proven = 0usize;
+            if clear_rects.is_none() && full_dsv_desc && depth == 0.0 && stencil == 0 {
+                let tex_desc = texture.GetDesc();
+                let fmt = tex_desc.Format.0 as u32;
+                let full_planes = !crate::barriers::discard_zero::is_depth_stencil_with_stencil(fmt)
+                    || (clear_flags & 3) == 3;
+                if tex_desc.MipLevels == 1
+                    && tex_desc.DepthOrArraySize == 1
+                    && tex_desc.SampleDesc.Count == 1
+                    && full_planes
+                {
+                    proven = crate::barriers::graph::record_full_overwrite_clear_on(
+                        list,
+                        res,
+                        fmt,
+                        crate::barriers::WHOLE,
+                        (tex_desc.Width as u32, tex_desc.Height),
+                        tex_desc.SampleDesc.Count,
+                        0,
+                        true,
+                        true,
+                        true,
+                    );
+                }
+            }
+            if proven == 0 {
+                crate::barriers::graph::taint_pending_discards_for_resource_on(list, res);
             }
         }
     };

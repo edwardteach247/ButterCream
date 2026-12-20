@@ -2730,9 +2730,9 @@ pub(crate) struct DiscardAcquisition {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PendingDiscard {
+pub(crate) struct PendingDiscard {
     dep: ResourceDep,
-    class: super::discard_zero::Class,
+    pub(crate) class: super::discard_zero::Class,
     samples: u32,
     clear_color_is_zero: bool,
     full_plane_coverage: bool,
@@ -2740,15 +2740,151 @@ struct PendingDiscard {
 
 const MAX_PENDING_DISCARDS: usize = 256;
 
-/// Live per-process fail-closed tracker connecting `barriers.rs::texture_aliased`
+fn note_acquisition_in(pending: &mut Vec<PendingDiscard>, item: PendingDiscard) {
+    if super::discard_zero::is_dag_tainted(&item.class) {
+        return;
+    }
+    if pending.len() >= MAX_PENDING_DISCARDS {
+        // Overflow: flush oldest fail-closed (escaping acquisition taints class).
+        let evicted = pending.remove(0);
+        super::discard_zero::note_dag_rt_overwrite(evicted.class, false);
+    }
+    // Replacing an unresolved discard on the same overlapping dep taints the prior one.
+    let mut i = 0;
+    while i < pending.len() {
+        if pending[i].dep.conflicts_with(item.dep) {
+            let old = pending.swap_remove(i);
+            super::discard_zero::note_dag_rt_overwrite(old.class, false);
+        } else {
+            i += 1;
+        }
+    }
+    pending.push(item);
+}
+
+fn apply_proof_in(
+    pending: &mut Vec<PendingDiscard>,
+    proof: FullOverwriteProof,
+    clear_span: Span,
+) -> usize {
+    let mut proven_n = 0usize;
+    let mut i = 0;
+    while i < pending.len() {
+        let p = pending[i];
+        if p.dep.resource == proof.resource
+            && ResourceRange::TextureSub(proof.sub).overlaps(p.dep.range)
+        {
+            let item = pending.swap_remove(i);
+            let mut dag = RenderGraphDag::default();
+            let a = dag.add_pass(
+                PassKind::BarrierPass,
+                &[PassAccess { dep: item.dep, kind: PassAccessKind::DiscardWrite }],
+            );
+            let w = dag.add_pass(
+                PassKind::RenderPass,
+                &[PassAccess { dep: item.dep, kind: PassAccessKind::Write }],
+            );
+            if item.full_plane_coverage {
+                dag.add_full_overwrite(w, proof);
+            }
+            let acq = DiscardAcquisition {
+                acq_pass: a,
+                dep: item.dep,
+                class: item.class,
+                samples: item.samples,
+                clear_color_is_zero: item.clear_color_is_zero,
+            };
+            proven_n += dag.evaluate_discard_elisions(&[acq]);
+        } else if p.dep.resource != proof.resource
+            && clear_span.is_some()
+            && super::discard_zero::meet(p.dep.span, clear_span)
+        {
+            // Clearing an aliased sibling sharing backing bytes invalidates `p` fail-closed.
+            let old = pending.swap_remove(i);
+            super::discard_zero::note_dag_rt_overwrite(old.class, false);
+        } else {
+            i += 1;
+        }
+    }
+    proven_n
+}
+
+fn observe_barriers_in(
+    pending: &mut Vec<PendingDiscard>,
+    textures: &[Texture],
+    res_spans: &[(usize, Span)],
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let mut i = 0;
+    while i < pending.len() {
+        let item = pending[i];
+        // `note_discard_acquisitions_on` runs strictly AFTER `observe_discard_barriers_on`,
+        // so any subsequent barrier touching an overlapping dep (even a fresh discard)
+        // means the prior acquisition escaped without an immediate clear -> taint fail-closed.
+        let invalidated = textures.iter().any(|t| {
+            if t.resource.is_null() {
+                return false;
+            }
+            let t_span = lookup_tex_span(t.resource, res_spans);
+            let t_dep = ResourceDep::texture(t.resource as usize, t.sub, t_span);
+            item.dep.conflicts_with(t_dep)
+        });
+        if invalidated {
+            let old = pending.swap_remove(i);
+            let mut dag = RenderGraphDag::default();
+            let a = dag.add_pass(
+                PassKind::BarrierPass,
+                &[PassAccess { dep: old.dep, kind: PassAccessKind::DiscardWrite }],
+            );
+            let acq = DiscardAcquisition {
+                acq_pass: a,
+                dep: old.dep,
+                class: old.class,
+                samples: old.samples,
+                clear_color_is_zero: old.clear_color_is_zero,
+            };
+            // Escaping/intervening barrier before proof returns 0 and taints `old.class`.
+            dag.evaluate_discard_elisions(&[acq]);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn taint_all_in(pending: &mut Vec<PendingDiscard>) {
+    for item in pending.drain(..) {
+        super::discard_zero::note_dag_rt_overwrite(item.class, false);
+    }
+}
+
+fn taint_resource_in(pending: &mut Vec<PendingDiscard>, resource: usize, res_span: Span) {
+    let mut i = 0;
+    while i < pending.len() {
+        let p = pending[i];
+        let matches = p.dep.resource == resource
+            || (res_span.is_some() && super::discard_zero::meet(p.dep.span, res_span));
+        if matches {
+            let old = pending.swap_remove(i);
+            super::discard_zero::note_dag_rt_overwrite(old.class, false);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Strictly intra-list fail-closed tracker connecting `barriers.rs::texture_aliased`
 /// discard acquisitions with verified [`FullOverwriteProof`]s via
-/// [`RenderGraphDag::try_evaluate_discard_elisions`] (`V6-E2`, gated strictly on
+/// [`RenderGraphDag::evaluate_discard_elisions`] (`V6-E2`, gated strictly on
 /// `LARP_DAG_OVERWRITE_ELIDE=1`).
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct DiscardOverwriteTracker {
     pending: Vec<PendingDiscard>,
 }
 
+#[cfg(test)]
 impl DiscardOverwriteTracker {
     pub(crate) fn note_acquisition(
         &mut self,
@@ -2758,179 +2894,138 @@ impl DiscardOverwriteTracker {
         clear_color_is_zero: bool,
         full_plane_coverage: bool,
     ) {
-        if self.pending.len() >= MAX_PENDING_DISCARDS {
-            // Overflow: flush oldest fail-closed (escaping acquisition taints class).
-            let evicted = self.pending.remove(0);
-            super::discard_zero::note_dag_rt_overwrite(evicted.class, false);
-        }
-        // Replacing an unresolved discard on the same overlapping dep taints the prior one.
-        let mut i = 0;
-        while i < self.pending.len() {
-            if self.pending[i].dep.conflicts_with(dep) {
-                let old = self.pending.swap_remove(i);
-                super::discard_zero::note_dag_rt_overwrite(old.class, false);
-            } else {
-                i += 1;
-            }
-        }
-        self.pending.push(PendingDiscard {
-            dep,
-            class,
-            samples,
-            clear_color_is_zero,
-            full_plane_coverage,
-        });
+        note_acquisition_in(
+            &mut self.pending,
+            PendingDiscard { dep, class, samples, clear_color_is_zero, full_plane_coverage },
+        );
     }
 
     pub(crate) fn apply_proof(&mut self, proof: FullOverwriteProof) -> usize {
-        let mut proven_n = 0usize;
-        let mut i = 0;
-        while i < self.pending.len() {
-            let p = self.pending[i];
-            if p.dep.resource == proof.resource
-                && ResourceRange::TextureSub(proof.sub).overlaps(p.dep.range)
-            {
-                let item = self.pending.swap_remove(i);
-                let mut dag = RenderGraphDag::default();
-                let a = dag.add_pass(
-                    PassKind::BarrierPass,
-                    &[PassAccess { dep: item.dep, kind: PassAccessKind::DiscardWrite }],
-                );
-                let w = dag.add_pass(
-                    PassKind::RenderPass,
-                    &[PassAccess { dep: item.dep, kind: PassAccessKind::Write }],
-                );
-                if item.full_plane_coverage {
-                    dag.add_full_overwrite(w, proof);
-                }
-                let acq = DiscardAcquisition {
-                    acq_pass: a,
-                    dep: item.dep,
-                    class: item.class,
-                    samples: item.samples,
-                    clear_color_is_zero: item.clear_color_is_zero,
-                };
-                proven_n += dag.evaluate_discard_elisions(&[acq]);
-            } else {
-                i += 1;
-            }
-        }
-        proven_n
+        apply_proof_in(&mut self.pending, proof, None)
     }
 
-    /// Evaluates any pending acquisitions touched by `textures` without a prior
-    /// [`FullOverwriteProof`] (read transition, partial write, or overlapping alias),
-    /// permanently tainting unproven classes fail-closed.
+    pub(crate) fn apply_proof_with_span(
+        &mut self,
+        proof: FullOverwriteProof,
+        clear_span: Span,
+    ) -> usize {
+        apply_proof_in(&mut self.pending, proof, clear_span)
+    }
+
     pub(crate) fn observe_barriers(
         &mut self,
         textures: &[Texture],
         res_spans: &[(usize, Span)],
     ) {
-        if self.pending.is_empty() {
-            return;
-        }
-        let mut i = 0;
-        while i < self.pending.len() {
-            let item = self.pending[i];
-            let invalidated = textures.iter().any(|t| {
-                if t.resource.is_null() {
-                    return false;
-                }
-                let t_span = lookup_tex_span(t.resource, res_spans);
-                let t_dep = ResourceDep::texture(t.resource as usize, t.sub, t_span);
-                let is_fresh_discard = t.discards_contents() || t.flags != 0;
-                if is_fresh_discard && t.resource as usize == item.dep.resource && t.sub == match item.dep.range { ResourceRange::TextureSub(s) => s, _ => [0; 6] } {
-                    // Wait: skip self-match from the very same barrier call that registered `item`.
-                    return false;
-                }
-                if !item.dep.conflicts_with(t_dep) {
-                    return false;
-                }
-                // Any read layout, alias overlap, or subsequent transition before proof taints fail-closed.
-                let is_read_or_copy = matches!(
-                    t.layout[1],
-                    LAYOUT_SHADER_RESOURCE
-                        | LAYOUT_GENERIC_READ
-                        | LAYOUT_COPY_SOURCE
-                        | LAYOUT_DEPTH_STENCIL_READ
-                        | LAYOUT_DIRECT_SHADER_RESOURCE
-                        | LAYOUT_DIRECT_GENERIC_READ
-                        | LAYOUT_DIRECT_COPY_SOURCE
-                        | LAYOUT_COMPUTE_SHADER_RESOURCE
-                        | LAYOUT_COMPUTE_GENERIC_READ
-                        | LAYOUT_COMPUTE_COPY_SOURCE
-                );
-                is_read_or_copy || t.resource as usize != item.dep.resource
-            });
-            if invalidated {
-                let old = self.pending.swap_remove(i);
-                let mut dag = RenderGraphDag::default();
-                let a = dag.add_pass(
-                    PassKind::BarrierPass,
-                    &[PassAccess { dep: old.dep, kind: PassAccessKind::DiscardWrite }],
-                );
-                let acq = DiscardAcquisition {
-                    acq_pass: a,
-                    dep: old.dep,
-                    class: old.class,
-                    samples: old.samples,
-                    clear_color_is_zero: old.clear_color_is_zero,
-                };
-                // Escaping/read-before-proof evaluation returns 0 and taints `old.class`.
-                dag.evaluate_discard_elisions(&[acq]);
-            } else {
-                i += 1;
-            }
-        }
+        observe_barriers_in(&mut self.pending, textures, res_spans);
+    }
+
+    pub(crate) fn taint_all(&mut self) {
+        taint_all_in(&mut self.pending);
+    }
+
+    pub(crate) fn taint_resource(&mut self, resource: usize, res_span: Span) {
+        taint_resource_in(&mut self.pending, resource, res_span);
     }
 }
 
-static DISCARD_TRACKER: std::sync::Mutex<Option<DiscardOverwriteTracker>> =
-    std::sync::Mutex::new(None);
-
-/// Registers a discarded RT acquisition from `barriers.rs::texture_aliased` when
-/// opt-in `LARP_DAG_OVERWRITE_ELIDE=1` is enabled (1 relaxed atomic load when OFF).
+/// Builds a [`PendingDiscard`] from `barriers.rs::texture_aliased` when opt-in
+/// `LARP_DAG_OVERWRITE_ELIDE=1` is enabled and `class` is not already permanently
+/// tainted (lock-free TLS snapshot check; zero global mutexes).
 #[inline]
-pub(super) fn note_discard_acquisition(
+pub(super) fn make_pending_discard(
     host_tex: &crate::resource::HostTexture,
     sub: [u32; 6],
     layout_after: u32,
     non_zero_clear: bool,
-) {
+) -> Option<PendingDiscard> {
     if !super::discard_zero::dag_overwrite_elide_enabled() {
-        return;
+        return None;
+    }
+    let class = super::discard_zero::class_of(host_tex, layout_after);
+    if super::discard_zero::is_dag_tainted(&class) {
+        return None;
     }
     let (_, format, _, samples, _, _) = host_tex.desc_meta();
     let res = host_tex.texture.as_raw() as usize;
     let span = super::discard_zero::resource_span(host_tex, sub);
     let dep = ResourceDep::texture(res, sub, span);
-    let class = super::discard_zero::class_of(host_tex, layout_after);
     let full_plane_coverage = super::discard_zero::sub_covers_all_planes(format as u32, sub);
-    let mut guard = DISCARD_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .get_or_insert_with(DiscardOverwriteTracker::default)
-        .note_acquisition(dep, class, samples.max(1), !non_zero_clear, full_plane_coverage);
+    Some(PendingDiscard {
+        dep,
+        class,
+        samples: samples.max(1),
+        clear_color_is_zero: !non_zero_clear,
+        full_plane_coverage,
+    })
 }
 
-/// Evaluates pending discard acquisitions against incoming texture barriers when
-/// opt-in `LARP_DAG_OVERWRITE_ELIDE=1` is active (1 relaxed atomic load when OFF).
+/// Registers newly acquired discarded RT entries strictly on `list` (zero global mutex).
 #[inline]
-pub(super) fn observe_discard_barriers(textures: &[Texture], res_spans: &[(usize, Span)]) {
-    if !super::discard_zero::dag_overwrite_elide_enabled() || textures.is_empty() {
+pub(super) fn note_discard_acquisitions_on(
+    list: &crate::host::HostList,
+    acqs: &[PendingDiscard],
+) {
+    if acqs.is_empty() || !super::discard_zero::dag_overwrite_elide_enabled() {
         return;
     }
-    let mut guard = DISCARD_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(tracker) = guard.as_mut() {
-        tracker.observe_barriers(textures, res_spans);
-    }
+    list.with_pending_discards(|pending| {
+        for &acq in acqs {
+            note_acquisition_in(pending, acq);
+        }
+    });
 }
 
-/// Feeds a verified title clear [`FullOverwriteProof`] into the live discard tracker
-/// (ready for `list.rs::clear_rtv_on` / `clear_dsv_on` hookup; no-op when `LARP_DAG_OVERWRITE_ELIDE=0`).
-#[allow(dead_code)]
+/// Evaluates pending discard acquisitions on `list` against incoming texture barriers.
+/// Fast-exits in 1 relaxed load when `list` holds no pending discards.
+#[inline]
+pub(super) fn observe_discard_barriers_on(
+    list: &crate::host::HostList,
+    textures: &[Texture],
+    res_spans: &[(usize, Span)],
+) {
+    if !list.has_pending_discards() || textures.is_empty() {
+        return;
+    }
+    list.with_pending_discards(|pending| {
+        observe_barriers_in(pending, textures, res_spans);
+    });
+}
+
+/// Permanently taints every unproven pending discard on `list` (called on draws,
+/// compute dispatches, non-clear GPU writes, list close, and list reset/release).
+/// Fast-exits in 1 relaxed load when `list` holds no pending discards.
+#[inline]
+pub(crate) fn taint_pending_discards_on(list: &crate::host::HostList) {
+    if !list.has_pending_discards() {
+        return;
+    }
+    list.with_pending_discards(taint_all_in);
+}
+
+/// Permanently taints any unproven pending discard on `list` matching `resource`
+/// or overlapping its exact `poolheap` backing span (leaves disjoint pending RTs
+/// intact so sequential RT clears in a multi-RT pass remain independently provable).
+#[inline]
+pub(crate) fn taint_pending_discards_for_resource_on(
+    list: &crate::host::HostList,
+    resource: usize,
+) {
+    if !list.has_pending_discards() {
+        return;
+    }
+    let res_span = super::discard_zero::pooled_span_from_raw(resource as *mut core::ffi::c_void);
+    list.with_pending_discards(|pending| {
+        taint_resource_in(pending, resource, res_span);
+    });
+}
+
+/// Feeds a verified title clear [`FullOverwriteProof`] into `list`'s intra-list
+/// discard tracker (`list.rs::clear_rtv_on` / `clear_dsv_on`).
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn record_full_overwrite_clear(
+pub(crate) fn record_full_overwrite_clear_on(
+    list: &crate::host::HostList,
     resource: usize,
     dxgi_fmt: u32,
     sub: [u32; 6],
@@ -2941,7 +3036,7 @@ pub(crate) fn record_full_overwrite_clear(
     full_channels_or_planes: bool,
     no_partial_load: bool,
 ) -> usize {
-    if !super::discard_zero::dag_overwrite_elide_enabled() {
+    if !list.has_pending_discards() {
         return 0;
     }
     let Some(proof) = FullOverwriteProof::from_clear_rects_checked(
@@ -2957,18 +3052,17 @@ pub(crate) fn record_full_overwrite_clear(
     ) else {
         return 0;
     };
-    let mut guard = DISCARD_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .get_or_insert_with(DiscardOverwriteTracker::default)
-        .apply_proof(proof)
+    let clear_span = super::discard_zero::pooled_span_from_raw(resource as *mut core::ffi::c_void);
+    list.with_pending_discards(|pending| apply_proof_in(pending, proof, clear_span))
 }
 
-/// Feeds a verified fullscreen opaque draw [`FullOverwriteProof`] into the live discard tracker
-/// (ready for `pipeline.rs`/`draw.rs` full draw-state bits; no-op when `LARP_DAG_OVERWRITE_ELIDE=0`).
+/// Feeds a verified fullscreen opaque draw [`FullOverwriteProof`] into `list`'s
+/// intra-list discard tracker (ready for `pipeline.rs`/`draw.rs` draw-state bits).
 #[allow(dead_code)]
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn record_full_overwrite_draw(
+pub(crate) fn record_full_overwrite_draw_on(
+    list: &crate::host::HostList,
     resource: usize,
     dxgi_fmt: u32,
     sub: [u32; 6],
@@ -2982,7 +3076,7 @@ pub(crate) fn record_full_overwrite_draw(
     is_fullscreen: bool,
     no_partial_load: bool,
 ) -> usize {
-    if !super::discard_zero::dag_overwrite_elide_enabled() {
+    if !list.has_pending_discards() {
         return 0;
     }
     let Some(proof) = FullOverwriteProof::from_rt_overwrite_candidate(
@@ -3001,10 +3095,8 @@ pub(crate) fn record_full_overwrite_draw(
     ) else {
         return 0;
     };
-    let mut guard = DISCARD_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .get_or_insert_with(DiscardOverwriteTracker::default)
-        .apply_proof(proof)
+    let clear_span = super::discard_zero::pooled_span_from_raw(resource as *mut core::ffi::c_void);
+    list.with_pending_discards(|pending| apply_proof_in(pending, proof, clear_span))
 }
 
 /// Reusable pass-level RenderGraph DAG (`V5-D3`) tracking exact
@@ -4982,6 +5074,75 @@ mod tests {
         tracker.observe_barriers(&[read_tex], &[(0x6200, committed_span(0x6200, 1, 1, WHOLE))]);
         assert!(tracker.pending.is_empty());
         assert!(!is_dag_proven_overwrite(&cls_rd));
+
+        // Intra-list isolation regression (V6-E2): Pass B acquires recycled ptr `0x6400`
+        // without clearing and closes its list; Pass A clearing `0x6400` on a separate
+        // list MUST NOT prove `cls_iso`!
+        let cls_iso = Class { format: 0xCAFE_0004, ..cls_ok };
+        let dep_iso = ResourceDep::texture(0x6400, WHOLE, committed_span(0x6400, 1, 1, WHOLE));
+        let proof_iso = FullOverwriteProof::from_clear_rects_checked(
+            0x6400, 28, WHOLE, (1920, 1080), 1, 0, false, true, true,
+        )
+        .unwrap();
+        let mut list_b = DiscardOverwriteTracker::default();
+        let mut list_a = DiscardOverwriteTracker::default();
+        list_b.note_acquisition(dep_iso, cls_iso, 1, true, true);
+        assert_eq!(list_a.apply_proof(proof_iso), 0, "other list's clear must not prove list_b");
+        list_b.taint_all(); // draw / dispatch / close barrier on list_b
+        assert!(!is_dag_proven_overwrite(&cls_iso));
+        for _ in 0..DAG_PROOF_CONFIRM_COUNT {
+            list_a.note_acquisition(dep_iso, cls_iso, 1, true, true);
+            assert_eq!(list_a.apply_proof(proof_iso), 0, "tainted class must never prove");
+        }
+        assert!(!is_dag_proven_overwrite(&cls_iso));
+
+        // Selective per-resource taint leaves disjoint pending RTs provable.
+        let cls_r1 = Class { format: 0xCAFE_0005, ..cls_ok };
+        let cls_r2 = Class { format: 0xCAFE_0006, ..cls_ok };
+        let dep_r1 = ResourceDep::texture(0x6500, WHOLE, committed_span(0x6500, 1, 1, WHOLE));
+        let dep_r2 = ResourceDep::texture(0x6600, WHOLE, committed_span(0x6600, 1, 1, WHOLE));
+        let proof_r2 = FullOverwriteProof::from_clear_rects_checked(
+            0x6600, 28, WHOLE, (1920, 1080), 1, 0, false, true, true,
+        )
+        .unwrap();
+        let mut list_multi = DiscardOverwriteTracker::default();
+        for _ in 0..DAG_PROOF_CONFIRM_COUNT {
+            list_multi.note_acquisition(dep_r1, cls_r1, 1, true, true);
+            list_multi.note_acquisition(dep_r2, cls_r2, 1, true, true);
+            list_multi.taint_resource(0x6500, None);
+            assert_eq!(list_multi.apply_proof(proof_r2), 1);
+        }
+        assert!(!is_dag_proven_overwrite(&cls_r1));
+        assert!(is_dag_proven_overwrite(&cls_r2));
+
+        // A second discard barrier on the same pending resource taints the first discard.
+        let cls_dup = Class { format: 0xCAFE_0007, ..cls_ok };
+        let dep_dup = ResourceDep::texture(0x6700, WHOLE, committed_span(0x6700, 1, 1, WHOLE));
+        let mut dup_tex = tex(
+            [SYNC_NONE, SYNC_RENDER_TARGET],
+            [ACCESS_NO_ACCESS, ACCESS_RENDER_TARGET],
+            [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET],
+            0x6700,
+        );
+        dup_tex.flags = 1;
+        tracker.note_acquisition(dep_dup, cls_dup, 1, true, true);
+        tracker.observe_barriers(&[dup_tex], &[(0x6700, committed_span(0x6700, 1, 1, WHOLE))]);
+        assert!(tracker.pending.is_empty());
+        assert!(!is_dag_proven_overwrite(&cls_dup));
+
+        // Clearing an aliased sibling sharing backing bytes taints the overlapping pending RT.
+        let cls_alias = Class { format: 0xCAFE_0008, ..cls_ok };
+        let alias_span = super::super::discard_zero::pooled_exact_span(0xA000, 0, 4096);
+        let sib_span = super::super::discard_zero::pooled_exact_span(0xA000, 2048, 6144);
+        let dep_alias = ResourceDep::texture(0x6800, WHOLE, alias_span);
+        let proof_sib = FullOverwriteProof::from_clear_rects_checked(
+            0x6900, 28, WHOLE, (1920, 1080), 1, 0, false, true, true,
+        )
+        .unwrap();
+        tracker.note_acquisition(dep_alias, cls_alias, 1, true, true);
+        assert_eq!(tracker.apply_proof_with_span(proof_sib, sib_span), 0);
+        assert!(tracker.pending.is_empty());
+        assert!(!is_dag_proven_overwrite(&cls_alias));
     }
 
     #[test]

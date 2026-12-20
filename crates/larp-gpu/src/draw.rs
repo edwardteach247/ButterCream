@@ -22392,6 +22392,20 @@ impl State {
             }
         }
 
+        if self.mdei_run.prepass_pending {
+            let can_stay_prepass = mdei_eligible
+                && allow_pass_hoist
+                && !is_compute
+                && !(p.any_uav_writes || p.any_stores)
+                && !p.window_visibility_barrier
+                && matches!(exec_kind, DRAW | INDEXED)
+                && crate::indirect::mdei_gather_ready()
+                && self.can_queue_prepass_with_current_state(cur_list_id);
+            if !can_stay_prepass {
+                self.flush_prepass_queue_cold(list);
+            }
+        }
+
         let ran = match exec_kind {
             #[cfg(feature = "diagnostics")]
             DRAW | INDEXED => self.prepare_with_pipeline(list, p, exec_kind == INDEXED),
@@ -22458,6 +22472,16 @@ impl State {
 
         if self.mdei_run.prepass_pending {
             self.flush_prepass_queue_cold(list);
+            let re_ran = match exec_kind {
+                DRAW | INDEXED => self.prepare_with_pipeline(list, p, exec_kind == INDEXED),
+                MESH => self.prepare_with_pipeline(list, p, false),
+                DISPATCH => self.bind(list, p, true),
+                _ => false,
+            };
+            if !re_ran {
+                why("prepare failed");
+                return IndirectOutcome::Dropped;
+            }
         }
         self.execute_indirect_submit(
             list,
@@ -23008,6 +23032,16 @@ impl State {
         const INDEXED: u32 = 1;
         let hazard_after_prep = list.has_indirect_hazard_for(bounded_addr, at, u64::from(exec_stride));
         if hazard_after_prep && !allow_inline && !allow_pass_hoist {
+            return false;
+        }
+        if self.mdei_run.prepass_pending
+            && (!matches!(exec_kind, DRAW | INDEXED)
+                || is_compute
+                || p.any_uav_writes
+                || p.any_stores
+                || p.window_visibility_barrier
+                || !self.can_defer_prepass_state(cur_list_id, pso_raw_cur, root_raw_cur))
+        {
             return false;
         }
         self.mdei_run.clear_for_reuse();
@@ -24344,10 +24378,16 @@ impl State {
         // strictly BEFORE Draw #0 and latch `self.pass_has_drawn = true`.
         if self.mdei_run.prepass_pending {
             let baseline = self.snapshot_prepass_entry(0, 0, 0, 0, kind, false, false);
-            self.flush_prepass_queue_cold(list);
+            debug_assert!(
+                baseline.is_some(),
+                "active MDEI run while prepass_pending must be snapshottable"
+            );
+            let _ = self.flush_prepass_queue_inner(list, baseline.is_some());
             if let Some(ref b) = baseline {
                 // SAFETY: open list; `baseline` captures this run's live Draw #0 state.
                 unsafe { self.rebind_prepass_baseline(list, b) };
+                self.host_pipeline = b.pso_raw;
+                self.host_roots[0] = b.root_raw;
             }
         }
 
@@ -24968,17 +25008,54 @@ impl State {
             if mode == PassHoistMode::PrePass && self.pass_has_drawn {
                 return MdeiEmitOutcome::Failed;
             }
+            let reset_per_run = mode == PassHoistMode::Legacy;
+            let boundary_epoch = if self.pass_boundary_epoch == u64::MAX {
+                list.indirect_epoch()
+            } else {
+                self.pass_boundary_epoch
+            };
+            let has_staged_prepass = self
+                .prepass_queue
+                .as_deref()
+                .is_some_and(|q| !q.entries.is_empty());
+            let will_defer_prepass = allow_defer_prepass && mode == PassHoistMode::PrePass && !self.pass_has_drawn;
+            let batch_non_empty = self.pass_gather_batch.as_deref().is_some_and(|b| !b.is_empty());
+            let batch_epoch = self
+                .pass_gather_batch
+                .as_deref()
+                .map_or(boundary_epoch, |b| b.pass_boundary_epoch());
+            // Never wipe, overwrite, or bypass already-staged pre-pass entries without executing them.
+            if !prepass_guard_allows_immediate_stage(
+                has_staged_prepass,
+                will_defer_prepass,
+                reset_per_run,
+                batch_non_empty,
+                batch_epoch,
+                boundary_epoch,
+            ) {
+                return MdeiEmitOutcome::Failed;
+            }
             let Some((dst_buf, dst_off)) = crate::indirect::mdei_alloc_dst(total_bytes, align) else {
                 return MdeiEmitOutcome::Failed;
             };
             if !dst_off.is_multiple_of(4) || dst_off.saturating_add(total_bytes) > u64::from(u32::MAX) {
                 return MdeiEmitOutcome::Failed;
             }
-            let reset_per_run = mode == PassHoistMode::Legacy;
-            let boundary_epoch = if self.pass_boundary_epoch == u64::MAX {
-                list.indirect_epoch()
+            let prepass_entry = if will_defer_prepass {
+                let Some(entry) = self.snapshot_prepass_entry(
+                    mdei_sig_raw as usize,
+                    dst_buf.as_raw() as usize,
+                    dst_off,
+                    n as u32,
+                    kind,
+                    vbv_count > 0,
+                    has_ibv,
+                ) else {
+                    return MdeiEmitOutcome::Failed;
+                };
+                Some(entry)
             } else {
-                self.pass_boundary_epoch
+                None
             };
             let staged_ok = {
                 let batch = self
@@ -25017,37 +25094,25 @@ impl State {
                 }
             };
             if !staged_ok {
-                if let Some(batch) = self.pass_gather_batch.as_deref_mut()
+                if !has_staged_prepass
+                    && let Some(batch) = self.pass_gather_batch.as_deref_mut()
                     && (reset_per_run || batch.pass_boundary_epoch() != boundary_epoch)
                 {
                     batch.clear();
                 }
                 return MdeiEmitOutcome::Failed;
             }
-            if allow_defer_prepass && mode == PassHoistMode::PrePass && !self.pass_has_drawn {
-                let entry = self.snapshot_prepass_entry(
-                    mdei_sig_raw as usize,
-                    dst_buf.as_raw() as usize,
-                    dst_off,
-                    n as u32,
-                    kind,
-                    vbv_count > 0,
-                    has_ibv,
-                );
-                if let Some(entry) = entry {
-                    let queue = self
-                        .prepass_queue
-                        .get_or_insert_with(|| Box::new(PrepassMdeiQueue::default()));
-                    if queue.entries.is_empty() {
-                        queue.list_id = list.id();
-                        queue.heaps = self.host_heaps;
-                    }
-                    queue.entries.push(entry);
-                    self.mdei_run.prepass_pending = true;
-                    return MdeiEmitOutcome::StagedPrepass;
+            if let Some(entry) = prepass_entry {
+                let queue = self
+                    .prepass_queue
+                    .get_or_insert_with(|| Box::new(PrepassMdeiQueue::default()));
+                if queue.entries.is_empty() {
+                    queue.list_id = list.id();
+                    queue.heaps = self.host_heaps;
                 }
-                // Snapshot unexpectedly rejected after staging: fall through and flush
-                // immediately while still strictly before Draw #0 (`!self.pass_has_drawn`).
+                queue.entries.push(entry);
+                self.mdei_run.prepass_pending = true;
+                return MdeiEmitOutcome::StagedPrepass;
             }
             let batch = self
                 .pass_gather_batch
@@ -25056,6 +25121,7 @@ impl State {
                 return MdeiEmitOutcome::Failed;
             }
             if let Some(queue) = self.prepass_queue.as_deref_mut() {
+                debug_assert!(queue.entries.is_empty());
                 queue.clear();
             }
             self.mdei_run.prepass_pending = false;
@@ -25167,9 +25233,36 @@ impl State {
         MdeiEmitOutcome::Emitted
     }
 
-    fn can_defer_prepass_entry(&self, list: &HostList) -> bool {
-        if self.mdei_run.list_id != list.id()
-            || !self.sent.extra[0].is_empty()
+    fn prepass_snapshot_state_ok(&self) -> bool {
+        if !self.sent.extra[0].is_empty()
+            || !self.sent.words[0].iter().all(|w| w.is_empty())
+            || self.viewports.len() > PREPASS_MAX_VIEWPORTS
+            || self.scissors.len() > PREPASS_MAX_SCISSORS
+            || self.depth_bounds.is_some()
+            || self.shading_rate.is_some()
+            || self.shading_rate_image != 0
+        {
+            return false;
+        }
+        for p in 0..SENT_INLINE {
+            if self.sent.kinds[0][p] == Arg::Constants as u8 {
+                let s = self.sent.const_slot[0][p];
+                if s == u8::MAX {
+                    return false;
+                }
+                let Some(ic) = self.sent.inline_consts[0].get(s as usize) else {
+                    return false;
+                };
+                if usize::from(ic.len) > SENT_WORDS_INLINE {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn can_queue_prepass_with_current_state(&self, list_id: u64) -> bool {
+        if !self.sent.extra[0].is_empty()
             || !self.sent.words[0].iter().all(|w| w.is_empty())
             || self.viewports.len() > PREPASS_MAX_VIEWPORTS
             || self.scissors.len() > PREPASS_MAX_SCISSORS
@@ -25182,12 +25275,26 @@ impl State {
         if let Some(q) = self.prepass_queue.as_deref()
             && !q.entries.is_empty()
             && (q.entries.len() >= PREPASS_MAX_RUNS
-                || q.list_id != list.id()
-                || q.heaps != self.host_heaps)
+                || q.list_id != list_id
+                || q.heaps != self.host_heaps
+                || q.heaps != self.heaps)
         {
             return false;
         }
         true
+    }
+
+    fn can_defer_prepass_state(&self, list_id: u64, pso_raw: usize, root_raw: usize) -> bool {
+        pso_raw != 0
+            && root_raw != 0
+            && self.prepass_snapshot_state_ok()
+            && self.can_queue_prepass_with_current_state(list_id)
+    }
+
+    fn can_defer_prepass_entry(&self, list: &HostList) -> bool {
+        let list_id = list.id();
+        self.mdei_run.list_id == list_id
+            && self.can_defer_prepass_state(list_id, self.mdei_run.pso_raw, self.mdei_run.root_raw)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -25201,13 +25308,9 @@ impl State {
         modifies_vb: bool,
         modifies_ib: bool,
     ) -> Option<PrepassDrawEntry> {
-        if !self.sent.extra[0].is_empty()
-            || !self.sent.words[0].iter().all(|w| w.is_empty())
-            || self.viewports.len() > PREPASS_MAX_VIEWPORTS
-            || self.scissors.len() > PREPASS_MAX_SCISSORS
-            || self.depth_bounds.is_some()
-            || self.shading_rate.is_some()
-            || self.shading_rate_image != 0
+        if self.mdei_run.pso_raw == 0
+            || self.mdei_run.root_raw == 0
+            || !self.prepass_snapshot_state_ok()
         {
             return None;
         }
@@ -25335,12 +25438,18 @@ impl State {
     #[cold]
     #[inline(never)]
     fn flush_prepass_queue_cold(&mut self, list: &HostList) {
+        let _ = self.flush_prepass_queue_inner(list, false);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_prepass_queue_inner(&mut self, list: &HostList, restore_gfx_sent: bool) -> bool {
         self.mdei_run.prepass_pending = false;
         let Some(mut queue) = self.prepass_queue.take() else {
             if let Some(batch) = self.pass_gather_batch.as_deref_mut() {
                 batch.clear();
             }
-            return;
+            return false;
         };
         if queue.entries.is_empty() || queue.list_id != list.id() {
             queue.clear();
@@ -25348,7 +25457,7 @@ impl State {
             if let Some(batch) = self.pass_gather_batch.as_deref_mut() {
                 batch.clear();
             }
-            return;
+            return false;
         }
         // Always emit pending barriers before the single coalesced pre-pass gather.
         crate::barriers::loom_work(list);
@@ -25367,17 +25476,20 @@ impl State {
             queue.clear();
             self.prepass_queue = Some(queue);
             self.pass_has_drawn = true;
-            return;
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+            self.sent.begin(true);
+            if !restore_gfx_sent {
+                self.host_roots[0] = 0;
+                self.sent.begin(false);
+            }
+            return false;
         }
         list.note_compute_stage();
         list.mark_gpu_clamp_work();
         let mut last_pso = 0usize;
         let mut last_root = 0usize;
-        let mut any_vb_mod = false;
-        let mut any_ib_mod = false;
         for entry in &queue.entries {
-            any_vb_mod |= entry.modifies_vb;
-            any_ib_mod |= entry.modifies_ib;
             let sig_ptr = entry.mdei_sig_raw as *mut std::ffi::c_void;
             let dst_ptr = entry.dst_buf_raw as *mut std::ffi::c_void;
             // SAFETY: `list` is open; `root`/`pso`/`mdei_sig` are immortal; `dst_buf` is
@@ -25409,6 +25521,9 @@ impl State {
         self.host_pipeline = last_pso;
         self.host_roots[0] = last_root;
         self.host_roots[1] = 0;
+        if !restore_gfx_sent {
+            self.sent.begin(false);
+        }
         self.sent.begin(true);
         self.ff_host_set &= !(FF_TOPOLOGY | FF_VIEWPORTS | FF_SCISSORS | FF_BLEND | FF_STENCIL);
         self.ff_dirty |= FF_TOPOLOGY | FF_VIEWPORTS | FF_SCISSORS;
@@ -25418,22 +25533,19 @@ impl State {
         if self.stencil.is_some() {
             self.ff_dirty |= FF_STENCIL;
         }
-        if any_vb_mod {
-            self.input_vertex = None;
-            if let Some(m) = self.ia_mirror.as_deref_mut() {
-                m.forget_vb();
-            }
-        }
-        if any_ib_mod {
-            self.input_index = None;
-            if let Some(m) = self.ia_mirror.as_deref_mut() {
-                m.forget_ib();
-            }
+        // `rebind_prepass_baseline` always calls `IASetVertexBuffers`/`IASetIndexBuffer`
+        // directly on `list.list`, so unconditionally invalidate IA caches whenever entries ran.
+        self.input_vertex = None;
+        self.input_index = None;
+        if let Some(m) = self.ia_mirror.as_deref_mut() {
+            m.forget_vb();
+            m.forget_ib();
         }
         self.invalidate_last_draw();
         self.bump_draw_state();
         queue.clear();
         self.prepass_queue = Some(queue);
+        true
     }
 }
 
@@ -26179,8 +26291,25 @@ struct PrepassDrawEntry {
     vbv_mask: u32,
     ibv: Option<D3D12_INDEX_BUFFER_VIEW>,
     root_args: Vec<PrepassGfxRootArg>,
+    #[allow(dead_code)]
     modifies_vb: bool,
+    #[allow(dead_code)]
     modifies_ib: bool,
+}
+
+#[inline]
+fn prepass_guard_allows_immediate_stage(
+    has_staged_prepass: bool,
+    will_defer_prepass: bool,
+    reset_per_run: bool,
+    batch_non_empty: bool,
+    batch_epoch: u64,
+    boundary_epoch: u64,
+) -> bool {
+    if !has_staged_prepass {
+        return true;
+    }
+    will_defer_prepass && !reset_per_run && (!batch_non_empty || batch_epoch == boundary_epoch)
 }
 
 #[derive(Default)]
@@ -31476,6 +31605,174 @@ mod r2_integration_tests {
         // Verify ZERO `GatherBatch` events occur after the first `ExecDraw` (Draw #0).
         let first_draw = events.iter().position(|e| matches!(e, Ev::ExecDraw { .. })).unwrap();
         assert!(!events[first_draw + 1..].iter().any(|e| matches!(e, Ev::GatherBatch { .. })));
+    }
+
+    #[test]
+    fn v6_e2_can_defer_prepass_matches_snapshot_prepass_entry() {
+        let assert_equiv = |s: &State| {
+            let can = s.can_defer_prepass_state(1, s.mdei_run.pso_raw, s.mdei_run.root_raw);
+            let snap = s.snapshot_prepass_entry(0xCAFE, 0xBEEF, 0, 2, 1, false, false).is_some();
+            if can {
+                assert!(snap, "can_defer_prepass_state accepted state rejected by snapshot_prepass_entry");
+            }
+        };
+
+        // Baseline valid state with inline constants.
+        let mut s = State::default();
+        s.mdei_run.list_id = 1;
+        s.mdei_run.pso_raw = 0x1000;
+        s.mdei_run.root_raw = 0x2000;
+        s.sent.kinds[0][3] = Arg::Constants as u8;
+        s.sent.const_slot[0][3] = 0;
+        s.sent.inline_consts[0][0].len = 4;
+        assert!(s.can_defer_prepass_state(1, s.mdei_run.pso_raw, s.mdei_run.root_raw));
+        assert!(s.snapshot_prepass_entry(0xCAFE, 0xBEEF, 0, 2, 1, false, false).is_some());
+
+        // Zero PSO / root rejected by both.
+        s.mdei_run.pso_raw = 0;
+        assert!(!s.can_defer_prepass_state(1, s.mdei_run.pso_raw, s.mdei_run.root_raw));
+        assert!(s.snapshot_prepass_entry(0xCAFE, 0xBEEF, 0, 2, 1, false, false).is_none());
+        s.mdei_run.pso_raw = 0x1000;
+        s.mdei_run.root_raw = 0;
+        assert!(!s.can_defer_prepass_state(1, s.mdei_run.pso_raw, s.mdei_run.root_raw));
+        assert!(s.snapshot_prepass_entry(0xCAFE, 0xBEEF, 0, 2, 1, false, false).is_none());
+        s.mdei_run.root_raw = 0x2000;
+
+        // `Arg::Constants` with missing `const_slot` (`u8::MAX`) rejected by both.
+        s.sent.const_slot[0][3] = u8::MAX;
+        assert!(!s.can_defer_prepass_state(1, s.mdei_run.pso_raw, s.mdei_run.root_raw));
+        assert_equiv(&s);
+
+        // `Arg::Constants` with out-of-range `const_slot` rejected by both.
+        s.sent.const_slot[0][3] = SENT_CONST_SLOTS as u8;
+        assert!(!s.can_defer_prepass_state(1, s.mdei_run.pso_raw, s.mdei_run.root_raw));
+        assert_equiv(&s);
+
+        // `Arg::Constants` exceeding `SENT_WORDS_INLINE` rejected by both.
+        s.sent.const_slot[0][3] = 0;
+        s.sent.inline_consts[0][0].len = (SENT_WORDS_INLINE + 1) as u8;
+        assert!(!s.can_defer_prepass_state(1, s.mdei_run.pso_raw, s.mdei_run.root_raw));
+        assert_equiv(&s);
+        s.sent.inline_consts[0][0].len = 4;
+
+        // Non-empty `sent.extra[0]` / `sent.words[0]` rejected by both.
+        s.sent.extra[0].push((0, 0));
+        assert!(!s.can_defer_prepass_state(1, s.mdei_run.pso_raw, s.mdei_run.root_raw));
+        assert_equiv(&s);
+        s.sent.extra[0].clear();
+
+        s.sent.words[0].push(vec![1]);
+        assert!(!s.can_defer_prepass_state(1, s.mdei_run.pso_raw, s.mdei_run.root_raw));
+        assert_equiv(&s);
+        s.sent.words[0].clear();
+
+        // Viewport / scissor / depth_bounds / shading_rate / shading_rate_image limits.
+        s.viewports.resize(PREPASS_MAX_VIEWPORTS + 1, D3D12_VIEWPORT::default());
+        assert!(!s.can_defer_prepass_state(1, s.mdei_run.pso_raw, s.mdei_run.root_raw));
+        assert_equiv(&s);
+        s.viewports.clear();
+
+        s.scissors.resize(PREPASS_MAX_SCISSORS + 1, RECT::default());
+        assert!(!s.can_defer_prepass_state(1, s.mdei_run.pso_raw, s.mdei_run.root_raw));
+        assert_equiv(&s);
+        s.scissors.clear();
+
+        s.depth_bounds = Some([0.0, 1.0]);
+        assert!(!s.can_defer_prepass_state(1, s.mdei_run.pso_raw, s.mdei_run.root_raw));
+        assert_equiv(&s);
+        s.depth_bounds = None;
+
+        s.shading_rate = Some((0, Some([0, 0])));
+        assert!(!s.can_defer_prepass_state(1, s.mdei_run.pso_raw, s.mdei_run.root_raw));
+        assert_equiv(&s);
+        s.shading_rate = None;
+
+        s.shading_rate_image = 0x5555;
+        assert!(!s.can_defer_prepass_state(1, s.mdei_run.pso_raw, s.mdei_run.root_raw));
+        assert_equiv(&s);
+        s.shading_rate_image = 0;
+
+        // Non-empty `prepass_queue` rejects heap/list mismatch and full queue.
+        let mut q = PrepassMdeiQueue {
+            list_id: 1,
+            heaps: HeapPair([0x11, 0x22]),
+            entries: Vec::new(),
+        };
+        let entry = s
+            .snapshot_prepass_entry(0xCAFE, 0xBEEF, 0, 2, 1, false, false)
+            .expect("baseline entry");
+        q.entries.push(entry);
+        s.host_heaps = HeapPair([0x11, 0x22]);
+        s.heaps = HeapPair([0x11, 0x22]);
+        s.prepass_queue = Some(Box::new(q));
+        assert!(s.can_defer_prepass_state(1, s.mdei_run.pso_raw, s.mdei_run.root_raw));
+        assert!(!s.can_defer_prepass_state(2, s.mdei_run.pso_raw, s.mdei_run.root_raw));
+        s.heaps = HeapPair([0x33, 0x22]);
+        assert!(!s.can_defer_prepass_state(1, s.mdei_run.pso_raw, s.mdei_run.root_raw));
+        s.heaps = HeapPair([0x11, 0x22]);
+        s.host_heaps = HeapPair([0x33, 0x22]);
+        assert!(!s.can_defer_prepass_state(1, s.mdei_run.pso_raw, s.mdei_run.root_raw));
+        s.host_heaps = HeapPair([0x11, 0x22]);
+        while s.prepass_queue.as_ref().unwrap().entries.len() < PREPASS_MAX_RUNS {
+            let e = s
+                .snapshot_prepass_entry(0xCAFE, 0xBEEF, 0, 2, 1, false, false)
+                .unwrap();
+            s.prepass_queue.as_mut().unwrap().entries.push(e);
+        }
+        assert!(!s.can_defer_prepass_state(1, s.mdei_run.pso_raw, s.mdei_run.root_raw));
+    }
+
+    #[test]
+    fn v6_e2_prepass_queue_preserves_staged_entries_on_guard_and_capacity_reject() {
+        // Immediate non-deferred stage or epoch/legacy reset must never bypass or wipe staged entries.
+        assert!(prepass_guard_allows_immediate_stage(false, false, true, true, 1, 2));
+        assert!(prepass_guard_allows_immediate_stage(true, true, false, false, 1, 7));
+        assert!(prepass_guard_allows_immediate_stage(true, true, false, true, 7, 7));
+        assert!(!prepass_guard_allows_immediate_stage(true, false, false, true, 7, 7));
+        assert!(!prepass_guard_allows_immediate_stage(true, true, true, true, 7, 7));
+        assert!(!prepass_guard_allows_immediate_stage(true, true, false, true, 7, 8));
+
+        // Failed staging on overlapping dst (same contract as CapacityExceeded in `push_run`)
+        // leaves already-staged `batch` runs and `prepass_queue` entries completely intact.
+        let mut batch = crate::indirect::PassGatherBatch::new();
+        let mut scratch = Vec::new();
+        let bufs = [0x1000usize];
+        let entries_a = [(0u16, 0u64), (0, 20)];
+        let prefixes_a = [1u32, 2, 3, 4];
+        assert!(stage_mdei_run_into_pass_batch(
+            &mut batch, 9, 0x9000, 0, 8, 2, 5, &bufs, &entries_a, &prefixes_a, &mut scratch,
+        ));
+        assert_eq!(batch.run_count(), 1);
+        assert_eq!(batch.job_count(), 2);
+
+        // Second run hits rejection (overlap on dst_off 0); batch must retain run 1 verbatim.
+        assert!(!stage_mdei_run_into_pass_batch(
+            &mut batch, 9, 0x9000, 0, 8, 2, 5, &bufs, &entries_a, &prefixes_a, &mut scratch,
+        ));
+        assert_eq!(batch.run_count(), 1);
+        assert_eq!(batch.job_count(), 2);
+        let plan = batch.build_plan(false).expect("prior batch still valid");
+        assert_eq!(plan.total_jobs, 2);
+
+        // Unflushed `SetTargets` clears `prepass_queue` — documenting why `encode.rs::SetTargets`
+        // (and `list.rs::set_targets`) must flush pending MDEI before calling `set_targets_resolved`.
+        let mut s = State::default();
+        s.mdei_run.pso_raw = 0x1000;
+        s.mdei_run.root_raw = 0x2000;
+        let e = s
+            .snapshot_prepass_entry(0xCAFE, 0x9000, 0, 2, 1, false, false)
+            .expect("entry");
+        s.prepass_queue = Some(Box::new(PrepassMdeiQueue {
+            list_id: 1,
+            heaps: HeapPair([0, 0]),
+            entries: vec![e],
+        }));
+        s.mdei_run.prepass_pending = true;
+        assert!(s.has_pending_mdei());
+        assert_eq!(s.prepass_queue.as_ref().unwrap().entries.len(), 1);
+        s.set_targets_resolved(&[0x1000], 0, &[], None);
+        assert!(!s.has_pending_mdei());
+        assert!(s.prepass_queue.as_ref().unwrap().entries.is_empty());
     }
 
     #[test]

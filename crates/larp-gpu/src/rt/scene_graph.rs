@@ -4769,10 +4769,11 @@ impl RetainedSoaTlas {
                 } else {
                     g.0[12] & RM_ID_MASK
                 };
+                let pos = [row0[3], row1[3], row2[3]];
                 let h = self.soa.spawn(SpawnDesc {
                     entity_key: 0,
-                    aabb_min: [0.0; 3],
-                    aabb_max: [0.0; 3],
+                    aabb_min: pos,
+                    aabb_max: pos,
                     row0,
                     row1,
                     row2,
@@ -4859,9 +4860,10 @@ impl RetainedSoaTlas {
                 self.raw_guest[i] = *g;
                 self.slot_sanitized_non_finite[i] = u8::from(!finite);
                 let h = self.slot_handles[i];
+                let pos = [row0[3], row1[3], row2[3]];
                 let _ = self
                     .soa
-                    .update_transform(h, row0, row1, row2, [0.0; 3], [0.0; 3]);
+                    .update_transform(h, row0, row1, row2, pos, pos);
                 let _ = self.soa.update_lod_blas(
                     h,
                     host_va,
@@ -5029,6 +5031,21 @@ thread_local! {
         RefCell::new(RetainedSoaSceneManager::default());
 }
 
+/// Builds [`CullParams`] for a live DXR ray-tracing TLAS dispatch.
+///
+/// Primary-camera frustum and distance culling (`CULL_FLAG_FRUSTUM`,
+/// `CULL_FLAG_DISTANCE`) are **always** stripped: sun shadow rays, GI bounce
+/// rays, and mirror/water reflection rays intersect off-frustum and behind-camera
+/// geometry, and raw `D3D12_RAYTRACING_INSTANCE_DESC` snapshots lack mesh AABBs.
+/// `culler.hlsl` still performs bit-exact dirty-range VRAM SoA upload and GPU
+/// descriptor packing using preserve-order / copy-offset / BLAS-resolve flags.
+#[inline]
+fn tlas_safe_cull_params(max_out: u32, extra_flags: u32) -> CullParams {
+    let mut params = CullParams::cull_none(max_out);
+    params.flags = extra_flags & !(CULL_FLAG_FRUSTUM | CULL_FLAG_DISTANCE);
+    params
+}
+
 /// Updates `mgr`'s persistent VRAM SoA arena (uploading ONLY dirty spans!) and
 /// prepares the exact `CullerConstants` + `CopyBufferRegion` upload commands for
 /// `rt::record_jobs` to dispatch `culler.hlsl`.
@@ -5069,7 +5086,6 @@ pub(super) fn prepare_gpu_cull(
         }
 
         mgr.blas.sync(live_gen, table, offsets);
-        let upstream_frustum = mgr.upstream_frustum;
         let blas = &mgr.blas as *const BlasIndex;
         let tlas = mgr.get_or_create_tlas(tlas_dest, frame);
         // SAFETY: `mgr.blas` and `mgr.tlases` are disjoint fields of `RetainedSoaSceneManager`.
@@ -5142,16 +5158,9 @@ pub(super) fn prepare_gpu_cull(
         if resolve_blas_in_shader {
             flags |= CULL_FLAG_RESOLVE_BLAS;
         }
-        let params = if let Some(frustum_params) = upstream_frustum
-            .to_cull_params(count as u32, flags)
-            && upstream_soa_enabled()
-        {
-            frustum_params
-        } else {
-            let mut p = CullParams::cull_none(count as u32);
-            p.flags = flags;
-            p
-        };
+        // `mgr.upstream_frustum` is retained for telemetry and future rasterizer
+        // visibility culling, never applied to the live DXR TLAS.
+        let params = tlas_safe_cull_params(count as u32, flags);
 
         // Optional sampled parity check against RAGE's serial input descriptor hash.
         if soa_verify_enabled() && (frame == 1 || frame % 30 == 0) {
@@ -6764,5 +6773,60 @@ mod tests {
         // Ensure culler.hlsl contains preserve-order flag handling for fixed-NumDescs TLAS.
         assert!(CULLER_HLSL.contains("preserve_order"));
         assert!(CULLER_HLSL.contains("cull_flags & 64u"));
+    }
+
+    #[test]
+    fn v6e4_tlas_safe_cull_params_always_strips_frustum_and_distance() {
+        let requested = CULL_FLAG_FRUSTUM
+            | CULL_FLAG_DISTANCE
+            | CULL_FLAG_PRESERVE_ORDER
+            | CULL_FLAG_WRITE_COPY_OFFSETS
+            | CULL_FLAG_RESOLVE_BLAS;
+        let params = tlas_safe_cull_params(128, requested);
+        assert_eq!(params.max_out, 128);
+        assert_eq!(params.max_dist_sq, f32::INFINITY);
+        assert_eq!(params.flags & (CULL_FLAG_FRUSTUM | CULL_FLAG_DISTANCE), 0);
+        assert_eq!(
+            params.flags,
+            CULL_FLAG_PRESERVE_ORDER | CULL_FLAG_WRITE_COPY_OFFSETS | CULL_FLAG_RESOLVE_BLAS
+        );
+
+        // Verify `sync_deltas` stores the instance translation as the diagnostic point AABB
+        // instead of world origin [0.0; 3] on both spawn and transform update.
+        let mut tlas = RetainedSoaTlas::default();
+        let blas = BlasIndex::default();
+        let d0 = RtInstanceDesc::from_rows(
+            [1.0, 0.0, 0.0, 5000.0],
+            [0.0, 1.0, 0.0, -250.0],
+            [0.0, 0.0, 1.0, 12.5],
+            0xFF00_0001,
+            0,
+            0,
+        )
+        .to_aligned_desc();
+        let _ = tlas.sync_deltas(&[d0], &blas, 0, 0, 0, 0, false, 1);
+        assert_eq!(tlas.soa.min_x[0], 5000.0);
+        assert_eq!(tlas.soa.max_x[0], 5000.0);
+        assert_eq!(tlas.soa.min_y[0], -250.0);
+        assert_eq!(tlas.soa.max_y[0], -250.0);
+        assert_eq!(tlas.soa.min_z[0], 12.5);
+        assert_eq!(tlas.soa.max_z[0], 12.5);
+
+        let d1 = RtInstanceDesc::from_rows(
+            [1.0, 0.0, 0.0, 5100.0],
+            [0.0, 1.0, 0.0, 42.0],
+            [0.0, 0.0, 1.0, -7.25],
+            0xFF00_0001,
+            0,
+            0,
+        )
+        .to_aligned_desc();
+        let _ = tlas.sync_deltas(&[d1], &blas, 0, 0, 0, 0, false, 2);
+        assert_eq!(tlas.soa.min_x[0], 5100.0);
+        assert_eq!(tlas.soa.max_x[0], 5100.0);
+        assert_eq!(tlas.soa.min_y[0], 42.0);
+        assert_eq!(tlas.soa.max_y[0], 42.0);
+        assert_eq!(tlas.soa.min_z[0], -7.25);
+        assert_eq!(tlas.soa.max_z[0], -7.25);
     }
 }

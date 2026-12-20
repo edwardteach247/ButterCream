@@ -3683,6 +3683,9 @@ pub(crate) struct Read {
     aliased_clears: Vec<(usize, usize, [u32; 6])>,
     /// Parallel poison flags for `aliased_clears` (`LARP_DISCARD_POISON`, W10B-3).
     aliased_clear_poison: Vec<bool>,
+    /// Per-call pending RT discard acquisitions deferred until `title_groups`
+    /// runs `observe_discard_barriers_on` and `apply_side_effects_after` (`V6-E2`).
+    aliased_discard_acqs: Vec<graph::PendingDiscard>,
     /// Aliased alias-pool non-RT UAV textures discarded out of `LAYOUT_UNDEFINED`
     /// for shaders to read or read/write (`Taken::Copied`, `02-larpcity #6271`):
     /// `(tex_barrier_idx, copy_idx)` zeroed by `CopyTextureRegion` from a cached
@@ -4487,6 +4490,9 @@ impl Read {
         if !self.aliased_clear_poison.is_empty() {
             self.aliased_clear_poison.clear();
         }
+        if !self.aliased_discard_acqs.is_empty() {
+            self.aliased_discard_acqs.clear();
+        }
         self.aliased_copies.clear();
         if !self.aliased_copy_poison.is_empty() {
             self.aliased_copy_poison.clear();
@@ -4580,14 +4586,20 @@ impl Read {
         let mut is_aliased_clear = false;
         let mut is_aliased_copy = false;
         let discard_active = discard_zero::active();
-        let classify = |host_tex: &crate::resource::HostTexture, sub: [u32; 6], by_copy: bool| {
+        let aliased_discard_acqs = &mut self.aliased_discard_acqs;
+        let has_cold = &mut self.has_cold;
+        let mut classify = |host_tex: &crate::resource::HostTexture, sub: [u32; 6], by_copy: bool| {
             if !discard_active {
                 return discard_zero::Act::Zero;
             }
             let non_zero_clear = !host_tex.clear_color_is_zero();
             let act = discard_zero::classify_and_record(host_tex, sub, r.layout[1], non_zero_clear, by_copy);
-            if !by_copy && act != discard_zero::Act::Poison && discard_zero::dag_overwrite_elide_enabled() {
-                graph::note_discard_acquisition(host_tex, sub, r.layout[1], non_zero_clear);
+            if !by_copy
+                && act != discard_zero::Act::Poison
+                && let Some(pd) = graph::make_pending_discard(host_tex, sub, r.layout[1], non_zero_clear)
+            {
+                aliased_discard_acqs.push(pd);
+                *has_cold = true;
             }
             act
         };
@@ -7084,7 +7096,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             read.prior_in_list.clear();
         }
         let graph_on = graph::on();
-        if !read.textures.is_empty() && graph_on && graph::render_graph_split_on() {
+        let need_split_spans = graph_on && graph::render_graph_split_on();
+        if !read.textures.is_empty() && (need_split_spans || list.has_pending_discards()) {
             use windows::core::Interface;
             read.tex_res_spans.reserve(read.copies.len());
             for c in &read.copies {
@@ -7093,7 +7106,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                     discard_zero::fast_resource_backing_span(c),
                 ));
             }
-            graph::note_resource_spans(&read.tex_res_spans);
+            if need_split_spans {
+                graph::note_resource_spans(&read.tex_res_spans);
+            }
         }
         if !read.textures.is_empty() {
             let _zst = larp_tracy::zone_fine!("barrier: stated_batch");
@@ -7316,11 +7331,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
-        if discard_zero::dag_overwrite_elide_enabled() && !read.textures.is_empty() {
-            graph::observe_discard_barriers(&read.textures, &read.tex_res_spans);
+        if !read.textures.is_empty() && list.has_pending_discards() {
+            graph::observe_discard_barriers_on(list, &read.textures, &read.tex_res_spans);
         }
         if has_side_effects {
             apply_side_effects_after(list, read, is_compute, do_clears, invalidates_twin);
+        }
+        if read.has_cold && !read.aliased_discard_acqs.is_empty() {
+            graph::note_discard_acquisitions_on(list, &read.aliased_discard_acqs);
         }
         let full_after = after_full_state(
             after_full,
@@ -7705,6 +7723,7 @@ fn resolve_title_groups_virtual(
         let needs_host = read.has_cold
             && !(read.aliased_clears.is_empty()
                 && read.aliased_copies.is_empty()
+                && read.aliased_discard_acqs.is_empty()
                 && read.twins.is_empty()
                 && read.twin_aliases.is_empty()
                 && read.twin_uavs.is_empty()

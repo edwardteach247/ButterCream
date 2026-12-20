@@ -8195,6 +8195,7 @@ const COLD_INDIRECT_ARGS: u64 = 1 << 15;
 const COLD_MDEI_RAW: u64 = 1 << 16;
 const COLD_TWIN_KEPT: u64 = 1 << 17;
 const COLD_ELIDED_GPU_WRITES: u64 = 1 << 18;
+const COLD_PENDING_DISCARDS: u64 = 1 << 19;
 /// Bitmask flags packed into `HostList::held_flags` (replacing three separate
 /// `AtomicBool`s so `note_shadow_held_with` pays one load + at most one `fetch_or`).
 const HELD_FLAG_COPIES: u8 = 1 << 0;
@@ -11856,6 +11857,9 @@ struct Deferred {
     /// Fills of table constant views done at the list's close instead of
     /// as steps (`crate::fillclose`).
     at_close: crate::fillclose::AtClose,
+    /// Per-list pending aliased discard acquisitions awaiting an intra-list
+    /// `FullOverwriteProof` clear before any draw, dispatch, read, copy, or close (`V6-E2`).
+    pending_discards: Vec<crate::barriers::graph::PendingDiscard>,
     /// Diagnostics: the constants the list reads in the heap view, and
     /// their bytes at its submission (`crate::constcheck`).
     #[cfg(feature = "diagnostics")]
@@ -12026,6 +12030,7 @@ struct DeferredClearFlags {
     has_buffer_reads: bool,
     has_held_spans: bool,
     has_staged_dirs: bool,
+    has_pending_discards: bool,
 }
 
 impl Deferred {
@@ -12074,6 +12079,7 @@ impl Deferred {
             mdei_batches,
             open_uses,
             at_close,
+            pending_discards,
             #[cfg(feature = "diagnostics")]
             heap_constants,
             #[cfg(feature = "diagnostics")]
@@ -12209,6 +12215,12 @@ impl Deferred {
         }
         open_uses.reuse();
         at_close.reuse();
+        if flags.has_pending_discards && !pending_discards.is_empty() {
+            for item in pending_discards.drain(..) {
+                crate::barriers::discard_zero::note_dag_rt_overwrite(item.class, false);
+            }
+            pending_discards.reuse();
+        }
         #[cfg(feature = "diagnostics")]
         heap_constants.reuse();
         #[cfg(feature = "diagnostics")]
@@ -26194,13 +26206,19 @@ impl Host {
     /// (`COMPUTE` or `!late`) runs (`V6-E3`), ensuring compute/early submits never
     /// observe stale GPU indirection or `SLOT_META` slots.
     fn flush_pending_desc_patcher(&self, number: u64) {
-        let Some((lease, cmd)) = self.small_list() else {
-            return;
-        };
+        let mut small = None;
         let dispatches = crate::descriptor::mirror::patcher::flush_active_heaps(
             self,
-            |record| record(&cmd.list7),
+            |record| {
+                if let Some((lease, cmd)) = self.small_list() {
+                    record(&cmd.list7);
+                    small = Some((lease, cmd));
+                }
+            },
         );
+        let Some((lease, cmd)) = small else {
+            return;
+        };
         if dispatches == 0 {
             let _ = unsafe { cmd.list.Close() };
             keep_small(number, (lease, cmd), Vec::new());
@@ -28037,7 +28055,7 @@ impl Host {
                     exec_calls,
                     sync_splits,
                 );
-                let _ = frame_compiler::seal_worker_stream_for_fence(pod_stream, fence);
+                let _ = frame_compiler::seal_worker_stream_for_fence(pod_stream, this_submission);
                 frame_compiler::maybe_log_stats();
             }
             if has_rt_work {
@@ -28938,6 +28956,7 @@ impl HostList {
     }
 
     fn prepare_close(&self) {
+        self.taint_pending_discards_if_any();
         if self.mesh_bound.load(Ordering::Relaxed) {
             self.leave_mesh_pipeline();
         }
@@ -29187,6 +29206,7 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self._alive.used();
+        self.taint_pending_discards_if_any();
         if spare {
             debug_assert!(self.released());
             debug_assert!(!self.dirty.load(Ordering::Relaxed));
@@ -29287,6 +29307,7 @@ impl HostList {
                         has_buffer_reads,
                         has_held_spans,
                         has_staged_dirs,
+                        has_pending_discards: (cold & COLD_PENDING_DISCARDS) != 0,
                     },
                 );
             }
@@ -29657,6 +29678,7 @@ impl HostList {
                     has_buffer_reads: self.has_buffer_reads.load(Ordering::Relaxed),
                     has_held_spans: self.has_held_spans.load(Ordering::Relaxed),
                     has_staged_dirs: self.has_staged_dirs.load(Ordering::Relaxed),
+                    has_pending_discards: (cold & COLD_PENDING_DISCARDS) != 0,
                 };
                 let mut deferred = self.deferred_ro();
                 deferred.clear(reap, flags);
@@ -29833,6 +29855,7 @@ impl HostList {
     /// Notes that this list recorded a ray-tracing structure/positions write so
     /// cross-queue submissions carrying RT reads or writes are ordered against it.
     pub(crate) fn note_rt_write(&self) {
+        self.taint_pending_discards_if_any();
         self.rt_write.store(true, Ordering::Relaxed);
         self.dirty.store(true, Ordering::Relaxed);
         self.loom.mark_rt_producers_dirty();
@@ -31155,7 +31178,42 @@ impl HostList {
     }
 
     #[inline(always)]
+    pub(crate) fn has_pending_discards(&self) -> bool {
+        (self.cold_dirty.load(Ordering::Relaxed) & COLD_PENDING_DISCARDS) != 0
+    }
+
+    pub(crate) fn with_pending_discards<R>(
+        &self,
+        f: impl FnOnce(&mut Vec<crate::barriers::graph::PendingDiscard>) -> R,
+    ) -> R {
+        let mut deferred = self.deferred();
+        let out = f(&mut deferred.pending_discards);
+        if deferred.pending_discards.is_empty() {
+            if self.has_pending_discards() {
+                self.cold_dirty.fetch_and(!COLD_PENDING_DISCARDS, Ordering::Relaxed);
+            }
+        } else {
+            self.mark_cold(COLD_PENDING_DISCARDS);
+        }
+        out
+    }
+
+    #[inline(always)]
+    pub(crate) fn taint_pending_discards_if_any(&self) {
+        if self.has_pending_discards() {
+            crate::barriers::graph::taint_pending_discards_on(self);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_gpu_clear_work(&self) {
+        self.clear_last_global_barrier();
+        self.note_gpu_commands(|| false);
+    }
+
+    #[inline(always)]
     pub(crate) fn mark_gpu_work(&self) {
+        self.taint_pending_discards_if_any();
         self.clear_last_global_barrier();
         self.note_gpu_commands(|| false);
     }
@@ -31164,6 +31222,7 @@ impl HostList {
     /// once instead of 3x per dispatch.
     #[inline(always)]
     pub(crate) fn note_compute_work(&self) {
+        self.taint_pending_discards_if_any();
         self.clear_last_global_barrier();
         if self.gpu_work.load(Ordering::Relaxed) != GPU_COMMANDS {
             self.gpu_work.store(GPU_COMMANDS, Ordering::Relaxed);
@@ -31181,6 +31240,7 @@ impl HostList {
     /// once instead of 3x per draw / indirect draw.
     #[inline(always)]
     pub(crate) fn note_draw_work(&self, writes_uav: bool) {
+        self.taint_pending_discards_if_any();
         self.clear_last_global_barrier();
         if self.gpu_work.load(Ordering::Relaxed) != GPU_COMMANDS {
             self.gpu_work.store(GPU_COMMANDS, Ordering::Relaxed);
@@ -44089,6 +44149,7 @@ mod pending_write_tests {
                 has_buffer_reads: false,
                 has_held_spans: false,
                 has_staged_dirs: false,
+                has_pending_discards: false,
             },
         );
         assert!(def.mdei_words.is_empty());
@@ -44112,6 +44173,7 @@ mod pending_write_tests {
                 has_buffer_reads: false,
                 has_held_spans: false,
                 has_staged_dirs: false,
+                has_pending_discards: false,
             },
         );
         assert!(def.mdei_words.is_empty());
@@ -44605,6 +44667,7 @@ mod pending_write_tests {
                 has_buffer_reads: false,
                 has_held_spans: false,
                 has_staged_dirs: false,
+                has_pending_discards: false,
             },
         );
         assert!(d.held_reads.is_empty());

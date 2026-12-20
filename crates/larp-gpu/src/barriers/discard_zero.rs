@@ -36,7 +36,7 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::ops::{Range, RangeInclusive};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -601,27 +601,58 @@ impl DagOverwriteLedger {
     }
 }
 
-static DAG_HAS_PROVEN: AtomicBool = AtomicBool::new(false);
-static DAG_LEDGER: Mutex<Option<DagOverwriteLedger>> = Mutex::new(None);
+#[derive(Default)]
+struct DagLedgerShared {
+    ledger: DagOverwriteLedger,
+    snapshot: Option<Arc<FastMap<Class, DagClassState>>>,
+}
+
+static DAG_LEDGER_GEN: AtomicU64 = AtomicU64::new(0);
+static DAG_LEDGER: Mutex<Option<DagLedgerShared>> = Mutex::new(None);
+
+thread_local! {
+    static CACHE: RefCell<GlobalTlsCache> = const { RefCell::new(GlobalTlsCache(TlsCache::new())) };
+}
 
 /// Feeds a DAG pass-liveness full-RT overwrite proof verdict into the process-wide
 /// monotonic fail-closed ledger (`V5-D3`). Any `false` verdict permanently taints `class`.
-#[allow(dead_code)]
 pub(crate) fn note_dag_rt_overwrite(class: Class, proven_full_overwrite: bool) {
+    // Lock-free steady-state exit once TLS snapshot already observes the terminal
+    // or matching state (`Tainted` absorbs all verdicts; `Proven` absorbs `true`).
+    let cached = CACHE.with(|cell| cell.borrow_mut().0.dag_state(&class));
+    if matches!(cached, Some(DagClassState::Tainted))
+        || (proven_full_overwrite && matches!(cached, Some(DagClassState::Proven)))
+    {
+        return;
+    }
     let mut guard = DAG_LEDGER.lock().unwrap_or_else(|e| e.into_inner());
-    let ledger = guard.get_or_insert_with(DagOverwriteLedger::default);
-    ledger.note(class, proven_full_overwrite);
-    DAG_HAS_PROVEN.store(ledger.has_proven(), Ordering::Release);
+    let shared = guard.get_or_insert_with(DagLedgerShared::default);
+    let prev = shared.ledger.classes.get(&class).copied();
+    shared.ledger.note(class, proven_full_overwrite);
+    let next = shared.ledger.classes.get(&class).copied();
+    if prev != next && matches!(next, Some(DagClassState::Proven | DagClassState::Tainted)) {
+        shared.snapshot = Some(Arc::new(shared.ledger.classes.clone()));
+        DAG_LEDGER_GEN.fetch_add(1, Ordering::Release);
+    }
 }
 
-/// Fast-path query: `false` in 1 relaxed load when no class has been DAG-proven.
+/// Lock-free TLS snapshot query: returns `true` iff `class` is monotonically `Proven`.
 #[inline(always)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn is_dag_proven_overwrite(class: &Class) -> bool {
-    if !DAG_HAS_PROVEN.load(Ordering::Acquire) {
+    if DAG_LEDGER_GEN.load(Ordering::Acquire) == 0 {
         return false;
     }
-    let guard = DAG_LEDGER.lock().unwrap_or_else(|e| e.into_inner());
-    guard.as_ref().is_some_and(|l| l.is_proven(class))
+    CACHE.with(|cell| matches!(cell.borrow_mut().0.dag_state(class), Some(DagClassState::Proven)))
+}
+
+/// Lock-free TLS snapshot query: returns `true` iff `class` is permanently `Tainted`.
+#[inline(always)]
+pub(crate) fn is_dag_tainted(class: &Class) -> bool {
+    if DAG_LEDGER_GEN.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    CACHE.with(|cell| matches!(cell.borrow_mut().0.dag_state(class), Some(DagClassState::Tainted)))
 }
 
 struct Config {
@@ -827,12 +858,35 @@ struct TlsCache {
     frame: u64,
     key: u64,
     resolved: Option<Arc<Resolved>>,
+    dag_gen: u64,
+    dag_snapshot: Option<Arc<FastMap<Class, DagClassState>>>,
     counts: [u64; 5],
 }
 
 impl TlsCache {
     const fn new() -> Self {
-        Self { frame: u64::MAX, key: 0, resolved: None, counts: [0; 5] }
+        Self { frame: u64::MAX, key: 0, resolved: None, dag_gen: 0, dag_snapshot: None, counts: [0; 5] }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refresh_dag(&mut self) {
+        let guard = DAG_LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+        self.dag_snapshot = guard.as_ref().and_then(|s| s.snapshot.clone());
+        // Read generation while holding `DAG_LEDGER` so `dag_gen` strictly matches `dag_snapshot`.
+        self.dag_gen = DAG_LEDGER_GEN.load(Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    fn dag_state(&mut self, class: &Class) -> Option<DagClassState> {
+        let ledger_gen = DAG_LEDGER_GEN.load(Ordering::Acquire);
+        if ledger_gen == 0 {
+            return None;
+        }
+        if ledger_gen != self.dag_gen {
+            self.refresh_dag();
+        }
+        self.dag_snapshot.as_ref().and_then(|map| map.get(class).copied())
     }
 
     #[cold]
@@ -1120,11 +1174,7 @@ pub(crate) fn classify_and_record(
     let class = class_from_meta(format as u32, dimension, width, height, depth_or_array, mips, layout_after);
     let full_plane_coverage = sub_covers_all_planes(format as u32, sub);
     let frame = crate::frame::current();
-    thread_local! {
-        static CACHE: RefCell<GlobalTlsCache> = const { RefCell::new(GlobalTlsCache(TlsCache::new())) };
-    }
     let dag_elide = dag_overwrite_elide_enabled();
-    let dag_proven = dag_elide && full_plane_coverage && is_dag_proven_overwrite(&class);
     let eff_samples = samples.max(1);
     let (key, row, act) = CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
@@ -1132,6 +1182,9 @@ pub(crate) fn classify_and_record(
             flush_global_counts(&mut cache.0.counts);
             cache.0.refresh(frame, &TITLE, current_sizes);
         }
+        let dag_proven = dag_elide
+            && full_plane_coverage
+            && matches!(cache.0.dag_state(&class), Some(DagClassState::Proven));
         cache.0.classify_cached_with_dag(
             &class,
             cfg.whitelist,
@@ -1591,5 +1644,46 @@ mod tests {
         }
         assert!(ledger.is_proven(&cls_b));
         assert!(ledger.has_proven());
+    }
+
+    #[test]
+    fn dag_ledger_tls_snapshot_tracks_proven_and_tainted_without_spurious_gen_bumps() {
+        let cls = class(0xABCD_0101, QUALITY.0, 1, 0x3);
+        assert!(!is_dag_proven_overwrite(&cls));
+        assert!(!is_dag_tainted(&cls));
+
+        // Steps below `DAG_PROOF_CONFIRM_COUNT` stay invisible (no snapshot rebuild/gen bump).
+        let gen_before = DAG_LEDGER_GEN.load(Ordering::Acquire);
+        for _ in 1..DAG_PROOF_CONFIRM_COUNT {
+            note_dag_rt_overwrite(cls, true);
+            assert!(!is_dag_proven_overwrite(&cls));
+            assert!(!is_dag_tainted(&cls));
+        }
+        assert_eq!(DAG_LEDGER_GEN.load(Ordering::Acquire), gen_before);
+
+        // Reaching `Proven` publishes snapshot and bumps `DAG_LEDGER_GEN` once.
+        note_dag_rt_overwrite(cls, true);
+        let gen_proven = DAG_LEDGER_GEN.load(Ordering::Acquire);
+        assert_eq!(gen_proven, gen_before + 1);
+        assert!(is_dag_proven_overwrite(&cls));
+        assert!(!is_dag_tainted(&cls));
+
+        // Redundant `true` on `Proven` does not rebuild snapshot or bump generation.
+        note_dag_rt_overwrite(cls, true);
+        assert_eq!(DAG_LEDGER_GEN.load(Ordering::Acquire), gen_proven);
+
+        // Single `false` transitions `Proven -> Tainted`, publishing snapshot and bumping once.
+        note_dag_rt_overwrite(cls, false);
+        let gen_tainted = DAG_LEDGER_GEN.load(Ordering::Acquire);
+        assert_eq!(gen_tainted, gen_proven + 1);
+        assert!(!is_dag_proven_overwrite(&cls));
+        assert!(is_dag_tainted(&cls));
+
+        // Redundant `false` or `true` on `Tainted` does not bump generation or revive class.
+        note_dag_rt_overwrite(cls, false);
+        note_dag_rt_overwrite(cls, true);
+        assert_eq!(DAG_LEDGER_GEN.load(Ordering::Acquire), gen_tainted);
+        assert!(!is_dag_proven_overwrite(&cls));
+        assert!(is_dag_tainted(&cls));
     }
 }
