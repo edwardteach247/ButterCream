@@ -667,7 +667,7 @@ float3 room_bounce_base() {
         float3 neutral = float3(1.02, 0.99, 0.94) * bl;
         base = lerp(base, neutral, 0.65);
     }
-    return max(base, float3(0.018, 0.017, 0.015));
+    return max(base, float3(0.028, 0.026, 0.023));
 }
 
 #ifndef BOUND
@@ -1456,8 +1456,22 @@ void raise(uint3 at : SV_DispatchThreadID) {
         found = clamp(found, 0.2 * all, 2.5 * all);
         found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
         found = scrub_found_estimate(found);
-        // At least the floor (`LARP_AMBIENT_FLOOR`), shaded in creases as the rest.
-        found = max(found, float3(1.0, 0.98, 0.94) * fill * open);
+        // At least the explicit floor (`LARP_AMBIENT_FLOOR`), or when unset indoors
+        // a subtle AO-squared hemisphere bounce floor (adapted from `52-larp-on-arc`
+        // `61bc2129`, GPL-3.0) so dark interiors keep readable depth & contact shadows.
+        if (fill > 0.0) {
+            found = max(found, float3(1.0, 0.98, 0.94) * fill * open);
+        } else {
+            float int_share = ok1(cells[INT_META_IDX].y) ? saturate(cells[INT_META_IDX].y) : 0.0;
+            if (int_share > 0.20) {
+                float up = saturate(n.y * 0.5 + 0.5);
+                float hemi_t = up * up * (3.0 - 2.0 * up);
+                float ao = open * open;
+                float int_w = smoothstep(0.20, 0.55, int_share);
+                float3 hemi = lerp(float3(0.45, 0.43, 0.40), float3(1.0, 0.97, 0.92), hemi_t);
+                found = max(found, hemi * (0.030 * int_w * ao));
+            }
+        }
     }
     float3 was = unpack(light[p]);
     was = ((asuint(was) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(was, 0.0);

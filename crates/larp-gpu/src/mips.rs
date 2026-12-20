@@ -4474,6 +4474,11 @@ pub(crate) struct SubmissionTimings {
     pub(crate) fig_us: u64,
     pub(crate) park_us: u64,
     pub(crate) compact_us: u64,
+    pub(crate) compact_usage_us: u64,
+    pub(crate) compact_sparse_us: u64,
+    pub(crate) compact_choose_us: u64,
+    pub(crate) compact_place_us: u64,
+    pub(crate) compact_publish_us: u64,
     pub(crate) store_us: u64,
 }
 
@@ -4509,7 +4514,7 @@ pub(crate) fn submission() -> Option<SubmissionTimings> {
         }
         t_mark = t_park;
         if compact_enabled() {
-            check_compaction();
+            check_compaction(hitch_on.then_some(&mut timings));
         }
         let t_compact = hitch_on.then(std::time::Instant::now);
         if let (Some(a), Some(b)) = (t_mark, t_compact) {
@@ -4764,7 +4769,31 @@ struct PlacedMove {
     size: u64,
 }
 
-fn check_compaction() {
+/// CPU cap for scanning `m.slots` inside `choose()` while holding `MIPS`.
+const CHOOSE_TIME_NORMAL: std::time::Duration = std::time::Duration::from_micros(500);
+const CHOOSE_TIME_OVER: std::time::Duration = std::time::Duration::from_millis(1);
+static CHOOSE_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Returns remaining `place_moves` budget after `block_usage + sparse + choose`.
+/// Normal proactive passes skip `place_moves` once `pre_elapsed >= time_cap`;
+/// `card_over` passes retain a `Duration::ZERO` budget for one bounded attempt.
+#[inline]
+fn compaction_place_budget(
+    time_cap: std::time::Duration,
+    pre_elapsed: std::time::Duration,
+    card_over: bool,
+) -> Option<std::time::Duration> {
+    let remaining = time_cap.saturating_sub(pre_elapsed);
+    if !remaining.is_zero() {
+        Some(remaining)
+    } else if card_over {
+        Some(std::time::Duration::ZERO)
+    } else {
+        None
+    }
+}
+
+fn check_compaction(mut timings: Option<&mut SubmissionTimings>) {
     static GATE: std::sync::LazyLock<Mutex<crate::texheap::CompactionGate>> =
         std::sync::LazyLock::new(Default::default);
     let snap = crate::cardmem::figures().filter(|f| f.budget != 0);
@@ -4787,26 +4816,42 @@ fn check_compaction() {
     if !gate.ready(frame, crate::host::finished(), card_over) {
         return;
     }
+    let pass_started = std::time::Instant::now();
+    let t0 = timings.as_ref().map(|_| pass_started);
     let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
+    let t_usage = timings.as_ref().map(|_| std::time::Instant::now());
+    if let (Some(tm), Some(a), Some(b)) = (timings.as_deref_mut(), t0, t_usage) {
+        tm.compact_usage_us = b.duration_since(a).as_micros() as u64;
+    }
     let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
     let occupied = crate::texheap::compaction_occupied_bytes(pooled, taken, crate::texheap::empty_spare_bytes());
     if !crate::texheap::compaction_wanted(occupied, taken, crate::texheap::block_size(), card_over) {
         return;
     }
+    let t_sparse_start = timings.as_ref().map(|_| std::time::Instant::now());
     let Some((sparse, free)) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS) else { return };
+    let t_sparse_end = timings.as_ref().map(|_| std::time::Instant::now());
+    if let (Some(tm), Some(a), Some(b)) = (timings.as_deref_mut(), t_sparse_start, t_sparse_end) {
+        tm.compact_sparse_us = b.duration_since(a).as_micros() as u64;
+    }
     let flight = crate::host::started();
     if sparse.is_empty() || free == 0 {
         gate.scanned(frame, flight, 0);
         return;
     }
     let Some(host) = crate::host::host() else { return };
+    let (_, most_textures, _) = crate::texheap::compact_limits(card_over);
+    let choose_cap = if card_over { CHOOSE_TIME_OVER } else { CHOOSE_TIME_NORMAL };
+    let t_choose_start = timings.as_ref().map(|_| std::time::Instant::now());
 
     // Step 1 (`choose`, locked): drop sparse kept textures and choose movable groups, skipping 16f refusals.
     let (candidates, evicted, evicted_resources) = {
         let Ok(mut guard) = MIPS.try_lock() else { return };
         let Some(m) = guard.as_mut() else { return };
         let refusals = COMPACT_REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
-        let candidates = choose(m, &sparse, frame, refusals.as_ref());
+        let mut cursor = CHOOSE_CURSOR.load(Relaxed);
+        let candidates = choose(m, &sparse, frame, refusals.as_ref(), most_textures, choose_cap, &mut cursor);
+        CHOOSE_CURSOR.store(cursor, Relaxed);
         (
             candidates,
             std::mem::take(&mut m.store.evicted),
@@ -4819,36 +4864,78 @@ fn check_compaction() {
     if !evicted.is_empty() {
         crate::host::reap_now(0, evicted);
     }
+    let t_choose_end = timings.as_ref().map(|_| std::time::Instant::now());
+    if let (Some(tm), Some(a), Some(b)) = (timings.as_deref_mut(), t_choose_start, t_choose_end) {
+        tm.compact_choose_us = b.duration_since(a).as_micros() as u64;
+    }
     if candidates.is_empty() {
         gate.scanned(frame, flight, 0);
         return;
     }
 
-    // Step 2 (`place_moves`, UNLOCKED, bounded by `RAVANA_LEAVE_SLICES` 1ms/2ms or 1ms cap):
+    // Step 2 (`place_moves`, UNLOCKED, bounded by remaining `RAVANA_LEAVE_SLICES` 1ms/2ms budget):
     // relocate via D3D12MA without holding `MIPS`.
+    let full_cap = leave_slice_budget(card_over, leave_slices_enabled());
+    let Some(time_cap) = compaction_place_budget(full_cap, pass_started.elapsed(), card_over) else {
+        gate.scanned(frame, flight, 0);
+        return;
+    };
     let slice_started = std::time::Instant::now();
-    let time_cap = leave_slice_budget(card_over, leave_slices_enabled());
     let placed = place_moves(host, candidates, frame, time_cap, card_over);
-    LEAVE_LONGEST_US.fetch_max(slice_started.elapsed().as_micros() as u64, Relaxed);
+    let place_elapsed = slice_started.elapsed();
+    LEAVE_LONGEST_US.fetch_max(place_elapsed.as_micros() as u64, Relaxed);
+    if let Some(tm) = timings.as_deref_mut() {
+        tm.compact_place_us = place_elapsed.as_micros() as u64;
+    }
     if placed.is_empty() {
         gate.scanned(frame, flight, 0);
         return;
     }
 
     // Step 3 (`publish_ready`, re-locked non-blocking): recheck each handle & drop stale placements outside lock.
+    let t_pub_start = timings.as_ref().map(|_| std::time::Instant::now());
     let (stale, moved) = publish_ready(placed);
     gate.scanned(frame, flight, moved);
     drop(stale);
+    if let (Some(tm), Some(a)) = (timings.as_deref_mut(), t_pub_start) {
+        tm.compact_publish_us = a.elapsed().as_micros() as u64;
+    }
 }
 
-fn choose(m: &mut Mips, sparse: &[u64], frame: u64, refusals: Option<&Refusals>) -> Vec<CompactCandidate> {
+fn choose(
+    m: &mut Mips,
+    sparse: &[u64],
+    frame: u64,
+    refusals: Option<&Refusals>,
+    max_candidates: usize,
+    time_cap: std::time::Duration,
+    cursor: &mut usize,
+) -> Vec<CompactCandidate> {
     let rank = |heap: u64| if heap == 0 { None } else { sparse.iter().position(|&h| h == heap) };
     let dropped = m.store.drop_where(frame, |s| rank(s.hosted.heap()).is_some());
     COMPACTED[2].fetch_add(dropped, Relaxed);
 
+    let len = m.slots.len();
+    if len == 0 {
+        *cursor = 0;
+        return Vec::new();
+    }
+    let start = *cursor % len;
+    let scan_cap = max_candidates.saturating_mul(2).max(16);
+    let started = std::time::Instant::now();
     let mut groups: crate::host::FastMap<*const Hosted, CompactCandidate> = crate::host::FastMap::default();
     let mut blocked: crate::host::FastSet<*const Hosted> = crate::host::FastSet::default();
-    for (index, slot) in m.slots.iter().enumerate() {
+    let mut next_cursor = 0usize;
+    for offset in 0..len {
+        if offset != 0
+            && (offset & 511) == 0
+            && (groups.len() >= scan_cap || started.elapsed() >= time_cap)
+        {
+            next_cursor = (start + offset) % len;
+            break;
+        }
+        let index = (start + offset) % len;
+        let slot = &m.slots[index];
         let Some(r) = slot.record.as_ref() else { continue };
         let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
         let Some(at) = rank(hosted.heap()) else { continue };
@@ -4879,6 +4966,7 @@ fn choose(m: &mut Mips, sparse: &[u64], frame: u64, refusals: Option<&Refusals>)
         }
         entry.handles.push(handle);
     }
+    *cursor = next_cursor;
     let mut order: Vec<CompactCandidate> = groups
         .into_iter()
         .filter(|(key, g)| {
@@ -4911,10 +4999,16 @@ fn place_moves(
     let (most_bytes, most_textures, most_refused) = crate::texheap::compact_limits(card_over);
     let (mut bytes, mut refused) = (0u64, 0u32);
     for g in candidates {
+        let attempts = placed.len() + refused as usize;
+        let stop_for_time = if time_cap.is_zero() {
+            attempts > 0
+        } else {
+            started.elapsed() >= time_cap
+        };
         if placed.len() >= most_textures
             || bytes >= most_bytes
             || refused >= most_refused
-            || started.elapsed() >= time_cap
+            || stop_for_time
         {
             break;
         }
@@ -5044,6 +5138,26 @@ mod compaction_and_burst_tests {
         assert_eq!(parse_compact_mode(Some(" 0 ")), 0);
         assert_eq!(parse_compact_mode(Some("OFF")), 0);
         assert_eq!(parse_compact_mode(Some("always")), 2);
+    }
+
+    #[test]
+    fn compaction_place_budget_respects_pre_pass_elapsed() {
+        use std::time::Duration;
+        use super::compaction_place_budget;
+
+        let cap = Duration::from_millis(1);
+        assert_eq!(
+            compaction_place_budget(cap, Duration::from_micros(400), false),
+            Some(Duration::from_micros(600))
+        );
+        // Normal proactive passes skip `place_moves` once pre-pass work already spent the slice.
+        assert_eq!(compaction_place_budget(cap, cap, false), None);
+        assert_eq!(compaction_place_budget(cap, Duration::from_millis(3), false), None);
+        // Over-budget passes keep `Duration::ZERO` so one bounded attempt can still progress.
+        assert_eq!(
+            compaction_place_budget(Duration::from_millis(2), Duration::from_millis(3), true),
+            Some(Duration::ZERO)
+        );
     }
 }
 

@@ -448,9 +448,11 @@ fn bucket_target_for(spec: SpareSpec, effective_base: usize, has_rtds: bool, reg
     }
     if spec.size < regular_block {
         // Sharded small (<=128 KiB) non-RT/DS pools (`small_block`, 4-16 MiB):
-        // keep 2 warm spares when headroom is comfortable (`effective_base >= 6`),
-        // 1 at `3..5`, and 0 under heavy pressure.
+        // keep 4 warm spares when headroom is comfortable (`effective_base >= 6`,
+        // <= 32 MiB on 32 MiB blocks), tapering 4 -> 2 -> 1 -> 0 as pressure rises.
         return if effective_base >= 6 {
+            4
+        } else if effective_base >= 4 {
             2
         } else if effective_base >= 3 {
             1
@@ -483,7 +485,7 @@ fn is_small_bucket(spec: SpareSpec, regular_block: u64) -> bool {
 
 /// Whether `spec` may warm another spare heap given the non-small
 /// (`regular` + `large`) planned count vs `effective`.
-/// Small non-RT/DS buckets (`4–16 MiB`, capped at `<= 2` spares) use their own
+/// Small non-RT/DS buckets (`4–16 MiB`, capped at `<= 4` spares) use their own
 /// bounded allowance instead of competing with `regular_non_rtds + rtds == effective`,
 /// which otherwise permanently starves small-bucket refills once regular pools
 /// fill `effective`. Still gated by `bucket_target_for(...) > 0`, `TRIM_EXCESS == 0`,
@@ -531,6 +533,8 @@ fn bucket_can_store(
 #[inline]
 fn adaptive_cap_bytes(effective: usize, regular_block: u64) -> u64 {
     let small_cap = if effective >= 6 {
+        4u64
+    } else if effective >= 4 {
         2u64
     } else if effective >= 3 {
         1u64
@@ -2062,22 +2066,23 @@ pub(crate) fn empty_spare_bytes() -> u64 {
     SPARE_BYTES.load(Ordering::Relaxed)
 }
 
-/// Normal per-look compaction limits, quadrupled when `used > target()`
-/// (`51-larp-battlemage e6533d5`).
+/// Normal per-look compaction limits, expanded when `used > target()`
+/// (`51-larp-battlemage e6533d5`, tightened for crisp `larp-submit` slices).
 #[allow(dead_code)]
-pub(crate) const COMPACT_MOST_BYTES: u64 = 32 << 20;
+pub(crate) const COMPACT_MOST_BYTES: u64 = 16 << 20;
 #[allow(dead_code)]
-pub(crate) const COMPACT_MOST_TEXTURES: usize = 48;
+pub(crate) const COMPACT_MOST_TEXTURES: usize = 16;
 #[allow(dead_code)]
-pub(crate) const COMPACT_MOST_REFUSED: u32 = 4;
+pub(crate) const COMPACT_MOST_REFUSED: u32 = 2;
 const COMPACT_NEAR: u64 = 256 << 20;
+const COMPACT_NEAR_SMALL: u64 = 512 << 20;
 const COMPACT_PROACTIVE_UNDER: u64 = 10 << 30;
 
 #[allow(dead_code)]
 #[inline]
 pub(crate) const fn compact_limits(card_over: bool) -> (u64, usize, u32) {
     if card_over {
-        (128 << 20, 192, 16)
+        (128 << 20, 192, 8)
     } else {
         (COMPACT_MOST_BYTES, COMPACT_MOST_TEXTURES, COMPACT_MOST_REFUSED)
     }
@@ -2100,9 +2105,9 @@ pub(crate) fn take_pooled_freed() -> bool {
 }
 
 /// Minimum frame cooldown between compaction scans even when `moved > 0`,
-/// preventing consecutive-frame `place_moves` storms on `< 10 GiB` GPUs.
-pub(crate) const MIN_SCAN_GAP_OVER: u64 = 16;
-pub(crate) const MIN_SCAN_GAP_NORMAL: u64 = 32;
+/// preventing frequent `check_compaction` stalls on `< 10 GiB` GPUs.
+pub(crate) const MIN_SCAN_GAP_OVER: u64 = 32;
+pub(crate) const MIN_SCAN_GAP_NORMAL: u64 = 96;
 
 /// Flight-gated compaction scheduler with minimum frame cooldown and
 /// 1..=64-frame exponential backoff on empty scans (`51-larp-battlemage e6533d5`).
@@ -2159,19 +2164,20 @@ impl CompactionGate {
 }
 
 /// Returns `Some(card_over)` when compaction may run:
-/// - `< 10 GiB` GPUs (`0 < budget < 10 GiB`): proactive fragmentation scans
-///   whenever figures are available (`51-larp-battlemage e6533d5`).
+/// - `< 10 GiB` GPUs (`0 < budget < 10 GiB`): scans only once VRAM is within
+///   `COMPACT_NEAR_SMALL` (512 MiB) of `target()`, avoiding 50–75% VRAM churn.
 /// - `>= 10 GiB` GPUs (16–32 GB): preserves the `COMPACT_NEAR` (256 MiB)
 ///   margin so roomy cards skip scans until near target.
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn compaction_pressure_for(figures: Option<(u64, u64)>, budget: u64) -> Option<bool> {
     let (used, target) = figures?;
-    if budget > 0 && budget < COMPACT_PROACTIVE_UNDER {
-        Some(used > target)
+    let margin = if budget > 0 && budget < COMPACT_PROACTIVE_UNDER {
+        COMPACT_NEAR_SMALL
     } else {
-        (used > target.saturating_sub(COMPACT_NEAR)).then_some(used > target)
-    }
+        COMPACT_NEAR
+    };
+    (used > target.saturating_sub(margin)).then_some(used > target)
 }
 
 /// Excludes whole idle spare blocks when measuring fragmentation in occupied
@@ -2486,9 +2492,10 @@ mod tests {
             alignment: 64 << 10,
             flags: non_rtds.flags,
         };
-        assert_eq!(super::bucket_target_for(small_non_rtds, 12, true, BLOCK_LOW_VRAM), 2);
-        assert_eq!(super::bucket_target_for(small_non_rtds, 6, true, BLOCK_LOW_VRAM), 2);
-        assert_eq!(super::bucket_target_for(small_non_rtds, 5, true, BLOCK_LOW_VRAM), 1);
+        assert_eq!(super::bucket_target_for(small_non_rtds, 12, true, BLOCK_LOW_VRAM), 4);
+        assert_eq!(super::bucket_target_for(small_non_rtds, 6, true, BLOCK_LOW_VRAM), 4);
+        assert_eq!(super::bucket_target_for(small_non_rtds, 5, true, BLOCK_LOW_VRAM), 2);
+        assert_eq!(super::bucket_target_for(small_non_rtds, 4, true, BLOCK_LOW_VRAM), 2);
         assert_eq!(super::bucket_target_for(small_non_rtds, 3, true, BLOCK_LOW_VRAM), 1);
         assert_eq!(super::bucket_target_for(small_non_rtds, 2, true, BLOCK_LOW_VRAM), 0);
     }
@@ -2521,12 +2528,15 @@ mod tests {
             compaction_pressure_for,
         };
 
-        assert_eq!(compact_limits(false), (32 << 20, 48, 4));
-        assert_eq!(compact_limits(true), (128 << 20, 192, 16));
+        assert_eq!(compact_limits(false), (16 << 20, 16, 2));
+        assert_eq!(compact_limits(true), (128 << 20, 192, 8));
 
         let target = 7_000 << 20;
-        // < 10 GiB is proactive; >= 10 GiB preserves COMPACT_NEAR (256 MiB).
-        assert_eq!(compaction_pressure_for(Some((0, target)), 8 << 30), Some(false));
+        // < 10 GiB uses COMPACT_NEAR_SMALL (512 MiB); >= 10 GiB preserves COMPACT_NEAR (256 MiB).
+        assert_eq!(compaction_pressure_for(Some((0, target)), 8 << 30), None);
+        assert_eq!(compaction_pressure_for(Some((target * 3 / 4, target)), 8 << 30), None);
+        assert_eq!(compaction_pressure_for(Some((target - (512 << 20), target)), 8 << 30), None);
+        assert_eq!(compaction_pressure_for(Some((target - (512 << 20) + 1, target)), 8 << 30), Some(false));
         assert_eq!(compaction_pressure_for(Some((target + 1, target)), 8 << 30), Some(true));
         assert_eq!(compaction_pressure_for(Some((target - (256 << 20), target)), 16 << 30), None);
         assert_eq!(compaction_pressure_for(Some((target - (256 << 20) + 1, target)), 16 << 30), Some(false));
@@ -2547,10 +2557,10 @@ mod tests {
         assert!(!gate.ready(11, 43, true));
         assert!(gate.ready(11, 44, true));
         gate.scanned(11, 45, 1);
-        assert!(!gate.ready(26, 45, true));
-        assert!(gate.ready(27, 45, true));
+        assert!(!gate.ready(42, 45, true));
+        assert!(gate.ready(43, 45, true));
 
-        // Empty-scan backoff enforces at least MIN_SCAN_GAP_NORMAL (32) and ramps to 65.
+        // Empty-scan backoff enforces at least MIN_SCAN_GAP_NORMAL (96).
         let mut frame = 200;
         gate = CompactionGate::default();
         for skip in [1u64, 2, 4, 8, 16, 32, 64, 64] {
@@ -2560,7 +2570,7 @@ mod tests {
             assert!(!gate.ready(frame + wait - 1, 44, false));
             frame += wait;
         }
-        // notify_freed caps a 64-frame empty-scan backoff down to MIN_SCAN_GAP_NORMAL.
+        // notify_freed keeps the cooldown floor at MIN_SCAN_GAP_NORMAL.
         assert!(gate.ready(frame, 44, false));
         gate.scanned(frame, 44, 0);
         gate.notify_freed();
@@ -2584,7 +2594,7 @@ mod tests {
     fn compaction_gate_enforces_min_cooldown_across_moves_and_frees() {
         use super::{CompactionGate, MIN_SCAN_GAP_NORMAL, MIN_SCAN_GAP_OVER};
 
-        // Repeated moved > 0 scans still wait >= 16 frames when card_over.
+        // Repeated moved > 0 scans still wait >= 32 frames when card_over.
         let mut gate = CompactionGate::default();
         assert!(gate.ready(0, 10, true));
         gate.scanned(0, 11, 3);
@@ -2594,7 +2604,7 @@ mod tests {
         }
         assert!(gate.ready(MIN_SCAN_GAP_OVER, 99, true));
 
-        // Repeated moved > 0 scans wait >= 32 frames when !card_over, even with frees every frame.
+        // Repeated moved > 0 scans wait >= 96 frames when !card_over, even with frees every frame.
         let mut gate = CompactionGate::default();
         assert!(gate.ready(100, 10, false));
         gate.scanned(100, 11, 2);
@@ -2640,8 +2650,8 @@ mod tests {
         assert!(!super::is_small_bucket(regular_non_rtds, BLOCK_LOW_VRAM));
 
         // Even when regular non-RTDS + RTDS consume the entire effective budget (e.g. 6/6 or 12/12),
-        // the 8 MiB small bucket still refills up to its bounded cap (2 spares = 16 MiB).
-        for (effective, expected_small_cap) in [(12, 2), (6, 2), (4, 1), (3, 1)] {
+        // the 8 MiB small bucket still refills up to its bounded cap (4 spares = 32 MiB).
+        for (effective, expected_small_cap) in [(12, 4), (6, 4), (5, 2), (4, 2), (3, 1)] {
             let cap = super::bucket_target_for(small_non_rtds, effective, true, BLOCK_LOW_VRAM);
             assert_eq!(cap, expected_small_cap);
             assert!(super::bucket_needs_warm(small_non_rtds, 0, cap, effective, effective, BLOCK_LOW_VRAM));
@@ -2661,10 +2671,12 @@ mod tests {
             assert!(!super::bucket_can_store(small_non_rtds, 0, cap, 0, effective, BLOCK_LOW_VRAM));
         }
 
-        // Adaptive byte ceiling accounts for the bounded small-bucket reserve (<= 16 MiB on 32 MiB blocks).
-        assert_eq!(super::adaptive_cap_bytes(12, BLOCK_LOW_VRAM), 12 * BLOCK_LOW_VRAM + (16 << 20));
-        assert_eq!(super::adaptive_cap_bytes(6, BLOCK_LOW_VRAM), 6 * BLOCK_LOW_VRAM + (16 << 20));
-        assert_eq!(super::adaptive_cap_bytes(4, BLOCK_LOW_VRAM), 4 * BLOCK_LOW_VRAM + (8 << 20));
+        // Adaptive byte ceiling accounts for the bounded small-bucket reserve (<= 32 MiB on 32 MiB blocks).
+        assert_eq!(super::adaptive_cap_bytes(12, BLOCK_LOW_VRAM), 12 * BLOCK_LOW_VRAM + (32 << 20));
+        assert_eq!(super::adaptive_cap_bytes(6, BLOCK_LOW_VRAM), 6 * BLOCK_LOW_VRAM + (32 << 20));
+        assert_eq!(super::adaptive_cap_bytes(5, BLOCK_LOW_VRAM), 5 * BLOCK_LOW_VRAM + (16 << 20));
+        assert_eq!(super::adaptive_cap_bytes(4, BLOCK_LOW_VRAM), 4 * BLOCK_LOW_VRAM + (16 << 20));
+        assert_eq!(super::adaptive_cap_bytes(3, BLOCK_LOW_VRAM), 3 * BLOCK_LOW_VRAM + (8 << 20));
         assert_eq!(super::adaptive_cap_bytes(2, BLOCK_LOW_VRAM), 2 * BLOCK_LOW_VRAM);
     }
 
