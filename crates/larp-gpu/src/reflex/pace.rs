@@ -19,8 +19,14 @@ use std::sync::atomic::{
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence};
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::System::Threading::CreateEventW;
+
+#[inline]
+fn fence_completed_valid(done: u64) -> bool {
+    done != u64::MAX
+}
 
 /// How the update thread waits for the driver's Reflex sleep.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -336,21 +342,36 @@ fn watch() {
     };
     loop {
         let signalled = wf.signalled.load(Acquire);
-        // SAFETY: live fence and event handle.
+        // SAFETY: live fence and auto-reset event handle.
         unsafe {
             let done = wf.fence.GetCompletedValue();
+            if !fence_completed_valid(done) {
+                tracing::warn!("LARP_REFLEX_SLEEP: GPU idle watcher stopping (fence returned u64::MAX / device lost)");
+                break;
+            }
             let at = if done < signalled { signalled } else { done.saturating_add(1) };
-            if wf.fence.SetEventOnCompletion(at, event).is_ok() {
-                WaitForSingleObject(event, 100);
-            } else {
+            let status = crate::fence::wait_d3d12_fence_event(&wf.fence, at, event, 100);
+            if status == crate::fence::FenceWaitStatus::DeviceLost {
+                tracing::warn!("LARP_REFLEX_SLEEP: GPU idle watcher stopping (device lost during fence wait)");
+                break;
+            }
+            if status == crate::fence::FenceWaitStatus::Failed {
                 std::thread::sleep(Duration::from_millis(1));
             }
             let done = wf.fence.GetCompletedValue();
+            if !fence_completed_valid(done) {
+                tracing::warn!("LARP_REFLEX_SLEEP: GPU idle watcher stopping (fence returned u64::MAX after wait)");
+                break;
+            }
             if done > DONE_VALUE.load(Relaxed) {
                 DONE_AT.store(ns(Instant::now()), Relaxed);
                 DONE_VALUE.store(done, Release);
             }
         }
+    }
+    // SAFETY: `event` was created above for this thread only.
+    unsafe {
+        let _ = CloseHandle(event);
     }
 }
 
@@ -430,6 +451,9 @@ pub(crate) fn title_send(host: &crate::host::Host, is_graphics: bool) {
     let signalled = wf.signalled.load(Acquire);
     // SAFETY: plain fence query.
     let done = unsafe { wf.fence.GetCompletedValue() };
+    if !fence_completed_valid(done) {
+        return;
+    }
     let idle_us = if signalled > 0 && done >= signalled {
         let seen = DONE_VALUE.load(Acquire);
         let at = DONE_AT.load(Relaxed);
@@ -552,5 +576,12 @@ mod tests {
         assert_eq!(cut_at(t, Some(2_000), 3_000, None), Some(t));
         let later = t + Duration::from_micros(22_000);
         assert_eq!(cut_at(t, Some(24_000), 3_000, Some(later)), Some(later));
+    }
+
+    #[test]
+    fn device_loss_sentinel_is_rejected() {
+        assert!(!fence_completed_valid(u64::MAX));
+        assert!(fence_completed_valid(0));
+        assert!(fence_completed_valid(u64::MAX - 1));
     }
 }

@@ -5706,8 +5706,38 @@ pub(crate) fn dropped_now() -> u64 {
 pub(crate) fn dropped_total() -> u64 {
     DROPPED_TOTAL.load(Ordering::Relaxed)
 }
-/// A root SRV's dynamic slot in a list, and the host copy it shows.
-type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
+/// A root UAV's dynamic slot in a list, the host copy it shows, and whether a
+/// shader that stores can reuse it (`W14A-5`, `02-larpcity #370` `b1b80864a`).
+type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>, bool);
+
+fn resolve_root_uav_slot<S: Clone, K: Eq>(
+    cache: &mut Vec<(K, (u32, Option<S>, bool))>,
+    key: K,
+    address: Option<u64>,
+    writes: bool,
+    is_uploaded: impl Fn(&S) -> bool,
+    build: impl FnOnce() -> Option<(u32, Option<S>)>,
+) -> Option<(u32, Option<(u64, S)>)> {
+    // A read-only bind may have cached an uploaded copy or a null slot for a
+    // copy without UAV support. Rebuild on the first store after eviction.
+    if let Some((_, (index, shadow, writable))) = cache.iter().find(|(k, _)| *k == key)
+        && (!writes || *writable)
+    {
+        return Some((*index, address.zip(shadow.clone())));
+    }
+    if writes && let Some(a) = address {
+        // A sizeless root view uses the object containing its first byte.
+        crate::bufobj::shader_writes(a, 1);
+    }
+    let (index, shadow) = build()?;
+    let writable = writes || address.is_none() || shadow.as_ref().is_some_and(|s| !is_uploaded(s));
+    if let Some((_, entry)) = cache.iter_mut().find(|(k, _)| *k == key) {
+        *entry = (index, shadow.clone(), writable);
+    } else {
+        cache.push((key, (index, shadow.clone(), writable)));
+    }
+    Some((index, address.zip(shadow)))
+}
 
 /// Buffer views of the heap whose slot showed another host buffer than
 /// the copy the pass brought up to date for them, since the start
@@ -10115,7 +10145,7 @@ impl State {
         reap.push_live_serial(live.take_serial());
         seen.clear();
         if !root_uav_slots.is_empty() {
-            for (_, (_, shadow)) in root_uav_slots.drain(..) {
+            for (_, (_, shadow, _)) in root_uav_slots.drain(..) {
                 if let Some(s) = shadow
                     && std::sync::Arc::strong_count(&s) == 1
                 {
@@ -14177,10 +14207,6 @@ impl State {
     fn root_uav(&mut self, list: &HostList, address: Option<u64>, param: u32, compute: bool, writes: bool) -> bool {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         let find = |a: u64| {
-            // W8A-8 (`03-gimzzy efeb417c`): Leave uploaded class before root-UAV lookup when written.
-            if writes {
-                crate::bufobj::shader_writable(a as usize, 1);
-            }
             let s = crate::shadow::find(a, 1)?;
             let flags = s.host_shape().1;
             if flags.0 & UNORDERED == 0 {
@@ -14210,13 +14236,16 @@ impl State {
             return false;
         };
         let key = (heap.key(), address.unwrap_or(0), 0);
-        let (index, shadow) = match self.root_uav_slots.iter().find(|(k, _)| *k == key).map(|(_, v)| v) {
-            Some((index, shadow)) => (*index, address.zip(shadow.clone())),
-            None => {
+        let mut slots = std::mem::take(&mut self.root_uav_slots);
+        let resolved = resolve_root_uav_slot(
+            &mut slots,
+            key,
+            address,
+            writes,
+            |s| s.uploaded(),
+            || {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = self.single(key.0, host) else {
-                    return false;
-                };
+                let index = self.single(key.0, host)?;
                 #[cfg(feature = "diagnostics")]
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
                 if let Some((a, s)) = &shadow {
@@ -14237,10 +14266,12 @@ impl State {
                         crate::nullviews::made_null(if crate::shadow::find(a, 1).is_some() { w::NOT_WRITABLE } else { w::NO_COPY });
                     }
                 }
-                self.root_uav_slots
-                    .push((key, (index, shadow.as_ref().map(|(_, s)| s.clone()))));
-                (index, shadow)
-            }
+                Some((index, shadow.map(|(_, s)| s)))
+            },
+        );
+        self.root_uav_slots = slots;
+        let Some((index, shadow)) = resolved else {
+            return false;
         };
         if let Some((a, s)) = &shadow {
             ready(*a, s);
@@ -16066,9 +16097,17 @@ impl State {
     }
 
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
-    /// programs are one-dimensional).
+    /// programs are one-dimensional), delegating to [`Self::dispatch_mesh_3d`].
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
-        if x == 0 {
+        self.dispatch_mesh_3d(list, [x, 1, 1]);
+    }
+
+    /// Runs a mesh dispatch of `[x, y, z]` groups on the host honoring D3D12
+    /// per-dimension (`65,535`) and total (`2^22`) limits for 2D/3D dispatches
+    /// while preserving Agility SDK `Max1DDispatchMeshSize` for 1D `[x, 1, 1]`
+    /// dispatches (`V3-1.1.5` + `W14A-15`, `67-moist-larp` `8f421d76`).
+    pub(crate) fn dispatch_mesh_3d(&mut self, list: &HostList, groups: [u32; 3]) {
+        if groups[0] == 0 || groups[1] == 0 || groups[2] == 0 {
             return;
         }
         self.flush_mdei(list);
@@ -16080,22 +16119,30 @@ impl State {
         if self.masked_out() {
             return;
         }
-        // Honor Agility SDK `D3D12_OPTIONS22.Max1DDispatchMeshSize` (e.g., 4,194,303 on
-        // RTX 30/40/50) instead of truncating at legacy 65,535 (`V3-1.1.5`).
-        let max_mesh = crate::hostcaps::max_1d_dispatch_mesh_size().max(65_535);
-        let x = if x > max_mesh {
+        let max_1d = crate::hostcaps::max_1d_dispatch_mesh_size().max(MESH_GROUPS_PER_DIMENSION);
+        let run = mesh_run(groups, max_1d);
+        if run.cut_x {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::warn!(
-                    groups = x,
-                    limit = max_mesh,
-                    "a mesh dispatch over Max1DDispatchMeshSize is cut to limit"
+                    groups = groups[0],
+                    limit = run.groups[0],
+                    "a mesh dispatch over D3D12 limit in x is cut to limit"
                 )
             });
-            max_mesh
-        } else {
-            x
-        };
+        }
+        if run.cut_yz {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    x = groups[0],
+                    y = groups[1],
+                    z = groups[2],
+                    "mesh dispatches: y/z over D3D12 limits (65,535/dim, 4,194,304 total) cut"
+                )
+            });
+        }
+        let [x, y, z] = run.groups;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ready = match self.prepare_for(list, false, true) {
@@ -16106,7 +16153,7 @@ impl State {
         let ran = ready.is_some();
         if let Some(p) = ready {
             #[cfg(feature = "diagnostics")]
-            list.note_op(|| self.op_text(format!("mesh {x}"), false));
+            list.note_op(|| self.op_text(format!("mesh {x}x{y}x{z}"), false));
             #[cfg(not(feature = "diagnostics"))]
             list.note_program(|| self.program_text("mesh"));
             #[cfg(feature = "diagnostics")]
@@ -16114,7 +16161,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let cells = self.cells_before(list);
             #[cfg(feature = "diagnostics")]
-            let recorded = self.record_before(list, false, || format!("mesh {x}"));
+            let recorded = self.record_before(list, false, || format!("mesh {x}x{y}x{z}"));
             // SAFETY: an open list with everything set; `list7` inherits `List6::DispatchMesh`.
             if p.any_stores {
                 list.note_prior_gpu_write();
@@ -16122,8 +16169,8 @@ impl State {
             list.note_draw_work(if precise_gfx_uav_stage() { p.any_uav_writes } else { true });
             crate::barriers::loom_work(list);
             crate::query::before_draw(list);
-            let mx = if infinite_gpu_sim() == InfiniteGpuSim::Tiny { 1 } else { x };
-            unsafe { list.list7.DispatchMesh(mx, 1, 1) };
+            let (mx, my, mz) = if infinite_gpu_sim() == InfiniteGpuSim::Tiny { (1, 1, 1) } else { (x, y, z) };
+            unsafe { list.list7.DispatchMesh(mx, my, mz) };
             if pass_hoist_should_latch_drawn(mdei_pass_hoist_mode(), p.any_stores || p.any_uav_writes) {
                 self.pass_has_drawn = true;
             }
@@ -21477,39 +21524,6 @@ impl State {
         Some((dst, dst_raw, dst_at))
     }
 
-    /// Tier 1.1 Work Graphs `CullMeshDraw` entry point (`V6-B3`), strictly gated
-    /// on `workgraphs::mesh_nodes_ready()` (default OFF on Ampere). Callers must
-    /// supply live title meshlet-table, vertex, and index buffer GPU addresses.
-    #[allow(dead_code)]
-    #[cold]
-    #[inline(never)]
-    fn try_workgraph_cull_mesh_draw(
-        &mut self,
-        list: &HostList,
-        spec: &crate::host::workgraphs::CullMeshDrawDispatch,
-    ) -> bool {
-        use crate::host::workgraphs;
-
-        if !should_try_workgraph_cull_mesh_draw(
-            workgraphs::mesh_nodes_ready(),
-            list.list10.is_some(),
-            spec.vertices_gpu,
-            spec.indices_gpu,
-            spec.meshlet_count,
-        ) {
-            return false;
-        }
-        self.flush_mdei(list);
-        if !workgraphs::dispatch_cull_mesh_draw(list, spec) {
-            return false;
-        }
-        list.note_compute_stage();
-        self.host_pipeline = 0;
-        self.bump_draw_state();
-        self.cull_chain_dispatched = false;
-        true
-    }
-
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -22479,7 +22493,7 @@ impl State {
                     && !p.compute
                     && !p.mesh
             }
-            MESH => !p.compute && p.mesh,
+            MESH | MESH_X => !p.compute && p.mesh,
             DISPATCH => p.compute,
             _ => false,
         };
@@ -22650,6 +22664,7 @@ impl State {
         let needs_rewrite = expand_rects
             || parts.is_some()
             || ser_indirect_ready
+            || kind == MESH_X
             || (kind == MESH && self.cull_chain_dispatched);
         let (owned_bounded, bounded_raw, at, exec_kind, exec_stride, ran_compute, ser_converted) = if needs_rewrite {
             let Some(rewritten) = self.execute_indirect_rewrite_cold(
@@ -22709,8 +22724,9 @@ impl State {
         {
             self.last_indirect_sig.2 as *mut std::ffi::c_void
         } else {
-            let Some(raw) = matches!(exec_kind, DRAW | INDEXED | DISPATCH | MESH)
-                .then(|| host_signature_raw(exec_kind, exec_stride))
+            let sig_kind = if exec_kind == MESH_X { MESH } else { exec_kind };
+            let Some(raw) = matches!(sig_kind, DRAW | INDEXED | DISPATCH | MESH)
+                .then(|| host_signature_raw(sig_kind, exec_stride))
                 .flatten()
             else {
                 why("no host signature");
@@ -22978,6 +22994,14 @@ impl State {
             ran_compute = true;
             let (buf, raw, at) = self.split_indirect_dispatch(list, args_buf_raw, offset)?;
             (Some(buf), raw, at, kind, stride)
+        } else if kind == MESH_X
+            && let Some(src) = (unsafe { ID3D12Resource::from_raw_borrowed(&args_buf_raw) })
+            && let Some((buf, at)) = crate::indirect::bound_mesh_x(list, (src, offset))
+        {
+            // Console DispatchMeshX (W14A-15, 67-moist-larp 8f421d76): GPU-convert to (x, 1, 1).
+            ran_compute = true;
+            let raw = buf.as_raw();
+            (Some(buf), raw, at, MESH, crate::indirect::MESH_RECORD_BYTES)
         } else if ser_indirect_ready
             && kind == DISPATCH
             && max == 1
@@ -23153,6 +23177,9 @@ impl State {
             }
         } else {
             crate::barriers::loom_work(list);
+            if p.window_visibility_barrier {
+                crate::barriers::wait(list, crate::barriers::Wait::WindowMask);
+            }
             self.before_fsr_reactive_target(list, p);
             list.note_draw_work(if precise_gfx_uav_stage() { p.any_uav_writes } else { true });
             if pass_hoist_should_latch_drawn(mdei_pass_hoist_mode(), p.any_stores || p.any_uav_writes) {
@@ -23276,7 +23303,7 @@ impl State {
         if cull_chain && cull_wait_chain_fast() {
             crate::barriers::cull_chain_wait(list, true);
         }
-        if kind == MESH {
+        if matches!(kind, MESH | MESH_X) {
             self.cull_chain_dispatched = false;
             if mesh_rest_direct_fast() {
                 self.leave_mesh_direct_cold(list);
@@ -23647,7 +23674,7 @@ impl State {
                     unsafe { list.list.Dispatch(1, 1, 1) };
                     return true;
                 }
-                if kind == MESH {
+                if matches!(kind, MESH | MESH_X) {
                     unsafe { list.list7.DispatchMesh(1, 1, 1) };
                     return true;
                 }
@@ -27725,6 +27752,45 @@ fn rt_drop_uav_fits_desc(
     typed_uav_ok(view)
 }
 
+/// Indirect `ExecuteIndirect` kind for console X-only `DispatchMeshX` records,
+/// GPU-converted to `(x, 1, 1)` via `crate::indirect::bound_mesh_x` (`W14A-15`, `67-moist-larp` `8f421d76`).
+#[allow(dead_code)]
+pub(crate) const MESH_X: u32 = 0x8000_000A;
+
+const MESH_GROUPS_PER_DIMENSION: u32 = 65_535;
+const MESH_GROUPS_TOTAL: u32 = 1 << 22;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MeshRun {
+    groups: [u32; 3],
+    cut_x: bool,
+    cut_yz: bool,
+}
+
+/// Clamps direct mesh dispatch groups `[x, y, z]`:
+/// - For 1D `[x, 1, 1]`, honors `max_1d` (`hostcaps::max_1d_dispatch_mesh_size().max(65_535)`, `V3-1.1.5`).
+/// - For 2D/3D, enforces D3D12 `65,535`/dim and `2^22` total groups (trimming `z` then `y`, `67-moist-larp` `8f421d76`).
+fn mesh_run([x, y, z]: [u32; 3], max_1d: u32) -> MeshRun {
+    if y == 1 && z == 1 {
+        let cap = max_1d.max(MESH_GROUPS_PER_DIMENSION);
+        let x_run = x.min(cap);
+        return MeshRun { groups: [x_run, 1, 1], cut_x: x != x_run, cut_yz: false };
+    }
+    let (wanted_y, wanted_z) = (y, z);
+    let x_run = x.min(MESH_GROUPS_PER_DIMENSION);
+    let mut y = y.min(MESH_GROUPS_PER_DIMENSION);
+    let mut z = z.min(MESH_GROUPS_PER_DIMENSION);
+    let total = |y: u32, z: u32| u64::from(x_run) * u64::from(y) * u64::from(z);
+    if total(y, z) > u64::from(MESH_GROUPS_TOTAL) {
+        let xy = x_run * y;
+        z = (MESH_GROUPS_TOTAL / xy).clamp(1, z);
+        if total(y, z) > u64::from(MESH_GROUPS_TOTAL) {
+            y = MESH_GROUPS_TOTAL / x_run;
+        }
+    }
+    MeshRun { groups: [x_run, y, z], cut_x: x != x_run, cut_yz: (y, z) != (wanted_y, wanted_z) }
+}
+
 fn rt_drop_output(view: &View, list: &HostList, is_compute: bool) -> RtDropOutput {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
     let resolved;
@@ -27747,8 +27813,8 @@ fn rt_drop_output(view: &View, list: &HostList, is_compute: bool) -> RtDropOutpu
     let Some(texture) = crate::resource::host_resource(resource) else {
         return RtDropOutput::UnmadeView;
     };
-    // Depth texture UAVs live on a colour twin not named by title barriers: leave untouched.
-    if crate::resource::twin_resource(resource).is_some() || crate::resource::twin_plane_resource(resource).is_some() {
+    // Depth texture UAVs live on a colour twin not named by title barriers: peek without marking asked (`V7-A2`).
+    if crate::resource::twin_peek(resource).is_some() {
         return RtDropOutput::Twin;
     }
     let restore = if let Some((copy, _)) = crate::resource::host_side(resource)
@@ -31166,8 +31232,10 @@ const fn should_try_workgraph_cull_mesh_bridge(
         && !unavailable
 }
 
-/// Pure eligibility gate for Tier 1.1 `State::try_workgraph_cull_mesh_draw` (`V6-B3`).
-#[cfg_attr(not(test), allow(dead_code))]
+/// Pure eligibility gate for future Tier 1.1 `CullMeshDraw` Work Graph dispatch (`V6-B3` / `V7-A5`).
+/// Dead `State::try_workgraph_cull_mesh_draw` stub was removed until a live raw-buffer meshlet
+/// decoder (Agility SDK 1.621+ / meshlet-table VA producer) feeds `CullMeshDrawDispatch`.
+#[cfg(test)]
 #[inline]
 const fn should_try_workgraph_cull_mesh_draw(
     mesh_nodes_ready: bool,
@@ -32823,5 +32891,62 @@ mod r2_integration_tests {
         assert!(root_slot_matches_type(Some(&Root::View(0x100, 16)), RootType::Descriptor));
         assert!(!root_slot_matches_type(Some(&Root::Table(0x100)), RootType::Descriptor));
         assert!(root_slot_matches_type(None, RootType::Other(0)));
+    }
+
+    #[test]
+    fn root_uav_store_evicts_uploaded_copy_and_rebuilds_cached_read_only_slot() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum CopyKind {
+            Uploaded,
+            Mirror,
+        }
+        let backing = Box::new([0u8; 64]);
+        let start = std::ptr::from_ref(&*backing) as usize;
+        let addr = start as u64;
+        let guard = crate::bufobj::TestUploaded::register(start, backing.len());
+        assert!(crate::bufobj::in_one(start, backing.len()));
+
+        let mut cache = Vec::new();
+        let mut next_slot = 0u32;
+        let mut bind = |writes: bool| {
+            super::resolve_root_uav_slot(
+                &mut cache,
+                (1usize, addr, 0u64),
+                Some(addr),
+                writes,
+                |s| *s == CopyKind::Uploaded,
+                || {
+                    let kind = if crate::bufobj::in_one(start, 1) {
+                        CopyKind::Uploaded
+                    } else {
+                        CopyKind::Mirror
+                    };
+                    let slot = next_slot;
+                    next_slot += 1;
+                    Some((slot, Some(kind)))
+                },
+            )
+            .expect("slot built")
+        };
+
+        assert_eq!(bind(false), (0, Some((addr, CopyKind::Uploaded))));
+        assert!(crate::bufobj::in_one(start, 1));
+        assert_eq!(bind(false), (0, Some((addr, CopyKind::Uploaded))));
+
+        assert_eq!(bind(true), (1, Some((addr, CopyKind::Mirror))));
+        assert!(!crate::bufobj::in_one(start, 1));
+        assert_eq!(bind(true), (1, Some((addr, CopyKind::Mirror))));
+        assert_eq!(next_slot, 2);
+        drop(guard);
+        assert!(crate::bufobj::at(start).is_none());
+    }
+
+    #[test]
+    fn mesh_run_honors_1d_and_2d_3d_d3d12_limits() {
+        assert_eq!(super::mesh_run([100_000, 1, 1], 4_194_303), super::MeshRun { groups: [100_000, 1, 1], cut_x: false, cut_yz: false });
+        assert_eq!(super::mesh_run([70_000, 1, 1], 65_535), super::MeshRun { groups: [65_535, 1, 1], cut_x: true, cut_yz: false });
+        assert_eq!(super::mesh_run([65_535, 65_535, 1], 4_194_303), super::MeshRun { groups: [65_535, 64, 1], cut_x: false, cut_yz: true });
+        assert_eq!(super::mesh_run([16, 16, 65_535], 4_194_303), super::MeshRun { groups: [16, 16, 16_384], cut_x: false, cut_yz: true });
+        assert_eq!(super::mesh_run([100_000, 100_000, 100_000], 4_194_303), super::MeshRun { groups: [65_535, 64, 1], cut_x: true, cut_yz: true });
     }
 }

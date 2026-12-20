@@ -148,9 +148,19 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
             d0 = soa_arena.Load4(off_row0 + 16u * i);
             d1 = soa_arena.Load4(off_row1 + 16u * i);
             d2 = soa_arena.Load4(off_row2 + 16u * i);
-            uint4 inf = uint4(0x7F800000u, 0x7F800000u, 0x7F800000u, 0x7F800000u);
-            bool finite = !any((d0 & inf) == inf) && !any((d1 & inf) == inf) && !any((d2 & inf) == inf);
-            if (finite) {
+            // Bitwise IEEE-754 check (never SM6 isfinite()): reject NaN/Inf and |x| > 1e10
+            // (0x501502F9u == asuint(1e10f); NaN/Inf have magnitude >= 0x7F800000u > 0x501502F9u).
+            // (`WL-A6`, `66-native-runtime-amd` `d7a9eb80` NR3.)
+            uint4 mag_mask = uint4(0x7FFFFFFFu, 0x7FFFFFFFu, 0x7FFFFFFFu, 0x7FFFFFFFu);
+            uint4 max_mag = uint4(0x501502F9u, 0x501502F9u, 0x501502F9u, 0x501502F9u);
+            bool xform_ok = !any((d0 & mag_mask) > max_mag)
+                && !any((d1 & mag_mask) > max_mag)
+                && !any((d2 & mag_mask) > max_mag);
+            if (!xform_ok) {
+                d0 = uint4(0u, 0u, 0u, 0u);
+                d1 = uint4(0u, 0u, 0u, 0u);
+                d2 = uint4(0u, 0u, 0u, 0u);
+            } else {
                 // Keep only the four D3D12_RAYTRACING_INSTANCE_FLAGS bits (drop guest 0xC0).
                 uint flags_sbt = soa_arena.Load(off_flags_sbt + 4u * i) & 0x0FFFFFFFu;
                 if ((cull_flags & 8u) != 0u && (blas.x != 0u || blas.y != 0u)) {

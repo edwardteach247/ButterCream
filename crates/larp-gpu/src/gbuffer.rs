@@ -16,8 +16,8 @@
 //! Slots 0 to 2 go through [`crate::rrdecode`] before they are handed to
 //! ray reconstruction.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
 
 use crate::object::This;
 
@@ -85,7 +85,87 @@ pub(crate) fn watching() -> bool {
 
 /// Forgets the last seen G-buffer (frame reset or context destroy under `LARP_RR_FIXES=reset`).
 pub(crate) fn clear() {
-    *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let mut kept = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    for target in &GUIDE_TARGETS {
+        target.store(0, Relaxed);
+    }
+    *kept = None;
+}
+
+/// The title resources of the guide slots of the G-buffer kept (0: none),
+/// read without the lock by every texture barrier entry ([`guide_slot`])
+/// (`WL-A2`, adapted from `26-mandy` `e238ef3a3`, GPL-3.0-or-later).
+static GUIDE_TARGETS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+#[cfg(test)]
+static WATCH_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// The guide slot (0 albedo, 1 normals, 2 specular) title resource
+/// `resource` is in, in the G-buffer kept, while binds are watched.
+#[inline]
+pub(crate) fn guide_slot(resource: usize) -> Option<usize> {
+    if resource == 0 || !watching() {
+        return None;
+    }
+    GUIDE_TARGETS.iter().position(|target| target.load(Relaxed) == resource)
+}
+
+/// The undefined layout of a texture barrier entry, and its discard flag.
+const UNDEFINED: u32 = u32::MAX;
+const DISCARD: u32 = 1;
+
+/// Whether a title texture barrier entry (`layout` before and after, its
+/// `flags`) that takes a guide target out of use is given to the host as
+/// leaving the texture where it is (its layout, with no access after).
+/// Kept only when no discard flag is set, out of a defined layout, and on a
+/// texture with memory of its own (neither pooled nor aliased over another).
+pub(crate) fn keeps_guide_layout(layout: [u32; 2], flags: u32, pooled: bool, aliased: bool) -> bool {
+    layout[0] != UNDEFINED
+        && layout[1] == UNDEFINED
+        && (flags & DISCARD) == 0
+        && !pooled
+        && !aliased
+        && switch_on()
+}
+
+/// `LARP_RR_GUIDE_LAYOUT`: on by default (`0|off|false|no` disables).
+fn switch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_RR_GUIDE_LAYOUT").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(
+            on,
+            "DLSS Ray Reconstruction: guide targets kept in their layout when let go (LARP_RR_GUIDE_LAYOUT)"
+        );
+        on
+    })
+}
+
+static KEPT: AtomicU64 = AtomicU64::new(0);
+static SAID_AT: AtomicU64 = AtomicU64::new(0);
+
+/// A guide target's entry was kept ([`keeps_guide_layout`]): counted, and
+/// logged at most once a minute with the count since the last line.
+pub(crate) fn guide_layout_kept(slot: usize) {
+    let kept = KEPT.fetch_add(1, Relaxed) + 1;
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_secs() + 1;
+    let last = SAID_AT.load(Relaxed);
+    if said_now(last, now) && SAID_AT.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
+        KEPT.fetch_sub(kept, Relaxed);
+        tracing::info!(
+            slot,
+            kept,
+            "DLSS Ray Reconstruction: guide target let go before guides were read; kept in its layout (LARP_RR_GUIDE_LAYOUT=0 turns this off)"
+        );
+    }
+}
+
+#[inline]
+fn said_now(last: u64, now: u64) -> bool {
+    last == 0 || now.saturating_sub(last) >= 60
 }
 
 /// The last G-buffer bound: the title resources in the guide slots, whether
@@ -120,6 +200,9 @@ pub(crate) fn targets_bound(formats: &[u32; 9], slots: &[usize; 8]) {
     let mut slot = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if slot.is_none() {
         tracing::info!(size = ?seen.size, ?formats, "DLSS Ray Reconstruction: the title's G-buffer found (its guides come from it)");
+    }
+    for (target, &resource) in GUIDE_TARGETS.iter().zip(&seen.slots) {
+        target.store(resource, Relaxed);
     }
     *slot = Some(seen);
 }
@@ -177,5 +260,44 @@ mod tests {
         assert!(usable(100, 100 + FRESH_FRAMES, [2560, 1440], [1707, 960]).is_ok());
         assert!(usable(100, 101 + FRESH_FRAMES, [2560, 1440], [1707, 960]).is_err());
         assert!(usable(100, 100, [1280, 720], [1707, 960]).is_err());
+    }
+
+    #[test]
+    fn only_a_guide_with_memory_of_its_own_keeps_its_layout_when_let_go() {
+        let undefined = u32::MAX;
+        assert!(keeps_guide_layout([6, undefined], 0, false, false));
+        assert!(keeps_guide_layout([2, undefined], 0, false, false));
+        assert!(!keeps_guide_layout([6, undefined], 1, false, false));
+        assert!(!keeps_guide_layout([6, undefined], 0, true, false));
+        assert!(!keeps_guide_layout([6, undefined], 0, false, true));
+        assert!(!keeps_guide_layout([undefined, undefined], 0, false, false));
+        assert!(!keeps_guide_layout([undefined, 2], 0, false, false));
+        assert!(!keeps_guide_layout([2, 6], 0, false, false));
+    }
+
+    #[test]
+    fn guide_slots_follow_the_gbuffer_kept_while_watched() {
+        let _held = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (target, resource) in GUIDE_TARGETS.iter().zip([0x1000, 0x2000, 0x3000]) {
+            target.store(resource, Relaxed);
+        }
+        watch(false);
+        assert_eq!(guide_slot(0x2000), None);
+        watch(true);
+        assert_eq!(guide_slot(0x1000), Some(0));
+        assert_eq!(guide_slot(0x3000), Some(2));
+        assert_eq!(guide_slot(0x4000), None);
+        assert_eq!(guide_slot(0), None);
+        clear();
+        assert_eq!(guide_slot(0x1000), None);
+        watch(false);
+    }
+
+    #[test]
+    fn the_kept_line_is_said_first_then_once_a_minute() {
+        assert!(said_now(0, 1));
+        assert!(!said_now(10, 69));
+        assert!(said_now(10, 70));
+        assert!(!said_now(70, 70));
     }
 }

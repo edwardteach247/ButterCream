@@ -329,6 +329,75 @@ impl Drop for FenceRef {
         release(self.as_this());
     }
 }
+/// Outcome of waiting on a host D3D12 fence completion event (`W14A-18`,
+/// clean-room auto-reset event hygiene after `90-blackwall-core` #966).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FenceWaitStatus {
+    /// Event signalled AND `GetCompletedValue()` confirmed `>= target` (and `!= u64::MAX`).
+    Signalled,
+    /// Timed out, or event carried a stale signal while `GetCompletedValue() < target`.
+    Timeout,
+    /// `GetCompletedValue()` returned `u64::MAX` (device removed / lost).
+    DeviceLost,
+    /// `SetEventOnCompletion` or `WaitForSingleObject` failed.
+    Failed,
+}
+
+/// Pure classification of a Win32 wait outcome against the fence's live completed value.
+#[inline]
+pub(crate) fn classify_fence_wait(wait_result: u32, completed: u64, target: u64) -> FenceWaitStatus {
+    use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    if completed == u64::MAX {
+        return FenceWaitStatus::DeviceLost;
+    }
+    if wait_result == WAIT_OBJECT_0.0 {
+        if completed >= target {
+            FenceWaitStatus::Signalled
+        } else {
+            FenceWaitStatus::Timeout
+        }
+    } else if wait_result == WAIT_TIMEOUT.0 {
+        FenceWaitStatus::Timeout
+    } else {
+        FenceWaitStatus::Failed
+    }
+}
+
+/// Waits on a live host `ID3D12Fence` using an auto-reset Win32 `event` while
+/// preventing stale leftover signals from causing premature completion (`W14A-18`,
+/// clean-room): clears `event` before arming and after waiting, treats `u64::MAX`
+/// as `DeviceLost`, and only reports `Signalled` when `GetCompletedValue() >= target`.
+///
+/// # Safety
+/// `fence` must be a live `ID3D12Fence` and `event` must be a valid auto-reset event handle.
+pub(crate) unsafe fn wait_d3d12_fence_event(
+    fence: &windows::Win32::Graphics::Direct3D12::ID3D12Fence,
+    target: u64,
+    event: windows::Win32::Foundation::HANDLE,
+    timeout_ms: u32,
+) -> FenceWaitStatus {
+    use windows::Win32::System::Threading::{ResetEvent, WaitForSingleObject};
+    // SAFETY: caller guarantees live fence and valid auto-reset event handle.
+    unsafe {
+        if fence.GetCompletedValue() == u64::MAX {
+            return FenceWaitStatus::DeviceLost;
+        }
+        let _ = ResetEvent(event);
+        if fence.SetEventOnCompletion(target, event).is_err() {
+            return if fence.GetCompletedValue() == u64::MAX {
+                FenceWaitStatus::DeviceLost
+            } else {
+                FenceWaitStatus::Failed
+            };
+        }
+        let res = WaitForSingleObject(event, timeout_ms);
+        // Always leave the auto-reset event clear for the next wait.
+        let _ = ResetEvent(event);
+        let done = fence.GetCompletedValue();
+        classify_fence_wait(res.0, done, target)
+    }
+}
+
 /// The title's call: the value.
 extern "system" fn completed(this: This) -> u64 {
     let _zone = larp_tracy::zone_fine!("fence: completed value");
@@ -579,5 +648,19 @@ mod tests {
         drop(w2);
         assert_eq!(fence(f).waiter_count.load(Ordering::Acquire), 0);
         release(f);
+    }
+
+    #[test]
+    fn classify_fence_wait_guards_stale_event_and_device_loss() {
+        use windows::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        assert_eq!(classify_fence_wait(WAIT_OBJECT_0.0, 42, 42), FenceWaitStatus::Signalled);
+        assert_eq!(classify_fence_wait(WAIT_OBJECT_0.0, 43, 42), FenceWaitStatus::Signalled);
+        // Stale leftover signal with completed value still below target must not pass as signalled.
+        assert_eq!(classify_fence_wait(WAIT_OBJECT_0.0, 41, 42), FenceWaitStatus::Timeout);
+        // Device removal (u64::MAX) always reports DeviceLost regardless of wait result.
+        assert_eq!(classify_fence_wait(WAIT_OBJECT_0.0, u64::MAX, 42), FenceWaitStatus::DeviceLost);
+        assert_eq!(classify_fence_wait(WAIT_TIMEOUT.0, u64::MAX, 42), FenceWaitStatus::DeviceLost);
+        assert_eq!(classify_fence_wait(WAIT_TIMEOUT.0, 10, 42), FenceWaitStatus::Timeout);
+        assert_eq!(classify_fence_wait(WAIT_FAILED.0, 10, 42), FenceWaitStatus::Failed);
     }
 }

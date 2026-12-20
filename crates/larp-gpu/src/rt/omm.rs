@@ -238,8 +238,9 @@ fn tier0_allowed_for(tier: Option<i32>, mode: OmmMode, tier0_env_on: bool) -> bo
 fn tier0_env_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !env_var("LARP_RT_OMM_TIER0", "CLANCY_RT_OMM_TIER0")
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        let raw = env_var("LARP_OMM_TIER0_OPAQUE", "LARP_RT_OMM_TIER0")
+            .or_else(|| std::env::var("CLANCY_RT_OMM_TIER0").ok());
+        !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     })
 }
 
@@ -977,6 +978,31 @@ pub(crate) const fn encode_hit_record_bake_flags(base_flags: u32, flags: HitReco
 /// or `vertex_va` without altering `AlphaSource` literals in other modules.
 static HIT_RECORD_BY_GEOM: Mutex<Option<HashMap<(u64, u32), HitRecordFlags>>> = Mutex::new(None);
 static HIT_RECORD_BY_VERTEX: Mutex<Option<HashMap<u64, HitRecordFlags>>> = Mutex::new(None);
+
+/// Applies `hit_record_flags_for` parity guard registration for `(dest, geometry)`
+/// from an [`AlphaSource`] (syncing both geom and vertex tables when non-default)
+/// and returns the resolved [`HitRecordFlags`] (`V7-A5`, `PEG-5`).
+pub(crate) fn sync_hit_record_flags(dest: u64, geometry: u32, vertex_va: u64, flags: HitRecordFlags) -> HitRecordFlags {
+    if flags.flags0 != 0 || flags.flags1 != 0 {
+        register_hit_record_flags_for_geom(dest, geometry, flags);
+        register_hit_record_flags_for_vertex(vertex_va, flags);
+    }
+    hit_record_flags_for(dest, geometry, vertex_va)
+}
+
+/// Evaluates Tier-0 `100%-opaque -> FLAG_OPAQUE` promotion from cached special indices
+/// for `(dest, geometry, vertex_va)` (`V7-A5`, `PEG-5`, `0 B OMM VRAM`, DXR 1.1+ including Ampere).
+pub(crate) fn try_tier0_promote_from_indices(
+    desc: &mut windows::Win32::Graphics::Direct3D12::D3D12_RAYTRACING_GEOMETRY_DESC,
+    indices: &[i32],
+    dest: u64,
+    geometry: u32,
+    vertex_va: u64,
+) -> tier0::Tier0Outcome {
+    let flags = hit_record_flags_for(dest, geometry, vertex_va);
+    let stats = tier0::stats_from_special_indices(indices, flags);
+    tier0::apply_promotion(desc, stats, flags, tier0_enabled()).0
+}
 
 /// Records `grcRtHitRecord` parity flags for `(dest, geometry)`.
 pub(crate) fn register_hit_record_flags_for_geom(dest: u64, geometry: u32, flags: HitRecordFlags) {
