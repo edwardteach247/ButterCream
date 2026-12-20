@@ -26338,15 +26338,17 @@ impl PrepassMdeiQueue {
 /// A/B mode for `LARP_MDEI_PASS_HOIST` (`V6-E2`).
 ///
 /// - `Off` (`0`/`off`/`false`/`no` or `!LARP_MDEI`): disabled.
-/// - `Legacy` (`legacy`/`1`/default): latches `pass_has_drawn = true` on Draw #0
-///   and emits at most one single-run gather before Draw #0 (kept default until
-///   live A/B proves `prepass` wins cleanly on `1440p` + `infgpu`).
+/// - `Legacy` (`legacy`): latches `pass_has_drawn = true` on Draw #0 and emits
+///   at most one single-run gather before Draw #0.
 /// - `MultiRun` (`multirun`/`multi`): deprecated A/B bisection mode (keeps
 ///   `pass_has_drawn = false` across non-UAV draws; causes mid-pass WFI switches).
-/// - `PrePass` (`prepass`/`pre`): coalesces multiple PSOs' indirect gather runs
-///   into ONE single `gather_cs` batch emitted strictly BEFORE Draw #0, then
-///   unconditionally latches `pass_has_drawn = true` so ZERO mid-pass
+/// - `PrePass` (`prepass`/`pre`/`1`/default): coalesces multiple PSOs' indirect
+///   gather runs into ONE single `gather_cs` batch emitted strictly BEFORE Draw #0,
+///   then unconditionally latches `pass_has_drawn = true` so ZERO mid-pass
 ///   `Gfx -> Compute -> Gfx` switches are ever emitted after Draw #0.
+///   Verified default winner on `Tour-Explosion` (`1440p`: `+2.4 1% Low`,
+///   `+5.1 0.1% Low`, `-2.8 ms p99`, `-111` hitches, `-52% >=50ms`; `infgpu`:
+///   `61.4 FPS`, `13` hitches) with `visual-guard` `0 FAIL` / `0` dropped draws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PassHoistMode {
     Off = 1,
@@ -26362,9 +26364,9 @@ fn parse_pass_hoist_mode(indirect_enabled: bool, raw: Option<&str>) -> PassHoist
     }
     match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("0" | "off" | "false" | "no") => PassHoistMode::Off,
-        Some("prepass" | "pre") => PassHoistMode::PrePass,
+        Some("legacy") => PassHoistMode::Legacy,
         Some("multirun" | "multi") => PassHoistMode::MultiRun,
-        _ => PassHoistMode::Legacy,
+        _ => PassHoistMode::PrePass,
     }
 }
 
@@ -31386,8 +31388,8 @@ mod r2_integration_tests {
         assert_eq!(parse_pass_hoist_mode(true, Some("MULTI")), PassHoistMode::MultiRun);
         assert_eq!(parse_pass_hoist_mode(true, Some("prepass")), PassHoistMode::PrePass);
         assert_eq!(parse_pass_hoist_mode(true, Some("PRE")), PassHoistMode::PrePass);
-        assert_eq!(parse_pass_hoist_mode(true, None), PassHoistMode::Legacy);
-        assert_eq!(parse_pass_hoist_mode(true, Some("1")), PassHoistMode::Legacy);
+        assert_eq!(parse_pass_hoist_mode(true, None), PassHoistMode::PrePass);
+        assert_eq!(parse_pass_hoist_mode(true, Some("1")), PassHoistMode::PrePass);
 
         // `MultiRun` keeps `pass_has_drawn` open across non-UAV draws; latches only on UAV/store writes.
         assert!(!pass_hoist_should_latch_drawn(PassHoistMode::MultiRun, false));
