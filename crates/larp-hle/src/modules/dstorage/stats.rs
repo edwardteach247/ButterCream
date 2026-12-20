@@ -26,7 +26,7 @@ pub(super) enum Phase {
 }
 
 /// How a request was served.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) enum Served {
     /// No decoding: read (or copied) into the destination.
     Plain,

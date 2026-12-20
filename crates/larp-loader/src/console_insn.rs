@@ -258,6 +258,16 @@ fn classify(bytes: &[u8], ip: u64) -> Decoded {
     Decoded { op, next, short }
 }
 
+/// The title's zeroing loop at `ip` ([`Op::ZeroLoop`]), from its bytes
+/// `bytes`: its limit register's number and the address after its `jb`
+/// (`crate::zeroloops`, which puts stores of ours in its place).
+pub(crate) fn zero_loop_at(bytes: &[u8], ip: u64) -> Option<(usize, u64)> {
+    match classify(bytes, ip) {
+        Decoded { op: Some(Op::ZeroLoop { limit }), next, short: false } => Some((limit, next)),
+        _ => None,
+    }
+}
+
 /// What follows a `clzero`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tail {

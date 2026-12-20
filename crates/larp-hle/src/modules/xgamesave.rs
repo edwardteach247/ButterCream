@@ -24,6 +24,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
+mod journal;
 mod order;
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
@@ -1376,6 +1377,7 @@ extern "system" fn quota_async(
     let result = get(provider)
         .ok_or(E_INVALIDARG)
         .map(|p| xasync::bytes(p.remaining() as i64));
+    journal::note(|j, now| j.room_asked(now));
     xasync::finished_with(block, (&raw const QUOTA_CALL).cast(), result)
 }
 extern "system" fn quota_result(_: This, block: *mut AsyncBlock, out: *mut i64) -> HRESULT {
@@ -1394,6 +1396,9 @@ extern "system" fn delete_async(
         (Some(_), Some(n)) => save_status("delete", n, INVALID_CONTAINER_NAME, "invalid container name"),
         (_, n) => save_status("delete", n.unwrap_or("<unknown>"), E_INVALIDARG, "invalid provider or name"),
     };
+    if let Some(n) = name.as_deref() {
+        journal::note(|j, now| j.deleted(n, hr, now));
+    }
     let started = xasync::finished(block, (&raw const DELETE).cast(), hr);
     save_status("delete", name.as_deref().unwrap_or("<unknown>"), started, "XAsyncBegin failed")
 }
@@ -1472,6 +1477,7 @@ extern "system" fn create_container(
     if !valid_container(&name) {
         return INVALID_CONTAINER_NAME;
     }
+    journal::note(|j, now| j.opened(&name, now));
     put(out, give(p.container(&name)))
 }
 extern "system" fn close_container(_: This, container: *mut Container) {
@@ -1674,7 +1680,20 @@ extern "system" fn submit_async(_: This, update: *const Arc<Update>, block: *mut
     // accepted commit; any subsequent read/delete acquires a later FIFO ticket.
     let started = SAVES.schedule(
         || xasync::pending_status(block, identity),
-        move |turn| snapshot.submit(turn),
+        move |turn| {
+            let started = std::time::Instant::now();
+            let hr = snapshot.submit(turn);
+            let bytes: usize = snapshot
+                .changes
+                .iter()
+                .filter_map(|(_, d)| d.as_ref())
+                .map(Vec::len)
+                .sum();
+            journal::note(|j, now| {
+                j.written(&snapshot.name, bytes, hr, now.saturating_duration_since(started), now)
+            });
+            hr
+        },
     );
     save_status("submit", &name, started, "XAsyncBegin failed")
 }
