@@ -1382,7 +1382,8 @@ mod tests {
             FMIN as u32,
             &[raised, hi],
         );
-        let is_nan = dx_call(&mut k.m, k.b, "dx.op.isSpecialFloat.f32", k.m.int(1), 8, &[x]);
+        let i1t = k.m.int(1);
+        let is_nan = dx_call(&mut k.m, k.b, "dx.op.isSpecialFloat.f32", i1t, 8, &[x]);
         let sel = k.m.select(k.b, is_nan, lo, clamped);
         let out = k.m.cast(k.b, Cast::Bitcast, sel, k.i32t);
         k.m.call(k.b, k.writes, vec![zero, out]);

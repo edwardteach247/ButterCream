@@ -2723,9 +2723,10 @@ pub(super) struct Lower<'a> {
     /// computed via exact Tarjan SCC so single-use ping-pong LDS banks are sound even on
     /// irreducible CFGs (`LARP_PINGPONG_EXCHANGE`).
     in_loop: &'a [bool],
-    /// Pre-reserved single-use non-loop ping-pong exchange banks past bank 0:
-    /// `(next_bank, end_bank, bank_stride_dwords)`. Bank `k` (`1 <= k < end_bank`) sits at
-    /// `pair + k * bank_stride_dwords` and needs only ONE `group_sync` (no trailing sync).
+    /// Lazily allocated single-use non-loop ping-pong exchange banks past bank 0:
+    /// `(used_banks, max_banks, bank_stride_dwords)`. Allocated on demand from `s.lds_dwords`
+    /// (up to `max_banks`, `<= 256` extra dwords = 1 KiB, total `<= 8192`) so shaders with 0
+    /// non-loop exchange sites reserve 0 extra LDS dwords.
     exchange_pp: (u32, u32, u32),
     /// Pre-reserved single-use non-loop ping-pong `gone_site` banks past bank 0:
     /// `(next_bank, end_bank, bank_stride_dwords)`.
@@ -2882,6 +2883,8 @@ pub(super) struct Lower<'a> {
     /// Lazily allocated entry-block `AllocateRayQuery` handle reused across sequential
     /// opaque ray-query sites (`27-cnf-kittygasm` `ece40cb`).
     shared_rq: Option<V>,
+    /// True once `CS_TraceShadowRays_Checkerboard`'s depth-border LDS words have been initialized.
+    checkerboard_border_done: bool,
     /// The [`super::shader::USER_ZERO`] dword once loaded, and whether it is
     /// being loaded ([`Self::user_at`]).
     user_zero: Option<V>,
@@ -8039,10 +8042,10 @@ pub fn packed_t252_enabled() -> bool {
 ///   banks, guest LDS, `batch_slots`, `halves`, `scan`, and `alloc_exchange_slot`, and single-use banks
 ///   are gated on `!in_loop[ir_b]` (Tarjan SCC). `flush_active_exchanges` (`batch.len() == 1`) falls back
 ///   conservatively to `single_use = false` when `at` is not yet mapped to an IR block.
-/// - Note for A/B (`CS_IrradianceCache_Shade` & NVIDIA Wave32 reflection ghosting): `exchange_pp`
-///   currently reserves up to 16 extra banks (<= 256 dwords / 1 KiB) unconditionally even with 0
-///   non-loop exchange sites (unlike `gone_pp`, which counts `non_loop_ask`). Use
-///   `LARP_PINGPONG_EXCHANGE=0` vs `1` to isolate occupancy vs barrier-elimination effects.
+/// - `exchange_pp` allocates single-use non-loop banks lazily on demand (up to 16 extra banks,
+///   `<= 256` extra dwords / 1 KiB, total `<= 8192` dwords) so shaders with 0 non-loop exchange
+///   sites reserve 0 extra LDS dwords. Use `LARP_PINGPONG_EXCHANGE=0` vs `1` to isolate occupancy
+///   vs barrier-elimination effects.
 pub fn pingpong_exchange_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -9059,7 +9062,7 @@ impl<'a> Lower<'a> {
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         let mut exchange_lanes: u32 = 1;
-        let mut exchange_pp: (u32, u32, u32) = (1, 1, 0);
+        let mut exchange_pp: (u32, u32, u32) = (0, 0, 0);
         let mut wave_split = false;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
@@ -9296,15 +9299,14 @@ impl<'a> Lower<'a> {
                                     exchange_lanes = want_lanes;
                                     let bank_stride = 2 * exchange_lanes * waves;
                                     s.lds_dwords += bank_stride;
-                                    // Phase 20C: reserve up to 16 single-use non-loop ping-pong
-                                    // banks (capped at <= 256 extra dwords = 1 KiB so shared-mem
-                                    // occupancy never steps down) to eliminate trailing barriers.
+                                    // Phase 20C: allow up to 16 single-use non-loop ping-pong
+                                    // banks (allocated lazily in `exchange_bank_pair`, capped at
+                                    // <= 256 extra dwords = 1 KiB and <= 8192 total dwords so
+                                    // shaders with 0 non-loop sites pay 0 LDS) to drop trailing barriers.
                                     if super::pingpong_exchange_enabled() && bank_stride > 0 {
-                                        let room = 8192u32.saturating_sub(s.lds_dwords).min(256);
-                                        let extra_banks = (room / bank_stride).min(16);
-                                        if extra_banks > 0 {
-                                            s.lds_dwords += extra_banks * bank_stride;
-                                            exchange_pp = (1, 1 + extra_banks, bank_stride);
+                                        let max_banks = (256 / bank_stride).min(16);
+                                        if max_banks > 0 {
+                                            exchange_pp = (0, max_banks, bank_stride);
                                         }
                                     }
                                 }
@@ -9702,6 +9704,7 @@ impl<'a> Lower<'a> {
             ieee,
             ray_queries: HashMap::new(),
             shared_rq: None,
+            checkerboard_border_done: false,
             user_zero: None,
             user_zero_loading: false,
             user_rows: HashMap::new(),
@@ -13954,8 +13957,9 @@ impl<'a> Lower<'a> {
     }
 
     /// Resolves `(pair_base, single_use)` for an exchange at DXIL block `at`: when `at` belongs
-    /// to a non-loop IR block (`!in_loop[ir_b]`) and a pre-reserved single-use bank remains,
-    /// pops that unique bank so the caller can omit the trailing `group_sync` (`-50%` barriers).
+    /// to a non-loop IR block (`!in_loop[ir_b]`) and lazy single-use budget remains, allocates
+    /// a unique bank from `self.s.lds_dwords` (resized via `sync_lds_size`) so the caller can
+    /// omit the trailing `group_sync` (`-50%` barriers) without reserving unused LDS up front.
     fn exchange_bank_pair(&mut self, at: usize, slot: u32, known_ir: Option<usize>) -> (V, bool) {
         let pair0 = self.exchange_pair(slot);
         let ir_b = known_ir.or_else(|| {
@@ -13966,14 +13970,17 @@ impl<'a> Lower<'a> {
                     .find(|&b| self.tail[b] == Some(at) || self.block[b] == Some(at))
             }
         });
-        let (next, end, stride) = self.exchange_pp;
+        let (used, max_banks, stride) = self.exchange_pp;
         if let Some(b) = ir_b
             && !self.in_loop.get(b).copied().unwrap_or(true)
-            && next < end
+            && used < max_banks
             && stride > 0
+            && self.s.lds_dwords.saturating_add(stride) <= 8192
+            && let Some(delta) = self.s.lds_dwords.checked_sub(slot)
         {
-            self.exchange_pp.0 = next + 1;
-            let off = self.s.m.i32(next * stride);
+            self.s.lds_dwords += stride;
+            self.exchange_pp.0 = used + 1;
+            let off = self.s.m.i32(delta);
             let pair = self.s.m.bin(at, Bin::Add, pair0, off);
             return (pair, true);
         }
@@ -16217,6 +16224,9 @@ impl<'a> Lower<'a> {
             let left = self.lds_left.reads.contains(&(b, i)) && !lds_meet_all_enabled();
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
+        }
+        if super::by_hash::checkerboard_tile_sync(offset, name) {
+            lds_barrier = true;
         }
         let wave_fence = !self.split_lds && self.lds_wave_fenced.contains(&(b, i));
         if live.is_none() || lds_barrier || wave_fence {
@@ -30188,7 +30198,9 @@ mod user_data_dense_tests {
 
     #[test]
     fn user_data_layout_in_normalizes_switch_spellings() {
-        let on = |s: &str| Some(OsStr::new(s));
+        fn on(s: &str) -> Option<&OsStr> {
+            Some(OsStr::new(s))
+        }
         assert_eq!(user_data_layout_in(None, None), (false, false));
         assert_eq!(user_data_layout_in(on("1"), None), (true, false));
         assert_eq!(user_data_layout_in(on("on"), on("yes")), (true, true));
