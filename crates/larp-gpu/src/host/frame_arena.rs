@@ -3123,8 +3123,11 @@ mod tests {
         assert_eq!(count, 12_000);
     }
 
+    static EPOCH_RING_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn frame_epoch_arena_seals_and_reclaims_on_gpu_fence_land() {
+        let _guard = EPOCH_RING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Drain any slabs left by other tests first.
         let _ = on_fence_land(u64::MAX);
 
@@ -3607,6 +3610,7 @@ mod tests {
         assert!(mst.spill_slabs <= MAX_SPILL_EPOCHS);
 
         // Thread-local worker wrapper stays bounded across 2,000 checkout/seal/on_fence_land cycles.
+        let _guard = EPOCH_RING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for i in 1..=2_000u64 {
             let mut s = checkout_worker_stream(0, 0, i);
             PodStreamWriter::new(&mut s).write_nop();
