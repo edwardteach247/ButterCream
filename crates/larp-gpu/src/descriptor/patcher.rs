@@ -1661,20 +1661,35 @@ fn recover_full_sync(
     }
 }
 
+/// Single-writer guard (`V6-E3`): only dispatch GPU `patcher.hlsl` (or GPU
+/// full-sync recovery copies) for a heap when the CPU `write_volatile` mirror
+/// is skipped on at least one UAV-backed table. When both `skip_cpu` and
+/// `sync_meta` are `false`, CPU `write_volatile` is the sole writer and a
+/// delayed GPU patch/null-overwrite would race and smash freshly published slots.
+#[inline(always)]
+pub(super) fn should_gpu_patch_heap(skip_cpu: bool, sync_meta: bool) -> bool {
+    skip_cpu || sync_meta
+}
+
 /// Drains coalesced dirty `IndirectionTable` (and, when
 /// `LARP_DESC_PATCHER_SKIP_CPU_MIRROR=1` with UAV-capable `strides`, paired
 /// `SLOT_META`) slot updates across all active view heaps, uploads them through
 /// the persistent `RebarRing`, and dispatches `patcher.hlsl` on the command list
 /// passed to `open_list7`.
 ///
-/// Strictly gated behind `LARP_GPU_DESC_PATCHER=1`: 1 relaxed atomic load when
-/// off, and `open_list7` is never called when zero dirty dispatches or full-sync
-/// recovery copies are queued.
+/// Strictly gated behind `LARP_GPU_DESC_PATCHER=1` AND
+/// `LARP_DESC_PATCHER_SKIP_CPU_MIRROR=1` (plus per-heap single-writer check):
+/// when CPU `write_volatile` owns the buffers, this returns `0` immediately with
+/// zero GPU patcher init or dispatch, and `open_list7` is never called when zero
+/// dirty dispatches or full-sync recovery copies are queued.
 pub(crate) fn flush_active_heaps(
     host: &crate::host::Host,
     open_list7: impl FnOnce(&mut dyn FnMut(&ID3D12GraphicsCommandList7)),
 ) -> u32 {
-    if !super::gpu_desc_patcher_enabled() || crate::host::lost() {
+    if !super::gpu_desc_patcher_enabled()
+        || !super::desc_patcher_skip_cpu_mirror_enabled()
+        || crate::host::lost()
+    {
         return 0;
     }
     let Some(patcher) = global_patcher(host) else {
@@ -1729,6 +1744,9 @@ pub(crate) fn flush_active_heaps(
             0
         };
         let skip_cpu = ind.skip_cpu_mirror();
+        if !should_gpu_patch_heap(skip_cpu, sync_meta) {
+            return;
+        }
         let force_full_sync = ind.take_full_sync();
         let dirty = heap.dirty_ring();
         let mut enc = heap.patch_encoder();
@@ -2384,5 +2402,42 @@ mod tests {
         assert_eq!(synced[17], p1);
         assert_eq!(synced[0], 770_622);
         assert_eq!(synced[256], 770_622);
+    }
+
+    #[test]
+    fn single_writer_guard_blocks_dual_writer_gpu_overwrite() {
+        assert!(!should_gpu_patch_heap(false, false));
+        assert!(should_gpu_patch_heap(true, false));
+        assert!(should_gpu_patch_heap(false, true));
+        assert!(should_gpu_patch_heap(true, true));
+
+        // Simulate CPU-owned `IndirectionTable` (`skip_cpu=false, sync_meta=false`):
+        // slot 7 is retired (queuing a null transition in the dirty ring) and then
+        // immediately republished by CPU `write_volatile`. Because the single-writer
+        // guard rejects `(false, false)`, no competing GPU null-overwrite is drained
+        // or dispatched against the CPU-mirrored buffer.
+        let ind = crate::descriptor::indirection::IndirectionTable::new_mock(64, 16, 770_622);
+        let ring = MirrorDirtyRing::new();
+        let mut enc = PatchBatchEncoder::new();
+
+        let (p0, _) = ind.alloc_phys(7).unwrap();
+        ind.publish(7, p0);
+        ring.record_dirty(7);
+        assert_eq!(ind.retire(7, 1), Some(p0));
+        ring.record_dirty(7);
+        let (p1, _) = ind.alloc_phys(7).unwrap();
+        ind.publish(7, p1);
+        ring.record_dirty(7);
+
+        let sync_meta = false;
+        if should_gpu_patch_heap(ind.skip_cpu_mirror(), sync_meta) {
+            enc.begin();
+            let _ = enc.drain_ring(&ring, |slot, epoch| {
+                resolve_indirection_record(slot, ind.virtual_count(), ind.lookup(slot), epoch)
+            });
+        }
+        assert!(enc.is_empty());
+        assert_eq!(ind.lookup(7), Some(p1));
+        assert_eq!(ind.read_gpu_entry(7), p1);
     }
 }

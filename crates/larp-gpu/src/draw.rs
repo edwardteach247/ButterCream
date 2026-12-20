@@ -12086,7 +12086,15 @@ impl State {
                     }
                     let track = count.min(MDEI_VBV_SLOTS_TRACKED);
                     copy_vbvs_inline(&mut self.mdei_run.last_bound_vbvs, slice, track);
+                    if track < MDEI_VBV_SLOTS_TRACKED {
+                        self.mdei_run.last_bound_vbvs[track..]
+                            .fill(D3D12_VERTEX_BUFFER_VIEW::default());
+                    }
                 }
+            } else {
+                self.mdei_run
+                    .last_bound_vbvs
+                    .fill(D3D12_VERTEX_BUFFER_VIEW::default());
             }
             if whole {
                 self.input_vertex = Some(vertex_key);
@@ -22326,10 +22334,10 @@ impl State {
             && self.pass_boundary_epoch != u64::MAX
             && cur_ind_epoch != self.pass_boundary_epoch
         {
-            // Mid-pass indirect epoch bump (copy/compute/clear/store): flush any staged
-            // pre-pass draws before closing the boundary so zero draws are dropped.
-            if self.mdei_run.prepass_pending {
-                self.flush_prepass_queue_cold(list);
+            // Mid-pass indirect epoch bump (copy/compute/clear/store): flush any active
+            // MDEI run and staged pre-pass draws in exact order before closing the boundary.
+            if self.mdei_run.active || self.mdei_run.prepass_pending {
+                self.flush_mdei(list);
             }
             self.pass_has_drawn = true;
             if let Some(batch) = self.pass_gather_batch.as_deref_mut() {
@@ -25350,7 +25358,7 @@ impl State {
         for (dst, src) in scissors.iter_mut().zip(&self.scissors) {
             *dst = *src;
         }
-        let vbv_mask = self.mdei_run.union_vbv_mask | if self.input_vertex.is_some() { 0xFF } else { 0 };
+        let vbv_mask = MDEI_VBV_TRACKED_MASK;
         let vbvs = self.mdei_run.last_bound_vbvs;
         let ibv = (kind == 1).then_some(self.mdei_run.last_bound_ibv);
         Some(PrepassDrawEntry {

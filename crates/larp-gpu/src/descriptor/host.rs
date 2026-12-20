@@ -2073,7 +2073,8 @@ impl HostHeap {
             u64::from(step),
             sampler,
         ));
-        let want_uav = super::mirror::gpu_desc_patcher_enabled();
+        let want_uav = super::mirror::gpu_desc_patcher_enabled()
+            && super::mirror::desc_patcher_skip_cpu_mirror_enabled();
         let table = |what: &'static str, allow_uav: bool| {
             (!sampler)
                 .then(|| {
