@@ -26480,6 +26480,16 @@ impl Host {
                 self.flush_pending_placedrt(this_submission);
             }
         }
+        // V6-E3 (`LARP_GPU_DESC_PATCHER=0|1`, default OFF): deferred pending
+        // descriptor accessors from `v6-g4`/`v6-g5` — NO dead calls or runtime cost.
+        // Blockers: (1) `descriptor/host.rs:1271` `HostHeap::indirection` is private
+        // (needs `pub(crate) fn indirection(&self) -> Option<&IndirectionTable>`),
+        // (2) `descriptor/indirection.rs:86` `title_null` is private (or use
+        // `HostHeap::title_null`), plus an active-view-heap iterator for
+        // `dirty_ring()` drains (and private `HostHeap::strides` at `:1311` if
+        // `dst_meta` is desired). Once exposed, lazily init
+        // `GpuDescriptorPatcher::new_if_enabled(self)` and dispatch on
+        // `pre_lists.as_mut().list7_for(...)` here before `object_send`.
         // Uploads into title texture objects at the title's events (`crate::texevents`,
         // video planes): skip for `present_copy` (`own`) and for compute submissions
         // that bind neither a view heap nor named textures (so they stay batched into
