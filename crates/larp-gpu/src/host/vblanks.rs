@@ -7,6 +7,7 @@
 //! active, and a bounded FPS cap cleanly divides the exact display refresh
 //! rate by `2..=4` (within 0.5% tolerance).
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -112,9 +113,7 @@ pub(super) fn say(vblanks: u32, refresh: Option<Refresh>, interval: Duration) {
 // V6-E5: Closed-Loop JIT GPU-Tail Frame-Start Pacer (opt-in `LARP_JIT_PACER=1`)
 // ---------------------------------------------------------------------------
 
-#[cfg_attr(not(test), allow(dead_code))]
 const JIT_NS_PER_US: u64 = 1_000;
-#[cfg_attr(not(test), allow(dead_code))]
 const JIT_NS_PER_MS: u64 = 1_000_000;
 /// Default safety margin ahead of GPU frame N-1 completion (`1.5 ms`).
 const JIT_DEFAULT_MARGIN_US: u64 = 1_500;
@@ -124,14 +123,17 @@ const JIT_HARD_MAX_HOLD_NS: u64 = 25 * JIT_NS_PER_MS;
 /// Upper bound on total effective margin (`base + adaptive`, `15 ms`).
 const JIT_MAX_TOTAL_MARGIN_NS: u64 = 15 * JIT_NS_PER_MS;
 /// Upper bound on adaptive GPU variance/late-arrival backoff (`10 ms`).
-#[cfg_attr(not(test), allow(dead_code))]
 const JIT_MAX_VAR_MARGIN_NS: u64 = 10 * JIT_NS_PER_MS;
 /// Upper bound on upward CPU build deviation (`10 ms`).
-#[cfg_attr(not(test), allow(dead_code))]
 const JIT_MAX_CPU_DEV_NS: u64 = 10 * JIT_NS_PER_MS;
 /// Reject samples longer than `200 ms` (paused game, loading, alt-tab, TDR).
-#[cfg_attr(not(test), allow(dead_code))]
 const JIT_MAX_SAMPLE_NS: u64 = 200 * JIT_NS_PER_MS;
+/// Ignore coalesced multi-flight batch completion deltas shorter than `500 us`.
+const JIT_MIN_FLIGHT_DT_NS: u64 = 500 * JIT_NS_PER_US;
+/// Deadband (`100 us`) so sub-millisecond clock/poll noise does not count as a GPU bubble.
+const JIT_LATE_DEADBAND_NS: u64 = 100 * JIT_NS_PER_US;
+/// Bounded FIFO of submitted frames awaiting `presents_landed` completion.
+const JIT_MAX_IN_FLIGHT: usize = 8;
 
 /// Configuration for [`JitTailPacer`], read from `LARP_JIT_PACER` (default `0`)
 /// and `LARP_JIT_PACER_MARGIN_US` (default `1500`, clamped `0..=15000`).
@@ -153,7 +155,6 @@ impl Default for JitPacerConfig {
 }
 
 /// Read-only snapshot of [`JitTailPacer`] state for telemetry and A/B logging.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct JitPacerSnapshot {
     pub enabled: bool,
@@ -173,7 +174,11 @@ pub(crate) struct JitPacerSnapshot {
 ///
 /// Tracks:
 /// - `T_cpu_build` asymmetric EWMA + p95-ish upward deviation (`fast attack, slow decay`)
-/// - `T_gpu_frame(N-1)` asymmetric EWMA + upward variance margin + observed progress
+/// - `T_gpu_frame(N-1)` asymmetric EWMA + upward variance margin + completion-anchored
+///   GPU-free timestamp (`F_n = land_now_ns`, eliminating queue-lead positive feedback!)
+/// - Closed-loop late-arrival detection whenever a held frame starts or submits after
+///   the prior frame's GPU completion (causing a GPU bubble), widening `variance_margin_ns`
+///   immediately (clamped) and decaying smoothly during steady frames.
 ///
 /// Computes:
 /// `hold_ns = max(0, T_gpu_remaining - (T_cpu_build + cpu_dev_ns + effective_margin_ns))`
@@ -190,13 +195,17 @@ pub(crate) struct JitTailPacer {
     gpu_primed: bool,
     last_submit_ns: Option<u64>,
     last_clock_ns: u64,
+    in_flight_submits: VecDeque<(u64, bool, bool)>,
+    est_gpu_free_ns: Option<u64>,
+    last_gpu_finish_ns: Option<u64>,
+    current_frame_held: bool,
+    late_reported_this_frame: bool,
     late_arrivals: u64,
     holds_issued: u64,
     total_hold_ns: u64,
     last_hold_ns: u64,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl JitTailPacer {
     pub(crate) fn new(cfg: JitPacerConfig) -> Self {
         Self {
@@ -214,6 +223,11 @@ impl JitTailPacer {
             gpu_primed: false,
             last_submit_ns: None,
             last_clock_ns: 0,
+            in_flight_submits: VecDeque::with_capacity(JIT_MAX_IN_FLIGHT),
+            est_gpu_free_ns: None,
+            last_gpu_finish_ns: None,
+            current_frame_held: false,
+            late_reported_this_frame: false,
             late_arrivals: 0,
             holds_issued: 0,
             total_hold_ns: 0,
@@ -309,6 +323,88 @@ impl JitTailPacer {
             .saturating_sub(self.variance_margin_ns.div_ceil(64));
     }
 
+    /// Processes a queue-inclusive flight completion (`flight_ns = land_now_ns - submit_ns`)
+    /// from `presents_landed`, recovering pure GPU duration via consecutive completion deltas
+    /// (`F_n - F_{n-1}`) when queued and re-anchoring `est_gpu_free_ns` to eliminate drift.
+    ///
+    /// Returns `Some(lateness_ns)` when a held frame submitted after the prior frame's GPU
+    /// completion (and was not already reported for that frame), so callers invoke
+    /// `jit_pacer_observe_late_arrival` cleanly outside the mutex.
+    pub(crate) fn observe_gpu_flight_at_returning_late(
+        &mut self,
+        land_now_ns: u64,
+        flight_ns: u64,
+    ) -> Option<u64> {
+        if flight_ns == 0 || flight_ns > JIT_MAX_SAMPLE_NS {
+            return None;
+        }
+        // Drop stale entries older than the sample rejection horizon so `in_flight_submits`
+        // cannot drift if a landing callback was skipped across a pause or reset.
+        while self
+            .in_flight_submits
+            .front()
+            .is_some_and(|&(s_ns, _, _)| land_now_ns.saturating_sub(s_ns) > JIT_MAX_SAMPLE_NS)
+        {
+            self.in_flight_submits.pop_front();
+        }
+        let matched = self.in_flight_submits.pop_front();
+        let fallback_submit_ns = land_now_ns.saturating_sub(flight_ns);
+        let (submit_ns, was_held, already_reported) = match matched {
+            Some((s_ns, held, reported)) if s_ns <= land_now_ns => (s_ns, held, reported),
+            _ => (fallback_submit_ns, false, false),
+        };
+        let mut late_ns = None;
+        match self.last_gpu_finish_ns {
+            Some(prev_land_ns) if land_now_ns < prev_land_ns => {
+                // Backward clock jump: drop anchor without corrupting EWMAs.
+                self.last_gpu_finish_ns = None;
+                self.est_gpu_free_ns = None;
+                return None;
+            }
+            Some(prev_land_ns) => {
+                let complete_dt = land_now_ns - prev_land_ns;
+                if complete_dt < JIT_MIN_FLIGHT_DT_NS {
+                    // Coalesced multi-flight drain in one `presents_landed` poll.
+                    let in_flight = self.in_flight_submits.len() as u64;
+                    self.est_gpu_free_ns =
+                        Some(land_now_ns.saturating_add(in_flight.saturating_mul(self.gpu_frame_ns)));
+                    return None;
+                }
+                if complete_dt > JIT_MAX_SAMPLE_NS {
+                    self.last_gpu_finish_ns = Some(land_now_ns);
+                    self.est_gpu_free_ns = None;
+                    return None;
+                }
+                if submit_ns <= prev_land_ns {
+                    // Frame arrived before prior GPU work finished: exact pure GPU duration.
+                    self.observe_gpu_frame(complete_dt);
+                } else {
+                    // Real GPU bubble: frame arrived after prior GPU completion.
+                    let gap = submit_ns - prev_land_ns;
+                    if was_held && !already_reported && gap > JIT_LATE_DEADBAND_NS {
+                        late_ns = Some(gap);
+                    }
+                    self.observe_gpu_frame(flight_ns);
+                }
+            }
+            None => {
+                self.observe_gpu_frame(flight_ns);
+            }
+        }
+        self.last_gpu_finish_ns = Some(land_now_ns);
+        let in_flight = self.in_flight_submits.len() as u64;
+        self.est_gpu_free_ns =
+            Some(land_now_ns.saturating_add(in_flight.saturating_mul(self.gpu_frame_ns)));
+        late_ns
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_gpu_flight_at(&mut self, land_now_ns: u64, flight_ns: u64) {
+        if let Some(late_ns) = self.observe_gpu_flight_at_returning_late(land_now_ns, flight_ns) {
+            self.observe_late_arrival(late_ns);
+        }
+    }
+
     /// Backs off the safety margin upward when frame `N` arrives after GPU `N-1`
     /// already went idle (prevents `frame_ahead=0` starvation/hitch blowup).
     pub(crate) fn observe_late_arrival(&mut self, lateness_ns: u64) {
@@ -320,22 +416,65 @@ impl JitTailPacer {
             .min(JIT_MAX_VAR_MARGIN_NS);
     }
 
-    /// Records the monotonic submit timestamp (ns) of the just-submitted frame `N-1`.
+    /// Records the monotonic submit timestamp (ns) of the just-submitted frame `N`.
     /// Clears `last_submit_ns` on backward clock jumps so the next hold is safely `0`.
-    pub(crate) fn note_submit(&mut self, now_ns: u64) {
+    ///
+    /// Returns `Some(lateness_ns)` when a held frame submitted past the anchored
+    /// GPU-free estimate `est_gpu_free_ns` (immediate CPU-hitch bubble detection).
+    pub(crate) fn note_submit_returning_late(&mut self, now_ns: u64) -> Option<u64> {
         if now_ns < self.last_clock_ns {
             self.last_submit_ns = None;
-            return;
+            self.est_gpu_free_ns = None;
+            self.last_gpu_finish_ns = None;
+            self.in_flight_submits.clear();
+            self.current_frame_held = false;
+            self.late_reported_this_frame = false;
+            return None;
         }
+        let was_held = self.current_frame_held;
+        let mut reported = self.late_reported_this_frame;
+        let mut late_ns = None;
+        if let Some(prev_free) = self.est_gpu_free_ns {
+            if self.gpu_primed && was_held && !reported && now_ns > prev_free {
+                let gap = now_ns - prev_free;
+                if gap > JIT_LATE_DEADBAND_NS && gap <= JIT_MAX_SAMPLE_NS {
+                    late_ns = Some(gap);
+                    reported = true;
+                }
+            }
+            if self.last_gpu_finish_ns.is_some() && self.gpu_primed {
+                let start_ns = prev_free.max(now_ns);
+                self.est_gpu_free_ns = Some(start_ns.saturating_add(self.gpu_frame_ns));
+            }
+        }
+        if self.in_flight_submits.len() >= JIT_MAX_IN_FLIGHT {
+            self.in_flight_submits.pop_front();
+        }
+        self.in_flight_submits.push_back((now_ns, was_held, reported));
         self.last_clock_ns = now_ns;
         self.last_submit_ns = Some(now_ns);
+        self.current_frame_held = false;
+        self.late_reported_this_frame = false;
+        late_ns
     }
 
-    /// Clears the in-flight submit timestamp across pauses/loading while keeping
-    /// primed EWMAs warm for smooth resumption.
+    #[cfg(test)]
+    pub(crate) fn note_submit(&mut self, now_ns: u64) {
+        if let Some(late_ns) = self.note_submit_returning_late(now_ns) {
+            self.observe_late_arrival(late_ns);
+        }
+    }
+
+    /// Clears in-flight submit and completion anchors across pauses/loading while
+    /// keeping primed EWMAs warm for smooth resumption.
     pub(crate) fn reset_for_pause(&mut self) {
         self.last_submit_ns = None;
         self.last_hold_ns = 0;
+        self.in_flight_submits.clear();
+        self.est_gpu_free_ns = None;
+        self.last_gpu_finish_ns = None;
+        self.current_frame_held = false;
+        self.late_reported_this_frame = false;
     }
 
     /// Pure frame-start hold calculation (ns) without mutating counters.
@@ -362,10 +501,17 @@ impl JitTailPacer {
             .gpu_frame_ns
             .min(self.cfg.hard_cap_ns)
             .min(JIT_HARD_MAX_HOLD_NS);
-        if frame_cap == 0 || elapsed_ns >= frame_cap || elapsed_ns >= JIT_MAX_SAMPLE_NS {
+        if frame_cap == 0 || elapsed_ns >= JIT_MAX_SAMPLE_NS {
             return 0;
         }
-        let ewma_rem = self.gpu_frame_ns.saturating_sub(elapsed_ns);
+        let ewma_rem = match self.est_gpu_free_ns {
+            Some(free_ns) if self.last_gpu_finish_ns.is_some() => free_ns.saturating_sub(now_ns),
+            _ if elapsed_ns >= frame_cap => return 0,
+            _ => self.gpu_frame_ns.saturating_sub(elapsed_ns),
+        };
+        if ewma_rem == 0 {
+            return 0;
+        }
         let remaining_ns = match prev_gpu_progress_pm {
             Some(pm) if pm >= 1000 => 0,
             Some(pm) if pm > 0 => {
@@ -381,23 +527,70 @@ impl JitTailPacer {
         remaining_ns.saturating_sub(lead_needed_ns).min(frame_cap)
     }
 
-    /// Computes frame-start hold duration (ns) and updates clock/telemetry counters.
+    /// Computes frame-start hold duration (ns), updates clock/telemetry counters,
+    /// and returns `Some(lateness_ns)` if a previously held frame let the GPU go idle
+    /// before the next frame even began building.
+    pub(crate) fn record_and_compute_hold_ns_returning_late(
+        &mut self,
+        now_ns: u64,
+        prev_gpu_completed: bool,
+        prev_gpu_progress_pm: Option<u32>,
+    ) -> (u64, Option<u64>) {
+        if now_ns < self.last_clock_ns {
+            self.last_hold_ns = 0;
+            self.current_frame_held = false;
+            self.late_reported_this_frame = false;
+            return (0, None);
+        }
+        let mut late_ns = None;
+        if self.cfg.enabled && prev_gpu_completed && self.gpu_primed {
+            // Detect a GPU-idle arrival after the prior frame was actively held.
+            if let Some(&(_, true, false)) = self.in_flight_submits.back()
+                && let Some(submit_ns) = self.last_submit_ns
+                && now_ns >= submit_ns
+            {
+                let elapsed_ns = now_ns - submit_ns;
+                if elapsed_ns <= JIT_MAX_SAMPLE_NS {
+                    let lateness = if elapsed_ns > self.gpu_frame_ns {
+                        elapsed_ns - self.gpu_frame_ns
+                    } else {
+                        // GPU finished earlier than EWMA predicted; it stays idle at
+                        // least while the new frame builds on CPU.
+                        self.cpu_build_ns.max(250 * JIT_NS_PER_US)
+                    };
+                    if let Some(last) = self.in_flight_submits.back_mut() {
+                        last.2 = true;
+                    }
+                    late_ns = Some(lateness);
+                }
+            }
+        }
+        let hold_ns = self.compute_hold_ns(now_ns, prev_gpu_completed, prev_gpu_progress_pm);
+        self.last_clock_ns = now_ns;
+        self.last_hold_ns = hold_ns;
+        self.current_frame_held = hold_ns > 0;
+        self.late_reported_this_frame = false;
+        if hold_ns > 0 {
+            self.holds_issued = self.holds_issued.saturating_add(1);
+            self.total_hold_ns = self.total_hold_ns.saturating_add(hold_ns);
+        }
+        (hold_ns, late_ns)
+    }
+
+    #[cfg(test)]
     pub(crate) fn record_and_compute_hold_ns(
         &mut self,
         now_ns: u64,
         prev_gpu_completed: bool,
         prev_gpu_progress_pm: Option<u32>,
     ) -> u64 {
-        if now_ns < self.last_clock_ns {
-            self.last_hold_ns = 0;
-            return 0;
-        }
-        let hold_ns = self.compute_hold_ns(now_ns, prev_gpu_completed, prev_gpu_progress_pm);
-        self.last_clock_ns = now_ns;
-        self.last_hold_ns = hold_ns;
-        if hold_ns > 0 {
-            self.holds_issued = self.holds_issued.saturating_add(1);
-            self.total_hold_ns = self.total_hold_ns.saturating_add(hold_ns);
+        let (hold_ns, late_ns) = self.record_and_compute_hold_ns_returning_late(
+            now_ns,
+            prev_gpu_completed,
+            prev_gpu_progress_pm,
+        );
+        if let Some(lateness) = late_ns {
+            self.observe_late_arrival(lateness);
         }
         hold_ns
     }
@@ -455,37 +648,35 @@ pub(crate) fn jit_pacer_config() -> JitPacerConfig {
 }
 
 #[inline]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn jit_pacer_enabled() -> bool {
     jit_pacer_config().enabled
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn jit_pacer_state() -> &'static Mutex<JitTailPacer> {
     static STATE: OnceLock<Mutex<JitTailPacer>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(JitTailPacer::new(jit_pacer_config())))
 }
 
 /// Monotonic timestamp (ns) relative to first query for [`JitTailPacer`] callers.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn jit_pacer_monotonic_ns() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     let epoch = *EPOCH.get_or_init(Instant::now);
     u64::try_from(Instant::now().saturating_duration_since(epoch).as_nanos()).unwrap_or(u64::MAX)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn jit_pacer_note_submit(now_ns: u64) {
     if !jit_pacer_enabled() {
         return;
     }
-    jit_pacer_state()
+    let late_ns = jit_pacer_state()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .note_submit(now_ns);
+        .note_submit_returning_late(now_ns);
+    if let Some(lateness) = late_ns {
+        jit_pacer_observe_late_arrival(lateness);
+    }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn jit_pacer_observe_cpu_build(duration_ns: u64) {
     if !jit_pacer_enabled() {
         return;
@@ -496,18 +687,20 @@ pub(crate) fn jit_pacer_observe_cpu_build(duration_ns: u64) {
         .observe_cpu_build(duration_ns);
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn jit_pacer_observe_gpu_frame(duration_ns: u64) {
     if !jit_pacer_enabled() {
         return;
     }
-    jit_pacer_state()
+    let land_now_ns = jit_pacer_monotonic_ns();
+    let late_ns = jit_pacer_state()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .observe_gpu_frame(duration_ns);
+        .observe_gpu_flight_at_returning_late(land_now_ns, duration_ns);
+    if let Some(lateness) = late_ns {
+        jit_pacer_observe_late_arrival(lateness);
+    }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn jit_pacer_observe_late_arrival(lateness_ns: u64) {
     if !jit_pacer_enabled() {
         return;
@@ -518,22 +711,31 @@ pub(crate) fn jit_pacer_observe_late_arrival(lateness_ns: u64) {
         .observe_late_arrival(lateness_ns);
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn jit_pacer_hold_ns(
     now_ns: u64,
     prev_gpu_completed: bool,
     prev_gpu_progress_pm: Option<u32>,
 ) -> u64 {
-    if !jit_pacer_enabled() {
+    if !jit_pacer_enabled()
+        || crate::pacing::current_effective_frame_ahead() == 0
+        || crate::draw::infinite_gpu_sim() != crate::draw::InfiniteGpuSim::Off
+    {
         return 0;
     }
-    jit_pacer_state()
+    let (hold_ns, late_ns) = jit_pacer_state()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .record_and_compute_hold_ns(now_ns, prev_gpu_completed, prev_gpu_progress_pm)
+        .record_and_compute_hold_ns_returning_late(
+            now_ns,
+            prev_gpu_completed,
+            prev_gpu_progress_pm,
+        );
+    if let Some(lateness) = late_ns {
+        jit_pacer_observe_late_arrival(lateness);
+    }
+    hold_ns
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn jit_pacer_reset_for_pause() {
     if !jit_pacer_enabled() {
         return;
@@ -544,7 +746,6 @@ pub(crate) fn jit_pacer_reset_for_pause() {
         .reset_for_pause();
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn jit_pacer_snapshot() -> JitPacerSnapshot {
     if !jit_pacer_enabled() {
         return JitPacerSnapshot::default();
@@ -821,5 +1022,219 @@ mod tests {
         heavy.reset_for_pause();
         assert_eq!(heavy.compute_hold_ns(t + 1, false, None), 0);
         assert_eq!(heavy.snapshot().gpu_frame_ns, before.gpu_frame_ns);
+    }
+
+    struct SimSummary {
+        steady_start_to_display_ratio: f64,
+        steady_present_to_display_ratio: f64,
+        steady_bubbles: u64,
+        total_bubbles: u64,
+        max_margin_ns: u64,
+        end_margin_ns: u64,
+        late_arrivals: u64,
+    }
+
+    /// Closed-loop discrete-event simulation matching `host.rs`'s exact call sequence:
+    /// `wait_waitable_frame_start` (`record_and_compute_hold_ns`), CPU build,
+    /// `larp-submit` (`observe_cpu_build` + `note_submit`), and async `presents_landed`
+    /// (`observe_gpu_flight_at` with queue-inclusive `F_k - S_k`).
+    fn simulate_closed_loop(
+        p: &mut JitTailPacer,
+        gpu_times_ns: &[u64],
+        cpu_times_ns: &[u64],
+        steady_start: usize,
+    ) -> SimSummary {
+        let mut gpu_free_ns: u64 = 0;
+        let mut cpu_t_ns: u64 = 0;
+        let mut in_flight: VecDeque<(u64, u64)> = VecDeque::new(); // (submit_ns, finish_ns)
+        let mut sum_start_disp = 0f64;
+        let mut sum_present_disp = 0f64;
+        let mut sum_frame_t = 0f64;
+        let mut steady_count = 0f64;
+        let mut steady_bubbles = 0u64;
+        let mut total_bubbles = 0u64;
+        let mut max_margin_ns = 0u64;
+
+        for i in 0..gpu_times_ns.len() {
+            // Drain GPU flights that completed at or before frame start.
+            while let Some(&(sub_ns, fin_ns)) = in_flight.front() {
+                if fin_ns <= cpu_t_ns {
+                    in_flight.pop_front();
+                    p.observe_gpu_flight_at(fin_ns, fin_ns - sub_ns);
+                } else {
+                    break;
+                }
+            }
+            let prev_gpu_completed = in_flight.is_empty();
+            let hold_ns = p.record_and_compute_hold_ns(cpu_t_ns, prev_gpu_completed, None);
+            let wake_ns = cpu_t_ns + hold_ns;
+
+            // Drain any GPU flights that completed while the CPU slept during `hold_ns`.
+            while let Some(&(sub_ns, fin_ns)) = in_flight.front() {
+                if fin_ns <= wake_ns {
+                    in_flight.pop_front();
+                    p.observe_gpu_flight_at(fin_ns, fin_ns - sub_ns);
+                } else {
+                    break;
+                }
+            }
+
+            let cpu_ns = cpu_times_ns[i];
+            let submit_ns = wake_ns + cpu_ns;
+
+            // Drain any GPU flights that completed during CPU recording.
+            while let Some(&(sub_ns, fin_ns)) = in_flight.front() {
+                if fin_ns <= submit_ns {
+                    in_flight.pop_front();
+                    p.observe_gpu_flight_at(fin_ns, fin_ns - sub_ns);
+                } else {
+                    break;
+                }
+            }
+
+            p.observe_cpu_build(cpu_ns);
+            p.note_submit(submit_ns);
+
+            let gpu_ns = gpu_times_ns[i];
+            let had_bubble = i > 0 && submit_ns > gpu_free_ns;
+            if had_bubble {
+                total_bubbles += 1;
+            }
+            let gpu_start_ns = gpu_free_ns.max(submit_ns);
+            let gpu_finish_ns = gpu_start_ns + gpu_ns;
+            gpu_free_ns = gpu_finish_ns;
+            in_flight.push_back((submit_ns, gpu_finish_ns));
+
+            // Keep `frame_ahead = 1` invariant (at most 2 frames on CPU+GPU; if 2 in flight,
+            // next frame waits only after oldest finishes — waitable/backpressure bound).
+            if in_flight.len() > 2 {
+                let (sub_ns, fin_ns) = in_flight.pop_front().unwrap();
+                p.observe_gpu_flight_at(fin_ns, fin_ns - sub_ns);
+                cpu_t_ns = submit_ns.max(fin_ns);
+            } else {
+                cpu_t_ns = submit_ns;
+            }
+
+            let margin = p.effective_margin_ns();
+            max_margin_ns = max_margin_ns.max(margin);
+            if i >= steady_start {
+                sum_start_disp += (gpu_finish_ns - wake_ns) as f64;
+                sum_present_disp += (gpu_finish_ns - submit_ns) as f64;
+                sum_frame_t += gpu_ns as f64;
+                steady_count += 1.0;
+                if had_bubble {
+                    steady_bubbles += 1;
+                }
+            }
+        }
+        while let Some((sub_ns, fin_ns)) = in_flight.pop_front() {
+            p.observe_gpu_flight_at(fin_ns, fin_ns - sub_ns);
+        }
+        let _ = steady_count;
+        SimSummary {
+            steady_start_to_display_ratio: sum_start_disp / sum_frame_t,
+            steady_present_to_display_ratio: sum_present_disp / sum_frame_t,
+            steady_bubbles,
+            total_bubbles,
+            max_margin_ns,
+            end_margin_ns: p.effective_margin_ns(),
+            late_arrivals: p.snapshot().late_arrivals,
+        }
+    }
+
+    #[test]
+    fn jit_pacer_sim_1440p_steady_low_latency_zero_bubbles() {
+        let mut p = JitTailPacer::new(JitPacerConfig {
+            enabled: true,
+            base_margin_ns: 1_500 * JIT_NS_PER_US,
+            hard_cap_ns: JIT_HARD_MAX_HOLD_NS,
+        });
+        let gpu = vec![24 * JIT_NS_PER_MS; 200];
+        let cpu = vec![2_500 * JIT_NS_PER_US; 200];
+        let s = simulate_closed_loop(&mut p, &gpu, &cpu, 40);
+        // Steady 1440p: (24 + 2.5 + 1.5) / 24 = 1.167x start-to-display (< 1.25x!),
+        // (24 + 1.5) / 24 = 1.063x present-to-display, 0 GPU bubbles, 0 late arrivals.
+        assert!(
+            s.steady_start_to_display_ratio < 1.25,
+            "1440p start_to_display ratio too high: {:.3}",
+            s.steady_start_to_display_ratio
+        );
+        assert!(
+            s.steady_present_to_display_ratio < 1.15,
+            "1440p present_to_display ratio too high: {:.3}",
+            s.steady_present_to_display_ratio
+        );
+        assert_eq!(s.total_bubbles, 0, "unexpected GPU bubbles in steady 1440p");
+        assert_eq!(s.steady_bubbles, 0);
+        assert_eq!(s.late_arrivals, 0);
+        assert_eq!(s.end_margin_ns, 1_500 * JIT_NS_PER_US);
+    }
+
+    #[test]
+    fn jit_pacer_sim_maxfps_steady_low_latency_zero_drops() {
+        let mut p = JitTailPacer::new(JitPacerConfig {
+            enabled: true,
+            base_margin_ns: 1_500 * JIT_NS_PER_US,
+            hard_cap_ns: JIT_HARD_MAX_HOLD_NS,
+        });
+        let gpu = vec![10 * JIT_NS_PER_MS; 200];
+        let cpu = vec![4 * JIT_NS_PER_MS; 200];
+        let s = simulate_closed_loop(&mut p, &gpu, &cpu, 40);
+        // Steady maxfps: present-to-display (queue wait + GPU exec) = (10 + 1.5)/10 = 1.15x (< 1.20x!),
+        // 0 GPU bubbles / 0 drops. (Causal start-to-display floor is (10 + 4)/10 = 1.40x, so ~1.55x.)
+        assert!(
+            s.steady_present_to_display_ratio < 1.20,
+            "maxfps present_to_display ratio too high: {:.3}",
+            s.steady_present_to_display_ratio
+        );
+        assert!(
+            s.steady_start_to_display_ratio < 1.65,
+            "maxfps start_to_display ratio regressed above causal target: {:.3}",
+            s.steady_start_to_display_ratio
+        );
+        assert_eq!(s.total_bubbles, 0, "unexpected GPU bubbles/drops in steady maxfps");
+        assert_eq!(s.late_arrivals, 0);
+    }
+
+    #[test]
+    fn jit_pacer_sim_cpu_explosion_hitches_widen_absorb_and_decay() {
+        let mut p = JitTailPacer::new(JitPacerConfig {
+            enabled: true,
+            base_margin_ns: 1_500 * JIT_NS_PER_US,
+            hard_cap_ns: JIT_HARD_MAX_HOLD_NS,
+        });
+        let gpu = vec![24 * JIT_NS_PER_MS; 260];
+        let mut cpu = vec![2_500 * JIT_NS_PER_US; 260];
+        // Inject a sudden +14 ms CPU explosion hitch burst (frames 60..=62).
+        cpu[60] = 16_500 * JIT_NS_PER_US;
+        cpu[61] = 16_500 * JIT_NS_PER_US;
+        cpu[62] = 16_500 * JIT_NS_PER_US;
+
+        let s = simulate_closed_loop(&mut p, &gpu, &cpu, 210);
+        // The first hitch triggers immediate late-arrival backoff, widening margin strongly;
+        // subsequent spikes in the burst are absorbed cleanly (only 1 bubble, never 3);
+        // after ~150 steady frames the margin smoothly decays back down near base 1.5 ms.
+        assert!(s.late_arrivals >= 1, "late arrival detector did not fire on +14 ms hitch");
+        assert!(
+            s.max_margin_ns >= 5 * JIT_NS_PER_MS,
+            "margin did not widen on hitch: {}",
+            s.max_margin_ns
+        );
+        assert_eq!(
+            s.total_bubbles, 1,
+            "follow-up +14 ms explosion spikes should have been absorbed (bubbles={})",
+            s.total_bubbles
+        );
+        assert_eq!(s.steady_bubbles, 0);
+        assert!(
+            s.end_margin_ns < 2_500 * JIT_NS_PER_US,
+            "margin failed to decay after steady recovery: {}",
+            s.end_margin_ns
+        );
+        assert!(
+            s.steady_start_to_display_ratio < 1.25,
+            "DisplayLatency failed to recover: {:.3}",
+            s.steady_start_to_display_ratio
+        );
     }
 }

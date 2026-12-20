@@ -459,6 +459,28 @@ mod tests {
     }
 
     #[test]
+    fn jit_pacer_coordinates_with_adaptive_frame_ahead_guard() {
+        // Under Auto + LARP_JIT_PACER=1, keep effective_frame_ahead = 1 (preserving V6-A2
+        // hitch cushion) and disable frame_ahead=0 fence gating even when GPU-bound.
+        assert_eq!(effective_frame_ahead(FrameAheadConfig::Auto, true, true), 1);
+        assert_eq!(effective_frame_ahead(FrameAheadConfig::Auto, true, false), 1);
+        assert_eq!(effective_frame_ahead(FrameAheadConfig::Auto, false, true), 0);
+        assert_eq!(effective_frame_ahead(FrameAheadConfig::Auto, false, false), 1);
+        assert!(!should_suppress_frame_ahead(FrameAheadConfig::Auto, true, true, false));
+        assert!(!should_gate_fence_for(FrameAheadConfig::Auto, true, true, false));
+        assert!(should_suppress_frame_ahead(FrameAheadConfig::Auto, false, true, false));
+        assert!(should_gate_fence_for(FrameAheadConfig::Auto, false, true, false));
+        assert!(!should_suppress_frame_ahead(FrameAheadConfig::Auto, false, true, true));
+        assert!(!should_gate_fence_for(FrameAheadConfig::Auto, false, true, true));
+
+        // Explicit user overrides always take precedence over JIT pacer coordination.
+        assert_eq!(effective_frame_ahead(FrameAheadConfig::Fixed(0), true, true), 0);
+        assert!(should_gate_fence_for(FrameAheadConfig::Fixed(0), true, true, false));
+        assert_eq!(effective_frame_ahead(FrameAheadConfig::Fixed(2), true, true), 2);
+        assert_eq!(effective_frame_ahead(FrameAheadConfig::Verify, true, true), 1);
+    }
+
+    #[test]
     fn adaptive_frame_ahead_never_drops_infgpu_or_cpu_bound_maxfps() {
         let mut ctrl = AdaptiveFrameAhead::new(FrameAheadConfig::Auto);
         // MaxFPS CPU-bound (~105 FPS, 88% GPU busy, low air & land ratio): must stay 1 forever.
@@ -1090,6 +1112,7 @@ impl AdaptiveFrameAhead {
     const STARVE_WINDOW_LIMIT: u16 = 60;
     const STARVE_STREAK: u8 = 2;
 
+    #[cfg(test)]
     fn new(config: FrameAheadConfig) -> Self {
         Self::new_with_guard(config, true)
     }
@@ -1257,11 +1280,144 @@ impl AdaptiveFrameAhead {
 static ADAPTIVE_GPU_BOUND: AtomicBool = AtomicBool::new(false);
 static ADAPTIVE_STATE: Mutex<Option<AdaptiveFrameAhead>> = Mutex::new(None);
 
+#[derive(Default)]
+struct JitTelemetryState {
+    last_log: Option<std::time::Instant>,
+    prev_holds: u64,
+    prev_total_hold_ns: u64,
+    prev_late: u64,
+}
+
+static JIT_TELEMETRY: Mutex<JitTelemetryState> = Mutex::new(JitTelemetryState {
+    last_log: None,
+    prev_holds: 0,
+    prev_total_hold_ns: 0,
+    prev_late: 0,
+});
+
+#[inline]
+pub(crate) fn effective_frame_ahead(
+    cfg: FrameAheadConfig,
+    jit_pacer_on: bool,
+    adaptive_gpu_bound: bool,
+) -> u8 {
+    match cfg {
+        FrameAheadConfig::Fixed(n) => n,
+        FrameAheadConfig::Verify => 1,
+        FrameAheadConfig::Auto if jit_pacer_on => 1,
+        FrameAheadConfig::Auto => u8::from(!adaptive_gpu_bound),
+    }
+}
+
+#[inline]
+fn should_suppress_frame_ahead(
+    cfg: FrameAheadConfig,
+    jit_pacer_on: bool,
+    adaptive_gpu_bound: bool,
+    infgpu: bool,
+) -> bool {
+    cfg == FrameAheadConfig::Auto && adaptive_gpu_bound && !jit_pacer_on && !infgpu
+}
+
+#[inline]
+fn should_gate_fence_for(
+    cfg: FrameAheadConfig,
+    jit_pacer_on: bool,
+    adaptive_gpu_bound: bool,
+    infgpu: bool,
+) -> bool {
+    let allowed = match cfg {
+        FrameAheadConfig::Auto => !jit_pacer_on,
+        FrameAheadConfig::Fixed(0) => true,
+        FrameAheadConfig::Fixed(_) | FrameAheadConfig::Verify => false,
+    };
+    allowed && adaptive_gpu_bound && !infgpu
+}
+
+/// Effective frame-ahead depth considering `LARP_FRAME_AHEAD`, `AdaptiveFrameAhead`,
+/// and `LARP_JIT_PACER=1` coordination (keeps `1` in `Auto` when JIT pacing is active).
+#[inline]
+pub(crate) fn current_effective_frame_ahead() -> u8 {
+    effective_frame_ahead(
+        frame_ahead_config(),
+        crate::host::vblanks::jit_pacer_enabled(),
+        ADAPTIVE_GPU_BOUND.load(Relaxed),
+    )
+}
+
+fn jit_pacer_maybe_log_telemetry(busy_ema_pm: u32, land_ema_pm: u32, effective_ahead: u8) {
+    if !crate::host::vblanks::jit_pacer_enabled() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let (should_log, snap, prev_holds, prev_total_hold_ns, prev_late) = {
+        let mut t = JIT_TELEMETRY.lock().unwrap_or_else(|e| e.into_inner());
+        let due = match t.last_log {
+            None => {
+                t.last_log = Some(now);
+                false
+            }
+            Some(last) => now.duration_since(last) >= std::time::Duration::from_secs(5),
+        };
+        if !due {
+            return;
+        }
+        let snap = crate::host::vblanks::jit_pacer_snapshot();
+        let prev = (t.prev_holds, t.prev_total_hold_ns, t.prev_late);
+        t.last_log = Some(now);
+        t.prev_holds = snap.holds_issued;
+        t.prev_total_hold_ns = snap.total_hold_ns;
+        t.prev_late = snap.late_arrivals;
+        (true, snap, prev.0, prev.1, prev.2)
+    };
+    if !should_log {
+        return;
+    }
+    let d_holds = snap.holds_issued.saturating_sub(prev_holds);
+    let d_hold_ns = snap.total_hold_ns.saturating_sub(prev_total_hold_ns);
+    let d_late = snap.late_arrivals.saturating_sub(prev_late);
+    let avg_hold_ms = if d_holds > 0 {
+        (d_hold_ns as f64) / (d_holds as f64 * 1_000_000.0)
+    } else {
+        0.0
+    };
+    tracing::info!(
+        avg_hold_ms = format_args!("{avg_hold_ms:.2}"),
+        margin_ms = format_args!("{:.2}", snap.effective_margin_ns as f64 / 1_000_000.0),
+        late_frames = d_late,
+        late_total = snap.late_arrivals,
+        predicted_gpu_ms = format_args!("{:.2}", snap.gpu_frame_ns as f64 / 1_000_000.0),
+        predicted_cpu_ms = format_args!("{:.2}", snap.cpu_build_ns as f64 / 1_000_000.0),
+        cpu_dev_ms = format_args!("{:.2}", snap.cpu_dev_ns as f64 / 1_000_000.0),
+        holds = d_holds,
+        effective_frame_ahead = effective_ahead,
+        gpu_busy_pct = format_args!("{:.1}", f64::from(busy_ema_pm) / 10.0),
+        land_ratio = format_args!("{:.2}", f64::from(land_ema_pm) / 1000.0),
+        "jit tail pacer (V6-E5): 5s telemetry"
+    );
+}
+
 /// Updates the adaptive `LARP_FRAME_AHEAD` hysteresis state from a ~333 ms
 /// telemetry window collected off the submit critical path on `larp-present`.
 pub(crate) fn observe_frame_ahead_window(sample: WindowSample) {
     let cfg = frame_ahead_config();
+    let jit_on = crate::host::vblanks::jit_pacer_enabled();
     if matches!(cfg, FrameAheadConfig::Fixed(1 | 2) | FrameAheadConfig::Verify) {
+        if jit_on {
+            let busy_pm = if sample.wall_us > 0 {
+                ((sample.gpu_wait_us.saturating_mul(1_000)) / sample.wall_us).min(1_000) as u32
+            } else {
+                0
+            };
+            let land_pm = if sample.wall_us > 0 && sample.frames > 0 && sample.landed > 0 {
+                let frame_us = (sample.wall_us / u64::from(sample.frames)).max(1);
+                let avg_land = sample.land_us_sum / sample.landed;
+                ((avg_land.saturating_mul(1_000)) / frame_us).min(3_000) as u32
+            } else {
+                0
+            };
+            jit_pacer_maybe_log_telemetry(busy_pm, land_pm, effective_frame_ahead(cfg, jit_on, false));
+        }
         return;
     }
     let (prev_gpu_bound, target, gpu_bound, busy_ema, land_ema) = {
@@ -1271,8 +1427,20 @@ pub(crate) fn observe_frame_ahead_window(sample: WindowSample) {
         let (target, now_bound) = state.observe(sample);
         (prev, target, now_bound, state.busy_ema_pm, state.land_ema_pm)
     };
-    ADAPTIVE_GPU_BOUND.store(gpu_bound, Relaxed);
-    if prev_gpu_bound != gpu_bound && cfg == FrameAheadConfig::Auto {
+    let effective_gpu_bound = if jit_on && cfg == FrameAheadConfig::Auto {
+        // Keep `frame_ahead = 1` when `JitTailPacer` is active so V6-A2's hitch cushion
+        // stays intact and `host.rs` does not double-gate on the `frame_ahead=0` fence.
+        false
+    } else {
+        gpu_bound
+    };
+    ADAPTIVE_GPU_BOUND.store(effective_gpu_bound, Relaxed);
+    let effective_ahead = effective_frame_ahead(cfg, jit_on, effective_gpu_bound);
+    jit_pacer_maybe_log_telemetry(busy_ema, land_ema, effective_ahead);
+    if !(jit_on && cfg == FrameAheadConfig::Auto)
+        && prev_gpu_bound != gpu_bound
+        && cfg == FrameAheadConfig::Auto
+    {
         tracing::info!(
             frame_ahead = target,
             gpu_bound,
@@ -1284,20 +1452,27 @@ pub(crate) fn observe_frame_ahead_window(sample: WindowSample) {
 }
 
 /// Lock-free hot-path check for `host::ahead_strict`: returns `true` ONLY when
-/// `LARP_FRAME_AHEAD` is unset/`auto`, `infgpu` is OFF, and sustained GPU-bound
-/// telemetry has lowered target frame-ahead from `1` to `0`.
+/// `LARP_FRAME_AHEAD` is unset/`auto`, `LARP_JIT_PACER` is OFF, `infgpu` is OFF,
+/// and sustained GPU-bound telemetry has lowered target frame-ahead from `1` to `0`.
 #[inline]
 pub(crate) fn adaptive_suppresses_frame_ahead() -> bool {
-    frame_ahead_config() == FrameAheadConfig::Auto
-        && ADAPTIVE_GPU_BOUND.load(Relaxed)
-        && crate::draw::infinite_gpu_sim() == crate::draw::InfiniteGpuSim::Off
+    should_suppress_frame_ahead(
+        frame_ahead_config(),
+        crate::host::vblanks::jit_pacer_enabled(),
+        ADAPTIVE_GPU_BOUND.load(Relaxed),
+        crate::draw::infinite_gpu_sim() != crate::draw::InfiniteGpuSim::Off,
+    )
 }
 
 /// Lock-free check for the uncapped-tearing Frame-Start fence gate (`V5-A6`):
-/// active only when genuinely GPU-bound with target `frame_ahead == 0` outside `infgpu`.
+/// active only when genuinely GPU-bound with target `frame_ahead == 0` outside `infgpu`
+/// (suppressed under `Auto` when `LARP_JIT_PACER=1` keeps `frame_ahead = 1`).
 #[inline]
 pub(crate) fn should_gate_frame_start_fence() -> bool {
-    matches!(frame_ahead_config(), FrameAheadConfig::Auto | FrameAheadConfig::Fixed(0))
-        && ADAPTIVE_GPU_BOUND.load(Relaxed)
-        && crate::draw::infinite_gpu_sim() == crate::draw::InfiniteGpuSim::Off
+    should_gate_fence_for(
+        frame_ahead_config(),
+        crate::host::vblanks::jit_pacer_enabled(),
+        ADAPTIVE_GPU_BOUND.load(Relaxed),
+        crate::draw::infinite_gpu_sim() != crate::draw::InfiniteGpuSim::Off,
+    )
 }
