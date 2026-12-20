@@ -30058,13 +30058,7 @@ impl HostList {
         let mut recorded_pass: Option<bool> = None;
         let mut skipped_exit = false;
         crate::query::outside(self, || {
-            let planes = depth.shape()[2];
-            let depth_sub = depth_plane_sub(sub, !skip_exit_barrier);
-            let [write, back] = crate::barriers::depth_written_sub(
-                depth,
-                depth_sub,
-                crate::barriers::depth_written_discard_enter(planes, depth_sub),
-            );
+            let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
             recorded_pass = record_plane_pass(self, &depth.texture, &plane.texture, sub);
