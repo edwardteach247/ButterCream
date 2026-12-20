@@ -558,10 +558,11 @@ pub(crate) fn loop_depths(blocks: &[Block]) -> Vec<u32> {
     depth
 }
 
-/// `LARP_UNIFIED_ABI_PLANNER` (default on when wired; `0`/`off`/`false`/`no` disables).
+/// `LARP_UNIFIED_ABI_PLANNER` (default OFF for isolated A/B; set `1`/`on`/`true`/`yes`
+/// to rank `direct_constants` with loop-depth and stage weights under the 64-DWORD co-budget).
 pub(crate) fn unified() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| super::lower::parse_switch_default_on("LARP_UNIFIED_ABI_PLANNER"))
+    *ON.get_or_init(|| super::lower::parse_switch_on("LARP_UNIFIED_ABI_PLANNER"))
 }
 
 /// `LARP_PROMOTE_SAMPLERS` (default on when wired).
@@ -614,6 +615,14 @@ mod tests {
             allow_bundle_raw: true,
             uavs: MOST_UAVS,
         }
+    }
+
+    #[test]
+    fn unified_defaults_off_when_unset() {
+        if std::env::var_os("LARP_UNIFIED_ABI_PLANNER").is_some() {
+            return;
+        }
+        assert!(!unified());
     }
 
     #[test]
