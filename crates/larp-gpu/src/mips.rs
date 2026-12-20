@@ -1497,6 +1497,10 @@ pub(crate) fn frame_reset() {
 }
 
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
+/// Number of live handle slots inside [`MIPS`], updated under `MIPS.lock()`
+/// (`Release`) so read-only queries can skip locking when zero handles exist
+/// (`Acquire`, ref `02-larpcity ce0be9f63` / `67-moist-larp ffcb4c49`).
+static LIVE_HANDLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Outcome of handing one texture to speculative mip-ahead / prewarm workers
 /// (`02-larpcity ef27e67d3`).
@@ -2140,6 +2144,8 @@ fn insert(m: &mut Mips, record: Record) -> u64 {
     };
     let slot = &mut m.slots[index as usize];
     slot.record = Some(Box::new(record));
+    // Release: pairs with Acquire in `reads_pending` so published handles see > 0.
+    LIVE_HANDLES.fetch_add(1, std::sync::atomic::Ordering::Release);
     handle_of(index, slot.generation)
 }
 
@@ -2160,6 +2166,7 @@ fn free(m: &mut Mips, handle: u64) {
     if let Some(old_record) = slot.record.take() {
         notify_unstored_release(&old_record);
         m.evicted_records.push(old_record);
+        LIVE_HANDLES.fetch_sub(1, std::sync::atomic::Ordering::Release);
     }
     slot.generation = slot.generation.wrapping_add(1).max(1);
     m.free.push_back(index);
@@ -2299,6 +2306,9 @@ pub fn issued(handle: u64) {
 /// before it releases or drops: `tex_mip_release_ready_q`,
 /// `tex_mip_drop_ready_q` are true when this is false).
 pub fn reads_pending(handle: u64) -> bool {
+    if LIVE_HANDLES.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return false;
+    }
     with_mips(|m| match mip_record(m, handle) {
         Ok(r) => r.changes.iter().any(|c| c.open > 0),
         Err(kind) => {
