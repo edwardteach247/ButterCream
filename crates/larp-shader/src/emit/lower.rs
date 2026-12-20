@@ -2104,6 +2104,152 @@ fn direct_candidates_of(
     found
 }
 
+/// Ranks direct-view candidates with [`super::abi::plan`] under the 64-DWORD root-signature
+/// budget, co-budgeted with `LARP_USER_DATA_DENSE` / `LARP_USER_TABLE_WORDS` (`#324`).
+/// Loop-inner `TABLE_CBV` bindings (`W13D-10`, weighted 4x) compete directly against raw SRVs
+/// (weighted 3x) with `LOOP_BOOST` per nesting level and `stage_weight`.
+fn direct_candidates_unified(
+    parts: &Parts,
+    scalar: &HashMap<Site, Address>,
+    stage_cap: usize,
+) -> Vec<((u8, u32), u32, u32)> {
+    use super::abi::{self, Bundle, Candidate, Kind};
+    let stage = parts.native.stage;
+    let max_direct_dwords = (stage_cap as u32).saturating_mul(2);
+    let non_ud_dwords = direct_budget(stage).saturating_sub(if user_data_dense() {
+        user_words_cap(stage)
+    } else {
+        0
+    });
+    let budget = max_direct_dwords.min(non_ud_dwords);
+    if budget < 2 {
+        return Vec::new();
+    }
+    let depths = abi::loop_depths(&parts.p.blocks);
+    let table = |load: &Site| {
+        let a = *scalar.get(load)?;
+        let rp = parts
+            .native
+            .layout
+            .get(a.param)
+            .filter(|p| p.root == RootType::Table)?;
+        Some((a, rp))
+    };
+    let fixed_end = |site: Site| {
+        let inst = &parts.p.blocks[site.0].insts[site.1];
+        let count = match inst.name().strip_prefix("s_buffer_load_dword")? {
+            "" => 1,
+            "x2" => 2,
+            "x4" => 4,
+            "x8" => 8,
+            "x16" => 16,
+            _ => return None,
+        };
+        let Fields::Smem {
+            offset,
+            soffset: Operand::Scalar { code: NULL, .. },
+            ..
+        } = inst.fields
+        else {
+            return None;
+        };
+        let end = u32::try_from(offset).ok()?.checked_add(4 * count)?;
+        (end <= 1 << 16).then_some(end)
+    };
+    let mut whole = HashSet::new();
+    let mut places: BTreeMap<(u8, u32), Option<(u32, u64, bool)>> = BTreeMap::new();
+    for d in &parts.res.descriptors {
+        let w = abi::use_weight(depths.get(d.site.0).copied().unwrap_or(0));
+        for leaf in d.source.leaves() {
+            if let Source::Built { address, .. } = leaf
+                && let Some(rp) = parts
+                    .native
+                    .layout
+                    .get(address.param)
+                    .filter(|p| p.root == RootType::Table)
+            {
+                whole.insert(rp.slot);
+            }
+            let (Source::Loaded { load, first } | Source::Fetched { load, first }) = leaf else {
+                continue;
+            };
+            let Some((a, rp)) = table(load) else {
+                continue;
+            };
+            if a.dynamic.is_some() || parts.res.waterfall.loads.contains(load) {
+                whole.insert(rp.slot);
+                continue;
+            }
+            let dword = a.offset / 4 + u32::from(*first);
+            let srv = parts
+                .native
+                .used
+                .iter()
+                .filter(|u| {
+                    u.root == RootType::Table
+                        && u.user_data == rp.user_data
+                        && u.table_offset_dwords <= dword
+                })
+                .max_by_key(|u| u.table_offset_dwords)
+                .is_some_and(|u| u.kind == ResourceType::Srv);
+            let buffers = direct_buffers() && !super::by_hash::current_lowering().bounded_scalar_reads;
+            let constants = root_views() || direct_cbv();
+            let read = (d.role == Role::Resource
+                && matches!(d.source, Source::Loaded { .. })
+                && if srv { buffers } else { constants })
+            .then(|| fixed_end(d.site))
+            .flatten();
+            let e = places.entry((rp.slot, dword / 8)).or_insert(Some((0, 0, srv)));
+            *e = e.zip(read).map(|((end, acc, is_srv), r)| (end.max(r), acc.saturating_add(w), is_srv || srv));
+        }
+    }
+    let mut meta: HashMap<(u8, u32), (u32, u64)> = HashMap::new();
+    let mut abi_cands: Vec<Candidate> = Vec::new();
+    for (place, info) in places {
+        if whole.contains(&place.0) {
+            continue;
+        }
+        let Some((end, uses_w, is_srv)) = info else {
+            continue;
+        };
+        let (kind, base_w) = if is_srv {
+            (Kind::ConstRaw { max_bytes: end }, uses_w.saturating_mul(3))
+        } else {
+            (Kind::Cbv, uses_w.saturating_mul(4))
+        };
+        let weight = base_w.saturating_mul(abi::stage_weight(stage, kind));
+        meta.insert(place, (end, weight));
+        abi_cands.push(Candidate {
+            place,
+            kind,
+            weight,
+        });
+    }
+    let plan = abi::plan(
+        &abi_cands,
+        abi::Limits {
+            budget,
+            bundle: Bundle::Off,
+            raw_views: abi::RAW_VIEWS,
+            raw_tables: false,
+            allow_bundle_raw: false,
+            uavs: 0,
+        },
+    );
+    debug_assert!(plan.dwords() <= budget);
+    let mut picked: Vec<((u8, u32), u32, u32)> = plan
+        .cbvs
+        .into_iter()
+        .chain(plan.root_srvs.into_iter().map(|(p, _)| p))
+        .filter_map(|p| {
+            let &(end, w) = meta.get(&p)?;
+            Some((p, end, w.min(u64::from(u32::MAX)) as u32))
+        })
+        .collect();
+    picked.sort_by_key(|&(place, _, w)| (std::cmp::Reverse(w), place));
+    picked
+}
+
 fn direct_budget(stage: HwStage) -> u32 {
     if stage == HwStage::Cs {
         super::DIRECT_BUDGET_COMPUTE
@@ -2119,22 +2265,6 @@ fn lower_with_ieee<'a>(
 ) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
-    let need_rv = RV_ASKED.get();
-    let want_direct = !LISTS.get() && direct_views();
-    let mut candidates = if need_rv || want_direct {
-        if need_rv {
-            let free = LISTS.get() || direct_candidates_of(parts, &shared.scalar, true).is_empty();
-            RV_FREE.set(RV_FREE.get() && free);
-            RV_LOWERED.set(true);
-        }
-        if want_direct {
-            direct_candidates_of(parts, &shared.scalar, false)
-        } else {
-            Vec::new()
-        }
-    } else {
-        Vec::new()
-    };
     // V3-5.5: cap direct root constants/views to the unified global root-signature
     // capacity per stage so `LARP_DIRECT_CBV=1` / `LARP_DIRECT_ALONE=1` never kicks
     // shaders off `GlobalCompute` (6 slots) or `GlobalGfx` (PS: 3 slots, VS/MS/GS: 0).
@@ -2147,6 +2277,26 @@ fn lower_with_ieee<'a>(
         }
     } else {
         usize::from(super::shader::MAX_DIRECT_SLOTS)
+    };
+    let need_rv = RV_ASKED.get();
+    let want_direct = !LISTS.get() && direct_views();
+    let mut candidates = if need_rv || want_direct {
+        if need_rv {
+            let free = LISTS.get() || direct_candidates_of(parts, &shared.scalar, true).is_empty();
+            RV_FREE.set(RV_FREE.get() && free);
+            RV_LOWERED.set(true);
+        }
+        if want_direct {
+            if super::abi::unified() {
+                direct_candidates_unified(parts, &shared.scalar, stage_cap)
+            } else {
+                direct_candidates_of(parts, &shared.scalar, false)
+            }
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
     };
     let mut keep = candidates
         .len()
@@ -2815,6 +2965,11 @@ pub(super) struct Lower<'a> {
     rules: super::by_hash::Rules,
     /// Opt-in `LARP_REFLECTION_QUALITY` transform for this program (`lower/reflections.rs`).
     reflections: Option<super::by_hash::Reflections>,
+    /// `by_hash::SUBMERGED_VOLUME_COLUMNS` (`LARP_SUBMERGED_VOLUME_COLUMNS=1`): partition 3D
+    /// volume stores across dispatch-group-owned XY columns.
+    submerged_volume_columns: bool,
+    /// Entry-block `pixelUV` IR values `(x, y)` captured for `submerged_volume_columns`.
+    submerged_pixel_uv: Option<(Value, Value)>,
     /// IR blocks in which the lowering put a group barrier.
     meets: Vec<usize>,
     /// The branches a stripped form left out ([`crate::ir::left`]): where the console's
@@ -9676,6 +9831,8 @@ impl<'a> Lower<'a> {
             abort: None,
             rules: super::by_hash::current(),
             reflections: super::by_hash::current_lowering().reflections,
+            submerged_volume_columns: super::by_hash::current_lowering().submerged_volume_columns,
+            submerged_pixel_uv: None,
             meets: Vec::new(),
             every: if shared.left.is_empty() { None } else { shared.whole_blocks(x.st) },
             quad_live: HashMap::new(),
@@ -17134,7 +17291,112 @@ impl<'a> Lower<'a> {
         }
     }
 
+    fn submerged_dim_operand(&self, coord: Value) -> Option<Value> {
+        let def_of = |val: Value| -> Option<&Inst> {
+            let &b = self.def_block.get(&val)?;
+            self.x
+                .p
+                .blocks
+                .get(b)?
+                .insts
+                .iter()
+                .find(|inst| inst.writes.iter().any(|w| w.1 == val))
+        };
+        let cvt = def_of(coord)?;
+        if cvt.name() != "v_cvt_u32_f32" {
+            return None;
+        }
+        let Fields::Valu(cv) = &cvt.fields else {
+            return None;
+        };
+        let &Operand::Vector { reg: cv_reg, .. } = cv.src.first()? else {
+            return None;
+        };
+        let prod = cvt.read(Reg::V(cv_reg))?;
+        let mul = def_of(prod)?;
+        if !matches!(mul.name(), "v_mul_legacy_f32" | "v_mul_f32") {
+            return None;
+        }
+        let Fields::Valu(mv) = &mul.fields else {
+            return None;
+        };
+        for op in &mv.src {
+            if let &Operand::Scalar { code, .. } = op
+                && code != NULL
+                && let Some(sv) = mul.read(Reg::S(code))
+            {
+                return Some(sv);
+            }
+        }
+        None
+    }
+
+    /// Computes shared half-open column bounds `(cellBegin.x, cellBegin.y, cellEnd.x, cellEnd.y)`
+    /// for a dispatch group (`58-lmb-biscuit` `309fb14`):
+    /// `uint2(floor(saturate(float2(gid.xy + delta) * (pixelUV * 8.0)) * cols + 0.5))`.
+    fn emit_submerged_column_bounds(
+        &mut self,
+        uv_x: Value,
+        uv_y: Value,
+        cols_x: Value,
+        cols_y: Value,
+    ) -> Result<(V, V, V, V), Why> {
+        let Val::I32(gid_x) = self.compute_id("groupId.i32", 94, 0) else {
+            return Err("submerged volume group id x");
+        };
+        let Val::I32(gid_y) = self.compute_id("groupId.i32", 94, 1) else {
+            return Err("submerged volume group id y");
+        };
+        let px_x = self.float_of(uv_x)?;
+        let px_y = self.float_of(uv_y)?;
+        let c_x = self.float_of(cols_x)?;
+        let c_y = self.float_of(cols_y)?;
+        let c = self.cur;
+        let f32t = self.s.t.f32;
+        let i32t = self.s.t.i32;
+        let k8 = self.s.m.f32(8.0f32.to_bits());
+        let half = self.s.m.f32(0.5f32.to_bits());
+        let one = self.s.m.i32(1);
+        let guv_x = self.s.m.bin(c, Bin::Mul, px_x, k8);
+        let guv_y = self.s.m.bin(c, Bin::Mul, px_y, k8);
+        let bound = |l: &mut Self, gid: V, guv: V, cols: V| -> V {
+            let fg = l.s.m.cast(c, Cast::UiToFp, gid, f32t);
+            let uv = l.s.m.bin(c, Bin::Mul, fg, guv);
+            let sat = l.unary(7, uv);
+            let scaled = l.s.m.bin(c, Bin::Mul, sat, cols);
+            let biased = l.s.m.bin(c, Bin::Add, scaled, half);
+            let floored = l.unary(27, biased);
+            l.s.m.cast(c, Cast::FpToUi, floored, i32t)
+        };
+        let bx = bound(self, gid_x, guv_x, c_x);
+        let by = bound(self, gid_y, guv_y, c_y);
+        let gx1 = self.s.m.bin(c, Bin::Add, gid_x, one);
+        let gy1 = self.s.m.bin(c, Bin::Add, gid_y, one);
+        let ex = bound(self, gx1, guv_x, c_x);
+        let ey = bound(self, gy1, guv_y, c_y);
+        Ok((bx, by, ex, ey))
+    }
+
     fn smem(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
+        self.smem_lowered(inst, site)?;
+        if self.submerged_volume_columns
+            && site.0 == 0
+            && self.submerged_pixel_uv.is_none()
+            && inst.name() == "s_buffer_load_dwordx2"
+            && let Fields::Smem {
+                data: Some(Operand::Scalar { code, .. }),
+                offset: 0x28,
+                soffset: Operand::Scalar { code: NULL, .. },
+                ..
+            } = &inst.fields
+            && let (Some(vx), Some(vy)) = (inst.write(Reg::S(*code)), inst.write(Reg::S(*code + 1)))
+        {
+            self.submerged_pixel_uv = Some((vx, vy));
+        }
+        Ok(())
+    }
+
+    fn smem_lowered(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         let Fields::Smem {
             data,
             offset,
@@ -23361,20 +23623,62 @@ impl<'a> Lower<'a> {
                 guard
             };
             let h = self.handle(site, src, false, props)?;
+            let submerged_dims = if self.submerged_volume_columns && *dim == 2 && !*a16 && !*d16 {
+                self.submerged_pixel_uv.and_then(|(uv_x, uv_y)| {
+                    let vx = regs.first().and_then(|&r| inst.read(Reg::V(r)))?;
+                    let vy = regs.get(1).and_then(|&r| inst.read(Reg::V(r)))?;
+                    let cx = self.submerged_dim_operand(vx)?;
+                    let cy = self.submerged_dim_operand(vy)?;
+                    Some((uv_x, uv_y, cx, cy))
+                })
+            } else {
+                None
+            };
             let at = self.begin_guarded(guard);
-            let mut args = vec![h];
-            args.extend(cs);
-            args.extend(vals);
-            args.push(self.s.m.i8(0xF));
             let void = self.s.t.void;
-            self.s.op(
-                self.cur,
-                "textureStore.f32",
-                Attr::NoUnwind,
-                void,
-                67,
-                &args,
-            );
+            if let Some((uv_x, uv_y, cx, cy)) = submerged_dims {
+                let (bx, by, ex, ey) = self.emit_submerged_column_bounds(uv_x, uv_y, cx, cy)?;
+                let pre = self.cur;
+                let has_x = self.s.m.cmp(pre, pred::IULT, bx, ex);
+                let has_y = self.s.m.cmp(pre, pred::IULT, by, ey);
+                let non_empty = self.s.m.bin(pre, Bin::And, has_x, has_y);
+                let y_hdr = self.s.m.new_block();
+                let x_hdr = self.s.m.new_block();
+                let y_latch = self.s.m.new_block();
+                let done = self.s.m.new_block();
+                self.s.m.terminate(pre, Term::CondBr(non_empty, y_hdr, done));
+                let i32t = self.s.t.i32;
+                let one = self.s.m.i32(1);
+                let y_phi = self.s.m.phi(y_hdr, i32t);
+                self.s.m.terminate(y_hdr, Term::Br(x_hdr));
+                let x_phi = self.s.m.phi(x_hdr, i32t);
+                let mut args = vec![h, x_phi, y_phi, cs[2]];
+                args.extend(vals);
+                args.push(self.s.m.i8(0xF));
+                self.s.op(x_hdr, "textureStore.f32", Attr::NoUnwind, void, 67, &args);
+                let x_next = self.s.m.bin(x_hdr, Bin::Add, x_phi, one);
+                let x_more = self.s.m.cmp(x_hdr, pred::IULT, x_next, ex);
+                self.s.m.terminate(x_hdr, Term::CondBr(x_more, x_hdr, y_latch));
+                self.s.m.set_phi(x_phi, vec![(bx, y_hdr), (x_next, x_hdr)]);
+                let y_next = self.s.m.bin(y_latch, Bin::Add, y_phi, one);
+                let y_more = self.s.m.cmp(y_latch, pred::IULT, y_next, ey);
+                self.s.m.terminate(y_latch, Term::CondBr(y_more, y_hdr, done));
+                self.s.m.set_phi(y_phi, vec![(by, pre), (y_next, y_latch)]);
+                self.cur = done;
+            } else {
+                let mut args = vec![h];
+                args.extend(cs);
+                args.extend(vals);
+                args.push(self.s.m.i8(0xF));
+                self.s.op(
+                    self.cur,
+                    "textureStore.f32",
+                    Attr::NoUnwind,
+                    void,
+                    67,
+                    &args,
+                );
+            }
             self.end_guarded(at, &[]);
             return Ok(());
         }
@@ -30250,5 +30554,40 @@ mod user_data_dense_tests {
         assert_eq!(user_words_cap(HwStage::Ms), 20);
         assert_eq!(user_words_cap(HwStage::Vs), 16);
         assert!(10 + user_words_cap(HwStage::Ms) + user_words_cap(HwStage::Ps) <= 64);
+    }
+
+    #[test]
+    fn unified_abi_co_budgets_table_cbv_and_raw_srv_under_64_dwords() {
+        use crate::emit::abi::{self, Bundle, Candidate, Kind, Limits};
+        // Loop-inner TABLE_CBV (weight 4x * loop boost) must beat an outer-loop raw SRV
+        // (weight 3x) when budget only holds one 2-DWORD direct root binding.
+        let inner_cbv = Candidate {
+            place: (0, 2),
+            kind: Kind::Cbv,
+            weight: abi::use_weight(2) * 4 * abi::stage_weight(HwStage::Ps, Kind::Cbv),
+        };
+        let outer_srv = Candidate {
+            place: (0, 1),
+            kind: Kind::ConstRaw { max_bytes: 256 },
+            weight: abi::use_weight(0)
+                * 3
+                * abi::stage_weight(HwStage::Ps, Kind::ConstRaw { max_bytes: 256 }),
+        };
+        let budget = (30u32).saturating_sub(user_words_cap(HwStage::Ps)).min(2);
+        let plan = abi::plan(
+            &[outer_srv, inner_cbv],
+            Limits {
+                budget,
+                bundle: Bundle::Off,
+                raw_views: abi::RAW_VIEWS,
+                raw_tables: false,
+                allow_bundle_raw: false,
+                uavs: 0,
+            },
+        );
+        assert_eq!(plan.cbvs, vec![(0, 2)]);
+        assert!(plan.root_srvs.is_empty());
+        assert!(plan.dwords() <= budget);
+        assert!(10 + user_words_cap(HwStage::Ms) + user_words_cap(HwStage::Ps) + plan.dwords() <= 64);
     }
 }

@@ -1046,6 +1046,8 @@ pub(super) struct Lowering {
     /// split `fmul` + `fadd` under default `LARP_FMA_SPLIT=scoped` (`0xab5455fc6abb804f`
     /// and its 17 `CASCADE_SHADERS` siblings; independent of `LARP_CASCADE_TILES_U32`).
     pub fma_split: bool,
+    /// [`SUBMERGED_VOLUME_COLUMNS`]: partition 3D volume XY columns by dispatch group.
+    pub submerged_volume_columns: bool,
 }
 
 /// The lowering details of the program in `c`.
@@ -1091,6 +1093,8 @@ fn lowering_for(h: u64, raw: &[u8]) -> Lowering {
         },
         cascade_tiles: cascade_tiles_enabled().then_some(raw_cascade).flatten(),
         fma_split: raw_cascade == Some(super::cascade_tiles::Kind::Cascade),
+        submerged_volume_columns: h == SUBMERGED_VOLUME_COLUMNS
+            && submerged_volume_columns_enabled(),
     }
 }
 
@@ -1112,6 +1116,7 @@ thread_local! {
             reflections: None,
             cascade_tiles: None,
             fma_split: false,
+            submerged_volume_columns: false,
         }) };
 }
 
@@ -1209,6 +1214,60 @@ const LATCHES_KEPT: &[u64] = include!("by_hash/latches_kept.rs");
 const FIRE_LIST_TAG: u64 = 50;
 const LOOP_LIMIT_TAG: u64 = 51;
 const LATCHES_KEPT_TAG: u64 = 52;
+const DECAL_WHOLE_TAG: u64 = 53;
+const SUBMERGED_VOLUME_COLUMNS_TAG: u64 = 54;
+
+/// CS_ProjDecalResolve_Vectorized and CS_ProjDecalResolve_Scalarized (64 x 1 x 1, one console
+/// wave an 8 x 8 pixel tile): with `LARP_DECAL_WHOLE=1` (`05-larp-dilih` `9db9033`), try
+/// [`Rule::ConsoleBranches`] before the forms `emit` takes as exact so half-wave boundaries do
+/// not split decals into 8 x 4 blocks. Only applies where [`WHOLE`] still names
+/// [`Rule::ConsoleBranches`] (preserving `0xe4a9_f58e_3acf_cf7b`'s `Rule::LanePairs` guard).
+const DECAL_RESOLVE: [u64; 2] = [0xc418_3d3c_bee2_8e8e, 0xe4a9_f58e_3acf_cf7b];
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`decal_whole`] whatever the environment says.
+    static TEST_DECAL_WHOLE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: [`submerged_volume_columns_enabled`] whatever the environment says.
+    static TEST_SUBMERGED_VOLUME_COLUMNS: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_DECAL_WHOLE` (read once; off unless `1`/`on`/`true`/`yes`): see [`DECAL_RESOLVE`].
+fn decal_whole() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_DECAL_WHOLE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::lower::parse_switch_on("LARP_DECAL_WHOLE"))
+}
+
+/// Whether the program with hash `h` takes its [`Rule::ConsoleBranches`] form before the forms
+/// `emit` takes as exact ([`DECAL_RESOLVE`], `LARP_DECAL_WHOLE`).
+fn console_branches_first_of(h: u64) -> bool {
+    DECAL_RESOLVE.contains(&h) && decal_whole() && rule_of(h) == Some(Rule::ConsoleBranches)
+}
+
+/// [`console_branches_first_of`] for the program in `c`.
+pub(super) fn console_branches_first(c: &Container) -> bool {
+    console_branches_first_of(hash(c))
+}
+
+/// Submerged volume transmission compute pass (`58-lmb-biscuit` `309fb14`) that partitions 3D
+/// volume XY columns by dispatch group using shared half-open cell boundaries for non-native
+/// render/volume aspect ratios. Opt-in via `LARP_SUBMERGED_VOLUME_COLUMNS=1` (default OFF).
+const SUBMERGED_VOLUME_COLUMNS: u64 = 0x926c_46ba_b3b8_6bd6;
+
+/// `LARP_SUBMERGED_VOLUME_COLUMNS` (read once; off unless `1`/`on`/`true`/`yes`).
+fn submerged_volume_columns_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SUBMERGED_VOLUME_COLUMNS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::lower::parse_switch_on("LARP_SUBMERGED_VOLUME_COLUMNS"))
+}
 
 /// Fire linked-list loop round cap for program `h`, if it is in [`FIRE_LISTS`].
 pub(crate) fn fire_list_limit_of(h: u64) -> Option<u32> {
@@ -1416,6 +1475,7 @@ fn rules_for_with_phone(
             reflections,
             cascade_tiles,
             fma_split,
+            submerged_volume_columns,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1457,6 +1517,9 @@ fn rules_for_with_phone(
             if let Some(i) = reflected(h) {
                 f.0.update(format!("{:x?}", REFLECTED[i].words).as_bytes());
             }
+        }
+        if submerged_volume_columns {
+            f.u64(SUBMERGED_VOLUME_COLUMNS_TAG);
         }
         any = true;
     }
@@ -1633,6 +1696,11 @@ fn rules_for_with_phone(
     // (tag 52) `LATCHES_KEPT`: AMD-only unfolded loop latches for the 6 RT reflection V-buffer shaders
     if latches_kept_of(h) {
         f.u64(LATCHES_KEPT_TAG);
+        any = true;
+    }
+    // (tag 53) `LARP_DECAL_WHOLE`: try `Rule::ConsoleBranches` first for `DECAL_RESOLVE`
+    if console_branches_first_of(h) {
+        f.u64(DECAL_WHOLE_TAG);
         any = true;
     }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
@@ -2249,5 +2317,46 @@ mod w12d3_by_hash_tests {
             assert!(!checkerboard_tile_sync(0x27f0, "ds_write_b32"));
         }
         assert!(!checkerboard_needs_depth_border());
+    }
+
+    #[test]
+    fn decal_whole_puts_only_console_branches_decal_resolve_first() {
+        let before = TEST_DECAL_WHOLE.replace(Some(false));
+        assert!(!console_branches_first_of(DECAL_RESOLVE[0]));
+        assert!(!console_branches_first_of(DECAL_RESOLVE[1]));
+        TEST_DECAL_WHOLE.set(Some(true));
+        // `0xc4183d3cbee28e8e` is `Rule::ConsoleBranches` and opts in;
+        // `0xe4a9f58e3acfcf7b` stays `Rule::LanePairs` (runaway-loop safety).
+        assert_eq!(rule_of(DECAL_RESOLVE[0]), Some(Rule::ConsoleBranches));
+        assert!(console_branches_first_of(DECAL_RESOLVE[0]));
+        assert_eq!(rule_of(DECAL_RESOLVE[1]), Some(Rule::LanePairs));
+        assert!(!console_branches_first_of(DECAL_RESOLVE[1]));
+        assert!(!console_branches_first_of(0x8dd8_d739_047f_e557));
+        assert_ne!(
+            rules_for_with_phone(DECAL_RESOLVE[0], &[], Rules::default(), None, None, 0),
+            NO_RULES
+        );
+        TEST_DECAL_WHOLE.set(before);
+    }
+
+    #[test]
+    fn submerged_volume_columns_gates_only_926c46ba() {
+        let before = TEST_SUBMERGED_VOLUME_COLUMNS.replace(Some(false));
+        assert!(!lowering_for(SUBMERGED_VOLUME_COLUMNS, &[]).submerged_volume_columns);
+        TEST_SUBMERGED_VOLUME_COLUMNS.set(Some(true));
+        assert!(lowering_for(SUBMERGED_VOLUME_COLUMNS, &[]).submerged_volume_columns);
+        assert!(!lowering_for(0x6871_d6e4_b3ac_9a10, &[]).submerged_volume_columns);
+        assert_ne!(
+            rules_for_with_phone(
+                SUBMERGED_VOLUME_COLUMNS,
+                &[],
+                Rules::default(),
+                None,
+                None,
+                0
+            ),
+            NO_RULES
+        );
+        TEST_SUBMERGED_VOLUME_COLUMNS.set(before);
     }
 }
