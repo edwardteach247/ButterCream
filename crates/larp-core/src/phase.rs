@@ -92,7 +92,8 @@ struct FrameRec {
 }
 
 struct State {
-    writer: BufWriter<File>,
+    log_path: std::path::PathBuf,
+    writer: Option<BufWriter<File>>,
     cur: FrameRec,
     frame_idx: u64,
     tid_to_slot: HashMap<u64, usize>,
@@ -122,15 +123,30 @@ fn write_header(writer: &mut BufWriter<File>) {
     let _ = writer.flush();
 }
 
+fn ensure_writer(s: &mut State) -> Option<&mut BufWriter<File>> {
+    if s.writer.is_none() {
+        let file = File::create(&s.log_path).ok()?;
+        let mut writer = BufWriter::new(file);
+        write_header(&mut writer);
+        s.writer = Some(writer);
+    }
+    s.writer.as_mut()
+}
+
 /// Flushes buffered `phases.log` output on clean shutdown (safe if uninitialized).
 pub fn finish() {
     if let Some(m) = STATE.get() {
         let mut s = m.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = s.writer.flush();
+        if let Some(w) = s.writer.as_mut() {
+            let _ = w.flush();
+        }
     }
 }
 
 /// Call once at process startup (before hooks are installed).
+///
+/// The file is created lazily on the first emitted row so an un-wired
+/// `present_end` caller never leaves behind an empty header-only `phases.log`.
 pub fn init() {
     let Ok(path) = std::env::var("LARP_PHASE_LOG") else {
         return;
@@ -139,15 +155,11 @@ pub fn init() {
     if path.is_empty() {
         return;
     }
-    let Ok(file) = File::create(path) else {
-        return;
-    };
-    let mut writer = BufWriter::new(file);
-    write_header(&mut writer);
     let now = Instant::now();
     let _ = T0.set(now);
     let _ = STATE.set(Mutex::new(State {
-        writer,
+        log_path: std::path::PathBuf::from(path),
+        writer: None,
         cur: FrameRec { frame_start_us: 0, ..FrameRec::default() },
         frame_idx: 0,
         tid_to_slot: HashMap::new(),
@@ -286,8 +298,10 @@ pub fn run_phases_exit() {
         s.cur.run_phases_exit_us = t;
         if GANTT_ARMED.swap(false, Ordering::AcqRel) {
             let rp0 = s.cur.run_phases_enter_us;
-            let _ = writeln!(s.writer, "# GANTT_END rp_dur={:.2}ms", rel(t, rp0));
-            let _ = s.writer.flush();
+            if let Some(w) = ensure_writer(&mut s) {
+                let _ = writeln!(w, "# GANTT_END rp_dur={:.2}ms", rel(t, rp0));
+                let _ = w.flush();
+            }
         }
     }
 }
@@ -323,16 +337,18 @@ pub fn subrender_task(tid: u64, start_us: u64, end_us: u64, phase_vtable_rva: us
             let pid = (phase_vtable_rva >> 40) & 0xffff;
             let fn_rva = phase_vtable_rva & 0xff_ffff_ffff;
             let rp0 = s.cur.run_phases_enter_us;
-            let _ = writeln!(
-                s.writer,
-                "# GANTT w={} pid={:2} fn=GAME+0x{:08x} start={:.2}ms end={:.2}ms dur={:.2}ms",
-                slot,
-                pid,
-                fn_rva,
-                rel(start_us, rp0),
-                rel(end_us, rp0),
-                dur as f64 / 1000.0,
-            );
+            if let Some(wr) = ensure_writer(&mut s) {
+                let _ = writeln!(
+                    wr,
+                    "# GANTT w={} pid={:2} fn=GAME+0x{:08x} start={:.2}ms end={:.2}ms dur={:.2}ms",
+                    slot,
+                    pid,
+                    fn_rva,
+                    rel(start_us, rp0),
+                    rel(end_us, rp0),
+                    dur as f64 / 1000.0,
+                );
+            }
         }
     }
 }
@@ -454,35 +470,37 @@ pub fn present_end(draws: u64) {
         };
         let pres_dur = if f.present_begin_us > 0 { end_us.saturating_sub(f.present_begin_us) } else { 0 };
 
-        let _ = writeln!(
-            s.writer,
-            "{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},0x{:x},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}",
-            idx,
-            draws,
-            frame_us as f64 / 1000.0,
-            f.reflex_sleep_us as f64 / 1000.0,
-            tick_dur as f64 / 1000.0,
-            rel(f.flip_us, base),
-            rel(f.frame_posted_us, base),
-            rel(f.run_phases_enter_us, base),
-            rel(f.run_phases_exit_us, base),
-            rp_dur as f64 / 1000.0,
-            rel(sub_first, base),
-            rel(max_last, base),
-            sub_imbal as f64 / 1000.0,
-            sub_busy_avg as f64 / 1000.0,
-            max_task as f64 / 1000.0,
-            max_phase,
-            active_w,
-            f.host_submit_count,
-            rel(f.host_submit_first_us, base),
-            rel(f.host_submit_last_us, base),
-            f.host_submit_total_us as f64 / 1000.0,
-            f.host_submit_max_us as f64 / 1000.0,
-            f.copy_send_total_us as f64 / 1000.0,
-            rel(f.present_begin_us, base),
-            pres_dur as f64 / 1000.0,
-        );
+        if let Some(wr) = ensure_writer(s) {
+            let _ = writeln!(
+                wr,
+                "{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},0x{:x},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}",
+                idx,
+                draws,
+                frame_us as f64 / 1000.0,
+                f.reflex_sleep_us as f64 / 1000.0,
+                tick_dur as f64 / 1000.0,
+                rel(f.flip_us, base),
+                rel(f.frame_posted_us, base),
+                rel(f.run_phases_enter_us, base),
+                rel(f.run_phases_exit_us, base),
+                rp_dur as f64 / 1000.0,
+                rel(sub_first, base),
+                rel(max_last, base),
+                sub_imbal as f64 / 1000.0,
+                sub_busy_avg as f64 / 1000.0,
+                max_task as f64 / 1000.0,
+                max_phase,
+                active_w,
+                f.host_submit_count,
+                rel(f.host_submit_first_us, base),
+                rel(f.host_submit_last_us, base),
+                f.host_submit_total_us as f64 / 1000.0,
+                f.host_submit_max_us as f64 / 1000.0,
+                f.copy_send_total_us as f64 / 1000.0,
+                rel(f.present_begin_us, base),
+                pres_dur as f64 / 1000.0,
+            );
+        }
 
         s.ow_frames += 1;
         s.sum_frame_us += frame_us;
@@ -503,8 +521,7 @@ pub fn present_end(draws: u64) {
 
         if s.ow_frames == 1 || s.ow_frames % 120 == 0 {
             let n = s.ow_frames as f64;
-            let _ = writeln!(
-                s.writer,
+            let summary = format!(
                 "# SUMMARY ow_n={} avg_frame={:.2}ms reflex={:.2}ms tick={:.2}ms flip_at={:.2}ms post_at={:.2}ms rp_dur={:.2}ms sub_first={:.2}ms sub_last={:.2}ms sub_imbal={:.2}ms sub_busy_avg={:.2}ms sub_max_task={:.2}ms hsub_tot={:.2}ms hsub_last={:.2}ms copy={:.2}ms pres={:.2}ms",
                 s.ow_frames,
                 s.sum_frame_us as f64 / n / 1000.0,
@@ -526,18 +543,21 @@ pub fn present_end(draws: u64) {
             let mut phases: Vec<(usize, u64, u64, u64)> =
                 s.phase_totals.iter().map(|(&k, &(c, tot, mx))| (k, c, tot, mx)).collect();
             phases.sort_by_key(|x| std::cmp::Reverse(x.2));
-            for (vtable, calls, tot, mx) in phases.iter().take(15) {
-                let _ = writeln!(
-                    s.writer,
-                    "# PHASE vtable=GAME+0x{:x} calls={} avg_ms={:.3} tot_ms_per_fr={:.2} max_ms={:.2}",
-                    vtable,
-                    calls,
-                    *tot as f64 / (*calls).max(1) as f64 / 1000.0,
-                    *tot as f64 / n / 1000.0,
-                    *mx as f64 / 1000.0,
-                );
+            if let Some(wr) = ensure_writer(s) {
+                let _ = writeln!(wr, "{summary}");
+                for (vtable, calls, tot, mx) in phases.iter().take(15) {
+                    let _ = writeln!(
+                        wr,
+                        "# PHASE vtable=GAME+0x{:x} calls={} avg_ms={:.3} tot_ms_per_fr={:.2} max_ms={:.2}",
+                        vtable,
+                        calls,
+                        *tot as f64 / (*calls).max(1) as f64 / 1000.0,
+                        *tot as f64 / n / 1000.0,
+                        *mx as f64 / 1000.0,
+                    );
+                }
+                let _ = wr.flush();
             }
-            let _ = s.writer.flush();
         }
     }
 }
@@ -701,6 +721,47 @@ mod tests {
         assert!(contents.starts_with("frame,draws,frame_ms,"));
         assert!(contents.ends_with('\n'));
         drop(writer);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn lazy_writer_skips_file_until_first_row() {
+        let dir = std::env::temp_dir().join(format!("larp_phase_lazy_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("phases.log");
+        let mut s = State {
+            log_path: path.clone(),
+            writer: None,
+            cur: FrameRec::default(),
+            frame_idx: 0,
+            tid_to_slot: HashMap::new(),
+            phase_totals: HashMap::new(),
+            ow_frames: 0,
+            sum_frame_us: 0,
+            sum_run_phases_us: 0,
+            sum_sub_first_us: 0,
+            sum_sub_last_us: 0,
+            sum_sub_imbal_us: 0,
+            sum_sub_busy_avg_us: 0,
+            sum_sub_max_task_us: 0,
+            sum_submit_us: 0,
+            sum_submit_last_us: 0,
+            sum_copy_us: 0,
+            sum_present_us: 0,
+            sum_reflex_us: 0,
+            sum_flip_us: 0,
+            sum_post_us: 0,
+            sum_tick_us: 0,
+        };
+        assert!(!path.exists());
+        let wr = ensure_writer(&mut s).expect("create lazy phases.log");
+        let _ = writeln!(wr, "1,1000,10.0");
+        let _ = wr.flush();
+        let contents = std::fs::read_to_string(&path).expect("read lazy phases.log");
+        assert!(contents.starts_with(CSV_HEADER));
+        assert!(contents.contains("1,1000,10.0"));
+        drop(s);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
     }
