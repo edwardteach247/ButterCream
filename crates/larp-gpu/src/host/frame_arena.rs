@@ -2697,10 +2697,11 @@ mod tests {
         assert!(returned.is_empty());
 
         // Subsequent push reuses the exact warm primary slab with zero new allocations.
-        let before_alloc = stats().slabs_alloc;
+        let primary_ptr = arena.primary.as_ref().unwrap().ptr;
         u32s.push(&mut arena, 42);
         assert_eq!(u32s.as_slice(), &[42]);
-        assert_eq!(stats().slabs_alloc, before_alloc);
+        assert_eq!(arena.primary.as_ref().unwrap().ptr, primary_ptr);
+        assert!(arena.overflow.is_empty());
     }
 
     #[test]
