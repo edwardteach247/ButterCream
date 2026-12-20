@@ -67,7 +67,32 @@ use crate::ShaderError;
 /// Whether the sites with a candidate body count their lanes, candidates, commits and hits
 /// and keep samples of the hits ([`SLOT_RT_COUNTS`]; diagnostics builds).
 pub fn counted() -> bool {
-    cfg!(feature = "diagnostics")
+    cfg!(feature = "diagnostics") && !host_no_rt()
+}
+
+/// Whether the host device reports a ray-tracing tier below 1.1 (`NM-0c`).
+/// When `true`, substituted RT sites emit clean synthetic misses (`0` `RayQuery`
+/// instructions, `0` `SFI0_RAYTRACING_1_1` bit). When `false`, native DXIL is untouched.
+static HOST_NO_RT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_HOST_NO_RT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tells the translator whether the host lacks DXR 1.1 inline ray tracing.
+pub fn set_host_no_rt(on: bool) {
+    HOST_NO_RT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns `true` when substituted RT sites must emit synthetic misses.
+#[inline]
+pub fn host_no_rt() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST_NO_RT.get() {
+        return on;
+    }
+    HOST_NO_RT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// D3D12 ray flags.
