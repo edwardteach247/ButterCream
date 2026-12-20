@@ -2211,6 +2211,9 @@ pub fn install(blake3_hex: &str, base: usize) -> bool {
         return false;
     }
     IMAGE_BASE.store(base, Ordering::Release);
+    if let Some(vp) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.viewports) {
+        let _ = UPSTREAM_VIEWPORTS.set(vp);
+    }
     install_build_b_recomp_and_prof(blake3_hex, base);
     if !enabled() {
         return false;
@@ -2359,6 +2362,24 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
         3
     };
 
+    let upstream_on = upstream_soa_enabled();
+    let verify_on = soa_verify_enabled();
+    let (pre_d918, pre_647e, pre_644c) = if upstream_on || verify_on {
+        if bidx == 0 && upstream_on {
+            let epoch = UPSTREAM_FRAME_EPOCH.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            publish_upstream_frustum(base, epoch);
+        }
+        unsafe {
+            (
+                ((base + BSS_D918) as *const u16).read(),
+                ((base + BSS_647E) as *const u16).read(),
+                ((base + BSS_644C) as *const u32).read(),
+            )
+        }
+    } else {
+        (0, 0, 0)
+    };
+
     let prof = crate::subrender_lpt::p78_profile_enabled();
     let t0 = if prof { crate::subrender_order::rdtsc_now() } else { 0 };
 
@@ -2374,6 +2395,9 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
         let orig: extern "system" fn(usize) -> u64 =
             unsafe { std::mem::transmute(base + R_MAIN_START) };
         let r = orig(bucket);
+        if upstream_on || verify_on {
+            record_upstream_bucket_exit(base, bidx, total, pre_d918, pre_647e, pre_644c, verify_on);
+        }
         if prof {
             let dt = crate::subrender_order::tsc_delta_us(
                 crate::subrender_order::rdtsc_now().wrapping_sub(t0),
@@ -2474,6 +2498,9 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
 
     unsafe {
         merge_worker_partitions(base, d918_slice_cap, &c647e_starts, &c644c_starts);
+    }
+    if upstream_on || verify_on {
+        record_upstream_bucket_exit(base, bidx, total, pre_d918, pre_647e, pre_644c, verify_on);
     }
 
     let n_disp = PARALLEL_DISPATCHES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -3302,7 +3329,8 @@ fn install_build_b_recomp_and_prof(blake3_hex: &str, base: usize) {
     // written byte range into the RT instance-ring unlock struct at `+0x758DB`.
     let _ = unsafe { larp_recomp::rt_ring::install(blake3_hex, base) };
     let want_prof = cfg!(feature = "tracy") || crate::subrender_lpt::p78_profile_enabled();
-    if !want_prof {
+    let want_upstream = upstream_soa_enabled() || soa_verify_enabled();
+    if !want_prof && !want_upstream {
         return;
     }
     if recomp_active {
@@ -3362,4 +3390,508 @@ fn install_build_b_recomp_and_prof(blake3_hex: &str, base: usize) {
         stub_bytes = buf.len(),
         "p78_parallel: installed build_b (0x143260DB0) sub-loop profiling hooks"
     );
+}
+
+// ---------------------------------------------------------------------------
+// `V6-E4` Phase 2: Opt-in Upstream SoA Frustum/Delta Tap (`LARP_RT_UPSTREAM_SOA=0|1`)
+// and Serial-vs-SoA Parity Verification Tap (`LARP_RT_SOA_VERIFY=0|1`).
+//
+// Zero fabricated guest struct offsets:
+// - Camera matrix / near / far / FOV / aspect come from `larp_game::hooks::Viewports`
+//   (the exact verified retail 1.0.2.1 viewport table used by `hooks.rs` / `dlssfg`).
+// - Bucket counters (`n0=+0x9C`, `n1=+0xAC`) and staging cursors (`d918`, `647e`, `644c`)
+//   come from the verified `p78_parallel` hook sites above.
+// - Matches `crates/larp-gpu/src/rt/scene_graph.rs` C ABI byte-for-byte.
+
+unsafe extern "C" {
+    fn larp_rt_soa_upstream_enabled() -> u32;
+    fn larp_rt_soa_verify_enabled() -> u32;
+    fn larp_rt_soa_submit_mutations(
+        ptr: *const UpstreamEntityMutation,
+        len: usize,
+        frame_epoch: u64,
+    );
+    fn larp_rt_soa_set_frustum(frustum: *const UpstreamFrustumState);
+    fn larp_rt_soa_verify_serial(frame_epoch: u64, serial_count: u32, serial_hash: u64);
+}
+
+const UPSTREAM_MUT_SPAWN: u32 = 0;
+const UPSTREAM_MUT_UPDATE_TRANSFORM: u32 = 1;
+const UPSTREAM_MUT_UPDATE_LOD_BLAS: u32 = 2;
+const UPSTREAM_MUT_DESTROY_BY_KEY: u32 = 4;
+
+const UPSTREAM_LOD_HAS_ID_MASK: u32 = 1 << 0;
+const UPSTREAM_LOD_HAS_FLAGS_SBT: u32 = 1 << 1;
+const UPSTREAM_LOD_HAS_COPY_OFFSET: u32 = 1 << 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct UpstreamEntityMutation {
+    kind: u32,
+    update_mask: u32,
+    entity_key: u64,
+    aabb_min: [f32; 3],
+    _pad1: f32,
+    aabb_max: [f32; 3],
+    _pad2: f32,
+    row0: [f32; 4],
+    row1: [f32; 4],
+    row2: [f32; 4],
+    blas_gpu_va: u64,
+    instance_id_mask: u32,
+    flags_sbt: u32,
+    copy_offset: u32,
+    _pad3: u32,
+    frame_epoch: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<UpstreamEntityMutation>() == 128);
+const _: () = assert!(std::mem::align_of::<UpstreamEntityMutation>() == 8);
+const _: () = assert!(std::mem::offset_of!(UpstreamEntityMutation, entity_key) == 8);
+const _: () = assert!(std::mem::offset_of!(UpstreamEntityMutation, aabb_min) == 16);
+const _: () = assert!(std::mem::offset_of!(UpstreamEntityMutation, aabb_max) == 32);
+const _: () = assert!(std::mem::offset_of!(UpstreamEntityMutation, row0) == 48);
+const _: () = assert!(std::mem::offset_of!(UpstreamEntityMutation, blas_gpu_va) == 96);
+const _: () = assert!(std::mem::offset_of!(UpstreamEntityMutation, frame_epoch) == 120);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct UpstreamFrustumState {
+    valid: u32,
+    _pad: u32,
+    frame_epoch: u64,
+    planes: [[f32; 4]; 6],
+    cam_pos: [f32; 3],
+    max_dist: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<UpstreamFrustumState>() == 128);
+const _: () = assert!(std::mem::align_of::<UpstreamFrustumState>() == 8);
+const _: () = assert!(std::mem::offset_of!(UpstreamFrustumState, planes) == 16);
+const _: () = assert!(std::mem::offset_of!(UpstreamFrustumState, cam_pos) == 112);
+const _: () = assert!(std::mem::offset_of!(UpstreamFrustumState, max_dist) == 124);
+
+static UPSTREAM_SOA_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static SOA_VERIFY_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static UPSTREAM_VIEWPORTS: OnceLock<larp_game::hooks::Viewports> = OnceLock::new();
+static UPSTREAM_FRAME_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn upstream_soa_enabled() -> bool {
+    match UPSTREAM_SOA_MODE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = unsafe { larp_rt_soa_upstream_enabled() != 0 };
+            UPSTREAM_SOA_MODE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+#[inline]
+fn soa_verify_enabled() -> bool {
+    match SOA_VERIFY_MODE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = unsafe { larp_rt_soa_verify_enabled() != 0 };
+            SOA_VERIFY_MODE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+#[inline]
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn make_norm_plane(n: [f32; 3], point: [f32; 3], dist_bias: f32) -> Option<[f32; 4]> {
+    let len_sq = dot3(n, n);
+    if !(len_sq.is_finite() && len_sq > 1e-10) {
+        return None;
+    }
+    let inv = 1.0 / len_sq.sqrt();
+    let nn = [n[0] * inv, n[1] * inv, n[2] * inv];
+    let d = -dot3(nn, point) + dist_bias;
+    if !(nn[0].is_finite() && nn[1].is_finite() && nn[2].is_finite() && d.is_finite()) {
+        return None;
+    }
+    Some([nn[0], nn[1], nn[2], d])
+}
+
+/// Extracts 6 normalized inward-facing frustum planes (`dot(n, p) + d >= 0`) from
+/// RAGE's camera-to-world matrix (rows: `right`, `up`, `back`, `pos` per `dlssfg.rs`)
+/// and perspective `(near, far, fov_degrees, aspect)`.
+fn extract_frustum_from_camera(
+    matrix: [[f32; 4]; 4],
+    near: f32,
+    far: f32,
+    fov_degrees: f32,
+    aspect: f32,
+    frame_epoch: u64,
+) -> UpstreamFrustumState {
+    let invalid = UpstreamFrustumState {
+        valid: 0,
+        frame_epoch,
+        ..Default::default()
+    };
+    if !(near.is_finite()
+        && far.is_finite()
+        && fov_degrees.is_finite()
+        && aspect.is_finite()
+        && near >= 0.0
+        && far > near
+        && fov_degrees > 1.0
+        && fov_degrees < 179.0
+        && aspect > 0.05
+        && aspect < 20.0)
+    {
+        return invalid;
+    }
+    let right = [matrix[0][0], matrix[0][1], matrix[0][2]];
+    let up = [matrix[1][0], matrix[1][1], matrix[1][2]];
+    let forward = [-matrix[2][0], -matrix[2][1], -matrix[2][2]];
+    let pos = [matrix[3][0], matrix[3][1], matrix[3][2]];
+    if !pos.iter().all(|v| v.is_finite()) {
+        return invalid;
+    }
+    let tan_half_y = (fov_degrees.to_radians() * 0.5).tan();
+    let tan_half_x = tan_half_y * aspect;
+    let Some(p_near) = make_norm_plane(forward, pos, -near) else {
+        return invalid;
+    };
+    let Some(p_far) = make_norm_plane([-forward[0], -forward[1], -forward[2]], pos, far) else {
+        return invalid;
+    };
+    let Some(p_left) = make_norm_plane(
+        [
+            right[0] + forward[0] * tan_half_x,
+            right[1] + forward[1] * tan_half_x,
+            right[2] + forward[2] * tan_half_x,
+        ],
+        pos,
+        0.0,
+    ) else {
+        return invalid;
+    };
+    let Some(p_right) = make_norm_plane(
+        [
+            -right[0] + forward[0] * tan_half_x,
+            -right[1] + forward[1] * tan_half_x,
+            -right[2] + forward[2] * tan_half_x,
+        ],
+        pos,
+        0.0,
+    ) else {
+        return invalid;
+    };
+    let Some(p_bottom) = make_norm_plane(
+        [
+            up[0] + forward[0] * tan_half_y,
+            up[1] + forward[1] * tan_half_y,
+            up[2] + forward[2] * tan_half_y,
+        ],
+        pos,
+        0.0,
+    ) else {
+        return invalid;
+    };
+    let Some(p_top) = make_norm_plane(
+        [
+            -up[0] + forward[0] * tan_half_y,
+            -up[1] + forward[1] * tan_half_y,
+            -up[2] + forward[2] * tan_half_y,
+        ],
+        pos,
+        0.0,
+    ) else {
+        return invalid;
+    };
+    UpstreamFrustumState {
+        valid: 1,
+        _pad: 0,
+        frame_epoch,
+        planes: [p_left, p_right, p_bottom, p_top, p_near, p_far],
+        cam_pos: pos,
+        max_dist: far,
+    }
+}
+
+fn publish_upstream_frustum(base: usize, frame_epoch: u64) {
+    let Some(v) = UPSTREAM_VIEWPORTS.get() else {
+        return;
+    };
+    // SAFETY: mirrors `apps/larp/src/hooks.rs::camera()` using the exact verified
+    // `larp_game::hooks::Viewports` offsets for retail 1.0.2.1.
+    let state = unsafe {
+        let block = larp_loader::current_title_tls_block();
+        if block == 0 {
+            return;
+        }
+        let flags = ((block + v.thread_flags) as *const u32).read_unaligned();
+        let index =
+            ((base + v.index[usize::from(flags & v.thread_mask != 0)]) as *const i32).read_volatile();
+        if !(0..16).contains(&index) {
+            return;
+        }
+        let record = base + v.table + index as usize * v.record;
+        let matrix = ((record + v.camera) as *const [[f32; 4]; 4]).read_volatile();
+        let [near, far, fov_degrees, aspect] =
+            ((record + v.perspective) as *const [f32; 4]).read_volatile();
+        extract_frustum_from_camera(matrix, near, far, fov_degrees, aspect, frame_epoch)
+    };
+    if state.valid != 0 {
+        unsafe { larp_rt_soa_set_frustum(&state) };
+    }
+}
+
+fn record_upstream_bucket_exit(
+    base: usize,
+    bidx: usize,
+    total: u32,
+    pre_d918: u16,
+    pre_647e: u16,
+    pre_644c: u32,
+    verify_on: bool,
+) {
+    let (post_d918, post_647e, post_644c) = unsafe {
+        (
+            ((base + BSS_D918) as *const u16).read(),
+            ((base + BSS_647E) as *const u16).read(),
+            ((base + BSS_644C) as *const u32).read(),
+        )
+    };
+    let d918_delta = post_d918.saturating_sub(pre_d918);
+    let c647e_delta = post_647e.saturating_sub(pre_647e);
+    let c644c_delta = post_644c.saturating_sub(pre_644c);
+    if verify_on && bidx == 0 {
+        let epoch = UPSTREAM_FRAME_EPOCH.load(Ordering::Relaxed);
+        let mut h = 0x9E37_79B9_7F4A_7C15u64 ^ u64::from(total);
+        h = (h ^ u64::from(d918_delta)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h = (h ^ u64::from(c647e_delta)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^= u64::from(c644c_delta);
+        unsafe { larp_rt_soa_verify_serial(epoch, total, h) };
+    }
+}
+
+/// Snapshot entry tracked by [`UpstreamMutationBatcher`] to emit delta-only
+/// `SceneMutation` batches without re-walking static world geometry every frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(dead_code)]
+struct UpstreamSnapshotEntry {
+    entity_key: u64,
+    aabb_min: [f32; 3],
+    aabb_max: [f32; 3],
+    row0: [f32; 4],
+    row1: [f32; 4],
+    row2: [f32; 4],
+    blas_gpu_va: u64,
+    instance_id_mask: u32,
+    flags_sbt: u32,
+    copy_offset: u32,
+}
+
+/// Zero-lock retained snapshot differ producing minimal `Spawn` /
+/// `UpdateTransform` / `UpdateLodBlas` / `DestroyByKey` batches for `larp-gpu`.
+#[derive(Default)]
+#[allow(dead_code)]
+struct UpstreamMutationBatcher {
+    prev: std::collections::HashMap<u64, UpstreamSnapshotEntry>,
+    seen: std::collections::HashSet<u64>,
+    staged: Vec<UpstreamEntityMutation>,
+}
+
+#[allow(dead_code)]
+impl UpstreamMutationBatcher {
+    fn diff_frame(&mut self, current: &[UpstreamSnapshotEntry], frame_epoch: u64) -> &[UpstreamEntityMutation] {
+        self.staged.clear();
+        self.seen.clear();
+        for cur in current {
+            if cur.entity_key == 0 {
+                continue;
+            }
+            self.seen.insert(cur.entity_key);
+            match self.prev.get(&cur.entity_key).copied() {
+                None => {
+                    self.staged.push(UpstreamEntityMutation {
+                        kind: UPSTREAM_MUT_SPAWN,
+                        entity_key: cur.entity_key,
+                        aabb_min: cur.aabb_min,
+                        aabb_max: cur.aabb_max,
+                        row0: cur.row0,
+                        row1: cur.row1,
+                        row2: cur.row2,
+                        blas_gpu_va: cur.blas_gpu_va,
+                        instance_id_mask: cur.instance_id_mask,
+                        flags_sbt: cur.flags_sbt,
+                        copy_offset: cur.copy_offset,
+                        frame_epoch,
+                        ..Default::default()
+                    });
+                    self.prev.insert(cur.entity_key, *cur);
+                }
+                Some(old) => {
+                    let xform_changed = old.row0 != cur.row0
+                        || old.row1 != cur.row1
+                        || old.row2 != cur.row2
+                        || old.aabb_min != cur.aabb_min
+                        || old.aabb_max != cur.aabb_max;
+                    if xform_changed {
+                        self.staged.push(UpstreamEntityMutation {
+                            kind: UPSTREAM_MUT_UPDATE_TRANSFORM,
+                            entity_key: cur.entity_key,
+                            aabb_min: cur.aabb_min,
+                            aabb_max: cur.aabb_max,
+                            row0: cur.row0,
+                            row1: cur.row1,
+                            row2: cur.row2,
+                            frame_epoch,
+                            ..Default::default()
+                        });
+                    }
+                    let mut mask = 0u32;
+                    if old.instance_id_mask != cur.instance_id_mask {
+                        mask |= UPSTREAM_LOD_HAS_ID_MASK;
+                    }
+                    if old.flags_sbt != cur.flags_sbt {
+                        mask |= UPSTREAM_LOD_HAS_FLAGS_SBT;
+                    }
+                    if old.copy_offset != cur.copy_offset {
+                        mask |= UPSTREAM_LOD_HAS_COPY_OFFSET;
+                    }
+                    if old.blas_gpu_va != cur.blas_gpu_va || mask != 0 {
+                        self.staged.push(UpstreamEntityMutation {
+                            kind: UPSTREAM_MUT_UPDATE_LOD_BLAS,
+                            update_mask: mask,
+                            entity_key: cur.entity_key,
+                            blas_gpu_va: cur.blas_gpu_va,
+                            instance_id_mask: cur.instance_id_mask,
+                            flags_sbt: cur.flags_sbt,
+                            copy_offset: cur.copy_offset,
+                            frame_epoch,
+                            ..Default::default()
+                        });
+                    }
+                    if xform_changed || old.blas_gpu_va != cur.blas_gpu_va || mask != 0 {
+                        self.prev.insert(cur.entity_key, *cur);
+                    }
+                }
+            }
+        }
+        let removed: Vec<u64> = self
+            .prev
+            .keys()
+            .copied()
+            .filter(|k| !self.seen.contains(k))
+            .collect();
+        for key in removed {
+            self.prev.remove(&key);
+            self.staged.push(UpstreamEntityMutation {
+                kind: UPSTREAM_MUT_DESTROY_BY_KEY,
+                entity_key: key,
+                frame_epoch,
+                ..Default::default()
+            });
+        }
+        &self.staged
+    }
+
+    fn flush(&self, frame_epoch: u64) {
+        if !self.staged.is_empty() {
+            unsafe {
+                larp_rt_soa_submit_mutations(self.staged.as_ptr(), self.staged.len(), frame_epoch);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod upstream_soa_tests {
+    use super::*;
+
+    #[test]
+    fn upstream_frustum_extraction_matches_camera_basis_and_rejects_invalid() {
+        // Identity camera at origin looking along -Z (`back = +Z`, `forward = -Z`).
+        let mat = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let f = extract_frustum_from_camera(mat, 1.0, 100.0, 90.0, 16.0 / 9.0, 42);
+        assert_eq!(f.valid, 1);
+        assert_eq!(f.frame_epoch, 42);
+        assert_eq!(f.cam_pos, [0.0, 0.0, 0.0]);
+        assert_eq!(f.max_dist, 100.0);
+
+        let inside = |p: [f32; 3]| {
+            f.planes
+                .iter()
+                .all(|pl| pl[0] * p[0] + pl[1] * p[1] + pl[2] * p[2] + pl[3] >= 0.0)
+        };
+        assert!(inside([0.0, 0.0, -10.0]));
+        assert!(!inside([0.0, 0.0, -0.5])); // behind near (z = -1)
+        assert!(!inside([0.0, 0.0, -105.0])); // beyond far (z = -100)
+        assert!(!inside([0.0, 11.0, -10.0])); // above top (90 deg fov => y_max = 10 at z = -10)
+        assert!(inside([0.0, 9.5, -10.0]));
+        assert!(!inside([19.0, 0.0, -10.0])); // outside right (x_max = 10 * 16/9 = 17.78)
+        assert!(inside([17.0, 0.0, -10.0]));
+
+        // Rejects degenerate / NaN perspective inputs.
+        assert_eq!(extract_frustum_from_camera(mat, 10.0, 5.0, 90.0, 1.5, 1).valid, 0);
+        assert_eq!(extract_frustum_from_camera(mat, 1.0, f32::NAN, 90.0, 1.5, 1).valid, 0);
+        assert_eq!(extract_frustum_from_camera(mat, 1.0, 100.0, 0.0, 1.5, 1).valid, 0);
+    }
+
+    #[test]
+    fn upstream_mutation_batcher_emits_minimal_deltas() {
+        let mut batcher = UpstreamMutationBatcher::default();
+        let e1 = UpstreamSnapshotEntry {
+            entity_key: 1,
+            aabb_min: [-1.0; 3],
+            aabb_max: [1.0; 3],
+            row0: [1.0, 0.0, 0.0, 0.0],
+            row1: [0.0, 1.0, 0.0, 0.0],
+            row2: [0.0, 0.0, 1.0, 0.0],
+            blas_gpu_va: 0x1000,
+            instance_id_mask: 0xFF00_0001,
+            flags_sbt: 0x0100_0000,
+            copy_offset: 16,
+        };
+        let mut e2 = e1;
+        e2.entity_key = 2;
+        e2.blas_gpu_va = 0x2000;
+
+        // Frame 1: 2 spawns.
+        let m1 = batcher.diff_frame(&[e1, e2], 1);
+        assert_eq!(m1.len(), 2);
+        assert_eq!(m1[0].kind, UPSTREAM_MUT_SPAWN);
+        assert_eq!(m1[1].kind, UPSTREAM_MUT_SPAWN);
+
+        // Frame 2: identical => 0 mutations (static geometry not re-walked!).
+        assert!(batcher.diff_frame(&[e1, e2], 2).is_empty());
+
+        // Frame 3: move e1, swap LOD/mask on e2.
+        let mut e1_moved = e1;
+        e1_moved.row0[3] = 5.0;
+        let mut e2_lod = e2;
+        e2_lod.blas_gpu_va = 0x3000;
+        e2_lod.instance_id_mask = 0x7F00_0002;
+        let m3 = batcher.diff_frame(&[e1_moved, e2_lod], 3);
+        assert_eq!(m3.len(), 2);
+        assert_eq!(m3[0].kind, UPSTREAM_MUT_UPDATE_TRANSFORM);
+        assert_eq!(m3[0].entity_key, 1);
+        assert_eq!(m3[1].kind, UPSTREAM_MUT_UPDATE_LOD_BLAS);
+        assert_eq!(m3[1].entity_key, 2);
+        assert_eq!(m3[1].update_mask, UPSTREAM_LOD_HAS_ID_MASK);
+
+        // Frame 4: remove e1 => 1 destroy.
+        let m4 = batcher.diff_frame(&[e2_lod], 4);
+        assert_eq!(m4.len(), 1);
+        assert_eq!(m4[0].kind, UPSTREAM_MUT_DESTROY_BY_KEY);
+        assert_eq!(m4[0].entity_key, 1);
+    }
 }
