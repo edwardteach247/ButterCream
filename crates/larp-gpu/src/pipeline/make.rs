@@ -3192,6 +3192,7 @@ fn preload_cache_end() {
 }
 
 fn finish_warm_hold() {
+    let _ = HOLD_ENDED.set(Instant::now());
     preload_cache_end();
     HOLD.store(false, Ordering::Release);
     wake_workers_after_hold();
@@ -3435,6 +3436,7 @@ fn listed() {
         let mut sibling_candidates: Vec<([u8; 16], Arc<Pending>)> = Vec::new();
         let mut kept_resident_total = used_exact.len();
         let mut siblings_promoted = 0usize;
+        let record_families = family_index::enabled();
         let [mut total_listed, mut queued, mut variants, mut without_shader] = [0u64; 4];
         super::created::prepare_list(|listed| {
             total_listed += 1;
@@ -3450,6 +3452,9 @@ fn listed() {
             let is_graphics = raw_shaders.len() > 1 || raw_shaders.first().is_some_and(|s| s.0 != "compute");
             let sig = promote_siblings.then(|| shader_set_sig_raw(raw_shaders));
             let p = shared(Pending::new(shaders, listed.graphics()));
+            if record_families && is_graphics && p.graphics.is_some() {
+                family_index::record(&p);
+            }
             if let Some(sig) = sig
                 && is_graphics
             {
@@ -3916,6 +3921,169 @@ pub(crate) fn render_phases_ready() -> bool {
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
 
+/// Moment startup warmup hold ended ([`finish_warm_hold`]), used by `W14E-3`
+/// (`62-linkoarts 1bed0fa64`) to log once per minute while stalled at the start screen.
+static HOLD_ENDED: OnceLock<Instant> = OnceLock::new();
+
+/// Returns the whole-minute count to log when the title stays on its start screen
+/// `since_ready` after warmup finished (`62-linkoarts 1bed0fa64`, GPL-3.0-or-later).
+fn start_screen_line(since_ready: Duration, said: u64) -> Option<u64> {
+    let minutes = since_ready.as_secs() / 60;
+    (minutes > said).then_some(minutes)
+}
+
+/// Returns whether post-warmup DXIL/container shedding is enabled
+/// (`LARP_SHED_DXIL`, default ON; `0|off|false|no` disables for A/B commit testing).
+fn shed_dxil_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_SHED_DXIL").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        )
+    })
+}
+
+/// Clean-room bounded VS-digest pipeline family index (`90-blackwall-core 33c4125`,
+/// `W14C-12`): files up to 64 sibling graphics PSOs per vertex shader digest so
+/// the first accepted `REQUESTED` submit pre-requests cached-blob siblings.
+/// Gated by `LARP_PSO_FAMILY_PREFETCH` (default ON; `0|off|false|no` disables).
+mod family_index {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock, Weak};
+
+    use super::{Pending, Shader};
+    use crate::host::FastMap;
+
+    pub(super) const MAX_SIBLINGS: usize = 64;
+
+    pub(super) struct FamilyIndex {
+        by_vs: FastMap<u64, FamilyBucket>,
+        max_siblings: usize,
+        pub(super) hits: u64,
+        pub(super) cap_spilled: u64,
+    }
+
+    struct FamilyBucket {
+        entries: Vec<Weak<Pending>>,
+        prefetched: bool,
+    }
+
+    impl FamilyIndex {
+        pub(super) fn new(max_siblings: usize) -> Self {
+            Self {
+                by_vs: FastMap::default(),
+                max_siblings,
+                hits: 0,
+                cap_spilled: 0,
+            }
+        }
+
+        pub(super) fn record(&mut self, vs_hash: u64, p: &std::sync::Arc<Pending>) -> bool {
+            if vs_hash == 0 {
+                return false;
+            }
+            let bucket = self.by_vs.entry(vs_hash).or_insert_with(|| FamilyBucket {
+                entries: Vec::new(),
+                prefetched: false,
+            });
+            let target = std::sync::Arc::as_ptr(p);
+            if bucket.entries.iter().any(|w| w.as_ptr() == target) {
+                return false;
+            }
+            if bucket.entries.len() >= self.max_siblings {
+                self.cap_spilled += 1;
+                return false;
+            }
+            bucket.entries.push(std::sync::Arc::downgrade(p));
+            true
+        }
+
+        pub(super) fn take_siblings(&mut self, vs_hash: u64, trigger: &Pending) -> Vec<std::sync::Arc<Pending>> {
+            if vs_hash == 0 {
+                return Vec::new();
+            }
+            let Some(bucket) = self.by_vs.get_mut(&vs_hash) else {
+                return Vec::new();
+            };
+            if bucket.prefetched {
+                return Vec::new();
+            }
+            bucket.prefetched = true;
+            self.hits += 1;
+            let trigger_ptr = std::ptr::from_ref(trigger);
+            let mut out = Vec::with_capacity(bucket.entries.len());
+            for weak in &bucket.entries {
+                if let Some(sib) = weak.upgrade()
+                    && !std::ptr::eq(std::sync::Arc::as_ptr(&sib), trigger_ptr)
+                {
+                    out.push(sib);
+                }
+            }
+            out
+        }
+    }
+
+    static INDEX: OnceLock<Mutex<FamilyIndex>> = OnceLock::new();
+    static FAMILY_QUEUED: AtomicU64 = AtomicU64::new(0);
+    static FAMILY_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            !matches!(
+                std::env::var("LARP_PSO_FAMILY_PREFETCH").ok().as_deref().map(str::trim),
+                Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+            )
+        })
+    }
+
+    pub(super) fn vertex_hash(shaders: &[std::sync::Arc<Shader>]) -> u64 {
+        shaders
+            .iter()
+            .find(|s| s.stage == "vertex")
+            .and_then(|s| u64::from_str_radix(&s.hash, 16).ok())
+            .unwrap_or(0)
+    }
+
+    pub(super) fn record(p: &std::sync::Arc<Pending>) {
+        let vs = vertex_hash(&p.shaders);
+        if vs == 0 {
+            return;
+        }
+        let idx = INDEX.get_or_init(|| Mutex::new(FamilyIndex::new(MAX_SIBLINGS)));
+        idx.lock().unwrap_or_else(|e| e.into_inner()).record(vs, p);
+    }
+
+    pub(super) fn on_requested(p: &Pending) {
+        if !enabled()
+            || super::OFFLINE_PRECOMPILE.load(Ordering::Relaxed)
+            || crate::host::available_physical_ram().is_some_and(|avail| avail < 3 << 30)
+        {
+            return;
+        }
+        let vs = vertex_hash(&p.shaders);
+        if vs == 0 {
+            return;
+        }
+        let Some(idx) = INDEX.get() else {
+            return;
+        };
+        let siblings = idx.lock().unwrap_or_else(|e| e.into_inner()).take_siblings(vs, p);
+        if siblings.is_empty() {
+            return;
+        }
+        let (queued, refused) = super::queue_family_siblings(&siblings);
+        if queued > 0 {
+            let total = FAMILY_QUEUED.fetch_add(queued, Ordering::Relaxed) + queued;
+            tracing::trace!(vs = format_args!("{vs:016x}"), queued, refused, total, "pipelines: family sibling prefetch");
+        }
+        if refused > 0 {
+            FAMILY_REFUSED.fetch_add(refused, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Returns when no pipeline is queued or being made: called on the
 /// title's thread where the title itself waits for all its pipeline jobs,
 /// at the end of the routine that builds its render phases
@@ -4312,8 +4480,18 @@ fn progress() {
         let mut commit_checked_at: Option<Instant> = None;
         let mut was_commit_paused = false;
         let mut last_pause_evict: Option<Instant> = None;
+        let mut start_screen_said = 0u64;
         let mut wake_seq = 0u64;
         loop {
+            if let Some(ready) = HOLD_ENDED.get().filter(|_| !PHASES_DONE.load(Ordering::Relaxed))
+                && let Some(minutes) = start_screen_line(ready.elapsed(), start_screen_said)
+            {
+                start_screen_said = minutes;
+                tracing::info!(
+                    minutes,
+                    "pipelines: all made {minutes} min ago; the title is still at its start screen, waiting for a key (Enter, A or a click), not loading"
+                );
+            }
             if commit_checked_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
                 let now = Instant::now();
                 commit_checked_at = Some(now);
@@ -5140,7 +5318,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
         return;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(new) = queue.push(p, priority) {
+    let accepted = if let Some(new) = queue.push(p, priority) {
         let blob = has_blob(p);
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
@@ -5158,7 +5336,55 @@ fn start(p: &Arc<Pending>, priority: u8) {
             REQUESTED_AVAIL.notify_one();
         }
         AVAILABLE.notify_one();
+        new
+    } else {
+        false
+    };
+    drop(queue);
+    if priority == REQUESTED && accepted && !p.computes() {
+        family_index::on_requested(p);
     }
+}
+
+/// Queues cached-blob sibling PSOs discovered by [`family_index`] without
+/// recursing into [`family_index::on_requested`]. Returns `(queued, refused)`.
+fn queue_family_siblings(siblings: &[Arc<Pending>]) -> (u64, u64) {
+    let mut queued = 0u64;
+    let mut refused = 0u64;
+    let mut eligible: Vec<Arc<Pending>> = Vec::new();
+    for sib in siblings {
+        if sib.made.get().is_some()
+            || sib.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+            || is_bad_key(sib.key())
+            || crashed::is_listed(sib.key())
+            || super::skipped_shader(&sib.shaders).is_some()
+            || !has_blob(sib)
+        {
+            refused += 1;
+            continue;
+        }
+        eligible.push(Arc::clone(sib));
+    }
+    if eligible.is_empty() {
+        return (0, refused);
+    }
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    for sib in &eligible {
+        if let Some(true) = queue.push(sib, REQUESTED) {
+            queued += 1;
+            WARMED_QUEUED.fetch_add(1, Ordering::Relaxed);
+        } else {
+            refused += 1;
+        }
+    }
+    if queued > 0 {
+        let prev = WAITING.fetch_add(queued, Ordering::Relaxed);
+        PEAK.fetch_max(prev + queued, Ordering::Relaxed);
+        URGENT_BLOB.notify_all();
+        REQUESTED_AVAIL.notify_all();
+        AVAILABLE.notify_all();
+    }
+    (queued, refused)
 }
 
 /// Queues a batch of `QUEUED` pipelines under a single `QUEUE` lock +
@@ -5917,6 +6143,9 @@ fn should_evict_while_commit_paused(
 /// Runs `super::evict_disk_backed()` off-thread at below-normal priority,
 /// ensuring at most one eviction scan runs at a time.
 fn spawn_evict_disk_backed() {
+    if !shed_dxil_enabled() {
+        return;
+    }
     static EVICT_RUNNING: AtomicBool = AtomicBool::new(false);
     if EVICT_RUNNING.swap(true, Ordering::AcqRel) {
         return;
@@ -7900,5 +8129,45 @@ mod tests {
             pure_rt_water_action(true, PureRtWaterRole::None, Some(2), true),
             PureRtWaterAction::PassThrough
         );
+    }
+
+    #[test]
+    fn the_start_screen_is_said_once_a_whole_minute() {
+        let s = Duration::from_secs;
+        assert_eq!(start_screen_line(s(59), 0), None);
+        assert_eq!(start_screen_line(s(60), 0), Some(1));
+        assert_eq!(start_screen_line(s(61), 1), None);
+        assert_eq!(start_screen_line(s(125), 1), Some(2));
+        assert_eq!(start_screen_line(s(16 * 60 + 5), 2), Some(16));
+        assert_eq!(start_screen_line(s(16 * 60 + 30), 16), None);
+    }
+
+    #[test]
+    fn family_index_dedups_caps_at_64_and_prefetches_once() {
+        let mut idx = family_index::FamilyIndex::new(family_index::MAX_SIBLINGS);
+        let vs = test_shader("vertex", "0123456789abcdef");
+        let make = |tag: &str| Arc::new(Pending::new(vec![vs.clone(), test_shader("pixel", tag)], None));
+        let first = make("p0");
+        assert!(!idx.record(0, &first));
+        assert!(idx.record(0x1234, &first));
+        assert!(!idx.record(0x1234, &first));
+        let mut keep = vec![first.clone()];
+        for i in 1..family_index::MAX_SIBLINGS {
+            let sib = make(&format!("p{i}"));
+            assert!(idx.record(0x1234, &sib));
+            keep.push(sib);
+        }
+        // 65th sibling is dropped and counted in cap_spilled.
+        let spill = make("spill");
+        assert!(!idx.record(0x1234, &spill));
+        assert_eq!(idx.cap_spilled, 1);
+
+        // First trigger returns all 63 other live siblings; second trigger returns empty.
+        let taken = idx.take_siblings(0x1234, &first);
+        assert_eq!(taken.len(), family_index::MAX_SIBLINGS - 1);
+        assert!(taken.iter().all(|s| !Arc::ptr_eq(s, &first)));
+        assert_eq!(idx.hits, 1);
+        assert!(idx.take_siblings(0x1234, &first).is_empty());
+        assert_eq!(idx.hits, 1);
     }
 }

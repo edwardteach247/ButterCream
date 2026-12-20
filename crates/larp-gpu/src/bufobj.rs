@@ -779,9 +779,10 @@ pub(crate) fn write_early() -> bool {
 
 #[inline]
 pub(crate) fn shader_writable(at: usize, len: usize) {
-    if ANY.load(Relaxed) && write_early() {
-        leave_over(at, len, Leave::ShaderWrites);
+    if len == 0 || !ANY.load(Relaxed) || !write_early() {
+        return;
     }
+    leave_over(at, len, Leave::ShaderWrites);
 }
 
 /// Evicts uploaded buffer objects overlapping `[address, address + len)` before

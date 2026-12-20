@@ -298,10 +298,11 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
-    /// Per-4KiB-page 256-bit fingerprints of the last full/partial upload for
-    /// non-direct buffer objects (`LARP_OBJECT_PAGES`, `17-revive` `d64150f` /
-    /// `30-port-gellhorn` `44c001c`, GPL-3.0).
-    sent: Mutex<Option<Vec<[u64; 4]>>>,
+    /// Per-4KiB-page checksums/fingerprints of the last upload for non-direct
+    /// buffer objects (`W14C-1` `37-legend 850a781`+`69404f4` CRC-32 + 4x
+    /// interleaved CRC-32C under `LARP_SHADOW_CRC_SKIP`, or legacy multiply-rotate
+    /// `LARP_OBJECT_PAGES` when `LARP_SHADOW_CRC_SKIP=0`).
+    sent: Mutex<SentPages>,
     /// Per 2 MiB chunk (`cold_skip::CHUNK_PAGES`) from `start`: last journal
     /// mark seen when a walk left every page fresh.
     verified: Mutex<Vec<u64>>,
@@ -3618,6 +3619,19 @@ impl Shadow {
         self.uploaded.as_ref()
     }
 
+    /// Soundness guard (`37-legend 69404f4`, GPL-3.0-or-later): shaders can reach
+    /// this copy by title address through `crate::memory`'s directory from now on.
+    /// Any store through the directory is counted but not declared, so leaving out
+    /// unchanged pages on later uploads could leave the shader's bytes standing.
+    /// Transitions this copy to permanent whole uploads under `self.sent`'s lock
+    /// (waiting for any in-flight page-diff read to finish and queue ahead of the
+    /// shader store). Coordinator follow-up: invoke from `memory.rs:444` right when
+    /// assigning a copy number in the directory.
+    #[allow(dead_code)]
+    pub(crate) fn reached_by_address(&self) {
+        *self.sent.lock().unwrap_or_else(|e| e.into_inner()) = SentPages::Whole;
+    }
+
     /// An ask of `list` for `asked` bytes at `address` (by `ask`) of a copy
     /// whose card buffer is the layer's ([`Shadow::only_held`]): nothing to
     /// bring up to date; the copy, and with it its buffer, lives until the
@@ -3756,7 +3770,7 @@ impl Shadow {
             lines: None,
             _cl_mutexes: Align64,
             copied: Mutex::new(vec![0; pages as usize]),
-            sent: Mutex::new(None),
+            sent: Mutex::new(SentPages::Empty),
             verified: Mutex::new(vec![0; chunks]),
             clean_spans: Mutex::default(),
             pending: Mutex::default(),
@@ -9245,8 +9259,233 @@ fn direct_bufobj_upload(shadow: &Arc<Shadow>, why: Upload) {
     }
 }
 
-/// Page granularity for non-direct buffer-object partial uploads (`LARP_OBJECT_PAGES`).
+/// Page granularity for non-direct buffer-object partial uploads (`LARP_OBJECT_PAGES` / `LARP_SHADOW_CRC_SKIP`).
 const SENT_PAGE: usize = 4096;
+
+/// Per-copy upload diff state protected by `Shadow::sent` (lock order: `shadow.sent` -> `OWNED_SENDS`).
+enum SentPages {
+    Empty,
+    /// Legacy `LARP_OBJECT_PAGES` multiply-rotate fingerprints (`LARP_SHADOW_CRC_SKIP=0`).
+    Fingerprints(Vec<[u64; 4]>),
+    /// `W14C-1` (`37-legend 850a781`+`69404f4`): CRC-32 + 4x interleaved CRC-32C.
+    Crc(changed_crc::Last),
+    /// Permanent whole uploads after `Shadow::reached_by_address()` (`69404f4`).
+    Whole,
+}
+
+impl Default for SentPages {
+    fn default() -> Self {
+        Self::Empty
+    }
+}
+
+/// Whether `W14C-1` hardware-accelerated 4x interleaved CRC-32C + CRC-32 page-skip
+/// is active for non-direct buffer-object uploads (`LARP_SHADOW_CRC_SKIP`, default ON;
+/// `0|off|false|no` falls back to legacy `LARP_OBJECT_PAGES` fingerprints for A/B).
+#[inline(always)]
+fn shadow_crc_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_SHADOW_CRC_SKIP").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        )
+    })
+}
+
+/// Hardware-accelerated 4x interleaved CRC-32C (`_mm_crc32_u64` runtime SSE4.2,
+/// scalar Castagnoli fallback) + CRC-32 (`zlib_rs`) 16 KiB-step page diffing.
+/// Adapted from Legend[FAC] (`37-legend`, `fixafail`) commits `850a781` + `69404f4`
+/// (GPL-3.0-or-later).
+mod changed_crc {
+    use std::cell::RefCell;
+
+    const PAGE: usize = super::SENT_PAGE;
+    /// Title memory read step keeping working slices hot in L1/L2 (4 pages = 16 KiB).
+    pub(super) const STEP: usize = 4 * PAGE;
+
+    /// CRC-32 (IEEE) + four interleaved CRC-32C (Castagnoli) lanes over 8-byte words.
+    /// Any change within one 8-byte word is mathematically guaranteed detected
+    /// (`gcd(CRC-32, CRC-32C) = 1`); other changes collide with probability ~`2^-64`.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) struct Sum(u32, [u32; 4]);
+
+    /// Precomputed byte table for scalar CRC-32C (Castagnoli reversed poly `0x82F6_3B78`).
+    const CRC32C_TABLE: [u32; 256] = {
+        let mut table = [0u32; 256];
+        let mut i = 0usize;
+        while i < 256 {
+            let mut crc = i as u32;
+            let mut b = 0;
+            while b < 8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0x82F6_3B78 } else { crc >> 1 };
+                b += 1;
+            }
+            table[i] = crc;
+            i += 1;
+        }
+        table
+    };
+
+    #[inline(always)]
+    fn crc32c_u64_scalar(mut crc: u32, word: u64) -> u32 {
+        let bytes = word.to_le_bytes();
+        let mut i = 0;
+        while i < 8 {
+            crc = (crc >> 8) ^ CRC32C_TABLE[((crc ^ u32::from(bytes[i])) & 0xFF) as usize];
+            i += 1;
+        }
+        crc
+    }
+
+    pub(super) fn lanes_scalar(page: &[u8]) -> [u32; 4] {
+        let mut lanes = [!0u32; 4];
+        let (rounds, rest) = page.as_chunks::<32>();
+        for round in rounds {
+            for (lane, word) in lanes.iter_mut().zip(round.as_chunks::<8>().0) {
+                *lane = crc32c_u64_scalar(*lane, u64::from_le_bytes(*word));
+            }
+        }
+        for (lane, part) in lanes.iter_mut().zip(rest.chunks(8)) {
+            let mut word = [0u8; 8];
+            word[..part.len()].copy_from_slice(part);
+            *lane = crc32c_u64_scalar(*lane, u64::from_le_bytes(word));
+        }
+        lanes
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "sse4.2")]
+    pub(super) unsafe fn lanes_sse42(page: &[u8]) -> [u32; 4] {
+        use std::arch::x86_64::_mm_crc32_u64;
+        let mut lanes = [u64::from(!0u32); 4];
+        let (rounds, rest) = page.as_chunks::<32>();
+        for round in rounds {
+            for (lane, word) in lanes.iter_mut().zip(round.as_chunks::<8>().0) {
+                *lane = _mm_crc32_u64(*lane, u64::from_le_bytes(*word));
+            }
+        }
+        for (lane, part) in lanes.iter_mut().zip(rest.chunks(8)) {
+            let mut word = [0u8; 8];
+            word[..part.len()].copy_from_slice(part);
+            *lane = _mm_crc32_u64(*lane, u64::from_le_bytes(word));
+        }
+        lanes.map(|lane| lane as u32)
+    }
+
+    #[inline(always)]
+    fn has_sse42() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            static HAS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+            match HAS.load(std::sync::atomic::Ordering::Relaxed) {
+                2 => true,
+                1 => false,
+                _ => {
+                    let yes = std::arch::is_x86_feature_detected!("sse4.2");
+                    HAS.store(if yes { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+                    yes
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    }
+
+    impl Sum {
+        #[inline]
+        pub(super) fn of(page: &[u8]) -> Sum {
+            let crc32 = zlib_rs::crc32::crc32(0, page);
+            #[cfg(target_arch = "x86_64")]
+            let lanes = if has_sse42() {
+                // SAFETY: runtime-verified SSE4.2 support.
+                unsafe { lanes_sse42(page) }
+            } else {
+                lanes_scalar(page)
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let lanes = lanes_scalar(page);
+            Sum(crc32, lanes)
+        }
+    }
+
+    /// Per-buffer CRC-32 + 4x CRC-32C page sums kept from the second write on.
+    #[derive(Default)]
+    pub(super) struct Last {
+        sums: Vec<Sum>,
+    }
+
+    pub(super) struct Diff {
+        pub(super) runs: Vec<(u64, u64)>,
+        pub(super) bytes: Vec<u8>,
+        pub(super) prev_sums: Vec<Sum>,
+        pub(super) next_sums: Vec<Sum>,
+    }
+
+    impl Last {
+        /// Reads `[0, len)` in 16 KiB steps via `read` using a TLS scratch buffer
+        /// and returns coalesced `(at, len)` changed runs plus their bytes.
+        /// Leaves `self.sums` empty if `read` panics; caller commits `next_sums`
+        /// only after copying into upload staging succeeds (restoring `prev_sums`
+        /// on retry).
+        pub(super) fn diff_chunks(&mut self, len: usize, mut read: impl FnMut(usize, &mut [u8])) -> Diff {
+            let mut prev_sums = std::mem::take(&mut self.sums);
+            if prev_sums.len() != len.div_ceil(PAGE) {
+                prev_sums.clear();
+            }
+            let known = !prev_sums.is_empty();
+            let mut next_sums = if known {
+                prev_sums.clone()
+            } else {
+                Vec::with_capacity(len.div_ceil(PAGE))
+            };
+            let mut runs: Vec<(u64, u64)> = Vec::new();
+            let mut bytes: Vec<u8> = Vec::new();
+            thread_local! {
+                static NOW: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+            }
+            NOW.with_borrow_mut(|now| {
+                now.resize(STEP, 0);
+                for at in (0..len).step_by(STEP) {
+                    let take = STEP.min(len - at);
+                    let chunk = &mut now[..take];
+                    read(at, chunk);
+                    for (j, page) in chunk.chunks(PAGE).enumerate() {
+                        let page_at = at + j * PAGE;
+                        let page_idx = at / PAGE + j;
+                        let sum = Sum::of(page);
+                        if known && sum == prev_sums[page_idx] {
+                            continue;
+                        }
+                        if known {
+                            next_sums[page_idx] = sum;
+                        } else {
+                            next_sums.push(sum);
+                        }
+                        match runs.last_mut() {
+                            Some((from, rlen)) if *from + *rlen == page_at as u64 => {
+                                *rlen += page.len() as u64;
+                            }
+                            _ => runs.push((page_at as u64, page.len() as u64)),
+                        }
+                        bytes.extend_from_slice(page);
+                    }
+                }
+            });
+            Diff { runs, bytes, prev_sums, next_sums }
+        }
+
+        pub(super) fn commit(&mut self, next_sums: Vec<Sum>) {
+            self.sums = next_sums;
+        }
+
+        pub(super) fn rollback(&mut self, prev_sums: Vec<Sum>) {
+            self.sums = prev_sums;
+        }
+    }
+}
 
 /// Whether per-4KiB-page fingerprinting skips unchanged pages on non-direct
 /// buffer-object close uploads (`LARP_OBJECT_PAGES`, default ON outside
@@ -9547,8 +9786,88 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
         }
         // Strict lock order: `shadow.sent` before `OWNED_SENDS` (never nested with `direct_lock`).
         let mut sent_guard = by_pages.then(|| shadow.sent.lock().unwrap_or_else(|e| e.into_inner()));
+        let use_crc = shadow_crc_skip();
         if let Some(ref mut guard) = sent_guard
-            && let Some(prints) = guard.as_mut()
+            && !matches!(**guard, SentPages::Whole)
+            && use_crc
+        {
+            if matches!(**guard, SentPages::Empty | SentPages::Fingerprints(_)) {
+                **guard = SentPages::Crc(changed_crc::Last::default());
+            }
+            let SentPages::Crc(last) = &mut **guard else { unreachable!() };
+            let diff = last.diff_chunks(shadow.len as usize, |at, dst| {
+                if !crate::host::read_title((shadow.start + at as u64) as *const u8, dst) {
+                    dst.fill(0);
+                }
+            });
+            if diff.runs.is_empty() {
+                last.commit(diff.next_sums);
+                if let Some(object) = &shadow.uploaded {
+                    crate::bufobj::sent(object, crate::bufobj::Sent::Close, &[]);
+                }
+                drop(sent_guard);
+                drop(made);
+                return;
+            }
+            let total = diff.bytes.len() as u64;
+            let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+            match sends.staging.cut_from(total, &mut made) {
+                Ok(piece) => {
+                    let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+                    let epoch = sends.epoch;
+                    let mut from = 0u64;
+                    for (i, &(at, len)) in diff.runs.iter().enumerate() {
+                        if i > 0 {
+                            sends.staging.shared(arena);
+                        }
+                        sends.sends.push(OwnedSend {
+                            copy: shadow.clone(),
+                            upload: upload.clone(),
+                            offset: offset + from,
+                            at,
+                            len,
+                            tail: 0,
+                            arena,
+                            zero_buf: false,
+                        });
+                        from += len;
+                    }
+                    OWNED_IN_FLIGHT[epoch].fetch_add(1, Ordering::AcqRel);
+                    OWNED_WAITING.store(true, Ordering::Release);
+                    drop(sends);
+                    let _flight = OwnedFlightGuard(epoch);
+                    // SAFETY: `piece` holds `total == diff.bytes.len()` bytes of mapped upload memory;
+                    // `OwnedFlightGuard` keeps `owned_sends()` from submitting until this copy finishes.
+                    unsafe {
+                        copy_to_wc(diff.bytes.as_ptr(), data, diff.bytes.len());
+                    }
+                    drop(_flight);
+                    last.commit(diff.next_sums);
+                    if let Some(object) = &shadow.uploaded {
+                        crate::bufobj::sent(object, crate::bufobj::Sent::Close, &diff.bytes);
+                    }
+                    drop(sent_guard);
+                    drop(made);
+                    return;
+                }
+                Err(want) => {
+                    last.rollback(diff.prev_sums);
+                    drop(sends);
+                    drop(sent_guard);
+                    drop(made.take());
+                    match want.make() {
+                        Some(m) => made = Some(m),
+                        None => {
+                            no_upload(shadow);
+                            return;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(ref mut guard) = sent_guard
+            && let SentPages::Fingerprints(prints) = &mut **guard
         {
             let (runs, bytes, updates) = changed_pages(shadow, prints);
             if runs.is_empty() {
@@ -9630,7 +9949,10 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                 // Drop `OWNED_SENDS` IMMEDIATELY after reserving the upload slot so `larp-submit`
                 // and sibling uploaders never wait on `read_title` / WC memcpy / hashing!
                 drop(sends);
-                fill_owned_upload(epoch, data, shadow, why, copy_len, sent_guard.as_deref_mut());
+                let legacy_seed = sent_guard
+                    .as_deref_mut()
+                    .filter(|s| !use_crc && !matches!(**s, SentPages::Whole));
+                fill_owned_upload(epoch, data, shadow, why, copy_len, legacy_seed);
                 #[cfg(not(feature = "diagnostics"))]
                 if let Some(next_watch) = fallback_watch_update {
                     shadow.watch_since.store(next_watch, Ordering::Relaxed);
@@ -9726,7 +10048,7 @@ fn fill_owned_upload(
     shadow: &Arc<Shadow>,
     why: Upload,
     copy_len: u64,
-    sent: Option<&mut Option<Vec<[u64; 4]>>>,
+    sent: Option<&mut SentPages>,
 ) {
     let _flight = OwnedFlightGuard(epoch);
     let len = shadow.len;
@@ -9771,7 +10093,7 @@ fn fill_owned_upload(
                     copy_to_wc(beside.as_ptr(), into.as_mut_ptr(), beside.len());
                 }
                 drop(_flight);
-                *sent_slot = Some(beside.chunks(SENT_PAGE).map(fingerprint).collect());
+                *sent_slot = SentPages::Fingerprints(beside.chunks(SENT_PAGE).map(fingerprint).collect());
                 crate::bufobj::sent(object, why, &beside);
             } else {
                 if !crate::host::read_title(shadow.start as *const u8, into) {
@@ -14434,5 +14756,103 @@ mod shadow_dir_tests {
         assert!(super::loose(taken_start, taken_start + 1, true).is_none());
         super::unregister(0xC10A_0001, taken_start);
         assert!(crate::regions::untake(taken_start as usize).is_some());
+    }
+
+    #[test]
+    fn crc_skip_matches_bytes_detects_single_words_and_honors_whole() {
+        use super::changed_crc::{self, Last, STEP, Sum};
+        use super::SENT_PAGE as PAGE;
+
+        struct Rng(u64);
+        impl Rng {
+            fn below(&mut self, n: usize) -> usize {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                (self.0 % n as u64) as usize
+            }
+        }
+
+        let apply = |last: &mut Last, title: &[u8], card: &mut [u8]| -> Vec<(u64, u64)> {
+            let diff = last.diff_chunks(title.len(), |at, dst| dst.copy_from_slice(&title[at..at + dst.len()]));
+            let mut off = 0usize;
+            for &(at, rlen) in &diff.runs {
+                let n = rlen as usize;
+                card[at as usize..at as usize + n].copy_from_slice(&diff.bytes[off..off + n]);
+                off += n;
+            }
+            assert_eq!(off, diff.bytes.len());
+            last.commit(diff.next_sums);
+            diff.runs
+        };
+
+        // Randomized fuzz across partial, exact-step, and multi-step lengths.
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for len in [1, 100, PAGE, PAGE + 1, STEP - 1, STEP, STEP + PAGE + 7, 5 * STEP + 33] {
+            let (mut title, mut card, mut last) = (vec![7u8; len], vec![0u8; len], Last::default());
+            for round in 0..100 {
+                for _ in 0..rng.below(4) {
+                    let at = rng.below(len);
+                    let n = 1 + rng.below((len - at).min(9000));
+                    let byte = rng.below(256) as u8;
+                    title[at..at + n].fill(byte);
+                }
+                apply(&mut last, &title, &mut card);
+                assert_eq!(card, title, "len={len} round={round}");
+            }
+        }
+
+        // Single byte change sends only its page; neighbors coalesce across STEP boundary.
+        let len = 3 * STEP + PAGE + 100;
+        let (mut title, mut card, mut last) = (vec![1u8; len], vec![0u8; len], Last::default());
+        assert_eq!(apply(&mut last, &title, &mut card), vec![(0, len as u64)]);
+        assert_eq!(apply(&mut last, &title, &mut card), Vec::<(u64, u64)>::new());
+        for at in [0, PAGE - 1, PAGE, 2 * STEP + 5, len - 1] {
+            title[at] ^= 0x80;
+            let page = at / PAGE * PAGE;
+            assert_eq!(
+                apply(&mut last, &title, &mut card),
+                vec![(page as u64, (len - page).min(PAGE) as u64)],
+                "byte {at}"
+            );
+        }
+        for at in [STEP - 1, STEP, STEP + PAGE] {
+            title[at] = 9;
+        }
+        assert_eq!(apply(&mut last, &title, &mut card), vec![((STEP - PAGE) as u64, (3 * PAGE) as u64)]);
+        assert_eq!(card, title);
+
+        // SSE4.2 lanes match scalar Castagnoli fallback bit-for-bit across full & partial pages.
+        let mut page: Vec<u8> = (0..PAGE).map(|_| rng.below(256) as u8).collect();
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            for take in [1, 7, 8, 31, 32, 33, 127, 4095, PAGE] {
+                let hw = unsafe { changed_crc::lanes_sse42(&page[..take]) };
+                let sw = changed_crc::lanes_scalar(&page[..take]);
+                assert_eq!(hw, sw, "sse4.2 vs scalar mismatch len={take}");
+            }
+        }
+
+        // Every single bit flip and CRC generator-polynomial collision word is detected.
+        let was = Sum::of(&page);
+        for bit in 0..8 * PAGE {
+            page[bit / 8] ^= 1 << (bit % 8);
+            assert_ne!(Sum::of(&page), was, "bit {bit}");
+            page[bit / 8] ^= 1 << (bit % 8);
+        }
+        for poly in [0x1_04c1_1db7u64, 0x1_1edc_6f41u64] {
+            for word in (0..PAGE).step_by(8) {
+                for shift in 0..32 {
+                    let change = (poly << shift).reverse_bits().to_le_bytes();
+                    for (b, c) in page[word..word + 8].iter_mut().zip(change) {
+                        *b ^= c;
+                    }
+                    assert_ne!(Sum::of(&page), was, "poly {poly:#x} word {word} shift {shift}");
+                    for (b, c) in page[word..word + 8].iter_mut().zip(change) {
+                        *b ^= c;
+                    }
+                }
+            }
+        }
     }
 }
