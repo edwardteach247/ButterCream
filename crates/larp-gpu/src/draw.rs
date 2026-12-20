@@ -20332,6 +20332,84 @@ impl State {
         Some((alpha_res, alpha_tex, alpha_handle, sampler_clamp))
     }
 
+    /// Extracts optional per-pixel-shader CBV alpha-cutoff/UV parameters for OMM
+    /// capture (`V6-B3`), scanning promoted `SLOT_DIRECT_BASE` CBVs first and
+    /// performing zero guest memory reads when no CBV hint is registered for `ps`.
+    fn resolve_omm_ps_alpha_params(
+        &self,
+        ps: &crate::pipeline::host::Stage,
+        fallback_uv_offset: u32,
+        uv_elem_bytes: u32,
+        uv_stride: u32,
+    ) -> crate::rt::omm::AlphaMaterialParams {
+        use crate::rt::omm;
+
+        let ps_hash_lo = u64::from_str_radix(&ps.shader.hash, 16).unwrap_or(0);
+        if omm::cbv_alpha_hint(ps_hash_lo).is_none() {
+            return omm::extract_cbv_alpha_params(
+                ps_hash_lo,
+                &[],
+                fallback_uv_offset,
+                uv_elem_bytes,
+                uv_stride,
+            );
+        }
+        let mut bytes = [0u8; 256];
+        let mut n = 0usize;
+        // Prefer promoted `SLOT_DIRECT_BASE` CBV bindings when available.
+        let mut direct_bindings = Vec::with_capacity(ps.plan.direct.len());
+        for d in &ps.plan.direct {
+            let is_cbv = self
+                .graphics
+                .get(usize::from(d.table_param))
+                .and_then(|r| match r {
+                    Root::Table(table) => crate::descriptor::view(table + u64::from(d.entry) * 32),
+                    _ => None,
+                })
+                .is_some_and(|v| matches!(v, View::Constant(..)));
+            if is_cbv {
+                direct_bindings.push(omm::DirectRootBinding::from_direct_constant(*d, true));
+            }
+        }
+        let scan_plan = omm::collect_direct_base_scan_targets(&direct_bindings);
+        for b in &scan_plan.alpha_cbvs {
+            if let Some(&Root::Table(table_va)) = self.graphics.get(usize::from(b.table_param))
+                && let Some(View::Constant(addr, size)) =
+                    crate::descriptor::view(table_va + u64::from(b.entry) * 32)
+            {
+                let len = usize::try_from(size).unwrap_or(bytes.len()).min(bytes.len());
+                if len > 0 && crate::host::read_into(addr as *const u8, &mut bytes[..len]) {
+                    n = len;
+                    break;
+                }
+            }
+        }
+        if n == 0 {
+            let ps_t = ps.translated();
+            for u in &ps_t.used {
+                if u.root == RootType::Table
+                    && u.kind == ResourceType::Cbv
+                    && let Some(&Root::Table(table_va)) = self.graphics.get(usize::from(u.slot))
+                    && let Some(View::Constant(addr, size)) =
+                        crate::descriptor::view(table_va + u64::from(u.table_offset_dwords) * 4)
+                {
+                    let len = usize::try_from(size).unwrap_or(bytes.len()).min(bytes.len());
+                    if len > 0 && crate::host::read_into(addr as *const u8, &mut bytes[..len]) {
+                        n = len;
+                        break;
+                    }
+                }
+            }
+        }
+        omm::extract_cbv_alpha_params(
+            ps_hash_lo,
+            &bytes[..n],
+            fallback_uv_offset,
+            uv_elem_bytes,
+            uv_stride,
+        )
+    }
+
     /// `V5-B1` mesh-shader and bindless/vertexless foliage OMM capture: extracts
     /// geometry/vertex/index SRV buffer spans (root SRVs, named + indexed table
     /// SRVs, and bindless root-constant slots) and registers position spans ->
@@ -20416,10 +20494,8 @@ impl State {
 
         let target_stage = if is_mesh { "mesh" } else { "vertex" };
         for stage in p.stages.iter().filter(|s| s.shader.stage == target_stage) {
-            for &(slot, _) in &stage.root_srvs {
-                if slot >= larp_shader::emit::SLOT_DIRECT_BASE {
-                    continue;
-                }
+            let (regular_srvs, direct_srvs) = omm::partition_direct_root_slots(&stage.root_srvs);
+            for (slot, _) in regular_srvs {
                 if let Some(&Root::View(addr, size)) = self.graphics.get(usize::from(slot))
                     && addr != 0
                 {
@@ -20440,6 +20516,44 @@ impl State {
                                 dxgi_fmt: DXGI_FORMAT_R32_TYPELESS.0 as u32,
                                 stride: 4,
                                 is_raw: true,
+                            },
+                        );
+                    }
+                }
+            }
+            if !direct_srvs.is_empty() && !stage.plan.direct.is_empty() {
+                let mut direct_bindings = Vec::with_capacity(direct_srvs.len());
+                for (slot, _) in direct_srvs {
+                    if let Some(&d) = find_direct_constant(&stage.plan, slot) {
+                        let is_cbv = self
+                            .graphics
+                            .get(usize::from(d.table_param))
+                            .and_then(|r| match r {
+                                Root::Table(table) => {
+                                    crate::descriptor::view(table + u64::from(d.entry) * 32)
+                                }
+                                _ => None,
+                            })
+                            .is_some_and(|v| matches!(v, View::Constant(..)));
+                        direct_bindings.push(omm::DirectRootBinding::from_direct_constant(d, is_cbv));
+                    }
+                }
+                let scan_plan = omm::collect_direct_base_scan_targets(&direct_bindings);
+                for b in &scan_plan.geometry_srvs {
+                    if let Some(&Root::Table(table)) = self.graphics.get(usize::from(b.table_param))
+                        && let Some(view) = crate::descriptor::view(table + u64::from(b.entry) * 32)
+                        && let Some((addr, len, dxgi_fmt, stride, is_raw)) =
+                            omm_inspect_buffer_view(&view)
+                    {
+                        push_span(
+                            &mut spans,
+                            &mut span_len,
+                            omm::MeshGeomSpan {
+                                title_va: addr,
+                                len_bytes: len,
+                                dxgi_fmt,
+                                stride,
+                                is_raw,
                             },
                         );
                     }
@@ -20591,18 +20705,22 @@ impl State {
                     .then_some(s.stride)
             })
             .unwrap_or(0);
-        let generation = omm_source_generation(
-            pos_stride_hint,
-            uv_span.title_va,
-            uv_gpu_va,
-            uv_backed,
-            uv_span.stride,
-            0,
-            uv_fmt as u32,
-            alpha_res,
-            alpha_tex.texture.as_raw() as usize,
-            alpha_srv.ptr,
-            sampler_clamp,
+        let mat_params = self.resolve_omm_ps_alpha_params(ps, 0, uv_elem_bytes as u32, uv_span.stride);
+        let generation = omm::mix_material_params_into_generation(
+            omm_source_generation(
+                pos_stride_hint,
+                uv_span.title_va,
+                uv_gpu_va,
+                uv_backed,
+                uv_span.stride,
+                mat_params.uv_offset,
+                uv_fmt as u32,
+                alpha_res,
+                alpha_tex.texture.as_raw() as usize,
+                alpha_srv.ptr,
+                sampler_clamp,
+            ),
+            &mat_params,
         );
 
         let mut any_pos = false;
@@ -20644,13 +20762,13 @@ impl State {
             uv_gpu_va,
             uv_buf_bytes: uv_backed,
             uv_stride: uv_span.stride,
-            uv_offset: 0,
+            uv_offset: mat_params.uv_offset,
             uv_format: uv_fmt as u32,
             srv_heap: host_heap.heap.clone(),
             alpha_srv,
-            cutoff: 0.5,
-            alpha_channel: 3,
-            flags: 0,
+            cutoff: mat_params.cutoff,
+            alpha_channel: mat_params.alpha_channel,
+            flags: mat_params.flags,
             level: omm::bake::configured_level(),
             format: omm::bake::configured_format(),
             generation,
@@ -20763,18 +20881,22 @@ impl State {
         let alpha_srv = view_heap
             .index(alpha_handle)
             .map_or(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0 }, |idx| host_heap.gpu_handle(idx));
-        let generation = omm_source_generation(
-            pos_v.stride,
-            uv_v.address,
-            uv_gpu_va,
-            uv_backed,
-            uv_v.stride,
-            uv_in.offset,
-            uv_fmt as u32,
-            alpha_res,
-            alpha_tex.texture.as_raw() as usize,
-            alpha_srv.ptr,
-            sampler_clamp,
+        let mat_params = self.resolve_omm_ps_alpha_params(ps, uv_in.offset, uv_elem_bytes, uv_v.stride);
+        let generation = omm::mix_material_params_into_generation(
+            omm_source_generation(
+                pos_v.stride,
+                uv_v.address,
+                uv_gpu_va,
+                uv_backed,
+                uv_v.stride,
+                mat_params.uv_offset,
+                uv_fmt as u32,
+                alpha_res,
+                alpha_tex.texture.as_raw() as usize,
+                alpha_srv.ptr,
+                sampler_clamp,
+            ),
+            &mat_params,
         );
         if omm_tls_vertex_hit(pos_title_va, generation) {
             return;
@@ -20787,13 +20909,13 @@ impl State {
             uv_gpu_va,
             uv_buf_bytes: uv_backed,
             uv_stride: uv_v.stride,
-            uv_offset: uv_in.offset,
+            uv_offset: mat_params.uv_offset,
             uv_format: uv_fmt as u32,
             srv_heap: host_heap.heap.clone(),
             alpha_srv,
-            cutoff: 0.5,
-            alpha_channel: 3,
-            flags: 0,
+            cutoff: mat_params.cutoff,
+            alpha_channel: mat_params.alpha_channel,
+            flags: mat_params.flags,
             level: omm::bake::configured_level(),
             format: omm::bake::configured_format(),
             generation,
@@ -20866,6 +20988,11 @@ impl State {
             self.cull_chain_dispatched = false;
             return None;
         }
+        if workgraphs::mesh_nodes_ready() {
+            once!(
+                "workgraphs: Tier 1.1 mesh nodes ready; direct CullMeshDrawDispatch awaits title meshlet/VB/IB bindings (using CullMeshBridge)"
+            );
+        }
         if !CULL_MESH_BRIDGE_SUCCEEDED.load(Ordering::Relaxed) {
             CULL_MESH_BRIDGE_SUCCEEDED.store(true, Ordering::Relaxed);
         }
@@ -20874,6 +21001,39 @@ impl State {
         self.cull_chain_dispatched = false;
         let dst_raw = dst.as_raw();
         Some((dst, dst_raw, dst_at))
+    }
+
+    /// Tier 1.1 Work Graphs `CullMeshDraw` entry point (`V6-B3`), strictly gated
+    /// on `workgraphs::mesh_nodes_ready()` (default OFF on Ampere). Callers must
+    /// supply live title meshlet-table, vertex, and index buffer GPU addresses.
+    #[allow(dead_code)]
+    #[cold]
+    #[inline(never)]
+    fn try_workgraph_cull_mesh_draw(
+        &mut self,
+        list: &HostList,
+        spec: &crate::host::workgraphs::CullMeshDrawDispatch,
+    ) -> bool {
+        use crate::host::workgraphs;
+
+        if !should_try_workgraph_cull_mesh_draw(
+            workgraphs::mesh_nodes_ready(),
+            list.list10.is_some(),
+            spec.vertices_gpu,
+            spec.indices_gpu,
+            spec.meshlet_count,
+        ) {
+            return false;
+        }
+        self.flush_mdei(list);
+        if !workgraphs::dispatch_cull_mesh_draw(list, spec) {
+            return false;
+        }
+        list.note_compute_stage();
+        self.host_pipeline = 0;
+        self.bump_draw_state();
+        self.cull_chain_dispatched = false;
+        true
     }
 
     pub(crate) fn draw(
@@ -21991,10 +22151,25 @@ impl State {
         let _ = exempt;
         // Keep owned scratch resource alive only on the rare clamped/split/expanded path;
         // unclamped calls borrow `args.buffer` (already kept by `list.hold_copy`).
+        let ser_indirect_ready = kind == DISPATCH
+            && max == 1
+            && count.is_none()
+            && !expand_rects
+            && parts.is_none()
+            && stride == 12
+            && args_left_bytes >= 12
+            && p.ser.is_some()
+            && crate::shader_replace::rt_ser_enabled()
+            && !crate::native::is_candidate_enabled(p)
+            && (crate::rt::indirect_rays::IndirectRaysConverter::is_ready()
+                || crate::host::host().is_some_and(|h| {
+                    crate::rt::indirect_rays::IndirectRaysConverter::get_or_init(&h.device).is_some()
+                }));
         let needs_rewrite = expand_rects
             || parts.is_some()
+            || ser_indirect_ready
             || (kind == MESH && self.cull_chain_dispatched);
-        let (owned_bounded, bounded_raw, at, exec_kind, exec_stride, ran_compute) = if needs_rewrite {
+        let (owned_bounded, bounded_raw, at, exec_kind, exec_stride, ran_compute, ser_converted) = if needs_rewrite {
             let Some(rewritten) = self.execute_indirect_rewrite_cold(
                 list,
                 p,
@@ -22010,6 +22185,7 @@ impl State {
                 counter_raw,
                 expand_rects,
                 parts.is_some(),
+                ser_indirect_ready,
                 exempt,
             ) else {
                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
@@ -22030,14 +22206,22 @@ impl State {
                     self.bump_draw_state();
                 }
             }
-            (None, args_buf_raw, offset, kind, stride, false)
+            (None, args_buf_raw, offset, kind, stride, false, false)
         };
         #[cfg(feature = "diagnostics")]
         note_based(exempt, parts.is_some().then_some(p));
         #[cfg(feature = "diagnostics")]
         let _ = ran_compute;
         let _keep_owned = owned_bounded;
-        let signature_raw = if self.last_indirect_sig.2 != 0
+        let signature_raw = if ser_converted {
+            let Some(conv) = crate::host::host()
+                .and_then(|h| crate::rt::indirect_rays::IndirectRaysConverter::get_or_init(&h.device))
+            else {
+                why("indirect SER converter unavailable");
+                return IndirectOutcome::Dropped;
+            };
+            conv.command_signature().as_raw()
+        } else if self.last_indirect_sig.2 != 0
             && self.last_indirect_sig.0 == exec_kind
             && self.last_indirect_sig.1 == exec_stride
         {
@@ -22069,6 +22253,7 @@ impl State {
             && count.is_none()
             && parts.is_none()
             && !ran_compute
+            && !ser_converted
             && self.quad_mask.is_none()
             && self.upload_blocks.is_empty()
             && !diag_capture
@@ -22238,6 +22423,7 @@ impl State {
             signature_raw,
             counter_raw,
             parts,
+            ser_converted,
             #[cfg(feature = "diagnostics")]
             _args_diag,
         )
@@ -22261,11 +22447,14 @@ impl State {
         counter_raw: Option<(*mut std::ffi::c_void, u64)>,
         expand_rects: bool,
         has_parts: bool,
+        ser_indirect_ready: bool,
         exempt: Option<crate::indirect::Bound>,
-    ) -> Option<(Option<ID3D12Resource>, *mut std::ffi::c_void, u64, u32, u32, bool)> {
+    ) -> Option<(Option<ID3D12Resource>, *mut std::ffi::c_void, u64, u32, u32, bool, bool)> {
         const DRAW: u32 = 0;
+        const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
         let mut ran_compute = false;
+        let mut ser_converted = false;
         let (owned_bounded, bounded_raw, at, exec_kind, exec_stride) = if expand_rects {
             let req = (kind, stride, max, arguments, count, args_buf_raw, offset, args_gpu_owned, args_left_bytes, counter_raw);
             let (raw, off, dst_stride, did_compute) = self.expand_indirect_rects(list, &req)?;
@@ -22275,6 +22464,60 @@ impl State {
             ran_compute = true;
             let (buf, raw, at) = self.split_indirect_dispatch(list, args_buf_raw, offset)?;
             (Some(buf), raw, at, kind, stride)
+        } else if ser_indirect_ready
+            && kind == DISPATCH
+            && max == 1
+            && count.is_none()
+            && stride == 12
+            && args_left_bytes >= 12
+            && let Some(ser) = p.ser.as_ref()
+            && list.list.cast::<ID3D12GraphicsCommandList4>().is_ok()
+            && let Some(conv) = crate::host::host()
+                .and_then(|h| crate::rt::indirect_rays::IndirectRaysConverter::get_or_init(&h.device))
+            && let Some(src) = (unsafe { ID3D12Resource::from_raw_borrowed(&args_buf_raw) })
+            && let Some(src_gpu) = (unsafe { src.GetGPUVirtualAddress() }).checked_add(offset)
+            && src_gpu.is_multiple_of(4)
+            && let Some((dst, dst_at)) = list.indirect_slot_aligned(
+                crate::rt::indirect_rays::DISPATCH_RAYS_DESC_BYTES as u64,
+                8,
+            )
+            && let Some(dst_gpu) = (unsafe { dst.GetGPUVirtualAddress() }).checked_add(dst_at)
+        {
+            let tmpl = crate::rt::indirect_rays::IndirectDispatchRaysTemplate::raygen_only(
+                ser.sbt_gpu_va(),
+                crate::rt::indirect_rays::SBT_TABLE_ALIGNMENT,
+                ser.threads_per_group(),
+            );
+            // CRITICAL ORDERING (`V6-B3`): run `IndirectRaysConverter` *before* binding
+            // the title RayGen compute root signature & root arguments; `ran_compute = true`
+            // below invalidates `host_pipeline` / `host_roots[1]` so `self.bind` rebinds cleanly.
+            self.flush_mdei(list);
+            crate::barriers::clamp_before(list, src, None);
+            // SAFETY: open list; `src_gpu`/`dst_gpu` are live and validated by `record_convert_checked`.
+            match unsafe { conv.record_convert_checked(&list.list, &tmpl, src_gpu, 0, dst_gpu, 0) } {
+                Ok(_) => {
+                    list.note_compute_stage();
+                    crate::barriers::clamp_after(list, &dst);
+                    ran_compute = true;
+                    ser_converted = true;
+                    let dst_raw = dst.as_raw();
+                    (
+                        Some(dst),
+                        dst_raw,
+                        dst_at,
+                        kind,
+                        crate::rt::indirect_rays::DISPATCH_RAYS_DESC_BYTES as u32,
+                    )
+                }
+                Err(err) => {
+                    once!(
+                        p.name_id,
+                        err,
+                        "DXR 1.2 indirect DispatchRays converter validation failed; falling back to compute Dispatch"
+                    );
+                    (None, args_buf_raw, offset, kind, stride)
+                }
+            }
         } else if kind == MESH
             && self.cull_chain_dispatched
             && max == 1
@@ -22316,7 +22559,7 @@ impl State {
             self.host_roots[1] = 0;
             self.bump_draw_state();
         }
-        Some((owned_bounded, bounded_raw, at, exec_kind, exec_stride, ran_compute))
+        Some((owned_bounded, bounded_raw, at, exec_kind, exec_stride, ran_compute, ser_converted))
     }
 
     #[inline(never)]
@@ -22337,6 +22580,7 @@ impl State {
         signature_raw: *mut std::ffi::c_void,
         counter_raw: Option<(*mut std::ffi::c_void, u64)>,
         parts: Option<((u32, u32), *mut std::ffi::c_void, u32)>,
+        ser_converted: bool,
         #[cfg(feature = "diagnostics")] _args_diag: (u64, &'static str),
     ) -> IndirectOutcome {
         const DISPATCH: u32 = 2;
@@ -22417,7 +22661,7 @@ impl State {
         } else {
             crate::native::Indirect::No
         };
-        if kind == DISPATCH && p.ser.is_some() {
+        if kind == DISPATCH && p.ser.is_some() && !ser_converted {
             note_indirect_ser_fallback_cold(
                 p,
                 max,
@@ -22433,31 +22677,65 @@ impl State {
             if kind != DISPATCH {
                 crate::query::before_draw(list);
             }
-            // SAFETY: open list with held/immortal `bounded_raw`, `signature_raw`, `counter_raw`.
-            let ok = unsafe {
-                match (
-                    ID3D12Resource::from_raw_borrowed(&bounded_raw),
-                    ID3D12CommandSignature::from_raw_borrowed(&signature_raw),
-                ) {
-                    (Some(bounded), Some(signature)) => {
-                        let counter_res = counter_raw
-                            .as_ref()
-                            .and_then(|(raw, _)| ID3D12Resource::from_raw_borrowed(raw));
-                        list.list.ExecuteIndirect(
-                            signature,
-                            max,
-                            bounded,
-                            at,
-                            counter_res,
-                            counter_raw.map_or(0, |(_, off)| off),
-                        );
-                        true
+            if ser_converted {
+                let Some(ser) = p.ser.as_ref() else {
+                    return IndirectOutcome::Dropped;
+                };
+                let Ok(list4) = list.list.cast::<ID3D12GraphicsCommandList4>() else {
+                    return IndirectOutcome::Dropped;
+                };
+                crate::barriers::raytracing_uav_sync(list);
+                list.keep(ser.sbt_resource());
+                // SAFETY: open list; title RayGen compute root signature and root args were
+                // rebound by `self.bind(list, p, true)` after `IndirectRaysConverter` ran;
+                // `bounded_raw` holds the barriered 104-byte `D3D12_DISPATCH_RAYS_DESC`.
+                let ok = unsafe {
+                    match (
+                        ID3D12Resource::from_raw_borrowed(&bounded_raw),
+                        ID3D12CommandSignature::from_raw_borrowed(&signature_raw),
+                    ) {
+                        (Some(bounded), Some(signature)) => {
+                            list4.SetPipelineState1(ser.state_object());
+                            list.list.ExecuteIndirect(signature, 1, bounded, at, None, 0);
+                            true
+                        }
+                        _ => false,
                     }
-                    _ => false,
+                };
+                if !ok {
+                    return IndirectOutcome::Dropped;
                 }
-            };
-            if !ok {
-                return IndirectOutcome::Dropped;
+                crate::barriers::note_raytracing_work(list);
+                // `SetPipelineState1` replaces the active graphics/compute PSO on `list`.
+                self.host_pipeline = 0;
+                self.bump_draw_state();
+            } else {
+                // SAFETY: open list with held/immortal `bounded_raw`, `signature_raw`, `counter_raw`.
+                let ok = unsafe {
+                    match (
+                        ID3D12Resource::from_raw_borrowed(&bounded_raw),
+                        ID3D12CommandSignature::from_raw_borrowed(&signature_raw),
+                    ) {
+                        (Some(bounded), Some(signature)) => {
+                            let counter_res = counter_raw
+                                .as_ref()
+                                .and_then(|(raw, _)| ID3D12Resource::from_raw_borrowed(raw));
+                            list.list.ExecuteIndirect(
+                                signature,
+                                max,
+                                bounded,
+                                at,
+                                counter_res,
+                                counter_raw.map_or(0, |(_, off)| off),
+                            );
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if !ok {
+                    return IndirectOutcome::Dropped;
+                }
             }
         } else if !self.execute_indirect_slow_cold(
             list,
@@ -29352,18 +29630,24 @@ fn note_indirect_ser_fallback_cold(
     native_override: bool,
 ) {
     use crate::shader_replace::{IndirectSerDecision, plan_indirect_ser};
-    match plan_indirect_ser(true, max, has_count, split_in_parts, native_override, false) {
+    let converter_ready = crate::rt::indirect_rays::IndirectRaysConverter::is_ready();
+    match plan_indirect_ser(true, max, has_count, split_in_parts, native_override, converter_ready) {
         IndirectSerDecision::FallbackToCompute(reason) => {
             tracing::debug_span!("ser_indirect").in_scope(|| {
                 once!(
                     p.name_id,
                     ?reason,
+                    converter_ready,
                     "DXR 1.2 SER indirect dispatch failed closed to SM 6.6/6.9 compute PSO (guest [gx, gy, gz] args)"
                 );
             });
         }
         IndirectSerDecision::DispatchRays => {
-            debug_assert!(false, "plan_indirect_ser returned DispatchRays without a GPU arg converter");
+            once!(
+                p.name_id,
+                converter_ready,
+                "DXR 1.2 SER indirect dispatch declined GPU arg conversion at runtime; staying on compute fallback"
+            );
         }
     }
 }
@@ -29398,6 +29682,19 @@ const fn should_try_workgraph_cull_mesh_bridge(
         && workgraphs_ready
         && has_list10
         && !unavailable
+}
+
+/// Pure eligibility gate for Tier 1.1 `State::try_workgraph_cull_mesh_draw` (`V6-B3`).
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline]
+const fn should_try_workgraph_cull_mesh_draw(
+    mesh_nodes_ready: bool,
+    has_list10: bool,
+    vertices_gpu: u64,
+    indices_gpu: u64,
+    meshlet_count: u32,
+) -> bool {
+    mesh_nodes_ready && has_list10 && vertices_gpu != 0 && indices_gpu != 0 && meshlet_count != 0
 }
 
 fn is_cull_chain_pipeline(p: &HostPipeline) -> bool {
@@ -29811,6 +30108,16 @@ mod r2_integration_tests {
         assert!(!should_try_workgraph_cull_mesh_bridge(true, 1, true, 12, 8, true, true, false));
         assert!(!should_try_workgraph_cull_mesh_bridge(true, 1, true, 12, 64, true, false, false));
         assert!(!should_try_workgraph_cull_mesh_bridge(true, 1, true, 12, 64, true, true, true));
+    }
+
+    #[test]
+    fn workgraph_cull_mesh_draw_gate_strictly_gated_on_mesh_nodes_ready() {
+        assert!(should_try_workgraph_cull_mesh_draw(true, true, 0x1000, 0x2000, 8));
+        assert!(!should_try_workgraph_cull_mesh_draw(false, true, 0x1000, 0x2000, 8));
+        assert!(!should_try_workgraph_cull_mesh_draw(true, false, 0x1000, 0x2000, 8));
+        assert!(!should_try_workgraph_cull_mesh_draw(true, true, 0, 0x2000, 8));
+        assert!(!should_try_workgraph_cull_mesh_draw(true, true, 0x1000, 0, 8));
+        assert!(!should_try_workgraph_cull_mesh_draw(true, true, 0x1000, 0x2000, 0));
     }
 
     #[test]
