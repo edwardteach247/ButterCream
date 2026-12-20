@@ -190,9 +190,10 @@ struct Ready {
     /// `V3-6.2`: batched megakernel compute passes (`DECODE`/`POSITIONS`/`TRIANGLES`).
     mega: Option<megakernel::Megakernels>,
     /// The empty top level (built and run before anything could bind it),
-    /// and its cached GPU virtual address.
+    /// its cached GPU virtual address, and its prebuild result size (for seeding blocks).
     empty: ID3D12Resource,
     empty_gpu: u64,
+    empty_size: u64,
     /// The sites' counters (`larp_shader::emit::sites::RT_COUNTS` dwords), then the
     /// instance misses: written by shaders, read here, plus its cached GPU address.
     counts: ID3D12Resource,
@@ -402,7 +403,7 @@ fn make_empty_fallback(host: &'static crate::host::Host) -> Option<EmptyFallback
         return None;
     }
     let device5 = host.device.cast::<ID3D12Device5>().ok()?;
-    let empty = make_empty_with(host, &device5, false)?;
+    let empty = make_empty_with(host, &device5, false)?.0;
     let pool = committed_buffer(
         host,
         FALLBACK_POOL_BYTES,
@@ -475,6 +476,9 @@ fn make_ready() -> Option<Ready> {
     let tier = query_dxr_tier(&host.device);
     TIER.store(tier as u64, Ordering::Relaxed);
     tracing::info!(tier = format_args!("{}.{}", tier / 10, tier % 10), "host ray tracing: the device's ray-tracing tier");
+    // `ptlas::note_device` stays gated off (`driver_supports_ptlas = false`) until
+    // Agility SDK 1.722+ PTLAS headers (`GetRTASOperationPrebuildInfo` /
+    // `ExecuteIndirectRTASOperations`) are vendored (`V7-A5`).
     ptlas::note_device(crate::hostcaps::of(&host.device).rt_tier, false);
     if tier < D3D12_RAYTRACING_TIER_1_1.0 {
         tracing::warn!("host ray tracing: needs tier 1.1 (inline ray queries, the tier-1.1 vertex formats)");
@@ -505,7 +509,7 @@ fn make_ready() -> Option<Ready> {
     #[cfg(not(feature = "diagnostics"))]
     let counts = host.uav_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
     crate::host::name(&counts, || "host ray tracing counts".into());
-    let empty = make_empty(host, &device)?;
+    let (empty, empty_size) = make_empty(host, &device)?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
     let counts_gpu = unsafe { counts.GetGPUVirtualAddress() };
@@ -516,6 +520,7 @@ fn make_ready() -> Option<Ready> {
         mega,
         empty,
         empty_gpu,
+        empty_size,
         counts,
         counts_gpu,
         #[cfg(feature = "diagnostics")]
@@ -872,8 +877,38 @@ const X_WITHOUT: usize = 8;
 const X_ARRAYS_MOVED: usize = 9;
 static POS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
+/// Opt-in AMD BLAS->barrier->TLAS guard (`W14A-15`, `05-larp-dilih`).
+/// Default OFF; `LARP_RT_TLAS_GUARD=1` forces an explicit barrier before TLAS builds
+/// after BLAS builds or position writes.
+fn parse_rt_tlas_guard(raw: Option<&str>) -> bool {
+    matches!(raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1" | "on" | "true" | "yes"))
+}
+
+fn rt_tlas_guard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_rt_tlas_guard(std::env::var("LARP_RT_TLAS_GUARD").ok().as_deref());
+        if on {
+            tracing::info!("host ray tracing: BLAS->barrier->TLAS guard enabled (LARP_RT_TLAS_GUARD=1)");
+        }
+        on
+    })
+}
+
+/// Default ON (`LARP_RT_STABLE_TOPS=0` disables): seeds newly allocated TLAS-eligible
+/// structure blocks with a clone of the empty TLAS so early readers never trace unbuilt
+/// memory (`W14A-13`, `67-moist-larp` `bc1e75d2`).
+fn parse_rt_stable_tops(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn rt_stable_tops() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_rt_stable_tops(std::env::var("LARP_RT_STABLE_TOPS").ok().as_deref()))
+}
+
 /// The empty top level, built on a list of ours and run now.
-fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<ID3D12Resource> {
+fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<(ID3D12Resource, u64)> {
     make_empty_with(host, device, true)
 }
 
@@ -885,7 +920,7 @@ fn make_empty_with(
     host: &'static crate::host::Host,
     device: &ID3D12Device5,
     placed: bool,
-) -> Option<ID3D12Resource> {
+) -> Option<(ID3D12Resource, u64)> {
     let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
@@ -940,7 +975,7 @@ fn make_empty_with(
     } else {
         build_empty_tlas_sync(&host.device, &structure, &scratch, &inputs)?;
     }
-    Some(structure)
+    Some((structure, info.ResultDataMaxSizeInBytes))
 }
 
 /// Builds an empty top-level acceleration structure on a self-contained one-shot direct queue
@@ -1779,7 +1814,111 @@ struct Structure {
     /// kept on the structure and propagated into [`LiveEntry`] / [`Holds`] so top levels built
     /// over it keep the arrays alive after the bottom level is replaced or ended.
     omms: Option<Arc<Omms>>,
+    /// Recording host list and submission state for cross-list TLAS visibility
+    /// (`W14A-13`, `60-vodka-rdna` `5544554`).
+    recorded: Recorded,
 }
+
+/// Host list that recorded a structure version and whether that list has been submitted
+/// (`W14A-13`, `60-vodka-rdna` `5544554`). An unsubmitted version on another list may run
+/// after a trace or never (reset without submit), so direct traces only see their own
+/// list's version or a submitted/launched one.
+#[derive(Clone)]
+struct Recorded {
+    list: u64,
+    submitted: Arc<AtomicBool>,
+    buildq_fence: Option<Arc<AtomicU64>>,
+}
+
+impl Recorded {
+    fn on(l: &HostList, buildq_fence: Option<Arc<AtomicU64>>) -> Self {
+        let submitted = Arc::new(AtomicBool::new(false));
+        if buildq_fence.is_none() {
+            let mark = Arc::clone(&submitted);
+            l.defer_host(move || mark.store(true, Ordering::Release));
+        }
+        Self { list: l.id(), submitted, buildq_fence }
+    }
+
+    fn submitted_now() -> Self {
+        Self {
+            list: 0,
+            submitted: Arc::new(AtomicBool::new(true)),
+            buildq_fence: None,
+        }
+    }
+
+    #[inline]
+    fn submitted(&self) -> bool {
+        if self.submitted.load(Ordering::Acquire) {
+            return true;
+        }
+        self.buildq_fence.as_ref().is_some_and(|rf| {
+            let v = rf.load(Ordering::Acquire);
+            v != 0 && v != u64::MAX
+        })
+    }
+
+    #[inline]
+    fn visible_to(&self, list: u64) -> bool {
+        self.list == list || self.submitted()
+    }
+}
+
+/// Earlier top-level version kept alive for direct traces on other lists until superseded
+/// by a newer submitted version (`W14A-13`, `60-vodka-rdna` `5544554`).
+#[derive(Clone)]
+struct Earlier {
+    recorded: Recorded,
+    resource: ID3D12Resource,
+    gpu: u64,
+    span: Option<Arc<Span>>,
+    holds: Option<Arc<Holds>>,
+    range: Option<Arc<Range>>,
+    ranges: Option<Arc<Vec<Arc<Range>>>>,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for Earlier {}
+// SAFETY: as above.
+unsafe impl Sync for Earlier {}
+
+fn from_newest_submitted<T>(versions: &mut Vec<T>, submitted: impl Fn(&T) -> bool) {
+    if let Some(newest) = versions.iter().rposition(submitted) {
+        versions.drain(..newest);
+    }
+}
+
+fn earlier_from_cached(old: Option<&TopCached>) -> Vec<Earlier> {
+    let Some(old) = old else { return Vec::new() };
+    let mut earlier = old.earlier.clone();
+    earlier.push(Earlier {
+        recorded: old.recorded.clone(),
+        resource: old.resource.clone(),
+        gpu: old.gpu,
+        span: old.span.clone(),
+        holds: old.holds.clone(),
+        range: old.range.clone(),
+        ranges: old.ranges.clone(),
+    });
+    from_newest_submitted(&mut earlier, |e| e.recorded.submitted());
+    earlier
+}
+
+fn visible_version<T>(
+    list: u64,
+    current: &Recorded,
+    earlier: &[T],
+    recorded: impl Fn(&T) -> &Recorded,
+) -> Option<Option<usize>> {
+    if current.visible_to(list) {
+        return Some(None);
+    }
+    earlier.iter().rposition(|e| recorded(e).visible_to(list)).map(Some)
+}
+
+static EARLIER_BOUND: AtomicU64 = AtomicU64::new(0);
+static UNSEEN: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn structure_refit_ready(abandoned: &AtomicBool) -> bool {
@@ -2522,6 +2661,10 @@ struct TopCached {
     range: Option<Arc<Range>>,
     /// Shared per-AS `rt::buildq` completion fence (same `Option<Arc>` as `Structure::ready_fence`).
     ready_fence: Option<Arc<AtomicU64>>,
+    /// Recording host list and submission state (`W14A-13`, `60-vodka-rdna` `5544554`).
+    recorded: Recorded,
+    /// Earlier versions still visible to lists that cannot yet see `recorded`.
+    earlier: Vec<Earlier>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for TopCached {}
@@ -2655,6 +2798,9 @@ fn top_cache_overlaps(from: u64, to: u64) -> bool {
 }
 
 fn top_cache_put(at: u64, s: &Structure) {
+    let mut tops = TOP_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    let prev = tops.iter().find(|(k, _)| *k == at).map(|(_, old)| old);
+    let earlier = earlier_from_cached(prev);
     let entry = TopCached {
         gpu: s.gpu,
         size: s.size,
@@ -2664,8 +2810,9 @@ fn top_cache_put(at: u64, s: &Structure) {
         ranges: s.ranges.clone(),
         range: s.range.as_ref().map(RangeOwner::arc),
         ready_fence: s.ready_fence.clone(),
+        recorded: s.recorded.clone(),
+        earlier,
     };
-    let mut tops = TOP_CACHE.write().unwrap_or_else(|e| e.into_inner());
     let layout_changed = if let Some(slot) = tops.iter_mut().find(|(k, _)| *k == at) {
         let changed = slot.1.gpu != entry.gpu
             || slot.1.resource.as_raw() != entry.resource.as_raw()
@@ -2754,6 +2901,18 @@ fn put_with_keep<K>(
     let is_top = s.top;
     if is_top {
         top_cache_put(at, &s);
+        // Consume any initial block seed strictly in `MAP -> BLOCKS` order (`W14A-13`, `67-moist-larp` `bc1e75d2`).
+        if !m.by_addr.contains_key(&at) {
+            let seed = blocks().by_gpu.get_mut(&at).and_then(|b| b.seed.take());
+            if let Some(seed) = seed.filter(|_| s.gpu == at) {
+                let _ = seed.producer.set(FirstTop {
+                    _span: s.span.clone(),
+                    _holds: s.holds.clone(),
+                    _array: s.range.as_ref().map(RangeOwner::arc),
+                    _ranges: s.ranges.clone(),
+                });
+            }
+        }
     }
     #[cfg(feature = "diagnostics")]
     with(&ENDED, |e| e.remove(&at));
@@ -3995,7 +4154,9 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         // its deferred `TopKeepAlive` slot to `list` with zero stall on `larp-rt-record`).
         let pending_hold = resolve_inflight_structure(title);
         let tops = TOP_CACHE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, s)) = tops.iter().find(|(k, _)| *k == title) {
+        let mapped = tops.iter().find(|(k, _)| *k == title).map(|(_, s)| s);
+        let version = mapped.and_then(|s| visible_version(list.id(), &s.recorded, &s.earlier, |e| &e.recorded));
+        let keep_current = |s: &TopCached| {
             list.keep(&s.resource);
             keep_span(list, &s.span);
             if let Some(holds) = &s.holds {
@@ -4006,9 +4167,36 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
             {
                 list.hold_if_first(Arc::as_ptr(r) as usize, || Box::new(r.clone()));
             }
-            if let Some(slot) = pending_hold {
-                list.hold_if_first(Arc::as_ptr(&slot) as usize, || Box::new(slot));
+            if let Some(ref slot) = pending_hold {
+                list.hold_if_first(Arc::as_ptr(slot) as usize, || Box::new(Arc::clone(slot)));
             }
+        };
+        if let (Some(s), Some(Some(i))) = (mapped, version) {
+            keep_current(s);
+            let e = &s.earlier[i];
+            list.keep(&e.resource);
+            keep_span(list, &e.span);
+            if let Some(holds) = &e.holds {
+                keep_holds(list, holds);
+            }
+            if let Some(r) = &e.ranges
+                && !r.is_empty()
+            {
+                list.hold_if_first(Arc::as_ptr(r) as usize, || Box::new(r.clone()));
+            }
+            let array = match &e.range {
+                Some(r) => {
+                    list.hold_if_first(Arc::as_ptr(r) as usize, || Box::new(r.clone()));
+                    pool + r.at
+                }
+                None => pool,
+            };
+            EARLIER_BOUND.fetch_add(1, Ordering::Relaxed);
+            count(hash, P_BOUND_HOST);
+            return Some((e.gpu, array));
+        }
+        if let (Some(s), Some(None)) = (mapped, version) {
+            keep_current(s);
             let array = match &s.range {
                 Some(r) => {
                     list.hold_if_first(Arc::as_ptr(r) as usize, || Box::new(r.clone()));
@@ -4018,6 +4206,22 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
             };
             count(hash, P_BOUND_HOST);
             return Some((s.gpu, array));
+        }
+        let unseen = mapped.is_some();
+        let early = (!unseen).then(|| stable_top(title)).flatten();
+        drop(tops);
+        if unseen {
+            UNSEEN.fetch_add(1, Ordering::Relaxed);
+        } else if let Some(early) = early
+            && let Some(array) = reserve_array(title, early.len, 0)
+        {
+            list.keep(&early.resource);
+            keep_span(list, &early.seed.span);
+            keep_producer(list, &early.seed);
+            let address = pool + array.at;
+            list.hold_if_first(Arc::as_ptr(&array) as usize, || Box::new(array));
+            count(hash, P_BOUND_HOST);
+            return Some((title, address));
         }
     }
     list.keep(&ready.empty);
@@ -4585,6 +4789,22 @@ struct Block {
     /// The title's arena lies over it (seen when a build or copy was given a range of it).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     arena: std::sync::atomic::AtomicBool,
+    /// Empty-TLAS clone installed before publication, consumed on first build (`67-moist-larp` `bc1e75d2`).
+    seed: Option<Seed>,
+}
+
+/// First-build holds attached to early readers of a seeded TLAS block.
+#[derive(Clone)]
+struct Seed {
+    span: Option<Arc<Span>>,
+    producer: Arc<OnceLock<FirstTop>>,
+}
+
+struct FirstTop {
+    _span: Option<Arc<Span>>,
+    _holds: Option<Arc<Holds>>,
+    _array: Option<Arc<Range>>,
+    _ranges: Option<Arc<Vec<Arc<Range>>>>,
 }
 
 /// The blocks alive by card address, and the addresses of blocks the title's own function made
@@ -4672,9 +4892,9 @@ fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID
 /// title memory, in which every build is then refused as in no block of ours (counted, said
 /// once), and whose free is the title's.
 pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
-    if ready().is_none() {
+    let Some(ready) = ready() else {
         return title(size);
-    }
+    };
     let Some((resource, sparse)) = structure_buffer(size, "ray tracing structure memory", true) else {
         C[C_BLOCKS_TITLE].fetch_add(1, Ordering::Relaxed);
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -4694,9 +4914,18 @@ pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
     crate::host::name(&resource, || format!("host ray tracing: structure memory, {size} bytes"));
     // SAFETY: a live buffer.
     let (gpu, width) = unsafe { (resource.GetGPUVirtualAddress(), resource.GetDesc().Width) };
+    // No locks held while cloning the empty TLAS into eligible blocks.
+    let seed = seed_top(ready, &resource, sparse.as_ref(), size, gpu);
     blocks().by_gpu.insert(
         gpu,
-        Block { resource, sparse, len: size, width, arena: std::sync::atomic::AtomicBool::new(false) },
+        Block {
+            resource,
+            sparse,
+            len: size,
+            width,
+            arena: std::sync::atomic::AtomicBool::new(false),
+            seed,
+        },
     );
     C[C_BLOCKS_MADE].fetch_add(1, Ordering::Relaxed);
     tracing::trace!(at = format_args!("{gpu:#x}"), size, "host ray tracing: a block of the title's structure memory made");
@@ -4735,7 +4964,94 @@ fn free_block_now(at: u64) {
     arrays_end(at, block.len);
     C[C_BLOCKS_RELEASED].fetch_add(1, Ordering::Relaxed);
     // (a reserved block's memory goes once no span of it is left either)
-    crate::host::retire((block.resource, block.sparse));
+    crate::host::retire((block.resource, block.sparse, block.seed));
+}
+
+fn seed_top(
+    ready: &Ready,
+    resource: &ID3D12Resource,
+    sparse: Option<&Arc<Sparse>>,
+    size: u64,
+    gpu: u64,
+) -> Option<Seed> {
+    if !rt_stable_tops()
+        || ready.empty_size == 0
+        || size < ready.empty_size
+        || !top_asks().range(..=size).any(|(_, count)| *count > 0)
+    {
+        return None;
+    }
+    let span = match sparse {
+        Some(s) => Some(Arc::new(s.span(0, ready.empty_size)?)),
+        None => None,
+    };
+    let host = host()?;
+    let list = host.new_list().ok()?;
+    let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
+    // SAFETY: `ready.empty` is immortal; destination has full prebuild size and is not published yet.
+    unsafe {
+        list.list.ResourceBarrier(&[uav_barrier_for(&ready.empty)]);
+        l4.CopyRaytracingAccelerationStructure(
+            gpu,
+            ready.empty_gpu,
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE,
+        );
+        list.list.ResourceBarrier(&[uav_barrier()]);
+    }
+    list.keep(resource);
+    keep_span(&list, &span);
+    list.close();
+    host.execute(&[&list]);
+    crate::host::settle_for_fence();
+    Some(Seed { span, producer: Arc::default() })
+}
+
+struct EarlyTop {
+    resource: ID3D12Resource,
+    len: u64,
+    seed: Seed,
+}
+
+fn stable_top(title: u64) -> Option<EarlyTop> {
+    let b = blocks_read();
+    let block = b.by_gpu.get(&title)?;
+    if block.arena.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some(EarlyTop { resource: block.resource.clone(), len: block.len, seed: block.seed.clone()? })
+}
+
+fn keep_producer(list: &HostList, seed: &Seed) {
+    if list.first(Arc::as_ptr(&seed.producer) as usize) {
+        let producer = Arc::clone(&seed.producer);
+        list.hold(Box::new(producer));
+    }
+}
+
+fn reserve_array(dest: u64, given: u64, count: u32) -> Option<Arc<Range>> {
+    let most = top_asks().range(..=given).map(|(_, &n)| n).max().unwrap_or(0);
+    let len = u64::from(most.max(count)) * 4;
+    if len == 0 {
+        return None;
+    }
+    if let Some(r) = arrays().get(&dest).filter(|r| r.len >= len) {
+        return Some(r.clone());
+    }
+    let made = allocate(len, 0, true)?;
+    let (winner, drop_outside, moved) = {
+        let mut a = arrays();
+        let mut slot = a.remove(&dest);
+        let res = publish_instance_array(&mut slot, |r| r.len >= len, made);
+        if let Some(kept) = slot {
+            a.insert(dest, kept);
+        }
+        res
+    };
+    drop(drop_outside);
+    if moved {
+        POS[X_ARRAYS_MOVED].fetch_add(1, Ordering::Relaxed);
+    }
+    Some(winner)
 }
 
 pub(crate) fn freed(at: u64) -> bool {
@@ -6945,6 +7261,7 @@ fn reuse(dest: u64, hit: cache::Hit, rehydrate_fp: Option<RehydrateFingerprint>)
                 refit_lease: false,
                 omm_arrays,
                 omms,
+                recorded: Recorded::submitted_now(),
             },
         )
     };
@@ -7441,11 +7758,12 @@ fn record_copy(
             updated,
             decoded,
             rehydrate_fp: None,
-            ready_fence,
+            ready_fence: ready_fence.clone(),
             abandoned: Arc::clone(&abandoned),
             refit_lease: false,
             omm_arrays,
             omms,
+            recorded: Recorded::on(l, ready_fence),
         },
     );
     drop(map_guard);
@@ -12665,6 +12983,10 @@ fn record_jobs(
                     let Some(src) = omm::source_for_vertex_with_header(title_vb, hdr, title_stride) else {
                         continue;
                     };
+                    let hit_flags = omm::sync_hit_record_flags(job.dest, g as u32, title_vb, omm::HitRecordFlags::default());
+                    if omm::tier0_enabled() && omm::classify_hit_record(hit_flags) != omm::OmmHitRecordPolicy::Allow {
+                        continue;
+                    }
                     omm::register_alpha_source(job.dest, g as u32, src);
                     // SAFETY: `d` is `TRIANGLES`.
                     let t = unsafe { d.Anonymous.Triangles };
@@ -13162,11 +13484,12 @@ fn record_jobs(
                     updated,
                     decoded,
                     rehydrate_fp: job.rehydrate_fp.take(),
-                    ready_fence,
+                    ready_fence: ready_fence.clone(),
                     abandoned,
                     refit_lease: job.leased,
                     omm_arrays,
                     omms,
+                    recorded: Recorded::on(l, ready_fence),
                 },
                 |o, n| replaced_keep(o, n.top, &n.holds, &n.span, &n.omms),
             );
@@ -13474,6 +13797,7 @@ fn record_jobs(
             })
         });
         let mut built_any = false;
+        let tlas_guard = rt_tlas_guard();
         let built_resources = &sc.built_resources;
         let mut pending_dest_entries: Vec<(u64, u64, bool, u32)> = if multi_desc {
             Vec::with_capacity(sc.descs.len())
@@ -13650,6 +13974,24 @@ fn record_jobs(
                 }
                 pending_dest_entries.push((d_addr, d_end, is_top, cur_res_idx));
                 built_any = true;
+            }
+            if tlas_guard
+                && desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL
+                && (active_has_bottom || has_writes)
+            {
+                if enhanced {
+                    const RT_BUILD: D3D12_BARRIER_SYNC =
+                        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
+                    const RT_W: D3D12_BARRIER_ACCESS =
+                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE;
+                    const RT_RW: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
+                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+                            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0,
+                    );
+                    rt_global_barrier(l, [RT_BUILD | D3D12_BARRIER_SYNC_COMPUTE_SHADING, RT_BUILD], [RT_W | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, RT_RW]);
+                } else {
+                    l4.ResourceBarrier(&[uav_barrier()]);
+                }
             }
             if card_zones_on {
                 let is_top = desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
@@ -14552,6 +14894,11 @@ fn build_wg_rt_tri_plan(
 /// Validates whether a single-group Work Graph producer (`RtDecodeNode` or
 /// `RtPositionsNode`) can safely chain directly into `RtTrianglesNode` inside one
 /// `DispatchGraph` (`RT_BATCH_FLAG_CHAIN_TRIANGLES`, zero UAV aliasing).
+/// NOTE (`V7-A5`): `dispatch_rt_chained_batch` requires `producer.src_base == triangles.vb_base`
+/// and `producer.dst_base == triangles.uav_base`, whereas `record_jobs` currently decodes into a
+/// separate transient buffer and writes triangles to `copies._pool`. The dead `try_wg_rt_chained_batch`
+/// wrapper was removed until a unified suballocated pool backs both stages.
+#[cfg(test)]
 fn rt_chained_batch_if_eligible(
     stage: crate::host::workgraphs::RtProducerStage,
     producer: crate::host::workgraphs::RtIoDispatch,
@@ -14567,38 +14914,6 @@ fn rt_chained_batch_if_eligible(
         chain_record_offset_bytes,
     };
     crate::host::workgraphs::build_rt_chained_records(&batch).map(|_| batch)
-}
-
-/// Dispatches a validated single-group RT producer -> `RtTrianglesNode` chain via
-/// Work Graphs 1.0 (`dispatch_rt_chained_batch`), returning `false` cleanly so callers
-/// fall back to separate node dispatches or `rt::megakernel`.
-#[allow(dead_code)]
-fn try_wg_rt_chained_batch(
-    l: &HostList,
-    stage: crate::host::workgraphs::RtProducerStage,
-    producer: crate::host::workgraphs::RtIoDispatch,
-    triangles: crate::host::workgraphs::RtTrianglesDispatch,
-    triangles_item_offset_bytes: u32,
-    chain_record_offset_bytes: u32,
-) -> bool {
-    if !crate::host::workgraphs::ready() || l.list10.is_none() {
-        return false;
-    }
-    let Some(batch) = rt_chained_batch_if_eligible(
-        stage,
-        producer,
-        triangles,
-        triangles_item_offset_bytes,
-        chain_record_offset_bytes,
-    ) else {
-        return false;
-    };
-    if crate::host::workgraphs::dispatch_rt_chained_batch(l, &batch) {
-        l.mark_gpu_work();
-        true
-    } else {
-        false
-    }
 }
 
 /// Uploads batched RT `TRIANGLES` items to scratch and dispatches via Work Graphs 1.0
@@ -15753,11 +16068,19 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint4 d3 = src.Load4(at + 48u);
     // Of the flags byte only the four D3D12 instance flags: the title's can hold 0xC0.
     d3.y &= 0x0FFFFFFFu;
-    // A 3x4 transform containing NaN or Inf gets instance mask 0 so rays never traverse an
-    // infinite bounding box (`42-yotikz` `08eba51` RDNA 4 BVH hang fix).
-    uint4 inf = uint4(0x7F800000u, 0x7F800000u, 0x7F800000u, 0x7F800000u);
-    bool finite = !any((d0 & inf) == inf) && !any((d1 & inf) == inf) && !any((d2 & inf) == inf);
-    if (!finite) d3.x &= 0x00FFFFFFu;
+    // Bitwise IEEE-754 check (never SM6 isfinite()): reject NaN/Inf and |x| > 1e10
+    // (0x501502F9u == asuint(1e10f)), zeroing d0..d2 and clearing instance mask (`WL-A6`, NR3).
+    uint4 mag_mask = uint4(0x7FFFFFFFu, 0x7FFFFFFFu, 0x7FFFFFFFu, 0x7FFFFFFFu);
+    uint4 max_mag = uint4(0x501502F9u, 0x501502F9u, 0x501502F9u, 0x501502F9u);
+    bool xform_ok = !any((d0 & mag_mask) > max_mag)
+        && !any((d1 & mag_mask) > max_mag)
+        && !any((d2 & mag_mask) > max_mag);
+    if (!xform_ok) {
+        d0 = uint4(0u, 0u, 0u, 0u);
+        d1 = uint4(0u, 0u, 0u, 0u);
+        d2 = uint4(0u, 0u, 0u, 0u);
+        d3.x &= 0x00FFFFFFu;
+    }
     uint2 blas = d3.zw;
     uint copy = 4294967295u;
     if (blas.x != 0u || blas.y != 0u) {
@@ -18691,5 +19014,56 @@ mod live_parts_tests {
         assert!(!hw_rt_enabled_for(None, true));
         assert!(hw_rt_enabled_for(Some(true), true));
         assert!(!hw_rt_enabled_for(Some(false), false));
+    }
+
+    #[test]
+    fn w14a13_tlas_visibility_and_env_guards() {
+        use super::{Recorded, from_newest_submitted, parse_rt_stable_tops, parse_rt_tlas_guard, visible_version};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mk = |list: u64, submitted: bool| Recorded {
+            list,
+            submitted: Arc::new(AtomicBool::new(submitted)),
+            buildq_fence: None,
+        };
+        let first = mk(10, false);
+        assert_eq!(visible_version(20, &first, &[], |r: &Recorded| r), None);
+        assert_eq!(visible_version(10, &first, &[], |r: &Recorded| r), Some(None));
+        first.submitted.store(true, Ordering::Release);
+        assert_eq!(visible_version(20, &first, &[], |r: &Recorded| r), Some(None));
+
+        let mut earlier = vec![mk(10, true)];
+        let own = mk(20, false);
+        assert_eq!(visible_version(20, &own, &earlier, |r| r), Some(None));
+        assert_eq!(visible_version(40, &own, &earlier, |r| r), Some(Some(0)));
+        earlier.push(own.clone());
+        from_newest_submitted(&mut earlier, Recorded::submitted);
+        assert_eq!(earlier.len(), 2);
+        let foreign = mk(30, false);
+        assert_eq!(visible_version(20, &foreign, &earlier, |r| r), Some(Some(1)));
+        assert_eq!(visible_version(40, &foreign, &earlier, |r| r), Some(Some(0)));
+        own.submitted.store(true, Ordering::Release);
+        assert_eq!(visible_version(40, &foreign, &earlier, |r| r), Some(Some(1)));
+        from_newest_submitted(&mut earlier, Recorded::submitted);
+        assert_eq!(earlier.len(), 1);
+        assert_eq!(earlier[0].list, 20);
+
+        assert!(!parse_rt_tlas_guard(None));
+        assert!(parse_rt_tlas_guard(Some("1")));
+        assert!(parse_rt_stable_tops(None));
+        assert!(!parse_rt_stable_tops(Some("0")));
+
+        // WL-A6 invariant: never emit SM6 isfinite() in CS 5.1 RT shader code (comments excluded).
+        let has_code_isfinite = |src: &str| {
+            src.lines()
+                .map(str::trim_start)
+                .filter(|l| !l.starts_with("//"))
+                .any(|l| l.contains("isfinite"))
+        };
+        assert!(!has_code_isfinite(super::INSTANCES));
+        assert!(super::INSTANCES.contains("0x501502F9u"));
+        assert!(!has_code_isfinite(include_str!("rt/culler.hlsl")));
+        assert!(include_str!("rt/culler.hlsl").contains("0x501502F9u"));
     }
 }

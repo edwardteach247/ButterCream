@@ -784,6 +784,37 @@ pub(crate) fn shader_writable(at: usize, len: usize) {
     }
 }
 
+/// Evicts uploaded buffer objects overlapping `[address, address + len)` before
+/// binding a writable UAV (`W14A-5`, `02-larpcity #370` `b1b80864a`).
+/// Leaving at dispatch time would strand the first shader stores in the uploaded copy.
+#[inline]
+pub(crate) fn shader_writes(address: u64, len: u64) {
+    if let Ok(at) = usize::try_from(address) {
+        shader_writable(at, usize::try_from(len).unwrap_or(usize::MAX));
+    }
+}
+
+#[cfg(test)]
+/// Removes the test buffer object from the registry on drop (`02-larpcity #370`).
+pub(crate) struct TestUploaded(usize);
+
+#[cfg(test)]
+impl TestUploaded {
+    /// Registers a disjoint borrowed allocation for the lifetime of the guard.
+    pub(crate) fn register(start: usize, len: usize) -> Self {
+        let object = Object::new(start, len, 0, 0, Heap::Coherent, false, true);
+        assert!(created_borrowed(&object), "test allocation already registered");
+        Self(start)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestUploaded {
+    fn drop(&mut self) {
+        let _ = released_borrowed(self.0);
+    }
+}
+
 /// Write locks opened on objects so far, counted after the object's own
 /// count ([`opened`]).
 static OPENED: AtomicU64 = AtomicU64::new(0);
@@ -1428,4 +1459,38 @@ pub(crate) fn report(frames: f64) {
         ever[CHANGED],
         ever[UNREADABLE],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shader_writes_leave_only_overlapping_objects() {
+        // Use a dedicated high synthetic address block disjoint from live allocations.
+        let start = usize::MAX - 4096;
+        let guards = [0usize, 64, 128, 192].map(|off| TestUploaded::register(start + off, 64));
+        assert!(guards.iter().all(|g| in_one(g.0, 64)));
+
+        // Zero-length write evicts nothing.
+        shader_writes((start + 65) as u64, 0);
+        assert!(guards.iter().all(|g| in_one(g.0, 64)));
+
+        // Span crossing objects 1 and 2 evicts only objects 1 and 2.
+        shader_writes((start + 64) as u64, 65);
+        assert!(in_one(guards[0].0, 64));
+        assert!(!in_one(guards[1].0, 64));
+        assert!(!in_one(guards[2].0, 64));
+        assert!(in_one(guards[3].0, 64));
+        assert_eq!(at(guards[1].0).unwrap().left.load(Relaxed), Leave::ShaderWrites as u8);
+        assert_eq!(at(guards[2].0).unwrap().left.load(Relaxed), Leave::ShaderWrites as u8);
+
+        // Trailing 1-byte overlap evicts object 3 while leaving object 0 untouched.
+        shader_writes((start + 255) as u64, 8);
+        assert!(!in_one(guards[3].0, 64));
+        assert!(in_one(guards[0].0, 64));
+
+        drop(guards);
+        assert!(at(start).is_none());
+    }
 }

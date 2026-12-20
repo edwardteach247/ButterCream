@@ -303,14 +303,17 @@ pub(crate) fn desc_eq_64(a: &[u32; 16], b: &[u32; 16]) -> bool {
     desc_eq_64_scalar(a, b)
 }
 
-/// Exact bit-level equivalent of `INSTANCES` HLSL finite transform check:
-/// `!any((d0 & 0x7F800000) == 0x7F800000) && !any((d1 & ...) == ...) && !any((d2 & ...) == ...)`.
+/// Bitwise IEEE-754 transform sanitizer (`WL-A6`, `66-native-runtime-amd` `d7a9eb80` NR3):
+/// rejects NaN/Inf and any component with `|x| > 1e10` (`0x5015_02F9 == 1e10f32.to_bits()`)
+/// with a single unsigned magnitude compare (never SM6 `isfinite()`).
+const TRANSFORM_MAG_MASK: u32 = 0x7FFF_FFFF;
+const TRANSFORM_MAX_MAG: u32 = 0x5015_02F9;
+
 #[inline(always)]
 fn transform_is_finite_scalar(words: &[u32; 16]) -> bool {
-    const EXP_MASK: u32 = 0x7F80_0000;
     let mut i = 0usize;
     while i < 12 {
-        if (words[i] & EXP_MASK) == EXP_MASK {
+        if (words[i] & TRANSFORM_MAG_MASK) > TRANSFORM_MAX_MAG {
             return false;
         }
         i += 1;
@@ -322,18 +325,21 @@ fn transform_is_finite_scalar(words: &[u32; 16]) -> bool {
 #[target_feature(enable = "avx2")]
 unsafe fn transform_is_finite_avx2_aligned(words: &AlignedDesc) -> bool {
     use core::arch::x86_64::{
-        __m128i, __m256i, _mm_and_si128, _mm_cmpeq_epi32, _mm_load_si128, _mm_movemask_epi8,
-        _mm256_and_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi32, _mm256_load_si256,
+        __m128i, __m256i, _mm_and_si128, _mm_cmpgt_epi32, _mm_load_si128, _mm_movemask_epi8,
+        _mm256_and_si256, _mm256_castsi256_si128, _mm256_cmpgt_epi32, _mm256_load_si256,
         _mm256_movemask_epi8, _mm256_set1_epi32,
     };
     // SAFETY: `AlignedDesc` is 64-byte aligned; aligned loads cover dwords `0..8` (+0) and `8..12` (+32).
+    // Both masked magnitude and `TRANSFORM_MAX_MAG` have bit 31 cleared, so signed `cmpgt_epi32` is exact.
     unsafe {
-        let inf256 = _mm256_set1_epi32(0x7F80_0000u32 as i32);
-        let inf128 = _mm256_castsi256_si128(inf256);
+        let mag256 = _mm256_set1_epi32(TRANSFORM_MAG_MASK as i32);
+        let max256 = _mm256_set1_epi32(TRANSFORM_MAX_MAG as i32);
+        let mag128 = _mm256_castsi256_si128(mag256);
+        let max128 = _mm256_castsi256_si128(max256);
         let v01 = _mm256_load_si256(words.0.as_ptr().cast::<__m256i>());
         let v2 = _mm_load_si128(words.0.as_ptr().add(8).cast::<__m128i>());
-        let bad01 = _mm256_cmpeq_epi32(_mm256_and_si256(v01, inf256), inf256);
-        let bad2 = _mm_cmpeq_epi32(_mm_and_si128(v2, inf128), inf128);
+        let bad01 = _mm256_cmpgt_epi32(_mm256_and_si256(v01, mag256), max256);
+        let bad2 = _mm_cmpgt_epi32(_mm_and_si128(v2, mag128), max128);
         (_mm256_movemask_epi8(bad01) | _mm_movemask_epi8(bad2)) == 0
     }
 }
@@ -353,18 +359,20 @@ fn transform_is_finite_aligned_fast(words: &AlignedDesc, use_avx2: bool) -> bool
 #[target_feature(enable = "avx2")]
 unsafe fn transform_is_finite_avx2(words: &[u32; 16]) -> bool {
     use core::arch::x86_64::{
-        __m128i, __m256i, _mm_and_si128, _mm_cmpeq_epi32, _mm_loadu_si128, _mm_movemask_epi8,
-        _mm256_and_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi32, _mm256_loadu_si256,
+        __m128i, __m256i, _mm_and_si128, _mm_cmpgt_epi32, _mm_loadu_si128, _mm_movemask_epi8,
+        _mm256_and_si256, _mm256_castsi256_si128, _mm256_cmpgt_epi32, _mm256_loadu_si256,
         _mm256_movemask_epi8, _mm256_set1_epi32,
     };
     // SAFETY: `words` holds 16 `u32`s (64 bytes); loads cover dwords `0..8` and `8..12`.
     unsafe {
-        let inf256 = _mm256_set1_epi32(0x7F80_0000u32 as i32);
-        let inf128 = _mm256_castsi256_si128(inf256);
+        let mag256 = _mm256_set1_epi32(TRANSFORM_MAG_MASK as i32);
+        let max256 = _mm256_set1_epi32(TRANSFORM_MAX_MAG as i32);
+        let mag128 = _mm256_castsi256_si128(mag256);
+        let max128 = _mm256_castsi256_si128(max256);
         let v01 = _mm256_loadu_si256(words.as_ptr().cast::<__m256i>());
         let v2 = _mm_loadu_si128(words.as_ptr().add(8).cast::<__m128i>());
-        let bad01 = _mm256_cmpeq_epi32(_mm256_and_si256(v01, inf256), inf256);
-        let bad2 = _mm_cmpeq_epi32(_mm_and_si128(v2, inf128), inf128);
+        let bad01 = _mm256_cmpgt_epi32(_mm256_and_si256(v01, mag256), max256);
+        let bad2 = _mm_cmpgt_epi32(_mm_and_si128(v2, mag128), max128);
         (_mm256_movemask_epi8(bad01) | _mm_movemask_epi8(bad2)) == 0
     }
 }
@@ -1619,6 +1627,9 @@ impl TlasGraph {
             raw_id_mask & 0x00FF_FFFF
         };
         let mut packed_w = *gw;
+        if !is_finite {
+            packed_w[..12].fill(0);
+        }
         packed_w[12] = final_id_mask;
         packed_w[13] = contrib_flags;
         packed_w[14] = host_va as u32;
@@ -1748,6 +1759,9 @@ impl TlasGraph {
             raw_id_mask & RM_ID_MASK
         };
         let mut packed_w = *gw;
+        if !is_finite {
+            packed_w[..12].fill(0);
+        }
         packed_w[12] = final_id_mask;
         packed_w[13] = contrib_flags;
         packed_w[14] = host_va as u32;
@@ -5344,9 +5358,10 @@ mod tests {
             let mut d = *g;
             // d3.y &= 0x0FFFFFFFu;
             d[13] &= 0x0FFF_FFFF;
-            // Finite check on d0, d1, d2 (12 floats).
-            let finite = (0..12).all(|k| (d[k] & 0x7F80_0000) != 0x7F80_0000);
+            // Bitwise IEEE-754 finite + |x| <= 1e10 check on d0, d1, d2 (12 floats).
+            let finite = (0..12).all(|k| (d[k] & 0x7FFF_FFFF) <= 0x5015_02F9);
             if !finite {
+                d[..12].fill(0);
                 d[12] &= 0x00FF_FFFF;
             }
             let blas_lo = d[14];
@@ -5469,27 +5484,37 @@ mod tests {
             }
         }
 
-        // Every transform float position with +Inf, -Inf, +qNaN, -qNaN, sNaN must be non-finite.
+        // Every transform float position with +Inf, -Inf, +qNaN, -qNaN, sNaN, or |x| > 1e10 must be rejected.
         let non_finite_bits = [
             0x7F80_0000u32, // +Inf
             0xFF80_0000u32, // -Inf
             0x7FC0_0000u32, // +qNaN
             0xFFC0_0001u32, // -qNaN
             0x7F80_0001u32, // sNaN
+            0x5015_02FAu32, // just above +1e10
+            0xD015_02FAu32, // just below -1e10
+            f32::MAX.to_bits(),
+            f32::MIN.to_bits(),
         ];
         for lane in 0..12 {
             for bits in non_finite_bits {
                 let mut w = base;
                 w[lane] = bits;
-                assert!(!transform_is_finite(&w), "lane {lane} bits {bits:#x} must be non-finite");
+                assert!(!transform_is_finite(&w), "lane {lane} bits {bits:#x} must be rejected");
             }
         }
 
-        // -0.0, subnormals, and +/-f32::MAX must remain finite.
-        for bits in [0x8000_0000u32, 0x0000_0001, 0x007F_FFFF, f32::MAX.to_bits(), f32::MIN.to_bits()] {
+        // -0.0, subnormals, and +/-1e10 must remain valid.
+        for bits in [
+            0x8000_0000u32,
+            0x0000_0001,
+            0x007F_FFFF,
+            0x5015_02F9, // +1e10
+            0xD015_02F9, // -1e10
+        ] {
             let mut w = base;
             w[5] = bits;
-            assert!(transform_is_finite(&w), "bits {bits:#x} must stay finite");
+            assert!(transform_is_finite(&w), "bits {bits:#x} must stay valid");
         }
 
         // Verify aligned AND unaligned SIMD copy produces bit-exact output.
