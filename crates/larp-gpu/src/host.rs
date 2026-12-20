@@ -706,6 +706,28 @@ static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Entered at `Host::submit`, `execute_present_copy`, and `send_frame` pre-start
+/// and released immediately after `STARTED` advances, so retirements during
+/// pre-start sweeps or concurrent threads stamp `started + 1` (`V6-A5`,
+/// `72-kittygasm-mogasmic 6d89d8e`).
+static SUBMIT_PRE_START: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct PreStartGuard;
+
+impl PreStartGuard {
+    #[inline]
+    fn enter() -> Self {
+        SUBMIT_PRE_START.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for PreStartGuard {
+    #[inline]
+    fn drop(&mut self) {
+        SUBMIT_PRE_START.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// Host submissions started so far, and the number up to which they have
 /// finished: what is noted at the first is read by no list the card may
@@ -4125,14 +4147,33 @@ pub(crate) fn held_for_lists() -> [u64; 5] {
     std::array::from_fn(|i| HELD_FOR_LISTS[i].load(Ordering::Relaxed))
 }
 
+/// Computes the retirement fence stamp for an object retired now (`V6-A5`,
+/// `72-kittygasm-mogasmic 6d89d8e`):
+/// - `None` when idle (`!pre_start && started <= finished`): safe to drop now.
+/// - `Some(started + 1)` whenever a submission is in its pre-start window,
+///   even if earlier submissions are already in flight (`started > finished`).
+/// - `Some(started)` when submissions are in flight outside pre-start.
+#[inline]
+const fn retirement_stamp(pre_start: bool, started: u64, finished: u64) -> Option<u64> {
+    if !pre_start && started <= finished {
+        None
+    } else if pre_start {
+        Some(started + 1)
+    } else {
+        Some(started)
+    }
+}
+
 #[inline]
 fn retire_at() -> Option<u64> {
-    // Load `FINISHED` before `STARTED` (`18-larpcity-neo e59fa77+232f3cd`):
-    // `started <= finished` proves every submission active at the later
-    // `STARTED` load had already completed before `FINISHED` was observed.
+    // Load `SUBMIT_PRE_START` and `FINISHED` before `STARTED`
+    // (`18-larpcity-neo e59fa77+232f3cd`, `72-kittygasm-mogasmic 6d89d8e`):
+    // if `pre_start` is observed false after a submission dropped its guard,
+    // the later `SeqCst` load of `STARTED` observes that submission's increment.
+    let pre_start = SUBMIT_PRE_START.load(Ordering::SeqCst) != 0;
     let finished = FINISHED.load(Ordering::Acquire);
-    let started = STARTED.load(Ordering::Acquire);
-    (started > finished).then_some(started)
+    let started = STARTED.load(Ordering::SeqCst);
+    retirement_stamp(pre_start, started, finished)
 }
 
 fn push_retired_for_lists(stamp: u64, bytes: u64, obj: RetiredListObj) {
@@ -4229,13 +4270,11 @@ static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 const REAPER_BYTE_BUDGET: usize = 256 * 1024 * 1024;
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
-    let finished = FINISHED.load(Ordering::Acquire);
-    let started = STARTED.load(Ordering::Acquire);
-    if started <= finished {
+    let Some(started) = retire_at() else {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         reap_now(bytes, object);
         return;
-    }
+    };
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     if retirebuckets::on() {
         let len = retirebuckets::retire_release(started, bytes, Box::new(object));
@@ -4253,13 +4292,11 @@ pub(crate) fn retire_release_many<T: Send + 'static>(entries: usize, bytes: usiz
     if object.is_empty() {
         return;
     }
-    let finished = FINISHED.load(Ordering::Acquire);
-    let started = STARTED.load(Ordering::Acquire);
-    if started <= finished {
+    let Some(started) = retire_at() else {
         RETIREMENTS[0].fetch_add(entries as u64, Ordering::Relaxed);
         reap_now(bytes, object);
         return;
-    }
+    };
     RETIREMENTS[1].fetch_add(entries as u64, Ordering::Relaxed);
     if retirebuckets::on() {
         let len = retirebuckets::retire_release(started, bytes, Box::new(object));
@@ -5499,6 +5536,10 @@ fn presents_landed(last: u64) {
         p.land = (p.land.0 + 1, p.land.1 + us, p.land.2.max(us));
         ADAPTIVE_LANDED.fetch_add(1, Ordering::Relaxed);
         ADAPTIVE_LAND_US.fetch_add(us, Ordering::Relaxed);
+        if vblanks::jit_pacer_enabled() {
+            vblanks::jit_pacer_observe_gpu_frame(us.saturating_mul(1_000));
+            JIT_PACER_FLIGHT_OBSERVED.store(true, Ordering::Release);
+        }
     }
     PRESENTS_FRONT_SUB.store(p.flying.front().map_or(u64::MAX, |e| e.0), Ordering::Release);
     PRESENTS_FLYING.store(p.flying.len(), Ordering::Release);
@@ -5828,6 +5869,12 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         if let Err(e) = removed_reason(&host.device) {
             removed = true;
             crate::heaps::mark_device_lost();
+            // Collect DRED once if the caller did not already include it, keeping
+            // `; device removed: {reason}` last before debug-layer text (`V6-A8`,
+            // `01-vodka 166e067/03bb7da/2839869`). Never hold locks across `fail()`.
+            if dred_any_enabled() {
+                text.push_str(&host.early_removal_data());
+            }
             text.push_str(&format!("; device removed: {e}"));
             if let Some(kind) = removal_kind(e.code()) {
                 text.push_str(&format!(" [{kind}]"));
@@ -9209,6 +9256,22 @@ const fn is_all_subresources(sub: [u32; 6]) -> bool {
     sub[0] == crate::barriers::WHOLE[0] && sub[1] == 0
 }
 
+/// Subresource range `HostList::twin_out` transitions around `record_plane_pass`
+/// (`V6-A6`). When `local` is `true` (exit barrier emitted inside `twin_out`),
+/// mirrors `barriers::twin_depth_sub` so ranged barriers touch plane 0 only; when
+/// `false` (exit barrier fused into `barriers::apply_side_effects_before`), keeps
+/// `WHOLE` to match `barriers::can_fuse_plane_pass`.
+#[inline]
+const fn depth_plane_sub(sub: [u32; 6], local: bool) -> [u32; 6] {
+    if !local || is_all_subresources(sub) {
+        crate::barriers::WHOLE
+    } else if sub[1] == 0 {
+        sub
+    } else {
+        [sub[0], sub[1], sub[2], sub[3], 0, 1]
+    }
+}
+
 /// Views of twins the pass reads in its primary shader-visible heap.
 /// On the fallback (non-same-heap) path, slots are leased per recording
 /// (`PlaneSlotPool` / `PlaneSlotsLease`) and retired past GPU completion via
@@ -10096,6 +10159,66 @@ fn dred_any_enabled() -> bool {
     dred_mode() != DredMode::Off
 }
 
+/// Hardware DRED enabled (`LARP_D3D12_DRED=hw|auto|pf|1|full`): page-fault
+/// allocation output is enabled so empty initial reads retry once (`V6-A8`,
+/// `01-vodka 2839869`).
+#[inline(always)]
+fn dred_hw_on() -> bool {
+    dred_any_enabled()
+}
+
+/// Lock-free once-gate serializing DRED collection without holding any mutex
+/// across driver queries or `host::fail()` (`V6-A8`, `01-vodka 03bb7da`).
+struct DredGate {
+    owner: std::sync::atomic::AtomicU32,
+    finished: std::sync::atomic::AtomicBool,
+}
+
+const DRED_WAIT: std::time::Duration = std::time::Duration::from_millis(2500);
+
+impl DredGate {
+    const fn new() -> Self {
+        Self {
+            owner: std::sync::atomic::AtomicU32::new(0),
+            finished: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn collect(&self, timeout: std::time::Duration, collect: impl FnOnce() -> String) -> String {
+        let tid = thread_id();
+        if let Err(owner) =
+            self.owner
+                .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire)
+        {
+            if owner == tid {
+                return if self.finished.load(Ordering::Acquire) {
+                    String::new()
+                } else {
+                    "; DRED already in progress on this thread".to_owned()
+                };
+            }
+            let start = std::time::Instant::now();
+            while !self.finished.load(Ordering::Acquire) {
+                if start.elapsed() >= timeout {
+                    return "; timed out waiting for DRED on another thread".to_owned();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            return "; another thread handled DRED".to_owned();
+        }
+        struct FinishGuard<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for FinishGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _finish = FinishGuard(&self.finished);
+        let data = collect();
+        tracing::error!("device removal: DRED{data}");
+        data
+    }
+}
+
 /// Preserved public signature (`larp-hle` / `apps/larp` call site); DRED is no longer
 /// auto-enabled across subsequent runs via a crash mark (`W11E++-1`, `47-clancy-larp ffbf0bb`).
 pub fn dred_mark_folder(_dir: std::path::PathBuf) {}
@@ -10138,6 +10261,37 @@ mod dred_tests {
         );
         assert!(super::removal_kind(DXGI_ERROR_DEVICE_REMOVED).is_some_and(|s| s.starts_with("DEVICE_REMOVED:")));
         assert_eq!(super::removal_kind(windows::Win32::Foundation::E_FAIL), None);
+    }
+
+    #[test]
+    fn dred_gate_collects_once_and_skips_self_repeat_or_deadlock() {
+        let gate = super::DredGate::new();
+        let first = gate.collect(std::time::Duration::from_millis(200), || {
+            assert_eq!(
+                gate.collect(std::time::Duration::from_millis(200), || panic!("reentered")),
+                "; DRED already in progress on this thread"
+            );
+            "; fault".to_owned()
+        });
+        assert_eq!(first, "; fault");
+        assert!(gate.collect(std::time::Duration::from_millis(200), || panic!("collected twice")).is_empty());
+        let loser = std::thread::scope(|scope| {
+            scope
+                .spawn(|| gate.collect(std::time::Duration::from_millis(200), || panic!("loser collected")))
+                .join()
+                .unwrap()
+        });
+        assert_eq!(loser, "; another thread handled DRED");
+    }
+
+    #[test]
+    fn dred_gate_times_out_for_stuck_owner() {
+        let gate = super::DredGate::new();
+        gate.owner.store(u32::MAX, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            gate.collect(std::time::Duration::from_millis(10), || panic!("timed-out loser collected")),
+            "; timed out waiting for DRED on another thread"
+        );
     }
 }
 
@@ -25722,8 +25876,10 @@ impl Host {
         // Order: submitted, graphics turn, line. Publish a real flight and
         // `signalled[graphics]` before dropping `submitted` so concurrent
         // `COMPUTE` checks never miss the FG list (`#6189`).
+        let pre_start = PreStartGuard::enter();
         let mut submitted = self.lock_submitted();
-        let number = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        let number = STARTED.fetch_add(1, Ordering::SeqCst) + 1;
+        drop(pre_start);
         submitted[graphics] += 1;
         let mark = submitted[graphics];
         self.queue_op(graphics);
@@ -25908,8 +26064,10 @@ impl Host {
     ) -> u64 {
         crate::queue::drain_submit_lane();
         late_threads();
+        let pre_start = PreStartGuard::enter();
         let mut submitted = self.lock_submitted();
-        let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        let this_submission = STARTED.fetch_add(1, Ordering::SeqCst) + 1;
+        drop(pre_start);
         let compute_wait = self
             .flights_lazy(crate::queues::COMPUTE, 0, |flights, waited| {
                 let mut need = 0u64;
@@ -26063,6 +26221,7 @@ impl Host {
             }
         }
         let _flight_submit = FlightSubmitGuard(larp_core::flight::note_submit_begin());
+        let pre_start = PreStartGuard::enter();
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -26247,7 +26406,8 @@ impl Host {
         // The title's freed view slots whose lists have finished go back to its pool.
         crate::slotfree::send();
         let t_begin2 = begin_hitch.then(std::time::Instant::now);
-        let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        let this_submission = STARTED.fetch_add(1, Ordering::SeqCst) + 1;
+        drop(pre_start);
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
         // value waits before it wait for. Otherwise it waits for compute
@@ -26320,6 +26480,16 @@ impl Host {
                 self.flush_pending_placedrt(this_submission);
             }
         }
+        // V6-E3 (`LARP_GPU_DESC_PATCHER=0|1`, default OFF): deferred pending
+        // descriptor accessors from `v6-g4`/`v6-g5` — NO dead calls or runtime cost.
+        // Blockers: (1) `descriptor/host.rs:1271` `HostHeap::indirection` is private
+        // (needs `pub(crate) fn indirection(&self) -> Option<&IndirectionTable>`),
+        // (2) `descriptor/indirection.rs:86` `title_null` is private (or use
+        // `HostHeap::title_null`), plus an active-view-heap iterator for
+        // `dirty_ring()` drains (and private `HostHeap::strides` at `:1311` if
+        // `dst_meta` is desired). Once exposed, lazily init
+        // `GpuDescriptorPatcher::new_if_enabled(self)` and dispatch on
+        // `pre_lists.as_mut().list7_for(...)` here before `object_send`.
         // Uploads into title texture objects at the title's events (`crate::texevents`,
         // video planes): skip for `present_copy` (`own`) and for compute submissions
         // that bind neither a view heap nor named textures (so they stay batched into
@@ -27785,7 +27955,6 @@ impl Host {
 
     /// W8A-10 (`18-larpcity-neo 4c6c7248`): Lock-free early GPU removal DRED path for copy,
     /// upload, or view failures that may already hold shadow or descriptor locks.
-    #[allow(dead_code)]
     pub(crate) fn early_removal_data(&self) -> String {
         self.collect_removal_data(&[], false)
     }
@@ -27794,6 +27963,11 @@ impl Host {
         if !dred_any_enabled() {
             return dred_disabled_note().to_owned();
         }
+        static DRED_GATE: DredGate = DredGate::new();
+        DRED_GATE.collect(DRED_WAIT, || self.collect_removal_data_inner(runs, lookup_ranges))
+    }
+
+    fn collect_removal_data_inner(&self, runs: &[&HostList], lookup_ranges: bool) -> String {
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
             return "; no device-removed data from this D3D12".to_owned();
@@ -27803,7 +27977,18 @@ impl Host {
         // SAFETY: the outputs are the runtime's, valid while the device
         // lives; nodes are walked as linked, histories have their counts.
         unsafe {
-            if let Ok(fault) = dred.GetPageFaultAllocationOutput1()
+            let mut fault_res = dred.GetPageFaultAllocationOutput1();
+            // The plain output: the extended one (with marker texts) came
+            // back without stopped lists on this host.
+            let mut crumbs_res = dred.GetAutoBreadcrumbsOutput();
+            let has_fault = fault_res.as_ref().is_ok_and(|f| f.PageFaultVA != 0);
+            let has_crumbs = crumbs_res.as_ref().is_ok_and(|c| !c.pHeadAutoBreadcrumbNode.is_null());
+            if dred_hw_on() && !has_fault && !has_crumbs {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                fault_res = dred.GetPageFaultAllocationOutput1();
+                crumbs_res = dred.GetAutoBreadcrumbsOutput();
+            }
+            if let Ok(fault) = fault_res
                 && fault.PageFaultVA != 0
             {
                 let va = fault.PageFaultVA;
@@ -27835,9 +28020,7 @@ impl Host {
                     text.push_str(&crate::descriptor::host::near_heaps(va));
                 }
             }
-            // The plain output: the extended one (with marker texts) came
-            // back without stopped lists on this host.
-            let crumbs = match dred.GetAutoBreadcrumbsOutput() {
+            let crumbs = match crumbs_res {
                 Ok(crumbs) => crumbs,
                 // Without the settings the runtime answers DXGI_ERROR_UNSUPPORTED
                 // (0x887A0004), which reads like the removal's reason: it is not.
@@ -29865,12 +30048,23 @@ impl HostList {
             crate::resource::TWINS_KEPT[1].fetch_add(1, Ordering::Relaxed);
             return false;
         }
+        // Stencil-only ranged barriers never enter `record_plane_pass`; skip
+        // emitting a depth-plane transition/discard that nothing will overwrite.
+        if sub[1] != 0 && sub[5] > 0 && sub[4] > 0 {
+            return false;
+        }
         self.holds_twin(twin);
         self.mark_gpu_work();
         let mut recorded_pass: Option<bool> = None;
         let mut skipped_exit = false;
         crate::query::outside(self, || {
-            let [write, back] = crate::barriers::depth_written(depth);
+            let planes = depth.shape()[2];
+            let depth_sub = depth_plane_sub(sub, !skip_exit_barrier);
+            let [write, back] = crate::barriers::depth_written_sub(
+                depth,
+                depth_sub,
+                crate::barriers::depth_written_discard_enter(planes, depth_sub),
+            );
             crate::barriers::record_textures(&self.list, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
             recorded_pass = record_plane_pass(self, &depth.texture, &plane.texture, sub);
@@ -35087,6 +35281,38 @@ fn wait_graphics_fence_bounded(target: u64) {
     });
 }
 
+/// Opt-in `V6-E5` (`LARP_JIT_PACER=1`, default OFF) frame-start and flight-observation
+/// state; untouched when `vblanks::jit_pacer_enabled()` is false.
+static JIT_PACER_FRAME_START_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static JIT_PACER_FLIGHT_OBSERVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+fn jit_pacer_frame_start_hold() {
+    if !vblanks::jit_pacer_enabled() {
+        return;
+    }
+    let now_ns = vblanks::jit_pacer_monotonic_ns();
+    let target = LAST_PRESENT_GFX_FENCE.load(Ordering::Acquire);
+    let prev_gpu_completed = if target == 0 {
+        true
+    } else {
+        host_if_initialized().is_none_or(|host| {
+            // SAFETY: free-threaded fence query; treat device loss (`u64::MAX`) as
+            // completed so the pacer never sleeps on a removed device.
+            let cur = unsafe { host.fences[crate::queues::GRAPHICS].GetCompletedValue() };
+            cur == u64::MAX || cur >= target
+        })
+    };
+    let hold_ns = vblanks::jit_pacer_hold_ns(now_ns, prev_gpu_completed, None);
+    if hold_ns > 0 {
+        let _zone = larp_tracy::zone!("frame start: jit tail pacer hold");
+        std::thread::sleep(std::time::Duration::from_nanos(hold_ns));
+        JIT_PACER_FRAME_START_NS.store(vblanks::jit_pacer_monotonic_ns(), Ordering::Release);
+    } else {
+        JIT_PACER_FRAME_START_NS.store(now_ns, Ordering::Release);
+    }
+}
+
 /// Waits on the swapchain's frame-latency waitable object at Frame Start (before
 /// simulation reads input), never on `larp-submit` at frame end (Wave B.2 / Wall V2-12).
 /// Under uncapped tearing (`WAITABLE_HANDLE == 0`) when GPU-bound (`frame_ahead == 0`)
@@ -35102,11 +35328,13 @@ pub(crate) fn wait_waitable_frame_start() {
         unsafe {
             WaitForSingleObject(windows::Win32::Foundation::HANDLE(raw as *mut _), 1000);
         }
+        jit_pacer_frame_start_hold();
         return;
     }
     if uncapped_tearing_fence_gate_active() {
         wait_graphics_fence_bounded(LAST_PRESENT_GFX_FENCE.load(Ordering::Acquire));
     }
+    jit_pacer_frame_start_hold();
 }
 
 /// V5-A6: Submit-thread backpressure guard for `frame::wait()` under uncapped tearing.
@@ -35587,6 +35815,17 @@ impl Meter {
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+            if vblanks::jit_pacer_enabled() {
+                if dt_us > 200_000 {
+                    // Pause / loading / alt-tab gap (> 200 ms): match `JIT_MAX_SAMPLE_NS`.
+                    JIT_PACER_FRAME_START_NS.store(0, Ordering::Release);
+                    JIT_PACER_FLIGHT_OBSERVED.store(false, Ordering::Release);
+                    vblanks::jit_pacer_reset_for_pause();
+                } else if !JIT_PACER_FLIGHT_OBSERVED.swap(false, Ordering::AcqRel) {
+                    // Sync / non-`present_ahead` fallback when `presents_landed` did not observe a flight.
+                    vblanks::jit_pacer_observe_gpu_frame(u64::from(dt_us).saturating_mul(1_000));
+                }
+            }
             self.intervals.push(dt_us);
             let (t_ms, draws_delta) = crate::hitch::frame_end(dt_us);
             crate::queue::ahead::note_frame_draws(draws_delta);
@@ -36840,6 +37079,14 @@ impl Host {
             );
             if !pq_live && !crate::draw::is_null_exec() {
                 record_present_gfx_fence(self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire));
+                if vblanks::jit_pacer_enabled() {
+                    let now_ns = vblanks::jit_pacer_monotonic_ns();
+                    let start_ns = JIT_PACER_FRAME_START_NS.swap(0, Ordering::AcqRel);
+                    if start_ns != 0 && now_ns > start_ns {
+                        vblanks::jit_pacer_observe_cpu_build(now_ns - start_ns);
+                    }
+                    vblanks::jit_pacer_note_submit(now_ns);
+                }
             }
             if let Some(t0) = copy_t0 {
                 crate::hitch::record_extra(crate::hitch::Extra::PresentCopy, t0.elapsed().as_micros() as u64, frame);
@@ -43394,5 +43641,38 @@ mod pending_write_tests {
         assert!(fg_manual);
         assert_eq!(flags_manual.0 & SWP_NOACTIVATE.0, 0);
         assert_ne!(flags_manual.0 & SWP_SHOWWINDOW.0, 0);
+    }
+}
+
+#[cfg(test)]
+mod retirement_stamp_tests {
+    use super::retirement_stamp;
+
+    #[test]
+    fn retirement_stamp_covers_pre_start_submission_while_in_flight() {
+        assert_eq!(retirement_stamp(false, 10, 10), None);
+        assert_eq!(retirement_stamp(false, 12, 10), Some(12));
+        assert_eq!(retirement_stamp(true, 10, 10), Some(11));
+        assert_eq!(retirement_stamp(true, 12, 10), Some(13));
+    }
+}
+
+#[cfg(test)]
+mod depth_plane_sub_tests {
+    use super::depth_plane_sub;
+    use crate::barriers::{WHOLE, depth_written_discard_enter};
+
+    #[test]
+    fn scopes_local_ranged_barriers_to_depth_plane_and_keeps_fused_whole() {
+        assert_eq!(depth_plane_sub(WHOLE, true), WHOLE);
+        assert_eq!(depth_plane_sub([u32::MAX, 0, 1, 1, 1, 1], true), WHOLE);
+        let flat = [3, 0, 0, 0, 0, 0];
+        assert_eq!(depth_plane_sub(flat, true), flat);
+        assert_eq!(depth_plane_sub(flat, false), WHOLE);
+        let ranged = [1, 2, 0, 1, 0, 2];
+        let scoped = depth_plane_sub(ranged, true);
+        assert_eq!(scoped, [1, 2, 0, 1, 0, 1]);
+        assert!(depth_written_discard_enter(2, scoped));
+        assert!(!depth_written_discard_enter(2, depth_plane_sub(ranged, false)));
     }
 }
