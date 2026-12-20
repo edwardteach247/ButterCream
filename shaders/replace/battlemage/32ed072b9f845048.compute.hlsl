@@ -125,7 +125,11 @@ void comp_main()
                 _247 = _241.Proceed();
             } while (_247);
             uint _248 = _241.CommittedStatus();
-            float _250 = _241.CommittedRayT();
+            float _250 = 0.0f;
+            [branch] if (_248 == 1u)
+            {
+                _250 = _241.CommittedRayT();
+            }
             _251 = _248 == 1u;
             _253 = _250;
         }
