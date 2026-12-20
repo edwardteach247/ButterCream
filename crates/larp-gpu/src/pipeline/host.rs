@@ -1809,169 +1809,6 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 }
 
 impl HostPipeline {
-    /// Builds a `LegacyCompat` Tier-A (`MeshCorner` `vs_6_6`) or Tier-B (`ExpandedCs`)
-    /// pipeline when `!host.mesh_shaders() && legacy::compat().mesh_emul` (`NM-2b`).
-    fn build_legacy_mesh(
-        shaders: &[Arc<Shader>],
-        g: Option<&GraphicsState>,
-        quad: bool,
-        dynamic: bool,
-    ) -> Option<HostPipeline> {
-        let host = host()?;
-        let Some(g) = g else {
-            return refuse("legacy mesh pipeline missing graphics state", shaders);
-        };
-        let ms_shader = shaders.iter().find(|s| s.stage == "mesh")?;
-        let ps_shader = shaders.iter().find(|s| s.stage == "pixel");
-        let ms_container = ms_shader.container.get(crate::memman::Kind::Container);
-        let ps_dxil = ps_shader.and_then(|ps| ps.translated().map(|t| t.dxil()));
-        let req = crate::legacy::MeshLowerRequest {
-            ms_hash: &ms_shader.hash,
-            ms_container: &ms_container,
-            ps_hash: ps_shader.map(|ps| ps.hash.as_str()),
-            ps_dxil: ps_dxil.as_deref(),
-            bary_mode: crate::legacy::compat().bary_mode,
-        };
-        let (raster, depth_bias) = g.host_raster(dynamic);
-        let sample_mask = if quad { u32::MAX } else { g.sample_mask };
-        let depth_bounds = g.depth_bounds && host.depth_bounds();
-        let flags = if depth_bias.is_some() {
-            D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS
-        } else {
-            D3D12_PIPELINE_STATE_FLAG_NONE
-        };
-        let orig_tr = ms_shader.translated();
-        let orig_bindings = orig_tr.map_or_else(crate::legacy::BindingParity::default, |t| {
-            crate::legacy::BindingParity {
-                user_data_dwords: t.host.user_data_dwords(),
-                static_sampler_count: t.host.static_samplers.len(),
-                root_cbvs: t.host.root_cbvs.clone(),
-                root_srvs: t.host.root_srvs.clone(),
-                root_uavs: t.host.root_uavs.clone(),
-            }
-        });
-        let has_pixel = ps_shader.is_some();
-        let rs_flags = root_flags(false, false, has_pixel, false, false);
-        let empty_key = RootSigKey {
-            flags: rs_flags.0,
-            params: Vec::new(),
-            samplers: Vec::new(),
-        };
-        let (root, root_blob) = match root_signature(&host.device, &empty_key, &[], &[], rs_flags) {
-            Ok(pair) => pair,
-            Err(e) => {
-                tracing::warn!(error = %e, ?shaders, "legacy mesh root signature refused");
-                return refuse("legacy mesh root signature refused", shaders);
-            }
-        };
-        let res = crate::legacy::build_mesh_pipeline(
-            &req,
-            |artifact| {
-                let pso_name = g.with_described_raster(raster, quad, depth_bias.is_some(), |state| {
-                    super::blobs::name_root_places(
-                        "mesh corner",
-                        &root_blob,
-                        &[],
-                        &[&artifact.vs_dxil, artifact.ps_dxil.as_deref().unwrap_or(&[])],
-                        state,
-                    )
-                });
-                let (pso, vertices_per_group) =
-                    crate::legacy::mesh_corner::build_corner_mesh_pso(&orig_bindings, &artifact, |vs, ps| {
-                        let desc = crate::legacy::mesh_corner::corner_graphics_desc(
-                            &crate::legacy::mesh_corner::CornerPsoDesc {
-                                root: &root,
-                                vs,
-                                ps,
-                                blend: host_blend(&g.blend, &g.targets),
-                                sample_mask,
-                                raster,
-                                depth: g.depth,
-                                depth1: g.depth1(),
-                                depth_bounds,
-                                targets: g.targets,
-                                depth_format: g.depth_format,
-                                samples: g.samples,
-                                flags,
-                                name: &pso_name,
-                                cache: true,
-                            },
-                        );
-                        if depth_bounds {
-                            graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &pso_name, true)
-                        } else {
-                            super::blobs::pipeline_with_lib(
-                                &host.device,
-                                &pso_name,
-                                "graphics",
-                                true,
-                                |lib, wname| unsafe { lib.LoadGraphicsPipeline(wname, &desc) },
-                                |cached| unsafe {
-                                    let mode = if cached.is_some() { "load" } else { "make" };
-                                    super::blobs::create_graphics_pso(
-                                        &host.device,
-                                        &*with_cached(&desc, cached, |d, c| d.CachedPSO = c),
-                                        mode,
-                                    )
-                                },
-                            )
-                        }
-                    })?;
-                Ok((pso, crate::legacy::MeshExec::CornerVs { vertices_per_group }))
-            },
-            |_expanded| Err("legacy Tier-B ExpandedCs PSO wiring awaits larp-shader root ABI".to_owned()),
-        );
-        let (pso, mesh_exec) = match res {
-            Ok(pair) => pair,
-            Err(why) => {
-                tracing::warn!(reason = %why, ?shaders, "legacy mesh pipeline refused");
-                return refuse("legacy mesh pipeline refused", shaders);
-            }
-        };
-        let name: Arc<str> = Arc::from(format!("{shaders:?} (legacy)"));
-        let name_id = crate::host::intern_pipe_name(&name);
-        let alpha_blend = is_alpha_blend_pipeline(g);
-        let ff_reads = compute_ff_reads(&host_blend(&g.blend, &g.targets), &g.depth, depth_bounds);
-        Some(HostPipeline {
-            depth_bias,
-            _shared_shadow: None,
-            compute: false,
-            mesh: true,
-            mesh_exec,
-            alpha_blend,
-            corona: false,
-            pso,
-            ser: None,
-            root,
-            stages: Vec::new(),
-            shared_table_reads: Vec::new(),
-            traces_structures: false,
-            any_stores: false,
-            any_uav_writes: false,
-            simple_draw_eligible: false,
-            group_base: None,
-            indirect_bound: crate::indirect::BoundClass::Unread,
-            sr_shift: SrShift::None,
-            ff_reads,
-            pure_rt_water: PureRtWaterRole::None,
-            post_temporal_barrier: false,
-            window_visibility_barrier: false,
-            rt_gather_primary_far: false,
-            rt_gather_irradiance_far: false,
-            slots: 0,
-            inputs: Vec::new(),
-            rects: RectMode::None,
-            name,
-            name_id,
-            state: String::new(),
-            samples: g.samples.Count.max(1),
-            sample_mask,
-            quad_stage: false,
-            card_name: std::sync::OnceLock::new(),
-            spec: Arc::default(),
-        })
-    }
-
     /// Looks up the precomputed union of `named_bits` across stages sharing
     /// root table `slot`, if at least two stages of this pipeline read `slot`.
     #[inline]
@@ -2028,13 +1865,24 @@ impl HostPipeline {
             (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
             _ => None,
         };
+        let legacy_mesh = mesh.is_some() && !host()?.mesh_shaders();
+        if legacy_mesh && !crate::legacy::compat().mesh_emul {
+            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
+        }
         // Each stage: `(shader, visibility, quad_masked, unpacked_hpairs)`.
         let mut any_unpacked = false;
         let stages = if let Some(cs) = compute {
             vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false, false)]
         } else {
             let (first_shader, first_vis) = match (mesh, find("vertex")) {
-                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH),
+                (Some(ms), _) => (
+                    ms,
+                    if legacy_mesh {
+                        D3D12_SHADER_VISIBILITY_VERTEX
+                    } else {
+                        D3D12_SHADER_VISIBILITY_MESH
+                    },
+                ),
                 (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX),
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
             };
@@ -2076,12 +1924,6 @@ impl HostPipeline {
             stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false, false)));
             stages
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
-            if crate::legacy::compat().mesh_emul {
-                return Self::build_legacy_mesh(shaders, g, quad, dynamic);
-            }
-            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
-        }
         fn translation(s: &Shader, quad: bool, fallback: bool, lean: bool, unpacked: bool) -> Option<&Translated> {
             if super::blobs::is_cached_only() {
                 let slot = if unpacked {
@@ -2156,6 +1998,9 @@ impl HostPipeline {
         // replacement DXIL; `seal_dxil()` moves bytes out of `.host.dxil`).
         let caps = crate::hostcaps::of(&host.device);
         for (i, &(s, _, quad, unpacked)) in stages.iter().enumerate() {
+            if legacy_mesh && i == 0 {
+                continue;
+            }
             let selected = translation(s, quad, fallback, lean.of(i), unpacked)?;
             let dxil = selected.dxil();
             let stage_fallback =
@@ -2213,7 +2058,7 @@ impl HostPipeline {
         };
         let (root, root_blob, stage_bindings, sampler_places) = if fixed_list.is_none()
             && let Some(global) =
-                try_global_root_signature(host, compute.is_some(), mesh.is_some(), &stages, fallback, lean, translation)
+                try_global_root_signature(host, compute.is_some(), mesh.is_some() && !legacy_mesh, &stages, fallback, lean, translation)
         {
             global
         } else {
@@ -2864,6 +2709,150 @@ impl HostPipeline {
         };
         if let Some(first) = mesh {
             let ms = translation(stages[0].0, stages[0].2, fallback, lean.of(0), stages[0].3)?;
+            if legacy_mesh {
+                let ms_container = first.container.get(crate::memman::Kind::Container);
+                let pixel_bytes = code_bytes(&code(1));
+                let req = crate::legacy::MeshLowerRequest {
+                    ms_hash: &first.hash,
+                    ms_container: &ms_container,
+                    ps_hash: stages.get(1).map(|(ps, _, _, _)| ps.hash.as_str()),
+                    ps_dxil: (!pixel_bytes.is_empty()).then_some(pixel_bytes),
+                    bary_mode: crate::legacy::compat().bary_mode,
+                };
+                let orig_bindings = crate::legacy::BindingParity {
+                    user_data_dwords: ms.host.user_data_dwords(),
+                    static_sampler_count: ms.host.static_samplers.len(),
+                    root_cbvs: ms.host.root_cbvs.clone(),
+                    root_srvs: ms.host.root_srvs.clone(),
+                    root_uavs: ms.host.root_uavs.clone(),
+                };
+                let res = crate::legacy::build_mesh_pipeline(
+                    &req,
+                    |artifact| {
+                        if let MissingCapAction::Refuse(why) = missing_cap_action(caps, &artifact.vs_dxil, false) {
+                            return Err(format!("corner VS lacks host cap: {why}"));
+                        }
+                        let pso_name = g.with_described_raster(raster, quad, depth_bias.is_some(), |state| {
+                            super::blobs::name_root_places(
+                                "mesh corner",
+                                &root_blob,
+                                &sampler_places,
+                                &[&artifact.vs_dxil, artifact.ps_dxil.as_deref().unwrap_or(&[])],
+                                state,
+                            )
+                        });
+                        if !warming || !super::blobs::has_blob_on_disk(&pso_name) {
+                            super::blobs::label(format!("{shaders:?} (legacy corner)"));
+                        }
+                        let (pso, vertices_per_group) =
+                            crate::legacy::mesh_corner::build_corner_mesh_pso(&orig_bindings, &artifact, |vs, ps| {
+                                let desc = crate::legacy::mesh_corner::corner_graphics_desc(
+                                    &crate::legacy::mesh_corner::CornerPsoDesc {
+                                        root: &root,
+                                        vs,
+                                        ps,
+                                        blend: host_blend(&g.blend, &g.targets),
+                                        sample_mask,
+                                        raster,
+                                        depth: g.depth,
+                                        depth1: g.depth1(),
+                                        depth_bounds,
+                                        targets: g.targets,
+                                        depth_format: g.depth_format,
+                                        samples: g.samples,
+                                        flags,
+                                        name: &pso_name,
+                                        cache,
+                                    },
+                                );
+                                if depth_bounds {
+                                    graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &pso_name, cache)
+                                } else {
+                                    super::blobs::pipeline_with_lib(
+                                        &host.device,
+                                        &pso_name,
+                                        "graphics",
+                                        cache,
+                                        |lib, wname| unsafe { lib.LoadGraphicsPipeline(wname, &desc) },
+                                        |cached| unsafe {
+                                            let mode = if cached.is_some() { "load" } else { "make" };
+                                            super::blobs::create_graphics_pso(
+                                                &host.device,
+                                                &*with_cached(&desc, cached, |d, c| d.CachedPSO = c),
+                                                mode,
+                                            )
+                                        },
+                                    )
+                                }
+                            })?;
+                        Ok((pso, crate::legacy::MeshExec::CornerVs { vertices_per_group }))
+                    },
+                    |_expanded| Err("legacy Tier-B ExpandedCs PSO wiring deferred for <0.2% LDS/PSG1 shaders".to_owned()),
+                );
+                let (pso, mesh_exec) = match res {
+                    Ok(pair) => pair,
+                    Err(why) => {
+                        tracing::warn!(reason = %why, ?shaders, "legacy mesh pipeline refused");
+                        return refuse("legacy mesh pipeline refused", shaders);
+                    }
+                };
+                crate::host::name(&pso, || format!("{shaders:?} (legacy corner)"));
+                let name: Arc<str> = Arc::from(format!("{shaders:?} (legacy)"));
+                let name_id = crate::host::intern_pipe_name(&name);
+                let stages = build_stages(stage_bindings);
+                let traces_structures = stages.iter().any(|s| {
+                    s.heap_structures
+                        || s.plan.structures
+                        || s.root_uavs
+                            .iter()
+                            .any(|&(slot, _)| crate::rt::is_positions_slot(slot) || slot == larp_shader::emit::sites::SLOT_RT_COUNTS)
+                });
+                let any_stores = stages.iter().any(|s| s.translated().stores);
+                let any_uav_writes = any_stores || stages.iter().any(|s| s.translated().stores_images);
+                let shared_table_reads = compute_shared_table_reads(&stages);
+                let simple_draw_eligible =
+                    compute_simple_draw_eligible(false, any_uav_writes, traces_structures, &stages);
+                let alpha_blend = is_alpha_blend_pipeline(g);
+                let ff_reads = compute_ff_reads(&host_blend(&g.blend, &g.targets), &g.depth, depth_bounds);
+                return Some(HostPipeline {
+                    depth_bias,
+                    _shared_shadow: None,
+                    compute: false,
+                    mesh: true,
+                    mesh_exec,
+                    alpha_blend,
+                    corona: false,
+                    pso,
+                    ser: None,
+                    root,
+                    stages,
+                    shared_table_reads,
+                    traces_structures,
+                    any_stores,
+                    any_uav_writes,
+                    simple_draw_eligible,
+                    group_base: None,
+                    indirect_bound: crate::indirect::BoundClass::Unread,
+                    sr_shift: SrShift::None,
+                    ff_reads,
+                    pure_rt_water: PureRtWaterRole::None,
+                    post_temporal_barrier: false,
+                    window_visibility_barrier: false,
+                    rt_gather_primary_far: false,
+                    rt_gather_irradiance_far: false,
+                    name,
+                    name_id,
+                    slots: 0,
+                    inputs: Vec::new(),
+                    rects: RectMode::None,
+                    state: String::new(),
+                    samples: g.samples.Count.max(1),
+                    sample_mask: g.sample_mask,
+                    quad_stage: quad_stage.is_some(),
+                    card_name: std::sync::OnceLock::new(),
+                    spec: Arc::default(),
+                });
+            }
             let pixel_stage = if find("pixel").is_some() { stages.get(1).copied() } else { None };
             let pixel_t = match pixel_stage {
                 Some((ps, _, ps_quad, ps_unpacked)) => {
@@ -3051,6 +3040,22 @@ impl HostPipeline {
             }
         } else if zero_gs_rect {
             tracing::debug!(?shaders, "host pipeline: zero-GS TOPO(19) rectangle expansion active");
+        } else if crate::legacy::compat().bary_compat
+            && matches!(crate::legacy::compat().bary_mode, crate::legacy::LegacyBaryMode::Exact)
+        {
+            if let Some(ps_dxil) = stages
+                .get(1)
+                .and_then(|&(s, _, quad, unpacked)| translation(s, quad, fallback, lean.of(1), unpacked))
+                .map(|t| t.dxil())
+                && larp_shader::emit::legacy::needs_barycentrics_gs(&ps_dxil)
+            {
+                let vs_dxil = translation(stages[0].0, stages[0].2, fallback, lean.of(0), stages[0].3)?.dxil();
+                match larp_shader::emit::legacy::synthesize_triangle_inputs_gs(&vs_dxil, &ps_dxil) {
+                    Ok(Some(gs)) => rect_gs = Some(gs),
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!(error = %e, ?shaders, "legacy exact-bary passthrough GS failed"),
+                }
+            }
         }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
