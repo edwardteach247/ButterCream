@@ -251,7 +251,7 @@ pub(crate) fn run(opts: Options) -> Result<()> {
         return Ok(());
     }
 
-    let logical = std::thread::available_parallelism().map(usize::from).unwrap_or(4);
+    let logical = larp_hle::cpus::usable();
     let ram_gib = total_ram_gib();
     let t_threads = translate_threads(logical, ram_gib);
     if opts.progress {
