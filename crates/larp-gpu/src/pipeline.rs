@@ -2265,7 +2265,7 @@ mod catalog;
 mod created;
 mod drivercomp;
 pub(crate) mod host;
-mod make;
+pub(crate) mod make;
 mod manifest;
 pub(crate) mod opening;
 pub mod precompile;

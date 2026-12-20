@@ -244,11 +244,18 @@ impl HudMenuState {
 /// Refreshes the cached HUD state `(radial_wheel, hud_menu)` from the 8 ms input poll thread.
 pub fn refresh_hud_state_cache() -> (bool, HudMenuState) {
     let (wheel, hud_menu) = query_hud_state();
-    RADIAL_WHEEL_CACHED.store(wheel, Ordering::Relaxed);
+    let prev_wheel = RADIAL_WHEEL_CACHED.swap(wheel, Ordering::Relaxed);
+    if wheel_just_closed(prev_wheel, wheel) {
+        clear_motion();
+    }
     RADIAL_WHEEL_CACHED_US.store(now_us(), Ordering::Release);
     static LAST_HUD_MENU: AtomicU8 = AtomicU8::new(u8::MAX);
     note_hud_menu(&LAST_HUD_MENU, hud_menu);
     (wheel, hud_menu)
+}
+
+const fn wheel_just_closed(prev_wheel: bool, cur_wheel: bool) -> bool {
+    prev_wheel && !cur_wheel
 }
 
 fn note_hud_menu(last: &AtomicU8, state: HudMenuState) -> bool {
@@ -798,5 +805,13 @@ mod turn_callback_tests {
         }
         assert_eq!(HUD_CELLPHONE, joaat("cellphone"));
         assert_eq!(HUD_PHONE, joaat("phone"));
+    }
+
+    #[test]
+    fn wheel_just_closed_only_fires_on_falling_edge() {
+        assert!(!wheel_just_closed(false, false));
+        assert!(!wheel_just_closed(false, true));
+        assert!(!wheel_just_closed(true, true));
+        assert!(wheel_just_closed(true, false));
     }
 }

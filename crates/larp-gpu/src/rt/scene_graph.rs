@@ -2540,6 +2540,7 @@ impl UpstreamFrustumState {
         true
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn to_cull_params(&self, max_out: u32, extra_flags: u32) -> Option<CullParams> {
         if !self.is_valid_finite() {

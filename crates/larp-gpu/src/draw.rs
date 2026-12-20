@@ -76,24 +76,19 @@ impl PsoFfReads {
     const ALL: Self = Self(FF_DEFERRABLE_MASK);
 }
 
-/// Derives observable OM fixed-function registers from existing `HostPipeline`
-/// metadata. Fails closed (`PsoFfReads::ALL`) whenever metadata is absent (e.g.
-/// release builds where `HostPipeline::state` is empty) or incomplete (e.g. MRT
-/// blend enable beyond RT0).
+/// Derives observable OM fixed-function registers directly from the precomputed
+/// 3-bit `HostPipeline::ff_reads` mask (PEG-7 Release enablement: O(1), zero
+/// string scanning, active in both Release and diagnostics builds).
 #[inline]
-fn pso_ff_reads_from_state(compute: bool, state: &str) -> PsoFfReads {
-    if compute {
-        return PsoFfReads::NONE;
+fn pso_ff_reads_from_bits(bits: u8) -> PsoFfReads {
+    let mut reads = 0u16;
+    if (bits & crate::pipeline::host::FF_READ_BLEND) != 0 {
+        reads |= FF_BLEND;
     }
-    if !state.starts_with("depth ") || !state.contains("; stencil ") {
-        return PsoFfReads::ALL;
-    }
-    // Fail closed on blend factor because `HostPipeline::state` only formats RT0.
-    let mut reads = FF_BLEND;
-    if !state.contains("; stencil false ") {
+    if (bits & crate::pipeline::host::FF_READ_STENCIL) != 0 {
         reads |= FF_STENCIL;
     }
-    if state.contains(" bounds true;") {
+    if (bits & crate::pipeline::host::FF_READ_DEPTH_BOUNDS) != 0 {
         reads |= FF_DEPTH_BOUNDS;
     }
     PsoFfReads(reads)
@@ -101,7 +96,45 @@ fn pso_ff_reads_from_state(compute: bool, state: &str) -> PsoFfReads {
 
 #[inline]
 fn pso_ff_reads(hp: &HostPipeline) -> PsoFfReads {
-    pso_ff_reads_from_state(hp.compute, &hp.state)
+    if hp.compute {
+        return PsoFfReads::NONE;
+    }
+    pso_ff_reads_from_bits(hp.ff_reads)
+}
+
+#[inline]
+fn root_slot_matches_type(bound: Option<&Root>, expected: RootType) -> bool {
+    match expected {
+        RootType::Table => matches!(bound, Some(Root::Table(_))),
+        RootType::Constants => matches!(bound, Some(Root::Constants)),
+        RootType::Descriptor => matches!(bound, Some(Root::View(..))),
+        RootType::Other(_)
+        | RootType::ImmediateSampler
+        | RootType::ResourceHeap
+        | RootType::SamplerHeap => true,
+    }
+}
+
+fn pure_rt_water_roots_compatible(roots: &[Root], target: &HostPipeline) -> bool {
+    if !target.compute || target.stages.len() != 1 {
+        return false;
+    }
+    let stage = &target.stages[0];
+    let host = &stage.translated().host;
+    host.user_data
+        .iter()
+        .all(|u| root_slot_matches_type(roots.get(usize::from(u.slot)), u.root))
+        && stage
+            .plan
+            .tables
+            .iter()
+            .all(|tp| matches!(roots.get(usize::from(tp.slot)), Some(Root::Table(_))))
+        && stage
+            .root_cbvs
+            .iter()
+            .chain(&stage.root_srvs)
+            .chain(&stage.root_uavs)
+            .all(|&(slot, _)| matches!(roots.get(usize::from(slot)), Some(Root::View(..))))
 }
 
 #[inline]
@@ -14588,6 +14621,13 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        let (p, _) = if p.pure_rt_water != crate::pipeline::host::PureRtWaterRole::None
+            && crate::pipeline::make::pure_rt_water_enabled()
+        {
+            self.apply_pure_rt_water_cold(list, p, false)
+        } else {
+            (p, false)
+        };
         if !p.window_visibility_barrier {
             self.flush_pending_window_visibility(list);
         }
@@ -22243,6 +22283,14 @@ impl State {
             ));
             return IndirectOutcome::Dropped;
         }
+        let (p, pure_rt_water_guard) = if kind == DISPATCH
+            && p.pure_rt_water != crate::pipeline::host::PureRtWaterRole::None
+            && crate::pipeline::make::pure_rt_water_enabled()
+        {
+            self.apply_pure_rt_water_cold(list, p, true)
+        } else {
+            (p, false)
+        };
         let is_window_vis = kind == DISPATCH && p.window_visibility_barrier;
         if self
             .mdei_run
@@ -22489,6 +22537,7 @@ impl State {
             && (is_compute || !fsr_reactive_active())
             && (!is_compute
                 || (crate::indirect::mdei_compute_enabled()
+                    && !pure_rt_water_guard
                     && !crate::native::is_candidate_enabled(p)
                     && !p.post_temporal_barrier
                     && !p.rt_gather_primary_far
@@ -23171,6 +23220,74 @@ impl State {
             crate::pipeline::host::SrShift::Filter => (self.sr_filter_shift(p), 0),
             crate::pipeline::host::SrShift::WaterResolve => (0, self.sr_water_resolve_back(p)),
             crate::pipeline::host::SrShift::None => (0, 0),
+        }
+    }
+
+    fn pure_rt_water_ud6(&self, p: &HostPipeline) -> Option<u32> {
+        let u = p
+            .stages
+            .first()?
+            .translated()
+            .host
+            .user_data
+            .iter()
+            .find(|u| u.index == 6 && u.root == RootType::Constants)?;
+        match self.compute.get(usize::from(u.slot)) {
+            Some(Root::Constants) => self.root_constants[1]
+                .get(usize::from(u.slot))
+                .and_then(|c| c.get(u.dword as usize)),
+            _ => None,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_pure_rt_water_cold(
+        &mut self,
+        list: &HostList,
+        p: &'static HostPipeline,
+        flush_mdei: bool,
+    ) -> (&'static HostPipeline, bool) {
+        use crate::pipeline::host::PureRtWaterRole;
+        use crate::pipeline::make::{PureRtWaterAction, pure_rt_water_action, pure_rt_water_target};
+        match p.pure_rt_water {
+            PureRtWaterRole::WaterSsr => {
+                let target = pure_rt_water_target();
+                let compatible =
+                    target.is_some_and(|t| pure_rt_water_roots_compatible(&self.compute, t));
+                if pure_rt_water_action(true, PureRtWaterRole::WaterSsr, None, compatible)
+                    == PureRtWaterAction::SwapToWaterRt
+                    && let Some(t) = target
+                {
+                    once!(
+                        from = %p.name,
+                        to = %t.name,
+                        "pure RT water: ephemerally swapped 11276d0c* -> 049459e0* (LARP_PURE_RT_WATER=1)"
+                    );
+                    if flush_mdei {
+                        self.flush_mdei(list);
+                    }
+                    return (t, false);
+                }
+                (p, false)
+            }
+            PureRtWaterRole::RayBudgetCull => {
+                let ud6 = self.pure_rt_water_ud6(p);
+                if pure_rt_water_action(true, PureRtWaterRole::RayBudgetCull, ud6, false)
+                    == PureRtWaterAction::GuardWaterRayCull
+                {
+                    once!(
+                        pipeline = %p.name,
+                        "pure RT water: guarding 03e3e267* ray-budget cull for water layer ud[6]==2"
+                    );
+                    if flush_mdei {
+                        self.flush_mdei(list);
+                    }
+                    return (p, true);
+                }
+                (p, false)
+            }
+            PureRtWaterRole::None => (p, false),
         }
     }
 
@@ -32026,20 +32143,17 @@ mod r2_integration_tests {
 
     #[test]
     fn peg7_ff_deferral_during_active_mdei_run() {
-        // Metadata parsing: compute reads nothing; formatted diagnostics state proves
-        // stencil/depth-bounds (failing closed on blend because only RT0 is formatted);
-        // empty/unknown release metadata fails closed to ALL.
-        assert_eq!(pso_ff_reads_from_state(true, ""), PsoFfReads::NONE);
-        assert_eq!(pso_ff_reads_from_state(false, ""), PsoFfReads::ALL);
-        let non_reading_stencil_bounds =
-            "depth true write 1 func 4; stencil false read 0xff write 0xff front [] back []; cull 3 front-ccw false; blend false src 1 dst 0 op 1 mask 0xf";
+        // Precomputed 3-bit `HostPipeline::ff_reads` mapping (works in Release and diagnostics builds).
+        use crate::pipeline::host::{FF_READ_BLEND, FF_READ_DEPTH_BOUNDS, FF_READ_STENCIL};
+        assert_eq!(pso_ff_reads_from_bits(0), PsoFfReads::NONE);
+        assert_eq!(pso_ff_reads_from_bits(FF_READ_BLEND), PsoFfReads(FF_BLEND));
+        assert_eq!(pso_ff_reads_from_bits(FF_READ_STENCIL), PsoFfReads(FF_STENCIL));
+        assert_eq!(pso_ff_reads_from_bits(FF_READ_DEPTH_BOUNDS), PsoFfReads(FF_DEPTH_BOUNDS));
         assert_eq!(
-            pso_ff_reads_from_state(false, non_reading_stencil_bounds),
-            PsoFfReads(FF_BLEND),
+            pso_ff_reads_from_bits(FF_READ_BLEND | FF_READ_STENCIL | FF_READ_DEPTH_BOUNDS),
+            PsoFfReads::ALL
         );
-        let reading_both =
-            "depth true write 1 func 4 bounds true; stencil true read 0xff write 0xff front [] back []; cull 3 front-ccw false; blend false src 1 dst 0 op 1 mask 0xf";
-        assert_eq!(pso_ff_reads_from_state(false, reading_both), PsoFfReads::ALL);
+        assert_eq!(pso_ff_reads_from_bits(0xFF), PsoFfReads::ALL);
 
         // (a) Non-reading PSO keeps active MdeiRun unbroken across changing and duplicate FF setters.
         let mut s = State::default();
@@ -32136,5 +32250,17 @@ mod r2_integration_tests {
         let k_buf = (addr, size, direct_memo_end_key(false, false, size, 256));
         assert_eq!(k_buf.2, 256);
         assert_eq!(memo.get(list, k_buf), None);
+    }
+
+    #[test]
+    fn peg24_pure_rt_water_root_slot_matching() {
+        assert!(root_slot_matches_type(Some(&Root::Table(0x100)), RootType::Table));
+        assert!(!root_slot_matches_type(Some(&Root::Constants), RootType::Table));
+        assert!(!root_slot_matches_type(None, RootType::Table));
+        assert!(root_slot_matches_type(Some(&Root::Constants), RootType::Constants));
+        assert!(!root_slot_matches_type(Some(&Root::View(0x100, 16)), RootType::Constants));
+        assert!(root_slot_matches_type(Some(&Root::View(0x100, 16)), RootType::Descriptor));
+        assert!(!root_slot_matches_type(Some(&Root::Table(0x100)), RootType::Descriptor));
+        assert!(root_slot_matches_type(None, RootType::Other(0)));
     }
 }

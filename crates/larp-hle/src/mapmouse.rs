@@ -125,6 +125,9 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static LIVE_MAP_HANDLER: AtomicUsize = AtomicUsize::new(0);
 /// Zero means inactive; nonzero is the last confirmed active timestamp (µs).
 static PUBLISHED_ACTIVE_US: AtomicU64 = AtomicU64::new(0);
+/// Set while the 1-tap `M` map toggle macro is closing the world map via keyboard
+/// so stray cursor motion/clicks cannot fight the KB return to gameplay (`PEG-21`).
+static KB_RETURN_GUARD: AtomicBool = AtomicBool::new(false);
 static ZOOM_OK: AtomicBool = AtomicBool::new(false);
 static HELPERS_OK: AtomicBool = AtomicBool::new(false);
 static RAYCAST_OK: AtomicBool = AtomicBool::new(false);
@@ -311,6 +314,33 @@ pub fn is_map_active() -> bool {
     last != 0 && !crate::settings::is_open() && now_us().saturating_sub(last) <= MAP_UPDATE_STALE_US
 }
 
+/// Marks a keyboard-initiated world-map return (`M` close macro) so stray map
+/// mouse/touchpad events are suppressed until the map finishes closing (`PEG-21`).
+pub(crate) fn set_kb_return_guard(active: bool) {
+    KB_RETURN_GUARD.store(active, Ordering::Release);
+}
+
+#[cfg(test)]
+pub(crate) fn kb_return_guard() -> bool {
+    KB_RETURN_GUARD.load(Ordering::Acquire)
+}
+
+/// Guard check for the 1-tap `M` direct world-map toggle (`PEG-21`).
+/// Blocks toggling during text input or while the phone / phone camera app is open,
+/// blocks *opening* when another pause/shop/frontend menu is active, and permits
+/// *closing* an already-open world map in one tap.
+pub(crate) fn can_toggle_world_map(
+    map_open: bool,
+    menu_or_paused: bool,
+    phone_open: bool,
+    text_input_active: bool,
+) -> bool {
+    if text_input_active || phone_open {
+        return false;
+    }
+    map_open || !menu_or_paused
+}
+
 fn publish_map_activity(active: bool) {
     let last = if active { now_us().max(1) } else { 0 };
     PUBLISHED_ACTIVE_US.store(last, Ordering::Release);
@@ -331,6 +361,7 @@ fn discard_map_inputs() {
 
 fn forget_map() {
     discard_map_inputs();
+    KB_RETURN_GUARD.store(false, Ordering::Release);
     LIVE_MAP_HANDLER.store(0, Ordering::Relaxed);
     GETTER_CALLER.set(GetterCaller::NONE);
 }
@@ -884,7 +915,7 @@ fn accumulate_drag(step: &mut Option<DragStep>, dx: i32, dy: i32, prev_norm: [f3
 
 /// The window's mouse messages (its thread). The title still gets them.
 pub(crate) fn on_message(generation: u64, hwnd: HWND, message: u32, wparam: usize, lparam: isize) {
-    if BASE.load(Ordering::Relaxed) == 0 {
+    if BASE.load(Ordering::Relaxed) == 0 || KB_RETURN_GUARD.load(Ordering::Acquire) {
         return;
     }
     let (x, y) = ((lparam & 0xffff) as i16 as i32, ((lparam >> 16) & 0xffff) as i16 as i32);
@@ -1008,7 +1039,10 @@ fn center_touchpad_cursor() {
 /// Queues a PlayStation capacitive touchpad pan delta (normalized viewport units)
 /// for the active world map camera (`27-cnf-kittygasm`).
 pub(crate) fn on_touchpad_drag(generation: u64, dnx: f32, dny: f32) {
-    if BASE.load(Ordering::Acquire) == 0 || !is_map_active() {
+    if BASE.load(Ordering::Acquire) == 0
+        || KB_RETURN_GUARD.load(Ordering::Acquire)
+        || !is_map_active()
+    {
         return;
     }
     if !dnx.is_finite() || !dny.is_finite() || (dnx == 0.0 && dny == 0.0) {
@@ -1023,7 +1057,11 @@ pub(crate) fn on_touchpad_drag(generation: u64, dnx: f32, dny: f32) {
 /// Queues a PlayStation capacitive touchpad pinch-zoom delta (`WM_MOUSEWHEEL`
 /// units, 120 = 1 notch) pivoted around screen center on the active world map.
 pub(crate) fn on_touchpad_zoom(generation: u64, delta: i32) {
-    if BASE.load(Ordering::Acquire) == 0 || delta == 0 || !is_map_active() {
+    if BASE.load(Ordering::Acquire) == 0
+        || delta == 0
+        || KB_RETURN_GUARD.load(Ordering::Acquire)
+        || !is_map_active()
+    {
         return;
     }
     let delta = if *WHEEL_INVERT { -delta } else { delta };
@@ -1286,5 +1324,24 @@ mod tests {
         forget_map();
         ZOOM_OK.store(prev_zoom, Ordering::Relaxed);
         BASE.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn map_toggle_and_kb_return_guards_respect_phone_menu_and_text_input() {
+        assert!(can_toggle_world_map(false, false, false, false));
+        assert!(can_toggle_world_map(true, false, false, false));
+        assert!(can_toggle_world_map(true, true, false, false));
+        // Opening is blocked by a non-map pause/shop menu.
+        assert!(!can_toggle_world_map(false, true, false, false));
+        // Phone (incl. phone camera app) and text input always block toggling.
+        assert!(!can_toggle_world_map(false, false, true, false));
+        assert!(!can_toggle_world_map(true, false, true, false));
+        assert!(!can_toggle_world_map(false, false, false, true));
+        assert!(!can_toggle_world_map(true, false, false, true));
+
+        set_kb_return_guard(true);
+        assert!(kb_return_guard());
+        forget_map();
+        assert!(!kb_return_guard());
     }
 }

@@ -97,6 +97,7 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+pub mod dlssnr;
 pub mod skodar;
 pub mod slfg;
 pub mod mfg_unlock;
@@ -313,6 +314,7 @@ pub use watch::{
 };
 
 pub mod bug_bundle;
+pub mod xray;
 pub mod card_waits;
 pub mod hud_layout;
 pub mod memwatch;

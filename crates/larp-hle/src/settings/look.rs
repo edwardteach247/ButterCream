@@ -118,7 +118,7 @@ const GRAPHICS_SECTIONS: [&str; 5] = [
 
 /// Confirmed no-op title settings (no reader in the title binary).
 fn hidden_untested(key: &str) -> bool {
-    matches!(key, "desired_fps" | "graphics_quality_preset" | "texture_quality" | "sharpen_intensity")
+    matches!(key, "desired_fps" | "graphics_quality_preset" | "texture_quality")
 }
 
 /// GPU vendor filter: hides NVIDIA-only controls on non-NVIDIA cards and
@@ -2267,6 +2267,7 @@ mod tests {
         assert_eq!(graphics_section("lighting_quality"), 0);
         assert!(hidden_untested("desired_fps"));
         assert!(!hidden_untested("shadow_soft_shadows"));
+        assert!(!hidden_untested("sharpen_intensity"));
 
         assert!(hidden_for_vendor("reflex", larp_gpu::vendor::AMD));
         assert!(!hidden_for_vendor("reflex", larp_gpu::vendor::NVIDIA));
