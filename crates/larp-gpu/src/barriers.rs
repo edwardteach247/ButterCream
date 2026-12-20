@@ -2243,11 +2243,6 @@ fn side_special(layout: u32, access: u32, sync: u32, depth_unordered: bool, exac
                 if no_acc { sync } else { sync_with_copy },
             )
         }
-        LAYOUT_COMMON if depth_unordered && (access & ACCESS_UNORDERED_ACCESS) != 0 => {
-            // D3D12 Enhanced Barriers layout compatibility: depth textures have no UAV,
-            // and LAYOUT_COMMON rejects ACCESS_UNORDERED_ACCESS on non-simultaneous textures.
-            (LAYOUT_COMMON, access & !ACCESS_UNORDERED_ACCESS, sync)
-        }
         LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ if !exact_srv => {
             let out_layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
             let add_copy = (access != ACCESS_NO_ACCESS) & ((access & ACCESS_SHADER_RESOURCE) != 0);
@@ -2259,14 +2254,7 @@ fn side_special(layout: u32, access: u32, sync: u32, depth_unordered: bool, exac
         }
         _ => (layout, access, sync),
     };
-    let out_sync = if access == ACCESS_NO_ACCESS {
-        SYNC_NONE
-    } else if sync == SYNC_NONE || !pair_legal(sync, access, layout) {
-        SYNC_ALL
-    } else {
-        sync
-    };
-    (layout, access, out_sync)
+    (layout, access, sync)
 }
 
 #[inline(always)]
@@ -2274,23 +2262,20 @@ fn side_with(layout: u32, access: u32, sync: u32, depth_unordered: bool, exact_s
     let is_undef = layout == LAYOUT_UNDEFINED;
     let special = (!exact_srv & !is_undef)
         | (layout == LAYOUT_DISPLAYED)
-        | (depth_unordered
-            & ((layout == LAYOUT_UNORDERED_ACCESS)
-                | ((layout == LAYOUT_COMMON) & ((access & ACCESS_UNORDERED_ACCESS) != 0))));
+        | (depth_unordered & (layout == LAYOUT_UNORDERED_ACCESS));
     if special {
         return side_special(layout, access, sync, depth_unordered, exact_srv);
     }
-    if is_undef {
-        return (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, UNDEFINED_SYNC);
-    }
-    let out_sync = if access == ACCESS_NO_ACCESS {
-        SYNC_NONE
-    } else if sync == SYNC_NONE || !pair_legal(sync, access, layout) {
+    let force_all = ((sync & SYNC_ALL) != 0) | ((sync == SYNC_NONE) & (access != ACCESS_NO_ACCESS));
+    let out_access = if is_undef { ACCESS_NO_ACCESS } else { access };
+    let out_sync = if is_undef {
+        UNDEFINED_SYNC
+    } else if force_all {
         SYNC_ALL
     } else {
         sync
     };
-    (layout, access, out_sync)
+    (layout, out_access, out_sync)
 }
 
 #[inline(always)]
@@ -3165,7 +3150,7 @@ fn depth_written_textures(
     let before_sync = SYNC_ALL_SHADING | SYNC_DEPTH_STENCIL | SYNC_COPY;
     // D3D12 Enhanced Barriers layout compatibility: LAYOUT_COMMON permits
     // SRV/copy accesses (not UNORDERED_ACCESS; depth textures have no UAV).
-    let before_access = ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE | ACCESS_COPY_DEST;
+    let before_access = ACCESS_COMMON;
     let enter = if discard_enter {
         Texture {
             sync: [before_sync, SYNC_DEPTH_STENCIL],
@@ -6531,11 +6516,12 @@ fn apply_side_effects_before(list: &HostList, read: &mut Read, is_compute: bool)
         let depth_raw = depth.texture.as_raw();
         // Fuse `twin_out`'s trailing `DEPTH_STENCIL_WRITE -> COMMON` barrier directly into
         // the matching `COMMON -> target` barrier in `read.textures` when safe, avoiding a
-        // double depth-pipeline flush. `host.rs::twin_out` transitions `twin_depth_sub(*sub)`
-        // via `depth_written_sub` when local, so match that exact plane-0 scope here.
+        // double depth-pipeline flush. `host.rs::twin_out` currently transitions `WHOLE`
+        // via `depth_written`, so fusion requires `WHOLE` and exclusivity on `depth_raw`
+        // (once `twin_out` adopts `depth_written_sub`, replace `WHOLE` with `twin_depth_sub(*sub)`).
         let fuse_idx = (!read.textures.is_empty() && !is_compute).then(|| {
             let first = read.textures.iter().position(|t| t.resource == depth_raw)?;
-            can_fuse_plane_pass(&read.textures, first, twin_depth_sub(*sub)).then_some(first)
+            can_fuse_plane_pass(&read.textures, first, WHOLE).then_some(first)
         }).flatten();
         if list.twin_out(depth, twin, *sub, fuse_idx.is_some())
             && let Some(idx) = fuse_idx
@@ -12251,7 +12237,7 @@ mod device_copy_source_tests {
             (LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE)
         );
         assert_eq!(
-            side_with(crate::barriers::LAYOUT_UNORDERED_ACCESS, ACCESS_NO_ACCESS, SYNC_COMPUTE_SHADING, true, true),
+            side_with(LAYOUT_UNORDERED_ACCESS, ACCESS_NO_ACCESS, SYNC_COMPUTE_SHADING, true, true),
             (LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE)
         );
         assert_eq!(
