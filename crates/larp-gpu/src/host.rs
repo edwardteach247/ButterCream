@@ -6182,6 +6182,8 @@ fn create() -> windows::core::Result<Host> {
     crate::pipeline::prepare_host();
     // And PIX's capture libraries hook its making.
     crate::pix::load();
+    crate::dlssnr::init_from_env();
+    crate::xray::init_from_env();
     // And NVIDIA's Aftermath takes no device made before it was enabled.
     #[cfg(feature = "aftermath")]
     crate::aftermath::enable();
@@ -37331,13 +37333,30 @@ impl Host {
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let bundle_req = crate::bug_bundle::ARM.wants();
-        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame) || bundle_req != 0;
+        let xray_req = if crate::xray::is_armed() {
+            crate::xray::claim_frame(frame)
+        } else {
+            None
+        };
+        let nr_enabled = crate::dlssnr::enabled();
+        let read_now = crate::capture::wanted(frame)
+            || crate::capture::listed(frame)
+            || bundle_req != 0
+            || xray_req.is_some();
         // Streamline's or Intel XeFG's frame generation: the proxy swap chain
         // generates at our present; larp's own frame pacer stays out. Keep
         // Streamline active only while DLSS is chosen (or draining in-flight
         // generated frames during a live switch to FSR/Skodar).
         let streamline = crate::slfg::live() && (crate::dlssfg::dlss_chosen() || crate::slfg::generating() != 0);
         let xefg_live = !streamline && crate::xefg::presents();
+        if nr_enabled && !streamline && !xefg_live && crate::dlssfg::generated_each() != 0 {
+            static NR_FG_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !NR_FG_ONCE.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    "dlssnr: non-Streamline dlssfg is active; DLSS 5 Neural Rendering runs on Streamline, XeFG, and direct presents"
+                );
+            }
+        }
         if !streamline
             && !xefg_live
             && {
@@ -37454,7 +37473,7 @@ impl Host {
             // hardware PQ-space blending.
             let hdr_composite = !sl_valid_hwnd && !xefg_live && over.len() == 1 && crate::hdr::hdr_active();
             let sharpen_present = crate::dlss::upscaler() == crate::dlss::OWN && crate::sharpen::strength() > 0.0;
-            let want_copy_first = whole && !hdr_composite;
+            let want_copy_first = whole && !hdr_composite && !nr_enabled;
             let capture_wanted = crate::capture::wanted(frame);
             let shot_mode = crate::screenshot::take();
             let srv_allowed = present_scene_srv_allowed(desc.Flags, desc.Format, format, shown.casts());
@@ -37483,6 +37502,50 @@ impl Host {
                 (None, false)
             };
             let fold_overlay = folded_overlay.is_some();
+            let mut xray_cap = xray_req.map(|req| crate::xray::FrameRecorder::new(req, [width, height], format));
+            if let Some(xr) = xray_cap.as_mut() {
+                let (mut to_copy, mut from_copy) =
+                    crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+                let (_, copy_updates) =
+                    sanitize_direct_bracket_pair(&mut to_copy, &mut from_copy, shown.shape(), false);
+                for (sub, layout) in copy_updates {
+                    shown.stated(sub, layout);
+                }
+                crate::barriers::record_textures(list, &to_copy);
+                xr.snapshot_resource(
+                    &self.device,
+                    list,
+                    "world_plane_0",
+                    texture,
+                    [own.0, own.1],
+                    format,
+                    "COPY_SOURCE",
+                );
+                crate::barriers::record_textures(list, &from_copy);
+                for (idx, plane) in over.iter().take(4).enumerate() {
+                    if !xr.can_snapshot() {
+                        break;
+                    }
+                    let (mut ot, mut of) =
+                        crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
+                    let (_, oupdates) =
+                        sanitize_direct_bracket_pair(&mut ot, &mut of, plane.0.shape(), false);
+                    for (sub, layout) in oupdates {
+                        plane.0.stated(sub, layout);
+                    }
+                    crate::barriers::record_textures(list, &ot);
+                    xr.snapshot_resource(
+                        &self.device,
+                        list,
+                        &format!("overlay_plane_{idx}"),
+                        &plane.0.texture,
+                        [plane.3.Width as u32, plane.3.Height],
+                        plane.1,
+                        "COPY_SOURCE",
+                    );
+                    crate::barriers::record_textures(list, &of);
+                }
+            }
             let reads = if want_copy_first && !sharpen_present && !fold_overlay {
                 crate::barriers::ACCESS_COPY_SOURCE
             } else {
@@ -37503,6 +37566,32 @@ impl Host {
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
+            let nr_scene = if nr_enabled {
+                let world_plane_0 = own.0 > 0 && own.1 > 0 && crate::hitch::world_frames_drawn() > 0;
+                crate::dlssnr::record_world_plane0(
+                    &self.device,
+                    list,
+                    texture,
+                    [own.0, own.1],
+                    format,
+                    world_plane_0,
+                )
+            } else {
+                None
+            };
+            if let (Some(xr), Some(nr)) = (xray_cap.as_mut(), nr_scene.as_ref()) {
+                xr.note_dlssnr_applied();
+                xr.snapshot_resource(
+                    &self.device,
+                    list,
+                    "dlssnr_output",
+                    nr,
+                    [own.0, own.1],
+                    format,
+                    "COPY_SOURCE|PIXEL_SHADER_RESOURCE",
+                );
+            }
+            let base_scene: &ID3D12Resource = nr_scene.as_ref().unwrap_or(texture);
             // Native-TAAU (`upscaler = off`) sharpening runs on the scene plane
             // BEFORE HUD/UI overlay compositing so UI text stays untouched.
             let sharpened = if sharpen_present {
@@ -37513,12 +37602,24 @@ impl Host {
                 } else {
                     crate::sharpen::ColorMode::Sdr
                 };
-                crate::sharpen::record_present(self, list, texture, format, color_mode)
+                crate::sharpen::record_present(self, list, base_scene, format, color_mode)
             } else {
                 None
             };
+            if let (Some(xr), Some(sh)) = (xray_cap.as_mut(), sharpened.as_ref()) {
+                xr.note_sharpen_active();
+                xr.snapshot_resource(
+                    &self.device,
+                    list,
+                    "sharpened_output",
+                    sh,
+                    [own.0, own.1],
+                    format,
+                    "COPY_SOURCE|PIXEL_SHADER_RESOURCE",
+                );
+            }
             let copy_first = want_copy_first && (!sharpen_present || sharpened.is_some()) && !fold_overlay;
-            let scene_tex: &ID3D12Resource = sharpened.as_ref().unwrap_or(texture);
+            let scene_tex: &ID3D12Resource = sharpened.as_ref().unwrap_or(base_scene);
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
             let drawn = !copy_first || !over.is_empty();
@@ -37627,6 +37728,35 @@ impl Host {
                         );
                     }
                 }
+            }
+            if let Some(xr) = xray_cap.as_mut() {
+                if drawn {
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    xr.snapshot_resource(
+                        &self.device,
+                        list,
+                        "back_post_scene",
+                        &back,
+                        [width, height],
+                        format,
+                        "COPY_SOURCE",
+                    );
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                }
+                xr.record_pass(
+                    if composed {
+                        "planes_composite"
+                    } else if copy_first {
+                        "present_copy"
+                    } else {
+                        "planes_draw"
+                    },
+                    "present",
+                    [width, height],
+                    format,
+                    "RENDER_TARGET",
+                    if drawn { "RENDER_TARGET" } else { "COPY_DEST" },
+                );
             }
             // Streamline: tag depth, motion vectors, and HUD-less colour right
             // on `copy` (`ONLY_VALID_NOW`) while `back` holds the scene before
@@ -37797,6 +37927,30 @@ impl Host {
                     }
                 })
                 .flatten();
+            if let Some(xr) = xray_cap.as_mut() {
+                if drawn {
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    xr.snapshot_resource(
+                        &self.device,
+                        list,
+                        "back_final",
+                        &back,
+                        [width, height],
+                        format,
+                        "COPY_SOURCE",
+                    );
+                } else {
+                    xr.snapshot_resource(
+                        &self.device,
+                        list,
+                        "back_final",
+                        scene_tex,
+                        [own.0, own.1],
+                        format,
+                        "COPY_SOURCE",
+                    );
+                }
+            }
             let shot = shot_mode.and_then(|mode| {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 crate::screenshot::record(self, list, &back, format, mode)
@@ -37833,6 +37987,14 @@ impl Host {
                     D3D12_RESOURCE_STATE_COMMON,
                 )]);
                 copy.hold(Box::new(sharpened));
+            }
+            if let Some(nr_scene) = nr_scene {
+                list.ResourceBarrier(&[transition(
+                    &nr_scene,
+                    crate::dlssnr::WORLD_OUT_AFTER,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+                copy.hold(Box::new(nr_scene));
             }
             to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             if !pq_live {
@@ -37921,6 +38083,9 @@ impl Host {
             }
             if let Some((buffer, footprint)) = bundle_frame {
                 crate::bug_bundle::take_frame(bundle_req, &buffer, &footprint);
+            }
+            if let Some(xr) = xray_cap {
+                xr.finish();
             }
             if let Some(shot) = shot {
                 crate::screenshot::sent(self, shot);
@@ -40111,7 +40276,10 @@ impl Host {
         }
         static KIND: OnceLock<Option<Kind>> = OnceLock::new();
         let kind = (*KIND.get_or_init(|| {
-            if !crate::hostcaps::cpu_visible_vram_enabled() || crate::hostcaps::pretend_pascal() {
+            if !crate::hostcaps::cpu_visible_vram_enabled()
+                || crate::hostcaps::pretend_pascal()
+                || crate::commit_pressure::sim_no_rebar()
+            {
                 return None;
             }
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
@@ -40399,7 +40567,10 @@ impl Host {
     pub(crate) fn gpu_upload_supported(&self) -> bool {
         static SUPPORTED: OnceLock<bool> = OnceLock::new();
         *SUPPORTED.get_or_init(|| {
-            if !crate::hostcaps::cpu_visible_vram_enabled() || crate::hostcaps::pretend_pascal() {
+            if !crate::hostcaps::cpu_visible_vram_enabled()
+                || crate::hostcaps::pretend_pascal()
+                || crate::commit_pressure::sim_no_rebar()
+            {
                 return false;
             }
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();

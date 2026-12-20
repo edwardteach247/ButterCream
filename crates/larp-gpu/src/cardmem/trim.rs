@@ -152,6 +152,7 @@ pub(crate) fn classify_split(snap: super::Snapshot, commit: CommitPressure) -> P
 }
 
 /// Pure pressure band classifier for unit-testable threshold behavior.
+#[cfg(test)]
 pub(crate) fn classify(snap: super::Snapshot, commit: CommitPressure) -> Band {
     classify_split(snap, commit).overall()
 }

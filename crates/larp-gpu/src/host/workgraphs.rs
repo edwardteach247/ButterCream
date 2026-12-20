@@ -355,7 +355,11 @@ pub(crate) const CULL_FLAG_READ_GPU_COUNT: u32 = 1 << 0;
 pub(crate) const CULL_FLAG_MESH_NODE_HANDOFF: u32 = 1 << 1;
 pub(crate) const CULL_MESH_FLAG_WRITE_ARGS: u32 = 1 << 2;
 pub(crate) const CULL_MESH_FLAG_HAS_VIEWPROJ: u32 = 1 << 3;
+// Reserved Tier 1.1 cull ABI bits matching `CM_FLAG_FRUSTUM_CULL` / `CM_FLAG_DISTANCE_CULL`
+// in `TIER_1_1_MESH_NODE_HLSL`.
+#[allow(dead_code)]
 pub(crate) const CULL_MESH_FLAG_FRUSTUM_CULL: u32 = 1 << 4;
+#[allow(dead_code)]
 pub(crate) const CULL_MESH_FLAG_DISTANCE_CULL: u32 = 1 << 5;
 
 /// Export name of the Tier 1.1 broadcasting producer node feeding `CullMeshDraw`.

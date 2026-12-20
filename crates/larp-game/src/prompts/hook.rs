@@ -20,7 +20,7 @@
 //!    Z-order. [`tree_shape_update_cache_hook`] catches previously hidden or
 //!    detached `TreeShape`s the first time they become visible.
 
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, c_char, c_void};
 use std::mem::offset_of;
@@ -32,8 +32,8 @@ use larp_formats::gfx;
 use larp_loader::{LoadedImage, SlotError};
 
 use super::{
-    HookOffsets, LiveTagSpec, PromptMode, Refusal, STYLE_COUNT, Style, build_multi_style,
-    font::Fonts,
+    Glyph, HookOffsets, LiveTagSpec, PromptContext, PromptMode, Refusal, STYLE_COUNT, Style,
+    build_multi_style_for_context, font::Fonts, keys_rev,
 };
 
 /// The size of the buffer a string's text is read into: text of 511 bytes
@@ -60,6 +60,9 @@ const UPDATE_BUNDLE_REBUILD: u32 = 0x0200_0000;
 /// Number of consecutive `EntryChanges` frames swept after a live style change
 /// so even animating/fading icons cloned mid-frame in the UI snapshot are caught.
 const LIVE_SWEEP_FRAMES: u8 = 3;
+/// Number of render frames a superseded font/atlas/provider generation is kept
+/// alive before `Release` so in-flight Scaleform snapshots never hit UAF/flicker (`PEG-16`).
+pub(crate) const RETIRE_DELAY_FRAMES: u8 = 8;
 /// Minimum stable hold time and minimum interval between live Scaleform icon
 /// swaps so dual-input tools (e.g. wired DualSense + DS4Windows virtual Xbox)
 /// cannot thrash icon rebuilds every frame and crash Scaleform (`12-funk-larp 793f3d41`).
@@ -69,6 +72,12 @@ static APPLIED_STYLE: AtomicU8 = AtomicU8::new(u8::MAX);
 static LAST_SWAP_MS: AtomicU64 = AtomicU64::new(0);
 static PENDING_STYLE: AtomicU8 = AtomicU8::new(u8::MAX);
 static PENDING_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_CONTEXT: AtomicU8 = AtomicU8::new(PromptContext::OnFoot as u8);
+static APPLIED_CONTEXT: AtomicU8 = AtomicU8::new(PromptContext::OnFoot as u8);
+static ACTIVE_KEYS_REV: AtomicU64 = AtomicU64::new(0);
+static APPLIED_KEYS_REV: AtomicU64 = AtomicU64::new(0);
+static HAS_DELAYED_RELEASES: AtomicBool = AtomicBool::new(false);
+static LAST_RETIRE_TICK_MS: AtomicU64 = AtomicU64::new(0);
 
 fn allow_live_swap(applied: u8, want: u8, now_ms: u64) -> bool {
     if applied == want {
@@ -314,6 +323,42 @@ pub fn set_icons(on: bool) {
     notify_if_changed(before, after, "key_icons toggle");
 }
 
+/// Returns the active [`PromptContext`] (`Menu > Wheel > Aircraft > Vehicle > LockOn > OnFoot`).
+#[must_use]
+pub fn active_context() -> PromptContext {
+    PromptContext::from_u8(ACTIVE_CONTEXT.load(Ordering::Acquire))
+}
+
+/// Updates the active 6-context prompt selection and schedules a live sweep if it changed.
+pub fn set_context(ctx: PromptContext) {
+    let prev = ACTIVE_CONTEXT.swap(ctx as u8, Ordering::AcqRel);
+    if prev != ctx as u8 {
+        LAST_SWEEP_MS.store(0, Ordering::Release);
+        PENDING_SWEEPS.store(LIVE_SWEEP_FRAMES, Ordering::Release);
+        tracing::debug!(
+            from = PromptContext::from_u8(prev).label(),
+            to = ctx.label(),
+            "prompts: prompt context changed"
+        );
+    }
+}
+
+/// Notifies the prompt hook that live `F10` bindings were updated to `rev`,
+/// queuing a `keys_rev` atlas rebuild with 8-frame delayed `Release` of the old generation.
+pub fn notify_keys_rev(rev: u64) {
+    let prev = ACTIVE_KEYS_REV.load(Ordering::Acquire);
+    if rev > prev {
+        ACTIVE_KEYS_REV.store(rev, Ordering::Release);
+        LAST_SWEEP_MS.store(0, Ordering::Release);
+        PENDING_SWEEPS.store(LIVE_SWEEP_FRAMES, Ordering::Release);
+        tracing::info!(
+            from_rev = prev,
+            to_rev = rev,
+            "prompts: live F10 rebind queued keys_rev atlas rebuild"
+        );
+    }
+}
+
 /// Whether a movie has been answered with a copy yet, so that the first
 /// answer is logged.
 static SERVED: AtomicBool = AtomicBool::new(false);
@@ -371,6 +416,222 @@ static KEPT: Mutex<Kept> = Mutex::new(Kept {
 
 fn kept() -> MutexGuard<'static, Kept> {
     KEPT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Frame-counted retirement entry for a superseded prompt generation
+/// (rebuilt key-cap font/atlas/movie bytes or `ShapeMeshProvider*`).
+#[derive(Debug)]
+pub(crate) struct RetiredEntry<T> {
+    pub(crate) value: T,
+    pub(crate) keys_rev: u64,
+    pub(crate) context: PromptContext,
+    pub(crate) frames_remaining: u8,
+}
+
+/// Keeps superseded prompt resources alive for [`RETIRE_DELAY_FRAMES`] render
+/// ticks before returning them for `Release` / drop, preventing UAF and flicker.
+#[derive(Debug)]
+pub(crate) struct DelayedReleaseQueue<T> {
+    pending: Vec<RetiredEntry<T>>,
+}
+
+impl<T> Default for DelayedReleaseQueue<T> {
+    fn default() -> Self {
+        Self {
+            pending: Vec::new(),
+        }
+    }
+}
+
+impl<T> DelayedReleaseQueue<T> {
+    pub(crate) fn enqueue(&mut self, value: T, keys_rev: u64, context: PromptContext) {
+        self.pending.push(RetiredEntry {
+            value,
+            keys_rev,
+            context,
+            frames_remaining: RETIRE_DELAY_FRAMES,
+        });
+    }
+
+    pub(crate) fn tick_frame(&mut self) -> Vec<T> {
+        let mut expired = Vec::new();
+        let mut i = 0;
+        while i < self.pending.len() {
+            if self.pending[i].frames_remaining <= 1 {
+                let entry = self.pending.swap_remove(i);
+                tracing::trace!(
+                    keys_rev = entry.keys_rev,
+                    context = entry.context.label(),
+                    "prompts: delayed-release entry expired after 8 frames"
+                );
+                expired.push(entry.value);
+            } else {
+                self.pending[i].frames_remaining -= 1;
+                i += 1;
+            }
+        }
+        expired
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+}
+
+/// Owned prompt atlas & cached glyph outlines built for one `(keys_rev, PromptContext)`.
+/// Superseded generations wait in [`DelayedReleaseQueue`] for 8 render frames before drop.
+struct RebuiltAtlas {
+    keys_rev: u64,
+    context: PromptContext,
+    bytes: Box<[u8]>,
+    group_count: usize,
+    tag_count: usize,
+    glyphs: HashMap<char, Glyph>,
+}
+
+enum RetiredResource {
+    Provider(usize),
+    Atlas(Box<RebuiltAtlas>),
+}
+
+struct PromptGeneration {
+    active_atlas: Option<Box<RebuiltAtlas>>,
+    retired: DelayedReleaseQueue<RetiredResource>,
+}
+
+impl PromptGeneration {
+    fn install_atlas(&mut self, next: Box<RebuiltAtlas>) {
+        if let Some(prev) = self.active_atlas.replace(next) {
+            let (rev, ctx) = (prev.keys_rev, prev.context);
+            self.retired.enqueue(RetiredResource::Atlas(prev), rev, ctx);
+        }
+    }
+}
+
+static PROMPT_GEN: LazyLock<Mutex<PromptGeneration>> = LazyLock::new(|| {
+    Mutex::new(PromptGeneration {
+        active_atlas: None,
+        retired: DelayedReleaseQueue::default(),
+    })
+});
+
+fn prompt_gen() -> MutexGuard<'static, PromptGeneration> {
+    PROMPT_GEN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn enqueue_retired(res: RetiredResource, keys_rev: u64, ctx: PromptContext) {
+    prompt_gen().retired.enqueue(res, keys_rev, ctx);
+    HAS_DELAYED_RELEASES.store(true, Ordering::Release);
+}
+
+/// Advances the 8-frame delayed `Release` queue by one render frame and releases
+/// expired providers / drops expired atlas generations outside the lock.
+///
+/// # Safety
+/// Must run on Scaleform's render thread when releasing live `ShapeMeshProvider*`s.
+unsafe fn tick_delayed_releases(from_frame_hook: bool) {
+    if !HAS_DELAYED_RELEASES.load(Ordering::Acquire) {
+        return;
+    }
+    if from_frame_hook {
+        let now_ms = sweep_clock_ms();
+        let prev_ms = LAST_RETIRE_TICK_MS.load(Ordering::Acquire);
+        if prev_ms != 0 && now_ms.saturating_sub(prev_ms) < 16 {
+            return;
+        }
+        LAST_RETIRE_TICK_MS.store(now_ms, Ordering::Release);
+    }
+    let expired = {
+        let mut pgen = prompt_gen();
+        let expired = pgen.retired.tick_frame();
+        if pgen.retired.is_empty() {
+            HAS_DELAYED_RELEASES.store(false, Ordering::Release);
+        }
+        expired
+    };
+    for res in expired {
+        match res {
+            // SAFETY: provider completed the full 8-frame delayed-release window.
+            RetiredResource::Provider(ptr) => unsafe { provider_release(ptr) },
+            RetiredResource::Atlas(atlas) => {
+                tracing::debug!(
+                    keys_rev = atlas.keys_rev,
+                    context = atlas.context.label(),
+                    bytes = atlas.bytes.len(),
+                    "prompts: dropped retired prompt atlas after 8-frame delay"
+                );
+                drop(atlas);
+            }
+        }
+    }
+}
+
+/// Rebuilds the owned key-cap atlas whenever `keys_rev` or `PromptContext`
+/// advances, retiring the previous font/atlas generation for 8 render frames.
+fn rebuild_atlas_if_needed() {
+    let want_rev = ACTIVE_KEYS_REV.load(Ordering::Acquire).max(keys_rev());
+    let want_ctx = active_context();
+    let applied_rev = APPLIED_KEYS_REV.load(Ordering::Acquire);
+    let applied_ctx = PromptContext::from_u8(APPLIED_CONTEXT.load(Ordering::Acquire));
+    if want_rev == applied_rev && want_ctx == applied_ctx {
+        return;
+    }
+    let original = kept().drawn.first().map(|d| d.original.clone());
+    let Some(original) = original else {
+        APPLIED_KEYS_REV.store(want_rev, Ordering::Release);
+        APPLIED_CONTEXT.store(want_ctx as u8, Ordering::Release);
+        return;
+    };
+    let fonts = OnceCell::new();
+    let glyph_cache: RefCell<HashMap<char, Glyph>> = RefCell::new(HashMap::new());
+    let glyph = |ch: char| {
+        if let Some(cached) = glyph_cache.borrow().get(&ch) {
+            return Some(cached.clone());
+        }
+        let found = fonts.get_or_init(Fonts::open).glyph(ch)?;
+        glyph_cache.borrow_mut().insert(ch, found.clone());
+        Some(found)
+    };
+    match build_multi_style_for_context(&original, Style::KeyCaps, want_ctx, &glyph) {
+        Ok(multi) => {
+            let atlas = Box::new(RebuiltAtlas {
+                keys_rev: want_rev,
+                context: want_ctx,
+                bytes: multi.bytes.into_boxed_slice(),
+                group_count: multi.group_count,
+                tag_count: multi.tags.len(),
+                glyphs: glyph_cache.into_inner(),
+            });
+            tracing::info!(
+                keys_rev = atlas.keys_rev,
+                context = atlas.context.label(),
+                bytes = atlas.bytes.len(),
+                groups = atlas.group_count,
+                tags = atlas.tag_count,
+                glyphs = atlas.glyphs.len(),
+                "prompts: rebuilt prompt atlas for live keys_rev/context update"
+            );
+            {
+                let mut pgen = prompt_gen();
+                pgen.install_atlas(atlas);
+                if !pgen.retired.is_empty() {
+                    HAS_DELAYED_RELEASES.store(true, Ordering::Release);
+                }
+            }
+            APPLIED_KEYS_REV.store(want_rev, Ordering::Release);
+            APPLIED_CONTEXT.store(want_ctx as u8, Ordering::Release);
+        }
+        Err(err) => {
+            tracing::debug!(?err, keys_rev = want_rev, context = want_ctx.label(), "prompts: skipped keys_rev atlas rebuild");
+            APPLIED_KEYS_REV.store(want_rev, Ordering::Release);
+            APPLIED_CONTEXT.store(want_ctx as u8, Ordering::Release);
+        }
+    }
 }
 
 /// Tag layout of one synthesized multi-style `.gfx` buffer in static memory.
@@ -713,8 +974,12 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
     let fonts = OnceCell::new();
     let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
     let initial = active_style();
-    let warning = match build_multi_style(&original, initial, &glyph) {
+    let ctx = active_context();
+    let rev = ACTIVE_KEYS_REV.load(Ordering::Acquire).max(keys_rev());
+    let warning = match build_multi_style_for_context(&original, initial, ctx, &glyph) {
         Ok(multi) => {
+            APPLIED_KEYS_REV.store(rev, Ordering::Release);
+            APPLIED_CONTEXT.store(ctx as u8, Ordering::Release);
             let drawn = multi.bytes.into_boxed_slice();
             let mut kept = kept();
             if let Some(redrawn) = drawn_before(&kept) {
@@ -919,8 +1184,12 @@ unsafe fn swap_provider_slot(slot_addr: usize, target_provider: usize) -> bool {
     unsafe { provider_add_ref(target_provider) };
     let prev = slot.swap(target_provider, Ordering::AcqRel);
     if prev != 0 {
-        // SAFETY: `prev` was held by the slot; releasing balances the slot's ownership.
-        unsafe { provider_release(prev) };
+        // Delay `Release` by 8 render frames so in-flight Scaleform snapshots stay valid (`PEG-16`).
+        enqueue_retired(
+            RetiredResource::Provider(prev),
+            ACTIVE_KEYS_REV.load(Ordering::Relaxed),
+            active_context(),
+        );
     }
     true
 }
@@ -1286,6 +1555,7 @@ unsafe fn sweep_live_icons(rt: &LiveRuntime, notify: *mut c_void, from_frame_hoo
         return;
     }
     APPLIED_STYLE.store(target as u8, Ordering::Release);
+    rebuild_atlas_if_needed();
 
     let _ = PENDING_SWEEPS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
         (n > 0).then_some(n - 1)
@@ -1409,6 +1679,13 @@ extern "system" fn get_context_notify_hook(renderer: *mut c_void) -> *mut c_void
             unsafe { sweep_live_icons(rt, notify, true) };
         }
     }
+    if HAS_DELAYED_RELEASES.load(Ordering::Acquire) {
+        let render_tid = RENDER_THREAD_ID.load(Ordering::Acquire);
+        if render_tid != 0 && current_os_thread_id() == render_tid {
+            // SAFETY: running on Scaleform's render thread.
+            unsafe { tick_delayed_releases(true) };
+        }
+    }
     notify
 }
 
@@ -1428,7 +1705,10 @@ extern "system" fn entry_changes_hook(
     unsafe { (rt.renderer_entry_changes)(notify, ctx, changes, force_update) };
 
     // SAFETY: running on Scaleform's render thread with live `RenderNotify*`.
-    unsafe { sweep_live_icons(rt, notify, false) };
+    unsafe {
+        sweep_live_icons(rt, notify, false);
+        tick_delayed_releases(false);
+    }
 }
 
 #[cfg(test)]
@@ -1673,5 +1953,104 @@ mod tests {
         assert_eq!(active_style(), Style::Xbox);
         set_icons(true);
         assert_eq!(active_style(), Style::KeyCaps);
+    }
+
+    #[test]
+    fn delayed_release_queue_retains_resources_for_eight_frames() {
+        use super::{DelayedReleaseQueue, PromptContext, RETIRE_DELAY_FRAMES};
+        assert_eq!(RETIRE_DELAY_FRAMES, 8);
+
+        let mut q = DelayedReleaseQueue::default();
+        q.enqueue("gen-1", 1, PromptContext::OnFoot);
+        for frame in 1..8 {
+            assert!(
+                q.tick_frame().is_empty(),
+                "resource released early on frame {frame}"
+            );
+            assert_eq!(q.len(), 1);
+        }
+        assert_eq!(q.tick_frame(), vec!["gen-1"]);
+        assert!(q.is_empty());
+
+        // Staggered generations expire independently on their own 8th frame.
+        q.enqueue("gen-2", 2, PromptContext::Vehicle);
+        assert!(q.tick_frame().is_empty());
+        assert!(q.tick_frame().is_empty());
+        q.enqueue("gen-3", 3, PromptContext::Aircraft);
+        for _ in 0..5 {
+            assert!(q.tick_frame().is_empty());
+        }
+        assert_eq!(q.tick_frame(), vec!["gen-2"]);
+        assert!(q.tick_frame().is_empty());
+        assert_eq!(q.tick_frame(), vec!["gen-3"]);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn keys_rev_atlas_install_retires_previous_generation_for_eight_frames() {
+        use super::{PromptContext, PromptGeneration, RebuiltAtlas, RetiredResource};
+        use std::collections::HashMap;
+
+        let make_atlas = |rev: u64, ctx: PromptContext| {
+            Box::new(RebuiltAtlas {
+                keys_rev: rev,
+                context: ctx,
+                bytes: vec![rev as u8; 16].into_boxed_slice(),
+                group_count: 1,
+                tag_count: 1,
+                glyphs: HashMap::new(),
+            })
+        };
+
+        let mut pgen = PromptGeneration {
+            active_atlas: None,
+            retired: super::DelayedReleaseQueue::default(),
+        };
+        pgen.install_atlas(make_atlas(1, PromptContext::OnFoot));
+        assert!(pgen.retired.is_empty());
+        pgen.install_atlas(make_atlas(2, PromptContext::Aircraft));
+        assert_eq!(pgen.retired.len(), 1);
+        for _ in 0..7 {
+            assert!(pgen.retired.tick_frame().is_empty());
+        }
+        let expired = pgen.retired.tick_frame();
+        assert_eq!(expired.len(), 1);
+        match &expired[0] {
+            RetiredResource::Atlas(a) => {
+                assert_eq!(a.keys_rev, 1);
+                assert_eq!(a.context, PromptContext::OnFoot);
+            }
+            RetiredResource::Provider(_) => panic!("expected retired atlas"),
+        }
+        assert_eq!(pgen.active_atlas.as_ref().unwrap().keys_rev, 2);
+        assert_eq!(pgen.active_atlas.as_ref().unwrap().context, PromptContext::Aircraft);
+    }
+
+    #[test]
+    fn live_swap_preserves_200ms_debounce_and_500ms_cooldown() {
+        use super::{
+            APPLIED_STYLE, LAST_SWAP_MS, PENDING_SINCE_MS, PENDING_STYLE, SWAP_COOLDOWN_MS,
+            SWAP_DEBOUNCE_MS, allow_live_swap,
+        };
+        use std::sync::atomic::Ordering;
+
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(SWAP_DEBOUNCE_MS, 200);
+        assert_eq!(SWAP_COOLDOWN_MS, 500);
+        APPLIED_STYLE.store(u8::MAX, Ordering::Relaxed);
+        LAST_SWAP_MS.store(0, Ordering::Relaxed);
+        PENDING_STYLE.store(u8::MAX, Ordering::Relaxed);
+        PENDING_SINCE_MS.store(0, Ordering::Relaxed);
+
+        // First swap at startup is immediate.
+        assert!(allow_live_swap(u8::MAX, 1, 100));
+        // Second swap starts 200 ms hold debounce.
+        assert!(!allow_live_swap(1, 2, 200));
+        assert!(!allow_live_swap(1, 2, 399));
+        // Even past 200 ms debounce, 500 ms cooldown since t=100 blocks until t=600.
+        assert!(!allow_live_swap(1, 2, 599));
+        assert!(allow_live_swap(1, 2, 600));
+        // Same style passes immediately without debounce.
+        assert!(allow_live_swap(2, 2, 601));
     }
 }

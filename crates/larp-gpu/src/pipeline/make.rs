@@ -2560,6 +2560,73 @@ fn ab_key(key: &str) -> InlineKey {
     InlineKey::from_hash(h.finalize())
 }
 
+/// Ephemeral runtime swap decision for opt-in `LARP_PURE_RT_WATER=1` (`PEG-24`).
+/// Default OFF; never alters on-disk shader-cache ABI or `larp_shader::SWITCHES`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PureRtWaterAction {
+    PassThrough,
+    SwapToWaterRt,
+    GuardWaterRayCull,
+}
+
+fn parse_pure_rt_water(val: Option<&str>) -> bool {
+    matches!(
+        val.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// Opt-in `LARP_PURE_RT_WATER=1` (default OFF): ephemeral zero-cache-bust water
+/// RT swap (`11276d0c*` -> `049459e0*`) with `03e3e267*` `ud[6] == 2` guard.
+#[inline]
+pub(crate) fn pure_rt_water_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_pure_rt_water(std::env::var("LARP_PURE_RT_WATER").ok().as_deref());
+        if on {
+            tracing::info!(
+                "pure RT water: LARP_PURE_RT_WATER=1 enabled (ephemeral runtime swap 11276d0c* -> 049459e0*; 03e3e267* ud[6]==2 guard)"
+            );
+        }
+        on
+    })
+}
+
+/// Evaluates the ephemeral `PureRtWater` decision without touching disk caches.
+/// Default OFF is always [`PureRtWaterAction::PassThrough`]; `SwapToWaterRt` fails
+/// closed when the target `049459e0*` pipeline is not ready; `GuardWaterRayCull`
+/// triggers strictly for `03e3e267*` with `ud[6] == Some(2)` (water layer).
+#[inline]
+pub(crate) fn pure_rt_water_action(
+    enabled: bool,
+    role: super::host::PureRtWaterRole,
+    ud6: Option<u32>,
+    target_ready: bool,
+) -> PureRtWaterAction {
+    if !enabled {
+        return PureRtWaterAction::PassThrough;
+    }
+    match role {
+        super::host::PureRtWaterRole::WaterSsr if target_ready => PureRtWaterAction::SwapToWaterRt,
+        super::host::PureRtWaterRole::RayBudgetCull if ud6 == Some(2) => {
+            PureRtWaterAction::GuardWaterRayCull
+        }
+        _ => PureRtWaterAction::PassThrough,
+    }
+}
+
+static PURE_RT_WATER_TARGET: OnceLock<Arc<Pending>> = OnceLock::new();
+
+/// Returns the ready ephemeral target pipeline (`049459e0*`) when `LARP_PURE_RT_WATER=1`
+/// and the title has loaded it; queues it non-blockingly if unmade and fails closed to `None`.
+#[inline]
+pub(crate) fn pure_rt_water_target() -> Option<&'static HostPipeline> {
+    if !pure_rt_water_enabled() {
+        return None;
+    }
+    ab_ready(PURE_RT_WATER_TARGET.get()?)
+}
+
 /// Title pipelines by key: the title's creation of one the list named
 /// gets the one queued or made already, and so does a second creation of
 /// the same.
@@ -2567,15 +2634,26 @@ static SHARED: Mutex<Option<crate::host::FastMap<[u8; 16], Arc<Pending>>>> = Mut
 
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
-    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    let p = shared
-        .get_or_insert_with(Default::default)
-        .entry(p.key.raw())
-        .or_insert_with(|| Arc::new(p));
-    if crate::perf_flags::memory_experiment() {
-        p.cache_used_ms.store(crate::host::now_ms(), Ordering::Relaxed);
+    let p = {
+        let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let p = shared
+            .get_or_insert_with(Default::default)
+            .entry(p.key.raw())
+            .or_insert_with(|| Arc::new(p));
+        if crate::perf_flags::memory_experiment() {
+            p.cache_used_ms.store(crate::host::now_ms(), Ordering::Relaxed);
+        }
+        p.clone()
+    };
+    if pure_rt_water_enabled()
+        && p.computes()
+        && p.shaders
+            .first()
+            .is_some_and(|s| super::host::hash_matches_water_shader(&s.hash, super::host::WATER_RT_HASH))
+    {
+        let _ = PURE_RT_WATER_TARGET.set(p.clone());
     }
-    p.clone()
+    p
 }
 
 /// `LARP_PIPELINES_RELEASE` (default: on under memory pressure; `0`/`off` disables;
@@ -6260,6 +6338,7 @@ fn parse_bad_list(text: &str, fingerprint: &str, retry: bool) -> BadList {
     BadList { keys, by_removal, in_flight_strikes }
 }
 
+#[cfg(test)]
 fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
     parse_bad_list(text, fingerprint, warm_bad_retry()).keys
 }
@@ -7766,5 +7845,60 @@ mod tests {
         assert_eq!(apply_cautious_workers(1, 2, false, true), (1, CAUTIOUS_WORKERS));
         assert_eq!(apply_cautious_workers(8, 16, false, false), (8, 16));
         assert_eq!(apply_cautious_workers(8, 16, true, true), (8, 16));
+    }
+
+    #[test]
+    fn peg24_pure_rt_water_env_and_predicate() {
+        use super::super::host::PureRtWaterRole;
+
+        assert!(!parse_pure_rt_water(None));
+        assert!(!parse_pure_rt_water(Some("0")));
+        assert!(!parse_pure_rt_water(Some("false")));
+        assert!(!parse_pure_rt_water(Some("off")));
+        assert!(parse_pure_rt_water(Some("1")));
+        assert!(parse_pure_rt_water(Some(" true ")));
+        assert!(parse_pure_rt_water(Some("ON")));
+
+        // Default OFF is an exact no-op for every role and ud[6].
+        for role in [
+            PureRtWaterRole::None,
+            PureRtWaterRole::WaterSsr,
+            PureRtWaterRole::RayBudgetCull,
+        ] {
+            for ud6 in [None, Some(0), Some(1), Some(2), Some(3)] {
+                for target_ready in [false, true] {
+                    assert_eq!(
+                        pure_rt_water_action(false, role, ud6, target_ready),
+                        PureRtWaterAction::PassThrough
+                    );
+                }
+            }
+        }
+
+        // Opt-in ON: WaterSsr swaps only when target 049459e0* is ready (fail-closed otherwise).
+        assert_eq!(
+            pure_rt_water_action(true, PureRtWaterRole::WaterSsr, None, true),
+            PureRtWaterAction::SwapToWaterRt
+        );
+        assert_eq!(
+            pure_rt_water_action(true, PureRtWaterRole::WaterSsr, None, false),
+            PureRtWaterAction::PassThrough
+        );
+
+        // Opt-in ON: RayBudgetCull guards strictly when ud[6] == Some(2) (water layer).
+        assert_eq!(
+            pure_rt_water_action(true, PureRtWaterRole::RayBudgetCull, Some(2), false),
+            PureRtWaterAction::GuardWaterRayCull
+        );
+        for non_water in [None, Some(0), Some(1), Some(3)] {
+            assert_eq!(
+                pure_rt_water_action(true, PureRtWaterRole::RayBudgetCull, non_water, true),
+                PureRtWaterAction::PassThrough
+            );
+        }
+        assert_eq!(
+            pure_rt_water_action(true, PureRtWaterRole::None, Some(2), true),
+            PureRtWaterAction::PassThrough
+        );
     }
 }

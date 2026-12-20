@@ -1152,7 +1152,140 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         about: "Vehicle nitrous boost (LS with throttle held) while driving (`W11E++-3`, `62-linkoarts 65be3a3`).",
         default_text: "N",
     },
+    ControlMeta {
+        key: "flight_throttle_up",
+        aliases: &[],
+        label: "Flight throttle up",
+        about: "Aircraft throttle / collective up (RT) while piloting (`PEG-20`).",
+        default_text: "W",
+    },
+    ControlMeta {
+        key: "flight_throttle_down",
+        aliases: &[],
+        label: "Flight throttle down",
+        about: "Aircraft throttle down / airbrake (LT) while piloting (`PEG-20`).",
+        default_text: "S",
+    },
+    ControlMeta {
+        key: "flight_yaw_left",
+        aliases: &[],
+        label: "Flight yaw left",
+        about: "Aircraft rudder / yaw left (LB) while piloting (`PEG-20`).",
+        default_text: "A",
+    },
+    ControlMeta {
+        key: "flight_yaw_right",
+        aliases: &[],
+        label: "Flight yaw right",
+        about: "Aircraft rudder / yaw right (RB) while piloting (`PEG-20`).",
+        default_text: "D",
+    },
+    ControlMeta {
+        key: "flight_pitch_down",
+        aliases: &[],
+        label: "Flight pitch down",
+        about: "Aircraft nose down (LS up) while piloting (`PEG-20`).",
+        default_text: "Num8",
+    },
+    ControlMeta {
+        key: "flight_pitch_up",
+        aliases: &[],
+        label: "Flight pitch up",
+        about: "Aircraft nose up (LS down) while piloting (`PEG-20`).",
+        default_text: "Num5",
+    },
+    ControlMeta {
+        key: "flight_roll_left",
+        aliases: &[],
+        label: "Flight roll left",
+        about: "Aircraft bank / roll left (LS left) while piloting (`PEG-20`).",
+        default_text: "Num4",
+    },
+    ControlMeta {
+        key: "flight_roll_right",
+        aliases: &[],
+        label: "Flight roll right",
+        about: "Aircraft bank / roll right (LS right) while piloting (`PEG-20`).",
+        default_text: "Num6",
+    },
+    ControlMeta {
+        key: "flight_gear",
+        aliases: &[],
+        label: "Flight landing gear",
+        about: "Toggle aircraft landing gear (LS click) while piloting (`PEG-20`).",
+        default_text: "G",
+    },
+    ControlMeta {
+        key: "flight_weapon",
+        aliases: &[],
+        label: "Flight weapon",
+        about: "Fire aircraft primary weapon (A) while piloting (`PEG-20`).",
+        default_text: "Space",
+    },
 ];
+
+/// Dedicated remappable flight bindings for `Seat::AircraftPilot`, isolated from
+/// ground vehicle driving keys (`PEG-20`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FlightBindings {
+    throttle_up: Vec<u8>,
+    throttle_down: Vec<u8>,
+    yaw_left: Vec<u8>,
+    yaw_right: Vec<u8>,
+    pitch_down: Vec<u8>,
+    pitch_up: Vec<u8>,
+    roll_left: Vec<u8>,
+    roll_right: Vec<u8>,
+    gear: Vec<u8>,
+    weapon: Vec<u8>,
+}
+
+impl Default for FlightBindings {
+    fn default() -> Self {
+        Self {
+            throttle_up: vec![b'W'],
+            throttle_down: vec![b'S'],
+            yaw_left: vec![b'A'],
+            yaw_right: vec![b'D'],
+            pitch_down: vec![0x68], // Num8
+            pitch_up: vec![0x65],   // Num5
+            roll_left: vec![0x64],  // Num4
+            roll_right: vec![0x66], // Num6
+            gear: vec![b'G'],
+            weapon: vec![0x20],     // Space
+        }
+    }
+}
+
+impl FlightBindings {
+    fn uses_vk(&self, vk: u8) -> bool {
+        self.throttle_up.contains(&vk)
+            || self.throttle_down.contains(&vk)
+            || self.yaw_left.contains(&vk)
+            || self.yaw_right.contains(&vk)
+            || self.pitch_down.contains(&vk)
+            || self.pitch_up.contains(&vk)
+            || self.roll_left.contains(&vk)
+            || self.roll_right.contains(&vk)
+            || self.gear.contains(&vk)
+            || self.weapon.contains(&vk)
+    }
+
+    fn all_vks(&self) -> impl Iterator<Item = u8> + '_ {
+        self.throttle_up
+            .iter()
+            .chain(&self.throttle_down)
+            .chain(&self.yaw_left)
+            .chain(&self.yaw_right)
+            .chain(&self.pitch_down)
+            .chain(&self.pitch_up)
+            .chain(&self.roll_left)
+            .chain(&self.roll_right)
+            .chain(&self.gear)
+            .chain(&self.weapon)
+            .copied()
+    }
+}
 
 const MB_LEFT: u32 = 1 << 0;
 const MB_RIGHT: u32 = 1 << 1;
@@ -1198,6 +1331,12 @@ struct Bindings {
     radio_vks: Vec<u8>,
     headlights_vks: Vec<u8>,
     nitrous_vks: Vec<u8>,
+    /// 1-tap world-map toggle macro key(s) (`PEG-21`, default `M`).
+    map_vks: Vec<u8>,
+    /// Optional explicit override for aircraft keyboard flight (`None` inherits `keyboard_driving`).
+    keyboard_flight: Option<bool>,
+    /// Dedicated remappable `Seat::AircraftPilot` flight bindings (`PEG-20`).
+    flight: FlightBindings,
     /// Target in-game controller layout for layout-aware vehicle headlights (`#6495`).
     pad_layout: PadLayout,
 }
@@ -1219,6 +1358,8 @@ impl Bindings {
             || self.soft_trigger_vks.contains(&vk)
             || self.analog_lt_vk == vk
             || self.analog_rt_vk == vk
+            || self.map_vks.contains(&vk)
+            || self.flight.uses_vk(vk)
     }
 }
 
@@ -1539,6 +1680,9 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     let mut explicit_vks: Vec<u8> = Vec::new();
     if !custom.is_empty() {
         for (k, v) in custom {
+            if k.starts_with("flight_") {
+                continue;
+            }
             let is_bind = CONTROLS
                 .iter()
                 .any(|m| m.key == k.as_str() || m.aliases.contains(&k.as_str()))
@@ -1590,9 +1734,12 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         push_bind(&["pause"], b'P', MENU);
     }
     push_bind(&["view", "back", "select"], b'V', VIEW);
-    if !secondary_suppressed("map", &["view", "back", "select"], b'M') {
-        push_bind(&["map"], b'M', MENU);
-    }
+    // `PEG-21`: `map` (default `M`) runs through the 1-tap `MapToggleMacro` instead of raw `MENU`.
+    let map_vks = if secondary_suppressed("map", &["view", "back", "select"], b'M') {
+        Vec::new()
+    } else {
+        key_for(&["map"], b'M')
+    };
     push_bind(&["a", "sprint"], 0x10, A);
     if !secondary_suppressed("confirm", &["a", "sprint"], 0x0D) {
         push_bind(&["confirm"], 0x0D, A);
@@ -1707,6 +1854,26 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         },
         headlights_vks: key_for(&["headlights"], b'H'),
         nitrous_vks: key_for(&["nitrous"], b'N'),
+        map_vks,
+        keyboard_flight: custom.get("keyboard_flight").and_then(|v| {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "on" | "true" | "yes" => Some(true),
+                "0" | "off" | "false" | "no" => Some(false),
+                _ => None,
+            }
+        }),
+        flight: FlightBindings {
+            throttle_up: key_for(&["flight_throttle_up"], b'W'),
+            throttle_down: key_for(&["flight_throttle_down"], b'S'),
+            yaw_left: key_for(&["flight_yaw_left"], b'A'),
+            yaw_right: key_for(&["flight_yaw_right"], b'D'),
+            pitch_down: key_for(&["flight_pitch_down"], 0x68),
+            pitch_up: key_for(&["flight_pitch_up"], 0x65),
+            roll_left: key_for(&["flight_roll_left"], 0x64),
+            roll_right: key_for(&["flight_roll_right"], 0x66),
+            gear: key_for(&["flight_gear"], b'G'),
+            weapon: key_for(&["flight_weapon"], 0x20),
+        },
         pad_layout,
     }
 }
@@ -1971,13 +2138,14 @@ fn load_config() -> Arc<Bindings> {
 }
 
 fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
-    let (path, text) = {
+    let (path, text, bindings) = {
         let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
         f(&mut guard);
         guard.bindings = Arc::new(build_bindings(&guard.entries));
         sync_atomics(&guard);
-        (guard.path.clone(), guard.raw_text.clone())
+        (guard.path.clone(), guard.raw_text.clone(), Arc::clone(&guard.bindings))
     };
+    sync_prompt_bindings(&bindings);
     save_atomic(&path, &text)
         .map(|()| path)
         .map_err(|e| e.to_string())
@@ -1987,11 +2155,13 @@ pub(crate) fn controls_path() -> PathBuf {
     store().lock().unwrap_or_else(|e| e.into_inner()).path.clone()
 }
 
+#[allow(dead_code)]
 pub(crate) fn set_capturing_rebind(capturing: bool) {
     REBIND_CAPTURING.store(capturing, Ordering::Relaxed);
     REBIND_MOUSE_VK.store(0, Ordering::Relaxed);
 }
 
+#[allow(dead_code)]
 pub(crate) fn take_rebind_mouse_vk() -> Option<u8> {
     match REBIND_MOUSE_VK.swap(0, Ordering::Relaxed) {
         0 => None,
@@ -2094,6 +2264,7 @@ pub(crate) fn scope_zoom() -> bool {
     SCOPE_WHEEL_ZOOM.load(Ordering::Relaxed)
 }
 
+#[allow(dead_code)]
 pub(crate) fn set_scope_zoom(on: bool) -> Result<PathBuf, String> {
     mutate_and_save(|s| {
         s.scope_zoom = on;
@@ -2112,11 +2283,13 @@ pub(crate) fn set_keyboard_layout(layout: KeyboardLayout) -> Result<PathBuf, Str
     })
 }
 
+#[allow(dead_code)]
 pub(crate) fn smooth_steering_display() -> Option<f32> {
     let _ = load_config();
     smooth_steering_ms()
 }
 
+#[allow(dead_code)]
 pub(crate) fn set_smooth_steering_setting(ms: Option<f32>) -> Result<PathBuf, String> {
     mutate_and_save(|s| {
         s.smooth_steering_ms = ms;
@@ -2137,6 +2310,7 @@ pub(crate) fn soft_trigger_scale() -> f32 {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn set_soft_trigger_scale(scale: f32) -> Result<PathBuf, String> {
     let clamped = scale.clamp(0.05, 0.95);
     mutate_and_save(|s| {
@@ -2147,6 +2321,7 @@ pub(crate) fn set_soft_trigger_scale(scale: f32) -> Result<PathBuf, String> {
     })
 }
 
+#[allow(dead_code)]
 pub(crate) fn format_binding(control_key: &str) -> String {
     let guard = store().lock().unwrap_or_else(|e| e.into_inner());
     let layout = guard.keyboard_layout;
@@ -2212,6 +2387,7 @@ pub(super) fn canonical_rebind_vk(key: &KeyState) -> u8 {
     normalize_rebind_vk(effective_vk(key, keyboard_layout()))
 }
 
+#[allow(dead_code)]
 pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, PathBuf), String> {
     let meta = CONTROLS
         .iter()
@@ -2237,6 +2413,7 @@ pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, P
     Ok((updated, path))
 }
 
+#[allow(dead_code)]
 pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
     let meta = CONTROLS
         .iter()
@@ -2268,6 +2445,7 @@ fn default_controls_ini_text() -> String {
     text
 }
 
+#[allow(dead_code)]
 pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
     mutate_and_save(|s| {
         let mut text = default_controls_ini_text();
@@ -2290,6 +2468,7 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
     })
 }
 
+#[allow(dead_code)]
 pub(crate) fn reset_standard_fps() -> Result<PathBuf, String> {
     mutate_and_save(|s| {
         let mut text = default_controls_ini_text();
@@ -2402,6 +2581,9 @@ pub(super) fn discard_motion() {
     *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState::default();
     *ANALOG_TRIM.lock().unwrap_or_else(|e| e.into_inner()) = AnalogTrim::default();
     VEHICLE_MENU_FLICK.lock().unwrap_or_else(|e| e.into_inner()).reset();
+    WHEEL_CURSOR.lock().unwrap_or_else(|e| e.into_inner()).reset();
+    TAB_WHEEL_WAS_OPEN.store(false, Ordering::Relaxed);
+    WHEEL_LMB_SWALLOW.store(false, Ordering::Relaxed);
     crate::mousehook::clear_motion();
     let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
     f.vx = 0.0;
@@ -3507,6 +3689,496 @@ fn driving_active(
         && matches!(seat, Seat::Driver | Seat::BikeDriver | Seat::BoatDriver)
 }
 
+/// Whether dedicated `Seat::AircraftPilot` flight overrides stay active (`PEG-20`).
+fn flying_active(
+    keyboard_flight: bool,
+    seat: Seat,
+    hud_menu: crate::mousehook::HudMenuState,
+) -> bool {
+    keyboard_flight && !hud_menu.blocks_vehicle_overrides() && seat == Seat::AircraftPilot
+}
+
+/// Virtual cursor clipped to the active title window bounds while the `Tab`
+/// radial weapon/radio wheel is open (`PEG-18`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WheelCursor {
+    active: bool,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+impl WheelCursor {
+    const fn new() -> Self {
+        Self {
+            active: false,
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.active = false;
+    }
+
+    /// Centers on wheel open (or window resize), clips strictly to `[0, w] × [0, h]`,
+    /// and returns normalized right-stick vector `[-1, 1]²` (mouse up -> `+ry`).
+    fn update(&mut self, open: bool, width: i32, height: i32, dx: f32, dy: f32) -> (f32, f32) {
+        if !open {
+            self.active = false;
+            return (0.0, 0.0);
+        }
+        let w = width.max(1) as f32;
+        let h = height.max(1) as f32;
+        if !self.active || (self.width - w).abs() > 0.5 || (self.height - h).abs() > 0.5 {
+            self.active = true;
+            self.width = w;
+            self.height = h;
+            self.x = w * 0.5;
+            self.y = h * 0.5;
+        }
+        self.x = (self.x + dx).clamp(0.0, self.width);
+        self.y = (self.y + dy).clamp(0.0, self.height);
+
+        let radius = (self.width.min(self.height) * 0.30).max(1.0);
+        let nx = (self.x - self.width * 0.5) / radius;
+        let ny = -(self.y - self.height * 0.5) / radius;
+        let len = nx.hypot(ny);
+        if len < 0.08 {
+            (0.0, 0.0)
+        } else if len > 1.0 {
+            (nx / len, ny / len)
+        } else {
+            (nx, ny)
+        }
+    }
+
+    #[cfg(test)]
+    fn pos(&self) -> (f32, f32) {
+        (self.x, self.y)
+    }
+}
+
+static WHEEL_CURSOR: Mutex<WheelCursor> = Mutex::new(WheelCursor::new());
+static TAB_WHEEL_WAS_OPEN: AtomicBool = AtomicBool::new(false);
+static WHEEL_LMB_SWALLOW: AtomicBool = AtomicBool::new(false);
+
+fn active_window_client_size() -> (i32, i32) {
+    #[cfg(windows)]
+    {
+        let hwnd = RAW_INPUT_HWND.load(Ordering::Relaxed);
+        if hwnd != 0 {
+            let mut rc = windows_sys::Win32::Foundation::RECT::default();
+            // SAFETY: plain Win32 client rect query on our window handle.
+            if unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(
+                    hwnd as windows_sys::Win32::Foundation::HWND,
+                    &mut rc,
+                )
+            } != 0
+                && rc.right > rc.left
+                && rc.bottom > rc.top
+            {
+                return (rc.right - rc.left, rc.bottom - rc.top);
+            }
+        }
+    }
+    (1280, 720)
+}
+
+const fn is_tab_radial_wheel_active(
+    wheel_open: bool,
+    veh_menu: bool,
+    map_open: bool,
+    menu_blocked: bool,
+) -> bool {
+    wheel_open && !veh_menu && !map_open && !menu_blocked
+}
+
+/// Applies `Tab` radial weapon/radio wheel button translations (`PEG-18`):
+/// `LMB -> A` without firing (`RT = 0`), `R -> RB`, `Q -> LEFT`, `E -> RIGHT`.
+fn apply_tab_wheel_overrides(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    mb: u32,
+    buttons: &mut u32,
+    right_trigger: &mut f32,
+    lmb_swallow: &mut bool,
+) {
+    if (mb & MB_LEFT) != 0 {
+        *buttons |= A;
+        *right_trigger = 0.0;
+        *lmb_swallow = true;
+    }
+    let r_held = key_held(keys, b'R');
+    if r_held {
+        let other_b_held = cfg
+            .buttons
+            .iter()
+            .any(|&(vk, bit)| bit == B && vk != b'R' && bound_vk_held(keys, mb, vk));
+        if !other_b_held {
+            *buttons &= !B;
+        }
+        *buttons |= RIGHT_SHOULDER;
+    }
+    if key_held(keys, b'Q') {
+        let other_rb_held = r_held
+            || (mb & MB_X2) != 0
+            || cfg.buttons.iter().any(|&(vk, bit)| {
+                bit == RIGHT_SHOULDER && vk != b'Q' && bound_vk_held(keys, mb, vk)
+            });
+        if !other_rb_held {
+            *buttons &= !RIGHT_SHOULDER;
+        }
+        *buttons |= LEFT;
+    }
+    if key_held(keys, b'E') {
+        *buttons |= RIGHT;
+    }
+}
+
+/// True only on foot while unarmed (`WEAPON_UNARMED`) and holding `RMB` (`PEG-19`).
+fn unarmed_lock_on_active(
+    seat: Seat,
+    is_unarmed: Option<bool>,
+    rmb_held: bool,
+    ui_or_wheel: bool,
+    captured: bool,
+) -> bool {
+    captured && !ui_or_wheel && seat == Seat::None && is_unarmed == Some(true) && rmb_held
+}
+
+/// Maps `E`/`F`/`R`/`Q`/`G`/`H` to distinct non-colliding context interaction
+/// buttons while `RMB` unarmed pedestrian lock-on is active (`PEG-19`).
+fn apply_unarmed_lock_on_buttons(keys: &[KeyState], buttons: &mut u32) {
+    const MAP: &[(u8, u32)] = &[
+        (b'E', RIGHT),
+        (b'F', Y),
+        (b'R', B),
+        (b'Q', RIGHT_SHOULDER),
+        (b'G', LEFT),
+        (b'H', X),
+    ];
+    for &(vk, bit) in MAP {
+        if key_held(keys, vk) {
+            *buttons |= bit;
+        }
+    }
+}
+
+fn lmb_rebound_for_flight(cfg: &Bindings) -> bool {
+    const LMB: u8 = 0x01;
+    cfg.flight.uses_vk(LMB)
+        || cfg.left_trigger_vk == LMB
+        || cfg.right_trigger_vk == LMB
+        || cfg.buttons.iter().any(|&(vk, _)| vk == LMB)
+}
+
+/// Applies dedicated remappable `Seat::AircraftPilot` flight bindings without
+/// colliding with ground vehicle driving overrides (`PEG-20`).
+#[allow(clippy::too_many_arguments)]
+fn apply_flight_overrides(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    mb: u32,
+    wheel_open: bool,
+    buttons: &mut u32,
+    left_trigger: &mut f32,
+    right_trigger: &mut f32,
+    left_x: &mut f32,
+    left_y: &mut f32,
+) {
+    if wheel_open {
+        return;
+    }
+    let f = &cfg.flight;
+    let axis = |vks: &[u8]| -> f32 {
+        if any_bound_vk_held(keys, mb, vks) {
+            1.0
+        } else {
+            0.0
+        }
+    };
+    let bound = |vk: u8| -> f32 {
+        if vk != 0 && bound_vk_held(keys, mb, vk) {
+            1.0
+        } else {
+            0.0
+        }
+    };
+
+    // Clear button bits triggered solely by flight-claimed keys so e.g. `Space`
+    // fires aircraft weapons (`A`) without also cycling weapons (`X`).
+    let flight_vks: Vec<u8> = f.all_vks().collect();
+    let kept_buttons = cfg
+        .buttons
+        .iter()
+        .filter(|&&(vk, _)| !flight_vks.contains(&vk) && bound_vk_held(keys, mb, vk))
+        .fold(0u32, |all, &(_, bit)| all | bit);
+    let mut non_flight_mask = kept_buttons;
+    if cfg.focus_vks.iter().copied().any(|vk| bound_vk_held(keys, mb, vk)) {
+        non_flight_mask |= LEFT_STICK | RIGHT_STICK;
+    }
+    if (mb & MB_MIDDLE) != 0 && !cfg.buttons.iter().any(|&(k, _)| k == 0x04) {
+        non_flight_mask |= RIGHT_STICK;
+    }
+    if (mb & MB_X1) != 0 && !cfg.buttons.iter().any(|&(k, _)| k == 0x05) && !flight_vks.contains(&0x05) {
+        non_flight_mask |= LEFT_SHOULDER;
+    }
+    if (mb & MB_X2) != 0 && !cfg.buttons.iter().any(|&(k, _)| k == 0x06) && !flight_vks.contains(&0x06) {
+        non_flight_mask |= RIGHT_SHOULDER;
+    }
+    *buttons = non_flight_mask;
+
+    if any_bound_vk_held(keys, mb, &f.yaw_left) {
+        *buttons |= LEFT_SHOULDER;
+    }
+    if any_bound_vk_held(keys, mb, &f.yaw_right) {
+        *buttons |= RIGHT_SHOULDER;
+    }
+    if any_bound_vk_held(keys, mb, &f.gear) {
+        *buttons |= LEFT_STICK;
+    }
+    if any_bound_vk_held(keys, mb, &f.weapon) || ((mb & MB_LEFT) != 0 && !lmb_rebound_for_flight(cfg)) {
+        *buttons |= A;
+    }
+
+    let lt_fallback = if cfg.left_trigger_vk != 0 && !flight_vks.contains(&cfg.left_trigger_vk) {
+        bound(cfg.left_trigger_vk)
+    } else {
+        0.0
+    };
+    let rt_fallback = if !is_mouse_vk(cfg.right_trigger_vk)
+        && cfg.right_trigger_vk != 0
+        && !flight_vks.contains(&cfg.right_trigger_vk)
+    {
+        bound(cfg.right_trigger_vk)
+    } else {
+        0.0
+    };
+    *left_trigger = axis(&f.throttle_down).max(lt_fallback);
+    *right_trigger = axis(&f.throttle_up).max(rt_fallback);
+    *left_x = axis(&f.roll_right) - axis(&f.roll_left);
+    *left_y = axis(&f.pitch_down) - axis(&f.pitch_up);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MapTogglePhase {
+    Idle,
+    OpenPulseMenu { start_us: u64 },
+    WaitPauseMenu { start_us: u64 },
+    OpenConfirmMap { start_us: u64 },
+    ClosePulseMenu { start_us: u64 },
+}
+
+/// 1-tap `M` direct world-map toggle state machine (`PEG-21`).
+#[derive(Clone, Copy, Debug)]
+struct MapToggleMacro {
+    prev_key: bool,
+    phase: MapTogglePhase,
+}
+
+impl MapToggleMacro {
+    const PULSE_US: u64 = 60_000;
+    const SETTLE_US: u64 = 80_000;
+    const TIMEOUT_US: u64 = 1_500_000;
+
+    const fn new() -> Self {
+        Self {
+            prev_key: false,
+            phase: MapTogglePhase::Idle,
+        }
+    }
+
+    /// Advances the macro and returns `(emitted_buttons, kb_return_guard)`.
+    fn step(
+        &mut self,
+        now_us: u64,
+        key_held: bool,
+        map_open: bool,
+        menu_or_paused: bool,
+        phone_open: bool,
+        text_input_active: bool,
+    ) -> (u32, bool) {
+        let rising = key_held && !self.prev_key;
+        self.prev_key = key_held;
+
+        if text_input_active || phone_open {
+            self.phase = MapTogglePhase::Idle;
+            return (0, false);
+        }
+
+        if rising && self.phase == MapTogglePhase::Idle {
+            if crate::mapmouse::can_toggle_world_map(
+                map_open,
+                menu_or_paused,
+                phone_open,
+                text_input_active,
+            ) {
+                self.phase = if map_open {
+                    MapTogglePhase::ClosePulseMenu { start_us: now_us }
+                } else {
+                    MapTogglePhase::OpenPulseMenu { start_us: now_us }
+                };
+            }
+        }
+
+        match self.phase {
+            MapTogglePhase::Idle => (0, false),
+            MapTogglePhase::OpenPulseMenu { start_us } => {
+                if map_open {
+                    self.phase = MapTogglePhase::Idle;
+                    (0, false)
+                } else if now_us.saturating_sub(start_us) < Self::PULSE_US {
+                    (MENU, false)
+                } else {
+                    self.phase = MapTogglePhase::WaitPauseMenu { start_us: now_us };
+                    (0, false)
+                }
+            }
+            MapTogglePhase::WaitPauseMenu { start_us } => {
+                if map_open {
+                    self.phase = MapTogglePhase::Idle;
+                    (0, false)
+                } else if now_us.saturating_sub(start_us) >= Self::TIMEOUT_US {
+                    self.phase = MapTogglePhase::Idle;
+                    (0, false)
+                } else if menu_or_paused && now_us.saturating_sub(start_us) >= Self::SETTLE_US {
+                    self.phase = MapTogglePhase::OpenConfirmMap { start_us: now_us };
+                    (A, false)
+                } else {
+                    (0, false)
+                }
+            }
+            MapTogglePhase::OpenConfirmMap { start_us } => {
+                if map_open || now_us.saturating_sub(start_us) >= Self::PULSE_US {
+                    self.phase = MapTogglePhase::Idle;
+                    (0, false)
+                } else {
+                    (A, false)
+                }
+            }
+            MapTogglePhase::ClosePulseMenu { start_us } => {
+                if !map_open {
+                    self.phase = MapTogglePhase::Idle;
+                    (0, false)
+                } else if now_us.saturating_sub(start_us) < Self::PULSE_US {
+                    (MENU, true)
+                } else if now_us.saturating_sub(start_us) < Self::PULSE_US + Self::SETTLE_US {
+                    (0, true)
+                } else {
+                    self.phase = MapTogglePhase::Idle;
+                    (0, false)
+                }
+            }
+        }
+    }
+}
+
+static MAP_TOGGLE: Mutex<MapToggleMacro> = Mutex::new(MapToggleMacro::new());
+
+static LAST_PROMPT_CONFIG_REV: AtomicU64 = AtomicU64::new(u64::MAX);
+static LAST_PROMPT_CTX: AtomicU8 = AtomicU8::new(u8::MAX);
+
+fn lock_on_bound_keys(cfg: &Bindings) -> larp_game::prompts::BoundKeyMap {
+    use larp_core::pad::PadControl as C;
+    let mut map = bound_keys_of(cfg);
+    let overrides = [
+        (C::Right, vec![b'E']),
+        (C::Y, vec![b'F']),
+        (C::B, vec![b'R']),
+        (C::RightShoulder, vec![b'Q']),
+        (C::Left, vec![b'G']),
+        (C::X, vec![b'H']),
+    ];
+    for (ctrl, keys) in overrides {
+        if let Some(entry) = map.iter_mut().find(|(c, _)| *c == ctrl) {
+            entry.1 = keys;
+        } else {
+            map.push((ctrl, keys));
+        }
+    }
+    map
+}
+
+fn flight_bound_keys(cfg: &Bindings) -> larp_game::prompts::BoundKeyMap {
+    use larp_core::pad::PadControl as C;
+    let f = &cfg.flight;
+    let mut map = bound_keys_of(cfg);
+    let overrides = [
+        (C::RightTrigger, f.throttle_up.clone()),
+        (C::LeftTrigger, f.throttle_down.clone()),
+        (C::LeftShoulder, f.yaw_left.clone()),
+        (C::RightShoulder, f.yaw_right.clone()),
+        (C::LeftStickUp, f.pitch_down.clone()),
+        (C::LeftStickDown, f.pitch_up.clone()),
+        (C::LeftStickLeft, f.roll_left.clone()),
+        (C::LeftStickRight, f.roll_right.clone()),
+        (C::LeftStick, f.gear.clone()),
+        (C::A, f.weapon.clone()),
+    ];
+    for (ctrl, keys) in overrides {
+        if let Some(entry) = map.iter_mut().find(|(c, _)| *c == ctrl) {
+            entry.1 = keys;
+        } else {
+            map.push((ctrl, keys));
+        }
+    }
+    map
+}
+
+fn wheel_bound_keys(cfg: &Bindings) -> larp_game::prompts::BoundKeyMap {
+    use larp_core::pad::PadControl as C;
+    let mut map = bound_keys_of(cfg);
+    let overrides = [
+        (C::A, vec![0x01]),
+        (C::RightShoulder, vec![b'R']),
+        (C::Left, vec![b'Q', KEY_WHEEL_UP]),
+        (C::Right, vec![b'E', KEY_WHEEL_DOWN]),
+    ];
+    for (ctrl, keys) in overrides {
+        if let Some(entry) = map.iter_mut().find(|(c, _)| *c == ctrl) {
+            entry.1 = keys;
+        } else {
+            map.push((ctrl, keys));
+        }
+    }
+    map
+}
+
+/// Pushes updated PC bindings for all 6 prompt contexts and notifies the live
+/// Scaleform hook so `keys_rev` rebuilds with 8-frame delayed `Release` (`PEG-16`).
+fn sync_prompt_bindings(cfg: &Bindings) {
+    use larp_game::prompts::{self, PromptContext};
+    let config_rev = CONFIG_REV.load(Ordering::Acquire);
+    let _ = prompts::update_bound_keys(bound_keys_of(cfg));
+    let _ = prompts::update_context_bound_keys(PromptContext::LockOn, lock_on_bound_keys(cfg));
+    let _ = prompts::update_context_bound_keys(PromptContext::Aircraft, flight_bound_keys(cfg));
+    let rev = prompts::update_context_bound_keys(PromptContext::Wheel, wheel_bound_keys(cfg));
+    LAST_PROMPT_CONFIG_REV.store(config_rev, Ordering::Release);
+    #[cfg(windows)]
+    larp_game::prompts::hook::notify_keys_rev(rev);
+    #[cfg(not(windows))]
+    let _ = rev;
+}
+
+fn sync_live_prompt_context(cfg: &Bindings, ctx: larp_game::prompts::PromptContext) {
+    let config_rev = CONFIG_REV.load(Ordering::Acquire);
+    if LAST_PROMPT_CONFIG_REV.load(Ordering::Acquire) != config_rev {
+        sync_prompt_bindings(cfg);
+    }
+    let raw = ctx as u8;
+    if LAST_PROMPT_CTX.swap(raw, Ordering::AcqRel) != raw {
+        #[cfg(windows)]
+        larp_game::prompts::hook::set_context(ctx);
+        #[cfg(not(windows))]
+        let _ = ctx;
+    }
+}
+
 /// Tracks whether the current hold of the driving radio key (`Q`) started before
 /// `LB` (`Tab`), so `Q -> Tab` keeps D-pad Left latched to step stations (`#6718`),
 /// while `Tab -> Q` yields to `Q`'s regular binding (`RB` next panel).
@@ -3904,6 +4576,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
     let keyboard_driving = !FORCE_ON_FOOT_MODE.load(Ordering::Relaxed) && crate::vehicle::keyboard_driving();
     let driving = driving_active(keyboard_driving, seat, hud_menu);
+    let flying_enabled = !FORCE_ON_FOOT_MODE.load(Ordering::Relaxed)
+        && cfg.keyboard_flight.unwrap_or(keyboard_driving);
+    let flying = flying_active(flying_enabled, seat, hud_menu);
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
     let radio_latched = {
         let mut st = RadioLatchState::from_u8(RADIO_WHEEL_LATCH.load(Ordering::Relaxed));
@@ -3990,6 +4665,19 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     );
     if !veh_menu {
         VEHICLE_MENU_FLICK.lock().unwrap_or_else(|e| e.into_inner()).reset();
+    }
+    let menu_open_non_map =
+        !map_open && (crate::mousehook::menu_or_paused() || hud_menu.blocks_vehicle_overrides());
+    let tab_wheel_open = is_tab_radial_wheel_active(
+        wheel_open,
+        veh_menu,
+        map_open,
+        menu_open_non_map || crate::settings::is_open(),
+    );
+    let was_tab_wheel = TAB_WHEEL_WAS_OPEN.swap(tab_wheel_open, Ordering::Relaxed);
+    if was_tab_wheel && !tab_wheel_open {
+        WHEEL_CURSOR.lock().unwrap_or_else(|e| e.into_inner()).reset();
+        crate::mousehook::clear_motion();
     }
 
     // `#3931`: Scroll-wheel sniper scope zoom when aiming a scoped rifle on foot.
@@ -4081,6 +4769,76 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         }
     }
 
+    // `PEG-20`: Dedicated remappable `Seat::AircraftPilot` flight bindings.
+    if flying {
+        apply_flight_overrides(
+            &cfg,
+            keys,
+            mb,
+            wheel_open,
+            &mut buttons,
+            &mut left_trigger,
+            &mut right_trigger,
+            &mut left_x,
+            &mut left_y,
+        );
+    }
+
+    // `PEG-18`: `Tab` radial weapon/radio wheel button routing (`LMB -> A` no fire,
+    // `R -> RB`, `Q -> LEFT`, `E -> RIGHT`) with post-close LMB swallow until release.
+    if tab_wheel_open {
+        let mut swallow = WHEEL_LMB_SWALLOW.load(Ordering::Relaxed);
+        apply_tab_wheel_overrides(&cfg, keys, mb, &mut buttons, &mut right_trigger, &mut swallow);
+        WHEEL_LMB_SWALLOW.store(swallow, Ordering::Relaxed);
+    } else if WHEEL_LMB_SWALLOW.load(Ordering::Relaxed) {
+        if (mb & MB_LEFT) != 0 {
+            right_trigger = 0.0;
+        } else {
+            WHEEL_LMB_SWALLOW.store(false, Ordering::Relaxed);
+        }
+    }
+
+    // `PEG-19`: `RMB` unarmed pedestrian lock-on context (`E/F/R/Q/G/H`) without breaking ADS.
+    let rmb_held = (mb & MB_RIGHT) != 0;
+    let unarmed = if seat == Seat::None && !ui_or_wheel && rmb_held {
+        crate::vehicle::is_unarmed()
+    } else {
+        None
+    };
+    let lock_on = unarmed_lock_on_active(seat, unarmed, rmb_held, ui_or_wheel, captured);
+    if lock_on {
+        apply_unarmed_lock_on_buttons(keys, &mut buttons);
+    }
+
+    // `PEG-21`: 1-tap `M` direct world-map toggle macro respecting text-input,
+    // non-map pause menu, phone camera-app, and `mapmouse` KB-return guards.
+    let map_phone_open = crate::mousehook::is_phone_open();
+    let text_input_active = REBIND_CAPTURING.load(Ordering::Relaxed) || crate::settings::is_open();
+    let map_key_held = any_bound_vk_held(keys, mb, &cfg.map_vks);
+    let (map_macro_btns, kb_return) = MAP_TOGGLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .step(
+            super::now(),
+            map_key_held,
+            map_open,
+            menu_open_non_map,
+            map_phone_open,
+            text_input_active,
+        );
+    buttons |= map_macro_btns;
+    crate::mapmouse::set_kb_return_guard(kb_return);
+
+    // `PEG-16`: Sync live 6-context prompt state (`Menu > Wheel > Aircraft > Vehicle > LockOn > OnFoot`).
+    let prompt_ctx = larp_game::prompts::PromptContext::resolve(
+        map_open || menu_open_non_map || crate::settings::is_open(),
+        tab_wheel_open || veh_menu,
+        seat == Seat::AircraftPilot,
+        matches!(seat, Seat::Driver | Seat::BikeDriver | Seat::BoatDriver | Seat::Passenger),
+        lock_on,
+    );
+    sync_live_prompt_context(&cfg, prompt_ctx);
+
     // The world map's clicks (`crate::mapmouse`): short presses of A, B, X,
     // LB, RB and the triggers.
     let map = crate::mapmouse::pad();
@@ -4139,6 +4897,20 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         let next = drag_step(cur, dx, dy, DRAG_RANGE_COUNTS / sens.sqrt(), invert_y);
         *pos = Some(next);
         drag_output(next)
+    } else if tab_wheel_open {
+        // `PEG-18`: Centered window-clipped virtual cursor while `Tab` radial wheel is open.
+        let (cw, ch) = active_window_client_size();
+        #[cfg(windows)]
+        if !was_tab_wheel && captured {
+            let hwnd = RAW_INPUT_HWND.load(Ordering::Relaxed);
+            if hwnd != 0 {
+                apply_clip_rect(hwnd as windows_sys::Win32::Foundation::HWND);
+            }
+        }
+        WHEEL_CURSOR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .update(true, cw, ch, dx, dy)
     } else if veh_menu {
         // `46-ravana 440c559d`: discrete flicks on the vehicle radio/vehicle menu.
         VEHICLE_MENU_FLICK
@@ -4257,6 +5029,9 @@ mod tests {
             radio_vks: Vec::new(),
             headlights_vks: Vec::new(),
             nitrous_vks: Vec::new(),
+            map_vks: vec![b'M'],
+            keyboard_flight: None,
+            flight: FlightBindings::default(),
             pad_layout: PadLayout::Classic,
         }
     }
@@ -4728,5 +5503,133 @@ mod tests {
         // Explicit `none` clears defaults.
         let cleared = build_bindings(&parse_ini_text("nitrous = none\nhorn = none\nheadlights = none\n"));
         assert!(cleared.nitrous_vks.is_empty() && cleared.horn_vks.is_empty() && cleared.headlights_vks.is_empty());
+    }
+
+    #[test]
+    fn tab_radial_wheel_cursor_centers_clips_and_maps_lmb_r_q_e_without_firing() {
+        // Centered on open, clipped strictly to active title window bounds.
+        let mut cursor = WheelCursor::new();
+        assert_eq!(cursor.update(true, 1920, 1080, 0.0, 0.0), (0.0, 0.0));
+        assert_eq!(cursor.pos(), (960.0, 540.0));
+        let (rx, ry) = cursor.update(true, 1920, 1080, 5000.0, -5000.0);
+        assert_eq!(cursor.pos(), (1920.0, 0.0));
+        assert!(rx > 0.0 && ry > 0.0 && (rx.hypot(ry) - 1.0).abs() < 1e-4);
+        // Closing resets immediately.
+        assert_eq!(cursor.update(false, 1920, 1080, 10.0, 10.0), (0.0, 0.0));
+        // Reopening re-centers cleanly.
+        assert_eq!(cursor.update(true, 1280, 720, 0.0, 0.0), (0.0, 0.0));
+        assert_eq!(cursor.pos(), (640.0, 360.0));
+
+        // Distinguishes Tab radial wheel from Q vehicle menu, map, and pause menu.
+        assert!(is_tab_radial_wheel_active(true, false, false, false));
+        assert!(!is_tab_radial_wheel_active(true, true, false, false));
+        assert!(!is_tab_radial_wheel_active(true, false, true, false));
+        assert!(!is_tab_radial_wheel_active(true, false, false, true));
+
+        // LMB -> A without firing RT; R -> RB suppressing B; Q -> LEFT suppressing RB; E -> RIGHT.
+        let cfg = default_bindings();
+        let (mut buttons, mut rt, mut swallow) = (B | RIGHT_SHOULDER, 1.0, false);
+        apply_tab_wheel_overrides(&cfg, &[ks(b'R'), ks(b'Q'), ks(b'E')], MB_LEFT, &mut buttons, &mut rt, &mut swallow);
+        assert_eq!(rt, 0.0, "LMB must not fire weapon inside Tab radial wheel");
+        assert!(swallow);
+        assert_ne!(buttons & A, 0);
+        assert_eq!(buttons & B, 0, "R must remap to RB instead of B");
+        assert_ne!(buttons & RIGHT_SHOULDER, 0, "R must assert RB");
+        assert_ne!(buttons & LEFT, 0, "Q must assert LEFT");
+        assert_ne!(buttons & RIGHT, 0, "E must assert RIGHT");
+
+        // Q alone clears RB and asserts LEFT.
+        let (mut q_buttons, mut q_rt, mut q_swallow) = (RIGHT_SHOULDER, 0.0, false);
+        apply_tab_wheel_overrides(&cfg, &[ks(b'Q')], 0, &mut q_buttons, &mut q_rt, &mut q_swallow);
+        assert_eq!(q_buttons, LEFT);
+        assert!(!q_swallow);
+    }
+
+    #[test]
+    fn rmb_unarmed_lock_on_maps_e_f_r_q_g_h_without_breaking_armed_ads() {
+        assert!(unarmed_lock_on_active(Seat::None, Some(true), true, false, true));
+        assert!(!unarmed_lock_on_active(Seat::None, Some(false), true, false, true));
+        assert!(!unarmed_lock_on_active(Seat::None, None, true, false, true));
+        assert!(!unarmed_lock_on_active(Seat::Driver, Some(true), true, false, true));
+        assert!(!unarmed_lock_on_active(Seat::None, Some(true), false, false, true));
+        assert!(!unarmed_lock_on_active(Seat::None, Some(true), true, true, true));
+
+        let mut buttons = 0u32;
+        apply_unarmed_lock_on_buttons(
+            &[ks(b'E'), ks(b'F'), ks(b'R'), ks(b'Q'), ks(b'G'), ks(b'H')],
+            &mut buttons,
+        );
+        assert_eq!(buttons, RIGHT | Y | B | RIGHT_SHOULDER | LEFT | X);
+
+        let cfg = default_bindings();
+        let lo = lock_on_bound_keys(&cfg);
+        assert_eq!(keys_of(&lo, larp_core::pad::PadControl::Right), vec![b'E']);
+        assert_eq!(keys_of(&lo, larp_core::pad::PadControl::Y), vec![b'F']);
+        assert_eq!(keys_of(&lo, larp_core::pad::PadControl::B), vec![b'R']);
+        assert_eq!(keys_of(&lo, larp_core::pad::PadControl::RightShoulder), vec![b'Q']);
+        assert_eq!(keys_of(&lo, larp_core::pad::PadControl::Left), vec![b'G']);
+        assert_eq!(keys_of(&lo, larp_core::pad::PadControl::X), vec![b'H']);
+    }
+
+    #[test]
+    fn aircraft_pilot_flight_bindings_are_remappable_and_isolated_from_driving() {
+        // Aircraft pilot never triggers ground driving overrides, and ground seats never trigger flight.
+        assert!(!driving_active(true, Seat::AircraftPilot, crate::mousehook::HudMenuState::Closed));
+        assert!(flying_active(true, Seat::AircraftPilot, crate::mousehook::HudMenuState::Closed));
+        assert!(!flying_active(true, Seat::Driver, crate::mousehook::HudMenuState::Closed));
+        assert!(!flying_active(true, Seat::AircraftPilot, crate::mousehook::HudMenuState::Open));
+
+        // Remapping flight keys does not affect ground vehicle bindings or on-foot `interact = E`.
+        let map = parse_ini_text(
+            "keyboard_flight = 1\nflight_throttle_up = I\nflight_throttle_down = K\nflight_yaw_left = J\nflight_yaw_right = L\nflight_pitch_down = Up\nflight_pitch_up = Down\nflight_roll_left = Left\nflight_roll_right = Right\nflight_gear = E\nflight_weapon = Enter\n",
+        );
+        let b = build_bindings(&map);
+        assert_eq!(b.keyboard_flight, Some(true));
+        assert_eq!(b.move_up, b'W');
+        assert!(b.buttons.contains(&(b'E', RIGHT)), "flight_gear=E must not suppress on-foot interact=E");
+
+        // Flight overrides apply throttle, yaw, pitch, roll, gear, and weapon cleanly without X bleed.
+        let keys = [ks(b'I'), ks(b'J'), ks(0x26), ks(0x27), ks(b'E'), ks(0x0D)];
+        let (mut buttons, mut lt, mut rt, mut lx, mut ly) = (X, 0.0, 0.0, 0.0, 0.0);
+        apply_flight_overrides(&b, &keys, 0, false, &mut buttons, &mut lt, &mut rt, &mut lx, &mut ly);
+        assert_eq!((lt, rt, lx, ly), (0.0, 1.0, 1.0, 1.0));
+        assert_eq!(buttons & X, 0, "flight weapon must not leak X");
+        assert_eq!(buttons & (LEFT_SHOULDER | LEFT_STICK | A), LEFT_SHOULDER | LEFT_STICK | A);
+
+        // LMB fires aircraft weapon (A) without flooring throttle (RT).
+        let (mut lmb_b, mut lmb_lt, mut lmb_rt, mut lmb_lx, mut lmb_ly) = (0u32, 0.0, 1.0, 0.0, 0.0);
+        apply_flight_overrides(&b, &[], MB_LEFT, false, &mut lmb_b, &mut lmb_lt, &mut lmb_rt, &mut lmb_lx, &mut lmb_ly);
+        assert_eq!((lmb_b, lmb_lt, lmb_rt), (A, 0.0, 0.0));
+    }
+
+    #[test]
+    fn map_toggle_macro_opens_and_closes_in_one_tap_respecting_guards() {
+        let mut m = MapToggleMacro::new();
+        // Blocked by text input, phone/camera-app, and non-map pause menu when opening.
+        assert_eq!(m.step(1_000, true, false, false, false, true), (0, false));
+        assert_eq!(m.step(2_000, false, false, false, false, false), (0, false));
+        assert_eq!(m.step(3_000, true, false, false, true, false), (0, false));
+        assert_eq!(m.step(4_000, false, false, false, false, false), (0, false));
+        assert_eq!(m.step(5_000, true, false, true, false, false), (0, false));
+        assert_eq!(m.step(6_000, false, false, false, false, false), (0, false));
+
+        // 1-tap open sequence: MENU pulse -> wait pause menu settle -> A confirm -> Idle on map open.
+        assert_eq!(m.step(10_000, true, false, false, false, false), (MENU, false));
+        assert_eq!(m.step(40_000, false, false, false, false, false), (MENU, false));
+        assert_eq!(m.step(75_000, false, false, false, false, false), (0, false));
+        assert_eq!(m.step(160_000, false, false, true, false, false), (A, false));
+        assert_eq!(m.step(190_000, false, false, true, false, false), (A, false));
+        assert_eq!(m.step(200_000, false, true, false, false, false), (0, false));
+
+        // 1-tap close sequence sets KB return guard and emits MENU pulse (even if pause flag is up).
+        assert_eq!(m.step(300_000, true, true, true, false, false), (MENU, true));
+        assert_eq!(m.step(330_000, false, true, true, false, false), (MENU, true));
+        assert_eq!(m.step(370_000, false, true, true, false, false), (0, true));
+        assert_eq!(m.step(380_000, false, false, false, false, false), (0, false));
+
+        // `map = M` is wired to `map_vks`, not raw `MENU` in `cfg.buttons`.
+        let defaults = build_bindings(&HashMap::new());
+        assert_eq!(defaults.map_vks, vec![b'M']);
+        assert!(!defaults.buttons.contains(&(b'M', MENU)));
     }
 }

@@ -1412,6 +1412,88 @@ fn compute_pipeline(
     super::blobs::pipeline_with_lib(device, name, "compute", cache && !bypass, load_lib, create)
 }
 
+/// Exact 3-bit OM fixed-function read bitmask stored on `HostPipeline::ff_reads`
+/// (PEG-7 Release enablement).
+pub(crate) const FF_READ_BLEND: u8 = 1 << 0;
+pub(crate) const FF_READ_STENCIL: u8 = 1 << 1;
+pub(crate) const FF_READ_DEPTH_BOUNDS: u8 = 1 << 2;
+
+#[inline]
+fn is_blend_factor(b: D3D12_BLEND) -> bool {
+    b == D3D12_BLEND_BLEND_FACTOR || b == D3D12_BLEND_INV_BLEND_FACTOR
+}
+
+/// Computes the exact 3-bit OM fixed-function read bitmask from graphics PSO state:
+/// - bit 0 (`FF_READ_BLEND`): any enabled RT (all 8 if `IndependentBlendEnable`, else RT0)
+///   uses `D3D12_BLEND_BLEND_FACTOR` or `D3D12_BLEND_INV_BLEND_FACTOR` in any RGB/alpha blend operand.
+/// - bit 1 (`FF_READ_STENCIL`): `StencilEnable` is true.
+/// - bit 2 (`FF_READ_DEPTH_BOUNDS`): resolved `depth_bounds` test is enabled.
+#[inline]
+fn compute_ff_reads(
+    blend: &D3D12_BLEND_DESC,
+    depth: &D3D12_DEPTH_STENCIL_DESC,
+    depth_bounds: bool,
+) -> u8 {
+    let mut bits = 0u8;
+    let rt_count = if blend.IndependentBlendEnable.as_bool() { 8 } else { 1 };
+    if blend.RenderTarget[..rt_count].iter().any(|rt| {
+        rt.BlendEnable.as_bool()
+            && (is_blend_factor(rt.SrcBlend)
+                || is_blend_factor(rt.DestBlend)
+                || is_blend_factor(rt.SrcBlendAlpha)
+                || is_blend_factor(rt.DestBlendAlpha))
+    }) {
+        bits |= FF_READ_BLEND;
+    }
+    if depth.StencilEnable.as_bool() {
+        bits |= FF_READ_STENCIL;
+    }
+    if depth_bounds {
+        bits |= FF_READ_DEPTH_BOUNDS;
+    }
+    bits
+}
+
+/// Full 16-hex-char BLAKE3 shader prefixes from `larp-shader::emit::by_hash::reflections`.
+pub(super) const WATER_SSR_HASH: &str = "11276d0c8bbe180a";
+pub(super) const WATER_RT_HASH: &str = "049459e0c78e0d50";
+pub(super) const RAY_BUDGET_CULL_HASH: &str = "03e3e26783a5799b";
+
+/// Matches a 16-hex (or 64-hex) BLAKE3 shader hash prefix, or an 8-hex short prefix.
+#[inline]
+pub(super) fn hash_matches_water_shader(hash: &str, full_hex16: &str) -> bool {
+    if hash.len() >= full_hex16.len() {
+        hash.get(..full_hex16.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(full_hex16))
+    } else {
+        hash.len() == 8 && hash.eq_ignore_ascii_case(&full_hex16[..8])
+    }
+}
+
+/// Ephemeral runtime classification for opt-in `LARP_PURE_RT_WATER=1` (`PEG-24`).
+/// Default OFF; never alters on-disk shader-cache ABI or `larp_shader::SWITCHES`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PureRtWaterRole {
+    None,
+    /// `11276d0c8bbe180a` (`CS_RayPrePass_Water_SSR`).
+    WaterSsr,
+    /// `03e3e26783a5799b` (`CS_RayBudgeting_Cull_RayBinning`).
+    RayBudgetCull,
+}
+
+impl PureRtWaterRole {
+    #[inline]
+    pub(crate) fn classify(hash: &str) -> Self {
+        if hash_matches_water_shader(hash, WATER_SSR_HASH) {
+            Self::WaterSsr
+        } else if hash_matches_water_shader(hash, RAY_BUDGET_CULL_HASH) {
+            Self::RayBudgetCull
+        } else {
+            Self::None
+        }
+    }
+}
+
 /// Precomputed full-res stochastic reflection indirect-dispatch shift classification
 /// (eliminates per-dispatch string hash comparisons in `State::execute_indirect`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1542,6 +1624,11 @@ pub(crate) struct HostPipeline {
     pub(crate) indirect_bound: crate::indirect::BoundClass,
     /// Precomputed reflection indirect-dispatch record shift class for `stages[0]`.
     pub(crate) sr_shift: SrShift,
+    /// Exact 3-bit OM fixed-function read bitmask (`FF_READ_BLEND | FF_READ_STENCIL | FF_READ_DEPTH_BOUNDS`;
+    /// always `0` for compute pipelines, available in both Release and diagnostics builds).
+    pub(crate) ff_reads: u8,
+    /// Ephemeral runtime role for opt-in `LARP_PURE_RT_WATER=1` (`PEG-24`).
+    pub(crate) pure_rt_water: PureRtWaterRole,
     /// True on NVIDIA Blackwell for `c89f7bd38af4f529` (`CS_SceneColorTemporalResolveDualOutputDOFAware`)
     /// so `draw.rs` emits a post-dispatch compute UAV barrier (`W8A-19` clean-room).
     pub(crate) post_temporal_barrier: bool,
@@ -2434,6 +2521,9 @@ impl HostPipeline {
             let (window_visibility_barrier, rt_gather_primary_far, rt_gather_irradiance_far) = stages
                 .first()
                 .map_or((false, false, false), |s| classify_compute_barriers(&s.shader.hash, s.plan.structures));
+            let pure_rt_water = stages
+                .first()
+                .map_or(PureRtWaterRole::None, |s| PureRtWaterRole::classify(&s.shader.hash));
             let ser = if !fallback {
                 stages
                     .first()
@@ -2474,6 +2564,8 @@ impl HostPipeline {
                 group_base,
                 indirect_bound,
                 sr_shift,
+                ff_reads: 0,
+                pure_rt_water,
                 post_temporal_barrier,
                 window_visibility_barrier,
                 rt_gather_primary_far,
@@ -2648,6 +2740,7 @@ impl HostPipeline {
             let shared_table_reads = compute_shared_table_reads(&stages);
             let simple_draw_eligible = compute_simple_draw_eligible(false, any_uav_writes, traces_structures, &stages);
             let alpha_blend = is_alpha_blend_pipeline(g);
+            let ff_reads = compute_ff_reads(&host_blend(&g.blend, &g.targets), &g.depth, depth_bounds);
             return Some(HostPipeline {
                 depth_bias,
                 _shared_shadow: shared,
@@ -2667,6 +2760,8 @@ impl HostPipeline {
                 group_base: None,
                 indirect_bound: crate::indirect::BoundClass::Unread,
                 sr_shift: SrShift::None,
+                ff_reads,
+                pure_rt_water: PureRtWaterRole::None,
                 post_temporal_barrier: false,
                 window_visibility_barrier: false,
                 rt_gather_primary_far: false,
@@ -2863,6 +2958,7 @@ impl HostPipeline {
         let shared_table_reads = compute_shared_table_reads(&stages);
         let simple_draw_eligible = compute_simple_draw_eligible(false, any_uav_writes, traces_structures, &stages);
         let alpha_blend = is_alpha_blend_pipeline(g);
+        let ff_reads = compute_ff_reads(&desc.BlendState, &g.depth, depth_bounds);
         Some(HostPipeline {
             depth_bias,
             _shared_shadow: shared,
@@ -2882,6 +2978,8 @@ impl HostPipeline {
             group_base: None,
             indirect_bound: crate::indirect::BoundClass::Unread,
             sr_shift: SrShift::None,
+            ff_reads,
+            pure_rt_water: PureRtWaterRole::None,
             post_temporal_barrier: false,
             window_visibility_barrier: false,
             rt_gather_primary_far: false,
@@ -4477,5 +4575,86 @@ mod graphics_state_tests {
         )
         .unwrap_err();
         assert!(err.contains("host contract"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn peg7_compute_ff_reads_checks_all_rts_stencil_and_depth_bounds() {
+        let rt_default = D3D12_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: false.into(),
+            SrcBlend: D3D12_BLEND_ONE,
+            DestBlend: D3D12_BLEND_ZERO,
+            SrcBlendAlpha: D3D12_BLEND_ONE,
+            DestBlendAlpha: D3D12_BLEND_ZERO,
+            ..Default::default()
+        };
+        let rt_factor = D3D12_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: true.into(),
+            SrcBlend: D3D12_BLEND_BLEND_FACTOR,
+            DestBlend: D3D12_BLEND_ZERO,
+            SrcBlendAlpha: D3D12_BLEND_ONE,
+            DestBlendAlpha: D3D12_BLEND_ZERO,
+            ..Default::default()
+        };
+        let rt_inv_alpha = D3D12_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: true.into(),
+            SrcBlend: D3D12_BLEND_ONE,
+            DestBlend: D3D12_BLEND_ZERO,
+            SrcBlendAlpha: D3D12_BLEND_ONE,
+            DestBlendAlpha: D3D12_BLEND_INV_BLEND_FACTOR,
+            ..Default::default()
+        };
+        let rt_disabled_factor = D3D12_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: false.into(),
+            SrcBlend: D3D12_BLEND_BLEND_FACTOR,
+            ..rt_default
+        };
+        let depth_off = D3D12_DEPTH_STENCIL_DESC::default();
+        let depth_stencil = D3D12_DEPTH_STENCIL_DESC { StencilEnable: true.into(), ..Default::default() };
+
+        let blend_none = D3D12_BLEND_DESC { RenderTarget: [rt_default; 8], ..Default::default() };
+        assert_eq!(compute_ff_reads(&blend_none, &depth_off, false), 0);
+        assert_eq!(compute_ff_reads(&blend_none, &depth_stencil, false), FF_READ_STENCIL);
+        assert_eq!(compute_ff_reads(&blend_none, &depth_off, true), FF_READ_DEPTH_BOUNDS);
+        assert_eq!(
+            compute_ff_reads(&blend_none, &depth_stencil, true),
+            FF_READ_STENCIL | FF_READ_DEPTH_BOUNDS
+        );
+
+        // Disabled RT mentioning BLEND_FACTOR does not read the blend-factor register.
+        let disabled = D3D12_BLEND_DESC { RenderTarget: [rt_disabled_factor; 8], ..Default::default() };
+        assert_eq!(compute_ff_reads(&disabled, &depth_off, false), 0);
+
+        // With IndependentBlendEnable = false, only RT0 matters (RT7 ignored).
+        let mut shared = blend_none;
+        shared.RenderTarget[7] = rt_factor;
+        assert_eq!(compute_ff_reads(&shared, &depth_off, false), 0);
+
+        // With IndependentBlendEnable = true, RT7 blend factor IS detected.
+        let mut indep = shared;
+        indep.IndependentBlendEnable = true.into();
+        assert_eq!(compute_ff_reads(&indep, &depth_off, false), FF_READ_BLEND);
+
+        // Alpha-only INV_BLEND_FACTOR on RT3 is detected too.
+        let mut alpha_rt3 = blend_none;
+        alpha_rt3.IndependentBlendEnable = true.into();
+        alpha_rt3.RenderTarget[3] = rt_inv_alpha;
+        assert_eq!(
+            compute_ff_reads(&alpha_rt3, &depth_stencil, true),
+            FF_READ_BLEND | FF_READ_STENCIL | FF_READ_DEPTH_BOUNDS
+        );
+    }
+
+    #[test]
+    fn peg24_pure_rt_water_role_classification() {
+        assert_eq!(PureRtWaterRole::classify("11276d0c8bbe180a"), PureRtWaterRole::WaterSsr);
+        assert_eq!(PureRtWaterRole::classify("11276d0c"), PureRtWaterRole::WaterSsr);
+        assert_eq!(PureRtWaterRole::classify("11276D0C8BBE180A0000"), PureRtWaterRole::WaterSsr);
+        assert_eq!(PureRtWaterRole::classify("03e3e26783a5799b"), PureRtWaterRole::RayBudgetCull);
+        assert_eq!(PureRtWaterRole::classify("03e3e267"), PureRtWaterRole::RayBudgetCull);
+        assert_eq!(PureRtWaterRole::classify("049459e0c78e0d50"), PureRtWaterRole::None);
+        assert_eq!(PureRtWaterRole::classify("11276d0c00000000"), PureRtWaterRole::None);
+        assert!(hash_matches_water_shader("049459e0c78e0d50", WATER_RT_HASH));
+        assert!(hash_matches_water_shader("049459e0", WATER_RT_HASH));
+        assert!(!hash_matches_water_shader("049459e0ffffffff", WATER_RT_HASH));
     }
 }

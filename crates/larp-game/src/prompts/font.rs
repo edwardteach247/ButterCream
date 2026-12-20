@@ -373,4 +373,41 @@ mod tests {
 
         assert_eq!(contours(&bytes), None);
     }
+
+    #[test]
+    fn host_font_outlines_numpad_punctuation_and_mouse_axis_labels() {
+        use super::super::{
+            VK_MOUSE_AXIS_DOWN, VK_MOUSE_AXIS_LEFT, VK_MOUSE_AXIS_RIGHT, VK_MOUSE_AXIS_UP,
+            VK_MOUSE_MOVE,
+        };
+        let fonts = Fonts::open();
+        let vks = (0x60..=0x6F)
+            .chain([0x90, 0x91])
+            .chain(0xBA..=0xC0)
+            .chain([0xDB, 0xDC, 0xDD, 0xDE, 0xE2])
+            .chain([
+                VK_MOUSE_AXIS_UP,
+                VK_MOUSE_AXIS_DOWN,
+                VK_MOUSE_AXIS_LEFT,
+                VK_MOUSE_AXIS_RIGHT,
+                VK_MOUSE_MOVE,
+            ]);
+        for vk in vks {
+            let label = key_label(vk).unwrap_or_else(|| panic!("missing label for {vk:#x}"));
+            for ch in label.chars() {
+                let glyph = fonts
+                    .glyph(ch)
+                    .unwrap_or_else(|| panic!("missing glyph for {ch:?} (vk {vk:#x})"));
+                let advance = glyph.advance_ems;
+                assert!(advance > 0.05 && advance < 1.5, "{ch:?} {advance}");
+                assert!(!glyph.contours.is_empty(), "{ch:?}");
+                for contour in &glyph.contours {
+                    for [x, y] in contour.points() {
+                        assert!((-0.2..=advance + 0.2).contains(&x), "{ch:?} x {x}");
+                        assert!((-0.4..=1.2).contains(&y), "{ch:?} y {y}");
+                    }
+                }
+            }
+        }
+    }
 }

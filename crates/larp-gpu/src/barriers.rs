@@ -3357,18 +3357,6 @@ pub(crate) fn depth_written_sub(
     depth_written_textures(texture.texture.as_raw(), sub, discard_enter)
 }
 
-/// The barriers that take the whole of a depth texture from the common
-/// layout to DEPTH_STENCIL_WRITE and back: around the pass that draws a
-/// depth plane's twin into the plane (`crate::host::HostList::twin_out`),
-/// where an entry takes the whole texture out of UNORDERED_ACCESS.
-/// Narrowed from `SYNC_ALL` -> `SYNC_ALL_SHADING | SYNC_DEPTH_STENCIL | SYNC_COPY`
-/// (`W8C-2`, `41-allan 5b3fdee`) and drops illegal `ACCESS_UNORDERED_ACCESS`
-/// on depth `LAYOUT_COMMON` (`L3-vibox` `5ce74b67`).
-pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture; 2] {
-    use windows::core::Interface;
-    depth_written_textures(texture.texture.as_raw(), WHOLE, false)
-}
-
 /// A global barrier: sync before and after, access before and after
 /// (`D3D12_GLOBAL_BARRIER`'s layout).
 #[repr(C)]
@@ -6716,9 +6704,8 @@ fn apply_side_effects_before(list: &HostList, read: &mut Read, is_compute: bool)
         let depth_raw = depth.texture.as_raw();
         // Fuse `twin_out`'s trailing `DEPTH_STENCIL_WRITE -> COMMON` barrier directly into
         // the matching `COMMON -> target` barrier in `read.textures` when safe, avoiding a
-        // double depth-pipeline flush. `host.rs::twin_out` currently transitions `WHOLE`
-        // via `depth_written`, so fusion requires `WHOLE` and exclusivity on `depth_raw`
-        // (once `twin_out` adopts `depth_written_sub`, replace `WHOLE` with `twin_depth_sub(*sub)`).
+        // double depth-pipeline flush. Fusion requires `WHOLE` and exclusivity on `depth_raw`
+        // (once fusion tracks `twin_depth_sub(*sub)`, replace `WHOLE` accordingly).
         let fuse_idx = (!read.textures.is_empty() && !is_compute).then(|| {
             let first = read.textures.iter().position(|t| t.resource == depth_raw)?;
             can_fuse_plane_pass(&read.textures, first, WHOLE).then_some(first)

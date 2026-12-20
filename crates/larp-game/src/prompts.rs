@@ -11,7 +11,7 @@
 //! and the title's animated prompts keep their own pictures.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, PoisonError, RwLock};
 
 use larp_core::pad::{
     PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
@@ -30,6 +30,92 @@ mod playstation;
 
 /// Number of distinct button prompt styles.
 pub const STYLE_COUNT: usize = 4;
+/// Number of distinct live prompt contexts (`OnFoot..=Menu`).
+pub const CONTEXT_COUNT: usize = 6;
+
+/// Synthetic virtual keys for mouse-axis right-stick prompt icons (`21..=24, 26..=29, 59`).
+pub const VK_MOUSE_AXIS_UP: u8 = 0xF0;
+pub const VK_MOUSE_AXIS_DOWN: u8 = 0xF1;
+pub const VK_MOUSE_AXIS_LEFT: u8 = 0xF2;
+pub const VK_MOUSE_AXIS_RIGHT: u8 = 0xF3;
+pub const VK_MOUSE_MOVE: u8 = 0xF4;
+
+/// Active gameplay/UI context selecting contextual PC key-cap prompts.
+/// Strict priority order: `Menu > Wheel > Aircraft > Vehicle > LockOn > OnFoot`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum PromptContext {
+    #[default]
+    OnFoot = 0,
+    LockOn = 1,
+    Vehicle = 2,
+    Aircraft = 3,
+    Wheel = 4,
+    Menu = 5,
+}
+
+impl PromptContext {
+    pub const ALL: [Self; CONTEXT_COUNT] = [
+        Self::OnFoot,
+        Self::LockOn,
+        Self::Vehicle,
+        Self::Aircraft,
+        Self::Wheel,
+        Self::Menu,
+    ];
+
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::LockOn,
+            2 => Self::Vehicle,
+            3 => Self::Aircraft,
+            4 => Self::Wheel,
+            5 => Self::Menu,
+            _ => Self::OnFoot,
+        }
+    }
+
+    /// Resolves the highest-priority active prompt context using strict precedence:
+    /// `Menu > Wheel > Aircraft > Vehicle > LockOn > OnFoot`.
+    #[must_use]
+    pub const fn resolve(
+        menu: bool,
+        wheel: bool,
+        aircraft: bool,
+        vehicle: bool,
+        lock_on: bool,
+    ) -> Self {
+        if menu {
+            Self::Menu
+        } else if wheel {
+            Self::Wheel
+        } else if aircraft {
+            Self::Aircraft
+        } else if vehicle {
+            Self::Vehicle
+        } else if lock_on {
+            Self::LockOn
+        } else {
+            Self::OnFoot
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OnFoot => "OnFoot",
+            Self::LockOn => "LockOn",
+            Self::Vehicle => "Vehicle",
+            Self::Aircraft => "Aircraft",
+            Self::Wheel => "Wheel",
+            Self::Menu => "Menu",
+        }
+    }
+}
+
+/// Complete per-control binding snapshot for PC key-cap prompt rendering.
+pub type BoundKeyMap = Vec<(PadControl, Vec<u8>)>;
 
 /// What the icon movie's button pictures show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,6 +363,41 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         0x79 => "F10",
         0x7A => "F11",
         0x7B => "F12",
+        0x60 => "N0",
+        0x61 => "N1",
+        0x62 => "N2",
+        0x63 => "N3",
+        0x64 => "N4",
+        0x65 => "N5",
+        0x66 => "N6",
+        0x67 => "N7",
+        0x68 => "N8",
+        0x69 => "N9",
+        0x6A => "N*",
+        0x6B => "N+",
+        0x6C => "N,",
+        0x6D => "N-",
+        0x6E => "N.",
+        0x6F => "N/",
+        0x90 => "NumLk",
+        0x91 => "ScrLk",
+        0xBA => ";",
+        0xBB => "=",
+        0xBC => ",",
+        0xBD => "-",
+        0xBE => ".",
+        0xBF => "/",
+        0xC0 => "`",
+        0xDB => "[",
+        0xDC => "\\",
+        0xDD => "]",
+        0xDE => "'",
+        0xE2 => "<",
+        VK_MOUSE_AXIS_UP => "M\u{2191}",
+        VK_MOUSE_AXIS_DOWN => "M\u{2193}",
+        VK_MOUSE_AXIS_LEFT => "M\u{2190}",
+        VK_MOUSE_AXIS_RIGHT => "M\u{2192}",
+        VK_MOUSE_MOVE => "Mouse",
         b'0'..=b'9' => {
             let at = usize::from(virtual_key - b'0');
             DIGITS.get(at..=at)?
@@ -302,21 +423,156 @@ pub fn use_printed_letters(printed: [u8; 26]) -> bool {
     PRINTED.set(printed).is_ok()
 }
 
-/// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
-/// when it is on: the prompts show those in place of the stand-in pad's.
-static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
-
-/// Has the prompts show `keys` (each control's keys, first choice first)
-/// instead of the stand-in pad's. Called before the hook is placed; `false`
-/// when keys were given already. A control that none of its keys can name
-/// (bound to the mouse wheel, or not at all: the right stick is the mouse)
-/// keeps its gamepad picture.
-pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
-    BOUND_KEYS.set(keys).is_ok()
+/// Mutable binding table supporting both legacy one-shot [`use_bound_keys`]
+/// and live `F10` rebind `keys_rev` updates across all 6 [`PromptContext`]s.
+struct BoundKeyStore {
+    locked_once: bool,
+    keys_rev: u64,
+    base: Option<BoundKeyMap>,
+    per_context: [Option<BoundKeyMap>; CONTEXT_COUNT],
 }
 
+impl BoundKeyStore {
+    const fn new() -> Self {
+        Self {
+            locked_once: false,
+            keys_rev: 0,
+            base: None,
+            per_context: [const { None }; CONTEXT_COUNT],
+        }
+    }
+
+    fn set_base(&mut self, keys: BoundKeyMap) -> u64 {
+        self.keys_rev = self.keys_rev.wrapping_add(1);
+        self.base = Some(keys);
+        self.keys_rev
+    }
+
+    fn set_context(&mut self, context: PromptContext, keys: BoundKeyMap) -> u64 {
+        self.keys_rev = self.keys_rev.wrapping_add(1);
+        self.per_context[context as usize] = Some(keys);
+        self.keys_rev
+    }
+
+    fn snapshot_for(&self, context: PromptContext) -> Option<BoundKeyMap> {
+        self.per_context[context as usize]
+            .as_ref()
+            .or(self.base.as_ref())
+            .cloned()
+    }
+}
+
+/// The keys F10's MOUSE AND KEYBOARD binds to each control (`controls.ini`),
+/// refreshed live via [`update_bound_keys`] / [`update_context_bound_keys`].
+static BOUND_KEYS: RwLock<BoundKeyStore> = RwLock::new(BoundKeyStore::new());
+
+/// Has the prompts show `keys` (each control's keys, first choice first)
+/// instead of the stand-in pad's. Preserves one-shot semantics (`false` when
+/// called again); live `F10` rebinds should use [`update_bound_keys`].
+pub fn use_bound_keys(keys: BoundKeyMap) -> bool {
+    let mut store = BOUND_KEYS.write().unwrap_or_else(PoisonError::into_inner);
+    if store.locked_once {
+        return false;
+    }
+    store.locked_once = true;
+    store.set_base(keys);
+    true
+}
+
+/// Replaces the base PC key bindings and bumps `keys_rev` for live `F10` rebind rebuilds.
+pub fn update_bound_keys(keys: BoundKeyMap) -> u64 {
+    let mut store = BOUND_KEYS.write().unwrap_or_else(PoisonError::into_inner);
+    store.set_base(keys)
+}
+
+/// Replaces the bindings for one [`PromptContext`] and bumps `keys_rev`.
+pub fn update_context_bound_keys(context: PromptContext, keys: BoundKeyMap) -> u64 {
+    let mut store = BOUND_KEYS.write().unwrap_or_else(PoisonError::into_inner);
+    store.set_context(context, keys)
+}
+
+/// Current binding revision incremented on every live `F10` rebind or context binding update.
+#[must_use]
+pub fn keys_rev() -> u64 {
+    BOUND_KEYS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .keys_rev
+}
+
+fn bound_keys_snapshot(context: PromptContext) -> Option<BoundKeyMap> {
+    BOUND_KEYS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .snapshot_for(context)
+}
+
+/// Synthetic mouse-axis fallback VK for a right-stick direction control so all
+/// 38/38 PC prompt icons (including `21..=24, 26..=29, 59`) receive crisp labels
+/// when bound keys leave the mouse-driven right stick unbound.
+const fn synthetic_mouse_axis_vk(control: PadControl) -> Option<u8> {
+    match control {
+        PadControl::RightStickUp => Some(VK_MOUSE_AXIS_UP),
+        PadControl::RightStickDown => Some(VK_MOUSE_AXIS_DOWN),
+        PadControl::RightStickLeft => Some(VK_MOUSE_AXIS_LEFT),
+        PadControl::RightStickRight => Some(VK_MOUSE_AXIS_RIGHT),
+        _ => None,
+    }
+}
+
+/// Returns a PC prompt binding map with synthetic mouse-axis VKs filled in for
+/// any unbound right-stick direction (`21..=24, 26..=29, 59`).
+#[must_use]
+pub fn pc_bound_keys_with_mouse_axes(base: &[(PadControl, Vec<u8>)]) -> BoundKeyMap {
+    let mut out = base.to_vec();
+    for control in [
+        PadControl::RightStickUp,
+        PadControl::RightStickDown,
+        PadControl::RightStickLeft,
+        PadControl::RightStickRight,
+    ] {
+        let has_label = out
+            .iter()
+            .filter(|(c, _)| *c == control)
+            .flat_map(|(_, keys)| keys)
+            .any(|&vk| key_label(vk).is_some());
+        if !has_label
+            && let Some(vk) = synthetic_mouse_axis_vk(control)
+        {
+            out.push((control, vec![vk]));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
+    let snap = bound_keys_snapshot(PromptContext::OnFoot);
+    labels_for(snap.as_deref(), controls)
+}
+
+/// Resolves PC sprite labels for `controls`: when bound keys are supplied,
+/// unbound right-stick directions fall back to synthetic mouse-axis VKs
+/// (`VK_MOUSE_AXIS_*`) so all 38/38 PC prompt sprites render; when `bound` is
+/// `None`, falls back to the stand-in pad's keys.
+fn labels_for_pc(
+    bound: Option<&[(PadControl, Vec<u8>)]>,
+    controls: &[PadControl],
+) -> Option<Vec<&'static str>> {
+    let Some(bound) = bound else {
+        return labels_for(None, controls);
+    };
+    controls
+        .iter()
+        .map(|&control| {
+            bound
+                .iter()
+                .filter(|(bound_to, _)| *bound_to == control)
+                .flat_map(|(_, keys)| keys)
+                .find_map(|&key| key_label(key))
+                .or_else(|| synthetic_mouse_axis_vk(control).and_then(key_label))
+        })
+        .collect()
 }
 
 /// [`input_labels`] with the bound keys given: with them, a control shows
@@ -559,13 +815,17 @@ fn read_icons(movie: &[u8]) -> Result<Icons<'_>, Refusal> {
     Ok(Icons { movie, icons })
 }
 
-/// Replacement `DefineShape3` bodies for keyboard key caps.
+/// Replacement `DefineShape3` bodies for keyboard key caps using `bound`
+/// (or the stand-in pad when `None`). With bound keys active, right-stick
+/// icons `21..=24, 26..=29, 59` resolve via synthetic mouse-axis VKs so all
+/// 38/38 PC prompt sprites render.
 #[cfg_attr(
     not(any(windows, test)),
     expect(dead_code, reason = "only the Windows hook draws key caps")
 )]
-fn key_caps_bodies(
+fn key_caps_bodies_for(
     icons: &[(u32, Vec<u16>)],
+    bound: Option<&[(PadControl, Vec<u8>)]>,
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<ShapeBody>, Refusal> {
     // The font is asked for each character once.
@@ -573,7 +833,7 @@ fn key_caps_bodies(
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
     for character in icons
         .iter()
-        .filter_map(|&(number, _)| input_labels(controls(number)?))
+        .filter_map(|&(number, _)| labels_for_pc(bound, controls(number)?))
         .flatten()
         .flat_map(str::chars)
     {
@@ -590,7 +850,7 @@ fn key_caps_bodies(
         let [back, front, rest @ ..] = shapes.as_slice() else {
             continue;
         };
-        let Some(keys) = controls(*number).and_then(input_labels) else {
+        let Some(keys) = controls(*number).and_then(|c| labels_for_pc(bound, c)) else {
             continue;
         };
         let Some(label) = label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
@@ -611,6 +871,15 @@ fn key_caps_bodies(
     Ok(bodies)
 }
 
+#[cfg(test)]
+fn key_caps_bodies(
+    icons: &[(u32, Vec<u16>)],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<Vec<ShapeBody>, Refusal> {
+    let snap = bound_keys_snapshot(PromptContext::OnFoot);
+    key_caps_bodies_for(icons, snap.as_deref(), glyph)
+}
+
 /// `movie` with each known icon drawn as a key cap, labelled with `glyph`'s
 /// outlines.
 #[cfg(test)]
@@ -620,6 +889,19 @@ pub(crate) fn key_caps(
 ) -> Result<Vec<u8>, Refusal> {
     let Icons { movie, icons } = read_icons(movie)?;
     let bodies = key_caps_bodies(&icons, glyph)?;
+    movie.replace_shapes(&bodies).ok_or(Refusal::Unreadable)
+}
+
+/// `movie` with each known icon drawn as a key cap using explicit `bound` keys
+/// (filling synthetic mouse-axis labels for unbound right-stick icons).
+#[cfg(test)]
+pub(crate) fn key_caps_with_bound(
+    movie: &[u8],
+    bound: Option<&[(PadControl, Vec<u8>)]>,
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<Vec<u8>, Refusal> {
+    let Icons { movie, icons } = read_icons(movie)?;
+    let bodies = key_caps_bodies_for(&icons, bound, glyph)?;
     movie.replace_shapes(&bodies).ok_or(Refusal::Unreadable)
 }
 
@@ -657,19 +939,22 @@ pub(crate) struct MultiStyleMovie {
     pub(crate) tags: Vec<LiveTagSpec>,
 }
 
-/// Builds a single icon movie containing all three button prompt styles
-/// (`Xbox`, `KeyCaps`, `PlayStation`) with `initial` active on the real shape ids.
+/// Builds a single icon movie containing all four button prompt styles
+/// (`Xbox`, `KeyCaps`, `PlayStation`, `Nintendo`) using `context`'s live PC
+/// bindings with `initial` active on the real shape ids.
 #[cfg_attr(
     not(any(windows, test)),
     expect(dead_code, reason = "only the Windows hook builds multi-style movies")
 )]
-pub(crate) fn build_multi_style(
+pub(crate) fn build_multi_style_for_context(
     original: &[u8],
     initial: Style,
+    context: PromptContext,
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<MultiStyleMovie, Refusal> {
     let Icons { movie, icons } = read_icons(original)?;
-    let kb_map: HashMap<u16, ShapeBody> = match key_caps_bodies(&icons, glyph) {
+    let bound = bound_keys_snapshot(context);
+    let kb_map: HashMap<u16, ShapeBody> = match key_caps_bodies_for(&icons, bound.as_deref(), glyph) {
         Ok(bodies) => bodies.into_iter().map(|b| (b.id(), b)).collect(),
         Err(Refusal::NothingDrawn) => HashMap::new(),
         Err(other) => return Err(other),
@@ -771,6 +1056,16 @@ pub(crate) fn build_multi_style(
         group_count: shape_ids.len(),
         tags,
     })
+}
+
+/// Builds a multi-style icon movie using the active `OnFoot` bindings.
+#[cfg(test)]
+pub(crate) fn build_multi_style(
+    original: &[u8],
+    initial: Style,
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<MultiStyleMovie, Refusal> {
+    build_multi_style_for_context(original, initial, PromptContext::OnFoot, glyph)
 }
 
 /// Hand-built movies for the tests of this module and of [`hook`].
@@ -1414,5 +1709,125 @@ mod tests {
             assert!(live_counts.iter().all(|&c| c == 1));
             assert!(masks.iter().all(|&m| m == all_bits));
         }
+    }
+
+    #[test]
+    fn prompt_context_enforces_strict_six_level_priority() {
+        use super::PromptContext as C;
+        assert_eq!(C::resolve(false, false, false, false, false), C::OnFoot);
+        assert_eq!(C::resolve(false, false, false, false, true), C::LockOn);
+        assert_eq!(C::resolve(false, false, false, true, true), C::Vehicle);
+        assert_eq!(C::resolve(false, false, true, true, true), C::Aircraft);
+        assert_eq!(C::resolve(false, true, true, true, true), C::Wheel);
+        assert_eq!(C::resolve(true, true, true, true, true), C::Menu);
+        for raw in 0..=5u8 {
+            assert_eq!(C::from_u8(raw) as u8, raw);
+        }
+        assert_eq!(C::from_u8(99), C::OnFoot);
+    }
+
+    #[test]
+    fn all_38_pc_prompt_sprites_render_with_bound_keys_numpad_punct_and_mouse_axes() {
+        use super::{
+            VK_MOUSE_AXIS_DOWN, VK_MOUSE_AXIS_LEFT, VK_MOUSE_AXIS_RIGHT, VK_MOUSE_AXIS_UP,
+            VK_MOUSE_MOVE, key_caps_with_bound, labels_for_pc, pc_bound_keys_with_mouse_axes,
+        };
+        assert_eq!(ICONS.len(), 38);
+
+        // Typical M&K binding map intentionally omitting RightStick directions (driven by mouse).
+        let bound = vec![
+            (PadControl::Menu, vec![0x1B]),
+            (PadControl::View, vec![b'V']),
+            (PadControl::A, vec![0x10]),
+            (PadControl::B, vec![b'R']),
+            (PadControl::X, vec![0x20]),
+            (PadControl::Y, vec![b'F']),
+            (PadControl::Up, vec![0x26]),
+            (PadControl::Down, vec![0x28]),
+            (PadControl::Left, vec![0x25]),
+            (PadControl::Right, vec![0x27]),
+            (PadControl::LeftShoulder, vec![0x09]),
+            (PadControl::RightShoulder, vec![b'Q']),
+            (PadControl::LeftStick, vec![0x11]),
+            (PadControl::RightStick, vec![0x04]),
+            (PadControl::LeftTrigger, vec![0x02]),
+            (PadControl::RightTrigger, vec![0x01]),
+            (PadControl::LeftStickUp, vec![b'W']),
+            (PadControl::LeftStickDown, vec![b'S']),
+            (PadControl::LeftStickLeft, vec![b'A']),
+            (PadControl::LeftStickRight, vec![b'D']),
+        ];
+
+        // Synthetic mouse-axis VKs cover all 9 right-stick sprites (21..=24, 26..=29, 59).
+        let expanded = pc_bound_keys_with_mouse_axes(&bound);
+        for (ctrl, vk) in [
+            (PadControl::RightStickUp, VK_MOUSE_AXIS_UP),
+            (PadControl::RightStickDown, VK_MOUSE_AXIS_DOWN),
+            (PadControl::RightStickLeft, VK_MOUSE_AXIS_LEFT),
+            (PadControl::RightStickRight, VK_MOUSE_AXIS_RIGHT),
+        ] {
+            assert!(expanded.contains(&(ctrl, vec![vk])), "missing {ctrl:?}");
+        }
+        for icon in [21, 22, 23, 24, 26, 27, 28, 29, 59] {
+            let ctrls = controls(icon).unwrap();
+            assert!(labels_for_pc(Some(&bound), ctrls).is_some(), "icon {icon} missing PC label");
+        }
+
+        // Render movie: all 38/38 sprites must be redrawn (white cap + black label).
+        let original = icon_movie(&known_icons());
+        let redrawn = key_caps_with_bound(&original, Some(&bound), &square).unwrap();
+        let bodies = shape_bodies(&redrawn);
+        assert_eq!(bodies.len(), 3 * 38);
+        for (id, body) in bodies {
+            match id % 100 {
+                0 => assert_eq!(fill(body), WHITE_FILL, "sprite {} cap", id / 100),
+                1 => assert_eq!(fill(body), BLACK_FILL, "sprite {} label", id / 100),
+                _ => assert_ne!(body, picture(id), "sprite {} tail cleared", id / 100),
+            }
+        }
+
+        // Numpad, lock, OEM punctuation, and synthetic mouse-axis VKs all have labels.
+        for vk in (0x60..=0x6F)
+            .chain([0x90, 0x91])
+            .chain(0xBA..=0xC0)
+            .chain([0xDB, 0xDC, 0xDD, 0xDE, 0xE2])
+            .chain([
+                VK_MOUSE_AXIS_UP,
+                VK_MOUSE_AXIS_DOWN,
+                VK_MOUSE_AXIS_LEFT,
+                VK_MOUSE_AXIS_RIGHT,
+                VK_MOUSE_MOVE,
+            ])
+        {
+            assert!(key_label(vk).is_some(), "missing label for vk {vk:#x}");
+        }
+    }
+
+    #[test]
+    fn bound_key_store_bumps_keys_rev_and_resolves_per_context_overrides() {
+        use super::{BoundKeyStore, PromptContext};
+        let mut store = BoundKeyStore::new();
+        assert_eq!(store.keys_rev, 0);
+        let r1 = store.set_base(vec![(PadControl::A, vec![0x10])]);
+        assert_eq!(r1, 1);
+        assert_eq!(
+            store.snapshot_for(PromptContext::OnFoot),
+            Some(vec![(PadControl::A, vec![0x10])])
+        );
+        // Unoverridden context inherits base.
+        assert_eq!(
+            store.snapshot_for(PromptContext::Vehicle),
+            Some(vec![(PadControl::A, vec![0x10])])
+        );
+        let r2 = store.set_context(PromptContext::Aircraft, vec![(PadControl::A, vec![0x20])]);
+        assert_eq!(r2, 2);
+        assert_eq!(
+            store.snapshot_for(PromptContext::Aircraft),
+            Some(vec![(PadControl::A, vec![0x20])])
+        );
+        assert_eq!(
+            store.snapshot_for(PromptContext::OnFoot),
+            Some(vec![(PadControl::A, vec![0x10])])
+        );
     }
 }

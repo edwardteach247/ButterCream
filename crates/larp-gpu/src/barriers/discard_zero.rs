@@ -590,11 +590,13 @@ impl DagOverwriteLedger {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_proven(&self, class: &Class) -> bool {
         matches!(self.classes.get(class), Some(DagClassState::Proven))
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn has_proven(&self) -> bool {
         self.proven_count > 0
