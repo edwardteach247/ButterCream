@@ -59,18 +59,35 @@ pub fn run(
     let images = cfg.cache_subdir("images")?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let source_hash = blake3::hash(&original);
+    let auto_bolt_path = images.join(format!("larp-bolt-{}.exe", &source_hash.to_hex()[..16]));
     let bolt_disabled = matches!(
         std::env::var("LARP_BOLT").ok().as_deref().map(str::trim),
         Some("0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO")
     );
     let bolt_candidate = if bolt_disabled {
+        tracing::info!("V3-2.5 BOLT skipped: disabled via LARP_BOLT=0");
         None
     } else if let Ok(p) = std::env::var("LARP_BOLT_IMAGE") {
         let p = p.trim();
-        (!p.is_empty()).then(|| std::path::PathBuf::from(p))
+        if p.is_empty() {
+            auto_bolt_path.is_file().then(|| auto_bolt_path.clone()).or_else(|| {
+                tracing::info!(
+                    expected_path = %auto_bolt_path.display(),
+                    "V3-2.5 BOLT skipped: no larp-bolt image found (stock guest PE loaded)"
+                );
+                None
+            })
+        } else {
+            Some(std::path::PathBuf::from(p))
+        }
+    } else if auto_bolt_path.is_file() {
+        Some(auto_bolt_path.clone())
     } else {
-        let auto = images.join(format!("larp-bolt-{}.exe", &source_hash.to_hex()[..16]));
-        auto.is_file().then_some(auto)
+        tracing::info!(
+            expected_path = %auto_bolt_path.display(),
+            "V3-2.5 BOLT skipped: no larp-bolt image found (stock guest PE loaded)"
+        );
+        None
     };
     // Prepare the startup executable in place (`02-larpcity #6868`), avoiding a
     // 115 MiB duplicate buffer copy on normal launches; `hud_virtual` and `zrox`
