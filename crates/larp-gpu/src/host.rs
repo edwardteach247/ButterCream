@@ -9252,6 +9252,22 @@ const fn is_all_subresources(sub: [u32; 6]) -> bool {
     sub[0] == crate::barriers::WHOLE[0] && sub[1] == 0
 }
 
+/// Subresource range `HostList::twin_out` transitions around `record_plane_pass`
+/// (`V6-A6`). When `local` is `true` (exit barrier emitted inside `twin_out`),
+/// mirrors `barriers::twin_depth_sub` so ranged barriers touch plane 0 only; when
+/// `false` (exit barrier fused into `barriers::apply_side_effects_before`), keeps
+/// `WHOLE` to match `barriers::can_fuse_plane_pass`.
+#[inline]
+const fn depth_plane_sub(sub: [u32; 6], local: bool) -> [u32; 6] {
+    if !local || is_all_subresources(sub) {
+        crate::barriers::WHOLE
+    } else if sub[1] == 0 {
+        sub
+    } else {
+        [sub[0], sub[1], sub[2], sub[3], 0, 1]
+    }
+}
+
 /// Views of twins the pass reads in its primary shader-visible heap.
 /// On the fallback (non-same-heap) path, slots are leased per recording
 /// (`PlaneSlotPool` / `PlaneSlotsLease`) and retired past GPU completion via
@@ -30018,12 +30034,23 @@ impl HostList {
             crate::resource::TWINS_KEPT[1].fetch_add(1, Ordering::Relaxed);
             return false;
         }
+        // Stencil-only ranged barriers never enter `record_plane_pass`; skip
+        // emitting a depth-plane transition/discard that nothing will overwrite.
+        if sub[1] != 0 && sub[5] > 0 && sub[4] > 0 {
+            return false;
+        }
         self.holds_twin(twin);
         self.mark_gpu_work();
         let mut recorded_pass: Option<bool> = None;
         let mut skipped_exit = false;
         crate::query::outside(self, || {
-            let [write, back] = crate::barriers::depth_written(depth);
+            let planes = depth.shape()[2];
+            let depth_sub = depth_plane_sub(sub, !skip_exit_barrier);
+            let [write, back] = crate::barriers::depth_written_sub(
+                depth,
+                depth_sub,
+                crate::barriers::depth_written_discard_enter(planes, depth_sub),
+            );
             crate::barriers::record_textures(&self.list, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
             recorded_pass = record_plane_pass(self, &depth.texture, &plane.texture, sub);
@@ -43560,5 +43587,25 @@ mod retirement_stamp_tests {
         assert_eq!(retirement_stamp(false, 12, 10), Some(12));
         assert_eq!(retirement_stamp(true, 10, 10), Some(11));
         assert_eq!(retirement_stamp(true, 12, 10), Some(13));
+    }
+}
+
+#[cfg(test)]
+mod depth_plane_sub_tests {
+    use super::depth_plane_sub;
+    use crate::barriers::{WHOLE, depth_written_discard_enter};
+
+    #[test]
+    fn scopes_local_ranged_barriers_to_depth_plane_and_keeps_fused_whole() {
+        assert_eq!(depth_plane_sub(WHOLE, true), WHOLE);
+        assert_eq!(depth_plane_sub([u32::MAX, 0, 1, 1, 1, 1], true), WHOLE);
+        let flat = [3, 0, 0, 0, 0, 0];
+        assert_eq!(depth_plane_sub(flat, true), flat);
+        assert_eq!(depth_plane_sub(flat, false), WHOLE);
+        let ranged = [1, 2, 0, 1, 0, 2];
+        let scoped = depth_plane_sub(ranged, true);
+        assert_eq!(scoped, [1, 2, 0, 1, 0, 1]);
+        assert!(depth_written_discard_enter(2, scoped));
+        assert!(!depth_written_discard_enter(2, depth_plane_sub(ranged, false)));
     }
 }
