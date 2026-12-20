@@ -1393,6 +1393,9 @@ pub(crate) struct HostHeap {
     /// `V5-D4`: lock-free write-time dirty-slot generation ring enabling O(1)
     /// descriptor-table freshness verification and incremental dirty drains.
     dirty_ring: super::mirror::MirrorDirtyRing,
+    /// `V6-E3`: reusable per-heap coalescing encoder drained by `Host::submit`
+    /// `PreBatch` when `LARP_GPU_DESC_PATCHER=1`.
+    patch_encoder: Mutex<super::mirror::patcher::PatchBatchEncoder>,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
@@ -2224,6 +2227,7 @@ impl HostHeap {
                 .collect(),
             changed: ChangedSlots::new(count),
             dirty_ring: super::mirror::MirrorDirtyRing::new(),
+            patch_encoder: Mutex::new(super::mirror::patcher::PatchBatchEncoder::new()),
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { kept_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
@@ -3166,6 +3170,14 @@ impl HostHeap {
         self.dynamic_base + 3
     }
 
+    /// `V6-E3`: returns this heap's `IndirectionTable` when virtualized bindless
+    /// descriptors are active (`LARP_INDIRECTION_TABLE != 0`).
+    #[inline(always)]
+    #[allow(dead_code)] // Consumed by host.rs submit PreBatch (V6-E3).
+    pub(crate) fn indirection(&self) -> Option<&super::indirection::IndirectionTable> {
+        self.indirection.as_ref()
+    }
+
     /// Ensures the permanent raw SRV of the unified `32 MiB` ReBAR `SLOT_TABLES`
     /// ring is bound at `slot_table_ring_slot()` and returns `(chunk_raw, slot, gpu_base, width)`.
     #[inline]
@@ -3631,6 +3643,16 @@ impl HostHeap {
     #[allow(dead_code)] // Consumed by draw.rs in Wave D Round D2 (V5-D4).
     pub(crate) fn dirty_ring(&self) -> &super::mirror::MirrorDirtyRing {
         &self.dirty_ring
+    }
+
+    /// `V6-E3`: locks this heap's reusable [`super::mirror::patcher::PatchBatchEncoder`]
+    /// for draining `self.dirty_ring()` and encoding `GpuDescriptorPatcher` dispatches.
+    #[inline(always)]
+    #[allow(dead_code)] // Consumed by host.rs submit PreBatch (V6-E3).
+    pub(crate) fn patch_encoder(
+        &self,
+    ) -> std::sync::MutexGuard<'_, super::mirror::patcher::PatchBatchEncoder> {
+        self.patch_encoder.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     #[inline(always)]
