@@ -2603,7 +2603,8 @@ impl Drop for Shadow {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
         }
         if let Some(lease) = self.slab.take() {
-            crate::host::retire_as_release(crate::host::Retiring::CopyHeap, 0, lease);
+            let bytes = usize::try_from(self.len.next_multiple_of(64 << 10)).unwrap_or(usize::MAX);
+            crate::host::retire_as_release(crate::host::Retiring::CopyHeap, bytes, lease);
         }
         if let Some(card) = &mut self.card {
             CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
@@ -9849,8 +9850,8 @@ fn insert_entry<S>(
 }
 
 /// Lets go of a host copy via kind-aware retirement (`W12A-5a`, `47-clancy-larp 58d6dbf`):
-/// waits for every live command list on AMD (`LARP_RETIRE_HOLD_HEAPS`), while
-/// going straight to `retire_release` (`larp-reaper`) at zero extra cost on NVIDIA/Intel.
+/// when opted in (`LARP_RETIRE_HOLD_HEAPS=1` / `LARP_RETIRE_HOLD=1`), waits for every
+/// live command list; default OFF on all vendors (straight to `retire_release` / `larp-reaper`).
 pub(crate) fn retire_copy(shadow: Arc<Shadow>) {
     let bytes = if Arc::strong_count(&shadow) == 1 { shadow.len as usize } else { 0 };
     crate::host::retire_as_release(crate::host::Retiring::CopyHeap, bytes, shadow);
