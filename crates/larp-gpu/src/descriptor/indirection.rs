@@ -140,7 +140,8 @@ impl IndirectionTable {
         // is a permanent `title_null` sentinel so OOB shader `UMin(index, VIRTUAL_VIEWS_MAX)`
         // always resolves to `title_null` and NEVER falls back to physical slot 0.
         let bytes = u64::from(virtual_count + 1) * 4;
-        let want_uav = super::mirror::gpu_desc_patcher_enabled();
+        let want_uav = super::mirror::gpu_desc_patcher_enabled()
+            && super::mirror::desc_patcher_skip_cpu_mirror_enabled();
         let ((buffer, raw_ptr), uav_capable) =
             match host.card_mapped_buffer_as(crate::hostmem::Pool::Bind, bytes, want_uav) {
                 Some(made) => (made, want_uav),
@@ -569,7 +570,7 @@ impl IndirectionTable {
     }
 
     #[cfg(test)]
-    fn read_gpu_entry(&self, virt: u32) -> u32 {
+    pub(crate) fn read_gpu_entry(&self, virt: u32) -> u32 {
         // SAFETY: `virt < virtual_count` inside test mock buffer.
         unsafe { self.data.add(virt as usize).read_volatile() }
     }

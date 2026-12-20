@@ -1770,7 +1770,9 @@ impl CrossListResourceState {
 
     /// Narrows cold `SYNC_ALL` `sync[0]` on textures inside a back-to-back barrier-only batch
     /// (`no_intervening_work == true`) when prior state on the same queue matches exact
-    /// `(layout, access)` and passes bidirectional [`super::pair_legal`], then updates state.
+    /// `(layout, access)`, `prev.access_after` is an exclusive single-producer write access
+    /// (never a shared read-only state or mixed SRV+UAV access), and bidirectional
+    /// [`super::pair_legal`] accepts, then updates state.
     pub(crate) fn handoff_batch(
         &mut self,
         frame: u64,
@@ -1779,6 +1781,12 @@ impl CrossListResourceState {
         globals: &[Global],
         textures: &mut [Texture],
     ) -> u64 {
+        const EXCLUSIVE_WRITE_ACCESS: u32 = ACCESS_RENDER_TARGET
+            | ACCESS_DEPTH_STENCIL_WRITE
+            | ACCESS_UNORDERED_ACCESS
+            | ACCESS_COPY_DEST
+            | ACCESS_RESOLVE_DEST;
+
         self.maybe_rotate_frame(frame);
         if !globals.is_empty() {
             // A global barrier resets per-resource exact producer knowledge.
@@ -1805,6 +1813,8 @@ impl CrossListResourceState {
                 && prev.is_compute == is_compute
                 && prev.layout == t.layout[0]
                 && prev.access_after == t.access[0]
+                && (prev.access_after & EXCLUSIVE_WRITE_ACCESS) != 0
+                && (prev.access_after & !(EXCLUSIVE_WRITE_ACCESS | ACCESS_DEPTH_STENCIL_READ)) == 0
                 && prev.sync_after != SYNC_NONE
                 && prev.sync_after != SYNC_SPLIT
                 && prev.sync_after != SYNC_ALL
@@ -5160,24 +5170,79 @@ mod tests {
         assert_eq!(xstate.cached_span_of(11, 0xA100), s_a);
         assert_eq!(xstate.cached_span_of(12, 0xA100), None);
 
-        // Back-to-back barrier handoff narrows cold `SYNC_ALL` `sync[0]` strictly when
-        // `(layout, access)` match prior `sync_after` and `pair_legal()` accepts.
-        let mut t1 = [tex(
+        // Read-only prior state (e.g. `SRV -> SRV` in `PIXEL_SHADING`) must NEVER
+        // narrow cold `SYNC_ALL`, because an earlier non-pixel/compute/copy stage may
+        // still be unsynchronized.
+        let mut ro_prev = [tex(
             [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
             [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
             [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
             0xA100,
         )];
-        let mut t2 = [tex(
+        let mut ro_next = [tex(
             [SYNC_ALL, SYNC_RENDER_TARGET],
             [ACCESS_SHADER_RESOURCE, ACCESS_RENDER_TARGET],
             [LAYOUT_SHADER_RESOURCE, LAYOUT_RENDER_TARGET],
             0xA100,
         )];
+        assert_eq!(xstate.handoff_batch(10, false, true, &[], &mut ro_prev), 0);
+        assert_eq!(xstate.handoff_batch(10, false, true, &[], &mut ro_next), 0);
+        assert_eq!(ro_next[0].sync[0], SYNC_ALL);
+
+        // Mixed read+write prior state (`SRV | UAV`) also must NOT narrow `SYNC_ALL`.
+        let mut mixed_prev = [tex(
+            [SYNC_ALL, SYNC_COMPUTE_SHADING],
+            [ACCESS_COMMON, ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS],
+            [LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS],
+            0xD400,
+        )];
+        let mut mixed_next = [tex(
+            [SYNC_ALL, SYNC_COPY],
+            [ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+            [LAYOUT_UNORDERED_ACCESS, LAYOUT_COPY_SOURCE],
+            0xD400,
+        )];
+        assert_eq!(xstate.handoff_batch(10, false, true, &[], &mut mixed_prev), 0);
+        assert_eq!(xstate.handoff_batch(10, false, true, &[], &mut mixed_next), 0);
+        assert_eq!(mixed_next[0].sync[0], SYNC_ALL);
+
+        // Exclusive-write prior state (`ACCESS_RENDER_TARGET`) DOES narrow cold
+        // `SYNC_ALL` `sync[0]` when `(layout, access)` match and `pair_legal()` accepts.
+        let mut t1 = [tex(
+            [SYNC_PIXEL_SHADING, SYNC_RENDER_TARGET],
+            [ACCESS_SHADER_RESOURCE, ACCESS_RENDER_TARGET],
+            [LAYOUT_SHADER_RESOURCE, LAYOUT_RENDER_TARGET],
+            0xA100,
+        )];
+        let mut t2 = [tex(
+            [SYNC_ALL, SYNC_PIXEL_SHADING],
+            [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+            0xA100,
+        )];
         assert_eq!(xstate.handoff_batch(10, false, true, &[], &mut t1), 0);
         assert_eq!(xstate.handoff_batch(10, false, true, &[], &mut t2), 1);
-        assert_eq!(t2[0].sync[0], SYNC_PIXEL_SHADING);
+        assert_eq!(t2[0].sync[0], SYNC_RENDER_TARGET);
         assert!(super::super::pair_legal(t2[0].sync[0], t2[0].access[0], t2[0].layout[0]));
+
+        // Writable DSV (`DEPTH_STENCIL_WRITE | DEPTH_STENCIL_READ`) is single-producer
+        // and narrows cleanly.
+        let mut dsv_prev = [tex(
+            [SYNC_ALL, SYNC_DEPTH_STENCIL],
+            [ACCESS_COMMON, ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ],
+            [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE],
+            0xE500,
+        )];
+        let mut dsv_next = [tex(
+            [SYNC_ALL, SYNC_PIXEL_SHADING],
+            [ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_SHADER_RESOURCE],
+            0xE500,
+        )];
+        assert_eq!(xstate.handoff_batch(10, false, true, &[], &mut dsv_prev), 0);
+        assert_eq!(xstate.handoff_batch(10, false, true, &[], &mut dsv_next), 1);
+        assert_eq!(dsv_next[0].sync[0], SYNC_DEPTH_STENCIL);
+        assert!(super::super::pair_legal(dsv_next[0].sync[0], dsv_next[0].access[0], dsv_next[0].layout[0]));
 
         // Committed textures now split-hoist cleanly instead of blocking on `None`!
         let rt_to_ps = |res: usize| {
