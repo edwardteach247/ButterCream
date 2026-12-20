@@ -104,6 +104,7 @@ pub mod mfg_unlocker;
 mod gbuffer;
 mod gametaa;
 mod gpu_detile;
+pub mod gpu_decomp;
 mod rrdecode;
 mod rrfixes;
 mod rrhold;

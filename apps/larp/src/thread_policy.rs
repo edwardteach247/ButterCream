@@ -54,6 +54,95 @@ pub(crate) fn linked_recheck_enabled() -> bool {
     *ENABLED.get_or_init(|| parse_default_on(std::env::var("LARP_SYSDEP_LINKED_RECHECK").ok().as_deref()))
 }
 
+/// Opt-in flag (`LARP_CHASE_LEV_POOL=0|1`, default `0` for clean Tier 1 A/B)
+/// gating the unified topology-pinned Chase-Lev work-stealing runtime.
+pub(crate) fn parse_chase_lev_pool(raw: Option<&str>) -> bool {
+    raw.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
+pub(crate) fn chase_lev_pool_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| parse_chase_lev_pool(std::env::var("LARP_CHASE_LEV_POOL").ok().as_deref()))
+}
+
+/// Maximum worker count for the unified Chase-Lev pool:
+/// - `<= 24` total workers on `<= 8` fast physical cores (e.g. 8C/16T)
+/// - `<= 36` total workers on `> 8` fast physical cores (e.g. 16C/32T)
+/// Always respects `usable_logical` from `larp_hle::cpus::usable()`.
+pub(crate) fn unified_worker_cap(usable_logical: usize, fast_cores: usize) -> usize {
+    let hard_cap = if fast_cores <= 8 { 24 } else { 36 };
+    usable_logical.clamp(2, hard_cap)
+}
+
+/// Selects a single-CPU affinity mask for worker `worker_idx`, preferring:
+/// 1. Primary CCD / 3D V-Cache P-cores inside `usable_mask`
+/// 2. Remaining P-cores inside `usable_mask`
+/// 3. Remaining usable logical CPUs (e.g. E-cores when pool exceeds P-cores)
+///
+/// Returns `None` when no group-0 bit mask applies.
+pub(crate) fn worker_pin_mask(
+    worker_idx: usize,
+    usable_mask: usize,
+    p_core_mask: u64,
+    primary_ccd_mask: u64,
+) -> Option<usize> {
+    let mut allowed = if usable_mask != 0 {
+        usable_mask as u64
+    } else {
+        p_core_mask | primary_ccd_mask
+    };
+    if allowed == 0 {
+        return None;
+    }
+    if usize::BITS < 64 {
+        allowed &= (1u64 << usize::BITS) - 1;
+    }
+    let tier1 = allowed & p_core_mask & primary_ccd_mask;
+    let tier2 = (allowed & p_core_mask) & !tier1;
+    let tier3 = allowed & !(tier1 | tier2);
+    let total = (tier1 | tier2 | tier3).count_ones() as usize;
+    if total == 0 {
+        return None;
+    }
+    let mut slot = worker_idx % total;
+    for mut tier in [tier1, tier2, tier3] {
+        let count = tier.count_ones() as usize;
+        if slot < count {
+            for _ in 0..slot {
+                tier &= tier - 1;
+            }
+            let bit = tier.trailing_zeros();
+            return (bit < usize::BITS).then_some(1usize << bit);
+        }
+        slot -= count;
+    }
+    None
+}
+
+/// Applies topology-aware affinity pinning for unified Chase-Lev worker `worker_idx`.
+/// Never panics if the OS declines affinity adjustment.
+pub(crate) fn pin_current_worker(worker_idx: usize) -> bool {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask, SetThreadAffinityMask,
+    };
+    let (mut proc_mask, mut sys_mask) = (0usize, 0usize);
+    // SAFETY: local out-pointers; pseudo-handle needs no close.
+    let ok = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut proc_mask, &mut sys_mask) } != 0;
+    let usable_mask = if ok { proc_mask } else { 0 };
+    let p_mask = larp_hle::cpus::p_core_mask();
+    let ccd_mask = larp_hle::cpus::primary_ccd_mask();
+    let Some(mask) = worker_pin_mask(worker_idx, usable_mask, p_mask, ccd_mask) else {
+        return false;
+    };
+    // SAFETY: `mask` is a non-zero single-bit subset of `proc_mask`.
+    unsafe { SetThreadAffinityMask(GetCurrentThread(), mask) != 0 }
+}
+
 unsafe fn queue_head_published(queue: usize) -> bool {
     let dequeue = unsafe { &*((queue + QUEUE_DEQUEUE) as *const AtomicU32) }.load(Ordering::Acquire);
     let seq = unsafe { &*((queue + QUEUE_SEQS + 4 * (dequeue & QUEUE_MASK) as usize) as *const AtomicU32) };
@@ -644,5 +733,42 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(taken.load(Ordering::SeqCst), pushed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn chase_lev_pool_env_cap_and_topology_pin_masks() {
+        assert!(!parse_chase_lev_pool(None));
+        assert!(!parse_chase_lev_pool(Some("0")));
+        assert!(!parse_chase_lev_pool(Some("off")));
+        assert!(parse_chase_lev_pool(Some("1")));
+        assert!(parse_chase_lev_pool(Some("on")));
+        assert!(parse_chase_lev_pool(Some("TRUE")));
+
+        // Thread caps: <= 24 on <= 8C, <= 36 on > 8C, strictly respects usable_logical.
+        assert_eq!(unified_worker_cap(1, 1), 2);
+        assert_eq!(unified_worker_cap(16, 8), 16);
+        assert_eq!(unified_worker_cap(32, 8), 24);
+        assert_eq!(unified_worker_cap(32, 16), 32);
+        assert_eq!(unified_worker_cap(64, 16), 36);
+        assert_eq!(unified_worker_cap(128, 32), 36);
+
+        // Dual-CCD Zen 5 X3D: primary CCD (bits 0..16) preferred over CCD1 (16..32).
+        let ccd0 = 0x0000_FFFFu64;
+        let all_p = 0xFFFF_FFFFu64;
+        assert_eq!(worker_pin_mask(0, 0xFFFF_FFFF, all_p, ccd0), Some(1 << 0));
+        assert_eq!(worker_pin_mask(15, 0xFFFF_FFFF, all_p, ccd0), Some(1 << 15));
+        assert_eq!(worker_pin_mask(16, 0xFFFF_FFFF, all_p, ccd0), Some(1 << 16));
+        assert_eq!(worker_pin_mask(31, 0xFFFF_FFFF, all_p, ccd0), Some(1 << 31));
+        // Wrap-around stays inside usable mask.
+        assert_eq!(worker_pin_mask(32, 0xFFFF_FFFF, all_p, ccd0), Some(1 << 0));
+
+        // Hybrid CPU (4P bits 0..4, 4E bits 4..8) with restricted affinity (bits 1,2,5,6).
+        let usable = (1 << 1) | (1 << 2) | (1 << 5) | (1 << 6);
+        let p_mask = 0b0000_1111u64;
+        assert_eq!(worker_pin_mask(0, usable, p_mask, p_mask), Some(1 << 1));
+        assert_eq!(worker_pin_mask(1, usable, p_mask, p_mask), Some(1 << 2));
+        assert_eq!(worker_pin_mask(2, usable, p_mask, p_mask), Some(1 << 5));
+        assert_eq!(worker_pin_mask(3, usable, p_mask, p_mask), Some(1 << 6));
+        assert_eq!(worker_pin_mask(0, 0, 0, 0), None);
     }
 }
