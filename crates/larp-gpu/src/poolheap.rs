@@ -1438,6 +1438,59 @@ fn is_packed_float(desc: &D3D12_RESOURCE_DESC) -> bool {
     desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && desc.Format == DXGI_FORMAT_R11G11B10_FLOAT
 }
 
+/// Half-resolution `R11G11B10_FLOAT` RT+UAV targets whose alias overlap causes
+/// thin red water edges at night on tight 8 GB cards (`37-legend 89a1762`, GPL-3.0-or-later).
+fn is_half_packed_target(desc: &D3D12_RESOURCE_DESC, all: &[D3D12_RESOURCE_DESC]) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS as UAV,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
+    let target = |d: &D3D12_RESOURCE_DESC| {
+        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && d.Format == DXGI_FORMAT_R11G11B10_FLOAT
+            && d.Flags == (UAV | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+            && d.MipLevels == 1
+            && d.DepthOrArraySize == 1
+    };
+    target(desc)
+        && all.iter().any(|o| {
+            target(o) && o.Width == 2 * desc.Width && u64::from(o.Height) == 2 * u64::from(desc.Height)
+        })
+}
+
+/// Moves each member in `alone` that overlaps another member to the lowest
+/// aligned free offset of its heap `(heap, size, alignment)` without moving any
+/// other member.
+fn apart_intervals(
+    items: &[(usize, u64, u64)],
+    alone: &[usize],
+    offsets: &mut [u64],
+    placed: &mut [Vec<(u64, u64, usize)>],
+) -> usize {
+    let mut moved = 0;
+    for &i in alone {
+        let (heap, size, alignment) = items[i];
+        let there = &mut placed[heap];
+        let free = |there: &[(u64, u64, usize)], at: u64| {
+            there.iter().all(|&(from, to, j)| j == i || to <= at || from >= at + size)
+        };
+        if free(there, offsets[i]) {
+            continue;
+        }
+        let at = std::iter::once(0)
+            .chain(there.iter().filter(|p| p.2 != i).map(|p| p.1.next_multiple_of(alignment)))
+            .filter(|&at| free(there, at))
+            .min()
+            .expect("the aligned end of the last interval is free");
+        for p in there.iter_mut().filter(|p| p.2 == i) {
+            *p = (at, at + size, i);
+        }
+        offsets[i] = at;
+        moved += 1;
+    }
+    moved
+}
+
 fn pool_pack_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -1906,15 +1959,28 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         } else {
             let (used_mb, budget_mb, system_mb) = figures
                 .map_or((0, 0, 0), |f| (f.used >> 20, f.budget >> 20, f.system >> 20));
+            let (mut off_half, mut pl_half) = (off_together, pl_together);
+            let descs: Vec<D3D12_RESOURCE_DESC> = ones.iter().map(|o| o.desc).collect();
+            let alone: Vec<usize> = (0..descs.len()).filter(|&i| is_half_packed_target(&descs[i], &descs)).collect();
+            let before = placed_bytes(&pl_half);
+            let moved = if !alone.is_empty() {
+                let items: Vec<(usize, u64, u64)> = ones.iter().map(|o| (o.heap, o.size, o.alignment)).collect();
+                apart_intervals(&items, &alone, &mut off_half, &mut pl_half)
+            } else {
+                0
+            };
             tracing::warn!(
                 packed_apart = packed_apart_members,
                 extra_mib = extra >> 20,
+                half_alone = alone.len(),
+                half_moved = moved,
+                half_extra_mib = placed_bytes(&pl_half).saturating_sub(before) >> 20,
                 used_mb,
                 budget_mb,
                 system_mb,
-                "alias pool: R11G11B10_FLOAT isolation skipped (tight VRAM budget)"
+                "alias pool: full R11G11B10_FLOAT isolation skipped (tight VRAM budget); half-size RT+UAV targets kept apart"
             );
-            (off_together, pl_together)
+            (off_half, pl_half)
         }
     } else {
         pack(false)
@@ -3679,5 +3745,49 @@ mod tests {
         // (c) `None` figures preserves the existing fallback (`false`).
         assert!(!packed_apart_fits(94 * MIB, None));
         assert!(!packed_apart_fits(0, None));
+    }
+
+    #[test]
+    fn half_packed_targets_overlap_nothing_and_the_rest_stays() {
+        use super::{apart_intervals, is_half_packed_target};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC,
+        };
+        let p = PAGE as u64;
+        let both = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let desc = |width: u64, height: u32, fmt, flags| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width,
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: fmt,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: flags,
+            ..Default::default()
+        };
+        let descs = [
+            desc(1712, 960, DXGI_FORMAT_R11G11B10_FLOAT, both),
+            desc(856, 480, DXGI_FORMAT_R11G11B10_FLOAT, both),
+            desc(854, 480, DXGI_FORMAT_R11G11B10_FLOAT, both),
+            desc(856, 480, DXGI_FORMAT_R32G32B32A32_FLOAT, both),
+            desc(856, 480, DXGI_FORMAT_R11G11B10_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+            desc(856, 480, DXGI_FORMAT_R11G11B10_FLOAT, both),
+        ];
+        let matched: Vec<bool> = descs.iter().map(|d| is_half_packed_target(d, &descs)).collect();
+        assert_eq!(matched, [false, true, false, false, false, true]);
+        assert!(!is_half_packed_target(&descs[1], &descs[1..]));
+
+        let items = [(0, 4 * p, p), (0, p, p), (0, p, p), (0, p, p), (0, p, p), (0, p, p)];
+        let mut offsets = vec![0u64; 6];
+        let mut placed = vec![vec![(0, 4 * p, 0), (0, p, 1), (0, p, 2), (0, p, 3), (0, p, 4), (0, p, 5)]];
+        assert_eq!(apart_intervals(&items, &[1, 5], &mut offsets, &mut placed), 2);
+        assert_eq!(offsets, [0, 4 * p, 0, 0, 0, 5 * p]);
+        assert_eq!(apart_intervals(&items, &[1, 5], &mut offsets, &mut placed), 0);
     }
 }
