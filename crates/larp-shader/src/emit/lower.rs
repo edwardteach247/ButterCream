@@ -1678,6 +1678,75 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     })
 }
 
+/// Lowers an eligible mesh shader into single-pass `MeshCorner` `vs_6_6` (`NM-2a`).
+pub(super) fn lower_corner_mesh(parts: &Parts) -> Result<Lowered, ShaderError> {
+    let shared = Shared::of(parts);
+    let mut bad = HashMap::new();
+    let (ask, together, wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let direct = Direct::of(&[]);
+    loop {
+        let lower = Lower::new(parts, &shared, &shared.ieee, &bad, &ask, &together, &wavewise, &direct);
+        match lower.run_corner_mesh() {
+            Ok(l) => return Ok(l),
+            Err(Stop::Retry(more)) => {
+                let before = bad.len();
+                for (v, why) in more {
+                    bad.entry(v).or_insert(why);
+                }
+                if bad.len() == before {
+                    return Err(ShaderError::Unsupported {
+                        offset: 0,
+                        what: "a MeshCorner phi that does not settle",
+                    });
+                }
+            }
+            Err(Stop::Ask(..)) => {
+                return Err(ShaderError::Unsupported {
+                    offset: 0,
+                    what: "MeshCorner does not support split-wave branch asks",
+                });
+            }
+            Err(Stop::Fail(e)) => return Err(e),
+        }
+    }
+}
+
+/// Lowers an ineligible mesh shader into Tier-B SoA compute expansion `cs_6_6` (`NM-3a`).
+pub(super) fn lower_expanded_mesh(
+    parts: &Parts,
+    layout: super::legacy::mesh_expand::ExpandedMeshLayout,
+) -> Result<Lowered, ShaderError> {
+    let shared = Shared::of(parts);
+    let mut bad = HashMap::new();
+    let (ask, together, wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let direct = Direct::of(&[]);
+    loop {
+        let lower = Lower::new(parts, &shared, &shared.ieee, &bad, &ask, &together, &wavewise, &direct);
+        match lower.run_expanded_mesh(layout.clone()) {
+            Ok(l) => return Ok(l),
+            Err(Stop::Retry(more)) => {
+                let before = bad.len();
+                for (v, why) in more {
+                    bad.entry(v).or_insert(why);
+                }
+                if bad.len() == before {
+                    return Err(ShaderError::Unsupported {
+                        offset: 0,
+                        what: "a MeshExpand phi that does not settle",
+                    });
+                }
+            }
+            Err(Stop::Ask(..)) => {
+                return Err(ShaderError::Unsupported {
+                    offset: 0,
+                    what: "MeshExpand does not support split-wave branch asks",
+                });
+            }
+            Err(Stop::Fail(e)) => return Err(e),
+        }
+    }
+}
+
 fn lower_with_word_cap(parts: &Parts) -> Result<Lowered, ShaderError> {
     let lowered = lower_once(parts);
     // Keep list words under the stage's cap (within ButterCreme's 64-DWORD `GlobalGfx` budget).
@@ -3085,6 +3154,10 @@ pub(super) struct Lower<'a> {
     hdr_sites: super::hdr_join::Sites,
     /// Temporary capture buffer used by [`Self::hdr_flag`] to re-lower the HDR flag load.
     capture: Option<Vec<V>>,
+    /// Active single-pass `MeshCorner` lowering state (`NM-2a`, always `None` on native GPUs).
+    corner: Option<super::legacy::mesh_corner::CornerState>,
+    /// Active Tier-B `MeshExpand` lowering state (`NM-3a`, always `None` on native GPUs).
+    expand: Option<super::legacy::mesh_expand::ExpandState>,
 }
 
 /// One deferred `Shape::Active` reduction awaiting a batched half-wave exchange.
@@ -8023,6 +8096,9 @@ thread_local! {
 
 /// Whether the host GPU supports SM 6.2+ native 16-bit shader ops.
 pub fn host_native_16bit() -> bool {
+    if super::legacy::no_native_16bit() {
+        return false;
+    }
     #[cfg(test)]
     if let Some(on) = TEST_NATIVE_16BIT.get() {
         return on;
@@ -8042,6 +8118,9 @@ pub fn set_host_native16(on: bool) {
 
 /// The answer of [`set_host_native16`], defaulting conservatively to `false` before probing.
 pub fn host_native16() -> bool {
+    if super::legacy::no_native_16bit() {
+        return false;
+    }
     #[cfg(test)]
     if let Some(on) = TEST_NATIVE16.get() {
         return on;
@@ -9894,6 +9973,8 @@ impl<'a> Lower<'a> {
             mbcnt_lo_full: HashMap::new(),
             hdr_sites: super::hdr_join::sites(p, super::by_hash::current_hash()),
             capture: None,
+            corner: None,
+            expand: None,
         }
     }
 
@@ -10917,6 +10998,379 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Or, first, sum)
     }
 
+    fn run_corner_mesh(mut self) -> Result<Lowered, Stop> {
+        use super::legacy::mesh_corner::{
+            self, CornerPass, CornerState, emit_entry, emit_mid_and_unpack, maybe_add_bary_output,
+        };
+        let p = self.x.p;
+        let StageIo::Ms(ms) = &self.x.native.io else {
+            return Err(unsupported(0, "MeshCorner requested for non-mesh stage"));
+        };
+        let (max_vertices, max_primitives) = (ms.max_vertices, ms.max_primitives);
+        let order = crate::ir::reverse_postorder(&p.blocks);
+        if order.is_empty() {
+            return Err(unsupported(0, "empty MeshCorner shader"));
+        }
+        for (n, &b) in order.iter().enumerate() {
+            self.rpo[b] = n;
+        }
+        let bary_out_id = maybe_add_bary_output(&mut self.s.outputs).map_err(|w| unsupported(0, w))?;
+        let (_flat_prim, corner, group, pass_a_entry, mid_block, emit_degenerate, culled) =
+            emit_entry(&mut self.s, max_primitives);
+        for (n, &b) in order.iter().enumerate() {
+            self.block[b] = Some(if n == 0 {
+                pass_a_entry
+            } else {
+                self.s.m.new_block()
+            });
+        }
+        self.init_loop_counters(&order);
+        if self.counters.contains_key(&order[0]) {
+            self.enter_loop(order[0], order[0], self.s.entry);
+        }
+        self.corner = Some(CornerState::new(
+            CornerPass::Prim {
+                group,
+                mid_block,
+                culled,
+            },
+            p.blocks.len(),
+        ));
+        self.flat = Some(_flat_prim);
+        self.cur = pass_a_entry;
+        self.inputs()?;
+        self.lower_legacy_blocks(&order, Some(culled), false)?;
+        self.fill_phis()?;
+        self.settle_left()?;
+        self.finish_corner_phis(&order, self.s.entry, culled, true);
+
+        let mid_in = std::mem::take(&mut self.corner.as_mut().expect("corner").mid_in);
+        let (pass_b_prep, pass_b_entry, v_idx) =
+            emit_mid_and_unpack(&mut self.s, mid_block, emit_degenerate, culled, corner, mid_in);
+
+        // Pass B: reset lowerer SSA state and evaluate vertex outputs for `v_idx`.
+        self.reset_corner_pass();
+        self.corner.as_mut().expect("corner").begin_pass_b(
+            CornerPass::Vert {
+                group,
+                corner,
+                degenerate: emit_degenerate,
+                bary_out_id,
+            },
+            p.blocks.len(),
+        );
+        for (n, &b) in order.iter().enumerate() {
+            self.block[b] = Some(if n == 0 {
+                pass_b_entry
+            } else {
+                self.s.m.new_block()
+            });
+        }
+        self.init_loop_counters(&order);
+        if self.counters.contains_key(&order[0]) {
+            self.enter_loop(order[0], order[0], pass_b_prep);
+        }
+        self.flat = Some(v_idx);
+        self.cur = pass_b_entry;
+        self.inputs()?;
+        let fls = self.s.m.bool(false);
+        self.lower_legacy_blocks(&order, Some(fls), true)?;
+        self.fill_phis()?;
+        self.settle_left()?;
+        self.finish_corner_phis(&order, pass_b_prep, fls, false);
+
+        if self.writes_uavs
+            || !self.s.root_uavs.is_empty()
+            || self.s.lds_dwords != 0
+            || (self.s.flags & flags::WAVE_OPS) != 0
+        {
+            return Err(unsupported(0, "side effects, LDS, or wave ops in MeshCorner shader"));
+        }
+        let _ = (max_vertices, mesh_corner::is_corner_eligible);
+        self.s.mesh = None;
+        self.s.threads = None;
+        self.s.prims.clear();
+        super::legacy::emit_culled_outputs(&mut self.s, emit_degenerate);
+        self.s.m.terminate(emit_degenerate, Term::Ret);
+        self.finish_lowered(false)
+    }
+
+    fn run_expanded_mesh(
+        mut self,
+        layout: super::legacy::mesh_expand::ExpandedMeshLayout,
+    ) -> Result<Lowered, Stop> {
+        let p = self.x.p;
+        let order = crate::ir::reverse_postorder(&p.blocks);
+        if order.is_empty() {
+            return Err(unsupported(0, "empty MeshExpand shader"));
+        }
+        for (n, &b) in order.iter().enumerate() {
+            self.rpo[b] = n;
+        }
+        let (records_uav, group_base, body_blk) =
+            super::legacy::mesh_expand::emit_cs_prologue_with_block(&mut self.s, &layout);
+        self.writes_uavs = true;
+        self.expand = Some(super::legacy::mesh_expand::ExpandState {
+            layout,
+            records_uav,
+            group_base,
+        });
+        for (n, &b) in order.iter().enumerate() {
+            self.block[b] = Some(if n == 0 {
+                body_blk
+            } else {
+                self.s.m.new_block()
+            });
+        }
+        self.init_loop_counters(&order);
+        if self.counters.contains_key(&order[0]) {
+            self.enter_loop(order[0], order[0], self.s.entry);
+        }
+        self.cur = self.s.entry;
+        let flat = self.mesh_thread();
+        self.flat = Some(flat);
+        self.inputs()?;
+        self.cur = body_blk;
+        self.lower_legacy_blocks(&order, None, false)?;
+        self.fill_phis()?;
+        self.settle_left()?;
+        self.s.sync_lds_size();
+        self.s.m.prune_trailing_barriers(&self.trailing_barriers);
+        self.s.mesh = None;
+        self.finish_lowered(true)
+    }
+
+    fn init_loop_counters(&mut self, order: &[usize]) {
+        let p = self.x.p;
+        let mut counted = None;
+        for &b in order {
+            let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
+            let header = p.blocks[b].preds.iter().any(|&q| back(q))
+                && counted
+                    .get_or_insert_with(|| super::counted::Counted::new(p))
+                    .passes(b, back)
+                    .is_none();
+            if header {
+                let blk = self.block[b].expect("reachable");
+                let phi = self.s.m.phi(blk, self.s.t.i32);
+                self.counters.insert(b, (phi, Vec::new()));
+            }
+        }
+        self.fold_limits();
+    }
+
+    fn reset_corner_pass(&mut self) {
+        let blocks = self.x.p.blocks.len();
+        self.vals.clear();
+        self.floats.clear();
+        self.half_vals.clear();
+        self.half_phis.clear();
+        self.block = vec![None; blocks];
+        self.cur = 0;
+        self.bools.clear();
+        self.lane_bits.clear();
+        self.mask_phis.clear();
+        self.pending_masks.clear();
+        self.data_phis.clear();
+        self.read_phis.clear();
+        self.pending_slot_words.clear();
+        self.handles.clear();
+        self.strides.clear();
+        self.composite_strides.clear();
+        self.shifts.clear();
+        self.constants.clear();
+        self.edges.clear();
+        self.exported = vec![false; blocks];
+        self.tail = vec![None; blocks];
+        self.counters.clear();
+        self.abort = None;
+        self.ballots.clear();
+        self.balloting.clear();
+        self.mask_numbers.clear();
+        self.made.clear();
+        self.made_phis.clear();
+        self.free.clear();
+        self.free_phis.clear();
+        self.free_bits.clear();
+        self.sections.clear();
+        self.section_out.clear();
+        self.live_guards.clear();
+        self.folded.clear();
+        self.fold_next.clear();
+        self.pending_active.clear();
+        self.first_lane_has = None;
+        self.cur_guard = None;
+        self.clane = None;
+        self.pair = None;
+        self.exchange_wave = None;
+        self.div_scale_args.clear();
+        self.div_fmas_divs.clear();
+        self.mbcnt_lo_full.clear();
+        self.flat = None;
+    }
+
+    fn lower_legacy_blocks(
+        &mut self,
+        order: &[usize],
+        corner_init: Option<V>,
+        is_vert: bool,
+    ) -> Result<(), Stop> {
+        let p = self.x.p;
+        for &b in order {
+            self.cur = self.block[b].expect("reachable");
+            self.cur_ir = b;
+            let preds: Vec<usize> = p.blocks[b]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&q| self.block[q].is_some())
+                .collect();
+            self.exported[b] = !preds.is_empty() && preds.iter().all(|&q| self.exported_out(q));
+            if let Some(init_v) = corner_init {
+                let needs_phi = preds.len() > 1 || preds.iter().any(|&q| self.rpo[b] <= self.rpo[q]);
+                let start_v = if needs_phi {
+                    let ty = if is_vert { self.s.t.i1 } else { self.s.t.i32 };
+                    let phi = self.s.m.phi(self.cur, ty);
+                    let cs = self.corner.as_mut().expect("corner");
+                    if is_vert {
+                        cs.pos_phi[b] = Some(phi);
+                    } else {
+                        cs.prim_phi[b] = Some(phi);
+                    }
+                    phi
+                } else if let Some(&q) = preds.first() {
+                    let cs = self.corner.as_ref().expect("corner");
+                    let prev = if is_vert { cs.pos_out[q] } else { cs.prim_out[q] };
+                    prev.unwrap_or(init_v)
+                } else {
+                    init_v
+                };
+                let cs = self.corner.as_mut().expect("corner");
+                if is_vert {
+                    cs.pos_cur = Some(start_v);
+                } else {
+                    cs.prim_cur = Some(start_v);
+                }
+            }
+            for (i, phi) in p.blocks[b].phis.iter().enumerate() {
+                let val = match phi.reg {
+                    Reg::S(c) if c == EXEC || c == EXEC + 1 => Val::Missing("a lane mask"),
+                    _ if self.bad.contains_key(&phi.value) => Val::Missing(self.bad[&phi.value]),
+                    Reg::ModeIeee if !self.ieee.runtime.contains(&phi.value) => continue,
+                    Reg::Scc => {
+                        let v = self.s.m.phi(self.cur, self.s.t.i1);
+                        self.data_phis.push((v, b, i, None));
+                        Val::Bit(v)
+                    }
+                    _ => {
+                        let v = self.s.m.phi(self.cur, self.s.t.i32);
+                        self.data_phis.push((v, b, i, None));
+                        Val::I32(v)
+                    }
+                };
+                self.vals.insert(phi.value, val);
+            }
+            let mut i = 0;
+            self.float_mode = self.float_modes[b];
+            while i < p.blocks[b].insts.len() {
+                let run = self.float_atomic_run(b, i);
+                self.inst(b, i, run)?;
+                i += run - 1;
+                self.float_mode = self.float_mode.after(&p.blocks[b].insts[i]);
+                i += 1;
+            }
+            self.flush_active_exchanges();
+            self.close_span();
+            self.mask_ok = self.mask_data == MaskData::Console;
+            if let Some(cs) = &mut self.corner {
+                if is_vert {
+                    cs.pos_out[b] = cs.pos_cur;
+                } else {
+                    cs.prim_out[b] = cs.prim_cur;
+                }
+            }
+            self.tail[b] = Some(self.cur);
+            self.exit(b)?;
+        }
+        Ok(())
+    }
+
+    fn finish_corner_phis(&mut self, order: &[usize], entry_pred: usize, default_v: V, is_prim: bool) {
+        let p = self.x.p;
+        for b in 0..p.blocks.len() {
+            let phi = {
+                let cs = self.corner.as_ref().expect("corner");
+                if is_prim { cs.prim_phi[b] } else { cs.pos_phi[b] }
+            };
+            let Some(phi) = phi else { continue };
+            let mut incoming = Vec::new();
+            if b == order[0] {
+                incoming.push((default_v, entry_pred));
+            }
+            for &q in &p.blocks[b].preds {
+                let Some(qb) = self.tail[q] else { continue };
+                let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+                let cs = self.corner.as_ref().expect("corner");
+                let v = if is_prim { cs.prim_out[q] } else { cs.pos_out[q] };
+                incoming.push((v.unwrap_or(default_v), qb));
+            }
+            self.s.m.set_phi(phi, incoming);
+        }
+    }
+
+    fn finish_lowered(mut self, is_compute: bool) -> Result<Lowered, Stop> {
+        let user_data = self
+            .user_reads
+            .values()
+            .map(|u| UserData {
+                index: self.user_dense.get(&u.index).copied().unwrap_or(u.index),
+                ..*u
+            })
+            .collect();
+        self.s.samplers = self.samplers.len() as u32;
+        let root_cbvs: Vec<u8> = self.s.root_cbvs.iter().map(|r| r.0).collect();
+        let root_srvs: Vec<u8> = self.s.root_srvs.iter().map(|r| r.0).collect();
+        let root_uavs: Vec<u8> = self.s.root_uavs.iter().map(|r| r.0).collect();
+        let cmp_samplers = self.s.cmp_samplers;
+        let global_samplers_mask = self.s.global_samplers;
+        let wave_size = if is_compute { self.s.wave_size } else { None };
+        let user_data_reg = self.s.user_data_reg() as u8;
+        let packed_t252 = super::packed_t252_enabled();
+        let mut store_provenance = super::StoreProvenance::no_stores();
+        let dxil = self
+            .s
+            .finish_stage_with_stores(&mut store_provenance)
+            .map_err(|why| unsupported(0, why))?;
+        Ok(Lowered {
+            wave_size,
+            cmp_samplers,
+            global_samplers_mask,
+            root_cbvs,
+            root_srvs,
+            root_uavs,
+            half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
+            half_accesses: self.half_accesses,
+            lds_meetings: self.lds_counts,
+            split_lds_atomics: false,
+            constant_reads: self
+                .constant_reads
+                .iter()
+                .map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed))
+                .collect(),
+            slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
+            direct_constants: Vec::new(),
+            dxil,
+            store_provenance,
+            user_data,
+            user_data_reg,
+            packed_t252,
+            samplers: self.samplers,
+            mesh_class: None,
+            mesh_shape: None,
+            f16_sites: std::mem::take(&mut self.f16_sites),
+        })
+    }
+
     fn run(mut self) -> Result<Lowered, Stop> {
         let p = self.x.p;
         self.halves_only = self.places_read_as_halves();
@@ -11277,8 +11731,28 @@ impl<'a> Lower<'a> {
             // The console code tests it against 0 (`v_cmp_ne_u32`), as the
             // host's value can be.
             Input::FrontFace => (13, 0),
-            Input::ThreadIdInGroup(c) => return self.thread_id(c),
+            Input::ThreadIdInGroup(c) => {
+                if self.corner.is_some() {
+                    return if c == 0 {
+                        Val::I32(self.mesh_thread())
+                    } else {
+                        Val::I32(self.s.m.i32(0))
+                    };
+                }
+                return self.thread_id(c);
+            }
             Input::GroupId(c) => {
+                if let Some(cs) = &self.corner {
+                    let group = match cs.pass {
+                        super::legacy::mesh_corner::CornerPass::Prim { group, .. }
+                        | super::legacy::mesh_corner::CornerPass::Vert { group, .. } => group,
+                    };
+                    return if c == 0 {
+                        Val::I32(group)
+                    } else {
+                        Val::I32(self.s.m.i32(0))
+                    };
+                }
                 let id = self.compute_id("groupId.i32", 94, c);
                 if !self.one_dimensional() {
                     return id;
@@ -11290,6 +11764,14 @@ impl<'a> Lower<'a> {
             }
             Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
             Input::MeshGroup => {
+                if let Some(cs) = &self.corner {
+                    let group = match cs.pass {
+                        super::legacy::mesh_corner::CornerPass::Prim { group, .. }
+                        | super::legacy::mesh_corner::CornerPass::Vert { group, .. } => group,
+                    };
+                    let n = self.s.m.i32(self.x.mesh_stride);
+                    return Val::I32(self.s.m.bin(self.cur, Bin::Mul, group, n));
+                }
                 let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
                     unreachable!()
                 };
@@ -11299,11 +11781,12 @@ impl<'a> Lower<'a> {
             Input::MergedWaveInfo => {
                 // shortcut: only the wave index (bits 24-27) is set; the
                 // console's other bits (lane counts) are read by no program.
+                let blk = if self.corner.is_some() { self.cur } else { self.s.entry };
                 let f = self.mesh_thread();
                 let shift = self.s.m.i32(self.wave().trailing_zeros());
-                let w = self.s.m.bin(self.s.entry, Bin::LShr, f, shift);
+                let w = self.s.m.bin(blk, Bin::LShr, f, shift);
                 let k24 = self.s.m.i32(24);
-                return Val::I32(self.s.m.bin(self.s.entry, Bin::Shl, w, k24));
+                return Val::I32(self.s.m.bin(blk, Bin::Shl, w, k24));
             }
             _ => return Val::Missing("a pixel system input"),
         };
@@ -11501,6 +11984,19 @@ impl<'a> Lower<'a> {
         };
         if index > 1 {
             return Val::Missing("pull-model barycentrics");
+        }
+        match super::legacy::bary::bary_mode() {
+            super::legacy::bary::BaryMode::NoGs => {
+                return Val::I32(self.s.m.i32((1.0_f32 / 3.0).to_bits()));
+            }
+            super::legacy::bary::BaryMode::Exact => {
+                let id = match super::legacy::bary::synthetic_bary_input(&mut self.s.inputs, mode) {
+                    Ok(id) => id,
+                    Err(w) => return Val::Missing(w),
+                };
+                return self.load_any_input(id, index + 1);
+            }
+            super::legacy::bary::BaryMode::Native => {}
         }
         // One element per interpolation mode (or per kind when `LARP_HALF_PAIRS` is on,
         // since DXIL permits at most one perspective and one noperspective barycentric).
@@ -15254,6 +15750,9 @@ impl<'a> Lower<'a> {
     // the host the unused vertex and primitive slots. Pass the program's own
     // counts if that shows in frame time.
     fn mesh_prologue(&mut self, mut mesh: super::shader::Mesh) -> Result<(), Why> {
+        if self.corner.is_some() || self.expand.is_some() {
+            return Ok(());
+        }
         let threads = self.s.threads.expect("mesh")[0];
         if mesh.topology != 2 {
             return Err("a mesh shader not drawing triangles");
@@ -16492,7 +16991,8 @@ impl<'a> Lower<'a> {
             _ if self.made_of.evals.contains(&(b, i)) => self.make(inst, b, i),
             Fields::Sop { .. } => self.sop(inst),
             Fields::Sopp { .. }
-                if name == "s_barrier" && !mesh_exact_here && self.no_barrier.contains(&b) =>
+                if name == "s_barrier"
+                    && (self.corner.is_some() || (!mesh_exact_here && self.no_barrier.contains(&b))) =>
             {
                 Ok(())
             }
@@ -23133,11 +23633,37 @@ impl<'a> Lower<'a> {
                 };
                 (attribute, eval)
             }
-            // P0, the provoking vertex: a flat (nointerpolation) input.
+            // P0, the provoking vertex: a flat (nointerpolation) input, or matches the row's
+            // float interpolation mode under `BaryMode::NoGs` so modes never mix on one row.
             Interp::Vertex {
                 attribute,
                 vertex: 2,
-            } => (attribute, Eval::Mode(1)),
+            } => {
+                let mode = if super::legacy::bary::bary_mode() == super::legacy::bary::BaryMode::NoGs
+                    && self.interpolated(attribute.row)
+                    && (name.ends_with("_f16")
+                        || self
+                            .find_input(attribute.row, attribute.channel)
+                            .is_some_and(|(id, _)| self.s.inputs[id].comp == 9))
+                {
+                    self.x
+                        .io
+                        .interps
+                        .iter()
+                        .find_map(|(_, i)| match i {
+                            Interp::Interpolated {
+                                attribute: a,
+                                barycentric,
+                                ..
+                            } if a.row == attribute.row => interp_mode(*barycentric),
+                            _ => None,
+                        })
+                        .unwrap_or(2)
+                } else {
+                    1
+                };
+                (attribute, Eval::Mode(mode))
+            }
             // P10 and P20: what the first and second halves weigh, P1 - P0
             // and P2 - P0, which is what the hardware holds for an
             // attribute the program also interpolates.
@@ -23245,6 +23771,7 @@ impl<'a> Lower<'a> {
                 } else if f16 {
                     let mut f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     if super::interphigh::interp_high_half() == super::interphigh::InterpHigh::Live
+                        && !super::legacy::no_native_16bit()
                         && let Fields::Valu(v) = &inst.fields
                     {
                         // `LARP_INTERP_HIGH_HALF=1`: omod, then clamp, before the one rounding to
@@ -23292,6 +23819,9 @@ impl<'a> Lower<'a> {
     /// interpolation with computed barycentrics, or P10 or P20): then its
     /// element is declared constant and read with `attributeAtVertex`.
     fn per_vertex(&self, row: u8) -> bool {
+        if super::legacy::bary::bary_mode() == super::legacy::bary::BaryMode::NoGs {
+            return false;
+        }
         self.x.io.interps.iter().any(|(_, i)| match *i {
             Interp::Weighted { attribute } => attribute.row == row,
             Interp::Vertex { attribute, vertex } => {
@@ -23317,6 +23847,42 @@ impl<'a> Lower<'a> {
         let (id, col) = self
             .find_input(row, ch)
             .ok_or("an input the signature lacks")?;
+        if super::legacy::bary::bary_mode() == super::legacy::bary::BaryMode::NoGs
+            && let Eval::Weights { p0, .. } = eval
+        {
+            if !p0 {
+                return Ok(self.s.m.i32(0));
+            }
+            let e = &self.s.inputs[id];
+            let mode = if e.usage != 0 {
+                e.interp
+            } else if e.comp == 9 {
+                let row = e.row;
+                self.s
+                    .inputs
+                    .iter()
+                    .find(|o| o.row == row && o.usage != 0)
+                    .map(|o| o.interp)
+                    .or_else(|| {
+                        self.x.io.interps.iter().find_map(|(_, i)| match i {
+                            Interp::Interpolated {
+                                attribute: a,
+                                barycentric,
+                                ..
+                            } if Some(u32::from(a.row)) == row => interp_mode(*barycentric),
+                            _ => None,
+                        })
+                    })
+                    .unwrap_or(2)
+            } else {
+                1
+            };
+            self.s.inputs[id].interp = mode;
+            return match self.load_any_input(id, col) {
+                Val::I32(x) => Ok(x),
+                _ => Err("an input"),
+            };
+        }
         let mode = match eval {
             Eval::Mode(mode) => mode,
             Eval::Weights { .. } => 1,
@@ -23332,12 +23898,12 @@ impl<'a> Lower<'a> {
                 _ => Err("an input"),
             };
         };
-        let v0 = self.vertex_input(id, col, 0);
+        let v0 = self.vertex_input(id, col, 0)?;
         let c = self.cur;
         let mut acc = p0.then_some(v0);
         for (k, w) in [(1, i), (2, j)] {
             let Some(w) = w else { continue };
-            let vk = self.vertex_input(id, col, k);
+            let vk = self.vertex_input(id, col, k)?;
             let d = self.s.m.bin(c, Bin::Sub, vk, v0);
             acc = Some(match acc {
                 Some(a) => self.fmad(w, d, a),
@@ -23371,6 +23937,17 @@ impl<'a> Lower<'a> {
             l.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
         };
         let (p0, i, j) = match eval {
+            Eval::Weights { p0, i: _, j: _ }
+                if super::legacy::bary::bary_mode() == super::legacy::bary::BaryMode::NoGs =>
+            {
+                if !p0 {
+                    return Ok(self.s.m.f32(0));
+                }
+                let Val::I32(raw) = self.load_any_input(id, dword) else {
+                    return Err("an input");
+                };
+                return Ok(widen(self, raw));
+            }
             Eval::Weights { p0, i, j } => (p0, i, j),
             Eval::Mode(1) => {
                 let Val::I32(raw) = self.load_any_input(id, dword) else {
@@ -23380,16 +23957,16 @@ impl<'a> Lower<'a> {
             }
             Eval::Mode(_) => return Err("a packed 16-bit pair interpolated by the host"),
         };
-        let vertex = |l: &mut Self, k: u8| -> V {
-            let f = l.vertex_input(id, dword, k);
+        let vertex = |l: &mut Self, k: u8| -> Result<V, Why> {
+            let f = l.vertex_input(id, dword, k)?;
             let raw = l.as_int(f);
-            widen(l, raw)
+            Ok(widen(l, raw))
         };
-        let v0 = vertex(self, 0);
+        let v0 = vertex(self, 0)?;
         let mut acc = p0.then_some(v0);
         for (k, w) in [(1, i), (2, j)] {
             let Some(w) = w else { continue };
-            let vk = vertex(self, k);
+            let vk = vertex(self, k)?;
             let d = self.s.m.bin(self.cur, Bin::Sub, vk, v0);
             acc = Some(match acc {
                 Some(a) => self.fmad(w, d, a),
@@ -23401,7 +23978,27 @@ impl<'a> Lower<'a> {
 
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
     /// of a constant input element's channel, as a float.
-    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
+    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> Result<V, Why> {
+        match super::legacy::bary::bary_mode() {
+            super::legacy::bary::BaryMode::NoGs => {
+                let Val::I32(raw) = self.load_any_input(id, col) else {
+                    return Err("an input");
+                };
+                return Ok(self.as_float(raw));
+            }
+            super::legacy::bary::BaryMode::Exact => {
+                let target_id = if k == 0 {
+                    id
+                } else {
+                    super::legacy::bary::synthetic_vertex_copy(&mut self.s.inputs, id, k)?
+                };
+                let Val::I32(raw) = self.load_any_input(target_id, col) else {
+                    return Err("an input");
+                };
+                return Ok(self.as_float(raw));
+            }
+            super::legacy::bary::BaryMode::Native => {}
+        }
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let int = e.comp != 9;
@@ -23426,11 +24023,11 @@ impl<'a> Lower<'a> {
             137,
             &args,
         );
-        if int {
+        Ok(if int {
             self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.f32)
         } else {
             v
-        }
+        })
     }
 
     /// `x` (an f16 in the low bits) as the low half of VGPR `reg`: 16-bit
@@ -25759,6 +26356,43 @@ impl<'a> Lower<'a> {
         }
         let guard = self.guard(b, i)?;
         let mesh = self.s.mesh.is_some();
+        if let Some(cs) = &self.corner {
+            match cs.pass {
+                super::legacy::mesh_corner::CornerPass::Prim { culled, .. } => {
+                    if matches!(e.target, Target::PrimitiveParam { .. }) {
+                        return Err("per-primitive output in MeshCorner shader");
+                    }
+                    if e.target != Target::Primitive {
+                        return Ok(());
+                    }
+                    let v = e.values[0].ok_or("a primitive export without its indices")?;
+                    let x = self.i32_of(v)?;
+                    let max_v = self.s.mesh.map_or(256, |m| m.max_vertices);
+                    let packed = super::legacy::mesh_corner::pack_prim_word(
+                        &mut self.s,
+                        self.cur,
+                        x,
+                        max_v,
+                        culled,
+                    );
+                    let cs = self.corner.as_mut().expect("corner");
+                    let cur_v = cs.prim_cur.unwrap_or(culled);
+                    cs.prim_cur = Some(match guard {
+                        Some(g) => self.s.m.select(self.cur, g, packed, cur_v),
+                        None => packed,
+                    });
+                    return Ok(());
+                }
+                super::legacy::mesh_corner::CornerPass::Vert { .. } => {
+                    if e.target == Target::Primitive {
+                        return Ok(());
+                    }
+                    if matches!(e.target, Target::PrimitiveParam { .. }) {
+                        return Err("per-primitive output in MeshCorner shader");
+                    }
+                }
+            }
+        }
         let c = self.cur;
         if let Some(g) = guard
             && !mesh
@@ -25973,7 +26607,21 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
-        let (name, opcode) = match (mesh, primitive) {
+        let corner_vert = matches!(
+            self.corner.as_ref().map(|cs| cs.pass),
+            Some(super::legacy::mesh_corner::CornerPass::Vert { .. })
+        );
+        if corner_vert && matches!(e.target, Target::Position(0)) {
+            let tru = self.s.m.bool(true);
+            let cs = self.corner.as_mut().expect("corner");
+            let prev = cs.pos_cur.unwrap_or_else(|| self.s.m.bool(false));
+            cs.pos_cur = Some(match guard {
+                Some(g) => self.s.m.select(self.cur, g, tru, prev),
+                None => tru,
+            });
+        }
+        let emit_mesh_ops = mesh && !corner_vert && self.expand.is_none();
+        let (name, opcode) = match (emit_mesh_ops, primitive) {
             (false, _) => ("storeOutput", 5),
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
@@ -26006,7 +26654,31 @@ impl<'a> Lower<'a> {
             let pixel = self.s.pixel;
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
-            let (kind, comp) = (el.kind, el.comp);
+            let (kind, comp, el_row, el_col) = (el.kind, el.comp, el.row, el.col);
+            if self.expand.is_some() {
+                if let Some(row) = el_row {
+                    let val_bits = if half.is_some() || dithered {
+                        x
+                    } else if let Some(&f) = self.floats.get(&value) {
+                        self.as_int(f)
+                    } else {
+                        x
+                    };
+                    let flat = self.mesh_thread();
+                    let ex = self.expand.as_ref().expect("expand");
+                    super::legacy::mesh_expand::store_soa_component(
+                        &mut self.s,
+                        self.cur,
+                        ex,
+                        primitive,
+                        row,
+                        el_col + col,
+                        flat,
+                        val_bits,
+                    );
+                }
+                continue;
+            }
             let target = !mesh && pixel && kind == 16 && comp == 9;
             let (suffix, x) = match comp {
                 9 if half.is_some() || dithered => (".f32", self.as_float(x)),
@@ -26037,7 +26709,7 @@ impl<'a> Lower<'a> {
                 self.s.m.i8(col),
                 x,
             ];
-            if mesh {
+            if emit_mesh_ops {
                 args.push(self.mesh_thread());
             }
             let void = self.s.t.void;
@@ -26049,7 +26721,7 @@ impl<'a> Lower<'a> {
                 opcode,
                 &args,
             );
-            if mesh {
+            if emit_mesh_ops {
                 self.mesh_wrote(u8::from(primitive));
             }
         }
@@ -26091,6 +26763,15 @@ impl<'a> Lower<'a> {
         };
         let at = self.begin_guarded(guard);
         let c = self.cur;
+        if self.expand.is_some() {
+            let max_v = self.expand.as_ref().expect("expand").layout.max_vertices;
+            let culled = self.s.m.i32(super::legacy::CULLED_PRIM);
+            let packed = super::legacy::mesh_corner::pack_prim_word(&mut self.s, c, x, max_v, culled);
+            let ex = self.expand.as_ref().expect("expand");
+            super::legacy::mesh_expand::store_prim_index(&mut self.s, self.cur, ex, flat, packed);
+            self.end_guarded(at, &[]);
+            return Ok(());
+        }
         if self.mesh_counts.is_none()
             && let Some(indices) = super::bitcode::opt::foliage_mesh::unpack(
                 &mut self.s.m,
@@ -26345,13 +27026,44 @@ impl<'a> Lower<'a> {
                 Term::CondBr(cond, t, f)
             }
             LaneExit::End => {
-                if self.s.pixel && !self.exported[b] && !self.has_done_export(b) {
-                    // A lane leaving without its final export was killed.
-                    let t = self.s.m.bool(true);
-                    self.s
-                        .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
+                if let Some(cs) = &mut self.corner {
+                    match cs.pass {
+                        super::legacy::mesh_corner::CornerPass::Prim {
+                            mid_block, culled, ..
+                        } => {
+                            let val = cs.prim_cur.unwrap_or(culled);
+                            cs.mid_in.push((val, self.cur));
+                            Term::Br(mid_block)
+                        }
+                        super::legacy::mesh_corner::CornerPass::Vert {
+                            corner,
+                            degenerate,
+                            bary_out_id,
+                            ..
+                        } => {
+                            let pos_ok = cs.pos_cur.unwrap_or_else(|| self.s.m.bool(false));
+                            let ret_blk = self.s.m.new_block();
+                            if let Some(out_id) = bary_out_id {
+                                super::legacy::mesh_corner::emit_corner_bary_output(
+                                    &mut self.s,
+                                    ret_blk,
+                                    out_id,
+                                    corner,
+                                );
+                            }
+                            self.s.m.terminate(ret_blk, Term::Ret);
+                            Term::CondBr(pos_ok, ret_blk, degenerate)
+                        }
+                    }
+                } else {
+                    if self.s.pixel && !self.exported[b] && !self.has_done_export(b) {
+                        // A lane leaving without its final export was killed.
+                        let t = self.s.m.bool(true);
+                        self.s
+                            .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
+                    }
+                    Term::Ret
                 }
-                Term::Ret
             }
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
         };

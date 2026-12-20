@@ -621,6 +621,14 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
                                    float tmax, ShadowRaysPass p, SamplerState s0, uint kind, float bound)
 {
     ShadowRaysHit h = shadow_rays_miss(tmax);
+#ifdef LARP_RT_MISS
+    // Clean-miss path (<hash>.compute.miss.dxil, compiled with -D LARP_RT_MISS=1 by
+    // apps/larp/build.rs): for GPUs below D3D12 ray-tracing tier 1.1. Returns a clean
+    // miss with zero RayQuery instructions compiled in so the 5 local-light shadow-ray
+    // passes execute instead of dropping (clean-room after cicicitroen/pascal-gtx10 &
+    // CheatoOfficial/pascalvodka, GPL-3.0-or-later).
+    return h;
+#else
     float t0 = max(tmin, 0.0f);
     bool tmax_bad = (asuint(tmax) & 0x7FFFFFFFu) > 0x7F800000u || asuint(tmax) == 0xFF800000u;
     if (!(t0 < tmax) || tmax_bad || !finite_f32(tmin)
@@ -672,6 +680,7 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
         h.kind = q.CommittedTriangleFrontFace() ? 254u : 255u;
     }
     return h;
+#endif
 }
 
 // A walk entered with hit kind 0 (the four programs above).
