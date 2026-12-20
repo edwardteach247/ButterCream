@@ -374,7 +374,8 @@ fn resetter() -> Option<&'static Arc<Resetter>> {
 fn reset_now(pooled: &Pooled) {
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
-    if let Err(e) = unsafe { pooled.allocator.Reset() } {
+    // (`W14A-11`, `62-linkoarts f485b8e5a`, GPL-3.0-or-later: retry on `E_OUTOFMEMORY`.)
+    if let Err(e) = crate::host::again_on_oom(|| unsafe { pooled.allocator.Reset() }) {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
@@ -599,7 +600,7 @@ pub(crate) fn default_list_cut_for(env: Option<&str>, intel_native: bool, intel_
 /// gave.
 fn open_with<T>(
     kind: usize,
-    with: impl FnOnce(&ID3D12CommandAllocator) -> windows::core::Result<T>,
+    mut with: impl FnMut(&ID3D12CommandAllocator) -> windows::core::Result<T>,
 ) -> windows::core::Result<(Lease, T)> {
     let frame = crate::queue::presented();
     let pooled = if per_list() {
@@ -643,7 +644,8 @@ fn open_with<T>(
     if cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG) {
         COUNTS[LISTS].fetch_add(1, Relaxed);
     }
-    let made = with(&lease.pooled.allocator)?;
+    // `W14A-11` (`62-linkoarts f485b8e5a`): retry list Reset/CreateCommandList on `E_OUTOFMEMORY`.
+    let made = crate::host::again_on_oom(|| with(&lease.pooled.allocator))?;
     Ok((lease, made))
 }
 
@@ -707,7 +709,9 @@ fn take(
             };
             crate::made::at(label, 0);
             // SAFETY: plain object creation.
-            let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
+            // (`W14A-11`, `62-linkoarts f485b8e5a`: retry on `E_OUTOFMEMORY`.)
+            let allocator: ID3D12CommandAllocator =
+                crate::host::again_on_oom(|| unsafe { host.device.CreateCommandAllocator(KINDS[kind]) })?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
             let born = crate::queue::presented();
             Arc::new(Pooled {
@@ -759,8 +763,12 @@ pub(crate) fn create(kind: usize, device: &ID3D12Device) -> windows::core::Resul
 /// A new list of `kind`, closed, on no allocator ([`open`] opens it).
 pub(crate) fn closed_list(kind: usize, device: &ID3D12Device) -> windows::core::Result<ID3D12GraphicsCommandList> {
     use windows::core::Interface;
+    let device = device.cast::<ID3D12Device4>()?;
     // SAFETY: plain object creation.
-    unsafe { device.cast::<ID3D12Device4>()?.CreateCommandList1(0, KINDS[kind], D3D12_COMMAND_LIST_FLAG_NONE) }
+    // (`W14A-11`, `62-linkoarts f485b8e5a`: retry on `E_OUTOFMEMORY`.)
+    crate::host::again_on_oom(|| unsafe {
+        device.CreateCommandList1(0, KINDS[kind], D3D12_COMMAND_LIST_FLAG_NONE)
+    })
 }
 
 const USED: usize = 0;

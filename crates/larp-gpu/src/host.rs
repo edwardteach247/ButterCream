@@ -8525,6 +8525,11 @@ pub(crate) struct HostList {
     /// ([`HostList::layouts_submitted`]) and queried by S3 fast-clear (`PriorInList`).
     entries: FastMutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32, u32)>>,
     has_entries: std::sync::atomic::AtomicBool,
+    /// Submission-order cross-list depth-read reconciliation state (`W14A-4`,
+    /// `02-larpcity #526` `ffce03454`, GPL-3.0-or-later).
+    depth_reads: FastMutex<DepthReadState>,
+    has_depth_reads: std::sync::atomic::AtomicBool,
+    has_incoming_reads: std::sync::atomic::AtomicBool,
     /// The textures of the layer's own that the list has out of their
     /// resting state now, each with the state it is in
     /// ([`HostList::own_use`]): back there before the list closes.
@@ -9553,6 +9558,97 @@ impl AliasCopyState {
     fn refreshed(&mut self, source: usize, write_epoch: u64) {
         self.source = source;
         self.write_epoch = write_epoch;
+    }
+}
+
+/// `LARP_DEPTH_READ_RECONCILE` (`W14A-4`, `02-larpcity #526` `ffce03454`, GPL-3.0-or-later):
+/// reconciles cross-list depth-read layouts (`LAYOUT_GENERIC_READ` <-> `LAYOUT_DIRECT_GENERIC_READ`)
+/// per subresource in submission order via prelude bridges. Default ON; `0`/`off`/`false`/`no` disables.
+fn depth_read_reconcile_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_DEPTH_READ_RECONCILE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+struct IncomingRead {
+    copy: std::sync::Arc<crate::resource::HostTexture>,
+    index: u32,
+    layout: u32,
+    before: (u32, u32),
+}
+
+#[derive(Default)]
+struct DepthReadState {
+    seq: u32,
+    incoming: Vec<IncomingRead>,
+    /// Latest local depth layout `(seq, layout)` per `(texture_ptr, subresource)`.
+    partial: FastMap<(usize, u32), (u32, u32)>,
+    /// Latest local whole-texture depth layout `(seq, layout)` per `texture_ptr`.
+    whole: FastMap<usize, (u32, u32)>,
+}
+
+impl DepthReadState {
+    fn local_layout(&self, key: usize, index: u32) -> Option<u32> {
+        let part = self.partial.get(&(key, index)).copied();
+        let whole = self.whole.get(&key).copied();
+        part.into_iter()
+            .chain(whole)
+            .max_by_key(|&(seq, _)| seq)
+            .map(|(_, layout)| layout)
+    }
+
+    fn record_barrier(
+        &mut self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        barrier: &crate::barriers::Texture,
+        mut has_prior_entry: impl FnMut(u32) -> bool,
+    ) -> (bool, bool) {
+        let key = std::sync::Arc::as_ptr(copy) as usize;
+        let whole = is_all_subresources(barrier.sub);
+        let read = crate::barriers::generic_read(barrier.layout[0]);
+        let before = (barrier.sync[0], barrier.access[0]);
+        let layout_in = barrier.layout[0];
+        let layout_out = barrier.layout[1];
+        let prev_incoming = self.incoming.len();
+        let mut tracked = false;
+        if read {
+            crate::barriers::for_subresources(copy.shape(), barrier.sub, |index| {
+                if self.local_layout(key, index).is_none() && !has_prior_entry(index) {
+                    self.incoming.push(IncomingRead {
+                        copy: copy.clone(),
+                        index,
+                        layout: layout_in,
+                        before,
+                    });
+                }
+            });
+        }
+        let seq = self.seq.wrapping_add(1);
+        self.seq = seq;
+        if whole {
+            self.whole.insert(key, (seq, layout_out));
+            tracked = true;
+        } else {
+            crate::barriers::for_subresources(copy.shape(), barrier.sub, |index| {
+                self.partial.insert((key, index), (seq, layout_out));
+                tracked = true;
+            });
+        }
+        (tracked || self.incoming.len() != prev_incoming, self.incoming.len() != prev_incoming)
+    }
+
+    fn clear_into(&mut self, reap: &mut DeferredReap) {
+        self.seq = 0;
+        for incoming in self.incoming.drain(..) {
+            if std::sync::Arc::strong_count(&incoming.copy) == 1 {
+                reap.push_texture(incoming.copy);
+            }
+        }
+        self.partial.clear();
+        self.whole.clear();
     }
 }
 
@@ -13433,6 +13529,40 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> FastSet<(usize, u32)> {
 /// descriptor slots, upload
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
+/// `LARP_AMD_APERTURE_LAND_AHEAD` (default ON; `0`/`off`/`false`/`no` disables):
+/// lowers the in-flight list cap under AMD 2 GB system-memory aperture pressure
+/// (`cardmem::amd_aperture_tight()`) so oldest flights land ahead without a full GPU drain.
+fn amd_aperture_land_ahead_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_AMD_APERTURE_LAND_AHEAD")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+#[inline]
+fn effective_late_most(base_cap: usize, aperture_tight: bool, land_ahead_on: bool) -> usize {
+    if aperture_tight && land_ahead_on {
+        base_cap.min(256)
+    } else {
+        base_cap
+    }
+}
+
+/// `LARP_EARLY_COPY_UPLOAD` (`W14C-12`, adapted from `86-aetos afc0881`, GPL-3.0-or-later):
+/// default OFF for A/B. When `opt_copy_batch()` is ON, lets `early_copy_kick()` also fire on
+/// submissions without GPU work when uploads are already queued; when `opt_copy_batch()` is OFF,
+/// kicks `small_send` / `heapfeed::send` ahead of list preparation.
+fn early_copy_upload_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_EARLY_COPY_UPLOAD")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
 /// Maximum in-flight host command lists before `Host::execute` paces on the
 /// relay (`LARP_LATE_MOST`, default 2048 so Frame-Ahead Depth=2 at 144 FPS
 /// with ~250–350 lists/frame never hits spurious `settle:most` GPU drains).
@@ -18296,6 +18426,9 @@ impl Host {
                 has_named: std::sync::atomic::AtomicBool::new(false),
                 entries: FastMutex::default(),
                 has_entries: std::sync::atomic::AtomicBool::new(false),
+                depth_reads: FastMutex::new(DepthReadState::default()),
+                has_depth_reads: std::sync::atomic::AtomicBool::new(false),
+                has_incoming_reads: std::sync::atomic::AtomicBool::new(false),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
@@ -18723,12 +18856,18 @@ impl Host {
                 PreludeWork::Sync => "layer: title's waits for earlier work, recorded again",
                 PreludeWork::TitleBarriers(_) => "layer: title's barriers",
                 PreludeWork::Fills(_) => "layer: preludes",
+                PreludeWork::ReadBridges(_) => "layer: depth read bridges",
                 PreludeWork::MdeiGather(_) => "layer: mdei gather",
             };
             crate::cardzones::layer(list, false, name);
             match work {
                 PreludeWork::Sync => crate::barriers::sync_on(list7),
                 PreludeWork::TitleBarriers(batches) => crate::barriers::record_batches(list7, &batches),
+                PreludeWork::ReadBridges(bridges) => {
+                    if !bridges.is_empty() {
+                        crate::barriers::record_textures7(list7, &bridges);
+                    }
+                }
                 PreludeWork::MdeiGather(groups) => {
                     if crate::encode::coalesce_lists() {
                         crate::indirect::record_mdei_gather_groups(
@@ -26469,7 +26608,11 @@ impl Host {
         });
         wake_relay_for_queue(flight_q);
         crate::submitzones::to(crate::submitzones::Place::Most);
-        let cap = late_most();
+        let cap = effective_late_most(
+            late_most(),
+            crate::cardmem::amd_aperture_tight(),
+            amd_aperture_land_ahead_on(),
+        );
         if total_in_flight_lists() >= cap {
             // Until there are fewer, not until there are none.
             relay_wait(WHY_MOST, |_| total_in_flight_lists() < cap);
@@ -27348,9 +27491,12 @@ impl Host {
         let mut copy_tracker = CopyFenceTracker::new(self.copy_queued.load(Ordering::Acquire));
         let mut slab_zeros_fence: u64 = 0;
         let mut dropped_submitted_after_kick = false;
+        let early_upload = early_copy_upload_on();
         let early_readbacks = if crate::perf_flags::opt_copy_batch()
             && !own
-            && runs.iter().any(|r| r.has_gpu_work())
+            && (runs.iter().any(|r| r.has_gpu_work())
+                || (early_upload
+                    && (crate::shadow::owned_sends_waiting() || crate::heapfeed::queued())))
         {
             let kick_pieces = is_graphics
                 || runs.iter().any(|r| {
@@ -27360,6 +27506,15 @@ impl Host {
                 });
             self.early_copy_kick(this_submission, is_graphics, kick_pieces, &mut copy_tracker)
         } else {
+            if early_upload && !own && !crate::perf_flags::opt_copy_batch() {
+                if crate::shadow::owned_sends_waiting() {
+                    self.small_send(this_submission);
+                }
+                if crate::heapfeed::queued() {
+                    crate::heapfeed::send(self, this_submission);
+                }
+                self.signal_copies();
+            }
             Vec::new()
         };
         let t_begin3 = begin_hitch.then(std::time::Instant::now);
@@ -27673,6 +27828,14 @@ impl Host {
                 let has_job = job.is_some();
                 let released = list.released();
                 let hudless = list.hudless();
+                let read_bridges = if !released
+                    && list.has_incoming_reads.load(Ordering::Relaxed)
+                    && depth_read_reconcile_on()
+                {
+                    list.prelude_read_bridges()
+                } else {
+                    Vec::new()
+                };
                 let ends_at_write = list.ends_at_write();
                 let write_mark = late && (ends_at_write || has_job);
                 #[cfg(feature = "diagnostics")]
@@ -27687,7 +27850,12 @@ impl Host {
                     && rt_boundary.is_none()
                     && hudless == 0
                 {
-                    if passthrough && prelude.is_empty() && pending_solo.is_none() && !separate {
+                    if passthrough
+                        && read_bridges.is_empty()
+                        && prelude.is_empty()
+                        && pending_solo.is_none()
+                        && !separate
+                    {
                         if i == 0 {
                             crate::cardzones::layers_before(0, queue);
                         }
@@ -27706,6 +27874,9 @@ impl Host {
                         continue;
                     }
                     materialize_solo(&mut pending_solo, prelude);
+                    if !read_bridges.is_empty() {
+                        prelude.push(PreludeWork::ReadBridges(read_bridges));
+                    }
                     if let Some(batches) = list.fold_barriers(true, unique) {
                         list.layouts_submitted();
                         queue_barriers(prelude, batches);
@@ -27731,6 +27902,10 @@ impl Host {
                         ends.push(lists.len());
                     }
                     continue;
+                }
+                if !read_bridges.is_empty() {
+                    materialize_solo(&mut pending_solo, prelude);
+                    prelude.push(PreludeWork::ReadBridges(read_bridges));
                 }
                 let skip_empty = skip_empty_on
                     && !gpu_work
@@ -29804,6 +29979,10 @@ impl HostList {
                 }
             }
         }
+        *self.has_incoming_reads.get_mut() = false;
+        if std::mem::replace(self.has_depth_reads.get_mut(), false) {
+            self.depth_reads.get_mut().clear_into(reap);
+        }
         *self.dirty.get_mut() = false;
         *self.mesh_bound.get_mut() = false;
         *self.gpu_work.get_mut() = GPU_EMPTY;
@@ -30180,6 +30359,11 @@ impl HostList {
         if self.has_entries.load(Ordering::Relaxed) {
             self.has_entries.store(false, Ordering::Relaxed);
             self.entries.lock().clear();
+        }
+        self.has_incoming_reads.store(false, Ordering::Relaxed);
+        if self.has_depth_reads.load(Ordering::Relaxed) {
+            self.has_depth_reads.store(false, Ordering::Relaxed);
+            self.depth_reads.lock().clear_into(reap);
         }
         self.dirty.store(false, Ordering::Relaxed);
         self.mesh_bound.store(false, Ordering::Relaxed);
@@ -30661,6 +30845,9 @@ impl HostList {
             self.has_named.store(true, Ordering::Relaxed);
         }
         let mut entries_guard = None;
+        if depth_read_reconcile_on() && !self.is_compute_list() {
+            self.record_depth_read_batch(copies, textures, says);
+        }
         for (texture, &(at, _)) in textures.iter().zip(says) {
             // Wave D.4: skip `self.entries` tracking for pure same-layout execution/cache
             // barriers (`UAV -> UAV`, `GENERIC_READ -> GENERIC_READ`, etc.) where subresource
@@ -30791,6 +30978,9 @@ impl HostList {
             self.has_named.store(true, Ordering::Relaxed);
         }
         let mut entries_guard = None;
+        if depth_read_reconcile_on() && !self.is_compute_list() {
+            self.record_depth_read_batch(copies, textures, says);
+        }
         for (copy, texture) in copies.drain(..).zip(textures.iter()) {
             if texture.layout[0] == texture.layout[1]
                 && texture.layout[0] != crate::barriers::LAYOUT_COMMON
@@ -30805,6 +30995,84 @@ impl HostList {
             drop(entries_guard);
             self.has_entries.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// Records per-subresource cross-list depth-read reconciliation state for a
+    /// title barrier batch (`W14A-4`, `02-larpcity #526` `ffce03454`).
+    /// Lock order: `entries` (read-only if needed) -> `depth_reads` (never inverted).
+    fn record_depth_read_batch(
+        &self,
+        copies: &[std::sync::Arc<crate::resource::HostTexture>],
+        textures: &[crate::barriers::Texture],
+        says: &[(usize, bool)],
+    ) {
+        let already_tracking = self.has_depth_reads.load(Ordering::Relaxed);
+        let needs_depth = textures.iter().zip(says).any(|(tex, &(at, _))| {
+            let copy = &copies[at];
+            (copy.flags() & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32) != 0
+                && (already_tracking
+                    || crate::barriers::generic_read(tex.layout[0])
+                    || !is_all_subresources(tex.sub))
+        });
+        if !needs_depth {
+            return;
+        }
+        let entries_guard = self
+            .has_entries
+            .load(Ordering::Relaxed)
+            .then(|| self.entries.lock());
+        let mut depth_reads = self.depth_reads.lock();
+        let mut any_tracked = false;
+        let mut any_incoming = false;
+        for (tex, &(at, _)) in textures.iter().zip(says) {
+            let copy = &copies[at];
+            if (copy.flags() & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32) == 0 {
+                continue;
+            }
+            let whole = is_all_subresources(tex.sub);
+            let read = crate::barriers::generic_read(tex.layout[0]);
+            if !read && whole && !already_tracking && !any_tracked {
+                continue;
+            }
+            let (tracked, incoming) = depth_reads.record_barrier(copy, tex, |index| {
+                entries_guard.as_ref().is_some_and(|entries| {
+                    entries.iter().rev().any(|(held, sub, _, _)| {
+                        std::sync::Arc::ptr_eq(held, copy)
+                            && crate::barriers::subresource_in_range(copy.shape(), *sub, index)
+                    })
+                })
+            });
+            any_tracked |= tracked;
+            any_incoming |= incoming;
+        }
+        if any_tracked {
+            self.has_depth_reads.store(true, Ordering::Relaxed);
+        }
+        if any_incoming {
+            self.has_incoming_reads.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Reconciles this list's first depth-read barriers against the layouts
+    /// published by all previously submitted lists (`W14A-4`, `02-larpcity #526`
+    /// `ffce03454`). Locks only `self.depth_reads` (then `copy.layout_of`).
+    fn prelude_read_bridges(&self) -> Vec<crate::barriers::Texture> {
+        let depth_reads = self.depth_reads.lock();
+        let mut out = Vec::new();
+        for inc in &depth_reads.incoming {
+            if let Some(actual) = inc.copy.layout_of(inc.index)
+                && let Some(bridge) = crate::barriers::read_bridge(
+                    &inc.copy.texture,
+                    inc.index,
+                    actual,
+                    inc.layout,
+                    inc.before,
+                )
+            {
+                out.push(bridge);
+            }
+        }
+        out
     }
 
     /// The list is submitted, in the title's order: its textures are in
@@ -36057,6 +36325,34 @@ fn tearing_allowed_for(mode: TearingMode, policy_tearing: bool, focused: bool) -
     }
 }
 
+/// `LARP_XESS_ALLOW_TEARING` (`W14A-12`, `60-vodka-rdna 88afe4a` bundle):
+/// default OFF when XeSS FG proxy swap chain is active; `1`/`on`/`true`/`yes` opts in.
+/// Always ANDed with the swap chain's actual `ALLOW_TEARING` creation flag so
+/// `DXGI_PRESENT_ALLOW_TEARING` is never passed to a non-tearing swap chain.
+fn xess_allow_tearing_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_XESS_ALLOW_TEARING")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+#[inline]
+fn allow_tearing_with_xess(base_allow: bool, xefg_active: bool, xess_allow: bool) -> bool {
+    base_allow && (!xefg_active || xess_allow)
+}
+
+#[inline]
+fn present_tearing_allowed(
+    swapchain_tearing: bool,
+    effective_focus_tearing: bool,
+    xefg_live: bool,
+    xess_allow: bool,
+) -> bool {
+    swapchain_tearing && effective_focus_tearing && (!xefg_live || xess_allow)
+}
+
 #[inline]
 fn effective_tearing(policy_tearing: bool) -> bool {
     policy_tearing && tearing_allowed_for(tearing_mode(), true, window_focused())
@@ -37720,11 +38016,17 @@ impl Host {
         let buffers_changed = presenter
             .as_ref()
             .is_some_and(|p| (p.width, p.height, p.format) != (width, height, format));
+        let xefg_policy_active = crate::xefg::presents();
+        let xess_allow_tear = xess_allow_tearing_enabled();
         let check_policy = buffers_changed
             || MONITOR_CHANGED.swap(false, Ordering::Relaxed)
-            || frame.is_multiple_of(64);
+            || frame.is_multiple_of(64)
+            || presenter
+                .as_ref()
+                .is_some_and(|p| p.tearing && xefg_policy_active && !xess_allow_tear);
         if check_policy && let Some(p) = presenter.as_ref() {
-            let policy = SwapChainPolicy::new((width, height), monitor_pixel_size(p.hwnd), p.allow_tearing);
+            let policy_allow = allow_tearing_with_xess(p.allow_tearing, xefg_policy_active, xess_allow_tear);
+            let policy = SwapChainPolicy::new((width, height), monitor_pixel_size(p.hwnd), policy_allow);
             match policy.resize_action(p.tearing, buffers_changed) {
                 ResizeAction::Recreate => {
                     let target_hwnd = p.hwnd;
@@ -38711,7 +39013,12 @@ impl Host {
                 let (result, held_vblanks) = if crate::draw::is_null_exec() {
                     (windows::core::HRESULT(0), 1)
                 } else {
-                    let tearing_now = effective_tearing(p.tearing);
+                    let tearing_now = present_tearing_allowed(
+                        p.tearing,
+                        effective_tearing(p.tearing),
+                        xefg_live,
+                        xess_allow_tearing_enabled(),
+                    );
                     let (base_sync, flags) = if streamline {
                         present_options(
                             present_sync(),
@@ -38912,7 +39219,7 @@ impl Host {
                 .or_else(|_| std::env::var("JAXE_NO_TEARING"))
                 .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
             let allow_tearing = !no_tearing && asked.is_ok() && tearing.as_bool();
-            let policy = SwapChainPolicy::new((width, height), monitor_pixel_size(hwnd), allow_tearing);
+            let mut policy = SwapChainPolicy::new((width, height), monitor_pixel_size(hwnd), allow_tearing);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -38966,7 +39273,17 @@ impl Host {
                         .cast::<IDXGISwapChain3>()?
                 }
                 None => {
-                    if let Some(xefg_chain) = crate::xefg::swap_chain(&factory, &self.device, &fallback_q, hwnd, &desc) {
+                    let xefg_policy = SwapChainPolicy::new(
+                        (width, height),
+                        monitor_pixel_size(hwnd),
+                        allow_tearing_with_xess(allow_tearing, true, xess_allow_tearing_enabled()),
+                    );
+                    let mut xefg_desc = desc;
+                    xefg_desc.Flags = swap_chain_flags(xefg_policy.tearing, false).0 as u32;
+                    if let Some(xefg_chain) =
+                        crate::xefg::swap_chain(&factory, &self.device, &fallback_q, hwnd, &xefg_desc)
+                    {
+                        policy = xefg_policy;
                         xefg_chain
                     } else {
                         let mut native_desc = desc;
@@ -39072,8 +39389,8 @@ impl Host {
                 "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
                     let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                         Some(hwnd),
-                        WM_APP_BORDERLESS,
-                        windows::Win32::Foundation::WPARAM(0),
+                        wm_app_borderless(),
+                        windows::Win32::Foundation::WPARAM(mode_msg_token()),
                         windows::Win32::Foundation::LPARAM(0),
                     );
                     tracing::info!(
@@ -41558,12 +41875,76 @@ pub fn erase_background(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize
 /// generation (made for the picture's size) is told anything.
 /// Private message posted from the render thread to switch `hwnd` to
 /// borderless fullscreen safely on its own Win32 message-loop thread.
+/// Fallback IDs if `RegisterWindowMessageW` ever fails (never trusted without
+/// [`mode_msg_token`] so stray external `0x804C`/`0x804D`/`0x804F` messages cannot
+/// flip borderless <-> windowed mid-gameplay).
 const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
-/// The window back as it was, if it is borderless ([`set_borderless`]).
 const WM_APP_WINDOWED: u32 = 0x8000 + 0x4D;
 /// Private message posted on focus return (Alt-Tab back) to re-assert borderless
 /// bounds/style idempotently without flashing (`0x4E` is `WM_APP_DISPLAY_AWAKE`).
 const WM_APP_REFOCUS: u32 = 0x8000 + 0x4F;
+
+fn register_private_msg(name: windows::core::PCWSTR, fallback: u32) -> u32 {
+    // SAFETY: NUL-terminated static wide string; returns 0 on error.
+    let id = unsafe { windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(name) };
+    if id != 0 { id } else { fallback }
+}
+
+fn wm_app_borderless() -> u32 {
+    static ID: OnceLock<u32> = OnceLock::new();
+    *ID.get_or_init(|| {
+        register_private_msg(
+            windows::core::w!("ButterCreme.DisplayMode.Borderless.v1"),
+            WM_APP_BORDERLESS,
+        )
+    })
+}
+
+fn wm_app_windowed() -> u32 {
+    static ID: OnceLock<u32> = OnceLock::new();
+    *ID.get_or_init(|| {
+        register_private_msg(
+            windows::core::w!("ButterCreme.DisplayMode.Windowed.v1"),
+            WM_APP_WINDOWED,
+        )
+    })
+}
+
+fn wm_app_refocus() -> u32 {
+    static ID: OnceLock<u32> = OnceLock::new();
+    *ID.get_or_init(|| {
+        register_private_msg(
+            windows::core::w!("ButterCreme.DisplayMode.Refocus.v1"),
+            WM_APP_REFOCUS,
+        )
+    })
+}
+
+/// Per-process unpredictable `WPARAM` nonce authenticating display-mode messages
+/// sent by this process (`RegisterWindowMessageW` alone is globally queryable).
+fn mode_msg_token() -> usize {
+    static TOKEN: OnceLock<usize> = OnceLock::new();
+    *TOKEN.get_or_init(|| {
+        use std::hash::BuildHasher;
+        let state = std::collections::hash_map::RandomState::new();
+        let pid = std::process::id();
+        let addr = std::ptr::from_ref(&TOKEN) as usize;
+        let h = state.hash_one((pid, addr)) as usize;
+        if h == 0 { 0xB17E_C0DE_usize } else { h }
+    })
+}
+
+#[inline]
+fn is_trusted_display_msg(
+    hwnd: usize,
+    shown: usize,
+    message: u32,
+    wparam: usize,
+    expected_msg: u32,
+    expected_token: usize,
+) -> bool {
+    shown != 0 && hwnd == shown && message == expected_msg && wparam == expected_token
+}
 
 static WINDOW_FOCUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static FOCUS_LOST_AT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -41634,7 +42015,12 @@ pub(crate) fn set_window_focused(focused: bool) {
         if shown != 0 && BORDERLESS_NOW.load(Ordering::Acquire) {
             // SAFETY: asynchronous post to the presentation window's message loop.
             let _ = unsafe {
-                PostMessageW(Some(HWND(shown as *mut _)), WM_APP_REFOCUS, WPARAM(0), LPARAM(0))
+                PostMessageW(
+                    Some(HWND(shown as *mut _)),
+                    wm_app_refocus(),
+                    WPARAM(mode_msg_token()),
+                    LPARAM(0),
+                )
             };
         }
         tracing::debug!("window focus restored: tearing re-enabled and borderless check queued");
@@ -41652,13 +42038,13 @@ pub fn set_borderless(on: bool) -> bool {
     if hwnd == 0 {
         return false;
     }
-    let message = if on { WM_APP_BORDERLESS } else { WM_APP_WINDOWED };
+    let message = if on { wm_app_borderless() } else { wm_app_windowed() };
     // SAFETY: a plain post to the window the swap chain was made for.
     unsafe {
         windows::Win32::UI::WindowsAndMessaging::PostMessageW(
             Some(HWND(hwnd as *mut std::ffi::c_void)),
             message,
-            windows::Win32::Foundation::WPARAM(0),
+            windows::Win32::Foundation::WPARAM(mode_msg_token()),
             windows::Win32::Foundation::LPARAM(0),
         )
         .is_ok()
@@ -41682,7 +42068,8 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     if crate::display_awake::on_window_message(hwnd, message, wparam, shown) {
         return true;
     }
-    if message == WM_APP_BORDERLESS {
+    let token = mode_msg_token();
+    if is_trusted_display_msg(hwnd as usize, shown, message, wparam, wm_app_borderless(), token) {
         if !borderless_now(hwnd as usize) {
             // Automatic startup/settings borderless switch must not steal focus
             // if the player tabbed to another window during loading (`W11E++-3`).
@@ -41692,13 +42079,13 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         }
         return true;
     }
-    if message == WM_APP_WINDOWED {
+    if is_trusted_display_msg(hwnd as usize, shown, message, wparam, wm_app_windowed(), token) {
         if borderless_now(hwnd as usize) {
             switch_borderless(HWND(hwnd), false, "display mode request (windowed)");
         }
         return true;
     }
-    if message == WM_APP_REFOCUS {
+    if is_trusted_display_msg(hwnd as usize, shown, message, wparam, wm_app_refocus(), token) {
         reassert_borderless(HWND(hwnd));
         return true;
     }
@@ -42389,6 +42776,7 @@ fn recycle_prelude_vec(mut work: Vec<PreludeWork<CardFill>>, free: &mut Vec<Vec<
 enum PreludeWork<T> {
     Sync,
     Fills(Vec<T>),
+    ReadBridges(Vec<crate::barriers::Texture>),
     TitleBarriers(Vec<crate::barriers::Batch>),
     MdeiGather(Vec<std::sync::Arc<Vec<crate::indirect::MdeiDispatchBatch>>>),
 }
@@ -42534,6 +42922,15 @@ fn merge_prelude_work<T>(dst: &mut Vec<PreludeWork<T>>, mut src: Vec<PreludeWork
                         queued.append(&mut fills);
                     } else {
                         dst.push(PreludeWork::Fills(fills));
+                    }
+                }
+            }
+            PreludeWork::ReadBridges(mut bridges) => {
+                if !bridges.is_empty() {
+                    if let Some(PreludeWork::ReadBridges(queued)) = dst.last_mut() {
+                        queued.append(&mut bridges);
+                    } else {
+                        dst.push(PreludeWork::ReadBridges(bridges));
                     }
                 }
             }
@@ -44298,6 +44695,50 @@ mod pending_write_tests {
         assert_ne!(WM_APP_REFOCUS, WM_APP_BORDERLESS);
         assert_ne!(WM_APP_REFOCUS, WM_APP_WINDOWED);
         assert_ne!(WM_APP_REFOCUS, crate::display_awake::WM_APP_DISPLAY_AWAKE);
+
+        // `W14A-12`: XeSS tearing coordination never emits ALLOW_TEARING on a non-tearing swapchain.
+        assert!(!allow_tearing_with_xess(true, true, false));
+        assert!(allow_tearing_with_xess(true, true, true));
+        assert!(allow_tearing_with_xess(true, false, false));
+        assert!(!allow_tearing_with_xess(false, true, true));
+        assert!(!present_tearing_allowed(false, true, false, true));
+        assert!(!present_tearing_allowed(true, true, true, false));
+        assert!(present_tearing_allowed(true, true, true, true));
+        assert!(!present_tearing_allowed(true, false, false, true));
+
+        // `cardmem::amd_aperture_tight()` lowers in-flight cap without full drain.
+        assert_eq!(effective_late_most(2048, false, true), 2048);
+        assert_eq!(effective_late_most(2048, true, true), 256);
+        assert_eq!(effective_late_most(128, true, true), 128);
+        assert_eq!(effective_late_most(2048, true, false), 2048);
+
+        // Private registered display-mode messages reject stray external 0x804D / missing nonce / wrong HWND.
+        let tok = mode_msg_token();
+        assert_ne!(tok, 0);
+        let msg_b = wm_app_borderless();
+        let msg_w = wm_app_windowed();
+        let msg_r = wm_app_refocus();
+        assert_ne!(msg_b, msg_w);
+        assert_ne!(msg_b, msg_r);
+        assert_ne!(msg_w, msg_r);
+        assert!(!is_trusted_display_msg(1, 1, WM_APP_WINDOWED, 0, msg_w, tok));
+        assert!(!is_trusted_display_msg(1, 1, msg_w, 0, msg_w, tok));
+        assert!(!is_trusted_display_msg(1, 1, msg_w, tok ^ 1, msg_w, tok));
+        assert!(!is_trusted_display_msg(2, 1, msg_w, tok, msg_w, tok));
+        assert!(!is_trusted_display_msg(0, 0, msg_w, tok, msg_w, tok));
+        assert!(is_trusted_display_msg(1, 1, msg_w, tok, msg_w, tok));
+
+        // `W14A-4`: `DepthReadState::local_layout` prefers newest whole vs partial sequence.
+        let mut dr = DepthReadState::default();
+        dr.whole.insert(0x100, (1, crate::barriers::LAYOUT_GENERIC_READ));
+        assert_eq!(dr.local_layout(0x100, 0), Some(crate::barriers::LAYOUT_GENERIC_READ));
+        assert_eq!(dr.local_layout(0x100, 3), Some(crate::barriers::LAYOUT_GENERIC_READ));
+        dr.partial.insert((0x100, 2), (2, crate::barriers::LAYOUT_DIRECT_GENERIC_READ));
+        assert_eq!(dr.local_layout(0x100, 2), Some(crate::barriers::LAYOUT_DIRECT_GENERIC_READ));
+        assert_eq!(dr.local_layout(0x100, 0), Some(crate::barriers::LAYOUT_GENERIC_READ));
+        dr.whole.insert(0x100, (3, crate::barriers::LAYOUT_COMMON));
+        assert_eq!(dr.local_layout(0x100, 2), Some(crate::barriers::LAYOUT_COMMON));
+        assert_eq!(dr.local_layout(0x200, 0), None);
     }
 
     #[test]
