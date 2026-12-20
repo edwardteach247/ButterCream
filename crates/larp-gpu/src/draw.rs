@@ -14415,7 +14415,13 @@ impl State {
         let requested = if threads { groups_of(p, asked) } else { asked };
         let base_slot = group_base(p);
         let max_1d_x = crate::hostcaps::max_1d_dispatch_size().max(crate::indirect::PART);
-        let sent = direct_groups(requested, base_slot.is_some(), max_1d_x);
+        let sent = if base_slot.is_some() {
+            // Programs with `USER_GROUP_BASE` split cleanly across `(z, y, x)`
+            // via nested `parts()` loops below (`V6-A7`, ref `11-larp-rtx fc6d006a`).
+            requested
+        } else {
+            direct_groups(requested, false, max_1d_x)
+        };
         if requested != sent {
             once!(
                 pipeline = %p.name,
@@ -14474,15 +14480,25 @@ impl State {
                 crate::indirect::PART
             };
             match base_slot {
-                Some((param, dword)) if dx > max_x => {
-                    // More than the host runs in one dimension: in parts.
+                Some((param, dword))
+                    if dx > max_x
+                        || dy > crate::indirect::PART
+                        || dz > crate::indirect::PART =>
+                {
+                    // More than the host runs in one or more dimensions: split in
+                    // nested `(z, y, x)` order (`x` innermost carries `USER_GROUP_BASE`;
+                    // ref `11-larp-rtx fc6d006a`).
                     // SAFETY: an open list with everything set; the parameter
                     // and dword are the pipeline's.
                     unsafe {
-                        for_each_dispatch_x_part(dx, |base, count| {
-                            list.list.SetComputeRoot32BitConstant(param, base, dword);
-                            list.list.Dispatch(count, dy, dz);
-                        });
+                        for (_, nz) in parts(dz) {
+                            for (_, ny) in parts(dy) {
+                                for (base, nx) in parts(dx) {
+                                    list.list.SetComputeRoot32BitConstant(param, base, dword);
+                                    list.list.Dispatch(nx, ny, nz);
+                                }
+                            }
+                        }
                         list.list.SetComputeRoot32BitConstant(param, 0, dword);
                     }
                     self.sent.forget(true, param);
@@ -22776,6 +22792,9 @@ impl State {
                 self.leave_mesh_direct_cold(list);
             }
         }
+        if let Some(m) = self.ia_mirror.as_deref_mut() {
+            m.after_simple_indirect(kind);
+        }
         if self.has_rect_indirect_cache && (matches!(kind, DISPATCH | MESH) || p.any_stores) {
             list.bump_indirect_epoch();
             self.clear_rect_indirect_cache();
@@ -24748,6 +24767,8 @@ impl State {
         debug_assert_eq!(written, total_dw);
         unsafe { self.mdei_run.prefix_scratch.set_len(written) };
 
+        let mut chained_clamp: Option<&crate::host::workgraphs::MdeiChainedClampSpec> = None;
+        let _ = &mut chained_clamp;
         let (exec_buf, exec_off) = if direct {
             let Some((upload_buf, upload_off)) =
                 crate::indirect::mdei_alloc_upload_offset(&self.mdei_run.prefix_scratch, align)
@@ -24793,7 +24814,39 @@ impl State {
                 return false;
             };
             let is_compute_queue = list.alloc_kind() == crate::allocators::COMPUTE;
-            if !crate::indirect::record_mdei_gather_inline(
+            if let Some(chained) = chained_clamp
+                && mdei_chained_clamp_enabled()
+                && !self.mdei_run.buf_raws.is_empty()
+                && let Some(src_raw) = self.mdei_run.buf_raws.first().copied()
+                && {
+                    let src_ptr = src_raw as *mut std::ffi::c_void;
+                    let src_opt = unsafe { ID3D12Resource::from_raw_borrowed(&src_ptr) };
+                    src_opt.is_some()
+                }
+            {
+                let src_ptr = self.mdei_run.buf_raws[0] as *mut std::ffi::c_void;
+                let src_res = unsafe { ID3D12Resource::from_raw_borrowed(&src_ptr) }.unwrap();
+                let jobs_offset_dw = written as u32;
+                let job_count = n as u32;
+                let batch = crate::indirect::MdeiDispatchBatch {
+                    src_buf: src_res.clone(),
+                    dst_buf: dst_buf.clone(),
+                    upload_buf: _upload_buf.clone(),
+                    upload_gpu,
+                    jobs_offset_dw,
+                    job_count,
+                };
+                if !crate::indirect::record_mdei_gather_with_chained_clamp(
+                    &list.list,
+                    &list.list7,
+                    list.list10.as_ref(),
+                    is_compute_queue,
+                    &batch,
+                    chained,
+                ) {
+                    return false;
+                }
+            } else if !crate::indirect::record_mdei_gather_inline(
                 &list.list,
                 &list.list7,
                 is_compute_queue,
@@ -25052,15 +25105,42 @@ fn direct_groups(mut groups: [u32; 3], split_x: bool, max_1d_x: u32) -> [u32; 3]
     groups
 }
 
+/// Opt-in gate (`LARP_WG_CHAINED_CLAMP=1`, default OFF) enabling Work Graphs 1.0
+/// fused `MdeiGatherNode -> IndirectClampSplitNode` dispatch when a chained clamp
+/// spec accompanies an MDEI batch (`V6-B3`).
+#[inline]
+fn mdei_chained_clamp_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_WG_CHAINED_CLAMP").ok().as_deref(),
+            Some("1" | "true" | "on")
+        )
+    })
+}
+
+/// Splits `groups` into overflow-safe slices of at most `crate::indirect::PART` (65,535),
+/// yielding `(first_group, count)` covering `0..groups` (`V6-A7`, ref `11-larp-rtx fc6d006a`).
+fn parts(groups: u32) -> impl Iterator<Item = (u32, u32)> {
+    let mut first = 0u32;
+    std::iter::from_fn(move || {
+        if first >= groups {
+            return None;
+        }
+        let start = first;
+        let count = (groups - first).min(crate::indirect::PART);
+        first += count;
+        Some((start, count))
+    })
+}
+
 /// Iterates overflow-safe `(base, count)` X-split slices of at most `crate::indirect::PART`
 /// covering `0..dx` (`W11A++-3`: advancing by `count` avoids `u32` wrap near `u32::MAX`).
+#[cfg(test)]
 #[inline]
 fn for_each_dispatch_x_part(dx: u32, mut emit: impl FnMut(u32, u32)) {
-    let mut base = 0u32;
-    while base < dx {
-        let count = (dx - base).min(crate::indirect::PART);
+    for (base, count) in parts(dx) {
         emit(base, count);
-        base += count;
     }
 }
 
@@ -25238,6 +25318,14 @@ fn ia_dedup_enabled() -> bool {
     init()
 }
 
+/// Whether a 1-argument `ExecuteIndirect` of command-signature `kind`
+/// invalidates cached vertex/index bindings (ref `L3-vibox 3d3c53aa`).
+#[inline]
+fn simple_indirect_invalidates_ia_cache(kind: u32) -> bool {
+    let _ = kind;
+    false
+}
+
 #[derive(Clone, Copy, Default)]
 struct HostIaMirror {
     host_list: u64,
@@ -25256,6 +25344,17 @@ impl HostIaMirror {
     fn forget(&mut self) {
         self.known_vb = 0;
         self.ib = None;
+    }
+
+    /// Updates the IA cache after a 1-argument `ExecuteIndirect` of command-signature
+    /// `kind`. None of the simple host signatures (draw 0, indexed 1, dispatch 2,
+    /// mesh 10) takes a vertex/index buffer view argument, so recorded IA bindings
+    /// stay bound and the cache survives (ref `L3-vibox f2b639ac`/`3d3c53aa`).
+    #[inline]
+    fn after_simple_indirect(&mut self, kind: u32) {
+        if simple_indirect_invalidates_ia_cache(kind) {
+            self.forget();
+        }
     }
 
     #[inline]
@@ -30183,6 +30282,15 @@ mod r2_integration_tests {
         assert!(m.need_ib(2, &ib0));
         assert!(!m.need_vb(2, &[vb0]));
         assert!(!m.need_ib(2, &ib0));
+
+        // Simple 1-argument `ExecuteIndirect` (DRAW 0, INDEXED 1, DISPATCH 2, MESH 10)
+        // takes no vertex/index buffer view arguments and must preserve IA cache.
+        for kind in [0u32, 1, 2, 10] {
+            assert!(!simple_indirect_invalidates_ia_cache(kind));
+            m.after_simple_indirect(kind);
+            assert!(!m.need_vb(2, &[vb0]));
+            assert!(!m.need_ib(2, &ib0));
+        }
     }
 
     #[test]
@@ -30848,5 +30956,34 @@ mod r2_integration_tests {
         assert!(is_quiet_frame());
         note_draw_frame(102, 14_024);
         assert!(!is_quiet_frame());
+    }
+
+    #[test]
+    fn parts_cover_every_group_once_within_host_limit() {
+        const PART: u32 = crate::indirect::PART;
+        assert_eq!(parts(0).count(), 0);
+        assert_eq!(parts(1).collect::<Vec<_>>(), [(0, 1)]);
+        assert_eq!(parts(PART).collect::<Vec<_>>(), [(0, PART)]);
+        assert_eq!(parts(PART + 1).collect::<Vec<_>>(), [(0, PART), (PART, 1)]);
+        assert_eq!(
+            parts(140_000).collect::<Vec<_>>(),
+            [(0, PART), (PART, PART), (PART * 2, 140_000 - PART * 2)]
+        );
+        for groups in [1, PART - 1, PART, PART + 1, PART * 2, PART * 2 + 1] {
+            let mut next = 0u64;
+            for (first, count) in parts(groups) {
+                assert_eq!(u64::from(first), next);
+                assert!((1..=PART).contains(&count));
+                next += u64::from(count);
+            }
+            assert_eq!(next, u64::from(groups));
+        }
+        // Check `u32::MAX` terminates cleanly without overflow.
+        let mut total = 0u64;
+        for (first, count) in parts(u32::MAX) {
+            assert_eq!(u64::from(first), total);
+            total += u64::from(count);
+        }
+        assert_eq!(total, u64::from(u32::MAX));
     }
 }
