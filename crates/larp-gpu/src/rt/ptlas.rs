@@ -453,6 +453,137 @@ impl PartitionDirtyTracker {
     }
 }
 
+/// Per-instance classification record tracked by [`InstancePartitionTable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InstancePartitionEntry {
+    pub(crate) partition_id: u32,
+    pub(crate) is_dynamic: bool,
+    pub(crate) is_omm_foliage: bool,
+    pub(crate) cell_hash: u32,
+    pub(crate) transform_hash: u64,
+}
+
+impl InstancePartitionEntry {
+    #[inline]
+    pub(crate) const fn is_static(self) -> bool {
+        !self.is_dynamic && !self.is_omm_foliage
+    }
+}
+
+/// Tracks static-vs-dynamic world instance membership on top of [`PartitionDirtyTracker`].
+///
+/// Automatically handles:
+/// - initial placement into dynamic actor, dynamic foliage, or static spatial-cell partitions,
+/// - transform-only updates (marks partition dirty with `topology_changed = false`),
+/// - dynamic <-> static migration and cell-boundary crossing (marks BOTH old and new
+///   partitions dirty with `topology_changed = true`), and
+/// - removals (marks the vacated partition dirty with `topology_changed = true`).
+pub(crate) struct InstancePartitionTable {
+    entries: std::collections::HashMap<u64, InstancePartitionEntry>,
+    partition_counts: Vec<u32>,
+    tracker: PartitionDirtyTracker,
+}
+
+impl InstancePartitionTable {
+    /// Creates an empty table covering `partition_count` partitions (clamped to `1..=MAX_PARTITIONS`).
+    pub(crate) fn new(partition_count: usize) -> Self {
+        let tracker = PartitionDirtyTracker::new(partition_count);
+        let count = tracker.partition_count();
+        Self {
+            entries: std::collections::HashMap::new(),
+            partition_counts: vec![0u32; count],
+            tracker,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn partition_instance_count(&self, partition_id: u32) -> u32 {
+        self.partition_counts.get(partition_id as usize).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub(crate) fn entry(&self, instance_id: u64) -> Option<&InstancePartitionEntry> {
+        self.entries.get(&instance_id)
+    }
+
+    #[inline]
+    pub(crate) fn tracker(&self) -> &PartitionDirtyTracker {
+        &self.tracker
+    }
+
+    #[inline]
+    pub(crate) fn tracker_mut(&mut self) -> &mut PartitionDirtyTracker {
+        &mut self.tracker
+    }
+
+    /// Inserts or updates `instance_id`, returning its assigned `partition_id` and
+    /// updating dirty bits on affected partition(s).
+    pub(crate) fn upsert_instance(
+        &mut self,
+        instance_id: u64,
+        is_dynamic: bool,
+        is_omm_foliage: bool,
+        cell_hash: u32,
+        transform_hash: u64,
+    ) -> u32 {
+        let partition_count = self.tracker.partition_count() as u32;
+        let new_pid = classify_instance(is_dynamic, is_omm_foliage, cell_hash, partition_count);
+        let next = InstancePartitionEntry {
+            partition_id: new_pid,
+            is_dynamic,
+            is_omm_foliage,
+            cell_hash,
+            transform_hash,
+        };
+        match self.entries.insert(instance_id, next) {
+            None => {
+                self.partition_counts[new_pid as usize] =
+                    self.partition_counts[new_pid as usize].saturating_add(1);
+                self.tracker.mark_dirty(new_pid, true);
+            }
+            Some(prev) if prev.partition_id != new_pid => {
+                self.partition_counts[prev.partition_id as usize] =
+                    self.partition_counts[prev.partition_id as usize].saturating_sub(1);
+                self.partition_counts[new_pid as usize] =
+                    self.partition_counts[new_pid as usize].saturating_add(1);
+                self.tracker.mark_dirty(prev.partition_id, true);
+                self.tracker.mark_dirty(new_pid, true);
+            }
+            Some(prev) if prev.transform_hash != transform_hash => {
+                self.tracker.mark_dirty(new_pid, false);
+            }
+            Some(_) => {}
+        }
+        new_pid
+    }
+
+    /// Removes `instance_id`, marking its vacated partition dirty for rebuild.
+    pub(crate) fn remove_instance(&mut self, instance_id: u64) -> Option<InstancePartitionEntry> {
+        let prev = self.entries.remove(&instance_id)?;
+        self.partition_counts[prev.partition_id as usize] =
+            self.partition_counts[prev.partition_id as usize].saturating_sub(1);
+        self.tracker.mark_dirty(prev.partition_id, true);
+        Some(prev)
+    }
+
+    /// Clears all tracked instances and resets dirty-bit state.
+    pub(crate) fn reset(&mut self) {
+        self.entries.clear();
+        self.partition_counts.fill(0);
+        self.tracker.reset();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -573,5 +704,62 @@ mod tests {
         assert_eq!(t.dirty_partitions().len(), 130);
         t.reset();
         assert!(t.dirty_partitions().is_empty());
+    }
+
+    #[test]
+    fn instance_partition_table_tracks_static_dynamic_migration_and_removal() {
+        let mut table = InstancePartitionTable::new(16);
+        let static_pid = table.upsert_instance(1, false, false, 42, 0x100);
+        let actor_pid = table.upsert_instance(2, true, false, 42, 0x200);
+        let foliage_pid = table.upsert_instance(3, false, true, 42, 0x300);
+        assert!(static_pid >= DYNAMIC_PARTITION_COUNT);
+        assert_eq!(actor_pid, PARTITION_DYNAMIC_ACTORS);
+        assert_eq!(foliage_pid, PARTITION_DYNAMIC_FOLIAGE);
+        assert_eq!(table.len(), 3);
+        assert_eq!(table.partition_instance_count(static_pid), 1);
+        assert_eq!(table.partition_instance_count(actor_pid), 1);
+        assert_eq!(table.partition_instance_count(foliage_pid), 1);
+        assert!(table.entry(1).unwrap().is_static());
+        assert!(!table.entry(2).unwrap().is_static());
+
+        // Commit initial full builds so dirty bits clear.
+        let plan = table.tracker_mut().build_partition_plan(16);
+        assert_eq!(plan.full_builds.len(), 3);
+        for (id, built_gen) in plan.full_builds {
+            assert!(table.tracker_mut().commit_partition(id, built_gen));
+        }
+        assert!(table.tracker().dirty_partitions().is_empty());
+
+        // Identical static instance upsert leaves all partitions clean.
+        assert_eq!(table.upsert_instance(1, false, false, 42, 0x100), static_pid);
+        assert!(table.tracker().dirty_partitions().is_empty());
+
+        // Transform-only update on dynamic actor schedules UpdateTransforms (not full rebuild).
+        assert_eq!(table.upsert_instance(2, true, false, 42, 0x201), actor_pid);
+        let xform_plan = table.tracker_mut().build_partition_plan(16);
+        assert!(xform_plan.full_builds.is_empty());
+        assert_eq!(xform_plan.transform_updates.len(), 1);
+        assert_eq!(xform_plan.transform_updates[0].0, actor_pid);
+        assert!(table.tracker_mut().commit_partition(actor_pid, xform_plan.transform_updates[0].1));
+
+        // Migrating instance 1 from static cell -> dynamic actor dirties BOTH partitions for rebuild.
+        assert_eq!(table.upsert_instance(1, true, false, 42, 0x101), actor_pid);
+        assert_eq!(table.partition_instance_count(static_pid), 0);
+        assert_eq!(table.partition_instance_count(actor_pid), 2);
+        assert!(table.tracker().is_dirty(static_pid));
+        assert!(table.tracker().is_dirty(actor_pid));
+        let mig_plan = table.tracker_mut().build_partition_plan(16);
+        assert_eq!(mig_plan.full_builds.len(), 2);
+        for (id, built_gen) in mig_plan.full_builds {
+            assert!(table.tracker_mut().commit_partition(id, built_gen));
+        }
+
+        // Removing foliage dirties only the foliage partition.
+        assert!(table.remove_instance(3).is_some());
+        assert_eq!(table.partition_instance_count(foliage_pid), 0);
+        assert_eq!(table.tracker().dirty_partitions(), vec![foliage_pid]);
+        table.reset();
+        assert!(table.is_empty());
+        assert!(table.tracker().dirty_partitions().is_empty());
     }
 }

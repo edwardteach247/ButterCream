@@ -1875,6 +1875,40 @@ pub(crate) fn take_pending_vertex_rebuilds(max: usize) -> Vec<u64> {
     out
 }
 
+/// Invalidates cached `baked_generation` markers in `SOURCES` for entries driven
+/// by `vertex_va` (drained via [`take_pending_vertex_rebuilds`]), forcing the next
+/// eligible BLAS build to re-prepare and rebake fresh OMM data without nested locks.
+pub(crate) fn invalidate_baked_for_vertex(vertex_va: u64) -> usize {
+    if vertex_va == 0 {
+        return 0;
+    }
+    let uv_va = {
+        let guard = VERTEX_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .and_then(|reg| reg.map.get(&vertex_va))
+            .map(|src| src.uv_gpu_va)
+    };
+    let match_uv = uv_va.unwrap_or(vertex_va);
+    if match_uv == 0 {
+        return 0;
+    }
+    let mut guard = SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_mut() else {
+        return 0;
+    };
+    let mut invalidated = 0usize;
+    for entry in map.values_mut() {
+        if (entry.source.uv_gpu_va == match_uv || entry.source.uv_gpu_va == vertex_va)
+            && entry.baked_generation != 0
+        {
+            entry.baked_generation = 0;
+            invalidated += 1;
+        }
+    }
+    invalidated
+}
+
 pub(crate) fn note_deferred_rebuild() {
     BAKE_COUNTS.deferred_rebuilds.fetch_add(1, Ordering::Relaxed);
 }
@@ -4427,5 +4461,67 @@ mod tests {
         assert!(!requeue_pending_into_registry(&mut reg, 0xDEAD));
         assert!(requeue_pending_into_registry(&mut reg, 0x1000));
         assert!(!requeue_pending_into_registry(&mut reg, 0x1000));
+    }
+
+    #[test]
+    fn take_and_invalidate_pending_vertex_rebuild_resets_baked_generation() {
+        let Some(host) = crate::host::host() else { return };
+        let Some(srv_heap) = heap(&host.device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) else {
+            return;
+        };
+        let va = 0xDEAD_BEEF_1000u64;
+        let uv_va = 0xDEAD_BEEF_2000u64;
+        let dest = 0xDEAD_BEEF_3000u64;
+        let mk_src = |generation: u64| AlphaSource {
+            uv_gpu_va: uv_va,
+            uv_buf_bytes: 256,
+            uv_stride: 32,
+            uv_offset: 12,
+            uv_format: UvFormat::F32x2 as u32,
+            srv_heap: srv_heap.clone(),
+            alpha_srv: D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0x100 },
+            cutoff: 0.35,
+            alpha_channel: 3,
+            flags: 0,
+            level: DEFAULT_OMM_LEVEL,
+            format: Format::FourState,
+            generation,
+            source_kind: SourceKind::Ia,
+            sampler_clamp: false,
+            uv_refresh: None,
+            alpha_host_tex: None,
+            keep: Vec::new(),
+        };
+        {
+            let mut guard = VERTEX_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+            let reg = guard.get_or_insert_with(VertexRegistry::new);
+            reg.map.insert(va, mk_src(7));
+            reg.pending_set.insert(va);
+            reg.pending_rebuilds.push_back(va);
+            PENDING_REBUILD_COUNT.store(reg.pending_rebuilds.len(), Ordering::Relaxed);
+        }
+        {
+            let mut guard = SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get_or_insert_with(HashMap::new).insert(
+                (dest, 0),
+                RegisteredSource { source: mk_src(7), baked_generation: 7 },
+            );
+        }
+        let taken = take_pending_vertex_rebuilds(4);
+        assert!(taken.contains(&va));
+        assert_eq!(invalidate_baked_for_vertex(va), 1);
+        {
+            let guard = SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.as_ref().unwrap().get(&(dest, 0)).unwrap();
+            assert_eq!(entry.baked_generation, 0);
+        }
+        clear_blas_sources(dest);
+        let mut guard = VERTEX_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(reg) = guard.as_mut() {
+            reg.map.remove(&va);
+            reg.pending_set.remove(&va);
+            reg.pending_rebuilds.retain(|&v| v != va);
+            PENDING_REBUILD_COUNT.store(reg.pending_rebuilds.len(), Ordering::Relaxed);
+        }
     }
 }
