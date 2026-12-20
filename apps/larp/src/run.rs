@@ -501,6 +501,13 @@ pub fn run(
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::global_cbuf_upload(&hash, image.base());
     crate::hooks::fw_pool_guard(&hash, image.base(), image.info().size_of_image as usize);
+    crate::hooks::frame_batch_take(&hash, image.base());
+    crate::hooks::vtable_guard(&hash, image.base(), image.info().size_of_image as usize);
+    crate::hooks::underwater_glass(&hash, image.base());
+    crate::hooks::phone_exposure(&hash, image.base());
+    crate::hooks::hdr_calibration_delay(&hash, image.base());
+    crate::hooks::weather_cycle_day0(&hash, image.base());
+    crate::hooks::constant_heap::watch(&hash, image.base());
     crate::hooks::interior_pool_aabb(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
@@ -741,6 +748,10 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     use larp_hle::dlss;
     let mode = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
+    if let Some(mode) = mode {
+        // Also when DLSS/FSR are active: user may switch back to native TAAU in-game.
+        crate::hooks::own_sizes_on_grid(image.base(), &mode);
+    }
     if !dlss::wanted() {
         if let Some(mode) = mode {
             crate::hooks::upscaler_fallback(image.base(), &mode);

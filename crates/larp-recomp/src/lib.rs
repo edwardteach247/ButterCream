@@ -38,6 +38,8 @@ pub mod spatial;
 pub mod stream_gc;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod sync;
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod title_jobs;
 pub mod tupdate;
 
 use std::sync::atomic::AtomicU64;
@@ -63,6 +65,7 @@ pub struct Config {
     pub core_rt: bool,
     pub jobs: bool,
     pub stream_gc: bool,
+    pub title_jobs: bool,
 }
 
 impl Default for Config {
@@ -78,6 +81,7 @@ impl Default for Config {
             core_rt: true,
             jobs: true,
             stream_gc: true,
+            title_jobs: true,
         }
     }
 }
@@ -94,6 +98,7 @@ impl Config {
             || self.core_rt
             || self.jobs
             || self.stream_gc
+            || self.title_jobs
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -109,6 +114,7 @@ impl Config {
         core_env: Option<&str>,
         jobs_env: Option<&str>,
         stream_env: Option<&str>,
+        title_jobs_env: Option<&str>,
     ) -> Self {
         let mut cfg = Self::default();
         if let Some(spec) = master {
@@ -125,6 +131,7 @@ impl Config {
                     core_rt: false,
                     jobs: false,
                     stream_gc: false,
+                    title_jobs: false,
                 };
             } else if !matches!(trimmed.to_ascii_lowercase().as_str(), "1" | "on" | "all" | "true" | "") {
                 cfg = Self {
@@ -138,6 +145,7 @@ impl Config {
                     core_rt: false,
                     jobs: false,
                     stream_gc: false,
+                    title_jobs: false,
                 };
                 for part in trimmed.split([',', ';', ' ']).map(str::trim).filter(|s| !s.is_empty()) {
                     match part.to_ascii_lowercase().as_str() {
@@ -151,6 +159,7 @@ impl Config {
                         "core" | "core_rt" => cfg.core_rt = true,
                         "jobs" => cfg.jobs = true,
                         "stream" | "stream_gc" => cfg.stream_gc = true,
+                        "title_jobs" => cfg.title_jobs = true,
                         _ => {}
                     }
                 }
@@ -166,6 +175,7 @@ impl Config {
         if let Some(v) = core_env.and_then(parse_bool) { cfg.core_rt = v; }
         if let Some(v) = jobs_env.and_then(parse_bool) { cfg.jobs = v; }
         if let Some(v) = stream_env.and_then(parse_bool) { cfg.stream_gc = v; }
+        if let Some(v) = title_jobs_env.and_then(parse_bool) { cfg.title_jobs = v; }
         cfg
     }
 
@@ -183,6 +193,7 @@ impl Config {
             get("LARP_RECOMP_CORE").as_deref(),
             get("LARP_RECOMP_JOBS").as_deref(),
             get("LARP_RECOMP_STREAM").as_deref(),
+            get("LARP_RECOMP_TITLE_JOBS").as_deref(),
         )
     }
 }
@@ -209,6 +220,7 @@ pub struct Applied {
     pub core_rt_replaced: usize,
     pub jobs_replaced: usize,
     pub stream_gc_replaced: usize,
+    pub title_jobs_replaced: usize,
 }
 
 impl Applied {
@@ -223,6 +235,7 @@ impl Applied {
             + self.core_rt_replaced
             + self.jobs_replaced
             + self.stream_gc_replaced
+            + self.title_jobs_replaced
     }
 }
 
@@ -593,6 +606,9 @@ pub unsafe fn apply_asked(
     if cfg.stream_gc {
         applied.stream_gc_replaced = unsafe { stream_gc::apply(base, size, &mut pool) };
     }
+    if cfg.title_jobs {
+        applied.title_jobs_replaced = unsafe { title_jobs::apply(base, size, &mut pool) };
+    }
     pool.seal();
     tracing::info!(
         total = applied.total(),
@@ -606,6 +622,7 @@ pub unsafe fn apply_asked(
         core_rt = applied.core_rt_replaced,
         jobs = applied.jobs_replaced,
         stream_gc = applied.stream_gc_replaced,
+        title_jobs = applied.title_jobs_replaced,
         "larp-recomp: native Rust title functions installed (W^X RX slab, LARP_RECOMP=0 disables)"
     );
     applied
@@ -631,13 +648,15 @@ mod tests {
 
     #[test]
     fn config_defaults_on_and_respects_kill_switches() {
-        let def = Config::parse(None, None, None, None, None, None, None, None, None, None, None);
+        let def = Config::parse(None, None, None, None, None, None, None, None, None, None, None, None);
         assert!(def.any());
-        assert!(def.ring && def.sync && def.render && def.spatial && def.lookup);
-        let off = Config::parse(Some("0"), None, None, None, None, None, None, None, None, None, None);
+        assert!(def.ring && def.sync && def.render && def.spatial && def.lookup && def.title_jobs);
+        let off = Config::parse(Some("0"), None, None, None, None, None, None, None, None, None, None, None);
         assert!(!off.any());
-        let partial = Config::parse(None, Some("0"), None, None, None, None, None, None, None, None, None);
-        assert!(!partial.ring && partial.sync);
+        let partial = Config::parse(None, Some("0"), None, None, None, None, None, None, None, None, None, Some("0"));
+        assert!(!partial.ring && partial.sync && !partial.title_jobs);
+        let only_tj = Config::parse(Some("title_jobs"), None, None, None, None, None, None, None, None, None, None, None);
+        assert!(only_tj.title_jobs && !only_tj.ring);
     }
 
     #[test]
