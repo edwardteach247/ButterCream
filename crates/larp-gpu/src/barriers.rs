@@ -4584,7 +4584,12 @@ impl Read {
             if !discard_active {
                 return discard_zero::Act::Zero;
             }
-            discard_zero::classify_and_record(host_tex, sub, r.layout[1], !host_tex.clear_color_is_zero(), by_copy)
+            let non_zero_clear = !host_tex.clear_color_is_zero();
+            let act = discard_zero::classify_and_record(host_tex, sub, r.layout[1], non_zero_clear, by_copy);
+            if !by_copy && act != discard_zero::Act::Poison && discard_zero::dag_overwrite_elide_enabled() {
+                graph::note_discard_acquisition(host_tex, sub, r.layout[1], non_zero_clear);
+            }
+            act
         };
         let is_rt_target = (host_tex.desc_meta().0 & 1) != 0 && !host_tex.promoted_rt();
         if host_tex.aliased_rt() && !host_tex.promoted_rt() {
@@ -7088,6 +7093,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                     discard_zero::fast_resource_backing_span(c),
                 ));
             }
+            graph::note_resource_spans(&read.tex_res_spans);
         }
         if !read.textures.is_empty() {
             let _zst = larp_tracy::zone_fine!("barrier: stated_batch");
@@ -7309,6 +7315,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
+        }
+        if discard_zero::dag_overwrite_elide_enabled() && !read.textures.is_empty() {
+            graph::observe_discard_barriers(&read.textures, &read.tex_res_spans);
         }
         if has_side_effects {
             apply_side_effects_after(list, read, is_compute, do_clears, invalidates_twin);
