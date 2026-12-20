@@ -6166,12 +6166,28 @@ struct BadList {
     keys: HashSet<String>,
     /// Entries whose lines under this fingerprint are strictly device-removal
     /// strikes (eligible for one `# retry <key> fp=<fp>` expiration).
+    #[cfg_attr(not(test), allow(dead_code))]
     by_removal: HashSet<String>,
+    /// Per-key count of surviving `in-flight-crash` markers under this fingerprint.
+    /// Requires 2 strikes before quarantining so an external kill / unrelated crash
+    /// during cold compilation never permanently blacklists innocent pipelines.
+    in_flight_strikes: std::collections::HashMap<String, u32>,
 }
+
+/// Number of surviving `in-flight-crash` strikes under the same fingerprint required
+/// before quarantining a pipeline. A genuine uncatchable driver crash (`0xC0000409`)
+/// recurs on the same pipeline on the next run (strike 2), whereas an external kill,
+/// Alt+F4, timeout, or unrelated crash leaves 4–24 innocent worker markers behind
+/// (strike 1 only, never quarantined).
+const IN_FLIGHT_QUARANTINE_STRIKES: u32 = 2;
 
 fn is_removal_reason(reason: &str) -> bool {
     let trimmed = reason.trim();
     trimmed.starts_with("removed-while-making") || trimmed.contains("in two runs")
+}
+
+fn is_in_flight_reason(reason: &str) -> bool {
+    reason.trim() == "in-flight-crash"
 }
 
 fn parse_retry_line(line: &str, fingerprint: &str) -> Option<String> {
@@ -6186,6 +6202,7 @@ fn parse_bad_list(text: &str, fingerprint: &str, retry: bool) -> BadList {
     let mut other = HashSet::new();
     let mut by_removal = HashSet::new();
     let mut retried = HashSet::new();
+    let mut in_flight_strikes: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     for line in text.lines() {
         let line = line.trim_start();
         if line.is_empty() {
@@ -6211,7 +6228,14 @@ fn parse_bad_list(text: &str, fingerprint: &str, retry: bool) -> BadList {
             {
                 if fp == fingerprint {
                     let reason = parts.collect::<Vec<_>>().join(" ");
-                    if is_removal_reason(&reason) && !other.contains(first) {
+                    if is_in_flight_reason(&reason) {
+                        let strikes = in_flight_strikes.entry(first.to_owned()).or_insert(0);
+                        *strikes = strikes.saturating_add(1);
+                        if *strikes >= IN_FLIGHT_QUARANTINE_STRIKES {
+                            by_removal.remove(first);
+                            other.insert(first.to_owned());
+                        }
+                    } else if is_removal_reason(&reason) && !other.contains(first) {
                         by_removal.insert(first.to_owned());
                     } else {
                         by_removal.remove(first);
@@ -6233,7 +6257,7 @@ fn parse_bad_list(text: &str, fingerprint: &str, retry: bool) -> BadList {
     }
     let mut keys = other;
     keys.extend(by_removal.iter().cloned());
-    BadList { keys, by_removal }
+    BadList { keys, by_removal, in_flight_strikes }
 }
 
 fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
@@ -6369,9 +6393,10 @@ fn bad_keys<R>(f: impl FnOnce(&mut HashSet<String>) -> R) -> R {
             return Default::default();
         }
         let fp = warm_fingerprint();
-        let mut set = super::blobs::dir()
+        let retry = warm_bad_retry();
+        let mut bad = super::blobs::dir()
             .and_then(|d| std::fs::read_to_string(d.join(WARM_BAD_FILE)).ok())
-            .map(|listed| parse_bad_keys(&listed, &fp))
+            .map(|listed| parse_bad_list(&listed, &fp, retry))
             .unwrap_or_default();
         if let Some(dir) = super::blobs::dir() {
             let recovered = recover_in_flight_markers(&dir, &fp);
@@ -6386,12 +6411,23 @@ fn bad_keys<R>(f: impl FnOnce(&mut HashSet<String>) -> R) -> R {
                         let _ = writeln!(file, "{}", format_bad_entry(key, &fp, "in-flight-crash"));
                     }
                 }
+                let mut quarantined = 0usize;
                 for key in recovered {
-                    set.insert(key);
+                    let strikes = bad.in_flight_strikes.entry(key.clone()).or_insert(0);
+                    *strikes = strikes.saturating_add(1);
+                    if *strikes >= IN_FLIGHT_QUARANTINE_STRIKES {
+                        bad.keys.insert(key);
+                        quarantined += 1;
+                    }
                 }
+                tracing::info!(
+                    quarantined,
+                    threshold = IN_FLIGHT_QUARANTINE_STRIKES,
+                    "pipeline: evaluated surviving in-flight markers (1st strike logged only; 2nd strike quarantined)"
+                );
             }
         }
-        set
+        bad.keys
     });
     f(keys)
 }
@@ -7100,6 +7136,26 @@ mod tests {
         let disabled = parse_bad_list(&text, fp, false);
         assert!(disabled.keys.contains(&k_rem));
         assert!(disabled.by_removal.contains(&k_rem));
+    }
+
+    #[test]
+    fn in_flight_crash_requires_two_strikes_before_quarantining() {
+        let fp = "ef41e680ce2fec40";
+        let k_once = "a".repeat(32);
+        let k_twice = "b".repeat(32);
+        let k_compiler = "c".repeat(32);
+        let text = format!(
+            "{k_once} fp={fp} in-flight-crash\n\
+             {k_twice} fp={fp} in-flight-crash\n\
+             {k_twice} fp={fp} in-flight-crash\n\
+             {k_compiler} fp={fp} amdxc64 faulted in a run\n"
+        );
+        let parsed = parse_bad_list(&text, fp, true);
+        assert!(!parsed.keys.contains(&k_once), "1st in-flight strike must not quarantine innocent pipelines");
+        assert_eq!(parsed.in_flight_strikes.get(&k_once).copied(), Some(1));
+        assert!(parsed.keys.contains(&k_twice), "2nd in-flight strike must quarantine genuine crasher");
+        assert_eq!(parsed.in_flight_strikes.get(&k_twice).copied(), Some(2));
+        assert!(parsed.keys.contains(&k_compiler), "confirmed compiler fault still quarantines on strike 1");
     }
 
     #[test]
