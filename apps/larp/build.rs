@@ -798,6 +798,8 @@ fn replacements() {
     const NONE_DEFINES: &[&str] = &[];
     const INTEL_DEFINES: &[&str] = &["LARP_COMMITTED_GUARD"];
     const INDIRECTION_DEFINES: &[&str] = &["LARP_INDIRECTION_TABLE=1"];
+    const RT_MISS_DEFINES: &[&str] = &["LARP_RT_MISS=1"];
+    const RT_MISS_INDIRECTION_DEFINES: &[&str] = &["LARP_RT_MISS=1", "LARP_INDIRECTION_TABLE=1"];
     const INTEL_INDIRECTION_DEFINES: &[&str] = &["LARP_COMMITTED_GUARD", "LARP_INDIRECTION_TABLE=1"];
     const SHADOW_HIST_1: &[&str] = &["LARP_SHADOW_HISTORY=1"];
     const SHADOW_HIST_2: &[&str] = &["LARP_SHADOW_HISTORY=2"];
@@ -927,6 +929,24 @@ fn replacements() {
                     profile,
                     CompilerTier::Default,
                     INDIRECTION_DEFINES,
+                );
+            }
+        }
+        // NM-0c (clean-room after cicicitroen/pascal-gtx10 & CheatoOfficial/pascalvodka,
+        // GPL-3.0-or-later): compile `<hash>.compute.miss.dxil` clean-miss variants alongside
+        // normal `.dxil` for every compute shader including `trace_shadow_rays.hlsli`.
+        if profile == "cs_6_6" && source.contains("#include \"trace_shadow_rays.hlsli\"") {
+            let miss_file_name = format!("{name}.miss.dxil");
+            queue_file(path, from, out.clone(), &miss_file_name, profile, CompilerTier::Default, RT_MISS_DEFINES);
+            if uses_indirection {
+                queue_file(
+                    path,
+                    from,
+                    out.join("indirection"),
+                    &miss_file_name,
+                    profile,
+                    CompilerTier::Default,
+                    RT_MISS_INDIRECTION_DEFINES,
                 );
             }
         }

@@ -84,6 +84,9 @@ impl<'a> Lower<'a> {
     /// A synthetic instruction of [`sites`].
     pub(super) fn synthetic(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic) -> Result<(), Why> {
         let site = sites::site(s.site).ok_or("a ray-query site not in the table")?;
+        if sites::host_no_rt() {
+            return self.synthetic_missed(inst, b, i, s, site);
+        }
         match s.kind {
             Kind::Init => {
                 let zero = self.s.m.i32(0);
@@ -110,6 +113,61 @@ impl<'a> Lower<'a> {
             Kind::Commit => self.ray_commit(inst, b, i, s, site),
             Kind::Committed => self.ray_committed(inst, b, i, s, site),
         }
+    }
+
+    /// Clean synthetic miss path for `sites::host_no_rt()` (`NM-0c`, clean-room after
+    /// `cicicitroen/pascal-gtx10` & `CheatoOfficial/pascalvodka`, GPL-3.0-or-later):
+    /// emits zero `RayQuery` instructions, binds no TLAS, and leaves `SFI0_RAYTRACING_1_1` clear.
+    fn synthetic_missed(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
+        let zero = self.s.m.i32(0);
+        let mut regs = Vec::new();
+        let mut vals = Vec::new();
+        let guard = match s.kind {
+            Kind::Init | Kind::Trace | Kind::Commit => return Ok(()),
+            Kind::Proceed => {
+                self.write_placed(inst, s.proceed(), zero, None);
+                return Ok(());
+            }
+            Kind::Query | Kind::Committed => {
+                let guard = self.guard(b, i)?;
+                for &(reg, meaning) in site.outputs {
+                    let v = match meaning {
+                        Meaning::Hit | Meaning::Instance | Meaning::Zero => zero,
+                        Meaning::CommittedTOrEntry | Meaning::HitKind | Meaning::BaryI | Meaning::BaryJ => {
+                            let entry = inst.read(Reg::V(reg)).ok_or("an unread output register")?;
+                            self.i32_of(entry)?
+                        }
+                        Meaning::T => return Err("an output a missed query cannot give"),
+                    };
+                    regs.push(Reg::V(reg));
+                    vals.push(v);
+                }
+                if s.kind == Kind::Committed {
+                    for reg in s.committed_fields() {
+                        regs.push(reg);
+                        vals.push(zero);
+                    }
+                }
+                guard
+            }
+            Kind::Candidate => {
+                let body = site.body.as_ref().ok_or("a candidate at a site without a body")?;
+                let guard = self.guard(b, i)?;
+                for &(reg, _) in body.candidates {
+                    regs.push(Reg::V(reg));
+                    vals.push(zero);
+                }
+                for reg in s.candidate_fields() {
+                    regs.push(reg);
+                    vals.push(zero);
+                }
+                guard
+            }
+        };
+        for (reg, v) in regs.into_iter().zip(vals) {
+            self.write_placed(inst, reg, v, guard);
+        }
+        Ok(())
     }
 
     /// Initializes `CS_TraceShadowRays_Checkerboard`'s depth-rejected tile-edge border words
