@@ -3339,7 +3339,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists, and neither records
     // into it nor submits it during its reset.
-    {
+    let spare = {
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.split_active = false;
         list.draw_ops = 0;
@@ -3424,14 +3424,19 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             list.state.reset_with(pipeline);
             return S_OK;
         }
+        let mut spare = false;
         if list.host.is_none() {
             list.host = spare_list(crate::queues::title_allocator_kind(list.kind));
+            spare = list.host.is_some();
         }
-    }
+        spare
+    };
     if let Some(host) = ensure_host_for_state(this) {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        host.reset();
+        // Skip the redundant second clear on a list freshly taken from the idle
+        // pool or created closed (`01-vodka d96453a` / `#4111`).
+        host.reset_for_recording(spare && spare_no_double_clear_enabled());
         crate::cardzones::own(host, crate::cardzones::START);
         // SAFETY: `ensure_host_for_state` verified `this` is non-null and live.
         unsafe { &*this.cast::<List>() }.state.reset_with(pipeline);
@@ -3439,6 +3444,22 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         crate::copystat::recorded(started);
     }
     S_OK
+}
+
+/// Default ON (`LARP_SPARE_NO_DOUBLE_CLEAR=0` disables for A/B testing).
+#[inline]
+fn spare_no_double_clear_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_SPARE_NO_DOUBLE_CLEAR").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(
+            on,
+            "list: skip second clear on freshly acquired spare host (LARP_SPARE_NO_DOUBLE_CLEAR)"
+        );
+        on
+    })
 }
 
 /// A resource barrier as titles pass it: type, flags, then a resource and
