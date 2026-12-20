@@ -32,6 +32,7 @@ mod bubbles;
 mod cardwait;
 pub(crate) mod fills_after;
 pub(crate) mod frame_arena;
+pub(crate) mod frame_compiler;
 mod heap_copies;
 pub(crate) mod line_dir;
 mod neutral;
@@ -4380,6 +4381,7 @@ fn reaper_charge_bytes(bytes: usize, obj: &(dyn std::any::Any + Send)) -> usize 
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
     frame_arena::on_fence_land(finished);
+    frame_compiler::on_fence_land(finished);
     line_dir::try_reclaim();
     let bucketed = retirebuckets::on();
     if RETIRED_LISTS_COUNT.load(Ordering::Acquire) > 0 {
@@ -24976,7 +24978,7 @@ impl Host {
             self.prepare_execute_flush();
         }
         let active_ends = coalesce_trailing_ends(
-            crate::encode::coalesce_lists(),
+            crate::encode::coalesce_lists() || frame_compiler::enabled(),
             lists.len(),
             ends,
             &jobs,
@@ -27127,8 +27129,9 @@ impl Host {
         let cardzones_on = crate::cardzones::active();
         let passthrough = prelude_passthrough();
         let parallel_preludes = !cardzones_on;
+        let fc_on = frame_compiler::enabled();
         let skip_empty_on = late && !own && crate::perf_flags::opt_skip_empty_lists() && !cardzones_on;
-        let coalesce = crate::encode::coalesce_lists();
+        let coalesce = crate::encode::coalesce_lists() || fc_on;
         let rt_buildq_on = crate::rt::buildq::mode() != crate::rt::buildq::OFF;
         let direct_trust = crate::shadow::direct_heap_trust();
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
@@ -27895,6 +27898,11 @@ impl Host {
             };
             crate::submitzones::to(crate::submitzones::Place::Execute);
             crate::watchdog::mark(crate::watchdog::SUBMIT, crate::watchdog::SUBMIT_EXEC);
+            let job_positions: Vec<usize> = if fc_on && !jobs.is_empty() {
+                jobs.iter().map(|&(p, _)| p).collect()
+            } else {
+                Vec::new()
+            };
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
                 // queues one at a time ([`Host::behind_fetch`]).
@@ -27947,6 +27955,42 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            if fc_on {
+                let mut pod_stream = frame_arena::checkout_worker_stream(0, queue as u32, this_submission);
+                {
+                    let mut w = frame_arena::PodStreamWriter::new(&mut pod_stream);
+                    for (ri, run) in runs.iter().enumerate() {
+                        run.record_submission_pod_ops(queue as u32, &mut w);
+                        let is_hard_split = ends.contains(&(ri + 1 + pre_count))
+                            || rt_at.iter().any(|&(p, _)| p == ri + 1 + pre_count)
+                            || job_positions.contains(&(ri + 1 + pre_count));
+                        if is_hard_split {
+                            w.write_sync_boundary(frame_arena::SyncBoundaryOp {
+                                fence_value: fence,
+                                queue_id: queue as u32,
+                                kind: frame_arena::SYNC_EXEC_SPLIT,
+                                flags: 0,
+                                _pad: 0,
+                            });
+                        }
+                    }
+                }
+                let logical_lists = (runs.len() + vb_meta.len() + usize::from(pre_count > 0)) as u64;
+                let physical_lists = lists.len() as u64;
+                let coalesced_lists = logical_lists.saturating_sub(physical_lists);
+                let exec_calls = (ends.len() + usize::from(lists.len() > ends.last().copied().unwrap_or(0))) as u64;
+                let sync_splits = (rt_at.len() + job_positions.len()) as u64;
+                frame_compiler::compile_submission_pod_stream(
+                    &pod_stream,
+                    logical_lists,
+                    physical_lists,
+                    coalesced_lists,
+                    exec_calls,
+                    sync_splits,
+                );
+                let _ = frame_compiler::seal_worker_stream_for_fence(pod_stream, fence);
+                frame_compiler::maybe_log_stats();
+            }
             if has_rt_work {
                 self.last_rt_touch_fence[queue].fetch_max(fence, Ordering::Release);
             }
@@ -28926,9 +28970,25 @@ impl HostList {
     /// Per-draw/dispatch opcode capture requires follow-up wiring inside
     /// `draw.rs` (`dispatch:14345`, `draw:21047`, `DrawInstanced:21616`,
     /// `DrawIndexedInstanced:21624`, Direct MDEI `:23773-23892`).
+    /// Clean `pub(crate)` zero-mutex POD recorder handle for `draw.rs` follow-up
+    /// wiring (`LARP_POD_FRAME_COMPILER=1`). Returns `None` with one relaxed load
+    /// when disabled and adds zero bytes to `HostList`.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn pod_recorder(&self, queue_id: u32) -> Option<frame_compiler::PodCommandListRecorder> {
+        if !frame_compiler::enabled() {
+            return None;
+        }
+        Some(frame_compiler::PodCommandListRecorder::begin(
+            0,
+            queue_id,
+            self.id.load(Ordering::Relaxed),
+        ))
+    }
+
     #[allow(dead_code)]
     pub(crate) fn record_submission_pod_ops(&self, queue_id: u32, writer: &mut frame_arena::PodStreamWriter<'_>) {
-        if !frame_arena::frame_compiler_enabled() {
+        if !frame_arena::frame_compiler_enabled() && !frame_compiler::enabled() {
             return;
         }
         if self.repeat().syncs || self.has_rt_wait.load(Ordering::Relaxed) {
