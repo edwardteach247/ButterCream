@@ -1,0 +1,610 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Adapted from `46-ravana` (`523f11e7`, Sandakelum Senevirathna, GPL-3.0-or-later).
+//! Native Rust surgical recompilations of three hot retail 1.0.2.1 title jobs
+//! (`game_scarlett_master.exe`; sphere choice `+0x54c03e0` is already replaced by
+//! `spatial::vic_SpatialRadiusCullAvx2` in [`super::spatial`]):
+//!
+//! - `find` (`+0x0047dc0`, 283 call sites): open-addressed key lookup / run index.
+//! - `empty` (`+0x55ae100`): AVX2 16-buckets-at-once bucket table empty onto free list.
+//! - `release` (`+0x4e53ad0`): AVX2 256-jobs-at-a-time 7-plane job-graph dependant release.
+//!
+//! Every entry checks exact retail 1.0.2.1 prologue bytes before patching; AVX2
+//! replacements are additionally gated on runtime `is_x86_feature_detected!("avx2")`.
+
+use super::{FunctionTarget, RecompStatus};
+
+pub const FIND_KEY_INDEX_RVA: usize = 0x004_7dc0;
+pub const EMPTY_BUCKET_TABLE_RVA: usize = 0x55a_e100;
+pub const RELEASE_DEPENDANTS_RVA: usize = 0x4e5_3ad0;
+
+pub(crate) const FIND_KEY_INDEX_PROLOGUE: &[u8] = &[0x56, 0x83, 0x79, 0x1c, 0x00];
+pub(crate) const EMPTY_BUCKET_TABLE_PROLOGUE: &[u8] =
+    &[0x56, 0x48, 0x8b, 0x81, 0x10, 0x00, 0x0f, 0x00];
+pub(crate) const RELEASE_DEPENDANTS_PROLOGUE: &[u8] = &[
+    0x48, 0x0f, 0xbf, 0xc2, 0x48, 0xc7, 0xc2, 0xe0, 0xfd, 0xff, 0xff,
+];
+
+#[inline(always)]
+unsafe fn read_u16(at: usize) -> u16 {
+    // SAFETY: caller guarantees `at` is readable for 2 bytes.
+    unsafe { std::ptr::with_exposed_provenance::<u16>(at).read_unaligned() }
+}
+
+#[inline(always)]
+unsafe fn read_u32(at: usize) -> u32 {
+    // SAFETY: caller guarantees `at` is readable for 4 bytes.
+    unsafe { std::ptr::with_exposed_provenance::<u32>(at).read_unaligned() }
+}
+
+#[inline(always)]
+unsafe fn read_usize(at: usize) -> usize {
+    // SAFETY: caller guarantees `at` is readable for `size_of::<usize>()` bytes.
+    unsafe { std::ptr::with_exposed_provenance::<usize>(at).read_unaligned() }
+}
+
+#[inline(always)]
+unsafe fn write_u8(at: usize, value: u8) {
+    // SAFETY: caller guarantees `at` is writable for 1 byte.
+    unsafe { std::ptr::with_exposed_provenance_mut::<u8>(at).write(value) };
+}
+
+#[inline(always)]
+unsafe fn write_u32(at: usize, value: u32) {
+    // SAFETY: caller guarantees `at` is writable for 4 bytes.
+    unsafe { std::ptr::with_exposed_provenance_mut::<u32>(at).write_unaligned(value) };
+}
+
+#[inline(always)]
+unsafe fn write_usize(at: usize, value: usize) {
+    // SAFETY: caller guarantees `at` is writable for `size_of::<usize>()` bytes.
+    unsafe { std::ptr::with_exposed_provenance_mut::<usize>(at).write_unaligned(value) };
+}
+
+// -----------------------------------------------------------------------------
+// 1. Key index lookup (`+0x0047dc0`, 283 call sites)
+// -----------------------------------------------------------------------------
+
+const IDX_CAPACITY_AT: usize = 0x18;
+const IDX_ENTRIES_AT: usize = 0x1c;
+const IDX_PAIRS_AT: usize = 0x20;
+const IDX_ITEM_AT: usize = 0x28;
+const IDX_RUN_AT: usize = 0x6c;
+const IDX_ITEM_KEY_AT: usize = 0x1c;
+const IDX_PAIR_BYTES: usize = 8;
+const IDX_PLACE_AT: usize = 4;
+const IDX_EMPTY: u32 = u32::MAX;
+
+/// Replacement for `find(index, key, found) -> bool` (`+0x0047dc0`): returns 1
+/// in `eax` and writes the slot to `found`, else 0 with `found` untouched.
+///
+/// # Safety
+/// Matches the title's ABI contract: `index` is a valid index whose hash table
+/// (when `entries != 0`) contains at least one `u32::MAX` sentinel slot, and
+/// `found` points to 4 writable bytes.
+pub(crate) unsafe extern "system" fn find_key_index(index: usize, key: u32, found: usize) -> u32 {
+    let place = if unsafe { read_u32(index + IDX_ENTRIES_AT) } == 0 {
+        let run = u32::from(unsafe { read_u16(index + IDX_RUN_AT) });
+        if key < run {
+            Some(key)
+        } else if run == 1 {
+            let item = unsafe { read_usize(index + IDX_ITEM_AT) };
+            (unsafe { read_u32(item + IDX_ITEM_KEY_AT) } == key).then_some(0)
+        } else {
+            None
+        }
+    } else {
+        let capacity = unsafe { read_u32(index + IDX_CAPACITY_AT) };
+        if key == IDX_EMPTY || capacity == 0 || !capacity.is_power_of_two() {
+            None
+        } else {
+            let mask = capacity - 1;
+            let pairs = unsafe { read_usize(index + IDX_PAIRS_AT) };
+            let mut at = key & mask;
+            let mut hit = None;
+            for _ in 0..capacity {
+                let pair = pairs + (at as usize) * IDX_PAIR_BYTES;
+                let held = unsafe { read_u32(pair) };
+                if held == key {
+                    hit = Some(unsafe { read_u32(pair + IDX_PLACE_AT) });
+                    break;
+                }
+                if held == IDX_EMPTY {
+                    break;
+                }
+                at = (at + 1) & mask;
+            }
+            hit
+        }
+    };
+    let Some(place) = place else {
+        return 0;
+    };
+    unsafe { write_u32(found, place) };
+    1
+}
+
+// -----------------------------------------------------------------------------
+// 2. Bucket table empty onto free list (`+0x55ae100`, AVX2 16 buckets/step)
+// -----------------------------------------------------------------------------
+
+const BKT_TABLE_AT: usize = 0xf_0010;
+const BKT_MARK_AT: usize = 0xf_001c;
+const BKT_MARK: u32 = 0x3000;
+const BKT_BUCKETS_AT: usize = 0;
+const BKT_COUNT_AT: usize = 8;
+const BKT_NODES_AT: usize = 0x10;
+const BKT_FREE_AT: usize = 0x28;
+const BKT_FREE_LINK_AT: usize = 0;
+const BKT_CHAIN_LINK_AT: usize = 0x20;
+const BKT_BYTES: usize = 8;
+const BKT_GROUP: usize = 16;
+
+#[derive(Clone, Copy)]
+struct FreeList {
+    head: usize,
+    left: u32,
+}
+
+impl FreeList {
+    #[inline(always)]
+    unsafe fn take(&mut self, bucket: usize) {
+        let mut node = unsafe { read_usize(bucket) };
+        while node != 0 {
+            let next = unsafe { read_usize(node + BKT_CHAIN_LINK_AT) };
+            unsafe { write_usize(node + BKT_FREE_LINK_AT, self.head) };
+            self.head = node;
+            self.left = self.left.wrapping_sub(1);
+            node = next;
+        }
+        unsafe { write_usize(bucket, 0) };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn held_mask_16(at: usize) -> u32 {
+    use std::arch::x86_64::{
+        _mm256_castsi256_pd, _mm256_cmpeq_epi64, _mm256_loadu_si256, _mm256_movemask_pd,
+        _mm256_setzero_si256,
+    };
+    let zero = _mm256_setzero_si256();
+    let mut mask = 0u32;
+    for q in 0..(BKT_GROUP / 4) {
+        // SAFETY: caller guarantees 128 readable bytes starting at `at`.
+        let v = unsafe {
+            _mm256_loadu_si256(std::ptr::with_exposed_provenance(at + q * 4 * BKT_BYTES))
+        };
+        let eq = _mm256_cmpeq_epi64(v, zero);
+        let nulls = _mm256_movemask_pd(_mm256_castsi256_pd(eq)).cast_unsigned();
+        mask |= (!nulls & 0xF) << (q * 4);
+    }
+    mask
+}
+
+/// Replacement for `empty(owner) -> table` (`+0x55ae100`), scanning 16 buckets
+/// per step with AVX2 and only writing non-null buckets back to zero.
+///
+/// # Safety
+/// Requires AVX2 support and exclusive access to `owner`'s bucket table and nodes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe extern "system" fn empty_bucket_table_avx2(owner: usize) -> usize {
+    let table = unsafe { read_usize(owner + BKT_TABLE_AT) };
+    let count = unsafe { read_u32(table + BKT_COUNT_AT) } as usize;
+    let left = unsafe { read_u32(table + BKT_NODES_AT) };
+    if left != 0 && count != 0 {
+        let first = unsafe { read_usize(table + BKT_BUCKETS_AT) };
+        let head = unsafe { read_usize(table + BKT_FREE_AT) };
+        let mut free = FreeList { head, left };
+        let mut at = 0usize;
+        while free.left != 0 && count - at >= BKT_GROUP {
+            let mut held = unsafe { held_mask_16(first + at * BKT_BYTES) };
+            while held != 0 && free.left != 0 {
+                let bucket = at + held.trailing_zeros() as usize;
+                held &= held - 1;
+                unsafe { free.take(first + bucket * BKT_BYTES) };
+            }
+            at += BKT_GROUP;
+        }
+        while free.left != 0 && at < count {
+            let bucket = first + at * BKT_BYTES;
+            if unsafe { read_usize(bucket) } != 0 {
+                unsafe { free.take(bucket) };
+            }
+            at += 1;
+        }
+        unsafe { write_usize(table + BKT_FREE_AT, free.head) };
+    }
+    unsafe { write_u32(table + BKT_NODES_AT, 0) };
+    unsafe { write_u32(owner + BKT_MARK_AT, BKT_MARK) };
+    table
+}
+
+// -----------------------------------------------------------------------------
+// 3. Job-graph dependants' release (`+0x4e53ad0`, AVX2 256 jobs/step)
+// -----------------------------------------------------------------------------
+
+const JG_ROWS_AT: usize = 0x1aa0;
+const JG_PLANES_AT: usize = 0x310;
+const JG_PLANE_BYTES: usize = 0x220;
+const JG_COUNT_PLANES: usize = 7;
+const JG_RELEASED_AT: usize = 0x1850;
+const JG_WIDE: usize = 32;
+const JG_HALF: usize = 16;
+
+#[inline(always)]
+fn job_index(job: u32) -> usize {
+    let [lo, hi, ..] = job.to_le_bytes();
+    i32::from(i16::from_le_bytes([lo, hi])).cast_unsigned() as usize
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn lower_chunk<const HALVED: bool>(row: usize, planes: usize) {
+    use std::arch::x86_64::{
+        __m256i, _mm_loadu_si128, _mm_storeu_si128, _mm256_andnot_si256,
+        _mm256_castsi256_si128, _mm256_loadu_si256, _mm256_or_si256, _mm256_setzero_si256,
+        _mm256_storeu_si256, _mm256_xor_si256, _mm256_zextsi128_si256,
+    };
+    let load = |addr: usize| -> __m256i {
+        if HALVED {
+            // SAFETY: caller guarantees 16 readable bytes at `addr`.
+            _mm256_zextsi128_si256(unsafe { _mm_loadu_si128(std::ptr::with_exposed_provenance(addr)) })
+        } else {
+            // SAFETY: caller guarantees 32 readable bytes at `addr`.
+            unsafe { _mm256_loadu_si256(std::ptr::with_exposed_provenance(addr)) }
+        }
+    };
+    let store = |addr: usize, v: __m256i| {
+        if HALVED {
+            // SAFETY: caller guarantees 16 writable bytes at `addr`.
+            unsafe {
+                _mm_storeu_si128(
+                    std::ptr::with_exposed_provenance_mut(addr),
+                    _mm256_castsi256_si128(v),
+                );
+            }
+        } else {
+            // SAFETY: caller guarantees 32 writable bytes at `addr`.
+            unsafe { _mm256_storeu_si256(std::ptr::with_exposed_provenance_mut(addr), v) };
+        }
+    };
+
+    let mut borrow = load(row);
+    let mut waiting = _mm256_setzero_si256();
+    for bit in 0..JG_COUNT_PLANES {
+        let addr = planes + bit * JG_PLANE_BYTES;
+        let bits = load(addr);
+        let next = _mm256_xor_si256(bits, borrow);
+        borrow = _mm256_andnot_si256(bits, borrow);
+        waiting = _mm256_or_si256(waiting, next);
+        store(addr, next);
+    }
+    store(planes + JG_COUNT_PLANES * JG_PLANE_BYTES, waiting);
+}
+
+/// Replacement for `release(graph, job)` (`+0x4e53ad0`), decrementing all 7
+/// bit-sliced count planes modulo 128 in 256-job AVX2 chunks (with 16-byte
+/// peeled ends when `planes` is 16-byte offset from 32-byte alignment).
+///
+/// # Safety
+/// Requires AVX2 support and exclusive access to `graph`'s planes for the call.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe extern "system" fn release_dependants_avx2(graph: usize, job: u32) {
+    let rows = unsafe { read_usize(graph + JG_ROWS_AT) };
+    let row = rows.wrapping_add(job_index(job) * JG_PLANE_BYTES);
+    let planes = graph + JG_PLANES_AT;
+    let head = planes & JG_HALF;
+    if head != 0 {
+        unsafe { lower_chunk::<true>(row, planes) };
+    }
+    for at in (head..(JG_PLANE_BYTES - head)).step_by(JG_WIDE) {
+        unsafe { lower_chunk::<false>(row.wrapping_add(at), planes + at) };
+    }
+    if head != 0 {
+        let at = JG_PLANE_BYTES - JG_HALF;
+        unsafe { lower_chunk::<true>(row.wrapping_add(at), planes + at) };
+    }
+    unsafe { write_u8(graph + JG_RELEASED_AT, 1) };
+}
+
+#[cfg(windows)]
+pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
+    let mut targets = Vec::with_capacity(3);
+    targets.push(FunctionTarget {
+        name: "TITLE_FindKeyIndex",
+        offset: FIND_KEY_INDEX_RVA,
+        prologue: FIND_KEY_INDEX_PROLOGUE,
+        replacement: find_key_index as *const () as usize,
+    });
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        targets.push(FunctionTarget {
+            name: "TITLE_EmptyBucketTableAvx2",
+            offset: EMPTY_BUCKET_TABLE_RVA,
+            prologue: EMPTY_BUCKET_TABLE_PROLOGUE,
+            replacement: empty_bucket_table_avx2 as *const () as usize,
+        });
+        targets.push(FunctionTarget {
+            name: "TITLE_ReleaseDependantsAvx2",
+            offset: RELEASE_DEPENDANTS_RVA,
+            prologue: RELEASE_DEPENDANTS_PROLOGUE,
+            replacement: release_dependants_avx2 as *const () as usize,
+        });
+    } else {
+        tracing::info!("surgical recomp [title_jobs]: AVX2 absent; keeping stock empty/release");
+    }
+
+    let mut replaced = 0usize;
+    for t in &targets {
+        match unsafe { super::install_detour(base, size, pool, t) } {
+            RecompStatus::Done => {
+                replaced += 1;
+                tracing::info!(
+                    func = t.name,
+                    offset = format_args!("{:#x}", t.offset),
+                    "surgical recomp [title_jobs]: replaced"
+                );
+            }
+            RecompStatus::Differs => {
+                tracing::warn!(
+                    func = t.name,
+                    offset = format_args!("{:#x}", t.offset),
+                    "surgical recomp [title_jobs]: prologue differs, skipped"
+                );
+            }
+            RecompStatus::Failed(why) => {
+                tracing::warn!(
+                    func = t.name,
+                    offset = format_args!("{:#x}", t.offset),
+                    why,
+                    "surgical recomp [title_jobs]: detour install failed"
+                );
+            }
+        }
+    }
+    replaced
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn next_u64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    #[test]
+    fn find_key_index_matches_run_and_open_addressing_models() {
+        let mut idx = vec![0u8; 0x80];
+        let mut item = vec![0u8; 0x24];
+        let mut out = 0xdead_beefu32;
+
+        // Run of 5 entries (entries == 0).
+        unsafe {
+            write_u32(idx.as_mut_ptr() as usize + IDX_ENTRIES_AT, 0);
+            *(idx.as_mut_ptr().add(IDX_RUN_AT) as *mut u16) = 5;
+            assert_eq!(find_key_index(idx.as_ptr() as usize, 3, &raw mut out as usize), 1);
+            assert_eq!(out, 3);
+            out = 0xdead_beef;
+            assert_eq!(find_key_index(idx.as_ptr() as usize, 5, &raw mut out as usize), 0);
+            assert_eq!(out, 0xdead_beef);
+
+            // Run of 1 falls back to item key at +0x1C -> place 0.
+            *(idx.as_mut_ptr().add(IDX_RUN_AT) as *mut u16) = 1;
+            write_usize(idx.as_mut_ptr() as usize + IDX_ITEM_AT, item.as_ptr() as usize);
+            write_u32(item.as_mut_ptr() as usize + IDX_ITEM_KEY_AT, 0x1234_5678);
+            assert_eq!(find_key_index(idx.as_ptr() as usize, 0x1234_5678, &raw mut out as usize), 1);
+            assert_eq!(out, 0);
+            assert_eq!(find_key_index(idx.as_ptr() as usize, 99, &raw mut out as usize), 0);
+
+            // Open-addressed table with wraparound and sentinel.
+            let cap = 16usize;
+            let mut pairs = vec![u32::MAX; cap * 2];
+            pairs[15 * 2] = 15;
+            pairs[15 * 2 + 1] = 101;
+            pairs[0] = 31; // collides at slot 15, wraps to slot 0
+            pairs[1] = 202;
+            write_u32(idx.as_mut_ptr() as usize + IDX_ENTRIES_AT, 2);
+            write_u32(idx.as_mut_ptr() as usize + IDX_CAPACITY_AT, cap as u32);
+            write_usize(idx.as_mut_ptr() as usize + IDX_PAIRS_AT, pairs.as_ptr() as usize);
+
+            assert_eq!(find_key_index(idx.as_ptr() as usize, 31, &raw mut out as usize), 1);
+            assert_eq!(out, 202);
+            assert_eq!(find_key_index(idx.as_ptr() as usize, u32::MAX, &raw mut out as usize), 0);
+            assert_eq!(find_key_index(idx.as_ptr() as usize, 47, &raw mut out as usize), 0);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn empty_bucket_table_avx2_matches_scalar_reference() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        #[repr(align(32))]
+        struct Owner(Vec<u8>);
+        let mut seed = 0x51a0_c0de_1234_5678u64;
+        for &count in &[0usize, 1, 15, 16, 17, 63, 64, 65, 257] {
+            for case in 0..8 {
+                let nodes_cap = (count + 8).max(16);
+                let mut nodes_a = vec![0u64; nodes_cap * 6]; // 48B per node
+                let mut nodes_b = vec![0u64; nodes_cap * 6];
+                let mut buckets_a = vec![0usize; count];
+                let mut buckets_b = vec![0usize; count];
+                let mut next_node = 0usize;
+                let mut total_nodes = 0u32;
+                for b in 0..count {
+                    if (next_u64(&mut seed) % 3) == 0 && next_node < nodes_cap {
+                        let chain_len = ((next_u64(&mut seed) % 3) + 1) as usize;
+                        let mut head_a = 0usize;
+                        let mut head_b = 0usize;
+                        for _ in 0..chain_len {
+                            if next_node >= nodes_cap {
+                                break;
+                            }
+                            let idx = next_node;
+                            next_node += 1;
+                            let ptr_a = unsafe { nodes_a.as_mut_ptr().add(idx * 6) } as usize;
+                            let ptr_b = unsafe { nodes_b.as_mut_ptr().add(idx * 6) } as usize;
+                            unsafe {
+                                write_usize(ptr_a + BKT_CHAIN_LINK_AT, head_a);
+                                write_usize(ptr_b + BKT_CHAIN_LINK_AT, head_b);
+                            }
+                            head_a = ptr_a;
+                            head_b = ptr_b;
+                            total_nodes += 1;
+                        }
+                        buckets_a[b] = head_a;
+                        buckets_b[b] = head_b;
+                    }
+                }
+                let initial_left = if case == 0 {
+                    total_nodes.saturating_sub(1) // tests wrapping/early stop
+                } else {
+                    total_nodes
+                };
+
+                let mut table_a = vec![0u8; 0x40];
+                let mut table_b = vec![0u8; 0x40];
+                let mut owner_a = Owner(vec![0u8; BKT_TABLE_AT + 0x40]);
+                let mut owner_b = Owner(vec![0u8; BKT_TABLE_AT + 0x40]);
+                unsafe {
+                    write_usize(table_a.as_mut_ptr() as usize + BKT_BUCKETS_AT, buckets_a.as_ptr() as usize);
+                    write_u32(table_a.as_mut_ptr() as usize + BKT_COUNT_AT, count as u32);
+                    write_u32(table_a.as_mut_ptr() as usize + BKT_NODES_AT, initial_left);
+                    write_usize(table_a.as_mut_ptr() as usize + BKT_FREE_AT, 0);
+
+                    write_usize(table_b.as_mut_ptr() as usize + BKT_BUCKETS_AT, buckets_b.as_ptr() as usize);
+                    write_u32(table_b.as_mut_ptr() as usize + BKT_COUNT_AT, count as u32);
+                    write_u32(table_b.as_mut_ptr() as usize + BKT_NODES_AT, initial_left);
+                    write_usize(table_b.as_mut_ptr() as usize + BKT_FREE_AT, 0);
+
+                    write_usize(owner_a.0.as_mut_ptr() as usize + BKT_TABLE_AT, table_a.as_ptr() as usize);
+                    write_usize(owner_b.0.as_mut_ptr() as usize + BKT_TABLE_AT, table_b.as_ptr() as usize);
+
+                    // Scalar reference on `a`.
+                    let mut free_a = FreeList { head: 0, left: initial_left };
+                    for b in 0..count {
+                        if free_a.left == 0 {
+                            break;
+                        }
+                        if buckets_a[b] != 0 {
+                            free_a.take(buckets_a.as_mut_ptr().add(b) as usize);
+                        }
+                    }
+                    write_usize(table_a.as_mut_ptr() as usize + BKT_FREE_AT, free_a.head);
+                    write_u32(table_a.as_mut_ptr() as usize + BKT_NODES_AT, 0);
+                    write_u32(owner_a.0.as_mut_ptr() as usize + BKT_MARK_AT, BKT_MARK);
+
+                    // AVX2 implementation on `b`.
+                    let ret = empty_bucket_table_avx2(owner_b.0.as_mut_ptr() as usize);
+                    assert_eq!(ret, table_b.as_ptr() as usize);
+
+                    // Compare freed node sequences by index offset.
+                    let walk = |mut head: usize, base: usize| {
+                        let mut out = Vec::new();
+                        while head != 0 {
+                            out.push((head - base) / 48);
+                            head = read_usize(head + BKT_FREE_LINK_AT);
+                        }
+                        out
+                    };
+                    assert_eq!(
+                        walk(read_usize(table_a.as_ptr() as usize + BKT_FREE_AT), nodes_a.as_ptr() as usize),
+                        walk(read_usize(table_b.as_ptr() as usize + BKT_FREE_AT), nodes_b.as_ptr() as usize)
+                    );
+                    assert_eq!(read_u32(table_b.as_ptr() as usize + BKT_NODES_AT), 0);
+                    assert_eq!(read_u32(owner_b.0.as_ptr() as usize + BKT_MARK_AT), BKT_MARK);
+                    assert_eq!(
+                        buckets_a.iter().map(|&p| p == 0).collect::<Vec<_>>(),
+                        buckets_b.iter().map(|&p| p == 0).collect::<Vec<_>>(),
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn release_dependants_avx2_matches_scalar_both_alignments() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        #[repr(align(32))]
+        struct Buf([u8; 0x2000]);
+        let mut seed = 0xcafe_babe_9876_5432u64;
+        for &offset in &[0usize, 16usize] {
+            let mut graph_buf = Buf([0u8; 0x2000]);
+            let graph = unsafe { graph_buf.0.as_mut_ptr().add(offset) } as usize;
+            let mut rows = vec![0u8; JG_PLANE_BYTES * 3];
+            for b in &mut rows {
+                *b = next_u64(&mut seed) as u8;
+            }
+            let mut expected = vec![0u8; 8 * JG_PLANE_BYTES];
+            for b in &mut expected {
+                *b = next_u64(&mut seed) as u8;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    expected.as_ptr(),
+                    std::ptr::with_exposed_provenance_mut(graph + JG_PLANES_AT),
+                    expected.len(),
+                );
+                write_usize(graph + JG_ROWS_AT, rows.as_ptr() as usize);
+                write_u8(graph + JG_RELEASED_AT, 0);
+
+                // Scalar reference for job 2.
+                let row = &rows[(2 * JG_PLANE_BYTES)..(3 * JG_PLANE_BYTES)];
+                for byte_i in 0..JG_PLANE_BYTES {
+                    for bit_i in 0..8u8 {
+                        let mask = 1u8 << bit_i;
+                        if row[byte_i] & mask != 0 {
+                            let mut val = 0u8;
+                            for p in 0..JG_COUNT_PLANES {
+                                if expected[p * JG_PLANE_BYTES + byte_i] & mask != 0 {
+                                    val |= 1u8 << p;
+                                }
+                            }
+                            val = val.wrapping_sub(1) & 0x7f;
+                            for p in 0..JG_COUNT_PLANES {
+                                let dst = &mut expected[p * JG_PLANE_BYTES + byte_i];
+                                if (val >> p) & 1 != 0 {
+                                    *dst |= mask;
+                                } else {
+                                    *dst &= !mask;
+                                }
+                            }
+                        }
+                        let mut any = false;
+                        for p in 0..JG_COUNT_PLANES {
+                            if expected[p * JG_PLANE_BYTES + byte_i] & mask != 0 {
+                                any = true;
+                            }
+                        }
+                        let dst = &mut expected[JG_COUNT_PLANES * JG_PLANE_BYTES + byte_i];
+                        if any {
+                            *dst |= mask;
+                        } else {
+                            *dst &= !mask;
+                        }
+                    }
+                }
+
+                release_dependants_avx2(graph, 2);
+                let got = std::slice::from_raw_parts(
+                    std::ptr::with_exposed_provenance::<u8>(graph + JG_PLANES_AT),
+                    expected.len(),
+                );
+                assert_eq!(got, expected.as_slice(), "offset={offset}");
+                assert_eq!(std::ptr::with_exposed_provenance::<u8>(graph + JG_RELEASED_AT).read(), 1);
+            }
+        }
+    }
+}

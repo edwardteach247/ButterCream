@@ -2583,6 +2583,7 @@ pub fn landed(into: Destination, ok: bool) {
     };
     // SAFETY: every byte of it has landed.
     let bytes = unsafe { b.memory.bytes() };
+    let hitch_started = crate::hitch::enabled().then(std::time::Instant::now);
     let (id, d, shape, new, origin, painted) = match work {
         Work::Check(check, image) => {
             let image = shifted_image(image);
@@ -2609,6 +2610,12 @@ pub fn landed(into: Destination, ok: bool) {
             (id, d, shape, new, origin, painted)
         }
     };
+    if let Some(started) = hitch_started {
+        crate::hitch::record_dstorage_phase(
+            crate::hitch::DstoragePhase::MipsLanded,
+            started.elapsed().as_micros() as u64,
+        );
+    }
     if d.misplaced {
         let (offset, size) = (b.offset, b.memory.len);
         premise(PLACE, || {
@@ -2883,6 +2890,20 @@ fn relocated(
 /// into cached memory, then stream the same rows into the upload footprint.
 /// The existing CPU image represents one plane only; volumes and incompatible
 /// footprints fall back to the regular detile path.
+fn mip0_detile_once_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_MIP0_DETILE_ONCE")
+                .ok()
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
 fn cpu_mip0(
     layout: &larp_formats::texture::Layout,
     tiled: &[u8],
@@ -3122,9 +3143,10 @@ fn detile(
             parts.iter().filter(|p| p.1 == slice).collect();
         let mut cpu_image = None;
         let mut detile_parts = Vec::with_capacity(these.len());
+        let detile_once = mip0_detile_once_enabled();
         for &&(level, _, _, footprint, rows, row_bytes, n) in &these {
             let part = crate::texture::Part { mip: level - shift, slice: in_layout, footprint, rows };
-            if cpu && level == 0 && shift == 0 {
+            if detile_once && cpu && level == 0 && shift == 0 {
                 // SAFETY: `upload_memory(total)` reserves `n` disjoint bytes at `footprint.Offset`.
                 let upload = unsafe {
                     std::slice::from_raw_parts_mut(data.add(footprint.Offset as usize).cast(), n as usize)
