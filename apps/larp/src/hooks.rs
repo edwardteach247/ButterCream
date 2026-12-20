@@ -2834,6 +2834,47 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
 static OWN_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
 static OWN_RESOLVE_SIZE: AtomicUsize = AtomicUsize::new(0);
 
+#[path = "constant_heap.rs"]
+pub mod constant_heap;
+
+/// Title upscaler tile grid (matches `larp_gpu::dlss::GRID`).
+const OWN_SIZE_GRID: i32 = 16;
+
+/// Rounds one side of the title's own upscaler render size up to the 16-pixel
+/// grid without exceeding `output` or shrinking below `asked` (`W14A-15`,
+/// `37-legend 117c06e`; fixes GI Ultra right-edge water mask dots at 1440p).
+pub(crate) fn own_side_on_grid(asked: i32, output: i32) -> i32 {
+    if output <= 0 || asked <= 0 {
+        return asked;
+    }
+    let up = asked.saturating_add(OWN_SIZE_GRID - 1) / OWN_SIZE_GRID * OWN_SIZE_GRID;
+    up.min(output).max(asked)
+}
+
+fn own_size_on_grid(
+    original: &AtomicUsize,
+    own: usize,
+    width: *mut i32,
+    height: *mut i32,
+    out_width: i32,
+    out_height: i32,
+) -> usize {
+    type Original = extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> usize;
+    // SAFETY: stored by `detour` before title threads run.
+    let original: Original = unsafe { std::mem::transmute(original.load(Ordering::Acquire)) };
+    let res = original(own, width, height, out_width, out_height);
+    // SAFETY: both output pointers were just written by `original`.
+    unsafe {
+        if !width.is_null() {
+            width.write(own_side_on_grid(width.read(), out_width));
+        }
+        if !height.is_null() {
+            height.write(own_side_on_grid(height.read(), out_height));
+        }
+    }
+    res
+}
+
 /// Checks that every target function's entry bytes still match before patching
 /// any of them (`02-larpcity #5288`).
 fn first_other_code<'a>(base: usize, fns: &[&'a larp_game::hooks::Function]) -> Option<&'a larp_game::hooks::Function> {
@@ -2850,20 +2891,8 @@ extern "system" fn own_render_size(
     height: *mut i32,
     out_width: i32,
     out_height: i32,
-) -> i32 {
-    type Original = extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32;
-    // SAFETY: stored by `detour` before title threads run.
-    let original: Original = unsafe { std::mem::transmute(OWN_RENDER_SIZE.load(Ordering::Acquire)) };
-    let res = original(this, width, height, out_width, out_height);
-    if let Some(((rw, rh), _)) = larp_hle::dlss::own_sizes(out_width, out_height) {
-        // SAFETY: output pointers just written by `original`.
-        unsafe {
-            width.write(rw);
-            height.write(rh);
-        }
-        return rh;
-    }
-    res
+) -> usize {
+    own_size_on_grid(&OWN_RENDER_SIZE, this, width, height, out_width, out_height)
 }
 
 extern "system" fn own_resolve_size(
@@ -2872,41 +2901,28 @@ extern "system" fn own_resolve_size(
     height: *mut i32,
     out_width: i32,
     out_height: i32,
-) -> i32 {
-    type Original = extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32;
-    // SAFETY: stored by `detour` before title threads run.
-    let original: Original = unsafe { std::mem::transmute(OWN_RESOLVE_SIZE.load(Ordering::Acquire)) };
-    let res = original(this, width, height, out_width, out_height);
-    if let Some((_, (ew, eh))) = larp_hle::dlss::own_sizes(out_width, out_height) {
-        // SAFETY: output pointers just written by `original`.
-        unsafe {
-            width.write(ew);
-            height.write(eh);
-        }
-        return eh;
-    }
-    res
+) -> usize {
+    own_size_on_grid(&OWN_RESOLVE_SIZE, this, width, height, out_width, out_height)
 }
 
-fn hook_own_upscaler_sizes(base: usize, mode: &larp_game::hooks::UpscalerMode) {
-    if let Some(bad) = first_other_code(base, &[&mode.own_render_size, &mode.own_resolve_size]) {
+/// Detours the title's own upscaler render/max size functions to keep its
+/// native 2/3 result (never forcing 1/1 — avoids `#6755`) rounded up to the
+/// 16-pixel grid (`W14A-15`, `37-legend 117c06e`). `LARP_OWN_SIZE_GRID=0` disables.
+pub fn own_sizes_on_grid(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool {
+    if !env_on_unless_zero("LARP_OWN_SIZE_GRID") {
+        tracing::info!("upscaler: own render size 16-px rounding disabled (LARP_OWN_SIZE_GRID=0)");
+        return false;
+    }
+    if let Some(bad) = first_other_code(base, &[&mode.own_resolve_size, &mode.own_render_size]) {
         tracing::warn!(
             rva = format_args!("{:#x}", bad.rva),
-            "upscaler: own render/resolve size bytes differ; F10 render scale with upscaler off skipped"
+            "upscaler: own render/max size bytes differ; 16-px grid rounding skipped"
         );
-        return;
+        return false;
     }
-    // SAFETY: both prologues verified atomically before patching; no title thread runs yet.
-    let r1 = unsafe {
-        larp_loader::detour(
-            base + mode.own_render_size.rva,
-            mode.own_render_size.entry,
-            mode.own_render_size.rip_relative,
-            own_render_size as *const () as usize,
-            &OWN_RENDER_SIZE,
-        )
-    };
-    let r2 = unsafe {
+    // Install max/resolve size first so render size can never exceed targets.
+    // SAFETY: both prologues verified before patching; no title thread runs yet.
+    if let Err(e) = unsafe {
         larp_loader::detour(
             base + mode.own_resolve_size.rva,
             mode.own_resolve_size.entry,
@@ -2914,15 +2930,28 @@ fn hook_own_upscaler_sizes(base: usize, mode: &larp_game::hooks::UpscalerMode) {
             own_resolve_size as *const () as usize,
             &OWN_RESOLVE_SIZE,
         )
-    };
-    match (r1, r2) {
-        (Ok(()), Ok(())) => tracing::debug!(
-            "hook: own upscaler render/resolve size at title+{:#x}/{:#x} (#5288 render scale with upscaler off)",
-            mode.own_render_size.rva,
-            mode.own_resolve_size.rva
-        ),
-        (e1, e2) => tracing::warn!(?e1, ?e2, "upscaler: own render/resolve size hook partial/failed"),
+    } {
+        tracing::warn!(error = %e, "upscaler: own max/resolve size hook failed; grid rounding skipped");
+        return false;
     }
+    if let Err(e) = unsafe {
+        larp_loader::detour(
+            base + mode.own_render_size.rva,
+            mode.own_render_size.entry,
+            mode.own_render_size.rip_relative,
+            own_render_size as *const () as usize,
+            &OWN_RENDER_SIZE,
+        )
+    } {
+        tracing::warn!(error = %e, "upscaler: own render size hook failed");
+        return false;
+    }
+    tracing::info!(
+        "hook: own upscaler sizes rounded to 16-px grid at title+{:#x}/{:#x} (LARP_OWN_SIZE_GRID=0 disables)",
+        mode.own_render_size.rva,
+        mode.own_resolve_size.rva
+    );
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2958,9 +2987,8 @@ fn place_upscaler_mode<E>(
 /// title runs.
 pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool {
     UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
-    // W8A-2 (#6755): Do not install `hook_own_upscaler_sizes` — crashes 4/4 on startup
-    // when Upscaler=Off at 100% scale.
-    let _ = (hook_own_upscaler_sizes as fn(usize, &larp_game::hooks::UpscalerMode),);
+    // W8A-2 (#6755): never force 1/1 render scale here; `own_sizes_on_grid`
+    // (called from `run::dlss`) only rounds the title's own 2/3 result to 16 px.
     let placed = place_upscaler_mode(
         base,
         mode,
@@ -3531,13 +3559,6 @@ pub fn fw_pool_guard(blake3_hex: &str, base: usize, image_size: usize) {
             "hook: fwPool race guard detour failed"
         ),
     }
-    // TODO(integrate): move call sites to apps/larp/src/run.rs
-    frame_batch_take(blake3_hex, base);
-    vtable_guard(blake3_hex, base, image_size);
-    underwater_glass(blake3_hex, base);
-    phone_exposure(blake3_hex, base);
-    hdr_calibration_delay(blake3_hex, base);
-    weather_cycle_day0(blake3_hex, base);
 }
 
 fn env_on_unless_zero(name: &str) -> bool {
@@ -5241,5 +5262,39 @@ mod fence_wait_tests {
         assert_eq!(u64::from_le_bytes(stub[36..44].try_into().unwrap()), 0x99AA_BBCC_DDEE_FF00);
         assert_eq!(stub[24], 0xC3);
         assert_eq!(&stub[30..36], &[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn own_sizes_round_up_to_16_px_grid_preserving_return_value() {
+        use std::sync::atomic::AtomicUsize;
+        use super::{OWN_SIZE_GRID, own_side_on_grid, own_size_on_grid};
+        extern "system" fn two_thirds(own: usize, w: *mut i32, h: *mut i32, out_w: i32, out_h: i32) -> usize {
+            assert_eq!(own, 7);
+            unsafe {
+                w.write((out_w as f32 * f32::from_bits(0x3F2A_AAAB)) as i32);
+                h.write((out_h as f32 * f32::from_bits(0x3F2A_AAAB)) as i32);
+            }
+            0xDEAD_BEEF
+        }
+        let orig = AtomicUsize::new(two_thirds as *const () as usize);
+        for (out, want) in [
+            ((2560, 1440), (1712, 960)),
+            ((3440, 1440), (2304, 960)),
+            ((3840, 2160), (2560, 1440)),
+            ((1920, 1080), (1280, 720)),
+            ((1600, 900), (1072, 608)),
+        ] {
+            let (mut w, mut h) = (0, 0);
+            let res = own_size_on_grid(&orig, 7, &mut w, &mut h, out.0, out.1);
+            assert_eq!(res, 0xDEAD_BEEF);
+            assert_eq!((w, h), want);
+        }
+        for output in 640..=7680 {
+            let asked = (output as f32 * f32::from_bits(0x3F2A_AAAB)) as i32;
+            let side = own_side_on_grid(asked, output);
+            assert!(side >= asked && side < asked + OWN_SIZE_GRID && side <= output);
+            assert_eq!(side % OWN_SIZE_GRID, 0);
+            assert_eq!(own_side_on_grid(output, output), output);
+        }
     }
 }

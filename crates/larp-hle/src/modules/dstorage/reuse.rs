@@ -68,27 +68,41 @@ fn asked(value: Option<&str>) -> bool {
 /// What the kept buffers may hold together, and hold now.
 pub(super) struct Budget {
     held: AtomicUsize,
-    limit: usize,
+    limit: AtomicUsize,
     cap: usize,
 }
 
 impl Budget {
     pub(super) const fn new(limit: usize, cap: usize) -> Budget {
-        Budget { held: AtomicUsize::new(0), limit, cap }
+        Budget { held: AtomicUsize::new(0), limit: AtomicUsize::new(limit), cap }
     }
 
-    /// Bytes kept now.
     #[cfg(test)]
     pub(super) fn held(&self) -> usize {
         self.held.load(Relaxed)
     }
 
+    #[cfg(test)]
+    pub(super) fn limit(&self) -> usize {
+        self.limit.load(Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_limit(&self, new_limit: usize) {
+        self.limit.store(new_limit.min(BUDGET), Relaxed);
+    }
+
+    pub(super) fn over_limit(&self) -> bool {
+        self.held.load(Relaxed) > self.limit.load(Relaxed)
+    }
+
     /// Reserves `bytes`, never past the limit; `false` (nothing reserved)
     /// if it would pass it.
     fn reserve(&self, bytes: usize) -> bool {
+        let limit = self.limit.load(Relaxed);
         let mut held = self.held.load(Relaxed);
         loop {
-            if held + bytes > self.limit {
+            if held + bytes > limit {
                 return false;
             }
             match self.held.compare_exchange_weak(held, held + bytes, Relaxed, Relaxed) {
@@ -102,6 +116,45 @@ impl Budget {
         if bytes != 0 {
             self.held.fetch_sub(bytes, Relaxed);
         }
+    }
+}
+
+/// Computes the scaled reuse-buffer budget (`W14C-7a`, `LARP_DSTORAGE_COMMIT_SCALE`).
+pub(super) fn effective_budget_limit(
+    base: usize,
+    ram_gib: Option<u64>,
+    headroom_gib: Option<u64>,
+    scale_on: bool,
+) -> usize {
+    if !scale_on {
+        return base;
+    }
+    if let Some(h) = headroom_gib {
+        if h < 2 {
+            return base.min(32 << 20);
+        }
+        if h < 4 {
+            return base.min(64 << 20);
+        }
+    }
+    if matches!(ram_gib, Some(..=16)) {
+        return base.min(96 << 20);
+    }
+    base
+}
+
+/// Updates the global reuse-buffer ceiling from host RAM / commit headroom.
+pub(super) fn update_budget_for_host(ram_gib: Option<u64>, headroom_gib: Option<u64>, scale_on: bool) {
+    let target = effective_budget_limit(BUDGET, ram_gib, headroom_gib, scale_on);
+    let prev = ALL.limit.swap(target, Relaxed);
+    if prev != target {
+        tracing::info!(
+            prev_mib = prev >> 20,
+            new_mib = target >> 20,
+            ram_gib = ?ram_gib,
+            headroom_gib = ?headroom_gib,
+            "dstorage: scaled worker reuse buffer budget for host RAM/commit headroom (LARP_DSTORAGE_COMMIT_SCALE=0 disables)"
+        );
     }
 }
 
@@ -178,9 +231,11 @@ impl Kept {
     }
 
     pub(super) fn start_in(on: bool, budget: &'static Budget) -> Kept {
-        if !on {
+        if !on || budget.over_limit() {
             hand_back();
-            return Kept { set: None, out: false };
+            if !on {
+                return Kept { set: None, out: false };
+            }
         }
         if OUT.try_with(|o| o.replace(true)).unwrap_or(true) {
             return Kept { set: None, out: false };
@@ -400,6 +455,18 @@ mod tests {
         assert!(asked(Some("1")));
         assert!(!asked(Some("0")));
         assert!(!asked(Some(" off ")));
+    }
+
+    #[test]
+    fn commit_scale_tightens_reuse_budget_on_16gb_or_low_headroom() {
+        assert_eq!(effective_budget_limit(BUDGET, Some(32), Some(16), true), 160 << 20);
+        assert_eq!(effective_budget_limit(BUDGET, Some(16), Some(12), true), 96 << 20);
+        assert_eq!(effective_budget_limit(BUDGET, Some(32), Some(3), true), 64 << 20);
+        assert_eq!(effective_budget_limit(BUDGET, Some(32), Some(1), true), 32 << 20);
+        assert_eq!(effective_budget_limit(BUDGET, Some(16), Some(1), false), 160 << 20);
+        let b = budget(1 << 20, 1 << 20);
+        b.set_limit(512 << 10);
+        assert_eq!(b.limit(), 512 << 10);
     }
 
     /// A buffer grows in steps within the budget, is the same memory for

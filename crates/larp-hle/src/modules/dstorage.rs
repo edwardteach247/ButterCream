@@ -43,6 +43,7 @@ use larp_gpu::mips::Destination;
 mod destinations;
 mod ioring;
 mod prefetch;
+mod retry;
 mod reuse;
 mod scratch;
 mod stats;
@@ -755,6 +756,47 @@ fn opt_in_flag(raw: Option<&str>) -> bool {
 fn low_io_priority_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     !on_wine() && *ON.get_or_init(|| default_on_flag(std::env::var("LARP_DSTORAGE_LOW_IO_PRIO").ok().as_deref()))
+}
+
+/// `LARP_DSTORAGE_URGENT_ROADS` (default ON; `0|off|false|no` disables):
+/// breaks virtual-clock ties in favor of higher-priority lanes (`20-tequila 93ae8fc`).
+fn urgent_roads_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| default_on_flag(std::env::var("LARP_DSTORAGE_URGENT_ROADS").ok().as_deref()))
+}
+
+/// `LARP_DSTORAGE_DIRECT_PLAIN_MIP` (default ON; `0|off|false|no` disables):
+/// reads plain archive files directly into held `Destination::Buffer` mip memory
+/// with zero bounce copy (`01-vodka 7971c01` / `lmb#219`).
+fn direct_plain_mip_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        default_on_flag(std::env::var("LARP_DSTORAGE_DIRECT_PLAIN_MIP").ok().as_deref())
+    })
+}
+
+/// `LARP_DSTORAGE_COMMIT_SCALE` (default ON; `0|off|false|no` disables):
+/// tightens `ZlibRamCache` (`192 MiB`) and worker reuse buffers (`160 MiB`)
+/// automatically on `<= 16 GiB` host RAM or tight commit headroom (`W14C-7a`).
+fn commit_scale_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| default_on_flag(std::env::var("LARP_DSTORAGE_COMMIT_SCALE").ok().as_deref()))
+}
+
+#[inline]
+fn hitch_phase<T>(phase: larp_gpu::hitch::DstoragePhase, f: impl FnOnce() -> T) -> T {
+    if !larp_gpu::hitch::enabled() {
+        return f();
+    }
+    let started = std::time::Instant::now();
+    let out = f();
+    larp_gpu::hitch::record_dstorage_phase(phase, started.elapsed().as_micros() as u64);
+    out
+}
+
+#[inline]
+fn lane_tie_order(class: usize, urgent_first: bool) -> usize {
+    if urgent_first { usize::MAX - class } else { class }
 }
 
 /// `LARP_DSTORAGE_MIP_NORMAL_PRIO` (default ON; `0|off` disables): keeps texture
@@ -2508,7 +2550,7 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool, unpi
 
             if planned_ops >= 2 {
                 let _zone = larp_tracy::zone!("dstorage: read");
-                stats::timed(Phase::Read, || {
+                hitch_phase(larp_gpu::hitch::DstoragePhase::Read, || stats::timed(Phase::Read, || {
                     let mut ops: Vec<ioring::BatchReadOp<'_>> = Vec::with_capacity(planned_ops);
                     let mut op_min_bytes: Vec<usize> = Vec::with_capacity(planned_ops);
                     for (idx, slot) in batch_slots.iter_mut().enumerate() {
@@ -2654,7 +2696,7 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool, unpi
                             Ok(op.done)
                         });
                     }
-                });
+                }));
             } else {
                 // Only 0 or 1 batchable read; return scratch and run normal single-request path.
                 for slot in &mut batch_slots {
@@ -2753,16 +2795,18 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool, unpi
                             .as_ref()
                             .is_some_and(|k| matches!(zlib_ram_cache().lookup_or_admit(k), ZlibLookup::Admit));
                         let mut promoted: Option<Arc<[u8]>> = None;
-                        let res = stats::timed(Phase::Write, || {
-                            into_destination(&job.request, job.into.as_ref(), size, |dst| {
-                                dst[..n].copy_from_slice(body);
-                                if plain_zlib {
-                                    crate::exitgame::patch_inflated(&mut dst[..n]);
-                                    if admit {
-                                        promoted = Some(Arc::from(&dst[..n]));
+                        let res = hitch_phase(larp_gpu::hitch::DstoragePhase::Write, || {
+                            stats::timed(Phase::Write, || {
+                                into_destination(&job.request, job.into.as_ref(), size, |dst| {
+                                    dst[..n].copy_from_slice(body);
+                                    if plain_zlib {
+                                        crate::exitgame::patch_inflated(&mut dst[..n]);
+                                        if admit {
+                                            promoted = Some(Arc::from(&dst[..n]));
+                                        }
                                     }
-                                }
-                                Ok(n)
+                                    Ok(n)
+                                })
                             })
                         })
                         .map(|()| Served::Stored);
@@ -3013,7 +3057,7 @@ impl Lanes {
         let staged = self.staged;
         let staging = self.staging;
         let oldest = self.oldest;
-        let mut best: Option<((u64, std::cmp::Reverse<usize>, u64, u64), u64, usize)> = None;
+        let mut best: Option<((u64, usize, u64, u64), u64, usize)> = None;
         for (&id, lane) in &self.lanes {
             let scan = lane.reads.len().min(FAST_LANE_SCAN_WINDOW);
             for pos in 0..scan {
@@ -3038,7 +3082,7 @@ impl Lanes {
                     continue;
                 }
                 let within = if oldest { seq } else { lane.clock };
-                let rank = (clock[lane.class], std::cmp::Reverse(lane.class), within, seq);
+                let rank = (clock[lane.class], lane_tie_order(lane.class, urgent_roads_first()), within, seq);
                 if best.is_none_or(|(b, _, _)| rank < b) {
                     best = Some((rank, id, pos));
                 }
@@ -3084,11 +3128,12 @@ impl Lanes {
             let clock = self.clock;
             let staged = self.staged;
             let oldest = self.oldest;
+            let urgent = urgent_roads_first();
             let key = |l: &Lane, seq: u64| {
                 let within = if oldest { seq } else { l.clock };
                 // On virtual-clock ties (boot/idle wake), higher priority class wins
-                // (Realtime=3 > High=2 > Normal=1 > Low=0).
-                (clock[l.class], std::cmp::Reverse(l.class), within, seq)
+                // (Realtime=3 > High=2 > Normal=1 > Low=0; `LARP_DSTORAGE_URGENT_ROADS=0` reverts).
+                (clock[l.class], lane_tie_order(l.class, urgent), within, seq)
             };
             let fits = |bytes: u64, req: &Request, has_mip: bool| {
                 let limit = if is_express_read(req, has_mip) || bytes == 0 {
@@ -3136,6 +3181,7 @@ impl Lanes {
                 if bypasses >= MAX_HOL_BYPASS {
                     self.starved = true;
                     stats::refused();
+                    larp_gpu::hitch::record_dstorage_refusal();
                     return None;
                 }
                 let Some(bypass_id) = self
@@ -3152,6 +3198,7 @@ impl Lanes {
                 else {
                     self.starved = true;
                     stats::refused();
+                    larp_gpu::hitch::record_dstorage_refusal();
                     return None;
                 };
                 if let Some(blocked) = &mut self.blocked {
@@ -3306,7 +3353,9 @@ impl Lanes {
         costliest_first(&mut lane.reads, batch);
         lane.flush_into(wakes);
         lane.sync_submitted_count();
-        stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        let depth = self.lanes.values().map(|l| l.reads.len()).sum();
+        stats::depth(depth);
+        larp_gpu::hitch::record_dstorage_depth(depth as u64);
         submitted
     }
 
@@ -3930,10 +3979,12 @@ fn execute_with_preread(
             return Err(fail(E_INVALIDARG, "copying"));
         }
         if let Some(bytes) = preread {
-            return stats::timed(Phase::Write, || {
-                into_destination(request, into, size, |out| {
-                    out.copy_from_slice(&bytes[..size]);
-                    Ok(size)
+            return hitch_phase(larp_gpu::hitch::DstoragePhase::Write, || {
+                stats::timed(Phase::Write, || {
+                    into_destination(request, into, size, |out| {
+                        out.copy_from_slice(&bytes[..size]);
+                        Ok(size)
+                    })
                 })
             })
             .map(|()| Served::Plain)
@@ -3950,22 +4001,29 @@ fn execute_with_preread(
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
         // Into a transient mip buffer (`Destination::Buffer`), read directly from
-        // the file without a bounce buffer or extra memcpy. Title addresses keep
-        // the bounce copy so the kernel never hits our write-watch guard pages.
-        let need_bounce = (options & MEMORY_SOURCE == 0) && !matches!(into, Some(Destination::Buffer(_)));
-        let bytes = if need_bounce {
+        // the file without a bounce buffer or extra memcpy (`LARP_DSTORAGE_DIRECT_PLAIN_MIP=0`
+        // bounces). Title addresses keep the bounce copy so the kernel never hits
+        // our write-watch guard pages.
+        let direct_mip =
+            direct_plain_mip_enabled() && matches!(into, Some(Destination::Buffer(_)));
+        let need_bounce = (options & MEMORY_SOURCE == 0) && !direct_mip;
+        if options & MEMORY_SOURCE == 0 {
             check_file_range(request).map_err(|hr| fail(hr, "reading the plain source"))?;
+        }
+        let bytes = if need_bounce {
             let mut data = bounce_slot
                 .try_get(size)
                 .map_err(|()| fail(E_OUTOFMEMORY, "allocating the plain bounce buffer"))?;
             read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
             Some(data)
         } else { None };
-        return stats::timed(Phase::Write, || {
-            into_destination(request, into, size, |out| {
-                if let Some(data) = &bytes { out.copy_from_slice(data); }
-                else { read_into(request, out)?; }
-                Ok(size)
+        return hitch_phase(larp_gpu::hitch::DstoragePhase::Write, || {
+            stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| {
+                    if let Some(data) = &bytes { out.copy_from_slice(data); }
+                    else { read_into(request, out)?; }
+                    Ok(size)
+                })
             })
         })
         .map(|()| Served::Plain)
@@ -3998,10 +4056,12 @@ fn execute_with_preread(
         match zlib_ram_cache().lookup_or_admit(&key) {
             ZlibLookup::Hit(cached) => {
                 let n = cached.len().min(size);
-                stats::timed(Phase::Write, || {
-                    into_destination(request, into, size, |out| {
-                        out[..n].copy_from_slice(&cached[..n]);
-                        Ok(n)
+                hitch_phase(larp_gpu::hitch::DstoragePhase::Write, || {
+                    stats::timed(Phase::Write, || {
+                        into_destination(request, into, size, |out| {
+                            out[..n].copy_from_slice(&cached[..n]);
+                            Ok(n)
+                        })
                     })
                 })?;
                 return Ok(Served::Stored);
@@ -4051,16 +4111,18 @@ fn execute_with_preread(
             }
             let n = bytes.len().min(size);
             let mut promoted: Option<Arc<[u8]>> = None;
-            stats::timed(Phase::Write, || {
-                into_destination(request, into, size, |out| {
-                    out[..n].copy_from_slice(&bytes[..n]);
-                    if plain_zlib {
-                        crate::exitgame::patch_inflated(&mut out[..n]);
-                        if zlib_admit && zlib_ram_cache().accepts(n) {
-                            promoted = Some(Arc::from(&out[..n]));
+            hitch_phase(larp_gpu::hitch::DstoragePhase::Write, || {
+                stats::timed(Phase::Write, || {
+                    into_destination(request, into, size, |out| {
+                        out[..n].copy_from_slice(&bytes[..n]);
+                        if plain_zlib {
+                            crate::exitgame::patch_inflated(&mut out[..n]);
+                            if zlib_admit && zlib_ram_cache().accepts(n) {
+                                promoted = Some(Arc::from(&out[..n]));
+                            }
                         }
-                    }
-                    Ok(n)
+                        Ok(n)
+                    })
                 })
             })?;
             if let (Some(key), Some(bytes)) = (zlib_only_key, promoted) {
@@ -4073,7 +4135,7 @@ fn execute_with_preread(
     let mut cache_bytes: Option<Arc<[u8]>> = None;
     let mut prefetched = false;
     let mut preread_once = preread;
-    let mut decode = |raw_override: Option<&[u8]>| -> Result<(), HRESULT> {
+    let mut decode = |raw_override: Option<&[u8]>, allow_adler_retry: bool| -> Result<(), HRESULT> {
         kept = None;
         cache_bytes = None;
         let raw_opt = raw_override.or_else(|| preread_once.take());
@@ -4096,7 +4158,26 @@ fn execute_with_preread(
         let records = bcpack::records_len(bc, size).and_then(|len| records.get(len));
         stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
-                let n = unpack(request, bc, tables, &source, out, records)?;
+                let n = match unpack(request, bc, tables, &source, out, records) {
+                    Ok(n) => n,
+                    Err(INVALID_DATA)
+                        if allow_adler_retry
+                            && plain_zlib
+                            && options & MEMORY_SOURCE == 0 =>
+                    {
+                        // SAFETY: `MEMORY_SOURCE` is clear and `request.source` is an open `File` instance.
+                        let entry = unsafe { &*request.source.cast::<Instance<File>>() };
+                        retry::try_recover_adler_trailer(
+                            &entry.state.file,
+                            &entry.state.path,
+                            request.offset,
+                            entry.state.file_len,
+                            &source,
+                            out,
+                        )?
+                    }
+                    Err(hr) => return Err(hr),
+                };
                 // Persist canonical unpatched bytes to the disk store BEFORE applying
                 // `exitgame::patch_inflated` so toggling `LARP_EXIT_GAME` across runs
                 // stays consistent when `LARP_DSTORAGE_STORE_ZLIB=1`.
@@ -4113,7 +4194,7 @@ fn execute_with_preread(
             })
         })
     };
-    if let Err(hr) = decode(None) {
+    if let Err(hr) = decode(None, false) {
         if hr != INVALID_DATA || options & MEMORY_SOURCE != 0 {
             return Err(hr);
         }
@@ -4154,7 +4235,7 @@ fn execute_with_preread(
                 "dstorage: file bytes did not decode: retrying read once"
             );
         }
-        if let Err(hr) = decode(uncached_bytes.as_deref()) {
+        if let Err(hr) = decode(uncached_bytes.as_deref(), true) {
             tracing::error!(
                 path,
                 offset = request.offset,
@@ -4242,11 +4323,11 @@ fn unpack(
         };
         let _ = larp_gpu::gpu_decomp::observe_dstorage_request(hint, source.len(), out.len());
     }
-    match tables {
+    hitch_phase(larp_gpu::hitch::DstoragePhase::Decode, || match tables {
         Some(tables) => stats::timed(Phase::Unpack, || unpack_bcpack(bc, source, out, tables, records))
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
         None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
-    }
+    })
 }
 
 /// Whether BCPack data is unpacked by `bcpack::unpack` (default) or, with
@@ -4468,6 +4549,11 @@ fn low_ram() -> bool {
                 larp_gpu::commit_pressure::PAGE_FILE_DRIVE_RESERVE,
             );
             let headroom = c.limit.saturating_sub(c.used).saturating_add(growth);
+            reuse::update_budget_for_host(
+                total_ram_gib(),
+                Some(headroom >> 30),
+                commit_scale_enabled(),
+            );
             let was = LOW.load(Ordering::Relaxed);
             let is_low = if was {
                 headroom < LOW_RAM_RELEASE_BYTES
@@ -4723,27 +4809,69 @@ impl ZlibRamCache {
     }
 }
 
+#[cfg(test)]
 fn default_zlib_cache_mb(ram_gib: Option<u64>) -> usize {
-    match ram_gib {
+    default_zlib_cache_mb_scaled(ram_gib, None, false)
+}
+
+fn default_zlib_cache_mb_scaled(
+    ram_gib: Option<u64>,
+    headroom_gib: Option<u64>,
+    scale_on: bool,
+) -> usize {
+    let base = match ram_gib {
         Some(48..) => 1024,
         Some(24..=47) => 512,
         Some(15..=23) | None => 192,
         Some(_) => 0,
+    };
+    if !scale_on {
+        return base;
     }
+    if let Some(h) = headroom_gib {
+        if h < 2 {
+            return 0;
+        }
+        if h < 4 {
+            return base.min(64);
+        }
+    }
+    if matches!(ram_gib, Some(..=16)) {
+        return base.min(96);
+    }
+    base
+}
+
+fn current_commit_headroom_gib() -> Option<u64> {
+    let c = larp_gpu::commit_pressure::system_commit()?;
+    let files = larp_gpu::commit_pressure::page_files();
+    let growth = larp_gpu::commit_pressure::usable_growth(
+        files.as_deref().unwrap_or(&[]),
+        larp_gpu::commit_pressure::drive_free,
+        larp_gpu::commit_pressure::PAGE_FILE_DRIVE_RESERVE,
+    );
+    Some(c.limit.saturating_sub(c.used).saturating_add(growth) >> 30)
 }
 
 fn zlib_ram_cache() -> &'static ZlibRamCache {
     static CACHE: OnceLock<ZlibRamCache> = OnceLock::new();
     CACHE.get_or_init(|| {
+        let ram = total_ram_gib();
+        let headroom = current_commit_headroom_gib();
+        let scale_on = commit_scale_enabled();
+        reuse::update_budget_for_host(ram, headroom, scale_on);
         let mb = std::env::var("LARP_INFLATE_CACHE_MB")
             .or_else(|_| std::env::var("LARP_DSTORAGE_ZLIB_CACHE_MB"))
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or_else(|| default_zlib_cache_mb(total_ram_gib()))
+            .unwrap_or_else(|| default_zlib_cache_mb_scaled(ram, headroom, scale_on))
             .min(2048);
         tracing::info!(
             mb,
-            "dstorage: in-memory second-chance CLOCK zlib chunk cache (LARP_INFLATE_CACHE_MB / LARP_DSTORAGE_ZLIB_CACHE_MB=0 disables)"
+            ram_gib = ?ram,
+            headroom_gib = ?headroom,
+            commit_scale = scale_on,
+            "dstorage: in-memory second-chance CLOCK zlib chunk cache (LARP_INFLATE_CACHE_MB / LARP_DSTORAGE_ZLIB_CACHE_MB=0 disables; LARP_DSTORAGE_COMMIT_SCALE=0 disables scaling)"
         );
         ZlibRamCache::new(mb << 20)
     })
@@ -4907,7 +5035,9 @@ fn inflate_intermediate<'a>(
         let n = inflate(source, packed)?;
         return Ok(reuse::Source::Inflated(reuse::Buf::Kept(packed), n));
     }
-    let bytes = stats::timed(Phase::Inflate, || inflate_owned(source, size))?;
+    let bytes = hitch_phase(larp_gpu::hitch::DstoragePhase::Decode, || {
+        stats::timed(Phase::Inflate, || inflate_owned(source, size))
+    })?;
     let n = bytes.len();
     Ok(reuse::Source::Inflated(reuse::Buf::Fresh(bytes), n))
 }
@@ -5042,7 +5172,9 @@ fn read_source<'a>(request: &Request, slot: &'a mut reuse::Slot<'_>) -> Result<r
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read");
-    stats::timed(Phase::Read, || read_from(request, out))
+    hitch_phase(larp_gpu::hitch::DstoragePhase::Read, || {
+        stats::timed(Phase::Read, || read_from(request, out))
+    })
 }
 
 /// The waits between reads that Windows refused for want of a resource, in ms
@@ -6019,6 +6151,18 @@ mod queue_tests {
         assert!(!opt_in_flag(Some("0")));
         assert!(opt_in_flag(Some("1")));
         assert!(opt_in_flag(Some("on")));
+    }
+
+    #[test]
+    fn commit_scale_and_urgent_road_tie_order_behave_cleanly() {
+        assert_eq!(default_zlib_cache_mb_scaled(Some(64), Some(20), true), 1024);
+        assert_eq!(default_zlib_cache_mb_scaled(Some(32), Some(16), true), 512);
+        assert_eq!(default_zlib_cache_mb_scaled(Some(16), Some(12), true), 96);
+        assert_eq!(default_zlib_cache_mb_scaled(Some(32), Some(3), true), 64);
+        assert_eq!(default_zlib_cache_mb_scaled(Some(32), Some(1), true), 0);
+        assert_eq!(default_zlib_cache_mb_scaled(Some(16), Some(1), false), 192);
+        assert!(lane_tie_order(3, true) < lane_tie_order(1, true));
+        assert!(lane_tie_order(1, false) < lane_tie_order(3, false));
     }
 
     #[test]
