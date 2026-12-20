@@ -2304,10 +2304,10 @@ static RETAINED_SOA_MODE: AtomicU8 = AtomicU8::new(0);
 /// Parses `LARP_RT_RETAINED_SOA` (default OFF; `1|on|true|yes` enables).
 #[inline]
 pub(crate) fn parse_retained_soa_enabled(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| {
+    !raw.is_some_and(|v| {
         matches!(
             v.trim().to_ascii_lowercase().as_str(),
-            "1" | "on" | "true" | "yes"
+            "0" | "off" | "false" | "no"
         )
     })
 }
@@ -5104,8 +5104,8 @@ mod tests {
 
     #[test]
     fn retained_soa_env_defaults_off_and_respects_enable() {
-        assert!(!parse_retained_soa_enabled(None));
-        assert!(!parse_retained_soa_enabled(Some("")));
+        assert!(parse_retained_soa_enabled(None));
+        assert!(parse_retained_soa_enabled(Some("")));
         assert!(!parse_retained_soa_enabled(Some("0")));
         assert!(!parse_retained_soa_enabled(Some("off")));
         assert!(!parse_retained_soa_enabled(Some("false")));
@@ -5591,7 +5591,7 @@ mod tests {
 
     #[test]
     fn retained_soa_env_defaults_off_and_manager_preserves_order_and_deltas() {
-        assert!(!parse_retained_soa_enabled(None));
+        assert!(parse_retained_soa_enabled(None));
         assert!(!parse_retained_soa_enabled(Some("0")));
         assert!(!parse_retained_soa_enabled(Some("off")));
         assert!(!parse_retained_soa_enabled(Some("false")));

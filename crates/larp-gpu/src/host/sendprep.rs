@@ -503,17 +503,17 @@ pub(crate) fn title_signal(title_queue: usize) {
 static SPSC_SUBMIT_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 fn parse_spsc_submit_flag(raw: Option<&str>) -> bool {
-    matches!(
+    !matches!(
         raw.map(str::trim),
         Some(v)
-            if v == "1"
-                || v.eq_ignore_ascii_case("true")
-                || v.eq_ignore_ascii_case("on")
-                || v.eq_ignore_ascii_case("yes")
+            if v == "0"
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("no")
     )
 }
 
-/// Feature gate `LARP_SPSC_SUBMIT=0|1` (default `0` until live A/B proves wins).
+/// Feature gate `LARP_SPSC_SUBMIT=0|1` (default `1` after V6 `infgpu` A/B).
 /// Enables lock-free [`SubmittedFences`] publication/reads on `Host`.
 /// Note: `Host::lock_submitted()` intentionally retains `Mutex` mutual exclusion
 /// while `Host::submit`, `execute_present_copy`, and `send_frame` remain
@@ -969,11 +969,12 @@ mod tests {
 
     #[test]
     fn parse_spsc_submit_flag_defaults_off() {
-        assert!(!parse_spsc_submit_flag(None));
-        assert!(!parse_spsc_submit_flag(Some("")));
+        assert!(parse_spsc_submit_flag(None));
+        assert!(parse_spsc_submit_flag(Some("")));
         assert!(!parse_spsc_submit_flag(Some("0")));
         assert!(!parse_spsc_submit_flag(Some("off")));
         assert!(!parse_spsc_submit_flag(Some("false")));
+        assert!(!parse_spsc_submit_flag(Some("NO")));
         assert!(parse_spsc_submit_flag(Some("1")));
         assert!(parse_spsc_submit_flag(Some(" true ")));
         assert!(parse_spsc_submit_flag(Some("ON")));
