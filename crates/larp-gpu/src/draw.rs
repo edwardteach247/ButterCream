@@ -25,6 +25,9 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+mod table_reuse;
+mod v2_bind;
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Copy, Default)]
 enum Root {
@@ -1429,6 +1432,12 @@ pub(crate) struct State {
     /// walking 45+ container fields on all ~200k list resets/capture.
     cached_retained_bytes: usize,
     retained_age: u8,
+    /// `W14C-10` (`83-vividia 98f7ac6` clean-room): intra-list transient table
+    /// reuse cache (lazily allocated; NO cross-list `RecordWords`).
+    table_reuse: Option<Box<table_reuse::KeptLists>>,
+    /// `W14C-10` (`83-vividia bd06895` clean-room): zero-alloc inline tracker
+    /// for last emitted OM render-target/DSV and primitive topology state.
+    v2_bind: v2_bind::V2BindState,
 }
 
 /// Maximum draws buffered into a single MDEI `ExecuteIndirect(N)` batch.
@@ -2984,6 +2993,7 @@ impl State {
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
+        self.v2_bind.invalidate_topology();
         if let Some(m) = self.ia_mirror.as_deref_mut() {
             m.forget();
         }
@@ -4899,8 +4909,44 @@ mod bits_tests {
         assert_eq!(bits.set.capacity(), set_capacity);
     }
 }
-/// Single dynamic slots a list takes at a time (`State::single`).
-const SINGLES_AT_ONCE: u32 = 16;
+/// Default single dynamic slots a list takes at a time (`State::single`).
+const DEFAULT_SINGLES_AT_ONCE: u32 = 16;
+
+#[inline]
+fn parse_singles_at_once(value: Option<&str>) -> u32 {
+    value
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_SINGLES_AT_ONCE)
+        .clamp(1, 256)
+}
+
+/// Configurable batch size for `State::single` (`LARP_SINGLES_AT_ONCE`,
+/// default `16`, A/B-able `16` vs `64`, `W14C-8` / `84-victory-ma`).
+#[inline(always)]
+fn singles_at_once() -> u32 {
+    static CACHED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = CACHED.load(Ordering::Relaxed);
+    if n != 0 {
+        return n;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> u32 {
+        static VAL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let v = *VAL.get_or_init(|| {
+            let n = parse_singles_at_once(std::env::var("LARP_SINGLES_AT_ONCE").ok().as_deref());
+            tracing::info!(
+                singles_at_once = n,
+                "draw: dynamic single-slot batch size (LARP_SINGLES_AT_ONCE)"
+            );
+            n
+        });
+        CACHED.store(v, Ordering::Relaxed);
+        v
+    }
+    init()
+}
 
 /// The most entries a table's list has: a selected entry past it (an index
 /// from a root constant) is not written.
@@ -10040,7 +10086,13 @@ impl State {
             prepass_queue,
             cached_retained_bytes: _,
             retained_age: _,
+            table_reuse,
+            v2_bind,
         } = self;
+        if let Some(tr) = table_reuse.as_deref_mut() {
+            tr.clear();
+        }
+        v2_bind.clear();
         *pass_has_drawn = false;
         *pass_boundary_epoch = u64::MAX;
         if let Some(batch) = pass_gather_batch.as_deref_mut() {
@@ -10318,6 +10370,9 @@ impl State {
         }
         if self.ia_mirror.is_some() {
             bytes += std::mem::size_of::<HostIaMirror>();
+        }
+        if let Some(tr) = self.table_reuse.as_deref() {
+            bytes += tr.retained_bytes();
         }
         if let Some(built) = &self.lent {
             bytes += std::mem::size_of::<Built>() + built.retained_bytes();
@@ -11467,6 +11522,41 @@ impl State {
             crate::rr::gbuffer::bound(&gb_slots, self.depth, gb_depth_fmt, gb_complete);
         }
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
+        if v2_bind::enabled() {
+            let mut rtv_keys = [v2_bind::OmViewKey::default(); v2_bind::MAX_RTVS];
+            let mut cacheable = rtvs.len() <= v2_bind::MAX_RTVS;
+            let mut key_len = 0usize;
+            for record in &self.target_views {
+                let texture = crate::resource::host_resource(record.resource);
+                let desc = if texture.is_some() {
+                    record.desc()
+                } else {
+                    let null = record.desc().filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
+                    if null.is_none() {
+                        continue;
+                    }
+                    null
+                };
+                if key_len < v2_bind::MAX_RTVS {
+                    rtv_keys[key_len] = om_rtv_key(
+                        texture.map_or(0, |t| t.as_raw() as usize),
+                        desc.as_ref(),
+                    );
+                } else {
+                    cacheable = false;
+                }
+                key_len += 1;
+            }
+            let dsv_key = self.depth_view.and_then(|record| {
+                let texture = crate::resource::host_resource(record.resource)?;
+                Some(om_dsv_key(texture.as_raw() as usize, record.depth_desc().as_ref()))
+            });
+            let slice = &rtv_keys[..key_len.min(v2_bind::MAX_RTVS)];
+            if !self.v2_bind.check_and_update_om(slice, dsv_key, cacheable && key_len == rtvs.len()) {
+                self.scratch.rtvs = rtvs;
+                return;
+            }
+        }
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -11743,18 +11833,20 @@ impl State {
                 RECTANGLES | TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => 4,
                 t => t,
             };
-            // SAFETY: an open list.
-            unsafe {
-                list.list
-                    .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
-            };
+            if self.v2_bind.check_and_update_topology(host as i32) {
+                // SAFETY: an open list.
+                unsafe {
+                    list.list
+                        .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
+                };
+            }
             self.host_topology = host;
             self.ff_host_set |= FF_TOPOLOGY;
         }
         if (dirty & FF_TARGETS) != 0 {
             if self.targets_set {
                 self.targets_viewed(list);
-            } else {
+            } else if self.v2_bind.check_and_update_om_empty() {
                 // SAFETY: an open list.
                 unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
             }
@@ -11922,6 +12014,7 @@ impl State {
     #[inline(never)]
     fn set_again_after_plane_pass(&mut self) {
         self.clear_rect_indirect_cache();
+        self.v2_bind.invalidate_om_and_topology();
         self.host_pipeline = 0;
         self.host_depth_bias = None;
         self.host_roots[0] = 0;
@@ -11948,6 +12041,7 @@ impl State {
     #[inline(never)]
     fn set_again(&mut self, _list: &HostList) {
         self.clear_rect_indirect_cache();
+        self.v2_bind.invalidate_om_and_topology();
         self.host_pipeline = 0;
         self.host_depth_bias = None;
         self.host_roots = [0; 2];
@@ -17864,6 +17958,94 @@ impl State {
         let count = tablefill::entries(req.described, &mut built.entries)?;
         let n_words = count.max(1) as usize;
         let title_null = ctx.host.title_null();
+        let mirror_epoch = ctx.host.dirty_ring().epoch();
+        let all_in_heap = count <= req.in_heap;
+        let (reads_single, reads_bits0) = req.reads.fast_keys();
+        let reuse_eligible = table_reuse::enabled()
+            && req.is_transient
+            && all_in_heap
+            && count > 0
+            && count <= table_reuse::MAX_REUSE_COUNT;
+        let reuse_key = if reuse_eligible {
+            let mut reads_mask = [0u64; 2];
+            for &e in &built.entries {
+                let k = e & tablefill::INDEX;
+                if req.reads.has_fast(reads_single, reads_bits0, k) {
+                    reads_mask[(k as usize) >> 6] |= 1u64 << (k & 63);
+                }
+            }
+            let ground = table_reuse::Ground {
+                part: self.part,
+                list_id: req.list_id,
+                live_serial: self.live.serial(),
+                heap_key: ctx.heap_key,
+                moved: req.now.moved,
+                buffers: req.now.buffers,
+                textures: req.now.textures,
+                objects: req.now.objects,
+                shift_epoch: req.now_shift_epoch,
+                pack_t252: req.pack_t252,
+            };
+            let cache = self.table_reuse.get_or_insert_with(Default::default);
+            cache.set_ground(ground);
+            let key = cache.prepare(&built.entries, req.layout, count, reads_mask, |k| {
+                // SAFETY: `all_in_heap` guarantees `k < count <= req.in_heap` inside
+                // the thread-private transient table.
+                unsafe { ((req.table + u64::from(k) * 32) as *const [u64; 4]).read_unaligned() }
+            });
+            let ring_quad_now = crate::descriptor::indirection::slot_table_ring_current_quad();
+            if let Some(kept) = cache.find(key, req.layout, count, reads_mask, &built.entries, ring_quad_now) {
+                let (words, at_slots, entries, records) = cache.slices(kept);
+                let wl = words.len();
+                built.words.clear();
+                built.words.extend_from_slice(words);
+                built.at.clear();
+                built.at.extend_from_slice(at_slots);
+                built.entries.clear();
+                built.entries.extend_from_slice(entries);
+                built.records.clear();
+                built.records.reserve(records.len());
+                for &rec in records {
+                    built.records.push(RawRecord(rec));
+                }
+                built.word_len = wl;
+                built.filled_valid = true;
+                built.filled_null = title_null;
+                built.dirty_word_len = 0;
+                let owing_words = wl.div_ceil(64);
+                if built.owing.len() != owing_words {
+                    built.owing.clear();
+                    built.owing.resize(owing_words, 0);
+                } else if built.owed > 0 {
+                    let hi = built.owing_hi.min(owing_words);
+                    let lo = built.owing_lo.min(hi);
+                    zero_u64_inline(&mut built.owing[lo..hi]);
+                }
+                built.owed = 0;
+                built.owing_lo = 0;
+                built.owing_hi = 0;
+                built.stage_domains = kept.stage_domains;
+                built.has_packed_shift = false;
+                built.has_dynamic_slots = kept.has_dynamic_slots;
+                built.shift_epoch = req.now_shift_epoch;
+                built.has_list_owned = false;
+                built.has_fed_heap_ref = kept.has_fed_heap_ref;
+                built.lasts_mask = kept.lasts_mask;
+                (built.chunk, built.offset, built.ring_quad_abs) =
+                    (kept.chunk, kept.offset, kept.ring_quad_abs);
+                (built.part, built.list, built.live, built.heap, built.writes) =
+                    (self.part, req.list_id, self.live.serial(), ctx.heap_key, req.writes);
+                (built.counts, built.count, built.layout, built.layout_hdr, built.made) =
+                    (*req.now, count, req.layout, kept.layout_hdr, true);
+                built.set_mirror_fresh(mirror_epoch, req.first, count);
+                tablefill_add(N::Found, 1);
+                tablefill_add(N::Skipped, 1);
+                return Some(true);
+            }
+            Some((key, reads_mask))
+        } else {
+            None
+        };
         if built.filled_valid && built.filled_null == title_null && built.words.len() == built.at.len() {
             if built.words.len() < n_words {
                 built.words.resize(n_words, title_null);
@@ -17902,12 +18084,9 @@ impl State {
         let mut words_or = 0u32;
         let mut owing_lo = usize::MAX;
         let mut owing_hi = 0usize;
-        let all_in_heap = count <= req.in_heap;
-        let mirror_epoch = ctx.host.dirty_ring().epoch();
         let hv_range = ctx.host.heap_view_range();
         let unbuilt = (bind_flags() & BIND_FLAG_UNBUILT) != 0;
         let is_transient = req.is_transient;
-        let (reads_single, reads_bits0) = req.reads.fast_keys();
         #[cfg(not(feature = "diagnostics"))]
         let packed_null = pack_table_word_from(req.shifts, title_null, req.pack_t252);
         #[cfg(not(feature = "diagnostics"))]
@@ -18247,6 +18426,35 @@ impl State {
         (built.counts, built.count, built.layout, built.layout_hdr, built.made) =
             (*req.now, count, req.layout, tablefill::layout_header(req.layout), true);
         built.set_mirror_fresh(mirror_epoch, req.first, if all_in_heap { count } else { 0 });
+        if let Some((key, reads_mask)) = reuse_key
+            && built.owed == 0
+            && !built.has_bytes
+            && !built.has_packed_shift
+            && !built.has_list_owned
+            && built.entries.iter().all(|&e| {
+                (e & ENTRY_CARRIABLE) != 0
+                    && (e & (OWED | UNBUILT | ENTRY_BYTES | ENTRY_PACKED_SHIFT | ENTRY_LIST_DYNAMIC)) == 0
+            })
+            && let Some(cache) = self.table_reuse.as_deref_mut()
+        {
+            cache.insert(table_reuse::KeptInsert {
+                key,
+                layout: req.layout,
+                layout_hdr: built.layout_hdr,
+                count,
+                reads_mask,
+                entries: &built.entries,
+                words: built.word_slice(),
+                at_slots: &built.at,
+                chunk: built.chunk,
+                offset: built.offset,
+                ring_quad_abs: built.ring_quad_abs,
+                lasts_mask: built.lasts_mask,
+                stage_domains: built.stage_domains,
+                has_dynamic_slots: built.has_dynamic_slots,
+                has_fed_heap_ref: built.has_fed_heap_ref,
+            });
+        }
         tablefill_add(
             if matches!(req.described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient },
             1,
@@ -20502,7 +20710,7 @@ impl State {
     }
 
     /// A single dynamic slot of the view heap `heap_key`
-    /// for this list, taken [`SINGLES_AT_ONCE`] at a time and held with the
+    /// for this list, taken [`singles_at_once`] at a time and held with the
     /// list's other dynamic slots until its submission has run.
     fn single(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
         if self.singles.0 != heap_key {
@@ -20511,8 +20719,9 @@ impl State {
         if let Some(index) = self.singles.1.pop() {
             return Some(index);
         }
-        let (first, n) = match host.dynamic(SINGLES_AT_ONCE) {
-            Some(first) => (first, SINGLES_AT_ONCE),
+        let batch = singles_at_once();
+        let (first, n) = match host.dynamic(batch) {
+            Some(first) => (first, batch),
             None => (host.dynamic(1)?, 1),
         };
         self.dynamic.push((heap_key, first, n));
@@ -24926,6 +25135,7 @@ impl State {
                 unsafe { self.rebind_prepass_baseline(list, b) };
                 self.host_pipeline = b.pso_raw;
                 self.host_roots[0] = b.root_raw;
+                self.v2_bind.set_topology(b.host_topology as i32);
             }
         }
 
@@ -26075,6 +26285,7 @@ impl State {
         // directly on `list.list`, so unconditionally invalidate IA caches whenever entries ran.
         self.input_vertex = None;
         self.input_index = None;
+        self.v2_bind.invalidate_topology();
         if let Some(m) = self.ia_mirror.as_deref_mut() {
             m.forget_vb();
             m.forget_ib();
@@ -29985,6 +30196,7 @@ impl State {
     /// Marks all populated host/fixed-function state dirty without needing a `&HostList`.
     fn set_again_pending(&mut self) {
         self.clear_rect_indirect_cache();
+        self.v2_bind.invalidate_om_and_topology();
         self.host_pipeline = 0;
         self.host_depth_bias = None;
         self.host_roots = [0; 2];
@@ -32949,4 +33161,142 @@ mod r2_integration_tests {
         assert_eq!(super::mesh_run([16, 16, 65_535], 4_194_303), super::MeshRun { groups: [16, 16, 16_384], cut_x: false, cut_yz: true });
         assert_eq!(super::mesh_run([100_000, 100_000, 100_000], 4_194_303), super::MeshRun { groups: [65_535, 64, 1], cut_x: true, cut_yz: true });
     }
+
+    #[test]
+    fn singles_at_once_parses_defaults_and_clamps() {
+        assert_eq!(super::parse_singles_at_once(None), 16);
+        assert_eq!(super::parse_singles_at_once(Some("64")), 64);
+        assert_eq!(super::parse_singles_at_once(Some(" 32 ")), 32);
+        assert_eq!(super::parse_singles_at_once(Some("0")), 16);
+        assert_eq!(super::parse_singles_at_once(Some("bad")), 16);
+        assert_eq!(super::parse_singles_at_once(Some("999")), 256);
+    }
+
+    #[test]
+    fn recycled_pipeline_bind_and_dirty_reset_start_with_empty_bindings() {
+        for pristine in [false, true] {
+            let mut state = super::State::default();
+            state.graphics.push(super::Root::Table(1));
+            state.compute.push(super::Root::View(2, 32));
+            state.heaps = super::HeapPair([3, 4]);
+            state.host_roots = [5, 6];
+            state.host_heaps = super::HeapPair([7, 8]);
+            state.host_pipeline = 9;
+            state.viewports.push(Default::default());
+            state.scissors.push(Default::default());
+            state.targets.push(10);
+            state.depth = 11;
+            state.set_quad_mask(0x55);
+            state.v2_bind.set_topology(4);
+            let pipeline = 0x1234usize as super::This;
+            if pristine {
+                state.clear();
+                state.reset(pipeline);
+            } else {
+                state.dirty = true;
+                state.reset(pipeline);
+            }
+            assert_eq!(state.pipeline, pipeline as usize);
+            assert!(state.graphics.is_empty() && state.compute.is_empty());
+            assert_eq!((state.heaps, state.host_roots, state.host_heaps), (super::HeapPair([0; 2]), [0; 2], super::HeapPair([0; 2])));
+            assert_eq!(state.host_pipeline, 0);
+            assert!(state.viewports.is_empty() && state.scissors.is_empty());
+            assert!(state.targets.is_empty() && state.depth == 0);
+            assert!(state.quad_mask.is_none());
+            assert!(state.v2_bind.check_and_update_topology(4));
+        }
+    }
+}
+
+/// Builds a canonical initialized `v2_bind::OmViewKey` for an RTV without
+/// reading uninitialized padding bytes in the D3D12 union.
+#[inline]
+fn om_rtv_key(host_resource: usize, desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>) -> v2_bind::OmViewKey {
+    let mut out = [0u32; 7];
+    if let Some(d) = desc {
+        out[0] = 1;
+        out[1] = d.Format.0 as u32;
+        out[2] = d.ViewDimension.0 as u32;
+        // SAFETY: active union field is selected strictly by `d.ViewDimension`.
+        unsafe {
+            match d.ViewDimension {
+                D3D12_RTV_DIMENSION_BUFFER => {
+                    out[3] = d.Anonymous.Buffer.FirstElement as u32;
+                    out[4] = (d.Anonymous.Buffer.FirstElement >> 32) as u32;
+                    out[5] = d.Anonymous.Buffer.NumElements;
+                }
+                D3D12_RTV_DIMENSION_TEXTURE1D => {
+                    out[3] = d.Anonymous.Texture1D.MipSlice;
+                }
+                D3D12_RTV_DIMENSION_TEXTURE1DARRAY => {
+                    out[3] = d.Anonymous.Texture1DArray.MipSlice;
+                    out[4] = d.Anonymous.Texture1DArray.FirstArraySlice;
+                    out[5] = d.Anonymous.Texture1DArray.ArraySize;
+                }
+                D3D12_RTV_DIMENSION_TEXTURE2D => {
+                    out[3] = d.Anonymous.Texture2D.MipSlice;
+                    out[4] = d.Anonymous.Texture2D.PlaneSlice;
+                }
+                D3D12_RTV_DIMENSION_TEXTURE2DARRAY => {
+                    out[3] = d.Anonymous.Texture2DArray.MipSlice;
+                    out[4] = d.Anonymous.Texture2DArray.FirstArraySlice;
+                    out[5] = d.Anonymous.Texture2DArray.ArraySize;
+                    out[6] = d.Anonymous.Texture2DArray.PlaneSlice;
+                }
+                D3D12_RTV_DIMENSION_TEXTURE2DMS => {}
+                D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY => {
+                    out[3] = d.Anonymous.Texture2DMSArray.FirstArraySlice;
+                    out[4] = d.Anonymous.Texture2DMSArray.ArraySize;
+                }
+                D3D12_RTV_DIMENSION_TEXTURE3D => {
+                    out[3] = d.Anonymous.Texture3D.MipSlice;
+                    out[4] = d.Anonymous.Texture3D.FirstWSlice;
+                    out[5] = d.Anonymous.Texture3D.WSize;
+                }
+                _ => out[0] = 2,
+            }
+        }
+    }
+    v2_bind::OmViewKey { host_resource, desc: out }
+}
+
+/// Builds a canonical initialized `v2_bind::OmViewKey` for a DSV without
+/// reading uninitialized padding bytes in the D3D12 union.
+#[inline]
+fn om_dsv_key(host_resource: usize, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>) -> v2_bind::OmViewKey {
+    let mut out = [0u32; 7];
+    if let Some(d) = desc {
+        out[0] = 1;
+        out[1] = d.Format.0 as u32;
+        out[2] = d.ViewDimension.0 as u32;
+        out[3] = d.Flags.0 as u32;
+        // SAFETY: active union field is selected strictly by `d.ViewDimension`.
+        unsafe {
+            match d.ViewDimension {
+                D3D12_DSV_DIMENSION_TEXTURE1D => {
+                    out[4] = d.Anonymous.Texture1D.MipSlice;
+                }
+                D3D12_DSV_DIMENSION_TEXTURE1DARRAY => {
+                    out[4] = d.Anonymous.Texture1DArray.MipSlice;
+                    out[5] = d.Anonymous.Texture1DArray.FirstArraySlice;
+                    out[6] = d.Anonymous.Texture1DArray.ArraySize;
+                }
+                D3D12_DSV_DIMENSION_TEXTURE2D => {
+                    out[4] = d.Anonymous.Texture2D.MipSlice;
+                }
+                D3D12_DSV_DIMENSION_TEXTURE2DARRAY => {
+                    out[4] = d.Anonymous.Texture2DArray.MipSlice;
+                    out[5] = d.Anonymous.Texture2DArray.FirstArraySlice;
+                    out[6] = d.Anonymous.Texture2DArray.ArraySize;
+                }
+                D3D12_DSV_DIMENSION_TEXTURE2DMS => {}
+                D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY => {
+                    out[4] = d.Anonymous.Texture2DMSArray.FirstArraySlice;
+                    out[5] = d.Anonymous.Texture2DMSArray.ArraySize;
+                }
+                _ => out[0] = 2,
+            }
+        }
+    }
+    v2_bind::OmViewKey { host_resource, desc: out }
 }
