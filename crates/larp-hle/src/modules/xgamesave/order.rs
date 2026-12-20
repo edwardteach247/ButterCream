@@ -27,6 +27,7 @@ struct State {
     last_save: u64,
     deadline: Option<Instant>,
     pending: VecDeque<Job>,
+    in_flight_saves: usize,
     draining: bool,
 }
 
@@ -92,10 +93,10 @@ impl Order {
             (self.launch)(Box::new(move || order.drain()))
         };
         if state.deadline.is_some()
-            || state.pending.len() >= MAX_PENDING_JOBS
+            || state.in_flight_saves >= MAX_PENDING_JOBS
             || (!state.draining && start_drainer().is_err())
         {
-            let full = state.deadline.is_none() && state.pending.len() >= MAX_PENDING_JOBS;
+            let full = state.deadline.is_none() && state.in_flight_saves >= MAX_PENDING_JOBS;
             // No ticket was issued. The block is registered, so report
             // failure through the exact call, even if it was already canceled.
             drop(state);
@@ -114,6 +115,7 @@ impl Order {
         let ticket = state.issued;
         state.issued += 1;
         state.last_save = state.issued;
+        state.in_flight_saves += 1;
         state.draining = true;
         state.pending.push_back(Job {
             ticket,
@@ -133,7 +135,12 @@ impl Order {
                 break;
             };
             drop(state);
-            if let Some(deliver) = (job.run)(self.wait(job.ticket))
+            let deliver = (job.run)(self.wait(job.ticket));
+            {
+                let mut s = self.lock();
+                s.in_flight_saves = s.in_flight_saves.saturating_sub(1);
+            }
+            if let Some(deliver) = deliver
                 && let Err(deliver) = (self.launch)(deliver)
             {
                 deferred.push(deliver);
