@@ -4155,6 +4155,15 @@ fn unpack(
     out: &mut [u8],
     records: Option<&mut Vec<u8>>,
 ) -> Result<usize, HRESULT> {
+    if larp_gpu::gpu_decomp::enabled() {
+        let hint = match (tables.is_some(), request.options & ZLIB != 0) {
+            (true, true) => larp_gpu::gpu_decomp::DstorageHint::ZlibThenBcPack,
+            (true, false) => larp_gpu::gpu_decomp::DstorageHint::BcPack,
+            (false, true) => larp_gpu::gpu_decomp::DstorageHint::Zlib,
+            (false, false) => larp_gpu::gpu_decomp::DstorageHint::Raw,
+        };
+        let _ = larp_gpu::gpu_decomp::observe_dstorage_request(hint, source.len(), out.len());
+    }
     match tables {
         Some(tables) => stats::timed(Phase::Unpack, || unpack_bcpack(bc, source, out, tables, records))
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
@@ -5857,5 +5866,59 @@ mod queue_tests {
         assert!(!should_retry_unbuffered_as_buffered(0));
         assert!(should_retry_unbuffered_as_buffered(4 << 20));
         assert!(!should_retry_unbuffered_as_buffered((4 << 20) + 1));
+    }
+
+    #[test]
+    fn gpu_decomp_bridge_parity_and_batch_ring_framing() {
+        use larp_gpu::gpu_decomp::{
+            BatchRing, DecompCodec, decode_job_cpu, encode_bcpack_tile, encode_lz_block,
+        };
+
+        // Bit-exact parity between CPU zlib/libdeflate round-trip and GPU decomp CPU mirror.
+        let mut payload = Vec::new();
+        for i in 0..64u8 {
+            payload.extend_from_slice(&[i, i.wrapping_mul(3), 0x42, 0x99]);
+            payload.extend_from_slice(b"directstorage-gpu-decomp-parity!");
+        }
+        let mut def = zlib_rs::Deflate::new(6, true, 15);
+        let mut zbuf = vec![0u8; payload.len() + 256];
+        assert_eq!(
+            def.compress(&payload, &mut zbuf, zlib_rs::DeflateFlush::Finish).unwrap(),
+            zlib_rs::Status::StreamEnd
+        );
+        zbuf.truncate(def.total_out() as usize);
+
+        let mut cpu_out = vec![0u8; payload.len()];
+        assert_eq!(inflate_into(&zbuf, &mut cpu_out), Ok(payload.len()));
+        assert_eq!(cpu_out, payload);
+
+        let lz_enc = encode_lz_block(&payload);
+        let mut lz_out = vec![0u8; payload.len()];
+        assert_eq!(decode_job_cpu(DecompCodec::LzBlock, 0, &lz_enc, &mut lz_out), Ok(payload.len()));
+        assert_eq!(lz_out, cpu_out, "LZ block decoder must match CPU inflate byte-for-byte");
+
+        let bc_src = payload[..512].to_vec();
+        let bc_enc = encode_bcpack_tile(&bc_src, true).unwrap();
+        let mut bc_out = vec![0u8; bc_src.len()];
+        assert_eq!(
+            decode_job_cpu(
+                DecompCodec::BcPackTile,
+                larp_gpu::gpu_decomp::BCPACK_FLAG_16B,
+                &bc_enc,
+                &mut bc_out
+            ),
+            Ok(bc_src.len())
+        );
+        assert_eq!(bc_out, bc_src);
+
+        let mut ring = BatchRing::new(2, 4, 64 * 1024, 64 * 1024);
+        ring.push_job(DecompCodec::LzBlock, 0, &lz_enc, payload.len(), 1).unwrap();
+        ring.push_job(DecompCodec::BcPackTile, larp_gpu::gpu_decomp::BCPACK_FLAG_16B, &bc_enc, bc_src.len(), 2).unwrap();
+        let batch = ring.seal_batch().unwrap().expect("framed batch");
+        assert_eq!(batch.jobs.len(), 2);
+        assert_eq!(batch.jobs[0].src_offset % 4, 0);
+        assert_eq!(batch.jobs[1].src_offset % 4, 0);
+        assert_eq!(batch.jobs[1].dst_offset % 4, 0);
+        ring.release_slot(batch.slot_index);
     }
 }

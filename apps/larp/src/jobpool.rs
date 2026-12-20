@@ -330,3 +330,603 @@ mod tests {
         assert_eq!(read_pool(at(&none)), None);
     }
 }
+
+/// Lock-free Chase-Lev work-stealing deque and topology-pinned unified worker
+/// pool (`LARP_CHASE_LEV_POOL=0|1`, default `0` for clean Tier 1 A/B).
+///
+/// Memory model follows Le et al. (PPoPP 2013), *"Correct and Efficient
+/// Work-Stealing for Weak Memory Models"*, storing heap-boxed `*mut T` as
+/// `AtomicUsize` words inside power-of-two grow-only ring buffers. Retired
+/// rings remain allocated at stable addresses until the deque itself drops, so
+/// concurrent stealers never dereference freed storage and non-`Copy` task
+/// closures never experience speculative `ptr::read` aliasing UB.
+#[allow(dead_code)]
+pub mod chase_lev {
+    use std::cell::{Cell, UnsafeCell};
+    use std::collections::VecDeque;
+    use std::marker::PhantomData;
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering, fence};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    use std::thread::JoinHandle;
+
+    /// Result of a concurrent `steal` attempt on a [`ChaseLevDeque`].
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Steal<T> {
+        Empty,
+        Abort,
+        Success(T),
+    }
+
+    struct Ring {
+        buf: Box<[AtomicUsize]>,
+        mask: usize,
+    }
+
+    impl Ring {
+        fn new(cap: usize) -> Box<Self> {
+            debug_assert!(cap.is_power_of_two() && cap >= 2);
+            let buf = (0..cap).map(|_| AtomicUsize::new(0)).collect();
+            Box::new(Self { buf, mask: cap - 1 })
+        }
+
+        #[inline]
+        fn cap(&self) -> usize {
+            self.buf.len()
+        }
+
+        #[inline]
+        fn store(&self, index: usize, val: usize) {
+            self.buf[index & self.mask].store(val, Ordering::Relaxed);
+        }
+
+        #[inline]
+        fn load(&self, index: usize) -> usize {
+            self.buf[index & self.mask].load(Ordering::Relaxed)
+        }
+    }
+
+    /// Single-owner LIFO, multi-stealer FIFO lock-free Chase-Lev deque.
+    pub struct ChaseLevDeque<T> {
+        top: AtomicUsize,
+        bottom: AtomicUsize,
+        array: AtomicPtr<Ring>,
+        /// Owner-only storage for retired ring buffers kept alive until `Drop`
+        /// so concurrent stealers never hit use-after-free without epoch GC.
+        retired: UnsafeCell<Vec<Box<Ring>>>,
+        _marker: PhantomData<T>,
+    }
+
+    // SAFETY: `push`/`pop` are logically single-owner (enforced by worker ownership
+    // in `UnifiedWorkPool`); `steal` reads atomic ring pointers and word slots and
+    // transfers `T` ownership strictly to the winning CAS thread.
+    unsafe impl<T: Send> Send for ChaseLevDeque<T> {}
+    unsafe impl<T: Send> Sync for ChaseLevDeque<T> {}
+
+    impl<T> ChaseLevDeque<T> {
+        /// Creates a deque with power-of-two initial capacity (clamped to `>= 2`).
+        pub fn with_capacity(initial_cap: usize) -> Self {
+            let cap = initial_cap.max(2).next_power_of_two();
+            let ring = Box::into_raw(Ring::new(cap));
+            Self {
+                top: AtomicUsize::new(0),
+                bottom: AtomicUsize::new(0),
+                array: AtomicPtr::new(ring),
+                retired: UnsafeCell::new(Vec::new()),
+                _marker: PhantomData,
+            }
+        }
+
+        /// # Safety
+        /// Must be called only by the single owning thread.
+        pub unsafe fn push(&self, value: T) {
+            let b = self.bottom.load(Ordering::Relaxed);
+            let t = self.top.load(Ordering::Acquire);
+            let mut arr = self.array.load(Ordering::Relaxed);
+            // SAFETY: owner is the sole writer to `self.array` and `self.retired`.
+            let cap = unsafe { (*arr).cap() };
+            if b.wrapping_sub(t) as isize >= (cap as isize) - 1 {
+                let new_ring = Ring::new(cap.checked_mul(2).expect("chase-lev ring overflow"));
+                let mut i = t;
+                while i != b {
+                    // SAFETY: `arr` stays valid while owned by `self`.
+                    new_ring.store(i, unsafe { (*arr).load(i) });
+                    i = i.wrapping_add(1);
+                }
+                let new_ptr = Box::into_raw(new_ring);
+                let old_box = unsafe { Box::from_raw(arr) };
+                unsafe { (*self.retired.get()).push(old_box) };
+                self.array.store(new_ptr, Ordering::Release);
+                arr = new_ptr;
+            }
+            let raw = Box::into_raw(Box::new(value)) as usize;
+            // SAFETY: slot `b` is unoccupied and `arr` is valid.
+            unsafe { (*arr).store(b, raw) };
+            fence(Ordering::Release);
+            self.bottom.store(b.wrapping_add(1), Ordering::Relaxed);
+        }
+
+        /// # Safety
+        /// Must be called only by the single owning thread.
+        pub unsafe fn pop(&self) -> Option<T> {
+            let b = self.bottom.load(Ordering::Relaxed).wrapping_sub(1);
+            let arr = self.array.load(Ordering::Relaxed);
+            self.bottom.store(b, Ordering::Relaxed);
+            fence(Ordering::SeqCst);
+            let t = self.top.load(Ordering::Relaxed);
+            let diff = b.wrapping_sub(t) as isize;
+            if diff >= 0 {
+                // SAFETY: `t <= b`, slot `b` holds an initialized `Box<T>` pointer unless
+                // a stealer wins the `top` CAS below when `diff == 0`.
+                let raw = unsafe { (*arr).load(b) };
+                if diff == 0 {
+                    let won = self
+                        .top
+                        .compare_exchange(
+                            t,
+                            t.wrapping_add(1),
+                            Ordering::SeqCst,
+                            Ordering::Relaxed,
+                        )
+                        .is_ok();
+                    self.bottom.store(b.wrapping_add(1), Ordering::Relaxed);
+                    if !won {
+                        return None;
+                    }
+                }
+                // SAFETY: winning `pop` takes sole ownership of the `Box<T>`.
+                Some(*unsafe { Box::from_raw(raw as *mut T) })
+            } else {
+                self.bottom.store(b.wrapping_add(1), Ordering::Relaxed);
+                None
+            }
+        }
+
+        /// Attempts to steal the oldest task (FIFO). Safe to call concurrently
+        /// from any number of stealer threads.
+        pub fn steal(&self) -> Steal<T> {
+            let t = self.top.load(Ordering::Acquire);
+            fence(Ordering::SeqCst);
+            let b = self.bottom.load(Ordering::Acquire);
+            if (b.wrapping_sub(t) as isize) <= 0 {
+                return Steal::Empty;
+            }
+            let arr = self.array.load(Ordering::Acquire);
+            // SAFETY: retired rings stay alive until `ChaseLevDeque::drop`.
+            let raw = unsafe { (*arr).load(t) };
+            if self
+                .top
+                .compare_exchange(t, t.wrapping_add(1), Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+            {
+                // SAFETY: CAS winner owns the `Box<T>` stored at slot `t`.
+                Steal::Success(*unsafe { Box::from_raw(raw as *mut T) })
+            } else {
+                Steal::Abort
+            }
+        }
+
+        /// Approximate current queue depth (for diagnostics and tests).
+        pub fn len(&self) -> usize {
+            let b = self.bottom.load(Ordering::Acquire);
+            let t = self.top.load(Ordering::Acquire);
+            (b.wrapping_sub(t) as isize).max(0) as usize
+        }
+    }
+
+    impl<T> Drop for ChaseLevDeque<T> {
+        fn drop(&mut self) {
+            let mut t = *self.top.get_mut();
+            let b = *self.bottom.get_mut();
+            let arr = *self.array.get_mut();
+            // SAFETY: exclusive `&mut self` access in `Drop`.
+            while (b.wrapping_sub(t) as isize) > 0 {
+                let raw = unsafe { (*arr).load(t) };
+                if raw != 0 {
+                    drop(unsafe { Box::from_raw(raw as *mut T) });
+                }
+                t = t.wrapping_add(1);
+            }
+            drop(unsafe { Box::from_raw(arr) });
+            self.retired.get_mut().clear();
+        }
+    }
+
+    /// Type-erased one-shot work item executed by [`UnifiedWorkPool`].
+    pub type Job = Box<dyn FnOnce() + Send + 'static>;
+
+    struct Shared {
+        deques: Vec<ChaseLevDeque<Job>>,
+        injector: Mutex<VecDeque<Job>>,
+        wake: Condvar,
+        sleeping: AtomicUsize,
+        shutdown: AtomicBool,
+        steals: AtomicUsize,
+        executed: AtomicUsize,
+    }
+
+    thread_local! {
+        /// `(pool_id, worker_idx)` for lock-free nested `submit` into the owning worker's deque.
+        static CURRENT_WORKER: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    }
+
+    /// Unified topology-pinned Chase-Lev work-stealing runtime.
+    pub struct UnifiedWorkPool {
+        shared: Arc<Shared>,
+        workers: Mutex<Vec<JoinHandle<()>>>,
+        worker_count: usize,
+        pool_id: usize,
+    }
+
+    impl UnifiedWorkPool {
+        /// Creates a pool sized to `worker_count` (bounded by [`crate::thread_policy::unified_worker_cap`]).
+        pub fn new(requested: usize) -> Self {
+            let topo = larp_hle::cpus::this_pc();
+            let cap = crate::thread_policy::unified_worker_cap(
+                larp_hle::cpus::usable(),
+                topo.fast_cores,
+            );
+            let worker_count = requested.clamp(1, cap);
+            Self::spawn_exact(worker_count, true)
+        }
+
+        #[cfg(test)]
+        fn new_for_test(worker_count: usize) -> Self {
+            Self::spawn_exact(worker_count.max(1), false)
+        }
+
+        fn spawn_exact(worker_count: usize, pin: bool) -> Self {
+            static NEXT_POOL_ID: AtomicUsize = AtomicUsize::new(1);
+            let pool_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
+            let deques = (0..worker_count)
+                .map(|_| ChaseLevDeque::with_capacity(64))
+                .collect();
+            let shared = Arc::new(Shared {
+                deques,
+                injector: Mutex::new(VecDeque::new()),
+                wake: Condvar::new(),
+                sleeping: AtomicUsize::new(0),
+                shutdown: AtomicBool::new(false),
+                steals: AtomicUsize::new(0),
+                executed: AtomicUsize::new(0),
+            });
+            let mut workers = Vec::with_capacity(worker_count);
+            for idx in 0..worker_count {
+                let s = Arc::clone(&shared);
+                let handle = std::thread::Builder::new()
+                    .name(format!("larp-cl-{idx}"))
+                    .spawn(move || {
+                        if pin {
+                            let _ = crate::thread_policy::pin_current_worker(idx);
+                        }
+                        CURRENT_WORKER.with(|cell| cell.set(Some((pool_id, idx))));
+                        worker_loop(&s, idx);
+                        CURRENT_WORKER.with(|cell| cell.set(None));
+                    })
+                    .expect("spawn chase-lev worker");
+                workers.push(handle);
+            }
+            Self {
+                shared,
+                workers: Mutex::new(workers),
+                worker_count,
+                pool_id,
+            }
+        }
+
+        /// Number of worker threads owned by this pool.
+        pub fn worker_count(&self) -> usize {
+            self.worker_count
+        }
+
+        /// Total tasks successfully stolen across sibling deques.
+        pub fn steal_count(&self) -> usize {
+            self.shared.steals.load(Ordering::Relaxed)
+        }
+
+        /// Total tasks executed by this pool.
+        pub fn executed_count(&self) -> usize {
+            self.shared.executed.load(Ordering::Relaxed)
+        }
+
+        /// Submits a task. When called from inside one of this pool's own workers,
+        /// pushes lock-free onto the worker's local Chase-Lev deque; external callers
+        /// push onto the shared injector and wake one sleeping worker.
+        pub fn submit(&self, job: impl FnOnce() + Send + 'static) {
+            if self.shared.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            let boxed: Job = Box::new(job);
+            let local = CURRENT_WORKER.with(Cell::get);
+            if let Some((pid, idx)) = local
+                && pid == self.pool_id
+                && idx < self.worker_count
+            {
+                // SAFETY: `CURRENT_WORKER` guarantees only worker `idx` calls `push`.
+                unsafe { self.shared.deques[idx].push(boxed) };
+                fence(Ordering::SeqCst);
+                if self.shared.sleeping.load(Ordering::Acquire) > 0 {
+                    let _g = self.shared.injector.lock().unwrap_or_else(|e| e.into_inner());
+                    self.shared.wake.notify_one();
+                }
+                return;
+            }
+            {
+                let mut inj = self.shared.injector.lock().unwrap_or_else(|e| e.into_inner());
+                inj.push_back(boxed);
+                self.shared.wake.notify_one();
+            }
+        }
+
+        /// Signals all workers to finish queued work and exit, joining all handles.
+        pub fn shutdown(&self) {
+            self.shared.shutdown.store(true, Ordering::Release);
+            {
+                let _g = self.shared.injector.lock().unwrap_or_else(|e| e.into_inner());
+                self.shared.wake.notify_all();
+            }
+            let handles: Vec<JoinHandle<()>> = {
+                let mut guard = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *guard)
+            };
+            for h in handles {
+                let _ = h.join();
+            }
+        }
+    }
+
+    impl Drop for UnifiedWorkPool {
+        fn drop(&mut self) {
+            self.shutdown();
+        }
+    }
+
+    fn steal_from_siblings(shared: &Shared, self_idx: usize) -> Option<Job> {
+        let n = shared.deques.len();
+        if n <= 1 {
+            return None;
+        }
+        // Start right after `self_idx` so steals spread evenly across all siblings.
+        for offset in 1..n {
+            let victim = (self_idx + offset) % n;
+            loop {
+                match shared.deques[victim].steal() {
+                    Steal::Success(job) => {
+                        shared.steals.fetch_add(1, Ordering::Relaxed);
+                        return Some(job);
+                    }
+                    Steal::Abort => std::hint::spin_loop(),
+                    Steal::Empty => break,
+                }
+            }
+        }
+        None
+    }
+
+    fn pop_injector(shared: &Shared) -> Option<Job> {
+        shared
+            .injector
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+    }
+
+    fn worker_loop(shared: &Shared, idx: usize) {
+        let mine = &shared.deques[idx];
+        loop {
+            // 1. Local LIFO pop (warmest cache line).
+            // SAFETY: thread `idx` is the sole owner of `deques[idx]`.
+            if let Some(job) = unsafe { mine.pop() } {
+                job();
+                shared.executed.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            // 2. Lock-free FIFO steal from siblings.
+            if let Some(job) = steal_from_siblings(shared, idx) {
+                job();
+                shared.executed.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            // 3. Shared injector queue.
+            if let Some(job) = pop_injector(shared) {
+                job();
+                shared.executed.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            // 4. Park cleanly with Dekker recheck so no local or external push is missed.
+            let mut inj = shared.injector.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(job) = inj.pop_front() {
+                drop(inj);
+                job();
+                shared.executed.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            shared.sleeping.fetch_add(1, Ordering::SeqCst);
+            fence(Ordering::SeqCst);
+            let any_sibling = shared
+                .deques
+                .iter()
+                .enumerate()
+                .any(|(j, d)| j != idx && d.len() > 0);
+            if any_sibling || shared.shutdown.load(Ordering::Acquire) {
+                shared.sleeping.fetch_sub(1, Ordering::Release);
+                if any_sibling {
+                    continue;
+                }
+                break;
+            }
+            let _inj = shared.wake.wait(inj).unwrap_or_else(|e| e.into_inner());
+            shared.sleeping.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    /// Returns the process-wide unified Chase-Lev pool when `LARP_CHASE_LEV_POOL=1`,
+    /// or `None` with zero threads and zero overhead when disabled (default `0`).
+    #[allow(dead_code)]
+    pub fn global_pool() -> Option<&'static UnifiedWorkPool> {
+        if !crate::thread_policy::chase_lev_pool_enabled() {
+            return None;
+        }
+        static POOL: OnceLock<UnifiedWorkPool> = OnceLock::new();
+        Some(POOL.get_or_init(|| {
+            let topo = larp_hle::cpus::this_pc();
+            let cap = crate::thread_policy::unified_worker_cap(
+                larp_hle::cpus::usable(),
+                topo.fast_cores,
+            );
+            tracing::info!(
+                workers = cap,
+                fast_cores = topo.fast_cores,
+                usable = larp_hle::cpus::usable(),
+                "jobpool: LARP_CHASE_LEV_POOL=1 unified topology-pinned work-stealing runtime active"
+            );
+            UnifiedWorkPool::new(cap)
+        }))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        #[test]
+        fn deque_lifo_pop_fifo_steal_and_growth() {
+            let dq = ChaseLevDeque::with_capacity(4);
+            assert_eq!(dq.steal(), Steal::Empty);
+            unsafe {
+                assert_eq!(dq.pop(), None);
+                for i in 0..4096usize {
+                    dq.push(i);
+                }
+            }
+            assert_eq!(dq.len(), 4096);
+            // Steal returns FIFO from oldest end.
+            assert_eq!(dq.steal(), Steal::Success(0));
+            assert_eq!(dq.steal(), Steal::Success(1));
+            // Pop returns LIFO from newest end.
+            unsafe {
+                assert_eq!(dq.pop(), Some(4095));
+                assert_eq!(dq.pop(), Some(4094));
+            }
+            let mut seen = vec![0usize; 4096];
+            seen[0] = 1;
+            seen[1] = 1;
+            seen[4094] = 1;
+            seen[4095] = 1;
+            loop {
+                match dq.steal() {
+                    Steal::Success(v) => seen[v] += 1,
+                    Steal::Abort => continue,
+                    Steal::Empty => break,
+                }
+            }
+            assert!(seen.into_iter().all(|c| c == 1));
+        }
+
+        #[test]
+        fn deque_high_contention_one_producer_eight_stealers() {
+            const TOTAL: usize = 8192;
+            let dq = Arc::new(ChaseLevDeque::<usize>::with_capacity(8));
+            let counts: Arc<Vec<AtomicUsize>> =
+                Arc::new((0..TOTAL).map(|_| AtomicUsize::new(0)).collect());
+            let done = Arc::new(AtomicBool::new(false));
+            let stealers: Vec<_> = (0..8)
+                .map(|_| {
+                    let dq = Arc::clone(&dq);
+                    let counts = Arc::clone(&counts);
+                    let done = Arc::clone(&done);
+                    std::thread::spawn(move || {
+                        let mut taken = 0usize;
+                        loop {
+                            match dq.steal() {
+                                Steal::Success(v) => {
+                                    counts[v].fetch_add(1, Ordering::Relaxed);
+                                    taken += 1;
+                                }
+                                Steal::Abort => std::hint::spin_loop(),
+                                Steal::Empty => {
+                                    if done.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    std::thread::yield_now();
+                                }
+                            }
+                        }
+                        taken
+                    })
+                })
+                .collect();
+            for i in 0..TOTAL {
+                // SAFETY: test main thread is the sole producer.
+                unsafe { dq.push(i) };
+                if i % 5 == 0
+                    && let Some(v) = unsafe { dq.pop() }
+                {
+                    counts[v].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            done.store(true, Ordering::Release);
+            let stolen: usize = stealers.into_iter().map(|h| h.join().unwrap()).sum();
+            assert!(stolen > 0, "expected stealers to steal tasks");
+            for (idx, c) in counts.iter().enumerate() {
+                assert_eq!(c.load(Ordering::Relaxed), 1, "task {idx} executed wrong number of times");
+            }
+        }
+
+        #[test]
+        fn unified_pool_nested_fanout_fairness_and_clean_shutdown() {
+            const ROOTS: usize = 64;
+            const CHILDREN: usize = 64;
+            const TOTAL: usize = ROOTS * CHILDREN;
+            let pool = Arc::new(UnifiedWorkPool::new_for_test(8));
+            assert_eq!(pool.worker_count(), 8);
+            let seen: Arc<Vec<AtomicUsize>> =
+                Arc::new((0..TOTAL).map(|_| AtomicUsize::new(0)).collect());
+            let completed = Arc::new(AtomicUsize::new(0));
+            for r in 0..ROOTS {
+                let pool_ref = Arc::clone(&pool);
+                let seen = Arc::clone(&seen);
+                let completed = Arc::clone(&completed);
+                pool.submit(move || {
+                    for c in 0..CHILDREN {
+                        let id = r * CHILDREN + c;
+                        let seen = Arc::clone(&seen);
+                        let completed = Arc::clone(&completed);
+                        pool_ref.submit(move || {
+                            // Tiny work spin so sibling workers actively steal from busy locals.
+                            let mut acc = id;
+                            for k in 1..64usize {
+                                acc = acc.wrapping_mul(31).wrapping_add(k);
+                            }
+                            std::hint::black_box(acc);
+                            seen[id].fetch_add(1, Ordering::Relaxed);
+                            completed.fetch_add(1, Ordering::Relaxed);
+                        });
+                    }
+                });
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while completed.load(Ordering::Acquire) < TOTAL && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(completed.load(Ordering::Acquire), TOTAL);
+            for (id, slot) in seen.iter().enumerate() {
+                assert_eq!(slot.load(Ordering::Relaxed), 1, "child {id} ran wrong count");
+            }
+            assert!(pool.steal_count() > 0, "expected work-stealing across sibling workers");
+            pool.shutdown();
+            assert_eq!(pool.executed_count(), ROOTS + TOTAL);
+        }
+
+        #[test]
+        fn unified_pool_respects_topology_caps_and_disabled_default() {
+            assert_eq!(crate::thread_policy::unified_worker_cap(16, 8), 16);
+            assert!(crate::thread_policy::unified_worker_cap(64, 8) <= 24);
+            assert!(crate::thread_policy::unified_worker_cap(64, 16) <= 36);
+            // Default env (unset) leaves global_pool disabled with zero threads.
+            if std::env::var_os("LARP_CHASE_LEV_POOL").is_none() {
+                assert!(global_pool().is_none());
+            }
+        }
+    }
+}
