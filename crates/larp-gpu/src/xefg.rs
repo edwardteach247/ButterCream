@@ -174,7 +174,7 @@ struct Api {
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 static VERSION: OnceLock<String> = OnceLock::new();
 
-fn asked() -> u32 {
+fn env_asked() -> u32 {
     if let Ok(v) = std::env::var("LARP_XESS_FG").or_else(|_| std::env::var("JAXE_XESS_FG")) {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
@@ -186,7 +186,22 @@ fn asked() -> u32 {
                 .unwrap_or(0);
         }
     }
+    0
+}
+
+fn asked() -> u32 {
+    let env = env_asked();
+    if env > 0 {
+        return env;
+    }
     crate::dlssfg::asked_xess_multiplier()
+}
+
+/// Generation is wanted at this frame: frame generation is not off in settings
+/// and either `LARP_XESS_FG`/`JAXE_XESS_FG` asked for it or XeSS is still the
+/// generator selected in F10 (`WL-A12`, `61-aura 5299d68`/`cbdfc09`, GPL-3.0-or-later).
+pub(crate) fn wanted_now() -> bool {
+    crate::dlssfg::asked_count() > 0 && (env_asked() > 0 || crate::dlssfg::asked_xess_multiplier() > 0)
 }
 
 pub(crate) fn on() -> bool {
@@ -1181,7 +1196,11 @@ pub(crate) fn tag(
         None
     };
     let want_mult = asked();
-    if generation_blocked(want_mult, PAUSED.load(Relaxed), crate::overlay::shown()) {
+    // Gate on `wanted_now()` so toggling F10 off or switching generators stops
+    // XeSS-FG immediately while keeping the proxy swap chain alive (`WL-A12`).
+    // Do NOT gate on `overlay::shown()` here because `shown()` includes F9 perf
+    // overlay and top toasts (`Place::Corner`/`Place::Top`), not only F10 menu.
+    if !wanted_now() || generation_blocked(want_mult, PAUSED.load(Relaxed), false) {
         set_enabled(api, r, false);
         return None;
     }

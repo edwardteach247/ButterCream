@@ -754,35 +754,84 @@ fn wait_for(fence: &ID3D12Fence, value: u64, deadline: Instant) -> windows::core
     result
 }
 
+/// Heartbeat slice for paging waits: counts waits that outlive one beat so
+/// VRAM pressure tracking can inspect [`paging_stalls`] without taking locks
+/// inside a descriptor-heap or submission wait (`82-cal 4bb9eca`, vodka#4608).
+const BEAT: Duration = Duration::from_millis(50);
+static STALLS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of paging waits that have outlived one 50 ms [`BEAT`].
+#[allow(dead_code)]
+pub(crate) fn paging_stalls() -> u64 {
+    STALLS.load(Ordering::Relaxed)
+}
+
 #[inline(never)]
 fn wait_until(
     value: u64,
     deadline: Instant,
-    mut completed: impl FnMut() -> u64,
+    completed: impl FnMut() -> u64,
     register: impl FnOnce(HANDLE) -> windows::core::Result<()>,
 ) -> windows::core::Result<()> {
+    wait_until_with(
+        value,
+        deadline,
+        Instant::now,
+        BEAT,
+        completed,
+        register,
+        |handle, timeout_ms| {
+            // SAFETY: the TLS event handle stays open through this wait.
+            unsafe { WaitForSingleObject(handle, timeout_ms) != WAIT_FAILED }
+        },
+        std::thread::sleep,
+        || {
+            STALLS.fetch_add(1, Ordering::Relaxed);
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wait_until_with(
+    value: u64,
+    deadline: Instant,
+    now: impl Fn() -> Instant,
+    beat: Duration,
+    mut completed: impl FnMut() -> u64,
+    register: impl FnOnce(HANDLE) -> windows::core::Result<()>,
+    mut wait_event: impl FnMut(HANDLE, u32) -> bool,
+    mut sleep_poll: impl FnMut(Duration),
+    mut on_stall: impl FnMut(),
+) -> windows::core::Result<()> {
     let mut done = completed();
-    if done < value && Instant::now() < deadline {
+    let began = now();
+    let mut stalled = false;
+    if done < value && began < deadline {
         let mut event = PAGING_EVENT.with(|event| *event).filter(|&event| register(event).is_ok());
         let mut spins = 32;
         while done < value {
-            let left = deadline.saturating_duration_since(Instant::now());
+            let cur = now();
+            let left = deadline.saturating_duration_since(cur);
             if left.is_zero() {
                 break;
             }
+            let slice = left.min(beat);
             if let Some(handle) = event {
-                let rem_ms = left.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
-                // SAFETY: the TLS event handle stays open through this wait.
-                if unsafe { WaitForSingleObject(handle, rem_ms) } == WAIT_FAILED {
+                let rem_ms = slice.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
+                if !wait_event(handle, rem_ms) {
                     event = None;
                 }
             } else if spins > 0 {
                 spins -= 1;
                 std::hint::spin_loop();
             } else {
-                std::thread::sleep(left.min(PAGING_FALLBACK_POLL));
+                sleep_poll(slice.min(PAGING_FALLBACK_POLL));
             }
             done = completed();
+            if !stalled && done < value && now().saturating_duration_since(began) >= beat {
+                stalled = true;
+                on_stall();
+            }
         }
     }
     if done < value {
@@ -1118,5 +1167,52 @@ mod tests {
             let err = super::wait_until(1, began + Duration::from_millis(5), || 0, |_| registration).unwrap_err();
             assert_eq!(err.code(), ERROR_TIMEOUT.to_hresult());
         }
+    }
+
+    #[test]
+    fn wait_until_counts_paging_stall_once_after_one_beat() {
+        use std::cell::Cell;
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let looks = Cell::new(0u32);
+        let stalls = Cell::new(0u32);
+        let ok = super::wait_until_with(
+            1,
+            t0 + Duration::from_secs(5),
+            || clock.get(),
+            super::BEAT,
+            || u64::from(looks.get() >= 5),
+            |_| Err(windows::Win32::Foundation::E_NOTIMPL.into()),
+            |_, _| false,
+            |_| {
+                looks.set(looks.get() + 1);
+                clock.set(clock.get() + Duration::from_millis(30));
+            },
+            || stalls.set(stalls.get() + 1),
+        );
+        assert!(ok.is_ok());
+        assert_eq!(looks.get(), 5);
+        assert_eq!(stalls.get(), 1);
+
+        let fast_stalls = Cell::new(0u32);
+        let fast_looks = Cell::new(0u32);
+        let fast_ok = super::wait_until_with(
+            1,
+            t0 + Duration::from_secs(5),
+            || t0 + Duration::from_millis(10),
+            super::BEAT,
+            || {
+                fast_looks.set(fast_looks.get() + 1);
+                u64::from(fast_looks.get() >= 2)
+            },
+            |_| Err(windows::Win32::Foundation::E_NOTIMPL.into()),
+            |_, _| false,
+            |_| {},
+            || fast_stalls.set(fast_stalls.get() + 1),
+        );
+        assert!(fast_ok.is_ok());
+        assert_eq!(fast_stalls.get(), 0);
     }
 }

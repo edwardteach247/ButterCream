@@ -389,6 +389,14 @@ pub(crate) fn swap_chain_buffers(plain: u32) -> u32 {
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
     if crate::xefg::presents() {
+        // WL-A12 (`61-aura 5299d68`/`cbdfc09`, GPL-3.0-or-later): clear status
+        // when FG is toggled off and surface restart notice when switched away.
+        if asked() == 0 {
+            return String::new();
+        }
+        if !crate::xefg::wanted_now() {
+            return "Intel XeSS frame generation is off; another generator takes over at the game's next start (restart the game).".to_owned();
+        }
         let cap_note = match crate::xefg::capped() {
             Some((req, cap)) => format!(" ({req}x requested; capped at {cap}x on non-Intel GPUs — 3x/4x require Intel Arc)"),
             None => String::new(),
@@ -477,16 +485,25 @@ fn wanted() -> (Generator, u32) {
 }
 
 /// The frames generated to each of the title's as of its last present (0:
-/// off), and the generator (its index and one; 0: off); changed only by
-/// [`switch`], under the lock of [`PRESENTING`], which holds a presenting
-/// side exactly while they are not 0.
+/// off or paused while no upscaler inputs arrive), and the generator (its
+/// index and one; 0: off); changed only under [`PRESENTING`].
 static GENERATED_EACH: AtomicU32 = AtomicU32::new(0);
 static RUNNING: AtomicU32 = AtomicU32::new(0);
+/// While generation is paused by [`idle`] (`LARP_FG_PAUSE_IDLE`): the count in
+/// use before pausing, restored on the next frame with inputs.
+static PAUSED_EACH: AtomicU32 = AtomicU32::new(0);
 
-/// The frames generated to each of the title's now (0: off).
+/// The frames generated to each of the title's now (0: off or paused).
 #[inline(always)]
 pub fn generated_each() -> u32 {
     GENERATED_EACH.load(Relaxed)
+}
+
+/// True while a generator is actively generating OR paused during a no-input
+/// screen (`WL-A4`, `26-mandy acb02f096`, GPL-3.0-or-later).
+#[inline(always)]
+pub(crate) fn armed() -> bool {
+    generated_each() != 0 || PAUSED_EACH.load(Relaxed) != 0
 }
 
 /// The generator that generates now.
@@ -921,8 +938,10 @@ static SKODAR_INPUTS: Mutex<SkodarInputs> = Mutex::new(SkodarInputs {
     present: 0,
 });
 
-/// Previous title camera view for Skodar (`View::clip_to_clip_of`).
-static SKODAR_EARLIER: Mutex<Option<View>> = Mutex::new(None);
+/// As for Streamline camera tracking, distinguish a skipped frame (`None`)
+/// from an active frame with the fallback camera (`Some(None)`) so staying on
+/// the fallback keeps its history (`70-fidelity 7816e71`, GPL-3.0-or-later).
+static SKODAR_EARLIER: Mutex<Option<Option<View>>> = Mutex::new(None);
 /// Side command-list runner for drawing Skodar's pre-HUD colour plane.
 static SKODAR_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
 /// 6-slot rotating RT ring for Skodar's pre-HUD colour (6x MFG never laps an in-flight slot).
@@ -994,6 +1013,8 @@ static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 /// Since the start; by generator.
 static FEATURES: [AtomicU64; GENERATORS] = [const { AtomicU64::new(0) }; GENERATORS];
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
+/// Features made anew after a single NGX `PlatformError` (`0xBAD00002`, `WL-A4`).
+static PLATFORM_REMADE: AtomicU64 = AtomicU64::new(0);
 
 fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
     // SAFETY: a live resource.
@@ -1093,7 +1114,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // Streamline's frame generation (`crate::slfg` or `crate::skodar`) or Intel XeFG tags the same copies.
     let sl_active = crate::slfg::live() && (dlss_chosen() || crate::slfg::generating() != 0);
     let streamline = sl_active || (skodar_asked() && crate::skodar::ready());
-    if generated_each() == 0 && !(streamline && asked() != 0) && !crate::xefg::on() {
+    if !armed() && !(streamline && asked() != 0) && !crate::xefg::on() {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -1695,9 +1716,15 @@ struct Presenting {
     /// The next evaluation starts anew: the frame before it was not given
     /// to the feature.
     anew: bool,
+    /// Native DLSS cadence/reset tracker capped at 500 ms (`02-larpcity #375`).
+    dlss_history: DlssHistory,
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
+    /// Consecutive title frames without upscaler inputs (`WL-A4`).
+    idle_frames: u32,
+    /// Feature was already remade once after `PlatformError` since last success (`WL-A4`).
+    platform_remade: bool,
     /// The first generated picture of the title's last frame, until the card
     /// has made it: our fence's value behind it, and the title's present.
     /// The pictures that wait are shown at their steps from when it is made
@@ -2311,8 +2338,11 @@ impl Presenting {
             earlier: None,
             earlier_gen: None,
             anew: true,
+            dlss_history: DlssHistory::default(),
             step: Duration::from_micros(33_333),
             failures: 0,
+            idle_frames: 0,
+            platform_remade: false,
             anchor: None,
             mid: Midframe::new(),
         })
@@ -2903,6 +2933,196 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
     Some(NgxFeature { handle: handle as usize, params: params as usize })
 }
 
+/// NGX `PlatformError` (`0xBAD00002`): eligible for one-shot feature remake (`WL-A4`).
+const PLATFORM_ERROR: u32 = 0xBAD0_0002;
+/// Title frames without inputs before pausing generation (`WL-A4`).
+const IDLE_FRAMES: u32 = 3;
+/// Idle copy pairs of the current shape kept under VRAM pressure (`20-tequila f18e93e`).
+const KEEP_IDLE_COPIES: usize = 3;
+
+#[derive(Clone, Copy)]
+struct FrameReset(bool);
+
+impl FrameReset {
+    fn ngx_value(self, index: u32) -> u32 {
+        u32::from(self.0 && index == 1)
+    }
+}
+
+fn frame_reset(generator: Generator, history: &mut DlssHistory, now: Instant, anew: bool) -> FrameReset {
+    FrameReset(if generator == Generator::Dlss {
+        history.needs_reset(now, anew)
+    } else {
+        *history = DlssHistory::default();
+        anew
+    })
+}
+
+/// Tracks native DLSS frame intervals separately from pacing, capping the
+/// learned reset threshold at 500 ms so a slow cadence never masks long pauses
+/// (`02-larpcity #375`, GPL-3.0-or-later).
+#[derive(Clone, Copy, Default)]
+struct DlssHistory {
+    previous: Option<Instant>,
+    usual: Duration,
+    slow: Option<Duration>,
+    slow_streak: u8,
+}
+
+impl DlssHistory {
+    fn needs_reset(&mut self, now: Instant, anew: bool) -> bool {
+        const FLOOR: Duration = Duration::from_millis(100);
+        const MAX_CADENCE: Duration = Duration::from_millis(500);
+        const GAP_INTERVALS: u32 = 3;
+        const EMA_WEIGHT: u32 = 8;
+        const SLOW_REBASE_STREAK: u8 = 3;
+
+        let previous = self.previous.replace(now);
+        let Some(last) = previous.filter(|_| !anew) else {
+            self.usual = Duration::ZERO;
+            self.slow = None;
+            self.slow_streak = 0;
+            return true;
+        };
+        let elapsed = now.saturating_duration_since(last);
+        let limit = FLOOR.max(self.usual.saturating_mul(GAP_INTERVALS)).min(MAX_CADENCE);
+        if elapsed > limit {
+            if elapsed <= MAX_CADENCE {
+                let consistent = self.slow.is_some_and(|anchor| {
+                    elapsed <= anchor.saturating_mul(2) && anchor <= elapsed.saturating_mul(2)
+                });
+                if consistent {
+                    self.slow_streak = self.slow_streak.saturating_add(1);
+                    if self.slow_streak >= SLOW_REBASE_STREAK {
+                        self.usual = elapsed;
+                        self.slow = None;
+                        self.slow_streak = 0;
+                        return false;
+                    }
+                } else {
+                    self.slow = Some(elapsed);
+                    self.slow_streak = 1;
+                }
+            } else {
+                self.slow = None;
+                self.slow_streak = 0;
+            }
+            return true;
+        }
+        self.slow = None;
+        self.slow_streak = 0;
+        if !elapsed.is_zero() {
+            self.usual = if self.usual.is_zero() {
+                elapsed
+            } else {
+                self.usual.saturating_mul(EMA_WEIGHT - 1).saturating_add(elapsed) / EMA_WEIGHT
+            };
+        }
+        false
+    }
+}
+
+fn pause_idle() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_FG_PAUSE_IDLE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn idle_step(paused: bool, frames: u32, has_inputs: bool, most: u32) -> (u32, bool) {
+    if has_inputs {
+        return (0, false);
+    }
+    let frames = frames.saturating_add(1);
+    (frames, paused || frames >= most)
+}
+
+fn idle(p: &mut Presenting, each: u32, has_inputs: bool) {
+    if !pause_idle() {
+        return;
+    }
+    let was = PAUSED_EACH.load(Relaxed) != 0;
+    let (frames, paused) = idle_step(was, p.idle_frames, has_inputs, IDLE_FRAMES);
+    p.idle_frames = frames;
+    if paused == was {
+        return;
+    }
+    if paused {
+        PAUSED_EACH.store(each, Relaxed);
+        GENERATED_EACH.store(0, Relaxed);
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                "frame generation: paused while frames arrive without inputs (map/pause screen); resumes on next frame with inputs (LARP_FG_PAUSE_IDLE=0 disables)"
+            );
+        }
+    } else {
+        PAUSED_EACH.store(0, Relaxed);
+        GENERATED_EACH.store(each, Relaxed);
+        p.anew = true;
+        p.earlier = None;
+        p.earlier_gen = None;
+    }
+}
+
+fn platform_retry() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_FG_PLATFORM_RETRY")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn remakes_after(platform_error: bool, remade: bool, on: bool) -> bool {
+    on && platform_error && !remade
+}
+
+fn surplus_copies<K: PartialEq>(slots: &[(bool, K)], pressure: bool) -> Vec<usize> {
+    let current = slots.iter().find(|(idle, _)| !idle).map(|(_, shape)| shape);
+    let mut kept = 0;
+    let mut surplus = Vec::new();
+    for (index, (idle, shape)) in slots.iter().enumerate() {
+        if !idle {
+            continue;
+        }
+        if current.is_some_and(|c| c != shape) || (pressure && kept >= KEEP_IDLE_COPIES) {
+            surplus.push(index);
+        } else {
+            kept += 1;
+        }
+    }
+    surplus
+}
+
+fn trim_running_copies() {
+    let pressure = crate::cardmem::over_target();
+    let detached = {
+        let mut pool = match COPIES.try_lock() {
+            Ok(pool) => pool,
+            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        };
+        let slots: Vec<_> = pool.sets.iter().map(|pair| (Arc::strong_count(pair) == 1, pair.made_for)).collect();
+        let surplus = surplus_copies(&slots, pressure);
+        if surplus.is_empty() {
+            return;
+        }
+        surplus.into_iter().rev().map(|index| pool.sets.swap_remove(index)).collect::<Vec<_>>()
+    };
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        tracing::info!(
+            released = detached.len(),
+            pressure,
+            "frame generation: stale/surplus idle input copies released while running (said once)"
+        );
+    }
+    drop(detached);
+}
+
 /// What one of NGX's evaluations is told, besides its index.
 struct Evaluation<'a> {
     feature: &'a NgxFeature,
@@ -2911,7 +3131,7 @@ struct Evaluation<'a> {
     view: &'a View,
     clip_to_earlier: [[f32; 4]; 4],
     earlier_to_clip: [[f32; 4]; 4],
-    reset: bool,
+    reset: FrameReset,
     count: u32,
     frame_id: u64,
     /// The colour without the interface (`crate::hudless`), read as
@@ -3004,7 +3224,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(color_hdr));
     map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
     map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
-    map.set_u32(c"DLSSG.Reset", u32::from(e.reset && index == 1));
+    map.set_u32(c"DLSSG.Reset", e.reset.ngx_value(index));
     map.set_u32(c"DLSSG.AutomodeOverrideReset", 0);
     map.set_u32(c"DLSSG.NotRenderingGameFrames", 0);
     map.set_u32(c"DLSSG.OrthoProjection", 0);
@@ -3049,7 +3269,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
                 frame_id = e.frame_id,
                 count = e.count,
                 index,
-                reset = e.reset,
+                reset = e.reset.0,
                 "DLSS frame generation: NGX evaluate parameters on first failure"
             );
         }
@@ -3114,7 +3334,10 @@ fn switch(
     window: ([u32; 2], DXGI_FORMAT),
     (generator, wanted): (Generator, u32),
 ) -> Option<MutexGuard<'static, Option<Presenting>>> {
-    let current = generated_each();
+    let current = match PAUSED_EACH.load(Relaxed) {
+        0 => generated_each(),
+        held => held,
+    };
     if wanted == 0 || current == 0 {
         if current != 0 {
             disable_midframe();
@@ -3128,6 +3351,7 @@ fn switch(
         if current != 0 {
             forget_inputs();
             disable_midframe();
+            PAUSED_EACH.store(0, Relaxed);
             GENERATED_EACH.store(0, Relaxed);
             RUNNING.store(0, Relaxed);
             tracing::info!("frame generation: off; the title's frames are presented as they are");
@@ -3225,10 +3449,11 @@ pub(crate) fn present_with_descs(
             reflex,
         );
     }
-    if target.1 == 0 && generated_each() == 0 && !DRAIN_PENDING.load(Acquire) {
+    if target.1 == 0 && !armed() && !DRAIN_PENDING.load(Acquire) {
         // Off, and nothing of ours is left.
         return false;
     }
+    trim_running_copies();
     let _zone = larp_tracy::zone!("frame generation: present");
     let Some(mut presenting) = switch(host, swap_chain, (window, format), target) else {
         return false;
@@ -3261,10 +3486,18 @@ pub(crate) fn present_with_descs(
         p.earlier_gen = None;
         false
     };
-    if plain || crate::overlay::shown() {
+    // V7-A6 (#30): do NOT gate DLSS-FG on `overlay::shown()` because `shown()`
+    // is true whenever F9 perf overlay (`Place::Corner`) or a status toast
+    // (`Place::Top`) is visible, which blocked DLSS-FG for ~9 min after boot!
+    // `present_pending` already composites overlays cleanly after FG.
+    if plain {
         return aside(p, &STEPPED_ASIDE);
     }
-    let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
+    let Some(inputs) = inputs else {
+        idle(p, each, false);
+        return aside(p, &NO_INPUTS);
+    };
+    idle(p, each, true);
     // Measured on every frame with inputs, also one that steps aside below.
     let gap = inputs_gap();
     if generator == Generator::Mvfg && !input_sizes_fit(inputs.render, inputs.vectors_size, inputs.copies.made_for) {
@@ -3320,7 +3553,14 @@ pub(crate) fn present_with_descs(
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
     };
-    let reset = p.anew || inputs.reset || p.earlier.is_none() || p.earlier_gen != Some(inputs.generation) || gap;
+    let anew = p.anew
+        || inputs.reset
+        || p.earlier.is_none()
+        || p.earlier_gen != Some(inputs.generation)
+        || (generator != Generator::Dlss && gap);
+    let mut dlss_history = p.dlss_history;
+    let decision = frame_reset(generator, &mut dlss_history, now, anew);
+    let reset = decision.0;
     let earlier = p.earlier.unwrap_or(view);
     // FSR, DittoSR, and MVFG treat `render` as `max_render`, so dynamic-res
     // steps below the created ceiling reuse the existing context without
@@ -3358,6 +3598,7 @@ pub(crate) fn present_with_descs(
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
     let mut eval_invalid_param = false;
+    let mut eval_platform_error = false;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = clamp_step(p.step).as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
@@ -3458,7 +3699,7 @@ pub(crate) fn present_with_descs(
                             view: &view,
                             clip_to_earlier: single(&view.clip_to_clip_of(&earlier)),
                             earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
-                            reset,
+                            reset: decision,
                             count: each,
                             frame_id,
                             hudless: hudless_fit(hudless.as_ref(), &pictures.kept),
@@ -3467,6 +3708,7 @@ pub(crate) fn present_with_descs(
                             let result = evaluate(list, &evaluation, index);
                             if !succeeded(result) {
                                 eval_invalid_param = result == NGX_INVALID_PARAMETER;
+                                eval_platform_error = result == PLATFORM_ERROR;
                                 failure = Some(format!("an evaluation returned {result:#x}"));
                                 break;
                             }
@@ -3699,7 +3941,7 @@ pub(crate) fn present_with_descs(
             view: &view,
             clip_to_earlier: single(&view.clip_to_clip_of(&earlier)),
             earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
-            reset,
+            reset: decision,
             count: each,
             frame_id,
             hudless: hudless_fit(hudless.as_ref(), &pictures.kept),
@@ -3709,6 +3951,7 @@ pub(crate) fn present_with_descs(
                 let result = evaluate(list, &evaluation, index);
                 if !succeeded(result) {
                     eval_invalid_param = result == NGX_INVALID_PARAMETER;
+                    eval_platform_error = result == PLATFORM_ERROR;
                     failure = Some(format!("compute-queue NGX evaluation returned {result:#x}"));
                     break;
                 }
@@ -3766,28 +4009,41 @@ pub(crate) fn present_with_descs(
             if eval_invalid_param {
                 warn_if_dlss_version_mismatch();
             }
-            static SAID: [AtomicBool; GENERATORS] = [const { AtomicBool::new(false) }; GENERATORS];
-            if !SAID[generator.index()].swap(true, Relaxed) {
-                tracing::error!(
-                    "{} frame generation: {why}; the frame is presented as it is (said once; counted)",
+            if !ngx_compute_failed && remakes_after(eval_platform_error, p.platform_remade, platform_retry()) {
+                p.platform_remade = true;
+                if let Some(old) = p.feature.take() {
+                    p.retire(Box::new(old));
+                }
+                p.refused = None;
+                PLATFORM_REMADE.fetch_add(1, Relaxed);
+                tracing::warn!(
+                    "{} frame generation: {why}; remaking the feature at the next frame (LARP_FG_PLATFORM_RETRY=0 counts it as a failure)",
                     generator.name()
                 );
-            }
-            if ngx_compute_failed {
-                // W8C-3 (`LARP_FG_COMPUTE`): fall back to the graphics queue after 3
-                // consecutive compute-queue failures without disabling DLSS FG itself!
-                p.ngx_compute_failures += 1;
-                if p.ngx_compute_failures >= COMPUTE_FAILURES_TO_GIVE_UP
-                    && !NGX_COMPUTE_GIVEN_UP.swap(true, Relaxed)
-                {
-                    tracing::warn!(
-                        "frame generation: {COMPUTE_FAILURES_TO_GIVE_UP} async-compute NGX evaluations failed ({why}); falling back to graphics queue"
+            } else {
+                static SAID: [AtomicBool; GENERATORS] = [const { AtomicBool::new(false) }; GENERATORS];
+                if !SAID[generator.index()].swap(true, Relaxed) {
+                    tracing::error!(
+                        "{} frame generation: {why}; the frame is presented as it is (said once; counted)",
+                        generator.name()
                     );
                 }
-            } else {
-                p.failures += 1;
-                if p.failures >= FAILURES_TO_GIVE_UP {
-                    give_up(generator, format_args!("{FAILURES_TO_GIVE_UP} generations failed in a row, the last: {why}"));
+                if ngx_compute_failed {
+                    // W8C-3 (`LARP_FG_COMPUTE`): fall back to the graphics queue after 3
+                    // consecutive compute-queue failures without disabling DLSS FG itself!
+                    p.ngx_compute_failures += 1;
+                    if p.ngx_compute_failures >= COMPUTE_FAILURES_TO_GIVE_UP
+                        && !NGX_COMPUTE_GIVEN_UP.swap(true, Relaxed)
+                    {
+                        tracing::warn!(
+                            "frame generation: {COMPUTE_FAILURES_TO_GIVE_UP} async-compute NGX evaluations failed ({why}); falling back to graphics queue"
+                        );
+                    }
+                } else {
+                    p.failures += 1;
+                    if p.failures >= FAILURES_TO_GIVE_UP {
+                        give_up(generator, format_args!("{FAILURES_TO_GIVE_UP} generations failed in a row, the last: {why}"));
+                    }
                 }
             }
         }
@@ -3799,9 +4055,11 @@ pub(crate) fn present_with_descs(
         return true;
     }
     p.failures = 0;
+    p.platform_remade = false;
     p.anew = false;
     p.earlier = Some(view);
     p.earlier_gen = Some(inputs.generation);
+    p.dlss_history = dlss_history;
     RESETS.fetch_add(u64::from(reset), Relaxed);
     // A reset (camera cut, skipped frame, title reset, or upscaler replacement):
     // the generator was told to start over and may leave generated buffers holding
@@ -3949,13 +4207,42 @@ fn skodar_hudless(
     (ran && drawn).then_some(target)
 }
 
-fn skodar_camera(view: &View, before: &View) -> Option<crate::skodar::Camera> {
+/// Match Streamline camera history transitions: distinguish a skipped frame
+/// (`None`) from an active fallback frame (`Some(None)`), and reset once on
+/// cuts, hitches, or camera presence changes (`70-fidelity 7816e71`).
+fn streamline_camera_step(previous: Option<Option<View>>, now: Option<View>) -> (Option<(View, Option<View>)>, bool) {
+    match (previous, now) {
+        (Some(Some(before)), Some(cur)) => (Some((cur, Some(before))), false),
+        (Some(None), Some(cur)) | (None, Some(cur)) => (Some((cur, None)), true),
+        (Some(None), None) => (None, false),
+        (None, None) | (Some(Some(_)), None) => (None, true),
+    }
+}
+
+fn skodar_camera_step(
+    previous: Option<Option<View>>,
+    now: Option<View>,
+    reset: bool,
+    gap: bool,
+) -> (Option<crate::skodar::Camera>, bool) {
+    const ID: [[f32; 4]; 4] = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let (resolved, anew) = streamline_camera_step(if reset || gap { None } else { previous }, now);
+    let Some((view, before)) = resolved else { return (None, anew) };
     let [right, up, forward, position] = view.axes();
+    let (clip_to_prev_clip, prev_clip_to_clip) = match before.as_ref() {
+        Some(prev) => (single(&view.clip_to_clip_of(prev)), single(&prev.clip_to_clip_of(&view))),
+        None => (ID, ID),
+    };
     let cam = crate::skodar::Camera {
         view_to_clip: single(&view.to_clip),
         clip_to_view: single(&view.from_clip),
-        clip_to_prev_clip: single(&view.clip_to_clip_of(before)),
-        prev_clip_to_clip: single(&before.clip_to_clip_of(view)),
+        clip_to_prev_clip,
+        prev_clip_to_clip,
         position,
         up,
         right,
@@ -3965,7 +4252,7 @@ fn skodar_camera(view: &View, before: &View) -> Option<crate::skodar::Camera> {
         fov: view.fov,
         aspect: view.aspect,
     };
-    cam.finite().then_some(cam)
+    (cam.finite().then_some(cam), anew)
 }
 
 /// [`present`] with Skodar: depth, motion vectors, real camera matrices and
@@ -3994,25 +4281,17 @@ fn present_skodar(
     if plain && wanted > 0 {
         STEPPED_ASIDE.fetch_add(1, Relaxed);
     }
-    if inputs.as_ref().is_some_and(|i| i.reset) {
-        RESETS.fetch_add(1, Relaxed);
-    }
+    let active = count > 0 && inputs.is_some();
+    let gap = active && inputs_gap();
+    let reset = inputs.as_ref().is_some_and(|i| i.reset);
     let view = if real_camera_wanted() && count > 0 {
         inputs.as_ref().and_then(|i| i.camera.as_ref().and_then(|c| View::of(c, i)))
     } else {
         None
     };
-    let (camera, anew) = {
-        let earlier = *held(&SKODAR_EARLIER);
-        match view {
-            Some(v) => {
-                let cam = skodar_camera(&v, earlier.as_ref().unwrap_or(&v));
-                (cam, earlier.is_none() || cam.is_none())
-            }
-            None => (None, earlier.is_some()),
-        }
-    };
-    let hudless = if count > 0 && inputs.is_some() {
+    let mut earlier = held(&SKODAR_EARLIER);
+    let (camera, anew) = skodar_camera_step(*earlier, view, reset, gap);
+    let hudless = if active {
         skodar_hudless(host, swap_chain, shown, over, hudless_copy, window, format)
     } else {
         None
@@ -4026,7 +4305,7 @@ fn present_skodar(
         vectors_size: i.vectors_size,
         vectors_scale: i.vectors_scale,
         jitter: i.jitter,
-        reset: i.reset || anew,
+        reset: anew,
         planes: i.planes,
         fov: i.fov,
         depth_inverted: i.depth_inverted,
@@ -4039,7 +4318,22 @@ fn present_skodar(
         crate::host::swap_chain_buffer_count(),
         count,
     );
-    *held(&SKODAR_EARLIER) = if on && camera.is_some() { view } else { None };
+    let resumed = earlier.is_none();
+    *earlier = (on && active).then_some(camera.and(view));
+    drop(earlier);
+    if on && active && anew {
+        RESETS.fetch_add(1, Relaxed);
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Relaxed) < 8 {
+            tracing::info!(
+                input_reset = reset,
+                gap,
+                resumed,
+                camera = camera.is_some(),
+                "Skodar: camera history restarted (first 8)"
+            );
+        }
+    }
     if on && let Some(inputs) = inputs.as_ref() {
         held(&SKODAR_INPUTS).pending = Some((inputs.copies.clone(), hudless));
     }
@@ -4568,7 +4862,7 @@ pub(crate) fn report(frames: f64) {
          for no submitted dispatch, {:.2} for no camera, {:.2} read back at once, {:.2} failed with DLSS and \
          {:.2} with FSR (generation, feature or list), {:.2} resets, {:.2} of its own pictures shown late (the \
          next frame was there), {:.2} generated pictures let go; {} inputs of lists never submitted; since the \
-         start {} DLSS features and {} FSR contexts made, {} input copy pairs",
+         start {} DLSS features and {} FSR contexts made, {} input copy pairs, {} DLSS features remade after PlatformError",
         match (running(), generated_each()) {
             (Some(generator), n) if n != 0 => format!("{} {}x", generator.name(), n + 1),
             _ => "off".to_owned(),
@@ -4590,6 +4884,7 @@ pub(crate) fn report(frames: f64) {
         FEATURES[dlss].load(Relaxed),
         FEATURES[fsr].load(Relaxed),
         COPIES_MADE.load(Relaxed),
+        PLATFORM_REMADE.load(Relaxed),
     );
 }
 
@@ -5579,5 +5874,75 @@ mod fg_mv_and_generation_tests {
         assert_eq!(next_state, MidframeState::Counting);
         assert_eq!(midframe_record_lists_after_load(&word, initial, 50), None);
         assert_eq!(MidframePacked::decode(word.load(Acquire)).lists, 0);
+    }
+
+    #[test]
+    fn dlss_history_caps_cadence_at_500ms_and_resets_only_picture_one() {
+        use super::{DlssHistory, Duration, Generator, Instant, frame_reset};
+        let ms = Duration::from_millis;
+        let mut history = DlssHistory::default();
+        let mut now = Instant::now();
+        assert!(frame_reset(Generator::Dlss, &mut history, now, true).0);
+        for expected in [1, 1, 0, 0] {
+            now += ms(300);
+            assert_eq!(frame_reset(Generator::Dlss, &mut history, now, false).ngx_value(1), expected);
+        }
+        assert_eq!(history.usual, ms(300));
+        now += ms(500);
+        assert_eq!(frame_reset(Generator::Dlss, &mut history, now, false).ngx_value(1), 0);
+        let usual = history.usual;
+        now += ms(600);
+        let reset = frame_reset(Generator::Dlss, &mut history, now, false);
+        assert_eq!(reset.ngx_value(1), 1);
+        assert_eq!(reset.ngx_value(2), 0);
+        assert_eq!(history.usual, usual);
+    }
+
+    #[test]
+    fn idle_pause_platform_remake_and_surplus_copy_trim() {
+        use super::{KEEP_IDLE_COPIES, idle_step, remakes_after, surplus_copies};
+        let (mut paused, mut frames) = (false, 0);
+        let mut seen = Vec::new();
+        for has in [false, false, false, false, true, false, true] {
+            (frames, paused) = idle_step(paused, frames, has, 3);
+            seen.push(paused);
+        }
+        assert_eq!(seen, [false, false, true, true, false, false, false]);
+        assert!(remakes_after(true, false, true));
+        assert!(!remakes_after(true, true, true));
+        assert!(!remakes_after(false, false, true));
+        assert!(!remakes_after(true, false, false));
+
+        let pool = [(false, 1), (true, 0), (true, 1), (true, 1), (false, 1), (true, 1), (true, 1), (true, 0)];
+        assert_eq!(surplus_copies(&pool, false), vec![1, 7]);
+        let under = surplus_copies(&pool, true);
+        assert_eq!(under, vec![1, 6, 7]);
+        let kept_idle = pool.iter().enumerate().filter(|(i, (idle, _))| *idle && !under.contains(i)).count();
+        assert_eq!(kept_idle, KEEP_IDLE_COPIES);
+    }
+
+    #[test]
+    fn skodar_resets_once_on_fallback_cut_or_gap() {
+        use super::{View, skodar_camera_step};
+        let v = |tx: f64| View {
+            to_clip: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+            from_clip: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+            to_world: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [tx, 0.0, 0.0, 1.0]],
+            from_world: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [-tx, 0.0, 0.0, 1.0]],
+            near: 0.1,
+            far: 1000.0,
+            fov: 1.0,
+            aspect: 16.0 / 9.0,
+        };
+        let a = v(0.0);
+        let b = v(1.0);
+        assert!(skodar_camera_step(None, None, false, false).1);
+        assert!(skodar_camera_step(None, Some(a), false, false).1);
+        assert!(skodar_camera_step(Some(Some(a)), None, false, false).1);
+        assert!(!skodar_camera_step(Some(None), None, false, false).1);
+        assert!(skodar_camera_step(Some(None), None, false, true).1);
+        assert!(skodar_camera_step(Some(Some(a)), Some(b), true, false).1);
+        assert!(skodar_camera_step(Some(Some(a)), Some(b), false, true).1);
+        assert!(!skodar_camera_step(Some(Some(a)), Some(b), false, false).1);
     }
 }

@@ -904,11 +904,59 @@ pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error
     }
 }
 
+/// Token cache for Streamline's recycled token ring (`02-larpcity #374`,
+/// GPL-3.0-or-later): interleaved markers across adjacent frames reuse the
+/// frame's existing token instead of advancing the ring multiple times.
+const TOKEN_SLOTS: usize = 8;
+
+struct TokenCache {
+    slots: [(u32, usize); TOKEN_SLOTS],
+    next: usize,
+}
+
+impl TokenCache {
+    const fn new() -> Self {
+        Self { slots: [(0, 0); TOKEN_SLOTS], next: 0 }
+    }
+
+    fn clear(&mut self) {
+        *self = Self::new();
+    }
+
+    fn get_or_fetch(
+        &mut self,
+        index: u32,
+        fetch: impl FnOnce() -> Option<*mut abi::FrameToken>,
+    ) -> Option<*mut abi::FrameToken> {
+        if let Some(&(_, ptr)) = self.slots.iter().find(|&&(id, ptr)| id == index && ptr != 0) {
+            return Some(ptr as *mut abi::FrameToken);
+        }
+        let token = fetch()?;
+        let ptr = token as usize;
+        // A recycled pointer now names this index alone.
+        if let Some(slot) = self.slots.iter_mut().find(|(_, cached)| *cached == ptr) {
+            *slot = (index, ptr);
+        } else {
+            self.slots[self.next] = (index, ptr);
+            self.next = (self.next + 1) % TOKEN_SLOTS;
+        }
+        Some(token)
+    }
+}
+
+static TOKENS: Mutex<TokenCache> = Mutex::new(TokenCache::new());
+
+fn clear_token_cache() {
+    TOKENS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
 fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
-    let mut token = std::ptr::null_mut();
-    // SAFETY: an out pointer and an index.
-    let code = unsafe { (sl.get_new_frame_token)(&mut token, &index) };
-    (code == 0 && !token.is_null()).then_some(token)
+    TOKENS.lock().unwrap_or_else(|e| e.into_inner()).get_or_fetch(index, || {
+        let mut token = std::ptr::null_mut();
+        // SAFETY: both the out pointer and the frame index live through the call.
+        let code = unsafe { (sl.get_new_frame_token)(&mut token, &index) };
+        (code == 0 && !token.is_null()).then_some(token)
+    })
 }
 
 /// Frame numbers given to Streamline are 32-bit and never 0.
@@ -1724,10 +1772,26 @@ pub mod notice {
         NotStarted,
         NoFiles,
         GaveWay,
+        /// Streamline refused frame generation because Windows HAGS is off
+        /// (`RESULT_OS_DISABLED_HWS`, code 4; `WL-E1`, `26-mandy bba002083`).
+        HagsDisabled,
     }
 
-    const ALL: [Why; 5] = [Why::NeedsUpscaler, Why::NoFocus, Why::NotStarted, Why::NoFiles, Why::GaveWay];
+    const ALL: [Why; 6] = [
+        Why::NeedsUpscaler,
+        Why::NoFocus,
+        Why::NotStarted,
+        Why::NoFiles,
+        Why::GaveWay,
+        Why::HagsDisabled,
+    ];
     const SHOWN_FOR: u32 = 15;
+
+    /// Maps a Streamline refusal code to its dedicated user-facing notice, if any.
+    #[allow(dead_code)]
+    pub fn for_refusal(code: i32) -> Option<Why> {
+        (code == super::abi::RESULT_OS_DISABLED_HWS).then_some(Why::HagsDisabled)
+    }
 
     impl Why {
         pub fn lines(self) -> [&'static str; 2] {
@@ -1752,12 +1816,16 @@ pub mod notice {
                     "NVIDIA Streamline stopped generating frames: ButterCreme switched to its built-in FG path.",
                     "Check F10 -> Frame Generation for details.",
                 ],
+                Why::HagsDisabled => [
+                    "NVIDIA Streamline refused frame generation: GPU scheduling (HAGS) is off.",
+                    "Settings > System > Display > Graphics: turn on Hardware-accelerated GPU scheduling, restart.",
+                ],
             }
         }
 
         pub fn accent_argb(self) -> u32 {
             match self {
-                Why::GaveWay | Why::NotStarted => ACCENT_ROSE,
+                Why::GaveWay | Why::NotStarted | Why::HagsDisabled => ACCENT_ROSE,
                 Why::NeedsUpscaler | Why::NoFocus | Why::NoFiles => ACCENT_GOLD,
             }
         }
@@ -1766,7 +1834,7 @@ pub mod notice {
             match self {
                 Why::NoFocus => 5,
                 Why::NeedsUpscaler | Why::NotStarted => 12,
-                Why::NoFiles | Why::GaveWay => 2,
+                Why::NoFiles | Why::GaveWay | Why::HagsDisabled => 2,
             }
         }
     }
@@ -1870,6 +1938,9 @@ pub mod notice {
                 assert_eq!(w.second(Some(Why::NoFocus)), None);
             }
             assert_eq!(Why::GaveWay.accent_argb(), ACCENT_ROSE);
+            assert_eq!(Why::HagsDisabled.accent_argb(), ACCENT_ROSE);
+            assert_eq!(for_refusal(super::super::abi::RESULT_OS_DISABLED_HWS), Some(Why::HagsDisabled));
+            assert_eq!(for_refusal(super::super::abi::RESULT_OK), None);
             assert_eq!(Why::NeedsUpscaler.accent_argb(), ACCENT_GOLD);
             assert!(Why::GaveWay.lines()[0].contains("ButterCreme"));
         }
@@ -1881,12 +1952,17 @@ pub mod notice {
 #[must_use]
 pub(crate) fn resizing() -> bool {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    resizing_with(live(), state.as_mut(), &FG_PER, |options| {
+    let ready = resizing_with(live(), state.as_mut(), &FG_PER, |options| {
         let set_options = FUNCTIONS.get()?.dlssg_set_options?;
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         // SAFETY: the presenting thread keeps the viewport and options alive for the call.
         Some(unsafe { set_options(&viewport, options) })
-    })
+    });
+    drop(state);
+    if ready {
+        clear_token_cache();
+    }
+    ready
 }
 
 fn resizing_with(
@@ -2025,6 +2101,26 @@ mod slfg_stability_tests {
             Some(abi::RESULT_OK)
         }));
         assert!(!state.on && state.generated == 0 && fg_per.load(Relaxed) == 1);
+    }
+
+    #[test]
+    fn token_cache_fetches_once_per_interleaved_frame_and_evicts_recycled_pointers() {
+        let mut cache = TokenCache::new();
+        let mut ring = [0u32; 6];
+        let mut calls = 0;
+        for id in [1, 2, 1, 2, 1, 3, 4, 5, 6, 1, 7, 7, 1] {
+            let token = cache.get_or_fetch(id, || {
+                let slot = calls % ring.len();
+                calls += 1;
+                ring[slot] = id;
+                Some(std::ptr::addr_of_mut!(ring[slot]).cast())
+            });
+            let slot = ring.iter().position(|&frame| frame == id).expect("frame still in the ring");
+            assert_eq!(token, Some(std::ptr::addr_of_mut!(ring[slot]).cast()));
+        }
+        assert_eq!(calls, 8);
+        cache.clear();
+        assert_eq!(cache.get_or_fetch(2, || None), None);
     }
 
     #[test]
