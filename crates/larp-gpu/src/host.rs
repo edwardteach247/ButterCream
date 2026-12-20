@@ -581,6 +581,9 @@ pub(crate) struct Host {
     /// The last value signalled on each queue's fence, behind the
     /// submission lock.
     submitted: Mutex<[u64; 2]>,
+    /// Lock-free cache-line-padded mirror of `submitted` updated/read when
+    /// `LARP_SPSC_SUBMIT=1` (zero alloc, zero overhead when OFF).
+    submitted_fences: sendprep::SubmittedFences,
     /// The same values once their signals are on the queues, for threads
     /// that do not hold the submission lock (the relay's fetch).
     signalled: [std::sync::atomic::AtomicU64; 2],
@@ -4377,6 +4380,7 @@ fn reaper_charge_bytes(bytes: usize, obj: &(dyn std::any::Any + Send)) -> usize 
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
     frame_arena::on_fence_land(finished);
+    line_dir::try_reclaim();
     let bucketed = retirebuckets::on();
     if RETIRED_LISTS_COUNT.load(Ordering::Acquire) > 0 {
         let mut promoted_plain: Vec<(u64, Retired)> = Vec::new();
@@ -6436,6 +6440,7 @@ fn create() -> windows::core::Result<Host> {
             graphics_turn: GraphicsTurn::default(),
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
+            submitted_fences: sendprep::SubmittedFences::new(),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             signalled_for_copy: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             waited: Mutex::new([0; 2]),
@@ -15414,7 +15419,8 @@ fn plan_card_order(runs: &[&HostList]) {
     // `V5-D2`: lock-free 64 KiB page-epoch pre-check avoids acquiring `LINE.lock()`
     // and cloning `line.written` when zero plannable steps touch any live write page
     // (or a `Step::Run` forces a settle anyway).
-    let any_written = |from: usize, to: usize| line_dir::may_overlap(from, to);
+    let line_pin = line_dir::pin();
+    let any_written = |from: usize, to: usize| line_pin.may_overlap(from, to);
     let mut has_overlap = false;
     for list in runs {
         if !list.has_copies.load(Ordering::Relaxed) {
@@ -15969,6 +15975,7 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
     // and cloning `written`/`by_copy` whenever zero steps overlap active write pages
     // and no `Step::Run` is present.
     if line_dir::enabled() {
+        let line_pin = line_dir::pin();
         let mut maybe_blocked = false;
         'scan: for list in runs {
             if !list.has_copies.load(Ordering::Relaxed) {
@@ -15978,33 +15985,33 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
             for step in &deferred.copies {
                 match step {
                     &Step::Copy(dst, src, len, _) if !planned(step) => {
-                        if line_dir::may_overlap(src, src + len)
-                            || line_dir::may_overlap(dst, dst + len)
+                        if line_pin.may_overlap(src, src + len)
+                            || line_pin.may_overlap(dst, dst + len)
                         {
                             maybe_blocked = true;
                             break 'scan;
                         }
                     }
                     &Step::Fill(_, src, len, _) if !planned(step) => {
-                        if line_dir::may_overlap(src, src + len) {
+                        if line_pin.may_overlap(src, src + len) {
                             maybe_blocked = true;
                             break 'scan;
                         }
                     }
                     &Step::HostRead(src, len, _) => {
-                        if line_dir::may_overlap(src, src + len) {
+                        if line_pin.may_overlap(src, src + len) {
                             maybe_blocked = true;
                             break 'scan;
                         }
                     }
                     Step::Refresh(_, address, len, _) if !planned(step) => {
-                        if line_dir::may_overlap(*address, *address + *len) {
+                        if line_pin.may_overlap(*address, *address + *len) {
                             maybe_blocked = true;
                             break 'scan;
                         }
                     }
                     Step::Exact(_, address, len, _) => {
-                        if line_dir::may_overlap(*address, *address + *len) {
+                        if line_pin.may_overlap(*address, *address + *len) {
                             maybe_blocked = true;
                             break 'scan;
                         }
@@ -24425,6 +24432,9 @@ impl Host {
     ) -> windows::core::Result<u64> {
         submitted[queue] += 1;
         let value = submitted[queue];
+        if sendprep::spsc_submit_enabled() {
+            self.submitted_fences.publish_max(queue, value);
+        }
         self.queue_op(queue);
         let _qlock = if queue == crate::queues::GRAPHICS { lock_graphics_queue() } else { None };
         // SAFETY: our queue and its fence.
@@ -25882,6 +25892,9 @@ impl Host {
         drop(pre_start);
         submitted[graphics] += 1;
         let mark = submitted[graphics];
+        if sendprep::spsc_submit_enabled() {
+            self.submitted_fences.publish_max(graphics, mark);
+        }
         self.queue_op(graphics);
         crate::sendjoin::asked(1);
         crate::sendjoin::called(1);
@@ -26051,6 +26064,19 @@ impl Host {
     /// flight(s) that actually wrote or bracketed the presented texture(s),
     /// bypassing full `Host::submit` preparation (write-watch, descriptor/slot
     /// drains, `PreBatch`, `Touch::of`, and buffer-copy scans).
+    /// Reads the latest assigned fence on `queue`.
+    /// When `LARP_SPSC_SUBMIT=1`, uses the lock-free cache-line-padded
+    /// [`sendprep::SubmittedFences`] mirror instead of acquiring `self.submitted`.
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn submitted_fence(&self, queue: usize) -> u64 {
+        if sendprep::spsc_submit_enabled() {
+            self.submitted_fences.load(queue)
+        } else {
+            self.lock_submitted()[queue]
+        }
+    }
+
     #[inline]
     fn lock_submitted(&self) -> std::sync::MutexGuard<'_, [u64; 2]> {
         larp_tracy::lock_mutex(&self.submitted, larp_tracy::location!("lock wait: Host::submitted"))
@@ -26434,7 +26460,11 @@ impl Host {
             }
         }
         if setup && is_graphics {
-            let compute_sub = submitted_guard.as_ref().expect("submitted lock held")[crate::queues::COMPUTE];
+            let compute_sub = if sendprep::spsc_submit_enabled() {
+                self.submitted_fences.load(crate::queues::COMPUTE)
+            } else {
+                submitted_guard.as_ref().expect("submitted lock held")[crate::queues::COMPUTE]
+            };
             self.order(crate::queues::GRAPHICS, compute_sub, crate::queues::WHY_SETUP);
         }
         // Kick off already-queued geometry `pieces` (with any required tile
@@ -28445,6 +28475,148 @@ impl HostList {
             self.has_prior_indirect_hazard.store(true, Ordering::Relaxed);
         }
         return_record_cache(cache);
+    }
+
+    /// Minimal cohesive `V6-E1` POD-opcode encoder for `LARP_FRAME_COMPILER=1`:
+    /// captures submission-level `HostList` metadata (`copies`, `barriers`,
+    /// `rt_boundary`, `mdei_raw_jobs`, `writes`, `queue_job`, `repeat.syncs`)
+    /// into a `FrameEpochArena`-backed [`frame_arena::PodStream`].
+    /// Per-draw/dispatch opcode capture requires follow-up wiring inside
+    /// `draw.rs` (`dispatch:14345`, `draw:21047`, `DrawInstanced:21616`,
+    /// `DrawIndexedInstanced:21624`, Direct MDEI `:23773-23892`).
+    #[allow(dead_code)]
+    pub(crate) fn record_submission_pod_ops(&self, queue_id: u32, writer: &mut frame_arena::PodStreamWriter<'_>) {
+        if !frame_arena::frame_compiler_enabled() {
+            return;
+        }
+        if self.repeat().syncs || self.has_rt_wait.load(Ordering::Relaxed) {
+            writer.write_sync_boundary(frame_arena::SyncBoundaryOp {
+                fence_value: 0,
+                queue_id,
+                kind: frame_arena::SYNC_FENCE_WAIT,
+                flags: 0,
+                _pad: 0,
+            });
+        }
+        if self.has_rt_boundary.load(Ordering::Relaxed) {
+            writer.write_rt_build(
+                frame_arena::RtBuildOp {
+                    dest_gpu_va: 0,
+                    scratch_gpu_va: 0,
+                    input_gpu_va: 0,
+                    prim_or_inst_count: 1,
+                    build_kind: 0,
+                },
+                0,
+                &[],
+            );
+        }
+        if self.has_barriers.load(Ordering::Relaxed) {
+            writer.write_barrier_pod::<u32>(0, 0, 0, &[]);
+        }
+        let has_copies = self.has_copies.load(Ordering::Relaxed);
+        let has_writes = self.has_writes.load(Ordering::Relaxed);
+        let has_mdei = (self.cold_dirty.load(Ordering::Relaxed) & COLD_MDEI_RAW) != 0;
+        let mut emitted_draw = false;
+        if has_copies || has_writes || has_mdei {
+            let d = self.deferred_ro();
+            if has_copies {
+                for step in &d.copies {
+                    match step {
+                        &Step::Copy(dst, src, len, _) => writer.write_copy(
+                            frame_arena::CopyOp { src_addr: src as u64, dst_addr: dst as u64, len_bytes: len as u64, kind: 0, flags: 0 },
+                            0,
+                            &[],
+                        ),
+                        &Step::Fill(dst, src, len, _) => writer.write_copy(
+                            frame_arena::CopyOp { src_addr: src as u64, dst_addr: dst as u64, len_bytes: len as u64, kind: 1, flags: 0 },
+                            0,
+                            &[],
+                        ),
+                        &Step::HostRead(src, len, _) => writer.write_copy(
+                            frame_arena::CopyOp { src_addr: src as u64, dst_addr: 0, len_bytes: len as u64, kind: 2, flags: 0 },
+                            0,
+                            &[],
+                        ),
+                        Step::Refresh(_, addr, len, _) => writer.write_copy(
+                            frame_arena::CopyOp { src_addr: *addr as u64, dst_addr: *addr as u64, len_bytes: *len as u64, kind: 3, flags: 0 },
+                            0,
+                            &[],
+                        ),
+                        Step::Exact(_, addr, len, _) => writer.write_copy(
+                            frame_arena::CopyOp { src_addr: *addr as u64, dst_addr: *addr as u64, len_bytes: *len as u64, kind: 4, flags: 0 },
+                            0,
+                            &[],
+                        ),
+                        Step::GpuWrite(_, addr, len) => writer.write_copy(
+                            frame_arena::CopyOp { src_addr: 0, dst_addr: *addr as u64, len_bytes: *len as u64, kind: 5, flags: 0 },
+                            0,
+                            &[],
+                        ),
+                        Step::Run(_) | Step::Host(_) => writer.write_sync_boundary(
+                            frame_arena::SyncBoundaryOp {
+                                fence_value: 0,
+                                queue_id,
+                                kind: frame_arena::SYNC_UAV_FLUSH,
+                                flags: 0,
+                                _pad: 0,
+                            },
+                        ),
+                    }
+                }
+            }
+            if has_mdei && !d.mdei_raw_jobs.is_empty() {
+                writer.write_draw(
+                    frame_arena::DrawOp {
+                        pso_id: self.last_pipe.load(Ordering::Relaxed),
+                        vertex_or_index_count: d.mdei_raw_jobs.len() as u32,
+                        instance_count: 1,
+                        first_vertex_or_index: 0,
+                        base_vertex: 0,
+                        first_instance: 0,
+                        pass_id: 0,
+                        flags: 0,
+                    },
+                    frame_arena::OPCODE_FLAG_INDIRECT,
+                    &[],
+                );
+                emitted_draw = true;
+            }
+            if has_writes {
+                writer.write_sync_boundary(frame_arena::SyncBoundaryOp {
+                    fence_value: 0,
+                    queue_id,
+                    kind: frame_arena::SYNC_UAV_FLUSH,
+                    flags: 0,
+                    _pad: 0,
+                });
+            }
+        }
+        if !emitted_draw && self.has_gpu_work() {
+            writer.write_draw(
+                frame_arena::DrawOp {
+                    pso_id: self.last_pipe.load(Ordering::Relaxed),
+                    vertex_or_index_count: 0,
+                    instance_count: 1,
+                    first_vertex_or_index: 0,
+                    base_vertex: 0,
+                    first_instance: 0,
+                    pass_id: 0,
+                    flags: 0,
+                },
+                0,
+                &[],
+            );
+        }
+        if self.has_queue_job.load(Ordering::Relaxed) {
+            writer.write_sync_boundary(frame_arena::SyncBoundaryOp {
+                fence_value: 0,
+                queue_id,
+                kind: frame_arena::SYNC_FENCE_SIGNAL,
+                flags: 0,
+                _pad: 0,
+            });
+        }
     }
 
     /// Opens the list for recording on one of this thread's allocators,
