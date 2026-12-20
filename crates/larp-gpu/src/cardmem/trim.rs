@@ -75,23 +75,85 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
-/// Pure pressure band classifier for unit-testable threshold behavior.
-pub(crate) fn classify(snap: super::Snapshot, commit: CommitPressure) -> Band {
+/// Pure split pressure classification separating local VRAM (`vram`) from OS
+/// commit headroom (`commit`) on discrete GPUs (`snap.discrete == true`). On
+/// UMA / unknown adapters, unified pressure governs both bands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PressureBands {
+    pub(crate) vram: Band,
+    pub(crate) commit: Band,
+}
+
+impl PressureBands {
+    #[inline]
+    pub(crate) fn overall(self) -> Band {
+        self.vram.max(self.commit)
+    }
+
+    #[inline]
+    pub(crate) fn is_calm(self) -> bool {
+        self.vram == Band::Calm && self.commit == Band::Calm
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrimActions {
+    vram_warm: bool,
+    vram_high: bool,
+    vram_urgent: bool,
+    pc_warm: bool,
+    pc_critical: bool,
+}
+
+fn plan_actions(bands: PressureBands) -> TrimActions {
+    TrimActions {
+        vram_warm: bands.vram == Band::Warm,
+        vram_high: bands.vram == Band::High,
+        vram_urgent: bands.vram == Band::OverBudget,
+        pc_warm: bands.commit >= Band::Warm,
+        pc_critical: bands.commit >= Band::OverBudget,
+    }
+}
+
+fn classify_vram(snap: super::Snapshot) -> Band {
     let f = snap.local;
-    if commit >= CommitPressure::Critical || f.over_budget() {
+    if f.over_budget() {
         return Band::OverBudget;
     }
     if f.budget == 0 {
-        return if commit >= CommitPressure::Tight { Band::Warm } else { Band::Calm };
+        return Band::Calm;
     }
     let target = f.target();
     if f.used > target || snap.spill_pressure() {
         return Band::High;
     }
-    if commit >= CommitPressure::Tight || f.used > target.saturating_sub(WARM_MARGIN) {
+    if f.used > target.saturating_sub(WARM_MARGIN) {
         return Band::Warm;
     }
     Band::Calm
+}
+
+/// Classifies local VRAM and OS commit pressure independently on discrete GPUs
+/// so `CommitPressure::Tight`/`Critical` only trims host-RAM/commit-backed pools
+/// while local VRAM headroom is green. UMA/unknown adapters stay unified.
+pub(crate) fn classify_split(snap: super::Snapshot, commit: CommitPressure) -> PressureBands {
+    let vram = classify_vram(snap);
+    let commit_band = match commit {
+        CommitPressure::Normal => Band::Calm,
+        CommitPressure::Tight => Band::Warm,
+        CommitPressure::Critical => Band::OverBudget,
+    };
+    if snap.discrete {
+        PressureBands { vram, commit: commit_band }
+    } else {
+        let unified = vram.max(commit_band);
+        PressureBands { vram: unified, commit: unified }
+    }
+}
+
+/// Pure pressure band classifier for unit-testable threshold behavior.
+pub(crate) fn classify(snap: super::Snapshot, commit: CommitPressure) -> Band {
+    classify_split(snap, commit).overall()
 }
 
 struct Gate {
@@ -157,42 +219,65 @@ pub(crate) fn tick(snap: super::Snapshot) {
         return;
     }
     let commit = crate::commit_pressure::current();
-    let band = classify(snap, commit);
-    if band == Band::Calm {
+    let bands = classify_split(snap, commit);
+    if bands.is_calm() {
         return;
     }
     let woken = WAKE.swap(false, Ordering::AcqRel);
     let run = {
         let Ok(mut gate) = GATE.try_lock() else { return };
-        gate.should_run(band, Instant::now(), woken)
+        gate.should_run(bands.overall(), Instant::now(), woken)
     };
     if !run {
         return;
     }
     TICKS.fetch_add(1, Ordering::Relaxed);
-    match band {
-        Band::Calm => {}
-        Band::Warm => {
-            crate::texheap::maybe_trim_to_adaptive();
-            crate::heaps::trim_idle(crate::host::now_ms());
+    let actions = plan_actions(bands);
+    let mut reclaimed = 0u64;
+
+    // Pure-VRAM (`DEFAULT`-heap) pools: only driven by `bands.vram` on discrete GPUs.
+    if actions.vram_urgent {
+        reclaimed = reclaimed.saturating_add(crate::texheap::drain_spares_now(0));
+        reclaimed = reclaimed.saturating_add(crate::texheap::drain_empty_blocks_now(0));
+        reclaimed = reclaimed.saturating_add(crate::heaps::drain_empty_heaps_now(actions.pc_critical));
+        reclaimed = reclaimed.saturating_add(crate::rt::trim_pools());
+    } else if actions.vram_high {
+        if crate::texheap::keep_empty_on() {
+            crate::texheap::keep_empty(0);
         }
-        Band::High => {
-            if crate::texheap::keep_empty_on() {
-                crate::texheap::keep_empty(0);
-            }
-            let excess = snap
-                .local
-                .used
-                .saturating_sub(snap.local.target())
-                .max(crate::texheap::block_size());
-            crate::texheap::request_trim(excess);
+        let excess = snap
+            .local
+            .used
+            .saturating_sub(snap.local.target())
+            .max(crate::texheap::block_size());
+        crate::texheap::request_trim(excess);
+        crate::mips::trim_kept_try(CommitPressure::Tight);
+        crate::heaps::trim_idle(crate::host::now_ms());
+    } else if actions.vram_warm {
+        crate::texheap::maybe_trim_to_adaptive();
+        crate::heaps::trim_idle(crate::host::now_ms());
+    }
+
+    // Host-RAM / commit-backed pools: driven by `bands.commit`.
+    if actions.pc_critical {
+        if !actions.vram_urgent {
+            reclaimed = reclaimed.saturating_add(crate::heaps::trim_empty_critical_pc().1);
+        }
+        crate::mips::trim_kept_try(CommitPressure::Critical);
+        crate::host::trim_upload_pool_idle();
+        crate::ownedslab::sweep();
+    } else if actions.pc_warm {
+        if !actions.vram_high {
             crate::mips::trim_kept_try(CommitPressure::Tight);
+        }
+        if !actions.vram_warm && !actions.vram_high && !actions.vram_urgent {
             crate::heaps::trim_idle(crate::host::now_ms());
         }
-        Band::OverBudget => {
-            let reclaimed = run_urgent_pass();
-            RECLAIMED_BYTES.fetch_add(reclaimed, Ordering::Relaxed);
-        }
+        crate::host::trim_upload_pool_idle();
+    }
+
+    if reclaimed > 0 {
+        RECLAIMED_BYTES.fetch_add(reclaimed, Ordering::Relaxed);
     }
 }
 
@@ -239,10 +324,14 @@ mod tests {
     const GB: u64 = 1 << 30;
     const MB: u64 = 1 << 20;
 
-    fn snap(budget: u64, used: u64, non_local_tight: bool) -> Snapshot {
+    fn snap_with_uma(budget: u64, used: u64, non_local_tight: bool, uma: Option<bool>) -> Snapshot {
         let nl_budget = if non_local_tight { 16 * GB } else { 0 };
         let nl_used = if non_local_tight { 16 * GB } else { 0 };
-        Snapshot::from_parts(Figures { budget, system: budget, used }, nl_budget, nl_used, Some(false))
+        Snapshot::from_parts(Figures { budget, system: budget, used }, nl_budget, nl_used, uma)
+    }
+
+    fn snap(budget: u64, used: u64, non_local_tight: bool) -> Snapshot {
+        snap_with_uma(budget, used, non_local_tight, Some(false))
     }
 
     #[test]
@@ -263,7 +352,7 @@ mod tests {
         assert_eq!(classify(snap(budget, target - WARM_MARGIN, false), CommitPressure::Normal), Band::Calm);
         // Inside 128 MiB of target -> Warm.
         assert_eq!(classify(snap(budget, target - WARM_MARGIN + MB, false), CommitPressure::Normal), Band::Warm);
-        // Tight OS commit elevates even calm VRAM to Warm.
+        // Tight OS commit elevates overall band to Warm.
         assert_eq!(classify(snap(budget, 4 * GB, false), CommitPressure::Tight), Band::Warm);
         // Past target (under budget) -> High.
         assert_eq!(classify(snap(budget, target + MB, false), CommitPressure::Normal), Band::High);
@@ -272,6 +361,80 @@ mod tests {
         // Past budget or Critical OS commit -> OverBudget.
         assert_eq!(classify(snap(budget, budget + MB, false), CommitPressure::Normal), Band::OverBudget);
         assert_eq!(classify(snap(budget, 2 * GB, false), CommitPressure::Critical), Band::OverBudget);
+    }
+
+    #[test]
+    fn classify_split_isolates_commit_pressure_on_discrete_and_unifies_on_uma() {
+        let budget = 16 * GB;
+        let target = Figures { budget, system: budget, used: 0 }.target();
+
+        // Discrete GPU + green VRAM + Normal commit -> Calm (zero-overhead).
+        let calm = classify_split(snap_with_uma(budget, 4 * GB, false, Some(false)), CommitPressure::Normal);
+        assert!(calm.is_calm());
+
+        // Discrete GPU + green VRAM + Critical commit -> ONLY host-RAM/commit pools trim!
+        let discrete_green =
+            classify_split(snap_with_uma(budget, 4 * GB, false, Some(false)), CommitPressure::Critical);
+        assert_eq!(discrete_green, PressureBands { vram: Band::Calm, commit: Band::OverBudget });
+        assert_eq!(
+            plan_actions(discrete_green),
+            TrimActions {
+                vram_warm: false,
+                vram_high: false,
+                vram_urgent: false,
+                pc_warm: true,
+                pc_critical: true,
+            }
+        );
+
+        // Discrete GPU + green VRAM + Tight commit -> no VRAM trimming.
+        let discrete_tight =
+            classify_split(snap_with_uma(budget, 4 * GB, false, Some(false)), CommitPressure::Tight);
+        assert_eq!(discrete_tight, PressureBands { vram: Band::Calm, commit: Band::Warm });
+        assert_eq!(
+            plan_actions(discrete_tight),
+            TrimActions {
+                vram_warm: false,
+                vram_high: false,
+                vram_urgent: false,
+                pc_warm: true,
+                pc_critical: false,
+            }
+        );
+
+        // Discrete GPU + tight VRAM (past target) + Critical commit -> High VRAM + critical PC.
+        let discrete_high =
+            classify_split(snap_with_uma(budget, target + MB, false, Some(false)), CommitPressure::Critical);
+        assert_eq!(discrete_high, PressureBands { vram: Band::High, commit: Band::OverBudget });
+        assert!(plan_actions(discrete_high).vram_high);
+        assert!(plan_actions(discrete_high).pc_critical);
+
+        // Discrete GPU + over-budget VRAM + Critical commit -> both urgent.
+        let discrete_over =
+            classify_split(snap_with_uma(budget, budget + MB, false, Some(false)), CommitPressure::Critical);
+        assert_eq!(discrete_over, PressureBands { vram: Band::OverBudget, commit: Band::OverBudget });
+        assert!(plan_actions(discrete_over).vram_urgent);
+        assert!(plan_actions(discrete_over).pc_critical);
+
+        // UMA GPU + green local VRAM + Critical commit -> unified pressure governs both.
+        let uma_crit =
+            classify_split(snap_with_uma(budget, 4 * GB, false, Some(true)), CommitPressure::Critical);
+        assert_eq!(uma_crit, PressureBands { vram: Band::OverBudget, commit: Band::OverBudget });
+        assert_eq!(
+            plan_actions(uma_crit),
+            TrimActions {
+                vram_warm: false,
+                vram_high: false,
+                vram_urgent: true,
+                pc_warm: true,
+                pc_critical: true,
+            }
+        );
+
+        // Unknown UMA classification fails closed to unified pressure.
+        let unknown_crit =
+            classify_split(snap_with_uma(budget, 4 * GB, false, None), CommitPressure::Critical);
+        assert_eq!(unknown_crit, PressureBands { vram: Band::OverBudget, commit: Band::OverBudget });
     }
 
     #[test]

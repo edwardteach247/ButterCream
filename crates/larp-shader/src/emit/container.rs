@@ -329,7 +329,18 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).position(|w| w == needle)
+    let mut at = 0;
+    while at < hay.len() {
+        let end = hay[at..]
+            .iter()
+            .position(|&b| b == 0)
+            .map_or(hay.len(), |n| at + n + 1);
+        if &hay[at..end] == needle {
+            return Some(at);
+        }
+        at = end;
+    }
+    None
 }
 
 /// The container: parts in order, hashed.
@@ -614,6 +625,80 @@ mod tests {
         assert_eq!(off(rows[1]), off(rows[0]));
         assert_eq!(idx(rows[2]), 0);
         assert!(off(rows[2]) > off(rows[1]));
+    }
+
+    #[test]
+    fn psv0_string_table_matches_nul_boundaries_exactly() {
+        let hay = b"\0main\0TEXCOORD\0BARFOO\0FOO\0";
+        assert_eq!(find(hay, b"\0"), Some(0));
+        assert_eq!(find(hay, b"main\0"), Some(1));
+        assert_eq!(find(hay, b"in\0"), None, "must not match suffix of main");
+        assert_eq!(find(hay, b"TEX\0"), None, "must not match prefix of TEXCOORD");
+        assert_eq!(find(hay, b"COORD\0"), None, "must not match suffix of TEXCOORD");
+        assert_eq!(find(hay, b"TEXCOORD\0"), Some(6));
+        assert_eq!(find(hay, b"FOO\0"), Some(22), "must skip suffix in BARFOO and find exact entry");
+        assert_eq!(find(hay, b"MISSING\0"), None);
+        assert_eq!(find(b"", b"\0"), None);
+
+        let elem = |name: &str, row: u32| SigElement {
+            name: name.into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row: Some(row),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        };
+        let inputs = vec![
+            elem("TEXCOORD", 0),
+            elem("COORD", 1),
+            elem("TEX", 2),
+            elem("in", 3),
+            elem("TEXCOORD", 4),
+        ];
+        let out = psv(&Psv {
+            stage: 0,
+            flag: false,
+            inputs: &inputs,
+            outputs: &[],
+            prims: &[],
+            mesh: None,
+            geometry: None,
+            bindings: &[],
+            threads: [0; 3],
+            wave_size: None,
+            view_id: None,
+            sm_minor: 8,
+        });
+        // PSVRuntimeInfo3 header: 4-byte size + 52-byte info + 4-byte binding count (0) = 60 bytes.
+        let str_len = u32::from_le_bytes(out[60..64].try_into().unwrap()) as usize;
+        let table = &out[64..64 + str_len];
+        let el_off = 64 + str_len + 4 + 4; // skip indices count (4) + single index 0 (4)
+        let stride = u32::from_le_bytes(out[el_off..el_off + 4].try_into().unwrap()) as usize;
+        assert_eq!(stride, 16);
+        let name_at = |i: usize| {
+            let start = u32::from_le_bytes(
+                out[el_off + 4 + i * stride..el_off + 8 + i * stride]
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            assert!(start == 0 || table[start - 1] == 0, "name offset {start} not at NUL boundary");
+            let end = table[start..].iter().position(|&b| b == 0).unwrap();
+            (start, std::str::from_utf8(&table[start..start + end]).unwrap())
+        };
+        let (o0, s0) = name_at(0);
+        let (o1, s1) = name_at(1);
+        let (o2, s2) = name_at(2);
+        let (o3, s3) = name_at(3);
+        let (o4, s4) = name_at(4);
+        assert_eq!((s0, s1, s2, s3, s4), ("TEXCOORD", "COORD", "TEX", "in", "TEXCOORD"));
+        assert_eq!(o0, o4, "exact duplicate semantic should share string-table offset");
+        assert_ne!(o1, o0);
+        assert_ne!(o2, o0);
+        assert!(o3 > 5, "semantic 'in' must not alias suffix of PSV3 entry name 'main'");
     }
 
     #[test]

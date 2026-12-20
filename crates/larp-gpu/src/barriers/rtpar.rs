@@ -50,6 +50,30 @@ fn sorted_rt() -> bool {
     *ON.get_or_init(|| env_on_by_default("LARP_BARRIERS_SORTED_RT"))
 }
 
+/// Maximum consecutive BLAS calls absorbed into one super-batch wave before
+/// forcing a trailing UAV flush barrier (`PEG-9`).
+const SUPER_BATCH_MAX_BUILDS: usize = 64;
+
+/// Whether cross-call BLAS super-batch barrier absorption is on
+/// (`LARP_RT_SUPER_BATCH`, default ON whenever `LARP_RT_PARALLEL_BUILDS` is on).
+pub(crate) fn super_batch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = env_on_by_default("LARP_RT_SUPER_BATCH") && self::on();
+        if !on {
+            tracing::info!(
+                "ray tracing: super-batch barrier absorption disabled (LARP_RT_SUPER_BATCH=0 or LARP_RT_PARALLEL_BUILDS=0)"
+            );
+        }
+        on
+    })
+}
+
+#[inline]
+const fn super_batch_cap_reached(held_builds: usize, top: bool, sb_on: bool) -> bool {
+    sb_on && !top && held_builds >= SUPER_BATCH_MAX_BUILDS
+}
+
 /// A host list's held post-build RT barrier state.
 #[derive(Default)]
 pub(crate) struct RtState {
@@ -72,6 +96,8 @@ struct Held {
     ranges: Vec<(u64, u64)>,
     /// Combined `[before, after]` sync masks for the held post-build barrier.
     syncs: [u32; 2],
+    /// Number of consecutive BLAS calls absorbed into the current held super-batch wave.
+    super_batch_builds: usize,
 }
 
 /// Outcome of [`prepare`] for an incoming RT build call.
@@ -93,7 +119,9 @@ const C_FIRST: usize = 2;
 const C_LEVEL: usize = 3;
 const C_RANGES: usize = 4;
 const C_SETTLED: usize = 5;
-static C: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const C_SB_ABSORBED: usize = 6;
+const C_SB_FLUSH_CAP: usize = 7;
+static C: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// Builds the raw pre-narrowing post-build RTAS global barrier while keeping
 /// `SYNC_ALL` strictly normalized (never OR-ing `SYNC_ALL` with narrower bits).
@@ -401,22 +429,32 @@ pub(crate) fn prepare(list: &HostList, ranges: &[(u64, u64)], top: bool) -> Prep
     list.loom.mark_rt_producers_dirty();
     let s = &list.loom.rt;
     let use_sorted = sorted_rt();
+    let sb_on = super_batch_on();
     let (prep, settle_info) = if s.held.load(Acquire) {
         let mut h = s.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !s.held.load(Relaxed) {
             (Prep::First, None)
         } else {
-            let prep = decide(Some((h.top, &h.ranges)), top, ranges, use_sorted);
+            let mut prep = decide(Some((h.top, &h.ranges)), top, ranges, use_sorted);
+            if prep == Prep::Overlap && super_batch_cap_reached(h.super_batch_builds, top, sb_on) {
+                C[C_SB_FLUSH_CAP].fetch_add(1, Relaxed);
+                prep = Prep::Ranges;
+            }
             if prep == Prep::Overlap {
                 if use_sorted {
                     merge_sorted_ranges(&mut h.ranges, ranges);
                 } else {
                     h.ranges.extend_from_slice(ranges);
                 }
+                if !top && sb_on {
+                    h.super_batch_builds = h.super_batch_builds.saturating_add(1);
+                    C[C_SB_ABSORBED].fetch_add(1, Relaxed);
+                }
                 (prep, None)
             } else {
                 let info = (h.top, h.syncs);
                 h.ranges.clear();
+                h.super_batch_builds = 0;
                 s.held.store(false, Release);
                 (prep, Some(info))
             }
@@ -467,6 +505,7 @@ pub(crate) fn defer(list: &HostList, ranges: &[(u64, u64)], top: bool, syncs: [u
             h.ranges.extend_from_slice(ranges);
         }
         h.syncs = syncs;
+        h.super_batch_builds = usize::from(!top);
         s.held.store(true, Release);
     }
 }
@@ -491,6 +530,7 @@ fn take_held_slow(list: &HostList, has_dispatch_rays: bool) -> Option<Global> {
             return None;
         }
         h.ranges.clear();
+        h.super_batch_builds = 0;
         (h.top, h.syncs)
     };
     let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
@@ -522,7 +562,9 @@ fn settle_slow(list: &HostList) -> bool {
 pub(crate) fn opened(list: &HostList) {
     let s = &list.loom.rt;
     if s.held.swap(false, AcqRel) {
-        s.inner.lock().unwrap_or_else(|e| e.into_inner()).ranges.clear();
+        let mut h = s.inner.lock().unwrap_or_else(|e| e.into_inner());
+        h.ranges.clear();
+        h.super_batch_builds = 0;
     }
 }
 
@@ -532,9 +574,18 @@ pub(crate) fn report(frames: f64) {
         return;
     }
     let per = |i: usize| C[i].swap(0, Relaxed) as f64 / frames.max(1.0);
-    let [bottom, top, first, level, ranges, settled] =
-        [C_OVERLAP_BOTTOM, C_OVERLAP_TOP, C_FIRST, C_LEVEL, C_RANGES, C_SETTLED].map(per);
-    if bottom + top + first + level + ranges + settled == 0.0 {
+    let [bottom, top, first, level, ranges, settled, sb_absorbed, sb_cap] = [
+        C_OVERLAP_BOTTOM,
+        C_OVERLAP_TOP,
+        C_FIRST,
+        C_LEVEL,
+        C_RANGES,
+        C_SETTLED,
+        C_SB_ABSORBED,
+        C_SB_FLUSH_CAP,
+    ]
+    .map(per);
+    if bottom + top + first + level + ranges + settled + sb_absorbed + sb_cap == 0.0 {
         return;
     }
     tracing::info!(
@@ -544,6 +595,8 @@ pub(crate) fn report(frames: f64) {
         other_level = format_args!("{level:.1}"),
         ranges_met = format_args!("{ranges:.1}"),
         held_barriers_recorded = format_args!("{settled:.1}"),
+        super_batch_absorbed = format_args!("{sb_absorbed:.1}"),
+        super_batch_cap_flushes = format_args!("{sb_cap:.1}"),
         "ray tracing: LARP_RT_PARALLEL_BUILDS per frame over the last 30 s"
     );
 }
@@ -702,5 +755,130 @@ mod tests {
                 assert_eq!(got, want);
             }
         }
+    }
+
+    #[test]
+    fn super_batch_absorbs_twenty_disjoint_blas_into_one_trailing_barrier_and_splits_on_hazards() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Step {
+            First,
+            Absorb,
+            SplitDest,
+            FlushScratch,
+            FlushCap,
+        }
+        struct Sim {
+            held_dest: Vec<(u64, u64)>,
+            held_scratch: Vec<(u64, u64)>,
+            epoch: Option<u64>,
+            builds: usize,
+            flushes: usize,
+            absorbed: usize,
+            max_builds: usize,
+            enabled: bool,
+        }
+        impl Sim {
+            fn push(&mut self, dest: (u64, u64), scratch: (u64, u64), epoch: u64, wrapped: bool) -> Step {
+                if self.builds == 0 {
+                    self.held_dest = vec![dest];
+                    self.held_scratch = vec![scratch];
+                    self.epoch = Some(epoch);
+                    self.builds = 1;
+                    return Step::First;
+                }
+                let step = if !self.enabled || super_batch_cap_reached(self.builds, false, true) || self.builds >= self.max_builds {
+                    Step::FlushCap
+                } else if wrapped
+                    || self.epoch != Some(epoch)
+                    || scratch.1 <= scratch.0
+                    || ranges_overlap_sorted(&self.held_scratch, &[scratch])
+                {
+                    Step::FlushScratch
+                } else if dest.1 <= dest.0 || ranges_overlap_sorted(&self.held_dest, &[dest]) {
+                    Step::SplitDest
+                } else {
+                    Step::Absorb
+                };
+                if step == Step::Absorb {
+                    merge_sorted_ranges(&mut self.held_dest, &[dest]);
+                    merge_sorted_ranges(&mut self.held_scratch, &[scratch]);
+                    self.builds += 1;
+                    self.absorbed += 1;
+                } else {
+                    self.flushes += 1;
+                    self.held_dest = vec![dest];
+                    self.held_scratch = vec![scratch];
+                    self.epoch = Some(epoch);
+                    self.builds = 1;
+                }
+                step
+            }
+            fn settle_trailing(&mut self) {
+                if self.builds > 0 {
+                    self.flushes += 1;
+                    self.held_dest.clear();
+                    self.held_scratch.clear();
+                    self.epoch = None;
+                    self.builds = 0;
+                }
+            }
+        }
+
+        // (a) 20 consecutive disjoint BLAS builds -> 19 absorbed, 1 trailing compute-list UAV barrier.
+        let mut sim = Sim {
+            held_dest: Vec::new(),
+            held_scratch: Vec::new(),
+            epoch: None,
+            builds: 0,
+            flushes: 0,
+            absorbed: 0,
+            max_builds: SUPER_BATCH_MAX_BUILDS,
+            enabled: true,
+        };
+        for i in 0..20u64 {
+            let dest = (0x1000_0000 + i * 0x10000, 0x1000_0000 + i * 0x10000 + 0x4000);
+            let scratch = (0x2000_0000 + i * 0x2000, 0x2000_0000 + (i + 1) * 0x2000);
+            let step = sim.push(dest, scratch, 1, false);
+            assert_eq!(step, if i == 0 { Step::First } else { Step::Absorb });
+        }
+        sim.settle_trailing();
+        assert_eq!(sim.absorbed, 19);
+        assert_eq!(sim.flushes, 1);
+
+        // Async Compute trailing barrier preserves RTAS/compute/raytracing syncs and strips ALL_SHADING.
+        let trailing = settled_global([SYNC_BUILD_RTAS, SYNC_ALL_SHADING], false, true, false, true, true);
+        assert_eq!(trailing.sync[1] & SYNC_ALL_SHADING, 0);
+        assert_ne!(trailing.sync[1] & SYNC_COMPUTE_SHADING, 0);
+        assert_ne!(trailing.sync[1] & SYNC_RAYTRACING, 0);
+        assert_ne!(trailing.sync[1] & SYNC_BUILD_RTAS, 0);
+        assert_ne!(trailing.sync[1] & SYNC_COPY_RTAS, 0);
+
+        // (b) Overlapping dest BLAS forces a split barrier even when scratch slices are disjoint.
+        assert_eq!(sim.push((0x3000_0000, 0x3000_2000), (0x4000_0000, 0x4000_1000), 1, false), Step::First);
+        assert_eq!(sim.push((0x3000_1000, 0x3000_3000), (0x4000_1000, 0x4000_2000), 1, false), Step::SplitDest);
+        assert_eq!(sim.flushes, 2);
+
+        // (c) Scratch pool wrap/overflow or epoch bump forces a flush barrier.
+        assert_eq!(sim.push((0x3000_4000, 0x3000_5000), (0x4000_0000, 0x4000_1000), 2, true), Step::FlushScratch);
+        assert_eq!(sim.flushes, 3);
+        assert_eq!(sim.push((0x3000_6000, 0x3000_7000), (0x4000_1000, 0x4000_2000), 2, false), Step::Absorb);
+        assert_eq!(sim.push((0x3000_8000, 0x3000_9000), (0x4000_2000, 0x4000_3000), 3, false), Step::FlushScratch);
+        assert_eq!(sim.flushes, 4);
+
+        // Cap check helper enforces SUPER_BATCH_MAX_BUILDS strictly for BLAS when enabled.
+        assert!(!super_batch_cap_reached(SUPER_BATCH_MAX_BUILDS - 1, false, true));
+        assert!(super_batch_cap_reached(SUPER_BATCH_MAX_BUILDS, false, true));
+        assert!(!super_batch_cap_reached(SUPER_BATCH_MAX_BUILDS, true, true));
+        assert!(!super_batch_cap_reached(SUPER_BATCH_MAX_BUILDS, false, false));
+
+        // Kill switch disables absorption (every build flushes immediately).
+        sim.settle_trailing();
+        sim.flushes = 0;
+        sim.absorbed = 0;
+        sim.enabled = false;
+        assert_eq!(sim.push((0x5000_0000, 0x5000_1000), (0x6000_0000, 0x6000_1000), 4, false), Step::First);
+        assert_eq!(sim.push((0x5000_2000, 0x5000_3000), (0x6000_1000, 0x6000_2000), 4, false), Step::FlushCap);
+        assert_eq!(sim.absorbed, 0);
+        assert_eq!(sim.flushes, 1);
     }
 }

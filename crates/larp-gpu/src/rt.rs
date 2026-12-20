@@ -774,6 +774,8 @@ struct RecycledUav {
 }
 // SAFETY: `ID3D12Resource` is free-threaded.
 unsafe impl Send for RecycledUav {}
+// SAFETY: `ID3D12Resource` is free-threaded and `Drop` requires `&mut self`.
+unsafe impl Sync for RecycledUav {}
 
 struct TransientUavPool {
     items: Vec<(u64, ID3D12Resource)>,
@@ -6565,7 +6567,11 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
 /// at `dest` without recording any GPU build work, forwarding `dest -> hit.gpu`
 /// straight into `StructureMap` for immediate TLAS `INSTANCES` resolution.
 fn reuse(dest: u64, hit: cache::Hit, rehydrate_fp: Option<RehydrateFingerprint>) {
-    let cache::Hit { lease, range, compacted, compactable } = hit;
+    let cache::Hit { lease, range, compacted, compactable, omm_bundle } = hit;
+    let (omm_arrays, omms) = match omm_bundle {
+        Some(b) => (b.omm_arrays, b.omms),
+        None => (Vec::new(), None),
+    };
     let (resource, gpu, size) = (lease.resource.clone(), lease.gpu, lease.len);
     let old = {
         let mut m = map();
@@ -6596,8 +6602,8 @@ fn reuse(dest: u64, hit: cache::Hit, rehydrate_fp: Option<RehydrateFingerprint>)
                 ready_fence: None,
                 abandoned: Arc::new(AtomicBool::new(false)),
                 refit_lease: false,
-                omm_arrays: Vec::new(),
-                omms: None,
+                omm_arrays,
+                omms,
             },
         )
     };
@@ -12918,12 +12924,35 @@ fn record_jobs(
     if sc.descs.is_empty() {
         return passes;
     }
+    // `LARP_RT_PARALLEL_BUILDS` (Atlas Loom C50A/C65A/C66/C67A + LarpCeption a521335) +
+    // `LARP_RT_SUPER_BATCH` (`PEG-9`): evaluate eligibility before taking scratch so
+    // consecutive independent BLAS calls on a `buildq::Pending` compute list share one
+    // disjoint transient-pool scratch slab with ONE trailing UAV barrier per wave.
+    let enhanced = enhanced_io;
+    let bottoms = sc.descs.iter().any(|(_, k, _)| !jobs[*k].top);
+    let tops_only = !sc.tops.is_empty() && !bottoms;
+    let parallel = parallel_builds(jobs, &sc.descs, !sc.post_bufs.is_empty(), tops_only, bottoms);
+    enum ScratchLease {
+        Solo(RecycledUav),
+        Shared(Arc<RecycledUav>),
+    }
     // The layer's scratch, for a rehydrate call's builds (recycled across frames).
     SCRATCH_MOST.fetch_max(scratch_len, Ordering::Relaxed);
-    let scratch = if scratch_len == 0 {
-        None
+    let mut super_batch_ctx: Option<(&Arc<buildq::Pending>, u64, bool)> = None;
+    let (scratch, base) = if scratch_len == 0 {
+        (None, 0)
+    } else if let Some(p) = compute_pending
+        && parallel == Some(false)
+        && scratch_wave_idx == 0
+        && buildq::super_batch_enabled()
+        && let Some((res, shared, slice)) = buildq::alloc_super_batch_scratch(p, scratch_len, |sz| {
+            take_transient_uav(sz, "ray tracing scratch (super-batch)")
+        })
+    {
+        super_batch_ctx = Some((p, slice.epoch, slice.wrapped));
+        (Some((res, ScratchLease::Shared(shared))), slice.gpu_va())
     } else {
-        let Some(scratch) = take_transient_uav(scratch_len, "ray tracing scratch") else {
+        let Some((res, solo)) = take_transient_uav(scratch_len, "ray tracing scratch") else {
             // The structures stay mapped but unbuilt this time: they are taken out.
             let mut m = map();
             for (_, k, _) in &sc.descs {
@@ -12931,26 +12960,47 @@ fn record_jobs(
             }
             return passes;
         };
-        Some(scratch)
+        // SAFETY: a live buffer.
+        let gpu = unsafe { res.GetGPUVirtualAddress() };
+        (Some((res, ScratchLease::Solo(solo))), gpu)
     };
     if !sc.slim_waits.is_empty() {
         slim::wait_batch(sc.slim_waits.drain(..));
     }
-    // SAFETY: a live buffer.
-    let base = scratch.as_ref().map_or(0, |(s, _)| unsafe { s.GetGPUVirtualAddress() });
     if let Some(p) = compute_pending {
         buildq::note_writes(p, pending_writes_frame_blas, pending_writes_stream_blas, pending_writes_pos);
     } else if let Some(ab) = batch_abandoned {
         l.note_rt_builds(vec![ab]);
     }
-    // `LARP_RT_PARALLEL_BUILDS` (Atlas Loom C50A/C65A/C66/C67A + LarpCeption a521335):
-    // a pure-BLAS or pure-TLAS call whose post-build sizes are not copied on the card holds
-    // its post-build barrier and skips its pre-build barrier when back-to-back with a same-level
-    // call writing disjoint VA ranges.
-    let enhanced = enhanced_io;
-    let bottoms = sc.descs.iter().any(|(_, k, _)| !jobs[*k].top);
-    let tops_only = !sc.tops.is_empty() && !bottoms;
-    let parallel = parallel_builds(jobs, &sc.descs, !sc.post_bufs.is_empty(), tops_only, bottoms);
+    let mut sb_flushed = false;
+    if let Some((p, sb_epoch, sb_wrapped)) = super_batch_ctx {
+        let mut need_flush = sb_wrapped;
+        for (i, ((desc, _, _), &(at, need, dest_size))) in sc.descs.iter().zip(&sc.scratch_at).enumerate() {
+            let s_addr = match at {
+                Ok(title) => title,
+                Err(offset) => base.saturating_add(offset),
+            };
+            let d_addr = desc.DestAccelerationStructureData;
+            let step = buildq::note_super_batch_build(
+                p,
+                (d_addr, d_addr.saturating_add(dest_size)),
+                (s_addr, s_addr.saturating_add(need)),
+                sb_epoch,
+                sb_wrapped && i == 0,
+            );
+            if matches!(
+                step,
+                buildq::BatchStep::FlushDestAlias
+                    | buildq::BatchStep::FlushScratchOverflow
+                    | buildq::BatchStep::FlushBatchCap
+            ) {
+                need_flush = true;
+            }
+        }
+        if need_flush {
+            sb_flushed = crate::barriers::rt_settle(l);
+        }
+    }
     if parallel.is_some() {
         build_ranges_into(&sc.descs, &sc.scratch_at, base, ready.copies.gpu, &sc.writes, &mut sc.ranges);
     }
@@ -12959,7 +13009,7 @@ fn record_jobs(
     let settled = if parallel.is_none() {
         crate::barriers::rt_settle(l)
     } else {
-        matches!(prep, Some(crate::barriers::RtPrep::Level | crate::barriers::RtPrep::Ranges))
+        sb_flushed || matches!(prep, Some(crate::barriers::RtPrep::Level | crate::barriers::RtPrep::Ranges))
     };
     // Before builds and position copies: on non-rehydrate graphics lists, earlier
     // compute shaders on this list may have written skinned vertices; on dedicated
@@ -13366,8 +13416,18 @@ fn record_jobs(
     }
     give_sizes(l, &sc.post_bufs, jobs, &sc.descs, parallel.is_some());
     if let Some((scratch_res, recycle)) = scratch {
-        l.keep(&scratch_res);
-        l.hold(Box::new(recycle));
+        match recycle {
+            ScratchLease::Solo(r) => {
+                l.keep(&scratch_res);
+                l.hold(Box::new(r));
+            }
+            ScratchLease::Shared(r) => {
+                if l.first((Arc::as_ptr(&r) as usize) ^ 0x5342_0000) {
+                    l.keep(&scratch_res);
+                    l.hold(Box::new(r));
+                }
+            }
+        }
     }
     drop(omm_pins);
     passes

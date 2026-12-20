@@ -91,18 +91,30 @@ fn factor_of(horizontal: f32) -> f32 {
     (wanted / (TITLE_VERTICAL.to_radians() / 2.0).tan()).max(1.0)
 }
 
-/// The title's vertical `fov` widened by `factor`.
-fn widened(fov: f32, factor: f32) -> f32 {
-    if factor <= 1.0 || !(1.0..WIDEST_VERTICAL).contains(&fov) {
+/// How strongly a vertical `fov` should follow a widening factor (`0.0` at or
+/// below [`ZOOM_VERTICAL`] so sniper/optical scopes are never distorted, `1.0`
+/// at or above [`TITLE_VERTICAL`]).
+pub(crate) fn zoom_weight(fov: f32) -> f32 {
+    ((fov - ZOOM_VERTICAL) / (TITLE_VERTICAL - ZOOM_VERTICAL)).clamp(0.0, 1.0)
+}
+
+/// The title's vertical `fov` widened by `factor`, preserving optical zoom.
+pub(crate) fn widened_by_factor(fov: f32, factor: f32) -> f32 {
+    if !fov.is_finite() || !factor.is_finite() || factor <= 1.0 || !(1.0..WIDEST_VERTICAL).contains(&fov) {
         return fov;
     }
-    let weight = ((fov - ZOOM_VERTICAL) / (TITLE_VERTICAL - ZOOM_VERTICAL)).clamp(0.0, 1.0);
+    let weight = zoom_weight(fov);
     if weight == 0.0 {
         return fov;
     }
     let factor = 1.0 + (factor - 1.0) * weight;
     let wide = 2.0 * ((fov.to_radians() / 2.0).tan() * factor).atan();
     wide.to_degrees().min(WIDEST_VERTICAL)
+}
+
+/// The title's vertical `fov` widened by `factor`.
+fn widened(fov: f32, factor: f32) -> f32 {
+    widened_by_factor(fov, factor)
 }
 
 fn view_of(first_person: bool, seat: Seat) -> FovView {
@@ -206,6 +218,9 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         }
         Err(e) => tracing::warn!(error = %e, "field of view: not hooked, the FOV options do nothing"),
     }
+    // SAFETY: same mapped title image before title threads start; fail-closed
+    // on build hash, exact call bytes, and 16:9 exact no-op.
+    unsafe { crate::ultrawide::install(blake3_hex, base) };
 }
 
 #[cfg(test)]

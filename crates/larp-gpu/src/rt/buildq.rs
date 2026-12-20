@@ -163,6 +163,229 @@ pub(crate) fn targeted_fences_enabled() -> bool {
 /// conservative full wait (`*q.value`).
 pub(super) const READY_PENDING: u64 = u64::MAX;
 
+/// Maximum consecutive BLAS builds accumulated in one cross-call super-batch wave
+/// before emitting a trailing UAV flush barrier (`PEG-9`).
+pub(super) const SUPER_BATCH_MAX_BUILDS: usize = 64;
+
+/// Parses `LARP_RT_SUPER_BATCH` (default ON; `0`/`off`/`false`/`no` disables).
+#[inline]
+fn parse_super_batch(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Whether cross-call RT BLAS super-batching over `LARP_RT_TRANSIENT_POOL`
+/// scratch slices is active (default ON whenever `LARP_RT_PARALLEL_BUILDS` and
+/// `LARP_RT_TRANSIENT_POOL` are enabled and `LARP_RT_BUILD_BARRIERS!=1`).
+#[inline]
+pub(super) fn super_batch_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("LARP_RT_SUPER_BATCH").ok();
+        let env_on = parse_super_batch(raw.as_deref());
+        let force_all = std::env::var_os("LARP_RT_BUILD_BARRIERS").is_some_and(|v| v == "1");
+        let on = env_on && crate::barriers::rt_parallel() && super::transient_pool_enabled() && !force_all;
+        if !env_on {
+            tracing::info!("LARP_RT_SUPER_BATCH=0: cross-call BLAS super-batching disabled");
+        }
+        on
+    })
+}
+
+/// Outcome of admitting a BLAS build batch into a [`SuperBatchAccumulator`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BatchStep {
+    /// First build in an empty wave.
+    First,
+    /// Proven-disjoint destination BLAS and transient scratch slice: intermediate
+    /// UAV barrier absorbed into the current wave.
+    Absorb,
+    /// Destination BLAS overlaps an earlier build in the wave: split barrier required.
+    FlushDestAlias,
+    /// Transient scratch wrapped, overflowed, changed epoch, or overlapped: flush barrier required.
+    FlushScratchOverflow,
+    /// Wave reached [`SUPER_BATCH_MAX_BUILDS`]: flush barrier required.
+    FlushBatchCap,
+}
+
+struct ActiveSlab {
+    resource: ID3D12Resource,
+    recycle: Arc<super::RecycledUav>,
+    cursor: super::scratch::DisjointScratchCursor,
+}
+
+// SAFETY: `ID3D12Resource` is free-threaded; `RecycledUav` is `Send + Sync`.
+unsafe impl Send for ActiveSlab {}
+
+/// Cross-call RT BLAS super-batch accumulator (`PEG-9`) tracking both
+/// destination BLAS ranges and transient-pool scratch slices on a `Pending`
+/// compute list so independent BLAS builds share one slab and fire in one
+/// parallel GPU wave followed by a single trailing UAV barrier.
+pub(super) struct SuperBatchAccumulator {
+    active: Option<ActiveSlab>,
+    next_epoch: u64,
+    max_builds: usize,
+    default_slab_bytes: u64,
+    builds: usize,
+    active_epoch: Option<u64>,
+    dest_ranges: Vec<(u64, u64)>,
+    scratch_ranges: Vec<(u64, u64)>,
+}
+
+impl Default for SuperBatchAccumulator {
+    fn default() -> Self {
+        Self::new(SUPER_BATCH_MAX_BUILDS, super::scratch::DEFAULT_SUPER_BATCH_SLAB_BYTES)
+    }
+}
+
+#[inline]
+fn sb_overlaps_sorted(sorted: &[(u64, u64)], start: u64, end: u64) -> bool {
+    if sorted.is_empty() || end <= start {
+        return false;
+    }
+    let idx = sorted.partition_point(|&(s, _)| s < end);
+    idx > 0 && sorted[idx - 1].1 > start
+}
+
+fn sb_insert_sorted(dst: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+    if end <= start {
+        return;
+    }
+    let pos = dst.partition_point(|&(s, _)| s < start);
+    let mut lo = pos;
+    let mut ms = start;
+    let mut me = end;
+    if lo > 0 && dst[lo - 1].1 >= ms {
+        lo -= 1;
+        ms = dst[lo].0;
+        me = me.max(dst[lo].1);
+    }
+    let mut hi = pos;
+    while hi < dst.len() && dst[hi].0 <= me {
+        me = me.max(dst[hi].1);
+        hi += 1;
+    }
+    if lo == hi {
+        dst.insert(lo, (ms, me));
+    } else {
+        dst[lo] = (ms, me);
+        if hi > lo + 1 {
+            dst.drain((lo + 1)..hi);
+        }
+    }
+}
+
+impl SuperBatchAccumulator {
+    pub(super) fn new(max_builds: usize, default_slab_bytes: u64) -> Self {
+        Self {
+            active: None,
+            next_epoch: 1,
+            max_builds: max_builds.max(1),
+            default_slab_bytes: default_slab_bytes.max(super::scratch::SCRATCH_ALIGN),
+            builds: 0,
+            active_epoch: None,
+            dest_ranges: Vec::new(),
+            scratch_ranges: Vec::new(),
+        }
+    }
+
+    /// Resets wave tracking to contain only `(dest, scratch)` at `epoch`.
+    fn reset_wave(&mut self, dest: (u64, u64), scratch: (u64, u64), epoch: u64) {
+        self.dest_ranges.clear();
+        self.scratch_ranges.clear();
+        if dest.1 > dest.0 {
+            self.dest_ranges.push(dest);
+        }
+        if scratch.1 > scratch.0 {
+            self.scratch_ranges.push(scratch);
+        }
+        self.active_epoch = Some(epoch);
+        self.builds = 1;
+    }
+
+    /// Verifies destination-BLAS and scratch-slice disjointness (fail closed on
+    /// empty/overflowing ranges, scratch wrap, epoch mismatch, dest alias, or wave cap).
+    pub(super) fn record_build(
+        &mut self,
+        dest_range: (u64, u64),
+        scratch_range: (u64, u64),
+        scratch_epoch: u64,
+        scratch_wrapped: bool,
+    ) -> BatchStep {
+        if dest_range.1 <= dest_range.0 || scratch_range.1 <= scratch_range.0 {
+            self.reset_wave(dest_range, scratch_range, scratch_epoch);
+            return BatchStep::FlushScratchOverflow;
+        }
+        if self.builds == 0 {
+            self.reset_wave(dest_range, scratch_range, scratch_epoch);
+            return BatchStep::First;
+        }
+        if scratch_wrapped
+            || self.active_epoch != Some(scratch_epoch)
+            || sb_overlaps_sorted(&self.scratch_ranges, scratch_range.0, scratch_range.1)
+        {
+            self.reset_wave(dest_range, scratch_range, scratch_epoch);
+            return BatchStep::FlushScratchOverflow;
+        }
+        if sb_overlaps_sorted(&self.dest_ranges, dest_range.0, dest_range.1) {
+            self.reset_wave(dest_range, scratch_range, scratch_epoch);
+            return BatchStep::FlushDestAlias;
+        }
+        if self.builds >= self.max_builds {
+            self.reset_wave(dest_range, scratch_range, scratch_epoch);
+            return BatchStep::FlushBatchCap;
+        }
+        sb_insert_sorted(&mut self.dest_ranges, dest_range.0, dest_range.1);
+        sb_insert_sorted(&mut self.scratch_ranges, scratch_range.0, scratch_range.1);
+        self.builds += 1;
+        BatchStep::Absorb
+    }
+
+    /// Allocates a disjoint 256-byte-aligned slice from the active transient-pool
+    /// slab, or provisions a new slab via `take_slab` when none exists or `need`
+    /// exceeds the current slab's usable capacity.
+    pub(super) fn alloc_scratch(
+        &mut self,
+        need: u64,
+        take_slab: impl FnOnce(u64) -> Option<(ID3D12Resource, super::RecycledUav)>,
+    ) -> Option<(ID3D12Resource, Arc<super::RecycledUav>, super::scratch::ScratchSlice)> {
+        let aligned = need.max(1).checked_next_multiple_of(super::scratch::SCRATCH_ALIGN)?;
+        if let Some(active) = self.active.as_mut()
+            && let Some(slice) = active.cursor.alloc(aligned)
+        {
+            if slice.epoch > self.next_epoch {
+                self.next_epoch = slice.epoch;
+            }
+            return Some((active.resource.clone(), Arc::clone(&active.recycle), slice));
+        }
+        let had_active = self.active.is_some();
+        let req_bytes = aligned.max(self.default_slab_bytes);
+        let (resource, recycle) = take_slab(req_bytes)?;
+        let cap = recycle.cap;
+        // SAFETY: live default-heap UAV buffer returned by `take_slab`.
+        let base_gpu = unsafe { resource.GetGPUVirtualAddress() };
+        self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
+        let mut cursor = super::scratch::DisjointScratchCursor::new(base_gpu, cap, self.next_epoch);
+        let mut slice = cursor.alloc(aligned)?;
+        if had_active {
+            slice.wrapped = true;
+        }
+        let recycle = Arc::new(recycle);
+        let ret = (resource.clone(), Arc::clone(&recycle), slice);
+        self.active = Some(ActiveSlab { resource, recycle, cursor });
+        Some(ret)
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear_after_flush(&mut self) -> usize {
+        let flushed = self.builds;
+        self.builds = 0;
+        self.active_epoch = None;
+        self.dest_ranges.clear();
+        self.scratch_ranges.clear();
+        flushed
+    }
+}
+
 /// Movable builds: BLAS builds (with no post-build asks, or with GPU-owned
 /// staging post-build asks when `LARP_RT_BUILD_POSTBUILD_COMPUTE=1`), plus
 /// in-place TLAS rebuilds (`LARP_RT_BUILD_TLAS_COMPUTE=1`, default ON).
@@ -428,6 +651,33 @@ pub(crate) struct Pending {
     writes_positions: AtomicBool,
     writes_frame_blas: AtomicBool,
     writes_stream_blas: AtomicBool,
+    /// Cross-call RT BLAS super-batch slab & disjointness tracker (`PEG-9`).
+    super_batch: Mutex<SuperBatchAccumulator>,
+}
+
+/// Allocates a disjoint 256-byte-aligned transient-pool scratch slice on `p`
+/// for cross-call RT BLAS super-batching (`PEG-9`).
+pub(super) fn alloc_super_batch_scratch(
+    p: &Pending,
+    need: u64,
+    take_slab: impl FnOnce(u64) -> Option<(ID3D12Resource, super::RecycledUav)>,
+) -> Option<(ID3D12Resource, Arc<super::RecycledUav>, super::scratch::ScratchSlice)> {
+    let mut sb = p.super_batch.lock().unwrap_or_else(|e| e.into_inner());
+    sb.alloc_scratch(need, take_slab)
+}
+
+/// Validates a `(dest_range, scratch_range)` pair against `p`'s active BLAS
+/// super-batch wave, returning whether the caller may absorb the intermediate
+/// UAV barrier or must flush via `rt_settle` first.
+pub(super) fn note_super_batch_build(
+    p: &Pending,
+    dest_range: (u64, u64),
+    scratch_range: (u64, u64),
+    scratch_epoch: u64,
+    scratch_wrapped: bool,
+) -> BatchStep {
+    let mut sb = p.super_batch.lock().unwrap_or_else(|e| e.into_inner());
+    sb.record_build(dest_range, scratch_range, scratch_epoch, scratch_wrapped)
 }
 
 impl Pending {
@@ -455,6 +705,7 @@ impl Pending {
             writes_positions: AtomicBool::new(false),
             writes_frame_blas: AtomicBool::new(false),
             writes_stream_blas: AtomicBool::new(false),
+            super_batch: Mutex::new(SuperBatchAccumulator::default()),
         })
     }
 }
@@ -685,6 +936,7 @@ pub(super) fn pending_at(after: &HostList) -> Option<Arc<Pending>> {
         writes_positions: AtomicBool::new(false),
         writes_frame_blas: AtomicBool::new(false),
         writes_stream_blas: AtomicBool::new(false),
+        super_batch: Mutex::new(SuperBatchAccumulator::default()),
     });
     after.rt_launch_before(p.clone());
     Some(p)
@@ -1488,5 +1740,89 @@ mod tests {
         let got = launched.lock().unwrap();
         assert_eq!(got.len(), N as usize);
         assert!(got.iter().copied().eq(1..=N), "FIFO order must be preserved");
+    }
+
+    #[test]
+    fn super_batch_env_parsing_defaults_on_with_kill_switch() {
+        assert!(parse_super_batch(None));
+        assert!(parse_super_batch(Some("")));
+        assert!(parse_super_batch(Some("1")));
+        assert!(parse_super_batch(Some("on")));
+        assert!(!parse_super_batch(Some("0")));
+        assert!(!parse_super_batch(Some("off")));
+        assert!(!parse_super_batch(Some("FALSE")));
+        assert!(!parse_super_batch(Some(" no ")));
+    }
+
+    #[test]
+    fn super_batch_absorbs_disjoint_blas_and_flushes_on_dest_alias_or_scratch_wrap() {
+        let mut cursor = super::super::scratch::DisjointScratchCursor::new(0x1000_0000, 20 * 4096, 1);
+        let mut acc = SuperBatchAccumulator::new(64, 20 * 4096);
+        let mut trailing_barriers = 0usize;
+
+        // (a) 20 consecutive independent BLAS builds with disjoint dest + disjoint scratch:
+        // zero intermediate barriers, ONE trailing barrier after the whole wave!
+        for i in 0..20u64 {
+            let s = cursor.alloc(4096).expect("fits");
+            let dest = (0x2000_0000 + i * 0x1_0000, 0x2000_0000 + i * 0x1_0000 + 0x8000);
+            let step = acc.record_build(dest, s.range(), s.epoch, s.wrapped);
+            if i == 0 {
+                assert_eq!(step, BatchStep::First);
+            } else {
+                assert_eq!(step, BatchStep::Absorb, "build {i} must absorb intermediate barrier");
+            }
+        }
+        assert_eq!(acc.clear_after_flush(), 20);
+        trailing_barriers += 1;
+        assert_eq!(trailing_barriers, 1);
+
+        // (b) Overlapping destination BLAS forces a split barrier even with disjoint scratch.
+        let mut cursor_b = super::super::scratch::DisjointScratchCursor::new(0x3000_0000, 16 * 4096, 2);
+        let s0 = cursor_b.alloc(4096).unwrap();
+        let s1 = cursor_b.alloc(4096).unwrap();
+        assert_eq!(
+            acc.record_build((0x4000_0000, 0x4000_2000), s0.range(), s0.epoch, s0.wrapped),
+            BatchStep::First
+        );
+        assert_eq!(
+            acc.record_build((0x4000_1000, 0x4000_3000), s1.range(), s1.epoch, s1.wrapped),
+            BatchStep::FlushDestAlias
+        );
+
+        // (c) Scratch pool wrap/overflow forces a flush barrier before reusing offset 0.
+        let mut cursor_c = super::super::scratch::DisjointScratchCursor::new(0x5000_0000, 2 * 4096, 3);
+        let w0 = cursor_c.alloc(4096).unwrap();
+        let w1 = cursor_c.alloc(4096).unwrap();
+        let w2 = cursor_c.alloc(4096).unwrap(); // wraps to offset 0, epoch 4, wrapped=true
+        assert!(w2.wrapped);
+        let mut acc_c = SuperBatchAccumulator::new(64, 2 * 4096);
+        assert_eq!(
+            acc_c.record_build((0x6000_0000, 0x6000_1000), w0.range(), w0.epoch, w0.wrapped),
+            BatchStep::First
+        );
+        assert_eq!(
+            acc_c.record_build((0x6000_2000, 0x6000_3000), w1.range(), w1.epoch, w1.wrapped),
+            BatchStep::Absorb
+        );
+        assert_eq!(
+            acc_c.record_build((0x6000_4000, 0x6000_5000), w2.range(), w2.epoch, w2.wrapped),
+            BatchStep::FlushScratchOverflow
+        );
+
+        // Batch cap forces bounded wave flush.
+        let mut acc_cap = SuperBatchAccumulator::new(2, 16 * 4096);
+        let mut cur_cap = super::super::scratch::DisjointScratchCursor::new(0x7000_0000, 16 * 4096, 5);
+        let c0 = cur_cap.alloc(4096).unwrap();
+        let c1 = cur_cap.alloc(4096).unwrap();
+        let c2 = cur_cap.alloc(4096).unwrap();
+        assert_eq!(acc_cap.record_build((0x8000_0000, 0x8000_1000), c0.range(), c0.epoch, false), BatchStep::First);
+        assert_eq!(acc_cap.record_build((0x8000_2000, 0x8000_3000), c1.range(), c1.epoch, false), BatchStep::Absorb);
+        assert_eq!(acc_cap.record_build((0x8000_4000, 0x8000_5000), c2.range(), c2.epoch, false), BatchStep::FlushBatchCap);
+
+        // Degenerate/zero-length range fails closed with FlushScratchOverflow.
+        assert_eq!(
+            acc_cap.record_build((0x8000_6000, 0x8000_6000), (0x7000_3000, 0x7000_4000), 5, false),
+            BatchStep::FlushScratchOverflow
+        );
     }
 }

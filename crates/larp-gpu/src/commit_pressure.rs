@@ -12,6 +12,11 @@
 //!   zeroes kept-mip cap and holds empty texture heaps at their floor.
 //! - Play-warm stop (`< 4 GiB` usable headroom, `46-ravana 8103b7e2`): permanently tears down
 //!   background play-warm builders for the rest of the session and logs section-backed physical pages.
+//!
+//! Opt-in QA simulation switches (default: unset, zero overhead):
+//! - `LARP_SIM_COMMIT_MB`: clamps reported usable commit headroom (in MiB) in [`sample_and_note`]
+//!   so low-commit pressure paths can be exercised safely.
+//! - `LARP_SIM_NO_REBAR`: exposed via [`sim_no_rebar`] for gating ReBAR capability probes.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -134,6 +139,72 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| enabled_for(std::env::var("LARP_COMMIT_PRESSURE").ok().as_deref(), crate::host::on_wine()))
 }
 
+fn parse_sim_commit_bytes(env: Option<&str>) -> Option<u64> {
+    let trimmed = env?.trim();
+    if trimmed.is_empty()
+        || matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    {
+        return None;
+    }
+    trimmed
+        .parse::<u64>()
+        .ok()
+        .filter(|&mb| mb > 0)
+        .map(|mb| mb.saturating_mul(1 << 20))
+}
+
+fn apply_sim_commit_clamp(reading: Reading, cap_bytes: Option<u64>) -> Reading {
+    let Some(cap) = cap_bytes else {
+        return reading;
+    };
+    if reading.headroom <= cap {
+        return reading;
+    }
+    Reading {
+        used: reading.used,
+        limit: reading.used.saturating_add(cap),
+        growth: 0,
+        headroom: cap,
+    }
+}
+
+/// Optional QA commit-headroom clamp (`LARP_SIM_COMMIT_MB`, default unset = zero overhead).
+#[inline]
+pub(crate) fn sim_commit_cap_bytes() -> Option<u64> {
+    static CAP: OnceLock<Option<u64>> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = parse_sim_commit_bytes(std::env::var("LARP_SIM_COMMIT_MB").ok().as_deref());
+        if let Some(bytes) = cap {
+            tracing::info!(
+                cap_mib = bytes >> 20,
+                "commit pressure: QA simulation clamping reported commit headroom (LARP_SIM_COMMIT_MB)"
+            );
+        }
+        cap
+    })
+}
+
+fn parse_bool_flag(env: Option<&str>) -> bool {
+    matches!(
+        env.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+/// Optional QA switch forcing ReBAR unavailable (`LARP_SIM_NO_REBAR`, default unset = zero overhead).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn sim_no_rebar() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_bool_flag(std::env::var("LARP_SIM_NO_REBAR").ok().as_deref());
+        if on {
+            tracing::info!("commit pressure: QA simulation forcing ReBAR unavailable (LARP_SIM_NO_REBAR)");
+        }
+        on
+    })
+}
+
 static LEVEL: AtomicU8 = AtomicU8::new(CommitPressure::Normal as u8);
 static WARNED: AtomicU8 = AtomicU8::new(0);
 static PLAY_WARM_STOPPED: AtomicBool = AtomicBool::new(false);
@@ -169,7 +240,7 @@ pub(crate) fn sample_and_note() -> Option<Reading> {
     let growth = page_files()
         .map(|files| usable_growth(&files, drive_free, PAGE_FILE_DRIVE_RESERVE))
         .unwrap_or(0);
-    let reading = Reading::from_parts(commit, growth);
+    let reading = apply_sim_commit_clamp(Reading::from_parts(commit, growth), sim_commit_cap_bytes());
     note(reading);
     Some(reading)
 }
@@ -237,8 +308,9 @@ pub(crate) fn note(reading: Reading) {
 mod tests {
     use super::CommitPressure::{self, Critical, Normal, Tight};
     use super::{
-        CRITICAL_BELOW, NORMAL_FROM, PAGE_FILE_DRIVE_RESERVE, PageFile, TIGHT_BELOW, TIGHT_FROM,
-        enabled_for, usable_growth,
+        CRITICAL_BELOW, NORMAL_FROM, PAGE_FILE_DRIVE_RESERVE, PageFile, Reading, SystemCommit,
+        TIGHT_BELOW, TIGHT_FROM, apply_sim_commit_clamp, enabled_for, parse_bool_flag,
+        parse_sim_commit_bytes, usable_growth,
     };
 
     const GIB: u64 = 1 << 30;
@@ -279,5 +351,40 @@ mod tests {
             usable_growth(&files, |d| (d == b'C').then_some(3 << 29), PAGE_FILE_DRIVE_RESERVE),
             0
         );
+    }
+
+    #[test]
+    fn sim_commit_mb_parses_and_clamps_headroom_consistently() {
+        for off in [None, Some(""), Some("  "), Some("0"), Some("off"), Some("false"), Some("no"), Some("abc")] {
+            assert_eq!(parse_sim_commit_bytes(off), None, "{off:?}");
+        }
+        assert_eq!(parse_sim_commit_bytes(Some("2048")), Some(2048 << 20));
+        assert_eq!(parse_sim_commit_bytes(Some(" 512 ")), Some(512 << 20));
+
+        let raw = Reading::from_parts(SystemCommit { used: 10 * GIB, limit: 20 * GIB }, 4 * GIB);
+        assert_eq!(raw.headroom, 14 * GIB);
+        assert_eq!(apply_sim_commit_clamp(raw, None), raw);
+        assert_eq!(apply_sim_commit_clamp(raw, Some(16 * GIB)), raw);
+
+        let clamped = apply_sim_commit_clamp(raw, Some(2 * GIB));
+        assert_eq!(
+            clamped,
+            Reading {
+                used: 10 * GIB,
+                limit: 12 * GIB,
+                growth: 0,
+                headroom: 2 * GIB,
+            }
+        );
+    }
+
+    #[test]
+    fn sim_no_rebar_defaults_off_and_parses_on_values() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no"), Some("maybe")] {
+            assert!(!parse_bool_flag(off), "{off:?}");
+        }
+        for on in [Some("1"), Some("on"), Some("ON"), Some("true"), Some(" yes ")] {
+            assert!(parse_bool_flag(on), "{on:?}");
+        }
     }
 }

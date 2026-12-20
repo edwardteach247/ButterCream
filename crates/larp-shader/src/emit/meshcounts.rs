@@ -76,7 +76,12 @@ impl Lower<'_> {
                 let c = self.cur;
                 self.s.op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
                 self.mesh_counted(c);
-                self.mesh_pre_cull(mesh, p, false);
+                let pre_cull = if self.mesh_static_pre_cull_skip(mesh) {
+                    super::PreCullMode::Skip
+                } else {
+                    super::PreCullMode::Static
+                };
+                self.mesh_pre_cull(mesh, p, pre_cull);
             } else if self.mesh_mode.counts() {
                 self.mesh_fallback_group();
             }
@@ -100,12 +105,16 @@ impl Lower<'_> {
                 self.s.op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
                 self.mesh_counted(c);
                 self.s.m.exact_mesh_counts = true;
-                // Skip pre-cull entirely when `p == 0` (avoids extra passes and guarantees
-                // zero `emitIndices` when the group emits no primitives).
-                let has_prims = self.s.m.cmp(self.cur, pred::NE, p, zero);
-                let at = self.begin_guarded(Some(has_prims));
-                self.mesh_pre_cull(mesh, p, true);
-                self.end_guarded(at, &[]);
+                if self.mesh_static_pre_cull_skip(mesh) {
+                    self.mesh_pre_cull(mesh, p, super::PreCullMode::Skip);
+                } else {
+                    // Skip pre-cull dynamically when `p == 0` (avoids extra passes and guarantees
+                    // zero `emitIndices` when the group emits no primitives).
+                    let has_prims = self.s.m.cmp(self.cur, pred::NE, p, zero);
+                    let at = self.begin_guarded(Some(has_prims));
+                    self.mesh_pre_cull(mesh, p, super::PreCullMode::Guarded);
+                    self.end_guarded(at, &[]);
+                }
             }
             MeshExact::Report | MeshExact::Verify => {
                 let verify = self.mesh_mode == MeshExact::Verify;

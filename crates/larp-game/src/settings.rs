@@ -394,9 +394,51 @@ const fn fov(key: &'static str, label: &'static str, about: &'static str, view: 
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
+/// Three-tier quality table (`0..=2`: low, medium, high).
+const QUALITY_TO_HIGH: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0)];
+/// Sun shadow map tiers (`+0x4A0`): raw `1` (1280) is smaller than raw `0` (1536),
+/// so order choices monotonically by resolution (1280 -> 1536 -> 2048 -> 4096).
+const DIRECTIONAL_SHADOW_QUALITY: &[Choice] = &[c("low", 1.0), c("medium", 0.0), c("high", 2.0), c("ultra", 3.0)];
+/// Normalized `[0.0..=1.0]` float quality scale (values above `1.0` are clamped by the title).
+const UNIT_FLOAT: &[Choice] = &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0)];
 const QUALITY_MEDIUM_UP: &[Choice] = &[c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
 /// Ray-tracing structure quality also offers level 4 (`ultra+`, `13-larp-rt` / `sov87/larp-rt-ultra`).
 const BVH_QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0), c("ultra+", 4.0)];
+
+/// Clamps values for `CSettingsManager` fields whose title readers misbehave on
+/// out-of-range inputs (`+0x59C`, `+0x5BC`, `+0x4B0`, `+0x50C`, `+0x614`).
+pub fn clamp_field_value(at: usize, kind: Kind, v: f64) -> f64 {
+    if !v.is_finite() {
+        return if matches!(
+            (at, kind),
+            (0x59c, Kind::I32)
+                | (0x5bc, Kind::I32)
+                | (0x4b0, Kind::I32)
+                | (0x50c, Kind::F32)
+                | (0x614, Kind::F32)
+        ) {
+            0.0
+        } else {
+            v
+        };
+    }
+    match (at, kind) {
+        (0x59c, Kind::I32) | (0x5bc, Kind::I32) => v.round().clamp(0.0, 2.0),
+        (0x4b0, Kind::I32) => v.round().clamp(0.0, 3.0),
+        (0x50c, Kind::F32) | (0x614, Kind::F32) => v.clamp(0.0, 1.0),
+        _ => v,
+    }
+}
+
+/// Raster backup shadow settings replaced when full RT shadows are active:
+/// `+0x4A0 = 1` (1280, smallest directional map) and `+0x4B8 = 0` (lowest local).
+pub fn rt_shadow_raster_backup(key: &str) -> Option<(&'static str, f64)> {
+    match key {
+        "directional_shadow_quality" => Some(("low", 1.0)),
+        "local_shadow_quality" => Some(("low", 0.0)),
+        _ => None,
+    }
+}
 /// Nits for the title's native HDR peak brightness (`+0x484`).
 const HDR_PEAKS: &[Choice] = &[
     c("400", 400.0),
@@ -1329,7 +1371,7 @@ pub const SETTINGS: &[Setting] = &[
     // (16, 32, 64, 64), rebuilt on frame reset (`13-larp-rt f42667c1`, W8E-1).
     untested("ambient_lighting_quality", "Ambient lighting quality", "Quality of the ambient lighting.", 0x494, Kind::I32, QUALITY, When::Reset),
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0), c("92", 92.0), c("120", 120.0), c("144", 144.0)], When::Now),
-    untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
+    untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows (1280=1, 1536=0, 2048=2, 4096=3).", 0x4a0, Kind::I32, DIRECTIONAL_SHADOW_QUALITY, When::Reset),
     // Not When::Reset: the title's minimum GI probe spacing (`DAT_146b4dc88`)
     // latches one-way (`min(dc88, spacing)` in `FUN_141ee7bc0`) and never rises
     // back after Ultra (8 px -> 32 px), so a live tier change can leave stale
@@ -1344,6 +1386,7 @@ pub const SETTINGS: &[Setting] = &[
         When::Start("the title latches its minimum GI probe spacing for the whole session"),
     ),
     untested("graphics_quality_preset", "Graphics quality preset", "The title's graphics preset number; no reader of it was found.", 0x4ac, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
+    untested("hair_display_quality", "Hair display quality", "Quality of rendered hair strands and shading (0..=3).", 0x4b0, Kind::I32, QUALITY, When::Now),
     untested("lighting_quality", "Lighting quality", "Quality of the lighting.", 0x4b4, Kind::I32, QUALITY, When::Now),
     untested("local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset),
     untested("mirror_quality", "Mirror quality", "Quality of mirror reflections.", 0x4bc, Kind::I32, QUALITY, When::Reset),
@@ -1361,7 +1404,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("decal_quality", "Decal quality", "Quality of decals.", 0x500, Kind::I32, QUALITY, When::Now),
     untested("decoration_resolution_shift", "Decoration texture shift", "Resolution of decoration textures, as a power-of-two shift down.", 0x504, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Reset),
     untested("deepsurface_quality", "Deep surface quality", "Quality of deep surfaces (snow, mud, sand that deforms).", 0x508, Kind::I32, QUALITY, When::Reset),
-    untested("directional_screen_space_shadow_quality", "Sun screen-space shadows", "Quality of the sun's screen-space shadows.", 0x50c, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
+    untested("directional_screen_space_shadow_quality", "Sun screen-space shadows", "Quality of the sun's screen-space shadows (clamped 0.0..=1.0).", 0x50c, Kind::F32, UNIT_FLOAT, When::Now),
     untested("fur_display_quality", "Fur display quality", "Quality of fur.", 0x514, Kind::I32, QUALITY, When::Now),
     untested("grass_lod", "Grass detail distance", "Distance scale of grass detail.", 0x518, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
     untested("hair_gpu_memory_budget", "Hair memory budget", "Memory budget of hair on the card.", 0x51c, Kind::I32, QUALITY, When::Now),
@@ -1394,14 +1437,17 @@ pub const SETTINGS: &[Setting] = &[
     untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Start("the title sizes the local RT shadow pool once at boot (1 slot at Low, 33 at Medium+)")),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Start(PASS_AT_START)),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Start(PASS_AT_START)),
-    untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
+    untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces (0=1/4, 1=1/2, 2=full; raw 3 degrades to 1/2).", 0x59c, Kind::I32, QUALITY_TO_HIGH, When::Now),
     untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Start(TINTED_SHADOW_AT_START)),
     untested("shadow_grass_shadows", "Grass shadows", "Quality of grass shadows.", 0x5a4, Kind::I32, QUALITY, When::Now),
     untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Start(PASS_AT_START)),
     untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Start(PASS_AT_START)),
     untested("shadow_soft_shadows", "Soft shadows", "Soft shadows.", 0x5ac, Kind::I32, QUALITY, When::Reset),
-    untested("sharpen_intensity", "Sharpening strength (adv.)", "A second sharpening strength, of the advanced part; no reader of it was found.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
+    // Real sharpening controls: `+0x5B0` (`bool`) replaces inert `+0x5B4`, paired with `+0x2C8` (`f32`).
+    untested("internal_sharpen", "Internal sharpening", "Enables the title's internal sharpening pass (+0x5B0, paired with sharpen_intensity at +0x2C8).", 0x5b0, Kind::Bool, SWITCH, When::Now),
+    untested("sharpen_intensity", "Sharpening strength", "The title's sharpening strength (+0x2C8, paired with internal_sharpen at +0x5B0).", 0x2c8, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
     untested("ssro_sample_count", "Screen-space samples", "Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now),
+    untested("terrain_virtual_texture_quality", "Terrain virtual texture quality", "Quality of streamed terrain virtual textures (0..=2).", 0x5bc, Kind::I32, QUALITY_TO_HIGH, When::Now),
     untested("transfer_queues_enabled", "Transfer queues", "Lets the title use its transfer queues.", 0x5c4, Kind::Bool, SWITCH, When::Start(PASS_AT_START)),
     untested("tree_quality", "Tree quality", "Quality of trees.", 0x5c8, Kind::I32, QUALITY, When::Now),
     // Changing tree tessellation mid-run causes geometry corruption (`57-larp-more-better af6892c`, W11A+-6a).
@@ -1424,7 +1470,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("water_surface_wave_sim_quality", "Water wave simulation", "Quality of the water surface wave simulation.", 0x608, Kind::I32, QUALITY, When::Now),
     untested("water_tessellation_quality", "Water tessellation", "Tessellation of water.", 0x60c, Kind::I32, QUALITY, When::Now),
     untested("weapon_max_texture_quality", "Weapon texture limit", "Highest texture quality of weapons.", 0x610, Kind::I32, QUALITY, When::Now),
-    untested("world_height_shadow_quality", "Height-map shadow quality", "Quality of the world height-map shadows.", 0x614, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
+    untested("world_height_shadow_quality", "Height-map shadow quality", "Quality of the world height-map shadows (clamped 0.0..=1.0).", 0x614, Kind::F32, UNIT_FLOAT, When::Now),
     untested("map_msaa", "Map multisampling", "Multisampling of the map.", 0x618, Kind::Bool, SWITCH, When::Start(PASS_AT_START)),
     untested("vrs_enabled", "Variable-rate shading", "Variable-rate shading.", 0x619, Kind::Bool, SWITCH, When::Start(PASS_AT_START)),
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
@@ -1591,5 +1637,114 @@ mod level_tests {
         }
         let lighting = SETTINGS.iter().find(|s| s.key == "volumetrics_lighting_quality").unwrap();
         assert_eq!(lighting.when, super::When::Reset);
+    }
+
+    #[test]
+    fn peg3_offsets_clamps_monotonic_shadows_and_rt_backups() {
+        let find = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("missing {key}"));
+
+        // Real sharpening offsets (`+0x2C8` f32 + `+0x5B0` bool); inert `+0x5B4` removed.
+        let sharpen = find("sharpen_intensity");
+        assert_eq!(sharpen.target, field(0x2c8, Kind::F32));
+        let internal_sharpen = find("internal_sharpen");
+        assert_eq!(internal_sharpen.target, field(0x5b0, Kind::Bool));
+        assert_eq!(internal_sharpen.choices, super::SWITCH);
+        assert!(SETTINGS.iter().all(|s| !matches!(s.target, super::Target::Field { at: 0x5b4, .. })));
+
+        // Inverted `+0x4A0` reordered monotonically: 1280 (1) < 1536 (0) < 2048 (2) < 4096 (3).
+        let dir = find("directional_shadow_quality");
+        assert_eq!(dir.target, field(0x4a0, Kind::I32));
+        assert_eq!(
+            dir.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(),
+            vec![("low", 1.0), ("medium", 0.0), ("high", 2.0), ("ultra", 3.0)]
+        );
+        let map_size = |raw: f64| match raw as i32 {
+            1 => 1280,
+            0 => 1536,
+            2 => 2048,
+            3 => 4096,
+            other => panic!("unexpected directional_shadow_quality raw {other}"),
+        };
+        let sizes: Vec<u32> = dir.choices.iter().map(|c| map_size(c.value)).collect();
+        assert_eq!(sizes, vec![1280, 1536, 2048, 4096]);
+        assert!(sizes.windows(2).all(|w| w[0] < w[1]));
+
+        // `+0x59C` capped at 0..=2 (raw 3 degrades back to 1/2).
+        let alpha = find("shadow_alpha_shadow_quality");
+        assert_eq!(alpha.target, field(0x59c, Kind::I32));
+        assert_eq!(alpha.choices, super::QUALITY_TO_HIGH);
+        assert_eq!(super::clamp_field_value(0x59c, Kind::I32, -1.0), 0.0);
+        assert_eq!(super::clamp_field_value(0x59c, Kind::I32, 0.0), 0.0);
+        assert_eq!(super::clamp_field_value(0x59c, Kind::I32, 2.0), 2.0);
+        assert_eq!(super::clamp_field_value(0x59c, Kind::I32, 3.0), 2.0);
+        assert_eq!(super::clamp_field_value(0x59c, Kind::I32, f64::NAN), 0.0);
+
+        // `+0x50C` and `+0x614` are clamped [0.0..=1.0] floats.
+        for (key, at) in [
+            ("directional_screen_space_shadow_quality", 0x50c),
+            ("world_height_shadow_quality", 0x614),
+        ] {
+            let s = find(key);
+            assert_eq!(s.target, field(at, Kind::F32), "{key}");
+            assert_eq!(s.choices, super::UNIT_FLOAT, "{key}");
+            assert_eq!(super::clamp_field_value(at, Kind::F32, -0.5), 0.0, "{key}");
+            assert_eq!(super::clamp_field_value(at, Kind::F32, 0.25), 0.25, "{key}");
+            assert_eq!(super::clamp_field_value(at, Kind::F32, 1.0), 1.0, "{key}");
+            assert_eq!(super::clamp_field_value(at, Kind::F32, 3.0), 1.0, "{key}");
+            assert_eq!(super::clamp_field_value(at, Kind::F32, f64::NAN), 0.0, "{key}");
+        }
+
+        // Newly exposed `+0x4B0` (0..=3) and `+0x5BC` (0..=2).
+        let hair = find("hair_display_quality");
+        assert_eq!(hair.target, field(0x4b0, Kind::I32));
+        assert_eq!(hair.choices, QUALITY);
+        assert_eq!(super::clamp_field_value(0x4b0, Kind::I32, -2.0), 0.0);
+        assert_eq!(super::clamp_field_value(0x4b0, Kind::I32, 5.0), 3.0);
+
+        let tvt = find("terrain_virtual_texture_quality");
+        assert_eq!(tvt.target, field(0x5bc, Kind::I32));
+        assert_eq!(tvt.choices, super::QUALITY_TO_HIGH);
+        assert_eq!(super::clamp_field_value(0x5bc, Kind::I32, -1.0), 0.0);
+        assert_eq!(super::clamp_field_value(0x5bc, Kind::I32, 3.0), 2.0);
+
+        // RT-shadow raster backups: `+0x4A0 = 1` (1280) and `+0x4B8 = 0`.
+        assert_eq!(find("local_shadow_quality").target, field(0x4b8, Kind::I32));
+        assert_eq!(super::rt_shadow_raster_backup("directional_shadow_quality"), Some(("low", 1.0)));
+        assert_eq!(super::rt_shadow_raster_backup("local_shadow_quality"), Some(("low", 0.0)));
+        assert_eq!(super::rt_shadow_raster_backup("shadow_soft_shadows"), None);
+
+        // Zero byte-span collisions for all PEG-3 touched/added fields.
+        let touched = [
+            "sharpen_intensity",
+            "internal_sharpen",
+            "directional_shadow_quality",
+            "hair_display_quality",
+            "local_shadow_quality",
+            "directional_screen_space_shadow_quality",
+            "shadow_alpha_shadow_quality",
+            "terrain_virtual_texture_quality",
+            "world_height_shadow_quality",
+        ];
+        let mut spans: Vec<(usize, usize, &str)> = Vec::new();
+        for s in SETTINGS.iter() {
+            match s.target {
+                super::Target::Field { at, kind } => {
+                    let len = if kind == Kind::Bool { 1 } else { 4 };
+                    assert!(at + len <= super::BLOCK_SIZE, "{} out of BLOCK_SIZE", s.key);
+                    spans.push((at, at + len, s.key));
+                }
+                super::Target::OutputSize { width_at, height_at } => {
+                    spans.push((width_at, width_at + 4, s.key));
+                    spans.push((height_at, height_at + 4, s.key));
+                }
+                _ => {}
+            }
+        }
+        spans.sort();
+        for pair in spans.windows(2) {
+            if touched.iter().any(|&k| k == pair[0].2 || k == pair[1].2) {
+                assert!(pair[0].1 <= pair[1].0, "offset collision: {pair:?}");
+            }
+        }
     }
 }

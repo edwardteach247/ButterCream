@@ -4,10 +4,12 @@
 //
 // `V6-D3` audit vs `OptProfile::Auto` (`bitcode/opt.rs:2960-3005`):
 // - 0 hashes retired blindly (no `CardTimes`/pressure run possible in isolation).
-// - 23 `AggressiveSinkRematWide` match `Auto`'s `loop_backedge_vgprs > 80` `OptConfig` (plus
-//   4 `AggressiveSinkRemat` + 1 `AggressiveRemat` + 1 `Aggressive` = 29 `Aggressive*` total),
-//   all BLOCKED on `v6-d1-d2` gating `lower.rs:20964` (`half_unpack_block_local_for`, formerly
-//   `20814`) on `ScalarPressure` instead of `OptProfile::Aggressive*` (false for `Auto`).
+// - `lower.rs:21588` (`half_unpack_block_local_for`) IS now gated on `self.high_scalar_pressure`
+//   (`ir_high_scalar_pressure`) for `OptProfile::Auto`; however, the 29 `Aggressive*` pins
+//   (23 `AggressiveSinkRematWide` + 4 `AggressiveSinkRemat` + 1 `AggressiveRemat` + 1 `Aggressive`)
+//   are KEPT because `ir_high_scalar_pressure` is not mathematically equivalent to DXIL
+//   `ScalarPressure::analyze` (`loop_backedge_vgprs > 80`), the 6 non-Wide entries differ in
+//   `OptConfig`, and `by_hash.rs:1919` locks the table at 97 until live `CardTimes` A/B retires them.
 // - 10 `WideLoads` + 3 `BalancedRematWide` (= 13) overlap `Auto`'s default / `high_pressure`
 //   `OptConfig` tiers; kept pinned against VGPR/handle/LDS threshold drift (`est_vgprs=64/84`,
 //   `inv=10`, `lds>=24 KiB && vgprs>=72`, `backedge>80`) until live `CardTimes` A/B confirms.

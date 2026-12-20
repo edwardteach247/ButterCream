@@ -2384,18 +2384,34 @@ const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
 
-/// Exact-product split constants `(hi_bits, lo_bits)` for `a / (2^w - 1)` (`2 <= w <= 16`;
-/// `02-larpcity #5515`). `hi` drops the low `w` mantissa bits of `f32(1 / d)`, leaving
-/// `24 - w` significand bits so `f32(a) * hi` has at most 24 bits (zero rounding error)
-/// for every `|a| < 2^w`. `FMad(fa, hi, fa * lo)` produces bit-exact IEEE-754 `a / d`.
+/// Precomputed 0-ULP 2-op FMA split reciprocals `(hi_bits, lo_bits)` for `a / (2^w - 1)`
+/// (`2 <= w <= 16`, indexed by `w - 2`; `02-larpcity #5515`). `hi` drops the low `w` mantissa
+/// bits of `f32(1 / d)`, leaving `24 - w` significand bits so `f32(a) * hi` has at most 24 bits
+/// (zero rounding error) for every `|a| < 2^w`. `FMad(fa, hi, fa * lo)` produces bit-exact
+/// IEEE-754 binary32 `fa / d` for every `Unorm` (`w = 2..=16`) and `Snorm` (`w = 3..=17`,
+/// denominator width `w - 1`) code.
+pub(crate) const EXACT_NORM_RECIP: [(u32, u32); 15] = [
+    (0x3eaa_aaa8, 0x33aa_aaab), // w= 2, d=3
+    (0x3e12_4920, 0x3392_4925), // w= 3, d=7
+    (0x3d88_8880, 0x3388_8889), // w= 4, d=15
+    (0x3d04_2100, 0x3304_2108), // w= 5, d=31
+    (0x3c82_0800, 0x3382_0821), // w= 6, d=63
+    (0x3c01_0200, 0x3181_0204), // w= 7, d=127
+    (0x3b80_8000, 0x3380_8081), // w= 8, d=255
+    (0x3b00_4000, 0x3200_4020), // w= 9, d=511
+    (0x3a80_2000, 0x3080_2008), // w=10, d=1023
+    (0x3a00_1000, 0x2f00_1002), // w=11, d=2047
+    (0x3980_0000, 0x3380_0801), // w=12, d=4095
+    (0x3900_0000, 0x3280_0400), // w=13, d=8191
+    (0x3880_0000, 0x3180_0200), // w=14, d=16383
+    (0x3800_0000, 0x3080_0100), // w=15, d=32767
+    (0x3780_0000, 0x2f80_0080), // w=16, d=65535
+];
+
+#[inline]
 pub(crate) fn norm_quotient_consts(w: u32) -> (u32, u32) {
     debug_assert!((2..=16).contains(&w));
-    let d = (1u64 << w) - 1;
-    let inv = 1.0_f64 / (d as f64);
-    let hi_bits = (inv as f32).to_bits() & !((1u32 << w) - 1);
-    let hi_f = f32::from_bits(hi_bits);
-    let lo_f = (inv - f64::from(hi_f)) as f32;
-    (hi_bits, lo_f.to_bits())
+    EXACT_NORM_RECIP[(w - 2) as usize]
 }
 
 /// [`Lower::f16_bits_rne`] (`02-larpcity #3825`): `n * STEP + bits(s)` is `bits(s) - n * 2^23 + n * 2^10`.
@@ -15276,18 +15292,58 @@ impl<'a> Lower<'a> {
         self.s
             .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
         self.mesh_counted(e);
-        self.mesh_pre_cull(mesh, p, false);
+        let pre_cull = if self.mesh_static_pre_cull_skip(mesh) {
+            PreCullMode::Skip
+        } else {
+            PreCullMode::Static
+        };
+        self.mesh_pre_cull(mesh, p, pre_cull);
         if self.mesh_mode.counts() && self.mesh_plan.is_none() {
             self.mesh_fallback_group();
         }
         Ok(())
     }
 
+    /// Static proof that `mesh_pre_cull` can be skipped ([`PreCullMode::Skip`]): either no
+    /// primitives are declared, or `max_primitives <= threads` and every path from block `0`
+    /// to an exit passes an unguarded, all-lane `Target::Primitive` export so `emit_indices`
+    /// writes every slot `0..p`. Mode-independent so `verify`'s `index_writes` matches `live`.
+    fn mesh_static_pre_cull_skip(&self, mesh: super::shader::Mesh) -> bool {
+        if mesh.max_primitives == 0 {
+            return true;
+        }
+        let threads = self.s.threads.map_or(0, |t| t[0]);
+        if mesh.max_primitives > threads || self.x.p.blocks.is_empty() {
+            return false;
+        }
+        let blocks = &self.x.p.blocks;
+        let mut covered = vec![false; blocks.len()];
+        for (b, blk) in blocks.iter().enumerate() {
+            if !self.all_lanes(b) || self.inner.get(b).copied().flatten().is_some() {
+                continue;
+            }
+            for i in 0..blk.insts.len() {
+                if self.x.st.guards[b][i].is_none()
+                    && self
+                        .exports
+                        .get(&(b, i))
+                        .is_some_and(|e| e.target == Target::Primitive)
+                {
+                    covered[b] = true;
+                    break;
+                }
+            }
+        }
+        !mesh_exit_reachable_without_cover(blocks, &covered)
+    }
+
     /// Mesh: the culls of every primitive of the declared count before any
-    /// lane exports its own, in the current block; under `index < p` where
-    /// lanes reach past `p` (or, with `always`, everywhere: `p` the
-    /// program's own count).
-    fn mesh_pre_cull(&mut self, mesh: super::shader::Mesh, p: V, always: bool) {
+    /// lane exports its own, in the current block, controlled by `mode`.
+    fn mesh_pre_cull(&mut self, mesh: super::shader::Mesh, p: V, mode: PreCullMode) {
+        if mode == PreCullMode::Skip {
+            return;
+        }
+        let always = mode == PreCullMode::Guarded;
         let threads = self.s.threads.expect("mesh")[0];
         let void = self.s.t.void;
         let flat = self.mesh_thread();
@@ -30589,5 +30645,172 @@ mod user_data_dense_tests {
         assert!(plan.root_srvs.is_empty());
         assert!(plan.dwords() <= budget);
         assert!(10 + user_words_cap(HwStage::Ms) + user_words_cap(HwStage::Ps) + plan.dwords() <= 64);
+    }
+}
+
+/// How `mesh_pre_cull` initializes primitive indices prior to the shader's own `exp prim`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreCullMode {
+    /// Static declared maxima: guard only overflow passes `(pass + 1) * threads > max_primitives`.
+    Static,
+    /// Dynamic exact primitive count (`LARP_MESH_EXACT=1`): guard every pass with `index < p`.
+    Guarded,
+    /// Skip pre-cull when no primitive slot can remain unwritten.
+    Skip,
+}
+
+/// Returns `true` if any `Exit::End` or `Exit::Indirect` block is reachable from block `0`
+/// without passing through a block where `covered[b]` is `true`.
+fn mesh_exit_reachable_without_cover(blocks: &[crate::ir::Block], covered: &[bool]) -> bool {
+    if blocks.is_empty() {
+        return true;
+    }
+    let mut seen = vec![false; blocks.len()];
+    let mut stack = vec![0usize];
+    seen[0] = true;
+    while let Some(b) = stack.pop() {
+        if covered.get(b).copied().unwrap_or(false) {
+            continue;
+        }
+        if matches!(blocks[b].exit, Exit::End | Exit::Indirect) {
+            return true;
+        }
+        for s in blocks[b].exit.successors() {
+            if s < blocks.len() && !seen[s] {
+                seen[s] = true;
+                stack.push(s);
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod peg_wave1_tests {
+    use std::collections::HashSet;
+
+    use super::super::by_hash::Rule;
+    use super::{EXACT_NORM_RECIP, mesh_exit_reachable_without_cover, norm_quotient_consts};
+    use crate::ir::{Block, Exit};
+
+    const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
+    const IDLE_LDS_READS: &[u64] = include!("by_hash/idle_lds_reads.rs");
+
+    #[test]
+    fn peg1_generate_shadow_masks_variant_uses_wave_wide_and_idle_lds_reads() {
+        const HASH: u64 = 0x888a_f37a_584a_cf98;
+        let whole_hits: Vec<Rule> = WHOLE.iter().filter(|&&(h, _)| h == HASH).map(|&(_, r)| r).collect();
+        assert_eq!(whole_hits, vec![Rule::WaveWide], "expected single WaveWide entry in whole.rs");
+        let idle_hits = IDLE_LDS_READS.iter().filter(|&&h| h == HASH).count();
+        assert_eq!(idle_hits, 1, "expected single entry in idle_lds_reads.rs");
+
+        // All four CS_GenerateShadowMasks* variants share the same WaveWide + IDLE_LDS_READS policy.
+        for h in [
+            0x0a5e_cfee_6b79_e13b,
+            0xbc76_c37f_9fa3_672b,
+            0x12b0_005a_30bc_18a9,
+            HASH,
+        ] {
+            assert_eq!(
+                WHOLE.iter().find(|&&(k, _)| k == h).map(|&(_, r)| r),
+                Some(Rule::WaveWide),
+                "{h:#018x}"
+            );
+            assert!(IDLE_LDS_READS.contains(&h), "{h:#018x}");
+        }
+        let mut seen_w = HashSet::new();
+        assert!(WHOLE.iter().all(|&(h, _)| seen_w.insert(h)), "duplicate hash in whole.rs");
+        let mut seen_i = HashSet::new();
+        assert!(IDLE_LDS_READS.iter().all(|&h| seen_i.insert(h)), "duplicate hash in idle_lds_reads.rs");
+    }
+
+    #[test]
+    fn peg14_exact_norm_recip_is_zero_ulp_for_unorm_and_snorm() {
+        assert_eq!(EXACT_NORM_RECIP.len(), 15);
+        for w in 2..=16u32 {
+            let d = (1u64 << w) - 1;
+            let inv = 1.0_f64 / (d as f64);
+            let want_hi = (inv as f32).to_bits() & !((1u32 << w) - 1);
+            let want_lo = ((inv - f64::from(f32::from_bits(want_hi))) as f32).to_bits();
+            let (hi_bits, lo_bits) = norm_quotient_consts(w);
+            assert_eq!((hi_bits, lo_bits), (want_hi, want_lo), "table mismatch at w={w}");
+
+            let (hi, lo, df) = (f32::from_bits(hi_bits), f32::from_bits(lo_bits), d as f32);
+            // Exhaustive Unorm (covers 8, 10, 11, 16-bit and all 2..=16 widths).
+            for a in 0..=d {
+                let fa = a as f32;
+                let got = f32::mul_add(fa, hi, fa * lo);
+                let want = fa / df;
+                assert_eq!(got.to_bits(), want.to_bits(), "Unorm w={w} a={a}");
+            }
+            // Exhaustive Snorm (denominator width w - 1 covers 8, 10, 11, 16, 17-bit snorm).
+            for a in -(d as i64)..=(d as i64) {
+                let fa = a as f32;
+                let got = f32::mul_add(fa, hi, fa * lo);
+                let want = fa / df;
+                assert_eq!(got.to_bits(), want.to_bits(), "Snorm denom w={w} a={a}");
+            }
+            // Signed minimum `-2^(w-1)` clamps to `-1.0f32`.
+            let min_fa = -((d + 1) as f32);
+            let clamped = f32::mul_add(min_fa, hi, min_fa * lo).max(-1.0f32);
+            assert_eq!(clamped.to_bits(), (-1.0f32).to_bits(), "Snorm min clamp w={w}");
+        }
+    }
+
+    #[test]
+    fn peg14_mesh_pre_cull_skip_requires_every_exit_path_covered() {
+        let blk = |exit: Exit| Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit,
+        };
+        assert!(mesh_exit_reachable_without_cover(&[], &[]));
+        assert!(!mesh_exit_reachable_without_cover(&[blk(Exit::End)], &[true]));
+        assert!(mesh_exit_reachable_without_cover(&[blk(Exit::End)], &[false]));
+        // Linear 0 -> 1(covered) -> 2(End)
+        assert!(!mesh_exit_reachable_without_cover(
+            &[blk(Exit::Jump(1)), blk(Exit::Jump(2)), blk(Exit::End)],
+            &[false, true, false],
+        ));
+        // Diamond where both arms cover
+        assert!(!mesh_exit_reachable_without_cover(
+            &[
+                blk(Exit::Branch { taken: 1, not_taken: 2 }),
+                blk(Exit::Jump(3)),
+                blk(Exit::Jump(3)),
+                blk(Exit::End),
+            ],
+            &[false, true, true, false],
+        ));
+        // Conditional bypass around cover to End or Indirect must not skip
+        assert!(mesh_exit_reachable_without_cover(
+            &[
+                blk(Exit::Branch { taken: 1, not_taken: 2 }),
+                blk(Exit::Jump(2)),
+                blk(Exit::End),
+            ],
+            &[false, true, false],
+        ));
+        assert!(mesh_exit_reachable_without_cover(
+            &[
+                blk(Exit::Branch { taken: 1, not_taken: 2 }),
+                blk(Exit::Jump(3)),
+                blk(Exit::Indirect),
+                blk(Exit::End),
+            ],
+            &[false, true, false, false],
+        ));
+        // Loop before cover still forces all exits through block 2
+        assert!(!mesh_exit_reachable_without_cover(
+            &[
+                blk(Exit::Jump(1)),
+                blk(Exit::Branch { taken: 0, not_taken: 2 }),
+                blk(Exit::Jump(3)),
+                blk(Exit::End),
+            ],
+            &[false, false, true, false],
+        ));
     }
 }

@@ -121,15 +121,19 @@ float4 encode_output(float4 col, float2 pos_xy) {
             // Fallback when no copy of the back buffer could be made: convert
             // to premultiplied PQ for the output merger's blend.
             float3 lin709;
+            float coverage = col.a;
             if (ui_linear_premul) {
                 float3 premul = srgb_to_linear(saturate(col.rgb));
                 lin709 = (col.a > 1e-4) ? saturate(premul / col.a) : float3(0.0, 0.0, 0.0);
             } else {
-                float3 straight = (col.a > 1e-4) ? saturate(col.rgb / col.a) : float3(0.0, 0.0, 0.0);
+                // Keep pure additive glow pixels (`a == 0, rgb > 0`) alive using
+                // channel coverage instead of dividing by zeroed alpha.
+                coverage = saturate(max(col.a, max(col.r, max(col.g, col.b))));
+                float3 straight = (coverage > 1e-4) ? saturate(col.rgb / coverage) : float3(0.0, 0.0, 0.0);
                 lin709 = srgb_to_linear(straight);
             }
             float3 pq_rgb = linear_to_pq(bt709_to_bt2020(lin709) * paper_white_nits);
-            return float4(pq_rgb * col.a, col.a);
+            return float4(pq_rgb * coverage, col.a);
         }
         if (output_scrgb) {
             if (ui_is_hdr) {
@@ -139,8 +143,9 @@ float4 encode_output(float4 col, float2 pos_xy) {
             if (ui_linear_premul) {
                 lin709 = srgb_to_linear(saturate(col.rgb));
             } else {
-                float3 straight = (col.a > 1e-4) ? saturate(col.rgb / col.a) : float3(0.0, 0.0, 0.0);
-                lin709 = srgb_to_linear(straight) * col.a;
+                float coverage = saturate(max(col.a, max(col.r, max(col.g, col.b))));
+                float3 straight = (coverage > 1e-4) ? saturate(col.rgb / coverage) : float3(0.0, 0.0, 0.0);
+                lin709 = srgb_to_linear(straight) * coverage;
             }
             return float4(lin709 * (paper_white_nits / 80.0), col.a);
         }
@@ -265,8 +270,9 @@ float4 composite(Corner c) : SV_Target {
             if (ui_linear_premul) {
                 lin709 = srgb_to_linear(saturate(ui.rgb));
             } else {
-                float3 straight = (ui.a > 1e-4) ? saturate(ui.rgb / ui.a) : float3(0.0, 0.0, 0.0);
-                lin709 = srgb_to_linear(straight) * ui.a;
+                float coverage = saturate(max(ui.a, max(ui.r, max(ui.g, ui.b))));
+                float3 straight = (coverage > 1e-4) ? saturate(ui.rgb / coverage) : float3(0.0, 0.0, 0.0);
+                lin709 = srgb_to_linear(straight) * coverage;
             }
             ui_scrgb = lin709 * (paper_white_nits / 80.0);
         }
@@ -1245,5 +1251,49 @@ mod tests {
         assert_eq!(interface_bar_scales([2560, 1440], [3840, 2160]), (0.0, 0.0));
         assert_eq!(interface_bar_scales([5120, 1440], [5120, 1440]), (0.0, 0.0));
         assert_eq!(interface_bar_scales([0, 0], [3840, 2160]), (0.0, 0.0));
+    }
+
+    #[test]
+    fn peg4_hdr_additive_ui_glow_uses_coverage_and_preserves_pq_gamma_blend() {
+        let col_formula = "coverage = saturate(max(col.a, max(col.r, max(col.g, col.b))));";
+        let ui_formula = "coverage = saturate(max(ui.a, max(ui.r, max(ui.g, ui.b))));";
+        // Present in both `!has_under && !ui_linear_premul` PQ fallback and `output_scrgb` overlay path.
+        assert_eq!(SOURCE.matches(col_formula).count(), 2);
+        // Present in `composite` `output_scrgb && !ui_linear_premul` path.
+        assert_eq!(SOURCE.matches(ui_formula).count(), 1);
+        assert!(SOURCE.contains("return float4(pq_rgb * coverage, col.a);"));
+        assert!(SOURCE.contains("lin709 = srgb_to_linear(straight) * coverage;"));
+        assert!(!SOURCE.contains("col.rgb / col.a"));
+        // Gamma-2.2 PQ UI blending path remains intact.
+        assert!(SOURCE.contains("blend_sdr_ui_over_pq(col, scene, 1.0, ui_linear_premul)"));
+
+        // Mirror formula verification across additive glow, normal premul, opaque, and transparent zero.
+        let eval = |rgb: [f32; 3], a: f32| -> ([f32; 3], f32, f32) {
+            let coverage = a.max(rgb[0].max(rgb[1].max(rgb[2]))).clamp(0.0, 1.0);
+            let straight = if coverage > 1e-4 {
+                rgb.map(|c| (c / coverage).clamp(0.0, 1.0))
+            } else {
+                [0.0; 3]
+            };
+            let srgb_lin = |x: f32| if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) };
+            (straight.map(|c| srgb_lin(c) * coverage), coverage, a)
+        };
+
+        let (glow_lin, glow_cov, glow_a) = eval([0.5, 0.25, 0.0], 0.0);
+        assert_eq!((glow_cov, glow_a), (0.5, 0.0));
+        assert!(glow_lin[0] > 0.0 && glow_lin[1] > 0.0 && glow_lin[2] == 0.0);
+
+        let (premul_lin, premul_cov, premul_a) = eval([0.2, 0.4, 0.3], 0.5);
+        assert_eq!((premul_cov, premul_a), (0.5, 0.5));
+        let srgb_lin = |x: f32| if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) };
+        let expected_premul = [0.2f32, 0.4, 0.3].map(|c| srgb_lin((c / 0.5).clamp(0.0, 1.0)) * 0.5);
+        assert_eq!(premul_lin, expected_premul);
+
+        let (opaque_lin, opaque_cov, opaque_a) = eval([0.8, 0.6, 0.4], 1.0);
+        assert_eq!((opaque_cov, opaque_a), (1.0, 1.0));
+        assert_eq!(opaque_lin, [0.8f32, 0.6, 0.4].map(srgb_lin));
+
+        let (zero_lin, zero_cov, zero_a) = eval([0.0, 0.0, 0.0], 0.0);
+        assert_eq!((zero_lin, zero_cov, zero_a), ([0.0; 3], 0.0, 0.0));
     }
 }

@@ -413,7 +413,7 @@ void comp_main()
     uint _1055 = _926 ? (_329 + _78) : _179;
     uint _1058 = _926 ? uint(asfloat(_926 ? asuint(_944) : _929)) : _929;
     uint _1066 = _926 ? ((3u < _1058) ? 3u : _1058) : _929;
-    uint _1071 = ((_926 ? uint(asfloat(_926 ? asuint(mad(63.0f, asfloat(_926 ? _939 : _930), 0.5f)) : _930)) : _930) << 2u) | _1066;
+    uint _1071 = (min(63u, _926 ? uint(mad(63.0f, saturate(asfloat(_939)), 0.5f)) : _930) << 2u) | _1066;
     uint _1072 = _926 ? _1071 : _73;
     uint _1075 = _926 ? ((_78 + (_926 ? (_73 << 3u) : _483)) << 2u) : _930;
     uint _1077 = _926 ? (_328 | _83) : _483;
@@ -1449,7 +1449,7 @@ void comp_main()
     float _4845 = asfloat(_4736 ? asuint(mad(_4808, _4789, asfloat(_4367))) : _4367);
     precise float _4846 = _4836 * _4845;
     bool _4852 = _926 ? false : (0.0f == _4827);
-    uint _4854 = _1103 ? (_4852 ? _1053 : (_1103 ? asuint((_4839 || (_4837 == 0.0f)) ? 0.0f : _4838) : _4800)) : _4800;
+    uint _4854 = _1103 ? (_4852 ? asuint(saturate(asfloat(_939))) : (_1103 ? asuint((_4839 || (_4837 == 0.0f)) ? 0.0f : _4838) : _4800)) : asuint(saturate(asfloat(_939)));
     uint _4908 = _1103 ? ((_1080 + (_1103 ? (_1072 << 3u) : _1053)) << 2u) : _1053;
     uint _4911 = _1103 ? (((_1103 ? ((_4786 & 4294901760u) | ((uint(asuint16(float16_t(asfloat(_4854)))) & 65535u) & 65535u)) : _4786) & 65535u) | _1051) : _4786;
     bool _4915 = _665 && (_926 ? false : (10.0f < _545));
@@ -1469,7 +1469,7 @@ void comp_main()
     // (v_readlane at 8 clamp(v1 + dy, 0, 7) + clamp(v0 + dx, 0, 7)). v5 is not written in any lane
     // from before the first read to after the last, so each lane writes it once into its dword, one
     // barrier, and the lanes of the loops' EXEC read it.
-    xch[_336] = _4854;
+    xch[min(63u, _336)] = asuint(saturate(asfloat(_4854)));
     GroupMemoryBarrierWithGroupSync();
     uint _4943 = _546;
     if (_4915)
@@ -1550,11 +1550,12 @@ void comp_main()
     }
     precise float _5349 = asfloat(_5311) + asfloat(_5305);
     // The nine values' mean, where the console keeps their sum (the head's departure).
-    precise float _5350 = 0.111111111938953399658203125f * _5349;
+    // Saturate to [0, 1] before 6-bit byte packing (keeping BC's linear 1/9, no sqrt).
+    precise float _5350 = saturate(0.111111111938953399658203125f * _5349);
     uint _5351 = _4915 ? asuint(_5350) : _4854;
     precise float _5357 = 0.5f + asfloat(_1103 ? (_4852 ? _1077 : (_1103 ? asuint((_4839 || (_4845 == 0.0f)) ? 0.0f : _4846) : _4805)) : _4805);
     uint _5371 = _1103 ? ((_926 ? false : (0.0f == asfloat(_4826))) ? 0u : (_1103 ? uint(asfloat(_1103 ? asuint(_5357) : _5351)) : _5351)) : _5351;
-    uint _5379 = ((_1103 ? uint(asfloat(_1103 ? asuint(mad(63.0f, asfloat(_1103 ? _5351 : _5305), 0.5f)) : _5305)) : _5305) << 2u) | (_1103 ? ((3u < _5371) ? 3u : _5371) : _5351);
+    uint _5379 = (min(63u, _1103 ? uint(asfloat(_1103 ? asuint(mad(63.0f, saturate(asfloat(_1103 ? _5351 : _5305)), 0.5f)) : _5305)) : _5305) << 2u) | (_1103 ? ((3u < _5371) ? 3u : _5371) : _5351);
     if (_1103)
     {
         heap_RWTexture2D_float4(min(tl_1_288, NULL_SLOT))[uint2(_1103 ? (_328 | _1079) : _328, _1103 ? (_1078 + _1080) : _5351)] = float4(asfloat(_1103 ? _5379 : _5305), asfloat(_1103 ? _5379 : _1080), asfloat(_1103 ? _5379 : _1079), asfloat(_1103 ? _5379 : _1078));

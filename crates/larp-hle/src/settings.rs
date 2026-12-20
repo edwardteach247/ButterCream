@@ -557,10 +557,14 @@ fn max_setting_choice(key: &str) -> Option<&'static str> {
         "upscaler_mode" => "native",
         "frame_rate" | "desired_fps" => "144",
         "scaling_mode" => "1/1",
-        "directional_shadow_quality"
-        | "global_illumination_quality"
+        // Full RT shadows replace raster backups: `+0x4A0 = 1` (1280 smallest), `+0x4B8 = 0`.
+        "directional_shadow_quality" | "local_shadow_quality" => {
+            larp_game::settings::rt_shadow_raster_backup(key)?.0
+        }
+        // `+0x59C` caps at `high` (2); raw `3` silently falls back to 1/2-res.
+        "shadow_alpha_shadow_quality" => "high",
+        "global_illumination_quality"
         | "lighting_quality"
-        | "local_shadow_quality"
         | "mirror_quality"
         | "particle_quality"
         | "reflection_quality"
@@ -582,7 +586,6 @@ fn max_setting_choice(key: &str) -> Option<&'static str> {
         | "pom_quality"
         | "rt_directional_shadows"
         | "rt_local_shadows"
-        | "shadow_alpha_shadow_quality"
         | "shadow_grass_shadows"
         | "shadow_soft_shadows"
         | "tree_quality"
@@ -595,9 +598,9 @@ fn max_setting_choice(key: &str) -> Option<&'static str> {
         | "water_tessellation_quality"
         | "weapon_max_texture_quality"
         | "timecycle_quality" => "ultra",
-        "graphics_quality_preset"
-        | "directional_screen_space_shadow_quality"
-        | "world_height_shadow_quality" => "3",
+        "graphics_quality_preset" => "3",
+        "directional_screen_space_shadow_quality"
+        | "world_height_shadow_quality" => "1",
         "async_compute_enabled"
         | "damage_models_enabled"
         | "rt_lod_light_shadows"
@@ -1393,6 +1396,9 @@ unsafe fn read(block: *const u8, at: usize, kind: Kind) -> f64 {
 /// # Safety
 /// As [`read`], and the block writable.
 unsafe fn write(block: *mut u8, at: usize, kind: Kind, v: f64) {
+    let v = larp_game::settings::clamp_field_value(at, kind, v);
+    // Note: `internal_sharpen` (`+0x5B0`) is written directly to the `0x6F8` settings block;
+    // mirroring to raw global `0x0AB4_6804` is intentionally omitted until its storage width is verified.
     // SAFETY: inside the block, by the caller and the table.
     unsafe {
         let p = block.add(at);
@@ -2183,12 +2189,26 @@ static GFX_DIRTY: AtomicBool = AtomicBool::new(false);
 
 /// `graphics = ultra` (`LARP_GRAPHICS=ultra`): holds every quality setting of the
 /// title that has an `ultra` level at `ultra`, and its `rt_*` switches `on`.
-fn ultra(def: &Setting) -> Option<f64> {
-    if !GFX_ULTRA.load(Ordering::Relaxed) || def.page != Page::Untested {
+/// When full RT shadows are active (`rt_mode == 2`), redundant raster backup
+/// shadows drop to their minimum (`+0x4A0 = 1`, `+0x4B8 = 0`).
+fn ultra_for(def: &Setting, gfx_ultra: bool, rt_mode: u8) -> Option<f64> {
+    if !gfx_ultra || def.page != Page::Untested {
         return None;
     }
+    if rt_mode == 2
+        && let Some((_, val)) = larp_game::settings::rt_shadow_raster_backup(def.key)
+    {
+        return Some(val);
+    }
     let top = def.choices.last()?;
-    (top.text == "ultra" || (def.key.starts_with("rt_") && top.text == "on")).then_some(top.value)
+    (top.text == "ultra"
+        || (def.key.starts_with("rt_") && top.text == "on")
+        || def.key == "shadow_alpha_shadow_quality")
+        .then_some(top.value)
+}
+
+fn ultra(def: &Setting) -> Option<f64> {
+    ultra_for(def, GFX_ULTRA.load(Ordering::Relaxed), RT_MODE.load(Ordering::Relaxed))
 }
 
 /// Applies the ray-tracing mode override and sun-shadow minimum floor.
@@ -2264,8 +2284,51 @@ mod floor_tests {
         assert_eq!(max_setting_choice("frame_rate"), Some("144"));
         assert_eq!(max_setting_choice("scaling_mode"), Some("1/1"));
         assert_eq!(max_setting_choice("upscaler_scale"), None);
+        assert_eq!(max_setting_choice("directional_shadow_quality"), Some("low"));
+        assert_eq!(max_setting_choice("local_shadow_quality"), Some("low"));
+        assert_eq!(max_setting_choice("shadow_alpha_shadow_quality"), Some("high"));
+        assert_eq!(max_setting_choice("directional_screen_space_shadow_quality"), Some("1"));
+        assert_eq!(max_setting_choice("world_height_shadow_quality"), Some("1"));
         // Verify default upscaler_mode remains performance (0.5) out of the box.
         assert_eq!(Target::UpscalerScale.layer_default(), Some("performance"));
+    }
+
+    #[test]
+    fn peg3_rt_shadow_presets_and_write_clamps() {
+        let find = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("missing {key}"));
+        let dir = find("directional_shadow_quality");
+        let local = find("local_shadow_quality");
+        let alpha = find("shadow_alpha_shadow_quality");
+
+        // Full RT shadows (`rt_mode == 2`) drop raster backups; non-RT keeps ultra (3).
+        assert_eq!(ultra_for(dir, true, 2), Some(1.0));
+        assert_eq!(ultra_for(local, true, 2), Some(0.0));
+        assert_eq!(ultra_for(alpha, true, 2), Some(2.0));
+        assert_eq!(ultra_for(dir, true, 1), Some(3.0));
+        assert_eq!(ultra_for(local, true, 1), Some(3.0));
+        assert_eq!(ultra_for(dir, true, 0), Some(3.0));
+        assert_eq!(ultra_for(local, true, 0), Some(3.0));
+        assert_eq!(ultra_for(dir, false, 2), None);
+
+        // `put`/`write` clamps out-of-range values and reads/writes `+0x2C8` and `+0x5B0`.
+        let mut block = vec![0u8; BLOCK_SIZE];
+        let ptr = block.as_mut_ptr();
+        unsafe {
+            put(ptr, alpha.target, 3.0);
+            assert_eq!(get(ptr, alpha.target), Some(2.0));
+            put(ptr, find("directional_screen_space_shadow_quality").target, 3.0);
+            assert_eq!(get(ptr, find("directional_screen_space_shadow_quality").target), Some(1.0));
+            put(ptr, find("world_height_shadow_quality").target, -0.5);
+            assert_eq!(get(ptr, find("world_height_shadow_quality").target), Some(0.0));
+            put(ptr, find("hair_display_quality").target, 9.0);
+            assert_eq!(get(ptr, find("hair_display_quality").target), Some(3.0));
+            put(ptr, find("terrain_virtual_texture_quality").target, 3.0);
+            assert_eq!(get(ptr, find("terrain_virtual_texture_quality").target), Some(2.0));
+            put(ptr, find("sharpen_intensity").target, 0.75);
+            assert_eq!(get(ptr, find("sharpen_intensity").target), Some(0.75));
+            put(ptr, find("internal_sharpen").target, 1.0);
+            assert_eq!(get(ptr, find("internal_sharpen").target), Some(1.0));
+        }
     }
 
     #[test]

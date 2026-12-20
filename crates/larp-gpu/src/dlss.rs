@@ -718,10 +718,43 @@ const PRESET_L: u32 = 12;
 /// on Ada/Blackwell per NVIDIA `nvsdk_ngx_defs.h`.
 const PRESET_M: u32 = 13;
 
+/// `NVSDK_NGX_Result_FAIL_OutOfGPUMemory` (`0xBAD0_000D`, `-1160773619i32`).
+/// Distinct from Streamline `4` (`DriverOutOfDate`) and `39` (`eWarnOutOfVRAM` in `slfg.rs`).
+pub(crate) const NVSDK_NGX_RESULT_FAIL_OUT_OF_GPU_MEMORY: u32 = 0xBAD0_000D;
+
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
     result & 0xFFF0_0000 != 0xBAD0_0000
 }
+
+/// Returns `true` only for raw NGX `NVSDK_NGX_Result_FAIL_OutOfGPUMemory` (`0xBAD0_000D`).
+pub(crate) fn is_ngx_oom(result: u32) -> bool {
+    result == NVSDK_NGX_RESULT_FAIL_OUT_OF_GPU_MEMORY
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NgxErrorAction {
+    OomFallback,
+    StandardFailure,
+}
+
+fn classify_ngx_result(result: u32) -> Option<NgxErrorAction> {
+    if succeeded(result) {
+        None
+    } else if is_ngx_oom(result) {
+        Some(NgxErrorAction::OomFallback)
+    } else {
+        Some(NgxErrorAction::StandardFailure)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MakeError {
+    Failed,
+    OutOfMemory,
+}
+
+static STANDBY_SR_OOM: AtomicBool = AtomicBool::new(false);
 
 // The core's exports (`nvsdk_ngx.h`; `__cdecl`, the Win64 convention).
 type InitProjectId = unsafe extern "C" fn(
@@ -1438,6 +1471,13 @@ pub fn prepare() -> Result<String, String> {
         )
     };
     if !succeeded(result) {
+        if is_ngx_oom(result) {
+            tracing::warn!(
+                result = format_args!("{result:#x}"),
+                core = %core,
+                "DLSS: NGX init ran out of GPU memory (0xBAD0000D); falling back cleanly"
+            );
+        }
         return Err(format!("NGX init refused ({result:#x}; core {core})"));
     }
     let layout = probe(allocate, destroy).ok_or("NGX's parameter maps have neither known layout")?;
@@ -1445,6 +1485,12 @@ pub fn prepare() -> Result<String, String> {
     // SAFETY: the export; it writes the map's pointer.
     let result = unsafe { get_capability(&mut caps) };
     if !succeeded(result) || caps.is_null() {
+        if is_ngx_oom(result) {
+            tracing::warn!(
+                result = format_args!("{result:#x}"),
+                "DLSS: NGX capability query ran out of GPU memory (0xBAD0000D); falling back cleanly"
+            );
+        }
         return Err(format!("NGX gave no capability parameters ({result:#x})"));
     }
     let map = Map { params: caps, layout };
@@ -2398,6 +2444,41 @@ fn once_failed(what: &str, result: u32) {
     }
 }
 
+fn note_ngx_oom(what: &str, result: u32, rr: bool) {
+    FAILED.fetch_add(1, Relaxed);
+    static SAID_SR: AtomicBool = AtomicBool::new(false);
+    static SAID_RR: AtomicBool = AtomicBool::new(false);
+    let flag = if rr { &SAID_RR } else { &SAID_SR };
+    if !flag.swap(true, Relaxed) {
+        tracing::warn!(
+            what,
+            result = format_args!("{result:#x}"),
+            ray_reconstruction = rr,
+            fallback = if rr { "DLSS Super Resolution" } else { "native/bilinear" },
+            "DLSS: NGX returned OutOfGPUMemory (0xBAD0000D); releasing feature and falling back cleanly (said once per feature)"
+        );
+    }
+}
+
+fn fallback_bilinear(
+    list: &crate::host::HostList,
+    color: *mut c_void,
+    render: [u32; 2],
+    out: *mut c_void,
+    upscale: [u32; 2],
+) -> bool {
+    // SAFETY: `color` and `out` are live host D3D12 resources held for this dispatch.
+    unsafe {
+        match (
+            ID3D12Resource::from_raw_borrowed(&color),
+            ID3D12Resource::from_raw_borrowed(&out),
+        ) {
+            (Some(c), Some(o)) => crate::upscale_fallback::instead_of_dlss(&list.list, c, render, o, upscale),
+            _ => false,
+        }
+    }
+}
+
 /// The perf-quality value for a render-to-output ratio. A size on the
 /// title's grid ([`GRID`]) lies a little to either side of its mode's
 /// ratio.
@@ -2421,14 +2502,18 @@ fn make_feature(
     output: [u32; 2],
     auto_exposure: bool,
     rr: bool,
-) -> Option<Feature> {
+) -> Result<Feature, MakeError> {
     let _zone = larp_tracy::zone!("upscaler: make the feature");
     let mut params = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
     let result = unsafe { (ngx.allocate)(&mut params) };
     if !succeeded(result) || params.is_null() {
+        if is_ngx_oom(result) {
+            note_ngx_oom("allocating a parameter map", result, rr);
+            return Err(MakeError::OutOfMemory);
+        }
         once_failed("allocating a parameter map", result);
-        return None;
+        return Err(MakeError::Failed);
     }
     let map = Map { params, layout: ngx.layout };
     let quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
@@ -2509,8 +2594,12 @@ fn make_feature(
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
         unsafe { (ngx.destroy)(params) };
+        if is_ngx_oom(result) {
+            note_ngx_oom("creating the feature", result, rr);
+            return Err(MakeError::OutOfMemory);
+        }
         once_failed("creating the feature", result);
-        return None;
+        return Err(MakeError::Failed);
     }
     CREATED.fetch_add(1, Relaxed);
     if !rr {
@@ -2525,7 +2614,7 @@ fn make_feature(
         ray_reconstruction = rr,
         "DLSS: feature made"
     );
-    Some(Feature {
+    Ok(Feature {
         handle: handle as usize,
         params: params as usize,
         render,
@@ -2976,7 +3065,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let mut made_here = false;
         let mut reused = false;
         let mut settling = false;
-        let (feature, old, keep_old) = {
+        let (feature, old, keep_old, create_oom) = {
             let mut slots = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
             let slot_idx = usize::from(rr);
             let slot = &mut slots[slot_idx];
@@ -3007,7 +3096,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 at.map(|i| spares.remove(i))
             };
             if fits {
-                (slot.clone(), None, true)
+                (slot.clone(), None, true, false)
             } else if let Some(feature) = kept {
                 reused = true;
                 let mut remake = ctx.remake.lock().unwrap_or_else(|e| e.into_inner());
@@ -3021,7 +3110,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     "DLSS: reused context-kept feature (LARP_DLSS_KEEP)"
                 );
                 let old = slot.replace(feature.clone());
-                (Some(feature), old, true)
+                (Some(feature), old, true, false)
             } else if let Some(feature) = spare {
                 reused = true;
                 let mut remake = ctx.remake.lock().unwrap_or_else(|e| e.into_inner());
@@ -3036,9 +3125,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     "DLSS: reused feature from previous context (LARP_DLSS_REUSE)"
                 );
                 let old = slot.replace(feature.clone());
-                (Some(feature), old, true)
+                (Some(feature), old, true, false)
             } else if *refused == Some(asked) {
-                (None, slot.take(), false)
+                (None, slot.take(), false, false)
             } else {
                 let now = Instant::now();
                 let mut remake = ctx.remake.lock().unwrap_or_else(|e| e.into_inner());
@@ -3100,7 +3189,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                             "DLSS: deferring feature replacement (LARP_DLSS_REMAKE_SETTLE_MS)"
                         );
                     }
-                    (None, dropped_old, false)
+                    (None, dropped_old, false, false)
                 } else {
                     drop(dropped_old);
                     remake.old = None;
@@ -3112,10 +3201,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         let _held = lock();
                         make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, rr)
                     };
+                    let create_oom = matches!(made, Err(MakeError::OutOfMemory));
+                    let made = made.ok();
                     *refused = made.is_none().then_some(asked);
                     let feature = made.map(Arc::new);
                     *slot = feature.clone();
-                    (feature, None, false)
+                    (feature, None, false, create_oom)
                 }
             }
         };
@@ -3135,7 +3226,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // Pre-create standby SR into slot `[0]` alongside a newly-created RR feature when VRAM
         // headroom allows (`LARP_RR_PREWARM_SR`), so even the first cutscene or
         // missing-guide fallback switches in 0 ms without a mid-frame NGX hitch.
-        if made_here && rr && feature.is_some() && prewarm_sr_on() && vram_headroom_for_standby_sr() {
+        if made_here
+            && rr
+            && feature.is_some()
+            && prewarm_sr_on()
+            && !STANDBY_SR_OOM.load(Relaxed)
+            && vram_headroom_for_standby_sr()
+        {
             let has_sr = ctx
                 .feature
                 .lock()
@@ -3147,35 +3244,34 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     let _held = lock();
                     make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, false)
                 };
-                if let Some(standby) = standby {
-                    tracing::info!(
-                        render = format_args!("{}x{}", wanted_render[0], wanted_render[1]),
-                        output = format_args!("{}x{}", upscale[0], upscale[1]),
-                        "DLSS: pre-warmed standby SR feature in SR slot alongside RR (LARP_RR_PREWARM_SR)"
-                    );
-                    let old_sr = ctx.feature.lock().unwrap_or_else(|e| e.into_inner())[0].replace(Arc::new(standby));
-                    drop(old_sr);
+                match standby {
+                    Ok(standby) => {
+                        tracing::info!(
+                            render = format_args!("{}x{}", wanted_render[0], wanted_render[1]),
+                            output = format_args!("{}x{}", upscale[0], upscale[1]),
+                            "DLSS: pre-warmed standby SR feature in SR slot alongside RR (LARP_RR_PREWARM_SR)"
+                        );
+                        let old_sr = ctx.feature.lock().unwrap_or_else(|e| e.into_inner())[0].replace(Arc::new(standby));
+                        drop(old_sr);
+                    }
+                    Err(MakeError::OutOfMemory) => {
+                        STANDBY_SR_OOM.store(true, Relaxed);
+                    }
+                    Err(MakeError::Failed) => {}
                 }
             }
         }
         let Some(feature) = feature else {
             if rr && !settling {
-                rr_broke("its feature could not be made");
+                rr_broke(if create_oom {
+                    "out of GPU memory (0xBAD0000D)"
+                } else {
+                    "its feature could not be made"
+                });
             }
             // Bilinear fallback (`darner`): keep the 3D scene moving instead of freezing
             // behind moving UI when NGX refuses a feature for the requested sizes.
-            let fell_back = unsafe {
-                match (
-                    windows::Win32::Graphics::Direct3D12::ID3D12Resource::from_raw_borrowed(&color),
-                    windows::Win32::Graphics::Direct3D12::ID3D12Resource::from_raw_borrowed(&out),
-                ) {
-                    (Some(c), Some(o)) => {
-                        crate::upscale_fallback::instead_of_dlss(&list.list, c, render, o, upscale)
-                    }
-                    _ => false,
-                }
-            };
-            if fell_back {
+            if fallback_bilinear(list, color, render, out, upscale) {
                 state.after_foreign(list);
                 code = FFX_OK;
             } else if made_here {
@@ -3400,74 +3496,103 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         state.after_foreign(list);
         // The list's run needs the feature: released only after it.
         list.hold(Box::new(feature));
-        if succeeded(result) {
-            if guides.is_some() {
-                ctx.hold.lock().unwrap_or_else(|e| e.into_inner()).evaluated();
-            }
-            if rr {
-                RR_LIVE_STATE.store(if reset { 1 } else { 2 }, Relaxed);
-                // Reclaim idle SR slot on `<10 GiB` GPUs or `<1 GiB` free VRAM after >=4 consecutive RR dispatches & >=3 s (`01-vodka 90aeb8f`).
-                let keep = keep_sr_override();
-                if keep != Some(true) {
-                    let released = {
-                        let mut slots = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
-                        if slots[0].is_some()
-                            && ctx.sr_idle.lock().unwrap_or_else(|e| e.into_inner()).after_rr(
-                                dispatch,
-                                keep,
-                                Instant::now(),
-                                &SR_BACKOFF,
-                                || crate::cardmem::figures().is_some_and(|m| keep_sr_room(m.budget, m.used)),
-                            )
-                        {
-                            slots[0].take()
-                        } else {
-                            None
-                        }
-                    };
-                    if released.is_some() {
-                        drop(released);
-                        tracing::info!("DLSS: released idle SR slot while RR is active");
-                    }
+        match classify_ngx_result(result) {
+            None => {
+                if guides.is_some() {
+                    ctx.hold.lock().unwrap_or_else(|e| e.into_inner()).evaluated();
                 }
-            } else {
-                RR_LIVE_STATE.store(0, Relaxed);
+                if rr {
+                    RR_LIVE_STATE.store(if reset { 1 } else { 2 }, Relaxed);
+                    // Reclaim idle SR slot on `<10 GiB` GPUs or `<1 GiB` free VRAM after >=4 consecutive RR dispatches & >=3 s (`01-vodka 90aeb8f`).
+                    let keep = keep_sr_override();
+                    if keep != Some(true) {
+                        let released = {
+                            let mut slots = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
+                            if slots[0].is_some()
+                                && ctx.sr_idle.lock().unwrap_or_else(|e| e.into_inner()).after_rr(
+                                    dispatch,
+                                    keep,
+                                    Instant::now(),
+                                    &SR_BACKOFF,
+                                    || crate::cardmem::figures().is_some_and(|m| keep_sr_room(m.budget, m.used)),
+                                )
+                            {
+                                slots[0].take()
+                            } else {
+                                None
+                            }
+                        };
+                        if released.is_some() {
+                            drop(released);
+                            tracing::info!("DLSS: released idle SR slot while RR is active");
+                        }
+                    }
+                } else {
+                    RR_LIVE_STATE.store(0, Relaxed);
+                }
+                EVALUATED.fetch_add(1, Relaxed);
+                RECONSTRUCTED.fetch_add(u64::from(rr), Relaxed);
+                RESETS.fetch_add(u64::from(reset), Relaxed);
+                code = FFX_OK;
+                if let Some((src, strength, mode)) = sharpen_src {
+                    crate::sharpen::record_from(list, state, &src, out, hdr, strength, mode);
+                }
+                // The frame's depth, motion vectors and camera, for the frame
+                // generated at its present.
+                crate::dlssfg::dispatched(
+                    list,
+                    title_list,
+                    &crate::dlssfg::Dispatched {
+                        depth: title_depth,
+                        vectors: title_vectors,
+                        render,
+                        upscale,
+                        vectors_scale: safe_scale,
+                        jitter: safe_jitter,
+                        // Always pass the title's own resets to Frame Generation even when
+                        // DLSS-SR suppressed a consecutive spurious reset (`46-ravana c4a593be`).
+                        reset: title_reset || reset,
+                        planes,
+                        fov,
+                        depth_inverted,
+                        vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
+                        vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                    },
+                );
             }
-            EVALUATED.fetch_add(1, Relaxed);
-            RECONSTRUCTED.fetch_add(u64::from(rr), Relaxed);
-            RESETS.fetch_add(u64::from(reset), Relaxed);
-            code = FFX_OK;
-            if let Some((src, strength, mode)) = sharpen_src {
-                crate::sharpen::record_from(list, state, &src, out, hdr, strength, mode);
+            Some(NgxErrorAction::OomFallback) => {
+                reset_guard_forget();
+                note_ngx_oom("evaluating", result, rr);
+                // Lock ordering matches feature setup: `ctx.feature` -> `ctx.refused` -> `ctx.kept`.
+                // `list.hold(Box::new(feature))` above keeps the GPU handle alive until this list finishes.
+                let (released, kept_old) = {
+                    let mut slots = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
+                    let released = slots[usize::from(rr)].take();
+                    if !rr {
+                        *ctx.refused.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((wanted_render, upscale, auto_exposure, false));
+                    }
+                    let kept_old = std::mem::take(&mut *ctx.kept.lock().unwrap_or_else(|e| e.into_inner()));
+                    (released, kept_old)
+                };
+                drop(released);
+                drop(kept_old);
+                if rr {
+                    rr_broke("out of GPU memory (0xBAD0000D)");
+                }
+                if fallback_bilinear(list, color, render, out, upscale) {
+                    state.after_foreign(list);
+                    code = FFX_OK;
+                }
             }
-            // The frame's depth, motion vectors and camera, for the frame
-            // generated at its present.
-            crate::dlssfg::dispatched(
-                list,
-                title_list,
-                &crate::dlssfg::Dispatched {
-                    depth: title_depth,
-                    vectors: title_vectors,
-                    render,
-                    upscale,
-                    vectors_scale: safe_scale,
-                    jitter: safe_jitter,
-                    // Always pass the title's own resets to Frame Generation even when
-                    // DLSS-SR suppressed a consecutive spurious reset (`46-ravana c4a593be`).
-                    reset: title_reset || reset,
-                    planes,
-                    fov,
-                    depth_inverted,
-                    vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
-                    vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
-                },
-            );
-        } else if rr {
-            reset_guard_forget();
-            rr_broke("an evaluation failed");
-        } else {
-            reset_guard_forget();
-            once_failed("evaluating", result);
+            Some(NgxErrorAction::StandardFailure) => {
+                reset_guard_forget();
+                if rr {
+                    rr_broke("an evaluation failed");
+                } else {
+                    once_failed("evaluating", result);
+                }
+            }
         }
     });
     if !ran {
@@ -4158,5 +4283,43 @@ mod jitter_sign_tests {
         assert_eq!(pause(&other, 9_016_000), None);
         // A clock that does not move forward is no pause.
         assert_eq!(pause(&last, 2_000_000), None);
+    }
+
+    #[test]
+    fn peg12a_ngx_oom_is_exact_and_never_confuses_streamline_codes() {
+        use super::{
+            History, NVSDK_NGX_RESULT_FAIL_OUT_OF_GPU_MEMORY, NgxErrorAction, classify_ngx_result, is_ngx_oom,
+            succeeded,
+        };
+        use std::time::Instant;
+
+        assert_eq!(NVSDK_NGX_RESULT_FAIL_OUT_OF_GPU_MEMORY, 0xBAD0_000D);
+        assert_eq!(NVSDK_NGX_RESULT_FAIL_OUT_OF_GPU_MEMORY, -1160773619i32 as u32);
+        assert!(!succeeded(NVSDK_NGX_RESULT_FAIL_OUT_OF_GPU_MEMORY));
+        assert!(is_ngx_oom(NVSDK_NGX_RESULT_FAIL_OUT_OF_GPU_MEMORY));
+        assert_eq!(
+            classify_ngx_result(NVSDK_NGX_RESULT_FAIL_OUT_OF_GPU_MEMORY),
+            Some(NgxErrorAction::OomFallback)
+        );
+
+        // Other raw NGX failures keep standard failure handling.
+        for other in [0xBAD0_0000u32, 0xBAD0_0001, 0xBAD0_0005, 0xBAD0_000E] {
+            assert!(!succeeded(other));
+            assert!(!is_ngx_oom(other));
+            assert_eq!(classify_ngx_result(other), Some(NgxErrorAction::StandardFailure));
+        }
+
+        // Streamline status `4` (DriverOutOfDate) and `39` (eWarnOutOfVRAM) are NOT raw NGX OOM.
+        for sl_code in [0u32, 1, 4, 39] {
+            assert!(!is_ngx_oom(sl_code), "code {sl_code} must not be classified as raw NGX OOM");
+            assert_eq!(classify_ngx_result(sl_code), None);
+        }
+
+        // History treats `0xBAD0_000D` as unsuccessful so temporal history resets cleanly.
+        let h = History::default();
+        let t0 = Instant::now();
+        h.evaluated(1, 1, t0);
+        h.evaluated(2, NVSDK_NGX_RESULT_FAIL_OUT_OF_GPU_MEMORY, t0);
+        assert!(h.needs_reset(3, false, t0));
     }
 }

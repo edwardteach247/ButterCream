@@ -67,6 +67,8 @@ pub mod settings;
 pub mod spin_floor;
 pub mod spatial_fallback;
 pub mod stallfeed;
+pub mod timecycle;
+pub mod ultrawide;
 pub mod vehicle;
 
 pub use host::HostPolicy;
