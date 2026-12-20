@@ -665,6 +665,10 @@ pub(crate) struct Hosted {
     early_counted: AtomicU64,
     /// Host views made of this texture (view words + submission stamp, `LARP_VIEW_AGE` / `#5655`).
     viewed: Mutex<Vec<([u32; 10], ViewNote)>>,
+    /// Monotonic maximum `ViewNote::Made(stamp)` recorded in `viewed`, enabling
+    /// lock-free `views_old` checks when `LARP_TEX_READY_OPT` is on (`L3-vibox f8509dd8`,
+    /// GPL-3.0-or-later §7(b) — see [`tex_ready_opt_enabled`]).
+    max_view_stamp: AtomicU64,
     /// View words of the event that described it ([`placed`]), made ahead when `view_age()` is on.
     first_view: OnceLock<[u32; 10]>,
     /// The first title level from which every level's bytes were present at the
@@ -761,6 +765,7 @@ impl Hosted {
             heap: AtomicU64::new(0),
             early_counted: AtomicU64::new(0),
             viewed: Mutex::new(Vec::new()),
+            max_view_stamp: AtomicU64::new(0),
             first_view: OnceLock::new(),
             present: std::sync::atomic::AtomicU32::new(NEVER_READ),
         })
@@ -790,6 +795,7 @@ impl Hosted {
             heap: AtomicU64::new(0),
             early_counted: AtomicU64::new(0),
             viewed: Mutex::new(Vec::new()),
+            max_view_stamp: AtomicU64::new(0),
             first_view: OnceLock::new(),
             present: std::sync::atomic::AtomicU32::new(NEVER_READ),
         })
@@ -886,6 +892,7 @@ impl Hosted {
             heap: AtomicU64::new(heap),
             early_counted: AtomicU64::new(0),
             viewed: Mutex::new(Vec::new()),
+            max_view_stamp: AtomicU64::new(0),
             first_view: OnceLock::new(),
             present: std::sync::atomic::AtomicU32::new(self.present.load(Relaxed)),
         })
@@ -1221,14 +1228,53 @@ impl Hosted {
     /// Notes of the host view of `words` that it was made, or that none is made of them.
     pub(crate) fn view_noted(&self, words: &[u32; 10], note: ViewNote) {
         let mut viewed = self.viewed.lock().unwrap_or_else(|e| e.into_inner());
-        note_view(&mut viewed, words, note);
+        if let Some(stamp) = note_view(&mut viewed, words, note) {
+            self.max_view_stamp.fetch_max(stamp, std::sync::atomic::Ordering::Release);
+        }
         VIEWS_MOST.fetch_max(viewed.len() as u64, Relaxed);
+    }
+
+    /// Lock-free [`views_old`] using the monotonic `max_view_stamp` mirror
+    /// (`LARP_TEX_READY_OPT`, default ON; `L3-vibox f8509dd8`).
+    #[inline]
+    fn views_old_fast(&self, finished: u64) -> bool {
+        finished >= self.max_view_stamp.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Every submission started before any of its views was made has finished.
     fn views_old(&self) -> bool {
-        views_old_at(&self.viewed.lock().unwrap_or_else(|e| e.into_inner()), crate::host::finished())
+        let finished = crate::host::finished();
+        if tex_ready_opt_enabled() {
+            return self.views_old_fast(finished);
+        }
+        views_old_at(&self.viewed.lock().unwrap_or_else(|e| e.into_inner()), finished)
     }
+}
+
+// In accordance with GPL-3.0 Section 7(b), VIBox acknowledges and preserves
+// upstream and community engineering contributions from: larpcity/larp, PengVIn,
+// ATLAS, VIKit, VIctory-xmem. Contains work from Larp-Lite
+// (https://git.gtahub.st/oplite/Larp-Lite), GPL-3.0-or-later. The async8
+// subrender and loader reference-count work is based on Larp-Lite commit
+// a223f2c; the async recording work also credits soggybiscot (mackarelghost),
+// GPL-3.0-or-later.
+//
+// Lock-free `max_view_stamp` readiness check ported from L3-vibox `f8509dd8`
+// (unified parallel `mirror_batch` + `hold_batch` are already live in
+// `descriptor.rs` / `texevents::hold_batch`).
+/// Whether `LARP_TEX_READY_OPT` is enabled (default ON; `0|off|false|no` disables).
+fn tex_ready_opt_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_TEX_READY_OPT").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(
+            on,
+            "texture events: lock-free max_view_stamp readiness check (LARP_TEX_READY_OPT, default ON)"
+        );
+        on
+    })
 }
 
 /// What is noted of a texture's host view (`17-revive` `ad98511` / `larpcity/larp#5655`).
@@ -1238,11 +1284,24 @@ pub(crate) enum ViewNote {
     NoView,
 }
 
-fn note_view(viewed: &mut Vec<([u32; 10], ViewNote)>, words: &[u32; 10], note: ViewNote) {
+/// Records `note` for `words`, returning the newly recorded `Made` stamp if any.
+fn note_view(viewed: &mut Vec<([u32; 10], ViewNote)>, words: &[u32; 10], note: ViewNote) -> Option<u64> {
     match viewed.iter_mut().find(|(w, _)| w == words) {
-        None => viewed.push((*words, note)),
-        Some((_, was @ ViewNote::NoView)) => *was = note,
-        Some((_, ViewNote::Made(_))) => {}
+        None => {
+            viewed.push((*words, note));
+            match note {
+                ViewNote::Made(stamp) => Some(stamp),
+                ViewNote::NoView => None,
+            }
+        }
+        Some((_, was @ ViewNote::NoView)) => {
+            *was = note;
+            match note {
+                ViewNote::Made(stamp) => Some(stamp),
+                ViewNote::NoView => None,
+            }
+        }
+        Some((_, ViewNote::Made(_))) => None,
     }
 }
 
@@ -1759,6 +1818,26 @@ impl Registry {
         }
     }
 
+    /// Removes the entry (and any waiting entries) at `address` into `removed`
+    /// without dropping them under `REGISTRY` (`02-larpcity #489`).
+    fn remove_entry_into(&mut self, address: u64, removed: &mut Vec<Entry>) {
+        if let Some(e) = self.entries.remove(&address) {
+            e.hosted.leave();
+            removed.push(e);
+            if !crate::mips::is_handle(address) {
+                self.recompute_title_envelope();
+            }
+        }
+        if !self.waiting.is_empty()
+            && let Some(waiting) = self.waiting.remove(&address)
+        {
+            for e in waiting {
+                e.hosted.leave();
+                removed.push(e);
+            }
+        }
+    }
+
     fn note_title_insert(&self, address: u64, shape: &Shape) {
         if !crate::mips::is_handle(address) {
             let end = shape.max_end(address);
@@ -2123,11 +2202,17 @@ enum TexTask {
     WarmArena,
 }
 
+/// Bounds speculative detile jobs queued to `larp-textures-*` independently of
+/// the upload byte budget (`02-larpcity #489`). Overflow entries remain owned by
+/// `Queue::uploads` and are read on drain.
+const LATE_QUEUE_CAP: usize = 1024;
+static POOL_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Default)]
 struct TexQueueState {
     precreate: std::collections::VecDeque<Arc<Hosted>>,
     stated_copy: std::collections::VecDeque<usize>,
-    detile: std::collections::VecDeque<Arc<Late>>,
+    detile: std::collections::VecDeque<std::sync::Weak<Late>>,
     warm_arena: bool,
 }
 
@@ -2139,14 +2224,25 @@ impl TexQueueState {
         if let Some(resource) = self.stated_copy.pop_front() {
             return Some(TexTask::StatedCopy(resource));
         }
-        if let Some(late) = self.detile.pop_front() {
-            return Some(TexTask::Detile(late));
+        while let Some(weak) = self.detile.pop_front() {
+            if let Some(late) = weak.upgrade() {
+                return Some(TexTask::Detile(late));
+            }
         }
         if self.warm_arena {
             self.warm_arena = false;
             return Some(TexTask::WarmArena);
         }
         None
+    }
+
+    fn push_detile(&mut self, late: &Arc<Late>) -> bool {
+        if self.detile.len() >= LATE_QUEUE_CAP {
+            POOL_SKIPPED.fetch_add(1, Relaxed);
+            return false;
+        }
+        self.detile.push_back(Arc::downgrade(late));
+        true
     }
 }
 
@@ -2240,13 +2336,16 @@ fn tex_pool() -> Option<&'static (Mutex<TexQueueState>, std::sync::Condvar)> {
 
 /// Hands `late` to the background texture detile worker pool (started on
 /// first use; `LARP_TEXTURE_THREADS`, default `(logical / 4).clamp(2, 4)`).
-/// Without workers the drain reads it.
+/// Bounded by [`LATE_QUEUE_CAP`] using `Weak<Late>` so dropped/released uploads
+/// are never retained by stale queue entries (`02-larpcity #489`).
 fn send_late(late: &Arc<Late>) {
     if let Some(pool) = tex_pool() {
         let mut q = pool.0.lock().unwrap_or_else(|e| e.into_inner());
-        q.detile.push_back(late.clone());
+        let pushed = q.push_detile(late);
         drop(q);
-        pool.1.notify_one();
+        if pushed {
+            pool.1.notify_one();
+        }
     }
 }
 
@@ -3216,11 +3315,11 @@ pub(crate) fn slot_written(handle: u64) {
 }
 
 /// A placed texture view the registry leaves at its 0x230 call, because a
-/// texture object lies at its address (counted).
-#[inline]
-pub(crate) fn left(_view: &View) {
-    #[cfg(feature = "diagnostics")]
-    if let View::Placed(false, resource, desc) = _view
+/// texture object lies at its address (counted only under `diagnostics`,
+/// `37-legend 6840cac`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn left(view: &View) {
+    if let View::Placed(false, resource, desc) = view
         && resource[0] != BUFFER
     {
         match crate::resource::object_at(address(desc)) {
@@ -4447,13 +4546,50 @@ pub(crate) fn released(start: usize, len: usize) {
 }
 
 /// GPU memory `[at, at + len)` of the streaming allocator's arena went
+/// Sole-owner [`Hosted`] values extracted outside `REGISTRY` by
+/// [`unmapped_deferred`] via `Arc::into_inner()` so `Hosted::drop` (and COM
+/// `Release`) never executes inline under `REGISTRY` or caller pager locks
+/// (`02-larpcity #489`, eliminating `strong_count == 1` TOCTOU).
+#[must_use]
+pub(crate) struct UnmapReap {
+    owners: Vec<Hosted>,
+}
+
+impl UnmapReap {
+    pub(crate) fn reap(mut self) {
+        let owners = std::mem::take(&mut self.owners);
+        if !owners.is_empty() {
+            crate::host::reap_now(0, owners);
+        }
+    }
+}
+
+impl Drop for UnmapReap {
+    fn drop(&mut self) {
+        let owners = std::mem::take(&mut self.owners);
+        if !owners.is_empty() {
+            crate::host::reap_now(0, owners);
+        }
+    }
+}
+
+/// Deferred-reap variant of [`unmapped`] (`02-larpcity #489`): claims sole
+/// [`Hosted`] owners via `Arc::into_inner()` strictly outside `REGISTRY` and
+/// returns them in [`UnmapReap`] so callers (e.g. `pager.rs`) can call
+/// `.reap()` after releasing their own locks.
+pub(crate) fn unmapped_deferred(at: usize, len: usize) -> UnmapReap {
+    crate::resource::placed_unmapped(at as u64, len as u64);
+    let (_, owners) = release_collecting(at as u64, len as u64, UNMAPS);
+    UnmapReap { owners }
+}
+
 /// back (`crate::pager`: a release of GPU chunks, or the mip code's unmap).
 /// Called with the allocator's lock held: evicts `PLACED_TEXTURES` in range
 /// (leaf locks only; deferred resource release runs on `slotfree::send`), then
-/// takes the staged views' lock and two locks of its own.
+/// takes the staged views' lock and two locks of its own. Sole `Hosted` owners
+/// are claimed outside `REGISTRY` via `Arc::into_inner()` (`02-larpcity #489`).
 pub fn unmapped(at: usize, len: usize) {
-    crate::resource::placed_unmapped(at as u64, len as u64);
-    let _ = release(at as u64, len as u64, UNMAPS);
+    unmapped_deferred(at, len).reap();
 }
 
 /// The title is giving the view slot at `handle` back to its pool of
@@ -4754,18 +4890,33 @@ pub(crate) fn upload_memory(len: u64) -> Option<(Arc<crate::host::PooledUpload>,
 /// and the slots showing textures of the range show released textures from
 /// here on ([`linger`], from the next drain). The entries removed.
 fn release(start: u64, len: u64, why: usize) -> u64 {
+    let (removed, owners) = release_collecting(start, len, why);
+    if !owners.is_empty() {
+        crate::host::reap_now(0, owners);
+    }
+    removed
+}
+
+/// Removes entries in `[start, start + len)` and claims sole [`Hosted`] owners
+/// via `Arc::into_inner()` strictly after releasing `REGISTRY` (`02-larpcity #489`),
+/// preventing inline `Hosted::drop` under `REGISTRY` and eliminating TOCTOU
+/// `Arc::strong_count == 1` races against concurrent external drops.
+fn release_collecting(start: u64, len: u64, why: usize) -> (u64, Vec<Hosted>) {
     if len == 0 {
-        return 0;
+        return (0, Vec::new());
     }
     add(why, 1);
     let end = start.saturating_add(len);
     // The staged views' entries of every view written of the range end,
     // whether or not the registry has an entry there.
     crate::descriptor::stage::left(start, end);
-    with_registry(|r| {
+    let (count, removed_entries, removed_hosted) = {
+        let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        let r = g.get_or_insert_with(|| Registry::counted(&SHOWN));
         let gone: Vec<u64> = r.entries.range(start..end).map(|(a, _)| *a).collect();
+        let mut removed_entries = Vec::with_capacity(gone.len());
         for a in &gone {
-            r.remove_entry(*a);
+            r.remove_entry_into(*a, &mut removed_entries);
             told(*a);
         }
         add(REMOVED, gone.len() as u64);
@@ -4787,8 +4938,30 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             q.bytes = q.bytes.saturating_sub(freed);
             q.unbind.extend(unbind);
         });
-        gone.len() as u64
-    })
+        // Extract any previously queued evictions so `REGISTRY` never drops them inline.
+        if !r.evicted.is_empty() {
+            removed_entries.append(&mut r.evicted);
+        }
+        let removed_hosted = if r.evicted_hosted.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut r.evicted_hosted)
+        };
+        (gone.len() as u64, removed_entries, removed_hosted)
+    };
+    // Claim sole ownership outside `REGISTRY` using atomic `Arc::into_inner()`.
+    let mut owners = Vec::new();
+    for entry in removed_entries {
+        if let Some(sole) = Arc::into_inner(entry.hosted) {
+            owners.push(sole);
+        }
+    }
+    for hosted in removed_hosted {
+        if let Some(sole) = Arc::into_inner(hosted) {
+            owners.push(sole);
+        }
+    }
+    (count, owners)
 }
 
 /// A write of the layer's own into title memory `[at, at + len)`
@@ -7905,5 +8078,188 @@ mod reading_and_filled_tests {
         assert!(held().contains_key(&slot));
         not_shown(slot);
         assert!(!held().contains_key(&slot));
+    }
+
+    #[test]
+    fn max_view_stamp_mirrors_note_view_and_views_old_at() {
+        let h = Hosted::dummy_for_test();
+        let w1 = [1u32; 10];
+        let w2 = [2u32; 10];
+        assert!(h.views_old_fast(0));
+        assert!(views_old_at(&h.viewed.lock().unwrap(), 0));
+
+        // `NoView` leaves `max_view_stamp` at 0.
+        h.view_noted(&w1, ViewNote::NoView);
+        assert_eq!(h.max_view_stamp.load(Relaxed), 0);
+        assert!(h.views_old_fast(0));
+
+        // `NoView -> Made(5)` updates `max_view_stamp` to 5.
+        h.view_noted(&w1, ViewNote::Made(5));
+        assert_eq!(h.max_view_stamp.load(Relaxed), 5);
+        assert!(!h.views_old_fast(4));
+        assert!(h.views_old_fast(5));
+
+        // First `Made` stamp is kept even if a later `Made(9)` arrives for the same words.
+        h.view_noted(&w1, ViewNote::Made(9));
+        assert_eq!(h.max_view_stamp.load(Relaxed), 5);
+
+        // New words with a higher stamp advance `max_view_stamp` monotonically.
+        h.view_noted(&w2, ViewNote::Made(12));
+        assert_eq!(h.max_view_stamp.load(Relaxed), 12);
+        h.view_noted(&[3u32; 10], ViewNote::Made(7));
+        assert_eq!(h.max_view_stamp.load(Relaxed), 12);
+
+        let viewed = h.viewed.lock().unwrap();
+        for f in 0..=14u64 {
+            assert_eq!(h.views_old_fast(f), views_old_at(&viewed, f), "mismatch at finished={f}");
+        }
+    }
+
+    fn dummy_shape_for_test() -> Arc<Shape> {
+        let desc = larp_formats::texture::Desc {
+            dimension: larp_formats::texture::Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: larp_formats::texture::Swizzle::LINEAR,
+        };
+        let layout = larp_formats::texture::Layout::new(&desc).expect("valid linear test layout");
+        Arc::new(Shape {
+            layout,
+            base: 0,
+            held: 0,
+            levels: 1,
+            size: 4096,
+            runs: Vec::new(),
+            len: 4096,
+            desc: [0; 14],
+            footprints: OnceLock::new(),
+        })
+    }
+
+    #[test]
+    fn tex_queue_detile_is_bounded_and_skips_dropped_weak_entries() {
+        let mut q = TexQueueState::default();
+        let before = POOL_SKIPPED.load(Relaxed);
+        let h = Hosted::dummy_for_test();
+        let shape = dummy_shape_for_test();
+        let dropped = Late::new(h.clone(), shape.clone(), 0x7e57_0100);
+        assert!(q.push_detile(&dropped));
+        drop(dropped);
+        assert!(q.pop().is_none(), "dropped Weak<Late> must be skipped without keeping Late alive");
+
+        let mut live = Vec::with_capacity(LATE_QUEUE_CAP);
+        for i in 0..LATE_QUEUE_CAP {
+            let late = Late::new(h.clone(), shape.clone(), 0x7e57_1000 + i as u64 * 4096);
+            assert!(q.push_detile(&late));
+            live.push(late);
+        }
+        let overflow = Late::new(h, shape, 0x7e57_ffff_0000);
+        assert!(!q.push_detile(&overflow));
+        assert_eq!(POOL_SKIPPED.load(Relaxed), before + 1);
+        assert_eq!(q.detile.len(), LATE_QUEUE_CAP);
+    }
+
+    #[test]
+    fn unmap_reap_claims_only_sole_owners_outside_registry() {
+        const SOLE: u64 = 0x7e57_9100_0000;
+        const SHARED: u64 = 0x7e57_9200_0000;
+        let shape = dummy_shape_for_test();
+        let sole_h = Hosted::dummy_for_test();
+        let shared_h = Hosted::dummy_for_test();
+        let shared_ext = shared_h.clone();
+        with_registry(|r| {
+            r.entries.insert(
+                SOLE,
+                Entry {
+                    key: [0; 14],
+                    first: 0,
+                    serial: 1,
+                    kind: NEW,
+                    shape: shape.clone(),
+                    hosted: sole_h,
+                    hash: None,
+                    frame: 0,
+                    #[cfg(feature = "diagnostics")]
+                    chain: [0; crate::writers::DEPTH],
+                },
+            );
+            r.entries.insert(
+                SHARED,
+                Entry {
+                    key: [0; 14],
+                    first: 0,
+                    serial: 2,
+                    kind: NEW,
+                    shape,
+                    hosted: shared_h,
+                    hash: None,
+                    frame: 0,
+                    #[cfg(feature = "diagnostics")]
+                    chain: [0; crate::writers::DEPTH],
+                },
+            );
+        });
+        let reap_sole = unmapped_deferred(SOLE as usize, 4096);
+        assert_eq!(reap_sole.owners.len(), 1);
+        assert!(with_registry(|r| !r.entries.contains_key(&SOLE)));
+        reap_sole.reap();
+
+        let reap_shared = unmapped_deferred(SHARED as usize, 4096);
+        assert!(reap_shared.owners.is_empty());
+        assert!(with_registry(|r| !r.entries.contains_key(&SHARED)));
+        reap_shared.reap();
+        assert_eq!(Arc::strong_count(&shared_ext), 1);
+    }
+
+    #[test]
+    fn unmap_reap_concurrent_external_drop_never_panics_or_doubles() {
+        use std::sync::Barrier;
+        const BASE: u64 = 0x7e57_a000_0000;
+        let shape = dummy_shape_for_test();
+        let barrier = Arc::new(Barrier::new(2));
+        let (tx, rx) = std::sync::mpsc::channel::<Option<Arc<Hosted>>>();
+        let wb = Arc::clone(&barrier);
+        let worker = std::thread::spawn(move || {
+            while let Ok(Some(ext)) = rx.recv() {
+                wb.wait();
+                drop(ext);
+                wb.wait();
+            }
+        });
+        for i in 0..512u64 {
+            let addr = BASE + i * 4096;
+            let hosted = Hosted::dummy_for_test();
+            let ext = hosted.clone();
+            with_registry(|r| {
+                r.entries.insert(
+                    addr,
+                    Entry {
+                        key: [0; 14],
+                        first: 0,
+                        serial: i + 1,
+                        kind: NEW,
+                        shape: shape.clone(),
+                        hosted,
+                        hash: None,
+                        frame: 0,
+                        #[cfg(feature = "diagnostics")]
+                        chain: [0; crate::writers::DEPTH],
+                    },
+                );
+            });
+            tx.send(Some(ext)).unwrap();
+            barrier.wait();
+            let reap = unmapped_deferred(addr as usize, 4096);
+            assert!(reap.owners.len() <= 1);
+            reap.reap();
+            barrier.wait();
+        }
+        tx.send(None).unwrap();
+        worker.join().unwrap();
     }
 }
