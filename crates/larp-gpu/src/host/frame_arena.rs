@@ -1867,7 +1867,7 @@ impl<'a> PodStreamWriter<'a> {
             SYNC_FENCE_WAIT => OPCODE_FLAG_FENCE_WAIT | OPCODE_FLAG_SYNC_BEFORE,
             SYNC_FENCE_SIGNAL => OPCODE_FLAG_FENCE_SIGNAL | OPCODE_FLAG_SYNC_AFTER,
             SYNC_PRESENT => OPCODE_FLAG_PRESENT | OPCODE_FLAG_SYNC_AFTER,
-            SYNC_UAV_FLUSH => OPCODE_FLAG_SYNC_AFTER,
+            SYNC_UAV_FLUSH | SYNC_EXEC_SPLIT => OPCODE_FLAG_SYNC_AFTER,
             _ => 0,
         };
         self.write_record_ptrs(
@@ -2140,6 +2140,7 @@ pub(crate) enum BatchSplitReason {
     UavFlush = 5,
     Budget = 6,
     EndOfFrame = 7,
+    ExecSplit = 8,
 }
 
 /// Contiguous byte range of opcodes inside one [`PodStream`] chunk.
@@ -2346,7 +2347,8 @@ impl FrameCompiler {
                         | BatchSplitReason::FenceWait
                         | BatchSplitReason::FenceSignal
                         | BatchSplitReason::Present
-                        | BatchSplitReason::UavFlush => out.stats.sync_splits += 1,
+                        | BatchSplitReason::UavFlush
+                        | BatchSplitReason::ExecSplit => out.stats.sync_splits += 1,
                         BatchSplitReason::Budget => out.stats.budget_splits += 1,
                         BatchSplitReason::None | BatchSplitReason::EndOfFrame => {}
                     }
@@ -2500,6 +2502,9 @@ impl FrameCompiler {
                         }
                         SYNC_UAV_FLUSH => {
                             post_reason = BatchSplitReason::UavFlush;
+                        }
+                        SYNC_EXEC_SPLIT => {
+                            post_reason = BatchSplitReason::ExecSplit;
                         }
                         _ => {}
                     }
@@ -3461,6 +3466,27 @@ mod tests {
         assert_eq!(b[3].queue_id, 0);
         assert!(b[3].ends_with_present);
         assert_eq!(b[3].split_reason, BatchSplitReason::Present);
+
+        // Verify SYNC_EXEC_SPLIT splits batch and increments sync_splits.
+        let mut s_split = PodStream::new(1024, 0, 0, 4);
+        {
+            let mut w = PodStreamWriter::new(&mut s_split);
+            w.write_draw(
+                DrawOp { pso_id: 5, vertex_or_index_count: 3, instance_count: 1, first_vertex_or_index: 0, base_vertex: 0, first_instance: 0, pass_id: 4, flags: 0 },
+                0,
+                &[],
+            );
+            w.write_sync_boundary(SyncBoundaryOp { fence_value: 0, queue_id: 0, kind: SYNC_EXEC_SPLIT, flags: 0, _pad: 0 });
+            w.write_draw(
+                DrawOp { pso_id: 6, vertex_or_index_count: 3, instance_count: 1, first_vertex_or_index: 0, base_vertex: 0, first_instance: 0, pass_id: 5, flags: 0 },
+                0,
+                &[],
+            );
+        }
+        compiler.compile_into(&[s_split], &mut out);
+        assert_eq!(out.batches().len(), 2);
+        assert_eq!(out.batches()[0].split_reason, BatchSplitReason::ExecSplit);
+        assert_eq!(out.stats().sync_splits, 1);
     }
 
     #[test]
