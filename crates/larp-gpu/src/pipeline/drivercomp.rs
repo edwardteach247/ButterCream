@@ -22,9 +22,13 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, GetThreadPriority, OpenThread,
-    SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_IDLE, THREAD_PRIORITY_NORMAL,
-    THREAD_QUERY_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetProcessAffinityMask,
+    GetThreadDescription, GetThreadPriority, OpenThread, SetThreadAffinityMask,
+    SetThreadInformation, SetThreadPriority, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+    THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+    THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_IDLE, THREAD_PRIORITY_NORMAL,
+    THREAD_QUERY_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_INFORMATION,
+    THREAD_SET_LIMITED_INFORMATION, ThreadPowerThrottling,
 };
 
 const NVIDIA_COMPILER_MODULES: &[&str] = &["nvgpucomp64.dll", "nvwgf2umx.dll"];
@@ -78,14 +82,105 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static TRACKED_TIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static STARTED: OnceLock<()> = OnceLock::new();
 
-fn throttled_priority() -> i32 {
-    static PRIO: OnceLock<i32> = OnceLock::new();
-    *PRIO.get_or_init(|| {
-        let idle = std::env::var("LARP_THROTTLE_NV_COMPILER_IDLE").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
-        });
-        if idle { THREAD_PRIORITY_IDLE } else { THREAD_PRIORITY_BELOW_NORMAL }
+fn default_idle_on_non_devmode(dev_mode: Option<bool>) -> bool {
+    dev_mode == Some(false)
+}
+
+fn parse_idle_priority(raw: Option<&str>, dev_mode: Option<bool>) -> bool {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => default_idle_on_non_devmode(dev_mode),
+    }
+}
+
+/// Resolves the logical-processor cap for throttled driver compiler / D3D
+/// background threads (`LARP_D3D_BG_CORES`). When Developer Mode is OFF (so
+/// `SetBackgroundProcessingMode` fails with `0x887A002D`) and `LARP_D3D_BG_CORES`
+/// is unset, defaults to `1` highest logical core on `>= 4`-CPU systems while
+/// remaining fully A/B-able via `LARP_D3D_BG_CORES=0|all|<N>`.
+fn resolve_drivercomp_cores(
+    parsed: Option<usize>,
+    dev_mode_off: bool,
+    avail: usize,
+) -> Option<usize> {
+    match parsed {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None if dev_mode_off && avail >= 4 => Some(1),
+        None => None,
+    }
+}
+
+fn resolve_affinity_mask(dev_mode_off: bool) -> Option<usize> {
+    let parsed = crate::bgidle::parse_bg_cores(std::env::var_os("LARP_D3D_BG_CORES").as_deref());
+    let mut process_mask = 0usize;
+    let mut system_mask = 0usize;
+    // SAFETY: current-process pseudo-handle and writable out pointers.
+    if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process_mask, &mut system_mask) } == 0
+    {
+        return None;
+    }
+    let wanted_cores = resolve_drivercomp_cores(
+        parsed,
+        dev_mode_off,
+        process_mask.count_ones() as usize,
+    )?;
+    crate::bgidle::pick_bg_affinity_mask(process_mask, wanted_cores)
+}
+
+fn use_idle_and_eco_qos() -> bool {
+    static IDLE: OnceLock<bool> = OnceLock::new();
+    *IDLE.get_or_init(|| {
+        let dev_mode = crate::background::developer_mode();
+        parse_idle_priority(
+            std::env::var("LARP_THROTTLE_NV_COMPILER_IDLE").ok().as_deref(),
+            dev_mode,
+        )
     })
+}
+
+fn throttled_priority() -> i32 {
+    if use_idle_and_eco_qos() {
+        THREAD_PRIORITY_IDLE
+    } else {
+        THREAD_PRIORITY_BELOW_NORMAL
+    }
+}
+
+fn set_thread_eco_qos(handle: HANDLE, enable: bool) {
+    let state = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: if enable {
+            THREAD_POWER_THROTTLING_EXECUTION_SPEED
+        } else {
+            0
+        },
+    };
+    // SAFETY: valid open thread handle and initialized `THREAD_POWER_THROTTLING_STATE`.
+    unsafe {
+        let _ = SetThreadInformation(
+            handle,
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            size_of_val(&state) as u32,
+        );
+    }
+}
+
+fn open_driver_thread(tid: u32) -> HANDLE {
+    const FULL: u32 = THREAD_QUERY_INFORMATION
+        | THREAD_QUERY_LIMITED_INFORMATION
+        | THREAD_SET_INFORMATION
+        | THREAD_SET_LIMITED_INFORMATION;
+    const LIMITED: u32 =
+        THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION;
+    // SAFETY: thread in current process; caller closes handle.
+    unsafe {
+        let h = OpenThread(FULL, 0, tid);
+        if h.is_null() { OpenThread(LIMITED, 0, tid) } else { h }
+    }
 }
 
 /// Starts in-world driver compiler thread throttling after startup warmup ends
@@ -100,11 +195,17 @@ pub(crate) fn start() {
         return;
     }
     ACTIVE.store(true, Ordering::Release);
+    let dev_mode_off = default_idle_on_non_devmode(crate::background::developer_mode());
     let prio = throttled_priority();
+    let eco_qos = use_idle_and_eco_qos();
+    let affinity_mask = resolve_affinity_mask(dev_mode_off);
     tracing::info!(
         ?policy,
         priority = prio,
-        "LARP_THROTTLE_NV_COMPILER: in-world driver compiler thread throttling active (wait-triggered boost enabled)"
+        eco_qos,
+        dev_mode_off,
+        affinity_mask = ?affinity_mask.map(|m| format!("{m:#x}")),
+        "LARP_THROTTLE_NV_COMPILER: in-world driver compiler thread throttling active (wait-triggered boost enabled; LARP_D3D_BG_CORES/LARP_THROTTLE_NV_COMPILER_IDLE override)"
     );
     let _ = std::thread::Builder::new()
         .name("larp-drivercomp".into())
@@ -126,7 +227,7 @@ pub(crate) fn start() {
                     }
                 }
                 step = step.saturating_add(1);
-                let found = scan_and_apply(policy, &mut seen);
+                let found = scan_and_apply(policy, eco_qos, affinity_mask, &mut seen);
                 if step == 1 || found > 0 {
                     tracing::debug!(
                         pass = step,
@@ -149,7 +250,7 @@ pub(crate) fn boost_guard() -> BoostGuard {
         return BoostGuard(false);
     }
     if ACTIVE_WAITERS.fetch_add(1, Ordering::AcqRel) == 0 {
-        set_tracked_priority(THREAD_PRIORITY_NORMAL);
+        set_tracked_priority(THREAD_PRIORITY_NORMAL, false);
     }
     BoostGuard(true)
 }
@@ -161,47 +262,48 @@ impl Drop for BoostGuard {
             return;
         }
         if ACTIVE_WAITERS.fetch_sub(1, Ordering::AcqRel) == 1 {
-            set_tracked_priority(throttled_priority());
+            set_tracked_priority(throttled_priority(), use_idle_and_eco_qos());
         }
     }
 }
 
-fn set_tracked_priority(prio: i32) {
+fn set_tracked_priority(prio: i32, eco_qos: bool) {
     let tids: Vec<u32> = TRACKED_TIDS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for tid in tids {
         // SAFETY: thread in current process; handle closed immediately.
-        let h = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, tid) };
+        let h = open_driver_thread(tid);
         if !h.is_null() {
             unsafe {
                 let _ = SetThreadPriority(h, prio);
+                set_thread_eco_qos(h, eco_qos);
                 CloseHandle(h);
             }
         }
     }
 }
 
-fn scan_and_apply(policy: Policy, seen: &mut HashSet<u32>) -> usize {
+fn scan_and_apply(
+    policy: Policy,
+    eco_qos: bool,
+    affinity_mask: Option<usize>,
+    seen: &mut HashSet<u32>,
+) -> usize {
     // SAFETY: plain query.
     let me = unsafe { GetCurrentThreadId() };
-    let desired = if ACTIVE_WAITERS.load(Ordering::Acquire) > 0 {
+    let boosted = ACTIVE_WAITERS.load(Ordering::Acquire) > 0;
+    let desired = if boosted {
         THREAD_PRIORITY_NORMAL
     } else {
         throttled_priority()
     };
+    let want_eco = !boosted && eco_qos;
     let mut live_tids = Vec::new();
     let mut newly_found = 0usize;
     for tid in process_thread_ids() {
         if tid == me {
             continue;
         }
-        // SAFETY: thread of this process; closed below.
-        let h = unsafe {
-            OpenThread(
-                THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION,
-                0,
-                tid,
-            )
-        };
+        let h = open_driver_thread(tid);
         if h.is_null() {
             continue;
         }
@@ -222,9 +324,16 @@ fn scan_and_apply(policy: Policy, seen: &mut HashSet<u32>) -> usize {
             }
             // SAFETY: open handle with query/set rights.
             let cur = unsafe { GetThreadPriority(h) };
-            if cur != desired && cur > desired {
+            if cur != desired && (boosted || cur > desired) {
                 unsafe {
                     let _ = SetThreadPriority(h, desired);
+                }
+            }
+            set_thread_eco_qos(h, want_eco);
+            if let Some(mask) = affinity_mask {
+                // SAFETY: subset mask derived from `GetProcessAffinityMask`.
+                unsafe {
+                    let _ = SetThreadAffinityMask(h, mask);
                 }
             }
         }
@@ -561,7 +670,26 @@ mod tests {
         assert!(!is_target_module(r"C:\Windows\System32\amdxc64.dll", Policy::Nvidia));
         assert!(is_target_module(r"C:\Windows\System32\amdxc64.dll", Policy::All));
         assert!(is_named_d3d_bg("D3D Background Thread"));
+        assert!(is_named_d3d_bg("D3D Background Thread 4"));
         assert!(!is_named_d3d_bg("larp-d3d-bg-idle"));
+    }
+
+    #[test]
+    fn non_devmode_defaults_to_idle_eco_qos_and_one_bg_core_overridable() {
+        // DevMode OFF defaults to IDLE + 1 core (on >= 4 CPUs).
+        assert!(parse_idle_priority(None, Some(false)));
+        assert!(!parse_idle_priority(Some("0"), Some(false)));
+        assert!(!parse_idle_priority(None, Some(true)));
+        assert!(parse_idle_priority(Some("1"), Some(true)));
+        assert!(!parse_idle_priority(None, None));
+
+        assert_eq!(resolve_drivercomp_cores(None, true, 16), Some(1));
+        assert_eq!(resolve_drivercomp_cores(None, true, 4), Some(1));
+        assert_eq!(resolve_drivercomp_cores(None, true, 2), None);
+        assert_eq!(resolve_drivercomp_cores(None, false, 16), None);
+        assert_eq!(resolve_drivercomp_cores(Some(0), true, 16), None);
+        assert_eq!(resolve_drivercomp_cores(Some(2), true, 16), Some(2));
+        assert_eq!(resolve_drivercomp_cores(Some(3), false, 16), Some(3));
     }
 
     #[test]

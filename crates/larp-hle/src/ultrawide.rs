@@ -11,23 +11,25 @@
 //!    `0x0073_7D16`), widens vertical FOV on narrow (`< 16:9`) aspects via
 //!    [`crate::fov::widened_by_factor`] so horizontal FOV matches 16:9 while
 //!    sniper/optical zoom (`<= 20°`) is never distorted.
-//! 3. 2-site `uiSafezone` verification/wrappers (`0x01F6_9E02` -> `0x005C_61A0`
-//!    and `0x012A_5051` -> `0x007B_D520`, preserving the `0x01E0_FD30` refresh
-//!    write untouched) paired with 6-edge HUD anchor math ([`HudAnchorMode`]:
-//!    `Auto`, `Safe16x9`, `FullWidth`) and zero oversized UI RT VRAM bloat
-//!    (keeps the `3840x2160` legacy stage, `emit/tiles.rs` `>4096 px` fix, and
-//!    Bink 16:9 pillarbox in `letterbox.rs`).
+//! 3. 2-site `uiSafezone` verification/anchoring wrappers (`0x01F6_9E02` ->
+//!    `0x005C_61A0` and `0x012A_5051` -> `0x007B_D520`, preserving the
+//!    `0x01E0_FD30` refresh write untouched) paired with 6-edge HUD anchor math
+//!    ([`HudAnchorMode`]: `Auto`, `Safe16x9`, `FullWidth`) and zero oversized UI
+//!    RT VRAM bloat (keeps the `3840x2160` legacy stage, `emit/tiles.rs`
+//!    `>4096 px` fix, and Bink 16:9 pillarbox in `letterbox.rs`).
 //!
 //! Strictly fail-closed: verifies the `1.0.2.1` build digest prefix and exact
 //! instruction bytes at every site before patching, and performs zero byte
 //! patches on standard 16:9 displays (`2560x1440`, `1920x1080`, `3840x2160`).
 //!
-//! NOTE on `0x01F6_9E02` and `0x012A_5051`: in build `1.0.2.1`, `0x005C_61A0`
-//! walks a UI node tree with a callback struct (not a raw safezone rect) and
-//! `0x007B_D520` computes an internal `(f32, f32)` scale pair stored at
-//! `[rsi + 0x108]`. Both call-site wrappers therefore verify bytes and forward
-//! arguments unmodified without speculative struct mutation while exposing the
-//! verified 6-edge anchor geometry via [`compute_hud_anchors`].
+//! On ultrawide (`> 16:9`) displays with `Auto`/`Safe16x9` anchoring and all
+//! extra `uiSafezone` / `Viewbox` ABI byte signatures verified,
+//! `safezone_1_wrapper` intercepts the caller's synchronous layout visitor to
+//! anchor edge-aligned `Viewbox` HUD rectangles inside the centered 16:9 safe
+//! span computed by [`compute_hud_anchors`], and `safezone_2_wrapper` applies
+//! non-compounding design-pixel scaling when `output < 3840x2160`. At 16:9,
+//! `HudAnchorMode::FullWidth`, or if any extra ABI check fails, both wrappers
+//! forward arguments completely unmodified.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -71,8 +73,34 @@ const SAFEZONE_OLD_2: [u8; 5] = [0xE8, 0xCA, 0x84, 0x51, 0xFF];
 const SAFEZONE_REFRESH_SITE: usize = 0x01E0_FD30;
 const SAFEZONE_REFRESH_EXPECTED: [u8; 8] = [0xC5, 0xF8, 0x11, 0x86, 0x14, 0x01, 0x00, 0x00];
 
+/// Retail `1.0.2.1` runtime UI output dimension globals and vtables for
+/// clean-room fail-closed `uiSafezone` visitor anchoring.
+const UI_WIDTH_RVA: usize = 0x092D_7924;
+const UI_HEIGHT_RVA: usize = 0x092D_7928;
+const SAFEZONE_VTABLE_RVA: usize = 0x061A_16D0;
+const VIEWBOX_VTABLE_RVA: usize = 0x0631_2440;
+const VIEWBOX_PARAMS_VTABLE_RVA: usize = 0x0630_FF60;
+const SAFEZONE_VISIT_THUNK_RVA: usize = 0x022C_2A90;
+const SAFEZONE_VISITOR_BUILD_RVA: usize = 0x01F6_9DEC;
+const SAFEZONE_VISITOR_BUILD_EXPECTED: [u8; 7] = [0x48, 0x89, 0x02, 0x4C, 0x89, 0x42, 0x08];
+const SAFEZONE_VISITOR_CALL_RVA: usize = 0x005C_633A;
+const SAFEZONE_VISITOR_CALL_EXPECTED: [u8; 10] = [0x48, 0x8B, 0x0E, 0x48, 0x8B, 0x46, 0x08, 0x48, 0x85, 0xC9];
+const SAFEZONE_VISIT_THUNK_EXPECTED: [u8; 6] = [0x48, 0x89, 0xD1, 0x4C, 0x89, 0xC2];
+
+/// Title `uiSafezone` struct field offsets (`1.0.2.1`, verified read-only).
+const SAFEZONE_SAFE_RATIOS_OFF: usize = 0x1F0;
+const VIEWBOX_ACTIVE_FLAG_OFF: usize = 0x155;
+const VIEWBOX_DESIGN_SIZE_OFF: usize = 0x48;
+const VIEWBOX_PARAMS_PTR_OFF: usize = 0xE8;
+const VIEWBOX_AXES_MODE_OFF: usize = 0x58;
+const VIEWBOX_PARAMS_DIRS_OFF: usize = 0x18;
+
+/// Edge-alignment matching tolerance in output pixels.
+const EDGE_ALIGN_EPS_PX: f32 = 2.0;
+
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static SAFEZONE_ABI_VERIFIED: AtomicBool = AtomicBool::new(false);
 static CONFIGURED_RES: AtomicU64 = AtomicU64::new(0);
 static ANCHOR_MODE: AtomicU32 = AtomicU32::new(HudAnchorMode::Auto as u32);
 
@@ -243,6 +271,208 @@ pub const fn ui_rt_dims_no_bloat(_output: (u32, u32)) -> (u32, u32) {
     UI_RT_NO_BLOAT
 }
 
+/// Rectangle passed to the `uiSafezone` layout visitor (`x, y, w, h` in output px).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UiRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SafezoneVisitor {
+    context: usize,
+    invoke: usize,
+    reserved: [usize; 2],
+}
+
+/// Clean-room 16:9 safezone anchoring for an individual HUD `Viewbox` rectangle.
+///
+/// Returns `None` (exact unmodified pass-through) when:
+/// - output aspect is `<= 16:9 + ASPECT_EPS` (16:9 / 16:10),
+/// - `mode == HudAnchorMode::FullWidth`,
+/// - `native_safe` ratios or `rect` dimensions are non-finite / out of range,
+/// - the element is centered, spans the full screen, or does not sit on the
+///   left/right native safe margin.
+pub fn anchor_rect_in_safezone(
+    rect: UiRect,
+    output: (u32, u32),
+    native_safe: [f32; 2],
+    mode: HudAnchorMode,
+) -> Option<UiRect> {
+    if mode == HudAnchorMode::FullWidth {
+        return None;
+    }
+    let aspect = res_aspect(Some(output))?;
+    if aspect <= STOCK_ASPECT + ASPECT_EPS {
+        return None;
+    }
+    if !native_safe.iter().all(|v| v.is_finite() && (0.5..=1.0).contains(v))
+        || ![rect.x, rect.y, rect.w, rect.h].iter().all(|v| v.is_finite())
+        || rect.w <= 0.0
+        || rect.h <= 0.0
+    {
+        return None;
+    }
+    let out_w = output.0 as f32;
+    let anchors = compute_hud_anchors(output, mode);
+    let native_span_x = out_w * native_safe[0];
+    let native_margin_x = (out_w - native_span_x) * 0.5;
+    let target_span_x = out_w * anchors.safe_width * native_safe[0];
+    let target_margin_x = (out_w - target_span_x) * 0.5;
+    if rect.w >= target_span_x - EDGE_ALIGN_EPS_PX || (target_margin_x - native_margin_x).abs() <= 0.01 {
+        return None;
+    }
+    let center_x = rect.x + rect.w * 0.5;
+    if (center_x - out_w * 0.5).abs() <= EDGE_ALIGN_EPS_PX {
+        return None;
+    }
+    let left_dist = (rect.x - native_margin_x).abs();
+    let right_dist = ((rect.x + rect.w) - (out_w - native_margin_x)).abs();
+    let new_x = if left_dist <= EDGE_ALIGN_EPS_PX && rect.x + rect.w < out_w * 0.75 {
+        target_margin_x
+    } else if right_dist <= EDGE_ALIGN_EPS_PX && rect.x > out_w * 0.25 {
+        out_w - target_margin_x - rect.w
+    } else {
+        return None;
+    };
+    let clamped_x = new_x.clamp(0.0, (out_w - rect.w).max(0.0));
+    if (clamped_x - rect.x).abs() <= 0.01 {
+        return None;
+    }
+    Some(UiRect { x: clamped_x, ..rect })
+}
+
+/// Design-pixel density scale relative to the title's authored `3840x2160` UI stage.
+fn ui_design_scale(output: (u32, u32)) -> f32 {
+    (output.0 as f32 / UI_RT_NO_BLOAT.0 as f32).min(output.1 as f32 / UI_RT_NO_BLOAT.1 as f32)
+}
+
+fn close_px(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 0.05
+}
+
+/// Computes a non-compounding `(scale, scale)` correction when the title's
+/// `0x007B_D520` resolver returned `[1.0, 1.0]` for an anchored `Viewbox` on
+/// an ultrawide display smaller than `3840x2160`.
+fn viewbox_density_correction(
+    authored: [f32; 2],
+    slot: [f32; 2],
+    scale: f32,
+    available: [f32; 2],
+    desired: [f32; 2],
+    native: [f32; 2],
+) -> Option<[f32; 2]> {
+    if !(scale > 0.0 && scale < 1.0 && scale.is_finite()) || native != [1.0, 1.0] {
+        return None;
+    }
+    let same = |a: [f32; 2], b: [f32; 2]| close_px(a[0], b[0]) && close_px(a[1], b[1]);
+    let scaled_authored = [authored[0] * scale, authored[1] * scale];
+    if !same(scaled_authored, slot) || !same(desired, authored) {
+        return None;
+    }
+    if same(available, authored) || same(available, scaled_authored) {
+        Some([scale, scale])
+    } else {
+        None
+    }
+}
+
+fn verify_safezone_extra_abi(
+    visitor_build: &[u8],
+    visitor_call: &[u8],
+    visit_thunk: &[u8],
+) -> bool {
+    verify_bytes(visitor_build, &SAFEZONE_VISITOR_BUILD_EXPECTED)
+        && verify_bytes(visitor_call, &SAFEZONE_VISITOR_CALL_EXPECTED)
+        && verify_bytes(visit_thunk, &SAFEZONE_VISIT_THUNK_EXPECTED)
+}
+
+#[derive(Clone, Copy)]
+struct PendingViewboxScale {
+    params_ptr: usize,
+    authored: [f32; 2],
+    slot: [f32; 2],
+    scale: f32,
+}
+
+struct SafezoneVisitContext {
+    orig_context: usize,
+    orig_invoke: usize,
+    base: usize,
+    output: (u32, u32),
+    native_safe: [f32; 2],
+    mode: HudAnchorMode,
+}
+
+thread_local! {
+    static PENDING_VIEWBOX_SCALE: std::cell::Cell<Option<PendingViewboxScale>> =
+        const { std::cell::Cell::new(None) };
+}
+
+struct PendingScaleGuard(Option<PendingViewboxScale>);
+
+impl Drop for PendingScaleGuard {
+    fn drop(&mut self) {
+        PENDING_VIEWBOX_SCALE.set(self.0);
+    }
+}
+
+unsafe extern "win64" fn safezone_visit_trampoline(context: usize, view: usize, rect_ptr: *const UiRect) {
+    if context == 0 || rect_ptr.is_null() {
+        return;
+    }
+    // SAFETY: stack-local `SafezoneVisitContext` and caller `UiRect` remain live
+    // strictly for the duration of this synchronous `0x005C_61A0` layout walk.
+    let ctx = unsafe { &*(context as *const SafezoneVisitContext) };
+    let orig_visit: unsafe extern "win64" fn(usize, usize, *const UiRect) =
+        unsafe { std::mem::transmute(ctx.orig_invoke) };
+    let is_active_viewbox = view != 0
+        && view % 8 == 0
+        && is_canonical_user_ptr(view)
+        && unsafe {
+            (view as *const usize).read_unaligned() == ctx.base + VIEWBOX_VTABLE_RVA
+                && *((view + VIEWBOX_ACTIVE_FLAG_OFF) as *const u8) == 1
+        };
+    if is_active_viewbox {
+        let orig_rect = unsafe { rect_ptr.read_unaligned() };
+        if let Some(anchored) = anchor_rect_in_safezone(orig_rect, ctx.output, ctx.native_safe, ctx.mode) {
+            let scale = ui_design_scale(ctx.output);
+            let pending = if scale < 1.0 && scale > 0.0 {
+                let params = unsafe { ((view + VIEWBOX_PARAMS_PTR_OFF) as *const usize).read_unaligned() };
+                let axes = unsafe { ((view + VIEWBOX_AXES_MODE_OFF) as *const [u32; 2]).read_unaligned() };
+                let authored = unsafe { ((view + VIEWBOX_DESIGN_SIZE_OFF) as *const [f32; 2]).read_unaligned() };
+                let valid_params = params != 0
+                    && params % 8 == 0
+                    && is_canonical_user_ptr(params)
+                    && axes == [0, 0]
+                    && unsafe {
+                        (params as *const usize).read_unaligned() == ctx.base + VIEWBOX_PARAMS_VTABLE_RVA
+                            && ((params + VIEWBOX_PARAMS_DIRS_OFF) as *const [u32; 2]).read_unaligned() == [0, 4]
+                    };
+                valid_params.then_some(PendingViewboxScale {
+                    params_ptr: params,
+                    authored,
+                    slot: [anchored.w, anchored.h],
+                    scale,
+                })
+            } else {
+                None
+            };
+            let prev = PENDING_VIEWBOX_SCALE.replace(pending);
+            let _restore = PendingScaleGuard(prev);
+            unsafe { orig_visit(ctx.orig_context, view, &anchored) };
+            return;
+        }
+    }
+    let prev = PENDING_VIEWBOX_SCALE.replace(None);
+    let _restore = PendingScaleGuard(prev);
+    unsafe { orig_visit(ctx.orig_context, view, rect_ptr) };
+}
+
 fn env_enabled(raw: Option<&str>) -> bool {
     !matches!(
         raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
@@ -348,19 +578,109 @@ unsafe extern "win64" fn vfov_sync_wrapper(rcx: u64, rdx: u64, r8: u64, r9: u64)
 unsafe extern "win64" fn safezone_1_wrapper(rcx: u64, rdx: u64, r8: u64, r9: u64) -> u64 {
     let base = BASE.load(Ordering::Acquire);
     // SAFETY: `BASE` is published before `call_site` patches `SAFEZONE_SITE_1`.
-    // Preserves callback-tree walk semantics without speculative struct mutation.
     let orig: unsafe extern "win64" fn(u64, u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(base + SAFEZONE_TARGET_1) };
-    unsafe { orig(rcx, rdx, r8, r9) }
+    let mode = hud_anchor_mode();
+    if !ACTIVE.load(Ordering::Acquire)
+        || !SAFEZONE_ABI_VERIFIED.load(Ordering::Acquire)
+        || base == 0
+        || mode == HudAnchorMode::FullWidth
+    {
+        return unsafe { orig(rcx, rdx, r8, r9) };
+    }
+    let Some(output) = unpack_res(CONFIGURED_RES.load(Ordering::Acquire)) else {
+        return unsafe { orig(rcx, rdx, r8, r9) };
+    };
+    let Some(aspect) = res_aspect(Some(output)) else {
+        return unsafe { orig(rcx, rdx, r8, r9) };
+    };
+    if aspect <= STOCK_ASPECT + ASPECT_EPS {
+        return unsafe { orig(rcx, rdx, r8, r9) };
+    }
+    let zone = rcx as usize;
+    let visitor_ptr = rdx as *const SafezoneVisitor;
+    if zone == 0
+        || zone % 8 != 0
+        || !is_canonical_user_ptr(zone)
+        || visitor_ptr.is_null()
+        || !is_canonical_user_ptr(visitor_ptr as usize)
+    {
+        return unsafe { orig(rcx, rdx, r8, r9) };
+    }
+    // SAFETY: build-verified `1.0.2.1` `uiSafezone` layout, visitor struct,
+    // and UI dimension globals; strictly read-only except our stack trampoline.
+    let (visitor, native_safe, is_safezone, ui_matches) = unsafe {
+        let ui_w = ((base + UI_WIDTH_RVA) as *const u32).read_volatile();
+        let ui_h = ((base + UI_HEIGHT_RVA) as *const u32).read_volatile();
+        (
+            visitor_ptr.read_unaligned(),
+            ((zone + SAFEZONE_SAFE_RATIOS_OFF) as *const [f32; 2]).read_unaligned(),
+            (zone as *const usize).read_unaligned() == base + SAFEZONE_VTABLE_RVA,
+            ui_w == output.0 && ui_h == output.1,
+        )
+    };
+    if !is_safezone
+        || !ui_matches
+        || visitor.context == 0
+        || visitor.invoke != base + SAFEZONE_VISIT_THUNK_RVA
+        || !native_safe.iter().all(|v| v.is_finite() && (0.5..=1.0).contains(v))
+    {
+        return unsafe { orig(rcx, rdx, r8, r9) };
+    }
+    let ctx = SafezoneVisitContext {
+        orig_context: visitor.context,
+        orig_invoke: visitor.invoke,
+        base,
+        output,
+        native_safe,
+        mode,
+    };
+    let wrapped = SafezoneVisitor {
+        context: std::ptr::from_ref(&ctx) as usize,
+        invoke: safezone_visit_trampoline as *const () as usize,
+        reserved: visitor.reserved,
+    };
+    unsafe { orig(rcx, std::ptr::from_ref(&wrapped) as u64, r8, r9) }
 }
 
 unsafe extern "win64" fn safezone_2_wrapper(rcx: u64, rdx: u64, r8: u64, r9: u64) -> u64 {
     let base = BASE.load(Ordering::Acquire);
     // SAFETY: `BASE` is published before `call_site` patches `SAFEZONE_SITE_2`.
-    // Preserves `0x007B_D520` output pair and `0x01E0_FD30` refresh write intact.
+    // Preserves `0x007B_D520` output pair and `0x01E0_FD30` refresh write intact;
+    // applies non-compounding design-pixel scaling only inside an active anchored
+    // `Viewbox` visit on ultrawide displays smaller than `3840x2160`.
     let orig: unsafe extern "win64" fn(u64, u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(base + SAFEZONE_TARGET_2) };
-    unsafe { orig(rcx, rdx, r8, r9) }
+    let ret = unsafe { orig(rcx, rdx, r8, r9) };
+    if let Some(pending) = PENDING_VIEWBOX_SCALE.get()
+        && pending.params_ptr == rcx as usize
+        && rdx != 0
+        && r8 != 0
+        && r9 != 0
+        && is_canonical_user_ptr(rdx as usize)
+        && is_canonical_user_ptr(r8 as usize)
+        && is_canonical_user_ptr(r9 as usize)
+    {
+        // SAFETY: `orig` just wrote `out` (`rdx`) and read `available` (`r8`) /
+        // `desired` (`r9`) as live `[f32; 2]` pairs.
+        unsafe {
+            let out_ptr = rdx as *mut [f32; 2];
+            let avail = (r8 as *const [f32; 2]).read_unaligned();
+            let desired = (r9 as *const [f32; 2]).read_unaligned();
+            let native = out_ptr.read_unaligned();
+            if let Some(scaled) = viewbox_density_correction(
+                pending.authored,
+                pending.slot,
+                pending.scale,
+                avail,
+                desired,
+                native,
+            ) {
+                out_ptr.write_unaligned(scaled);
+            }
+        }
+    }
+    ret
 }
 
 /// Installs the fail-closed ultrawide / `16:10` hooks on supported build
@@ -409,10 +729,31 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         tracing::warn!("ultrawide: site byte verification failed (fail-closed); leaving bytes untouched");
         return;
     }
+    // SAFETY: mapped build-verified image before any title thread starts.
+    let extra_abi_ok = unsafe {
+        verify_safezone_extra_abi(
+            std::slice::from_raw_parts(
+                (base + SAFEZONE_VISITOR_BUILD_RVA) as *const u8,
+                SAFEZONE_VISITOR_BUILD_EXPECTED.len(),
+            ),
+            std::slice::from_raw_parts(
+                (base + SAFEZONE_VISITOR_CALL_RVA) as *const u8,
+                SAFEZONE_VISITOR_CALL_EXPECTED.len(),
+            ),
+            std::slice::from_raw_parts(
+                (base + SAFEZONE_VISIT_THUNK_RVA) as *const u8,
+                SAFEZONE_VISIT_THUNK_EXPECTED.len(),
+            ),
+        )
+    };
+    if !extra_abi_ok {
+        tracing::warn!("ultrawide: safezone visitor ABI check failed; keeping safezone wrappers pass-through");
+    }
     let res = output_res.expect("checked above");
     let anchors = compute_hud_anchors(res, mode);
     BASE.store(base, Ordering::Release);
     CONFIGURED_RES.store(pack_res(res), Ordering::Release);
+    SAFEZONE_ABI_VERIFIED.store(extra_abi_ok, Ordering::Release);
     ACTIVE.store(true, Ordering::Release);
 
     // SAFETY: every site verified above; `BASE`, `CONFIGURED_RES`, and `ACTIVE`
@@ -594,5 +935,64 @@ mod tests {
         assert!(env_enabled(Some("1")));
         assert!(!env_enabled(Some("0")));
         assert!(!env_enabled(Some("off")));
+    }
+
+    #[test]
+    fn safezone_anchoring_centers_edges_and_preserves_16x9_center_and_fullwidth() {
+        // 16:9: exact unmodified pass-through.
+        let r16 = UiRect { x: 64.0, y: 800.0, w: 300.0, h: 200.0 };
+        assert_eq!(anchor_rect_in_safezone(r16, (2560, 1440), [0.95, 0.95], HudAnchorMode::Auto), None);
+
+        // 21:9 (3440x1440): left/right edge HUD elements shift inward to centered 16:9 safe span.
+        let uw21 = (3440, 1440);
+        let safe = [0.95, 0.95];
+        let native_margin = (3440.0 - 3440.0 * 0.95) * 0.5;
+        let target_span = 3440.0 * (STOCK_ASPECT / (3440.0 / 1440.0)) * 0.95;
+        let target_margin = (3440.0 - target_span) * 0.5;
+
+        let left = UiRect { x: native_margin, y: 900.0, w: 400.0, h: 300.0 };
+        let moved_l = anchor_rect_in_safezone(left, uw21, safe, HudAnchorMode::Safe16x9).unwrap();
+        assert!((moved_l.x - target_margin).abs() < 0.05);
+        assert_eq!((moved_l.y, moved_l.w, moved_l.h), (900.0, 400.0, 300.0));
+
+        let right = UiRect { x: 3440.0 - native_margin - 400.0, y: 100.0, w: 400.0, h: 250.0 };
+        let moved_r = anchor_rect_in_safezone(right, uw21, safe, HudAnchorMode::Auto).unwrap();
+        assert!((moved_r.x - (3440.0 - target_margin - 400.0)).abs() < 0.05);
+
+        // FullWidth disables anchoring (exact pass-through).
+        assert_eq!(anchor_rect_in_safezone(left, uw21, safe, HudAnchorMode::FullWidth), None);
+
+        // Centered and full-width elements stay untouched.
+        let centered = UiRect { x: (3440.0 - 600.0) * 0.5, y: 1100.0, w: 600.0, h: 120.0 };
+        assert_eq!(anchor_rect_in_safezone(centered, uw21, safe, HudAnchorMode::Safe16x9), None);
+        let full = UiRect { x: 0.0, y: 0.0, w: 3440.0, h: 1440.0 };
+        assert_eq!(anchor_rect_in_safezone(full, uw21, safe, HudAnchorMode::Safe16x9), None);
+
+        // 32:9 (5120x1440): symmetric edge anchoring inside centered 16:9 box.
+        let uw32 = (5120, 1440);
+        let m32 = (5120.0 - 5120.0 * 0.95) * 0.5;
+        let l32 = UiRect { x: m32, y: 900.0, w: 400.0, h: 300.0 };
+        let moved32 = anchor_rect_in_safezone(l32, uw32, safe, HudAnchorMode::Safe16x9).unwrap();
+        let span32 = 5120.0 * (STOCK_ASPECT / (5120.0 / 1440.0)) * 0.95;
+        assert!((moved32.x - (5120.0 - span32) * 0.5).abs() < 0.05);
+
+        // Density correction never compounds and verifies exact ABI bytes.
+        let scale = ui_design_scale(uw21);
+        let authored = [928.0, 704.0];
+        let slot = [928.0 * scale, 704.0 * scale];
+        assert_eq!(
+            viewbox_density_correction(authored, slot, scale, authored, authored, [1.0, 1.0]),
+            Some([scale, scale])
+        );
+        assert_eq!(
+            viewbox_density_correction(authored, slot, scale, authored, authored, [scale, scale]),
+            None
+        );
+        assert!(verify_safezone_extra_abi(
+            &SAFEZONE_VISITOR_BUILD_EXPECTED,
+            &SAFEZONE_VISITOR_CALL_EXPECTED,
+            &SAFEZONE_VISIT_THUNK_EXPECTED,
+        ));
+        assert!(!verify_safezone_extra_abi(&[0; 7], &SAFEZONE_VISITOR_CALL_EXPECTED, &SAFEZONE_VISIT_THUNK_EXPECTED));
     }
 }
