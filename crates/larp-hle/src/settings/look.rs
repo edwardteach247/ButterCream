@@ -85,7 +85,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "Display",
         &[
             ("Window & Output", &["*console", "+display_mode", "monitor", "resolution", "+stretch"]),
-            ("Image & HDR", &["gamma", "exposure", "+heat_haze", "hdr", "hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white", "hdr_max_nits", "hdr_full_frame_nits", "hdr_min_nits", "hdr_tonemap", "hdr_tonemap_peak", "hdr_tonemap_exposure", "hdr_tonemap_highlights", "hdr_tonemap_shadows", "hdr_tonemap_contrast", "hdr_tonemap_saturation", "hdr_tonemap_flare"]),
+            ("Image & HDR", &["gamma", "exposure", "+heat_haze", "hdr", "hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white", "hdr_max_nits", "hdr_full_frame_nits", "hdr_min_nits", "hdr_tonemap", "hdr_peak_nits", "hdr_game_nits", "hdr_black_floor", "hdr_highlights", "hdr_shadows", "hdr_contrast", "hdr_saturation", "hdr_vignette"]),
             ("Camera & Motion", &["first_person", "fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle", "motion_blur", "motion_blur_limit", "motion_blur_scale"]),
             ("HUD", &["hud_scale", "hud_placement"]),
         ],

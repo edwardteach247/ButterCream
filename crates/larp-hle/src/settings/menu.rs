@@ -33,29 +33,33 @@ pub const RESET_ALL: u32 = 0x800;
 static OPEN_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static BUG_BUNDLE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static CTRL_F12_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CTRL_ALT_F12_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn edge_pressed(held: &std::sync::atomic::AtomicBool, down: bool) -> bool {
     held.swap(down, std::sync::atomic::Ordering::Relaxed) != down && down
 }
 
 #[cfg(windows)]
-fn ctrl_f12_down() -> bool {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_F12};
+fn f12_hotkey_state() -> (bool, bool) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_F12, VK_MENU};
     use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
     // SAFETY: plain Win32 foreground window & async key-state queries.
     unsafe {
         let fg = GetForegroundWindow();
         if fg.is_null() || !larp_gpu::is_title_window(fg.cast()) {
-            return false;
+            return (false, false);
         }
-        GetAsyncKeyState(i32::from(VK_CONTROL)) < 0 && GetAsyncKeyState(i32::from(VK_F12)) < 0
+        let ctrl = GetAsyncKeyState(i32::from(VK_CONTROL)) < 0;
+        let alt = GetAsyncKeyState(i32::from(VK_MENU)) < 0;
+        let f12 = GetAsyncKeyState(i32::from(VK_F12)) < 0;
+        (ctrl && !alt && f12, ctrl && alt && f12)
     }
 }
 
 #[cfg(not(windows))]
-fn ctrl_f12_down() -> bool {
-    false
+fn f12_hotkey_state() -> (bool, bool) {
+    (false, false)
 }
 
 fn format_bug_bundle_notice(notice: &larp_gpu::bug_bundle::BundleNotice) -> (&'static str, String) {
@@ -263,9 +267,18 @@ pub fn input_with_keys(held: u32, anything: bool, _raw_vks: &[u8]) -> bool {
             show(s);
         }
     }
-    // Global Ctrl+F12 diagnostic bug-bundle hotkey (foreground title window only).
-    if edge_pressed(&CTRL_F12_HELD, ctrl_f12_down()) {
+    // Global Ctrl+F12 bug-bundle & Ctrl+Alt+F12 X-Ray (PEG-23) hotkeys (foreground title window only).
+    let (ctrl_f12, ctrl_alt_f12) = f12_hotkey_state();
+    if edge_pressed(&CTRL_F12_HELD, ctrl_f12) {
         trigger_bug_bundle(s, false);
+    }
+    if edge_pressed(&CTRL_ALT_F12_HELD, ctrl_alt_f12) {
+        let req_id = larp_gpu::xray::arm_hotkey();
+        larp_gpu::overlay::show_toast_at_top(
+            "X-Ray capture armed",
+            &format!("Next frame capture queued (#{req_id})"),
+            Duration::from_secs(3),
+        );
     }
     // Sync native 1P/3P prompt toggles back into the menu state without rewriting settings.ini.
     if let Some(native_on) = crate::firstperson::take_native_sync()

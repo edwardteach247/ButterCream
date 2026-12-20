@@ -92,12 +92,12 @@ pub(crate) fn parse_bg_cores(value: Option<&OsStr>) -> Option<usize> {
 }
 
 /// Default logical-processor cap for background compile threads given `avail`
-/// set bits in the process affinity mask.
+/// set bits in the process affinity mask (`V7-A2`: tightened to `1` on `>= 4`
+/// CPUs so non-DevMode `nvgpucomp64` background threads stay capped to a single
+/// core; `LARP_D3D_BG_CORES=<N|all|0>` overrides for A/B).
 #[inline]
 pub(crate) fn default_bg_cores(avail: usize) -> usize {
-    if avail >= 8 {
-        2
-    } else if avail >= 4 {
+    if avail >= 4 {
         1
     } else {
         0
@@ -614,9 +614,9 @@ mod tests {
         assert_eq!(default_bg_cores(3), 0);
         assert_eq!(default_bg_cores(4), 1);
         assert_eq!(default_bg_cores(7), 1);
-        assert_eq!(default_bg_cores(8), 2);
-        assert_eq!(default_bg_cores(16), 2);
-        assert_eq!(default_bg_cores(32), 2);
+        assert_eq!(default_bg_cores(8), 1);
+        assert_eq!(default_bg_cores(16), 1);
+        assert_eq!(default_bg_cores(32), 1);
     }
 
     #[test]

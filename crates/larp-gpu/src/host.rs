@@ -36373,6 +36373,9 @@ fn slfg_notice_why() -> Option<crate::slfg::notice::Why> {
         && crate::dlssfg::running().is_none()
         && !crate::xefg::presents()
     {
+        if let Some(why) = crate::slfg::notice::for_refusal(crate::slfg::last_refusal()) {
+            return Some(why);
+        }
         return Some(Why::NotStarted);
     }
     None
@@ -36409,6 +36412,7 @@ fn record_flight_present_end(streamline: bool, xefg_live: bool, dlssfg_taken: bo
     let draws_delta = drawn_now.saturating_sub(prev);
     let fg_state = encode_current_fg_state(streamline, xefg_live, dlssfg_taken, tagged);
     larp_core::flight::on_present_end(larp_core::flight::qpc_now(), draws_delta, 0, 0, fg_state);
+    larp_core::phase::present_end(draws_delta);
 }
 
 struct HudlessSkipGuard<'a> {
