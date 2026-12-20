@@ -5536,6 +5536,10 @@ fn presents_landed(last: u64) {
         p.land = (p.land.0 + 1, p.land.1 + us, p.land.2.max(us));
         ADAPTIVE_LANDED.fetch_add(1, Ordering::Relaxed);
         ADAPTIVE_LAND_US.fetch_add(us, Ordering::Relaxed);
+        if vblanks::jit_pacer_enabled() {
+            vblanks::jit_pacer_observe_gpu_frame(us.saturating_mul(1_000));
+            JIT_PACER_FLIGHT_OBSERVED.store(true, Ordering::Release);
+        }
     }
     PRESENTS_FRONT_SUB.store(p.flying.front().map_or(u64::MAX, |e| e.0), Ordering::Release);
     PRESENTS_FLYING.store(p.flying.len(), Ordering::Release);
@@ -35267,6 +35271,38 @@ fn wait_graphics_fence_bounded(target: u64) {
     });
 }
 
+/// Opt-in `V6-E5` (`LARP_JIT_PACER=1`, default OFF) frame-start and flight-observation
+/// state; untouched when `vblanks::jit_pacer_enabled()` is false.
+static JIT_PACER_FRAME_START_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static JIT_PACER_FLIGHT_OBSERVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+fn jit_pacer_frame_start_hold() {
+    if !vblanks::jit_pacer_enabled() {
+        return;
+    }
+    let now_ns = vblanks::jit_pacer_monotonic_ns();
+    let target = LAST_PRESENT_GFX_FENCE.load(Ordering::Acquire);
+    let prev_gpu_completed = if target == 0 {
+        true
+    } else {
+        host_if_initialized().is_none_or(|host| {
+            // SAFETY: free-threaded fence query; treat device loss (`u64::MAX`) as
+            // completed so the pacer never sleeps on a removed device.
+            let cur = unsafe { host.fences[crate::queues::GRAPHICS].GetCompletedValue() };
+            cur == u64::MAX || cur >= target
+        })
+    };
+    let hold_ns = vblanks::jit_pacer_hold_ns(now_ns, prev_gpu_completed, None);
+    if hold_ns > 0 {
+        let _zone = larp_tracy::zone!("frame start: jit tail pacer hold");
+        std::thread::sleep(std::time::Duration::from_nanos(hold_ns));
+        JIT_PACER_FRAME_START_NS.store(vblanks::jit_pacer_monotonic_ns(), Ordering::Release);
+    } else {
+        JIT_PACER_FRAME_START_NS.store(now_ns, Ordering::Release);
+    }
+}
+
 /// Waits on the swapchain's frame-latency waitable object at Frame Start (before
 /// simulation reads input), never on `larp-submit` at frame end (Wave B.2 / Wall V2-12).
 /// Under uncapped tearing (`WAITABLE_HANDLE == 0`) when GPU-bound (`frame_ahead == 0`)
@@ -35282,11 +35318,13 @@ pub(crate) fn wait_waitable_frame_start() {
         unsafe {
             WaitForSingleObject(windows::Win32::Foundation::HANDLE(raw as *mut _), 1000);
         }
+        jit_pacer_frame_start_hold();
         return;
     }
     if uncapped_tearing_fence_gate_active() {
         wait_graphics_fence_bounded(LAST_PRESENT_GFX_FENCE.load(Ordering::Acquire));
     }
+    jit_pacer_frame_start_hold();
 }
 
 /// V5-A6: Submit-thread backpressure guard for `frame::wait()` under uncapped tearing.
@@ -35767,6 +35805,17 @@ impl Meter {
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+            if vblanks::jit_pacer_enabled() {
+                if dt_us > 200_000 {
+                    // Pause / loading / alt-tab gap (> 200 ms): match `JIT_MAX_SAMPLE_NS`.
+                    JIT_PACER_FRAME_START_NS.store(0, Ordering::Release);
+                    JIT_PACER_FLIGHT_OBSERVED.store(false, Ordering::Release);
+                    vblanks::jit_pacer_reset_for_pause();
+                } else if !JIT_PACER_FLIGHT_OBSERVED.swap(false, Ordering::AcqRel) {
+                    // Sync / non-`present_ahead` fallback when `presents_landed` did not observe a flight.
+                    vblanks::jit_pacer_observe_gpu_frame(u64::from(dt_us).saturating_mul(1_000));
+                }
+            }
             self.intervals.push(dt_us);
             let (t_ms, draws_delta) = crate::hitch::frame_end(dt_us);
             crate::queue::ahead::note_frame_draws(draws_delta);
@@ -37020,6 +37069,14 @@ impl Host {
             );
             if !pq_live && !crate::draw::is_null_exec() {
                 record_present_gfx_fence(self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire));
+                if vblanks::jit_pacer_enabled() {
+                    let now_ns = vblanks::jit_pacer_monotonic_ns();
+                    let start_ns = JIT_PACER_FRAME_START_NS.swap(0, Ordering::AcqRel);
+                    if start_ns != 0 && now_ns > start_ns {
+                        vblanks::jit_pacer_observe_cpu_build(now_ns - start_ns);
+                    }
+                    vblanks::jit_pacer_note_submit(now_ns);
+                }
             }
             if let Some(t0) = copy_t0 {
                 crate::hitch::record_extra(crate::hitch::Extra::PresentCopy, t0.elapsed().as_micros() as u64, frame);
