@@ -54,6 +54,14 @@ fn deg_to_rad_wrapped(deg: f32) -> f32 {
     r
 }
 
+fn rad_to_deg_360(rad: f32) -> f32 {
+    let mut d = libm::fmodf(rad * (180.0 / core::f32::consts::PI), 360.0);
+    if d < 0.0 {
+        d += 360.0;
+    }
+    d
+}
+
 fn horiz_forward(heading_deg: f32) -> Vec3 {
     let rad = deg_to_rad_wrapped(heading_deg);
     zrox_rt::math::forward(rad)
@@ -203,6 +211,22 @@ impl Director {
         share.pos_x_bits.store(pos.x.to_bits(), Ordering::Relaxed);
         share.pos_y_bits.store(pos.y.to_bits(), Ordering::Relaxed);
         share.pos_z_bits.store(pos.z.to_bits(), Ordering::Relaxed);
+        let heading_deg = g
+            .player()
+            .and_then(|p| p.heading())
+            .map(rad_to_deg_360)
+            .ok()
+            .or_else(|| self.scenes.get(self.scene_idx).map(|s| s.heading_deg))
+            .unwrap_or(0.0);
+        let pitch_deg = match self.cam {
+            Some(cam) if cam.exists() => {
+                (g.rendered_camera().rotation.pitch * (180.0 / core::f32::consts::PI))
+                    .clamp(-80.0, 80.0)
+            }
+            _ => self.scenes.get(self.scene_idx).map(|s| s.cam_pitch_deg).unwrap_or(0.0),
+        };
+        share.heading_bits.store(heading_deg.to_bits(), Ordering::Relaxed);
+        share.pitch_bits.store(pitch_deg.to_bits(), Ordering::Relaxed);
         for ps in g.pool_stats() {
             match ps.kind {
                 zrox::EntityKind::Ped => {
@@ -516,7 +540,11 @@ impl Director {
                 let r = if self.chaos.active {
                     zrox::camera::look_at(cp, self.chaos.center + Vec3::new(0.0, 0.0, 1.5))
                 } else {
-                    Rotation { pitch: 0.0, roll: 0.0, yaw: deg_to_rad_wrapped(scene.heading_deg) }
+                    Rotation {
+                        pitch: deg_to_rad_wrapped(scene.cam_pitch_deg),
+                        roll: 0.0,
+                        yaw: deg_to_rad_wrapped(scene.heading_deg),
+                    }
                 };
                 (cp, r)
             }
@@ -666,14 +694,46 @@ impl Director {
                 ipc::publish_phase(share, idx, sc, &scene.id, BenchPhase::SetupEnv, 2);
 
                 if scene.cam_mode == CamMode::Scout {
-                    let hdg = g.player().and_then(|p| p.heading()).unwrap_or(0.0);
+                    let hdg_deg = g.player().and_then(|p| p.heading()).map(rad_to_deg_360).unwrap_or(0.0);
+                    let pitch_deg = (g.rendered_camera().rotation.pitch * (180.0 / core::f32::consts::PI))
+                        .clamp(-80.0, 80.0);
+                    share.heading_bits.store(hdg_deg.to_bits(), Ordering::Relaxed);
+                    share.pitch_bits.store(pitch_deg.to_bits(), Ordering::Relaxed);
+                    let (h, m) = g.clock();
                     zrox::log!(
-                        "zrox_bench: SCOUT pos=({:.3}, {:.3}, {:.3}) heading={:.1}",
+                        "zrox_bench: SCOUT pos=({:.3}, {:.3}, {:.3}) heading={:.1} pitch={:.1}",
                         cur_pos.x,
                         cur_pos.y,
                         cur_pos.z,
-                        hdg
+                        hdg_deg,
+                        pitch_deg
                     );
+                    if pitch_deg.abs() >= 0.05 {
+                        zrox::log!(
+                            "zrox_bench: VISUAL_TXT_LINE: {} | {:.3},{:.3},{:.3} | {:.1} | {:02}:{:02} | 0x{:08X} | 0.0 | 0 | 0.5 | 0.5 | 4 | 2 | 5 | 0 | 55.0 | 2.4 | static | pitch:{:.1}",
+                            scene.id,
+                            cur_pos.x,
+                            cur_pos.y,
+                            cur_pos.z,
+                            hdg_deg,
+                            h,
+                            m,
+                            scene.weather_hash,
+                            pitch_deg
+                        );
+                    } else {
+                        zrox::log!(
+                            "zrox_bench: VISUAL_TXT_LINE: {} | {:.3},{:.3},{:.3} | {:.1} | {:02}:{:02} | 0x{:08X} | 0.0 | 0 | 0.5 | 0.5 | 4 | 2 | 5 | 0 | 55.0 | 2.4 | static",
+                            scene.id,
+                            cur_pos.x,
+                            cur_pos.y,
+                            cur_pos.z,
+                            hdg_deg,
+                            h,
+                            m,
+                            scene.weather_hash
+                        );
+                    }
                     self.scene_idx += 1;
                     self.state = State::SetupEnv;
                     return Flow::Continue;
@@ -990,7 +1050,11 @@ impl Director {
                     _ => {
                         if let Some(cam) = self.cam {
                             let yaw = deg_to_rad_wrapped(scene.heading_deg + frac * 360.0);
-                            let _ = cam.set_rotation(Rotation { pitch: 0.0, roll: 0.0, yaw });
+                            let _ = cam.set_rotation(Rotation {
+                                pitch: deg_to_rad_wrapped(scene.cam_pitch_deg),
+                                roll: 0.0,
+                                yaw,
+                            });
                         }
                     }
                 }

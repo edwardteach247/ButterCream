@@ -1521,6 +1521,8 @@ mod tests {
         assert!(!affects_blobs(OsStr::new("LARP_SUBRENDER_WORKERS")));
         assert!(!affects_blobs(OsStr::new("LARP_CACHE_DIR")));
         assert!(!affects_blobs(OsStr::new("LARP_BENCH")));
+        assert!(!affects_blobs(OsStr::new("LARP_CAPTURE_HUDLESS")));
+        assert!(!affects_blobs(OsStr::new("LARP_CAPTURE_BURST")));
         assert!(!affects_blobs(OsStr::new("LARP_RESOLUTION")));
         assert!(!affects_blobs(OsStr::new("LARP_UPSCALER_SCALE")));
         assert!(!affects_blobs(OsStr::new("LARP_PERF_OVERLAY")));

@@ -250,6 +250,20 @@ pub(crate) fn output_folder() -> Option<&'static PathBuf> {
     folder()
 }
 
+/// Number of consecutive per-scene burst frames requested via `LARP_CAPTURE_BURST`
+/// (`0` when unset, `0`, or invalid; valid positive values clamped to `1..=30`).
+pub(crate) fn burst_count() -> u32 {
+    static COUNT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| {
+        std::env::var("LARP_CAPTURE_BURST")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&n| n > 0)
+            .map(|n| n.clamp(1, 30))
+            .unwrap_or(0)
+    })
+}
+
 /// The first frame that ran 500 draws or more (`LARP_CAPTURE_WORLD`).
 static WORLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 

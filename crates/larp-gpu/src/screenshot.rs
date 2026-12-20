@@ -13,10 +13,11 @@
 //! Ported from `06-cnf` (`screenshot.rs`) + `04-jaxe` (`CF_DIB` clipboard) + `05-larp-dilih`
 //! (Photo Mode `take_screenshot`), GPL-3.0-or-later.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -42,18 +43,58 @@ const MODE_NONE: u8 = 0;
 const MODE_FILE: u8 = 1;
 const MODE_PHOTO: u8 = 2;
 const MODE_CLIPBOARD: u8 = 3;
-const MODE_CHECKPOINT: u8 = 4;
+pub(crate) const MODE_CHECKPOINT: u8 = 4;
+
+const MAX_QUEUED_CHECKPOINTS: usize = 32;
+
+#[derive(Clone, Debug)]
+struct CheckpointReq {
+    path: PathBuf,
+    alias_path: Option<PathBuf>,
+}
+
+pub(crate) struct Request {
+    pub(crate) mode: u8,
+    checkpoint: Option<CheckpointReq>,
+}
+
+struct SaverState {
+    jobs: VecDeque<Job>,
+    active: bool,
+}
 
 static ASKED: AtomicU8 = AtomicU8::new(MODE_NONE);
 static BUSY: AtomicBool = AtomicBool::new(false);
 static FOLDER: OnceLock<PathBuf> = OnceLock::new();
-static CHECKPOINT_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
-static JOB: Mutex<Option<Job>> = Mutex::new(None);
+static PENDING_CHECKPOINTS: Mutex<VecDeque<CheckpointReq>> = Mutex::new(VecDeque::new());
+static PENDING_CHECKPOINT_COUNT: AtomicU32 = AtomicU32::new(0);
+static INFLIGHT_JOBS: AtomicUsize = AtomicUsize::new(0);
+static SAVER_STATE: Mutex<SaverState> = Mutex::new(SaverState {
+    jobs: VecDeque::new(),
+    active: false,
+});
 static JOB_READY: Condvar = Condvar::new();
+static SAVER_IDLE: Condvar = Condvar::new();
 static CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
 
 const COPY_WAIT_MS: u32 = 10_000;
 const CF_DIB: u32 = 8;
+const CF_UNICODETEXT: u32 = 13;
+
+/// Whether `LARP_CAPTURE_HUDLESS` enables pre-UI (`hudless`) checkpoint captures.
+/// Cached once via `OnceLock<bool>` so checking is free when OFF.
+pub(crate) fn hudless_checkpoint() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_CAPTURE_HUDLESS").is_ok_and(|v| {
+            let t = v.trim();
+            t == "1"
+                || t.eq_ignore_ascii_case("true")
+                || t.eq_ignore_ascii_case("on")
+                || t.eq_ignore_ascii_case("yes")
+        })
+    })
+}
 
 /// Sets the screenshots output directory (called at startup from `apps/larp`).
 pub fn save_in(dir: PathBuf) {
@@ -97,25 +138,85 @@ pub fn ask_clipboard() {
     ask_mode(MODE_CLIPBOARD, "Shift+2 clipboard");
 }
 
+/// Non-blocking visual verification checkpoint: queues the next presented frame to
+/// be saved to `path` via the async `larp-screenshot` fence thread (ZERO GPU drain /
+/// sync stall!). Supports bounded FIFO queuing so burst frames are never dropped while
+/// WIC encodes in the background. When `alias_path` is `Some`, the saved PNG is also
+/// copied to `alias_path` on the background thread without an extra GPU readback.
+pub fn ask_checkpoint_with_alias(path: PathBuf, alias_path: Option<PathBuf>) {
+    let mut q = PENDING_CHECKPOINTS.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() >= MAX_QUEUED_CHECKPOINTS {
+        tracing::debug!(
+            path = %path.display(),
+            queued = q.len(),
+            "screenshot: checkpoint skipped (queue full)"
+        );
+        return;
+    }
+    q.push_back(CheckpointReq { path, alias_path });
+    PENDING_CHECKPOINT_COUNT.store(q.len() as u32, Ordering::Release);
+}
+
 /// Non-blocking visual verification checkpoint: saves the next presented frame directly
 /// to `path` via the async `larp-screenshot` fence thread (ZERO GPU drain / sync stall!).
 pub fn ask_checkpoint(path: PathBuf) {
-    if BUSY.swap(true, Ordering::AcqRel) {
-        tracing::debug!(path = %path.display(), "screenshot: checkpoint skipped (previous shot in progress)");
-        return;
-    }
-    *CHECKPOINT_PATH.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
-    ASKED.store(MODE_CHECKPOINT, Ordering::Release);
+    ask_checkpoint_with_alias(path, None);
 }
 
 /// Checks and claims any pending screenshot request for the frame being presented.
-pub(crate) fn take() -> Option<u8> {
-    let mode = ASKED.load(Ordering::Relaxed);
-    if mode == MODE_NONE {
-        return None;
+/// Interactive modes take priority over queued checkpoints.
+pub(crate) fn take_request() -> Option<Request> {
+    if ASKED.load(Ordering::Relaxed) != MODE_NONE {
+        let claimed = ASKED.swap(MODE_NONE, Ordering::AcqRel);
+        if claimed != MODE_NONE {
+            return Some(Request {
+                mode: claimed,
+                checkpoint: None,
+            });
+        }
     }
-    let claimed = ASKED.swap(MODE_NONE, Ordering::AcqRel);
-    (claimed != MODE_NONE).then_some(claimed)
+    if PENDING_CHECKPOINT_COUNT.load(Ordering::Relaxed) != 0
+        && INFLIGHT_JOBS.load(Ordering::Relaxed) < MAX_QUEUED_CHECKPOINTS
+    {
+        let mut q = PENDING_CHECKPOINTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(req) = q.pop_front() {
+            PENDING_CHECKPOINT_COUNT.store(q.len() as u32, Ordering::Release);
+            return Some(Request {
+                mode: MODE_CHECKPOINT,
+                checkpoint: Some(req),
+            });
+        }
+        PENDING_CHECKPOINT_COUNT.store(0, Ordering::Release);
+    }
+    None
+}
+
+/// Releases interactive single-shot busy state if `record()` failed.
+pub(crate) fn cancel(mode: u8) {
+    if mode != MODE_CHECKPOINT {
+        done();
+    }
+}
+
+/// Waits up to `timeout` for all submitted screenshot encode/alias jobs to finish.
+pub fn drain(timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut state = SAVER_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    while !state.jobs.is_empty() || state.active {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            tracing::warn!(
+                pending = state.jobs.len(),
+                active = state.active,
+                "screenshot: drain timed out before all jobs finished"
+            );
+            return;
+        }
+        let (next, _) = SAVER_IDLE
+            .wait_timeout(state, deadline - now)
+            .unwrap_or_else(|e| e.into_inner());
+        state = next;
+    }
 }
 
 fn done() {
@@ -128,6 +229,7 @@ pub(crate) struct Taken {
     kind: Kind,
     paper_white: u32,
     mode: u8,
+    checkpoint: Option<CheckpointReq>,
 }
 
 struct Job {
@@ -144,12 +246,11 @@ pub(crate) fn record(
     list: &ID3D12GraphicsCommandList,
     picture: &ID3D12Resource,
     format: DXGI_FORMAT,
-    mode: u8,
+    req: &Request,
 ) -> Option<Taken> {
     let pq = format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_pq_active();
     let Some(kind) = Kind::of(format, pq) else {
         tracing::warn!(format = format.0, "screenshot: unsupported back-buffer format");
-        done();
         return None;
     };
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
@@ -162,7 +263,6 @@ pub(crate) fn record(
     }
     let Some(buffer) = host.read_back_buffer(Pool::ReadBack, total) else {
         tracing::warn!(bytes = total, "screenshot: could not allocate readback buffer");
-        done();
         return None;
     };
     // SAFETY: open command list, source in COPY_SOURCE, destination readback buffer in COPY_DEST.
@@ -188,7 +288,8 @@ pub(crate) fn record(
         footprint,
         kind,
         paper_white: crate::hdr::paper_white().round() as u32,
-        mode,
+        mode: req.mode,
+        checkpoint: req.checkpoint.clone(),
     })
 }
 
@@ -202,7 +303,6 @@ pub(crate) fn sent(host: &Host, taken: Taken) {
     if let Err(e) = host.signal_graphics(&fence, 1) {
         return unsent(taken, format_args!("fence signal failed ({e})"));
     }
-    *JOB.lock().unwrap_or_else(|e| e.into_inner()) = Some(Job { taken, fence });
     static STARTED: OnceLock<bool> = OnceLock::new();
     let started = *STARTED.get_or_init(|| {
         std::thread::Builder::new()
@@ -210,18 +310,23 @@ pub(crate) fn sent(host: &Host, taken: Taken) {
             .spawn(saver)
             .is_ok()
     });
-    if started {
-        JOB_READY.notify_one();
-    } else {
-        tracing::warn!("screenshot: failed to spawn saver thread");
-        done();
+    if !started {
+        return unsent(taken, format_args!("failed to spawn saver thread"));
     }
+    let mut state = SAVER_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.jobs.push_back(Job { taken, fence });
+    INFLIGHT_JOBS.fetch_add(1, Ordering::AcqRel);
+    drop(state);
+    JOB_READY.notify_one();
 }
 
 pub(crate) fn unsent(taken: Taken, why: std::fmt::Arguments) {
     tracing::warn!("screenshot not saved: {why}");
+    let mode = taken.mode;
     std::mem::forget(taken);
-    done();
+    if mode != MODE_CHECKPOINT {
+        done();
+    }
 }
 
 fn saver() {
@@ -229,17 +334,24 @@ fn saver() {
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     loop {
         let job = {
-            let mut slot = JOB.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = SAVER_STATE.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if let Some(job) = slot.take() {
+                if let Some(job) = state.jobs.pop_front() {
+                    state.active = true;
                     break job;
                 }
-                slot = JOB_READY.wait(slot).unwrap_or_else(|e| e.into_inner());
+                state.active = false;
+                SAVER_IDLE.notify_all();
+                state = JOB_READY.wait(state).unwrap_or_else(|e| e.into_inner());
             }
         };
+        let mode = job.taken.mode;
         let _zone = larp_tracy::zone!("screenshot: save");
         save(job);
-        done();
+        INFLIGHT_JOBS.fetch_sub(1, Ordering::AcqRel);
+        if mode != MODE_CHECKPOINT {
+            done();
+        }
     }
 }
 
@@ -256,6 +368,7 @@ fn save(job: Job) {
         kind,
         paper_white,
         mode,
+        checkpoint,
     } = taken;
     let f = footprint.Footprint;
     let size = [f.Width, f.Height];
@@ -283,18 +396,18 @@ fn save(job: Job) {
         return;
     }
 
-    let (png, jxr, show_banner) = if mode == MODE_CHECKPOINT {
-        let Some(target) = CHECKPOINT_PATH.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+    let (png, jxr, alias, show_banner) = if mode == MODE_CHECKPOINT {
+        let Some(target) = checkpoint else {
             return;
         };
-        if let Some(parent) = target.parent()
+        if let Some(parent) = target.path.parent()
             && let Err(e) = std::fs::create_dir_all(parent)
         {
             tracing::warn!(error = %e, folder = %parent.display(), "screenshot: cannot create checkpoint folder");
             return;
         }
-        let jxr = target.with_extension("jxr");
-        (target, jxr, false)
+        let jxr = target.path.with_extension("jxr");
+        (target.path, jxr, target.alias_path, false)
     } else {
         let folder = if mode == MODE_PHOTO {
             photo_folder()
@@ -315,7 +428,7 @@ fn save(job: Job) {
         let stem = free_stem(&stem(prefix, &now), |s| {
             ["png", "jxr"].iter().any(|ext| folder.join(format!("{s}.{ext}")).exists())
         });
-        (folder.join(format!("{stem}.png")), folder.join(format!("{stem}.jxr")), true)
+        (folder.join(format!("{stem}.png")), folder.join(format!("{stem}.jxr")), None, true)
     };
     let factory = match wic() {
         Ok(factory) => factory,
@@ -335,6 +448,21 @@ fn save(job: Job) {
     )
     .inspect_err(|e| tracing::warn!(error = %e, path = %png.display(), "screenshot: PNG save failed"))
     .is_ok();
+    if png_saved
+        && let Some(alias) = alias.as_ref()
+    {
+        if let Some(parent) = alias.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = std::fs::copy(&png, alias) {
+            tracing::warn!(
+                error = %e,
+                from = %png.display(),
+                to = %alias.display(),
+                "screenshot: checkpoint alias copy failed"
+            );
+        }
+    }
     let jxr_saved = if mode == MODE_FILE {
         pictures.hdr.as_ref().map(|half| {
             encode(
@@ -382,6 +510,14 @@ fn save(job: Job) {
     }
 }
 
+/// Shows a temporary top-of-screen banner on a background thread so input handlers
+/// never block sleeping for the banner lifetime.
+pub(crate) fn show_banner_note(text: String) {
+    let _ = std::thread::Builder::new()
+        .name("larp-banner".into())
+        .spawn(move || show_note(&text));
+}
+
 fn show_note(text: &str) {
     let panel = Panel {
         columns: text.len() as u16,
@@ -397,6 +533,67 @@ fn show_note(text: &str) {
     let id = crate::overlay::show_at_top_numbered(panel);
     std::thread::sleep(Duration::from_secs(2));
     crate::overlay::hide_top_if(id);
+}
+
+fn set_clipboard_handle(format: u32, hmem: *mut c_void) -> bool {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    let _guard = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut opened = false;
+    for attempt in 0..10 {
+        // SAFETY: associates clipboard with current task.
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            opened = true;
+            break;
+        }
+        if attempt + 1 < 10 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    if !opened {
+        // SAFETY: not transferred to clipboard.
+        unsafe { GlobalFree(hmem) };
+        return false;
+    }
+    // SAFETY: clipboard open on this thread.
+    let ok = unsafe { EmptyClipboard().is_ok() && SetClipboardData(format, Some(HANDLE(hmem))).is_ok() };
+    // SAFETY: matches OpenClipboard.
+    let _ = unsafe { CloseClipboard() };
+    if !ok {
+        // SAFETY: SetClipboardData did not take ownership.
+        unsafe { GlobalFree(hmem) };
+    }
+    ok
+}
+
+/// Copies UTF-8 `text` to the Windows clipboard as `CF_UNICODETEXT` (UTF-16LE + NUL).
+pub(crate) fn copy_text_to_clipboard(text: &str) -> bool {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+    };
+    let mut utf16: Vec<u16> = text.encode_utf16().collect();
+    utf16.push(0);
+    let Some(total_bytes) = utf16.len().checked_mul(size_of::<u16>()) else {
+        return false;
+    };
+    // SAFETY: Win32 movable global allocation transferred to clipboard on success.
+    let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, total_bytes) };
+    if hmem.is_null() {
+        return false;
+    }
+    // SAFETY: freshly allocated HGLOBAL.
+    let ptr = unsafe { GlobalLock(hmem) };
+    if ptr.is_null() {
+        // SAFETY: unowned allocation.
+        unsafe { GlobalFree(hmem) };
+        return false;
+    }
+    // SAFETY: `ptr` has `total_bytes` writable bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr.cast::<u16>(), utf16.len());
+        GlobalUnlock(hmem);
+    }
+    set_clipboard_handle(CF_UNICODETEXT, hmem)
 }
 
 fn copy_bgr24_to_clipboard(bgr24: &[u8], [width, height]: [u32; 2]) -> bool {
@@ -456,35 +653,7 @@ fn copy_bgr24_to_clipboard(bgr24: &[u8], [width, height]: [u32; 2]) -> bool {
         }
         GlobalUnlock(hmem);
     }
-    let _guard = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut opened = false;
-    for attempt in 0..10 {
-        // SAFETY: associates clipboard with current task.
-        if unsafe { OpenClipboard(None) }.is_ok() {
-            opened = true;
-            break;
-        }
-        if attempt + 1 < 10 {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-    if !opened {
-        // SAFETY: not transferred to clipboard.
-        unsafe { GlobalFree(hmem) };
-        return false;
-    }
-    // SAFETY: clipboard open on this thread.
-    let ok = unsafe {
-        EmptyClipboard().is_ok()
-            && SetClipboardData(CF_DIB, Some(HANDLE(hmem as *mut c_void))).is_ok()
-    };
-    // SAFETY: matches OpenClipboard.
-    let _ = unsafe { CloseClipboard() };
-    if !ok {
-        // SAFETY: SetClipboardData did not take ownership.
-        unsafe { GlobalFree(hmem) };
-    }
-    ok
+    set_clipboard_handle(CF_DIB, hmem)
 }
 
 fn wait(fence: &ID3D12Fence) -> Result<(), String> {
