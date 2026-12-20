@@ -12,6 +12,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::mem::{ManuallyDrop, align_of, size_of};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -44,11 +45,16 @@ pub(crate) const PATCH_FLAG_WRITE_META: u8 = 1 << 2;
 pub(crate) const PATCH_FLAG_META_ONLY: u8 = 1 << 3;
 /// Write `0` into `dst_meta[dst_slot]` (takes precedence over [`PATCH_FLAG_WRITE_META`]).
 pub(crate) const PATCH_FLAG_CLEAR_META: u8 = 1 << 4;
+/// Index `dst_meta` (`SLOT_META` / `strides`) by the resolved physical slot
+/// (`value` for table writes, `src_or_phys` for `PATCH_FLAG_META_ONLY`) instead
+/// of `dst_slot`, and never overwrite `dst_meta[null_phys_slot]`.
+pub(crate) const PATCH_FLAG_META_AT_PHYS: u8 = 1 << 5;
 
 /// Mask of flags controlling `dst_table[dst_slot]`.
 const TABLE_FLAGS_MASK: u8 = PATCH_FLAG_SET_NULL | PATCH_FLAG_COPY_FROM_SRC | PATCH_FLAG_META_ONLY;
-/// Mask of flags controlling `dst_meta[dst_slot]`.
-const META_FLAGS_MASK: u8 = PATCH_FLAG_WRITE_META | PATCH_FLAG_CLEAR_META;
+/// Mask of flags controlling `dst_meta[...]`.
+const META_FLAGS_MASK: u8 =
+    PATCH_FLAG_WRITE_META | PATCH_FLAG_CLEAR_META | PATCH_FLAG_META_AT_PHYS;
 
 /// Default persistent ReBAR staging ring size for patch batches (`1 MiB` = 65,536 records).
 #[allow(dead_code)]
@@ -118,6 +124,22 @@ impl PatchRecord {
         }
     }
 
+    /// Creates a metadata-only record addressing `dst_meta[phys_slot]` directly
+    /// (works for dynamic/physical slots even when `phys_slot >= dst_table_count`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) const fn new_meta_only_at_phys(phys_slot: u32, meta: u32, epoch_lo: u32) -> Self {
+        Self {
+            dst_slot: phys_slot,
+            src_and_flags: Self::pack_src_and_flags(
+                phys_slot,
+                PATCH_FLAG_META_ONLY | PATCH_FLAG_WRITE_META | PATCH_FLAG_META_AT_PHYS,
+            ),
+            meta,
+            epoch_lo,
+        }
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) const fn new_clear_meta(dst_slot: u32, epoch_lo: u32) -> Self {
@@ -132,7 +154,20 @@ impl PatchRecord {
     #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) const fn with_meta(mut self, meta: u32) -> Self {
-        let flags = (self.flags() & !PATCH_FLAG_CLEAR_META) | PATCH_FLAG_WRITE_META;
+        let flags = (self.flags() & !(PATCH_FLAG_CLEAR_META | PATCH_FLAG_META_AT_PHYS))
+            | PATCH_FLAG_WRITE_META;
+        self.src_and_flags = Self::pack_src_and_flags(self.src_or_phys(), flags);
+        self.meta = meta;
+        self
+    }
+
+    /// Attaches a `SLOT_META` (`strides`) update indexed by the resolved physical
+    /// slot value written into `dst_table[dst_slot]` in the same compute thread.
+    #[inline]
+    pub(crate) const fn with_meta_at_phys(mut self, meta: u32) -> Self {
+        let flags = (self.flags() & !PATCH_FLAG_CLEAR_META)
+            | PATCH_FLAG_WRITE_META
+            | PATCH_FLAG_META_AT_PHYS;
         self.src_and_flags = Self::pack_src_and_flags(self.src_or_phys(), flags);
         self.meta = meta;
         self
@@ -223,10 +258,11 @@ pub(crate) fn coalesce_record(old: PatchRecord, new: PatchRecord) -> PatchRecord
     debug_assert_eq!(old.dst_slot, new.dst_slot);
     let new_flags = new.flags();
     let old_flags = old.flags();
+    let meta_action_mask = PATCH_FLAG_WRITE_META | PATCH_FLAG_CLEAR_META;
     let new_meta_only = (new_flags & PATCH_FLAG_META_ONLY) != 0;
-    let new_has_meta = (new_flags & META_FLAGS_MASK) != 0;
+    let new_has_meta = (new_flags & meta_action_mask) != 0;
     let old_has_table = (old_flags & PATCH_FLAG_META_ONLY) == 0;
-    let old_has_meta = (old_flags & META_FLAGS_MASK) != 0;
+    let old_has_meta = (old_flags & meta_action_mask) != 0;
 
     if new_meta_only {
         if !old_has_table {
@@ -247,8 +283,14 @@ pub(crate) fn coalesce_record(old: PatchRecord, new: PatchRecord) -> PatchRecord
             meta,
             epoch_lo: new.epoch_lo,
         }
-    } else if !new_has_meta && old_has_meta {
+    } else if !new_has_meta
+        && old_has_meta
+        && !((new_flags & PATCH_FLAG_SET_NULL) != 0
+            && (old_flags & PATCH_FLAG_META_AT_PHYS) != 0)
+    {
         // Keep `old`'s pending metadata action; replace table action with `new`.
+        // When `new` sets the virtual slot to null under `PATCH_FLAG_META_AT_PHYS`,
+        // drop `old`'s physical metadata action so `title_null` is never overwritten.
         let merged_flags = (new_flags & TABLE_FLAGS_MASK) | (old_flags & META_FLAGS_MASK);
         PatchRecord {
             dst_slot: new.dst_slot,
@@ -395,6 +437,31 @@ impl PatchBatchEncoder {
         }
     }
 
+    /// Returns `true` if any two records in this batch would write the same
+    /// destination `dst_meta` slot (used to verify conflict-free UAV updates).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn has_meta_slot_conflict(&self) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        for rec in &self.records {
+            let flags = rec.flags();
+            if (flags & (PATCH_FLAG_WRITE_META | PATCH_FLAG_CLEAR_META)) == 0 {
+                continue;
+            }
+            let meta_slot = if (flags & PATCH_FLAG_META_AT_PHYS) != 0 {
+                if (flags & PATCH_FLAG_SET_NULL) != 0 && (flags & PATCH_FLAG_META_ONLY) == 0 {
+                    continue;
+                }
+                rec.src_or_phys()
+            } else {
+                rec.dst_slot
+            };
+            if !seen.insert(meta_slot) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Returns `true` if any `PATCH_FLAG_COPY_FROM_SRC` record reads a slot
     /// that is also written as `dst_slot` in this same batch (unsafe when
     /// `t1` aliases `u0` in a single parallel compute dispatch).
@@ -413,7 +480,7 @@ impl PatchBatchEncoder {
     /// Returns `Ok(None)` when the batch has zero records.
     /// Returns `Err(RebarAllocError::Full { .. })` when the ReBAR ring is full
     /// so the caller can reclaim completed fences or fall back cleanly.
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn encode_into_ring(
         &self,
         ring: &RebarRing,
@@ -423,15 +490,40 @@ impl PatchBatchEncoder {
             return Ok(None);
         }
         let bytes_len = self.records.len() * size_of::<PatchRecord>();
+        let needed = bytes_len as u64;
+        let capacity = ring.capacity();
+        if needed > capacity {
+            return Err(RebarAllocError::Oversized {
+                size: needed,
+                capacity,
+            });
+        }
+        let free = ring.free_bytes();
+        if free < needed {
+            return Err(RebarAllocError::Full {
+                needed,
+                available: free,
+            });
+        }
         // SAFETY: `PatchRecord` is `#[repr(C, align(16))]` of 4 initialized `u32` fields
         // with zero padding bytes.
         let raw = unsafe {
             std::slice::from_raw_parts(self.records.as_ptr().cast::<u8>(), bytes_len)
         };
         let slice = ring.alloc_and_write(raw, align_of::<PatchRecord>() as u64)?;
+        Ok(Some(self.build_encoded_dispatch(slice.gpu_va, params, capacity)?))
+    }
+
+    fn build_encoded_dispatch(
+        &self,
+        records_gpu_va: u64,
+        params: &PatchDispatchParams,
+        capacity: u64,
+    ) -> Result<EncodedPatchDispatch, RebarAllocError> {
+        let bytes_len = (self.records.len() * size_of::<PatchRecord>()) as u64;
         let count_u32 = u32::try_from(self.records.len()).map_err(|_| RebarAllocError::Oversized {
-            size: bytes_len as u64,
-            capacity: ring.capacity(),
+            size: bytes_len,
+            capacity,
         })?;
         let groups_x = count_u32.div_ceil(PATCH_GROUP_SIZE);
         let constants = PatchConstants {
@@ -445,13 +537,13 @@ impl PatchBatchEncoder {
             dispatch_flags: params.dispatch_flags,
             batch_epoch_lo: self.last_epoch as u32,
         };
-        Ok(Some(EncodedPatchDispatch {
+        Ok(EncodedPatchDispatch {
             constants,
-            records_gpu_va: slice.gpu_va,
+            records_gpu_va,
             groups_x,
             record_count: self.records.len(),
             overflow: self.overflow,
-        }))
+        })
     }
 }
 
@@ -515,7 +607,6 @@ impl RebarRingCore {
         })
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn capacity(&self) -> u64 {
         self.capacity
@@ -528,7 +619,7 @@ impl RebarRingCore {
 
     #[inline(always)]
     pub(crate) fn free_bytes(&self) -> u64 {
-        self.capacity.saturating_sub(self.used_bytes())
+        self.capacity().saturating_sub(self.used_bytes())
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -581,20 +672,19 @@ impl RebarRingCore {
         self.last_committed = self.head;
     }
 
-    /// Sub-allocates a contiguous `[offset .. offset + size)` slice aligned to
-    /// `align` without splitting across the physical ring wrap boundary.
-    pub(crate) fn alloc(&mut self, size: u64, align: u64) -> Result<u64, RebarAllocError> {
-        if size == 0 || size > self.capacity {
-            return Err(RebarAllocError::Oversized {
-                size,
-                capacity: self.capacity,
-            });
+    /// Exact wrap-aware headroom query without advancing `head`.
+    #[inline]
+    pub(crate) fn can_fit(&self, size: u64, align: u64) -> bool {
+        self.compute_alloc(size, align).is_ok()
+    }
+
+    fn compute_alloc(&self, size: u64, align: u64) -> Result<(u64, u64), RebarAllocError> {
+        let capacity = self.capacity();
+        if size == 0 || size > capacity {
+            return Err(RebarAllocError::Oversized { size, capacity });
         }
-        if align == 0 || !align.is_power_of_two() || align > self.capacity {
-            return Err(RebarAllocError::InvalidAlign {
-                align,
-                capacity: self.capacity,
-            });
+        if align == 0 || !align.is_power_of_two() || align > capacity {
+            return Err(RebarAllocError::InvalidAlign { align, capacity });
         }
         let head_off = self.head & self.mask;
         let align_mask = align - 1;
@@ -602,12 +692,12 @@ impl RebarRingCore {
 
         let (start_monotonic, phys_off) = if aligned_off
             .checked_add(size)
-            .is_some_and(|end| end <= self.capacity)
+            .is_some_and(|end| end <= capacity)
         {
             let pad = aligned_off - head_off;
             (self.head.checked_add(pad), aligned_off)
         } else {
-            let wrap_pad = self.capacity - head_off;
+            let wrap_pad = capacity - head_off;
             (self.head.checked_add(wrap_pad), 0)
         };
         let Some(start_monotonic) = start_monotonic else {
@@ -623,12 +713,19 @@ impl RebarRingCore {
             });
         };
         let used_after = end_monotonic.saturating_sub(self.tail);
-        if used_after > self.capacity {
+        if used_after > capacity {
             return Err(RebarAllocError::Full {
                 needed: end_monotonic.saturating_sub(self.head),
                 available: self.free_bytes(),
             });
         }
+        Ok((end_monotonic, phys_off))
+    }
+
+    /// Sub-allocates a contiguous `[offset .. offset + size)` slice aligned to
+    /// `align` without splitting across the physical ring wrap boundary.
+    pub(crate) fn alloc(&mut self, size: u64, align: u64) -> Result<u64, RebarAllocError> {
+        let (end_monotonic, phys_off) = self.compute_alloc(size, align)?;
         self.head = end_monotonic;
         Ok(phys_off)
     }
@@ -705,10 +802,20 @@ impl RebarRing {
         self.capacity
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) fn free_bytes(&self) -> u64 {
         self.core.lock().unwrap_or_else(|e| e.into_inner()).free_bytes()
+    }
+
+    /// Returns `true` iff `size` bytes aligned to `align` fit contiguously in
+    /// the ring without wrapping across an unretired fence.
+    #[inline]
+    pub(crate) fn has_headroom(&self, size: u64, align: u64) -> bool {
+        if size == 0 || size > self.capacity() {
+            return false;
+        }
+        let core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+        core.free_bytes() >= size && core.can_fit(size, align)
     }
 
     /// Reclaims spans completed at `completed_fence`.
@@ -806,13 +913,114 @@ pub(crate) struct PatchDispatchTargets<'a> {
     pub meta_state_after: D3D12_RESOURCE_STATES,
 }
 
+/// Lock-free telemetry counters for persistent `RebarRing` staging & fallback.
+#[derive(Default)]
+pub(crate) struct RebarRingStats {
+    staged_allocs: AtomicU64,
+    staged_bytes: AtomicU64,
+    fallback_low_headroom: AtomicU64,
+    fallback_unavailable: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RebarRingTelemetry {
+    pub staged_allocs: u64,
+    pub staged_bytes: u64,
+    pub fallback_low_headroom: u64,
+    pub fallback_unavailable: u64,
+    pub ring_capacity: u64,
+    pub ring_free_bytes: u64,
+}
+
+impl RebarRingStats {
+    #[inline]
+    fn record_staged(&self, bytes: u64) {
+        self.staged_allocs.fetch_add(1, Ordering::Relaxed);
+        self.staged_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_low_headroom(&self) {
+        self.fallback_low_headroom.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_unavailable(&self) {
+        self.fallback_unavailable.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn snapshot(&self, ring: Option<&RebarRing>) -> RebarRingTelemetry {
+        let (ring_capacity, ring_free_bytes) = match ring {
+            Some(r) => (r.capacity(), r.free_bytes()),
+            None => (0, 0),
+        };
+        RebarRingTelemetry {
+            staged_allocs: self.staged_allocs.load(Ordering::Relaxed),
+            staged_bytes: self.staged_bytes.load(Ordering::Relaxed),
+            fallback_low_headroom: self.fallback_low_headroom.load(Ordering::Relaxed),
+            fallback_unavailable: self.fallback_unavailable.load(Ordering::Relaxed),
+            ring_capacity,
+            ring_free_bytes,
+        }
+    }
+}
+
+static REBAR_RING_STATS: RebarRingStats = RebarRingStats {
+    staged_allocs: AtomicU64::new(0),
+    staged_bytes: AtomicU64::new(0),
+    fallback_low_headroom: AtomicU64::new(0),
+    fallback_unavailable: AtomicU64::new(0),
+};
+
+/// Stages `bytes` into `ring` after verifying exact headroom; returns `None`
+/// (updating `stats`) when ReBAR is unavailable or headroom `< needed`.
+#[inline]
+fn stage_bytes_into_ring_or_fallback(
+    ring: Option<&RebarRing>,
+    bytes: &[u8],
+    align: u64,
+    stats: &RebarRingStats,
+) -> Option<RebarSlice> {
+    let needed = bytes.len() as u64;
+    let Some(ring) = ring else {
+        stats.record_unavailable();
+        return None;
+    };
+    if !ring.has_headroom(needed, align) {
+        stats.record_low_headroom();
+        tracing::debug!(
+            needed,
+            free = ring.free_bytes(),
+            capacity = ring.capacity(),
+            "V6-E3 RebarRing low headroom; falling back to upload heap"
+        );
+        return None;
+    }
+    match ring.alloc_and_write(bytes, align) {
+        Ok(slice) => {
+            stats.record_staged(needed);
+            Some(slice)
+        }
+        Err(_) => {
+            stats.record_low_headroom();
+            None
+        }
+    }
+}
+
 /// Complete D3D12 compute pipeline + persistent ReBAR staging ring for patching
 /// GPU-resident descriptor / indirection tables in one per-submit dispatch.
 pub(crate) struct GpuDescriptorPatcher {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
-    staging: RebarRing,
+    /// `None` only when `LARP_REBAR_DESC_RING=1` runs on a non-ReBAR GPU,
+    /// where small patch batches fall back cleanly to `host.upload_buffer`.
+    staging: Option<RebarRing>,
     dummy_uav: ID3D12Resource,
+    /// Fence-tracked transient upload buffers (overflow full-sync recovery &
+    /// `LARP_REBAR_DESC_RING=1` low-headroom upload fallback).
+    in_flight_uploads: Mutex<VecDeque<(u64, ID3D12Resource)>>,
 }
 
 impl GpuDescriptorPatcher {
@@ -827,9 +1035,20 @@ impl GpuDescriptorPatcher {
     }
 
     /// Compiles `patcher.hlsl` (`cs_5_1` runtime fallback) and creates the
-    /// persistent ReBAR staging ring. Returns `None` on non-ReBAR GPUs.
+    /// persistent ReBAR staging ring. When `LARP_REBAR_DESC_RING=0`, returns
+    /// `None` on non-ReBAR GPUs; when `=1`, falls back cleanly to upload heap.
     pub(crate) fn new(host: &crate::host::Host) -> Option<Self> {
-        let staging = RebarRing::new(host, DEFAULT_PATCH_RING_BYTES)?;
+        let staging = match RebarRing::new(host, DEFAULT_PATCH_RING_BYTES) {
+            Some(ring) => Some(ring),
+            None if super::rebar_desc_ring_enabled() => {
+                REBAR_RING_STATS.record_unavailable();
+                tracing::info!(
+                    "V6-E3 desc patcher: ReBAR unavailable with LARP_REBAR_DESC_RING=1; using upload-heap fallback"
+                );
+                None
+            }
+            None => return None,
+        };
         let dummy_uav = host.uav_buffer(crate::hostmem::Pool::Bind, 256)?;
         crate::host::name(&dummy_uav, || "V6-E3 patcher dummy UAV".to_owned());
         let bytecode = match crate::host::compile(
@@ -856,7 +1075,7 @@ impl GpuDescriptorPatcher {
     pub(crate) fn from_bytecode(
         device: &ID3D12Device,
         bytecode: &[u8],
-        staging: RebarRing,
+        staging: Option<RebarRing>,
         dummy_uav: ID3D12Resource,
     ) -> windows::core::Result<Self> {
         let root = crate::host::root_signature_from_params(
@@ -885,22 +1104,112 @@ impl GpuDescriptorPatcher {
             pso,
             staging,
             dummy_uav,
+            in_flight_uploads: Mutex::new(VecDeque::new()),
         })
     }
 
-    #[inline(always)]
-    pub(crate) fn staging(&self) -> &RebarRing {
-        &self.staging
+    /// Reclaims transient upload buffers whose GPU frame fence has landed.
+    fn reclaim_uploads(&self, landed_frame: u64) {
+        let mut q = self
+            .in_flight_uploads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while let Some((fence, _)) = q.front() {
+            if *fence <= landed_frame {
+                let _ = q.pop_front();
+            } else {
+                break;
+            }
+        }
     }
 
-    /// Encodes `batch` into the patcher's persistent ReBAR staging ring.
+    /// Retains a transient upload buffer until `fence_value` lands on the GPU.
+    fn retain_upload(&self, fence_value: u64, buf: ID3D12Resource) {
+        self.in_flight_uploads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back((fence_value, buf));
+    }
+
+    #[inline(always)]
+    pub(crate) fn staging(&self) -> Option<&RebarRing> {
+        self.staging.as_ref()
+    }
+
+    /// Encodes `batch` into the patcher's persistent ReBAR staging ring using
+    /// the shared headroom-checked staging helper (`REBAR_RING_STATS`).
     #[inline]
     pub(crate) fn encode(
         &self,
         batch: &PatchBatchEncoder,
         params: &PatchDispatchParams,
     ) -> Result<Option<EncodedPatchDispatch>, RebarAllocError> {
-        batch.encode_into_ring(&self.staging, params)
+        if batch.records.is_empty() {
+            return Ok(None);
+        }
+        let bytes_len = batch.records.len() * size_of::<PatchRecord>();
+        let needed = bytes_len as u64;
+        // SAFETY: `PatchRecord` is `#[repr(C, align(16))]` of 4 initialized `u32` fields
+        // with zero padding bytes.
+        let raw = unsafe {
+            std::slice::from_raw_parts(batch.records.as_ptr().cast::<u8>(), bytes_len)
+        };
+        let Some(slice) = stage_bytes_into_ring_or_fallback(
+            self.staging.as_ref(),
+            raw,
+            align_of::<PatchRecord>() as u64,
+            &REBAR_RING_STATS,
+        ) else {
+            return match self.staging.as_ref() {
+                Some(ring) if needed > ring.capacity() => Err(RebarAllocError::Oversized {
+                    size: needed,
+                    capacity: ring.capacity(),
+                }),
+                Some(ring) => Err(RebarAllocError::Full {
+                    needed,
+                    available: ring.free_bytes(),
+                }),
+                None => Err(RebarAllocError::Full {
+                    needed,
+                    available: 0,
+                }),
+            };
+        };
+        let capacity = self.staging.as_ref().map_or(needed, RebarRing::capacity);
+        Ok(Some(batch.build_encoded_dispatch(
+            slice.gpu_va,
+            params,
+            capacity,
+        )?))
+    }
+
+    /// Upload-heap fallback for small patch batches when `LARP_REBAR_DESC_RING=1`
+    /// and persistent ReBAR staging is unavailable or low on headroom.
+    fn encode_upload_fallback(
+        &self,
+        host: &crate::host::Host,
+        batch: &PatchBatchEncoder,
+        params: &PatchDispatchParams,
+    ) -> Option<(EncodedPatchDispatch, ID3D12Resource)> {
+        if batch.records.is_empty() {
+            return None;
+        }
+        let bytes_len = batch.records.len() * size_of::<PatchRecord>();
+        let (buf, raw_ptr) = host.upload_buffer(crate::hostmem::Pool::Bind, bytes_len as u64)?;
+        // SAFETY: `PatchRecord` is `#[repr(C, align(16))]` with no padding bytes;
+        // `raw_ptr` spans `bytes_len` bytes of freshly allocated upload memory.
+        let gpu_va = unsafe {
+            std::ptr::copy_nonoverlapping(
+                batch.records.as_ptr().cast::<u8>(),
+                raw_ptr,
+                bytes_len,
+            );
+            buf.GetGPUVirtualAddress()
+        };
+        let encoded = batch
+            .build_encoded_dispatch(gpu_va, params, bytes_len as u64)
+            .ok()?;
+        Some((encoded, buf))
     }
 
     /// Records the single per-submit compute dispatch patching `u0` (and
@@ -1139,6 +1448,7 @@ fn emit_buffer_barriers7(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 fn resolve_indirection_record(
     slot: u32,
@@ -1146,37 +1456,220 @@ fn resolve_indirection_record(
     mapped_phys: Option<u32>,
     epoch: u64,
 ) -> Option<PatchRecord> {
+    resolve_indirection_record_with_meta(slot, virtual_count, mapped_phys, None, 0, epoch)
+}
+
+/// Resolves a dirty virtual indirection slot into a coalesced `PatchRecord`,
+/// optionally attaching the packed `SLOT_META` (`strides`) dword written to
+/// `dst_meta[phys]` in the same compute thread when `mapped_phys` is live.
+#[inline]
+fn resolve_indirection_record_with_meta(
+    slot: u32,
+    virtual_count: u32,
+    mapped_phys: Option<u32>,
+    meta_val: Option<u32>,
+    dst_meta_count: u32,
+    epoch: u64,
+) -> Option<PatchRecord> {
     if slot >= virtual_count {
         return None;
     }
     match mapped_phys {
         Some(phys) if phys <= SRC_INDEX_MASK => {
-            Some(PatchRecord::new_direct(slot, phys, epoch as u32))
+            let rec = PatchRecord::new_direct(slot, phys, epoch as u32);
+            match meta_val {
+                Some(meta) if phys < dst_meta_count => Some(rec.with_meta_at_phys(meta)),
+                _ => Some(rec),
+            }
         }
         _ => Some(PatchRecord::new_null(slot, epoch as u32)),
     }
 }
 
+static PATCHER_HEALTHY: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` when `LARP_GPU_DESC_PATCHER` is enabled, the GPU patcher
+/// pipeline initialized cleanly, and the D3D12 device has not been lost.
+#[inline(always)]
+pub(crate) fn patcher_active_and_healthy() -> bool {
+    super::gpu_desc_patcher_enabled()
+        && PATCHER_HEALTHY.load(Ordering::Acquire)
+        && !crate::host::lost()
+}
+
+/// Ensures the global GPU descriptor patcher is initialized on `host` and
+/// returns whether it is active and healthy.
+pub(crate) fn ensure_patcher_healthy(host: &crate::host::Host) -> bool {
+    if !super::gpu_desc_patcher_enabled() || crate::host::lost() {
+        PATCHER_HEALTHY.store(false, Ordering::Release);
+        return false;
+    }
+    let _ = global_patcher(host);
+    patcher_active_and_healthy()
+}
+
 fn global_patcher(host: &crate::host::Host) -> Option<&'static GpuDescriptorPatcher> {
     static PATCHER: OnceLock<Option<(usize, GpuDescriptorPatcher)>> = OnceLock::new();
     let dev_raw = host.device.as_raw() as usize;
-    let (stored_dev, patcher) = PATCHER
+    let stored = PATCHER
         .get_or_init(|| GpuDescriptorPatcher::new(host).map(|p| (dev_raw, p)))
-        .as_ref()?;
+        .as_ref();
+    let healthy = stored.is_some_and(|(stored_dev, _)| *stored_dev == dev_raw)
+        && !crate::host::lost();
+    PATCHER_HEALTHY.store(healthy, Ordering::Release);
+    let (stored_dev, patcher) = stored?;
     (*stored_dev == dev_raw).then_some(patcher)
 }
 
-/// Drains coalesced dirty `IndirectionTable` slot updates across all active
-/// view heaps, uploads them through the persistent `RebarRing`, and dispatches
-/// `patcher.hlsl` on the command list passed to `open_list7`.
+/// Pending `CopyBufferRegion` full-sync recovery job for one heap whose
+/// `MirrorDirtyRing` overflowed (or whose encoder requested a full resync).
+struct FullSyncJob {
+    dst_ind: ID3D12Resource,
+    ind_bytes: u64,
+    dst_meta: Option<(ID3D12Resource, u64, u64)>, // (buf, src_offset, bytes)
+    src_upload: ID3D12Resource,
+}
+
+fn record_copy_sync7(cmd: &ID3D12GraphicsCommandList7, job: &FullSyncJob) {
+    let pre_sync_before =
+        D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0);
+    let pre_access_before = D3D12_BARRIER_ACCESS(
+        D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+            | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+            | D3D12_BARRIER_ACCESS_COPY_SOURCE.0,
+    );
+    let meta_ref = job.dst_meta.as_ref().map(|(b, _, _)| b);
+    emit_buffer_barriers7(
+        cmd,
+        &job.dst_ind,
+        meta_ref,
+        pre_sync_before,
+        D3D12_BARRIER_SYNC_COPY,
+        pre_access_before,
+        D3D12_BARRIER_ACCESS_COPY_DEST,
+    );
+    // SAFETY: `src_upload` stays retained in `in_flight_uploads` until GPU completion;
+    // offsets and byte lengths are strictly within both source and destination buffers.
+    unsafe {
+        if job.ind_bytes > 0 {
+            cmd.CopyBufferRegion(&job.dst_ind, 0, &job.src_upload, 0, job.ind_bytes);
+        }
+        if let Some((meta_buf, src_off, meta_bytes)) = job.dst_meta.as_ref()
+            && *meta_bytes > 0
+        {
+            cmd.CopyBufferRegion(meta_buf, 0, &job.src_upload, *src_off, *meta_bytes);
+        }
+    }
+    let post_sync_after =
+        D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0);
+    let post_access_after = D3D12_BARRIER_ACCESS(
+        D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_COPY_SOURCE.0,
+    );
+    emit_buffer_barriers7(
+        cmd,
+        &job.dst_ind,
+        meta_ref,
+        D3D12_BARRIER_SYNC_COPY,
+        post_sync_after,
+        D3D12_BARRIER_ACCESS_COPY_DEST,
+        post_access_after,
+    );
+}
+
+fn build_full_sync_job(
+    host: &crate::host::Host,
+    heap: &super::super::host::HostHeap,
+    ind: &super::super::indirection::IndirectionTable,
+    dst_ind: &ID3D12Resource,
+    include_sentinel: bool,
+    sync_meta: bool,
+) -> Option<FullSyncJob> {
+    let ind_slots = if include_sentinel {
+        ind.virtual_count() + 1
+    } else {
+        ind.active_sync_count()
+    };
+    let ind_bytes = u64::from(ind_slots) * 4;
+    let meta_info = if sync_meta {
+        heap.strides_buffer().map(|b| {
+            let count = heap.phys_cap().min(heap.strides_meta_count());
+            (b, count, u64::from(count) * 4)
+        })
+    } else {
+        None
+    };
+    let meta_src_off = (ind_bytes + 255) & !255;
+    let total_bytes = match meta_info.as_ref() {
+        Some((_, _, mb)) if *mb > 0 => meta_src_off + mb,
+        _ => ind_bytes,
+    };
+    if total_bytes == 0 {
+        return None;
+    }
+    let (src_upload, raw_ptr) = host.upload_buffer(crate::hostmem::Pool::Bind, total_bytes)?;
+    if ind_slots > 0 {
+        // SAFETY: `raw_ptr` spans at least `ind_slots` `u32` entries inside freshly allocated upload memory.
+        let dst = unsafe { std::slice::from_raw_parts_mut(raw_ptr.cast::<u32>(), ind_slots as usize) };
+        ind.fill_full_sync_slice(dst, ind_slots.min(ind.virtual_count()));
+    }
+    let dst_meta = if let Some((meta_buf, meta_count, meta_bytes)) = meta_info
+        && meta_bytes > 0
+    {
+        // SAFETY: `raw_ptr + meta_src_off` spans `meta_count` `u32` entries inside `src_upload`.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(
+                raw_ptr.add(meta_src_off as usize).cast::<u32>(),
+                meta_count as usize,
+            )
+        };
+        heap.fill_strides_sync_slice(dst, meta_count);
+        Some((meta_buf.clone(), meta_src_off, meta_bytes))
+    } else {
+        None
+    };
+    Some(FullSyncJob {
+        dst_ind: dst_ind.clone(),
+        ind_bytes,
+        dst_meta,
+        src_upload,
+    })
+}
+
+fn recover_full_sync(
+    host: &crate::host::Host,
+    heap: &super::super::host::HostHeap,
+    ind: &super::super::indirection::IndirectionTable,
+    dst_ind: &ID3D12Resource,
+    include_sentinel: bool,
+    sync_meta: bool,
+    full_syncs: &mut Vec<FullSyncJob>,
+) {
+    if let Some(job) = build_full_sync_job(host, heap, ind, dst_ind, include_sentinel, sync_meta) {
+        full_syncs.push(job);
+    } else {
+        let synced_ind = ind.full_sync_to_mapped();
+        let synced_meta = if sync_meta {
+            heap.full_sync_strides_to_mapped()
+        } else {
+            0
+        };
+        tracing::warn!(
+            synced_ind,
+            synced_meta,
+            "V6-E3 desc patcher: upload_buffer unavailable for overflow full-sync; synced mapped buffers directly"
+        );
+    }
+}
+
+/// Drains coalesced dirty `IndirectionTable` (and, when
+/// `LARP_DESC_PATCHER_SKIP_CPU_MIRROR=1` with UAV-capable `strides`, paired
+/// `SLOT_META`) slot updates across all active view heaps, uploads them through
+/// the persistent `RebarRing`, and dispatches `patcher.hlsl` on the command list
+/// passed to `open_list7`.
 ///
 /// Strictly gated behind `LARP_GPU_DESC_PATCHER=1`: 1 relaxed atomic load when
-/// off, and `open_list7` is never called when zero dirty dispatches are queued.
-/// Note: `IndirectionTable` keeps its CPU `write_volatile` mirror active while
-/// `LARP_GPU_DESC_PATCHER=1` is under A/B evaluation, so `DirtyDrain::Overflow`
-/// safely skips GPU dispatch without risking stale virtual slots.
-/// `strides` (`SLOT_META`) is physical-indexed and non-UAV today, so `dst_meta`
-/// remains unbound (`dst_meta_count == 0`).
+/// off, and `open_list7` is never called when zero dirty dispatches or full-sync
+/// recovery copies are queued.
 pub(crate) fn flush_active_heaps(
     host: &crate::host::Host,
     open_list7: impl FnOnce(&mut dyn FnMut(&ID3D12GraphicsCommandList7)),
@@ -1185,14 +1678,38 @@ pub(crate) fn flush_active_heaps(
         return 0;
     }
     let Some(patcher) = global_patcher(host) else {
+        super::super::host::for_each_view_heap(|heap| {
+            if let Some(ind) = heap.indirection()
+                && ind.skip_cpu_mirror()
+            {
+                ind.set_skip_cpu_mirror(false);
+                let _ = ind.full_sync_to_mapped();
+            }
+            if heap.skip_cpu_strides_mirror() {
+                heap.disable_skip_cpu_strides_mirror();
+                let _ = heap.full_sync_strides_to_mapped();
+            }
+        });
         return 0;
     };
-    patcher.staging().reclaim(crate::host::last_landed_frame());
+    let landed = crate::host::last_landed_frame();
+    if let Some(ring) = patcher.staging() {
+        ring.reclaim(landed);
+    }
+    patcher.reclaim_uploads(landed);
+    let rebar_fallback_on = super::rebar_desc_ring_enabled();
+    let mut fallback_uploads: Vec<ID3D12Resource> = Vec::new();
 
     // Zero-alloc inline slot for the common 0- or 1-view-heap case; drop
     // `SHADER_HEAPS.read()` and `patch_encoder` before opening `PreBatch`.
-    let mut pending_one: Option<(EncodedPatchDispatch, ID3D12Resource)> = None;
-    let mut pending_more: Vec<(EncodedPatchDispatch, ID3D12Resource)> = Vec::new();
+    struct PendingDispatch {
+        encoded: EncodedPatchDispatch,
+        dst_buf: ID3D12Resource,
+        dst_meta: Option<ID3D12Resource>,
+    }
+    let mut pending_one: Option<PendingDispatch> = None;
+    let mut pending_more: Vec<PendingDispatch> = Vec::new();
+    let mut full_syncs: Vec<FullSyncJob> = Vec::new();
     super::super::host::for_each_view_heap(|heap| {
         let Some(ind) = heap.indirection() else {
             return;
@@ -1203,8 +1720,28 @@ pub(crate) fn flush_active_heaps(
         let Some(dst_buf) = ind.buffer() else {
             return;
         };
+        let sync_meta = heap.strides_uav_capable()
+            && heap.strides_buffer().is_some()
+            && heap.skip_cpu_strides_mirror();
+        let meta_count = if sync_meta {
+            heap.phys_cap().min(heap.strides_meta_count())
+        } else {
+            0
+        };
+        let skip_cpu = ind.skip_cpu_mirror();
+        let force_full_sync = ind.take_full_sync();
         let dirty = heap.dirty_ring();
         let mut enc = heap.patch_encoder();
+        if force_full_sync {
+            enc.set_last_epoch(dirty.epoch());
+            tracing::debug!(
+                epoch = enc.last_epoch(),
+                sync_meta,
+                "V6-E3 desc patcher: executing requested full-sync recovery"
+            );
+            recover_full_sync(host, heap, ind, dst_buf, true, sync_meta, &mut full_syncs);
+            return;
+        }
         let prev_epoch = enc.last_epoch();
         if dirty.is_heap_unchanged(prev_epoch) {
             return;
@@ -1212,15 +1749,37 @@ pub(crate) fn flush_active_heaps(
         enc.begin();
         let virtual_count = ind.virtual_count();
         let drain = enc.drain_ring(dirty, |slot, epoch| {
-            resolve_indirection_record(slot, virtual_count, ind.lookup(slot), epoch)
+            let mapped = ind.lookup(slot);
+            let meta = if sync_meta {
+                mapped.and_then(|phys| heap.strides_held_value(phys))
+            } else {
+                None
+            };
+            resolve_indirection_record_with_meta(
+                slot,
+                virtual_count,
+                mapped,
+                meta,
+                meta_count,
+                epoch,
+            )
         });
         match drain {
             DirtyDrain::Unchanged => return,
             DirtyDrain::Overflow { current_epoch } => {
-                tracing::debug!(
-                    current_epoch,
-                    "V6-E3 desc patcher: dirty ring overflow; relying on CPU IndirectionTable mirror"
-                );
+                if skip_cpu || sync_meta {
+                    tracing::debug!(
+                        current_epoch,
+                        sync_meta,
+                        "V6-E3 desc patcher: dirty ring overflow with CPU mirror skipped; scheduling atomic full-sync upload"
+                    );
+                    recover_full_sync(host, heap, ind, dst_buf, false, sync_meta, &mut full_syncs);
+                } else {
+                    tracing::debug!(
+                        current_epoch,
+                        "V6-E3 desc patcher: dirty ring overflow; relying on CPU IndirectionTable mirror"
+                    );
+                }
                 return;
             }
             DirtyDrain::Exact { .. } => {}
@@ -1228,16 +1787,31 @@ pub(crate) fn flush_active_heaps(
         if enc.is_empty() {
             return;
         }
+        if sync_meta && enc.has_meta_slot_conflict() {
+            tracing::debug!(
+                "V6-E3 desc patcher: concurrent physical SLOT_META conflict detected; escalating to full-sync"
+            );
+            recover_full_sync(host, heap, ind, dst_buf, false, sync_meta, &mut full_syncs);
+            return;
+        }
         let params = PatchDispatchParams {
             dst_table_count: virtual_count,
             null_phys_slot: ind.title_null(),
             src_table_count: 0,
-            dst_meta_count: 0,
+            dst_meta_count: meta_count,
             dispatch_flags: 0,
         };
         match patcher.encode(&enc, &params) {
             Ok(Some(encoded)) => {
-                let item = (encoded, dst_buf.clone());
+                let item = PendingDispatch {
+                    encoded,
+                    dst_buf: dst_buf.clone(),
+                    dst_meta: if sync_meta {
+                        heap.strides_buffer().cloned()
+                    } else {
+                        None
+                    },
+                };
                 if pending_one.is_none() {
                     pending_one = Some(item);
                 } else {
@@ -1246,35 +1820,94 @@ pub(crate) fn flush_active_heaps(
             }
             Ok(None) => {}
             Err(err) => {
-                enc.set_last_epoch(prev_epoch);
-                tracing::debug!(
-                    ?err,
-                    "V6-E3 desc patcher: ReBAR staging unavailable; deferring batch"
-                );
+                if rebar_fallback_on
+                    && let Some((encoded, upload_buf)) =
+                        patcher.encode_upload_fallback(host, &enc, &params)
+                {
+                    let stats = REBAR_RING_STATS.snapshot(patcher.staging());
+                    tracing::debug!(
+                        ?err,
+                        ring_capacity = stats.ring_capacity,
+                        ring_free = stats.ring_free_bytes,
+                        fallback_low_headroom = stats.fallback_low_headroom,
+                        fallback_unavailable = stats.fallback_unavailable,
+                        "V6-E3 desc patcher: staged batch via upload-heap fallback"
+                    );
+                    fallback_uploads.push(upload_buf);
+                    let item = PendingDispatch {
+                        encoded,
+                        dst_buf: dst_buf.clone(),
+                        dst_meta: if sync_meta {
+                            heap.strides_buffer().cloned()
+                        } else {
+                            None
+                        },
+                    };
+                    if pending_one.is_none() {
+                        pending_one = Some(item);
+                    } else {
+                        pending_more.push(item);
+                    }
+                } else if skip_cpu || sync_meta {
+                    tracing::debug!(
+                        ?err,
+                        "V6-E3 desc patcher: ReBAR staging full with CPU mirror skipped; escalating to full-sync"
+                    );
+                    recover_full_sync(host, heap, ind, dst_buf, false, sync_meta, &mut full_syncs);
+                } else {
+                    enc.set_last_epoch(prev_epoch);
+                    tracing::debug!(
+                        ?err,
+                        "V6-E3 desc patcher: ReBAR staging unavailable; deferring batch"
+                    );
+                }
             }
         }
     });
 
-    if pending_one.is_none() {
+    if pending_one.is_none() && full_syncs.is_empty() {
         return 0;
     }
     let mut dispatched = 0u32;
     if !crate::host::lost() {
         open_list7(&mut |list7| {
-            if let Some((encoded, dst_buf)) = pending_one.as_ref() {
-                patcher.record_dispatch7(list7, encoded, dst_buf, None, None);
+            for job in &full_syncs {
+                record_copy_sync7(list7, job);
                 dispatched += 1;
             }
-            for (encoded, dst_buf) in &pending_more {
-                patcher.record_dispatch7(list7, encoded, dst_buf, None, None);
+            if let Some(item) = pending_one.as_ref() {
+                patcher.record_dispatch7(
+                    list7,
+                    &item.encoded,
+                    &item.dst_buf,
+                    None,
+                    item.dst_meta.as_ref(),
+                );
+                dispatched += 1;
+            }
+            for item in &pending_more {
+                patcher.record_dispatch7(
+                    list7,
+                    &item.encoded,
+                    &item.dst_buf,
+                    None,
+                    item.dst_meta.as_ref(),
+                );
                 dispatched += 1;
             }
         });
     }
     // Commit even if device loss raced mid-flush so ring accounting stays exact.
-    patcher
-        .staging()
-        .commit_fence(crate::frame::current().saturating_add(1));
+    let commit_fence = crate::frame::current().saturating_add(1);
+    if let Some(ring) = patcher.staging() {
+        ring.commit_fence(commit_fence);
+    }
+    for buf in fallback_uploads {
+        patcher.retain_upload(commit_fence, buf);
+    }
+    for job in full_syncs {
+        patcher.retain_upload(commit_fence, job.src_upload);
+    }
     dispatched
 }
 
@@ -1572,5 +2205,184 @@ mod tests {
         assert_ne!(post_sa.0 & D3D12_BARRIER_SYNC_ALL_SHADING.0, 0);
         assert_ne!(post_sa.0 & D3D12_BARRIER_SYNC_COPY.0, 0);
         assert_ne!(post_aa.0 & D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0, 0);
+    }
+
+    #[test]
+    fn slot_meta_uav_entry_packing_and_coalescing() {
+        // Pack realistic SLOT_META bits: stride=16 | shift=1 (4 B) | integer bit.
+        let meta = 16u32 | (1u32 << 27) | (1u32 << 31);
+        let rec = resolve_indirection_record_with_meta(
+            1200,
+            2048,
+            Some(42),
+            Some(meta),
+            512,
+            7,
+        )
+        .unwrap();
+        assert_eq!(rec.dst_slot, 1200);
+        assert_eq!(rec.src_or_phys(), 42);
+        assert_eq!(rec.flags(), PATCH_FLAG_WRITE_META | PATCH_FLAG_META_AT_PHYS);
+        assert_eq!(rec.meta, meta);
+        assert_eq!(rec.epoch_lo, 7);
+
+        // Out-of-bounds phys meta_count omits the meta flag but still writes indirection.
+        let oob_meta = resolve_indirection_record_with_meta(
+            1201,
+            2048,
+            Some(600),
+            Some(meta),
+            512,
+            8,
+        )
+        .unwrap();
+        assert_eq!(oob_meta.flags(), PATCH_FLAG_NONE);
+        assert_eq!(oob_meta.src_or_phys(), 600);
+
+        // Unmapped virtual slot emits SET_NULL without META flags so title_null meta stays 0.
+        let nulled = resolve_indirection_record_with_meta(
+            1202,
+            2048,
+            None,
+            Some(meta),
+            512,
+            9,
+        )
+        .unwrap();
+        assert_eq!(nulled.flags(), PATCH_FLAG_SET_NULL);
+
+        // Coalescing SET_NULL over a pending META_AT_PHYS write must drop the meta write.
+        let mut enc = PatchBatchEncoder::new();
+        enc.begin();
+        enc.push(rec);
+        enc.push(PatchRecord::new_null(1200, 10));
+        assert_eq!(enc.records().len(), 1);
+        assert_eq!(enc.records()[0].flags(), PATCH_FLAG_SET_NULL);
+        assert!(!enc.has_meta_slot_conflict());
+
+        // Direct meta-only update at physical slot >= dst_table_count encodes cleanly.
+        let dyn_meta = PatchRecord::new_meta_only_at_phys(770_700, meta, 11);
+        assert_eq!(dyn_meta.dst_slot, 770_700);
+        assert_eq!(dyn_meta.src_or_phys(), 770_700);
+        assert_eq!(
+            dyn_meta.flags(),
+            PATCH_FLAG_META_ONLY | PATCH_FLAG_WRITE_META | PATCH_FLAG_META_AT_PHYS
+        );
+        assert_eq!(dyn_meta.meta, meta);
+
+        // Conflict detector flags duplicate writes to the same physical meta slot.
+        enc.begin();
+        enc.push(PatchRecord::new_direct(10, 42, 12).with_meta_at_phys(1));
+        enc.push(PatchRecord::new_direct(11, 43, 12).with_meta_at_phys(2));
+        assert!(!enc.has_meta_slot_conflict());
+        enc.push(PatchRecord::new_direct(12, 42, 13).with_meta_at_phys(3));
+        assert!(enc.has_meta_slot_conflict());
+    }
+
+    #[test]
+    fn rebar_ring_headroom_wrap_around_and_upload_fallback() {
+        let stats = RebarRingStats::default();
+        let bytes64 = [0xABu8; 64];
+        let bytes96 = [0xCDu8; 96];
+
+        // Unavailable ring cleanly reports fallback telemetry.
+        assert!(stage_bytes_into_ring_or_fallback(None, &bytes64, 16, &stats).is_none());
+        let snap0 = stats.snapshot(None);
+        assert_eq!(snap0.fallback_unavailable, 1);
+        assert_eq!(snap0.ring_capacity, 0);
+        assert_eq!(snap0.ring_free_bytes, 0);
+
+        // Happy path stages into persistent mock ring and updates free_bytes/capacity.
+        let ring = RebarRing::new_mock(256, 0x20_0000).unwrap();
+        assert_eq!(ring.capacity(), 256);
+        assert_eq!(ring.free_bytes(), 256);
+        assert!(ring.has_headroom(96, 16));
+        let s0 = stage_bytes_into_ring_or_fallback(Some(&ring), &bytes96, 16, &stats).unwrap();
+        assert_eq!(s0.offset, 0);
+        ring.commit_fence(1);
+        let s1 = stage_bytes_into_ring_or_fallback(Some(&ring), &bytes96, 16, &stats).unwrap();
+        assert_eq!(s1.offset, 96);
+        ring.commit_fence(2);
+
+        // 64B tail space remains (192..256), so 96B wraps; tail is 0 so wrap must fail!
+        assert_eq!(ring.free_bytes(), 64);
+        assert!(!ring.has_headroom(96, 16));
+        assert!(stage_bytes_into_ring_or_fallback(Some(&ring), &bytes96, 16, &stats).is_none());
+
+        // Reclaim fence 1 frees [0..96), enabling contiguous wrap to offset 0!
+        assert_eq!(ring.reclaim(1), 96);
+        assert_eq!(ring.free_bytes(), 160);
+        assert!(ring.has_headroom(96, 16));
+        let s2 = stage_bytes_into_ring_or_fallback(Some(&ring), &bytes96, 16, &stats).unwrap();
+        assert_eq!(s2.offset, 0);
+        ring.commit_fence(3);
+
+        // Now free_bytes() == 64 (gap [96..192) is blocked by tail=96!), wait: 256 - (256+96 - 96) = 0!
+        assert!(!ring.has_headroom(64, 16));
+        assert!(stage_bytes_into_ring_or_fallback(Some(&ring), &bytes64, 16, &stats).is_none());
+
+        let snap = stats.snapshot(Some(&ring));
+        assert_eq!(snap.staged_allocs, 3);
+        assert_eq!(snap.staged_bytes, 288);
+        assert_eq!(snap.fallback_low_headroom, 2);
+        assert_eq!(snap.fallback_unavailable, 1);
+        assert_eq!(snap.ring_capacity, 256);
+        assert_eq!(snap.ring_free_bytes, 0);
+
+        // Oversized batch returns RebarAllocError::Oversized with exact capacity.
+        let mut enc = PatchBatchEncoder::new();
+        enc.begin();
+        for i in 0..20u32 {
+            enc.push(PatchRecord::new_direct(i, i, 1));
+        }
+        let params = PatchDispatchParams {
+            dst_table_count: 1024,
+            null_phys_slot: 770_622,
+            src_table_count: 0,
+            dst_meta_count: 0,
+            dispatch_flags: 0,
+        };
+        assert!(matches!(
+            enc.encode_into_ring(&ring, &params),
+            Err(RebarAllocError::Oversized {
+                size: 320,
+                capacity: 256
+            })
+        ));
+    }
+
+    #[test]
+    fn dirty_ring_overflow_triggers_full_sync_recovery() {
+        let ind = crate::descriptor::indirection::IndirectionTable::new_mock(256, 32, 770_622);
+        ind.set_skip_cpu_mirror_for_test(true);
+        let ring = MirrorDirtyRing::new();
+        let mut enc = PatchBatchEncoder::new();
+
+        let (p0, _) = ind.alloc_phys(3).unwrap();
+        let (p1, _) = ind.alloc_phys(17).unwrap();
+        ind.publish(3, p0);
+        ring.record_dirty(3);
+        ind.publish(17, p1);
+        ring.record_dirty(17);
+        // Simulate overflow past RING_LEN while CPU mirror writes were skipped.
+        for i in 0..(super::super::RING_LEN as u32 + 32) {
+            ring.record_dirty(i & 0x7F);
+        }
+        enc.begin();
+        let drain = enc.drain_ring(&ring, |slot, epoch| {
+            resolve_indirection_record(slot, ind.virtual_count(), ind.lookup(slot), epoch)
+        });
+        assert!(matches!(drain, DirtyDrain::Overflow { .. }));
+        assert!(enc.overflowed());
+        ind.request_full_sync();
+        assert!(ind.take_full_sync());
+        assert_eq!(ind.full_sync_to_mapped(), 18);
+
+        let mut synced = vec![0u32; 257];
+        ind.fill_full_sync_slice(&mut synced, ind.active_sync_count());
+        assert_eq!(synced[3], p0);
+        assert_eq!(synced[17], p1);
+        assert_eq!(synced[0], 770_622);
+        assert_eq!(synced[256], 770_622);
     }
 }
