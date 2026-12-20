@@ -1634,20 +1634,248 @@ impl UniformJoins {
     }
 }
 
+// DXIL gives a packed pixel input register one interpolation mode.
+// After all reads are known, an unused float field can follow the live
+// channels without changing how any channel is evaluated (`02-larpcity #312`, `#276`).
+pub(super) fn match_unused_interpolation(inputs: &mut [SigElement]) {
+    for i in 0..inputs.len() {
+        let e = &inputs[i];
+        if e.usage != 0 || e.kind != 0 || e.comp != 9 || e.row.is_none() || e.interp == 0 {
+            continue;
+        }
+        let mut live = inputs.iter().filter(|v| v.row == e.row && v.usage != 0);
+        let Some(first) = live.next() else { continue };
+        let mode = first.interp;
+        if first.kind == 0
+            && first.comp == 9
+            && mode != 0
+            && live.all(|v| v.kind == 0 && v.comp == 9 && v.interp == mode)
+        {
+            inputs[i].interp = mode;
+        }
+    }
+}
+
+/// `RootType::Other` code of a fixed, 32-byte-aligned view-table list word placed directly in
+/// user data (`02-larpcity #324`, `LARP_USER_TABLE_WORDS`, requires `LARP_USER_DATA_DENSE`).
+/// Kept in `lower.rs` and re-exported from `emit::USER_TABLE_WORD` until Wave D merge moves it
+/// into `emit/shader.rs` below `USER_REFLECTIONS` (`0x10b`).
+pub const USER_TABLE_WORD: u32 = 0x110;
+
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let details = super::by_hash::current_lowering();
     if details.reflections.is_none() {
-        return lower_once(parts);
+        return lower_with_word_cap(parts);
     }
     // `LARP_REFLECTION_QUALITY`: if a reflection transform fails to lower, fall back to title code.
-    lower_once(parts).or_else(|_| {
+    lower_with_word_cap(parts).or_else(|_| {
         super::by_hash::refuse_reflections(super::by_hash::current_hash());
         let _as_title = super::by_hash::enter_lowering(super::by_hash::Lowering {
             reflections: None,
             ..details
         });
-        lower_once(parts)
+        lower_with_word_cap(parts)
     })
+}
+
+fn lower_with_word_cap(parts: &Parts) -> Result<Lowered, ShaderError> {
+    let lowered = lower_once(parts);
+    // Keep list words under the stage's cap (within ButterCreme's 64-DWORD `GlobalGfx` budget).
+    // A program that exceeds its cap is lowered again with only the words that leave room for
+    // its other user data plus the reclaimed table bases, then without words if that still passes.
+    if user_table_words()
+        && let Ok(l) = &lowered
+        && rounded_user_dwords(l) > user_words_cap(parts.native.stage)
+        && l.user_data.iter().any(is_table_word)
+    {
+        let words = l.user_data.iter().filter(|u| is_table_word(u)).count() as u32;
+        let tables = l
+            .user_data
+            .iter()
+            .filter(|u| is_table_word(u))
+            .map(|u| u.slot)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len() as u32;
+        let others = l.user_data.len() as u32 - words;
+        let budget = user_words_cap(parts.native.stage).saturating_sub(others + tables);
+        if budget > 0 {
+            let again = {
+                let _reset = ResetWords::with_budget(budget);
+                lower_once(parts)
+            };
+            if again
+                .as_ref()
+                .is_ok_and(|l| rounded_user_dwords(l) <= user_words_cap(parts.native.stage))
+            {
+                return again;
+            }
+        }
+        let _reset = ResetWords::without_words();
+        return lower_once(parts);
+    }
+    lowered
+}
+
+/// Drop guard restoring [`WORD_BUDGET`] / [`TABLE_WORDS_OFF`] across retry lowerings,
+/// including when lowering panics (`02-larpcity #324`).
+struct ResetWords {
+    budget: Option<u32>,
+    off: bool,
+}
+
+impl ResetWords {
+    fn with_budget(budget: u32) -> Self {
+        Self {
+            budget: WORD_BUDGET.replace(Some(budget)),
+            off: TABLE_WORDS_OFF.get(),
+        }
+    }
+
+    fn without_words() -> Self {
+        Self {
+            budget: WORD_BUDGET.get(),
+            off: TABLE_WORDS_OFF.replace(true),
+        }
+    }
+}
+
+impl Drop for ResetWords {
+    fn drop(&mut self) {
+        WORD_BUDGET.set(self.budget);
+        TABLE_WORDS_OFF.set(self.off);
+    }
+}
+
+fn is_table_word(u: &UserData) -> bool {
+    u.root == RootType::Other(USER_TABLE_WORD)
+}
+
+fn rounded_user_dwords(l: &Lowered) -> u32 {
+    l.user_data
+        .iter()
+        .map(|u| u.index + 1)
+        .max()
+        .unwrap_or(0)
+        .next_multiple_of(4)
+}
+
+fn parse_switch_on_os(raw: Option<&std::ffi::OsStr>) -> bool {
+    raw.and_then(|v| v.to_str()).is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+    })
+}
+
+pub(super) fn parse_switch_on(name: &str) -> bool {
+    parse_switch_on_os(std::env::var_os(name).as_deref())
+}
+
+pub(super) fn parse_switch_default_on_val(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+pub(super) fn parse_switch_default_on(name: &str) -> bool {
+    parse_switch_default_on_val(std::env::var(name).ok().as_deref())
+}
+
+/// Pure `(dense, list_words)` answer for `LARP_USER_DATA_DENSE` and `LARP_USER_TABLE_WORDS`
+/// (`02-larpcity #324`, default `(false, false)` until `larp-gpu` coordinates host fills,
+/// `shader_replace`, `shader_cache`, and `GlobalGfx` `VS_MAX_UD`/`PS_MAX_UD`).
+pub fn user_data_layout_in(
+    dense: Option<&std::ffi::OsStr>,
+    words: Option<&std::ffi::OsStr>,
+) -> (bool, bool) {
+    let dense = parse_switch_on_os(dense);
+    let words = parse_switch_on_os(words);
+    (dense, dense && words)
+}
+
+/// Process-wide `(dense, list_words)` layout (ignores [`with_console_layout`] so shader cache
+/// keys computed while translating a replacement still describe the process layout).
+pub fn user_data_layout() -> (bool, bool) {
+    static LAYOUT: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *LAYOUT.get_or_init(|| {
+        user_data_layout_in(
+            std::env::var_os("LARP_USER_DATA_DENSE").as_deref(),
+            std::env::var_os("LARP_USER_TABLE_WORDS").as_deref(),
+        )
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_USER_DATA_DENSE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_USER_TABLE_WORDS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    static CONSOLE_LAYOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TABLE_WORDS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static WORD_BUDGET: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    static LIST_READS: std::cell::RefCell<[u32; 3]> = const { std::cell::RefCell::new([0; 3]) };
+}
+
+#[derive(Clone, Copy)]
+enum ListRead {
+    Fixed,
+    Computed,
+    Unaligned,
+}
+
+/// View-table entry reads lowered on this thread since the last call: `[fixed, computed, unaligned]`.
+pub fn take_list_reads() -> [u32; 3] {
+    LIST_READS.with_borrow_mut(std::mem::take)
+}
+
+/// Whether root constants pack only the user-data dwords read (`LARP_USER_DATA_DENSE`, default OFF).
+pub fn user_data_dense() -> bool {
+    if CONSOLE_LAYOUT.get() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_USER_DATA_DENSE.get() {
+        return on;
+    }
+    user_data_layout().0
+}
+
+/// Whether fixed 32-byte-aligned view-table list words move into root constants
+/// (`LARP_USER_TABLE_WORDS`, requires `LARP_USER_DATA_DENSE`, default OFF).
+pub fn user_table_words() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_USER_TABLE_WORDS.get() {
+        return on && user_data_dense();
+    }
+    user_data_layout().1 && user_data_dense()
+}
+
+/// Whether any active layout switch moves user data off the console's indices.
+pub fn moves_user_data() -> bool {
+    user_data_dense() || user_table_words()
+}
+
+/// Runs `f` with the console user-data layout (for `shader_replace` entries that index console slots).
+pub fn with_console_layout<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CONSOLE_LAYOUT.set(self.0);
+        }
+    }
+    let _reset = Reset(CONSOLE_LAYOUT.replace(true));
+    f()
+}
+
+/// Stage cap on packed user-data DWORDs with `LARP_USER_TABLE_WORDS`: keeps `Vs/Ms + Ps <= 40`
+/// (reclaiming 8 DWORDs inside ButterCreme's 64-DWORD `GlobalGfx` root signature once
+/// `pipeline/host.rs` aligns `VS_MAX_UD`/`PS_MAX_UD` with these caps) and `Cs <= 24`.
+pub fn user_words_cap(stage: HwStage) -> u32 {
+    match stage {
+        HwStage::Cs => 24,
+        HwStage::Ps | HwStage::Ms => 20,
+        _ => 16,
+    }
 }
 
 fn lower_once(parts: &Parts) -> Result<Lowered, ShaderError> {
@@ -1671,18 +1899,6 @@ fn lower_once(parts: &Parts) -> Result<Lowered, ShaderError> {
         }
     }
     exact
-}
-
-fn parse_switch_on(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
-    })
-}
-
-fn parse_switch_default_on(name: &str) -> bool {
-    !std::env::var(name).is_ok_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-    })
 }
 
 /// `LARP_ROOT_VIEWS` (default ON in Wave C, `=0` disables): promote fixed-offset static
@@ -2344,6 +2560,8 @@ pub(super) struct Lower<'a> {
     params: &'a FxHashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
+    /// Under [`user_data_dense`]: pre-dense user-data index -> packed root-constant dword.
+    user_dense: BTreeMap<u32, u32>,
     /// Table places the code moves halves through
     /// ([`super::HostShader::half_views`]), as lowered so far, and the
     /// accesses lowered so.
@@ -2624,6 +2842,12 @@ pub(super) struct Lower<'a> {
     /// Post-divergent-loop LDS-backed reduction/scan scratch `(base_dword, width, per_block)`
     /// (`57-larp-more-better` `5c6340c`, W11D-4a).
     pub(super) scan: Option<(u32, u32, Vec<bool>)>,
+    /// Guest LDS dword allocation before translator wave-exchange scratch (`18-larpcity-neo #164`).
+    guest_lds_words: Option<u32>,
+    /// Pre-lowering scalar-pressure predicate matching `opt.rs:2972` `OptProfile::Auto` tiers
+    /// so `half_unpack_block_local` activates on high-pressure `Auto` shaders without pinning
+    /// `OptProfile::AggressiveSinkRematWide` in `by_hash/profiles.rs` (V6-D3).
+    high_scalar_pressure: bool,
     /// Title LDS dword count paired with `GroupId`-derived IR values for OOB LDS clamping
     /// (`57-larp-more-better` `5c6340c`, W11D-4b).
     bounds: Option<(u32, HashSet<Value>)>,
@@ -3432,35 +3656,48 @@ pub(super) fn after_own_loops(st: &Structured) -> Option<Vec<bool>> {
     Some(after)
 }
 
-/// Fixed-point taint of IR values derived from `Input::GroupId(_)` through scalar/vector ALU
-/// and phis, used to clamp out-of-bounds group-indexed LDS accesses (`57-larp-more-better` `5c6340c`).
-pub(super) fn group_derived(p: &Program, io: &crate::io::Io) -> HashSet<Value> {
-    let mut found: HashSet<Value> = io
-        .inputs
-        .iter()
-        .filter(|(_, i)| matches!(i, crate::io::Input::GroupId(_)))
-        .map(|&(v, _)| v)
-        .collect();
+/// Def-use worklist taint of IR values derived from `Input::GroupId(_)` through scalar/vector
+/// ALU and phis, used to clamp out-of-bounds group-indexed LDS accesses (`57-larp-more-better`
+/// `5c6340c`, `18-larpcity-neo #164`). `EXEC` is control, not data.
+pub(super) fn group_derived(
+    p: &Program,
+    io: &crate::io::Io,
+    phi_at: &FxHashMap<Value, (usize, usize)>,
+    readers: &Readers,
+) -> HashSet<Value> {
+    let mut found = HashSet::new();
+    let mut work = Vec::new();
+    for &(v, ref input) in &io.inputs {
+        if matches!(input, crate::io::Input::GroupId(_)) && found.insert(v) {
+            work.push(v);
+        }
+    }
     let mask = |r: Reg| matches!(r, Reg::S(EXEC) | Reg::S(127));
-    let mut before = 0;
-    while !found.is_empty() && found.len() != before {
-        before = found.len();
-        for blk in &p.blocks {
-            for phi in &blk.phis {
-                if phi.args.iter().any(|a| found.contains(a)) {
-                    found.insert(phi.value);
+    while let Some(v) = work.pop() {
+        if let Some(phis) = readers.phis.get(&v) {
+            for &dst in phis {
+                if let Some(&(b, i)) = phi_at.get(&dst)
+                    && !mask(p.blocks[b].phis[i].reg)
+                    && found.insert(dst)
+                {
+                    work.push(dst);
                 }
             }
-            for inst in &blk.insts {
-                if matches!(inst.fields, Fields::Sop { .. } | Fields::Valu(_))
-                    && inst.reads.iter().any(|&(r, v)| !mask(r) && found.contains(&v))
-                {
-                    found.extend(
-                        inst.writes
-                            .iter()
-                            .filter(|&&(r, _)| !mask(r))
-                            .map(|&(_, v)| v),
-                    );
+        }
+        let Some(sites) = readers.insts.get(&v) else {
+            continue;
+        };
+        for &(b, i) in sites {
+            let inst = &p.blocks[b].insts[i];
+            if !matches!(inst.fields, Fields::Sop { .. } | Fields::Valu(_)) {
+                continue;
+            }
+            if !inst.reads.iter().any(|&(r, rv)| rv == v && !mask(r)) {
+                continue;
+            }
+            for &(reg, dst) in &inst.writes {
+                if !mask(reg) && found.insert(dst) {
+                    work.push(dst);
                 }
             }
         }
@@ -7793,15 +8030,44 @@ pub fn packed_t252_enabled() -> bool {
 }
 
 /// Phase 20C: dedicated single-use non-loop LDS banks for wave64-on-wave32 `exchange_halves`
-/// and `gone_site` (`LARP_PINGPONG_EXCHANGE`, default ON), eliminating 50% of `group_sync`
-/// barriers outside loops.
+/// and `gone_site` (`LARP_PINGPONG_EXCHANGE=0|1|auto`, default `auto` -> ON), eliminating 50% of
+/// `group_sync` barriers outside loops.
+///
+/// Audit notes (V6-D1):
+/// - Bank indexing in `exchange_bank_pair` (`pair0 + next * stride`, `stride = 2 * exchange_lanes * waves`)
+///   and `gone_site` (`own0 + next * stride`, `stride = group.div_ceil(32)`) is disjoint across waves,
+///   banks, guest LDS, `batch_slots`, `halves`, `scan`, and `alloc_exchange_slot`, and single-use banks
+///   are gated on `!in_loop[ir_b]` (Tarjan SCC). `flush_active_exchanges` (`batch.len() == 1`) falls back
+///   conservatively to `single_use = false` when `at` is not yet mapped to an IR block.
+/// - Note for A/B (`CS_IrradianceCache_Shade` & NVIDIA Wave32 reflection ghosting): `exchange_pp`
+///   currently reserves up to 16 extra banks (<= 256 dwords / 1 KiB) unconditionally even with 0
+///   non-loop exchange sites (unlike `gone_pp`, which counts `non_loop_ask`). Use
+///   `LARP_PINGPONG_EXCHANGE=0` vs `1` to isolate occupancy vs barrier-elimination effects.
 pub fn pingpong_exchange_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        !std::env::var("LARP_PINGPONG_EXCHANGE")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+        pingpong_exchange_from(std::env::var("LARP_PINGPONG_EXCHANGE").ok().as_deref())
     })
+}
+
+fn pingpong_exchange_from(raw: Option<&str>) -> bool {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("auto") | Some("") | None | Some(_) => true,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pingpong_exchange_override_parses_0_1_auto() {
+    for off in ["0", "off", "OFF", "false", "no", " 0 "] {
+        assert!(!pingpong_exchange_from(Some(off)), "expected off for {off:?}");
+    }
+    for on in ["1", "on", "ON", "true", "yes", "auto", "AUTO", "", " 1 "] {
+        assert!(pingpong_exchange_from(Some(on)), "expected on for {on:?}");
+    }
+    assert!(pingpong_exchange_from(None));
 }
 
 #[cfg(test)]
@@ -8803,6 +9069,7 @@ impl<'a> Lower<'a> {
         let mut gone_slot: Option<u32> = None;
         let mut gone_pp: (u32, u32, u32) = (1, 1, 0);
         let mut scan: Option<(u32, u32, Vec<bool>)> = None;
+        let mut guest_lds_words: Option<u32> = None;
         let mut bounds: Option<(u32, HashSet<Value>)> = None;
         let in_loop = &shared.in_loop[..];
         if let StageIo::Cs(cs) = x.native.io {
@@ -8812,7 +9079,8 @@ impl<'a> Lower<'a> {
             if let Some(own) = super::by_hash::current_lowering().own_barriers {
                 s.lds_dwords = s.lds_dwords.min(own);
             }
-            let derived = group_derived(p, x.io);
+            guest_lds_words = Some(s.lds_dwords);
+            let derived = group_derived(p, x.io, &shared.phi_at, &shared.readers);
             if !derived.is_empty() && s.lds_dwords > 0 {
                 bounds = Some((s.lds_dwords, derived));
             }
@@ -9235,6 +9503,27 @@ impl<'a> Lower<'a> {
             alike = super::alike::find(p, x.st, &x.res.waterfall.reads);
         }
         let has_class_check = shared.has_class_check;
+        let vgprs = usize::from(x.native.vgprs);
+        let lds_bytes = s.lds_dwords.saturating_mul(4);
+        let max_loop_vphis = if (80..84).contains(&vgprs)
+            && super::by_hash::current_opt_profile() == super::by_hash::OptProfile::Auto
+        {
+            let loop_blocks = compute_in_loop_blocks(p);
+            (0..p.blocks.len())
+                .filter(|&b| loop_blocks[b])
+                .map(|b| {
+                    p.blocks[b]
+                        .phis
+                        .iter()
+                        .filter(|phi| matches!(phi.reg, Reg::V(_)))
+                        .count()
+                })
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let high_scalar_pressure = ir_high_scalar_pressure(vgprs, lds_bytes, max_loop_vphis);
         Lower {
             s,
             x,
@@ -9261,6 +9550,7 @@ impl<'a> Lower<'a> {
             params: &shared.params,
             user_data: None,
             user_reads: BTreeMap::new(),
+            user_dense: BTreeMap::new(),
             half_views: Default::default(),
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
@@ -9402,6 +9692,8 @@ impl<'a> Lower<'a> {
             gone_slot,
             gone_own: None,
             scan,
+            guest_lds_words,
+            high_scalar_pressure,
             bounds,
             span: None,
             live_guards: HashMap::new(),
@@ -10682,7 +10974,14 @@ impl<'a> Lower<'a> {
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
-        let user_data = self.user_reads.values().copied().collect();
+        let user_data = self
+            .user_reads
+            .values()
+            .map(|u| UserData {
+                index: self.user_dense.get(&u.index).copied().unwrap_or(u.index),
+                ..*u
+            })
+            .collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs: Vec<u8> = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs: Vec<u8> = self.s.root_srvs.iter().map(|r| r.0).collect();
@@ -10703,6 +11002,9 @@ impl<'a> Lower<'a> {
         let mut store_provenance = super::StoreProvenance::no_stores();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
+            if self.x.native.stage == HwStage::Ps {
+                match_unused_interpolation(&mut self.s.inputs);
+            }
             self.s
                 .finish_stage_with_stores(&mut store_provenance)
                 .map_err(|why| unsupported(0, why))?
@@ -11192,6 +11494,13 @@ impl<'a> Lower<'a> {
 
     /// User-data dword `index`, loaded in the entry block.
     fn user_at(&mut self, index: u32) -> V {
+        // Densely laid (`LARP_USER_DATA_DENSE`): pack read dwords in first-read order.
+        let index = if user_data_dense() {
+            let next = self.user_dense.len() as u32;
+            *self.user_dense.entry(index).or_insert(next)
+        } else {
+            index
+        };
         self.s.user_data = self.s.user_data.max(index + 1);
         let h = match self.user_data {
             Some(h) => h,
@@ -15471,7 +15780,7 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
         }
-        if self.s.lds_dwords == 0 {
+        if self.guest_lds_words.unwrap_or(self.s.lds_dwords) == 0 {
             return Err("LDS the program does not allocate");
         }
         let a = self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0];
@@ -15505,7 +15814,11 @@ impl<'a> Lower<'a> {
             }
             let inside = title.map(|t| {
                 let (k, z) = (l.s.m.i32(t), l.s.m.i32(0));
-                let inside = l.s.m.cmp(c, pred::IULT, index, k);
+                let mut inside = l.s.m.cmp(c, pred::IULT, index, k);
+                if bytes != 0 {
+                    let ok = l.s.m.cmp(c, pred::IUGE, at, a);
+                    inside = l.s.m.bin(c, Bin::And, inside, ok);
+                }
                 index = l.s.m.select(c, inside, index, z);
                 inside
             });
@@ -19184,6 +19497,41 @@ impl<'a> Lower<'a> {
             Some(root @ (RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => root,
             _ => return Err("a descriptor outside the heaps"),
         };
+        if root == RootType::Table && !sampler {
+            let why = if a.dynamic.is_some() {
+                ListRead::Computed
+            } else if a.offset.checked_add(4 * u32::from(first)).is_none_or(|t| t & 31 != 0) {
+                ListRead::Unaligned
+            } else {
+                ListRead::Fixed
+            };
+            LIST_READS.with_borrow_mut(|c| c[why as usize] += 1);
+        }
+        // A view table's fixed 32-byte-aligned entry: read its list word directly from root
+        // constants (`LARP_USER_TABLE_WORDS`) when within `WORD_BUDGET` (`02-larpcity #324`).
+        if root == RootType::Table
+            && !sampler
+            && a.dynamic.is_none()
+            && user_table_words()
+            && !TABLE_WORDS_OFF.get()
+            && let Some(total) = a.offset.checked_add(4 * u32::from(first))
+            && total & 31 == 0
+        {
+            let slot = self.x.native.layout[a.param].slot;
+            let entry = total / 32;
+            let known = self.user_reads.values().any(|u| {
+                u.root == RootType::Other(USER_TABLE_WORD) && u.slot == slot && u.dword == entry
+            });
+            let taken = || {
+                self.user_reads
+                    .values()
+                    .filter(|u| u.root == RootType::Other(USER_TABLE_WORD))
+                    .count() as u32
+            };
+            if known || WORD_BUDGET.get().is_none_or(|budget| taken() < budget) {
+                return Ok(self.host_word(RootType::Other(USER_TABLE_WORD), slot, entry));
+            }
+        }
         let c = self.cur;
         // `#2805` (`14-minixs` / `larpcity/larp`): for static view-table lookups at a
         // 32-byte-aligned constant offset, hoist `((user_data[param] >> 5) << 2)` once into
@@ -20953,15 +21301,22 @@ impl<'a> Lower<'a> {
 
     /// Whether `half_hsrc` / `packed_hsrc` should keep `packed_half` block-local without
     /// creating parallel `half` phis (`self.half_phis`) beside live `i32` phis: active on
-    /// `AllBlockLocal` pressure-relief profiles (`Aggressive*` / `AggressiveSinkRematWide`)
-    /// where pure-half joins are retyped in-place by `retype_packed_half_joins`/`retype_half_joins`.
+    /// `AllBlockLocal` pressure-relief profiles (`Aggressive*`) and on high-scalar-pressure
+    /// `OptProfile::Auto` shaders (matching `bitcode/opt.rs:2972-2995` thresholds, since DXIL
+    /// `ScalarPressure::analyze` cannot run on an unfinished `Module` mid-lowering).
     #[inline]
     fn half_unpack_block_local(&self) -> bool {
-        Self::half_unpack_block_local_for(super::by_hash::current_opt_profile())
+        Self::half_unpack_block_local_for(
+            super::by_hash::current_opt_profile(),
+            self.high_scalar_pressure,
+        )
     }
 
     #[inline]
-    fn half_unpack_block_local_for(profile: super::by_hash::OptProfile) -> bool {
+    fn half_unpack_block_local_for(
+        profile: super::by_hash::OptProfile,
+        high_scalar_pressure: bool,
+    ) -> bool {
         use super::by_hash::OptProfile;
         matches!(
             profile,
@@ -20969,7 +21324,7 @@ impl<'a> Lower<'a> {
                 | OptProfile::AggressiveRemat
                 | OptProfile::AggressiveSinkRemat
                 | OptProfile::AggressiveSinkRematWide
-        )
+        ) || (profile == OptProfile::Auto && high_scalar_pressure)
     }
 
     /// Native SM 6.2/6.6 `half` source `k` of a 16-bit VALU instruction,
@@ -29113,6 +29468,16 @@ mod w9d_phase1_tests {
     }
 }
 
+/// Pre-lowering scalar-pressure predicate mirroring `bitcode/opt.rs:2972` `OptProfile::Auto`
+/// tiers (`VERY_HIGH_PRESSURE_VGPRS = 84`, `EXTREME_LOOP_BACKEDGE_VGPRS = 80`,
+/// `HIGH_LDS_BYTES = 24 KiB` / `HIGH_LDS_VGPR_CLIFF = 72`).
+#[inline]
+fn ir_high_scalar_pressure(vgprs: usize, lds_bytes: u32, max_loop_vphis: usize) -> bool {
+    vgprs >= 84
+        || (max_loop_vphis > 0 && vgprs >= 80)
+        || (lds_bytes >= 24 * 1024 && vgprs >= 72)
+}
+
 #[cfg(test)]
 mod w9d_phase2_tests {
     use super::*;
@@ -29299,17 +29664,28 @@ mod w9d_phase2_tests {
     }
 
     #[test]
-    fn half_unpack_block_local_gates_only_all_block_local_profiles() {
+    fn half_unpack_block_local_gates_on_aggressive_or_high_pressure_auto() {
         use super::super::by_hash::OptProfile;
-        assert!(Lower::half_unpack_block_local_for(OptProfile::Aggressive));
-        assert!(Lower::half_unpack_block_local_for(OptProfile::AggressiveRemat));
-        assert!(Lower::half_unpack_block_local_for(OptProfile::AggressiveSinkRemat));
-        assert!(Lower::half_unpack_block_local_for(OptProfile::AggressiveSinkRematWide));
-        assert!(!Lower::half_unpack_block_local_for(OptProfile::Auto));
-        assert!(!Lower::half_unpack_block_local_for(OptProfile::Standard));
-        assert!(!Lower::half_unpack_block_local_for(OptProfile::BalancedSinkRematWide));
-        assert!(!Lower::half_unpack_block_local_for(OptProfile::NoHoistWide));
-        assert!(!Lower::half_unpack_block_local_for(OptProfile::WideLoads));
+        use super::ir_high_scalar_pressure;
+        for high in [false, true] {
+            assert!(Lower::half_unpack_block_local_for(OptProfile::Aggressive, high));
+            assert!(Lower::half_unpack_block_local_for(OptProfile::AggressiveRemat, high));
+            assert!(Lower::half_unpack_block_local_for(OptProfile::AggressiveSinkRemat, high));
+            assert!(Lower::half_unpack_block_local_for(OptProfile::AggressiveSinkRematWide, high));
+            assert!(!Lower::half_unpack_block_local_for(OptProfile::Standard, high));
+            assert!(!Lower::half_unpack_block_local_for(OptProfile::BalancedSinkRematWide, high));
+            assert!(!Lower::half_unpack_block_local_for(OptProfile::NoHoistWide, high));
+            assert!(!Lower::half_unpack_block_local_for(OptProfile::WideLoads, high));
+        }
+        assert!(!Lower::half_unpack_block_local_for(OptProfile::Auto, false));
+        assert!(Lower::half_unpack_block_local_for(OptProfile::Auto, true));
+
+        assert!(!ir_high_scalar_pressure(64, 0, 4));
+        assert!(!ir_high_scalar_pressure(80, 0, 0));
+        assert!(ir_high_scalar_pressure(80, 0, 1));
+        assert!(ir_high_scalar_pressure(84, 0, 0));
+        assert!(!ir_high_scalar_pressure(71, 24 * 1024, 0));
+        assert!(ir_high_scalar_pressure(72, 24 * 1024, 0));
     }
 
     #[test]
@@ -29613,5 +29989,254 @@ mod w9d_phase2_tests {
                 "with USER_ZERO promoted CBV must add USER_ZERO to row 2:\n{ir_yes}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod match_unused_interp_tests {
+    use super::super::container::{self, Psv, SigElement};
+    use super::match_unused_interpolation;
+
+    fn input(col: u8, usage: u8, interp: u8) -> SigElement {
+        SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp,
+            row: Some(5),
+            col,
+            cols: 1,
+            usage,
+            half: false,
+        }
+    }
+
+    #[test]
+    fn unused_float_sibling_follows_only_a_consistent_live_mode() {
+        let mut fields = [input(0, 0, 2), input(3, 1, 1), input(2, 0, 2)];
+        match_unused_interpolation(&mut fields);
+        assert_eq!(fields.each_ref().map(|e| e.interp), [1, 1, 1]);
+
+        let mut conflict = [input(0, 1, 1), input(1, 1, 2), input(2, 0, 4)];
+        match_unused_interpolation(&mut conflict);
+        assert_eq!(conflict.each_ref().map(|e| e.interp), [1, 2, 4]);
+
+        let mut undefined_candidate = [input(0, 0, 0), input(3, 1, 1)];
+        match_unused_interpolation(&mut undefined_candidate);
+        assert_eq!(undefined_candidate.each_ref().map(|e| e.interp), [0, 1]);
+
+        let mut undefined_live = [input(0, 0, 2), input(3, 1, 0)];
+        match_unused_interpolation(&mut undefined_live);
+        assert_eq!(undefined_live.each_ref().map(|e| e.interp), [2, 0]);
+
+        let mut isolated = [
+            input(0, 0, 2),
+            SigElement { row: Some(6), ..input(1, 1, 1) },
+            SigElement { row: None, ..input(2, 0, 4) },
+        ];
+        match_unused_interpolation(&mut isolated);
+        assert_eq!(isolated.each_ref().map(|e| e.interp), [2, 1, 4]);
+    }
+
+    #[test]
+    fn integer_and_system_value_inputs_do_not_supply_float_interpolation() {
+        for (kind, comp) in [(0, 4), (0, 5), (1, 9), (3, 9)] {
+            let mut fields = [
+                input(0, 0, 2),
+                SigElement { kind, comp, ..input(1, 1, 1) },
+            ];
+            match_unused_interpolation(&mut fields);
+            assert_eq!(fields[0].interp, 2, "kind={kind}, comp={comp}");
+            assert_eq!(fields[1].interp, 1, "kind={kind}, comp={comp}");
+        }
+
+        for (kind, comp) in [(1, 9), (0, 4), (0, 5)] {
+            let mut unread = [
+                SigElement { kind, comp, ..input(0, 0, 2) },
+                input(1, 1, 1),
+            ];
+            match_unused_interpolation(&mut unread);
+            assert_eq!(unread[0].interp, 2, "kind={kind}, comp={comp}");
+            assert_eq!(unread[1].interp, 1, "kind={kind}, comp={comp}");
+        }
+    }
+
+    #[test]
+    fn packed_interpolation_survives_signature_and_psv0_serialization() {
+        let mut fields = [input(0, 0, 2), input(3, 1, 1), input(2, 0, 2)];
+        let isg1_before = container::signature(&fields, true);
+        match_unused_interpolation(&mut fields);
+        assert_eq!(fields.each_ref().map(|e| e.interp), [1, 1, 1]);
+
+        let isg1 = container::signature(&fields, true);
+        assert_eq!(isg1, isg1_before);
+        let parsed = super::super::signature(&isg1).expect("ISG1 round-trip");
+        assert_eq!(
+            parsed
+                .iter()
+                .map(|e| (e.row, e.col, e.cols, e.kind, e.comp, ((1u8 << e.cols) - 1) << e.col))
+                .collect::<Vec<_>>(),
+            [
+                (Some(5), 0, 1, 0, 9, 1),
+                (Some(5), 3, 1, 0, 9, 8),
+                (Some(5), 2, 1, 0, 9, 4),
+            ],
+        );
+
+        let psv0 = container::psv(&Psv {
+            stage: 0,
+            flag: false,
+            inputs: &fields,
+            outputs: &[],
+            prims: &[],
+            mesh: None,
+            geometry: None,
+            bindings: &[],
+            threads: [0; 3],
+            wave_size: None,
+            view_id: None,
+            sm_minor: 6,
+        });
+        let interps = super::super::psv_interps(&psv0, true).expect("PSV0 round-trip");
+        assert_eq!(interps.get(&(true, 5, 0, 0)), Some(&1));
+        assert_eq!(interps.get(&(true, 5, 3, 0)), Some(&1));
+        assert_eq!(interps.get(&(true, 5, 2, 0)), Some(&1));
+    }
+}
+
+#[cfg(test)]
+mod group_lds_bounds_tests {
+    use std::collections::{HashMap, HashSet};
+
+    use super::{FxHashMap, Readers, group_derived};
+    use crate::io::{Input, Io};
+    use crate::ir::{Block, EXEC, Exit, Inst, Phi, Program, Reg, Value};
+
+    fn mk_vmov(reads: Vec<(Reg, Value)>, writes: Vec<(Reg, Value)>) -> Inst {
+        let bytes: Vec<u8> = [0x7E02_0200u32, 0xBF81_0000u32]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let machine = crate::gfx10::decode(&bytes)
+            .expect("decode v_mov")
+            .into_iter()
+            .next()
+            .expect("v_mov");
+        let fields = machine.fields(false);
+        Inst { machine, fields, reads, writes }
+    }
+
+    #[test]
+    fn group_derived_worklist_follows_data_and_phis_but_skips_exec() {
+        let (v_gid, v_alu, v_phi, v_exec, v_after_exec) =
+            (Value(0), Value(1), Value(2), Value(3), Value(4));
+        let p = Program {
+            wave64: false,
+            vgprs: 4,
+            inputs: vec![(Reg::S(0), v_gid)],
+            blocks: vec![Block {
+                offset: 0,
+                preds: Vec::new(),
+                phis: vec![Phi { reg: Reg::V(2), value: v_phi, args: vec![v_alu] }],
+                insts: vec![
+                    mk_vmov(vec![(Reg::S(0), v_gid)], vec![(Reg::V(1), v_alu)]),
+                    mk_vmov(vec![(Reg::S(0), v_gid)], vec![(Reg::S(EXEC), v_exec)]),
+                    mk_vmov(vec![(Reg::S(EXEC), v_exec)], vec![(Reg::V(3), v_after_exec)]),
+                ],
+                exit: Exit::End,
+            }],
+        };
+        let io = Io {
+            inputs: vec![(v_gid, Input::GroupId(0))],
+            interps: Vec::new(),
+            exports: Vec::new(),
+            initialized_sgprs: None,
+        };
+        let mut phi_at = FxHashMap::default();
+        phi_at.insert(v_phi, (0, 0));
+        let mut phis = FxHashMap::default();
+        phis.insert(v_alu, vec![v_phi]);
+        let mut insts = FxHashMap::default();
+        insts.insert(v_gid, vec![(0, 0), (0, 1)]);
+        insts.insert(v_exec, vec![(0, 2)]);
+        let readers = Readers {
+            phis,
+            insts,
+            taken: HashMap::new(),
+            loaded_uses: FxHashMap::default(),
+            sampler_loads: HashSet::new(),
+        };
+        let derived = group_derived(&p, &io, &phi_at, &readers);
+        assert!(derived.contains(&v_gid));
+        assert!(derived.contains(&v_alu));
+        assert!(derived.contains(&v_phi));
+        assert!(!derived.contains(&v_exec));
+        assert!(!derived.contains(&v_after_exec));
+    }
+}
+
+#[cfg(test)]
+mod user_data_dense_tests {
+    use std::ffi::OsStr;
+
+    use super::{
+        ResetWords, TABLE_WORDS_OFF, TEST_USER_DATA_DENSE, TEST_USER_TABLE_WORDS, WORD_BUDGET,
+        moves_user_data, user_data_layout_in, user_words_cap, with_console_layout,
+    };
+    use crate::native::HwStage;
+
+    #[test]
+    fn user_data_layout_in_normalizes_switch_spellings() {
+        let on = |s: &str| Some(OsStr::new(s));
+        assert_eq!(user_data_layout_in(None, None), (false, false));
+        assert_eq!(user_data_layout_in(on("1"), None), (true, false));
+        assert_eq!(user_data_layout_in(on("on"), on("yes")), (true, true));
+        assert_eq!(user_data_layout_in(on("TRUE"), on("1")), (true, true));
+        assert_eq!(user_data_layout_in(on("0"), on("1")), (false, false));
+        assert_eq!(user_data_layout_in(on("off"), on("on")), (false, false));
+        assert_eq!(user_data_layout_in(on(""), on("1")), (false, false));
+    }
+
+    #[test]
+    fn with_console_layout_and_reset_words_restore_on_panic() {
+        let prev_d = TEST_USER_DATA_DENSE.replace(Some(true));
+        let prev_w = TEST_USER_TABLE_WORDS.replace(Some(true));
+        assert!(moves_user_data());
+        let caught = std::panic::catch_unwind(|| {
+            with_console_layout(|| {
+                assert!(!moves_user_data());
+                panic!("simulated translation panic");
+            });
+        });
+        assert!(caught.is_err());
+        assert!(moves_user_data());
+        TEST_USER_DATA_DENSE.set(prev_d);
+        TEST_USER_TABLE_WORDS.set(prev_w);
+
+        let caught = std::panic::catch_unwind(|| {
+            let _reset = ResetWords::with_budget(3);
+            assert_eq!(WORD_BUDGET.get(), Some(3));
+            panic!("lowering failed");
+        });
+        assert!(caught.is_err());
+        assert_eq!(WORD_BUDGET.get(), None);
+
+        let caught = std::panic::catch_unwind(|| {
+            let _reset = ResetWords::without_words();
+            assert!(TABLE_WORDS_OFF.get());
+            panic!("lowering failed");
+        });
+        assert!(caught.is_err());
+        assert!(!TABLE_WORDS_OFF.get());
+    }
+
+    #[test]
+    fn user_words_caps_fit_global_gfx_budget() {
+        assert_eq!(user_words_cap(HwStage::Cs), 24);
+        assert_eq!(user_words_cap(HwStage::Ps), 20);
+        assert_eq!(user_words_cap(HwStage::Ms), 20);
+        assert_eq!(user_words_cap(HwStage::Vs), 16);
+        assert!(10 + user_words_cap(HwStage::Ms) + user_words_cap(HwStage::Ps) <= 64);
     }
 }
