@@ -3,7 +3,7 @@
 // #1 translated shader in-world (0.589 ms/frame on 1440p tour-city).
 //
 // Interface (matches translation 1:1):
-// - b0, space0: UserData (12 dwords / 48 bytes): tabA = ud[2].x, tabB = ud[2].y
+// - b1, space0: UserData (12 dwords / 48 bytes): tabA = ud[2].x, tabB = ud[2].y
 // - t252, space1: descriptor table slot lists
 // - t253, space1: per-slot raw buffer view byte shifts
 // - s0, s1, s2, space0: immediate static samplers
@@ -20,7 +20,7 @@
 //   and depthTex+maskTex (when toneCount >= 1) overlap lut3d1+lut3d2.
 // - Sinks legacy auto-exposure block exclusively into `!useTonemap3D`.
 
-cbuffer UserData : register(b0, space0)
+cbuffer UserData : register(b1, space0)
 {
     uint4 ud[3];
 };

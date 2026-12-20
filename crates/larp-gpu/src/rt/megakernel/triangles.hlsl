@@ -1,5 +1,6 @@
 // Batched megakernel for BLAS triangle position pool copies (`V3-6.2`, vectorized
-// `Load2`/`Load3`, constant reciprocals, loop-hoisted 3x4 transform).
+// `Load2`/`Load3`, constant reciprocals, loop-hoisted 3x4 transform, and one corner
+// per thread matching `rt.rs` `cb49389` / `67-moist-larp ad520c41`).
 // Precompiled at build time to SM 6.6 DXIL (`cs_6_6`) by `crates/larp-gpu/build.rs`.
 
 cbuffer C : register(b0) { uint item_count; uint pad0; uint pad1; uint pad2; };
@@ -53,16 +54,14 @@ float3 vertex_at(uint v, uint format, uint stride, uint vertices, uint vbias) {
     return float3(0.0, 0.0, 0.0);
 }
 
-uint3 tri_indices(uint t, uint index_size, uint ibias) {
-    uint k = 3u * t;
-    if (index_size == 0u) return uint3(k, k + 1u, k + 2u);
+uint index_of(uint k, uint index_size, uint ibias) {
+    if (index_size == 0u) return k;
     if (index_size == 2u) {
         uint a = ibias + 2u * k;
-        uint2 w = ib.Load2(a & ~3u);
-        if ((a & 2u) == 0u) return uint3(w.x & 0xFFFFu, w.x >> 16u, w.y & 0xFFFFu);
-        return uint3(w.x >> 16u, w.y & 0xFFFFu, w.y >> 16u);
+        uint w = ib.Load(a & ~3u);
+        return ((a & 2u) == 0u) ? (w & 0xFFFFu) : (w >> 16u);
     }
-    return ib.Load3(ibias + 4u * k);
+    return ib.Load(ibias + 4u * k);
 }
 
 float3 placed(float3 p, uint transform, float4 r0, float4 r1, float4 r2) {
@@ -110,20 +109,15 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
     float4 r0 = float4(0.0, 0.0, 0.0, 0.0);
     float4 r1 = float4(0.0, 0.0, 0.0, 0.0);
     float4 r2 = float4(0.0, 0.0, 0.0, 0.0);
-    if (transform != 0u) {
+    uint corners = 3u * triangles;
+    if (transform != 0u && local_tid < corners) {
         r0 = asfloat(tf.Load4(tbias));
         r1 = asfloat(tf.Load4(tbias + 16u));
         r2 = asfloat(tf.Load4(tbias + 32u));
     }
-    uint area = uav_offset + 4u * (geometries + 2u);
-    for (uint t = local_tid; t < triangles; t += threads) {
-        uint3 idx = tri_indices(t, index_size, ibias);
-        float3 p0 = placed(vertex_at(idx.x, format, stride, vertices, vbias), transform, r0, r1, r2);
-        float3 p1 = placed(vertex_at(idx.y, format, stride, vertices, vbias), transform, r0, r1, r2);
-        float3 p2 = placed(vertex_at(idx.z, format, stride, vertices, vbias), transform, r0, r1, r2);
-        uint at = area + 36u * (first + t);
-        outb.Store3(at, asuint(p0));
-        outb.Store3(at + 12u, asuint(p1));
-        outb.Store3(at + 24u, asuint(p2));
+    uint area = uav_offset + 4u * (geometries + 2u) + 36u * first;
+    for (uint k = local_tid; k < corners; k += threads) {
+        float3 p = placed(vertex_at(index_of(k, index_size, ibias), format, stride, vertices, vbias), transform, r0, r1, r2);
+        outb.Store3(area + 12u * k, asuint(p));
     }
 }

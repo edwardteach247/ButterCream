@@ -98,7 +98,12 @@ fn capture(r: &Running) {
         began.wYear, began.wMonth, began.wDay, began.wHour, began.wMinute, began.wSecond
     );
     let folder = folder();
-    match write(&folder, &name, &report::markdown(&profile, &verdict), &report::csv(&profile, &verdict)) {
+    let tdr_warning = report::tdr_delay_warning(larp_gpu::tdr::read_values()[1]);
+    if let Some(msg) = &tdr_warning {
+        tracing::warn!("{msg}");
+    }
+    let md = report::with_tdr_warning(report::markdown(&profile, &verdict), tdr_warning.as_deref());
+    match write(&folder, &name, &md, &report::csv(&profile, &verdict)) {
         Ok(path) => tracing::info!(
             "profile capture: {:.1} s, {}; written to {} (and its .csv)",
             profile.window.ms / 1e3,

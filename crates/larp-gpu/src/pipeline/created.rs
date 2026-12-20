@@ -648,18 +648,25 @@ pub(crate) fn shaders_file_path() -> Option<std::sync::Arc<Path>> {
     super::blobs::dir().map(|dir| std::sync::Arc::from(dir.join(SHADERS_FILE).into_boxed_path()))
 }
 
+/// First 8 bytes of a BLAKE3 digest as big-endian `u64`, matching the 16
+/// lowercase hex digits of `Shader::hash` without heap allocation.
+#[inline]
+fn short_hash(full: blake3::Hash) -> u64 {
+    u64::from_be_bytes(full.as_bytes()[..8].try_into().unwrap())
+}
+
 /// The listed thread owns this index. Many recipes name the same shader: a
 /// repeat should neither hash its bytes again nor contend with live creations.
 pub(crate) struct ListedShaders<'a> {
     backing_path: Option<std::sync::Arc<Path>>,
-    entries: HashMap<String, (blake3::Hash, u64, &'a [u8], Option<Arc<Shader>>)>,
+    entries: HashMap<u64, (blake3::Hash, u64, &'a [u8], Option<Arc<Shader>>)>,
 }
 
 impl<'a> ListedShaders<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
         let mut entries = HashMap::new();
         visit_shaders_with_offsets(bytes, |full, offset, container| {
-            entries.insert(full.to_hex()[..16].to_owned(), (full, offset, container, None));
+            entries.insert(short_hash(full), (full, offset, container, None));
         });
         Self {
             backing_path: shaders_file_path(),
@@ -667,13 +674,21 @@ impl<'a> ListedShaders<'a> {
         }
     }
 
-    pub(crate) fn resolve(&mut self, stage: &'static str, short: &str) -> Option<Arc<Shader>> {
-        let (full, offset, bytes, held) = self.entries.get_mut(short)?;
+    pub(crate) fn resolve_hash(&mut self, stage: &'static str, short: u64) -> Option<Arc<Shader>> {
+        let (full, offset, bytes, held) = self.entries.get_mut(&short)?;
         let backing = self.backing_path.as_ref().map(|p| (std::sync::Arc::clone(p), *offset));
         Some(
             held.get_or_insert_with(|| super::shader_hashed_backed(stage, bytes, *full, backing))
                 .clone(),
         )
+    }
+
+    pub(crate) fn resolve(&mut self, stage: &'static str, short: &str) -> Option<Arc<Shader>> {
+        if short.len() != 16 || !short.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        let key = u64::from_str_radix(short, 16).ok()?;
+        self.resolve_hash(stage, key)
     }
 }
 
@@ -751,35 +766,67 @@ pub(crate) struct Listed {
     state: Option<Vec<(u32, Vec<u8>)>>,
 }
 
+fn read_subobject(graphics: &mut GraphicsState, kind: u32, data: &[u8]) {
+    if kind == INPUT_LAYOUT {
+        let Some((names, elements)) = input_layout(data) else { return };
+        let layout =
+            D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: elements.as_ptr(), NumElements: elements.len() as u32 };
+        let mut subobject = [0u64; 3];
+        subobject[0] = u64::from(kind);
+        // SAFETY: the layout fits at +8 of the 24 bytes; the state
+        // interns the semantic names (`names` and `elements` live until
+        // after the call).
+        unsafe {
+            subobject.as_mut_ptr().cast::<u8>().add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().write_unaligned(layout);
+            graphics.read(kind, subobject.as_ptr().cast());
+        }
+        drop(names);
+    } else {
+        // The type, then the data as the title had it at +4; the
+        // room of the largest subobject, so a short record reads
+        // zeros.
+        let mut subobject = [0u8; 4 + 336];
+        subobject[..4].copy_from_slice(&kind.to_le_bytes());
+        let len = data.len().min(336);
+        subobject[4..4 + len].copy_from_slice(&data[..len]);
+        // SAFETY: a whole subobject of any type the state reads.
+        unsafe { graphics.read(kind, subobject.as_ptr()) };
+    }
+}
+
+/// Zero-alloc view of one saved creation borrowing its raw subobject stream
+/// directly from the mapped catalog (`created-pipelines.bin`).
+pub(crate) struct PreparedListed<'a> {
+    shaders: [(&'static str, u64); 8],
+    shader_count: usize,
+    state: Option<&'a [u8]>,
+}
+
+impl<'a> PreparedListed<'a> {
+    #[inline]
+    pub(crate) fn shaders_slice(&self) -> &[(&'static str, u64)] {
+        &self.shaders[..self.shader_count]
+    }
+
+    /// The interned graphics state parsed directly from the borrowed bytes.
+    pub(crate) fn graphics(&self) -> Option<Arc<GraphicsState>> {
+        let mut at = Reader(self.state?);
+        let mut graphics = GraphicsState::default();
+        while !at.0.is_empty() {
+            let kind = at.u32()?;
+            let len = at.u32()? as usize;
+            let data = at.bytes(len)?;
+            read_subobject(&mut graphics, kind, data);
+        }
+        Some(GraphicsState::intern(graphics))
+    }
+}
+
 impl Listed {
     fn graphics_raw(&self) -> Option<GraphicsState> {
         let mut graphics = GraphicsState::default();
         for (kind, data) in self.state.as_ref()? {
-            if *kind == INPUT_LAYOUT {
-                let Some((names, elements)) = input_layout(data) else { continue };
-                let layout =
-                    D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: elements.as_ptr(), NumElements: elements.len() as u32 };
-                let mut subobject = [0u64; 3];
-                subobject[0] = u64::from(*kind);
-                // SAFETY: the layout fits at +8 of the 24 bytes; the state
-                // interns the semantic names (`names` and `elements` live until
-                // after the call).
-                unsafe {
-                    subobject.as_mut_ptr().cast::<u8>().add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().write_unaligned(layout);
-                    graphics.read(*kind, subobject.as_ptr().cast());
-                }
-                drop(names);
-            } else {
-                // The type, then the data as the title had it at +4; the
-                // room of the largest subobject, so a short record reads
-                // zeros.
-                let mut subobject = [0u8; 4 + 336];
-                subobject[..4].copy_from_slice(&kind.to_le_bytes());
-                let len = data.len().min(336);
-                subobject[4..4 + len].copy_from_slice(&data[..len]);
-                // SAFETY: a whole subobject of any type the state reads.
-                unsafe { graphics.read(*kind, subobject.as_ptr()) };
-            }
+            read_subobject(&mut graphics, *kind, data);
         }
         Some(graphics)
     }
@@ -940,6 +987,58 @@ fn valid_listed(body: &[u8]) -> bool {
     }
 }
 
+/// Zero-alloc decoder for one record body (borrows subobject stream bytes).
+fn prepare_listed_body(body: &[u8]) -> Option<PreparedListed<'_>> {
+    let mut at = Reader(body);
+    let count = usize::from(at.u8()?);
+    if count > 8 {
+        return None;
+    }
+    let mut shaders = [("", 0u64); 8];
+    for slot in &mut shaders[..count] {
+        let stage = *STAGES.get(usize::from(at.u8()?))?;
+        *slot = (stage, at.u64()?);
+    }
+    let state = match at.u8()? {
+        0 => None,
+        _ => {
+            let raw = at.0;
+            // Verify stream framing once before handing borrowed bytes to callers.
+            let mut check = Reader(raw);
+            while !check.0.is_empty() {
+                check.u32()?;
+                let len = check.u32()? as usize;
+                check.bytes(len)?;
+            }
+            Some(raw)
+        }
+    };
+    Some(PreparedListed { shaders, shader_count: count, state })
+}
+
+fn visit_prepared<'a>(bytes: &'a [u8], mut visit: impl FnMut(PreparedListed<'a>)) -> u64 {
+    if !bytes.starts_with(TAG) {
+        return 0;
+    }
+    let mut at = Reader(&bytes[TAG.len()..]);
+    let mut whole = TAG.len();
+    while let Some(len) = at.u32() {
+        let Some(body) = at.bytes(len as usize) else { break };
+        let Some(prepared) = prepare_listed_body(body) else { break };
+        whole += 4 + len as usize;
+        visit(prepared);
+    }
+    whole as u64
+}
+
+/// Visits every saved creation without per-recipe heap allocation (borrows
+/// subobject stream bytes from the mapped catalog).
+pub(crate) fn prepare_list(mut visit: impl FnMut(PreparedListed<'_>)) {
+    if let Some(catalog) = super::blobs::dir().and_then(|dir| Catalog::open(&dir.join(FILE), list_whole).ok()) {
+        visit_prepared(catalog.bytes(), &mut visit);
+    }
+}
+
 /// Visits every saved creation, or nothing without a catalog file.
 pub(crate) fn visit_list(visit: impl FnMut(Listed)) {
     if let Some(catalog) = super::blobs::dir().and_then(|dir| Catalog::open(&dir.join(FILE), list_whole).ok()) {
@@ -975,6 +1074,34 @@ mod tests {
         let mut stored = ListedShaders::new(&file);
         assert!(stored.resolve("pixel", "not in the file").is_none());
         for _ in 0..2 { assert!(Arc::ptr_eq(&live, &stored.resolve("pixel", &live.hash).unwrap())); }
+        let raw_hash = u64::from_str_radix(&live.hash, 16).unwrap();
+        assert!(Arc::ptr_eq(&live, &stored.resolve_hash("pixel", raw_hash).unwrap()));
+        assert!(stored.resolve("pixel", "0123456789ABCDEF").is_none());
+    }
+
+    #[test]
+    fn visit_prepared_matches_visit_listed_without_allocating_per_recipe() {
+        let mut body = vec![2u8];
+        body.push(0u8);
+        body.extend_from_slice(&0x0123_4567_89ab_cdefu64.to_le_bytes());
+        body.push(1u8);
+        body.extend_from_slice(&0xfedc_ba98_7654_3210u64.to_le_bytes());
+        body.push(1u8);
+        body.extend_from_slice(&7u32.to_le_bytes());
+        body.extend_from_slice(&4u32.to_le_bytes());
+        body.extend_from_slice(&[1, 2, 3, 4]);
+        let mut file = TAG.to_vec();
+        file.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        file.extend_from_slice(&body);
+        let mut seen = Vec::new();
+        assert_eq!(visit_prepared(&file, |p| seen.push((p.shaders_slice().to_vec(), p.state.map(<[u8]>::len)))), file.len() as u64);
+        assert_eq!(
+            seen,
+            vec![(
+                vec![("vertex", 0x0123_4567_89ab_cdef), ("pixel", 0xfedc_ba98_7654_3210)],
+                Some(12),
+            )]
+        );
     }
 
     #[test]
@@ -1102,7 +1229,7 @@ mod tests {
             for r in &recipes {
                 for (stage, short) in &r.shaders {
                     let s = if fast { stored.resolve(stage, short).unwrap() }
-                        else { super::super::shader(stage, stored.entries.get(short).unwrap().2) };
+                        else { super::super::shader(stage, stored.entries.get(&u64::from_str_radix(short, 16).unwrap()).unwrap().2) };
                     fingerprint.update(s.stage.as_bytes());
                     fingerprint.update(s.hash.as_bytes());
                     used += 1;

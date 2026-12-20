@@ -285,9 +285,24 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
-/// W11B-6a (`04-jaxe 6a57cb3`, GPL-3.0-or-later): RTGI gather replacements whose
-/// `CommittedRayT()` reads require `LARP_COMMITTED_GUARD` (`intel/` variant) on AMD as well.
-const AMD_COMMITTED_GUARD_HASHES: &[u64] = &[0x3592_426e_3e91_42d8, 0xb58e_b3ca_6ee4_6427];
+/// W11B-6a (`04-jaxe 6a57cb3`, GPL-3.0-or-later) / V6-B1c (`01-vodka d6710c4`, after
+/// `Vados2343` PR #3699 & `LiquidChrist`): RT gather replacements whose triangle-only committed
+/// getters require `LARP_COMMITTED_GUARD` (`intel/` variant) on AMD as well.
+const AMD_COMMITTED_GUARD_HASHES: &[u64] = &[
+    0x0273_7aba_304c_298a,
+    0x306e_8053_bb5c_7b83,
+    0x3592_426e_3e91_42d8,
+    0x36f0_4a4e_d0ad_1d9b,
+    0x3adb_6fc8_6da1_1a5b,
+    0x3d12_1c93_c7f9_a057,
+    0x9ac4_b1d1_24bf_5473,
+    0xa1b2_0bc4_7e3c_9597,
+    0xa74a_0746_279f_960d,
+    0xaeb9_3e08_8825_0bd3,
+    0xb58e_b3ca_6ee4_6427,
+    0xbe59_cd59_3738_e557,
+    0xf22a_76fc_b967_ee59,
+];
 
 /// W8B-6: pure predicate for `LARP_COMMITTED_GUARD` (defaults to Intel Arc on native Windows).
 fn committed_guard_for(override_val: Option<&str>, is_intel_win: bool) -> bool {
@@ -424,24 +439,13 @@ fn skip_shadow_classifier(hash: &str, stage: &str) -> bool {
 ///   algorithmically identical to VODKA `1891845` (retired by VODKA 0.6.1 #663/#675, LarpCity
 ///   `08a14ff`, and VIBox `e6cd302f` for bright blocks in nightclub fog). Skipped by default;
 ///   set `LARP_SKIP_FROXEL_16=0` to re-enable for visual A/B.
-/// - [`NVIDIA_B0_MESH_PS`] (3 remaining unported pixel replacements; the other 9 were ported
-///   to `b1, space0` to match `GlobalGfx`'s pixel split): bind `b0, space0` (`user_data_reg = 0`)
-///   with static or pre-Phase-20A user-data reads and bypass `GlobalGfx`'s `b1` pixel split,
-///   exposing the NVIDIA #2811 stale root-constant bug (drivers 566–621, RTX 20–50) on
-///   mesh/geometry pipelines (plus retired `01-vodka` DoF/hair passes). Skipped by default on
-///   NVIDIA; kept ON on AMD/Intel (`b0e293b1` is also rejected on all vendors
-///   by [`user_data_fits`] when `host.user_data_dwords() < 20`). Set
-///   `LARP_SKIP_DEFERRED_TEXTURED=0` (force-enable) or `=1` (force-skip) to A/B.
-///   Fullscreen deferred PBR (`48e74d16`, `1cd9bc63`, `21e71a82`, `78a7a69c`), post-process
-///   (`6318f669`, `7c649c42`), VS light-cluster (`c3f65a5e`), and 2D tile/grid bitmask overlay
-///   (`1d4d2029`) remain enabled.
+/// - [`NVIDIA_B0_MESH_PS`]: retired (all 19 pixel replacements, including `b0e293b1b8fa5a77`,
+///   `2d0cace65bc05bb2`, and `456f02b52910aabc`, are now ported to `b1, space0` to match
+///   `GlobalGfx`'s pixel split). `LARP_SKIP_DEFERRED_TEXTURED` remains honored if set explicitly
+///   by a future entry; no pixel replacement is currently skipped by default.
 /// Both env vars use the `LARP_SKIP_` zero-cache prefix (`manifest::RUNTIME_ONLY_PREFIXES`).
 const FROXEL_MARCH_16: &str = "6697dff15287e544";
-const NVIDIA_B0_MESH_PS: &[&str] = &[
-    "b0e293b1b8fa5a77", // PS_DeferredTextured + voxel cutout (also uint4 ud[5] = 20 dwords)
-    "2d0cace65bc05bb2", // PS_HairStrandVBuffer (01-vodka retired_shaders)
-    "456f02b52910aabc", // PS_CompositeIndirectDrawBlend (01-vodka retired_shaders)
-];
+const NVIDIA_B0_MESH_PS: &[&str] = &[];
 
 fn skip_froxel_16_for(val: Option<&str>) -> bool {
     !val.map(|v| v.trim().to_ascii_lowercase())
@@ -498,13 +502,25 @@ fn skip_audited_w10b1(hash: &str, stage: &str) -> bool {
     false
 }
 
-/// W11B-6b (`47-clancy-larp a2ca94b` + `18f7b72`, after `fablinoo/kelvaroq` 0.3.1-test.46,
-/// GPL-3.0-or-later): compute replacements an AMD card leaves to the translation when
-/// `LARP_AMD_REPLACE_EXCLUDE` is unset. `a1bf269d5b19f025` (`CS_SortRayTiles`, the scattering
-/// chain's wave32 radix sort) costs more on AMD than the translation, which runs in native
-/// wave64. Set `LARP_AMD_REPLACE_EXCLUDE` to a list of hashes (separated by spaces, commas,
-/// semicolons, or tabs) to override, or to `""` to keep every replacement.
-const AMD_EXCLUDED: &[&str] = &["a1bf269d5b19f025"];
+/// W11B-6b (`47-clancy-larp a2ca94b` + `18f7b72`, after `fablinoo/kelvaroq` 0.3.1-test.46) /
+/// V6-B1c (`47-clancy-larp 30603f8`, GPL-3.0-or-later): compute replacements an AMD card leaves
+/// to the translation when `LARP_AMD_REPLACE_EXCLUDE` is unset. `a1bf269d5b19f025`
+/// (`CS_SortRayTiles`, the scattering chain's wave32 radix sort) costs more on AMD than the
+/// translation, which runs in native wave64. The remaining seven are the ray-walk replacements
+/// whose walks are all listed in `larp-shader::emit::sites::table` and whose console-cap loops
+/// triggered AMD RX 6000/7000/9000 DRED removals. Set `LARP_AMD_REPLACE_EXCLUDE` to a list of
+/// hashes (separated by spaces, commas, semicolons, or tabs) to override, or to `""` to keep
+/// every replacement.
+const AMD_EXCLUDED: &[&str] = &[
+    "a1bf269d5b19f025",
+    "0873f80dd84a3c5c",
+    "32ed072b9f845048",
+    "3592426e3e9142d8",
+    "36f04a4ed0ad1d9b",
+    "b58eb3ca6ee46427",
+    "f22a76fcb967ee59",
+    "f607780aa8e502d0",
+];
 
 fn amd_excluded_for(hash: &str, stage: &str, amd: bool, asked: Option<&str>) -> bool {
     if !amd || stage != "compute" {
@@ -4216,13 +4232,16 @@ mod tests {
         let g1 = ReplacementHash::parse("b58eb3ca6ee46427").unwrap();
         let other = ReplacementHash::parse("002e93a6cc2aa355").unwrap();
 
-        // Default: Intel Windows gets all; AMD gets only the 2 RTGI gathers; NVIDIA gets none.
-        for h in [g0, g1, other] {
-            assert!(committed_guard_for_hash(h, None, true, false));
-            assert!(!committed_guard_for_hash(h, None, false, false));
+        assert_eq!(AMD_COMMITTED_GUARD_HASHES.len(), 13);
+        // Default: Intel Windows gets all; AMD gets only the 13 guarded RT hashes; NVIDIA gets none.
+        for &raw in AMD_COMMITTED_GUARD_HASHES {
+            let h = ReplacementHash(raw);
+            assert!(committed_guard_for_hash(h, None, true, false), "{raw:016x}");
+            assert!(committed_guard_for_hash(h, None, false, true), "{raw:016x}");
+            assert!(!committed_guard_for_hash(h, None, false, false), "{raw:016x}");
         }
-        assert!(committed_guard_for_hash(g0, None, false, true));
-        assert!(committed_guard_for_hash(g1, None, false, true));
+        assert!(committed_guard_for_hash(other, None, true, false));
+        assert!(!committed_guard_for_hash(other, None, false, false));
         assert!(!committed_guard_for_hash(other, None, false, true));
 
         // Explicit LARP_COMMITTED_GUARD=0/1 overrides every vendor and hash.
@@ -4237,15 +4256,23 @@ mod tests {
         const SORT: &str = "a1bf269d5b19f025";
         const OTHER: &str = "191ecaed66eea3b1";
 
-        // Default unset: excludes CS_SortRayTiles on AMD compute only.
-        assert!(amd_excluded_for(SORT, "compute", true, None));
-        assert!(amd_excluded_for("A1BF269D5B19F025", "compute", true, None));
-        assert!(!amd_excluded_for(SORT, "compute", false, None));
-        assert!(!amd_excluded_for(SORT, "pixel", true, None));
+        assert_eq!(AMD_EXCLUDED.len(), 8);
+        // Default unset: excludes CS_SortRayTiles + 7 ray-walk hashes on AMD compute only.
+        for &hash in AMD_EXCLUDED {
+            assert!(amd_excluded_for(hash, "compute", true, None), "{hash}");
+            assert!(
+                amd_excluded_for(&hash.to_ascii_uppercase(), "compute", true, None),
+                "{hash} upper"
+            );
+            assert!(!amd_excluded_for(hash, "compute", false, None), "{hash} non-AMD");
+            assert!(!amd_excluded_for(hash, "pixel", true, None), "{hash} pixel");
+        }
         assert!(!amd_excluded_for(OTHER, "compute", true, None));
 
         // Set but empty or delimiter-only: keeps every replacement.
-        assert!(!amd_excluded_for(SORT, "compute", true, Some("")));
+        for &hash in AMD_EXCLUDED {
+            assert!(!amd_excluded_for(hash, "compute", true, Some("")), "{hash}");
+        }
         assert!(!amd_excluded_for(SORT, "compute", true, Some(" , ;\t ")));
         assert!(!amd_excluded_for("", "compute", true, Some(" , ")));
 
@@ -4254,6 +4281,7 @@ mod tests {
         assert!(amd_excluded_for(OTHER, "compute", true, list));
         assert!(amd_excluded_for("3592426e3e9142d8", "compute", true, list));
         assert!(!amd_excluded_for(SORT, "compute", true, list));
+        assert!(!amd_excluded_for("f607780aa8e502d0", "compute", true, list));
         assert!(!amd_excluded_for(OTHER, "compute", false, list));
         assert!(!amd_excluded_for(OTHER, "pixel", true, list));
     }
@@ -4269,21 +4297,13 @@ mod tests {
 
     #[test]
     fn nvidia_b0_mesh_ps_skip_list_and_override() {
-        assert_eq!(NVIDIA_B0_MESH_PS.len(), 3);
-        for &h in NVIDIA_B0_MESH_PS {
-            assert!(skip_nvidia_b0_mesh_ps_for(h, "pixel", None, true), "{h} skipped on NVIDIA");
-            assert!(
-                skip_nvidia_b0_mesh_ps_for(&h.to_ascii_uppercase(), "pixel", None, true),
-                "{h} case-insensitive"
-            );
-            assert!(!skip_nvidia_b0_mesh_ps_for(h, "pixel", None, false), "{h} kept on non-NVIDIA");
-            assert!(!skip_nvidia_b0_mesh_ps_for(h, "pixel", Some("0"), true), "{h} force-enabled");
-            assert!(skip_nvidia_b0_mesh_ps_for(h, "pixel", Some("1"), false), "{h} force-skipped");
-            assert!(!skip_nvidia_b0_mesh_ps_for(h, "compute", None, true), "{h} pixel-only");
-        }
-        // Fullscreen PBR, post-process, VS light-cluster, 2D tile/grid overlay, and the 9
-        // mesh-pipeline pixel replacements ported to `b1, space0` stay enabled.
+        assert!(NVIDIA_B0_MESH_PS.is_empty());
+        // Fullscreen PBR, post-process, VS light-cluster, 2D tile/grid overlay, and all 19
+        // pixel replacements now ported to `b1, space0` stay enabled.
         for keep in [
+            "b0e293b1b8fa5a77",
+            "2d0cace65bc05bb2",
+            "456f02b52910aabc",
             "48e74d16cbfa45e3",
             "1cd9bc634417a981",
             "21e71a8255a23fba",
@@ -4422,7 +4442,7 @@ mod tests {
         };
         if sr.is_dir() {
             for (name, expected) in [
-                ("b0e293b1b8fa5a77.pixel.dxil", 20),
+                ("b0e293b1b8fa5a77.pixel.dxil", 16),
                 ("d9fcb8a4425fc59b.pixel.dxil", 16),
                 ("6318f669e4f17d65.pixel.dxil", 12),
                 ("43e24028d4a1faef.pixel.dxil", 16),
@@ -4493,5 +4513,36 @@ mod tests {
         let loaded = read(&tmp.0, true).expect("read folder with misnamed dxil");
         assert!(loaded.is_empty());
         assert_eq!(REFUSED.load(Relaxed), before + 1, "misnamed .dxil must still be refused");
+    }
+
+    #[test]
+    fn amd_underwater_compute_interfaces_parse_cleanly() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        let mut dirs = vec![root.join("shaders").join("replace"), root.join("target").join("shader-replace")];
+        if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR") {
+            dirs.push(PathBuf::from(target_dir).join("shader-replace"));
+        }
+        let mut checked = 0usize;
+        for dir in dirs {
+            if !dir.is_dir() {
+                continue;
+            }
+            for name in [
+                "6871d6e4b3ac9a10.compute.interface",
+                "926c46bab3b86bd6.compute.interface",
+                "a10179ab7eda0dc3.compute.interface",
+            ] {
+                let p = dir.join(name);
+                if p.is_file() {
+                    let iface = read_interface(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+                    assert_eq!(iface.samplers.len(), 6, "{}", p.display());
+                    assert!(iface.samplers[4].1, "{} s4 must be compare sampler", p.display());
+                    assert!(iface.group_base.is_none(), "{}", p.display());
+                    assert!(!iface.strides, "{}", p.display());
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 3, "expected source AMD underwater .compute.interface sidecars");
     }
 }

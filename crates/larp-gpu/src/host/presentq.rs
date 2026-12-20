@@ -1,7 +1,13 @@
-//! `LARP_PRESENT_QUEUE` (default `auto`: live when Frame Generation is active,
-//! else off; set `1`/`verify`/`0` to override): dedicated direct queue
-//! for swap-chain `Present` (part `present`) and optionally a third direct
-//! queue for first-fill texture event uploads (part `own`).
+//! `LARP_PRESENT_QUEUE` (default `auto`: live when Frame Generation is active
+//! on a non-hybrid/non-Optimus GPU, else off; set `1`/`verify`/`0` to override):
+//! dedicated direct queue for swap-chain `Present` (part `present`) and
+//! optionally a third direct queue for first-fill texture event uploads (part `own`).
+//!
+//! Hybrid/Optimus guard (`09-darner eb2c5177` `0x887A002B` device removal):
+//! `auto` stays `Off` when multiple hardware DXGI adapters are present and
+//! either a laptop/mobile/Max-Q adapter name is detected or a non-primary
+//! hardware adapter owns a display output. Explicit `LARP_PRESENT_QUEUE=1`
+//! still overrides with a warning.
 //!
 //! Why: on D3D12, Streamline DLSS Frame Generation blocks the presenting queue
 //! until FG execution finishes. Moving the swap chain onto its own direct queue
@@ -17,6 +23,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_REMOTE, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+};
 use windows::core::Interface;
 
 use super::Host;
@@ -28,9 +37,95 @@ pub(crate) enum Mode {
     Live,
 }
 
-fn parse_mode(v: &str, fg_active: bool) -> Option<Mode> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AdapterInfo {
+    luid: (u32, i32),
+    dedicated_bytes: u64,
+    has_output: bool,
+    laptop_name: bool,
+    is_software_or_remote: bool,
+}
+
+fn is_laptop_adapter_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("laptop")
+        || lower.contains("max-q")
+        || lower.contains("maxq")
+        || lower.contains("mobile")
+}
+
+fn is_hybrid_present_risk(adapters: &[AdapterInfo], chosen_luid: Option<(u32, i32)>) -> bool {
+    let mut hw_count = 0usize;
+    let mut has_laptop_name = false;
+    for a in adapters {
+        if a.is_software_or_remote {
+            continue;
+        }
+        hw_count += 1;
+        if a.laptop_name {
+            has_laptop_name = true;
+        }
+    }
+    if hw_count < 2 {
+        return false;
+    }
+    if has_laptop_name {
+        return true;
+    }
+    let primary_luid = chosen_luid.or_else(|| {
+        adapters
+            .iter()
+            .filter(|a| !a.is_software_or_remote)
+            .max_by_key(|a| a.dedicated_bytes)
+            .map(|a| a.luid)
+    });
+    primary_luid.is_some_and(|primary| {
+        adapters
+            .iter()
+            .any(|a| !a.is_software_or_remote && a.luid != primary && a.has_output)
+    })
+}
+
+fn detect_hybrid_gpu() -> bool {
+    let chosen_luid = super::chosen_adapter().map(|(_, l)| (l.LowPart, l.HighPart));
+    // SAFETY: plain DXGI factory, adapter, and output enumeration.
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+        return false;
+    };
+    let skip_flags = (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32;
+    let mut adapters = Vec::new();
+    for index in 0..16u32 {
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
+            break;
+        };
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            continue;
+        };
+        let name = String::from_utf16_lossy(&desc.Description);
+        let name = name.trim_end_matches('\0');
+        let has_output = unsafe { adapter.EnumOutputs(0) }.is_ok();
+        adapters.push(AdapterInfo {
+            luid: (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart),
+            dedicated_bytes: desc.DedicatedVideoMemory as u64,
+            has_output,
+            laptop_name: is_laptop_adapter_name(name),
+            is_software_or_remote: desc.Flags & skip_flags != 0,
+        });
+    }
+    is_hybrid_present_risk(&adapters, chosen_luid)
+}
+
+fn is_auto(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "" | "auto")
+}
+
+fn is_explicit_live(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "live" | "true")
+}
+
+fn parse_mode(v: &str, fg_active: bool, hybrid_gpu: bool) -> Option<Mode> {
     match v.trim().to_ascii_lowercase().as_str() {
-        "" | "auto" => Some(if fg_active { Mode::Live } else { Mode::Off }),
+        "" | "auto" => Some(if fg_active && !hybrid_gpu { Mode::Live } else { Mode::Off }),
         "0" | "off" | "false" => Some(Mode::Off),
         "verify" => Some(Mode::Verify),
         "1" | "on" | "live" | "true" => Some(Mode::Live),
@@ -43,13 +138,27 @@ pub(crate) fn mode() -> Mode {
     *MODE.get_or_init(|| {
         let v = std::env::var("LARP_PRESENT_QUEUE").unwrap_or_default();
         let fg_active = crate::slfg::ready() || crate::dlssfg::skodar_asked();
-        let m = match parse_mode(&v, fg_active) {
+        let hybrid_gpu = if (is_auto(&v) && fg_active) || is_explicit_live(&v) {
+            detect_hybrid_gpu()
+        } else {
+            false
+        };
+        let m = match parse_mode(&v, fg_active, hybrid_gpu) {
             Some(m) => m,
             None => {
                 tracing::warn!(value = %v, "LARP_PRESENT_QUEUE: auto, 0, verify, or 1; anything else is off");
                 Mode::Off
             }
         };
+        if is_auto(&v) && fg_active && hybrid_gpu {
+            tracing::info!(
+                "present queue (LARP_PRESENT_QUEUE=auto): disabled on hybrid/Optimus GPU to avoid 0x887A002B device removal; set LARP_PRESENT_QUEUE=1 to force"
+            );
+        } else if m == Mode::Live && hybrid_gpu {
+            tracing::warn!(
+                "present queue (LARP_PRESENT_QUEUE=1): forced live on hybrid/Optimus GPU (risk of 0x887A002B device removal)"
+            );
+        }
         if m != Mode::Off {
             let (present, own) = parts();
             tracing::info!(
@@ -445,13 +554,101 @@ mod tests {
 
     #[test]
     fn parses_mode_values() {
-        assert_eq!(parse_mode("", false), Some(Mode::Off));
-        assert_eq!(parse_mode("", true), Some(Mode::Live));
-        assert_eq!(parse_mode("auto", true), Some(Mode::Live));
-        assert_eq!(parse_mode("0", true), Some(Mode::Off));
-        assert_eq!(parse_mode("off", true), Some(Mode::Off));
-        assert_eq!(parse_mode("verify", false), Some(Mode::Verify));
-        assert_eq!(parse_mode("1", false), Some(Mode::Live));
-        assert_eq!(parse_mode("bogus", false), None);
+        assert_eq!(parse_mode("", false, false), Some(Mode::Off));
+        assert_eq!(parse_mode("", true, false), Some(Mode::Live));
+        assert_eq!(parse_mode("auto", true, false), Some(Mode::Live));
+        assert_eq!(parse_mode("", true, true), Some(Mode::Off));
+        assert_eq!(parse_mode("auto", true, true), Some(Mode::Off));
+        assert_eq!(parse_mode("0", true, false), Some(Mode::Off));
+        assert_eq!(parse_mode("off", true, true), Some(Mode::Off));
+        assert_eq!(parse_mode("verify", false, true), Some(Mode::Verify));
+        assert_eq!(parse_mode("1", false, false), Some(Mode::Live));
+        assert_eq!(parse_mode("1", true, true), Some(Mode::Live));
+        assert_eq!(parse_mode("bogus", false, false), None);
+    }
+
+    #[test]
+    fn hybrid_present_risk_blocks_optimus_and_preserves_desktop_dgpu() {
+        let desktop_only = [AdapterInfo {
+            luid: (1, 0),
+            dedicated_bytes: 12 << 30,
+            has_output: true,
+            laptop_name: false,
+            is_software_or_remote: false,
+        }];
+        assert!(!is_hybrid_present_risk(&desktop_only, Some((1, 0))));
+
+        // Desktop AM5 (idle iGPU enabled in BIOS, monitor attached only to RTX dGPU).
+        let desktop_am5 = [
+            AdapterInfo {
+                luid: (1, 0),
+                dedicated_bytes: 12 << 30,
+                has_output: true,
+                laptop_name: false,
+                is_software_or_remote: false,
+            },
+            AdapterInfo {
+                luid: (2, 0),
+                dedicated_bytes: 512 << 20,
+                has_output: false,
+                laptop_name: false,
+                is_software_or_remote: false,
+            },
+            AdapterInfo {
+                luid: (3, 0),
+                dedicated_bytes: 0,
+                has_output: false,
+                laptop_name: false,
+                is_software_or_remote: true,
+            },
+        ];
+        assert!(!is_hybrid_present_risk(&desktop_am5, Some((1, 0))));
+
+        // Optimus laptop: internal panel wired to iGPU, dGPU named "Laptop GPU".
+        let optimus_named = [
+            AdapterInfo {
+                luid: (10, 0),
+                dedicated_bytes: 8 << 30,
+                has_output: false,
+                laptop_name: true,
+                is_software_or_remote: false,
+            },
+            AdapterInfo {
+                luid: (11, 0),
+                dedicated_bytes: 128 << 20,
+                has_output: true,
+                laptop_name: false,
+                is_software_or_remote: false,
+            },
+        ];
+        assert!(is_hybrid_present_risk(&optimus_named, Some((10, 0))));
+
+        // Optimus laptop with external monitor on dGPU (iGPU idle) — laptop name still guards.
+        let optimus_ext = [
+            AdapterInfo { has_output: true, ..optimus_named[0] },
+            AdapterInfo { has_output: false, ..optimus_named[1] },
+        ];
+        assert!(is_hybrid_present_risk(&optimus_ext, Some((10, 0))));
+
+        // MSHybrid laptop without "Laptop" suffix — secondary adapter owns internal panel.
+        let mshybrid_unnamed = [
+            AdapterInfo { laptop_name: false, ..optimus_named[0] },
+            optimus_named[1],
+        ];
+        assert!(is_hybrid_present_risk(&mshybrid_unnamed, Some((10, 0))));
+        assert!(is_hybrid_present_risk(&mshybrid_unnamed, None));
+
+        // Software adapter with an output flag never triggers hybrid guard alone.
+        let single_plus_sw = [desktop_only[0], AdapterInfo {
+            luid: (9, 0),
+            dedicated_bytes: 0,
+            has_output: true,
+            laptop_name: true,
+            is_software_or_remote: true,
+        }];
+        assert!(!is_hybrid_present_risk(&single_plus_sw, Some((1, 0))));
+        assert!(is_laptop_adapter_name("NVIDIA GeForce RTX 4060 Laptop GPU"));
+        assert!(is_laptop_adapter_name("NVIDIA GeForce RTX 2080 with Max-Q Design"));
+        assert!(!is_laptop_adapter_name("NVIDIA GeForce RTX 3080 Ti"));
     }
 }

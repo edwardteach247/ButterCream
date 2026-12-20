@@ -272,6 +272,17 @@ mod tests {
         assert_eq!(parse_frame_ahead_config(Some("2")), FrameAheadConfig::Fixed(2));
         assert_eq!(parse_frame_ahead_config(Some("verify")), FrameAheadConfig::Verify);
         assert_eq!(parse_frame_ahead_config(Some("garbage")), FrameAheadConfig::Auto);
+
+        assert!(parse_frame_ahead_zero_guard(None));
+        assert!(parse_frame_ahead_zero_guard(Some("")));
+        assert!(parse_frame_ahead_zero_guard(Some("1")));
+        assert!(parse_frame_ahead_zero_guard(Some("on")));
+        assert!(parse_frame_ahead_zero_guard(Some(" TRUE ")));
+        assert!(parse_frame_ahead_zero_guard(Some("garbage")));
+        assert!(!parse_frame_ahead_zero_guard(Some("0")));
+        assert!(!parse_frame_ahead_zero_guard(Some("off")));
+        assert!(!parse_frame_ahead_zero_guard(Some(" FALSE ")));
+        assert!(!parse_frame_ahead_zero_guard(Some(" 0 ")));
     }
 
     #[test]
@@ -280,24 +291,26 @@ mod tests {
         assert_eq!(ctrl.target(), 1);
         assert!(!ctrl.should_gate_frame_start(false));
 
-        // 1440p GPU-bound (~45 FPS, 98% GPU busy, 1+ present in flight, ~1.2x frame land time):
-        // needs 3 consecutive windows before dropping target 1 -> 0 (hysteresis prevents spikes).
-        let gpu_bound_1440p = WindowSample {
+        // Steady moderately GPU-bound 1440p (~45 FPS, 96.1% GPU busy, < 28 ms,
+        // 1+ present in flight, ~1.17x land ratio, low variance): needs 6 consecutive
+        // windows (~2.0 s) before dropping target 1 -> 0.
+        let steady_gpu_1440p = WindowSample {
             wall_us: 333_000,
             frames: 15,
-            gpu_wait_us: 326_000, // 97.9%
+            gpu_wait_us: 320_000, // 96.1%
             air_sum: 16,          // ~1.07 presents flying
             landed: 15,
             land_us_sum: 390_000, // ~26 ms avg land vs ~22.2 ms frame = 1.17x
             infgpu: false,
         };
-        assert_eq!(ctrl.observe(gpu_bound_1440p), (1, false));
-        assert_eq!(ctrl.observe(gpu_bound_1440p), (1, false));
-        assert_eq!(ctrl.observe(gpu_bound_1440p), (0, true));
+        for _ in 0..5 {
+            assert_eq!(ctrl.observe(steady_gpu_1440p), (1, false));
+        }
+        assert_eq!(ctrl.observe(steady_gpu_1440p), (0, true));
         assert!(ctrl.should_gate_frame_start(false));
         assert!(!ctrl.should_gate_frame_start(true));
 
-        // Once at target == 0 on 1440p, `air` drops near 0 while GPU stays ~92% busy
+        // Once at target == 0 on steady 1440p, `air` drops near 0 while GPU stays ~92% busy
         // and post-present land ratio stays ~65%: must NOT oscillate back to 1!
         let gpu_bound_after_zero = WindowSample {
             wall_us: 333_000,
@@ -308,12 +321,13 @@ mod tests {
             land_us_sum: 215_000, // ~14.3 ms vs ~22.2 ms frame = 0.64x
             infgpu: false,
         };
-        for _ in 0..12 {
+        for _ in 0..60 {
             assert_eq!(ctrl.observe(gpu_bound_after_zero), (0, true));
         }
 
         // Dropping clearly out of GPU-bound (e.g. menu / light scene, 65% GPU busy, low land)
-        // requires 6 sustained windows after EWMA decays before returning cleanly to 1.
+        // requires 6 sustained windows after EWMA decays before returning cleanly to 1,
+        // without tripping the protective/starvation cooldown.
         let light_scene = WindowSample {
             wall_us: 333_000,
             frames: 35,
@@ -331,7 +345,117 @@ mod tests {
             }
         }
         assert!(recovered, "adaptive frame_ahead must recover to 1 when sustained CPU-bound");
+        assert_eq!(ctrl.cooldown_windows, 0, "clean headroom recovery must not trigger cooldown");
+        assert_eq!(ctrl.starve_count, 0);
         assert!(!ctrl.should_gate_frame_start(false));
+    }
+
+    #[test]
+    fn adaptive_frame_ahead_guard_blocks_heavy_saturated_and_spiky_1440p() {
+        // Steady 1440p @ ~98% GPU busy (4.4.0 Tour-Explosion saturation): must stay at 1.
+        let saturated_98 = WindowSample {
+            wall_us: 333_000,
+            frames: 15,
+            gpu_wait_us: 326_000, // 97.9%
+            air_sum: 16,
+            landed: 15,
+            land_us_sum: 390_000, // 1.17x
+            infgpu: false,
+        };
+        let mut ctrl = AdaptiveFrameAhead::new(FrameAheadConfig::Auto);
+        for _ in 0..20 {
+            assert_eq!(ctrl.observe(saturated_98), (1, false));
+        }
+
+        // Heavy 40 ms explosion frames @ 95.6% GPU: must stay at 1 even below 97% GPU.
+        let explosion_40ms = WindowSample {
+            wall_us: 320_000,
+            frames: 8,            // 40.0 ms/frame
+            gpu_wait_us: 306_000, // 95.6%
+            air_sum: 10,
+            landed: 8,
+            land_us_sum: 380_000, // 1.19x
+            infgpu: false,
+        };
+        let mut ctrl = AdaptiveFrameAhead::new(FrameAheadConfig::Auto);
+        for _ in 0..20 {
+            assert_eq!(ctrl.observe(explosion_40ms), (1, false));
+        }
+
+        // Deeply backlogged queue (~1.59x land) @ 96.1% GPU: must stay at 1.
+        let deep_backlog = WindowSample {
+            wall_us: 333_000,
+            frames: 15,
+            gpu_wait_us: 320_000, // 96.1%
+            air_sum: 16,
+            landed: 15,
+            land_us_sum: 530_000, // 1.59x
+            infgpu: false,
+        };
+        let mut ctrl = AdaptiveFrameAhead::new(FrameAheadConfig::Auto);
+        for _ in 0..20 {
+            assert_eq!(ctrl.observe(deep_backlog), (1, false));
+        }
+
+        // High-variance spikes (alternating 18.5 ms <-> 27.7 ms with busy/land/air all
+        // inside the safe entry band): swing guard must keep frame_ahead at 1.
+        let spike_lo = WindowSample {
+            wall_us: 333_000,
+            frames: 18,           // 18.5 ms
+            gpu_wait_us: 320_000, // 96.1%
+            air_sum: 16,
+            landed: 18,
+            land_us_sum: 400_000, // 1.20x
+            infgpu: false,
+        };
+        let spike_hi = WindowSample {
+            wall_us: 333_000,
+            frames: 12,           // 27.75 ms
+            gpu_wait_us: 320_000, // 96.1%
+            air_sum: 16,
+            landed: 12,
+            land_us_sum: 400_000, // 1.20x
+            infgpu: false,
+        };
+        let mut ctrl = AdaptiveFrameAhead::new(FrameAheadConfig::Auto);
+        for i in 0..20 {
+            let s = if i % 2 == 0 { spike_lo } else { spike_hi };
+            assert_eq!(ctrl.observe(s), (1, false));
+        }
+
+        // Protective bailout: once in frame_ahead=0 on steady 96.1% GPU, two consecutive
+        // windows of 40 ms explosions, 98% saturation, or high-variance spikes must
+        // restore frame_ahead=1 and engage anti-thrash cooldown.
+        let steady_96 = WindowSample {
+            wall_us: 333_000,
+            frames: 15,
+            gpu_wait_us: 320_000, // 96.1%
+            air_sum: 16,
+            landed: 15,
+            land_us_sum: 400_000, // 1.20x
+            infgpu: false,
+        };
+        for burst in [
+            [explosion_40ms, explosion_40ms],
+            [saturated_98, saturated_98],
+            [spike_hi, spike_lo],
+        ] {
+            let mut b = AdaptiveFrameAhead::new(FrameAheadConfig::Auto);
+            for _ in 0..5 {
+                assert_eq!(b.observe(steady_96), (1, false));
+            }
+            assert_eq!(b.observe(steady_96), (0, true));
+            assert_eq!(b.observe(burst[0]), (0, true));
+            assert_eq!(b.observe(burst[1]), (1, false));
+            assert!(b.cooldown_windows > 0);
+        }
+
+        // Opt-out LARP_FRAME_AHEAD_ZERO_GUARD=0 restores legacy V5-A6 auto-zero behavior
+        // for A/B profiling.
+        let mut legacy = AdaptiveFrameAhead::new_with_guard(FrameAheadConfig::Auto, false);
+        assert_eq!(legacy.observe(saturated_98), (1, false));
+        assert_eq!(legacy.observe(saturated_98), (1, false));
+        assert_eq!(legacy.observe(saturated_98), (0, true));
     }
 
     #[test]
@@ -412,14 +536,15 @@ mod tests {
         let deep_gpu = WindowSample {
             wall_us: 333_000,
             frames: 15,
-            gpu_wait_us: 326_000,
+            gpu_wait_us: 320_000, // 96.1% (inside safe entry band)
             air_sum: 16,
             landed: 15,
-            land_us_sum: 400_000,
+            land_us_sum: 400_000, // 1.20x
             infgpu: false,
         };
-        assert_eq!(osc.observe(deep_gpu), (1, false));
-        assert_eq!(osc.observe(deep_gpu), (1, false));
+        for _ in 0..5 {
+            assert_eq!(osc.observe(deep_gpu), (1, false));
+        }
         assert_eq!(osc.observe(deep_gpu), (0, true));
         let starved = WindowSample {
             wall_us: 333_000,
@@ -850,10 +975,42 @@ pub(crate) fn frame_ahead_config() -> FrameAheadConfig {
         let cfg = parse_frame_ahead_config(std::env::var("LARP_FRAME_AHEAD").ok().as_deref());
         if cfg == FrameAheadConfig::Auto {
             tracing::info!(
-                "frame ahead (V5-A6): adaptive auto mode active (1 frame ahead when CPU-bound/infgpu, 0 when sustained GPU-bound)"
+                zero_guard = frame_ahead_zero_guard(),
+                "frame ahead (V5-A6/V6-A2): adaptive auto mode active (1 frame ahead when CPU-bound/infgpu or heavy/saturated/high-variance GPU-bound, 0 only in steady moderately-bound GPU windows)"
             );
         }
         cfg
+    })
+}
+
+/// `LARP_FRAME_AHEAD_ZERO_GUARD=1|0` (default ON = `1`): protects
+/// `LARP_FRAME_AHEAD=auto` from dropping the 1-frame CPU/GPU overlap cushion
+/// into `frame_ahead=0` thrashing on heavy (`>= 28 ms`), saturated (`>= 97%`
+/// GPU), deeply backlogged (`>= 1.45x` land), or high-variance (`>= 12%`
+/// window-to-window frame-time swing) regimes (`V6-A2`).
+/// Set `LARP_FRAME_AHEAD_ZERO_GUARD=0` (or `off`/`false`) to restore the
+/// legacy V5-A6 uncapped auto-zero rule for A/B profiling. Explicit
+/// `LARP_FRAME_AHEAD` overrides (`0`, `1`, `2`, `verify`) always take precedence.
+fn parse_frame_ahead_zero_guard(raw: Option<&str>) -> bool {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false") => false,
+        None | Some("" | "1" | "on" | "true") => true,
+        Some(_) => true,
+    }
+}
+
+pub(crate) fn frame_ahead_zero_guard() -> bool {
+    static GUARD: OnceLock<bool> = OnceLock::new();
+    *GUARD.get_or_init(|| {
+        let on = parse_frame_ahead_zero_guard(
+            std::env::var("LARP_FRAME_AHEAD_ZERO_GUARD").ok().as_deref(),
+        );
+        if !on {
+            tracing::info!(
+                "frame ahead (V6-A2): LARP_FRAME_AHEAD_ZERO_GUARD=0; using legacy V5-A6 auto-zero thresholds"
+            );
+        }
+        on
     })
 }
 
@@ -873,10 +1030,13 @@ pub(crate) struct WindowSample {
 #[derive(Clone, Copy, Debug)]
 struct AdaptiveFrameAhead {
     config: FrameAheadConfig,
+    guard_zero: bool,
     gpu_bound: bool,
     initialized: bool,
     busy_ema_pm: u32,
     land_ema_pm: u32,
+    frame_us_ema: u64,
+    swing_ema_pm: u32,
     enter_streak: u8,
     exit_streak: u8,
     windows_in_zero: u16,
@@ -889,20 +1049,39 @@ impl AdaptiveFrameAhead {
     const MIN_WINDOW_FRAMES: u32 = 4;
     /// Ignore ultra-short menu/fade frames (< 6 ms, > 166 FPS) when entering GPU-bound mode.
     const MIN_ENTER_FRAME_US: u64 = 6_000;
+    /// V6-A2 guard: keep heavy frames (>= 28 ms, below 30-40 ms explosion/DT stalls)
+    /// on `frame_ahead = 1` so `CardWait`/`LineWait` spikes keep the 1-frame overlap cushion.
+    const MAX_ENTER_FRAME_US: u64 = 28_000;
     /// Enter GPU-bound (`1 -> 0`): >= 95.0% sustained GPU busy AND >= 1.10x post-present
     /// land ratio (over 1 full frame queued on GPU) AND >= 0.65 earlier presents flying,
-    /// held for 3 consecutive windows (~1.0 s). Keeps balanced CPU/GPU regimes (`maxfps`
-    /// @ ~94% GPU / 0.70-1.05x land) at `frame_ahead = 1` with zero throughput loss.
+    /// held for 3 consecutive windows (~1.0 s) in legacy mode or 6 windows (~2.0 s) when
+    /// `guard_zero` is active. Keeps balanced CPU/GPU regimes (`maxfps` @ ~94.3% GPU /
+    /// 0.70-1.05x land) at `frame_ahead = 1` with zero throughput loss.
     const ENTER_BUSY_PM: u32 = 950;
+    /// V6-A2 guard: do not drop the overlap cushion when GPU is saturated (>= 97.0% busy,
+    /// e.g. 4.4.0 1440p @ 98% GPU -> 426 CardWait hitches), deeply backlogged (>= 1.45x
+    /// land ratio), or oscillating (>= 12.0% window-to-window frame-time swing).
+    const MAX_ENTER_BUSY_PM: u32 = 970;
     const ENTER_LAND_PM: u32 = 1_100;
+    const MAX_ENTER_LAND_PM: u32 = 1_450;
     const ENTER_AIR_PM: u32 = 650;
+    const MAX_ENTER_SWING_PM: u32 = 120;
     const ENTER_STREAK: u8 = 3;
+    const GUARD_ENTER_STREAK: u8 = 6;
     /// Exit GPU-bound (`0 -> 1`): <= 78.0% GPU busy, OR (<= 85.0% GPU busy AND <= 35%
     /// post-present land ratio), held for 6 consecutive windows (~2.0 s).
     const EXIT_BUSY_LOW_PM: u32 = 780;
     const EXIT_BUSY_MID_PM: u32 = 850;
     const EXIT_LAND_PM: u32 = 350;
     const EXIT_STREAK: u8 = 6;
+    /// V6-A2 protective bailout (active throughout `frame_ahead = 0` when `guard_zero`
+    /// is on): if frames turn heavy (>= 30 ms), saturated (>= 97.5% GPU), volatile
+    /// (>= 18.0% frame-time swing), or deeply backlogged (>= 1.55x land EMA) for 2
+    /// consecutive windows (~0.66 s), restore `frame_ahead = 1` with backoff cooldown.
+    const EXIT_HEAVY_FRAME_US: u64 = 30_000;
+    const EXIT_SATURATED_BUSY_PM: u32 = 975;
+    const EXIT_SWING_PM: u32 = 180;
+    const EXIT_HIGH_LAND_PM: u32 = 1_550;
     /// Fast GPU-starvation bailout: if dropping to `frame_ahead = 0` starves the GPU
     /// (busy <= 82.0%) within the first ~20 s (60 windows), recover to `1` in 2 windows
     /// and apply exponential backoff (`180 -> 600 -> 1800` windows = ~1 -> 3.3 -> 10 min)
@@ -912,12 +1091,19 @@ impl AdaptiveFrameAhead {
     const STARVE_STREAK: u8 = 2;
 
     fn new(config: FrameAheadConfig) -> Self {
+        Self::new_with_guard(config, true)
+    }
+
+    fn new_with_guard(config: FrameAheadConfig, guard_zero: bool) -> Self {
         Self {
             config,
+            guard_zero,
             gpu_bound: false,
             initialized: false,
             busy_ema_pm: 0,
             land_ema_pm: 0,
+            frame_us_ema: 0,
+            swing_ema_pm: 0,
             enter_streak: 0,
             exit_streak: 0,
             windows_in_zero: 0,
@@ -956,28 +1142,61 @@ impl AdaptiveFrameAhead {
         let avg_land_us = if s.landed > 0 { s.land_us_sum / s.landed } else { 0 };
         let land_pm = ((avg_land_us.saturating_mul(1_000)) / frame_us).min(3_000) as u32;
         let air_pm = ((s.air_sum.saturating_mul(1_000)) / u64::from(s.frames)).min(3_000) as u32;
+        // Relative window-to-window frame-time deviation from the smoothed EMA (per-mille):
+        // zero-overhead volatility proxy using existing `WindowSample` fields.
+        let swing_pm = if self.initialized && self.frame_us_ema > 0 {
+            let diff = frame_us.abs_diff(self.frame_us_ema);
+            ((diff.saturating_mul(1_000)) / self.frame_us_ema).min(3_000) as u32
+        } else {
+            0
+        };
 
         if !self.initialized {
             self.initialized = true;
             self.busy_ema_pm = busy_pm;
             self.land_ema_pm = land_pm;
+            self.frame_us_ema = frame_us;
+            self.swing_ema_pm = 0;
         } else {
             self.busy_ema_pm = (self.busy_ema_pm * 3 + busy_pm) / 4;
             self.land_ema_pm = (self.land_ema_pm * 3 + land_pm) / 4;
+            self.frame_us_ema = self.frame_us_ema.saturating_mul(3).saturating_add(frame_us) / 4;
+            self.swing_ema_pm = (self.swing_ema_pm * 3 + swing_pm) / 4;
         }
+
+        // Guard applies to `Auto` only so explicit `LARP_FRAME_AHEAD=0` overrides are preserved verbatim.
+        let guard_active = self.guard_zero && self.config == FrameAheadConfig::Auto;
 
         if !self.gpu_bound {
             if self.cooldown_windows > 0 {
                 self.cooldown_windows -= 1;
                 self.enter_streak = 0;
             } else {
-                let enter = frame_us >= Self::MIN_ENTER_FRAME_US
+                let base_enter = frame_us >= Self::MIN_ENTER_FRAME_US
                     && self.busy_ema_pm >= Self::ENTER_BUSY_PM
                     && self.land_ema_pm >= Self::ENTER_LAND_PM
                     && air_pm >= Self::ENTER_AIR_PM;
+                let enter = if guard_active {
+                    base_enter
+                        && busy_pm >= Self::ENTER_BUSY_PM
+                        && busy_pm < Self::MAX_ENTER_BUSY_PM
+                        && self.busy_ema_pm < Self::MAX_ENTER_BUSY_PM
+                        && frame_us < Self::MAX_ENTER_FRAME_US
+                        && self.frame_us_ema < Self::MAX_ENTER_FRAME_US
+                        && self.land_ema_pm < Self::MAX_ENTER_LAND_PM
+                        && swing_pm <= Self::MAX_ENTER_SWING_PM
+                        && self.swing_ema_pm <= Self::MAX_ENTER_SWING_PM
+                } else {
+                    base_enter
+                };
+                let needed = if guard_active {
+                    Self::GUARD_ENTER_STREAK
+                } else {
+                    Self::ENTER_STREAK
+                };
                 if enter {
                     self.enter_streak = self.enter_streak.saturating_add(1);
-                    if self.enter_streak >= Self::ENTER_STREAK {
+                    if self.enter_streak >= needed {
                         self.gpu_bound = true;
                         self.enter_streak = 0;
                         self.exit_streak = 0;
@@ -991,17 +1210,33 @@ impl AdaptiveFrameAhead {
             self.windows_in_zero = self.windows_in_zero.saturating_add(1);
             let early_starve =
                 self.windows_in_zero <= Self::STARVE_WINDOW_LIMIT && self.busy_ema_pm <= Self::STARVE_BUSY_PM;
+            // Gate saturation/swing/backlog checks on `busy_pm >= EXIT_BUSY_MID_PM` so a clean
+            // drop into CPU-bound headroom uses the normal exit path without tripping cooldown.
+            let protect = guard_active
+                && (frame_us >= Self::EXIT_HEAVY_FRAME_US
+                    || self.frame_us_ema >= Self::EXIT_HEAVY_FRAME_US
+                    || (busy_pm >= Self::EXIT_BUSY_MID_PM
+                        && (busy_pm >= Self::EXIT_SATURATED_BUSY_PM
+                            || self.busy_ema_pm >= Self::EXIT_SATURATED_BUSY_PM
+                            || swing_pm >= Self::EXIT_SWING_PM
+                            || self.swing_ema_pm >= Self::EXIT_SWING_PM
+                            || self.land_ema_pm >= Self::EXIT_HIGH_LAND_PM)));
             let exit = early_starve
+                || protect
                 || self.busy_ema_pm <= Self::EXIT_BUSY_LOW_PM
                 || (self.busy_ema_pm <= Self::EXIT_BUSY_MID_PM && self.land_ema_pm <= Self::EXIT_LAND_PM);
             if exit {
                 self.exit_streak = self.exit_streak.saturating_add(1);
-                let needed = if early_starve { Self::STARVE_STREAK } else { Self::EXIT_STREAK };
+                let needed = if early_starve || protect {
+                    Self::STARVE_STREAK
+                } else {
+                    Self::EXIT_STREAK
+                };
                 if self.exit_streak >= needed {
                     self.gpu_bound = false;
                     self.exit_streak = 0;
                     self.enter_streak = 0;
-                    if early_starve {
+                    if early_starve || protect {
                         self.starve_count = self.starve_count.saturating_add(1);
                         self.cooldown_windows = match self.starve_count {
                             1 => 180,
@@ -1031,7 +1266,7 @@ pub(crate) fn observe_frame_ahead_window(sample: WindowSample) {
     }
     let (prev_gpu_bound, target, gpu_bound, busy_ema, land_ema) = {
         let mut guard = ADAPTIVE_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let state = guard.get_or_insert_with(|| AdaptiveFrameAhead::new(cfg));
+        let state = guard.get_or_insert_with(|| AdaptiveFrameAhead::new_with_guard(cfg, frame_ahead_zero_guard()));
         let prev = state.gpu_bound;
         let (target, now_bound) = state.observe(sample);
         (prev, target, now_bound, state.busy_ema_pm, state.land_ema_pm)

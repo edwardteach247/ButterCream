@@ -303,6 +303,13 @@ pub(super) fn plan_position_into(
     );
 }
 
+/// Dispatches one thread per triangle corner while keeping thread 0 alive to
+/// write the header of an empty geometry (`67-moist-larp ad520c41`).
+#[inline]
+fn triangle_copy_groups(triangles: u32) -> u32 {
+    triangles.saturating_mul(3).div_ceil(64).clamp(1, MAX_TRI_GROUPS_PER_ITEM)
+}
+
 pub(super) fn plan_triangle_into(
     specs: &[TriangleSpec],
     order: &mut Vec<usize>,
@@ -315,7 +322,7 @@ pub(super) fn plan_triangle_into(
         items,
         batches,
         |s| (s.vb_base, s.ib_base, s.tf_base, s.uav_base),
-        |s| s.item.triangles.div_ceil(64).clamp(1, MAX_TRI_GROUPS_PER_ITEM),
+        |s| triangle_copy_groups(s.item.triangles),
         |s, group_start, group_end| {
             let mut item = s.item;
             item.group_start = group_start;
@@ -569,7 +576,7 @@ impl Megakernels {
         if specs.len() == 1 {
             let s = specs[0];
             let item = s.item;
-            let groups = item.triangles.div_ceil(64).clamp(1, MAX_TRI_GROUPS_PER_ITEM);
+            let groups = triangle_copy_groups(item.triangles);
             let constants = [
                 item.triangles,
                 item.first,
@@ -861,10 +868,10 @@ mod tests {
         ];
         let (t_items, t_batches) = plan_triangle_batches(&tri_specs);
         assert_eq!(t_batches.len(), 1);
-        // Zero-triangle geom still gets 1 group to write its header offset; 129 tris -> 3 groups.
-        assert_eq!(t_batches[0].total_groups, 4);
+        // Zero-triangle geom still gets 1 group to write its header offset; 129 tris = 387 corners -> 7 groups.
+        assert_eq!(t_batches[0].total_groups, 8);
         assert_eq!((t_items[0].group_start, t_items[0].group_end, t_items[0].threads), (0, 1, 64));
-        assert_eq!((t_items[1].group_start, t_items[1].group_end, t_items[1].threads), (1, 4, 192));
+        assert_eq!((t_items[1].group_start, t_items[1].group_end, t_items[1].threads), (1, 8, 448));
     }
 
     #[test]

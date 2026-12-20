@@ -799,6 +799,136 @@ struct Name {
 /// brought it.
 type Hashes = BTreeMap<(u32, u32), (u64, Kind, bool)>;
 
+/// Layouts have at most 16 mip levels. Keep a mask of completed title
+/// levels per slice, with up to four slices inline. A volume uses slice 0.
+#[derive(Clone, Debug)]
+enum PieceMasks {
+    Inline { masks: [u16; 4], len: u8 },
+    Heap(Vec<u16>),
+}
+
+impl PieceMasks {
+    const fn new() -> Self {
+        Self::Inline { masks: [0; 4], len: 0 }
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        *self = Self::new();
+    }
+
+    fn resize(&mut self, new_len: usize, value: u16) {
+        match self {
+            Self::Inline { masks, len } => {
+                let cur = usize::from(*len);
+                if new_len <= 4 {
+                    if new_len > cur {
+                        masks[cur..new_len].fill(value);
+                    }
+                    *len = new_len as u8;
+                } else {
+                    let mut v = Vec::with_capacity(new_len);
+                    v.extend_from_slice(&masks[..cur]);
+                    v.resize(new_len, value);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.resize(new_len, value),
+        }
+    }
+}
+
+impl std::ops::Deref for PieceMasks {
+    type Target = [u16];
+
+    fn deref(&self) -> &[u16] {
+        match self {
+            Self::Inline { masks, len } => &masks[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+impl std::ops::DerefMut for PieceMasks {
+    fn deref_mut(&mut self) -> &mut [u16] {
+        match self {
+            Self::Inline { masks, len } => &mut masks[..usize::from(*len)],
+            Self::Heap(v) => v.as_mut_slice(),
+        }
+    }
+}
+
+fn mark_pieces(done: &mut PieceMasks, pieces: impl IntoIterator<Item = (u32, u32)>) {
+    for (level, slice) in pieces {
+        let Some(bit) = 1u16.checked_shl(level) else {
+            continue;
+        };
+        let slice = slice as usize;
+        if slice >= done.len() {
+            done.resize(slice + 1, 0);
+        }
+        done[slice] |= bit;
+    }
+}
+
+/// The title can request a range extending past the layout. In particular,
+/// an exclusive end of 16 must include the top bit without wrapping to 0.
+fn level_mask((start, end): (u32, u32)) -> u16 {
+    let from = |level| u16::MAX.checked_shl(level).unwrap_or(0);
+    from(start) & !from(end)
+}
+
+fn missing_in_range(done: &[u16], levels: (u32, u32), slices: u32) -> usize {
+    let mask = level_mask(levels);
+    let expected = levels.1.saturating_sub(levels.0) as usize * slices as usize;
+    let present: usize = done
+        .iter()
+        .take(slices as usize)
+        .map(|bits| (bits & mask).count_ones() as usize)
+        .sum();
+    expected - present
+}
+
+fn missing_pieces(shape: &Shape, new: (u32, u32), done: &[u16]) -> usize {
+    let layout = shape.layout();
+    let volume = layout.desc.dimension == larp_formats::texture::Dimension::Tex3d;
+    let slices = if volume { 1 } else { layout.slices };
+    missing_in_range(done, (new.0, new.1.min(layout.desc.mips)), slices)
+}
+
+/// A failed growth can leave the shown texture coarser than the target.
+/// A partial first upload can lack pieces even at the expected base.
+/// Only a complete, unshifted 2D read can supply extra levels here.
+/// A queued predecessor can still fail while we detile, so [`record_pieces`]
+/// keeps the original delta until every replacement piece is present.
+fn read_levels(r: &Record, c: &Change, shape: &Shape, offset: u64, len: usize) -> (u32, u32) {
+    let layout = shape.layout();
+    if offset == 0
+        && len as u64 >= layout.size
+        && r.range.kind == Kind::InPlace
+        && !r.range.shifted
+        && !c.found
+        && c.new.0 < c.new.1
+        && c.new.1 < layout.desc.mips
+        && layout.desc.dimension == larp_formats::texture::Dimension::Tex2d
+        && (!r.shown_whole
+            || r.shown.as_ref().is_none_or(|(base, ..)| *base > c.new.1)
+            || r.changes.front().is_some_and(|front| front.id != c.id))
+    {
+        return (c.first, layout.desc.mips);
+    }
+    c.new
+}
+
+fn record_pieces(c: &mut Change, new: (u32, u32), slices: u32, pieces: Vec<(u32, u32)>) {
+    // Only a slice belonging to this layout can grow the masks or
+    // satisfy the requested-level test at publication.
+    mark_pieces(&mut c.done, pieces.into_iter().filter(|&(_, slice)| slice < slices));
+    if new.1 > c.new.1 && missing_in_range(&c.done, new, slices) == 0 {
+        c.new = new;
+    }
+}
+
 /// A change of a handle's level set ([`hand_out`], [`set_levels`]).
 struct Change {
     /// Its number in the handle's changes.
@@ -815,8 +945,8 @@ struct Change {
     /// Its buffers not yet landed and detiled.
     open: u32,
     issued: bool,
-    /// The new levels' pieces detiled from its buffers, (level, slice).
-    done: BTreeSet<(u32, u32)>,
+    /// One mask per slice, with a bit set for each detiled mip level.
+    done: PieceMasks,
     /// The name of its texture, if the handle's content has one.
     name: Option<Name>,
     /// Its texture was found in the store ([`Store::find`]): the change is
@@ -1953,7 +2083,7 @@ fn open_change(
         hosted,
         open: 0,
         issued: false,
-        done: BTreeSet::new(),
+        done: PieceMasks::new(),
         name,
         found,
         found_hashes,
@@ -2411,13 +2541,15 @@ pub fn landed(into: Destination, ok: bool) {
         let id = b.change?;
         let cpu = r.range.cpu_read;
         let origin = (r.range.kind, r.range.shifted);
-        let c = r.changes.iter_mut().find(|c| c.id == id)?;
-        if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
-            let image = (r.range.shifted && c.first > 0).then_some((r.key, c.first));
+        let c_ref = r.changes.iter().find(|c| c.id == id)?;
+        if let (Some(shape), Some(hosted), false) = (c_ref.shape.clone(), c_ref.hosted.clone(), b.failed) {
+            let new = read_levels(r, c_ref, &shape, b.offset, b.memory.len);
+            let image = (r.range.shifted && c_ref.first > 0).then_some((r.key, c_ref.first));
             let content = r.range.content;
-            return Some((b, Work::Change { id, shape, hosted, new: c.new, cpu, image, origin, content }));
+            return Some((b, Work::Change { id, shape, hosted, new, cpu, image, origin, content }));
         }
         // (Nothing to detile: the change goes on without it.)
+        let c = r.changes.iter_mut().find(|c| c.id == id)?;
         c.open -= 1;
         advance(&mut m.store, &mut m.prewarm_hosted, handle, r);
         None
@@ -2513,7 +2645,9 @@ pub fn landed(into: Destination, ok: bool) {
             r.cpu_image = cpu_image_of(r, &shape);
         }
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
-        c.done.extend(d.done);
+        let layout = shape.layout();
+        let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+        record_pieces(c, new, slices, d.done);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
         advance(&mut m.store, &mut m.prewarm_hosted, handle, r);
@@ -2735,6 +2869,51 @@ fn relocated(
 /// level 0 is, where that is not the texture's own ([`Range::shifted`]).
 /// The bytes detiled are counted in `count`. With `hashes`, each piece
 /// detiled is hashed ([`Detiled::hashes`]).
+/// A CPU reader needs tight element rows (block rows for BC). Detile once
+/// into cached memory, then stream the same rows into the upload footprint.
+/// The existing CPU image represents one plane only; volumes and incompatible
+/// footprints fall back to the regular detile path.
+fn cpu_mip0(
+    layout: &larp_formats::texture::Layout,
+    tiled: &[u8],
+    part: &crate::texture::Part,
+    row_bytes: u64,
+    upload: &mut [std::mem::MaybeUninit<u8>],
+) -> Option<Vec<u8>> {
+    let m = layout.mips.first()?;
+    let f = part.footprint.Footprint;
+    let pitch = f.RowPitch as usize;
+    let row = (m.width as usize).checked_mul(layout.desc.element_bytes as usize)?;
+    let rows = m.height as usize;
+    if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d
+        || layout.desc.samples != 1
+        || f.Depth != 1
+        || part.rows != m.height
+        || rows == 0
+        || row == 0
+        || row_bytes != row as u64
+        || pitch < row
+    {
+        return None;
+    }
+    // GetCopyableFootprints need not include padding after the last row.
+    let span = (rows - 1).checked_mul(pitch)?.checked_add(row)?;
+    let dst = upload.get_mut(..span)?;
+    let len = row.checked_mul(rows)?;
+    let mut image = vec![0u8; len];
+    layout.detile(tiled, 0, part.slice, &mut image, row, len).ok()?;
+    if pitch == row {
+        // SAFETY: `image` is disjoint from `upload` and `dst.len() == len == image.len()`.
+        unsafe { std::ptr::copy_nonoverlapping(image.as_ptr(), dst.as_mut_ptr().cast::<u8>(), len) };
+    } else {
+        for (out, src) in dst.chunks_mut(pitch).zip(image.chunks_exact(row)) {
+            // SAFETY: `image` is disjoint from `upload` and each `out` chunk has length `>= row`.
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), out.as_mut_ptr().cast::<u8>(), row) };
+        }
+    }
+    Some(image)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn detile(
     shape: &Shape,
@@ -2805,7 +2984,7 @@ fn detile(
         total = total.next_multiple_of(PLACEMENT);
         f.Offset = total;
         total += n;
-        parts.push((level, slice, sub, f, rows, row_bytes));
+        parts.push((level, slice, sub, f, rows, row_bytes, n));
     }
     if parts.is_empty() {
         return d;
@@ -2833,7 +3012,7 @@ fn detile(
                 relocated_layout = relocated(layout, slice, offset, len, &pieces, shift);
                 (&relocated_layout, 0)
             };
-            for &(level, s, sub, f, rows, _) in parts.iter().filter(|p| p.1 == slice) {
+            for &(level, s, sub, f, rows, _, _) in parts.iter().filter(|p| p.1 == slice) {
                 let Some(job) = crate::gpu_detile::build_job(
                     r,
                     level - shift,
@@ -2889,7 +3068,7 @@ fn detile(
     };
     let mut copies = Vec::with_capacity(parts.len());
     if let Some(paint) = paint_2d {
-        for &(level, slice, sub, mut f, rows, row_bytes) in &parts {
+        for &(level, slice, sub, mut f, rows, row_bytes, _) in &parts {
             // SAFETY: `upload_memory(total)` covers every planned footprint.
             unsafe {
                 crate::texture_override::fill(
@@ -2929,17 +3108,29 @@ fn detile(
             relocated_layout = relocated(layout, slice, offset, len, &pieces, shift);
             (&relocated_layout, 0)
         };
-        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64)> =
+        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> =
             parts.iter().filter(|p| p.1 == slice).collect();
-        let detile_parts: Vec<crate::texture::Part> = these
-            .iter()
-            .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
-            .collect();
-        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
+        let mut cpu_image = None;
+        let mut detile_parts = Vec::with_capacity(these.len());
+        for &&(level, _, _, footprint, rows, row_bytes, n) in &these {
+            let part = crate::texture::Part { mip: level - shift, slice: in_layout, footprint, rows };
+            if cpu && level == 0 && shift == 0 {
+                // SAFETY: `upload_memory(total)` reserves `n` disjoint bytes at `footprint.Offset`.
+                let upload = unsafe {
+                    std::slice::from_raw_parts_mut(data.add(footprint.Offset as usize).cast(), n as usize)
+                };
+                cpu_image = cpu_mip0(r, bytes, &part, row_bytes, upload);
+                if cpu_image.is_some() {
+                    continue;
+                }
+            }
+            detile_parts.push(part);
+        }
+        if !detile_parts.is_empty() && !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
-        for &&(level, slice, sub, f, rows, row_bytes) in &these {
+        for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
             d.done.push((level, slice));
             if hashes {
                 // SAFETY: the upload memory holds the footprint, written by
@@ -2951,8 +3142,10 @@ fn detile(
             f.Offset += at;
             copies.push((sub, f));
         }
-        // The title's CPU reads level 0: a plain image of it, tight rows.
-        if cpu && these.iter().any(|p| p.0 == 0) {
+        // Publish the single-pass CPU image only after all other levels of the slice succeed.
+        if let Some(image) = cpu_image {
+            d.cpu.push((slice, image));
+        } else if cpu && these.iter().any(|p| p.0 == 0) {
             let m = &layout.mips[0];
             let row_bytes = m.width as usize * layout.desc.element_bytes as usize;
             let mut image = vec![0u8; row_bytes * m.height as usize];
@@ -3040,11 +3233,7 @@ fn complete(store: &mut Store, prewarm: &mut Vec<Arc<Hosted>>, handle: u64, r: &
         return;
     }
     let layout = shape.layout();
-    let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-    let missing = (c.new.0..c.new.1.min(layout.desc.mips))
-        .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
-        .filter(|p| !c.done.contains(p))
-        .count();
+    let missing = missing_pieces(&shape, c.new, &c.done);
     if missing > 0 {
         premise(PLACE, || {
             format!(
@@ -3075,6 +3264,7 @@ fn complete(store: &mut Store, prewarm: &mut Vec<Arc<Hosted>>, handle: u64, r: &
                 let mut lacking = 0;
                 #[cfg(feature = "diagnostics")]
                 let mut bytes = 0u64;
+                let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
                 for &level in &kept {
                     for slice in 0..slices {
                         match (subresource(old_shape, old, level, slice), subresource(&shape, &hosted, level, slice)) {
@@ -6510,5 +6700,213 @@ mod paced_tests {
         assert_eq!(snap.settled, 1);
         assert!(snap.any());
         assert!(!counters.take().any());
+    }
+
+    #[test]
+    fn completion_masks_count_each_requested_piece_once() {
+        use super::{PieceMasks, level_mask, mark_pieces, missing_in_range};
+        use std::collections::BTreeSet;
+
+        let mut done = PieceMasks::new();
+        let mut reference = BTreeSet::new();
+        // Cross the inline 4-slice limit with a gap, then fill holes out of order.
+        for batch in [
+            &[(15, 3), (15, 3), (0, 0), (1, 2)][..],
+            &[(0, 5), (15, 5), (1, 5), (7, 0)],
+            &[(0, 4), (15, 1), (15, 2), (15, 0), (15, 4)],
+        ] {
+            mark_pieces(&mut done, batch.iter().copied());
+            reference.extend(batch.iter().copied());
+            for slices in [1, 4, 5, 6, 7] {
+                for levels in [(0, 16), (15, 16), (1, 7), (0, 1), (7, 7), (16, 20), (5, 3)] {
+                    let missing = (levels.0..levels.1)
+                        .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
+                        .filter(|piece| !reference.contains(piece))
+                        .count();
+                    assert_eq!(missing_in_range(&done, levels, slices), missing);
+                }
+            }
+        }
+        assert_eq!(missing_in_range(&done, (15, 16), 6), 0);
+        assert_eq!(level_mask((15, u32::MAX)), 1 << 15);
+        assert_eq!(level_mask((16, u32::MAX)), 0);
+
+        // Verify 2048-slice spill and invalid level guard without resizing for out-of-range slices.
+        done.clear();
+        assert!(done.is_empty());
+        const SLICES: u32 = 2048;
+        mark_pieces(&mut done, [(16, 0), (u32::MAX, 0)]);
+        assert!(done.is_empty());
+        let pieces = (0..SLICES).rev().flat_map(|s| [(0, s), (1, s), (0, s)]);
+        mark_pieces(&mut done, pieces.filter(|&p| p != (1, 64)));
+        assert_eq!(done.len(), SLICES as usize);
+        assert_eq!(missing_in_range(&done, (0, 2), SLICES), 1);
+        mark_pieces(&mut done, [(1, 64)]);
+        assert_eq!(missing_in_range(&done, (0, 2), SLICES), 0);
+        assert_eq!(
+            missing_in_range(&done, (0, u32::MAX), SLICES),
+            (u32::MAX as usize - 2) * SLICES as usize
+        );
+    }
+
+    #[test]
+    fn full_read_repairs_an_incomplete_initial_texture_at_the_expected_base() {
+        use super::{Change, Hashes, Kind, PieceMasks, Range, Record, missing_pieces, read_levels, record_pieces};
+        use std::collections::{BTreeMap, VecDeque};
+
+        for slices in [1u32, 2] {
+            let key = [3, 0, 0, 0, 64, 0, 64, (7 << 16) | slices, 28, 1, 0, 1, 0, 0];
+            let Some(shape) = crate::texevents::handle_shape(&key, 0) else { return };
+            let layout = shape.layout();
+            let levels = layout.desc.mips;
+            let bytes = layout.size as usize;
+            let delta = (1, 3);
+            let mut r = Record {
+                range: Range {
+                    kind: Kind::InPlace,
+                    texinfo: 0,
+                    class: 0,
+                    desc: key,
+                    first: 1,
+                    size: layout.size,
+                    cpu_read: false,
+                    shifted: false,
+                    content: None,
+                    slot: None,
+                },
+                key,
+                shown: None,
+                shown_name: None,
+                shown_whole: false,
+                shown_hashes: None,
+                target: 1,
+                changes: VecDeque::from([Change {
+                    id: 1,
+                    first: 1,
+                    new: delta,
+                    shape: Some(shape.clone()),
+                    hosted: None,
+                    open: 1,
+                    issued: true,
+                    done: PieceMasks::new(),
+                    name: None,
+                    found: false,
+                    found_hashes: None,
+                    hashes: Hashes::new(),
+                }]),
+                next_change: 2,
+                cpu_slices: BTreeMap::new(),
+                cpu_image: None,
+                loaded: None,
+            };
+
+            // Partial read never widens.
+            assert_eq!(read_levels(&r, &r.changes[0], &shape, 0, bytes - 1), delta);
+            // Complete unshifted 2D read widens while `!r.shown_whole`.
+            let widened = read_levels(&r, &r.changes[0], &shape, 0, bytes);
+            assert_eq!(widened, (1, levels));
+            // Whole shown texture at matching base does not widen.
+            r.shown = Some((delta.1, shape.clone(), crate::texevents::Hosted::dummy_for_test()));
+            r.shown_whole = true;
+            assert_eq!(read_levels(&r, &r.changes[0], &shape, 0, bytes), delta);
+            // Incomplete shown texture at matching base DOES widen (#4020).
+            r.shown_whole = false;
+            assert_eq!(read_levels(&r, &r.changes[0], &shape, 0, bytes), (1, levels));
+            // Whole shown texture coarser than delta.1 still widens.
+            r.shown = Some((delta.1 + 1, shape.clone(), crate::texevents::Hosted::dummy_for_test()));
+            r.shown_whole = true;
+            assert_eq!(read_levels(&r, &r.changes[0], &shape, 0, bytes), (1, levels));
+            r.shown = None;
+            r.shown_whole = false;
+
+            // `record_pieces` keeps `c.new` at `delta` until the last piece lands.
+            let mut pieces: Vec<_> = (widened.0..widened.1)
+                .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
+                .collect();
+            let last = pieces.pop().unwrap();
+            let c = &mut r.changes[0];
+            record_pieces(c, widened, slices, pieces);
+            assert_eq!(c.new, delta);
+            assert_eq!(missing_pieces(&shape, widened, &c.done), 1);
+            record_pieces(c, widened, slices, vec![last]);
+            assert_eq!(c.new, widened);
+            assert_eq!(missing_pieces(&shape, widened, &c.done), 0);
+        }
+    }
+
+    #[test]
+    fn cpu_mip0_detiles_once_for_tight_and_padded_rows_and_rejects_incompatible() {
+        use super::{cpu_mip0, place, relocated};
+        use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        use std::mem::MaybeUninit;
+        use windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT;
+
+        let mk_layout = |block, element_bytes, dimension| {
+            Layout::new(&Desc {
+                dimension,
+                width: 67,
+                height: 19,
+                depth: 3,
+                mips: 2,
+                element_bytes,
+                block,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_S,
+            })
+            .unwrap()
+        };
+        let mk_part = |slice, rows, pitch| {
+            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            footprint.Footprint.RowPitch = pitch;
+            footprint.Footprint.Depth = 1;
+            crate::texture::Part { mip: 0, slice, footprint, rows }
+        };
+
+        for (block, element_bytes) in [(1, 4), (4, 8), (4, 16)] {
+            let layout = mk_layout(block, element_bytes, Dimension::Tex2d);
+            let m = layout.mips[0];
+            let row = (m.width * element_bytes) as usize;
+            let len = row * m.height as usize;
+            let image: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut tiled = vec![0; layout.size as usize];
+            layout.tile(&mut tiled, 0, 2, &image, row, len).unwrap();
+            let (start, end) = place(&layout, 0, 2);
+            let moved = relocated(&layout, 2, start, end - start, &[(0, 2)], 0);
+            let bytes = &tiled[start as usize..end as usize];
+            for (r, src, slice) in [(&layout, tiled.as_slice(), 2), (&moved, bytes, 0)] {
+                for pitch in [row, row.next_multiple_of(256)] {
+                    let span = pitch * (m.height as usize - 1) + row;
+                    let mut upload = vec![MaybeUninit::new(0xcd); span + 1];
+                    let p = mk_part(slice, m.height, pitch as u32);
+                    let cpu = cpu_mip0(r, src, &p, row as u64, &mut upload[..span]).unwrap();
+                    assert_eq!(cpu, image);
+                    for (i, byte) in upload.into_iter().enumerate() {
+                        let expected = if i < span && i % pitch < row {
+                            image[i / pitch * row + i % pitch]
+                        } else {
+                            0xcd
+                        };
+                        // SAFETY: every byte started initialized, including padding.
+                        assert_eq!(unsafe { byte.assume_init() }, expected);
+                    }
+                }
+            }
+        }
+
+        let r = mk_layout(1, 4, Dimension::Tex2d);
+        let volume = mk_layout(1, 4, Dimension::Tex3d);
+        let tiled = vec![0; r.size.max(volume.size) as usize];
+        let mut upload = vec![MaybeUninit::new(0xcd); 512 * 19];
+        let mut p = mk_part(0, 19, 512);
+        assert!(cpu_mip0(&r, &[], &p, 268, &mut upload).is_none());
+        assert!(cpu_mip0(&r, &tiled, &p, 267, &mut upload).is_none());
+        assert!(cpu_mip0(&r, &tiled, &p, 268, &mut upload[..512 * 18 + 267]).is_none());
+        assert!(cpu_mip0(&volume, &tiled, &p, 268, &mut upload).is_none());
+        assert!(cpu_mip0(&r, &tiled, &mk_part(0, 19, 267), 268, &mut upload).is_none());
+        assert!(cpu_mip0(&r, &tiled, &mk_part(0, 18, 512), 268, &mut upload).is_none());
+        p.footprint.Footprint.Depth = 2;
+        assert!(cpu_mip0(&r, &tiled, &p, 268, &mut upload).is_none());
+        // SAFETY: the entire upload was initialized above.
+        assert!(upload.iter().all(|b| unsafe { b.assume_init() } == 0xcd));
     }
 }

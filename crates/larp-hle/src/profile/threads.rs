@@ -319,7 +319,7 @@ pub(crate) fn group(name: &str, roles: u8, start: &Start) -> Group {
         if named(&["larp xma", "larp timing probe"]) || name.contains("audio") {
             return Group::Audio;
         }
-        if named(&["larp-relay", "larp-land", "larp-late-wait", "larp-value-wait", "larp-card-clock"]) {
+        if named(&["larp-relay", "larp-land-", "larp-late-wait", "larp-value-wait", "larp-card-clock"]) {
             return Group::Submission;
         }
         if named(&["larp-frame-pacer", "larp-window", "larp-caption"]) {
@@ -474,13 +474,14 @@ mod tests {
         assert_eq!(group("larp-pipeline-blobs", 0, &larp), Group::Pipelines);
         assert_eq!(group("larp XMA decoder", 0, &larp), Group::Audio);
         assert_eq!(group("larp-relay", 0, &larp), Group::Submission);
-        assert_eq!(group("larp-land", 0, &larp), Group::Submission);
+        assert_eq!(group("larp-land-0", 0, &larp), Group::Submission);
+        assert_eq!(group("larp-land", 0, &larp), Group::LarpWork);
         assert_eq!(group("larp-card-clock-graphics-held", 0, &larp), Group::Submission);
         assert_eq!(group("larp-frame-pacer", 0, &larp), Group::Present);
         assert_eq!(group("larp-window", 0, &larp), Group::Present);
         assert_eq!(group("dstorage 2", 0, &larp), Group::Storage);
         assert_eq!(group("larp-wide-1", 0, &larp), Group::LarpWork);
-        assert_eq!(group("larp-textures", 0, &larp), Group::LarpWork);
+        assert_eq!(group("larp-textures-0", 0, &larp), Group::LarpWork);
         assert_eq!(group("title-main", 0, &larp), Group::Title);
         // The profiler build's names for the title's threads.
         assert_eq!(group("title: waits for frame events", 0, &Start::Unmapped), Group::Title);

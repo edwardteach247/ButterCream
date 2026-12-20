@@ -9,6 +9,11 @@ use std::time::{Duration, Instant};
 use super::xasync::{self, Background as Task};
 use super::{HRESULT, S_OK};
 
+/// Upper bound on queued off-game-thread save commits (`CR-5`).
+/// Keeps memory bounded during runaway update bursts while staying well above
+/// normal gameplay bursts (1-2 updates per autosave) and test backlogs (64).
+const MAX_PENDING_JOBS: usize = 128;
+
 struct Job {
     ticket: u64,
     // Publishes status and returns any work that can run title code.
@@ -22,6 +27,7 @@ struct State {
     last_save: u64,
     deadline: Option<Instant>,
     pending: VecDeque<Job>,
+    in_flight_saves: usize,
     draining: bool,
 }
 
@@ -86,10 +92,20 @@ impl Order {
             let order = self.clone();
             (self.launch)(Box::new(move || order.drain()))
         };
-        if state.deadline.is_some() || (!state.draining && start_drainer().is_err()) {
+        if state.deadline.is_some()
+            || state.in_flight_saves >= MAX_PENDING_JOBS
+            || (!state.draining && start_drainer().is_err())
+        {
+            let full = state.deadline.is_none() && state.in_flight_saves >= MAX_PENDING_JOBS;
             // No ticket was issued. The block is registered, so report
             // failure through the exact call, even if it was already canceled.
             drop(state);
+            if full {
+                tracing::warn!(
+                    limit = MAX_PENDING_JOBS,
+                    "game save: pending async save queue full; aborting excess update"
+                );
+            }
             if let Some(deliver) = publish(xasync::E_ABORT) {
                 deliver();
             }
@@ -99,6 +115,7 @@ impl Order {
         let ticket = state.issued;
         state.issued += 1;
         state.last_save = state.issued;
+        state.in_flight_saves += 1;
         state.draining = true;
         state.pending.push_back(Job {
             ticket,
@@ -118,7 +135,12 @@ impl Order {
                 break;
             };
             drop(state);
-            if let Some(deliver) = (job.run)(self.wait(job.ticket))
+            let deliver = (job.run)(self.wait(job.ticket));
+            {
+                let mut s = self.lock();
+                s.in_flight_saves = s.in_flight_saves.saturating_sub(1);
+            }
+            if let Some(deliver) = deliver
                 && let Err(deliver) = (self.launch)(deliver)
             {
                 deferred.push(deliver);
@@ -254,6 +276,41 @@ mod tests {
         for i in 0..COUNT {
             assert_eq!(written.recv_timeout(TIMEOUT).unwrap(), i);
             assert_eq!(received.recv_timeout(TIMEOUT).unwrap(), (i, S_OK));
+        }
+        assert!(order.shutdown(TIMEOUT));
+    }
+
+    #[test]
+    fn queue_bound_rejects_excess_commits_outside_lock_with_e_abort() {
+        let order = Arc::new(Order::default());
+        let prior = order.enter();
+        let (send, received) = mpsc::channel();
+        for i in 0..MAX_PENDING_JOBS {
+            let send = send.clone();
+            assert_eq!(
+                order.schedule(
+                    || Ok(callback(move |hr| send.send((i, hr)).unwrap())),
+                    |_| S_OK,
+                ),
+                S_OK
+            );
+        }
+        let check = order.clone();
+        let (rej_send, rej_rx) = mpsc::channel();
+        assert_eq!(
+            order.schedule(
+                || Ok(callback(move |hr| {
+                    assert!(check.state.try_lock().is_ok());
+                    rej_send.send(hr).unwrap();
+                })),
+                |_| unreachable!("excess job must not run"),
+            ),
+            S_OK
+        );
+        assert_eq!(rej_rx.recv_timeout(TIMEOUT).unwrap(), xasync::E_ABORT);
+        drop(prior);
+        for _ in 0..MAX_PENDING_JOBS {
+            assert_eq!(received.recv_timeout(TIMEOUT).unwrap().1, S_OK);
         }
         assert!(order.shutdown(TIMEOUT));
     }
