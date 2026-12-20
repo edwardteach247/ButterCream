@@ -69,6 +69,12 @@ std::arch::global_asm!(
     "pop rsi",
     "pop rdi",
     "ret",
+    ".globl larp_read_in_place_guard",
+    "larp_read_in_place_guard:",
+    "mov eax, 2",
+    "pop rsi",
+    "pop rdi",
+    "ret",
     ".seh_endproc",
 
     // VEH-safe AVX2 + branchless-small in-place copy (`dst=rcx, src=rdx, len=r8`).
@@ -300,6 +306,11 @@ std::arch::global_asm!(
     "larp_read_in_place_avx2_fault:",
     "vzeroupper",
     "mov eax, 1",
+    "ret",
+    ".globl larp_read_in_place_avx2_guard",
+    "larp_read_in_place_avx2_guard:",
+    "vzeroupper",
+    "mov eax, 2",
     "ret",
     ".seh_endproc",
 
@@ -600,27 +611,35 @@ std::arch::global_asm!(
     "vzeroupper",
     "mov eax, 1",
     "ret",
+    ".globl larp_read_in_place_avx2_wide_guard",
+    "larp_read_in_place_avx2_wide_guard:",
+    "vzeroupper",
+    "mov eax, 2",
+    "ret",
     ".seh_endproc",
 );
 
 #[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
-    /// faulted (part of `dst` may be written).
+    /// faulted, 2 if a guard page was hit (part of `dst` may be written).
     fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
     /// AVX2 + branchless-small 128B/iter variant of [`larp_read_in_place`].
     fn larp_read_in_place_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
     /// AVX2 256B/iter aligned-WC + bounded-prefetch variant of [`larp_read_in_place`].
     fn larp_read_in_place_avx2_wide(dst: *mut u8, src: *const u8, len: usize) -> u32;
-    /// The copy instruction(s), and where a fault in them goes on.
+    /// The copy instruction(s), and where a fault or guard page goes on.
     static larp_read_in_place_at: u8;
     static larp_read_in_place_fault: u8;
+    static larp_read_in_place_guard: u8;
     static larp_read_in_place_avx2_start: u8;
     static larp_read_in_place_avx2_end: u8;
     static larp_read_in_place_avx2_fault: u8;
+    static larp_read_in_place_avx2_guard: u8;
     static larp_read_in_place_avx2_wide_start: u8;
     static larp_read_in_place_avx2_wide_end: u8;
     static larp_read_in_place_avx2_wide_fault: u8;
+    static larp_read_in_place_avx2_wide_guard: u8;
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -681,33 +700,71 @@ fn install() {
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
     };
+    /// `STATUS_GUARD_PAGE_VIOLATION`.
+    const STATUS_GUARD_PAGE_VIOLATION: NTSTATUS = 0x8000_0001_u32 as NTSTATUS;
+    /// Restores `PAGE_GUARD` on the page holding `at` (`26-mandy` `3ffa191a6`).
+    /// Strictly lock-free and allocation-free: two kernel calls only.
+    unsafe fn rearm_guard(at: usize) {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, VirtualProtect, VirtualQuery,
+        };
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let got = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        if got == 0 || info.State != MEM_COMMIT || info.Protect & PAGE_GUARD != 0 {
+            return;
+        }
+        let mut old = 0u32;
+        unsafe { VirtualProtect(at as *const _, 1, info.Protect | PAGE_GUARD, &mut old) };
+    }
     unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched and the
         // faulting thread's context.
         unsafe {
             let r = &*(*info).ExceptionRecord;
             let code = r.ExceptionCode;
-            if code != EXCEPTION_ACCESS_VIOLATION as NTSTATUS && code != EXCEPTION_IN_PAGE_ERROR as NTSTATUS {
+            let guard = code == STATUS_GUARD_PAGE_VIOLATION;
+            if !guard && code != EXCEPTION_ACCESS_VIOLATION as NTSTATUS && code != EXCEPTION_IN_PAGE_ERROR as NTSTATUS {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             let context = &mut *(*info).ContextRecord;
             let rip = context.Rip as usize;
             if rip == std::ptr::addr_of!(larp_read_in_place_at) as usize {
-                // Not expected (the source is known readable, the destination
-                // is ours): the kernel reads the range, as it would have.
-                context.Rip = std::ptr::addr_of!(larp_read_in_place_fault) as u64;
+                if guard {
+                    if r.NumberParameters >= 2 {
+                        rearm_guard(r.ExceptionInformation[1]);
+                    }
+                    context.Rip = std::ptr::addr_of!(larp_read_in_place_guard) as u64;
+                } else {
+                    // Not expected (the source is known readable, the destination
+                    // is ours): the kernel reads the range, as it would have.
+                    context.Rip = std::ptr::addr_of!(larp_read_in_place_fault) as u64;
+                }
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             let avx_start = std::ptr::addr_of!(larp_read_in_place_avx2_start) as usize;
             let avx_end = std::ptr::addr_of!(larp_read_in_place_avx2_end) as usize;
             if rip >= avx_start && rip < avx_end {
-                context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_fault) as u64;
+                if guard {
+                    if r.NumberParameters >= 2 {
+                        rearm_guard(r.ExceptionInformation[1]);
+                    }
+                    context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_guard) as u64;
+                } else {
+                    context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_fault) as u64;
+                }
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             let wide_start = std::ptr::addr_of!(larp_read_in_place_avx2_wide_start) as usize;
             let wide_end = std::ptr::addr_of!(larp_read_in_place_avx2_wide_end) as usize;
             if rip >= wide_start && rip < wide_end {
-                context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_wide_fault) as u64;
+                if guard {
+                    if r.NumberParameters >= 2 {
+                        rearm_guard(r.ExceptionInformation[1]);
+                    }
+                    context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_wide_guard) as u64;
+                } else {
+                    context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_wide_fault) as u64;
+                }
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             EXCEPTION_CONTINUE_SEARCH
@@ -939,19 +996,42 @@ pub(crate) fn prefetch_read_t0(src: *const u8, len: usize) {
 /// faulted (the vectored handler's backstop; part of `dst` may be
 /// written): the caller then reads through the kernel or gives up. `dst`
 /// is mapped writable memory of ours of `len` bytes.
+/// How an in-place read without pre-checks completed (`26-mandy` `3ffa191a6`/`81d83c981`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InPlace {
+    /// Every byte was copied.
+    Done,
+    /// A page faulted (unmapped, unreadable, or in-page error).
+    Faulted,
+    /// Hit a `PAGE_GUARD` page (re-armed in the VEH); caller must fail without
+    /// touching the range via the kernel.
+    Guard,
+}
+
+/// Copies `len` bytes of title memory at `src` to `dst` in place, distinguishing
+/// a guard page ([`InPlace::Guard`]) from a regular fault ([`InPlace::Faulted`]).
 #[inline(always)]
-pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
+pub(crate) fn copy_in_place(src: *const u8, dst: *mut u8, len: usize) -> InPlace {
     #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: `read_in_place_raw` ensures VEH is installed once via `COPY_MODE`;
         // `dst` is the caller's mapped writable memory of `len` bytes.
-        unsafe { read_in_place_raw(dst, src, len) == 0 }
+        match unsafe { read_in_place_raw(dst, src, len) } {
+            0 => InPlace::Done,
+            2 => InPlace::Guard,
+            _ => InPlace::Faulted,
+        }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = (src, dst, len);
-        false
+        InPlace::Faulted
     }
+}
+
+#[inline(always)]
+pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    copy_in_place(src, dst, len) == InPlace::Done
 }
 
 /// Copies `len` bytes of title memory at `src` to `dst` in place; false if
@@ -1192,6 +1272,12 @@ mod tests {
         assert!(avx_end <= wide_start || wide_end <= avx_start);
         assert!(rep_at < avx_start || rep_at >= avx_end);
         assert!(rep_at < wide_start || rep_at >= wide_end);
+        let rep_guard = std::ptr::addr_of!(larp_read_in_place_guard) as usize;
+        let avx_guard = std::ptr::addr_of!(larp_read_in_place_avx2_guard) as usize;
+        let wide_guard = std::ptr::addr_of!(larp_read_in_place_avx2_wide_guard) as usize;
+        assert!(rep_fault < rep_guard);
+        assert!(avx_fault < avx_guard);
+        assert!(wide_fault < wide_guard);
 
         let mut fns: Vec<(&str, unsafe extern "C" fn(*mut u8, *const u8, usize) -> u32)> =
             vec![("rep_movsb", larp_read_in_place)];
@@ -1328,6 +1414,70 @@ mod tests {
                 }
             }
             VirtualFree(region as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn guard_page_fails_as_guard_and_keeps_page_guard_armed() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD,
+            PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+        };
+        const CHILD: &str = "LARP_SAFECOPY_GUARD_CHILD";
+        const TEST: &str = "safecopy::tests::guard_page_fails_as_guard_and_keeps_page_guard_armed";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().expect("test exe"))
+                .args(["--exact", TEST, "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .expect("child process");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "guard child failed: {:?}\n{stdout}\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        install();
+        let prot_of = |at: usize| -> u32 {
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let got = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            assert_ne!(got, 0);
+            info.Protect
+        };
+        let mut fns: Vec<(&str, unsafe extern "C" fn(*mut u8, *const u8, usize) -> u32, usize)> =
+            vec![("rep_movsb", larp_read_in_place, 16)];
+        if std::is_x86_feature_detected!("avx2") {
+            fns.push(("avx2", larp_read_in_place_avx2, 96));
+            fns.push(("avx2_wide", larp_read_in_place_avx2_wide, 512));
+        }
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            (base as *mut u8).write_bytes(0x7A, 0x2000);
+            let guard = base + 0x1000;
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(guard as *const _, 0x1000, PAGE_READWRITE | PAGE_GUARD, &mut old), 0);
+            let mut dst = vec![0u8; 1024];
+            for &(name, f, len) in &fns {
+                assert_eq!(f(dst.as_mut_ptr(), (guard - len / 2) as *const u8, len), 2, "{name} straddle");
+                assert_ne!(prot_of(guard) & PAGE_GUARD, 0, "{name} must keep PAGE_GUARD");
+                assert_eq!(f(dst.as_mut_ptr(), guard as *const u8, len), 2, "{name} direct");
+                assert_ne!(prot_of(guard) & PAGE_GUARD, 0, "{name} direct must keep PAGE_GUARD");
+            }
+            assert_eq!(copy_in_place((guard - 8) as *const u8, dst.as_mut_ptr(), 16), InPlace::Guard);
+            assert_ne!(prot_of(guard) & PAGE_GUARD, 0);
+            assert!(!copy_known(guard as *const u8, dst.as_mut_ptr(), 4));
+            assert_ne!(prot_of(guard) & PAGE_GUARD, 0);
+            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+
+            let noacc = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert_ne!(noacc, 0);
+            assert_ne!(VirtualProtect((noacc + 0x1000) as *const _, 0x1000, PAGE_NOACCESS, &mut old), 0);
+            assert_eq!(copy_in_place((noacc + 0x1000) as *const u8, dst.as_mut_ptr(), 4), InPlace::Faulted);
+            VirtualFree(noacc as *mut _, 0, MEM_RELEASE);
         }
     }
 }

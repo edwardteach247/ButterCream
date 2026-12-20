@@ -45,6 +45,7 @@ mod crash_dump;
 pub mod detail;
 mod detour;
 mod fixup_miss;
+pub mod frame_batch_take;
 pub mod fwpool;
 mod hooks;
 mod parachute_guard;
@@ -52,6 +53,7 @@ pub mod prepare;
 pub mod ps5_rumble;
 pub mod rt_bvh_heap;
 pub mod vehicle_notch;
+pub mod vtable_guard;
 mod after;
 pub mod callhook;
 mod relocate;
@@ -66,6 +68,7 @@ mod tls;
 #[cfg(feature = "diagnostics")]
 mod tls_watch;
 mod windows;
+pub mod zeroloops;
 
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,

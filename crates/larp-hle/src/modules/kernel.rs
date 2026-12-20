@@ -576,16 +576,22 @@ fn reshape_title_priority(asked: i32) -> i32 {
         !std::env::var("LARP_TITLE_PRIO_ABOVE")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     });
+    // W14A-18 (`88-victory-low-end` `738b5f9`): clamp spinning worker priorities via
+    // `LARP_TITLE_PRIORITY_MAX=<0..2>` (auto-defaults to `0` on `<= 8` logical processors
+    // so 7-8 spinning title workers cannot starve the rest of a 4C/8T CPU).
+    static PRIO_MAX: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    let max_prio = *PRIO_MAX.get_or_init(|| {
+        std::env::var("LARP_TITLE_PRIORITY_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .map(|v| v.clamp(0, HIGHEST))
+            .unwrap_or_else(|| if larp_gpu::cpus::usable() <= 8 { NORMAL } else { HIGHEST })
+    });
+    let target_above = if allow_above { ABOVE_NORMAL } else { NORMAL };
     match asked {
         IDLE..=LOWEST => BELOW_NORMAL,
         TIME_CRITICAL => HIGHEST,
-        1..=14 => {
-            if allow_above {
-                ABOVE_NORMAL
-            } else {
-                NORMAL
-            }
-        }
+        1..=14 => target_above.min(max_prio),
         other => other,
     }
 }

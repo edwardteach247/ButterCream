@@ -532,6 +532,16 @@ pub(crate) fn ui_pool_bytes_for_layout(legacy: (u32, u32), output: (u32, u32)) -
     total.next_multiple_of(2 << 20) as u32
 }
 
+/// 4K separate-interface-plane pool size (`W14A-15`, `02-larpcity #509`):
+/// allocates both two legacy 4K UI surfaces and two `w x h` output back
+/// buffers (`128 MiB` at `3840x2160`) so FG never warps the 4K HUD.
+/// Kept separate from [`ui_pool_bytes_for`] until unowned `settings.rs`
+/// (`+0x638 = 1`) and `run.rs` are updated together.
+#[allow(dead_code)]
+pub(crate) fn ui_pool_bytes_with_interface_plane(w: u32, h: u32) -> u32 {
+    ui_pool_bytes_for_layout((3840, 2160), (w, h))
+}
+
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 /// The settings collection's copy (`0x1D70750`), which every settings store
@@ -2146,6 +2156,39 @@ thread_local! {
 /// every rewrite; the layer reads them as each draw is recorded
 /// (`larp_gpu` `table_lists`), where a draw on one thread met another
 /// thread's rewrite and read that entry as null for one frame.
+/// Address of the title's first written-back frame-heap buffer slot (`WL-A13`,
+/// `61-aura` `0d6b93b`), read proactively before taking a global-table stripe lock.
+static FRAME_HEAP_BUFFER: AtomicUsize = AtomicUsize::new(0);
+const FRAME_HEAPS_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn wait_until(deadline: std::time::Instant, mut ready: impl FnMut() -> bool) -> bool {
+    let mut spins = 0u32;
+    while !ready() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        if spins < 64 {
+            spins += 1;
+            std::hint::spin_loop();
+        } else if spins < 128 {
+            spins += 1;
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    true
+}
+
+fn frame_heaps_laid() -> bool {
+    let slot = FRAME_HEAP_BUFFER.load(Ordering::Relaxed);
+    if slot == 0 {
+        return true;
+    }
+    // SAFETY: `slot` points to a mapped `u64` buffer base in the title image's `.data`.
+    unsafe { (slot as *const u64).read_volatile() != 0 }
+}
+
 fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     // SAFETY: the function as it was, two integer arguments.
     let original: extern "system" fn(u64, u64) -> u64 =
@@ -2156,6 +2199,20 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
         && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
     if written || GLOBAL_TABLE_INSIDE.get() {
         return original(context, block);
+    }
+    if FRAME_HEAP_BUFFER.load(Ordering::Relaxed) != 0 && !frame_heaps_laid() {
+        let ready = wait_until(std::time::Instant::now() + FRAME_HEAPS_WAIT, frame_heaps_laid);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            if ready {
+                tracing::info!("global tables: frame heaps published before first bind (WL-A13)");
+            } else {
+                tracing::warn!(
+                    timeout_s = FRAME_HEAPS_WAIT.as_secs(),
+                    "global tables: timed out waiting for frame heaps before first bind (WL-A13)"
+                );
+            }
+        });
     }
     let stripe = &GLOBAL_TABLE_LOCKS[index & (GLOBAL_TABLE_STRIPES - 1)];
     let held = match stripe.try_lock() {
@@ -2201,6 +2258,15 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
     };
     GLOBAL_TABLE_WRITTEN[0].store(base + tables.written, Ordering::Relaxed);
     GLOBAL_TABLE_WRITTEN[1].store(tables.blocks, Ordering::Relaxed);
+    if let Some(f) = larp_game::hooks::hooks(blake3_hex)
+        .and_then(|h| h.heap_events)
+        .map(|e| e.frame_heaps)
+    {
+        FRAME_HEAP_BUFFER.store(
+            base + f.buffers + f.buffer_stride * f.written_back[0],
+            Ordering::Relaxed,
+        );
+    }
     let binds = [
         ("desc_global_table_bind_gfx_q", global_table_bound_gfx as *const () as usize),
         ("desc_global_table_bind_compute_q", global_table_bound_compute as *const () as usize),
@@ -3465,6 +3531,443 @@ pub fn fw_pool_guard(blake3_hex: &str, base: usize, image_size: usize) {
             "hook: fwPool race guard detour failed"
         ),
     }
+    // TODO(integrate): move call sites to apps/larp/src/run.rs
+    frame_batch_take(blake3_hex, base);
+    vtable_guard(blake3_hex, base, image_size);
+    underwater_glass(blake3_hex, base);
+    phone_exposure(blake3_hex, base);
+    hdr_calibration_delay(blake3_hex, base);
+    weather_cycle_day0(blake3_hex, base);
+}
+
+fn env_on_unless_zero(name: &str) -> bool {
+    !matches!(
+        std::env::var(name)
+            .ok()
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Retail 1.0.2.1 `frame_batch_take` empty-pool `int3` guard (`W14A-6`, `02-larpcity #146`,
+/// `bfed0eb95`, issue #2989): catches `+0x8F67E7` when pool `+0x99AAD38` reads `0x1FFFE`
+/// and waits for a context to return before resuming at `+0x8F6607`.
+pub fn frame_batch_take(blake3_hex: &str, base: usize) {
+    const POOL_RVA: usize = 0x099A_AD38;
+    const FREE_HEAD: usize = 0x20;
+    const FREE_INDEX: u64 = 0x1_FFFF;
+    const FREE_NONE: u64 = 0x1_FFFE;
+    const RETEST_RVA: usize = 0x008F_6607;
+    const BREAKS_RVA: usize = 0x008F_67E7;
+    const EMPTY_RSI: u64 = 0xFFFF_FFFF_0000_0000;
+    const RETEST_OLD: [u8; 22] = [
+        0x48, 0x8B, 0x0D, 0x2A, 0x47, 0x0B, 0x09, 0x48, 0x8B, 0x41, 0x20, 0x3D, 0xFE, 0xFF, 0x01,
+        0x00, 0x0F, 0x84, 0xCA, 0x01, 0x00, 0x00,
+    ];
+    if blake3_hex != RETAIL_BUILD {
+        return;
+    }
+    let (retest, breaks) = (base + RETEST_RVA, base + BREAKS_RVA);
+    // SAFETY: verified retail 1.0.2.1 build hash mapped at `base`.
+    let (test, int3) = unsafe {
+        (
+            std::slice::from_raw_parts(retest as *const u8, RETEST_OLD.len()),
+            *(breaks as *const u8),
+        )
+    };
+    if test != RETEST_OLD || int3 != 0xCC {
+        tracing::warn!(
+            rva = format_args!("{RETEST_RVA:#x}"),
+            "hook: frame batch take not placed: test or int3 bytes differ from retail 1.0.2.1"
+        );
+        return;
+    }
+    let take = larp_loader::frame_batch_take::EmptyTake {
+        pool: base + POOL_RVA,
+        free_head: FREE_HEAD,
+        free_index: FREE_INDEX,
+        free_none: FREE_NONE,
+        breaks,
+        retest,
+        empty_rsi: EMPTY_RSI,
+    };
+    use larp_loader::frame_batch_take::Install;
+    // SAFETY: verified exact 22-byte head test and `int3` breakpoint above.
+    match unsafe { larp_loader::frame_batch_take::install(take) } {
+        Install::Done => tracing::info!(
+            site = format_args!("{BREAKS_RVA:#x}"),
+            "hook: frame batch take empty-pool wait guard placed (#2989)"
+        ),
+        Install::AlreadyInstalled => tracing::debug!("hook: frame batch take already placed"),
+        Install::RegistrationFailed => tracing::warn!(
+            site = format_args!("{BREAKS_RVA:#x}"),
+            "hook: frame batch take not placed: VEH registration failed"
+        ),
+    }
+}
+
+/// Retail 1.0.2.1 cold `vtable_guard` at `title+0x4dfa590` (`WL-A15`, `36-revictory-punk` `7af42a5`).
+pub fn vtable_guard(blake3_hex: &str, base: usize, image_size: usize) {
+    if blake3_hex != RETAIL_BUILD {
+        return;
+    }
+    use larp_loader::vtable_guard::Patched;
+    // SAFETY: verified retail 1.0.2.1 hash mapped at `base` with `image_size` bytes.
+    match unsafe { larp_loader::vtable_guard::apply_asked(base, image_size, blake3_hex) } {
+        Some(Patched::Done) => tracing::info!(
+            site = format_args!("{:#x}", larp_loader::vtable_guard::FUNC_RVA),
+            "hook: cold vtable bounds-check guard placed (LARP_VTABLE_GUARD=0 disables)"
+        ),
+        Some(Patched::Differs) | None => tracing::debug!("hook: cold vtable guard skipped (bytes differ or disabled)"),
+        Some(Patched::Failed(why)) => tracing::warn!(why, "hook: cold vtable guard failed"),
+    }
+}
+
+/// Keeps the quarter-size scene copy bound for underwater glass pass type `0xB`
+/// (`W14A-15`, `46-ravana` `ad9fa16d`, GPL-3.0-or-later). Opt out: `LARP_GLASS_UNDER_WATER=0`.
+pub fn underwater_glass(blake3_hex: &str, base: usize) {
+    const TEST: usize = 0x20_5046;
+    const TEST_CODE: [u8; 8] = [0x89, 0xF0, 0x83, 0xC8, 0x20, 0x83, 0xF8, 0x2B];
+    const JUMP_CODE: [u8; 6] = [0x0F, 0x84, 0xEA, 0x02, 0x00, 0x00];
+    const FLAG_READ: [u8; 8] = [0x8D, 0x46, 0xF5, 0x24, 0xDF, 0x40, 0x08, 0xF8];
+    if blake3_hex != RETAIL_BUILD || !env_on_unless_zero("LARP_GLASS_UNDER_WATER") {
+        return;
+    }
+    // SAFETY: verified retail 1.0.2.1 image mapped at `base`.
+    let jump_ok = unsafe {
+        std::slice::from_raw_parts((base + TEST + TEST_CODE.len()) as *const u8, JUMP_CODE.len())
+            == JUMP_CODE
+    };
+    if !jump_ok {
+        tracing::warn!(
+            site = format_args!("{TEST:#x}"),
+            "hook: underwater glass jump differs from retail 1.0.2.1"
+        );
+        return;
+    }
+    // SAFETY: exact 8-byte replacement preserving flags for the following `je`.
+    match unsafe { larp_loader::patch(base + TEST, &TEST_CODE, &FLAG_READ) } {
+        Ok(()) => tracing::info!(
+            site = format_args!("{TEST:#x}"),
+            "hook: underwater glass keeps scene copy bound (LARP_GLASS_UNDER_WATER=0 disables)"
+        ),
+        Err(e) => tracing::warn!(error = %e, "hook: underwater glass patch failed"),
+    }
+}
+
+/// Preserves auto-exposure reset counter `+0x7659800` around the phone modifier
+/// (`0x89FC4A95`) so opening/closing the phone keeps easing exposure (`W14A-15`,
+/// `46-ravana` `487e20d1`, GPL-3.0-or-later). Opt out: `LARP_PHONE_EXPOSURE=0`.
+pub fn phone_exposure(blake3_hex: &str, base: usize) {
+    const SET: usize = 0x3C2_3680;
+    const SET_CODE: [u8; 48] = [
+        0x48, 0x83, 0xEC, 0x28, 0x89, 0xCA, 0x48, 0x8D, 0x0D, 0x33, 0x32, 0xF2, 0x06, 0xE8, 0xAE,
+        0xE9, 0xA5, 0xFC, 0x89, 0x05, 0x6C, 0x84, 0xF2, 0x06, 0xC7, 0x05, 0x6A, 0x84, 0xF2, 0x06,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xB9, 0x03, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x28, 0xE9, 0x40,
+        0xA2, 0xF5, 0x01,
+    ];
+    const SET_COVERED: usize = 6;
+    const CLEAR: usize = 0x3C3_5F40;
+    const CLEAR_CODE: [u8; 44] = [
+        0x48, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x80, 0x3F, 0xB9, 0x03, 0x00, 0x00, 0x00,
+        0x48, 0x89, 0x05, 0xAE, 0x5B, 0xF1, 0x06, 0xC7, 0x05, 0xAC, 0x5B, 0xF1, 0x06, 0xFF, 0xFF,
+        0xFF, 0xFF, 0xC6, 0x05, 0xB1, 0x5B, 0xF1, 0x06, 0x00, 0xE9, 0x84, 0x79, 0xF4, 0x01,
+    ];
+    const CLEAR_COVERED: usize = 10;
+    const REQUEST: usize = 0x5B7_D8F0;
+    const REQUEST_CODE: [u8; 7] = [0x89, 0x0D, 0x0A, 0xBF, 0xAD, 0x01, 0xC3];
+    const READ: usize = 0x555_30D8;
+    const READ_CODE: [u8; 7] = [0x44, 0x8B, 0x05, 0x21, 0x67, 0x10, 0x02];
+    const COUNT_DOWN: usize = 0x555_322F;
+    const COUNT_DOWN_CODE: [u8; 10] = [0x41, 0xFF, 0xC8, 0x44, 0x89, 0x05, 0xC7, 0x65, 0x10, 0x02];
+    const COUNTER: usize = 0x765_9800;
+    const SCRIPT_MODIFIER: usize = 0xAB4_BB04;
+    const ASKED: u32 = 3;
+    const PHONE_HASH: u32 = 0x89FC_4A95;
+
+    static SET_AT: AtomicUsize = AtomicUsize::new(0);
+    static CLEAR_AT: AtomicUsize = AtomicUsize::new(0);
+    static BASE: AtomicUsize = AtomicUsize::new(0);
+    static PHONE_INDEX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+    extern "system" fn set_hook(hash: u32) -> u64 {
+        let img = BASE.load(Ordering::Acquire);
+        // SAFETY: `COUNTER` lies in the mapped retail image's `.data`.
+        let ctr = unsafe { std::sync::atomic::AtomicU32::from_ptr((img + COUNTER) as *mut u32) };
+        let before = ctr.load(Ordering::Relaxed);
+        let orig: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute(SET_AT.load(Ordering::Acquire)) };
+        let ans = orig(hash);
+        if hash == PHONE_HASH {
+            let _ = ctr.compare_exchange(ASKED, before, Ordering::Relaxed, Ordering::Relaxed);
+            // SAFETY: `SCRIPT_MODIFIER` lies in the mapped retail image's `.data`.
+            let idx = unsafe { ((img + SCRIPT_MODIFIER) as *const i32).read_volatile() };
+            PHONE_INDEX.store(idx, Ordering::Relaxed);
+        }
+        ans
+    }
+
+    extern "system" fn clear_hook(unused: u32) -> u64 {
+        let img = BASE.load(Ordering::Acquire);
+        // SAFETY: `SCRIPT_MODIFIER` and `COUNTER` lie in the mapped retail image's `.data`.
+        let cur = unsafe { ((img + SCRIPT_MODIFIER) as *const i32).read_volatile() };
+        let phone = PHONE_INDEX.load(Ordering::Relaxed);
+        let is_phone = cur >= 0 && cur == phone;
+        let ctr = unsafe { std::sync::atomic::AtomicU32::from_ptr((img + COUNTER) as *mut u32) };
+        let before = ctr.load(Ordering::Relaxed);
+        let orig: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute(CLEAR_AT.load(Ordering::Acquire)) };
+        let ans = orig(unused);
+        if is_phone {
+            let _ = ctr.compare_exchange(ASKED, before, Ordering::Relaxed, Ordering::Relaxed);
+        }
+        ans
+    }
+
+    if blake3_hex != RETAIL_BUILD || !env_on_unless_zero("LARP_PHONE_EXPOSURE") {
+        return;
+    }
+    let sites: [(usize, &[u8]); 5] = [
+        (SET, &SET_CODE),
+        (CLEAR, &CLEAR_CODE),
+        (REQUEST, &REQUEST_CODE),
+        (READ, &READ_CODE),
+        (COUNT_DOWN, &COUNT_DOWN_CODE),
+    ];
+    for (off, expected) in sites {
+        // SAFETY: verified retail 1.0.2.1 build hash mapped at `base`.
+        let matches =
+            unsafe { std::slice::from_raw_parts((base + off) as *const u8, expected.len()) == expected };
+        if !matches {
+            tracing::warn!(
+                site = format_args!("{off:#x}"),
+                "hook: phone exposure skipped: bytes differ from retail 1.0.2.1"
+            );
+            return;
+        }
+    }
+    BASE.store(base, Ordering::Release);
+    // SAFETY: exact verified prologue bytes with zero RIP-relative operands.
+    if let Err(e) = unsafe {
+        larp_loader::detour(base + SET, &SET_CODE[..SET_COVERED], &[], set_hook as *const () as usize, &SET_AT)
+    } {
+        tracing::warn!(error = %e, "hook: phone exposure SET detour failed");
+        return;
+    }
+    if let Err(e) = unsafe {
+        larp_loader::detour(
+            base + CLEAR,
+            &CLEAR_CODE[..CLEAR_COVERED],
+            &[],
+            clear_hook as *const () as usize,
+            &CLEAR_AT,
+        )
+    } {
+        tracing::warn!(error = %e, "hook: phone exposure CLEAR detour failed");
+        return;
+    }
+    tracing::info!("hook: phone modifier keeps auto-exposure easing (LARP_PHONE_EXPOSURE=0 disables)");
+}
+
+/// Delays saved settings pending-apply (`+0xCAB468`/`+0x2246720`) up to 20 s until
+/// renderer init (`+0x1E777E0`) completes stage 2 so saved HDR calibration lands
+/// on startup (`W14A-15`, `46-ravana` `40839118`, GPL-3.0-or-later). Only active
+/// when `LARP_HDR` / `DARNER_HDR` opts into HDR (SDR never stalls). Opt out: `LARP_HDR_CALIBRATION=0`.
+pub fn hdr_calibration_delay(blake3_hex: &str, base: usize) {
+    const CALL: usize = 0xCA_B468;
+    const CALL_CODE: [u8; 5] = [0xE8, 0xB3, 0xB2, 0x59, 0x01];
+    const CLEAR: usize = 0xCA_B46D;
+    const CLEAR_CODE: [u8; 7] = [0xC6, 0x86, 0x88, 0x24, 0x00, 0x00, 0x00];
+    const ANSWER_KEPT: [u8; 7] = [0x88, 0x86, 0x88, 0x24, 0x00, 0x00, 0x90];
+    const PENDING: usize = 0x224_6720;
+    const PENDING_CODE: [u8; 25] = [
+        0x80, 0xB9, 0x8B, 0x24, 0x00, 0x00, 0x00, 0x74, 0x01, 0xC3, 0x48, 0x8D, 0x91, 0x40, 0x0F,
+        0x00, 0x00, 0x45, 0x31, 0xC0, 0xE9, 0x07, 0xA5, 0xB2, 0xFF,
+    ];
+    const PENDING_COVERED: usize = 7; // cmp byte ptr [rcx+0x248B], 0
+    const INIT: usize = 0x1E7_77E0;
+    const INIT_START: [u8; 5] = [0x41, 0x56, 0x56, 0x57, 0x53];
+    const LISTENERS_STAGE: u32 = 2;
+    const HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+    static INIT_AT: AtomicUsize = AtomicUsize::new(0);
+    static PENDING_AT: AtomicUsize = AtomicUsize::new(0);
+    static HOLDING: AtomicBool = AtomicBool::new(false);
+    static READY: AtomicBool = AtomicBool::new(false);
+    static HELD_SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static APPLIED_TOLD: AtomicBool = AtomicBool::new(false);
+
+    extern "system" fn pending_hook(manager: usize) -> u64 {
+        let since = HELD_SINCE.get().map(std::time::Instant::elapsed);
+        let ready = READY.load(Ordering::Acquire);
+        if HOLDING.load(Ordering::Acquire)
+            && !ready
+            && since.is_none_or(|elapsed| elapsed < HOLD_LIMIT)
+        {
+            if since.is_none() {
+                let _ = HELD_SINCE.set(std::time::Instant::now());
+                tracing::info!("hook: holding pending HDR settings block until renderer init stage 2");
+            }
+            return 1;
+        }
+        if since.is_some() && !APPLIED_TOLD.swap(true, Ordering::Relaxed) {
+            tracing::info!(listeners = ready, "hook: applying held HDR settings block");
+        }
+        let orig: extern "system" fn(usize) -> u64 =
+            unsafe { std::mem::transmute(PENDING_AT.load(Ordering::Acquire)) };
+        let _ = orig(manager);
+        0
+    }
+
+    extern "system" fn init_hook(stage: u32) -> u64 {
+        let orig: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute(INIT_AT.load(Ordering::Acquire)) };
+        let ans = orig(stage);
+        if stage == LISTENERS_STAGE && !READY.swap(true, Ordering::AcqRel) {
+            tracing::info!(
+                held = HELD_SINCE.get().is_some(),
+                "hook: renderer init stage 2 registered HDR settings listeners"
+            );
+        }
+        ans
+    }
+
+    let hdr_requested = std::env::var("LARP_HDR")
+        .or_else(|_| std::env::var("DARNER_HDR"))
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes" | "hdr10" | "pq" | "scrgb"
+            )
+        });
+    if blake3_hex != RETAIL_BUILD
+        || !env_on_unless_zero("LARP_HDR_CALIBRATION")
+        || !hdr_requested
+    {
+        return;
+    }
+    let sites: [(usize, &[u8]); 4] = [
+        (CALL, &CALL_CODE),
+        (CLEAR, &CLEAR_CODE),
+        (PENDING, &PENDING_CODE),
+        (INIT, &INIT_START),
+    ];
+    for (off, expected) in sites {
+        // SAFETY: verified retail 1.0.2.1 image mapped at `base`.
+        let matches =
+            unsafe { std::slice::from_raw_parts((base + off) as *const u8, expected.len()) == expected };
+        if !matches {
+            tracing::warn!(
+                site = format_args!("{off:#x}"),
+                "hook: HDR calibration delay skipped: bytes differ from retail 1.0.2.1"
+            );
+            return;
+        }
+    }
+    // SAFETY: exact verified prologue bytes with zero RIP-relative operands.
+    if let Err(e) = unsafe {
+        larp_loader::detour(base + INIT, &INIT_START, &[], init_hook as *const () as usize, &INIT_AT)
+    } {
+        tracing::warn!(error = %e, "hook: HDR calibration INIT detour failed");
+        return;
+    }
+    if let Err(e) = unsafe {
+        larp_loader::detour(
+            base + PENDING,
+            &PENDING_CODE[..PENDING_COVERED],
+            &[],
+            pending_hook as *const () as usize,
+            &PENDING_AT,
+        )
+    } {
+        tracing::warn!(error = %e, "hook: HDR calibration PENDING detour failed");
+        return;
+    }
+    match unsafe { larp_loader::patch(base + CLEAR, &CLEAR_CODE, &ANSWER_KEPT) } {
+        Ok(()) => {
+            HOLDING.store(true, Ordering::Release);
+            tracing::info!("hook: HDR calibration delay placed (LARP_HDR_CALIBRATION=0 disables)");
+        }
+        Err(e) => tracing::warn!(error = %e, "hook: HDR calibration CLEAR patch failed"),
+    }
+}
+
+/// Fixes retail 1.0.2.1 weather cycle day-0 unsigned underflow (`+0x2370F28`),
+/// persisting-clear (`+0x3EB8516`), scaled blend flag (`+0x1F6D11E`), and
+/// blend rate-limit order (`+0x5384F07`) (`W14A-15`, `46-ravana` `f1f94171`,
+/// GPL-3.0-or-later). Opt out: `LARP_WEATHER_CYCLE=0`.
+pub fn weather_cycle_day0(blake3_hex: &str, base: usize) {
+    const PREVIOUS_DAY: usize = 0x237_0F28;
+    const PREVIOUS_DAY_CODE: [u8; 28] = [
+        0xFF, 0xC8, 0x31, 0xD2, 0xF7, 0xF1, 0x41, 0x8B, 0x04, 0x91, 0x48, 0x8D, 0x04, 0x80, 0x48,
+        0xC1, 0xE0, 0x04, 0x48, 0x03, 0x05, 0xE7, 0x55, 0x7D, 0x08, 0xC3, 0xCC, 0xCC,
+    ];
+    const PREVIOUS_DAY_FIXED: [u8; 28] = [
+        0x8D, 0x44, 0x08, 0xFF, 0x31, 0xD2, 0xF7, 0xF1, 0x41, 0x8B, 0x04, 0x91, 0x48, 0x8D, 0x04,
+        0x80, 0x48, 0xC1, 0xE0, 0x04, 0x48, 0x03, 0x05, 0xE5, 0x55, 0x7D, 0x08, 0xC3,
+    ];
+    const CLEAR: usize = 0x3EB_8516;
+    const CLEAR_CODE: [u8; 19] = [
+        0x85, 0xC9, 0x78, 0x07, 0xB2, 0x01, 0xE9, 0xEF, 0x86, 0x4B, 0xFE, 0xC3, 0xCC, 0xCC, 0xCC,
+        0xCC, 0xCC, 0xCC, 0xCC,
+    ];
+    const CLEAR_FIXED: [u8; 19] = [
+        0x85, 0xC9, 0x79, 0x08, 0xC6, 0x05, 0xA4, 0xDC, 0xC8, 0x06, 0x00, 0xC3, 0xB2, 0x01, 0xE9,
+        0xE7, 0x86, 0x4B, 0xFE,
+    ];
+    const SCALED: usize = 0x1F6_D11E;
+    const SCALED_CODE: [u8; 5] = [0xC6, 0x44, 0x24, 0x20, 0x01];
+    const SCALED_FIXED: [u8; 5] = [0xC6, 0x44, 0x24, 0x20, 0x00];
+    const BLEND: usize = 0x538_4F07;
+    const BLEND_CODE: [u8; 105] = [
+        0xC5, 0xFA, 0x11, 0x01, 0x84, 0xC0, 0x74, 0x09, 0x83, 0x3D, 0x9A, 0x12, 0x7C, 0x05, 0xFF,
+        0x74, 0x01, 0xC3, 0xC5, 0xFA, 0x10, 0x0D, 0x2B, 0xA0, 0x83, 0x05, 0xC4, 0xE2, 0x79, 0x18,
+        0x1D, 0xE6, 0x1F, 0xC4, 0x00, 0xC5, 0xFA, 0x5C, 0xD0, 0xC5, 0xF2, 0x59, 0x0D, 0xEA, 0x20,
+        0xC4, 0x00, 0xC5, 0xE8, 0x57, 0xE3, 0xC5, 0xDA, 0x5F, 0xE2, 0xC5, 0xF8, 0x2E, 0xCC, 0x77,
+        0xD4, 0xC5, 0xD8, 0x57, 0xE4, 0xC5, 0xF0, 0x57, 0xDB, 0xC5, 0xDA, 0xC2, 0xD2, 0x01, 0xC4,
+        0xE3, 0x61, 0x4A, 0xC9, 0x20, 0xC5, 0xFA, 0x58, 0xC1, 0xC5, 0xFA, 0x11, 0x01, 0xEB, 0xB7,
+        0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
+    ];
+    const BLEND_FIXED: [u8; 105] = [
+        0xC5, 0xFA, 0x10, 0x29, 0x84, 0xC0, 0x74, 0x52, 0x83, 0x3D, 0x9A, 0x12, 0x7C, 0x05, 0xFF,
+        0x75, 0x49, 0x90, 0xC5, 0xFA, 0x10, 0x0D, 0x2B, 0xA0, 0x83, 0x05, 0xC4, 0xE2, 0x79, 0x18,
+        0x1D, 0xE6, 0x1F, 0xC4, 0x00, 0xC5, 0xFA, 0x5C, 0xD5, 0xC5, 0xF2, 0x59, 0x0D, 0xEA, 0x20,
+        0xC4, 0x00, 0xC5, 0xE8, 0x57, 0xE3, 0xC5, 0xDA, 0x5F, 0xE2, 0xC5, 0xF8, 0x2E, 0xCC, 0x77,
+        0x1D, 0xC5, 0xD8, 0x57, 0xE4, 0xC5, 0xF0, 0x57, 0xDB, 0xC5, 0xDA, 0xC2, 0xD2, 0x01, 0xC4,
+        0xE3, 0x61, 0x4A, 0xC9, 0x20, 0xC5, 0xD2, 0x58, 0xC1, 0xC5, 0xFA, 0x11, 0x01, 0xC3, 0xCC,
+        0xC5, 0xFA, 0x11, 0x01, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
+    ];
+    if blake3_hex != RETAIL_BUILD || !env_on_unless_zero("LARP_WEATHER_CYCLE") {
+        return;
+    }
+    let checks: [(usize, &[u8], &[u8]); 4] = [
+        (PREVIOUS_DAY, &PREVIOUS_DAY_CODE, &PREVIOUS_DAY_FIXED),
+        (CLEAR, &CLEAR_CODE, &CLEAR_FIXED),
+        (SCALED, &SCALED_CODE, &SCALED_FIXED),
+        (BLEND, &BLEND_CODE, &BLEND_FIXED),
+    ];
+    for (off, old, _) in checks {
+        // SAFETY: verified retail 1.0.2.1 build hash mapped at `base`.
+        let ok = unsafe { std::slice::from_raw_parts((base + off) as *const u8, old.len()) == old };
+        if !ok {
+            tracing::warn!(
+                site = format_args!("{off:#x}"),
+                "hook: weather cycle fix skipped: bytes differ from retail 1.0.2.1"
+            );
+            return;
+        }
+    }
+    for (off, old, new) in checks {
+        // SAFETY: exact byte-for-byte verified in-place rewrite (`SCALED` precedes `BLEND`).
+        if let Err(e) = unsafe { larp_loader::patch(base + off, old, new) } {
+            tracing::warn!(site = format_args!("{off:#x}"), error = %e, "hook: weather cycle patch failed");
+            return;
+        }
+    }
+    tracing::info!("hook: weather cycle day-0 underflow, clear & blend fixes placed (LARP_WEATHER_CYCLE=0 disables)");
 }
 
 #[cfg(test)]
@@ -3492,6 +3995,30 @@ mod retail_crash_guard_tests {
         }
         let call_off = INTERIOR_CALL_RVA - INTERIOR_CTX_RVA;
         assert_eq!(&INTERIOR_CTX_BYTES[call_off..call_off + 5], &INTERIOR_CALL_BYTES);
+    }
+
+    #[test]
+    fn frame_heaps_wait_and_interface_plane_pool_size() {
+        let mut checks = 0usize;
+        assert!(wait_until(
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+            || {
+                checks += 1;
+                checks >= 3
+            }
+        ));
+        assert_eq!(checks, 3);
+        assert!(!wait_until(std::time::Instant::now(), || false));
+
+        let word = AtomicU64::new(0);
+        let prev = FRAME_HEAP_BUFFER.swap(&word as *const AtomicU64 as usize, Ordering::AcqRel);
+        assert!(!frame_heaps_laid());
+        word.store(0x2000_0000, Ordering::Release);
+        assert!(frame_heaps_laid());
+        FRAME_HEAP_BUFFER.store(prev, Ordering::Release);
+
+        assert_eq!(ui_pool_bytes_for(3840, 2160), 64 << 20);
+        assert_eq!(ui_pool_bytes_with_interface_plane(3840, 2160), 128 << 20);
     }
 }
 

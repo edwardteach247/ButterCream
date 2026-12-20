@@ -40,6 +40,89 @@ use crate::{HleModule, hle_export};
 
 const MIB: usize = 1 << 20;
 
+/// Win32 commit-exhaustion error codes eligible for one lock-free reclaim + retry (`WL-A9`, `66-native-runtime-amd` `c3433d88`).
+#[inline]
+fn is_commit_oom_win32(code: u32) -> bool {
+    matches!(code, 8 | 14 | 1455)
+}
+
+/// Whether `LARP_COMMIT_OOM_RETRY` (default ON; `0`/`off`/`false`/`no` disables) allows one
+/// lock-free CPU reclaim and retry when a commit call fails with Win32 `8`/`14`/`1455`.
+fn commit_oom_retry_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_COMMIT_OOM_RETRY")
+                .ok()
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+static COMMIT_OOM_RETRIES: AtomicU64 = AtomicU64::new(0);
+static COMMIT_OOM_RECOVERED: AtomicU64 = AtomicU64::new(0);
+static COMMIT_OOM_FAILED: AtomicU64 = AtomicU64::new(0);
+
+/// `(retries, recovered, failed)` counters for `LARP_COMMIT_OOM_RETRY` in `xmem`.
+#[allow(dead_code)]
+pub(crate) fn commit_oom_counters() -> (u64, u64, u64) {
+    (
+        COMMIT_OOM_RETRIES.load(Ordering::Relaxed),
+        COMMIT_OOM_RECOVERED.load(Ordering::Relaxed),
+        COMMIT_OOM_FAILED.load(Ordering::Relaxed),
+    )
+}
+
+/// Strictly lock-free CPU-side commit reclaimers invoked before retrying a failed commit (`WL-A9`).
+fn reclaim_cpu_commit_lockfree() {
+    let _ = super::dstorage::try_release_zlib_cache_on_oom();
+    #[cfg(feature = "mimalloc")]
+    {
+        unsafe extern "C" {
+            fn mi_collect(force: bool);
+        }
+        // SAFETY: mimalloc's `mi_collect` is thread-safe and touches no runtime lock.
+        unsafe { mi_collect(true) };
+    }
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
+    // SAFETY: compacting the process heap is safe on any thread and holds no runtime lock.
+    unsafe {
+        let heap = GetProcessHeap();
+        if !heap.is_null() {
+            let _ = HeapCompact(heap, 0);
+        }
+    }
+}
+
+fn commit_with_oom_retry<T>(
+    retry_on: bool,
+    is_oom: impl Fn(u32) -> bool,
+    reclaim: impl FnOnce(),
+    mut attempt: impl FnMut() -> Result<T, u32>,
+) -> Result<T, u32> {
+    match attempt() {
+        Ok(v) => Ok(v),
+        Err(code) if retry_on && is_oom(code) => {
+            COMMIT_OOM_RETRIES.fetch_add(1, Ordering::Relaxed);
+            reclaim();
+            match attempt() {
+                Ok(v) => {
+                    COMMIT_OOM_RECOVERED.fetch_add(1, Ordering::Relaxed);
+                    Ok(v)
+                }
+                Err(code2) => {
+                    COMMIT_OOM_FAILED.fetch_add(1, Ordering::Relaxed);
+                    Err(code2)
+                }
+            }
+        }
+        Err(code) => Err(code),
+    }
+}
+
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 
@@ -2586,7 +2669,26 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         let c_pages = rem.min(chunk_cap);
         let c_bytes = c_pages * PAGE;
         let mut handle = if commit_whole {
-            make(c_bytes, SEC_COMMIT)
+            match commit_with_oom_retry(
+                commit_oom_retry_on(),
+                is_commit_oom_win32,
+                reclaim_cpu_commit_lockfree,
+                || {
+                    let h = make(c_bytes, SEC_COMMIT);
+                    if h.is_null() {
+                        Err(unsafe { GetLastError() })
+                    } else {
+                        Ok(h)
+                    }
+                },
+            ) {
+                Ok(h) => h,
+                Err(code) => {
+                    // SAFETY: preserve the OS error from the final failed `make`.
+                    unsafe { SetLastError(code) };
+                    std::ptr::null_mut()
+                }
+            }
         } else {
             make(c_bytes, SEC_RESERVE)
         };
@@ -4117,14 +4219,25 @@ fn commit(base: usize, len: usize, slice: &Slice) -> bool {
         return true;
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
-    if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+    let res = commit_with_oom_retry(
+        commit_oom_retry_on(),
+        is_commit_oom_win32,
+        reclaim_cpu_commit_lockfree,
+        || {
+            if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+                Ok(())
+            } else {
+                Err(unsafe { GetLastError() })
+            }
+        },
+    );
+    if res.is_ok() {
         for i in pages {
             committed[i / 64].fetch_or(1 << (i % 64), Release);
         }
         return true;
     }
-    // SAFETY: preserve the thread's allocation error across diagnostics.
-    let code = unsafe { GetLastError() };
+    let code = res.unwrap_err();
     let error = std::io::Error::from_raw_os_error(code as i32);
     if larp_core::commit::is_commitment_limit(&error) {
         let n = larp_core::commit::record_failure(
@@ -5499,5 +5612,53 @@ mod working_set_tests {
         assert_eq!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 1);
         assert_eq!(count, AWE_64K_PER_2MB);
         assert_eq!(XMemFreePhysicalPages(count, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn commit_oom_retry_retries_only_oom_codes_once_and_respects_disable() {
+        let _guard = XMEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for code in [8u32, 14, 1455] {
+            let mut calls = 0usize;
+            let mut reclaimed = 0usize;
+            let res = commit_with_oom_retry(true, is_commit_oom_win32, || reclaimed += 1, || {
+                calls += 1;
+                if calls == 1 { Err(code) } else { Ok(42usize) }
+            });
+            assert_eq!(res, Ok(42), "code {code} should recover on retry");
+            assert_eq!((calls, reclaimed), (2, 1));
+        }
+
+        // Second failure returns the retry error without looping.
+        let mut calls = 0usize;
+        let mut reclaimed = 0usize;
+        let res: Result<(), u32> =
+            commit_with_oom_retry(true, is_commit_oom_win32, || reclaimed += 1, || {
+                calls += 1;
+                Err(1455)
+            });
+        assert_eq!(res, Err(1455));
+        assert_eq!((calls, reclaimed), (2, 1));
+
+        // Non-OOM code (487 = ERROR_INVALID_ADDRESS) never retries.
+        let mut calls = 0usize;
+        let mut reclaimed = 0usize;
+        let res: Result<(), u32> =
+            commit_with_oom_retry(true, is_commit_oom_win32, || reclaimed += 1, || {
+                calls += 1;
+                Err(487)
+            });
+        assert_eq!(res, Err(487));
+        assert_eq!((calls, reclaimed), (1, 0));
+
+        // Disabled switch never retries even on 1455.
+        let mut calls = 0usize;
+        let mut reclaimed = 0usize;
+        let res: Result<(), u32> =
+            commit_with_oom_retry(false, is_commit_oom_win32, || reclaimed += 1, || {
+                calls += 1;
+                Err(1455)
+            });
+        assert_eq!(res, Err(1455));
+        assert_eq!((calls, reclaimed), (1, 0));
     }
 }

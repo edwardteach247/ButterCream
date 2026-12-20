@@ -34,7 +34,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
@@ -2222,6 +2222,9 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool, unpi
     let mut scratch = BatchScratch::new();
     let mut idle_since: Option<std::time::Instant> = None;
     loop {
+        // Release `ZlibRamCache` off the present thread when low RAM or explicit
+        // OOM pressure is signalled (`W14A-17`, `82-cal` `bd54146`).
+        zlib_ram_cache().maybe_release_off_present();
         // Combine finishing the previous batch + releasing detile staging +
         // popping the next batch into ONE `scheduler.lock()` acquisition, with
         // ZERO `SetThreadPriority`, `WakeByAddressAll`, or `Condvar::notify_all`
@@ -2680,6 +2683,7 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool, unpi
             let slot = batch_slots.get_mut(idx).and_then(Option::take);
             let mut give_back: Option<(Vec<u8>, usize)> = None;
             let mut give_back_aligned: Option<(AlignedBuf, usize)> = None;
+            let job_started = std::time::Instant::now();
             READ_FOREGROUND.set(read_is_foreground(mip_normal, job.class, job.into.as_ref()));
             let result = caught(&job.request, || match slot {
                 Some(BatchSlot::PlainDirect(op_i)) => match batch_op_results[op_i] {
@@ -2801,6 +2805,32 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool, unpi
                 None => execute_with_preread(&job.request, job.into.as_ref(), next.as_ref(), None),
             });
             READ_FOREGROUND.set(false);
+            let elapsed_us = job_started.elapsed().as_micros() as u64;
+            DSTORAGE_WAIT_US_TOTAL.fetch_add(elapsed_us, Ordering::Relaxed);
+            DSTORAGE_WAIT_US_MAX.fetch_max(elapsed_us, Ordering::Relaxed);
+            if larp_gpu::hitch::enabled() {
+                larp_gpu::hitch::record_dstorage_wait(elapsed_us, u64::from(job.request.destination_size));
+            }
+            if elapsed_us >= 100_000 {
+                let slow_n = DSTORAGE_SLOW_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+                let path = if job.request.options & MEMORY_SOURCE != 0 {
+                    "(memory)"
+                } else {
+                    source_path(&job.request)
+                };
+                tracing::warn!(
+                    path,
+                    offset = job.request.offset,
+                    source_size = job.request.source_size,
+                    destination_size = job.request.destination_size,
+                    options = format_args!("{:#x}", job.request.options),
+                    class = job.class,
+                    elapsed_ms = elapsed_us / 1000,
+                    served = ?result.as_ref().ok(),
+                    slow_n,
+                    "dstorage: slow request (>=100 ms) breakdown"
+                );
+            }
             if let Some((v, used_len)) = give_back {
                 scratch.give_retained(v, used_len);
             }
@@ -4043,10 +4073,11 @@ fn execute_with_preread(
     let mut cache_bytes: Option<Arc<[u8]>> = None;
     let mut prefetched = false;
     let mut preread_once = preread;
-    let mut decode = || -> Result<(), HRESULT> {
+    let mut decode = |raw_override: Option<&[u8]>| -> Result<(), HRESULT> {
         kept = None;
         cache_bytes = None;
-        let source = if let Some(raw) = preread_once.take() {
+        let raw_opt = raw_override.or_else(|| preread_once.take());
+        let source = if let Some(raw) = raw_opt {
             if bc != 0 && request.options & ZLIB != 0 {
                 inflate_intermediate(raw, request.intermediate_size as usize, &mut bounce_slot)
                     .map_err(|hr| fail(hr, "zlib"))?
@@ -4082,27 +4113,63 @@ fn execute_with_preread(
             })
         })
     };
-    if let Err(hr) = decode() {
+    if let Err(hr) = decode(None) {
         if hr != INVALID_DATA || options & MEMORY_SOURCE != 0 {
             return Err(hr);
         }
         let path = source_path(request);
-        tracing::warn!(
-            path,
-            offset = request.offset,
-            source_size = request.source_size,
-            "dstorage: file bytes did not decode: retrying read once"
-        );
-        if let Err(hr) = decode() {
+        let mut uncached_bytes: Option<PageAlignedBuf> = None;
+        if uncached_retry() && request.source_size > 0 {
+            // SAFETY: `MEMORY_SOURCE` is clear and `request.source` is an open `File` instance.
+            let entry = unsafe { &*request.source.cast::<Instance<File>>() };
+            match read_uncached_at(
+                &entry.state.file,
+                request.offset,
+                request.source_size as usize,
+            ) {
+                Ok(buf) => {
+                    tracing::warn!(
+                        path,
+                        offset = request.offset,
+                        source_size = request.source_size,
+                        "dstorage: file bytes did not decode: retrying once via uncached ReOpenFile(FILE_FLAG_NO_BUFFERING)"
+                    );
+                    uncached_bytes = Some(buf);
+                }
+                Err(hr) => {
+                    tracing::warn!(
+                        path,
+                        offset = request.offset,
+                        source_size = request.source_size,
+                        hr = format_args!("{:#010x}", hr as u32),
+                        "dstorage: uncached retry read unavailable; retrying cached read once"
+                    );
+                }
+            }
+        } else {
+            tracing::warn!(
+                path,
+                offset = request.offset,
+                source_size = request.source_size,
+                "dstorage: file bytes did not decode: retrying read once"
+            );
+        }
+        if let Err(hr) = decode(uncached_bytes.as_deref()) {
             tracing::error!(
                 path,
                 offset = request.offset,
                 source_size = request.source_size,
+                uncached = uncached_bytes.is_some(),
                 "dstorage: file bytes failed to decode after retry: archive may be damaged; verify game files"
             );
             return Err(hr);
         }
-        tracing::warn!(path, offset = request.offset, "dstorage: second read decoded cleanly");
+        tracing::warn!(
+            path,
+            offset = request.offset,
+            uncached = uncached_bytes.is_some(),
+            "dstorage: second read decoded cleanly"
+        );
     }
     if let (Some(key), Some(bytes)) = (zlib_only_key, cache_bytes) {
         zlib_ram_cache().insert(key, bytes);
@@ -4249,6 +4316,185 @@ const ZLIB_CACHE_MAX_ENTRY: usize = 4 << 20;
 const ZLIB_CACHE_MAX_ENTRIES_PER_SHARD: usize = 4096;
 const ZLIB_ADMIT_SETS: usize = 128;
 const ZLIB_ADMIT_WAYS: usize = 4;
+const UNCACHED_RETRY_SECTOR: usize = 4096;
+const UNCACHED_RETRY_MAX: usize = 4 << 20;
+const LOW_RAM_ENGAGE_BYTES: u64 = 3 << 30;
+const LOW_RAM_RELEASE_BYTES: u64 = 5 << 30;
+const LOW_RAM_CHECK_MS: u64 = 250;
+
+static DSTORAGE_SLOW_COUNT: AtomicU64 = AtomicU64::new(0);
+static DSTORAGE_WAIT_US_TOTAL: AtomicU64 = AtomicU64::new(0);
+static DSTORAGE_WAIT_US_MAX: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of DStorage hitch/latency metrics for telemetry (`W14E-3`, `WL-E7`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DstorageHitchSnapshot {
+    pub slow_requests_100ms: u64,
+    pub wait_us_total: u64,
+    pub wait_us_max: u64,
+    pub zlib_cache_bytes: u64,
+    pub zlib_cache_low_ram: bool,
+}
+
+pub fn dstorage_hitch_snapshot() -> DstorageHitchSnapshot {
+    DstorageHitchSnapshot {
+        slow_requests_100ms: DSTORAGE_SLOW_COUNT.load(Ordering::Relaxed),
+        wait_us_total: DSTORAGE_WAIT_US_TOTAL.load(Ordering::Relaxed),
+        wait_us_max: DSTORAGE_WAIT_US_MAX.load(Ordering::Relaxed),
+        zlib_cache_bytes: zlib_ram_cache().cached_bytes.load(Ordering::Relaxed) as u64,
+        zlib_cache_low_ram: low_ram(),
+    }
+}
+
+/// Whether `LARP_DSTORAGE_RETRY_UNCACHED` (default ON; `0`/`off`/`false`/`no`
+/// disables) retries `INVALID_DATA` file decodes once via `FILE_FLAG_NO_BUFFERING`
+/// (`WL-A3`, `26-mandy` `e3340e3b5`).
+fn uncached_retry() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_DSTORAGE_RETRY_UNCACHED")
+                .ok()
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+/// Sector-aligned `(aligned_offset, aligned_len, head_skip)` for `read_uncached_at`,
+/// capped at [`UNCACHED_RETRY_MAX`] (`4 MiB`).
+fn sector_span(offset: u64, len: usize, sector: usize) -> Option<(u64, usize, usize)> {
+    if len == 0 || sector == 0 || !sector.is_power_of_two() {
+        return None;
+    }
+    let mask = (sector - 1) as u64;
+    let aligned_offset = offset & !mask;
+    let head_skip = (offset - aligned_offset) as usize;
+    let total = head_skip.checked_add(len)?;
+    let aligned_len = total.checked_next_multiple_of(sector)?;
+    if aligned_len > UNCACHED_RETRY_MAX {
+        return None;
+    }
+    Some((aligned_offset, aligned_len, head_skip))
+}
+
+struct PageAlignedBuf {
+    ptr: *mut u8,
+    layout: std::alloc::Layout,
+    head_skip: usize,
+    data_len: usize,
+}
+
+// SAFETY: uniquely owns the heap allocation produced by `std::alloc::alloc`.
+unsafe impl Send for PageAlignedBuf {}
+
+impl PageAlignedBuf {
+    fn alloc(aligned_len: usize, align: usize, head_skip: usize, data_len: usize) -> Result<Self, HRESULT> {
+        let layout = std::alloc::Layout::from_size_align(aligned_len, align).map_err(|_| E_INVALIDARG)?;
+        // SAFETY: `aligned_len > 0` (checked by `sector_span`).
+        let ptr = unsafe { std::alloc::alloc(layout) };
+        if ptr.is_null() {
+            return Err(E_OUTOFMEMORY);
+        }
+        Ok(Self { ptr, layout, head_skip, data_len })
+    }
+
+    fn as_mut_aligned(&mut self) -> &mut [u8] {
+        // SAFETY: exclusive ownership of `layout.size()` bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.layout.size()) }
+    }
+}
+
+impl std::ops::Deref for PageAlignedBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        // SAFETY: `head_skip + data_len <= layout.size()` and fully read before returning.
+        unsafe { std::slice::from_raw_parts(self.ptr.add(self.head_skip), self.data_len) }
+    }
+}
+
+impl Drop for PageAlignedBuf {
+    fn drop(&mut self) {
+        // SAFETY: allocated with this exact `layout`.
+        unsafe { std::alloc::dealloc(self.ptr, self.layout) };
+    }
+}
+
+fn read_uncached_at(file: &std::fs::File, offset: u64, len: usize) -> Result<PageAlignedBuf, HRESULT> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
+    let (aligned_offset, aligned_len, head_skip) =
+        sector_span(offset, len, UNCACHED_RETRY_SECTOR).ok_or(E_INVALIDARG)?;
+    let reopened = reopen_read_handle(file, FILE_FLAG_NO_BUFFERING).ok_or(E_FAIL)?;
+    let mut buf = PageAlignedBuf::alloc(aligned_len, UNCACHED_RETRY_SECTOR, head_skip, len)?;
+    let required = head_skip + len;
+    let mut done = 0usize;
+    while done < required {
+        let slice = &mut buf.as_mut_aligned()[done..];
+        let at = checked_read_offset(aligned_offset, done)?;
+        match reopened.seek_read(slice, at) {
+            Ok(0) => return Err(END_OF_FILE),
+            Ok(n) if n > slice.len() => return Err(E_FAIL),
+            Ok(n) => {
+                done += n;
+                if done < required && (n & (UNCACHED_RETRY_SECTOR - 1)) != 0 {
+                    return Err(END_OF_FILE);
+                }
+            }
+            Err(e) => return Err(from_win32(&e)),
+        }
+    }
+    Ok(buf)
+}
+
+fn low_ram() -> bool {
+    static LOW: AtomicBool = AtomicBool::new(false);
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let now_ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let prev = LAST_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) >= LOW_RAM_CHECK_MS
+        && LAST_MS
+            .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        if let Some(c) = larp_gpu::commit_pressure::system_commit() {
+            let files = larp_gpu::commit_pressure::page_files();
+            let growth = larp_gpu::commit_pressure::usable_growth(
+                files.as_deref().unwrap_or(&[]),
+                larp_gpu::commit_pressure::drive_free,
+                larp_gpu::commit_pressure::PAGE_FILE_DRIVE_RESERVE,
+            );
+            let headroom = c.limit.saturating_sub(c.used).saturating_add(growth);
+            let was = LOW.load(Ordering::Relaxed);
+            let is_low = if was {
+                headroom < LOW_RAM_RELEASE_BYTES
+            } else {
+                headroom < LOW_RAM_ENGAGE_BYTES
+            };
+            if is_low != was {
+                LOW.store(is_low, Ordering::Release);
+                if is_low {
+                    request_zlib_cache_release();
+                }
+            }
+        }
+    }
+    LOW.load(Ordering::Acquire)
+}
+
+/// Signals DStorage workers to drop `ZlibRamCache` off the present thread (`W14A-17`).
+pub fn request_zlib_cache_release() {
+    zlib_ram_cache().release_pending.store(true, Ordering::Release);
+}
+
+/// Lock-free OOM reclaim hook (`WL-A9`): drains shards obtainable via `try_lock`
+/// and drops all evicted `Arc<[u8]>` buffers outside the shard locks.
+pub(crate) fn try_release_zlib_cache_on_oom() -> u64 {
+    zlib_ram_cache().try_clear_lockfree()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ZlibKey {
@@ -4286,6 +4532,8 @@ struct ZlibShard {
 
 struct ZlibRamCache {
     shard_budget: usize,
+    cached_bytes: AtomicUsize,
+    release_pending: AtomicBool,
     shards: [Mutex<ZlibShard>; ZLIB_CACHE_SHARDS],
 }
 
@@ -4294,6 +4542,8 @@ impl ZlibRamCache {
         let shard_budget = total_bytes / ZLIB_CACHE_SHARDS;
         Self {
             shard_budget,
+            cached_bytes: AtomicUsize::new(0),
+            release_pending: AtomicBool::new(false),
             shards: std::array::from_fn(|_| {
                 Mutex::new(ZlibShard {
                     map: std::collections::HashMap::new(),
@@ -4307,8 +4557,17 @@ impl ZlibRamCache {
     }
 
     #[inline]
+    fn accepts_at(&self, len: usize, low_ram: bool) -> bool {
+        !low_ram
+            && self.shard_budget > 0
+            && len > 0
+            && len <= ZLIB_CACHE_MAX_ENTRY
+            && len <= self.shard_budget
+    }
+
+    #[inline]
     fn accepts(&self, len: usize) -> bool {
-        self.shard_budget > 0 && len > 0 && len <= ZLIB_CACHE_MAX_ENTRY && len <= self.shard_budget
+        self.accepts_at(len, low_ram())
     }
 
     #[inline]
@@ -4325,7 +4584,7 @@ impl ZlibRamCache {
 
     #[inline]
     fn contains(&self, key: &ZlibKey) -> bool {
-        if self.shard_budget == 0 {
+        if self.shard_budget == 0 || low_ram() {
             return false;
         }
         self.shards[Self::shard_of(key)]
@@ -4335,8 +4594,8 @@ impl ZlibRamCache {
             .contains_key(key)
     }
 
-    fn lookup_or_admit(&self, key: &ZlibKey) -> ZlibLookup {
-        if self.shard_budget == 0 {
+    fn lookup_or_admit_at(&self, key: &ZlibKey, low_ram: bool) -> ZlibLookup {
+        if self.shard_budget == 0 || low_ram {
             return ZlibLookup::Skip;
         }
         let mut shard = self.shards[Self::shard_of(key)]
@@ -4358,37 +4617,109 @@ impl ZlibRamCache {
         ZlibLookup::Skip
     }
 
-    fn insert(&self, key: ZlibKey, bytes: Arc<[u8]>) {
+    fn lookup_or_admit(&self, key: &ZlibKey) -> ZlibLookup {
+        self.lookup_or_admit_at(key, low_ram())
+    }
+
+    fn insert_at(&self, key: ZlibKey, bytes: Arc<[u8]>, low_ram: bool) {
         let len = bytes.len();
-        if !self.accepts(len) {
+        if !self.accepts_at(len, low_ram) {
             return;
         }
-        let mut shard = self.shards[Self::shard_of(&key)]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if shard.map.contains_key(&key) {
-            return;
-        }
-        while shard.bytes + len > self.shard_budget
-            || shard.order.len() >= ZLIB_CACHE_MAX_ENTRIES_PER_SHARD
+        let mut evicted: Vec<Arc<[u8]>> = Vec::new();
         {
-            let Some(old_key) = shard.order.pop_front() else {
-                break;
-            };
-            // Second-chance CLOCK: give hot referenced entries another pass before eviction.
-            if let Some((_, referenced)) = shard.map.get_mut(&old_key)
-                && std::mem::take(referenced)
+            let mut shard = self.shards[Self::shard_of(&key)]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if shard.map.contains_key(&key) {
+                return;
+            }
+            while shard.bytes + len > self.shard_budget
+                || shard.order.len() >= ZLIB_CACHE_MAX_ENTRIES_PER_SHARD
             {
-                shard.order.push_back(old_key);
+                let Some(old_key) = shard.order.pop_front() else {
+                    break;
+                };
+                // Second-chance CLOCK: give hot referenced entries another pass before eviction.
+                if let Some((_, referenced)) = shard.map.get_mut(&old_key)
+                    && std::mem::take(referenced)
+                {
+                    shard.order.push_back(old_key);
+                    continue;
+                }
+                if let Some((old_val, _)) = shard.map.remove(&old_key) {
+                    let old_len = old_val.len();
+                    shard.bytes = shard.bytes.saturating_sub(old_len);
+                    self.cached_bytes.fetch_sub(old_len, Ordering::Relaxed);
+                    evicted.push(old_val);
+                }
+            }
+            shard.bytes += len;
+            self.cached_bytes.fetch_add(len, Ordering::Relaxed);
+            shard.map.insert(key, (bytes, false));
+            shard.order.push_back(key);
+        }
+        drop(evicted);
+    }
+
+    fn insert(&self, key: ZlibKey, bytes: Arc<[u8]>) {
+        self.insert_at(key, bytes, low_ram());
+    }
+
+    /// Drops every cached chunk off the present thread; freed buffers drop outside shard locks.
+    fn clear(&self) -> u64 {
+        let mut freed = 0u64;
+        for shard_lock in &self.shards {
+            let (map, order) = {
+                let mut shard = shard_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if shard.map.is_empty() && shard.bytes == 0 {
+                    continue;
+                }
+                let bytes = std::mem::take(&mut shard.bytes);
+                self.cached_bytes.fetch_sub(bytes, Ordering::Relaxed);
+                freed += bytes as u64;
+                (std::mem::take(&mut shard.map), std::mem::take(&mut shard.order))
+            };
+            drop(order);
+            drop(map);
+        }
+        freed
+    }
+
+    /// Non-blocking clear for OOM commit retries (`try_lock` per shard; never blocks).
+    fn try_clear_lockfree(&self) -> u64 {
+        let mut freed = 0u64;
+        for shard_lock in &self.shards {
+            let Ok(mut shard) = shard_lock.try_lock() else {
+                continue;
+            };
+            if shard.map.is_empty() && shard.bytes == 0 {
                 continue;
             }
-            if let Some((old_val, _)) = shard.map.remove(&old_key) {
-                shard.bytes = shard.bytes.saturating_sub(old_val.len());
+            let bytes = std::mem::take(&mut shard.bytes);
+            self.cached_bytes.fetch_sub(bytes, Ordering::Relaxed);
+            freed += bytes as u64;
+            let map = std::mem::take(&mut shard.map);
+            let order = std::mem::take(&mut shard.order);
+            drop(shard);
+            drop(order);
+            drop(map);
+        }
+        freed
+    }
+
+    fn maybe_release_off_present(&self) {
+        let pending = self.release_pending.swap(false, Ordering::AcqRel);
+        if (pending || low_ram()) && self.cached_bytes.load(Ordering::Relaxed) > 0 {
+            let freed = self.clear();
+            if freed > 0 {
+                tracing::info!(
+                    freed_mb = freed >> 20,
+                    low_ram = low_ram(),
+                    "dstorage: released zlib RAM cache off present thread"
+                );
             }
         }
-        shard.bytes += len;
-        shard.map.insert(key, (bytes, false));
-        shard.order.push_back(key);
     }
 }
 
@@ -5148,6 +5479,61 @@ mod queue_tests {
         assert_eq!(default_zlib_cache_mb(Some(16)), 192);
         assert_eq!(default_zlib_cache_mb(Some(32)), 512);
         assert_eq!(default_zlib_cache_mb(Some(64)), 1024);
+    }
+
+    #[test]
+    fn zlib_ram_cache_low_ram_disables_and_try_clear_reclaims() {
+        let cache = ZlibRamCache::new(64 << 20);
+        let k1 = ZlibKey::File(store::Key::from_seed(7));
+        assert!(!cache.accepts_at(1024, true));
+        assert!(matches!(cache.lookup_or_admit_at(&k1, true), ZlibLookup::Skip));
+        cache.insert_at(k1, Arc::from([9u8; 1024].as_slice()), true);
+        assert_eq!(cache.cached_bytes.load(Ordering::Relaxed), 0);
+
+        cache.insert_at(k1, Arc::from([9u8; 2048].as_slice()), false);
+        assert_eq!(cache.cached_bytes.load(Ordering::Relaxed), 2048);
+        assert!(matches!(cache.lookup_or_admit_at(&k1, true), ZlibLookup::Skip));
+        assert_eq!(cache.try_clear_lockfree(), 2048);
+        assert_eq!(cache.cached_bytes.load(Ordering::Relaxed), 0);
+        assert!(matches!(cache.lookup_or_admit_at(&k1, false), ZlibLookup::Skip));
+    }
+
+    #[test]
+    fn sector_span_and_read_uncached_at_handle_aligned_unaligned_eof_and_oversize() {
+        assert_eq!(sector_span(0, 4096, 4096), Some((0, 4096, 0)));
+        assert_eq!(sector_span(17, 100, 4096), Some((0, 4096, 17)));
+        assert_eq!(sector_span(4095, 2, 4096), Some((0, 8192, 4095)));
+        assert_eq!(sector_span(0, 0, 4096), None);
+        assert_eq!(sector_span(0, UNCACHED_RETRY_MAX + 1, 4096), None);
+        assert_eq!(sector_span(1, UNCACHED_RETRY_MAX, 4096), None);
+
+        let dir = std::env::temp_dir().join(format!(
+            "larp-uncached-retry-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.bin");
+        let payload: Vec<u8> = (0..10_000usize).map(|i| (i * 37 + 11) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+
+        let aligned = read_uncached_at(&file, 0, 4096).unwrap();
+        assert_eq!(&*aligned, &payload[0..4096]);
+
+        let unaligned = read_uncached_at(&file, 17, 5000).unwrap();
+        assert_eq!(&*unaligned, &payload[17..5017]);
+
+        let eof_tail = read_uncached_at(&file, 9000, 1000).unwrap();
+        assert_eq!(&*eof_tail, &payload[9000..10_000]);
+
+        assert!(read_uncached_at(&file, 9500, 1000).is_err());
+        assert!(read_uncached_at(&file, 0, UNCACHED_RETRY_MAX + 1).is_err());
+        drop(file);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

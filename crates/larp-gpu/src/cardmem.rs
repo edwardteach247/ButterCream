@@ -531,18 +531,24 @@ fn log_driver_reserve(driver_usage: u64, driver_budget: u64) {
     let tracked = crate::hostmem::now().total(crate::hostmem::Place::Card);
     let untracked = reserve_untracked_bytes(driver_usage, tracked);
     let adapter_bytes = crate::host::host().map_or(0, |h| h.adapter_memory());
+    let kept_mips_mb = crate::mips::kept_bytes() >> 20;
+    let auto_drop = PRESSURE_LEVEL.load(Relaxed);
     tracing::info!(
         driver_usage_mib = driver_usage >> 20,
         driver_budget_mib = driver_budget >> 20,
         tracked_mib = tracked >> 20,
         untracked_mib = untracked >> 20,
         adapter_mib = adapter_bytes >> 20,
-        "card memory: driver usage {} MiB of budget {} MiB (adapter {} MiB); tracked {} MiB (untracked/reserve {} MiB)",
+        kept_mips_mb,
+        auto_drop,
+        "card memory: driver usage {} MiB of budget {} MiB (adapter {} MiB); tracked {} MiB (untracked/reserve {} MiB, kept mips {} MiB, auto_drop {})",
         driver_usage >> 20,
         driver_budget >> 20,
         adapter_bytes >> 20,
         tracked >> 20,
         untracked >> 20,
+        kept_mips_mb,
+        auto_drop,
     );
 }
 
@@ -595,6 +601,20 @@ struct LookRefresh {
     now_ms: u64,
 }
 
+/// Resolves a zero DXGI local budget (`WL-A5`, `26-mandy` `75174021a`): on a
+/// discrete GPU (`uma == Some(false)`), falls back to the adapter's dedicated
+/// physical memory so every byte in use is not falsely treated as over budget.
+/// Integrated GPUs / unknown adapters keep `0` (BIOS-reserved carve-out is
+/// far below real working-set size).
+#[inline]
+fn effective_own_budget(own_budget: u64, adapter_mem: u64, uma: Option<bool>) -> u64 {
+    if own_budget == 0 && uma == Some(false) {
+        adapter_mem
+    } else {
+        own_budget
+    }
+}
+
 /// Refreshes `l` in place if stale for `frame`. Returns `Some(LookRefresh)`
 /// when a fresh DXGI query ran so the caller runs post-refresh hooks outside `LOOK`.
 fn refresh_look_locked(l: &mut Look) -> Option<LookRefresh> {
@@ -612,9 +632,29 @@ fn refresh_look_locked(l: &mut Look) -> Option<LookRefresh> {
     let mut raw_local: Option<(u64, u64)> = None;
     let sample_guard = admission::begin_sample();
     l.figures = crate::host::host().and_then(|h| {
-        let [own_budget, own_used, shared_budget, shared_used] = h.video_memory()?;
-        raw_local = Some((own_used, own_budget));
+        let [dxgi_budget, own_used, shared_budget, shared_used] = h.video_memory()?;
         let uma_cls = h.uma_classification();
+        let own_budget = if dxgi_budget == 0 {
+            let fallback = effective_own_budget(0, h.adapter_memory(), uma_cls);
+            static ZERO_BUDGET_SAID: std::sync::Once = std::sync::Once::new();
+            ZERO_BUDGET_SAID.call_once(|| {
+                if fallback > 0 {
+                    tracing::info!(
+                        fallback_mb = fallback >> 20,
+                        "card memory: DXGI reported budget 0 on discrete card; falling back to dedicated adapter memory ({} MB)",
+                        fallback >> 20
+                    );
+                } else {
+                    tracing::info!(
+                        "card memory: DXGI reported budget 0 (UMA or unknown adapter memory); leaving system budget unbounded unless --card-budget is set"
+                    );
+                }
+            });
+            fallback
+        } else {
+            dxgi_budget
+        };
+        raw_local = Some((own_used, own_budget));
         let uma = crate::host::uma_opt() || crate::host::is_uma_if_ready();
         let full_uma = uma_mode();
         let uma_cap = if uma {
@@ -685,7 +725,7 @@ fn empty_block_ceiling(
     block: u64,
     commit: crate::commit_pressure::CommitPressure,
 ) -> u64 {
-    if commit >= crate::commit_pressure::CommitPressure::Tight {
+    if commit >= crate::commit_pressure::CommitPressure::Tight || amd_aperture_tight() {
         return 0;
     }
     let Some(f) = figures else {
@@ -2131,9 +2171,11 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     };
     let commit_str = commit::summary_line();
     let trim_str = trim::summary_line();
+    let kept_mips_mb = mb(kept);
+    let auto_drop = PRESSURE_LEVEL.load(Relaxed);
     format!(
         "; the card's budget: target {} of a budget of {}{}{non_local_str}, the use {} it by {}; by class: {classes} (what no pool names \
-         is with the required){heaps}{compact_str}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
+         is with the required){heaps}{compact_str}; kept_mips_mb={kept_mips_mb}, auto_drop={auto_drop}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB) and {} for the kept side's ceiling ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
          placed {} on 4 KiB, {} MB less than at 64 KiB{commit_str}{trim_str}",
         mb(f.target()),
@@ -2153,6 +2195,170 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+/// AMD aperture-segment pressure monitor (`W14A-18`, `88-victory-low-end`
+/// `8382649..6fa8ab7`, GPL-3.0-or-later): queries `D3DKMTQueryStatistics` on
+/// `gdi32.dll` (using `&raw mut q`) for the 2 GiB system-memory aperture
+/// segments DXGI's local budget omits. AMD discrete/APU adapters only
+/// (`vendor::AMD`). Tunable via `LARP_SEGMENT_TIGHT` (percent, default `80`,
+/// `0` disables; releases 10 points below).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct D3dkmtQueryStatistics {
+    kind: i32,
+    luid_low: u32,
+    luid_high: i32,
+    _pad: u32,
+    h_process: usize,
+    result: [u64; 97],
+    segment_id: u32,
+    _tail: u32,
+}
+
+impl Default for D3dkmtQueryStatistics {
+    fn default() -> Self {
+        Self {
+            kind: 0,
+            luid_low: 0,
+            luid_high: 0,
+            _pad: 0,
+            h_process: 0,
+            result: [0; 97],
+            segment_id: 0,
+            _tail: 0,
+        }
+    }
+}
+
+const D3DKMT_QUERYSTATISTICS_ADAPTER: i32 = 0;
+const D3DKMT_QUERYSTATISTICS_SEGMENT: i32 = 3;
+const SEGMENT_LOOK_MS: u64 = 100;
+
+type D3dkmtQueryStatisticsFn = unsafe extern "system" fn(*mut D3dkmtQueryStatistics) -> i32;
+
+fn d3dkmt_query_statistics_fn() -> Option<D3dkmtQueryStatisticsFn> {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+    static FN: OnceLock<Option<D3dkmtQueryStatisticsFn>> = OnceLock::new();
+    *FN.get_or_init(|| {
+        let dll: Vec<u16> = "gdi32.dll\0".encode_utf16().collect();
+        // SAFETY: NUL-terminated System32 DLL name; `gdi32.dll` stays loaded for process lifetime.
+        let module = unsafe {
+            let h = GetModuleHandleW(dll.as_ptr());
+            if !h.is_null() { h } else { LoadLibraryW(dll.as_ptr()) }
+        };
+        if module.is_null() {
+            return None;
+        }
+        // SAFETY: exact Win32 export name matching `D3DKMTQueryStatistics` signature.
+        let sym = unsafe { GetProcAddress(module, c"D3DKMTQueryStatistics".as_ptr().cast())? };
+        Some(unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, D3dkmtQueryStatisticsFn>(sym) })
+    })
+}
+
+fn aperture_tight_percent() -> u64 {
+    static PCT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PCT.get_or_init(|| {
+        std::env::var("LARP_SEGMENT_TIGHT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(80)
+    })
+}
+
+#[inline]
+fn aperture_tight_update(was_tight: bool, resident: u64, limit: u64, percent: u64) -> bool {
+    if percent == 0 || limit == 0 {
+        return false;
+    }
+    let threshold = if was_tight { percent.saturating_sub(10) } else { percent };
+    u128::from(resident) * 100 > u128::from(limit) * u128::from(threshold)
+}
+
+fn query_amd_aperture_fullest() -> Option<(u32, u64, u64)> {
+    if crate::host::on_wine() || crate::vendor::vendor() != crate::vendor::AMD {
+        return None;
+    }
+    let h = crate::host::host()?;
+    let adapter = h.adapter()?;
+    // SAFETY: plain DXGI descriptor read.
+    let luid = unsafe { adapter.GetDesc1() }.ok()?.AdapterLuid;
+    let query_fn = d3dkmt_query_statistics_fn()?;
+    let mut q = D3dkmtQueryStatistics {
+        kind: D3DKMT_QUERYSTATISTICS_ADAPTER,
+        luid_low: luid.LowPart,
+        luid_high: luid.HighPart,
+        ..Default::default()
+    };
+    // SAFETY: exact 808-byte `D3DKMT_QUERYSTATISTICS` x64 ABI passed via `&raw mut q`.
+    if unsafe { query_fn(&raw mut q) } != 0 {
+        return None;
+    }
+    let count = q.result[0] as u32;
+    let mut fullest: Option<(u32, u64, u64)> = None;
+    for id in 0..count.min(64) {
+        let mut qs = D3dkmtQueryStatistics {
+            kind: D3DKMT_QUERYSTATISTICS_SEGMENT,
+            luid_low: luid.LowPart,
+            luid_high: luid.HighPart,
+            segment_id: id,
+            ..Default::default()
+        };
+        // SAFETY: exact 808-byte `D3DKMT_QUERYSTATISTICS` x64 ABI passed via `&raw mut qs`.
+        if unsafe { query_fn(&raw mut qs) } != 0 {
+            continue;
+        }
+        let limit = qs.result[0];
+        let resident = qs.result[2];
+        let aperture = (qs.result[5] as u32) != 0;
+        if !aperture || limit == 0 {
+            continue;
+        }
+        let ratio = u128::from(resident) * 1000 / u128::from(limit);
+        if fullest.is_none_or(|(_, r, l)| ratio > u128::from(r) * 1000 / u128::from(l)) {
+            fullest = Some((id, resident, limit));
+        }
+    }
+    fullest
+}
+
+/// Returns whether an AMD system-memory aperture segment currently exceeds
+/// `LARP_SEGMENT_TIGHT` (default `80%`, `100 ms` cadence).
+pub(crate) fn amd_aperture_tight() -> bool {
+    use std::sync::atomic::AtomicBool;
+    static TIGHT: AtomicBool = AtomicBool::new(false);
+    static LOOKED_MS: AtomicU64 = AtomicU64::new(0);
+    static LOOKING: Mutex<()> = Mutex::new(());
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let percent = aperture_tight_percent();
+    if percent == 0 || crate::vendor::vendor() != crate::vendor::AMD {
+        return false;
+    }
+    let now_ms = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    if now_ms >= LOOKED_MS.load(Relaxed).saturating_add(SEGMENT_LOOK_MS)
+        && let Ok(_guard) = LOOKING.try_lock()
+    {
+        LOOKED_MS.store(now_ms, Relaxed);
+        if let Some((seg_id, resident, limit)) = query_amd_aperture_fullest() {
+            let was = TIGHT.load(Relaxed);
+            let tight = aperture_tight_update(was, resident, limit, percent);
+            if TIGHT.swap(tight, Relaxed) != tight {
+                tracing::info!(
+                    tight,
+                    segment = seg_id,
+                    resident_mb = resident >> 20,
+                    limit_mb = limit >> 20,
+                    percent,
+                    "card memory: AMD aperture segment {} {}% threshold (empty texture heaps {})",
+                    if tight { "exceeded" } else { "dropped below" },
+                    if tight { percent } else { percent.saturating_sub(10) },
+                    if tight { "dropped to 0" } else { "restored" },
+                );
+            }
+        }
+    }
+    TIGHT.load(Relaxed)
 }
 
 #[cfg(test)]
@@ -2647,5 +2853,30 @@ mod tests {
             assert!(!huge.observe(12 << 30, huge_fig));
         }
         assert!(huge.observe(12 << 30, huge_fig));
+    }
+
+    #[test]
+    fn effective_own_budget_falls_back_only_on_discrete_zero_budget() {
+        assert_eq!(super::effective_own_budget(0, 12 << 30, Some(false)), 12 << 30);
+        assert_eq!(super::effective_own_budget(0, 12 << 30, Some(true)), 0);
+        assert_eq!(super::effective_own_budget(0, 12 << 30, None), 0);
+        assert_eq!(super::effective_own_budget(8 << 30, 12 << 30, Some(false)), 8 << 30);
+    }
+
+    #[test]
+    fn d3dkmt_querystatistics_abi_and_aperture_hysteresis() {
+        assert_eq!(std::mem::size_of::<super::D3dkmtQueryStatistics>(), 808);
+        assert_eq!(std::mem::offset_of!(super::D3dkmtQueryStatistics, luid_low), 4);
+        assert_eq!(std::mem::offset_of!(super::D3dkmtQueryStatistics, h_process), 16);
+        assert_eq!(std::mem::offset_of!(super::D3dkmtQueryStatistics, result), 24);
+        assert_eq!(std::mem::offset_of!(super::D3dkmtQueryStatistics, segment_id), 800);
+
+        let limit = 2u64 << 30;
+        assert!(!super::aperture_tight_update(false, limit * 80 / 100, limit, 80));
+        assert!(super::aperture_tight_update(false, limit * 81 / 100, limit, 80));
+        assert!(super::aperture_tight_update(true, limit * 71 / 100, limit, 80));
+        assert!(!super::aperture_tight_update(true, limit * 70 / 100, limit, 80));
+        assert!(!super::aperture_tight_update(false, limit, limit, 0));
+        assert!(!super::aperture_tight_update(false, limit, 0, 80));
     }
 }
