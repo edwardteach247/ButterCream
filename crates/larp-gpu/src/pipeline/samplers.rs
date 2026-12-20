@@ -383,6 +383,46 @@ fn sampling_root(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D
     }
 }
 
+/// Dedup key ignoring comparison/reduction filter bits (`Filter & 0x7f`) and
+/// `ComparisonFunc` so Pascal GPUs never alias comparison samplers with upgraded
+/// non-comparison samplers sharing the same `MaxLOD` (clean-room after `DanShag/deVIant`
+/// `6a133b8`, GPL-3.0-or-later).
+fn sampler_max_lod_key(s: &D3D12_STATIC_SAMPLER_DESC) -> (i32, i32, i32, i32, u32, u32, i32, u32, u32) {
+    (
+        s.Filter.0 & 0x7f,
+        s.AddressU.0,
+        s.AddressV.0,
+        s.AddressW.0,
+        s.MipLODBias.to_bits(),
+        s.MaxAnisotropy,
+        s.BorderColor.0,
+        s.MinLOD.to_bits(),
+        s.MaxLOD.to_bits(),
+    )
+}
+
+/// Steps colliding static samplers' `MaxLOD` by `+1.0` so comparison and non-comparison
+/// samplers remain distinct in Pascal's hardware sampler table (fixing CSM C1/C2 blackout
+/// on GTX 10-series `SampleCmpLevelZero`). Returns the indices whose `MaxLOD` changed.
+pub(crate) fn dedup_static_sampler_max_lod(samplers: &mut [D3D12_STATIC_SAMPLER_DESC]) -> Vec<usize> {
+    let mut seen = std::collections::HashSet::with_capacity(samplers.len());
+    let mut changed = Vec::new();
+    for (idx, s) in samplers.iter_mut().enumerate() {
+        let mut stepped = false;
+        while !seen.insert(sampler_max_lod_key(s)) {
+            if !s.MaxLOD.is_finite() || s.MaxLOD >= 1024.0 {
+                break;
+            }
+            s.MaxLOD += 1.0;
+            stepped = true;
+        }
+        if stepped {
+            changed.push(idx);
+        }
+    }
+    changed
+}
+
 fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12RootSignature> {
     let sampler = sampler_desc(w);
     let desc = D3D12_ROOT_SIGNATURE_DESC { NumStaticSamplers: 1, pStaticSamplers: &sampler, ..Default::default() };
@@ -482,5 +522,56 @@ mod tests {
         assert!(!raised_tag(&[sampler(aniso)], Some(16)).is_empty());
         assert!(raised_tag_canonical(None).is_empty());
         assert!(!raised_tag_canonical(Some(16)).is_empty());
+    }
+
+    #[test]
+    fn comparison_static_sampler_max_lod_key_separates_from_non_comparison() {
+        let base = |reg: u32, filter: D3D12_FILTER, cmp: D3D12_COMPARISON_FUNC, max_lod: f32| {
+            D3D12_STATIC_SAMPLER_DESC {
+                Filter: filter,
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                MipLODBias: 0.0,
+                MaxAnisotropy: 1,
+                ComparisonFunc: cmp,
+                BorderColor: D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
+                MinLOD: 0.0,
+                MaxLOD: max_lod,
+                ShaderRegister: reg,
+                RegisterSpace: 0,
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            }
+        };
+        let mut samplers = [
+            base(0, D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_COMPARISON_FUNC_NEVER, 12.0),
+            base(1, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_COMPARISON_FUNC_NEVER, 12.0),
+            base(2, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_COMPARISON_FUNC_NEVER, 12.0),
+            base(
+                3,
+                D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR,
+                D3D12_COMPARISON_FUNC_LESS_EQUAL,
+                12.0,
+            ),
+        ];
+        let changed = dedup_static_sampler_max_lod(&mut samplers);
+        assert_eq!(changed, vec![2, 3]);
+        assert_eq!(samplers[0].MaxLOD, 12.0);
+        assert_eq!(samplers[1].MaxLOD, 12.0);
+        assert_eq!(samplers[2].MaxLOD, 13.0);
+        assert_eq!(samplers[3].MaxLOD, 14.0);
+        // Comparing filter bits (0x80) and ComparisonFunc must NOT hide a collision.
+        let mut colliding_pair = [
+            base(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_COMPARISON_FUNC_NEVER, 12.0),
+            base(
+                1,
+                D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR,
+                D3D12_COMPARISON_FUNC_LESS_EQUAL,
+                12.0,
+            ),
+        ];
+        assert_eq!(dedup_static_sampler_max_lod(&mut colliding_pair), vec![1]);
+        assert_eq!(colliding_pair[0].MaxLOD, 12.0);
+        assert_eq!(colliding_pair[1].MaxLOD, 13.0);
     }
 }

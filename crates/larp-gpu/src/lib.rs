@@ -166,6 +166,7 @@ pub(crate) mod ambient;
 pub(crate) mod mip_bias;
 pub mod nvapi;
 mod indirect;
+pub mod legacy;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
