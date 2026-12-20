@@ -285,8 +285,150 @@ fn alias_dest_barriers(
     (before, after)
 }
 
+const FORGOT_RING_LEN: usize = 64;
+
+struct PlansCache<T> {
+    map: HashMap<usize, Arc<T>>,
+    forgot_seq: u64,
+    forgot_ring: [(usize, u64); FORGOT_RING_LEN],
+}
+
+impl<T> PlansCache<T> {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            forgot_seq: 0,
+            forgot_ring: [(0, 0); FORGOT_RING_LEN],
+        }
+    }
+
+    fn note_forgot(&mut self, resource: usize) {
+        self.map.remove(&resource);
+        let seq = self.forgot_seq.wrapping_add(1);
+        self.forgot_seq = seq;
+        self.forgot_ring[(seq as usize) & (FORGOT_RING_LEN - 1)] = (resource, seq);
+    }
+
+    fn was_forgotten_since(&self, resource: usize, seen_seq: u64) -> bool {
+        let delta = self.forgot_seq.wrapping_sub(seen_seq);
+        if delta == 0 {
+            return false;
+        }
+        if delta >= FORGOT_RING_LEN as u64 {
+            return true;
+        }
+        self.forgot_ring
+            .iter()
+            .any(|&(r, s)| r == resource && s.wrapping_sub(seen_seq) > 0 && s.wrapping_sub(seen_seq) <= delta)
+    }
+
+    /// Commits `entry` built outside `PLANS` lock unless a peer already inserted
+    /// a matching plan or `forget(key)` raced during allocation (`02-larpcity #475`).
+    /// Returns `(plan_to_use, loser_to_drop_unlocked)`.
+    fn commit(
+        &mut self,
+        key: usize,
+        seen_seq: u64,
+        entry: Arc<T>,
+        fits: impl FnOnce(&T) -> bool,
+    ) -> (Arc<T>, Option<Arc<T>>) {
+        if let Some(peer) = self.map.get(&key)
+            && fits(peer)
+        {
+            return (peer.clone(), Some(entry));
+        }
+        if self.was_forgotten_since(key, seen_seq) {
+            return (entry, None);
+        }
+        let replaced = self.map.insert(key, entry.clone());
+        (entry, replaced)
+    }
+}
+
 /// The copy plans of [`alias`], by the placed view's texture.
-static PLANS: Mutex<Option<HashMap<usize, Arc<CachedAliasPlan>>>> = Mutex::new(None);
+static PLANS: Mutex<Option<PlansCache<CachedAliasPlan>>> = Mutex::new(None);
+
+/// Builds an alias plan (`Direct` or `Through`) strictly OUTSIDE [`PLANS`] lock
+/// so `GetCopyableFootprints` and `host.uav_buffer` never block other threads.
+fn build_alias_plan(
+    host: &crate::host::Host,
+    placed: This,
+    source: This,
+    of_from: &D3D12_RESOURCE_DESC,
+    of_to: &D3D12_RESOURCE_DESC,
+) -> Option<AliasPlan> {
+    if alias_direct_enabled() && direct_copy_compatible(of_from, of_to) {
+        tracing::debug!(
+            view = ?placed,
+            texture = ?source,
+            width = of_from.Width,
+            height = of_from.Height,
+            written_as = of_from.Format.0,
+            read_as = of_to.Format.0,
+            "alias copies: direct GPU CopyResource plan"
+        );
+        return Some(AliasPlan::Direct);
+    }
+    let parts = alias_parts(of_from);
+    if parts == 0 || parts > ALIAS_PARTS || parts != alias_parts(of_to) {
+        return None;
+    }
+    let mut rows = [(); 2].map(|()| vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); parts as usize]);
+    let mut bytes = [0u64; 2];
+    // SAFETY: plain queries; the out pointers are ours and hold `parts` layouts each.
+    unsafe {
+        host.device.GetCopyableFootprints(
+            of_from,
+            0,
+            parts,
+            0,
+            Some(rows[0].as_mut_ptr()),
+            None,
+            None,
+            Some(&mut bytes[0]),
+        );
+        host.device.GetCopyableFootprints(
+            of_to,
+            0,
+            parts,
+            0,
+            Some(rows[1].as_mut_ptr()),
+            None,
+            None,
+            Some(&mut bytes[1]),
+        );
+    }
+    let alike = rows[0].iter().zip(&rows[1]).all(|(a, b)| {
+        let (fa, fb) = (a.Footprint, b.Footprint);
+        a.Offset == b.Offset
+            && (fa.Width, fa.Height, fa.Depth, fa.RowPitch) == (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
+    });
+    if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
+        return None;
+    }
+    let buffer = host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0])?;
+    crate::host::name(&buffer, || {
+        format!(
+            "alias copy {}x{} f{} to f{}",
+            of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
+        )
+    });
+    tracing::debug!(
+        view = ?placed,
+        texture = ?source,
+        width = of_from.Width,
+        height = of_from.Height,
+        parts,
+        written_as = of_from.Format.0,
+        read_as = of_to.Format.0,
+        "alias copies: staged copy through intermediate buffer"
+    );
+    let [of_written, of_read] = rows;
+    Some(AliasPlan::Through(Through {
+        buffer,
+        parts: of_written.into_iter().zip(of_read).collect(),
+    }))
+}
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
@@ -311,117 +453,51 @@ pub(crate) fn alias(list: &HostList, placed: This, owner: crate::resource::Textu
     let Some(host) = host() else { return false };
     // SAFETY: live textures.
     let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
-    let cached = {
-        let mut map = PLANS.lock().unwrap_or_else(|e| e.into_inner());
-        let map = map.get_or_insert_with(HashMap::new);
-        let stale = match map.get(&(placed as usize)) {
-            Some(entry) if entry.fits(source_id, &of_from, &of_to) => None,
-            Some(_) => map.remove(&(placed as usize)),
-            None => None,
-        };
-        if let Some(stale) = stale {
-            let n = THROUGH_STALE.fetch_add(1, Ordering::Relaxed) + 1;
-            if n <= 8 || n.is_power_of_two() {
-                tracing::debug!(
-                    times = n,
-                    view = ?placed,
-                    texture = ?source,
-                    made_for = ?(stale.written.Format.0, stale.read.Format.0),
-                    formats_now = ?(of_from.Format.0, of_to.Format.0),
-                    parts_now = ?(alias_parts(&of_from), alias_parts(&of_to)),
-                    "alias copies: cached layouts no longer match source/view textures; rebuilding"
-                );
-            }
+    let key = placed as usize;
+    let (hit, stale, seen_seq) = {
+        let mut guard = PLANS.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = guard.get_or_insert_with(PlansCache::new);
+        match cache.map.get(&key) {
+            Some(entry) if entry.fits(source_id, &of_from, &of_to) => (Some(entry.clone()), None, cache.forgot_seq),
+            Some(_) => (None, cache.map.remove(&key), cache.forgot_seq),
+            None => (None, None, cache.forgot_seq),
         }
-        match map.get(&(placed as usize)) {
-            Some(entry) => entry.clone(),
-            None => {
-                let plan = if alias_direct_enabled() && direct_copy_compatible(&of_from, &of_to) {
-                    tracing::debug!(
-                        view = ?placed,
-                        texture = ?source,
-                        width = of_from.Width,
-                        height = of_from.Height,
-                        written_as = of_from.Format.0,
-                        read_as = of_to.Format.0,
-                        "alias copies: direct GPU CopyResource plan"
-                    );
-                    AliasPlan::Direct
-                } else {
-                    let parts = alias_parts(&of_from);
-                    if parts == 0 || parts > ALIAS_PARTS || parts != alias_parts(&of_to) {
-                        return false;
-                    }
-                    let mut rows = [(); 2]
-                        .map(|()| vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); parts as usize]);
-                    let mut bytes = [0u64; 2];
-                    // SAFETY: plain queries; the out pointers are ours and
-                    // hold `parts` layouts each.
-                    unsafe {
-                        host.device.GetCopyableFootprints(
-                            &of_from,
-                            0,
-                            parts,
-                            0,
-                            Some(rows[0].as_mut_ptr()),
-                            None,
-                            None,
-                            Some(&mut bytes[0]),
-                        );
-                        host.device.GetCopyableFootprints(
-                            &of_to,
-                            0,
-                            parts,
-                            0,
-                            Some(rows[1].as_mut_ptr()),
-                            None,
-                            None,
-                            Some(&mut bytes[1]),
-                        );
-                    }
-                    let alike = rows[0].iter().zip(&rows[1]).all(|(a, b)| {
-                        let (fa, fb) = (a.Footprint, b.Footprint);
-                        a.Offset == b.Offset
-                            && (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
-                                == (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
-                    });
-                    if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
-                        return false;
-                    }
-                    let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0]) else {
-                        return false;
-                    };
-                    crate::host::name(&buffer, || {
-                        format!(
-                            "alias copy {}x{} f{} to f{}",
-                            of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
-                        )
-                    });
-                    tracing::debug!(
-                        view = ?placed,
-                        texture = ?source,
-                        width = of_from.Width,
-                        height = of_from.Height,
-                        parts,
-                        written_as = of_from.Format.0,
-                        read_as = of_to.Format.0,
-                        "alias copies: staged copy through intermediate buffer"
-                    );
-                    let [of_written, of_read] = rows;
-                    AliasPlan::Through(Through {
-                        buffer,
-                        parts: of_written.into_iter().zip(of_read).collect(),
-                    })
-                };
-                let entry = Arc::new(CachedAliasPlan {
-                    source_id,
-                    written: of_from,
-                    read: of_to,
-                    plan,
-                });
-                map.insert(placed as usize, entry.clone());
-                entry
-            }
+    };
+    if let Some(stale) = stale {
+        let n = THROUGH_STALE.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::debug!(
+                times = n,
+                view = ?placed,
+                texture = ?source,
+                made_for = ?(stale.written.Format.0, stale.read.Format.0),
+                formats_now = ?(of_from.Format.0, of_to.Format.0),
+                parts_now = ?(alias_parts(&of_from), alias_parts(&of_to)),
+                "alias copies: cached layouts no longer match source/view textures; rebuilding"
+            );
+        }
+        drop(stale);
+    }
+    let cached = match hit {
+        Some(entry) => entry,
+        None => {
+            let Some(plan) = build_alias_plan(host, placed, source, &of_from, &of_to) else {
+                return false;
+            };
+            let built = Arc::new(CachedAliasPlan {
+                source_id,
+                written: of_from,
+                read: of_to,
+                plan,
+            });
+            let (chosen, loser) = {
+                let mut guard = PLANS.lock().unwrap_or_else(|e| e.into_inner());
+                let cache = guard.get_or_insert_with(PlansCache::new);
+                cache.commit(key, seen_seq, built, |peer| peer.fits(source_id, &of_from, &of_to))
+            };
+            // Drop any losing/replaced `Through` buffer strictly outside `PLANS`.
+            drop(loser);
+            chosen
         }
     };
     let plan = &cached.plan;
@@ -688,8 +764,8 @@ pub(crate) fn forget(resource: usize) {
     // texture had held).
     HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
     let mut plans = PLANS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(plans) = plans.as_mut() {
-        plans.remove(&resource);
+    if let Some(cache) = plans.as_mut() {
+        cache.note_forgot(resource);
     }
 }
 
@@ -1035,5 +1111,49 @@ mod alias_tests {
         assert_eq!(before[0].access, before_spec.access);
         assert_eq!(after[0].sync, after_spec.sync);
         assert_eq!(after[0].access, after_spec.access);
+    }
+
+    #[test]
+    fn plans_cache_generation_guard_prevents_resurrection_and_reuses_peer() {
+        let mut cache = PlansCache::<u32>::new();
+        let seen0 = cache.forgot_seq;
+        // Normal insert outside lock commits cleanly.
+        let e1 = Arc::new(1);
+        let (chosen, loser) = cache.commit(10, seen0, e1.clone(), |_| true);
+        assert!(Arc::ptr_eq(&chosen, &e1));
+        assert!(loser.is_none());
+
+        // Peer race: existing fitting entry wins and caller drops loser unlocked.
+        let e2 = Arc::new(2);
+        let (chosen, loser) = cache.commit(10, seen0, e2.clone(), |_| true);
+        assert!(Arc::ptr_eq(&chosen, &e1));
+        assert!(loser.is_some_and(|l| Arc::ptr_eq(&l, &e2)));
+
+        // Concurrent forget of unrelated key does NOT block caching target key.
+        let seen1 = cache.forgot_seq;
+        cache.note_forgot(99);
+        let e3 = Arc::new(3);
+        let (chosen, loser) = cache.commit(20, seen1, e3.clone(), |_| true);
+        assert!(Arc::ptr_eq(&chosen, &e3));
+        assert!(loser.is_none());
+        assert!(cache.map.contains_key(&20));
+
+        // Concurrent forget of target key blocks resurrecting a stale entry.
+        let seen2 = cache.forgot_seq;
+        cache.note_forgot(30);
+        let e4 = Arc::new(4);
+        let (chosen, loser) = cache.commit(30, seen2, e4.clone(), |_| true);
+        assert!(Arc::ptr_eq(&chosen, &e4));
+        assert!(loser.is_none());
+        assert!(!cache.map.contains_key(&30));
+
+        // >= FORGOT_RING_LEN forgets conservatively block resurrection.
+        let seen3 = cache.forgot_seq;
+        for other in 1000..1000 + FORGOT_RING_LEN {
+            cache.note_forgot(other);
+        }
+        let e5 = Arc::new(5);
+        let _ = cache.commit(40, seen3, e5, |_| true);
+        assert!(!cache.map.contains_key(&40));
     }
 }

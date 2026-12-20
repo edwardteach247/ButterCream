@@ -617,6 +617,98 @@ std::arch::global_asm!(
     "mov eax, 2",
     "ret",
     ".seh_endproc",
+
+    // W14C-3 (46-ravana 36b8d888, GPL-3.0-or-later): 1-instruction VEH-guarded
+    // loads (`src=rcx, out=rdx`) returning 1 on success, 0 on fault, and 2 on
+    // `PAGE_GUARD` (after `rearm_guard`), avoiding `rep movsb` startup overhead
+    // on 1..8 B reads. Strictly outside `avx2` and `avx2_wide` IP ranges.
+    ".p2align 4",
+    ".globl larp_safe_load8",
+    ".def larp_safe_load8; .scl 2; .type 32; .endef",
+    ".seh_proc larp_safe_load8",
+    "larp_safe_load8:",
+    ".seh_endprologue",
+    "movzx eax, byte ptr [rcx]",
+    ".globl larp_safe_load8_end",
+    "larp_safe_load8_end:",
+    "mov qword ptr [rdx], rax",
+    "mov eax, 1",
+    "ret",
+    ".globl larp_safe_load8_out",
+    "larp_safe_load8_out:",
+    "xor eax, eax",
+    "ret",
+    ".globl larp_safe_load8_guard",
+    "larp_safe_load8_guard:",
+    "mov eax, 2",
+    "ret",
+    ".seh_endproc",
+
+    ".p2align 4",
+    ".globl larp_safe_load16",
+    ".def larp_safe_load16; .scl 2; .type 32; .endef",
+    ".seh_proc larp_safe_load16",
+    "larp_safe_load16:",
+    ".seh_endprologue",
+    "movzx eax, word ptr [rcx]",
+    ".globl larp_safe_load16_end",
+    "larp_safe_load16_end:",
+    "mov qword ptr [rdx], rax",
+    "mov eax, 1",
+    "ret",
+    ".globl larp_safe_load16_out",
+    "larp_safe_load16_out:",
+    "xor eax, eax",
+    "ret",
+    ".globl larp_safe_load16_guard",
+    "larp_safe_load16_guard:",
+    "mov eax, 2",
+    "ret",
+    ".seh_endproc",
+
+    ".p2align 4",
+    ".globl larp_safe_load32",
+    ".def larp_safe_load32; .scl 2; .type 32; .endef",
+    ".seh_proc larp_safe_load32",
+    "larp_safe_load32:",
+    ".seh_endprologue",
+    "mov eax, dword ptr [rcx]",
+    ".globl larp_safe_load32_end",
+    "larp_safe_load32_end:",
+    "mov qword ptr [rdx], rax",
+    "mov eax, 1",
+    "ret",
+    ".globl larp_safe_load32_out",
+    "larp_safe_load32_out:",
+    "xor eax, eax",
+    "ret",
+    ".globl larp_safe_load32_guard",
+    "larp_safe_load32_guard:",
+    "mov eax, 2",
+    "ret",
+    ".seh_endproc",
+
+    ".p2align 4",
+    ".globl larp_safe_load64",
+    ".def larp_safe_load64; .scl 2; .type 32; .endef",
+    ".seh_proc larp_safe_load64",
+    "larp_safe_load64:",
+    ".seh_endprologue",
+    "mov rax, qword ptr [rcx]",
+    ".globl larp_safe_load64_end",
+    "larp_safe_load64_end:",
+    "mov qword ptr [rdx], rax",
+    "mov eax, 1",
+    "ret",
+    ".globl larp_safe_load64_out",
+    "larp_safe_load64_out:",
+    "xor eax, eax",
+    "ret",
+    ".globl larp_safe_load64_guard",
+    "larp_safe_load64_guard:",
+    "mov eax, 2",
+    "ret",
+    ".seh_endproc",
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -628,6 +720,11 @@ unsafe extern "C" {
     fn larp_read_in_place_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
     /// AVX2 256B/iter aligned-WC + bounded-prefetch variant of [`larp_read_in_place`].
     fn larp_read_in_place_avx2_wide(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    /// 1-instruction guarded loads: 1 if read into `*out`, 0 on fault, 2 on `PAGE_GUARD`.
+    fn larp_safe_load8(src: usize, out: *mut u64) -> u32;
+    fn larp_safe_load16(src: usize, out: *mut u64) -> u32;
+    fn larp_safe_load32(src: usize, out: *mut u64) -> u32;
+    fn larp_safe_load64(src: usize, out: *mut u64) -> u32;
     /// The copy instruction(s), and where a fault or guard page goes on.
     static larp_read_in_place_at: u8;
     static larp_read_in_place_fault: u8;
@@ -640,6 +737,18 @@ unsafe extern "C" {
     static larp_read_in_place_avx2_wide_end: u8;
     static larp_read_in_place_avx2_wide_fault: u8;
     static larp_read_in_place_avx2_wide_guard: u8;
+    static larp_safe_load8_end: u8;
+    static larp_safe_load8_out: u8;
+    static larp_safe_load8_guard: u8;
+    static larp_safe_load16_end: u8;
+    static larp_safe_load16_out: u8;
+    static larp_safe_load16_guard: u8;
+    static larp_safe_load32_end: u8;
+    static larp_safe_load32_out: u8;
+    static larp_safe_load32_guard: u8;
+    static larp_safe_load64_end: u8;
+    static larp_safe_load64_out: u8;
+    static larp_safe_load64_guard: u8;
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -668,6 +777,61 @@ fn init_copy_mode() -> u8 {
     mode
 }
 
+/// `LARP_SAFE_LOADS` (default ON; `0|off|false|no` disables): uses 1-instruction
+/// guarded loads (`load_u8..load_u64`) instead of `rep movsb` on the scalar
+/// fallback path for 1, 2, 4, and 8 byte reads (`46-ravana 36b8d888`).
+#[cfg(target_arch = "x86_64")]
+static SAFE_LOADS_ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn safe_loads_enabled() -> bool {
+    match SAFE_LOADS_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let on = !matches!(
+                std::env::var("LARP_SAFE_LOADS").ok().as_deref().map(str::trim),
+                Some("0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO")
+            );
+            SAFE_LOADS_ON.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn read_in_place_scalar_small(dst: *mut u8, src: *const u8, len: usize) -> Option<u32> {
+    if !safe_loads_enabled() {
+        return None;
+    }
+    let mut val = 0u64;
+    let rc = match len {
+        1 => unsafe { larp_safe_load8(src as usize, &raw mut val) },
+        2 => unsafe { larp_safe_load16(src as usize, &raw mut val) },
+        4 => unsafe { larp_safe_load32(src as usize, &raw mut val) },
+        8 => unsafe { larp_safe_load64(src as usize, &raw mut val) },
+        _ => return None,
+    };
+    match rc {
+        1 => {
+            // SAFETY: caller guarantees `dst` holds `len` writable bytes.
+            unsafe {
+                match len {
+                    1 => dst.write(val as u8),
+                    2 => dst.cast::<u16>().write_unaligned(val as u16),
+                    4 => dst.cast::<u32>().write_unaligned(val as u32),
+                    _ => dst.cast::<u64>().write_unaligned(val),
+                }
+            }
+            Some(0)
+        }
+        2 => Some(2),
+        _ => Some(1),
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn read_in_place_raw(dst: *mut u8, src: *const u8, len: usize) -> u32 {
@@ -688,6 +852,8 @@ unsafe fn read_in_place_raw(dst: *mut u8, src: *const u8, len: usize) -> u32 {
         // SAFETY: VEH installed & CPU supports AVX2 (checked in `init_copy_mode`),
         // caller upholds `dst`/`len`, VEH catches AV/in-page errors in `[avx2_start, avx2_end)`.
         unsafe { larp_read_in_place_avx2(dst, src, len) }
+    } else if let Some(rc) = unsafe { read_in_place_scalar_small(dst, src, len) } {
+        rc
     } else {
         // SAFETY: fallback `rep movsb` protected by the same VEH handler.
         unsafe { larp_read_in_place(dst, src, len) }
@@ -766,6 +932,45 @@ fn install() {
                     context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_wide_fault) as u64;
                 }
                 return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            let loads = [
+                (
+                    larp_safe_load8 as *const () as usize,
+                    std::ptr::addr_of!(larp_safe_load8_end) as usize,
+                    std::ptr::addr_of!(larp_safe_load8_out) as u64,
+                    std::ptr::addr_of!(larp_safe_load8_guard) as u64,
+                ),
+                (
+                    larp_safe_load16 as *const () as usize,
+                    std::ptr::addr_of!(larp_safe_load16_end) as usize,
+                    std::ptr::addr_of!(larp_safe_load16_out) as u64,
+                    std::ptr::addr_of!(larp_safe_load16_guard) as u64,
+                ),
+                (
+                    larp_safe_load32 as *const () as usize,
+                    std::ptr::addr_of!(larp_safe_load32_end) as usize,
+                    std::ptr::addr_of!(larp_safe_load32_out) as u64,
+                    std::ptr::addr_of!(larp_safe_load32_guard) as u64,
+                ),
+                (
+                    larp_safe_load64 as *const () as usize,
+                    std::ptr::addr_of!(larp_safe_load64_end) as usize,
+                    std::ptr::addr_of!(larp_safe_load64_out) as u64,
+                    std::ptr::addr_of!(larp_safe_load64_guard) as u64,
+                ),
+            ];
+            for (start, end, out_rip, guard_rip) in loads {
+                if rip >= start && rip < end {
+                    if guard {
+                        if r.NumberParameters >= 2 {
+                            rearm_guard(r.ExceptionInformation[1]);
+                        }
+                        context.Rip = guard_rip;
+                    } else {
+                        context.Rip = out_rip;
+                    }
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
             }
             EXCEPTION_CONTINUE_SEARCH
         }
@@ -1032,6 +1237,84 @@ pub(crate) fn copy_in_place(src: *const u8, dst: *mut u8, len: usize) -> InPlace
 #[inline(always)]
 pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
     copy_in_place(src, dst, len) == InPlace::Done
+}
+
+/// Ensures the VEH handler is installed before invoking a guarded load.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn ensure_veh_installed() {
+    if COPY_MODE.0.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        init_copy_mode();
+    }
+}
+
+/// Reads 1 byte at `src` with a single VEH-guarded load (`46-ravana 36b8d888`).
+/// Returns `None` on fault or `PAGE_GUARD` (re-arming `PAGE_GUARD`).
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn load_u8(src: usize) -> Option<u8> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        ensure_veh_installed();
+        let mut value = 0u64;
+        (unsafe { larp_safe_load8(src, &raw mut value) } == 1).then_some(value as u8)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = src;
+        None
+    }
+}
+
+/// Reads 2 little-endian bytes at `src` with a single VEH-guarded load.
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn load_u16(src: usize) -> Option<u16> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        ensure_veh_installed();
+        let mut value = 0u64;
+        (unsafe { larp_safe_load16(src, &raw mut value) } == 1).then_some(value as u16)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = src;
+        None
+    }
+}
+
+/// Reads 4 little-endian bytes at `src` with a single VEH-guarded load.
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn load_u32(src: usize) -> Option<u32> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        ensure_veh_installed();
+        let mut value = 0u64;
+        (unsafe { larp_safe_load32(src, &raw mut value) } == 1).then_some(value as u32)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = src;
+        None
+    }
+}
+
+/// Reads 8 little-endian bytes at `src` with a single VEH-guarded load.
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn load_u64(src: usize) -> Option<u64> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        ensure_veh_installed();
+        let mut value = 0u64;
+        (unsafe { larp_safe_load64(src, &raw mut value) } == 1).then_some(value)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = src;
+        None
+    }
 }
 
 /// Copies `len` bytes of title memory at `src` to `dst` in place; false if
@@ -1478,6 +1761,91 @@ mod tests {
             assert_ne!(VirtualProtect((noacc + 0x1000) as *const _, 0x1000, PAGE_NOACCESS, &mut old), 0);
             assert_eq!(copy_in_place((noacc + 0x1000) as *const u8, dst.as_mut_ptr(), 4), InPlace::Faulted);
             VirtualFree(noacc as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn loads_read_what_copies_read_and_fail_where_they_fail() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD,
+            PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+        };
+        const CHILD: &str = "LARP_SAFECOPY_LOAD_GUARD_CHILD";
+        const TEST: &str = "safecopy::tests::loads_read_what_copies_read_and_fail_where_they_fail";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().expect("test exe"))
+                .args(["--exact", TEST, "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .expect("child process");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "load guard child failed: {:?}\n{stdout}\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        install();
+        const PAGE: usize = 4096;
+        let prot_of = |at: usize| -> u32 {
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let got = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            assert_ne!(got, 0);
+            info.Protect
+        };
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            let bytes: Vec<u8> = (0..64u8).map(|b| b.wrapping_mul(37) ^ 0x5A).collect();
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), (base + PAGE - 64) as *mut u8, bytes.len());
+            for at in base + PAGE - 16..base + PAGE {
+                let copied = |length: usize| {
+                    let mut out = [0u8; 8];
+                    copy_known(at as *const u8, out.as_mut_ptr(), length)
+                        .then_some(u64::from_le_bytes(out))
+                };
+                assert_eq!(load_u8(at).map(u64::from), copied(1), "{at:#x}");
+                if at + 2 <= base + PAGE {
+                    assert_eq!(load_u16(at).map(u64::from), copied(2), "{at:#x}");
+                }
+                if at + 4 <= base + PAGE {
+                    assert_eq!(load_u32(at).map(u64::from), copied(4), "{at:#x}");
+                }
+                if at + 8 <= base + PAGE {
+                    assert_eq!(load_u64(at), copied(8), "{at:#x}");
+                }
+            }
+            // Scalar fallback dispatch matches 1-insn guarded loads for 1, 2, 4, 8 B.
+            let mut out = [0u8; 8];
+            for len in [1usize, 2, 4, 8] {
+                assert_eq!(read_in_place_scalar_small(out.as_mut_ptr(), (base + PAGE - 8) as *const u8, len), Some(0));
+                assert_eq!(&out[..len], &bytes[56..56 + len]);
+            }
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect((base + PAGE) as *const _, PAGE, PAGE_NOACCESS, &mut old), 0);
+            assert_eq!(load_u8(base + PAGE), None);
+            assert_eq!(load_u32(base + PAGE - 2), None);
+            assert_eq!(load_u64(base + PAGE - 4), None);
+            assert_eq!(
+                load_u16(base + PAGE - 2).map(u64::from),
+                Some(u64::from(u16::from_le_bytes([bytes[62], bytes[63]])))
+            );
+            assert_ne!(VirtualProtect((base + PAGE) as *const _, PAGE, PAGE_READWRITE | PAGE_GUARD, &mut old), 0);
+            for _ in 0..3 {
+                assert_eq!(load_u64(base + PAGE), None);
+                assert_ne!(prot_of(base + PAGE) & PAGE_GUARD, 0);
+                assert_eq!(read_in_place_scalar_small(out.as_mut_ptr(), (base + PAGE) as *const u8, 8), Some(2));
+                assert_ne!(prot_of(base + PAGE) & PAGE_GUARD, 0);
+            }
+            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+
+            let reserved = VirtualAlloc(std::ptr::null(), 0x1_0000, MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert_ne!(reserved, 0);
+            assert_eq!(load_u32(reserved + 0x100), None);
+            assert_eq!(load_u64(0x10), None);
+            VirtualFree(reserved as *mut _, 0, MEM_RELEASE);
         }
     }
 }
