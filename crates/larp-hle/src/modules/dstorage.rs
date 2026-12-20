@@ -1654,13 +1654,24 @@ fn detile_worker_count(cpus: usize) -> usize {
     (cpus / 5).clamp(2, 4)
 }
 
+/// Logical-CPU ceiling at or below which bulk DirectStorage workers stay at
+/// `NORMAL` priority by default (very low-core `<= 6T` systems only). Above
+/// `6T` (including 6C/12T CPUs), bulk workers run at `BELOW_NORMAL` during
+/// normal play so decompression never preempts render/title threads, while
+/// still boosting back to `NORMAL` on loading/backlog bursts (`drop_in_play`).
+const SMALL_CPU_NORMAL_PRIORITY_MAX_THREADS: usize = 6;
+
+fn small_cpu_keeps_normal_priority(usable_cpus: usize) -> bool {
+    usable_cpus <= SMALL_CPU_NORMAL_PRIORITY_MAX_THREADS
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
-/// `W12A-23b`: On `<= 12` logical-CPU machines, default bulk DirectStorage
-/// workers to `NORMAL` priority so background streaming is not starved by
-/// recording/title threads; on `> 12` CPUs default to `BELOW_NORMAL`.
-/// Explicit `LARP_DSTORAGE_PRIORITY=normal|0|keep` or `below|below_normal|-1|low`
-/// always overrides the topology default.
+/// On `<= 6` logical-CPU machines (`small_cpu`), default bulk DirectStorage
+/// workers to `NORMAL` priority; on `> 6` CPUs (including 12T) default to
+/// `BELOW_NORMAL` during steady-state play (loading/backlog bursts still boost
+/// to `NORMAL`). Explicit `LARP_DSTORAGE_PRIORITY=normal|0|keep` or
+/// `below|below_normal|-1|low` always overrides the topology default.
 fn worker_priority_keep_normal(value: Option<&str>, small_cpu: bool) -> bool {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("normal" | "0" | "keep") => true,
@@ -1723,7 +1734,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         } else {
             BACKLOG_UNPIN_PENDING
         };
-        let small_cpu = larp_gpu::cpus::usable() <= 12;
+        let small_cpu = small_cpu_keeps_normal_priority(larp_gpu::cpus::usable());
         let keep_normal = worker_priority_keep_normal(
             std::env::var("LARP_DSTORAGE_PRIORITY").ok().as_deref(),
             small_cpu,
@@ -5801,8 +5812,22 @@ mod queue_tests {
 
     #[test]
     fn worker_priority_defaults_normal_on_small_cpus_and_honors_overrides() {
+        assert!(small_cpu_keeps_normal_priority(4));
+        assert!(small_cpu_keeps_normal_priority(6));
+        assert!(!small_cpu_keeps_normal_priority(8));
+        assert!(!small_cpu_keeps_normal_priority(12));
+        assert!(!small_cpu_keeps_normal_priority(16));
+        assert!(!small_cpu_keeps_normal_priority(24));
         assert!(worker_priority_keep_normal(None, true));
         assert!(!worker_priority_keep_normal(None, false));
+        assert!(!worker_priority_keep_normal(
+            None,
+            small_cpu_keeps_normal_priority(12)
+        ));
+        assert!(worker_priority_keep_normal(
+            None,
+            small_cpu_keeps_normal_priority(6)
+        ));
         assert!(worker_priority_keep_normal(Some("normal"), false));
         assert!(worker_priority_keep_normal(Some("0"), false));
         assert!(!worker_priority_keep_normal(Some("below"), true));

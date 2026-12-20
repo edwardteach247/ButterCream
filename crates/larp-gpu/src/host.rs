@@ -21972,7 +21972,8 @@ impl Host {
         let hitch_on = crate::hitch::enabled();
         let t_all = hitch_on.then(std::time::Instant::now);
         // The kept textures' look at the card's memory, once a submission.
-        crate::mips::submission();
+        let sub_timings = crate::mips::submission();
+        let t_spill = hitch_on.then(std::time::Instant::now);
         let _ = crate::mips::drain_spill_trim(crate::cardmem::trim_spill);
         crate::cardmem::trim_spill();
         let t_sub = hitch_on.then(std::time::Instant::now);
@@ -21999,10 +22000,17 @@ impl Host {
                 if let (Some(t0), Some(t1)) = (t_all, t_sub)
                     && t1.duration_since(t0).as_micros() >= 4_000
                 {
+                    let st = sub_timings.unwrap_or_default();
+                    let spill_ms = t_spill.map_or(0.0, |ts| t1.duration_since(ts).as_secs_f64() * 1000.0);
                     tracing::warn!(
                         target: "larp_gpu::hitch",
                         frame = crate::frame::current(),
                         sub_ms = format_args!("{:.1}", t1.duration_since(t0).as_secs_f64() * 1000.0),
+                        fig_ms = format_args!("{:.1}", st.fig_us as f64 / 1000.0),
+                        park_ms = format_args!("{:.1}", st.park_us as f64 / 1000.0),
+                        compact_ms = format_args!("{:.1}", st.compact_us as f64 / 1000.0),
+                        store_ms = format_args!("{:.1}", st.store_us as f64 / 1000.0),
+                        spill_ms = format_args!("{:.1}", spill_ms),
                         "mips_send_detail (empty ops, slow submission trim)"
                     );
                 }

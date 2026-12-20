@@ -1419,6 +1419,20 @@ fn packed_apart_on() -> bool {
     })
 }
 
+/// Whether `LARP_POOL_PACKED_APART` has physical VRAM headroom to keep
+/// `R11G11B10_FLOAT` members isolated from other alias-pool members.
+/// Uses `figures.system` (the OS/driver DXGI local budget) when non-zero,
+/// matching [`alias_overlap_limit`], so a Safe Mode `--card-budget` cap below
+/// current usage cannot silently drop isolation on a 12 GB+ card.
+fn packed_apart_fits(extra: u64, figures: Option<crate::cardmem::Figures>) -> bool {
+    figures
+        .map(|f| {
+            let cap = if f.system != 0 { f.system } else { f.budget };
+            cap.saturating_sub(f.used)
+        })
+        .is_some_and(|r| r > extra)
+}
+
 fn is_packed_float(desc: &D3D12_RESOURCE_DESC) -> bool {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
     desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && desc.Format == DXGI_FORMAT_R11G11B10_FLOAT
@@ -1881,8 +1895,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         let (off_apart, pl_apart) = pack(true);
         let (off_together, pl_together) = pack(false);
         let extra = placed_bytes(&pl_apart).saturating_sub(placed_bytes(&pl_together));
-        let room = crate::cardmem::figures().map(|f| f.budget.saturating_sub(f.used));
-        if room.is_some_and(|r| r > extra) {
+        let figures = crate::cardmem::figures();
+        if packed_apart_fits(extra, figures) {
             tracing::debug!(
                 packed_apart = packed_apart_members,
                 extra_mib = extra >> 20,
@@ -1890,9 +1904,14 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             );
             (off_apart, pl_apart)
         } else {
-            tracing::debug!(
+            let (used_mb, budget_mb, system_mb) = figures
+                .map_or((0, 0, 0), |f| (f.used >> 20, f.budget >> 20, f.system >> 20));
+            tracing::warn!(
                 packed_apart = packed_apart_members,
                 extra_mib = extra >> 20,
+                used_mb,
+                budget_mb,
+                system_mb,
                 "alias pool: R11G11B10_FLOAT isolation skipped (tight VRAM budget)"
             );
             (off_together, pl_together)
@@ -3605,5 +3624,60 @@ mod tests {
         assert!(!is_uav_only_texture(&d_msaa, false));
         let d_buf = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, ..d2 };
         assert!(!is_uav_only_texture(&d_buf, false));
+    }
+
+    #[test]
+    fn packed_apart_fits_uses_system_budget_when_nonzero() {
+        use super::packed_apart_fits;
+        use crate::cardmem::Figures;
+
+        const MIB: u64 = 1 << 20;
+        // (a) Safe Mode --card-budget 4096 on a 12 GB RX 6700 XT: system headroom still fits 94 MiB.
+        assert!(packed_apart_fits(
+            94 * MIB,
+            Some(Figures {
+                budget: 4096 * MIB,
+                system: 11474 * MIB,
+                used: 6696 * MIB,
+            }),
+        ));
+        // (b) Genuinely tight system VRAM: only 37 MiB free cannot fit 94 MiB extra.
+        assert!(!packed_apart_fits(
+            94 * MIB,
+            Some(Figures {
+                budget: 4096 * MIB,
+                system: 6787 * MIB,
+                used: 6750 * MIB,
+            }),
+        ));
+        // Exact boundary stays strict (`room > extra`).
+        assert!(!packed_apart_fits(
+            94 * MIB,
+            Some(Figures {
+                budget: 4096 * MIB,
+                system: 6790 * MIB,
+                used: 6696 * MIB,
+            }),
+        ));
+        // `system == 0` falls back to `budget`.
+        assert!(packed_apart_fits(
+            94 * MIB,
+            Some(Figures {
+                budget: 8192 * MIB,
+                system: 0,
+                used: 6000 * MIB,
+            }),
+        ));
+        assert!(!packed_apart_fits(
+            94 * MIB,
+            Some(Figures {
+                budget: 4096 * MIB,
+                system: 0,
+                used: 4050 * MIB,
+            }),
+        ));
+        // (c) `None` figures preserves the existing fallback (`false`).
+        assert!(!packed_apart_fits(94 * MIB, None));
+        assert!(!packed_apart_fits(0, None));
     }
 }
