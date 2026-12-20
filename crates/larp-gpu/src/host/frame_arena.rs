@@ -770,6 +770,11 @@ pub(crate) const EPOCH_RING_SLOTS: usize = 3;
 /// Default primary slab size per [`FrameEpochArena`] ring slot (256 KiB).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const EPOCH_SLOT_BYTES: usize = 256 << 10;
+/// Hard per-thread retention cap on unrecycled spill slabs so a stalled or
+/// mismatched queue fence domain (e.g., per-queue `submitted[queue]` ahead of
+/// submission-serial `FINISHED`) can never leak gigabytes of RAM.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const MAX_SPILL_EPOCHS: usize = 32; // 32 * 256 KiB = 8 MiB max retained spill
 
 #[cfg_attr(not(test), allow(dead_code))]
 struct EpochSlot {
@@ -1089,19 +1094,36 @@ impl FrameEpochArena {
         }
     }
 
+    /// Pushes a sealed spill slab while capping `spill_epochs` at
+    /// [`MAX_SPILL_EPOCHS`], evicting the lowest-fence entry on overflow.
+    #[inline]
+    fn push_spill_epoch(&mut self, fence: u64, slab: FrameSlab) {
+        if self.spill_epochs.len() >= MAX_SPILL_EPOCHS {
+            let oldest_idx = self
+                .spill_epochs
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (f, _))| *f)
+                .map(|(idx, _)| idx)
+                .unwrap_or(0);
+            self.spill_epochs.swap_remove(oldest_idx);
+        }
+        self.spill_epochs.push((fence, slab));
+    }
+
     /// Seals the active ring slot (and any pending spill slabs) locally behind
     /// GPU `fence` with **zero mutexes and zero atomics**, then advances to the
     /// next unsealed slot if available.
     pub(crate) fn seal_epoch(&mut self, fence: u64) -> usize {
         let mut sealed = 0usize;
-        for slab in self.spill_full.drain(..) {
-            self.spill_epochs.push((fence, slab));
+        while let Some(slab) = self.spill_full.pop() {
+            self.push_spill_epoch(fence, slab);
             sealed += 1;
         }
         if self.spill_active.as_ref().is_some_and(|s| s.used() > 0)
             && let Some(slab) = self.spill_active.take()
         {
-            self.spill_epochs.push((fence, slab));
+            self.push_spill_epoch(fence, slab);
             sealed += 1;
         }
         let cur = &mut self.slots[self.active].0;
@@ -1153,7 +1175,7 @@ impl FrameEpochArena {
         let mut sealed = 0usize;
         for slab in stream.overflow.drain(..) {
             if slab.used() > 0 {
-                self.spill_epochs.push((fence, slab));
+                self.push_spill_epoch(fence, slab);
                 sealed += 1;
             }
         }
@@ -1182,7 +1204,7 @@ impl FrameEpochArena {
                     self.active = next;
                 }
             } else {
-                self.spill_epochs.push((fence, slab));
+                self.push_spill_epoch(fence, slab);
                 sealed += 1;
             }
         }
@@ -2579,7 +2601,12 @@ pub(crate) fn checkout_worker_stream(worker_id: u32, queue_id: u32, stream_seq: 
 /// [`FrameEpochArena`] for `O(1)` epoch recycling.
 #[allow(dead_code)]
 pub(crate) fn seal_worker_stream(stream: PodStream, fence: u64) -> usize {
-    WORKER_EPOCH_ARENA.with(|cell| cell.borrow_mut().seal_stream(stream, fence))
+    let done = completed_fence();
+    WORKER_EPOCH_ARENA.with(|cell| {
+        let mut arena = cell.borrow_mut();
+        arena.recycle_completed(done);
+        arena.seal_stream(stream, fence)
+    })
 }
 
 /// Compiles submitted worker [`PodStream`]s into `out` using [`FrameCompiler`].
@@ -2601,7 +2628,7 @@ pub(crate) fn advance_completed_fence(completed_fence: u64) {
 /// exit when no slabs are pending.
 #[inline]
 pub(crate) fn on_fence_land(completed_fence: u64) -> usize {
-    if FRAME_COMPILER_CACHE.load(Ordering::Relaxed) == 2 {
+    if FRAME_COMPILER_CACHE.load(Ordering::Relaxed) == 2 || super::frame_compiler::enabled() {
         COMPLETED_FENCE.fetch_max(completed_fence, Ordering::Release);
     }
     if EPOCH_RING_COUNT.load(Ordering::Acquire) == 0 {
@@ -3549,6 +3576,46 @@ mod tests {
         let _ = checkout_worker_stream(0, 0, 4);
         let after = with_worker_epoch_arena(|a| a.local_stats());
         assert!(after.recycles > before.recycles);
+    }
+
+    #[test]
+    fn epoch_arena_recycles_bounded_across_matched_and_mismatched_fences() {
+        // Matched fence domain: 2,000 cycles recycle cleanly through the 3-ring with zero spill.
+        let mut matched = FrameEpochArena::with_slot_bytes(256);
+        for i in 1..=2_000u64 {
+            matched.recycle_completed(i.saturating_sub(2));
+            let mut s = matched.checkout_stream(0, 0, i);
+            PodStreamWriter::new(&mut s).write_nop();
+            assert_eq!(matched.seal_stream(s, i), 1);
+        }
+        matched.recycle_completed(2_000);
+        let st = matched.local_stats();
+        assert_eq!(st.sealed_slots, 0);
+        assert_eq!(st.spill_slabs, 0);
+        assert_eq!(st.recycles, 2_000);
+
+        // Mismatched/ahead queue fence domain: retention stays strictly capped at MAX_SPILL_EPOCHS.
+        let mut mismatched = FrameEpochArena::with_slot_bytes(256);
+        for i in 1..=2_000u64 {
+            mismatched.recycle_completed(i / 2);
+            let mut s = mismatched.checkout_stream(0, 0, i);
+            PodStreamWriter::new(&mut s).write_nop();
+            assert_eq!(mismatched.seal_stream(s, 1_000_000 + i), 1);
+        }
+        let mst = mismatched.local_stats();
+        assert!(mst.sealed_slots <= EPOCH_RING_SLOTS);
+        assert!(mst.spill_slabs <= MAX_SPILL_EPOCHS);
+
+        // Thread-local worker wrapper stays bounded across 2,000 checkout/seal/on_fence_land cycles.
+        for i in 1..=2_000u64 {
+            let mut s = checkout_worker_stream(0, 0, i);
+            PodStreamWriter::new(&mut s).write_nop();
+            assert_eq!(seal_worker_stream(s, i), 1);
+            let _ = on_fence_land(i);
+        }
+        let wst = with_worker_epoch_arena(|a| a.local_stats());
+        assert!(wst.sealed_slots <= EPOCH_RING_SLOTS);
+        assert!(wst.spill_slabs <= MAX_SPILL_EPOCHS);
     }
 
     #[test]
