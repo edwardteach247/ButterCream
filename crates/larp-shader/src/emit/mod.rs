@@ -2417,6 +2417,19 @@ fn emit_forms_inner(
         }
         *early_paired = Some(paired);
     }
+    // `LARP_DECAL_WHOLE=1` (`05-larp-dilih` `9db9033`): try `Rule::ConsoleBranches` first for
+    // `CS_ProjDecalResolve_Vectorized` before forms `emit_program` takes as exact so tiles are
+    // not split across Wave32 halves.
+    if by_hash::console_branches_first(c)
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && host_uses_wave32()
+    {
+        let whole = lower::with_console_branches(|| widen(c, native, p, true, known));
+        if matches!(&whole, Ok((_, wave)) if *wave != Some(64)) {
+            return whole.map(|(shader, _)| shader);
+        }
+    }
     let original = emit_program(c, native, p, st, io, res);
     let original_needs = lower::take_needs();
     let mut seed_offsets: std::collections::HashSet<usize> = std::collections::HashSet::new();

@@ -1,7 +1,7 @@
 //! Exact DXIL instruction reverter, part of [`super::FOLD`] (gated by `LARP_DXIL_REVERT`,
-//! default OFF after V6 `1440p` A/B showed `=0` delivered `21.0` 1% low / `17.3` 0.1% low /
-//! `44.6 ms` p99 / `251` hitches vs `19.3` / `12.8` / `45.0 ms` / `302` with `=1`;
-//! set `1`/`on`/`true`/`yes` to opt in for A/B profiling).
+//! default ON after per-scene benchmarks showed `=1` beat `=0` across Vice Beach
+//! (`+1.1..+2.0 FPS`, `p99 -4.4 ms`), Brickell (`+0.6..+0.9`), Keys (`+1.3`), and
+//! NorthBeach (`+0.6..+0.7`); set `0`/`off`/`false`/`no` to disable for A/B profiling).
 //!
 //! Recognises sequences emitted when the console compiler lowered operations RDNA 2 lacks
 //! (32-bit unsigned divide/remainder, median-of-three clamp, low-bit shift masks, and
@@ -42,10 +42,10 @@ const CREATE_HANDLE_FROM_HEAP: i64 = 218;
 /// Maximum graph nodes inspected per range or uniformity proof.
 const PROOF_VISITS: u32 = 1 << 14;
 
-/// Runtime switch for the exact DXIL reverter (`LARP_DXIL_REVERT`, default OFF).
+/// Runtime switch for the exact DXIL reverter (`LARP_DXIL_REVERT`, default ON).
 pub(super) fn revert_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| super::env_switch_opt_in("LARP_DXIL_REVERT"))
+    *ON.get_or_init(|| super::env_switch_default_on("LARP_DXIL_REVERT"))
 }
 
 #[cfg(test)]
