@@ -722,6 +722,17 @@ fn finish_look_refresh(refresh: LookRefresh) {
         if f.budget != 0 {
             note_spike(f);
             check_wddm_spill_guard(f);
+            // Rate-limit physical-RAM rising-edge DXCache wake checks to 1 Hz.
+            const DC_PRESSURE_INTERVAL_MS: u64 = 1000;
+            static LAST_DC_PRESSURE_MS: AtomicU64 = AtomicU64::new(0);
+            let prev = LAST_DC_PRESSURE_MS.load(Relaxed);
+            if refresh.now_ms.saturating_sub(prev) >= DC_PRESSURE_INTERVAL_MS
+                && LAST_DC_PRESSURE_MS
+                    .compare_exchange(prev, refresh.now_ms, Relaxed, Relaxed)
+                    .is_ok()
+            {
+                let _ = crate::drivercache::physical_pressure_rose();
+            }
             if s.under_pressure() {
                 let excess = f.used.saturating_sub(f.target()).max(if s.spill_pressure() { 64 << 20 } else { 0 });
                 if excess > 0 {
@@ -918,10 +929,61 @@ const SPILL_GUARD_MIN_DEDICATED: u64 = 7 << 30;
 const SPILL_GUARD_MAX_DEDICATED: u64 = 17 << 30;
 const SPILL_SUSTAINED_LOOKS: u32 = 12;
 const SPILL_TRIM_COOLDOWN_LOOKS: u32 = 30;
+/// Proactive tight-VRAM trim threshold (`92%` of OS budget, `12-funk-larp f5c1c35`)
+/// to release idle card heap spares before WDDM starts PCIe demotion.
+const SPILL_TIGHT_PCT: u64 = 92;
+/// Hysteresis release threshold (`88%`): keeps cooldown held while hovering in
+/// the `88%..92%` deadband, resetting cooldown decay once clearly below `88%`.
+const SPILL_TIGHT_CLEAR_PCT: u64 = 88;
+/// Cooldown (looks) between proactive tight-VRAM spare trims.
+const SPILL_TIGHT_COOLDOWN_LOOKS: u32 = 120;
 
 #[inline]
 const fn spill_guard_eligible(dedicated: u64) -> bool {
     dedicated >= SPILL_GUARD_MIN_DEDICATED && dedicated <= SPILL_GUARD_MAX_DEDICATED
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct TightTrimGuard {
+    streak: u32,
+    cooldown: u32,
+}
+
+impl TightTrimGuard {
+    const fn new() -> Self {
+        Self { streak: 0, cooldown: 0 }
+    }
+
+    fn observe(&mut self, dedicated: u64, figures: Figures) -> bool {
+        if !spill_guard_eligible(dedicated) || figures.system == 0 {
+            self.streak = 0;
+            return false;
+        }
+        let threshold = (u128::from(figures.system) * u128::from(SPILL_TIGHT_PCT) / 100) as u64;
+        let clear_threshold =
+            (u128::from(figures.system) * u128::from(SPILL_TIGHT_CLEAR_PCT) / 100) as u64;
+        if figures.used < clear_threshold {
+            self.streak = 0;
+            self.cooldown = self.cooldown.saturating_sub(1);
+            return false;
+        }
+        if figures.used < threshold {
+            // Deadband `[88%, 92%)`: drop streak so wobble cannot trip, hold cooldown.
+            self.streak = 0;
+            return false;
+        }
+        self.streak = self.streak.saturating_add(1);
+        if self.streak < SPILL_SUSTAINED_LOOKS {
+            return false;
+        }
+        if self.cooldown == 0 {
+            self.cooldown = SPILL_TIGHT_COOLDOWN_LOOKS;
+            true
+        } else {
+            self.cooldown -= 1;
+            false
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -973,7 +1035,9 @@ impl WddmSpillGuard {
 }
 
 static WDDM_SPILL_GUARD: Mutex<WddmSpillGuard> = Mutex::new(WddmSpillGuard::new());
+static TIGHT_TRIM_GUARD: Mutex<TightTrimGuard> = Mutex::new(TightTrimGuard::new());
 static SPILL_TRIM_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TIGHT_TRIM_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SPILL_TRIM_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn check_wddm_spill_guard(figures: Figures) {
@@ -985,6 +1049,11 @@ fn check_wddm_spill_guard(figures: Figures) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .observe(dedicated, figures);
+    let tight_trim = !action.trim
+        && TIGHT_TRIM_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .observe(dedicated, figures);
     if action.warn {
         tracing::warn!(
             used_mb = figures.used >> 20,
@@ -997,26 +1066,48 @@ fn check_wddm_spill_guard(figures: Figures) {
     if action.trim {
         SPILL_TRIM_ASKED.store(true, std::sync::atomic::Ordering::Release);
         crate::mips::request_spill_trim();
+    } else if tight_trim {
+        TIGHT_TRIM_ASKED.store(true, std::sync::atomic::Ordering::Release);
+        crate::mips::request_spill_trim();
     }
 }
 
-/// Whether `WddmSpillGuard` has latched a deferred cache trim waiting to run
-/// outside the `MIPS` lock.
+/// Whether `WddmSpillGuard` or `TightTrimGuard` has latched a deferred cache
+/// trim waiting to run outside the `MIPS` lock.
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn spill_trim_pending() -> bool {
     SPILL_TRIM_ASKED.load(std::sync::atomic::Ordering::Acquire)
+        || TIGHT_TRIM_ASKED.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Runs [`trim_spill_caches`] if `WddmSpillGuard` latched a trim request.
+/// Runs [`trim_spill_caches`] if `WddmSpillGuard` latched a trim request, or
+/// idle card-heap spare trimming only if `TightTrimGuard` (92% proactive) fired.
 /// Must be called **outside** the `MIPS` lock.
 pub(crate) fn trim_spill() {
-    if !SPILL_TRIM_ASKED.load(Relaxed)
-        || !SPILL_TRIM_ASKED.swap(false, std::sync::atomic::Ordering::AcqRel)
-    {
+    if !SPILL_TRIM_ASKED.load(Relaxed) && !TIGHT_TRIM_ASKED.load(Relaxed) {
         return;
     }
-    trim_spill_caches();
+    if SPILL_TRIM_ASKED.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        TIGHT_TRIM_ASKED.store(false, std::sync::atomic::Ordering::Release);
+        trim_spill_caches();
+        return;
+    }
+    if TIGHT_TRIM_ASKED.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        trim_tight_spares();
+    }
+}
+
+fn trim_tight_spares() {
+    crate::heaps::trim_idle(crate::host::now_ms());
+    let (heaps, bytes) = crate::heaps::trim_empty_over_budget();
+    if heaps > 0 {
+        tracing::info!(
+            heaps,
+            heaps_mb = bytes >> 20,
+            "card memory: proactive 92% tight-VRAM trim released idle card heaps"
+        );
+    }
 }
 
 /// Trims non-required GPU caches across subsystems without touching
@@ -2489,5 +2580,72 @@ mod tests {
             let _guard = test_commit_headroom(2 * GB);
             assert_eq!(live_commit_headroom(), Some(2 * GB));
         }
+    }
+
+    #[test]
+    fn tight_trim_guard_triggers_at_92pct_with_hysteresis_and_cooldown() {
+        use super::{
+            Figures, SPILL_SUSTAINED_LOOKS, SPILL_TIGHT_COOLDOWN_LOOKS, TightTrimGuard,
+        };
+        const SYS: u64 = 16 << 30;
+        let fig = |pct: u64| Figures {
+            budget: SYS,
+            system: SYS,
+            used: (u128::from(SYS) * u128::from(pct) / 100) as u64,
+        };
+        let fig_92_exact = Figures {
+            budget: SYS,
+            system: SYS,
+            used: (u128::from(SYS) * 92 / 100) as u64,
+        };
+
+        // Out-of-tier GPUs and zero budget never fire.
+        let mut g = TightTrimGuard::new();
+        for dedicated in [6 << 30, 24 << 30] {
+            for _ in 0..(SPILL_SUSTAINED_LOOKS + 4) {
+                assert!(!g.observe(dedicated, fig(95)));
+            }
+        }
+        assert!(!g.observe(16 << 30, Figures { budget: 0, system: 0, used: 1 }));
+
+        // 91% never triggers.
+        for _ in 0..(SPILL_SUSTAINED_LOOKS + 4) {
+            assert!(!g.observe(16 << 30, fig(91)));
+        }
+
+        // Exact 92% triggers on the sustained threshold look.
+        for _ in 1..SPILL_SUSTAINED_LOOKS {
+            assert!(!g.observe(16 << 30, fig_92_exact));
+        }
+        assert!(g.observe(16 << 30, fig_92_exact));
+        assert_eq!(g.cooldown, SPILL_TIGHT_COOLDOWN_LOOKS);
+
+        // Deadband `[88%, 92%)` resets streak and holds cooldown (no premature decay).
+        assert!(!g.observe(16 << 30, fig(90)));
+        assert_eq!(g.streak, 0);
+        assert_eq!(g.cooldown, SPILL_TIGHT_COOLDOWN_LOOKS);
+
+        // Sustained 92%+ counts down the full cooldown before re-firing.
+        for _ in 1..SPILL_SUSTAINED_LOOKS {
+            assert!(!g.observe(16 << 30, fig_92_exact));
+        }
+        for _ in 0..SPILL_TIGHT_COOLDOWN_LOOKS {
+            assert!(!g.observe(16 << 30, fig_92_exact));
+        }
+        assert!(g.observe(16 << 30, fig_92_exact));
+
+        // Dropping below 88% resets streak and decays cooldown.
+        let cd_before = g.cooldown;
+        assert!(!g.observe(16 << 30, fig(87)));
+        assert_eq!(g.streak, 0);
+        assert_eq!(g.cooldown, cd_before - 1);
+
+        // Huge `system` value computes 92%/88% via u128 without overflow.
+        let mut huge = TightTrimGuard::new();
+        let huge_fig = Figures { budget: u64::MAX, system: u64::MAX, used: u64::MAX };
+        for _ in 1..SPILL_SUSTAINED_LOOKS {
+            assert!(!huge.observe(12 << 30, huge_fig));
+        }
+        assert!(huge.observe(12 << 30, huge_fig));
     }
 }
