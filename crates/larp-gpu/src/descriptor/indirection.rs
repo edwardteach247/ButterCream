@@ -269,6 +269,7 @@ impl IndirectionTable {
 
     /// Marks this table as requiring an atomic full-sync upload before the next draw
     /// (e.g. after `MirrorDirtyRing` overflow, heap reset/recreation, or encode failure).
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn request_full_sync(&self) {
         self.needs_full_sync.store(true, Ordering::Release);

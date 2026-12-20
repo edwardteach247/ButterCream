@@ -100,6 +100,46 @@ pub(crate) fn desc_patcher_skip_cpu_mirror_enabled() -> bool {
     on
 }
 
+/// Parses `LARP_REBAR_DESC_RING` (`0`/`1`, default OFF for clean A/B).
+#[inline]
+fn parse_rebar_desc_ring(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+/// `LARP_REBAR_DESC_RING` (default `0`; `=1` stages small descriptor-table /
+/// patch-entry batches through the persistent-mapped `GPU_UPLOAD` / ReBAR ring
+/// with headroom checks, telemetry, and automatic upload-heap fallback when
+/// ReBAR is unavailable or ring headroom `< needed`).
+#[inline(always)]
+pub(crate) fn rebar_desc_ring_enabled() -> bool {
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    fn init() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = parse_rebar_desc_ring(
+                std::env::var("LARP_REBAR_DESC_RING").ok().as_deref(),
+            );
+            if on {
+                tracing::info!(
+                    "descriptor: persistent ReBAR descriptor staging ring enabled with upload-heap fallback (LARP_REBAR_DESC_RING=1)"
+                );
+            }
+            on
+        })
+    }
+    let on = init();
+    STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
 /// Power-of-two capacity of the lock-free dirty-slot ring (`4096 × 8 B = 32 KiB`).
 pub(crate) const RING_LEN: usize = 4096;
 const RING_MASK: usize = RING_LEN - 1;
@@ -477,5 +517,18 @@ mod tests {
         assert!(parse_skip_cpu_mirror(Some("ON")));
         assert!(parse_skip_cpu_mirror(Some("true")));
         assert!(parse_skip_cpu_mirror(Some("yes")));
+    }
+
+    #[test]
+    fn rebar_desc_ring_flag_defaults_off() {
+        assert!(!parse_rebar_desc_ring(None));
+        assert!(!parse_rebar_desc_ring(Some("")));
+        assert!(!parse_rebar_desc_ring(Some("0")));
+        assert!(!parse_rebar_desc_ring(Some("off")));
+        assert!(!parse_rebar_desc_ring(Some("false")));
+        assert!(parse_rebar_desc_ring(Some("1")));
+        assert!(parse_rebar_desc_ring(Some("ON")));
+        assert!(parse_rebar_desc_ring(Some("true")));
+        assert!(parse_rebar_desc_ring(Some("yes")));
     }
 }
