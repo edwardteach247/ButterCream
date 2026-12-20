@@ -9,7 +9,9 @@
     and `tour-explosion infgpu` (CPU-bound hot paths + full multi-biome city tour + Z-ROX vehicle-spawn &
     explosion chaos) against an isolated `LARP_CACHE_DIR`. `llvm-profdata merge` combines all `.profraw` files
     into `merged.profdata`. Stage 2 compiles the final PGO + `x86-64-v3` release binary (default `lto="thin"`,
-    `codegen-units=1`, `-HotCallsiteThreshold 750` — proven V5-A1 winner; opt-in `-Stage2Lto fat`, `-Stage2Cgu <n>`, and `-HotCallsiteThreshold <n>` for LTO/inliner A/B).
+    `codegen-units=16`, `-HotCallsiteThreshold 0` — proven V6 uProf `inst_access` winner: `-7.94 MB` exe,
+    `+2.9 FPS` `infgpu` [`60.9 FPS` / `30.4` 1%], `+1.0 FPS` `maxfps`, `40.3 FPS` `1440p` by eliminating
+    Zen 4 OpCache/L1i thrash in `draw.rs`; opt-in `-Stage2Lto fat`, `-Stage2Cgu <n>`, and `-HotCallsiteThreshold <n>` for LTO/inliner A/B).
 .EXAMPLE
     .\scripts\build-pgo.ps1
 .EXAMPLE
@@ -26,9 +28,9 @@ param(
     [ValidateSet('fat', 'thin')]
     [string]$Stage2Lto = 'thin',
     [ValidateRange(1, 256)]
-    [int]$Stage2Cgu = 1,
+    [int]$Stage2Cgu = 16,
     [ValidateRange(0, 100000)]
-    [int]$HotCallsiteThreshold = 750,
+    [int]$HotCallsiteThreshold = 0,
     [switch]$SkipTrain,
     [switch]$AlsoBuildDiag,
     [switch]$AlsoBuildDiagAndTracy
