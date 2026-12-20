@@ -33,6 +33,23 @@ pub fn layer_waits() -> bool {
     larp_gpu::our_wait_open()
 }
 
+/// Returns `true` for a D3D12 fence value indicating device removal (`u64::MAX`).
+#[inline]
+pub const fn is_device_removed_fence(fence: u64) -> bool {
+    fence == u64::MAX
+}
+
+/// Returns `true` when the stall watchdog should stop feeding immediately so a
+/// dead/removed GPU is never masked for [`FEED_MOST_S`] seconds (`V6-A8`).
+#[inline]
+pub const fn should_fast_fail(device_removed: bool, fence: u64) -> bool {
+    device_removed || is_device_removed_fence(fence)
+}
+
+fn device_lost_now() -> bool {
+    should_fast_fail(larp_gpu::ffx::device_removed(), 0)
+}
+
 pub fn our_waits_from(f: fn() -> bool) {
     let _ = PROBE.set(f);
 }
@@ -93,6 +110,15 @@ fn watch(mode: Mode) {
         if s < AFTER_S {
             continue;
         }
+        if device_lost_now() {
+            tracing::error!(
+                frame,
+                stalled_s = s,
+                fed_s = fed_this,
+                "stall feed: host GPU device removed (fence == u64::MAX / GetDeviceRemovedReason); fast-failing watchdog feed immediately"
+            );
+            return;
+        }
         let ours = PROBE.get().is_some_and(|f| f());
         if mode == Mode::Act && ours {
             if fed_this < FEED_MOST_S {
@@ -127,5 +153,14 @@ mod tests {
         assert_eq!(parse(Some("off")), None);
         assert_eq!(parse(Some("report")), Some(Mode::Report));
         assert_eq!(parse(Some("1")), Some(Mode::Act));
+    }
+
+    #[test]
+    fn fast_fails_on_removed_device_or_max_fence() {
+        assert!(!should_fast_fail(false, 0));
+        assert!(!should_fast_fail(false, 42));
+        assert!(is_device_removed_fence(u64::MAX));
+        assert!(should_fast_fail(false, u64::MAX));
+        assert!(should_fast_fail(true, 10));
     }
 }

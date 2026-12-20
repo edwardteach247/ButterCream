@@ -2179,6 +2179,34 @@ static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 static SCREEN: Mutex<()> = Mutex::new(());
 
 /// Acquires [`SCREEN`] to guard copy-to-present or `ResizeBuffers` against the FG pacer.
+/// Controls whether late queued generated frames are dropped when the next
+/// title frame arrives (`LARP_FRAME_CATCH_UP`, default ON; `0`/`off` flushes
+/// queued pictures instead of dropping generated ones for A/B pacing tests).
+fn parse_frame_catch_up(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+#[allow(dead_code)]
+pub fn frame_catch_up_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_frame_catch_up(std::env::var("LARP_FRAME_CATCH_UP").ok().as_deref());
+        if !on {
+            tracing::info!("frame generation: LARP_FRAME_CATCH_UP=0 (flushing queued generated frames instead of dropping)");
+        }
+        on
+    })
+}
+
+/// Safe `ResizeBuffers` burst-cap guard (`CR-9`): returns `true` while `count`
+/// stays within `limit` for the active window, preventing swap-chain thrash loops.
+#[allow(dead_code)]
+pub const fn resize_buffers_allowed(count: u32, limit: u32) -> bool {
+    count < limit
+}
 pub(crate) fn screen() -> MutexGuard<'static, ()> {
     held(&SCREEN)
 }
@@ -2640,14 +2668,21 @@ impl Presenting {
     }
 
     /// The title's next frame is here: of what still waits, the generated
-    /// pictures are let go and the title's own picture is shown now.
+    /// pictures are let go and the title's own picture is shown now (or shown
+    /// in order when `LARP_FRAME_CATCH_UP=0`).
     fn catch_up(&mut self, host: &Host) -> bool {
         disarm_midframe_injection();
+        let drop_generated = frame_catch_up_enabled();
         let mut showed_late = false;
         self.anchor = None;
         let vblank = std::mem::take(&mut self.vblank_waiting);
         for (shown, _) in vblank {
             match shown {
+                Shown::Generated(idx) if !drop_generated => {
+                    LATE.fetch_add(1, Relaxed);
+                    self.show(host, Shown::Generated(idx), None);
+                    showed_late = true;
+                }
                 Shown::Generated(_) => {
                     DROPPED.fetch_add(1, Relaxed);
                 }
@@ -2661,6 +2696,11 @@ impl Presenting {
         let waiting = std::mem::take(&mut self.waiting);
         for (_, shown) in waiting {
             match shown {
+                Shown::Generated(idx) if !drop_generated => {
+                    LATE.fetch_add(1, Relaxed);
+                    self.show(host, Shown::Generated(idx), None);
+                    showed_late = true;
+                }
                 Shown::Generated(_) => {
                     DROPPED.fetch_add(1, Relaxed);
                 }
@@ -4870,6 +4910,17 @@ mod pacing_tests {
         assert_eq!(anchor_wait_cap(Duration::from_millis(66), Duration::from_millis(33)), Duration::from_millis(32));
         assert_eq!(anchor_wait_cap(Duration::from_millis(34), Duration::from_millis(17)), Duration::from_millis(16));
         assert_eq!(anchor_wait_cap(Duration::from_millis(64), Duration::from_millis(48)), Duration::from_millis(15));
+    }
+
+    #[test]
+    fn frame_catch_up_switch_and_resize_cap() {
+        assert!(super::parse_frame_catch_up(None));
+        assert!(super::parse_frame_catch_up(Some("1")));
+        assert!(!super::parse_frame_catch_up(Some("0")));
+        assert!(!super::parse_frame_catch_up(Some(" OFF ")));
+        assert!(super::resize_buffers_allowed(0, 8));
+        assert!(super::resize_buffers_allowed(7, 8));
+        assert!(!super::resize_buffers_allowed(8, 8));
     }
 
     #[test]

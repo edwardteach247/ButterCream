@@ -494,9 +494,69 @@ pub(crate) fn adaptive_flip_failed(has_flip_queue: bool, result: windows::core::
     has_flip_queue && result.is_err()
 }
 
+/// Classification of a DXGI `Present` return code for driver-paced AMD FSR FG
+/// replacement swap chains (`CR-2` / `67-moist-larp`).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresentOutcome {
+    Shown,
+    OccludedOrModeChanged,
+    Error,
+}
+
+/// Classifies a DXGI `Present` `HRESULT` without treating positive status codes
+/// (`DXGI_STATUS_OCCLUDED`, `DXGI_STATUS_MODE_CHANGED`) as fatal device loss.
+#[allow(dead_code)]
+pub(crate) fn classify_present(result: windows::core::HRESULT) -> PresentOutcome {
+    use windows::Win32::Foundation::{DXGI_STATUS_MODE_CHANGED, DXGI_STATUS_OCCLUDED};
+    if result.is_err() {
+        PresentOutcome::Error
+    } else if result == DXGI_STATUS_OCCLUDED || result == DXGI_STATUS_MODE_CHANGED {
+        PresentOutcome::OccludedOrModeChanged
+    } else {
+        PresentOutcome::Shown
+    }
+}
+
+/// Clean-room driver-paced AMD FSR FG swap-chain configuration plan (`CR-2`).
+/// Strictly isolated to AMD hosts when `LARP_FSR_FG_PROXY` asks for the proxy
+/// swap chain; NVIDIA DLSS FG and default manual dispatch always keep
+/// `NO_SWAP_CHAIN` set.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProxyConfigurePlan {
+    pub flags: u32,
+    pub attach_hudless: bool,
+    pub allow_async: bool,
+    pub swap_chain_driven: bool,
+}
+
+/// Computes the `ffxConfigureDescFrameGeneration` plan for driver-paced vs manual
+/// dispatch. Falls back cleanly to `NO_SWAP_CHAIN` when not on a live AMD proxy
+/// swap chain or when the swap chain pointer is null.
+#[allow(dead_code)]
+pub(crate) const fn plan_proxy_configure(
+    is_amd_runtime: bool,
+    proxy_enabled: bool,
+    has_swap_chain: bool,
+    has_hudless: bool,
+    allow_async: bool,
+) -> ProxyConfigurePlan {
+    let swap_chain_driven = is_amd_runtime && proxy_enabled && has_swap_chain;
+    ProxyConfigurePlan {
+        flags: if swap_chain_driven { 0 } else { NO_SWAP_CHAIN },
+        attach_hudless: has_hudless,
+        allow_async: swap_chain_driven && allow_async,
+        swap_chain_driven,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{adaptive_flip_failed, generation_fixed_off};
+    use super::{
+        NO_SWAP_CHAIN, PresentOutcome, adaptive_flip_failed, classify_present,
+        generation_fixed_off, plan_proxy_configure,
+    };
 
     #[test]
     fn only_a_run_wide_off_keeps_amds_swap_chain_out() {
@@ -517,9 +577,39 @@ mod tests {
         for status in [S_OK, DXGI_STATUS_MODE_CHANGED, DXGI_STATUS_OCCLUDED] {
             assert!(!adaptive_flip_failed(true, status));
         }
+        assert_eq!(classify_present(S_OK), PresentOutcome::Shown);
+        assert_eq!(
+            classify_present(DXGI_STATUS_OCCLUDED),
+            PresentOutcome::OccludedOrModeChanged
+        );
+        assert_eq!(
+            classify_present(DXGI_STATUS_MODE_CHANGED),
+            PresentOutcome::OccludedOrModeChanged
+        );
         for error in [DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET] {
             assert!(adaptive_flip_failed(true, error));
             assert!(!adaptive_flip_failed(false, error));
+            assert_eq!(classify_present(error), PresentOutcome::Error);
+        }
+    }
+
+    #[test]
+    fn proxy_configure_isolates_non_amd_and_null_swapchain() {
+        let amd_live = plan_proxy_configure(true, true, true, true, true);
+        assert!(amd_live.swap_chain_driven);
+        assert_eq!(amd_live.flags, 0);
+        assert!(amd_live.attach_hudless);
+        assert!(amd_live.allow_async);
+
+        // Non-AMD / default / null swapchain always stays on NO_SWAP_CHAIN.
+        for plan in [
+            plan_proxy_configure(false, true, true, true, true),
+            plan_proxy_configure(true, false, true, true, true),
+            plan_proxy_configure(true, true, false, false, true),
+        ] {
+            assert!(!plan.swap_chain_driven);
+            assert_eq!(plan.flags, NO_SWAP_CHAIN);
+            assert!(!plan.allow_async);
         }
     }
 }

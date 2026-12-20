@@ -267,6 +267,13 @@ pub(crate) fn set_paused(paused: bool) {
     PAUSED.store(paused, Relaxed);
 }
 
+/// True when XeSS-FG generation must be skipped (disabled, explicitly paused,
+/// or F10 overlay open, matching DLSS-FG and FSR-FG).
+#[inline]
+const fn generation_blocked(want_mult: u32, paused: bool, overlay_shown: bool) -> bool {
+    want_mult == 0 || paused || overlay_shown
+}
+
 /// True when `Host::present` should recreate the swap chain: either because
 /// XeSS-FG requested a rebuild, because the user enabled XeSS-FG for the first
 /// time in this session, or because an explicit FSR handoff is requested.
@@ -1174,7 +1181,7 @@ pub(crate) fn tag(
         None
     };
     let want_mult = asked();
-    if want_mult == 0 || PAUSED.load(Relaxed) {
+    if generation_blocked(want_mult, PAUSED.load(Relaxed), crate::overlay::shown()) {
         set_enabled(api, r, false);
         return None;
     }
@@ -1584,5 +1591,13 @@ mod tests {
         assert!(!wrap.finish_sleep(stale, SUCCESS));
         complete_sleep(&mut wrap);
         assert_eq!(wrap.simulation_start(t0), Some(0));
+    }
+
+    #[test]
+    fn generation_pauses_when_f10_overlay_is_shown() {
+        assert!(!generation_blocked(2, false, false));
+        assert!(generation_blocked(0, false, false));
+        assert!(generation_blocked(2, true, false));
+        assert!(generation_blocked(2, false, true));
     }
 }
