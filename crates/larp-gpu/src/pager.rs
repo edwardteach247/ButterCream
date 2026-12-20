@@ -395,7 +395,28 @@ fn auto_stream_budget_for_adapter_with_ram(
         }
         return ((figures.budget.min(limit) / 3) & !0xFFFF).max(AUTO_FLOOR);
     }
-    auto_stream_budget(0, figures.budget, dedicated)
+    auto_stream_budget_with_slim(0, figures.budget, dedicated, crate::cardmem::slim_vram_reserve())
+}
+
+/// `85-vodka-slim`: under `5632 MiB` (`<5.6 GiB`), use `room / 4` instead of a
+/// `2400 MiB` floor that crowds out drivers/targets on 4–6 GiB cards.
+const SMALL_CARD: u64 = 5632 << 20;
+
+fn auto_stream_budget_with_slim(asked: u64, process_budget: u64, physical: u64, slim: bool) -> u64 {
+    if asked != 0 {
+        return asked;
+    }
+    if physical == 0 || physical >= (10 << 30) {
+        return 0;
+    }
+    let room = process_budget.min(physical);
+    if room < (3 << 16) {
+        return 0;
+    }
+    if slim && room >= (4096 << 20) && room < SMALL_CARD {
+        return (room / 4) & !0xFFFF;
+    }
+    (room.saturating_sub(DISCRETE_REST) & !0xFFFF).max(AUTO_FLOOR)
 }
 
 #[cfg(test)]
@@ -407,18 +428,9 @@ fn auto_stream_budget_for_adapter(
     auto_stream_budget_for_adapter_with_ram(figures, dedicated, uma, 0, false)
 }
 
+#[cfg(test)]
 fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
-    if asked != 0 {
-        return asked;
-    }
-    if physical == 0 || physical >= (10 << 30) {
-        return 0;
-    }
-    let room = process_budget.min(physical);
-    if room < (3 << 16) {
-        return 0;
-    }
-    (room.saturating_sub(DISCRETE_REST) & !0xFFFF).max(AUTO_FLOOR)
+    auto_stream_budget_with_slim(asked, process_budget, physical, false)
 }
 
 /// Floor margin kept above live title pool use when shrinking the elastic
@@ -4135,6 +4147,15 @@ mod tests {
         // gate (pressure, or a low --card-budget) is not a small card.
         assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30), 0);
+        // `85-vodka-slim`: under 5632 MiB (`SMALL_CARD`), slim reserve uses `room / 4`.
+        assert_eq!(
+            super::auto_stream_budget_with_slim(0, 5226 * MIB, 6 << 30, true),
+            ((5226 * MIB) / 4) & !0xFFFF
+        );
+        assert_eq!(
+            super::auto_stream_budget_with_slim(0, 6 << 30, 6 << 30, true),
+            2400 * MIB
+        );
         // At and above the physical gate, and with either figure unknown,
         // nothing is asked for (never clamps up to AUTO_FLOOR when budget == 0).
         assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30), 0);
@@ -4389,9 +4410,14 @@ mod tests {
             auto_stream_budget_for_adapter_with_ram(figs(7_400 * MIB), 8 * GIB, Some(false), 32 * GIB, false),
             (7_400 - 4_096) * MIB
         );
-        // 6 GB discrete floors cleanly at 2,400 MiB.
+        // 6 GB discrete under SMALL_CARD (5632 MiB) uses `room / 4` when `LARP_SLIM_VRAM_RESERVE`
+        // is active (`85-vodka-slim`); above SMALL_CARD it floors cleanly at 2,400 MiB.
         assert_eq!(
             auto_stream_budget_for_adapter_with_ram(figs(5_500 * MIB), 6 * GIB, Some(false), 16 * GIB, false),
+            ((5_500 * MIB) / 4) & !0xFFFF
+        );
+        assert_eq!(
+            auto_stream_budget_for_adapter_with_ram(figs(5_800 * MIB), 6 * GIB, Some(false), 16 * GIB, false),
             2_400 * MIB
         );
         // 12 GB discrete stays unlowered (0).

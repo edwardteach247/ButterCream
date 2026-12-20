@@ -982,6 +982,132 @@ fn parse_sleep_enabled(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
+/// `W14C-8` (`84-victory-ma e556164`): opt-in `LARP_REFLEX_CPU_SLEEP_AUTO=1`
+/// (default OFF for A/B alongside `V7-E5`). When enabled and not held by FG/Streamline,
+/// pauses pre-tick Reflex sleep during CPU-bound spans using existing `GetLatency`
+/// timings (`busy < 88%` enters pause, `busy >= 96%` resumes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CpuSleep {
+    Auto,
+    Always,
+    Never,
+}
+
+fn cpu_sleep_auto_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = matches!(
+            std::env::var("LARP_REFLEX_CPU_SLEEP_AUTO")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("1" | "on" | "true" | "yes")
+        );
+        if on {
+            tracing::info!(
+                "Reflex: adaptive CPU-bound sleep pause enabled (LARP_REFLEX_CPU_SLEEP_AUTO=1)"
+            );
+        }
+        on
+    })
+}
+
+fn parse_cpu_sleep_policy(auto_env: bool, sleep_env_on: bool) -> CpuSleep {
+    if !sleep_env_on {
+        CpuSleep::Never
+    } else if auto_env {
+        CpuSleep::Auto
+    } else {
+        CpuSleep::Always
+    }
+}
+
+const fn should_sleep_cpu(policy: CpuSleep, cpu_bound: bool, held: bool) -> bool {
+    held || match policy {
+        CpuSleep::Auto => !cpu_bound,
+        CpuSleep::Always => true,
+        CpuSleep::Never => false,
+    }
+}
+
+const CPU_SLEEP_BUSY_ENTER_PCT: f64 = 88.0;
+const CPU_SLEEP_BUSY_EXIT_PCT: f64 = 96.0;
+const CPU_SLEEP_WAIT_US_LOW: u64 = 500;
+const CPU_SLEEP_WAIT_US_HIGH: u64 = 2_000;
+const CPU_SLEEP_CALM_SAMPLES: u32 = 4;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CpuBoundState {
+    paused: bool,
+    calm: u32,
+}
+
+impl CpuBoundState {
+    fn step(&mut self, gpu_busy_pct: f64, gpu_wait_us: u64, held: bool) -> Option<bool> {
+        if held {
+            let changed = self.paused;
+            self.paused = false;
+            self.calm = 0;
+            return changed.then_some(false);
+        }
+        let looks_cpu_bound =
+            gpu_busy_pct < CPU_SLEEP_BUSY_ENTER_PCT && gpu_wait_us <= CPU_SLEEP_WAIT_US_LOW;
+        let looks_gpu_bound =
+            gpu_busy_pct >= CPU_SLEEP_BUSY_EXIT_PCT || gpu_wait_us >= CPU_SLEEP_WAIT_US_HIGH;
+        if !self.paused {
+            if looks_cpu_bound {
+                self.calm = self.calm.saturating_add(1);
+                if self.calm >= CPU_SLEEP_CALM_SAMPLES {
+                    self.paused = true;
+                    self.calm = 0;
+                    return Some(true);
+                }
+            } else {
+                self.calm = 0;
+            }
+        } else if looks_gpu_bound {
+            self.paused = false;
+            self.calm = 0;
+            return Some(false);
+        }
+        None
+    }
+}
+
+static CPU_BOUND_WATCH: Mutex<CpuBoundState> = Mutex::new(CpuBoundState { paused: false, calm: 0 });
+static CPU_BOUND_PAUSED: AtomicBool = AtomicBool::new(false);
+
+fn cpu_sleep_held() -> bool {
+    crate::slfg::live()
+        || crate::dlssfg::running().is_some()
+        || crate::xefg::reserves_latency()
+}
+
+fn observe_cpu_bound_from_latency(stats: &Latency) {
+    if !cpu_sleep_auto_enabled() {
+        return;
+    }
+    let Some((_, gpu_avg_ms, _)) = stats.gpu.millis() else { return };
+    let Some((_, total_avg_ms, _)) = stats.total.millis() else { return };
+    if total_avg_ms <= 0.1 {
+        return;
+    }
+    let gpu_busy_pct = (gpu_avg_ms / total_avg_ms * 100.0).clamp(0.0, 100.0);
+    let gpu_wait_us = stats
+        .queue
+        .millis()
+        .map_or(0, |(_, avg_ms, _)| (avg_ms.max(0.0) * 1000.0) as u64);
+    let mut watch = CPU_BOUND_WATCH.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(paused) = watch.step(gpu_busy_pct, gpu_wait_us, cpu_sleep_held()) {
+        CPU_BOUND_PAUSED.store(paused, Relaxed);
+        if paused {
+            tracing::info!(gpu_busy_pct, gpu_wait_us, "Reflex: CPU-bound; pre-tick sleep auto-paused (LARP_REFLEX_CPU_SLEEP_AUTO)");
+        } else {
+            tracing::info!(gpu_busy_pct, gpu_wait_us, "Reflex: GPU-bound; pre-tick sleep resumed (LARP_REFLEX_CPU_SLEEP_AUTO)");
+        }
+    }
+}
+
 /// Whether Reflex invokes the driver's pre-tick sleep (`LARP_REFLEX_SLEEP`,
 /// default `1` whenever Reflex itself is enabled). Setting `LARP_REFLEX_SLEEP=0`
 /// disables native Reflex low-latency mode (outside Streamline FG) rather than
@@ -1017,7 +1143,11 @@ pub fn tick_begin() {
         return;
     };
     let frame = token.frame;
-    if !markers_only() && sleep_enabled() && API.get().is_some_and(Result::is_ok) {
+    let policy = parse_cpu_sleep_policy(cpu_sleep_auto_enabled(), sleep_enabled());
+    let do_sleep = !markers_only()
+        && should_sleep_cpu(policy, CPU_BOUND_PAUSED.load(Relaxed), cpu_sleep_held())
+        && API.get().is_some_and(Result::is_ok);
+    if do_sleep {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let mode = sleep_pace();
@@ -1457,6 +1587,7 @@ pub(crate) fn line() {
         return;
     }
     if let Some((source, stats)) = latency_since_line() {
+        observe_cpu_bound_from_latency(&stats);
         let total_ms = stats
             .total
             .millis()
@@ -1546,6 +1677,30 @@ mod tests {
         assert!(!parse_sleep_enabled(Some("off")));
         assert!(!parse_sleep_enabled(Some("FALSE")));
         assert!(!parse_sleep_enabled(Some(" no ")));
+    }
+
+    #[test]
+    fn cpu_sleep_auto_hysteresis_and_fg_hold() {
+        use super::{CpuBoundState, CpuSleep, parse_cpu_sleep_policy, should_sleep_cpu};
+        assert_eq!(parse_cpu_sleep_policy(false, true), CpuSleep::Always);
+        assert_eq!(parse_cpu_sleep_policy(true, true), CpuSleep::Auto);
+        assert_eq!(parse_cpu_sleep_policy(true, false), CpuSleep::Never);
+        assert!(!should_sleep_cpu(CpuSleep::Auto, true, false));
+        assert!(should_sleep_cpu(CpuSleep::Auto, true, true));
+        assert!(should_sleep_cpu(CpuSleep::Auto, false, false));
+
+        let mut st = CpuBoundState::default();
+        assert_eq!(st.step(70.0, 100, false), None);
+        assert_eq!(st.step(70.0, 100, false), None);
+        assert_eq!(st.step(70.0, 100, false), None);
+        assert_eq!(st.step(70.0, 100, false), Some(true));
+        // Mid-band stays paused (hysteresis).
+        assert_eq!(st.step(92.0, 800, false), None);
+        // High GPU busy resumes immediately.
+        assert_eq!(st.step(97.0, 200, false), Some(false));
+        // FG hold clears pause immediately.
+        st.paused = true;
+        assert_eq!(st.step(50.0, 50, true), Some(false));
     }
 
     #[test]

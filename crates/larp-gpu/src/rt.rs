@@ -107,6 +107,7 @@ mod cache;
 pub(crate) mod indirect_rays;
 mod megakernel;
 pub(crate) mod omm;
+mod opt;
 pub(crate) mod ptlas;
 pub(crate) mod scene_graph;
 mod scratch;
@@ -697,6 +698,12 @@ impl Runs {
             by_offset: BTreeMap::from([(0, len)]),
             by_size: std::collections::BTreeSet::from([(len, 0)]),
         }
+    }
+
+    /// Whether a free run of at least `len` bytes exists without mutating the tree.
+    #[inline]
+    fn can_fit(&self, len: u64) -> bool {
+        self.by_size.range((len, 0)..).next().is_some()
     }
 
     /// A free run of at least `len` bytes (smallest sufficient run, lowest offset on ties).
@@ -3006,6 +3013,63 @@ unsafe impl Sync for LiveChunk {}
 
 static LIVE_CHUNKS: Mutex<BTreeMap<u64, Arc<LiveChunk>>> = Mutex::new(BTreeMap::new());
 
+/// `W14C-9` (`72-kittygasm 87a87c9`): deduplicates hold vectors by pointer identity
+/// so repeated BLAS references inside a 4 MiB chunk never retain duplicate clones.
+#[cfg_attr(not(test), allow(dead_code))]
+fn dedup_by_ptr<T>(items: &mut Vec<T>, mut key: impl FnMut(&T) -> usize) {
+    items.sort_unstable_by_key(&mut key);
+    items.dedup_by_key(|item| key(item));
+}
+
+/// `W14C-9` (`72-kittygasm 87a87c9`): splits cached 4 MiB `LIVE_CHUNKS` into clean
+/// reusable chunks and evicted dirty chunks so scene transitions release unloaded BLAS holds.
+fn prune_dirty_chunks<P>(
+    chunks: &BTreeMap<u64, Arc<P>>,
+    dirty: &std::collections::BTreeSet<u64>,
+) -> (BTreeMap<u64, Arc<P>>, Vec<Arc<P>>) {
+    let mut clean = BTreeMap::new();
+    let mut evicted = Vec::new();
+    for (&id, chunk) in chunks {
+        if dirty.contains(&id) {
+            evicted.push(chunk.clone());
+        } else {
+            clean.insert(id, chunk.clone());
+        }
+    }
+    (clean, evicted)
+}
+
+/// Retires dirty 4 MiB `LIVE_CHUNKS` entries while keeping clean unchanged chunks warm
+/// (`W14C-9`, `72-kittygasm 87a87c9`). Safe to call periodically after GPU submissions complete.
+#[allow(dead_code)]
+pub(crate) fn prune_live() {
+    let dirty_snapshot: std::collections::BTreeSet<u64> = {
+        let mut d = DIRTY_BUCKETS.lock().unwrap_or_else(|e| e.into_inner());
+        if d.full_rebuild {
+            d.buckets.take();
+            let evicted: Vec<Arc<LiveChunk>> = std::mem::take(&mut *LIVE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner()))
+                .into_values()
+                .collect();
+            drop(d);
+            if !evicted.is_empty() {
+                crate::host::retire(evicted);
+            }
+            return;
+        }
+        let Some(dirty) = d.buckets.take() else { return };
+        dirty.into_iter().collect()
+    };
+    let evicted = {
+        let mut chunks = LIVE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
+        let (clean, evicted) = prune_dirty_chunks(&chunks, &dirty_snapshot);
+        *chunks = clean;
+        evicted
+    };
+    if !evicted.is_empty() {
+        crate::host::retire(evicted);
+    }
+}
+
 fn build_live_chunk<'a>(iter: impl Iterator<Item = (u64, &'a Structure)>) -> Option<Arc<LiveChunk>> {
     use windows::core::Interface;
     let mut table: Vec<u64> = Vec::new();
@@ -4272,6 +4336,9 @@ struct Slab {
     free: Runs,
     /// Bytes leased.
     used: u64,
+    /// `W14C-6` (`L10-univied` / `60-vodka-rdna`): `true` for compacted BLAS slabs
+    /// segregated from short-lived / non-compacted slabs (`LARP_RT_COMPACT_SEGREGATE`).
+    compacted: bool,
 }
 
 /// The slabs by the order they were made in, which is the order a range is looked for in: the
@@ -4350,12 +4417,66 @@ fn needs_rehydrate_staging(rehydrate: bool, compact_rehydrates: bool, job: &Job)
         && job.info.ResultDataMaxSizeInBytes >= slim::REHYDRATE_COMPACT_MIN_BYTES
 }
 
+/// `W14C-6`: separate compacted and uncompacted persistent BLAS slabs and pack the
+/// busiest compatible slab first (`LARP_RT_COMPACT_SEGREGATE`, default ON unless `0|off|false|no`).
+fn compact_segregate() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_RT_COMPACT_SEGREGATE")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+/// Pure slab selection helper for `LARP_RT_COMPACT_SEGREGATE` (`W14C-6`).
+#[cfg_attr(not(test), allow(dead_code))]
+fn pick_slab_id(
+    mut slabs: impl Iterator<Item = (u64, bool, u64, u64, bool)>,
+    len: u64,
+    compacted: bool,
+    segregate: bool,
+) -> Option<u64> {
+    if segregate {
+        slabs
+            .filter(|&(_, b_compacted, b_len, b_used, can_fit)| {
+                b_compacted == compacted && b_len.saturating_sub(b_used) >= len && can_fit
+            })
+            .max_by_key(|&(_, _, _, b_used, _)| b_used)
+            .map(|(id, _, _, _, _)| id)
+    } else {
+        slabs.find(|&(_, _, _, _, can_fit)| can_fit).map(|(id, _, _, _, _)| id)
+    }
+}
+
 fn try_take_existing_slab(s: &mut Slabs, len: u64, slab_own: u64, staging: bool) -> Option<Lease> {
+    try_take_existing_slab_mode(s, len, slab_own, staging, false, !staging && compact_segregate())
+}
+
+fn try_take_existing_slab_mode(
+    s: &mut Slabs,
+    len: u64,
+    slab_own: u64,
+    staging: bool,
+    compacted: bool,
+    segregate: bool,
+) -> Option<Lease> {
     if len > slab_own {
         return None;
     }
-    let (id, at) = s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))?;
+    let id = pick_slab_id(
+        s.by_id
+            .iter()
+            .map(|(&id, b)| (id, b.compacted, b.len, b.used, b.free.can_fit(len))),
+        len,
+        compacted,
+        segregate,
+    )?;
     let b = s.by_id.get_mut(&id)?;
+    let at = b.free.take(len)?;
     b.used += len;
     let (resource, gpu) = (b.resource.clone(), b.gpu + at);
     s.leases += 1;
@@ -4472,7 +4593,7 @@ impl Lease {
         let id = s.next;
         s.next += 1;
         let lease_resource = resource.clone();
-        s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: len });
+        s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: len, compacted: false });
         C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
         s.leases += 1;
         s.leased += len;
@@ -5150,6 +5271,47 @@ fn placed(dest: u64, need: u64, what: &'static str) -> Option<(BlockRange, Optio
     placed_from_block(dest, range_at(dest), need, what)
 }
 
+/// `W14C-6` (`37-legend b68b046`): private RTAS refit overflow diagnostics & pure classifier.
+static TOTAL_OVERSIZE: AtomicU64 = AtomicU64::new(0);
+static PRIVATE_COPIES: AtomicU64 = AtomicU64::new(0);
+static PRIVATE_UPDATES: AtomicU64 = AtomicU64::new(0);
+
+#[allow(dead_code)]
+pub(crate) fn placement_totals() -> (u64, u64, u64) {
+    (
+        TOTAL_OVERSIZE.load(Ordering::Relaxed),
+        PRIVATE_COPIES.load(Ordering::Relaxed),
+        PRIVATE_UPDATES.load(Ordering::Relaxed),
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+enum RefitTarget {
+    Placed,
+    Private,
+    Refuse,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn refit_target(build: Option<u64>, need: u64, range: u64) -> RefitTarget {
+    if need != 0 && need <= range {
+        RefitTarget::Placed
+    } else if need > range && build.is_some_and(|n| n != 0 && n <= range) {
+        RefitTarget::Private
+    } else {
+        RefitTarget::Refuse
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn private_refit_matches(requested: u64, target: u64, current: Option<u64>, compatible: bool) -> bool {
+    if target == requested && current.is_none_or(|gpu| gpu == requested) {
+        return true;
+    }
+    compatible && current == Some(target)
+}
+
 fn placed_from_block(
     dest: u64,
     block: Option<BlockRange>,
@@ -5165,6 +5327,7 @@ fn placed_from_block(
     match block {
         None | Some(BlockRange { range: 0, .. }) => refuse(Some(C_UNPLACED)),
         Some(block) if need > block.range => {
+            TOTAL_OVERSIZE.fetch_add(1, Ordering::Relaxed);
             let range = block.range;
             static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -5648,18 +5811,8 @@ pub(crate) fn counters() -> Option<u64> {
 /// A listed program bound with its walks (its translation without queries).
 pub(crate) fn walks_bound(hash: &str) {
     count(hash, P_WALKS_BOUND);
-    thread_local! {
-        static SEEN_HASH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    }
-    let h = {
-        let mut v = 0xcbf2_9ce4_8422_2325u64;
-        for b in hash.as_bytes() {
-            v ^= u64::from(*b);
-            v = v.wrapping_mul(0x1000_0000_01b3);
-        }
-        v | 1
-    };
-    if SEEN_HASH.with(|c| c.get() == h) {
+    let h = opt::hash_name(hash);
+    if opt::said_local_hit(opt::SAID_BOUND, h) {
         return;
     }
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -5668,7 +5821,7 @@ pub(crate) fn walks_bound(hash: &str) {
         said.push(hash.to_owned());
         tracing::warn!(hash, "host ray tracing: a program with query sites runs with its walks (its translation says why)");
     }
-    SEEN_HASH.with(|c| c.set(h));
+    opt::record_said_local(opt::SAID_BOUND, h);
 }
 
 /// A program that reads title memory by address and traces no host structure is bound for a
@@ -5688,18 +5841,8 @@ pub(crate) fn drop_unbuilt_walks() -> bool {
 }
 
 pub(crate) fn walks_unbuilt(hash: &str) {
-    thread_local! {
-        static SEEN_UNBUILT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    }
-    let h = {
-        let mut v = 0xcbf2_9ce4_8422_2325u64;
-        for b in hash.as_bytes() {
-            v ^= u64::from(*b);
-            v = v.wrapping_mul(0x1000_0000_01b3);
-        }
-        v | 1
-    };
-    if SEEN_UNBUILT.with(|c| c.get() != h) {
+    let h = opt::hash_name(hash);
+    if !opt::said_local_hit(opt::SAID_UNBUILT, h) {
         static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if !said.iter().any(|s| s == hash) {
@@ -5709,7 +5852,7 @@ pub(crate) fn walks_unbuilt(hash: &str) {
                 "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
             );
         }
-        SEEN_UNBUILT.with(|c| c.set(h));
+        opt::record_said_local(opt::SAID_UNBUILT, h);
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -5733,6 +5876,9 @@ static UNBUILT: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 fn read<T: Copy + Default>(at: u64) -> Option<T> {
     if at == 0 {
         return None;
+    }
+    if let Some(v) = opt::read_windowed::<T>(at) {
+        return Some(v);
     }
     let mut v = T::default();
     // SAFETY: `v` is plain data of that many bytes.
@@ -6528,6 +6674,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 && !has_prior_same_dest
                 && let Some((blk, sp)) = standing.as_mut().and_then(|st| st.reusable.take())
             {
+                opt::note_kept_hit();
                 (Some(blk), sp, need)
             } else {
                 let what = match (plan.updating(), job.flags & 0x20 != 0) {
@@ -7052,7 +7199,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     let mut dir_pin: Option<crate::shadow::DirPin> = None;
     let pin_on_miss = remaining_est > 1;
     let mut keyed: Vec<(u64, cache::Keyed, u64)> = Vec::new();
-    let compact_rehydrates = slim::compact_active();
+    let compact_rehydrates = slim::compact_active() || rt_slim_opt_in();
     let omm_bake = omm::bake_enabled();
     let p78_prof = p78_t0.is_some();
     let mut copies_buf = take_copies_buf();
@@ -9242,6 +9389,7 @@ fn header_words(w: [u32; 6]) -> Result<Header, Refusal> {
 }
 
 fn header(at: u64) -> Result<Header, Refusal> {
+    let _window = opt::open_window(at, 24);
     header_words(read::<[u32; 6]>(at).ok_or(Refusal::Unreadable)?)
 }
 
@@ -9275,6 +9423,7 @@ struct Described {
 /// field is not 0, an index buffer where there is an index format, a vertex buffer where there
 /// are vertices) is `stand_in` here, the others 0.
 fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
+    let _window = opt::open_window(g, 56);
     describe_with(read::<[u32; 14]>(g), || read::<u32>(g), stand_in)
 }
 
@@ -9544,6 +9693,47 @@ fn fast_trace_flags_rewrites_fast_build_consistently() {
 /// ray tracing ([`ready`]): the console library answers ([`crate::bvh`]). The stream
 /// description (the console's, of a dehydrated structure) is null at every call the title
 /// makes; one that is not is said once, counted and not read.
+/// `W14C-6` (`L3-vibox`): opt-in `LARP_RT_SLIM=1` (default OFF for A/B vs `PEG-9`/`PEG-10`).
+fn rt_slim_opt_in() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = matches!(
+            std::env::var("LARP_RT_SLIM")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("1" | "on" | "true" | "yes")
+        );
+        if on {
+            tracing::info!("host ray tracing: opt-in LARP_RT_SLIM=1 enabled");
+        }
+        on
+    })
+}
+
+/// `W14C-11` (`87-lnx-xsp`): opt-in `LARP_RT_OFF_FREE=1` with `LARP_RAY_TRACING=off`
+/// answers bottom-level prebuilds with `0` (~50 MiB BLAS saved). Defaults OFF pending
+/// `#24` compatibility verification.
+fn rt_off_free_wanted(switch: &str, ray_tracing: &str) -> bool {
+    matches!(switch, "1" | "on" | "true" | "yes") && ray_tracing == "off"
+}
+
+fn skips_bottoms() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let get = |k: &str| std::env::var(k).unwrap_or_default().trim().to_ascii_lowercase();
+        let on = rt_off_free_wanted(&get("LARP_RT_OFF_FREE"), &get("LARP_RAY_TRACING"));
+        if on {
+            tracing::info!(
+                "host ray tracing (LARP_RT_OFF_FREE=1): ray tracing is off; skipping bottom-level prebuilds"
+            );
+        }
+        on
+    })
+}
+
+pub(crate) static SKIPPED_BOTTOMS: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     let Some(ready) = ready() else {
         C[C_PREBUILD_CONSOLE].fetch_add(1, Ordering::Relaxed);
@@ -9562,6 +9752,10 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     }
     let stand_in = ready.empty_gpu;
     let sized = header(inputs).and_then(|h| {
+        if !h.top && skips_bottoms() {
+            SKIPPED_BOTTOMS.fetch_add(1, Ordering::Relaxed);
+            return Ok((false, None, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default()));
+        }
         let mut geometries = Vec::new();
         if !h.top {
             let n = committed_array_cap(h.descs, h.count, 56) as u64;
@@ -11807,7 +12001,7 @@ fn record_jobs(
     } else {
         0
     };
-    let compact_rehydrates = slim::compact_active();
+    let compact_rehydrates = slim::compact_active() || rt_slim_opt_in();
     let compact_title_spills = slim::title_spill_compact_enabled();
     // Prefer draining queued compactions on async streaming rehydrate batches (`larp-rt-record`,
     // off `p78: build_b`; `record_inner` already noted `rt_write` on the title list), falling
@@ -19065,5 +19259,49 @@ mod live_parts_tests {
         assert!(super::INSTANCES.contains("0x501502F9u"));
         assert!(!has_code_isfinite(include_str!("rt/culler.hlsl")));
         assert!(include_str!("rt/culler.hlsl").contains("0x501502F9u"));
+    }
+
+    #[test]
+    fn w14c_rt_segregate_refit_off_free_and_dirty_chunk_prune() {
+        use super::{
+            RefitTarget, dedup_by_ptr, pick_slab_id, private_refit_matches, prune_dirty_chunks,
+            refit_target, rt_off_free_wanted,
+        };
+        // LARP_RT_COMPACT_SEGREGATE: keeps compacted slabs separate & fills busiest first.
+        let candidates = [
+            (1u64, false, 1024u64, 800u64, true),
+            (2u64, true, 1024u64, 200u64, true),
+            (3u64, true, 1024u64, 700u64, true),
+        ];
+        assert_eq!(pick_slab_id(candidates.into_iter(), 128, true, true), Some(3));
+        assert_eq!(pick_slab_id(candidates.into_iter(), 128, false, true), Some(1));
+        assert_eq!(pick_slab_id(candidates.into_iter(), 128, true, false), Some(1));
+
+        // 37-legend b68b046: private RTAS refit overflow classifier.
+        assert_eq!(refit_target(Some(512), 512, 1024), RefitTarget::Placed);
+        assert_eq!(refit_target(Some(512), 1536, 1024), RefitTarget::Private);
+        assert_eq!(refit_target(Some(2048), 1536, 1024), RefitTarget::Refuse);
+        assert_eq!(refit_target(None, 1536, 1024), RefitTarget::Refuse);
+        assert!(private_refit_matches(100, 100, None, false));
+        assert!(private_refit_matches(100, 200, Some(200), true));
+        assert!(!private_refit_matches(100, 200, Some(200), false));
+
+        // 87-lnx-xsp: RT_OFF_FREE requires both switch and ray_tracing=off.
+        assert!(rt_off_free_wanted("1", "off"));
+        assert!(!rt_off_free_wanted("1", "low"));
+        assert!(!rt_off_free_wanted("0", "off"));
+
+        // 72-kittygasm 87a87c9: hold dedup & dirty 4 MiB chunk eviction.
+        let mut vals = vec![3usize, 1, 3, 2, 1];
+        dedup_by_ptr(&mut vals, |v| *v);
+        assert_eq!(vals, vec![1, 2, 3]);
+        let mut chunks: std::collections::BTreeMap<u64, std::sync::Arc<u32>> = std::collections::BTreeMap::new();
+        chunks.insert(1, std::sync::Arc::new(10));
+        chunks.insert(2, std::sync::Arc::new(20));
+        let mut dirty = std::collections::BTreeSet::new();
+        dirty.insert(2);
+        let (clean, evicted) = prune_dirty_chunks(&chunks, &dirty);
+        assert!(clean.contains_key(&1) && !clean.contains_key(&2));
+        assert_eq!(evicted.len(), 1);
     }
 }

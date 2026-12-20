@@ -72,7 +72,37 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 const HEAP_UPLOAD: u64 = 64 << 20;
 const HEAP_SMALL: u64 = 32 << 20;
 const HEAP_SMALL_LOW_VRAM: u64 = 16 << 20;
+/// `W14C-8` (`84-victory-ma b3816bd`): fixed 4 MiB RT tile heap size when
+/// opt-in `LARP_RT_TILES_4MB=1` is active (default OFF for A/B).
+const FIXED_TILE_HEAP: u64 = 4 << 20;
 const MOST: u64 = 32 << 20;
+
+/// Opt-in A/B env flag (`LARP_RT_TILES_4MB=1`, default OFF) for 4 MiB fixed
+/// RT tile heaps (`W14C-8`, `84-victory-ma b3816bd`).
+pub(crate) fn rt_tiles_4mb_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_RT_TILES_4MB")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("heaps: 4 MiB fixed RT tile heaps enabled (LARP_RT_TILES_4MB=1)");
+        }
+        on
+    })
+}
+
+/// Returns the heap `Kind` used for RT sparse/fixed tiles (`CardTilesFixed` when
+/// `LARP_RT_TILES_4MB=1`, else `Card`).
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn rt_tile_kind() -> Kind {
+    if rt_tiles_4mb_enabled() {
+        Kind::CardTilesFixed
+    } else {
+        Kind::Card
+    }
+}
 
 /// Opt-in A/B env flag (`LARP_HEAP_SMALL_16MB=1`, default OFF) for profiling
 /// 16 MiB small-card heaps on `<10 GiB` GPUs (`82-cal b1bbfdc`, vodka#3748).
@@ -89,6 +119,7 @@ fn small_card_heap_16mb_on() -> bool {
 const fn heap_size_for(kind: usize, low_vram_16mb: bool) -> u64 {
     match kind {
         1 => HEAP_UPLOAD,
+        8 => FIXED_TILE_HEAP,
         _ if low_vram_16mb => HEAP_SMALL_LOW_VRAM,
         _ => HEAP_SMALL,
     }
@@ -133,7 +164,7 @@ const fn idle_ms_for(card_pressure: bool, calm_vram: bool) -> u64 {
     }
 }
 
-const KINDS: usize = 8;
+const KINDS: usize = 9;
 
 #[inline]
 fn heap_size(kind: Kind) -> u64 {
@@ -147,7 +178,7 @@ fn heap_size_idx(kind: usize) -> u64 {
 
 #[inline]
 const fn is_card_idx(kind: usize) -> bool {
-    matches!(kind, 0 | 4 | 5 | 6 | 7)
+    matches!(kind, 0 | 4 | 5 | 6 | 7 | 8)
 }
 
 #[inline]
@@ -188,6 +219,9 @@ pub(crate) enum Kind {
     /// ReBAR CPU-visible device-local buffers (`D3D12_HEAP_TYPE_GPU_UPLOAD`) for
     /// CPU-written / GPU-read uploaded buffer objects (`Shadow::uploaded_copy`).
     CardUpload = 7,
+    /// Fixed 4 MiB device-local RT tile heaps (`W14C-8`, `84-victory-ma b3816bd`,
+    /// opt-in `LARP_RT_TILES_4MB=1`).
+    CardTilesFixed = 8,
 }
 
 impl Kind {
@@ -321,12 +355,14 @@ static POOLS: [Mutex<Pool>; KINDS] = [
     Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, creation: HeapCreation::ready() }),
     Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, creation: HeapCreation::ready() }),
     Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, creation: HeapCreation::ready() }),
+    Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, creation: HeapCreation::ready() }),
 ];
 
 /// Per-kind single-flight guard around `CreateHeap` so a thundering herd of
 /// recording threads hitting an empty pool never creates 16 concurrent heaps
 /// at once.
 static CREATING: [Mutex<()>; KINDS] = [
+    Mutex::new(()),
     Mutex::new(()),
     Mutex::new(()),
     Mutex::new(()),
@@ -370,7 +406,7 @@ fn heap_desc(kind: Kind) -> D3D12_HEAP_DESC {
     D3D12_HEAP_DESC {
         SizeInBytes: heap_size(kind),
         Properties: match kind {
-            Kind::Card | Kind::CardGeometry | Kind::CardTransient | Kind::CardPinned => {
+            Kind::Card | Kind::CardGeometry | Kind::CardTransient | Kind::CardPinned | Kind::CardTilesFixed => {
                 D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
             }
             Kind::CardUpload => crate::host::gpu_upload_heap_props(),
@@ -496,6 +532,7 @@ fn kind_from_index(i: usize) -> Option<Kind> {
         5 => Some(Kind::CardTransient),
         6 => Some(Kind::CardPinned),
         7 => Some(Kind::CardUpload),
+        8 => Some(Kind::CardTilesFixed),
         _ => None,
     }
 }
@@ -1286,7 +1323,7 @@ pub(crate) fn trim_empty_critical_pc() -> (usize, u64) {
 
 fn residency_priority(kind: Kind) -> crate::residency::Priority {
     match kind {
-        Kind::Card | Kind::CardGeometry | Kind::CardTransient | Kind::CardPinned => {
+        Kind::Card | Kind::CardGeometry | Kind::CardTransient | Kind::CardPinned | Kind::CardTilesFixed => {
             crate::residency::Priority::Critical
         }
         Kind::CardUpload => crate::residency::Priority::Elevated,
@@ -1305,6 +1342,7 @@ pub(crate) fn repromote_card_heaps(device: &ID3D12Device) {
         Kind::CardTransient,
         Kind::CardPinned,
         Kind::CardUpload,
+        Kind::CardTilesFixed,
     ];
     for kind in kinds {
         let prio = residency_priority(kind);
@@ -1507,7 +1545,7 @@ pub(crate) fn placed_buffer_initial_state(
     match kind {
         Kind::Upload => D3D12_RESOURCE_STATE_GENERIC_READ,
         Kind::ReadBack => D3D12_RESOURCE_STATE_COPY_DEST,
-        Kind::Card | Kind::CardGeometry | Kind::CardTransient | Kind::CardPinned
+        Kind::Card | Kind::CardGeometry | Kind::CardTransient | Kind::CardPinned | Kind::CardTilesFixed
             if requested == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE =>
         {
             requested
@@ -1516,6 +1554,7 @@ pub(crate) fn placed_buffer_initial_state(
         | Kind::CardGeometry
         | Kind::CardTransient
         | Kind::CardPinned
+        | Kind::CardTilesFixed
         | Kind::CardUpload
         | Kind::Shared => D3D12_RESOURCE_STATE_COMMON,
     }
@@ -1839,7 +1878,11 @@ mod tests {
         for idx in 0..KINDS {
             let k = kind_from_index(idx).expect("every kind index valid");
             assert_eq!(k as usize, idx);
-            assert!(heap_size_for(idx, false) >= MOST, "heap_size({k:?}) must accommodate MOST");
+            if k == Kind::CardTilesFixed {
+                assert_eq!(heap_size_for(idx, false), 4 << 20);
+            } else {
+                assert!(heap_size_for(idx, false) >= MOST, "heap_size({k:?}) must accommodate MOST");
+            }
             assert_eq!(heap_size(k), heap_size_idx(idx));
             assert_eq!(k.is_card(), is_card_idx(idx));
         }

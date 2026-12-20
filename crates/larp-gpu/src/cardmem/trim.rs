@@ -28,7 +28,9 @@ const WARM_MARGIN: u64 = 128 << 20;
 
 const WARM_INTERVAL: Duration = Duration::from_millis(1_000);
 const HIGH_INTERVAL: Duration = Duration::from_millis(250);
-const OVER_BUDGET_INTERVAL: Duration = Duration::from_millis(100);
+/// `12-funk-larp` Critical/OverBudget drain bump: halve urgent cooldown (`100 -> 50 ms`)
+/// so sustained oversubscription sheds caches promptly.
+const OVER_BUDGET_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Band {
@@ -242,6 +244,13 @@ pub(crate) fn tick(snap: super::Snapshot) {
         reclaimed = reclaimed.saturating_add(crate::texheap::drain_empty_blocks_now(0));
         reclaimed = reclaimed.saturating_add(crate::heaps::drain_empty_heaps_now(actions.pc_critical));
         reclaimed = reclaimed.saturating_add(crate::rt::trim_pools());
+        if !actions.pc_critical {
+            // `12-funk-larp`: Critical/Over VRAM drain bump trims kept mips and idle
+            // upload/slab pools even before OS commit itself hits Critical.
+            crate::mips::trim_kept_try(CommitPressure::Critical);
+            crate::host::trim_upload_pool_idle();
+            crate::ownedslab::sweep();
+        }
     } else if actions.vram_high {
         if crate::texheap::keep_empty_on() {
             crate::texheap::keep_empty(0);

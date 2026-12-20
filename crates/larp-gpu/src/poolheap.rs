@@ -1424,11 +1424,28 @@ fn packed_apart_on() -> bool {
 /// Uses `figures.system` (the OS/driver DXGI local budget) when non-zero,
 /// matching [`alias_overlap_limit`], so a Safe Mode `--card-budget` cap below
 /// current usage cannot silently drop isolation on a 12 GB+ card.
+#[cfg(test)]
 fn packed_apart_fits(extra: u64, figures: Option<crate::cardmem::Figures>) -> bool {
+    packed_apart_fits_for(extra, figures, false)
+}
+
+/// Checks `R11G11B10_FLOAT` isolation headroom. When `pack_best` (`LARP_ALIAS_PACK_BEST`)
+/// is active on `<10 GiB` cards (`47-clancy f669d65`), reserves `apart_slack(f)` (`3 GiB`)
+/// for the world before allowing unshared members to expand the alias pool.
+fn packed_apart_fits_for(
+    extra: u64,
+    figures: Option<crate::cardmem::Figures>,
+    pack_best: bool,
+) -> bool {
     figures
         .map(|f| {
             let cap = if f.system != 0 { f.system } else { f.budget };
-            cap.saturating_sub(f.used)
+            let slack = if pack_best {
+                crate::cardmem::apart_slack(f)
+            } else {
+                0
+            };
+            cap.saturating_sub(f.used).saturating_sub(slack)
         })
         .is_some_and(|r| r > extra)
 }
@@ -1949,7 +1966,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         let (off_together, pl_together) = pack(false);
         let extra = placed_bytes(&pl_apart).saturating_sub(placed_bytes(&pl_together));
         let figures = crate::cardmem::figures();
-        if packed_apart_fits(extra, figures) {
+        if packed_apart_fits_for(extra, figures, crate::cardmem::alias_pack_best()) {
             tracing::debug!(
                 packed_apart = packed_apart_members,
                 extra_mib = extra >> 20,
