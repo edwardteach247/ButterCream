@@ -16,7 +16,7 @@
 //! cannot imitate the card's speed, or a driver that refuses something this card's accepts.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicI32, AtomicU32, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -31,6 +31,17 @@ static MAX_1D_DISPATCH_MESH_SIZE: AtomicU32 = AtomicU32::new(65_535);
 static SER_ACTUALLY_REORDERS: AtomicBool = AtomicBool::new(false);
 static WORK_GRAPHS_TIER: AtomicI32 = AtomicI32::new(0);
 static SHADER_MODEL: AtomicI32 = AtomicI32::new(0);
+static BARYCENTRICS: AtomicI8 = AtomicI8::new(-1);
+
+/// Hardware `SV_Barycentrics` support once [`of`] has queried the device (`None` before init).
+#[inline]
+pub(crate) fn barycentrics_if_known() -> Option<bool> {
+    match BARYCENTRICS.load(Ordering::Relaxed) {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
 
 /// Hardware `D3D12_OPTIONS22.Max1DDispatchSize` (default 65,535; up to 16,777,215+
 /// on Agility 1.620 + modern GPUs when `LARP_MAX_1D_DISPATCH != 0`).
@@ -353,6 +364,21 @@ impl Caps {
         }
     }
 
+    /// Computes the automatic [`crate::legacy::LegacyCompat`] wall flags for this adapter.
+    pub(crate) fn legacy_compat(
+        &self,
+        bary_mode: crate::legacy::LegacyBaryMode,
+    ) -> crate::legacy::LegacyCompat {
+        let sm66_ok = self.missing().is_empty();
+        crate::legacy::LegacyCompat {
+            mesh_emul: !self.mesh && sm66_ok,
+            bary_compat: !self.barycentrics && sm66_ok,
+            no_rt_miss: self.rt_tier < D3D12_RAYTRACING_TIER_1_1.0 && sm66_ok,
+            no_native_16bit: !self.native_16bit && sm66_ok,
+            bary_mode,
+        }
+    }
+
     /// A warning for each feature the card lacks; the facts are in the start's "host GPU"
     /// line (`crate::vendor::at_device`), which calls this.
     pub(crate) fn warn_missing(&self) {
@@ -367,7 +393,11 @@ impl Caps {
         let lacks: [(bool, &str); 5] = [
             (
                 self.mesh,
-                "mesh shaders: every mesh draw is dropped, most of the world is not drawn (no fallback yet)",
+                if self.missing().is_empty() {
+                    "mesh shaders: automatic LegacyCompat wall enabled (MeshCorner + SoA CS fallback)"
+                } else {
+                    "mesh shaders: every mesh draw is dropped, most of the world is not drawn (adapter below SM 6.6 minimum)"
+                },
             ),
             (
                 self.rt_tier >= D3D12_RAYTRACING_TIER_1_1.0,
@@ -408,6 +438,13 @@ pub(crate) fn of(device: &ID3D12Device) -> &'static Caps {
         SER_ACTUALLY_REORDERS.store(caps.ser_actually_reorders, Ordering::Relaxed);
         WORK_GRAPHS_TIER.store(caps.work_graphs_tier, Ordering::Relaxed);
         SHADER_MODEL.store(caps.shader_model, Ordering::Relaxed);
+        BARYCENTRICS.store(i8::from(caps.barycentrics), Ordering::Relaxed);
+        let legacy = caps.legacy_compat(crate::legacy::env_bary_mode());
+        crate::legacy::install(legacy);
+        // Live `#29` fix: only arm default-ON `LARP_HALF_PAIRS` when the host GPU actually
+        // supports `SV_Barycentrics` (eliminates all 1,257 VS+PS 0x80070057 refusals on
+        // GTX 1080 / RDNA 1 / Polaris with zero change on RTX 20–50 / RDNA 2–4 / Arc).
+        larp_shader::emit::hpairs::set_host_pairing_ready(caps.barycentrics);
         larp_shader::emit::set_host_work_graphs_tier(caps.work_graphs_tier);
         tracing::info!(
             max_1d_dispatch_size = eff_1d,
@@ -489,5 +526,86 @@ mod tests {
             pascal.lacks(0x4000 | 0x8000 | 0x40_0000 | 0x1000_0000 | 0x200_0000 | 0x400_0000),
             None
         );
+    }
+
+    #[test]
+    fn legacy_compat_six_gpu_matrix() {
+        use crate::legacy::{LegacyBaryMode, LegacyCompat};
+
+        // 1. RTX 5090 (modern native fast path — mask MUST stay 0x00 even if Exact env is set)
+        let rtx5090 = Caps::full();
+        assert_eq!(rtx5090.legacy_compat(LegacyBaryMode::Fast).mask(), 0x00);
+        assert_eq!(rtx5090.legacy_compat(LegacyBaryMode::Exact).mask(), 0x00);
+
+        // 2. GTX 1080 (Pascal: mesh=false, bary=false, rt=1.0, f16=false)
+        let gtx1080 = Caps::full().into_pascal();
+        let p_fast = gtx1080.legacy_compat(LegacyBaryMode::Fast);
+        assert_eq!(
+            p_fast,
+            LegacyCompat {
+                mesh_emul: true,
+                bary_compat: true,
+                no_rt_miss: true,
+                no_native_16bit: true,
+                bary_mode: LegacyBaryMode::Fast,
+            }
+        );
+        assert_eq!(p_fast.mask(), 0x0f);
+        assert_eq!(gtx1080.legacy_compat(LegacyBaryMode::Exact).mask(), 0x1f);
+
+        // 3. GTX 1660 (Turing non-RTX: keeps native mesh + bary + f16, only NO_RT_MISS)
+        let gtx1660 = Caps {
+            rt_tier: D3D12_RAYTRACING_TIER_1_0.0,
+            ..Caps::full()
+        };
+        let g16 = gtx1660.legacy_compat(LegacyBaryMode::Fast);
+        assert_eq!(
+            g16,
+            LegacyCompat {
+                mesh_emul: false,
+                bary_compat: false,
+                no_rt_miss: true,
+                no_native_16bit: false,
+                bary_mode: LegacyBaryMode::Fast,
+            }
+        );
+        assert_eq!(g16.mask(), 0x04);
+
+        // 4. RX 5700 XT (RDNA 1: mesh=false, bary=false, rt=0, f16=true)
+        let rx5700xt = Caps {
+            mesh: false,
+            barycentrics: false,
+            rt_tier: 0,
+            native_16bit: true,
+            ..Caps::full()
+        };
+        let rdna1 = rx5700xt.legacy_compat(LegacyBaryMode::Fast);
+        assert_eq!(
+            rdna1,
+            LegacyCompat {
+                mesh_emul: true,
+                bary_compat: true,
+                no_rt_miss: true,
+                no_native_16bit: false,
+                bary_mode: LegacyBaryMode::Fast,
+            }
+        );
+        assert_eq!(rdna1.mask(), 0x07);
+
+        // 5. RX 580 (Polaris: mesh=false, bary=false, rt=0, f16=false)
+        let rx580 = Caps {
+            native_16bit: false,
+            ..rx5700xt
+        };
+        assert_eq!(rx580.legacy_compat(LegacyBaryMode::Fast).mask(), 0x0f);
+
+        // 6. < SM 6.6 (Kepler / Maxwell: missing required SM 6.6 -> rejected cleanly, mask 0x00)
+        let pre_sm66 = Caps {
+            shader_model: D3D_SHADER_MODEL_6_5.0,
+            ..gtx1080
+        };
+        let old = pre_sm66.legacy_compat(LegacyBaryMode::Exact);
+        assert!(!old.mesh_emul && !old.bary_compat && !old.no_rt_miss && !old.no_native_16bit);
+        assert_eq!(old.mask(), 0x00);
     }
 }

@@ -224,6 +224,10 @@ struct File {
     noise_shuffle: Option<Box<File>>,
     /// W8B-4 (Mangrove `origin/vir`): opt-in exact Wave64 XOR-tree tile reduction (`LARP_TILE_64=1`).
     tile64: Option<Box<File>>,
+    /// `NM-0c`: clean-miss compute replacement (`<hash>.compute.miss.dxil`), selected
+    /// strictly when `!crate::rt::active()` (fixes dark cars/windows near street lamps
+    /// on GTX 10xx / GTX 16xx / RDNA 1 / Polaris without touching RT-enabled GPUs).
+    miss: Option<Box<File>>,
 }
 
 /// The folder of containers compiled at shader model 6.9 (DXR 1.2 SER).
@@ -612,9 +616,18 @@ fn tile64_enabled() -> bool {
 /// `LARP_INDIRECTION_TABLE=1`, or active opt-in W8B-4 variants (`shadow-history*`,
 /// `noise-shuffle`, `tile64`), then wide-heap (`heap-2097152/`) on 2M-slot heaps, then SM 6.10
 /// (`6_10/`), then SM 6.9 (`6_9/`), else base (SM 6.6).
-fn select_variant(hash: ReplacementHash, file: &File) -> Option<&File> {
+fn select_variant_for(hash: ReplacementHash, file: &File, rt_active: bool) -> Option<&File> {
     if file.intel_only && !intel_low_scratch() {
         return None;
+    }
+    if !rt_active
+        && let Some(miss) = file.miss.as_deref()
+    {
+        return if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
+            miss.wide.as_deref().or(Some(miss))
+        } else {
+            Some(miss)
+        };
     }
     let indirection_on = larp_shader::emit::indirection_table_enabled();
     let overlay = if battlemage_copies()
@@ -668,6 +681,15 @@ fn select_variant(hash: ReplacementHash, file: &File) -> Option<&File> {
         return Some(&**at);
     }
     Some(base)
+}
+
+fn select_variant(hash: ReplacementHash, file: &File) -> Option<&File> {
+    let rt_active = if NO_HOST.load(Relaxed) {
+        true
+    } else {
+        crate::rt::active()
+    };
+    select_variant_for(hash, file, rt_active)
 }
 
 /// The usable file for program `hash` of `stage`.
@@ -1116,7 +1138,11 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         .into_iter()
         .filter(|p| {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-            if is_ignored_metadata_file(name) || name.ends_with(".quad.hlsl") || name.ends_with(".quad.dxil") {
+            if is_ignored_metadata_file(name)
+                || name.ends_with(".quad.hlsl")
+                || name.ends_with(".quad.dxil")
+                || name.ends_with(".miss.dxil")
+            {
                 return false;
             }
             if let Some((hash, stage, _)) = key(name, ".quad") {
@@ -1275,6 +1301,49 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
             }
         }
     };
+    let attach_miss = |target: &mut File, miss_dir: &Path, key: ReplacementKey, refused: &mut u64| {
+        if key.1 != "compute" {
+            return;
+        }
+        let mpath = miss_dir.join(format!("{}.compute.miss.dxil", key.0));
+        if !mpath.is_file() {
+            return;
+        }
+        match load(&mpath, bundled) {
+            Ok((_, mut m)) => {
+                // Clean-miss shaders do not trace acceleration structures (`views`/`heap` stay empty).
+                m.interface.clone_from(&target.interface);
+                m.keep_translation_views = target.keep_translation_views;
+                let wpath = miss_dir
+                    .join("heap-2097152")
+                    .join(format!("{}.compute.miss.dxil", key.0));
+                if wpath.is_file() {
+                    match load(&wpath, bundled) {
+                        Ok((_, mut wm)) => {
+                            wm.interface.clone_from(&target.interface);
+                            wm.keep_translation_views = target.keep_translation_views;
+                            m.wide = Some(Box::new(wm));
+                        }
+                        Err(why) => {
+                            *refused += 1;
+                            tracing::warn!(
+                                file = %wpath.display(),
+                                "wide clean-miss shader replacement refused: {why}"
+                            );
+                        }
+                    }
+                }
+                target.miss = Some(Box::new(m));
+            }
+            Err(why) => {
+                *refused += 1;
+                tracing::warn!(
+                    file = %mpath.display(),
+                    "clean-miss shader replacement refused: {why}"
+                );
+            }
+        }
+    };
     let attach_quad = |target: &mut File, quad_dir: &Path, key: ReplacementKey, refused: &mut u64| {
         let Some(&dword) = quad_dwords.get(&key) else {
             return;
@@ -1345,6 +1414,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         file.raygen_6_9 = load_raygen(file, &dir_6_9, k, "6.9", &mut refused);
         attach_model(file, &dir_6_10, "6.10", true, &mut refused);
         attach_quad(file, dir, k, &mut refused);
+        attach_miss(file, dir, k, &mut refused);
         let path = wide_dir.join(file.path.file_name().expect("loaded from the folder"));
         if path.is_file() {
             match load(&path, bundled) {
@@ -1449,6 +1519,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         usable = files.len(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
+        with_miss_form = files.values().filter(|f| f.miss.is_some()).count(),
         refused,
         "shader replacements: folder read"
     );
@@ -1606,6 +1677,7 @@ fn load(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let Some((hash, stage, kind)) = key(name, ".hdr.dxil")
         .or_else(|| key(name, ".quad.dxil"))
+        .or_else(|| key(name, ".miss.dxil"))
         .or_else(|| key(name, ".dxil"))
     else {
         return Err(
@@ -1653,6 +1725,7 @@ fn load(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), String> {
         shadow_history: None,
         noise_shuffle: None,
         tile64: None,
+        miss: None,
     };
     Ok(((hash, stage), file))
 }
@@ -3640,6 +3713,130 @@ mod tests {
 
     static REFUSED_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// Verifies `NM-0c`: `<hash>.compute.miss.dxil` is selected strictly when `!rt_active`.
+    #[test]
+    fn miss_variant_selected_only_when_rt_inactive() {
+        let mk = |tag: &str| File {
+            path: PathBuf::from(tag),
+            bytes: tag.as_bytes().to_vec(),
+            digest_set: false,
+            bindings: Vec::new(),
+            user_data_dwords: 0,
+            views: Vec::new(),
+            heap: false,
+            keep_translation_views: false,
+            interface: None,
+            wide: None,
+            at_6_9: None,
+            raygen_6_9: None,
+            raygen_6_9_indirection: None,
+            raygen_6_9_indirection_wide: None,
+            at_6_10: None,
+            intel: None,
+            intel_only: false,
+            battlemage: None,
+            indirection: None,
+            quad: None,
+            shadow_history: None,
+            noise_shuffle: None,
+            tile64: None,
+            miss: None,
+        };
+        let mut parent = mk("base");
+        parent.miss = Some(Box::new(mk("miss")));
+        let h = ReplacementHash::parse("0000000000000001").unwrap();
+        assert_eq!(select_variant_for(h, &parent, true).unwrap().bytes, b"base");
+        assert_eq!(select_variant_for(h, &parent, false).unwrap().bytes, b"miss");
+        assert_eq!(key("0000000000000001.compute.miss.dxil", ".miss.dxil").unwrap().1, "compute");
+    }
+
+    /// A raw view starts up to 12 bytes before the console's (`t253`), so every
+    /// access through one adds its own slot's shift (`37-legend a5b916a`, GPL-3.0-or-later).
+    #[test]
+    fn every_heap_raw_access_applies_its_own_slot_shift() {
+        fn argument(text: &str) -> Option<(&str, &str)> {
+            let mut depth = 1;
+            for (i, c) in text.char_indices() {
+                depth += i32::from(c == '(') - i32::from(c == ')');
+                if depth == 0 {
+                    return Some((&text[..i], &text[i + 1..]));
+                }
+            }
+            None
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let (mut calls, mut unshifted) = (0usize, Vec::new());
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if !path.extension().is_some_and(|e| e == "hlsl" || e == "hlsli") {
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let source = std::fs::read_to_string(&path).unwrap();
+            let source: String = source
+                .lines()
+                .flat_map(|l| [l.split("//").next().unwrap(), "\n"])
+                .collect();
+            let line = |rest: &str| source[..source.len() - rest.len()].matches('\n').count() + 1;
+            for helper in ["heap_srv_raw", "heap_uav_raw"] {
+                for (at, _) in source.match_indices(helper) {
+                    let after = &source[at + helper.len()..];
+                    let Some(after) = after
+                        .strip_prefix('(')
+                        .or_else(|| after.strip_prefix("_nu("))
+                    else {
+                        continue;
+                    };
+                    let Some((slot, rest)) = argument(after) else {
+                        continue;
+                    };
+                    if slot.starts_with("uint ") {
+                        continue;
+                    }
+                    let slot = slot
+                        .strip_prefix("NonUniformResourceIndex(")
+                        .and_then(|s| argument(s).map(|(inner, _)| inner))
+                        .unwrap_or(slot);
+                    if let Some(call) = rest.strip_prefix('.') {
+                        calls += 1;
+                        let args = call.split_once('(').unwrap().1;
+                        if !args.starts_with(&format!("shifted({slot}, ")) {
+                            unshifted.push(format!("{name}:{} {slot}", line(after)));
+                        }
+                        continue;
+                    }
+                    let view = source[..at].trim_end();
+                    let Some(view) = view.strip_suffix('=').map(str::trim_end) else {
+                        continue;
+                    };
+                    let view = view.rsplit(char::is_whitespace).next().unwrap();
+                    let shift_var = slot
+                        .strip_prefix("p.")
+                        .map(|field| format!("shadow_rays_shift_off({field}_shift, "));
+                    let shift_by = format!("shifted_by({}, ", slot.replacen("s_", "sh_", 1));
+                    let local_shift = "shifted_by(shift, ";
+                    for (at, dotted) in source.match_indices(&format!("{view}.")) {
+                        calls += 1;
+                        let args = source[at + dotted.len()..].split_once('(').unwrap().1;
+                        let ok = args.starts_with(&shift_by)
+                            || (slot == "slot" && args.starts_with(local_shift))
+                            || shift_var.as_deref().is_some_and(|p| args.starts_with(p));
+                        if !ok {
+                            unshifted.push(format!("{name}:{} {slot}", line(args)));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(calls > 1000, "only {calls} raw accesses found");
+        assert!(
+            unshifted.is_empty(),
+            "{} raw accesses without their slot's shift:\n{}",
+            unshifted.len(),
+            unshifted.join("\n")
+        );
+    }
+
     #[test]
     fn compiled_shader_replace_folder_loads_with_zero_refusals() {
         let _guard = REFUSED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -3905,6 +4102,7 @@ mod tests {
             shadow_history: None,
             noise_shuffle: None,
             tile64: None,
+            miss: None,
         }
     }
 

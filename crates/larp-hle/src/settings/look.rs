@@ -51,6 +51,8 @@ pub(super) enum Item {
     Start(usize),
     /// Captures a diagnostic bug report ZIP (`bug_bundle::request`, `Ctrl+F12`).
     BugBundle,
+    /// Read-only automatic LegacyCompat wall status badge (hidden when inactive).
+    LegacyStatus,
     /// Starts the game again (two presses).
     Restart,
     /// Closes the game cleanly (two presses).
@@ -102,6 +104,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("Performance Panel (F9)", &["+perf_overlay", "+panel_style", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color", "+panel_small_detail", "+advisor"]),
             ("Menu & Language", &["language", "+overlay_theme", "*see", "*text"]),
+            ("Legacy GPU Compatibility", &["*legacy_status", "+legacy_bary_mode", "+legacy_skip_shadow_mesh", "+legacy_nan_scrub"]),
             ("Session", &["exit_game", "*bug_bundle", "*restart", "*quit"]),
         ],
     ),
@@ -216,6 +219,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*heap" {
                                 return Some(Item::Heap);
                             }
+                            if k == "*legacy_status" {
+                                return larp_gpu::legacy::is_active().then_some(Item::LegacyStatus);
+                            }
                             if k == "*bug_bundle" {
                                 return Some(Item::BugBundle);
                             }
@@ -227,6 +233,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             if let Some(key) = k.strip_prefix('+') {
                                 if key.starts_with("nr_") && !larp_gpu::nr::is_loaded() {
+                                    return None;
+                                }
+                                if key.starts_with("legacy_") && !larp_gpu::legacy::is_active() {
                                     return None;
                                 }
                                 return super::extra::start(key).map(Item::Start);
@@ -302,6 +311,9 @@ fn start_label(key: &str) -> String {
         "nr_scale" => "NR working scale",
         "mouse_linear_look" => "No stick acceleration for mouse",
         "heat_haze" => "Heat haze shimmer",
+        "legacy_bary_mode" => "Legacy barycentrics",
+        "legacy_skip_shadow_mesh" => "Skip far shadow cascades",
+        "legacy_nan_scrub" => "Pascal NaN scrub",
         _ => key,
     }
     .to_owned()
@@ -330,6 +342,9 @@ fn start_about(key: &str) -> String {
         "nr_scale" => "Adjusts the neural network working resolution scale in dlssnr-amd.ini.",
         "mouse_linear_look" => "Removes console stick turn-speed ramp while mouse and keyboard are active; controllers keep the title's ramp. Works immediately.",
         "heat_haze" => "Atmospheric heat-haze shimmer distortion. Turning off strips heat-haze shaders to remove shimmer and save GPU work (LARP_HEAT_HAZE). Takes effect at the next start.",
+        "legacy_bary_mode" => "Chooses zero-GS Fast barycentrics (default, highest FPS) or Accurate exact weights (`LARP_LEGACY_BARY=exact`) on GPUs lacking SV_Barycentrics. Uses an isolated -compat cache scope. Takes effect at the next start.",
+        "legacy_skip_shadow_mesh" => "Optionally skips far shadow-cascade mesh draws (`LARP_SKIP_SHADOW_MESH=far`) for extra FPS on GTX 1060/1070/1080 GPUs. Takes effect at the next start.",
+        "legacy_nan_scrub" => "Opt-in Pascal driver NaN scrub guard (`LARP_NAN_SCRUB=1`). Takes effect at the next start.",
         _ => "",
     }
     .to_owned()
@@ -441,7 +456,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
                 menu::switch_console(s);
             }
         }
-        Item::BugBundle | Item::Restart | Item::Quit => {}
+        Item::BugBundle | Item::LegacyStatus | Item::Restart | Item::Quit => {}
     }
 }
 
@@ -547,6 +562,7 @@ pub(super) fn act_on(s: &mut State, act: u32, repeat_for: std::time::Duration) {
     } else if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
         let back = act & LEFT != 0;
         match list.get(at) {
+            Some(Item::LegacyStatus) => {}
             Some(Item::BugBundle) => {
                 if act & CONFIRM != 0 {
                     menu::trigger_bug_bundle(s, true);
@@ -770,6 +786,17 @@ fn view(s: &State) -> View {
             }
             n += 1;
             lines.push(match *item {
+                Item::LegacyStatus => {
+                    let status = larp_gpu::legacy::status_summary();
+                    Line::Row {
+                        label: "Legacy GPU Wall".to_owned(),
+                        value: status.clone(),
+                        values: vec![status],
+                        control: Control::Choice,
+                        dim: true,
+                        pending: false,
+                    }
+                }
                 Item::BugBundle => Line::Row {
                     label: larp_core::i18n::lookup("look.bug_bundle.label")
                         .unwrap_or("Save bug report bundle")
@@ -896,6 +923,12 @@ fn view(s: &State) -> View {
         }
     }
     let (help_title, help_text, options, mut notes) = match list.get(at) {
+        Some(Item::LegacyStatus) => (
+            "Legacy GPU Wall Status".to_owned(),
+            "Automatically active only on SM 6.6+ GPUs lacking native mesh shaders, SV_Barycentrics, DXR 1.1, or native 16-bit ops. Always inactive (0 rows, 0 VRAM, unchanged cache) on RTX 20-50, RX 6000-9000, and Intel Arc.".to_owned(),
+            Vec::new(),
+            vec!["Read-only hardware capability summary.".to_owned()],
+        ),
         Some(Item::BugBundle) => (
             larp_core::i18n::lookup("look.bug_bundle.label")
                 .unwrap_or("Save bug report bundle")

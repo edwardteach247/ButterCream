@@ -1,0 +1,422 @@
+//! Automatic hardware-capability compatibility wall for SM 6.6+ GPUs that lack
+//! native mesh shaders, `SV_Barycentrics`, DXR Tier 1.1, or native 16-bit ops
+//! (Pascal GTX 10xx, GTX 16xx RT-miss only, Volta, AMD RDNA 1, Polaris/Vega).
+//!
+//! ## Zero-Compromise Guarantee
+//! On RTX 20–50, RX 6000–9000, and Intel Arc (`mask == 0x00`), [`is_active`] is a
+//! single relaxed false load, shader translation and pipeline cache directories are
+//! byte-for-byte unchanged, and [`mesh_expand::MeshExpandRing`] allocates **0 bytes**.
+//!
+//! ## Clean-Room GPL-3.0-or-Later Credits
+//! - `DanShag/deVIant` (`e55e973`, `f1c6092`, `6a133b8`): single-pass `MeshCorner`
+//!   `vs_6_6` architecture, zero-GS `Fast` barycentrics, comparison sampler `MaxLOD` dedup.
+//! - `cicicitroen/pascal-gtx10` & `CheatoOfficial/pascalvodka`: `HOST_NO_RT` miss-mode
+//!   and `-D LARP_RT_MISS` shadow-ray miss forms, opt-in `LARP_NAN_SCRUB`.
+//! - `gabztoo/LumeGX-RDNA1`: SoA coalesced `mesh_records` Tier-B fallback design.
+//! - `BluTiger/larp-amd-rdna1` (`e51ce75`): 256B-aligned indirect cmd slots and
+//!   stage-scoped Enhanced Global Barriers (`SYNC_COMPUTE_SHADING -> SYNC_VERTEX_SHADING`).
+//! - `bymsec/victory-rx580`: `mesh_emu_meta` atomic counter layout.
+//! - `balci3/Vice-Pascal` (`[CLEAN-ROOM ONLY]`): finite `(-2,-2,-2,1)` cull vertex,
+//!   VRAM-scaled Tier-B ring sizing, `LARP_SKIP_SHADOW_MESH=far`, per-command-list epoch
+//!   reset avoiding NVIDIA `560-59x` `nvwgf2umx.dll+0x6c0aea` AVs.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+use crate::host::HostList;
+
+pub mod mesh_corner;
+pub mod mesh_expand;
+
+pub use mesh_corner::{BindingParity, CornerMeshArtifact, check_binding_parity};
+pub use mesh_expand::{ExpandedMeshPipe, MeshExpandRing, MeshListEpoch};
+
+/// Barycentric interpolation strategy on GPUs lacking `SV_Barycentrics`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LegacyBaryMode {
+    /// Zero-GS default (`Mode::NoGs`): returns constant `(1/3, 1/3)` for
+    /// `SV_Barycentrics` and lowers `attributeAtVertex` to standard interpolated inputs.
+    #[default]
+    Fast,
+    /// Opt-in exact mode (`LARP_LEGACY_BARY=exact`): synthesizes `LARPBARY` weights
+    /// in Corner VS (0 GS) and passthrough GS for non-mesh VS+PS draws.
+    Exact,
+}
+
+impl LegacyBaryMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Exact => "exact",
+        }
+    }
+}
+
+/// Immutable capability-wall flags computed once in `hostcaps::of(device)`.
+///
+/// Always `mask() == 0` on RTX 20–50 / RDNA 2–4 / Intel Arc, and also `mask() == 0`
+/// on unsupported `< SM 6.6` adapters (which are rejected cleanly by `hostcaps`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct LegacyCompat {
+    /// `!caps.mesh && caps.missing().is_empty()` (SM >= 6.6 + Tier 3 + Int64 + WaveOps).
+    pub mesh_emul: bool,
+    /// `!caps.barycentrics && caps.missing().is_empty()` (Pascal / Volta / RDNA 1 / Polaris).
+    pub bary_compat: bool,
+    /// `caps.rt_tier < D3D12_RAYTRACING_TIER_1_1.0 && caps.missing().is_empty()`
+    /// (GTX 10 / GTX 16 / Volta / RDNA 1 / Polaris).
+    pub no_rt_miss: bool,
+    /// `!caps.native_16bit && caps.missing().is_empty()` (Pascal / Polaris).
+    pub no_native_16bit: bool,
+    /// Fastest zero-GS mode by default (`Fast`); opt-in `LARP_LEGACY_BARY=exact`.
+    pub bary_mode: LegacyBaryMode,
+}
+
+impl LegacyCompat {
+    pub const BIT_MESH_EMUL: u8 = 1 << 0;
+    pub const BIT_BARY_COMPAT: u8 = 1 << 1;
+    pub const BIT_NO_RT_MISS: u8 = 1 << 2;
+    pub const BIT_NO_NATIVE_16BIT: u8 = 1 << 3;
+    pub const BIT_BARY_EXACT: u8 = 1 << 4;
+
+    /// Computes the compatibility bitmask used for cache isolation (`-compat{:02x}`).
+    ///
+    /// Note: `BIT_BARY_EXACT` is only set when `bary_compat` is true so setting
+    /// `LARP_LEGACY_BARY=exact` on a modern GPU never invalidates native caches.
+    #[inline]
+    pub const fn mask(&self) -> u8 {
+        let mut m = 0u8;
+        if self.mesh_emul {
+            m |= Self::BIT_MESH_EMUL;
+        }
+        if self.bary_compat {
+            m |= Self::BIT_BARY_COMPAT;
+            if matches!(self.bary_mode, LegacyBaryMode::Exact) {
+                m |= Self::BIT_BARY_EXACT;
+            }
+        }
+        if self.no_rt_miss {
+            m |= Self::BIT_NO_RT_MISS;
+        }
+        if self.no_native_16bit {
+            m |= Self::BIT_NO_NATIVE_16BIT;
+        }
+        m
+    }
+
+    #[inline]
+    pub const fn any(&self) -> bool {
+        self.mask() != 0
+    }
+}
+
+/// Execution strategy attached to each `HostPipeline`.
+///
+/// Modern GPUs (RTX 20–50 / RDNA 2–4 / Arc) always construct [`MeshExec::Native`],
+/// keeping `draw.rs` hot paths a single predicted branch with zero locks or allocations.
+pub enum MeshExec {
+    /// Native hardware `DispatchMesh` / `ExecuteIndirect` mesh pipeline.
+    Native,
+    /// Tier-A single-pass Corner `vs_6_6` (`vertices_per_group = max_primitives * 3`).
+    CornerVs { vertices_per_group: u32 },
+    /// Tier-B lazy SoA compute expansion -> pull VS fallback (`<0.2%` LDS / `PSG1` shaders).
+    ExpandedCs(Box<ExpandedMeshPipe>),
+}
+
+impl MeshExec {
+    #[inline]
+    pub fn is_native(&self) -> bool {
+        matches!(self, Self::Native)
+    }
+}
+
+/// Self-contained lowering request passed to a registered `larp-shader` backend.
+pub struct MeshLowerRequest<'a> {
+    pub ms_hash: &'a str,
+    pub ms_container: &'a [u8],
+    pub ps_hash: Option<&'a str>,
+    pub ps_dxil: Option<&'a [u8]>,
+    pub bary_mode: LegacyBaryMode,
+}
+
+/// Lowered mesh shader artifact returned by `larp_shader::emit::legacy`.
+pub enum LoweredMesh {
+    Corner(CornerMeshArtifact),
+    Expanded(mesh_expand::ExpandedMeshArtifact),
+}
+
+/// Adapter signature so `larp-gpu` compiles cleanly before `larp_shader::emit::legacy` merges.
+pub type MeshLowerFn = fn(&MeshLowerRequest<'_>) -> Result<LoweredMesh, String>;
+/// Adapter signature pushing [`LegacyCompat`] into `larp_shader::emit::legacy::configure`.
+pub type ShaderConfigureFn = fn(LegacyCompat);
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static MASK: AtomicU8 = AtomicU8::new(0);
+static COMPAT: OnceLock<LegacyCompat> = OnceLock::new();
+static MESH_LOWER: OnceLock<MeshLowerFn> = OnceLock::new();
+static SHADER_CONFIG: OnceLock<ShaderConfigureFn> = OnceLock::new();
+
+/// Registers the `larp_shader::emit::legacy` mesh lowering entry point (called once at init).
+pub fn register_mesh_lowering(f: MeshLowerFn) {
+    let _ = MESH_LOWER.set(f);
+}
+
+/// Registers the `larp_shader::emit::legacy::configure` callback; invokes it immediately
+/// if [`install`] already ran.
+pub fn register_shader_configure(f: ShaderConfigureFn) {
+    let _ = SHADER_CONFIG.set(f);
+    if let Some(&c) = COMPAT.get() {
+        f(c);
+    }
+}
+
+pub(crate) fn mesh_lowering() -> Option<MeshLowerFn> {
+    MESH_LOWER.get().copied()
+}
+
+/// Parses `LARP_LEGACY_BARY` (`fast` default / `exact`).
+pub fn parse_bary_mode(raw: Option<&str>) -> LegacyBaryMode {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("exact" | "accurate" | "gs" | "1" | "true") => LegacyBaryMode::Exact,
+        _ => LegacyBaryMode::Fast,
+    }
+}
+
+/// Reads `LARP_LEGACY_BARY` from the process environment (`Fast` by default).
+pub fn env_bary_mode() -> LegacyBaryMode {
+    parse_bary_mode(std::env::var("LARP_LEGACY_BARY").ok().as_deref())
+}
+
+/// Parses `LARP_SKIP_SHADOW_MESH` (`far` enables skipping far shadow-cascade mesh draws).
+pub fn parse_skip_shadow_mesh_far(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("far" | "1" | "on" | "true" | "yes")
+    )
+}
+
+/// Whether `LARP_SKIP_SHADOW_MESH=far` is active on a legacy GPU.
+pub fn skip_shadow_mesh_far() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    is_active()
+        && *ASKED.get_or_init(|| {
+            parse_skip_shadow_mesh_far(std::env::var("LARP_SKIP_SHADOW_MESH").ok().as_deref())
+        })
+}
+
+/// Parses `LARP_NAN_SCRUB` (`1` enables opt-in Pascal NaN scrubbing).
+pub fn parse_nan_scrub(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+/// Whether `LARP_NAN_SCRUB=1` is active on a legacy GPU.
+pub fn nan_scrub_enabled() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    is_active()
+        && *ASKED.get_or_init(|| parse_nan_scrub(std::env::var("LARP_NAN_SCRUB").ok().as_deref()))
+}
+
+/// Installs the immutable compatibility flags once during `hostcaps::of(device)`.
+pub(crate) fn install(c: LegacyCompat) {
+    let installed = *COMPAT.get_or_init(|| c);
+    let m = installed.mask();
+    MASK.store(m, Ordering::Relaxed);
+    ACTIVE.store(m != 0, Ordering::Relaxed);
+    if let Some(configure) = SHADER_CONFIG.get() {
+        configure(installed);
+    }
+    if m != 0 {
+        tracing::info!(
+            mask = format_args!("{m:#04x}"),
+            mesh_emul = installed.mesh_emul,
+            bary = installed.bary_mode.as_str(),
+            bary_compat = installed.bary_compat,
+            no_rt_miss = installed.no_rt_miss,
+            no_f16 = installed.no_native_16bit,
+            "legacy compat wall active: mask={m:#04x} mesh_emul={} bary={} no_rt_miss={} no_f16={}",
+            installed.mesh_emul,
+            installed.bary_mode.as_str(),
+            installed.no_rt_miss,
+            installed.no_native_16bit
+        );
+    }
+}
+
+/// Lock-free check: `true` iff any automatic legacy compatibility layer is active.
+#[inline]
+pub fn is_active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Lock-free compatibility bitmask (`0x00` on modern GPUs; `-compat{:02x}` cache scope when non-zero).
+#[inline]
+pub fn mask() -> u8 {
+    MASK.load(Ordering::Relaxed)
+}
+
+/// Returns the immutable [`LegacyCompat`] flags (all-false / `Fast` before device init).
+#[inline]
+pub fn compat() -> LegacyCompat {
+    COMPAT.get().copied().unwrap_or_default()
+}
+
+/// Formats a concise read-only badge string for the F10 menu and startup logs.
+pub fn status_summary_of(c: &LegacyCompat) -> String {
+    if !c.any() {
+        return "Native (Inactive)".to_owned();
+    }
+    let mut parts: Vec<&'static str> = Vec::with_capacity(4);
+    if c.mesh_emul {
+        parts.push("MeshCorner");
+    }
+    if c.bary_compat {
+        parts.push(match c.bary_mode {
+            LegacyBaryMode::Fast => "NoBary(Fast)",
+            LegacyBaryMode::Exact => "NoBary(Exact)",
+        });
+    }
+    if c.no_rt_miss {
+        parts.push("NoRT-Miss");
+    }
+    if c.no_native_16bit {
+        parts.push("NoF16");
+    }
+    format!("Auto: {}", parts.join(" + "))
+}
+
+/// Concise status summary for the active GPU's compatibility wall.
+pub fn status_summary() -> String {
+    status_summary_of(&compat())
+}
+
+/// Dispatches a non-native [`MeshExec`] directly (`draw.rs` calls this only on the cold
+/// `!matches!(pipe.mesh_exec, MeshExec::Native)` branch).
+pub(crate) fn dispatch_mesh_legacy(list: &HostList, exec: &MeshExec, group_count_x: u32) {
+    match exec {
+        MeshExec::Native => {}
+        MeshExec::CornerVs { vertices_per_group } => {
+            mesh_corner::dispatch_corner_mesh(list, *vertices_per_group, group_count_x);
+        }
+        MeshExec::ExpandedCs(pipe) => {
+            mesh_expand::dispatch_expanded_mesh(list, pipe, group_count_x);
+        }
+    }
+}
+
+/// Executes an indirect mesh draw through a non-native [`MeshExec`], preserving
+/// `count_buf` clamping and budget limits via `crate::indirect::expand_corner_mesh_draw`.
+pub(crate) fn execute_indirect_mesh_legacy(
+    list: &HostList,
+    exec: &MeshExec,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    stride: u32,
+    max_records: u32,
+) -> bool {
+    match exec {
+        MeshExec::Native => false,
+        MeshExec::CornerVs { vertices_per_group } => mesh_corner::execute_indirect_mesh_corner(
+            list,
+            *vertices_per_group,
+            src,
+            count,
+            stride,
+            max_records,
+        ),
+        MeshExec::ExpandedCs(pipe) => {
+            mesh_expand::execute_indirect_mesh_expanded(list, pipe, src, count, stride, max_records)
+        }
+    }
+}
+
+/// Builds a lowered Tier-A (`CornerVs`) or Tier-B (`ExpandedCs`) mesh pipeline through
+/// the registered [`MeshLowerFn`] adapter.
+pub(crate) fn build_mesh_pipeline<T>(
+    req: &MeshLowerRequest<'_>,
+    build_corner: impl FnOnce(CornerMeshArtifact) -> Result<T, String>,
+    build_expanded: impl FnOnce(mesh_expand::ExpandedMeshArtifact) -> Result<T, String>,
+) -> Result<T, String> {
+    let lower = mesh_lowering()
+        .ok_or_else(|| "legacy mesh lowering backend not registered yet".to_owned())?;
+    match lower(req)? {
+        LoweredMesh::Corner(artifact) => build_corner(artifact),
+        LoweredMesh::Expanded(artifact) => build_expanded(artifact),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bary_and_env_parsers() {
+        assert_eq!(parse_bary_mode(None), LegacyBaryMode::Fast);
+        assert_eq!(parse_bary_mode(Some("fast")), LegacyBaryMode::Fast);
+        assert_eq!(parse_bary_mode(Some("EXACT")), LegacyBaryMode::Exact);
+        assert_eq!(parse_bary_mode(Some("accurate")), LegacyBaryMode::Exact);
+        assert_eq!(parse_bary_mode(Some("1")), LegacyBaryMode::Exact);
+
+        assert!(!parse_skip_shadow_mesh_far(None));
+        assert!(!parse_skip_shadow_mesh_far(Some("off")));
+        assert!(parse_skip_shadow_mesh_far(Some("far")));
+        assert!(parse_skip_shadow_mesh_far(Some("1")));
+
+        assert!(!parse_nan_scrub(None));
+        assert!(!parse_nan_scrub(Some("0")));
+        assert!(parse_nan_scrub(Some("1")));
+    }
+
+    #[test]
+    fn mask_never_sets_bary_exact_without_bary_compat() {
+        let modern_with_exact = LegacyCompat {
+            mesh_emul: false,
+            bary_compat: false,
+            no_rt_miss: false,
+            no_native_16bit: false,
+            bary_mode: LegacyBaryMode::Exact,
+        };
+        assert_eq!(modern_with_exact.mask(), 0x00);
+        assert!(!modern_with_exact.any());
+        assert_eq!(status_summary_of(&modern_with_exact), "Native (Inactive)");
+
+        let pascal_fast = LegacyCompat {
+            mesh_emul: true,
+            bary_compat: true,
+            no_rt_miss: true,
+            no_native_16bit: true,
+            bary_mode: LegacyBaryMode::Fast,
+        };
+        assert_eq!(pascal_fast.mask(), 0x0f);
+        assert_eq!(
+            status_summary_of(&pascal_fast),
+            "Auto: MeshCorner + NoBary(Fast) + NoRT-Miss + NoF16"
+        );
+
+        let pascal_exact = LegacyCompat {
+            bary_mode: LegacyBaryMode::Exact,
+            ..pascal_fast
+        };
+        assert_eq!(pascal_exact.mask(), 0x1f);
+        assert_eq!(
+            status_summary_of(&pascal_exact),
+            "Auto: MeshCorner + NoBary(Exact) + NoRT-Miss + NoF16"
+        );
+    }
+
+    #[test]
+    fn build_mesh_pipeline_returns_clean_error_without_backend() {
+        let req = MeshLowerRequest {
+            ms_hash: "0000000000000001",
+            ms_container: &[],
+            ps_hash: None,
+            ps_dxil: None,
+            bary_mode: LegacyBaryMode::Fast,
+        };
+        let err = build_mesh_pipeline(&req, |_| Ok(()), |_| Ok(())).unwrap_err();
+        assert!(err.contains("not registered"), "unexpected error: {err}");
+    }
+}
