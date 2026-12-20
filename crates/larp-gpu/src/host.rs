@@ -6092,6 +6092,7 @@ fn host_init() -> Option<&'static Host> {
             crate::work_queue::spawn_clamp_prewarm(|| {
                 let _ = crate::indirect::own_pipeline();
             });
+            crate::memwatch::start();
         }
     }
     res
@@ -16965,6 +16966,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     let was_working = working(false);
     let zone = crate::submitzones::within(crate::submitzones::Kind::Landings);
     let waiting = std::time::Instant::now();
+    let _card_wait = crate::card_waits::WaitGuard::enter(0);
     let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
     while !done(&line) {
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
@@ -24388,6 +24390,9 @@ impl Host {
                 COPY_BACK[0].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
                 RELAY_STATS[0].fetch_add(1, Ordering::Relaxed);
                 RELAY_STATS[1].fetch_add(flight_count as u64, Ordering::Relaxed);
+                for _ in 0..flight_count {
+                    crate::relaywatch::note_land();
+                }
             }
         }
         let mut landed = Vec::with_capacity(flights.len());
@@ -26069,6 +26074,7 @@ impl Host {
         // (Win32 `SetEvent`), and `relay_wait(WHY_MOST)` so `execute_present_copy`
         // and the other queue never block behind post-enqueue work or the 256-list cap (`V4-A6`/`V6-E1`).
         release_submission_lock(submitted);
+        crate::relaywatch::note_submit();
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         frame_arena::enqueue_submit_record(frame_arena::SubmitBatchRecord {
             queue: flight_q as u8,
@@ -26232,6 +26238,7 @@ impl Host {
         let owner = streamline_owner.map(windows::core::Interface::as_raw);
         with_present_turn(&self.graphics_turn, graphics, owner, || {
             let _qlock = lock_graphics_queue();
+            let _card_wait = crate::card_waits::WaitGuard::enter(12);
             larp_core::flight::note_present_call();
             // SAFETY: valid swap chain created on its owning queue.
             crate::reflex::present(reflex, || unsafe { swap_chain.Present(interval, flags) })
@@ -26314,6 +26321,7 @@ impl Host {
         self.signalled_for_copy[graphics].store(mark, Ordering::Release);
         self.signalled[graphics].store(mark, Ordering::Release);
         drop(submitted);
+        crate::relaywatch::note_submit();
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         frame_arena::enqueue_submit_record(frame_arena::SubmitBatchRecord {
             queue: graphics as u8,
@@ -26473,6 +26481,7 @@ impl Host {
         }));
         PUSHED_MAX.fetch_max(number, Ordering::Release);
         drop(submitted);
+        crate::relaywatch::note_submit();
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         frame_arena::enqueue_submit_record(frame_arena::SubmitBatchRecord {
             queue: flight_q as u8,
@@ -26587,6 +26596,7 @@ impl Host {
         }));
         PUSHED_MAX.fetch_max(this_submission, Ordering::Release);
         drop(submitted);
+        crate::relaywatch::note_submit();
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         frame_arena::enqueue_submit_record(frame_arena::SubmitBatchRecord {
             queue: crate::queues::GRAPHICS as u8,
@@ -28240,6 +28250,7 @@ impl Host {
                 );
                 match waited {
                     Ok(()) => {
+                        let _card_wait = crate::card_waits::WaitGuard::enter(1);
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
@@ -34842,6 +34853,7 @@ fn run_parallel_handles(handles: &[u64], func: fn(u64)) {
 /// does not end, a fence nothing signals) or not; a removed device found
 /// after that ends the run ([`wait_long`]).
 fn wait_card(event: HANDLE, what: &'static str) {
+    let _card_wait = crate::card_waits::WaitGuard::enter(0);
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     #[cfg(feature = "diagnostics")]
     {
@@ -36976,6 +36988,7 @@ impl Host {
         async_post: Option<Option<fn()>>,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
+        crate::card_waits::maybe_dump();
         let frame_cur = crate::frame::current();
         let present_t0 = crate::hitch::enabled().then(std::time::Instant::now);
         trim_upload_pool_idle();
@@ -37146,6 +37159,32 @@ impl Host {
                     }
                 }
                 ResizeAction::Resize => {
+                    const RESIZE_BURST_WINDOW_MS: u64 = 5_000;
+                    const RESIZE_BURST_LIMIT: u32 = 8;
+                    static RESIZE_BURST: Mutex<(u64, u32)> = Mutex::new((0, 0));
+                    let burst_now = now_ms();
+                    let allowed = {
+                        let mut burst = RESIZE_BURST.lock().unwrap_or_else(|e| e.into_inner());
+                        if burst.0 == 0 || burst_now.saturating_sub(burst.0) >= RESIZE_BURST_WINDOW_MS {
+                            *burst = (burst_now, 0);
+                        }
+                        if crate::dlssfg::resize_buffers_allowed(burst.1, RESIZE_BURST_LIMIT) {
+                            burst.1 = burst.1.saturating_add(1);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if !allowed {
+                        tracing::warn!(
+                            width,
+                            height,
+                            frame,
+                            limit = RESIZE_BURST_LIMIT,
+                            "swap chain: ResizeBuffers burst limit reached; deferring resize"
+                        );
+                        return None;
+                    }
                     let p = presenter.as_mut()?;
                     // Presents sent ahead and Streamline FG can both hold back buffers.
                     // Defer ResizeBuffers to the next present if Streamline cannot release them (`#6869`).
