@@ -531,6 +531,14 @@ static REBIND_CAPTURING: AtomicBool = AtomicBool::new(false);
 static REBIND_MOUSE_VK: AtomicU8 = AtomicU8::new(0);
 static CONFIG_REV: AtomicU64 = AtomicU64::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
+/// Optional on-foot right-click aim sensitivity multiplier (`aim_sensitivity` /
+/// `LARP_AIM_SENS`, `W14E-1` from `76-kestrel-next` `3bc9b71`). Defaults to `1.0`
+/// to preserve stock feel unless opted in (`LARP_AIM_SENS=on` selects `0.60`).
+const DEFAULT_AIM_SENS: f32 = 1.0;
+const OPT_IN_AIM_SENS: f32 = 0.60;
+const MIN_AIM_SENS: f32 = 0.10;
+const MAX_AIM_SENS: f32 = 1.00;
+static AIM_SENS_BITS: AtomicU32 = AtomicU32::new(DEFAULT_AIM_SENS.to_bits());
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static WHEEL_INVERT: AtomicBool = AtomicBool::new(false);
 /// PC linear mouse look (`mouse_linear_look`, `LARP_MOUSE_LINEAR_LOOK` / `DARNER_MOUSE_LINEAR_LOOK`, default ON).
@@ -1608,12 +1616,49 @@ fn key_held(keys: &[KeyState], vk: u8) -> bool {
     }
 }
 
+fn aim_gain(value: Option<f32>) -> f32 {
+    value
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(DEFAULT_AIM_SENS)
+        .clamp(MIN_AIM_SENS, MAX_AIM_SENS)
+}
+
+fn parse_aim_sens(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "" | "0" | "off" | "false" | "no" | "default" => Some(DEFAULT_AIM_SENS),
+        "1" | "on" | "true" | "yes" => Some(OPT_IN_AIM_SENS),
+        _ => trimmed
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(MIN_AIM_SENS, MAX_AIM_SENS)),
+    }
+}
+
+fn is_shift_vk(vk: u8) -> bool {
+    matches!(vk, 0x10 | 0xA0 | 0xA1)
+}
+
+/// Resolves stationary `Shift+Ctrl` Focus chord when `LEFT_STICK` is bound to
+/// `Shift` (`W14E-1`, `76-kestrel-next` `13eff4d`): keeps standalone stationary
+/// `Shift` suppressed while emitting `LEFT_STICK | RIGHT_STICK` when paired
+/// with `RIGHT_STICK`. Default `Shift = A` sprint bindings never defer.
+fn resolve_stick_chord(buttons: u32, deferred_shift_ls: bool) -> u32 {
+    if deferred_shift_ls && (buttons & RIGHT_STICK) != 0 {
+        buttons | LEFT_STICK
+    } else {
+        buttons
+    }
+}
+
 struct LiveStore {
     path: PathBuf,
     raw_text: String,
     entries: HashMap<String, String>,
     bindings: Arc<Bindings>,
     sens: f32,
+    aim_sens: f32,
     invert_y: bool,
     wheel_invert: bool,
     linear_look: bool,
@@ -1927,6 +1972,7 @@ fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 
 fn sync_atomics(s: &LiveStore) {
     SENS_BITS.store(s.sens.to_bits(), Ordering::Relaxed);
+    AIM_SENS_BITS.store(s.aim_sens.to_bits(), Ordering::Relaxed);
     INVERT_Y.store(s.invert_y, Ordering::Relaxed);
     WHEEL_INVERT.store(s.wheel_invert, Ordering::Relaxed);
     LINEAR_LOOK.store(s.linear_look, Ordering::Relaxed);
@@ -1952,6 +1998,10 @@ fn store() -> &'static Mutex<LiveStore> {
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.05)
             .unwrap_or(1.0);
+        let mut aim_sens = std::env::var("LARP_AIM_SENS")
+            .ok()
+            .and_then(|s| parse_aim_sens(&s))
+            .unwrap_or(DEFAULT_AIM_SENS);
         let mut invert_y = std::env::var("LARP_MOUSE_INVERT_Y")
             .or_else(|_| std::env::var("DARNER_MOUSE_INVERT_Y"))
             .is_ok_and(|v| v.trim() == "1");
@@ -2037,6 +2087,9 @@ fn store() -> &'static Mutex<LiveStore> {
                 sens = v;
             }
         }
+        if let Some(v) = custom.get("aim_sensitivity").and_then(|s| parse_aim_sens(s)) {
+            aim_sens = v;
+        }
         if let Some(v) = custom.get("invert_y") {
             invert_y = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
         }
@@ -2084,6 +2137,7 @@ fn store() -> &'static Mutex<LiveStore> {
         let bindings = Arc::new(build_bindings(&custom));
         tracing::info!(
             sensitivity = sens,
+            aim_sensitivity = aim_sens,
             invert_y,
             wheel_invert = wheel_inv,
             binds = bindings.buttons.len(),
@@ -2096,6 +2150,7 @@ fn store() -> &'static Mutex<LiveStore> {
             entries: custom,
             bindings,
             sens,
+            aim_sens,
             invert_y,
             wheel_invert: wheel_inv,
             linear_look,
@@ -2458,6 +2513,7 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
         s.raw_text = text;
         s.entries = parse_ini_text(&s.raw_text);
         s.sens = 1.0;
+        s.aim_sens = DEFAULT_AIM_SENS;
         s.invert_y = false;
         s.wheel_invert = false;
         s.linear_look = true;
@@ -2483,6 +2539,7 @@ pub(crate) fn reset_standard_fps() -> Result<PathBuf, String> {
         s.raw_text = text;
         s.entries = parse_ini_text(&s.raw_text);
         s.sens = 1.0;
+        s.aim_sens = DEFAULT_AIM_SENS;
         s.invert_y = false;
         s.wheel_invert = false;
         s.linear_look = true;
@@ -2630,6 +2687,26 @@ pub(super) fn clear_latched_input() {
 pub fn look_sensitivity() -> f32 {
     let _ = load_config();
     f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.01)
+}
+
+/// Optional on-foot right-click aim sensitivity multiplier (`0.10..=1.00`,
+/// default `1.0` unless opted in via `aim_sensitivity` or `LARP_AIM_SENS`).
+/// Never baked into [`SENS_BITS`], so focus loss cannot distort look speed.
+#[allow(dead_code)]
+pub(crate) fn aim_sensitivity() -> f32 {
+    let _ = load_config();
+    aim_gain(Some(f32::from_bits(AIM_SENS_BITS.load(Ordering::Relaxed))))
+}
+
+#[allow(dead_code)]
+pub(crate) fn set_aim_sensitivity(v: f32) -> Result<PathBuf, String> {
+    let clamped = aim_gain(Some(v));
+    mutate_and_save(|s| {
+        s.aim_sens = clamped;
+        let val = format!("{clamped:.2}");
+        s.entries.insert("aim_sensitivity".to_owned(), val.clone());
+        s.raw_text = upsert_ini_key(&s.raw_text, "aim_sensitivity", &[], &val);
+    })
 }
 
 /// Vehicle camera auto-center mode (`vehicle_auto_center`, `LARP_VEHICLE_AUTO_CENTER`).
@@ -2927,6 +3004,12 @@ pub fn handle_window_message(
         RIM_TYPEMOUSE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+    // Focus-scoped Chinese IME bypass runs before `!mnk_enabled()` so pad users
+    // on Chinese Windows also get direct English input while focused (`W14E-1`).
+    if super::english_input::handle(hwnd, message, wparam) {
+        return true;
+    }
 
     // Record the Win32 extended-key bit (Numpad vs Enter / nav cluster, `02-larpcity de8a18c8`).
     super::host::keyboard_message(message, wparam, lparam);
@@ -4388,6 +4471,11 @@ fn eval_buttons_latched(
         && !cinematic
         && !ui_or_wheel
         && cfg.handbrake_vk != 0;
+    let moving = bound_vk_held(keys, mb, cfg.move_up)
+        || bound_vk_held(keys, mb, cfg.move_down)
+        || bound_vk_held(keys, mb, cfg.move_left)
+        || bound_vk_held(keys, mb, cfg.move_right);
+    let mut deferred_shift_ls = false;
     let mut buttons = cfg
         .buttons
         .iter()
@@ -4401,7 +4489,15 @@ fn eval_buttons_latched(
                 && !(radio_active && cfg.radio_vks.contains(&vk))
                 && bound_vk_held(keys, mb, vk)
         })
-        .fold(0u32, |all, &(_, bit)| all | bit);
+        .fold(0u32, |all, &(vk, bit)| {
+            if !driving && seat != Seat::AircraftPilot && bit == LEFT_STICK && is_shift_vk(vk) && !moving {
+                deferred_shift_ls = true;
+                all
+            } else {
+                all | bit
+            }
+        });
+    buttons = resolve_stick_chord(buttons, deferred_shift_ls);
     if in_vehicle {
         if any_bound_vk_held(keys, mb, &cfg.horn_vks)
             || any_bound_vk_held(keys, mb, &cfg.nitrous_vks)
@@ -4889,7 +4985,19 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let (dx_i, dy_i) = take_raw_motion();
     let dx = dx_i as f32;
     let dy = dy_i as f32;
-    let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.01);
+    let base_sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.01);
+    let aim_active = seat == Seat::None
+        && !ui_or_wheel
+        && !minigame_active
+        && !tab_wheel_open
+        && !veh_menu
+        && left_trigger > 0.5
+        && (mb & MB_RIGHT) != 0;
+    let sens = if aim_active {
+        base_sens * aim_gain(Some(f32::from_bits(AIM_SENS_BITS.load(Ordering::Relaxed))))
+    } else {
+        base_sens
+    };
     let invert_y = INVERT_Y.load(Ordering::Relaxed);
     // With the direct camera (LARP_MOUSE_CAMERA=direct) live, the mouse turns the camera
     // itself (`mousehook`), not the stick; in menus, the map, the weapon wheel, minigames,
@@ -5634,5 +5742,48 @@ mod tests {
         let defaults = build_bindings(&HashMap::new());
         assert_eq!(defaults.map_vks, vec![b'M']);
         assert!(!defaults.buttons.contains(&(b'M', MENU)));
+    }
+
+    #[test]
+    fn w14e_1_focus_chord_and_aim_sensitivity_preserve_defaults() {
+        let both = LEFT_STICK | RIGHT_STICK;
+        // Custom `crouch=Shift` + `look_behind=Ctrl` (with `sprint` moved off `Shift`)
+        // resolves the stationary Focus chord cleanly without firing standalone LS.
+        let custom = build_bindings(&parse_ini_text("crouch=Shift\nlook_behind=Ctrl\nsprint=G\n"));
+        for shift in [0xA0u8, 0xA1] {
+            for ctrl in [0xA2u8, 0xA3] {
+                assert_eq!(
+                    eval_buttons(&custom, &[ks(shift), ks(ctrl)], 0, Seat::None, false, false, false) & both,
+                    both
+                );
+                assert_eq!(
+                    eval_buttons(&custom, &[ks(shift)], 0, Seat::None, false, false, false),
+                    0
+                );
+                assert_eq!(
+                    eval_buttons(&custom, &[ks(shift), ks(b'W')], 0, Seat::None, false, false, false) & LEFT_STICK,
+                    LEFT_STICK
+                );
+            }
+        }
+        // Default `Shift = A` sprint layout stays untouched.
+        let def = default_bindings();
+        assert_eq!(
+            eval_buttons(&def, &[ks(0xA0)], 0, Seat::None, false, false, false),
+            A
+        );
+        // Optional aim sensitivity preserves stock `1.0` by default and clamps cleanly.
+        assert_eq!(DEFAULT_AIM_SENS, 1.0);
+        assert_eq!(parse_aim_sens("default"), Some(1.0));
+        assert_eq!(parse_aim_sens("off"), Some(1.0));
+        assert_eq!(parse_aim_sens("on"), Some(OPT_IN_AIM_SENS));
+        assert_eq!(parse_aim_sens("1"), Some(0.60));
+        assert_eq!(parse_aim_sens("0.60"), Some(0.60));
+        assert_eq!(parse_aim_sens("0.01"), Some(MIN_AIM_SENS));
+        assert_eq!(parse_aim_sens("2.5"), Some(MAX_AIM_SENS));
+        assert_eq!(aim_gain(Some(f32::NAN)), 1.0);
+        assert_eq!(aim_gain(None), 1.0);
+        assert_eq!(resolve_stick_chord(RIGHT_STICK, true), both);
+        assert_eq!(resolve_stick_chord(0, true), 0);
     }
 }
