@@ -193,31 +193,116 @@ impl LineDir {
     }
 }
 
-/// Kill switch `LARP_LINE_DIR=1|0` (default ON; `=0` forces fallback to `LINE.lock()`).
+/// Mode cache folding `LARP_LINE_DIR` (default ON) and `LARP_LINE_EBR` (default OFF)
+/// into one relaxed byte load on the hot path:
+/// - `0`: uninitialized
+/// - `1`: disabled (all queries fall back to `LINE.lock()`)
+/// - `2`: direct-mapped [`LineDir`] (`LARP_LINE_DIR=1`, default)
+/// - `3`: lock-free 2-level 48-bit [`EbrPageDir`] (`LARP_LINE_EBR=1`)
+const DIR_MODE_OFF: u8 = 1;
+const DIR_MODE_LINE: u8 = 2;
+const DIR_MODE_EBR: u8 = 3;
+
 static ENABLED_CACHE: AtomicU8 = AtomicU8::new(0);
+
+fn parse_dir_mode(line_dir_raw: Option<&str>, line_ebr_raw: Option<&str>) -> u8 {
+    let ebr_on = matches!(
+        line_ebr_raw.map(str::trim),
+        Some(v)
+            if v == "1"
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("yes")
+    );
+    if ebr_on {
+        return DIR_MODE_EBR;
+    }
+    let line_off = matches!(
+        line_dir_raw.map(str::trim),
+        Some("0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO")
+    );
+    if line_off { DIR_MODE_OFF } else { DIR_MODE_LINE }
+}
+
+#[inline(always)]
+fn dir_mode() -> u8 {
+    let m = ENABLED_CACHE.load(Ordering::Relaxed);
+    if m != 0 { m } else { init_enabled() }
+}
 
 #[inline(always)]
 pub(crate) fn enabled() -> bool {
-    match ENABLED_CACHE.load(Ordering::Relaxed) {
-        2 => true,
-        1 => false,
-        _ => init_enabled(),
-    }
+    dir_mode() >= DIR_MODE_LINE
+}
+
+#[inline(always)]
+#[allow(dead_code)]
+pub(crate) fn ebr_enabled() -> bool {
+    dir_mode() == DIR_MODE_EBR
 }
 
 #[cold]
 #[inline(never)]
-fn init_enabled() -> bool {
-    let on = !matches!(
-        std::env::var("LARP_LINE_DIR").ok().as_deref().map(str::trim),
-        Some("0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO")
+fn init_enabled() -> u8 {
+    let line_dir_raw = std::env::var("LARP_LINE_DIR").ok();
+    let line_ebr_raw = std::env::var("LARP_LINE_EBR").ok();
+    let mode = parse_dir_mode(line_dir_raw.as_deref(), line_ebr_raw.as_deref());
+    ENABLED_CACHE.store(mode, Ordering::Relaxed);
+    tracing::info!(
+        mode = match mode {
+            DIR_MODE_EBR => "ebr",
+            DIR_MODE_LINE => "line_dir",
+            _ => "off",
+        },
+        "line_dir: lock-free 64 KiB page-epoch directory (LARP_LINE_DIR / LARP_LINE_EBR)"
     );
-    ENABLED_CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-    tracing::info!(on, "line_dir: lock-free 64 KiB page-epoch directory (LARP_LINE_DIR)");
-    on
+    mode
 }
 
 static GLOBAL: OnceLock<LineDir> = OnceLock::new();
+
+struct EbrLineDir {
+    dir: EbrPageDir<()>,
+    next_entry_id: AtomicU64,
+}
+
+impl EbrLineDir {
+    fn new() -> Self {
+        Self {
+            dir: EbrPageDir::new(),
+            next_entry_id: AtomicU64::new(1),
+        }
+    }
+
+    #[inline]
+    fn publish_ranges(
+        &self,
+        write_epoch: u64,
+        ranges: impl IntoIterator<Item = (usize, usize)>,
+    ) {
+        let next_id = &self.next_entry_id;
+        self.dir.publish_write_ranges(write_epoch, ranges, (), || {
+            next_id.fetch_add(1, Ordering::Relaxed)
+        });
+    }
+
+    #[inline]
+    fn mark_landed(&self, safe_write_epoch: u64) {
+        self.dir.mark_landed(safe_write_epoch);
+    }
+
+    #[inline]
+    fn may_overlap(&self, from: usize, to: usize) -> bool {
+        self.dir.may_overlap(from, to)
+    }
+
+    #[inline]
+    fn may_overlap_pinned(&self, guard: &EbrGuard<'_>, from: usize, to: usize) -> bool {
+        self.dir.may_overlap_pinned(guard, from, to)
+    }
+}
+
+static GLOBAL_EBR: OnceLock<EbrLineDir> = OnceLock::new();
 
 #[inline]
 fn global() -> &'static LineDir {
@@ -225,23 +310,75 @@ fn global() -> &'static LineDir {
 }
 
 #[inline]
+fn global_ebr() -> &'static EbrLineDir {
+    GLOBAL_EBR.get_or_init(EbrLineDir::new)
+}
+
+/// Optional hoisted read guard amortizing the single EBR `SeqCst` pin fence
+/// across batched overlap queries (`late_blocked`, `plan_card_order`).
+/// Zero-cost (`None`, no fence, no alloc) when `LARP_LINE_EBR=0`.
+pub(crate) struct LinePin(Option<EbrGuard<'static>>);
+
+impl LinePin {
+    #[inline(always)]
+    pub(crate) fn may_overlap(&self, from: usize, to: usize) -> bool {
+        if from >= to {
+            return false;
+        }
+        match (&self.0, dir_mode()) {
+            (Some(guard), DIR_MODE_EBR) => match GLOBAL_EBR.get() {
+                Some(dir) => dir.may_overlap_pinned(guard, from, to),
+                None => false,
+            },
+            (None, DIR_MODE_EBR) => match GLOBAL_EBR.get() {
+                Some(dir) => dir.may_overlap(from, to),
+                None => false,
+            },
+            (_, DIR_MODE_LINE) => match GLOBAL.get() {
+                Some(dir) => dir.may_overlap(from, to),
+                None => false,
+            },
+            _ => true,
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) fn pin() -> LinePin {
+    if dir_mode() == DIR_MODE_EBR
+        && let Some(dir) = GLOBAL_EBR.get()
+    {
+        return LinePin(Some(dir.dir.pin()));
+    }
+    LinePin(None)
+}
+
+#[inline]
 pub(crate) fn publish_ranges(
     write_epoch: u64,
     ranges: impl IntoIterator<Item = (usize, usize)>,
 ) {
-    if !enabled() {
-        return;
+    match dir_mode() {
+        DIR_MODE_EBR => global_ebr().publish_ranges(write_epoch, ranges),
+        DIR_MODE_LINE => global().publish_ranges(write_epoch, ranges),
+        _ => {}
     }
-    global().publish_ranges(write_epoch, ranges);
 }
 
 #[inline]
 pub(crate) fn mark_landed(safe_write_epoch: u64) {
-    if !enabled() {
-        return;
-    }
-    if let Some(dir) = GLOBAL.get() {
-        dir.mark_landed(safe_write_epoch);
+    match dir_mode() {
+        DIR_MODE_EBR => {
+            if let Some(dir) = GLOBAL_EBR.get() {
+                dir.mark_landed(safe_write_epoch);
+            }
+        }
+        DIR_MODE_LINE => {
+            if let Some(dir) = GLOBAL.get() {
+                dir.mark_landed(safe_write_epoch);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -250,12 +387,29 @@ pub(crate) fn may_overlap(from: usize, to: usize) -> bool {
     if from >= to {
         return false;
     }
-    if !enabled() {
-        return true;
+    match dir_mode() {
+        DIR_MODE_EBR => match GLOBAL_EBR.get() {
+            Some(dir) => dir.may_overlap(from, to),
+            None => false,
+        },
+        DIR_MODE_LINE => match GLOBAL.get() {
+            Some(dir) => dir.may_overlap(from, to),
+            None => false,
+        },
+        _ => true,
     }
-    match GLOBAL.get() {
-        Some(dir) => dir.may_overlap(from, to),
-        None => false,
+}
+
+/// Opportunistically reclaims retired `EbrPageDir` buckets when `LARP_LINE_EBR=1`.
+/// Single relaxed byte load returning `0` when `LARP_LINE_EBR=0`.
+#[inline(always)]
+pub(crate) fn try_reclaim() -> usize {
+    if ENABLED_CACHE.load(Ordering::Relaxed) != DIR_MODE_EBR {
+        return 0;
+    }
+    match GLOBAL_EBR.get() {
+        Some(dir) => dir.dir.try_reclaim(),
+        None => 0,
     }
 }
 
@@ -265,6 +419,11 @@ pub(crate) fn stats() -> LineDirStats {
         Some(dir) => dir.stats(),
         None => LineDirStats { fast_hits: 0, fallbacks: 0, publishes: 0, landings: 0 },
     }
+}
+
+#[allow(dead_code)]
+pub(crate) fn ebr_stats() -> Option<EbrPageDirStats> {
+    GLOBAL_EBR.get().map(|d| d.dir.stats())
 }
 
 // ---------------------------------------------------------------------------
@@ -810,6 +969,7 @@ impl<T: Clone + Send + Sync + 'static> EbrPageDir<T> {
 
     /// Publishes an ephemeral `LINE` write-flight range auto-expiring on `mark_landed`.
     #[inline]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn publish_write_flight(
         &self,
         id: u64,
@@ -822,6 +982,55 @@ impl<T: Clone + Send + Sync + 'static> EbrPageDir<T> {
             return;
         }
         self.insert_range(id, write_epoch, PageEntryKind::WriteFlight, from, to, payload);
+    }
+
+    /// Publishes multiple write-flight ranges for one `write_epoch` under a single
+    /// `write_lock` acquisition, allocating a distinct entry `id` per range so
+    /// multiple sub-page ranges sharing one 64 KiB page never overwrite each other.
+    pub(crate) fn publish_write_ranges(
+        &self,
+        write_epoch: u64,
+        ranges: impl IntoIterator<Item = (usize, usize)>,
+        payload: T,
+        mut next_id: impl FnMut() -> u64,
+    ) -> bool {
+        if write_epoch == 0 {
+            return false;
+        }
+        let mut published = false;
+        let _w = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let completed = self.completed_epoch.0.load(Ordering::Acquire);
+        for (from, to) in ranges {
+            if from >= to {
+                continue;
+            }
+            let first_page = from >> PAGE_SHIFT;
+            let last_page = (to - 1) >> PAGE_SHIFT;
+            let count = last_page - first_page + 1;
+            let entry = PageEntry {
+                id: next_id(),
+                epoch: write_epoch,
+                from,
+                to,
+                kind: PageEntryKind::WriteFlight,
+                payload: payload.clone(),
+            };
+            if !page_is_direct(last_page) || count > MAX_DIRECT_WRITE_PAGES {
+                self.upsert_bucket_locked(&self.overflow.0, entry, completed);
+            } else {
+                for page in first_page..=last_page {
+                    let l2 = self.ensure_l2_locked(page >> L2_BITS);
+                    // SAFETY: `l2` remains allocated for the lifetime of `self`.
+                    let slot = unsafe { &(*l2).slots[page & L2_MASK] };
+                    self.upsert_bucket_locked(slot, entry.clone(), completed);
+                }
+            }
+            published = true;
+        }
+        if published {
+            self.stats.0[EBR_STAT_PUBLISHES].fetch_add(1, Ordering::Relaxed);
+        }
+        published
     }
 
     /// Publishes or updates a persistent `ShadowDir` mapping (`epoch = 0`).
@@ -1570,5 +1779,49 @@ mod tests {
         dir.mark_landed(u64::MAX - 1);
         let _ = dir.force_reclaim();
         assert_eq!(dir.pending_retired(), 0);
+    }
+
+    #[test]
+    fn parse_dir_mode_defaults_line_dir_and_gates_ebr() {
+        assert_eq!(parse_dir_mode(None, None), DIR_MODE_LINE);
+        assert_eq!(parse_dir_mode(Some("0"), None), DIR_MODE_OFF);
+        assert_eq!(parse_dir_mode(Some("0"), Some("0")), DIR_MODE_OFF);
+        assert_eq!(parse_dir_mode(Some("1"), Some("0")), DIR_MODE_LINE);
+        assert_eq!(parse_dir_mode(None, Some("1")), DIR_MODE_EBR);
+        assert_eq!(parse_dir_mode(Some("0"), Some("1")), DIR_MODE_EBR);
+        assert_eq!(parse_dir_mode(Some("1"), Some("true")), DIR_MODE_EBR);
+    }
+
+    #[test]
+    fn ebr_line_dir_multi_subpage_same_epoch_and_exact_overflow() {
+        let dir = EbrLineDir::new();
+        let page_base = 0x7FF0_0020_0000usize;
+        let huge_base = 0x0024_0000_0000usize;
+        let huge_end = huge_base + (300 << 20);
+        // Two disjoint sub-page ranges inside the SAME 64 KiB page under the SAME write_epoch,
+        // plus a >256 MiB span that must NOT poison unrelated pages.
+        dir.publish_ranges(
+            7,
+            [
+                (page_base + 0x100, page_base + 0x200),
+                (page_base + 0x800, page_base + 0x900),
+                (huge_base, huge_end),
+            ],
+        );
+        let guard = dir.dir.pin();
+        assert!(dir.may_overlap_pinned(&guard, page_base + 0x100, page_base + 0x180));
+        assert!(dir.may_overlap_pinned(&guard, page_base + 0x800, page_base + 0x840));
+        assert!(!dir.may_overlap_pinned(&guard, page_base + 0x300, page_base + 0x400));
+        assert!(dir.may_overlap_pinned(&guard, huge_base + (128 << 20), huge_base + (128 << 20) + 64));
+        // Disjoint page outside the >256 MiB overflow span passes lock-free!
+        assert!(!dir.may_overlap_pinned(&guard, 0x0050_0000_0000, 0x0050_0000_0100));
+        drop(guard);
+
+        dir.mark_landed(6);
+        assert!(dir.may_overlap(page_base + 0x100, page_base + 0x180));
+        dir.mark_landed(7);
+        assert!(!dir.may_overlap(page_base + 0x100, page_base + 0x180));
+        assert!(!dir.may_overlap(page_base + 0x800, page_base + 0x840));
+        assert!(!dir.may_overlap(huge_base + (128 << 20), huge_base + (128 << 20) + 64));
     }
 }
