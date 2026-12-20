@@ -261,6 +261,7 @@ unsafe fn restore_code_bytes(target: usize, orig: &[u8]) {
 pub fn install(blake3_hex: &str, base: usize) {
     install_record_pools(blake3_hex, base);
     install_worker_pools(blake3_hex, base);
+    audit_recorder_cap_lift(blake3_hex, base);
 }
 
 fn install_record_pools(blake3_hex: &str, base: usize) {
@@ -586,6 +587,204 @@ fn install_worker_pools(blake3_hex: &str, base: usize) {
     spawn_worker_pool_telemetry();
 }
 
+// ---------------------------------------------------------------------------
+// V6-E6 Pillar 3: Retail 1.0.2.1 12-slot recorder cap binary xref audit
+// (`LARP_RECORDER_CAP_LIFT=0|1`, default `0`, fail-closed).
+//
+// Exhaustive static scan of `game_scarlett_master.exe` (ImageBase `0x140000000`,
+// `.text` `0x1000..0x5f40966`, `.data` `0x67e2000..0xabce398`) proved:
+//
+// 1. `0x1475E7EB8` (RVA `0x75E_7EB8`, `.data` BSS, `u16` slot-allocator bitmask,
+//    stock `0x0FFF` = 12 slots `0..=11`) has **EXACTLY 4** RIP-relative xrefs:
+//      - `0x14247116E` (init): `66 c7 05 41 6d 17 05 ff 0f` (`mov word [rip+0x5176d41], 0x0FFF`)
+//      - `0x1424751CE` (free): `66 f0 09 05 e0 2c 17 05`    (`lock or word [rip+0x5172ce0], ax`)
+//      - `0x145EB21B0` (read): `66 8b 15 01 5d 73 01`       (`mov dx, word [rip+0x1735d01]`)
+//      - `0x145EB21C7` (CAS):  `66 f0 44 0f b1 0d ea 5c 73 01` (`lock cmpxchg word [rip+0x1735cea], r9w`)
+//    (`0x145EB21B0` uses `blsi` + `lzcnt` to yield slot `0..=15` into `[rcx+0x12190]`;
+//     its single direct caller is `0x141B4D8F8`, `e8 b3 48 36 04`.)
+//
+// 2. `[obj + 0x12190]` is loaded at **473** `.text` sites and indexes **8 packed
+//    static `.data` BSS arrays** (NOT `0x14A943AC0`!):
+//      - `0x1475E7EC0` (`12 x 8 = 0x60` B, 2 refs: `0x142490D3D`, `0x144E6B09D`)
+//      - `0x1475E7F20` (`12 x 8 = 0x60` B, 2 refs: `0x142490D5A`, `0x144E6B0FD`)
+//        (bounded immediately by unrelated object `0x1475E7F80`!)
+//      - `0x149AB3B80` (`12 x 4 = 0x30` B, 92 exact RIP-rel refs)
+//      - `0x149AB3BB0` (`12 x 4 = 0x30` B, 81 exact RIP-rel refs)
+//      - `0x149AB3BE0` (`12 x 4 = 0x30` B, 80 exact RIP-rel refs)
+//      - `0x149AB3C10` (`12 x 4 = 0x30` B, 78 exact RIP-rel refs)
+//        (331 refs total across `0x149AB3B80..0x149AB3C40`!)
+//      - `0x1475E8F34` (stride 4, 5 exact RIP-rel refs)
+//      - `0x1475E8F80` (stride 4, 5 exact RIP-rel refs)
+//
+// 3. `0x14A943AC0` (RVA `0xA94_3AC0`, `.data` BSS, **8-byte heap pointer**, NOT
+//    a 12-slot static array): 137 exact RIP-relative refs = 136 reads + **1 write**
+//    at `0x141F76882` (`48 89 05 37 d2 9c 08`), dynamically allocated with size
+//    `u16 [0x14A943AB8] * 8` (`0x141F76858` writes count; 3,339 bounds-checks read it).
+//
+// Because widening `0x0FFF -> 0xFFFF` alone would immediately overflow the packed
+// 12-slot BSS arrays at `0x1475E7EC0`, `0x1475E7F20`, and `0x149AB3B80..0x149AB3C10`
+// on slot index `>= 12`, `LARP_RECORDER_CAP_LIFT=1` **verifies all 8 core signatures
+// and fails closed** until a coordinated pre-`subrender` `move_data` table relocates
+// all 345 static-array RIP-relative sites together.
+// ---------------------------------------------------------------------------
+
+const RECORDER_CAP_LIFT_ENV: &str = "LARP_RECORDER_CAP_LIFT";
+const RECORDER_SAFE_CAP: usize = 10;
+const RECORDER_MIN_CPUS_FOR_LIFT: usize = 16;
+const CTX_MASK16_STATIC_ARRAYS: usize = 8;
+const CTX_MASK16_STATIC_ARRAY_XREFS: usize = 2 + 2 + 92 + 81 + 80 + 78 + 5 + 5;
+
+#[derive(Clone, Copy, Debug)]
+struct SigSite {
+    name: &'static str,
+    rva: usize,
+    bytes: &'static [u8],
+}
+
+/// All 4 exact RIP-relative instructions touching `0x1475E7EB8` (`ctx_mask16`).
+const CTX_MASK16_SITES: [SigSite; 4] = [
+    SigSite {
+        name: "ctx_mask16_init_0fff",
+        rva: 0x247_116E,
+        bytes: &[0x66, 0xC7, 0x05, 0x41, 0x6D, 0x17, 0x05, 0xFF, 0x0F],
+    },
+    SigSite {
+        name: "ctx_mask16_free_lock_or",
+        rva: 0x247_51CE,
+        bytes: &[0x66, 0xF0, 0x09, 0x05, 0xE0, 0x2C, 0x17, 0x05],
+    },
+    SigSite {
+        name: "ctx_mask16_alloc_read",
+        rva: 0x5EB_21B0,
+        bytes: &[0x66, 0x8B, 0x15, 0x01, 0x5D, 0x73, 0x01],
+    },
+    SigSite {
+        name: "ctx_mask16_alloc_cas",
+        rva: 0x5EB_21C4,
+        bytes: &[0x66, 0xF0, 0x44, 0x0F, 0xB1, 0x0D, 0xEA, 0x5C, 0x73, 0x01],
+    },
+];
+
+/// All 4 exact RIP-relative `lea` instructions touching `0x1475E7EC0` and `0x1475E7F20`.
+const CTX_PTR_TABLE_SITES: [SigSite; 4] = [
+    SigSite {
+        name: "ctx_ptr_a_dtor",
+        rva: 0x249_0D3D,
+        bytes: &[0x48, 0x8D, 0x1D, 0x7C, 0x71, 0x15, 0x05],
+    },
+    SigSite {
+        name: "ctx_ptr_a_alloc",
+        rva: 0x4E6_B09D,
+        bytes: &[0x48, 0x8D, 0x3D, 0x1C, 0xCE, 0x77, 0x02],
+    },
+    SigSite {
+        name: "ctx_ptr_b_dtor",
+        rva: 0x249_0D5A,
+        bytes: &[0x48, 0x8D, 0x0D, 0xBF, 0x71, 0x15, 0x05],
+    },
+    SigSite {
+        name: "ctx_ptr_b_alloc",
+        rva: 0x4E6_B0FD,
+        bytes: &[0x48, 0x8D, 0x15, 0x1C, 0xCE, 0x77, 0x02],
+    },
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiftDecision {
+    Disabled,
+    BelowCpuThreshold { usable_cpus: usize },
+    SignatureMismatch { site: &'static str, rva: usize },
+    FailClosedUnrelocatedArrays { target_cap: usize, array_count: usize, total_xrefs: usize },
+}
+
+fn parse_recorder_cap_lift(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Target lifted recorder ceiling for high-core hosts once all packed 12-slot
+/// BSS arrays are relocated (`14..=16` on 16C/32T Zen 5 X3D, `10` below 16 CPUs).
+fn lifted_recorder_target(usable_cpus: usize) -> usize {
+    if usable_cpus < RECORDER_MIN_CPUS_FOR_LIFT {
+        RECORDER_SAFE_CAP
+    } else if usable_cpus >= 32 {
+        15
+    } else {
+        14
+    }
+}
+
+fn verify_ctx_sites(mut read: impl FnMut(usize, &mut [u8]) -> bool) -> Result<(), SigSite> {
+    let mut buf = [0u8; 16];
+    for site in CTX_MASK16_SITES.iter().chain(CTX_PTR_TABLE_SITES.iter()).copied() {
+        let slot = &mut buf[..site.bytes.len()];
+        if !read(site.rva, slot) || slot != site.bytes {
+            return Err(site);
+        }
+    }
+    Ok(())
+}
+
+fn evaluate_recorder_cap_lift(
+    requested: bool,
+    usable_cpus: usize,
+    read: impl FnMut(usize, &mut [u8]) -> bool,
+) -> LiftDecision {
+    if !requested {
+        return LiftDecision::Disabled;
+    }
+    if usable_cpus < RECORDER_MIN_CPUS_FOR_LIFT {
+        return LiftDecision::BelowCpuThreshold { usable_cpus };
+    }
+    if let Err(site) = verify_ctx_sites(read) {
+        return LiftDecision::SignatureMismatch { site: site.name, rva: site.rva };
+    }
+    LiftDecision::FailClosedUnrelocatedArrays {
+        target_cap: lifted_recorder_target(usable_cpus),
+        array_count: CTX_MASK16_STATIC_ARRAYS,
+        total_xrefs: CTX_MASK16_STATIC_ARRAY_XREFS,
+    }
+}
+
+fn audit_recorder_cap_lift(blake3_hex: &str, base: usize) {
+    if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
+        return;
+    }
+    let requested = parse_recorder_cap_lift(std::env::var(RECORDER_CAP_LIFT_ENV).ok().as_deref());
+    if !requested {
+        return;
+    }
+    let usable = larp_hle::cpus::usable();
+    let decision = evaluate_recorder_cap_lift(requested, usable, |rva, buf| {
+        read_process_bytes(base.wrapping_add(rva), buf)
+    });
+    match decision {
+        LiftDecision::Disabled => {}
+        LiftDecision::BelowCpuThreshold { usable_cpus } => tracing::info!(
+            usable_cpus,
+            min_cpus = RECORDER_MIN_CPUS_FOR_LIFT,
+            "poolfix: {RECORDER_CAP_LIFT_ENV}=1 kept at {RECORDER_SAFE_CAP} recorders (< 16 usable CPUs)"
+        ),
+        LiftDecision::SignatureMismatch { site, rva } => tracing::warn!(
+            site,
+            rva = format_args!("{rva:#x}"),
+            "poolfix: {RECORDER_CAP_LIFT_ENV}=1 byte signature mismatch; fail-closed at {RECORDER_SAFE_CAP} recorders"
+        ),
+        LiftDecision::FailClosedUnrelocatedArrays { target_cap, array_count, total_xrefs } => {
+            tracing::warn!(
+                usable_cpus = usable,
+                target_cap,
+                array_count,
+                total_xrefs,
+                "poolfix: {RECORDER_CAP_LIFT_ENV}=1 verified all 8 ctx_mask16/ptr_table signatures \
+                 but stayed fail-closed at {RECORDER_SAFE_CAP} recorders: 0x1475E7EC0/F20 (4 refs), \
+                 0x149AB3B80..0x149AB3C10 (331 refs), and 0x1475E8F34/F80 (10 refs) are packed \
+                 12-slot static .data BSS arrays requiring pre-subrender move_data relocation \
+                 (0x14A943AC0 is a separate heap pointer sized by u16 [0x14A943AB8] * 8)"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -709,5 +908,60 @@ mod tests {
             let rel = i32::from_le_bytes(call[1..5].try_into().unwrap());
             assert_eq!((spec.call_rva as i64 + 5 + rel as i64) as usize, WORKER_LOOKUP_RVA);
         }
+    }
+
+    #[test]
+    fn recorder_cap_lift_verifies_exact_sigs_and_fails_closed() {
+        assert!(!parse_recorder_cap_lift(None));
+        assert!(!parse_recorder_cap_lift(Some("0")));
+        assert!(!parse_recorder_cap_lift(Some("off")));
+        assert!(parse_recorder_cap_lift(Some("1")));
+        assert!(parse_recorder_cap_lift(Some("on")));
+        assert_eq!(lifted_recorder_target(8), 10);
+        assert_eq!(lifted_recorder_target(16), 14);
+        assert_eq!(lifted_recorder_target(32), 15);
+
+        let good_read = |rva: usize, out: &mut [u8]| -> bool {
+            for site in CTX_MASK16_SITES.iter().chain(CTX_PTR_TABLE_SITES.iter()) {
+                if site.rva == rva && out.len() == site.bytes.len() {
+                    out.copy_from_slice(site.bytes);
+                    return true;
+                }
+            }
+            false
+        };
+
+        assert_eq!(evaluate_recorder_cap_lift(false, 32, good_read), LiftDecision::Disabled);
+        assert_eq!(
+            evaluate_recorder_cap_lift(true, 12, good_read),
+            LiftDecision::BelowCpuThreshold { usable_cpus: 12 }
+        );
+        assert_eq!(
+            evaluate_recorder_cap_lift(true, 32, good_read),
+            LiftDecision::FailClosedUnrelocatedArrays {
+                target_cap: 15,
+                array_count: 8,
+                total_xrefs: 345,
+            }
+        );
+
+        // Tampering a single byte on any verified site must reject immediately.
+        let tampered_read = |rva: usize, out: &mut [u8]| -> bool {
+            if !good_read(rva, out) {
+                return false;
+            }
+            if rva == 0x247_116E {
+                out[8] = 0xFF;
+            }
+            true
+        };
+        assert_eq!(
+            evaluate_recorder_cap_lift(true, 32, tampered_read),
+            LiftDecision::SignatureMismatch {
+                site: "ctx_mask16_init_0fff",
+                rva: 0x247_116E,
+            }
+        );
+        assert_eq!(CTX_MASK16_STATIC_ARRAY_XREFS, 345);
     }
 }
