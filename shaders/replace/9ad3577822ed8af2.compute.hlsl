@@ -2680,7 +2680,7 @@ void comp_main()
                     precise float _3718 = mad(0.20000000298023223876953125f, _3679, _3675) + _3695;
                     float _3719 = mad((_3700 == 0.0f) ? 0.0f : _3705, _3697, _3718);
                     uint _3720 = WaveReadLaneAt(_3715, firstbitlow(_3680.x));
-                    uint _3727 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                    uint _3727 = WaveGetLaneIndex();
                     uint64_t _3729 = uint64_t(_3720) << 8ull;
                     uint _3733 = uint(_3729) | 48u;
                     uint _3738 = min(((_3733 >> 16u) | ((uint(_3729 >> 32ull) & 255u) << 16u)), 2097151u);
@@ -7430,7 +7430,7 @@ void comp_main()
                     uint64_t _22187 = uint64_t(_22181) << 8ull;
                     float _22191 = mad((_22180 == 0.0f) ? 0.0f : _22182, _22167, _22169);
                     uint _22192 = uint(_22187) | 48u;
-                    uint _22198 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                    uint _22198 = WaveGetLaneIndex();
                     uint _22203 = min(((_22192 >> 16u) | ((uint(_22187 >> 32ull) & 255u) << 16u)), 2097151u);
                     uint _22206 = min((_22203 << 3u), 2147483584u) >> 2u;
                     float2 _22213 = asfloat(uint2(0u, 0u));

@@ -1089,16 +1089,7 @@ void comp_main()
                                     if (_1147)
                                     {
                                         uint _1171 = _shared_rq.CommittedStatus();
-                                        float _1173 = _shared_rq.CommittedRayT();
-#ifndef LARP_COMMITTED_GUARD
-                                        bool _1174 = _shared_rq.CommittedTriangleFrontFace();
-                                        float2 _1175 = _shared_rq.CommittedTriangleBarycentrics();
-                                        float2 _1177 = _shared_rq.CommittedTriangleBarycentrics();
-                                        uint _1179 = _shared_rq.CommittedInstanceContributionToHitGroupIndex();
-                                        uint _1180 = _shared_rq.CommittedInstanceIndex();
-                                        uint _1181 = _shared_rq.CommittedGeometryIndex();
-                                        uint _1183 = _shared_rq.CommittedPrimitiveIndex();
-#else /* LARP_COMMITTED_GUARD */
+                                        float _1173 = 0.0f;
                                         bool _1174 = false;
                                         float2 _1175 = float2(0.0f, 0.0f);
                                         float2 _1177 = float2(0.0f, 0.0f);
@@ -1108,6 +1099,7 @@ void comp_main()
                                         uint _1183 = 0u;
                                         [branch] if (_1171 == 1u)
                                         {
+                                            _1173 = _shared_rq.CommittedRayT();
                                             _1174 = _shared_rq.CommittedTriangleFrontFace();
                                             _1175 = _shared_rq.CommittedTriangleBarycentrics();
                                             _1177 = _shared_rq.CommittedTriangleBarycentrics();
@@ -1116,7 +1108,6 @@ void comp_main()
                                             _1181 = _shared_rq.CommittedGeometryIndex();
                                             _1183 = _shared_rq.CommittedPrimitiveIndex();
                                         }
-#endif /* LARP_COMMITTED_GUARD */
                                         _1184 = _1171 == 1u;
                                         _1185 = _1173;
                                         _1186 = _1174;
@@ -1464,7 +1455,11 @@ void comp_main()
                                 if (_1445)
                                 {
                                     uint _1478 = _shared_rq.CommittedStatus();
-                                    float _1480 = _shared_rq.CommittedRayT();
+                                    float _1480 = 0.0f;
+                                    [branch] if (_1478 == 1u)
+                                    {
+                                        _1480 = _shared_rq.CommittedRayT();
+                                    }
                                     _1481 = _1478 == 1u;
                                     _1482 = _1480;
                                 }
@@ -1636,7 +1631,11 @@ void comp_main()
                                     if (_1635)
                                     {
                                         uint _1646 = _shared_rq.CommittedStatus();
-                                        float _1648 = _shared_rq.CommittedRayT();
+                                        float _1648 = 0.0f;
+                                        [branch] if (_1646 == 1u)
+                                        {
+                                            _1648 = _shared_rq.CommittedRayT();
+                                        }
                                         _1649 = _1646 == 1u;
                                         _1650 = _1648;
                                     }
@@ -2821,49 +2820,21 @@ void comp_main()
     uint slot_T5_100 = table_lists.Load<uint>(((_78 + 256u) >> 5u) << 2u);
     uint view_T5_100 = min(slot_T5_100, NULL_SLOT);
     uint shift_T5_100 = view_shifts.Load<uint>((min((min(slot_T5_100, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0);
-    uint _3108;
-    uint _3105 = 0u;
-    uint _3107 = 1u;
-    bool _3109;
-    for (;;)
+    // Each physical wave contributes one partial count per valid bin.
+    // Only the final sum is consumed. The previous atomic value is unused.
+    [branch] if (_3081)
     {
-        _3109 = 0u != _3107;
-        if (_3109)
+        uint peers = WaveMatch(_3080).x;
+        if (firstbitlow(peers) == WaveGetLaneIndex())
         {
-            uint _3110 = WaveReadLaneFirst(_3080);
-            bool _3111 = _3110 == _3080;
-            if (!(_3081 ? (!_3111) : true))
-            {
-                bool _3114 = _3081 && _3111;
-                uint _3116 = WaveActiveSum(uint(_3114));
-                if (firstbitlow(WaveActiveBallot(_3114).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
-                {
-                    uint _3128 = _3110 * 4u;
-                    uint _3142 = _3128 + shift_T5_100;
-                    uint _3151;
+            uint _3128 = _3080 * 4u;
+            uint _3142 = _3128 + shift_T5_100;
+            uint _3151;
 #ifdef LARP_COMMITTED_GUARD
-                    intel_table_atomic_add(view_T5_100, (min(((_3142 < shift_T5_100) ? _3128 : _3142), 2147483584u) >> 2u) * 4 + 0, _3116, _3151);
+            intel_table_atomic_add(view_T5_100, (min(((_3142 < shift_T5_100) ? _3128 : _3142), 2147483584u) >> 2u) * 4 + 0, countbits(peers), _3151);
 #else
-                    heap_RWByteAddressBuffer(view_T5_100).InterlockedAdd((min(((_3142 < shift_T5_100) ? _3128 : _3142), 2147483584u) >> 2u) * 4 + 0, _3116, _3151);
+            heap_RWByteAddressBuffer(view_T5_100).InterlockedAdd((min(((_3142 < shift_T5_100) ? _3128 : _3142), 2147483584u) >> 2u) * 4 + 0, countbits(peers), _3151);
 #endif
-                }
-            }
-            _3108 = 1u ^ uint(_3111);
-        }
-        else
-        {
-            _3108 = 0u;
-        }
-        uint _3106 = _3105 + 1u;
-        if ((countbits(WaveActiveBallot(0u != _3108).x) != 0u) && (_3106 < 4096u))
-        {
-            _3105 = _3106;
-            _3107 = _3108;
-            continue;
-        }
-        else
-        {
-            break;
         }
     }
 }

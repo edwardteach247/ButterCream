@@ -290,7 +290,16 @@ static uint sB_200;
 static uint sB_220;
 static uint sB_240;
 static uint sB_260;
-void views_init()
+void classification_views_init()
+{
+    cB_2c0 = cbv(tbl_b(0x2c0u));
+    sB_100 = min(tbl_b(0x100u), NULL_SLOT);
+    sB_160 = min(tbl_b(0x160u), NULL_SLOT);
+    sB_240 = min(tbl_b(0x240u), NULL_SLOT);
+    sB_260 = min(tbl_b(0x260u), NULL_SLOT);
+}
+
+void water_views_init()
 {
     rA_0 = raw(tbl_a(0x0u));
     rA_20 = raw(tbl_a(0x20u));
@@ -309,7 +318,6 @@ void views_init()
     cA_9e0 = cbv(tbl_a(0x9e0u));
     cB_280 = cbv(tbl_b(0x280u));
     cB_2a0 = cbv(tbl_b(0x2a0u));
-    cB_2c0 = cbv(tbl_b(0x2c0u));
     cB_2e0 = cbv(tbl_b(0x2e0u));
     sA_c0 = min(tbl_a(0xc0u), NULL_SLOT);
     sA_2c0 = min(tbl_a(0x2c0u), NULL_SLOT);
@@ -334,36 +342,41 @@ void views_init()
     sB_80 = min(tbl_b(0x80u), NULL_SLOT);
     sB_a0 = min(tbl_b(0xa0u), NULL_SLOT);
     sB_e0 = min(tbl_b(0xe0u), NULL_SLOT);
-    sB_100 = min(tbl_b(0x100u), NULL_SLOT);
     sB_120 = min(tbl_b(0x120u), NULL_SLOT);
     sB_140 = min(tbl_b(0x140u), NULL_SLOT);
-    sB_160 = min(tbl_b(0x160u), NULL_SLOT);
     sB_180 = min(tbl_b(0x180u), NULL_SLOT);
     sB_1c0 = min(tbl_b(0x1c0u), NULL_SLOT);
     sB_1e0 = min(tbl_b(0x1e0u), NULL_SLOT);
     sB_200 = min(tbl_b(0x200u), NULL_SLOT);
     sB_220 = min(tbl_b(0x220u), NULL_SLOT);
-    sB_240 = min(tbl_b(0x240u), NULL_SLOT);
-    sB_260 = min(tbl_b(0x260u), NULL_SLOT);
 }
 
 // ---- group memory ----
-// g_lds: the console's LDS dwords 0 (the greatest key) and 1 (the least key).
 // g_meet: the meetings through which a wave-wide value of the console's wave of 64 is made from the host
 // waves' own: each host wave writes its parts into its own dwords, one barrier, every thread reads them all.
 // The two sets alternate, so a meeting's dwords are written again only after the next meeting's barrier,
 // which every thread passes after its reads: no barrier after the reads. Every meeting is called by every
 // thread of the group, in the same order.
-groupshared uint g_lds[2];
-static const uint MAX_WAVES = 16u;                                // 64 threads, waves of 4 lanes or more
-groupshared uint g_meet[2][MAX_WAVES][8];
+// [WaveSize(32)] and 64 threads give exactly two wave contributions.
+static const uint wave_n = 2u;
+groupshared uint g_meet[2][wave_n][8];
 groupshared uint g_count;
 static uint wave_id;          // the host wave's index in the group
-static uint wave_n;           // host waves in the group
 static uint meet_set;         // the set of g_meet the next meeting uses
 
 void meet_put(uint k, uint v) { if (WaveIsFirstLane()) g_meet[meet_set][wave_id][k] = v; }
 uint meet_get(uint w, uint k) { return g_meet[meet_set][w][k]; }
+
+// Both copy decisions must be uniform across the group, including the
+// threads outside the image that still participate in quad operations.
+uint group_copies(bool a, bool b)
+{
+    meet_put(0u, WaveActiveBitOr((a ? 1u : 0u) | (b ? 2u : 0u)));
+    GroupMemoryBarrierWithGroupSync();
+    uint mask = meet_get(0u, 0u) | meet_get(1u, 0u);
+    meet_set ^= 1u;
+    return mask;
+}
 
 bool group_any(bool b)
 {
@@ -470,7 +483,7 @@ struct Setup
     bool fog, f3c, fc8, f1c4, f88, casc3, f3c3, f778;
 };
 
-Setup setup(uint lx, uint ly, uint3 gid)
+Setup setup(uint px, uint py, float2 uv, float4 g160, float4 g100)
 {
     Setup k;
     Cbv b2c0 = cB_2c0;
@@ -479,16 +492,10 @@ Setup setup(uint lx, uint ly, uint3 gid)
     Raw a1e0 = rA_1e0;
     Cbv a980 = cA_980;
 
-    k.px = (gid.x << 3u) + lx;                                    // 0x2c
-    k.py = (gid.y << 3u) + ly;                                    // 0x3c
-    P float fx0 = float(k.px) + 0.5f;                             // 0x8c, 0xa0
-    P float fy0 = float(k.py) + 0.5f;
-    k.u = fx0 * cbv_f(b2c0, 0x18u);                               // 0xa8 v_mul_f32
-    k.v = fy0 * cbv_f(b2c0, 0x1cu);                               // 0xac
-    Texture2D<float4> t160 = ResourceDescriptorHeap[sB_160];
-    Texture2D<float4> t100 = ResourceDescriptorHeap[sB_100];
-    float4 g160 = t160.GatherRed(samp_a, float2(k.u, k.v));      // 0xbc v10..v13
-    float4 g100 = t100.GatherRed(samp_a, float2(k.u, k.v));      // 0xc4 v15..v18
+    k.px = px;
+    k.py = py;
+    k.u = uv.x;
+    k.v = uv.y;
     P float m14 = fmax_c(fmax_c(fmax_c(g160.x, g160.y), g160.z), g160.w);   // 0xd0, 0xe4
 
     // 0x1d8-0x290: the least of the four depths (0 taken as 1) and its texel's offset.
@@ -1989,20 +1996,12 @@ void store_slices(int lo, int top, float3 sumS, float3 sumT, float count, uint f
 // group calls it, `inc` says whether the thread is one of the copy's lanes.
 void run_copy(bool inc, uint lx, uint ly)
 {
-    if (!group_any(inc)) return;                                  // s_cbranch_execz before each copy
-
-    // 0x1c0-0x1d4, 0x3f8-0x410: LDS dword 1 keeps the least (f16 near distance, y, x) of the copy's lanes,
-    // dword 0 the greatest (f16 far distance, y, x); both start from their identities (by_hash's values).
-    if (lx == 0u && ly == 0u) { g_lds[0] = 0u; g_lds[1] = 0xffffffffu; }
-    GroupMemoryBarrierWithGroupSync();
+    // Keep both coordinates in the key to preserve ties, including signed
+    // zero and NaN payloads in the high 16 bits. Only copy members vote.
     uint key = (ly << 8u) | lx;                                   // 0x3bc
-    if (inc) {
-        InterlockedMin(g_lds[1], (f16_bits(K.z21) << 16u) | key); // 0x3f8
-        InterlockedMax(g_lds[0], (f16_bits(K.dist) << 16u) | key);// 0x400
-    }
-    GroupMemoryBarrierWithGroupSync();
-    uint kmax = g_lds[0], kmin = g_lds[1];                        // 0x40c
-    // LDS is written again only by the next copy, after that copy's first meeting.
+    uint2 keys = group_min_max(inc, (f16_bits(K.z21) << 16u) | key,
+                                   (f16_bits(K.dist) << 16u) | key);
+    uint kmin = keys.x, kmax = keys.y;
     bool go = inc && K.go;                                        // the lanes that march
     bool chosen = go && lx == (kmax & 0xffu) && ly == ((kmax >> 8u) & 0xffu);   // 0x448, 0x450, 0x480
     bool first = go && lx == (kmin & 0xffu) && ly == ((kmin >> 8u) & 0xffu);   // 0x458, 0x460, 0x484
@@ -2608,22 +2607,21 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     uint first = 0u;
     if (WaveIsFirstLane()) InterlockedAdd(g_count, 1u, first);
     wave_id = WaveReadLaneFirst(first);
-    wave_n = (64u + WaveGetLaneCount() - 1u) / WaveGetLaneCount();
     meet_set = 0u;
-    views_init();
+    classification_views_init();
 
     // 0x0-0x1b0: the pixel, its depths, and which copy takes it.
     Cbv b2c0 = cB_2c0;
     uint px = (gid.x << 3u) + lx, py = (gid.y << 3u) + ly;
     uint w = uint(cbv_f(b2c0, 0x10u)), h = uint(cbv_f(b2c0, 0x14u));   // 0x54, 0x58
     bool live = !(w <= px || h <= py);                            // 0x5c-0x74
-    K = setup(lx, ly, gid);
+    P float2 uv = (float2(px, py) + 0.5f) * float2(cbv_f(b2c0, 0x18u), cbv_f(b2c0, 0x1cu));
+    Texture2D<float4> t160 = ResourceDescriptorHeap[sB_160];
+    Texture2D<float4> t100 = ResourceDescriptorHeap[sB_100];
+    float4 g160 = t160.GatherRed(samp_a, uv);
+    float4 g100 = t100.GatherRed(samp_a, uv);
     bool copy1 = false, copy2 = false;
     if (live) {
-        Texture2D<float4> t160 = ResourceDescriptorHeap[sB_160];
-        Texture2D<float4> t100 = ResourceDescriptorHeap[sB_100];
-        float4 g160 = t160.GatherRed(samp_a, float2(K.u, K.v));   // 0xbc
-        float4 g100 = t100.GatherRed(samp_a, float2(K.u, K.v));   // 0xc4
         P float m14 = fmax_c(fmax_c(fmax_c(g160.x, g160.y), g160.z), g160.w);
         P float m19 = fmax_c(fmax_c(fmax_c(g100.x, g100.y), g100.z), g100.w);
         if (!(m14 > m19)) {                                       // 0xec v_cmpx_ngt
@@ -2639,6 +2637,12 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
             copy2 = !dry160;
         }
     }
-    run_copy(copy1, lx, ly);                                      // 0x1b4-0x570c
-    run_copy(copy2, lx, ly);                                      // 0x571c-0xab40
+    // Dry pixels have already written their outputs. Mixed tiles still
+    // run setup in all lanes so quad reads see the same neighbors.
+    uint copies = group_copies(copy1, copy2);
+    [branch] if (copies == 0u) return;
+    water_views_init();
+    K = setup(px, py, uv, g160, g100);
+    if ((copies & 1u) != 0u) run_copy(copy1, lx, ly);             // 0x1b4-0x570c
+    if ((copies & 2u) != 0u) run_copy(copy2, lx, ly);             // 0x571c-0xab40
 }

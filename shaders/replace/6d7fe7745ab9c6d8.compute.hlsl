@@ -1018,7 +1018,7 @@ void comp_main()
                                         float _12659 = _780 + _914;
                                         uint _12660 = asuint(_12659);
                                         uint _12674 = uint((uint64_t(_205) | (uint64_t(_206 & 65535u) << 32ull)) >> 8ull);
-                                        uint _12675 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u;
+                                        uint _12675 = WaveGetLaneIndex() << 2u;
                                         uint _12681;
                                         uint _13053;
                                         uint _12683;
@@ -2901,7 +2901,7 @@ void comp_main()
                                             uint _17083 = asuint(asfloat((1u)));
                                             float _17092 = asfloat(_16865) + asfloat(_16866);
                                             uint _17093 = asuint(_17092);
-                                            uint _17095 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u;
+                                            uint _17095 = WaveGetLaneIndex() << 2u;
                                             bool _17096 = 4294967295u == _16863;
                                             uint64_t _17101 = (uint64_t(_207) | (uint64_t(_212 & 65535u) << 32ull)) >> 8ull;
                                             uint _17102 = uint(_17101);
@@ -5711,7 +5711,7 @@ void comp_main()
                                         uint _1164 = asuint(_1163);
                                         bool _1166 = 4294967295u == _857;
                                         uint _1175 = uint((uint64_t(_205) | (uint64_t(_206 & 65535u) << 32ull)) >> 8ull);
-                                        uint _1176 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u;
+                                        uint _1176 = WaveGetLaneIndex() << 2u;
                                         uint _1183;
                                         uint _1564;
                                         uint _1186;
@@ -7559,7 +7559,7 @@ void comp_main()
                                             uint _5494 = asuint(asfloat((1u)));
                                             float _5503 = asfloat(_5283) + asfloat(_5282);
                                             uint _5504 = asuint(_5503);
-                                            uint _5506 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u;
+                                            uint _5506 = WaveGetLaneIndex() << 2u;
                                             bool _5507 = 4294967295u == _5274;
                                             uint64_t _5512 = (uint64_t(_207) | (uint64_t(_212 & 65535u) << 32ull)) >> 8ull;
                                             uint _5513 = uint(_5512);
@@ -10747,7 +10747,8 @@ void comp_main()
                                             uint tl_204_32 = _50.Load<uint>(((((_204 + 32u) >> 5u) << 2u) >> 2u) * 4 + 0);
                                             uint s_204_32 = min(tl_204_32, NULL_SLOT);
                                             ByteAddressBuffer h_srv_raw_204_32 = heap_srv_raw(s_204_32);
-                                            h_uav_raw_171_416.Store<uint>(shifted_by(sh_171_416, (_25855 >> 2u) * 4 + 0), asuint(asfloat(h_srv_raw_204_32.Load<uint>((((_25822 * 68u) + 24u) >> 2u) * 4 + 0))));
+                                            uint sh_204_32 = view_shifts.Load<uint>(min(s_204_32, 2097151u) * 4);
+                                            h_uav_raw_171_416.Store<uint>(shifted_by(sh_171_416, (_25855 >> 2u) * 4 + 0), asuint(asfloat(h_srv_raw_204_32.Load<uint>(shifted_by(sh_204_32, (((_25822 * 68u) + 24u) >> 2u) * 4 + 0)))));
                                             h_uav_raw_171_416.Store<uint>(shifted_by(sh_171_416, ((_25855 + 4u) >> 2u) * 4 + 0), asuint(cbv_row(cb_204_4128, cbo_204_4128, 48u)).z);
                                         }
                                     }
@@ -11269,7 +11270,7 @@ void comp_main()
                                             uint _26345 = asuint(_26342.x);
                                             uint _26355 = min((_213 + _26345), NULL_SLOT);
                                             uint _26364 = asuint(asfloat((1u)));
-                                            uint _26372 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u;
+                                            uint _26372 = WaveGetLaneIndex() << 2u;
                                             uint _26378;
                                             uint _26731;
                                             uint _26380;

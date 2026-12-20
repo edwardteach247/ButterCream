@@ -516,7 +516,10 @@ void comp_main()
                             {
                             }
                             rq1_hit = _shared_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-                            rq1_t = _shared_rq.CommittedRayT();
+                            [branch] if (rq1_hit)
+                            {
+                                rq1_t = _shared_rq.CommittedRayT();
+                            }
                         }
                         _3898 = rq1_hit ? 1u : 0u;
                         _3899 = 0u;
@@ -604,7 +607,7 @@ void comp_main()
                         float _4023 = (_3981 == 0.0f) ? 0.0f : _4021;
                         float _4024 = (-2.0f) * _3981;
                         float _4025 = _4024 + 3.0f;
-                        uint _4034 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                        uint _4034 = WaveGetLaneIndex();
                         float _4035 = (-5.0f) * _4023;
                         float _4039 = mad(-4096.0f, _674, mad(_3962, _3939, _795));
                         float _4041 = mad(-4096.0f, _671, mad(_3962, _3925, _791));
@@ -966,7 +969,10 @@ void comp_main()
                                             }
                                         }
                                         rq3_hit = _shared_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-                                        rq3_t = _shared_rq.CommittedRayT();
+                                        [branch] if (rq3_hit)
+                                        {
+                                            rq3_t = _shared_rq.CommittedRayT();
+                                        }
                                     }
                                     _10666 = rq3_hit ? asuint(rq3_t) : _7493;
                                     _10667 = rq3_hit ? 1u : 0u;

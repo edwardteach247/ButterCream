@@ -982,7 +982,7 @@ void comp_main()
                                             uint _16031 = asuint(_16030);
                                             precise float _16032 = _838 + _1012;
                                             precise float _16033 = _840 + _1014;
-                                            uint _16040 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                                            uint _16040 = WaveGetLaneIndex();
                                             precise float _16041 = 1.0f / _828;
                                             uint _16042 = asuint(_16041);
                                             precise float _16043 = 1.0f / _832;
@@ -2777,7 +2777,7 @@ void comp_main()
                                             uint _21522 = asuint(_21519.x);
                                             uint _21532 = min((_211 + _21522), NULL_SLOT);
                                             uint _21541 = asuint(asfloat((1u)));
-                                            uint _21548 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                                            uint _21548 = WaveGetLaneIndex();
                                             precise float _21550 = asfloat(_21319) + asfloat(_21326);
                                             precise float _21552 = asfloat(_21321) + asfloat(_21322);
                                             precise float _21554 = asfloat(_21320) + asfloat(_21334);
@@ -5561,7 +5561,7 @@ void comp_main()
                                             uint _1290 = asuint(_1289);
                                             bool _1291 = 4294967295u == _923;
                                             precise float _1292 = _840 + _1014;
-                                            uint _1299 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                                            uint _1299 = WaveGetLaneIndex();
                                             precise float _1300 = 1.0f / _828;
                                             uint _1301 = asuint(_1300);
                                             precise float _1302 = 1.0f / _832;
@@ -7275,7 +7275,7 @@ void comp_main()
                                             uint _6645 = asuint(_6642.x);
                                             uint _6655 = min((_211 + _6645), NULL_SLOT);
                                             uint _6664 = asuint(asfloat((1u)));
-                                            uint _6671 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                                            uint _6671 = WaveGetLaneIndex();
                                             precise float _6673 = asfloat(_6443) + asfloat(_6450);
                                             precise float _6675 = asfloat(_6445) + asfloat(_6446);
                                             precise float _6677 = asfloat(_6444) + asfloat(_6458);
@@ -11039,7 +11039,7 @@ void comp_main()
                                             {
                                                 precise float _33402 = 1.0f / _836;
                                                 uint _33403 = asuint(_33402);
-                                                uint _33410 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                                                uint _33410 = WaveGetLaneIndex();
                                                 precise float _33411 = 1.0f / _828;
                                                 uint _33412 = asuint(_33411);
                                                 precise float _33413 = 1.0f / _832;
@@ -11820,101 +11820,48 @@ void comp_main()
         _37522 = 65535u;
     }
     uint _37526 = min((((_169 + 352u) >> 5u) << 2u), 2147483584u);
-    uint _37530;
-    uint _37527 = 0u;
-    uint _37529 = 1u;
-    bool _37531;
-    for (;;)
+    // Wave32. Elect the lowest active lane for each valid bin. The old count returned by each atomic is unused.
     {
-        _37531 = 0u != _37529;
-        if (_37531)
+        uint _37532 = _37522;
+        [branch] if (_37532 != 65535u)
         {
-            uint _37532 = WaveReadLaneFirst(_37522);
-            bool _37533 = 65535u != _37522;
-            bool _37534 = _37532 == _37522;
-            if (!(_37533 ? (!_37534) : true))
+            uint peers = WaveMatch(_37532).x;
+            if (firstbitlow(peers) == WaveGetLaneIndex())
             {
-                bool _37537 = _37533 && _37534;
-                uint _37539 = WaveActiveSum(uint(_37537));
-                if (firstbitlow(WaveActiveBallot(_37537).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
-                {
-                    uint _37551 = _37532 * 4u;
-                    uint _37556 = asuint(asfloat(table_lists.Load<uint>((_37526 >> 2u) * 4 + 0)));
-                    uint _37564 = asuint(asfloat(view_shifts.Load<uint>((min((min(_37556, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                    uint _37565 = _37551 + _37564;
-                    uint _37573;
+                uint _37539 = countbits(peers);
+                uint _37551 = _37532 * 4u;
+                uint _37556 = asuint(asfloat(table_lists.Load<uint>((_37526 >> 2u) * 4 + 0)));
+                uint _37564 = asuint(asfloat(view_shifts.Load<uint>((min((min(_37556, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+                uint _37565 = _37551 + _37564;
+                uint _37573;
 #ifdef LARP_COMMITTED_GUARD
-                    intel_table_atomic_add(min(_37556, NULL_SLOT), (min(((_37565 < _37564) ? _37551 : _37565), 2147483584u) >> 2u) * 4 + 0, _37539, _37573);
+                intel_table_atomic_add(min(_37556, NULL_SLOT), (min(((_37565 < _37564) ? _37551 : _37565), 2147483584u) >> 2u) * 4 + 0, _37539, _37573);
 #else
-                    heap_RWByteAddressBuffer(min(_37556, NULL_SLOT)).InterlockedAdd((min(((_37565 < _37564) ? _37551 : _37565), 2147483584u) >> 2u) * 4 + 0, _37539, _37573);
+                heap_RWByteAddressBuffer(min(_37556, NULL_SLOT)).InterlockedAdd((min(((_37565 < _37564) ? _37551 : _37565), 2147483584u) >> 2u) * 4 + 0, _37539, _37573);
 #endif
-                }
             }
-            _37530 = 1u ^ uint(_37534);
-        }
-        else
-        {
-            _37530 = 0u;
-        }
-        uint _37528 = _37527 + 1u;
-        if ((countbits(WaveActiveBallot(0u != _37530).x) != 0u) && (_37528 < 4096u))
-        {
-            _37527 = _37528;
-            _37529 = _37530;
-            continue;
-        }
-        else
-        {
-            break;
         }
     }
     uint _37587 = min((((_169 + 480u) >> 5u) << 2u), 2147483584u);
-    uint _37591;
-    uint _37588 = 0u;
-    uint _37590 = 1u;
-    bool _37592;
-    for (;;)
     {
-        _37592 = 0u != _37590;
-        if (_37592)
+        uint _37593 = _37521;
+        [branch] if (_37593 != 65535u)
         {
-            uint _37593 = WaveReadLaneFirst(_37521);
-            bool _37594 = 65535u != _37521;
-            bool _37595 = _37593 == _37521;
-            if (!(_37594 ? (!_37595) : true))
+            uint peers = WaveMatch(_37593).x;
+            if (firstbitlow(peers) == WaveGetLaneIndex())
             {
-                bool _37598 = _37594 && _37595;
-                uint _37600 = WaveActiveSum(uint(_37598));
-                if (firstbitlow(WaveActiveBallot(_37598).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
-                {
-                    uint _37612 = _37593 * 4u;
-                    uint _37617 = asuint(asfloat(table_lists.Load<uint>((_37587 >> 2u) * 4 + 0)));
-                    uint _37625 = asuint(asfloat(view_shifts.Load<uint>((min((min(_37617, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                    uint _37626 = _37612 + _37625;
-                    uint _37634;
+                uint _37600 = countbits(peers);
+                uint _37612 = _37593 * 4u;
+                uint _37617 = asuint(asfloat(table_lists.Load<uint>((_37587 >> 2u) * 4 + 0)));
+                uint _37625 = asuint(asfloat(view_shifts.Load<uint>((min((min(_37617, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+                uint _37626 = _37612 + _37625;
+                uint _37634;
 #ifdef LARP_COMMITTED_GUARD
-                    intel_table_atomic_add(min(_37617, NULL_SLOT), (min(((_37626 < _37625) ? _37612 : _37626), 2147483584u) >> 2u) * 4 + 0, _37600, _37634);
+                intel_table_atomic_add(min(_37617, NULL_SLOT), (min(((_37626 < _37625) ? _37612 : _37626), 2147483584u) >> 2u) * 4 + 0, _37600, _37634);
 #else
-                    heap_RWByteAddressBuffer(min(_37617, NULL_SLOT)).InterlockedAdd((min(((_37626 < _37625) ? _37612 : _37626), 2147483584u) >> 2u) * 4 + 0, _37600, _37634);
+                heap_RWByteAddressBuffer(min(_37617, NULL_SLOT)).InterlockedAdd((min(((_37626 < _37625) ? _37612 : _37626), 2147483584u) >> 2u) * 4 + 0, _37600, _37634);
 #endif
-                }
             }
-            _37591 = 1u ^ uint(_37595);
-        }
-        else
-        {
-            _37591 = 0u;
-        }
-        uint _37589 = _37588 + 1u;
-        if ((countbits(WaveActiveBallot(0u != _37591).x) != 0u) && (_37589 < 4096u))
-        {
-            _37588 = _37589;
-            _37590 = _37591;
-            continue;
-        }
-        else
-        {
-            break;
         }
     }
 }

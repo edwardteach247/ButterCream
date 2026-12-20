@@ -772,7 +772,10 @@ void comp_main()
                                         }
                                     }
                                     rq2_hit = rq2.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-                                    rq2_t = rq2.CommittedRayT();
+                                    [branch] if (rq2_hit)
+                                    {
+                                        rq2_t = rq2.CommittedRayT();
+                                    }
                                 }
                                 _7816 = rq2_hit ? asuint(rq2_t) : _4637;
                                 _7817 = rq2_hit ? 1u : 0u;

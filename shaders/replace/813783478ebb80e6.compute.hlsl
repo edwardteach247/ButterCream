@@ -1429,7 +1429,7 @@ void comp_main()
     uint _231;
     uint _232;
     uint _233;
-    if (firstbitlow(WaveActiveBallot(true).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
+    if (firstbitlow(WaveActiveBallot(true).x) == WaveGetLaneIndex())
     {
         uint _151 = asuint(asfloat(table_lists.Load<uint>((min((((_101 + 448u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         bool _153 = (_151 >> 31u) != 0u;
@@ -3670,7 +3670,7 @@ void comp_main()
                             uint _3774 = min((_139 + _3764), NULL_SLOT);
                             uint _3784 = 1u;
                             precise float _3785 = _3720 * _3744;
-                            uint _3792 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                            uint _3792 = WaveGetLaneIndex();
                             uint _3793 = 516u | _3532;
                             precise float _3795 = _3720 * _3785;
                             precise float _3796 = 0.20000000298023223876953125f * _3746;
@@ -4720,7 +4720,7 @@ void comp_main()
                                     float _8743 = clamp(_8742, 0.0f, 1.0f);
                                     float _8744 = abs(_8569);
                                     uint _8746 = asuint(_8744);
-                                    uint _8759 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                                    uint _8759 = WaveGetLaneIndex();
                                     uint64_t _8768 = uint64_t(_8741) << 8ull;
                                     precise float _8772 = (-2.0f) * _8743;
                                     precise float _8773 = _8772 + 3.0f;
@@ -7256,7 +7256,7 @@ void comp_main()
                                         uint _16021 = 516u | _15782;
                                         precise float _16022 = 0.20000000298023223876953125f * _15981;
                                         precise float _16023 = _16022 + _15958;
-                                        uint _16030 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                                        uint _16030 = WaveGetLaneIndex();
                                         precise float _16031 = _16020 * (-5.0f);
                                         precise float _16032 = _16031 + 8.5f;
                                         precise float _16040 = _16023 + _16032;
@@ -8436,7 +8436,7 @@ void comp_main()
                                                 uint _21020 = 516u | _20786;
                                                 precise float _21021 = 0.20000000298023223876953125f * _20980;
                                                 precise float _21022 = _21021 + _20957;
-                                                uint _21029 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                                                uint _21029 = WaveGetLaneIndex();
                                                 precise float _21030 = _21019 * (-5.0f);
                                                 precise float _21031 = _21030 + 8.5f;
                                                 precise float _21039 = _21022 + _21031;
@@ -11531,7 +11531,7 @@ void comp_main()
                             uint _29567 = min((_139 + _29557), NULL_SLOT);
                             uint _29576 = 1u;
                             precise float _29577 = _29514 * _29537;
-                            uint _29584 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                            uint _29584 = WaveGetLaneIndex();
                             uint _29585 = 516u | _29334;
                             precise float _29586 = _29514 * _29577;
                             precise float _29587 = 0.20000000298023223876953125f * _29539;
@@ -12581,7 +12581,7 @@ void comp_main()
                                     float _34480 = clamp(_34479, 0.0f, 1.0f);
                                     float _34481 = abs(_34306);
                                     uint _34483 = asuint(_34481);
-                                    uint _34496 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                                    uint _34496 = WaveGetLaneIndex();
                                     uint64_t _34505 = uint64_t(_34478) << 8ull;
                                     precise float _34509 = (-2.0f) * _34480;
                                     precise float _34510 = _34509 + 3.0f;
@@ -15121,7 +15121,7 @@ void comp_main()
                                         uint _41758 = 516u | _41512;
                                         precise float _41759 = 0.20000000298023223876953125f * _41718;
                                         precise float _41760 = _41759 + _41688;
-                                        uint _41767 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                                        uint _41767 = WaveGetLaneIndex();
                                         precise float _41768 = _41757 * (-5.0f);
                                         precise float _41769 = _41768 + 8.5f;
                                         precise float _41770 = _41760 + _41769;
@@ -16275,7 +16275,7 @@ void comp_main()
                                                 uint _46759 = 516u | _46518;
                                                 precise float _46760 = 0.20000000298023223876953125f * _46719;
                                                 precise float _46761 = _46760 + _46689;
-                                                uint _46768 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                                                uint _46768 = WaveGetLaneIndex();
                                                 precise float _46769 = _46758 * (-5.0f);
                                                 precise float _46770 = _46769 + 8.5f;
                                                 precise float _46771 = _46761 + _46770;
@@ -19406,7 +19406,7 @@ void comp_main()
                         precise float _55263 = _55252 * (-5.0f);
                         precise float _55264 = _55263 + 8.5f;
                         precise float _55265 = _55261 + _55264;
-                        uint _55271 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                        uint _55271 = WaveGetLaneIndex();
                         bool _55272 = int(_55250) > int(0u);
                         precise float _55273 = ((((981668463u | _55191) & 2147483647u) == 0u) ? asfloat(981668463u & _55191) : max(0.001000000047497451305389404296875f, _55190)) + _55265;
                         uint _55274 = asuint(_55273);
@@ -20467,7 +20467,7 @@ void comp_main()
                                 precise float _60232 = _60221 * (-5.0f);
                                 precise float _60233 = _60232 + 8.5f;
                                 precise float _60234 = _60230 + _60233;
-                                uint _60240 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                                uint _60240 = WaveGetLaneIndex();
                                 bool _60241 = int(_60219) > int(0u);
                                 precise float _60242 = ((((981668463u | _60160) & 2147483647u) == 0u) ? asfloat(981668463u & _60160) : max(0.001000000047497451305389404296875f, _60159)) + _60234;
                                 uint4 _60248 = WaveActiveBallot(_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : _60241))));
@@ -22975,7 +22975,7 @@ void comp_main()
                                     uint _67428 = 516u | _67182;
                                     precise float _67429 = 0.20000000298023223876953125f * _67388;
                                     precise float _67430 = _67429 + _67357;
-                                    uint _67437 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                                    uint _67437 = WaveGetLaneIndex();
                                     precise float _67438 = _67427 * (-5.0f);
                                     precise float _67439 = _67438 + 8.5f;
                                     precise float _67440 = _67430 + _67439;
@@ -24113,7 +24113,7 @@ void comp_main()
                                             uint _72428 = 516u | _72187;
                                             precise float _72429 = 0.20000000298023223876953125f * _72388;
                                             precise float _72430 = _72429 + _72358;
-                                            uint _72437 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
+                                            uint _72437 = WaveGetLaneIndex();
                                             precise float _72438 = _72427 * (-5.0f);
                                             precise float _72439 = _72438 + 8.5f;
                                             precise float _72440 = _72430 + _72439;
