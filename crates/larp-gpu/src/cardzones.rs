@@ -1166,6 +1166,7 @@ pub(crate) fn report() {
         );
     }
     crate::framewaits::report(frames);
+    report_list_drain(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
     if !stood.is_empty() {
@@ -1415,8 +1416,84 @@ pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, 
     }))
 }
 
+/// Deferred command-list drain sub-timer (`70-fidelity` `Call::ListDrain`,
+/// strictly gated on `sums()`): `[calls, total_us, max_us]`.
+static LIST_DRAIN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Records elapsed microseconds spent draining deferred command lists inside
+/// `ExecuteCommandLists`. Zero overhead when `sums()` is false.
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn record_list_drain(us: u64) {
+    if !sums() {
+        return;
+    }
+    LIST_DRAIN[0].fetch_add(1, Ordering::Relaxed);
+    LIST_DRAIN[1].fetch_add(us, Ordering::Relaxed);
+    LIST_DRAIN[2].fetch_max(us, Ordering::Relaxed);
+}
+
+fn take_list_drain() -> (u64, u64, u64) {
+    (
+        LIST_DRAIN[0].swap(0, Ordering::Relaxed),
+        LIST_DRAIN[1].swap(0, Ordering::Relaxed),
+        LIST_DRAIN[2].swap(0, Ordering::Relaxed),
+    )
+}
+
+fn report_list_drain(frames: f64) {
+    let (calls, total_us, max_us) = take_list_drain();
+    if calls == 0 {
+        return;
+    }
+    tracing::info!(
+        "card times: deferred list drain (Call::ListDrain), per frame over {frames:.0} frames: \
+         {:.1} calls/f, {:.3} ms/f, longest {:.3} ms",
+        calls as f64 / frames,
+        total_us as f64 / 1000.0 / frames,
+        max_us as f64 / 1000.0,
+    );
+}
+
+/// Title-embedded shader names (`*_Wrapped`) discovered while `sums()` is active
+/// (`61-aura` `89ee642`, `WL-E3`). Never populated in normal Release runs.
+static SEEN_NAMES: std::sync::LazyLock<Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Extracts an embedded ASCII identifier ending in `_Wrapped` from a console shader container.
+fn extract_wrapped_name(container: &[u8]) -> Option<&str> {
+    const END: &[u8] = b"_Wrapped";
+    let end = container.windows(END.len()).position(|w| w == END)? + END.len();
+    let start = container[..end]
+        .iter()
+        .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+        .map_or(0, |i| i + 1);
+    let candidate = std::str::from_utf8(&container[start..end]).ok()?;
+    (candidate.len() > END.len()).then_some(candidate)
+}
+
+/// Notes a shader container's embedded `*_Wrapped` name when `sums()` is active.
+#[inline(always)]
+pub(crate) fn note_name(hash: &str, container: &[u8]) {
+    if !sums() {
+        return;
+    }
+    note_name_slow(hash, container);
+}
+
+#[cold]
+fn note_name_slow(hash: &str, container: &[u8]) {
+    if let Some(name) = extract_wrapped_name(container) {
+        SEEN_NAMES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(hash.to_owned(), name.to_owned());
+    }
+}
+
 /// A program's name in a mark: the name the names file gives its hash
 /// (`LARP_SHADER_NAMES`: a file of lines `hash<TAB>name`, read once),
+/// or the container's embedded `*_Wrapped` name when `sums()` is active,
 /// else its stage and hash. With the sums on, the stage and hash follow a
 /// name: the sums are read to find a program by.
 pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
@@ -1432,6 +1509,12 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
             })
             .collect()
     });
+    if sums()
+        && !names.contains_key(hash)
+        && let Some(name) = SEEN_NAMES.lock().unwrap_or_else(|e| e.into_inner()).get(hash).cloned()
+    {
+        return Cow::Owned(format!("{name} [{stage} {hash}]"));
+    }
     match names.get(hash) {
         Some(name) if sums() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
@@ -1577,5 +1660,26 @@ mod tests {
         let (cmp, cmp_between) = queue_kind_sums(&entries, true);
         assert!((cmp[1].0 - 2.0).abs() < 1e-6 && cmp[1].2 == 1);
         assert!((cmp_between - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn extract_wrapped_name_reads_embedded_shader_symbol() {
+        use super::extract_wrapped_name;
+        let bytes = b"\x00\x01garbage\x00CS_VolumetricFog_1234abcd_Wrapped\x00tail";
+        assert_eq!(extract_wrapped_name(bytes), Some("CS_VolumetricFog_1234abcd_Wrapped"));
+        assert_eq!(extract_wrapped_name(b"no marker here"), None);
+        assert_eq!(extract_wrapped_name(b"\x00_Wrapped\x00"), None);
+    }
+
+    #[test]
+    fn list_drain_counters_snapshot_and_reset() {
+        use super::{LIST_DRAIN, take_list_drain};
+        use std::sync::atomic::Ordering::Relaxed;
+        let _ = take_list_drain();
+        LIST_DRAIN[0].fetch_add(2, Relaxed);
+        LIST_DRAIN[1].fetch_add(750, Relaxed);
+        LIST_DRAIN[2].fetch_max(500, Relaxed);
+        assert_eq!(take_list_drain(), (2, 750, 500));
+        assert_eq!(take_list_drain(), (0, 0, 0));
     }
 }
