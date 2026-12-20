@@ -448,6 +448,27 @@ pub(crate) fn decide(whitelist: bool, at: Option<(u32, bool)>, poison: &DiscardP
     }
 }
 
+/// True for dual-plane DXGI depth+stencil formats (including typeless parents)
+/// where a single-plane discard/overwrite leaves the sibling plane undefined
+/// under Ampere HiZ/stencil compression.
+#[inline(always)]
+pub(crate) const fn is_depth_stencil_with_stencil(dxgi_fmt: u32) -> bool {
+    matches!(dxgi_fmt, 19 | 20 | 44 | 45)
+}
+
+/// True iff subresource selector `sub` (`[first_mip, num_mips, first_slice, num_slices,
+/// first_plane, num_planes]`) covers every plane of `dxgi_fmt`.
+#[inline(always)]
+pub(crate) const fn sub_covers_all_planes(dxgi_fmt: u32, sub: [u32; 6]) -> bool {
+    if !is_depth_stencil_with_stencil(dxgi_fmt) {
+        return true;
+    }
+    if sub[1] == 0 && sub[0] == u32::MAX {
+        return true;
+    }
+    sub[4] == 0 && sub[5] >= 2
+}
+
 /// Decides the discard action for a texture matching table row `at` (`None` = unlisted),
 /// combining `LARP_DISCARD_POISON`, `LARP_DISCARD_WHITELIST`, and opt-in
 /// `LARP_DAG_OVERWRITE_ELIDE` (`V5-D3`).
@@ -456,8 +477,36 @@ pub(crate) fn decide(whitelist: bool, at: Option<(u32, bool)>, poison: &DiscardP
 /// 1. `Poison` always wins when matched.
 /// 2. `Whitelist` skips PengVIn `need = 0` rows with zero clear color (`LARP_DISCARD_WHITELIST=1`).
 /// 3. Opt-in DAG full-RT overwrite elision (`dag_elide && dag_proven`) skips ONLY
-///    single-sample (`samples <= 1`), zero-clear-color (`!non_zero_clear`) acquisitions.
+///    single-sample (`samples <= 1`), zero-clear-color (`!non_zero_clear`),
+///    full-plane (`full_plane_coverage`) acquisitions.
 /// 4. Otherwise returns [`Act::Zero`], keeping Ampere DCC/HiZ fast-clear intact by default.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decide_with_dag_guarded(
+    whitelist: bool,
+    dag_elide: bool,
+    dag_proven: bool,
+    at: Option<(u32, bool)>,
+    poison: &DiscardPoison,
+    non_zero_clear: bool,
+    samples: u32,
+    full_plane_coverage: bool,
+) -> Act {
+    let base = decide(whitelist, at, poison, non_zero_clear);
+    if base == Act::Zero
+        && dag_elide
+        && dag_proven
+        && !non_zero_clear
+        && samples <= 1
+        && full_plane_coverage
+    {
+        Act::Skip
+    } else {
+        base
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline(always)]
 pub(crate) fn decide_with_dag(
     whitelist: bool,
@@ -468,12 +517,7 @@ pub(crate) fn decide_with_dag(
     non_zero_clear: bool,
     samples: u32,
 ) -> Act {
-    let base = decide(whitelist, at, poison, non_zero_clear);
-    if base == Act::Zero && dag_elide && dag_proven && !non_zero_clear && samples <= 1 {
-        Act::Skip
-    } else {
-        base
-    }
+    decide_with_dag_guarded(whitelist, dag_elide, dag_proven, at, poison, non_zero_clear, samples, true)
 }
 
 /// Number of consecutive verified full-RT overwrite DAG proofs with zero failures
@@ -830,10 +874,20 @@ impl TlsCache {
         poison: &DiscardPoison,
         non_zero_clear: bool,
         samples: u32,
+        full_plane_coverage: bool,
     ) -> (u64, Option<(u32, bool)>, Act) {
         let row = self.resolved.as_ref().and_then(|map| map.get(class).copied());
         let base = decide(whitelist, row, poison, non_zero_clear);
-        let act = decide_with_dag(whitelist, dag_elide, dag_proven, row, poison, non_zero_clear, samples);
+        let act = decide_with_dag_guarded(
+            whitelist,
+            dag_elide,
+            dag_proven,
+            row,
+            poison,
+            non_zero_clear,
+            samples,
+            full_plane_coverage,
+        );
         self.record_local(act, row.is_none(), base == Act::Zero && act == Act::Skip);
         (self.key, row, act)
     }
@@ -847,7 +901,7 @@ impl TlsCache {
         poison: &DiscardPoison,
         non_zero_clear: bool,
     ) -> (u64, Option<(u32, bool)>, Act) {
-        self.classify_cached_with_dag(class, whitelist, false, false, poison, non_zero_clear, 1)
+        self.classify_cached_with_dag(class, whitelist, false, false, poison, non_zero_clear, 1, true)
     }
 
     #[cfg(test)]
@@ -1038,6 +1092,14 @@ fn record_classify(
     entry.1 = entry.1.saturating_add(bytes);
 }
 
+/// Builds the [`Class`] signature for `host_tex` transitioning into `layout_after`.
+#[inline(always)]
+pub(crate) fn class_of(host_tex: &HostTexture, layout_after: u32) -> Class {
+    let (_, format, dimension, _, mips, _) = host_tex.desc_meta();
+    let (width, height, depth_or_array) = host_tex.desc_extent();
+    class_from_meta(format as u32, dimension, width, height, depth_or_array, mips, layout_after)
+}
+
 /// Classifies one aliased/discarded texture clear or zero-copy and records
 /// telemetry when `LARP_DISCARD_CLASSIFY=1` or `LARP_DISCARD_POISON` is active.
 /// Callers should gate on [`active`] so the default path pays 1 relaxed load.
@@ -1056,12 +1118,13 @@ pub(crate) fn classify_and_record(
     let (_, format, dimension, samples, mips, _) = host_tex.desc_meta();
     let (width, height, depth_or_array) = host_tex.desc_extent();
     let class = class_from_meta(format as u32, dimension, width, height, depth_or_array, mips, layout_after);
+    let full_plane_coverage = sub_covers_all_planes(format as u32, sub);
     let frame = crate::frame::current();
     thread_local! {
         static CACHE: RefCell<GlobalTlsCache> = const { RefCell::new(GlobalTlsCache(TlsCache::new())) };
     }
     let dag_elide = dag_overwrite_elide_enabled();
-    let dag_proven = dag_elide && is_dag_proven_overwrite(&class);
+    let dag_proven = dag_elide && full_plane_coverage && is_dag_proven_overwrite(&class);
     let eff_samples = samples.max(1);
     let (key, row, act) = CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
@@ -1077,6 +1140,7 @@ pub(crate) fn classify_and_record(
             &cfg.poison,
             non_zero_clear,
             eff_samples,
+            full_plane_coverage,
         )
     });
     if cfg.classify {
@@ -1482,10 +1546,17 @@ mod tests {
         assert_eq!(decide_with_dag(false, true, true, None, &DiscardPoison::None, false, 1), Act::Skip);
         assert_eq!(decide_with_dag(false, true, true, need_row, &DiscardPoison::None, false, 1), Act::Skip);
 
-        // Fail-closed guards: unproven, MSAA (samples > 1), non-zero clear, and Poison override.
+        // Fail-closed guards: unproven, MSAA (samples > 1), non-zero clear, partial DS plane, and Poison override.
         assert_eq!(decide_with_dag(false, true, false, None, &DiscardPoison::None, false, 1), Act::Zero);
         assert_eq!(decide_with_dag(false, true, true, None, &DiscardPoison::None, false, 4), Act::Zero);
         assert_eq!(decide_with_dag(false, true, true, None, &DiscardPoison::None, true, 1), Act::Zero);
+        assert_eq!(decide_with_dag_guarded(false, true, true, None, &DiscardPoison::None, false, 1, false), Act::Zero);
+        assert_eq!(decide_with_dag_guarded(false, true, true, None, &DiscardPoison::None, false, 1, true), Act::Skip);
+        assert!(!sub_covers_all_planes(45, [0, 1, 0, 1, 0, 1])); // D24S8 depth-only plane fails closed!
+        assert!(!sub_covers_all_planes(20, [0, 1, 0, 1, 1, 1])); // D32S8X24 stencil-only plane fails closed!
+        assert!(sub_covers_all_planes(45, [0, 1, 0, 1, 0, 2])); // D24S8 both planes!
+        assert!(sub_covers_all_planes(45, [u32::MAX, 0, 0, 0, 0, 0])); // ALL_SUBRESOURCES!
+        assert!(sub_covers_all_planes(28, [0, 1, 0, 1, 0, 1])); // Single-plane RGBA8!
         assert_eq!(decide_with_dag(false, true, true, None, &DiscardPoison::All, false, 1), Act::Poison);
         assert_eq!(decide_with_dag(false, true, true, need_row, &DiscardPoison::Need, false, 1), Act::Poison);
 

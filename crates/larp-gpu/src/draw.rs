@@ -1339,14 +1339,17 @@ pub(crate) struct State {
     /// compacted into a single root-argument `ExecuteIndirect(N)` on flush.
     mdei_run: MdeiRun,
     /// `V5-D3` / `V6-E2`: `false` while the active graphics render pass has had no
-    /// read-after-write / UAV-store / mid-pass epoch boundary since `set_targets`
-    /// (in `LARP_MDEI_PASS_HOIST=legacy`, latches `true` on the very first draw).
+    /// emitted Draw #0 yet (in `LARP_MDEI_PASS_HOIST=legacy` and `prepass`, latches
+    /// `true` unconditionally once Draw #0 executes on `list.list`).
     pass_has_drawn: bool,
     /// `V5-D3` / `V6-E2`: command-list indirect write epoch recorded at the start
     /// of the active graphics render pass (`u64::MAX` = arm on first draw of pass).
     pass_boundary_epoch: u64,
     /// `V5-D3`: reusable lazily-allocated render-pass-boundary MDEI gather batcher.
     pass_gather_batch: Option<Box<crate::indirect::PassGatherBatch>>,
+    /// `V6-E2`: lazily-allocated multi-PSO pre-pass deferred execution queue
+    /// (populated only in `LARP_MDEI_PASS_HOIST=prepass` strictly before Draw #0).
+    prepass_queue: Option<Box<PrepassMdeiQueue>>,
     /// Wave D.2: cached `retained_bytes()` refreshed every 16 resets instead of
     /// walking 45+ container fields on all ~200k list resets/capture.
     cached_retained_bytes: usize,
@@ -1555,6 +1558,9 @@ impl WindowVisibilityLatch {
 
 struct MdeiRun {
     active: bool,
+    /// True while `State::prepass_queue` holds deferred pre-pass indirect draws
+    /// awaiting a single coalesced `hoist_pass_gathers` strictly before Draw #0.
+    prepass_pending: bool,
     /// Deferred `Wait::WindowVisibility` latch co-located with `active` on CL0 so
     /// `has_pending_mdei()` / `flush_mdei()` stay a single cache-line check.
     window_vis_latch: WindowVisibilityLatch,
@@ -1661,6 +1667,7 @@ impl Default for MdeiRun {
     fn default() -> Self {
         Self {
             active: false,
+            prepass_pending: false,
             window_vis_latch: WindowVisibilityLatch::default(),
             window_visibility_barrier: false,
             direct: false,
@@ -9910,6 +9917,7 @@ impl State {
             pass_has_drawn,
             pass_boundary_epoch,
             pass_gather_batch,
+            prepass_queue,
             cached_retained_bytes: _,
             retained_age: _,
         } = self;
@@ -9918,6 +9926,10 @@ impl State {
         if let Some(batch) = pass_gather_batch.as_deref_mut() {
             batch.clear();
         }
+        if let Some(queue) = prepass_queue.as_deref_mut() {
+            queue.clear();
+        }
+        mdei_run.prepass_pending = false;
         if mdei_run.active || !mdei_run.draws.is_empty() || !mdei_run.buf_raws.is_empty() {
             mdei_run.clear_for_reuse();
         }
@@ -11196,6 +11208,10 @@ impl State {
         if let Some(batch) = self.pass_gather_batch.as_deref_mut() {
             batch.clear();
         }
+        if let Some(queue) = self.prepass_queue.as_deref_mut() {
+            queue.clear();
+        }
+        self.mdei_run.prepass_pending = false;
         self.bump_draw_state();
     }
 
@@ -11615,6 +11631,10 @@ impl State {
         if let Some(batch) = self.pass_gather_batch.as_deref_mut() {
             batch.clear();
         }
+        if let Some(queue) = self.prepass_queue.as_deref_mut() {
+            queue.clear();
+        }
+        self.mdei_run.prepass_pending = false;
         self.mdei_run.window_vis_latch.clear();
         self.table_slab.clear();
         // `stage_bind_cache` validates `c.part == self.part` (just incremented above),
@@ -22302,11 +22322,15 @@ impl State {
         let pass_hoist_mode = mdei_pass_hoist_mode();
         let cur_ind_epoch = list.indirect_epoch();
         if !is_compute
-            && pass_hoist_mode == PassHoistMode::MultiRun
+            && matches!(pass_hoist_mode, PassHoistMode::MultiRun | PassHoistMode::PrePass)
             && self.pass_boundary_epoch != u64::MAX
             && cur_ind_epoch != self.pass_boundary_epoch
         {
-            // Mid-pass indirect epoch bump (copy/compute/clear/store): flush boundary.
+            // Mid-pass indirect epoch bump (copy/compute/clear/store): flush any staged
+            // pre-pass draws before closing the boundary so zero draws are dropped.
+            if self.mdei_run.prepass_pending {
+                self.flush_prepass_queue_cold(list);
+            }
             self.pass_has_drawn = true;
             if let Some(batch) = self.pass_gather_batch.as_deref_mut() {
                 batch.clear();
@@ -22432,6 +22456,9 @@ impl State {
             return IndirectOutcome::Ran;
         }
 
+        if self.mdei_run.prepass_pending {
+            self.flush_prepass_queue_cold(list);
+        }
         self.execute_indirect_submit(
             list,
             p,
@@ -23282,7 +23309,16 @@ impl State {
                 }
             }
         }
-        if is_compute && p.window_visibility_barrier {
+        if (is_compute && p.window_visibility_barrier)
+            || (mdei_pass_hoist_mode() == PassHoistMode::PrePass
+                && !is_compute
+                && mdei_eligible
+                && allow_pass_hoist
+                && !self.pass_has_drawn
+                && !(p.any_uav_writes || p.any_stores)
+                && self.mdei_run.pass_hoist
+                && !self.mdei_run.writes_uav)
+        {
             self.flush_mdei_only(list);
         } else {
             self.flush_mdei(list);
@@ -23394,7 +23430,7 @@ impl State {
 
     #[inline(always)]
     pub(crate) fn has_pending_mdei(&self) -> bool {
-        self.mdei_run.active || self.mdei_run.window_vis_latch.is_pending()
+        self.mdei_run.active || self.mdei_run.prepass_pending || self.mdei_run.window_vis_latch.is_pending()
     }
 
     /// True if vertex & index buffers currently bound on `list` still match
@@ -23964,7 +24000,7 @@ impl State {
 
     #[inline(always)]
     pub(crate) fn flush_mdei(&mut self, list: &HostList) {
-        if !self.mdei_run.active && !self.mdei_run.window_vis_latch.is_pending() {
+        if !self.mdei_run.active && !self.mdei_run.prepass_pending && !self.mdei_run.window_vis_latch.is_pending() {
             return;
         }
         self.flush_mdei_cold(list);
@@ -24204,6 +24240,9 @@ impl State {
         if self.mdei_run.active {
             self.flush_mdei_only_cold(list);
         }
+        if self.mdei_run.prepass_pending {
+            self.flush_prepass_queue_cold(list);
+        }
         if self.mdei_run.window_vis_latch.is_pending() {
             self.flush_pending_window_visibility_cold(list);
         }
@@ -24258,10 +24297,59 @@ impl State {
         }
         let direct = self.mdei_run.direct;
         let inline_gather = self.mdei_run.inline_gather;
+        let pass_hoist = !direct && !inline_gather && self.mdei_run.pass_hoist;
         let compute = self.mdei_run.compute;
         let kind = self.mdei_run.kind;
         let writes_uav = self.mdei_run.writes_uav;
         let plain_sig_raw = self.mdei_run.plain_sig_raw as *mut std::ffi::c_void;
+
+        let mode = mdei_pass_hoist_mode();
+        let min_run = if direct {
+            crate::indirect::mdei_direct_min_run()
+        } else if inline_gather {
+            if compute {
+                crate::indirect::mdei_inline_compute_min_run()
+            } else {
+                crate::indirect::mdei_inline_min_run()
+            }
+        } else {
+            crate::indirect::mdei_min_run()
+        };
+        let defer_prepass = pass_hoist
+            && mode == PassHoistMode::PrePass
+            && !compute
+            && !writes_uav
+            && !self.pass_has_drawn
+            && !self.mdei_run.window_visibility_barrier
+            && n >= min_run
+            && crate::indirect::mdei_gather_ready()
+            && self.can_defer_prepass_entry(list);
+
+        if defer_prepass {
+            match self.try_emit_mdei_batch(list, kind, compute, direct, true) {
+                MdeiEmitOutcome::StagedPrepass => {
+                    self.mdei_run.clear_for_reuse();
+                    return;
+                }
+                MdeiEmitOutcome::Emitted => {
+                    self.finish_mdei_flush(list, kind, compute, writes_uav, window_visibility_barrier);
+                    return;
+                }
+                MdeiEmitOutcome::Failed => {}
+            }
+        }
+
+        // Before emitting Draw #0 (or any non-prepass run/fallback), flush all
+        // staged pre-pass indirect runs under ONE single coalesced `gather_cs`
+        // strictly BEFORE Draw #0 and latch `self.pass_has_drawn = true`.
+        if self.mdei_run.prepass_pending {
+            let baseline = self.snapshot_prepass_entry(0, 0, 0, 0, kind, false, false);
+            self.flush_prepass_queue_cold(list);
+            if let Some(ref b) = baseline {
+                // SAFETY: open list; `baseline` captures this run's live Draw #0 state.
+                unsafe { self.rebind_prepass_baseline(list, b) };
+            }
+        }
 
         if compute {
             crate::barriers::loom_dispatch(list);
@@ -24314,18 +24402,7 @@ impl State {
             return;
         }
 
-        let min_run = if direct {
-            crate::indirect::mdei_direct_min_run()
-        } else if inline_gather {
-            if compute {
-                crate::indirect::mdei_inline_compute_min_run()
-            } else {
-                crate::indirect::mdei_inline_min_run()
-            }
-        } else {
-            crate::indirect::mdei_min_run()
-        };
-        if n >= min_run && self.try_emit_mdei_batch(list, kind, compute, direct) {
+        if n >= min_run && self.try_emit_mdei_batch(list, kind, compute, direct, false) == MdeiEmitOutcome::Emitted {
             self.finish_mdei_flush(list, kind, compute, writes_uav, window_visibility_barrier);
             return;
         }
@@ -24519,20 +24596,27 @@ impl State {
     /// - Hazardous indirect draws (`!direct && inline_gather`, `V3-4.2`): emits an
     ///   in-line mid-list `gather_cs` + scoped barriers + pipeline restoration right
     ///   before `ExecuteIndirect(N)`, eliminating `skip_prior_write` breaks!
-    fn try_emit_mdei_batch(&mut self, list: &HostList, kind: u32, compute: bool, direct: bool) -> bool {
+    fn try_emit_mdei_batch(
+        &mut self,
+        list: &HostList,
+        kind: u32,
+        compute: bool,
+        direct: bool,
+        allow_defer_prepass: bool,
+    ) -> MdeiEmitOutcome {
         let n = self.mdei_run.draws.len();
         let inline_gather = !direct && self.mdei_run.inline_gather;
         let pass_hoist = !direct && !inline_gather && self.mdei_run.pass_hoist;
         let root_raw_ptr = self.mdei_run.root_raw as *mut std::ffi::c_void;
         // SAFETY: `p.root` stays alive for all in-flight lists via `host::retire`.
         let Some(root_sig) = (unsafe { ID3D12RootSignature::from_raw_borrowed(&root_raw_ptr) }) else {
-            return false;
+            return MdeiEmitOutcome::Failed;
         };
         let pso_raw_ptr = self.mdei_run.pso_raw as *mut std::ffi::c_void;
         // Resolve `orig_pso` up front for `inline_gather` / `pass_hoist` so failure never leaves half-recorded state.
         let orig_pso = if inline_gather || pass_hoist {
             let Some(p) = (unsafe { ID3D12PipelineState::from_raw_borrowed(&pso_raw_ptr) }) else {
-                return false;
+                return MdeiEmitOutcome::Failed;
             };
             Some(p)
         } else {
@@ -24544,12 +24628,12 @@ impl State {
             || self.mdei_run.union_const_mask.count_ones() > crate::indirect::MDEI_MAX_CONSTS as u32
             || self.mdei_run.union_vbv_mask.count_ones() > crate::indirect::MDEI_MAX_VBVS as u32
         {
-            return false;
+            return MdeiEmitOutcome::Failed;
         }
         let has_ibv = self.mdei_run.union_has_ibv;
         let (vbv_slots, vbv_count) = unpack_mdei_vbv_mask(self.mdei_run.union_vbv_mask);
         if (has_ibv || vbv_count > 0) && !matches!(kind, 0 | 1) {
-            return false;
+            return MdeiEmitOutcome::Failed;
         }
         let (desc_params, desc_count) =
             unpack_mdei_mask::<{ crate::indirect::MDEI_MAX_DESCS }>(self.mdei_run.union_desc_mask);
@@ -24557,7 +24641,7 @@ impl State {
         let mut base_descs = [0u64; crate::indirect::MDEI_MAX_DESCS];
         for di in 0..usize::from(desc_count) {
             let Some((dk, v)) = self.sent.baseline_desc(compute, desc_params[di]) else {
-                return false;
+                return MdeiEmitOutcome::Failed;
             };
             desc_kinds[di] = dk;
             base_descs[di] = v;
@@ -24582,13 +24666,13 @@ impl State {
         let mut base_consts = [[0u32; SENT_WORDS_INLINE]; crate::indirect::MDEI_MAX_CONSTS];
         for ci in 0..usize::from(const_count) {
             if const_min_s[ci] >= const_max_e[ci] {
-                return false;
+                return MdeiEmitOutcome::Failed;
             }
             let Some(base) = self.sent.baseline_const_words(compute, const_params[ci]) else {
-                return false;
+                return MdeiEmitOutcome::Failed;
             };
             if usize::from(const_max_e[ci]) > base.len() {
-                return false;
+                return MdeiEmitOutcome::Failed;
             }
             // SAFETY: `base.len() <= SENT_WORDS_INLINE`; `base_consts` is local.
             unsafe { copy_u32_inline(base.as_ptr(), base_consts[ci].as_mut_ptr(), base.len()) };
@@ -24626,7 +24710,7 @@ impl State {
                         }
                     }
                     if (dw & 1) != 0 {
-                        return false;
+                        return MdeiEmitOutcome::Failed;
                     }
                     dw += 2;
                     di += 1;
@@ -24653,18 +24737,18 @@ impl State {
             const_lens,
         };
         let Some(mdei_sig_raw) = crate::indirect::mdei_command_signature_raw(key, root_sig) else {
-            return false;
+            return MdeiEmitOutcome::Failed;
         };
         // SAFETY: immortal TLS/global cached command signature.
         let Some(mdei_sig) = (unsafe { ID3D12CommandSignature::from_raw_borrowed(&mdei_sig_raw) }) else {
-            return false;
+            return MdeiEmitOutcome::Failed;
         };
 
         let stride_dw = key.stride_dwords();
         let prefix_dw = key.prefix_dwords();
         let args_dw = key.args_dwords();
         let Some(total_bytes) = u64::from(key.byte_stride()).checked_mul(n as u64) else {
-            return false;
+            return MdeiEmitOutcome::Failed;
         };
         let align = if key.has_64bit() { 8 } else { 4 };
 
@@ -24773,15 +24857,15 @@ impl State {
             let Some((upload_buf, upload_off)) =
                 crate::indirect::mdei_alloc_upload_offset(&self.mdei_run.prefix_scratch, align)
             else {
-                return false;
+                return MdeiEmitOutcome::Failed;
             };
             (upload_buf, upload_off)
         } else if inline_gather {
             let Some((dst_buf, dst_off)) = crate::indirect::mdei_alloc_dst(total_bytes, align) else {
-                return false;
+                return MdeiEmitOutcome::Failed;
             };
             if !dst_off.is_multiple_of(4) || dst_off.saturating_add(total_bytes) > u64::from(u32::MAX) {
-                return false;
+                return MdeiEmitOutcome::Failed;
             }
             // Build contiguous `[prefixes..., grouped 5-dword job headers...]` in `inline_words`.
             self.mdei_run.inline_words.clear();
@@ -24811,7 +24895,7 @@ impl State {
             let Some((_upload_buf, upload_gpu)) =
                 crate::indirect::mdei_alloc_upload(&self.mdei_run.inline_words)
             else {
-                return false;
+                return MdeiEmitOutcome::Failed;
             };
             let is_compute_queue = list.alloc_kind() == crate::allocators::COMPUTE;
             if let Some(chained) = chained_clamp
@@ -24844,7 +24928,7 @@ impl State {
                     &batch,
                     chained,
                 ) {
-                    return false;
+                    return MdeiEmitOutcome::Failed;
                 }
             } else if !crate::indirect::record_mdei_gather_inline(
                 &list.list,
@@ -24855,7 +24939,7 @@ impl State {
                 upload_gpu,
                 &self.mdei_run.inline_src_groups,
             ) {
-                return false;
+                return MdeiEmitOutcome::Failed;
             }
             // Restore title PSO (and Compute Root Signature + args on compute batches) right before ExecuteIndirect.
             let pso = orig_pso.expect("resolved orig_pso for inline_gather");
@@ -24878,49 +24962,103 @@ impl State {
             list.mark_gpu_clamp_work();
             (dst_buf, dst_off)
         } else if pass_hoist {
+            let mode = mdei_pass_hoist_mode();
+            // `V6-E2` Bucket 1 guardrail: in `PrePass` mode, once Draw #0 has executed
+            // (`pass_has_drawn == true`), NEVER emit a mid-pass `gather_cs` WFI switch.
+            if mode == PassHoistMode::PrePass && self.pass_has_drawn {
+                return MdeiEmitOutcome::Failed;
+            }
             let Some((dst_buf, dst_off)) = crate::indirect::mdei_alloc_dst(total_bytes, align) else {
-                return false;
+                return MdeiEmitOutcome::Failed;
             };
             if !dst_off.is_multiple_of(4) || dst_off.saturating_add(total_bytes) > u64::from(u32::MAX) {
-                return false;
+                return MdeiEmitOutcome::Failed;
             }
-            let reset_per_run = mdei_pass_hoist_mode() == PassHoistMode::Legacy;
+            let reset_per_run = mode == PassHoistMode::Legacy;
             let boundary_epoch = if self.pass_boundary_epoch == u64::MAX {
                 list.indirect_epoch()
             } else {
                 self.pass_boundary_epoch
             };
+            let staged_ok = {
+                let batch = self
+                    .pass_gather_batch
+                    .get_or_insert_with(|| Box::new(crate::indirect::PassGatherBatch::new()));
+                if reset_per_run {
+                    stage_mdei_run_into_pass_batch_with_epoch(
+                        batch,
+                        boundary_epoch,
+                        boundary_epoch,
+                        dst_buf.as_raw() as usize,
+                        dst_off,
+                        stride_dw,
+                        prefix_dw,
+                        args_dw,
+                        &self.mdei_run.buf_raws,
+                        &self.mdei_run.entry_scratch,
+                        &self.mdei_run.prefix_scratch,
+                        &mut self.mdei_run.pass_hoist_offsets,
+                        true,
+                    )
+                } else {
+                    stage_mdei_run_into_pass_batch(
+                        batch,
+                        boundary_epoch,
+                        dst_buf.as_raw() as usize,
+                        dst_off,
+                        stride_dw,
+                        prefix_dw,
+                        args_dw,
+                        &self.mdei_run.buf_raws,
+                        &self.mdei_run.entry_scratch,
+                        &self.mdei_run.prefix_scratch,
+                        &mut self.mdei_run.pass_hoist_offsets,
+                    )
+                }
+            };
+            if !staged_ok {
+                if let Some(batch) = self.pass_gather_batch.as_deref_mut()
+                    && (reset_per_run || batch.pass_boundary_epoch() != boundary_epoch)
+                {
+                    batch.clear();
+                }
+                return MdeiEmitOutcome::Failed;
+            }
+            if allow_defer_prepass && mode == PassHoistMode::PrePass && !self.pass_has_drawn {
+                let entry = self.snapshot_prepass_entry(
+                    mdei_sig_raw as usize,
+                    dst_buf.as_raw() as usize,
+                    dst_off,
+                    n as u32,
+                    kind,
+                    vbv_count > 0,
+                    has_ibv,
+                );
+                if let Some(entry) = entry {
+                    let queue = self
+                        .prepass_queue
+                        .get_or_insert_with(|| Box::new(PrepassMdeiQueue::default()));
+                    if queue.entries.is_empty() {
+                        queue.list_id = list.id();
+                        queue.heaps = self.host_heaps;
+                    }
+                    queue.entries.push(entry);
+                    self.mdei_run.prepass_pending = true;
+                    return MdeiEmitOutcome::StagedPrepass;
+                }
+                // Snapshot unexpectedly rejected after staging: fall through and flush
+                // immediately while still strictly before Draw #0 (`!self.pass_has_drawn`).
+            }
             let batch = self
                 .pass_gather_batch
                 .get_or_insert_with(|| Box::new(crate::indirect::PassGatherBatch::new()));
-            if !stage_mdei_run_into_pass_batch_with_epoch(
-                batch,
-                boundary_epoch,
-                boundary_epoch,
-                dst_buf.as_raw() as usize,
-                dst_off,
-                stride_dw,
-                prefix_dw,
-                args_dw,
-                &self.mdei_run.buf_raws,
-                &self.mdei_run.entry_scratch,
-                &self.mdei_run.prefix_scratch,
-                &mut self.mdei_run.pass_hoist_offsets,
-                reset_per_run,
-            ) {
-                if reset_per_run || batch.pass_boundary_epoch() != boundary_epoch {
-                    batch.clear();
-                }
-                return false;
-            }
-            // NOTE(v6-e2): `draw.rs` alone cannot insert `gather_cs` earlier in `list.list`
-            // than Draw #0 or defer `ExecuteIndirect` past `list.rs`'s direct clears/barriers/
-            // queries; emit the staged batch strictly before this run's `ExecuteIndirect` so
-            // `dst_buf` is never read uninitialized. Cross-PSO single-dispatch pre-pass hoisting
-            // requires a `HostList` mid-list insertion point or `list.rs` render-pass flush hook.
             if !crate::indirect::hoist_pass_gathers(&list.list, &list.list7, false, batch) {
-                return false;
+                return MdeiEmitOutcome::Failed;
             }
+            if let Some(queue) = self.prepass_queue.as_deref_mut() {
+                queue.clear();
+            }
+            self.mdei_run.prepass_pending = false;
             // Restore title graphics PSO after the pass-boundary compute gather; invalidate
             // compute root signature/args so any later compute work rebinds cleanly.
             let pso = orig_pso.expect("resolved orig_pso for pass_hoist");
@@ -24936,10 +25074,10 @@ impl State {
             (dst_buf, dst_off)
         } else {
             let Some((dst_buf, dst_off)) = crate::indirect::mdei_alloc_dst(total_bytes, align) else {
-                return false;
+                return MdeiEmitOutcome::Failed;
             };
             if dst_off.saturating_add(total_bytes) > u64::from(u32::MAX) {
-                return false;
+                return MdeiEmitOutcome::Failed;
             }
             if !list.push_mdei_run(
                 dst_buf,
@@ -24951,7 +25089,7 @@ impl State {
                 &self.mdei_run.entry_scratch,
                 &self.mdei_run.prefix_scratch,
             ) {
-                return false;
+                return MdeiEmitOutcome::Failed;
             }
             (dst_buf, dst_off)
         };
@@ -25026,7 +25164,276 @@ impl State {
             }
             mdei_stats::maybe_report();
         }
+        MdeiEmitOutcome::Emitted
+    }
+
+    fn can_defer_prepass_entry(&self, list: &HostList) -> bool {
+        if self.mdei_run.list_id != list.id()
+            || !self.sent.extra[0].is_empty()
+            || !self.sent.words[0].iter().all(|w| w.is_empty())
+            || self.viewports.len() > PREPASS_MAX_VIEWPORTS
+            || self.scissors.len() > PREPASS_MAX_SCISSORS
+            || self.depth_bounds.is_some()
+            || self.shading_rate.is_some()
+            || self.shading_rate_image != 0
+        {
+            return false;
+        }
+        if let Some(q) = self.prepass_queue.as_deref()
+            && !q.entries.is_empty()
+            && (q.entries.len() >= PREPASS_MAX_RUNS
+                || q.list_id != list.id()
+                || q.heaps != self.host_heaps)
+        {
+            return false;
+        }
         true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn snapshot_prepass_entry(
+        &self,
+        mdei_sig_raw: usize,
+        dst_buf_raw: usize,
+        dst_off: u64,
+        n: u32,
+        kind: u32,
+        modifies_vb: bool,
+        modifies_ib: bool,
+    ) -> Option<PrepassDrawEntry> {
+        if !self.sent.extra[0].is_empty()
+            || !self.sent.words[0].iter().all(|w| w.is_empty())
+            || self.viewports.len() > PREPASS_MAX_VIEWPORTS
+            || self.scissors.len() > PREPASS_MAX_SCISSORS
+            || self.depth_bounds.is_some()
+            || self.shading_rate.is_some()
+            || self.shading_rate_image != 0
+        {
+            return None;
+        }
+        let mut root_args = Vec::new();
+        for p in 0..SENT_INLINE {
+            let k = self.sent.kinds[0][p];
+            if k == 0 {
+                continue;
+            }
+            let mut arg = PrepassGfxRootArg {
+                param: p as u8,
+                kind: k,
+                val: self.sent.values[0][p],
+                const_words: [0; SENT_WORDS_INLINE],
+                const_len: 0,
+            };
+            if k == Arg::Constants as u8 {
+                let s = self.sent.const_slot[0][p];
+                if s == u8::MAX {
+                    return None;
+                }
+                let ic = &self.sent.inline_consts[0][s as usize];
+                let len = usize::from(ic.len);
+                if len > SENT_WORDS_INLINE {
+                    return None;
+                }
+                arg.const_len = ic.len;
+                arg.const_words[..len].copy_from_slice(&ic.words[..len]);
+            }
+            root_args.push(arg);
+        }
+        let mut viewports = [D3D12_VIEWPORT::default(); PREPASS_MAX_VIEWPORTS];
+        for (dst, src) in viewports.iter_mut().zip(&self.viewports) {
+            *dst = *src;
+        }
+        let mut scissors = [RECT::default(); PREPASS_MAX_SCISSORS];
+        for (dst, src) in scissors.iter_mut().zip(&self.scissors) {
+            *dst = *src;
+        }
+        let vbv_mask = self.mdei_run.union_vbv_mask | if self.input_vertex.is_some() { 0xFF } else { 0 };
+        let vbvs = self.mdei_run.last_bound_vbvs;
+        let ibv = (kind == 1).then_some(self.mdei_run.last_bound_ibv);
+        Some(PrepassDrawEntry {
+            pso_raw: self.mdei_run.pso_raw,
+            root_raw: self.mdei_run.root_raw,
+            mdei_sig_raw,
+            dst_buf_raw,
+            dst_off,
+            n,
+            kind,
+            host_topology: self.host_topology,
+            blend: self.blend,
+            stencil: self.stencil,
+            viewports,
+            viewport_len: self.viewports.len() as u8,
+            scissors,
+            scissor_len: self.scissors.len() as u8,
+            vbvs,
+            vbv_mask,
+            ibv,
+            root_args,
+            modifies_vb,
+            modifies_ib,
+        })
+    }
+
+    unsafe fn rebind_prepass_baseline(&self, list: &HostList, entry: &PrepassDrawEntry) {
+        let root_ptr = entry.root_raw as *mut std::ffi::c_void;
+        let pso_ptr = entry.pso_raw as *mut std::ffi::c_void;
+        unsafe {
+            if let Some(root_sig) = ID3D12RootSignature::from_raw_borrowed(&root_ptr) {
+                list.list.SetGraphicsRootSignature(root_sig);
+            }
+            if let Some(pso) = ID3D12PipelineState::from_raw_borrowed(&pso_ptr) {
+                list.list.SetPipelineState(pso);
+            }
+            list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(entry.host_topology as i32));
+            if entry.viewport_len > 0 {
+                list.list.RSSetViewports(&entry.viewports[..usize::from(entry.viewport_len)]);
+            }
+            if entry.scissor_len > 0 {
+                list.list.RSSetScissorRects(&entry.scissors[..usize::from(entry.scissor_len)]);
+            }
+            if let Some(blend) = entry.blend {
+                list.list.OMSetBlendFactor(Some(&blend));
+            }
+            if let Some(stencil) = entry.stencil {
+                list.list.OMSetStencilRef(stencil);
+            }
+            for arg in &entry.root_args {
+                let param = u32::from(arg.param);
+                if arg.kind == Arg::Srv as u8 {
+                    list.list.SetGraphicsRootShaderResourceView(param, arg.val);
+                } else if arg.kind == Arg::Cbv as u8 {
+                    list.list.SetGraphicsRootConstantBufferView(param, arg.val);
+                } else if arg.kind == Arg::Uav as u8 {
+                    list.list.SetGraphicsRootUnorderedAccessView(param, arg.val);
+                } else if arg.kind == Arg::Table as u8 {
+                    list.list.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: arg.val });
+                } else if arg.kind == Arg::Constants as u8 && arg.const_len > 0 {
+                    list.list.SetGraphicsRoot32BitConstants(
+                        param,
+                        u32::from(arg.const_len),
+                        arg.const_words.as_ptr().cast(),
+                        0,
+                    );
+                }
+            }
+            let mut mask = entry.vbv_mask;
+            while mask != 0 {
+                let slot = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if slot < MDEI_VBV_SLOTS_TRACKED && entry.vbvs[slot].BufferLocation != 0 {
+                    list.list.IASetVertexBuffers(slot as u32, Some(&[entry.vbvs[slot]]));
+                }
+            }
+            if let Some(ibv) = entry.ibv
+                && ibv.BufferLocation != 0
+            {
+                list.list.IASetIndexBuffer(Some(&ibv));
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_prepass_queue_cold(&mut self, list: &HostList) {
+        self.mdei_run.prepass_pending = false;
+        let Some(mut queue) = self.prepass_queue.take() else {
+            if let Some(batch) = self.pass_gather_batch.as_deref_mut() {
+                batch.clear();
+            }
+            return;
+        };
+        if queue.entries.is_empty() || queue.list_id != list.id() {
+            queue.clear();
+            self.prepass_queue = Some(queue);
+            if let Some(batch) = self.pass_gather_batch.as_deref_mut() {
+                batch.clear();
+            }
+            return;
+        }
+        // Always emit pending barriers before the single coalesced pre-pass gather.
+        crate::barriers::loom_work(list);
+        list.note_draw_work(false);
+        let gathered = match self.pass_gather_batch.as_deref_mut() {
+            Some(batch) if !batch.is_empty() => {
+                crate::indirect::hoist_pass_gathers(&list.list, &list.list7, false, batch)
+            }
+            _ => false,
+        };
+        if !gathered {
+            once!("mdei prepass: hoist_pass_gathers failed; dropping ungathered prepass batch safely");
+            if let Some(batch) = self.pass_gather_batch.as_deref_mut() {
+                batch.clear();
+            }
+            queue.clear();
+            self.prepass_queue = Some(queue);
+            self.pass_has_drawn = true;
+            return;
+        }
+        list.note_compute_stage();
+        list.mark_gpu_clamp_work();
+        let mut last_pso = 0usize;
+        let mut last_root = 0usize;
+        let mut any_vb_mod = false;
+        let mut any_ib_mod = false;
+        for entry in &queue.entries {
+            any_vb_mod |= entry.modifies_vb;
+            any_ib_mod |= entry.modifies_ib;
+            let sig_ptr = entry.mdei_sig_raw as *mut std::ffi::c_void;
+            let dst_ptr = entry.dst_buf_raw as *mut std::ffi::c_void;
+            // SAFETY: `list` is open; `root`/`pso`/`mdei_sig` are immortal; `dst_buf` is
+            // the fence-guarded MDEI ring slice populated by `hoist_pass_gathers` above.
+            unsafe {
+                self.rebind_prepass_baseline(list, entry);
+                crate::query::before_draw(list);
+                if let (Some(sig), Some(dst_buf)) = (
+                    ID3D12CommandSignature::from_raw_borrowed(&sig_ptr),
+                    ID3D12Resource::from_raw_borrowed(&dst_ptr),
+                ) {
+                    list.list
+                        .ExecuteIndirect(sig, entry.n, dst_buf, entry.dst_off, None, 0);
+                }
+            }
+            last_pso = entry.pso_raw;
+            last_root = entry.root_raw;
+            #[cfg(feature = "diagnostics")]
+            {
+                mdei_stats::add(mdei_stats::BATCHES, 1);
+                mdei_stats::add(mdei_stats::DRAWS_BATCHED, u64::from(entry.n));
+                mdei_stats::add(mdei_stats::CALLS_SAVED, u64::from(entry.n.saturating_sub(1)));
+                mdei_stats::maybe_report();
+            }
+        }
+        // Unconditionally close the pre-pass boundary after Draw #0..#K so ZERO
+        // mid-pass `Gfx -> Compute -> Gfx` switches can ever occur in this render pass.
+        self.pass_has_drawn = true;
+        self.host_pipeline = last_pso;
+        self.host_roots[0] = last_root;
+        self.host_roots[1] = 0;
+        self.sent.begin(true);
+        self.ff_host_set &= !(FF_TOPOLOGY | FF_VIEWPORTS | FF_SCISSORS | FF_BLEND | FF_STENCIL);
+        self.ff_dirty |= FF_TOPOLOGY | FF_VIEWPORTS | FF_SCISSORS;
+        if self.blend.is_some() {
+            self.ff_dirty |= FF_BLEND;
+        }
+        if self.stencil.is_some() {
+            self.ff_dirty |= FF_STENCIL;
+        }
+        if any_vb_mod {
+            self.input_vertex = None;
+            if let Some(m) = self.ia_mirror.as_deref_mut() {
+                m.forget_vb();
+            }
+        }
+        if any_ib_mod {
+            self.input_index = None;
+            if let Some(m) = self.ia_mirror.as_deref_mut() {
+                m.forget_ib();
+            }
+        }
+        self.invalidate_last_draw();
+        self.bump_draw_state();
+        queue.clear();
+        self.prepass_queue = Some(queue);
     }
 }
 
@@ -25732,20 +26139,83 @@ fn mirror_range_fresh(
     ring.is_heap_unchanged(saved_epoch) || ring.is_range_clean(first, saved_count, saved_epoch)
 }
 
+/// Outcome of [`State::try_emit_mdei_batch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MdeiEmitOutcome {
+    Failed,
+    Emitted,
+    StagedPrepass,
+}
+
+const PREPASS_MAX_RUNS: usize = 16;
+const PREPASS_MAX_VIEWPORTS: usize = 4;
+const PREPASS_MAX_SCISSORS: usize = 4;
+
+struct PrepassGfxRootArg {
+    param: u8,
+    kind: u8,
+    val: u64,
+    const_words: [u32; SENT_WORDS_INLINE],
+    const_len: u8,
+}
+
+struct PrepassDrawEntry {
+    pso_raw: usize,
+    root_raw: usize,
+    mdei_sig_raw: usize,
+    dst_buf_raw: usize,
+    dst_off: u64,
+    n: u32,
+    #[allow(dead_code)]
+    kind: u32,
+    host_topology: u32,
+    blend: Option<[f32; 4]>,
+    stencil: Option<u32>,
+    viewports: [D3D12_VIEWPORT; PREPASS_MAX_VIEWPORTS],
+    viewport_len: u8,
+    scissors: [RECT; PREPASS_MAX_SCISSORS],
+    scissor_len: u8,
+    vbvs: [D3D12_VERTEX_BUFFER_VIEW; MDEI_VBV_SLOTS_TRACKED],
+    vbv_mask: u32,
+    ibv: Option<D3D12_INDEX_BUFFER_VIEW>,
+    root_args: Vec<PrepassGfxRootArg>,
+    modifies_vb: bool,
+    modifies_ib: bool,
+}
+
+#[derive(Default)]
+struct PrepassMdeiQueue {
+    list_id: u64,
+    heaps: HeapPair,
+    entries: Vec<PrepassDrawEntry>,
+}
+
+impl PrepassMdeiQueue {
+    fn clear(&mut self) {
+        self.list_id = 0;
+        self.heaps = HeapPair([0; 2]);
+        self.entries.clear();
+    }
+}
+
 /// A/B mode for `LARP_MDEI_PASS_HOIST` (`V6-E2`).
 ///
 /// - `Off` (`0`/`off`/`false`/`no` or `!LARP_MDEI`): disabled.
-/// - `Legacy` (`legacy`): previous behavior — latches `pass_has_drawn = true` on
-///   Draw #0 and wipes `PassGatherBatch` on every run (kept for A/B bisection).
-/// - `MultiRun` (`1`/default): keeps `pass_has_drawn = false` across non-UAV-writing
-///   draws/PSOs in the same render pass (latching only on UAV/store writes or mid-pass
-///   `indirect_epoch` bumps) and accumulates runs sharing `pass_boundary_epoch` into
-///   `PassGatherBatch` without wiping between runs.
+/// - `Legacy` (`legacy`/`1`/default): latches `pass_has_drawn = true` on Draw #0
+///   and emits at most one single-run gather before Draw #0 (kept default until
+///   live A/B proves `prepass` wins cleanly on `1440p` + `infgpu`).
+/// - `MultiRun` (`multirun`/`multi`): deprecated A/B bisection mode (keeps
+///   `pass_has_drawn = false` across non-UAV draws; causes mid-pass WFI switches).
+/// - `PrePass` (`prepass`/`pre`): coalesces multiple PSOs' indirect gather runs
+///   into ONE single `gather_cs` batch emitted strictly BEFORE Draw #0, then
+///   unconditionally latches `pass_has_drawn = true` so ZERO mid-pass
+///   `Gfx -> Compute -> Gfx` switches are ever emitted after Draw #0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PassHoistMode {
     Off = 1,
     Legacy = 2,
     MultiRun = 3,
+    PrePass = 4,
 }
 
 #[inline]
@@ -25755,6 +26225,7 @@ fn parse_pass_hoist_mode(indirect_enabled: bool, raw: Option<&str>) -> PassHoist
     }
     match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("0" | "off" | "false" | "no") => PassHoistMode::Off,
+        Some("prepass" | "pre") => PassHoistMode::PrePass,
         Some("multirun" | "multi") => PassHoistMode::MultiRun,
         _ => PassHoistMode::Legacy,
     }
@@ -25772,6 +26243,7 @@ fn mdei_pass_hoist_mode() -> PassHoistMode {
         return match m {
             2 => PassHoistMode::Legacy,
             3 => PassHoistMode::MultiRun,
+            4 => PassHoistMode::PrePass,
             _ => PassHoistMode::Off,
         };
     }
@@ -25792,6 +26264,7 @@ const fn pass_hoist_should_latch_drawn(mode: PassHoistMode, writes_uav_or_stores
     match mode {
         PassHoistMode::Off => true,
         PassHoistMode::Legacy => true,
+        PassHoistMode::PrePass => true,
         PassHoistMode::MultiRun => writes_uav_or_stores,
     }
 }
@@ -30774,13 +31247,18 @@ mod r2_integration_tests {
         assert_eq!(parse_pass_hoist_mode(true, Some("LEGACY")), PassHoistMode::Legacy);
         assert_eq!(parse_pass_hoist_mode(true, Some("multirun")), PassHoistMode::MultiRun);
         assert_eq!(parse_pass_hoist_mode(true, Some("MULTI")), PassHoistMode::MultiRun);
+        assert_eq!(parse_pass_hoist_mode(true, Some("prepass")), PassHoistMode::PrePass);
+        assert_eq!(parse_pass_hoist_mode(true, Some("PRE")), PassHoistMode::PrePass);
         assert_eq!(parse_pass_hoist_mode(true, None), PassHoistMode::Legacy);
         assert_eq!(parse_pass_hoist_mode(true, Some("1")), PassHoistMode::Legacy);
 
         // `MultiRun` keeps `pass_has_drawn` open across non-UAV draws; latches only on UAV/store writes.
         assert!(!pass_hoist_should_latch_drawn(PassHoistMode::MultiRun, false));
         assert!(pass_hoist_should_latch_drawn(PassHoistMode::MultiRun, true));
-        // `Legacy` and `Off` latch on the first draw regardless of UAV writes.
+        // `PrePass`, `Legacy`, and `Off` latch on Draw #0 regardless of UAV writes so
+        // ZERO mid-pass `Gfx -> Compute -> Gfx` switches can fire after Draw #0.
+        assert!(pass_hoist_should_latch_drawn(PassHoistMode::PrePass, false));
+        assert!(pass_hoist_should_latch_drawn(PassHoistMode::PrePass, true));
         assert!(pass_hoist_should_latch_drawn(PassHoistMode::Legacy, false));
         assert!(pass_hoist_should_latch_drawn(PassHoistMode::Legacy, true));
         assert!(pass_hoist_should_latch_drawn(PassHoistMode::Off, false));
@@ -30925,6 +31403,79 @@ mod r2_integration_tests {
         ));
         assert_eq!(batch.run_count(), 1);
         assert_eq!(batch.job_count(), 1);
+    }
+
+    #[test]
+    fn v6_e2_prepass_hoist_coalesces_multi_pso_before_draw0_and_forbids_midpass_switch() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum Ev {
+            GatherBatch { runs: usize, jobs: u32, dispatches: usize },
+            ExecDraw { pso: usize, n: u32 },
+            FallbackPlain { pso: usize },
+        }
+
+        let mut batch = crate::indirect::PassGatherBatch::new();
+        let mut scratch = Vec::new();
+        let mut staged: Vec<(usize, u32)> = Vec::new();
+        let mut events: Vec<Ev> = Vec::new();
+        let mut pass_has_drawn = false;
+        let epoch = 11u64;
+        let mode = PassHoistMode::PrePass;
+
+        let flush_prepass = |batch: &mut crate::indirect::PassGatherBatch,
+                             staged: &mut Vec<(usize, u32)>,
+                             pass_has_drawn: &mut bool,
+                             events: &mut Vec<Ev>| {
+            if staged.is_empty() {
+                return;
+            }
+            let plan = batch.build_plan(false).expect("prepass gather plan");
+            events.push(Ev::GatherBatch {
+                runs: batch.run_count(),
+                jobs: plan.total_jobs,
+                dispatches: plan.dispatches.len(),
+            });
+            for (pso, n) in staged.drain(..) {
+                events.push(Ev::ExecDraw { pso, n });
+            }
+            batch.clear();
+            *pass_has_drawn = pass_hoist_should_latch_drawn(mode, false);
+        };
+
+        // Stage 3 distinct PSOs while strictly pre-pass (`!pass_has_drawn`).
+        let runs: [(usize, &[usize], &[(u16, u64)], &[u32], u64); 3] = [
+            (0xA000, &[0x1000], &[(0, 0), (0, 20)], &[1, 2, 3, 4], 0),
+            (0xB000, &[0x1000], &[(0, 64), (0, 84), (0, 104)], &[5, 6, 7, 8, 9, 10], 256),
+            (0xC000, &[0x2000], &[(0, 32), (0, 52)], &[11, 12, 13, 14], 512),
+        ];
+        for (pso, bufs, entries, prefixes, dst_off) in runs {
+            assert!(pass_hoist_epoch_allows(epoch, epoch, pass_has_drawn));
+            assert!(stage_mdei_run_into_pass_batch(
+                &mut batch, epoch, 0x9000, dst_off, 8, 2, 5, bufs, entries, prefixes, &mut scratch,
+            ));
+            staged.push((pso, entries.len() as u32));
+        }
+        // Flush strictly before Draw #0.
+        flush_prepass(&mut batch, &mut staged, &mut pass_has_drawn, &mut events);
+        assert!(pass_has_drawn, "PrePass MUST latch pass_has_drawn after flushing Draw #0..#K");
+
+        // Post-Draw #0 hazardous indirect PSO D MUST NOT hoist mid-pass.
+        assert!(!pass_hoist_epoch_allows(epoch, epoch, pass_has_drawn));
+        events.push(Ev::FallbackPlain { pso: 0xD000 });
+
+        assert_eq!(
+            events,
+            vec![
+                Ev::GatherBatch { runs: 3, jobs: 7, dispatches: 2 },
+                Ev::ExecDraw { pso: 0xA000, n: 2 },
+                Ev::ExecDraw { pso: 0xB000, n: 3 },
+                Ev::ExecDraw { pso: 0xC000, n: 2 },
+                Ev::FallbackPlain { pso: 0xD000 },
+            ]
+        );
+        // Verify ZERO `GatherBatch` events occur after the first `ExecDraw` (Draw #0).
+        let first_draw = events.iter().position(|e| matches!(e, Ev::ExecDraw { .. })).unwrap();
+        assert!(!events[first_draw + 1..].iter().any(|e| matches!(e, Ev::GatherBatch { .. })));
     }
 
     #[test]
