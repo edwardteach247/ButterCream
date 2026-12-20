@@ -2793,7 +2793,17 @@ pub(crate) fn let_go_idle() {
                 let (ns, nl) = next_cursor.unwrap_or((0, 0));
                 SWEEP_START.store(ns, Ordering::Relaxed);
                 SWEEP_LEN.store(nl, Ordering::Relaxed);
-                let removed: Vec<Arc<Shadow>> = idle.into_iter().filter_map(|key| map.remove(&key)).collect();
+                let removed: Vec<Arc<Shadow>> = idle
+                    .into_iter()
+                    .filter_map(|key| {
+                        let shadow = map.remove(&key)?;
+                        // Notify `descriptor::stage` while holding `LOOSE` (matching
+                        // line ~12329) so weak `CopyMemo` caches selectively invalidate
+                        // evicted ranges (`89-larp-antigravity 8b56263`, GPL-3.0-or-later).
+                        crate::descriptor::stage::changed(key.0, key.0.saturating_add(key.1));
+                        Some(shadow)
+                    })
+                    .collect();
                 LOOSE_COUNT.store(map.len(), Ordering::Release);
                 if !removed.is_empty() {
                     CACHE_EPOCHS.loose_gen.fetch_add(1, Ordering::Release);

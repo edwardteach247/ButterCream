@@ -64,13 +64,35 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// Heap sizes by kind, and the largest buffer cut from one (larger ones are
 /// committed, as before). All device-local (`Card*`), `ReadBack`, and `Shared`
-/// pools use 32 MiB heaps (matching `MOST` and `texheap`) so freeing bursts
-/// returns full heaps promptly instead of leaving 128 MiB heaps pinned by a
-/// single 64 KiB buffer; `Upload` uses 64 MiB heaps (two max-size 32 MiB upload
-/// buffers) to trim idle PC RAM slack while keeping zero upload-ring churn.
+/// pools use 32 MiB heaps (or 16 MiB on `<10 GiB` cards when opt-in A/B
+/// `LARP_HEAP_SMALL_16MB=1` is set) so freeing bursts returns full heaps promptly
+/// instead of leaving 128 MiB heaps pinned by a single 64 KiB buffer; `Upload`
+/// uses 64 MiB heaps (two max-size 32 MiB upload buffers) to trim idle PC RAM
+/// slack while keeping zero upload-ring churn.
 const HEAP_UPLOAD: u64 = 64 << 20;
 const HEAP_SMALL: u64 = 32 << 20;
+const HEAP_SMALL_LOW_VRAM: u64 = 16 << 20;
 const MOST: u64 = 32 << 20;
+
+/// Opt-in A/B env flag (`LARP_HEAP_SMALL_16MB=1`, default OFF) for profiling
+/// 16 MiB small-card heaps on `<10 GiB` GPUs (`82-cal b1bbfdc`, vodka#3748).
+fn small_card_heap_16mb_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_HEAP_SMALL_16MB")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+#[inline]
+const fn heap_size_for(kind: usize, low_vram_16mb: bool) -> u64 {
+    match kind {
+        1 => HEAP_UPLOAD,
+        _ if low_vram_16mb => HEAP_SMALL_LOW_VRAM,
+        _ => HEAP_SMALL,
+    }
+}
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 /// Idle hysteresis before releasing empty heaps above `spare_cap` (ms).
@@ -114,16 +136,13 @@ const fn idle_ms_for(card_pressure: bool, calm_vram: bool) -> u64 {
 const KINDS: usize = 8;
 
 #[inline]
-const fn heap_size(kind: Kind) -> u64 {
+fn heap_size(kind: Kind) -> u64 {
     heap_size_idx(kind as usize)
 }
 
 #[inline]
-const fn heap_size_idx(kind: usize) -> u64 {
-    match kind {
-        1 => HEAP_UPLOAD,
-        _ => HEAP_SMALL,
-    }
+fn heap_size_idx(kind: usize) -> u64 {
+    heap_size_for(kind, is_card_idx(kind) && small_card_heap_16mb_on() && crate::cardmem::low_vram())
 }
 
 #[inline]
@@ -482,7 +501,7 @@ fn kind_from_index(i: usize) -> Option<Kind> {
 }
 
 #[inline]
-const fn warm_threshold(kind: Kind) -> u64 {
+fn warm_threshold(kind: Kind) -> u64 {
     let hs = heap_size(kind);
     match kind {
         // Upload heaps are 64 MiB while `pieces.rs` cuts 32 MiB upload rings:
@@ -1516,7 +1535,7 @@ pub(crate) fn buffer(
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
     let len = size.max(1).next_multiple_of(STEP);
-    if len > MOST || device_lost() {
+    if len > MOST.min(heap_size(kind)) || device_lost() {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -1569,7 +1588,7 @@ pub(crate) fn buffer_enhanced(
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
     let len = size.max(1).next_multiple_of(STEP);
-    if len > MOST || device_lost() {
+    if len > MOST.min(heap_size(kind)) || device_lost() {
         return None;
     }
     let device10 = device.cast::<ID3D12Device10>().ok()?;
@@ -1790,7 +1809,7 @@ impl Drop for Tiles {
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
-    if len == 0 || !len.is_multiple_of(STEP) || len > MOST || device_lost() {
+    if len == 0 || !len.is_multiple_of(STEP) || len > MOST.min(heap_size(kind)) || device_lost() {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -1820,10 +1839,13 @@ mod tests {
         for idx in 0..KINDS {
             let k = kind_from_index(idx).expect("every kind index valid");
             assert_eq!(k as usize, idx);
-            assert!(heap_size(k) >= MOST, "heap_size({k:?}) must accommodate MOST");
+            assert!(heap_size_for(idx, false) >= MOST, "heap_size({k:?}) must accommodate MOST");
             assert_eq!(heap_size(k), heap_size_idx(idx));
             assert_eq!(k.is_card(), is_card_idx(idx));
         }
+        assert_eq!(heap_size_for(Kind::Card as usize, true), 16 << 20);
+        assert_eq!(heap_size_for(Kind::Upload as usize, true), 64 << 20);
+        assert_eq!(MOST.min(heap_size_for(Kind::Card as usize, true)), 16 << 20);
         assert!(kind_from_index(KINDS).is_none());
         // All card pools are 32 MiB (exact multiples of 4 MiB geometry chunks).
         for k in [Kind::Card, Kind::CardGeometry, Kind::CardTransient, Kind::CardPinned, Kind::CardUpload] {
