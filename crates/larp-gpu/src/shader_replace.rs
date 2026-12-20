@@ -439,24 +439,13 @@ fn skip_shadow_classifier(hash: &str, stage: &str) -> bool {
 ///   algorithmically identical to VODKA `1891845` (retired by VODKA 0.6.1 #663/#675, LarpCity
 ///   `08a14ff`, and VIBox `e6cd302f` for bright blocks in nightclub fog). Skipped by default;
 ///   set `LARP_SKIP_FROXEL_16=0` to re-enable for visual A/B.
-/// - [`NVIDIA_B0_MESH_PS`] (3 remaining unported pixel replacements; the other 9 were ported
-///   to `b1, space0` to match `GlobalGfx`'s pixel split): bind `b0, space0` (`user_data_reg = 0`)
-///   with static or pre-Phase-20A user-data reads and bypass `GlobalGfx`'s `b1` pixel split,
-///   exposing the NVIDIA #2811 stale root-constant bug (drivers 566–621, RTX 20–50) on
-///   mesh/geometry pipelines (plus retired `01-vodka` DoF/hair passes). Skipped by default on
-///   NVIDIA; kept ON on AMD/Intel (`b0e293b1` is also rejected on all vendors
-///   by [`user_data_fits`] when `host.user_data_dwords() < 20`). Set
-///   `LARP_SKIP_DEFERRED_TEXTURED=0` (force-enable) or `=1` (force-skip) to A/B.
-///   Fullscreen deferred PBR (`48e74d16`, `1cd9bc63`, `21e71a82`, `78a7a69c`), post-process
-///   (`6318f669`, `7c649c42`), VS light-cluster (`c3f65a5e`), and 2D tile/grid bitmask overlay
-///   (`1d4d2029`) remain enabled.
+/// - [`NVIDIA_B0_MESH_PS`]: retired (all 19 pixel replacements, including `b0e293b1b8fa5a77`,
+///   `2d0cace65bc05bb2`, and `456f02b52910aabc`, are now ported to `b1, space0` to match
+///   `GlobalGfx`'s pixel split). `LARP_SKIP_DEFERRED_TEXTURED` remains honored if set explicitly
+///   by a future entry; no pixel replacement is currently skipped by default.
 /// Both env vars use the `LARP_SKIP_` zero-cache prefix (`manifest::RUNTIME_ONLY_PREFIXES`).
 const FROXEL_MARCH_16: &str = "6697dff15287e544";
-const NVIDIA_B0_MESH_PS: &[&str] = &[
-    "b0e293b1b8fa5a77", // PS_DeferredTextured + voxel cutout (also uint4 ud[5] = 20 dwords)
-    "2d0cace65bc05bb2", // PS_HairStrandVBuffer (01-vodka retired_shaders)
-    "456f02b52910aabc", // PS_CompositeIndirectDrawBlend (01-vodka retired_shaders)
-];
+const NVIDIA_B0_MESH_PS: &[&str] = &[];
 
 fn skip_froxel_16_for(val: Option<&str>) -> bool {
     !val.map(|v| v.trim().to_ascii_lowercase())
@@ -4308,21 +4297,13 @@ mod tests {
 
     #[test]
     fn nvidia_b0_mesh_ps_skip_list_and_override() {
-        assert_eq!(NVIDIA_B0_MESH_PS.len(), 3);
-        for &h in NVIDIA_B0_MESH_PS {
-            assert!(skip_nvidia_b0_mesh_ps_for(h, "pixel", None, true), "{h} skipped on NVIDIA");
-            assert!(
-                skip_nvidia_b0_mesh_ps_for(&h.to_ascii_uppercase(), "pixel", None, true),
-                "{h} case-insensitive"
-            );
-            assert!(!skip_nvidia_b0_mesh_ps_for(h, "pixel", None, false), "{h} kept on non-NVIDIA");
-            assert!(!skip_nvidia_b0_mesh_ps_for(h, "pixel", Some("0"), true), "{h} force-enabled");
-            assert!(skip_nvidia_b0_mesh_ps_for(h, "pixel", Some("1"), false), "{h} force-skipped");
-            assert!(!skip_nvidia_b0_mesh_ps_for(h, "compute", None, true), "{h} pixel-only");
-        }
-        // Fullscreen PBR, post-process, VS light-cluster, 2D tile/grid overlay, and the 9
-        // mesh-pipeline pixel replacements ported to `b1, space0` stay enabled.
+        assert!(NVIDIA_B0_MESH_PS.is_empty());
+        // Fullscreen PBR, post-process, VS light-cluster, 2D tile/grid overlay, and all 19
+        // pixel replacements now ported to `b1, space0` stay enabled.
         for keep in [
+            "b0e293b1b8fa5a77",
+            "2d0cace65bc05bb2",
+            "456f02b52910aabc",
             "48e74d16cbfa45e3",
             "1cd9bc634417a981",
             "21e71a8255a23fba",
@@ -4461,7 +4442,7 @@ mod tests {
         };
         if sr.is_dir() {
             for (name, expected) in [
-                ("b0e293b1b8fa5a77.pixel.dxil", 20),
+                ("b0e293b1b8fa5a77.pixel.dxil", 16),
                 ("d9fcb8a4425fc59b.pixel.dxil", 16),
                 ("6318f669e4f17d65.pixel.dxil", 12),
                 ("43e24028d4a1faef.pixel.dxil", 16),
@@ -4532,5 +4513,36 @@ mod tests {
         let loaded = read(&tmp.0, true).expect("read folder with misnamed dxil");
         assert!(loaded.is_empty());
         assert_eq!(REFUSED.load(Relaxed), before + 1, "misnamed .dxil must still be refused");
+    }
+
+    #[test]
+    fn amd_underwater_compute_interfaces_parse_cleanly() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        let mut dirs = vec![root.join("shaders").join("replace"), root.join("target").join("shader-replace")];
+        if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR") {
+            dirs.push(PathBuf::from(target_dir).join("shader-replace"));
+        }
+        let mut checked = 0usize;
+        for dir in dirs {
+            if !dir.is_dir() {
+                continue;
+            }
+            for name in [
+                "6871d6e4b3ac9a10.compute.interface",
+                "926c46bab3b86bd6.compute.interface",
+                "a10179ab7eda0dc3.compute.interface",
+            ] {
+                let p = dir.join(name);
+                if p.is_file() {
+                    let iface = read_interface(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+                    assert_eq!(iface.samplers.len(), 6, "{}", p.display());
+                    assert!(iface.samplers[4].1, "{} s4 must be compare sampler", p.display());
+                    assert!(iface.group_base.is_none(), "{}", p.display());
+                    assert!(!iface.strides, "{}", p.display());
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 3, "expected source AMD underwater .compute.interface sidecars");
     }
 }

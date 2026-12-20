@@ -1512,6 +1512,8 @@ pub(crate) struct HostPipeline {
     /// (available in release builds too so FSR reactive-mask tagging does not rely on
     /// diagnostics-only `state` text).
     pub(crate) alpha_blend: bool,
+    /// Dynamic RGB blend-factor scaling for `PS_corona` (`aa234683ca380edb`, `crate::corona`).
+    pub(crate) corona: bool,
     pub(crate) pso: ID3D12PipelineState,
     /// R2-2 / V3-6.1: optional DXR 1.2 SER RayGen-only state object sharing `root`
     /// for compute RT shaders replaced with a `.raygen.hlsl` SER library (`LARP_RT_SER=1`).
@@ -2459,6 +2461,7 @@ impl HostPipeline {
                 compute: true,
                 mesh: false,
                 alpha_blend: false,
+                corona: false,
                 pso,
                 ser,
                 root,
@@ -2651,6 +2654,7 @@ impl HostPipeline {
                 compute: false,
                 mesh: true,
                 alpha_blend,
+                corona: false,
                 pso,
                 ser: None,
                 root,
@@ -2737,19 +2741,26 @@ impl HostPipeline {
             Flags: flags,
             ..Default::default()
         };
-        // A pipeline with the geometry stage or zero-GS rectangle expansion
-        // has a name of its own on disk; the others keep theirs.
+        let corona = stages
+            .get(1)
+            .is_some_and(|&(ps, _, _, _)| crate::corona::enable(&ps.hash, &mut desc));
+        // A pipeline with the geometry stage, zero-GS rectangle expansion, or
+        // dynamic corona blend factor has a name of its own on disk; the others keep theirs.
         let name = |gs: Option<&Vec<u8>>| {
             g.with_described_raster(raster, quad, depth_bias.is_some(), |state| match gs {
                 Some(gs) => super::blobs::name_root_places(
-                    "graphics rectangles",
+                    if corona { "graphics rectangles corona" } else { "graphics rectangles" },
                     &root_blob,
                     &sampler_places,
                     &[code_bytes(&code(0)), code_bytes(&code(1)), &gs[..]],
                     state,
                 ),
-                None if zero_gs_rect => name_stages("graphics rectangles zero-gs", &[0, 1], state),
-                None => name_stages("graphics", &[0, 1], state),
+                None if zero_gs_rect => name_stages(
+                    if corona { "graphics rectangles zero-gs corona" } else { "graphics rectangles zero-gs" },
+                    &[0, 1],
+                    state,
+                ),
+                None => name_stages(if corona { "graphics corona" } else { "graphics" }, &[0, 1], state),
             })
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
@@ -2858,6 +2869,7 @@ impl HostPipeline {
             compute: false,
             mesh: false,
             alpha_blend,
+            corona,
             pso,
             ser: None,
             root,

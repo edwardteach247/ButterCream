@@ -3217,10 +3217,12 @@ pub(crate) fn present_with_descs(
         p.earlier_gen = None;
         false
     };
-    if plain {
+    if plain || crate::overlay::shown() {
         return aside(p, &STEPPED_ASIDE);
     }
     let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
+    // Measured on every frame with inputs, also one that steps aside below.
+    let gap = inputs_gap();
     if generator == Generator::Mvfg && !input_sizes_fit(inputs.render, inputs.vectors_size, inputs.copies.made_for) {
         return aside(p, &NO_INPUTS);
     }
@@ -3274,7 +3276,7 @@ pub(crate) fn present_with_descs(
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
     };
-    let reset = p.anew || inputs.reset || p.earlier.is_none() || p.earlier_gen != Some(inputs.generation);
+    let reset = p.anew || inputs.reset || p.earlier.is_none() || p.earlier_gen != Some(inputs.generation) || gap;
     let earlier = p.earlier.unwrap_or(view);
     // FSR, DittoSR, and MVFG treat `render` as `max_render`, so dynamic-res
     // steps below the created ceiling reuse the existing context without
@@ -4230,6 +4232,53 @@ fn clamp_step(step: Duration) -> Duration {
     step.clamp(Duration::from_millis(4), Duration::from_millis(160))
 }
 
+/// A frame with inputs that comes more than this after the one before it,
+/// and more than three usual intervals, starts frame generation's history
+/// anew (`70-fidelity 8b7e6c5`).
+const GAP_FLOOR_US: u64 = 100_000;
+
+/// The last frame with inputs, and the usual time between them (in microseconds).
+static LAST_INPUTS_US: AtomicU64 = AtomicU64::new(0);
+static USUAL_US: AtomicU64 = AtomicU64::new(0);
+/// Frames whose history was started anew for a gap, since the start.
+static GAP_RESETS: AtomicU64 = AtomicU64::new(0);
+
+/// How long the frame with inputs at `now_us` came after the one before it
+/// (`last`, which then holds `now_us`), if that is a gap: over
+/// [`GAP_FLOOR_US`] and over three `usual` intervals. A gap is not learnt
+/// as usual; never one on the first.
+fn history_gap(last: &AtomicU64, usual: &AtomicU64, now_us: u64) -> Option<u64> {
+    let now_us = now_us.max(1);
+    let before = last.swap(now_us, Relaxed);
+    if before == 0 {
+        return None;
+    }
+    let interval = now_us.saturating_sub(before);
+    let typical = usual.load(Relaxed);
+    if interval > GAP_FLOOR_US.max(typical.saturating_mul(3)) {
+        return Some(interval);
+    }
+    usual.store(if typical == 0 { interval } else { (typical * 7 + interval) / 8 }, Relaxed);
+    None
+}
+
+/// Whether the frame with inputs presented now comes after a gap
+/// ([`history_gap`]); counted, and said for the first few.
+fn inputs_gap() -> bool {
+    let Some(gap_us) = history_gap(&LAST_INPUTS_US, &USUAL_US, crate::host::now_us()) else {
+        return false;
+    };
+    if GAP_RESETS.fetch_add(1, Relaxed) < 8 {
+        tracing::info!(
+            gap_ms = gap_us / 1000,
+            usual_ms = USUAL_US.load(Relaxed) / 1000,
+            "frame generation: history starts anew, the frame with inputs before this one came long before (a hitch, \
+             a menu or a load; said 8 times at most)"
+        );
+    }
+    true
+}
+
 fn smooth_step(previous: Duration, measured: Duration) -> Duration {
     (clamp_step(previous) * 3 + clamp_step(measured)) / 4
 }
@@ -4617,6 +4666,8 @@ pub(super) fn take_streamline_frame<I, C, F>(
 }
 
 fn streamline_frame(inputs: Inputs) -> Option<ForStreamline> {
+    // Measured on every frame with inputs, also one not tagged below.
+    let gap = inputs_gap();
     if !input_sizes_fit(inputs.render, inputs.vectors_size, inputs.copies.made_for) {
         MISSING_INPUT.store(2, Relaxed);
         return None;
@@ -4651,7 +4702,7 @@ fn streamline_frame(inputs: Inputs) -> Option<ForStreamline> {
         earlier: earlier.unwrap_or(view),
         jitter: inputs.jitter,
         vectors_scale: inputs.vectors_scale,
-        reset: inputs.reset || earlier.is_none(),
+        reset: inputs.reset || earlier.is_none() || gap,
         depth_inverted: inputs.depth_inverted,
         vectors_jittered: inputs.vectors_jittered,
         keep: Box::new(inputs.copies.clone()),
@@ -4770,8 +4821,8 @@ impl ForStreamline {
 #[cfg(test)]
 mod pacing_tests {
     use super::{
-        Duration, Instant, Shown, VecDeque, anchor_deadlines, anchor_wait_cap, clamp_step, schedule_pictures,
-        smooth_step, take_due,
+        AtomicU64, Duration, Instant, Relaxed, Shown, VecDeque, anchor_deadlines, anchor_wait_cap, clamp_step,
+        history_gap, schedule_pictures, smooth_step, take_due,
     };
 
     #[test]
@@ -4782,6 +4833,18 @@ mod pacing_tests {
         assert_eq!(clamp_step(Duration::from_millis(120)), Duration::from_millis(120));
         assert_eq!(clamp_step(Duration::from_millis(250)), Duration::from_millis(160));
         assert_eq!(smooth_step(Duration::from_millis(24), Duration::from_millis(40)), Duration::from_millis(28));
+    }
+
+    #[test]
+    fn history_gap_detects_pauses_without_poisoning_usual() {
+        let last = AtomicU64::new(0);
+        let usual = AtomicU64::new(0);
+        assert_eq!(history_gap(&last, &usual, 10_000), None);
+        assert_eq!(history_gap(&last, &usual, 26_667), None);
+        assert_eq!(usual.load(Relaxed), 16_667);
+        assert_eq!(history_gap(&last, &usual, 200_000), Some(173_333));
+        assert_eq!(usual.load(Relaxed), 16_667);
+        assert_eq!(history_gap(&last, &usual, 216_667), None);
     }
 
     #[test]

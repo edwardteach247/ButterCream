@@ -107,7 +107,8 @@ mod cache;
 pub(crate) mod indirect_rays;
 mod megakernel;
 pub(crate) mod omm;
-mod scene_graph;
+pub(crate) mod ptlas;
+pub(crate) mod scene_graph;
 mod scratch;
 mod slim;
 
@@ -329,6 +330,7 @@ fn make_ready() -> Option<Ready> {
     let tier = if asked.is_ok() { options.RaytracingTier.0 } else { 0 };
     TIER.store(tier as u64, Ordering::Relaxed);
     tracing::info!(tier = format_args!("{}.{}", tier / 10, tier % 10), "host ray tracing: the device's ray-tracing tier");
+    ptlas::note_device(crate::hostcaps::of(&host.device).rt_tier, false);
     if tier < D3D12_RAYTRACING_TIER_1_1.0 {
         tracing::warn!("host ray tracing: needs tier 1.1 (inline ray queries, the tier-1.1 vertex formats)");
         return None;
