@@ -312,7 +312,11 @@ pub use watch::{
 };
 
 pub mod bug_bundle;
+pub mod card_waits;
 pub mod hud_layout;
+pub mod memwatch;
+pub mod offline;
+pub mod relaywatch;
 pub mod texture_override;
 pub mod w4;
 

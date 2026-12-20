@@ -60,6 +60,8 @@ pub mod resolve;
 mod stacks;
 mod threads;
 mod thunks;
+#[cfg(test)]
+mod title_image;
 mod tls;
 #[cfg(feature = "diagnostics")]
 mod tls_watch;

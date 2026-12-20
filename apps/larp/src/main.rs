@@ -978,9 +978,19 @@ fn prepare_safe_mode(
     let previous_crash = marker
         .as_ref()
         .is_some_and(safe_mode::CrashMarker::take_previous);
+    let (crash_streak, breaker_tripped) = marker
+        .as_ref()
+        .map_or((0, false), |m| m.note_launch_outcome(previous_crash));
+    if breaker_tripped {
+        tracing::warn!(
+            crash_streak,
+            limit = safe_mode::CIRCUIT_BREAKER_LIMIT,
+            "safe mode: 3-launch hang/crash circuit breaker tripped; escalating to strict Safe Mode"
+        );
+    }
     let (env_safe, env_strict) = safe_mode::from_env();
     let safe_requested = safe || safe_strict || env_safe || env_strict || previous_crash;
-    let strict_requested = safe_strict || env_strict;
+    let strict_requested = safe_strict || env_strict || breaker_tripped;
     if safe_requested {
         let mut plan = safe_mode::plan(
             true,
