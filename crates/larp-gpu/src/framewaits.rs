@@ -52,9 +52,11 @@ pub(crate) enum Call {
     /// A wait for a frame event that blocks (the flip event before each
     /// present).
     EventWait,
+    /// Deferred command-list drain pass (`70-fidelity`, `W14E-3`).
+    ListDrain,
 }
 
-const CALLS: usize = 6;
+const CALLS: usize = 7;
 const NAMES: [&str; CALLS] = [
     "ExecuteCommandLists",
     "a queue's Signal",
@@ -62,6 +64,7 @@ const NAMES: [&str; CALLS] = [
     "the present",
     "polls of a frame event",
     "blocking waits for a frame event",
+    "deferred list drain",
 ];
 
 /// Something the title's threads do in a frame, placed in the frame by
@@ -124,12 +127,18 @@ thread_local! {
 }
 
 /// A call being timed ([`call`]).
-pub(crate) struct Timed(Option<(Call, Instant)>);
+pub(crate) struct Timed(Option<(Call, Instant, bool)>);
 
 /// The title made the call `what` on this thread: timed until what this
-/// returns is dropped.
+/// returns is dropped. `Call::ListDrain` is timed even when nested inside an
+/// outer timed call (such as `ExecuteCommandLists` or `Present`) and forwards
+/// its sample to [`crate::cardzones::record_list_drain`].
 pub(crate) fn call(what: Call) -> Timed {
-    if !crate::cardzones::sums() || INSIDE.replace(true) {
+    if !crate::cardzones::sums() {
+        return Timed(None);
+    }
+    let nested_ok = matches!(what, Call::ListDrain);
+    if !nested_ok && INSIDE.replace(true) {
         return Timed(None);
     }
     match what {
@@ -137,14 +146,19 @@ pub(crate) fn call(what: Call) -> Timed {
         Call::Execute => happened(Then::Execute),
         _ => {}
     }
-    Timed(Some((what, Instant::now())))
+    Timed(Some((what, Instant::now(), !nested_ok)))
 }
 
 impl Drop for Timed {
     fn drop(&mut self) {
-        let Some((what, since)) = self.0 else { return };
-        INSIDE.set(false);
+        let Some((what, since, clear_inside)) = self.0 else { return };
+        if clear_inside {
+            INSIDE.set(false);
+        }
         let us = since.elapsed().as_micros() as u64;
+        if matches!(what, Call::ListDrain) {
+            crate::cardzones::record_list_drain(us);
+        }
         let sum = &IN[what as usize];
         sum[0].fetch_add(1, Relaxed);
         sum[1].fetch_add(us, Relaxed);
