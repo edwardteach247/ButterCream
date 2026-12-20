@@ -4426,7 +4426,7 @@ mod tests {
             assert_eq!(asks.get(), asks_after_first, "must not re-ask in the same map attempt");
 
             // Drop the later read on slot 1 and one of the two reads on slot 0.
-            let i = reads.borrow().iter().position(|&r| r == (s1 + 100, SLOT)).unwrap();
+            let i = reads.borrow().iter().position(|&r| r == (s1 + 100, SLOT - 100)).unwrap();
             reads.borrow_mut().remove(i);
             let i = reads.borrow().iter().position(|&r| r == (s0, SLOT)).unwrap();
             reads.borrow_mut().remove(i);

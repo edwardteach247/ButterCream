@@ -2049,7 +2049,8 @@ mod tests {
         // Unknown zero-size L3, overlapping masks, partial coverage, clipped SMT sibling: rejected.
         assert_eq!(validate_split_l3_topology(0xffff_ffff, &smt16, &[(0, 0xffff), (0, 0xffff_0000)]), None);
         assert_eq!(validate_split_l3_topology(0xffff_ffff, &smt16, &[(32, 0x1ffff), (32, 0xffff_0000)]), None);
-        assert_eq!(validate_split_l3_topology(0x0f0f_0f0f, &smt16, &[(32, 0xffff), (32, 0xffff_0000)]), None);
+        assert_eq!(validate_split_l3_topology(0xffff_ffff, &smt16, &[(32, 0x0fff), (32, 0xffff_0000)]), None);
+        assert_eq!(validate_split_l3_topology(0x0f0f_0f0f, &smt16, &[(32, 0xffff), (32, 0xffff_0000)]), Some([0x0f0f, 0x0f0f_0000]));
         assert_eq!(validate_split_l3_topology(0x5555_5555, &smt16, &[(32, 0xffff), (32, 0xffff_0000)]), None);
         // Mixed Zen 5 + Zen 5c core classes: rejected for SplitL3; uneven fast L3 rejected.
         let mut zen5_5c: Vec<(u8, u64)> = (0..12).map(|i| (0, 3u64 << (i * 2))).collect();
