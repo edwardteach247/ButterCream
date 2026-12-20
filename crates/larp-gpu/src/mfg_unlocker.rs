@@ -79,7 +79,16 @@ pub fn start(on: Option<bool>) {
         }
         let Some(dll) = find() else {
             let at = default_place().unwrap_or_else(|| PathBuf::from("bin\\mfg").join(DLL));
-            tracing::warn!("MFG Unlocker: opted in, but there is no {}; running without it", at.display());
+            let checked = exe_dir()
+                .map(|dir| {
+                    candidate_paths(&dir)
+                        .into_iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_else(|| at.display().to_string());
+            tracing::warn!("MFG Unlocker: opted in, but {DLL} was not found (checked: {checked}); running without it");
             return Start::Missing(at);
         };
         if let Some(dir) = exe_dir() {
@@ -145,23 +154,36 @@ fn exe_dir() -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.parent()?.to_owned())
 }
 
-/// `bin\mfg\MFGUnlocker.dll`, beside the program.
-fn default_place() -> Option<PathBuf> {
-    Some(exe_dir()?.join("mfg").join(DLL))
+/// `mfg\MFGUnlocker.dll` beside the executable (or `bin\mfg\MFGUnlocker.dll`
+/// when `exe_dir` is the game root, or `..\mfg\MFGUnlocker.dll` for `bin\tracy`).
+fn candidate_paths(dir: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![dir.join("mfg").join(DLL), dir.join("bin").join("mfg").join(DLL)];
+    if let Some(up) = dir.parent() {
+        paths.push(up.join("mfg").join(DLL));
+    }
+    paths
 }
 
-/// The DLL: `LARP_MFG_UNLOCKER_DLL`, else `mfg\` beside the program, else
-/// beside its folder (the profiling build runs from `bin\tracy`).
+/// The default expected location beside the program (using `..\mfg` when
+/// running from a profiling subfolder like `bin\tracy`).
+fn default_place() -> Option<PathBuf> {
+    let dir = exe_dir()?;
+    if dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("tracy"))
+        && let Some(up) = dir.parent()
+    {
+        return Some(up.join("mfg").join(DLL));
+    }
+    Some(dir.join("mfg").join(DLL))
+}
+
+/// The DLL: `LARP_MFG_UNLOCKER_DLL`, else `mfg\`, `bin\mfg\`, or `..\mfg\`.
 fn find() -> Option<PathBuf> {
     if let Some(named) = std::env::var_os("LARP_MFG_UNLOCKER_DLL").filter(|v| !v.is_empty()) {
         let named = PathBuf::from(named);
         return named.is_file().then_some(named);
     }
     let dir = exe_dir()?;
-    [Some(dir.join("mfg").join(DLL)), dir.parent().map(|up| up.join("mfg").join(DLL))]
-        .into_iter()
-        .flatten()
-        .find(|p| p.is_file())
+    candidate_paths(&dir).into_iter().find(|p| p.is_file())
 }
 
 /// Loads it for good; Windows' error code if not.

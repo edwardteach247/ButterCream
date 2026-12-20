@@ -108,17 +108,26 @@ impl Record {
         let Some(state) = &mut self.state else { return };
         let mut data = Vec::new();
         if kind == INPUT_LAYOUT {
-            // SAFETY: an input layout's description lies at +8; its
+            // WL-A14 (clean-room bounds/null hardening before `CStr::from_ptr`):
+            // reject short subobjects, empty/null element arrays, and null semantic names.
+            if size < 8 + std::mem::size_of::<D3D12_INPUT_LAYOUT_DESC>() {
+                return;
+            }
+            // SAFETY: an input layout's description lies at +8 within `size`; its
             // elements and their names are the title's, alive for the call.
             unsafe {
                 let layout = at.add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().read_unaligned();
-                if layout.pInputElementDescs.is_null() {
+                if layout.pInputElementDescs.is_null() || layout.NumElements == 0 {
                     return;
                 }
                 let elements = std::slice::from_raw_parts(layout.pInputElementDescs, layout.NumElements as usize);
                 data.extend_from_slice(&layout.NumElements.to_le_bytes());
                 for e in elements {
-                    let name = CStr::from_ptr(e.SemanticName.0.cast()).to_bytes();
+                    let name = if e.SemanticName.0.is_null() {
+                        &[][..]
+                    } else {
+                        CStr::from_ptr(e.SemanticName.0.cast()).to_bytes()
+                    };
                     data.extend_from_slice(&(name.len() as u32).to_le_bytes());
                     data.extend_from_slice(name);
                     for field in [
@@ -522,7 +531,10 @@ fn save_to(
     };
     let new_shaders: Vec<_> = fresh_shaders
         .into_iter()
-        .filter(|s| !disk.shaders.contains(&CompactKey8::parse(&s.hash)))
+        .filter(|s| {
+            !disk.shaders.contains(&CompactKey8::parse(&s.hash))
+                && !s.container.get(crate::memman::Kind::Container).is_empty()
+        })
         .collect();
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
@@ -552,7 +564,8 @@ fn save_to(
     disk.keys.extend(new.into_iter().map(|(key, _)| key));
     if !new_quads.is_empty() {
         let written = OpenOptions::new().create(true).append(true).open(dir.join(QUADS_FILE)).and_then(|mut file| {
-            file.write_all(new_quads.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())
+            file.write_all(new_quads.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())?;
+            file.sync_data()
         });
         match written {
             Ok(()) => disk.quads.extend(new_quads),
@@ -1211,6 +1224,36 @@ mod tests {
         assert!(dispatched_in(&dir).contains(&ke));
 
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn input_layout_subobject_guards_short_empty_and_null_semantic_names() {
+        let mut rec = Record::new(true);
+        let tiny = [0u8; 4];
+        // SAFETY: `tiny` is valid for 4 bytes and rejected before reading +8.
+        unsafe { rec.subobject(INPUT_LAYOUT, tiny.as_ptr(), tiny.len()) };
+        assert!(rec.state.as_ref().unwrap().is_empty());
+
+        let elem = D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: windows::core::PCSTR::null(),
+            SemanticIndex: 0,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32_FLOAT,
+            InputSlot: 0,
+            AlignedByteOffset: 0,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+            InstanceDataStepRate: 0,
+        };
+        let mut empty_buf = vec![0u8; 8 + std::mem::size_of::<D3D12_INPUT_LAYOUT_DESC>()];
+        let empty = D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: &elem, NumElements: 0 };
+        // SAFETY: aligned write into our Vec.
+        unsafe { empty_buf.as_mut_ptr().add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().write_unaligned(empty) };
+        unsafe { rec.subobject(INPUT_LAYOUT, empty_buf.as_ptr(), empty_buf.len()) };
+        assert!(rec.state.as_ref().unwrap().is_empty());
+
+        let one = D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: &elem, NumElements: 1 };
+        unsafe { empty_buf.as_mut_ptr().add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().write_unaligned(one) };
+        unsafe { rec.subobject(INPUT_LAYOUT, empty_buf.as_ptr(), empty_buf.len()) };
+        assert!(!rec.state.as_ref().unwrap().is_empty());
     }
 
     #[test]

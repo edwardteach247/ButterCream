@@ -4292,9 +4292,13 @@ impl HostHeap {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let kept = make(view, self.cpu(index));
+        let kept = make_for_heap(view, self.cpu(index), self.sampler);
         if kept.is_none() {
-            let _ = neutral_for(view, self.cpu(index));
+            if self.sampler {
+                self.null_sampler(index);
+            } else {
+                let _ = neutral_for(view, self.cpu(index));
+            }
         }
         self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
         let kept = kept.map(|k| k.0);
@@ -5832,6 +5836,7 @@ impl HostHeap {
                     Some(&mut local_shadow),
                     &mut failure,
                     !self.sampler,
+                    self.sampler,
                     &mut paging,
                 );
                 if let Some(slot) = out_shadow.as_deref_mut() {
@@ -8063,7 +8068,11 @@ fn ahead_range(view: &View) -> Option<(u64, u64)> {
 /// or `None` if it cannot.
 
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
-    make_with_shadow(view, at, None, false)
+    make_for_heap(view, at, matches!(view, View::Sampler(_) | View::ConsoleSampler(_)))
+}
+
+fn make_for_heap(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, sampler: bool) -> Option<(Kept, u32)> {
+    make_with_shadow(view, at, None, false, sampler)
 }
 
 /// Like [`make`], also returning the `((Found, view_addr, view_len), (base, width))`
@@ -8076,7 +8085,7 @@ pub(super) fn make_with_resolved(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, u32, Option<((crate::shadow::Found, u64, u64), (u64, u64))>)> {
     let mut resolved = None;
-    let (mut kept, shift) = make_with_shadow(view, at, Some(&mut resolved), false)?;
+    let (mut kept, shift) = make_with_shadow(view, at, Some(&mut resolved), false, false)?;
     if kept.is_none()
         && let Some((ref found, _)) = resolved
     {
@@ -8093,10 +8102,228 @@ fn make_with_shadow(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     out_shadow: Option<&mut Option<(crate::shadow::Found, (u64, u64))>>,
     bindless: bool,
+    sampler: bool,
 ) -> Option<(Kept, u32)> {
     let mut failure = None;
     let mut paging = PagingAttempt::default();
-    make_with_shadow_ext(view, at, None, None, out_shadow, &mut failure, bindless, &mut paging)
+    make_with_shadow_ext(view, at, None, None, out_shadow, &mut failure, bindless, sampler, &mut paging)
+}
+
+/// Records of the wrong heap kind rejected before calling `CreateSampler` or
+/// view creation (`W14A-16`, `88-victory-low-end f7872e9`, AMD `amdxc64.dll+0x17cc7d6`).
+pub(crate) static KIND_MISMATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Texture SRV creations refused by `ID3D12Device15::TryCreateShaderResourceView`
+/// and replaced with a dimension-matching hardware NULL SRV (`WL-A8`,
+/// `66-native-runtime-amd cc7adb80`, GPL-3.0-or-later).
+pub(crate) static SRV_TRY_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+const IID_ID3D12_DEVICE15: windows::core::GUID =
+    windows::core::GUID::from_u128(0x76cff76f_1e9b_4450_8cdc_34f1af788e5b);
+
+type TryCreateTexSrvFn = unsafe extern "system" fn(
+    *mut std::ffi::c_void,
+    *mut std::ffi::c_void,
+    *const D3D12_SHADER_RESOURCE_VIEW_DESC,
+    D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> windows::core::HRESULT;
+
+struct TexTrySrv {
+    device15: windows::core::IUnknown,
+    create: TryCreateTexSrvFn,
+}
+// SAFETY: D3D12 devices are free-threaded COM objects.
+unsafe impl Send for TexTrySrv {}
+// SAFETY: as above.
+unsafe impl Sync for TexTrySrv {}
+
+fn try_create_srv_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let disabled = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        };
+        !disabled("LARP_TRY_CREATE_SRV") && !disabled("LARP_BYTE_VIEWS")
+    })
+}
+
+fn tex_try_srv(device: &ID3D12Device) -> Option<&'static TexTrySrv> {
+    use windows::core::Interface;
+    const UNINIT: usize = 1;
+    static FAST: std::sync::atomic::AtomicPtr<TexTrySrv> =
+        std::sync::atomic::AtomicPtr::new(UNINIT as *mut TexTrySrv);
+    static SLOT: std::sync::OnceLock<Option<TexTrySrv>> = std::sync::OnceLock::new();
+    let p = FAST.load(std::sync::atomic::Ordering::Acquire);
+    if p as usize != UNINIT {
+        // SAFETY: once published, `p` is null or `&'static TexTrySrv` in `SLOT`.
+        return unsafe { p.as_ref() };
+    }
+    let res = SLOT
+        .get_or_init(|| {
+            if !try_create_srv_on() {
+                return None;
+            }
+            let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+            // SAFETY: live device; `raw` owns a reference when successful.
+            let dev15 = unsafe { device.query(&IID_ID3D12_DEVICE15, &mut raw) }
+                .ok()
+                .ok()
+                .filter(|()| !raw.is_null())
+                .map(|()| unsafe { windows::core::IUnknown::from_raw(raw) })?;
+            let index = std::mem::size_of::<ID3D12Device14_Vtbl>() / std::mem::size_of::<usize>() + 2;
+            // SAFETY: `ID3D12Device15` appends `RegisterTrimNotificationCallback`,
+            // `UnregisterTrimNotificationCallback`, and `TryCreateShaderResourceView`.
+            let create = unsafe { *(*dev15.as_raw().cast::<*const TryCreateTexSrvFn>()).add(index) };
+            Some(TexTrySrv { device15: dev15, create })
+        })
+        .as_ref();
+    FAST.store(
+        res.map_or(std::ptr::null_mut(), |r| (r as *const TexTrySrv).cast_mut()),
+        std::sync::atomic::Ordering::Release,
+    );
+    res
+}
+
+fn safe_null_srv_for_refused(desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    let Some(d) = desc else {
+        return D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV { Flags: D3D12_BUFFER_SRV_FLAG_RAW, ..Default::default() },
+            },
+        };
+    };
+    let base = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ViewDimension: d.ViewDimension,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        ..Default::default()
+    };
+    match d.ViewDimension {
+        D3D12_SRV_DIMENSION_TEXTURE1D => D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture1D: D3D12_TEX1D_SRV { MostDetailedMip: 0, MipLevels: 1, ResourceMinLODClamp: 0.0 },
+            },
+            ..base
+        },
+        D3D12_SRV_DIMENSION_TEXTURE1DARRAY => D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture1DArray: D3D12_TEX1D_ARRAY_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                    FirstArraySlice: 0,
+                    ArraySize: 1,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+            ..base
+        },
+        D3D12_SRV_DIMENSION_TEXTURE2D => D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+            ..base
+        },
+        D3D12_SRV_DIMENSION_TEXTURE2DARRAY => D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                    FirstArraySlice: 0,
+                    ArraySize: 1,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+            ..base
+        },
+        D3D12_SRV_DIMENSION_TEXTURE2DMS => base,
+        D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY => D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DMSArray: D3D12_TEX2DMS_ARRAY_SRV { FirstArraySlice: 0, ArraySize: 1 },
+            },
+            ..base
+        },
+        D3D12_SRV_DIMENSION_TEXTURE3D => D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture3D: D3D12_TEX3D_SRV { MostDetailedMip: 0, MipLevels: 1, ResourceMinLODClamp: 0.0 },
+            },
+            ..base
+        },
+        D3D12_SRV_DIMENSION_TEXTURECUBE => D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCube: D3D12_TEXCUBE_SRV { MostDetailedMip: 0, MipLevels: 1, ResourceMinLODClamp: 0.0 },
+            },
+            ..base
+        },
+        D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                    First2DArrayFace: 0,
+                    NumCubes: 1,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+            ..base
+        },
+        _ => D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV { Flags: D3D12_BUFFER_SRV_FLAG_RAW, ..Default::default() },
+            },
+        },
+    }
+}
+
+/// Creates a texture SRV via `ID3D12Device15::TryCreateShaderResourceView`
+/// when available, falling back to a dimension-matching hardware NULL SRV on
+/// refusal instead of removing the device (`WL-A8`).
+unsafe fn create_tex_srv_checked(
+    device: &ID3D12Device,
+    texture: &ID3D12Resource,
+    desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    what: &'static str,
+) -> bool {
+    use windows::core::Interface;
+    if let Some(try_srv) = tex_try_srv(device) {
+        let d_ptr = desc.map_or(std::ptr::null(), std::ptr::from_ref);
+        // SAFETY: live device15, live texture, and valid descriptor handle.
+        let hr = unsafe { (try_srv.create)(try_srv.device15.as_raw(), texture.as_raw(), d_ptr, at) };
+        if hr.is_ok() {
+            return true;
+        }
+        let n = SRV_TRY_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let fallback = safe_null_srv_for_refused(desc);
+        if n <= 16 {
+            tracing::warn!(
+                what,
+                hr = format_args!("{:#x}", hr.0 as u32),
+                dim = fallback.ViewDimension.0,
+                count = n,
+                "descriptor: TryCreateShaderResourceView refused texture SRV; writing null SRV"
+            );
+        }
+        // SAFETY: null resource + guaranteed-valid matching null SRV descriptor.
+        unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&fallback), at) };
+        return false;
+    }
+    // SAFETY: older D3D12 runtime without ID3D12Device15; live texture and slot.
+    unsafe { device.CreateShaderResourceView(texture, desc.map(std::ptr::from_ref), at) };
+    true
 }
 
 #[inline(never)]
@@ -8109,8 +8336,18 @@ fn make_with_shadow_ext(
     out_shadow: Option<&mut Option<(crate::shadow::Found, (u64, u64))>>,
     failure: &mut Option<BufferFailure>,
     bindless: bool,
+    sampler: bool,
     paging: &mut PagingAttempt,
 ) -> Option<(Kept, u32)> {
+    // W14A-16 (`88-victory-low-end f7872e9`, GPL-3.0-or-later): never write a
+    // sampler into a view slot or a view into a sampler slot. On AMD drivers
+    // (`amdxc64.dll+0x17cc7d6`), CPU view slots hold internal descriptor
+    // pointers that `CreateSampler` corrupts into non-canonical addresses.
+    if matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) != sampler {
+        KIND_MISMATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        once!(sampler, ?view, "descriptor: a record of the other kind of heap was not made");
+        return None;
+    }
     let host = host()?;
     let device = &host.device;
     match view {
@@ -8200,13 +8437,13 @@ fn make_with_shadow_ext(
                     copy.mark_in_bindless_heap();
                 }
                 // SAFETY: a live texture and a slot of our heap.
-                unsafe {
-                    device.CreateShaderResourceView(
-                        texture,
-                        desc.as_ref().map(std::ptr::from_ref),
-                        at,
-                    )
+                let ok = unsafe {
+                    create_tex_srv_checked(device, texture, desc.as_ref(), at, "object texture SRV")
                 };
+                if !ok {
+                    crate::shows::wrote(at, None, "null (TryCreateShaderResourceView refused)");
+                    return Some((None, 0));
+                }
                 crate::shows::wrote(at, Some(texture), "as a shader view of an object");
                 Some((Some(texture.clone()), 0))
             } else if let (Some((data, len)), Some(desc)) =
@@ -8318,7 +8555,7 @@ fn make_with_shadow_ext(
                 return make_event(view, at, paging).map(|(kept, _)| (kept, 0));
             }
             if let Some(view) = placed_texture_with(view, true) {
-                let made = make_with_shadow_ext(&view, at, None, None, None, failure, bindless, paging);
+                let made = make_with_shadow_ext(&view, at, None, None, None, failure, bindless, false, paging);
                 #[cfg(feature = "diagnostics")]
                 if made.is_none()
                     && let View::Shader(r, _) = view
@@ -8431,7 +8668,11 @@ fn make_event_found_ref<'a>(
     #[cfg(feature = "diagnostics")]
     crate::nullviews::made(if ready { 0 } else { crate::nullviews::NOT_FILLED });
     // SAFETY: a live texture and a slot of our heap.
-    unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    if !unsafe { create_tex_srv_checked(&host.device, texture, Some(&desc), at, "placed texture SRV") } {
+        #[cfg(feature = "diagnostics")]
+        crate::nullviews::made(crate::nullviews::REFUSED);
+        return None;
+    }
     // View-age accounting (`17-revive` `ad98511` / `larpcity/larp#5655`; unwatched on native Windows).
     if crate::texevents::view_age_watched() {
         use std::sync::atomic::Ordering::Relaxed;
@@ -8792,7 +9033,9 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<&'static 
         },
     };
     // SAFETY: a slot of our heap; a live `'static` texture in shader-read state.
-    unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    if !unsafe { create_tex_srv_checked(&host.device, texture, Some(&desc), at, "neutral texture SRV") } {
+        return None;
+    }
     #[cfg(feature = "diagnostics")]
     crate::shows::wrote(at, Some(texture), "neutral");
     Some(texture)

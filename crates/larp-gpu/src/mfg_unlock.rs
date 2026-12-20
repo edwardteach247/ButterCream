@@ -1068,13 +1068,32 @@ fn enum_process_modules() -> Option<Vec<HMODULE>> {
     }
 }
 
+fn should_unlock_loaded_providers(
+    enabled: bool,
+    external_loaded: bool,
+    arch: Arch,
+    is_discrete_nvidia: Option<bool>,
+) -> bool {
+    enabled && !external_loaded && arch == Arch::Ada && is_discrete_nvidia == Some(true)
+}
+
 /// Inspects loaded `nvngx_dlssg*.dll` and NVIDIA OTA `\models\{dlssg,dlss_g}\*.bin`
-/// modules and patches the Ada `ngx_mfg_gate` when `on() && arch() == Arch::Ada`
-/// (never patches on `Blackwell` or when an external unlocker DLL is loaded).
+/// modules and patches the Ada `ngx_mfg_gate` only on an initialized proprietary
+/// discrete NVIDIA adapter (never patches on NVK, unknown hosts, `Blackwell`, or
+/// when an external unlocker DLL is loaded; `02-larpcity #429`).
 pub fn try_unlock_loaded_providers() {
     use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
 
-    if !on() || crate::mfg_unlocker::loaded() || arch() != Arch::Ada {
+    let enabled = on();
+    let external_loaded = crate::mfg_unlocker::loaded();
+    let gpu_arch = arch();
+    if !enabled || external_loaded || gpu_arch != Arch::Ada {
+        return;
+    }
+    // Fail closed until the D3D12 host identifies the proprietary NVIDIA driver.
+    let is_discrete_nvidia =
+        crate::host::host_if_initialized().map(|host| host.is_discrete_nvidia());
+    if !should_unlock_loaded_providers(enabled, external_loaded, gpu_arch, is_discrete_nvidia) {
         return;
     }
     let Some(modules) = enum_process_modules() else {
@@ -1311,6 +1330,21 @@ mod tests {
             "190_E658703.bin"
         ));
         assert!(!is_dlssg_provider_path(r"C:\Larp\bin\dlss\nvngx_dlss.dll", "nvngx_dlss.dll"));
+    }
+
+    #[test]
+    fn mfg_unlocker_requires_proprietary_nvidia_ada_host() {
+        let eligible = |enabled, external_loaded, arch, host| {
+            should_unlock_loaded_providers(enabled, external_loaded, arch, host)
+        };
+        assert!(eligible(true, false, Arch::Ada, Some(true)));
+        assert!(!eligible(true, false, Arch::Ada, Some(false)));
+        assert!(!eligible(true, false, Arch::Ada, None));
+        assert!(!eligible(false, false, Arch::Ada, Some(true)));
+        assert!(!eligible(true, true, Arch::Ada, Some(true)));
+        assert!(!eligible(true, false, Arch::Blackwell, Some(true)));
+        assert!(!eligible(true, false, Arch::AmpereTuring, Some(true)));
+        assert!(!eligible(true, false, Arch::Other, Some(true)));
     }
 
     #[test]

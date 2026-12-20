@@ -207,7 +207,9 @@ const QUALITY: f32 = 2.0 / 3.0;
 
 fn native_allowed(console: crate::console::Console, upscaler: u32, output: Option<(u32, u32)>) -> bool {
     console == crate::console::Console::SeriesX
-        || (matches!(upscaler, DLSS | DLSS_RR)
+        // WL-E4 (`61-aura d1979c2`, GPL-3.0-or-later): offer Native AA up to
+        // 1440p for FSR and XeSS alongside DLSS/DLSS-RR on Series S.
+        || (matches!(upscaler, DLSS | DLSS_RR | FSR | XESS)
             && matches!(
                 output,
                 Some((1280, 720 | 800) | (1664, 936) | (1680, 1050) | (1920, 1080 | 1200) | (2560, 1440))
@@ -665,15 +667,19 @@ mod own_scale_and_series_s_tests {
     }
 
     #[test]
-    fn series_s_dlaa_allowed_up_to_1440p_for_dlss_only() {
+    fn series_s_native_aa_allowed_up_to_1440p_for_dlss_fsr_and_xess() {
         use crate::console::Console;
-        assert!(native_allowed(Console::SeriesS, DLSS, Some((2560, 1440))));
-        assert!(native_allowed(Console::SeriesS, DLSS, Some((1920, 1080))));
-        assert!(!native_allowed(Console::SeriesS, DLSS, Some((3840, 2160))));
-        assert!(!native_allowed(Console::SeriesS, FSR, Some((1920, 1080))));
-        assert!(!native_allowed(Console::SeriesS, DLSS, None));
-        assert_eq!(resolved_scale(1.0, Console::SeriesS, DLSS, Some((2560, 1440))), 1.0);
-        assert_eq!(resolved_scale(1.0, Console::SeriesS, DLSS, Some((3840, 2160))), QUALITY);
+        for backend in [DLSS, DLSS_RR, FSR, XESS] {
+            assert!(native_allowed(Console::SeriesS, backend, Some((2560, 1440))));
+            assert!(native_allowed(Console::SeriesS, backend, Some((1920, 1080))));
+            assert!(native_allowed(Console::SeriesS, backend, Some((1280, 720))));
+            assert!(!native_allowed(Console::SeriesS, backend, Some((3840, 2160))));
+            assert!(!native_allowed(Console::SeriesS, backend, None));
+            assert_eq!(resolved_scale(1.0, Console::SeriesS, backend, Some((2560, 1440))), 1.0);
+            assert_eq!(resolved_scale(1.0, Console::SeriesS, backend, Some((3840, 2160))), QUALITY);
+        }
+        assert!(!native_allowed(Console::SeriesS, OWN, Some((1920, 1080))));
+        assert_eq!(resolved_scale(1.0, Console::SeriesS, OWN, Some((1280, 720))), QUALITY);
         assert_eq!(scaled_size_for(1920, 1080, 1.0, DLSS), (1920, 1080));
         assert_eq!(scaled_size_for(3440, 1440, 0.58, DLSS), (2000, 832));
     }
