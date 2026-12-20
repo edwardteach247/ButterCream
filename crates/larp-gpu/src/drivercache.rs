@@ -69,6 +69,10 @@ const TRIM_PAUSE: Duration = Duration::from_millis(2);
 const FIND_CACHE_TTL: Duration = Duration::from_secs(120);
 /// Available memory under which views are taken out again, in MB.
 const DEFAULT_LOW_MB: u64 = 2048;
+/// Periodic re-trim cadence (seconds) while physical RAM remains under `low_mb`
+/// (`W14C-6`, adapted from `20-tequila`, GPL-3.0-or-later). Controlled by
+/// `LARP_DRIVER_CACHE_RETRIM` (default ON; `0`/`off`/`false`/`no` disables).
+const PRESSURE_RETRIM_SECS: u64 = 30;
 /// On `>= 64 GB` RAM workstations (`>= 48 GiB` usable), keep NVIDIA `*.nvph` shader
 /// cache views warm in physical RAM while `>= 4 GiB` physical RAM remains
 /// available (`LARP_DRIVER_CACHE_KEEP_WARM=0` disables). On 32 GB hosts, letting
@@ -141,6 +145,44 @@ fn pressure_backoff(base_period: Duration, zero_gain_streak: u32) -> Duration {
     };
     let secs = base_period.as_secs().saturating_mul(mult).clamp(base_period.as_secs(), MAX_PRESSURE_BACKOFF_SECS);
     Duration::from_secs(secs)
+}
+
+fn parse_retrim_enabled(env: Option<&str>) -> bool {
+    !matches!(
+        env.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+fn retrim_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_retrim_enabled(std::env::var("LARP_DRIVER_CACHE_RETRIM").ok().as_deref());
+        if !on {
+            tracing::info!(
+                "driver shader cache: 30 s RAM-pressure re-trim disabled (LARP_DRIVER_CACHE_RETRIM=0)"
+            );
+        }
+        on
+    })
+}
+
+/// Computes the next poll/re-trim interval: while physical RAM stays below
+/// `low_mb` and `LARP_DRIVER_CACHE_RETRIM` is enabled, tightens the base
+/// cadence to `PRESSURE_RETRIM_SECS` (30 s), scaling up with zero-gain backoff
+/// (`30 s -> 90 s -> 300 s`, capped at `MAX_PRESSURE_BACKOFF_SECS`).
+fn pressure_retrim_period(
+    base_period: Duration,
+    short_mem: bool,
+    retrim_on: bool,
+    zero_gain_streak: u32,
+) -> Duration {
+    let effective_base = if retrim_on && short_mem {
+        base_period.min(Duration::from_secs(PRESSURE_RETRIM_SECS))
+    } else {
+        base_period
+    };
+    pressure_backoff(effective_base, zero_gain_streak)
 }
 
 /// `LARP_DRIVER_CACHE_PRESSURE_MB`: available MB under which every view is
@@ -556,6 +598,7 @@ fn run(every: u64) {
     }
     let mut done = Vec::new();
     let low_mb = low_mb();
+    let retrim_on = retrim_enabled();
     let mut looks = 0u32;
     let base_period = Duration::from_secs(every);
     let mut period = base_period;
@@ -647,7 +690,9 @@ fn run(every: u64) {
             // Once post-warmup (or a follow-up look) finds no large (>= 32 MiB)
             // driver cache mapped, back off immediately to 300s until `blobs::MADE`
             // advances or memory pressure triggers a scan.
-            if is_early || looks >= 2 {
+            if retrim_on && short_mem {
+                period = pressure_retrim_period(base_period, true, true, zero_gain_streak);
+            } else if is_early || looks >= 2 {
                 period = base_period.max(Duration::from_secs(IDLE_POLL_SECS));
             }
             continue;
@@ -658,13 +703,21 @@ fn run(every: u64) {
         let pressure_ready = next_pressure_at.is_none_or(|at| now >= at);
         let (views, again) = if is_retrim {
             (found, true)
-        } else if views.is_empty() && short_of_memory(available, low_mb) && pressure_ready {
+        } else if views.is_empty() && short_mem && pressure_ready {
             (found, true)
         } else {
             (views, false)
         };
         if views.is_empty() {
-            if looks >= LOOKS {
+            if retrim_on && short_mem {
+                let target = next_pressure_at
+                    .map(|at| {
+                        at.saturating_duration_since(now)
+                            .max(Duration::from_secs(1))
+                    })
+                    .unwrap_or_else(|| pressure_retrim_period(base_period, true, true, zero_gain_streak));
+                period = target.min(Duration::from_secs(MAX_PRESSURE_BACKOFF_SECS));
+            } else if looks >= LOOKS {
                 let target = next_pressure_at
                     .map(|at| at.saturating_duration_since(now).max(base_period))
                     .unwrap_or_else(|| base_period.max(Duration::from_secs(IDLE_POLL_SECS)));
@@ -691,7 +744,7 @@ fn run(every: u64) {
             record_trimmed_views(&views, &mut done);
             if freed < MIN_PRESSURE_GAIN_BYTES {
                 zero_gain_streak = zero_gain_streak.saturating_add(1);
-                let cooldown = pressure_backoff(base_period, zero_gain_streak);
+                let cooldown = pressure_retrim_period(base_period, short_mem, retrim_on, zero_gain_streak);
                 next_pressure_at = Some(Instant::now() + cooldown);
                 period = cooldown;
                 tracing::debug!(
@@ -705,7 +758,7 @@ fn run(every: u64) {
             } else {
                 zero_gain_streak = 0;
                 next_pressure_at = None;
-                period = base_period;
+                period = pressure_retrim_period(base_period, short_mem, retrim_on, 0);
                 tracing::info!(
                     find_ms,
                     unlock_ms,
@@ -725,8 +778,13 @@ fn run(every: u64) {
             next_pressure_at = None;
             record_trimmed_views(&views, &mut done);
             // Once the driver cache view is trimmed, immediately back off to
-            // `IDLE_POLL_SECS` (300s) instead of re-walking the VAS every 60s.
-            period = base_period.max(Duration::from_secs(IDLE_POLL_SECS));
+            // `IDLE_POLL_SECS` (300s) unless physical RAM is already tight with
+            // `LARP_DRIVER_CACHE_RETRIM` active (`30 s` re-trim cadence).
+            period = if retrim_on && short_of_memory(avail_after, low_mb) {
+                pressure_retrim_period(base_period, true, true, 0)
+            } else {
+                base_period.max(Duration::from_secs(IDLE_POLL_SECS))
+            };
             tracing::info!(
                 early = is_early,
                 find_ms,
@@ -1375,6 +1433,24 @@ mod tests {
         assert_eq!(pressure_backoff(base, 1), Duration::from_secs(180));
         assert_eq!(pressure_backoff(base, 2), Duration::from_secs(600));
         assert_eq!(pressure_backoff(base, 10), Duration::from_secs(600));
+    }
+
+    #[test]
+    fn pressure_retrim_uses_30s_cadence_when_enabled_and_short() {
+        assert!(parse_retrim_enabled(None));
+        assert!(parse_retrim_enabled(Some("1")));
+        assert!(!parse_retrim_enabled(Some("0")));
+        assert!(!parse_retrim_enabled(Some("off")));
+        let base = Duration::from_secs(60);
+        assert_eq!(pressure_retrim_period(base, true, true, 0), Duration::from_secs(30));
+        assert_eq!(pressure_retrim_period(base, true, true, 1), Duration::from_secs(90));
+        assert_eq!(pressure_retrim_period(base, true, true, 2), Duration::from_secs(300));
+        assert_eq!(pressure_retrim_period(base, true, false, 0), Duration::from_secs(60));
+        assert_eq!(pressure_retrim_period(base, false, true, 0), Duration::from_secs(60));
+        assert_eq!(
+            pressure_retrim_period(Duration::from_secs(15), true, true, 0),
+            Duration::from_secs(15)
+        );
     }
 
     #[test]
