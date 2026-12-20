@@ -904,6 +904,7 @@ const MIN_SENS: f32 = 0.05;
 const MAX_SENS: f32 = 10.0;
 
 #[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
 pub(crate) struct ControlMeta {
     pub(crate) key: &'static str,
     pub(crate) aliases: &'static [&'static str],
@@ -2151,6 +2152,7 @@ fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
         .map_err(|e| e.to_string())
 }
 
+#[allow(dead_code)]
 pub(crate) fn controls_path() -> PathBuf {
     store().lock().unwrap_or_else(|e| e.into_inner()).path.clone()
 }
@@ -2259,6 +2261,7 @@ pub(crate) fn set_vehicle_auto_center_mode(mode: AutoCenterMode) -> Result<PathB
     })
 }
 
+#[allow(dead_code)]
 pub(crate) fn scope_zoom() -> bool {
     let _ = load_config();
     SCOPE_WHEEL_ZOOM.load(Ordering::Relaxed)

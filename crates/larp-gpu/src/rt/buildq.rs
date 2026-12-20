@@ -375,6 +375,18 @@ impl SuperBatchAccumulator {
         Some(ret)
     }
 
+    /// Detaches and returns the active transient-pool slab once the owning `Pending`
+    /// compute list is closed/submitted so `Pending` never keeps `Arc<RecycledUav>` pinned
+    /// alive past GPU retirement (preventing `CardTransient` heap leaks when `Arc<Pending>`
+    /// outlives submission in `PostBuild`/`Boundary`/compaction handles).
+    fn release_slab(&mut self) -> Option<ActiveSlab> {
+        self.builds = 0;
+        self.active_epoch = None;
+        self.dest_ranges.clear();
+        self.scratch_ranges.clear();
+        self.active.take()
+    }
+
     #[cfg(test)]
     pub(super) fn clear_after_flush(&mut self) -> usize {
         let flushed = self.builds;
@@ -1347,7 +1359,14 @@ fn launch_ready(
     rt_tiles: Option<(&ID3D12Fence, u64)>,
     was_deferred: bool,
 ) {
-    let Some(list) = p.list.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+    let list_opt = p.list.lock().unwrap_or_else(|e| e.into_inner()).take();
+    // Always detach `Pending`'s super-batch slab reference once `p.list` is taken:
+    // the command list already holds its own `Arc<RecycledUav>` until GPU retirement,
+    // so keeping a second `Arc` inside `Pending` would pin `CardTransient` VRAM for
+    // the entire lifetime of any `PostBuild`/`Boundary` holding `Arc<Pending>`.
+    let dropped_slab = p.super_batch.lock().unwrap_or_else(|e| e.into_inner()).release_slab();
+    drop(dropped_slab);
+    let Some(list) = list_opt else {
         p.launched.store(true, Ordering::Release);
         if was_deferred {
             DEFERRED.finish_one();
@@ -1824,5 +1843,12 @@ mod tests {
             acc_cap.record_build((0x8000_6000, 0x8000_6000), (0x7000_3000, 0x7000_4000), 5, false),
             BatchStep::FlushScratchOverflow
         );
+
+        // `release_slab()` detaches slab + resets wave state cleanly on launch.
+        assert!(acc_cap.release_slab().is_none());
+        assert_eq!(acc_cap.builds, 0);
+        assert!(acc_cap.dest_ranges.is_empty());
+        assert!(acc_cap.scratch_ranges.is_empty());
+        assert_eq!(super::super::scratch::DEFAULT_SUPER_BATCH_SLAB_BYTES, 1 << 20);
     }
 }

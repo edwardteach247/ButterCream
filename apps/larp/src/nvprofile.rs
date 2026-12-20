@@ -1243,6 +1243,7 @@ pub fn install(opts: &InstallOptions, exes: &[String]) -> Result<()> {
     install_with(&mut drs, &effective, exes, own.as_deref())
 }
 
+#[allow(dead_code)]
 pub fn remove() -> Result<()> {
     remove_with_force(false)
 }

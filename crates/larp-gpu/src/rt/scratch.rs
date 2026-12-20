@@ -145,8 +145,11 @@ pub(super) fn take() -> Guard {
 /// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT` for scratch sub-slices.
 pub(super) const SCRATCH_ALIGN: u64 = 256;
 
-/// Default transient-pool scratch slab size for cross-call RT BLAS super-batches (`8 MiB`).
-pub(super) const DEFAULT_SUPER_BATCH_SLAB_BYTES: u64 = 8 << 20;
+/// Default transient-pool scratch slab size for cross-call RT BLAS super-batches (`1 MiB`).
+/// Sized to pack a wave of independent BLAS builds without ballooning `CardTransient` heaps
+/// when many `Pending` compute lists overlap; any single build larger than `1 MiB` allocates
+/// `aligned` directly.
+pub(super) const DEFAULT_SUPER_BATCH_SLAB_BYTES: u64 = 1 << 20;
 
 /// Proven-disjoint 256-byte-aligned scratch slice allocated from a single
 /// `LARP_RT_TRANSIENT_POOL` buffer for cross-call BLAS super-batching (`PEG-9`).
