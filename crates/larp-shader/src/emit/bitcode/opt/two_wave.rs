@@ -394,7 +394,7 @@ mod tests {
         assert!(!m.blocks[e].body.iter().any(|&id| matches!(m.insts[id as usize].op, Op::AtomicRmw(..))));
         assert!(!m.blocks[e].body.iter().any(|&id| matches!(m.insts[id as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.barrier")));
         assert!(m.blocks[e].body.iter().any(|&id| matches!(m.insts[id as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.waveAnyTrue")));
-        m.optimise(super::DEAD);
+        m.optimise(super::super::DEAD);
         assert!(m.globals.is_empty(), "dead 1-dword LDS counter must drop");
         m.verify().expect("valid SSA after exact_two_wave_entry");
     }

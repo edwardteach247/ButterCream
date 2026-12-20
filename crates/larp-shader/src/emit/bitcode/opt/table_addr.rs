@@ -572,7 +572,8 @@ mod tests {
         let i1t = m.int(1);
         let i32t = m.int(32);
         let void = m.void();
-        let handle_ty = m.named_struct("dx.types.Handle", vec![m.ptr(i8t)]);
+        let i8_ptr = m.ptr(i8t);
+        let handle_ty = m.named_struct("dx.types.Handle", vec![i8_ptr]);
         let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
         let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
         let res_ret_ty = m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
