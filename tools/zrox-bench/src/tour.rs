@@ -59,6 +59,7 @@ pub struct SceneSpec {
     pub pan_s: u32,
     pub cam_fov: f32,
     pub cam_dz: f32,
+    pub cam_pitch_deg: f32,
     pub cam_mode: CamMode,
     pub chaos: Option<ChaosSpec>,
 }
@@ -135,6 +136,14 @@ fn parse_chaos(s: &str) -> Option<ChaosSpec> {
     })
 }
 
+fn parse_pitch(s: &str) -> Option<f32> {
+    let t = s.trim();
+    if t.len() < 6 || !t.as_bytes()[..6].eq_ignore_ascii_case(b"pitch:") {
+        return None;
+    }
+    parse_f32(&t[6..]).map(|deg| deg.clamp(-80.0, 80.0))
+}
+
 fn parse_coord(s: &str) -> Option<(CoordKind, Vec3)> {
     let t = s.trim();
     if t.eq_ignore_ascii_case("CURRENT") {
@@ -153,7 +162,7 @@ fn parse_coord(s: &str) -> Option<(CoordKind, Vec3)> {
 }
 
 /// Parses ButterCreme pipe-delimited `tour.txt` into a list of scenes:
-/// `id | x,y,z | heading_deg | HH:MM | weather_hex | rain | clear | traffic | parked | burst_s | settle_s | steady_s | pan_s | cam_fov | cam_dz | cam_mode [| chaos:cars,waves,interval_ms,radius_m]`
+/// `id | x,y,z | heading_deg | HH:MM | weather_hex | rain | clear | traffic | parked | burst_s | settle_s | steady_s | pan_s | cam_fov | cam_dz | cam_mode [| chaos:cars,waves,interval_ms,radius_m] [| pitch:<deg>]`
 pub fn parse_tour(text: &str) -> Vec<SceneSpec> {
     let mut scenes = Vec::new();
     for raw_line in text.lines() {
@@ -180,7 +189,21 @@ pub fn parse_tour(text: &str) -> Vec<SceneSpec> {
         let cam_fov = parse_f32(cols[13]).unwrap_or(55.0).clamp(15.0, 110.0);
         let cam_dz = parse_f32(cols[14]).unwrap_or(2.5);
         let cam_mode = parse_cam_mode(cols[15]);
-        let chaos = cols.get(16).and_then(|c| parse_chaos(c));
+        let mut chaos = None;
+        let mut cam_pitch_deg = 0.0;
+        if let Some(extras) = cols.get(16..) {
+            for col in extras {
+                if chaos.is_none() {
+                    if let Some(c) = parse_chaos(col) {
+                        chaos = Some(c);
+                        continue;
+                    }
+                }
+                if let Some(p) = parse_pitch(col) {
+                    cam_pitch_deg = p;
+                }
+            }
+        }
         scenes.push(SceneSpec {
             id: String::from(cols[0]),
             coord_kind,
@@ -199,6 +222,7 @@ pub fn parse_tour(text: &str) -> Vec<SceneSpec> {
             pan_s,
             cam_fov,
             cam_dz,
+            cam_pitch_deg,
             cam_mode,
             chaos,
         });

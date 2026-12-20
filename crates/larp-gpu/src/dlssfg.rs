@@ -3200,8 +3200,12 @@ pub(crate) fn present_with_descs(
     format: DXGI_FORMAT,
     plain: bool,
     reflex: &mut Presentation<'_>,
+    pre_hudless: Option<Option<&ID3D12Resource>>,
 ) -> bool {
-    let hudless = crate::hudless::presented(&shown.texture);
+    let hudless = match pre_hudless {
+        Some(h) => h.cloned(),
+        None => crate::hudless::presented(&shown.texture),
+    };
     if crate::xefg::presents() {
         return false;
     }

@@ -51,7 +51,8 @@ fn init_enabled(state: &AtomicU8) -> bool {
 }
 
 /// Whether draws are looked at for the colour without the interface:
-/// frame generation is on (`crate::dlssfg`), and the capture has not been
+/// frame generation is on (`crate::dlssfg`), or `LARP_CAPTURE_HUDLESS=1`
+/// requested pre-UI checkpoint captures, and the capture has not been
 /// switched off with `LARP_FG_HUDLESS=0` (the escape hatch if the composite
 /// detection ever misbehaves on a machine: frame generation then works
 /// exactly as it did before this capture existed).
@@ -62,7 +63,8 @@ pub(crate) fn wanted() -> bool {
     let on = if s != 0 { s == 2 } else { init_enabled(&STATE) };
     on && (crate::dlssfg::generated_each() != 0
         || ((crate::slfg::live() || (crate::dlssfg::skodar_asked() && crate::skodar::ready()))
-            && crate::dlssfg::asked_count() != 0))
+            && crate::dlssfg::asked_count() != 0)
+        || crate::screenshot::hudless_checkpoint())
 }
 
 /// The host textures of the last presents (their addresses): the textures

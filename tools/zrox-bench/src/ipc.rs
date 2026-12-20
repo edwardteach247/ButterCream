@@ -54,6 +54,8 @@ pub struct BenchShare {
 
     pub scene_id: [u8; 64],
     pub tour_path: [u8; 512],
+    pub heading_bits: AtomicU32,
+    pub pitch_bits: AtomicU32,
 }
 
 /// Returns a reference to the mapped [`BenchShare`] page if present and valid.

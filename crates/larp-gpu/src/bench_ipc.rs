@@ -99,6 +99,8 @@ pub struct BenchShare {
 
     pub scene_id: [u8; 64],
     pub tour_path: [u8; 512],
+    pub heading_bits: AtomicU32,
+    pub pitch_bits: AtomicU32,
 }
 
 const _: () = {
@@ -132,13 +134,16 @@ pub struct PhaseEvent {
 /// Minimum per-frame 3D draw count before firing a checkpoint screenshot
 /// (prevents solid-black mid-fade captures such as `scene-00` on fast boots).
 const CHECKPOINT_MIN_DRAWS: u64 = 200;
-/// Maximum subsequent frames to defer a pending checkpoint screenshot before
-/// capturing anyway so a PNG is still emitted if a scene stays below `CHECKPOINT_MIN_DRAWS`.
-const CHECKPOINT_MAX_DEFER_FRAMES: u32 = 240;
+/// Maximum wall-clock milliseconds to defer a pending checkpoint screenshot before
+/// capturing anyway so a PNG is still emitted if a scene stays below `CHECKPOINT_MIN_DRAWS`
+/// (handles both 2000 FPS black loading fades and 10 FPS slow frames).
+const CHECKPOINT_MAX_DEFER_MS: u64 = 5_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingCheckpoint {
     path: PathBuf,
+    alias_path: Option<PathBuf>,
+    started_ms: u64,
     deferred_frames: u32,
 }
 
@@ -148,30 +153,51 @@ struct CheckpointGate {
 }
 
 impl CheckpointGate {
-    /// Requests a checkpoint screenshot at `path` for a frame with `draws` 3D draws.
-    /// Returns `Some(path)` immediately when `draws >= CHECKPOINT_MIN_DRAWS`;
+    /// Requests a checkpoint screenshot at `path` (with optional `alias_path`) for a frame
+    /// with `draws` 3D draws at wall-clock time `now_ms`.
+    /// Returns `Some((path, alias_path))` immediately when `draws >= CHECKPOINT_MIN_DRAWS`;
     /// otherwise stores it as pending and returns `None`.
-    fn request(&mut self, path: PathBuf, draws: u64) -> Option<PathBuf> {
+    fn request(
+        &mut self,
+        path: PathBuf,
+        alias_path: Option<PathBuf>,
+        draws: u64,
+        now_ms: u64,
+    ) -> Option<(PathBuf, Option<PathBuf>)> {
         if draws >= CHECKPOINT_MIN_DRAWS {
             self.pending = None;
-            Some(path)
+            Some((path, alias_path))
         } else {
-            self.pending = Some(PendingCheckpoint { path, deferred_frames: 0 });
+            self.pending = Some(PendingCheckpoint {
+                path,
+                alias_path,
+                started_ms: now_ms,
+                deferred_frames: 0,
+            });
             None
         }
     }
 
+    fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     /// Advances a pending checkpoint by one presented frame.
-    /// Returns `Some((path, deferred_frames, timed_out))` when ready to capture.
-    fn on_frame(&mut self, draws: u64) -> Option<(PathBuf, u32, bool)> {
+    /// Returns `Some((path, alias_path, deferred_frames, elapsed_ms, timed_out))` when ready.
+    fn on_frame(
+        &mut self,
+        draws: u64,
+        now_ms: u64,
+    ) -> Option<(PathBuf, Option<PathBuf>, u32, u64, bool)> {
         let p = self.pending.as_mut()?;
         p.deferred_frames = p.deferred_frames.saturating_add(1);
+        let elapsed_ms = now_ms.saturating_sub(p.started_ms);
         if draws >= CHECKPOINT_MIN_DRAWS {
             let done = self.pending.take()?;
-            Some((done.path, done.deferred_frames, false))
-        } else if p.deferred_frames >= CHECKPOINT_MAX_DEFER_FRAMES {
+            Some((done.path, done.alias_path, done.deferred_frames, elapsed_ms, false))
+        } else if elapsed_ms >= CHECKPOINT_MAX_DEFER_MS {
             let done = self.pending.take()?;
-            Some((done.path, done.deferred_frames, true))
+            Some((done.path, done.alias_path, done.deferred_frames, elapsed_ms, true))
         } else {
             None
         }
@@ -179,8 +205,41 @@ impl CheckpointGate {
 
     /// Flushes any pending checkpoint immediately on a phase transition so the
     /// outgoing scene still emits a PNG.
-    fn flush(&mut self) -> Option<PathBuf> {
-        self.pending.take().map(|p| p.path)
+    fn flush(&mut self) -> Option<(PathBuf, Option<PathBuf>)> {
+        self.pending.take().map(|p| (p.path, p.alias_path))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct BurstQueue {
+    dir: PathBuf,
+    stem: String,
+    next_index: u32,
+    total: u32,
+}
+
+impl BurstQueue {
+    fn start(&mut self, dir: PathBuf, stem: String, total: u32) {
+        self.dir = dir;
+        self.stem = stem;
+        self.next_index = 0;
+        self.total = total;
+    }
+
+    fn next_shot(&mut self) -> Option<(PathBuf, Option<PathBuf>)> {
+        if self.next_index >= self.total {
+            return None;
+        }
+        let idx = self.next_index;
+        self.next_index += 1;
+        let path = self.dir.join(format!("{}-f{idx:02}.png", self.stem));
+        let alias = (idx == 0).then(|| self.dir.join(format!("{}.png", self.stem)));
+        Some((path, alias))
+    }
+
+    fn cancel(&mut self) {
+        self.next_index = 0;
+        self.total = 0;
     }
 }
 
@@ -191,6 +250,7 @@ struct Recorder {
     last_seq: u32,
     last_drawn: u64,
     pending_checkpoint: CheckpointGate,
+    burst: BurstQueue,
     written: bool,
     profile_scene: Option<String>,
     profile_active: bool,
@@ -201,12 +261,13 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static RECORDER: OnceLock<Mutex<Recorder>> = OnceLock::new();
 static PROFILE_TRIGGER: OnceLock<fn()> = OnceLock::new();
 
-/// Registers the host `F11` profiler toggle callback (`larp_hle::profile::key`)
-/// so `LARP_BENCH_PROFILE_SCENE=<scene_id>` can trigger an automated capture on a target scene.
-pub(crate) fn is_active() -> bool {
+/// Returns `true` when `LARP_BENCH` IPC (`BenchShare`) is mapped and active.
+pub fn is_active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
 
+/// Registers the host `F11` profiler toggle callback (`larp_hle::profile::key`)
+/// so `LARP_BENCH_PROFILE_SCENE=<scene_id>` can trigger an automated capture on a target scene.
 pub fn set_profile_trigger(cb: fn()) {
     let _ = PROFILE_TRIGGER.set(cb);
 }
@@ -282,6 +343,7 @@ pub fn init(tour_path: &Path, phases_out: PathBuf, auto_exit: bool) -> Result<()
         last_seq: 0,
         last_drawn: crate::draw::drawn(),
         pending_checkpoint: CheckpointGate::default(),
+        burst: BurstQueue::default(),
         written: false,
         profile_scene,
         profile_active: false,
@@ -333,23 +395,31 @@ fn on_frame_end_active(now_unix_ms: u64, world_frames: u64) {
     let draws = drawn.saturating_sub(rec.last_drawn);
     rec.last_drawn = drawn;
     if seq == rec.last_seq {
-        if let Some((path, deferred_frames, timed_out)) = rec.pending_checkpoint.on_frame(draws) {
-            if timed_out {
-                tracing::info!(
-                    path = %path.display(),
-                    draws,
-                    deferred_frames,
-                    "bench_ipc: checkpoint screenshot deferral timed out — capturing anyway"
-                );
-            } else {
-                tracing::info!(
-                    path = %path.display(),
-                    draws,
-                    deferred_frames,
-                    "bench_ipc: firing deferred checkpoint screenshot"
-                );
+        if rec.pending_checkpoint.is_pending() {
+            if let Some((path, alias, deferred_frames, elapsed_ms, timed_out)) =
+                rec.pending_checkpoint.on_frame(draws, now_unix_ms)
+            {
+                if timed_out {
+                    tracing::info!(
+                        path = %path.display(),
+                        draws,
+                        deferred_frames,
+                        elapsed_ms,
+                        "bench_ipc: checkpoint screenshot deferral timed out — capturing anyway"
+                    );
+                } else {
+                    tracing::info!(
+                        path = %path.display(),
+                        draws,
+                        deferred_frames,
+                        elapsed_ms,
+                        "bench_ipc: firing deferred checkpoint screenshot"
+                    );
+                }
+                crate::screenshot::ask_checkpoint_with_alias(path, alias);
             }
-            crate::screenshot::ask_checkpoint(path);
+        } else if let Some((path, alias)) = rec.burst.next_shot() {
+            crate::screenshot::ask_checkpoint_with_alias(path, alias);
         }
         return;
     }
@@ -375,15 +445,18 @@ fn on_frame_end_active(now_unix_ms: u64, world_frames: u64) {
     );
     rec.events.push(ev);
 
+    // Cancel any remaining burst frames when leaving the previous phase.
+    rec.burst.cancel();
+
     // Flush any pending deferred checkpoint from the previous phase before moving on.
-    if let Some(prev_path) = rec.pending_checkpoint.flush() {
+    if let Some((prev_path, prev_alias)) = rec.pending_checkpoint.flush() {
         tracing::info!(
             path = %prev_path.display(),
             draws,
             next_phase = phase.as_str(),
             "bench_ipc: flushing deferred checkpoint screenshot on phase transition"
         );
-        crate::screenshot::ask_checkpoint(prev_path);
+        crate::screenshot::ask_checkpoint_with_alias(prev_path, prev_alias);
     }
 
     // Zero-stall async checkpoint screenshot on entering SteadyHold (deferred while
@@ -396,15 +469,25 @@ fn on_frame_end_active(now_unix_ms: u64, world_frames: u64) {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
             .collect();
-        let path = dir.join(format!("scene-{scene_idx:02}-{safe_id}.png"));
-        if let Some(ready_path) = rec.pending_checkpoint.request(path.clone(), draws) {
-            crate::screenshot::ask_checkpoint(ready_path);
+        let stem = format!("scene-{scene_idx:02}-{safe_id}");
+        let burst_n = crate::capture::burst_count();
+        let (path, alias) = if burst_n >= 2 {
+            rec.burst.start(dir.clone(), stem, burst_n);
+            rec.burst.next_shot().expect("burst_n >= 2 yields f00")
+        } else {
+            (dir.join(format!("{stem}.png")), None)
+        };
+        if let Some((ready_path, ready_alias)) =
+            rec.pending_checkpoint.request(path.clone(), alias, draws, now_unix_ms)
+        {
+            crate::screenshot::ask_checkpoint_with_alias(ready_path, ready_alias);
         } else {
             tracing::info!(
                 path = %path.display(),
                 draws,
                 min_draws = CHECKPOINT_MIN_DRAWS,
-                max_defer_frames = CHECKPOINT_MAX_DEFER_FRAMES,
+                max_defer_ms = CHECKPOINT_MAX_DEFER_MS,
+                burst_n,
                 "bench_ipc: deferring checkpoint screenshot during low-draw fade frame"
             );
         }
@@ -450,8 +533,10 @@ fn on_frame_end_active(now_unix_ms: u64, world_frames: u64) {
                     let rc = unsafe { __llvm_profile_write_file() };
                     tracing::info!(rc, "bench_ipc: flushed LLVM PGO counters before exit");
                 }
-                // R2-4 P0 #1: seal active ID3D12PipelineLibrary1 shard + drain blob writer
-                // and restore auto-toggled Windows HDR before `ExitProcess` skips normal shutdown.
+                // R2-4 P0 #1: seal active ID3D12PipelineLibrary1 shard + drain blob writer,
+                // drain async screenshot jobs (including burst PNG aliases), and restore
+                // auto-toggled Windows HDR before `ExitProcess` skips normal shutdown.
+                crate::screenshot::drain(std::time::Duration::from_secs(5));
                 crate::pipeline::blobs::end();
                 crate::shader_cache::flush();
                 crate::hdrauto::restore();
@@ -491,6 +576,59 @@ fn snapshot_share(share: &BenchShare, seq: u32, now_unix_ms: u64) -> PhaseEvent 
         making_pso,
         waiting_pso,
     }
+}
+
+/// Formats a live camera/player spot into ButterCreme's pipe-delimited `visual.txt` row.
+/// Omits the optional `| pitch:<deg>` column when `pitch_deg.abs() < 0.05`.
+pub fn format_visual_txt_line(
+    id: &str,
+    pos: [f32; 3],
+    heading_deg: f32,
+    pitch_deg: f32,
+    clock_hm: u32,
+    weather_hash: u32,
+) -> String {
+    let hour = (clock_hm >> 8) & 0xFF;
+    let minute = clock_hm & 0xFF;
+    let safe_id = if id.trim().is_empty() { "spot" } else { id.trim() };
+    let hdg = heading_deg.rem_euclid(360.0);
+    let base = format!(
+        "{safe_id} | {:.3},{:.3},{:.3} | {hdg:.1} | {hour:02}:{minute:02} | 0x{weather_hash:08X} | 0.0 | 0 | 0.5 | 0.5 | 4 | 2 | 5 | 0 | 55.0 | 2.4 | static",
+        pos[0], pos[1], pos[2]
+    );
+    if pitch_deg.abs() >= 0.05 {
+        format!("{base} | pitch:{pitch_deg:.1}")
+    } else {
+        base
+    }
+}
+
+/// Reads live pose telemetry from `BenchShare`, logs the formatted `visual.txt` row,
+/// copies it to the Windows clipboard, and flashes a non-blocking confirmation banner.
+pub fn copy_visual_spot_line() -> Option<String> {
+    if !ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    // SAFETY: `ADDRESS` remains mapped for process lifetime once `ACTIVE` is true.
+    let share = unsafe { &*(ADDRESS as *const BenchShare) };
+    let id = c_str_bytes(&share.scene_id);
+    let pos = [
+        f32::from_bits(share.pos_x_bits.load(Ordering::Relaxed)),
+        f32::from_bits(share.pos_y_bits.load(Ordering::Relaxed)),
+        f32::from_bits(share.pos_z_bits.load(Ordering::Relaxed)),
+    ];
+    let heading_deg = f32::from_bits(share.heading_bits.load(Ordering::Relaxed));
+    let pitch_deg = f32::from_bits(share.pitch_bits.load(Ordering::Relaxed));
+    let clock_hm = share.clock_hm.load(Ordering::Relaxed);
+    let weather_hash = share.weather_hash.load(Ordering::Relaxed);
+    let line = format_visual_txt_line(&id, pos, heading_deg, pitch_deg, clock_hm, weather_hash);
+    tracing::info!(line = %line, "bench_ipc: visual.txt spot line = {line}");
+    if crate::screenshot::copy_text_to_clipboard(&line) {
+        crate::screenshot::show_banner_note("Copied visual.txt spot to clipboard".to_owned());
+    } else {
+        tracing::warn!("bench_ipc: failed to copy visual.txt spot line to clipboard");
+    }
+    Some(line)
 }
 
 /// Flushes `phases.json` on normal exit if the tour didn't already write it.
@@ -725,6 +863,8 @@ mod tests {
         assert_eq!(std::mem::offset_of!(BenchShare, host_ready), 88);
         assert_eq!(std::mem::offset_of!(BenchShare, scene_id), 92);
         assert_eq!(std::mem::offset_of!(BenchShare, tour_path), 156);
+        assert_eq!(std::mem::offset_of!(BenchShare, heading_bits), 668);
+        assert_eq!(std::mem::offset_of!(BenchShare, pitch_bits), 672);
     }
 
     #[test]
@@ -779,40 +919,101 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_gate_defers_low_draw_frames_until_ready_timeout_or_phase_flush() {
+    fn checkpoint_gate_defers_low_draw_frames_using_wall_clock_deadline() {
         let mut gate = CheckpointGate::default();
         let p0 = PathBuf::from("scene-00-spawn_clear_noon.png");
+        let a0 = Some(PathBuf::from("scene-00-alias.png"));
 
         // Immediate capture when already at or above threshold.
-        assert_eq!(gate.request(p0.clone(), CHECKPOINT_MIN_DRAWS), Some(p0.clone()));
-        assert_eq!(gate.on_frame(1000), None);
-        assert_eq!(gate.flush(), None);
-
-        // Defer while draws < 200, then fire on the first frame reaching 200.
-        assert_eq!(gate.request(p0.clone(), 0), None);
-        assert_eq!(gate.on_frame(123), None);
-        assert_eq!(gate.on_frame(CHECKPOINT_MIN_DRAWS - 1), None);
-        assert_eq!(gate.on_frame(CHECKPOINT_MIN_DRAWS), Some((p0.clone(), 3, false)));
-        assert_eq!(gate.on_frame(500), None);
-
-        // Timeout fallback after CHECKPOINT_MAX_DEFER_FRAMES low-draw frames.
-        let p1 = PathBuf::from("scene-01-timeout.png");
-        assert_eq!(gate.request(p1.clone(), 12), None);
-        for _ in 1..CHECKPOINT_MAX_DEFER_FRAMES {
-            assert_eq!(gate.on_frame(50), None);
-        }
         assert_eq!(
-            gate.on_frame(50),
-            Some((p1.clone(), CHECKPOINT_MAX_DEFER_FRAMES, true))
+            gate.request(p0.clone(), a0.clone(), CHECKPOINT_MIN_DRAWS, 1_000),
+            Some((p0.clone(), a0.clone()))
         );
-        assert_eq!(gate.on_frame(500), None);
-
-        // Phase transition flush emits the pending screenshot immediately.
-        let p2 = PathBuf::from("scene-02-flush.png");
-        assert_eq!(gate.request(p2.clone(), 42), None);
-        assert_eq!(gate.on_frame(42), None);
-        assert_eq!(gate.flush(), Some(p2));
+        assert_eq!(gate.on_frame(1_000, 1_100), None);
         assert_eq!(gate.flush(), None);
-        assert_eq!(gate.on_frame(500), None);
+
+        // Simulated 2000 FPS black fade: 240 frames = 120 ms MUST NOT time out.
+        let p1 = PathBuf::from("scene-01-fast_fade.png");
+        assert_eq!(gate.request(p1.clone(), a0.clone(), 0, 10_000), None);
+        for frame in 1..=240u64 {
+            assert_eq!(gate.on_frame(12, 10_000 + frame / 2), None);
+        }
+        // Still deferred right before 5000 ms.
+        assert_eq!(gate.on_frame(12, 14_999), None);
+        // Reaching CHECKPOINT_MIN_DRAWS before deadline fires immediately without timeout.
+        assert_eq!(
+            gate.on_frame(CHECKPOINT_MIN_DRAWS, 11_200),
+            Some((p1.clone(), a0.clone(), 242, 1_200, false))
+        );
+        assert_eq!(gate.on_frame(500, 12_000), None);
+
+        // Wall-clock timeout triggers once elapsed_ms >= CHECKPOINT_MAX_DEFER_MS.
+        let p2 = PathBuf::from("scene-02-timeout.png");
+        assert_eq!(gate.request(p2.clone(), None, 12, 20_000), None);
+        assert_eq!(gate.on_frame(50, 24_999), None);
+        assert_eq!(
+            gate.on_frame(50, 25_000),
+            Some((p2, None, 2, CHECKPOINT_MAX_DEFER_MS, true))
+        );
+        assert_eq!(gate.on_frame(500, 26_000), None);
+
+        // Phase transition flush emits the pending screenshot (and alias) immediately.
+        let p3 = PathBuf::from("scene-03-flush.png");
+        assert_eq!(gate.request(p3.clone(), a0.clone(), 42, 30_000), None);
+        assert_eq!(gate.on_frame(42, 30_500), None);
+        assert_eq!(gate.flush(), Some((p3, a0)));
+        assert_eq!(gate.flush(), None);
+        assert_eq!(gate.on_frame(500, 31_000), None);
+    }
+
+    #[test]
+    fn burst_queue_emits_f00_with_alias_and_cancels_cleanly() {
+        let dir = PathBuf::from("shots");
+        let mut q = BurstQueue::default();
+        q.start(dir.clone(), "scene-02-beach".into(), 4);
+        assert_eq!(
+            q.next_shot(),
+            Some((
+                dir.join("scene-02-beach-f00.png"),
+                Some(dir.join("scene-02-beach.png")),
+            ))
+        );
+        assert_eq!(q.next_shot(), Some((dir.join("scene-02-beach-f01.png"), None)));
+        assert_eq!(q.next_shot(), Some((dir.join("scene-02-beach-f02.png"), None)));
+        assert_eq!(q.next_shot(), Some((dir.join("scene-02-beach-f03.png"), None)));
+        assert_eq!(q.next_shot(), None);
+
+        q.start(dir.clone(), "scene-03-early".into(), 4);
+        assert!(q.next_shot().is_some());
+        q.cancel();
+        assert_eq!(q.next_shot(), None);
+    }
+
+    #[test]
+    fn format_visual_txt_line_handles_pitch_presence() {
+        let flat = format_visual_txt_line(
+            "vice_beach",
+            [1920.125, 650.5, 2.91],
+            -90.0,
+            0.02,
+            (23 << 8) | 5,
+            0x7C1C_4A13,
+        );
+        assert_eq!(
+            flat,
+            "vice_beach | 1920.125,650.500,2.910 | 270.0 | 23:05 | 0x7C1C4A13 | 0.0 | 0 | 0.5 | 0.5 | 4 | 2 | 5 | 0 | 55.0 | 2.4 | static"
+        );
+        let pitched = format_visual_txt_line(
+            " ",
+            [1.0, 2.0, 3.0],
+            45.5,
+            -12.5,
+            (12 << 8) | 30,
+            0x36A8_3D84,
+        );
+        assert_eq!(
+            pitched,
+            "spot | 1.000,2.000,3.000 | 45.5 | 12:30 | 0x36A83D84 | 0.0 | 0 | 0.5 | 0.5 | 4 | 2 | 5 | 0 | 55.0 | 2.4 | static | pitch:-12.5"
+        );
     }
 }

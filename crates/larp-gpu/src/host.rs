@@ -37357,6 +37357,14 @@ impl Host {
                 );
             }
         }
+        let mut pre_hudless_fetched = false;
+        let sl_hudless = if streamline || xefg_live || crate::screenshot::hudless_checkpoint() {
+            hudless_guard.disarm();
+            pre_hudless_fetched = true;
+            crate::hudless::presented(&shown.texture)
+        } else {
+            None
+        };
         if !streamline
             && !xefg_live
             && {
@@ -37374,6 +37382,7 @@ impl Host {
                     format,
                     read_now,
                     &mut reflex,
+                    pre_hudless_fetched.then_some(sl_hudless.as_ref()),
                 )
             }
         {
@@ -37394,15 +37403,9 @@ impl Host {
             }
             return Some(false);
         }
-        // When Streamline or XeFG owns frame generation, `dlssfg::present` was skipped;
-        // still consume any HUD-less capture submitted for `shown` so it can be
-        // tagged on `copy` (and never leaks to a later frame).
-        let sl_hudless = if streamline || xefg_live {
-            hudless_guard.disarm();
-            crate::hudless::presented(&shown.texture)
-        } else {
-            None
-        };
+        // `sl_hudless` was fetched above when Streamline, XeFG, or
+        // `LARP_CAPTURE_HUDLESS=1` is active so it is consumed once per present
+        // and never leaks to a later frame.
         // `LARP_PRESENT_QUEUE=1`: order graphics queue behind previous present before
         // touching the next swap-chain back buffer or FG inputs.
         presentq::behind(self);
@@ -37475,7 +37478,11 @@ impl Host {
             let sharpen_present = crate::dlss::upscaler() == crate::dlss::OWN && crate::sharpen::strength() > 0.0;
             let want_copy_first = whole && !hdr_composite && !nr_enabled;
             let capture_wanted = crate::capture::wanted(frame);
-            let shot_mode = crate::screenshot::take();
+            let shot_req = crate::screenshot::take_request();
+            let hudless_shot = shot_req
+                .as_ref()
+                .is_some_and(|r| r.mode == crate::screenshot::MODE_CHECKPOINT)
+                && crate::screenshot::hudless_checkpoint();
             let srv_allowed = present_scene_srv_allowed(desc.Flags, desc.Format, format, shown.casts());
             #[cfg(feature = "diagnostics")]
             let diag_overlay_fold_blocked = slot.is_none() || crate::passrec::on();
@@ -37487,7 +37494,7 @@ impl Host {
                 sl_valid_hwnd,
                 xefg_live,
                 read_now,
-                shot_mode.is_some(),
+                shot_req.is_some(),
                 srv_allowed,
                 crate::overlay::shown(),
                 diag_overlay_fold_blocked,
@@ -37701,6 +37708,7 @@ impl Host {
                     composed = !copy_first
                         && !sl_valid_hwnd
                         && !xefg_live
+                        && !hudless_shot
                         && match &over[..] {
                             [(ui, viewed, ui_flags, _)] => crate::planes::record_composite(
                                 self,
@@ -37758,6 +37766,41 @@ impl Host {
                     if drawn { "RENDER_TARGET" } else { "COPY_DEST" },
                 );
             }
+            // Optional pre-UI (`hudless`) checkpoint capture (`LARP_CAPTURE_HUDLESS=1`).
+            // Priority 1: single-plane the v1.0.2.1 game pre-`INTERFACE_COMPOSITE` copy (`sl_hudless`).
+            // Priority 2: multi-plane World Plane 0 (`&back`) before `over` UI planes.
+            // Priority 3: fall through to post-UI capture below so a PNG is always produced.
+            let pre_ui_shot = if hudless_shot {
+                let req = shot_req.as_ref().expect("hudless_shot implies shot_req");
+                if let Some(h) = sl_hudless.as_ref() {
+                    let d = h.GetDesc();
+                    list.ResourceBarrier(&[transition(
+                        h,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    let taken = crate::screenshot::record(self, list, h, d.Format, req);
+                    list.ResourceBarrier(&[transition(
+                        h,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                    if taken.is_some() {
+                        copy.hold(Box::new(h.clone()));
+                    }
+                    taken
+                } else if drawn && !over.is_empty() {
+                    let prev_state = state;
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    let taken = crate::screenshot::record(self, list, &back, format, req);
+                    to(&mut state, prev_state);
+                    taken
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             // Streamline: tag depth, motion vectors, and HUD-less colour right
             // on `copy` (`ONLY_VALID_NOW`) while `back` holds the scene before
             // separate UI planes (`over`) or our F9 panel are drawn over it.
@@ -37951,10 +37994,16 @@ impl Host {
                     );
                 }
             }
-            let shot = shot_mode.and_then(|mode| {
+            let mut shot = pre_ui_shot;
+            if shot.is_none()
+                && let Some(req) = shot_req
+            {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                crate::screenshot::record(self, list, &back, format, mode)
-            });
+                shot = crate::screenshot::record(self, list, &back, format, &req);
+                if shot.is_none() {
+                    crate::screenshot::cancel(req.mode);
+                }
+            }
             // The layer's panel over the frame, if one shows (transitions directly
             // from `state` to `RENDER_TARGET` when blended, skipping `COPY_DEST`;
             // skipped completely when already folded into `planes::record_with_overlay`

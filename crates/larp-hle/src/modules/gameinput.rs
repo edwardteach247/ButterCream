@@ -1406,6 +1406,7 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     const LSHIFT: u8 = 0xA0;
     const RSHIFT: u8 = 0xA1;
     const KEY_2: u8 = b'2';
+    const KEY_3: u8 = b'3';
     const KEY_R: u8 = b'R';
     const LEFT_VK: u8 = 0x25;
     const UP_VK: u8 = 0x26;
@@ -1425,6 +1426,7 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     static F11_HELD: AtomicBool = AtomicBool::new(false);
     static F12_HELD: AtomicBool = AtomicBool::new(false);
     static CLIP_HELD: AtomicBool = AtomicBool::new(false);
+    static SPOT_HELD: AtomicBool = AtomicBool::new(false);
     static CHORD_EDGE: [AtomicBool; 7] = [const { AtomicBool::new(false) }; 7];
 
     let has = |vk: u8| keys.iter().any(|k| k.virtual_key == vk);
@@ -1454,6 +1456,12 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     let clip = shift && has(KEY_2);
     if CLIP_HELD.swap(clip, Ordering::Relaxed) != clip && clip {
         larp_gpu::screenshot::ask_clipboard();
+    }
+
+    // Shift+3 copy live `visual.txt` spot line to clipboard (only when `LARP_BENCH` is active)
+    let spot = larp_gpu::bench_ipc::is_active() && shift && has(KEY_3);
+    if SPOT_HELD.swap(spot, Ordering::Relaxed) != spot && spot {
+        let _ = larp_gpu::bench_ipc::copy_visual_spot_line();
     }
 
     // Shift+F11 (always) or plain F11 (when trainer/Z-ROX is inactive): in-game profile capture
@@ -1515,6 +1523,7 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
         !matches!(k.virtual_key, F2 | F9 | F12)
             && !(nr_loaded && k.virtual_key == F6)
             && !(clip && k.virtual_key == KEY_2)
+            && !(spot && k.virtual_key == KEY_3)
             && !(profile_take && k.virtual_key == F11)
     });
     keys
