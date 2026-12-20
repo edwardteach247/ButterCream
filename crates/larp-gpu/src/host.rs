@@ -14510,6 +14510,7 @@ struct WriteFlightMeta {
 ///   zero cross-queue HoL blocking.
 const QUEUE_RING_CAP: usize = 512;
 const QUEUE_RING_MASK: usize = QUEUE_RING_CAP - 1;
+const QUEUE_RING_OVERFLOW_BIT: usize = 1usize << (usize::BITS - 1);
 
 #[repr(align(64))]
 struct AlignedUsize(std::sync::atomic::AtomicUsize);
@@ -14531,6 +14532,11 @@ struct QueueFlightRing {
     in_flight_lists: AlignedUsize,
     in_flight_flights: AlignedUsize,
     diag_lock: Mutex<()>,
+    /// FIFO overflow fallback used only when `LARP_LOCKFREE_QUEUE_RINGS=1` and
+    /// all 512 lock-free slots remain occupied; guarded by `QUEUE_RING_OVERFLOW_BIT`
+    /// in `tail` so producers and `larp-relay` preserve strict FIFO order.
+    overflow: Mutex<std::collections::VecDeque<Box<Flight>>>,
+    overflow_pushes: std::sync::atomic::AtomicU64,
 }
 
 const _: () = {
@@ -14561,6 +14567,8 @@ impl QueueFlightRing {
             in_flight_lists: AlignedUsize::new(0),
             in_flight_flights: AlignedUsize::new(0),
             diag_lock: Mutex::new(()),
+            overflow: Mutex::new(std::collections::VecDeque::new()),
+            overflow_pushes: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -14576,12 +14584,74 @@ impl QueueFlightRing {
 
     #[inline(always)]
     fn is_empty(&self) -> bool {
-        self.head.0.load(Ordering::Acquire) == self.tail.0.load(Ordering::Acquire)
+        let raw_t = self.tail.0.load(Ordering::Acquire);
+        (raw_t & QUEUE_RING_OVERFLOW_BIT) == 0
+            && self.head.0.load(Ordering::Acquire) == (raw_t & !QUEUE_RING_OVERFLOW_BIT)
     }
 
-    /// Producer-only (`self.submitted`): enqueues `flight` lock-free.
+    #[cold]
+    #[inline(never)]
+    fn push_overflow(&self, flight: Box<Flight>) {
+        let lists_count = flight.lists_count;
+        let mut ov = self.overflow.lock().unwrap_or_else(|e| e.into_inner());
+        self.tail.0.fetch_or(QUEUE_RING_OVERFLOW_BIT, Ordering::AcqRel);
+        self.in_flight_lists.0.fetch_add(lists_count, Ordering::Relaxed);
+        self.in_flight_flights.0.fetch_add(1, Ordering::Relaxed);
+        ov.push_back(flight);
+        self.overflow_pushes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Lock-free MPSC enqueue (`LARP_LOCKFREE_QUEUE_RINGS=1`) using CAS on
+    /// `tail` and `Release` slot publication, with FIFO-preserving overflow
+    /// fallback if all 512 slots are temporarily full.
+    fn push_mpsc(&self, flight: Box<Flight>) {
+        let lists_count = flight.lists_count;
+        let mut spins = 0u32;
+        let mut raw_t = self.tail.0.load(Ordering::Acquire);
+        loop {
+            if (raw_t & QUEUE_RING_OVERFLOW_BIT) != 0 {
+                self.push_overflow(flight);
+                return;
+            }
+            let t = raw_t & !QUEUE_RING_OVERFLOW_BIT;
+            if t.wrapping_sub(self.reclaim_head.0.load(Ordering::Acquire)) >= QUEUE_RING_CAP {
+                wake_relay_always();
+                spins += 1;
+                if spins >= 64 {
+                    self.push_overflow(flight);
+                    return;
+                }
+                std::thread::yield_now();
+                raw_t = self.tail.0.load(Ordering::Acquire);
+                continue;
+            }
+            let next_t = t.wrapping_add(1) & !QUEUE_RING_OVERFLOW_BIT;
+            match self.tail.0.compare_exchange_weak(
+                raw_t,
+                next_t,
+                Ordering::SeqCst,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    let raw = Box::into_raw(flight);
+                    self.slots[t & QUEUE_RING_MASK].store(raw, Ordering::Release);
+                    self.in_flight_lists.0.fetch_add(lists_count, Ordering::Relaxed);
+                    self.in_flight_flights.0.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                Err(actual) => raw_t = actual,
+            }
+        }
+    }
+
+    /// Enqueues `flight` lock-free (uses MPSC CAS + overflow fallback when
+    /// `LARP_LOCKFREE_QUEUE_RINGS=1`, else SPSC path under `self.submitted`).
     fn push(&self, flight: Box<Flight>) {
-        let t = self.tail.0.load(Ordering::Relaxed);
+        if frame_arena::lockfree_queue_rings_enabled() {
+            self.push_mpsc(flight);
+            return;
+        }
+        let t = self.tail.0.load(Ordering::Relaxed) & !QUEUE_RING_OVERFLOW_BIT;
         while t.wrapping_sub(self.reclaim_head.0.load(Ordering::Acquire)) >= QUEUE_RING_CAP {
             wake_relay_always();
             std::thread::yield_now();
@@ -14591,12 +14661,14 @@ impl QueueFlightRing {
         self.slots[t & QUEUE_RING_MASK].store(raw, Ordering::Release);
         self.in_flight_lists.0.fetch_add(lists_count, Ordering::Relaxed);
         self.in_flight_flights.0.fetch_add(1, Ordering::Relaxed);
-        self.tail.0.store(t.wrapping_add(1), Ordering::SeqCst);
+        self.tail.0.store(t.wrapping_add(1) & !QUEUE_RING_OVERFLOW_BIT, Ordering::SeqCst);
     }
 
-    /// Lock-free pinned view of all active flights in this queue (`self.submitted` reader).
+    /// Lock-free pinned view of all active flights in this queue.
     fn with_flights<R>(&self, f: impl FnOnce(&[&Flight]) -> R) -> R {
-        let t = self.tail.0.load(Ordering::Acquire);
+        let raw_t = self.tail.0.load(Ordering::Acquire);
+        let t = raw_t & !QUEUE_RING_OVERFLOW_BIT;
+        let has_overflow = (raw_t & QUEUE_RING_OVERFLOW_BIT) != 0;
         let mut h = self.head.0.load(Ordering::Acquire);
         loop {
             self.reader_guard.0.store(h, Ordering::SeqCst);
@@ -14614,14 +14686,22 @@ impl QueueFlightRing {
         }
         let _pin = Pin(&self.reader_guard.0);
         let count = t.wrapping_sub(h);
-        if count == 0 {
+        if count == 0 && !has_overflow {
             return f(&[]);
         }
-        let mut inline: [Option<&Flight>; 8] = [None; 8];
-        if count <= inline.len() {
+        let mpsc_on = frame_arena::lockfree_queue_rings_enabled();
+        if count <= 8 && !has_overflow {
+            let mut inline: [Option<&Flight>; 8] = [None; 8];
             let mut n = 0usize;
             for idx in 0..count {
-                let ptr = self.slots[h.wrapping_add(idx) & QUEUE_RING_MASK].load(Ordering::Acquire);
+                let slot = &self.slots[h.wrapping_add(idx) & QUEUE_RING_MASK];
+                let mut ptr = slot.load(Ordering::Acquire);
+                if ptr.is_null() && mpsc_on {
+                    while ptr.is_null() {
+                        std::hint::spin_loop();
+                        ptr = slot.load(Ordering::Acquire);
+                    }
+                }
                 if !ptr.is_null() {
                     // SAFETY: `h + idx >= reader_guard`, so consumer cannot reclaim until `_pin` drops.
                     inline[n] = Some(unsafe { &*ptr });
@@ -14637,15 +14717,27 @@ impl QueueFlightRing {
             }
             return f(&refs[..n]);
         }
-        let mut overflow = Vec::with_capacity(count);
+        let mut overflow_refs = Vec::with_capacity(count);
         for idx in 0..count {
-            let ptr = self.slots[h.wrapping_add(idx) & QUEUE_RING_MASK].load(Ordering::Acquire);
+            let slot = &self.slots[h.wrapping_add(idx) & QUEUE_RING_MASK];
+            let mut ptr = slot.load(Ordering::Acquire);
+            if ptr.is_null() && mpsc_on {
+                while ptr.is_null() {
+                    std::hint::spin_loop();
+                    ptr = slot.load(Ordering::Acquire);
+                }
+            }
             if !ptr.is_null() {
                 // SAFETY: `h + idx >= reader_guard`, pinned until `_pin` drops.
-                overflow.push(unsafe { &*ptr });
+                overflow_refs.push(unsafe { &*ptr });
             }
         }
-        f(&overflow)
+        if has_overflow {
+            let ov = self.overflow.lock().unwrap_or_else(|e| e.into_inner());
+            overflow_refs.extend(ov.iter().map(|b| &**b));
+            return f(&overflow_refs);
+        }
+        f(&overflow_refs)
     }
 
     /// Safe non-blocking diagnostic snapshot across arbitrary threads using
@@ -14671,7 +14763,8 @@ impl QueueFlightRing {
         let _pin = Pin(&self.diag_guard.0);
         // Load `tail` strictly after pinning `head` so a concurrent consumer pop
         // cannot advance `h` past a stale `t` and underflow `t.wrapping_sub(h)`.
-        let t = self.tail.0.load(Ordering::Acquire);
+        let raw_t = self.tail.0.load(Ordering::Acquire);
+        let t = raw_t & !QUEUE_RING_OVERFLOW_BIT;
         let count = t.wrapping_sub(h).min(QUEUE_RING_CAP);
         let mut out = Vec::with_capacity(count);
         for idx in 0..count {
@@ -14681,6 +14774,12 @@ impl QueueFlightRing {
                 out.push(unsafe { &*ptr });
             }
         }
+        if (raw_t & QUEUE_RING_OVERFLOW_BIT) != 0
+            && let Ok(ov) = self.overflow.try_lock()
+        {
+            out.extend(ov.iter().map(|b| &**b));
+            return Some(f(&out));
+        }
         Some(f(&out))
     }
 
@@ -14688,8 +14787,17 @@ impl QueueFlightRing {
     #[inline]
     fn peek_head_info(&self) -> Option<(u64, u64, bool)> {
         let h = self.head.0.load(Ordering::Relaxed);
-        let t = self.tail.0.load(Ordering::Acquire);
+        let raw_t = self.tail.0.load(Ordering::Acquire);
+        let t = raw_t & !QUEUE_RING_OVERFLOW_BIT;
         if h == t {
+            if (raw_t & QUEUE_RING_OVERFLOW_BIT) == 0 {
+                return None;
+            }
+            let ov = self.overflow.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(f) = ov.front() {
+                return Some((f.number, f.fence, f.has_cpu_writeback()));
+            }
+            self.tail.0.fetch_and(!QUEUE_RING_OVERFLOW_BIT, Ordering::AcqRel);
             return None;
         }
         let ptr = self.slots[h & QUEUE_RING_MASK].load(Ordering::Acquire);
@@ -14704,7 +14812,8 @@ impl QueueFlightRing {
     /// Consumer-only (`larp-relay`): visits all active flights (TDR reporting).
     fn for_each_consumer(&self, mut f: impl FnMut(&Flight)) {
         let h = self.head.0.load(Ordering::Relaxed);
-        let t = self.tail.0.load(Ordering::Acquire);
+        let raw_t = self.tail.0.load(Ordering::Acquire);
+        let t = raw_t & !QUEUE_RING_OVERFLOW_BIT;
         let count = t.wrapping_sub(h);
         for idx in 0..count {
             let ptr = self.slots[h.wrapping_add(idx) & QUEUE_RING_MASK].load(Ordering::Acquire);
@@ -14713,13 +14822,37 @@ impl QueueFlightRing {
                 f(unsafe { &*ptr });
             }
         }
+        if (raw_t & QUEUE_RING_OVERFLOW_BIT) != 0 {
+            let ov = self.overflow.lock().unwrap_or_else(|e| e.into_inner());
+            for flight in ov.iter() {
+                f(flight);
+            }
+        }
     }
 
     /// Consumer-only (`larp-relay`): pops head and waits out any sub-microsecond active reader pin.
     fn pop_head(&self) -> Option<Box<Flight>> {
         let h = self.head.0.load(Ordering::Relaxed);
-        let t = self.tail.0.load(Ordering::Acquire);
+        let raw_t = self.tail.0.load(Ordering::Acquire);
+        let t = raw_t & !QUEUE_RING_OVERFLOW_BIT;
         if h == t {
+            if (raw_t & QUEUE_RING_OVERFLOW_BIT) == 0 {
+                return None;
+            }
+            let mut ov = self.overflow.lock().unwrap_or_else(|e| e.into_inner());
+            let flight = ov.pop_front();
+            if ov.is_empty() {
+                self.tail.0.fetch_and(!QUEUE_RING_OVERFLOW_BIT, Ordering::AcqRel);
+            }
+            if let Some(flight) = flight {
+                self.in_flight_lists.0.fetch_sub(flight.lists_count, Ordering::Relaxed);
+                self.in_flight_flights.0.fetch_sub(1, Ordering::Release);
+                return Some(flight);
+            }
+            return None;
+        }
+        // Wait for an in-progress MPSC slot publication before advancing `head`.
+        if self.slots[h & QUEUE_RING_MASK].load(Ordering::Acquire).is_null() {
             return None;
         }
         self.head.0.store(h.wrapping_add(1), Ordering::SeqCst);
@@ -25929,12 +26062,23 @@ impl Host {
             lists_count,
         }));
         PUSHED_MAX.fetch_max(flight_num, Ordering::Release);
-        LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
-        wake_relay_for_queue(flight_q);
         // The flight is published on `QUEUE_RINGS[flight_q]` and `LINE`; drop
-        // `self.submitted` before `relay_wait(WHY_MOST)` so `execute_present_copy`
-        // and the other queue never block behind the 256-list soft cap (`V4-A6`).
+        // `self.submitted` before `enqueue_submit_record`, `wake_relay_for_queue`
+        // (Win32 `SetEvent`), and `relay_wait(WHY_MOST)` so `execute_present_copy`
+        // and the other queue never block behind post-enqueue work or the 256-list cap (`V4-A6`/`V6-E1`).
         release_submission_lock(submitted);
+        LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
+        frame_arena::enqueue_submit_record(frame_arena::SubmitBatchRecord {
+            queue: flight_q as u8,
+            flags: 0,
+            _pad: 0,
+            list_count: lists_count as u32,
+            fence: flight_f,
+            flight_num,
+            physical_lists: lists_count as u32,
+            logical_lists: n_lists as u32,
+        });
+        wake_relay_for_queue(flight_q);
         crate::submitzones::to(crate::submitzones::Place::Most);
         let cap = late_most();
         if total_in_flight_lists() >= cap {
@@ -26168,6 +26312,18 @@ impl Host {
         self.signalled_for_copy[graphics].store(mark, Ordering::Release);
         self.signalled[graphics].store(mark, Ordering::Release);
         drop(submitted);
+        LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
+        frame_arena::enqueue_submit_record(frame_arena::SubmitBatchRecord {
+            queue: graphics as u8,
+            flags: 3,
+            _pad: 0,
+            list_count: 1,
+            fence: mark,
+            flight_num: number,
+            physical_lists: 1,
+            logical_lists: 1,
+        });
+        wake_relay_for_queue(graphics);
 
         let queue = &self.queues[graphics];
         // SAFETY: closed list, caller fence and host fence are live. Our turn
@@ -26218,8 +26374,6 @@ impl Host {
             lists_count: 1,
         }));
         PUSHED_MAX.fetch_max(number, Ordering::Release);
-        LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
-        wake_relay_for_queue(crate::queues::GRAPHICS);
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -26233,7 +26387,6 @@ impl Host {
         let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2], false, None, None) else {
             return 0;
         };
-        reflex.submitted();
         let number = sent.number;
         let flight_q = sent.queue;
         let flight_f = sent.fence;
@@ -26317,9 +26470,20 @@ impl Host {
             lists_count: 1,
         }));
         PUSHED_MAX.fetch_max(number, Ordering::Release);
-        LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
-        wake_relay_for_queue(flight_q);
         drop(submitted);
+        LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
+        frame_arena::enqueue_submit_record(frame_arena::SubmitBatchRecord {
+            queue: flight_q as u8,
+            flags: 1,
+            _pad: 0,
+            list_count: 1,
+            fence: flight_f,
+            flight_num: number,
+            physical_lists: 1,
+            logical_lists: 1,
+        });
+        wake_relay_for_queue(flight_q);
+        reflex.submitted();
         number
     }
 
@@ -26399,8 +26563,6 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
-        reflex.submitted();
-        self.card_sent(crate::queues::GRAPHICS);
         QUEUE_RINGS[crate::queues::GRAPHICS].push(Box::new(Flight {
             number: this_submission,
             queue: crate::queues::GRAPHICS,
@@ -26422,9 +26584,21 @@ impl Host {
             lists_count: 1,
         }));
         PUSHED_MAX.fetch_max(this_submission, Ordering::Release);
-        LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
-        wake_relay_for_queue(crate::queues::GRAPHICS);
         drop(submitted);
+        LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
+        frame_arena::enqueue_submit_record(frame_arena::SubmitBatchRecord {
+            queue: crate::queues::GRAPHICS as u8,
+            flags: 2,
+            _pad: 0,
+            list_count: 1,
+            fence,
+            flight_num: this_submission,
+            physical_lists: 1,
+            logical_lists: 1,
+        });
+        wake_relay_for_queue(crate::queues::GRAPHICS);
+        reflex.submitted();
+        self.card_sent(crate::queues::GRAPHICS);
         this_submission
     }
 
@@ -38664,6 +38838,86 @@ mod line_wait_lock_tests {
         assert!(!copies_wait_for_tiles(true, true));
         assert!(copies_wait_for_tiles(true, false));
         assert!(!copies_wait_for_tiles(false, false));
+    }
+
+    #[test]
+    fn queue_flight_ring_mpsc_and_overflow_preserve_fifo_and_visibility() {
+        fn make_flight(num: u64, fence: u64) -> Box<super::Flight> {
+            Box::new(super::Flight {
+                number: num,
+                queue: crate::queues::GRAPHICS,
+                fence,
+                marks: Vec::new(),
+                groups_of: Vec::new(),
+                lists: Vec::new(),
+                order: Vec::new(),
+                card: None,
+                back: Vec::new(),
+                closed: Vec::new(),
+                backs: Vec::new(),
+                touch: None,
+                layers: Vec::new(),
+                sent_at: crate::cardzones::sent_at(),
+                effects: false,
+                has_land_work: false,
+                send_reader_mask: super::SEND_MASK_ALL,
+                lists_count: 1,
+            })
+        }
+
+        let ring = super::QueueFlightRing::new();
+        // Force past QUEUE_RING_CAP (512) into FIFO overflow fallback.
+        for i in 0..(super::QUEUE_RING_CAP as u64 + 16) {
+            ring.push_mpsc(make_flight(i + 1, i + 10));
+        }
+        assert_eq!(ring.len(), super::QUEUE_RING_CAP + 16);
+        assert_eq!(ring.lists(), super::QUEUE_RING_CAP + 16);
+        assert!(ring.overflow_pushes.load(std::sync::atomic::Ordering::Relaxed) >= 16);
+        ring.with_flights(|fs| assert_eq!(fs.len(), super::QUEUE_RING_CAP + 16));
+        assert_eq!(ring.peek_head_info(), Some((1, 10, false)));
+        for i in 0..(super::QUEUE_RING_CAP as u64 + 16) {
+            let f = ring.pop_head().expect("flight present in strict FIFO order");
+            assert_eq!(f.number, i + 1);
+            assert_eq!(f.fence, i + 10);
+        }
+        assert!(ring.is_empty());
+        assert_eq!(ring.len(), 0);
+        assert_eq!(ring.peek_head_info(), None);
+
+        // Multi-producer concurrent MPSC stress (4 producers x 100 flights).
+        let shared = Arc::new(super::QueueFlightRing::new());
+        let consumer_done = {
+            let r = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                let mut seen = Vec::with_capacity(400);
+                while seen.len() < 400 {
+                    if let Some(f) = r.pop_head() {
+                        seen.push((f.number, f.fence));
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+                seen
+            })
+        };
+        std::thread::scope(|s| {
+            for pid in 0..4u64 {
+                let r = Arc::clone(&shared);
+                s.spawn(move || {
+                    for seq in 0..100u64 {
+                        r.push_mpsc(make_flight(pid, seq));
+                    }
+                });
+            }
+        });
+        let seen = consumer_done.join().unwrap();
+        let mut next = [0u64; 4];
+        for (pid, seq) in seen {
+            assert_eq!(seq, next[pid as usize], "FIFO violated for producer {pid}");
+            next[pid as usize] += 1;
+        }
+        assert_eq!(next, [100; 4]);
+        assert!(shared.is_empty());
     }
 }
 

@@ -24,13 +24,14 @@
 //!    batches without breaking submit order or sync boundaries.
 
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
-use std::cell::RefCell;
+use std::cell::{RefCell, UnsafeCell};
 use std::collections::VecDeque;
 use std::marker::PhantomData;
+use std::mem::MaybeUninit;
 use std::num::NonZeroUsize;
 use std::ptr::NonNull;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 /// Plain-old-data marker for types safely stored in [`FrameSlab`] bump memory
 /// with zero per-element `Drop` glue.
@@ -2583,6 +2584,13 @@ pub(crate) fn compile_worker_streams(streams: &[PodStream], out: &mut CompiledFr
     compiler.compile_into(streams, out);
 }
 
+/// Advances the monotonic GPU fence watermark used by per-worker
+/// [`FrameEpochArena`] 3-ring slot recycling.
+#[inline(always)]
+pub(crate) fn advance_completed_fence(completed_fence: u64) {
+    COMPLETED_FENCE.fetch_max(completed_fence, Ordering::Release);
+}
+
 /// Reclaims all sealed worker [`FrameSlab`]s with `fence <= completed_fence` in
 /// `O(1)` (`cursor = 0`) back into the sharded worker slab pool. Lock-free fast
 /// exit when no slabs are pending.
@@ -2621,6 +2629,351 @@ fn on_fence_land_slow(completed_fence: u64) -> usize {
         WORKER_SLAB_POOL.give_batch(thread_shard(), &mut ready);
     }
     reclaimed
+}
+
+// ---------------------------------------------------------------------------
+// `V6-E1` Lock-Free Per-Queue MPSC `QUEUE_RINGS` (`LARP_LOCKFREE_QUEUE_RINGS=0|1`)
+// ---------------------------------------------------------------------------
+
+static LOCKFREE_QUEUE_RINGS_CACHE: AtomicU8 = AtomicU8::new(0);
+
+fn parse_lockfree_queue_rings_flag(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim),
+        Some(v)
+            if v == "1"
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("yes")
+    )
+}
+
+/// Feature gate `LARP_LOCKFREE_QUEUE_RINGS=0|1` (default `0` for clean Tier 1 A/B).
+/// Upgrades `Host`'s `QUEUE_RINGS` and per-queue submit metadata rings to true
+/// lock-free bounded MPSC queues with FIFO-preserving overflow fallback.
+#[inline(always)]
+pub(crate) fn lockfree_queue_rings_enabled() -> bool {
+    match LOCKFREE_QUEUE_RINGS_CACHE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_lockfree_queue_rings_enabled(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn init_lockfree_queue_rings_enabled() -> bool {
+    let raw = std::env::var("LARP_LOCKFREE_QUEUE_RINGS").ok();
+    let on = parse_lockfree_queue_rings_flag(raw.as_deref());
+    LOCKFREE_QUEUE_RINGS_CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    tracing::info!(
+        on,
+        "frame_arena: lock-free MPSC QUEUE_RINGS (LARP_LOCKFREE_QUEUE_RINGS)"
+    );
+    on
+}
+
+/// Compact 32-byte submission metadata entry enqueued per queue without locking
+/// `Host::submitted` when `LARP_LOCKFREE_QUEUE_RINGS=1`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct SubmitBatchRecord {
+    pub(crate) queue: u8,
+    pub(crate) flags: u8,
+    pub(crate) _pad: u16,
+    pub(crate) list_count: u32,
+    pub(crate) fence: u64,
+    pub(crate) flight_num: u64,
+    pub(crate) physical_lists: u32,
+    pub(crate) logical_lists: u32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<SubmitBatchRecord>() == 32);
+    assert!(std::mem::align_of::<CachePadded<AtomicUsize>>() >= 64);
+};
+
+struct MpscSlot<T> {
+    seq: AtomicUsize,
+    value: UnsafeCell<MaybeUninit<T>>,
+}
+
+/// Bounded lock-free Vyukov multi-producer / single-consumer (MPSC) ring buffer.
+///
+/// - Producers contend only on a single cache-line-padded `tail` CAS and publish
+///   each slot via `seq.store(pos + 1, Release)`.
+/// - The single consumer reads only when `seq.load(Acquire) == head + 1` and
+///   releases the slot with `seq.store(head + cap, Release)`.
+pub(crate) struct MpscSubmitRing<T> {
+    tail: CachePadded<AtomicUsize>,
+    head: CachePadded<AtomicUsize>,
+    mask: usize,
+    cap: usize,
+    slots: Box<[MpscSlot<T>]>,
+}
+
+// SAFETY: Slots transfer exclusive `T` ownership from the winning producer CAS
+// to the single consumer via `Acquire`/`Release` on each slot's `seq`.
+unsafe impl<T: Send> Send for MpscSubmitRing<T> {}
+unsafe impl<T: Send> Sync for MpscSubmitRing<T> {}
+
+impl<T> MpscSubmitRing<T> {
+    pub(crate) fn new(min_capacity: usize) -> Self {
+        let cap = min_capacity
+            .max(2)
+            .checked_next_power_of_two()
+            .expect("MpscSubmitRing capacity overflow");
+        let mut slots = Vec::with_capacity(cap);
+        for i in 0..cap {
+            slots.push(MpscSlot {
+                seq: AtomicUsize::new(i),
+                value: UnsafeCell::new(MaybeUninit::uninit()),
+            });
+        }
+        Self {
+            tail: CachePadded(AtomicUsize::new(0)),
+            head: CachePadded(AtomicUsize::new(0)),
+            mask: cap - 1,
+            cap,
+            slots: slots.into_boxed_slice(),
+        }
+    }
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    /// Lock-free non-blocking MPSC enqueue. Returns `Err(value)` when full.
+    pub(crate) fn try_push(&self, value: T) -> Result<(), T> {
+        let mut pos = self.tail.0.load(Ordering::Relaxed);
+        loop {
+            let slot = &self.slots[pos & self.mask];
+            let seq = slot.seq.load(Ordering::Acquire);
+            let diff = seq.wrapping_sub(pos) as isize;
+            if diff == 0 {
+                match self.tail.0.compare_exchange_weak(
+                    pos,
+                    pos.wrapping_add(1),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        // SAFETY: CAS won exclusive ownership of `slot` for `pos`.
+                        unsafe {
+                            (*slot.value.get()).write(value);
+                        }
+                        slot.seq.store(pos.wrapping_add(1), Ordering::Release);
+                        return Ok(());
+                    }
+                    Err(actual) => pos = actual,
+                }
+            } else if diff < 0 {
+                return Err(value);
+            } else {
+                pos = self.tail.0.load(Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Single-consumer non-blocking dequeue.
+    ///
+    /// # Safety
+    /// Callers must serialize consumption (single consumer at a time).
+    pub(crate) unsafe fn try_pop(&self) -> Option<T> {
+        let pos = self.head.0.load(Ordering::Relaxed);
+        let slot = &self.slots[pos & self.mask];
+        let seq = slot.seq.load(Ordering::Acquire);
+        let diff = seq.wrapping_sub(pos.wrapping_add(1)) as isize;
+        if diff == 0 {
+            self.head.0.store(pos.wrapping_add(1), Ordering::Relaxed);
+            // SAFETY: producer published `value` with `Release` before setting `seq = pos + 1`.
+            let value = unsafe { (*slot.value.get()).assume_init_read() };
+            slot.seq.store(pos.wrapping_add(self.cap), Ordering::Release);
+            Some(value)
+        } else {
+            None
+        }
+    }
+
+    /// Single-consumer batch dequeue up to `max` items.
+    ///
+    /// # Safety
+    /// Callers must serialize consumption (single consumer at a time).
+    #[allow(dead_code)]
+    pub(crate) unsafe fn try_pop_batch(&self, out: &mut Vec<T>, max: usize) -> usize {
+        let mut n = 0usize;
+        while n < max {
+            let Some(item) = (unsafe { self.try_pop() }) else {
+                break;
+            };
+            out.push(item);
+            n += 1;
+        }
+        n
+    }
+
+    /// Approximate queue depth for diagnostics (`0..=cap`).
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn len(&self) -> usize {
+        let head = self.head.0.load(Ordering::Acquire);
+        let tail = self.tail.0.load(Ordering::Acquire);
+        tail.wrapping_sub(head).min(self.cap)
+    }
+}
+
+impl<T> Drop for MpscSubmitRing<T> {
+    fn drop(&mut self) {
+        // SAFETY: `&mut self` guarantees exclusive access during drop.
+        while unsafe { self.try_pop() }.is_some() {}
+    }
+}
+
+/// Lock-free MPSC ring paired with a FIFO-preserving overflow queue so bursts
+/// beyond ring capacity never drop submissions or reorder entries.
+///
+/// Linearization invariant: while `overflow_active` is `true`, new producers
+/// append into `overflow` (under mutex) and the single consumer drains all
+/// older ring slots before popping `overflow` and clearing `overflow_active`.
+pub(crate) struct MpscQueueWithFallback<T> {
+    ring: MpscSubmitRing<T>,
+    overflow_active: AtomicBool,
+    overflow_lock: Mutex<VecDeque<T>>,
+    mpsc_pushes: AtomicU64,
+    overflow_pushes: AtomicU64,
+    drained: AtomicU64,
+}
+
+impl<T: Send> MpscQueueWithFallback<T> {
+    pub(crate) fn new(min_capacity: usize) -> Self {
+        Self {
+            ring: MpscSubmitRing::new(min_capacity),
+            overflow_active: AtomicBool::new(false),
+            overflow_lock: Mutex::new(VecDeque::new()),
+            mpsc_pushes: AtomicU64::new(0),
+            overflow_pushes: AtomicU64::new(0),
+            drained: AtomicU64::new(0),
+        }
+    }
+
+    /// Enqueues `value` lock-free in the common case, falling back to the
+    /// FIFO overflow queue if the ring is momentarily full.
+    pub(crate) fn push(&self, value: T) {
+        if !self.overflow_active.load(Ordering::Acquire) {
+            match self.ring.try_push(value) {
+                Ok(()) => {
+                    self.mpsc_pushes.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                Err(v) => {
+                    let mut ov = self.overflow_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    self.overflow_active.store(true, Ordering::Release);
+                    ov.push_back(v);
+                    self.overflow_pushes.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
+        let mut ov = self.overflow_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if ov.is_empty() && !self.overflow_active.load(Ordering::Acquire) {
+            if let Err(v) = self.ring.try_push(value) {
+                self.overflow_active.store(true, Ordering::Release);
+                ov.push_back(v);
+                self.overflow_pushes.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.mpsc_pushes.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
+        self.overflow_active.store(true, Ordering::Release);
+        ov.push_back(value);
+        self.overflow_pushes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Single-consumer pop draining older ring slots strictly before overflow.
+    ///
+    /// # Safety
+    /// Callers must serialize consumption (single consumer at a time).
+    pub(crate) unsafe fn pop(&self) -> Option<T> {
+        // SAFETY: caller guarantees single consumer.
+        if let Some(item) = unsafe { self.ring.try_pop() } {
+            self.drained.fetch_add(1, Ordering::Relaxed);
+            return Some(item);
+        }
+        if !self.overflow_active.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut ov = self.overflow_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(item) = ov.pop_front() {
+            if ov.is_empty() {
+                self.overflow_active.store(false, Ordering::Release);
+            }
+            self.drained.fetch_add(1, Ordering::Relaxed);
+            return Some(item);
+        }
+        self.overflow_active.store(false, Ordering::Release);
+        None
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn stats(&self) -> (u64, u64, u64) {
+        (
+            self.mpsc_pushes.load(Ordering::Relaxed),
+            self.overflow_pushes.load(Ordering::Relaxed),
+            self.drained.load(Ordering::Relaxed),
+        )
+    }
+}
+
+pub(crate) const SUBMIT_RING_CAP: usize = 512;
+
+static QUEUE_SUBMIT_RINGS: std::sync::LazyLock<[MpscQueueWithFallback<SubmitBatchRecord>; 2]> =
+    std::sync::LazyLock::new(|| {
+        [
+            MpscQueueWithFallback::new(SUBMIT_RING_CAP),
+            MpscQueueWithFallback::new(SUBMIT_RING_CAP),
+        ]
+    });
+
+/// Enqueues a submitted batch metadata record onto the lock-free MPSC ring for
+/// `queue` (`0 = GRAPHICS`, `1 = COMPUTE`). No-op when `LARP_LOCKFREE_QUEUE_RINGS=0`.
+#[inline]
+pub(crate) fn enqueue_submit_record(record: SubmitBatchRecord) {
+    if !lockfree_queue_rings_enabled() {
+        return;
+    }
+    let q = (record.queue as usize).min(1);
+    QUEUE_SUBMIT_RINGS[q].push(record);
+}
+
+/// Drains up to `max` submitted batch records for `queue` (single consumer).
+///
+/// # Safety
+/// Callers must serialize draining per queue.
+#[allow(dead_code)]
+pub(crate) unsafe fn drain_submit_records(
+    queue: usize,
+    out: &mut Vec<SubmitBatchRecord>,
+    max: usize,
+) -> usize {
+    let q = queue.min(1);
+    let mut n = 0usize;
+    while n < max {
+        let Some(rec) = (unsafe { QUEUE_SUBMIT_RINGS[q].pop() }) else {
+            break;
+        };
+        out.push(rec);
+        n += 1;
+    }
+    n
+}
+
+/// Per-queue `(mpsc_pushes, overflow_pushes, drained)` snapshot.
+#[allow(dead_code)]
+pub(crate) fn queue_rings_stats() -> [(u64, u64, u64); 2] {
+    [QUEUE_SUBMIT_RINGS[0].stats(), QUEUE_SUBMIT_RINGS[1].stats()]
 }
 
 const STAT_SLABS_ALLOC: usize = 0;
@@ -3170,5 +3523,73 @@ mod tests {
         let _ = checkout_worker_stream(0, 0, 4);
         let after = with_worker_epoch_arena(|a| a.local_stats());
         assert!(after.recycles > before.recycles);
+    }
+
+    #[test]
+    fn mpsc_submit_ring_and_overflow_fallback_preserve_fifo_across_threads() {
+        assert!(!parse_lockfree_queue_rings_flag(None));
+        assert!(!parse_lockfree_queue_rings_flag(Some("0")));
+        assert!(parse_lockfree_queue_rings_flag(Some("1")));
+        assert!(parse_lockfree_queue_rings_flag(Some("true")));
+
+        // 8-producer / 1-consumer lock-free stress test on MpscSubmitRing.
+        let ring = std::sync::Arc::new(MpscSubmitRing::<(u32, u32)>::new(64));
+        const PRODUCERS: u32 = 8;
+        const PER_PRODUCER: u32 = 250;
+        let handles: Vec<_> = (0..PRODUCERS)
+            .map(|pid| {
+                let r = std::sync::Arc::clone(&ring);
+                std::thread::spawn(move || {
+                    for seq in 0..PER_PRODUCER {
+                        let mut item = (pid, seq);
+                        while let Err(back) = r.try_push(item) {
+                            item = back;
+                            std::thread::yield_now();
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        let total = (PRODUCERS * PER_PRODUCER) as usize;
+        let mut seen = Vec::with_capacity(total);
+        while seen.len() < total {
+            // SAFETY: single consumer in test loop.
+            if let Some(item) = unsafe { ring.try_pop() } {
+                seen.push(item);
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(seen.len(), total);
+        let mut next_expected = [0u32; PRODUCERS as usize];
+        for (pid, seq) in seen {
+            assert_eq!(seq, next_expected[pid as usize], "FIFO violated for producer {pid}");
+            next_expected[pid as usize] += 1;
+        }
+        assert!(next_expected.iter().all(|&n| n == PER_PRODUCER));
+
+        // Overflow fallback keeps strict FIFO order and returns to fast path once drained.
+        let fb = MpscQueueWithFallback::<u64>::new(4);
+        for i in 0..16u64 {
+            fb.push(i);
+        }
+        let (mpsc_p, ov_p, drained0) = fb.stats();
+        assert_eq!(mpsc_p, 4);
+        assert_eq!(ov_p, 12);
+        assert_eq!(drained0, 0);
+        for i in 0..16u64 {
+            // SAFETY: single consumer.
+            assert_eq!(unsafe { fb.pop() }, Some(i));
+        }
+        // SAFETY: single consumer.
+        assert_eq!(unsafe { fb.pop() }, None);
+        fb.push(999);
+        assert_eq!(fb.stats().0, 5, "should return to lock-free MPSC path after drain");
+        // SAFETY: single consumer.
+        assert_eq!(unsafe { fb.pop() }, Some(999));
     }
 }
