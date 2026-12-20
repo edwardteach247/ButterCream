@@ -53,6 +53,11 @@ const PRESENT_THUNK_EXPECTED: [u8; THUNK_SIZE] = [
 const SAMPLE_COUNT: usize = 15;
 const SCHED_LOG_LIMIT: i32 = 12;
 const STATS_WINDOW_NS: i64 = 5_000_000_000;
+/// A gap between two burst starts longer than this (under 4 real frames a
+/// second) is a stall (loading, alt-tab, a hitch), not a frame: it is not
+/// taken as a sample, so the pacing does not stretch the next bursts by it
+/// (`60-vodka-rdna 88afe4a`).
+const MAX_PERIOD_NS: i64 = 250_000_000;
 
 type PresentFn = unsafe extern "system" fn(*mut c_void, u32, u32, u64, *mut c_void, *mut c_void, u64) -> i64;
 type SchedFn = unsafe extern "system" fn(*mut c_void, *mut c_void, u8, *mut c_void, u32) -> u8;
@@ -234,7 +239,7 @@ fn report_stats(s: &State) {
 }
 
 fn push_period(s: &mut State, ns: i64) {
-    if ns <= 0 {
+    if ns <= 0 || ns > MAX_PERIOD_NS {
         return;
     }
     s.samples[s.sample_pos as usize] = ns;
@@ -294,6 +299,37 @@ fn wait_until(freq: i64, target_qpc: i64) {
     }
 }
 
+/// When generated frame `index` (1..=`count`) of the burst that started at
+/// `burst_qpc` should go out (`60-vodka-rdna 88afe4a`). On time it is its own
+/// slot, `index` intervals after the burst start. Late (the provider's work
+/// ran past the slot), the frames left are spread evenly up to the last frame's
+/// slot instead of bursting back-to-back.
+fn slot_target(
+    freq: i64,
+    burst_qpc: i64,
+    now_qpc: i64,
+    period_ns: i64,
+    index: u64,
+    count: u64,
+) -> i64 {
+    let mult = count as i64 + 1;
+    let interval_qpc = qpc_from_ns(freq, period_ns / mult);
+    let ideal = burst_qpc.saturating_add(interval_qpc.saturating_mul(index as i64));
+    if ideal >= now_qpc {
+        return ideal;
+    }
+    let last_slot = burst_qpc.saturating_add(qpc_from_ns(freq, period_ns));
+    if last_slot <= now_qpc {
+        return now_qpc;
+    }
+    let remaining_frames = mult - index as i64;
+    if remaining_frames <= 1 {
+        return last_slot;
+    }
+    let spread = (last_slot - now_qpc) / remaining_frames;
+    now_qpc.saturating_add(spread).min(last_slot)
+}
+
 /// Wall-clock pacing fallback, used when the provider's scheduler is dormant.
 /// `index` is the frame's position in the burst (0 is the real frame, the loop
 /// presents 1..count-1) and `count` is the number of generated frames.
@@ -314,7 +350,7 @@ unsafe fn pace_frame(index: u64, count: u64) {
         if s.period_ns <= 0 || s.interval_qpc <= 0 {
             return;
         }
-        s.target_qpc = now + s.interval_qpc;
+        s.target_qpc = slot_target(s.freq, s.last_burst_qpc, now, s.period_ns, index, count);
         if !s.logged_first_burst {
             s.logged_first_burst = true;
             tracing::info!(
@@ -325,15 +361,15 @@ unsafe fn pace_frame(index: u64, count: u64) {
             );
         }
     } else {
-        if s.interval_qpc <= 0 {
+        if s.period_ns <= 0 || s.interval_qpc <= 0 {
             return;
         }
-        s.target_qpc += s.interval_qpc;
+        s.target_qpc = slot_target(s.freq, s.last_burst_qpc, now, s.period_ns, index, count);
     }
 
     // If a hitch has already put us a whole frame behind, give up on this
     // burst rather than stalling the present thread trying to catch up.
-    let latest = now + qpc_from_ns(s.freq, s.period_ns);
+    let latest = now.saturating_add(qpc_from_ns(s.freq, s.period_ns));
     if s.target_qpc > latest {
         s.target_qpc = latest;
     }
@@ -657,11 +693,21 @@ fn now_qpc() -> i64 {
 }
 
 fn ns_from_qpc(freq: i64, delta: i64) -> i64 {
-    if freq > 0 { (delta * 1_000_000_000i64) / freq } else { 0 }
+    if freq > 0 {
+        ((i128::from(delta) * 1_000_000_000i128) / i128::from(freq))
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+    } else {
+        0
+    }
 }
 
 fn qpc_from_ns(freq: i64, ns: i64) -> i64 {
-    if freq > 0 { (ns * freq) / 1_000_000_000i64 } else { 0 }
+    if freq > 0 {
+        ((i128::from(ns) * i128::from(freq)) / 1_000_000_000i128)
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+    } else {
+        0
+    }
 }
 
 fn ms_from_qpc(freq: i64, qpc: i64) -> f64 {
@@ -870,10 +916,28 @@ mod tests {
         let mut s = State::new();
         push_period(&mut s, 0);
         push_period(&mut s, -100);
+        push_period(&mut s, MAX_PERIOD_NS + 1);
         assert_eq!(s.sample_count, 0);
         for v in [16_000_000, 100_000_000, 17_000_000] {
             push_period(&mut s, v);
         }
         assert_eq!(s.period_ns, 17_000_000);
+    }
+
+    #[test]
+    fn qpc_i128_avoids_long_gap_overflow_and_slot_target_spreads_late_frames() {
+        let freq = 10_000_000i64;
+        // 15 hours in QPC ticks overflows i64 * 1e9 without i128.
+        let long_delta = 15 * 3600 * freq;
+        assert_eq!(ns_from_qpc(freq, long_delta), 15 * 3600 * 1_000_000_000i64);
+        assert_eq!(qpc_from_ns(freq, 15 * 3600 * 1_000_000_000i64), long_delta);
+
+        // On time: 4x burst over 40 ms -> frame 1 at +10 ms, frame 2 at +20 ms.
+        let period_ns = 40_000_000i64;
+        let t1 = slot_target(freq, 0, qpc_from_ns(freq, 2_000_000), period_ns, 1, 3);
+        assert_eq!(ns_from_qpc(freq, t1), 10_000_000);
+        // Late: already at 16 ms past burst start, remaining 3 frames spread over 24 ms -> +8 ms.
+        let t_late = slot_target(freq, 0, qpc_from_ns(freq, 16_000_000), period_ns, 1, 3);
+        assert_eq!(ns_from_qpc(freq, t_late), 24_000_000);
     }
 }

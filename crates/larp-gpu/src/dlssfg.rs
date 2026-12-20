@@ -284,6 +284,38 @@ fn can(generator: Generator) -> bool {
         && (generator != Generator::Skodar || available_skodar().is_ok())
 }
 
+/// `W14C-6` (`62-linkoarts`): opt-in `LARP_FG_ANY_RATE=1` (default OFF) lifts the
+/// display-refresh multiplier ceiling when the user explicitly requests rates
+/// above the monitor's Hz.
+pub(crate) fn fg_any_rate() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = matches!(
+            std::env::var("LARP_FG_ANY_RATE")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("1" | "on" | "true" | "yes")
+        );
+        if on {
+            tracing::info!("frame generation: LARP_FG_ANY_RATE=1 (refresh cap lifted)");
+        }
+        on
+    })
+}
+
+/// Computes the max generated frame multiplier allowed by display refresh `hz`.
+/// Returns `u32::MAX` when `any_rate` is true or `hz` is unknown (`0`).
+#[inline]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const fn display_most_for(hz: u32, any_rate: bool) -> u32 {
+    if any_rate || hz == 0 {
+        u32::MAX
+    } else {
+        MOST_GENERATED
+    }
+}
+
 /// The most frames `generator` can generate to one of the title's, or why
 /// it cannot in this run.
 fn offered_by(generator: Generator) -> Result<u32, String> {
@@ -620,6 +652,7 @@ fn available_dlss() -> Result<u32, String> {
              {init_result:?}; the model nvngx_dlssg.dll is looked for in the model folder LARP_DLSS_PATH)"
         ));
     }
+    let _ = fg_any_rate();
     Ok(most.unwrap_or(1).clamp(1, MOST_GENERATED))
 }
 
@@ -3486,11 +3519,10 @@ pub(crate) fn present_with_descs(
         p.earlier_gen = None;
         false
     };
-    // V7-A6 (#30): do NOT gate DLSS-FG on `overlay::shown()` because `shown()`
-    // is true whenever F9 perf overlay (`Place::Corner`) or a status toast
-    // (`Place::Top`) is visible, which blocked DLSS-FG for ~9 min after boot!
-    // `present_pending` already composites overlays cleanly after FG.
-    if plain {
+    // V7-A6 (#30) + W14A-12: do NOT gate DLSS-FG on `overlay::shown()` because `shown()`
+    // includes F9 perf overlay (`Place::Corner`) and top status toasts (`Place::Top`).
+    // Pause strictly when the F10 settings menu (`Place::Middle`) is open.
+    if plain || crate::overlay::menu_shown() {
         return aside(p, &STEPPED_ASIDE);
     }
     let Some(inputs) = inputs else {
@@ -5832,6 +5864,13 @@ mod fg_mv_and_generation_tests {
         let blank_120 = Duration::from_secs(1) / 120;
         assert_eq!(vblank_steps(Duration::from_millis(33), blank_120), (2, 1));
         assert_eq!(vblank_steps(Duration::from_millis(12), blank_120), (0, 0));
+    }
+
+    #[test]
+    fn fg_any_rate_lifts_refresh_cap_only_when_opted_in() {
+        assert_eq!(super::display_most_for(144, true), u32::MAX);
+        assert_eq!(super::display_most_for(0, false), u32::MAX);
+        assert_eq!(super::display_most_for(144, false), super::MOST_GENERATED);
     }
 
     #[test]
