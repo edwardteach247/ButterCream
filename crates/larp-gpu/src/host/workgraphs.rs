@@ -355,6 +355,8 @@ pub(crate) const CULL_FLAG_READ_GPU_COUNT: u32 = 1 << 0;
 pub(crate) const CULL_FLAG_MESH_NODE_HANDOFF: u32 = 1 << 1;
 pub(crate) const CULL_MESH_FLAG_WRITE_ARGS: u32 = 1 << 2;
 pub(crate) const CULL_MESH_FLAG_HAS_VIEWPROJ: u32 = 1 << 3;
+pub(crate) const CULL_MESH_FLAG_FRUSTUM_CULL: u32 = 1 << 4;
+pub(crate) const CULL_MESH_FLAG_DISTANCE_CULL: u32 = 1 << 5;
 
 /// Export name of the Tier 1.1 broadcasting producer node feeding `CullMeshDraw`.
 pub(crate) const CULL_MESH_PRODUCER_NODE: &str = "CullMeshProducerNode";
@@ -2844,17 +2846,24 @@ pub(crate) const WORK_GRAPH_HLSL: &str = include_str!("workgraphs.hlsl");
 /// (`WorkGraphsTier >= 11`); fails closed to Tier 1.0 on any compiler/driver error.
 ///
 /// Shares the unified global root signature (`b0` 8 dwords, `t0..t3`, `u0..u1`):
-/// - `t0`: optional surviving count (`src_offset_dw`) + `CullMeshletHeader` table
-///   (`uint4(vert_offset_dw, vert_count, prim_offset_dw, prim_count)`) at `meshlet_table_off_dw`.
+/// - `t0`: optional surviving count (`src_offset_dw`) + `CullMeshletHeader` table at
+///   `meshlet_table_off_dw`. Entry stride is 4 dwords (`uint4(vert_offset_dw, vert_count,
+///   prim_offset_dw, prim_count)`) when unculled, or 8 dwords (+ `float4(center.xyz, radius)`
+///   bounding sphere) when `CULL_MESH_FLAG_FRUSTUM_CULL` / `CULL_MESH_FLAG_DISTANCE_CULL`
+///   is set.
 /// - `t1`: vertex positions (`float3` at offset 0 of each `vertex_stride_bytes`-strided vertex).
 /// - `t2`: triangle index triples (`uint3` per primitive).
-/// - `t3`: optional 4x4 row-major view-projection matrix (`CULL_MESH_FLAG_HAS_VIEWPROJ`).
+/// - `t3`: optional 4x4 row-major view-projection matrix (`CULL_MESH_FLAG_HAS_VIEWPROJ`,
+///   bytes `0..64`) and optional `float4(camera_pos.xyz, max_distance)`
+///   (`CULL_MESH_FLAG_DISTANCE_CULL`, bytes `64..80`).
 /// - `u0`: optional indirect mesh-args fallback (`CULL_MESH_FLAG_WRITE_ARGS`).
 pub(crate) const TIER_1_1_MESH_NODE_HLSL: &str = r#"
 static const uint CM_WG_PART = 65535u;
 static const uint CM_FLAG_READ_GPU_COUNT = 1u;
 static const uint CM_FLAG_WRITE_ARGS = 4u;
 static const uint CM_FLAG_HAS_VIEWPROJ = 8u;
+static const uint CM_FLAG_FRUSTUM_CULL = 16u;
+static const uint CM_FLAG_DISTANCE_CULL = 32u;
 static const uint CM_MAX_VERTS = 64u;
 static const uint CM_MAX_PRIMS = 64u;
 
@@ -2885,7 +2894,8 @@ struct CullMeshDrawRecord {
     uint flags;
     uint color_packed;
     uint meshlet_offset;
-    uint3 _pad;
+    uint meshlet_stride_dw;
+    uint2 _pad;
 };
 
 struct CullMeshVertex {
@@ -2902,14 +2912,57 @@ float4 cm_unpack_rgba8(uint packed) {
     ) * (1.0f / 255.0f);
 }
 
+// Normalizes a plane equation `dot(n, p) + d >= 0` safely (degenerate planes stay permissive).
+float4 cm_normalize_plane(float4 p) {
+    float len_sq = dot(p.xyz, p.xyz);
+    if (len_sq <= 1e-12f) {
+        return float4(0.0f, 0.0f, 0.0f, 1.0f);
+    }
+    return p * rsqrt(len_sq);
+}
+
+// Tests bounding sphere `(center.xyz, radius)` against D3D clip-space frustum planes
+// (`-w <= x <= w`, `-w <= y <= w`, `0 <= z <= w`) extracted via Gribb-Hartmann from
+// row-major view-projection rows `r0..r3`.
+bool cm_sphere_in_frustum(float4 sphere, float4 r0, float4 r1, float4 r2, float4 r3) {
+    float3 c = sphere.xyz;
+    float neg_r = -max(sphere.w, 0.0f);
+    float4 p_left   = cm_normalize_plane(r3 + r0);
+    float4 p_right  = cm_normalize_plane(r3 - r0);
+    float4 p_bottom = cm_normalize_plane(r3 + r1);
+    float4 p_top    = cm_normalize_plane(r3 - r1);
+    float4 p_near   = cm_normalize_plane(r2);
+    float4 p_far    = cm_normalize_plane(r3 - r2);
+    if (dot(p_left.xyz, c)   + p_left.w   < neg_r) return false;
+    if (dot(p_right.xyz, c)  + p_right.w  < neg_r) return false;
+    if (dot(p_bottom.xyz, c) + p_bottom.w < neg_r) return false;
+    if (dot(p_top.xyz, c)    + p_top.w    < neg_r) return false;
+    if (dot(p_near.xyz, c)   + p_near.w   < neg_r) return false;
+    if (dot(p_far.xyz, c)    + p_far.w    < neg_r) return false;
+    return true;
+}
+
+bool cm_sphere_within_distance(float4 sphere, float4 cam_pos_max_dist) {
+    float max_d = cam_pos_max_dist.w;
+    if (max_d <= 0.0f) {
+        return true;
+    }
+    float limit = max_d + max(sphere.w, 0.0f);
+    float3 d = sphere.xyz - cam_pos_max_dist.xyz;
+    return dot(d, d) <= limit * limit;
+}
+
 [Shader("node")]
 [NodeIsProgramEntry]
 [NodeLaunch("broadcasting")]
 [NodeMaxDispatchGrid(65535, 1, 1)]
-[NumThreads(1, 1, 1)]
+[NumThreads(64, 1, 1)]
 void CullMeshProducerNode(
     DispatchNodeInputRecord<CullMeshProducerRecord> input,
-    [MaxRecords(1)] [NodeId("CullMeshDraw")] NodeOutput<CullMeshDrawRecord> draw_out)
+    [MaxRecords(64)] [NodeId("CullMeshDraw")] NodeOutput<CullMeshDrawRecord> draw_out,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID,
+    uint3 tid : SV_DispatchThreadID)
 {
     CullMeshProducerRecord rec = input.Get();
     uint max_mesh_1d = max(rec.max_mesh_1d, CM_WG_PART);
@@ -2920,22 +2973,74 @@ void CullMeshProducerNode(
     if (count > max_mesh_1d || count > CM_WG_PART) {
         count = 0u;
     }
-    if ((rec.flags & CM_FLAG_WRITE_ARGS) != 0u && rec.dst_offset_dw <= 0x3FFFFFFDu) {
-        g_cm_dst0.Store3(rec.dst_offset_dw * 4u, uint3(count, 1u, 1u));
+
+    bool do_frustum = (rec.flags & CM_FLAG_FRUSTUM_CULL) != 0u
+        && (rec.flags & CM_FLAG_HAS_VIEWPROJ) != 0u;
+    bool do_distance = (rec.flags & CM_FLAG_DISTANCE_CULL) != 0u;
+    bool has_cull = do_frustum || do_distance;
+    uint stride_dw = has_cull ? 8u : 4u;
+
+    bool emit = false;
+    uint emit_grid_x = 1u;
+    uint emit_meshlet_offset = rec.meshlet_offset;
+    uint emit_count = count;
+
+    if (!has_cull) {
+        // Legacy pass-through mode: group 0 thread 0 forwards the full meshlet range.
+        if (gid.x == 0u && gtid.x == 0u) {
+            if ((rec.flags & CM_FLAG_WRITE_ARGS) != 0u && rec.dst_offset_dw <= 0x3FFFFFFDu) {
+                g_cm_dst0.Store3(rec.dst_offset_dw * 4u, uint3(count, 1u, 1u));
+            }
+            emit = count > 0u && rec.vertex_stride_bytes >= 12u;
+            emit_grid_x = count;
+            emit_meshlet_offset = rec.meshlet_offset;
+            emit_count = count;
+        }
+    } else if (tid.x < count && rec.vertex_stride_bytes >= 12u) {
+        uint table_idx = rec.meshlet_offset + tid.x;
+        if (table_idx >= rec.meshlet_offset && table_idx <= 0x07FFFFFFu) {
+            uint hdr_off_dw = rec.meshlet_table_off_dw + table_idx * stride_dw;
+            if (hdr_off_dw >= rec.meshlet_table_off_dw && hdr_off_dw <= 0x3FFFFFF7u) {
+                float4 sphere = asfloat(g_cm_src0.Load4((hdr_off_dw + 4u) * 4u));
+                bool visible = sphere.w >= 0.0f;
+                if (visible && do_frustum) {
+                    float4 r0 = asfloat(g_cm_src3.Load4(0u));
+                    float4 r1 = asfloat(g_cm_src3.Load4(16u));
+                    float4 r2 = asfloat(g_cm_src3.Load4(32u));
+                    float4 r3 = asfloat(g_cm_src3.Load4(48u));
+                    visible = cm_sphere_in_frustum(sphere, r0, r1, r2, r3);
+                }
+                if (visible && do_distance) {
+                    float4 cam_max_d = asfloat(g_cm_src3.Load4(64u));
+                    visible = cm_sphere_within_distance(sphere, cam_max_d);
+                }
+                if (visible) {
+                    if ((rec.flags & CM_FLAG_WRITE_ARGS) != 0u && rec.dst_offset_dw <= 0x3FFFFFFDu) {
+                        uint prev = 0u;
+                        g_cm_dst0.InterlockedAdd(rec.dst_offset_dw * 4u, 1u, prev);
+                    }
+                    emit = true;
+                    emit_grid_x = 1u;
+                    emit_meshlet_offset = table_idx;
+                    emit_count = 1u;
+                }
+            }
+        }
     }
-    bool emit = count > 0u && rec.vertex_stride_bytes >= 12u;
-    GroupNodeOutputRecords<CullMeshDrawRecord> out_rec =
-        draw_out.GetGroupNodeOutputRecords(emit ? 1u : 0u);
+
+    ThreadNodeOutputRecords<CullMeshDrawRecord> out_rec =
+        draw_out.GetThreadNodeOutputRecords(emit ? 1u : 0u);
     if (emit) {
         CullMeshDrawRecord dst;
-        dst.dispatch_grid = uint3(count, 1u, 1u);
-        dst.meshlet_count = count;
+        dst.dispatch_grid = uint3(emit_grid_x, 1u, 1u);
+        dst.meshlet_count = emit_count;
         dst.meshlet_table_off_dw = rec.meshlet_table_off_dw;
         dst.vertex_stride_bytes = rec.vertex_stride_bytes;
         dst.flags = rec.flags;
         dst.color_packed = rec.color_packed;
-        dst.meshlet_offset = rec.meshlet_offset;
-        dst._pad = uint3(0u, 0u, 0u);
+        dst.meshlet_offset = emit_meshlet_offset;
+        dst.meshlet_stride_dw = stride_dw;
+        dst._pad = uint2(0u, 0u);
         out_rec.Get() = dst;
     }
     out_rec.OutputComplete();
@@ -2955,29 +3060,24 @@ void CullMeshDrawMesh(
     uint3 gtid : SV_GroupThreadID)
 {
     CullMeshDrawRecord rec = input.Get();
-    if (gid.x >= rec.meshlet_count || rec.vertex_stride_bytes < 12u) {
-        SetMeshOutputCounts(0u, 0u);
-        return;
-    }
+    bool valid = (gid.x < rec.meshlet_count) && (rec.vertex_stride_bytes >= 12u);
+    uint stride_dw = (rec.meshlet_stride_dw == 8u) ? 8u : 4u;
     uint table_idx = rec.meshlet_offset + gid.x;
-    if (table_idx < rec.meshlet_offset || table_idx > 0x0FFFFFFFu) {
-        SetMeshOutputCounts(0u, 0u);
-        return;
-    }
-    uint hdr_off_dw = rec.meshlet_table_off_dw + table_idx * 4u;
-    if (hdr_off_dw < rec.meshlet_table_off_dw || hdr_off_dw > 0x3FFFFFFBu) {
-        SetMeshOutputCounts(0u, 0u);
-        return;
-    }
+    valid = valid && (table_idx >= rec.meshlet_offset) && (table_idx <= 0x07FFFFFFu);
+    uint hdr_off_dw = rec.meshlet_table_off_dw + table_idx * stride_dw;
+    valid = valid && (hdr_off_dw >= rec.meshlet_table_off_dw) && (hdr_off_dw <= 0x3FFFFFFBu);
     // Meshlet header (16 bytes): (vert_offset_dw, vert_count, prim_offset_dw, prim_count).
-    uint4 hdr = g_cm_src0.Load4(hdr_off_dw * 4u);
+    uint4 hdr = valid ? g_cm_src0.Load4(hdr_off_dw * 4u) : uint4(0u, 0u, 0u, 0u);
     uint vcount = min(hdr.y, CM_MAX_VERTS);
     uint pcount = min(hdr.w, CM_MAX_PRIMS);
-    if (vcount == 0u || pcount == 0u || hdr.x > 0x3FFFFFFFu || hdr.z > 0x3FFFFFFFu) {
-        SetMeshOutputCounts(0u, 0u);
+    valid = valid && (vcount > 0u) && (pcount > 0u) && (hdr.x <= 0x3FFFFFFFu) && (hdr.z <= 0x3FFFFFFFu);
+    vcount = valid ? vcount : 0u;
+    pcount = valid ? pcount : 0u;
+    // Keep `SetMeshOutputCounts` in the entry block for DXIL validation under `-O3`.
+    SetMeshOutputCounts(vcount, pcount);
+    if (vcount == 0u || pcount == 0u) {
         return;
     }
-    SetMeshOutputCounts(vcount, pcount);
 
     float4 r0 = float4(1.0f, 0.0f, 0.0f, 0.0f);
     float4 r1 = float4(0.0f, 1.0f, 0.0f, 0.0f);
@@ -3517,6 +3617,11 @@ mod tests {
             "CullMeshProducerNode",
             "CullMeshDrawMesh",
             "CullMeshDrawPixel",
+            "cm_sphere_in_frustum",
+            "cm_sphere_within_distance",
+            "CM_FLAG_FRUSTUM_CULL",
+            "CM_FLAG_DISTANCE_CULL",
+            "GetThreadNodeOutputRecords",
             "SetMeshOutputCounts(vcount, pcount)",
         ] {
             assert!(

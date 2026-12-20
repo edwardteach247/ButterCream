@@ -8,6 +8,14 @@
 //! When active and all position-reading replacements have 6.10 variants, BLAS
 //! builds add `ALLOW_DATA_ACCESS` (`0x100`) and skip writing redundant triangle
 //! position pool copies (`crate::rt`).
+//!
+//! Verified toolchain matrix:
+//! - Windows SDK `10.0.26100.0` `x64\dxc.exe` (`dxcompiler.dll 1.9.2602.17`): rejects
+//!   `-T cs_6_10` (`invalid profile cs_6_10`); cannot emit `6_10` DXIL.
+//! - Preview DXC (`%LOCALAPPDATA%\dilih\sm610-preview\dxc\bin\x64\dxc.exe`,
+//!   `dxcompiler.dll 1.10.2611.19`): compiles `-T cs_6_10` cleanly.
+//! - Runtime Agility SDK: `1.722.0-preview` (`SDK_VERSION = 722`, Developer Mode)
+//!   or GA `1.621+` drivers reporting `SM >= 0x6a` and `RT Tier >= 1.1`.
 
 use std::path::PathBuf;
 use std::sync::Mutex;

@@ -3404,6 +3404,37 @@ fn retire_structure(old: Option<Structure>) {
     }
 }
 
+/// Retires a batch of replaced/dropped structures via `Retiring::RtStructure` in a
+/// single `host::retire_as` call so in-flight GPU lists (and AMD live lists) never
+/// lose a `Lease`, `Range`, `Holds`, or `Span` before execution finishes.
+fn retire_structures(dropped: &mut Vec<Structure>) {
+    match dropped.len() {
+        0 => {}
+        1 => retire_structure(dropped.pop()),
+        _ => {
+            let bytes = dropped.iter().fold(0u64, |acc, s| acc.saturating_add(s.size));
+            let batch = std::mem::take(dropped);
+            crate::host::retire_as(crate::host::Retiring::RtStructure, bytes, batch);
+        }
+    }
+}
+
+/// Drains up to `omm::rebuild_budget()` pending OMM vertex-buffer rebuild requests
+/// when DXR 1.2 OMM is enabled on this device, invalidating cached `baked_generation`
+/// entries so modified foliage/alpha-tested buffers rebake on the next build.
+/// Zero-cost (one relaxed atomic load) when OMM is unavailable (e.g. Ampere) or idle.
+fn drain_pending_omm_rebuilds(omm_enabled: bool) -> usize {
+    if !omm_enabled || omm::pending_vertex_rebuild_count() == 0 {
+        return 0;
+    }
+    let pending = omm::take_pending_vertex_rebuilds(omm::rebuild_budget());
+    let mut invalidated = 0usize;
+    for va in pending {
+        invalidated += omm::invalidate_baked_for_vertex(va);
+    }
+    invalidated
+}
+
 /// The structure at `at`, taken out of the map, ends: the heap slots that show it stop, and the
 /// diagnostics' records of it. Retired here, with no lock of this module held: its buffer, and
 /// its range of a [`Slab`], wait for in-flight submissions (and live lists on AMD) before dropping.
@@ -6570,7 +6601,7 @@ fn reuse(dest: u64, hit: cache::Hit, rehydrate_fp: Option<RehydrateFingerprint>)
             },
         )
     };
-    drop(old);
+    retire_structure(old);
     #[cfg(feature = "diagnostics")]
     with(&MADE, |m| m.insert(dest, Made { how: "cached BLAS".to_owned(), geometries: Vec::new() }));
 }
@@ -7039,6 +7070,7 @@ fn record_copy(
     let kept_overwritten = m
         .get(&dest)
         .and_then(|o| replaced_keep(o, top, &holds, &span, &omms));
+    let copy_shown = top.then(|| (resource.clone(), span.clone(), holds.clone()));
     let old = put(
         m,
         dest,
@@ -7074,6 +7106,9 @@ fn record_copy(
         l.hold(Box::new(keep));
     }
     retire_structure(old);
+    if let Some((show_res, show_span, show_holds)) = copy_shown {
+        shown_built(l, defer_list, compute_pending, dest, &show_res, gpu, &show_span, &show_holds);
+    }
     if !top && omm::device_ok() {
         omm::move_blas_omms(source, dest);
         omm::move_blas_sources(source, dest);
@@ -11521,6 +11556,7 @@ fn record_jobs(
     // `W8C-1` (DXR 1.2 Hardware Opacity Micromaps): first-BLAS linkage fix
     // (`omm::linkable()` is a single relaxed atomic load when disabled).
     let omm_enabled = omm::linkable() && omm::tier_1_2_supported(&ready.device);
+    let _omm_rebuilds_invalidated = drain_pending_omm_rebuilds(omm_enabled);
     let mut held_arrays: Vec<Arc<Range>> = Vec::new();
     let mut pool_barriered = false;
     let mut scene_pool_copied = false;
@@ -12619,11 +12655,7 @@ fn record_jobs(
     if in_place_pos != 0 {
         POS[X_IN_PLACE].fetch_add(in_place_pos, Ordering::Relaxed);
     }
-    match sc.dropped_structures.len() {
-        0 => {}
-        1 => crate::host::reap_now(0, sc.dropped_structures.pop().expect("len == 1")),
-        _ => crate::host::reap_now(0, std::mem::take(&mut sc.dropped_structures)),
-    }
+    retire_structures(&mut sc.dropped_structures);
     if sc.descs.is_empty() {
         return passes;
     }
@@ -13855,6 +13887,58 @@ fn build_wg_rt_tri_plan(
         })
         .collect();
     (items, dispatches)
+}
+
+/// Validates whether a single-group Work Graph producer (`RtDecodeNode` or
+/// `RtPositionsNode`) can safely chain directly into `RtTrianglesNode` inside one
+/// `DispatchGraph` (`RT_BATCH_FLAG_CHAIN_TRIANGLES`, zero UAV aliasing).
+fn rt_chained_batch_if_eligible(
+    stage: crate::host::workgraphs::RtProducerStage,
+    producer: crate::host::workgraphs::RtIoDispatch,
+    triangles: crate::host::workgraphs::RtTrianglesDispatch,
+    triangles_item_offset_bytes: u32,
+    chain_record_offset_bytes: u32,
+) -> Option<crate::host::workgraphs::RtChainedBatch> {
+    let batch = crate::host::workgraphs::RtChainedBatch {
+        stage,
+        producer,
+        triangles,
+        triangles_item_offset_bytes,
+        chain_record_offset_bytes,
+    };
+    crate::host::workgraphs::build_rt_chained_records(&batch).map(|_| batch)
+}
+
+/// Dispatches a validated single-group RT producer -> `RtTrianglesNode` chain via
+/// Work Graphs 1.0 (`dispatch_rt_chained_batch`), returning `false` cleanly so callers
+/// fall back to separate node dispatches or `rt::megakernel`.
+#[allow(dead_code)]
+fn try_wg_rt_chained_batch(
+    l: &HostList,
+    stage: crate::host::workgraphs::RtProducerStage,
+    producer: crate::host::workgraphs::RtIoDispatch,
+    triangles: crate::host::workgraphs::RtTrianglesDispatch,
+    triangles_item_offset_bytes: u32,
+    chain_record_offset_bytes: u32,
+) -> bool {
+    if !crate::host::workgraphs::ready() || l.list10.is_none() {
+        return false;
+    }
+    let Some(batch) = rt_chained_batch_if_eligible(
+        stage,
+        producer,
+        triangles,
+        triangles_item_offset_bytes,
+        chain_record_offset_bytes,
+    ) else {
+        return false;
+    };
+    if crate::host::workgraphs::dispatch_rt_chained_batch(l, &batch) {
+        l.mark_gpu_work();
+        true
+    } else {
+        false
+    }
 }
 
 /// Uploads batched RT `TRIANGLES` items to scratch and dispatches via Work Graphs 1.0
@@ -16992,6 +17076,44 @@ mod live_parts_tests {
         );
         assert_eq!(prep.decode.item_offset_bytes, 0);
         assert_eq!(prep.positions.item_offset_bytes, 32);
+
+        // Chained producer->triangles batch helper accepts matching single-group buffers
+        // and rejects mismatched/aliasing UAV bases (`out` != `copies.gpu`).
+        let mut single_dec = wg_dec[0];
+        single_dec.total_groups = 1;
+        let matching_tri = crate::host::workgraphs::RtTrianglesDispatch {
+            items_va: single_dec.items_va,
+            vb_base: single_dec.src_base,
+            ib_base: 0,
+            tf_base: 0,
+            uav_base: single_dec.dst_base,
+            item_count: 1,
+            total_groups: 2,
+        };
+        assert!(
+            super::rt_chained_batch_if_eligible(
+                crate::host::workgraphs::RtProducerStage::Decode,
+                single_dec,
+                matching_tri,
+                64,
+                128,
+            )
+            .is_some()
+        );
+        let mismatched_tri = crate::host::workgraphs::RtTrianglesDispatch {
+            uav_base: single_dec.dst_base + 0x1000,
+            ..matching_tri
+        };
+        assert!(
+            super::rt_chained_batch_if_eligible(
+                crate::host::workgraphs::RtProducerStage::Decode,
+                single_dec,
+                mismatched_tri,
+                64,
+                128,
+            )
+            .is_none()
+        );
 
         // Verify `#[repr(C)]` item layouts match `workgraphs.hlsl` byte offsets verbatim.
         assert_eq!(std::mem::size_of::<megakernel::DecodeItem>(), 32);
