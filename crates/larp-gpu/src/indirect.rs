@@ -58,10 +58,14 @@ cbuffer Record : register(b0) {
     // 16-byte DRAW expansion. Bit 6: console DispatchMeshX records written
     // as (x, 1, 1) (`67-moist-larp` `8f421d76`). Bit 7: normalize 1D indirect
     // DispatchMesh (x > 0, 0, 0) -> (x, 1, 1) (`WL-A7`, `66-native-runtime-amd`
-    // `e84e67cc`).
+    // `e84e67cc`). Bit 8: Tier-A Corner Mesh 3-dword `[gx, gy, gz]` -> 4-dword
+    // `D3D12_DRAW_ARGUMENTS` `[verts_per_group, gx, 0, 0]` (`NM-2c`; uses bit 8
+    // because bits 6 and 7 are already assigned).
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
+    // Tier-A Corner Mesh (`has_count & 256u`): vertices per mesh group (`max_primitives * 3`).
+    uint verts_per_group;
 };
 StructuredBuffer<uint> src_args : register(t0);
 StructuredBuffer<uint> count_buf : register(t1);
@@ -360,6 +364,18 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (over) {
             groups = uint3(0, 0, 0);
         }
+        if ((has_count & 256u) != 0) {
+            // Tier-A Corner Mesh rewrite: 3-dword [gx, gy, gz] -> 4-dword
+            // D3D12_DRAW_ARGUMENTS [verts_per_group, clamped_gx, 0, 0] (0s when empty/over).
+            uint draw_at = id.x * 4u;
+            uint gx = groups.x;
+            uint vpg = (gx == 0u) ? 0u : verts_per_group;
+            dst_args[draw_at] = vpg;
+            dst_args[draw_at + 1u] = gx;
+            dst_args[draw_at + 2u] = 0u;
+            dst_args[draw_at + 3u] = 0u;
+            return;
+        }
         if (split) {
             for (uint part = 0; part < SPLIT; part++) {
                 uint before = part * 65535u;
@@ -517,12 +533,12 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
     }
 }
 
-/// Constants b0 (six words), SRVs t0..t1, and UAVs u0..u1.
+/// Constants b0 (seven words), SRVs t0..t1, and UAVs u0..u1.
 fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
     crate::host::root_signature_from_params(
         device,
         &[
-            crate::host::root_param_constants(0, 6),
+            crate::host::root_param_constants(0, 7),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
@@ -840,6 +856,94 @@ const ONE_DIM_MESH: u32 = 64;
 /// 1D indirect `DispatchMesh` `(x > 0, 0, 0) -> (x, 1, 1)` normalization (`66-native-runtime-amd` `e84e67cc`).
 #[cfg_attr(not(test), allow(dead_code))]
 const MESH_1D_ZERO_YZ: u32 = 128;
+/// Tier-A Corner Mesh rewrite: 3-dword `[gx, gy, gz]` -> 4-dword `D3D12_DRAW_ARGUMENTS`
+/// `[verts_per_group, clamped_gx, 0, 0]` (`NM-2c`; bit 8 since bits 6 and 7 are taken).
+pub(crate) const CORNER_MESH_EXPAND: u32 = 256;
+
+/// Pure reference model of `CORNER_MESH_EXPAND` matching `SOURCE` word-for-word.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn rewrite_corner_mesh_record(
+    src: [u32; 3],
+    verts_per_group: u32,
+    max_mesh_1d: u32,
+    over_budget: bool,
+    one_dim_x: bool,
+) -> [u32; 4] {
+    if over_budget || src[0] == 0 || src[0] > max_mesh_1d || verts_per_group == 0 {
+        return [0, 0, 0, 0];
+    }
+    let gx = if one_dim_x {
+        src[0]
+    } else if src[1] == 0 || src[2] == 0 {
+        return [0, 0, 0, 0];
+    } else {
+        src[0]
+    };
+    [verts_per_group, gx, 0, 0]
+}
+
+/// Records, in `list`, a `cs_5_1` clamp+rewrite pass converting `records` 3-dword mesh
+/// records `[gx, gy, gz]` (respecting `count_buf` and the per-list budget) into 4-dword
+/// `D3D12_DRAW_ARGUMENTS` `[verts_per_group, clamped_gx, 0, 0]` (`NM-2c`).
+pub(crate) fn expand_corner_mesh_draw(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    stride: u32,
+    records: u32,
+    verts_per_group: u32,
+) -> Option<(ID3D12Resource, u64)> {
+    let spec = (10, stride, records);
+    validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    if records == 0 || verts_per_group == 0 {
+        return None;
+    }
+    let (c, budget) = (clamp()?, list.budget()?);
+    let dst_bytes = u64::from(records).checked_mul(16)?;
+    let (dst, at) = list.indirect_slot(dst_bytes)?;
+    clamp_into_at_with_verts(
+        list,
+        c,
+        (&dst, at),
+        budget,
+        src,
+        count,
+        spec,
+        CORNER_MESH_EXPAND | ONE_DIM_MESH,
+        verts_per_group,
+    )
+    .then_some((dst, at))
+}
+
+/// Cached immortal 1-argument `D3D12_INDIRECT_ARGUMENT_TYPE_DRAW` command signature
+/// (`ByteStride = 16`, `pRootSignature = None` per D3D12 Error ID 741) for Tier-A
+/// Corner Mesh indirect draws (`NM-2c`).
+pub(crate) fn corner_mesh_draw_signature() -> Option<&'static ID3D12CommandSignature> {
+    static SIG: std::sync::OnceLock<Option<SendCommandSignature>> = std::sync::OnceLock::new();
+    SIG.get_or_init(|| {
+        let device = &host()?.device;
+        let arg = D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0::default(),
+        };
+        let desc = D3D12_COMMAND_SIGNATURE_DESC {
+            ByteStride: 16,
+            NumArgumentDescs: 1,
+            pArgumentDescs: &arg,
+            NodeMask: 0,
+        };
+        let mut out: Option<ID3D12CommandSignature> = None;
+        // SAFETY: `arg` lives on stack; `pRootSignature = None` as required for pure DRAW.
+        unsafe {
+            device
+                .CreateCommandSignature(&desc, None, &mut out)
+                .ok()?;
+        }
+        out.map(SendCommandSignature)
+    })
+    .as_ref()
+    .map(|s| &s.0)
+}
 
 /// Whether clamp mode `how` reads or writes the per-`HostList` `budget` UAV (`u1`).
 /// Zero-GS `TOPO(19)` rect expansion (`RECT_EXPAND_DRAW | RECT_EXPAND_INDEXED`)
@@ -1197,7 +1301,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     }
     list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
     crate::barriers::clamp_before(list, src, None);
-    let constants = [2u32, 12, 1, args_offset, CHECK, tag];
+    let constants = [2u32, 12, 1, args_offset, CHECK, tag, 0];
     // SAFETY: an open list; our root signature and pipeline; the record's
     // buffer and the list's budget words, live. Nothing is written but the
     // budget's words 7 and 8, by atomics.
@@ -1206,7 +1310,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         l.SetComputeRootUnorderedAccessView(4, budget);
-        l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
         l.SetComputeRootShaderResourceView(1, src_gpu);
         l.SetComputeRootShaderResourceView(2, src_gpu);
         // Not written in the check mode.
@@ -1233,11 +1337,25 @@ pub(crate) static EXEMPT_ASKED: [std::sync::atomic::AtomicU64; 3] =
 /// (all clamp/split/rect-expand modes; diagnostic check bit 3 falls back to `Clamp` CS).
 #[inline]
 pub(crate) const fn workgraph_clamp_eligible(how: u32) -> bool {
-    (how & 8) == 0
+    (how & (8 | CORNER_MESH_EXPAND)) == 0
 }
 
 #[allow(clippy::too_many_arguments)]
 fn clamp_into_at(
+    list: &HostList,
+    c: &Clamp,
+    dst: (&ID3D12Resource, u64),
+    budget: u64,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    how: u32,
+) -> bool {
+    clamp_into_at_with_verts(list, c, dst, budget, src, count, spec, how, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clamp_into_at_with_verts(
     list: &HostList,
     c: &Clamp,
     (dst, at): (&ID3D12Resource, u64),
@@ -1246,9 +1364,21 @@ fn clamp_into_at(
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
     how: u32,
+    verts_per_group: u32,
 ) -> bool {
     crate::barriers::clamp_before(list, src.0, count.map(|(b, _)| b));
-    let recorded = record_clamp_at(c, Some(list), &list.list, (dst, at), budget, src, count, spec, how);
+    let recorded = record_clamp_at_with_verts(
+        c,
+        Some(list),
+        &list.list,
+        (dst, at),
+        budget,
+        src,
+        count,
+        spec,
+        how,
+        verts_per_group,
+    );
     if recorded {
         list.note_compute_stage();
         crate::barriers::clamp_after(list, dst);
@@ -1257,12 +1387,12 @@ fn clamp_into_at(
 }
 
 /// Computes the output scratch byte span written by `record_clamp_at` for
-/// clamp mode `how` (`IN_PARTS`, `RECT_EXPAND_INDEXED`, or in-stride copy).
+/// clamp mode `how` (`IN_PARTS`, `RECT_EXPAND_INDEXED`, `CORNER_MESH_EXPAND`, or in-stride copy).
 #[inline]
 fn clamp_dst_bytes(how: u32, src_bytes: u64, records: u32) -> Option<u64> {
     if (how & IN_PARTS) != 0 {
         u64::from(records).checked_mul(u64::from(SPLIT) * PART_BYTES)
-    } else if (how & RECT_EXPAND_INDEXED) != 0 {
+    } else if (how & (RECT_EXPAND_INDEXED | CORNER_MESH_EXPAND)) != 0 {
         u64::from(records).checked_mul(16)
     } else {
         Some(src_bytes)
@@ -1305,7 +1435,7 @@ fn resolve_clamp_dst_va(dst_base: u64, dst_at: u64, dst_bytes: u64) -> Option<u6
 /// with nothing recorded, if the layout or the addresses do not fit the
 /// clamp.
 #[allow(clippy::too_many_arguments)]
-fn record_clamp_at(
+fn record_clamp_at_with_verts(
     c: &Clamp,
     host_list: Option<&HostList>,
     l: &ID3D12GraphicsCommandList,
@@ -1315,6 +1445,7 @@ fn record_clamp_at(
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
     how: u32,
+    verts_per_group: u32,
 ) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
@@ -1371,14 +1502,14 @@ fn record_clamp_at(
         crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
         return true;
     }
-    let constants = [kind, stride, records, args_offset, has_count | how, count_offset];
+    let constants = [kind, stride, records, args_offset, has_count | how, count_offset, verts_per_group];
     record_passes(c, l, budget, &[(src_gpu, count_gpu, dst_gpu, constants, records)]);
     true
 }
 
 /// One pass of the clamp: the source, count (or table) and destination
 /// GPU addresses, its constants, and its records.
-type Pass = (u64, u64, u64, [u32; 6], u32);
+type Pass = (u64, u64, u64, [u32; 7], u32);
 
 /// Records `passes` into `l`, the passes alone (the caller orders them,
 /// [`clamp_into_at`]).
@@ -1402,7 +1533,7 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
                 l.SetComputeRootUnorderedAccessView(4, budget);
                 bound = true;
             }
-            l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            l.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
             l.SetComputeRootShaderResourceView(1, src_gpu);
             l.SetComputeRootShaderResourceView(2, count_gpu);
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
@@ -2881,7 +3012,7 @@ pub(crate) fn record_mdei_gather_with_chained_clamp(
             D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
         );
     }
-    let constants = [rec.kind, rec.stride, rec.records, args_offset, rec.has_count, rec.count_offset];
+    let constants = [rec.kind, rec.stride, rec.records, args_offset, rec.has_count, rec.count_offset, 0];
     record_passes(c, list, budget, &[(src_gpu, src_gpu, dst_gpu, constants, rec.records)]);
     // SAFETY: open command list; `batch.dst_buf` stays alive across the call.
     unsafe {
@@ -3983,6 +4114,22 @@ mod tests {
                 Err((e, msg)) => panic!("indirect SOURCE failed (fits={fits}, diag={diag}): {e} {msg:?}"),
             }
         }
+    }
+
+    #[test]
+    fn corner_mesh_expand_uses_distinct_mode_bit_and_rewrites_3_to_4_dwords() {
+        // Bits 6 and 7 are already taken by ONE_DIM_MESH and MESH_1D_ZERO_YZ.
+        assert_eq!(CORNER_MESH_EXPAND & (ONE_DIM_MESH | MESH_1D_ZERO_YZ | IN_PARTS | RECT_EXPAND_DRAW | RECT_EXPAND_INDEXED | 8 | 1), 0);
+        assert!(!workgraph_clamp_eligible(CORNER_MESH_EXPAND));
+        assert_eq!(clamp_dst_bytes(CORNER_MESH_EXPAND, 12 * 10, 10), Some(160));
+        assert_eq!(clamp_dst_bytes(CORNER_MESH_EXPAND | ONE_DIM_MESH, 12 * 4, 4), Some(64));
+        assert_eq!(rewrite_corner_mesh_record([32, 1, 1], 384, 65_535, false, true), [384, 32, 0, 0]);
+        assert_eq!(rewrite_corner_mesh_record([32, 0, 0], 384, 65_535, false, true), [384, 32, 0, 0]);
+        assert_eq!(rewrite_corner_mesh_record([32, 0, 1], 384, 65_535, false, false), [0, 0, 0, 0]);
+        assert_eq!(rewrite_corner_mesh_record([0, 1, 1], 384, 65_535, false, true), [0, 0, 0, 0]);
+        assert_eq!(rewrite_corner_mesh_record([32, 1, 1], 384, 65_535, true, true), [0, 0, 0, 0]);
+        assert_eq!(rewrite_corner_mesh_record([u32::MAX, 1, 1], 384, 65_535, false, true), [0, 0, 0, 0]);
+        assert_eq!(rewrite_corner_mesh_record([32, 1, 1], 0, 65_535, false, true), [0, 0, 0, 0]);
     }
 
     #[test]

@@ -141,8 +141,27 @@ pub(super) fn native_scope_dir(root: &Path, identity: WindowsIdentity, renderdoc
     root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}-sdk{}", identity.driver, identity.sdk))
 }
 
-fn scope_entries_dir(root: &Path, scope: &Scope<'_>, renderdoc: bool) -> Option<PathBuf> {
-    match scope {
+/// Appends `-compat{:02x}` to `base` strictly when `legacy_mask != 0`, leaving
+/// native modern-GPU cache directories byte-for-byte identical (`NM-0f`).
+pub(super) fn scope_dir_with_legacy(base: PathBuf, legacy_mask: u8) -> PathBuf {
+    if legacy_mask == 0 {
+        return base;
+    }
+    let mut name = base.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(format!("-compat{legacy_mask:02x}"));
+    match base.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
+fn scope_entries_dir_for_legacy(
+    root: &Path,
+    scope: &Scope<'_>,
+    renderdoc: bool,
+    legacy_mask: u8,
+) -> Option<PathBuf> {
+    let base = match scope {
         Scope::NativeWindows(Some(identity)) => Some(native_scope_dir(root, *identity, renderdoc)),
         Scope::NativeWindows(None) => None,
         Scope::Wine { pix: true, .. } if renderdoc => Some(root.join("blobs-pix-rdoc")),
@@ -150,7 +169,12 @@ fn scope_entries_dir(root: &Path, scope: &Scope<'_>, renderdoc: bool) -> Option<
         Scope::Wine { pix: true, .. } => Some(root.join("blobs-pix")),
         Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
         Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
-    }
+    }?;
+    Some(scope_dir_with_legacy(base, legacy_mask))
+}
+
+fn scope_entries_dir(root: &Path, scope: &Scope<'_>, renderdoc: bool) -> Option<PathBuf> {
+    scope_entries_dir_for_legacy(root, scope, renderdoc, crate::legacy::mask())
 }
 
 /// Whether `LibShardVault::open` may unlink a shard whose index is invalid or
@@ -1780,7 +1804,7 @@ impl PackVault {
         }
         match self.read(key) {
             Found::Blob(blob) => Some(blob),
-            Found::Absent | Found::Damaged => None,
+            Found::Absent | Found::Damaged | Found::Locked => None,
         }
     }
 
@@ -3284,6 +3308,20 @@ enum Found {
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
     Damaged,
+    /// Windows denied this read (sharing/lock/access). Leave the existing blob intact
+    /// during uncached creation (`W14A-15`, `67-moist-larp 076e279b`).
+    Locked,
+}
+
+fn blocked_read(error: &std::io::Error) -> bool {
+    use windows::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+    };
+    error.raw_os_error().is_some_and(|code| {
+        [ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION, ERROR_ACCESS_DENIED]
+            .iter()
+            .any(|e| e.0 == code as u32)
+    })
 }
 
 /// Reads a persisted blob for idle hydration without inspecting `pending`,
@@ -3343,7 +3381,7 @@ fn read(store: &Store, name: &str) -> Found {
         && let Some(key) = parse_blob_key(name)
     {
         match pack.read(&key) {
-            found @ (Found::Blob(_) | Found::Damaged) => {
+            found @ (Found::Blob(_) | Found::Damaged | Found::Locked) => {
                 COUNTS.read.add(began.elapsed());
                 return found;
             }
@@ -3354,6 +3392,7 @@ fn read(store: &Store, name: &str) -> Found {
     let bytes = std::fs::read(&path);
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
+        Err(e) if blocked_read(&e) => Found::Locked,
         Err(_) => Found::Damaged,
         Ok(bytes) => {
             let whole = bytes.len() > HEADER
@@ -3421,6 +3460,7 @@ struct Counts {
     /// by the host (and created without it).
     absent: AtomicU64,
     damaged: AtomicU64,
+    locked: AtomicU64,
     /// Entries written, and their bytes (header included); entries already
     /// published by another process (`Placed::There`); writes that failed;
     /// `GetCachedBlob` calls that failed.
@@ -3446,6 +3486,7 @@ struct Counts {
 static COUNTS: Counts = Counts {
     absent: AtomicU64::new(0),
     damaged: AtomicU64::new(0),
+    locked: AtomicU64::new(0),
     written: AtomicU64::new(0),
     written_bytes: AtomicU64::new(0),
     there: AtomicU64::new(0),
@@ -3873,6 +3914,7 @@ fn pipeline_in_mode<T>(
         }
         return defer_cached();
     }
+    let mut persist = store;
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(blob) => {
             let slice = blob.as_slice();
@@ -3922,6 +3964,13 @@ fn pipeline_in_mode<T>(
             COUNTS.absent.fetch_add(1, Relaxed);
             ("no blob".to_owned(), false)
         }
+        Found::Locked => {
+            // A temporary Windows lock can clear before the writer runs: keep the
+            // existing blob intact and compile uncached without scheduling a replace.
+            COUNTS.locked.fetch_add(1, Relaxed);
+            persist = None;
+            ("its blob locked".to_owned(), false)
+        }
         Found::Damaged => {
             COUNTS.damaged.fetch_add(1, Relaxed);
             ("its blob damaged".to_owned(), true)
@@ -3942,7 +3991,7 @@ fn pipeline_in_mode<T>(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
-    let Some(store) = store.filter(|_| write_pack) else { return Ok(pso) };
+    let Some(store) = persist.filter(|_| write_pack) else { return Ok(pso) };
     let asked = Instant::now();
     let getting = larp_tracy::zone!("pipeline blob: get from the host");
     let blob = cached_blob(&pso);
@@ -4639,6 +4688,7 @@ fn say(at: &str) {
         pack_migrated,
         no_entry = COUNTS.absent.load(Relaxed),
         damaged = COUNTS.damaged.load(Relaxed),
+        locked = COUNTS.locked.load(Relaxed),
         refused = %refused,
         written = COUNTS.written.load(Relaxed),
         written_mb = format_args!("{:.1}", COUNTS.written_bytes.load(Relaxed) as f64 / 1e6),
@@ -5597,6 +5647,72 @@ mod w11_blobs_tests {
         let store_plain = Store::new_with_options(root, Scope::NativeWindows(Some(id_plain)), false, false);
         let store_rdoc = Store::new_with_options(root, Scope::NativeWindows(Some(id_plain)), false, true);
         assert_ne!(store_plain.entries, store_rdoc.entries);
+    }
+
+    #[test]
+    fn legacy_compat_scope_is_identical_at_zero_and_isolated_when_nonzero() {
+        let root = Path::new("cache-root");
+        let id = WindowsIdentity { adapter: [0x22; 32], driver: 0x5678, pix: false, sdk: 620 };
+        let native = scope_entries_dir_for_legacy(root, &Scope::NativeWindows(Some(id)), false, 0).unwrap();
+        let baseline = native_scope_dir(root, id, false);
+        assert_eq!(native, baseline, "mask == 0 must stay byte-for-byte identical");
+
+        let fast = scope_entries_dir_for_legacy(root, &Scope::NativeWindows(Some(id)), false, 0x0f).unwrap();
+        let exact = scope_entries_dir_for_legacy(root, &Scope::NativeWindows(Some(id)), false, 0x1f).unwrap();
+        let rt_only = scope_entries_dir_for_legacy(root, &Scope::NativeWindows(Some(id)), false, 0x04).unwrap();
+        assert_ne!(fast, native);
+        assert_ne!(exact, fast);
+        assert_ne!(rt_only, native);
+        assert!(fast.to_string_lossy().ends_with("-plain-sdk620-compat0f"));
+        assert!(exact.to_string_lossy().ends_with("-plain-sdk620-compat1f"));
+        assert!(rt_only.to_string_lossy().ends_with("-plain-sdk620-compat04"));
+        assert_eq!(
+            scope_entries_dir_for_legacy(root, &Scope::Wine { pix: false, vkd3d: None }, false, 0),
+            Some(root.join("blobs"))
+        );
+        assert_eq!(
+            scope_entries_dir_for_legacy(root, &Scope::Wine { pix: false, vkd3d: None }, false, 0x07),
+            Some(root.join("blobs-compat07"))
+        );
+    }
+
+    #[test]
+    fn blocked_windows_blob_read_returns_locked_and_recovers_after_unlock() {
+        use std::io::Write;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = temp_dir("locked-blob");
+        let name = "ab0123456789abcdef0123456789abcd";
+        let path = path_of(&dir, name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let payload = b"valid-blob-payload";
+        let mut bytes = Vec::with_capacity(HEADER + payload.len());
+        bytes.extend_from_slice(TAG);
+        bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&blake3::hash(payload).as_bytes()[..16]);
+        bytes.extend_from_slice(payload);
+        std::fs::File::create(&path).unwrap().write_all(&bytes).unwrap();
+
+        let store = Store {
+            entries: Some(dir.clone()),
+            pack: None,
+            lib_vault: OnceLock::new(),
+            pending: Arc::default(),
+            pending_count: Arc::new(AtomicUsize::new(0)),
+            disk_index: OnceLock::new(),
+        };
+
+        // Hold an exclusive Windows handle (`share_mode(0)`) to induce ERROR_SHARING_VIOLATION.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&path)
+            .expect("open exclusive lock");
+        assert!(matches!(read(&store, name), Found::Locked));
+        drop(lock);
+        assert!(matches!(read(&store, name), Found::Blob(b) if b.as_slice() == payload));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn temp_dir(label: &str) -> PathBuf {

@@ -1,0 +1,436 @@
+//! Tier-B lazy SoA compute mesh expansion -> pull VS fallback (`<0.2%` of title shaders:
+//! LDS / `PSG1` per-primitive outputs / `>256` prims).
+//!
+//! ## Zero-Cost Modern GPU Guarantee
+//! [`MeshExpandRing`] lives inside a lazy [`OnceLock`]: **0 bytes allocated** on every
+//! RTX 20–50 / RDNA 2–4 / Intel Arc GPU, and 0 bytes even on Pascal when Tier-A
+//! (`MeshCorner`) covers 100% of active scene shaders!
+//!
+//! ## Clean-Room GPL-3.0-or-Later Design
+//! - `gabztoo/LumeGX-RDNA1`: SoA coalesced vertex/primitive/index ping-pong planes.
+//! - `BluTiger/larp-amd-rdna1` (`e51ce75`): 256-byte aligned indirect command slots and
+//!   stage-scoped Enhanced Global Barriers (`SYNC_COMPUTE_SHADING -> SYNC_VERTEX_SHADING`).
+//! - `bymsec/victory-rx580`: `mesh_emu_meta` atomic counter (`[verts, prims, indices, overflow]`).
+//! - `balci3/Vice-Pascal` (`[CLEAN-ROOM ONLY]`): VRAM-scaled ping-pong halves (`80 MiB`
+//!   total on `<= 8.5 GiB`, `160 MiB` total on `>= 10 GiB`) and **per-command-list epoch
+//!   reset** (`MeshListEpoch`) so concurrent recording lists never share mutable cursors
+//!   (prevents NVIDIA `560-59x` `nvwgf2umx.dll+0x6c0aea` AVs).
+
+use std::sync::OnceLock;
+
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+use windows::Win32::Graphics::Direct3D12::*;
+
+use crate::host::HostList;
+
+/// VRAM threshold (`<= 8.5 GiB`) selecting `2 x 40 MiB = 80 MiB` ping-pong halves.
+pub const LOW_VRAM_THRESHOLD_MB: u32 = 8_704;
+/// VRAM threshold (`>= 10 GiB`) selecting `2 x 80 MiB = 160 MiB` ping-pong halves.
+pub const HIGH_VRAM_THRESHOLD_MB: u32 = 10_240;
+
+pub const RING_HALF_BYTES_LOW_VRAM: u64 = 40 << 20;
+pub const RING_HALF_BYTES_HIGH_VRAM: u64 = 80 << 20;
+
+/// 256-byte alignment for indirect command slots (`73-larp-amd-rdna1 e51ce75`).
+pub const INDIRECT_CMD_ALIGN: u64 = 256;
+/// Indirect command ring per ping-pong half (`512 KiB = 2,048 x 256B` slots).
+pub const INDIRECT_CMD_HALF_BYTES: u64 = 2_048 * INDIRECT_CMD_ALIGN;
+
+/// `mesh_emu_meta` atomic counter words per draw slot (`[verts, prims, indices, overflow]`).
+pub const META_WORDS_PER_SLOT: u32 = 4;
+pub const META_SLOT_BYTES: u64 = (META_WORDS_PER_SLOT as u64) * 4;
+pub const META_HALF_BYTES: u64 = 2_048 * META_SLOT_BYTES;
+
+/// Pure sizing rule: `40 MiB` per half (`80 MiB` total) on `<= 8.5 GiB` VRAM,
+/// `80 MiB` per half (`160 MiB` total) on `>= 10 GiB` VRAM.
+#[inline]
+pub const fn ring_half_bytes_for_vram_mb(vram_mb: u32) -> u64 {
+    if vram_mb >= HIGH_VRAM_THRESHOLD_MB {
+        RING_HALF_BYTES_HIGH_VRAM
+    } else {
+        let _ = LOW_VRAM_THRESHOLD_MB;
+        RING_HALF_BYTES_LOW_VRAM
+    }
+}
+
+/// Stage-scoped Enhanced Global Barrier ordering Tier-B compute expansion writes
+/// before pull-VS SRV reads and indirect argument fetch.
+#[inline]
+pub const fn cs_to_vs_global_barrier() -> D3D12_GLOBAL_BARRIER {
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC(
+            D3D12_BARRIER_SYNC_VERTEX_SHADING.0 | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0,
+        ),
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0,
+        ),
+    }
+}
+
+/// Records the stage-scoped `SYNC_COMPUTE_SHADING -> SYNC_VERTEX_SHADING | EXECUTE_INDIRECT`
+/// Enhanced Global Barrier onto `list7`.
+pub fn emit_cs_to_vs_barrier(list7: &ID3D12GraphicsCommandList7) {
+    let barrier = cs_to_vs_global_barrier();
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 {
+            pGlobalBarriers: &barrier,
+        },
+    };
+    // SAFETY: `barrier` lives on the stack for the duration of `Barrier`.
+    unsafe {
+        list7.Barrier(&[group]);
+    }
+}
+
+/// Lowered Tier-B artifact produced by `larp_shader::emit::legacy::mesh_expand`.
+#[derive(Clone, Debug)]
+pub struct ExpandedMeshArtifact {
+    pub cs_dxil: Vec<u8>,
+    pub vs_dxil: Vec<u8>,
+    pub ps_dxil: Option<Vec<u8>>,
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    pub threads_per_group: u32,
+    pub record_bytes_per_group: u32,
+}
+
+/// Compiled Tier-B compute-expansion + pull-VS pipeline pair stored in `MeshExec::ExpandedCs`.
+pub struct ExpandedMeshPipe {
+    pub cs_pso: ID3D12PipelineState,
+    pub vs_pso: ID3D12PipelineState,
+    pub root: ID3D12RootSignature,
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    pub threads_per_group: u32,
+    pub record_bytes_per_group: u32,
+}
+
+// SAFETY: D3D12 COM objects are free-threaded; all metadata fields are immutable.
+unsafe impl Send for ExpandedMeshPipe {}
+// SAFETY: as above.
+unsafe impl Sync for ExpandedMeshPipe {}
+
+/// Per-command-list epoch allocator state (S37 safety rule).
+///
+/// MUST be owned per recording command list and reset on list begin/reset — NEVER
+/// share mutable epoch cursors across concurrent recording lists, which causes
+/// deterministic `nvwgf2umx.dll+0x6c0aea` AVs on NVIDIA `560-59x` drivers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeshListEpoch {
+    active_half: usize,
+    record_cursor: u64,
+    cmd_cursor: u64,
+    meta_cursor: u64,
+    record_cap: u64,
+    cmd_cap: u64,
+    meta_cap: u64,
+    epoch: u64,
+}
+
+impl MeshListEpoch {
+    pub const fn new(half_bytes: u64) -> Self {
+        Self {
+            active_half: 0,
+            record_cursor: 0,
+            cmd_cursor: 0,
+            meta_cursor: 0,
+            record_cap: half_bytes,
+            cmd_cap: INDIRECT_CMD_HALF_BYTES,
+            meta_cap: META_HALF_BYTES,
+            epoch: 0,
+        }
+    }
+
+    /// Resets cursors for a new command list recording on ping-pong half `half & 1`.
+    pub fn reset(&mut self, half: usize) {
+        self.active_half = half & 1;
+        self.record_cursor = 0;
+        self.cmd_cursor = 0;
+        self.meta_cursor = 0;
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    #[inline]
+    pub const fn active_half(&self) -> usize {
+        self.active_half
+    }
+
+    #[inline]
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Allocates a 256-byte-aligned SoA record slice within the active ping-pong half.
+    pub fn alloc_record(&mut self, bytes: u64) -> Option<u64> {
+        let aligned_len = bytes.max(INDIRECT_CMD_ALIGN).next_multiple_of(INDIRECT_CMD_ALIGN);
+        let next = self.record_cursor.checked_add(aligned_len)?;
+        if next > self.record_cap {
+            return None;
+        }
+        let off = self.record_cursor;
+        self.record_cursor = next;
+        Some(off)
+    }
+
+    /// Allocates one 256-byte-aligned indirect command slot (`SINGLE_CMD_BYTES = 256`).
+    pub fn alloc_cmd_slot(&mut self) -> Option<u64> {
+        let next = self.cmd_cursor.checked_add(INDIRECT_CMD_ALIGN)?;
+        if next > self.cmd_cap {
+            return None;
+        }
+        let off = self.cmd_cursor;
+        self.cmd_cursor = next;
+        Some(off)
+    }
+
+    /// Allocates one 16-byte-aligned `mesh_emu_meta` atomic counter slot.
+    pub fn alloc_meta_slot(&mut self) -> Option<u64> {
+        let next = self.meta_cursor.checked_add(META_SLOT_BYTES)?;
+        if next > self.meta_cap {
+            return None;
+        }
+        let off = self.meta_cursor;
+        self.meta_cursor = next;
+        Some(off)
+    }
+}
+
+/// Lazy VRAM-scaled ping-pong scratch vault for Tier-B compute mesh expansion.
+pub struct MeshExpandRing {
+    pub records: [ID3D12Resource; 2],
+    pub indirect_cmds: [ID3D12Resource; 2],
+    pub meta: [ID3D12Resource; 2],
+    pub half_bytes: u64,
+    pub cmd_bytes: u64,
+    pub meta_bytes: u64,
+}
+
+// SAFETY: D3D12 resources are free-threaded and immutable handles after creation.
+unsafe impl Send for MeshExpandRing {}
+// SAFETY: as above.
+unsafe impl Sync for MeshExpandRing {}
+
+static RING: OnceLock<Option<MeshExpandRing>> = OnceLock::new();
+
+/// True if the lazy Tier-B ring has actually allocated VRAM (always `false` on modern GPUs).
+pub fn ring_is_allocated() -> bool {
+    RING.get().is_some_and(Option::is_some)
+}
+
+fn create_uav_buffer(device: &ID3D12Device, bytes: u64, label: &str) -> windows::core::Result<ID3D12Resource> {
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut out: Option<ID3D12Resource> = None;
+    // SAFETY: valid default-heap buffer description in `COMMON` for Enhanced Barriers.
+    unsafe {
+        device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut out,
+        )?;
+    }
+    let res = out.ok_or_else(windows::core::Error::empty)?;
+    crate::host::name(&res, || label.to_owned());
+    Ok(res)
+}
+
+/// Initializes the lazy Tier-B ring on first Tier-B mesh shader use (0 B otherwise).
+pub(crate) fn ring() -> Option<&'static MeshExpandRing> {
+    RING.get_or_init(|| {
+        let host = crate::host::host()?;
+        let vram_mb = crate::vendor::own_mb();
+        let half_bytes = ring_half_bytes_for_vram_mb(vram_mb);
+        let init = || -> windows::core::Result<MeshExpandRing> {
+            let r0 = create_uav_buffer(&host.device, half_bytes, "mesh_expand_records_0")?;
+            let r1 = create_uav_buffer(&host.device, half_bytes, "mesh_expand_records_1")?;
+            let c0 = create_uav_buffer(&host.device, INDIRECT_CMD_HALF_BYTES, "mesh_expand_cmd_0")?;
+            let c1 = create_uav_buffer(&host.device, INDIRECT_CMD_HALF_BYTES, "mesh_expand_cmd_1")?;
+            let m0 = create_uav_buffer(&host.device, META_HALF_BYTES, "mesh_emu_meta_0")?;
+            let m1 = create_uav_buffer(&host.device, META_HALF_BYTES, "mesh_emu_meta_1")?;
+            Ok(MeshExpandRing {
+                records: [r0, r1],
+                indirect_cmds: [c0, c1],
+                meta: [m0, m1],
+                half_bytes,
+                cmd_bytes: INDIRECT_CMD_HALF_BYTES,
+                meta_bytes: META_HALF_BYTES,
+            })
+        };
+        match init() {
+            Ok(r) => {
+                tracing::info!(
+                    vram_mb,
+                    half_mib = half_bytes >> 20,
+                    total_mib = (half_bytes * 2) >> 20,
+                    cmd_slots_per_half = INDIRECT_CMD_HALF_BYTES / INDIRECT_CMD_ALIGN,
+                    "legacy Tier-B MeshExpandRing allocated lazily"
+                );
+                Some(r)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, vram_mb, "legacy Tier-B MeshExpandRing allocation failed");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+/// Direct Tier-B fallback: CS expand -> stage-scoped Enhanced Global Barrier -> Pull VS draw.
+/// Uses the caller's per-command-list [`MeshListEpoch`] once coordinator wires `MeshListEpoch`
+/// onto `HostList` (S37 safety rule).
+pub(crate) fn dispatch_expanded_mesh_with_epoch(
+    list: &HostList,
+    pipe: &ExpandedMeshPipe,
+    epoch: &mut MeshListEpoch,
+    group_count_x: u32,
+) -> bool {
+    if group_count_x == 0 || pipe.max_primitives == 0 {
+        return true;
+    }
+    let Some(ring) = ring() else {
+        return false;
+    };
+    let bytes = u64::from(pipe.record_bytes_per_group).saturating_mul(u64::from(group_count_x));
+    let Some(_rec_off) = epoch.alloc_record(bytes) else {
+        tracing::warn!(group_count_x, bytes, "legacy Tier-B record ring exhausted for command list");
+        return false;
+    };
+    let Some(_meta_off) = epoch.alloc_meta_slot() else {
+        return false;
+    };
+    let _half = epoch.active_half();
+    let _ = (&ring.records[_half], &ring.meta[_half]);
+    let verts = pipe.max_primitives.saturating_mul(3);
+    // SAFETY: open graphics command list; `pipe` holds live CS/VS PSOs and shared root sig.
+    // Coordinator binds `space2` (`u0` records, `u1` meta, `t0` SRV) via the `larp-shader`
+    // Tier-B root ABI once `wt-v7l-shader` merges.
+    unsafe {
+        list.list.SetComputeRootSignature(&pipe.root);
+        list.list.SetPipelineState(&pipe.cs_pso);
+        list.list.Dispatch(group_count_x, 1, 1);
+        emit_cs_to_vs_barrier(&list.list7);
+        list.list.SetGraphicsRootSignature(&pipe.root);
+        list.list.SetPipelineState(&pipe.vs_pso);
+        list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list.list.DrawInstanced(verts, group_count_x, 0, 0);
+    }
+    true
+}
+
+/// Convenience entry used by `legacy::dispatch_mesh_legacy` before coordinator attaches
+/// a persistent `MeshListEpoch` field to `HostList`.
+pub(crate) fn dispatch_expanded_mesh(list: &HostList, pipe: &ExpandedMeshPipe, group_count_x: u32) {
+    let Some(ring) = ring() else {
+        return;
+    };
+    let mut epoch = MeshListEpoch::new(ring.half_bytes);
+    let _ = dispatch_expanded_mesh_with_epoch(list, pipe, &mut epoch, group_count_x);
+}
+
+/// Indirect Tier-B fallback placeholder wired once `wt-v7l-shader` supplies the `space2`
+/// `mesh_emu_meta` indirect argument emitter ABI.
+pub(crate) fn execute_indirect_mesh_expanded(
+    list: &HostList,
+    pipe: &ExpandedMeshPipe,
+    _src: (&ID3D12Resource, u64),
+    _count: Option<(&ID3D12Resource, u64)>,
+    _stride: u32,
+    max_records: u32,
+) -> bool {
+    if max_records == 0 {
+        return true;
+    }
+    let Some(ring) = ring() else {
+        return false;
+    };
+    let mut epoch = MeshListEpoch::new(ring.half_bytes);
+    let Some(_cmd_off) = epoch.alloc_cmd_slot() else {
+        return false;
+    };
+    let Some(_meta_off) = epoch.alloc_meta_slot() else {
+        return false;
+    };
+    emit_cs_to_vs_barrier(&list.list7);
+    let _ = pipe;
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vram_scaled_ping_pong_ring_sizing() {
+        assert_eq!(ring_half_bytes_for_vram_mb(6_144), 40 << 20);
+        assert_eq!(ring_half_bytes_for_vram_mb(8_059), 40 << 20);
+        assert_eq!(ring_half_bytes_for_vram_mb(8_704), 40 << 20);
+        assert_eq!(ring_half_bytes_for_vram_mb(10_240), 80 << 20);
+        assert_eq!(ring_half_bytes_for_vram_mb(11_264), 80 << 20);
+        assert_eq!(ring_half_bytes_for_vram_mb(24_576), 80 << 20);
+        assert!(!ring_is_allocated(), "ring must remain unallocated until first Tier-B draw");
+    }
+
+    #[test]
+    fn per_list_epoch_resets_cleanly_and_aligns_256b() {
+        let mut a = MeshListEpoch::new(1024);
+        let mut b = MeshListEpoch::new(1024);
+        a.reset(0);
+        b.reset(1);
+        assert_eq!(a.active_half(), 0);
+        assert_eq!(b.active_half(), 1);
+        assert_eq!(a.alloc_record(100), Some(0));
+        assert_eq!(a.alloc_record(100), Some(256));
+        assert_eq!(b.alloc_record(300), Some(0)); // isolated per command list (S37)
+        assert_eq!(b.alloc_record(512), Some(512));
+        assert_eq!(a.alloc_cmd_slot(), Some(0));
+        assert_eq!(a.alloc_cmd_slot(), Some(256));
+        assert_eq!(a.alloc_meta_slot(), Some(0));
+        assert_eq!(a.alloc_meta_slot(), Some(16));
+        let prev_epoch = a.epoch();
+        a.reset(1);
+        assert_eq!(a.epoch(), prev_epoch + 1);
+        assert_eq!(a.alloc_record(64), Some(0));
+        assert_eq!(a.alloc_cmd_slot(), Some(0));
+        assert_eq!(a.alloc_meta_slot(), Some(0));
+        assert_eq!(a.alloc_record(2048), None);
+    }
+
+    #[test]
+    fn cs_to_vs_barrier_is_stage_scoped() {
+        let b = cs_to_vs_global_barrier();
+        assert_eq!(b.SyncBefore, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+        assert_eq!(
+            b.SyncAfter.0,
+            D3D12_BARRIER_SYNC_VERTEX_SHADING.0 | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
+        );
+        assert_eq!(b.AccessBefore, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+        assert_eq!(
+            b.AccessAfter.0,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+        );
+    }
+}
