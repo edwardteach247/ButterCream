@@ -26189,6 +26189,41 @@ impl Host {
         keep_small_with_resources(number, (lease, cmd), Vec::new(), retained);
     }
 
+    /// Flushes dirty GPU descriptor-patcher entries on a standalone `small_list`
+    /// when `LARP_DESC_PATCHER_SKIP_CPU_MIRROR=1` and a non-`PreBatch` submission
+    /// (`COMPUTE` or `!late`) runs (`V6-E3`), ensuring compute/early submits never
+    /// observe stale GPU indirection or `SLOT_META` slots.
+    fn flush_pending_desc_patcher(&self, number: u64) {
+        let Some((lease, cmd)) = self.small_list() else {
+            return;
+        };
+        let dispatches = crate::descriptor::mirror::patcher::flush_active_heaps(
+            self,
+            |record| record(&cmd.list7),
+        );
+        if dispatches == 0 {
+            let _ = unsafe { cmd.list.Close() };
+            keep_small(number, (lease, cmd), Vec::new());
+            return;
+        }
+        let sent = crate::submitzones::host(|| -> windows::core::Result<()> {
+            // SAFETY: open `small_list` owned exclusively by this call.
+            unsafe { cmd.list.Close()? };
+            self.exec_leaving(
+                crate::queues::GRAPHICS,
+                &[Some(cmd.list.clone().into())],
+                crate::sendjoin::Leaves::States,
+            );
+            Ok(())
+        });
+        if let Err(e) = sent {
+            fail(format_args!("desc_patcher pre-flush list did not close ({e})"));
+        }
+        self.mark_send_pending(SEND_PLACED_RT);
+        self.card_sent(crate::queues::GRAPHICS);
+        keep_small(number, (lease, cmd), Vec::new());
+    }
+
     #[inline]
     fn with_queue<R>(&self, queue: usize, f: impl FnOnce(&ID3D12CommandQueue) -> R) -> R {
         with_graphics_turn(&self.graphics_turn, queue, || f(&self.queues[queue]))
@@ -26961,17 +26996,21 @@ impl Host {
                 self.flush_pending_placedrt(this_submission);
             }
         }
-        // V6-E3 (`LARP_GPU_DESC_PATCHER=0|1`, default OFF): 1 relaxed atomic
-        // load when off; lazily initializes and dispatches only when dirty.
-        if crate::descriptor::mirror::gpu_desc_patcher_enabled()
-            && let Some(pre) = pre_lists.as_mut()
-        {
-            let dispatches = crate::descriptor::mirror::patcher::flush_active_heaps(
-                self,
-                |record| record(pre.list7_for(SEND_PLACED_RT)),
-            );
-            if dispatches > 0 {
-                pre.trace.last_step = "desc_patcher";
+        // V6-E3 (`LARP_GPU_DESC_PATCHER=0|1`): 1 relaxed atomic load when off;
+        // lazily initializes and dispatches only when dirty. When CPU write_volatile
+        // mirroring is skipped (`LARP_DESC_PATCHER_SKIP_CPU_MIRROR=1`), also flush
+        // on non-PreBatch (compute/early) submits so descriptors are never stale.
+        if crate::descriptor::mirror::gpu_desc_patcher_enabled() {
+            if let Some(pre) = pre_lists.as_mut() {
+                let dispatches = crate::descriptor::mirror::patcher::flush_active_heaps(
+                    self,
+                    |record| record(pre.list7_for(SEND_PLACED_RT)),
+                );
+                if dispatches > 0 {
+                    pre.trace.last_step = "desc_patcher";
+                }
+            } else if !own && crate::descriptor::mirror::desc_patcher_skip_cpu_mirror_enabled() {
+                self.flush_pending_desc_patcher(this_submission);
             }
         }
         // Uploads into title texture objects at the title's events (`crate::texevents`,

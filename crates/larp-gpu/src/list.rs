@@ -5666,6 +5666,23 @@ pub(crate) fn clear_rtv_on(
             }
         }
         list.list.ClearRenderTargetView(rtv, &canonical, clear_rects);
+        if clear_rects.is_none() && crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+            use windows::core::Interface;
+            let tex_desc = texture.GetDesc();
+            if tex_desc.MipLevels == 1 && tex_desc.DepthOrArraySize == 1 {
+                crate::barriers::graph::record_full_overwrite_clear(
+                    texture.as_raw() as usize,
+                    tex_desc.Format.0 as u32,
+                    crate::barriers::WHOLE,
+                    (tex_desc.Width as u32, tex_desc.Height),
+                    tex_desc.SampleDesc.Count,
+                    0,
+                    true,
+                    true,
+                    true,
+                );
+            }
+        }
     }
 }
 
@@ -5769,7 +5786,27 @@ pub(crate) fn clear_dsv_on(
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list
-            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags), depth, stencil, clear_rects)
+            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags), depth, stencil, clear_rects);
+        if clear_rects.is_none() && crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+            use windows::core::Interface;
+            let tex_desc = texture.GetDesc();
+            let fmt = tex_desc.Format.0 as u32;
+            let full_planes = !crate::barriers::discard_zero::is_depth_stencil_with_stencil(fmt)
+                || (clear_flags & 3) == 3;
+            if tex_desc.MipLevels == 1 && tex_desc.DepthOrArraySize == 1 && full_planes {
+                crate::barriers::graph::record_full_overwrite_clear(
+                    texture.as_raw() as usize,
+                    fmt,
+                    crate::barriers::WHOLE,
+                    (tex_desc.Width as u32, tex_desc.Height),
+                    tex_desc.SampleDesc.Count,
+                    0,
+                    true,
+                    true,
+                    true,
+                );
+            }
+        }
     };
 }
 

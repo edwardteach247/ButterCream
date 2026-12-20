@@ -99,8 +99,8 @@ use crate::host::HostList;
 
 mod copybatch;
 mod deep;
-mod discard_zero;
-mod graph;
+pub(crate) mod discard_zero;
+pub(crate) mod graph;
 mod loom;
 mod rtpar;
 #[cfg(test)]
